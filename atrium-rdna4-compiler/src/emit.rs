@@ -624,6 +624,21 @@ impl<'a> E<'a> {
                 self.a.sopp("S_WAIT_STORECNT", 0);
                 self.a.sopp("S_WAIT_LOADCNT", 0);
             }
+            MI::SendMsgRtnB64 { sdst, msg } => {
+                let d = self.code(*sdst);
+                debug_assert_eq!(d % 2, 0);
+                self.wait_k(&[d, d + 1]);
+                if self.valu_read_s.contains(&d) || self.valu_read_s.contains(&(d + 1)) {
+                    self.a.sopp("S_WAIT_ALU", WAIT_SA_SDST);
+                    self.valu_read_s.clear();
+                }
+                self.a.emit(
+                    "S_SENDMSG_RTN_B64",
+                    "ENC_SOP1",
+                    &[("SDST", d as u64), ("SSRC0", *msg as u64)],
+                );
+                self.smem.extend([d, d + 1]);
+            }
             MI::Label(l) => {
                 self.drain();
                 self.labels.insert(*l, self.a.pos());

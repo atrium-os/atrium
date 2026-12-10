@@ -839,6 +839,234 @@ fn translate_inst(
             Ok(())
         }
 
+        SpvOp::CopyMemory => {
+            let dst_id = expect_id(&spv_inst.operands, 0)?;
+            let src_id = expect_id(&spv_inst.operands, 1)?;
+            let dst_mem = memory_access_flags(&spv_inst.operands, 2);
+            let src_mem = memory_access_flags(&spv_inst.operands, 3);
+            let need_acquire = src_mem.intersects(
+                rspirv::spirv::MemoryAccess::MAKE_POINTER_VISIBLE
+                    | rspirv::spirv::MemoryAccess::NON_PRIVATE_POINTER
+                    | rspirv::spirv::MemoryAccess::VOLATILE,
+            ) || dst_mem.intersects(
+                rspirv::spirv::MemoryAccess::MAKE_POINTER_VISIBLE
+                    | rspirv::spirv::MemoryAccess::NON_PRIVATE_POINTER
+                    | rspirv::spirv::MemoryAccess::VOLATILE,
+            );
+            let need_release = dst_mem.intersects(
+                rspirv::spirv::MemoryAccess::MAKE_POINTER_AVAILABLE
+                    | rspirv::spirv::MemoryAccess::NON_PRIVATE_POINTER
+                    | rspirv::spirv::MemoryAccess::VOLATILE,
+            );
+            if need_acquire {
+                insts.push(Inst {
+                    op: Op::MemoryBarrier,
+                    result: None,
+                    source_spirv_offset,
+                });
+            }
+            let pointee_id = ptr_pointee
+                .get(&src_id)
+                .copied()
+                .or_else(|| iface.variables.get(&src_id).map(|&(_, p)| p))
+                .or_else(|| ptr_pointee.get(&dst_id).copied())
+                .or_else(|| iface.variables.get(&dst_id).map(|&(_, p)| p))
+                .ok_or_else(|| {
+                    FrontendError::Unsupported(format!(
+                        "CopyMemory with untracked pointer ids {dst_id}, {src_id}"
+                    ))
+                })?;
+            let src_mat = ptr_matrix_layout.get(&src_id).copied().unwrap_or((None, false));
+            let dst_mat = ptr_matrix_layout.get(&dst_id).copied().unwrap_or((None, false));
+            if let Ok(val_ty) = types.get(pointee_id).cloned() {
+                let tmp = fresh_value(val_ty.clone(), next_value_id);
+                if let Some(buf) = idx_state.indexed_buf_ptrs.get(&src_id).cloned() {
+                    let target = PointerTarget::Indexed(&buf);
+                    emit_layout_load(
+                        val_ty,
+                        &target,
+                        0,
+                        src_mat,
+                        Some(tmp.clone()),
+                        insts,
+                        next_value_id,
+                        source_spirv_offset,
+                    )?;
+                } else {
+                    let src_ptr = match resolve_variable(
+                        src_id, types, iface, id_map, next_value_id,
+                    )? {
+                        Some(v) => v,
+                        None => resolve_value(
+                            src_id, types, constants, id_map, next_value_id, insts,
+                            source_spirv_offset,
+                        )?,
+                    };
+                    let src_sc = match &src_ptr.ty {
+                        Type::Pointer(sc, _) => *sc,
+                        other => {
+                            return Err(FrontendError::Malformed(format!(
+                                "CopyMemory source is not a pointer: {other:?}"
+                            )))
+                        }
+                    };
+                    let target = PointerTarget::Direct(&src_ptr, src_sc);
+                    emit_layout_load(
+                        val_ty,
+                        &target,
+                        0,
+                        src_mat,
+                        Some(tmp.clone()),
+                        insts,
+                        next_value_id,
+                        source_spirv_offset,
+                    )?;
+                }
+                if let Some(buf) = idx_state.indexed_buf_ptrs.get(&dst_id).cloned() {
+                    let target = PointerTarget::Indexed(&buf);
+                    emit_layout_store(
+                        &target,
+                        0,
+                        tmp,
+                        dst_mat,
+                        insts,
+                        next_value_id,
+                        source_spirv_offset,
+                    )?;
+                } else {
+                    let dst_ptr = match resolve_variable(
+                        dst_id, types, iface, id_map, next_value_id,
+                    )? {
+                        Some(v) => v,
+                        None => resolve_value(
+                            dst_id, types, constants, id_map, next_value_id, insts,
+                            source_spirv_offset,
+                        )?,
+                    };
+                    let dst_sc = match &dst_ptr.ty {
+                        Type::Pointer(sc, _) => *sc,
+                        other => {
+                            return Err(FrontendError::Malformed(format!(
+                                "CopyMemory target is not a pointer: {other:?}"
+                            )))
+                        }
+                    };
+                    let target = PointerTarget::Direct(&dst_ptr, dst_sc);
+                    emit_layout_store(
+                        &target,
+                        0,
+                        tmp,
+                        dst_mat,
+                        insts,
+                        next_value_id,
+                        source_spirv_offset,
+                    )?;
+                }
+            } else {
+                let fields = if let Some(buf) = idx_state.indexed_buf_ptrs.get(&src_id).cloned() {
+                    load_indexed_struct_ssa(
+                        pointee_id,
+                        &buf,
+                        0,
+                        0,
+                        types,
+                        constants,
+                        iface,
+                        insts,
+                        struct_ssa,
+                        next_value_id,
+                        source_spirv_offset,
+                    )?
+                } else {
+                    let src_ptr = match resolve_variable(
+                        src_id, types, iface, id_map, next_value_id,
+                    )? {
+                        Some(v) => v,
+                        None => resolve_value(
+                            src_id, types, constants, id_map, next_value_id, insts,
+                            source_spirv_offset,
+                        )?,
+                    };
+                    let _src_sc = match &src_ptr.ty {
+                        Type::Pointer(sc, _) => *sc,
+                        other => {
+                            return Err(FrontendError::Malformed(format!(
+                                "CopyMemory composite source is not a pointer: {other:?}"
+                            )))
+                        }
+                    };
+                    load_struct_ssa(
+                        pointee_id,
+                        &src_ptr,
+                        0,
+                        types,
+                        constants,
+                        iface,
+                        insts,
+                        struct_ssa,
+                        next_value_id,
+                        source_spirv_offset,
+                    )?
+                };
+                if let Some(buf) = idx_state.indexed_buf_ptrs.get(&dst_id).cloned() {
+                    let target = PointerTarget::Indexed(&buf);
+                    store_composite_ssa_fields(
+                        pointee_id,
+                        0,
+                        &fields,
+                        &target,
+                        types,
+                        constants,
+                        iface,
+                        struct_ssa,
+                        insts,
+                        next_value_id,
+                        source_spirv_offset,
+                    )?;
+                } else {
+                    let dst_ptr = match resolve_variable(
+                        dst_id, types, iface, id_map, next_value_id,
+                    )? {
+                        Some(v) => v,
+                        None => resolve_value(
+                            dst_id, types, constants, id_map, next_value_id, insts,
+                            source_spirv_offset,
+                        )?,
+                    };
+                    let dst_sc = match &dst_ptr.ty {
+                        Type::Pointer(sc, _) => *sc,
+                        other => {
+                            return Err(FrontendError::Malformed(format!(
+                                "CopyMemory composite target is not a pointer: {other:?}"
+                            )))
+                        }
+                    };
+                    let target = PointerTarget::Direct(&dst_ptr, dst_sc);
+                    store_composite_ssa_fields(
+                        pointee_id,
+                        0,
+                        &fields,
+                        &target,
+                        types,
+                        constants,
+                        iface,
+                        struct_ssa,
+                        insts,
+                        next_value_id,
+                        source_spirv_offset,
+                    )?;
+                }
+            }
+            if need_release {
+                insts.push(Inst {
+                    op: Op::MemoryBarrier,
+                    result: None,
+                    source_spirv_offset,
+                });
+            }
+            Ok(())
+        }
+
         // Arc 60: OpUnreachable / OpKill / OpTerminateInvocation
         // all act as block terminators that don't yield a
         // value.  Lower as Op::Return (no value) so the block
@@ -4025,6 +4253,25 @@ fn translate_inst(
             // load.
             if let Some(kind) = iface.builtin_vars.get(&ptr_id).copied() {
                 use atrium_spv_ir::BuiltinKind as BK;
+                if matches!(
+                    kind,
+                    BK::SubgroupEqMask
+                        | BK::SubgroupGeMask
+                        | BK::SubgroupGtMask
+                        | BK::SubgroupLeMask
+                        | BK::SubgroupLtMask
+                ) {
+                    return emit_subgroup_mask_builtin(
+                        kind,
+                        iface.native_subgroups,
+                        result_id,
+                        result_ty,
+                        id_map,
+                        next_value_id,
+                        insts,
+                        source_spirv_offset,
+                    );
+                }
                 let is_sg = matches!(kind, BK::SubgroupSize | BK::SubgroupLocalInvocationId
                     | BK::SubgroupId | BK::NumSubgroups);
                 if is_sg && !iface.native_subgroups {
@@ -4936,6 +5183,113 @@ fn translate_inst(
 
         op if iface.native_subgroups && is_group_non_uniform(op) => translate_native_subgroup(
             spv_inst, types, constants, id_map, next_value_id, insts, source_spirv_offset),
+        SpvOp::SubgroupAllKHR
+        | SpvOp::SubgroupAnyKHR
+        | SpvOp::SubgroupAllEqualKHR
+        | SpvOp::SubgroupBallotKHR
+        | SpvOp::SubgroupFirstInvocationKHR
+        | SpvOp::SubgroupReadInvocationKHR
+            if iface.native_subgroups =>
+        {
+            translate_khr_subgroup(
+                spv_inst,
+                types,
+                constants,
+                id_map,
+                next_value_id,
+                insts,
+                source_spirv_offset,
+            )
+        }
+        SpvOp::SubgroupAllKHR
+        | SpvOp::SubgroupAnyKHR
+        | SpvOp::SubgroupFirstInvocationKHR
+        | SpvOp::SubgroupReadInvocationKHR => {
+            let result_id = spv_inst.result_id.ok_or_else(|| {
+                FrontendError::Malformed("Subgroup*KHR op without result id".into())
+            })?;
+            let src_id = expect_id(&spv_inst.operands, 0)?;
+            let src = resolve_value(
+                src_id,
+                types,
+                constants,
+                id_map,
+                next_value_id,
+                insts,
+                source_spirv_offset,
+            )?;
+            id_map.insert(result_id, src);
+            Ok(())
+        }
+        SpvOp::SubgroupAllEqualKHR => {
+            let result_id = spv_inst.result_id.ok_or_else(|| {
+                FrontendError::Malformed("SubgroupAllEqualKHR without result id".into())
+            })?;
+            let result_type_id = spv_inst.result_type.ok_or_else(|| {
+                FrontendError::Malformed("SubgroupAllEqualKHR without result type".into())
+            })?;
+            let result_ty = types.get(result_type_id)?.clone();
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst {
+                op: Op::ConstInt {
+                    value: 1,
+                    kind: atrium_spv_ir::IntKind::I32,
+                },
+                result: Some(result),
+                source_spirv_offset,
+            });
+            Ok(())
+        }
+        SpvOp::SubgroupBallotKHR => {
+            let result_id = spv_inst.result_id.ok_or_else(|| {
+                FrontendError::Malformed("SubgroupBallotKHR without result id".into())
+            })?;
+            let result_type_id = spv_inst.result_type.ok_or_else(|| {
+                FrontendError::Malformed("SubgroupBallotKHR without result type".into())
+            })?;
+            let result_ty = types.get(result_type_id)?.clone();
+            let pred_id = expect_id(&spv_inst.operands, 0)?;
+            let pred = resolve_value(
+                pred_id,
+                types,
+                constants,
+                id_map,
+                next_value_id,
+                insts,
+                source_spirv_offset,
+            )?;
+            let c_zero_u = push_ci(
+                0,
+                atrium_spv_ir::IntKind::U32,
+                source_spirv_offset,
+                insts,
+                next_value_id,
+            );
+            let c_one_u = push_ci(
+                1,
+                atrium_spv_ir::IntKind::U32,
+                source_spirv_offset,
+                insts,
+                next_value_id,
+            );
+            let lane0 = push_u32(
+                Op::Select {
+                    cond: pred,
+                    t_val: c_one_u,
+                    f_val: c_zero_u.clone(),
+                },
+                source_spirv_offset,
+                insts,
+                next_value_id,
+            );
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst {
+                op: Op::ConstVec(vec![lane0, c_zero_u.clone(), c_zero_u.clone(), c_zero_u]),
+                result: Some(result),
+                source_spirv_offset,
+            });
+            Ok(())
+        }
         SpvOp::GroupNonUniformElect | SpvOp::GroupNonUniformAllEqual => {
             let result_id = spv_inst.result_id.ok_or_else(||
                 FrontendError::Malformed(
@@ -5684,6 +6038,74 @@ fn translate_inst(
                 result: None,
                 source_spirv_offset,
             });
+            Ok(())
+        }
+        // SPV_KHR_shader_clock / VK_KHR_shader_clock: OpReadClockKHR <scope> -> u64 | uvec2.
+        SpvOp::ReadClockKHR => {
+            let result_id = spv_inst.result_id.ok_or_else(|| {
+                FrontendError::Malformed("ReadClockKHR without result id".into())
+            })?;
+            let result_type_id = spv_inst.result_type.ok_or_else(|| {
+                FrontendError::Malformed("ReadClockKHR without result type".into())
+            })?;
+            let result_ty = types.get(result_type_id)?.clone();
+            let scope_id = match spv_inst.operands.first() {
+                Some(Operand::IdScope(id)) | Some(Operand::IdRef(id)) => *id,
+                other => {
+                    return Err(FrontendError::Malformed(format!(
+                        "ReadClockKHR scope operand {other:?}"
+                    )));
+                }
+            };
+            let scope = constants.get(scope_id).and_then(|c| match &c.kind {
+                crate::constants::ConstantKind::Scalar(Op::ConstInt { value, .. }) => Some(*value),
+                _ => None,
+            });
+            let device_scope = match scope {
+                Some(3) => false,     // Scope::Subgroup
+                Some(1 | 5) => true,  // Scope::Device | Scope::QueueFamily
+                other => {
+                    return Err(FrontendError::Unsupported(format!(
+                        "ReadClockKHR unsupported scope {other:?}"
+                    )));
+                }
+            };
+            match &result_ty {
+                Type::U64 => {
+                    let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+                    insts.push(Inst {
+                        op: Op::ReadClock { device_scope },
+                        result: Some(result),
+                        source_spirv_offset,
+                    });
+                }
+                Type::I64
+                | Type::Vec2(atrium_spv_ir::VecElement::U32)
+                | Type::Vec2(atrium_spv_ir::VecElement::I32) => {
+                    let raw = fresh_value(Type::U64, next_value_id);
+                    insts.push(Inst {
+                        op: Op::ReadClock { device_scope },
+                        result: Some(raw.clone()),
+                        source_spirv_offset,
+                    });
+                    let result = alloc_or_get_result(
+                        result_id,
+                        result_ty.clone(),
+                        id_map,
+                        next_value_id,
+                    );
+                    insts.push(Inst {
+                        op: Op::Bitcast(raw, result_ty),
+                        result: Some(result),
+                        source_spirv_offset,
+                    });
+                }
+                other => {
+                    return Err(FrontendError::Unsupported(format!(
+                        "ReadClockKHR unsupported result type {other:?}"
+                    )));
+                }
+            }
             Ok(())
         }
 
@@ -8889,6 +9311,151 @@ fn push_ci(
 
 fn is_group_non_uniform(op: SpvOp) -> bool {
     format!("{op:?}").starts_with("GroupNonUniform")
+}
+
+/// Lower `BuiltinKind::Subgroup{Eq,Ge,Gt,Le,Lt}Mask` (`SPV_KHR_shader_ballot`).
+#[allow(clippy::too_many_arguments)]
+fn emit_subgroup_mask_builtin(
+    kind: atrium_spv_ir::BuiltinKind,
+    native_subgroups: bool,
+    result_id: Word,
+    result_ty: Type,
+    id_map: &mut HashMap<Word, Value>,
+    next_value_id: &mut u32,
+    insts: &mut Vec<Inst>,
+    source_spirv_offset: u32,
+) -> Result<(), FrontendError> {
+    use atrium_spv_ir::{BuiltinKind as BK, IntKind};
+    let w0 = if native_subgroups {
+        let lane = push_u32(
+            Op::LoadBuiltin(BK::SubgroupLocalInvocationId),
+            source_spirv_offset,
+            insts,
+            next_value_id,
+        );
+        let c1 = push_ci(1, IntKind::U32, source_spirv_offset, insts, next_value_id);
+        let bit = push_u32(Op::Shl(c1.clone(), lane), source_spirv_offset, insts, next_value_id);
+        match kind {
+            BK::SubgroupEqMask => bit,
+            BK::SubgroupLtMask => {
+                push_u32(Op::ISub(bit, c1), source_spirv_offset, insts, next_value_id)
+            }
+            BK::SubgroupLeMask => {
+                let lt = push_u32(Op::ISub(bit.clone(), c1), source_spirv_offset, insts, next_value_id);
+                push_u32(Op::BitOr(lt, bit), source_spirv_offset, insts, next_value_id)
+            }
+            BK::SubgroupGeMask => {
+                let lt = push_u32(Op::ISub(bit, c1), source_spirv_offset, insts, next_value_id);
+                push_u32(Op::BitNot(lt), source_spirv_offset, insts, next_value_id)
+            }
+            BK::SubgroupGtMask => {
+                let lt = push_u32(Op::ISub(bit.clone(), c1), source_spirv_offset, insts, next_value_id);
+                let le = push_u32(Op::BitOr(lt, bit), source_spirv_offset, insts, next_value_id);
+                push_u32(Op::BitNot(le), source_spirv_offset, insts, next_value_id)
+            }
+            _ => unreachable!(),
+        }
+    } else {
+        let val = match kind {
+            BK::SubgroupEqMask | BK::SubgroupGeMask | BK::SubgroupLeMask => 1,
+            BK::SubgroupGtMask | BK::SubgroupLtMask => 0,
+            _ => unreachable!(),
+        };
+        push_ci(val, IntKind::U32, source_spirv_offset, insts, next_value_id)
+    };
+    match &result_ty {
+        Type::Vec4(atrium_spv_ir::VecElement::U32) => {
+            let z = push_ci(0, IntKind::U32, source_spirv_offset, insts, next_value_id);
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst {
+                op: Op::ConstVec(vec![w0, z.clone(), z.clone(), z]),
+                result: Some(result),
+                source_spirv_offset,
+            });
+            Ok(())
+        }
+        Type::Vec4(atrium_spv_ir::VecElement::I32) => {
+            let z = push_ci(0, IntKind::U32, source_spirv_offset, insts, next_value_id);
+            let raw = fresh_value(Type::Vec4(atrium_spv_ir::VecElement::U32), next_value_id);
+            insts.push(Inst {
+                op: Op::ConstVec(vec![w0, z.clone(), z.clone(), z]),
+                result: Some(raw.clone()),
+                source_spirv_offset,
+            });
+            let result = alloc_or_get_result(result_id, result_ty.clone(), id_map, next_value_id);
+            insts.push(Inst {
+                op: Op::Bitcast(raw, result_ty),
+                result: Some(result),
+                source_spirv_offset,
+            });
+            Ok(())
+        }
+        Type::U64 | Type::I64 => {
+            let kind = if result_ty == Type::I64 { IntKind::I64 } else { IntKind::U64 };
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst {
+                op: Op::UConvert(w0, kind),
+                result: Some(result),
+                source_spirv_offset,
+            });
+            Ok(())
+        }
+        other => Err(FrontendError::Unsupported(format!(
+            "Subgroup*Mask builtin unsupported type {other:?}"
+        ))),
+    }
+}
+
+/// Lower `OpSubgroup*KHR` (`SPV_KHR_shader_ballot` / `SPV_KHR_shader_vote`) with
+/// `native_subgroups = true`. Unlike `GroupNonUniform*`, these ops have no scope operand.
+#[allow(clippy::too_many_arguments)]
+fn translate_khr_subgroup(
+    spv_inst: &Instruction,
+    types: &TypeContext,
+    constants: &ConstantContext,
+    id_map: &mut HashMap<Word, Value>,
+    next_value_id: &mut u32,
+    insts: &mut Vec<Inst>,
+    source_spirv_offset: u32,
+) -> Result<(), FrontendError> {
+    use atrium_spv_ir::SubgroupOp as G;
+    let name = format!("{:?}", spv_inst.class.opcode);
+    let result_id = spv_inst
+        .result_id
+        .ok_or_else(|| FrontendError::Malformed(format!("{name} without result id")))?;
+    let result_type_id = spv_inst
+        .result_type
+        .ok_or_else(|| FrontendError::Malformed(format!("{name} without result type")))?;
+    let result_ty = types.get(result_type_id)?.clone();
+    let (op, nargs) = match spv_inst.class.opcode {
+        SpvOp::SubgroupAllKHR => (G::All, 1),
+        SpvOp::SubgroupAnyKHR => (G::Any, 1),
+        SpvOp::SubgroupAllEqualKHR => (G::AllEqual, 1),
+        SpvOp::SubgroupBallotKHR => (G::Ballot, 1),
+        SpvOp::SubgroupFirstInvocationKHR => (G::BroadcastFirst, 1),
+        SpvOp::SubgroupReadInvocationKHR => (G::Broadcast, 2),
+        _ => return Err(FrontendError::Unsupported(format!("{name} KHR subgroup op"))),
+    };
+    let mut args = vec![];
+    for k in 0..nargs {
+        let id = expect_id(&spv_inst.operands, k)?;
+        args.push(resolve_value(
+            id,
+            types,
+            constants,
+            id_map,
+            next_value_id,
+            insts,
+            source_spirv_offset,
+        )?);
+    }
+    let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+    insts.push(Inst {
+        op: Op::Subgroup { op, args },
+        result: Some(result),
+        source_spirv_offset,
+    });
+    Ok(())
 }
 
 /// Extract bit `idx` (modulo 128; indices >= 128 yield false) from a

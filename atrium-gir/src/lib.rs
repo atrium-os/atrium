@@ -792,6 +792,11 @@ pub enum Op {
     Barrier,
     /// Memory-only fence (device/workgroup scope without execution barrier).
     MemoryBarrier,
+    /// Read the 64-bit GPU/subgroup clock (`OpReadClockKHR` -> `Ty::I64`).
+    ReadClock {
+        /// True for device scope, false for subgroup scope.
+        device_scope: bool,
+    },
     /// Subgroup operation. Depends on which invocations are active, so it
     /// is never merged or moved across control flow; unused ones are
     /// removed.
@@ -1269,6 +1274,7 @@ impl Op {
             | Op::Builtin(_)
             | Op::Barrier
             | Op::MemoryBarrier
+            | Op::ReadClock { .. }
             | Op::Return
             | Op::Discard
             | Op::Demote
@@ -1396,6 +1402,7 @@ impl Op {
             | Op::Builtin(_)
             | Op::Barrier
             | Op::MemoryBarrier
+            | Op::ReadClock { .. }
             | Op::Return
             | Op::Discard
             | Op::Demote
@@ -1784,6 +1791,9 @@ impl Function {
                         Op::AtomicCompareExchange(s, o, e, d) => format!("atomic.cmpxchg {s:?} + {o}, {e}, {d}"),
                         Op::Barrier => "barrier".into(),
                         Op::MemoryBarrier => "mem_barrier".into(),
+                        Op::ReadClock { device_scope } => {
+                            if *device_scope { "read_clock.device".into() } else { "read_clock.subgroup".into() }
+                        }
                         Op::Subgroup(o, v) => format!("subgroup.{o:?} {}", list(v)),
                         Op::Export(v) => format!("export {}", list(v)),
                         Op::Yield(v) => format!("yield {}", list(v)),

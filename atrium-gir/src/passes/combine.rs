@@ -111,6 +111,7 @@ fn region(r: &mut Region, defs: &HashMap<ValueId, Op>, types: &[Ty]) -> bool {
                     | Op::AtomicCompareExchangeIndexed { .. }
                     | Op::Barrier
                     | Op::MemoryBarrier
+                    | Op::ReadClock { .. }
                     | Op::ImageStore { .. }
                     | Op::ImageStoreIndexed { .. }
                     | Op::ImageAtomic { .. }

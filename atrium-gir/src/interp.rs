@@ -264,6 +264,8 @@ struct Wg<'a> {
     input_mem: Vec<Vec<Vec<u8>>>,
     /// Graphics: each invocation's last export (flattened components).
     exports: Vec<Vec<u32>>,
+    /// Monotonic tick counter for `Op::ReadClock`.
+    clock_tick: u64,
 }
 
 /// One graphics invocation's inputs, for [`run_graphics`].
@@ -1188,6 +1190,11 @@ impl<'a> Wg<'a> {
                     }
                 }
                 Op::Barrier | Op::MemoryBarrier | Op::Deriv(..) => None,
+                Op::ReadClock { device_scope } => {
+                    let t = self.clock_tick;
+                    self.clock_tick = self.clock_tick.wrapping_add(1);
+                    Some(u64_lane(t.wrapping_add(u64::from(*device_scope))))
+                }
                 Op::Subgroup(..) => unreachable!("handled above"),
                 Op::Yield(v) => {
                     let targets = *self.yields.last().unwrap();
@@ -1950,6 +1957,7 @@ pub fn run_with_resources(f: &Function, groups: [u32; 3], res: &mut Resources) -
                     gfx: &[],
                     input_mem: vec![],
                     exports: vec![],
+                    clock_tick: 1,
                 };
                 let mask = vec![true; n];
                 wg.region(&f.body, &mask)?;
@@ -2023,6 +2031,7 @@ pub fn run_graphics_with_resources(
         gfx: invs,
         input_mem,
         exports: vec![vec![]; n],
+        clock_tick: 1,
     };
     let mask = vec![true; n];
     wg.region(&f.body, &mask)?;

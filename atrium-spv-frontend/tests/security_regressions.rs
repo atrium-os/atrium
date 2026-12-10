@@ -671,3 +671,138 @@ fn wave44_subgroup_rotate_float_controls2_reconvergence_and_f32_atomics_translat
     )
     .expect("Wave 44 rotate + float_controls2 + reconvergence + f32 atomics must translate");
 }
+
+#[test]
+fn wave45_shader_clock_and_khr_subgroup_vote_ballot_translate() {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::{Builder, Operand};
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, Scope, StorageClass,
+    };
+
+    let assemble_bytes = |m: &rspirv::dr::Module| -> Vec<u8> {
+        m.assemble().iter().flat_map(|w| w.to_le_bytes()).collect()
+    };
+
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::ShaderClockKHR);
+    b.capability(Capability::SubgroupVoteKHR);
+    b.capability(Capability::SubgroupBallotKHR);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void_t = b.type_void();
+    let bool_t = b.type_bool();
+    let u32_t = b.type_int(32, 0);
+    let u64_t = b.type_int(64, 0);
+    let uvec2_t = b.type_vector(u32_t, 2);
+    let uvec4_t = b.type_vector(u32_t, 4);
+
+    let st_t = b.type_struct([u64_t]);
+    b.decorate(st_t, Decoration::Block, []);
+    b.member_decorate(st_t, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let ptr_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, st_t);
+    let ptr_u64 = b.type_pointer(None, StorageClass::StorageBuffer, u64_t);
+    let var = b.variable(ptr_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(var, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(var, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let ptr_in_uvec4 = b.type_pointer(None, StorageClass::Input, uvec4_t);
+    let eq_var = b.variable(ptr_in_uvec4, None, StorageClass::Input, None);
+    b.decorate(eq_var, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::SubgroupEqMask)]);
+    let gt_var = b.variable(ptr_in_uvec4, None, StorageClass::Input, None);
+    b.decorate(gt_var, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::SubgroupGtMask)]);
+
+    let fn_t = b.type_function(void_t, []);
+    let f = b.begin_function(void_t, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let c0_u = b.constant_bit32(u32_t, 0);
+    let scope_dev = b.constant_bit32(u32_t, Scope::Device as u32);
+    let scope_sg = b.constant_bit32(u32_t, Scope::Subgroup as u32);
+    let ctrue = b.constant_true(bool_t);
+
+    let clk64 = b.read_clock_khr(u64_t, None, scope_dev).unwrap();
+    let _clk2 = b.read_clock_khr(uvec2_t, None, scope_sg).unwrap();
+    let _all = b.subgroup_all_khr(bool_t, None, ctrue).unwrap();
+    let _any = b.subgroup_any_khr(bool_t, None, ctrue).unwrap();
+    let _eq = b.subgroup_all_equal_khr(bool_t, None, c0_u).unwrap();
+    let bal = b.subgroup_ballot_khr(uvec4_t, None, ctrue).unwrap();
+    let bal_x = b.composite_extract(u32_t, None, bal, [0]).unwrap();
+    let _first = b.subgroup_first_invocation_khr(u32_t, None, bal_x).unwrap();
+    let _read = b.subgroup_read_invocation_khr(u32_t, None, bal_x, c0_u).unwrap();
+    let _eqm = b.load(uvec4_t, None, eq_var, None, []).unwrap();
+    let _gtm = b.load(uvec4_t, None, gt_var, None, []).unwrap();
+
+    let elem = b.access_chain(ptr_u64, None, var, [c0_u]).unwrap();
+    b.store(elem, clk64, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(ExecutionModel::GLCompute, f, "main", &[eq_var, gt_var]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [1u32, 1, 1]);
+
+    let bytes = assemble_bytes(&b.module());
+    for native in [false, true] {
+        let m = atrium_spv_frontend::translate_with_options(
+            &bytes,
+            &atrium_spv_frontend::Options {
+                native_subgroups: native,
+                ..Default::default()
+            },
+        )
+        .expect("Wave 45 clock + KHR vote/ballot must translate");
+        let saw_clock = m.functions.iter().flat_map(|func| func.blocks.values()).flat_map(|blk| &blk.insts)
+            .any(|i| matches!(i.op, atrium_spv_ir::Op::ReadClock { device_scope: true }));
+        assert!(saw_clock, "expected Op::ReadClock(device_scope=true) in translated IR");
+    }
+}
+
+#[test]
+fn wave45_copy_memory_lowers_to_load_and_store() {
+    use rspirv::dr::{Builder, Operand};
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel, FunctionControl,
+        MemoryModel, StorageClass,
+    };
+
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void_t = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let st_t = b.type_struct([u32_t, u32_t]);
+    b.decorate(st_t, Decoration::Block, []);
+    b.member_decorate(st_t, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    b.member_decorate(st_t, 1, Decoration::Offset, [Operand::LiteralBit32(4)]);
+    let ptr_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, st_t);
+    let ptr_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_t);
+    let ptr_fn_u32 = b.type_pointer(None, StorageClass::Function, u32_t);
+    let var = b.variable(ptr_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(var, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(var, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let fn_t = b.type_function(void_t, []);
+    let f = b.begin_function(void_t, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let tmp = b.variable(ptr_fn_u32, None, StorageClass::Function, None);
+    let c0_u = b.constant_bit32(u32_t, 0);
+    let c1_u = b.constant_bit32(u32_t, 1);
+    let src = b.access_chain(ptr_u32, None, var, [c0_u]).unwrap();
+    let dst = b.access_chain(ptr_u32, None, var, [c1_u]).unwrap();
+    b.copy_memory(tmp, src, None, None, []).unwrap();
+    b.copy_memory(dst, tmp, None, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(ExecutionModel::GLCompute, f, "main", &[] as &[u32]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [1u32, 1, 1]);
+
+    let bytes = assemble_bytes(&b.module());
+    let m = atrium_spv_frontend::translate(&bytes).expect("OpCopyMemory must translate");
+    let has_store = m.functions.iter().flat_map(|func| func.blocks.values()).flat_map(|blk| &blk.insts)
+        .any(|i| matches!(i.op, atrium_spv_ir::Op::Store { .. }));
+    assert!(has_store, "expected CopyMemory to lower to Load + Store");
+}

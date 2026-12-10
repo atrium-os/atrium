@@ -1280,6 +1280,7 @@ fn wave_a_session_dispatches_bda_as_rt_and_full_graphics() {
             lod_bias: 0.0,
             border_color: 0,
             unnormalized_coords: 0,
+            non_seamless_cube_map: false,
         })
         .unwrap();
     client.destroy_sampler(samp).unwrap();
@@ -1395,6 +1396,7 @@ fn wave_a_session_dispatches_bda_as_rt_and_full_graphics() {
             ],
             max_ray_recursion_depth: 1,
             state_blob: vec![],
+            robust_buffer_access: false,
         })
         .unwrap();
     let handles = client.get_rt_shader_group_handles(rt_pipe, 0, 2).unwrap();
@@ -1580,6 +1582,7 @@ fn session_security_regressions_isolation_cleanup_and_validation() {
             lod_bias: 0.0,
             border_color: 0,
             unnormalized_coords: 0,
+            non_seamless_cube_map: false,
         })
         .unwrap();
     let as1 = c1

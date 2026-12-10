@@ -377,8 +377,8 @@ struct BoundSetPatch {
     dynamic_offsets:     Vec<u32>,
 }
 
-const MAX_RP_ATTACHMENTS: usize = 16;
-const MAX_RP_SUBPASSES: usize = 16;
+const MAX_RP_ATTACHMENTS: usize = 64;
+const MAX_RP_SUBPASSES: usize = 64;
 const VK_ATTACHMENT_UNUSED: u32 = u32::MAX;
 const MAX_MULTIVIEW_VIEW_COUNT: u32 = 6;
 const MAX_MULTIVIEW_INSTANCE_INDEX: u32 = i32::MAX as u32;
@@ -415,6 +415,18 @@ const EXT_DYN_DEPTH_BIAS_ENABLE: u32 = 1 << 13;
 const EXT_DYN_DEPTH_BIAS: u32 = 1 << 14;
 const EXT_DYN_PRIMITIVE_RESTART: u32 = 1 << 15;
 const EXT_DYN_COLOR_WRITE_ENABLE: u32 = 1 << 16;
+const EXT_DYN_VERTEX_BINDING_STRIDE: u32 = 1 << 17;
+
+const EXT_DYN3_POLYGON_MODE: u32 = 1 << 0;
+const EXT_DYN3_DEPTH_CLAMP_ENABLE: u32 = 1 << 1;
+const EXT_DYN3_DEPTH_CLIP_ENABLE: u32 = 1 << 2;
+const EXT_DYN3_DEPTH_CLIP_NEG_ONE_TO_ONE: u32 = 1 << 3;
+const EXT_DYN3_PROVOKING_VERTEX_MODE: u32 = 1 << 4;
+const EXT_DYN3_LOGIC_OP_ENABLE: u32 = 1 << 5;
+const EXT_DYN3_COLOR_BLEND_ENABLE: u32 = 1 << 6;
+const EXT_DYN3_COLOR_BLEND_EQUATION: u32 = 1 << 7;
+const EXT_DYN3_COLOR_WRITE_MASK: u32 = 1 << 8;
+const EXT_DYN3_LINE_RASTERIZATION_MODE: u32 = 1 << 9;
 
 const VK_ATTACHMENT_LOAD_OP_NONE: u32 = 1_000_400_000;
 #[inline]
@@ -446,6 +458,18 @@ struct StaticPipelineDynState {
     stencil_front_reference: u32,
     stencil_back_reference: u32,
     color_write_enable_mask: u32,
+    dyn_mask_eds3: u32,
+    polygon_mode: u32,
+    depth_clamp_enable: u32,
+    depth_clip_enable: u32,
+    depth_clip_negative_one_to_one: u32,
+    provoking_vertex_mode: u32,
+    logic_op_enable: u32,
+    line_rasterization_mode: u32,
+    color_attachment_count: u32,
+    color_blend_enable: [u8; 8],
+    color_blend_equation: [[u32; 6]; 8],
+    color_write_mask: [u8; 8],
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -707,6 +731,18 @@ struct AtriumDevice {
     deferred_ops: std::sync::Mutex<std::collections::HashMap<u64, VkResult>>,
     /// Monotonic generator for `VkDeferredOperationKHR` handles.
     next_deferred_op_id: std::sync::atomic::AtomicU64,
+    /// Per-pipeline executable metadata (`VK_KHR_pipeline_executable_properties`).
+    pipeline_executables: std::sync::Mutex<std::collections::HashMap<u64, Vec<PipelineExecutableMeta>>>,
+    /// Device-level `VK_EXT_depth_clamp_zero_one` active without `VK_EXT_depth_range_unrestricted`.
+    depth_clamp_zero_one: bool,
+}
+
+/// Bounded per-executable metadata stored for `VK_KHR_pipeline_executable_properties`.
+#[derive(Clone, Copy)]
+struct PipelineExecutableMeta {
+    stage: ash::vk::ShaderStageFlags,
+    name: &'static str,
+    description: &'static str,
 }
 
 /// ICD-side state for an unlinked or nested `VK_KHR_pipeline_library` RT pipeline.
@@ -720,6 +756,8 @@ struct AtriumRtPipelineLibrary {
     flags: u32,
     /// Max ray recursion depth across this library and nested libraries.
     max_ray_recursion_depth: u32,
+    /// True if any stage/pipeline node requested `robustBufferAccess` / `robustBufferAccess2`.
+    robust_buffer_access: bool,
 }
 
 /// ICD-side state for a `VkAccelerationStructureKHR`.
@@ -1962,6 +2000,20 @@ unsafe fn device_extensions_for(
         exts.push((b"VK_EXT_pageable_device_local_memory\0".as_slice(), 1));
         exts.push((b"VK_EXT_attachment_feedback_loop_layout\0".as_slice(), 1));
         exts.push((b"VK_EXT_depth_bias_control\0".as_slice(), 1));
+        exts.push((b"VK_EXT_robustness2\0".as_slice(), 1));
+        exts.push((b"VK_KHR_line_rasterization\0".as_slice(), 1));
+        exts.push((b"VK_EXT_line_rasterization\0".as_slice(), 1));
+        exts.push((b"VK_KHR_shader_clock\0".as_slice(), 1));
+        exts.push((b"VK_KHR_pipeline_executable_properties\0".as_slice(), 1));
+        exts.push((b"VK_EXT_extended_dynamic_state3\0".as_slice(), 2));
+        exts.push((b"VK_EXT_non_seamless_cube_map\0".as_slice(), 1));
+        exts.push((b"VK_EXT_depth_clamp_zero_one\0".as_slice(), 1));
+        exts.push((b"VK_EXT_shader_subgroup_vote\0".as_slice(), 1));
+        exts.push((b"VK_EXT_shader_subgroup_ballot\0".as_slice(), 1));
+        exts.push((b"VK_KHR_external_memory\0".as_slice(), 1));
+        exts.push((b"VK_KHR_external_semaphore\0".as_slice(), 1));
+        exts.push((b"VK_KHR_external_fence\0".as_slice(), 1));
+        exts.push((b"VK_EXT_subpass_merge_feedback\0".as_slice(), 2));
     }
     if caps.draw_indirect_count {
         exts.push((b"VK_KHR_shader_draw_parameters\0".as_slice(), 1));
@@ -1969,6 +2021,7 @@ unsafe fn device_extensions_for(
     }
     if caps.buffer_device_address {
         exts.push((b"VK_KHR_buffer_device_address\0".as_slice(), 1));
+        exts.push((b"VK_EXT_buffer_device_address\0".as_slice(), 2));
     }
     if caps.ray_query || caps.ray_tracing_pipeline {
         exts.push((b"VK_KHR_deferred_host_operations\0".as_slice(), 4));
@@ -3047,6 +3100,131 @@ unsafe fn validate_requested_device_features(
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
+                ST::PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceRobustness2FeaturesEXT.
+                    let r2 = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceRobustness2FeaturesEXT,
+                    );
+                    if (r2.robust_buffer_access2 != 0 && !caps.full_graphics)
+                        || r2.robust_image_access2 != 0
+                        || r2.null_descriptor != 0
+                    {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceLineRasterizationFeatures{KHR,EXT}.
+                    let lr = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceLineRasterizationFeaturesKHR,
+                    );
+                    if ((lr.rectangular_lines != 0 || lr.bresenham_lines != 0) && !caps.full_graphics)
+                        || lr.smooth_lines != 0
+                        || lr.stippled_rectangular_lines != 0
+                        || lr.stippled_bresenham_lines != 0
+                        || lr.stippled_smooth_lines != 0
+                    {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceShaderClockFeaturesKHR.
+                    let sc = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceShaderClockFeaturesKHR,
+                    );
+                    if (sc.shader_subgroup_clock != 0 || sc.shader_device_clock != 0)
+                        && !caps.full_graphics
+                    {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR.
+                    let pe = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR,
+                    );
+                    if pe.pipeline_executable_info != 0 && !caps.full_graphics {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceExtendedDynamicState3FeaturesEXT.
+                    let d3 = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
+                    );
+                    let any_supported = d3.extended_dynamic_state3_depth_clamp_enable != 0
+                        || d3.extended_dynamic_state3_polygon_mode != 0
+                        || d3.extended_dynamic_state3_logic_op_enable != 0
+                        || d3.extended_dynamic_state3_color_blend_enable != 0
+                        || d3.extended_dynamic_state3_color_blend_equation != 0
+                        || d3.extended_dynamic_state3_color_write_mask != 0
+                        || d3.extended_dynamic_state3_depth_clip_enable != 0
+                        || d3.extended_dynamic_state3_provoking_vertex_mode != 0
+                        || d3.extended_dynamic_state3_line_rasterization_mode != 0
+                        || d3.extended_dynamic_state3_depth_clip_negative_one_to_one != 0;
+                    let any_unsupported = d3.extended_dynamic_state3_tessellation_domain_origin != 0
+                        || d3.extended_dynamic_state3_rasterization_samples != 0
+                        || d3.extended_dynamic_state3_sample_mask != 0
+                        || d3.extended_dynamic_state3_alpha_to_coverage_enable != 0
+                        || d3.extended_dynamic_state3_alpha_to_one_enable != 0
+                        || d3.extended_dynamic_state3_rasterization_stream != 0
+                        || d3.extended_dynamic_state3_conservative_rasterization_mode != 0
+                        || d3.extended_dynamic_state3_extra_primitive_overestimation_size != 0
+                        || d3.extended_dynamic_state3_sample_locations_enable != 0
+                        || d3.extended_dynamic_state3_color_blend_advanced != 0
+                        || d3.extended_dynamic_state3_line_stipple_enable != 0
+                        || d3.extended_dynamic_state3_viewport_w_scaling_enable != 0
+                        || d3.extended_dynamic_state3_viewport_swizzle != 0
+                        || d3.extended_dynamic_state3_coverage_to_color_enable != 0
+                        || d3.extended_dynamic_state3_coverage_to_color_location != 0
+                        || d3.extended_dynamic_state3_coverage_modulation_mode != 0
+                        || d3.extended_dynamic_state3_coverage_modulation_table_enable != 0
+                        || d3.extended_dynamic_state3_coverage_modulation_table != 0
+                        || d3.extended_dynamic_state3_coverage_reduction_mode != 0
+                        || d3.extended_dynamic_state3_representative_fragment_test_enable != 0
+                        || d3.extended_dynamic_state3_shading_rate_image_enable != 0;
+                    if (any_supported && !caps.full_graphics) || any_unsupported {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT.
+                    let nsc = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT,
+                    );
+                    if nsc.non_seamless_cube_map != 0 && !caps.full_graphics {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceDepthClampZeroOneFeaturesEXT.
+                    let dc = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT,
+                    );
+                    if dc.depth_clamp_zero_one != 0 && !caps.full_graphics {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT.
+                    let smf = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceSubpassMergeFeedbackFeaturesEXT,
+                    );
+                    if smf.subpass_merge_feedback != 0 && !caps.full_graphics {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceBufferDeviceAddressFeaturesEXT.
+                    let bda = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceBufferDeviceAddressFeaturesEXT,
+                    );
+                    if ((bda.buffer_device_address != 0 || bda.buffer_device_address_capture_replay != 0)
+                        && !caps.buffer_device_address)
+                        || bda.buffer_device_address_multi_device != 0
+                    {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
                 ST::DEVICE_PRIVATE_DATA_CREATE_INFO => {
                     // SAFETY: sType identifies a caller-owned VkDevicePrivateDataCreateInfo.
                     let pdci = std::ptr::read_unaligned(node as *const ash::vk::DevicePrivateDataCreateInfo);
@@ -3305,6 +3483,9 @@ const ATRIUM_INSTANCE_ONLY_ENTRY_POINTS: &[&str] = &[
     "vkCreateDebugUtilsMessengerEXT",
     "vkDestroyDebugUtilsMessengerEXT",
     "vkSubmitDebugUtilsMessageEXT",
+    "vkCreateDebugReportCallbackEXT",
+    "vkDestroyDebugReportCallbackEXT",
+    "vkDebugReportMessageEXT",
 ];
 
 /// `vkGetDeviceProcAddr` — resolves device-level entry points.
@@ -4514,6 +4695,18 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkInstance, u32, u32, *const c_void), FnVoidPtr,
             >(vkSubmitDebugUtilsMessageEXT)),
+        "vkCreateDebugReportCallbackEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkInstance, *const c_void, *const c_void, *mut u64) -> VkResult, FnVoidPtr,
+            >(vkCreateDebugReportCallbackEXT)),
+        "vkDestroyDebugReportCallbackEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkInstance, u64, *const c_void), FnVoidPtr,
+            >(vkDestroyDebugReportCallbackEXT)),
+        "vkDebugReportMessageEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkInstance, u32, u32, u64, usize, i32, *const c_char, *const c_char), FnVoidPtr,
+            >(vkDebugReportMessageEXT)),
         "vkSetDebugUtilsObjectNameEXT" =>
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkDevice, *const c_void) -> VkResult, FnVoidPtr,
@@ -4650,6 +4843,66 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkDevice, u64) -> VkResult, FnVoidPtr,
             >(vkDeferredOperationJoinKHR)),
+        // Pipeline executable properties (VK_KHR_pipeline_executable_properties).
+        "vkGetPipelineExecutablePropertiesKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, *const c_void, *mut u32, *mut c_void) -> VkResult, FnVoidPtr,
+            >(vkGetPipelineExecutablePropertiesKHR)),
+        "vkGetPipelineExecutableStatisticsKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, *const c_void, *mut u32, *mut c_void) -> VkResult, FnVoidPtr,
+            >(vkGetPipelineExecutableStatisticsKHR)),
+        "vkGetPipelineExecutableInternalRepresentationsKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, *const c_void, *mut u32, *mut c_void) -> VkResult, FnVoidPtr,
+            >(vkGetPipelineExecutableInternalRepresentationsKHR)),
+        // Line rasterization & extended dynamic state 3 (VK_KHR_line_rasterization, VK_EXT_extended_dynamic_state3).
+        "vkCmdSetLineStipple" |
+        "vkCmdSetLineStippleKHR" |
+        "vkCmdSetLineStippleEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32, u16), FnVoidPtr,
+            >(vkCmdSetLineStipple)),
+        "vkCmdSetPolygonModeEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32), FnVoidPtr,
+            >(vkCmdSetPolygonModeEXT)),
+        "vkCmdSetDepthClampEnableEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32), FnVoidPtr,
+            >(vkCmdSetDepthClampEnableEXT)),
+        "vkCmdSetDepthClipEnableEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32), FnVoidPtr,
+            >(vkCmdSetDepthClipEnableEXT)),
+        "vkCmdSetDepthClipNegativeOneToOneEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32), FnVoidPtr,
+            >(vkCmdSetDepthClipNegativeOneToOneEXT)),
+        "vkCmdSetProvokingVertexModeEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32), FnVoidPtr,
+            >(vkCmdSetProvokingVertexModeEXT)),
+        "vkCmdSetLogicOpEnableEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32), FnVoidPtr,
+            >(vkCmdSetLogicOpEnableEXT)),
+        "vkCmdSetColorBlendEnableEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32, u32, *const u32), FnVoidPtr,
+            >(vkCmdSetColorBlendEnableEXT)),
+        "vkCmdSetColorBlendEquationEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32, u32, *const ash::vk::ColorBlendEquationEXT), FnVoidPtr,
+            >(vkCmdSetColorBlendEquationEXT)),
+        "vkCmdSetColorWriteMaskEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32, u32, *const u32), FnVoidPtr,
+            >(vkCmdSetColorWriteMaskEXT)),
+        "vkCmdSetLineRasterizationModeEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32), FnVoidPtr,
+            >(vkCmdSetLineRasterizationModeEXT)),
         _ => None,
     }
 }
@@ -6016,6 +6269,34 @@ unsafe fn populate_properties2_pnext(
                     ..Default::default()
                 });
             }
+            ST::PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceRobustness2PropertiesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceRobustness2PropertiesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT,
+                    p_next: next,
+                    robust_storage_buffer_access_size_alignment: 4,
+                    robust_uniform_buffer_access_size_alignment: 4,
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_KHR => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceLineRasterizationProperties{KHR,EXT} node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceLineRasterizationPropertiesKHR {
+                    s_type: ST::PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES_KHR,
+                    p_next: next,
+                    line_sub_pixel_precision_bits: 8,
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceExtendedDynamicState3PropertiesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceExtendedDynamicState3PropertiesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT,
+                    p_next: next,
+                    dynamic_primitive_topology_unrestricted: if caps.full_graphics { VK_TRUE } else { VK_FALSE },
+                    ..Default::default()
+                });
+            }
             _ => {}
         });
     }
@@ -6744,6 +7025,106 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                     ..Default::default()
                 });
             }
+            ST::PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceRobustness2FeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceRobustness2FeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+                    p_next: next,
+                    robust_buffer_access2: vk_bool(caps.full_graphics),
+                    robust_image_access2: VK_FALSE,
+                    null_descriptor: VK_FALSE,
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceLineRasterizationFeatures{KHR,EXT} node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceLineRasterizationFeaturesKHR {
+                    s_type: ST::PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_KHR,
+                    p_next: next,
+                    rectangular_lines: vk_bool(caps.full_graphics),
+                    bresenham_lines: vk_bool(caps.full_graphics),
+                    smooth_lines: VK_FALSE,
+                    stippled_rectangular_lines: VK_FALSE,
+                    stippled_bresenham_lines: VK_FALSE,
+                    stippled_smooth_lines: VK_FALSE,
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceShaderClockFeaturesKHR node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceShaderClockFeaturesKHR {
+                    s_type: ST::PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR,
+                    p_next: next,
+                    shader_subgroup_clock: vk_bool(caps.full_graphics),
+                    shader_device_clock: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR => {
+                // SAFETY: sType identifies a writable VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR {
+                    s_type: ST::PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
+                    p_next: next,
+                    pipeline_executable_info: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceExtendedDynamicState3FeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
+                    p_next: next,
+                    extended_dynamic_state3_depth_clamp_enable: vk_bool(caps.full_graphics),
+                    extended_dynamic_state3_polygon_mode: vk_bool(caps.full_graphics),
+                    extended_dynamic_state3_logic_op_enable: vk_bool(caps.full_graphics),
+                    extended_dynamic_state3_color_blend_enable: vk_bool(caps.full_graphics),
+                    extended_dynamic_state3_color_blend_equation: vk_bool(caps.full_graphics),
+                    extended_dynamic_state3_color_write_mask: vk_bool(caps.full_graphics),
+                    extended_dynamic_state3_depth_clip_enable: vk_bool(caps.full_graphics),
+                    extended_dynamic_state3_provoking_vertex_mode: vk_bool(caps.full_graphics),
+                    extended_dynamic_state3_line_rasterization_mode: vk_bool(caps.full_graphics),
+                    extended_dynamic_state3_depth_clip_negative_one_to_one: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_NON_SEAMLESS_CUBE_MAP_FEATURES_EXT,
+                    p_next: next,
+                    non_seamless_cube_map: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceDepthClampZeroOneFeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT,
+                    p_next: next,
+                    depth_clamp_zero_one: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceSubpassMergeFeedbackFeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceSubpassMergeFeedbackFeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_SUBPASS_MERGE_FEEDBACK_FEATURES_EXT,
+                    p_next: next,
+                    subpass_merge_feedback: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceBufferDeviceAddressFeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceBufferDeviceAddressFeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT,
+                    p_next: next,
+                    buffer_device_address: vk_bool(caps.buffer_device_address),
+                    buffer_device_address_capture_replay: vk_bool(caps.buffer_device_address),
+                    buffer_device_address_multi_device: VK_FALSE,
+                    ..Default::default()
+                });
+            }
             _ => {}
         });
     }
@@ -6950,11 +7331,102 @@ unsafe fn extract_device_robust_buffer_access(p_create_info: *const c_void) -> b
                 if f2.features.robust_buffer_access != 0 {
                     enabled = true;
                 }
+            } else if s_type == ash::vk::StructureType::PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT {
+                let r2 = std::ptr::read_unaligned(
+                    node as *const ash::vk::PhysicalDeviceRobustness2FeaturesEXT,
+                );
+                if r2.robust_buffer_access2 != 0 {
+                    enabled = true;
+                }
             }
             VK_SUCCESS
         })
     };
     enabled
+}
+
+unsafe fn extract_device_depth_clamp_zero_one(
+    p_create_info: *const c_void,
+    full_graphics: bool,
+) -> bool {
+    if !full_graphics || p_create_info.is_null() {
+        return false;
+    }
+    // SAFETY: caller provides a readable VkDeviceCreateInfo.
+    let info = unsafe { std::ptr::read_unaligned(p_create_info as *const ash::vk::DeviceCreateInfo) };
+    let mut unrestricted_enabled = false;
+    if info.enabled_extension_count > 0 && !info.pp_enabled_extension_names.is_null() {
+        for i in 0..info.enabled_extension_count as usize {
+            // SAFETY: `pp_enabled_extension_names` holds `enabled_extension_count` C string pointers.
+            let p = unsafe { *info.pp_enabled_extension_names.add(i) };
+            if let Some(name) = unsafe { read_bounded_ext_name(p) } {
+                if name == b"VK_EXT_depth_range_unrestricted\0" {
+                    unrestricted_enabled = true;
+                    break;
+                }
+            }
+        }
+    }
+    if unrestricted_enabled {
+        return false;
+    }
+    let mut dc01 = false;
+    // SAFETY: `info.p_next` is null or a caller-owned Vulkan pNext chain.
+    let _ = unsafe {
+        for_each_pnext_const(info.p_next, |s_type, node| {
+            if s_type == ash::vk::StructureType::PHYSICAL_DEVICE_DEPTH_CLAMP_ZERO_ONE_FEATURES_EXT {
+                let dc = std::ptr::read_unaligned(
+                    node as *const ash::vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT,
+                );
+                if dc.depth_clamp_zero_one != 0 {
+                    dc01 = true;
+                }
+            }
+            VK_SUCCESS
+        })
+    };
+    dc01
+}
+
+const MAX_PIPELINE_EXECUTABLES: usize = 8192;
+
+fn record_pipeline_executables(dev: &AtriumDevice, handle: u64, stages_mask: u32) {
+    let mut recs = Vec::new();
+    let candidates = [
+        (ash::vk::ShaderStageFlags::VERTEX, "vertex", "Atrium RDNA4 vertex stage"),
+        (ash::vk::ShaderStageFlags::FRAGMENT, "fragment", "Atrium RDNA4 fragment stage"),
+        (ash::vk::ShaderStageFlags::COMPUTE, "compute", "Atrium RDNA4 compute stage"),
+        (ash::vk::ShaderStageFlags::RAYGEN_KHR, "raygen", "Atrium RDNA4 raygen stage"),
+        (ash::vk::ShaderStageFlags::ANY_HIT_KHR, "any_hit", "Atrium RDNA4 any-hit stage"),
+        (ash::vk::ShaderStageFlags::CLOSEST_HIT_KHR, "closest_hit", "Atrium RDNA4 closest-hit stage"),
+        (ash::vk::ShaderStageFlags::MISS_KHR, "miss", "Atrium RDNA4 miss stage"),
+        (ash::vk::ShaderStageFlags::INTERSECTION_KHR, "intersection", "Atrium RDNA4 intersection stage"),
+        (ash::vk::ShaderStageFlags::CALLABLE_KHR, "callable", "Atrium RDNA4 callable stage"),
+    ];
+    for (stage, name, description) in candidates {
+        if (stages_mask & stage.as_raw()) != 0 {
+            recs.push(PipelineExecutableMeta { stage, name, description });
+        }
+    }
+    if recs.is_empty() {
+        recs.push(PipelineExecutableMeta {
+            stage: ash::vk::ShaderStageFlags::ALL,
+            name: "pipeline",
+            description: "Atrium RDNA4 pipeline executable",
+        });
+    }
+    if let Ok(mut map) = dev.pipeline_executables.lock() {
+        if map.len() < MAX_PIPELINE_EXECUTABLES || map.contains_key(&handle) {
+            map.insert(handle, recs);
+        }
+    }
+}
+
+fn copy_vk_desc_str(dst: &mut [c_char; 256], s: &str) {
+    dst.fill(0);
+    for (d, b) in dst.iter_mut().take(255).zip(s.bytes()) {
+        *d = b as c_char;
+    }
 }
 
 unsafe fn extract_pipeline_robust_buffer_access(
@@ -7048,6 +7520,13 @@ pub unsafe extern "C" fn vkCreateDevice(
 
     // SAFETY: `p_create_info` is null or a live `VkDeviceCreateInfo` validated above.
     let device_robust_buffer_access = unsafe { extract_device_robust_buffer_access(p_create_info) };
+    // SAFETY: `p_create_info` is null or a live `VkDeviceCreateInfo` validated above.
+    let device_depth_clamp_zero_one = unsafe {
+        extract_device_depth_clamp_zero_one(
+            p_create_info,
+            instance_extended_caps(inst_ptr).full_graphics,
+        )
+    };
 
     let mut dev = Box::new(AtriumDevice {
         loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -7113,6 +7592,8 @@ pub unsafe extern "C" fn vkCreateDevice(
         private_data:        std::sync::Mutex::new(std::collections::HashMap::new()),
         deferred_ops:        std::sync::Mutex::new(std::collections::HashMap::new()),
         next_deferred_op_id: std::sync::atomic::AtomicU64::new(1),
+        pipeline_executables: std::sync::Mutex::new(std::collections::HashMap::new()),
+        depth_clamp_zero_one: device_depth_clamp_zero_one,
         descriptor_set_layouts: std::sync::Mutex::new(std::collections::HashMap::new()),
         query_pools:         std::sync::Mutex::new(std::collections::HashMap::new()),
         next_query_pool_id:  std::sync::atomic::AtomicU64::new(1),
@@ -7525,6 +8006,14 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
             let static_vp = unsafe { extract_static_pipeline_viewport(info) };
             // SAFETY: `info` is live for this call.
             let static_dyn = unsafe { extract_static_pipeline_dyn_state(info) };
+            let stages_mask = if info.stage_count > 0 && !info.p_stages.is_null() {
+                (0..info.stage_count as usize).fold(0u32, |m, s| {
+                    // SAFETY: `info.p_stages` holds `info.stage_count` initialized entries.
+                    m | unsafe { (&*info.p_stages.add(s)).stage.as_raw() }
+                })
+            } else {
+                0
+            };
             let record_static_vp = |handle: u64| {
                 if static_vp.viewport.is_some() || static_vp.scissor.is_some() {
                     if let Ok(mut svp) = dev.static_viewports.lock() {
@@ -7534,6 +8023,7 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
                 if let Ok(mut sds) = dev.static_dyn_states.lock() {
                     sds.insert(handle, static_dyn);
                 }
+                record_pipeline_executables(dev, handle, stages_mask);
             };
             if let Ok(mut pipelines) = dev.pipelines.lock() {
                 if let Some(existing_id) = pipelines.acquire_live(&key_hash) {
@@ -7695,6 +8185,14 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
                 let static_vp = unsafe { extract_static_pipeline_viewport(info) };
                 // SAFETY: `info` is live for this call.
                 let static_dyn = unsafe { extract_static_pipeline_dyn_state(info) };
+                let stages_mask = if info.stage_count > 0 && !info.p_stages.is_null() {
+                    (0..info.stage_count as usize).fold(0u32, |m, s| {
+                        // SAFETY: `info.p_stages` holds `info.stage_count` initialized entries.
+                        m | unsafe { (&*info.p_stages.add(s)).stage.as_raw() }
+                    })
+                } else {
+                    0
+                };
                 let record_static_vp = |handle: u64| {
                     if static_vp.viewport.is_some() || static_vp.scissor.is_some() {
                         if let Ok(mut svp) = dev.static_viewports.lock() {
@@ -7704,6 +8202,7 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
                     if let Ok(mut sds) = dev.static_dyn_states.lock() {
                         sds.insert(handle, static_dyn);
                     }
+                    record_pipeline_executables(dev, handle, stages_mask);
                 };
                 if let Ok(mut pipelines) = dev.pipelines.lock() {
                     if let Some(existing_id) = pipelines.acquire_live(&key_hash) {
@@ -8450,8 +8949,9 @@ unsafe fn build_tier2_pipeline_blob(
         let mut provoking_vertex_last = false;
         let mut depth_bias_representation: u8 = 0;
         let mut depth_bias_exact = false;
+        let mut line_rasterization_mode: u8 = 0;
         // SAFETY: `rs.p_next` is null or a caller-owned Vulkan pNext chain.
-        let _ = unsafe {
+        let pnext_rc = unsafe {
             for_each_pnext_const(rs.p_next, |s_type, node| {
                 if s_type == ash::vk::StructureType::PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT {
                     // SAFETY: sType identifies a readable VkPipelineRasterizationDepthClipStateCreateInfoEXT.
@@ -8477,15 +8977,34 @@ unsafe fn build_tier2_pipeline_blob(
                         _ => 0,
                     };
                     depth_bias_exact = dbr.depth_bias_exact != 0;
+                } else if s_type == ash::vk::StructureType::PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR {
+                    // SAFETY: sType identifies a readable VkPipelineRasterizationLineStateCreateInfoKHR.
+                    let ls = std::ptr::read_unaligned(
+                        node as *const ash::vk::PipelineRasterizationLineStateCreateInfoKHR,
+                    );
+                    if ls.stippled_line_enable != 0 {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    line_rasterization_mode = match ls.line_rasterization_mode {
+                        ash::vk::LineRasterizationModeKHR::DEFAULT => 0,
+                        ash::vk::LineRasterizationModeKHR::RECTANGULAR => 1,
+                        ash::vk::LineRasterizationModeKHR::BRESENHAM => 2,
+                        _ => return VK_ERROR_FEATURE_NOT_PRESENT,
+                    };
                 }
                 VK_SUCCESS
             })
         };
+        if pnext_rc != VK_SUCCESS {
+            return None;
+        }
+        let depth_clamp_zero_one = dev.depth_clamp_zero_one;
         if matches!(cull_mode, Tier2CullMode::None)
             && matches!(front_face, Tier2FrontFace::CounterClockwise)
             && matches!(polygon_mode, aqueduct_gpu::Tier2PolygonMode::Fill)
             && !rasterizer_discard
             && !depth_clamp_enable
+            && !depth_clamp_zero_one
             && depth_clip_enable.is_none()
             && !provoking_vertex_last
             && !depth_bias_enable
@@ -8494,6 +9013,7 @@ unsafe fn build_tier2_pipeline_blob(
             && depth_bias_slope_factor == 0.0
             && depth_bias_representation == 0
             && !depth_bias_exact
+            && line_rasterization_mode == 0
         {
             None
         } else {
@@ -8508,6 +9028,8 @@ unsafe fn build_tier2_pipeline_blob(
                 provoking_vertex_last,
                 depth_bias_representation,
                 depth_bias_exact,
+                line_rasterization_mode,
+                depth_clamp_zero_one,
             })
         }
     };
@@ -8770,6 +9292,7 @@ unsafe fn extract_static_pipeline_dyn_state(
 ) -> StaticPipelineDynState {
     const MAX_DYN_STATES: u32 = 64;
     let mut dyn_mask = 0u32;
+    let mut dyn_mask_eds3 = 0u32;
     if !info.p_dynamic_state.is_null() {
         // SAFETY: `p_dynamic_state` points to a caller-owned `VkPipelineDynamicStateCreateInfo`.
         let ds = unsafe { &*info.p_dynamic_state };
@@ -8811,6 +9334,39 @@ unsafe fn extract_static_pipeline_dyn_state(
                     ash::vk::DynamicState::COLOR_WRITE_ENABLE_EXT => {
                         dyn_mask |= EXT_DYN_COLOR_WRITE_ENABLE
                     }
+                    ash::vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE => {
+                        dyn_mask |= EXT_DYN_VERTEX_BINDING_STRIDE
+                    }
+                    ash::vk::DynamicState::POLYGON_MODE_EXT => {
+                        dyn_mask_eds3 |= EXT_DYN3_POLYGON_MODE
+                    }
+                    ash::vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT => {
+                        dyn_mask_eds3 |= EXT_DYN3_DEPTH_CLAMP_ENABLE
+                    }
+                    ash::vk::DynamicState::DEPTH_CLIP_ENABLE_EXT => {
+                        dyn_mask_eds3 |= EXT_DYN3_DEPTH_CLIP_ENABLE
+                    }
+                    ash::vk::DynamicState::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT => {
+                        dyn_mask_eds3 |= EXT_DYN3_DEPTH_CLIP_NEG_ONE_TO_ONE
+                    }
+                    ash::vk::DynamicState::PROVOKING_VERTEX_MODE_EXT => {
+                        dyn_mask_eds3 |= EXT_DYN3_PROVOKING_VERTEX_MODE
+                    }
+                    ash::vk::DynamicState::LOGIC_OP_ENABLE_EXT => {
+                        dyn_mask_eds3 |= EXT_DYN3_LOGIC_OP_ENABLE
+                    }
+                    ash::vk::DynamicState::COLOR_BLEND_ENABLE_EXT => {
+                        dyn_mask_eds3 |= EXT_DYN3_COLOR_BLEND_ENABLE
+                    }
+                    ash::vk::DynamicState::COLOR_BLEND_EQUATION_EXT => {
+                        dyn_mask_eds3 |= EXT_DYN3_COLOR_BLEND_EQUATION
+                    }
+                    ash::vk::DynamicState::COLOR_WRITE_MASK_EXT => {
+                        dyn_mask_eds3 |= EXT_DYN3_COLOR_WRITE_MASK
+                    }
+                    ash::vk::DynamicState::LINE_RASTERIZATION_MODE_EXT => {
+                        dyn_mask_eds3 |= EXT_DYN3_LINE_RASTERIZATION_MODE
+                    }
                     _ => {}
                 }
             }
@@ -8818,17 +9374,53 @@ unsafe fn extract_static_pipeline_dyn_state(
     }
     // SAFETY: `info` is live for this call.
     let color_write_enable_mask = unsafe { extract_color_write_enable_mask(info) }.unwrap_or(u32::MAX);
+    let mut depth_clip_enable: u32 = 2; // sentinel: derive from !depth_clamp_enable
+    let mut provoking_vertex_mode: u32 = 0;
+    let mut line_rasterization_mode: u32 = 0;
     let (
         cull_mode,
         front_face,
         rasterizer_discard_enable,
         depth_bias_enable,
         depth_bias,
+        polygon_mode,
+        depth_clamp_enable,
     ) = if info.p_rasterization_state.is_null() {
-        (0u32, 0u32, 0u32, 0u32, [0.0f32; 3])
+        (0u32, 0u32, 0u32, 0u32, [0.0f32; 3], 0u32, 0u32)
     } else {
         // SAFETY: `p_rasterization_state` points to a valid `VkPipelineRasterizationStateCreateInfo`.
         let rs = unsafe { &*info.p_rasterization_state };
+        // SAFETY: `rs.p_next` is null or a caller-owned pNext chain.
+        let _ = unsafe {
+            for_each_pnext_const(rs.p_next, |s_type, node| {
+                if s_type == ash::vk::StructureType::PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT {
+                    let dc = std::ptr::read_unaligned(
+                        node as *const ash::vk::PipelineRasterizationDepthClipStateCreateInfoEXT,
+                    );
+                    depth_clip_enable = u32::from(dc.depth_clip_enable != 0);
+                } else if s_type == ash::vk::StructureType::PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT {
+                    let pv = std::ptr::read_unaligned(
+                        node as *const ash::vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT,
+                    );
+                    provoking_vertex_mode =
+                        if pv.provoking_vertex_mode == ash::vk::ProvokingVertexModeEXT::LAST_VERTEX {
+                            1
+                        } else {
+                            0
+                        };
+                } else if s_type == ash::vk::StructureType::PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_KHR {
+                    let ls = std::ptr::read_unaligned(
+                        node as *const ash::vk::PipelineRasterizationLineStateCreateInfoKHR,
+                    );
+                    line_rasterization_mode = match ls.line_rasterization_mode {
+                        ash::vk::LineRasterizationModeKHR::RECTANGULAR => 1,
+                        ash::vk::LineRasterizationModeKHR::BRESENHAM => 2,
+                        _ => 0,
+                    };
+                }
+                VK_SUCCESS
+            })
+        };
         (
             rs.cull_mode.as_raw(),
             rs.front_face.as_raw() as u32,
@@ -8839,8 +9431,59 @@ unsafe fn extract_static_pipeline_dyn_state(
                 rs.depth_bias_clamp,
                 rs.depth_bias_slope_factor,
             ],
+            match rs.polygon_mode {
+                ash::vk::PolygonMode::LINE => 1u32,
+                ash::vk::PolygonMode::POINT => 2u32,
+                _ => 0u32,
+            },
+            u32::from(rs.depth_clamp_enable != 0),
         )
     };
+    let mut depth_clip_negative_one_to_one = 0u32;
+    if !info.p_viewport_state.is_null() {
+        // SAFETY: `p_viewport_state` is non-null and borrows a caller-owned create info.
+        let vp_ci = unsafe { &*info.p_viewport_state };
+        // SAFETY: `vp_ci.p_next` is null or a caller-owned pNext chain.
+        let _ = unsafe {
+            for_each_pnext_const(vp_ci.p_next, |s_type, node| {
+                if s_type == ash::vk::StructureType::PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT {
+                    let dcc = std::ptr::read_unaligned(
+                        node as *const ash::vk::PipelineViewportDepthClipControlCreateInfoEXT,
+                    );
+                    depth_clip_negative_one_to_one = u32::from(dcc.negative_one_to_one != 0);
+                }
+                VK_SUCCESS
+            })
+        };
+    }
+    let mut logic_op_enable = 0u32;
+    let mut color_attachment_count = 0u32;
+    let mut color_blend_enable = [0u8; 8];
+    let mut color_blend_equation = [[0u32; 6]; 8];
+    let mut color_write_mask = [0xfu8; 8];
+    if !info.p_color_blend_state.is_null() {
+        // SAFETY: `p_color_blend_state` is non-null and valid for this call.
+        let cb_ci = unsafe { &*info.p_color_blend_state };
+        logic_op_enable = u32::from(cb_ci.logic_op_enable != 0);
+        if cb_ci.attachment_count > 0 && !cb_ci.p_attachments.is_null() {
+            let n = (cb_ci.attachment_count as usize).min(8);
+            color_attachment_count = n as u32;
+            for i in 0..n {
+                // SAFETY: `p_attachments` holds at least `n` initialized entries.
+                let att = unsafe { &*cb_ci.p_attachments.add(i) };
+                color_blend_enable[i] = u8::from(att.blend_enable != 0);
+                color_blend_equation[i] = [
+                    att.src_color_blend_factor.as_raw() as u32,
+                    att.dst_color_blend_factor.as_raw() as u32,
+                    att.color_blend_op.as_raw() as u32,
+                    att.src_alpha_blend_factor.as_raw() as u32,
+                    att.dst_alpha_blend_factor.as_raw() as u32,
+                    att.alpha_blend_op.as_raw() as u32,
+                ];
+                color_write_mask[i] = (att.color_write_mask.as_raw() & 0xf) as u8;
+            }
+        }
+    }
     let (topology, primitive_restart_enable) = if info.p_input_assembly_state.is_null() {
         (ash::vk::PrimitiveTopology::TRIANGLE_LIST.as_raw() as u32, 0u32)
     } else {
@@ -8883,6 +9526,18 @@ unsafe fn extract_static_pipeline_dyn_state(
             stencil_front_reference: 0,
             stencil_back_reference: 0,
             color_write_enable_mask,
+            dyn_mask_eds3,
+            polygon_mode,
+            depth_clamp_enable,
+            depth_clip_enable,
+            depth_clip_negative_one_to_one,
+            provoking_vertex_mode,
+            logic_op_enable,
+            line_rasterization_mode,
+            color_attachment_count,
+            color_blend_enable,
+            color_blend_equation,
+            color_write_mask,
         }
     } else {
         // SAFETY: `p_depth_stencil_state` points to a valid `VkPipelineDepthStencilStateCreateInfo`.
@@ -8910,6 +9565,18 @@ unsafe fn extract_static_pipeline_dyn_state(
             stencil_front_reference: ds.front.reference,
             stencil_back_reference: ds.back.reference,
             color_write_enable_mask,
+            dyn_mask_eds3,
+            polygon_mode,
+            depth_clamp_enable,
+            depth_clip_enable,
+            depth_clip_negative_one_to_one,
+            provoking_vertex_mode,
+            logic_op_enable,
+            line_rasterization_mode,
+            color_attachment_count,
+            color_blend_enable,
+            color_blend_equation,
+            color_write_mask,
         }
     }
 }
@@ -9026,6 +9693,83 @@ fn emit_static_pipeline_dyn_state(
             &sds.color_write_enable_mask.to_le_bytes(),
         );
     }
+    if (dm & EXT_DYN_VERTEX_BINDING_STRIDE) == 0 {
+        let _ = cb.frame.push(
+            FrameOp::SetExtDynState3,
+            &[aqueduct_gpu::opcodes::ext_dyn3::CLEAR_VERTEX_BINDING_STRIDES],
+        );
+    }
+    let dm3 = sds.dyn_mask_eds3;
+    let push_u32 = |cb: &mut AtriumCommandBuffer, tag: u8, val: u32| {
+        let mut body = [0u8; 5];
+        body[0] = tag;
+        body[1..5].copy_from_slice(&val.to_le_bytes());
+        let _ = cb.frame.push(FrameOp::SetExtDynState3, &body);
+    };
+    if (dm3 & EXT_DYN3_POLYGON_MODE) == 0 {
+        push_u32(cb, aqueduct_gpu::opcodes::ext_dyn3::POLYGON_MODE, sds.polygon_mode);
+    }
+    if (dm3 & EXT_DYN3_DEPTH_CLAMP_ENABLE) == 0 {
+        push_u32(cb, aqueduct_gpu::opcodes::ext_dyn3::DEPTH_CLAMP_ENABLE, sds.depth_clamp_enable);
+    }
+    if (dm3 & EXT_DYN3_DEPTH_CLIP_ENABLE) == 0 {
+        push_u32(cb, aqueduct_gpu::opcodes::ext_dyn3::DEPTH_CLIP_ENABLE, sds.depth_clip_enable);
+    }
+    if (dm3 & EXT_DYN3_DEPTH_CLIP_NEG_ONE_TO_ONE) == 0 {
+        push_u32(
+            cb,
+            aqueduct_gpu::opcodes::ext_dyn3::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE,
+            sds.depth_clip_negative_one_to_one,
+        );
+    }
+    if (dm3 & EXT_DYN3_PROVOKING_VERTEX_MODE) == 0 {
+        push_u32(
+            cb,
+            aqueduct_gpu::opcodes::ext_dyn3::PROVOKING_VERTEX_MODE,
+            sds.provoking_vertex_mode,
+        );
+    }
+    if (dm3 & EXT_DYN3_LOGIC_OP_ENABLE) == 0 {
+        push_u32(cb, aqueduct_gpu::opcodes::ext_dyn3::LOGIC_OP_ENABLE, sds.logic_op_enable);
+    }
+    if (dm3 & EXT_DYN3_LINE_RASTERIZATION_MODE) == 0 {
+        push_u32(
+            cb,
+            aqueduct_gpu::opcodes::ext_dyn3::LINE_RASTERIZATION_MODE,
+            sds.line_rasterization_mode,
+        );
+    }
+    let att_cnt = (sds.color_attachment_count as usize).min(8);
+    if att_cnt > 0 {
+        if (dm3 & EXT_DYN3_COLOR_BLEND_ENABLE) == 0 {
+            let mut body = Vec::with_capacity(9 + att_cnt);
+            body.push(aqueduct_gpu::opcodes::ext_dyn3::COLOR_BLEND_ENABLE);
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&(att_cnt as u32).to_le_bytes());
+            body.extend_from_slice(&sds.color_blend_enable[..att_cnt]);
+            let _ = cb.frame.push(FrameOp::SetExtDynState3, &body);
+        }
+        if (dm3 & EXT_DYN3_COLOR_BLEND_EQUATION) == 0 {
+            let mut body = Vec::with_capacity(9 + att_cnt * 24);
+            body.push(aqueduct_gpu::opcodes::ext_dyn3::COLOR_BLEND_EQUATION);
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&(att_cnt as u32).to_le_bytes());
+            for eq in &sds.color_blend_equation[..att_cnt] {
+                for w in eq {
+                    body.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            let _ = cb.frame.push(FrameOp::SetExtDynState3, &body);
+        }
+        if (dm3 & EXT_DYN3_COLOR_WRITE_MASK) == 0 {
+            let mut body = Vec::with_capacity(9 + att_cnt);
+            body.push(aqueduct_gpu::opcodes::ext_dyn3::COLOR_WRITE_MASK);
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&(att_cnt as u32).to_le_bytes());
+            body.extend_from_slice(&sds.color_write_mask[..att_cnt]);
+            let _ = cb.frame.push(FrameOp::SetExtDynState3, &body);
+        }
+    }
 }
 
 fn convert_vk_blend_factor(f: ash::vk::BlendFactor) -> aqueduct_gpu::Tier2BlendFactor {
@@ -9130,6 +9874,9 @@ pub unsafe extern "C" fn vkDestroyPipeline(
     if let Ok(mut sds) = dev.static_dyn_states.lock() {
         sds.remove(&pipeline);
     }
+    if let Ok(mut pe) = dev.pipeline_executables.lock() {
+        pe.remove(&pipeline);
+    }
     let id = dev.pipelines.lock().ok().and_then(|mut p| p.remove(pipeline));
     // SAFETY: `dev.instance` is null or borrows the live owning AtriumInstance.
     if let (Some(id), Some(inst)) = (id, unsafe { dev.instance.as_ref() }) {
@@ -9179,6 +9926,18 @@ pub unsafe extern "C" fn vkAllocateMemory(
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             priority = mp.priority;
+        } else if s_type == ash::vk::StructureType::EXPORT_MEMORY_ALLOCATE_INFO {
+            // SAFETY: sType identifies a caller-owned VkExportMemoryAllocateInfo node.
+            let em = std::ptr::read_unaligned(node as *const ash::vk::ExportMemoryAllocateInfo);
+            if em.handle_types.as_raw() != 0 {
+                return ash::vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.as_raw();
+            }
+        } else if s_type == ash::vk::StructureType::IMPORT_MEMORY_FD_INFO_KHR {
+            // SAFETY: sType identifies a caller-owned VkImportMemoryFdInfoKHR node.
+            let im = std::ptr::read_unaligned(node as *const ash::vk::ImportMemoryFdInfoKHR);
+            if im.handle_type.as_raw() != 0 {
+                return ash::vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.as_raw();
+            }
         }
         VK_SUCCESS
     });
@@ -9580,16 +10339,27 @@ pub unsafe extern "C" fn vkCreateBuffer(
     let mut usage = std::ptr::read_unaligned(bytes.add(32) as *const u32);
     // SAFETY: `p_create_info` pNext at offset 8 is null or a caller-owned pNext chain.
     let ci_p_next = std::ptr::read_unaligned(bytes.add(8) as *const *const c_void);
-    let _ = for_each_pnext_const(ci_p_next, |s_type, node| {
+    let pnext_rc = for_each_pnext_const(ci_p_next, |s_type, node| {
         if s_type == ash::vk::StructureType::BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR {
             // SAFETY: sType identifies a readable VkBufferUsageFlags2CreateInfoKHR.
             let u2 = std::ptr::read_unaligned(
                 node as *const ash::vk::BufferUsageFlags2CreateInfoKHR,
             );
             usage = u2.usage.as_raw() as u32;
+        } else if s_type == ash::vk::StructureType::EXTERNAL_MEMORY_BUFFER_CREATE_INFO {
+            // SAFETY: sType identifies a readable VkExternalMemoryBufferCreateInfo.
+            let emb = std::ptr::read_unaligned(
+                node as *const ash::vk::ExternalMemoryBufferCreateInfo,
+            );
+            if emb.handle_types.as_raw() != 0 {
+                return ash::vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.as_raw();
+            }
         }
         VK_SUCCESS
     });
+    if pnext_rc != VK_SUCCESS {
+        return pnext_rc;
+    }
     if size == 0 { return VK_ERROR_INITIALIZATION_FAILED; }
 
     let handle = dev
@@ -10015,10 +10785,24 @@ pub unsafe extern "C" fn vkCmdBindVertexBuffers2(
     binding_count:  u32,
     p_buffers:      *const u64,
     p_offsets:      *const u64,
-    _p_sizes:       *const u64, /* per-buffer size — ignored (tier-1 doesn't bound-check) */
-    _p_strides:     *const u64, /* per-buffer stride — ignored (pipeline already declares stride) */
+    _p_sizes:       *const u64,
+    p_strides:      *const u64,
 ) {
-    vkCmdBindVertexBuffers(command_buffer, first_binding, binding_count, p_buffers, p_offsets)
+    vkCmdBindVertexBuffers(command_buffer, first_binding, binding_count, p_buffers, p_offsets);
+    if !p_strides.is_null() && binding_count > 0 && binding_count <= 32 {
+        let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+        cb.has_ext_dyn_state = true;
+        let mut body = Vec::with_capacity(9 + (binding_count as usize) * 4);
+        body.push(aqueduct_gpu::opcodes::ext_dyn3::VERTEX_BINDING_STRIDE);
+        body.extend_from_slice(&first_binding.to_le_bytes());
+        body.extend_from_slice(&binding_count.to_le_bytes());
+        for i in 0..binding_count as usize {
+            // SAFETY: `p_strides` holds `binding_count` initialized `VkDeviceSize` values.
+            let stride = unsafe { std::ptr::read_unaligned(p_strides.add(i)) };
+            body.extend_from_slice(&(stride.min(u64::from(u32::MAX)) as u32).to_le_bytes());
+        }
+        let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetExtDynState3, &body);
+    }
 }
 
 // Every extended-dynamic-state setter that tier-2 honours
@@ -10208,6 +10992,182 @@ pub unsafe extern "C" fn vkCmdSetColorWriteEnableEXT(
     }
     cb.has_ext_dyn_state = true;
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetColorWriteEnable, &mask.to_le_bytes());
+}
+
+unsafe fn push_eds3_u32(command_buffer: VkCommandBuffer, tag: u8, val: u32) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
+    let mut body = [0u8; 5];
+    body[0] = tag;
+    body[1..5].copy_from_slice(&val.to_le_bytes());
+    let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetExtDynState3, &body);
+}
+
+unsafe fn push_eds3_per_att_flags(
+    command_buffer: VkCommandBuffer,
+    tag: u8,
+    first: u32,
+    count: u32,
+    p_values: *const u32,
+    bool_mode: bool,
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if count == 0 {
+        return;
+    }
+    if first > 8 || count > 8 || first + count > 8 || p_values.is_null() {
+        cb.recording_error = true;
+        return;
+    }
+    let mut body = Vec::with_capacity(9 + count as usize);
+    body.push(tag);
+    body.extend_from_slice(&first.to_le_bytes());
+    body.extend_from_slice(&count.to_le_bytes());
+    for i in 0..count as usize {
+        // SAFETY: `p_values` is non-null with `count` initialized `u32` elements.
+        let v = unsafe { std::ptr::read_unaligned(p_values.add(i)) };
+        body.push(if bool_mode { u8::from(v != 0) } else { (v & 0xf) as u8 });
+    }
+    cb.has_ext_dyn_state = true;
+    let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetExtDynState3, &body);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetLineStipple(
+    command_buffer: VkCommandBuffer,
+    line_stipple_factor: u32,
+    line_stipple_pattern: u16,
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    cb.has_ext_dyn_state = true;
+    let mut body = [0u8; 7];
+    body[0] = aqueduct_gpu::opcodes::ext_dyn3::LINE_STIPPLE;
+    body[1..5].copy_from_slice(&line_stipple_factor.to_le_bytes());
+    body[5..7].copy_from_slice(&line_stipple_pattern.to_le_bytes());
+    let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetExtDynState3, &body);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetPolygonModeEXT(command_buffer: VkCommandBuffer, polygon_mode: u32) {
+    // SAFETY: forwarded to bounded frame encoder.
+    unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::POLYGON_MODE, polygon_mode) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetDepthClampEnableEXT(command_buffer: VkCommandBuffer, depth_clamp_enable: u32) {
+    // SAFETY: forwarded to bounded frame encoder.
+    unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::DEPTH_CLAMP_ENABLE, depth_clamp_enable) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetDepthClipEnableEXT(command_buffer: VkCommandBuffer, depth_clip_enable: u32) {
+    // SAFETY: forwarded to bounded frame encoder.
+    unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::DEPTH_CLIP_ENABLE, depth_clip_enable) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetDepthClipNegativeOneToOneEXT(command_buffer: VkCommandBuffer, negative_one_to_one: u32) {
+    // SAFETY: forwarded to bounded frame encoder.
+    unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE, negative_one_to_one) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetProvokingVertexModeEXT(command_buffer: VkCommandBuffer, provoking_vertex_mode: u32) {
+    // SAFETY: forwarded to bounded frame encoder.
+    unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::PROVOKING_VERTEX_MODE, provoking_vertex_mode) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetLogicOpEnableEXT(command_buffer: VkCommandBuffer, logic_op_enable: u32) {
+    // SAFETY: forwarded to bounded frame encoder.
+    unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::LOGIC_OP_ENABLE, logic_op_enable) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetLineRasterizationModeEXT(command_buffer: VkCommandBuffer, line_rasterization_mode: u32) {
+    // SAFETY: forwarded to bounded frame encoder.
+    unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::LINE_RASTERIZATION_MODE, line_rasterization_mode) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetColorBlendEnableEXT(
+    command_buffer: VkCommandBuffer,
+    first_attachment: u32,
+    attachment_count: u32,
+    p_color_blend_enables: *const u32,
+) {
+    // SAFETY: forwarded to bounded frame encoder.
+    unsafe {
+        push_eds3_per_att_flags(
+            command_buffer,
+            aqueduct_gpu::opcodes::ext_dyn3::COLOR_BLEND_ENABLE,
+            first_attachment,
+            attachment_count,
+            p_color_blend_enables,
+            true,
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetColorWriteMaskEXT(
+    command_buffer: VkCommandBuffer,
+    first_attachment: u32,
+    attachment_count: u32,
+    p_color_write_masks: *const u32,
+) {
+    // SAFETY: forwarded to bounded frame encoder.
+    unsafe {
+        push_eds3_per_att_flags(
+            command_buffer,
+            aqueduct_gpu::opcodes::ext_dyn3::COLOR_WRITE_MASK,
+            first_attachment,
+            attachment_count,
+            p_color_write_masks,
+            false,
+        );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetColorBlendEquationEXT(
+    command_buffer: VkCommandBuffer,
+    first_attachment: u32,
+    attachment_count: u32,
+    p_color_blend_equations: *const ash::vk::ColorBlendEquationEXT,
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if attachment_count == 0 {
+        return;
+    }
+    if first_attachment > 8
+        || attachment_count > 8
+        || first_attachment + attachment_count > 8
+        || p_color_blend_equations.is_null()
+    {
+        cb.recording_error = true;
+        return;
+    }
+    let mut body = Vec::with_capacity(9 + (attachment_count as usize) * 24);
+    body.push(aqueduct_gpu::opcodes::ext_dyn3::COLOR_BLEND_EQUATION);
+    body.extend_from_slice(&first_attachment.to_le_bytes());
+    body.extend_from_slice(&attachment_count.to_le_bytes());
+    for i in 0..attachment_count as usize {
+        // SAFETY: `p_color_blend_equations` is non-null with `attachment_count` entries.
+        let eq = unsafe { std::ptr::read_unaligned(p_color_blend_equations.add(i)) };
+        for w in [
+            eq.src_color_blend_factor.as_raw() as u32,
+            eq.dst_color_blend_factor.as_raw() as u32,
+            eq.color_blend_op.as_raw() as u32,
+            eq.src_alpha_blend_factor.as_raw() as u32,
+            eq.dst_alpha_blend_factor.as_raw() as u32,
+            eq.alpha_blend_op.as_raw() as u32,
+        ] {
+            body.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    cb.has_ext_dyn_state = true;
+    let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetExtDynState3, &body);
 }
 
 /// `vkCmdSetVertexInputEXT` — dynamic vertex input bindings & attributes (`VK_EXT_vertex_input_dynamic_state`).
@@ -10701,6 +11661,12 @@ pub unsafe extern "C" fn vkCreateImage(
             // SAFETY: sType identifies a caller-owned VkImageStencilUsageCreateInfo node.
             let su = std::ptr::read_unaligned(node as *const ash::vk::ImageStencilUsageCreateInfo);
             usage |= su.stencil_usage.as_raw();
+        } else if s_type == ash::vk::StructureType::EXTERNAL_MEMORY_IMAGE_CREATE_INFO {
+            // SAFETY: sType identifies a readable VkExternalMemoryImageCreateInfo node.
+            let emi = std::ptr::read_unaligned(node as *const ash::vk::ExternalMemoryImageCreateInfo);
+            if emi.handle_types.as_raw() != 0 {
+                return ash::vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.as_raw();
+            }
         }
         VK_SUCCESS
     });
@@ -11335,6 +12301,7 @@ pub unsafe extern "C" fn vkCreateImageView(
                     info.components.b.as_raw() as u8,
                     info.components.a.as_raw() as u8,
                 ],
+                aspect_mask: sr.aspect_mask.as_raw(),
             }) {
                 Ok(vid) => view_id = Some(vid),
                 Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
@@ -11564,7 +12531,18 @@ pub unsafe extern "C" fn vkCreateRenderPass2(
     {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    let pnext_res = for_each_pnext_const(ci.p_next, |_, _| VK_SUCCESS);
+    let mut rp_disallow_merge = false;
+    let pnext_res = for_each_pnext_const(ci.p_next, |s_type, node| {
+        if s_type == ash::vk::StructureType::RENDER_PASS_CREATION_CONTROL_EXT {
+            let ctrl = std::ptr::read_unaligned(
+                node as *const ash::vk::RenderPassCreationControlEXT,
+            );
+            if ctrl.disallow_merging != 0 {
+                rp_disallow_merge = true;
+            }
+        }
+        VK_SUCCESS
+    });
     if pnext_res != VK_SUCCESS {
         return pnext_res;
     }
@@ -11639,7 +12617,58 @@ pub unsafe extern "C" fn vkCreateRenderPass2(
             input_attachments,
             view_mask: s.view_mask,
         });
+        let mut sp_disallow_merge = rp_disallow_merge;
+        let _ = for_each_pnext_const(s.p_next, |s_type, node| {
+            if s_type == ash::vk::StructureType::RENDER_PASS_CREATION_CONTROL_EXT {
+                let ctrl = std::ptr::read_unaligned(
+                    node as *const ash::vk::RenderPassCreationControlEXT,
+                );
+                if ctrl.disallow_merging != 0 {
+                    sp_disallow_merge = true;
+                }
+            }
+            VK_SUCCESS
+        });
+        let _ = for_each_pnext_const(s.p_next, |s_type, node| {
+            if s_type == ash::vk::StructureType::RENDER_PASS_SUBPASS_FEEDBACK_CREATE_INFO_EXT {
+                let sf = std::ptr::read_unaligned(
+                    node as *const ash::vk::RenderPassSubpassFeedbackCreateInfoEXT,
+                );
+                if !sf.p_subpass_feedback.is_null() {
+                    let mut out = ash::vk::RenderPassSubpassFeedbackInfoEXT {
+                        subpass_merge_status: if sp_disallow_merge {
+                            ash::vk::SubpassMergeStatusEXT::DISALLOWED
+                        } else if ci.subpass_count <= 1 {
+                            ash::vk::SubpassMergeStatusEXT::NOT_MERGED_SINGLE_SUBPASS
+                        } else {
+                            ash::vk::SubpassMergeStatusEXT::NOT_MERGED_UNSPECIFIED
+                        },
+                        description: [0; 256],
+                        post_merge_index: i as u32,
+                    };
+                    copy_vk_desc_str(&mut out.description, "Atrium executes subpasses unmerged");
+                    std::ptr::write_unaligned(sf.p_subpass_feedback, out);
+                }
+            }
+            VK_SUCCESS
+        });
     }
+    let _ = for_each_pnext_const(ci.p_next, |s_type, node| {
+        if s_type == ash::vk::StructureType::RENDER_PASS_CREATION_FEEDBACK_CREATE_INFO_EXT {
+            let cf = std::ptr::read_unaligned(
+                node as *const ash::vk::RenderPassCreationFeedbackCreateInfoEXT,
+            );
+            if !cf.p_render_pass_feedback.is_null() {
+                std::ptr::write_unaligned(
+                    cf.p_render_pass_feedback,
+                    ash::vk::RenderPassCreationFeedbackInfoEXT {
+                        post_merge_subpass_count: ci.subpass_count,
+                    },
+                );
+            }
+        }
+        VK_SUCCESS
+    });
     let h = dev
         .next_render_pass_id
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -13209,6 +14238,21 @@ pub unsafe extern "C" fn vkCreateFence(
     }
     let dev = &*(device as *const AtriumDevice);
     let signaled = if !p_create_info.is_null() {
+        let p_next = std::ptr::read_unaligned(
+            (p_create_info as *const u8).add(8) as *const *const c_void,
+        );
+        let pnext_res = for_each_pnext_const(p_next, |s_type, node| {
+            if s_type == ash::vk::StructureType::EXPORT_FENCE_CREATE_INFO {
+                let ef = std::ptr::read_unaligned(node as *const ash::vk::ExportFenceCreateInfo);
+                if ef.handle_types.as_raw() != 0 {
+                    return ash::vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.as_raw();
+                }
+            }
+            VK_SUCCESS
+        });
+        if pnext_res != VK_SUCCESS {
+            return pnext_res;
+        }
         let flags = std::ptr::read_unaligned(
             (p_create_info as *const u8).add(16) as *const u32,
         );
@@ -13472,6 +14516,13 @@ pub unsafe extern "C" fn vkCreateSemaphore(
                 );
                 sem_type = stci.semaphore_type;
                 initial_value = stci.initial_value;
+            } else if s_type == ash::vk::StructureType::EXPORT_SEMAPHORE_CREATE_INFO {
+                let es = std::ptr::read_unaligned(
+                    node as *const ash::vk::ExportSemaphoreCreateInfo,
+                );
+                if es.handle_types.as_raw() != 0 {
+                    return ash::vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.as_raw();
+                }
             }
             VK_SUCCESS
         });
@@ -13562,6 +14613,9 @@ pub unsafe extern "C" fn vkCreateSampler(
     if pnext_res != VK_SUCCESS {
         return pnext_res;
     }
+    // SAFETY: `VkSamplerCreateInfo::flags` sits at byte offset 16.
+    let sampler_flags = unsafe { std::ptr::read_unaligned(b.add(16) as *const u32) };
+    let non_seamless_cube_map = (sampler_flags & 0x4) != 0;
     // SAFETY: `p_create_info` is a valid `VkSamplerCreateInfo`; offsets 20..76 match its C ABI layout.
     let (mag, min, mip, au, av, aw, lod_bias, aniso_enable, raw_aniso, compare_enable, compare_op, min_lod, max_lod, border_color, unnormalized_coords) = unsafe {
         (
@@ -13599,6 +14653,7 @@ pub unsafe extern "C" fn vkCreateSampler(
                     lod_bias,
                     border_color,
                     unnormalized_coords,
+                    non_seamless_cube_map,
                 }) {
                     Ok(id) => Some(id),
                     Err(_) => { sampler_create_failed = true; None }
@@ -15488,6 +16543,7 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
                                 stats.daemon_pipeline_reuses += 1;
                             }
                             *p_pipelines.add(i as usize) = alias_handle;
+                            record_pipeline_executables(dev, alias_handle, ash::vk::ShaderStageFlags::COMPUTE.as_raw());
                             let ns = t0.elapsed().as_nanos() as u64;
                             unsafe {
                                 write_pipeline_creation_feedback(info.p_next, 1, true, ns);
@@ -15544,6 +16600,7 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     *p_pipelines.add(i as usize) = handle;
+                    record_pipeline_executables(dev, handle, ash::vk::ShaderStageFlags::COMPUTE.as_raw());
                     let ns = t0.elapsed().as_nanos() as u64;
                     unsafe {
                         write_pipeline_creation_feedback(info.p_next, 1, hit_pcache, ns);
@@ -15569,6 +16626,7 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
                                 }
                             }
                             *p_pipelines.add(i as usize) = alias_handle;
+                            record_pipeline_executables(dev, alias_handle, ash::vk::ShaderStageFlags::COMPUTE.as_raw());
                             let ns = t0.elapsed().as_nanos() as u64;
                             unsafe {
                                 write_pipeline_creation_feedback(info.p_next, 1, true, ns);
@@ -15623,6 +16681,7 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
                         }
                     }
                     *p_pipelines.add(i as usize) = handle;
+                    record_pipeline_executables(dev, handle, ash::vk::ShaderStageFlags::COMPUTE.as_raw());
                     let ns = t0.elapsed().as_nanos() as u64;
                     unsafe {
                         write_pipeline_creation_feedback(info.p_next, 1, hit_pcache, ns);
@@ -18253,7 +19312,18 @@ pub unsafe extern "C" fn vkCreateDescriptorUpdateTemplate(
     let ci = std::ptr::read_unaligned(
         p_create_info as *const ash::vk::DescriptorUpdateTemplateCreateInfo,
     );
-    let pnext_res = for_each_pnext_const(ci.p_next, |_, _| VK_SUCCESS);
+    let mut rp_disallow_merge = false;
+    let pnext_res = for_each_pnext_const(ci.p_next, |s_type, node| {
+        if s_type == ash::vk::StructureType::RENDER_PASS_CREATION_CONTROL_EXT {
+            let ctrl = std::ptr::read_unaligned(
+                node as *const ash::vk::RenderPassCreationControlEXT,
+            );
+            if ctrl.disallow_merging != 0 {
+                rp_disallow_merge = true;
+            }
+        }
+        VK_SUCCESS
+    });
     if pnext_res != VK_SUCCESS {
         return pnext_res;
     }
@@ -21253,6 +22323,171 @@ pub unsafe extern "C" fn vkDeferredOperationJoinKHR(
     }
 }
 
+/// `vkGetPipelineExecutablePropertiesKHR` — report compiled stage executables (`VK_KHR_pipeline_executable_properties`).
+///
+/// # Safety
+///
+/// `device` must be a live `VkDevice`; `p_pipeline_info` and `p_executable_count` must be non-null readable/writable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn vkGetPipelineExecutablePropertiesKHR(
+    device: VkDevice,
+    p_pipeline_info: *const c_void,
+    p_executable_count: *mut u32,
+    p_properties: *mut c_void,
+) -> VkResult {
+    if device.is_null() || p_pipeline_info.is_null() || p_executable_count.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `device` borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    // SAFETY: `p_pipeline_info` is a readable VkPipelineInfoKHR (sType + pNext + VkPipeline at offset 16).
+    let info = unsafe { std::ptr::read_unaligned(p_pipeline_info as *const ash::vk::PipelineInfoKHR) };
+    use ash::vk::Handle;
+    let pipe_handle = info.pipeline.as_raw();
+    let recs = dev
+        .pipeline_executables
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&pipe_handle).cloned())
+        .unwrap_or_else(|| {
+            vec![PipelineExecutableMeta {
+                stage: ash::vk::ShaderStageFlags::ALL,
+                name: "pipeline",
+                description: "Atrium RDNA4 pipeline executable",
+            }]
+        });
+    if p_properties.is_null() {
+        // SAFETY: `p_executable_count` is non-null and writable.
+        unsafe { *p_executable_count = recs.len() as u32 };
+        return VK_SUCCESS;
+    }
+    // SAFETY: `p_executable_count` is non-null and initialized.
+    let cap = unsafe { *p_executable_count } as usize;
+    let n = cap.min(recs.len());
+    let out_ptr = p_properties as *mut ash::vk::PipelineExecutablePropertiesKHR;
+    for (i, rec) in recs.iter().take(n).enumerate() {
+        let mut entry = ash::vk::PipelineExecutablePropertiesKHR {
+            s_type: ash::vk::StructureType::PIPELINE_EXECUTABLE_PROPERTIES_KHR,
+            p_next: std::ptr::null_mut(),
+            stages: rec.stage,
+            name: [0; 256],
+            description: [0; 256],
+            subgroup_size: 32,
+            _marker: std::marker::PhantomData,
+        };
+        copy_vk_desc_str(&mut entry.name, rec.name);
+        copy_vk_desc_str(&mut entry.description, rec.description);
+        // SAFETY: `p_properties` has at least `cap` writable elements and `i < cap`.
+        unsafe { std::ptr::write_unaligned(out_ptr.add(i), entry) };
+    }
+    // SAFETY: `p_executable_count` is writable.
+    unsafe { *p_executable_count = n as u32 };
+    if n < recs.len() { 5 /* VK_INCOMPLETE */ } else { VK_SUCCESS }
+}
+
+/// `vkGetPipelineExecutableStatisticsKHR` — report per-executable wave/subgroup statistics.
+///
+/// # Safety
+///
+/// `device` must be a live `VkDevice`; `p_executable_info` and `p_statistic_count` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn vkGetPipelineExecutableStatisticsKHR(
+    device: VkDevice,
+    p_executable_info: *const c_void,
+    p_statistic_count: *mut u32,
+    p_statistics: *mut c_void,
+) -> VkResult {
+    if device.is_null() || p_executable_info.is_null() || p_statistic_count.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let stats_meta = [
+        ("Subgroup Size", "Hardware wavefront lane count", 32u64),
+        ("Max VGPRs", "Architected vector general-purpose register cap", 256u64),
+    ];
+    if p_statistics.is_null() {
+        // SAFETY: `p_statistic_count` is non-null and writable.
+        unsafe { *p_statistic_count = stats_meta.len() as u32 };
+        return VK_SUCCESS;
+    }
+    // SAFETY: `p_statistic_count` is readable.
+    let cap = unsafe { *p_statistic_count } as usize;
+    let n = cap.min(stats_meta.len());
+    let out_ptr = p_statistics as *mut ash::vk::PipelineExecutableStatisticKHR;
+    for (i, &(name, desc, val)) in stats_meta.iter().take(n).enumerate() {
+        let mut entry = ash::vk::PipelineExecutableStatisticKHR {
+            s_type: ash::vk::StructureType::PIPELINE_EXECUTABLE_STATISTIC_KHR,
+            p_next: std::ptr::null_mut(),
+            name: [0; 256],
+            description: [0; 256],
+            format: ash::vk::PipelineExecutableStatisticFormatKHR::UINT64,
+            value: ash::vk::PipelineExecutableStatisticValueKHR { u64: val },
+            _marker: std::marker::PhantomData,
+        };
+        copy_vk_desc_str(&mut entry.name, name);
+        copy_vk_desc_str(&mut entry.description, desc);
+        // SAFETY: `p_statistics` has at least `cap` writable elements and `i < cap`.
+        unsafe { std::ptr::write_unaligned(out_ptr.add(i), entry) };
+    }
+    // SAFETY: `p_statistic_count` is writable.
+    unsafe { *p_statistic_count = n as u32 };
+    if n < stats_meta.len() { 5 /* VK_INCOMPLETE */ } else { VK_SUCCESS }
+}
+
+/// `vkGetPipelineExecutableInternalRepresentationsKHR` — expose GIR/RDNA4 summary text (`VK_KHR_pipeline_executable_properties`).
+///
+/// # Safety
+///
+/// `device` must be a live `VkDevice`; `p_executable_info` and `p_internal_representation_count` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn vkGetPipelineExecutableInternalRepresentationsKHR(
+    device: VkDevice,
+    p_executable_info: *const c_void,
+    p_internal_representation_count: *mut u32,
+    p_internal_representations: *mut c_void,
+) -> VkResult {
+    if device.is_null() || p_executable_info.is_null() || p_internal_representation_count.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const IR_TEXT: &[u8] = b"; Atrium RDNA4 (GFX1201) wave32 GIR/ISA executable\0";
+    if p_internal_representations.is_null() {
+        // SAFETY: `p_internal_representation_count` is writable.
+        unsafe { *p_internal_representation_count = 1 };
+        return VK_SUCCESS;
+    }
+    // SAFETY: `p_internal_representation_count` is readable.
+    let cap = unsafe { *p_internal_representation_count } as usize;
+    if cap == 0 {
+        unsafe { *p_internal_representation_count = 0 };
+        return 5; // VK_INCOMPLETE
+    }
+    let out_ptr = p_internal_representations as *mut ash::vk::PipelineExecutableInternalRepresentationKHR;
+    // SAFETY: `p_internal_representations` has at least 1 element.
+    let mut entry = unsafe { std::ptr::read_unaligned(out_ptr) };
+    entry.s_type = ash::vk::StructureType::PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
+    copy_vk_desc_str(&mut entry.name, "RDNA4 Summary");
+    copy_vk_desc_str(&mut entry.description, "Atrium RDNA4 wave32 GIR lowering summary");
+    entry.is_text = VK_TRUE;
+    let mut res = VK_SUCCESS;
+    if entry.p_data.is_null() {
+        entry.data_size = IR_TEXT.len();
+    } else if entry.data_size < IR_TEXT.len() {
+        let ncopy = entry.data_size;
+        // SAFETY: `entry.p_data` points to caller buffer of `entry.data_size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(IR_TEXT.as_ptr(), entry.p_data.cast::<u8>(), ncopy) };
+        entry.data_size = IR_TEXT.len();
+        res = 5; // VK_INCOMPLETE
+    } else {
+        // SAFETY: `entry.p_data` has at least `IR_TEXT.len()` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(IR_TEXT.as_ptr(), entry.p_data.cast::<u8>(), IR_TEXT.len()) };
+        entry.data_size = IR_TEXT.len();
+    }
+    // SAFETY: `out_ptr` is writable.
+    unsafe { std::ptr::write_unaligned(out_ptr, entry) };
+    // SAFETY: `p_internal_representation_count` is writable.
+    unsafe { *p_internal_representation_count = 1 };
+    res
+}
+
 /// `vkCreateRayTracingPipelinesKHR` — compile & register ray-tracing
 /// pipelines (`OP_GPU_RT_PIPELINE_CREATE`).
 ///
@@ -21295,6 +22530,9 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
                     p_pipelines: *mut u64,
                     create_info_count: u32| {
         for &(handle, id_opt) in created {
+            if let Ok(mut pe) = dev.pipeline_executables.lock() {
+                pe.remove(&handle);
+            }
             if let Ok(mut libs) = dev.rt_pipeline_libraries.lock() {
                 libs.remove(&handle);
             }
@@ -21358,6 +22596,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
             &[]
         };
 
+        let mut stage_pnexts: Vec<*const c_void> = Vec::with_capacity(stages_slice.len());
         let mut merged_stages: Vec<(
             [u8; 32],
             u32,
@@ -21367,6 +22606,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
         )> = Vec::with_capacity(stages_slice.len());
         {
             for s in stages_slice {
+                stage_pnexts.push(s.p_next);
                 // SAFETY: `dev` and `s` are live for this call; no lock held across inline module creation.
                 let entry = unsafe { resolve_stage_shader_module(dev, s) };
                 let sh_hash = entry.map(|m| m.bytecode_hash).unwrap_or_else(|| {
@@ -21405,6 +22645,14 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
             .collect();
         let mut merged_flags = (flags2 as u32) & !VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
         let mut merged_max_recursion = info.max_pipeline_ray_recursion_depth;
+        // SAFETY: `info.p_next` and `stage_pnexts` are caller-owned for this create call.
+        let mut merged_robust_buffer_access = unsafe {
+            extract_pipeline_robust_buffer_access(
+                info.p_next,
+                &stage_pnexts,
+                dev.robust_buffer_access,
+            )
+        };
 
         if !info.p_library_info.is_null() {
             // SAFETY: caller provides a valid `VkPipelineLibraryCreateInfoKHR`.
@@ -21473,6 +22721,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
                 }
                 merged_flags |= lib.flags & VK_PIPELINE_RT_INHERIT_FLAGS_MASK;
                 merged_max_recursion = merged_max_recursion.max(lib.max_ray_recursion_depth);
+                merged_robust_buffer_access |= lib.robust_buffer_access;
             }
         }
 
@@ -21488,6 +22737,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
                         groups: merged_groups,
                         flags: merged_flags,
                         max_ray_recursion_depth: merged_max_recursion,
+                        robust_buffer_access: merged_robust_buffer_access,
                     },
                 );
             } else {
@@ -21522,12 +22772,15 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
             .iter()
             .map(|(h, f, _, e, so)| (*h, *f, e.as_slice(), so.as_slice()))
             .collect();
-        let rt_key_hash = residency::rt_pipeline_key_hash(
+        let mut rt_key_hash = residency::rt_pipeline_key_hash(
             &key_stage_refs,
             &group_bytes,
             merged_max_recursion,
             merged_flags & VK_PIPELINE_RT_SKIP_FLAGS_MASK,
         );
+        if merged_robust_buffer_access {
+            rt_key_hash[0] ^= 0x5A;
+        }
         let merged_group_count = merged_groups.len() as u32;
 
         if let Ok(mut pipelines) = dev.pipelines.lock() {
@@ -21552,6 +22805,11 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
                     }
                 }
                 created.push((alias_handle, Some(existing_id)));
+                record_pipeline_executables(
+                    dev,
+                    alias_handle,
+                    merged_stages.iter().fold(0u32, |m, s| m | s.1),
+                );
                 // SAFETY: `p_pipelines` has `create_info_count` writable u64 slots.
                 unsafe { *p_pipelines.add(i) = alias_handle; }
                 let ns = t0.elapsed().as_nanos() as u64;
@@ -21628,6 +22886,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
                 groups: merged_groups,
                 max_ray_recursion_depth: merged_max_recursion,
                 state_blob: Vec::new(),
+                robust_buffer_access: merged_robust_buffer_access,
             };
             let Ok(mut client) = client_mu.lock() else {
                 rollback(dev, &created, p_pipelines, create_info_count);
@@ -21668,6 +22927,11 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
             }
         }
         created.push((handle, Some(id)));
+        record_pipeline_executables(
+            dev,
+            handle,
+            merged_stages.iter().fold(0u32, |m, s| m | s.1),
+        );
         // SAFETY: `p_pipelines` has `create_info_count` writable u64 slots.
         unsafe { *p_pipelines.add(i) = handle; }
         let ns = t0.elapsed().as_nanos() as u64;
@@ -23555,6 +24819,7 @@ const ATRIUM_INSTANCE_EXTENSIONS: &[(&[u8], u32)] = &[
     (b"VK_KHR_external_memory_capabilities\0", 1),
     (b"VK_KHR_external_semaphore_capabilities\0", 1),
     (b"VK_KHR_external_fence_capabilities\0", 1),
+    (b"VK_EXT_debug_report\0", 10),
 ];
 
 #[no_mangle]
@@ -23864,6 +25129,45 @@ pub unsafe extern "C" fn vkCmdEndDebugUtilsLabelEXT(
 pub unsafe extern "C" fn vkCmdInsertDebugUtilsLabelEXT(
     _cmd_buffer:   VkCommandBuffer,
     _p_label_info: *const c_void,
+) {}
+
+static ATRIUM_NEXT_DEBUG_REPORT_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[no_mangle]
+pub unsafe extern "C" fn vkCreateDebugReportCallbackEXT(
+    _instance:      VkInstance,
+    _p_create_info: *const c_void,
+    _p_allocator:   *const c_void,
+    p_callback:     *mut u64,
+) -> VkResult {
+    if p_callback.is_null() {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    // SAFETY: Caller passed non-null writable callback out-pointer per VK_EXT_debug_report.
+    unsafe {
+        *p_callback = ATRIUM_NEXT_DEBUG_REPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    VK_SUCCESS
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkDestroyDebugReportCallbackEXT(
+    _instance:    VkInstance,
+    _callback:    u64,
+    _p_allocator: *const c_void,
+) {}
+
+#[no_mangle]
+pub unsafe extern "C" fn vkDebugReportMessageEXT(
+    _instance:       VkInstance,
+    _flags:          u32,
+    _object_type:    u32,
+    _object:         u64,
+    _location:       usize,
+    _message_code:   i32,
+    _p_layer_prefix: *const c_char,
+    _p_message:      *const c_char,
 ) {}
 
 /// `vkGetPhysicalDeviceSurfaceSupportKHR` — returns `VK_TRUE` iff
@@ -24635,7 +25939,7 @@ mod tests {
         // VK_EXT_atrium_surface, VK_EXT_debug_utils,
         // VK_KHR_get_surface_capabilities2,
         // VK_KHR_get_physical_device_properties2.
-        const WANT: [&str; 9] = [
+        const WANT: [&str; 10] = [
             "VK_KHR_surface",
             "VK_EXT_atrium_surface",
             "VK_EXT_debug_utils",
@@ -24645,6 +25949,7 @@ mod tests {
             "VK_KHR_external_memory_capabilities",
             "VK_KHR_external_semaphore_capabilities",
             "VK_KHR_external_fence_capabilities",
+            "VK_EXT_debug_report",
         ];
         let f = lookup(b"vkEnumerateInstanceExtensionProperties\0").unwrap();
         let typed: unsafe extern "C" fn(*const c_char, *mut u32, *mut VkExtensionProperties) -> VkResult =
@@ -39043,13 +40348,13 @@ devices: Vec::new(),
         };
         let phys: VkPhysicalDevice = (&mut pd as *mut AtriumPhysicalDevice).cast();
 
-        // 19 new Wave 43 + 16 new Wave 44 device extensions (84 -> 100 total under full RDNA4 caps).
+        // 19 new Wave 43 + 16 new Wave 44 + 15 new Wave 45 device extensions (100 -> 115 total under full RDNA4 caps).
         let mut ext_count: u32 = 0;
         assert_eq!(
             unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut ext_count, std::ptr::null_mut()) },
             VK_SUCCESS
         );
-        assert_eq!(ext_count, 100);
+        assert_eq!(ext_count, 115);
         let mut props = vec![unsafe { std::mem::zeroed::<VkExtensionProperties>() }; ext_count as usize];
         assert_eq!(
             unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut ext_count, props.as_mut_ptr()) },
@@ -39572,7 +40877,7 @@ devices: Vec::new(),
 
         let mut ext_count: u32 = 0;
         assert_eq!(unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut ext_count, std::ptr::null_mut()) }, VK_SUCCESS);
-        assert_eq!(ext_count, 100);
+        assert_eq!(ext_count, 115);
         let mut props = vec![unsafe { std::mem::zeroed::<VkExtensionProperties>() }; ext_count as usize];
         assert_eq!(unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut ext_count, props.as_mut_ptr()) }, VK_SUCCESS);
         let names: Vec<String> = props
@@ -39914,6 +41219,435 @@ devices: Vec::new(),
             vkDestroyCommandPool(dev, pool, std::ptr::null());
             vkDestroyImage(dev, img, std::ptr::null());
             vkFreeMemory(dev, mem, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn wave45_extensions_features_properties_and_entrypoints() {
+        use ash::vk;
+
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: true,
+            vertex_color: true,
+            can_present: true,
+            full_graphics: true,
+            buffer_device_address: true,
+            ray_query: true,
+            ray_tracing_pipeline: true,
+            descriptor_indexing: true,
+            extended_cmds: true,
+            gpu_queries: true,
+            timeline_semaphore: true,
+            draw_indirect_count: true,
+            shader_i64_f16: true,
+            shader_i8_i16_dot: true,
+            msaa_4x: true,
+            bc_formats: true,
+            multiview_subpass: true,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let inst_h: VkInstance = (&mut inst as *mut AtriumInstance).cast();
+        let mut pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&mut pd as *mut AtriumPhysicalDevice).cast();
+
+        // Instance extension VK_EXT_debug_report + entrypoints.
+        for name in [
+            b"vkCreateDebugReportCallbackEXT\0".as_slice(),
+            b"vkDestroyDebugReportCallbackEXT\0".as_slice(),
+            b"vkDebugReportMessageEXT\0".as_slice(),
+        ] {
+            assert!(
+                unsafe { vk_icdGetInstanceProcAddr(inst_h, name.as_ptr() as *const i8) }.is_some(),
+                "missing instance proc {:?}",
+                std::str::from_utf8(name)
+            );
+        }
+        let mut cb_handle: u64 = 0;
+        assert_eq!(
+            unsafe { vkCreateDebugReportCallbackEXT(inst_h, std::ptr::null(), std::ptr::null(), &mut cb_handle) },
+            VK_SUCCESS
+        );
+        assert_ne!(cb_handle, 0);
+        unsafe {
+            vkDebugReportMessageEXT(inst_h, 1, 0, 0, 0, 0, std::ptr::null(), std::ptr::null());
+            vkDestroyDebugReportCallbackEXT(inst_h, cb_handle, std::ptr::null());
+        }
+
+        // All 15 Wave 45 device extensions enumerated under full RDNA4 caps.
+        let mut ext_count: u32 = 0;
+        assert_eq!(unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut ext_count, std::ptr::null_mut()) }, VK_SUCCESS);
+        assert_eq!(ext_count, 115);
+        let mut props = vec![unsafe { std::mem::zeroed::<VkExtensionProperties>() }; ext_count as usize];
+        assert_eq!(unsafe { vkEnumerateDeviceExtensionProperties(phys, std::ptr::null(), &mut ext_count, props.as_mut_ptr()) }, VK_SUCCESS);
+        let names: Vec<String> = props
+            .iter()
+            .map(|p| {
+                let bytes: Vec<u8> = p.extensionName.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+                String::from_utf8(bytes).unwrap()
+            })
+            .collect();
+        for wanted in [
+            "VK_EXT_robustness2",
+            "VK_KHR_line_rasterization",
+            "VK_EXT_line_rasterization",
+            "VK_KHR_shader_clock",
+            "VK_KHR_pipeline_executable_properties",
+            "VK_EXT_extended_dynamic_state3",
+            "VK_EXT_non_seamless_cube_map",
+            "VK_EXT_depth_clamp_zero_one",
+            "VK_EXT_shader_subgroup_vote",
+            "VK_EXT_shader_subgroup_ballot",
+            "VK_KHR_external_memory",
+            "VK_KHR_external_semaphore",
+            "VK_KHR_external_fence",
+            "VK_EXT_subpass_merge_feedback",
+            "VK_EXT_buffer_device_address",
+        ] {
+            assert!(names.iter().any(|n| n == wanted), "missing Wave 45 extension {wanted}");
+        }
+
+        // Features2 & Properties2 population.
+        let mut rob2_f = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut line_f = vk::PhysicalDeviceLineRasterizationFeaturesKHR::default();
+        let mut clk_f = vk::PhysicalDeviceShaderClockFeaturesKHR::default();
+        let mut pe_f = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
+        let mut eds3_f = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+        let mut nscm_f = vk::PhysicalDeviceNonSeamlessCubeMapFeaturesEXT::default();
+        let mut dczo_f = vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT::default();
+        let mut smf_f = vk::PhysicalDeviceSubpassMergeFeedbackFeaturesEXT::default();
+        let mut feats2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut rob2_f)
+            .push_next(&mut line_f)
+            .push_next(&mut clk_f)
+            .push_next(&mut pe_f)
+            .push_next(&mut eds3_f)
+            .push_next(&mut nscm_f)
+            .push_next(&mut dczo_f)
+            .push_next(&mut smf_f);
+        unsafe { vkGetPhysicalDeviceFeatures2(phys, &mut feats2 as *mut _ as *mut c_void) };
+        assert_eq!(rob2_f.robust_buffer_access2, vk::TRUE);
+        assert_eq!(rob2_f.robust_image_access2, vk::FALSE);
+        assert_eq!(rob2_f.null_descriptor, vk::FALSE);
+        assert_eq!(line_f.rectangular_lines, vk::TRUE);
+        assert_eq!(line_f.smooth_lines, vk::FALSE);
+        assert_eq!(line_f.bresenham_lines, vk::TRUE);
+        assert_eq!(line_f.stippled_rectangular_lines, vk::FALSE);
+        assert_eq!(clk_f.shader_subgroup_clock, vk::TRUE);
+        assert_eq!(clk_f.shader_device_clock, vk::TRUE);
+        assert_eq!(pe_f.pipeline_executable_info, vk::TRUE);
+        assert_eq!(eds3_f.extended_dynamic_state3_polygon_mode, vk::TRUE);
+        assert_eq!(eds3_f.extended_dynamic_state3_depth_clamp_enable, vk::TRUE);
+        assert_eq!(eds3_f.extended_dynamic_state3_depth_clip_enable, vk::TRUE);
+        assert_eq!(eds3_f.extended_dynamic_state3_depth_clip_negative_one_to_one, vk::TRUE);
+        assert_eq!(eds3_f.extended_dynamic_state3_provoking_vertex_mode, vk::TRUE);
+        assert_eq!(eds3_f.extended_dynamic_state3_rasterization_samples, vk::FALSE);
+        assert_eq!(eds3_f.extended_dynamic_state3_alpha_to_one_enable, vk::FALSE);
+        assert_eq!(eds3_f.extended_dynamic_state3_logic_op_enable, vk::TRUE);
+        assert_eq!(eds3_f.extended_dynamic_state3_color_blend_enable, vk::TRUE);
+        assert_eq!(eds3_f.extended_dynamic_state3_color_blend_equation, vk::TRUE);
+        assert_eq!(eds3_f.extended_dynamic_state3_color_write_mask, vk::TRUE);
+        assert_eq!(eds3_f.extended_dynamic_state3_line_rasterization_mode, vk::TRUE);
+        assert_eq!(nscm_f.non_seamless_cube_map, vk::TRUE);
+        assert_eq!(dczo_f.depth_clamp_zero_one, vk::TRUE);
+        assert_eq!(smf_f.subpass_merge_feedback, vk::TRUE);
+
+        let mut rob2_p = vk::PhysicalDeviceRobustness2PropertiesEXT::default();
+        let mut line_p = vk::PhysicalDeviceLineRasterizationPropertiesKHR::default();
+        let mut eds3_p = vk::PhysicalDeviceExtendedDynamicState3PropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut rob2_p)
+            .push_next(&mut line_p)
+            .push_next(&mut eds3_p);
+        unsafe { vkGetPhysicalDeviceProperties2(phys, &mut props2 as *mut _ as *mut c_void) };
+        assert_eq!(rob2_p.robust_storage_buffer_access_size_alignment, 4);
+        assert_eq!(rob2_p.robust_uniform_buffer_access_size_alignment, 4);
+        assert_eq!(line_p.line_sub_pixel_precision_bits, 8);
+        assert_eq!(eds3_p.dynamic_primitive_topology_unrestricted, vk::TRUE);
+
+        // Unsupported sub-features fail vkCreateDevice cleanly.
+        let mut bad_rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true);
+        let q_prio: f32 = 1.0;
+        let q_ci = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(std::slice::from_ref(&q_prio));
+        let bad_dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&q_ci))
+            .push_next(&mut bad_rob2);
+        let mut bad_dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, &bad_dci as *const _ as *const c_void, std::ptr::null(), &mut bad_dev) },
+            VK_ERROR_FEATURE_NOT_PRESENT
+        );
+
+        let mut bad_line = vk::PhysicalDeviceLineRasterizationFeaturesKHR::default().smooth_lines(true);
+        let bad_dci2 = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&q_ci))
+            .push_next(&mut bad_line);
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, &bad_dci2 as *const _ as *const c_void, std::ptr::null(), &mut bad_dev) },
+            VK_ERROR_FEATURE_NOT_PRESENT
+        );
+
+        // Create device with Robustness2 + DepthClampZeroOne enabled.
+        let mut good_rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default().robust_buffer_access2(true);
+        let mut good_dczo = vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT::default().depth_clamp_zero_one(true);
+        let good_dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&q_ci))
+            .push_next(&mut good_rob2)
+            .push_next(&mut good_dczo);
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, &good_dci as *const _ as *const c_void, std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+        assert!(dev_ref.robust_buffer_access);
+        assert!(dev_ref.depth_clamp_zero_one);
+
+        // New device entrypoints resolve.
+        for name in [
+            b"vkGetPipelineExecutablePropertiesKHR\0".as_slice(),
+            b"vkGetPipelineExecutableStatisticsKHR\0".as_slice(),
+            b"vkGetPipelineExecutableInternalRepresentationsKHR\0".as_slice(),
+            b"vkCmdSetLineStipple\0".as_slice(),
+            b"vkCmdSetLineStippleKHR\0".as_slice(),
+            b"vkCmdSetLineStippleEXT\0".as_slice(),
+            b"vkCmdSetPolygonModeEXT\0".as_slice(),
+            b"vkCmdSetDepthClampEnableEXT\0".as_slice(),
+            b"vkCmdSetDepthClipEnableEXT\0".as_slice(),
+            b"vkCmdSetDepthClipNegativeOneToOneEXT\0".as_slice(),
+            b"vkCmdSetProvokingVertexModeEXT\0".as_slice(),
+            b"vkCmdSetLogicOpEnableEXT\0".as_slice(),
+            b"vkCmdSetColorBlendEnableEXT\0".as_slice(),
+            b"vkCmdSetColorBlendEquationEXT\0".as_slice(),
+            b"vkCmdSetColorWriteMaskEXT\0".as_slice(),
+            b"vkCmdSetLineRasterizationModeEXT\0".as_slice(),
+            b"vkGetBufferDeviceAddressEXT\0".as_slice(),
+        ] {
+            assert!(
+                unsafe { vkGetDeviceProcAddr(dev, name.as_ptr() as *const i8) }.is_some(),
+                "missing device proc {:?}",
+                std::str::from_utf8(name)
+            );
+        }
+
+        // Command buffer encodes EDS3 + LineStipple ops.
+        let pool_ci = vk::CommandPoolCreateInfo::default();
+        let mut pool: u64 = 0;
+        assert_eq!(unsafe { vkCreateCommandPool(dev, &pool_ci as *const _ as *const c_void, std::ptr::null(), &mut pool) }, VK_SUCCESS);
+        let cb_ai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(vk::Handle::from_raw(pool))
+            .command_buffer_count(1);
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        assert_eq!(unsafe { vkAllocateCommandBuffers(dev, &cb_ai as *const _ as *const c_void, &mut cb) }, VK_SUCCESS);
+        let begin_i = vk::CommandBufferBeginInfo::default();
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, &begin_i as *const _ as *const c_void) }, VK_SUCCESS);
+        let eq = vk::ColorBlendEquationEXT {
+            src_color_blend_factor: vk::BlendFactor::ONE,
+            dst_color_blend_factor: vk::BlendFactor::ZERO,
+            color_blend_op: vk::BlendOp::ADD,
+            src_alpha_blend_factor: vk::BlendFactor::ONE,
+            dst_alpha_blend_factor: vk::BlendFactor::ZERO,
+            alpha_blend_op: vk::BlendOp::ADD,
+        };
+        let blend_en: u32 = 1;
+        let cw_mask: u32 = 0xF;
+        unsafe {
+            vkCmdSetPolygonModeEXT(cb, 1);
+            vkCmdSetDepthClampEnableEXT(cb, 1);
+            vkCmdSetDepthClipEnableEXT(cb, 1);
+            vkCmdSetDepthClipNegativeOneToOneEXT(cb, 1);
+            vkCmdSetProvokingVertexModeEXT(cb, 1);
+            vkCmdSetLogicOpEnableEXT(cb, 1);
+            vkCmdSetColorBlendEnableEXT(cb, 0, 1, &blend_en);
+            vkCmdSetColorBlendEquationEXT(cb, 0, 1, &eq as *const vk::ColorBlendEquationEXT);
+            vkCmdSetColorWriteMaskEXT(cb, 0, 1, &cw_mask);
+            vkCmdSetLineRasterizationModeEXT(cb, 1);
+            vkCmdSetLineStipple(cb, 2, 0xAAAA);
+        }
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+        let cb_ref = unsafe { &*(cb as *const AtriumCommandBuffer) };
+        let mut eds3_count = 0u32;
+        let mut cursor = aqueduct_gpu::frame::FrameDecoder::new(cb_ref.frame.as_bytes());
+        while let Some((op, _body)) = cursor.next().unwrap() {
+            if op == aqueduct_gpu::opcodes::FrameOp::SetExtDynState3 {
+                eds3_count += 1;
+            }
+        }
+        assert_eq!(eds3_count, 11);
+
+        // VK_EXT_subpass_merge_feedback in vkCreateRenderPass2 (single, disallow, and 32 subpasses).
+        let mut rp_fb = vk::RenderPassCreationFeedbackInfoEXT::default();
+        let mut rp_fb_ci = vk::RenderPassCreationFeedbackCreateInfoEXT {
+            p_render_pass_feedback: &mut rp_fb,
+            ..Default::default()
+        };
+        let mut sp_fb = vk::RenderPassSubpassFeedbackInfoEXT::default();
+        let mut sp_fb_ci = vk::RenderPassSubpassFeedbackCreateInfoEXT {
+            p_subpass_feedback: &mut sp_fb,
+            ..Default::default()
+        };
+        let subpass2 = vk::SubpassDescription2::default().push_next(&mut sp_fb_ci);
+        let rp2_ci = vk::RenderPassCreateInfo2::default()
+            .subpasses(std::slice::from_ref(&subpass2))
+            .push_next(&mut rp_fb_ci);
+        let mut rp2: u64 = 0;
+        assert_eq!(unsafe { vkCreateRenderPass2(dev, &rp2_ci as *const _ as *const c_void, std::ptr::null(), &mut rp2) }, VK_SUCCESS);
+        assert_eq!(rp_fb.post_merge_subpass_count, 1);
+        assert_eq!(
+            sp_fb.subpass_merge_status,
+            vk::SubpassMergeStatusEXT::NOT_MERGED_SINGLE_SUBPASS
+        );
+
+        let mut rp_ctrl = vk::RenderPassCreationControlEXT::default().disallow_merging(true);
+        let mut rp_fb_dis = vk::RenderPassCreationFeedbackInfoEXT::default();
+        let mut rp_fb_dis_ci = vk::RenderPassCreationFeedbackCreateInfoEXT {
+            p_render_pass_feedback: &mut rp_fb_dis,
+            ..Default::default()
+        };
+        let mut sp_fb_dis = vk::RenderPassSubpassFeedbackInfoEXT::default();
+        let mut sp_fb_dis_ci = vk::RenderPassSubpassFeedbackCreateInfoEXT {
+            p_subpass_feedback: &mut sp_fb_dis,
+            ..Default::default()
+        };
+        let subpass_dis = vk::SubpassDescription2::default().push_next(&mut sp_fb_dis_ci);
+        let rp_dis_ci = vk::RenderPassCreateInfo2::default()
+            .subpasses(std::slice::from_ref(&subpass_dis))
+            .push_next(&mut rp_ctrl)
+            .push_next(&mut rp_fb_dis_ci);
+        let mut rp2_dis: u64 = 0;
+        assert_eq!(unsafe { vkCreateRenderPass2(dev, &rp_dis_ci as *const _ as *const c_void, std::ptr::null(), &mut rp2_dis) }, VK_SUCCESS);
+        assert_eq!(sp_fb_dis.subpass_merge_status, vk::SubpassMergeStatusEXT::DISALLOWED);
+        unsafe { vkDestroyRenderPass(dev, rp2_dis, std::ptr::null()) };
+
+        let many_subs = vec![vk::SubpassDescription2::default(); 32];
+        let rp_many_ci = vk::RenderPassCreateInfo2::default().subpasses(&many_subs);
+        let mut rp_many: u64 = 0;
+        assert_eq!(unsafe { vkCreateRenderPass2(dev, &rp_many_ci as *const _ as *const c_void, std::ptr::null(), &mut rp_many) }, VK_SUCCESS);
+        unsafe { vkDestroyRenderPass(dev, rp_many, std::ptr::null()) };
+
+        // DepthClampZeroOne disabled when VK_EXT_depth_range_unrestricted is enabled.
+        let unres_ext = [c"VK_EXT_depth_range_unrestricted".as_ptr()];
+        let mut unres_dczo = vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT::default().depth_clamp_zero_one(true);
+        let unres_dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&q_ci))
+            .enabled_extension_names(&unres_ext)
+            .push_next(&mut unres_dczo);
+        assert!(!unsafe { extract_device_depth_clamp_zero_one(&unres_dci as *const _ as *const c_void, true) });
+
+        // Dynamic vertex stride in vkCmdBindVertexBuffers2 + static restore clears strides.
+        let begin_i2 = vk::CommandBufferBeginInfo::default();
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, &begin_i2 as *const _ as *const c_void) }, VK_SUCCESS);
+        let vb_zero: u64 = 0;
+        let vb_off: u64 = 0;
+        let vb_stride: u64 = 32;
+        unsafe {
+            vkCmdBindVertexBuffers2(cb, 0, 1, &vb_zero, &vb_off, std::ptr::null(), &vb_stride);
+        }
+        let static_gp = vk::GraphicsPipelineCreateInfo::default();
+        let static_sds = unsafe { extract_static_pipeline_dyn_state(&static_gp) };
+        emit_static_pipeline_dyn_state(unsafe { &mut *(cb as *mut AtriumCommandBuffer) }, static_sds);
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+        let cb_ref2 = unsafe { &*(cb as *const AtriumCommandBuffer) };
+        let mut saw_stride = false;
+        let mut saw_clear_stride = false;
+        let mut cur2 = aqueduct_gpu::frame::FrameDecoder::new(cb_ref2.frame.as_bytes());
+        while let Some((op, body)) = cur2.next().unwrap() {
+            if op == aqueduct_gpu::opcodes::FrameOp::SetExtDynState3 {
+                if body.first() == Some(&aqueduct_gpu::opcodes::ext_dyn3::VERTEX_BINDING_STRIDE) {
+                    saw_stride = true;
+                } else if body.first() == Some(&aqueduct_gpu::opcodes::ext_dyn3::CLEAR_VERTEX_BINDING_STRIDES) {
+                    saw_clear_stride = true;
+                }
+            }
+        }
+        assert!(saw_stride && saw_clear_stride);
+
+        // External memory/semaphore/fence invalid import/export rejection.
+        let mut exp_mem = vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let mai_bad = vk::MemoryAllocateInfo::default().allocation_size(4096).push_next(&mut exp_mem);
+        let mut bad_mem: u64 = 0;
+        assert_eq!(
+            unsafe { vkAllocateMemory(dev, &mai_bad as *const _ as *const c_void, std::ptr::null(), &mut bad_mem) },
+            vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.as_raw()
+        );
+        let mut exp_sem = vk::ExportSemaphoreCreateInfo::default()
+            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+        let sci_bad = vk::SemaphoreCreateInfo::default().push_next(&mut exp_sem);
+        let mut bad_sem: u64 = 0;
+        assert_eq!(
+            unsafe { vkCreateSemaphore(dev, &sci_bad as *const _ as *const c_void, std::ptr::null(), &mut bad_sem) },
+            vk::Result::ERROR_INVALID_EXTERNAL_HANDLE.as_raw()
+        );
+
+        // VK_KHR_pipeline_executable_properties for compute pipeline.
+        let cs_spv: [u32; 5] = [0x0723_0203, 0x0001_0000, 0, 1, 0];
+        let sm_ci = vk::ShaderModuleCreateInfo::default().code(&cs_spv);
+        let mut sm: u64 = 0;
+        assert_eq!(unsafe { vkCreateShaderModule(dev, &sm_ci as *const _ as *const c_void, std::ptr::null(), &mut sm) }, VK_SUCCESS);
+        let pl_ci = vk::PipelineLayoutCreateInfo::default();
+        let mut pl: u64 = 0;
+        assert_eq!(unsafe { vkCreatePipelineLayout(dev, &pl_ci as *const _ as *const c_void, std::ptr::null(), &mut pl) }, VK_SUCCESS);
+        let cp_ci = vk::ComputePipelineCreateInfo::default()
+            .stage(vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(vk::Handle::from_raw(sm))
+                .name(c"main"))
+            .layout(vk::Handle::from_raw(pl));
+        let mut c_pipe: u64 = 0;
+        assert_eq!(unsafe { vkCreateComputePipelines(dev, 0, 1, &cp_ci as *const _ as *const c_void, std::ptr::null(), &mut c_pipe) }, VK_SUCCESS);
+        let pe_pi = vk::PipelineInfoKHR::default().pipeline(vk::Handle::from_raw(c_pipe));
+        let mut pe_cnt: u32 = 0;
+        assert_eq!(
+            unsafe { vkGetPipelineExecutablePropertiesKHR(dev, &pe_pi as *const _ as *const c_void, &mut pe_cnt, std::ptr::null_mut()) },
+            VK_SUCCESS
+        );
+        assert_eq!(pe_cnt, 1);
+        let mut pe_prop = vk::PipelineExecutablePropertiesKHR::default();
+        assert_eq!(
+            unsafe { vkGetPipelineExecutablePropertiesKHR(dev, &pe_pi as *const _ as *const c_void, &mut pe_cnt, &mut pe_prop as *mut _ as *mut c_void) },
+            VK_SUCCESS
+        );
+        assert_eq!(pe_prop.stages, vk::ShaderStageFlags::COMPUTE);
+        let pe_info = vk::PipelineExecutableInfoKHR::default()
+            .pipeline(vk::Handle::from_raw(c_pipe))
+            .executable_index(0);
+        let mut stat_cnt: u32 = 0;
+        assert_eq!(
+            unsafe { vkGetPipelineExecutableStatisticsKHR(dev, &pe_info as *const _ as *const c_void, &mut stat_cnt, std::ptr::null_mut()) },
+            VK_SUCCESS
+        );
+        assert!(stat_cnt >= 2);
+        let mut ir_cnt: u32 = 0;
+        assert_eq!(
+            unsafe { vkGetPipelineExecutableInternalRepresentationsKHR(dev, &pe_info as *const _ as *const c_void, &mut ir_cnt, std::ptr::null_mut()) },
+            VK_SUCCESS
+        );
+        assert_eq!(ir_cnt, 1);
+        let mut ir_rep = vk::PipelineExecutableInternalRepresentationKHR::default();
+        assert_eq!(
+            unsafe { vkGetPipelineExecutableInternalRepresentationsKHR(dev, &pe_info as *const _ as *const c_void, &mut ir_cnt, &mut ir_rep as *mut _ as *mut c_void) },
+            VK_SUCCESS
+        );
+        assert_eq!(ir_rep.is_text, vk::TRUE);
+        assert!(ir_rep.data_size > 0);
+
+        unsafe {
+            vkDestroyPipeline(dev, c_pipe, std::ptr::null());
+            vkDestroyPipelineLayout(dev, pl, std::ptr::null());
+            vkDestroyShaderModule(dev, sm, std::ptr::null());
+            vkDestroyRenderPass(dev, rp2, std::ptr::null());
+            vkDestroyCommandPool(dev, pool, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
         }
     }

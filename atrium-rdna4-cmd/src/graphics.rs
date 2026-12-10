@@ -544,7 +544,7 @@ pub enum ColorFormat {
     Rgb10A2Unorm,
     /// Packed 11-bit R, 11-bit G, 10-bit B unsigned float (`COLOR_10_11_11`, `NUMBER_FLOAT`, `SWAP_STD`).
     B10G11R11Ufloat,
-    /// Packed 5-bit R, 6-bit G, 5-bit B UNORM (`COLOR_5_6_5`, `NUMBER_UNORM`, `SWAP_ALT`).
+    /// Packed 5-bit R, 6-bit G, 5-bit B UNORM (`COLOR_5_6_5`, `NUMBER_UNORM`, `SWAP_STD_REV`).
     R5G6B5Unorm,
 }
 
@@ -647,7 +647,7 @@ impl ColorFormat {
         // COLOR_32_32 = 11, COLOR_16_16_16_16 = 12, COLOR_32_32_32_32 = 14,
         // COLOR_5_6_5 = 16
         // SurfaceNumber: UNORM = 0, SNORM = 1, UINT = 4, SINT = 5, SRGB = 6, FLOAT = 7
-        // SurfaceSwap: SWAP_STD = 0, SWAP_ALT = 1
+        // SurfaceSwap: SWAP_STD = 0, SWAP_ALT = 1, SWAP_STD_REV = 2
         let (fmt, num_type, swap, blend_clamp) = match self {
             Self::Unused => return 0,
             Self::R8Unorm => (1u32, 0u32, 0u32, 1u32),
@@ -691,7 +691,7 @@ impl ColorFormat {
             Self::Rgba32F => (14, 7, 0, 0),
             Self::Rgb10A2Unorm => (9, 0, 0, 1),
             Self::B10G11R11Ufloat => (6, 7, 0, 0),
-            Self::R5G6B5Unorm => (16, 0, 1, 1),
+            Self::R5G6B5Unorm => (16, 0, 2, 1),
         };
         let blend_bypass = if self.is_integer() { 1u32 << 16 } else { 0u32 };
         fmt | (num_type << 8)
@@ -1350,6 +1350,10 @@ pub struct RasterizerState {
     pub rasterizer_discard_enable: bool,
     /// True to use last vertex of primitive as provoking vertex (`FLAT_SHADE`).
     pub provoking_vertex_last: bool,
+    /// Line rasterization mode (`0=Default, 1=Rectangular, 2=Bresenham`, `VK_{KHR,EXT}_line_rasterization`).
+    pub line_rasterization_mode: u8,
+    /// When true alongside `depth_clamp_enable`, clamp viewport depth to `[0.0, 1.0]` (`VK_EXT_depth_clamp_zero_one`).
+    pub depth_clamp_zero_one: bool,
 }
 
 /// Input-assembly primitive topology (`VGT_PRIMITIVE_TYPE.PRIM_TYPE`).
@@ -1477,6 +1481,10 @@ pub struct GraphicsPipelineState {
     /// shader writes packed 2×f16 exports (`SPI_SHADER_FP16_ABGR = 4`) with
     /// matching `SX_PS_DOWNCONVERT` / `SX_BLEND_OPT_EPSILON`.
     pub ps_fp16_export_mask: u8,
+    /// Per-attachment fragment shader exported component count (`0` = inherit
+    /// format default; `1..=4` overrides `SPI_SHADER_32_R`/`GR` to
+    /// `SPI_SHADER_32_ABGR` when the PS exports more components than the format).
+    pub ps_col_export_comps: [u8; MAX_COLOR_ATTACHMENTS],
     /// Pixel shader executes in Wave32 (`true`, default) or Wave64 (`false`, requires `S_WQM_B64`).
     pub ps_wave32: bool,
     /// Enable verified GFX12 scheduler/prefetch tuning (`FWD_PROGRESS` on PS/GS, `WGP_MODE` on
@@ -1524,6 +1532,7 @@ impl Default for GraphicsPipelineState {
             blend_constants: [0.0; 4],
             sample_count: 1,
             ps_fp16_export_mask: 0,
+            ps_col_export_comps: [0; MAX_COLOR_ATTACHMENTS],
             ps_wave32: true,
             ps_sched_tune: false,
         }
@@ -1659,6 +1668,7 @@ pub struct RenderPassBuilder {
     last_viewport: Option<Viewport>,
     last_negative_one_to_one: bool,
     last_z_clamp_viewport: bool,
+    last_depth_clamp_zero_one: bool,
 }
 
 impl Default for RenderPassBuilder {
@@ -1709,6 +1719,7 @@ impl RenderPassBuilder {
             last_viewport: None,
             last_negative_one_to_one: false,
             last_z_clamp_viewport: true,
+            last_depth_clamp_zero_one: false,
         }
     }
 
@@ -1991,6 +2002,7 @@ impl RenderPassBuilder {
         self.depth_format = desc.depth_stencil.map(|d| d.format);
         self.last_negative_one_to_one = false;
         self.last_z_clamp_viewport = true;
+        self.last_depth_clamp_zero_one = false;
         self.emit_color_targets(&desc.color_attachments)?;
         self.emit_depth_target(desc.depth_stencil.as_ref(), desc.sample_count);
         self.emit_viewport_scissor_raw(
@@ -2292,7 +2304,13 @@ impl RenderPassBuilder {
             (vp.max_depth - vp.min_depth, vp.min_depth)
         };
         let (zmin, zmax) = if self.last_z_clamp_viewport {
-            (vp.min_depth.min(vp.max_depth), vp.min_depth.max(vp.max_depth))
+            let z0 = vp.min_depth.min(vp.max_depth);
+            let z1 = vp.min_depth.max(vp.max_depth);
+            if self.last_depth_clamp_zero_one {
+                (z0.clamp(0.0, 1.0), z1.clamp(0.0, 1.0))
+            } else {
+                (z0, z1)
+            }
         } else if self.depth_format == Some(DepthStencilFormat::D16Unorm) {
             (0.0_f32, 1.0_f32)
         } else {
@@ -2515,12 +2533,22 @@ impl RenderPassBuilder {
             | (zclip_disable << 26)
             | (zclip_disable << 27);
         self.g.reg(PA_CL_CLIP_CNTL, clip_cntl);
+        // GFX12 PA_SC_LINE_CNTL: PERPENDICULAR_ENDCAP_ENA[11] | DX10_DIAMOND_TEST_ENA[12] for Rectangular.
+        let line_cntl = if s.rasterizer.line_rasterization_mode == 1 {
+            (1u32 << 11) | (1u32 << 12)
+        } else {
+            0
+        };
+        self.g.reg(PA_SC_LINE_CNTL, line_cntl);
         let z_clamp_vp = s.rasterizer.depth_clamp_enable || depth_clip_en;
+        let z_clamp_01 = s.rasterizer.depth_clamp_enable && s.rasterizer.depth_clamp_zero_one;
         if self.last_negative_one_to_one != s.rasterizer.negative_one_to_one
             || self.last_z_clamp_viewport != z_clamp_vp
+            || self.last_depth_clamp_zero_one != z_clamp_01
         {
             self.last_negative_one_to_one = s.rasterizer.negative_one_to_one;
             self.last_z_clamp_viewport = z_clamp_vp;
+            self.last_depth_clamp_zero_one = z_clamp_01;
             if let Some(vp) = self.last_viewport {
                 self.emit_viewport_z_regs(vp);
             }
@@ -2594,7 +2622,15 @@ impl RenderPassBuilder {
                     sx_downconvert |= fmt.sx_ps_downconvert_fp16() << (4 * i);
                     sx_epsilon |= fmt.sx_blend_opt_epsilon_fp16() << (4 * i);
                 } else {
-                    spi_col_fmt |= fmt.spi_shader_col_format() << (4 * i);
+                    let base_spi = fmt.spi_shader_col_format();
+                    let comps = s.ps_col_export_comps[i];
+                    let spi = match (base_spi, comps) {
+                        (0, _) => 0,
+                        (1, 0 | 1) => 1,
+                        (2, 0 | 1 | 2) => 2,
+                        _ => 9,
+                    };
+                    spi_col_fmt |= spi << (4 * i);
                 }
             }
             self.g.reg(SPI_SHADER_COL_FORMAT, spi_col_fmt);
@@ -4091,6 +4127,7 @@ mod tests {
             negative_one_to_one: false,
             rasterizer_discard_enable: false,
             provoking_vertex_last: true,
+            ..Default::default()
         };
         pipe.depth_stencil = DepthStencilState {
             depth_test_enable: true,
@@ -5593,7 +5630,7 @@ mod tests {
             (ColorFormat::Rgba32Uint, 16, 14 | (4 << 8) | (1 << 16) | (1 << 17), 9),
             (ColorFormat::Rgba32Sint, 16, 14 | (5 << 8) | (1 << 16) | (1 << 17), 9),
             (ColorFormat::B10G11R11Ufloat, 4, 6 | (7 << 8) | (1 << 17), 9),
-            (ColorFormat::R5G6B5Unorm, 2, 16 | (0 << 8) | (1 << 11) | (1 << 15) | (1 << 17), 9),
+            (ColorFormat::R5G6B5Unorm, 2, 16 | (0 << 8) | (2 << 11) | (1 << 15) | (1 << 17), 9),
         ];
 
         for (fmt, bpp, expected_info, expected_spi) in cases {
@@ -7265,5 +7302,95 @@ mod tests {
         check(DepthBiasRepresentation::LeastRepresentableValueForceUnorm, false, (-24i32) as u32 & 0xff, 6.0);
         check(DepthBiasRepresentation::LeastRepresentableValueForceUnorm, true, (-24i32) as u32 & 0xff, 3.0);
         check(DepthBiasRepresentation::Float, false, 0, 3.0);
+    }
+
+    #[test]
+    fn wave45_line_rasterization_and_depth_clamp_zero_one() {
+        let mut rp = RenderPassBuilder::new();
+        let mut pipe = base_pipeline();
+        pipe.rasterizer.line_rasterization_mode = 1; // Rectangular (PERPENDICULAR_ENDCAP_ENA | DX10_DIAMOND_TEST_ENA)
+        pipe.rasterizer.depth_clamp_enable = true;
+        pipe.rasterizer.depth_clamp_zero_one = true;
+        rp.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_viewport_scissor(
+                Viewport { x: 0.0, y: 0.0, width: 64.0, height: 64.0, min_depth: 0.25, max_depth: 0.75 },
+                Scissor::full(64, 64),
+            )
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .set_viewport_scissor(
+                Viewport { x: 0.0, y: 0.0, width: 64.0, height: 64.0, min_depth: -0.5, max_depth: 1.5 },
+                Scissor::full(64, 64),
+            )
+            .unwrap()
+            .draw(3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(PA_SC_LINE_CNTL - CTX_BASE) / 4, (1 << 11) | (1 << 12)][..],
+        )));
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(PA_SC_VPORT_ZMIN_0 - CTX_BASE) / 4, 0.25f32.to_bits(), 0.75f32.to_bits()][..],
+        )));
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(PA_SC_VPORT_ZMIN_0 - CTX_BASE) / 4, 0.0f32.to_bits(), 1.0f32.to_bits()][..],
+        )));
+    }
+
+    #[test]
+    fn wave45_spi_shader_col_format_respects_ps_export_comps() {
+        let mut rp_desc = base_render_pass(64, 64);
+        rp_desc.color_attachments[0].format = ColorFormat::R32Uint;
+
+        let mut pipe_1ch = base_pipeline();
+        pipe_1ch.ps_col_export_comps = [1, 0, 0, 0];
+        let mut rp1 = RenderPassBuilder::new();
+        rp1.begin_render_pass(&rp_desc).unwrap();
+        rp1.set_pipeline(&pipe_1ch).unwrap();
+        rp1.draw(3, 1, 0, 0).unwrap();
+        rp1.end_render_pass().unwrap();
+        let dw1 = rp1.into_dwords().unwrap();
+        assert!(packets(&dw1).contains(&(
+            op::SET_CONTEXT_REG,
+            &[(SPI_SHADER_COL_FORMAT - CTX_BASE) / 4, 1][..],
+        )));
+
+        let mut pipe_4ch = base_pipeline();
+        pipe_4ch.ps_col_export_comps = [4, 0, 0, 0];
+        let mut rp4 = RenderPassBuilder::new();
+        rp4.begin_render_pass(&rp_desc).unwrap();
+        rp4.set_pipeline(&pipe_4ch).unwrap();
+        rp4.draw(3, 1, 0, 0).unwrap();
+        rp4.end_render_pass().unwrap();
+        let dw4 = rp4.into_dwords().unwrap();
+        assert!(packets(&dw4).contains(&(
+            op::SET_CONTEXT_REG,
+            &[(SPI_SHADER_COL_FORMAT - CTX_BASE) / 4, 9][..],
+        )));
+
+        let mut rg_desc = base_render_pass(64, 64);
+        rg_desc.color_attachments[0].format = ColorFormat::Rg32Sfloat;
+        let mut pipe_2ch = base_pipeline();
+        pipe_2ch.ps_col_export_comps = [2, 0, 0, 0];
+        let mut rp2 = RenderPassBuilder::new();
+        rp2.begin_render_pass(&rg_desc).unwrap();
+        rp2.set_pipeline(&pipe_2ch).unwrap();
+        rp2.draw(3, 1, 0, 0).unwrap();
+        rp2.end_render_pass().unwrap();
+        let dw2 = rp2.into_dwords().unwrap();
+        assert!(packets(&dw2).contains(&(
+            op::SET_CONTEXT_REG,
+            &[(SPI_SHADER_COL_FORMAT - CTX_BASE) / 4, 2][..],
+        )));
     }
 }

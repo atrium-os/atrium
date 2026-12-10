@@ -845,6 +845,9 @@ pub struct ImageViewCreatePayload {
     /// Component swizzle `[r, g, b, a]` encoded as `VkComponentSwizzle` raw enum values (`0` = identity).
     #[serde(default)]
     pub components: [u8; 4],
+    /// `VkImageAspectFlags` raw value (`0` = inherit default aspect, `2` = depth, `4` = stencil).
+    #[serde(default)]
+    pub aspect_mask: u32,
 }
 
 /// Destroy an image view (`OP_GPU_IMAGE_VIEW_DESTROY`).
@@ -973,6 +976,9 @@ pub struct SamplerCreatePayload {
     /// Non-zero for `VK_TRUE` unnormalized coordinates.
     #[serde(default)]
     pub unnormalized_coords: u8,
+    /// True when `VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT` is set.
+    #[serde(default)]
+    pub non_seamless_cube_map: bool,
 }
 
 /// Destroy a sampler.
@@ -1233,6 +1239,9 @@ pub struct RtPipelineCreatePayload {
     pub max_ray_recursion_depth: u32,
     /// Backend-specific optional state blob.
     pub state_blob: Vec<u8>,
+    /// Enable `robustBufferAccess` / `robustBufferAccess2` bounds checking across RT shaders.
+    #[serde(default)]
+    pub robust_buffer_access: bool,
 }
 
 /// Server → client: response to [`RtPipelineCreatePayload`].

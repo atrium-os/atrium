@@ -770,3 +770,40 @@ fn wave44_subgroup_rotate_and_clustered_rotate_compile() {
     assert!(!text.contains('<'), "decode error in listing:\n{text}");
     assert!(text.contains("DS_BPERMUTE_B32"), "expected DS_BPERMUTE_B32:\n{text}");
 }
+
+#[test]
+fn rdna4_wave45_read_clock_emits_sendmsg_rtn_and_wait_kmcnt() {
+    use atrium_gir as g;
+
+    let mut f = g::Function {
+        name: "clock".into(),
+        stage: g::Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 0)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let c0 = f.new_value(g::Ty::I32);
+    let clk = f.new_value(g::Ty::I64);
+    f.body = vec![
+        g::Node::Inst(g::Inst { result: Some(c0), op: g::Op::Const(0) }),
+        g::Node::Inst(g::Inst { result: Some(clk), op: g::Op::ReadClock { device_scope: true } }),
+        g::Node::Inst(g::Inst { result: None, op: g::Op::Store(g::Space::Buffer { set: 0, binding: 0 }, c0, clk) }),
+        g::Node::Inst(g::Inst { result: None, op: g::Op::Return }),
+    ];
+    let bin = compile(&f).expect("Op::ReadClock must compile");
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error in listing:\n{text}");
+    assert!(text.contains("S_SENDMSG_RTN_B64"), "expected S_SENDMSG_RTN_B64:\n{text}");
+    assert!(text.contains("S_WAIT_KMCNT"), "expected S_WAIT_KMCNT:\n{text}");
+}

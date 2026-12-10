@@ -127,6 +127,7 @@ fn sampler_create_roundtrip() {
         lod_bias: -0.5,
         border_color: 4,
         unnormalized_coords: 1,
+        non_seamless_cube_map: true,
     };
     let r: SamplerCreatePayload = roundtrip(&p);
     assert_eq!(r.max_anisotropy, 16.0);
@@ -134,6 +135,7 @@ fn sampler_create_roundtrip() {
     assert_eq!(r.lod_bias, -0.5);
     assert_eq!(r.border_color, 4);
     assert_eq!(r.unnormalized_coords, 1);
+    assert!(r.non_seamless_cube_map);
 }
 
 #[test]
@@ -375,6 +377,7 @@ fn bda_and_rt_payloads_roundtrip() {
         }],
         max_ray_recursion_depth: 4,
         state_blob: vec![1, 2, 3],
+        robust_buffer_access: true,
     };
     assert_eq!(roundtrip(&rt_pipe), rt_pipe);
     let rt_pipe_resp = RtPipelineCreateResponse {
@@ -407,6 +410,7 @@ fn bda_and_rt_payloads_roundtrip() {
         base_array_layer: 0,
         layer_count: 6,
         components: [1, 4, 5, 6],
+        aspect_mask: 1,
     };
     assert_eq!(roundtrip(&img_view), img_view);
     let img_view_3d = ImageViewCreatePayload {
@@ -419,6 +423,7 @@ fn bda_and_rt_payloads_roundtrip() {
         base_array_layer: 0,
         layer_count: 1,
         components: [0; 4],
+        aspect_mask: 0,
     };
     assert_eq!(roundtrip(&img_view_3d), img_view_3d);
     let img_view_destroy = ImageViewDestroyPayload {

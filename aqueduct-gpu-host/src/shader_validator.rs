@@ -572,6 +572,9 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
         || cap == C::FloatControls2 as u32
         || cap == C::AtomicFloat32AddEXT as u32
         || cap == C::AtomicFloat32MinMaxEXT as u32
+        || cap == C::ShaderClockKHR as u32
+        || cap == C::SubgroupVoteKHR as u32
+        || cap == C::SubgroupBallotKHR as u32
         || cap == C::VulkanMemoryModel as u32
         || cap == C::VulkanMemoryModelDeviceScope as u32
     {

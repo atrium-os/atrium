@@ -527,6 +527,16 @@ impl InterfaceContext {
                                 Some(atrium_spv_ir::BuiltinKind::SubgroupId),
                             SpvBuiltIn::NumSubgroups =>
                                 Some(atrium_spv_ir::BuiltinKind::NumSubgroups),
+                            SpvBuiltIn::SubgroupEqMask =>
+                                Some(atrium_spv_ir::BuiltinKind::SubgroupEqMask),
+                            SpvBuiltIn::SubgroupGeMask =>
+                                Some(atrium_spv_ir::BuiltinKind::SubgroupGeMask),
+                            SpvBuiltIn::SubgroupGtMask =>
+                                Some(atrium_spv_ir::BuiltinKind::SubgroupGtMask),
+                            SpvBuiltIn::SubgroupLeMask =>
+                                Some(atrium_spv_ir::BuiltinKind::SubgroupLeMask),
+                            SpvBuiltIn::SubgroupLtMask =>
+                                Some(atrium_spv_ir::BuiltinKind::SubgroupLtMask),
                             SpvBuiltIn::LaunchIdKHR =>
                                 Some(atrium_spv_ir::BuiltinKind::LaunchId),
                             SpvBuiltIn::LaunchSizeKHR =>

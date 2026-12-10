@@ -108,6 +108,8 @@ pub struct ImageViewRecord {
     pub layer_count: u32,
     /// Component swizzle `[r, g, b, a]` encoded as `VkComponentSwizzle` (`0` = identity).
     pub components: [u8; 4],
+    /// `VkImageAspectFlags` raw value (`0` = default, `2` = depth, `4` = stencil).
+    pub aspect_mask: u32,
 }
 
 /// Buffer book-keeping.

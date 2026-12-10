@@ -910,6 +910,8 @@ pub struct SamplerDescParams {
     pub max_anisotropy: u8,
     /// Preset border color encoding (`SQ_IMG_SAMP_WORD3.BORDER_COLOR_TYPE[31:30]`: 0=transp black, 1=opaque black, 2=opaque white).
     pub border_color_type: u32,
+    /// Disable seam blending across cubemap faces (`SQ_IMG_SAMP_WORD0.DISABLE_CUBE_WRAP[28]`, `VK_EXT_non_seamless_cube_map`).
+    pub disable_cube_wrap: bool,
 }
 
 impl Default for SamplerDescParams {
@@ -928,6 +930,7 @@ impl Default for SamplerDescParams {
             compare_func: None,
             max_anisotropy: 1,
             border_color_type: 0,
+            disable_cube_wrap: false,
         }
     }
 }
@@ -963,13 +966,14 @@ pub fn build_sampler_descriptor(p: &SamplerDescParams) -> Result<[u32; 4], &'sta
 
     // SQ_IMG_SAMP_WORD0:
     // CLAMP_X[2:0] | CLAMP_Y[5:3] | CLAMP_Z[8:6] | MAX_ANISO_RATIO[11:9] |
-    // DEPTH_COMPARE_FUNC[14:12] | FORCE_UNNORMALIZED[15]
+    // DEPTH_COMPARE_FUNC[14:12] | FORCE_UNNORMALIZED[15] | DISABLE_CUBE_WRAP[28]
     let word0 = (p.address_mode_u as u32)
         | ((p.address_mode_v as u32) << 3)
         | ((p.address_mode_w as u32) << 6)
         | (aniso_ratio << 9)
         | (depth_compare << 12)
-        | (u32::from(p.unnormalized_coords) << 15);
+        | (u32::from(p.unnormalized_coords) << 15)
+        | (u32::from(p.disable_cube_wrap) << 28);
 
     // SQ_IMG_SAMP_WORD1 (GFX12): MIN_LOD_GFX12[12:0] | MAX_LOD_GFX12[25:13]
     let word1 = encode_u5_8(p.min_lod) | (encode_u5_8(p.max_lod) << 13);
@@ -1468,6 +1472,7 @@ mod tests {
             compare_func: None,
             max_anisotropy: 1,
             border_color_type: 2,
+            disable_cube_wrap: false,
         })
         .unwrap();
         assert_eq!(d[0], 0 | (1 << 3) | (6 << 6));
@@ -2519,5 +2524,17 @@ mod tests {
         assert_eq!(slice2d[3] >> 28, SQ_RSRC_IMG_TYPE_2D);
         // pitch_elems = 128 / 8 = 16 -> WORD4 = 15
         assert_eq!(slice2d[4] & 0xffff, 15);
+    }
+
+    #[test]
+    fn wave45_non_seamless_cube_map_sets_disable_cube_wrap_bit() {
+        let def = build_sampler_descriptor(&SamplerDescParams::default()).unwrap();
+        assert_eq!(def[0] & (1 << 28), 0);
+        let non_seamless = build_sampler_descriptor(&SamplerDescParams {
+            disable_cube_wrap: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_ne!(non_seamless[0] & (1 << 28), 0);
     }
 }

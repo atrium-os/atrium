@@ -91,6 +91,9 @@ pub struct Abi {
     /// True when the shader queries SSBO sizes via `OpArrayLength`, appending one `u32` byte
     /// size per buffer after the descriptor-array headers in the descriptor table.
     pub buffer_sizes: bool,
+    /// Vertex shader: true when each vertex-binding table entry carries `{ va: u64, size: u64 }`
+    /// (`size` clamped to `u32::MAX` in the low 32 bits) for robust OOB vertex-fetch clamping.
+    pub vertex_buffer_sizes: bool,
     /// Vertex shader: number of varyings written to the attribute ring.
     pub vs_params: u8,
     /// Vertex shader: export `gs_prim_id` (`v1`) as a per-primitive attribute
@@ -142,6 +145,7 @@ impl Abi {
             view_index,
             descriptor_table: false,
             buffer_sizes,
+            vertex_buffer_sizes: false,
             vs_params,
             gs_prim_export: false,
             vertex_attributes: vec![],
@@ -167,6 +171,11 @@ impl Abi {
     pub fn with_buffer_sizes(mut self, enabled: bool) -> Self {
         self.buffer_sizes = enabled;
         self.promote_descriptor_table_if_needed();
+        self
+    }
+    /// Enable 16-byte `{ va: u64, size: u64 }` vertex-binding table entries when reconstructing a cached ABI.
+    pub fn with_vertex_buffer_sizes(mut self, enabled: bool) -> Self {
+        self.vertex_buffer_sizes = enabled;
         self
     }
     /// Configured vertex attributes.
@@ -226,6 +235,7 @@ impl Abi {
             view_index,
             descriptor_table,
             buffer_sizes: false,
+            vertex_buffer_sizes: false,
             vs_params,
             gs_prim_export,
             vertex_attributes,
@@ -353,10 +363,10 @@ impl Abi {
             _ => None,
         }
     }
-    /// First SGPR of the single vertex buffer VA when exactly 1 vertex binding is used.
-    /// The pair follows all other user SGPRs.
+    /// First SGPR of the single vertex buffer VA when exactly 1 vertex binding is used
+    /// and `vertex_buffer_sizes` is false. The pair follows all other user SGPRs.
     pub fn vertex_buffer_sgpr(&self) -> Option<u8> {
-        (self.vertex_bindings().len() == 1).then(|| {
+        (!self.vertex_buffer_sizes && self.vertex_bindings().len() == 1).then(|| {
             u8::try_from(
                 usize::from(self.user_base())
                     + usize::from(self.fixed_user())
@@ -366,10 +376,12 @@ impl Abi {
             .unwrap_or(u8::MAX)
         })
     }
-    /// First SGPR of the `[u64; N]` vertex buffer VA table (8B per binding in sorted binding order)
-    /// when more than 1 vertex binding is used.
+    /// First SGPR of the vertex buffer table when `vertex_buffer_sizes` is true
+    /// (`[ { va: u64, size: u64 }; N ]`, 16B per binding) or when more than 1 vertex
+    /// binding is used (`[u64; N]`, 8B per binding in sorted binding order).
     pub fn vertex_table_sgpr(&self) -> Option<u8> {
-        (self.vertex_bindings().len() > 1).then(|| {
+        let bindings_len = self.vertex_bindings().len();
+        ((self.vertex_buffer_sizes && bindings_len > 0) || bindings_len > 1).then(|| {
             u8::try_from(
                 usize::from(self.user_base())
                     + usize::from(self.fixed_user())
@@ -741,6 +753,9 @@ pub fn compile_with_abi_fp16(
     if o.robust_buffer_access && !abi.buffers.is_empty() {
         abi.buffer_sizes = true;
         abi.promote_descriptor_table_if_needed();
+    }
+    if o.robust_buffer_access && !abi.vertex_attributes.is_empty() {
+        abi.vertex_buffer_sizes = true;
     }
     if o.inline_push_constants && abi.inline_push_dwords == 0 {
         let d = eligible_inline_push_dwords(f, &abi);

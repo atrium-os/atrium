@@ -301,7 +301,11 @@ pub fn translate_with_options(
                 | C::SampledCubeArray
                 | C::ImageCubeArray
                 // Optimization hints (SPV_KHR_expect_assume / VK_KHR_shader_expect_assume).
-                | C::ExpectAssumeKHR);
+                | C::ExpectAssumeKHR
+                // Wave 45: VK_KHR_shader_clock & VK_EXT_shader_subgroup_{vote,ballot}.
+                | C::ShaderClockKHR
+                | C::SubgroupVoteKHR
+                | C::SubgroupBallotKHR);
             if !accepted {
                 return Err(FrontendError::Unsupported(format!(
                     "capability {cap:?} not supported in phase-1 v1",

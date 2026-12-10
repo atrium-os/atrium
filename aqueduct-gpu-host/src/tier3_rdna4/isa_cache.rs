@@ -144,6 +144,8 @@ struct SerAbi {
     view_index: bool,
     descriptor_table: bool,
     buffer_sizes: bool,
+    #[serde(default)]
+    vertex_buffer_sizes: bool,
     vs_params: u8,
     gs_prim_export: bool,
     vertex_attributes: Vec<SerVertexAttr>,
@@ -181,6 +183,7 @@ impl From<&Abi> for SerAbi {
             view_index: a.view_index,
             descriptor_table: a.descriptor_table,
             buffer_sizes: a.buffer_sizes,
+            vertex_buffer_sizes: a.vertex_buffer_sizes,
             vs_params: a.vs_params,
             gs_prim_export: a.gs_prim_export,
             vertex_attributes: a
@@ -249,6 +252,7 @@ impl From<SerAbi> for Abi {
             attrs,
         )
         .with_buffer_sizes(s.buffer_sizes)
+        .with_vertex_buffer_sizes(s.vertex_buffer_sizes)
         .with_inline_push_dwords(s.inline_push_dwords)
     }
 }

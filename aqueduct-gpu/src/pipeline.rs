@@ -464,6 +464,12 @@ pub struct Tier2RasterState {
     /// When true, bypass depth-format exponent rounding factor (`depthBiasExact`).
     #[serde(default)]
     pub depth_bias_exact: bool,
+    /// Line rasterization mode (`0=Default, 1=Rectangular, 2=Bresenham`, `VK_{KHR,EXT}_line_rasterization`).
+    #[serde(default)]
+    pub line_rasterization_mode: u8,
+    /// Clamp viewport depth to `[0.0, 1.0]` when `depth_clamp_enable` is active (`VK_EXT_depth_clamp_zero_one`).
+    #[serde(default)]
+    pub depth_clamp_zero_one: bool,
 }
 
 /// Tier-2 primitive topology, mirror of
@@ -1368,5 +1374,25 @@ mod tests {
         let c_bytes = postcard::to_allocvec(&c_blob).unwrap();
         let c_back: Tier2ComputeStateBlob = postcard::from_bytes(&c_bytes).unwrap();
         assert!(c_back.robust_buffer_access);
+    }
+
+    #[test]
+    fn tier2_wave45_fields_roundtrip_and_default() {
+        let r_def = Tier2RasterState::default();
+        assert_eq!(r_def.line_rasterization_mode, 0);
+        assert!(!r_def.depth_clamp_zero_one);
+        let blob = Tier2PipelineStateBlob {
+            raster: Some(Tier2RasterState {
+                line_rasterization_mode: 2,
+                depth_clamp_zero_one: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bytes = postcard::to_allocvec(&blob).unwrap();
+        let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
+        let r = back.raster.unwrap();
+        assert_eq!(r.line_rasterization_mode, 2);
+        assert!(r.depth_clamp_zero_one);
     }
 }

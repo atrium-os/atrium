@@ -1223,6 +1223,11 @@ pub enum Op {
     /// Vulkan memory-model availability/visibility semantics) without
     /// execution synchronization.
     MemoryBarrier,
+    /// Read the 64-bit shader/device clock counter (`OpReadClockKHR`).
+    ReadClock {
+        /// `true` for device scope, `false` for subgroup scope.
+        device_scope: bool,
+    },
 
     // ── Subgroup ───────────────────────────────────────────────
 
@@ -1538,7 +1543,7 @@ impl Op {
             ConstInt { .. } | ConstFloat { .. } | ConstNull
             | LoadBuiltin(_) | ImageHandle { .. } | AccelStructHandle { .. }
             | LocalAlloc { .. } | Branch(_) | Return | Discard | Demote
-            | IgnoreIntersection | TerminateRay | Barrier | MemoryBarrier => {}
+            | IgnoreIntersection | TerminateRay | Barrier | MemoryBarrier | ReadClock { .. } => {}
 
             Subgroup { args, .. } => out.extend(args.iter().map(|a| a.id)),
 
@@ -2080,9 +2085,18 @@ pub enum BuiltinKind {
     /// `gl_SubgroupID` (Compute).  uint.  Native only (default
     /// lowering: `gl_LocalInvocationIndex`).
     SubgroupId,
-    /// `gl_NumSubgroups` (Compute).  uint.  Native only (default
-    /// lowering: the workgroup's invocation count).
+    /// `(default lowering: the workgroup's invocation count).`
     NumSubgroups,
+    /// `gl_SubgroupEqMask` (`uvec4` or `uint64_t`).
+    SubgroupEqMask,
+    /// `gl_SubgroupGeMask` (`uvec4` or `uint64_t`).
+    SubgroupGeMask,
+    /// `gl_SubgroupGtMask` (`uvec4` or `uint64_t`).
+    SubgroupGtMask,
+    /// `gl_SubgroupLeMask` (`uvec4` or `uint64_t`).
+    SubgroupLeMask,
+    /// `gl_SubgroupLtMask` (`uvec4` or `uint64_t`).
+    SubgroupLtMask,
     /// `gl_LaunchIDEXT` (`LaunchIdKHR`), uvec3.
     LaunchId,
     /// `gl_LaunchSizeEXT` (`LaunchSizeKHR`), uvec3.

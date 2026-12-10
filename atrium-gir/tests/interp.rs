@@ -1193,3 +1193,291 @@ fn wave44_subgroup_rotate_and_f32_atomics_verify_and_interp() {
     let words: Vec<u32> = bufs8[&(0, 0)].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!(words[..8], [4, 8, 12, 0, 20, 24, 28, 16]);
 }
+
+#[test]
+fn wave45_read_clock_verifies_and_advances_monotonically() {
+    let mut f = Function {
+        name: "clock_test".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 0)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let c0 = f.new_value(Ty::I32);
+    let c8 = f.new_value(Ty::I32);
+    let t0 = f.new_value(Ty::I64);
+    let t1 = f.new_value(Ty::I64);
+    f.body = vec![
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(c8), op: Op::Const(8) }),
+        Node::Inst(Inst { result: Some(t0), op: Op::ReadClock { device_scope: false } }),
+        Node::Inst(Inst { result: Some(t1), op: Op::ReadClock { device_scope: true } }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, c0, t0) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, c8, t1) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+    verify::verify(&f).expect("Op::ReadClock must verify");
+    let mut g = f.clone();
+    atrium_gir::passes::optimize(&mut g);
+    let clock_count = g.body.iter().filter(|n| matches!(n, Node::Inst(i) if matches!(i.op, Op::ReadClock { .. }))).count();
+    assert_eq!(clock_count, 2, "optimize must not CSE separate ReadClock ops");
+
+    let mut bufs: interp::Buffers = HashMap::from([((0, 0), vec![0u8; 16])]);
+    interp::run(&g, [1, 1, 1], &mut bufs).expect("ReadClock interp");
+    let v0 = u64::from_le_bytes(bufs[&(0, 0)][0..8].try_into().unwrap());
+    let v1 = u64::from_le_bytes(bufs[&(0, 0)][8..16].try_into().unwrap());
+    assert!(v1 > v0 && v0 >= 1, "expected strictly increasing clock ticks, got v0={v0} v1={v1}");
+}
+
+#[test]
+fn wave45_i64_int_to_float_converts_and_verifies() {
+    use atrium_gir::{build::build, verify};
+    use atrium_spv_ir as spv;
+    use std::collections::HashMap;
+
+    let mk = |result, op| spv::Inst { result, op, source_spirv_offset: 0 };
+    let i64_val = spv::Value { id: spv::ValueId(1), ty: spv::Type::I64 };
+    let u64_val = spv::Value { id: spv::ValueId(2), ty: spv::Type::U64 };
+    let f32_s = spv::Value { id: spv::ValueId(3), ty: spv::Type::F32 };
+    let f32_u = spv::Value { id: spv::ValueId(4), ty: spv::Type::F32 };
+    let vec2_f32 = spv::Value { id: spv::ValueId(5), ty: spv::Type::Vec2(spv::VecElement::F32) };
+    let ptr_buf = spv::Value {
+        id: spv::ValueId(10),
+        ty: spv::Type::Pointer(spv::StorageClass::StorageBuffer, Box::new(spv::Type::Vec2(spv::VecElement::F32))),
+    };
+
+    let mut blocks = HashMap::new();
+    blocks.insert(
+        spv::BlockId(0),
+        spv::Block {
+            id: spv::BlockId(0),
+            kind: spv::BlockKind::Linear,
+            insts: vec![
+                mk(Some(i64_val.clone()), spv::Op::ConstInt { value: -42i64, kind: spv::IntKind::I64 }),
+                mk(Some(u64_val.clone()), spv::Op::ConstInt { value: ((1i64 << 40) + 1024), kind: spv::IntKind::U64 }),
+                mk(Some(f32_s.clone()), spv::Op::ConvertSToF(i64_val)),
+                mk(Some(f32_u.clone()), spv::Op::ConvertUToF(u64_val)),
+                mk(Some(vec2_f32.clone()), spv::Op::ConstVec(vec![f32_s, f32_u])),
+                mk(None, spv::Op::Store { ptr: ptr_buf, value: vec2_f32 }),
+                mk(None, spv::Op::Return),
+            ],
+        },
+    );
+
+    let m = spv::Module {
+        entry_points: vec![spv::EntryPoint {
+            name: "main".into(),
+            stage: spv::ShaderStage::Compute,
+            function_index: 0,
+        }],
+        functions: vec![spv::Function {
+            name: "main".into(),
+            stage: spv::ShaderStage::Compute,
+            params: vec![],
+            return_type: spv::Type::Void,
+            entry_block: spv::BlockId(0),
+            blocks,
+            local_size: Some((1, 1, 1)),
+            ssbo_bindings: HashMap::from([(10, (0, 0))]),
+            ubo_bindings: HashMap::new(),
+            workgroup_size: 0,
+            scratch_bytes: 0,
+            workgroup_var_offset: Default::default(),
+            output_varying_byte_offset: Default::default(),
+            input_varying_byte_offset: Default::default(),
+            frag_depth_output: None,
+            sample_mask_output: None,
+            varying_output_bytes: 0,
+            descriptor_arrays: vec![],
+        }],
+        uniforms: vec![],
+        push_constants_size: 0,
+        vertex_inputs: vec![],
+        varyings: vec![],
+    };
+
+    let gir = build(&m, 0).expect("i64 ConvertSToF/ConvertUToF must build");
+    verify::verify(&gir).expect("i64 ConvertSToF/ConvertUToF GIR must verify");
+    let mut bufs: interp::Buffers = HashMap::from([((0, 0), vec![0u8; 8])]);
+    interp::run(&gir, [1, 1, 1], &mut bufs).expect("i64 int-to-float interp");
+    let f0 = f32::from_le_bytes(bufs[&(0, 0)][0..4].try_into().unwrap());
+    let f1 = f32::from_le_bytes(bufs[&(0, 0)][4..8].try_into().unwrap());
+    assert_eq!(f0, -42.0);
+    assert_eq!(f1, ((1u64 << 40) + 1024) as f32);
+}
+
+#[test]
+fn wave45_float_to_i64_and_indexed_matrix_store() {
+    use atrium_gir::{build::build, verify};
+    use atrium_spv_ir as spv;
+    use std::collections::HashMap;
+
+    let mk = |result, op| spv::Inst { result, op, source_spirv_offset: 0 };
+    let f_neg = spv::Value { id: spv::ValueId(1), ty: spv::Type::F32 };
+    let f_big = spv::Value { id: spv::ValueId(2), ty: spv::Type::F32 };
+    let f_pos = spv::Value { id: spv::ValueId(3), ty: spv::Type::F32 };
+    let out_i_neg = spv::Value { id: spv::ValueId(4), ty: spv::Type::I64 };
+    let out_u_big = spv::Value { id: spv::ValueId(5), ty: spv::Type::U64 };
+    let out_i_big = spv::Value { id: spv::ValueId(6), ty: spv::Type::I64 };
+    let z = spv::Value { id: spv::ValueId(7), ty: spv::Type::I32 };
+    let p_i64 = spv::Type::Pointer(spv::StorageClass::StorageBuffer, Box::new(spv::Type::I64));
+    let ptr0 = spv::Value { id: spv::ValueId(10), ty: p_i64.clone() };
+    let ptr1 = spv::Value { id: spv::ValueId(11), ty: p_i64.clone() };
+    let ptr2 = spv::Value { id: spv::ValueId(12), ty: p_i64 };
+
+    let mut blocks = HashMap::new();
+    blocks.insert(
+        spv::BlockId(0),
+        spv::Block {
+            id: spv::BlockId(0),
+            kind: spv::BlockKind::Linear,
+            insts: vec![
+                mk(Some(f_neg.clone()), spv::Op::ConstFloat { value: -42.75, kind: spv::FloatKind::F32 }),
+                mk(Some(f_big.clone()), spv::Op::ConstFloat { value: 5_000_000_000.0, kind: spv::FloatKind::F32 }),
+                mk(Some(f_pos.clone()), spv::Op::ConstFloat { value: -5_000_000_000.0, kind: spv::FloatKind::F32 }),
+                mk(Some(out_i_neg.clone()), spv::Op::ConvertFToS(f_neg)),
+                mk(Some(out_u_big.clone()), spv::Op::ConvertFToU(f_big)),
+                mk(Some(out_i_big.clone()), spv::Op::ConvertFToS(f_pos)),
+                mk(None, spv::Op::Store { ptr: ptr0.clone(), value: out_i_neg }),
+                mk(Some(z.clone()), spv::Op::ConstInt { value: 0, kind: spv::IntKind::I32 }),
+                mk(None, spv::Op::Store { ptr: ptr1.clone(), value: out_u_big }),
+                mk(None, spv::Op::Store { ptr: ptr2.clone(), value: out_i_big }),
+                mk(None, spv::Op::Return),
+            ],
+        },
+    );
+    let ac8 = spv::Value { id: spv::ValueId(11), ty: ptr1.ty.clone() };
+    let ac16 = spv::Value { id: spv::ValueId(12), ty: ptr2.ty.clone() };
+    let blk = blocks.get_mut(&spv::BlockId(0)).unwrap();
+    blk.insts[7] = mk(Some(ac8), spv::Op::AccessChain { base: ptr0.clone(), byte_offset: 8 });
+    blk.insts.insert(8, mk(Some(ac16), spv::Op::AccessChain { base: ptr0.clone(), byte_offset: 16 }));
+
+    let m = spv::Module {
+        entry_points: vec![spv::EntryPoint {
+            name: "main".into(),
+            stage: spv::ShaderStage::Compute,
+            function_index: 0,
+        }],
+        functions: vec![spv::Function {
+            name: "main".into(),
+            stage: spv::ShaderStage::Compute,
+            params: vec![],
+            return_type: spv::Type::Void,
+            entry_block: spv::BlockId(0),
+            blocks,
+            local_size: Some((1, 1, 1)),
+            ssbo_bindings: HashMap::from([(10, (0, 0))]),
+            ubo_bindings: HashMap::new(),
+            workgroup_size: 0,
+            scratch_bytes: 0,
+            workgroup_var_offset: Default::default(),
+            output_varying_byte_offset: Default::default(),
+            input_varying_byte_offset: Default::default(),
+            frag_depth_output: None,
+            sample_mask_output: None,
+            varying_output_bytes: 0,
+            descriptor_arrays: vec![],
+        }],
+        uniforms: vec![],
+        push_constants_size: 0,
+        vertex_inputs: vec![],
+        varyings: vec![],
+    };
+
+    let gir = build(&m, 0).expect("float-to-i64 must build");
+    verify::verify(&gir).expect("float-to-i64 GIR must verify");
+    let mut bufs: interp::Buffers = HashMap::from([((0, 0), vec![0u8; 24])]);
+    interp::run(&gir, [1, 1, 1], &mut bufs).expect("float-to-i64 interp");
+    let s0 = i64::from_le_bytes(bufs[&(0, 0)][0..8].try_into().unwrap());
+    let u1 = u64::from_le_bytes(bufs[&(0, 0)][8..16].try_into().unwrap());
+    let s2 = i64::from_le_bytes(bufs[&(0, 0)][16..24].try_into().unwrap());
+    assert_eq!(s0, -42);
+    assert_eq!(u1, 5_000_000_000.0f32 as u64);
+    assert_eq!(s2, -5_000_000_000.0f32 as i64);
+
+    // Indexed matrix store into SSBO descriptor array (`blockD[0].h = mat3(...)`).
+    let idx = spv::Value { id: spv::ValueId(1), ty: spv::Type::I32 };
+    let off = spv::Value { id: spv::ValueId(2), ty: spv::Type::I32 };
+    let c1 = spv::Value { id: spv::ValueId(3), ty: spv::Type::F32 };
+    let v3 = spv::Value { id: spv::ValueId(4), ty: spv::Type::Vec3(spv::VecElement::F32) };
+    let mat3_ty = spv::Type::Mat3(spv::VecElement::F32);
+    let m3 = spv::Value { id: spv::ValueId(5), ty: mat3_ty };
+    let mat_blocks = HashMap::from([(
+        spv::BlockId(0),
+        spv::Block {
+            id: spv::BlockId(0),
+            kind: spv::BlockKind::Linear,
+            insts: vec![
+                mk(Some(idx.clone()), spv::Op::ConstInt { value: 0, kind: spv::IntKind::I32 }),
+                mk(Some(off.clone()), spv::Op::ConstInt { value: 16, kind: spv::IntKind::I32 }),
+                mk(Some(c1.clone()), spv::Op::ConstFloat { value: 1.0, kind: spv::FloatKind::F32 }),
+                mk(Some(v3.clone()), spv::Op::ConstVec(vec![c1.clone(), c1.clone(), c1])),
+                mk(Some(m3.clone()), spv::Op::ConstVec(vec![v3.clone(), v3.clone(), v3])),
+                mk(None, spv::Op::StoreIndexed {
+                    set: 0,
+                    binding: 3,
+                    array_index: idx,
+                    non_uniform: false,
+                    offset: off,
+                    value: m3,
+                }),
+                mk(None, spv::Op::Return),
+            ],
+        },
+    )]);
+    let mat_mod = spv::Module {
+        entry_points: vec![spv::EntryPoint {
+            name: "main".into(),
+            stage: spv::ShaderStage::Compute,
+            function_index: 0,
+        }],
+        functions: vec![spv::Function {
+            name: "main".into(),
+            stage: spv::ShaderStage::Compute,
+            params: vec![],
+            return_type: spv::Type::Void,
+            entry_block: spv::BlockId(0),
+            blocks: mat_blocks,
+            local_size: Some((1, 1, 1)),
+            ssbo_bindings: HashMap::new(),
+            ubo_bindings: HashMap::new(),
+            workgroup_size: 0,
+            scratch_bytes: 0,
+            workgroup_var_offset: Default::default(),
+            output_varying_byte_offset: Default::default(),
+            input_varying_byte_offset: Default::default(),
+            frag_depth_output: None,
+            sample_mask_output: None,
+            varying_output_bytes: 0,
+            descriptor_arrays: vec![spv::DescriptorArrayBinding {
+                set: 0,
+                binding: 3,
+                kind: spv::DescriptorArrayKind::Buffer,
+                array_len: Some(2),
+            }],
+        }],
+        uniforms: vec![],
+        push_constants_size: 0,
+        vertex_inputs: vec![],
+        varyings: vec![],
+    };
+    let mat_gir = build(&mat_mod, 0).expect("StoreIndexed of Mat must build");
+    verify::verify(&mat_gir).expect("StoreIndexed of Mat GIR must verify");
+    let indexed_stores = mat_gir
+        .body
+        .iter()
+        .filter(|n| matches!(n, Node::Inst(i) if matches!(i.op, Op::StoreIndexed { .. })))
+        .count();
+    assert_eq!(indexed_stores, 3, "expected 3 column StoreIndexed ops for mat3");
+}

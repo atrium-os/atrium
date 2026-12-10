@@ -1426,6 +1426,7 @@ pub(crate) fn build_sampler_desc_from_payload(
             4 | 5 => 2, // VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE / INT_OPAQUE_WHITE
             _ => 0,
         },
+        disable_cube_wrap: req.non_seamless_cube_map,
     })
     .map_err(|e| e.to_string())
 }
@@ -2827,6 +2828,8 @@ fn build_graphics_pipeline_state_with_kill_opt(
             negative_one_to_one: state.negative_one_to_one,
             rasterizer_discard_enable: r.rasterizer_discard,
             provoking_vertex_last: r.provoking_vertex_last,
+            line_rasterization_mode: r.line_rasterization_mode,
+            depth_clamp_zero_one: r.depth_clamp_zero_one,
         },
         None => RasterizerState {
             negative_one_to_one: state.negative_one_to_one,
@@ -2929,6 +2932,7 @@ fn build_graphics_pipeline_state_with_kill_opt(
         logic_op: map_logic_op(state.logic_op),
         sample_count,
         ps_fp16_export_mask: 0,
+        ps_col_export_comps: [0; atrium_rdna4_cmd::graphics::MAX_COLOR_ATTACHMENTS],
         ps_wave32: true,
         ps_sched_tune: false,
     };
@@ -2982,6 +2986,17 @@ pub(crate) struct DynamicGraphicsOverrides {
     pub blend_constants: Option<[f32; 4]>,
     pub color_write_enable_mask: Option<u32>,
     pub vertex_input: Option<Vec<vertex_fetch::VertexAttribute>>,
+    pub polygon_mode: Option<PolygonMode>,
+    pub depth_clamp_enable: Option<bool>,
+    pub depth_clip_enable: Option<Option<bool>>,
+    pub negative_one_to_one: Option<bool>,
+    pub provoking_vertex_last: Option<bool>,
+    pub logic_op_enable: Option<bool>,
+    pub line_rasterization_mode: Option<u8>,
+    pub color_blend_enable: [Option<bool>; 8],
+    pub color_blend_equation: [Option<(BlendFactor, BlendFactor, BlendOp, BlendFactor, BlendFactor, BlendOp)>; 8],
+    pub color_write_mask: [Option<u8>; 8],
+    pub vb_strides: Vec<(u32, u32)>,
 }
 
 /// Mask depth/stencil enables when dynamic rendering declares an attachment format UNDEFINED.
@@ -3001,11 +3016,52 @@ pub(crate) fn mask_unused_depth_stencil(
 }
 
 impl DynamicGraphicsOverrides {
+    /// Apply pre-compaction per-attachment blend/write-mask overrides before `apply_color_write_enable_mask`.
+    pub fn apply_blend_overrides(&self, attachments: &mut [BlendAttachmentState]) {
+        for (i, att) in attachments.iter_mut().enumerate().take(8) {
+            if let Some(en) = self.color_blend_enable[i] {
+                att.blend_enable = en;
+            }
+            if let Some((sc, dc, co, sa, da, ao)) = self.color_blend_equation[i] {
+                att.src_color_blend_factor = sc;
+                att.dst_color_blend_factor = dc;
+                att.color_blend_op = co;
+                att.src_alpha_blend_factor = sa;
+                att.dst_alpha_blend_factor = da;
+                att.alpha_blend_op = ao;
+            }
+            if let Some(mask) = self.color_write_mask[i] {
+                att.color_write_mask = mask & 0xf;
+            }
+        }
+    }
+
     pub fn apply_to(
         &self,
         state: &mut GraphicsPipelineState,
         static_depth_bias: Option<DepthBiasState>,
     ) {
+        if let Some(pm) = self.polygon_mode {
+            state.rasterizer.polygon_mode = pm;
+        }
+        if let Some(en) = self.depth_clamp_enable {
+            state.rasterizer.depth_clamp_enable = en;
+        }
+        if let Some(clip) = self.depth_clip_enable {
+            state.rasterizer.depth_clip_enable = clip;
+        }
+        if let Some(neg) = self.negative_one_to_one {
+            state.rasterizer.negative_one_to_one = neg;
+        }
+        if let Some(pv) = self.provoking_vertex_last {
+            state.rasterizer.provoking_vertex_last = pv;
+        }
+        if let Some(en) = self.logic_op_enable {
+            state.logic_op_enable = en;
+        }
+        if let Some(lm) = self.line_rasterization_mode {
+            state.rasterizer.line_rasterization_mode = lm;
+        }
         if let Some(c) = self.cull_mode {
             state.rasterizer.cull_mode = c;
         }
@@ -3098,6 +3154,206 @@ impl DynamicGraphicsOverrides {
             state.blend_constants = bc;
         }
     }
+}
+
+fn map_vk_blend_factor(raw: u32) -> Result<BlendFactor, String> {
+    Ok(match raw {
+        0 => BlendFactor::Zero,
+        1 => BlendFactor::One,
+        2 => BlendFactor::SrcColor,
+        3 => BlendFactor::OneMinusSrcColor,
+        4 => BlendFactor::DstColor,
+        5 => BlendFactor::OneMinusDstColor,
+        6 => BlendFactor::SrcAlpha,
+        7 => BlendFactor::OneMinusSrcAlpha,
+        8 => BlendFactor::DstAlpha,
+        9 => BlendFactor::OneMinusDstAlpha,
+        10 => BlendFactor::ConstantColor,
+        11 => BlendFactor::OneMinusConstantColor,
+        12 => BlendFactor::ConstantAlpha,
+        13 => BlendFactor::OneMinusConstantAlpha,
+        14 => BlendFactor::SrcAlphaSaturate,
+        15 => BlendFactor::Src1Color,
+        16 => BlendFactor::OneMinusSrc1Color,
+        17 => BlendFactor::Src1Alpha,
+        18 => BlendFactor::OneMinusSrc1Alpha,
+        other => return Err(format!("unsupported VkBlendFactor {other}")),
+    })
+}
+
+fn map_vk_blend_op(raw: u32) -> Result<BlendOp, String> {
+    Ok(match raw {
+        0 => BlendOp::Add,
+        1 => BlendOp::Subtract,
+        2 => BlendOp::ReverseSubtract,
+        3 => BlendOp::Min,
+        4 => BlendOp::Max,
+        other => return Err(format!("unsupported VkBlendOp {other}")),
+    })
+}
+
+/// Decode a `FrameOp::SetExtDynState3` body and mutate `ov` with bounded validation.
+pub(crate) fn decode_ext_dyn_state3(
+    body: &[u8],
+    ov: &mut DynamicGraphicsOverrides,
+) -> Result<(), String> {
+    use aqueduct_gpu::opcodes::ext_dyn3;
+    let (&tag, rest) = body
+        .split_first()
+        .ok_or_else(|| "SetExtDynState3 missing sub-op tag".to_string())?;
+    let read_u32 = |s: &[u8], off: usize| -> Result<u32, String> {
+        let bytes: [u8; 4] = s
+            .get(off..off + 4)
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| format!("SetExtDynState3 tag {tag} truncated at offset {off}"))?;
+        Ok(u32::from_le_bytes(bytes))
+    };
+    let read_first_count = |s: &[u8]| -> Result<(usize, usize), String> {
+        let first = read_u32(s, 0)? as usize;
+        let count = read_u32(s, 4)? as usize;
+        if first > 8 || count > 8 || first + count > 8 {
+            return Err(format!("SetExtDynState3 tag {tag} attachment range {first}..+{count} out of bounds"));
+        }
+        Ok((first, count))
+    };
+    match tag {
+        ext_dyn3::POLYGON_MODE => {
+            if rest.len() != 4 {
+                return Err(format!("SetExtDynState3 PolygonMode len {}", rest.len()));
+            }
+            ov.polygon_mode = Some(match read_u32(rest, 0)? {
+                0 => PolygonMode::Fill,
+                1 => PolygonMode::Line,
+                2 => PolygonMode::Point,
+                other => return Err(format!("invalid VkPolygonMode {other}")),
+            });
+        }
+        ext_dyn3::DEPTH_CLAMP_ENABLE => {
+            if rest.len() != 4 {
+                return Err(format!("SetExtDynState3 DepthClampEnable len {}", rest.len()));
+            }
+            ov.depth_clamp_enable = Some(read_u32(rest, 0)? != 0);
+        }
+        ext_dyn3::DEPTH_CLIP_ENABLE => {
+            if rest.len() != 4 {
+                return Err(format!("SetExtDynState3 DepthClipEnable len {}", rest.len()));
+            }
+            ov.depth_clip_enable = match read_u32(rest, 0)? {
+                0 => Some(Some(false)),
+                2 => Some(None),
+                _ => Some(Some(true)),
+            };
+        }
+        ext_dyn3::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE => {
+            if rest.len() != 4 {
+                return Err(format!("SetExtDynState3 NegativeOneToOne len {}", rest.len()));
+            }
+            ov.negative_one_to_one = Some(read_u32(rest, 0)? != 0);
+        }
+        ext_dyn3::PROVOKING_VERTEX_MODE => {
+            if rest.len() != 4 {
+                return Err(format!("SetExtDynState3 ProvokingVertexMode len {}", rest.len()));
+            }
+            ov.provoking_vertex_last = Some(match read_u32(rest, 0)? {
+                0 => false,
+                1 => true,
+                other => return Err(format!("invalid VkProvokingVertexModeEXT {other}")),
+            });
+        }
+        ext_dyn3::LOGIC_OP_ENABLE => {
+            if rest.len() != 4 {
+                return Err(format!("SetExtDynState3 LogicOpEnable len {}", rest.len()));
+            }
+            ov.logic_op_enable = Some(read_u32(rest, 0)? != 0);
+        }
+        ext_dyn3::LINE_RASTERIZATION_MODE => {
+            if rest.len() != 4 {
+                return Err(format!("SetExtDynState3 LineRasterizationMode len {}", rest.len()));
+            }
+            ov.line_rasterization_mode = Some(match read_u32(rest, 0)? {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                other => return Err(format!("unsupported VkLineRasterizationMode {other}")),
+            });
+        }
+        ext_dyn3::COLOR_BLEND_ENABLE => {
+            let (first, count) = read_first_count(rest)?;
+            if rest.len() != 8 + count {
+                return Err(format!("SetExtDynState3 ColorBlendEnable len {}", rest.len()));
+            }
+            for i in 0..count {
+                ov.color_blend_enable[first + i] = Some(rest[8 + i] != 0);
+            }
+        }
+        ext_dyn3::COLOR_BLEND_EQUATION => {
+            let (first, count) = read_first_count(rest)?;
+            if rest.len() != 8 + count * 24 {
+                return Err(format!("SetExtDynState3 ColorBlendEquation len {}", rest.len()));
+            }
+            for i in 0..count {
+                let off = 8 + i * 24;
+                ov.color_blend_equation[first + i] = Some((
+                    map_vk_blend_factor(read_u32(rest, off)?)?,
+                    map_vk_blend_factor(read_u32(rest, off + 4)?)?,
+                    map_vk_blend_op(read_u32(rest, off + 8)?)?,
+                    map_vk_blend_factor(read_u32(rest, off + 12)?)?,
+                    map_vk_blend_factor(read_u32(rest, off + 16)?)?,
+                    map_vk_blend_op(read_u32(rest, off + 20)?)?,
+                ));
+            }
+        }
+        ext_dyn3::COLOR_WRITE_MASK => {
+            let (first, count) = read_first_count(rest)?;
+            if rest.len() != 8 + count {
+                return Err(format!("SetExtDynState3 ColorWriteMask len {}", rest.len()));
+            }
+            for i in 0..count {
+                ov.color_write_mask[first + i] = Some(rest[8 + i] & 0xf);
+            }
+        }
+        ext_dyn3::LINE_STIPPLE => {
+            if rest.len() != 6 {
+                return Err(format!("SetExtDynState3 LineStipple len {}", rest.len()));
+            }
+            let factor = read_u32(rest, 0)?;
+            if factor == 0 || factor > 256 {
+                return Err(format!("invalid line stipple factor {factor}"));
+            }
+        }
+        ext_dyn3::VERTEX_BINDING_STRIDE => {
+            if rest.len() < 8 {
+                return Err(format!("SetExtDynState3 VertexBindingStride len {}", rest.len()));
+            }
+            let first = read_u32(rest, 0)?;
+            let count = read_u32(rest, 4)?;
+            if count > 32 || rest.len() != 8 + (count as usize) * 4 {
+                return Err(format!(
+                    "SetExtDynState3 VertexBindingStride count {count} len {}",
+                    rest.len()
+                ));
+            }
+            for i in 0..count {
+                let stride = read_u32(rest, 8 + (i as usize) * 4)?;
+                let binding = first
+                    .checked_add(i)
+                    .ok_or_else(|| "SetExtDynState3 binding overflow".to_string())?;
+                if let Some(slot) = ov.vb_strides.iter_mut().find(|(b, _)| *b == binding) {
+                    slot.1 = stride;
+                } else {
+                    ov.vb_strides.push((binding, stride));
+                }
+            }
+        }
+        ext_dyn3::CLEAR_VERTEX_BINDING_STRIDES => {
+            if !rest.is_empty() {
+                return Err(format!("SetExtDynState3 ClearVertexBindingStrides len {}", rest.len()));
+            }
+            ov.vb_strides.clear();
+        }
+        other => return Err(format!("unknown SetExtDynState3 tag {other}")),
+    }
+    Ok(())
 }
 
 /// Decoded `FrameOp::BeginRenderPass` body (supports 8B, 12B, and 44B variants).
@@ -5411,6 +5667,7 @@ pub(crate) struct PreparedRtPipeline {
     pub pipeline_ray_flags: u32,
     pub max_ray_recursion_depth: u32,
     pub pipeline_digest: [u8; 32],
+    pub robust_buffer_access: bool,
 }
 
 impl PreparedRtPipeline {
@@ -5566,6 +5823,7 @@ impl PreparedRtPipeline {
             h.update(&g.any_hit_shader.to_le_bytes());
             h.update(&g.intersection_shader.to_le_bytes());
         }
+        h.update(&[u8::from(req.robust_buffer_access)]);
         let pipeline_digest: [u8; 32] = h.finalize().into();
 
         Ok(Self {
@@ -5577,6 +5835,7 @@ impl PreparedRtPipeline {
             pipeline_ray_flags,
             max_ray_recursion_depth: req.max_ray_recursion_depth,
             pipeline_digest,
+            robust_buffer_access: req.robust_buffer_access,
         })
     }
 
@@ -5634,8 +5893,9 @@ impl PreparedRtPipeline {
         var_bytes.push(u8::from(want_w24));
         var_bytes.push(u8::from(want_w27));
         var_bytes.push(u8::from(want_w31_spill));
+        var_bytes.push(u8::from(self.robust_buffer_access));
         let key = super::isa_cache::compute_cache_key(
-            b"rt-uber-v7",
+            b"rt-uber-v8",
             &[&self.pipeline_digest, &var_bytes],
         );
         if let Some(hit) = super::isa_cache::lookup(&key) {
@@ -5671,6 +5931,7 @@ impl PreparedRtPipeline {
                 rt_wave24_opt: want_w24,
                 rt_wave27_opt: want_w27,
                 rt_wave31_bvh_spill: want_w31_spill,
+                robust_buffer_access: self.robust_buffer_access,
                 ..CompilerOptions::default()
             },
             sbt_buffer_bytes,
@@ -6752,6 +7013,7 @@ mod tests {
             pipeline_ray_flags: 0,
             max_ray_recursion_depth: 1,
             pipeline_digest: [7u8; 32],
+            robust_buffer_access: false,
         };
         let bin_1x1 = prep
             .compile_variant_with_local_size(0, RtSbtConfig::default(), None, [1, 1, 1])
@@ -6912,6 +7174,7 @@ mod tests {
             pipeline_ray_flags: 0,
             max_ray_recursion_depth: 1,
             pipeline_digest: [9u8; 32],
+            robust_buffer_access: false,
         };
         let bin_8x8 = prep
             .compile_variant_with_local_size(0, RtSbtConfig::default(), None, [8, 8, 1])
@@ -6968,6 +7231,7 @@ mod tests {
             }],
             max_ray_recursion_depth: 1,
             state_blob: vec![],
+            robust_buffer_access: false,
         };
         let p_none = PreparedRtPipeline::from_payload(&mk_req(0), &[rgen_spv.clone()]).unwrap();
         let p_tri = PreparedRtPipeline::from_payload(&mk_req(0x0000_1000), &[rgen_spv.clone()]).unwrap();
@@ -7391,6 +7655,7 @@ mod tests {
             ],
             max_ray_recursion_depth: 1,
             state_blob: Vec::new(),
+            robust_buffer_access: false,
         };
         let prep = PreparedRtPipeline::from_payload(&req, &[spv_rg]).unwrap();
         assert_eq!(

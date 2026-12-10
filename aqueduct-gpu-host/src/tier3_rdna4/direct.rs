@@ -1145,7 +1145,7 @@ mod hw {
         build_vs_user_sgprs_with_push, blend_blit_z_slices, choose_buffer_slab_tier,
         choose_rt_trace_rays_local_size, clip_clear_rect, compute_blit_z_sample,
         compute_image_footprint, convert_vertex_attributes, convert_vertex_input_and_divisors,
-        copy_image_dst_extent, decode_trace_rays_indirect2_cmd,
+        copy_image_dst_extent, decode_ext_dyn_state3, decode_trace_rays_indirect2_cmd,
         decode_trace_rays_indirect_dims, effective_callable_sbt_size,
         estimate_as_build_sizes,
         execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
@@ -1539,7 +1539,7 @@ mod hw {
     const DESC_RING_BYTES: u64 = (DESC_RING_SLOTS * DESC_SLOT_BYTES) as u64;
     const DESC_SLAB_RING_BYTES: u64 = 2 * 1024 * 1024;
     const DESC_SLAB_RESERVE: usize = 512 * 1024;
-    const VB_TABLE_SLOT_BYTES: usize = 64;
+    const VB_TABLE_SLOT_BYTES: usize = 256;
     const VB_TABLE_RING_SLOTS: usize = 256;
     const VB_TABLE_RING_BYTES: u64 = (VB_TABLE_RING_SLOTS * VB_TABLE_SLOT_BYTES) as u64;
     const UPDATE_UPLOAD_RING_BYTES: u64 = 1024 * 1024;
@@ -1747,6 +1747,7 @@ mod hw {
         fs_spec_overrides: Vec<(u32, u32)>,
         fs_func: Option<atrium_gir::Function>,
         fs_f32_output_mask: u8,
+        fs_output_comps: [u8; 8],
         fs_variants: HashMap<(u8, bool, bool, [u8; 4]), CompiledFsVariant>,
         vs_variants: HashMap<Vec<vertex_fetch::VertexAttribute>, CompiledVsVariant>,
         base_state: GraphicsPipelineState,
@@ -2240,6 +2241,14 @@ mod hw {
             };
             let (vs_bo, vs_va) = self.alloc_exec_code(&vs_bin.code)?;
             let (ps_bo, ps_va) = self.alloc_exec_code(&ps_bin.code)?;
+            let mut fast_clear_col_export_comps =
+                [0u8; atrium_rdna4_cmd::graphics::MAX_COLOR_ATTACHMENTS];
+            for &(tgt, mask) in &ps_bin.exports {
+                if usize::from(tgt) < atrium_rdna4_cmd::graphics::MAX_COLOR_ATTACHMENTS && mask != 0
+                {
+                    fast_clear_col_export_comps[usize::from(tgt)] = mask.count_ones() as u8;
+                }
+            }
             let base_state = GraphicsPipelineState {
                 vs_va,
                 ps_va,
@@ -2278,6 +2287,7 @@ mod hw {
                 blend_constants: [0.0; 4],
                 sample_count: 1,
                 ps_fp16_export_mask: base_fp16_mask,
+                ps_col_export_comps: fast_clear_col_export_comps,
                 ps_wave32: !(want_ps_wave64 && ps_bin.wave64_safe),
                 ps_sched_tune: ps_sched_tune_enabled(),
             };
@@ -4192,9 +4202,6 @@ mod hw {
                         view.image_id.raw()
                     ));
                 }
-                let format = kind
-                    .desc_format()
-                    .ok_or_else(|| format!("image view {id} format cannot be bound as sampled/storage image"))?;
                 let last_level = view
                     .base_mip_level
                     .checked_add(view.level_count.saturating_sub(1))
@@ -4208,6 +4215,76 @@ mod hw {
                 {
                     return Err(format!("image view {id} array layer range out of bounds"));
                 }
+                if let DirectImageKind::DepthStencil { has_stencil, .. } = kind {
+                    if view.aspect_mask == 4 {
+                        if !has_stencil {
+                            return Err(format!(
+                                "image view {id} stencil aspect requested for non-stencil image"
+                            ));
+                        }
+                        let base_sva = t
+                            .stencil_gpu_va()
+                            .ok_or_else(|| format!("image view {id} missing stencil backing"))?;
+                        let swizzle_override = crate::tier3_rdna4::direct_wave_a::compose_view_swizzle(
+                            CmdImageFormat::R8Uint,
+                            view.components,
+                        );
+                        if t.samples == 4 {
+                            if view.view_type != WireImageViewType::Tex2D {
+                                return Err(format!("4x MSAA image view {id} must be Tex2D"));
+                            }
+                            return Ok(ImageDescSource {
+                                va: base_sva,
+                                width: t.width,
+                                height: t.height,
+                                pitch_bytes: 0,
+                                format: CmdImageFormat::R8Uint,
+                                view_type: ImageViewType::Tex2DMsaa,
+                                base_level: 0,
+                                last_level: 0,
+                                mip_levels: 1,
+                                array_layers: 1,
+                                base_array_layer: 0,
+                                byte_size: Some(t.stencil_bytes),
+                                allow_storage: false,
+                                sw_mode: SW_MODE_64KB_2D,
+                                samples: 4,
+                                dcc: false,
+                                swizzle_override,
+                            });
+                        }
+                        let (va, view_type, array_layers, base_array_layer, slice_bytes) =
+                            resolve_view_array_slice(
+                                base_sva,
+                                t.stencil_one_layer_bytes,
+                                view.view_type,
+                                view.base_array_layer,
+                                view.layer_count,
+                                1,
+                            )?;
+                        return Ok(ImageDescSource {
+                            va,
+                            width: t.width,
+                            height: t.height,
+                            pitch_bytes: 0,
+                            format: CmdImageFormat::R8Uint,
+                            view_type,
+                            base_level: 0,
+                            last_level: 0,
+                            mip_levels: 1,
+                            array_layers,
+                            base_array_layer,
+                            byte_size: Some(slice_bytes),
+                            allow_storage: false,
+                            sw_mode: SW_MODE_64KB_2D,
+                            samples: t.samples,
+                            dcc: false,
+                            swizzle_override,
+                        });
+                    }
+                }
+                let format = super::resolve_view_desc_format(kind, view.aspect_mask)
+                    .ok_or_else(|| format!("image view {id} format cannot be bound as sampled/storage image"))?;
                 if t.samples == 4 {
                     if view.view_type != WireImageViewType::Tex2D {
                         return Err(format!("4x MSAA image view {id} must be Tex2D"));
@@ -4870,6 +4947,7 @@ mod hw {
         last_base_vertex: u32,
         vb_bindings: Vec<u32>,
         vertex_attrs: Vec<vertex_fetch::VertexAttribute>,
+        vertex_buffer_sizes: bool,
         last_verified_bounds: Option<(u32, u32, u32, u32, bool, i32)>,
     }
 
@@ -6220,17 +6298,25 @@ mod hw {
                         );
                         if !(wave29_opt_enabled() && last_bounds == Some(bounds_key)) {
                             let cached_ref = rp.cached_draw.as_ref().expect("checked cached_draw");
-                            validate_draw_vertex_bounds(
-                                &cached_ref.vertex_attrs,
-                                &cached_ref.vb_bindings,
-                                bound_vbs,
-                                base_vertex,
-                                vtx_count,
-                                base_instance,
-                                inst_count,
-                                indexed,
-                                vertex_offset,
-                            )?;
+                            if cached_ref.vertex_buffer_sizes {
+                                for &b in &cached_ref.vb_bindings {
+                                    if !bound_vbs.contains_key(&b) {
+                                        return Err(format!("missing bound vertex buffer for binding {b}"));
+                                    }
+                                }
+                            } else {
+                                validate_draw_vertex_bounds(
+                                    &cached_ref.vertex_attrs,
+                                    &cached_ref.vb_bindings,
+                                    bound_vbs,
+                                    base_vertex,
+                                    vtx_count,
+                                    base_instance,
+                                    inst_count,
+                                    indexed,
+                                    vertex_offset,
+                                )?;
+                            }
                             if let Some(ref mut c) = rp.cached_draw {
                                 c.last_verified_bounds = Some(bounds_key);
                             }
@@ -6330,6 +6416,7 @@ mod hw {
                 ps_abi,
                 mut vs_scratch_dwords,
                 fs_f32_output_mask,
+                fs_output_comps,
                 mut gfx_state,
                 static_depth_bias,
                 mut vertex_attrs,
@@ -6347,6 +6434,7 @@ mod hw {
                     p.ps_abi.clone(),
                     p.vs_scratch_dwords,
                     p.fs_f32_output_mask,
+                    p.fs_output_comps,
                     p.base_state.clone(),
                     p.static_depth_bias,
                     p.vertex_attrs.clone(),
@@ -6356,8 +6444,19 @@ mod hw {
                     p.dynamic_vertex_input,
                 )
             };
-            if dynamic_vertex_input {
-                let active_attrs = rp.dyn_state.vertex_input.clone().unwrap_or_default();
+            if dynamic_vertex_input || !rp.dyn_state.vb_strides.is_empty() {
+                let mut active_attrs = if dynamic_vertex_input {
+                    rp.dyn_state.vertex_input.clone().unwrap_or_default()
+                } else {
+                    vertex_attrs.clone()
+                };
+                for &(binding, stride) in &rp.dyn_state.vb_strides {
+                    for attr in &mut active_attrs {
+                        if u32::from(attr.binding) == binding {
+                            attr.stride = stride;
+                        }
+                    }
+                }
                 let cached_vs = {
                     let p = st
                         .graphics_pipelines
@@ -6434,7 +6533,9 @@ mod hw {
             }
             let (mrt_remap, active_slots) = super::compute_mrt_remap(&rp.color_ids);
             let mut fp16_mask = 0u8;
+            let mut ps_col_export_comps = [0u8; atrium_rdna4_cmd::graphics::MAX_COLOR_ATTACHMENTS];
             for (phys, &orig) in active_slots.iter().enumerate() {
+                ps_col_export_comps[phys] = fs_output_comps.get(orig).copied().unwrap_or(0);
                 if let Some(cid) = rp.color_ids[orig] {
                     if let Some(t) = st.targets.get(&cid) {
                         if let DirectImageKind::Color { cb_format, .. } = t.kind {
@@ -6447,6 +6548,7 @@ mod hw {
                     }
                 }
             }
+            rp.dyn_state.apply_blend_overrides(&mut gfx_state.blend_attachments);
             let cwe_mask = rp.dyn_state.color_write_enable_mask.unwrap_or(static_cwe_mask);
             apply_color_write_enable_mask(
                 &mut gfx_state.blend_attachments,
@@ -6561,6 +6663,7 @@ mod hw {
             gfx_state.ps_lds_bytes = ps_lds_bytes;
             gfx_state.ps_scratch = ps_scratch;
             gfx_state.ps_fp16_export_mask = fp16_mask;
+            gfx_state.ps_col_export_comps = ps_col_export_comps;
             gfx_state.ps_wave32 = !(want_ps_wave64 && ps_wave64_safe);
             gfx_state.ps_sched_tune = ps_sched_tune_enabled();
             let max_scratch_dwords = vs_scratch_dwords.max(ps_scratch_dwords);
@@ -6661,21 +6764,23 @@ mod hw {
 
             let vb_bindings = vs_abi.vertex_bindings();
             if let Some((vtx_count, inst_count, indexed, vertex_offset)) = draw_bounds {
-                validate_draw_vertex_bounds(
-                    &vertex_attrs,
-                    &vb_bindings,
-                    bound_vbs,
-                    base_vertex,
-                    vtx_count,
-                    base_instance,
-                    inst_count,
-                    indexed,
-                    vertex_offset,
-                )?;
+                if !vs_abi.vertex_buffer_sizes {
+                    validate_draw_vertex_bounds(
+                        &vertex_attrs,
+                        &vb_bindings,
+                        bound_vbs,
+                        base_vertex,
+                        vtx_count,
+                        base_instance,
+                        inst_count,
+                        indexed,
+                        vertex_offset,
+                    )?;
+                }
             }
             let vb_va = if vb_bindings.is_empty() {
                 None
-            } else if vb_bindings.len() == 1 {
+            } else if vb_bindings.len() == 1 && !vs_abi.vertex_buffer_sizes {
                 let b = vb_bindings[0];
                 let (va, _) = bound_vbs
                     .get(&b)
@@ -6683,19 +6788,24 @@ mod hw {
                     .ok_or_else(|| format!("missing bound vertex buffer for binding {b}"))?;
                 Some(va)
             } else {
-                let mut vas = Vec::with_capacity(vb_bindings.len());
+                let mut words = Vec::with_capacity(
+                    vb_bindings.len() * if vs_abi.vertex_buffer_sizes { 2 } else { 1 },
+                );
                 for &b in &vb_bindings {
-                    let (va, _) = bound_vbs
+                    let (va, rem) = bound_vbs
                         .get(&b)
                         .copied()
                         .ok_or_else(|| format!("missing bound vertex buffer for binding {b}"))?;
-                    vas.push(va);
+                    words.push(va);
+                    if vs_abi.vertex_buffer_sizes {
+                        words.push(rem.min(u64::from(u32::MAX)));
+                    }
                 }
                 if *vb_table_slot >= VB_TABLE_RING_SLOTS {
                     Self::flush_rp_builder(st, rp)?;
                     *vb_table_slot = 0;
                 }
-                let va = st.write_vb_table_slot(*vb_table_slot, &vas)?;
+                let va = st.write_vb_table_slot(*vb_table_slot, &words)?;
                 *vb_table_slot += 1;
                 Some(va)
             };
@@ -6753,6 +6863,7 @@ mod hw {
                 last_base_vertex: base_vertex,
                 vb_bindings,
                 vertex_attrs,
+                vertex_buffer_sizes: vs_abi.vertex_buffer_sizes,
                 last_verified_bounds: draw_bounds.map(|(vc, ic, idx, vo)| {
                     (base_vertex, vc, base_instance, ic, idx, vo)
                 }),
@@ -7570,6 +7681,13 @@ mod hw {
                         last_dyn_state.vertex_input = Some(attrs.clone());
                         if let Some(ref mut rp) = active_rp {
                             rp.dyn_state.vertex_input = Some(attrs);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetExtDynState3 => {
+                        decode_ext_dyn_state3(body, &mut last_dyn_state)?;
+                        if let Some(ref mut rp) = active_rp {
+                            decode_ext_dyn_state3(body, &mut rp.dyn_state)?;
                             rp.dirty_pipeline = true;
                         }
                     }
@@ -11200,7 +11318,7 @@ mod hw {
         }
         let spec_key = encode_spec_overrides_key(vs_spec_overrides);
         let vs_key = isa_cache::compute_cache_key(
-            b"graphics-vs-v9",
+            b"graphics-vs-v10",
             &[
                 vs_spirv,
                 &spec_key,
@@ -11949,6 +12067,7 @@ mod hw {
                     base_array_layer: req.base_array_layer,
                     layer_count: req.layer_count,
                     components: req.components,
+                    aspect_mask: req.aspect_mask,
                 },
             );
             Ok(())
@@ -12252,6 +12371,12 @@ mod hw {
                     isa_cache::store(fs_key, &fs_bin, 0, mask, uses_kill);
                     (fs_bin, Some(fs_func), mask, uses_kill)
                 };
+            let mut fs_output_comps = [0u8; 8];
+            for &(tgt, mask) in &fs_bin.exports {
+                if (tgt as usize) < 8 && mask != 0 {
+                    fs_output_comps[tgt as usize] = mask.count_ones() as u8;
+                }
+            }
             let _ = &mut fs_func;
             let (fs_bo, ps_va) = st.alloc_exec_code(&fs_bin.code)?;
             let static_depth_bias = extract_static_depth_bias(state)?;
@@ -12326,6 +12451,7 @@ mod hw {
                     fs_spec_overrides: state.fs_spec_overrides.clone(),
                     fs_func,
                     fs_f32_output_mask,
+                    fs_output_comps,
                     fs_variants,
                     vs_variants: HashMap::new(),
                     base_state,
@@ -13044,6 +13170,7 @@ mod tests {
                     lod_bias: 0.0,
                     border_color: 0,
                     unnormalized_coords: 0,
+                    non_seamless_cube_map: false,
                 })
             },
             |as_id| {
@@ -13278,6 +13405,7 @@ mod tests {
             ],
             max_ray_recursion_depth: 1,
             state_blob: vec![],
+            robust_buffer_access: false,
         };
         let prep = PreparedRtPipeline::from_payload(&rt_req, &[rg, miss, ch, isect]).unwrap();
         let bin = prep.compile_variant(0, atrium_rdna4_compiler::RtSbtConfig::default()).unwrap();
@@ -13563,6 +13691,7 @@ mod tests {
             lod_bias: 0.0,
             border_color: 0,
             unnormalized_coords: 0,
+            non_seamless_cube_map: false,
         };
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { min_filter: 9, ..base_samp.clone() }).is_err());
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { address_modes: [9, 0, 0], ..base_samp.clone() }).is_err());
@@ -13636,6 +13765,7 @@ mod tests {
             }],
             max_ray_recursion_depth: 1,
             state_blob: vec![],
+            robust_buffer_access: false,
         };
         assert!(PreparedRtPipeline::from_payload(&bad_stage_req, &[spv_rg]).is_err());
 
@@ -13945,6 +14075,7 @@ mod tests {
                     lod_bias: 0.0,
                     border_color: 0,
                     unnormalized_coords: 0,
+                    non_seamless_cube_map: false,
                 })
             },
             |_| Err("unused".into()),
@@ -16065,7 +16196,7 @@ mod tests {
             Tier2PipelineStateBlob,
         };
         use atrium_rdna4_cmd::descriptors::{build_sampler_descriptor, SamplerAddressMode, SamplerDescParams};
-        use atrium_rdna4_cmd::graphics::{BlendFactor, LogicOp};
+        use atrium_rdna4_cmd::graphics::{BlendFactor, LogicOp, PolygonMode};
         use rspirv::binary::Assemble;
         use rspirv::dr::{Builder, Operand};
         use rspirv::spirv::{
@@ -16073,8 +16204,9 @@ mod tests {
             MemoryModel, StorageClass,
         };
         use crate::tier3_rdna4::direct_wave_a::{
-            build_graphics_pipeline_state, build_sampler_desc_from_payload, map_logic_op,
-            resolve_subresource_ranges, validate_dispatch_base, DynamicGraphicsOverrides,
+            build_graphics_pipeline_state, build_sampler_desc_from_payload, decode_ext_dyn_state3,
+            map_logic_op, resolve_subresource_ranges, validate_dispatch_base,
+            DynamicGraphicsOverrides,
         };
 
         // 1. Sampler MirrorClampToEdge (VK 4 -> cmd 3).
@@ -16092,6 +16224,7 @@ mod tests {
             lod_bias: 0.0,
             border_color: 0,
             unnormalized_coords: 0,
+            non_seamless_cube_map: false,
         })
         .unwrap();
         let expected_samp = build_sampler_descriptor(&SamplerDescParams {
@@ -16215,6 +16348,54 @@ mod tests {
         };
         ov.apply_to(&mut gfx_state, None);
         assert_eq!(gfx_state.blend_constants, [0.25, 0.5, 0.75, 1.0]);
+
+        // 2b. Wave 45: non_seamless_cube_map + decode_ext_dyn_state3 bounds & overrides.
+        let nscm = build_sampler_desc_from_payload(&SamplerCreatePayload {
+            sampler_id: ResourceId(2),
+            min_filter: 0,
+            mag_filter: 0,
+            mip_filter: 0,
+            address_modes: [2, 2, 2],
+            max_anisotropy: 1.0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            compare_enable: 0,
+            compare_op: 0,
+            lod_bias: 0.0,
+            border_color: 0,
+            unnormalized_coords: 0,
+            non_seamless_cube_map: true,
+        })
+        .unwrap();
+        assert_ne!(nscm[0] & (1 << 28), 0);
+
+        let mut dyn3 = DynamicGraphicsOverrides::default();
+        decode_ext_dyn_state3(
+            &[aqueduct_gpu::opcodes::ext_dyn3::POLYGON_MODE, 1, 0, 0, 0],
+            &mut dyn3,
+        )
+        .unwrap();
+        decode_ext_dyn_state3(
+            &[aqueduct_gpu::opcodes::ext_dyn3::LINE_RASTERIZATION_MODE, 1, 0, 0, 0],
+            &mut dyn3,
+        )
+        .unwrap();
+        let mut cwm_msg = vec![aqueduct_gpu::opcodes::ext_dyn3::COLOR_WRITE_MASK];
+        cwm_msg.extend_from_slice(&0u32.to_le_bytes());
+        cwm_msg.extend_from_slice(&1u32.to_le_bytes());
+        cwm_msg.push(0x5);
+        decode_ext_dyn_state3(&cwm_msg, &mut dyn3).unwrap();
+        assert!(decode_ext_dyn_state3(&[aqueduct_gpu::opcodes::ext_dyn3::POLYGON_MODE, 9, 0, 0, 0], &mut dyn3).is_err());
+        let mut oob_cwm = vec![aqueduct_gpu::opcodes::ext_dyn3::COLOR_WRITE_MASK];
+        oob_cwm.extend_from_slice(&7u32.to_le_bytes());
+        oob_cwm.extend_from_slice(&2u32.to_le_bytes());
+        oob_cwm.extend_from_slice(&[0xf, 0xf]);
+        assert!(decode_ext_dyn_state3(&oob_cwm, &mut dyn3).is_err());
+        dyn3.apply_blend_overrides(&mut gfx_state.blend_attachments);
+        dyn3.apply_to(&mut gfx_state, None);
+        assert_eq!(gfx_state.rasterizer.polygon_mode, PolygonMode::Line);
+        assert_eq!(gfx_state.rasterizer.line_rasterization_mode, 1);
+        assert_eq!(gfx_state.blend_attachments[0].color_write_mask, 0x5);
 
         // 3. validate_dispatch_base & resolve_subresource_ranges bounds.
         assert!(validate_dispatch_base([2, 1, 0], [2, 2, 1]).is_ok());
@@ -17733,6 +17914,7 @@ mod tests {
             logic_op: atrium_rdna4_cmd::graphics::LogicOp::Copy,
             sample_count: 1,
             ps_fp16_export_mask: 0,
+            ps_col_export_comps: [0; atrium_rdna4_cmd::graphics::MAX_COLOR_ATTACHMENTS],
             ps_wave32: true,
             ps_sched_tune: false,
         };
@@ -17790,6 +17972,54 @@ mod tests {
         assert_eq!(compacted.len(), 2);
         assert_eq!(compacted[0].color_write_mask, 0x0);
         assert_eq!(compacted[1].color_write_mask, 0xf);
+    }
+
+    #[test]
+    fn wave45_d32_s8_view_aspect_mask_selection() {
+        use atrium_rdna4_cmd::descriptors::ImageFormat as CmdImageFormat;
+
+        let kind = super::super::direct_wave_a::vk_format_to_image_kind(130)
+            .expect("D32_SFLOAT_S8_UINT supported");
+        assert_eq!(
+            super::resolve_view_desc_format(kind, 0),
+            Some(CmdImageFormat::D32Sfloat)
+        );
+        assert_eq!(
+            super::resolve_view_desc_format(kind, 2),
+            Some(CmdImageFormat::D32Sfloat)
+        );
+        assert_eq!(
+            super::resolve_view_desc_format(kind, 4),
+            Some(CmdImageFormat::R8Uint)
+        );
+    }
+}
+
+pub(crate) fn resolve_view_desc_format(
+    kind: super::direct_wave_a::DirectImageKind,
+    aspect_mask: u32,
+) -> Option<atrium_rdna4_cmd::descriptors::ImageFormat> {
+    use super::direct_wave_a::DirectImageKind;
+    use atrium_rdna4_cmd::{descriptors::ImageFormat as CmdImageFormat, graphics::DepthStencilFormat};
+
+    match (kind.desc_format(), kind) {
+        (Some(f), _) => Some(f),
+        (
+            None,
+            DirectImageKind::DepthStencil {
+                db_format: DepthStencilFormat::D32SfloatS8Uint,
+                has_stencil: true,
+                ..
+            },
+        ) if aspect_mask == 4 => Some(CmdImageFormat::R8Uint),
+        (
+            None,
+            DirectImageKind::DepthStencil {
+                db_format: DepthStencilFormat::D32SfloatS8Uint,
+                ..
+            },
+        ) if aspect_mask == 0 || (aspect_mask & 2) != 0 => Some(CmdImageFormat::D32Sfloat),
+        _ => None,
     }
 }
 

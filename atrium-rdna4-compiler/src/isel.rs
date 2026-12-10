@@ -207,6 +207,7 @@ fn compute_stream_nt_buffers(f: &Function) -> HashSet<(u32, u32)> {
         match &inst.op {
             Op::Barrier
             | Op::MemoryBarrier
+            | Op::ReadClock { .. }
             | Op::Atomic(..)
             | Op::AtomicCompareExchange(..)
             | Op::AtomicIndexed { .. }
@@ -284,6 +285,7 @@ pub(crate) fn fragment_is_straight_line_pure(f: &Function) -> bool {
                 | Op::Demote
                 | Op::Barrier
                 | Op::MemoryBarrier
+                | Op::ReadClock { .. }
                 | Op::Cmp(..)
                 | Op::Select(..)
                 | Op::Atomic(..)
@@ -3221,6 +3223,16 @@ impl<'a> Isel<'a> {
             }
             Op::Barrier => self.mi.push(MI::Barrier),
             Op::MemoryBarrier => self.mi.push(MI::MemoryBarrier),
+            Op::ReadClock { .. } => {
+                let spair = self.vreg(Class::S, 2);
+                self.mi.push(MI::SendMsgRtnB64 {
+                    sdst: O::R(spair, 0),
+                    msg: 0x83, // MSG_RTN_GET_REALTIME
+                });
+                let d = self.def_v(res.unwrap());
+                self.valu("V_MOV_B32", O::R(d, 0), vec![O::R(spair, 0)], 0);
+                self.valu("V_MOV_B32", O::R(d, 1), vec![O::R(spair, 1)], 0);
+            }
             Op::Subgroup(o, args) => self.subgroup(*o, args, res.unwrap())?,
             Op::Yield(vals) => {
                 let targets = self.yields.last().cloned().unwrap_or_default();
@@ -7355,11 +7367,13 @@ impl<'a> Isel<'a> {
                 // Fetch only in live vertex lanes, after the primitive export.
                 let bindings = self.abi.vertex_bindings();
                 let mut binding_va: HashMap<u32, O> = HashMap::new();
+                let mut binding_sz: HashMap<u32, O> = HashMap::new();
                 if let Some(saddr) = self.abi.vertex_buffer_sgpr() {
                     let p = self.aligned_user_pair(saddr);
                     binding_va.insert(bindings[0], p);
                 } else if let Some(vtbl) = self.abi.vertex_table_sgpr() {
                     let vp = self.aligned_user_pair(vtbl);
+                    let entry_bytes = if self.abi.vertex_buffer_sizes { 16 } else { 8 };
                     for (idx, b) in bindings.iter().enumerate() {
                         let va = self.vreg(Class::S, 2);
                         self.mi.push(MI::Smem {
@@ -7367,15 +7381,26 @@ impl<'a> Isel<'a> {
                             sdst: O::R(va, 0),
                             sbase: vp,
                             soff: None,
-                            ioff: (idx * 8) as i32,
+                            ioff: (idx * entry_bytes) as i32,
                         });
                         binding_va.insert(*b, O::R(va, 0));
+                        if self.abi.vertex_buffer_sizes {
+                            let sz = self.vreg(Class::S, 1);
+                            self.mi.push(MI::Smem {
+                                name: "S_LOAD_B32",
+                                sdst: O::R(sz, 0),
+                                sbase: vp,
+                                soff: None,
+                                ioff: (idx * entry_bytes + 8) as i32,
+                            });
+                            binding_sz.insert(*b, O::R(sz, 0));
+                        }
                     }
                 }
                 let base_sgpr = self.abi.base_vertex_sgpr();
                 let mut vtx_idx: Option<O> = None;
                 let mut inst_idx_by_div: HashMap<u32, O> = HashMap::new();
-                let mut addr_cache: HashMap<(u32, u32, bool, u32), O> = HashMap::new();
+                let mut addr_cache: HashMap<(u32, u32, bool, u32), (O, Option<O>)> = HashMap::new();
                 // Space::Input indexes the GIR input list, independent of its location order.
                 for input in &f.inputs {
                     let Some(attr) = attrs.iter().find(|a| a.location == input.location).copied() else {
@@ -7388,7 +7413,7 @@ impl<'a> Isel<'a> {
                         .get(&attr.binding)
                         .ok_or_else(|| Error::Internal(format!("vertex binding {} missing", attr.binding)))?;
                     let div = if attr.per_instance { attr.divisor } else { 1 };
-                    let addr = if let Some(&cached) = addr_cache.get(&(attr.binding, attr.stride, attr.per_instance, div)) {
+                    let (addr, addr_hi) = if let Some(&cached) = addr_cache.get(&(attr.binding, attr.stride, attr.per_instance, div)) {
                         cached
                     } else {
                         let idx_v = if attr.per_instance {
@@ -7434,19 +7459,63 @@ impl<'a> Isel<'a> {
                         };
                         let a = O::R(self.vreg(Class::V, 1), 0);
                         self.valu("V_MUL_LO_U32", a, vec![idx_v, O::Imm(attr.stride)], 0);
-                        addr_cache.insert((attr.binding, attr.stride, attr.per_instance, div), a);
-                        a
-                    };
-                    let (vaddr, ioff) = if attr.offset < (1 << 23) - 4 {
-                        (addr, attr.offset as i32)
-                    } else {
-                        let a = O::R(self.vreg(Class::V, 1), 0);
-                        self.valu("V_ADD_NC_U32", a, vec![addr, O::Imm(attr.offset)], 0);
-                        (a, 0)
+                        let hi = if self.abi.vertex_buffer_sizes {
+                            let h = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_MUL_HI_U32", h, vec![idx_v, O::Imm(attr.stride)], 0);
+                            Some(h)
+                        } else {
+                            None
+                        };
+                        addr_cache.insert((attr.binding, attr.stride, attr.per_instance, div), (a, hi));
+                        (a, hi)
                     };
                     let out_comps = input.ty.comps() as u8;
                     let fmt_comps = fmt.components();
                     let dest = self.vreg(Class::V, out_comps);
+                    let (vaddr, ioff, saved_exec) = if let (Some(&vb_sz), Some(hi)) =
+                        (binding_sz.get(&attr.binding), addr_hi)
+                    {
+                        let (off, m_add1) = if attr.offset == 0 {
+                            (addr, None)
+                        } else {
+                            let o = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_ADD_NC_U32", o, vec![addr, O::Imm(attr.offset)], 0);
+                            let m1 = O::R(self.vreg(Class::S, 1), 0);
+                            self.valu("V_CMP_GE_U32", m1, vec![o, addr], 0);
+                            (o, Some(m1))
+                        };
+                        let end = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_ADD_NC_U32", end, vec![off, O::Imm(fmt.byte_size())], 0);
+                        let m_add2 = O::R(self.vreg(Class::S, 1), 0);
+                        self.valu("V_CMP_LT_U32", m_add2, vec![off, end], 0);
+                        let m_mul = O::R(self.vreg(Class::S, 1), 0);
+                        self.valu("V_CMP_EQ_U32", m_mul, vec![hi, O::Imm(0)], 0);
+                        let m_sz = O::R(self.vreg(Class::S, 1), 0);
+                        self.valu("V_CMP_GE_U32", m_sz, vec![vb_sz, end], 0);
+                        let m_a = O::R(self.vreg(Class::S, 1), 0);
+                        self.salu("S_AND_B32", m_a, vec![m_mul, m_add2]);
+                        let m_b = if let Some(m1) = m_add1 {
+                            let t = O::R(self.vreg(Class::S, 1), 0);
+                            self.salu("S_AND_B32", t, vec![m_a, m1]);
+                            t
+                        } else {
+                            m_a
+                        };
+                        let mask = O::R(self.vreg(Class::S, 1), 0);
+                        self.salu("S_AND_B32", mask, vec![m_b, m_sz]);
+                        for c in 0..out_comps.min(fmt_comps) {
+                            self.valu("V_MOV_B32", O::R(dest, c), vec![O::Imm(0)], 0);
+                        }
+                        let saved = O::R(self.vreg(Class::S, 1), 0);
+                        self.salu("S_AND_SAVEEXEC_B32", saved, vec![mask]);
+                        (off, 0i32, Some(saved))
+                    } else if attr.offset < (1 << 23) - 4 {
+                        (addr, attr.offset as i32, None)
+                    } else {
+                        let a = O::R(self.vreg(Class::V, 1), 0);
+                        self.valu("V_ADD_NC_U32", a, vec![addr, O::Imm(attr.offset)], 0);
+                        (a, 0, None)
+                    };
                     match fmt {
                         VertexFormat::R32Sfloat
                         | VertexFormat::R32G32Sfloat
@@ -7717,6 +7786,9 @@ impl<'a> Isel<'a> {
                                 );
                             }
                         }
+                    }
+                    if let Some(saved) = saved_exec {
+                        self.salu("S_MOV_B32", O::Exec, vec![saved]);
                     }
                     for c in fmt_comps..out_comps {
                         let def_bits = if c == 3 {
@@ -8885,5 +8957,56 @@ mod tests {
         let r_dis = crate::listing(&r_bin.code);
         assert!(r_dis.contains("S_AND_SAVEEXEC_B32"), "expected S_AND_SAVEEXEC_B32 in:\n{r_dis}");
         assert!(r_dis.contains("GLOBAL_LOAD_B32"), "expected GLOBAL_LOAD_B32 in:\n{r_dis}");
+
+        // 4. Wave 45: robust_buffer_access enables vertex_buffer_sizes on VS with attributes,
+        // routes single-binding VS through vertex_table_sgpr, and guards GLOBAL_LOAD with S_AND_SAVEEXEC_B32.
+        let mut rvs = Function {
+            name: "robust_vtx_vs".into(),
+            stage: Stage::Vertex,
+            inputs: vec![Input { location: 0, ty: Ty::V(Scalar::F32, 4), interp: Interp::Flat }],
+            outputs: vec![Output { kind: OutputKind::Position, ty: Ty::V(Scalar::F32, 4) }],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
+            body: vec![],
+        };
+        let z0 = rvs.new_value(Ty::I32);
+        let ld_v = rvs.new_value(Ty::V(Scalar::F32, 4));
+        rvs.body = vec![
+            Node::Inst(Inst { result: Some(z0), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(ld_v), op: Op::Load(Space::Input(0), z0) }),
+            Node::Inst(Inst { result: None, op: Op::Export(vec![ld_v]) }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+        let v_attrs = [crate::vertex_fetch::VertexAttribute {
+            location: 0,
+            binding: 0,
+            format: crate::vertex_fetch::FORMAT_R32G32_SFLOAT,
+            offset: 0,
+            stride: 8,
+            per_instance: false,
+            divisor: 1,
+        }];
+        let rv_bin = crate::vertex_fetch::compile_with(
+            &rvs,
+            &v_attrs,
+            &crate::Options { robust_buffer_access: true, ..crate::Options::default() },
+        )
+        .expect("compile robust vertex fetch vs");
+        assert!(rv_bin.abi.vertex_buffer_sizes, "expected vertex_buffer_sizes=true");
+        assert!(rv_bin.abi.vertex_buffer_sgpr().is_none(), "robust VS must use table SGPR");
+        assert!(rv_bin.abi.vertex_table_sgpr().is_some(), "expected vertex_table_sgpr");
+        let rv_dis = crate::listing(&rv_bin.code);
+        assert!(rv_dis.contains("S_LOAD_B32"), "expected S_LOAD_B32 vertex size load in:\n{rv_dis}");
+        assert!(rv_dis.contains("S_AND_SAVEEXEC_B32"), "expected S_AND_SAVEEXEC_B32 in:\n{rv_dis}");
+        assert!(rv_dis.contains("GLOBAL_LOAD_B64"), "expected GLOBAL_LOAD_B64 in:\n{rv_dis}");
     }
 }

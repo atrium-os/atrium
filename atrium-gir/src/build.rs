@@ -1196,26 +1196,100 @@ impl<'a> Builder<'a> {
                 for i in 0..dst_ty.comps() {
                     let c = self.comp(r, a, i);
                     let out_c = if to_float {
-                        let i32_v = match src_ty.scalar() {
-                            Scalar::Bool => self.emit(r, Ty::I32, Op::Conv(ConvOp::BoolToI, c)),
+                        let f32_v = match src_ty.scalar() {
+                            Scalar::Bool => {
+                                let i32_v = self.emit(r, Ty::I32, Op::Conv(ConvOp::BoolToI, c));
+                                self.emit(
+                                    r,
+                                    Ty::F32,
+                                    Op::Conv(if signed { ConvOp::SToF } else { ConvOp::UToF }, i32_v),
+                                )
+                            }
                             Scalar::I8 | Scalar::I16 => {
                                 let ext = if signed { ConvOp::SExt } else { ConvOp::ZExt };
-                                self.emit(r, Ty::I32, Op::Conv(ext, c))
+                                let i32_v = self.emit(r, Ty::I32, Op::Conv(ext, c));
+                                self.emit(
+                                    r,
+                                    Ty::F32,
+                                    Op::Conv(if signed { ConvOp::SToF } else { ConvOp::UToF }, i32_v),
+                                )
                             }
-                            Scalar::I32 => c,
-                            Scalar::I64 | Scalar::F16 | Scalar::F32 => {
+                            Scalar::I32 => self.emit(
+                                r,
+                                Ty::F32,
+                                Op::Conv(if signed { ConvOp::SToF } else { ConvOp::UToF }, c),
+                            ),
+                            Scalar::I64 => {
+                                let (is_neg, abs_c) = if signed {
+                                    let z64 = self.konst64(0);
+                                    let is_neg = self.emit(r, Ty::BOOL, Op::Cmp(CmpOp::SLt, c, z64));
+                                    let neg_c = self.emit(r, Ty::I64, Op::Un(UnOp::INeg, c));
+                                    let abs_c = self.emit(r, Ty::I64, Op::Select(is_neg, neg_c, c));
+                                    (Some(is_neg), abs_c)
+                                } else {
+                                    (None, c)
+                                };
+                                let lo = self.emit(r, Ty::I32, Op::Conv(ConvOp::I64ToI32, abs_c));
+                                let sh32 = self.konst(32, Ty::I32);
+                                let hi_64 = self.emit(r, Ty::I64, Op::Bin(BinOp::LShr, abs_c, sh32));
+                                let hi = self.emit(r, Ty::I32, Op::Conv(ConvOp::I64ToI32, hi_64));
+                                let hi_f = self.emit(r, Ty::F32, Op::Conv(ConvOp::UToF, hi));
+                                let lo_f = self.emit(r, Ty::F32, Op::Conv(ConvOp::UToF, lo));
+                                let scale = self.konst(4294967296.0_f32.to_bits(), Ty::F32);
+                                let hi_scaled = self.emit(r, Ty::F32, Op::Bin(BinOp::FMul, hi_f, scale));
+                                let mag = self.emit(r, Ty::F32, Op::Bin(BinOp::FAdd, hi_scaled, lo_f));
+                                if let Some(is_neg) = is_neg {
+                                    let neg_f = self.emit(r, Ty::F32, Op::Un(UnOp::FNeg, mag));
+                                    self.emit(r, Ty::F32, Op::Select(is_neg, neg_f, mag))
+                                } else {
+                                    mag
+                                }
+                            }
+                            Scalar::F16 | Scalar::F32 => {
                                 return unsup(format!("int-to-float from {src_ty}"));
                             }
                         };
-                        let f32_v = self.emit(
-                            r,
-                            Ty::F32,
-                            Op::Conv(if signed { ConvOp::SToF } else { ConvOp::UToF }, i32_v),
-                        );
                         if dst_ty.scalar() == Scalar::F16 {
                             self.emit(r, Ty::F16, Op::Conv(ConvOp::F32ToF16, f32_v))
                         } else {
                             f32_v
+                        }
+                    } else if dst_ty.scalar() == Scalar::I64 {
+                        let f32_v = match src_ty.scalar() {
+                            Scalar::F16 => self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, c)),
+                            Scalar::F32 => c,
+                            _ => return unsup(format!("float-to-int from {src_ty}")),
+                        };
+                        let z0 = self.konst(0.0f32.to_bits(), Ty::F32);
+                        let is_neg = if signed {
+                            Some(self.emit(r, Ty::BOOL, Op::Cmp(CmpOp::FOLt, f32_v, z0)))
+                        } else {
+                            None
+                        };
+                        let mag = if signed {
+                            self.emit(r, Ty::F32, Op::Un(UnOp::FAbs, f32_v))
+                        } else {
+                            f32_v
+                        };
+                        let inv2p32 = self.konst((2.0f32.powi(-32)).to_bits(), Ty::F32);
+                        let p2p32 = self.konst((2.0f32.powi(32)).to_bits(), Ty::F32);
+                        let scaled = self.emit(r, Ty::F32, Op::Bin(BinOp::FMul, mag, inv2p32));
+                        let hi_f = self.emit(r, Ty::F32, Op::Un(UnOp::FFloor, scaled));
+                        let hi = self.emit(r, Ty::I32, Op::Conv(ConvOp::FToU, hi_f));
+                        let hi_as_f = self.emit(r, Ty::F32, Op::Conv(ConvOp::UToF, hi));
+                        let hi_mul = self.emit(r, Ty::F32, Op::Bin(BinOp::FMul, hi_as_f, p2p32));
+                        let lo_f = self.emit(r, Ty::F32, Op::Bin(BinOp::FSub, mag, hi_mul));
+                        let lo = self.emit(r, Ty::I32, Op::Conv(ConvOp::FToU, lo_f));
+                        let hi64 = self.emit(r, Ty::I64, Op::Conv(ConvOp::ZExt, hi));
+                        let lo64 = self.emit(r, Ty::I64, Op::Conv(ConvOp::ZExt, lo));
+                        let sh32 = self.konst64(32);
+                        let hi_sh = self.emit(r, Ty::I64, Op::Bin(BinOp::Shl, hi64, sh32));
+                        let u64_v = self.emit(r, Ty::I64, Op::Bin(BinOp::Or, hi_sh, lo64));
+                        if let Some(neg_cond) = is_neg {
+                            let neg = self.emit(r, Ty::I64, Op::Un(UnOp::INeg, u64_v));
+                            self.emit(r, Ty::I64, Op::Select(neg_cond, neg, u64_v))
+                        } else {
+                            u64_v
                         }
                     } else {
                         let f32_v = match src_ty.scalar() {
@@ -1434,6 +1508,13 @@ impl<'a> Builder<'a> {
                     spv::BuiltinKind::SubgroupLocalInvocationId => (Builtin::SubgroupLocalId, Ty::I32),
                     spv::BuiltinKind::SubgroupId => (Builtin::SubgroupId, Ty::I32),
                     spv::BuiltinKind::NumSubgroups => (Builtin::NumSubgroups, Ty::I32),
+                    spv::BuiltinKind::SubgroupEqMask
+                    | spv::BuiltinKind::SubgroupGeMask
+                    | spv::BuiltinKind::SubgroupGtMask
+                    | spv::BuiltinKind::SubgroupLeMask
+                    | spv::BuiltinKind::SubgroupLtMask => {
+                        return unsup("Subgroup*Mask should be lowered in spv-frontend");
+                    }
                     spv::BuiltinKind::VertexIndex => (Builtin::VertexIndex, Ty::I32),
                     spv::BuiltinKind::InstanceIndex => (Builtin::InstanceIndex, Ty::I32),
                     spv::BuiltinKind::BaseVertex => (Builtin::BaseVertex, Ty::I32),
@@ -1881,15 +1962,41 @@ impl<'a> Builder<'a> {
             S::StoreIndexed { set, binding, array_index, non_uniform, offset, value } => {
                 let idx = self.val(array_index)?;
                 let off = self.val(offset)?;
-                let v = self.val(value)?;
-                Self::emit_void(r, Op::StoreIndexed {
-                    set: *set,
-                    binding: *binding,
-                    array_index: idx,
-                    non_uniform: *non_uniform,
-                    offset: off,
-                    val: v,
-                });
+                let val = self.vals.get(&value.id).copied().ok_or_else(|| {
+                    BuildError::Malformed(format!("value {:?} used before definition", value.id))
+                })?;
+                match val {
+                    Val::V(v) | Val::Ptr(Space::PhysicalGlobal, v) => {
+                        Self::emit_void(r, Op::StoreIndexed {
+                            set: *set,
+                            binding: *binding,
+                            array_index: idx,
+                            non_uniform: *non_uniform,
+                            offset: off,
+                            val: v,
+                        });
+                    }
+                    Val::Mat { cols, rows, data } => {
+                        let col_bytes = u32::from(rows) * self.out.ty(data[0]).scalar().bytes();
+                        for (i, &col_val) in data[..usize::from(cols)].iter().enumerate() {
+                            let c_off = if i == 0 {
+                                off
+                            } else {
+                                let k = self.konst(i as u32 * col_bytes, Ty::I32);
+                                self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, off, k))
+                            };
+                            Self::emit_void(r, Op::StoreIndexed {
+                                set: *set,
+                                binding: *binding,
+                                array_index: idx,
+                                non_uniform: *non_uniform,
+                                offset: c_off,
+                                val: col_val,
+                            });
+                        }
+                    }
+                    _ => return unsup("store of non-data value into indexed buffer"),
+                }
                 return Ok(());
             }
             S::AtomicIndexed { op, set, binding, array_index, non_uniform, offset, value } => {
@@ -1945,6 +2052,9 @@ impl<'a> Builder<'a> {
             S::MemoryBarrier => {
                 Self::emit_void(r, Op::MemoryBarrier);
                 return Ok(());
+            }
+            S::ReadClock { device_scope } => {
+                Val::V(self.emit(r, Ty::I64, Op::ReadClock { device_scope: *device_scope }))
             }
             S::Subgroup { op, args } => Val::V(self.subgroup(r, *op, args, rt()?)?),
             S::Demote => {
@@ -2472,8 +2582,12 @@ impl<'a> Builder<'a> {
             S::All | S::Any => Ok(self.emit(r, Ty::BOOL, Op::Subgroup(sop(true, false)?, vec![a[0]]))),
             S::Ballot => {
                 let m = self.emit(r, Ty::I32, Op::Subgroup(SubgroupOp::Ballot, vec![a[0]]));
-                let z = self.konst(0, Ty::I32);
-                Ok(self.emit(r, res, Op::Construct(vec![m, z, z, z])))
+                if res == Ty::I64 {
+                    Ok(self.emit(r, Ty::I64, Op::Conv(ConvOp::I32ToI64U, m)))
+                } else {
+                    let z = self.konst(0, Ty::I32);
+                    Ok(self.emit(r, res, Op::Construct(vec![m, z, z, z])))
+                }
             }
             S::AllEqual => {
                 // All components equal.

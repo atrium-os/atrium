@@ -319,8 +319,9 @@ impl<'a> V<'a> {
                 space_ok(sp) && ty(*o) == off_ty && (et == Ty::I32 || et == Ty::I64) && ty(*d) == et && res == Some(et)
             }
             Op::Barrier
-            | Op::MemoryBarrier
-            | Op::Yield(_)
+            | Op::MemoryBarrier => true,
+            Op::ReadClock { .. } => res == Some(Ty::I64),
+            Op::Yield(_)
             | Op::Continue(_)
             | Op::Break(_)
             | Op::Return

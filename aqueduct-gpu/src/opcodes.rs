@@ -368,6 +368,9 @@ pub enum FrameOp {
     SetColorWriteEnable = 0x0048,
     /// Set dynamic vertex input bindings & attributes (`vkCmdSetVertexInputEXT`).
     SetVertexInput = 0x0049,
+    /// Extended dynamic state 3 (`VK_EXT_extended_dynamic_state3`) & line stipple setter.
+    /// Body: 1-byte sub-op tag (`EXT_DYN3_*`) followed by a fixed/bounded payload.
+    SetExtDynState3 = 0x004A,
 
     /// Compute dispatch with explicit grid dimensions.
     Dispatch        = 0x0050,
@@ -499,6 +502,7 @@ impl FrameOp {
             0x0047 => FrameOp::DrawMultiIndexed,
             0x0048 => FrameOp::SetColorWriteEnable,
             0x0049 => FrameOp::SetVertexInput,
+            0x004A => FrameOp::SetExtDynState3,
             0x0050 => FrameOp::Dispatch,
             0x0051 => FrameOp::DispatchIndirect,
             0x0052 => FrameOp::DispatchBase,
@@ -577,6 +581,7 @@ impl FrameOp {
         FrameOp::DrawMultiIndexed,
         FrameOp::SetColorWriteEnable,
         FrameOp::SetVertexInput,
+        FrameOp::SetExtDynState3,
         FrameOp::Dispatch,
         FrameOp::DispatchIndirect,
         FrameOp::DispatchBase,
@@ -701,6 +706,7 @@ impl FrameOp {
             | FrameOp::DrawMultiIndexed
             | FrameOp::SetColorWriteEnable
             | FrameOp::SetVertexInput
+            | FrameOp::SetExtDynState3
             | FrameOp::ClearAttachments
             | FrameOp::PipelineBarrier
             | FrameOp::WaitEvents
@@ -725,6 +731,36 @@ impl From<FrameOp> for u16 {
     }
 }
 
+/// Sub-op tags carried as byte 0 of [`FrameOp::SetExtDynState3`] bodies.
+pub mod ext_dyn3 {
+    /// Dynamic polygon fill mode (`u32`: `VkPolygonMode`).
+    pub const POLYGON_MODE: u8 = 1;
+    /// Dynamic depth clamp enable (`u32`: `VkBool32`).
+    pub const DEPTH_CLAMP_ENABLE: u8 = 2;
+    /// Dynamic depth clip enable (`u32`: `VkBool32`).
+    pub const DEPTH_CLIP_ENABLE: u8 = 3;
+    /// Dynamic `[-1, 1]` depth range (`u32`: `VkBool32`).
+    pub const DEPTH_CLIP_NEGATIVE_ONE_TO_ONE: u8 = 4;
+    /// Dynamic provoking vertex mode (`u32`: `VkProvokingVertexModeEXT`).
+    pub const PROVOKING_VERTEX_MODE: u8 = 5;
+    /// Dynamic logic-op enable (`u32`: `VkBool32`).
+    pub const LOGIC_OP_ENABLE: u8 = 6;
+    /// Dynamic line rasterization mode (`u32`: `VkLineRasterizationModeEXT`).
+    pub const LINE_RASTERIZATION_MODE: u8 = 7;
+    /// Dynamic per-attachment color blend enable (`first: u32, count: u32, u8[count]`).
+    pub const COLOR_BLEND_ENABLE: u8 = 8;
+    /// Dynamic per-attachment blend equations (`first: u32, count: u32, [u32; 6][count]`).
+    pub const COLOR_BLEND_EQUATION: u8 = 9;
+    /// Dynamic per-attachment color write masks (`first: u32, count: u32, u8[count]`).
+    pub const COLOR_WRITE_MASK: u8 = 10;
+    /// Dynamic line stipple (`factor: u32, pattern: u16`).
+    pub const LINE_STIPPLE: u8 = 11;
+    /// Dynamic vertex binding strides (`first: u32, count: u32, u32[count]`).
+    pub const VERTEX_BINDING_STRIDE: u8 = 12;
+    /// Clear dynamic vertex binding stride overrides (`()`).
+    pub const CLEAR_VERTEX_BINDING_STRIDES: u8 = 13;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,6 +775,7 @@ mod tests {
             assert!(op.valid_for_frame());
         }
         assert!(FrameOp::SetViewIndex.is_valid_in_render_pass());
+        assert!(FrameOp::SetExtDynState3.is_valid_in_render_pass());
         assert!(!FrameOp::SetEvent.is_valid_in_render_pass());
         assert!(!FrameOp::ResetEvent.is_valid_in_render_pass());
         assert!(FrameOp::WaitEvents.is_valid_in_render_pass());

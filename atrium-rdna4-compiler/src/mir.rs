@@ -132,6 +132,13 @@ pub enum MI {
     Barrier,
     /// Memory-only device/workgroup cache writeback & invalidation fence (`GLOBAL_WBINV`).
     MemoryBarrier,
+    /// `s_sendmsg_rtn_b64 sdst, msg` (`MSG_RTN_GET_REALTIME` = `0x83`, KMCNT).
+    SendMsgRtnB64 {
+        /// 2-aligned destination SGPR pair.
+        sdst: O,
+        /// `OPR_SENDMSG_RTN` message id.
+        msg: u8,
+    },
     /// Export to a graphics target (position, primitive, colour, depth):
     /// one VGPR per enabled component.
     Export {
@@ -476,6 +483,9 @@ impl MI {
                     r(s, false);
                 }
             }
+            MI::SendMsgRtnB64 { sdst, .. } => {
+                r(sdst, true);
+            }
             _ => {}
         }
     }
@@ -646,6 +656,9 @@ impl MI {
             }
             MI::Sopc { src, .. } => {
                 v.extend(src.iter_mut().map(|s| (s, false, 1)));
+            }
+            MI::SendMsgRtnB64 { sdst, .. } => {
+                v.push((sdst, true, 2));
             }
             _ => {}
         }
