@@ -202,6 +202,20 @@ pub enum MI {
         /// `DPP_CTRL` (e.g. `0xAA` = `quad_perm:[2,2,2,2]`).
         ctrl: u16,
     },
+    /// Fused `v_fma_mixlo_f16` / `v_fma_mixhi_f16` (`ENC_VOP3P` / `VOP3P_INST_LITERAL`)
+    /// computing `fma_f32(src0, src1, src2)` into `vdst` low/high 16 bits.
+    FmaMixF16 {
+        /// `false` -> `V_FMA_MIXLO_F16` (low 16 bits), `true` -> `V_FMA_MIXHI_F16` (high 16 bits).
+        hi: bool,
+        /// Destination packed VGPR (`vdst`).
+        vdst: O,
+        /// FP32 multiplicative operand `a` (`SRC0`).
+        src0: O,
+        /// FP32 multiplicative operand `b` (`SRC1`).
+        src1: O,
+        /// FP32 additive operand `c` (`SRC2`).
+        src2: O,
+    },
     /// `ENC_VIMAGE` instruction (`IMAGE_LOAD`, `IMAGE_STORE`, `IMAGE_ATOMIC_*`, `IMAGE_GET_RESINFO`, `IMAGE_BVH8_INTERSECT_RAY`).
     Image {
         /// Instruction name.
@@ -430,6 +444,15 @@ impl MI {
                 r(bary_j, false);
                 r(t, false);
             }
+            MI::FmaMixF16 { hi, vdst, src0, src1, src2 } => {
+                r(vdst, true);
+                if *hi {
+                    r(vdst, false);
+                }
+                r(src0, false);
+                r(src1, false);
+                r(src2, false);
+            }
             MI::Image { vdst, vaddr, rsrc, data, .. } => {
                 if let Some(x) = vdst {
                     r(x, true);
@@ -583,6 +606,12 @@ impl MI {
                 v.push((p, false, 1));
                 v.push((bary_j, false, 1));
                 v.push((t, false, 1));
+            }
+            MI::FmaMixF16 { vdst, src0, src1, src2, .. } => {
+                v.push((vdst, true, 1));
+                v.push((src0, false, 1));
+                v.push((src1, false, 1));
+                v.push((src2, false, 1));
             }
             MI::Image { name, vdst, vaddr, rsrc, data, dmask, r128, addr_count, .. } => {
                 let dw = if *name == "IMAGE_BVH8_INTERSECT_RAY" {

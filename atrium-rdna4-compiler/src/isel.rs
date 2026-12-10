@@ -26,6 +26,14 @@ struct LoopRegs {
     results: Vec<ValueId>,
 }
 
+/// Term inside a deferred FP32 expression fused directly into `MI::FmaMixF16`.
+#[derive(Clone, Copy)]
+enum FmaMixTerm {
+    Val(ValueId),
+    Zero,
+    One,
+}
+
 pub(crate) struct Isel<'a> {
     pub(crate) f: &'a Function,
     #[allow(dead_code)]
@@ -134,6 +142,10 @@ pub(crate) struct Isel<'a> {
     constructs: HashMap<ValueId, Vec<ValueId>>,
     /// Single-use `Op::Construct` results skipped cleanly in `Op::Construct` because `Op::Export` reads `constructs`.
     skipped_constructs: HashSet<ValueId>,
+    /// Single-use FP32 expressions (`Fma`/`FAdd`/`FMul`) fused directly into `V_FMA_MIX{LO,HI}_F16` exports.
+    fused_fp16_exprs: HashMap<ValueId, (FmaMixTerm, FmaMixTerm, FmaMixTerm)>,
+    /// GIR value ids whose producer ops are skipped because `fused_fp16_exprs` emits them at `Op::Export`.
+    skipped_fma_mix_vals: HashSet<ValueId>,
     /// Enable low-VGPR, coalesced-push `ray_query_proceed` traversal codegen.
     pub(crate) rt_fast_traversal: bool,
     /// Enable Wave 23 SoA LDS BVH stack, dead `RayQuery` VGPR pruning, and box-only skips.
@@ -558,6 +570,8 @@ impl<'a> Isel<'a> {
         let mut fused_ps_loads: HashSet<ValueId> = HashSet::new();
         let mut constructs: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
         let mut skipped_constructs: HashSet<ValueId> = HashSet::new();
+        let mut fused_fp16_exprs: HashMap<ValueId, (FmaMixTerm, FmaMixTerm, FmaMixTerm)> = HashMap::new();
+        let mut skipped_fma_mix_vals: HashSet<ValueId> = HashSet::new();
         if simple_ps_return && f.stage == Stage::Fragment && fp16_export_mask != 0 {
             let mut input_load_counts: HashMap<u32, usize> = HashMap::new();
             let mut input_load_defs: HashMap<ValueId, (u32, ValueId)> = HashMap::new();
@@ -631,6 +645,84 @@ impl<'a> Isel<'a> {
                     }
                 }
             }
+            if ps_fma_mix && !constructs.is_empty() {
+                let defs_by_res: HashMap<ValueId, &Inst> =
+                    defs.iter().filter_map(|i| i.result.map(|r| (r, *i))).collect();
+                for parts in constructs.values() {
+                    for &p in parts {
+                        if uses.get(&p) != Some(&1)
+                            || f.ty(p) != Ty::F32
+                            || skipped_fma_mix_vals.contains(&p)
+                        {
+                            continue;
+                        }
+                        let Some(inst) = defs_by_res.get(&p) else { continue };
+                        match &inst.op {
+                            Op::Fma(a, b, c)
+                                if f.ty(*a) == Ty::F32
+                                    && f.ty(*b) == Ty::F32
+                                    && f.ty(*c) == Ty::F32 =>
+                            {
+                                fused_fp16_exprs.insert(
+                                    p,
+                                    (FmaMixTerm::Val(*a), FmaMixTerm::Val(*b), FmaMixTerm::Val(*c)),
+                                );
+                                skipped_fma_mix_vals.insert(p);
+                            }
+                            Op::Bin(BinOp::FAdd, x, y)
+                                if f.ty(*x) == Ty::F32 && f.ty(*y) == Ty::F32 =>
+                            {
+                                let match_mul = |m_id: ValueId, other: ValueId| -> Option<(ValueId, ValueId, ValueId)> {
+                                    if uses.get(&m_id) == Some(&1)
+                                        && !skipped_fma_mix_vals.contains(&m_id)
+                                        && f.ty(m_id) == Ty::F32
+                                    {
+                                        if let Some(m_inst) = defs_by_res.get(&m_id) {
+                                            if let Op::Bin(BinOp::FMul, a, b) = &m_inst.op {
+                                                if f.ty(*a) == Ty::F32 && f.ty(*b) == Ty::F32 {
+                                                    return Some((*a, *b, other));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    None
+                                };
+                                if let Some((a, b, c)) = match_mul(*x, *y) {
+                                    fused_fp16_exprs.insert(
+                                        p,
+                                        (FmaMixTerm::Val(a), FmaMixTerm::Val(b), FmaMixTerm::Val(c)),
+                                    );
+                                    skipped_fma_mix_vals.insert(p);
+                                    skipped_fma_mix_vals.insert(*x);
+                                } else if let Some((a, b, c)) = match_mul(*y, *x) {
+                                    fused_fp16_exprs.insert(
+                                        p,
+                                        (FmaMixTerm::Val(a), FmaMixTerm::Val(b), FmaMixTerm::Val(c)),
+                                    );
+                                    skipped_fma_mix_vals.insert(p);
+                                    skipped_fma_mix_vals.insert(*y);
+                                } else {
+                                    fused_fp16_exprs.insert(
+                                        p,
+                                        (FmaMixTerm::Val(*x), FmaMixTerm::One, FmaMixTerm::Val(*y)),
+                                    );
+                                    skipped_fma_mix_vals.insert(p);
+                                }
+                            }
+                            Op::Bin(BinOp::FMul, a, b)
+                                if f.ty(*a) == Ty::F32 && f.ty(*b) == Ty::F32 =>
+                            {
+                                fused_fp16_exprs.insert(
+                                    p,
+                                    (FmaMixTerm::Val(*a), FmaMixTerm::Val(*b), FmaMixTerm::Zero),
+                                );
+                                skipped_fma_mix_vals.insert(p);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
         Isel {
             ps_input_ena,
@@ -670,6 +762,8 @@ impl<'a> Isel<'a> {
             fused_fp16_exports: HashMap::new(),
             constructs,
             skipped_constructs,
+            fused_fp16_exprs,
+            skipped_fma_mix_vals,
             rt_fast_traversal: true,
             rt_wave23_opt: true,
             rt_wave24_opt: true,
@@ -808,6 +902,103 @@ impl<'a> Isel<'a> {
         }
     }
 
+    fn emit_fma_mix_f16(&mut self, hi: bool, dst: O, src0: O, src1: O, src2: O) {
+        let mut bus_used: Option<O> = None;
+        let mut legal = [O::Imm(0); 3];
+        for (idx, s) in [src0, src1, src2].into_iter().enumerate() {
+            if self.is_scalar_bus_op(&s) {
+                match bus_used {
+                    None => {
+                        bus_used = Some(s);
+                        legal[idx] = s;
+                    }
+                    Some(prev) if prev == s => legal[idx] = s,
+                    Some(_) => {
+                        let t = self.vreg(Class::V, 1);
+                        self.mi.push(MI::Valu {
+                            name: "V_MOV_B32",
+                            dst: O::R(t, 0),
+                            sdst: None,
+                            src: vec![s],
+                            neg: 0,
+                        });
+                        legal[idx] = O::R(t, 0);
+                    }
+                }
+            } else {
+                legal[idx] = s;
+            }
+        }
+        self.mi.push(MI::FmaMixF16 {
+            hi,
+            vdst: dst,
+            src0: legal[0],
+            src1: legal[1],
+            src2: legal[2],
+        });
+    }
+
+    fn resolve_fma_mix_term(&mut self, term: FmaMixTerm) -> Result<O, Error> {
+        match term {
+            FmaMixTerm::Val(v) => self.src(v, 0),
+            FmaMixTerm::Zero => Ok(O::Imm(0)),
+            FmaMixTerm::One => Ok(O::Imm(1.0f32.to_bits())),
+        }
+    }
+
+    fn emit_pack_fp16_pair_vals(
+        &mut self,
+        dst: O,
+        lo: Option<ValueId>,
+        lo_default: u32,
+        hi: Option<ValueId>,
+        hi_default: u32,
+    ) -> Result<(), Error> {
+        let lo_expr = lo.and_then(|v| self.fused_fp16_exprs.get(&v).copied());
+        let hi_expr = hi.and_then(|v| self.fused_fp16_exprs.get(&v).copied());
+        if lo_expr.is_none() && hi_expr.is_none() {
+            let s_lo = match lo {
+                Some(v) => self.src(v, 0)?,
+                None => O::Imm(lo_default),
+            };
+            let s_hi = match hi {
+                Some(v) => self.src(v, 0)?,
+                None => O::Imm(hi_default),
+            };
+            self.emit_pack_fp16_pair(dst, s_lo, s_hi);
+            return Ok(());
+        }
+        if let Some((t0, t1, t2)) = lo_expr {
+            let s0 = self.resolve_fma_mix_term(t0)?;
+            let s1 = self.resolve_fma_mix_term(t1)?;
+            let s2 = self.resolve_fma_mix_term(t2)?;
+            self.emit_fma_mix_f16(false, dst, s0, s1, s2);
+        } else {
+            let s_lo = match lo {
+                Some(v) => self.src(v, 0)?,
+                None => O::Imm(lo_default),
+            };
+            if let O::Imm(lb) = s_lo {
+                self.valu("V_MOV_B32", dst, vec![O::Imm(u32::from(f32_to_f16_rtz(lb)))], 0);
+            } else {
+                self.emit_fma_mix_f16(false, dst, s_lo, O::Imm(1.0f32.to_bits()), O::Imm(0));
+            }
+        }
+        if let Some((t0, t1, t2)) = hi_expr {
+            let s0 = self.resolve_fma_mix_term(t0)?;
+            let s1 = self.resolve_fma_mix_term(t1)?;
+            let s2 = self.resolve_fma_mix_term(t2)?;
+            self.emit_fma_mix_f16(true, dst, s0, s1, s2);
+        } else {
+            let s_hi = match hi {
+                Some(v) => self.src(v, 0)?,
+                None => O::Imm(hi_default),
+            };
+            self.emit_fma_mix_f16(true, dst, s_hi, O::Imm(1.0f32.to_bits()), O::Imm(0));
+        }
+        Ok(())
+    }
+
     /// VALU op with optional scalar destination (`VOP3_SDST_ENC`), materialising extra scalars/literals.
     pub(crate) fn valu_sdst(&mut self, name: &'static str, dst: O, sdst: Option<O>, src: Vec<O>, neg: u8) {
         if self.fma_literal_pair_legal(name, sdst, &src, neg) {
@@ -913,11 +1104,18 @@ impl<'a> Isel<'a> {
         r
     }
 
+    pub(crate) fn def_s_n(&mut self, v: ValueId) -> VR {
+        let n = Self::dwords(self.ty(v));
+        let r = self.vreg(Class::S, n);
+        self.map.insert(v, (r, 0));
+        r
+    }
+
     /// Allocate the register for a value written in several places (if
     /// results, loop parameters and results).
     fn def_slot(&mut self, v: ValueId) {
-        if self.ty(v) == Ty::BOOL {
-            self.def_s(v);
+        if self.ty(v).scalar() == Scalar::Bool {
+            self.def_s_n(v);
         } else {
             self.def_v(v);
         }
@@ -935,7 +1133,7 @@ impl<'a> Isel<'a> {
     fn shareable(&self, q: ValueId) -> bool {
         if self.consts.contains_key(&q)
             || self.consts64.contains_key(&q)
-            || self.ty(q) == Ty::BOOL
+            || self.ty(q).scalar() == Scalar::Bool
             || self.alias_root.contains_key(&q)
         {
             return false;
@@ -985,11 +1183,21 @@ impl<'a> Isel<'a> {
             let clobbered = pairs[..k].iter().any(|(d, s2)| {
                 *s2 != *src && regs_of(self, *d).iter().any(|x| sr.contains(x))
             });
-            if clobbered && self.ty(*src) != Ty::BOOL {
+            if clobbered {
                 let n = Self::dwords(self.ty(*src));
                 let dst_vr = self.map[&pairs[k].0].0;
                 let dst_class = self.vregs[dst_vr as usize].class;
-                if dst_class == Class::S && n == 1 {
+                if self.ty(*src).scalar() == Scalar::Bool {
+                    let t = self.vreg(Class::S, n);
+                    for c in 0..n {
+                        let s = self.src(*src, c)?;
+                        self.salu("S_MOV_B32", O::R(t, c), vec![s]);
+                    }
+                    let tv = ValueId(u32::MAX - k as u32);
+                    self.map.insert(tv, (t, 0));
+                    self.tmp_ty.insert(tv, self.ty(*src));
+                    srcs[k] = tv;
+                } else if dst_class == Class::S && n == 1 {
                     let t = self.vreg(Class::S, 1);
                     let s = self.in_sgpr(*src)?;
                     self.salu("S_MOV_B32", O::R(t, 0), vec![s]);
@@ -1020,17 +1228,20 @@ impl<'a> Isel<'a> {
     /// Write `src` into `dst`'s register(s) for the active lanes only.
     fn copy_into(&mut self, dst: ValueId, src: ValueId) -> Result<(), Error> {
         let (d, o) = self.map[&dst];
-        if self.ty(dst) == Ty::BOOL {
+        if self.ty(dst).scalar() == Scalar::Bool {
             // SALU writes ignore EXEC: d = (d & !exec) | (s & exec).
-            let s = self.src(src, 0)?;
-            self.salu("S_AND_NOT1_B32", O::R(d, 0), vec![O::R(d, 0), O::Exec]);
-            match s {
-                O::Imm(0) => {}
-                O::Imm(_) => self.salu("S_OR_B32", O::R(d, 0), vec![O::R(d, 0), O::Exec]),
-                _ => {
-                    let t = self.vreg(Class::S, 1);
-                    self.salu("S_AND_B32", O::R(t, 0), vec![s, O::Exec]);
-                    self.salu("S_OR_B32", O::R(d, 0), vec![O::R(d, 0), O::R(t, 0)]);
+            for c in 0..Self::dwords(self.ty(dst)) {
+                let s = self.src(src, c)?;
+                let dc = O::R(d, o + c);
+                self.salu("S_AND_NOT1_B32", dc, vec![dc, O::Exec]);
+                match s {
+                    O::Imm(0) => {}
+                    O::Imm(_) => self.salu("S_OR_B32", dc, vec![dc, O::Exec]),
+                    _ => {
+                        let t = self.vreg(Class::S, 1);
+                        self.salu("S_AND_B32", O::R(t, 0), vec![s, O::Exec]);
+                        self.salu("S_OR_B32", dc, vec![dc, O::R(t, 0)]);
+                    }
                 }
             }
             return Ok(());
@@ -1409,7 +1620,11 @@ impl<'a> Isel<'a> {
 
     fn inst(&mut self, i: &Inst) -> Result<(), Error> {
         let res = i.result;
-        if res.map_or(false, |r| self.addr_only.contains(&r) || self.skip_cmp_values.remove(&r)) {
+        if res.map_or(false, |r| {
+            self.addr_only.contains(&r)
+                || self.skip_cmp_values.remove(&r)
+                || self.skipped_fma_mix_vals.contains(&r)
+        }) {
             return Ok(());
         }
         let rty = res.map(|r| self.ty(r));
@@ -1872,13 +2087,16 @@ impl<'a> Isel<'a> {
                     self.def_slot(r);
                     return self.copy_into(r, pick);
                 }
-                if self.ty(r) == Ty::BOOL {
-                    let (x, y) = (self.src(*t, 0)?, self.src(*e, 0)?);
-                    let d = self.def_s(r);
-                    let tmp = self.vreg(Class::S, 1);
-                    self.salu("S_AND_B32", O::R(d, 0), vec![m, x]);
-                    self.salu("S_AND_NOT1_B32", O::R(tmp, 0), vec![y, m]);
-                    self.salu("S_OR_B32", O::R(d, 0), vec![O::R(d, 0), O::R(tmp, 0)]);
+                if self.ty(r).scalar() == Scalar::Bool {
+                    let n = Self::dwords(self.ty(r));
+                    let d = self.def_s_n(r);
+                    for k in 0..n {
+                        let (x, y) = (self.src(*t, k)?, self.src(*e, k)?);
+                        let tmp = self.vreg(Class::S, 1);
+                        self.salu("S_AND_B32", O::R(d, k), vec![m, x]);
+                        self.salu("S_AND_NOT1_B32", O::R(tmp, 0), vec![y, m]);
+                        self.salu("S_OR_B32", O::R(d, k), vec![O::R(d, k), O::R(tmp, 0)]);
+                    }
                     return Ok(());
                 }
                 if self.ty(r) == Ty::I32
@@ -2020,13 +2238,23 @@ impl<'a> Isel<'a> {
             Op::Construct(_) if self.skipped_constructs.contains(&res.unwrap()) => {}
             Op::Construct(parts) => {
                 let r = res.unwrap();
-                let elem_dw = if self.ty(r).scalar() == Scalar::I64 { 2u8 } else { 1u8 };
-                let d = self.def_v(r);
-                for (k, p) in parts.iter().enumerate() {
-                    let base = (k as u8) * elem_dw;
-                    for j in 0..elem_dw {
-                        let s = self.src(*p, j)?;
-                        self.valu("V_MOV_B32", O::R(d, base + j), vec![s], 0);
+                if self.ty(r).scalar() == Scalar::Bool {
+                    // Bool vectors hold one 32-bit wave mask per component in SGPRs so
+                    // later `Op::Extract` + `BoolToI`/`Select` keep valid `OPR_SREG` masks.
+                    let d = self.def_s_n(r);
+                    for (k, p) in parts.iter().enumerate() {
+                        let s = self.src(*p, 0)?;
+                        self.salu("S_MOV_B32", O::R(d, k as u8), vec![s]);
+                    }
+                } else {
+                    let elem_dw = if self.ty(r).scalar() == Scalar::I64 { 2u8 } else { 1u8 };
+                    let d = self.def_v(r);
+                    for (k, p) in parts.iter().enumerate() {
+                        let base = (k as u8) * elem_dw;
+                        for j in 0..elem_dw {
+                            let s = self.src(*p, j)?;
+                            self.valu("V_MOV_B32", O::R(d, base + j), vec![s], 0);
+                        }
                     }
                 }
             }
@@ -2231,19 +2459,21 @@ impl<'a> Isel<'a> {
                                 self.valu("V_AND_B32", O::R(d, c as u8), vec![O::Imm(mask), O::R(s, 0)], 0);
                             }
                         }
-                    } else if ty == Ty::BOOL {
+                    } else if ty.scalar() == Scalar::Bool {
                         if byte_off % 4 != 0 {
                             return unsup("unaligned private bool load");
                         }
                         let base = (byte_off / 4) as usize;
-                        let s = slots.get(base).copied().ok_or_else(|| {
-                            Error::Unsupported(format!(
-                                "constant offset {byte_off} out of range for {space:?} slot ({} dwords)",
-                                slots.len()
-                            ))
-                        })?;
-                        let d = self.def_s(r);
-                        self.valu("V_CMP_NE_U32", O::R(d, 0), vec![O::R(s, 0), O::Imm(0)], 0);
+                        let d = self.def_s_n(r);
+                        for c in 0..n as usize {
+                            let s = slots.get(base + c).copied().ok_or_else(|| {
+                                Error::Unsupported(format!(
+                                    "constant offset {byte_off} out of range for {space:?} slot ({} dwords)",
+                                    slots.len()
+                                ))
+                            })?;
+                            self.valu("V_CMP_NE_U32", O::R(d, c as u8), vec![O::R(s, 0), O::Imm(0)], 0);
+                        }
                     } else {
                         if byte_off % 4 != 0 {
                             return unsup("unaligned private load");
@@ -2291,18 +2521,23 @@ impl<'a> Isel<'a> {
                             self.valu("V_LSHRREV_B32", shifted, vec![bit_shift, w], 0);
                             self.valu("V_AND_B32", O::R(d, c as u8), vec![O::Imm(mask), shifted], 0);
                         }
-                    } else if ty == Ty::BOOL {
+                    } else if ty.scalar() == Scalar::Bool {
                         let word_idx = O::R(self.vreg(Class::V, 1), 0);
                         self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
-                        let raw_v = O::R(self.vreg(Class::V, 1), 0);
-                        self.valu("V_MOV_B32", raw_v, vec![O::Imm(0)], 0);
-                        for (k, &vr) in slots.iter().enumerate() {
-                            let eq = O::R(self.vreg(Class::S, 1), 0);
-                            self.valu("V_CMP_EQ_U32", eq, vec![word_idx, O::Imm(k as u32)], 0);
-                            self.valu("V_CNDMASK_B32", raw_v, vec![raw_v, O::R(vr, 0), eq], 0);
+                        let d = self.def_s_n(r);
+                        for c in 0..n as usize {
+                            let raw_v = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_MOV_B32", raw_v, vec![O::Imm(0)], 0);
+                            for (k, &vr) in slots.iter().enumerate() {
+                                if k < c {
+                                    continue;
+                                }
+                                let eq = O::R(self.vreg(Class::S, 1), 0);
+                                self.valu("V_CMP_EQ_U32", eq, vec![word_idx, O::Imm((k - c) as u32)], 0);
+                                self.valu("V_CNDMASK_B32", raw_v, vec![raw_v, O::R(vr, 0), eq], 0);
+                            }
+                            self.valu("V_CMP_NE_U32", O::R(d, c as u8), vec![raw_v, O::Imm(0)], 0);
                         }
-                        let d = self.def_s(r);
-                        self.valu("V_CMP_NE_U32", O::R(d, 0), vec![raw_v, O::Imm(0)], 0);
                     } else {
                         let d = self.def_v(r);
                         let word_idx = O::R(self.vreg(Class::V, 1), 0);
@@ -2365,8 +2600,8 @@ impl<'a> Isel<'a> {
                         }
                         let base = (byte_off / 4) as usize;
                         for c in 0..n as usize {
-                            let s = if ty == Ty::BOOL {
-                                match self.src(*v, 0)? {
+                            let s = if ty.scalar() == Scalar::Bool {
+                                match self.src(*v, c as u8)? {
                                     O::Imm(b) => O::Imm(u32::from(b != 0)),
                                     m => {
                                         let vg = O::R(self.vreg(Class::V, 1), 0);
@@ -2432,8 +2667,8 @@ impl<'a> Isel<'a> {
                         let word_idx = O::R(self.vreg(Class::V, 1), 0);
                         self.valu("V_LSHRREV_B32", word_idx, vec![O::Imm(2), off_v], 0);
                         for c in 0..n as usize {
-                            let s = if ty == Ty::BOOL {
-                                match self.src(*v, 0)? {
+                            let s = if ty.scalar() == Scalar::Bool {
+                                match self.src(*v, c as u8)? {
                                     O::Imm(b) => O::Imm(u32::from(b != 0)),
                                     m => {
                                         let vg = O::R(self.vreg(Class::V, 1), 0);
@@ -2738,26 +2973,32 @@ impl<'a> Isel<'a> {
                         && matches!(self.f.outputs.get(k).map(|o| o.kind), Some(OutputKind::Location(loc)) if loc < 8 && (self.fp16_export_mask & (1u8 << (loc as u8))) != 0)
                         && self.f.outputs.get(k).is_some_and(|o| o.ty.scalar() == Scalar::F32)
                     {
-                        let (s0, s1, s2, s3) = if let Some(parts) = self.constructs.get(v).cloned() {
-                            (
-                                if !parts.is_empty() { self.src(parts[0], 0)? } else { O::Imm(0) },
-                                if parts.len() > 1 { self.src(parts[1], 0)? } else { O::Imm(0) },
-                                if parts.len() > 2 { self.src(parts[2], 0)? } else { O::Imm(0) },
-                                if parts.len() > 3 { self.src(parts[3], 0)? } else { O::Imm(1.0f32.to_bits()) },
-                            )
-                        } else {
-                            let comps = self.ty(*v).comps() as u8;
-                            (
-                                if comps > 0 { self.src(*v, 0)? } else { O::Imm(0) },
-                                if comps > 1 { self.src(*v, 1)? } else { O::Imm(0) },
-                                if comps > 2 { self.src(*v, 2)? } else { O::Imm(0) },
-                                if comps > 3 { self.src(*v, 3)? } else { O::Imm(1.0f32.to_bits()) },
-                            )
-                        };
                         let rg = self.vreg(Class::V, 1);
                         let ba = self.vreg(Class::V, 1);
-                        self.emit_pack_fp16_pair(O::R(rg, 0), s0, s1);
-                        self.emit_pack_fp16_pair(O::R(ba, 0), s2, s3);
+                        if let Some(parts) = self.constructs.get(v).cloned() {
+                            self.emit_pack_fp16_pair_vals(
+                                O::R(rg, 0),
+                                parts.first().copied(),
+                                0,
+                                parts.get(1).copied(),
+                                0,
+                            )?;
+                            self.emit_pack_fp16_pair_vals(
+                                O::R(ba, 0),
+                                parts.get(2).copied(),
+                                0,
+                                parts.get(3).copied(),
+                                1.0f32.to_bits(),
+                            )?;
+                        } else {
+                            let comps = self.ty(*v).comps() as u8;
+                            let s0 = if comps > 0 { self.src(*v, 0)? } else { O::Imm(0) };
+                            let s1 = if comps > 1 { self.src(*v, 1)? } else { O::Imm(0) };
+                            let s2 = if comps > 2 { self.src(*v, 2)? } else { O::Imm(0) };
+                            let s3 = if comps > 3 { self.src(*v, 3)? } else { O::Imm(1.0f32.to_bits()) };
+                            self.emit_pack_fp16_pair(O::R(rg, 0), s0, s1);
+                            self.emit_pack_fp16_pair(O::R(ba, 0), s2, s3);
+                        }
                         self.fused_fp16_exports.insert(k, (rg, ba));
                         continue;
                     }
@@ -4863,7 +5104,25 @@ impl<'a> Isel<'a> {
         t
     }
 
-    /// Subgroup ops (wave32: the subgroup is the wave, its active lanes are
+    fn emit_v_readlane(&mut self, dst: O, vsrc: O, lane: O) {
+        let safe_lane = match lane {
+            O::Imm(k) if !inline(k) => {
+                let t = O::R(self.vreg(Class::S, 1), 0);
+                self.salu("S_MOV_B32", t, vec![O::Imm(k)]);
+                t
+            }
+            other => other,
+        };
+        self.mi.push(MI::Valu {
+            name: "V_READLANE_B32",
+            dst,
+            sdst: None,
+            src: vec![vsrc, safe_lane],
+            neg: 0,
+        });
+    }
+
+    /// Return the lane's value across the subgroup for `SubgroupOp`s.
     /// EXEC). Lane masks (`bool`) have garbage in inactive lanes, so votes
     /// and ballots mask with EXEC first.
     fn subgroup(&mut self, o: SubgroupOp, args: &[ValueId], r: ValueId) -> Result<(), Error> {
@@ -4949,20 +5208,19 @@ impl<'a> Isel<'a> {
                 }
             }
             SubgroupOp::Broadcast | SubgroupOp::Shuffle | SubgroupOp::ShuffleXor | SubgroupOp::ShuffleUp | SubgroupOp::ShuffleDown => {
-                let lane_op = self.src(args[1], 0)?;
-                if o == SubgroupOp::Broadcast && !self.is_vgpr_operand(&lane_op) {
+                let raw_lane_op = self.src(args[1], 0)?;
+                if o == SubgroupOp::Broadcast && !self.is_vgpr_operand(&raw_lane_op) {
+                    let wave_mask = if self.ps_wave64 { 63 } else { 31 };
+                    let lane_op = match raw_lane_op {
+                        O::Imm(k) => O::Imm(k & wave_mask),
+                        other => other,
+                    };
                     if is_64 {
                         let (vg0, vg1) = self.vgroup_pair(args[0])?;
                         let d = self.def_v(r);
                         for (c, vg_c) in [(0u8, vg0), (1u8, vg1)] {
                             let t = s(self);
-                            self.mi.push(MI::Valu {
-                                name: "V_READLANE_B32",
-                                dst: t,
-                                sdst: None,
-                                src: vec![vg_c, lane_op],
-                                neg: 0,
-                            });
+                            self.emit_v_readlane(t, vg_c, lane_op);
                             self.valu("V_MOV_B32", O::R(d, c), vec![t], 0);
                         }
                     } else {
@@ -4971,19 +5229,14 @@ impl<'a> Isel<'a> {
                             x
                         } else {
                             let t = s(self);
-                            self.mi.push(MI::Valu {
-                                name: "V_READLANE_B32",
-                                dst: t,
-                                sdst: None,
-                                src: vec![x, lane_op],
-                                neg: 0,
-                            });
+                            self.emit_v_readlane(t, x, lane_op);
                             t
                         };
                         let d = O::R(self.def_v(r), 0);
                         self.valu("V_MOV_B32", d, vec![v], 0);
                     }
                 } else {
+                    let lane_op = raw_lane_op;
                     let addr = O::R(self.vreg(Class::V, 1), 0);
                     match (o, lane_op) {
                         (SubgroupOp::Broadcast | SubgroupOp::Shuffle, O::Imm(b)) => {
@@ -5297,10 +5550,8 @@ impl<'a> Isel<'a> {
             Builtin::FrontFacing => {
                 need(Stage::Fragment)?;
                 let p = O::PV(self.ps_vgpr(crate::ps_input::FRONT_FACE));
-                let c = O::R(self.vreg(Class::S, 1), 0);
-                self.valu("V_CMP_LT_F32", c, vec![O::Imm(0), p], 0);
-                let d = O::R(self.def_v(r), 0);
-                self.valu("V_CNDMASK_B32", d, vec![O::Imm(0), O::Imm(1), c], 0);
+                let d = O::R(self.def_s(r), 0);
+                self.valu("V_CMP_LT_F32", d, vec![O::Imm(0), p], 0);
             }
             Builtin::PrimitiveId => {
                 need(Stage::Fragment)?;
@@ -5594,7 +5845,7 @@ impl<'a> Isel<'a> {
                             params.contains(q)
                                 && brks.iter().all(|b| b.get(k) == Some(q))
                                 && self.ty(*q) == self.ty(*v)
-                                && self.ty(*q) != Ty::BOOL
+                                && self.ty(*q).scalar() != Scalar::Bool
                                 && !used_params.contains(q)
                         });
                         match same {
@@ -5801,7 +6052,7 @@ impl<'a> Isel<'a> {
             let same = brk_vals.get(k).copied().filter(|q| {
                 params.contains(q)
                     && self.ty(*q) == self.ty(*v)
-                    && self.ty(*q) != Ty::BOOL
+                    && self.ty(*q).scalar() != Scalar::Bool
                     && self.map.get(q).map_or(false, |(vr, _)| self.vregs[*vr as usize].class == Class::V)
                     && !used_params.contains(q)
             });

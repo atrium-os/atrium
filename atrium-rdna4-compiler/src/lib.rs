@@ -807,7 +807,16 @@ pub fn compile_with_abi_fp16(
             }
         }
     }
-    let v_first = is.input_vgprs();
+    let hw_input_vgprs = is.input_vgprs();
+    let mut reads_pv = false;
+    for m in &mut is.mi {
+        for (o, _, _) in m.operands_mut() {
+            if matches!(o, mir::O::PV(_)) {
+                reads_pv = true;
+            }
+        }
+    }
+    let v_first = if f.stage == Stage::Fragment && !reads_pv { 0 } else { hw_input_vgprs };
     let base_scratch = is.extra_scratch_dwords;
     let (asg, scratch_dwords) = spill::allocate(&mut is.mi, &mut is.vregs, v_first, abi.input_sgprs(), o.max_vgprs.min(256), o.max_sgprs.min(106), base_scratch)?;
     fn operands_clean_for_wave64(ops: &[mir::O]) -> bool {
@@ -854,6 +863,7 @@ pub fn compile_with_abi_fp16(
             | mir::MI::Interp { .. }
             | mir::MI::MovDpp { .. }
             | mir::MI::FmaMixF16Dpp { .. }
+            | mir::MI::FmaMixF16 { .. }
             | mir::MI::Export { .. }
             | mir::MI::Sopp { .. }
             | mir::MI::Sample { .. } if is_fragment => true,
@@ -914,7 +924,7 @@ pub fn compile_with_abi_fp16(
     let ps_inputs = if f.stage == Stage::Fragment { f.inputs.iter().map(|i| (i.location, i.interp)).collect() } else { vec![] };
     Ok(Binary {
         code,
-        vgprs: asg.vgprs.max(v_first as u32),
+        vgprs: asg.vgprs.max(hw_input_vgprs as u32),
         sgprs: asg.sgprs.max(abi.input_sgprs() as u32),
         abi,
         local_size: f.local_size,

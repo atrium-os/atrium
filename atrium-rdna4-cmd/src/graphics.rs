@@ -1612,6 +1612,11 @@ pub struct RenderPassBuilder {
     rast_tune: bool,
     binning_enabled: bool,
     bin_size_extend: Option<(u8, u8)>,
+    binner_states: Option<(u8, u8)>,
+    binner_cntl_2: Option<u32>,
+    fpovs_per_batch: u8,
+    ps_shader_control: Option<u32>,
+    early_z_force: bool,
     depth_render_override: Option<u32>,
     preamble_emitted: bool,
     draw_state_dedup: bool,
@@ -1654,6 +1659,11 @@ impl RenderPassBuilder {
             rast_tune: false,
             binning_enabled: true,
             bin_size_extend: None,
+            binner_states: None,
+            binner_cntl_2: None,
+            fpovs_per_batch: 63,
+            ps_shader_control: None,
+            early_z_force: false,
             depth_render_override: None,
             preamble_emitted: false,
             draw_state_dedup: false,
@@ -1707,6 +1717,38 @@ impl RenderPassBuilder {
     /// Override `PA_SC_BINNER_CNTL_0.BIN_SIZE_X_EXTEND` / `BIN_SIZE_Y_EXTEND` (2-bit shifts above 32 px).
     pub fn set_bin_size_extend(&mut self, x_ext: u8, y_ext: u8) -> &mut Self {
         self.bin_size_extend = Some((x_ext & 3, y_ext & 3));
+        self
+    }
+
+    /// Override `PA_SC_BINNER_CNTL_0.CONTEXT_STATES_PER_BIN` (bits `12:10`) and
+    /// `PERSISTENT_STATES_PER_BIN` (bits `17:13`).
+    pub fn set_binner_states(&mut self, ctx_states: u8, persistent_states: u8) -> &mut Self {
+        self.binner_states = Some((ctx_states & 7, persistent_states & 31));
+        self
+    }
+
+    /// Override `PA_SC_BINNER_CNTL_2` emitted in `begin_render_pass`.
+    pub fn set_binner_cntl_2(&mut self, value: u32) -> &mut Self {
+        self.binner_cntl_2 = Some(value);
+        self
+    }
+
+    /// Override `PA_SC_BINNER_CNTL_0.FPOVS_PER_BATCH` (bits `24:19`, clamped to `0..=63`).
+    pub fn set_fpovs_per_batch(&mut self, count: u8) -> &mut Self {
+        self.fpovs_per_batch = count.min(63);
+        self
+    }
+
+    /// Override `PA_SC_SHADER_CONTROL` emitted in `begin_render_pass`.
+    pub fn set_ps_shader_control(&mut self, value: u32) -> &mut Self {
+        self.ps_shader_control = Some(value);
+        self
+    }
+
+    /// Force `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` (early-Z) on pure pipelines
+    /// that do not write depth/sample-mask or use discard/kill.
+    pub fn set_early_z_force(&mut self, enabled: bool) -> &mut Self {
+        self.early_z_force = enabled;
         self
     }
 
@@ -1933,17 +1975,26 @@ impl RenderPassBuilder {
         self.g.reg(PA_SU_LINE_CNTL, 8);
         let binning_mode = if self.binning_enabled { 0u32 } else { 3u32 };
         let (bx, by) = self.bin_size_extend.unwrap_or((3, 3));
+        let (ctx_states, pers_states) = self.binner_states.unwrap_or((0, 0));
         self.g.reg(
             PA_SC_BINNER_CNTL_0,
             // BINNING_MODE: 0 = BINNING_ALLOWED, 3 = DISABLE_BINNING_USE_LEGACY_SC.
             binning_mode
                 | (u32::from(bx) << 4)
                 | (u32::from(by) << 7)
+                | (u32::from(ctx_states) << 10)
+                | (u32::from(pers_states) << 13)
                 | (1 << 18)
-                | (63 << 19)
+                | (u32::from(self.fpovs_per_batch) << 19)
                 | (1 << 27)
                 | (1 << 28),
         );
+        if let Some(cntl2) = self.binner_cntl_2 {
+            self.g.reg(PA_SC_BINNER_CNTL_2, cntl2);
+        }
+        if let Some(ctrl) = self.ps_shader_control {
+            self.g.reg(PA_SC_SHADER_CONTROL, ctrl);
+        }
         let any_active_color = desc.color_attachments.iter().any(|a| a.format != ColorFormat::Unused);
         self.g.reg(
             SX_PS_DOWNCONVERT,
@@ -2613,6 +2664,8 @@ impl RenderPassBuilder {
         // attachments so DB executes fragment shaders with memory side effects
         // instead of culling attachment-less draws as no-ops.
         let exec_on_noop = !any_active_color && self.depth_format.is_none();
+        let depth_before_shader = s.ps_early_fragment_tests
+            || (self.early_z_force && !s.ps_writes_depth && !s.ps_uses_kill && !s.ps_writes_sample_mask);
         self.g.reg(
             DB_SHADER_CONTROL,
             (u32::from(s.ps_writes_depth))
@@ -2620,7 +2673,7 @@ impl RenderPassBuilder {
                 | (u32::from(s.ps_uses_kill) << 6)
                 | (u32::from(s.ps_writes_sample_mask) << 8) // MASK_EXPORT_ENABLE
                 | (u32::from(exec_on_noop) << 10)
-                | (u32::from(s.ps_early_fragment_tests) << 12), // DEPTH_BEFORE_SHADER
+                | (u32::from(depth_before_shader) << 12), // DEPTH_BEFORE_SHADER
         );
         if (s.vs_scratch || s.ps_scratch) && s.scratch.is_none() {
             return Err("graphics shader requires scratch ring");
@@ -5923,6 +5976,37 @@ mod tests {
     }
 
     #[test]
+    fn binner_states_and_cntl2_emit_expected_packets() {
+        let mut rp = RenderPassBuilder::new();
+        rp.set_binner_states(5, 31)
+            .set_binner_cntl_2(0x00a0_1800)
+            .begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[
+                (PA_SC_BINNER_CNTL_0 - CTX_BASE) / 4,
+                0 | (3 << 4)
+                    | (3 << 7)
+                    | (5 << 10)
+                    | (31 << 13)
+                    | (1 << 18)
+                    | (63 << 19)
+                    | (1 << 27)
+                    | (1 << 28),
+            ][..]
+        )));
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(PA_SC_BINNER_CNTL_2 - CTX_BASE) / 4, 0x00a0_1800][..]
+        )));
+    }
+
+    #[test]
     fn graphics_pipeline_emits_spi_tmpring_and_scratch_base() {
         let mut bad = base_pipeline();
         bad.vs_scratch = true;
@@ -6611,5 +6695,72 @@ mod tests {
             pkts.contains(&(0x69, &[(VGT_REUSE_OFF - CTX_BASE) / 4, 1][..])),
             "preamble must set VGT_REUSE_OFF=1 to avoid indexed NGG vertex drop"
         );
+    }
+
+    #[test]
+    fn wave37_fpovs_ps_shader_ctrl_and_early_z_force_knobs() {
+        let mut rp_def = RenderPassBuilder::new();
+        rp_def
+            .begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw_def = rp_def.into_dwords().unwrap();
+        let pkts_def = packets(&dw_def);
+        assert!(pkts_def.contains(&(
+            op::SET_CONTEXT_REG,
+            &[
+                (PA_SC_BINNER_CNTL_0 - CTX_BASE) / 4,
+                (3 << 4) | (3 << 7) | (1 << 18) | (63 << 19) | (1 << 27) | (1 << 28),
+            ][..]
+        )));
+        assert!(pkts_def.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(DB_SHADER_CONTROL - CTX_BASE) / 4, 1 << 4][..]
+        )));
+        assert!(
+            pkts_def.contains(&(
+                op::SET_CONTEXT_REG,
+                &[(PA_SC_SHADER_CONTROL - CTX_BASE) / 4, 1][..]
+            )),
+            "default begin_render_pass should only keep preamble PA_SC_SHADER_CONTROL = 1"
+        );
+        assert_eq!(
+            pkts_def
+                .iter()
+                .filter(|(op, data)| *op == op::SET_CONTEXT_REG && data[0] == (PA_SC_SHADER_CONTROL - CTX_BASE) / 4)
+                .count(),
+            1
+        );
+
+        let mut rp = RenderPassBuilder::new();
+        rp.set_fpovs_per_batch(16)
+            .set_ps_shader_control(0x11)
+            .set_early_z_force(true)
+            .begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&base_pipeline())
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[
+                (PA_SC_BINNER_CNTL_0 - CTX_BASE) / 4,
+                (3 << 4) | (3 << 7) | (1 << 18) | (16 << 19) | (1 << 27) | (1 << 28),
+            ][..]
+        )));
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(PA_SC_SHADER_CONTROL - CTX_BASE) / 4, 0x11][..]
+        )));
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(DB_SHADER_CONTROL - CTX_BASE) / 4, (1 << 4) | (1 << 12)][..]
+        )));
     }
 }

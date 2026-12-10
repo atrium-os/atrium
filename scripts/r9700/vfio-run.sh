@@ -31,6 +31,7 @@ MEM="${MEM:-8G}"
 SMP="${SMP:-4}"
 GPU_BDF="${GPU_BDF:-0000:03:00.0}"
 AUDIO_BDF="${AUDIO_BDF:-0000:03:00.1}"
+KEEP_VFIO="${KEEP_VFIO:-0}"
 BRIDGES=(0000:00:01.0 0000:00:01.2 0000:01:00.0 0000:02:00.0)
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
@@ -75,6 +76,7 @@ restore_pci() {
     for pair in "$GPU_BDF=$ORIG_GPU_DRV" "$AUDIO_BDF=$ORIG_AUDIO_DRV"; do
         bdf=${pair%%=*}
         orig=${pair#*=}
+        echo on > "/sys/bus/pci/devices/$bdf/power/control" 2>/dev/null || true
         cur=$(pci_drv "$bdf")
         echo "" > "/sys/bus/pci/devices/$bdf/driver_override" || true
         if [ "$cur" = "vfio-pci" ]; then
@@ -113,7 +115,11 @@ cleanup() {
         wait "$VAAHANA_PID" 2>/dev/null || true
     fi
     if [ "$BOUND_VFIO" = 1 ]; then
-        restore_pci
+        if [ "$KEEP_VFIO" = 1 ]; then
+            log "KEEP_VFIO=1: leaving $GPU_BDF and $AUDIO_BDF bound to vfio-pci"
+        else
+            restore_pci
+        fi
     fi
     if [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR" ]; then
         if [ -f "$RUN_DIR/serial.log" ]; then
@@ -160,7 +166,8 @@ log "IOMMU group $GRP pre-bind: $GPU_BDF=$ORIG_GPU_DRV $AUDIO_BDF=$ORIG_AUDIO_DR
 
 trap cleanup EXIT INT TERM
 
-modprobe vfio-pci
+modprobe vfio_pci_core disable_idle_d3=1 2>/dev/null || true
+modprobe vfio-pci disable_idle_d3=1 2>/dev/null || modprobe vfio-pci
 for f in "$GPU_BDF" "$AUDIO_BDF"; do
     cur=$(pci_drv "$f")
     if [ "$cur" != "vfio-pci" ]; then
@@ -169,6 +176,7 @@ for f in "$GPU_BDF" "$AUDIO_BDF"; do
         echo "$f" > /sys/bus/pci/drivers_probe
     fi
     [ "$(pci_drv "$f")" = "vfio-pci" ] || die "failed to bind $f to vfio-pci"
+    echo on > "/sys/bus/pci/devices/$f/power/control" 2>/dev/null || true
 done
 BOUND_VFIO=1
 log "Bound $GPU_BDF and $AUDIO_BDF to vfio-pci"

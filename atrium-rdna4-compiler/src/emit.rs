@@ -202,6 +202,18 @@ impl<'a> E<'a> {
             MI::Valu { name, dst, sdst, src, neg } => {
                 let (dw, sws) = valu_widths(name);
                 let codes: Vec<u16> = src.iter().map(|s| self.code(*s)).collect();
+                if *name == "V_CNDMASK_B32" {
+                    debug_assert!(
+                        codes.get(2).copied().is_some_and(|c| c < LITERAL),
+                        "V_CNDMASK_B32 SRC2 must be SGPR/const, got {codes:?}",
+                    );
+                }
+                if matches!(*name, "V_READLANE_B32" | "V_WRITELANE_B32") {
+                    debug_assert!(
+                        codes.get(1).copied().is_some_and(|c| c < LITERAL),
+                        "{name} lane selector must be SGPR/inline const, got {codes:?}",
+                    );
+                }
                 let mut vreads: Vec<u16> = vec![];
                 let mut sreads: Vec<u16> = vec![];
                 for (i, s) in src.iter().enumerate() {
@@ -720,6 +732,53 @@ impl<'a> E<'a> {
                     ("BANK_MASK", 0xf),
                 ]);
             }
+            MI::FmaMixF16 { hi, vdst, src0, src1, src2 } => {
+                let srcs = [*src0, *src1, *src2];
+                let mut vreads = vec![];
+                let mut sreads = vec![];
+                for s in srcs {
+                    for r in self.regs(s, 1) {
+                        if r >= 256 {
+                            vreads.push(r);
+                        } else if r < 106 || r == VCC_LO {
+                            sreads.push(r);
+                        }
+                    }
+                }
+                let d = self.code(*vdst);
+                self.wait_exp_for(&[d]);
+                let mut touch = vreads.clone();
+                touch.push(d);
+                self.wait_for(&touch);
+                self.wait_k(&sreads);
+                self.sgpr_reads(&sreads);
+                if vreads.iter().any(|r| self.trans.contains(r)) {
+                    self.a.sopp("S_WAIT_ALU", WAIT_VA_VDST);
+                    self.trans.clear();
+                }
+                for s in &sreads {
+                    self.valu_read_s.insert(*s);
+                }
+                let inst = if *hi { "V_FMA_MIXHI_F16" } else { "V_FMA_MIXLO_F16" };
+                self.a.emit(
+                    inst,
+                    "ENC_VOP3P",
+                    &[
+                        ("VDST", (d - 256) as u64),
+                        ("SRC0", self.code(*src0) as u64),
+                        ("SRC1", self.code(*src1) as u64),
+                        ("SRC2", self.code(*src2) as u64),
+                        ("OPSEL_HI", 0),
+                        ("OPSEL", 0),
+                    ],
+                );
+                if let Some(l) = srcs.iter().find_map(|s| match s {
+                    O::Imm(b) if inline_const(*b).is_none() => Some(*b),
+                    _ => None,
+                }) {
+                    self.a.words.push(l);
+                }
+            }
             MI::Image { name, vdst, vaddr, rsrc, data, dim, dmask, th, scope, r128, addr_count } => {
                 let dw = if *name == "IMAGE_BVH8_INTERSECT_RAY" {
                     10u16
@@ -857,7 +916,12 @@ pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment) -> Vec<u32> {
 fn compact(name: &'static str, codes: &[u16]) -> Option<(&'static str, &'static str, u16, Option<u16>)> {
     use atrium_rdna4_isa::instruction;
     let has = |op: &str, enc: &str| {
-        instruction(op).map_or(false, |d| d.encodings.iter().any(|e| atrium_rdna4_isa::ENCODINGS[e.encoding].name == enc))
+        instruction(op).map_or(false, |d| {
+            d.encodings.iter().any(|e| {
+                atrium_rdna4_isa::ENCODINGS[e.encoding].name == enc
+                    && e.operands.iter().all(|o| o.size != 16)
+            })
+        })
     };
     if ["CNDMASK", "_CO_", "FMAC", "FMAMK", "FMAAK", "DOT2", "READ", "WRITELANE"].iter().any(|x| name.contains(x)) {
         return None;
@@ -988,5 +1052,39 @@ mod tests {
             off += d.words;
         }
         assert_eq!(insts, vec!["EXPORT", "V_MOV_B32", "S_WAIT_EXPCNT", "V_MOV_B32"]);
+    }
+
+    #[test]
+    fn true16_f16_conversions_stay_in_vop3_for_full_vgpr_range() {
+        let (vregs, asg) = dummy_asg(140, 0);
+        let words = emit(
+            &[
+                MI::Valu {
+                    name: "V_CVT_F32_F16",
+                    dst: O::R(136, 0),
+                    sdst: None,
+                    src: vec![O::R(134, 0)],
+                    neg: 0,
+                },
+                MI::Valu {
+                    name: "V_CVT_F16_F32",
+                    dst: O::R(135, 0),
+                    sdst: None,
+                    src: vec![O::R(136, 0)],
+                    neg: 0,
+                },
+            ],
+            &vregs,
+            &asg,
+        );
+        assert_eq!(words.len(), 4, "expected two 2-dword ENC_VOP3 encodings, got {words:#x?}");
+        let d0 = atrium_rdna4_isa::decode(&words[0..2]).unwrap();
+        assert_eq!(d0.inst, "V_CVT_F32_F16");
+        assert!(d0.fields.contains(&("OPSEL", 0)), "expected VOP3 OPSEL in {d0:?}");
+        assert!(d0.fields.contains(&("SRC0", 256 + 134)), "expected SRC0=v134 in {d0:?}");
+        let d1 = atrium_rdna4_isa::decode(&words[2..4]).unwrap();
+        assert_eq!(d1.inst, "V_CVT_F16_F32");
+        assert!(d1.fields.contains(&("OPSEL", 0)), "expected VOP3 OPSEL in {d1:?}");
+        assert!(d1.fields.contains(&("VDST", 135)), "expected VDST=v135 in {d1:?}");
     }
 }

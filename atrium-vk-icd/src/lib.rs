@@ -2907,6 +2907,7 @@ pub unsafe extern "C" fn vkGetDeviceProcAddr(
         | "vkCmdCopyAccelerationStructureKHR"
         | "vkCmdCopyAccelerationStructureToMemoryKHR"
         | "vkCmdWriteAccelerationStructuresPropertiesKHR"
+        | "vkGetDeviceAccelerationStructureCompatibilityKHR"
         | "vkCreateDeferredOperationKHR"
         | "vkDestroyDeferredOperationKHR"
         | "vkGetDeferredOperationMaxConcurrencyKHR"
@@ -4026,6 +4027,10 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkCommandBuffer, u32, *const u64, u32, u64, u32), FnVoidPtr,
             >(vkCmdWriteAccelerationStructuresPropertiesKHR)),
+        "vkGetDeviceAccelerationStructureCompatibilityKHR" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, *const VkAccelerationStructureVersionInfoKHR, *mut u32), FnVoidPtr,
+            >(vkGetDeviceAccelerationStructureCompatibilityKHR)),
         // Ray-tracing pipelines (VK_KHR_ray_tracing_pipeline).
         "vkCreateRayTracingPipelinesKHR" =>
             Some(std::mem::transmute::<
@@ -4464,7 +4469,22 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
                 _ => {}
             }
         }
-        *p_format_properties = props;
+        if pd_inst.is_some_and(|i| i.ray_query || i.ray_tracing_pipeline)
+        && matches!(
+            format,
+            Fmt::R32G32_SFLOAT
+                | Fmt::R32G32B32_SFLOAT
+                | Fmt::R32G32B32A32_SFLOAT
+                | Fmt::R16G16_SFLOAT
+                | Fmt::R16G16B16A16_SFLOAT
+                | Fmt::R16G16_SNORM
+                | Fmt::R16G16B16A16_SNORM
+        )
+    {
+        props.buffer_features |= F::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR;
+    }
+
+    *p_format_properties = props;
         return;
     }
 
@@ -4508,7 +4528,22 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
     if pd_inst.is_some_and(|i| i.bc_formats && i.full_graphics) && is_bc_vk_format(format.as_raw()) {
         props.optimal_tiling_features = bc_features;
         props.linear_tiling_features = bc_features;
-        *p_format_properties = props;
+        if pd_inst.is_some_and(|i| i.ray_query || i.ray_tracing_pipeline)
+        && matches!(
+            format,
+            Fmt::R32G32_SFLOAT
+                | Fmt::R32G32B32_SFLOAT
+                | Fmt::R32G32B32A32_SFLOAT
+                | Fmt::R16G16_SFLOAT
+                | Fmt::R16G16B16A16_SFLOAT
+                | Fmt::R16G16_SNORM
+                | Fmt::R16G16B16A16_SNORM
+        )
+    {
+        props.buffer_features |= F::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR;
+    }
+
+    *p_format_properties = props;
         return;
     }
 
@@ -4635,6 +4670,21 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
             props.buffer_features = F::VERTEX_BUFFER | texel | as_vb;
         }
         _ => {}
+    }
+
+    if pd_inst.is_some_and(|i| i.ray_query || i.ray_tracing_pipeline)
+        && matches!(
+            format,
+            Fmt::R32G32_SFLOAT
+                | Fmt::R32G32B32_SFLOAT
+                | Fmt::R32G32B32A32_SFLOAT
+                | Fmt::R16G16_SFLOAT
+                | Fmt::R16G16B16A16_SFLOAT
+                | Fmt::R16G16_SNORM
+                | Fmt::R16G16B16A16_SNORM
+        )
+    {
+        props.buffer_features |= F::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR;
     }
 
     *p_format_properties = props;
@@ -18322,6 +18372,56 @@ pub unsafe extern "C" fn vkCmdWriteAccelerationStructuresPropertiesKHR(
     );
 }
 
+#[repr(C)]
+pub struct VkAccelerationStructureVersionInfoKHR {
+    s_type:         i32,
+    p_next:         *const c_void,
+    p_version_data: *const u8,
+}
+
+const VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR: u32 = 0;
+const VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR: u32 = 1;
+const AS_SERIALIZED_DRIVER_UUID: [u8; 16] = *b"atrium-vk-drv013";
+const AS_SERIALIZED_COMPAT_UUID: [u8; 16] = *b"ATRIUM-BVH8-V001";
+
+/// `vkGetDeviceAccelerationStructureCompatibilityKHR` — verify whether a serialized
+/// acceleration structure UUID header matches this device's BVH8 serializer format.
+///
+/// # Safety
+///
+/// `device` must be null or a live `VkDevice`; `p_version_info` must point to a readable
+/// `VkAccelerationStructureVersionInfoKHR` whose `p_version_data` (when non-null) points to
+/// at least 32 readable bytes (`driverUUID` + `compatUUID`); `p_compatibility` must point to
+/// writable `u32` storage.
+#[no_mangle]
+pub unsafe extern "C" fn vkGetDeviceAccelerationStructureCompatibilityKHR(
+    device:          VkDevice,
+    p_version_info:  *const VkAccelerationStructureVersionInfoKHR,
+    p_compatibility: *mut u32,
+) {
+    if p_compatibility.is_null() {
+        return;
+    }
+    let mut compat = VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
+    if !device.is_null()
+        && !p_version_info.is_null()
+        // SAFETY: `device` is non-null and borrows a live AtriumDevice.
+        && unsafe { device_extended_caps(device) }.accel_struct()
+    {
+        // SAFETY: `p_version_info` is non-null and points to a caller-owned `VkAccelerationStructureVersionInfoKHR`.
+        let info = unsafe { std::ptr::read_unaligned(p_version_info) };
+        if !info.p_version_data.is_null() {
+            // SAFETY: Vulkan `vkGetDeviceAccelerationStructureCompatibilityKHR` specifies `pVersionData` holds `2 * VK_UUID_SIZE` (32) header bytes.
+            let hdr = unsafe { std::slice::from_raw_parts(info.p_version_data, 32) };
+            if hdr[0..16] == AS_SERIALIZED_DRIVER_UUID && hdr[16..32] == AS_SERIALIZED_COMPAT_UUID {
+                compat = VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR;
+            }
+        }
+    }
+    // SAFETY: `p_compatibility` is non-null and writable for one `u32`.
+    unsafe { std::ptr::write_unaligned(p_compatibility, compat) };
+}
+
 const MAX_DEFERRED_OPERATIONS: usize = 4096;
 
 /// `vkCreateDeferredOperationKHR` — allocate a deferred-operation handle (`VK_KHR_deferred_host_operations`).
@@ -23791,15 +23891,34 @@ devices: Vec::new(),
             instance: &mut rt_inst as *mut AtriumInstance,
         };
         let rt_phys: VkPhysicalDevice = &rt_pd as *const _ as *mut _;
-        for fmt in [vk::Format::R32G32B32_SFLOAT, vk::Format::R32G32B32A32_SFLOAT] {
+        for fmt in [
+            vk::Format::R32G32_SFLOAT,
+            vk::Format::R32G32B32_SFLOAT,
+            vk::Format::R32G32B32A32_SFLOAT,
+            vk::Format::R16G16_SFLOAT,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::Format::R16G16_SNORM,
+            vk::Format::R16G16B16A16_SNORM,
+        ] {
             let mut fp3 = vk::FormatProperties3::default();
             let mut fp2 = vk::FormatProperties2::default()
                 .push_next(&mut fp3);
             unsafe {
                 vkGetPhysicalDeviceFormatProperties2(rt_phys, fmt, (&mut fp2 as *mut vk::FormatProperties2).cast());
             }
-            assert!(fp2.format_properties.buffer_features.contains(vk::FormatFeatureFlags::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR));
-            assert!(fp3.buffer_features.contains(vk::FormatFeatureFlags2::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR));
+            assert!(
+                fp2.format_properties.buffer_features.contains(vk::FormatFeatureFlags::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR),
+                "{fmt:?} missing ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR in FormatProperties2"
+            );
+            assert!(
+                fp3.buffer_features.contains(vk::FormatFeatureFlags2::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR),
+                "{fmt:?} missing ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR in FormatProperties3"
+            );
+            unsafe { vkGetPhysicalDeviceFormatProperties(compute_phys, fmt, &mut fp); }
+            assert!(
+                !fp.buffer_features.contains(vk::FormatFeatureFlags::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR),
+                "{fmt:?} unexpectedly advertised ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR without RT"
+            );
         }
     }
 
@@ -34727,6 +34846,160 @@ devices: Vec::new(),
             vkDestroyPipeline(dev, lib23, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
         }
+        drop(inst);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn wave37_device_acceleration_structure_compatibility_khr() {
+        use aqueduct::Connection;
+        use aqueduct_gpu::backends::{BackendId, GpuVendor};
+        use aqueduct_gpu::{ClientKind, HandshakeResponse, ResourceId};
+        use aqueduct_gpu_client::GpuClient;
+        use aqueduct_gpu_host::{Backend, Session};
+        use ash::vk;
+        use std::ffi::CString;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::thread;
+
+        struct MockAsCompatBackend;
+
+        impl Backend for MockAsCompatBackend {
+            fn identity(&self) -> BackendId {
+                BackendId::new(GpuVendor::Amd, 0x4609)
+            }
+            fn caps(&self) -> u64 {
+                HandshakeResponse::CAPS_FULL_GRAPHICS
+                    | HandshakeResponse::CAPS_CHECKED_COMPUTE
+                    | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE
+                    | HandshakeResponse::CAPS_RAY_QUERY
+            }
+            fn max_frame_bytes(&self) -> u32 {
+                4 * 1024 * 1024
+            }
+            fn max_fences_inflight(&self) -> u32 {
+                32
+            }
+            fn allocate_memory(&self, _size: u64, _usage: u8) -> [u8; 32] {
+                [0x5B; 32]
+            }
+            fn submit_frame(
+                &self,
+                _fence_id: ResourceId,
+                _timeline: u64,
+                _frame_buf: &[u8],
+            ) -> bool {
+                true
+            }
+        }
+
+        let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            let conn = Connection::wrap(srv_sock).unwrap();
+            Session::new(conn, Arc::new(MockAsCompatBackend)).run()
+        });
+
+        let mut client = GpuClient::new(Connection::wrap(cli_sock).unwrap());
+        let caps = client.handshake(ClientKind::VulkanIcd).unwrap().caps;
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: Some(std::sync::Mutex::new(client)),
+            checked_compute: (caps & HandshakeResponse::CAPS_CHECKED_COMPUTE) != 0,
+            checked_graphics: (caps & HandshakeResponse::CAPS_CHECKED_GRAPHICS) != 0,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: (caps & HandshakeResponse::CAPS_FULL_GRAPHICS) != 0,
+            buffer_device_address: (caps & HandshakeResponse::CAPS_BUFFER_DEVICE_ADDRESS) != 0,
+            ray_query: (caps & HandshakeResponse::CAPS_RAY_QUERY) != 0,
+            ray_tracing_pipeline: (caps & HandshakeResponse::CAPS_RAY_TRACING_PIPELINE) != 0,
+            descriptor_indexing: (caps & HandshakeResponse::CAPS_DESCRIPTOR_INDEXING) != 0,
+            gpu_queries: (caps & HandshakeResponse::CAPS_GPU_QUERIES) != 0,
+            draw_indirect_count: (caps & HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT) != 0,
+            msaa_4x: (caps & HandshakeResponse::CAPS_MSAA_4X) != 0,
+            timeline_semaphore: (caps & HandshakeResponse::CAPS_TIMELINE_SEMAPHORE) != 0,
+            shader_i64_f16: (caps & HandshakeResponse::CAPS_SHADER_I64_F16) != 0,
+            shader_i8_i16_dot: (caps & HandshakeResponse::CAPS_SHADER_I8_I16_DOT) != 0,
+            extended_cmds: (caps & HandshakeResponse::CAPS_EXTENDED_CMDS) != 0,
+            bc_formats: (caps & HandshakeResponse::CAPS_BC_FORMATS) != 0,
+            multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&pd as *const AtriumPhysicalDevice).cast_mut().cast();
+        let mut dev: VkDevice = std::ptr::null_mut();
+        let prio = [1.0f32];
+        let qci = vk::DeviceQueueCreateInfo::default().queue_priorities(&prio);
+        let exts = [c"VK_KHR_acceleration_structure".as_ptr()];
+        let dci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&exts);
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, (&dci as *const vk::DeviceCreateInfo).cast(), std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        let p_name = CString::new("vkGetDeviceAccelerationStructureCompatibilityKHR").unwrap();
+        let dp = unsafe { vkGetDeviceProcAddr(dev, p_name.as_ptr()) };
+        assert!(dp.is_some(), "expected vkGetDeviceAccelerationStructureCompatibilityKHR in device procs");
+        let ip = unsafe { vk_icdGetInstanceProcAddr(std::ptr::null_mut(), p_name.as_ptr()) };
+        assert!(ip.is_some(), "expected vkGetDeviceAccelerationStructureCompatibilityKHR in instance procs");
+
+        let mut compat = 99u32;
+        let mut hdr = [0u8; 32];
+        hdr[0..16].copy_from_slice(&AS_SERIALIZED_DRIVER_UUID);
+        hdr[16..32].copy_from_slice(&AS_SERIALIZED_COMPAT_UUID);
+        let vi = VkAccelerationStructureVersionInfoKHR {
+            s_type: 1000150004,
+            p_next: std::ptr::null(),
+            p_version_data: hdr.as_ptr(),
+        };
+        unsafe { vkGetDeviceAccelerationStructureCompatibilityKHR(dev, &vi, &mut compat) };
+        assert_eq!(compat, VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR);
+
+        // Mutated driver UUID -> INCOMPATIBLE.
+        let mut bad_drv = hdr;
+        bad_drv[0] ^= 0xff;
+        let vi_bad_drv = VkAccelerationStructureVersionInfoKHR {
+            s_type: 1000150004,
+            p_next: std::ptr::null(),
+            p_version_data: bad_drv.as_ptr(),
+        };
+        unsafe { vkGetDeviceAccelerationStructureCompatibilityKHR(dev, &vi_bad_drv, &mut compat) };
+        assert_eq!(compat, VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR);
+
+        // Mutated compat UUID -> INCOMPATIBLE.
+        let mut bad_compat = hdr;
+        bad_compat[31] ^= 0x01;
+        let vi_bad_compat = VkAccelerationStructureVersionInfoKHR {
+            s_type: 1000150004,
+            p_next: std::ptr::null(),
+            p_version_data: bad_compat.as_ptr(),
+        };
+        unsafe { vkGetDeviceAccelerationStructureCompatibilityKHR(dev, &vi_bad_compat, &mut compat) };
+        assert_eq!(compat, VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR);
+
+        // Null pointer safety.
+        compat = VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR;
+        unsafe { vkGetDeviceAccelerationStructureCompatibilityKHR(dev, std::ptr::null(), &mut compat) };
+        assert_eq!(compat, VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR);
+        let vi_null_data = VkAccelerationStructureVersionInfoKHR {
+            s_type: 1000150004,
+            p_next: std::ptr::null(),
+            p_version_data: std::ptr::null(),
+        };
+        unsafe { vkGetDeviceAccelerationStructureCompatibilityKHR(dev, &vi_null_data, &mut compat) };
+        assert_eq!(compat, VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR);
+        unsafe { vkGetDeviceAccelerationStructureCompatibilityKHR(std::ptr::null_mut(), &vi, &mut compat) };
+        assert_eq!(compat, VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR);
+
+        unsafe { vkDestroyDevice(dev, std::ptr::null()) };
         drop(inst);
         server.join().unwrap().unwrap();
     }

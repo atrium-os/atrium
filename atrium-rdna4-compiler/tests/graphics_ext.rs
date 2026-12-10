@@ -1321,3 +1321,115 @@ fn i64vec4_broadcast_and_compare_compiles_with_chunked_loads() {
     );
     assert!(!dis.contains('<'), "decode error:\n{dis}");
 }
+
+#[test]
+fn wave37_w14_mrt_fp16_export_fuses_fma_mix() {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Builder;
+    use rspirv::spirv::{Capability, Decoration, ExecutionModel, MemoryModel, StorageClass, AddressingModel};
+
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let f32_t = b.type_float(32, None);
+    let v2f = b.type_vector(f32_t, 2);
+    let v4f = b.type_vector(f32_t, 4);
+
+    let p_in2 = b.type_pointer(None, StorageClass::Input, v2f);
+    let p_in4 = b.type_pointer(None, StorageClass::Input, v4f);
+    let p_out4 = b.type_pointer(None, StorageClass::Output, v4f);
+    let p_out_u = b.type_pointer(None, StorageClass::Output, u32_t);
+
+    let in_uv = b.variable(p_in2, None, StorageClass::Input, None);
+    let in_col = b.variable(p_in4, None, StorageClass::Input, None);
+    let out_albedo = b.variable(p_out4, None, StorageClass::Output, None);
+    let out_normal = b.variable(p_out4, None, StorageClass::Output, None);
+    let out_hdr = b.variable(p_out4, None, StorageClass::Output, None);
+    let out_id = b.variable(p_out_u, None, StorageClass::Output, None);
+
+    b.decorate(in_uv, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(in_col, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(1)]);
+    b.decorate(out_albedo, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(0)]);
+    b.decorate(out_normal, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(1)]);
+    b.decorate(out_hdr, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(2)]);
+    b.decorate(out_id, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(3)]);
+
+    let cf025 = b.constant_bit32(f32_t, 0.25f32.to_bits());
+    let cf05 = b.constant_bit32(f32_t, 0.5f32.to_bits());
+    let cf1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+    let cf15 = b.constant_bit32(f32_t, 1.5f32.to_bits());
+    let cf2 = b.constant_bit32(f32_t, 2.0f32.to_bits());
+
+    let fn_t = b.type_function(void, []);
+    let m = b.begin_function(void, None, rspirv::spirv::FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let uv = b.load(v2f, None, in_uv, None, []).unwrap();
+    let col = b.load(v4f, None, in_col, None, []).unwrap();
+    let u = b.composite_extract(f32_t, None, uv, [0]).unwrap();
+    let v = b.composite_extract(f32_t, None, uv, [1]).unwrap();
+    let cx = b.composite_extract(f32_t, None, col, [0]).unwrap();
+    let cy = b.composite_extract(f32_t, None, col, [1]).unwrap();
+    let cz = b.composite_extract(f32_t, None, col, [2]).unwrap();
+    let cw = b.composite_extract(f32_t, None, col, [3]).unwrap();
+
+    let albedo = b.composite_construct(v4f, None, [u, v, cx, cf1]).unwrap();
+    let nu = b.f_mul(f32_t, None, u, cf05).unwrap();
+    let nx = b.f_add(f32_t, None, nu, cf025).unwrap();
+    let nv = b.f_mul(f32_t, None, v, cf05).unwrap();
+    let ny = b.f_add(f32_t, None, nv, cf025).unwrap();
+    let normal = b.composite_construct(v4f, None, [nx, ny, cf1, cf1]).unwrap();
+
+    let hx = b.f_mul(f32_t, None, cx, cf2).unwrap();
+    let hy = b.f_mul(f32_t, None, cy, cf15).unwrap();
+    let hz = b.f_mul(f32_t, None, cz, cf05).unwrap();
+    let hdr = b.composite_construct(v4f, None, [hx, hy, hz, cf1]).unwrap();
+
+    let cw_round = b.f_add(f32_t, None, cw, cf05).unwrap();
+    let id_val = b.convert_f_to_u(u32_t, None, cw_round).unwrap();
+
+    b.store(out_albedo, albedo, None, []).unwrap();
+    b.store(out_normal, normal, None, []).unwrap();
+    b.store(out_hdr, hdr, None, []).unwrap();
+    b.store(out_id, id_val, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(
+        ExecutionModel::Fragment,
+        m,
+        "main",
+        [in_uv, in_col, out_albedo, out_normal, out_hdr, out_id],
+    );
+
+    let words = b.module().assemble();
+    let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let module = atrium_spv_frontend::translate(&spv).expect("spv translate");
+    let mut gir = atrium_gir::build::build(&module, 0).expect("gir build");
+    atrium_gir::passes::optimize(&mut gir);
+    let opts = atrium_rdna4_compiler::Options {
+        ps_wave64: true,
+        ps_fma_mix: true,
+        ..Default::default()
+    };
+    let bin = atrium_rdna4_compiler::compile_with_fp16(&gir, &opts, 0b0111).expect("compile");
+    assert!(bin.wave64_safe, "expected W14 MRT FS to remain wave64_safe");
+    let dis = listing(&bin.code);
+    assert!(!dis.contains('<'), "decode error:\n{dis}");
+    assert!(
+        dis.matches("V_FMA_MIXLO_F16").count() >= 3,
+        "expected >= 3 V_FMA_MIXLO_F16 ops:\n{dis}"
+    );
+    assert!(
+        dis.matches("V_FMA_MIXHI_F16").count() >= 3,
+        "expected >= 3 V_FMA_MIXHI_F16 ops:\n{dis}"
+    );
+    assert!(!dis.contains("V_FMA_F32"), "unexpected unfused V_FMA_F32:\n{dis}");
+    assert!(!dis.contains("V_MUL_F32"), "unexpected unfused V_MUL_F32:\n{dis}");
+    assert!(
+        dis.contains("0x3c003c00"),
+        "expected folded (1.0, 1.0) f16 constant pair:\n{dis}"
+    );
+}

@@ -4069,6 +4069,60 @@ fn transform_point(m: &[[f32; 4]; 3], p: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+#[derive(Clone, Copy)]
+enum BlasVertexFormat {
+    R32G32Sfloat,
+    R32G32B32Sfloat,
+    R32G32B32A32Sfloat,
+    R16G16Sfloat,
+    R16G16B16A16Sfloat,
+    R16G16Snorm,
+    R16G16B16A16Snorm,
+}
+
+impl BlasVertexFormat {
+    fn from_vk(vk_fmt: u32) -> Result<Self, String> {
+        match vk_fmt {
+            103 => Ok(Self::R32G32Sfloat),
+            106 => Ok(Self::R32G32B32Sfloat),
+            109 => Ok(Self::R32G32B32A32Sfloat),
+            83 => Ok(Self::R16G16Sfloat),
+            97 => Ok(Self::R16G16B16A16Sfloat),
+            78 => Ok(Self::R16G16Snorm),
+            92 => Ok(Self::R16G16B16A16Snorm),
+            other => Err(format!("unsupported BLAS vertex VkFormat {other}")),
+        }
+    }
+
+    fn layout(self) -> (u64, u64, u64) {
+        match self {
+            Self::R32G32Sfloat => (8, 8, 4),
+            Self::R32G32B32Sfloat | Self::R32G32B32A32Sfloat => (12, 12, 4),
+            Self::R16G16Sfloat | Self::R16G16Snorm => (4, 4, 2),
+            Self::R16G16B16A16Sfloat | Self::R16G16B16A16Snorm => (6, 8, 2),
+        }
+    }
+
+    fn read_at(self, slice: &[u8], off: usize) -> Result<[f32; 3], String> {
+        let (read_bytes, _, _) = self.layout();
+        if off.checked_add(read_bytes as usize).is_none_or(|e| e > slice.len()) {
+            return Err("vertex read out of bounds".into());
+        }
+        let rf = |o: usize| f32::from_le_bytes([slice[o], slice[o + 1], slice[o + 2], slice[o + 3]]);
+        let ru16 = |o: usize| u16::from_le_bytes([slice[o], slice[o + 1]]);
+        let rh = |o: usize| crate::tier2_backend::half_to_f32(ru16(o));
+        let rsn = |o: usize| ((ru16(o) as i16) as f32 / 32767.0).max(-1.0);
+        Ok(match self {
+            Self::R32G32Sfloat => [rf(off), rf(off + 4), 0.0],
+            Self::R32G32B32Sfloat | Self::R32G32B32A32Sfloat => [rf(off), rf(off + 4), rf(off + 8)],
+            Self::R16G16Sfloat => [rh(off), rh(off + 2), 0.0],
+            Self::R16G16B16A16Sfloat => [rh(off), rh(off + 2), rh(off + 4)],
+            Self::R16G16Snorm => [rsn(off), rsn(off + 2), 0.0],
+            Self::R16G16B16A16Snorm => [rsn(off), rsn(off + 2), rsn(off + 4)],
+        })
+    }
+}
+
 fn read_f32x3_at(slice: &[u8], off: usize) -> Result<[f32; 3], String> {
     if off.checked_add(12).is_none_or(|e| e > slice.len()) {
         return Err("vertex read out of bounds".into());
@@ -4251,14 +4305,10 @@ fn extract_blas_geometries(
             .checked_add(prim_count)
             .filter(|&n| n <= MAX_PRIMITIVES)
             .ok_or_else(|| "BLAS triangle count exceeds MAX_PRIMITIVES".to_string())?;
-        if geom.vertex_format != 106 && geom.vertex_format != 109 {
-            return Err(format!(
-                "unsupported BLAS vertex VkFormat {} (expected R32G32B32_SFLOAT=106 or R32G32B32A32_SFLOAT=109)",
-                geom.vertex_format
-            ));
-        }
-        let stride = geom.stride_or_array_of_pointers.max(12);
-        if stride > 4096 || stride % 4 != 0 {
+        let vfmt = BlasVertexFormat::from_vk(geom.vertex_format)?;
+        let (read_bytes, min_stride, align) = vfmt.layout();
+        let stride = geom.stride_or_array_of_pointers.max(min_stride);
+        if stride > 4096 || stride % align != 0 {
             return Err(format!("invalid BLAS vertex stride {stride}"));
         }
         let xform: Option<[[f32; 4]; 3]> = if geom.transform_address != 0 {
@@ -4341,7 +4391,7 @@ fn extract_blas_geometries(
             let span_count = u64::from(max_idx - min_idx);
             let dense_span_bytes = span_count
                 .checked_mul(stride)
-                .and_then(|b| b.checked_add(12));
+                .and_then(|b| b.checked_add(read_bytes));
             let dense_limit = (idx_count as u64).saturating_mul(4).max(64);
             if let Some(span_bytes) =
                 dense_span_bytes.filter(|&b| span_count <= dense_limit && b <= MAX_CONTIGUOUS_VTX_BYTES)
@@ -4358,9 +4408,9 @@ fn extract_blas_geometries(
                     let off0 = ((indices[p * 3] - min_idx) as usize) * (stride as usize);
                     let off1 = ((indices[p * 3 + 1] - min_idx) as usize) * (stride as usize);
                     let off2 = ((indices[p * 3 + 2] - min_idx) as usize) * (stride as usize);
-                    let v0 = read_f32x3_at(&vb, off0)?;
-                    let v1 = read_f32x3_at(&vb, off1)?;
-                    let v2 = read_f32x3_at(&vb, off2)?;
+                    let v0 = vfmt.read_at(&vb, off0)?;
+                    let v1 = vfmt.read_at(&vb, off1)?;
+                    let v2 = vfmt.read_at(&vb, off2)?;
                     push_active_tri(&mut tris, p as u32, v0, v1, v2, &xform);
                 }
             } else {
@@ -4374,8 +4424,8 @@ fn extract_blas_geometries(
                                     .ok_or("BLAS vtx VA overflow")?,
                             )
                             .ok_or("BLAS vtx VA overflow")?;
-                        let bytes = read_va(va, 12)?;
-                        e.insert(read_f32x3_at(&bytes, 0)?);
+                        let bytes = read_va(va, read_bytes)?;
+                        e.insert(vfmt.read_at(&bytes, 0)?);
                     }
                 }
                 for p in 0..prim_count {
@@ -4411,7 +4461,7 @@ fn extract_blas_geometries(
                 .ok_or("BLAS vtx VA overflow")?;
             let span_bytes = (idx_count as u64 - 1)
                 .checked_mul(stride)
-                .and_then(|b| b.checked_add(12))
+                .and_then(|b| b.checked_add(read_bytes))
                 .ok_or("BLAS vertex buffer span overflow")?;
             if span_bytes <= MAX_CONTIGUOUS_VTX_BYTES {
                 let vb = read_va(read_base, span_bytes)?;
@@ -4420,21 +4470,21 @@ fn extract_blas_geometries(
                     let off0 = (p * 3) * stride_us;
                     let off1 = (p * 3 + 1) * stride_us;
                     let off2 = (p * 3 + 2) * stride_us;
-                    let v0 = read_f32x3_at(&vb, off0)?;
-                    let v1 = read_f32x3_at(&vb, off1)?;
-                    let v2 = read_f32x3_at(&vb, off2)?;
+                    let v0 = vfmt.read_at(&vb, off0)?;
+                    let v1 = vfmt.read_at(&vb, off1)?;
+                    let v2 = vfmt.read_at(&vb, off2)?;
                     push_active_tri(&mut tris, p as u32, v0, v1, v2, &xform);
                 }
             } else {
                 let mut cur_va = read_base;
                 for p in 0..prim_count {
-                    let b0 = read_va(cur_va, 12)?;
-                    let b1 = read_va(cur_va + stride, 12)?;
-                    let b2 = read_va(cur_va + 2 * stride, 12)?;
+                    let b0 = read_va(cur_va, read_bytes)?;
+                    let b1 = read_va(cur_va + stride, read_bytes)?;
+                    let b2 = read_va(cur_va + 2 * stride, read_bytes)?;
                     cur_va = cur_va.saturating_add(3 * stride);
-                    let v0 = read_f32x3_at(&b0, 0)?;
-                    let v1 = read_f32x3_at(&b1, 0)?;
-                    let v2 = read_f32x3_at(&b2, 0)?;
+                    let v0 = vfmt.read_at(&b0, 0)?;
+                    let v1 = vfmt.read_at(&b1, 0)?;
+                    let v2 = vfmt.read_at(&b2, 0)?;
                     push_active_tri(&mut tris, p as u32, v0, v1, v2, &xform);
                 }
             }
@@ -6548,5 +6598,120 @@ mod tests {
         assert_eq!(stride, 32);
         assert_eq!(u32::from_le_bytes(packed[0..4].try_into().unwrap()), 0);
         assert_eq!(u32::from_le_bytes(packed[32..36].try_into().unwrap()), u32::MAX);
+    }
+
+    #[test]
+    fn wave37_blas_extract_supports_f16_snorm_and_vec2_vertex_formats() {
+        let f16_1: u16 = 0x3c00; // 1.0
+        let f16_0: u16 = 0x0000; // 0.0
+        let f16_neg05: u16 = 0xb800; // -0.5
+
+        let build_one = |fmt: u32, stride: u64, vtx_bytes: Vec<u8>, indexed: bool| -> [[f32; 3]; 3] {
+            let idx_bytes: Vec<u8> = [0u32, 1, 2].into_iter().flat_map(u32::to_le_bytes).collect();
+            let entry = BuildAsEntry {
+                as_kind: AccelerationStructureKind::BottomLevel as u32,
+                flags: 0,
+                mode: 0,
+                src_as_id: 0,
+                dst_as_id: 1,
+                scratch_address: 0x1000,
+                geometries: vec![aqueduct_gpu::frame::BuildAsGeometry {
+                    geometry_type: 0,
+                    flags: 1,
+                    vertex_format: fmt,
+                    stride_or_array_of_pointers: stride,
+                    max_vertex: 2,
+                    index_type: if indexed { 1 } else { u32::MAX },
+                    data_address: 0x1_0000,
+                    index_address: if indexed { 0x2_0000 } else { 0 },
+                    transform_address: 0,
+                }],
+                ranges: vec![aqueduct_gpu::frame::BuildAsRangeInfo {
+                    primitive_count: 1,
+                    primitive_offset: 0,
+                    first_vertex: 0,
+                    transform_offset: 0,
+                }],
+            };
+            let geoms = extract_blas_geometries(&entry, &mut |va, sz| {
+                let s = sz as usize;
+                if va == 0x1_0000 {
+                    Ok(vtx_bytes[..s].to_vec())
+                } else if va == 0x2_0000 {
+                    Ok(idx_bytes[..s].to_vec())
+                } else {
+                    Err(format!("unexpected va {va:#x}"))
+                }
+            })
+            .unwrap();
+            assert_eq!(geoms.len(), 1);
+            assert_eq!(geoms[0].1.len(), 1);
+            geoms[0].1[0].1
+        };
+
+        // 97: R16G16B16A16_SFLOAT (nopadding, stride 8)
+        let mut vb97 = Vec::new();
+        for [x, y, z, w] in [
+            [f16_0, f16_0, f16_neg05, f16_1],
+            [f16_1, f16_0, f16_neg05, f16_1],
+            [f16_0, f16_1, f16_neg05, f16_1],
+        ] {
+            for h in [x, y, z, w] {
+                vb97.extend_from_slice(&h.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            build_one(97, 8, vb97, true),
+            [[0.0, 0.0, -0.5], [1.0, 0.0, -0.5], [0.0, 1.0, -0.5]]
+        );
+
+        // 92: R16G16B16A16_SNORM
+        let mut vb92 = Vec::new();
+        for [x, y, z, w] in [
+            [-32768i16, 0, 32767, 0],
+            [32767, 0, -32767, 0],
+            [0, 32767, 0, 0],
+        ] {
+            for s in [x, y, z, w] {
+                vb92.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            build_one(92, 8, vb92, false),
+            [[-1.0, 0.0, 1.0], [1.0, 0.0, -1.0], [0.0, 1.0, 0.0]]
+        );
+
+        // 83: R16G16_SFLOAT
+        let mut vb83 = Vec::new();
+        for [x, y] in [[f16_0, f16_0], [f16_1, f16_0], [f16_0, f16_1]] {
+            vb83.extend_from_slice(&x.to_le_bytes());
+            vb83.extend_from_slice(&y.to_le_bytes());
+        }
+        assert_eq!(
+            build_one(83, 4, vb83, false),
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        );
+
+        // 78: R16G16_SNORM
+        let mut vb78 = Vec::new();
+        for [x, y] in [[-32768i16, 0], [32767, 0], [0, -32767]] {
+            vb78.extend_from_slice(&x.to_le_bytes());
+            vb78.extend_from_slice(&y.to_le_bytes());
+        }
+        assert_eq!(
+            build_one(78, 4, vb78, true),
+            [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]
+        );
+
+        // 103: R32G32_SFLOAT
+        let mut vb103 = Vec::new();
+        for [x, y] in [[0.0f32, 0.0], [2.5, 0.0], [0.0, -1.25]] {
+            vb103.extend_from_slice(&x.to_le_bytes());
+            vb103.extend_from_slice(&y.to_le_bytes());
+        }
+        assert_eq!(
+            build_one(103, 8, vb103, false),
+            [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, -1.25, 0.0]]
+        );
     }
 }

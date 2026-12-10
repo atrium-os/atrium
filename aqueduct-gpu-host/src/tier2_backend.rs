@@ -4597,7 +4597,7 @@ fn decode_compare_op(v: u32) -> CompareOp {
 /// Decode an IEEE-754 half-precision (binary16) value to
 /// f32.  Handles subnormals, infinities, and NaN.  Used by
 /// the vertex assembler for `R16G16(B16A16)_SFLOAT`.
-fn half_to_f32(h: u16) -> f32 {
+pub(crate) fn half_to_f32(h: u16) -> f32 {
     let sign = (h >> 15) & 0x1;
     let exp  = (h >> 10) & 0x1f;
     let mant = h & 0x3ff;

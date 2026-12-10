@@ -1327,6 +1327,58 @@ mod hw {
         })
     }
 
+    fn gfx_binner_states_override() -> Option<(u8, u8)> {
+        static OVERRIDE: OnceLock<Option<(u8, u8)>> = OnceLock::new();
+        *OVERRIDE.get_or_init(|| {
+            let v = std::env::var("ATRIUM_RDNA4_BIN_STATES").ok()?;
+            let (ctx_s, pers_s) = v.split_once(',')?;
+            let ctx: u8 = ctx_s.trim().parse().ok()?;
+            let pers: u8 = pers_s.trim().parse().ok()?;
+            if ctx <= 7 && pers <= 31 {
+                Some((ctx, pers))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn parse_u32_env(var: &str) -> Option<u32> {
+        let v = std::env::var(var).ok()?;
+        let s = v.trim();
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()
+        } else {
+            s.parse::<u32>().ok()
+        }
+    }
+
+    fn gfx_binner_cntl2_override() -> Option<u32> {
+        static OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
+        *OVERRIDE.get_or_init(|| parse_u32_env("ATRIUM_RDNA4_BIN_CNTL2"))
+    }
+
+    fn gfx_fpovs_override() -> Option<u8> {
+        static OVERRIDE: OnceLock<Option<u8>> = OnceLock::new();
+        *OVERRIDE.get_or_init(|| {
+            let v: u8 = std::env::var("ATRIUM_RDNA4_FPOVS").ok()?.trim().parse().ok()?;
+            Some(v.min(63))
+        })
+    }
+
+    fn gfx_ps_shader_ctrl_override() -> Option<u32> {
+        static OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
+        *OVERRIDE.get_or_init(|| parse_u32_env("ATRIUM_RDNA4_PS_SHADER_CTRL"))
+    }
+
+    fn gfx_early_z_force_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_EARLY_Z_FORCE")
+                .map(|v| v == "1")
+                .unwrap_or(false)
+        })
+    }
+
     fn configure_rp_builder(b: &mut RenderPassBuilder, binning: bool) {
         b.set_rast_tune(gfx_rast_tune_enabled())
             .set_binning_enabled(binning)
@@ -1334,6 +1386,21 @@ mod hw {
             .set_multi_draw_indirect(wave30_mdi_opt_enabled());
         if let Some((bx, by)) = gfx_bin_size_extend_override() {
             b.set_bin_size_extend(bx, by);
+        }
+        if let Some((ctx, pers)) = gfx_binner_states_override() {
+            b.set_binner_states(ctx, pers);
+        }
+        if let Some(cntl2) = gfx_binner_cntl2_override() {
+            b.set_binner_cntl_2(cntl2);
+        }
+        if let Some(fpovs) = gfx_fpovs_override() {
+            b.set_fpovs_per_batch(fpovs);
+        }
+        if let Some(ctrl) = gfx_ps_shader_ctrl_override() {
+            b.set_ps_shader_control(ctrl);
+        }
+        if gfx_early_z_force_enabled() {
+            b.set_early_z_force(true);
         }
         if let Some(ov) = gfx_db_override() {
             b.set_depth_render_override(ov);
@@ -6053,7 +6120,7 @@ mod hw {
                     let want_w31_spill = rt_wave31_bvh_spill_enabled();
                     let want_inline_push = inline_push_enabled();
                     let fs_key = isa_cache::compute_cache_key(
-                        b"graphics-fs-v8",
+                        b"graphics-fs-v11",
                         &[
                             &fs_spirv,
                             &[
@@ -11105,7 +11172,7 @@ mod hw {
             let want_stream_nt = stream_nt_opt_enabled();
             let want_inline_push = inline_push_enabled();
             let key = isa_cache::compute_cache_key(
-                b"compute-v7",
+                b"compute-v10",
                 &[
                     spirv,
                     &spec_key,
@@ -11192,7 +11259,7 @@ mod hw {
             let want_w31_spill = rt_wave31_bvh_spill_enabled();
             let want_inline_push = inline_push_enabled();
             let fs_key = isa_cache::compute_cache_key(
-                b"graphics-fs-v8",
+                b"graphics-fs-v11",
                 &[
                     fs,
                     &[
@@ -11241,7 +11308,7 @@ mod hw {
                 };
             let _ = &mut fs_func;
             let vs_key = isa_cache::compute_cache_key(
-                b"graphics-vs-v5",
+                b"graphics-vs-v7",
                 &[
                     vs,
                     &attr_key,
@@ -15437,7 +15504,7 @@ mod tests {
         .expect("fast clear MRT4 prepacked compile");
         assert!(ps4_mixed.wave64_safe);
         assert_eq!(ps4_mixed.abi.inline_push_dwords, 7);
-        assert!(ps4_mixed.vgprs <= 12, "expected <= 12 vgprs (<= 3 Wave64 granules), got {}", ps4_mixed.vgprs);
+        assert!(ps4_mixed.vgprs <= 8, "expected <= 8 vgprs (<= 2 Wave64 granules), got {}", ps4_mixed.vgprs);
         assert_eq!(ps4_mixed.exports, vec![(0, 0x3), (1, 0x3), (2, 0x3), (3, 0x1)]);
         let ps4_dis = atrium_rdna4_compiler::listing(&ps4_mixed.code);
         assert!(!ps4_dis.contains('<'), "undecodable mixed PS words:\n{ps4_dis}");
