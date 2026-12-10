@@ -46,6 +46,8 @@ struct E<'a> {
     bvh: VecDeque<Vec<u16>>,
     /// True if an unwaited VMEM store was issued (STORECNT).
     has_store: bool,
+    /// True if an unwaited dynamic-address (`vaddr: Some(_)`) scratch store was issued.
+    has_dyn_scratch_store: bool,
     valu_wrote_s: HashSet<u16>,
     valu_read_s: HashSet<u16>,
     trans: HashSet<u16>,
@@ -149,6 +151,7 @@ impl<'a> E<'a> {
         if self.has_store {
             self.a.sopp("S_WAIT_STORECNT", 0);
             self.has_store = false;
+            self.has_dyn_scratch_store = false;
         }
         self.drain_ds_loads();
     }
@@ -547,11 +550,15 @@ impl<'a> E<'a> {
                 }
                 touch.extend(dregs.iter().copied());
                 self.wait_for(&touch);
-                // Dynamic scratch loads may alias earlier dynamic stores on the same
-                // lane at a distinct runtime address, so wait for pending stores first.
-                if vaddr.is_some() && vdst.is_some() && self.has_store {
+                // Dynamic scratch loads/stores may alias other scratch accesses on the
+                // same lane at a distinct runtime address, so wait for pending stores first.
+                if vdst.is_some()
+                    && self.has_store
+                    && (vaddr.is_some() || self.has_dyn_scratch_store)
+                {
                     self.a.sopp("S_WAIT_STORECNT", 0);
                     self.has_store = false;
+                    self.has_dyn_scratch_store = false;
                 }
                 let (sve, va) = match vaddr {
                     Some(v) => (1u64, (self.code(*v) - 256) as u64),
@@ -574,6 +581,9 @@ impl<'a> E<'a> {
                     self.loads.push_back(dregs);
                 } else if vdst.is_none() {
                     self.has_store = true;
+                    if vaddr.is_some() {
+                        self.has_dyn_scratch_store = true;
+                    }
                 }
             }
             MI::Barrier => {
@@ -582,6 +592,7 @@ impl<'a> E<'a> {
                 if self.has_store {
                     self.a.sopp("S_WAIT_STORECNT", 0);
                     self.has_store = false;
+                    self.has_dyn_scratch_store = false;
                 }
                 if !self.loads.is_empty() {
                     self.a.sopp("S_WAIT_LOADCNT", 0);
@@ -597,6 +608,7 @@ impl<'a> E<'a> {
                 if self.has_store {
                     self.a.sopp("S_WAIT_STORECNT", 0);
                     self.has_store = false;
+                    self.has_dyn_scratch_store = false;
                 }
                 if !self.loads.is_empty() {
                     self.a.sopp("S_WAIT_LOADCNT", 0);
@@ -879,7 +891,7 @@ impl<'a> E<'a> {
 }
 
 /// Emit machine code for `mi` under `asg`.
-pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment) -> Vec<u32> {
+pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment) -> Result<Vec<u32>, crate::Error> {
     let mut e = E {
         a: Asm::default(),
         asg,
@@ -891,6 +903,7 @@ pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment) -> Vec<u32> {
         samples: VecDeque::new(),
         bvh: VecDeque::new(),
         has_store: false,
+        has_dyn_scratch_store: false,
         valu_wrote_s: HashSet::new(),
         valu_read_s: HashSet::new(),
         trans: HashSet::new(),
@@ -904,9 +917,10 @@ pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment) -> Vec<u32> {
     }
     for (at, l) in std::mem::take(&mut e.fixups) {
         let target = e.labels[&l];
-        e.a.patch_branch(at, target);
+        e.a.patch_branch(at, target)
+            .map_err(|msg| crate::Error::Unsupported(msg.into()))?;
     }
-    e.a.words
+    Ok(e.a.words)
 }
 
 /// The VOP1 / VOP2 form of a VOP3 op, if it has one and its sources fit:
@@ -987,7 +1001,7 @@ mod tests {
             src: vec![O::R(0, 0), O::R(1, 0), O::R(2, 0)],
             neg: 0,
         }];
-        let words = emit(&mi, &vregs, &asg);
+        let words = emit(&mi, &vregs, &asg).unwrap();
         assert_eq!(words.len(), 1, "expected 1-dword V_FMAC_F32 encoding, got {words:#x?}");
         // ENC_VOP2 bit 31 == 0, V_FMAC_F32 opcode 43 -> bits[30:25] == 43 (0x5600_0000).
         assert_eq!(words[0] >> 25, 43);
@@ -1020,7 +1034,8 @@ mod tests {
             ],
             &vregs,
             &asg,
-        );
+        )
+        .unwrap();
         assert_eq!(words.len(), 4, "expected two 2-dword VOP2_INST_LITERAL encodings, got {words:#x?}");
         let d0 = atrium_rdna4_isa::decode(&words[0..2]).unwrap();
         assert_eq!(d0.inst, "V_FMAAK_F32");
@@ -1043,7 +1058,8 @@ mod tests {
             ],
             &vregs,
             &asg,
-        );
+        )
+        .unwrap();
         let mut insts = Vec::new();
         let mut off = 0usize;
         while off < words.len() {
@@ -1076,7 +1092,8 @@ mod tests {
             ],
             &vregs,
             &asg,
-        );
+        )
+        .unwrap();
         assert_eq!(words.len(), 4, "expected two 2-dword ENC_VOP3 encodings, got {words:#x?}");
         let d0 = atrium_rdna4_isa::decode(&words[0..2]).unwrap();
         assert_eq!(d0.inst, "V_CVT_F32_F16");
@@ -1086,5 +1103,24 @@ mod tests {
         assert_eq!(d1.inst, "V_CVT_F16_F32");
         assert!(d1.fields.contains(&("OPSEL", 0)), "expected VOP3 OPSEL in {d1:?}");
         assert!(d1.fields.contains(&("VDST", 135)), "expected VDST=v135 in {d1:?}");
+    }
+
+    #[test]
+    fn branch_out_of_range_returns_err_instead_of_panicking() {
+        let (vregs, asg) = dummy_asg(2, 0);
+        let mut mi = vec![MI::Branch { name: "S_BRANCH", target: 0 }];
+        for _ in 0..33_000 {
+            mi.push(MI::Valu {
+                name: "V_MOV_B32",
+                dst: O::R(0, 0),
+                sdst: None,
+                src: vec![O::R(1, 0)],
+                neg: 0,
+            });
+        }
+        mi.push(MI::Label(0));
+        mi.push(MI::Endpgm);
+        let err = emit(&mi, &vregs, &asg).unwrap_err();
+        assert!(matches!(err, crate::Error::Unsupported(_)), "unexpected error: {err:?}");
     }
 }

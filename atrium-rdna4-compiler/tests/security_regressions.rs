@@ -213,6 +213,7 @@ fn vertex_fetch_draw_range_overflow_and_zero_stride_attr_offset_rejected() {
         offset: 0x7fff_fffc,
         stride: 0,
         per_instance: false,
+        divisor: 1,
     };
     assert!(vertex_fetch::draw_range_for_attrs(0, &[bad_attr], 4, 0, 0, 1).is_err());
 
@@ -476,7 +477,7 @@ fn emit_waits_storecnt_at_barrier_and_vdst_on_mov_dpp() {
         },
         mir::MI::Endpgm,
     ];
-    let code = emit::emit(&mi, &vregs, &asg);
+    let code = emit::emit(&mi, &vregs, &asg).unwrap();
     let dpp_text = listing(&code);
     assert!(dpp_text.contains("S_WAIT_LOADCNT"), "MovDpp must wait on vdst:\n{dpp_text}");
 }

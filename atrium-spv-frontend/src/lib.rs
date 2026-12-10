@@ -282,7 +282,11 @@ pub fn translate_with_options(
                 | C::DotProductInput4x8BitPacked
                 // Vulkan Memory Model (SPV_KHR_vulkan_memory_model / SPIR-V 1.5).
                 | C::VulkanMemoryModel
-                | C::VulkanMemoryModelDeviceScope);
+                | C::VulkanMemoryModelDeviceScope
+                // Explicit workgroup memory layout (SPV_KHR_workgroup_memory_explicit_layout).
+                | C::WorkgroupMemoryExplicitLayoutKHR
+                | C::WorkgroupMemoryExplicitLayout8BitAccessKHR
+                | C::WorkgroupMemoryExplicitLayout16BitAccessKHR);
             if !accepted {
                 return Err(FrontendError::Unsupported(format!(
                     "capability {cap:?} not supported in phase-1 v1",
@@ -394,4 +398,108 @@ pub fn translate_with_options(
     };
     Ok(module)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::translate;
+    use atrium_spv_ir::{Op, Type, VecElement};
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionModel, FunctionControl, MemoryModel,
+        StorageClass,
+    };
+
+    #[test]
+    fn glsl_vector_smax_and_sclamp_emit_vector_bool_select_cond() {
+        let mut b = rspirv::dr::Builder::new();
+        b.set_version(1, 3);
+        b.capability(Capability::Shader);
+        b.capability(Capability::Int64);
+        let glsl = b.ext_inst_import("GLSL.std.450");
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+        let void = b.type_void();
+        let u32_t = b.type_int(32, 0);
+        let i64_t = b.type_int(64, 1);
+        let v3_i64 = b.type_vector(i64_t, 3);
+        let fn_t = b.type_function(void, []);
+
+        let arr = b.type_runtime_array(v3_i64);
+        b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(32)]);
+        let st = b.type_struct([arr]);
+        b.decorate(st, Decoration::Block, []);
+        b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+        let p_v3 = b.type_pointer(None, StorageClass::StorageBuffer, v3_i64);
+        let ssbo = b.variable(p_st, None, StorageClass::StorageBuffer, None);
+        b.decorate(ssbo, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+        b.decorate(ssbo, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+        let c0 = b.constant_bit32(u32_t, 0);
+        let c1 = b.constant_bit32(u32_t, 1);
+        let c2 = b.constant_bit32(u32_t, 2);
+
+        let main = b
+            .begin_function(void, None, FunctionControl::NONE, fn_t)
+            .unwrap();
+        b.begin_block(None).unwrap();
+        let p0 = b.access_chain(p_v3, None, ssbo, [c0, c0]).unwrap();
+        let p1 = b.access_chain(p_v3, None, ssbo, [c0, c1]).unwrap();
+        let p2 = b.access_chain(p_v3, None, ssbo, [c0, c2]).unwrap();
+        let x = b.load(v3_i64, None, p0, None, []).unwrap();
+        let y = b.load(v3_i64, None, p1, None, []).unwrap();
+        let lo = b.load(v3_i64, None, p2, None, []).unwrap();
+        // SMax(42) and SClamp(45) on i64vec3
+        let mx = b
+            .ext_inst(v3_i64, None, glsl, 42, [Operand::IdRef(x), Operand::IdRef(y)])
+            .unwrap();
+        let cl = b
+            .ext_inst(
+                v3_i64,
+                None,
+                glsl,
+                45,
+                [Operand::IdRef(mx), Operand::IdRef(lo), Operand::IdRef(y)],
+            )
+            .unwrap();
+        b.store(p2, cl, None, []).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(ExecutionModel::GLCompute, main, "main", []);
+
+        let words = b.module().assemble();
+        let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let m = translate(&spv).expect("translate");
+        let f = &m.functions[0];
+        let want_cond_ty = Type::Vec3(VecElement::U32);
+
+        let mut sgt_count = 0usize;
+        let mut slt_count = 0usize;
+        for inst in &f.blocks[&f.entry_block].insts {
+            match &inst.op {
+                Op::SGt(_, _) => {
+                    sgt_count += 1;
+                    assert_eq!(
+                        inst.result.as_ref().map(|v| &v.ty),
+                        Some(&want_cond_ty),
+                        "vector SMax/SClamp SGt must emit bvec3 condition"
+                    );
+                }
+                Op::SLt(_, _) => {
+                    slt_count += 1;
+                    assert_eq!(
+                        inst.result.as_ref().map(|v| &v.ty),
+                        Some(&want_cond_ty),
+                        "vector SClamp SLt must emit bvec3 condition"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(sgt_count, 2, "expected 2 SGt compares (SMax + SClamp max half)");
+        assert_eq!(slt_count, 1, "expected 1 SLt compare (SClamp min half)");
+    }
+}
+
 

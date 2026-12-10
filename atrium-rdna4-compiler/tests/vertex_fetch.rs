@@ -283,10 +283,10 @@ fn four_bindings_mixed_rates_and_formats() {
     f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
 
     let attrs = [
-        VertexAttribute { location: 0, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 0, stride: 16, per_instance: false },
-        VertexAttribute { location: 1, binding: 1, format: vertex_fetch::FORMAT_R8G8B8A8_UNORM, offset: 4, stride: 16, per_instance: true },
-        VertexAttribute { location: 2, binding: 2, format: vertex_fetch::FORMAT_R16G16_SFLOAT, offset: 8, stride: 24, per_instance: false },
-        VertexAttribute { location: 3, binding: 3, format: vertex_fetch::FORMAT_R16G16B16A16_SFLOAT, offset: 0, stride: 16, per_instance: true },
+        VertexAttribute { location: 0, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 0, stride: 16, per_instance: false, divisor: 1 },
+        VertexAttribute { location: 1, binding: 1, format: vertex_fetch::FORMAT_R8G8B8A8_UNORM, offset: 4, stride: 16, per_instance: true, divisor: 1 },
+        VertexAttribute { location: 2, binding: 2, format: vertex_fetch::FORMAT_R16G16_SFLOAT, offset: 8, stride: 24, per_instance: false, divisor: 1 },
+        VertexAttribute { location: 3, binding: 3, format: vertex_fetch::FORMAT_R16G16B16A16_SFLOAT, offset: 0, stride: 16, per_instance: true, divisor: 1 },
     ];
     let bin = vertex_fetch::compile(&f, &attrs).unwrap();
     assert_eq!(bin.abi.vertex_bindings(), vec![0, 1, 2, 3]);
@@ -368,8 +368,8 @@ fn a2b10g10r10_unorm_unpack() {
     f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
 
     let attrs = [
-        VertexAttribute { location: 0, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 0, stride: 16, per_instance: false },
-        VertexAttribute { location: 1, binding: 0, format: vertex_fetch::FORMAT_A2B10G10R10_UNORM, offset: 12, stride: 16, per_instance: false },
+        VertexAttribute { location: 0, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 0, stride: 16, per_instance: false, divisor: 1 },
+        VertexAttribute { location: 1, binding: 0, format: vertex_fetch::FORMAT_A2B10G10R10_UNORM, offset: 12, stride: 16, per_instance: false, divisor: 1 },
     ];
     let bin = vertex_fetch::compile(&f, &attrs).unwrap();
     let text = listing(&bin.code);

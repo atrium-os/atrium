@@ -7105,7 +7105,7 @@ fn translate_inst(
                         42 => Op::SGt(x.clone(), y.clone()), // SMax
                         _ => unreachable!(),
                     };
-                    let cond = push_bool(cmp_op,
+                    let cond = push_bool_like(&result_ty, cmp_op,
                         source_spirv_offset, insts, next_value_id);
                     Op::Select { cond, t_val: x, f_val: y }
                 }
@@ -7127,7 +7127,7 @@ fn translate_inst(
                     } else {
                         Op::UGt(x.clone(), lo.clone())
                     };
-                    let cond_max = push_bool(cmp_max,
+                    let cond_max = push_bool_like(&result_ty, cmp_max,
                         source_spirv_offset, insts, next_value_id);
                     let mid = {
                         let id = ValueId(*next_value_id);
@@ -7146,7 +7146,7 @@ fn translate_inst(
                     } else {
                         Op::ULt(mid.clone(), hi.clone())
                     };
-                    let cond_min = push_bool(cmp_min,
+                    let cond_min = push_bool_like(&result_ty, cmp_min,
                         source_spirv_offset, insts, next_value_id);
                     Op::Select { cond: cond_min, t_val: mid, f_val: hi }
                 }
@@ -8844,6 +8844,27 @@ fn push_bool(
     let id = ValueId(*next_value_id);
     *next_value_id += 1;
     let v = Value { id, ty: Type::Bool };
+    insts.push(Inst { op, result: Some(v.clone()), source_spirv_offset });
+    v
+}
+
+/// Push a bool-typed instruction matching the vector width of `like` (`Bool` or `bvecN` as `VecN(U32)`).
+fn push_bool_like(
+    like: &Type,
+    op: Op,
+    source_spirv_offset: u32,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+) -> Value {
+    let id = ValueId(*next_value_id);
+    *next_value_id += 1;
+    let ty = match like {
+        Type::Vec2(_) => Type::Vec2(VecElement::U32),
+        Type::Vec3(_) => Type::Vec3(VecElement::U32),
+        Type::Vec4(_) => Type::Vec4(VecElement::U32),
+        _ => Type::Bool,
+    };
+    let v = Value { id, ty };
     insts.push(Inst { op, result: Some(v.clone()), source_spirv_offset });
     v
 }

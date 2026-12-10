@@ -117,9 +117,12 @@ impl Asm {
     }
 
     /// Point the branch at `at` to dword position `target`.
-    pub fn patch_branch(&mut self, at: usize, target: usize) {
+    pub fn patch_branch(&mut self, at: usize, target: usize) -> Result<(), &'static str> {
         let off = target as i64 - (at as i64 + 1);
-        assert!((-32768..32768).contains(&off), "branch out of range");
+        if !(-32768..32768).contains(&off) {
+            return Err("branch out of range");
+        }
         self.words[at] = (self.words[at] & 0xffff_0000) | (off as u16 as u32);
+        Ok(())
     }
 }

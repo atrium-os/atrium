@@ -783,6 +783,8 @@ impl<'a> TinySkiaRenderer<'a> {
                 | FrameOp::DrawIndexedIndirect
                 | FrameOp::DrawIndirectCount
                 | FrameOp::DrawIndexedIndirectCount
+                | FrameOp::DrawMulti
+                | FrameOp::DrawMultiIndexed
                 | FrameOp::Dispatch
                 | FrameOp::DispatchIndirect
                 | FrameOp::ClearAttachments

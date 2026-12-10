@@ -63,6 +63,7 @@ pub use frame::{
     DescriptorWrite, BindDescriptorsCmd, BindDescriptorArrayCmd,
     MAX_DESCRIPTOR_ARRAY_WRITES,
     DrawIndirectCountCmd, DrawIndexedIndirectCountCmd,
+    MAX_MULTI_DRAW_COUNT, MultiDrawItem, DrawMultiCmd, MultiDrawIndexedItem, DrawMultiIndexedCmd,
     ResetQueryPoolCmd, WriteTimestampCmd, BeginQueryCmd, EndQueryCmd,
     CopyQueryPoolResultsCmd,
     BufferCopyRegion, CopyBufferCmd,

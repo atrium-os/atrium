@@ -571,6 +571,10 @@ pub struct Options {
     /// When `true`, pass eligible small push-constant blocks (`<= 32` bytes, 32-bit aligned
     /// scalar/vector `f32`/`i32` loads) inline in user SGPRs instead of a 64-bit `push_va` pointer.
     pub inline_push_constants: bool,
+    /// Fragment MRT output remapping: `mrt_remap[logical_loc]` gives the physical
+    /// `EXPORT MRTk` slot (`0..3`), or `0xff` to drop exports to an unused attachment.
+    /// Defaults to identity `[0, 1, 2, 3]`.
+    pub mrt_remap: [u8; 4],
 }
 
 impl Default for Options {
@@ -587,6 +591,7 @@ impl Default for Options {
             rt_wave27_opt: true,
             rt_wave31_bvh_spill: true,
             inline_push_constants: false,
+            mrt_remap: [0, 1, 2, 3],
         }
     }
 }
@@ -775,7 +780,15 @@ pub fn compile_with_abi_fp16(
     }
     let u = atrium_gir::passes::uniformity::analyse(f);
     let ps_wave64 = f.stage == Stage::Fragment && o.ps_wave64 && isel::fragment_is_straight_line_pure(f);
-    let mut is = isel::Isel::new_with_options(f, &u, &abi, fp16_export_mask, ps_wave64, o.ps_fma_mix);
+    let mut is = isel::Isel::new_with_options_and_mrt(
+        f,
+        &u,
+        &abi,
+        fp16_export_mask,
+        ps_wave64,
+        o.ps_fma_mix,
+        o.mrt_remap,
+    );
     is.rt_fast_traversal = o.rt_fast_traversal && f.ray_query_arrays.is_empty();
     is.rt_wave23_opt = o.rt_wave23_opt && is.rt_fast_traversal;
     is.rt_wave24_opt = o.rt_wave24_opt && is.rt_wave23_opt;
@@ -913,7 +926,7 @@ pub fn compile_with_abi_fp16(
         fallback.ps_wave64 = false;
         return compile_with_abi_fp16(f, &fallback, abi, fp16_export_mask);
     }
-    let code = emit::emit(&is.mi, &is.vregs, &asg);
+    let code = emit::emit(&is.mi, &is.vregs, &asg)?;
     let (ps_input_ena, ps_primitive_id, exports) = (is.ps_input_ena, is.ps_primitive_id, is.exports.clone());
     let gs_prim_export = f.stage == Stage::Vertex && abi.gs_prim_export;
     let mut vs_params: Vec<u32> = f.outputs.iter().filter_map(|o| match o.kind {

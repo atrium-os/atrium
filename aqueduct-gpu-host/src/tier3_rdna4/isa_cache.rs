@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w35-v1";
+const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w39-v3";
 const MAX_MEM_ENTRIES: usize = 256;
 const MAX_DISK_ENTRIES: usize = 256;
 const MAX_ENTRY_BYTES: usize = 1024 * 1024;
@@ -125,6 +125,7 @@ struct SerVertexAttr {
     offset: u32,
     stride: u32,
     per_instance: bool,
+    divisor: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +193,7 @@ impl From<&Abi> for SerAbi {
                     offset: v.offset,
                     stride: v.stride,
                     per_instance: v.per_instance,
+                    divisor: v.divisor,
                 })
                 .collect(),
         }
@@ -227,6 +229,7 @@ impl From<SerAbi> for Abi {
                 offset: v.offset,
                 stride: v.stride,
                 per_instance: v.per_instance,
+                divisor: v.divisor,
             })
             .collect();
         Abi::from_parts(

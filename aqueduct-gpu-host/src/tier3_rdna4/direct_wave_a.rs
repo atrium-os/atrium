@@ -2251,6 +2251,14 @@ pub(crate) fn convert_vertex_attributes(
             WireVertexFormat::R16g16b16a16Sfloat => vertex_fetch::FORMAT_R16G16B16A16_SFLOAT,
             WireVertexFormat::A2b10g10r10Unorm => vertex_fetch::FORMAT_A2B10G10R10_UNORM,
         };
+        let divisor = if bind.per_instance {
+            blob.binding_divisors
+                .iter()
+                .find(|&&(b, _)| b == bind.binding)
+                .map_or(1, |&(_, d)| d)
+        } else {
+            1
+        };
         out.push(vertex_fetch::VertexAttribute {
             location: attr.location,
             binding: attr.binding,
@@ -2258,6 +2266,7 @@ pub(crate) fn convert_vertex_attributes(
             offset: attr.offset,
             stride: bind.stride,
             per_instance: bind.per_instance,
+            divisor,
         });
     }
     Ok(out)
@@ -2663,6 +2672,22 @@ pub(crate) struct DynamicGraphicsOverrides {
     pub depth_bias: Option<DepthBiasState>,
     pub primitive_restart_enable: Option<bool>,
     pub blend_constants: Option<[f32; 4]>,
+}
+
+/// Mask depth/stencil enables when dynamic rendering declares an attachment format UNDEFINED.
+pub(crate) fn mask_unused_depth_stencil(
+    state: &mut GraphicsPipelineState,
+    depth_unused: bool,
+    stencil_unused: bool,
+) {
+    if depth_unused {
+        state.depth_stencil.depth_test_enable = false;
+        state.depth_stencil.depth_write_enable = false;
+        state.depth_stencil.depth_bounds_test_enable = false;
+    }
+    if stencil_unused {
+        state.depth_stencil.stencil_test_enable = false;
+    }
 }
 
 impl DynamicGraphicsOverrides {
@@ -3907,13 +3932,21 @@ pub(crate) fn validate_draw_vertex_bounds(
         let stride = first_attr.stride;
         let per_instance = first_attr.per_instance;
         if per_instance {
+            let divisor = first_attr.divisor;
+            let eff_inst_count = if instance_count == 0 {
+                0
+            } else if divisor == 0 {
+                1
+            } else {
+                (instance_count - 1) / divisor + 1
+            };
             vertex_fetch::draw_range_for_attrs(
                 stride,
                 binding_attrs,
                 vb_rem,
                 0,
                 first_instance,
-                instance_count,
+                eff_inst_count,
             )
             .map_err(|e| format!("instance vertex buffer out of bounds (binding {b}): {e:?}"))?;
         } else if !indexed {
@@ -6320,6 +6353,7 @@ mod tests {
                 offset: 0,
                 stride: 16,
                 per_instance: false,
+                divisor: 1,
             })
             .collect();
         let mut bound = HashMap::new();

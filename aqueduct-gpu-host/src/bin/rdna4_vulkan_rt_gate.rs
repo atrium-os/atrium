@@ -2032,9 +2032,9 @@ mod tests {
         let g1_vs = spv_to_gir(&spv_g1_vs());
         let g1_fs = spv_to_gir(&spv_g1_fs());
         let g1_attrs = [
-            vertex_fetch::VertexAttribute { location: 0, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 0, stride: 36, per_instance: false },
-            vertex_fetch::VertexAttribute { location: 1, binding: 0, format: vertex_fetch::FORMAT_R32G32_SFLOAT, offset: 12, stride: 36, per_instance: false },
-            vertex_fetch::VertexAttribute { location: 2, binding: 0, format: vertex_fetch::FORMAT_R32G32B32A32_SFLOAT, offset: 20, stride: 36, per_instance: false },
+            vertex_fetch::VertexAttribute { location: 0, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 0, stride: 36, per_instance: false, divisor: 1 },
+            vertex_fetch::VertexAttribute { location: 1, binding: 0, format: vertex_fetch::FORMAT_R32G32_SFLOAT, offset: 12, stride: 36, per_instance: false, divisor: 1 },
+            vertex_fetch::VertexAttribute { location: 2, binding: 0, format: vertex_fetch::FORMAT_R32G32B32A32_SFLOAT, offset: 20, stride: 36, per_instance: false, divisor: 1 },
         ];
         assert!(!vertex_fetch::compile(&g1_vs, &g1_attrs).unwrap().code.is_empty());
         let g1_fs_bin = compile(&g1_fs).unwrap();

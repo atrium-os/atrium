@@ -360,6 +360,10 @@ pub enum FrameOp {
     DrawIndirectCount = 0x0044,
     /// Indirect indexed draw with count from buffer (`vkCmdDrawIndexedIndirectCount`).
     DrawIndexedIndirectCount = 0x0045,
+    /// Multi-draw non-indexed command (`vkCmdDrawMultiEXT`).
+    DrawMulti = 0x0046,
+    /// Multi-draw indexed command (`vkCmdDrawMultiIndexedEXT`).
+    DrawMultiIndexed = 0x0047,
 
     /// Compute dispatch with explicit grid dimensions.
     Dispatch        = 0x0050,
@@ -487,6 +491,8 @@ impl FrameOp {
             0x0043 => FrameOp::DrawIndexedIndirect,
             0x0044 => FrameOp::DrawIndirectCount,
             0x0045 => FrameOp::DrawIndexedIndirectCount,
+            0x0046 => FrameOp::DrawMulti,
+            0x0047 => FrameOp::DrawMultiIndexed,
             0x0050 => FrameOp::Dispatch,
             0x0051 => FrameOp::DispatchIndirect,
             0x0052 => FrameOp::DispatchBase,
@@ -561,6 +567,8 @@ impl FrameOp {
         FrameOp::DrawIndexedIndirect,
         FrameOp::DrawIndirectCount,
         FrameOp::DrawIndexedIndirectCount,
+        FrameOp::DrawMulti,
+        FrameOp::DrawMultiIndexed,
         FrameOp::Dispatch,
         FrameOp::DispatchIndirect,
         FrameOp::DispatchBase,
@@ -681,6 +689,8 @@ impl FrameOp {
             | FrameOp::DrawIndexedIndirect
             | FrameOp::DrawIndirectCount
             | FrameOp::DrawIndexedIndirectCount
+            | FrameOp::DrawMulti
+            | FrameOp::DrawMultiIndexed
             | FrameOp::ClearAttachments
             | FrameOp::PipelineBarrier
             | FrameOp::WaitEvents

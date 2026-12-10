@@ -472,9 +472,9 @@ fn g1_textured_ubo_vs_and_fs_codegen() {
     passes::optimize(&mut fs_g);
 
     let g1_attrs = [
-        VertexAttribute { location: 0, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 0, stride: 36, per_instance: false },
-        VertexAttribute { location: 1, binding: 0, format: vertex_fetch::FORMAT_R32G32_SFLOAT, offset: 12, stride: 36, per_instance: false },
-        VertexAttribute { location: 2, binding: 0, format: vertex_fetch::FORMAT_R32G32B32A32_SFLOAT, offset: 20, stride: 36, per_instance: false },
+        VertexAttribute { location: 0, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 0, stride: 36, per_instance: false, divisor: 1 },
+        VertexAttribute { location: 1, binding: 0, format: vertex_fetch::FORMAT_R32G32_SFLOAT, offset: 12, stride: 36, per_instance: false, divisor: 1 },
+        VertexAttribute { location: 2, binding: 0, format: vertex_fetch::FORMAT_R32G32B32A32_SFLOAT, offset: 20, stride: 36, per_instance: false, divisor: 1 },
     ];
     let vs_bin = vertex_fetch::compile(&vs_g, &g1_attrs).unwrap();
     let fs_bin = compile(&fs_g).unwrap();
@@ -578,6 +578,7 @@ fn fragment_primitive_id_and_ngg_gs_prim_export() {
             offset: 0,
             stride: 8,
             per_instance: false,
+            divisor: 1,
         }],
         fs_bin.ps_primitive_id,
         &Options::default(),
@@ -1431,5 +1432,70 @@ fn wave37_w14_mrt_fp16_export_fuses_fma_mix() {
     assert!(
         dis.contains("0x3c003c00"),
         "expected folded (1.0, 1.0) f16 constant pair:\n{dis}"
+    );
+}
+
+#[test]
+fn wave39_i64vec3_smax_compares_all_three_lanes() {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionModel, FunctionControl, MemoryModel,
+        StorageClass,
+    };
+
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let u32_t = b.type_int(32, 0);
+    let i64_t = b.type_int(64, 1);
+    let v3_i64 = b.type_vector(i64_t, 3);
+    let fn_t = b.type_function(void, []);
+
+    let arr = b.type_runtime_array(v3_i64);
+    b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(32)]);
+    let st = b.type_struct([arr]);
+    b.decorate(st, Decoration::Block, []);
+    b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_st = b.type_pointer(None, StorageClass::StorageBuffer, st);
+    let p_v3 = b.type_pointer(None, StorageClass::StorageBuffer, v3_i64);
+    let ssbo = b.variable(p_st, None, StorageClass::StorageBuffer, None);
+    b.decorate(ssbo, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(ssbo, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let c0 = b.constant_bit32(u32_t, 0);
+    let c1 = b.constant_bit32(u32_t, 1);
+    let c2 = b.constant_bit32(u32_t, 2);
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let p0 = b.access_chain(p_v3, None, ssbo, [c0, c0]).unwrap();
+    let p1 = b.access_chain(p_v3, None, ssbo, [c0, c1]).unwrap();
+    let p2 = b.access_chain(p_v3, None, ssbo, [c0, c2]).unwrap();
+    let x = b.load(v3_i64, None, p0, None, []).unwrap();
+    let y = b.load(v3_i64, None, p1, None, []).unwrap();
+    let mx = b.ext_inst(v3_i64, None, glsl, 42, [Operand::IdRef(x), Operand::IdRef(y)]).unwrap();
+    b.store(p2, mx, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", []);
+
+    let words = b.module().assemble();
+    let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let module = atrium_spv_frontend::translate(&spv).expect("spv translate");
+    let mut gir = atrium_gir::build::build(&module, 0).expect("gir build");
+    atrium_gir::passes::optimize(&mut gir);
+    let bin = compile(&gir).expect("compile");
+    let dis = listing(&bin.code);
+    assert!(!dis.contains('<'), "decode error:\n{dis}");
+    let cmp_count = dis.matches("V_CMP_LT_I64").count();
+    assert!(
+        cmp_count >= 3,
+        "expected >= 3 V_CMP_LT_I64 ops for i64vec3 SMax (got {cmp_count}):\n{dis}"
     );
 }

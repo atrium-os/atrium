@@ -2193,6 +2193,38 @@ impl FrameBuilder {
         self.push(FrameOp::DrawIndexedIndirectCount, &cmd.to_bytes())
     }
 
+    /// Encode and append a [`FrameOp::DrawMulti`] record.
+    pub fn push_draw_multi(&mut self, cmd: &DrawMultiCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        let count = u32::try_from(cmd.draws.len())
+            .ok()
+            .filter(|&n| n <= MAX_MULTI_DRAW_COUNT)
+            .ok_or(FrameDecodeError::InvalidBody("DrawMulti count exceeds MAX_MULTI_DRAW_COUNT"))?;
+        let mut body = Vec::with_capacity(
+            DrawMultiCmd::HEADER_SIZE + (count as usize) * MultiDrawItem::SIZE,
+        );
+        cmd.write_into(&mut body);
+        self.push(FrameOp::DrawMulti, &body)
+    }
+
+    /// Encode and append a [`FrameOp::DrawMultiIndexed`] record.
+    pub fn push_draw_multi_indexed(&mut self, cmd: &DrawMultiIndexedCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        let count = u32::try_from(cmd.draws.len())
+            .ok()
+            .filter(|&n| n <= MAX_MULTI_DRAW_COUNT)
+            .ok_or(FrameDecodeError::InvalidBody(
+                "DrawMultiIndexed count exceeds MAX_MULTI_DRAW_COUNT",
+            ))?;
+        let mut body = Vec::with_capacity(
+            DrawMultiIndexedCmd::HEADER_SIZE + (count as usize) * MultiDrawIndexedItem::SIZE,
+        );
+        cmd.write_into(&mut body);
+        self.push(FrameOp::DrawMultiIndexed, &body)
+    }
+
     /// Encode and append a [`FrameOp::ResetQueryPool`] record.
     pub fn push_reset_query_pool(&mut self, cmd: ResetQueryPoolCmd)
         -> Result<(), FrameDecodeError>
@@ -2605,6 +2637,191 @@ impl DrawIndexedIndirectCountCmd {
             max_draw_count:  read_u32_le(body, 24, OP)?,
             stride:          read_u32_le(body, 28, OP)?,
         })
+    }
+}
+
+/// Maximum number of sub-draws permitted in a single [`DrawMultiCmd`] or
+/// [`DrawMultiIndexedCmd`] frame record.
+pub const MAX_MULTI_DRAW_COUNT: u32 = 4096;
+
+/// One sub-draw entry in [`DrawMultiCmd`] (mirrors `VkMultiDrawInfoEXT`, 8 bytes LE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiDrawItem {
+    /// First vertex index for this draw.
+    pub first_vertex: u32,
+    /// Vertex count for this draw.
+    pub vertex_count: u32,
+}
+
+impl MultiDrawItem {
+    /// Serialised entry size in bytes.
+    pub const SIZE: usize = 8;
+}
+
+/// Body of [`FrameOp::DrawMulti`] — mirrors `vkCmdDrawMultiEXT`.
+/// Wire layout: `{ instance_count u32, first_instance u32, draw_count u32 }` (12B)
+/// followed by `draw_count * { first_vertex u32, vertex_count u32 }` (8B each).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawMultiCmd {
+    /// Number of instances to render per draw item.
+    pub instance_count: u32,
+    /// First instance ID passed to vertex shaders.
+    pub first_instance: u32,
+    /// Sequence of `(first_vertex, vertex_count)` draws.
+    pub draws: Vec<MultiDrawItem>,
+}
+
+impl DrawMultiCmd {
+    /// Fixed header size in bytes before the variable item array.
+    pub const HEADER_SIZE: usize = 12;
+
+    fn write_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.instance_count.to_le_bytes());
+        out.extend_from_slice(&self.first_instance.to_le_bytes());
+        out.extend_from_slice(&(self.draws.len() as u32).to_le_bytes());
+        for d in &self.draws {
+            out.extend_from_slice(&d.first_vertex.to_le_bytes());
+            out.extend_from_slice(&d.vertex_count.to_le_bytes());
+        }
+    }
+
+    /// Encode into a freshly allocated wire byte vector.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::HEADER_SIZE + self.draws.len() * MultiDrawItem::SIZE);
+        self.write_into(&mut out);
+        out
+    }
+
+    /// Decode from wire bytes with strict length and bounded `draw_count` checks.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "DrawMulti";
+        if body.len() < Self::HEADER_SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP,
+                expected: Self::HEADER_SIZE,
+                got: body.len(),
+            });
+        }
+        let instance_count = read_u32_le(body, 0, OP)?;
+        let first_instance = read_u32_le(body, 4, OP)?;
+        let draw_count_u32 = read_u32_le(body, 8, OP)?;
+        let max = MAX_MULTI_DRAW_COUNT as usize;
+        let count = usize::try_from(draw_count_u32)
+            .map_err(|_| FrameBodyError::CountTooLarge { op: OP, count: usize::MAX, max })?;
+        if count > max {
+            return Err(FrameBodyError::CountTooLarge { op: OP, count, max });
+        }
+        let entries_bytes = count
+            .checked_mul(MultiDrawItem::SIZE)
+            .ok_or(FrameBodyError::CountTooLarge { op: OP, count, max })?;
+        let expected = Self::HEADER_SIZE
+            .checked_add(entries_bytes)
+            .ok_or(FrameBodyError::CountTooLarge { op: OP, count, max })?;
+        if body.len() != expected {
+            return Err(FrameBodyError::WrongLength { op: OP, expected, got: body.len() });
+        }
+        let mut draws = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = Self::HEADER_SIZE + i * MultiDrawItem::SIZE;
+            draws.push(MultiDrawItem {
+                first_vertex: read_u32_le(body, off, OP)?,
+                vertex_count: read_u32_le(body, off + 4, OP)?,
+            });
+        }
+        Ok(Self { instance_count, first_instance, draws })
+    }
+}
+
+/// One sub-draw entry in [`DrawMultiIndexedCmd`] (mirrors `VkMultiDrawIndexedInfoEXT`, 12 bytes LE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiDrawIndexedItem {
+    /// First index within the bound index buffer.
+    pub first_index: u32,
+    /// Number of indices to draw.
+    pub index_count: u32,
+    /// Signed offset added to each index before vertex fetch.
+    pub vertex_offset: i32,
+}
+
+impl MultiDrawIndexedItem {
+    /// Serialised entry size in bytes.
+    pub const SIZE: usize = 12;
+}
+
+/// Body of [`FrameOp::DrawMultiIndexed`] — mirrors `vkCmdDrawMultiIndexedEXT`.
+/// Wire layout: `{ instance_count u32, first_instance u32, draw_count u32 }` (12B)
+/// followed by `draw_count * { first_index u32, index_count u32, vertex_offset i32 }` (12B each).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawMultiIndexedCmd {
+    /// Number of instances to render per draw item.
+    pub instance_count: u32,
+    /// First instance ID passed to vertex shaders.
+    pub first_instance: u32,
+    /// Sequence of indexed sub-draws.
+    pub draws: Vec<MultiDrawIndexedItem>,
+}
+
+impl DrawMultiIndexedCmd {
+    /// Fixed header size in bytes before the variable item array.
+    pub const HEADER_SIZE: usize = 12;
+
+    fn write_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.instance_count.to_le_bytes());
+        out.extend_from_slice(&self.first_instance.to_le_bytes());
+        out.extend_from_slice(&(self.draws.len() as u32).to_le_bytes());
+        for d in &self.draws {
+            out.extend_from_slice(&d.first_index.to_le_bytes());
+            out.extend_from_slice(&d.index_count.to_le_bytes());
+            out.extend_from_slice(&d.vertex_offset.to_le_bytes());
+        }
+    }
+
+    /// Encode into a freshly allocated wire byte vector.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(Self::HEADER_SIZE + self.draws.len() * MultiDrawIndexedItem::SIZE);
+        self.write_into(&mut out);
+        out
+    }
+
+    /// Decode from wire bytes with strict length and bounded `draw_count` checks.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "DrawMultiIndexed";
+        if body.len() < Self::HEADER_SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP,
+                expected: Self::HEADER_SIZE,
+                got: body.len(),
+            });
+        }
+        let instance_count = read_u32_le(body, 0, OP)?;
+        let first_instance = read_u32_le(body, 4, OP)?;
+        let draw_count_u32 = read_u32_le(body, 8, OP)?;
+        let max = MAX_MULTI_DRAW_COUNT as usize;
+        let count = usize::try_from(draw_count_u32)
+            .map_err(|_| FrameBodyError::CountTooLarge { op: OP, count: usize::MAX, max })?;
+        if count > max {
+            return Err(FrameBodyError::CountTooLarge { op: OP, count, max });
+        }
+        let entries_bytes = count
+            .checked_mul(MultiDrawIndexedItem::SIZE)
+            .ok_or(FrameBodyError::CountTooLarge { op: OP, count, max })?;
+        let expected = Self::HEADER_SIZE
+            .checked_add(entries_bytes)
+            .ok_or(FrameBodyError::CountTooLarge { op: OP, count, max })?;
+        if body.len() != expected {
+            return Err(FrameBodyError::WrongLength { op: OP, expected, got: body.len() });
+        }
+        let mut draws = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = Self::HEADER_SIZE + i * MultiDrawIndexedItem::SIZE;
+            draws.push(MultiDrawIndexedItem {
+                first_index:   read_u32_le(body, off, OP)?,
+                index_count:   read_u32_le(body, off + 4, OP)?,
+                vertex_offset: read_i32_le(body, off + 8, OP)?,
+            });
+        }
+        Ok(Self { instance_count, first_instance, draws })
     }
 }
 
@@ -4045,5 +4262,57 @@ mod tests {
                 got: 12,
             }),
         ));
+
+        let dm = DrawMultiCmd {
+            instance_count: 3,
+            first_instance: 2,
+            draws: vec![
+                MultiDrawItem { first_vertex: 0, vertex_count: 6 },
+                MultiDrawItem { first_vertex: 6, vertex_count: 12 },
+            ],
+        };
+        assert_eq!(DrawMultiCmd::from_bytes(&dm.to_bytes()).unwrap(), dm);
+        let mut bad_dm = [0u8; 12];
+        bad_dm[8..12].copy_from_slice(&(MAX_MULTI_DRAW_COUNT + 1).to_le_bytes());
+        assert!(matches!(
+            DrawMultiCmd::from_bytes(&bad_dm),
+            Err(FrameBodyError::CountTooLarge { op: "DrawMulti", .. }),
+        ));
+        assert!(matches!(
+            DrawMultiCmd::from_bytes(&[0u8; 16]),
+            Err(FrameBodyError::WrongLength { op: "DrawMulti", expected: 12, got: 16 }),
+        ));
+
+        let dmi = DrawMultiIndexedCmd {
+            instance_count: 2,
+            first_instance: 5,
+            draws: vec![
+                MultiDrawIndexedItem { first_index: 0, index_count: 3, vertex_offset: -4 },
+                MultiDrawIndexedItem { first_index: 3, index_count: 6, vertex_offset: 12 },
+            ],
+        };
+        assert_eq!(DrawMultiIndexedCmd::from_bytes(&dmi.to_bytes()).unwrap(), dmi);
+        let mut bad_dmi = [0u8; 12];
+        bad_dmi[8..12].copy_from_slice(&(MAX_MULTI_DRAW_COUNT + 1).to_le_bytes());
+        assert!(matches!(
+            DrawMultiIndexedCmd::from_bytes(&bad_dmi),
+            Err(FrameBodyError::CountTooLarge { op: "DrawMultiIndexed", .. }),
+        ));
+        assert!(matches!(
+            DrawMultiIndexedCmd::from_bytes(&[0u8; 16]),
+            Err(FrameBodyError::WrongLength { op: "DrawMultiIndexed", expected: 12, got: 16 }),
+        ));
+
+        let mut fb = FrameBuilder::new(4096);
+        fb.push_draw_multi(&dm).unwrap();
+        fb.push_draw_multi_indexed(&dmi).unwrap();
+        let mut dec = FrameDecoder::new(fb.as_slice());
+        let (op0, b0) = dec.next().unwrap().unwrap();
+        assert_eq!(op0, FrameOp::DrawMulti);
+        assert_eq!(DrawMultiCmd::from_bytes(b0).unwrap(), dm);
+        let (op1, b1) = dec.next().unwrap().unwrap();
+        assert_eq!(op1, FrameOp::DrawMultiIndexed);
+        assert_eq!(DrawMultiIndexedCmd::from_bytes(b1).unwrap(), dmi);
+        assert!(dec.next().unwrap().is_none());
     }
 }

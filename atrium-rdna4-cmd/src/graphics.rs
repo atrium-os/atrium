@@ -1632,7 +1632,7 @@ pub struct RenderPassBuilder {
     last_instance_count: Option<u32>,
     last_first_vertex: Option<u32>,
     last_first_instance: Option<u32>,
-    last_draw_id_zeroed: bool,
+    last_draw_id: Option<u32>,
     last_stencil_enable: bool,
 }
 
@@ -1679,7 +1679,7 @@ impl RenderPassBuilder {
             last_instance_count: None,
             last_first_vertex: None,
             last_first_instance: None,
-            last_draw_id_zeroed: false,
+            last_draw_id: None,
             last_stencil_enable: false,
         }
     }
@@ -1704,7 +1704,7 @@ impl RenderPassBuilder {
         self.last_instance_count = None;
         self.last_first_vertex = None;
         self.last_first_instance = None;
-        self.last_draw_id_zeroed = false;
+        self.last_draw_id = None;
         self.last_stencil_enable = false;
     }
 
@@ -2860,7 +2860,7 @@ impl RenderPassBuilder {
         if let Some(draw_id) = self.vs_draw_index_sgpr_offset {
             let d = u32::from(draw_id);
             if start_idx <= d && d < end_idx {
-                self.last_draw_id_zeroed = false;
+                self.last_draw_id = None;
             }
         }
         Ok(self)
@@ -2898,13 +2898,25 @@ impl RenderPassBuilder {
         Ok(self)
     }
 
-    /// Emit a non-indexed draw (`NUM_INSTANCES` + `DRAW_INDEX_AUTO`).
+    /// Emit a non-indexed draw (`NUM_INSTANCES` + `DRAW_INDEX_AUTO`) with `gl_DrawID = 0`.
     pub fn draw(
         &mut self,
         vertex_count: u32,
         instance_count: u32,
         first_vertex: u32,
         first_instance: u32,
+    ) -> Result<&mut Self, &'static str> {
+        self.draw_with_id(vertex_count, instance_count, first_vertex, first_instance, 0)
+    }
+
+    /// Emit a non-indexed draw (`NUM_INSTANCES` + `DRAW_INDEX_AUTO`) with an explicit `draw_id`.
+    pub fn draw_with_id(
+        &mut self,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+        draw_id: u32,
     ) -> Result<&mut Self, &'static str> {
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw requires an active render pass and bound pipeline");
@@ -2914,15 +2926,15 @@ impl RenderPassBuilder {
                 self.vs_base_vertex_sgpr_offset.is_some() && self.last_first_vertex != Some(first_vertex);
             let need_fi = self.vs_base_vertex_sgpr_offset.is_some()
                 && self.last_first_instance != Some(first_instance);
-            let need_di = self.vs_draw_index_sgpr_offset.is_some() && !self.last_draw_id_zeroed;
+            let need_di = self.vs_draw_index_sgpr_offset.is_some() && self.last_draw_id != Some(draw_id);
             match (self.vs_base_vertex_sgpr_offset, self.vs_draw_index_sgpr_offset) {
-                (Some(base), Some(draw_id)) if draw_id == base + 2 => {
+                (Some(base), Some(draw_id_off)) if draw_id_off == base + 2 => {
                     if need_fv && need_fi && need_di {
-                        self.set_vs_user_sgprs(u32::from(base), &[first_vertex, first_instance, 0])?;
+                        self.set_vs_user_sgprs(u32::from(base), &[first_vertex, first_instance, draw_id])?;
                     } else if need_fv && need_fi {
                         self.set_vs_user_sgprs(u32::from(base), &[first_vertex, first_instance])?;
                     } else if need_fi && need_di {
-                        self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance, 0])?;
+                        self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance, draw_id])?;
                     } else {
                         if need_fv {
                             self.set_vs_user_sgprs(u32::from(base), &[first_vertex])?;
@@ -2931,11 +2943,11 @@ impl RenderPassBuilder {
                             self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance])?;
                         }
                         if need_di {
-                            self.set_vs_user_sgprs(u32::from(draw_id), &[0])?;
+                            self.set_vs_user_sgprs(u32::from(draw_id_off), &[draw_id])?;
                         }
                     }
                 }
-                (base, draw_id) => {
+                (base, draw_id_off) => {
                     if let Some(off) = base {
                         if need_fv && need_fi {
                             self.set_vs_user_sgprs(u32::from(off), &[first_vertex, first_instance])?;
@@ -2946,8 +2958,8 @@ impl RenderPassBuilder {
                         }
                     }
                     if need_di {
-                        if let Some(off) = draw_id {
-                            self.set_vs_user_sgprs(u32::from(off), &[0])?;
+                        if let Some(off) = draw_id_off {
+                            self.set_vs_user_sgprs(u32::from(off), &[draw_id])?;
                         }
                     }
                 }
@@ -2957,7 +2969,7 @@ impl RenderPassBuilder {
                 self.last_first_instance = Some(first_instance);
             }
             if self.vs_draw_index_sgpr_offset.is_some() {
-                self.last_draw_id_zeroed = true;
+                self.last_draw_id = Some(draw_id);
             }
             if self.last_instance_count != Some(instance_count) {
                 self.g.packet(op::NUM_INSTANCES, &[instance_count]);
@@ -2965,15 +2977,15 @@ impl RenderPassBuilder {
             }
         } else {
             match (self.vs_base_vertex_sgpr_offset, self.vs_draw_index_sgpr_offset) {
-                (Some(base), Some(draw_id)) if draw_id == base + 2 => {
-                    self.set_vs_user_sgprs(u32::from(base), &[first_vertex, first_instance, 0])?;
+                (Some(base), Some(draw_id_off)) if draw_id_off == base + 2 => {
+                    self.set_vs_user_sgprs(u32::from(base), &[first_vertex, first_instance, draw_id])?;
                 }
-                (base, draw_id) => {
+                (base, draw_id_off) => {
                     if let Some(off) = base {
                         self.set_vs_user_sgprs(u32::from(off), &[first_vertex, first_instance])?;
                     }
-                    if let Some(off) = draw_id {
-                        self.set_vs_user_sgprs(u32::from(off), &[0])?;
+                    if let Some(off) = draw_id_off {
+                        self.set_vs_user_sgprs(u32::from(off), &[draw_id])?;
                     }
                 }
             }
@@ -2984,7 +2996,7 @@ impl RenderPassBuilder {
         Ok(self)
     }
 
-    /// Emit an indexed draw (`VGT_INDEX_TYPE` + `IT_NUM_INSTANCES` + `IT_DRAW_INDEX_2`).
+    /// Emit an indexed draw (`VGT_INDEX_TYPE` + `IT_NUM_INSTANCES` + `IT_DRAW_INDEX_2`) with `gl_DrawID = 0`.
     pub fn draw_indexed(
         &mut self,
         index_va: u64,
@@ -2993,6 +3005,29 @@ impl RenderPassBuilder {
         max_index_count: u32,
         instance_count: u32,
         first_instance: u32,
+    ) -> Result<&mut Self, &'static str> {
+        self.draw_indexed_with_id(
+            index_va,
+            index_type,
+            index_count,
+            max_index_count,
+            instance_count,
+            first_instance,
+            0,
+        )
+    }
+
+    /// Emit an indexed draw (`VGT_INDEX_TYPE` + `IT_NUM_INSTANCES` + `IT_DRAW_INDEX_2`) with an explicit `draw_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_indexed_with_id(
+        &mut self,
+        index_va: u64,
+        index_type: IndexType,
+        index_count: u32,
+        max_index_count: u32,
+        instance_count: u32,
+        first_instance: u32,
+        draw_id: u32,
     ) -> Result<&mut Self, &'static str> {
         if !self.in_render_pass || !self.has_pipeline {
             return Err("draw_indexed requires an active render pass and bound pipeline");
@@ -3008,26 +3043,26 @@ impl RenderPassBuilder {
         if self.draw_state_dedup {
             let need_fi = self.vs_base_vertex_sgpr_offset.is_some()
                 && self.last_first_instance != Some(first_instance);
-            let need_di = self.vs_draw_index_sgpr_offset.is_some() && !self.last_draw_id_zeroed;
+            let need_di = self.vs_draw_index_sgpr_offset.is_some() && self.last_draw_id != Some(draw_id);
             match (self.vs_base_vertex_sgpr_offset, self.vs_draw_index_sgpr_offset) {
-                (Some(base), Some(draw_id)) if draw_id == base + 2 => {
+                (Some(base), Some(draw_id_off)) if draw_id_off == base + 2 => {
                     if need_fi && need_di {
-                        self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance, 0])?;
+                        self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance, draw_id])?;
                     } else if need_fi {
                         self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance])?;
                     } else if need_di {
-                        self.set_vs_user_sgprs(u32::from(draw_id), &[0])?;
+                        self.set_vs_user_sgprs(u32::from(draw_id_off), &[draw_id])?;
                     }
                 }
-                (base, draw_id) => {
+                (base, draw_id_off) => {
                     if need_fi {
                         if let Some(off) = base {
                             self.set_vs_user_sgprs(u32::from(off) + 1, &[first_instance])?;
                         }
                     }
                     if need_di {
-                        if let Some(off) = draw_id {
-                            self.set_vs_user_sgprs(u32::from(off), &[0])?;
+                        if let Some(off) = draw_id_off {
+                            self.set_vs_user_sgprs(u32::from(off), &[draw_id])?;
                         }
                     }
                 }
@@ -3036,7 +3071,7 @@ impl RenderPassBuilder {
                 self.last_first_instance = Some(first_instance);
             }
             if self.vs_draw_index_sgpr_offset.is_some() {
-                self.last_draw_id_zeroed = true;
+                self.last_draw_id = Some(draw_id);
             }
             if self.last_index_type != Some(index_type) {
                 self.g.packet(
@@ -3051,17 +3086,17 @@ impl RenderPassBuilder {
             }
         } else {
             match (self.vs_base_vertex_sgpr_offset, self.vs_draw_index_sgpr_offset) {
-                (Some(base), Some(draw_id)) if draw_id == base + 2 => {
+                (Some(base), Some(draw_id_off)) if draw_id_off == base + 2 => {
                     // For indexed draws without explicit vertexOffset, caller sets vertexOffset via user SGPRs
-                    // or updates first_instance and gl_DrawID = 0 cleanly.
-                    self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance, 0])?;
+                    // or updates first_instance and gl_DrawID cleanly.
+                    self.set_vs_user_sgprs(u32::from(base) + 1, &[first_instance, draw_id])?;
                 }
-                (base, draw_id) => {
+                (base, draw_id_off) => {
                     if let Some(off) = base {
                         self.set_vs_user_sgprs(u32::from(off) + 1, &[first_instance])?;
                     }
-                    if let Some(off) = draw_id {
-                        self.set_vs_user_sgprs(u32::from(off), &[0])?;
+                    if let Some(off) = draw_id_off {
+                        self.set_vs_user_sgprs(u32::from(off), &[draw_id])?;
                     }
                 }
             }
@@ -6913,5 +6948,52 @@ mod tests {
             sample_count: 1,
         });
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn draw_with_id_updates_and_deduplicates_draw_index_sgpr() {
+        let mut pipe = base_pipeline();
+        pipe.vs_base_vertex_sgpr_offset = Some(4);
+        pipe.vs_draw_index_sgpr_offset = Some(6);
+        let draw_id_sh_off = (SPI_SHADER_USER_DATA_GS_0 + 6 * 4 - SH_BASE) / 4;
+
+        for dedup in [false, true] {
+            let mut rp = RenderPassBuilder::new();
+            rp.set_draw_state_dedup(dedup)
+                .begin_render_pass(&base_render_pass(64, 64))
+                .unwrap()
+                .set_pipeline(&pipe)
+                .unwrap()
+                .draw_with_id(3, 1, 0, 0, 0)
+                .unwrap()
+                .draw_with_id(3, 1, 0, 0, 1)
+                .unwrap()
+                .draw_with_id(3, 1, 0, 0, 1)
+                .unwrap()
+                .draw_indexed_with_id(0x4000_0000, IndexType::U32, 3, 3, 1, 0, 2)
+                .unwrap()
+                .draw_indexed_with_id(0x4000_0000, IndexType::U32, 3, 3, 1, 0, 2)
+                .unwrap()
+                .end_render_pass()
+                .unwrap();
+
+            let dw = rp.into_dwords().unwrap();
+            let pkts = packets(&dw);
+            let mut written_draw_ids = Vec::new();
+            for (pkt_op, payload) in pkts {
+                if pkt_op == op::SET_SH_REG && payload.len() >= 2 {
+                    let reg = payload[0];
+                    let end = reg + (payload.len() as u32 - 1);
+                    if reg <= draw_id_sh_off && draw_id_sh_off < end {
+                        written_draw_ids.push(payload[(draw_id_sh_off - reg + 1) as usize]);
+                    }
+                }
+            }
+            if dedup {
+                assert_eq!(written_draw_ids, vec![0, 1, 2]);
+            } else {
+                assert_eq!(written_draw_ids, vec![0, 1, 1, 2, 2]);
+            }
+        }
     }
 }

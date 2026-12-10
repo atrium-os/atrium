@@ -427,6 +427,7 @@ impl InterfaceContext {
         // but only the structures below are populated when
         // the matching variable + type info is available.
         let mut decorations: HashMap<Word, VarDecorations> = HashMap::new();
+        let mut block_structs: std::collections::HashSet<Word> = std::collections::HashSet::new();
         for inst in &module.annotations {
             if inst.class.opcode != SpvOp::Decorate { continue; }
             let target = read_id_ref(&inst.operands, 0)?;
@@ -434,6 +435,9 @@ impl InterfaceContext {
                 Some(Operand::Decoration(d)) => *d,
                 _ => continue,
             };
+            if kind == Decoration::Block {
+                block_structs.insert(target);
+            }
             let d = decorations.entry(target).or_default();
             match kind {
                 Decoration::DescriptorSet => {
@@ -612,11 +616,20 @@ impl InterfaceContext {
         // discovery (descriptor-set flattening, struct
         // member walking) lands when the first shader
         // needing it shows up.
-        let vars_snapshot: Vec<(Word, SpvStorageClass, Word)> = ctx
+        let mut vars_snapshot: Vec<(Word, SpvStorageClass, Word)> = ctx
             .variables
             .iter()
             .map(|(vid, (sc, pt))| (*vid, *sc, *pt))
             .collect();
+        // Process Block-decorated Workgroup variables (aliased at offset 0) before
+        // non-Block Workgroup variables so disjoint vars never overlap the alias region,
+        // and sort by SPIR-V id for deterministic layout across HashMap seeds.
+        vars_snapshot.sort_by_key(|(vid, sc, pt)| {
+            (
+                u8::from(*sc == SpvStorageClass::Workgroup && !block_structs.contains(pt)),
+                *vid,
+            )
+        });
         for (var_id, storage, pointee_id) in &vars_snapshot {
             let deco = decorations.get(var_id);
             let pointee_ty = types.get(*pointee_id).ok().cloned();
@@ -748,27 +761,35 @@ impl InterfaceContext {
                     }
                 }
                 SpvStorageClass::Workgroup => {
-                    // Each Workgroup variable consumes its
-                    // type's byte size in a per-workgroup
-                    // scratch buffer.  `aggregate_type_size_checked`
-                    // handles scalars, vectors, arrays,
-                    // matrices and structs.  Offsets are
-                    // assigned in declaration order, each var
-                    // aligned to min(size,16).max(4).next_power_of_two().
-                    let size = aggregate_type_size_checked(module, types, constants, *pointee_id)?;
-                    let align = size.min(16).max(4).next_power_of_two();
-                    let aligned = ctx
-                        .workgroup_size
-                        .checked_next_multiple_of(align)
-                        .ok_or_else(|| FrontendError::Unsupported(
-                            "workgroup storage offset overflow".into(),
-                        ))?;
-                    ctx.workgroup_var_offset.insert(*var_id, aligned);
-                    ctx.workgroup_size = aligned
-                        .checked_add(size)
-                        .ok_or_else(|| FrontendError::Unsupported(
-                            "workgroup storage size overflow".into(),
-                        ))?;
+                    // Explicit-layout `Block`-decorated Workgroup structs
+                    // (`VK_KHR_workgroup_memory_explicit_layout`) share the
+                    // single workgroup address space at offset 0. Otherwise,
+                    // allocate disjoint natural-aligned offsets sequentially.
+                    let size = aggregate_type_size_checked(
+                        module,
+                        types,
+                        constants,
+                        &ctx.struct_layouts,
+                        *pointee_id,
+                    )?;
+                    if block_structs.contains(pointee_id) {
+                        ctx.workgroup_var_offset.insert(*var_id, 0);
+                        ctx.workgroup_size = ctx.workgroup_size.max(size);
+                    } else {
+                        let align = size.min(16).max(4).next_power_of_two();
+                        let aligned = ctx
+                            .workgroup_size
+                            .checked_next_multiple_of(align)
+                            .ok_or_else(|| FrontendError::Unsupported(
+                                "workgroup storage offset overflow".into(),
+                            ))?;
+                        ctx.workgroup_var_offset.insert(*var_id, aligned);
+                        ctx.workgroup_size = aligned
+                            .checked_add(size)
+                            .ok_or_else(|| FrontendError::Unsupported(
+                                "workgroup storage size overflow".into(),
+                            ))?;
+                    }
                 }
                 SpvStorageClass::Output => {
                     if let Some(d) = deco {
@@ -983,16 +1004,26 @@ pub(crate) fn aggregate_type_size_checked(
     module: &Module,
     types: &TypeContext,
     constants: Option<&crate::constants::ConstantContext>,
+    struct_layouts: &HashMap<Word, Vec<StructMember>>,
     type_id: Word,
 ) -> Result<u32, FrontendError> {
     let mut visiting = Vec::new();
-    aggregate_type_size_inner(module, types, constants, type_id, &mut visiting, 0)
+    aggregate_type_size_inner(
+        module,
+        types,
+        constants,
+        struct_layouts,
+        type_id,
+        &mut visiting,
+        0,
+    )
 }
 
 fn aggregate_type_size_inner(
     module: &Module,
     types: &TypeContext,
     constants: Option<&crate::constants::ConstantContext>,
+    struct_layouts: &HashMap<Word, Vec<StructMember>>,
     type_id: Word,
     visiting: &mut Vec<Word>,
     depth: u32,
@@ -1035,6 +1066,7 @@ fn aggregate_type_size_inner(
                     module,
                     types,
                     constants,
+                    struct_layouts,
                     elem,
                     visiting,
                     depth + 1,
@@ -1058,6 +1090,7 @@ fn aggregate_type_size_inner(
                     module,
                     types,
                     constants,
+                    struct_layouts,
                     col,
                     visiting,
                     depth + 1,
@@ -1067,6 +1100,39 @@ fn aggregate_type_size_inner(
                 })
             }
             SpvOp::TypeStruct => {
+                if let Some(members) = struct_layouts.get(&type_id) {
+                    let mut total = 0u32;
+                    for m in members {
+                        let msz = if let (Some(stride), Some((cols, rows, _))) = (
+                            m.matrix_stride,
+                            types.types.get(&m.type_id).and_then(|t| t.matrix_shape()),
+                        ) {
+                            let major = if m.row_major { u32::from(rows) } else { u32::from(cols) };
+                            stride.checked_mul(major).ok_or_else(|| {
+                                FrontendError::Unsupported(
+                                    "aggregate struct matrix size overflow".into(),
+                                )
+                            })?
+                        } else {
+                            aggregate_type_size_inner(
+                                module,
+                                types,
+                                constants,
+                                struct_layouts,
+                                m.type_id,
+                                visiting,
+                                depth + 1,
+                            )?
+                        };
+                        let end = m.byte_offset.checked_add(msz).ok_or_else(|| {
+                            FrontendError::Unsupported(
+                                "aggregate struct member offset overflow".into(),
+                            )
+                        })?;
+                        total = total.max(end);
+                    }
+                    return Ok(total);
+                }
                 let mut total = 0u32;
                 for op in &raw.operands {
                     if let Operand::IdRef(member_ty) = op {
@@ -1074,6 +1140,7 @@ fn aggregate_type_size_inner(
                             module,
                             types,
                             constants,
+                            struct_layouts,
                             *member_ty,
                             visiting,
                             depth + 1,
@@ -1105,7 +1172,8 @@ pub(crate) fn aggregate_type_size(
     types: &TypeContext,
     type_id: Word,
 ) -> u32 {
-    aggregate_type_size_checked(module, types, None, type_id).unwrap_or(0)
+    let empty = HashMap::new();
+    aggregate_type_size_checked(module, types, None, &empty, type_id).unwrap_or(0)
 }
 
 /// Canonical byte offsets of the stage built-ins inside an output
@@ -1315,5 +1383,76 @@ mod tests {
         overrides.insert(0u32, 64u32);
         let m = crate::translate_with_spec_overrides(&spv, &overrides).unwrap();
         assert_eq!(m.functions[0].local_size, Some((64, 1, 1)));
+    }
+
+    #[test]
+    fn explicit_workgroup_block_vars_alias_at_zero_with_explicit_offsets() {
+        let mut b = Builder::new();
+        b.capability(Capability::Shader);
+        b.capability(Capability::Int8);
+        b.capability(Capability::WorkgroupMemoryExplicitLayoutKHR);
+        b.capability(Capability::WorkgroupMemoryExplicitLayout8BitAccessKHR);
+        b.memory_model(
+            rspirv::spirv::AddressingModel::Logical,
+            rspirv::spirv::MemoryModel::GLSL450,
+        );
+        let void_ty = b.type_void();
+        let u8_ty = b.type_int(8, 0);
+        let u32_ty = b.type_int(32, 0);
+        let f32_ty = b.type_float(32, None);
+        let vec3_ty = b.type_vector(f32_ty, 3);
+        let mat2x3_ty = b.type_matrix(vec3_ty, 2);
+
+        let st_a = b.type_struct([u8_ty, vec3_ty, f32_ty]);
+        b.decorate(st_a, Decoration::Block, []);
+        b.member_decorate(st_a, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        b.member_decorate(st_a, 1, Decoration::Offset, [Operand::LiteralBit32(4)]);
+        b.member_decorate(st_a, 2, Decoration::Offset, [Operand::LiteralBit32(20)]);
+
+        let st_b = b.type_struct([u32_ty, mat2x3_ty]);
+        b.decorate(st_b, Decoration::Block, []);
+        b.member_decorate(st_b, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        b.member_decorate(st_b, 1, Decoration::Offset, [Operand::LiteralBit32(16)]);
+        b.member_decorate(st_b, 1, Decoration::ColMajor, []);
+        b.member_decorate(st_b, 1, Decoration::MatrixStride, [Operand::LiteralBit32(16)]);
+
+        let p_a = b.type_pointer(None, rspirv::spirv::StorageClass::Workgroup, st_a);
+        let p_b = b.type_pointer(None, rspirv::spirv::StorageClass::Workgroup, st_b);
+        let va = b.variable(p_a, None, rspirv::spirv::StorageClass::Workgroup, None);
+        let vb = b.variable(p_b, None, rspirv::spirv::StorageClass::Workgroup, None);
+
+        let p_plain = b.type_pointer(None, rspirv::spirv::StorageClass::Workgroup, u32_ty);
+        let vplain = b.variable(p_plain, None, rspirv::spirv::StorageClass::Workgroup, None);
+
+        let zero_i = b.constant_bit32(u32_ty, 0);
+        let two_i = b.constant_bit32(u32_ty, 2);
+        let p_f32_wg = b.type_pointer(None, rspirv::spirv::StorageClass::Workgroup, f32_ty);
+        let p_u32_wg = b.type_pointer(None, rspirv::spirv::StorageClass::Workgroup, u32_ty);
+
+        let fn_ty = b.type_function(void_ty, vec![]);
+        let f = b
+            .begin_function(void_ty, None, rspirv::spirv::FunctionControl::NONE, fn_ty)
+            .unwrap();
+        let _ = b.begin_block(None).unwrap();
+        let ptr_a = b.access_chain(p_f32_wg, None, va, [two_i]).unwrap();
+        let val_a = b.load(f32_ty, None, ptr_a, None, []).unwrap();
+        let ptr_b = b.access_chain(p_u32_wg, None, vb, [zero_i]).unwrap();
+        let val_b = b.load(u32_ty, None, ptr_b, None, []).unwrap();
+        b.store(vplain, val_b, None, []).unwrap();
+        let _ = val_a;
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(ExecutionModel::GLCompute, f, "main", &[va, vb, vplain]);
+        b.execution_mode(f, ExecutionMode::LocalSize, [1, 1, 1]);
+
+        let spv: Vec<u8> = b.module().assemble().into_iter().flat_map(u32::to_le_bytes).collect();
+        let m = crate::translate(&spv).unwrap();
+        let func = &m.functions[0];
+        // Both Block structs alias at offset 0 (max(24, 16 + 2*16) = 48 bytes),
+        // while the plain non-Block variable is placed after them at byte offset 48.
+        let mut offs: Vec<u32> = func.workgroup_var_offset.values().copied().collect();
+        offs.sort_unstable();
+        assert_eq!(offs, vec![0, 0, 48]);
+        assert_eq!(func.workgroup_size, 52);
     }
 }

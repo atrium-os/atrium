@@ -797,6 +797,16 @@ pub struct Tier2PipelineStateBlob {
     /// blobs encoded before this field existed.
     #[serde(default)]
     pub blend_constants: [f32; 4],
+    /// `(binding, divisor)` pairs from `VkPipelineVertexInputDivisorStateCreateInfo`.
+    /// Omitted bindings default to divisor `1`.
+    #[serde(default)]
+    pub binding_divisors: Vec<(u32, u32)>,
+    /// True when dynamic rendering `VkPipelineRenderingCreateInfo::depthAttachmentFormat == VK_FORMAT_UNDEFINED`.
+    #[serde(default)]
+    pub depth_attachment_unused: bool,
+    /// True when dynamic rendering `VkPipelineRenderingCreateInfo::stencilAttachmentFormat == VK_FORMAT_UNDEFINED`.
+    #[serde(default)]
+    pub stencil_attachment_unused: bool,
 }
 
 fn default_sample_count() -> u32 { 1 }
@@ -1094,5 +1104,25 @@ mod tests {
         let bytes = postcard::to_allocvec(&blob).unwrap();
         let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(back.blend_constants, [0.25, 0.5, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn tier2_wave39_fields_roundtrip_and_default() {
+        let def = Tier2PipelineStateBlob::default();
+        assert!(def.binding_divisors.is_empty());
+        assert!(!def.depth_attachment_unused);
+        assert!(!def.stencil_attachment_unused);
+
+        let blob = Tier2PipelineStateBlob {
+            binding_divisors: vec![(0, 0), (2, 3)],
+            depth_attachment_unused: true,
+            stencil_attachment_unused: true,
+            ..Default::default()
+        };
+        let bytes = postcard::to_allocvec(&blob).unwrap();
+        let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back.binding_divisors, vec![(0, 0), (2, 3)]);
+        assert!(back.depth_attachment_unused);
+        assert!(back.stencil_attachment_unused);
     }
 }

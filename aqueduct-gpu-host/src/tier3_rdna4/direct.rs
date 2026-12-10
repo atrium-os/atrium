@@ -1147,7 +1147,8 @@ mod hw {
         vk_format_to_image_kind, vs_push_sgpr_offset, wave28_large_slab_opt_enabled,
         wave29_opt_enabled, wave30_mdi_opt_enabled,
         AccelDescSource, BlasLookupInfo, BoundDescriptors, BufferSlabTier, DirectImageKind,
-        DynamicGraphicsOverrides, ImageDescSource, ImageLayoutInfo, PreparedRtPipeline,
+        mask_unused_depth_stencil, DynamicGraphicsOverrides, ImageDescSource, ImageLayoutInfo,
+        PreparedRtPipeline,
         SlabFreeList, LARGE_STAGING_SLAB_BYTES, LARGE_VRAM_SLAB_BYTES, MAX_IMAGE_BYTES,
         MAX_RT_VARIANTS, RT_HANDLE_SIZE, STAGING_SLAB_BYTES, VRAM_SLAB_BYTES,
     };
@@ -1169,7 +1170,8 @@ mod hw {
             ClearDepthStencilImageCmd, CopyAccelerationStructureCmd,
             CopyAccelerationStructureToMemoryCmd, CopyBufferCmd, CopyImageCmd,
             CopyQueryPoolResultsCmd, DispatchBaseCmd, DispatchCmd, DrawCmd, DrawIndexedCmd,
-            DrawIndexedIndirectCmd, DrawIndexedIndirectCountCmd, DrawIndirectCountCmd, EndQueryCmd,
+            DrawIndexedIndirectCmd, DrawIndexedIndirectCountCmd, DrawIndirectCountCmd,
+            DrawMultiCmd, DrawMultiIndexedCmd, EndQueryCmd,
             FrameDecoder, ResetEventCmd, ResetQueryPoolCmd, ResolveImageCmd, SetBlendConstantsCmd,
             SetEventCmd, SetViewIndexCmd, SetViewportCmd, TraceRaysCmd, TraceRaysIndirect2Cmd,
             TraceRaysIndirectCmd, UpdateBufferCmd,
@@ -1670,11 +1672,13 @@ mod hw {
         fs_spirv: Vec<u8>,
         fs_func: Option<atrium_gir::Function>,
         fs_f32_output_mask: u8,
-        fs_variants: HashMap<(u8, bool, bool), CompiledFsVariant>,
+        fs_variants: HashMap<(u8, bool, bool, [u8; 4]), CompiledFsVariant>,
         base_state: GraphicsPipelineState,
         static_depth_bias: Option<DepthBiasState>,
         legacy_mode: Option<GraphicsVertexMode>,
         vertex_attrs: Vec<vertex_fetch::VertexAttribute>,
+        depth_attachment_unused: bool,
+        stencil_attachment_unused: bool,
     }
 
     struct DirectAs {
@@ -5527,19 +5531,10 @@ mod hw {
                 } else {
                     rp.sample_count
                 };
-                let mut color_atts = Vec::with_capacity(rp.color_ids.len());
-                for &cid_opt in &rp.color_ids {
-                    let Some(cid) = cid_opt else {
-                        color_atts.push(ColorAttachment {
-                            va: 0,
-                            width: rp.width,
-                            height: rp.height,
-                            pitch_bytes: 0,
-                            format: ColorFormat::Unused,
-                            sample_count: pass_samples,
-                            tiled_64kb: false,
-                            dcc: false,
-                        });
+                let (_, active_slots) = super::compute_mrt_remap(&rp.color_ids);
+                let mut color_atts = Vec::with_capacity(active_slots.len());
+                for orig in active_slots {
+                    let Some(cid) = rp.color_ids[orig] else {
                         continue;
                     };
                     let t = st
@@ -6105,7 +6100,7 @@ mod hw {
                     }
                 }
             }
-            let (vs_abi, ps_abi, vs_scratch_dwords, fs_f32_output_mask, mut gfx_state, static_depth_bias, vertex_attrs) = {
+            let (vs_abi, ps_abi, vs_scratch_dwords, fs_f32_output_mask, mut gfx_state, static_depth_bias, vertex_attrs, depth_unused, stencil_unused) = {
                 let p = st
                     .graphics_pipelines
                     .get(&gid)
@@ -6118,20 +6113,30 @@ mod hw {
                     p.base_state.clone(),
                     p.static_depth_bias,
                     p.vertex_attrs.clone(),
+                    p.depth_attachment_unused,
+                    p.stencil_attachment_unused,
                 )
             };
+            let (mrt_remap, active_slots) = super::compute_mrt_remap(&rp.color_ids);
             let mut fp16_mask = 0u8;
-            for (i, &cid_opt) in rp.color_ids.iter().enumerate().take(4) {
-                if let Some(cid) = cid_opt {
+            for (phys, &orig) in active_slots.iter().enumerate() {
+                if let Some(cid) = rp.color_ids[orig] {
                     if let Some(t) = st.targets.get(&cid) {
                         if let DirectImageKind::Color { cb_format, .. } = t.kind {
-                            let bit = 1u8 << (i as u8);
-                            if cb_format.prefers_fp16_export() && (fs_f32_output_mask & bit) != 0 {
-                                fp16_mask |= bit;
+                            if cb_format.prefers_fp16_export()
+                                && (fs_f32_output_mask & (1u8 << (orig as u8))) != 0
+                            {
+                                fp16_mask |= 1u8 << (phys as u8);
                             }
                         }
                     }
                 }
+            }
+            if mrt_remap != [0, 1, 2, 3] {
+                gfx_state.blend_attachments = super::compact_blend_attachments(
+                    &gfx_state.blend_attachments,
+                    &active_slots,
+                );
             }
             let want_ps_wave64 = ps_wave64_enabled();
             let want_ps_fma_mix = ps_fma_mix_enabled() && fp16_mask != 0;
@@ -6141,7 +6146,7 @@ mod hw {
                     .get(&gid)
                     .ok_or("bound graphics pipeline disappeared")?;
                 p.fs_variants
-                    .get(&(fp16_mask, want_ps_wave64, want_ps_fma_mix))
+                    .get(&(fp16_mask, want_ps_wave64, want_ps_fma_mix, mrt_remap))
                     .map(|v| (v.ps_va, v.ps_vgprs, v.ps_lds_bytes, v.ps_scratch, v.ps_scratch_dwords, v.ps_wave64_safe))
             };
             let (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch, ps_scratch_dwords, ps_wave64_safe) = match cached_variant {
@@ -6157,7 +6162,7 @@ mod hw {
                     let want_w31_spill = rt_wave31_bvh_spill_enabled();
                     let want_inline_push = inline_push_enabled();
                     let fs_key = isa_cache::compute_cache_key(
-                        b"graphics-fs-v11",
+                        b"graphics-fs-v12",
                         &[
                             &fs_spirv,
                             &[
@@ -6167,6 +6172,7 @@ mod hw {
                                 u8::from(want_w31_spill),
                                 u8::from(want_inline_push),
                             ],
+                            &mrt_remap,
                         ],
                     );
                     let fs_bin = if let Some(hit) = isa_cache::lookup(&fs_key) {
@@ -6183,6 +6189,7 @@ mod hw {
                                 ps_fma_mix: want_ps_fma_mix,
                                 rt_wave31_bvh_spill: want_w31_spill,
                                 inline_push_constants: want_inline_push,
+                                mrt_remap,
                                 ..CompilerOptions::default()
                             },
                             fp16_mask,
@@ -6204,7 +6211,7 @@ mod hw {
                     let ps_wave64_safe = fs_bin.wave64_safe;
                     if let Some(p) = st.graphics_pipelines.get_mut(&gid) {
                         p.fs_variants.insert(
-                            (fp16_mask, want_ps_wave64, want_ps_fma_mix),
+                            (fp16_mask, want_ps_wave64, want_ps_fma_mix, mrt_remap),
                             CompiledFsVariant {
                                 _code_bo: fs_bo,
                                 ps_va,
@@ -6385,6 +6392,7 @@ mod hw {
             )?;
 
             rp.dyn_state.apply_to(&mut gfx_state, static_depth_bias);
+            mask_unused_depth_stencil(&mut gfx_state, depth_unused, stencil_unused);
             gfx_state.primitive_restart_index = match bound_ib_type {
                 Some(IndexType::U16) => 0xffff,
                 _ => 0xffff_ffff,
@@ -7682,6 +7690,125 @@ mod hw {
                                 cmd.stride,
                             )
                             .map_err(|e| format!("rp.draw_indexed_indirect_count failed: {e}"))?;
+                    }
+                    FrameOp::DrawMulti => {
+                        let cmd = DrawMultiCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("DrawMulti outside active render pass")?;
+                        if cmd.draws.is_empty() || cmd.instance_count == 0 {
+                            continue;
+                        }
+                        st.mark_gpu_shader_ran();
+                        for (draw_idx, item) in cmd.draws.iter().enumerate() {
+                            if item.vertex_count == 0 {
+                                continue;
+                            }
+                            Self::prepare_draw_pipeline(
+                                st,
+                                rp,
+                                bound_graphics,
+                                &bound_desc,
+                                &push_data,
+                                push_high_water,
+                                &mut push_dirty,
+                                &mut last_push_va,
+                                &mut push_slot,
+                                &mut push_cursor,
+                                &mut desc_slot,
+                                &mut desc_slab_cursor,
+                                &mut vb_table_slot,
+                                &bound_vbs,
+                                bound_ib.map(|(_, _, t)| t),
+                                item.first_vertex,
+                                cmd.first_instance,
+                                Some((item.vertex_count, cmd.instance_count, false, 0)),
+                                &mut comp_blob,
+                                &mut comp_has_work,
+                                &mut comp_flushed,
+                                &mut comp_wrote_image,
+                                &mut pending_compute_queries,
+                            )?;
+                            let builder = rp.rp_builder.as_mut().expect("rp_builder active");
+                            builder
+                                .draw_with_id(
+                                    item.vertex_count,
+                                    cmd.instance_count,
+                                    item.first_vertex,
+                                    cmd.first_instance,
+                                    draw_idx as u32,
+                                )
+                                .map_err(|e| format!("rp.draw_with_id failed: {e}"))?;
+                        }
+                    }
+                    FrameOp::DrawMultiIndexed => {
+                        let cmd = DrawMultiIndexedCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let rp = active_rp
+                            .as_mut()
+                            .ok_or("DrawMultiIndexed outside active render pass")?;
+                        if cmd.draws.is_empty() || cmd.instance_count == 0 {
+                            continue;
+                        }
+                        let (ib_va, ib_rem, index_type) =
+                            bound_ib.ok_or("DrawMultiIndexed without BindIndexBuf")?;
+                        let elem_bytes = match index_type {
+                            IndexType::U16 => 2u64,
+                            IndexType::U32 => 4u64,
+                        };
+                        st.mark_gpu_shader_ran();
+                        for (draw_idx, item) in cmd.draws.iter().enumerate() {
+                            if item.index_count == 0 {
+                                continue;
+                            }
+                            let start_off = u64::from(item.first_index) * elem_bytes;
+                            let need_end = start_off
+                                .checked_add(u64::from(item.index_count) * elem_bytes)
+                                .ok_or("DrawMultiIndexed index range overflow")?;
+                            if need_end > ib_rem {
+                                return Err("DrawMultiIndexed range exceeds bound index buffer".into());
+                            }
+                            let max_idx_cnt = ((ib_rem - start_off) / elem_bytes) as u32;
+                            let slice_va = ib_va
+                                .checked_add(start_off)
+                                .ok_or("DrawMultiIndexed index VA overflow")?;
+                            Self::prepare_draw_pipeline(
+                                st,
+                                rp,
+                                bound_graphics,
+                                &bound_desc,
+                                &push_data,
+                                push_high_water,
+                                &mut push_dirty,
+                                &mut last_push_va,
+                                &mut push_slot,
+                                &mut push_cursor,
+                                &mut desc_slot,
+                                &mut desc_slab_cursor,
+                                &mut vb_table_slot,
+                                &bound_vbs,
+                                Some(index_type),
+                                item.vertex_offset as u32,
+                                cmd.first_instance,
+                                Some((item.index_count, cmd.instance_count, true, item.vertex_offset)),
+                                &mut comp_blob,
+                                &mut comp_has_work,
+                                &mut comp_flushed,
+                                &mut comp_wrote_image,
+                                &mut pending_compute_queries,
+                            )?;
+                            let builder = rp.rp_builder.as_mut().expect("rp_builder active");
+                            builder
+                                .draw_indexed_with_id(
+                                    slice_va,
+                                    index_type,
+                                    item.index_count,
+                                    max_idx_cnt,
+                                    cmd.instance_count,
+                                    cmd.first_instance,
+                                    draw_idx as u32,
+                                )
+                                .map_err(|e| format!("rp.draw_indexed_with_id failed: {e}"))?;
+                        }
                     }
                     FrameOp::EndRenderPass => {
                         if !body.is_empty() {
@@ -11336,12 +11463,14 @@ mod hw {
                 attr_key.extend_from_slice(&a.offset.to_le_bytes());
                 attr_key.extend_from_slice(&a.stride.to_le_bytes());
                 attr_key.push(u8::from(a.per_instance));
+                attr_key.extend_from_slice(&a.divisor.to_le_bytes());
             }
             let want_ps_wave64 = ps_wave64_enabled();
             let want_w31_spill = rt_wave31_bvh_spill_enabled();
             let want_inline_push = inline_push_enabled();
+            let default_mrt_remap = [0u8, 1, 2, 3];
             let fs_key = isa_cache::compute_cache_key(
-                b"graphics-fs-v11",
+                b"graphics-fs-v12",
                 &[
                     fs,
                     &[
@@ -11351,6 +11480,7 @@ mod hw {
                         u8::from(want_w31_spill),
                         u8::from(want_inline_push),
                     ],
+                    &default_mrt_remap,
                 ],
             );
             let (fs_bin, mut fs_func, fs_f32_output_mask, ps_uses_kill) =
@@ -11441,7 +11571,7 @@ mod hw {
             base_state.ps_early_fragment_tests = spirv_has_early_fragment_tests(fs);
             let mut fs_variants = HashMap::new();
             fs_variants.insert(
-                (0, want_ps_wave64, false),
+                (0, want_ps_wave64, false, default_mrt_remap),
                 CompiledFsVariant {
                     _code_bo: fs_bo,
                     ps_va,
@@ -11467,6 +11597,8 @@ mod hw {
                     static_depth_bias,
                     legacy_mode,
                     vertex_attrs: attrs,
+                    depth_attachment_unused: state.depth_attachment_unused,
+                    stencil_attachment_unused: state.stencil_attachment_unused,
                 },
             );
             Ok(())
@@ -12842,6 +12974,7 @@ mod tests {
             offset: 16,
             stride: 0,
             per_instance: false,
+            divisor: 1,
         }];
         let mut bound_vbs = HashMap::new();
         bound_vbs.insert(0u32, (0x1000_0000, 16u64)); // only 16 bytes, attr needs 16 + 12 = 28!
@@ -12865,6 +12998,7 @@ mod tests {
             offset: 0,
             stride: 16,
             per_instance: true,
+            divisor: 1,
         }];
         assert!(validate_draw_vertex_bounds(
             &inst_attr,
@@ -16576,4 +16710,159 @@ mod tests {
         assert_eq!(w6_sampled, 0x0024_8000);
         assert_eq!(w6_storage, 0x0034_8000);
     }
+
+    #[test]
+    fn wave39_divisor_bounds_and_unused_depth_stencil_masking() {
+        use super::super::direct_wave_a::{convert_vertex_attributes, validate_draw_vertex_bounds};
+        use aqueduct_gpu::{
+            Tier2DepthState, Tier2PipelineStateBlob, Tier2StencilState, VertexAttributeDesc,
+            VertexBindingDesc, VertexFormat, VertexInputState,
+        };
+        use atrium_rdna4_cmd::graphics::GraphicsPipelineState;
+
+        let blob = Tier2PipelineStateBlob {
+            vertex_input: VertexInputState {
+                bindings: vec![
+                    VertexBindingDesc { binding: 0, stride: 16, per_instance: true },
+                    VertexBindingDesc { binding: 1, stride: 16, per_instance: true },
+                ],
+                attributes: vec![
+                    VertexAttributeDesc { location: 0, binding: 0, format: VertexFormat::R32g32b32a32Sfloat, offset: 0 },
+                    VertexAttributeDesc { location: 1, binding: 1, format: VertexFormat::R32g32b32a32Sfloat, offset: 0 },
+                ],
+            },
+            binding_divisors: vec![(0, 0), (1, 3)],
+            ..Default::default()
+        };
+        let attrs = convert_vertex_attributes(&blob).unwrap();
+        assert_eq!(attrs[0].divisor, 0);
+        assert_eq!(attrs[1].divisor, 3);
+
+        let mut vbs = HashMap::new();
+        // binding 0 (divisor=0, first_instance=2 -> needs elem 2 -> 48B)
+        vbs.insert(0u32, (0x1000_0000, 48u64));
+        // binding 1 (divisor=3, instance_count=7 -> eff_inst=(6/3)+1=3, first_instance=1 -> 4*16=64B)
+        vbs.insert(1u32, (0x2000_0000, 64u64));
+        assert!(validate_draw_vertex_bounds(&attrs, &[0, 1], &vbs, 0, 3, 2, 7, false, 0).is_err());
+        // With binding 0 first_instance=1 (needs 32B <= 48B), binding 1 at first_instance=1 + count=7 (64B <= 64B) fits:
+        assert!(validate_draw_vertex_bounds(&attrs, &[0, 1], &vbs, 0, 3, 1, 7, false, 0).is_ok());
+        // Adding an 8th instance raises eff_inst to (7/3)+1=3 -> still fits, 10th -> (9/3)+1=4 -> OOB:
+        assert!(validate_draw_vertex_bounds(&attrs, &[0, 1], &vbs, 0, 3, 1, 10, false, 0).is_err());
+
+        let ds_blob = Tier2PipelineStateBlob {
+            depth: Some(Tier2DepthState { test_enable: true, write_enable: true, bounds_test_enable: true, ..Default::default() }),
+            stencil: Some(Tier2StencilState { test_enable: true, ..Default::default() }),
+            depth_attachment_unused: true,
+            stencil_attachment_unused: true,
+            ..Default::default()
+        };
+        let mut gfx = GraphicsPipelineState {
+            vs_va: 0x1000,
+            ps_va: 0x2000,
+            vs_vgprs: 4,
+            ps_vgprs: 4,
+            vs_lds_bytes: 0,
+            ps_lds_bytes: 0,
+            vs_scratch: false,
+            ps_scratch: false,
+            scratch: None,
+            vs_user_sgprs: Vec::new(),
+            ps_user_sgprs: Vec::new(),
+            vs_export_count: 0,
+            varyings: Vec::new(),
+            ps_input_ena: 0,
+            ps_writes_depth: false,
+            ps_writes_sample_mask: false,
+            ps_early_fragment_tests: false,
+            ps_uses_kill: false,
+            ps_primitive_id: false,
+            vs_base_vertex_sgpr_offset: Some(0),
+            vs_draw_index_sgpr_offset: None,
+            vs_view_index_sgpr_offset: None,
+            ps_view_index_sgpr_offset: None,
+            topology: atrium_rdna4_cmd::graphics::PrimitiveTopology::TriangleList,
+            primitive_restart_enable: false,
+            primitive_restart_index: u32::MAX,
+            rasterizer: atrium_rdna4_cmd::graphics::RasterizerState::default(),
+            depth_stencil: atrium_rdna4_cmd::graphics::DepthStencilState {
+                depth_test_enable: ds_blob.depth.unwrap().test_enable,
+                depth_write_enable: ds_blob.depth.unwrap().write_enable,
+                depth_bounds_test_enable: ds_blob.depth.unwrap().bounds_test_enable,
+                stencil_test_enable: ds_blob.stencil.unwrap().test_enable,
+                ..Default::default()
+            },
+            blend_attachments: Vec::new(),
+            blend_constants: [0.0; 4],
+            logic_op_enable: false,
+            logic_op: atrium_rdna4_cmd::graphics::LogicOp::Copy,
+            sample_count: 1,
+            ps_fp16_export_mask: 0,
+            ps_wave32: true,
+            ps_sched_tune: false,
+        };
+        super::super::direct_wave_a::mask_unused_depth_stencil(
+            &mut gfx,
+            ds_blob.depth_attachment_unused,
+            ds_blob.stencil_attachment_unused,
+        );
+        assert!(!gfx.depth_stencil.depth_test_enable);
+        assert!(!gfx.depth_stencil.depth_write_enable);
+        assert!(!gfx.depth_stencil.depth_bounds_test_enable);
+        assert!(!gfx.depth_stencil.stencil_test_enable);
+    }
+
+    #[test]
+    fn wave39_compute_mrt_remap_and_blend_compaction() {
+        use super::{compact_blend_attachments, compute_mrt_remap};
+        use atrium_rdna4_cmd::graphics::BlendAttachmentState;
+
+        let id = |n: u32| Some(aqueduct_gpu::ids::ResourceId(n));
+        assert_eq!(compute_mrt_remap(&[id(1), id(2)]), ([0, 1, 2, 3], vec![0, 1]));
+        assert_eq!(
+            compute_mrt_remap(&[id(1), None, id(3), None]),
+            ([0, 0xff, 1, 0xff], vec![0, 2])
+        );
+        assert_eq!(
+            compute_mrt_remap(&[None, id(2), None, id(4)]),
+            ([0xff, 0, 0xff, 1], vec![1, 3])
+        );
+        assert_eq!(compute_mrt_remap(&[None, None]), ([0xff; 4], Vec::new()));
+
+        let blend: Vec<BlendAttachmentState> = [0x1u8, 0x2, 0x4, 0x8]
+            .into_iter()
+            .map(|m| BlendAttachmentState { color_write_mask: m, ..Default::default() })
+            .collect();
+        let compacted = compact_blend_attachments(&blend, &[1, 3]);
+        assert_eq!(compacted.len(), 2);
+        assert_eq!(compacted[0].color_write_mask, 0x2);
+        assert_eq!(compacted[1].color_write_mask, 0x8);
+    }
+}
+
+pub(crate) fn compute_mrt_remap(
+    color_ids: &[Option<aqueduct_gpu::ids::ResourceId>],
+) -> ([u8; 4], Vec<usize>) {
+    if !color_ids.iter().any(Option::is_none) {
+        return ([0, 1, 2, 3], (0..color_ids.len().min(4)).collect());
+    }
+    let mut remap = [0xffu8; 4];
+    let mut active_slots = Vec::with_capacity(4);
+    for (orig, cid_opt) in color_ids.iter().enumerate().take(4) {
+        if cid_opt.is_some() {
+            let phys = active_slots.len() as u8;
+            remap[orig] = phys;
+            active_slots.push(orig);
+        }
+    }
+    (remap, active_slots)
+}
+
+pub(crate) fn compact_blend_attachments(
+    orig: &[atrium_rdna4_cmd::graphics::BlendAttachmentState],
+    active_slots: &[usize],
+) -> Vec<atrium_rdna4_cmd::graphics::BlendAttachmentState> {
+    active_slots
+        .iter()
+        .map(|&idx| orig.get(idx).copied().unwrap_or_default())
+        .collect()
 }

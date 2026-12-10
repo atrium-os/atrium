@@ -168,6 +168,9 @@ pub struct VertexAttribute {
     pub stride: u32,
     /// True for VK_VERTEX_INPUT_RATE_INSTANCE.
     pub per_instance: bool,
+    /// Instance rate divisor from `VkVertexInputBindingDivisorDescription`.
+    /// `0` selects instance 0 + `firstInstance`; `1` is standard per-instance.
+    pub divisor: u32,
 }
 
 /// Packed 32-bit XYZ positions at binding and location zero.
@@ -178,6 +181,7 @@ pub const PACKED_POSITION: VertexAttribute = VertexAttribute {
     offset: 0,
     stride: 12,
     per_instance: false,
+    divisor: 1,
 };
 
 /// The position and RGBA fields of a single interleaved vertex.
@@ -494,6 +498,7 @@ mod tests {
                 offset: 0,
                 stride: 32,
                 per_instance: false,
+                divisor: 1,
             },
             VertexAttribute {
                 location: 1,
@@ -502,6 +507,7 @@ mod tests {
                 offset: 64,
                 stride: 8,
                 per_instance: false,
+                divisor: 1,
             },
             VertexAttribute {
                 location: 2,
@@ -510,6 +516,7 @@ mod tests {
                 offset: 16,
                 stride: 32,
                 per_instance: false,
+                divisor: 1,
             },
         ];
         assert!(compile_with_prim_export(&f, &attrs, false, &Options::default()).is_ok());
