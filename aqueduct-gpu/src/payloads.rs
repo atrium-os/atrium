@@ -838,6 +838,9 @@ pub struct ImageViewCreatePayload {
     pub base_array_layer: u32,
     /// Number of accessible array layers (`>= 1`, `6` for `Cube`).
     pub layer_count: u32,
+    /// Component swizzle `[r, g, b, a]` encoded as `VkComponentSwizzle` raw enum values (`0` = identity).
+    #[serde(default)]
+    pub components: [u8; 4],
 }
 
 /// Destroy an image view (`OP_GPU_IMAGE_VIEW_DESTROY`).
@@ -957,6 +960,15 @@ pub struct SamplerCreatePayload {
     /// Depth-comparison op (`VkCompareOp` wire value).
     #[serde(default)]
     pub compare_op: u32,
+    /// Mip LOD bias (`VkSamplerCreateInfo::mipLodBias`).
+    #[serde(default)]
+    pub lod_bias: f32,
+    /// Border color preset (`VkBorderColor` wire value).
+    #[serde(default)]
+    pub border_color: u32,
+    /// Non-zero for `VK_TRUE` unnormalized coordinates.
+    #[serde(default)]
+    pub unnormalized_coords: u8,
 }
 
 /// Destroy a sampler.

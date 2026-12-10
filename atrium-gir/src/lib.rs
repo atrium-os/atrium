@@ -834,6 +834,19 @@ pub enum Op {
         /// Texture dimensionality.
         dim: ImageDim,
     },
+    /// Gather 4 texels of one component at LOD 0 (`(image, sampler, coord, component) -> vec4`).
+    ImageGather {
+        /// Image binding `(set, binding)`.
+        image: (u32, u32),
+        /// Sampler binding `(set, binding)`.
+        sampler: (u32, u32),
+        /// Normalized coordinate (`vec2<f32>` / `vec3<f32>`).
+        coord: ValueId,
+        /// Channel index (`0..4`).
+        component: u8,
+        /// Texture dimensionality.
+        dim: ImageDim,
+    },
     /// Depth-comparison sample (`(image, sampler, coord, dref[, lod]) -> f32`).
     ImageSampleDref {
         /// Image binding `(set, binding)`.
@@ -1258,6 +1271,7 @@ impl Op {
             | Op::Load(_, a)
             | Op::Deriv(_, a)
             | Op::ImageSample { coord: a, .. }
+            | Op::ImageGather { coord: a, .. }
             | Op::ExecuteCallable { sbt_index: a, .. } => vec![*a],
             Op::RayQueryGenerateIntersection { rq_index, hit_t, .. } => {
                 let mut v = vec![*hit_t];
@@ -1380,6 +1394,7 @@ impl Op {
             | Op::Load(_, a)
             | Op::Deriv(_, a)
             | Op::ImageSample { coord: a, .. }
+            | Op::ImageGather { coord: a, .. }
             | Op::ExecuteCallable { sbt_index: a, .. } => vec![a],
             Op::RayQueryGenerateIntersection { rq_index, hit_t, .. } => {
                 let mut v = vec![hit_t];
@@ -1631,6 +1646,7 @@ fn collect_region_bindings(
                 Op::ImageSample { image, sampler, .. }
                 | Op::ImageSampleBias { image, sampler, .. }
                 | Op::ImageSampleLod { image, sampler, .. }
+                | Op::ImageGather { image, sampler, .. }
                 | Op::ImageSampleDref { image, sampler, .. } => {
                     images.push(*image);
                     samplers.push(*sampler);
@@ -1748,6 +1764,7 @@ impl Function {
                         Op::ImageSample { image, sampler, coord, dim } => format!("image_sample.{dim:?} {image:?} {sampler:?} {coord}"),
                         Op::ImageSampleBias { image, sampler, coord, bias, dim } => format!("image_sample_bias.{dim:?} {image:?} {sampler:?} {coord}, bias={bias}"),
                         Op::ImageSampleLod { image, sampler, coord, lod, dim } => format!("image_sample_lod.{dim:?} {image:?} {sampler:?} {coord}, {lod}"),
+                        Op::ImageGather { image, sampler, coord, component, dim } => format!("image_gather.{dim:?} {image:?} {sampler:?} {coord}, comp={component}"),
                         Op::ImageSampleDref { image, sampler, coord, dref, lod, dim } => format!("image_sample_dref.{dim:?} {image:?} {sampler:?} {coord}, dref={dref} lod={lod:?}"),
                         Op::ImageLoad { image, coord, lod, sample, dim } => format!("image_load.{dim:?} {image:?} {coord} lod={lod:?} sample={sample:?}"),
                         Op::ImageStore { image, coord, texel } => format!("image_store {image:?} {coord}, {texel}"),

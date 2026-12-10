@@ -1277,6 +1277,9 @@ fn wave_a_session_dispatches_bda_as_rt_and_full_graphics() {
             max_lod: 0.0,
             compare_enable: 0,
             compare_op: 0,
+            lod_bias: 0.0,
+            border_color: 0,
+            unnormalized_coords: 0,
         })
         .unwrap();
     client.destroy_sampler(samp).unwrap();
@@ -1574,6 +1577,9 @@ fn session_security_regressions_isolation_cleanup_and_validation() {
             max_lod: 0.0,
             compare_enable: 0,
             compare_op: 0,
+            lod_bias: 0.0,
+            border_color: 0,
+            unnormalized_coords: 0,
         })
         .unwrap();
     let as1 = c1

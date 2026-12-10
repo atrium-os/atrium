@@ -219,6 +219,7 @@ fn compute_stream_nt_buffers(f: &Function) -> HashSet<(u32, u32)> {
             | Op::ImageSample { .. }
             | Op::ImageSampleBias { .. }
             | Op::ImageSampleLod { .. }
+            | Op::ImageGather { .. }
             | Op::ImageSampleDref { .. }
             | Op::ImageSampleIndexed { .. }
             | Op::ImageLoad { .. }
@@ -3210,6 +3211,24 @@ impl<'a> Isel<'a> {
                     dmask: 0xf,
                     unorm: false,
                     addr_count: args.len() as u8,
+                });
+            }
+            Op::ImageGather { image, sampler, coord, component, dim } => {
+                let rsrc = self.image_rsrc(*image)?;
+                let samp = self.sampler_rsrc(*sampler)?;
+                let (coords, hw_dim) = self.sample_coord_dim(*coord, *dim)?;
+                let vaddr = self.pack_vaddr(&coords);
+                let vdst = O::R(self.def_v(res.unwrap()), 0);
+                self.mi.push(MI::Sample {
+                    name: "IMAGE_GATHER4_LZ",
+                    vdst,
+                    vaddr,
+                    rsrc,
+                    samp,
+                    dim: hw_dim,
+                    dmask: 1u8 << (*component & 3),
+                    unorm: false,
+                    addr_count: coords.len() as u8,
                 });
             }
             Op::ImageSampleDref { image, sampler, coord, dref, lod, dim } => {

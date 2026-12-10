@@ -640,6 +640,7 @@ impl Session {
                 level_count: req.level_count,
                 base_array_layer: req.base_array_layer,
                 layer_count: req.layer_count,
+                components: req.components,
             },
         );
         Ok(())
@@ -2038,6 +2039,7 @@ mod tests {
                     level_count: 1,
                     base_array_layer: 0,
                     layer_count: layers,
+                    components: [0; 4],
                 }).unwrap(),
             ).unwrap();
             let vres: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
@@ -2102,6 +2104,7 @@ mod tests {
                 level_count: 1,
                 base_array_layer: 0,
                 layer_count: 1,
+                components: [0; 4],
             }).unwrap(),
         ).unwrap();
         let reuse_res: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
@@ -2151,6 +2154,7 @@ mod tests {
                 level_count: 1,
                 base_array_layer: 0,
                 layer_count: 3,
+                components: [0; 4],
             }).unwrap(),
         ).unwrap();
         let ev1: ValidationErrEvent = postcard::from_bytes(&c2.recv_message().unwrap().payload).unwrap();
@@ -2166,6 +2170,7 @@ mod tests {
             level_count: 1,
             base_array_layer: 0,
             layer_count: 1,
+            components: [0; 4],
         };
         c2.send_message(CLASS_GPU, OP_GPU_IMAGE_VIEW_CREATE, 0, &postcard::to_stdvec(&valid_view).unwrap()).unwrap();
         c2.send_message(CLASS_GPU, OP_GPU_IMAGE_VIEW_CREATE, 0, &postcard::to_stdvec(&valid_view).unwrap()).unwrap();

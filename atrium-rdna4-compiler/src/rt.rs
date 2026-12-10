@@ -3051,9 +3051,11 @@ impl<'p, 'r> LinkState<'p, 'r> {
     fn zero_of_ty(&mut self, out: &mut Region, ty: Ty) -> ValueId {
         match ty {
             Ty::V(s, n) => {
-                let z = self.emit(out, Ty::S(s), Op::Const(0));
+                let op = if s == Scalar::I64 { Op::ConstI64(0) } else { Op::Const(0) };
+                let z = self.emit(out, Ty::S(s), op);
                 self.emit(out, ty, Op::Construct(vec![z; n as usize]))
             }
+            Ty::S(Scalar::I64) => self.emit(out, ty, Op::ConstI64(0)),
             _ => self.emit(out, ty, Op::Const(0)),
         }
     }

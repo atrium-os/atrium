@@ -106,6 +106,8 @@ pub struct ImageViewRecord {
     pub base_array_layer: u32,
     /// Accessible layer count.
     pub layer_count: u32,
+    /// Component swizzle `[r, g, b, a]` encoded as `VkComponentSwizzle` (`0` = identity).
+    pub components: [u8; 4],
 }
 
 /// Buffer book-keeping.

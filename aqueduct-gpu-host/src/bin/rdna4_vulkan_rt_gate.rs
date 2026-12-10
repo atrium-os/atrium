@@ -568,6 +568,9 @@ fn run_g1(client: &mut GpuClient, backend: BackendId, fence: ResourceId, tl: &mu
         max_lod: 0.0,
         compare_enable: 0,
         compare_op: 0,
+        lod_bias: 0.0,
+        border_color: 0,
+        unnormalized_coords: 0,
     })?;
 
     let ubo = alloc_buf(client, 64, BUF_USAGE_UBO)?;
@@ -1205,6 +1208,9 @@ fn run_g3(client: &mut GpuClient, backend: BackendId, fence: ResourceId, tl: &mu
         max_lod: 0.0,
         compare_enable: 0,
         compare_op: 0,
+        lod_bias: 0.0,
+        border_color: 0,
+        unnormalized_coords: 0,
     })?;
 
     let spv1 = spv_g3_sample_and_store();

@@ -503,6 +503,8 @@ pub struct ImageDescParams {
     /// Enable GFX12 inline DCC compression (`SQ_IMG_RSRC_WORD6` `COMPRESSION_EN`, `MAX_COMPRESSED_BLOCK_SIZE=256B`,
     /// and `WRITE_COMPRESS_ENABLE` for storage usages; requires `SW_MODE_64KB_2D`).
     pub dcc: bool,
+    /// Optional explicit destination channel swizzle overriding `self.format.swizzle()`.
+    pub swizzle_override: Option<[ChannelSwizzle; 4]>,
 }
 
 impl Default for ImageDescParams {
@@ -524,6 +526,7 @@ impl Default for ImageDescParams {
             sw_mode: SW_MODE_LINEAR,
             samples: 1,
             dcc: false,
+            swizzle_override: None,
         }
     }
 }
@@ -739,7 +742,7 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
 
     let w_m1 = p.width - 1;
     let h_m1 = p.height - 1;
-    let sw = p.format.swizzle();
+    let sw = p.swizzle_override.unwrap_or_else(|| p.format.swizzle());
 
     // SQ_IMG_RSRC_WORD0: BASE_ADDRESS[39:8]
     let word0 = ((p.va >> 8) & 0xffff_ffff) as u32;
@@ -830,9 +833,8 @@ pub enum SamplerAddressMode {
     ClampToEdge = 2,
     /// Mirror once, then clamp to edge (`SQ_TEX_MIRROR_ONCE_LAST_TEXEL = 3`).
     MirrorClampToEdge = 3,
-    /// Clamp to border color (`SQ_TEX_CLAMP_HALF_BORDER = 4`; preserved for existing callers,
-    /// whereas `SQ_TEX_CLAMP_BORDER` is `6` in Mesa RADV).
-    ClampToBorder = 4,
+    /// Clamp to border color (`SQ_TEX_CLAMP_BORDER = 6` in GFX12 / RADV).
+    ClampToBorder = 6,
 }
 
 /// Mipmap filtering mode.
@@ -875,6 +877,8 @@ pub struct SamplerDescParams {
     pub compare_func: Option<CompareOp>,
     /// Maximum anisotropy ratio (`1..=16`; `1` disables anisotropic filtering).
     pub max_anisotropy: u8,
+    /// Preset border color encoding (`SQ_IMG_SAMP_WORD3.BORDER_COLOR_TYPE[31:30]`: 0=transp black, 1=opaque black, 2=opaque white).
+    pub border_color_type: u32,
 }
 
 impl Default for SamplerDescParams {
@@ -892,6 +896,7 @@ impl Default for SamplerDescParams {
             unnormalized_coords: false,
             compare_func: None,
             max_anisotropy: 1,
+            border_color_type: 0,
         }
     }
 }
@@ -944,8 +949,8 @@ pub fn build_sampler_descriptor(p: &SamplerDescParams) -> Result<[u32; 4], &'sta
         | ((p.min_filter as u32) << 22)
         | ((p.mipmap_mode as u32) << 26);
 
-    // SQ_IMG_SAMP_WORD3: BORDER_COLOR_TYPE=0 (transparent black)
-    let word3 = 0u32;
+    // SQ_IMG_SAMP_WORD3: BORDER_COLOR_TYPE[31:30] (0=transparent black, 1=opaque black, 2=opaque white)
+    let word3 = (p.border_color_type & 0x3) << 30;
 
     Ok([word0, word1, word2, word3])
 }
@@ -1431,16 +1436,39 @@ mod tests {
             unnormalized_coords: false,
             compare_func: None,
             max_anisotropy: 1,
+            border_color_type: 2,
         })
         .unwrap();
-        assert_eq!(d[0], 0 | (1 << 3) | (4 << 6));
+        assert_eq!(d[0], 0 | (1 << 3) | (6 << 6));
         assert_eq!(d[1] & 0x1fff, 256);
         assert_eq!((d[1] >> 13) & 0x1fff, 8 * 256 + 128);
         assert_eq!(d[2] & 0x3fff, ((-384i32) as u32) & 0x3fff);
         assert_eq!((d[2] >> 20) & 3, 1);
         assert_eq!((d[2] >> 22) & 3, 1);
         assert_eq!((d[2] >> 26) & 3, 2);
-        assert_eq!(d[3], 0);
+        assert_eq!(d[3], 2u32 << 30);
+
+        let sw_desc = build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 8,
+            height: 8,
+            format: ImageFormat::Rgba8Sint,
+            swizzle_override: Some([
+                ChannelSwizzle::Zero,
+                ChannelSwizzle::G,
+                ChannelSwizzle::B,
+                ChannelSwizzle::A,
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            sw_desc[3] & 0xfff,
+            (ChannelSwizzle::Zero as u32)
+                | ((ChannelSwizzle::G as u32) << 3)
+                | ((ChannelSwizzle::B as u32) << 6)
+                | ((ChannelSwizzle::A as u32) << 9)
+        );
     }
 
     #[test]
@@ -1631,6 +1659,7 @@ mod tests {
             sw_mode: SW_MODE_LINEAR,
             samples: 1,
             dcc: false,
+            swizzle_override: None,
         })
         .unwrap();
         assert_eq!((arr[1] >> 12) & 0x1f, 7); // MAX_MIP = mip_levels - 1
@@ -1658,6 +1687,7 @@ mod tests {
             sw_mode: SW_MODE_LINEAR,
             samples: 1,
             dcc: false,
+            swizzle_override: None,
         })
         .unwrap();
         assert_eq!((cube[1] >> 12) & 0x1f, 6);
@@ -1685,6 +1715,7 @@ mod tests {
             sw_mode: SW_MODE_LINEAR,
             samples: 1,
             dcc: false,
+            swizzle_override: None,
         })
         .unwrap();
         assert_eq!(d3[3] >> 28, SQ_RSRC_IMG_TYPE_3D);

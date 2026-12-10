@@ -4117,6 +4117,10 @@ mod hw {
                         sw_mode: SW_MODE_64KB_2D,
                         samples: 4,
                         dcc: t.dcc,
+                        swizzle_override: crate::tier3_rdna4::direct_wave_a::compose_view_swizzle(
+                            format,
+                            view.components,
+                        ),
                     });
                 }
                 if t.depth > 1 && view.view_type != WireImageViewType::Tex3D {
@@ -4157,6 +4161,10 @@ mod hw {
                     sw_mode,
                     samples: t.samples,
                     dcc: t.dcc,
+                    swizzle_override: crate::tier3_rdna4::direct_wave_a::compose_view_swizzle(
+                        format,
+                        view.components,
+                    ),
                 });
             }
             let t = targets
@@ -4184,6 +4192,7 @@ mod hw {
                     sw_mode: SW_MODE_64KB_2D,
                     samples: 4,
                     dcc: t.dcc,
+                    swizzle_override: None,
                 });
             }
             let allow_storage = matches!(
@@ -4219,6 +4228,7 @@ mod hw {
                 sw_mode,
                 samples: t.samples,
                 dcc: t.dcc,
+                swizzle_override: None,
             })
         }
 
@@ -4512,6 +4522,7 @@ mod hw {
                 sw_mode: SW_MODE_64KB_2D,
                 samples: 1,
                 dcc,
+                swizzle_override: None,
             };
             let table = pack_full_descriptor_table_with_arrays(
                 &abi,
@@ -9581,6 +9592,7 @@ mod hw {
                                     sw_mode: SW_MODE_64KB_2D,
                                     samples: t.samples,
                                     dcc: t.dcc,
+                                    swizzle_override: None,
                                 },
                             )
                         };
@@ -9638,6 +9650,7 @@ mod hw {
                                     sw_mode: if t.tiled_64kb { SW_MODE_64KB_2D } else { SW_MODE_LINEAR },
                                     samples: t.samples,
                                     dcc: t.dcc,
+                                    swizzle_override: None,
                                 },
                             )
                         };
@@ -11475,6 +11488,7 @@ mod hw {
                     level_count: req.level_count,
                     base_array_layer: req.base_array_layer,
                     layer_count: req.layer_count,
+                    components: req.components,
                 },
             );
             Ok(())
@@ -12541,6 +12555,7 @@ mod tests {
                     sw_mode: atrium_rdna4_cmd::descriptors::SW_MODE_LINEAR,
                     samples: 1,
                     dcc: false,
+                    swizzle_override: None,
                 })
             },
             |samp_id| {
@@ -12556,6 +12571,9 @@ mod tests {
                     max_lod: 0.0,
                     compare_enable: 0,
                     compare_op: 0,
+                    lod_bias: 0.0,
+                    border_color: 0,
+                    unnormalized_coords: 0,
                 })
             },
             |as_id| {
@@ -13072,6 +13090,9 @@ mod tests {
             max_lod: 1.0,
             compare_enable: 0,
             compare_op: 0,
+            lod_bias: 0.0,
+            border_color: 0,
+            unnormalized_coords: 0,
         };
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { min_filter: 9, ..base_samp.clone() }).is_err());
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { address_modes: [9, 0, 0], ..base_samp.clone() }).is_err());
@@ -13079,7 +13100,15 @@ mod tests {
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { compare_enable: 1, compare_op: 3, ..base_samp.clone() }).is_ok());
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { compare_enable: 1, compare_op: 9, ..base_samp.clone() }).is_err());
         assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { max_anisotropy: 4.0, ..base_samp.clone() }).is_ok());
-        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { max_anisotropy: 17.0, ..base_samp }).is_err());
+        assert!(build_sampler_desc_from_payload(&SamplerCreatePayload { max_anisotropy: 17.0, ..base_samp.clone() }).is_err());
+        let white_border = build_sampler_desc_from_payload(&SamplerCreatePayload {
+            address_modes: [3, 3, 3],
+            border_color: 5,
+            ..base_samp
+        })
+        .unwrap();
+        assert_eq!(white_border[0] & 0x1ff, 6 | (6 << 3) | (6 << 6));
+        assert_eq!(white_border[3] >> 30, 2);
 
         // Blit rejects unknown filter, mip != 0, layer != 1
         let mut blit = vec![0u8; 24 + 80];
@@ -13428,6 +13457,7 @@ mod tests {
                     sw_mode: SW_MODE_LINEAR,
                     samples: 1,
                     dcc: false,
+                    swizzle_override: None,
                 })
             },
             |_| {
@@ -13442,6 +13472,9 @@ mod tests {
                     max_lod: 3.0,
                     compare_enable: 1,
                     compare_op: 1,
+                    lod_bias: 0.0,
+                    border_color: 0,
+                    unnormalized_coords: 0,
                 })
             },
             |_| Err("unused".into()),
@@ -13475,6 +13508,7 @@ mod tests {
                     sw_mode: SW_MODE_64KB_2D,
                     samples: 1,
                     dcc: false,
+                    swizzle_override: None,
                 })
             },
             |_| Err("unused".into()),
@@ -13889,6 +13923,7 @@ mod tests {
             sw_mode: atrium_rdna4_cmd::descriptors::SW_MODE_LINEAR,
             samples: 1,
             dcc: false,
+            swizzle_override: None,
         })
         .unwrap();
         // SQ_IMG_RSRC_WORD4: DEPTH = layer_count - 1 = 2, BASE_ARRAY = 0
@@ -13928,6 +13963,7 @@ mod tests {
             sw_mode: atrium_rdna4_cmd::descriptors::SW_MODE_LINEAR,
             samples: 1,
             dcc: false,
+            swizzle_override: None,
         })
         .unwrap();
         assert_eq!(desc_cube[4] & 0x3fff, 5);
@@ -14121,6 +14157,7 @@ mod tests {
                     sw_mode: SW_MODE_LINEAR,
                     samples: 1,
                     dcc: false,
+                    swizzle_override: None,
                 })
             },
             |_| Ok([0; 4]),
@@ -14950,6 +14987,7 @@ mod tests {
                         sw_mode: SW_MODE_64KB_2D,
                         samples: 1,
                         dcc: false,
+                        swizzle_override: None,
                     })
                 },
                 |_| unreachable!(),
@@ -15028,6 +15066,7 @@ mod tests {
                         sw_mode: SW_MODE_64KB_2D,
                         samples: 1,
                         dcc: false,
+                        swizzle_override: None,
                     })
                 },
                 |_| unreachable!(),
@@ -15173,6 +15212,7 @@ mod tests {
                     sw_mode: SW_MODE_64KB_2D,
                     samples: 4,
                     dcc: false,
+                    swizzle_override: None,
                 }),
                 2 => Ok(ImageDescSource {
                     va: 0x3_0000_0000,
@@ -15191,6 +15231,7 @@ mod tests {
                     sw_mode: SW_MODE_LINEAR,
                     samples: 1,
                     dcc: false,
+                    swizzle_override: None,
                 }),
                 _ => unreachable!(),
             },
@@ -15416,6 +15457,9 @@ mod tests {
             max_lod: 1.0,
             compare_enable: 0,
             compare_op: 0,
+            lod_bias: 0.0,
+            border_color: 0,
+            unnormalized_coords: 0,
         })
         .unwrap();
         let expected_samp = build_sampler_descriptor(&SamplerDescParams {
@@ -16790,6 +16834,7 @@ mod tests {
             sw_mode: SW_MODE_LINEAR,
             samples: 1,
             dcc: false,
+            swizzle_override: None,
         };
         let table = pack_full_descriptor_table_with_arrays(
             &abi,
@@ -16952,6 +16997,7 @@ mod tests {
             sw_mode: SW_MODE_64KB_2D,
             samples: 1,
             dcc: true,
+            swizzle_override: None,
         };
         let table = pack_full_descriptor_table_with_arrays(
             &abi,

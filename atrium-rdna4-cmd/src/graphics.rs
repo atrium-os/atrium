@@ -1326,6 +1326,10 @@ pub struct RasterizerState {
     pub polygon_mode: PolygonMode,
     /// Clamp depth instead of clipping against `[minDepth, maxDepth]`.
     pub depth_clamp_enable: bool,
+    /// Optional explicit depth-clip enable override (`VK_EXT_depth_clip_enable`).
+    pub depth_clip_enable: Option<bool>,
+    /// True when `VK_EXT_depth_clip_control` sets `negativeOneToOne = VK_TRUE`.
+    pub negative_one_to_one: bool,
     /// Discard all primitives prior to rasterization.
     pub rasterizer_discard_enable: bool,
     /// True to use last vertex of primitive as provoking vertex (`FLAT_SHADE`).
@@ -1636,6 +1640,9 @@ pub struct RenderPassBuilder {
     last_first_instance: Option<u32>,
     last_draw_id: Option<u32>,
     last_stencil_enable: bool,
+    last_viewport: Option<Viewport>,
+    last_negative_one_to_one: bool,
+    last_z_clamp_viewport: bool,
 }
 
 impl Default for RenderPassBuilder {
@@ -1683,6 +1690,9 @@ impl RenderPassBuilder {
             last_first_instance: None,
             last_draw_id: None,
             last_stencil_enable: false,
+            last_viewport: None,
+            last_negative_one_to_one: false,
+            last_z_clamp_viewport: true,
         }
     }
 
@@ -1962,6 +1972,9 @@ impl RenderPassBuilder {
             self.g.rings(desc.rings_va);
             self.preamble_emitted = true;
         }
+        self.depth_format = desc.depth_stencil.map(|d| d.format);
+        self.last_negative_one_to_one = false;
+        self.last_z_clamp_viewport = true;
         self.emit_color_targets(&desc.color_attachments)?;
         self.emit_depth_target(desc.depth_stencil.as_ref(), desc.sample_count);
         self.emit_viewport_scissor_raw(
@@ -2256,21 +2269,41 @@ impl RenderPassBuilder {
         }
     }
 
+    fn viewport_z_params(&self, vp: Viewport) -> (u32, u32, u32, u32) {
+        let (zscale, zoffset) = if self.last_negative_one_to_one {
+            ((vp.max_depth - vp.min_depth) * 0.5, (vp.max_depth + vp.min_depth) * 0.5)
+        } else {
+            (vp.max_depth - vp.min_depth, vp.min_depth)
+        };
+        let (zmin, zmax) = if self.last_z_clamp_viewport {
+            (vp.min_depth.min(vp.max_depth), vp.min_depth.max(vp.max_depth))
+        } else if self.depth_format == Some(DepthStencilFormat::D16Unorm) {
+            (0.0_f32, 1.0_f32)
+        } else {
+            (-f32::MAX, f32::MAX)
+        };
+        (zscale.to_bits(), zoffset.to_bits(), zmin.to_bits(), zmax.to_bits())
+    }
+
+    fn emit_viewport_z_regs(&mut self, vp: Viewport) {
+        let (zscale, zoffset, zmin, zmax) = self.viewport_z_params(vp);
+        self.g.regs(PA_CL_VPORT_XSCALE + 16, &[zscale, zoffset]);
+        self.g.regs(PA_SC_VPORT_ZMIN_0, &[zmin, zmax]);
+    }
+
     fn emit_viewport_scissor_raw(&mut self, vp: Viewport, sc: Scissor) {
+        self.last_viewport = Some(vp);
         let half_w = vp.width / 2.0;
         let half_h = vp.height / 2.0;
         let xscale = half_w.to_bits();
         let xoffset = (vp.x + half_w).to_bits();
         let yscale = half_h.to_bits();
         let yoffset = (vp.y + half_h).to_bits();
-        let zscale = (vp.max_depth - vp.min_depth).to_bits();
-        let zoffset = vp.min_depth.to_bits();
+        let (zscale, zoffset, zmin, zmax) = self.viewport_z_params(vp);
         self.g.regs(
             PA_CL_VPORT_XSCALE,
             &[xscale, xoffset, yscale, yoffset, zscale, zoffset],
         );
-        let zmin = vp.min_depth.min(vp.max_depth).to_bits();
-        let zmax = vp.min_depth.max(vp.max_depth).to_bits();
         self.g.regs(PA_SC_VPORT_ZMIN_0, &[zmin, zmax]);
         self.g.regs(PA_CL_GB_VERT_CLIP_ADJ, &[1.0_f32.to_bits(); 4]);
 
@@ -2440,12 +2473,27 @@ impl RenderPassBuilder {
             | (u32::from(s.primitive_restart_enable) << 21);
         self.g.reg(PA_SU_SC_MODE_CNTL, sc_mode_cntl);
 
-        let clip_cntl = (1 << 19)
+        let depth_clip_en = s
+            .rasterizer
+            .depth_clip_enable
+            .unwrap_or(!s.rasterizer.depth_clamp_enable);
+        let zclip_disable = u32::from(!depth_clip_en);
+        let clip_cntl = (u32::from(!s.rasterizer.negative_one_to_one) << 19)
             | (1 << 24)
             | (u32::from(s.rasterizer.rasterizer_discard_enable) << 22)
-            | (u32::from(s.rasterizer.depth_clamp_enable) << 26)
-            | (u32::from(s.rasterizer.depth_clamp_enable) << 27);
+            | (zclip_disable << 26)
+            | (zclip_disable << 27);
         self.g.reg(PA_CL_CLIP_CNTL, clip_cntl);
+        let z_clamp_vp = s.rasterizer.depth_clamp_enable || depth_clip_en;
+        if self.last_negative_one_to_one != s.rasterizer.negative_one_to_one
+            || self.last_z_clamp_viewport != z_clamp_vp
+        {
+            self.last_negative_one_to_one = s.rasterizer.negative_one_to_one;
+            self.last_z_clamp_viewport = z_clamp_vp;
+            if let Some(vp) = self.last_viewport {
+                self.emit_viewport_z_regs(vp);
+            }
+        }
 
         // Topology & primitive restart
         self.g.packet(
@@ -4008,6 +4056,8 @@ mod tests {
             front_face: FrontFace::Clockwise,
             polygon_mode: PolygonMode::Fill,
             depth_clamp_enable: false,
+            depth_clip_enable: None,
+            negative_one_to_one: false,
             rasterizer_discard_enable: false,
             provoking_vertex_last: true,
         };
@@ -7022,5 +7072,83 @@ mod tests {
             pkts.contains(&(op::SET_UCONFIG_REG_INDEX, &[idx_type_reg, 2][..])),
             "expected VGT_INDEX_TYPE = 2 (VGT_INDEX_8)"
         );
+    }
+
+    #[test]
+    fn wave41_depth_clip_enable_control_and_provoking_vertex_packets() {
+        let mut pipe = base_pipeline();
+        pipe.rasterizer.depth_clamp_enable = true;
+        pipe.rasterizer.depth_clip_enable = Some(true);
+        pipe.rasterizer.negative_one_to_one = true;
+        pipe.rasterizer.provoking_vertex_last = true;
+
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&base_render_pass(128, 128))
+            .unwrap()
+            .set_viewport_scissor(
+                Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 128.0,
+                    height: 128.0,
+                    min_depth: 0.25,
+                    max_depth: 0.75,
+                },
+                Scissor::full(128, 128),
+            )
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        // DX_CLIP_SPACE_DEF (bit 19) = 0 for negativeOneToOne, ZCLIP_*_DISABLE (bits 26,27) = 0 for depth_clip_enable = Some(true).
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(PA_CL_CLIP_CNTL - CTX_BASE) / 4, 1 << 24][..]
+        )));
+        // VPORT_ZSCALE = 0.25, VPORT_ZOFFSET = 0.50 re-emitted on set_pipeline for [-1, 1] -> [0.25, 0.75].
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[
+                ((PA_CL_VPORT_XSCALE + 16) - CTX_BASE) / 4,
+                0.25f32.to_bits(),
+                0.5f32.to_bits(),
+            ][..]
+        )));
+        // provoking_vertex_last => PA_SU_SC_MODE_CNTL bit 19 set.
+        let sc_mode = pkts
+            .iter()
+            .filter_map(|(k, p)| {
+                (*k == op::SET_CONTEXT_REG && p.first() == Some(&((PA_SU_SC_MODE_CNTL - CTX_BASE) / 4)))
+                    .then(|| p[1])
+            })
+            .last()
+            .expect("PA_SU_SC_MODE_CNTL");
+        assert_ne!(sc_mode & (1 << 19), 0);
+
+        // Now verify depth_clip_enable = Some(false) without depth_clamp widens PA_SC_VPORT_ZMIN/ZMAX.
+        let mut pipe_unclamped = base_pipeline();
+        pipe_unclamped.rasterizer.depth_clamp_enable = false;
+        pipe_unclamped.rasterizer.depth_clip_enable = Some(false);
+        let mut rp2 = RenderPassBuilder::new();
+        rp2.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_pipeline(&pipe_unclamped)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw2 = rp2.into_dwords().unwrap();
+        let pkts2 = packets(&dw2);
+        assert!(pkts2.contains(&(
+            op::SET_CONTEXT_REG,
+            &[
+                (PA_SC_VPORT_ZMIN_0 - CTX_BASE) / 4,
+                (-f32::MAX).to_bits(),
+                f32::MAX.to_bits(),
+            ][..]
+        )));
     }
 }

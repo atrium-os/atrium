@@ -848,7 +848,11 @@ impl<'a> E<'a> {
                 }
             }
             MI::Sample { name, vdst, vaddr, rsrc, samp, dim, dmask, unorm, addr_count } => {
-                let dw = (*dmask).count_ones().clamp(1, 4) as u16;
+                let dw = if name.starts_with("IMAGE_GATHER4") {
+                    4u16
+                } else {
+                    (*dmask).count_ones().clamp(1, 4) as u16
+                };
                 let mut touch = self.regs(*vaddr, *addr_count as u16);
                 let dregs = self.regs(*vdst, dw);
                 self.wait_exp_for(&dregs);

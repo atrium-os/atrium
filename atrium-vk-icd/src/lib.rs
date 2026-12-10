@@ -1891,6 +1891,14 @@ unsafe fn device_extensions_for(
         exts.push((b"VK_EXT_index_type_uint8\0".as_slice(), 1));
         exts.push((b"VK_EXT_color_write_enable\0".as_slice(), 1));
         exts.push((b"VK_EXT_vertex_input_dynamic_state\0".as_slice(), 2));
+        exts.push((b"VK_EXT_primitive_topology_list_restart\0".as_slice(), 1));
+        exts.push((b"VK_KHR_maintenance4\0".as_slice(), 2));
+        exts.push((b"VK_KHR_maintenance5\0".as_slice(), 1));
+        exts.push((b"VK_EXT_depth_clip_enable\0".as_slice(), 1));
+        exts.push((b"VK_EXT_depth_clip_control\0".as_slice(), 1));
+        exts.push((b"VK_EXT_provoking_vertex\0".as_slice(), 1));
+        exts.push((b"VK_KHR_map_memory2\0".as_slice(), 1));
+        exts.push((b"VK_EXT_host_query_reset\0".as_slice(), 1));
     }
     if caps.buffer_device_address {
         exts.push((b"VK_KHR_buffer_device_address\0".as_slice(), 1));
@@ -2711,6 +2719,55 @@ unsafe fn validate_requested_device_features(
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
+                ST::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT.
+                    let lr = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
+                    );
+                    if lr.primitive_topology_patch_list_restart != 0
+                        || (lr.primitive_topology_list_restart != 0 && !caps.full_graphics)
+                    {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceMaintenance5FeaturesKHR.
+                    let m5 = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceMaintenance5FeaturesKHR,
+                    );
+                    if m5.maintenance5 != 0 && !caps.full_graphics {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceDepthClipEnableFeaturesEXT.
+                    let dc = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceDepthClipEnableFeaturesEXT,
+                    );
+                    if dc.depth_clip_enable != 0 && !caps.full_graphics {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceDepthClipControlFeaturesEXT.
+                    let dcc = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceDepthClipControlFeaturesEXT,
+                    );
+                    if dcc.depth_clip_control != 0 && !caps.full_graphics {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceProvokingVertexFeaturesEXT.
+                    let pv = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceProvokingVertexFeaturesEXT,
+                    );
+                    if pv.transform_feedback_preserves_provoking_vertex != 0
+                        || (pv.provoking_vertex_last != 0 && !caps.full_graphics)
+                    {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
                 ST::DEVICE_PRIVATE_DATA_CREATE_INFO => {
                     // SAFETY: sType identifies a caller-owned VkDevicePrivateDataCreateInfo.
                     let pdci = std::ptr::read_unaligned(node as *const ash::vk::DevicePrivateDataCreateInfo);
@@ -3263,6 +3320,14 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkDevice, u64), FnVoidPtr,
             >(vkUnmapMemory)),
+        "vkMapMemory2KHR" | "vkMapMemory2" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, *const c_void, *mut *mut c_void) -> VkResult, FnVoidPtr,
+            >(vkMapMemory2KHR)),
+        "vkUnmapMemory2KHR" | "vkUnmapMemory2" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, *const c_void) -> VkResult, FnVoidPtr,
+            >(vkUnmapMemory2KHR)),
         "vkCreateBuffer" =>
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkDevice, *const c_void, *const c_void, *mut u64) -> VkResult, FnVoidPtr,
@@ -3287,6 +3352,10 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkCommandBuffer, u64, u64, u32), FnVoidPtr,
             >(vkCmdBindIndexBuffer)),
+        "vkCmdBindIndexBuffer2KHR" | "vkCmdBindIndexBuffer2" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u64, u64, u64, u32), FnVoidPtr,
+            >(vkCmdBindIndexBuffer2KHR)),
         "vkCmdDrawIndexed" =>
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32, i32, u32), FnVoidPtr,
@@ -3553,6 +3622,18 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkDevice, u64, *const c_void, *mut c_void), FnVoidPtr,
             >(vkGetImageSubresourceLayout)),
+        "vkGetImageSubresourceLayout2KHR" | "vkGetImageSubresourceLayout2" | "vkGetImageSubresourceLayout2EXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, u64, *const c_void, *mut c_void), FnVoidPtr,
+            >(vkGetImageSubresourceLayout2KHR)),
+        "vkGetDeviceImageSubresourceLayoutKHR" | "vkGetDeviceImageSubresourceLayout" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, *const c_void, *mut c_void), FnVoidPtr,
+            >(vkGetDeviceImageSubresourceLayoutKHR)),
+        "vkGetRenderingAreaGranularityKHR" | "vkGetRenderingAreaGranularity" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkDevice, *const c_void, *mut c_void), FnVoidPtr,
+            >(vkGetRenderingAreaGranularityKHR)),
         "vkResetCommandPool" =>
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkDevice, u64, u32) -> VkResult, FnVoidPtr,
@@ -5458,6 +5539,30 @@ unsafe fn populate_properties2_pnext(
                     ..Default::default()
                 });
             }
+            ST::PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceMaintenance5PropertiesKHR node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceMaintenance5PropertiesKHR {
+                    s_type: ST::PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR,
+                    p_next: next,
+                    early_fragment_multisample_coverage_after_sample_counting: VK_FALSE,
+                    early_fragment_sample_mask_test_before_sample_counting: VK_FALSE,
+                    depth_stencil_swizzle_one_support: if caps.full_graphics { VK_TRUE } else { VK_FALSE },
+                    polygon_mode_point_size: if caps.full_graphics { VK_TRUE } else { VK_FALSE },
+                    non_strict_single_pixel_wide_lines_use_parallelogram: VK_FALSE,
+                    non_strict_wide_lines_use_parallelogram: VK_FALSE,
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceProvokingVertexPropertiesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceProvokingVertexPropertiesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT,
+                    p_next: next,
+                    provoking_vertex_mode_per_pipeline: if caps.full_graphics { VK_TRUE } else { VK_FALSE },
+                    transform_feedback_preserves_triangle_fan_provoking_vertex: VK_FALSE,
+                    ..Default::default()
+                });
+            }
             _ => {}
         });
     }
@@ -5956,6 +6061,53 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                     s_type: ST::PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT,
                     p_next: next,
                     vertex_input_dynamic_state: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT,
+                    p_next: next,
+                    primitive_topology_list_restart: vk_bool(caps.full_graphics),
+                    primitive_topology_patch_list_restart: VK_FALSE,
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceMaintenance5FeaturesKHR node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceMaintenance5FeaturesKHR {
+                    s_type: ST::PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,
+                    p_next: next,
+                    maintenance5: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceDepthClipEnableFeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceDepthClipEnableFeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+                    p_next: next,
+                    depth_clip_enable: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceDepthClipControlFeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceDepthClipControlFeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
+                    p_next: next,
+                    depth_clip_control: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceProvokingVertexFeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceProvokingVertexFeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+                    p_next: next,
+                    provoking_vertex_last: vk_bool(caps.full_graphics),
+                    transform_feedback_preserves_provoking_vertex: VK_FALSE,
                     ..Default::default()
                 });
             }
@@ -6571,12 +6723,12 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
             let t0 = std::time::Instant::now();
             // SAFETY: `p_create_infos` is non-null and holds `create_info_count` initialized entries.
             let info = unsafe { &*p_create_infos.cast::<ash::vk::GraphicsPipelineCreateInfo>().add(i) };
-            let fail_on_compile = info
-                .flags
-                .contains(ash::vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
-            let early_return = info
-                .flags
-                .contains(ash::vk::PipelineCreateFlags::EARLY_RETURN_ON_FAILURE);
+            // SAFETY: `info.p_next` is null or a caller-owned pNext chain for this create call.
+            let flags2 = unsafe { extract_pipeline_create_flags2(info.p_next, info.flags.as_raw()) };
+            let fail_on_compile =
+                (flags2 & u64::from(ash::vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED.as_raw())) != 0;
+            let early_return =
+                (flags2 & u64::from(ash::vk::PipelineCreateFlags::EARLY_RETURN_ON_FAILURE.as_raw())) != 0;
             if !full_graphics(dev.instance)
                 && (!native_graphics::pipeline(info, inst.vertex_color)
                     || !dev.render_passes.lock().is_ok_and(|p| {
@@ -7168,6 +7320,65 @@ unsafe fn extract_color_write_enable_mask(
     Ok(mask)
 }
 
+unsafe fn resolve_stage_shader_module(
+    dev: &AtriumDevice,
+    stage: &ash::vk::PipelineShaderStageCreateInfo,
+) -> Option<AtriumShaderModule> {
+    use ash::vk::Handle;
+    if stage.module != ash::vk::ShaderModule::null() {
+        return dev
+            .shaders
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&stage.module.as_raw()).copied());
+    }
+    let mut inline_ci: *const c_void = std::ptr::null();
+    // SAFETY: `stage.p_next` is null or a caller-owned pNext chain for this pipeline create call.
+    let _ = unsafe {
+        for_each_pnext_const(stage.p_next, |s_type, node| {
+            if s_type == ash::vk::StructureType::SHADER_MODULE_CREATE_INFO && inline_ci.is_null() {
+                inline_ci = node;
+            }
+            VK_SUCCESS
+        })
+    };
+    if inline_ci.is_null() {
+        return None;
+    }
+    let mut tmp_handle = 0u64;
+    // SAFETY: `dev` is a live `AtriumDevice` and `inline_ci` points to a caller-owned `VkShaderModuleCreateInfo`.
+    if unsafe {
+        vkCreateShaderModule(
+            dev as *const AtriumDevice as VkDevice,
+            inline_ci,
+            std::ptr::null(),
+            &mut tmp_handle,
+        )
+    } != VK_SUCCESS
+    {
+        return None;
+    }
+    dev.shaders.lock().ok().and_then(|mut s| s.remove(&tmp_handle))
+}
+
+unsafe fn extract_pipeline_create_flags2(p_next: *const c_void, base_flags: u32) -> u64 {
+    let mut out = u64::from(base_flags);
+    // SAFETY: `p_next` is null or a caller-owned Vulkan pNext chain.
+    let _ = unsafe {
+        for_each_pnext_const(p_next, |s_type, node| {
+            if s_type == ash::vk::StructureType::PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR {
+                // SAFETY: sType identifies a readable VkPipelineCreateFlags2CreateInfoKHR.
+                let pf2 = std::ptr::read_unaligned(
+                    node as *const ash::vk::PipelineCreateFlags2CreateInfoKHR,
+                );
+                out = pf2.flags.as_raw();
+            }
+            VK_SUCCESS
+        })
+    };
+    out
+}
+
 unsafe fn build_tier2_pipeline_blob(
     dev: &AtriumDevice,
     info: &ash::vk::GraphicsPipelineCreateInfo,
@@ -7199,12 +7410,11 @@ unsafe fn build_tier2_pipeline_blob(
     let mut fs_uses_implicit_lod = false;
     let mut fs_uses_derivatives = false;
     let mut fs_writes_depth = false;
-    let shaders_map = dev.shaders.lock().ok()?;
     for s in 0..info.stage_count {
         // SAFETY: `info.p_stages` is non-null and holds `info.stage_count` initialized stages.
         let stage = unsafe { &*info.p_stages.offset(s as isize) };
-        let mod_handle: u64 = ash::vk::Handle::as_raw(stage.module);
-        let m = shaders_map.get(&mod_handle);
+        // SAFETY: `dev` and `stage` are live for this call; no lock held across inline module creation.
+        let m = unsafe { resolve_stage_shader_module(dev, stage) };
         let rid = m.and_then(|m| m.shader_id);
         let entry = if stage.p_name.is_null() {
             b"main".to_vec()
@@ -7238,7 +7448,6 @@ unsafe fn build_tier2_pipeline_blob(
             _ => {} // tess/geom not in tier-2 yet
         }
     }
-    drop(shaders_map);
     let vs_id = vs_id?;
     let (fs_id, fs_hash, fs_entry) = match fs_id {
         Some(id) => (id, fs_hash, fs_entry),
@@ -7427,15 +7636,35 @@ unsafe fn build_tier2_pipeline_blob(
         let depth_bias_constant_factor = rs.depth_bias_constant_factor;
         let depth_bias_clamp           = rs.depth_bias_clamp;
         let depth_bias_slope_factor    = rs.depth_bias_slope_factor;
-        // Only ship a raster state if the app diverged from
-        // the defaults (NONE + CCW + Fill + discard=false + bias
-        // disabled + depth_clamp=false) -- keeps the blob smaller and
-        // preserves blob-bytes for pre-existing rungs.
+        let mut depth_clip_enable: Option<bool> = None;
+        let mut provoking_vertex_last = false;
+        // SAFETY: `rs.p_next` is null or a caller-owned Vulkan pNext chain.
+        let _ = unsafe {
+            for_each_pnext_const(rs.p_next, |s_type, node| {
+                if s_type == ash::vk::StructureType::PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT {
+                    // SAFETY: sType identifies a readable VkPipelineRasterizationDepthClipStateCreateInfoEXT.
+                    let dc = std::ptr::read_unaligned(
+                        node as *const ash::vk::PipelineRasterizationDepthClipStateCreateInfoEXT,
+                    );
+                    depth_clip_enable = Some(dc.depth_clip_enable != 0);
+                } else if s_type == ash::vk::StructureType::PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT {
+                    // SAFETY: sType identifies a readable VkPipelineRasterizationProvokingVertexStateCreateInfoEXT.
+                    let pv = std::ptr::read_unaligned(
+                        node as *const ash::vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT,
+                    );
+                    provoking_vertex_last =
+                        pv.provoking_vertex_mode == ash::vk::ProvokingVertexModeEXT::LAST_VERTEX;
+                }
+                VK_SUCCESS
+            })
+        };
         if matches!(cull_mode, Tier2CullMode::None)
             && matches!(front_face, Tier2FrontFace::CounterClockwise)
             && matches!(polygon_mode, aqueduct_gpu::Tier2PolygonMode::Fill)
             && !rasterizer_discard
             && !depth_clamp_enable
+            && depth_clip_enable.is_none()
+            && !provoking_vertex_last
             && !depth_bias_enable
             && depth_bias_constant_factor == 0.0
             && depth_bias_clamp == 0.0
@@ -7450,6 +7679,8 @@ unsafe fn build_tier2_pipeline_blob(
                 depth_bias_clamp,
                 depth_bias_slope_factor,
                 depth_clamp_enable,
+                depth_clip_enable,
+                provoking_vertex_last,
             })
         }
     };
@@ -7578,6 +7809,24 @@ unsafe fn build_tier2_pipeline_blob(
 
     // SAFETY: `info` is live for this call.
     let color_write_enable_mask = unsafe { extract_color_write_enable_mask(info) }.ok()?;
+    let mut negative_one_to_one = false;
+    if !info.p_viewport_state.is_null() {
+        // SAFETY: `p_viewport_state` is non-null and borrows a caller-owned `VkPipelineViewportStateCreateInfo`.
+        let vp_ci = unsafe { &*info.p_viewport_state };
+        // SAFETY: `vp_ci.p_next` is null or a caller-owned pNext chain.
+        let _ = unsafe {
+            for_each_pnext_const(vp_ci.p_next, |s_type, node| {
+                if s_type == ash::vk::StructureType::PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT {
+                    // SAFETY: sType identifies a readable VkPipelineViewportDepthClipControlCreateInfoEXT.
+                    let dcc = std::ptr::read_unaligned(
+                        node as *const ash::vk::PipelineViewportDepthClipControlCreateInfoEXT,
+                    );
+                    negative_one_to_one = dcc.negative_one_to_one != 0;
+                }
+                VK_SUCCESS
+            })
+        };
+    }
 
     let blob = Tier2PipelineStateBlob {
         vertex_input, depth, blend, blend_extra, raster,
@@ -7595,6 +7844,7 @@ unsafe fn build_tier2_pipeline_blob(
         dynamic_vertex_input,
         vs_spec_overrides,
         fs_spec_overrides,
+        negative_one_to_one,
     };
     let bytes = postcard::to_allocvec(&blob).ok()?;
     let mut key_hash = residency::graphics_pipeline_key_hash(
@@ -8288,6 +8538,51 @@ pub unsafe extern "C" fn vkUnmapMemory(
     flush_host_buffers_to_daemon(dev, Some(memory));
 }
 
+/// `vkMapMemory2KHR` — `VK_KHR_map_memory2` / Vulkan 1.4 entry delegating to `vkMapMemory`.
+#[no_mangle]
+pub unsafe extern "C" fn vkMapMemory2KHR(
+    device:            VkDevice,
+    p_memory_map_info: *const c_void,
+    pp_data:           *mut *mut c_void,
+) -> VkResult {
+    if p_memory_map_info.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `p_memory_map_info` points to a readable `VkMemoryMapInfoKHR`.
+    let info = unsafe { &*(p_memory_map_info as *const ash::vk::MemoryMapInfoKHR) };
+    // SAFETY: delegates to `vkMapMemory` with validated fields.
+    unsafe {
+        vkMapMemory(
+            device,
+            ash::vk::Handle::as_raw(info.memory),
+            info.offset,
+            info.size,
+            info.flags.as_raw(),
+            pp_data,
+        )
+    }
+}
+
+/// `vkUnmapMemory2KHR` — `VK_KHR_map_memory2` / Vulkan 1.4 entry delegating to `vkUnmapMemory`.
+#[no_mangle]
+pub unsafe extern "C" fn vkUnmapMemory2KHR(
+    device:              VkDevice,
+    p_memory_unmap_info: *const c_void,
+) -> VkResult {
+    if device.is_null() || p_memory_unmap_info.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `p_memory_unmap_info` points to a readable `VkMemoryUnmapInfoKHR`.
+    let info = unsafe { &*(p_memory_unmap_info as *const ash::vk::MemoryUnmapInfoKHR) };
+    let mem = ash::vk::Handle::as_raw(info.memory);
+    if mem == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: delegates to `vkUnmapMemory` with validated device and memory handle.
+    unsafe { vkUnmapMemory(device, mem) };
+    VK_SUCCESS
+}
+
 /// A coherent map may receive host writes until unmap. Only the intersection
 /// with a bound buffer needs uploading. Unchanged immutable mappings reuse the
 /// daemon-resident buffer bytes across consecutive submits without re-uploading.
@@ -8430,7 +8725,19 @@ pub unsafe extern "C" fn vkCreateBuffer(
     let dev = &*(device as *const AtriumDevice);
     let bytes = p_create_info as *const u8;
     let size  = std::ptr::read_unaligned(bytes.add(24) as *const u64);
-    let usage = std::ptr::read_unaligned(bytes.add(32) as *const u32);
+    let mut usage = std::ptr::read_unaligned(bytes.add(32) as *const u32);
+    // SAFETY: `p_create_info` pNext at offset 8 is null or a caller-owned pNext chain.
+    let ci_p_next = std::ptr::read_unaligned(bytes.add(8) as *const *const c_void);
+    let _ = for_each_pnext_const(ci_p_next, |s_type, node| {
+        if s_type == ash::vk::StructureType::BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR {
+            // SAFETY: sType identifies a readable VkBufferUsageFlags2CreateInfoKHR.
+            let u2 = std::ptr::read_unaligned(
+                node as *const ash::vk::BufferUsageFlags2CreateInfoKHR,
+            );
+            usage = u2.usage.as_raw() as u32;
+        }
+        VK_SUCCESS
+    });
     if size == 0 { return VK_ERROR_INITIALIZATION_FAILED; }
 
     let handle = dev
@@ -9329,6 +9636,19 @@ pub unsafe extern "C" fn vkCmdBindIndexBuffer(
     });
 }
 
+/// `vkCmdBindIndexBuffer2KHR` — `VK_KHR_maintenance5` / Vulkan 1.4 entry.
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdBindIndexBuffer2KHR(
+    command_buffer: VkCommandBuffer,
+    buffer:         u64,
+    offset:         u64,
+    _size:          u64,
+    index_type:     u32,
+) {
+    // SAFETY: delegates to `vkCmdBindIndexBuffer`.
+    unsafe { vkCmdBindIndexBuffer(command_buffer, buffer, offset, index_type) };
+}
+
 /// `vkCmdDrawIndexed` — like vkCmdDraw but with an index-buffer
 /// lookup and a vertexOffset that's signed. Body: 5 × u32 in Vk
 /// argument order. vertexOffset i32 is bit-cast to u32.
@@ -10094,6 +10414,12 @@ pub unsafe extern "C" fn vkCreateImageView(
                 level_count,
                 base_array_layer,
                 layer_count,
+                components: [
+                    info.components.r.as_raw() as u8,
+                    info.components.g.as_raw() as u8,
+                    info.components.b.as_raw() as u8,
+                    info.components.a.as_raw() as u8,
+                ],
             }) {
                 Ok(vid) => view_id = Some(vid),
                 Err(_) => return VK_ERROR_INITIALIZATION_FAILED,
@@ -12273,8 +12599,8 @@ pub unsafe extern "C" fn vkCreateSampler(
     if pnext_res != VK_SUCCESS {
         return pnext_res;
     }
-    // SAFETY: `p_create_info` is a valid `VkSamplerCreateInfo`; offsets 20..72 match its C ABI layout.
-    let (mag, min, mip, au, av, aw, aniso_enable, raw_aniso, compare_enable, compare_op, min_lod, max_lod) = unsafe {
+    // SAFETY: `p_create_info` is a valid `VkSamplerCreateInfo`; offsets 20..76 match its C ABI layout.
+    let (mag, min, mip, au, av, aw, lod_bias, aniso_enable, raw_aniso, compare_enable, compare_op, min_lod, max_lod, border_color, unnormalized_coords) = unsafe {
         (
             std::ptr::read_unaligned(b.add(20) as *const u32) as u8,
             std::ptr::read_unaligned(b.add(24) as *const u32) as u8,
@@ -12282,12 +12608,15 @@ pub unsafe extern "C" fn vkCreateSampler(
             std::ptr::read_unaligned(b.add(32) as *const u32) as u8,
             std::ptr::read_unaligned(b.add(36) as *const u32) as u8,
             std::ptr::read_unaligned(b.add(40) as *const u32) as u8,
+            std::ptr::read_unaligned(b.add(44) as *const f32),
             std::ptr::read_unaligned(b.add(48) as *const u32),
             std::ptr::read_unaligned(b.add(52) as *const f32),
             (std::ptr::read_unaligned(b.add(56) as *const u32) != 0) as u8,
             std::ptr::read_unaligned(b.add(60) as *const u32),
             std::ptr::read_unaligned(b.add(64) as *const f32),
             std::ptr::read_unaligned(b.add(68) as *const f32),
+            std::ptr::read_unaligned(b.add(72) as *const u32),
+            (std::ptr::read_unaligned(b.add(76) as *const u32) != 0) as u8,
         )
     };
     let aniso = if aniso_enable == 0 { 1.0 } else { raw_aniso };
@@ -12304,6 +12633,9 @@ pub unsafe extern "C" fn vkCreateSampler(
                     max_anisotropy: aniso,
                     min_lod, max_lod,
                     compare_enable, compare_op,
+                    lod_bias,
+                    border_color,
+                    unnormalized_coords,
                 }) {
                     Ok(id) => Some(id),
                     Err(_) => { sampler_create_failed = true; None }
@@ -13850,6 +14182,93 @@ pub unsafe extern "C" fn vkGetImageSubresourceLayout(
     put64(32, size);       // depthPitch
 }
 
+/// `vkGetImageSubresourceLayout2KHR` — `VK_KHR_maintenance5` / Vulkan 1.4 entry.
+#[no_mangle]
+pub unsafe extern "C" fn vkGetImageSubresourceLayout2KHR(
+    device:        VkDevice,
+    image:         u64,
+    p_subresource: *const c_void,
+    p_layout:      *mut c_void,
+) {
+    if device.is_null() || image == 0 || p_subresource.is_null() || p_layout.is_null() {
+        return;
+    }
+    // SAFETY: `p_subresource` points to `VkImageSubresource2KHR` and `p_layout` to writable `VkSubresourceLayout2KHR`.
+    let sub = unsafe { &*(p_subresource as *const ash::vk::ImageSubresource2KHR) };
+    // SAFETY: caller provides writable `VkSubresourceLayout2KHR`.
+    let out = unsafe { &mut *(p_layout as *mut ash::vk::SubresourceLayout2KHR) };
+    // SAFETY: delegates to `vkGetImageSubresourceLayout`.
+    unsafe {
+        vkGetImageSubresourceLayout(
+            device,
+            image,
+            (&sub.image_subresource as *const ash::vk::ImageSubresource).cast(),
+            (&mut out.subresource_layout as *mut ash::vk::SubresourceLayout).cast(),
+        );
+    }
+}
+
+/// `vkGetDeviceImageSubresourceLayoutKHR` — `VK_KHR_maintenance5` / Vulkan 1.4 entry.
+#[no_mangle]
+pub unsafe extern "C" fn vkGetDeviceImageSubresourceLayoutKHR(
+    _device:  VkDevice,
+    p_info:   *const c_void,
+    p_layout: *mut c_void,
+) {
+    if p_info.is_null() || p_layout.is_null() {
+        return;
+    }
+    // SAFETY: `p_info` points to a readable `VkDeviceImageSubresourceInfoKHR`.
+    let info = unsafe { &*(p_info as *const ash::vk::DeviceImageSubresourceInfoKHR) };
+    // SAFETY: `p_layout` points to a writable `VkSubresourceLayout2KHR`.
+    let out = unsafe { &mut *(p_layout as *mut ash::vk::SubresourceLayout2KHR) };
+    if info.p_create_info.is_null() {
+        out.subresource_layout = ash::vk::SubresourceLayout::default();
+        return;
+    }
+    // SAFETY: `p_create_info` points to a readable `VkImageCreateInfo`.
+    let ci = unsafe { &*info.p_create_info };
+    let mip = if info.p_subresource.is_null() {
+        0
+    } else {
+        // SAFETY: `p_subresource` points to a readable `VkImageSubresource2KHR`.
+        unsafe { &*info.p_subresource }.image_subresource.mip_level
+    };
+    let w = (ci.extent.width >> mip.min(31)).max(1) as u64;
+    let h = (ci.extent.height >> mip.min(31)).max(1) as u64;
+    let d = (ci.extent.depth >> mip.min(31)).max(1) as u64;
+    let bpp = bpp_for_vk_format(ci.format.as_raw() as u32).max(1) as u64;
+    let row_pitch = w * bpp;
+    let depth_pitch = row_pitch * h;
+    let size = depth_pitch * d;
+    out.subresource_layout = ash::vk::SubresourceLayout {
+        offset: 0,
+        size,
+        row_pitch,
+        array_pitch: size,
+        depth_pitch,
+    };
+}
+
+/// `vkGetRenderingAreaGranularityKHR` — `VK_KHR_maintenance5` / Vulkan 1.4 entry.
+#[no_mangle]
+pub unsafe extern "C" fn vkGetRenderingAreaGranularityKHR(
+    _device:               VkDevice,
+    _p_rendering_area_info: *const c_void,
+    p_granularity:         *mut c_void,
+) {
+    if p_granularity.is_null() {
+        return;
+    }
+    // SAFETY: `p_granularity` points to a writable `VkExtent2D`.
+    unsafe {
+        std::ptr::write_unaligned(
+            p_granularity as *mut ash::vk::Extent2D,
+            ash::vk::Extent2D { width: 1, height: 1 },
+        );
+    }
+}
+
 /// `vkCmdPipelineBarrier2` — Vulkan 1.3 mandatory barrier with
 /// VkDependencyInfo. Each contained barrier carries 64-bit stage
 /// and access masks (vs the 32-bit masks in the 1.0 variant) and
@@ -13982,18 +14401,18 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
         if !p_create_infos.is_null() {
             // SAFETY: Vulkan supplies create_info_count initialized infos.
             let info = &*(p_create_infos as *const ash::vk::ComputePipelineCreateInfo).add(i as usize);
-            let fail_on_compile = info
-                .flags
-                .contains(ash::vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
-            let early_return = info
-                .flags
-                .contains(ash::vk::PipelineCreateFlags::EARLY_RETURN_ON_FAILURE);
+            // SAFETY: `info.p_next` is null or a caller-owned pNext chain for this create call.
+            let flags2 = unsafe { extract_pipeline_create_flags2(info.p_next, info.flags.as_raw()) };
+            let fail_on_compile =
+                (flags2 & u64::from(ash::vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED.as_raw())) != 0;
+            let early_return =
+                (flags2 & u64::from(ash::vk::PipelineCreateFlags::EARLY_RETURN_ON_FAILURE.as_raw())) != 0;
             let prepared = match prepare_compute_stage(dev, info, strict) {
                 Ok(p) => p,
                 Err(e) => return e,
             };
             match prepared {
-                PreparedComputeStage::LiveReuse { key_hash, state_bytes } => {
+                PreparedComputeStage::LiveReuse { key_hash, shader_id, state_bytes } => {
                     if let Ok(mut pipelines) = dev.pipelines.lock() {
                         if let Some(existing_id) = pipelines.acquire_live(&key_hash) {
                             let alias_handle = dev
@@ -14060,7 +14479,7 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
                         id,
                         pipeline_cache,
                         key_hash,
-                        info,
+                        shader_id,
                         state_bytes,
                         strict,
                     ) {
@@ -14184,6 +14603,7 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
 enum PreparedComputeStage {
     LiveReuse {
         key_hash: [u8; 32],
+        shader_id: Option<aqueduct_gpu::ids::ResourceId>,
         state_bytes: Vec<u8>,
     },
     LocalOnly {
@@ -14255,18 +14675,15 @@ unsafe fn prepare_compute_stage(
         std::ffi::CStr::from_ptr(info.stage.p_name).to_bytes()
     };
     use ash::vk::Handle;
+    // SAFETY: `dev` and `info.stage` are live for this call.
+    let resolved_mod = unsafe { resolve_stage_shader_module(dev, &info.stage) };
     if dev.instance.as_ref().and_then(|i| i.client.as_ref()).is_none() {
         let mod_raw = info.stage.module.as_raw();
-        let fallback_hash = dev
-            .shaders
-            .lock()
-            .ok()
-            .and_then(|s| s.get(&mod_raw).map(|sh| sh.bytecode_hash))
-            .unwrap_or_else(|| {
-                let mut h = [0u8; 32];
-                h[..8].copy_from_slice(&mod_raw.to_le_bytes());
-                h
-            });
+        let fallback_hash = resolved_mod.map(|sh| sh.bytecode_hash).unwrap_or_else(|| {
+            let mut h = [0u8; 32];
+            h[..8].copy_from_slice(&mod_raw.to_le_bytes());
+            h
+        });
         let key_hash = residency::compute_pipeline_key_hash(&fallback_hash, entry_name, &spec_overrides);
         return Ok(PreparedComputeStage::LocalOnly { key_hash });
     }
@@ -14275,28 +14692,25 @@ unsafe fn prepare_compute_stage(
         || info.stage.stage != ash::vk::ShaderStageFlags::COMPUTE) {
         return Err(ash::vk::Result::ERROR_FEATURE_NOT_PRESENT.as_raw());
     }
-    let (cs_hash, local_size, ssbo_binding_count, workgroup_size, uses_barrier) = {
-        let shaders = dev.shaders.lock().map_err(|_| VK_ERROR_INITIALIZATION_FAILED)?;
-        let shader = shaders.get(&info.stage.module.as_raw());
-        let Some(shader) = shader.filter(|s| s.shader_id.is_some()) else {
-            if strict {
-                return Err(VK_ERROR_INITIALIZATION_FAILED);
-            }
-            let mut fallback_hash = shader.map(|s| s.bytecode_hash).unwrap_or([0u8; 32]);
-            if shader.is_none() {
-                fallback_hash[..8].copy_from_slice(&info.stage.module.as_raw().to_le_bytes());
-            }
-            let key_hash = residency::compute_pipeline_key_hash(&fallback_hash, entry_name, &spec_overrides);
-            return Ok(PreparedComputeStage::LocalOnly { key_hash });
-        };
-        (
-            shader.bytecode_hash,
-            shader.local_size,
-            shader.ssbo_binding_count,
-            shader.workgroup_size,
-            shader.uses_barrier,
-        )
+    let Some(shader) = resolved_mod.filter(|s| s.shader_id.is_some()) else {
+        if strict {
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        }
+        let mut fallback_hash = resolved_mod.map(|s| s.bytecode_hash).unwrap_or([0u8; 32]);
+        if resolved_mod.is_none() {
+            fallback_hash[..8].copy_from_slice(&info.stage.module.as_raw().to_le_bytes());
+        }
+        let key_hash = residency::compute_pipeline_key_hash(&fallback_hash, entry_name, &spec_overrides);
+        return Ok(PreparedComputeStage::LocalOnly { key_hash });
     };
+    let (cs_hash, shader_id, local_size, ssbo_binding_count, workgroup_size, uses_barrier) = (
+        shader.bytecode_hash,
+        shader.shader_id,
+        shader.local_size,
+        shader.ssbo_binding_count,
+        shader.workgroup_size,
+        shader.uses_barrier,
+    );
     let key_hash = residency::compute_pipeline_key_hash(&cs_hash, entry_name, &spec_overrides);
     let blob = aqueduct_gpu::Tier2ComputeStateBlob {
         local_size_x: local_size.map(|(x, _, _)| x).unwrap_or(1),
@@ -14308,7 +14722,7 @@ unsafe fn prepare_compute_stage(
         uses_barrier,
     };
     let state_bytes = postcard::to_allocvec(&blob).map_err(|_| VK_ERROR_INITIALIZATION_FAILED)?;
-    Ok(PreparedComputeStage::LiveReuse { key_hash, state_bytes })
+    Ok(PreparedComputeStage::LiveReuse { key_hash, shader_id, state_bytes })
 }
 
 // Legacy offline ICD instances keep local pipeline handles. A checked compute
@@ -14318,19 +14732,13 @@ unsafe fn submit_compute_stage(
     id: aqueduct_gpu::ids::ResourceId,
     pipeline_cache: u64,
     key_hash: [u8; 32],
-    info: &ash::vk::ComputePipelineCreateInfo,
+    shader_id: Option<aqueduct_gpu::ids::ResourceId>,
     state_bytes: Vec<u8>,
     strict: bool,
 ) -> Result<(), VkResult> {
     let Some(client) = dev.instance.as_ref().and_then(|i| i.client.as_ref()) else { return Ok(()); };
-    use ash::vk::Handle;
-    let cs_rid = {
-        let shaders = dev.shaders.lock().map_err(|_| VK_ERROR_INITIALIZATION_FAILED)?;
-        let shader = shaders.get(&info.stage.module.as_raw());
-        let Some(rid) = shader.and_then(|s| s.shader_id) else {
-            return if strict { Err(VK_ERROR_INITIALIZATION_FAILED) } else { Ok(()) };
-        };
-        rid
+    let Some(cs_rid) = shader_id else {
+        return if strict { Err(VK_ERROR_INITIALIZATION_FAILED) } else { Ok(()) };
     };
     let cached_blob = if pipeline_cache != 0 {
         dev.pipeline_caches.lock().ok().and_then(|c| {
@@ -19264,13 +19672,13 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
         let t0 = std::time::Instant::now();
         // SAFETY: `p_create_infos` holds `create_info_count` entries bounded by MAX_SUBMIT_COUNT.
         let info = unsafe { &*infos.add(i) };
-        let fail_on_compile = info
-            .flags
-            .contains(ash::vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
-        let early_return = info
-            .flags
-            .contains(ash::vk::PipelineCreateFlags::EARLY_RETURN_ON_FAILURE);
-        let is_library = (info.flags.as_raw() & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0;
+        // SAFETY: `info.p_next` is null or a caller-owned pNext chain for this create call.
+        let flags2 = unsafe { extract_pipeline_create_flags2(info.p_next, info.flags.as_raw()) };
+        let fail_on_compile =
+            (flags2 & u64::from(ash::vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED.as_raw())) != 0;
+        let early_return =
+            (flags2 & u64::from(ash::vk::PipelineCreateFlags::EARLY_RETURN_ON_FAILURE.as_raw())) != 0;
+        let is_library = (flags2 & u64::from(VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) != 0;
         if info.stage_count > residency::MAX_RT_STAGES || info.group_count > residency::MAX_RT_GROUPS {
             rollback(dev, &created, p_pipelines, create_info_count);
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -19303,12 +19711,9 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
             Vec<(u32, u32)>,
         )> = Vec::with_capacity(stages_slice.len());
         {
-            let Ok(shaders_map) = dev.shaders.lock() else {
-                rollback(dev, &created, p_pipelines, create_info_count);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            };
             for s in stages_slice {
-                let entry = shaders_map.get(&s.module.as_raw());
+                // SAFETY: `dev` and `s` are live for this call; no lock held across inline module creation.
+                let entry = unsafe { resolve_stage_shader_module(dev, s) };
                 let sh_hash = entry.map(|m| m.bytecode_hash).unwrap_or_else(|| {
                     let mut h = [0u8; 32];
                     h[..8].copy_from_slice(&s.module.as_raw().to_le_bytes());
@@ -19325,7 +19730,6 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
                 let spec_overrides = match unsafe { extract_spec_overrides(s.p_specialization_info) } {
                     Ok(v) => v,
                     Err(e) => {
-                        drop(shaders_map);
                         rollback(dev, &created, p_pipelines, create_info_count);
                         return e;
                     }
@@ -19344,7 +19748,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
                 intersection_shader: g.intersection_shader,
             })
             .collect();
-        let mut merged_flags = info.flags.as_raw() & !VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        let mut merged_flags = (flags2 as u32) & !VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
         let mut merged_max_recursion = info.max_pipeline_ray_recursion_depth;
 
         if !info.p_library_info.is_null() {
@@ -36243,6 +36647,402 @@ devices: Vec::new(),
             vkDestroyImageView(dev, view, std::ptr::null());
             vkDestroyImage(dev, img, std::ptr::null());
             vkDestroyCommandPool(dev, cp, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn wave41_extensions_list_restart_maint4_maint5_depth_clip_provoking_vertex_and_map_memory2() {
+        use ash::vk::{self, Handle};
+
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: true,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            extended_cmds: true,
+            gpu_queries: true,
+            timeline_semaphore: true,
+            draw_indirect_count: true,
+            shader_i64_f16: true,
+            shader_i8_i16_dot: true,
+            msaa_4x: true,
+            bc_formats: false,
+            multiview_subpass: true,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let mut pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&mut pd as *mut AtriumPhysicalDevice).cast();
+
+        // 1. All 8 Wave 41 device extensions advertised under full_graphics.
+        let dev_exts = unsafe { device_extensions_for(phys) };
+        let ext_names: Vec<&str> = dev_exts
+            .iter()
+            .map(|(n, _)| CStr::from_bytes_with_nul(n).unwrap().to_str().unwrap())
+            .collect();
+        for wanted in [
+            "VK_EXT_primitive_topology_list_restart",
+            "VK_KHR_maintenance4",
+            "VK_KHR_maintenance5",
+            "VK_EXT_depth_clip_enable",
+            "VK_EXT_depth_clip_control",
+            "VK_EXT_provoking_vertex",
+            "VK_KHR_map_memory2",
+            "VK_EXT_host_query_reset",
+        ] {
+            assert!(ext_names.contains(&wanted), "missing device extension {wanted}");
+        }
+
+        // 2. vkGetPhysicalDeviceFeatures2 & vkGetPhysicalDeviceProperties2.
+        let mut lr_f = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
+        let mut m4_f = vk::PhysicalDeviceMaintenance4Features::default();
+        let mut m5_f = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+        let mut dc_en_f = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+        let mut dc_ctrl_f = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default();
+        let mut pv_f = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default();
+        let mut hq_f = vk::PhysicalDeviceHostQueryResetFeatures::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut lr_f)
+            .push_next(&mut m4_f)
+            .push_next(&mut m5_f)
+            .push_next(&mut dc_en_f)
+            .push_next(&mut dc_ctrl_f)
+            .push_next(&mut pv_f)
+            .push_next(&mut hq_f);
+        unsafe { vkGetPhysicalDeviceFeatures2(phys, &mut f2 as *mut _ as *mut c_void) };
+        assert_eq!(lr_f.primitive_topology_list_restart, VK_TRUE);
+        assert_eq!(lr_f.primitive_topology_patch_list_restart, VK_FALSE);
+        assert_eq!(m4_f.maintenance4, VK_TRUE);
+        assert_eq!(m5_f.maintenance5, VK_TRUE);
+        assert_eq!(dc_en_f.depth_clip_enable, VK_TRUE);
+        assert_eq!(dc_ctrl_f.depth_clip_control, VK_TRUE);
+        assert_eq!(pv_f.provoking_vertex_last, VK_TRUE);
+        assert_eq!(pv_f.transform_feedback_preserves_provoking_vertex, VK_FALSE);
+        assert_eq!(hq_f.host_query_reset, VK_TRUE);
+
+        let mut m5_p = vk::PhysicalDeviceMaintenance5PropertiesKHR::default();
+        let mut pv_p = vk::PhysicalDeviceProvokingVertexPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut m5_p)
+            .push_next(&mut pv_p);
+        unsafe { vkGetPhysicalDeviceProperties2(phys, &mut p2 as *mut _ as *mut c_void) };
+        assert_eq!(m5_p.depth_stencil_swizzle_one_support, VK_TRUE);
+        assert_eq!(m5_p.polygon_mode_point_size, VK_TRUE);
+        assert_eq!(pv_p.provoking_vertex_mode_per_pipeline, VK_TRUE);
+        assert_eq!(pv_p.transform_feedback_preserves_triangle_fan_provoking_vertex, VK_FALSE);
+
+        // 3. vkCreateDevice rejects unsupported feature bits and accepts supported ones.
+        let qci = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(&[1.0]);
+        let exts: [*const i8; 8] = [
+            c"VK_EXT_primitive_topology_list_restart".as_ptr(),
+            c"VK_KHR_maintenance4".as_ptr(),
+            c"VK_KHR_maintenance5".as_ptr(),
+            c"VK_EXT_depth_clip_enable".as_ptr(),
+            c"VK_EXT_depth_clip_control".as_ptr(),
+            c"VK_EXT_provoking_vertex".as_ptr(),
+            c"VK_KHR_map_memory2".as_ptr(),
+            c"VK_EXT_host_query_reset".as_ptr(),
+        ];
+
+        let mut bad_lr_f = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default()
+            .primitive_topology_patch_list_restart(true);
+        let bad_lr_ci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&exts)
+            .push_next(&mut bad_lr_f);
+        let mut bad_dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, &bad_lr_ci as *const _ as *const c_void, std::ptr::null(), &mut bad_dev) },
+            VK_ERROR_FEATURE_NOT_PRESENT
+        );
+
+        let mut bad_pv_f = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default()
+            .transform_feedback_preserves_provoking_vertex(true);
+        let bad_pv_ci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&exts)
+            .push_next(&mut bad_pv_f);
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, &bad_pv_ci as *const _ as *const c_void, std::ptr::null(), &mut bad_dev) },
+            VK_ERROR_FEATURE_NOT_PRESENT
+        );
+
+        let mut d_lr_f = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default()
+            .primitive_topology_list_restart(true);
+        let mut d_m4_f = vk::PhysicalDeviceMaintenance4Features::default().maintenance4(true);
+        let mut d_m5_f = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
+        let mut d_dc_en_f = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(true);
+        let mut d_dc_ctrl_f = vk::PhysicalDeviceDepthClipControlFeaturesEXT::default().depth_clip_control(true);
+        let mut d_pv_f = vk::PhysicalDeviceProvokingVertexFeaturesEXT::default().provoking_vertex_last(true);
+        let mut d_hq_f = vk::PhysicalDeviceHostQueryResetFeatures::default().host_query_reset(true);
+        let mut ci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&exts)
+            .push_next(&mut d_lr_f)
+            .push_next(&mut d_m4_f)
+            .push_next(&mut d_m5_f)
+            .push_next(&mut d_dc_en_f)
+            .push_next(&mut d_dc_ctrl_f)
+            .push_next(&mut d_pv_f)
+            .push_next(&mut d_hq_f);
+        let _ = &mut ci;
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, &ci as *const _ as *const c_void, std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        // 4. Proc lookup & live calls for MapMemory2, BindIndexBuffer2, ImageSubresourceLayout2,
+        //    DeviceImageSubresourceLayout, GetRenderingAreaGranularity, BufferUsageFlags2.
+        for sym in [
+            c"vkMapMemory2KHR",
+            c"vkUnmapMemory2KHR",
+            c"vkCmdBindIndexBuffer2KHR",
+            c"vkGetImageSubresourceLayout2KHR",
+            c"vkGetDeviceImageSubresourceLayoutKHR",
+            c"vkGetRenderingAreaGranularityKHR",
+        ] {
+            assert!(
+                unsafe { vkGetDeviceProcAddr(dev, sym.as_ptr()) }.is_some(),
+                "missing device proc {:?}",
+                sym
+            );
+        }
+
+        let mut mem: u64 = 0;
+        let mem_ai = vk::MemoryAllocateInfo::default().allocation_size(256).memory_type_index(0);
+        assert_eq!(unsafe { vkAllocateMemory(dev, &mem_ai as *const _ as *const _, std::ptr::null(), &mut mem) }, VK_SUCCESS);
+        let map_info = vk::MemoryMapInfoKHR::default()
+            .memory(vk::DeviceMemory::from_raw(mem))
+            .offset(16)
+            .size(64);
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkMapMemory2KHR(dev, &map_info as *const _ as *const _, &mut mapped) },
+            VK_SUCCESS
+        );
+        assert!(!mapped.is_null());
+        unsafe { std::ptr::write_bytes(mapped as *mut u8, 0xAB, 64) };
+        let unmap_info = vk::MemoryUnmapInfoKHR::default().memory(vk::DeviceMemory::from_raw(mem));
+        assert_eq!(
+            unsafe { vkUnmapMemory2KHR(dev, &unmap_info as *const _ as *const _) },
+            VK_SUCCESS
+        );
+
+        let mut usage2 = vk::BufferUsageFlags2CreateInfoKHR::default()
+            .usage(vk::BufferUsageFlags2KHR::STORAGE_BUFFER | vk::BufferUsageFlags2KHR::TRANSFER_SRC);
+        let mut buf_ci = vk::BufferCreateInfo::default().size(128).push_next(&mut usage2);
+        let _ = &mut buf_ci;
+        let mut buf: u64 = 0;
+        assert_eq!(unsafe { vkCreateBuffer(dev, &buf_ci as *const _ as *const _, std::ptr::null(), &mut buf) }, VK_SUCCESS);
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+        let expected_usage = (vk::BufferUsageFlags2KHR::STORAGE_BUFFER | vk::BufferUsageFlags2KHR::TRANSFER_SRC).as_raw() as u32;
+        {
+            let mut bufs = dev_ref.buffers.lock().unwrap();
+            let b = bufs.get_mut(&buf).unwrap();
+            assert_eq!(b.usage, expected_usage);
+            b.buffer_id = Some(aqueduct_gpu::ids::ResourceId(55));
+        }
+
+        let mut img: u64 = 0;
+        let img_ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: 8, height: 4, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST);
+        assert_eq!(unsafe { vkCreateImage(dev, &img_ci as *const _ as *const _, std::ptr::null(), &mut img) }, VK_SUCCESS);
+        let sub2 = vk::ImageSubresource2KHR::default().image_subresource(vk::ImageSubresource {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            array_layer: 0,
+        });
+        let mut lay2 = vk::SubresourceLayout2KHR::default();
+        unsafe { vkGetImageSubresourceLayout2KHR(dev, img, &sub2 as *const _ as *const _, &mut lay2 as *mut _ as *mut _) };
+        assert_eq!(lay2.subresource_layout.row_pitch, 8 * 4);
+        assert_eq!(lay2.subresource_layout.size, 8 * 4 * 4);
+
+        let dev_img_info = vk::DeviceImageSubresourceInfoKHR::default()
+            .create_info(&img_ci)
+            .subresource(&sub2);
+        let mut dev_lay2 = vk::SubresourceLayout2KHR::default();
+        unsafe { vkGetDeviceImageSubresourceLayoutKHR(dev, &dev_img_info as *const _ as *const _, &mut dev_lay2 as *mut _ as *mut _) };
+        assert_eq!(dev_lay2.subresource_layout.row_pitch, 8 * 4);
+        assert_eq!(dev_lay2.subresource_layout.size, 8 * 4 * 4);
+
+        let ra_info = vk::RenderingAreaInfoKHR::default();
+        let mut gran = vk::Extent2D::default();
+        unsafe { vkGetRenderingAreaGranularityKHR(dev, &ra_info as *const _ as *const _, &mut gran as *mut _ as *mut _) };
+        assert_eq!(gran, vk::Extent2D { width: 1, height: 1 });
+
+        let mut cp: u64 = 0;
+        let cp_ci = vk::CommandPoolCreateInfo::default();
+        assert_eq!(unsafe { vkCreateCommandPool(dev, &cp_ci as *const _ as *const _, std::ptr::null(), &mut cp) }, VK_SUCCESS);
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        let cb_ai = vk::CommandBufferAllocateInfo::default().command_pool(vk::Handle::from_raw(cp)).command_buffer_count(1);
+        assert_eq!(unsafe { vkAllocateCommandBuffers(dev, &cb_ai as *const _ as *const _, &mut cb) }, VK_SUCCESS);
+        let bi = vk::CommandBufferBeginInfo::default();
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, &bi as *const _ as *const _) }, VK_SUCCESS);
+        unsafe { vkCmdBindIndexBuffer2KHR(cb, buf, 16, 32, vk::IndexType::UINT16.as_raw() as u32) };
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+        let cb_ref = unsafe { &*(cb as *const AtriumCommandBuffer) };
+        let mut dec = aqueduct_gpu::frame::FrameDecoder::new(cb_ref.frame.as_bytes());
+        let mut saw_ib2 = false;
+        while let Some((op, body)) = dec.next().unwrap() {
+            if op == aqueduct_gpu::opcodes::FrameOp::BindIndexBuf {
+                let ib = aqueduct_gpu::BindIndexBufCmd::from_bytes(body).unwrap();
+                if ib.index_type == aqueduct_gpu::IndexType::Uint16 && ib.offset == 16 && ib.buffer_id == 55 {
+                    saw_ib2 = true;
+                }
+            }
+        }
+        assert!(saw_ib2, "vkCmdBindIndexBuffer2KHR must encode BindIndexBufCmd");
+
+        // 5. PipelineCreateFlags2CreateInfoKHR, inline ShaderModuleCreateInfo (gfx + compute, zero leak),
+        //    and Tier2PipelineStateBlob extraction of depth_clip_enable, provoking_vertex_last, negative_one_to_one.
+        let mut f2_ci = vk::PipelineCreateFlags2CreateInfoKHR::default()
+            .flags(vk::PipelineCreateFlags2KHR::FAIL_ON_PIPELINE_COMPILE_REQUIRED);
+        let gp_flags = unsafe {
+            extract_pipeline_create_flags2(&mut f2_ci as *mut _ as *mut c_void, 0)
+        };
+        assert_eq!(gp_flags, vk::PipelineCreateFlags2KHR::FAIL_ON_PIPELINE_COMPILE_REQUIRED.as_raw());
+
+        let vs_words: [u32; 5] = [0x07230203, 0x00010000, 0, 1, 0];
+        let cs_words: [u32; 5] = [0x07230203, 0x00010000, 0, 3, 0];
+        let shaders_before = dev_ref.shaders.lock().unwrap().len();
+        let mut inline_vs = vk::ShaderModuleCreateInfo::default().code(&vs_words);
+        let mut inline_cs = vk::ShaderModuleCreateInfo::default().code(&cs_words);
+
+        let mut inline_vs_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .name(c"main")
+            .push_next(&mut inline_vs);
+        let _ = &mut inline_vs_stage;
+        let resolved_vs = unsafe { resolve_stage_shader_module(dev_ref, &inline_vs_stage) }
+            .expect("resolve_stage_shader_module must resolve inline VkShaderModuleCreateInfo");
+        let empty_stage_mod = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .name(c"main");
+        assert!(unsafe { resolve_stage_shader_module(dev_ref, &empty_stage_mod) }.is_none());
+        assert_ne!(resolved_vs.bytecode_hash, [0u8; 32]);
+
+        dev_ref.shaders.lock().unwrap().insert(
+            21,
+            AtriumShaderModule {
+                shader_id: Some(aqueduct_gpu::ids::ResourceId(77)),
+                bytecode_hash: [0x77; 32],
+                local_size: None,
+                ssbo_binding_count: 0,
+                workgroup_size: 1,
+                uses_barrier: false,
+                vs_varying_bytes: 0,
+                uses_implicit_lod: false,
+                uses_derivatives: false,
+                writes_frag_depth: false,
+            },
+        );
+        dev_ref.shaders.lock().unwrap().insert(
+            22,
+            AtriumShaderModule {
+                shader_id: Some(aqueduct_gpu::ids::ResourceId(78)),
+                bytecode_hash: [0x78; 32],
+                local_size: None,
+                ssbo_binding_count: 0,
+                workgroup_size: 1,
+                uses_barrier: false,
+                vs_varying_bytes: 0,
+                uses_implicit_lod: false,
+                uses_derivatives: false,
+                writes_frag_depth: false,
+            },
+        );
+        let shaders_with_preloaded = dev_ref.shaders.lock().unwrap().len();
+        assert_eq!(shaders_with_preloaded, shaders_before + 2, "inline VS resolution must not leak handles");
+
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vk::ShaderModule::from_raw(21))
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(vk::ShaderModule::from_raw(22))
+                .name(c"main"),
+        ];
+        let mut dc_en = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default().depth_clip_enable(false);
+        let mut pv_state = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
+            .provoking_vertex_mode(vk::ProvokingVertexModeEXT::LAST_VERTEX);
+        let mut rast = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(true)
+            .push_next(&mut dc_en)
+            .push_next(&mut pv_state);
+        let _ = &mut rast;
+        let mut dcc = vk::PipelineViewportDepthClipControlCreateInfoEXT::default().negative_one_to_one(true);
+        let mut vp = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1)
+            .push_next(&mut dcc);
+        let _ = &mut vp;
+        let vi_ci = vk::PipelineVertexInputStateCreateInfo::default();
+        let gp_ci = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vi_ci)
+            .rasterization_state(&rast)
+            .viewport_state(&vp);
+        let (_, blob_bytes, _) = unsafe { build_tier2_pipeline_blob(dev_ref, &gp_ci) }
+            .expect("Wave 41 raster/viewport state extraction");
+        let blob: aqueduct_gpu::Tier2PipelineStateBlob = postcard::from_bytes(&blob_bytes).unwrap();
+        let raster = blob.raster.expect("Wave 41 raster state present");
+        assert_eq!(raster.depth_clip_enable, Some(false));
+        assert!(raster.provoking_vertex_last);
+        assert!(blob.negative_one_to_one);
+
+        let mut cp_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .name(c"main")
+            .push_next(&mut inline_cs);
+        let _ = &mut cp_stage;
+        let comp_ci = vk::ComputePipelineCreateInfo::default().stage(cp_stage);
+        let prepared = unsafe { prepare_compute_stage(dev_ref, &comp_ci, false) }
+            .expect("inline compute ShaderModuleCreateInfo");
+        let PreparedComputeStage::LocalOnly { key_hash } = prepared else {
+            panic!("offline device must return LocalOnly");
+        };
+        let empty_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .name(c"main");
+        let empty_prepared = unsafe {
+            prepare_compute_stage(dev_ref, &vk::ComputePipelineCreateInfo::default().stage(empty_stage), false)
+        }
+        .unwrap();
+        let PreparedComputeStage::LocalOnly { key_hash: empty_hash } = empty_prepared else {
+            panic!("offline device must return LocalOnly");
+        };
+        assert_ne!(key_hash, empty_hash, "inline compute SPIR-V must contribute to key_hash");
+        assert_eq!(dev_ref.shaders.lock().unwrap().len(), shaders_with_preloaded, "inline ShaderModuleCreateInfo must not leak shader handles");
+
+        unsafe {
+            vkDestroyCommandPool(dev, cp, std::ptr::null());
+            vkDestroyImage(dev, img, std::ptr::null());
+            vkDestroyBuffer(dev, buf, std::ptr::null());
+            vkFreeMemory(dev, mem, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
         }
     }

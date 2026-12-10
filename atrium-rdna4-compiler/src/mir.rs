@@ -628,8 +628,12 @@ impl MI {
                     v.push((x, false, dw));
                 }
             }
-            MI::Sample { vdst, vaddr, rsrc, samp, dmask, addr_count, .. } => {
-                let dw = (*dmask).count_ones().clamp(1, 4) as u8;
+            MI::Sample { name, vdst, vaddr, rsrc, samp, dmask, addr_count, .. } => {
+                let dw = if name.starts_with("IMAGE_GATHER4") {
+                    4u8
+                } else {
+                    (*dmask).count_ones().clamp(1, 4) as u8
+                };
                 v.push((vdst, true, dw));
                 v.push((vaddr, false, *addr_count));
                 v.push((rsrc, false, 8));

@@ -314,9 +314,14 @@ impl<'a> V<'a> {
             | Op::IgnoreIntersection
             | Op::TerminateRay => true,
             Op::Deriv(_, a) => ty(*a) == Ty::F32 && res == Some(Ty::F32),
-            Op::ImageSample { coord, dim, .. } => image_coord_ok(ty(*coord), *dim) && matches!(res, Some(Ty::V(Scalar::F32, 4))),
-            Op::ImageSampleBias { coord, bias, dim, .. } => image_coord_ok(ty(*coord), *dim) && ty(*bias) == Ty::F32 && matches!(res, Some(Ty::V(Scalar::F32, 4))),
-            Op::ImageSampleLod { coord, lod, dim, .. } => image_coord_ok(ty(*coord), *dim) && ty(*lod) == Ty::F32 && matches!(res, Some(Ty::V(Scalar::F32, 4))),
+            Op::ImageSample { coord, dim, .. } => image_coord_ok(ty(*coord), *dim) && matches!(res, Some(Ty::V(Scalar::F32 | Scalar::I32, 4))),
+            Op::ImageSampleBias { coord, bias, dim, .. } => image_coord_ok(ty(*coord), *dim) && ty(*bias) == Ty::F32 && matches!(res, Some(Ty::V(Scalar::F32 | Scalar::I32, 4))),
+            Op::ImageSampleLod { coord, lod, dim, .. } => image_coord_ok(ty(*coord), *dim) && ty(*lod) == Ty::F32 && matches!(res, Some(Ty::V(Scalar::F32 | Scalar::I32, 4))),
+            Op::ImageGather { coord, component, dim, .. } => {
+                image_coord_ok(ty(*coord), *dim)
+                    && *component < 4
+                    && matches!(res, Some(Ty::V(Scalar::F32 | Scalar::I32, 4)))
+            }
             Op::ImageSampleDref { coord, dref, lod, dim, .. } => {
                 image_coord_ok(ty(*coord), *dim) && ty(*dref) == Ty::F32 && lod.map_or(true, |l| ty(l) == Ty::F32) && res == Some(Ty::F32)
             }
@@ -492,7 +497,7 @@ impl<'a> V<'a> {
                 let res_ok = if dref.is_some() {
                     res == Some(Ty::F32)
                 } else {
-                    matches!(res, Some(Ty::V(Scalar::F32, 4)))
+                    matches!(res, Some(Ty::V(Scalar::F32 | Scalar::I32, 4)))
                 };
                 src_ok
                     && image_coord_ok(ty(*coord), *dim)

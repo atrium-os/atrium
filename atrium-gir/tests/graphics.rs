@@ -232,3 +232,105 @@ fn wave35_shader_record_matrices_lower_to_gir() {
         assert_eq!(gir_fn.incoming_ray_payload, Some(0));
     }
 }
+
+#[test]
+fn wave41_int_sample_lod_and_image_gather_lower_and_verify() {
+    use atrium_gir::*;
+    use atrium_spv_ir as s;
+
+    let mut blk = std::collections::HashMap::new();
+    let si_val = s::Value { id: s::ValueId(1), ty: s::Type::SampledImage(s::ImageDimensionality::Dim2D) };
+    let u0 = s::Value { id: s::ValueId(2), ty: s::Type::F32 };
+    let u1 = s::Value { id: s::ValueId(3), ty: s::Type::F32 };
+    let uv = s::Value { id: s::ValueId(4), ty: s::Type::Vec2(s::VecElement::F32) };
+    let comp = s::Value { id: s::ValueId(5), ty: s::Type::I32 };
+    let g_res = s::Value { id: s::ValueId(6), ty: s::Type::Vec4(s::VecElement::I32) };
+    let g_elem = s::Value { id: s::ValueId(7), ty: s::Type::I32 };
+    let ptr_pay = s::Type::Pointer(s::StorageClass::IncomingRayPayload, Box::new(s::Type::I32));
+    let pay_val = s::Value { id: s::ValueId(8), ty: ptr_pay };
+
+    let insts = vec![
+        s::Inst { result: Some(si_val.clone()), op: s::Op::ImageHandle { set: 0, binding: 0 }, source_spirv_offset: 0 },
+        s::Inst { result: Some(u0.clone()), op: s::Op::ConstFloat { value: 0.5, kind: s::FloatKind::F32 }, source_spirv_offset: 4 },
+        s::Inst { result: Some(u1.clone()), op: s::Op::ConstFloat { value: 0.5, kind: s::FloatKind::F32 }, source_spirv_offset: 8 },
+        s::Inst { result: Some(uv.clone()), op: s::Op::ConstVec(vec![u0, u1]), source_spirv_offset: 12 },
+        s::Inst { result: Some(comp.clone()), op: s::Op::ConstInt { value: 2, kind: s::IntKind::I32 }, source_spirv_offset: 16 },
+        s::Inst { result: Some(g_res.clone()), op: s::Op::ImageGather { sampled_image: si_val, coord: uv, component: comp }, source_spirv_offset: 20 },
+        s::Inst { result: Some(g_elem.clone()), op: s::Op::VectorExtract { vector: g_res, index: 0 }, source_spirv_offset: 24 },
+        s::Inst { result: None, op: s::Op::Store { ptr: pay_val, value: g_elem }, source_spirv_offset: 28 },
+        s::Inst { result: None, op: s::Op::Return, source_spirv_offset: 32 },
+    ];
+    blk.insert(s::BlockId(0), s::Block { id: s::BlockId(0), kind: s::BlockKind::Linear, insts });
+    let spv_mod = s::Module {
+        push_constants_size: 0,
+        uniforms: vec![],
+        vertex_inputs: vec![],
+        varyings: vec![],
+        entry_points: vec![s::EntryPoint {
+            name: "main".into(),
+            stage: s::ShaderStage::ClosestHit,
+            function_index: 0,
+        }],
+        functions: vec![s::Function {
+            name: "main".into(),
+            stage: s::ShaderStage::ClosestHit,
+            params: vec![],
+            return_type: s::Type::Void,
+            entry_block: s::BlockId(0),
+            blocks: blk,
+            ssbo_bindings: Default::default(),
+            ubo_bindings: Default::default(),
+            output_varying_byte_offset: Default::default(),
+            input_varying_byte_offset: Default::default(),
+            frag_depth_output: None,
+            sample_mask_output: None,
+            varying_output_bytes: 0,
+            scratch_bytes: 0,
+            descriptor_arrays: vec![],
+            local_size: None,
+            workgroup_size: 0,
+            workgroup_var_offset: Default::default(),
+        }],
+    };
+    let mut gir_fn = atrium_gir::build::build(&spv_mod, 0).expect("ImageGather GIR build");
+    atrium_gir::passes::optimize(&mut gir_fn);
+    atrium_gir::verify::verify(&gir_fn).expect("ImageGather GIR verify");
+    let text = format!("{gir_fn}");
+    assert!(text.contains("image_gather.Dim2D"), "{text}");
+
+    // Integer ImageSampleLod on Cube also verifies cleanly.
+    let mut cf = Function {
+        name: "int_cube_lod".into(),
+        stage: Stage::Fragment,
+        inputs: vec![],
+        outputs: vec![Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::I32, 4) }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let fz = cf.new_value(Ty::F32);
+    let fo = cf.new_value(Ty::F32);
+    let uvw = cf.new_value(Ty::V(Scalar::F32, 3));
+    let iv = cf.new_value(Ty::V(Scalar::I32, 4));
+    cf.body = vec![
+        Node::Inst(Inst { result: Some(fz), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(fo), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(uvw), op: Op::Construct(vec![fz, fz, fo]) }),
+        Node::Inst(Inst {
+            result: Some(iv),
+            op: Op::ImageSampleLod { image: (0, 0), sampler: (0, 0), coord: uvw, lod: fz, dim: ImageDim::Cube },
+        }),
+        Node::Inst(Inst { result: None, op: Op::Export(vec![iv]) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+    atrium_gir::verify::verify(&cf).expect("integer ImageSampleLod Cube must verify");
+}

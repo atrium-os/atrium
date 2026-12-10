@@ -1910,6 +1910,32 @@ impl<'a> Builder<'a> {
                     Val::V(self.emit(r, rt()?, Op::ImageSampleDref { image, sampler, coord: c, dref: d, lod: Some(l), dim }))
                 }
             }
+            S::ImageGather { sampled_image, coord, component } => {
+                let dim = Self::image_dim(&sampled_image.ty)?;
+                let c = self.val(coord)?;
+                let comp_v = self.val(component)?;
+                let comp = self
+                    .consts
+                    .iter()
+                    .find_map(|(&(bits, ty), &vid)| (vid == comp_v && ty == Ty::I32).then_some(bits))
+                    .ok_or_else(|| {
+                        BuildError::Unsupported("ImageGather with non-constant component".into())
+                    })?;
+                if comp > 3 {
+                    return malformed("ImageGather component out of range 0..=3");
+                }
+                if matches!(self.vals.get(&sampled_image.id), Some(Val::SampledImageDyn(..))) {
+                    return Err(BuildError::Unsupported(
+                        "ImageGather on indexed sampled image array".into(),
+                    ));
+                }
+                let (image, sampler) = self.sampled_image_handle(sampled_image)?;
+                Val::V(self.emit(
+                    r,
+                    rt()?,
+                    Op::ImageGather { image, sampler, coord: c, component: comp as u8, dim },
+                ))
+            }
             S::ImageRead { image, coord } => {
                 let dim = Self::image_load_dim(&image.ty)?;
                 if dim.is_subpass() && self.out.stage != Stage::Fragment {

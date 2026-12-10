@@ -124,10 +124,16 @@ fn sampler_create_roundtrip() {
         max_lod: 1000.0,
         compare_enable: 0,
         compare_op: 0,
+        lod_bias: -0.5,
+        border_color: 4,
+        unnormalized_coords: 1,
     };
     let r: SamplerCreatePayload = roundtrip(&p);
     assert_eq!(r.max_anisotropy, 16.0);
     assert_eq!(r.address_modes, [0, 0, 0]);
+    assert_eq!(r.lod_bias, -0.5);
+    assert_eq!(r.border_color, 4);
+    assert_eq!(r.unnormalized_coords, 1);
 }
 
 #[test]
@@ -400,6 +406,7 @@ fn bda_and_rt_payloads_roundtrip() {
         level_count: 3,
         base_array_layer: 0,
         layer_count: 6,
+        components: [1, 4, 5, 6],
     };
     assert_eq!(roundtrip(&img_view), img_view);
     let img_view_3d = ImageViewCreatePayload {
@@ -411,6 +418,7 @@ fn bda_and_rt_payloads_roundtrip() {
         level_count: 1,
         base_array_layer: 0,
         layer_count: 1,
+        components: [0; 4],
     };
     assert_eq!(roundtrip(&img_view_3d), img_view_3d);
     let img_view_destroy = ImageViewDestroyPayload {

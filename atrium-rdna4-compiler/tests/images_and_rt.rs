@@ -4716,3 +4716,171 @@ fn dynamic_accel_array_and_bda_ray_query_compile() {
     assert!(text.contains("V_READFIRSTLANE_B32"), "expected waterfall readfirstlane:\n{text}");
     assert!(text.contains("S_LOAD_B32"), "expected S_LOAD_B32 root node fetch:\n{text}");
 }
+
+#[test]
+fn wave41_rt_shader_record_i64_and_int_sample_gather_compile() {
+    // 1. ShaderRecordBuffer I64 load uses ConstI64(0) in fallback branches and verifies cleanly.
+    let mut rg = Function {
+        name: "rg_srb64".into(),
+        stage: Stage::RayGeneration,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 1)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let z = rg.new_value(Ty::I32);
+    let m0 = rg.new_value(Ty::I32);
+    let mask = rg.new_value(Ty::I32);
+    let f0 = rg.new_value(Ty::F32);
+    let f1 = rg.new_value(Ty::F32);
+    let orig = rg.new_value(Ty::V(Scalar::F32, 3));
+    let dir = rg.new_value(Ty::V(Scalar::F32, 3));
+    let pay_z = rg.new_value(Ty::I64);
+    let pay_out = rg.new_value(Ty::I64);
+    rg.body = vec![
+        Node::Inst(Inst { result: Some(z), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(m0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(mask), op: Op::Const(0xff) }),
+        Node::Inst(Inst { result: Some(f0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(f1), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(orig), op: Op::Construct(vec![f0, f0, f0]) }),
+        Node::Inst(Inst { result: Some(dir), op: Op::Construct(vec![f0, f0, f1]) }),
+        Node::Inst(Inst { result: Some(pay_z), op: Op::ConstI64(0) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), z, pay_z) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::TraceRay {
+                accel: (0, 0),
+                ray_flags: z,
+                cull_mask: mask,
+                sbt_offset: z,
+                sbt_stride: z,
+                miss_index: m0,
+                origin: orig,
+                t_min: f0,
+                direction: dir,
+                t_max: f1,
+                payload: 0,
+            },
+        }),
+        Node::Inst(Inst { result: Some(pay_out), op: Op::Load(Space::RayPayload(0), z) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, z, pay_out) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let mut ch = Function {
+        name: "ch_srb64".into(),
+        stage: Stage::ClosestHit,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let cz2 = ch.new_value(Ty::I32);
+    let srb64 = ch.new_value(Ty::I64);
+    ch.body = vec![
+        Node::Inst(Inst { result: Some(cz2), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(srb64), op: Op::Load(Space::ShaderRecordBuffer, cz2) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::RayPayload(0), cz2, srb64) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+
+    let desc = RtPipelineDesc {
+        raygen: &rg,
+        miss: &[],
+        hit_groups: &[RtHitGroup { closest_hit: Some(&ch), any_hit: None, intersection: None }],
+        callables: &[],
+        sbt: RtSbtConfig {
+            sbt_buffer: Some((0, 2)),
+            miss_offset: 0,
+            miss_stride: 32,
+            hit_offset: 32,
+            hit_stride: 64,
+            callable_offset: 0,
+            callable_stride: 0,
+            handle_size: 32,
+            pipeline_ray_flags: 0,
+        },
+    };
+    let linked = link_rt_uber_gir(&desc).expect("RT uber link with I64 ShaderRecordBuffer");
+    atrium_gir::verify::verify(&linked).expect("linked I64 ShaderRecordBuffer GIR must verify");
+    let rt_bin = compile_rt_uber_kernel(&desc, &Options::default()).expect("RT uber compile");
+    let _ = decode_all(&rt_bin.code);
+
+    // 2. Fragment shader with integer ImageSampleLod (Cube) + ImageGather (comp=2, IMAGE_GATHER4_LZ).
+    let mut fs = Function {
+        name: "int_cube_and_gather".into(),
+        stage: Stage::Fragment,
+        inputs: vec![],
+        outputs: vec![Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::I32, 4) }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let fz = fs.new_value(Ty::F32);
+    let fo = fs.new_value(Ty::F32);
+    let uv = fs.new_value(Ty::V(Scalar::F32, 2));
+    let uvw = fs.new_value(Ty::V(Scalar::F32, 3));
+    let cube_i = fs.new_value(Ty::V(Scalar::I32, 4));
+    let gath_i = fs.new_value(Ty::V(Scalar::I32, 4));
+    let cube0 = fs.new_value(Ty::I32);
+    let gath2 = fs.new_value(Ty::I32);
+    let z0 = fs.new_value(Ty::I32);
+    let sum0 = fs.new_value(Ty::I32);
+    let sum_i = fs.new_value(Ty::V(Scalar::I32, 4));
+    fs.body = vec![
+        Node::Inst(Inst { result: Some(fz), op: Op::Const(0.5f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(fo), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(uv), op: Op::Construct(vec![fz, fz]) }),
+        Node::Inst(Inst { result: Some(uvw), op: Op::Construct(vec![fz, fz, fo]) }),
+        Node::Inst(Inst {
+            result: Some(cube_i),
+            op: Op::ImageSampleLod { image: (0, 0), sampler: (0, 0), coord: uvw, lod: fz, dim: ImageDim::Cube },
+        }),
+        Node::Inst(Inst {
+            result: Some(gath_i),
+            op: Op::ImageGather { image: (0, 1), sampler: (0, 1), coord: uv, component: 2, dim: ImageDim::Dim2D },
+        }),
+        Node::Inst(Inst { result: Some(cube0), op: Op::Extract(cube_i, 0) }),
+        Node::Inst(Inst { result: Some(gath2), op: Op::Extract(gath_i, 2) }),
+        Node::Inst(Inst { result: Some(z0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(sum0), op: Op::Bin(BinOp::IAdd, cube0, gath2) }),
+        Node::Inst(Inst { result: Some(sum_i), op: Op::Construct(vec![sum0, z0, z0, z0]) }),
+        Node::Inst(Inst { result: None, op: Op::Export(vec![sum_i]) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+    atrium_gir::verify::verify(&fs).expect("int sample + gather fragment GIR must verify");
+    let fs_bin = compile(&fs).expect("int sample + gather fragment compile");
+    let decs = decode_all(&fs_bin.code);
+    let gather = decs.iter().find(|d| d.inst == "IMAGE_GATHER4_LZ").expect("expected IMAGE_GATHER4_LZ");
+    assert_eq!(field(gather, "DMASK"), 1u64 << 2);
+}

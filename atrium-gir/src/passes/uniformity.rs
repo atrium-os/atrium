@@ -141,6 +141,7 @@ impl<'a> U<'a> {
                         | Op::ImageSample { .. }
                         | Op::ImageSampleBias { .. }
                         | Op::ImageSampleLod { .. }
+                        | Op::ImageGather { .. }
                         | Op::ImageSampleDref { .. }
                         | Op::ImageSampleIndexed { .. }
                         | Op::ImageLoad { .. }

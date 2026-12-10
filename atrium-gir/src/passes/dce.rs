@@ -108,6 +108,7 @@ fn sweep(r: &mut Region, uses: &HashMap<ValueId, usize>) -> bool {
                             | Op::ImageSample { .. }
                             | Op::ImageSampleBias { .. }
                             | Op::ImageSampleLod { .. }
+                            | Op::ImageGather { .. }
                             | Op::ImageSampleDref { .. }
                             | Op::ImageSampleIndexed { .. }
                             | Op::ImageLoad { .. }
@@ -213,6 +214,7 @@ fn mark(r: &Region, live: &mut std::collections::HashSet<ValueId>, ifs: &mut Vec
                             | Op::ImageSample { .. }
                             | Op::ImageSampleBias { .. }
                             | Op::ImageSampleLod { .. }
+                            | Op::ImageGather { .. }
                             | Op::ImageSampleDref { .. }
                             | Op::ImageSampleIndexed { .. }
                             | Op::ImageLoad { .. }

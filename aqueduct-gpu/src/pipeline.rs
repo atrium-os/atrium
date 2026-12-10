@@ -451,6 +451,13 @@ pub struct Tier2RasterState {
     /// are clamped instead of depth-clipped (`VkPipelineRasterizationStateCreateInfo::depthClampEnable`).
     #[serde(default)]
     pub depth_clamp_enable: bool,
+    /// Optional explicit depth-clip enable override (`VK_EXT_depth_clip_enable`).
+    /// `None` preserves Vulkan core semantics (`!depth_clamp_enable`).
+    #[serde(default)]
+    pub depth_clip_enable: Option<bool>,
+    /// True to use the last vertex of a primitive as provoking vertex (`VK_EXT_provoking_vertex`).
+    #[serde(default)]
+    pub provoking_vertex_last: bool,
 }
 
 /// Tier-2 primitive topology, mirror of
@@ -964,6 +971,9 @@ pub struct Tier2PipelineStateBlob {
     /// `VkSpecializationInfo` overrides for the fragment shader stage.
     #[serde(default)]
     pub fs_spec_overrides: Vec<(u32, u32)>,
+    /// True when `VK_EXT_depth_clip_control` sets `negativeOneToOne = VK_TRUE`.
+    #[serde(default)]
+    pub negative_one_to_one: bool,
 }
 
 fn default_sample_count() -> u32 { 1 }
@@ -1282,5 +1292,32 @@ mod tests {
         assert_eq!(back.binding_divisors, vec![(0, 0), (2, 3)]);
         assert!(back.depth_attachment_unused);
         assert!(back.stencil_attachment_unused);
+    }
+
+    #[test]
+    fn tier2_wave41_fields_roundtrip_and_default() {
+        let def = Tier2PipelineStateBlob::default();
+        assert!(!def.negative_one_to_one);
+        let r_def = Tier2RasterState::default();
+        assert_eq!(r_def.depth_clip_enable, None);
+        assert!(!r_def.provoking_vertex_last);
+
+        let blob = Tier2PipelineStateBlob {
+            raster: Some(Tier2RasterState {
+                depth_clamp_enable: true,
+                depth_clip_enable: Some(true),
+                provoking_vertex_last: true,
+                ..Default::default()
+            }),
+            negative_one_to_one: true,
+            ..Default::default()
+        };
+        let bytes = postcard::to_allocvec(&blob).unwrap();
+        let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
+        let r = back.raster.unwrap();
+        assert!(r.depth_clamp_enable);
+        assert_eq!(r.depth_clip_enable, Some(true));
+        assert!(r.provoking_vertex_last);
+        assert!(back.negative_one_to_one);
     }
 }

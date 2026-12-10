@@ -1252,12 +1252,50 @@ pub(crate) fn build_sampler_desc_from_payload(
         address_mode_w: to_addr(req.address_modes[2])?,
         min_lod,
         max_lod,
-        lod_bias: 0.0,
-        unnormalized_coords: false,
+        lod_bias: if req.lod_bias.is_finite() { req.lod_bias } else { 0.0 },
+        unnormalized_coords: req.unnormalized_coords != 0,
         compare_func,
         max_anisotropy,
+        border_color_type: match req.border_color {
+            0 | 1 => 0, // VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK / INT_TRANSPARENT_BLACK
+            2 | 3 => 1, // VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK / INT_OPAQUE_BLACK
+            4 | 5 => 2, // VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE / INT_OPAQUE_WHITE
+            _ => 0,
+        },
     })
     .map_err(|e| e.to_string())
+}
+
+/// Compose a `VkComponentMapping` `[r, g, b, a]` onto `format.swizzle()`.
+///
+/// Returns `None` when every channel is `VK_COMPONENT_SWIZZLE_IDENTITY` (`0`).
+pub(crate) fn compose_view_swizzle(
+    format: CmdImageFormat,
+    components: [u8; 4],
+) -> Option<[atrium_rdna4_cmd::descriptors::ChannelSwizzle; 4]> {
+    if components == [0; 4] {
+        return None;
+    }
+    use atrium_rdna4_cmd::descriptors::ChannelSwizzle;
+    let base = format.swizzle();
+    let map_slot = |slot: usize, code: u8| -> ChannelSwizzle {
+        match code {
+            0 => base[slot],
+            1 => ChannelSwizzle::Zero,
+            2 => ChannelSwizzle::One,
+            3 => base[0],
+            4 => base[1],
+            5 => base[2],
+            6 => base[3],
+            _ => base[slot],
+        }
+    };
+    Some([
+        map_slot(0, components[0]),
+        map_slot(1, components[1]),
+        map_slot(2, components[2]),
+        map_slot(3, components[3]),
+    ])
 }
 
 /// Metadata required to build an 8-dword `SQ_IMG_RSRC` for a resident image.
@@ -1279,6 +1317,7 @@ pub(crate) struct ImageDescSource {
     pub sw_mode: u32,
     pub samples: u8,
     pub dcc: bool,
+    pub swizzle_override: Option<[atrium_rdna4_cmd::descriptors::ChannelSwizzle; 4]>,
 }
 
 /// Metadata required to build a 4-dword BVH8 `SQ_IMG_RSRC`.
@@ -1368,6 +1407,7 @@ fn resolve_texel_buffer_desc_source(
         sw_mode: SW_MODE_LINEAR,
         samples: 1,
         dcc: false,
+        swizzle_override: None,
     })
 }
 
@@ -1691,6 +1731,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
             sw_mode: info.sw_mode,
             samples: info.samples,
             dcc: info.dcc,
+            swizzle_override: info.swizzle_override,
         })
         .map_err(|e| e.to_string())?;
         tb.set_image(idx, desc).map_err(|e| e.to_string())?;
@@ -1819,6 +1860,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 sw_mode: info.sw_mode,
                                 samples: info.samples,
                                 dcc: info.dcc,
+                                swizzle_override: info.swizzle_override,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1850,6 +1892,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 sw_mode: info.sw_mode,
                                 samples: info.samples,
                                 dcc: info.dcc,
+                                swizzle_override: info.swizzle_override,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1878,6 +1921,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 sw_mode: info.sw_mode,
                                 samples: info.samples,
                                 dcc: info.dcc,
+                                swizzle_override: info.swizzle_override,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1903,6 +1947,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 sw_mode: info.sw_mode,
                                 samples: info.samples,
                                 dcc: info.dcc,
+                                swizzle_override: info.swizzle_override,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1950,6 +1995,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 sw_mode: info.sw_mode,
                                 samples: info.samples,
                                 dcc: info.dcc,
+                                swizzle_override: info.swizzle_override,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in img_desc.iter().enumerate() {
@@ -2613,10 +2659,15 @@ fn build_graphics_pipeline_state_with_kill_opt(
                 Tier2PolygonMode::Point => PolygonMode::Point,
             },
             depth_clamp_enable: r.depth_clamp_enable,
+            depth_clip_enable: r.depth_clip_enable,
+            negative_one_to_one: state.negative_one_to_one,
             rasterizer_discard_enable: r.rasterizer_discard,
+            provoking_vertex_last: r.provoking_vertex_last,
+        },
+        None => RasterizerState {
+            negative_one_to_one: state.negative_one_to_one,
             ..RasterizerState::default()
         },
-        None => RasterizerState::default(),
     };
 
     let depth_bias = match &state.raster {
@@ -6370,6 +6421,7 @@ mod tests {
             sw_mode: SW_MODE_LINEAR,
             samples: 1,
             dcc: false,
+            swizzle_override: None,
         })
         .expect("3D depth=1 Tex3D descriptor accepts 128B linear pitch");
         assert_eq!(desc[4] & 0x3fff, 0);
@@ -6620,8 +6672,11 @@ mod tests {
             gs_prim_export: false,
         };
         let mut dc_blob = Tier2PipelineStateBlob::default();
+        dc_blob.negative_one_to_one = true;
         dc_blob.raster = Some(Tier2RasterState {
             depth_clamp_enable: true,
+            depth_clip_enable: Some(true),
+            provoking_vertex_last: true,
             ..Default::default()
         });
         let dc_gps = build_graphics_pipeline_state_with_kill(
@@ -6634,6 +6689,9 @@ mod tests {
         )
         .unwrap();
         assert!(dc_gps.rasterizer.depth_clamp_enable);
+        assert_eq!(dc_gps.rasterizer.depth_clip_enable, Some(true));
+        assert!(dc_gps.rasterizer.negative_one_to_one);
+        assert!(dc_gps.rasterizer.provoking_vertex_last);
 
         // 3. SPIR-V OpExecutionMode EarlyFragmentTests detector.
         let mut b = rspirv::dr::Builder::new();
