@@ -1074,6 +1074,18 @@ impl Default for StencilFaceState {
     }
 }
 
+/// Scaling mode for `VK_EXT_depth_bias_control` (`PA_SU_POLY_OFFSET_DB_FMT_CNTL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DepthBiasRepresentation {
+    /// Depth-buffer format least-representable value (`VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT`).
+    #[default]
+    LeastRepresentableValueFormat,
+    /// Force UNORM-equivalent scaling even on float depth buffers (`VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT`).
+    LeastRepresentableValueForceUnorm,
+    /// Raw floating-point depth units (`VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT`).
+    Float,
+}
+
 /// Depth bias / polygon offset parameters (`PA_SU_POLY_OFFSET_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct DepthBiasState {
@@ -1083,6 +1095,10 @@ pub struct DepthBiasState {
     pub clamp: f32,
     /// Slope-dependent depth bias factor.
     pub slope_factor: f32,
+    /// Depth bias representation (`VK_EXT_depth_bias_control`).
+    pub representation: DepthBiasRepresentation,
+    /// When true, bypass depth-format exponent rounding factor (`depthBiasExact`).
+    pub exact: bool,
 }
 
 /// Combined depth & stencil pipeline state.
@@ -2331,10 +2347,25 @@ impl RenderPassBuilder {
         let Some(b) = bias else {
             return;
         };
-        let (db_fmt_cntl, offset_scale) = fmt.map_or_else(
-            || (((-23i32) as u32 & 0xff) | (1 << 8), 1.0_f32),
-            DepthStencilFormat::poly_offset_db_fmt_cntl,
-        );
+        let (db_fmt_cntl, offset_scale) = match b.representation {
+            DepthBiasRepresentation::LeastRepresentableValueFormat => {
+                let (cntl, base_scale) = fmt.map_or_else(
+                    || (((-23i32) as u32 & 0xff) | (1 << 8), 1.0_f32),
+                    DepthStencilFormat::poly_offset_db_fmt_cntl,
+                );
+                (cntl, if b.exact { 1.0_f32 } else { base_scale })
+            }
+            DepthBiasRepresentation::LeastRepresentableValueForceUnorm => {
+                let (cntl, base_scale) = match fmt {
+                    None | Some(DepthStencilFormat::D32Sfloat | DepthStencilFormat::D32SfloatS8Uint | DepthStencilFormat::D24UnormS8Uint) => {
+                        ((-24i32) as u32 & 0xff, 2.0_f32)
+                    }
+                    Some(DepthStencilFormat::D16Unorm) => ((-16i32) as u32 & 0xff, 2.0_f32),
+                };
+                (cntl, if b.exact { 1.0_f32 } else { base_scale })
+            }
+            DepthBiasRepresentation::Float => (0u32, 1.0_f32),
+        };
         self.g.reg(PA_SU_POLY_OFFSET_DB_FMT_CNTL, db_fmt_cntl);
         self.g.reg(PA_SU_POLY_OFFSET_CLAMP, b.clamp.to_bits());
         let scale = (b.slope_factor * 16.0).to_bits();
@@ -4083,6 +4114,7 @@ mod tests {
                 constant_factor: 1.5,
                 clamp: 0.25,
                 slope_factor: 2.0,
+                ..Default::default()
             }),
         };
         pipe.blend_attachments = vec![BlendAttachmentState {
@@ -4295,6 +4327,7 @@ mod tests {
                     constant_factor: 1.0,
                     clamp: 0.0,
                     slope_factor: 1.0,
+                    ..Default::default()
                 }),
                 stencil_compare_mask: Some((0xf0, 0x0f)),
                 stencil_write_mask: Some((0x3c, 0xc3)),
@@ -4485,6 +4518,7 @@ mod tests {
             constant_factor: 1.0,
             clamp: 0.0,
             slope_factor: 1.0,
+            ..Default::default()
         });
 
         let mut rp = RenderPassBuilder::new();
@@ -7200,5 +7234,36 @@ mod tests {
                 Scissor::full(64, 64),
             )
             .is_err());
+    }
+
+    #[test]
+    fn wave44_depth_bias_control_representations_and_exact() {
+        let check = |rep: DepthBiasRepresentation, exact: bool, expected_cntl: u32, expected_off: f32| {
+            let mut rp = RenderPassBuilder::new();
+            let mut pipe = base_pipeline();
+            pipe.depth_stencil.depth_bias = Some(DepthBiasState {
+                constant_factor: 3.0,
+                clamp: 0.5,
+                slope_factor: 1.0,
+                representation: rep,
+                exact,
+            });
+            rp.begin_render_pass(&base_render_pass(64, 64))
+                .unwrap()
+                .set_pipeline(&pipe)
+                .unwrap()
+                .draw(3, 1, 0, 0)
+                .unwrap()
+                .end_render_pass()
+                .unwrap();
+            let dw = rp.into_dwords().unwrap();
+            let pkts = packets(&dw);
+            assert!(pkts.contains(&(op::SET_CONTEXT_REG, &[(PA_SU_POLY_OFFSET_DB_FMT_CNTL - CTX_BASE) / 4, expected_cntl][..])));
+            assert!(pkts.contains(&(op::SET_CONTEXT_REG, &[(PA_SU_POLY_OFFSET_FRONT_OFFSET - CTX_BASE) / 4, expected_off.to_bits()][..])));
+        };
+        check(DepthBiasRepresentation::LeastRepresentableValueFormat, false, ((-23i32) as u32 & 0xff) | (1 << 8), 3.0);
+        check(DepthBiasRepresentation::LeastRepresentableValueForceUnorm, false, (-24i32) as u32 & 0xff, 6.0);
+        check(DepthBiasRepresentation::LeastRepresentableValueForceUnorm, true, (-24i32) as u32 & 0xff, 3.0);
+        check(DepthBiasRepresentation::Float, false, 0, 3.0);
     }
 }

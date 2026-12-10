@@ -566,8 +566,12 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
         || cap == C::GroupNonUniformBallot as u32
         || cap == C::GroupNonUniformShuffle as u32
         || cap == C::GroupNonUniformShuffleRelative as u32
+        || cap == C::GroupNonUniformRotateKHR as u32
         || cap == C::GroupNonUniformClustered as u32
         || cap == C::GroupNonUniformQuad as u32
+        || cap == C::FloatControls2 as u32
+        || cap == C::AtomicFloat32AddEXT as u32
+        || cap == C::AtomicFloat32MinMaxEXT as u32
         || cap == C::VulkanMemoryModel as u32
         || cap == C::VulkanMemoryModelDeviceScope as u32
     {

@@ -575,6 +575,10 @@ pub struct Options {
     /// `EXPORT MRTk` slot (`0..3`), or `0xff` to drop exports to an unused attachment.
     /// Defaults to identity `[0, 1, 2, 3]`.
     pub mrt_remap: [u8; 4],
+    /// When `true`, bounds-check buffer loads/stores against descriptor byte sizes
+    /// (`VK_EXT_pipeline_robustness` / `robustBufferAccess`), returning 0 on OOB loads
+    /// and suppressing OOB stores.
+    pub robust_buffer_access: bool,
 }
 
 impl Default for Options {
@@ -592,6 +596,7 @@ impl Default for Options {
             rt_wave31_bvh_spill: true,
             inline_push_constants: false,
             mrt_remap: [0, 1, 2, 3],
+            robust_buffer_access: false,
         }
     }
 }
@@ -733,6 +738,10 @@ pub fn compile_with_abi_fp16(
     fp16_export_mask: u8,
 ) -> Result<Binary, Error> {
     atrium_gir::verify::verify(f).map_err(|e| Error::Internal(format!("invalid GIR: {e:?}")))?;
+    if o.robust_buffer_access && !abi.buffers.is_empty() {
+        abi.buffer_sizes = true;
+        abi.promote_descriptor_table_if_needed();
+    }
     if o.inline_push_constants && abi.inline_push_dwords == 0 {
         let d = eligible_inline_push_dwords(f, &abi);
         if d > 0 {
@@ -794,6 +803,7 @@ pub fn compile_with_abi_fp16(
     is.rt_wave24_opt = o.rt_wave24_opt && is.rt_wave23_opt;
     is.rt_wave27_opt = o.rt_wave27_opt && is.rt_wave24_opt;
     is.rt_wave31_bvh_spill = o.rt_wave31_bvh_spill && is.rt_fast_traversal;
+    is.robust_buffer_access = o.robust_buffer_access;
     if o.stream_nt_opt {
         is.enable_stream_nt_buffers();
     }

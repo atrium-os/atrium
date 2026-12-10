@@ -364,9 +364,8 @@ impl Session {
                         .filter(|&e| e <= mem.size)
                         .context("image exceeds backing memory")?;
                     ensure!(
-                        !self.table.image_in_region(req.backing_region)
-                            && !self.table.buffer_overlaps(req.backing_region, req.region_offset, end),
-                        "native image cannot alias backing memory"
+                        !self.table.buffer_overlaps(req.backing_region, req.region_offset, end),
+                        "native image cannot alias backing buffer"
                     );
                     self.backend.image_create_full(req.image_id, &req).map_err(anyhow::Error::msg)?;
                 } else {

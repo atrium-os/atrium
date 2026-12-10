@@ -4964,7 +4964,8 @@ fn translate_inst(
         | SpvOp::GroupNonUniformShuffle
         | SpvOp::GroupNonUniformShuffleXor
         | SpvOp::GroupNonUniformShuffleUp
-        | SpvOp::GroupNonUniformShuffleDown => {
+        | SpvOp::GroupNonUniformShuffleDown
+        | SpvOp::GroupNonUniformRotateKHR => {
             // Source value lives at operand index 1 (after the
             // Execution-scope at index 0).
             let result_id = spv_inst.result_id.ok_or_else(||
@@ -6048,7 +6049,10 @@ fn translate_inst(
         | SpvOp::AtomicAnd | SpvOp::AtomicOr | SpvOp::AtomicXor
         | SpvOp::AtomicSMin | SpvOp::AtomicSMax
         | SpvOp::AtomicUMin | SpvOp::AtomicUMax
-        | SpvOp::AtomicExchange => {
+        | SpvOp::AtomicExchange
+        | SpvOp::AtomicFAddEXT
+        | SpvOp::AtomicFMinEXT
+        | SpvOp::AtomicFMaxEXT => {
             let result_id = spv_inst.result_id.ok_or_else(||
                 FrontendError::Malformed(
                     "Atomic op without result id".to_string()))?;
@@ -6086,6 +6090,9 @@ fn translate_inst(
                     SpvOp::AtomicUMin     => IndexedAtomicOp::UMin,
                     SpvOp::AtomicUMax     => IndexedAtomicOp::UMax,
                     SpvOp::AtomicExchange => IndexedAtomicOp::Exchange,
+                    SpvOp::AtomicFAddEXT  => IndexedAtomicOp::FAdd,
+                    SpvOp::AtomicFMinEXT  => IndexedAtomicOp::FMin,
+                    SpvOp::AtomicFMaxEXT  => IndexedAtomicOp::FMax,
                     _ => unreachable!(),
                 };
                 let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
@@ -6126,6 +6133,9 @@ fn translate_inst(
                 SpvOp::AtomicUMin     => Op::AtomicUMin     { ptr: ptr_value, value },
                 SpvOp::AtomicUMax     => Op::AtomicUMax     { ptr: ptr_value, value },
                 SpvOp::AtomicExchange => Op::AtomicExchange { ptr: ptr_value, value },
+                SpvOp::AtomicFAddEXT  => Op::AtomicFAdd     { ptr: ptr_value, value },
+                SpvOp::AtomicFMinEXT  => Op::AtomicFMin     { ptr: ptr_value, value },
+                SpvOp::AtomicFMaxEXT  => Op::AtomicFMax     { ptr: ptr_value, value },
                 _ => unreachable!(),
             };
             insts.push(Inst {
@@ -9066,6 +9076,10 @@ fn translate_native_subgroup(
         SpvOp::GroupNonUniformShuffleXor => (G::ShuffleXor, 1, 2),
         SpvOp::GroupNonUniformShuffleUp => (G::ShuffleUp, 1, 2),
         SpvOp::GroupNonUniformShuffleDown => (G::ShuffleDown, 1, 2),
+        SpvOp::GroupNonUniformRotateKHR => {
+            let nargs = if spv_inst.operands.len() >= 4 { 3 } else { 2 };
+            (G::Rotate, 1, nargs)
+        }
         o => match arith(o) {
             Some(a) => {
                 let group_op = match spv_inst.operands.get(1) {

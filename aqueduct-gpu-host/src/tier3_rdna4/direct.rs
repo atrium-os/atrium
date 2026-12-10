@@ -1113,9 +1113,12 @@ fn rp_preclear_layer_range(
     multiview: bool,
     view_index: u32,
     array_layers: u32,
+    single_layer_clear: bool,
 ) -> std::ops::Range<u32> {
     if multiview {
         view_index..view_index + 1
+    } else if single_layer_clear {
+        0..1
     } else {
         0..array_layers.max(1)
     }
@@ -1239,7 +1242,7 @@ mod hw {
     use std::collections::HashMap;
     use std::mem::ManuallyDrop;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
     fn wgp_mode_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1605,10 +1608,19 @@ mod hw {
         shadow_dirty_for_gpu: bool,
     }
 
-    struct DirectTarget {
+    struct TargetBoStorage {
         mapped: Option<MappedBo>,
         bo: Bo<'static>,
+        gpu_va: u64,
+        size: u64,
         va_offset: u64,
+        dcc: bool,
+    }
+
+    struct DirectTarget {
+        storage: Arc<Mutex<TargetBoStorage>>,
+        va_offset: u64,
+        gpu_va: u64,
         width: u32,
         height: u32,
         depth: u32,
@@ -1632,7 +1644,7 @@ mod hw {
 
     impl DirectTarget {
         fn gpu_va(&self) -> u64 {
-            self.bo.gpu_va() + self.va_offset
+            self.gpu_va
         }
 
         fn stencil_gpu_va(&self) -> Option<u64> {
@@ -1745,6 +1757,7 @@ mod hw {
         stencil_attachment_unused: bool,
         color_write_enable_mask: u32,
         dynamic_vertex_input: bool,
+        robust_buffer_access: bool,
     }
 
     struct DirectAs {
@@ -1803,6 +1816,7 @@ mod hw {
         next_shared_backing_key: u64,
         region_buffers: HashMap<ResourceId, Vec<(ResourceId, u64, u64)>>,
         targets: HashMap<ResourceId, DirectTarget>,
+        shared_target_bos: HashMap<(ResourceId, u64), Weak<Mutex<TargetBoStorage>>>,
         image_views: HashMap<ResourceId, ImageViewRecord>,
         samplers: HashMap<ResourceId, [u32; 4]>,
         compute_pipelines: HashMap<ResourceId, DirectComputePipeline>,
@@ -1851,6 +1865,7 @@ mod hw {
             self.shared_buffer_backings.clear();
             self.region_buffers.clear();
             self.targets.clear();
+            self.shared_target_bos.clear();
             self.image_views.clear();
             self.samplers.clear();
             self.compute_pipelines.clear();
@@ -3356,7 +3371,12 @@ mod hw {
             let dst_pitch = dst_pitch_u32 as u64;
             let dst_x_off = u64::from(dst_x / blk_w) * u64::from(blk_bytes);
             let dst_y_blk = u64::from(dst_y / blk_h);
-            if let Some(m) = t.mapped.as_mut() {
+            let mut guard = t
+                .storage
+                .lock()
+                .map_err(|_| "target storage mutex poisoned".to_string())?;
+            let stor = &mut *guard;
+            if let Some(m) = stor.mapped.as_mut() {
                 let dst = m.as_mut_slice();
                 for row in 0..h_blocks as usize {
                     let s0 = row * src_stride;
@@ -3372,7 +3392,7 @@ mod hw {
                     let d0 = base_off
                         .checked_add((dst_y_blk + row as u64) * dst_pitch + dst_x_off)
                         .ok_or("target bo.write offset overflow")?;
-                    t.bo.write(d0, &pixels[s0..s0 + row_bytes])
+                    stor.bo.write(d0, &pixels[s0..s0 + row_bytes])
                         .map_err(|e| format!("target bo.write failed: {e}"))?;
                 }
             }
@@ -3509,7 +3529,11 @@ mod hw {
             let src_pitch = src_pitch_u32 as u64;
             let src_x_off = u64::from(src_x / blk_w) * u64::from(blk_bytes);
             let src_y_blk = u64::from(src_y / blk_h);
-            if let Some(m) = t.mapped.as_ref() {
+            let guard = t
+                .storage
+                .lock()
+                .map_err(|_| "target storage mutex poisoned".to_string())?;
+            if let Some(m) = guard.mapped.as_ref() {
                 let src = m.as_slice();
                 for row in 0..h_blocks as usize {
                     let s0 = base_off
@@ -3525,7 +3549,7 @@ mod hw {
                         .checked_add((src_y_blk + row as u64) * src_pitch + src_x_off)
                         .ok_or("target bo.read offset overflow")?;
                     let d0 = row * row_bytes;
-                    t.bo.read(s0, &mut out[d0..d0 + row_bytes])
+                    guard.bo.read(s0, &mut out[d0..d0 + row_bytes])
                         .map_err(|e| format!("target bo.read failed: {e}"))?;
                 }
             }
@@ -3657,7 +3681,12 @@ mod hw {
                 .ok_or("subresource clear base offset overflow")?;
             let pitch = pitch_u32 as usize;
             let x_off = (x as usize) * bpp;
-            if let Some(m) = t.mapped.as_mut() {
+            let mut guard = t
+                .storage
+                .lock()
+                .map_err(|_| "target storage mutex poisoned".to_string())?;
+            let stor = &mut *guard;
+            if let Some(m) = stor.mapped.as_mut() {
                 let base = usize::try_from(base_off).map_err(|_| "target va_offset overflow")?;
                 let dst = m.as_mut_slice();
                 for row in 0..h as usize {
@@ -3673,7 +3702,7 @@ mod hw {
             } else {
                 for row in 0..h as usize {
                     let d0 = base_off + ((y as u64) + row as u64) * (pitch as u64) + x_off as u64;
-                    t.bo.write(d0, &row_buf)
+                    stor.bo.write(d0, &row_buf)
                         .map_err(|e| format!("target clear write failed: {e}"))?;
                 }
             }
@@ -3777,7 +3806,12 @@ mod hw {
                 while fill_chunk.len() + bpp <= 4096 {
                     fill_chunk.extend_from_slice(pixel);
                 }
-                if let Some(m) = t.mapped.as_mut() {
+                let mut guard = t
+                    .storage
+                    .lock()
+                    .map_err(|_| "target storage mutex poisoned".to_string())?;
+                let stor = &mut *guard;
+                if let Some(m) = stor.mapped.as_mut() {
                     let dst = m
                         .as_mut_slice()
                         .get_mut(base_off..end_off)
@@ -3791,7 +3825,7 @@ mod hw {
                         let rem = (layer_bytes - written) as usize;
                         let n = rem.min(fill_chunk.len());
                         let aligned_n = (n / bpp) * bpp;
-                        t.bo.write(target_va_off + written, &fill_chunk[..aligned_n])
+                        stor.bo.write(target_va_off + written, &fill_chunk[..aligned_n])
                             .map_err(|e| format!("depth/stencil clear write failed: {e}"))?;
                         written += aligned_n as u64;
                     }
@@ -3803,7 +3837,12 @@ mod hw {
             }
             let pitch = t.pitch_bytes as usize;
             let x_off = (x as usize) * bpp;
-            if let Some(m) = t.mapped.as_mut() {
+            let mut guard = t
+                .storage
+                .lock()
+                .map_err(|_| "target storage mutex poisoned".to_string())?;
+            let stor = &mut *guard;
+            if let Some(m) = stor.mapped.as_mut() {
                 let base = usize::try_from(target_va_off)
                     .map_err(|_| "target va_offset overflow")?;
                 let dst = m.as_mut_slice();
@@ -3822,7 +3861,7 @@ mod hw {
                     let d0 = target_va_off
                         + ((y as u64) + row as u64) * (pitch as u64)
                         + x_off as u64;
-                    t.bo.write(d0, &row_buf)
+                    stor.bo.write(d0, &row_buf)
                         .map_err(|e| format!("target clear write failed: {e}"))?;
                 }
             }
@@ -4096,7 +4135,12 @@ mod hw {
                 .checked_add(sub_off)
                 .ok_or("subresource clear base offset overflow")?;
             let pitch = u64::from(dst_pitch_u32);
-            if let Some(m) = t.mapped.as_mut() {
+            let mut guard = t
+                .storage
+                .lock()
+                .map_err(|_| "target storage mutex poisoned".to_string())?;
+            let stor = &mut *guard;
+            if let Some(m) = stor.mapped.as_mut() {
                 let dst = m.as_mut_slice();
                 for row in 0..mip_h as u64 {
                     let d0 = base_off
@@ -4116,7 +4160,7 @@ mod hw {
                     let d0 = base_off
                         .checked_add(row * pitch)
                         .ok_or("subresource clear bo.write offset overflow")?;
-                    t.bo.write(d0, &row_buf)
+                    stor.bo.write(d0, &row_buf)
                         .map_err(|e| format!("subresource clear bo.write failed: {e}"))?;
                 }
             }
@@ -4848,6 +4892,7 @@ mod hw {
         preserve: bool,
         preserve_depth: bool,
         preserve_stencil: bool,
+        single_layer_clear: bool,
         render_area: Option<(u32, u32, u32, u32)>,
         width: u32,
         height: u32,
@@ -4921,6 +4966,7 @@ mod hw {
                 next_shared_backing_key: 1,
                 region_buffers: HashMap::new(),
                 targets: HashMap::new(),
+                shared_target_bos: HashMap::new(),
                 image_views: HashMap::new(),
                 samplers: HashMap::new(),
                 compute_pipelines: HashMap::new(),
@@ -5043,7 +5089,12 @@ mod hw {
                 for px in clear_row.chunks_exact_mut(4) {
                     px.copy_from_slice(&plan.clear_rgba8);
                 }
-                if let Some(m) = target.mapped.as_mut() {
+                let mut guard = target
+                    .storage
+                    .lock()
+                    .map_err(|_| "target storage mutex poisoned".to_string())?;
+                let stor = &mut *guard;
+                if let Some(m) = stor.mapped.as_mut() {
                     let slice = m.as_mut_slice();
                     for row in 0..plan.height as usize {
                         let off = row * COLOR_PITCH as usize;
@@ -5051,8 +5102,7 @@ mod hw {
                     }
                 } else {
                     for row in 0..plan.height {
-                        target
-                            .bo
+                        stor.bo
                             .write(u64::from(row) * u64::from(COLOR_PITCH), &clear_row)
                             .map_err(|e| format!("target clear write failed: {e}"))?;
                     }
@@ -5064,7 +5114,6 @@ mod hw {
                 .targets
                 .get(&plan.target_id)
                 .ok_or("missing target")?
-                .bo
                 .gpu_va();
             let vertex_base_va = st
                 .buffers
@@ -5425,16 +5474,19 @@ mod hw {
                         .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?
                         .array_layers
                         .max(1);
-                    for clear_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, array_layers) {
+                    for clear_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, array_layers, rp.single_layer_clear) {
                         let (kind, bo_va, logical_bytes, is_layered, is_dcc) = {
                             let t = st
                                 .targets
                                 .get(&cid)
                                 .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?;
                             if t.array_layers > 1 {
-                                let bo_avail = t
-                                    .bo
-                                    .size()
+                                let bo_size = t
+                                    .storage
+                                    .lock()
+                                    .map_err(|_| "target storage mutex poisoned".to_string())?
+                                    .size;
+                                let bo_avail = bo_size
                                     .checked_sub(t.va_offset)
                                     .ok_or("color target va_offset exceeds bo")?;
                                 let (sub_off, mip0_bytes) = compute_multiview_preclear_span(
@@ -5499,16 +5551,19 @@ mod hw {
                         .ok_or("bound depth attachment does not have a depth format")?;
                     (fmt, t.array_layers.max(1), t.stencil_gpu_va().is_some())
                 };
-                for d_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, d_layers) {
+                for d_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, d_layers, rp.single_layer_clear) {
                     let (z_va, z_bytes, z_dcc, s_va_bytes) = {
                         let t = st
                             .targets
                             .get(&did)
                             .ok_or_else(|| format!("missing depth attachment {}", did.raw()))?;
                         let (z_va, z_bytes) = if t.array_layers > 1 {
-                            let bo_avail = t
-                                .bo
-                                .size()
+                            let bo_size = t
+                                .storage
+                                .lock()
+                                .map_err(|_| "target storage mutex poisoned".to_string())?
+                                .size;
+                            let bo_avail = bo_size
                                 .checked_sub(t.va_offset)
                                 .ok_or("depth target va_offset exceeds bo")?;
                             let (sub_off, z_layer_bytes) = compute_multiview_preclear_span(
@@ -6319,30 +6374,32 @@ mod hw {
                         vs_scratch_dwords = v_scratch;
                     }
                     None => {
-                        let (vs_spirv, vs_spec_overrides, cached_vs_func, fs_ps_inputs, ps_primitive_id) = {
-                            let p = st
-                                .graphics_pipelines
-                                .get(&gid)
-                                .ok_or("bound graphics pipeline disappeared")?;
-                            (
-                                p.vs_spirv.clone(),
-                                p.vs_spec_overrides.clone(),
-                                p.vs_func.clone(),
-                                p.fs_ps_inputs.clone(),
-                                p.ps_primitive_id,
-                            )
-                        };
-                        let want_w31_spill = rt_wave31_bvh_spill_enabled();
-                        let want_inline_push = inline_push_enabled();
-                        let (vs_bin, _) = compile_or_lookup_vs(
-                            &vs_spirv,
-                            &vs_spec_overrides,
-                            cached_vs_func.as_ref(),
-                            &active_attrs,
-                            ps_primitive_id,
-                            want_w31_spill,
-                            want_inline_push,
-                        )?;
+                    let (vs_spirv, vs_spec_overrides, cached_vs_func, fs_ps_inputs, ps_primitive_id, robust_buffer_access) = {
+                        let p = st
+                            .graphics_pipelines
+                            .get(&gid)
+                            .ok_or("bound graphics pipeline disappeared")?;
+                        (
+                            p.vs_spirv.clone(),
+                            p.vs_spec_overrides.clone(),
+                            p.vs_func.clone(),
+                            p.fs_ps_inputs.clone(),
+                            p.ps_primitive_id,
+                            p.robust_buffer_access,
+                        )
+                    };
+                    let want_w31_spill = rt_wave31_bvh_spill_enabled();
+                    let want_inline_push = inline_push_enabled();
+                    let (vs_bin, _) = compile_or_lookup_vs(
+                        &vs_spirv,
+                        &vs_spec_overrides,
+                        cached_vs_func.as_ref(),
+                        &active_attrs,
+                        ps_primitive_id,
+                        want_w31_spill,
+                        want_inline_push,
+                        robust_buffer_access,
+                    )?;
                         let (vs_bo, vs_va) = st.alloc_exec_code(&vs_bin.code)?;
                         apply_vs_bin_to_graphics_state(
                             &mut gfx_state,
@@ -6416,18 +6473,23 @@ mod hw {
             let (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch, ps_scratch_dwords, ps_wave64_safe) = match cached_variant {
                 Some(v) => v,
                 None => {
-                    let (cached_fs_func, fs_spirv, fs_spec_overrides) = {
+                    let (cached_fs_func, fs_spirv, fs_spec_overrides, robust_buffer_access) = {
                         let p = st
                             .graphics_pipelines
                             .get(&gid)
                             .ok_or("bound graphics pipeline disappeared")?;
-                        (p.fs_func.clone(), p.fs_spirv.clone(), p.fs_spec_overrides.clone())
+                        (
+                            p.fs_func.clone(),
+                            p.fs_spirv.clone(),
+                            p.fs_spec_overrides.clone(),
+                            p.robust_buffer_access,
+                        )
                     };
                     let want_w31_spill = rt_wave31_bvh_spill_enabled();
                     let want_inline_push = inline_push_enabled();
                     let fs_spec_key = encode_spec_overrides_key(&fs_spec_overrides);
                     let fs_key = isa_cache::compute_cache_key(
-                        b"graphics-fs-v13",
+                        b"graphics-fs-v14",
                         &[
                             &fs_spirv,
                             &fs_spec_key,
@@ -6437,6 +6499,7 @@ mod hw {
                                 u8::from(want_ps_fma_mix),
                                 u8::from(want_w31_spill),
                                 u8::from(want_inline_push),
+                                u8::from(robust_buffer_access),
                             ],
                             &mrt_remap,
                         ],
@@ -6456,6 +6519,7 @@ mod hw {
                                 rt_wave31_bvh_spill: want_w31_spill,
                                 inline_push_constants: want_inline_push,
                                 mrt_remap,
+                                robust_buffer_access,
                                 ..CompilerOptions::default()
                             },
                             fp16_mask,
@@ -7062,6 +7126,7 @@ mod hw {
                             preserve: parsed.preserve,
                             preserve_depth: parsed.preserve_depth,
                             preserve_stencil: parsed.preserve_stencil,
+                            single_layer_clear: parsed.single_layer_clear,
                             render_area: parsed.area,
                             width,
                             height,
@@ -7421,7 +7486,13 @@ mod hw {
                         }
                     }
                     FrameOp::SetDepthBias => {
-                        let [c, cl, s] = words_exact::<3>(body, "SetDepthBias")?;
+                        let (c, cl, s, flags) = if body.len() == 16 {
+                            let [c, cl, s, f] = words_exact::<4>(body, "SetDepthBias")?;
+                            (c, cl, s, f)
+                        } else {
+                            let [c, cl, s] = words_exact::<3>(body, "SetDepthBias")?;
+                            (c, cl, s, 0)
+                        };
                         let constant_factor = f32::from_bits(c);
                         let clamp = f32::from_bits(cl);
                         let slope_factor = f32::from_bits(s);
@@ -7431,10 +7502,18 @@ mod hw {
                         {
                             return Err("SetDepthBias values must be finite".into());
                         }
+                        let representation = match flags & 0x3 {
+                            0 => atrium_rdna4_cmd::graphics::DepthBiasRepresentation::LeastRepresentableValueFormat,
+                            1 => atrium_rdna4_cmd::graphics::DepthBiasRepresentation::LeastRepresentableValueForceUnorm,
+                            2 => atrium_rdna4_cmd::graphics::DepthBiasRepresentation::Float,
+                            other => return Err(format!("invalid SetDepthBias representation {other}")),
+                        };
                         let db = DepthBiasState {
                             constant_factor,
                             clamp,
                             slope_factor,
+                            representation,
+                            exact: (flags & 0x4) != 0,
                         };
                         last_dyn_state.depth_bias = Some(db);
                         if let Some(ref mut rp) = active_rp {
@@ -11107,6 +11186,7 @@ mod hw {
         ps_primitive_id: bool,
         want_w31_spill: bool,
         want_inline_push: bool,
+        robust_buffer_access: bool,
     ) -> Result<(Binary, usize), String> {
         let mut attr_key = Vec::with_capacity(attrs.len() * 21);
         for a in attrs {
@@ -11120,7 +11200,7 @@ mod hw {
         }
         let spec_key = encode_spec_overrides_key(vs_spec_overrides);
         let vs_key = isa_cache::compute_cache_key(
-            b"graphics-vs-v8",
+            b"graphics-vs-v9",
             &[
                 vs_spirv,
                 &spec_key,
@@ -11129,6 +11209,7 @@ mod hw {
                     u8::from(ps_primitive_id),
                     u8::from(want_w31_spill),
                     u8::from(want_inline_push),
+                    u8::from(robust_buffer_access),
                 ],
             ],
         );
@@ -11157,6 +11238,7 @@ mod hw {
             &CompilerOptions {
                 rt_wave31_bvh_spill: want_w31_spill,
                 inline_push_constants: want_inline_push,
+                robust_buffer_access,
                 ..CompilerOptions::default()
             },
         )
@@ -11667,41 +11749,80 @@ mod hw {
                     }
                 );
             let want_dcc = want_color_dcc || want_depth_dcc;
-            let (bo, mapped, dcc) = if want_dcc {
-                match st.vm.alloc(bo_alloc_sz, BO_VRAM | BO_DCC) {
-                    Ok(bo) => (bo, None, true),
-                    Err(e)
-                        if matches!(
-                            e.raw_os_error(),
-                            Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
-                        ) =>
-                    {
-                        let bo = st
-                            .vm
-                            .alloc(bo_alloc_sz, BO_VRAM | BO_CPU_ACCESS)
-                            .map_err(|e| format!("image vm.alloc failed: {e}"))?;
-                        let mapped = bo.mmap(true).ok();
-                        (bo, mapped, false)
+            let reused = if req.backing_region.raw() != 0 {
+                st.shared_target_bos
+                    .get(&(req.backing_region, req.region_offset))
+                    .and_then(|w| w.upgrade())
+                    .and_then(|arc| {
+                        let g = arc.lock().ok()?;
+                        if g.size >= bo_alloc_sz
+                            && g.dcc == want_dcc
+                            && (!needs_64kb_align || (g.gpu_va + g.va_offset) % DB_ALIGN_BYTES == 0)
+                        {
+                            Some((arc.clone(), g.va_offset, g.gpu_va + g.va_offset, g.dcc))
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+            let (storage, va_offset, gpu_va, dcc) = if let Some(hit) = reused {
+                hit
+            } else {
+                let (bo, mapped, dcc) = if want_dcc {
+                    match st.vm.alloc(bo_alloc_sz, BO_VRAM | BO_DCC) {
+                        Ok(bo) => (bo, None, true),
+                        Err(e)
+                            if matches!(
+                                e.raw_os_error(),
+                                Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                            ) =>
+                        {
+                            let bo = st
+                                .vm
+                                .alloc(bo_alloc_sz, BO_VRAM | BO_CPU_ACCESS)
+                                .map_err(|e| format!("image vm.alloc failed: {e}"))?;
+                            let mapped = bo.mmap(true).ok();
+                            (bo, mapped, false)
+                        }
+                        Err(e) => return Err(format!("image vm.alloc(BO_DCC) failed: {e}")),
                     }
-                    Err(e) => return Err(format!("image vm.alloc(BO_DCC) failed: {e}")),
+                } else {
+                    let bo = st
+                        .vm
+                        .alloc(bo_alloc_sz, BO_VRAM | BO_CPU_ACCESS)
+                        .map_err(|e| format!("image vm.alloc failed: {e}"))?;
+                    let mapped = bo.mmap(true).ok();
+                    (bo, mapped, false)
+                };
+                let bo_va = bo.gpu_va();
+                let bo_size = bo.size();
+                let va_offset = if needs_64kb_align {
+                    let aligned = align_up(bo_va, DB_ALIGN_BYTES).ok_or("DB VA alignment overflow")?;
+                    aligned - bo_va
+                } else {
+                    0
+                };
+                // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
+                let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
+                let arc = Arc::new(Mutex::new(TargetBoStorage {
+                    mapped,
+                    bo: bo_static,
+                    gpu_va: bo_va,
+                    size: bo_size,
+                    va_offset,
+                    dcc,
+                }));
+                if req.backing_region.raw() != 0 {
+                    if st.shared_target_bos.len() > 256 {
+                        st.shared_target_bos.retain(|_, w| w.strong_count() > 0);
+                    }
+                    st.shared_target_bos
+                        .insert((req.backing_region, req.region_offset), Arc::downgrade(&arc));
                 }
-            } else {
-                let bo = st
-                    .vm
-                    .alloc(bo_alloc_sz, BO_VRAM | BO_CPU_ACCESS)
-                    .map_err(|e| format!("image vm.alloc failed: {e}"))?;
-                let mapped = bo.mmap(true).ok();
-                (bo, mapped, false)
+                (arc, va_offset, bo_va + va_offset, dcc)
             };
-            let va_offset = if needs_64kb_align {
-                let base = bo.gpu_va();
-                let aligned = align_up(base, DB_ALIGN_BYTES).ok_or("DB VA alignment overflow")?;
-                aligned - base
-            } else {
-                0
-            };
-            // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
-            let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
 
             let (
                 stencil_mapped,
@@ -11743,9 +11864,9 @@ mod hw {
             st.targets.insert(
                 id,
                 DirectTarget {
-                    mapped,
-                    bo: bo_static,
+                    storage,
                     va_offset,
+                    gpu_va,
                     width: req.width,
                     height: req.height,
                     depth: req.depth,
@@ -11994,7 +12115,7 @@ mod hw {
             let want_stream_nt = stream_nt_opt_enabled();
             let want_inline_push = inline_push_enabled();
             let key = isa_cache::compute_cache_key(
-                b"compute-v10",
+                b"compute-v11",
                 &[
                     spirv,
                     &spec_key,
@@ -12006,6 +12127,7 @@ mod hw {
                         u8::from(want_stream_nt),
                         u8::from(want_w31_spill),
                         u8::from(want_inline_push),
+                        u8::from(state.robust_buffer_access),
                     ],
                 ],
             );
@@ -12029,6 +12151,7 @@ mod hw {
                         stream_nt_opt: want_stream_nt,
                         rt_wave31_bvh_spill: want_w31_spill,
                         inline_push_constants: want_inline_push,
+                        robust_buffer_access: state.robust_buffer_access,
                         ..CompilerOptions::default()
                     },
                 )
@@ -12078,7 +12201,7 @@ mod hw {
             let default_mrt_remap = [0u8, 1, 2, 3];
             let fs_spec_key = encode_spec_overrides_key(&state.fs_spec_overrides);
             let fs_key = isa_cache::compute_cache_key(
-                b"graphics-fs-v13",
+                b"graphics-fs-v14",
                 &[
                     fs,
                     &fs_spec_key,
@@ -12088,6 +12211,7 @@ mod hw {
                         0u8,
                         u8::from(want_w31_spill),
                         u8::from(want_inline_push),
+                        u8::from(state.robust_buffer_access),
                     ],
                     &default_mrt_remap,
                 ],
@@ -12110,6 +12234,7 @@ mod hw {
                             ps_fma_mix: false,
                             rt_wave31_bvh_spill: want_w31_spill,
                             inline_push_constants: want_inline_push,
+                            robust_buffer_access: state.robust_buffer_access,
                             ..CompilerOptions::default()
                         },
                         0,
@@ -12157,6 +12282,7 @@ mod hw {
                         ps_primitive_id,
                         want_w31_spill,
                         want_inline_push,
+                        state.robust_buffer_access,
                     )?;
                     let lm = validate_graphics_state(state, vs_input_len).ok();
                     let (vbo, vva) = st.alloc_exec_code(&vs_bin.code)?;
@@ -12210,6 +12336,7 @@ mod hw {
                     stencil_attachment_unused: state.stencil_attachment_unused,
                     color_write_enable_mask: state.color_write_enable_mask,
                     dynamic_vertex_input: state.dynamic_vertex_input,
+                    robust_buffer_access: state.robust_buffer_access,
                 },
             );
             Ok(())
@@ -12285,7 +12412,11 @@ mod hw {
                 .get_mut(&image_id)
                 .ok_or_else(|| format!("unknown share image {}", image_id.raw()))?;
             if t.share_fd.is_none() {
-                match t.bo.export_share() {
+                let guard = t
+                    .storage
+                    .lock()
+                    .map_err(|_| "target storage mutex poisoned".to_string())?;
+                match guard.bo.export_share() {
                     Ok(fd) => t.share_fd = Some(fd),
                     Err(e)
                         if matches!(
@@ -15325,9 +15456,10 @@ mod tests {
             "expected bilinear midpoints near 32768 for R16Unorm, got {got_r16:?}"
         );
 
-        // 8. Wave 43 Cause 3: non-multiview layered render pass pre-clears all layers.
-        assert_eq!(rp_preclear_layer_range(true, 2, 4), 2..3);
-        assert_eq!(rp_preclear_layer_range(false, 2, 4), 0..4);
+        // 8. Wave 43 Cause 3 + Wave 44 Cluster 2: render pass pre-clear layer ranges.
+        assert_eq!(rp_preclear_layer_range(true, 2, 4, false), 2..3);
+        assert_eq!(rp_preclear_layer_range(false, 2, 4, false), 0..4);
+        assert_eq!(rp_preclear_layer_range(false, 0, 4, true), 0..1);
     }
 
     #[test]

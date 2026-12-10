@@ -458,6 +458,12 @@ pub struct Tier2RasterState {
     /// True to use the last vertex of a primitive as provoking vertex (`VK_EXT_provoking_vertex`).
     #[serde(default)]
     pub provoking_vertex_last: bool,
+    /// Depth bias scaling representation (`VK_EXT_depth_bias_control`: 0=format, 1=force_unorm, 2=float).
+    #[serde(default)]
+    pub depth_bias_representation: u8,
+    /// When true, bypass depth-format exponent rounding factor (`depthBiasExact`).
+    #[serde(default)]
+    pub depth_bias_exact: bool,
 }
 
 /// Tier-2 primitive topology, mirror of
@@ -824,6 +830,9 @@ pub struct Tier2ComputeStateBlob {
     /// by the ICD at vkCreateComputePipelines via a SPIR-V
     /// scan.
     pub uses_barrier: bool,
+    /// When true, enable bounds-checked OOB buffer access (`VK_EXT_pipeline_robustness` / `robustBufferAccess`).
+    #[serde(default)]
+    pub robust_buffer_access: bool,
 }
 
 impl Default for Tier2ComputeStateBlob {
@@ -836,6 +845,7 @@ impl Default for Tier2ComputeStateBlob {
             workgroup_size: 0,
             spec_overrides: Vec::new(),
             uses_barrier: false,
+            robust_buffer_access: false,
         }
     }
 }
@@ -974,6 +984,9 @@ pub struct Tier2PipelineStateBlob {
     /// True when `VK_EXT_depth_clip_control` sets `negativeOneToOne = VK_TRUE`.
     #[serde(default)]
     pub negative_one_to_one: bool,
+    /// When true, enable bounds-checked OOB buffer access (`VK_EXT_pipeline_robustness` / `robustBufferAccess`).
+    #[serde(default)]
+    pub robust_buffer_access: bool,
 }
 
 fn default_sample_count() -> u32 { 1 }
@@ -1319,5 +1332,41 @@ mod tests {
         assert_eq!(r.depth_clip_enable, Some(true));
         assert!(r.provoking_vertex_last);
         assert!(back.negative_one_to_one);
+    }
+
+    #[test]
+    fn tier2_wave44_fields_roundtrip_and_default() {
+        let def = Tier2PipelineStateBlob::default();
+        assert!(!def.robust_buffer_access);
+        let c_def = Tier2ComputeStateBlob::default();
+        assert!(!c_def.robust_buffer_access);
+        let r_def = Tier2RasterState::default();
+        assert_eq!(r_def.depth_bias_representation, 0);
+        assert!(!r_def.depth_bias_exact);
+
+        let blob = Tier2PipelineStateBlob {
+            raster: Some(Tier2RasterState {
+                depth_bias_enable: true,
+                depth_bias_representation: 2,
+                depth_bias_exact: true,
+                ..Default::default()
+            }),
+            robust_buffer_access: true,
+            ..Default::default()
+        };
+        let bytes = postcard::to_allocvec(&blob).unwrap();
+        let back: Tier2PipelineStateBlob = postcard::from_bytes(&bytes).unwrap();
+        let r = back.raster.unwrap();
+        assert_eq!(r.depth_bias_representation, 2);
+        assert!(r.depth_bias_exact);
+        assert!(back.robust_buffer_access);
+
+        let c_blob = Tier2ComputeStateBlob {
+            robust_buffer_access: true,
+            ..Default::default()
+        };
+        let c_bytes = postcard::to_allocvec(&c_blob).unwrap();
+        let c_back: Tier2ComputeStateBlob = postcard::from_bytes(&c_bytes).unwrap();
+        assert!(c_back.robust_buffer_access);
     }
 }

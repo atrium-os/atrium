@@ -1746,7 +1746,7 @@ impl<'a> Builder<'a> {
                 {
                     if let Val::V(vv) = val {
                         let v_ty = self.out.ty(vv);
-                        if matches!(v_ty, Ty::I32 | Ty::I64) {
+                        if matches!(v_ty, Ty::I32 | Ty::I64 | Ty::F32) {
                             let _ = self.emit(r, v_ty, Op::Atomic(AtomicOp::Exchange, s, o, vv));
                             Self::emit_void(r, Op::MemoryBarrier);
                             return Ok(());
@@ -1761,7 +1761,8 @@ impl<'a> Builder<'a> {
             }
             S::AtomicIAdd { ptr, value } | S::AtomicAnd { ptr, value } | S::AtomicOr { ptr, value }
             | S::AtomicXor { ptr, value } | S::AtomicSMin { ptr, value } | S::AtomicSMax { ptr, value }
-            | S::AtomicUMin { ptr, value } | S::AtomicUMax { ptr, value } | S::AtomicExchange { ptr, value } => {
+            | S::AtomicUMin { ptr, value } | S::AtomicUMax { ptr, value } | S::AtomicExchange { ptr, value }
+            | S::AtomicFAdd { ptr, value } | S::AtomicFMin { ptr, value } | S::AtomicFMax { ptr, value } => {
                 let o = match &inst.op {
                     S::AtomicIAdd { .. } => AtomicOp::Add,
                     S::AtomicAnd { .. } => AtomicOp::And,
@@ -1771,6 +1772,9 @@ impl<'a> Builder<'a> {
                     S::AtomicSMax { .. } => AtomicOp::SMax,
                     S::AtomicUMin { .. } => AtomicOp::UMin,
                     S::AtomicUMax { .. } => AtomicOp::UMax,
+                    S::AtomicFAdd { .. } => AtomicOp::FAdd,
+                    S::AtomicFMin { .. } => AtomicOp::FMin,
+                    S::AtomicFMax { .. } => AtomicOp::FMax,
                     _ => AtomicOp::Exchange,
                 };
                 if o == AtomicOp::Exchange {
@@ -1779,6 +1783,9 @@ impl<'a> Builder<'a> {
                 let v = self.val(value)?;
                 let t = rt()?;
                 let res_val = if let Some(Val::ImageTexelPtr { image, coord, dim }) = self.vals.get(&ptr.id).copied() {
+                    if matches!(o, AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax) {
+                        return unsup("floating-point image atomics are not supported");
+                    }
                     let op_node = match image {
                         DescriptorSource::Scalar(s, b) => Op::ImageAtomic { op: o, image: (s, b), coord, val: v, dim },
                         DescriptorSource::Array { set, binding, index, non_uniform } => Op::ImageAtomicIndexed {
@@ -1897,6 +1904,9 @@ impl<'a> Builder<'a> {
                     IA::UMin => AtomicOp::UMin,
                     IA::UMax => AtomicOp::UMax,
                     IA::Exchange => AtomicOp::Exchange,
+                    IA::FAdd => AtomicOp::FAdd,
+                    IA::FMin => AtomicOp::FMin,
+                    IA::FMax => AtomicOp::FMax,
                 };
                 let idx = self.val(array_index)?;
                 let off = self.val(offset)?;
@@ -2451,6 +2461,7 @@ impl<'a> Builder<'a> {
                 S::ShuffleXor => SubgroupOp::ShuffleXor,
                 S::ShuffleUp => SubgroupOp::ShuffleUp,
                 S::ShuffleDown => SubgroupOp::ShuffleDown,
+                S::Rotate => SubgroupOp::Rotate,
                 S::Reduce(x) => SubgroupOp::Reduce(g(x, is_bool, is_float)?),
                 S::InclusiveScan(x) => SubgroupOp::InclusiveScan(g(x, is_bool, is_float)?),
                 S::ExclusiveScan(x) => SubgroupOp::ExclusiveScan(g(x, is_bool, is_float)?),
@@ -2493,7 +2504,7 @@ impl<'a> Builder<'a> {
                 let is_bool = sc == Scalar::Bool;
                 let is_float = matches!(sc, Scalar::F16 | Scalar::F32);
                 let o = sop(is_bool, is_float)?;
-                let extra = a.get(1).copied();
+                let extras = if a.len() > 1 { &a[1..] } else { &[] };
                 let is_bitwise_or_lane = matches!(
                     o,
                     SubgroupOp::Broadcast
@@ -2502,6 +2513,7 @@ impl<'a> Builder<'a> {
                         | SubgroupOp::ShuffleXor
                         | SubgroupOp::ShuffleUp
                         | SubgroupOp::ShuffleDown
+                        | SubgroupOp::Rotate
                 );
                 let sext = matches!(
                     o,
@@ -2527,7 +2539,7 @@ impl<'a> Builder<'a> {
                         _ => (x, x_ty),
                     };
                     let mut ops = vec![wide_x];
-                    ops.extend(extra);
+                    ops.extend_from_slice(extras);
                     let y = self.emit(r, wide_ty, Op::Subgroup(o, ops));
                     let narrowed = match x_ty {
                         Ty::I8 | Ty::I16 => {

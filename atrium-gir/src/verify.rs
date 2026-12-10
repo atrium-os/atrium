@@ -303,10 +303,15 @@ impl<'a> V<'a> {
                 let off_ty = if *sp == Space::PhysicalGlobal { Ty::I64 } else { Ty::I32 };
                 space_ok(sp) && ty(*o) == off_ty
             }
-            Op::Atomic(_, sp, o, v) => {
+            Op::Atomic(op, sp, o, v) => {
                 let off_ty = if *sp == Space::PhysicalGlobal { Ty::I64 } else { Ty::I32 };
                 let vt = ty(*v);
-                space_ok(sp) && ty(*o) == off_ty && (vt == Ty::I32 || vt == Ty::I64) && res == Some(vt)
+                let ty_ok = match op {
+                    AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax => vt == Ty::F32,
+                    AtomicOp::Exchange => matches!(vt, Ty::I32 | Ty::I64 | Ty::F32),
+                    _ => matches!(vt, Ty::I32 | Ty::I64),
+                };
+                space_ok(sp) && ty(*o) == off_ty && ty_ok && res == Some(vt)
             }
             Op::AtomicCompareExchange(sp, o, e, d) => {
                 let off_ty = if *sp == Space::PhysicalGlobal { Ty::I64 } else { Ty::I32 };
@@ -358,8 +363,9 @@ impl<'a> V<'a> {
                     && matches!(res, Some(Ty::V(_, 4)))
             }
             Op::ImageStore { coord, texel, .. } => ty(*coord).scalar() == Scalar::I32 && matches!(ty(*texel), Ty::V(_, 4)),
-            Op::ImageAtomic { coord, val, dim, .. } => {
-                !dim.is_subpass()
+            Op::ImageAtomic { op, coord, val, dim, .. } => {
+                !matches!(op, AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax)
+                    && !dim.is_subpass()
                     && ty(*coord).scalar() == Scalar::I32
                     && ty(*val) == Ty::I32
                     && res == Some(Ty::I32)
@@ -467,12 +473,17 @@ impl<'a> V<'a> {
                     && ty(*array_index) == Ty::I32
                     && ty(*offset) == Ty::I32
             }
-            Op::AtomicIndexed { set, binding, array_index, offset, val, .. } => {
+            Op::AtomicIndexed { op, set, binding, array_index, offset, val, .. } => {
                 let vt = ty(*val);
+                let ty_ok = match op {
+                    AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax => vt == Ty::F32,
+                    AtomicOp::Exchange => matches!(vt, Ty::I32 | Ty::I64 | Ty::F32),
+                    _ => matches!(vt, Ty::I32 | Ty::I64),
+                };
                 has_desc_array(*set, *binding, DescriptorArrayKind::Buffer)
                     && ty(*array_index) == Ty::I32
                     && ty(*offset) == Ty::I32
-                    && (vt == Ty::I32 || vt == Ty::I64)
+                    && ty_ok
                     && res == Some(vt)
             }
             Op::AtomicCompareExchangeIndexed { set, binding, array_index, offset, expected, desired, .. } => {
@@ -590,6 +601,12 @@ impl<'a> V<'a> {
                     (SubgroupOp::BroadcastFirst, [x]) => data(ty(*x)) && res == Some(ty(*x)),
                     (SubgroupOp::Broadcast | SubgroupOp::Shuffle | SubgroupOp::ShuffleXor | SubgroupOp::ShuffleUp | SubgroupOp::ShuffleDown, [x, i]) => {
                         data(ty(*x)) && ty(*i) == Ty::I32 && res == Some(ty(*x))
+                    }
+                    (SubgroupOp::Rotate, [x, delta]) => {
+                        data(ty(*x)) && ty(*delta) == Ty::I32 && res == Some(ty(*x))
+                    }
+                    (SubgroupOp::Rotate, [x, delta, cs]) => {
+                        data(ty(*x)) && ty(*delta) == Ty::I32 && ty(*cs) == Ty::I32 && res == Some(ty(*x))
                     }
                     (SubgroupOp::Reduce(a) | SubgroupOp::InclusiveScan(a) | SubgroupOp::ExclusiveScan(a), [x]) => {
                         let tx = ty(*x);

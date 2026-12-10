@@ -135,6 +135,7 @@ pub(crate) struct Isel<'a> {
     has_demote: bool,
     needs_wqm: bool,
     has_mem_barrier: bool,
+    pub(crate) robust_buffer_access: bool,
     /// Total workgroup LDS bytes needed (including ray query BVH traversal stack).
     pub lds_bytes: u32,
     pub(crate) ray_queries: HashMap<u32, crate::rt::RayQueryRegs>,
@@ -791,6 +792,7 @@ impl<'a> Isel<'a> {
             has_demote,
             needs_wqm,
             has_mem_barrier,
+            robust_buffer_access: false,
             lds_bytes: f.workgroup_bytes,
             ray_queries: HashMap::new(),
             rq_stack_base: HashMap::new(),
@@ -1687,6 +1689,34 @@ impl<'a> Isel<'a> {
         }
     }
 
+    fn emit_buffer_bounds_mask(
+        &mut self,
+        set: u32,
+        binding: u32,
+        vaddr: O,
+        ioff: i32,
+        access_bytes: u32,
+    ) -> Option<O> {
+        let idx = self.abi.buffers.iter().position(|&(s, b)| s == set && b == binding)?;
+        let sz_vr = *self.buf_size_regs.get(&idx)?;
+        let eff_off = if ioff == 0 {
+            vaddr
+        } else {
+            let t = O::R(self.vreg(Class::V, 1), 0);
+            self.valu("V_ADD_NC_U32", t, vec![vaddr, O::Imm(ioff as u32)], 0);
+            t
+        };
+        let end = O::R(self.vreg(Class::V, 1), 0);
+        self.valu("V_ADD_NC_U32", end, vec![eff_off, O::Imm(access_bytes)], 0);
+        let m1 = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_LT_U32", m1, vec![eff_off, end], 0);
+        let m2 = O::R(self.vreg(Class::S, 1), 0);
+        self.valu("V_CMP_GE_U32", m2, vec![O::R(sz_vr, 0), end], 0);
+        let mask = O::R(self.vreg(Class::S, 1), 0);
+        self.salu("S_AND_B32", mask, vec![m1, m2]);
+        Some(mask)
+    }
+
     fn inst(&mut self, i: &Inst) -> Result<(), Error> {
         let res = i.result;
         if res.map_or(false, |r| {
@@ -2488,16 +2518,25 @@ impl<'a> Isel<'a> {
                         (AtomicOp::UMin, _) => "DS_MIN_RTN_U64",
                         (AtomicOp::UMax, _) => "DS_MAX_RTN_U64",
                         (AtomicOp::Exchange, _) => "DS_STOREXCHG_RTN_B64",
+                        (AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax, _) => {
+                            return Err(Error::Internal("64-bit float LDS atomics are not supported".into()));
+                        }
                     }
                 } else {
                     match (o, used) {
                         (AtomicOp::Add, true) => "DS_ADD_RTN_U32",
                         (AtomicOp::Add, false) => "DS_ADD_U32",
+                        (AtomicOp::FAdd, true) => "DS_ADD_RTN_F32",
+                        (AtomicOp::FAdd, false) => "DS_ADD_F32",
                         (AtomicOp::And, _) => "DS_AND_RTN_B32",
                         (AtomicOp::Or, _) => "DS_OR_RTN_B32",
                         (AtomicOp::Xor, _) => "DS_XOR_RTN_B32",
                         (AtomicOp::SMin, _) => "DS_MIN_RTN_I32",
                         (AtomicOp::SMax, _) => "DS_MAX_RTN_I32",
+                        (AtomicOp::FMin, true) => "DS_MIN_NUM_RTN_F32",
+                        (AtomicOp::FMin, false) => "DS_MIN_NUM_F32",
+                        (AtomicOp::FMax, true) => "DS_MAX_NUM_RTN_F32",
+                        (AtomicOp::FMax, false) => "DS_MAX_NUM_F32",
                         (AtomicOp::UMin, _) => "DS_MIN_RTN_U32",
                         (AtomicOp::UMax, _) => "DS_MAX_RTN_U32",
                         (AtomicOp::Exchange, _) => "DS_STOREXCHG_RTN_B32",
@@ -2879,15 +2918,30 @@ impl<'a> Isel<'a> {
                     _ => 0,
                 };
                 let mem_scope = if self.has_mem_barrier { 2 } else { 0 };
+                let robust_buf = match *space {
+                    Space::Buffer { set, binding } if self.robust_buffer_access => Some((set, binding)),
+                    _ => None,
+                };
                 if matches!(ty.scalar(), Scalar::I8 | Scalar::I16 | Scalar::F16) && ty.comps() > 1 {
                     let elem = ty.scalar().bytes() as usize;
                     let name = if elem == 1 { "GLOBAL_LOAD_U8" } else { "GLOBAL_LOAD_U16" };
+                    if robust_buf.is_some() {
+                        for k in 0..ty.comps() {
+                            self.valu("V_MOV_B32", O::R(d, k as u8), vec![O::Imm(0)], 0);
+                        }
+                    }
                     for k in 0..ty.comps() {
                         let (vk, ik) = if is_phys_global {
                             (vaddr, ioff + (k * elem) as i32)
                         } else {
                             self.global_address_plus(vaddr, ioff, (k * elem) as i32)
                         };
+                        let rb_save = robust_buf.and_then(|(set, binding)| {
+                            let mask = self.emit_buffer_bounds_mask(set, binding, vk, ik, elem as u32)?;
+                            let s = self.vreg(Class::S, 1);
+                            self.salu("S_AND_SAVEEXEC_B32", O::R(s, 0), vec![mask]);
+                            Some(s)
+                        });
                         self.mi.push(MI::Global {
                             name,
                             vdst: Some(O::R(d, k as u8)),
@@ -2898,10 +2952,44 @@ impl<'a> Isel<'a> {
                             th,
                             scope: mem_scope,
                         });
+                        if let Some(s) = rb_save {
+                            self.salu("S_MOV_B32", O::Exec, vec![O::R(s, 0)]);
+                        }
                     }
                 } else if matches!(ty, Ty::I8 | Ty::I16 | Ty::F16) {
                     let name = if ty == Ty::I8 { "GLOBAL_LOAD_U8" } else { "GLOBAL_LOAD_U16" };
+                    let elem = ty.scalar().bytes() as u32;
+                    let rb_save = robust_buf.and_then(|(set, binding)| {
+                        self.valu("V_MOV_B32", O::R(d, 0), vec![O::Imm(0)], 0);
+                        let mask = self.emit_buffer_bounds_mask(set, binding, vaddr, ioff, elem)?;
+                        let s = self.vreg(Class::S, 1);
+                        self.salu("S_AND_SAVEEXEC_B32", O::R(s, 0), vec![mask]);
+                        Some(s)
+                    });
                     self.mi.push(MI::Global { name, vdst: Some(O::R(d, 0)), vaddr, saddr, data: None, ioff, th, scope: mem_scope });
+                    if let Some(s) = rb_save {
+                        self.salu("S_MOV_B32", O::Exec, vec![O::R(s, 0)]);
+                    }
+                } else if let Some((set, binding)) = robust_buf {
+                    let total_dw = Self::dwords(ty);
+                    for k in 0..total_dw {
+                        self.valu("V_MOV_B32", O::R(d, k), vec![O::Imm(0)], 0);
+                    }
+                    for dw in 0..total_dw {
+                        let (vk, ik) = if dw == 0 {
+                            (vaddr, ioff)
+                        } else {
+                            self.global_address_plus(vaddr, ioff, i32::from(dw) * 4)
+                        };
+                        if let Some(mask) = self.emit_buffer_bounds_mask(set, binding, vk, ik, 4) {
+                            let s = self.vreg(Class::S, 1);
+                            self.salu("S_AND_SAVEEXEC_B32", O::R(s, 0), vec![mask]);
+                            self.mi.push(MI::Global { name: "GLOBAL_LOAD_B32", vdst: Some(O::R(d, dw)), vaddr: vk, saddr, data: None, ioff: ik, th, scope: mem_scope });
+                            self.salu("S_MOV_B32", O::Exec, vec![O::R(s, 0)]);
+                        } else {
+                            self.mi.push(MI::Global { name: "GLOBAL_LOAD_B32", vdst: Some(O::R(d, dw)), vaddr: vk, saddr, data: None, ioff: ik, th, scope: mem_scope });
+                        }
+                    }
                 } else {
                     let total_dw = Self::dwords(ty);
                     let mut done = 0u8;
@@ -2945,6 +3033,22 @@ impl<'a> Isel<'a> {
                     Space::Buffer { set, binding } if self.stream_nt_buffers.contains(&(set, binding)) => 1,
                     _ => 0,
                 };
+                let robust_buf = match *space {
+                    Space::Buffer { set, binding } if self.robust_buffer_access => Some((set, binding)),
+                    _ => None,
+                };
+                let rb_store_save = robust_buf.and_then(|(set, binding)| {
+                    let store_bytes = u32::from(Self::dwords(ty)) * 4;
+                    let access_bytes = if matches!(ty.scalar(), Scalar::I8 | Scalar::I16 | Scalar::F16) {
+                        u32::from(ty.scalar().bytes() as u8) * (ty.comps() as u32)
+                    } else {
+                        store_bytes
+                    };
+                    let mask = self.emit_buffer_bounds_mask(set, binding, vaddr, ioff, access_bytes)?;
+                    let s = self.vreg(Class::S, 1);
+                    self.salu("S_AND_SAVEEXEC_B32", O::R(s, 0), vec![mask]);
+                    Some(s)
+                });
                 if matches!(ty.scalar(), Scalar::I8 | Scalar::I16 | Scalar::F16) && ty.comps() > 1 {
                     let elem = ty.scalar().bytes() as usize;
                     let name = if elem == 1 { "GLOBAL_STORE_B8" } else { "GLOBAL_STORE_B16" };
@@ -2999,6 +3103,9 @@ impl<'a> Isel<'a> {
                         done += chunk;
                     }
                 }
+                if let Some(s) = rb_store_save {
+                    self.salu("S_MOV_B32", O::Exec, vec![O::R(s, 0)]);
+                }
                 self.mask_fragment_side_effect_end(save);
             }
             Op::Atomic(o, space, off, v) => {
@@ -3030,15 +3137,21 @@ impl<'a> Isel<'a> {
                         AtomicOp::UMin => "GLOBAL_ATOMIC_MIN_U64",
                         AtomicOp::UMax => "GLOBAL_ATOMIC_MAX_U64",
                         AtomicOp::Exchange => "GLOBAL_ATOMIC_SWAP_B64",
+                        AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax => {
+                            return Err(Error::Internal("64-bit float global atomics are not supported".into()));
+                        }
                     }
                 } else {
                     match o {
                         AtomicOp::Add => "GLOBAL_ATOMIC_ADD_U32",
+                        AtomicOp::FAdd => "GLOBAL_ATOMIC_ADD_F32",
                         AtomicOp::And => "GLOBAL_ATOMIC_AND_B32",
                         AtomicOp::Or => "GLOBAL_ATOMIC_OR_B32",
                         AtomicOp::Xor => "GLOBAL_ATOMIC_XOR_B32",
                         AtomicOp::SMin => "GLOBAL_ATOMIC_MIN_I32",
                         AtomicOp::SMax => "GLOBAL_ATOMIC_MAX_I32",
+                        AtomicOp::FMin => "GLOBAL_ATOMIC_MIN_NUM_F32",
+                        AtomicOp::FMax => "GLOBAL_ATOMIC_MAX_NUM_F32",
                         AtomicOp::UMin => "GLOBAL_ATOMIC_MIN_U32",
                         AtomicOp::UMax => "GLOBAL_ATOMIC_MAX_U32",
                         AtomicOp::Exchange => "GLOBAL_ATOMIC_SWAP_B32",
@@ -3472,6 +3585,9 @@ impl<'a> Isel<'a> {
                     AtomicOp::UMin => "IMAGE_ATOMIC_MIN_UINT",
                     AtomicOp::UMax => "IMAGE_ATOMIC_MAX_UINT",
                     AtomicOp::Exchange => "IMAGE_ATOMIC_SWAP",
+                    AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax => {
+                        return unsup("floating-point image atomics are not supported");
+                    }
                 };
                 let r = res.unwrap();
                 let used = self.uses.get(&r).copied().unwrap_or(0) > 0;
@@ -4146,15 +4262,21 @@ impl<'a> Isel<'a> {
                 AtomicOp::UMin => "GLOBAL_ATOMIC_MIN_U64",
                 AtomicOp::UMax => "GLOBAL_ATOMIC_MAX_U64",
                 AtomicOp::Exchange => "GLOBAL_ATOMIC_SWAP_B64",
+                AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax => {
+                    return Err(Error::Internal("64-bit float indexed atomics are not supported".into()));
+                }
             }
         } else {
             match o {
                 AtomicOp::Add => "GLOBAL_ATOMIC_ADD_U32",
+                AtomicOp::FAdd => "GLOBAL_ATOMIC_ADD_F32",
                 AtomicOp::And => "GLOBAL_ATOMIC_AND_B32",
                 AtomicOp::Or => "GLOBAL_ATOMIC_OR_B32",
                 AtomicOp::Xor => "GLOBAL_ATOMIC_XOR_B32",
                 AtomicOp::SMin => "GLOBAL_ATOMIC_MIN_I32",
                 AtomicOp::SMax => "GLOBAL_ATOMIC_MAX_I32",
+                AtomicOp::FMin => "GLOBAL_ATOMIC_MIN_NUM_F32",
+                AtomicOp::FMax => "GLOBAL_ATOMIC_MAX_NUM_F32",
                 AtomicOp::UMin => "GLOBAL_ATOMIC_MIN_U32",
                 AtomicOp::UMax => "GLOBAL_ATOMIC_MAX_U32",
                 AtomicOp::Exchange => "GLOBAL_ATOMIC_SWAP_B32",
@@ -4902,6 +5024,9 @@ impl<'a> Isel<'a> {
             AtomicOp::UMin => "IMAGE_ATOMIC_MIN_UINT",
             AtomicOp::UMax => "IMAGE_ATOMIC_MAX_UINT",
             AtomicOp::Exchange => "IMAGE_ATOMIC_SWAP",
+            AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax => {
+                return unsup("floating-point indexed image atomics are not supported");
+            }
         };
         let used = self.uses.get(&res).copied().unwrap_or(0) > 0;
         let val_op = self.src(val, 0)?;
@@ -5384,7 +5509,7 @@ impl<'a> Isel<'a> {
                     self.valu("V_MOV_B32", d, vec![v], 0);
                 }
             }
-            SubgroupOp::Broadcast | SubgroupOp::Shuffle | SubgroupOp::ShuffleXor | SubgroupOp::ShuffleUp | SubgroupOp::ShuffleDown => {
+            SubgroupOp::Broadcast | SubgroupOp::Shuffle | SubgroupOp::ShuffleXor | SubgroupOp::ShuffleUp | SubgroupOp::ShuffleDown | SubgroupOp::Rotate => {
                 let raw_lane_op = self.src(args[1], 0)?;
                 if o == SubgroupOp::Broadcast && !self.is_vgpr_operand(&raw_lane_op) {
                     let wave_mask = if self.ps_wave64 { 63 } else { 31 };
@@ -5416,6 +5541,44 @@ impl<'a> Isel<'a> {
                     let lane_op = raw_lane_op;
                     let addr = O::R(self.vreg(Class::V, 1), 0);
                     match (o, lane_op) {
+                        (SubgroupOp::Rotate, _) => {
+                            let wave_mask = if self.ps_wave64 { 63u32 } else { 31u32 };
+                            let lane = self.lane_id();
+                            let sum = O::R(self.vreg(Class::V, 1), 0);
+                            self.valu("V_ADD_NC_U32", sum, vec![lane, lane_op], 0);
+                            let src_lane = O::R(self.vreg(Class::V, 1), 0);
+                            if args.len() == 3 {
+                                let cs = self.src(args[2], 0)?;
+                                let (mask, inv_mask) = if let O::Imm(k) = cs {
+                                    let m = k.saturating_sub(1);
+                                    let mv = if m <= 64 {
+                                        O::Imm(m)
+                                    } else {
+                                        let r = O::R(self.vreg(Class::V, 1), 0);
+                                        self.valu("V_MOV_B32", r, vec![O::Imm(m)], 0);
+                                        r
+                                    };
+                                    let iv = O::R(self.vreg(Class::V, 1), 0);
+                                    self.valu("V_MOV_B32", iv, vec![O::Imm(!m)], 0);
+                                    (mv, iv)
+                                } else {
+                                    let cv = self.in_vgpr(args[2])?;
+                                    let m = O::R(self.vreg(Class::V, 1), 0);
+                                    let im = O::R(self.vreg(Class::V, 1), 0);
+                                    self.valu("V_SUB_NC_U32", m, vec![cv, O::Imm(1)], 0);
+                                    self.valu("V_NOT_B32", im, vec![m], 0);
+                                    (m, im)
+                                };
+                                let base = O::R(self.vreg(Class::V, 1), 0);
+                                let off = O::R(self.vreg(Class::V, 1), 0);
+                                self.valu("V_AND_B32", base, vec![lane, inv_mask], 0);
+                                self.valu("V_AND_B32", off, vec![sum, mask], 0);
+                                self.valu("V_OR_B32", src_lane, vec![base, off], 0);
+                            } else {
+                                self.valu("V_AND_B32", src_lane, vec![sum, O::Imm(wave_mask)], 0);
+                            }
+                            self.valu("V_LSHLREV_B32", addr, vec![O::Imm(2), src_lane], 0);
+                        }
                         (SubgroupOp::Broadcast | SubgroupOp::Shuffle, O::Imm(b)) => {
                             self.valu("V_MOV_B32", addr, vec![O::Imm(b.wrapping_mul(4))], 0);
                         }
@@ -5892,6 +6055,7 @@ impl<'a> Isel<'a> {
     fn smem_ok(&self, space: Space, off: ValueId, r: ValueId) -> bool {
         if !self.exec_live
             || self.written.contains(&space)
+            || (self.robust_buffer_access && matches!(space, Space::Buffer { .. }))
             || (matches!(space, Space::Buffer { .. }) && self.written.contains(&Space::PhysicalGlobal))
             || !self.u.is_uniform(off)
         {
@@ -8683,5 +8847,43 @@ mod tests {
             let bin = crate::compile_with(&fs, &opts).expect("compile sparse mrt fs");
             assert_eq!(bin.exports, expected, "remap={remap:?}");
         }
+
+        // 3. Wave 44: robust_buffer_access enables buffer_sizes, disables SMEM buffer loads,
+        // and emits S_AND_SAVEEXEC_B32 + pre-zeroing around uniform/SSBO loads.
+        let mut rfs = Function {
+            name: "robust_buf_fs".into(),
+            stage: Stage::Fragment,
+            inputs: vec![],
+            outputs: vec![Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) }],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![(0, 0)],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
+            body: vec![],
+        };
+        let z_off = rfs.new_value(Ty::I32);
+        let ld_v4 = rfs.new_value(Ty::V(Scalar::F32, 4));
+        rfs.body = vec![
+            Node::Inst(Inst { result: Some(z_off), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(ld_v4), op: Op::Load(Space::Buffer { set: 0, binding: 0 }, z_off) }),
+            Node::Inst(Inst { result: None, op: Op::Export(vec![ld_v4]) }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+        let r_bin = crate::compile_with(
+            &rfs,
+            &crate::Options { robust_buffer_access: true, ..crate::Options::default() },
+        )
+        .expect("compile robust buffer access fs");
+        assert!(r_bin.abi.buffer_sizes, "robust_buffer_access must enable abi.buffer_sizes");
+        let r_dis = crate::listing(&r_bin.code);
+        assert!(r_dis.contains("S_AND_SAVEEXEC_B32"), "expected S_AND_SAVEEXEC_B32 in:\n{r_dis}");
+        assert!(r_dis.contains("GLOBAL_LOAD_B32"), "expected GLOBAL_LOAD_B32 in:\n{r_dis}");
     }
 }

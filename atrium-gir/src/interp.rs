@@ -864,6 +864,15 @@ impl<'a> Wg<'a> {
                         out.push((l, at(self, src)));
                     }
                 }
+                SubgroupOp::Rotate => {
+                    let cs = args.get(2).map(|id| self.s(*id, first) as usize).unwrap_or(sz).clamp(1, sz);
+                    for &l in &act {
+                        let me = l - base;
+                        let delta = a(self, 1, l) as usize;
+                        let src = (me / cs) * cs + (me % cs + delta) % cs;
+                        out.push((l, at(self, src as i64)));
+                    }
+                }
                 SubgroupOp::Reduce(g) | SubgroupOp::InclusiveScan(g) | SubgroupOp::ExclusiveScan(g) => {
                     let mut acc = g.identity();
                     let mut pre = vec![];
@@ -951,6 +960,15 @@ impl<'a> Wg<'a> {
                             _ => me + k,
                         };
                         out.push((l, at(self, src)));
+                    }
+                }
+                SubgroupOp::Rotate => {
+                    let cs = args.get(2).map(|id| self.s(*id, first) as usize).unwrap_or(sz).clamp(1, sz);
+                    for &l in &act {
+                        let me = l - base;
+                        let delta = self.s(args[1], l) as usize;
+                        let src = (me / cs) * cs + (me % cs + delta) % cs;
+                        out.push((l, at(self, src as i64)));
                     }
                 }
                 SubgroupOp::Reduce(g) | SubgroupOp::InclusiveScan(g) | SubgroupOp::ExclusiveScan(g) => {
@@ -1121,6 +1139,7 @@ impl<'a> Wg<'a> {
                             AtomicOp::UMin => old.min(v),
                             AtomicOp::UMax => old.max(v),
                             AtomicOp::Exchange => v,
+                            AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax => unreachable!("float atomics are 32-bit"),
                         };
                         self.store(*s, off, 2, u64_lane(new), l)?;
                         Some(u64_lane(old))
@@ -1137,6 +1156,9 @@ impl<'a> Wg<'a> {
                             AtomicOp::UMin => old.min(v),
                             AtomicOp::UMax => old.max(v),
                             AtomicOp::Exchange => v,
+                            AtomicOp::FAdd => (f32::from_bits(old) + f32::from_bits(v)).to_bits(),
+                            AtomicOp::FMin => f32::from_bits(old).min(f32::from_bits(v)).to_bits(),
+                            AtomicOp::FMax => f32::from_bits(old).max(f32::from_bits(v)).to_bits(),
                         };
                         self.store(*s, off, 1, [new, 0, 0, 0], l)?;
                         Some([old, 0, 0, 0])
@@ -1287,6 +1309,9 @@ impl<'a> Wg<'a> {
                                 AtomicOp::UMin => old.min(v),
                                 AtomicOp::UMax => old.max(v),
                                 AtomicOp::Exchange => v,
+                                AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax => {
+                                    return err("floating-point image atomics are not supported".to_string());
+                                }
                             };
                             tex[0] = f32::from_bits(new);
                             img.store(x, y, tex);
@@ -1407,6 +1432,7 @@ impl<'a> Wg<'a> {
                                     AtomicOp::UMin => old.min(v),
                                     AtomicOp::UMax => old.max(v),
                                     AtomicOp::Exchange => v,
+                                    AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax => unreachable!("float atomics are 32-bit"),
                                 };
                                 m[off..off + 8].copy_from_slice(&new.to_le_bytes());
                                 Some(u64_lane(old))
@@ -1426,6 +1452,9 @@ impl<'a> Wg<'a> {
                                     AtomicOp::UMin => old.min(v),
                                     AtomicOp::UMax => old.max(v),
                                     AtomicOp::Exchange => v,
+                                    AtomicOp::FAdd => (f32::from_bits(old) + f32::from_bits(v)).to_bits(),
+                                    AtomicOp::FMin => f32::from_bits(old).min(f32::from_bits(v)).to_bits(),
+                                    AtomicOp::FMax => f32::from_bits(old).max(f32::from_bits(v)).to_bits(),
                                 };
                                 m[off..off + 4].copy_from_slice(&new.to_le_bytes());
                                 Some([old, 0, 0, 0])
@@ -1579,6 +1608,9 @@ impl<'a> Wg<'a> {
                                     AtomicOp::UMin => old.min(v),
                                     AtomicOp::UMax => old.max(v),
                                     AtomicOp::Exchange => v,
+                                    AtomicOp::FAdd | AtomicOp::FMin | AtomicOp::FMax => {
+                                        return err("floating-point image atomics are not supported".to_string());
+                                    }
                                 };
                                 img.texels[i][0] = f32::from_bits(new);
                                 old

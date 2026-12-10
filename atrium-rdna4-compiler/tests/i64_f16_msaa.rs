@@ -629,3 +629,67 @@ fn wave42_physical_storage_buffer_scalar_f16_array() {
     assert!(names.contains(&"GLOBAL_LOAD_U16"), "expected GLOBAL_LOAD_U16: {names:?}");
     assert!(names.contains(&"GLOBAL_STORE_B16"), "expected GLOBAL_STORE_B16: {names:?}");
 }
+
+#[test]
+fn wave44_f32_global_and_lds_atomics_compile() {
+    use atrium_gir as g;
+
+    let mut f = g::Function {
+        name: "main".into(),
+        stage: g::Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 4,
+        buffers: vec![(0, 0)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let c0 = f.new_value(g::Ty::I32);
+    let f1 = f.new_value(g::Ty::F32);
+    let g_add = f.new_value(g::Ty::F32);
+    let g_min = f.new_value(g::Ty::F32);
+    let g_max = f.new_value(g::Ty::F32);
+    let d_add = f.new_value(g::Ty::F32);
+    let d_min = f.new_value(g::Ty::F32);
+    let d_max = f.new_value(g::Ty::F32);
+    let s1 = f.new_value(g::Ty::F32);
+    let s2 = f.new_value(g::Ty::F32);
+    let s3 = f.new_value(g::Ty::F32);
+    f.body = vec![
+        g::Node::Inst(g::Inst { result: Some(c0), op: g::Op::Const(0) }),
+        g::Node::Inst(g::Inst { result: Some(f1), op: g::Op::Const(1.0f32.to_bits()) }),
+        g::Node::Inst(g::Inst { result: Some(g_add), op: g::Op::Atomic(g::AtomicOp::FAdd, g::Space::Buffer { set: 0, binding: 0 }, c0, f1) }),
+        g::Node::Inst(g::Inst { result: Some(g_min), op: g::Op::Atomic(g::AtomicOp::FMin, g::Space::Buffer { set: 0, binding: 0 }, c0, f1) }),
+        g::Node::Inst(g::Inst { result: Some(g_max), op: g::Op::Atomic(g::AtomicOp::FMax, g::Space::Buffer { set: 0, binding: 0 }, c0, f1) }),
+        g::Node::Inst(g::Inst { result: Some(d_add), op: g::Op::Atomic(g::AtomicOp::FAdd, g::Space::Workgroup, c0, f1) }),
+        g::Node::Inst(g::Inst { result: Some(d_min), op: g::Op::Atomic(g::AtomicOp::FMin, g::Space::Workgroup, c0, f1) }),
+        g::Node::Inst(g::Inst { result: Some(d_max), op: g::Op::Atomic(g::AtomicOp::FMax, g::Space::Workgroup, c0, f1) }),
+        g::Node::Inst(g::Inst { result: Some(s1), op: g::Op::Bin(g::BinOp::FAdd, g_add, g_min) }),
+        g::Node::Inst(g::Inst { result: Some(s2), op: g::Op::Bin(g::BinOp::FAdd, g_max, d_add) }),
+        g::Node::Inst(g::Inst { result: Some(s3), op: g::Op::Bin(g::BinOp::FAdd, d_min, d_max) }),
+        g::Node::Inst(g::Inst { result: None, op: g::Op::Store(g::Space::Buffer { set: 0, binding: 0 }, c0, s1) }),
+        g::Node::Inst(g::Inst { result: None, op: g::Op::Store(g::Space::Buffer { set: 0, binding: 0 }, c0, s2) }),
+        g::Node::Inst(g::Inst { result: None, op: g::Op::Store(g::Space::Buffer { set: 0, binding: 0 }, c0, s3) }),
+        g::Node::Inst(g::Inst { result: None, op: g::Op::Return }),
+    ];
+    let bin = compile(&f).expect("Wave 44 f32 atomics must compile");
+    let names: Vec<&str> = decode_all(&bin.code).into_iter().map(|d| d.inst).collect();
+    for expected in [
+        "GLOBAL_ATOMIC_ADD_F32",
+        "GLOBAL_ATOMIC_MIN_NUM_F32",
+        "GLOBAL_ATOMIC_MAX_NUM_F32",
+        "DS_ADD_RTN_F32",
+        "DS_MIN_NUM_RTN_F32",
+        "DS_MAX_NUM_RTN_F32",
+    ] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+}

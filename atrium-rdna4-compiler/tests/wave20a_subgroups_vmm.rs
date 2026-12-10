@@ -724,3 +724,49 @@ fn wave37_subgroup_broadcast_f16vec2_exact_cts_interp_and_isa() {
         "expected V_CNDMASK_B32, V_READLANE_B32, and V_CVT_F32_F16 in ISA"
     );
 }
+
+#[test]
+fn wave44_subgroup_rotate_and_clustered_rotate_compile() {
+    use atrium_gir as g;
+
+    let mut f = g::Function {
+        name: "main".into(),
+        stage: g::Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [32, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 0)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let c0 = f.new_value(g::Ty::I32);
+    let c1 = f.new_value(g::Ty::I32);
+    let c8 = f.new_value(g::Ty::I32);
+    let lid = f.new_value(g::Ty::I32);
+    let r_full = f.new_value(g::Ty::I32);
+    let r_cl = f.new_value(g::Ty::I32);
+    let sum = f.new_value(g::Ty::I32);
+    f.body = vec![
+        g::Node::Inst(g::Inst { result: Some(c0), op: g::Op::Const(0) }),
+        g::Node::Inst(g::Inst { result: Some(c1), op: g::Op::Const(1) }),
+        g::Node::Inst(g::Inst { result: Some(c8), op: g::Op::Const(8) }),
+        g::Node::Inst(g::Inst { result: Some(lid), op: g::Op::Builtin(g::Builtin::LocalIndex) }),
+        g::Node::Inst(g::Inst { result: Some(r_full), op: g::Op::Subgroup(g::SubgroupOp::Rotate, vec![lid, c1]) }),
+        g::Node::Inst(g::Inst { result: Some(r_cl), op: g::Op::Subgroup(g::SubgroupOp::Rotate, vec![lid, c1, c8]) }),
+        g::Node::Inst(g::Inst { result: Some(sum), op: g::Op::Bin(g::BinOp::IAdd, r_full, r_cl) }),
+        g::Node::Inst(g::Inst { result: None, op: g::Op::Store(g::Space::Buffer { set: 0, binding: 0 }, c0, sum) }),
+        g::Node::Inst(g::Inst { result: None, op: g::Op::Return }),
+    ];
+    let bin = compile(&f).expect("SubgroupOp::Rotate must compile");
+    let text = listing(&bin.code);
+    assert!(!text.contains('<'), "decode error in listing:\n{text}");
+    assert!(text.contains("DS_BPERMUTE_B32"), "expected DS_BPERMUTE_B32:\n{text}");
+}

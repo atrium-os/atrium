@@ -32,7 +32,7 @@ use atrium_rdna4_cmd::descriptors::{
 };
 use atrium_rdna4_cmd::graphics::{
     sum_occlusion_slot, BlendAttachmentState, BlendFactor, BlendOp, ColorFormat, CompareOp,
-    CullMode, DepthBiasState, DepthStencilFormat, DepthStencilState, FrontFace,
+    CullMode, DepthBiasRepresentation, DepthBiasState, DepthStencilFormat, DepthStencilState, FrontFace,
     GraphicsPipelineState, IndexType, LogicOp, PolygonMode, PrimitiveTopology, RasterizerState,
     StencilFaceState, StencilOp, VaryingDesc, VaryingInterp, COLOR_PITCH, OCCLUSION_SLOT_BYTES,
 };
@@ -361,6 +361,32 @@ pub(crate) fn pipeline_barrier_needs_l1_acquire(dst_stage_mask: u32, stream_opt:
     (dst_stage_mask & !L2_ONLY_DST_STAGES) != 0
 }
 
+pub(crate) fn depth_bias_representation_from_u8(rep: u8) -> DepthBiasRepresentation {
+    match rep {
+        1 => DepthBiasRepresentation::LeastRepresentableValueForceUnorm,
+        2 => DepthBiasRepresentation::Float,
+        _ => DepthBiasRepresentation::LeastRepresentableValueFormat,
+    }
+}
+
+pub(crate) fn depth_bias_from_raster(
+    r: &aqueduct_gpu::Tier2RasterState,
+) -> Result<DepthBiasState, String> {
+    if !r.depth_bias_constant_factor.is_finite()
+        || !r.depth_bias_clamp.is_finite()
+        || !r.depth_bias_slope_factor.is_finite()
+    {
+        return Err("non-finite depth_bias state".into());
+    }
+    Ok(DepthBiasState {
+        constant_factor: r.depth_bias_constant_factor,
+        clamp: r.depth_bias_clamp,
+        slope_factor: r.depth_bias_slope_factor,
+        representation: depth_bias_representation_from_u8(r.depth_bias_representation),
+        exact: r.depth_bias_exact,
+    })
+}
+
 /// Extract validated static depth-bias factors from `Tier2PipelineStateBlob`,
 /// even when `depth_bias_enable` is initially false so a later dynamic
 /// `vkCmdSetDepthBiasEnable(VK_TRUE)` restores them.
@@ -374,20 +400,12 @@ pub(crate) fn extract_static_depth_bias(
         && r.depth_bias_constant_factor == 0.0
         && r.depth_bias_clamp == 0.0
         && r.depth_bias_slope_factor == 0.0
+        && r.depth_bias_representation == 0
+        && !r.depth_bias_exact
     {
         return Ok(None);
     }
-    if !r.depth_bias_constant_factor.is_finite()
-        || !r.depth_bias_clamp.is_finite()
-        || !r.depth_bias_slope_factor.is_finite()
-    {
-        return Err("non-finite depth_bias state".into());
-    }
-    Ok(Some(DepthBiasState {
-        constant_factor: r.depth_bias_constant_factor,
-        clamp: r.depth_bias_clamp,
-        slope_factor: r.depth_bias_slope_factor,
-    }))
+    Ok(Some(depth_bias_from_raster(r)?))
 }
 
 pub(crate) const MAX_DESCRIPTOR_ARRAY_SLOTS: usize = 1024;
@@ -2817,19 +2835,7 @@ fn build_graphics_pipeline_state_with_kill_opt(
     };
 
     let depth_bias = match &state.raster {
-        Some(r) if r.depth_bias_enable => {
-            if !r.depth_bias_constant_factor.is_finite()
-                || !r.depth_bias_clamp.is_finite()
-                || !r.depth_bias_slope_factor.is_finite()
-            {
-                return Err("non-finite depth_bias state".into());
-            }
-            Some(DepthBiasState {
-                constant_factor: r.depth_bias_constant_factor,
-                clamp: r.depth_bias_clamp,
-                slope_factor: r.depth_bias_slope_factor,
-            })
-        }
+        Some(r) if r.depth_bias_enable => Some(depth_bias_from_raster(r)?),
         _ => None,
     };
 
@@ -3104,6 +3110,7 @@ pub(crate) struct ParsedBeginRenderPass {
     pub preserve: bool,
     pub preserve_depth: bool,
     pub preserve_stencil: bool,
+    pub single_layer_clear: bool,
     pub stencil_clear: u8,
     pub area: Option<(u32, u32, u32, u32)>,
 }
@@ -3128,6 +3135,7 @@ pub(crate) fn parse_begin_render_pass(body: &[u8]) -> Result<ParsedBeginRenderPa
                 preserve,
                 preserve_depth: preserve,
                 preserve_stencil: preserve,
+                single_layer_clear: flags & 0x2000 != 0,
                 stencil_clear: 0,
                 area: None,
             })
@@ -3177,6 +3185,7 @@ pub(crate) fn parse_begin_render_pass(body: &[u8]) -> Result<ParsedBeginRenderPa
                 preserve,
                 preserve_depth,
                 preserve_stencil,
+                single_layer_clear: flags & 0x2000 != 0,
                 stencil_clear,
                 area,
             })

@@ -820,6 +820,27 @@ pub enum Op {
         /// New value.
         value: Value,
     },
+    /// `*ptr += value` (32-bit float); returns old value.
+    AtomicFAdd {
+        /// Pointer.
+        ptr: Value,
+        /// Addend.
+        value: Value,
+    },
+    /// `*ptr = min(*ptr, value)` (32-bit float minNum); returns old value.
+    AtomicFMin {
+        /// Pointer.
+        ptr: Value,
+        /// Comparand.
+        value: Value,
+    },
+    /// `*ptr = max(*ptr, value)` (32-bit float maxNum); returns old value.
+    AtomicFMax {
+        /// Pointer.
+        ptr: Value,
+        /// Comparand.
+        value: Value,
+    },
 
     // ── Image / sampler ────────────────────────────────────────
     //
@@ -1358,6 +1379,12 @@ pub enum IndexedAtomicOp {
     UMax,
     /// Unconditional swap.
     Exchange,
+    /// 32-bit float add.
+    FAdd,
+    /// 32-bit float minNum.
+    FMin,
+    /// 32-bit float maxNum.
+    FMax,
 }
 
 /// Kind of descriptor array binding.
@@ -1488,6 +1515,8 @@ pub enum SubgroupOp {
     ShuffleUp,
     /// `args[0]` from invocation `id + args[1]`.
     ShuffleDown,
+    /// `args[0]` rotated within the wave or optional cluster `args[2]` by `args[1]`.
+    Rotate,
     /// Reduction over the active invocations.
     Reduce(GroupArith),
     /// Inclusive prefix over the active invocations, in id order.
@@ -1576,7 +1605,10 @@ impl Op {
             | AtomicOr { ptr: a, value: b } | AtomicXor { ptr: a, value: b }
             | AtomicSMin { ptr: a, value: b } | AtomicSMax { ptr: a, value: b }
             | AtomicUMin { ptr: a, value: b } | AtomicUMax { ptr: a, value: b }
-            | AtomicExchange { ptr: a, value: b } => {
+            | AtomicExchange { ptr: a, value: b }
+            | AtomicFAdd { ptr: a, value: b }
+            | AtomicFMin { ptr: a, value: b }
+            | AtomicFMax { ptr: a, value: b } => {
                 out.push(a.id);
                 out.push(b.id);
             }

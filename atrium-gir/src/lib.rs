@@ -307,6 +307,12 @@ pub enum AtomicOp {
     UMax,
     /// Exchange.
     Exchange,
+    /// 32-bit float add.
+    FAdd,
+    /// 32-bit float minNum.
+    FMin,
+    /// 32-bit float maxNum.
+    FMax,
 }
 
 /// Kind of descriptor held in a descriptor array binding.
@@ -671,6 +677,8 @@ pub enum SubgroupOp {
     ShuffleUp,
     /// `(x, d) -> x` from invocation `self + d`.
     ShuffleDown,
+    /// `(x, delta[, cluster_size]) -> x` rotated within wave or cluster.
+    Rotate,
     /// `(x) -> x`: reduction over the active invocations in id order.
     Reduce(GroupArith),
     /// `(x) -> x`: inclusive prefix in id order.

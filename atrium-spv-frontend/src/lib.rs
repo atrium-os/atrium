@@ -200,15 +200,20 @@ pub fn translate_with_options(
             let accepted = matches!(*cap,
                 C::Matrix
                 | C::Shader
-                // Subgroup ops lower trivially at subgroupSize=1.
+                // Subgroup ops lower trivially at subgroupSize=1 or natively on GFX12.
                 | C::GroupNonUniform
                 | C::GroupNonUniformVote
                 | C::GroupNonUniformArithmetic
                 | C::GroupNonUniformBallot
                 | C::GroupNonUniformShuffle
                 | C::GroupNonUniformShuffleRelative
+                | C::GroupNonUniformRotateKHR
                 | C::GroupNonUniformClustered
                 | C::GroupNonUniformQuad
+                // SPV_KHR_float_controls2 & SPV_EXT_shader_atomic_float{,2}.
+                | C::FloatControls2
+                | C::AtomicFloat32AddEXT
+                | C::AtomicFloat32MinMaxEXT
                 // textureQueryLevels / textureSize etc.
                 | C::ImageQuery
                 // dFdxFine / dFdyCoarse etc. -- lowered to

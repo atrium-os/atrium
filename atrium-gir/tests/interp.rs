@@ -1105,3 +1105,91 @@ fn wave43_helper_invocation_and_dynamic_accel_verify_and_atomic_barriers() {
     });
     assert!(has_swap, "AtomicStore must lower to Op::Atomic(Exchange, ...)");
 }
+
+#[test]
+fn wave44_subgroup_rotate_and_f32_atomics_verify_and_interp() {
+    let mut f = Function {
+        name: "main".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [8, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 0), (0, 1)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let c0 = f.new_value(Ty::I32);
+    let c1 = f.new_value(Ty::I32);
+    let c4 = f.new_value(Ty::I32);
+    let lid = f.new_value(Ty::I32);
+    let r_full = f.new_value(Ty::I32);
+    let r_cl = f.new_value(Ty::I32);
+    let f1 = f.new_value(Ty::F32);
+    let f0 = f.new_value(Ty::F32);
+    let fneg2 = f.new_value(Ty::F32);
+    let f5 = f.new_value(Ty::F32);
+    let old1 = f.new_value(Ty::F32);
+    let old2 = f.new_value(Ty::F32);
+    let old3 = f.new_value(Ty::F32);
+    let old4 = f.new_value(Ty::F32);
+    let packed = f.new_value(Ty::I32);
+    let off = f.new_value(Ty::I32);
+    let c32 = f.new_value(Ty::I32);
+    let byte_off = f.new_value(Ty::I32);
+    f.body = vec![
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }),
+        Node::Inst(Inst { result: Some(c4), op: Op::Const(4) }),
+        Node::Inst(Inst { result: Some(c32), op: Op::Const(32) }),
+        Node::Inst(Inst { result: Some(f1), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(f0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(fneg2), op: Op::Const((-2.0f32).to_bits()) }),
+        Node::Inst(Inst { result: Some(f5), op: Op::Const(5.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(lid), op: Op::Builtin(Builtin::LocalIndex) }),
+        Node::Inst(Inst { result: Some(r_full), op: Op::Subgroup(SubgroupOp::Rotate, vec![lid, c1]) }),
+        Node::Inst(Inst { result: Some(r_cl), op: Op::Subgroup(SubgroupOp::Rotate, vec![lid, c1, c4]) }),
+        Node::Inst(Inst { result: Some(packed), op: Op::Bin(BinOp::IMul, r_cl, c4) }),
+        Node::Inst(Inst { result: Some(byte_off), op: Op::Bin(BinOp::IMul, lid, c4) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, byte_off, packed) }),
+        Node::Inst(Inst { result: Some(off), op: Op::Bin(BinOp::IAdd, r_full, c0) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, c32, off) }),
+        Node::Inst(Inst { result: Some(old1), op: Op::Atomic(AtomicOp::FAdd, Space::Buffer { set: 0, binding: 1 }, c0, f1) }),
+        Node::Inst(Inst { result: Some(old2), op: Op::Atomic(AtomicOp::FMin, Space::Buffer { set: 0, binding: 1 }, c0, fneg2) }),
+        Node::Inst(Inst { result: Some(old3), op: Op::Atomic(AtomicOp::FMax, Space::Buffer { set: 0, binding: 1 }, c0, f5) }),
+        Node::Inst(Inst { result: Some(old4), op: Op::Atomic(AtomicOp::Exchange, Space::Buffer { set: 0, binding: 1 }, c0, f0) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, c4, old1) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, c4, old3) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, c4, old2) }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 1 }, c4, old4) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+    verify::verify(&f).expect("Wave 44 rotate & f32 atomics must verify");
+
+    let mut bufs: interp::Buffers = HashMap::from([
+        ((0, 0), vec![0u8; 36]),
+        ((0, 1), vec![0u8; 8]),
+    ]);
+    let mut f1x1 = f.clone();
+    f1x1.local_size = [1, 1, 1];
+    interp::run(&f1x1, [1, 1, 1], &mut bufs).expect("1x1 interp");
+    let final_atom = f32::from_le_bytes(bufs[&(0, 1)][0..4].try_into().unwrap());
+    let final_old4 = f32::from_le_bytes(bufs[&(0, 1)][4..8].try_into().unwrap());
+    assert_eq!(final_atom, 0.0);
+    assert_eq!(final_old4, 5.0);
+
+    let mut bufs8: interp::Buffers = HashMap::from([
+        ((0, 0), vec![0u8; 36]),
+        ((0, 1), vec![0u8; 8]),
+    ]);
+    interp::run(&f, [1, 1, 1], &mut bufs8).expect("8x1 rotate interp");
+    let words: Vec<u32> = bufs8[&(0, 0)].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(words[..8], [4, 8, 12, 0, 20, 24, 28, 16]);
+}

@@ -595,3 +595,79 @@ fn wave43_1d_array_cube_array_helper_scratch_bitfield_and_f16_exp2() {
         .expect_err("Grad missing dy definition must return Malformed");
     assert!(matches!(err, FrontendError::Malformed(_)), "got {err:?}");
 }
+
+#[test]
+fn wave44_subgroup_rotate_float_controls2_reconvergence_and_f32_atomics_translate() {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::{Builder, Operand};
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel, FunctionControl,
+        MemoryModel, Scope, StorageClass,
+    };
+
+    let assemble_bytes = |m: &rspirv::dr::Module| -> Vec<u8> {
+        m.assemble().iter().flat_map(|w| w.to_le_bytes()).collect()
+    };
+
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.capability(Capability::GroupNonUniform);
+    b.capability(Capability::GroupNonUniformRotateKHR);
+    b.capability(Capability::FloatControls2);
+    b.capability(Capability::AtomicFloat32AddEXT);
+    b.capability(Capability::AtomicFloat32MinMaxEXT);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void_t = b.type_void();
+    let f32_t = b.type_float(32, None);
+    let u32_t = b.type_int(32, 0);
+    let st_t = b.type_struct([f32_t]);
+    b.decorate(st_t, Decoration::Block, []);
+    b.member_decorate(st_t, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let ptr_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, st_t);
+    let ptr_f32 = b.type_pointer(None, StorageClass::StorageBuffer, f32_t);
+    let var = b.variable(ptr_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(var, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(var, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let fn_t = b.type_function(void_t, []);
+    let f = b.begin_function(void_t, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let c0_u = b.constant_bit32(u32_t, 0);
+    let c1_u = b.constant_bit32(u32_t, 1);
+    let c4_u = b.constant_bit32(u32_t, 4);
+    let scope = b.constant_bit32(u32_t, Scope::Subgroup as u32);
+    let sem = b.constant_bit32(u32_t, 0);
+    let val_f = b.constant_bit32(f32_t, 1.5f32.to_bits());
+    b.decorate(val_f, Decoration::FPFastMathMode, [Operand::FPFastMathMode(rspirv::spirv::FPFastMathMode::NSZ)]);
+
+    let rot_full = b
+        .group_non_uniform_rotate_khr(f32_t, None, scope, val_f, c1_u, None)
+        .unwrap();
+    let rot_cl = b
+        .group_non_uniform_rotate_khr(f32_t, None, scope, rot_full, c1_u, Some(c4_u))
+        .unwrap();
+    let elem = b.access_chain(ptr_f32, None, var, [c0_u]).unwrap();
+    let a1 = b.atomic_f_add_ext(f32_t, None, elem, scope, sem, rot_cl).unwrap();
+    let a2 = b.atomic_f_min_ext(f32_t, None, elem, scope, sem, a1).unwrap();
+    let a3 = b.atomic_f_max_ext(f32_t, None, elem, scope, sem, a2).unwrap();
+    let _ex = b.atomic_exchange(f32_t, None, elem, scope, sem, a3).unwrap();
+    let _ld = b.atomic_load(f32_t, None, elem, scope, sem).unwrap();
+    b.atomic_store(elem, scope, sem, a3).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(ExecutionModel::GLCompute, f, "main", &[] as &[u32]);
+    b.execution_mode(f, ExecutionMode::LocalSize, [1u32, 1, 1]);
+    b.execution_mode(f, ExecutionMode::MaximallyReconvergesKHR, []);
+
+    let bytes = assemble_bytes(&b.module());
+    atrium_spv_frontend::translate_with_options(
+        &bytes,
+        &atrium_spv_frontend::Options {
+            native_subgroups: true,
+            ..Default::default()
+        },
+    )
+    .expect("Wave 44 rotate + float_controls2 + reconvergence + f32 atomics must translate");
+}
