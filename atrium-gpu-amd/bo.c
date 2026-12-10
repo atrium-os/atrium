@@ -214,6 +214,9 @@ amd_bo_backing_alloc(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
 
 	if (size == 0 || size > (uint64_t)ATRIUM_AMD_BO_MAX_PAGES * PAGE_SIZE)
 		return (EINVAL);
+	if ((flags & ~(ATRIUM_GPU_BO_VRAM | ATRIUM_GPU_BO_CPU_ACCESS |
+	    ATRIUM_GPU_BO_DCC)) != 0)
+		return (EINVAL);
 	rounded = round_page(size);
 	npages = rounded / PAGE_SIZE;
 
@@ -221,7 +224,23 @@ amd_bo_backing_alloc(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
 		uint64_t vram_off;
 		int alloc_flags = 0;
 		bool cpu_access = (flags & ATRIUM_GPU_BO_CPU_ACCESS) != 0;
+		bool dcc = (flags & ATRIUM_GPU_BO_DCC) != 0;
 		int i;
+
+		if (dcc) {
+			if (cpu_access)
+				return (EINVAL);
+			if (!amd_is_si(sc))
+				return (EOPNOTSUPP);
+			if (rounded > (uint64_t)ATRIUM_AMD_BO_MAX_PAGES * PAGE_SIZE -
+			    (AMD_VRAM_DCC_ALIGN_BYTES - 1))
+				return (EINVAL);
+			rounded = roundup2(rounded, AMD_VRAM_DCC_ALIGN_BYTES);
+			if (rounded > (uint64_t)ATRIUM_AMD_BO_MAX_PAGES * PAGE_SIZE)
+				return (EINVAL);
+			npages = rounded / PAGE_SIZE;
+			alloc_flags |= AMD_VRAM_DCC_ALIGN;
+		}
 
 		bo->pages = malloc((size_t)npages * sizeof(bus_addr_t), M_DEVBUF,
 		    M_WAITOK | M_ZERO);
@@ -263,12 +282,15 @@ amd_bo_backing_alloc(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
 		sc->bo_count++;
 		mtx_unlock(&sc->lock);
 		bo->vram = 1;
+		bo->dcc = dcc ? 1 : 0;
 		bo->npages = npages;
 		bo->size = size;
 		for (i = 0; i < npages; i++)
 			bo->pages[i] = vram_off + (uint64_t)i * PAGE_SIZE;
 		return (0);
 	}
+	if ((flags & ATRIUM_GPU_BO_DCC) != 0)
+		return (EINVAL);
 
 	err = amd_bo_alloc_sys_backing(sc, npages, rounded, &bo->sys_pages,
 	    &bo->pages, &bo->dmat, &bo->dmamap);
@@ -338,7 +360,8 @@ amd_bo_migrate_prepare(struct atrium_amd_softc *sc, struct atrium_amd_bo *bo,
 	int err;
 
 	memset(mig, 0, sizeof(*mig));
-	if (!bo->vram || bo->pinned || bo->npages <= 0 || bo->pages == NULL)
+	if (!bo->vram || bo->pinned || bo->dcc || bo->npages <= 0 ||
+	    bo->pages == NULL)
 		return (EINVAL);
 	vram_off = bo->pages[0];
 	rounded = (uint64_t)bo->npages * PAGE_SIZE;

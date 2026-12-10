@@ -1098,49 +1098,89 @@ si_power_apply_adaptive_locked(struct amd_si *si)
 	inp.gfx_busy_pct = si->last_telemetry_valid ?
 	    si->last_telemetry.gfx_busy_pct : 0xffu;
 
-	atrium_gpu_power_adaptive_step(&inp, &out);
+	if (lease_active) {
+		atrium_gpu_power_adaptive_step(&inp, &out);
 
-	if (out.allow_gfxoff == 0) {
-		if (!si->resp_gfxoff_held) {
-			if (si->gfxoff_pending) {
-				(void)taskqueue_cancel_timeout(taskqueue_thread,
-				    &si->gfxoff_task, NULL);
-				si->gfxoff_pending = false;
-			} else if (si->gfx_holds == 0) {
-				if (smu_send_ex(&si->link, SMU_DISALLOW_GFXOFF,
-				    0, NULL, false, true) != SMU_RESP_OK)
-					return;
+		if (out.allow_gfxoff == 0) {
+			if (!si->resp_gfxoff_held) {
+				if (si->gfxoff_pending) {
+					(void)taskqueue_cancel_timeout(taskqueue_thread,
+					    &si->gfxoff_task, NULL);
+					si->gfxoff_pending = false;
+				} else if (si->gfx_holds == 0) {
+					if (smu_send_ex(&si->link, SMU_DISALLOW_GFXOFF,
+					    0, NULL, false, true) != SMU_RESP_OK)
+						return;
+				}
+				si->resp_gfxoff_held = true;
 			}
-			si->resp_gfxoff_held = true;
-		}
-		si_set_cgcg_locked(si, false);
-		si_set_workload_locked(si, out.workload_mask);
-		if (!si->soft_min_unsupported) {
-			si_set_one_soft_min_val(si, SMU14_PPCLK_GFXCLK,
-			    si->gfx_min_mhz, si->gfx_max_mhz, out.soft_min_mhz,
-			    &si->cur_soft_min_gfx_mhz);
-			si_set_one_soft_min(si, SMU14_PPCLK_SOCCLK,
-			    out.demanding != 0, si->socclk_min_mhz,
-			    si->socclk_max_mhz, si->cfg_soft_min_socclk_mhz,
-			    &si->cur_soft_min_socclk_mhz);
-			si_set_one_soft_min(si, SMU14_PPCLK_UCLK,
-			    out.demanding != 0, si->uclk_min_mhz,
-			    si->uclk_max_mhz, si->cfg_soft_min_uclk_mhz,
-			    &si->cur_soft_min_uclk_mhz);
-			si_set_one_soft_min(si, SMU14_PPCLK_FCLK,
-			    out.demanding != 0, si->fclk_min_mhz,
-			    si->fclk_max_mhz, si->cfg_soft_min_fclk_mhz,
-			    &si->cur_soft_min_fclk_mhz);
+			si_set_cgcg_locked(si, false);
+			si_set_workload_locked(si, out.workload_mask);
+			if (!si->soft_min_unsupported) {
+				si_set_one_soft_min_val(si, SMU14_PPCLK_GFXCLK,
+				    si->gfx_min_mhz, si->gfx_max_mhz, out.soft_min_mhz,
+				    &si->cur_soft_min_gfx_mhz);
+				si_set_one_soft_min(si, SMU14_PPCLK_SOCCLK,
+				    out.demanding != 0, si->socclk_min_mhz,
+				    si->socclk_max_mhz, si->cfg_soft_min_socclk_mhz,
+				    &si->cur_soft_min_socclk_mhz);
+				si_set_one_soft_min(si, SMU14_PPCLK_UCLK,
+				    out.demanding != 0, si->uclk_min_mhz,
+				    si->uclk_max_mhz, si->cfg_soft_min_uclk_mhz,
+				    &si->cur_soft_min_uclk_mhz);
+				si_set_one_soft_min(si, SMU14_PPCLK_FCLK,
+				    out.demanding != 0, si->fclk_min_mhz,
+				    si->fclk_max_mhz, si->cfg_soft_min_fclk_mhz,
+				    &si->cur_soft_min_fclk_mhz);
+			}
+		} else {
+			si_set_soft_min_locked(si, false);
+			si_set_workload_locked(si, out.workload_mask);
+			if (si->resp_gfxoff_held) {
+				si->resp_gfxoff_held = false;
+				if (si->gfx_holds == 0) {
+					si_set_cgcg_locked(si, true);
+					(void)smu_send_ex(&si->link, SMU_ALLOW_GFXOFF,
+					    0, NULL, false, true);
+				}
+			}
 		}
 	} else {
-		si_set_soft_min_locked(si, false);
-		si_set_workload_locked(si, out.workload_mask);
-		if (si->resp_gfxoff_held) {
-			si->resp_gfxoff_held = false;
-			if (si->gfx_holds == 0) {
-				si_set_cgcg_locked(si, true);
-				(void)smu_send_ex(&si->link, SMU_ALLOW_GFXOFF,
-				    0, NULL, false, true);
+		bool hot = si->last_telemetry_valid &&
+		    si->last_telemetry.hotspot_c != GPU_POWER_UNKNOWN &&
+		    si->last_telemetry.hotspot_c >= SI_HOT_C;
+		bool pwr_throttled = si->last_telemetry_valid &&
+		    (si->last_telemetry.throttle & 0x6u) != 0; /* POWER | CURRENT */
+		bool non_lease_active = si->submit_active &&
+		    !si->energy_cap_limited && !hot && !pwr_throttled;
+
+		if (non_lease_active) {
+			if (!si->resp_gfxoff_held) {
+				if (si->gfxoff_pending) {
+					(void)taskqueue_cancel_timeout(taskqueue_thread,
+					    &si->gfxoff_task, NULL);
+					si->gfxoff_pending = false;
+				} else if (si->gfx_holds == 0) {
+					if (smu_send_ex(&si->link, SMU_DISALLOW_GFXOFF,
+					    0, NULL, false, true) != SMU_RESP_OK)
+						return;
+				}
+				si->resp_gfxoff_held = true;
+			}
+			si_set_cgcg_locked(si, false);
+			si_set_workload_locked(si,
+			    si_active_workload_mask(si->active_workload_mode));
+			si_set_soft_min_locked(si, true);
+		} else {
+			si_set_soft_min_locked(si, false);
+			si_set_workload_locked(si, SMU14_WL_DEFAULT);
+			if (si->resp_gfxoff_held) {
+				si->resp_gfxoff_held = false;
+				if (si->gfx_holds == 0) {
+					si_set_cgcg_locked(si, true);
+					(void)smu_send_ex(&si->link, SMU_ALLOW_GFXOFF,
+					    0, NULL, false, true);
+				}
 			}
 		}
 	}

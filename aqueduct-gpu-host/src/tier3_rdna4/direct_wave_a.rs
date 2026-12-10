@@ -1277,6 +1277,7 @@ pub(crate) struct ImageDescSource {
     pub allow_storage: bool,
     pub sw_mode: u32,
     pub samples: u8,
+    pub dcc: bool,
 }
 
 /// Metadata required to build a 4-dword BVH8 `SQ_IMG_RSRC`.
@@ -1365,6 +1366,7 @@ fn resolve_texel_buffer_desc_source(
             == aqueduct_gpu::frame::DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
         sw_mode: SW_MODE_LINEAR,
         samples: 1,
+        dcc: false,
     })
 }
 
@@ -1687,6 +1689,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
             byte_size: info.byte_size,
             sw_mode: info.sw_mode,
             samples: info.samples,
+            dcc: info.dcc,
         })
         .map_err(|e| e.to_string())?;
         tb.set_image(idx, desc).map_err(|e| e.to_string())?;
@@ -1814,6 +1817,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 byte_size: info.byte_size,
                                 sw_mode: info.sw_mode,
                                 samples: info.samples,
+                                dcc: info.dcc,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1844,6 +1848,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 byte_size: info.byte_size,
                                 sw_mode: info.sw_mode,
                                 samples: info.samples,
+                                dcc: info.dcc,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1871,6 +1876,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 byte_size: info.byte_size,
                                 sw_mode: info.sw_mode,
                                 samples: info.samples,
+                                dcc: info.dcc,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1895,6 +1901,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 byte_size: info.byte_size,
                                 sw_mode: info.sw_mode,
                                 samples: info.samples,
+                                dcc: info.dcc,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1941,6 +1948,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 byte_size: info.byte_size,
                                 sw_mode: info.sw_mode,
                                 samples: info.samples,
+                                dcc: info.dcc,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in img_desc.iter().enumerate() {
@@ -6220,6 +6228,7 @@ mod tests {
             usage: ImageUsage::Storage,
             sw_mode: SW_MODE_LINEAR,
             samples: 1,
+            dcc: false,
         })
         .expect("3D depth=1 Tex3D descriptor accepts 128B linear pitch");
         assert_eq!(desc[4] & 0x3fff, 0);

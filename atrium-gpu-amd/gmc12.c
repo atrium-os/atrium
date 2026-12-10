@@ -104,6 +104,7 @@ CTASSERT(VM_POOL_VRAM_OFF + VM_POOL_PAGES * PAGE_SIZE <= AMD_SI_VRAM_DRIVER_END)
 #define PTE_WRITEABLE		(1ull << 6)
 #define PTE_MTYPE_UC		(3ull << 54)
 #define PTE_MTYPE_MASK		(3ull << 54)	/* NC is 0 */
+#define PTE_DCC			(1ull << 58)
 #define PTE_IS_PTE		(1ull << 63)
 #define PDE_BFS(x)		((uint64_t)((x) & 0x1f) << 58)
 #define PDE_ADDR_MASK		0x0000ffffffffffc0ull
@@ -1046,6 +1047,9 @@ amd_gmc12_vm_map(struct amd_vm12 *vm, uint64_t va, vm_paddr_t pa,
 		pte |= PTE_WRITEABLE;
 	if (prot & AMD_VM_EXEC)
 		pte |= PTE_EXECUTABLE;
+	if ((prot & (AMD_VM_VRAM | AMD_VM_DCC)) == (AMD_VM_VRAM | AMD_VM_DCC) &&
+	    vm->mode != AMD_VM12_FLAT)
+		pte |= PTE_DCC;
 	if (vm->mode == AMD_VM12_FLAT)		/* as amd_gmc12_gart_map */
 		pte |= PTE_MTYPE_UC;
 	pte |= PTE_IS_PTE;			/* see above; 4L: MTYPE NC (0) */

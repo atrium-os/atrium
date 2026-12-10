@@ -59,6 +59,8 @@ const D: u8 = b'D'; // display ioctl group
 pub const BO_VRAM: u32 = 0x1;
 /// Request CPU mmap access (required on VRAM BOs to mmap through BAR0).
 pub const BO_CPU_ACCESS: u32 = 0x2;
+/// GFX12 inline DCC compressed VRAM BO (requires `BO_VRAM`, incompatible with `BO_CPU_ACCESS`).
+pub const BO_DCC: u32 = 0x4;
 pub const ENGINE_GFX: u32 = 0;
 pub const ENGINE_COMPUTE: u32 = 1;
 

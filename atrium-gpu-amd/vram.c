@@ -176,21 +176,23 @@ amd_vram_xalloc(struct atrium_amd_vram *v, uint64_t size, int flags,
     vmem_addr_t *addr)
 {
 	const vmem_addr_t base = AMD_VRAM_ARENA_BASE;
+	const vm_size_t align = (flags & AMD_VRAM_DCC_ALIGN) != 0 ?
+	    AMD_VRAM_DCC_ALIGN_BYTES : PAGE_SIZE;
 
 	mtx_assert(&v->lock, MA_OWNED);
 	if ((flags & AMD_VRAM_CPU_VISIBLE) != 0) {
 		if (v->visible <= v->lo)
 			return (ENOMEM);
-		return (vmem_xalloc(v->arena, size, PAGE_SIZE, 0, 0,
+		return (vmem_xalloc(v->arena, size, align, 0, 0,
 		    base + v->lo, base + v->visible - 1, M_BESTFIT | M_NOWAIT,
 		    addr));
 	}
 	/* Above the CPU window first, so it stays free for what needs it. */
 	if (v->visible > v->lo && v->visible < v->lo + v->total &&
-	    vmem_xalloc(v->arena, size, PAGE_SIZE, 0, 0, base + v->visible,
+	    vmem_xalloc(v->arena, size, align, 0, 0, base + v->visible,
 	    VMEM_ADDR_MAX, M_BESTFIT | M_NOWAIT, addr) == 0)
 		return (0);
-	return (vmem_xalloc(v->arena, size, PAGE_SIZE, 0, 0, VMEM_ADDR_MIN,
+	return (vmem_xalloc(v->arena, size, align, 0, 0, VMEM_ADDR_MIN,
 	    VMEM_ADDR_MAX, M_BESTFIT | M_NOWAIT, addr));
 }
 
@@ -204,6 +206,9 @@ amd_vram_alloc(struct atrium_amd_softc *sc, uint64_t size, int flags,
 	int limit = MAX(1, (AMD_VRAM_WAIT_MS * hz) / 1000);
 
 	if (size == 0 || (size & PAGE_MASK) != 0 || !v->inited)
+		return (EINVAL);
+	if ((flags & AMD_VRAM_DCC_ALIGN) != 0 &&
+	    (size & (AMD_VRAM_DCC_ALIGN_BYTES - 1)) != 0)
 		return (EINVAL);
 	mtx_lock(&v->lock);
 	while (amd_vram_xalloc(v, size, flags, &addr) != 0) {

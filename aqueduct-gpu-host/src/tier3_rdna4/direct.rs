@@ -1189,8 +1189,8 @@ mod hw {
     use atrium_gir::build::build as gir_build;
     use atrium_gir::passes::optimize as gir_optimize;
     use atrium_gpu::amd::{
-        enter_capsicum, Bo, Gpu, MappedBo, Syncobj, Vm, BO_CPU_ACCESS, BO_VRAM, ENGINE_COMPUTE,
-        ENGINE_GFX,
+        enter_capsicum, Bo, Gpu, MappedBo, Syncobj, Vm, BO_CPU_ACCESS, BO_DCC, BO_VRAM,
+        ENGINE_COMPUTE, ENGINE_GFX,
     };
     use atrium_rdna4_cmd::{
         descriptors::{
@@ -1243,6 +1243,24 @@ mod hw {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
             std::env::var("ATRIUM_RDNA4_GFX_FAST_CLEAR")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    fn dcc_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_DCC")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        })
+    }
+
+    fn depth_dcc_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("ATRIUM_RDNA4_DEPTH_DCC")
                 .map(|v| v != "0")
                 .unwrap_or(true)
         })
@@ -1570,6 +1588,7 @@ mod hw {
         kind: DirectImageKind,
         pitch_bytes: u32,
         tiled_64kb: bool,
+        dcc: bool,
         logical_bytes: u64,
         layout: ImageLayoutInfo,
         stencil_mapped: Option<MappedBo>,
@@ -3084,7 +3103,7 @@ mod hw {
                         id.raw()
                     ));
                 }
-                if t.tiled_64kb {
+                if t.tiled_64kb || t.dcc {
                     let Some((fmt, bpp)) = tiled_plane_desc_format(t.kind) else {
                         return Err(format!(
                             "tiled host upload on target {} format {:?} is unsupported",
@@ -3108,12 +3127,12 @@ mod hw {
                         .gpu_va()
                         .checked_add(layer_off)
                         .ok_or("tiled target write layer VA overflow")?;
-                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes))
+                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc))
                 } else {
                     None
                 }
             };
-            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes)) = tiled_plane {
+            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc)) = tiled_plane {
                 if dst_x.checked_add(w).is_none_or(|e| e > t_w)
                     || dst_y.checked_add(h).is_none_or(|e| e > t_h)
                 {
@@ -3156,6 +3175,7 @@ mod hw {
                     fmt,
                     bpp,
                     surface_bytes,
+                    dcc,
                     dst_x,
                     dst_y,
                     w,
@@ -3278,7 +3298,7 @@ mod hw {
                         id.raw()
                     ));
                 }
-                if t.tiled_64kb {
+                if t.tiled_64kb || t.dcc {
                     let Some((fmt, bpp)) = tiled_plane_desc_format(t.kind) else {
                         return Err(format!(
                             "tiled host readback on target {} format {:?} is unsupported",
@@ -3302,12 +3322,12 @@ mod hw {
                         .gpu_va()
                         .checked_add(layer_off)
                         .ok_or("tiled target read layer VA overflow")?;
-                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes))
+                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc))
                 } else {
                     None
                 }
             };
-            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes)) = tiled_plane {
+            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc)) = tiled_plane {
                 if src_x.checked_add(w).is_none_or(|e| e > t_w)
                     || src_y.checked_add(h).is_none_or(|e| e > t_h)
                 {
@@ -3323,6 +3343,7 @@ mod hw {
                     fmt,
                     bpp,
                     surface_bytes,
+                    dcc,
                     src_x,
                     src_y,
                     w,
@@ -3424,7 +3445,7 @@ mod hw {
                         id.raw()
                     ));
                 }
-                if t.tiled_64kb {
+                if t.tiled_64kb || t.dcc {
                     let Some((_, bpp)) = tiled_plane_desc_format(t.kind) else {
                         return Err(format!(
                             "tiled subresource clear on target {} format {:?} is unsupported",
@@ -3448,12 +3469,12 @@ mod hw {
                         .gpu_va()
                         .checked_add(layer_off)
                         .ok_or("tiled target clear layer VA overflow")?;
-                    Some((layer_va, t.width, t.height, bpp, t.layout.one_layer_bytes))
+                    Some((layer_va, t.width, t.height, bpp, t.layout.one_layer_bytes, t.dcc))
                 } else {
                     None
                 }
             };
-            if let Some((layer_va, t_w, t_h, bpp, layer_bytes)) = tiled_plane {
+            if let Some((layer_va, t_w, t_h, bpp, layer_bytes, dcc)) = tiled_plane {
                 if pixel.len() != bpp as usize {
                     return Err("clear pixel byte size mismatch".into());
                 }
@@ -3462,7 +3483,7 @@ mod hw {
                 {
                     return Err("clear rect out of bounds".into());
                 }
-                if x == 0 && y == 0 && w == t_w && h == t_h && mip_level == 0 {
+                if !dcc && x == 0 && y == 0 && w == t_w && h == t_h && mip_level == 0 {
                     let uniform_word = match bpp {
                         8 if pixel[..4] == pixel[4..8] => {
                             Some(u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]))
@@ -3761,6 +3782,7 @@ mod hw {
                 CmdImageFormat::R8Uint,
                 1,
                 layer_bytes,
+                false,
                 x,
                 y,
                 w,
@@ -3825,6 +3847,7 @@ mod hw {
                 CmdImageFormat::R8Uint,
                 1,
                 layer_bytes,
+                false,
                 x,
                 y,
                 w,
@@ -3907,6 +3930,7 @@ mod hw {
                 CmdImageFormat::R8Uint,
                 1,
                 layer_bytes,
+                false,
                 x,
                 y,
                 w,
@@ -4046,6 +4070,7 @@ mod hw {
                         allow_storage: false,
                         sw_mode: SW_MODE_64KB_2D,
                         samples: 4,
+                        dcc: t.dcc,
                     });
                 }
                 if t.depth > 1 && view.view_type != WireImageViewType::Tex3D {
@@ -4085,6 +4110,7 @@ mod hw {
                     allow_storage,
                     sw_mode,
                     samples: t.samples,
+                    dcc: t.dcc,
                 });
             }
             let t = targets
@@ -4111,6 +4137,7 @@ mod hw {
                     allow_storage: false,
                     sw_mode: SW_MODE_64KB_2D,
                     samples: 4,
+                    dcc: t.dcc,
                 });
             }
             let allow_storage = matches!(
@@ -4145,6 +4172,7 @@ mod hw {
                 allow_storage,
                 sw_mode,
                 samples: t.samples,
+                dcc: t.dcc,
             })
         }
 
@@ -4355,6 +4383,7 @@ mod hw {
             fmt: CmdImageFormat,
             bpp: u32,
             surface_bytes: u64,
+            dcc: bool,
             x: u32,
             y: u32,
             w: u32,
@@ -4436,6 +4465,7 @@ mod hw {
                 allow_storage: !detile,
                 sw_mode: SW_MODE_64KB_2D,
                 samples: 1,
+                dcc,
             };
             let table = pack_full_descriptor_table_with_arrays(
                 &abi,
@@ -4495,6 +4525,7 @@ mod hw {
             fmt: CmdImageFormat,
             bpp: u32,
             surface_bytes: u64,
+            dcc: bool,
             src_x: u32,
             src_y: u32,
             w: u32,
@@ -4508,6 +4539,7 @@ mod hw {
                 fmt,
                 bpp,
                 surface_bytes,
+                dcc,
                 src_x,
                 src_y,
                 w,
@@ -4544,6 +4576,7 @@ mod hw {
             fmt: CmdImageFormat,
             bpp: u32,
             surface_bytes: u64,
+            dcc: bool,
             dst_x: u32,
             dst_y: u32,
             w: u32,
@@ -4593,6 +4626,7 @@ mod hw {
                 fmt,
                 bpp,
                 surface_bytes,
+                dcc,
                 dst_x,
                 dst_y,
                 w,
@@ -5234,7 +5268,7 @@ mod hw {
             let is_full_rect = cx == 0 && cy == 0 && cw == rp.width && ch == rp.height;
             if need_color_clear {
                 for cid in rp.color_ids.iter().flatten().copied().collect::<Vec<_>>() {
-                    let (kind, bo_va, logical_bytes, clear_layer, is_layered) = {
+                    let (kind, bo_va, logical_bytes, clear_layer, is_layered, is_dcc) = {
                         let t = st
                             .targets
                             .get(&cid)
@@ -5257,16 +5291,17 @@ mod hw {
                                 .gpu_va()
                                 .checked_add(sub_off)
                                 .ok_or("multiview color clear VA overflow")?;
-                            (t.kind, va, mip0_bytes, clear_layer, true)
+                            (t.kind, va, mip0_bytes, clear_layer, true, false)
                         } else {
-                            (t.kind, t.gpu_va(), t.logical_bytes, 0, false)
+                            (t.kind, t.gpu_va(), t.logical_bytes, 0, false, t.dcc)
                         }
                     };
                     let pix = match rp.clear_words {
                         Some(words) => encode_clear_color_pixel(kind, words),
                         None => encode_color_pixel(kind, rp.clear_f32),
                     };
-                    if is_full_rect
+                    if !is_dcc
+                        && is_full_rect
                         && pix.len() == 4
                         && logical_bytes >= 4
                         && (logical_bytes % 4 == 0)
@@ -5295,7 +5330,7 @@ mod hw {
             }
             if (need_depth_clear || need_stencil_clear) && rp.depth_id.is_some() {
                 let did = rp.depth_id.expect("checked depth_id");
-                let (db_fmt, z_va, z_bytes, d_layer, s_va_bytes) = {
+                let (db_fmt, z_va, z_bytes, z_dcc, d_layer, s_va_bytes) = {
                     let t = st
                         .targets
                         .get(&did)
@@ -5345,7 +5380,7 @@ mod hw {
                     } else {
                         None
                     };
-                    (fmt, z_va, z_bytes, d_layer, s_info)
+                    (fmt, z_va, z_bytes, t.dcc, d_layer, s_info)
                 };
                 if need_depth_clear {
                     let z_word = match db_fmt {
@@ -5361,7 +5396,7 @@ mod hw {
                             v | (v << 16)
                         }
                     };
-                    if is_full_rect && z_bytes >= 4 {
+                    if !z_dcc && is_full_rect && z_bytes >= 4 {
                         rp.rp_builder
                             .as_mut()
                             .expect("rp_builder initialized")
@@ -5503,6 +5538,7 @@ mod hw {
                             format: ColorFormat::Unused,
                             sample_count: pass_samples,
                             tiled_64kb: false,
+                            dcc: false,
                         });
                         continue;
                     };
@@ -5544,6 +5580,7 @@ mod hw {
                         format: fmt,
                         sample_count: t.samples,
                         tiled_64kb: t.tiled_64kb,
+                        dcc: t.dcc,
                     });
                 }
                 let depth_att = if let Some(did) = rp.depth_id {
@@ -8124,7 +8161,7 @@ mod hw {
                         let cmd =
                             ClearColorImageCmd::from_bytes(body).map_err(|e| e.to_string())?;
                         let iid = ResourceId(cmd.image_id);
-                        let (kind, samples, tiled_64kb, width, height, mip_levels, depth, array_layers, base_va, logical_bytes, layout) = {
+                        let (kind, samples, tiled_64kb, dcc, width, height, mip_levels, depth, array_layers, base_va, logical_bytes, layout) = {
                             let t = st
                                 .targets
                                 .get(&iid)
@@ -8146,6 +8183,7 @@ mod hw {
                                 t.kind,
                                 t.samples,
                                 t.tiled_64kb,
+                                t.dcc,
                                 t.width,
                                 t.height,
                                 t.mip_levels,
@@ -8182,7 +8220,7 @@ mod hw {
                             }
                             _ => None,
                         };
-                        if let Some(word) = dma_word {
+                        if let Some(word) = if dcc { None } else { dma_word } {
                             if samples == 4 || tiled_64kb {
                                 if logical_bytes >= 4 && logical_bytes % 4 == 0 {
                                     comp_blob.acquire_all();
@@ -9230,6 +9268,7 @@ mod hw {
                                     allow_storage: false,
                                     sw_mode: SW_MODE_64KB_2D,
                                     samples: t.samples,
+                                    dcc: t.dcc,
                                 },
                             )
                         };
@@ -9286,6 +9325,7 @@ mod hw {
                                     ),
                                     sw_mode: if t.tiled_64kb { SW_MODE_64KB_2D } else { SW_MODE_LINEAR },
                                     samples: t.samples,
+                                    dcc: t.dcc,
                                 },
                             )
                         };
@@ -10876,10 +10916,52 @@ mod hw {
             } else {
                 alloc_sz
             };
-            let bo = st
-                .vm
-                .alloc(bo_alloc_sz, BO_VRAM | BO_CPU_ACCESS)
-                .map_err(|e| format!("image vm.alloc failed: {e}"))?;
+            let want_color_dcc = dcc_enabled()
+                && tiled_64kb
+                && samples == 1
+                && matches!(kind, DirectImageKind::Color { .. });
+            // Pure depth-attachment-only D32/D16 targets (usage == DEPTH_STENCIL_ATTACHMENT_BIT = 0x20,
+            // single mip/layer, 1x): never sampled/copied as linear, DB uses SW_64KB_2D + PTE_DCC.
+            let want_depth_dcc = depth_dcc_enabled()
+                && samples == 1
+                && req.mip_levels == 1
+                && req.array_layers == 1
+                && req.usage == 0x20
+                && matches!(
+                    kind,
+                    DirectImageKind::DepthStencil {
+                        db_format: DepthStencilFormat::D32Sfloat | DepthStencilFormat::D16Unorm,
+                        has_stencil: false,
+                        ..
+                    }
+                );
+            let want_dcc = want_color_dcc || want_depth_dcc;
+            let (bo, mapped, dcc) = if want_dcc {
+                match st.vm.alloc(bo_alloc_sz, BO_VRAM | BO_DCC) {
+                    Ok(bo) => (bo, None, true),
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                        ) =>
+                    {
+                        let bo = st
+                            .vm
+                            .alloc(bo_alloc_sz, BO_VRAM | BO_CPU_ACCESS)
+                            .map_err(|e| format!("image vm.alloc failed: {e}"))?;
+                        let mapped = bo.mmap(true).ok();
+                        (bo, mapped, false)
+                    }
+                    Err(e) => return Err(format!("image vm.alloc(BO_DCC) failed: {e}")),
+                }
+            } else {
+                let bo = st
+                    .vm
+                    .alloc(bo_alloc_sz, BO_VRAM | BO_CPU_ACCESS)
+                    .map_err(|e| format!("image vm.alloc failed: {e}"))?;
+                let mapped = bo.mmap(true).ok();
+                (bo, mapped, false)
+            };
             let va_offset = if needs_64kb_align {
                 let base = bo.gpu_va();
                 let aligned = align_up(base, DB_ALIGN_BYTES).ok_or("DB VA alignment overflow")?;
@@ -10887,7 +10969,6 @@ mod hw {
             } else {
                 0
             };
-            let mapped = bo.mmap(true).ok();
             // SAFETY: cleared in `DirectState::drop` before `vm`/`gpu`.
             let bo_static: Bo<'static> = unsafe { std::mem::transmute(bo) };
 
@@ -10943,6 +11024,7 @@ mod hw {
                     kind,
                     pitch_bytes,
                     tiled_64kb,
+                    dcc,
                     logical_bytes,
                     layout,
                     stencil_mapped,
@@ -12068,6 +12150,7 @@ mod tests {
                     allow_storage: true,
                     sw_mode: atrium_rdna4_cmd::descriptors::SW_MODE_LINEAR,
                     samples: 1,
+                    dcc: false,
                 })
             },
             |samp_id| {
@@ -12952,6 +13035,7 @@ mod tests {
                     allow_storage: false,
                     sw_mode: SW_MODE_LINEAR,
                     samples: 1,
+                    dcc: false,
                 })
             },
             |_| {
@@ -12998,6 +13082,7 @@ mod tests {
                     allow_storage: false,
                     sw_mode: SW_MODE_64KB_2D,
                     samples: 1,
+                    dcc: false,
                 })
             },
             |_| Err("unused".into()),
@@ -13411,6 +13496,7 @@ mod tests {
             byte_size: Some(arr_sz),
             sw_mode: atrium_rdna4_cmd::descriptors::SW_MODE_LINEAR,
             samples: 1,
+            dcc: false,
         })
         .unwrap();
         // SQ_IMG_RSRC_WORD4: DEPTH = layer_count - 1 = 2, BASE_ARRAY = 0
@@ -13449,6 +13535,7 @@ mod tests {
             byte_size: Some(cube_sz),
             sw_mode: atrium_rdna4_cmd::descriptors::SW_MODE_LINEAR,
             samples: 1,
+            dcc: false,
         })
         .unwrap();
         assert_eq!(desc_cube[4] & 0x3fff, 5);
@@ -13641,6 +13728,7 @@ mod tests {
                     allow_storage: false,
                     sw_mode: SW_MODE_LINEAR,
                     samples: 1,
+                    dcc: false,
                 })
             },
             |_| Ok([0; 4]),
@@ -14469,6 +14557,7 @@ mod tests {
                         allow_storage: !is_detile,
                         sw_mode: SW_MODE_64KB_2D,
                         samples: 1,
+                        dcc: false,
                     })
                 },
                 |_| unreachable!(),
@@ -14546,6 +14635,7 @@ mod tests {
                         allow_storage: !is_detile,
                         sw_mode: SW_MODE_64KB_2D,
                         samples: 1,
+                        dcc: false,
                     })
                 },
                 |_| unreachable!(),
@@ -14690,6 +14780,7 @@ mod tests {
                     allow_storage: false,
                     sw_mode: SW_MODE_64KB_2D,
                     samples: 4,
+                    dcc: false,
                 }),
                 2 => Ok(ImageDescSource {
                     va: 0x3_0000_0000,
@@ -14707,6 +14798,7 @@ mod tests {
                     allow_storage: true,
                     sw_mode: SW_MODE_LINEAR,
                     samples: 1,
+                    dcc: false,
                 }),
                 _ => unreachable!(),
             },
@@ -16305,6 +16397,7 @@ mod tests {
             allow_storage: true,
             sw_mode: SW_MODE_LINEAR,
             samples: 1,
+            dcc: false,
         };
         let table = pack_full_descriptor_table_with_arrays(
             &abi,
@@ -16410,5 +16503,77 @@ mod tests {
             }
             out
         }
+    }
+
+    #[test]
+    fn wave38_dcc_descriptor_word6_packing() {
+        use super::super::direct_wave_a::{
+            pack_full_descriptor_table_with_arrays, BoundDescriptors, ImageDescSource,
+        };
+        use atrium_gir::Stage;
+        use atrium_rdna4_cmd::descriptors::{
+            ImageFormat, ImageUsage, ImageViewType, SW_MODE_64KB_2D,
+        };
+        use atrium_rdna4_compiler::Abi;
+
+        let func = atrium_gir::Function {
+            name: "dcc_img".into(),
+            stage: Stage::Compute,
+            local_size: [64, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            types: vec![],
+            privates: vec![],
+            buffers: vec![],
+            push_bytes: 0,
+            workgroup_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
+            body: atrium_gir::Region::default(),
+        };
+        let mut abi = Abi::for_function(&func);
+        abi.images.push((0, 0));
+        abi.images.push((0, 1));
+        abi.descriptor_table = true;
+
+        let mut bound = BoundDescriptors::default();
+        bound.images.insert((0, 0), (1, ImageUsage::Sampled));
+        bound.images.insert((0, 1), (2, ImageUsage::Storage));
+
+        let src = ImageDescSource {
+            va: 0x2_0000_0000,
+            width: 1920,
+            height: 1080,
+            pitch_bytes: 0,
+            format: ImageFormat::R32Uint,
+            view_type: ImageViewType::Tex2D,
+            base_level: 0,
+            last_level: 0,
+            mip_levels: 1,
+            array_layers: 1,
+            base_array_layer: 0,
+            byte_size: Some(16_711_680),
+            allow_storage: true,
+            sw_mode: SW_MODE_64KB_2D,
+            samples: 1,
+            dcc: true,
+        };
+        let table = pack_full_descriptor_table_with_arrays(
+            &abi,
+            &bound,
+            |_| Ok(src),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(table.len(), 64);
+        let w6_sampled = u32::from_le_bytes(table[24..28].try_into().unwrap());
+        let w6_storage = u32::from_le_bytes(table[56..60].try_into().unwrap());
+        assert_eq!(w6_sampled, 0x0024_8000);
+        assert_eq!(w6_storage, 0x0034_8000);
     }
 }

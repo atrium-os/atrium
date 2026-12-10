@@ -701,10 +701,13 @@ impl ColorFormat {
             | (1 << 17) // SIMPLE_FLOAT = 1
     }
 
-    /// `SPI_SHADER_COL_FORMAT` nibble (`SPI_SHADER_32_ABGR = 9` for active color targets, `0` if `Unused`).
+    /// `SPI_SHADER_COL_FORMAT` nibble (`SPI_SHADER_32_R = 1`, `SPI_SHADER_32_GR = 2`,
+    /// `SPI_SHADER_32_ABGR = 9` for active color targets, `0` if `Unused`).
     pub const fn spi_shader_col_format(self) -> u32 {
         match self {
             Self::Unused => 0,
+            Self::R32Uint | Self::R32Sint | Self::R32Sfloat => 1,
+            Self::Rg32Uint | Self::Rg32Sint | Self::Rg32Sfloat => 2,
             _ => 9,
         }
     }
@@ -809,6 +812,9 @@ pub struct ColorAttachment {
     pub sample_count: u8,
     /// Enable `SW_MODE_64KB_2D` tiling on 1x color targets (`pitch_bytes` must be `0` and VA 64 KiB-aligned).
     pub tiled_64kb: bool,
+    /// Enable GFX12 inline DCC compression (`CB_COLOR*_FDCC_CONTROL` MAX_COMPRESSED_BLOCK_SIZE=256B;
+    /// requires `SW_MODE_64KB_2D` tiled target backed by an `ATRIUM_GPU_BO_DCC` allocation).
+    pub dcc: bool,
 }
 
 impl Default for ColorAttachment {
@@ -821,6 +827,7 @@ impl Default for ColorAttachment {
             format: ColorFormat::Rgba8Unorm,
             sample_count: 1,
             tiled_64kb: false,
+            dcc: false,
         }
     }
 }
@@ -1879,6 +1886,9 @@ impl RenderPassBuilder {
                     return Err("invalid 1x SW_64KB_2D color attachment GPU address or range");
                 }
             } else {
+                if att.dcc {
+                    return Err("GFX12 DCC requires SW_MODE_64KB_2D tiled color attachment");
+                }
                 let bpp = att.format.bytes_per_pixel();
                 let min_pitch = att
                     .width
@@ -2120,6 +2130,9 @@ impl RenderPassBuilder {
             } else if att.tiled_64kb {
                 (0u32, att.width - 1, DB_SW_MODE_64KB_2D)
             } else {
+                if att.dcc {
+                    return Err("GFX12 DCC requires SW_MODE_64KB_2D tiled color attachment");
+                }
                 let bpp = att.format.bytes_per_pixel();
                 let pitch_bytes = if att.pitch_bytes == 0 {
                     att.format
@@ -2135,7 +2148,13 @@ impl RenderPassBuilder {
             self.g.reg(r_view, 0);
             self.g.reg(r_view2, 0);
             self.g.reg(r_attrib, num_fragments);
-            self.g.reg(r_fdcc, (1 << 2) | (1 << 28));
+            let fdcc_ctl = if att.dcc {
+                let max_comp_frags = if att.sample_count >= 4 { 2u32 } else { 0u32 };
+                (1u32 << 2) | (2u32 << 5) | (1u32 << 28) | (max_comp_frags << 29)
+            } else {
+                (1u32 << 2) | (1u32 << 28)
+            };
+            self.g.reg(r_fdcc, fdcc_ctl);
             self.g
                 .reg(r_attrib2, (att.height - 1) | (mip0_width << 16));
             self.g
@@ -2227,7 +2246,7 @@ impl RenderPassBuilder {
                 self.g.reg(PA_SC_HIS_INFO, 0);
                 self.g.reg(DB_RENDER_OVERRIDE2, 1 << 27);
                 self.g
-                    .reg(DB_RENDER_OVERRIDE, self.depth_render_override.unwrap_or(1 << 12));
+                    .reg(DB_RENDER_OVERRIDE, self.depth_render_override.unwrap_or(0));
                 self.g.reg(DB_EQAA, db_eqaa);
                 self.g.reg(DB_COUNT_CONTROL, 0);
                 self.g.reg(DB_ALPHA_TO_MASK, 0);
@@ -3801,6 +3820,7 @@ mod tests {
                 format: ColorFormat::Rgba8Unorm,
                 sample_count: 1,
                 tiled_64kb: false,
+                dcc: false,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -3833,6 +3853,7 @@ mod tests {
                     format: ColorFormat::Rgba8Unorm,
                     sample_count: 1,
                     tiled_64kb: false,
+                    dcc: false,
                 },
                 ColorAttachment {
                     va: 0x2_0000_0000,
@@ -3842,6 +3863,7 @@ mod tests {
                     format: ColorFormat::Bgra8Unorm,
                     sample_count: 1,
                     tiled_64kb: false,
+                    dcc: false,
                 },
                 ColorAttachment {
                     va: 0x3_0000_0000,
@@ -3851,6 +3873,7 @@ mod tests {
                     format: ColorFormat::Rgba8Srgb,
                     sample_count: 1,
                     tiled_64kb: false,
+                    dcc: false,
                 },
                 ColorAttachment {
                     va: 0x4_0000_0000,
@@ -3860,6 +3883,7 @@ mod tests {
                     format: ColorFormat::Rgba16F,
                     sample_count: 1,
                     tiled_64kb: false,
+                    dcc: false,
                 },
             ],
             depth_stencil: None,
@@ -4092,6 +4116,7 @@ mod tests {
                         format: ColorFormat::Rgba8Unorm,
                         sample_count: 1,
                         tiled_64kb: false,
+                        dcc: false,
                     };
                     5
                 ],
@@ -4310,6 +4335,7 @@ mod tests {
                 format: ColorFormat::R8Unorm,
                 sample_count: 1,
                 tiled_64kb: false,
+                dcc: false,
             },
             ColorAttachment {
                 va: 0x2000_0000,
@@ -4319,6 +4345,7 @@ mod tests {
                 format: ColorFormat::Rg8Unorm,
                 sample_count: 1,
                 tiled_64kb: false,
+                dcc: false,
             },
             ColorAttachment {
                 va: 0x3000_0000,
@@ -4328,6 +4355,7 @@ mod tests {
                 format: ColorFormat::Bgra8Srgb,
                 sample_count: 1,
                 tiled_64kb: false,
+                dcc: false,
             },
             ColorAttachment {
                 va: 0x4000_0000,
@@ -4337,6 +4365,7 @@ mod tests {
                 format: ColorFormat::Rgb10A2Unorm,
                 sample_count: 1,
                 tiled_64kb: false,
+                dcc: false,
             },
         ];
         desc.depth_stencil = Some(DepthStencilAttachment {
@@ -4641,6 +4670,7 @@ mod tests {
                 format: ColorFormat::Rgba8Unorm,
                 sample_count: 1,
                 tiled_64kb: false,
+                dcc: false,
             }],
             depth_stencil: Some(DepthStencilAttachment {
                 z_read_va: 0x3000_0000,
@@ -5070,6 +5100,7 @@ mod tests {
                 format: ColorFormat::Rgba8Unorm,
                 sample_count: 4,
                 tiled_64kb: false,
+                dcc: false,
             }],
             depth_stencil: Some(DepthStencilAttachment {
                 z_read_va: 0x3000_0000,
@@ -5429,12 +5460,12 @@ mod tests {
             (ColorFormat::Rgba16Snorm, 8, 12 | (1 << 8) | (1 << 15) | (1 << 17), 9),
             (ColorFormat::Rgba16Uint, 8, 12 | (4 << 8) | (1 << 16) | (1 << 17), 9),
             (ColorFormat::Rgba16Sint, 8, 12 | (5 << 8) | (1 << 16) | (1 << 17), 9),
-            (ColorFormat::R32Uint, 4, 4 | (4 << 8) | (1 << 16) | (1 << 17), 9),
-            (ColorFormat::R32Sint, 4, 4 | (5 << 8) | (1 << 16) | (1 << 17), 9),
-            (ColorFormat::R32Sfloat, 4, 4 | (7 << 8) | (1 << 17), 9),
-            (ColorFormat::Rg32Uint, 8, 11 | (4 << 8) | (1 << 16) | (1 << 17), 9),
-            (ColorFormat::Rg32Sint, 8, 11 | (5 << 8) | (1 << 16) | (1 << 17), 9),
-            (ColorFormat::Rg32Sfloat, 8, 11 | (7 << 8) | (1 << 17), 9),
+            (ColorFormat::R32Uint, 4, 4 | (4 << 8) | (1 << 16) | (1 << 17), 1),
+            (ColorFormat::R32Sint, 4, 4 | (5 << 8) | (1 << 16) | (1 << 17), 1),
+            (ColorFormat::R32Sfloat, 4, 4 | (7 << 8) | (1 << 17), 1),
+            (ColorFormat::Rg32Uint, 8, 11 | (4 << 8) | (1 << 16) | (1 << 17), 2),
+            (ColorFormat::Rg32Sint, 8, 11 | (5 << 8) | (1 << 16) | (1 << 17), 2),
+            (ColorFormat::Rg32Sfloat, 8, 11 | (7 << 8) | (1 << 17), 2),
             (ColorFormat::Rgba32Uint, 16, 14 | (4 << 8) | (1 << 16) | (1 << 17), 9),
             (ColorFormat::Rgba32Sint, 16, 14 | (5 << 8) | (1 << 16) | (1 << 17), 9),
             (ColorFormat::B10G11R11Ufloat, 4, 6 | (7 << 8) | (1 << 17), 9),
@@ -5597,6 +5628,7 @@ mod tests {
                 format: ColorFormat::Rgba8Uint,
                 sample_count: 1,
                 tiled_64kb: false,
+                dcc: false,
             },
             ColorAttachment {
                 va: 0x2100_0000,
@@ -5606,6 +5638,7 @@ mod tests {
                 format: ColorFormat::Rgba8Unorm,
                 sample_count: 1,
                 tiled_64kb: false,
+                dcc: false,
             },
         ];
         let mut pipe = base_pipeline();
@@ -5689,6 +5722,7 @@ mod tests {
             format: ColorFormat::Rgba32F,
             sample_count: 1,
             tiled_64kb: false,
+            dcc: false,
         });
         let mut rp_mrt = RenderPassBuilder::new();
         rp_mrt
@@ -5754,6 +5788,7 @@ mod tests {
                 format: ColorFormat::Rgba8Unorm,
                 sample_count: 1,
                 tiled_64kb: true,
+                dcc: false,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -6449,6 +6484,7 @@ mod tests {
                     format: ColorFormat::Rgba8Unorm,
                     sample_count: 1,
                     tiled_64kb: false,
+                    dcc: false,
                 },
                 ColorAttachment {
                     va: 0,
@@ -6528,6 +6564,7 @@ mod tests {
                 format: ColorFormat::Rgba8Unorm,
                 sample_count: 1,
                 tiled_64kb: false,
+                dcc: false,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -6645,6 +6682,7 @@ mod tests {
                 format: ColorFormat::Rgba8Unorm,
                 sample_count: 1,
                 tiled_64kb: false,
+                dcc: false,
             }],
             depth_stencil: None,
             sample_count: 1,
@@ -6762,5 +6800,118 @@ mod tests {
             op::SET_CONTEXT_REG,
             &[(DB_SHADER_CONTROL - CTX_BASE) / 4, (1 << 4) | (1 << 12)][..]
         )));
+    }
+
+    #[test]
+    fn color_attachment_dcc_fdcc_control_1x_and_4x() {
+        let mut rp_off = RenderPassBuilder::new();
+        rp_off
+            .begin_render_pass(&RenderPassDesc {
+                rings_va: 0x1800_0000,
+                width: 128,
+                height: 128,
+                color_attachments: vec![ColorAttachment {
+                    va: 0x2000_0000,
+                    width: 128,
+                    height: 128,
+                    pitch_bytes: 0,
+                    format: ColorFormat::Rgba8Unorm,
+                    sample_count: 1,
+                    tiled_64kb: true,
+                    dcc: false,
+                }],
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw_off = rp_off.into_dwords().unwrap();
+        let pkts_off = packets(&dw_off);
+        assert!(pkts_off.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(CB_COLOR0_FDCC_CONTROL - CTX_BASE) / 4, (1 << 2) | (1 << 28)][..]
+        )));
+
+        let mut rp_1x = RenderPassBuilder::new();
+        rp_1x
+            .begin_render_pass(&RenderPassDesc {
+                rings_va: 0x1800_0000,
+                width: 128,
+                height: 128,
+                color_attachments: vec![ColorAttachment {
+                    va: 0x2000_0000,
+                    width: 128,
+                    height: 128,
+                    pitch_bytes: 0,
+                    format: ColorFormat::Rgba8Unorm,
+                    sample_count: 1,
+                    tiled_64kb: true,
+                    dcc: true,
+                }],
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw_1x = rp_1x.into_dwords().unwrap();
+        let pkts_1x = packets(&dw_1x);
+        assert!(pkts_1x.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(CB_COLOR0_FDCC_CONTROL - CTX_BASE) / 4, 0x1000_0044][..]
+        )));
+
+        let mut rp_4x = RenderPassBuilder::new();
+        rp_4x
+            .begin_render_pass(&RenderPassDesc {
+                rings_va: 0x1800_0000,
+                width: 128,
+                height: 128,
+                color_attachments: vec![ColorAttachment {
+                    va: 0x2000_0000,
+                    width: 128,
+                    height: 128,
+                    pitch_bytes: 0,
+                    format: ColorFormat::Rgba8Unorm,
+                    sample_count: 4,
+                    tiled_64kb: true,
+                    dcc: true,
+                }],
+                depth_stencil: None,
+                sample_count: 4,
+            })
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw_4x = rp_4x.into_dwords().unwrap();
+        let pkts_4x = packets(&dw_4x);
+        assert!(pkts_4x.contains(&(
+            op::SET_CONTEXT_REG,
+            &[(CB_COLOR0_FDCC_CONTROL - CTX_BASE) / 4, 0x5000_0044][..]
+        )));
+    }
+
+    #[test]
+    fn color_attachment_dcc_rejects_linear() {
+        let mut rp = RenderPassBuilder::new();
+        let err = rp.begin_render_pass(&RenderPassDesc {
+            rings_va: 0x1800_0000,
+            width: 128,
+            height: 128,
+            color_attachments: vec![ColorAttachment {
+                va: 0x2000_0000,
+                width: 128,
+                height: 128,
+                pitch_bytes: 0,
+                format: ColorFormat::Rgba8Unorm,
+                sample_count: 1,
+                tiled_64kb: false,
+                dcc: true,
+            }],
+            depth_stencil: None,
+            sample_count: 1,
+        });
+        assert!(err.is_err());
     }
 }

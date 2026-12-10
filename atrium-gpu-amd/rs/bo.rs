@@ -39,7 +39,6 @@ use kpi::kobj::AsCType;
 use kpi::prelude::*;
 use kpi::sync::mtx::{Mutex, mtx_init, mtx_lock};
 use kpi::sync::sx::{SxLock, sx_init, sx_slock, sx_xlock};
-use kpi::vmem::Fit;
 use kpi::ErrCode;
 
 const MAX_BIND: usize = sys::ATRIUM_AMD_BO_MAX_BIND as usize;
@@ -367,6 +366,12 @@ impl BoFile {
         if flags & exec != 0 {
             prot |= sys::AMD_VM_EXEC as u32;
         }
+        if self.hw.dcc != 0 {
+            if flags & exec != 0 {
+                return Err(EINVAL);
+            }
+            prot |= sys::AMD_VM_DCC as u32;
+        }
         let span = self.span();
         let mut binds = sx_xlock(&self.binds);
 
@@ -377,13 +382,10 @@ impl BoFile {
         let slot = binds.slots.iter().position(Option::is_none).ok_or(ENOSPC)?;
 
         let addr = if va != 0 {
-            if va & (PAGE_SIZE - 1) != 0 || va.checked_add(span).is_none() {
-                return Err(EINVAL);
-            }
-            vm.arena.alloc_at(va, span)?;
+            vm.alloc_va_at(va, span, self.hw.dcc != 0)?;
             va
         } else {
-            vm.arena.alloc(span, Fit::Next).map_err(|_| ENOSPC)?
+            vm.alloc_va(span, self.hw.dcc != 0)?
         };
 
         let mut eb = sx_xlock(&self.evict_binds);
@@ -400,7 +402,7 @@ impl BoFile {
                 }
                 drop(eb);
                 // SAFETY: [addr, addr + span) was reserved above and unmapped.
-                unsafe { vm.arena.free(addr, span) };
+                unsafe { vm.free_va(addr, span) };
                 return Err(e);
             }
         }
@@ -426,7 +428,7 @@ impl BoFile {
         }
         dev.vm_flush(b.vm.as_c());
         // SAFETY: the binding's reserved range, unmapped and flushed above.
-        unsafe { b.vm.arena.free(b.gpu_va, span) };
+        unsafe { b.vm.free_va(b.gpu_va, span) };
         // SAFETY: the VM is held by the binding until it drops below.
         let vmid = unsafe { (*b.vm.as_c()).vmid };
         let mut at = dev.busy_snapshot(&[vmid]);
@@ -462,7 +464,7 @@ impl Drop for BoFile {
             }
             dev.vm_flush(b.vm.as_c());
             // SAFETY: the binding's reserved range, unmapped and flushed above.
-            unsafe { b.vm.arena.free(b.gpu_va, span) };
+            unsafe { b.vm.free_va(b.gpu_va, span) };
             // SAFETY: the VM is held by the binding.
             vmids[n] = unsafe { (*b.vm.as_c()).vmid };
             n += 1;
@@ -686,6 +688,7 @@ pub fn evict_low_vram(
             let eb = sx_xlock(&bo.evict_binds);
             if bo.hw.vram == 0
                 || bo.hw.pinned != 0
+                || bo.hw.dcc != 0
                 || bo.mmap_refs.load(Ordering::Acquire) != 0
                 || eb.overflow
             {
@@ -771,13 +774,38 @@ pub fn create_fd(dev: Dev, size: u64, flags: u32) -> Result<c_int> {
 }
 
 pub fn create_fd_with_account(dev: Dev, account: AccountKey, size: u64, flags: u32) -> Result<c_int> {
+    const DCC_ALIGN: u64 = 256 * 1024;
     let mut hw: sys::atrium_amd_bo = unsafe { MaybeUninit::zeroed().assume_init() };
     hw.sc = dev.raw();
-    if size == 0 || size > sys::ATRIUM_AMD_BO_MAX_PAGES as u64 * PAGE_SIZE {
+    let max_bytes = sys::ATRIUM_AMD_BO_MAX_PAGES as u64 * PAGE_SIZE;
+    if size == 0 || size > max_bytes {
+        return Err(EINVAL);
+    }
+    let allowed_flags = (sys::ATRIUM_GPU_BO_VRAM
+        | sys::ATRIUM_GPU_BO_CPU_ACCESS
+        | sys::ATRIUM_GPU_BO_DCC) as u32;
+    if flags & !allowed_flags != 0 {
         return Err(EINVAL);
     }
     let vram = flags & sys::ATRIUM_GPU_BO_VRAM as u32 != 0;
-    let bytes = (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let cpu_access = flags & sys::ATRIUM_GPU_BO_CPU_ACCESS as u32 != 0;
+    let dcc = flags & sys::ATRIUM_GPU_BO_DCC as u32 != 0;
+    if dcc {
+        if !vram || cpu_access {
+            return Err(EINVAL);
+        }
+        // SAFETY: `dev.raw()` is a live attached softc.
+        if unsafe { sys::amd_rs_is_si(dev.raw()) } == 0 {
+            return Err(EOPNOTSUPP);
+        }
+    }
+    let bytes = if dcc {
+        size.checked_next_multiple_of(DCC_ALIGN)
+            .filter(|&b| b <= max_bytes)
+            .ok_or(EINVAL)?
+    } else {
+        (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
+    };
     if vram && dev.caps().vram_bytes == 0 {
         return Err(EOPNOTSUPP);
     }

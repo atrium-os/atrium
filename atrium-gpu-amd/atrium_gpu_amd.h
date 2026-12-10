@@ -613,6 +613,7 @@ struct atrium_amd_bo {
 	int		 npages;	/* pages backing this BO */
 	int		 vram;		/* 1 = VRAM-resident (pages[] are VRAM offsets,
 					 * no sys_pages); 0 = System/GTT (bus_dma) */
+	int		 dcc;		/* 1 = GFX12 PTE.D inline DCC VRAM BO */
 	bus_addr_t	*pages;		/* per-page bus addrs / VRAM offsets;
 					 * npages entries, allocated with the BO */
 	uint64_t	 size;
@@ -790,6 +791,8 @@ struct atrium_amd_vram {
 };
 #define AMD_VRAM_ARENA_BASE	(1ULL << 40)	/* vmem never hands out 0 */
 #define AMD_VRAM_CPU_VISIBLE	0x1	/* amd_vram_alloc: inside the BAR0 window */
+#define AMD_VRAM_DCC_ALIGN	0x2	/* amd_vram_alloc: 256 KiB GFX12 DCC align */
+#define AMD_VRAM_DCC_ALIGN_BYTES (256u << 10)
 
 /*
  * The amd clear engine (clear.c, gpu module): a compute HQD and a GPUVM
@@ -903,6 +906,7 @@ struct amd_vm12 {
 #define AMD_WX_BO	0x1	/* client BOs: X only where bound EXEC */
 #define AMD_WX_UQ	0x2	/* user queue writeback/EOP pages: no X */
 #define AMD_VM_VRAM	0x8u	/* pa is a physical FB address (local VRAM) */
+#define AMD_VM_DCC	0x10u	/* GFX12 PTE.D (inline Delta Color Compression) */
 int	amd_gmc12_vm_init(struct amd_gart *gt, struct amd_vm12 *vm, int mode,
 	    uint64_t flat_va);
 void	amd_gmc12_vm_fini(struct amd_vm12 *vm);

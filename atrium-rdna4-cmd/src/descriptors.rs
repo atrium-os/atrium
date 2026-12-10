@@ -500,6 +500,9 @@ pub struct ImageDescParams {
     pub sw_mode: u32,
     /// MSAA sample count (`1` for single-sample or `4` for 4× MSAA `Tex2DMsaa`).
     pub samples: u8,
+    /// Enable GFX12 inline DCC compression (`SQ_IMG_RSRC_WORD6` `COMPRESSION_EN`, `MAX_COMPRESSED_BLOCK_SIZE=256B`,
+    /// and `WRITE_COMPRESS_ENABLE` for storage usages; requires `SW_MODE_64KB_2D`).
+    pub dcc: bool,
 }
 
 impl Default for ImageDescParams {
@@ -520,6 +523,7 @@ impl Default for ImageDescParams {
             byte_size: None,
             sw_mode: SW_MODE_LINEAR,
             samples: 1,
+            dcc: false,
         }
     }
 }
@@ -547,6 +551,9 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
     }
     if p.sw_mode == SW_MODE_64KB_2D && (p.va & (TILED_64KB_ALIGN_BYTES - 1)) != 0 {
         return Err("SW_64KB_2D tiled image VA must be 64 KiB aligned");
+    }
+    if p.dcc && p.sw_mode != SW_MODE_64KB_2D {
+        return Err("GFX12 DCC image descriptor requires SW_MODE_64KB_2D");
     }
     if p.view_type == ImageViewType::Tex1D {
         if !(1..=MAX_TEXEL_BUFFER_ELEMENTS).contains(&p.width) || p.height != 1 {
@@ -784,8 +791,16 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
     let word5 = match p.usage {
         ImageUsage::Sampled | ImageUsage::Storage | ImageUsage::SampledAndStorage => 4 << 20,
     };
-    // SQ_IMG_RSRC_WORD6: MAX_UNCOMPRESSED_BLOCK_SIZE = 1 ([15]), MAX_COMPRESSED_BLOCK_SIZE = 0.
-    let word6 = 1u32 << 15;
+    // SQ_IMG_RSRC_WORD6:
+    // MAX_UNCOMPRESSED_BLOCK_SIZE=1 [15] (256B),
+    // MAX_COMPRESSED_BLOCK_SIZE=2 [18:17] (256B) when DCC enabled,
+    // WRITE_COMPRESS_ENABLE [20] (Storage/SampledAndStorage), COMPRESSION_EN [21].
+    let word6 = if p.dcc {
+        let write_compress = matches!(p.usage, ImageUsage::Storage | ImageUsage::SampledAndStorage);
+        (1u32 << 15) | (2u32 << 17) | (u32::from(write_compress) << 20) | (1u32 << 21)
+    } else {
+        1u32 << 15
+    };
     let word7 = 0u32;
 
     Ok([word0, word1, word2, word3, word4, word5, word6, word7])
@@ -1615,6 +1630,7 @@ mod tests {
             byte_size: None,
             sw_mode: SW_MODE_LINEAR,
             samples: 1,
+            dcc: false,
         })
         .unwrap();
         assert_eq!((arr[1] >> 12) & 0x1f, 7); // MAX_MIP = mip_levels - 1
@@ -1641,6 +1657,7 @@ mod tests {
             byte_size: None,
             sw_mode: SW_MODE_LINEAR,
             samples: 1,
+            dcc: false,
         })
         .unwrap();
         assert_eq!((cube[1] >> 12) & 0x1f, 6);
@@ -1667,6 +1684,7 @@ mod tests {
             byte_size: None,
             sw_mode: SW_MODE_LINEAR,
             samples: 1,
+            dcc: false,
         })
         .unwrap();
         assert_eq!(d3[3] >> 28, SQ_RSRC_IMG_TYPE_3D);
@@ -2321,6 +2339,50 @@ mod tests {
             height: 1,
             format: ImageFormat::Bc1RgbaUnorm,
             view_type: ImageViewType::Tex1D,
+            ..Default::default()
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn image_descriptor_dcc_word6_and_validation() {
+        let base_tiled = ImageDescParams {
+            va: 0x10_0000,
+            width: 128,
+            height: 128,
+            format: ImageFormat::Rgba8Unorm,
+            sw_mode: SW_MODE_64KB_2D,
+            ..Default::default()
+        };
+        let off = build_image_descriptor(&ImageDescParams {
+            dcc: false,
+            ..base_tiled
+        })
+        .unwrap();
+        assert_eq!(off[6], 0x0000_8000);
+
+        let sampled = build_image_descriptor(&ImageDescParams {
+            usage: ImageUsage::Sampled,
+            dcc: true,
+            ..base_tiled
+        })
+        .unwrap();
+        assert_eq!(sampled[6], 0x0024_8000);
+
+        let storage = build_image_descriptor(&ImageDescParams {
+            usage: ImageUsage::Storage,
+            dcc: true,
+            ..base_tiled
+        })
+        .unwrap();
+        assert_eq!(storage[6], 0x0034_8000);
+
+        assert!(build_image_descriptor(&ImageDescParams {
+            va: 0x10_0000,
+            width: 128,
+            height: 128,
+            sw_mode: SW_MODE_LINEAR,
+            dcc: true,
             ..Default::default()
         })
         .is_err());

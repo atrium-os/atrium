@@ -58,6 +58,7 @@ struct atrium_gpu_cap_record {
 #define ATRIUM_GPU_BIND_FEAT_READ_ONLY	0x2u	/* VM_BIND2 + BIND_READONLY */
 #define ATRIUM_GPU_BIND_FEAT_EXEC	0x4u	/* 2.3: BIND_EXEC honoured (GPU W^X) */
 #define ATRIUM_GPU_BIND_FEAT_UNBIND	0x8u	/* VM_UNBIND */
+#define ATRIUM_GPU_BIND_FEAT_DCC	0x10u	/* GFX12 inline DCC (BO_DCC -> PTE.D) */
 
 /*
  * ISA — which instruction set the device runs, so userspace picks its
@@ -134,6 +135,8 @@ struct atrium_gpu_bo_alloc {
 					 * VRAM). */
 #define ATRIUM_GPU_BO_CPU_ACCESS 0x2u	/* request CPU mmap access (required on
 					 * VRAM BOs to mmap through BAR0). */
+#define ATRIUM_GPU_BO_DCC	0x4u	/* GFX12 inline DCC: VRAM-only, non-CPU
+					 * accessible, 256 KiB aligned, sets PTE.D. */
 
 /*
  * 'A',27 (BO_EXPORT_SCANOUT) is retired (GPU ABI v2.1 §7): it turned a BO into a
