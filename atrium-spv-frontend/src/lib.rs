@@ -198,7 +198,8 @@ pub fn translate_with_options(
         if let Some(rspirv::dr::Operand::Capability(cap)) = cap_inst.operands.first() {
             use rspirv::spirv::Capability as C;
             let accepted = matches!(*cap,
-                C::Shader
+                C::Matrix
+                | C::Shader
                 // Subgroup ops lower trivially at subgroupSize=1.
                 | C::GroupNonUniform
                 | C::GroupNonUniformVote
@@ -283,6 +284,8 @@ pub fn translate_with_options(
                 // Vulkan Memory Model (SPV_KHR_vulkan_memory_model / SPIR-V 1.5).
                 | C::VulkanMemoryModel
                 | C::VulkanMemoryModelDeviceScope
+                // Buffer device address / PhysicalStorageBuffer pointers (SPV_KHR_physical_storage_buffer).
+                | C::PhysicalStorageBufferAddresses
                 // Explicit workgroup memory layout (SPV_KHR_workgroup_memory_explicit_layout).
                 | C::WorkgroupMemoryExplicitLayoutKHR
                 | C::WorkgroupMemoryExplicitLayout8BitAccessKHR
@@ -499,6 +502,37 @@ mod tests {
         }
         assert_eq!(sgt_count, 2, "expected 2 SGt compares (SMax + SClamp max half)");
         assert_eq!(slt_count, 1, "expected 1 SLt compare (SClamp min half)");
+    }
+
+    #[test]
+    fn wave42_spv_khr_non_semantic_info_ext_inst_is_ignored() {
+        let mut b = rspirv::dr::Builder::new();
+        b.set_version(1, 3);
+        b.capability(Capability::Shader);
+        b.extension("SPV_KHR_non_semantic_info");
+        let nonsem = b.ext_inst_import("NonSemantic.Shader.DebugInfo.100");
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+        let void = b.type_void();
+        let u32_t = b.type_int(32, 0);
+        let c0 = b.constant_bit32(u32_t, 0);
+        let fn_t = b.type_function(void, []);
+
+        let main = b
+            .begin_function(void, None, FunctionControl::NONE, fn_t)
+            .unwrap();
+        b.begin_block(None).unwrap();
+        // DebugFunction / DebugLine style NonSemantic OpExtInst returning void.
+        b.ext_inst(void, None, nonsem, 103, [Operand::IdRef(c0)])
+            .unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+        b.entry_point(ExecutionModel::GLCompute, main, "main", []);
+
+        let words = b.module().assemble();
+        let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let m = translate(&spv).expect("NonSemantic OpExtInst must translate cleanly");
+        assert_eq!(m.functions.len(), 1);
     }
 }
 

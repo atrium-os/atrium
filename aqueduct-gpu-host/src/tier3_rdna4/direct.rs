@@ -1128,7 +1128,7 @@ mod hw {
         build_vs_user_sgprs_with_push, blend_blit_z_slices, choose_buffer_slab_tier,
         choose_rt_trace_rays_local_size, clip_clear_rect, compute_blit_z_sample,
         compute_image_footprint, convert_vertex_attributes, convert_vertex_input_and_divisors,
-        decode_trace_rays_indirect2_cmd,
+        copy_image_dst_extent, decode_trace_rays_indirect2_cmd,
         decode_trace_rays_indirect_dims, effective_callable_sbt_size,
         estimate_as_build_sizes,
         execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
@@ -3691,7 +3691,7 @@ mod hw {
                 .va_offset
                 .checked_add(layer_off)
                 .ok_or("target clear va_offset overflow")?;
-            if (matches!(t.kind, DirectImageKind::DepthStencil { .. }) || t.samples == 4)
+            if ((matches!(t.kind, DirectImageKind::DepthStencil { .. }) && t.tiled_64kb) || t.samples == 4)
                 && x == 0
                 && y == 0
                 && w == t.width
@@ -5649,6 +5649,12 @@ mod hw {
                         .kind
                         .depth_format()
                         .ok_or_else(|| format!("image {} is not a depth image", did.raw()))?;
+                    if !t.tiled_64kb {
+                        return Err(format!(
+                            "depth attachment {} must be SW_64KB_2D tiled (single-mip or DEPTH_STENCIL_ATTACHMENT)",
+                            did.raw()
+                        ));
+                    }
                     let z_va = if rp.multiview && t.array_layers > 1 {
                         let (sub_off, _, _, _) =
                             image_subresource_offset(&t.layout, 0, rp.view_index, t.array_layers)?;
@@ -7041,6 +7047,12 @@ mod hw {
                             return Err(format!(
                                 "depth attachment {} sample count {} != render pass {}",
                                 cmd.image_id, t.samples, rp.sample_count
+                            ));
+                        }
+                        if !t.tiled_64kb {
+                            return Err(format!(
+                                "depth attachment {} must be SW_64KB_2D tiled (single-mip or DEPTH_STENCIL_ATTACHMENT)",
+                                cmd.image_id
                             ));
                         }
                         rp.depth_id = Some(did);
@@ -9242,22 +9254,25 @@ mod hw {
                             }
                             (t.kind, t.kind.block_bytes(), t.mip_levels, t.array_layers, t.depth, t.layout.clone())
                         };
-                        if src_kind.block_extent() != dst_kind.block_extent() {
-                            return Err("CopyImage incompatible image block extent".into());
-                        }
+                        let src_blk = src_kind.block_extent();
+                        let dst_blk = dst_kind.block_extent();
                         validate_copy_image_regions(
                             &cmd,
                             src_bpp,
+                            src_blk,
                             src_mips,
                             src_layers,
                             src_depth,
                             &src_layout,
                             dst_bpp,
+                            dst_blk,
                             dst_mips,
                             dst_layers,
                             dst_depth,
                             &dst_layout,
                         )?;
+                        let src_effective = src_depth.max(src_layers);
+                        let dst_effective = dst_depth.max(dst_layers);
                         for r in &cmd.regions {
                             let w = r.extent[0];
                             let h = r.extent[1];
@@ -9276,6 +9291,32 @@ mod hw {
                             } else {
                                 r.dst_subresource.base_array_layer
                             };
+                            let (_, _, src_mw, src_mh) = image_subresource_offset(
+                                &src_layout,
+                                r.src_subresource.mip_level,
+                                src_base,
+                                src_effective,
+                            )?;
+                            let (_, _, dst_mw, dst_mh) = image_subresource_offset(
+                                &dst_layout,
+                                r.dst_subresource.mip_level,
+                                dst_base,
+                                dst_effective,
+                            )?;
+                            let (dst_w, dst_h) = copy_image_dst_extent(
+                                src_blk,
+                                dst_blk,
+                                src_mw,
+                                src_mh,
+                                dst_mw,
+                                dst_mh,
+                                r.src_offset[0] as u32,
+                                r.src_offset[1] as u32,
+                                r.dst_offset[0] as u32,
+                                r.dst_offset[1] as u32,
+                                w,
+                                h,
+                            )?;
                             for slice_off in 0..slice_count {
                                 let (_, pixels) = st.read_target_subresource_rect(
                                     src_id,
@@ -9292,8 +9333,8 @@ mod hw {
                                     dst_base + slice_off,
                                     r.dst_offset[0] as u32,
                                     r.dst_offset[1] as u32,
-                                    w,
-                                    h,
+                                    dst_w,
+                                    dst_h,
                                     0,
                                     &pixels,
                                 )?;
@@ -10409,6 +10450,7 @@ mod hw {
                                     callable_stride: 0,
                                     handle_size: RT_HANDLE_SIZE,
                                     pipeline_ray_flags: 0,
+                                    max_ray_recursion_depth: None,
                                 };
                                 if all_same_bo {
                                     let buf_bytes_u32 = u32::try_from(buf_size)
@@ -14003,11 +14045,13 @@ mod tests {
         let err = validate_copy_image_regions(
             &cmd,
             4,
+            (1, 1),
             1,
             2,
             1,
             &img_layout,
             4,
+            (1, 1),
             1,
             2,
             1,
@@ -14734,8 +14778,10 @@ mod tests {
     #[test]
     fn wave21_blit_3d_z_slices_and_copy_image_3d_validation() {
         use super::super::direct_wave_a::{
-            blend_blit_z_slices, compute_blit_z_sample, compute_image_layout, parse_blit_regions,
-            validate_copy_image_regions, DirectImageKind,
+            blend_blit_z_slices, compute_blit_z_sample, compute_image_footprint,
+            compute_image_layout, compute_image_layout_blocks_with_row_align,
+            copy_image_dst_extent, execute_blit_region_pixels_filtered, parse_blit_regions,
+            validate_copy_image_regions, DirectImageKind, ImageBlitRegion,
         };
         use aqueduct_gpu::frame::{CopyImageCmd, ImageCopyRegion, ImageSubresourceLayers};
         use atrium_rdna4_cmd::descriptors::ImageFormat;
@@ -14817,17 +14863,132 @@ mod tests {
             }],
         };
         assert!(validate_copy_image_regions(
-            &good_cmd, 4, 1, 1, 8, &layout_3d, 4, 1, 1, 8, &layout_3d,
+            &good_cmd, 4, (1, 1), 1, 1, 8, &layout_3d, 4, (1, 1), 1, 1, 8, &layout_3d,
         )
         .is_ok());
 
         let mut bad_cmd = good_cmd;
         bad_cmd.regions[0].dst_offset[2] = 1;
         let err = validate_copy_image_regions(
-            &bad_cmd, 4, 1, 1, 8, &layout_3d, 4, 1, 1, 8, &layout_3d,
+            &bad_cmd, 4, (1, 1), 1, 1, 8, &layout_3d, 4, (1, 1), 1, 1, 8, &layout_3d,
         )
         .unwrap_err();
         assert!(err.contains("3D dst slice"));
+
+        // 4. Wave 42 Cause 1: compressed <-> uncompressed block-size-compatible CopyImage & 2D-array -> 3D.
+        let bc1_layout = compute_image_layout_blocks_with_row_align(8, 8, 4, 4, 8, 1, 1, 256, 256).unwrap();
+        let rgba16f_layout = compute_image_layout_blocks_with_row_align(2, 2, 1, 1, 8, 1, 1, 256, 256).unwrap();
+        let bc1_to_rgba16f = CopyImageCmd {
+            src_image_id: 1,
+            dst_image_id: 2,
+            src_layout: 0,
+            dst_layout: 0,
+            regions: vec![ImageCopyRegion {
+                src_subresource: ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                src_offset: [0, 0, 0],
+                dst_subresource: ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                dst_offset: [0, 0, 0],
+                extent: [8, 8, 1],
+            }],
+        };
+        assert!(validate_copy_image_regions(
+            &bc1_to_rgba16f, 8, (4, 4), 1, 1, 1, &bc1_layout, 8, (1, 1), 1, 1, 1, &rgba16f_layout,
+        ).is_ok());
+        assert_eq!(copy_image_dst_extent((4, 4), (1, 1), 8, 8, 2, 2, 0, 0, 0, 0, 8, 8).unwrap(), (2, 2));
+
+        let bc2_2d_arr = compute_image_layout_blocks_with_row_align(8, 8, 4, 4, 16, 1, 4, 256, 256).unwrap();
+        let r32u4_3d = compute_image_layout_blocks_with_row_align(2, 2, 1, 1, 16, 1, 4, 256, 256).unwrap();
+        let bc2_to_3d = CopyImageCmd {
+            src_image_id: 1,
+            dst_image_id: 2,
+            src_layout: 0,
+            dst_layout: 0,
+            regions: vec![ImageCopyRegion {
+                src_subresource: ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 4 },
+                src_offset: [0, 0, 0],
+                dst_subresource: ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                dst_offset: [0, 0, 0],
+                extent: [8, 8, 4],
+            }],
+        };
+        assert!(validate_copy_image_regions(
+            &bc2_to_3d, 16, (4, 4), 1, 4, 1, &bc2_2d_arr, 16, (1, 1), 1, 1, 4, &r32u4_3d,
+        ).is_ok());
+
+        // Tail uncompressed 1x1 copy into 2x2 BC7 mip.
+        assert_eq!(copy_image_dst_extent((1, 1), (4, 4), 2, 2, 2, 2, 0, 0, 0, 0, 1, 1).unwrap(), (2, 2));
+
+        // 5. Wave 42 Cause 2: mirror_x linear + nearest BlitImage on R32_SFLOAT.
+        let mut r32_src = Vec::with_capacity(16);
+        for v in [1.0f32, 2.0, 3.0, 4.0] {
+            r32_src.extend_from_slice(&v.to_le_bytes());
+        }
+        let mirror_reg = ImageBlitRegion {
+            src_mip: 0,
+            src_base_layer: 0,
+            src_layer_count: 1,
+            src_bounds: [4, 0, 0, 1],
+            dst_mip: 0,
+            dst_base_layer: 0,
+            dst_layer_count: 1,
+            dst_bounds: [0, 0, 4, 1],
+            src_z_bounds: [0, 1],
+            dst_z_bounds: [0, 1],
+        };
+        let (_, _, dw_lin, dh_lin, out_lin) = execute_blit_region_pixels_filtered(
+            &r32_src, 4, 1, 4, 1, 4, &mirror_reg, Some(r32f), Some(r32f), 1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((dw_lin, dh_lin), (4, 1));
+        let got_lin: Vec<f32> = out_lin
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(got_lin, vec![4.0, 3.0, 2.0, 1.0]);
+        let (_, _, _, _, out_near) = execute_blit_region_pixels_filtered(
+            &r32_src, 4, 1, 4, 1, 4, &mirror_reg, Some(r32f), Some(r32f), 0,
+        )
+        .unwrap()
+        .unwrap();
+        let got_near: Vec<f32> = out_near
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(got_near, vec![4.0, 3.0, 2.0, 1.0]);
+
+        // 6. Wave 42 Cause 3: multi-mip sampled-only D32_SFLOAT 2D array uses linear layout.
+        let d32_arr_fp = compute_image_footprint(&aqueduct_gpu::payloads::ImageCreatePayload {
+            image_id: aqueduct_gpu::ids::ResourceId(1),
+            backing_region: aqueduct_gpu::ids::ResourceId(1),
+            region_offset: 0,
+            format: 126, // D32_SFLOAT
+            width: 32,
+            height: 32,
+            depth: 1,
+            mip_levels: 4,
+            array_layers: 4,
+            samples: 1,
+            usage: 0x04 | 0x02, // SAMPLED | TRANSFER_DST
+        })
+        .unwrap();
+        assert!(!d32_arr_fp.tiled_64kb);
+        assert_eq!(d32_arr_fp.layout.mip_offsets.len(), 4);
+        // DepthStencil attachment with mip_levels > 1 still rejected.
+        assert!(compute_image_footprint(&aqueduct_gpu::payloads::ImageCreatePayload {
+            image_id: aqueduct_gpu::ids::ResourceId(2),
+            backing_region: aqueduct_gpu::ids::ResourceId(1),
+            region_offset: 0,
+            format: 126,
+            width: 32,
+            height: 32,
+            depth: 1,
+            mip_levels: 4,
+            array_layers: 4,
+            samples: 1,
+            usage: 0x20, // DEPTH_STENCIL_ATTACHMENT
+        })
+        .is_err());
     }
 
     #[test]

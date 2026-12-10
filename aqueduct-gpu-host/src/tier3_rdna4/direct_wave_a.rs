@@ -934,27 +934,50 @@ pub(crate) fn compute_image_footprint(
         .ok_or("image pitch align overflow")?;
     let pitch_bytes = u32::try_from(aligned).map_err(|_| "image pitch exceeds u32")?;
     let effective_slices = req.depth.max(req.array_layers);
+    let is_depth_tiled_64kb = match kind {
+        DirectImageKind::DepthStencil { has_stencil, .. } => {
+            has_stencil || (req.usage & 0x20) != 0 || req.mip_levels == 1
+        }
+        _ => false,
+    };
     let layout = if let DirectImageKind::DepthStencil { db_format, .. } = kind {
-        if req.mip_levels != 1 {
-            return Err("depth/stencil images only support single-mip (mip_levels == 1)".into());
-        }
-        let one_layer_bytes = db_format
-            .sw_64kb_2d_z_bytes(req.width, req.height)
-            .ok_or("depth/stencil SW_64KB_2D byte footprint overflow")?;
-        let total_bytes = one_layer_bytes
-            .checked_mul(u64::from(req.array_layers))
-            .ok_or("depth/stencil total byte footprint overflow")?;
-        if total_bytes > MAX_IMAGE_BYTES {
-            return Err(format!(
-                "image footprint {total_bytes} exceeds max {MAX_IMAGE_BYTES}"
-            ));
-        }
-        ImageLayoutInfo {
-            one_layer_bytes,
-            total_bytes,
-            mip_offsets: vec![0],
-            mip_pitches: vec![pitch_bytes],
-            mip_extents: vec![(req.width, req.height)],
+        if is_depth_tiled_64kb {
+            if req.mip_levels != 1 {
+                return Err(
+                    "depth/stencil images with stencil or depth-attachment usage only support single-mip (mip_levels == 1)"
+                        .into(),
+                );
+            }
+            let one_layer_bytes = db_format
+                .sw_64kb_2d_z_bytes(req.width, req.height)
+                .ok_or("depth/stencil SW_64KB_2D byte footprint overflow")?;
+            let total_bytes = one_layer_bytes
+                .checked_mul(u64::from(req.array_layers))
+                .ok_or("depth/stencil total byte footprint overflow")?;
+            if total_bytes > MAX_IMAGE_BYTES {
+                return Err(format!(
+                    "image footprint {total_bytes} exceeds max {MAX_IMAGE_BYTES}"
+                ));
+            }
+            ImageLayoutInfo {
+                one_layer_bytes,
+                total_bytes,
+                mip_offsets: vec![0],
+                mip_pitches: vec![pitch_bytes],
+                mip_extents: vec![(req.width, req.height)],
+            }
+        } else {
+            compute_image_layout_blocks_with_row_align(
+                req.width,
+                req.height,
+                blk_w,
+                blk_h,
+                blk_bytes,
+                req.mip_levels,
+                effective_slices,
+                pitch_bytes,
+                linear_row_align,
+            )?
         }
     } else {
         compute_image_layout_blocks_with_row_align(
@@ -992,7 +1015,7 @@ pub(crate) fn compute_image_footprint(
         layout,
         alloc_bytes,
         samples: 1,
-        tiled_64kb: matches!(kind, DirectImageKind::DepthStencil { .. }),
+        tiled_64kb: is_depth_tiled_64kb,
     })
 }
 
@@ -1036,16 +1059,107 @@ pub(crate) fn resolve_view_array_slice(
     }
 }
 
+/// Compute the destination extent `(dst_w, dst_h)` for a `CopyImage` region and validate
+/// compressed/uncompressed block compatibility per Vulkan §19.3.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_image_dst_extent(
+    src_blk: (u32, u32),
+    dst_blk: (u32, u32),
+    src_mip_w: u32,
+    src_mip_h: u32,
+    dst_mip_w: u32,
+    dst_mip_h: u32,
+    sx: u32,
+    sy: u32,
+    dx: u32,
+    dy: u32,
+    w: u32,
+    h: u32,
+) -> Result<(u32, u32), String> {
+    if sx.checked_add(w).is_none_or(|e| e > src_mip_w)
+        || sy.checked_add(h).is_none_or(|e| e > src_mip_h)
+    {
+        return Err("CopyImage extent out of bounds".into());
+    }
+    let (sbw, sbh) = src_blk;
+    let (dbw, dbh) = dst_blk;
+    if src_blk == dst_blk {
+        if sbw > 1 || sbh > 1 {
+            if sx % sbw != 0
+                || sy % sbh != 0
+                || (w % sbw != 0 && sx + w != src_mip_w)
+                || (h % sbh != 0 && sy + h != src_mip_h)
+                || dx % dbw != 0
+                || dy % dbh != 0
+                || (w % dbw != 0 && dx + w != dst_mip_w)
+                || (h % dbh != 0 && dy + h != dst_mip_h)
+            {
+                return Err("CopyImage compressed offset/extent must be block-aligned".into());
+            }
+        }
+        if dx.checked_add(w).is_none_or(|e| e > dst_mip_w)
+            || dy.checked_add(h).is_none_or(|e| e > dst_mip_h)
+        {
+            return Err("CopyImage extent out of bounds".into());
+        }
+        Ok((w, h))
+    } else if (sbw > 1 || sbh > 1) && dst_blk == (1, 1) {
+        if sx % sbw != 0
+            || sy % sbh != 0
+            || (w % sbw != 0 && sx + w != src_mip_w)
+            || (h % sbh != 0 && sy + h != src_mip_h)
+        {
+            return Err("CopyImage compressed src offset/extent must be block-aligned".into());
+        }
+        let dst_w = w.div_ceil(sbw);
+        let dst_h = h.div_ceil(sbh);
+        if dx.checked_add(dst_w).is_none_or(|e| e > dst_mip_w)
+            || dy.checked_add(dst_h).is_none_or(|e| e > dst_mip_h)
+        {
+            return Err("CopyImage extent out of bounds".into());
+        }
+        Ok((dst_w, dst_h))
+    } else if src_blk == (1, 1) && (dbw > 1 || dbh > 1) {
+        if dx % dbw != 0 || dy % dbh != 0 {
+            return Err("CopyImage compressed dst offset must be block-aligned".into());
+        }
+        let avail_w_blk = dst_mip_w
+            .checked_sub(dx)
+            .ok_or("CopyImage extent out of bounds")?
+            .div_ceil(dbw);
+        let avail_h_blk = dst_mip_h
+            .checked_sub(dy)
+            .ok_or("CopyImage extent out of bounds")?
+            .div_ceil(dbh);
+        if w > avail_w_blk || h > avail_h_blk {
+            return Err("CopyImage extent out of bounds".into());
+        }
+        let dst_w = w
+            .checked_mul(dbw)
+            .ok_or("CopyImage extent overflow")?
+            .min(dst_mip_w - dx);
+        let dst_h = h
+            .checked_mul(dbh)
+            .ok_or("CopyImage extent overflow")?
+            .min(dst_mip_h - dy);
+        Ok((dst_w, dst_h))
+    } else {
+        Err("CopyImage incompatible image block extent".into())
+    }
+}
+
 /// Pre-validate every `CopyImage` region before mutating destination image memory.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_copy_image_regions(
     cmd: &CopyImageCmd,
     src_bpp: u32,
+    src_blk: (u32, u32),
     src_mips: u32,
     src_layers: u32,
     src_depth: u32,
     src_layout: &ImageLayoutInfo,
     dst_bpp: u32,
+    dst_blk: (u32, u32),
     dst_mips: u32,
     dst_layers: u32,
     dst_depth: u32,
@@ -1084,7 +1198,7 @@ pub(crate) fn validate_copy_image_regions(
             .checked_add(r.src_subresource.layer_count)
             .is_none_or(|e| e > src_layers)
             || r.src_offset[2] != 0
-            || r.extent[2] > 1
+            || (dst_depth == 1 && r.extent[2] > 1)
         {
             return Err("CopyImage src array layer out of bounds".into());
         }
@@ -1103,7 +1217,7 @@ pub(crate) fn validate_copy_image_regions(
             .checked_add(r.dst_subresource.layer_count)
             .is_none_or(|e| e > dst_layers)
             || r.dst_offset[2] != 0
-            || r.extent[2] > 1
+            || (src_depth == 1 && r.extent[2] > 1)
         {
             return Err("CopyImage dst array layer out of bounds".into());
         }
@@ -1148,16 +1262,12 @@ pub(crate) fn validate_copy_image_regions(
         let dy = r.dst_offset[1] as u32;
         let w = r.extent[0];
         let h = r.extent[1];
-        if sx.checked_add(w).is_none_or(|e| e > src_w)
-            || sy.checked_add(h).is_none_or(|e| e > src_h)
-            || dx.checked_add(w).is_none_or(|e| e > dst_w)
-            || dy.checked_add(h).is_none_or(|e| e > dst_h)
-        {
-            return Err("CopyImage extent out of bounds".into());
-        }
-        (w as usize)
+        copy_image_dst_extent(
+            src_blk, dst_blk, src_w, src_h, dst_w, dst_h, sx, sy, dx, dy, w, h,
+        )?;
+        (w.div_ceil(src_blk.0) as usize)
             .checked_mul(src_bpp as usize)
-            .and_then(|row| row.checked_mul(h as usize))
+            .and_then(|row| row.checked_mul(h.div_ceil(src_blk.1) as usize))
             .ok_or("CopyImage byte size overflow")?;
     }
     Ok(())
@@ -3583,19 +3693,23 @@ pub(crate) fn execute_blit_region_pixels_filtered(
     if src_pixels.len() < expected_src {
         return Err("Blit src pixel buffer too short".into());
     }
-    let sx0 = (reg.src_bounds[0].min(reg.src_bounds[2]).max(0) as u32).min(sw);
-    let sy0 = (reg.src_bounds[1].min(reg.src_bounds[3]).max(0) as u32).min(sh);
-    let sx1 = (reg.src_bounds[0].max(reg.src_bounds[2]).max(0) as u32).min(sw);
-    let sy1 = (reg.src_bounds[1].max(reg.src_bounds[3]).max(0) as u32).min(sh);
     let dx0 = (reg.dst_bounds[0].min(reg.dst_bounds[2]).max(0) as u32).min(dw_img);
     let dy0 = (reg.dst_bounds[1].min(reg.dst_bounds[3]).max(0) as u32).min(dh_img);
     let dx1 = (reg.dst_bounds[0].max(reg.dst_bounds[2]).max(0) as u32).min(dw_img);
     let dy1 = (reg.dst_bounds[1].max(reg.dst_bounds[3]).max(0) as u32).min(dh_img);
     let dw = dx1.saturating_sub(dx0);
     let dh = dy1.saturating_sub(dy0);
-    let sw_reg = sx1.saturating_sub(sx0).max(1);
-    let sh_reg = sy1.saturating_sub(sy0).max(1);
-    if dw == 0 || dh == 0 {
+    let dst_x_span = f64::from(reg.dst_bounds[2]) - f64::from(reg.dst_bounds[0]);
+    let dst_y_span = f64::from(reg.dst_bounds[3]) - f64::from(reg.dst_bounds[1]);
+    let src_x_span = f64::from(reg.src_bounds[2]) - f64::from(reg.src_bounds[0]);
+    let src_y_span = f64::from(reg.src_bounds[3]) - f64::from(reg.src_bounds[1]);
+    if dw == 0
+        || dh == 0
+        || dst_x_span == 0.0
+        || dst_y_span == 0.0
+        || src_x_span == 0.0
+        || src_y_span == 0.0
+    {
         return Ok(None);
     }
     let dst_bytes = (dw as usize)
@@ -3618,19 +3732,21 @@ pub(crate) fn execute_blit_region_pixels_filtered(
     if let Some((sk, dk)) = linear_kinds {
         let max_sx = f64::from(sw - 1);
         let max_sy = f64::from(sh - 1);
+        let sx0_f = f64::from(reg.src_bounds[0]);
+        let sy0_f = f64::from(reg.src_bounds[1]);
+        let dx0_f = f64::from(reg.dst_bounds[0]);
+        let dy0_f = f64::from(reg.dst_bounds[1]);
         for dy in 0..dh {
-            let fy = (f64::from(sy0)
-                + ((f64::from(dy) + 0.5) * f64::from(sh_reg) / f64::from(dh))
-                - 0.5)
-                .clamp(0.0, max_sy);
+            let dst_y = f64::from(dy0 + dy) + 0.5;
+            let sy_coord = sy0_f + ((dst_y - dy0_f) / dst_y_span) * src_y_span;
+            let fy = (sy_coord - 0.5).clamp(0.0, max_sy);
             let y0 = fy.floor() as u32;
             let y1 = (y0 + 1).min(sh - 1);
             let ty = (fy - f64::from(y0)) as f32;
             for dx in 0..dw {
-                let fx = (f64::from(sx0)
-                    + ((f64::from(dx) + 0.5) * f64::from(sw_reg) / f64::from(dw))
-                    - 0.5)
-                    .clamp(0.0, max_sx);
+                let dst_x = f64::from(dx0 + dx) + 0.5;
+                let sx_coord = sx0_f + ((dst_x - dx0_f) / dst_x_span) * src_x_span;
+                let fx = (sx_coord - 0.5).clamp(0.0, max_sx);
                 let x0 = fx.floor() as u32;
                 let x1 = (x0 + 1).min(sw - 1);
                 let tx = (fx - f64::from(x0)) as f32;
@@ -3650,12 +3766,20 @@ pub(crate) fn execute_blit_region_pixels_filtered(
             }
         }
     } else {
+        let max_sx = f64::from(sw - 1);
+        let max_sy = f64::from(sh - 1);
+        let sx0_f = f64::from(reg.src_bounds[0]);
+        let sy0_f = f64::from(reg.src_bounds[1]);
+        let dx0_f = f64::from(reg.dst_bounds[0]);
+        let dy0_f = f64::from(reg.dst_bounds[1]);
         for dy in 0..dh {
-            let sy = (u64::from(sy0) + (u64::from(dy) * u64::from(sh_reg)) / u64::from(dh))
-                .min(u64::from(sh - 1)) as u32;
+            let dst_y = f64::from(dy0 + dy) + 0.5;
+            let sy_coord = sy0_f + ((dst_y - dy0_f) / dst_y_span) * src_y_span;
+            let sy = sy_coord.floor().clamp(0.0, max_sy) as u32;
             for dx in 0..dw {
-                let sx = (u64::from(sx0) + (u64::from(dx) * u64::from(sw_reg)) / u64::from(dw))
-                    .min(u64::from(sw - 1)) as u32;
+                let dst_x = f64::from(dx0 + dx) + 0.5;
+                let sx_coord = sx0_f + ((dst_x - dx0_f) / dst_x_span) * src_x_span;
+                let sx = sx_coord.floor().clamp(0.0, max_sx) as u32;
                 let s_off = ((sy as usize) * (sw as usize) + (sx as usize)) * bpp;
                 let d_off = ((dy as usize) * (dw as usize) + (dx as usize)) * bpp;
                 dst_buf[d_off..d_off + bpp].copy_from_slice(&src_pixels[s_off..s_off + bpp]);
@@ -5010,6 +5134,7 @@ pub(crate) struct PreparedRtPipeline {
     pub callables: Vec<Function>,
     pub group_handles: Vec<RtGroupHandleKind>,
     pub pipeline_ray_flags: u32,
+    pub max_ray_recursion_depth: u32,
     pub pipeline_digest: [u8; 32],
 }
 
@@ -5175,6 +5300,7 @@ impl PreparedRtPipeline {
             callables,
             group_handles,
             pipeline_ray_flags,
+            max_ray_recursion_depth: req.max_ray_recursion_depth,
             pipeline_digest,
         })
     }
@@ -5200,6 +5326,9 @@ impl PreparedRtPipeline {
         local_size: [u32; 3],
     ) -> Result<Binary, String> {
         sbt.pipeline_ray_flags |= self.pipeline_ray_flags;
+        if sbt.max_ray_recursion_depth.is_none() {
+            sbt.max_ray_recursion_depth = Some(self.max_ray_recursion_depth);
+        }
         let want_fast_rt = rt_fast_traversal_enabled();
         let want_w23 = rt_wave23_opt_enabled();
         let want_w24 = rt_wave24_opt_enabled();
@@ -5231,7 +5360,7 @@ impl PreparedRtPipeline {
         var_bytes.push(u8::from(want_w27));
         var_bytes.push(u8::from(want_w31_spill));
         let key = super::isa_cache::compute_cache_key(
-            b"rt-uber-v6",
+            b"rt-uber-v7",
             &[&self.pipeline_digest, &var_bytes],
         );
         if let Some(hit) = super::isa_cache::lookup(&key) {
@@ -6158,6 +6287,7 @@ mod tests {
             callables: vec![],
             group_handles: vec![],
             pipeline_ray_flags: 0,
+            max_ray_recursion_depth: 1,
             pipeline_digest: [7u8; 32],
         };
         let bin_1x1 = prep
@@ -6317,6 +6447,7 @@ mod tests {
             callables: vec![],
             group_handles: vec![],
             pipeline_ray_flags: 0,
+            max_ray_recursion_depth: 1,
             pipeline_digest: [9u8; 32],
         };
         let bin_8x8 = prep

@@ -542,7 +542,8 @@ fn forbidden_capabilities() -> &'static [(u32, &'static str)] {
 
 fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
     use rspirv::spirv::Capability as C;
-    if cap == C::Shader as u32
+    if cap == C::Matrix as u32
+        || cap == C::Shader as u32
         || cap == C::Geometry as u32
         || cap == C::Tessellation as u32
         || cap == C::ImageQuery as u32
@@ -2261,6 +2262,12 @@ mod tests {
             &ValidatorOptions { allow_rt_pipeline: true, ..Default::default() },
         )
         .expect("SPV_KHR_ray_cull_mask + RayCullMaskKHR allowed when allow_rt_pipeline=true");
+
+        // Wave 42 Cause 4: Capability::Matrix (0) must be accepted on the allowlist.
+        let mut m_matrix = minimal_header(0x0001_0300);
+        push_inst(&mut m_matrix, op::OP_CAPABILITY, &[rspirv::spirv::Capability::Shader as u32]);
+        push_inst(&mut m_matrix, op::OP_CAPABILITY, &[rspirv::spirv::Capability::Matrix as u32]);
+        validate_spirv(&m_matrix).expect("Capability::Matrix (0) must be allowed");
     }
 
     #[cfg(feature = "spirv-tools-cross-check")]

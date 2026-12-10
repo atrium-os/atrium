@@ -293,15 +293,23 @@ impl<'a> V<'a> {
                 Ty::V(s, n) => *i < n && res == Some(Ty::S(s)),
                 _ => false,
             },
-            Op::Load(sp, o) => space_ok(sp) && ty(*o) == Ty::I32,
-            Op::Store(sp, o, _) => space_ok(sp) && ty(*o) == Ty::I32,
+            Op::Load(sp, o) => {
+                let off_ty = if *sp == Space::PhysicalGlobal { Ty::I64 } else { Ty::I32 };
+                space_ok(sp) && ty(*o) == off_ty
+            }
+            Op::Store(sp, o, _) => {
+                let off_ty = if *sp == Space::PhysicalGlobal { Ty::I64 } else { Ty::I32 };
+                space_ok(sp) && ty(*o) == off_ty
+            }
             Op::Atomic(_, sp, o, v) => {
+                let off_ty = if *sp == Space::PhysicalGlobal { Ty::I64 } else { Ty::I32 };
                 let vt = ty(*v);
-                space_ok(sp) && ty(*o) == Ty::I32 && (vt == Ty::I32 || vt == Ty::I64) && res == Some(vt)
+                space_ok(sp) && ty(*o) == off_ty && (vt == Ty::I32 || vt == Ty::I64) && res == Some(vt)
             }
             Op::AtomicCompareExchange(sp, o, e, d) => {
+                let off_ty = if *sp == Space::PhysicalGlobal { Ty::I64 } else { Ty::I32 };
                 let et = ty(*e);
-                space_ok(sp) && ty(*o) == Ty::I32 && (et == Ty::I32 || et == Ty::I64) && ty(*d) == et && res == Some(et)
+                space_ok(sp) && ty(*o) == off_ty && (et == Ty::I32 || et == Ty::I64) && ty(*d) == et && res == Some(et)
             }
             Op::Barrier
             | Op::MemoryBarrier

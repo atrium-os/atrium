@@ -291,6 +291,8 @@ pub enum StorageClass {
     IncomingCallableData,
     /// Shader record buffer (`ShaderRecordBufferKHR`).
     ShaderRecordBuffer,
+    /// Physical storage buffer 64-bit GPU pointer (`SPV_KHR_physical_storage_buffer`).
+    PhysicalStorageBuffer,
 }
 
 /// Image dimensionality. Maps to SPIR-V's `Dim` operand.
@@ -709,6 +711,10 @@ pub enum Op {
     FConvert(Value, FloatKind),
     /// Reinterpret bits as a different type (same size).
     Bitcast(Value, Type),
+    /// Convert a 64-bit unsigned integer virtual address to a physical storage buffer pointer.
+    ConvertUToPtr(Value),
+    /// Convert a physical storage buffer pointer to a 64-bit unsigned integer virtual address.
+    ConvertPtrToU(Value),
 
     // ── Selection ──────────────────────────────────────────────
 
@@ -1539,7 +1545,9 @@ impl Op {
             | VectorExtract { vector: a, .. }
             | Transpose(a)
             | Derivative { value: a, .. }
-            | ConvertUToAccelStruct(a) => out.push(a.id),
+            | ConvertUToAccelStruct(a)
+            | ConvertUToPtr(a)
+            | ConvertPtrToU(a) => out.push(a.id),
 
             IAdd(a, b) | ISub(a, b) | IMul(a, b) | UDiv(a, b) | SDiv(a, b)
             | UMod(a, b) | SMod(a, b) | FAdd(a, b) | FSub(a, b) | FMul(a, b)

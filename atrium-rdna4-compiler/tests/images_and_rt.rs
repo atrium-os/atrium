@@ -599,6 +599,7 @@ fn compile_rt_uber_kernel_links_and_executes_hit_miss_and_sbt() {
             callable_stride: 0,
             handle_size: 0,
             pipeline_ray_flags: 0,
+            max_ray_recursion_depth: None,
         },
     };
 
@@ -1187,6 +1188,38 @@ fn rt_multi_bounce_reflection_and_depth_limit_error() {
     })
     .unwrap_err();
     assert!(matches!(err, atrium_rdna4_compiler::Error::Unsupported(_)), "expected Unsupported, got {err:?}");
+
+    // Wave 42 Cause 6: With explicit `max_ray_recursion_depth: Some(2)`, guarded recursive
+    // TraceRay inside ClosestHit stops inlining cleanly at depth == max_ray_recursion_depth.
+    let desc_capped = RtPipelineDesc {
+        raygen: &rg,
+        miss: &[&miss],
+        hit_groups: &[RtHitGroup { closest_hit: Some(&ch_unbounded), any_hit: None, intersection: None }],
+        callables: &[],
+        sbt: RtSbtConfig {
+            max_ray_recursion_depth: Some(2),
+            ..RtSbtConfig::default()
+        },
+    };
+    let linked_capped = link_rt_uber_gir(&desc_capped).expect("capped recursive TraceRay must link");
+    atrium_gir::verify::verify(&linked_capped).expect("capped RT uber GIR must verify");
+    let bin_capped = compile_rt_uber_kernel(&desc_capped, &Options::default())
+        .expect("capped recursive TraceRay must compile");
+    decode_all(&bin_capped.code);
+
+    // Exceeding MAX_RT_INLINE_DEPTH via explicit max_ray_recursion_depth > 2 still fails closed.
+    let err_over = link_rt_uber_gir(&RtPipelineDesc {
+        raygen: &rg,
+        miss: &[&miss],
+        hit_groups: &[RtHitGroup { closest_hit: Some(&ch_unbounded), any_hit: None, intersection: None }],
+        callables: &[],
+        sbt: RtSbtConfig {
+            max_ray_recursion_depth: Some(3),
+            ..RtSbtConfig::default()
+        },
+    })
+    .unwrap_err();
+    assert!(matches!(err_over, atrium_rdna4_compiler::Error::Unsupported(_)));
 }
 
 #[test]
@@ -2981,6 +3014,7 @@ fn rt_shader_record_buffer_adds_handle_size_offset() {
             callable_stride: 0,
             handle_size: 32,
             pipeline_ray_flags: 0,
+            max_ray_recursion_depth: None,
         },
     };
     let linked = link_rt_uber_gir_with_bounds(&desc, Some(96)).unwrap();
@@ -4820,6 +4854,7 @@ fn wave41_rt_shader_record_i64_and_int_sample_gather_compile() {
             callable_stride: 0,
             handle_size: 32,
             pipeline_ray_flags: 0,
+            max_ray_recursion_depth: None,
         },
     };
     let linked = link_rt_uber_gir(&desc).expect("RT uber link with I64 ShaderRecordBuffer");

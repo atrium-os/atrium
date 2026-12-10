@@ -725,6 +725,9 @@ impl<'a> Wg<'a> {
             Space::RayPayload(_) | Space::HitAttribute(_) | Space::CallableData(_) | Space::ShaderRecordBuffer => {
                 return err(format!("unsupported space {s:?} in interpreter"));
             }
+            Space::PhysicalGlobal => {
+                return err("unsupported space PhysicalGlobal in interpreter".into());
+            }
         })
     }
 

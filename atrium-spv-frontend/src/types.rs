@@ -187,20 +187,20 @@ impl TypeContext {
                 let col_ty = self.types.get(&column_type_id).ok_or_else(||
                     FrontendError::Malformed(format!(
                         "TypeMatrix column type {column_type_id} unknown")))?;
-                let rows = match col_ty {
-                    Type::Vec2(VecElement::F32) => Some(2u8),
-                    Type::Vec3(VecElement::F32) => Some(3u8),
-                    Type::Vec4(VecElement::F32) => Some(4u8),
+                let shape = match col_ty {
+                    Type::Vec2(e @ (VecElement::F32 | VecElement::F16)) => Some((2u8, *e)),
+                    Type::Vec3(e @ (VecElement::F32 | VecElement::F16)) => Some((3u8, *e)),
+                    Type::Vec4(e @ (VecElement::F32 | VecElement::F16)) => Some((4u8, *e)),
                     _ => None,
                 };
-                if let (Ok(cols), Some(rows)) = (u8::try_from(column_count), rows) {
-                    if let Some(mat_ty) = Type::matrix(cols, rows, VecElement::F32) {
+                if let (Ok(cols), Some((rows, elem))) = (u8::try_from(column_count), shape) {
+                    if let Some(mat_ty) = Type::matrix(cols, rows, elem) {
                         return Ok(mat_ty);
                     }
                 }
                 Err(FrontendError::Unsupported(format!(
                     "TypeMatrix ({column_count} cols of {col_ty:?}) not supported \
-                     (2..=4 x 2..=4 f32 only)",
+                     (2..=4 x 2..=4 f16/f32 only)",
                 )))
             }
             Op::TypePointer => {
@@ -415,6 +415,7 @@ pub(crate) fn translate_storage(sc: SpvStorageClass) -> Result<StorageClass, Fro
         SpvStorageClass::CallableDataKHR => Ok(StorageClass::CallableData),
         SpvStorageClass::IncomingCallableDataKHR => Ok(StorageClass::IncomingCallableData),
         SpvStorageClass::ShaderRecordBufferKHR => Ok(StorageClass::ShaderRecordBuffer),
+        SpvStorageClass::PhysicalStorageBuffer => Ok(StorageClass::PhysicalStorageBuffer),
         other => Err(FrontendError::Unsupported(format!(
             "storage class {other:?} not supported",
         ))),

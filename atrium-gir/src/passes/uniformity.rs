@@ -38,9 +38,9 @@ fn written_buffers(r: &Region, out: &mut HashSet<Space>, out_arrays: &mut HashSe
     for n in r {
         match n {
             Node::Inst(i) => match &i.op {
-                Op::Store(s @ Space::Buffer { .. }, ..)
-                | Op::Atomic(_, s @ Space::Buffer { .. }, ..)
-                | Op::AtomicCompareExchange(s @ Space::Buffer { .. }, ..) => {
+                Op::Store(s @ (Space::Buffer { .. } | Space::PhysicalGlobal), ..)
+                | Op::Atomic(_, s @ (Space::Buffer { .. } | Space::PhysicalGlobal), ..)
+                | Op::AtomicCompareExchange(s @ (Space::Buffer { .. } | Space::PhysicalGlobal), ..) => {
                     out.insert(*s);
                 }
                 Op::StoreIndexed { set, binding, .. }
@@ -164,10 +164,13 @@ impl<'a> U<'a> {
                             | Space::Input(_)
                             | Space::RayPayload(_)
                             | Space::HitAttribute(_)
-                            | Space::CallableData(_),
+                            | Space::CallableData(_)
+                            | Space::PhysicalGlobal,
                             _,
                         ) => true,
-                        Op::Load(s @ Space::Buffer { .. }, _) => self.written.contains(s),
+                        Op::Load(s @ Space::Buffer { .. }, _) => {
+                            self.written.contains(s) || self.written.contains(&Space::PhysicalGlobal)
+                        }
                         _ => false,
                     };
                     if source || any {

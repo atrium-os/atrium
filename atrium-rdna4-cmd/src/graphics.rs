@@ -2787,7 +2787,7 @@ impl RenderPassBuilder {
             return Err("set_viewport_scissor called outside render pass");
         }
         if viewport.width <= 0.0
-            || viewport.height <= 0.0
+            || viewport.height == 0.0
             || !viewport.x.is_finite()
             || !viewport.y.is_finite()
             || !viewport.width.is_finite()
@@ -7150,5 +7150,55 @@ mod tests {
                 f32::MAX.to_bits(),
             ][..]
         )));
+    }
+
+    #[test]
+    fn wave42_negative_viewport_height_maintenance1() {
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&base_render_pass(64, 64))
+            .unwrap()
+            .set_viewport_scissor(
+                Viewport {
+                    x: 0.0,
+                    y: 64.0,
+                    width: 64.0,
+                    height: -64.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                },
+                Scissor::full(64, 64),
+            )
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        assert!(pkts.contains(&(
+            op::SET_CONTEXT_REG,
+            &[
+                (PA_CL_VPORT_XSCALE - CTX_BASE) / 4,
+                32.0f32.to_bits(),
+                32.0f32.to_bits(),
+                (-32.0f32).to_bits(),
+                32.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+            ][..]
+        )));
+
+        let mut rp_bad = RenderPassBuilder::new();
+        rp_bad.begin_render_pass(&base_render_pass(64, 64)).unwrap();
+        assert!(rp_bad
+            .set_viewport_scissor(
+                Viewport { x: 0.0, y: 0.0, width: 64.0, height: 0.0, min_depth: 0.0, max_depth: 1.0 },
+                Scissor::full(64, 64),
+            )
+            .is_err());
+        assert!(rp_bad
+            .set_viewport_scissor(
+                Viewport { x: 0.0, y: 0.0, width: 64.0, height: f32::NAN, min_depth: 0.0, max_depth: 1.0 },
+                Scissor::full(64, 64),
+            )
+            .is_err());
     }
 }

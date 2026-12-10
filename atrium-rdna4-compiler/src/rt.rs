@@ -2962,6 +2962,10 @@ pub struct RtSbtConfig {
     /// (`RAY_FLAG_SKIP_TRIANGLES` = `0x100`, `RAY_FLAG_SKIP_AABBS` = `0x200`),
     /// ORed into every `TraceRay` `ray_flags` in the pipeline.
     pub pipeline_ray_flags: u32,
+    /// Optional `VkRayTracingPipelineCreateInfoKHR::maxPipelineRayRecursionDepth`.
+    /// When `Some(max_d)` and static inline depth reaches `max_d`, further `TraceRay`
+    /// sites inside `chit`/`miss` act as static leaf cutoffs rather than failing.
+    pub max_ray_recursion_depth: Option<u32>,
 }
 
 /// Complete ray-tracing pipeline inputs for [`compile_rt_uber_kernel`].
@@ -3553,7 +3557,13 @@ impl<'p, 'r> LinkState<'p, 'r> {
                             t_max,
                             payload,
                         } => {
-                            if self.depth >= MAX_RT_INLINE_DEPTH {
+                            if let Some(max_d) = self.pipeline.sbt.max_ray_recursion_depth {
+                                if self.depth >= max_d as usize {
+                                    // Static unroll reached `maxPipelineRayRecursionDepth`;
+                                    // Vulkan forbids dynamic entry beyond this depth.
+                                    continue;
+                                }
+                            } else if self.depth >= MAX_RT_INLINE_DEPTH {
                                 return Err(Error::Unsupported(format!(
                                     "TraceRay recursion depth exceeds {MAX_RT_INLINE_DEPTH}"
                                 )));
@@ -4501,6 +4511,13 @@ pub fn link_rt_uber_gir_with_local_size(
     sbt_buffer_bytes: Option<u32>,
     local_size: Option<[u32; 3]>,
 ) -> Result<Function, Error> {
+    if let Some(max_d) = desc.sbt.max_ray_recursion_depth {
+        if max_d as usize > MAX_RT_INLINE_DEPTH {
+            return Err(Error::Unsupported(format!(
+                "maxPipelineRayRecursionDepth {max_d} exceeds {MAX_RT_INLINE_DEPTH}"
+            )));
+        }
+    }
     if desc.raygen.stage != Stage::RayGeneration {
         return Err(Error::Unsupported(format!(
             "compile_rt_uber_kernel expected RayGeneration raygen stage, got {:?}",

@@ -1899,6 +1899,18 @@ unsafe fn device_extensions_for(
         exts.push((b"VK_EXT_provoking_vertex\0".as_slice(), 1));
         exts.push((b"VK_KHR_map_memory2\0".as_slice(), 1));
         exts.push((b"VK_EXT_host_query_reset\0".as_slice(), 1));
+        exts.push((b"VK_KHR_maintenance1\0".as_slice(), 2));
+        exts.push((b"VK_KHR_maintenance2\0".as_slice(), 1));
+        exts.push((b"VK_KHR_maintenance3\0".as_slice(), 1));
+        exts.push((b"VK_KHR_copy_commands2\0".as_slice(), 1));
+        exts.push((b"VK_KHR_format_feature_flags2\0".as_slice(), 2));
+        exts.push((b"VK_KHR_driver_properties\0".as_slice(), 1));
+        exts.push((b"VK_KHR_shader_non_semantic_info\0".as_slice(), 1));
+        exts.push((b"VK_EXT_border_color_swizzle\0".as_slice(), 1));
+    }
+    if caps.draw_indirect_count {
+        exts.push((b"VK_KHR_shader_draw_parameters\0".as_slice(), 1));
+        exts.push((b"VK_KHR_draw_indirect_count\0".as_slice(), 1));
     }
     if caps.buffer_device_address {
         exts.push((b"VK_KHR_buffer_device_address\0".as_slice(), 1));
@@ -1917,12 +1929,15 @@ unsafe fn device_extensions_for(
     }
     if caps.descriptor_indexing {
         exts.push((b"VK_EXT_descriptor_indexing\0".as_slice(), 2));
+        exts.push((b"VK_EXT_scalar_block_layout\0".as_slice(), 1));
+        exts.push((b"VK_KHR_uniform_buffer_standard_layout\0".as_slice(), 1));
     }
     if caps.timeline_semaphore {
         exts.push((b"VK_KHR_timeline_semaphore\0".as_slice(), 2));
     }
     if caps.shader_i64_f16 || caps.shader_i8_i16_dot {
         exts.push((b"VK_KHR_16bit_storage\0".as_slice(), 1));
+        exts.push((b"VK_KHR_shader_float16_int8\0".as_slice(), 1));
     }
     if caps.shader_i8_i16_dot {
         exts.push((b"VK_KHR_8bit_storage\0".as_slice(), 1));
@@ -2764,6 +2779,26 @@ unsafe fn validate_requested_device_features(
                     );
                     if pv.transform_feedback_preserves_provoking_vertex != 0
                         || (pv.provoking_vertex_last != 0 && !caps.full_graphics)
+                    {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceUniformBufferStandardLayoutFeatures.
+                    let ubsl = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceUniformBufferStandardLayoutFeatures,
+                    );
+                    if ubsl.uniform_buffer_standard_layout != 0 && !caps.descriptor_indexing {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceBorderColorSwizzleFeaturesEXT.
+                    let bcs = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT,
+                    );
+                    if (bcs.border_color_swizzle != 0 || bcs.border_color_swizzle_from_image != 0)
+                        && !caps.full_graphics
                     {
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
@@ -4995,7 +5030,16 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
         height: max_dim,
         depth: if is_3d { 256 } else { 1 },
     };
-    props.max_mip_levels   = if is_3d { 1 } else { 14 };
+    props.max_mip_levels = if is_3d
+        || (is_fg
+            && (matches!(format, Fmt::D32_SFLOAT_S8_UINT)
+                || (matches!(format, Fmt::D16_UNORM | Fmt::D32_SFLOAT)
+                    && usage.contains(ash::vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT))))
+    {
+        1
+    } else {
+        14
+    };
     props.max_array_layers = if is_3d { 1 } else { 256 };
     props.sample_counts    = if can_msaa_4x {
         ash::vk::SampleCountFlags::TYPE_1 | ash::vk::SampleCountFlags::TYPE_4
@@ -5563,6 +5607,25 @@ unsafe fn populate_properties2_pnext(
                     ..Default::default()
                 });
             }
+            ST::PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES => {
+                // SAFETY: sType identifies a writable VkPhysicalDevicePointClippingProperties node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDevicePointClippingProperties {
+                    s_type: ST::PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES,
+                    p_next: next,
+                    point_clipping_behavior: PointClippingBehavior::ALL_CLIP_PLANES,
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceMaintenance3Properties node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceMaintenance3Properties {
+                    s_type: ST::PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,
+                    p_next: next,
+                    max_per_set_descriptors: 1024,
+                    max_memory_allocation_size: max_buf_or_alloc,
+                    ..Default::default()
+                });
+            }
             _ => {}
         });
     }
@@ -6108,6 +6171,25 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                     p_next: next,
                     provoking_vertex_last: vk_bool(caps.full_graphics),
                     transform_feedback_preserves_provoking_vertex: VK_FALSE,
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceUniformBufferStandardLayoutFeatures node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceUniformBufferStandardLayoutFeatures {
+                    s_type: ST::PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES,
+                    p_next: next,
+                    uniform_buffer_standard_layout: vk_bool(caps.descriptor_indexing),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceBorderColorSwizzleFeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT,
+                    p_next: next,
+                    border_color_swizzle: vk_bool(caps.full_graphics),
+                    border_color_swizzle_from_image: vk_bool(caps.full_graphics),
                     ..Default::default()
                 });
             }
@@ -9965,7 +10047,11 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
                     }
                     let logical = one_layer.saturating_mul(img.array_layers.max(1) as u64);
                     (logical.next_multiple_of(4096), 256u64)
-                } else if samples == 4 || matches!(img.format, 124 | 126 | 129 | 130) {
+                } else if samples == 4
+                    || matches!(img.format, 129 | 130)
+                    || (matches!(img.format, 124 | 126)
+                        && (img.mip_levels == 1 || (img.usage & 0x20) != 0))
+                {
                     let plane_bpp = match img.format {
                         124 => 2u32,
                         126 | 129 | 130 => 4u32,
@@ -37044,6 +37130,293 @@ devices: Vec::new(),
             vkDestroyBuffer(dev, buf, std::ptr::null());
             vkFreeMemory(dev, mem, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn wave42_extensions_maintenance123_copy2_ff2_non_semantic_draw_params_f16i8_scalar_ubo_and_border_swizzle() {
+        use ash::vk;
+
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: true,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            extended_cmds: true,
+            gpu_queries: true,
+            timeline_semaphore: true,
+            draw_indirect_count: true,
+            shader_i64_f16: true,
+            shader_i8_i16_dot: true,
+            msaa_4x: true,
+            bc_formats: false,
+            multiview_subpass: true,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let mut pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&mut pd as *mut AtriumPhysicalDevice).cast();
+
+        let dev_exts = unsafe { device_extensions_for(phys) };
+        let ext_names: Vec<&str> = dev_exts
+            .iter()
+            .map(|(n, _)| CStr::from_bytes_with_nul(n).unwrap().to_str().unwrap())
+            .collect();
+        for wanted in [
+            "VK_KHR_maintenance1",
+            "VK_KHR_maintenance2",
+            "VK_KHR_maintenance3",
+            "VK_KHR_copy_commands2",
+            "VK_KHR_format_feature_flags2",
+            "VK_KHR_driver_properties",
+            "VK_KHR_shader_non_semantic_info",
+            "VK_KHR_shader_draw_parameters",
+            "VK_KHR_draw_indirect_count",
+            "VK_KHR_shader_float16_int8",
+            "VK_EXT_scalar_block_layout",
+            "VK_KHR_uniform_buffer_standard_layout",
+            "VK_EXT_border_color_swizzle",
+        ] {
+            assert!(ext_names.contains(&wanted), "missing device extension {wanted}");
+        }
+
+        // Properties2: PointClippingProperties, Maintenance3Properties, DriverProperties.
+        let mut pc_p = vk::PhysicalDevicePointClippingProperties::default();
+        let mut m3_p = vk::PhysicalDeviceMaintenance3Properties::default();
+        let mut drv_p = vk::PhysicalDeviceDriverProperties::default();
+        let mut p2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut pc_p)
+            .push_next(&mut m3_p)
+            .push_next(&mut drv_p);
+        unsafe { vkGetPhysicalDeviceProperties2(phys, &mut p2 as *mut _ as *mut c_void) };
+        assert_eq!(pc_p.point_clipping_behavior, vk::PointClippingBehavior::ALL_CLIP_PLANES);
+        assert_eq!(m3_p.max_per_set_descriptors, 1024);
+        assert!(m3_p.max_memory_allocation_size > 0);
+        let drv_name = unsafe { CStr::from_ptr(drv_p.driver_name.as_ptr()) }.to_str().unwrap();
+        assert!(drv_name.contains("Atrium"), "unexpected driver_name {drv_name}");
+
+        // Features2: UBO standard layout, border color swizzle, scalar block layout, f16/i8, draw params.
+        let mut ubsl_f = vk::PhysicalDeviceUniformBufferStandardLayoutFeatures::default();
+        let mut bcs_f = vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT::default();
+        let mut sbl_f = vk::PhysicalDeviceScalarBlockLayoutFeatures::default();
+        let mut f16_f = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+        let mut dp_f = vk::PhysicalDeviceShaderDrawParametersFeatures::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut ubsl_f)
+            .push_next(&mut bcs_f)
+            .push_next(&mut sbl_f)
+            .push_next(&mut f16_f)
+            .push_next(&mut dp_f);
+        unsafe { vkGetPhysicalDeviceFeatures2(phys, &mut f2 as *mut _ as *mut c_void) };
+        assert_eq!(ubsl_f.uniform_buffer_standard_layout, VK_TRUE);
+        assert_eq!(bcs_f.border_color_swizzle, VK_TRUE);
+        assert_eq!(bcs_f.border_color_swizzle_from_image, VK_TRUE);
+        assert_eq!(sbl_f.scalar_block_layout, VK_TRUE);
+        assert_eq!(f16_f.shader_float16, VK_TRUE);
+        assert_eq!(f16_f.shader_int8, VK_TRUE);
+        assert_eq!(dp_f.shader_draw_parameters, VK_TRUE);
+
+        // Device creation succeeds with all 13 extensions + Wave 42 feature structs.
+        let qci = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(&[1.0]);
+        let exts: [*const i8; 13] = [
+            c"VK_KHR_maintenance1".as_ptr(),
+            c"VK_KHR_maintenance2".as_ptr(),
+            c"VK_KHR_maintenance3".as_ptr(),
+            c"VK_KHR_copy_commands2".as_ptr(),
+            c"VK_KHR_format_feature_flags2".as_ptr(),
+            c"VK_KHR_driver_properties".as_ptr(),
+            c"VK_KHR_shader_non_semantic_info".as_ptr(),
+            c"VK_KHR_shader_draw_parameters".as_ptr(),
+            c"VK_KHR_draw_indirect_count".as_ptr(),
+            c"VK_KHR_shader_float16_int8".as_ptr(),
+            c"VK_EXT_scalar_block_layout".as_ptr(),
+            c"VK_KHR_uniform_buffer_standard_layout".as_ptr(),
+            c"VK_EXT_border_color_swizzle".as_ptr(),
+        ];
+        let mut d_ubsl = vk::PhysicalDeviceUniformBufferStandardLayoutFeatures::default()
+            .uniform_buffer_standard_layout(true);
+        let mut d_bcs = vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT::default()
+            .border_color_swizzle(true)
+            .border_color_swizzle_from_image(true);
+        let mut d_sbl = vk::PhysicalDeviceScalarBlockLayoutFeatures::default()
+            .scalar_block_layout(true);
+        let mut d_f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default()
+            .shader_float16(true)
+            .shader_int8(true);
+        let mut d_dp = vk::PhysicalDeviceShaderDrawParametersFeatures::default()
+            .shader_draw_parameters(true);
+        let mut ci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&exts)
+            .push_next(&mut d_ubsl)
+            .push_next(&mut d_bcs)
+            .push_next(&mut d_sbl)
+            .push_next(&mut d_f16)
+            .push_next(&mut d_dp);
+        let _ = &mut ci;
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, &ci as *const _ as *const c_void, std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+
+        for sym in [
+            c"vkTrimCommandPoolKHR",
+            c"vkGetDescriptorSetLayoutSupportKHR",
+            c"vkCmdCopyBuffer2KHR",
+            c"vkCmdCopyImage2KHR",
+            c"vkCmdCopyBufferToImage2KHR",
+            c"vkCmdCopyImageToBuffer2KHR",
+            c"vkCmdBlitImage2KHR",
+            c"vkCmdResolveImage2KHR",
+            c"vkCmdDrawIndirectCountKHR",
+            c"vkCmdDrawIndexedIndirectCountKHR",
+        ] {
+            assert!(
+                unsafe { vkGetDeviceProcAddr(dev, sym.as_ptr()) }.is_some(),
+                "missing device proc {:?}",
+                sym
+            );
+        }
+
+        // Negative viewport height is accepted on CommandBuffer + vkCmdSetViewport.
+        let mut cp: u64 = 0;
+        let cp_ci = vk::CommandPoolCreateInfo::default();
+        assert_eq!(unsafe { vkCreateCommandPool(dev, &cp_ci as *const _ as *const _, std::ptr::null(), &mut cp) }, VK_SUCCESS);
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        let cb_ai = vk::CommandBufferAllocateInfo::default().command_pool(vk::Handle::from_raw(cp)).command_buffer_count(1);
+        assert_eq!(unsafe { vkAllocateCommandBuffers(dev, &cb_ai as *const _ as *const _, &mut cb) }, VK_SUCCESS);
+        let bi = vk::CommandBufferBeginInfo::default();
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, &bi as *const _ as *const _) }, VK_SUCCESS);
+        let neg_vp = vk::Viewport { x: 0.0, y: 64.0, width: 64.0, height: -64.0, min_depth: 0.0, max_depth: 1.0 };
+        unsafe { vkCmdSetViewport(cb, 0, 1, &neg_vp) };
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        unsafe {
+            vkDestroyCommandPool(dev, cp, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+
+        // Capabilities disabled => rejects BorderColorSwizzleFeaturesEXT & UniformBufferStandardLayoutFeatures.
+        let mut weak_inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: false,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            extended_cmds: false,
+            gpu_queries: false,
+            timeline_semaphore: false,
+            draw_indirect_count: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            msaa_4x: false,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let mut weak_pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut weak_inst as *mut AtriumInstance,
+        };
+        let weak_phys: VkPhysicalDevice = (&mut weak_pd as *mut AtriumPhysicalDevice).cast();
+        let mut bad_bcs = vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT::default().border_color_swizzle(true);
+        let bad_ci1 = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .push_next(&mut bad_bcs);
+        let mut bad_dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(weak_phys, &bad_ci1 as *const _ as *const c_void, std::ptr::null(), &mut bad_dev) },
+            VK_ERROR_FEATURE_NOT_PRESENT
+        );
+        let mut bad_ubsl = vk::PhysicalDeviceUniformBufferStandardLayoutFeatures::default()
+            .uniform_buffer_standard_layout(true);
+        let bad_ci2 = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .push_next(&mut bad_ubsl);
+        assert_eq!(
+            unsafe { vkCreateDevice(weak_phys, &bad_ci2 as *const _ as *const c_void, std::ptr::null(), &mut bad_dev) },
+            VK_ERROR_FEATURE_NOT_PRESENT
+        );
+
+        // Wave 42 Cause 3: sampled-only D32_SFLOAT advertises 14 mips and linear memory reqs;
+        // DEPTH_STENCIL_ATTACHMENT D32_SFLOAT stays single-mip.
+        let mut ifp_ds = vk::ImageFormatProperties::default();
+        assert_eq!(
+            unsafe {
+                vkGetPhysicalDeviceImageFormatProperties(
+                    phys,
+                    vk::Format::D32_SFLOAT,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageCreateFlags::empty(),
+                    &mut ifp_ds,
+                )
+            },
+            VK_SUCCESS
+        );
+        assert_eq!(ifp_ds.max_mip_levels, 14);
+        assert_eq!(
+            unsafe {
+                vkGetPhysicalDeviceImageFormatProperties(
+                    phys,
+                    vk::Format::D32_SFLOAT,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                    vk::ImageCreateFlags::empty(),
+                    &mut ifp_ds,
+                )
+            },
+            VK_SUCCESS
+        );
+        assert_eq!(ifp_ds.max_mip_levels, 1);
+
+        let mut d32_dev: VkDevice = std::ptr::null_mut();
+        let d32_ci = vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&qci));
+        assert_eq!(unsafe { vkCreateDevice(phys, &d32_ci as *const _ as *const c_void, std::ptr::null(), &mut d32_dev) }, VK_SUCCESS);
+        let d32_img_ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::D32_SFLOAT)
+            .extent(vk::Extent3D { width: 32, height: 32, depth: 1 })
+            .mip_levels(4)
+            .array_layers(4)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
+        let mut d32_img: u64 = 0;
+        assert_eq!(unsafe { vkCreateImage(d32_dev, &d32_img_ci as *const _ as *const c_void, std::ptr::null(), &mut d32_img) }, VK_SUCCESS);
+        let mut d32_req = vk::MemoryRequirements::default();
+        unsafe { vkGetImageMemoryRequirements(d32_dev, d32_img, &mut d32_req) };
+        assert_eq!(d32_req.alignment, 256);
+        assert!(d32_req.size < 4 * 65_536);
+        unsafe {
+            vkDestroyImage(d32_dev, d32_img, std::ptr::null());
+            vkDestroyDevice(d32_dev, std::ptr::null());
         }
     }
 }

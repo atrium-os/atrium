@@ -136,6 +136,10 @@ pub struct InterfaceContext {
     /// into GLSL.std.450 (which we handle) from other sets
     /// (which we reject).
     pub glsl_std_450_imports: std::collections::HashSet<Word>,
+    /// SPIR-V `OpExtInstImport` result ids whose set name starts with
+    /// `"NonSemantic."` (`SPV_KHR_non_semantic_info`). Calls into these sets
+    /// carry auxiliary debug/info metadata and are ignored during lowering.
+    pub non_semantic_imports: std::collections::HashSet<Word>,
     /// SPIR-V variable id of the `Output`-storage variable
     /// decorated `BuiltIn FragDepth`, if the fragment shader
     /// writes `gl_FragDepth`.  Unlike input builtins (which go
@@ -228,6 +232,8 @@ impl InterfaceContext {
             };
             if name == "GLSL.std.450" {
                 ctx.glsl_std_450_imports.insert(result_id);
+            } else if name.starts_with("NonSemantic.") {
+                ctx.non_semantic_imports.insert(result_id);
             }
         }
 
@@ -968,7 +974,10 @@ pub(crate) fn ir_type_size_bytes_for(
         Some(Type::I16) | Some(Type::U16) | Some(Type::F16) => 2,
         Some(Type::Bool)
         | Some(Type::I32) | Some(Type::U32) | Some(Type::F32) => 4,
-        Some(Type::I64) | Some(Type::U64) | Some(Type::F64) => 8,
+        Some(Type::I64)
+        | Some(Type::U64)
+        | Some(Type::F64)
+        | Some(Type::Pointer(atrium_spv_ir::StorageClass::PhysicalStorageBuffer, _)) => 8,
         Some(Type::Vec2(e)) => 2 * elem_byte_size(*e),
         Some(Type::Vec3(e)) => 3 * elem_byte_size(*e),
         Some(Type::Vec4(e)) => 4 * elem_byte_size(*e),

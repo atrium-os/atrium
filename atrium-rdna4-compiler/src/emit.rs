@@ -424,7 +424,8 @@ impl<'a> E<'a> {
                 let (dw, sw) = global_widths(name);
                 let dw = dw as u16;
                 let sw = sw as u16;
-                let mut touch = self.regs(*vaddr, 1);
+                let is_flat64 = *saddr == O::Imm(u32::from(crate::asm::NULL));
+                let mut touch = self.regs(*vaddr, if is_flat64 { 2 } else { 1 });
                 if let Some(x) = data {
                     touch.extend(self.regs(*x, sw));
                 }
@@ -434,10 +435,15 @@ impl<'a> E<'a> {
                 }
                 touch.extend(dregs.iter().copied());
                 self.wait_for(&touch);
-                let sa = self.code(*saddr) as u8;
-                debug_assert_eq!(sa % 2, 0);
-                self.wait_k(&[sa as u16, sa as u16 + 1]);
-                self.sgpr_reads(&[sa as u16, sa as u16 + 1]);
+                let sa = if is_flat64 {
+                    crate::asm::NULL
+                } else {
+                    let s = self.code(*saddr) as u8;
+                    debug_assert_eq!(s % 2, 0);
+                    self.wait_k(&[s as u16, s as u16 + 1]);
+                    self.sgpr_reads(&[s as u16, s as u16 + 1]);
+                    u16::from(s)
+                };
                 let mut f: Vec<(&str, u64)> = vec![
                     ("VADDR", (self.code(*vaddr) - 256) as u64),
                     ("SADDR", sa as u64),

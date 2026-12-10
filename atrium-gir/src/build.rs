@@ -199,6 +199,7 @@ fn map_ty(t: &spv::Type) -> Result<Ty, BuildError> {
         T::Vec2(x) => Ty::V(e(x)?, 2),
         T::Vec3(x) => Ty::V(e(x)?, 3),
         T::Vec4(x) => Ty::V(e(x)?, 4),
+        T::Pointer(spv::StorageClass::PhysicalStorageBuffer, _) => Ty::I64,
         other => return unsup(format!("type {other:?}")),
     })
 }
@@ -398,10 +399,17 @@ impl<'a> Builder<'a> {
     }
 
     fn store_val_at(&mut self, r: &mut Region, s: Space, base_off: ValueId, val: Val) -> Result<(), BuildError> {
+        let store_col_bytes = match val {
+            Val::Mat { data, .. } => self.out.ty(data[0]).scalar().bytes(),
+            _ => 0,
+        };
         let mut store_cols = |cols: &[ValueId], col_bytes: u32| {
             for (i, &c) in cols.iter().enumerate() {
                 let off = if i == 0 {
                     base_off
+                } else if s == Space::PhysicalGlobal {
+                    let k = self.konst64(u64::from(i as u32 * col_bytes));
+                    self.emit(r, Ty::I64, Op::Bin(BinOp::IAdd, base_off, k))
                 } else {
                     let k = self.konst(i as u32 * col_bytes, Ty::I32);
                     self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, base_off, k))
@@ -410,25 +418,36 @@ impl<'a> Builder<'a> {
             }
         };
         match val {
-            Val::V(x) => {
+            Val::V(x) | Val::Ptr(Space::PhysicalGlobal, x) => {
                 Self::emit_void(r, Op::Store(s, base_off, x));
                 Ok(())
             }
             Val::Mat { cols, rows, data } => {
-                store_cols(&data[..usize::from(cols)], u32::from(rows) * 4);
+                store_cols(&data[..usize::from(cols)], u32::from(rows) * store_col_bytes);
                 Ok(())
             }
             _ => unsup("store of non-data value"),
         }
     }
 
-    fn load_matrix_cols(&mut self, r: &mut Region, s: Space, base_off: ValueId, cols: u8, rows: u8) -> Val {
-        let col_ty = Ty::V(Scalar::F32, rows);
-        let col_bytes = u32::from(rows) * 4;
+    fn load_matrix_cols(
+        &mut self,
+        r: &mut Region,
+        s: Space,
+        base_off: ValueId,
+        cols: u8,
+        rows: u8,
+        sc: Scalar,
+    ) -> Val {
+        let col_ty = Ty::V(sc, rows);
+        let col_bytes = u32::from(rows) * sc.bytes();
         let mut data = [ValueId(0); 4];
         for (i, dst) in data.iter_mut().take(usize::from(cols)).enumerate() {
             let off = if i == 0 {
                 base_off
+            } else if s == Space::PhysicalGlobal {
+                let k = self.konst64(u64::from((i as u32) * col_bytes));
+                self.emit(r, Ty::I64, Op::Bin(BinOp::IAdd, base_off, k))
             } else {
                 let k = self.konst((i as u32) * col_bytes, Ty::I32);
                 self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, base_off, k))
@@ -444,7 +463,7 @@ impl<'a> Builder<'a> {
 
     fn val(&self, v: &spv::Value) -> Result<ValueId, BuildError> {
         match self.vals.get(&v.id) {
-            Some(Val::V(x)) => Ok(*x),
+            Some(Val::V(x)) | Some(Val::Ptr(Space::PhysicalGlobal, x)) => Ok(*x),
             Some(
                 Val::Ptr(..)
                 | Val::Block
@@ -471,6 +490,14 @@ impl<'a> Builder<'a> {
         if let Some(val) = self.vals.get(&v.id).copied().or_else(|| self.lone_output(v)) {
             return match val {
                 Val::Ptr(s, o) => Ok((s, o)),
+                Val::V(addr)
+                    if matches!(
+                        &v.ty,
+                        spv::Type::Pointer(spv::StorageClass::PhysicalStorageBuffer, _)
+                    ) =>
+                {
+                    Ok((Space::PhysicalGlobal, addr))
+                }
                 Val::Block => self.block_member(0),
                 _ => unsup(format!("value {:?} is not a known pointer", v.id)),
             };
@@ -748,9 +775,13 @@ impl<'a> Builder<'a> {
             Some(v)
                 if v.ty.matrix_shape().is_none()
                     && !matches!(
+                        &v.ty,
+                        spv::Type::Pointer(sc, _)
+                            if !matches!(sc, spv::StorageClass::PhysicalStorageBuffer)
+                    )
+                    && !matches!(
                         v.ty,
-                        spv::Type::Pointer(..)
-                            | spv::Type::Void
+                        spv::Type::Void
                             | spv::Type::Image(..)
                             | spv::Type::Sampler
                             | spv::Type::SampledImage(..)
@@ -790,12 +821,18 @@ impl<'a> Builder<'a> {
                 spv::FloatKind::F64 => return unsup("f64 constant"),
             },
             S::ConstNull => {
-                if let Some((cols, rows, spv::VecElement::F32)) =
+                if let Some((cols, rows, e @ (spv::VecElement::F32 | spv::VecElement::F16))) =
                     inst.result.as_ref().and_then(|v| v.ty.matrix_shape())
                 {
-                    let z = self.konst(0, Ty::F32);
-                    let zcol = self.emit(r, Ty::V(Scalar::F32, rows), Op::Construct(vec![z; usize::from(rows)]));
+                    let sc = if e == spv::VecElement::F16 { Scalar::F16 } else { Scalar::F32 };
+                    let z = self.konst(0, Ty::S(sc));
+                    let zcol = self.emit(r, Ty::V(sc, rows), Op::Construct(vec![z; usize::from(rows)]));
                     Val::Mat { cols, rows, data: [zcol; 4] }
+                } else if matches!(
+                    inst.result.as_ref().map(|v| &v.ty),
+                    Some(spv::Type::Pointer(spv::StorageClass::PhysicalStorageBuffer, _))
+                ) {
+                    Val::Ptr(Space::PhysicalGlobal, self.konst64(0))
                 } else {
                     let t = rt()?;
                     if t == Ty::I64 {
@@ -810,7 +847,7 @@ impl<'a> Builder<'a> {
                 }
             }
             S::ConstVec(elems) => {
-                if let Some((cols, rows, spv::VecElement::F32)) =
+                if let Some((cols, rows, spv::VecElement::F32 | spv::VecElement::F16)) =
                     inst.result.as_ref().and_then(|v| v.ty.matrix_shape())
                 {
                     if elems.len() != usize::from(cols) {
@@ -868,7 +905,8 @@ impl<'a> Builder<'a> {
                             Some(Val::Mat { cols: ac, rows: ar, data: ad }),
                             Some(Val::Mat { cols: bc, rows: br, data: bd }),
                         ) if ac == bc && ar == br => {
-                            let col_ty = Ty::V(Scalar::F32, ar);
+                            let sc = self.out.ty(ad[0]).scalar();
+                            let col_ty = Ty::V(sc, ar);
                             let mut data = [ValueId(0); 4];
                             for i in 0..usize::from(ac) {
                                 data[i] = self.map_float_n(r, col_ty, &[ad[i], bd[i]], &bin(o));
@@ -882,7 +920,8 @@ impl<'a> Builder<'a> {
                             } else {
                                 self.val(a)?
                             };
-                            let col_ty = Ty::V(Scalar::F32, rows);
+                            let sc = self.out.ty(data[0]).scalar();
+                            let col_ty = Ty::V(sc, rows);
                             let mut out_data = [ValueId(0); 4];
                             for i in 0..usize::from(cols) {
                                 out_data[i] = self.map_float_n(r, col_ty, &[data[i], s], &bin(o));
@@ -937,39 +976,60 @@ impl<'a> Builder<'a> {
                             spv::Type::Pointer(_, inner) => inner.matrix_shape(),
                             _ => None,
                         });
-                        let (cols, rows, _) = shape.ok_or_else(|| {
+                        let (cols, rows, elem) = shape.ok_or_else(|| {
                             BuildError::Malformed("MatrixTimesVector operand is not a matrix".into())
                         })?;
+                        let sc = if elem == spv::VecElement::F16 { Scalar::F16 } else { Scalar::F32 };
                         let (s, o) = self.ptr(matrix)?;
                         let Val::Mat { cols: lc, rows: lr, data } =
-                            self.load_matrix_cols(r, s, o, cols, rows)
+                            self.load_matrix_cols(r, s, o, cols, rows, sc)
                         else {
                             unreachable!()
                         };
                         (lc, usize::from(lr), data[..usize::from(lc)].to_vec())
                     };
                 let _ = mat_cols;
+                let sc = self.out.ty(cols_vec[0]).scalar();
+                let is_f16 = sc == Scalar::F16;
                 let v = self.val(vector)?;
                 let mut acc = Vec::with_capacity(rows);
                 let c0 = cols_vec[0];
-                let v0 = self.comp(r, v, 0);
+                let mut v0 = self.comp(r, v, 0);
+                if is_f16 {
+                    v0 = self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, v0));
+                }
                 for row in 0..rows {
-                    let m0r = self.comp(r, c0, row);
+                    let mut m0r = self.comp(r, c0, row);
+                    if is_f16 {
+                        m0r = self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, m0r));
+                    }
                     acc.push(self.emit(r, Ty::F32, Op::Bin(BinOp::FMul, m0r, v0)));
                 }
                 for (col_idx, &col_val) in cols_vec.iter().enumerate().skip(1) {
-                    let vc = self.comp(r, v, col_idx);
+                    let mut vc = self.comp(r, v, col_idx);
+                    if is_f16 {
+                        vc = self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, vc));
+                    }
                     for row in 0..rows {
-                        let mcr = self.comp(r, col_val, row);
+                        let mut mcr = self.comp(r, col_val, row);
+                        if is_f16 {
+                            mcr = self.emit(r, Ty::F32, Op::Conv(ConvOp::F16ToF32, mcr));
+                        }
                         acc[row] = self.emit(r, Ty::F32, Op::Fma(mcr, vc, acc[row]));
                     }
                 }
-                Val::V(self.emit(r, Ty::V(Scalar::F32, rows as u8), Op::Construct(acc)))
+                if is_f16 {
+                    for a in &mut acc {
+                        *a = self.emit(r, Ty::F16, Op::Conv(ConvOp::F32ToF16, *a));
+                    }
+                }
+                Val::V(self.emit(r, Ty::V(sc, rows as u8), Op::Construct(acc)))
             }
             S::Transpose(matrix) => {
                 let mat_val = self.vals.get(&matrix.id).copied();
                 match mat_val {
                     Some(Val::Mat { cols, rows, data }) => {
+                        let sc = self.out.ty(data[0]).scalar();
                         let col_count = usize::from(cols);
                         let row_count = usize::from(rows);
                         let mut out_data = [ValueId(0); 4];
@@ -977,7 +1037,7 @@ impl<'a> Builder<'a> {
                             let elems: Vec<ValueId> = (0..col_count)
                                 .map(|col| self.comp(r, data[col], row))
                                 .collect();
-                            *dst = self.emit(r, Ty::V(Scalar::F32, cols), Op::Construct(elems));
+                            *dst = self.emit(r, Ty::V(sc, cols), Op::Construct(elems));
                         }
                         Val::Mat { cols: rows, rows: cols, data: out_data }
                     }
@@ -1106,7 +1166,15 @@ impl<'a> Builder<'a> {
                     let cb = cond_as_bool(self, r, c);
                     let ts = self.coerce_vec_elem(r, t, res.scalar());
                     let fs = self.coerce_vec_elem(r, f, res.scalar());
-                    Val::V(self.emit(r, res, Op::Select(cb, ts, fs)))
+                    let sel = self.emit(r, res, Op::Select(cb, ts, fs));
+                    if matches!(
+                        inst.result.as_ref().map(|v| &v.ty),
+                        Some(spv::Type::Pointer(spv::StorageClass::PhysicalStorageBuffer, _))
+                    ) {
+                        Val::Ptr(Space::PhysicalGlobal, sel)
+                    } else {
+                        Val::V(sel)
+                    }
                 } else {
                     let mut parts = vec![];
                     let scalar_cond = self.out.ty(c).comps() == 1;
@@ -1266,7 +1334,33 @@ impl<'a> Builder<'a> {
             S::Bitcast(a, _) => {
                 let a = self.val(a)?;
                 let t = rt()?;
-                if self.out.ty(a) == t { Val::V(a) } else { Val::V(self.emit(r, t, Op::Bitcast(a))) }
+                let bc = if self.out.ty(a) == t { a } else { self.emit(r, t, Op::Bitcast(a)) };
+                if matches!(
+                    inst.result.as_ref().map(|v| &v.ty),
+                    Some(spv::Type::Pointer(spv::StorageClass::PhysicalStorageBuffer, _))
+                ) {
+                    Val::Ptr(Space::PhysicalGlobal, bc)
+                } else {
+                    Val::V(bc)
+                }
+            }
+            S::ConvertUToPtr(a) => {
+                let addr = self.val(a)?;
+                let a64 = if self.out.ty(addr) == Ty::I64 {
+                    addr
+                } else {
+                    self.emit(r, Ty::I64, Op::Bitcast(addr))
+                };
+                Val::Ptr(Space::PhysicalGlobal, a64)
+            }
+            S::ConvertPtrToU(p) => {
+                let (_, addr) = self.ptr(p)?;
+                let t = rt()?;
+                if self.out.ty(addr) == t {
+                    Val::V(addr)
+                } else {
+                    Val::V(self.emit(r, t, Op::Bitcast(addr)))
+                }
             }
             S::VectorExtract { vector, index } => {
                 match self.vals.get(&vector.id).copied() {
@@ -1428,6 +1522,9 @@ impl<'a> Builder<'a> {
                     let (s, o) = self.ptr(base)?;
                     if *byte_offset == 0 {
                         Val::Ptr(s, o)
+                    } else if s == Space::PhysicalGlobal {
+                        let k = self.konst64(u64::from(*byte_offset));
+                        Val::Ptr(s, self.emit(r, Ty::I64, Op::Bin(BinOp::IAdd, o, k)))
                     } else {
                         let k = self.konst(*byte_offset, Ty::I32);
                         Val::Ptr(s, self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, o, k)))
@@ -1437,9 +1534,22 @@ impl<'a> Builder<'a> {
             S::PtrOffsetDynamic { base, index, stride } => {
                 let (s, o) = self.ptr(base)?;
                 let i = self.val(index)?;
-                let k = self.konst(*stride, Ty::I32);
-                let m = self.emit(r, Ty::I32, Op::Bin(BinOp::IMul, i, k));
-                Val::Ptr(s, self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, o, m)))
+                if s == Space::PhysicalGlobal {
+                    let i64 = if self.out.ty(i) == Ty::I64 {
+                        i
+                    } else if matches!(index.ty, spv::Type::I32 | spv::Type::I16 | spv::Type::I8) {
+                        self.emit(r, Ty::I64, Op::Conv(ConvOp::SExt, i))
+                    } else {
+                        self.emit(r, Ty::I64, Op::Conv(ConvOp::ZExt, i))
+                    };
+                    let k = self.konst64(u64::from(*stride));
+                    let m = self.emit(r, Ty::I64, Op::Bin(BinOp::IMul, i64, k));
+                    Val::Ptr(s, self.emit(r, Ty::I64, Op::Bin(BinOp::IAdd, o, m)))
+                } else {
+                    let k = self.konst(*stride, Ty::I32);
+                    let m = self.emit(r, Ty::I32, Op::Bin(BinOp::IMul, i, k));
+                    Val::Ptr(s, self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, o, m)))
+                }
             }
             S::ArrayLength { base, member_offset, array_stride } => {
                 if *array_stride == 0 {
@@ -1521,13 +1631,18 @@ impl<'a> Builder<'a> {
                     } else if matches!(&inst.op, S::Load(_))
                         && matches!(self.vals.get(&p.id), Some(Val::InputMat { .. }))
                     {
-                        let Some(Val::InputMat { base_input, cols, rows, .. }) =
+                        let Some(Val::InputMat { base_input, cols, rows, col_bytes }) =
                             self.vals.get(&p.id).copied()
                         else {
                             unreachable!();
                         };
                         let zero = self.konst(0, Ty::I32);
-                        let col_ty = Ty::V(Scalar::F32, rows);
+                        let sc = if col_bytes == u32::from(rows) * 2 {
+                            Scalar::F16
+                        } else {
+                            Scalar::F32
+                        };
+                        let col_ty = Ty::V(sc, rows);
                         let mut data = [ValueId(0); 4];
                         for c in 0..u32::from(cols) {
                             data[c as usize] = self.emit(
@@ -1539,10 +1654,17 @@ impl<'a> Builder<'a> {
                         Val::Mat { cols, rows, data }
                     } else {
                         let (s, o) = self.ptr(p)?;
-                        if let Some((cols, rows, spv::VecElement::F32)) =
+                        if let Some((cols, rows, elem @ (spv::VecElement::F32 | spv::VecElement::F16))) =
                             inst.result.as_ref().and_then(|v| v.ty.matrix_shape())
                         {
-                            self.load_matrix_cols(r, s, o, cols, rows)
+                            let sc = if elem == spv::VecElement::F16 { Scalar::F16 } else { Scalar::F32 };
+                            self.load_matrix_cols(r, s, o, cols, rows, sc)
+                        } else if matches!(
+                            inst.result.as_ref().map(|v| &v.ty),
+                            Some(spv::Type::Pointer(spv::StorageClass::PhysicalStorageBuffer, _))
+                        ) {
+                            let loaded = self.emit(r, Ty::I64, Op::Load(s, o));
+                            Val::Ptr(Space::PhysicalGlobal, loaded)
                         } else {
                             Val::V(self.emit(r, rt()?, Op::Load(s, o)))
                         }
@@ -1657,11 +1779,12 @@ impl<'a> Builder<'a> {
             S::LoadIndexed { set, binding, array_index, non_uniform, offset } => {
                 let idx = self.val(array_index)?;
                 let off = self.val(offset)?;
-                if let Some((cols, rows, spv::VecElement::F32)) =
+                if let Some((cols, rows, elem @ (spv::VecElement::F32 | spv::VecElement::F16))) =
                     inst.result.as_ref().and_then(|v| v.ty.matrix_shape())
                 {
-                    let col_bytes = u32::from(rows) * 4;
-                    let col_ty = Ty::V(Scalar::F32, rows);
+                    let sc = if elem == spv::VecElement::F16 { Scalar::F16 } else { Scalar::F32 };
+                    let col_bytes = u32::from(rows) * sc.bytes();
+                    let col_ty = Ty::V(sc, rows);
                     let mut data = [ValueId(0); 4];
                     for i in 0..u32::from(cols) {
                         let c_off = if i == 0 {
@@ -2199,8 +2322,15 @@ impl<'a> Builder<'a> {
                 let res = inst.result.as_ref().unwrap();
                 let var = self.phi_var[&res.id];
                 let z = self.konst(0, Ty::I32);
-                if let Some((cols, rows, spv::VecElement::F32)) = res.ty.matrix_shape() {
-                    self.load_matrix_cols(r, Space::Private(var), z, cols, rows)
+                if let Some((cols, rows, elem @ (spv::VecElement::F32 | spv::VecElement::F16))) = res.ty.matrix_shape() {
+                    let sc = if elem == spv::VecElement::F16 { Scalar::F16 } else { Scalar::F32 };
+                    self.load_matrix_cols(r, Space::Private(var), z, cols, rows, sc)
+                } else if matches!(
+                    &res.ty,
+                    spv::Type::Pointer(spv::StorageClass::PhysicalStorageBuffer, _)
+                ) {
+                    let loaded = self.emit(r, Ty::I64, Op::Load(Space::Private(var), z));
+                    Val::Ptr(Space::PhysicalGlobal, loaded)
                 } else {
                     Val::V(self.emit(r, rt()?, Op::Load(Space::Private(var), z)))
                 }
@@ -2448,9 +2578,15 @@ impl<'a> Builder<'a> {
                                 let y = self.emit(&mut r, t, Op::Load(Space::Private(var), z));
                                 self.vals.insert(v, Val::V(y));
                             }
-                            Some(Val::Mat { cols, rows, .. }) => {
+                            Some(Val::Ptr(Space::PhysicalGlobal, _)) => {
                                 let z = self.konst(0, Ty::I32);
-                                let mat = self.load_matrix_cols(&mut r, Space::Private(var), z, cols, rows);
+                                let y = self.emit(&mut r, Ty::I64, Op::Load(Space::Private(var), z));
+                                self.vals.insert(v, Val::Ptr(Space::PhysicalGlobal, y));
+                            }
+                            Some(Val::Mat { cols, rows, data }) => {
+                                let z = self.konst(0, Ty::I32);
+                                let sc = self.out.ty(data[0]).scalar();
+                                let mat = self.load_matrix_cols(&mut r, Space::Private(var), z, cols, rows, sc);
                                 self.vals.insert(v, mat);
                             }
                             _ => {}
@@ -2526,9 +2662,10 @@ impl<'a> Builder<'a> {
             let Some(vi) = m.vertex_inputs.iter().find(|v| v.offset == *off) else {
                 return malformed(format!("input at byte offset {off} has no location"));
             };
-            if let Some((cols, rows, spv::VecElement::F32)) = vi.ty.matrix_shape() {
-                let col_ty = Ty::V(Scalar::F32, rows);
-                let interp = if vi.flat {
+            if let Some((cols, rows, elem @ (spv::VecElement::F32 | spv::VecElement::F16))) = vi.ty.matrix_shape() {
+                let sc = if elem == spv::VecElement::F16 { Scalar::F16 } else { Scalar::F32 };
+                let col_ty = Ty::V(sc, rows);
+                let interp = if vi.flat || sc != Scalar::F32 {
                     Interp::Flat
                 } else if vi.noperspective {
                     Interp::NoPerspective
@@ -2549,7 +2686,7 @@ impl<'a> Builder<'a> {
                         base_input,
                         cols,
                         rows,
-                        col_bytes: u32::from(rows) * 4,
+                        col_bytes: u32::from(rows) * sc.bytes(),
                     },
                 );
                 continue;
@@ -2751,8 +2888,11 @@ pub fn build(m: &spv::Module, entry: usize) -> Result<Function, BuildError> {
         let Some((db, ty)) = def_block.get(&v).cloned() else { continue };
         if matches!(
             ty,
-            spv::Type::Pointer(..)
-                | spv::Type::Void
+            spv::Type::Pointer(sc, _)
+                if !matches!(sc, spv::StorageClass::PhysicalStorageBuffer)
+        ) || matches!(
+            ty,
+            spv::Type::Void
                 | spv::Type::Image(..)
                 | spv::Type::Sampler
                 | spv::Type::SampledImage(..)

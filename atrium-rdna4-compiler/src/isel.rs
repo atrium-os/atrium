@@ -2835,8 +2835,17 @@ impl<'a> Isel<'a> {
                 }
             }
             Op::Load(space, off) => {
-                let saddr = self.saddr(*space)?;
-                let (vaddr, ioff) = self.address(*off)?;
+                let is_phys_global = *space == Space::PhysicalGlobal;
+                let saddr = if is_phys_global {
+                    O::Imm(u32::from(crate::asm::NULL))
+                } else {
+                    self.saddr(*space)?
+                };
+                let (vaddr, ioff) = if is_phys_global {
+                    (self.vgroup(*off)?, 0i32)
+                } else {
+                    self.address(*off)?
+                };
                 let r = res.unwrap();
                 let ty = self.ty(r);
                 if ty == Ty::BOOL {
@@ -2851,7 +2860,11 @@ impl<'a> Isel<'a> {
                     let elem = ty.scalar().bytes() as usize;
                     let name = if elem == 1 { "GLOBAL_LOAD_U8" } else { "GLOBAL_LOAD_U16" };
                     for k in 0..ty.comps() {
-                        let (vk, ik) = self.global_address_plus(vaddr, ioff, (k * elem) as i32);
+                        let (vk, ik) = if is_phys_global {
+                            (vaddr, ioff + (k * elem) as i32)
+                        } else {
+                            self.global_address_plus(vaddr, ioff, (k * elem) as i32)
+                        };
                         self.mi.push(MI::Global {
                             name,
                             vdst: Some(O::R(d, k as u8)),
@@ -2874,6 +2887,8 @@ impl<'a> Isel<'a> {
                         let name = ["GLOBAL_LOAD_B32", "GLOBAL_LOAD_B64", "GLOBAL_LOAD_B96", "GLOBAL_LOAD_B128"][(chunk - 1) as usize];
                         let (vk, ik) = if done == 0 {
                             (vaddr, ioff)
+                        } else if is_phys_global {
+                            (vaddr, ioff + i32::from(done) * 4)
                         } else {
                             self.global_address_plus(vaddr, ioff, i32::from(done) * 4)
                         };
@@ -2883,13 +2898,22 @@ impl<'a> Isel<'a> {
                 }
             }
             Op::Store(space, off, v) => {
-                let save = if matches!(space, Space::Buffer { .. }) {
+                let is_phys_global = *space == Space::PhysicalGlobal;
+                let save = if matches!(space, Space::Buffer { .. } | Space::PhysicalGlobal) {
                     self.mask_fragment_side_effect_start()
                 } else {
                     None
                 };
-                let saddr = self.saddr(*space)?;
-                let (vaddr, ioff) = self.address(*off)?;
+                let saddr = if is_phys_global {
+                    O::Imm(u32::from(crate::asm::NULL))
+                } else {
+                    self.saddr(*space)?
+                };
+                let (vaddr, ioff) = if is_phys_global {
+                    (self.vgroup(*off)?, 0i32)
+                } else {
+                    self.address(*off)?
+                };
                 let ty = self.ty(*v);
                 if ty == Ty::BOOL {
                     return unsup("bool store");
@@ -2902,7 +2926,11 @@ impl<'a> Isel<'a> {
                     let elem = ty.scalar().bytes() as usize;
                     let name = if elem == 1 { "GLOBAL_STORE_B8" } else { "GLOBAL_STORE_B16" };
                     for k in 0..ty.comps() {
-                        let (vk, ik) = self.global_address_plus(vaddr, ioff, (k * elem) as i32);
+                        let (vk, ik) = if is_phys_global {
+                            (vaddr, ioff + (k * elem) as i32)
+                        } else {
+                            self.global_address_plus(vaddr, ioff, (k * elem) as i32)
+                        };
                         let s = self.src(*v, k as u8)?;
                         let dk = match s {
                             O::R(vr, c) if self.vregs[vr as usize].class == Class::V => O::R(vr, c),
@@ -2936,6 +2964,8 @@ impl<'a> Isel<'a> {
                         let name = ["GLOBAL_STORE_B32", "GLOBAL_STORE_B64", "GLOBAL_STORE_B96", "GLOBAL_STORE_B128"][(chunk - 1) as usize];
                         let (vk, ik) = if done == 0 {
                             (vaddr, ioff)
+                        } else if is_phys_global {
+                            (vaddr, ioff + i32::from(done) * 4)
                         } else {
                             self.global_address_plus(vaddr, ioff, i32::from(done) * 4)
                         };
@@ -2946,13 +2976,22 @@ impl<'a> Isel<'a> {
                 self.mask_fragment_side_effect_end(save);
             }
             Op::Atomic(o, space, off, v) => {
-                let save = if matches!(space, Space::Buffer { .. }) {
+                let is_phys_global = *space == Space::PhysicalGlobal;
+                let save = if matches!(space, Space::Buffer { .. } | Space::PhysicalGlobal) {
                     self.mask_fragment_side_effect_start()
                 } else {
                     None
                 };
-                let saddr = self.saddr(*space)?;
-                let (vaddr, ioff) = self.address(*off)?;
+                let saddr = if is_phys_global {
+                    O::Imm(u32::from(crate::asm::NULL))
+                } else {
+                    self.saddr(*space)?
+                };
+                let (vaddr, ioff) = if is_phys_global {
+                    (self.vgroup(*off)?, 0i32)
+                } else {
+                    self.address(*off)?
+                };
                 let is_64 = self.ty(*v) == Ty::I64;
                 let name = if is_64 {
                     match o {
@@ -2981,7 +3020,7 @@ impl<'a> Isel<'a> {
                 };
                 let r = res.unwrap();
                 let used = self.uses.get(&r).copied().unwrap_or(0) > 0;
-                if !is_64 && *o == AtomicOp::Add && self.u.is_uniform(*off) && save.is_none() {
+                if !is_phys_global && !is_64 && *o == AtomicOp::Add && self.u.is_uniform(*off) && save.is_none() {
                     if self.u.is_uniform(*v) {
                         return self.wave_atomic_add(name, saddr, vaddr, ioff, *v, r, used);
                     }
@@ -2994,9 +3033,18 @@ impl<'a> Isel<'a> {
                 self.mask_fragment_side_effect_end(save);
             }
             Op::AtomicCompareExchange(space, off, exp, des) => {
+                let is_phys_global = *space == Space::PhysicalGlobal;
                 let save = self.mask_fragment_side_effect_start();
-                let saddr = self.saddr(*space)?;
-                let (vaddr, ioff) = self.address(*off)?;
+                let saddr = if is_phys_global {
+                    O::Imm(u32::from(crate::asm::NULL))
+                } else {
+                    self.saddr(*space)?
+                };
+                let (vaddr, ioff) = if is_phys_global {
+                    (self.vgroup(*off)?, 0i32)
+                } else {
+                    self.address(*off)?
+                };
                 let r = res.unwrap();
                 let used = self.uses.get(&r).copied().unwrap_or(0) > 0;
                 let is_64 = self.ty(*des) == Ty::I64;
@@ -5808,7 +5856,11 @@ impl<'a> Isel<'a> {
     /// data, and a constant offset (if any) that is dword aligned and fits
     /// the 24-bit immediate.
     fn smem_ok(&self, space: Space, off: ValueId, r: ValueId) -> bool {
-        if !self.exec_live || self.written.contains(&space) || !self.u.is_uniform(off) {
+        if !self.exec_live
+            || self.written.contains(&space)
+            || (matches!(space, Space::Buffer { .. }) && self.written.contains(&Space::PhysicalGlobal))
+            || !self.u.is_uniform(off)
+        {
             return false;
         }
         if !matches!(space, Space::Buffer { .. } | Space::Push)

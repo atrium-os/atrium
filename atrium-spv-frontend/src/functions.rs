@@ -156,6 +156,8 @@ fn translate_one(
     // `instances[slot].member`) recover where its base points
     // so it can keep walking struct members.
     let mut ptr_pointee: HashMap<Word, Word> = HashMap::new();
+    // SPIR-V id → SPIR-V `OpTypePointer` result type id (used by `OpPtrAccessChain` for `ArrayStride`).
+    let mut ptr_type_ids: HashMap<Word, Word> = HashMap::new();
     // SPIR-V id → active `(matrix_stride, row_major)` inherited across
     // `OpAccessChain` from an `OpTypeStruct` member onto matrix/column pointers.
     let mut ptr_matrix_layout: HashMap<Word, (Option<u32>, bool)> = HashMap::new();
@@ -197,6 +199,9 @@ fn translate_one(
             };
             let v = alloc_or_get_result(
                 rid, ty, &mut id_map, &mut next_value_id);
+            if let Some(tid) = inst.result_type {
+                record_phys_ptr_pointee(rid, tid, types, &mut ptr_pointee, &mut ptr_type_ids);
+            }
             if iface.non_uniform_ids.contains(&rid) {
                 idx_state.non_uniform_vals.insert(v.id);
             }
@@ -326,6 +331,7 @@ fn translate_one(
                 &mut next_value_id,
                 &mut insts,
                 &mut ptr_pointee,
+                &mut ptr_type_ids,
                 &mut ptr_matrix_layout,
                 &mut scratch_bytes,
                 &mut idx_state,
@@ -479,6 +485,7 @@ fn translate_inst_with_cfg(
     next_value_id: &mut u32,
     insts: &mut Vec<Inst>,
     ptr_pointee: &mut HashMap<Word, Word>,
+    ptr_type_ids: &mut HashMap<Word, Word>,
     ptr_matrix_layout: &mut HashMap<Word, (Option<u32>, bool)>,
     scratch_bytes: &mut u32,
     idx_state: &mut IndexedState,
@@ -574,7 +581,7 @@ fn translate_inst_with_cfg(
         }
         _ => translate_inst(
             spv_inst, types, constants, iface, label_to_block_id,
-            id_map, next_value_id, insts, ptr_pointee, ptr_matrix_layout, scratch_bytes,
+            id_map, next_value_id, insts, ptr_pointee, ptr_type_ids, ptr_matrix_layout, scratch_bytes,
             idx_state, struct_ssa, source_spirv_offset,
         ),
     }
@@ -598,6 +605,7 @@ fn translate_inst(
     next_value_id: &mut u32,
     insts: &mut Vec<Inst>,
     ptr_pointee: &mut HashMap<Word, Word>,
+    ptr_type_ids: &mut HashMap<Word, Word>,
     ptr_matrix_layout: &mut HashMap<Word, (Option<u32>, bool)>,
     scratch_bytes: &mut u32,
     idx_state: &mut IndexedState,
@@ -1359,8 +1367,59 @@ fn translate_inst(
             }
             let result = alloc_or_get_result(
                 result_id, result_ty.clone(), id_map, next_value_id);
+            record_phys_ptr_pointee(result_id, result_ty_id, types, ptr_pointee, ptr_type_ids);
             insts.push(Inst {
                 op: Op::Bitcast(src, result_ty),
+                result: Some(result),
+                source_spirv_offset,
+            });
+            Ok(())
+        }
+        SpvOp::ConvertUToPtr => {
+            let result_id = spv_inst.result_id.ok_or_else(|| {
+                FrontendError::Malformed("ConvertUToPtr without result id".to_string())
+            })?;
+            let result_type_id = spv_inst.result_type.ok_or_else(|| {
+                FrontendError::Malformed("ConvertUToPtr without result type".to_string())
+            })?;
+            let result_ty = types.get(result_type_id)?.clone();
+            if !matches!(
+                &result_ty,
+                Type::Pointer(atrium_spv_ir::StorageClass::PhysicalStorageBuffer, _)
+            ) {
+                return Err(FrontendError::Unsupported(format!(
+                    "ConvertUToPtr target pointer {:?} not supported (PhysicalStorageBuffer only)",
+                    result_ty
+                )));
+            }
+            let addr_id = expect_id(&spv_inst.operands, 0)?;
+            let addr = resolve_value(
+                addr_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+            )?;
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            record_phys_ptr_pointee(result_id, result_type_id, types, ptr_pointee, ptr_type_ids);
+            insts.push(Inst {
+                op: Op::ConvertUToPtr(addr),
+                result: Some(result),
+                source_spirv_offset,
+            });
+            Ok(())
+        }
+        SpvOp::ConvertPtrToU => {
+            let result_id = spv_inst.result_id.ok_or_else(|| {
+                FrontendError::Malformed("ConvertPtrToU without result id".to_string())
+            })?;
+            let result_type_id = spv_inst.result_type.ok_or_else(|| {
+                FrontendError::Malformed("ConvertPtrToU without result type".to_string())
+            })?;
+            let result_ty = types.get(result_type_id)?.clone();
+            let ptr_id = expect_id(&spv_inst.operands, 0)?;
+            let ptr = resolve_value(
+                ptr_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+            )?;
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst {
+                op: Op::ConvertPtrToU(ptr),
                 result: Some(result),
                 source_spirv_offset,
             });
@@ -1904,6 +1963,121 @@ fn translate_inst(
             |m, v| Op::MatrixTimesVector { matrix: m, vector: v },
         ),
 
+        SpvOp::VectorTimesMatrix => {
+            let result_id = spv_inst.result_id.ok_or_else(|| {
+                FrontendError::Malformed("OpVectorTimesMatrix missing result id".into())
+            })?;
+            let result_type_id = spv_inst.result_type.ok_or_else(|| {
+                FrontendError::Malformed("OpVectorTimesMatrix missing result type".into())
+            })?;
+            let result_ty = types.get(result_type_id)?.clone();
+            let vec_id = expect_id(&spv_inst.operands, 0)?;
+            let mat_id = expect_id(&spv_inst.operands, 1)?;
+            let vec = resolve_value(
+                vec_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+            )?;
+            let mat = resolve_value(
+                mat_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+            )?;
+            let (Some((cols, _rows, elem)), Some(col_ty)) =
+                (mat.ty.matrix_shape(), mat.ty.matrix_col_type())
+            else {
+                return Err(FrontendError::Unsupported(format!(
+                    "OpVectorTimesMatrix operand {:?} is not a matrix",
+                    mat.ty
+                )));
+            };
+            let scalar_ty = match elem {
+                atrium_spv_ir::VecElement::F16 => Type::F16,
+                _ => Type::F32,
+            };
+            let mut dots = Vec::with_capacity(usize::from(cols));
+            for c in 0..u32::from(cols) {
+                let col_v = fresh_value(col_ty.clone(), next_value_id);
+                insts.push(Inst {
+                    op: Op::VectorExtract { vector: mat.clone(), index: c },
+                    result: Some(col_v.clone()),
+                    source_spirv_offset,
+                });
+                let d_v = fresh_value(scalar_ty.clone(), next_value_id);
+                insts.push(Inst {
+                    op: Op::Dot(vec.clone(), col_v),
+                    result: Some(d_v.clone()),
+                    source_spirv_offset,
+                });
+                dots.push(d_v);
+            }
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst {
+                op: Op::ConstVec(dots),
+                result: Some(result),
+                source_spirv_offset,
+            });
+            Ok(())
+        }
+
+        SpvOp::MatrixTimesMatrix => {
+            let result_id = spv_inst.result_id.ok_or_else(|| {
+                FrontendError::Malformed("OpMatrixTimesMatrix missing result id".into())
+            })?;
+            let result_type_id = spv_inst.result_type.ok_or_else(|| {
+                FrontendError::Malformed("OpMatrixTimesMatrix missing result type".into())
+            })?;
+            let result_ty = types.get(result_type_id)?.clone();
+            let lhs_id = expect_id(&spv_inst.operands, 0)?;
+            let rhs_id = expect_id(&spv_inst.operands, 1)?;
+            let lhs = resolve_value(
+                lhs_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+            )?;
+            let rhs = resolve_value(
+                rhs_id, types, constants, id_map, next_value_id, insts, source_spirv_offset,
+            )?;
+            let (Some((la_cols, la_rows, la_e)), Some((rb_cols, rb_rows, rb_e)), Some((rc_cols, rc_rows, rc_e))) = (
+                lhs.ty.matrix_shape(),
+                rhs.ty.matrix_shape(),
+                result_ty.matrix_shape(),
+            ) else {
+                return Err(FrontendError::Unsupported(format!(
+                    "OpMatrixTimesMatrix on {:?} * {:?} -> {:?} not supported",
+                    lhs.ty, rhs.ty, result_ty
+                )));
+            };
+            if la_cols != rb_rows || rc_cols != rb_cols || rc_rows != la_rows || la_e != rb_e || la_e != rc_e {
+                return Err(FrontendError::Malformed(format!(
+                    "OpMatrixTimesMatrix dimension/element mismatch: ({la_cols}x{la_rows}) * ({rb_cols}x{rb_rows}) -> ({rc_cols}x{rc_rows})",
+                )));
+            }
+            let rhs_col_ty = rhs.ty.matrix_col_type().ok_or_else(|| {
+                FrontendError::Malformed("OpMatrixTimesMatrix rhs missing column type".into())
+            })?;
+            let out_col_ty = result_ty.matrix_col_type().ok_or_else(|| {
+                FrontendError::Malformed("OpMatrixTimesMatrix result missing column type".into())
+            })?;
+            let mut out_cols = Vec::with_capacity(usize::from(rb_cols));
+            for c in 0..u32::from(rb_cols) {
+                let col_b = fresh_value(rhs_col_ty.clone(), next_value_id);
+                insts.push(Inst {
+                    op: Op::VectorExtract { vector: rhs.clone(), index: c },
+                    result: Some(col_b.clone()),
+                    source_spirv_offset,
+                });
+                let out_col = fresh_value(out_col_ty.clone(), next_value_id);
+                insts.push(Inst {
+                    op: Op::MatrixTimesVector { matrix: lhs.clone(), vector: col_b },
+                    result: Some(out_col.clone()),
+                    source_spirv_offset,
+                });
+                out_cols.push(out_col);
+            }
+            let result = alloc_or_get_result(result_id, result_ty, id_map, next_value_id);
+            insts.push(Inst {
+                op: Op::ConstVec(out_cols),
+                result: Some(result),
+                source_spirv_offset,
+            });
+            Ok(())
+        }
+
         SpvOp::Transpose => {
             let result_id = spv_inst.result_id.ok_or_else(|| {
                 FrontendError::Malformed("OpTranspose missing result id".into())
@@ -2416,6 +2590,9 @@ fn translate_inst(
             if let Some(&pt) = ptr_pointee.get(&src_id) {
                 ptr_pointee.insert(result_id, pt);
             }
+            if let Some(&ptid) = ptr_type_ids.get(&src_id) {
+                ptr_type_ids.insert(result_id, ptid);
+            }
             if let Some(&ml) = ptr_matrix_layout.get(&src_id) {
                 ptr_matrix_layout.insert(result_id, ml);
             }
@@ -2684,11 +2861,15 @@ fn translate_inst(
             Ok(())
         }
 
-        // OpAccessChain / OpInBoundsAccessChain: resolve a
-        // chain of constant indices to a single byte offset
-        // per constraint B5. The result is a Pointer Value
-        // carrying the storage class + leaf pointee type.
-        SpvOp::AccessChain | SpvOp::InBoundsAccessChain => {
+        // OpAccessChain / OpInBoundsAccessChain / OpPtrAccessChain / OpInBoundsPtrAccessChain
+        SpvOp::AccessChain
+        | SpvOp::InBoundsAccessChain
+        | SpvOp::PtrAccessChain
+        | SpvOp::InBoundsPtrAccessChain => {
+            let is_ptr_access_chain = matches!(
+                spv_inst.class.opcode,
+                SpvOp::PtrAccessChain | SpvOp::InBoundsPtrAccessChain
+            );
             let result_id = spv_inst.result_id.ok_or_else(||
                 FrontendError::Malformed(
                     "AccessChain without result id".to_string()))?;
@@ -2949,7 +3130,59 @@ fn translate_inst(
             let mut dynamic_steps: Vec<(Word, u32, Option<u32>)> = Vec::new();
             let (mut active_mat_stride, mut active_row_major) =
                 ptr_matrix_layout.get(&base_id).copied().unwrap_or((None, false));
-            let operands: Vec<&Operand> = spv_inst.operands.iter().skip(1).collect();
+            let skip_ops = if is_ptr_access_chain {
+                let elem_idx_id = expect_id(&spv_inst.operands, 1)?;
+                let stride = ptr_type_ids
+                    .get(&base_id)
+                    .and_then(|&pid| types.array_stride(pid))
+                    .unwrap_or_else(|| {
+                        let sz = crate::interface::ir_type_size_bytes_for(
+                            &types.types,
+                            current_pointee_id,
+                        );
+                        if sz != 0 {
+                            sz
+                        } else if let Some(layout) = iface.struct_layouts.get(&current_pointee_id) {
+                            layout
+                                .iter()
+                                .map(|m| {
+                                    let msz = local_type_size(types, constants, m.type_id)
+                                        .unwrap_or_else(|| {
+                                            crate::interface::ir_type_size_bytes_for(
+                                                &types.types,
+                                                m.type_id,
+                                            )
+                                        });
+                                    m.byte_offset.saturating_add(msz)
+                                })
+                                .max()
+                                .unwrap_or(0)
+                        } else {
+                            local_type_size(types, constants, current_pointee_id).unwrap_or(0)
+                        }
+                    });
+                if stride == 0 {
+                    return Err(FrontendError::Unsupported(format!(
+                        "PtrAccessChain pointee {current_pointee_id} has unknown stride",
+                    )));
+                }
+                if let Some(idx_const) = constants.get(elem_idx_id) {
+                    let idx_val = constant_access_chain_index_u32(idx_const, types)?;
+                    byte_offset = byte_offset
+                        .checked_add(idx_val.checked_mul(stride).ok_or_else(|| {
+                            FrontendError::Malformed("PtrAccessChain offset overflow".into())
+                        })?)
+                        .ok_or_else(|| {
+                            FrontendError::Malformed("PtrAccessChain offset overflow".into())
+                        })?;
+                } else {
+                    dynamic_steps.push((elem_idx_id, stride, None));
+                }
+                2usize
+            } else {
+                1usize
+            };
+            let operands: Vec<&Operand> = spv_inst.operands.iter().skip(skip_ops).collect();
             for op in &operands {
                 let idx_id = match op {
                     Operand::IdRef(id) => *id,
@@ -3348,6 +3581,7 @@ fn translate_inst(
             // Record where this pointer lands so a chained
             // AccessChain (`base = result_id`) can keep walking.
             ptr_pointee.insert(result_id, current_pointee_id);
+            ptr_type_ids.insert(result_id, result_type_id);
             if active_mat_stride.is_some() || active_row_major {
                 ptr_matrix_layout.insert(result_id, (active_mat_stride, active_row_major));
             } else {
@@ -5756,6 +5990,9 @@ fn translate_inst(
                 FrontendError::Malformed(
                     "ExtInst without result type".to_string()))?;
             let set_id = expect_id(&spv_inst.operands, 0)?;
+            if iface.non_semantic_imports.contains(&set_id) {
+                return Ok(());
+            }
             if !iface.glsl_std_450_imports.contains(&set_id) {
                 return Err(FrontendError::Unsupported(format!(
                     "ExtInst with set_id {set_id} not GLSL.std.450",
@@ -9740,7 +9977,8 @@ fn local_type_size_inner(
             Type::I8 | Type::U8 => return Some(1),
             Type::I16 | Type::U16 | Type::F16 => return Some(2),
             Type::Bool | Type::I32 | Type::U32 | Type::F32 => return Some(4),
-            Type::I64 | Type::U64 | Type::F64 => return Some(8),
+            Type::I64 | Type::U64 | Type::F64
+            | Type::Pointer(atrium_spv_ir::StorageClass::PhysicalStorageBuffer, _) => return Some(8),
             Type::Vec2(e) => return Some(2 * crate::interface::elem_byte_size(*e)),
             Type::Vec3(e) => return Some(3 * crate::interface::elem_byte_size(*e)),
             Type::Vec4(e) => return Some(4 * crate::interface::elem_byte_size(*e)),
@@ -10228,6 +10466,28 @@ fn materialize_indexed_offset(
     }
 }
 
+fn record_phys_ptr_pointee(
+    result_id: Word,
+    result_type_id: Word,
+    types: &TypeContext,
+    ptr_pointee: &mut HashMap<Word, Word>,
+    ptr_type_ids: &mut HashMap<Word, Word>,
+) {
+    let Ok(raw) = types.get_raw(result_type_id) else { return };
+    if raw.class.opcode != SpvOp::TypePointer {
+        return;
+    }
+    if matches!(
+        raw.operands.first(),
+        Some(Operand::StorageClass(rspirv::spirv::StorageClass::PhysicalStorageBuffer))
+    ) {
+        if let Some(Operand::IdRef(pointee_id)) = raw.operands.get(1) {
+            ptr_pointee.insert(result_id, *pointee_id);
+            ptr_type_ids.insert(result_id, result_type_id);
+        }
+    }
+}
+
 fn is_pointer_operand(
     id: Word,
     iface: &InterfaceContext,
@@ -10320,8 +10580,10 @@ fn emit_layout_load(
 ) -> Result<Value, FrontendError> {
     use atrium_spv_ir::VecElement;
     let (matrix_stride, row_major) = mat_layout;
-    if let Some((cols, rows, VecElement::F32)) = result_ty.matrix_shape() {
-        let tight_col_bytes = u32::from(rows) * 4;
+    if let Some((cols, rows, elem @ (VecElement::F32 | VecElement::F16))) = result_ty.matrix_shape() {
+        let elem_bytes = if elem == VecElement::F16 { 2u32 } else { 4u32 };
+        let elem_ty = if elem == VecElement::F16 { Type::F16 } else { Type::F32 };
+        let tight_col_bytes = u32::from(rows) * elem_bytes;
         if row_major || matrix_stride.is_some_and(|s| s != tight_col_bytes) {
             let stride = matrix_stride.unwrap_or(tight_col_bytes);
             let col_ty = result_ty.matrix_col_type().ok_or_else(|| {
@@ -10348,14 +10610,14 @@ fn emit_layout_load(
                     let mut row_elems = Vec::with_capacity(rows as usize);
                     for r in 0..u32::from(rows) {
                         let e_off = extra_off
-                            .checked_add(r * stride + c * 4)
+                            .checked_add(r * stride + c * elem_bytes)
                             .ok_or_else(|| {
                                 FrontendError::Malformed("row-major matrix Load offset overflow".into())
                             })?;
                         row_elems.push(emit_offset_load(
                             target,
                             e_off,
-                            Type::F32,
+                            elem_ty.clone(),
                             None,
                             insts,
                             next_value_id,
@@ -10380,13 +10642,14 @@ fn emit_layout_load(
             return Ok(out);
         }
     } else if row_major {
-        let rows = match result_ty {
-            Type::Vec2(VecElement::F32) => Some(2u32),
-            Type::Vec3(VecElement::F32) => Some(3u32),
-            Type::Vec4(VecElement::F32) => Some(4u32),
+        let info = match result_ty {
+            Type::Vec2(e @ (VecElement::F32 | VecElement::F16)) => Some((2u32, e)),
+            Type::Vec3(e @ (VecElement::F32 | VecElement::F16)) => Some((3u32, e)),
+            Type::Vec4(e @ (VecElement::F32 | VecElement::F16)) => Some((4u32, e)),
             _ => None,
         };
-        if let Some(rows) = rows {
+        if let Some((rows, elem)) = info {
+            let elem_ty = if elem == VecElement::F16 { Type::F16 } else { Type::F32 };
             let stride = matrix_stride.ok_or_else(|| {
                 FrontendError::Unsupported(
                     "RowMajor vector Load missing MatrixStride".into(),
@@ -10400,7 +10663,7 @@ fn emit_layout_load(
                 elems.push(emit_offset_load(
                     target,
                     e_off,
-                    Type::F32,
+                    elem_ty.clone(),
                     None,
                     insts,
                     next_value_id,
@@ -10498,8 +10761,10 @@ fn emit_layout_store(
 ) -> Result<(), FrontendError> {
     use atrium_spv_ir::VecElement;
     let (matrix_stride, row_major) = mat_layout;
-    if let Some((cols, rows, VecElement::F32)) = value.ty.matrix_shape() {
-        let tight_col_bytes = u32::from(rows) * 4;
+    if let Some((cols, rows, elem @ (VecElement::F32 | VecElement::F16))) = value.ty.matrix_shape() {
+        let elem_bytes = if elem == VecElement::F16 { 2u32 } else { 4u32 };
+        let elem_ty = if elem == VecElement::F16 { Type::F16 } else { Type::F32 };
+        let tight_col_bytes = u32::from(rows) * elem_bytes;
         if row_major || matrix_stride.is_some_and(|s| s != tight_col_bytes) {
             let stride = matrix_stride.unwrap_or(tight_col_bytes);
             let col_ty = value.ty.matrix_col_type().ok_or_else(|| {
@@ -10519,14 +10784,14 @@ fn emit_layout_store(
                     emit_offset_store(target, c_off, col_val, insts, next_value_id, source_spirv_offset)?;
                 } else {
                     for r in 0..u32::from(rows) {
-                        let elem = fresh_value(Type::F32, next_value_id);
+                        let elem = fresh_value(elem_ty.clone(), next_value_id);
                         insts.push(Inst {
                             op: Op::VectorExtract { vector: col_val.clone(), index: r },
                             result: Some(elem.clone()),
                             source_spirv_offset,
                         });
                         let e_off = extra_off
-                            .checked_add(r * stride + c * 4)
+                            .checked_add(r * stride + c * elem_bytes)
                             .ok_or_else(|| {
                                 FrontendError::Malformed("row-major matrix Store offset overflow".into())
                             })?;
@@ -10537,20 +10802,21 @@ fn emit_layout_store(
             return Ok(());
         }
     } else if row_major {
-        let rows = match value.ty {
-            Type::Vec2(VecElement::F32) => Some(2u32),
-            Type::Vec3(VecElement::F32) => Some(3u32),
-            Type::Vec4(VecElement::F32) => Some(4u32),
+        let info = match value.ty {
+            Type::Vec2(e @ (VecElement::F32 | VecElement::F16)) => Some((2u32, e)),
+            Type::Vec3(e @ (VecElement::F32 | VecElement::F16)) => Some((3u32, e)),
+            Type::Vec4(e @ (VecElement::F32 | VecElement::F16)) => Some((4u32, e)),
             _ => None,
         };
-        if let Some(rows) = rows {
+        if let Some((rows, elem)) = info {
+            let elem_ty = if elem == VecElement::F16 { Type::F16 } else { Type::F32 };
             let stride = matrix_stride.ok_or_else(|| {
                 FrontendError::Unsupported(
                     "RowMajor vector Store missing MatrixStride".into(),
                 )
             })?;
             for r in 0..rows {
-                let elem = fresh_value(Type::F32, next_value_id);
+                let elem = fresh_value(elem_ty.clone(), next_value_id);
                 insts.push(Inst {
                     op: Op::VectorExtract { vector: value.clone(), index: r },
                     result: Some(elem.clone()),

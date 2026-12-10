@@ -139,6 +139,8 @@ pub enum Space {
     CallableData(u32),
     /// Shader record buffer (`ShaderRecordBufferKHR`).
     ShaderRecordBuffer,
+    /// Physical storage buffer 64-bit GPU virtual address (`PhysicalGlobal` expects `Ty::I64` addr).
+    PhysicalGlobal,
 }
 
 /// Unary ops.

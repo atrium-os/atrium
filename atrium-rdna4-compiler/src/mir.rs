@@ -398,7 +398,9 @@ impl MI {
                     r(x, true);
                 }
                 r(vaddr, false);
-                r(saddr, false);
+                if *saddr != O::Imm(u32::from(crate::asm::NULL)) {
+                    r(saddr, false);
+                }
                 if let Some(x) = data {
                     r(x, false);
                 }
@@ -511,11 +513,14 @@ impl MI {
             }
             MI::Global { name, vdst, vaddr, saddr, data, .. } => {
                 let (dw, sw) = global_widths(name);
+                let is_flat64 = *saddr == O::Imm(u32::from(crate::asm::NULL));
                 if let Some(x) = vdst {
                     v.push((x, true, dw));
                 }
-                v.push((vaddr, false, 1));
-                v.push((saddr, false, 2));
+                v.push((vaddr, false, if is_flat64 { 2 } else { 1 }));
+                if !is_flat64 {
+                    v.push((saddr, false, 2));
+                }
                 if let Some(x) = data {
                     v.push((x, false, sw));
                 }

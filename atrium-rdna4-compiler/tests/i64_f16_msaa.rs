@@ -435,3 +435,197 @@ fn rdna4_i64_two_vgpr_spilling_under_low_vgpr_limit() {
     );
     assert!(bin.vgprs <= 8, "assigned VGPRs {} exceeded max_vgprs=8", bin.vgprs);
 }
+
+#[test]
+fn wave42_capability_matrix_f16_matmul_transpose_and_sqrt() {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::{Builder, Operand};
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl,
+        MemoryModel, StorageClass,
+    };
+
+    let mut b = Builder::new();
+    b.capability(Capability::Matrix);
+    b.capability(Capability::Shader);
+    b.capability(Capability::Float16);
+    b.capability(Capability::StorageBuffer16BitAccess);
+    b.extension("SPV_KHR_16bit_storage");
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void_t = b.type_void();
+    let fn_t = b.type_function(void_t, vec![]);
+    let u32_t = b.type_int(32, 0);
+    let f16_t = b.type_float(16, None);
+    let f16v4 = b.type_vector(f16_t, 4);
+    let f16v3 = b.type_vector(f16_t, 3);
+    let f16m3x4 = b.type_matrix(f16v4, 3);
+    let f16m3x3 = b.type_matrix(f16v3, 3);
+    let f16m4x4 = b.type_matrix(f16v4, 4);
+
+    // Output SSBO of f16[8] to hold scalar sqrt, matrix multiply cell, and transpose cell.
+    let c8 = b.constant_bit32(u32_t, 8);
+    let arr_t = b.type_array(f16_t, c8);
+    b.decorate(arr_t, Decoration::ArrayStride, [Operand::LiteralBit32(2)]);
+    let st_t = b.type_struct(vec![arr_t]);
+    b.decorate(st_t, Decoration::Block, []);
+    b.member_decorate(st_t, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, st_t);
+    let p_f16 = b.type_pointer(None, StorageClass::StorageBuffer, f16_t);
+    let out_var = b.variable(p_ssbo, None, StorageClass::StorageBuffer, None);
+    b.decorate(out_var, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(out_var, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let uvec3 = b.type_vector(u32_t, 3);
+    let p_in = b.type_pointer(None, StorageClass::Input, uvec3);
+    let gid = b.variable(p_in, None, StorageClass::Input, None);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let f16_1 = b.constant_bit32(f16_t, 0x3c00); // 1.0
+    let f16_2 = b.constant_bit32(f16_t, 0x4000); // 2.0
+    let f16_3 = b.constant_bit32(f16_t, 0x4200); // 3.0
+    let f16_9 = b.constant_bit32(f16_t, 0x4880); // 9.0
+    let c0_u = b.constant_bit32(u32_t, 0);
+    let c1_u = b.constant_bit32(u32_t, 1);
+    let c2_u = b.constant_bit32(u32_t, 2);
+
+    let main = b.begin_function(void_t, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+
+    // f16 sqrt(9.0) = 3.0
+    let sq = b.ext_inst(f16_t, None, glsl, 31, [Operand::IdRef(f16_9)]).unwrap();
+    // f16 mat3x4 (cols of 1,2,3) * mat3x3 (identity*2)
+    let va0 = b.composite_construct(f16v4, None, [f16_1, f16_1, f16_1, f16_1]).unwrap();
+    let va1 = b.composite_construct(f16v4, None, [f16_2, f16_2, f16_2, f16_2]).unwrap();
+    let va2 = b.composite_construct(f16v4, None, [f16_3, f16_3, f16_3, f16_3]).unwrap();
+    let ma = b.composite_construct(f16m3x4, None, [va0, va1, va2]).unwrap();
+    let vb0 = b.composite_construct(f16v3, None, [f16_2, f16_1, f16_1]).unwrap();
+    let mb = b.composite_construct(f16m3x3, None, [vb0, vb0, vb0]).unwrap();
+    let prod = b.matrix_times_matrix(f16m3x4, None, ma, mb).unwrap();
+    let prod_00 = b.composite_extract(f16_t, None, prod, [0, 0]).unwrap();
+
+    // f16 transpose 4x4: col0 = [1, 2, 3, 9], after transpose row2col0 -> col2[0] = 3.0
+    let vc0 = b.composite_construct(f16v4, None, [f16_1, f16_2, f16_3, f16_9]).unwrap();
+    let m4 = b.composite_construct(f16m4x4, None, [vc0, vc0, vc0, vc0]).unwrap();
+    let tr = b.transpose(f16m4x4, None, m4).unwrap();
+    let tr_20 = b.composite_extract(f16_t, None, tr, [2, 0]).unwrap();
+
+    let p0 = b.access_chain(p_f16, None, out_var, [c0_u, c0_u]).unwrap();
+    b.store(p0, sq, None, []).unwrap();
+    let p1 = b.access_chain(p_f16, None, out_var, [c0_u, c1_u]).unwrap();
+    b.store(p1, prod_00, None, []).unwrap();
+    let p2 = b.access_chain(p_f16, None, out_var, [c0_u, c2_u]).unwrap();
+    b.store(p2, tr_20, None, []).unwrap();
+
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", [gid]);
+    b.execution_mode(main, rspirv::spirv::ExecutionMode::LocalSize, [1, 1, 1]);
+
+    let spv_bytes: Vec<u8> = b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let spv_mod = atrium_spv_frontend::translate(&spv_bytes).expect("translate f16 matrix module");
+    let mut func = atrium_gir::build::build(&spv_mod, 0).expect("lower f16 matrix module to GIR");
+    atrium_gir::passes::optimize(&mut func);
+    atrium_gir::verify::verify(&func).expect("GIR verify");
+
+    let mut res = atrium_gir::interp::Resources::default();
+    res.buffers.insert((0, 0), vec![0u8; 16]);
+    atrium_gir::interp::run_with_resources(&func, [1, 1, 1], &mut res).expect("GIR interp");
+    let out = &res.buffers[&(0, 0)];
+    let got0 = u16::from_le_bytes([out[0], out[1]]);
+    let got1 = u16::from_le_bytes([out[2], out[3]]);
+    let got2 = u16::from_le_bytes([out[4], out[5]]);
+    assert_eq!(got0, 0x4200, "f16 sqrt(9.0) == 3.0");
+    assert_eq!(got1, 0x4700, "f16 mat3x4*mat3x3 [0][0] == 1*2 + 2*1 + 3*1 == 7.0");
+    assert_eq!(got2, 0x4200, "f16 transpose(m4)[2][0] == 3.0");
+
+    let bin = compile(&func).expect("RDNA4 compile f16 matrix module");
+    decode_all(&bin.code);
+}
+
+#[test]
+fn wave42_physical_storage_buffer_scalar_f16_array() {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::{Builder, Operand};
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionModel, FunctionControl,
+        MemoryAccess, MemoryModel, StorageClass,
+    };
+
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.capability(Capability::Float16);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(AddressingModel::PhysicalStorageBuffer64, MemoryModel::GLSL450);
+
+    let void_t = b.type_void();
+    let fn_t = b.type_function(void_t, vec![]);
+    let u32_t = b.type_int(32, 0);
+    let u64_t = b.type_int(64, 0);
+    let f16_t = b.type_float(16, None);
+
+    // PhysicalStorageBuffer pointer to runtime/sized f16 array struct (scalar layout).
+    let arr_t = b.type_runtime_array(f16_t);
+    b.decorate(arr_t, Decoration::ArrayStride, [Operand::LiteralBit32(2)]);
+    let phys_st = b.type_struct(vec![arr_t]);
+    b.decorate(phys_st, Decoration::Block, []);
+    b.member_decorate(phys_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    let p_phys_st = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, phys_st);
+    let p_phys_f16 = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, f16_t);
+
+    // SSBO holding `{ uint64_t src_addr; uint64_t dst_addr; }`
+    let meta_st = b.type_struct(vec![u64_t, u64_t]);
+    b.decorate(meta_st, Decoration::Block, []);
+    b.member_decorate(meta_st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+    b.member_decorate(meta_st, 1, Decoration::Offset, [Operand::LiteralBit32(8)]);
+    let p_ssbo_st = b.type_pointer(None, StorageClass::StorageBuffer, meta_st);
+    let p_ssbo_u64 = b.type_pointer(None, StorageClass::StorageBuffer, u64_t);
+    let meta_var = b.variable(p_ssbo_st, None, StorageClass::StorageBuffer, None);
+    b.decorate(meta_var, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(meta_var, Decoration::Binding, [Operand::LiteralBit32(0)]);
+
+    let uvec3 = b.type_vector(u32_t, 3);
+    let p_in = b.type_pointer(None, StorageClass::Input, uvec3);
+    let gid = b.variable(p_in, None, StorageClass::Input, None);
+    b.decorate(gid, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+    let p_in_u32 = b.type_pointer(None, StorageClass::Input, u32_t);
+
+    let c0_u = b.constant_bit32(u32_t, 0);
+    let c1_u = b.constant_bit32(u32_t, 1);
+
+    let main = b.begin_function(void_t, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let idx_p = b.access_chain(p_in_u32, None, gid, [c0_u]).unwrap();
+    let idx = b.load(u32_t, None, idx_p, None, []).unwrap();
+    let src_addr_p = b.access_chain(p_ssbo_u64, None, meta_var, [c0_u]).unwrap();
+    let src_addr = b.load(u64_t, None, src_addr_p, None, []).unwrap();
+    let dst_addr_p = b.access_chain(p_ssbo_u64, None, meta_var, [c1_u]).unwrap();
+    let dst_addr = b.load(u64_t, None, dst_addr_p, None, []).unwrap();
+
+    let src_ptr = b.convert_u_to_ptr(p_phys_st, None, src_addr).unwrap();
+    let dst_ptr = b.convert_u_to_ptr(p_phys_st, None, dst_addr).unwrap();
+    let src_elem = b.access_chain(p_phys_f16, None, src_ptr, [c0_u, idx]).unwrap();
+    let dst_elem = b.access_chain(p_phys_f16, None, dst_ptr, [c0_u, idx]).unwrap();
+    let v = b.load(f16_t, None, src_elem, Some(MemoryAccess::ALIGNED), [Operand::LiteralBit32(2)]).unwrap();
+    b.store(dst_elem, v, Some(MemoryAccess::ALIGNED), [Operand::LiteralBit32(2)]).unwrap();
+
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", [gid]);
+    b.execution_mode(main, rspirv::spirv::ExecutionMode::LocalSize, [1, 1, 1]);
+
+    let spv_bytes: Vec<u8> = b.module().assemble().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let spv_mod = atrium_spv_frontend::translate(&spv_bytes).expect("translate BDA f16 module");
+    let mut func = atrium_gir::build::build(&spv_mod, 0).expect("lower BDA f16 module to GIR");
+    atrium_gir::passes::optimize(&mut func);
+    atrium_gir::verify::verify(&func).expect("GIR verify");
+
+    let bin = compile(&func).expect("RDNA4 compile BDA f16 module");
+    let dec = decode_all(&bin.code);
+    let names: Vec<&str> = dec.iter().map(|d| d.inst).collect();
+    assert!(names.contains(&"GLOBAL_LOAD_U16"), "expected GLOBAL_LOAD_U16: {names:?}");
+    assert!(names.contains(&"GLOBAL_STORE_B16"), "expected GLOBAL_STORE_B16: {names:?}");
+}
