@@ -1010,3 +1010,136 @@ pub fn listing(code: &[u32]) -> String {
     }
     s
 }
+
+/// RDNA4 (GFX1201) implementation of [`atrium_gir::target::TargetCompiler`].
+#[derive(Debug, Clone, Default)]
+pub struct Rdna4TargetCompiler {
+    vertex_attributes: Vec<vertex_fetch::VertexAttribute>,
+}
+
+impl Rdna4TargetCompiler {
+    /// Construct a compiler instance with explicit vertex attribute descriptors.
+    pub fn with_vertex_attributes(vertex_attributes: Vec<vertex_fetch::VertexAttribute>) -> Self {
+        Self { vertex_attributes }
+    }
+}
+
+impl atrium_gir::target::TargetCompiler for Rdna4TargetCompiler {
+    type Artifact = Binary;
+    type Error = Error;
+
+    fn target_name(&self) -> &'static str {
+        "amd-rdna4-gfx12"
+    }
+
+    fn native_subgroup_size(&self) -> u32 {
+        32
+    }
+
+    fn compile_gir(
+        &self,
+        func: &Function,
+        config: &atrium_gir::target::TargetLoweringConfig,
+    ) -> Result<Self::Artifact, Self::Error> {
+        let opts = Options {
+            ps_wave64: config.wave64,
+            ps_fma_mix: config.prefer_fma_mix,
+            stream_nt_opt: config.stream_nt_buffers,
+            inline_push_constants: config.inline_push_dwords > 0,
+            mrt_remap: config.mrt_remap,
+            robust_buffer_access: config.robust_buffer_access || config.robust_vertex_fetch,
+            ..Options::default()
+        };
+        let mut abi = Abi::for_function(func);
+        if !self.vertex_attributes.is_empty() {
+            abi = abi.with_vertex_attributes(self.vertex_attributes.clone());
+        }
+        if config.inline_push_dwords > 0 {
+            abi = abi.with_inline_push_dwords(config.inline_push_dwords);
+        }
+        if config.robust_vertex_fetch {
+            abi = abi.with_vertex_buffer_sizes(true);
+        }
+        compile_with_abi_fp16(func, &opts, abi, config.fp16_export_mask)
+    }
+}
+
+/// RDNA4 (GFX1201) implementation of [`atrium_gir::target::TargetRtLowerer`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rdna4RtLowerer {
+    /// Optional validated SBT buffer byte size for runtime bounds checks.
+    pub sbt_buffer_bytes: Option<u32>,
+}
+
+impl atrium_gir::target::TargetRtLowerer for Rdna4RtLowerer {
+    type PipelineDesc<'a> = RtPipelineDesc<'a>;
+    type Artifact = Binary;
+    type Error = Error;
+
+    fn target_name(&self) -> &'static str {
+        "amd-rdna4-gfx12-rt"
+    }
+
+    fn lower_rt_pipeline<'a>(
+        &self,
+        desc: &Self::PipelineDesc<'a>,
+        config: &atrium_gir::target::RtLoweringConfig,
+    ) -> Result<Self::Artifact, Self::Error> {
+        let opts = Options {
+            robust_buffer_access: config.robust_buffer_access,
+            rt_fast_traversal: config.use_hw_box_intersect,
+            ..Options::default()
+        };
+        compile_rt_uber_kernel_with_local_size(
+            desc,
+            &opts,
+            self.sbt_buffer_bytes,
+            Some(config.local_size),
+        )
+    }
+}
+
+#[cfg(test)]
+mod target_trait_tests {
+    use super::*;
+    use atrium_gir::target::{TargetCompiler, TargetLoweringConfig};
+    use atrium_gir::{Region, Stage};
+
+    fn compile_via_trait<C: TargetCompiler>(
+        compiler: &C,
+        func: &Function,
+    ) -> Result<C::Artifact, C::Error> {
+        compiler.compile_gir(func, &TargetLoweringConfig::default())
+    }
+
+    #[test]
+    fn rdna4_target_compiler_compiles_gir_via_generic_trait() {
+        let mut func = Function {
+            name: "main".to_string(),
+            stage: Stage::Compute,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            local_size: [1, 1, 1],
+            types: Vec::new(),
+            privates: Vec::new(),
+            workgroup_bytes: 0,
+            buffers: Vec::new(),
+            push_bytes: 0,
+            descriptor_arrays: Vec::new(),
+            ray_query_arrays: Vec::new(),
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
+            body: Region::default(),
+        };
+        func.body.push(atrium_gir::Node::Inst(atrium_gir::Inst {
+            result: None,
+            op: atrium_gir::Op::Return,
+        }));
+        let compiler = Rdna4TargetCompiler::default();
+        assert_eq!(compiler.target_name(), "amd-rdna4-gfx12");
+        assert_eq!(compiler.native_subgroup_size(), 32);
+        let bin = compile_via_trait(&compiler, &func).expect("RDNA4 TargetCompiler must compile");
+        assert!(!bin.code.is_empty());
+    }
+}

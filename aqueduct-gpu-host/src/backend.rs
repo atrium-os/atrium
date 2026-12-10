@@ -42,6 +42,16 @@ pub trait Backend: Send + Sync {
     /// `aqueduct_gpu::payloads::HandshakeResponse::CAPS_*`.
     fn caps(&self) -> u64;
 
+    /// Hardware profile reported in `OP_GPU_HANDSHAKE` (`BackendProfile`).
+    /// Backends can override this to report vendor/generation-specific
+    /// subgroup size, depth format mask, VA bits, and executable labels.
+    fn profile(&self) -> aqueduct_gpu::BackendProfile {
+        aqueduct_gpu::BackendProfile::for_backend(
+            self.identity(),
+            (self.caps() & aqueduct_gpu::HandshakeResponse::CAPS_FULL_GRAPHICS) != 0,
+        )
+    }
+
     /// Maximum frame command stream size in bytes. Determines the
     /// `FrameBuilder` cap clients negotiate. Backends with tight
     /// memory limits report a smaller number here.

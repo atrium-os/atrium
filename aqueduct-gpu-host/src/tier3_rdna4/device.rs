@@ -90,6 +90,9 @@ impl Backend for Rdna4Backend {
     fn max_fences_inflight(&self) -> u32 {
         1
     }
+    fn profile(&self) -> aqueduct_gpu::BackendProfile {
+        aqueduct_gpu::BackendProfile::for_backend(BACKEND_ID, false)
+    }
     // This backend uses the inline buffer protocol; it exports no memory token.
     fn allocate_memory(&self, _: u64, _: u8) -> [u8; 32] {
         [0; 32]

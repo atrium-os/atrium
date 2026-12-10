@@ -241,6 +241,8 @@ struct AtriumInstance {
     /// boxed pointer the loader sees as a `VkPhysicalDevice` handle.
     /// Owned: vkDestroyInstance walks this list and frees each.
     devices: Vec<*mut AtriumPhysicalDevice>,
+    /// Target hardware profile negotiated via `OP_GPU_HANDSHAKE` (if connected).
+    backend_profile: Option<aqueduct_gpu::BackendProfile>,
 }
 
 /// ICD-side state behind a `VkPhysicalDevice`. The first field MUST
@@ -581,6 +583,8 @@ struct AtriumDevice {
     /// (the host endpoint keys its shader cache by
     /// `(hash, backend_id, kind)`).
     backend: aqueduct_gpu::backends::BackendId,
+    /// Target hardware profile resolved from `OP_GPU_HANDSHAKE` or backend ID.
+    backend_profile: aqueduct_gpu::BackendProfile,
     /// Deterministic pipeline cache UUID matching `vkGetPhysicalDeviceProperties`.
     pipeline_cache_uuid: [u8; ash::vk::UUID_SIZE],
     /// Resource-ID allocator for ICD-side handles
@@ -738,11 +742,11 @@ struct AtriumDevice {
 }
 
 /// Bounded per-executable metadata stored for `VK_KHR_pipeline_executable_properties`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PipelineExecutableMeta {
     stage: ash::vk::ShaderStageFlags,
     name: &'static str,
-    description: &'static str,
+    description: String,
 }
 
 /// ICD-side state for an unlinked or nested `VK_KHR_pipeline_library` RT pipeline.
@@ -1885,6 +1889,19 @@ unsafe fn device_has_legacy_sw_client(device: VkDevice) -> bool {
             .and_then(|dev| dev.instance.as_ref())
             .is_some_and(|i| i.client.is_some() && !i.checked_compute)
     }
+}
+
+unsafe fn physical_device_profile(pd: &AtriumPhysicalDevice) -> aqueduct_gpu::BackendProfile {
+    // SAFETY: `pd.instance` is null or borrows the live owning AtriumInstance.
+    let inst = unsafe { pd.instance.as_ref() };
+    if let Some(p) = inst.and_then(|i| i.backend_profile.as_ref()) {
+        return p.sanitized();
+    }
+    let full_graphics = inst.is_some_and(|i| i.full_graphics);
+    aqueduct_gpu::BackendProfile::for_backend(
+        aqueduct_gpu::backends::BackendId::new(pd.backend_vendor, pd.backend_generation),
+        full_graphics,
+    )
 }
 
 unsafe fn physical_device_extended_caps(physical_device: VkPhysicalDevice) -> InstanceExtendedCaps {
@@ -5271,11 +5288,16 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
     let mut props = ash::vk::FormatProperties::default();
 
     // SAFETY: physical_device is null or a live AtriumPhysicalDevice whose instance outlives it.
-    let pd_inst = unsafe {
-        (physical_device as *const AtriumPhysicalDevice)
-            .as_ref()
-            .and_then(|pd| pd.instance.as_ref())
-    };
+    let pd_ref = unsafe { (physical_device as *const AtriumPhysicalDevice).as_ref() };
+    let pd_inst = pd_ref.and_then(|pd| unsafe { pd.instance.as_ref() });
+    let depth_mask = pd_ref
+        .map(|pd| unsafe { physical_device_profile(pd) }.depth_formats)
+        .unwrap_or(
+            aqueduct_gpu::DEPTH_FMT_D16_UNORM
+                | aqueduct_gpu::DEPTH_FMT_D32_SFLOAT
+                | aqueduct_gpu::DEPTH_FMT_D32_SFLOAT_S8_UINT
+                | aqueduct_gpu::DEPTH_FMT_D24_UNORM_S8_UINT,
+        );
     if let Some(inst) = pd_inst.filter(|i| i.checked_compute && !i.full_graphics) {
         if inst.checked_graphics {
             match format {
@@ -5421,17 +5443,20 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
                     F::empty()
                 };
         }
-        // Depth / depth-stencil attachment formats (`D32S8` has `desc_format: None` on host).
-        // GFX12 DB only supports Z_16 and Z_32_FLOAT; do not advertise D24_UNORM_S8_UINT on RDNA4.
-        Fmt::D16_UNORM | Fmt::D32_SFLOAT => {
+        // Depth / depth-stencil attachment formats gated by negotiated BackendProfile::depth_formats.
+        Fmt::D16_UNORM if (depth_mask & aqueduct_gpu::DEPTH_FMT_D16_UNORM) != 0 => {
             props.optimal_tiling_features = depth_features;
             props.linear_tiling_features  = depth_features;
         }
-        Fmt::D32_SFLOAT_S8_UINT => {
+        Fmt::D32_SFLOAT if (depth_mask & aqueduct_gpu::DEPTH_FMT_D32_SFLOAT) != 0 => {
+            props.optimal_tiling_features = depth_features;
+            props.linear_tiling_features  = depth_features;
+        }
+        Fmt::D32_SFLOAT_S8_UINT if (depth_mask & aqueduct_gpu::DEPTH_FMT_D32_SFLOAT_S8_UINT) != 0 => {
             props.optimal_tiling_features = depth_stencil_features;
             props.linear_tiling_features  = depth_stencil_features;
         }
-        Fmt::D24_UNORM_S8_UINT if !pd_inst.is_some_and(|i| i.full_graphics) => {
+        Fmt::D24_UNORM_S8_UINT if (depth_mask & aqueduct_gpu::DEPTH_FMT_D24_UNORM_S8_UINT) != 0 => {
             props.optimal_tiling_features = depth_stencil_features;
             props.linear_tiling_features  = depth_stencil_features;
         }
@@ -5536,11 +5561,16 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
 
     use ash::vk::Format as Fmt;
     // SAFETY: physical_device is null or a live AtriumPhysicalDevice whose instance outlives it.
-    let pd_inst = unsafe {
-        (physical_device as *const AtriumPhysicalDevice)
-            .as_ref()
-            .and_then(|pd| pd.instance.as_ref())
-    };
+    let pd_ref = unsafe { (physical_device as *const AtriumPhysicalDevice).as_ref() };
+    let pd_inst = pd_ref.and_then(|pd| unsafe { pd.instance.as_ref() });
+    let depth_mask = pd_ref
+        .map(|pd| unsafe { physical_device_profile(pd) }.depth_formats)
+        .unwrap_or(
+            aqueduct_gpu::DEPTH_FMT_D16_UNORM
+                | aqueduct_gpu::DEPTH_FMT_D32_SFLOAT
+                | aqueduct_gpu::DEPTH_FMT_D32_SFLOAT_S8_UINT
+                | aqueduct_gpu::DEPTH_FMT_D24_UNORM_S8_UINT,
+        );
     let is_1d = image_type == ash::vk::ImageType::TYPE_1D;
     let is_3d = image_type == ash::vk::ImageType::TYPE_3D;
     if image_type != ash::vk::ImageType::TYPE_2D
@@ -5589,19 +5619,32 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
                 | ash::vk::ImageUsageFlags::INPUT_ATTACHMENT;
             !is_1d && !is_3d && has_bc_caps && (usage & forbidden).is_empty()
         } else {
-            let base_ok = matches!(format,
-                Fmt::R8_UNORM | Fmt::R8G8_UNORM
-                | Fmt::R8G8B8A8_UNORM | Fmt::R8G8B8A8_SRGB
-                | Fmt::B8G8R8A8_UNORM | Fmt::B8G8R8A8_SRGB
-                | Fmt::A2B10G10R10_UNORM_PACK32
-                | Fmt::R16G16B16A16_SFLOAT | Fmt::R32G32B32A32_SFLOAT
-                | Fmt::R32_UINT | Fmt::R32_SFLOAT
-                | Fmt::D16_UNORM | Fmt::D32_SFLOAT
-                | Fmt::D32_SFLOAT_S8_UINT)
+            let depth_ok = match format {
+                Fmt::D16_UNORM => (depth_mask & aqueduct_gpu::DEPTH_FMT_D16_UNORM) != 0,
+                Fmt::D32_SFLOAT => (depth_mask & aqueduct_gpu::DEPTH_FMT_D32_SFLOAT) != 0,
+                Fmt::D32_SFLOAT_S8_UINT => {
+                    (depth_mask & aqueduct_gpu::DEPTH_FMT_D32_SFLOAT_S8_UINT) != 0
+                }
+                Fmt::D24_UNORM_S8_UINT => {
+                    (depth_mask & aqueduct_gpu::DEPTH_FMT_D24_UNORM_S8_UINT) != 0
+                }
+                _ => false,
+            };
+            let base_ok = depth_ok
+                || matches!(format,
+                    Fmt::R8_UNORM | Fmt::R8G8_UNORM
+                    | Fmt::R8G8B8A8_UNORM | Fmt::R8G8B8A8_SRGB
+                    | Fmt::B8G8R8A8_UNORM | Fmt::B8G8R8A8_SRGB
+                    | Fmt::A2B10G10R10_UNORM_PACK32
+                    | Fmt::R16G16B16A16_SFLOAT | Fmt::R32G32B32A32_SFLOAT
+                    | Fmt::R32_UINT | Fmt::R32_SFLOAT)
                 || is_wave9b_uncompressed_format(format);
             let is_ds_fmt = matches!(
                 format,
-                Fmt::D16_UNORM | Fmt::D32_SFLOAT | Fmt::D32_SFLOAT_S8_UINT
+                Fmt::D16_UNORM
+                    | Fmt::D32_SFLOAT
+                    | Fmt::D32_SFLOAT_S8_UINT
+                    | Fmt::D24_UNORM_S8_UINT
             );
             base_ok
                 && !((is_1d || is_3d) && is_ds_fmt)
@@ -5732,10 +5775,7 @@ unsafe fn populate_properties2_pnext(
     let (is_checked_compute, is_checked_graphics, caps) = unsafe {
         (checked_compute(pd.instance), checked_graphics(pd.instance), instance_extended_caps(pd.instance))
     };
-    let subgroup_size: u32 = match pd.backend_vendor {
-        aqueduct_gpu::backends::GpuVendor::Amd => 32,
-        _ => 1,
-    };
+    let subgroup_size: u32 = unsafe { physical_device_profile(pd) }.subgroup_size;
     let subgroup_stages = if is_checked_compute && !is_checked_graphics {
         ShaderStageFlags::COMPUTE
     } else {
@@ -7391,28 +7431,33 @@ unsafe fn extract_device_depth_clamp_zero_one(
 const MAX_PIPELINE_EXECUTABLES: usize = 8192;
 
 fn record_pipeline_executables(dev: &AtriumDevice, handle: u64, stages_mask: u32) {
+    let arch = &dev.backend_profile.arch_name;
     let mut recs = Vec::new();
     let candidates = [
-        (ash::vk::ShaderStageFlags::VERTEX, "vertex", "Atrium RDNA4 vertex stage"),
-        (ash::vk::ShaderStageFlags::FRAGMENT, "fragment", "Atrium RDNA4 fragment stage"),
-        (ash::vk::ShaderStageFlags::COMPUTE, "compute", "Atrium RDNA4 compute stage"),
-        (ash::vk::ShaderStageFlags::RAYGEN_KHR, "raygen", "Atrium RDNA4 raygen stage"),
-        (ash::vk::ShaderStageFlags::ANY_HIT_KHR, "any_hit", "Atrium RDNA4 any-hit stage"),
-        (ash::vk::ShaderStageFlags::CLOSEST_HIT_KHR, "closest_hit", "Atrium RDNA4 closest-hit stage"),
-        (ash::vk::ShaderStageFlags::MISS_KHR, "miss", "Atrium RDNA4 miss stage"),
-        (ash::vk::ShaderStageFlags::INTERSECTION_KHR, "intersection", "Atrium RDNA4 intersection stage"),
-        (ash::vk::ShaderStageFlags::CALLABLE_KHR, "callable", "Atrium RDNA4 callable stage"),
+        (ash::vk::ShaderStageFlags::VERTEX, "vertex"),
+        (ash::vk::ShaderStageFlags::FRAGMENT, "fragment"),
+        (ash::vk::ShaderStageFlags::COMPUTE, "compute"),
+        (ash::vk::ShaderStageFlags::RAYGEN_KHR, "raygen"),
+        (ash::vk::ShaderStageFlags::ANY_HIT_KHR, "any_hit"),
+        (ash::vk::ShaderStageFlags::CLOSEST_HIT_KHR, "closest_hit"),
+        (ash::vk::ShaderStageFlags::MISS_KHR, "miss"),
+        (ash::vk::ShaderStageFlags::INTERSECTION_KHR, "intersection"),
+        (ash::vk::ShaderStageFlags::CALLABLE_KHR, "callable"),
     ];
-    for (stage, name, description) in candidates {
+    for (stage, name) in candidates {
         if (stages_mask & stage.as_raw()) != 0 {
-            recs.push(PipelineExecutableMeta { stage, name, description });
+            recs.push(PipelineExecutableMeta {
+                stage,
+                name,
+                description: format!("Atrium {arch} {name} stage"),
+            });
         }
     }
     if recs.is_empty() {
         recs.push(PipelineExecutableMeta {
             stage: ash::vk::ShaderStageFlags::ALL,
             name: "pipeline",
-            description: "Atrium RDNA4 pipeline executable",
+            description: format!("Atrium {arch} pipeline executable"),
         });
     }
     if let Ok(mut map) = dev.pipeline_executables.lock() {
@@ -7536,6 +7581,8 @@ pub unsafe extern "C" fn vkCreateDevice(
         backend: aqueduct_gpu::backends::BackendId::new(
             pd.backend_vendor, pd.backend_generation,
         ),
+        // SAFETY: `pd` borrows a valid physical device whose owning instance is live.
+        backend_profile: unsafe { physical_device_profile(pd) },
         pipeline_cache_uuid: uuid_from_seed(
             b"atrium-pipeline-cache-uuid",
             pd.backend_vendor as u32,
@@ -21350,8 +21397,10 @@ pub unsafe extern "C" fn vkGetBufferDeviceAddress(
             Err(_) => return 0,
         }
     } else if has_mem {
-        // Offline/local unit-test fallback within RDNA4's 48-bit VA limit (< 1 << 48).
-        0x0000_1000_0000_0000u64 + ((buf_handle & 0x00ff_ffff) << 16)
+        // Offline/local unit-test fallback within the backend's virtual-address width.
+        let va_bits = u32::from(dev.backend_profile.va_bits.clamp(32, 64));
+        let mask = if va_bits >= 64 { u64::MAX } else { (1u64 << va_bits) - 1 };
+        (0x0000_1000_0000_0000u64 + ((buf_handle & 0x00ff_ffff) << 16)) & mask
     } else {
         0
     };
@@ -21513,7 +21562,8 @@ pub unsafe extern "C" fn vkGetAccelerationStructureBuildSizesKHR(
         aqueduct_gpu::payloads::AccelerationStructureKind::BottomLevel
         | aqueduct_gpu::payloads::AccelerationStructureKind::Generic => 16_777_216u64,
     };
-    let fast_as_build = std::env::var("ATRIUM_RDNA4_FAST_AS_BUILD")
+    let fast_as_build = std::env::var("ATRIUM_GPU_FAST_AS_BUILD")
+        .or_else(|_| std::env::var("ATRIUM_RDNA4_FAST_AS_BUILD"))
         .map(|v| v != "0")
         .unwrap_or(true);
 
@@ -22353,7 +22403,7 @@ pub unsafe extern "C" fn vkGetPipelineExecutablePropertiesKHR(
             vec![PipelineExecutableMeta {
                 stage: ash::vk::ShaderStageFlags::ALL,
                 name: "pipeline",
-                description: "Atrium RDNA4 pipeline executable",
+                description: format!("Atrium {} pipeline executable", dev.backend_profile.arch_name),
             }]
         });
     if p_properties.is_null() {
@@ -22372,11 +22422,11 @@ pub unsafe extern "C" fn vkGetPipelineExecutablePropertiesKHR(
             stages: rec.stage,
             name: [0; 256],
             description: [0; 256],
-            subgroup_size: 32,
+            subgroup_size: dev.backend_profile.subgroup_size,
             _marker: std::marker::PhantomData,
         };
         copy_vk_desc_str(&mut entry.name, rec.name);
-        copy_vk_desc_str(&mut entry.description, rec.description);
+        copy_vk_desc_str(&mut entry.description, &rec.description);
         // SAFETY: `p_properties` has at least `cap` writable elements and `i < cap`.
         unsafe { std::ptr::write_unaligned(out_ptr.add(i), entry) };
     }
@@ -22400,9 +22450,11 @@ pub unsafe extern "C" fn vkGetPipelineExecutableStatisticsKHR(
     if device.is_null() || p_executable_info.is_null() || p_statistic_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    // SAFETY: `device` borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
     let stats_meta = [
-        ("Subgroup Size", "Hardware wavefront lane count", 32u64),
-        ("Max VGPRs", "Architected vector general-purpose register cap", 256u64),
+        ("Subgroup Size", "Hardware subgroup lane count", u64::from(dev.backend_profile.subgroup_size)),
+        ("Max VGPRs", "Architected vector general-purpose register cap", u64::from(dev.backend_profile.max_vgprs)),
     ];
     if p_statistics.is_null() {
         // SAFETY: `p_statistic_count` is non-null and writable.
@@ -22448,7 +22500,10 @@ pub unsafe extern "C" fn vkGetPipelineExecutableInternalRepresentationsKHR(
     if device.is_null() || p_executable_info.is_null() || p_internal_representation_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    const IR_TEXT: &[u8] = b"; Atrium RDNA4 (GFX1201) wave32 GIR/ISA executable\0";
+    // SAFETY: `device` borrows a live AtriumDevice.
+    let dev = unsafe { &*(device as *const AtriumDevice) };
+    let mut ir_text = dev.backend_profile.ir_summary.as_bytes().to_vec();
+    ir_text.push(0);
     if p_internal_representations.is_null() {
         // SAFETY: `p_internal_representation_count` is writable.
         unsafe { *p_internal_representation_count = 1 };
@@ -22464,22 +22519,25 @@ pub unsafe extern "C" fn vkGetPipelineExecutableInternalRepresentationsKHR(
     // SAFETY: `p_internal_representations` has at least 1 element.
     let mut entry = unsafe { std::ptr::read_unaligned(out_ptr) };
     entry.s_type = ash::vk::StructureType::PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
-    copy_vk_desc_str(&mut entry.name, "RDNA4 Summary");
-    copy_vk_desc_str(&mut entry.description, "Atrium RDNA4 wave32 GIR lowering summary");
+    copy_vk_desc_str(&mut entry.name, &format!("{} Summary", dev.backend_profile.arch_name));
+    copy_vk_desc_str(
+        &mut entry.description,
+        &format!("Atrium {} GIR lowering summary", dev.backend_profile.arch_name),
+    );
     entry.is_text = VK_TRUE;
     let mut res = VK_SUCCESS;
     if entry.p_data.is_null() {
-        entry.data_size = IR_TEXT.len();
-    } else if entry.data_size < IR_TEXT.len() {
+        entry.data_size = ir_text.len();
+    } else if entry.data_size < ir_text.len() {
         let ncopy = entry.data_size;
         // SAFETY: `entry.p_data` points to caller buffer of `entry.data_size` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(IR_TEXT.as_ptr(), entry.p_data.cast::<u8>(), ncopy) };
-        entry.data_size = IR_TEXT.len();
+        unsafe { std::ptr::copy_nonoverlapping(ir_text.as_ptr(), entry.p_data.cast::<u8>(), ncopy) };
+        entry.data_size = ir_text.len();
         res = 5; // VK_INCOMPLETE
     } else {
-        // SAFETY: `entry.p_data` has at least `IR_TEXT.len()` writable bytes.
-        unsafe { std::ptr::copy_nonoverlapping(IR_TEXT.as_ptr(), entry.p_data.cast::<u8>(), IR_TEXT.len()) };
-        entry.data_size = IR_TEXT.len();
+        // SAFETY: `entry.p_data` has at least `ir_text.len()` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(ir_text.as_ptr(), entry.p_data.cast::<u8>(), ir_text.len()) };
+        entry.data_size = ir_text.len();
     }
     // SAFETY: `out_ptr` is writable.
     unsafe { std::ptr::write_unaligned(out_ptr, entry) };
@@ -24657,6 +24715,7 @@ pub unsafe extern "C" fn vkCreateInstance(
         multiview_subpass: false,
         timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
     });
     let inst_ptr: *mut AtriumInstance = &mut *inst;
 
@@ -24693,6 +24752,7 @@ devices: Vec::new(),
         inst.extended_cmds = client.extended_cmds();
         inst.bc_formats = client.bc_formats();
         inst.multiview_subpass = client.multiview_subpass();
+        inst.backend_profile = client.handshake_response().map(|h| h.resolved_profile());
         inst.client = Some(std::sync::Mutex::new(client));
         inst.devices.push(Box::into_raw(pd));
     }
@@ -26001,6 +26061,7 @@ mod tests {
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -26078,6 +26139,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let headless_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -26306,6 +26368,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -26785,6 +26848,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -27120,6 +27184,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let headless_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -27160,6 +27225,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let present_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -27212,6 +27278,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let present_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -27244,6 +27311,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let headless_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -27359,6 +27427,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let present_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -27391,6 +27460,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let headless_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -27446,6 +27516,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let amd_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -27598,6 +27669,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -27753,6 +27825,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let rdna4_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -27845,6 +27918,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let compute_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -27901,6 +27975,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let rt_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -27990,6 +28065,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -28862,6 +28938,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let rt_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -29062,6 +29139,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -29437,6 +29515,7 @@ devices: Vec::new(),
                     | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE,
                 max_frame_bytes: 1 << 20,
                 max_fences_inflight: 16,
+                profile: None,
             }).unwrap());
 
             // Fence create (fire-and-forget from vkCreateDevice)
@@ -29541,6 +29620,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -29643,6 +29723,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let uncap_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -29753,6 +29834,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let cap_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -30379,6 +30461,7 @@ devices: Vec::new(),
             multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -30822,6 +30905,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -31264,6 +31348,7 @@ devices: Vec::new(),
             multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -31595,6 +31680,7 @@ devices: Vec::new(),
             multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -32078,6 +32164,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let base_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -32150,6 +32237,7 @@ devices: Vec::new(),
             multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -32456,6 +32544,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -32672,6 +32761,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let mut uncap_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -32717,6 +32807,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let mut cap_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -32874,6 +32965,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let mut cap_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -33345,6 +33437,7 @@ devices: Vec::new(),
                 client: Some(std::sync::Mutex::new(client)),
                 timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
             };
             assert!(nogate_inst.checked_compute);
             assert!(!nogate_inst.extended_cmds);
@@ -33495,6 +33588,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let mv_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -33788,6 +33882,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let nomv_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -33869,6 +33964,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -33998,6 +34094,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
 
         let mut inst = make_inst(true, true);
@@ -34183,6 +34280,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
 devices: Vec::new(),
+        backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -34286,6 +34384,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -34455,6 +34554,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -34523,6 +34623,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -34607,6 +34708,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
 
         // 1) Physical device memory properties without needing a live daemon first.
@@ -34794,6 +34896,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -34911,6 +35014,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -35071,6 +35175,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -35184,6 +35289,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -35441,6 +35547,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -35554,6 +35661,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -35906,6 +36014,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -36704,6 +36813,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -36898,6 +37008,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -37069,6 +37180,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -37261,6 +37373,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -37350,6 +37463,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -37439,6 +37553,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -37665,6 +37780,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -37884,6 +38000,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -38033,6 +38150,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -38120,6 +38238,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -38247,6 +38366,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -38644,6 +38764,7 @@ devices: Vec::new(),
             multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -38948,6 +39069,7 @@ devices: Vec::new(),
             multiview_subpass: (caps & HandshakeResponse::CAPS_MULTIVIEW_SUBPASS) != 0,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -39054,6 +39176,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -39362,6 +39485,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -39654,6 +39778,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -40052,6 +40177,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -40227,6 +40353,7 @@ devices: Vec::new(),
             multiview_subpass: false,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut weak_pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -40339,6 +40466,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -40866,6 +40994,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let mut pd = AtriumPhysicalDevice {
             loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
@@ -41250,6 +41379,7 @@ devices: Vec::new(),
             multiview_subpass: true,
             timeline: std::sync::atomic::AtomicU64::new(0),
             devices: Vec::new(),
+            backend_profile: None,
         };
         let inst_h: VkInstance = (&mut inst as *mut AtriumInstance).cast();
         let mut pd = AtriumPhysicalDevice {
@@ -41650,5 +41780,134 @@ devices: Vec::new(),
             vkDestroyCommandPool(dev, pool, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
         }
+    }
+
+    #[test]
+    fn multi_gpu_backend_profile_drives_icd_without_vendor_hardcoding() {
+        use ash::vk;
+        use aqueduct_gpu::{
+            BackendId, BackendProfile, GpuVendor, DEPTH_FMT_D16_UNORM, DEPTH_FMT_D24_UNORM_S8_UINT,
+            DEPTH_FMT_D32_SFLOAT,
+        };
+
+        let intel_profile = BackendProfile {
+            subgroup_size: 16,
+            max_vgprs: 128,
+            depth_formats: DEPTH_FMT_D16_UNORM | DEPTH_FMT_D32_SFLOAT | DEPTH_FMT_D24_UNORM_S8_UINT,
+            va_bits: 48,
+            arch_name: "Intel Xe2".into(),
+            ir_summary: "; Atrium Intel Xe2 subgroup16 GIR executable".into(),
+        };
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: false,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: false,
+            gpu_queries: false,
+            draw_indirect_count: false,
+            msaa_4x: false,
+            timeline_semaphore: false,
+            shader_i64_f16: false,
+            shader_i8_i16_dot: false,
+            extended_cmds: false,
+            bc_formats: false,
+            multiview_subpass: false,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+            backend_profile: Some(intel_profile),
+        };
+        let pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: GpuVendor::Intel,
+            backend_generation: 20,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = &pd as *const _ as *mut _;
+
+        // Subgroup size must come from BackendProfile (16), not GpuVendor match.
+        let mut sg_props = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg_props);
+        // SAFETY: `phys` and `props2` are valid stack/borrowed pointers.
+        unsafe { vkGetPhysicalDeviceProperties2(phys, &mut props2 as *mut _ as *mut c_void) };
+        assert_eq!(sg_props.subgroup_size, 16);
+
+        // D24_UNORM_S8_UINT must be advertised when DEPTH_FMT_D24_UNORM_S8_UINT is set,
+        // and D32_SFLOAT_S8_UINT omitted when its bit is clear.
+        let mut d24 = vk::FormatProperties::default();
+        let mut d32s8 = vk::FormatProperties::default();
+        // SAFETY: `phys` and format property pointers are valid.
+        unsafe {
+            vkGetPhysicalDeviceFormatProperties(phys, vk::Format::D24_UNORM_S8_UINT, &mut d24);
+            vkGetPhysicalDeviceFormatProperties(phys, vk::Format::D32_SFLOAT_S8_UINT, &mut d32s8);
+        }
+        assert!(d24.optimal_tiling_features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT));
+        assert!(d32s8.optimal_tiling_features.is_empty());
+
+        // Pipeline executable properties/stats/IR must report "Intel Xe2" with zero "RDNA4" strings.
+        let dci = vk::DeviceCreateInfo::default();
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, &dci as *const _ as *const c_void, std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+        let pipe_handle = 0x1234u64;
+        // SAFETY: `dev` is live from vkCreateDevice.
+        record_pipeline_executables(
+            unsafe { &*(dev as *const AtriumDevice) },
+            pipe_handle,
+            vk::ShaderStageFlags::COMPUTE.as_raw(),
+        );
+        let pi = vk::PipelineInfoKHR::default().pipeline(vk::Handle::from_raw(pipe_handle));
+        let mut cnt = 1u32;
+        let mut pe_prop = vk::PipelineExecutablePropertiesKHR::default();
+        assert_eq!(
+            unsafe { vkGetPipelineExecutablePropertiesKHR(dev, &pi as *const _ as *const c_void, &mut cnt, &mut pe_prop as *mut _ as *mut c_void) },
+            VK_SUCCESS
+        );
+        assert_eq!(cnt, 1);
+        assert_eq!(pe_prop.subgroup_size, 16);
+        let pe_desc = unsafe { std::ffi::CStr::from_ptr(pe_prop.description.as_ptr()) }.to_string_lossy();
+        assert!(pe_desc.contains("Intel Xe2"), "unexpected desc: {pe_desc}");
+        assert!(!pe_desc.contains("RDNA4"), "unexpected RDNA4 leak: {pe_desc}");
+
+        let pe_info = vk::PipelineExecutableInfoKHR::default()
+            .pipeline(vk::Handle::from_raw(pipe_handle))
+            .executable_index(0);
+        let mut scnt = 2u32;
+        let mut stats = [vk::PipelineExecutableStatisticKHR::default(), vk::PipelineExecutableStatisticKHR::default()];
+        assert_eq!(
+            unsafe { vkGetPipelineExecutableStatisticsKHR(dev, &pe_info as *const _ as *const c_void, &mut scnt, stats.as_mut_ptr() as *mut c_void) },
+            VK_SUCCESS
+        );
+        assert_eq!(unsafe { stats[0].value.u64 }, 16);
+        assert_eq!(unsafe { stats[1].value.u64 }, 128);
+
+        let mut ir_buf = [0u8; 128];
+        let mut ircnt = 1u32;
+        let mut ir_rep = vk::PipelineExecutableInternalRepresentationKHR {
+            data_size: ir_buf.len(),
+            p_data: ir_buf.as_mut_ptr() as *mut c_void,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { vkGetPipelineExecutableInternalRepresentationsKHR(dev, &pe_info as *const _ as *const c_void, &mut ircnt, &mut ir_rep as *mut _ as *mut c_void) },
+            VK_SUCCESS
+        );
+        let ir_name = unsafe { std::ffi::CStr::from_ptr(ir_rep.name.as_ptr()) }.to_string_lossy();
+        let ir_text = unsafe { std::ffi::CStr::from_ptr(ir_buf.as_ptr() as *const i8) }.to_string_lossy();
+        assert!(ir_name.contains("Intel Xe2"));
+        assert!(!ir_name.contains("RDNA4"));
+        assert!(ir_text.contains("Intel Xe2"));
+        assert!(!ir_text.contains("RDNA4"));
+        let _ = BackendId::new(GpuVendor::Intel, 20);
+
+        unsafe { vkDestroyDevice(dev, std::ptr::null()) };
     }
 }

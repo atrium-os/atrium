@@ -19,103 +19,17 @@ use atrium_rdna4_cmd::graphics;
 use atrium_rdna4_compiler::{vertex_fetch, Abi};
 use std::collections::HashMap;
 
-const MAX_DESCRIPTOR_WRITES: usize = 64;
-const DESCRIPTOR_WRITE_SIZE: usize = 36;
-const MAX_PUSH_BYTES: usize = 256;
-
-/// Round `val` up to a power-of-two `align`.
-#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
-pub(crate) fn align_up(val: u64, align: u64) -> Option<u64> {
-    if align == 0 || !align.is_power_of_two() {
-        return None;
-    }
-    let mask = align - 1;
-    val.checked_add(mask).map(|v| v & !mask)
-}
-
-/// Decoded `FrameOp::BindDescriptors` entry:
-/// `(set, binding, dtype, buffer_id, image_id, sampler_id, offset, range)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DescriptorWrite {
-    pub set: u32,
-    pub binding: u32,
-    pub dtype: u32,
-    pub buffer_id: u32,
-    pub image_id: u32,
-    pub sampler_id: u32,
-    pub offset: u64,
-    pub range: u64,
-}
-
-/// Maximum frame command buffer size supported by `Rdna4DirectBackend`.
-#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
-pub(crate) const DIRECT_MAX_FRAME_BYTES: u32 = 1 << 20;
-
-/// Parse a bounded `FrameOp::BindDescriptors` body without panicking on hostile input.
-pub(crate) fn parse_bind_descriptors(body: &[u8]) -> Result<Vec<DescriptorWrite>, String> {
-    if body.len() < 8 {
-        return Err("BindDescriptors body shorter than 8-byte header".into());
-    }
-    let set = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-    let count = u32::from_le_bytes([body[4], body[5], body[6], body[7]]) as usize;
-    if count > MAX_DESCRIPTOR_WRITES {
-        return Err(format!(
-            "BindDescriptors count {count} exceeds max {MAX_DESCRIPTOR_WRITES}"
-        ));
-    }
-    let expected = 8 + count * DESCRIPTOR_WRITE_SIZE;
-    if body.len() != expected {
-        return Err(format!(
-            "BindDescriptors length {} != expected {expected}",
-            body.len()
-        ));
-    }
-    let mut out = Vec::with_capacity(count);
-    for idx in 0..count {
-        let base = 8 + idx * DESCRIPTOR_WRITE_SIZE;
-        let rec = &body[base..base + DESCRIPTOR_WRITE_SIZE];
-        let binding = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-        let dtype = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
-        let buffer_id = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
-        let image_id = u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]);
-        let sampler_id = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
-        let offset = u64::from_le_bytes([
-            rec[20], rec[21], rec[22], rec[23], rec[24], rec[25], rec[26], rec[27],
-        ]);
-        let range = u64::from_le_bytes([
-            rec[28], rec[29], rec[30], rec[31], rec[32], rec[33], rec[34], rec[35],
-        ]);
-        out.push(DescriptorWrite {
-            set,
-            binding,
-            dtype,
-            buffer_id,
-            image_id,
-            sampler_id,
-            offset,
-            range,
-        });
-    }
-    Ok(out)
-}
-
-/// Parse `FrameOp::PushConstants`: `{ stage_mask u8, offset u8, reserved u16, payload.. }`.
-pub(crate) fn parse_push_constants(body: &[u8]) -> Result<(usize, &[u8]), String> {
-    if body.len() < 4 {
-        return Err(format!("PushConstants body too short ({} bytes)", body.len()));
-    }
-    let offset = body[1] as usize;
-    let payload = &body[4..];
-    let end = offset
-        .checked_add(payload.len())
-        .ok_or_else(|| "PushConstants offset overflow".to_string())?;
-    if end > MAX_PUSH_BYTES {
-        return Err(format!(
-            "PushConstants range {offset}..{end} exceeds {MAX_PUSH_BYTES} bytes"
-        ));
-    }
-    Ok((offset, payload))
-}
+#[allow(unused_imports)]
+pub(crate) use crate::tier3_common::shader_meta::{
+    build_fast_clear_fp16_ps_gir, build_fast_clear_gir, build_fast_clear_mrt_gir,
+};
+#[allow(unused_imports)]
+pub(crate) use crate::tier3_common::wire_decode::{
+    align_up, checked_mapped_read, checked_mapped_write, compute_mrt_remap, parse_bind_descriptors,
+    parse_push_constants, rp_preclear_layer_range, validate_view_index_against_layers,
+    DescriptorWrite, PendingQueryWrites, DIRECT_MAX_FRAME_BYTES, MAX_DESCRIPTOR_WRITES,
+    MAX_PUSH_BYTES,
+};
 
 /// Pack descriptor table `[u64; N]` for `abi.buffers` in order.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -421,33 +335,6 @@ pub(crate) fn plan_direct_graphics(
     })
 }
 
-#[derive(Debug, Default)]
-struct PendingQueryWrites {
-    entries: Vec<(ResourceId, u32)>,
-}
-
-impl PendingQueryWrites {
-    fn push(&mut self, pool_id: ResourceId, query: u32) {
-        self.entries.push((pool_id, query));
-    }
-
-    fn remove_range(&mut self, pool_id: ResourceId, first_query: u32, query_count: u32) {
-        let end = first_query.saturating_add(query_count);
-        self.entries
-            .retain(|&(pid, q)| pid != pool_id || q < first_query || q >= end);
-    }
-
-    fn commit(&mut self, mut mark_written: impl FnMut(ResourceId, u32)) {
-        for (pid, q) in self.entries.drain(..) {
-            mark_written(pid, q);
-        }
-    }
-
-    fn take_all(&mut self) -> Vec<(ResourceId, u32)> {
-        std::mem::take(&mut self.entries)
-    }
-}
-
 /// Compute `(subresource_byte_offset, mip0_clear_bytes)` for one multiview layer's
 /// pre-clear, bounded strictly by `bo_avail_bytes` (`bo.size() - va_offset`).
 #[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
@@ -533,265 +420,6 @@ pub(crate) fn stencil_layer_offset(
         ));
     }
     Ok((off, per_layer_bytes))
-}
-
-/// Unconditionally validate `view_index < array_layers` (rejecting `view_index >= 1`
-/// even on single-layer `array_layers == 1` targets).
-#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
-pub(crate) fn validate_view_index_against_layers(
-    view_index: u32,
-    array_layers: u32,
-    role: &str,
-    id: ResourceId,
-) -> Result<(), String> {
-    if view_index >= array_layers {
-        return Err(format!(
-            "SetViewIndex {view_index} >= {role} attachment {} array_layers {array_layers}",
-            id.raw()
-        ));
-    }
-    Ok(())
-}
-
-/// Bounds-checked write into a CPU-mapped BO slice.
-#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
-pub(crate) fn checked_mapped_write(
-    dst: &mut [u8],
-    offset: usize,
-    src: &[u8],
-    label: &str,
-) -> Result<(), String> {
-    let end = offset
-        .checked_add(src.len())
-        .ok_or_else(|| format!("{label} mapped end offset overflow"))?;
-    let slice = dst
-        .get_mut(offset..end)
-        .ok_or_else(|| format!("{label} exceeds mapped backing"))?;
-    slice.copy_from_slice(src);
-    Ok(())
-}
-
-/// Bounds-checked read from a CPU-mapped BO slice.
-#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
-pub(crate) fn checked_mapped_read(
-    src: &[u8],
-    offset: usize,
-    dst: &mut [u8],
-    label: &str,
-) -> Result<(), String> {
-    let end = offset
-        .checked_add(dst.len())
-        .ok_or_else(|| format!("{label} mapped end offset overflow"))?;
-    let slice = src
-        .get(offset..end)
-        .ok_or_else(|| format!("{label} exceeds mapped backing"))?;
-    dst.copy_from_slice(slice);
-    Ok(())
-}
-
-fn build_fast_clear_vs_gir(z_push_offset: u32) -> atrium_gir::Function {
-    use atrium_gir::{
-        BinOp, Builtin, ConvOp, Function, Inst, Node, Op, Output, OutputKind, Scalar, Space, Stage,
-        Ty,
-    };
-
-    let mut vs = Function {
-        name: "atrium_fast_clear_vs".into(),
-        stage: Stage::Vertex,
-        inputs: vec![],
-        outputs: vec![Output {
-            kind: OutputKind::Position,
-            ty: Ty::V(Scalar::F32, 4),
-        }],
-        local_size: [1, 1, 1],
-        types: vec![],
-        privates: vec![],
-        workgroup_bytes: 0,
-        buffers: vec![],
-        push_bytes: 0,
-        descriptor_arrays: vec![],
-        ray_query_arrays: vec![],
-        incoming_ray_payload: None,
-        incoming_callable_data: None,
-        has_explicit_rt_storage_classes: false,
-        body: vec![],
-    };
-    let vid = vs.new_value(Ty::I32);
-    let c1 = vs.new_value(Ty::I32);
-    let c2 = vs.new_value(Ty::I32);
-    let cz = vs.new_value(Ty::I32);
-    let z_clear = vs.new_value(Ty::F32);
-    let one_f = vs.new_value(Ty::F32);
-    let b0 = vs.new_value(Ty::I32);
-    let b1 = vs.new_value(Ty::I32);
-    let xi = vs.new_value(Ty::I32);
-    let yi = vs.new_value(Ty::I32);
-    let xf = vs.new_value(Ty::F32);
-    let yf = vs.new_value(Ty::F32);
-    let x = vs.new_value(Ty::F32);
-    let y = vs.new_value(Ty::F32);
-    let pos = vs.new_value(Ty::V(Scalar::F32, 4));
-    vs.push_bytes = z_push_offset + 4;
-    vs.body.push(Node::Inst(Inst { result: Some(vid), op: Op::Builtin(Builtin::VertexIndex) }));
-    vs.body.push(Node::Inst(Inst { result: Some(c1), op: Op::Const(1) }));
-    vs.body.push(Node::Inst(Inst { result: Some(c2), op: Op::Const(2) }));
-    vs.body.push(Node::Inst(Inst { result: Some(cz), op: Op::Const(z_push_offset) }));
-    vs.body.push(Node::Inst(Inst { result: Some(z_clear), op: Op::Load(Space::Push, cz) }));
-    vs.body.push(Node::Inst(Inst { result: Some(one_f), op: Op::Const(1.0f32.to_bits()) }));
-    vs.body.push(Node::Inst(Inst { result: Some(b0), op: Op::Bin(BinOp::And, vid, c1) }));
-    vs.body.push(Node::Inst(Inst { result: Some(xi), op: Op::Bin(BinOp::Shl, b0, c2) }));
-    vs.body.push(Node::Inst(Inst { result: Some(xf), op: Op::Conv(ConvOp::UToF, xi) }));
-    vs.body.push(Node::Inst(Inst { result: Some(x), op: Op::Bin(BinOp::FSub, xf, one_f) }));
-    vs.body.push(Node::Inst(Inst { result: Some(b1), op: Op::Bin(BinOp::And, vid, c2) }));
-    vs.body.push(Node::Inst(Inst { result: Some(yi), op: Op::Bin(BinOp::Shl, b1, c1) }));
-    vs.body.push(Node::Inst(Inst { result: Some(yf), op: Op::Conv(ConvOp::UToF, yi) }));
-    vs.body.push(Node::Inst(Inst { result: Some(y), op: Op::Bin(BinOp::FSub, yf, one_f) }));
-    vs.body.push(Node::Inst(Inst { result: Some(pos), op: Op::Construct(vec![x, y, z_clear, one_f]) }));
-    vs.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![pos]) }));
-    vs.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
-    vs
-}
-
-/// Build the internal GFX12 RB fast-clear vertex and fragment GIR functions:
-/// 3-vertex full-screen triangle (`DRAW_INDEX_AUTO`) + 16-byte push constant `vec4<f32>` clear colour.
-#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
-pub(crate) fn build_fast_clear_gir() -> (atrium_gir::Function, atrium_gir::Function) {
-    use atrium_gir::{Function, Inst, Node, Op, Output, OutputKind, Scalar, Space, Stage, Ty};
-
-    let vs = build_fast_clear_vs_gir(16);
-
-    let mut ps = Function {
-        name: "atrium_fast_clear_ps".into(),
-        stage: Stage::Fragment,
-        inputs: vec![],
-        outputs: vec![Output {
-            kind: OutputKind::Location(0),
-            ty: Ty::V(Scalar::F32, 4),
-        }],
-        local_size: [1, 1, 1],
-        types: vec![],
-        privates: vec![],
-        workgroup_bytes: 0,
-        buffers: vec![],
-        push_bytes: 16,
-        descriptor_arrays: vec![],
-        ray_query_arrays: vec![],
-        incoming_ray_payload: None,
-        incoming_callable_data: None,
-        has_explicit_rt_storage_classes: false,
-        body: vec![],
-    };
-    let z = ps.new_value(Ty::I32);
-    let col = ps.new_value(Ty::V(Scalar::F32, 4));
-    ps.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
-    ps.body.push(Node::Inst(Inst { result: Some(col), op: Op::Load(Space::Push, z) }));
-    ps.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![col]) }));
-    ps.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
-
-    (vs, ps)
-}
-
-/// Build a compact single-target FP16 fast-clear fragment GIR (`8 B` pre-packed
-/// `[rg_f16, ba_f16]` clear color at push offset `0`, zero `V_CVT_PK_RTZ_F16_F32`).
-#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
-pub(crate) fn build_fast_clear_fp16_ps_gir() -> atrium_gir::Function {
-    use atrium_gir::{Function, Inst, Node, Op, Output, OutputKind, Scalar, Space, Stage, Ty};
-
-    let mut ps = Function {
-        name: "atrium_fast_clear_fp16_ps".into(),
-        stage: Stage::Fragment,
-        inputs: vec![],
-        outputs: vec![Output {
-            kind: OutputKind::Location(0),
-            ty: Ty::V(Scalar::I32, 2),
-        }],
-        local_size: [1, 1, 1],
-        types: vec![],
-        privates: vec![],
-        workgroup_bytes: 0,
-        buffers: vec![],
-        push_bytes: 8,
-        descriptor_arrays: vec![],
-        ray_query_arrays: vec![],
-        incoming_ray_payload: None,
-        incoming_callable_data: None,
-        has_explicit_rt_storage_classes: false,
-        body: vec![],
-    };
-    let z = ps.new_value(Ty::I32);
-    let pk = ps.new_value(Ty::V(Scalar::I32, 2));
-    ps.body.push(Node::Inst(Inst { result: Some(z), op: Op::Const(0) }));
-    ps.body.push(Node::Inst(Inst { result: Some(pk), op: Op::Load(Space::Push, z) }));
-    ps.body.push(Node::Inst(Inst { result: None, op: Op::Export(vec![pk]) }));
-    ps.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
-    ps
-}
-
-/// Build the internal GFX12 MRT RB fast-clear vertex and fragment GIR functions
-/// for `num_outputs` (`2..=4`) color targets.
-/// - VS push layout (`4 B` at offset `0`): `f32` depth clear value (fits in 1 inline SGPR)
-/// - PS push layout (packed sequentially in `0..64` B):
-///   - `(fp16_mask & (1 << i)) != 0`: `Ty::V(I32, 2)` (`8 B` pre-packed `[rg_f16, ba_f16]`)
-///   - else if `(single_ch_mask & (1 << i)) != 0`: `Ty::I32` (`4 B` scalar clear word)
-///   - else: `Ty::V(F32, 4)` (`16 B` full color clear)
-#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
-pub(crate) fn build_fast_clear_mrt_gir(
-    num_outputs: usize,
-    fp16_mask: u8,
-    single_ch_mask: u8,
-) -> (atrium_gir::Function, atrium_gir::Function) {
-    use atrium_gir::{Function, Inst, Node, Op, Output, OutputKind, Scalar, Space, Stage, Ty};
-
-    assert!((2..=4).contains(&num_outputs), "MRT fast clear expects 2..=4 outputs");
-    let vs = build_fast_clear_vs_gir(0);
-    let mut outputs = Vec::with_capacity(num_outputs);
-    let mut push_offs = Vec::with_capacity(num_outputs);
-    let mut push_off = 0u32;
-    for i in 0..num_outputs {
-        let bit = 1u8 << (i as u8);
-        let (ty, sz) = if (fp16_mask & bit) != 0 {
-            (Ty::V(Scalar::I32, 2), 8u32)
-        } else if (single_ch_mask & bit) != 0 {
-            (Ty::I32, 4u32)
-        } else {
-            (Ty::V(Scalar::F32, 4), 16u32)
-        };
-        outputs.push(Output {
-            kind: OutputKind::Location(i as u32),
-            ty,
-        });
-        push_offs.push((push_off, ty));
-        push_off += sz;
-    }
-    let mut ps = Function {
-        name: format!("atrium_fast_clear_mrt{num_outputs}_ps"),
-        stage: Stage::Fragment,
-        inputs: vec![],
-        outputs,
-        local_size: [1, 1, 1],
-        types: vec![],
-        privates: vec![],
-        workgroup_bytes: 0,
-        buffers: vec![],
-        push_bytes: push_off,
-        descriptor_arrays: vec![],
-        ray_query_arrays: vec![],
-        incoming_ray_payload: None,
-        incoming_callable_data: None,
-        has_explicit_rt_storage_classes: false,
-        body: vec![],
-    };
-    let mut cols = Vec::with_capacity(num_outputs);
-    for (byte_off, ty) in push_offs {
-        let off = ps.new_value(Ty::I32);
-        let col = ps.new_value(ty);
-        ps.body.push(Node::Inst(Inst { result: Some(off), op: Op::Const(byte_off) }));
-        ps.body.push(Node::Inst(Inst { result: Some(col), op: Op::Load(Space::Push, off) }));
-        cols.push(col);
-    }
-    ps.body.push(Node::Inst(Inst { result: None, op: Op::Export(cols) }));
-    ps.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
-    (vs, ps)
 }
 
 #[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
@@ -1106,21 +734,6 @@ fn encode_clear_color_pixel(kind: super::direct_wave_a::DirectImageKind, clear_w
             ..
         } => u32_words[0].to_le_bytes().to_vec(),
         _ => encode_color_pixel(kind, clear_words.map(f32::from_bits)),
-    }
-}
-
-fn rp_preclear_layer_range(
-    multiview: bool,
-    view_index: u32,
-    array_layers: u32,
-    single_layer_clear: bool,
-) -> std::ops::Range<u32> {
-    if multiview {
-        view_index..view_index + 1
-    } else if single_layer_clear {
-        0..1
-    } else {
-        0..array_layers.max(1)
     }
 }
 
@@ -11401,6 +11014,10 @@ mod hw {
             1
         }
 
+        fn profile(&self) -> aqueduct_gpu::BackendProfile {
+            aqueduct_gpu::BackendProfile::for_backend(BACKEND_ID, true)
+        }
+
         fn allocate_memory(&self, _size: u64, _mem_type_index: u8) -> [u8; 32] {
             [0; 32]
         }
@@ -18021,24 +17638,6 @@ pub(crate) fn resolve_view_desc_format(
         ) if aspect_mask == 0 || (aspect_mask & 2) != 0 => Some(CmdImageFormat::D32Sfloat),
         _ => None,
     }
-}
-
-pub(crate) fn compute_mrt_remap(
-    color_ids: &[Option<aqueduct_gpu::ids::ResourceId>],
-) -> ([u8; 4], Vec<usize>) {
-    if !color_ids.iter().any(Option::is_none) {
-        return ([0, 1, 2, 3], (0..color_ids.len().min(4)).collect());
-    }
-    let mut remap = [0xffu8; 4];
-    let mut active_slots = Vec::with_capacity(4);
-    for (orig, cid_opt) in color_ids.iter().enumerate().take(4) {
-        if cid_opt.is_some() {
-            let phys = active_slots.len() as u8;
-            remap[orig] = phys;
-            active_slots.push(orig);
-        }
-    }
-    (remap, active_slots)
 }
 
 pub(crate) fn compact_blend_attachments(

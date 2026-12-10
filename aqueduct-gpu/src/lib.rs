@@ -53,7 +53,11 @@ pub mod opcodes;
 pub mod payloads;
 pub mod pipeline;
 
-pub use backends::{BackendId, GpuVendor};
+pub use backends::{
+    BackendId, BackendProfile, GpuVendor,
+    DEPTH_FMT_D16_UNORM, DEPTH_FMT_D24_UNORM_S8_UINT, DEPTH_FMT_D32_SFLOAT,
+    DEPTH_FMT_D32_SFLOAT_S8_UINT, MAX_PROFILE_ARCH_NAME_BYTES, MAX_PROFILE_IR_SUMMARY_BYTES,
+};
 pub use frame::{
     FrameBuilder, FrameDecoder, FrameDecodeError,
     FrameBodyError,

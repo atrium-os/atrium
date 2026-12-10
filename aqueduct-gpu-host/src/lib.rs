@@ -90,6 +90,7 @@ pub mod shader_validator;
 pub mod software;
 pub mod tier2_backend;
 pub mod tier2_registry;
+pub mod tier3_common;
 pub mod tier3_rdna4;
 
 pub use backend::{Backend, SoftwareBackend, StubBackend};

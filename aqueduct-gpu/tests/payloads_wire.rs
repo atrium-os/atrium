@@ -42,6 +42,7 @@ fn handshake_response_roundtrip() {
             | HandshakeResponse::CAPS_COMPOSITION,
         max_frame_bytes: 1 << 20,
         max_fences_inflight: 64,
+        profile: None,
     };
     let r: HandshakeResponse = roundtrip(&p);
     assert_eq!(r.backend.vendor, GpuVendor::Apple);
@@ -446,6 +447,7 @@ fn wave6_capability_bits_and_query_pool_payloads_roundtrip() {
             | HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT,
         max_frame_bytes: 1 << 20,
         max_fences_inflight: 32,
+        profile: None,
     };
     let hs_back: HandshakeResponse = roundtrip(&hs);
     assert_eq!(hs_back.caps, hs.caps);
@@ -730,6 +732,7 @@ fn wave7_capability_bits_and_image_samples_roundtrip() {
             | HandshakeResponse::CAPS_SHADER_I64_F16,
         max_frame_bytes: 1 << 20,
         max_fences_inflight: 32,
+        profile: None,
     };
     let hs_back: HandshakeResponse = roundtrip(&hs);
     assert_eq!(hs_back.caps, hs.caps);
@@ -973,6 +976,7 @@ fn wave8a_capability_bits_and_frame_ops_roundtrip() {
             | HandshakeResponse::CAPS_EXTENDED_CMDS,
         max_frame_bytes: 1 << 20,
         max_fences_inflight: 32,
+        profile: None,
     };
     let hs_back: HandshakeResponse = roundtrip(&hs);
     assert_eq!(hs_back.caps, hs.caps);
@@ -1332,6 +1336,7 @@ fn wave9a_capability_bits_and_image_formats_roundtrip() {
             | HandshakeResponse::CAPS_MULTIVIEW_SUBPASS,
         max_frame_bytes: 1 << 20,
         max_fences_inflight: 32,
+        profile: None,
     };
     let hs_back: HandshakeResponse = roundtrip(&hs);
     assert_eq!(hs_back.caps, hs.caps);
@@ -1748,4 +1753,29 @@ fn wave9a_hostile_truncated_oversized_and_overflow_wire_decode() {
         }),
         Err(FrameDecodeError::InvalidLength { length: 65, .. })
     ));
+}
+
+#[test]
+fn handshake_response_profile_roundtrip_and_sanitize() {
+    use aqueduct_gpu::{
+        BackendProfile, DEPTH_FMT_D16_UNORM, DEPTH_FMT_D24_UNORM_S8_UINT, DEPTH_FMT_D32_SFLOAT,
+    };
+    let intel = BackendProfile {
+        subgroup_size: 16,
+        max_vgprs: 128,
+        depth_formats: DEPTH_FMT_D16_UNORM | DEPTH_FMT_D32_SFLOAT | DEPTH_FMT_D24_UNORM_S8_UINT,
+        va_bits: 48,
+        arch_name: "Intel Xe2".into(),
+        ir_summary: "; Intel Xe2 GIR executable".into(),
+    };
+    let hs = HandshakeResponse {
+        protocol_version: 1,
+        backend: BackendId::new(GpuVendor::Intel, 20),
+        caps: HandshakeResponse::CAPS_FULL_GRAPHICS,
+        max_frame_bytes: 1 << 20,
+        max_fences_inflight: 16,
+        profile: Some(intel.clone()),
+    };
+    let back: HandshakeResponse = roundtrip(&hs);
+    assert_eq!(back.resolved_profile(), intel);
 }

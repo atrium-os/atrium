@@ -29,6 +29,7 @@ use std::fmt;
 pub mod build;
 pub mod interp;
 pub mod passes;
+pub mod target;
 pub mod verify;
 
 /// An SSA value.

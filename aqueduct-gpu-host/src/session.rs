@@ -516,6 +516,7 @@ impl Session {
             caps: self.backend.caps(),
             max_frame_bytes: self.backend.max_frame_bytes(),
             max_fences_inflight: self.backend.max_fences_inflight(),
+            profile: Some(self.backend.profile()),
         };
         self.send_response(OP_GPU_HANDSHAKE, &resp)?;
         self.handshake_done = true;

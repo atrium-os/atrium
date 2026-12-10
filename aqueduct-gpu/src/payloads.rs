@@ -68,6 +68,9 @@ pub struct HandshakeResponse {
     pub max_frame_bytes: u32,
     /// Maximum number of concurrent in-flight fences.
     pub max_fences_inflight: u32,
+    /// Optional explicit target profile (subgroup size, depth formats, VA bits, arch labels).
+    #[serde(default)]
+    pub profile: Option<crate::backends::BackendProfile>,
 }
 
 impl HandshakeResponse {
@@ -144,6 +147,18 @@ impl HandshakeResponse {
     /// Host supports multiview render passes (`FrameOp::SetViewIndex`) and GPU events
     /// (`FrameOp::SetEvent`, `FrameOp::ResetEvent`, `FrameOp::WaitEvents`).
     pub const CAPS_MULTIVIEW_SUBPASS:     u64 = 1 << 25;
+
+    /// Resolve the effective [`BackendProfile`] from [`Self::profile`] (sanitized)
+    /// or synthesize the default profile for [`Self::backend`] and [`Self::caps`].
+    pub fn resolved_profile(&self) -> crate::backends::BackendProfile {
+        match &self.profile {
+            Some(p) => p.sanitized(),
+            None => crate::backends::BackendProfile::for_backend(
+                self.backend,
+                (self.caps & Self::CAPS_FULL_GRAPHICS) != 0,
+            ),
+        }
+    }
 }
 
 // ───── Memory regions ─────────────────────────────────────────────

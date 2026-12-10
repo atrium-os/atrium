@@ -612,6 +612,11 @@ impl Backend for RoutingBackend {
             .map(|b| self.t2.caps() & b.caps())
             .unwrap_or_else(|| self.t2.caps())
     }
+    fn profile(&self) -> aqueduct_gpu::BackendProfile {
+        self.t3_snapshot()
+            .map(|b| b.profile())
+            .unwrap_or_else(|| self.t2.profile())
+    }
     fn max_frame_bytes(&self) -> u32 {
         self.t3_snapshot()
             .map(|b| self.t2.max_frame_bytes().min(b.max_frame_bytes()))

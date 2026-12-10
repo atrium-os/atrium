@@ -66,6 +66,7 @@ fn handshake_negotiates_protocol_version() {
                 | HandshakeResponse::CAPS_SHARE_SURFACE,
             max_frame_bytes: 1 << 20,
             max_fences_inflight: 64,
+            profile: None,
         });
         host
     });
@@ -91,6 +92,7 @@ fn allocate_memory_returns_host_token() {
             caps: 0,
             max_frame_bytes: 4096,
             max_fences_inflight: 16,
+            profile: None,
         });
 
         // Memory create.
@@ -128,7 +130,7 @@ fn fire_and_forget_image_create_does_not_block() {
         host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
             protocol_version: PROTOCOL_VERSION,
             backend: BackendId::new(GpuVendor::AtriumGpu, 1),
-            caps: 0, max_frame_bytes: 4096, max_fences_inflight: 16,
+            caps: 0, max_frame_bytes: 4096, max_fences_inflight: 16, profile: None,
         });
 
         // We should receive an image-create with NO response expected.
@@ -163,7 +165,7 @@ fn submit_frame_then_wait_fence() {
         host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
             protocol_version: PROTOCOL_VERSION,
             backend: BackendId::new(GpuVendor::AtriumGpu, 1),
-            caps: 0, max_frame_bytes: 1 << 16, max_fences_inflight: 16,
+            caps: 0, max_frame_bytes: 1 << 16, max_fences_inflight: 16, profile: None,
         });
 
         // Fence create (fire-and-forget).
@@ -209,7 +211,7 @@ fn shader_resolve_miss_propagates_as_error() {
         host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
             protocol_version: PROTOCOL_VERSION,
             backend: BackendId::new(GpuVendor::AtriumGpu, 1),
-            caps: 0, max_frame_bytes: 4096, max_fences_inflight: 16,
+            caps: 0, max_frame_bytes: 4096, max_fences_inflight: 16, profile: None,
         });
 
         let req = host.recv_message().unwrap();
@@ -247,7 +249,7 @@ fn async_event_arrives_during_request_then_via_recv_event() {
         host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
             protocol_version: PROTOCOL_VERSION,
             backend: BackendId::new(GpuVendor::AtriumGpu, 1),
-            caps: 0, max_frame_bytes: 4096, max_fences_inflight: 16,
+            caps: 0, max_frame_bytes: 4096, max_fences_inflight: 16, profile: None,
         });
 
         // Receive memory-create request. BEFORE replying, fire an
@@ -298,7 +300,7 @@ fn protocol_mismatch_surfaces_error() {
         host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
             protocol_version: 999,
             backend: BackendId::new(GpuVendor::Software, 0),
-            caps: 0, max_frame_bytes: 0, max_fences_inflight: 0,
+            caps: 0, max_frame_bytes: 0, max_fences_inflight: 0, profile: None,
         });
         host
     });
@@ -330,6 +332,7 @@ fn bda_as_and_rt_pipeline_roundtrip() {
                 | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE,
             max_frame_bytes: 1 << 20,
             max_fences_inflight: 16,
+            profile: None,
         });
 
         let req = host.recv_message().unwrap();
@@ -415,6 +418,7 @@ fn bda_as_and_rt_pipeline_roundtrip() {
         groups: vec![],
         max_ray_recursion_depth: 1,
         state_blob: vec![],
+        robust_buffer_access: false,
     }).unwrap();
     let handles = client.get_rt_shader_group_handles(rt_id, 0, 2).unwrap();
     assert_eq!(handles.handle_size, 32);
@@ -436,6 +440,7 @@ fn regression_rt_shader_group_handles_rejects_mismatched_length() {
             caps: HandshakeResponse::CAPS_RAY_TRACING_PIPELINE,
             max_frame_bytes: 1 << 20,
             max_fences_inflight: 16,
+            profile: None,
         });
 
         let req = host.recv_message().unwrap();
@@ -476,6 +481,7 @@ fn query_pool_lifecycle_and_results_roundtrip() {
                 | HandshakeResponse::CAPS_DRAW_INDIRECT_COUNT,
             max_frame_bytes: 1 << 20,
             max_fences_inflight: 16,
+            profile: None,
         });
 
         let req = host.recv_message().unwrap();
@@ -545,6 +551,7 @@ fn query_pool_rejects_invalid_counts_and_malformed_response() {
             caps: HandshakeResponse::CAPS_GPU_QUERIES,
             max_frame_bytes: 1 << 20,
             max_fences_inflight: 16,
+            profile: None,
         });
 
         let req = host.recv_message().unwrap();
@@ -621,6 +628,7 @@ fn wave7_caps_and_image_create_samples_roundtrip() {
                 | HandshakeResponse::CAPS_SHADER_I64_F16,
             max_frame_bytes: 1 << 20,
             max_fences_inflight: 16,
+            profile: None,
         });
 
         let req1 = host.recv_message().unwrap();
@@ -689,6 +697,7 @@ fn wave8a_caps_roundtrip() {
                 | HandshakeResponse::CAPS_EXTENDED_CMDS,
             max_frame_bytes: 1 << 20,
             max_fences_inflight: 16,
+            profile: None,
         });
         host
     });
@@ -721,6 +730,7 @@ fn wave9a_caps_formats_and_frame_ops_roundtrip() {
                 | HandshakeResponse::CAPS_MULTIVIEW_SUBPASS,
             max_frame_bytes: 1 << 20,
             max_fences_inflight: 16,
+            profile: None,
         });
 
         let req_img = host.recv_message().unwrap();
@@ -825,6 +835,7 @@ fn write_and_read_buffer_chunk_across_inline_wire_limit() {
             caps: 0,
             max_frame_bytes: 1 << 16,
             max_fences_inflight: 16,
+            profile: None,
         });
 
         let mut store = vec![0u8; base_off as usize + total_len];

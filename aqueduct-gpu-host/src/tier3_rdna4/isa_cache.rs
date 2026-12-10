@@ -6,20 +6,14 @@
 
 #![cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
 
+use crate::tier3_common::isa_cache::ByteDiskCache;
 use atrium_gir::{DescriptorArrayDecl, DescriptorArrayKind, Interp, Stage};
 use atrium_rdna4_compiler::{vertex_fetch::VertexAttribute, Abi, Binary};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::ffi::CString;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-#[cfg(unix)]
-use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::unix::io::RawFd;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 const CACHE_VERSION_TAG: &[u8] = b"atrium-rdna4-isa-w39-v3";
@@ -339,95 +333,49 @@ pub(crate) struct CachedIsaHit {
 
 const RECORD_MAGIC: [u8; 4] = *b"AT12";
 
+fn byte_cache() -> &'static ByteDiskCache {
+    static BYTE_CACHE: OnceLock<ByteDiskCache> = OnceLock::new();
+    BYTE_CACHE.get_or_init(|| {
+        ByteDiskCache::new(
+            "ATRIUM_RDNA4_ISA_CACHE_DIR",
+            "ATRIUM_RDNA4_DISABLE_ISA_CACHE",
+            "/tmp/atrium-rdna4-isa-cache",
+            CACHE_VERSION_TAG,
+            MAX_MEM_ENTRIES,
+            MAX_DISK_ENTRIES,
+            MAX_ENTRY_BYTES,
+        )
+    })
+}
+
 fn mem_cache() -> &'static Mutex<HashMap<[u8; 32], CachedIsaHit>> {
     static CACHE: OnceLock<Mutex<HashMap<[u8; 32], CachedIsaHit>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[cfg(unix)]
-static CACHE_DIRFD: OnceLock<RawFd> = OnceLock::new();
-
-fn cache_disabled() -> bool {
-    std::env::var_os("ATRIUM_RDNA4_DISABLE_ISA_CACHE").is_some_and(|v| v == "1")
-}
-
-fn cache_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("ATRIUM_RDNA4_ISA_CACHE_DIR") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    PathBuf::from("/tmp/atrium-rdna4-isa-cache")
-}
-
-#[cfg(unix)]
 fn open_dirfd_path(dir: &Path) -> Option<RawFd> {
-    let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
-    let c_path = CString::new(dir.as_os_str().to_str()?).ok()?;
-    // SAFETY: `c_path` is a NUL-terminated directory path; opens it read-only
-    // with `O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW` for Capsicum-safe `*at()` ops.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if fd >= 0 {
-        Some(fd)
-    } else {
-        None
-    }
+    ByteDiskCache::open_dirfd_path(dir)
 }
 
 /// Pre-open the on-disk ISA cache directory before entering Capsicum capability mode.
 pub(crate) fn init_dirfd() {
-    if cache_disabled() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        if CACHE_DIRFD.get().is_none() {
-            if let Some(fd) = open_dirfd_path(&cache_dir()) {
-                if CACHE_DIRFD.set(fd).is_err() {
-                    // SAFETY: another thread won the race cleanly; close our duplicate fd.
-                    unsafe { libc::close(fd) };
-                }
-            }
-        }
-    }
+    byte_cache().init_dirfd();
 }
 
 fn hex_key(key: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(64);
-    for b in key {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
+    ByteDiskCache::hex_key(key)
 }
 
 pub(crate) fn compute_cache_key(kind_tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(CACHE_VERSION_TAG);
-    h.update(&(kind_tag.len() as u64).to_le_bytes());
-    h.update(kind_tag);
-    for p in parts {
-        h.update(&(p.len() as u64).to_le_bytes());
-        h.update(p);
-    }
-    h.finalize().into()
+    byte_cache().compute_key(kind_tag, parts)
 }
 
-fn decode_and_cache(key: &[u8; 32], mut file: fs::File, hint_len: usize) -> Option<CachedIsaHit> {
-    let mut buf = Vec::with_capacity(hint_len.min(MAX_ENTRY_BYTES));
-    (&mut file)
-        .take((MAX_ENTRY_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
+fn decode_and_cache(key: &[u8; 32], buf: &[u8]) -> Option<CachedIsaHit> {
     if buf.len() > MAX_ENTRY_BYTES {
         return None;
     }
-    let rec: CachedRecord = postcard::from_bytes(&buf).ok()?;
+    let rec: CachedRecord = postcard::from_bytes(buf).ok()?;
     if rec.magic != RECORD_MAGIC || rec.binary.code.is_empty() {
         return None;
     }
@@ -441,19 +389,34 @@ fn decode_and_cache(key: &[u8; 32], mut file: fs::File, hint_len: usize) -> Opti
     Some(hit)
 }
 
+fn encode_record(
+    binary: &Binary,
+    extra_u32: u32,
+    extra_u8: u8,
+    extra_bool: bool,
+) -> Option<Vec<u8>> {
+    if binary.code.is_empty() {
+        return None;
+    }
+    let rec = CachedRecord {
+        magic: RECORD_MAGIC,
+        binary: binary.into(),
+        extra_u32,
+        extra_u8,
+        extra_bool,
+    };
+    let bytes = postcard::to_stdvec(&rec).ok()?;
+    (bytes.len() <= MAX_ENTRY_BYTES).then_some(bytes)
+}
+
 pub(crate) fn lookup_dir(dir: &Path, key: &[u8; 32]) -> Option<CachedIsaHit> {
     if let Ok(guard) = mem_cache().lock() {
         if let Some(hit) = guard.get(key) {
             return Some(hit.clone());
         }
     }
-    let path = dir.join(format!("{}.bin", hex_key(key)));
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_ENTRY_BYTES as u64 {
-        return None;
-    }
-    let file = fs::File::open(&path).ok()?;
-    decode_and_cache(key, file, meta.len() as usize)
+    let bytes = byte_cache().lookup_dir_bytes(dir, key)?;
+    decode_and_cache(key, &bytes)
 }
 
 #[cfg(unix)]
@@ -463,35 +426,8 @@ pub(crate) fn lookup_dirfd(dirfd: RawFd, key: &[u8; 32]) -> Option<CachedIsaHit>
             return Some(hit.clone());
         }
     }
-    let c_name = CString::new(format!("{}.bin", hex_key(key))).ok()?;
-    // SAFETY: `c_name` is a single-component NUL-terminated filename relative to `dirfd`,
-    // opened with `O_NOFOLLOW | O_CLOEXEC`.
-    let fd = unsafe {
-        libc::openat(
-            dirfd,
-            c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: `fd` was returned by `openat` above and is owned uniquely by `file`.
-    let file = unsafe { fs::File::from_raw_fd(fd) };
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `file` holds a valid fd and `st` points to writable `libc::stat` storage.
-    if unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: `fstat` returned 0, so `st` is initialized.
-    let st = unsafe { st.assume_init() };
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-        || st.st_size < 0
-        || (st.st_size as u64) > (MAX_ENTRY_BYTES as u64)
-    {
-        return None;
-    }
-    decode_and_cache(key, file, st.st_size as usize)
+    let bytes = byte_cache().lookup_dirfd_bytes(dirfd, key)?;
+    decode_and_cache(key, &bytes)
 }
 
 fn insert_mem(key: [u8; 32], hit: CachedIsaHit) {
@@ -518,90 +454,9 @@ pub(crate) fn store_dir(
         extra_bool,
     };
     insert_mem(key, hit);
-
-    if binary.code.is_empty() {
-        return;
+    if let Some(bytes) = encode_record(binary, extra_u32, extra_u8, extra_bool) {
+        byte_cache().store_dir_bytes(dir, key, &bytes);
     }
-    let rec = CachedRecord {
-        magic: RECORD_MAGIC,
-        binary: binary.into(),
-        extra_u32,
-        extra_u8,
-        extra_bool,
-    };
-    let Ok(bytes) = postcard::to_stdvec(&rec) else {
-        return;
-    };
-    if bytes.len() > MAX_ENTRY_BYTES {
-        return;
-    }
-
-    #[cfg(unix)]
-    let mk = fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
-    #[cfg(not(unix))]
-    let mk = fs::create_dir_all(dir);
-    if mk.is_err() {
-        return;
-    }
-
-    if let Ok(rd) = fs::read_dir(dir) {
-        if rd.take(MAX_DISK_ENTRIES).count() >= MAX_DISK_ENTRIES {
-            return;
-        }
-    }
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!("tmp.{}.{}.bin", std::process::id(), seq));
-    let final_path = dir.join(format!("{}.bin", hex_key(&key)));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let Ok(mut f) = opts.open(&tmp_path) else {
-        return;
-    };
-    if f.write_all(&bytes).is_err() || f.flush().is_err() {
-        drop(f);
-        let _ = fs::remove_file(&tmp_path);
-        return;
-    }
-    drop(f);
-    if fs::rename(&tmp_path, &final_path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-}
-
-#[cfg(unix)]
-fn dirfd_at_limit(dirfd: RawFd, limit: usize) -> bool {
-    // SAFETY: `F_DUPFD_CLOEXEC` duplicates valid pre-opened `dirfd`.
-    let dup_fd = unsafe { libc::fcntl(dirfd, libc::F_DUPFD_CLOEXEC, 0) };
-    if dup_fd < 0 {
-        return false;
-    }
-    // SAFETY: `dup_fd` is a valid directory fd and ownership transfers to `fdopendir`.
-    let dirp = unsafe { libc::fdopendir(dup_fd) };
-    if dirp.is_null() {
-        // SAFETY: `fdopendir` failed, so we still own and must close `dup_fd`.
-        unsafe { libc::close(dup_fd) };
-        return false;
-    }
-    let mut count = 0usize;
-    loop {
-        // SAFETY: `dirp` is a live `DIR*` opened by `fdopendir`.
-        let ent = unsafe { libc::readdir(dirp) };
-        if ent.is_null() {
-            break;
-        }
-        count += 1;
-        if count >= limit + 2 {
-            break;
-        }
-    }
-    // SAFETY: `closedir` closes `dirp` and its underlying `dup_fd`.
-    unsafe { libc::closedir(dirp) };
-    count >= limit + 2
 }
 
 #[cfg(unix)]
@@ -620,70 +475,22 @@ pub(crate) fn store_dirfd(
         extra_bool,
     };
     insert_mem(key, hit);
-
-    if binary.code.is_empty() {
-        return;
-    }
-    let rec = CachedRecord {
-        magic: RECORD_MAGIC,
-        binary: binary.into(),
-        extra_u32,
-        extra_u8,
-        extra_bool,
-    };
-    let Ok(bytes) = postcard::to_stdvec(&rec) else {
-        return;
-    };
-    if bytes.len() > MAX_ENTRY_BYTES || dirfd_at_limit(dirfd, MAX_DISK_ENTRIES) {
-        return;
-    }
-
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let Ok(c_tmp) = CString::new(format!("tmp.{}.{}.bin", std::process::id(), seq)) else {
-        return;
-    };
-    let Ok(c_final) = CString::new(format!("{}.bin", hex_key(&key))) else {
-        return;
-    };
-
-    // SAFETY: `c_tmp` is a fresh single-segment filename opened with `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`.
-    let fd = unsafe {
-        libc::openat(
-            dirfd,
-            c_tmp.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if fd < 0 {
-        return;
-    }
-    // SAFETY: `fd` was just opened exclusively by `openat` above.
-    let mut f = unsafe { fs::File::from_raw_fd(fd) };
-    if f.write_all(&bytes).is_err() || f.flush().is_err() {
-        drop(f);
-        // SAFETY: `c_tmp` is our temporary filename inside `dirfd`.
-        unsafe { libc::unlinkat(dirfd, c_tmp.as_ptr(), 0) };
-        return;
-    }
-    drop(f);
-    // SAFETY: atomic POSIX `renameat` within pre-opened `dirfd`.
-    if unsafe { libc::renameat(dirfd, c_tmp.as_ptr(), dirfd, c_final.as_ptr()) } != 0 {
-        // SAFETY: clean up temporary file if `renameat` failed.
-        unsafe { libc::unlinkat(dirfd, c_tmp.as_ptr(), 0) };
+    if let Some(bytes) = encode_record(binary, extra_u32, extra_u8, extra_bool) {
+        byte_cache().store_dirfd_bytes(dirfd, key, &bytes);
     }
 }
 
 pub(crate) fn lookup(key: &[u8; 32]) -> Option<CachedIsaHit> {
-    if cache_disabled() {
+    if byte_cache().is_disabled() {
         return None;
     }
-    #[cfg(unix)]
-    if let Some(&dirfd) = CACHE_DIRFD.get() {
-        return lookup_dirfd(dirfd, key);
+    if let Ok(guard) = mem_cache().lock() {
+        if let Some(hit) = guard.get(key) {
+            return Some(hit.clone());
+        }
     }
-    lookup_dir(&cache_dir(), key)
+    let bytes = byte_cache().lookup_bytes(key)?;
+    decode_and_cache(key, &bytes)
 }
 
 pub(crate) fn store(
@@ -693,21 +500,26 @@ pub(crate) fn store(
     extra_u8: u8,
     extra_bool: bool,
 ) {
-    if cache_disabled() {
+    if byte_cache().is_disabled() {
         return;
     }
-    #[cfg(unix)]
-    if let Some(&dirfd) = CACHE_DIRFD.get() {
-        store_dirfd(dirfd, key, binary, extra_u32, extra_u8, extra_bool);
-        return;
+    let hit = CachedIsaHit {
+        binary: binary.clone(),
+        extra_u32,
+        extra_u8,
+        extra_bool,
+    };
+    insert_mem(key, hit);
+    if let Some(bytes) = encode_record(binary, extra_u32, extra_u8, extra_bool) {
+        byte_cache().store_bytes(key, &bytes);
     }
-    store_dir(&cache_dir(), key, binary, extra_u32, extra_u8, extra_bool);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use atrium_gir::{Function, Op};
+    use std::fs;
 
     fn sample_binary() -> Binary {
         let mut f = Function {
@@ -762,6 +574,7 @@ mod tests {
         if let Ok(mut g) = mem_cache().lock() {
             g.remove(&key);
         }
+        byte_cache().evict_mem(&key);
         let hit = lookup_dir(&dir, &key).expect("on-disk hit after mem clear");
         assert_eq!(hit.binary.code, bin.code);
         assert_eq!(hit.extra_u32, 42);
@@ -799,6 +612,7 @@ mod tests {
         if let Ok(mut g) = mem_cache().lock() {
             g.remove(&key);
         }
+        byte_cache().evict_mem(&key);
         let hit = lookup_dirfd(dirfd, &key).expect("dirfd hit after mem clear");
         assert_eq!(hit.binary.code, bin.code);
         assert_eq!(hit.extra_u32, 77);
@@ -825,6 +639,7 @@ mod tests {
         if let Ok(mut g) = mem_cache().lock() {
             g.remove(&bs_key);
         }
+        byte_cache().evict_mem(&bs_key);
         let bs_hit = lookup_dirfd(dirfd, &bs_key).expect("dirfd buf_sizes hit");
         assert!(bs_hit.binary.abi.buffer_sizes);
         assert!(bs_hit.binary.abi.descriptor_table);
