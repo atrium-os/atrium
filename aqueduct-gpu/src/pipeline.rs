@@ -60,6 +60,66 @@ pub enum VertexFormat {
     R32g32b32a32Sint = 15,
     /// `VK_FORMAT_R32G32B32A32_UINT` — 4 × u32, 16 bytes.
     R32g32b32a32Uint = 16,
+    /// `VK_FORMAT_R8_UNORM` — 1 × u8 normalized to f32, 1 byte.
+    R8Unorm         = 17,
+    /// `VK_FORMAT_R8_SNORM` — 1 × i8 normalized to f32, 1 byte.
+    R8Snorm         = 18,
+    /// `VK_FORMAT_R8_UINT` — 1 × u8 integer, 1 byte.
+    R8Uint          = 19,
+    /// `VK_FORMAT_R8_SINT` — 1 × i8 integer, 1 byte.
+    R8Sint          = 20,
+    /// `VK_FORMAT_R8G8_UNORM` — 2 × u8 normalized to f32, 2 bytes.
+    R8g8Unorm       = 21,
+    /// `VK_FORMAT_R8G8_SNORM` — 2 × i8 normalized to f32, 2 bytes.
+    R8g8Snorm       = 22,
+    /// `VK_FORMAT_R8G8_UINT` — 2 × u8 integer, 2 bytes.
+    R8g8Uint        = 23,
+    /// `VK_FORMAT_R8G8_SINT` — 2 × i8 integer, 2 bytes.
+    R8g8Sint        = 24,
+    /// `VK_FORMAT_R8G8B8A8_SNORM` — 4 × i8 normalized to f32, 4 bytes.
+    R8g8b8a8Snorm   = 25,
+    /// `VK_FORMAT_R8G8B8A8_UINT` — 4 × u8 integer, 4 bytes.
+    R8g8b8a8Uint    = 26,
+    /// `VK_FORMAT_R8G8B8A8_SINT` — 4 × i8 integer, 4 bytes.
+    R8g8b8a8Sint    = 27,
+    /// `VK_FORMAT_B8G8R8A8_UNORM` — 4 × u8 BGRA normalized to f32 RGBA, 4 bytes.
+    B8g8r8a8Unorm   = 28,
+    /// `VK_FORMAT_R16_UNORM` — 1 × u16 normalized to f32, 2 bytes.
+    R16Unorm        = 29,
+    /// `VK_FORMAT_R16_SNORM` — 1 × i16 normalized to f32, 2 bytes.
+    R16Snorm        = 30,
+    /// `VK_FORMAT_R16_UINT` — 1 × u16 integer, 2 bytes.
+    R16Uint         = 31,
+    /// `VK_FORMAT_R16_SINT` — 1 × i16 integer, 2 bytes.
+    R16Sint         = 32,
+    /// `VK_FORMAT_R16_SFLOAT` — 1 × f16, 2 bytes.
+    R16Sfloat       = 33,
+    /// `VK_FORMAT_R16G16_UNORM` — 2 × u16 normalized to f32, 4 bytes.
+    R16g16Unorm     = 34,
+    /// `VK_FORMAT_R16G16_SNORM` — 2 × i16 normalized to f32, 4 bytes.
+    R16g16Snorm     = 35,
+    /// `VK_FORMAT_R16G16_UINT` — 2 × u16 integer, 4 bytes.
+    R16g16Uint      = 36,
+    /// `VK_FORMAT_R16G16_SINT` — 2 × i16 integer, 4 bytes.
+    R16g16Sint      = 37,
+    /// `VK_FORMAT_R16G16B16_UNORM` — 3 × u16 normalized to f32, 6 bytes.
+    R16g16b16Unorm  = 38,
+    /// `VK_FORMAT_R16G16B16_SNORM` — 3 × i16 normalized to f32, 6 bytes.
+    R16g16b16Snorm  = 39,
+    /// `VK_FORMAT_R16G16B16_UINT` — 3 × u16 integer, 6 bytes.
+    R16g16b16Uint   = 40,
+    /// `VK_FORMAT_R16G16B16_SINT` — 3 × i16 integer, 6 bytes.
+    R16g16b16Sint   = 41,
+    /// `VK_FORMAT_R16G16B16_SFLOAT` — 3 × f16, 6 bytes.
+    R16g16b16Sfloat = 42,
+    /// `VK_FORMAT_R16G16B16A16_UNORM` — 4 × u16 normalized to f32, 8 bytes.
+    R16g16b16a16Unorm = 43,
+    /// `VK_FORMAT_R16G16B16A16_SNORM` — 4 × i16 normalized to f32, 8 bytes.
+    R16g16b16a16Snorm = 44,
+    /// `VK_FORMAT_R16G16B16A16_UINT` — 4 × u16 integer, 8 bytes.
+    R16g16b16a16Uint  = 45,
+    /// `VK_FORMAT_R16G16B16A16_SINT` — 4 × i16 integer, 8 bytes.
+    R16g16b16a16Sint  = 46,
 }
 
 impl VertexFormat {
@@ -70,18 +130,34 @@ impl VertexFormat {
     /// values are stored quantised.
     pub fn source_byte_size(self) -> usize {
         match self {
-            VertexFormat::R32Sfloat            => 4,
-            VertexFormat::R32g32Sfloat         => 8,
-            VertexFormat::R32g32b32Sfloat      => 12,
-            VertexFormat::R32g32b32a32Sfloat   => 16,
-            VertexFormat::R8g8b8a8Unorm        => 4,
-            VertexFormat::R16g16Sfloat         => 4,
-            VertexFormat::R16g16b16a16Sfloat   => 8,
-            VertexFormat::A2b10g10r10Unorm     => 4,
-            VertexFormat::R32Sint | VertexFormat::R32Uint => 4,
-            VertexFormat::R32g32Sint | VertexFormat::R32g32Uint => 8,
-            VertexFormat::R32g32b32Sint | VertexFormat::R32g32b32Uint => 12,
-            VertexFormat::R32g32b32a32Sint | VertexFormat::R32g32b32a32Uint => 16,
+            VertexFormat::R8Unorm | VertexFormat::R8Snorm
+            | VertexFormat::R8Uint | VertexFormat::R8Sint => 1,
+            VertexFormat::R8g8Unorm | VertexFormat::R8g8Snorm
+            | VertexFormat::R8g8Uint | VertexFormat::R8g8Sint
+            | VertexFormat::R16Unorm | VertexFormat::R16Snorm
+            | VertexFormat::R16Uint | VertexFormat::R16Sint
+            | VertexFormat::R16Sfloat => 2,
+            VertexFormat::R32Sfloat
+            | VertexFormat::R8g8b8a8Unorm | VertexFormat::R8g8b8a8Snorm
+            | VertexFormat::R8g8b8a8Uint | VertexFormat::R8g8b8a8Sint
+            | VertexFormat::B8g8r8a8Unorm
+            | VertexFormat::R16g16Unorm | VertexFormat::R16g16Snorm
+            | VertexFormat::R16g16Uint | VertexFormat::R16g16Sint
+            | VertexFormat::R16g16Sfloat
+            | VertexFormat::A2b10g10r10Unorm
+            | VertexFormat::R32Sint | VertexFormat::R32Uint => 4,
+            VertexFormat::R16g16b16Unorm | VertexFormat::R16g16b16Snorm
+            | VertexFormat::R16g16b16Uint | VertexFormat::R16g16b16Sint
+            | VertexFormat::R16g16b16Sfloat => 6,
+            VertexFormat::R32g32Sfloat
+            | VertexFormat::R16g16b16a16Unorm | VertexFormat::R16g16b16a16Snorm
+            | VertexFormat::R16g16b16a16Uint | VertexFormat::R16g16b16a16Sint
+            | VertexFormat::R16g16b16a16Sfloat
+            | VertexFormat::R32g32Sint | VertexFormat::R32g32Uint => 8,
+            VertexFormat::R32g32b32Sfloat
+            | VertexFormat::R32g32b32Sint | VertexFormat::R32g32b32Uint => 12,
+            VertexFormat::R32g32b32a32Sfloat
+            | VertexFormat::R32g32b32a32Sint | VertexFormat::R32g32b32a32Uint => 16,
         }
     }
 
@@ -97,19 +173,88 @@ impl VertexFormat {
     /// stream).
     pub fn f32_lanes(self) -> usize {
         match self {
-            VertexFormat::R32Sfloat            => 1,
-            VertexFormat::R32g32Sfloat         => 2,
-            VertexFormat::R32g32b32Sfloat      => 3,
-            VertexFormat::R32g32b32a32Sfloat   => 4,
-            VertexFormat::R8g8b8a8Unorm        => 4,
-            VertexFormat::R16g16Sfloat         => 2,
-            VertexFormat::R16g16b16a16Sfloat   => 4,
-            VertexFormat::A2b10g10r10Unorm     => 4,
-            VertexFormat::R32Sint | VertexFormat::R32Uint => 1,
-            VertexFormat::R32g32Sint | VertexFormat::R32g32Uint => 2,
-            VertexFormat::R32g32b32Sint | VertexFormat::R32g32b32Uint => 3,
-            VertexFormat::R32g32b32a32Sint | VertexFormat::R32g32b32a32Uint => 4,
+            VertexFormat::R32Sfloat
+            | VertexFormat::R32Sint | VertexFormat::R32Uint
+            | VertexFormat::R8Unorm | VertexFormat::R8Snorm
+            | VertexFormat::R8Uint | VertexFormat::R8Sint
+            | VertexFormat::R16Unorm | VertexFormat::R16Snorm
+            | VertexFormat::R16Uint | VertexFormat::R16Sint
+            | VertexFormat::R16Sfloat => 1,
+            VertexFormat::R32g32Sfloat
+            | VertexFormat::R32g32Sint | VertexFormat::R32g32Uint
+            | VertexFormat::R8g8Unorm | VertexFormat::R8g8Snorm
+            | VertexFormat::R8g8Uint | VertexFormat::R8g8Sint
+            | VertexFormat::R16g16Unorm | VertexFormat::R16g16Snorm
+            | VertexFormat::R16g16Uint | VertexFormat::R16g16Sint
+            | VertexFormat::R16g16Sfloat => 2,
+            VertexFormat::R32g32b32Sfloat
+            | VertexFormat::R32g32b32Sint | VertexFormat::R32g32b32Uint
+            | VertexFormat::R16g16b16Unorm | VertexFormat::R16g16b16Snorm
+            | VertexFormat::R16g16b16Uint | VertexFormat::R16g16b16Sint
+            | VertexFormat::R16g16b16Sfloat => 3,
+            VertexFormat::R32g32b32a32Sfloat
+            | VertexFormat::R32g32b32a32Sint | VertexFormat::R32g32b32a32Uint
+            | VertexFormat::R8g8b8a8Unorm | VertexFormat::R8g8b8a8Snorm
+            | VertexFormat::R8g8b8a8Uint | VertexFormat::R8g8b8a8Sint
+            | VertexFormat::B8g8r8a8Unorm
+            | VertexFormat::R16g16b16a16Unorm | VertexFormat::R16g16b16a16Snorm
+            | VertexFormat::R16g16b16a16Uint | VertexFormat::R16g16b16a16Sint
+            | VertexFormat::R16g16b16a16Sfloat
+            | VertexFormat::A2b10g10r10Unorm => 4,
         }
+    }
+
+    /// Decode a wire `u32` tag into a [`VertexFormat`].
+    pub fn from_u32(v: u32) -> Option<Self> {
+        Some(match v {
+            1 => Self::R32Sfloat,
+            2 => Self::R32g32Sfloat,
+            3 => Self::R32g32b32Sfloat,
+            4 => Self::R32g32b32a32Sfloat,
+            5 => Self::R8g8b8a8Unorm,
+            6 => Self::R16g16Sfloat,
+            7 => Self::R16g16b16a16Sfloat,
+            8 => Self::A2b10g10r10Unorm,
+            9 => Self::R32Sint,
+            10 => Self::R32Uint,
+            11 => Self::R32g32Sint,
+            12 => Self::R32g32Uint,
+            13 => Self::R32g32b32Sint,
+            14 => Self::R32g32b32Uint,
+            15 => Self::R32g32b32a32Sint,
+            16 => Self::R32g32b32a32Uint,
+            17 => Self::R8Unorm,
+            18 => Self::R8Snorm,
+            19 => Self::R8Uint,
+            20 => Self::R8Sint,
+            21 => Self::R8g8Unorm,
+            22 => Self::R8g8Snorm,
+            23 => Self::R8g8Uint,
+            24 => Self::R8g8Sint,
+            25 => Self::R8g8b8a8Snorm,
+            26 => Self::R8g8b8a8Uint,
+            27 => Self::R8g8b8a8Sint,
+            28 => Self::B8g8r8a8Unorm,
+            29 => Self::R16Unorm,
+            30 => Self::R16Snorm,
+            31 => Self::R16Uint,
+            32 => Self::R16Sint,
+            33 => Self::R16Sfloat,
+            34 => Self::R16g16Unorm,
+            35 => Self::R16g16Snorm,
+            36 => Self::R16g16Uint,
+            37 => Self::R16g16Sint,
+            38 => Self::R16g16b16Unorm,
+            39 => Self::R16g16b16Snorm,
+            40 => Self::R16g16b16Uint,
+            41 => Self::R16g16b16Sint,
+            42 => Self::R16g16b16Sfloat,
+            43 => Self::R16g16b16a16Unorm,
+            44 => Self::R16g16b16a16Snorm,
+            45 => Self::R16g16b16a16Uint,
+            46 => Self::R16g16b16a16Sint,
+            _ => return None,
+        })
     }
 }
 
@@ -807,9 +952,22 @@ pub struct Tier2PipelineStateBlob {
     /// True when dynamic rendering `VkPipelineRenderingCreateInfo::stencilAttachmentFormat == VK_FORMAT_UNDEFINED`.
     #[serde(default)]
     pub stencil_attachment_unused: bool,
+    /// Per-attachment bitmask from `VkPipelineColorWriteCreateInfoEXT` (`u32::MAX` = all enabled).
+    #[serde(default = "default_color_write_enable_mask")]
+    pub color_write_enable_mask: u32,
+    /// True when `VK_DYNAMIC_STATE_VERTEX_INPUT_EXT` is enabled (`vkCmdSetVertexInputEXT`).
+    #[serde(default)]
+    pub dynamic_vertex_input: bool,
+    /// `VkSpecializationInfo` overrides for the vertex shader stage.
+    #[serde(default)]
+    pub vs_spec_overrides: Vec<(u32, u32)>,
+    /// `VkSpecializationInfo` overrides for the fragment shader stage.
+    #[serde(default)]
+    pub fs_spec_overrides: Vec<(u32, u32)>,
 }
 
 fn default_sample_count() -> u32 { 1 }
+fn default_color_write_enable_mask() -> u32 { u32::MAX }
 
 #[cfg(test)]
 mod tests {

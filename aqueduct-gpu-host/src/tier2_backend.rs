@@ -2833,6 +2833,89 @@ impl Tier2Backend {
                                 .copy_from_slice(&v.to_le_bytes());
                         }
                     }
+                    aqueduct_gpu::VertexFormat::R8Unorm
+                    | aqueduct_gpu::VertexFormat::R8g8Unorm => {
+                        for (lane, &b) in src_bytes.iter().enumerate() {
+                            let v = b as f32 / 255.0;
+                            dst_bytes[lane * 4..lane * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    aqueduct_gpu::VertexFormat::R8Snorm
+                    | aqueduct_gpu::VertexFormat::R8g8Snorm
+                    | aqueduct_gpu::VertexFormat::R8g8b8a8Snorm => {
+                        for (lane, &b) in src_bytes.iter().enumerate() {
+                            let v = ((b as i8) as f32 / 127.0).max(-1.0);
+                            dst_bytes[lane * 4..lane * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    aqueduct_gpu::VertexFormat::R8Uint
+                    | aqueduct_gpu::VertexFormat::R8g8Uint
+                    | aqueduct_gpu::VertexFormat::R8g8b8a8Uint => {
+                        for (lane, &b) in src_bytes.iter().enumerate() {
+                            dst_bytes[lane * 4..lane * 4 + 4]
+                                .copy_from_slice(&(b as u32).to_le_bytes());
+                        }
+                    }
+                    aqueduct_gpu::VertexFormat::R8Sint
+                    | aqueduct_gpu::VertexFormat::R8g8Sint
+                    | aqueduct_gpu::VertexFormat::R8g8b8a8Sint => {
+                        for (lane, &b) in src_bytes.iter().enumerate() {
+                            dst_bytes[lane * 4..lane * 4 + 4]
+                                .copy_from_slice(&(b as i8 as i32).to_le_bytes());
+                        }
+                    }
+                    aqueduct_gpu::VertexFormat::B8g8r8a8Unorm => {
+                        for (lane, &idx) in [2usize, 1, 0, 3].iter().enumerate() {
+                            let v = src_bytes[idx] as f32 / 255.0;
+                            dst_bytes[lane * 4..lane * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    aqueduct_gpu::VertexFormat::R16Unorm
+                    | aqueduct_gpu::VertexFormat::R16g16Unorm
+                    | aqueduct_gpu::VertexFormat::R16g16b16Unorm
+                    | aqueduct_gpu::VertexFormat::R16g16b16a16Unorm => {
+                        for lane in 0..(packed_size / 4) {
+                            let u = u16::from_le_bytes(src_bytes[lane * 2..lane * 2 + 2].try_into().unwrap());
+                            let v = u as f32 / 65535.0;
+                            dst_bytes[lane * 4..lane * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    aqueduct_gpu::VertexFormat::R16Snorm
+                    | aqueduct_gpu::VertexFormat::R16g16Snorm
+                    | aqueduct_gpu::VertexFormat::R16g16b16Snorm
+                    | aqueduct_gpu::VertexFormat::R16g16b16a16Snorm => {
+                        for lane in 0..(packed_size / 4) {
+                            let s = i16::from_le_bytes(src_bytes[lane * 2..lane * 2 + 2].try_into().unwrap());
+                            let v = (s as f32 / 32767.0).max(-1.0);
+                            dst_bytes[lane * 4..lane * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    aqueduct_gpu::VertexFormat::R16Uint
+                    | aqueduct_gpu::VertexFormat::R16g16Uint
+                    | aqueduct_gpu::VertexFormat::R16g16b16Uint
+                    | aqueduct_gpu::VertexFormat::R16g16b16a16Uint => {
+                        for lane in 0..(packed_size / 4) {
+                            let u = u16::from_le_bytes(src_bytes[lane * 2..lane * 2 + 2].try_into().unwrap());
+                            dst_bytes[lane * 4..lane * 4 + 4].copy_from_slice(&(u as u32).to_le_bytes());
+                        }
+                    }
+                    aqueduct_gpu::VertexFormat::R16Sint
+                    | aqueduct_gpu::VertexFormat::R16g16Sint
+                    | aqueduct_gpu::VertexFormat::R16g16b16Sint
+                    | aqueduct_gpu::VertexFormat::R16g16b16a16Sint => {
+                        for lane in 0..(packed_size / 4) {
+                            let s = i16::from_le_bytes(src_bytes[lane * 2..lane * 2 + 2].try_into().unwrap());
+                            dst_bytes[lane * 4..lane * 4 + 4].copy_from_slice(&(s as i32).to_le_bytes());
+                        }
+                    }
+                    aqueduct_gpu::VertexFormat::R16Sfloat
+                    | aqueduct_gpu::VertexFormat::R16g16b16Sfloat => {
+                        for lane in 0..(packed_size / 4) {
+                            let h = u16::from_le_bytes(src_bytes[lane * 2..lane * 2 + 2].try_into().unwrap());
+                            let v = half_to_f32(h);
+                            dst_bytes[lane * 4..lane * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                    }
                 }
             }
         }
@@ -2870,6 +2953,7 @@ impl Tier2Backend {
                 "index buffer {:#x} not in backend storage",
                 bound.buffer_raw))?;
         let elem_size: usize = match bound.index_type {
+            IndexType::Uint8 => 1,
             IndexType::Uint16 => 2,
             IndexType::Uint32 => 4,
         };
@@ -2883,6 +2967,7 @@ impl Tier2Backend {
         }
         // Per-type restart sentinel value in the buffer.
         let restart_sentinel: u32 = match bound.index_type {
+            IndexType::Uint8 => 0xFF,
             IndexType::Uint16 => 0xFFFF,
             IndexType::Uint32 => 0xFFFF_FFFF,
         };
@@ -2890,6 +2975,7 @@ impl Tier2Backend {
         for i in 0..count as usize {
             let off = base + i * elem_size;
             let idx_raw: u32 = match bound.index_type {
+                IndexType::Uint8 => u32::from(src.bytes[off]),
                 IndexType::Uint16 => u16::from_le_bytes(
                     src.bytes[off..off+2].try_into().unwrap()) as u32,
                 IndexType::Uint32 => u32::from_le_bytes(

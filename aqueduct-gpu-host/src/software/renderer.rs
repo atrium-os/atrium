@@ -785,6 +785,8 @@ impl<'a> TinySkiaRenderer<'a> {
                 | FrameOp::DrawIndexedIndirectCount
                 | FrameOp::DrawMulti
                 | FrameOp::DrawMultiIndexed
+                | FrameOp::SetColorWriteEnable
+                | FrameOp::SetVertexInput
                 | FrameOp::Dispatch
                 | FrameOp::DispatchIndirect
                 | FrameOp::ClearAttachments

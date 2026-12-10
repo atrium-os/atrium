@@ -64,6 +64,7 @@ pub use frame::{
     MAX_DESCRIPTOR_ARRAY_WRITES,
     DrawIndirectCountCmd, DrawIndexedIndirectCountCmd,
     MAX_MULTI_DRAW_COUNT, MultiDrawItem, DrawMultiCmd, MultiDrawIndexedItem, DrawMultiIndexedCmd,
+    MAX_SET_VERTEX_BINDINGS, MAX_SET_VERTEX_ATTRS, SetVertexBindingItem, SetVertexAttrItem, SetVertexInputCmd,
     ResetQueryPoolCmd, WriteTimestampCmd, BeginQueryCmd, EndQueryCmd,
     CopyQueryPoolResultsCmd,
     BufferCopyRegion, CopyBufferCmd,

@@ -34,6 +34,33 @@ enum FmaMixTerm {
     One,
 }
 
+#[derive(Clone, Copy)]
+enum VertexCompKind {
+    Unorm,
+    Snorm,
+    Uint,
+    Sint,
+    Sfloat,
+}
+
+impl VertexCompKind {
+    fn from_format(fmt: crate::vertex_fetch::VertexFormat) -> Self {
+        use crate::vertex_fetch::VertexFormat as F;
+        match fmt {
+            F::R8Unorm | F::R8G8Unorm | F::R8G8B8A8Unorm | F::B8G8R8A8Unorm
+            | F::R16Unorm | F::R16G16Unorm | F::R16G16B16Unorm | F::R16G16B16A16Unorm => Self::Unorm,
+            F::R8Snorm | F::R8G8Snorm | F::R8G8B8A8Snorm
+            | F::R16Snorm | F::R16G16Snorm | F::R16G16B16Snorm | F::R16G16B16A16Snorm => Self::Snorm,
+            F::R8Uint | F::R8G8Uint | F::R8G8B8A8Uint
+            | F::R16Uint | F::R16G16Uint | F::R16G16B16Uint | F::R16G16B16A16Uint => Self::Uint,
+            F::R8Sint | F::R8G8Sint | F::R8G8B8A8Sint
+            | F::R16Sint | F::R16G16Sint | F::R16G16B16Sint | F::R16G16B16A16Sint => Self::Sint,
+            F::R16Sfloat | F::R16G16Sfloat | F::R16G16B16Sfloat | F::R16G16B16A16Sfloat => Self::Sfloat,
+            _ => unreachable!("non-packed vertex format passed to VertexCompKind::from_format"),
+        }
+    }
+}
+
 pub(crate) struct Isel<'a> {
     pub(crate) f: &'a Function,
     #[allow(dead_code)]
@@ -7141,7 +7168,7 @@ impl<'a> Isel<'a> {
                         addr_cache.insert((attr.binding, attr.stride, attr.per_instance, div), a);
                         a
                     };
-                    let (vaddr, ioff) = if attr.offset < (1 << 23) {
+                    let (vaddr, ioff) = if attr.offset < (1 << 23) - 4 {
                         (addr, attr.offset as i32)
                     } else {
                         let a = O::R(self.vreg(Class::V, 1), 0);
@@ -7232,10 +7259,13 @@ impl<'a> Isel<'a> {
                                 self.valu("V_MUL_F32", O::R(dest, c as u8), vec![O::R(dest, c as u8), O::Imm(scale)], 0);
                             }
                         }
-                        VertexFormat::R8G8B8A8Unorm => {
+                        VertexFormat::R8Unorm
+                        | VertexFormat::R8Snorm
+                        | VertexFormat::R8Uint
+                        | VertexFormat::R8Sint => {
                             let packed = O::R(self.vreg(Class::V, 1), 0);
                             self.mi.push(MI::Global {
-                                name: "GLOBAL_LOAD_B32",
+                                name: "GLOBAL_LOAD_U8",
                                 vdst: Some(packed),
                                 vaddr,
                                 saddr,
@@ -7244,18 +7274,16 @@ impl<'a> Isel<'a> {
                                 th: 0,
                                 scope: 0,
                             });
-                            let inv_255 = (1.0f32 / 255.0f32).to_bits();
-                            for c in 0..out_comps.min(4) {
-                                let byte_v = O::R(self.vreg(Class::V, 1), 0);
-                                self.valu("V_BFE_U32", byte_v, vec![packed, O::Imm(c as u32 * 8), O::Imm(8)], 0);
-                                self.valu("V_CVT_F32_U32", O::R(dest, c), vec![byte_v], 0);
-                                self.valu("V_MUL_F32", O::R(dest, c), vec![O::R(dest, c), O::Imm(inv_255)], 0);
-                            }
+                            let kind = VertexCompKind::from_format(fmt);
+                            self.decode_vertex_comp(O::R(dest, 0), packed, 0, 8, kind, true);
                         }
-                        VertexFormat::R16G16Sfloat => {
+                        VertexFormat::R8G8Unorm
+                        | VertexFormat::R8G8Snorm
+                        | VertexFormat::R8G8Uint
+                        | VertexFormat::R8G8Sint => {
                             let packed = O::R(self.vreg(Class::V, 1), 0);
                             self.mi.push(MI::Global {
-                                name: "GLOBAL_LOAD_B32",
+                                name: "GLOBAL_LOAD_U16",
                                 vdst: Some(packed),
                                 vaddr,
                                 saddr,
@@ -7264,18 +7292,139 @@ impl<'a> Isel<'a> {
                                 th: 0,
                                 scope: 0,
                             });
+                            let kind = VertexCompKind::from_format(fmt);
                             for c in 0..out_comps.min(2) {
-                                let h = if c == 0 {
-                                    packed
-                                } else {
-                                    let t = O::R(self.vreg(Class::V, 1), 0);
-                                    self.valu("V_LSHRREV_B32", t, vec![O::Imm(16), packed], 0);
-                                    t
-                                };
-                                self.mi.push(MI::Valu { name: "V_CVT_F32_F16", dst: O::R(dest, c), sdst: None, src: vec![h], neg: 0 });
+                                self.decode_vertex_comp(
+                                    O::R(dest, c),
+                                    packed,
+                                    u32::from(c) * 8,
+                                    8,
+                                    kind,
+                                    false,
+                                );
                             }
                         }
-                        VertexFormat::R16G16B16A16Sfloat => {
+                        VertexFormat::R8G8B8A8Unorm
+                        | VertexFormat::R8G8B8A8Snorm
+                        | VertexFormat::R8G8B8A8Uint
+                        | VertexFormat::R8G8B8A8Sint
+                        | VertexFormat::B8G8R8A8Unorm => {
+                            let packed = O::R(self.vreg(Class::V, 1), 0);
+                            self.mi.push(MI::Global {
+                                name: "GLOBAL_LOAD_B32",
+                                vdst: Some(packed),
+                                vaddr,
+                                saddr,
+                                data: None,
+                                ioff,
+                                th: 0,
+                                scope: 0,
+                            });
+                            let kind = VertexCompKind::from_format(fmt);
+                            let bgra = fmt == VertexFormat::B8G8R8A8Unorm;
+                            for c in 0..out_comps.min(4) {
+                                let byte_idx = if bgra { [2u32, 1, 0, 3][c as usize] } else { u32::from(c) };
+                                self.decode_vertex_comp(
+                                    O::R(dest, c),
+                                    packed,
+                                    byte_idx * 8,
+                                    8,
+                                    kind,
+                                    false,
+                                );
+                            }
+                        }
+                        VertexFormat::R16Unorm
+                        | VertexFormat::R16Snorm
+                        | VertexFormat::R16Uint
+                        | VertexFormat::R16Sint
+                        | VertexFormat::R16Sfloat => {
+                            let packed = O::R(self.vreg(Class::V, 1), 0);
+                            self.mi.push(MI::Global {
+                                name: "GLOBAL_LOAD_U16",
+                                vdst: Some(packed),
+                                vaddr,
+                                saddr,
+                                data: None,
+                                ioff,
+                                th: 0,
+                                scope: 0,
+                            });
+                            let kind = VertexCompKind::from_format(fmt);
+                            self.decode_vertex_comp(O::R(dest, 0), packed, 0, 16, kind, true);
+                        }
+                        VertexFormat::R16G16Unorm
+                        | VertexFormat::R16G16Snorm
+                        | VertexFormat::R16G16Uint
+                        | VertexFormat::R16G16Sint
+                        | VertexFormat::R16G16Sfloat => {
+                            let packed = O::R(self.vreg(Class::V, 1), 0);
+                            self.mi.push(MI::Global {
+                                name: "GLOBAL_LOAD_B32",
+                                vdst: Some(packed),
+                                vaddr,
+                                saddr,
+                                data: None,
+                                ioff,
+                                th: 0,
+                                scope: 0,
+                            });
+                            let kind = VertexCompKind::from_format(fmt);
+                            for c in 0..out_comps.min(2) {
+                                self.decode_vertex_comp(
+                                    O::R(dest, c),
+                                    packed,
+                                    u32::from(c) * 16,
+                                    16,
+                                    kind,
+                                    false,
+                                );
+                            }
+                        }
+                        VertexFormat::R16G16B16Unorm
+                        | VertexFormat::R16G16B16Snorm
+                        | VertexFormat::R16G16B16Uint
+                        | VertexFormat::R16G16B16Sint
+                        | VertexFormat::R16G16B16Sfloat => {
+                            let lo = O::R(self.vreg(Class::V, 1), 0);
+                            self.mi.push(MI::Global {
+                                name: "GLOBAL_LOAD_B32",
+                                vdst: Some(lo),
+                                vaddr,
+                                saddr,
+                                data: None,
+                                ioff,
+                                th: 0,
+                                scope: 0,
+                            });
+                            let hi = O::R(self.vreg(Class::V, 1), 0);
+                            if out_comps >= 3 {
+                                self.mi.push(MI::Global {
+                                    name: "GLOBAL_LOAD_U16",
+                                    vdst: Some(hi),
+                                    vaddr,
+                                    saddr,
+                                    data: None,
+                                    ioff: ioff + 4,
+                                    th: 0,
+                                    scope: 0,
+                                });
+                            }
+                            let kind = VertexCompKind::from_format(fmt);
+                            for c in 0..out_comps.min(3) {
+                                let (word, off, zero_ext) = if c < 2 {
+                                    (lo, u32::from(c) * 16, false)
+                                } else {
+                                    (hi, 0, true)
+                                };
+                                self.decode_vertex_comp(O::R(dest, c), word, off, 16, kind, zero_ext);
+                            }
+                        }
+                        VertexFormat::R16G16B16A16Unorm
+                        | VertexFormat::R16G16B16A16Snorm
+                        | VertexFormat::R16G16B16A16Uint
+                        | VertexFormat::R16G16B16A16Sint
+                        | VertexFormat::R16G16B16A16Sfloat => {
                             let packed = self.vreg(Class::V, 2);
                             self.mi.push(MI::Global {
                                 name: "GLOBAL_LOAD_B64",
@@ -7287,16 +7436,16 @@ impl<'a> Isel<'a> {
                                 th: 0,
                                 scope: 0,
                             });
+                            let kind = VertexCompKind::from_format(fmt);
                             for c in 0..out_comps.min(4) {
-                                let word = O::R(packed, c / 2);
-                                let h = if c % 2 == 0 {
-                                    word
-                                } else {
-                                    let t = O::R(self.vreg(Class::V, 1), 0);
-                                    self.valu("V_LSHRREV_B32", t, vec![O::Imm(16), word], 0);
-                                    t
-                                };
-                                self.mi.push(MI::Valu { name: "V_CVT_F32_F16", dst: O::R(dest, c), sdst: None, src: vec![h], neg: 0 });
+                                self.decode_vertex_comp(
+                                    O::R(dest, c),
+                                    O::R(packed, c / 2),
+                                    u32::from(c % 2) * 16,
+                                    16,
+                                    kind,
+                                    false,
+                                );
                             }
                         }
                     }
@@ -7418,6 +7567,65 @@ impl<'a> Isel<'a> {
             _ => return,
         };
         self.valu("V_AND_B32", dst, vec![dst, O::Imm(mask)], 0);
+    }
+
+    fn decode_vertex_comp(
+        &mut self,
+        dst: O,
+        word: O,
+        bit_off: u32,
+        width: u32,
+        kind: VertexCompKind,
+        already_zero_ext: bool,
+    ) {
+        match kind {
+            VertexCompKind::Uint => {
+                if already_zero_ext && bit_off == 0 {
+                    self.valu("V_MOV_B32", dst, vec![word], 0);
+                } else {
+                    self.valu("V_BFE_U32", dst, vec![word, O::Imm(bit_off), O::Imm(width)], 0);
+                }
+            }
+            VertexCompKind::Sint => {
+                self.valu("V_BFE_I32", dst, vec![word, O::Imm(bit_off), O::Imm(width)], 0);
+            }
+            VertexCompKind::Unorm => {
+                let u = if already_zero_ext && bit_off == 0 {
+                    word
+                } else {
+                    let t = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_BFE_U32", t, vec![word, O::Imm(bit_off), O::Imm(width)], 0);
+                    t
+                };
+                self.valu("V_CVT_F32_U32", dst, vec![u], 0);
+                let scale = if width == 8 { 1.0f32 / 255.0 } else { 1.0f32 / 65535.0 };
+                self.valu("V_MUL_F32", dst, vec![O::Imm(scale.to_bits()), dst], 0);
+            }
+            VertexCompKind::Snorm => {
+                let s = O::R(self.vreg(Class::V, 1), 0);
+                self.valu("V_BFE_I32", s, vec![word, O::Imm(bit_off), O::Imm(width)], 0);
+                self.valu("V_CVT_F32_I32", dst, vec![s], 0);
+                let scale = if width == 8 { 1.0f32 / 127.0 } else { 1.0f32 / 32767.0 };
+                self.valu("V_MUL_F32", dst, vec![O::Imm(scale.to_bits()), dst], 0);
+                self.valu("V_MAX_NUM_F32", dst, vec![O::Imm((-1.0f32).to_bits()), dst], 0);
+            }
+            VertexCompKind::Sfloat => {
+                let h = if bit_off == 0 {
+                    word
+                } else {
+                    let t = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_LSHRREV_B32", t, vec![O::Imm(bit_off), word], 0);
+                    t
+                };
+                self.mi.push(MI::Valu {
+                    name: "V_CVT_F32_F16",
+                    dst,
+                    sdst: None,
+                    src: vec![h],
+                    neg: 0,
+                });
+            }
+        }
     }
 
     fn sext_sub32(&mut self, v: O, ty: Ty) -> O {

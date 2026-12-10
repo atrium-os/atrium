@@ -47,6 +47,14 @@ enum Val {
         rows: u8,
         data: [ValueId; 4],
     },
+    /// Stage input variable of float matrix type (`cols` consecutive `Space::Input`
+    /// slots starting at `base_input`, each `vec<rows>` of f32, column byte stride `rows * 4`).
+    InputMat {
+        base_input: u32,
+        cols: u8,
+        rows: u8,
+        col_bytes: u32,
+    },
     /// A vertex shader's built-in output block (`gl_PerVertex`, laid out
     /// at the frontend's canonical offsets) or a lone `gl_Position`.
     Block,
@@ -441,6 +449,7 @@ impl<'a> Builder<'a> {
                 Val::Ptr(..)
                 | Val::Block
                 | Val::Mat { .. }
+                | Val::InputMat { .. }
                 | Val::Image(..)
                 | Val::Sampler(..)
                 | Val::SampledImage(..)
@@ -1406,12 +1415,23 @@ impl<'a> Builder<'a> {
                     self.vals.insert(inst.result.as_ref().unwrap().id, Val::Ptr(s, o));
                     return Ok(());
                 }
-                let (s, o) = self.ptr(base)?;
-                if *byte_offset == 0 {
-                    Val::Ptr(s, o)
+                if let Some(Val::InputMat { base_input, cols, col_bytes, .. }) =
+                    self.vals.get(&base.id).copied()
+                {
+                    let col = *byte_offset / col_bytes;
+                    let rem = *byte_offset % col_bytes;
+                    if col >= u32::from(cols) {
+                        return malformed("InputMat column index out of range");
+                    }
+                    Val::Ptr(Space::Input(base_input + col), self.konst(rem, Ty::I32))
                 } else {
-                    let k = self.konst(*byte_offset, Ty::I32);
-                    Val::Ptr(s, self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, o, k)))
+                    let (s, o) = self.ptr(base)?;
+                    if *byte_offset == 0 {
+                        Val::Ptr(s, o)
+                    } else {
+                        let k = self.konst(*byte_offset, Ty::I32);
+                        Val::Ptr(s, self.emit(r, Ty::I32, Op::Bin(BinOp::IAdd, o, k)))
+                    }
                 }
             }
             S::PtrOffsetDynamic { base, index, stride } => {
@@ -1498,6 +1518,25 @@ impl<'a> Builder<'a> {
                             }),
                         };
                         Val::V(self.emit(r, t, Op::Extract(tex, 0)))
+                    } else if matches!(&inst.op, S::Load(_))
+                        && matches!(self.vals.get(&p.id), Some(Val::InputMat { .. }))
+                    {
+                        let Some(Val::InputMat { base_input, cols, rows, .. }) =
+                            self.vals.get(&p.id).copied()
+                        else {
+                            unreachable!();
+                        };
+                        let zero = self.konst(0, Ty::I32);
+                        let col_ty = Ty::V(Scalar::F32, rows);
+                        let mut data = [ValueId(0); 4];
+                        for c in 0..u32::from(cols) {
+                            data[c as usize] = self.emit(
+                                r,
+                                col_ty,
+                                Op::Load(Space::Input(base_input + c), zero),
+                            );
+                        }
+                        Val::Mat { cols, rows, data }
                     } else {
                         let (s, o) = self.ptr(p)?;
                         if let Some((cols, rows, spv::VecElement::F32)) =
@@ -2461,6 +2500,34 @@ impl<'a> Builder<'a> {
             let Some(vi) = m.vertex_inputs.iter().find(|v| v.offset == *off) else {
                 return malformed(format!("input at byte offset {off} has no location"));
             };
+            if let Some((cols, rows, spv::VecElement::F32)) = vi.ty.matrix_shape() {
+                let col_ty = Ty::V(Scalar::F32, rows);
+                let interp = if vi.flat {
+                    Interp::Flat
+                } else if vi.noperspective {
+                    Interp::NoPerspective
+                } else {
+                    Interp::Smooth
+                };
+                let base_input = self.out.inputs.len() as u32;
+                for c in 0..u32::from(cols) {
+                    self.out.inputs.push(Input {
+                        location: vi.location + c,
+                        ty: col_ty,
+                        interp,
+                    });
+                }
+                self.vals.insert(
+                    *vid,
+                    Val::InputMat {
+                        base_input,
+                        cols,
+                        rows,
+                        col_bytes: u32::from(rows) * 4,
+                    },
+                );
+                continue;
+            }
             let ty = map_ty(&vi.ty)?;
             let interp = if vi.flat || ty.scalar() != Scalar::F32 {
                 Interp::Flat

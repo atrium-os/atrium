@@ -1119,13 +1119,16 @@ mod hw {
         PendingQueryWrites,
     };
     use super::super::direct_wave_a::{
-        alloc_push_ring_offset, build_as_from_entry_with_pointers, build_detile_64kb_2d_8bpp_spv,
-        build_detile_64kb_2d_spv, build_graphics_pipeline_state_with_kill,
+        alloc_push_ring_offset, apply_color_write_enable_mask, apply_vs_bin_to_graphics_state,
+        build_as_from_entry_with_pointers, build_detile_64kb_2d_8bpp_spv,
+        build_detile_64kb_2d_spv, build_graphics_pipeline_state_dynamic_vs,
+        build_graphics_pipeline_state_with_kill,
         build_msaa4x_resolve_compute_spv, build_ps_user_sgprs_with_push,
         build_retile_64kb_2d_8bpp_spv, build_retile_64kb_2d_spv, build_sampler_desc_from_payload,
         build_vs_user_sgprs_with_push, blend_blit_z_slices, choose_buffer_slab_tier,
         choose_rt_trace_rays_local_size, clip_clear_rect, compute_blit_z_sample,
-        compute_image_footprint, convert_vertex_attributes, decode_trace_rays_indirect2_cmd,
+        compute_image_footprint, convert_vertex_attributes, convert_vertex_input_and_divisors,
+        decode_trace_rays_indirect2_cmd,
         decode_trace_rays_indirect_dims, effective_callable_sbt_size,
         estimate_as_build_sizes,
         execute_blit_region_pixels_filtered, extract_static_depth_bias, gir_uses_kill_in_func,
@@ -1173,8 +1176,8 @@ mod hw {
             DrawIndexedIndirectCmd, DrawIndexedIndirectCountCmd, DrawIndirectCountCmd,
             DrawMultiCmd, DrawMultiIndexedCmd, EndQueryCmd,
             FrameDecoder, ResetEventCmd, ResetQueryPoolCmd, ResolveImageCmd, SetBlendConstantsCmd,
-            SetEventCmd, SetViewIndexCmd, SetViewportCmd, TraceRaysCmd, TraceRaysIndirect2Cmd,
-            TraceRaysIndirectCmd, UpdateBufferCmd,
+            SetEventCmd, SetVertexInputCmd, SetViewIndexCmd, SetViewportCmd, TraceRaysCmd,
+            TraceRaysIndirect2Cmd, TraceRaysIndirectCmd, UpdateBufferCmd,
             WaitEventsCmd, WriteAccelerationStructuresPropertiesCmd, WriteTimestampCmd,
             MAX_UPDATE_BUFFER_BYTES, MAX_WAIT_EVENTS,
         },
@@ -1186,6 +1189,7 @@ mod hw {
             QueryPoolResultsResponse, QueryType, RtPipelineCreatePayload, SamplerCreatePayload,
             WireImageViewType, MAX_QUERY_POOL_COUNT,
         },
+        pipeline::{VertexAttributeDesc, VertexBindingDesc, VertexInputState},
         Tier2ComputeStateBlob, Tier2PipelineStateBlob,
     };
     use atrium_gir::build::build as gir_build;
@@ -1648,6 +1652,35 @@ mod hw {
         ps_wave64_safe: bool,
     }
 
+    struct CompiledVsVariant {
+        _code_bo: Option<Bo<'static>>,
+        vs_va: u64,
+        vs_abi: Abi,
+        vs_vgprs: u32,
+        vs_lds_bytes: u32,
+        vs_scratch: bool,
+        vs_scratch_dwords: u32,
+        vs_export_count: u8,
+        varyings: Vec<atrium_rdna4_cmd::graphics::VaryingDesc>,
+        vs_base_vertex_sgpr_offset: Option<u8>,
+        vs_draw_index_sgpr_offset: Option<u8>,
+        vs_view_index_sgpr_offset: Option<u8>,
+    }
+
+    impl CompiledVsVariant {
+        fn apply_to_state(&self, state: &mut GraphicsPipelineState) {
+            state.vs_va = self.vs_va;
+            state.vs_vgprs = self.vs_vgprs;
+            state.vs_lds_bytes = self.vs_lds_bytes;
+            state.vs_scratch = self.vs_scratch;
+            state.vs_export_count = self.vs_export_count;
+            state.varyings = self.varyings.clone();
+            state.vs_base_vertex_sgpr_offset = self.vs_base_vertex_sgpr_offset;
+            state.vs_draw_index_sgpr_offset = self.vs_draw_index_sgpr_offset;
+            state.vs_view_index_sgpr_offset = self.vs_view_index_sgpr_offset;
+        }
+    }
+
     struct FastClearPipeline {
         _vs_bo: Option<Bo<'static>>,
         _ps_bo: Option<Bo<'static>>,
@@ -1669,16 +1702,25 @@ mod hw {
         vs_abi: Abi,
         ps_abi: Abi,
         vs_scratch_dwords: u32,
+        vs_spirv: Vec<u8>,
+        vs_spec_overrides: Vec<(u32, u32)>,
+        vs_func: Option<atrium_gir::Function>,
+        ps_primitive_id: bool,
+        fs_ps_inputs: Vec<(u32, atrium_gir::Interp)>,
         fs_spirv: Vec<u8>,
+        fs_spec_overrides: Vec<(u32, u32)>,
         fs_func: Option<atrium_gir::Function>,
         fs_f32_output_mask: u8,
         fs_variants: HashMap<(u8, bool, bool, [u8; 4]), CompiledFsVariant>,
+        vs_variants: HashMap<Vec<vertex_fetch::VertexAttribute>, CompiledVsVariant>,
         base_state: GraphicsPipelineState,
         static_depth_bias: Option<DepthBiasState>,
         legacy_mode: Option<GraphicsVertexMode>,
         vertex_attrs: Vec<vertex_fetch::VertexAttribute>,
         depth_attachment_unused: bool,
         stencil_attachment_unused: bool,
+        color_write_enable_mask: u32,
+        dynamic_vertex_input: bool,
     }
 
     struct DirectAs {
@@ -4683,6 +4725,7 @@ mod hw {
         vs_base_vertex_sgpr_offset: Option<u8>,
         last_base_vertex: u32,
         vb_bindings: Vec<u32>,
+        vertex_attrs: Vec<vertex_fetch::VertexAttribute>,
         last_verified_bounds: Option<(u32, u32, u32, u32, bool, i32)>,
     }
 
@@ -5990,13 +6033,9 @@ mod hw {
                             vertex_offset,
                         );
                         if !(wave29_opt_enabled() && last_bounds == Some(bounds_key)) {
-                            let p = st
-                                .graphics_pipelines
-                                .get(&gid)
-                                .ok_or("bound graphics pipeline disappeared")?;
                             let cached_ref = rp.cached_draw.as_ref().expect("checked cached_draw");
                             validate_draw_vertex_bounds(
-                                &p.vertex_attrs,
+                                &cached_ref.vertex_attrs,
                                 &cached_ref.vb_bindings,
                                 bound_vbs,
                                 base_vertex,
@@ -6100,7 +6139,19 @@ mod hw {
                     }
                 }
             }
-            let (vs_abi, ps_abi, vs_scratch_dwords, fs_f32_output_mask, mut gfx_state, static_depth_bias, vertex_attrs, depth_unused, stencil_unused) = {
+            let (
+                mut vs_abi,
+                ps_abi,
+                mut vs_scratch_dwords,
+                fs_f32_output_mask,
+                mut gfx_state,
+                static_depth_bias,
+                mut vertex_attrs,
+                depth_unused,
+                stencil_unused,
+                static_cwe_mask,
+                dynamic_vertex_input,
+            ) = {
                 let p = st
                     .graphics_pipelines
                     .get(&gid)
@@ -6115,8 +6166,84 @@ mod hw {
                     p.vertex_attrs.clone(),
                     p.depth_attachment_unused,
                     p.stencil_attachment_unused,
+                    p.color_write_enable_mask,
+                    p.dynamic_vertex_input,
                 )
             };
+            if dynamic_vertex_input {
+                let active_attrs = rp.dyn_state.vertex_input.clone().unwrap_or_default();
+                let cached_vs = {
+                    let p = st
+                        .graphics_pipelines
+                        .get(&gid)
+                        .ok_or("bound graphics pipeline disappeared")?;
+                    p.vs_variants.get(&active_attrs).map(|v| {
+                        v.apply_to_state(&mut gfx_state);
+                        (v.vs_abi.clone(), v.vs_scratch_dwords)
+                    })
+                };
+                match cached_vs {
+                    Some((v_abi, v_scratch)) => {
+                        vs_abi = v_abi;
+                        vs_scratch_dwords = v_scratch;
+                    }
+                    None => {
+                        let (vs_spirv, vs_spec_overrides, cached_vs_func, fs_ps_inputs, ps_primitive_id) = {
+                            let p = st
+                                .graphics_pipelines
+                                .get(&gid)
+                                .ok_or("bound graphics pipeline disappeared")?;
+                            (
+                                p.vs_spirv.clone(),
+                                p.vs_spec_overrides.clone(),
+                                p.vs_func.clone(),
+                                p.fs_ps_inputs.clone(),
+                                p.ps_primitive_id,
+                            )
+                        };
+                        let want_w31_spill = rt_wave31_bvh_spill_enabled();
+                        let want_inline_push = inline_push_enabled();
+                        let (vs_bin, _) = compile_or_lookup_vs(
+                            &vs_spirv,
+                            &vs_spec_overrides,
+                            cached_vs_func.as_ref(),
+                            &active_attrs,
+                            ps_primitive_id,
+                            want_w31_spill,
+                            want_inline_push,
+                        )?;
+                        let (vs_bo, vs_va) = st.alloc_exec_code(&vs_bin.code)?;
+                        apply_vs_bin_to_graphics_state(
+                            &mut gfx_state,
+                            vs_va,
+                            &vs_bin,
+                            &fs_ps_inputs,
+                        )?;
+                        vs_abi = vs_bin.abi.clone();
+                        vs_scratch_dwords = vs_bin.scratch_dwords;
+                        if let Some(p) = st.graphics_pipelines.get_mut(&gid) {
+                            p.vs_variants.insert(
+                                active_attrs.clone(),
+                                CompiledVsVariant {
+                                    _code_bo: vs_bo,
+                                    vs_va,
+                                    vs_abi: vs_bin.abi,
+                                    vs_vgprs: gfx_state.vs_vgprs,
+                                    vs_lds_bytes: gfx_state.vs_lds_bytes,
+                                    vs_scratch: gfx_state.vs_scratch,
+                                    vs_scratch_dwords: vs_bin.scratch_dwords,
+                                    vs_export_count: gfx_state.vs_export_count,
+                                    varyings: gfx_state.varyings.clone(),
+                                    vs_base_vertex_sgpr_offset: gfx_state.vs_base_vertex_sgpr_offset,
+                                    vs_draw_index_sgpr_offset: gfx_state.vs_draw_index_sgpr_offset,
+                                    vs_view_index_sgpr_offset: gfx_state.vs_view_index_sgpr_offset,
+                                },
+                            );
+                        }
+                    }
+                }
+                vertex_attrs = active_attrs;
+            }
             let (mrt_remap, active_slots) = super::compute_mrt_remap(&rp.color_ids);
             let mut fp16_mask = 0u8;
             for (phys, &orig) in active_slots.iter().enumerate() {
@@ -6132,6 +6259,12 @@ mod hw {
                     }
                 }
             }
+            let cwe_mask = rp.dyn_state.color_write_enable_mask.unwrap_or(static_cwe_mask);
+            apply_color_write_enable_mask(
+                &mut gfx_state.blend_attachments,
+                rp.color_ids.len(),
+                cwe_mask,
+            );
             if mrt_remap != [0, 1, 2, 3] {
                 gfx_state.blend_attachments = super::compact_blend_attachments(
                     &gfx_state.blend_attachments,
@@ -6152,19 +6285,21 @@ mod hw {
             let (ps_va, ps_vgprs, ps_lds_bytes, ps_scratch, ps_scratch_dwords, ps_wave64_safe) = match cached_variant {
                 Some(v) => v,
                 None => {
-                    let (cached_fs_func, fs_spirv) = {
+                    let (cached_fs_func, fs_spirv, fs_spec_overrides) = {
                         let p = st
                             .graphics_pipelines
                             .get(&gid)
                             .ok_or("bound graphics pipeline disappeared")?;
-                        (p.fs_func.clone(), p.fs_spirv.clone())
+                        (p.fs_func.clone(), p.fs_spirv.clone(), p.fs_spec_overrides.clone())
                     };
                     let want_w31_spill = rt_wave31_bvh_spill_enabled();
                     let want_inline_push = inline_push_enabled();
+                    let fs_spec_key = encode_spec_overrides_key(&fs_spec_overrides);
                     let fs_key = isa_cache::compute_cache_key(
-                        b"graphics-fs-v12",
+                        b"graphics-fs-v13",
                         &[
                             &fs_spirv,
+                            &fs_spec_key,
                             &[
                                 fp16_mask,
                                 u8::from(want_ps_wave64),
@@ -6180,7 +6315,7 @@ mod hw {
                     } else {
                         let fs_func = match cached_fs_func {
                             Some(f) => f,
-                            None => compile_spirv_to_gir(&fs_spirv)?,
+                            None => compile_spirv_to_gir_with_spec(&fs_spirv, &fs_spec_overrides)?,
                         };
                         let bin = compile_rdna4_with_fp16(
                             &fs_func,
@@ -6394,6 +6529,7 @@ mod hw {
             rp.dyn_state.apply_to(&mut gfx_state, static_depth_bias);
             mask_unused_depth_stencil(&mut gfx_state, depth_unused, stencil_unused);
             gfx_state.primitive_restart_index = match bound_ib_type {
+                Some(IndexType::U8) => 0xff,
                 Some(IndexType::U16) => 0xffff,
                 _ => 0xffff_ffff,
             };
@@ -6421,6 +6557,7 @@ mod hw {
                 vs_base_vertex_sgpr_offset: base_vtx_off,
                 last_base_vertex: base_vertex,
                 vb_bindings,
+                vertex_attrs,
                 last_verified_bounds: draw_bounds.map(|(vc, ic, idx, vo)| {
                     (base_vertex, vc, base_instance, ic, idx, vo)
                 }),
@@ -7176,6 +7313,50 @@ mod hw {
                             rp.dirty_pipeline = true;
                         }
                     }
+                    FrameOp::SetColorWriteEnable => {
+                        let [mask] = words_exact::<1>(body, "SetColorWriteEnable")?;
+                        last_dyn_state.color_write_enable_mask = Some(mask);
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.color_write_enable_mask = Some(mask);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
+                    FrameOp::SetVertexInput => {
+                        let cmd = SetVertexInputCmd::from_bytes(body).map_err(|e| e.to_string())?;
+                        let vi = VertexInputState {
+                            bindings: cmd
+                                .bindings
+                                .iter()
+                                .map(|b| VertexBindingDesc {
+                                    binding: b.binding,
+                                    stride: b.stride,
+                                    per_instance: b.per_instance,
+                                })
+                                .collect(),
+                            attributes: cmd
+                                .attributes
+                                .iter()
+                                .map(|a| VertexAttributeDesc {
+                                    location: a.location,
+                                    binding: a.binding,
+                                    format: a.format,
+                                    offset: a.offset,
+                                })
+                                .collect(),
+                        };
+                        let divisors: Vec<(u32, u32)> = cmd
+                            .bindings
+                            .iter()
+                            .filter(|b| b.per_instance)
+                            .map(|b| (b.binding, b.divisor))
+                            .collect();
+                        let attrs = convert_vertex_input_and_divisors(&vi, &divisors)?;
+                        last_dyn_state.vertex_input = Some(attrs.clone());
+                        if let Some(ref mut rp) = active_rp {
+                            rp.dyn_state.vertex_input = Some(attrs);
+                            rp.dirty_pipeline = true;
+                        }
+                    }
                     FrameOp::SetBlendConstants => {
                         let cmd =
                             SetBlendConstantsCmd::from_bytes(body).map_err(|e| e.to_string())?;
@@ -7384,6 +7565,7 @@ mod hw {
                         let (ib_va, ib_rem, index_type) =
                             bound_ib.ok_or("DrawIndexed without BindIndexBuf")?;
                         let elem_bytes = match index_type {
+                            IndexType::U8 => 1u64,
                             IndexType::U16 => 2u64,
                             IndexType::U32 => 4u64,
                         };
@@ -7502,6 +7684,7 @@ mod hw {
                         let (ib_va, ib_rem, index_type) =
                             bound_ib.ok_or("DrawIndexedIndirect without BindIndexBuf")?;
                         let elem_bytes = match index_type {
+                            IndexType::U8 => 1u64,
                             IndexType::U16 => 2u64,
                             IndexType::U32 => 4u64,
                         };
@@ -7629,6 +7812,7 @@ mod hw {
                         let (ib_va, ib_rem, index_type) =
                             bound_ib.ok_or("DrawIndexedIndirectCount without BindIndexBuf")?;
                         let elem_bytes = match index_type {
+                            IndexType::U8 => 1u64,
                             IndexType::U16 => 2u64,
                             IndexType::U32 => 4u64,
                         };
@@ -7752,6 +7936,7 @@ mod hw {
                         let (ib_va, ib_rem, index_type) =
                             bound_ib.ok_or("DrawMultiIndexed without BindIndexBuf")?;
                         let elem_bytes = match index_type {
+                            IndexType::U8 => 1u64,
                             IndexType::U16 => 2u64,
                             IndexType::U32 => 4u64,
                         };
@@ -10707,6 +10892,81 @@ mod hw {
         }
     }
 
+    fn encode_spec_overrides_key(spec_overrides: &[(u32, u32)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(spec_overrides.len() * 8);
+        for &(k, v) in spec_overrides {
+            out.extend_from_slice(&k.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn compile_or_lookup_vs(
+        vs_spirv: &[u8],
+        vs_spec_overrides: &[(u32, u32)],
+        cached_vs_func: Option<&atrium_gir::Function>,
+        attrs: &[vertex_fetch::VertexAttribute],
+        ps_primitive_id: bool,
+        want_w31_spill: bool,
+        want_inline_push: bool,
+    ) -> Result<(Binary, usize), String> {
+        let mut attr_key = Vec::with_capacity(attrs.len() * 21);
+        for a in attrs {
+            attr_key.extend_from_slice(&a.location.to_le_bytes());
+            attr_key.extend_from_slice(&a.binding.to_le_bytes());
+            attr_key.extend_from_slice(&a.format.to_le_bytes());
+            attr_key.extend_from_slice(&a.offset.to_le_bytes());
+            attr_key.extend_from_slice(&a.stride.to_le_bytes());
+            attr_key.push(u8::from(a.per_instance));
+            attr_key.extend_from_slice(&a.divisor.to_le_bytes());
+        }
+        let spec_key = encode_spec_overrides_key(vs_spec_overrides);
+        let vs_key = isa_cache::compute_cache_key(
+            b"graphics-vs-v8",
+            &[
+                vs_spirv,
+                &spec_key,
+                &attr_key,
+                &[
+                    u8::from(ps_primitive_id),
+                    u8::from(want_w31_spill),
+                    u8::from(want_inline_push),
+                ],
+            ],
+        );
+        if let Some(hit) = isa_cache::lookup(&vs_key) {
+            return Ok((hit.binary, hit.extra_u32 as usize));
+        }
+        let owned_func;
+        let vs_func = match cached_vs_func {
+            Some(f) => f,
+            None => {
+                owned_func = compile_spirv_to_gir_with_spec(vs_spirv, vs_spec_overrides)?;
+                if owned_func.stage != atrium_gir::Stage::Vertex {
+                    return Err(format!(
+                        "graphics pipeline VS shader has stage {:?}, expected Vertex",
+                        owned_func.stage
+                    ));
+                }
+                &owned_func
+            }
+        };
+        let vs_input_len = vs_func.inputs.len();
+        let vs_bin = vertex_fetch::compile_with_prim_export(
+            vs_func,
+            attrs,
+            ps_primitive_id,
+            &CompilerOptions {
+                rt_wave31_bvh_spill: want_w31_spill,
+                inline_push_constants: want_inline_push,
+                ..CompilerOptions::default()
+            },
+        )
+        .map_err(|e| format!("RDNA4 vertex compiler error: {e:?}"))?;
+        isa_cache::store(vs_key, &vs_bin, vs_input_len as u32, 0, false);
+        Ok((vs_bin, vs_input_len))
+    }
+
     impl Backend for Rdna4DirectBackend {
         fn identity(&self) -> BackendId {
             BACKEND_ID
@@ -11454,25 +11714,21 @@ mod hw {
             {
                 return Err("graphics pipeline id or quota".into());
             }
-            let attrs = convert_vertex_attributes(state)?;
-            let mut attr_key = Vec::with_capacity(attrs.len() * 21);
-            for a in &attrs {
-                attr_key.extend_from_slice(&a.location.to_le_bytes());
-                attr_key.extend_from_slice(&a.binding.to_le_bytes());
-                attr_key.extend_from_slice(&a.format.to_le_bytes());
-                attr_key.extend_from_slice(&a.offset.to_le_bytes());
-                attr_key.extend_from_slice(&a.stride.to_le_bytes());
-                attr_key.push(u8::from(a.per_instance));
-                attr_key.extend_from_slice(&a.divisor.to_le_bytes());
-            }
+            let attrs = if state.dynamic_vertex_input {
+                Vec::new()
+            } else {
+                convert_vertex_attributes(state)?
+            };
             let want_ps_wave64 = ps_wave64_enabled();
             let want_w31_spill = rt_wave31_bvh_spill_enabled();
             let want_inline_push = inline_push_enabled();
             let default_mrt_remap = [0u8, 1, 2, 3];
+            let fs_spec_key = encode_spec_overrides_key(&state.fs_spec_overrides);
             let fs_key = isa_cache::compute_cache_key(
-                b"graphics-fs-v12",
+                b"graphics-fs-v13",
                 &[
                     fs,
+                    &fs_spec_key,
                     &[
                         0u8,
                         u8::from(want_ps_wave64),
@@ -11487,7 +11743,7 @@ mod hw {
                 if let Some(hit) = isa_cache::lookup(&fs_key) {
                     (hit.binary, None, hit.extra_u8, hit.extra_bool)
                 } else {
-                    let fs_func = compile_spirv_to_gir(fs)?;
+                    let fs_func = compile_spirv_to_gir_with_spec(fs, &state.fs_spec_overrides)?;
                     if fs_func.stage != atrium_gir::Stage::Fragment {
                         return Err(format!(
                             "graphics pipeline FS shader has stage {:?}, expected Fragment",
@@ -11519,55 +11775,48 @@ mod hw {
                     (fs_bin, Some(fs_func), mask, uses_kill)
                 };
             let _ = &mut fs_func;
-            let vs_key = isa_cache::compute_cache_key(
-                b"graphics-vs-v7",
-                &[
-                    vs,
-                    &attr_key,
-                    &[
-                        u8::from(fs_bin.ps_primitive_id),
-                        u8::from(want_w31_spill),
-                        u8::from(want_inline_push),
-                    ],
-                ],
-            );
-            let (vs_bin, vs_input_len) = if let Some(hit) = isa_cache::lookup(&vs_key) {
-                (hit.binary, hit.extra_u32 as usize)
-            } else {
-                let vs_func = compile_spirv_to_gir(vs)?;
-                if vs_func.stage != atrium_gir::Stage::Vertex {
-                    return Err(format!(
-                        "graphics pipeline VS shader has stage {:?}, expected Vertex",
-                        vs_func.stage
-                    ));
-                }
-                let vs_input_len = vs_func.inputs.len();
-                let vs_bin = vertex_fetch::compile_with_prim_export(
-                    &vs_func,
-                    &attrs,
-                    fs_bin.ps_primitive_id,
-                    &CompilerOptions {
-                        rt_wave31_bvh_spill: want_w31_spill,
-                        inline_push_constants: want_inline_push,
-                        ..CompilerOptions::default()
-                    },
-                )
-                .map_err(|e| format!("RDNA4 vertex compiler error: {e:?}"))?;
-                isa_cache::store(vs_key, &vs_bin, vs_input_len as u32, 0, false);
-                (vs_bin, vs_input_len)
-            };
-            let legacy_mode = validate_graphics_state(state, vs_input_len).ok();
-            let (vs_bo, vs_va) = st.alloc_exec_code(&vs_bin.code)?;
             let (fs_bo, ps_va) = st.alloc_exec_code(&fs_bin.code)?;
             let static_depth_bias = extract_static_depth_bias(state)?;
-            let mut base_state = build_graphics_pipeline_state_with_kill(
-                vs_va,
-                ps_va,
-                &vs_bin,
-                &fs_bin,
-                ps_uses_kill,
-                state,
-            )?;
+            let ps_primitive_id = fs_bin.ps_primitive_id;
+            let fs_ps_inputs = fs_bin.ps_inputs.clone();
+            let (vs_bo, vs_abi, vs_scratch_dwords, vs_func, legacy_mode, mut base_state) =
+                if state.dynamic_vertex_input {
+                    let vf = compile_spirv_to_gir_with_spec(vs, &state.vs_spec_overrides)?;
+                    if vf.stage != atrium_gir::Stage::Vertex {
+                        return Err(format!(
+                            "graphics pipeline VS shader has stage {:?}, expected Vertex",
+                            vf.stage
+                        ));
+                    }
+                    let bs = build_graphics_pipeline_state_dynamic_vs(
+                        ps_va,
+                        &fs_bin,
+                        ps_uses_kill,
+                        state,
+                    )?;
+                    (None, Abi::for_function(&vf), 0u32, Some(vf), None, bs)
+                } else {
+                    let (vs_bin, vs_input_len) = compile_or_lookup_vs(
+                        vs,
+                        &state.vs_spec_overrides,
+                        None,
+                        &attrs,
+                        ps_primitive_id,
+                        want_w31_spill,
+                        want_inline_push,
+                    )?;
+                    let lm = validate_graphics_state(state, vs_input_len).ok();
+                    let (vbo, vva) = st.alloc_exec_code(&vs_bin.code)?;
+                    let bs = build_graphics_pipeline_state_with_kill(
+                        vva,
+                        ps_va,
+                        &vs_bin,
+                        &fs_bin,
+                        ps_uses_kill,
+                        state,
+                    )?;
+                    (vbo, vs_bin.abi, vs_bin.scratch_dwords, None, lm, bs)
+                };
             base_state.ps_early_fragment_tests = spirv_has_early_fragment_tests(fs);
             let mut fs_variants = HashMap::new();
             fs_variants.insert(
@@ -11586,19 +11835,28 @@ mod hw {
                 id,
                 DirectGraphicsPipeline {
                     _vs_bo: vs_bo,
-                    vs_abi: vs_bin.abi,
+                    vs_abi,
                     ps_abi: fs_bin.abi,
-                    vs_scratch_dwords: vs_bin.scratch_dwords,
+                    vs_scratch_dwords,
+                    vs_spirv: vs.to_vec(),
+                    vs_spec_overrides: state.vs_spec_overrides.clone(),
+                    vs_func,
+                    ps_primitive_id,
+                    fs_ps_inputs,
                     fs_spirv: fs.to_vec(),
+                    fs_spec_overrides: state.fs_spec_overrides.clone(),
                     fs_func,
                     fs_f32_output_mask,
                     fs_variants,
+                    vs_variants: HashMap::new(),
                     base_state,
                     static_depth_bias,
                     legacy_mode,
                     vertex_attrs: attrs,
                     depth_attachment_unused: state.depth_attachment_unused,
                     stencil_attachment_unused: state.stencil_attachment_unused,
+                    color_write_enable_mask: state.color_write_enable_mask,
+                    dynamic_vertex_input: state.dynamic_vertex_input,
                 },
             );
             Ok(())
@@ -16836,6 +17094,24 @@ mod tests {
         assert_eq!(compacted.len(), 2);
         assert_eq!(compacted[0].color_write_mask, 0x2);
         assert_eq!(compacted[1].color_write_mask, 0x8);
+    }
+
+    #[test]
+    fn wave40_color_write_enable_before_sparse_mrt_compaction() {
+        use super::{compact_blend_attachments, compute_mrt_remap};
+        use super::super::direct_wave_a::apply_color_write_enable_mask;
+        use atrium_rdna4_cmd::graphics::BlendAttachmentState;
+
+        let id = |n: u32| Some(aqueduct_gpu::ids::ResourceId(n));
+        let color_ids = [None, id(10), None, id(20)];
+        let (_, active_slots) = compute_mrt_remap(&color_ids);
+        let mut blend = vec![BlendAttachmentState { color_write_mask: 0xf, ..Default::default() }; 4];
+        // Disable logical slot 1, keep logical slot 3 enabled.
+        apply_color_write_enable_mask(&mut blend, color_ids.len(), 0b1000);
+        let compacted = compact_blend_attachments(&blend, &active_slots);
+        assert_eq!(compacted.len(), 2);
+        assert_eq!(compacted[0].color_write_mask, 0x0);
+        assert_eq!(compacted[1].color_write_mask, 0xf);
     }
 }
 

@@ -18,6 +18,7 @@ use aqueduct_gpu::{
     Tier2BlendFactor, Tier2BlendOp, Tier2BlendState, Tier2CompareOp, Tier2CullMode,
     Tier2DepthState, Tier2FrontFace, Tier2LogicOp, Tier2PipelineStateBlob, Tier2PolygonMode,
     Tier2PrimitiveTopology, Tier2StencilOp, Tier2StencilOpState, VertexFormat as WireVertexFormat,
+    pipeline::VertexInputState,
 };
 use atrium_gir::build::build as gir_build;
 use atrium_gir::passes::optimize as gir_optimize;
@@ -2217,18 +2218,25 @@ pub(crate) fn ps_push_sgpr_offset(abi: &Abi) -> Option<u32> {
 pub(crate) fn convert_vertex_attributes(
     blob: &Tier2PipelineStateBlob,
 ) -> Result<Vec<vertex_fetch::VertexAttribute>, String> {
-    blob.vertex_input.validate_vulkan()?;
-    if blob.vertex_input.bindings.len() > vertex_fetch::MAX_VERTEX_BINDINGS as usize {
+    convert_vertex_input_and_divisors(&blob.vertex_input, &blob.binding_divisors)
+}
+
+/// Convert [`VertexInputState`] + `(binding, divisor)` overrides into compiler attributes.
+pub(crate) fn convert_vertex_input_and_divisors(
+    vi: &VertexInputState,
+    binding_divisors: &[(u32, u32)],
+) -> Result<Vec<vertex_fetch::VertexAttribute>, String> {
+    vi.validate_vulkan()?;
+    if vi.bindings.len() > vertex_fetch::MAX_VERTEX_BINDINGS as usize {
         return Err(format!(
             "vertex binding count {} exceeds max {}",
-            blob.vertex_input.bindings.len(),
+            vi.bindings.len(),
             vertex_fetch::MAX_VERTEX_BINDINGS
         ));
     }
-    let mut out = Vec::with_capacity(blob.vertex_input.attributes.len());
-    for attr in &blob.vertex_input.attributes {
-        let bind = blob
-            .vertex_input
+    let mut out = Vec::with_capacity(vi.attributes.len());
+    for attr in &vi.attributes {
+        let bind = vi
             .bindings
             .iter()
             .find(|b| b.binding == attr.binding)
@@ -2250,9 +2258,39 @@ pub(crate) fn convert_vertex_attributes(
             WireVertexFormat::R16g16Sfloat => vertex_fetch::FORMAT_R16G16_SFLOAT,
             WireVertexFormat::R16g16b16a16Sfloat => vertex_fetch::FORMAT_R16G16B16A16_SFLOAT,
             WireVertexFormat::A2b10g10r10Unorm => vertex_fetch::FORMAT_A2B10G10R10_UNORM,
+            WireVertexFormat::R8Unorm => vertex_fetch::FORMAT_R8_UNORM,
+            WireVertexFormat::R8Snorm => vertex_fetch::FORMAT_R8_SNORM,
+            WireVertexFormat::R8Uint => vertex_fetch::FORMAT_R8_UINT,
+            WireVertexFormat::R8Sint => vertex_fetch::FORMAT_R8_SINT,
+            WireVertexFormat::R8g8Unorm => vertex_fetch::FORMAT_R8G8_UNORM,
+            WireVertexFormat::R8g8Snorm => vertex_fetch::FORMAT_R8G8_SNORM,
+            WireVertexFormat::R8g8Uint => vertex_fetch::FORMAT_R8G8_UINT,
+            WireVertexFormat::R8g8Sint => vertex_fetch::FORMAT_R8G8_SINT,
+            WireVertexFormat::R8g8b8a8Snorm => vertex_fetch::FORMAT_R8G8B8A8_SNORM,
+            WireVertexFormat::R8g8b8a8Uint => vertex_fetch::FORMAT_R8G8B8A8_UINT,
+            WireVertexFormat::R8g8b8a8Sint => vertex_fetch::FORMAT_R8G8B8A8_SINT,
+            WireVertexFormat::B8g8r8a8Unorm => vertex_fetch::FORMAT_B8G8R8A8_UNORM,
+            WireVertexFormat::R16Unorm => vertex_fetch::FORMAT_R16_UNORM,
+            WireVertexFormat::R16Snorm => vertex_fetch::FORMAT_R16_SNORM,
+            WireVertexFormat::R16Uint => vertex_fetch::FORMAT_R16_UINT,
+            WireVertexFormat::R16Sint => vertex_fetch::FORMAT_R16_SINT,
+            WireVertexFormat::R16Sfloat => vertex_fetch::FORMAT_R16_SFLOAT,
+            WireVertexFormat::R16g16Unorm => vertex_fetch::FORMAT_R16G16_UNORM,
+            WireVertexFormat::R16g16Snorm => vertex_fetch::FORMAT_R16G16_SNORM,
+            WireVertexFormat::R16g16Uint => vertex_fetch::FORMAT_R16G16_UINT,
+            WireVertexFormat::R16g16Sint => vertex_fetch::FORMAT_R16G16_SINT,
+            WireVertexFormat::R16g16b16Unorm => vertex_fetch::FORMAT_R16G16B16_UNORM,
+            WireVertexFormat::R16g16b16Snorm => vertex_fetch::FORMAT_R16G16B16_SNORM,
+            WireVertexFormat::R16g16b16Uint => vertex_fetch::FORMAT_R16G16B16_UINT,
+            WireVertexFormat::R16g16b16Sint => vertex_fetch::FORMAT_R16G16B16_SINT,
+            WireVertexFormat::R16g16b16Sfloat => vertex_fetch::FORMAT_R16G16B16_SFLOAT,
+            WireVertexFormat::R16g16b16a16Unorm => vertex_fetch::FORMAT_R16G16B16A16_UNORM,
+            WireVertexFormat::R16g16b16a16Snorm => vertex_fetch::FORMAT_R16G16B16A16_SNORM,
+            WireVertexFormat::R16g16b16a16Uint => vertex_fetch::FORMAT_R16G16B16A16_UINT,
+            WireVertexFormat::R16g16b16a16Sint => vertex_fetch::FORMAT_R16G16B16A16_SINT,
         };
         let divisor = if bind.per_instance {
-            blob.binding_divisors
+            binding_divisors
                 .iter()
                 .find(|&&(b, _)| b == bind.binding)
                 .map_or(1, |&(_, d)| d)
@@ -2468,16 +2506,14 @@ pub(crate) fn spirv_has_early_fragment_tests(spv: &[u8]) -> bool {
     false
 }
 
-pub(crate) fn build_graphics_pipeline_state_with_kill(
+pub(crate) fn apply_vs_bin_to_graphics_state(
+    state: &mut GraphicsPipelineState,
     vs_va: u64,
-    ps_va: u64,
     vs_bin: &Binary,
-    fs_bin: &Binary,
-    ps_uses_kill: bool,
-    state: &Tier2PipelineStateBlob,
-) -> Result<GraphicsPipelineState, String> {
-    let mut varyings = Vec::with_capacity(fs_bin.ps_inputs.len());
-    for &(loc, interp) in &fs_bin.ps_inputs {
+    fs_ps_inputs: &[(u32, Interp)],
+) -> Result<(), String> {
+    let mut varyings = Vec::with_capacity(fs_ps_inputs.len());
+    for &(loc, interp) in fs_ps_inputs {
         let param_idx = vs_bin
             .vs_params
             .iter()
@@ -2493,6 +2529,57 @@ pub(crate) fn build_graphics_pipeline_state_with_kill(
             interp: vi,
         });
     }
+    state.vs_va = vs_va;
+    state.vs_vgprs = vs_bin.vgprs.max(1);
+    state.vs_lds_bytes = vs_bin.lds_bytes;
+    state.vs_scratch = vs_bin.scratch_dwords > 0;
+    state.vs_export_count = vs_bin.abi.vs_params;
+    state.varyings = varyings;
+    state.vs_base_vertex_sgpr_offset = Some(vs_bin.abi.attr_ring_sgprs());
+    state.vs_draw_index_sgpr_offset = vs_bin
+        .abi
+        .draw_index_sgpr()
+        .map(|s| s - vs_bin.abi.user_base());
+    state.vs_view_index_sgpr_offset = vs_bin
+        .abi
+        .view_index_sgpr()
+        .map(|s| s - vs_bin.abi.user_base());
+    Ok(())
+}
+
+pub(crate) fn build_graphics_pipeline_state_with_kill(
+    vs_va: u64,
+    ps_va: u64,
+    vs_bin: &Binary,
+    fs_bin: &Binary,
+    ps_uses_kill: bool,
+    state: &Tier2PipelineStateBlob,
+) -> Result<GraphicsPipelineState, String> {
+    build_graphics_pipeline_state_with_kill_opt(
+        Some((vs_va, vs_bin)),
+        ps_va,
+        fs_bin,
+        ps_uses_kill,
+        state,
+    )
+}
+
+pub(crate) fn build_graphics_pipeline_state_dynamic_vs(
+    ps_va: u64,
+    fs_bin: &Binary,
+    ps_uses_kill: bool,
+    state: &Tier2PipelineStateBlob,
+) -> Result<GraphicsPipelineState, String> {
+    build_graphics_pipeline_state_with_kill_opt(None, ps_va, fs_bin, ps_uses_kill, state)
+}
+
+fn build_graphics_pipeline_state_with_kill_opt(
+    vs: Option<(u64, &Binary)>,
+    ps_va: u64,
+    fs_bin: &Binary,
+    ps_uses_kill: bool,
+    state: &Tier2PipelineStateBlob,
+) -> Result<GraphicsPipelineState, String> {
 
     let topology = match state.topology {
         Tier2PrimitiveTopology::PointList => PrimitiveTopology::PointList,
@@ -2601,35 +2688,29 @@ pub(crate) fn build_graphics_pipeline_state_with_kill(
     if !state.blend_constants.iter().all(|c| c.is_finite()) {
         return Err("non-finite blend_constants".into());
     }
-    Ok(GraphicsPipelineState {
-        vs_va,
+    let mut gfx_state = GraphicsPipelineState {
+        vs_va: 0,
         ps_va,
-        vs_vgprs: vs_bin.vgprs.max(1),
+        vs_vgprs: 1,
         ps_vgprs: fs_bin.vgprs.max(1),
-        vs_lds_bytes: vs_bin.lds_bytes,
+        vs_lds_bytes: 0,
         ps_lds_bytes: fs_bin.lds_bytes,
-        vs_scratch: vs_bin.scratch_dwords > 0,
+        vs_scratch: false,
         ps_scratch: fs_bin.scratch_dwords > 0,
         scratch: None,
         vs_user_sgprs: Vec::new(),
         ps_user_sgprs: Vec::new(),
-        vs_export_count: vs_bin.abi.vs_params,
-        varyings,
+        vs_export_count: 0,
+        varyings: Vec::new(),
         ps_input_ena: fs_bin.ps_input_ena,
         ps_writes_depth,
         ps_writes_sample_mask,
         ps_early_fragment_tests: false,
         ps_uses_kill,
         ps_primitive_id: fs_bin.ps_primitive_id,
-        vs_base_vertex_sgpr_offset: Some(vs_bin.abi.attr_ring_sgprs()),
-        vs_draw_index_sgpr_offset: vs_bin
-            .abi
-            .draw_index_sgpr()
-            .map(|s| s - vs_bin.abi.user_base()),
-        vs_view_index_sgpr_offset: vs_bin
-            .abi
-            .view_index_sgpr()
-            .map(|s| s - vs_bin.abi.user_base()),
+        vs_base_vertex_sgpr_offset: None,
+        vs_draw_index_sgpr_offset: None,
+        vs_view_index_sgpr_offset: None,
         ps_view_index_sgpr_offset: fs_bin
             .abi
             .view_index_sgpr()
@@ -2647,7 +2728,31 @@ pub(crate) fn build_graphics_pipeline_state_with_kill(
         ps_fp16_export_mask: 0,
         ps_wave32: true,
         ps_sched_tune: false,
-    })
+    };
+    if let Some((vs_va, vs_bin)) = vs {
+        apply_vs_bin_to_graphics_state(&mut gfx_state, vs_va, vs_bin, &fs_bin.ps_inputs)?;
+    }
+    Ok(gfx_state)
+}
+
+/// Apply `VK_EXT_color_write_enable` bitmask to per-attachment blend states BEFORE MRT compaction.
+pub(crate) fn apply_color_write_enable_mask(
+    blend_attachments: &mut Vec<BlendAttachmentState>,
+    logical_color_count: usize,
+    mask: u32,
+) {
+    if mask == u32::MAX {
+        return;
+    }
+    let target_len = blend_attachments.len().max(logical_color_count.min(32));
+    if blend_attachments.len() < target_len {
+        blend_attachments.resize(target_len, BlendAttachmentState::default());
+    }
+    for (i, b) in blend_attachments.iter_mut().enumerate() {
+        if i < 32 && (mask & (1u32 << i)) == 0 {
+            b.color_write_mask = 0;
+        }
+    }
 }
 
 /// Dynamic pipeline overrides accumulated during a render pass.
@@ -2672,6 +2777,8 @@ pub(crate) struct DynamicGraphicsOverrides {
     pub depth_bias: Option<DepthBiasState>,
     pub primitive_restart_enable: Option<bool>,
     pub blend_constants: Option<[f32; 4]>,
+    pub color_write_enable_mask: Option<u32>,
+    pub vertex_input: Option<Vec<vertex_fetch::VertexAttribute>>,
 }
 
 /// Mask depth/stencil enables when dynamic rendering declares an attachment format UNDEFINED.
@@ -3984,6 +4091,7 @@ pub(crate) fn validate_draw_vertex_bounds(
 
 pub(crate) fn map_wire_index_type(t: WireIndexType) -> IndexType {
     match t {
+        WireIndexType::Uint8 => IndexType::U8,
         WireIndexType::Uint16 => IndexType::U16,
         WireIndexType::Uint32 => IndexType::U32,
     }
@@ -6756,5 +6864,48 @@ mod tests {
             build_one(103, 8, vb103, false),
             [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, -1.25, 0.0]]
         );
+    }
+
+    #[test]
+    fn wave40_color_write_enable_mask_and_dynamic_vertex_input_conversion() {
+        let mut atts = vec![
+            BlendAttachmentState { color_write_mask: 0xf, ..Default::default() },
+            BlendAttachmentState { color_write_mask: 0x3, ..Default::default() },
+        ];
+        // Mask disables attachment 0 and enables 1 and padded attachment 2, disables 3.
+        apply_color_write_enable_mask(&mut atts, 4, 0b0110);
+        assert_eq!(atts.len(), 4);
+        assert_eq!(atts[0].color_write_mask, 0);
+        assert_eq!(atts[1].color_write_mask, 0x3);
+        assert_eq!(atts[2].color_write_mask, 0xf);
+        assert_eq!(atts[3].color_write_mask, 0);
+
+        use aqueduct_gpu::pipeline::{VertexAttributeDesc, VertexBindingDesc};
+        let vi = VertexInputState {
+            bindings: vec![
+                VertexBindingDesc { binding: 0, stride: 16, per_instance: false },
+                VertexBindingDesc { binding: 1, stride: 8, per_instance: true },
+            ],
+            attributes: vec![
+                VertexAttributeDesc {
+                    location: 0,
+                    binding: 0,
+                    format: WireVertexFormat::R32g32b32a32Sfloat,
+                    offset: 0,
+                },
+                VertexAttributeDesc {
+                    location: 1,
+                    binding: 1,
+                    format: WireVertexFormat::R32g32Uint,
+                    offset: 0,
+                },
+            ],
+        };
+        let converted = convert_vertex_input_and_divisors(&vi, &[(1, 4)]).unwrap();
+        assert_eq!(converted.len(), 2);
+        assert_eq!(converted[0].divisor, 1);
+        assert!(!converted[0].per_instance);
+        assert_eq!(converted[1].divisor, 4);
+        assert!(converted[1].per_instance);
     }
 }

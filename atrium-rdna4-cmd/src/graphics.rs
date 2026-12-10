@@ -1595,6 +1595,8 @@ pub enum IndexType {
     U16 = 0,
     /// 32-bit unsigned integer indices (`VGT_INDEX_32`).
     U32 = 1,
+    /// 8-bit unsigned integer indices (`VGT_INDEX_8`).
+    U8 = 2,
 }
 
 /// Composable GFX12 graphics render-pass command-stream builder.
@@ -3033,6 +3035,7 @@ impl RenderPassBuilder {
             return Err("draw_indexed requires an active render pass and bound pipeline");
         }
         let align = match index_type {
+            IndexType::U8 => 1,
             IndexType::U16 => 2,
             IndexType::U32 => 4,
         };
@@ -3215,6 +3218,7 @@ impl RenderPassBuilder {
             return Err("draw_indexed_indirect requires an active render pass and bound pipeline");
         }
         let align = match index_type {
+            IndexType::U8 => 1,
             IndexType::U16 => 2,
             IndexType::U32 => 4,
         };
@@ -3437,6 +3441,7 @@ impl RenderPassBuilder {
             );
         }
         let align = match index_type {
+            IndexType::U8 => 1,
             IndexType::U16 => 2,
             IndexType::U32 => 4,
         };
@@ -6995,5 +7000,27 @@ mod tests {
                 assert_eq!(written_draw_ids, vec![0, 1, 1, 2, 2]);
             }
         }
+    }
+
+    #[test]
+    fn draw_indexed_u8_emits_vgt_index_type_2_and_accepts_1b_va() {
+        let pipe = base_pipeline();
+        let mut rp = RenderPassBuilder::new();
+        rp.begin_render_pass(&base_render_pass(128, 128))
+            .unwrap()
+            .set_pipeline(&pipe)
+            .unwrap()
+            .draw_indexed_with_id(0x4000_0003, IndexType::U8, 3, 3, 1, 0, 0)
+            .unwrap()
+            .end_render_pass()
+            .unwrap();
+
+        let dw = rp.into_dwords().unwrap();
+        let pkts = packets(&dw);
+        let idx_type_reg = ((VGT_INDEX_TYPE - UC_BASE) / 4) | (2 << 28);
+        assert!(
+            pkts.contains(&(op::SET_UCONFIG_REG_INDEX, &[idx_type_reg, 2][..])),
+            "expected VGT_INDEX_TYPE = 2 (VGT_INDEX_8)"
+        );
     }
 }

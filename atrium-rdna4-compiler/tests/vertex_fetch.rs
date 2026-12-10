@@ -182,7 +182,8 @@ fn flexible_fetch_accepts_supported_and_refuses_invalid_layouts() {
         VertexAttribute { per_instance: true, ..PACKED_POSITION },
         VertexAttribute { format: 109, ..PACKED_POSITION }, // R32G32B32A32_SFLOAT
         VertexAttribute { format: 37, stride: 4, ..PACKED_POSITION }, // R8G8B8A8_UNORM
-        VertexAttribute { format: 76, stride: 4, ..PACKED_POSITION }, // R16G16_SFLOAT
+        VertexAttribute { format: 83, stride: 4, ..PACKED_POSITION }, // R16G16_SFLOAT
+        VertexAttribute { format: 76, stride: 2, ..PACKED_POSITION }, // R16_SFLOAT
         VertexAttribute { format: 97, stride: 8, ..PACKED_POSITION }, // R16G16B16A16_SFLOAT
     ] {
         let bin = vertex_fetch::compile(&f, &[attribute]).unwrap();
@@ -381,4 +382,157 @@ fn a2b10g10r10_unorm_unpack() {
     assert!(text.contains(&inv3), "expected 1/3 scale in:\n{text}");
     assert!(text.contains("V_BFE_U32"), "\n{text}");
     assert!(text.contains("V_CVT_F32_U32"), "\n{text}");
+}
+
+#[test]
+fn wave40_matrix_vertex_input_and_mandatory_vertex_formats() {
+    use rspirv::binary::Assemble;
+    use rspirv::spirv::{BuiltIn, Decoration, ExecutionModel, StorageClass};
+
+    // 1. Build a real SPIR-V vertex shader reading `layout(location = 4) in mat3 m;`
+    //    via OpAccessChain (`m[col][row]`), checking GIR lowers Mat3 input to
+    //    locations 4, 5, 6 and RDNA4 compiles it cleanly.
+    let mut b = rspirv::dr::Builder::new();
+    b.capability(rspirv::spirv::Capability::Shader);
+    b.memory_model(
+        rspirv::spirv::AddressingModel::Logical,
+        rspirv::spirv::MemoryModel::GLSL450,
+    );
+    let void_t = b.type_void();
+    let fn_t = b.type_function(void_t, vec![]);
+    let f32_t = b.type_float(32, None);
+    let i32_t = b.type_int(32, 1);
+    let v3_t = b.type_vector(f32_t, 3);
+    let v4_t = b.type_vector(f32_t, 4);
+    let mat3_t = b.type_matrix(v3_t, 3);
+    let ptr_in_mat3 = b.type_pointer(None, StorageClass::Input, mat3_t);
+    let ptr_in_f32 = b.type_pointer(None, StorageClass::Input, f32_t);
+    let ptr_out_v4 = b.type_pointer(None, StorageClass::Output, v4_t);
+
+    let in_mat = b.variable(ptr_in_mat3, None, StorageClass::Input, None);
+    b.decorate(in_mat, Decoration::Location, [rspirv::dr::Operand::LiteralBit32(4)]);
+    let out_pos = b.variable(ptr_out_v4, None, StorageClass::Output, None);
+    b.decorate(out_pos, Decoration::BuiltIn, [rspirv::dr::Operand::BuiltIn(BuiltIn::Position)]);
+
+    let c0 = b.constant_bit32(i32_t, 0);
+    let c1 = b.constant_bit32(i32_t, 1);
+    let c2 = b.constant_bit32(i32_t, 2);
+    let f1 = b.constant_bit32(f32_t, 1.0f32.to_bits());
+
+    let main_fn = b
+        .begin_function(void_t, None, rspirv::spirv::FunctionControl::NONE, fn_t)
+        .unwrap();
+    let _ = b.begin_block(None).unwrap();
+    let p0 = b.access_chain(ptr_in_f32, None, in_mat, [c0, c1]).unwrap();
+    let p1 = b.access_chain(ptr_in_f32, None, in_mat, [c1, c2]).unwrap();
+    let p2 = b.access_chain(ptr_in_f32, None, in_mat, [c2, c0]).unwrap();
+    let v0 = b.load(f32_t, None, p0, None, []).unwrap();
+    let v1 = b.load(f32_t, None, p1, None, []).unwrap();
+    let v2 = b.load(f32_t, None, p2, None, []).unwrap();
+    let pos = b.composite_construct(v4_t, None, [v0, v1, v2, f1]).unwrap();
+    b.store(out_pos, pos, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Vertex, main_fn, "main", [in_mat, out_pos]);
+
+    let words = b.module().assemble();
+    let spv_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let spv_ir = atrium_spv_frontend::translate(&spv_bytes).expect("translate mat3 VS");
+    let gir = atrium_gir::build::build(&spv_ir, 0).expect("GIR build mat3 vertex input");
+    assert_eq!(gir.inputs.len(), 3);
+    assert_eq!(
+        gir.inputs.iter().map(|i| i.location).collect::<Vec<_>>(),
+        vec![4, 5, 6]
+    );
+    let mat_attrs = [
+        VertexAttribute { location: 4, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 0, stride: 36, per_instance: false, divisor: 1 },
+        VertexAttribute { location: 5, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 12, stride: 36, per_instance: false, divisor: 1 },
+        VertexAttribute { location: 6, binding: 0, format: vertex_fetch::FORMAT_R32G32B32_SFLOAT, offset: 24, stride: 36, per_instance: false, divisor: 1 },
+    ];
+    let mat_bin = vertex_fetch::compile(&gir, &mat_attrs).expect("compile mat3 VS");
+    let mat_dis = listing(&mat_bin.code);
+    assert!(!mat_dis.contains('<'), "decode error:\n{mat_dis}");
+
+    // 2. Compile all new 8-bit and 16-bit formats (with 1-byte/2-byte alignment).
+    let float_vs = function();
+    let int_vs = {
+        use atrium_gir::*;
+        let mut f = Function {
+            name: "int_vs".into(),
+            stage: Stage::Vertex,
+            inputs: vec![Input { location: 0, ty: Ty::V(Scalar::I32, 4), interp: Interp::Flat }],
+            outputs: vec![Output { kind: OutputKind::Position, ty: Ty::V(Scalar::F32, 4) }],
+            local_size: [1, 1, 1],
+            types: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            buffers: vec![],
+            push_bytes: 0,
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
+            body: vec![],
+        };
+        let z = f.new_value(Ty::I32);
+        let iv = f.new_value(Ty::V(Scalar::I32, 4));
+        let pos = f.new_value(Ty::V(Scalar::F32, 4));
+        f.body = vec![
+            Node::Inst(Inst { result: Some(z), op: Op::Const(0) }),
+            Node::Inst(Inst { result: Some(iv), op: Op::Load(Space::Input(0), z) }),
+            Node::Inst(Inst { result: Some(pos), op: Op::Bitcast(iv) }),
+            Node::Inst(Inst { result: None, op: Op::Export(vec![pos]) }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ];
+        f
+    };
+    for (fmt, align, stride, is_int) in [
+        (vertex_fetch::FORMAT_R8_UNORM, 1, 3, false),
+        (vertex_fetch::FORMAT_R8_SNORM, 1, 3, false),
+        (vertex_fetch::FORMAT_R8_UINT, 1, 3, true),
+        (vertex_fetch::FORMAT_R8_SINT, 1, 3, true),
+        (vertex_fetch::FORMAT_R8G8_UNORM, 1, 5, false),
+        (vertex_fetch::FORMAT_R8G8_SNORM, 1, 5, false),
+        (vertex_fetch::FORMAT_R8G8_UINT, 1, 5, true),
+        (vertex_fetch::FORMAT_R8G8_SINT, 1, 5, true),
+        (vertex_fetch::FORMAT_R8G8B8A8_SNORM, 1, 5, false),
+        (vertex_fetch::FORMAT_R8G8B8A8_UINT, 1, 5, true),
+        (vertex_fetch::FORMAT_R8G8B8A8_SINT, 1, 5, true),
+        (vertex_fetch::FORMAT_B8G8R8A8_UNORM, 1, 5, false),
+        (vertex_fetch::FORMAT_R16_UNORM, 2, 6, false),
+        (vertex_fetch::FORMAT_R16_SNORM, 2, 6, false),
+        (vertex_fetch::FORMAT_R16_UINT, 2, 6, true),
+        (vertex_fetch::FORMAT_R16_SINT, 2, 6, true),
+        (vertex_fetch::FORMAT_R16_SFLOAT, 2, 6, false),
+        (vertex_fetch::FORMAT_R16G16_UNORM, 2, 6, false),
+        (vertex_fetch::FORMAT_R16G16_SNORM, 2, 6, false),
+        (vertex_fetch::FORMAT_R16G16_UINT, 2, 6, true),
+        (vertex_fetch::FORMAT_R16G16_SINT, 2, 6, true),
+        (vertex_fetch::FORMAT_R16G16_SFLOAT, 2, 6, false),
+        (vertex_fetch::FORMAT_R16G16B16_UNORM, 2, 6, false),
+        (vertex_fetch::FORMAT_R16G16B16_SNORM, 2, 6, false),
+        (vertex_fetch::FORMAT_R16G16B16_UINT, 2, 6, true),
+        (vertex_fetch::FORMAT_R16G16B16_SINT, 2, 6, true),
+        (vertex_fetch::FORMAT_R16G16B16_SFLOAT, 2, 6, false),
+        (vertex_fetch::FORMAT_R16G16B16A16_UNORM, 2, 10, false),
+        (vertex_fetch::FORMAT_R16G16B16A16_SNORM, 2, 10, false),
+        (vertex_fetch::FORMAT_R16G16B16A16_UINT, 2, 10, true),
+        (vertex_fetch::FORMAT_R16G16B16A16_SINT, 2, 10, true),
+    ] {
+        let attr = VertexAttribute {
+            location: 0,
+            binding: 0,
+            format: fmt,
+            offset: align,
+            stride,
+            per_instance: false,
+            divisor: 1,
+        };
+        let target_vs = if is_int { &int_vs } else { &float_vs };
+        let bin = vertex_fetch::compile(target_vs, &[attr])
+            .unwrap_or_else(|e| panic!("failed to compile VkFormat {fmt}: {e:?}"));
+        let text = listing(&bin.code);
+        assert!(!text.contains('<'), "decode error for VkFormat {fmt}:\n{text}");
+    }
 }

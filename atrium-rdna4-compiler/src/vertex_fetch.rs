@@ -4,12 +4,72 @@ use atrium_gir::{Function, Scalar, Stage};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+/// `VK_FORMAT_R8_UNORM`.
+pub const FORMAT_R8_UNORM: u32 = 9;
+/// `VK_FORMAT_R8_SNORM`.
+pub const FORMAT_R8_SNORM: u32 = 10;
+/// `VK_FORMAT_R8_UINT`.
+pub const FORMAT_R8_UINT: u32 = 13;
+/// `VK_FORMAT_R8_SINT`.
+pub const FORMAT_R8_SINT: u32 = 14;
+/// `VK_FORMAT_R8G8_UNORM`.
+pub const FORMAT_R8G8_UNORM: u32 = 16;
+/// `VK_FORMAT_R8G8_SNORM`.
+pub const FORMAT_R8G8_SNORM: u32 = 17;
+/// `VK_FORMAT_R8G8_UINT`.
+pub const FORMAT_R8G8_UINT: u32 = 20;
+/// `VK_FORMAT_R8G8_SINT`.
+pub const FORMAT_R8G8_SINT: u32 = 21;
 /// `VK_FORMAT_R8G8B8A8_UNORM`.
 pub const FORMAT_R8G8B8A8_UNORM: u32 = 37;
+/// `VK_FORMAT_R8G8B8A8_SNORM`.
+pub const FORMAT_R8G8B8A8_SNORM: u32 = 38;
+/// `VK_FORMAT_R8G8B8A8_UINT`.
+pub const FORMAT_R8G8B8A8_UINT: u32 = 41;
+/// `VK_FORMAT_R8G8B8A8_SINT`.
+pub const FORMAT_R8G8B8A8_SINT: u32 = 42;
+/// `VK_FORMAT_B8G8R8A8_UNORM`.
+pub const FORMAT_B8G8R8A8_UNORM: u32 = 44;
 /// `VK_FORMAT_A2B10G10R10_UNORM_PACK32`.
 pub const FORMAT_A2B10G10R10_UNORM: u32 = 58;
+/// `VK_FORMAT_R16_UNORM`.
+pub const FORMAT_R16_UNORM: u32 = 70;
+/// `VK_FORMAT_R16_SNORM`.
+pub const FORMAT_R16_SNORM: u32 = 71;
+/// `VK_FORMAT_R16_UINT`.
+pub const FORMAT_R16_UINT: u32 = 74;
+/// `VK_FORMAT_R16_SINT`.
+pub const FORMAT_R16_SINT: u32 = 75;
+/// `VK_FORMAT_R16_SFLOAT`.
+pub const FORMAT_R16_SFLOAT: u32 = 76;
+/// `VK_FORMAT_R16G16_UNORM`.
+pub const FORMAT_R16G16_UNORM: u32 = 77;
+/// `VK_FORMAT_R16G16_SNORM`.
+pub const FORMAT_R16G16_SNORM: u32 = 78;
+/// `VK_FORMAT_R16G16_UINT`.
+pub const FORMAT_R16G16_UINT: u32 = 81;
+/// `VK_FORMAT_R16G16_SINT`.
+pub const FORMAT_R16G16_SINT: u32 = 82;
 /// `VK_FORMAT_R16G16_SFLOAT`.
-pub const FORMAT_R16G16_SFLOAT: u32 = 76;
+pub const FORMAT_R16G16_SFLOAT: u32 = 83;
+/// `VK_FORMAT_R16G16B16_UNORM`.
+pub const FORMAT_R16G16B16_UNORM: u32 = 84;
+/// `VK_FORMAT_R16G16B16_SNORM`.
+pub const FORMAT_R16G16B16_SNORM: u32 = 85;
+/// `VK_FORMAT_R16G16B16_UINT`.
+pub const FORMAT_R16G16B16_UINT: u32 = 88;
+/// `VK_FORMAT_R16G16B16_SINT`.
+pub const FORMAT_R16G16B16_SINT: u32 = 89;
+/// `VK_FORMAT_R16G16B16_SFLOAT`.
+pub const FORMAT_R16G16B16_SFLOAT: u32 = 90;
+/// `VK_FORMAT_R16G16B16A16_UNORM`.
+pub const FORMAT_R16G16B16A16_UNORM: u32 = 91;
+/// `VK_FORMAT_R16G16B16A16_SNORM`.
+pub const FORMAT_R16G16B16A16_SNORM: u32 = 92;
+/// `VK_FORMAT_R16G16B16A16_UINT`.
+pub const FORMAT_R16G16B16A16_UINT: u32 = 95;
+/// `VK_FORMAT_R16G16B16A16_SINT`.
+pub const FORMAT_R16G16B16A16_SINT: u32 = 96;
 /// `VK_FORMAT_R16G16B16A16_SFLOAT`.
 pub const FORMAT_R16G16B16A16_SFLOAT: u32 = 97;
 /// `VK_FORMAT_R32_UINT`.
@@ -75,6 +135,66 @@ pub enum VertexFormat {
     R32G32B32A32Sint,
     /// `VK_FORMAT_R32G32B32A32_UINT`.
     R32G32B32A32Uint,
+    /// `VK_FORMAT_R8_UNORM`.
+    R8Unorm,
+    /// `VK_FORMAT_R8_SNORM`.
+    R8Snorm,
+    /// `VK_FORMAT_R8_UINT`.
+    R8Uint,
+    /// `VK_FORMAT_R8_SINT`.
+    R8Sint,
+    /// `VK_FORMAT_R8G8_UNORM`.
+    R8G8Unorm,
+    /// `VK_FORMAT_R8G8_SNORM`.
+    R8G8Snorm,
+    /// `VK_FORMAT_R8G8_UINT`.
+    R8G8Uint,
+    /// `VK_FORMAT_R8G8_SINT`.
+    R8G8Sint,
+    /// `VK_FORMAT_R8G8B8A8_SNORM`.
+    R8G8B8A8Snorm,
+    /// `VK_FORMAT_R8G8B8A8_UINT`.
+    R8G8B8A8Uint,
+    /// `VK_FORMAT_R8G8B8A8_SINT`.
+    R8G8B8A8Sint,
+    /// `VK_FORMAT_B8G8R8A8_UNORM`.
+    B8G8R8A8Unorm,
+    /// `VK_FORMAT_R16_UNORM`.
+    R16Unorm,
+    /// `VK_FORMAT_R16_SNORM`.
+    R16Snorm,
+    /// `VK_FORMAT_R16_UINT`.
+    R16Uint,
+    /// `VK_FORMAT_R16_SINT`.
+    R16Sint,
+    /// `VK_FORMAT_R16_SFLOAT`.
+    R16Sfloat,
+    /// `VK_FORMAT_R16G16_UNORM`.
+    R16G16Unorm,
+    /// `VK_FORMAT_R16G16_SNORM`.
+    R16G16Snorm,
+    /// `VK_FORMAT_R16G16_UINT`.
+    R16G16Uint,
+    /// `VK_FORMAT_R16G16_SINT`.
+    R16G16Sint,
+    /// `VK_FORMAT_R16G16B16_UNORM`.
+    R16G16B16Unorm,
+    /// `VK_FORMAT_R16G16B16_SNORM`.
+    R16G16B16Snorm,
+    /// `VK_FORMAT_R16G16B16_UINT`.
+    R16G16B16Uint,
+    /// `VK_FORMAT_R16G16B16_SINT`.
+    R16G16B16Sint,
+    /// `VK_FORMAT_R16G16B16_SFLOAT`.
+    R16G16B16Sfloat,
+    /// `VK_FORMAT_R16G16B16A16_UNORM`.
+    R16G16B16A16Unorm,
+    /// `VK_FORMAT_R16G16B16A16_SNORM`.
+    R16G16B16A16Snorm,
+    /// `VK_FORMAT_R16G16B16A16_UINT`.
+    R16G16B16A16Uint,
+    /// `VK_FORMAT_R16G16B16A16_SINT`.
+    R16G16B16A16Sint,
 }
 
 impl VertexFormat {
@@ -93,15 +213,45 @@ impl VertexFormat {
             FORMAT_R32G32B32_UINT => Some(Self::R32G32B32Uint),
             FORMAT_R32G32B32A32_SINT => Some(Self::R32G32B32A32Sint),
             FORMAT_R32G32B32A32_UINT => Some(Self::R32G32B32A32Uint),
+            FORMAT_R8_UNORM => Some(Self::R8Unorm),
+            FORMAT_R8_SNORM => Some(Self::R8Snorm),
+            FORMAT_R8_UINT => Some(Self::R8Uint),
+            FORMAT_R8_SINT => Some(Self::R8Sint),
+            FORMAT_R8G8_UNORM => Some(Self::R8G8Unorm),
+            FORMAT_R8G8_SNORM => Some(Self::R8G8Snorm),
+            FORMAT_R8G8_UINT => Some(Self::R8G8Uint),
+            FORMAT_R8G8_SINT => Some(Self::R8G8Sint),
             FORMAT_R8G8B8A8_UNORM => Some(Self::R8G8B8A8Unorm),
+            FORMAT_R8G8B8A8_SNORM => Some(Self::R8G8B8A8Snorm),
+            FORMAT_R8G8B8A8_UINT => Some(Self::R8G8B8A8Uint),
+            FORMAT_R8G8B8A8_SINT => Some(Self::R8G8B8A8Sint),
+            FORMAT_B8G8R8A8_UNORM => Some(Self::B8G8R8A8Unorm),
             FORMAT_A2B10G10R10_UNORM => Some(Self::A2b10g10r10Unorm),
+            FORMAT_R16_UNORM => Some(Self::R16Unorm),
+            FORMAT_R16_SNORM => Some(Self::R16Snorm),
+            FORMAT_R16_UINT => Some(Self::R16Uint),
+            FORMAT_R16_SINT => Some(Self::R16Sint),
+            FORMAT_R16_SFLOAT => Some(Self::R16Sfloat),
+            FORMAT_R16G16_UNORM => Some(Self::R16G16Unorm),
+            FORMAT_R16G16_SNORM => Some(Self::R16G16Snorm),
+            FORMAT_R16G16_UINT => Some(Self::R16G16Uint),
+            FORMAT_R16G16_SINT => Some(Self::R16G16Sint),
             FORMAT_R16G16_SFLOAT => Some(Self::R16G16Sfloat),
+            FORMAT_R16G16B16_UNORM => Some(Self::R16G16B16Unorm),
+            FORMAT_R16G16B16_SNORM => Some(Self::R16G16B16Snorm),
+            FORMAT_R16G16B16_UINT => Some(Self::R16G16B16Uint),
+            FORMAT_R16G16B16_SINT => Some(Self::R16G16B16Sint),
+            FORMAT_R16G16B16_SFLOAT => Some(Self::R16G16B16Sfloat),
+            FORMAT_R16G16B16A16_UNORM => Some(Self::R16G16B16A16Unorm),
+            FORMAT_R16G16B16A16_SNORM => Some(Self::R16G16B16A16Snorm),
+            FORMAT_R16G16B16A16_UINT => Some(Self::R16G16B16A16Uint),
+            FORMAT_R16G16B16A16_SINT => Some(Self::R16G16B16A16Sint),
             FORMAT_R16G16B16A16_SFLOAT => Some(Self::R16G16B16A16Sfloat),
             _ => None,
         }
     }
 
-    /// True if this vertex format delivers unnormalized 32-bit integer components.
+    /// True if this vertex format delivers unnormalized integer components.
     pub fn is_integer(self) -> bool {
         matches!(
             self,
@@ -113,20 +263,71 @@ impl VertexFormat {
                 | Self::R32G32B32Uint
                 | Self::R32G32B32A32Sint
                 | Self::R32G32B32A32Uint
+                | Self::R8Uint
+                | Self::R8Sint
+                | Self::R8G8Uint
+                | Self::R8G8Sint
+                | Self::R8G8B8A8Uint
+                | Self::R8G8B8A8Sint
+                | Self::R16Uint
+                | Self::R16Sint
+                | Self::R16G16Uint
+                | Self::R16G16Sint
+                | Self::R16G16B16Uint
+                | Self::R16G16B16Sint
+                | Self::R16G16B16A16Uint
+                | Self::R16G16B16A16Sint
         )
     }
 
     /// Number of decoded scalar components (1..=4).
     pub fn components(self) -> u8 {
         match self {
-            Self::R32Sfloat | Self::R32Sint | Self::R32Uint => 1,
-            Self::R32G32Sfloat | Self::R32G32Sint | Self::R32G32Uint | Self::R16G16Sfloat => 2,
-            Self::R32G32B32Sfloat | Self::R32G32B32Sint | Self::R32G32B32Uint => 3,
+            Self::R32Sfloat
+            | Self::R32Sint
+            | Self::R32Uint
+            | Self::R8Unorm
+            | Self::R8Snorm
+            | Self::R8Uint
+            | Self::R8Sint
+            | Self::R16Unorm
+            | Self::R16Snorm
+            | Self::R16Uint
+            | Self::R16Sint
+            | Self::R16Sfloat => 1,
+            Self::R32G32Sfloat
+            | Self::R32G32Sint
+            | Self::R32G32Uint
+            | Self::R8G8Unorm
+            | Self::R8G8Snorm
+            | Self::R8G8Uint
+            | Self::R8G8Sint
+            | Self::R16G16Unorm
+            | Self::R16G16Snorm
+            | Self::R16G16Uint
+            | Self::R16G16Sint
+            | Self::R16G16Sfloat => 2,
+            Self::R32G32B32Sfloat
+            | Self::R32G32B32Sint
+            | Self::R32G32B32Uint
+            | Self::R16G16B16Unorm
+            | Self::R16G16B16Snorm
+            | Self::R16G16B16Uint
+            | Self::R16G16B16Sint
+            | Self::R16G16B16Sfloat => 3,
             Self::R32G32B32A32Sfloat
             | Self::R32G32B32A32Sint
             | Self::R32G32B32A32Uint
             | Self::R8G8B8A8Unorm
+            | Self::R8G8B8A8Snorm
+            | Self::R8G8B8A8Uint
+            | Self::R8G8B8A8Sint
+            | Self::B8G8R8A8Unorm
             | Self::A2b10g10r10Unorm
+            | Self::R16G16B16A16Unorm
+            | Self::R16G16B16A16Snorm
+            | Self::R16G16B16A16Uint
+            | Self::R16G16B16A16Sint
             | Self::R16G16B16A16Sfloat => 4,
         }
     }
@@ -134,15 +335,42 @@ impl VertexFormat {
     /// Byte footprint of one attribute element.
     pub fn byte_size(self) -> u32 {
         match self {
+            Self::R8Unorm | Self::R8Snorm | Self::R8Uint | Self::R8Sint => 1,
+            Self::R8G8Unorm
+            | Self::R8G8Snorm
+            | Self::R8G8Uint
+            | Self::R8G8Sint
+            | Self::R16Unorm
+            | Self::R16Snorm
+            | Self::R16Uint
+            | Self::R16Sint
+            | Self::R16Sfloat => 2,
             Self::R32Sfloat
             | Self::R32Sint
             | Self::R32Uint
             | Self::R8G8B8A8Unorm
+            | Self::R8G8B8A8Snorm
+            | Self::R8G8B8A8Uint
+            | Self::R8G8B8A8Sint
+            | Self::B8G8R8A8Unorm
             | Self::A2b10g10r10Unorm
+            | Self::R16G16Unorm
+            | Self::R16G16Snorm
+            | Self::R16G16Uint
+            | Self::R16G16Sint
             | Self::R16G16Sfloat => 4,
+            Self::R16G16B16Unorm
+            | Self::R16G16B16Snorm
+            | Self::R16G16B16Uint
+            | Self::R16G16B16Sint
+            | Self::R16G16B16Sfloat => 6,
             Self::R32G32Sfloat
             | Self::R32G32Sint
             | Self::R32G32Uint
+            | Self::R16G16B16A16Unorm
+            | Self::R16G16B16A16Snorm
+            | Self::R16G16B16A16Uint
+            | Self::R16G16B16A16Sint
             | Self::R16G16B16A16Sfloat => 8,
             Self::R32G32B32Sfloat | Self::R32G32B32Sint | Self::R32G32B32Uint => 12,
             Self::R32G32B32A32Sfloat
@@ -150,11 +378,63 @@ impl VertexFormat {
             | Self::R32G32B32A32Uint => 16,
         }
     }
+
+    /// Required minimum component alignment in bytes for offsets and strides.
+    pub fn min_align(self) -> u32 {
+        match self {
+            Self::R8Unorm
+            | Self::R8Snorm
+            | Self::R8Uint
+            | Self::R8Sint
+            | Self::R8G8Unorm
+            | Self::R8G8Snorm
+            | Self::R8G8Uint
+            | Self::R8G8Sint
+            | Self::R8G8B8A8Unorm
+            | Self::R8G8B8A8Snorm
+            | Self::R8G8B8A8Uint
+            | Self::R8G8B8A8Sint
+            | Self::B8G8R8A8Unorm => 1,
+            Self::R16Unorm
+            | Self::R16Snorm
+            | Self::R16Uint
+            | Self::R16Sint
+            | Self::R16Sfloat
+            | Self::R16G16Unorm
+            | Self::R16G16Snorm
+            | Self::R16G16Uint
+            | Self::R16G16Sint
+            | Self::R16G16Sfloat
+            | Self::R16G16B16Unorm
+            | Self::R16G16B16Snorm
+            | Self::R16G16B16Uint
+            | Self::R16G16B16Sint
+            | Self::R16G16B16Sfloat
+            | Self::R16G16B16A16Unorm
+            | Self::R16G16B16A16Snorm
+            | Self::R16G16B16A16Uint
+            | Self::R16G16B16A16Sint
+            | Self::R16G16B16A16Sfloat => 2,
+            Self::R32Sfloat
+            | Self::R32Sint
+            | Self::R32Uint
+            | Self::R32G32Sfloat
+            | Self::R32G32Sint
+            | Self::R32G32Uint
+            | Self::R32G32B32Sfloat
+            | Self::R32G32B32Sint
+            | Self::R32G32B32Uint
+            | Self::R32G32B32A32Sfloat
+            | Self::R32G32B32A32Sint
+            | Self::R32G32B32A32Uint
+            | Self::A2b10g10r10Unorm => 4,
+        }
+    }
 }
 
 /// A pipeline attribute resolved against its binding description. Format uses
 /// the Vulkan VkFormat value. The compiler does not inspect an app's buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct VertexAttribute {
     /// Shader input location.
     pub location: u32,
@@ -267,9 +547,11 @@ pub fn compile_with_prim_export(
                 a.format
             )));
         };
-        if a.offset % 4 != 0 || a.stride % 4 != 0 {
+        let align = fmt.min_align();
+        if a.offset % align != 0 || a.stride % align != 0 {
             return Err(Error::Unsupported(
-                "vertex attribute offset and stride must be 4-byte aligned".into(),
+                "vertex attribute offset and stride must satisfy format component alignment"
+                    .into(),
             ));
         }
         if u64::from(a.offset) + u64::from(fmt.byte_size()) > (1 << 31) {
@@ -354,13 +636,18 @@ pub fn draw_range_for_attrs(
     let invalid = || {
         Error::Unsupported("vertex fetch outside bound buffer or native address range".into())
     };
-    if binding_offset % 4 != 0 || binding_offset > buffer_bytes {
+    if binding_offset > buffer_bytes || (attributes.is_empty() && binding_offset % 4 != 0) {
         return Err(invalid());
     }
     let mut max_attr_end: u64 = 0;
     for attr in attributes {
         let fmt = VertexFormat::from_vk_format(attr.format).ok_or_else(invalid)?;
-        if attr.offset % 4 != 0 {
+        let align = u64::from(fmt.min_align());
+        if u64::from(attr.stride) % align != 0 {
+            return Err(invalid());
+        }
+        let abs_off = binding_offset.checked_add(u64::from(attr.offset)).ok_or_else(invalid)?;
+        if abs_off % align != 0 {
             return Err(invalid());
         }
         let attr_end = u64::from(attr.offset)

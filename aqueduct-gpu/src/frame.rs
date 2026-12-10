@@ -381,6 +381,8 @@ pub enum IndexType {
     Uint16 = 0,
     /// 32-bit unsigned indices (`VK_INDEX_TYPE_UINT32`).
     Uint32 = 1,
+    /// 8-bit unsigned indices (`VK_INDEX_TYPE_UINT8`).
+    Uint8 = 2,
 }
 
 impl IndexType {
@@ -389,6 +391,7 @@ impl IndexType {
         match v {
             0 => Some(IndexType::Uint16),
             1 => Some(IndexType::Uint32),
+            2 => Some(IndexType::Uint8),
             _ => None,
         }
     }
@@ -2004,6 +2007,16 @@ pub enum FrameBodyError {
         /// Required alignment in bytes.
         align: usize,
     },
+    /// A wire field carried an out-of-range or unknown discriminant.
+    #[error("body for {op} has invalid {field} value {val}")]
+    InvalidValue {
+        /// Op name.
+        op: &'static str,
+        /// Field name.
+        field: &'static str,
+        /// Invalid numeric value.
+        val: u32,
+    },
 }
 
 // Convenience push_* methods for FrameBuilder. Each just encodes
@@ -2223,6 +2236,31 @@ impl FrameBuilder {
         );
         cmd.write_into(&mut body);
         self.push(FrameOp::DrawMultiIndexed, &body)
+    }
+
+    /// Encode and append a [`FrameOp::SetVertexInput`] record.
+    pub fn push_set_vertex_input(&mut self, cmd: &SetVertexInputCmd)
+        -> Result<(), FrameDecodeError>
+    {
+        let b_cnt = u32::try_from(cmd.bindings.len())
+            .ok()
+            .filter(|&n| n <= MAX_SET_VERTEX_BINDINGS)
+            .ok_or(FrameDecodeError::InvalidBody(
+                "SetVertexInput binding count exceeds MAX_SET_VERTEX_BINDINGS",
+            ))?;
+        let a_cnt = u32::try_from(cmd.attributes.len())
+            .ok()
+            .filter(|&n| n <= MAX_SET_VERTEX_ATTRS)
+            .ok_or(FrameDecodeError::InvalidBody(
+                "SetVertexInput attribute count exceeds MAX_SET_VERTEX_ATTRS",
+            ))?;
+        let mut body = Vec::with_capacity(
+            SetVertexInputCmd::HEADER_SIZE
+                + (b_cnt as usize) * SetVertexBindingItem::SIZE
+                + (a_cnt as usize) * SetVertexAttrItem::SIZE,
+        );
+        cmd.write_into(&mut body);
+        self.push(FrameOp::SetVertexInput, &body)
     }
 
     /// Encode and append a [`FrameOp::ResetQueryPool`] record.
@@ -2822,6 +2860,166 @@ impl DrawMultiIndexedCmd {
             });
         }
         Ok(Self { instance_count, first_instance, draws })
+    }
+}
+
+/// Hard safety limit on dynamic vertex bindings in [`SetVertexInputCmd`].
+pub const MAX_SET_VERTEX_BINDINGS: u32 = 16;
+
+/// Hard safety limit on dynamic vertex attributes in [`SetVertexInputCmd`].
+pub const MAX_SET_VERTEX_ATTRS: u32 = 32;
+
+/// One dynamic vertex binding description in [`SetVertexInputCmd`] (16 bytes LE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetVertexBindingItem {
+    /// Binding slot index.
+    pub binding: u32,
+    /// Byte stride between consecutive elements.
+    pub stride: u32,
+    /// True for `VK_VERTEX_INPUT_RATE_INSTANCE`.
+    pub per_instance: bool,
+    /// Instance rate divisor (`0`, `1`, or general divisor).
+    pub divisor: u32,
+}
+
+impl SetVertexBindingItem {
+    /// Serialised item size in bytes.
+    pub const SIZE: usize = 16;
+}
+
+/// One dynamic vertex attribute description in [`SetVertexInputCmd`] (16 bytes LE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetVertexAttrItem {
+    /// Shader input location.
+    pub location: u32,
+    /// Source vertex binding slot.
+    pub binding: u32,
+    /// Attribute vertex format.
+    pub format: crate::pipeline::VertexFormat,
+    /// Byte offset from the start of each binding element.
+    pub offset: u32,
+}
+
+impl SetVertexAttrItem {
+    /// Serialised item size in bytes.
+    pub const SIZE: usize = 16;
+}
+
+/// Body of [`FrameOp::SetVertexInput`] — mirrors `vkCmdSetVertexInputEXT`.
+/// Wire layout: `{ binding_count u32, attr_count u32 }` (8B)
+/// followed by `binding_count * 16B` and `attr_count * 16B`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetVertexInputCmd {
+    /// Dynamic vertex binding descriptions.
+    pub bindings: Vec<SetVertexBindingItem>,
+    /// Dynamic vertex attribute descriptions.
+    pub attributes: Vec<SetVertexAttrItem>,
+}
+
+impl SetVertexInputCmd {
+    /// Fixed header size in bytes before the variable binding/attribute arrays.
+    pub const HEADER_SIZE: usize = 8;
+
+    fn write_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.bindings.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.attributes.len() as u32).to_le_bytes());
+        for b in &self.bindings {
+            out.extend_from_slice(&b.binding.to_le_bytes());
+            out.extend_from_slice(&b.stride.to_le_bytes());
+            out.extend_from_slice(&u32::from(b.per_instance).to_le_bytes());
+            out.extend_from_slice(&b.divisor.to_le_bytes());
+        }
+        for a in &self.attributes {
+            out.extend_from_slice(&a.location.to_le_bytes());
+            out.extend_from_slice(&a.binding.to_le_bytes());
+            out.extend_from_slice(&(a.format as u32).to_le_bytes());
+            out.extend_from_slice(&a.offset.to_le_bytes());
+        }
+    }
+
+    /// Encode into a freshly allocated wire byte vector.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            Self::HEADER_SIZE
+                + self.bindings.len() * SetVertexBindingItem::SIZE
+                + self.attributes.len() * SetVertexAttrItem::SIZE,
+        );
+        self.write_into(&mut out);
+        out
+    }
+
+    /// Decode from wire bytes with strict length, count, and format/enum checks.
+    pub fn from_bytes(body: &[u8]) -> Result<Self, FrameBodyError> {
+        const OP: &str = "SetVertexInput";
+        if body.len() < Self::HEADER_SIZE {
+            return Err(FrameBodyError::WrongLength {
+                op: OP,
+                expected: Self::HEADER_SIZE,
+                got: body.len(),
+            });
+        }
+        let b_cnt_u32 = read_u32_le(body, 0, OP)?;
+        let a_cnt_u32 = read_u32_le(body, 4, OP)?;
+        let max_b = MAX_SET_VERTEX_BINDINGS as usize;
+        let max_a = MAX_SET_VERTEX_ATTRS as usize;
+        let b_cnt = usize::try_from(b_cnt_u32)
+            .map_err(|_| FrameBodyError::CountTooLarge { op: OP, count: usize::MAX, max: max_b })?;
+        if b_cnt > max_b {
+            return Err(FrameBodyError::CountTooLarge { op: OP, count: b_cnt, max: max_b });
+        }
+        let a_cnt = usize::try_from(a_cnt_u32)
+            .map_err(|_| FrameBodyError::CountTooLarge { op: OP, count: usize::MAX, max: max_a })?;
+        if a_cnt > max_a {
+            return Err(FrameBodyError::CountTooLarge { op: OP, count: a_cnt, max: max_a });
+        }
+        let b_bytes = b_cnt
+            .checked_mul(SetVertexBindingItem::SIZE)
+            .ok_or(FrameBodyError::CountTooLarge { op: OP, count: b_cnt, max: max_b })?;
+        let a_bytes = a_cnt
+            .checked_mul(SetVertexAttrItem::SIZE)
+            .ok_or(FrameBodyError::CountTooLarge { op: OP, count: a_cnt, max: max_a })?;
+        let expected = Self::HEADER_SIZE
+            .checked_add(b_bytes)
+            .and_then(|n| n.checked_add(a_bytes))
+            .ok_or(FrameBodyError::CountTooLarge { op: OP, count: a_cnt, max: max_a })?;
+        if body.len() != expected {
+            return Err(FrameBodyError::WrongLength { op: OP, expected, got: body.len() });
+        }
+        let mut bindings = Vec::with_capacity(b_cnt);
+        let mut off = Self::HEADER_SIZE;
+        for _ in 0..b_cnt {
+            let binding = read_u32_le(body, off, OP)?;
+            let stride = read_u32_le(body, off + 4, OP)?;
+            let pi_raw = read_u32_le(body, off + 8, OP)?;
+            if pi_raw > 1 {
+                return Err(FrameBodyError::InvalidValue { op: OP, field: "per_instance", val: pi_raw });
+            }
+            let divisor = read_u32_le(body, off + 12, OP)?;
+            bindings.push(SetVertexBindingItem {
+                binding,
+                stride,
+                per_instance: pi_raw != 0,
+                divisor,
+            });
+            off += SetVertexBindingItem::SIZE;
+        }
+        let mut attributes = Vec::with_capacity(a_cnt);
+        for _ in 0..a_cnt {
+            let location = read_u32_le(body, off, OP)?;
+            let binding = read_u32_le(body, off + 4, OP)?;
+            let fmt_raw = read_u32_le(body, off + 8, OP)?;
+            let format = crate::pipeline::VertexFormat::from_u32(fmt_raw)
+                .ok_or(FrameBodyError::InvalidValue { op: OP, field: "format", val: fmt_raw })?;
+            let attr_off = read_u32_le(body, off + 12, OP)?;
+            attributes.push(SetVertexAttrItem {
+                location,
+                binding,
+                format,
+                offset: attr_off,
+            });
+            off += SetVertexAttrItem::SIZE;
+        }
+        Ok(Self { bindings, attributes })
     }
 }
 
@@ -3932,7 +4130,7 @@ mod tests {
 
     #[test]
     fn bind_index_buf_cmd_roundtrip() {
-        for it in [IndexType::Uint16, IndexType::Uint32] {
+        for it in [IndexType::Uint16, IndexType::Uint32, IndexType::Uint8] {
             let cmd = BindIndexBufCmd {
                 buffer_id: 0x2000_0007, index_type: it, offset: 4096,
             };
@@ -4313,6 +4511,73 @@ mod tests {
         let (op1, b1) = dec.next().unwrap().unwrap();
         assert_eq!(op1, FrameOp::DrawMultiIndexed);
         assert_eq!(DrawMultiIndexedCmd::from_bytes(b1).unwrap(), dmi);
+        assert!(dec.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn set_vertex_input_cmd_roundtrip_and_rejects_bad_inputs() {
+        let cmd = SetVertexInputCmd {
+            bindings: vec![
+                SetVertexBindingItem { binding: 0, stride: 16, per_instance: false, divisor: 1 },
+                SetVertexBindingItem { binding: 1, stride: 12, per_instance: true, divisor: 3 },
+            ],
+            attributes: vec![
+                SetVertexAttrItem {
+                    location: 0,
+                    binding: 0,
+                    format: crate::pipeline::VertexFormat::R32g32b32a32Sfloat,
+                    offset: 0,
+                },
+                SetVertexAttrItem {
+                    location: 1,
+                    binding: 1,
+                    format: crate::pipeline::VertexFormat::R32g32b32Uint,
+                    offset: 4,
+                },
+            ],
+        };
+        let bytes = cmd.to_bytes();
+        assert_eq!(SetVertexInputCmd::from_bytes(&bytes).unwrap(), cmd);
+
+        // Trailing byte rejected.
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(matches!(
+            SetVertexInputCmd::from_bytes(&extra),
+            Err(FrameBodyError::WrongLength { op: "SetVertexInput", .. })
+        ));
+
+        // Out-of-bounds per_instance (>1) rejected.
+        let mut bad_pi = bytes.clone();
+        bad_pi[8 + 8..8 + 12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(matches!(
+            SetVertexInputCmd::from_bytes(&bad_pi),
+            Err(FrameBodyError::InvalidValue { op: "SetVertexInput", field: "per_instance", val: 2 })
+        ));
+
+        // Unknown VertexFormat rejected.
+        let mut bad_fmt = bytes.clone();
+        let attr_fmt_off = SetVertexInputCmd::HEADER_SIZE + 2 * SetVertexBindingItem::SIZE + 8;
+        bad_fmt[attr_fmt_off..attr_fmt_off + 4].copy_from_slice(&999u32.to_le_bytes());
+        assert!(matches!(
+            SetVertexInputCmd::from_bytes(&bad_fmt),
+            Err(FrameBodyError::InvalidValue { op: "SetVertexInput", field: "format", val: 999 })
+        ));
+
+        // Excessive binding count rejected.
+        let mut bad_cnt = [0u8; 8];
+        bad_cnt[0..4].copy_from_slice(&(MAX_SET_VERTEX_BINDINGS + 1).to_le_bytes());
+        assert!(matches!(
+            SetVertexInputCmd::from_bytes(&bad_cnt),
+            Err(FrameBodyError::CountTooLarge { op: "SetVertexInput", .. })
+        ));
+
+        let mut fb = FrameBuilder::new(4096);
+        fb.push_set_vertex_input(&cmd).unwrap();
+        let mut dec = FrameDecoder::new(fb.as_slice());
+        let (op, b) = dec.next().unwrap().unwrap();
+        assert_eq!(op, FrameOp::SetVertexInput);
+        assert_eq!(SetVertexInputCmd::from_bytes(b).unwrap(), cmd);
         assert!(dec.next().unwrap().is_none());
     }
 }

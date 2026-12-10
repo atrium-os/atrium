@@ -364,6 +364,10 @@ pub enum FrameOp {
     DrawMulti = 0x0046,
     /// Multi-draw indexed command (`vkCmdDrawMultiIndexedEXT`).
     DrawMultiIndexed = 0x0047,
+    /// Set per-attachment color write enables (`vkCmdSetColorWriteEnableEXT`).
+    SetColorWriteEnable = 0x0048,
+    /// Set dynamic vertex input bindings & attributes (`vkCmdSetVertexInputEXT`).
+    SetVertexInput = 0x0049,
 
     /// Compute dispatch with explicit grid dimensions.
     Dispatch        = 0x0050,
@@ -493,6 +497,8 @@ impl FrameOp {
             0x0045 => FrameOp::DrawIndexedIndirectCount,
             0x0046 => FrameOp::DrawMulti,
             0x0047 => FrameOp::DrawMultiIndexed,
+            0x0048 => FrameOp::SetColorWriteEnable,
+            0x0049 => FrameOp::SetVertexInput,
             0x0050 => FrameOp::Dispatch,
             0x0051 => FrameOp::DispatchIndirect,
             0x0052 => FrameOp::DispatchBase,
@@ -569,6 +575,8 @@ impl FrameOp {
         FrameOp::DrawIndexedIndirectCount,
         FrameOp::DrawMulti,
         FrameOp::DrawMultiIndexed,
+        FrameOp::SetColorWriteEnable,
+        FrameOp::SetVertexInput,
         FrameOp::Dispatch,
         FrameOp::DispatchIndirect,
         FrameOp::DispatchBase,
@@ -691,6 +699,8 @@ impl FrameOp {
             | FrameOp::DrawIndexedIndirectCount
             | FrameOp::DrawMulti
             | FrameOp::DrawMultiIndexed
+            | FrameOp::SetColorWriteEnable
+            | FrameOp::SetVertexInput
             | FrameOp::ClearAttachments
             | FrameOp::PipelineBarrier
             | FrameOp::WaitEvents

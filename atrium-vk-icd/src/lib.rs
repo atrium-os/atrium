@@ -407,6 +407,13 @@ const EXT_DYN_RASTERIZER_DISCARD: u32 = 1 << 12;
 const EXT_DYN_DEPTH_BIAS_ENABLE: u32 = 1 << 13;
 const EXT_DYN_DEPTH_BIAS: u32 = 1 << 14;
 const EXT_DYN_PRIMITIVE_RESTART: u32 = 1 << 15;
+const EXT_DYN_COLOR_WRITE_ENABLE: u32 = 1 << 16;
+
+const VK_ATTACHMENT_LOAD_OP_NONE: u32 = 1_000_400_000;
+#[inline]
+const fn load_op_preserves(op: u32) -> bool {
+    op == 0 || op == VK_ATTACHMENT_LOAD_OP_NONE
+}
 
 #[derive(Debug, Clone, Copy)]
 struct StaticPipelineDynState {
@@ -431,6 +438,7 @@ struct StaticPipelineDynState {
     stencil_back_write_mask: u32,
     stencil_front_reference: u32,
     stencil_back_reference: u32,
+    color_write_enable_mask: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1877,6 +1885,12 @@ unsafe fn device_extensions_for(
         exts.push((b"VK_EXT_dynamic_rendering_unused_attachments\0".as_slice(), 1));
         exts.push((b"VK_KHR_vertex_attribute_divisor\0".as_slice(), 1));
         exts.push((b"VK_EXT_vertex_attribute_divisor\0".as_slice(), 3));
+        exts.push((b"VK_KHR_load_store_op_none\0".as_slice(), 1));
+        exts.push((b"VK_EXT_load_store_op_none\0".as_slice(), 1));
+        exts.push((b"VK_KHR_index_type_uint8\0".as_slice(), 1));
+        exts.push((b"VK_EXT_index_type_uint8\0".as_slice(), 1));
+        exts.push((b"VK_EXT_color_write_enable\0".as_slice(), 1));
+        exts.push((b"VK_EXT_vertex_input_dynamic_state\0".as_slice(), 2));
     }
     if caps.buffer_device_address {
         exts.push((b"VK_KHR_buffer_device_address\0".as_slice(), 1));
@@ -2670,6 +2684,33 @@ unsafe fn validate_requested_device_features(
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 }
+                ST::PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceIndexTypeUint8Features{KHR,EXT}.
+                    let iu = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceIndexTypeUint8FeaturesKHR,
+                    );
+                    if iu.index_type_uint8 != 0 && !caps.full_graphics {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceColorWriteEnableFeaturesEXT.
+                    let cw = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceColorWriteEnableFeaturesEXT,
+                    );
+                    if cw.color_write_enable != 0 && !caps.full_graphics {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                ST::PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT => {
+                    // SAFETY: sType identifies a caller-owned VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT.
+                    let vi = std::ptr::read_unaligned(
+                        node as *const ash::vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT,
+                    );
+                    if vi.vertex_input_dynamic_state != 0 && !caps.full_graphics {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
                 ST::DEVICE_PRIVATE_DATA_CREATE_INFO => {
                     // SAFETY: sType identifies a caller-owned VkDevicePrivateDataCreateInfo.
                     let pdci = std::ptr::read_unaligned(node as *const ash::vk::DevicePrivateDataCreateInfo);
@@ -3406,6 +3447,14 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             Some(std::mem::transmute::<
                 unsafe extern "C" fn(VkCommandBuffer, u32), FnVoidPtr,
             >(vkCmdSetPrimitiveRestartEnable)),
+        "vkCmdSetColorWriteEnableEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32, *const u32), FnVoidPtr,
+            >(vkCmdSetColorWriteEnableEXT)),
+        "vkCmdSetVertexInputEXT" =>
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(VkCommandBuffer, u32, *const c_void, u32, *const c_void), FnVoidPtr,
+            >(vkCmdSetVertexInputEXT)),
         // Arc 131: 1.0 stencil dynamic state.
         "vkCmdSetStencilCompareMask" =>
             Some(std::mem::transmute::<
@@ -5883,6 +5932,33 @@ unsafe fn populate_features2_pnext(pd: &AtriumPhysicalDevice, p_next: *mut c_voi
                     ..Default::default()
                 });
             }
+            ST::PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceIndexTypeUint8Features{KHR,EXT} node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceIndexTypeUint8FeaturesKHR {
+                    s_type: ST::PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR,
+                    p_next: next,
+                    index_type_uint8: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceColorWriteEnableFeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceColorWriteEnableFeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT,
+                    p_next: next,
+                    color_write_enable: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
+            ST::PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT => {
+                // SAFETY: sType identifies a writable VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT node.
+                write_pnext_node(node, |next| ash::vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT {
+                    s_type: ST::PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT,
+                    p_next: next,
+                    vertex_input_dynamic_state: vk_bool(caps.full_graphics),
+                    ..Default::default()
+                });
+            }
             _ => {}
         });
     }
@@ -6982,6 +7058,116 @@ unsafe fn ensure_dummy_fs_shader(
 /// `p_depth_stencil_state`, `p_color_blend_state`, `p_rasterization_state`,
 /// `p_input_assembly_state`, `p_multisample_state`) and their inner slice pointers
 /// must point to valid, initialized Vulkan structs for the duration of this call.
+fn convert_vk_vertex_format(fmt: ash::vk::Format) -> Option<aqueduct_gpu::pipeline::VertexFormat> {
+    use aqueduct_gpu::pipeline::VertexFormat;
+    match fmt {
+        ash::vk::Format::R32_SFLOAT => Some(VertexFormat::R32Sfloat),
+        ash::vk::Format::R32G32_SFLOAT => Some(VertexFormat::R32g32Sfloat),
+        ash::vk::Format::R32G32B32_SFLOAT => Some(VertexFormat::R32g32b32Sfloat),
+        ash::vk::Format::R32G32B32A32_SFLOAT => Some(VertexFormat::R32g32b32a32Sfloat),
+        ash::vk::Format::R32_SINT => Some(VertexFormat::R32Sint),
+        ash::vk::Format::R32_UINT => Some(VertexFormat::R32Uint),
+        ash::vk::Format::R32G32_SINT => Some(VertexFormat::R32g32Sint),
+        ash::vk::Format::R32G32_UINT => Some(VertexFormat::R32g32Uint),
+        ash::vk::Format::R32G32B32_SINT => Some(VertexFormat::R32g32b32Sint),
+        ash::vk::Format::R32G32B32_UINT => Some(VertexFormat::R32g32b32Uint),
+        ash::vk::Format::R32G32B32A32_SINT => Some(VertexFormat::R32g32b32a32Sint),
+        ash::vk::Format::R32G32B32A32_UINT => Some(VertexFormat::R32g32b32a32Uint),
+        ash::vk::Format::R8G8B8A8_UNORM => Some(VertexFormat::R8g8b8a8Unorm),
+        ash::vk::Format::R16G16_SFLOAT => Some(VertexFormat::R16g16Sfloat),
+        ash::vk::Format::R16G16B16A16_SFLOAT => Some(VertexFormat::R16g16b16a16Sfloat),
+        ash::vk::Format::A2B10G10R10_UNORM_PACK32 => Some(VertexFormat::A2b10g10r10Unorm),
+        ash::vk::Format::R8_UNORM => Some(VertexFormat::R8Unorm),
+        ash::vk::Format::R8_SNORM => Some(VertexFormat::R8Snorm),
+        ash::vk::Format::R8_UINT => Some(VertexFormat::R8Uint),
+        ash::vk::Format::R8_SINT => Some(VertexFormat::R8Sint),
+        ash::vk::Format::R8G8_UNORM => Some(VertexFormat::R8g8Unorm),
+        ash::vk::Format::R8G8_SNORM => Some(VertexFormat::R8g8Snorm),
+        ash::vk::Format::R8G8_UINT => Some(VertexFormat::R8g8Uint),
+        ash::vk::Format::R8G8_SINT => Some(VertexFormat::R8g8Sint),
+        ash::vk::Format::R8G8B8A8_SNORM => Some(VertexFormat::R8g8b8a8Snorm),
+        ash::vk::Format::R8G8B8A8_UINT => Some(VertexFormat::R8g8b8a8Uint),
+        ash::vk::Format::R8G8B8A8_SINT => Some(VertexFormat::R8g8b8a8Sint),
+        ash::vk::Format::B8G8R8A8_UNORM => Some(VertexFormat::B8g8r8a8Unorm),
+        ash::vk::Format::R16_UNORM => Some(VertexFormat::R16Unorm),
+        ash::vk::Format::R16_SNORM => Some(VertexFormat::R16Snorm),
+        ash::vk::Format::R16_UINT => Some(VertexFormat::R16Uint),
+        ash::vk::Format::R16_SINT => Some(VertexFormat::R16Sint),
+        ash::vk::Format::R16_SFLOAT => Some(VertexFormat::R16Sfloat),
+        ash::vk::Format::R16G16_UNORM => Some(VertexFormat::R16g16Unorm),
+        ash::vk::Format::R16G16_SNORM => Some(VertexFormat::R16g16Snorm),
+        ash::vk::Format::R16G16_UINT => Some(VertexFormat::R16g16Uint),
+        ash::vk::Format::R16G16_SINT => Some(VertexFormat::R16g16Sint),
+        ash::vk::Format::R16G16B16_UNORM => Some(VertexFormat::R16g16b16Unorm),
+        ash::vk::Format::R16G16B16_SNORM => Some(VertexFormat::R16g16b16Snorm),
+        ash::vk::Format::R16G16B16_UINT => Some(VertexFormat::R16g16b16Uint),
+        ash::vk::Format::R16G16B16_SINT => Some(VertexFormat::R16g16b16Sint),
+        ash::vk::Format::R16G16B16_SFLOAT => Some(VertexFormat::R16g16b16Sfloat),
+        ash::vk::Format::R16G16B16A16_UNORM => Some(VertexFormat::R16g16b16a16Unorm),
+        ash::vk::Format::R16G16B16A16_SNORM => Some(VertexFormat::R16g16b16a16Snorm),
+        ash::vk::Format::R16G16B16A16_UINT => Some(VertexFormat::R16g16b16a16Uint),
+        ash::vk::Format::R16G16B16A16_SINT => Some(VertexFormat::R16g16b16a16Sint),
+        _ => None,
+    }
+}
+
+unsafe fn has_dyn_vertex_input(info: &ash::vk::GraphicsPipelineCreateInfo) -> bool {
+    const MAX_DYN_STATES: u32 = 64;
+    if info.p_dynamic_state.is_null() {
+        return false;
+    }
+    // SAFETY: `p_dynamic_state` points to a caller-owned `VkPipelineDynamicStateCreateInfo`.
+    let ds = unsafe { &*info.p_dynamic_state };
+    if ds.p_dynamic_states.is_null() || ds.dynamic_state_count > MAX_DYN_STATES {
+        return false;
+    }
+    for idx in 0..ds.dynamic_state_count as usize {
+        // SAFETY: `p_dynamic_states` holds `dynamic_state_count` initialized items.
+        if unsafe { *ds.p_dynamic_states.add(idx) } == ash::vk::DynamicState::VERTEX_INPUT_EXT {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn extract_color_write_enable_mask(
+    info: &ash::vk::GraphicsPipelineCreateInfo,
+) -> Result<u32, VkResult> {
+    if info.p_color_blend_state.is_null() {
+        return Ok(u32::MAX);
+    }
+    // SAFETY: `p_color_blend_state` points to a valid `VkPipelineColorBlendStateCreateInfo`.
+    let cb = unsafe { &*info.p_color_blend_state };
+    let mut mask = u32::MAX;
+    // SAFETY: `cb.p_next` is null or a caller-owned Vulkan pNext chain.
+    let res = unsafe {
+        for_each_pnext_const(cb.p_next, |s_type, node| {
+            if s_type == ash::vk::StructureType::PIPELINE_COLOR_WRITE_CREATE_INFO_EXT {
+                // SAFETY: sType identifies a readable VkPipelineColorWriteCreateInfoEXT.
+                let cw = std::ptr::read_unaligned(
+                    node as *const ash::vk::PipelineColorWriteCreateInfoEXT,
+                );
+                if cw.attachment_count > residency::MAX_COLOR_ATTACHMENTS
+                    || (cw.attachment_count > 0 && cw.p_color_write_enables.is_null())
+                {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                for i in 0..cw.attachment_count as usize {
+                    let en = std::ptr::read_unaligned(cw.p_color_write_enables.add(i));
+                    if en == 0 && i < 32 {
+                        mask &= !(1u32 << i);
+                    }
+                }
+            }
+            VK_SUCCESS
+        })
+    };
+    if res != VK_SUCCESS {
+        return Err(res);
+    }
+    Ok(mask)
+}
+
 unsafe fn build_tier2_pipeline_blob(
     dev: &AtriumDevice,
     info: &ash::vk::GraphicsPipelineCreateInfo,
@@ -6989,8 +7175,7 @@ unsafe fn build_tier2_pipeline_blob(
     use aqueduct_gpu::{
         Tier2BlendState, Tier2CullMode, Tier2DepthState, Tier2FrontFace,
         Tier2LogicOp, Tier2PipelineStateBlob, Tier2PrimitiveTopology, Tier2RasterState,
-        Tier2StencilState, VertexAttributeDesc, VertexBindingDesc,
-        VertexFormat, VertexInputState,
+        Tier2StencilState, VertexAttributeDesc, VertexBindingDesc, VertexInputState,
     };
 
     if info.stage_count == 0
@@ -7008,6 +7193,8 @@ unsafe fn build_tier2_pipeline_blob(
     let mut fs_hash = [0u8; 32];
     let mut vs_entry: Vec<u8> = b"main".to_vec();
     let mut fs_entry: Vec<u8> = b"main".to_vec();
+    let mut vs_spec_overrides: Vec<(u32, u32)> = Vec::new();
+    let mut fs_spec_overrides: Vec<(u32, u32)> = Vec::new();
     let mut vs_varying_bytes: u32 = 0;
     let mut fs_uses_implicit_lod = false;
     let mut fs_uses_derivatives = false;
@@ -7029,6 +7216,8 @@ unsafe fn build_tier2_pipeline_blob(
             ash::vk::ShaderStageFlags::VERTEX => {
                 vs_id = rid;
                 vs_entry = entry;
+                // SAFETY: `stage.p_specialization_info` is null or valid for this pipeline create call.
+                vs_spec_overrides = unsafe { extract_spec_overrides(stage.p_specialization_info) }.ok()?;
                 if let Some(am) = m {
                     vs_varying_bytes = am.vs_varying_bytes;
                     vs_hash = am.bytecode_hash;
@@ -7037,6 +7226,8 @@ unsafe fn build_tier2_pipeline_blob(
             ash::vk::ShaderStageFlags::FRAGMENT => {
                 fs_id = rid;
                 fs_entry = entry;
+                // SAFETY: `stage.p_specialization_info` is null or valid for this pipeline create call.
+                fs_spec_overrides = unsafe { extract_spec_overrides(stage.p_specialization_info) }.ok()?;
                 if let Some(am) = m {
                     fs_uses_implicit_lod = am.uses_implicit_lod;
                     fs_uses_derivatives = am.uses_derivatives;
@@ -7057,95 +7248,81 @@ unsafe fn build_tier2_pipeline_blob(
         }
     };
 
-    // Vertex-input state.
-    let vi = info.p_vertex_input_state;
-    if vi.is_null() { return None; }
-    // SAFETY: `vi` is non-null and borrows a caller-owned `VkPipelineVertexInputStateCreateInfo`.
-    let vi = unsafe { &*vi };
-    if vi.vertex_binding_description_count > residency::MAX_VERTEX_BINDINGS
-        || vi.vertex_attribute_description_count > residency::MAX_VERTEX_ATTRIBUTES
-    {
-        return None;
-    }
-    if (vi.vertex_binding_description_count > 0 && vi.p_vertex_binding_descriptions.is_null())
-        || (vi.vertex_attribute_description_count > 0 && vi.p_vertex_attribute_descriptions.is_null())
-    {
-        return None;
-    }
-    let mut bindings = Vec::with_capacity(vi.vertex_binding_description_count as usize);
-    for b in 0..vi.vertex_binding_description_count {
-        // SAFETY: `p_vertex_binding_descriptions` holds `vertex_binding_description_count` items.
-        let bd = unsafe { &*vi.p_vertex_binding_descriptions.offset(b as isize) };
-        bindings.push(VertexBindingDesc {
-            binding: bd.binding,
-            stride: bd.stride,
-            per_instance: bd.input_rate == ash::vk::VertexInputRate::INSTANCE,
-        });
-    }
-    let mut attributes = Vec::with_capacity(vi.vertex_attribute_description_count as usize);
-    for a in 0..vi.vertex_attribute_description_count {
-        // SAFETY: `p_vertex_attribute_descriptions` holds `vertex_attribute_description_count` items.
-        let ad = unsafe { &*vi.p_vertex_attribute_descriptions.offset(a as isize) };
-        let fmt = match ad.format {
-            ash::vk::Format::R32_SFLOAT             => VertexFormat::R32Sfloat,
-            ash::vk::Format::R32G32_SFLOAT          => VertexFormat::R32g32Sfloat,
-            ash::vk::Format::R32G32B32_SFLOAT       => VertexFormat::R32g32b32Sfloat,
-            ash::vk::Format::R32G32B32A32_SFLOAT    => VertexFormat::R32g32b32a32Sfloat,
-            ash::vk::Format::R32_SINT               => VertexFormat::R32Sint,
-            ash::vk::Format::R32_UINT               => VertexFormat::R32Uint,
-            ash::vk::Format::R32G32_SINT            => VertexFormat::R32g32Sint,
-            ash::vk::Format::R32G32_UINT            => VertexFormat::R32g32Uint,
-            ash::vk::Format::R32G32B32_SINT         => VertexFormat::R32g32b32Sint,
-            ash::vk::Format::R32G32B32_UINT         => VertexFormat::R32g32b32Uint,
-            ash::vk::Format::R32G32B32A32_SINT      => VertexFormat::R32g32b32a32Sint,
-            ash::vk::Format::R32G32B32A32_UINT      => VertexFormat::R32g32b32a32Uint,
-            ash::vk::Format::R8G8B8A8_UNORM         => VertexFormat::R8g8b8a8Unorm,
-            ash::vk::Format::R16G16_SFLOAT          => VertexFormat::R16g16Sfloat,
-            ash::vk::Format::R16G16B16A16_SFLOAT    => VertexFormat::R16g16b16a16Sfloat,
-            ash::vk::Format::A2B10G10R10_UNORM_PACK32 => VertexFormat::A2b10g10r10Unorm,
-            // Unsupported -- skip the whole pipeline rather than
-            // misencode a format the host can't decode.
-            _ => return None,
-        };
-        attributes.push(VertexAttributeDesc {
-            location: ad.location,
-            binding: ad.binding,
-            format: fmt,
-            offset: ad.offset,
-        });
-    }
+    // Vertex-input state (ignored when VK_DYNAMIC_STATE_VERTEX_INPUT_EXT is active).
+    // SAFETY: `info` is live for this call.
+    let dynamic_vertex_input = unsafe { has_dyn_vertex_input(info) };
     let mut binding_divisors: Vec<(u32, u32)> = Vec::new();
-    // SAFETY: `vi.p_next` is null or a caller-owned Vulkan pNext chain.
-    let div_res = unsafe {
-        for_each_pnext_const(vi.p_next, |s_type, node| {
-            if s_type == ash::vk::StructureType::PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR {
-                // SAFETY: sType identifies a readable VkPipelineVertexInputDivisorStateCreateInfo{KHR,EXT}.
-                let di = std::ptr::read_unaligned(
-                    node as *const ash::vk::PipelineVertexInputDivisorStateCreateInfoKHR,
-                );
-                if di.vertex_binding_divisor_count > residency::MAX_VERTEX_BINDINGS
-                    || (di.vertex_binding_divisor_count > 0 && di.p_vertex_binding_divisors.is_null())
-                {
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                for i in 0..di.vertex_binding_divisor_count as usize {
-                    let item = std::ptr::read_unaligned(di.p_vertex_binding_divisors.add(i));
-                    if let Some(existing) =
-                        binding_divisors.iter_mut().find(|(b, _)| *b == item.binding)
+    let vertex_input = if dynamic_vertex_input {
+        VertexInputState::default()
+    } else {
+        let vi = info.p_vertex_input_state;
+        if vi.is_null() { return None; }
+        // SAFETY: `vi` is non-null and borrows a caller-owned `VkPipelineVertexInputStateCreateInfo`.
+        let vi = unsafe { &*vi };
+        if vi.vertex_binding_description_count > residency::MAX_VERTEX_BINDINGS
+            || vi.vertex_attribute_description_count > residency::MAX_VERTEX_ATTRIBUTES
+        {
+            return None;
+        }
+        if (vi.vertex_binding_description_count > 0 && vi.p_vertex_binding_descriptions.is_null())
+            || (vi.vertex_attribute_description_count > 0 && vi.p_vertex_attribute_descriptions.is_null())
+        {
+            return None;
+        }
+        let mut bindings = Vec::with_capacity(vi.vertex_binding_description_count as usize);
+        for b in 0..vi.vertex_binding_description_count {
+            // SAFETY: `p_vertex_binding_descriptions` holds `vertex_binding_description_count` items.
+            let bd = unsafe { &*vi.p_vertex_binding_descriptions.offset(b as isize) };
+            bindings.push(VertexBindingDesc {
+                binding: bd.binding,
+                stride: bd.stride,
+                per_instance: bd.input_rate == ash::vk::VertexInputRate::INSTANCE,
+            });
+        }
+        let mut attributes = Vec::with_capacity(vi.vertex_attribute_description_count as usize);
+        for a in 0..vi.vertex_attribute_description_count {
+            // SAFETY: `p_vertex_attribute_descriptions` holds `vertex_attribute_description_count` items.
+            let ad = unsafe { &*vi.p_vertex_attribute_descriptions.offset(a as isize) };
+            let fmt = convert_vk_vertex_format(ad.format)?;
+            attributes.push(VertexAttributeDesc {
+                location: ad.location,
+                binding: ad.binding,
+                format: fmt,
+                offset: ad.offset,
+            });
+        }
+        // SAFETY: `vi.p_next` is null or a caller-owned Vulkan pNext chain.
+        let div_res = unsafe {
+            for_each_pnext_const(vi.p_next, |s_type, node| {
+                if s_type == ash::vk::StructureType::PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR {
+                    // SAFETY: sType identifies a readable VkPipelineVertexInputDivisorStateCreateInfo{KHR,EXT}.
+                    let di = std::ptr::read_unaligned(
+                        node as *const ash::vk::PipelineVertexInputDivisorStateCreateInfoKHR,
+                    );
+                    if di.vertex_binding_divisor_count > residency::MAX_VERTEX_BINDINGS
+                        || (di.vertex_binding_divisor_count > 0 && di.p_vertex_binding_divisors.is_null())
                     {
-                        existing.1 = item.divisor;
-                    } else {
-                        binding_divisors.push((item.binding, item.divisor));
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    for i in 0..di.vertex_binding_divisor_count as usize {
+                        let item = std::ptr::read_unaligned(di.p_vertex_binding_divisors.add(i));
+                        if let Some(existing) =
+                            binding_divisors.iter_mut().find(|(b, _)| *b == item.binding)
+                        {
+                            existing.1 = item.divisor;
+                        } else {
+                            binding_divisors.push((item.binding, item.divisor));
+                        }
                     }
                 }
-            }
-            VK_SUCCESS
-        })
+                VK_SUCCESS
+            })
+        };
+        if div_res != VK_SUCCESS {
+            return None;
+        }
+        VertexInputState { bindings, attributes }
     };
-    if div_res != VK_SUCCESS {
-        return None;
-    }
-    let vertex_input = VertexInputState { bindings, attributes };
 
     // Depth-stencil state (optional). Sent unconditionally when a
     // depth-stencil block is present so pipelines that disable depth
@@ -7399,6 +7576,9 @@ unsafe fn build_tier2_pipeline_blob(
         (ms.rasterization_samples.as_raw()).max(1)
     };
 
+    // SAFETY: `info` is live for this call.
+    let color_write_enable_mask = unsafe { extract_color_write_enable_mask(info) }.ok()?;
+
     let blob = Tier2PipelineStateBlob {
         vertex_input, depth, blend, blend_extra, raster,
         topology, primitive_restart_enable, stencil,
@@ -7411,6 +7591,10 @@ unsafe fn build_tier2_pipeline_blob(
         binding_divisors,
         depth_attachment_unused,
         stencil_attachment_unused,
+        color_write_enable_mask,
+        dynamic_vertex_input,
+        vs_spec_overrides,
+        fs_spec_overrides,
     };
     let bytes = postcard::to_allocvec(&blob).ok()?;
     let mut key_hash = residency::graphics_pipeline_key_hash(
@@ -7539,11 +7723,16 @@ unsafe fn extract_static_pipeline_dyn_state(
                     ash::vk::DynamicState::PRIMITIVE_RESTART_ENABLE => {
                         dyn_mask |= EXT_DYN_PRIMITIVE_RESTART
                     }
+                    ash::vk::DynamicState::COLOR_WRITE_ENABLE_EXT => {
+                        dyn_mask |= EXT_DYN_COLOR_WRITE_ENABLE
+                    }
                     _ => {}
                 }
             }
         }
     }
+    // SAFETY: `info` is live for this call.
+    let color_write_enable_mask = unsafe { extract_color_write_enable_mask(info) }.unwrap_or(u32::MAX);
     let (
         cull_mode,
         front_face,
@@ -7608,6 +7797,7 @@ unsafe fn extract_static_pipeline_dyn_state(
             stencil_back_write_mask: 0xff,
             stencil_front_reference: 0,
             stencil_back_reference: 0,
+            color_write_enable_mask,
         }
     } else {
         // SAFETY: `p_depth_stencil_state` points to a valid `VkPipelineDepthStencilStateCreateInfo`.
@@ -7634,6 +7824,7 @@ unsafe fn extract_static_pipeline_dyn_state(
             stencil_back_write_mask: ds.back.write_mask,
             stencil_front_reference: ds.front.reference,
             stencil_back_reference: ds.back.reference,
+            color_write_enable_mask,
         }
     }
 }
@@ -7742,6 +7933,12 @@ fn emit_static_pipeline_dyn_state(
         let _ = cb.frame.push(
             FrameOp::SetPrimitiveRestartEnable,
             &sds.primitive_restart_enable.to_le_bytes(),
+        );
+    }
+    if (dm & EXT_DYN_COLOR_WRITE_ENABLE) == 0 {
+        let _ = cb.frame.push(
+            FrameOp::SetColorWriteEnable,
+            &sds.color_write_enable_mask.to_le_bytes(),
         );
     }
 }
@@ -8828,6 +9025,86 @@ pub unsafe extern "C" fn vkCmdSetPrimitiveRestartEnable(
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetPrimitiveRestartEnable, &body);
 }
 
+/// `vkCmdSetColorWriteEnableEXT` — dynamic per-attachment color write enables (`VK_EXT_color_write_enable`).
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetColorWriteEnableEXT(
+    command_buffer:        VkCommandBuffer,
+    attachment_count:      u32,
+    p_color_write_enables: *const u32,
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if attachment_count > residency::MAX_COLOR_ATTACHMENTS
+        || (attachment_count > 0 && p_color_write_enables.is_null())
+    {
+        cb.recording_error = true;
+        return;
+    }
+    let mut mask = u32::MAX;
+    for i in 0..attachment_count as usize {
+        // SAFETY: `p_color_write_enables` is non-null with `attachment_count` initialized VkBool32 elements.
+        let en = unsafe { std::ptr::read_unaligned(p_color_write_enables.add(i)) };
+        if en == 0 && i < 32 {
+            mask &= !(1u32 << i);
+        }
+    }
+    cb.has_ext_dyn_state = true;
+    let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetColorWriteEnable, &mask.to_le_bytes());
+}
+
+/// `vkCmdSetVertexInputEXT` — dynamic vertex input bindings & attributes (`VK_EXT_vertex_input_dynamic_state`).
+#[no_mangle]
+pub unsafe extern "C" fn vkCmdSetVertexInputEXT(
+    command_buffer:                 VkCommandBuffer,
+    vertex_binding_description_count:   u32,
+    p_vertex_binding_descriptions:      *const c_void,
+    vertex_attribute_description_count: u32,
+    p_vertex_attribute_descriptions:    *const c_void,
+) {
+    let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    if vertex_binding_description_count > aqueduct_gpu::MAX_SET_VERTEX_BINDINGS
+        || vertex_attribute_description_count > aqueduct_gpu::MAX_SET_VERTEX_ATTRS
+        || (vertex_binding_description_count > 0 && p_vertex_binding_descriptions.is_null())
+        || (vertex_attribute_description_count > 0 && p_vertex_attribute_descriptions.is_null())
+    {
+        cb.recording_error = true;
+        return;
+    }
+    let b_ptr = p_vertex_binding_descriptions as *const ash::vk::VertexInputBindingDescription2EXT;
+    let a_ptr = p_vertex_attribute_descriptions as *const ash::vk::VertexInputAttributeDescription2EXT;
+    let mut bindings = Vec::with_capacity(vertex_binding_description_count as usize);
+    for i in 0..vertex_binding_description_count as usize {
+        // SAFETY: `b_ptr` points to `vertex_binding_description_count` initialized descriptions.
+        let bd = unsafe { std::ptr::read_unaligned(b_ptr.add(i)) };
+        let per_instance = bd.input_rate == ash::vk::VertexInputRate::INSTANCE;
+        bindings.push(aqueduct_gpu::SetVertexBindingItem {
+            binding: bd.binding,
+            stride: bd.stride,
+            per_instance,
+            divisor: if per_instance { bd.divisor } else { 1 },
+        });
+    }
+    let mut attributes = Vec::with_capacity(vertex_attribute_description_count as usize);
+    for i in 0..vertex_attribute_description_count as usize {
+        // SAFETY: `a_ptr` points to `vertex_attribute_description_count` initialized descriptions.
+        let ad = unsafe { std::ptr::read_unaligned(a_ptr.add(i)) };
+        let Some(fmt) = convert_vk_vertex_format(ad.format) else {
+            cb.recording_error = true;
+            return;
+        };
+        attributes.push(aqueduct_gpu::SetVertexAttrItem {
+            location: ad.location,
+            binding: ad.binding,
+            format: fmt,
+            offset: ad.offset,
+        });
+    }
+    cb.has_ext_dyn_state = true;
+    let cmd = aqueduct_gpu::SetVertexInputCmd { bindings, attributes };
+    if cb.frame.push_set_vertex_input(&cmd).is_err() {
+        cb.recording_error = true;
+    }
+}
+
 // Dynamic stencil per-face state entries.  Each pushes a
 // (face_mask, payload) tuple; the daemon walker keys the
 // override on face_mask's FRONT (bit 0) / BACK (bit 1)
@@ -9041,10 +9318,8 @@ pub unsafe extern "C" fn vkCmdBindIndexBuffer(
     let rid = resolve_buffer(cb, buffer);
     let it = match index_type {
         0 => aqueduct_gpu::frame::IndexType::Uint16,
-        // Treat anything other than UINT16 as UINT32 -- the
-        // tier-2 path rejects non-{0,1} index_type at decode
-        // time anyway, and dropping the record here would mask
-        // the error.
+        1_000_265_000 => aqueduct_gpu::frame::IndexType::Uint8,
+        // Treat anything else as UINT32 -- the tier-2 path rejects non-{0,1,UINT8}.
         _ => aqueduct_gpu::frame::IndexType::Uint32,
     };
     let _ = cb.frame.push_bind_index_buf(aqueduct_gpu::frame::BindIndexBufCmd {
@@ -10784,7 +11059,7 @@ fn begin_rp_subpass(
             .rp
             .attachments
             .get(ci)
-            .is_some_and(|a| a.load_op == 0);
+            .is_some_and(|a| load_op_preserves(a.load_op));
         if load_is_preserve {
             (0u32, true)
         } else {
@@ -10805,7 +11080,7 @@ fn begin_rp_subpass(
                 .rp
                 .attachments
                 .get(di)
-                .is_some_and(|a| a.load_op == 0);
+                .is_some_and(|a| load_op_preserves(a.load_op));
             let c_z = if z_preserve {
                 0u32
             } else {
@@ -10820,7 +11095,7 @@ fn begin_rp_subpass(
                 .rp
                 .attachments
                 .get(di)
-                .is_some_and(|a| a.stencil_load_op == 0);
+                .is_some_and(|a| load_op_preserves(a.stencil_load_op));
             let c_s = if s_preserve {
                 0u32
             } else {
@@ -11031,7 +11306,7 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
             .as_ref()
             .and_then(|rp| rp.attachments.first())
             .map(|a| a.load_op);
-        let preserve = first_load_op == Some(0);
+        let preserve = first_load_op.is_some_and(load_op_preserves);
         let resolve_image_id = |view: u64| -> Option<aqueduct_gpu::ids::ResourceId> {
             let img = dev.image_views.lock().ok()
                 .and_then(|v| v.get(&view).map(|iv| iv.image))?;
@@ -11369,7 +11644,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
             layered_clears.push(clear_att);
         }
         if idx == 0 {
-            preserve = is_resuming || load_op == 0;
+            preserve = is_resuming || load_op_preserves(load_op);
             // SAFETY: clearValue.float32 occupies offsets 52..68.
             let r  = unsafe { std::ptr::read_unaligned(att.add(52) as *const f32) };
             // SAFETY: clearValue.float32[1] at offset 56.
@@ -11413,7 +11688,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
         if let Some(did) = image_id {
             // SAFETY: offset 44 in VkRenderingAttachmentInfo is `loadOp`.
             let d_load_op = unsafe { std::ptr::read_unaligned(p_depth.add(44) as *const u32) };
-            preserve_depth = is_resuming || d_load_op == 0;
+            preserve_depth = is_resuming || load_op_preserves(d_load_op);
             // SAFETY: offset 52 in VkRenderingAttachmentInfo is `clearValue.depthStencil.depth`.
             let depth_clear = unsafe { std::ptr::read_unaligned(p_depth.add(52) as *const f32) };
             if !is_resuming && d_load_op == 1 {
@@ -11435,7 +11710,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
             // SAFETY: offsets 44 and 56 in VkRenderingAttachmentInfo are `loadOp` and `clearValue.depthStencil.stencil`.
             let s_load_op = unsafe { std::ptr::read_unaligned(p_stencil.add(44) as *const u32) };
             let s_val = unsafe { std::ptr::read_unaligned(p_stencil.add(56) as *const u32) };
-            preserve_stencil = is_resuming || s_load_op == 0;
+            preserve_stencil = is_resuming || load_op_preserves(s_load_op);
             stencil_clear = Some((s_val & 0xff) as u8);
             if !is_resuming && s_load_op == 1 {
                 let mut cv = [0u8; 16];
@@ -35677,6 +35952,296 @@ devices: Vec::new(),
         assert_eq!(multi_idx_draws[0].draws[1].vertex_offset, -3);
 
         unsafe {
+            vkDestroyCommandPool(dev, cp, std::ptr::null());
+            vkDestroyDevice(dev, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn wave40_extensions_load_store_op_none_uint8_color_write_enable_and_dynamic_vertex_input() {
+        use ash::vk::{self, Handle};
+
+        let mut inst = AtriumInstance {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            client: None,
+            checked_compute: false,
+            checked_graphics: false,
+            vertex_color: false,
+            can_present: false,
+            full_graphics: true,
+            buffer_device_address: true,
+            ray_query: false,
+            ray_tracing_pipeline: false,
+            descriptor_indexing: true,
+            extended_cmds: true,
+            gpu_queries: true,
+            timeline_semaphore: true,
+            draw_indirect_count: true,
+            shader_i64_f16: true,
+            shader_i8_i16_dot: true,
+            msaa_4x: true,
+            bc_formats: false,
+            multiview_subpass: true,
+            timeline: std::sync::atomic::AtomicU64::new(0),
+            devices: Vec::new(),
+        };
+        let mut pd = AtriumPhysicalDevice {
+            loader_dispatch_slot: VK_ICD_LOADER_MAGIC,
+            backend_vendor: aqueduct_gpu::GpuVendor::Amd,
+            backend_generation: 0x4609,
+            instance: &mut inst as *mut AtriumInstance,
+        };
+        let phys: VkPhysicalDevice = (&mut pd as *mut AtriumPhysicalDevice).cast();
+        let dev_exts = unsafe { device_extensions_for(phys) };
+        let ext_names: Vec<&str> = dev_exts
+            .iter()
+            .map(|(n, _)| CStr::from_bytes_with_nul(n).unwrap().to_str().unwrap())
+            .collect();
+        for wanted in [
+            "VK_KHR_load_store_op_none",
+            "VK_EXT_load_store_op_none",
+            "VK_KHR_index_type_uint8",
+            "VK_EXT_index_type_uint8",
+            "VK_EXT_color_write_enable",
+            "VK_EXT_vertex_input_dynamic_state",
+        ] {
+            assert!(ext_names.contains(&wanted), "missing device extension {wanted}");
+        }
+
+        // 2. vkGetPhysicalDeviceFeatures2 + vkCreateDevice feature checks.
+        let mut idx8_f = vk::PhysicalDeviceIndexTypeUint8FeaturesKHR::default();
+        let mut cwe_f = vk::PhysicalDeviceColorWriteEnableFeaturesEXT::default();
+        let mut vi_f = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default();
+        let mut f2 = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut idx8_f)
+            .push_next(&mut cwe_f)
+            .push_next(&mut vi_f);
+        unsafe { vkGetPhysicalDeviceFeatures2(phys, &mut f2 as *mut _ as *mut c_void) };
+        assert_eq!(idx8_f.index_type_uint8, VK_TRUE);
+        assert_eq!(cwe_f.color_write_enable, VK_TRUE);
+        assert_eq!(vi_f.vertex_input_dynamic_state, VK_TRUE);
+
+        let qci = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(0)
+            .queue_priorities(&[1.0]);
+        let exts: [*const i8; 6] = [
+            c"VK_KHR_load_store_op_none".as_ptr(),
+            c"VK_EXT_load_store_op_none".as_ptr(),
+            c"VK_KHR_index_type_uint8".as_ptr(),
+            c"VK_EXT_index_type_uint8".as_ptr(),
+            c"VK_EXT_color_write_enable".as_ptr(),
+            c"VK_EXT_vertex_input_dynamic_state".as_ptr(),
+        ];
+        let mut d_idx8_f = vk::PhysicalDeviceIndexTypeUint8FeaturesKHR::default()
+            .index_type_uint8(true);
+        let mut d_cwe_f = vk::PhysicalDeviceColorWriteEnableFeaturesEXT::default()
+            .color_write_enable(true);
+        let mut d_vi_f = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default()
+            .vertex_input_dynamic_state(true);
+        let mut ci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&qci))
+            .enabled_extension_names(&exts)
+            .push_next(&mut d_idx8_f)
+            .push_next(&mut d_cwe_f)
+            .push_next(&mut d_vi_f);
+        let _ = &mut ci;
+        let mut dev: VkDevice = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { vkCreateDevice(phys, &ci as *const _ as *const c_void, std::ptr::null(), &mut dev) },
+            VK_SUCCESS
+        );
+        assert!(unsafe { vkGetDeviceProcAddr(dev, c"vkCmdSetColorWriteEnableEXT".as_ptr()) }.is_some());
+        assert!(unsafe { vkGetDeviceProcAddr(dev, c"vkCmdSetVertexInputEXT".as_ptr()) }.is_some());
+
+        // 3. Static COLOR_WRITE_ENABLE mask & dynamic VERTEX_INPUT_EXT extraction (null pVertexInputState).
+        let dev_ref = unsafe { &*(dev as *const AtriumDevice) };
+        dev_ref.shaders.lock().unwrap().insert(
+            21,
+            AtriumShaderModule {
+                shader_id: Some(aqueduct_gpu::ids::ResourceId(77)),
+                bytecode_hash: [0x77; 32],
+                local_size: None,
+                ssbo_binding_count: 0,
+                workgroup_size: 1,
+                uses_barrier: false,
+                vs_varying_bytes: 0,
+                uses_implicit_lod: false,
+                uses_derivatives: false,
+                writes_frag_depth: false,
+            },
+        );
+        dev_ref.shaders.lock().unwrap().insert(
+            22,
+            AtriumShaderModule {
+                shader_id: Some(aqueduct_gpu::ids::ResourceId(78)),
+                bytecode_hash: [0x78; 32],
+                local_size: None,
+                ssbo_binding_count: 0,
+                workgroup_size: 1,
+                uses_barrier: false,
+                vs_varying_bytes: 0,
+                uses_implicit_lod: false,
+                uses_derivatives: false,
+                writes_frag_depth: false,
+            },
+        );
+        let cwe_enables = [VK_FALSE, VK_TRUE];
+        let mut cwe_ci = vk::PipelineColorWriteCreateInfoEXT::default()
+            .color_write_enables(&cwe_enables);
+        let blend_atts = [vk::PipelineColorBlendAttachmentState::default(); 2];
+        let cb_ci = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(&blend_atts)
+            .push_next(&mut cwe_ci);
+        let dyn_states = [vk::DynamicState::VERTEX_INPUT_EXT];
+        let ds_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vk::ShaderModule::from_raw(21))
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(vk::ShaderModule::from_raw(22))
+                .name(c"main"),
+        ];
+        let gp_full = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .color_blend_state(&cb_ci)
+            .dynamic_state(&ds_ci);
+        let (_, blob_bytes, base_kh) = unsafe { build_tier2_pipeline_blob(dev_ref, &gp_full) }
+            .expect("extract with null pVertexInputState + VERTEX_INPUT_EXT");
+        let blob: aqueduct_gpu::Tier2PipelineStateBlob = postcard::from_bytes(&blob_bytes).unwrap();
+        assert!(blob.dynamic_vertex_input);
+        assert_eq!(blob.color_write_enable_mask, u32::MAX & !1u32);
+        assert!(blob.vs_spec_overrides.is_empty());
+        assert!(blob.fs_spec_overrides.is_empty());
+
+        // Graphics VS/FS VkSpecializationInfo overrides (including 1-byte uint8 0xfe).
+        let spec_data_u8: [u8; 2] = [0xfe, 0x2a];
+        let spec_entries_vs = [
+            vk::SpecializationMapEntry { constant_id: 1, offset: 0, size: 1 },
+            vk::SpecializationMapEntry { constant_id: 2, offset: 1, size: 1 },
+        ];
+        let spec_info_vs = vk::SpecializationInfo::default()
+            .map_entries(&spec_entries_vs)
+            .data(&spec_data_u8);
+        let spec_data_fs: u32 = 7;
+        let spec_entry_fs = [vk::SpecializationMapEntry { constant_id: 3, offset: 0, size: 4 }];
+        let spec_info_fs = vk::SpecializationInfo {
+            map_entry_count: 1,
+            p_map_entries: spec_entry_fs.as_ptr(),
+            data_size: 4,
+            p_data: (&spec_data_fs as *const u32).cast(),
+            ..Default::default()
+        };
+        let stages_spec = [
+            stages[0].specialization_info(&spec_info_vs),
+            stages[1].specialization_info(&spec_info_fs),
+        ];
+        let gp_spec = gp_full.stages(&stages_spec);
+        let (_, spec_blob_bytes, spec_kh) = unsafe { build_tier2_pipeline_blob(dev_ref, &gp_spec) }
+            .expect("build_tier2_pipeline_blob with graphics spec constants");
+        let spec_blob: aqueduct_gpu::Tier2PipelineStateBlob =
+            postcard::from_bytes(&spec_blob_bytes).unwrap();
+        assert_eq!(spec_blob.vs_spec_overrides, vec![(1, 0xfe), (2, 0x2a)]);
+        assert_eq!(spec_blob.fs_spec_overrides, vec![(3, 7)]);
+        assert_ne!(spec_kh, base_kh, "spec overrides must produce distinct pipeline key hash");
+        let sds = unsafe { extract_static_pipeline_dyn_state(&gp_full) };
+        assert_eq!(sds.dyn_mask & EXT_DYN_COLOR_WRITE_ENABLE, 0);
+        assert_eq!(sds.color_write_enable_mask, u32::MAX & !1u32);
+
+        // 4. Command recording: LOAD_OP_NONE preserves, UINT8 index buffer, SetColorWriteEnableEXT, SetVertexInputEXT.
+        let mut cp: u64 = 0;
+        let cp_ci = vk::CommandPoolCreateInfo::default();
+        assert_eq!(unsafe { vkCreateCommandPool(dev, &cp_ci as *const _ as *const _, std::ptr::null(), &mut cp) }, VK_SUCCESS);
+        let mut cb: VkCommandBuffer = std::ptr::null_mut();
+        let cb_ai = vk::CommandBufferAllocateInfo::default().command_pool(vk::Handle::from_raw(cp)).command_buffer_count(1);
+        assert_eq!(unsafe { vkAllocateCommandBuffers(dev, &cb_ai as *const _ as *const _, &mut cb) }, VK_SUCCESS);
+        let bi = vk::CommandBufferBeginInfo::default();
+        assert_eq!(unsafe { vkBeginCommandBuffer(cb, &bi as *const _ as *const _) }, VK_SUCCESS);
+
+        let mut img: u64 = 0;
+        let img_ci = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: 16, height: 16, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+        assert_eq!(unsafe { vkCreateImage(dev, &img_ci as *const _ as *const _, std::ptr::null(), &mut img) }, VK_SUCCESS);
+        let mut view: u64 = 0;
+        let view_ci = vk::ImageViewCreateInfo::default()
+            .image(vk::Handle::from_raw(img))
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 });
+        assert_eq!(unsafe { vkCreateImageView(dev, &view_ci as *const _ as *const _, std::ptr::null(), &mut view) }, VK_SUCCESS);
+
+        let col_att = [vk::RenderingAttachmentInfo::default()
+            .image_view(vk::Handle::from_raw(view))
+            .load_op(vk::AttachmentLoadOp::NONE_KHR)
+            .store_op(vk::AttachmentStoreOp::NONE)];
+        let rinfo = vk::RenderingInfo::default()
+            .render_area(vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: 16, height: 16 } })
+            .layer_count(1)
+            .color_attachments(&col_att);
+        unsafe { vkCmdBeginRendering(cb, &rinfo as *const _ as *const _) };
+        let cwe_vals = [VK_TRUE, VK_FALSE, VK_TRUE];
+        unsafe { vkCmdSetColorWriteEnableEXT(cb, cwe_vals.len() as u32, cwe_vals.as_ptr()) };
+        let b2 = [vk::VertexInputBindingDescription2EXT::default()
+            .binding(0)
+            .stride(16)
+            .input_rate(vk::VertexInputRate::INSTANCE)
+            .divisor(2)];
+        let a2 = [vk::VertexInputAttributeDescription2EXT::default()
+            .location(0)
+            .binding(0)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(4)];
+        unsafe { vkCmdSetVertexInputEXT(cb, 1, b2.as_ptr().cast(), 1, a2.as_ptr().cast()) };
+        unsafe { vkCmdBindIndexBuffer(cb, 0, 5, vk::IndexType::UINT8_KHR.as_raw() as u32) };
+        unsafe { vkCmdEndRendering(cb) };
+        assert_eq!(unsafe { vkEndCommandBuffer(cb) }, VK_SUCCESS);
+
+        let cb_ref = unsafe { &*(cb as *const AtriumCommandBuffer) };
+        assert!(!cb_ref.recording_error);
+        let mut dec = aqueduct_gpu::frame::FrameDecoder::new(cb_ref.frame.as_bytes());
+        let mut saw_preserve = false;
+        let mut saw_cwe = None;
+        let mut saw_vi = None;
+        let mut saw_u8_ib = false;
+        while let Some((op, body)) = dec.next().unwrap() {
+            match op {
+                aqueduct_gpu::opcodes::FrameOp::BeginRenderPass => {
+                    saw_preserve = (u32::from_le_bytes(body[8..12].try_into().unwrap()) & 1) != 0;
+                }
+                aqueduct_gpu::opcodes::FrameOp::SetColorWriteEnable => {
+                    saw_cwe = Some(u32::from_le_bytes(body.try_into().unwrap()));
+                }
+                aqueduct_gpu::opcodes::FrameOp::SetVertexInput => {
+                    saw_vi = Some(aqueduct_gpu::SetVertexInputCmd::from_bytes(body).unwrap());
+                }
+                aqueduct_gpu::opcodes::FrameOp::BindIndexBuf => {
+                    let ib = aqueduct_gpu::BindIndexBufCmd::from_bytes(body).unwrap();
+                    if ib.index_type == aqueduct_gpu::IndexType::Uint8 && ib.offset == 5 {
+                        saw_u8_ib = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_preserve, "VK_ATTACHMENT_LOAD_OP_NONE must set NO_CLEAR");
+        assert_eq!(saw_cwe, Some(u32::MAX & !(1u32 << 1)));
+        let vi_cmd = saw_vi.expect("SetVertexInput must be encoded");
+        assert_eq!(vi_cmd.bindings[0].divisor, 2);
+        assert!(vi_cmd.bindings[0].per_instance);
+        assert_eq!(vi_cmd.attributes[0].offset, 4);
+        assert!(saw_u8_ib, "VK_INDEX_TYPE_UINT8 must encode IndexType::Uint8");
+
+        unsafe {
+            vkDestroyImageView(dev, view, std::ptr::null());
+            vkDestroyImage(dev, img, std::ptr::null());
             vkDestroyCommandPool(dev, cp, std::ptr::null());
             vkDestroyDevice(dev, std::ptr::null());
         }
