@@ -410,12 +410,19 @@ impl Session {
                 ResourceTable::validate_namespace(req.buffer_id).map_err(anyhow::Error::msg)?;
                 ensure!(self.table.get_buffer(req.buffer_id).is_none(), "buffer already exists");
                 let memory = self.table.get_memory(req.backing_region).context("backing memory not in session")?;
-                let end = req.region_offset.checked_add(req.size).filter(|&n| n <= memory.size)
+                let _end = req.region_offset.checked_add(req.size).filter(|&n| n <= memory.size)
                     .context("buffer exceeds backing memory")?;
-                ensure!(!self.table.image_in_region(req.backing_region) && !self.table.buffer_overlaps(req.backing_region, req.region_offset, end),
-                    "native worker cannot alias Vulkan memory");
+                ensure!(!self.table.image_in_region(req.backing_region),
+                    "native worker cannot alias Vulkan image memory");
                 self.backend
-                    .buffer_create_checked_with_usage(req.buffer_id, req.size, memory.usage)
+                    .buffer_create_checked_in_region(
+                        req.buffer_id,
+                        req.size,
+                        req.backing_region,
+                        req.region_offset,
+                        memory.size,
+                        memory.usage,
+                    )
                     .map_err(anyhow::Error::msg)?;
                 self.table.insert_buffer(req.buffer_id, BufferRecord {
                     backing_region: req.backing_region, region_offset: req.region_offset, size: req.size,
@@ -628,6 +635,14 @@ impl Session {
             && (req.base_array_layer != 0 || req.layer_count != 1)
         {
             return Err("3D image view requires base_array_layer == 0 and layer_count == 1".into());
+        }
+        if req.view_type == WireImageViewType::Tex1D
+            && (img.height != 1 || img.depth != 1 || req.layer_count != 1)
+        {
+            return Err("1D image view requires height == 1, depth == 1, and layer_count == 1".into());
+        }
+        if req.view_type == WireImageViewType::Tex1DArray && (img.height != 1 || img.depth != 1) {
+            return Err("1D array image view requires height == 1 and depth == 1".into());
         }
         self.backend.image_view_create(req)?;
         self.table.insert_image_view(
@@ -2324,5 +2339,150 @@ mod tests {
                 (buf_vram, 2048, MemoryUsage::BufferBacking as u8),
             ]
         );
+    }
+
+    #[test]
+    fn wave43_session_allows_buffer_aliasing_and_tex1d_views() {
+        let state = Arc::new(FullGfxMockState::default());
+        let backend = Arc::new(FullGfxMockBackend { state });
+        let (app, worker) = UnixStream::pair().unwrap();
+        let s = Session::new(Connection::wrap(worker).unwrap(), backend);
+        let join = thread::spawn(move || s.run());
+        let mut conn = Connection::wrap(app).unwrap();
+
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_HANDSHAKE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&HandshakePayload {
+                protocol_version: 1,
+                client_kind: ClientKind::VulkanIcd,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = conn.recv_message().unwrap();
+
+        let id = |n: u32| ResourceId::new(aqueduct_gpu::ids::IdNamespace::IcdRuntime, n);
+        let mem = id(10);
+        let buf1 = id(11);
+        let buf2 = id(12);
+        let img1d = id(13);
+        let img_overlap = id(14);
+        let view1d = id(15);
+        let view1d_arr = id(16);
+
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_MEMORY_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&MemoryCreatePayload {
+                region_id: mem,
+                size: 16384,
+                usage: MemoryUsage::BufferBacking,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = conn.recv_message().unwrap();
+
+        for bid in [buf1, buf2] {
+            conn.send_message(
+                CLASS_GPU,
+                OP_GPU_BUFFER_CREATE,
+                flag::RESPONSE_EXPECTED,
+                &postcard::to_stdvec(&BufferCreatePayload {
+                    buffer_id: bid,
+                    backing_region: mem,
+                    region_offset: 0,
+                    size: 1024,
+                    usage: 0x20,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let res: Result<(), String> =
+                postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+            assert!(res.is_ok(), "aliased buffer {bid:?} must succeed: {res:?}");
+        }
+
+        // Overlapping image at offset 0 still fails closed (buffer-image disjointness preserved).
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_IMAGE_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&ImageCreatePayload {
+                image_id: img_overlap,
+                backing_region: mem,
+                region_offset: 0,
+                format: 37,
+                width: 16,
+                height: 16,
+                depth: 1,
+                mip_levels: 1,
+                array_layers: 1,
+                usage: 0x04,
+                samples: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let res_overlap: Result<(), String> =
+            postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+        assert!(res_overlap.is_err(), "overlapping image must fail");
+
+        conn.send_message(
+            CLASS_GPU,
+            OP_GPU_IMAGE_CREATE,
+            flag::RESPONSE_EXPECTED,
+            &postcard::to_stdvec(&ImageCreatePayload {
+                image_id: img1d,
+                backing_region: mem,
+                region_offset: 4096,
+                format: 37,
+                width: 64,
+                height: 1,
+                depth: 1,
+                mip_levels: 1,
+                array_layers: 3,
+                usage: 0x04,
+                samples: 1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let res_1d: Result<(), String> =
+            postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+        assert!(res_1d.is_ok(), "1D image must succeed: {res_1d:?}");
+
+        for (vid, vt, lc) in [
+            (view1d, WireImageViewType::Tex1D, 1),
+            (view1d_arr, WireImageViewType::Tex1DArray, 3),
+        ] {
+            conn.send_message(
+                CLASS_GPU,
+                OP_GPU_IMAGE_VIEW_CREATE,
+                flag::RESPONSE_EXPECTED,
+                &postcard::to_stdvec(&ImageViewCreatePayload {
+                    view_id: vid,
+                    image_id: img1d,
+                    view_type: vt,
+                    format: 37,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: lc,
+                    components: [0; 4],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let res_v: Result<(), String> =
+                postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+            assert!(res_v.is_ok(), "1D/1DArray view must succeed: {res_v:?}");
+        }
+
+        drop(conn);
+        join.join().unwrap().unwrap();
     }
 }

@@ -44,17 +44,17 @@ fn huge_private_offset_rejected_instead_of_oom() {
 #[test]
 fn total_entry_state_vgpr_cap_rejected() {
     let mut f = empty_fn("many_privs", Stage::Compute);
-    f.privates = vec![4096; 5]; // 5 * 1024 = 5120 dwords > 4096 cap
+    f.privates = vec![32768; 3]; // 3 * 8192 = 24576 dwords > 16384 cap
     let off = f.new_value(Ty::I32);
     let val = f.new_value(Ty::I32);
     f.body.push(Node::Inst(Inst { result: Some(off), op: Op::Const(0) }));
     f.body.push(Node::Inst(Inst { result: Some(val), op: Op::Const(1) }));
-    for i in 0..5u32 {
+    for i in 0..3u32 {
         f.body.push(Node::Inst(Inst { result: None, op: Op::Store(Space::Private(i), off, val) }));
     }
     f.body.push(Node::Inst(Inst { result: None, op: Op::Return }));
 
-    let err = compile(&f).expect_err("total entry state > 4096 dwords must be rejected");
+    let err = compile(&f).expect_err("total entry state > 16384 dwords must be rejected");
     assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
 }
 
@@ -140,7 +140,7 @@ fn rt_sbt_bounds_guard_skips_oob_miss_and_shader_record_reads() {
     rg.body.push(Node::Inst(Inst {
         result: None,
         op: Op::TraceRay {
-            accel: (0, 0),
+            accel: AccelTarget::Binding(0, 0),
             ray_flags: z,
             cull_mask: mask,
             sbt_offset: z,
@@ -329,7 +329,7 @@ fn incoming_and_outgoing_payload_slots_separated_in_closest_hit() {
     rg.body.push(Node::Inst(Inst {
         result: None,
         op: Op::TraceRay {
-            accel: (0, 0),
+            accel: AccelTarget::Binding(0, 0),
             ray_flags: z,
             cull_mask: mask,
             sbt_offset: z,
@@ -380,7 +380,7 @@ fn incoming_and_outgoing_payload_slots_separated_in_closest_hit() {
     ch.body.push(Node::Inst(Inst {
         result: None,
         op: Op::TraceRay {
-            accel: (0, 0),
+            accel: AccelTarget::Binding(0, 0),
             ray_flags: cskip,
             cull_mask: cmask,
             sbt_offset: cz,
@@ -587,7 +587,7 @@ fn ray_query_reinit_with_distinct_as_and_multi_hit_group_anyhit_intersection() {
     rg.body.push(Node::Inst(Inst {
         result: None,
         op: Op::TraceRay {
-            accel: (0, 0),
+            accel: AccelTarget::Binding(0, 0),
             ray_flags: rz,
             cull_mask: rmask,
             sbt_offset: rone,
@@ -901,7 +901,7 @@ fn dynamic_private_sub_dword_load_and_store_compile_safely() {
     }
 
     // Unaligned and slot-exceeding constant sub-dword private accesses remain rejected.
-    for (byte_off, is_load) in [(1u32, true), (1, false), (4096, true), (4096, false)] {
+    for (byte_off, is_load) in [(1u32, true), (1, false), (32768, true), (32768, false)] {
         let mut f = empty_fn("bad_const_priv_sub32", Stage::Compute);
         f.privates = vec![16];
         f.buffers = vec![(0, 0)];

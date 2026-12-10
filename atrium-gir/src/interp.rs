@@ -1060,6 +1060,7 @@ impl<'a> Wg<'a> {
                         Builtin::SubgroupLocalId => [l as u32 % SUBGROUP_SIZE, 0, 0, 0],
                         Builtin::SubgroupId => [l as u32 / SUBGROUP_SIZE, 0, 0, 0],
                         Builtin::NumSubgroups => [(self.n as u32).div_ceil(SUBGROUP_SIZE), 0, 0, 0],
+                        Builtin::HelperInvocation => [0, 0, 0, 0],
                         Builtin::VertexIndex | Builtin::InstanceIndex | Builtin::BaseVertex | Builtin::BaseInstance
                         | Builtin::DrawIndex | Builtin::FragCoord | Builtin::FrontFacing | Builtin::PrimitiveId
                         | Builtin::ViewIndex => {
@@ -1256,7 +1257,7 @@ impl<'a> Wg<'a> {
                     };
                     Some(rgba.map(f32::to_bits))
                 }
-                Op::ImageStore { image, coord, texel } => {
+                Op::ImageStore { image, coord, texel, .. } => {
                     if !self.demoted[l] {
                         let c = self.get(*coord, l);
                         let t = self.get(*texel, l).map(f);
@@ -1270,7 +1271,7 @@ impl<'a> Wg<'a> {
                         Some([0; 4])
                     } else {
                         let c = self.get(*coord, l);
-                        let (x, y) = (c[0] as i32, if matches!(dim, ImageDim::Dim1D) { 0 } else { c[1] as i32 });
+                        let (x, y) = (c[0] as i32, if matches!(dim, ImageDim::Dim1D | ImageDim::Dim1DArray) { 0 } else { c[1] as i32 });
                         let v = s1(self, *val);
                         let img = self.images.get_mut(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;
                         if x >= 0 && y >= 0 && (x as u32) < img.width && (y as u32) < img.height {
@@ -1300,7 +1301,7 @@ impl<'a> Wg<'a> {
                         Some([0; 4])
                     } else {
                         let c = self.get(*coord, l);
-                        let (x, y) = (c[0] as i32, if matches!(dim, ImageDim::Dim1D) { 0 } else { c[1] as i32 });
+                        let (x, y) = (c[0] as i32, if matches!(dim, ImageDim::Dim1D | ImageDim::Dim1DArray) { 0 } else { c[1] as i32 });
                         let exp = s1(self, *expected);
                         let des = s1(self, *desired);
                         let img = self.images.get_mut(image).ok_or_else(|| InterpError(format!("image {image:?} not bound")))?;

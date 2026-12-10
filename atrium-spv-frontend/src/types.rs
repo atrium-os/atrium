@@ -316,12 +316,15 @@ impl TypeContext {
                         "TypeImage MS={ms} not supported",
                     )));
                 } else if arrayed {
-                    if matches!(dim, rspirv::spirv::Dim::Dim2D) {
-                        ImageDimensionality::Dim2DArray
-                    } else {
-                        return Err(FrontendError::Unsupported(format!(
-                            "arrayed image dimensionality {dim:?} not supported",
-                        )));
+                    match dim {
+                        rspirv::spirv::Dim::Dim1D => ImageDimensionality::Dim1DArray,
+                        rspirv::spirv::Dim::Dim2D => ImageDimensionality::Dim2DArray,
+                        rspirv::spirv::Dim::DimCube => ImageDimensionality::CubeArray,
+                        other => {
+                            return Err(FrontendError::Unsupported(format!(
+                                "arrayed image dimensionality {other:?} not supported",
+                            )));
+                        }
                     }
                 } else {
                     translate_dim(dim)?

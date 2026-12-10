@@ -387,6 +387,8 @@ impl DescriptorSource {
 pub enum ImageDim {
     /// 1D texture.
     Dim1D,
+    /// 1D texture array.
+    Dim1DArray,
     /// 2D texture.
     Dim2D,
     /// 2D texture array.
@@ -395,6 +397,8 @@ pub enum ImageDim {
     Dim3D,
     /// Cube map texture.
     Cube,
+    /// Cube map array texture.
+    CubeArray,
     /// Subpass input attachment (`Dim = SubpassData`, `MS = 0`, fragment stage only).
     SubpassData,
     /// Multisampled subpass input attachment (`Dim = SubpassData`, `MS = 1`, fragment stage only).
@@ -447,6 +451,8 @@ pub enum Builtin {
     /// `gl_FragCoord` (`vec4<f32>`, fragment stage): window x, y, depth
     /// z and 1/w.
     FragCoord,
+    /// `gl_HelperInvocation` (`bool`, fragment stage).
+    HelperInvocation,
     /// `gl_FrontFacing` (`i32` 0 or 1, fragment stage).
     FrontFacing,
     /// `gl_PrimitiveID` (`i32`, fragment stage).
@@ -881,10 +887,12 @@ pub enum Op {
     ImageStore {
         /// Image binding `(set, binding)`.
         image: (u32, u32),
-        /// Integer texel coordinate (`vec2<i32>` / `vec3<i32>`).
+        /// Integer texel coordinate (`i32` / `ivec2` / `ivec3`).
         coord: ValueId,
         /// Texel value (`vec4`).
         texel: ValueId,
+        /// Image dimensionality.
+        dim: ImageDim,
     },
     /// Atomic read-modify-write on a storage image texel (`R32_UINT` / `R32_SINT`).
     ImageAtomic {
@@ -988,8 +996,8 @@ pub enum Op {
     },
     /// Trace a ray through an acceleration structure (ray-tracing pipeline).
     TraceRay {
-        /// Acceleration structure binding `(set, binding)`.
-        accel: (u32, u32),
+        /// Acceleration structure target: static binding or dynamic 64-bit TLAS VA (`vec2<i32>`).
+        accel: AccelTarget,
         /// Ray flags (`i32`).
         ray_flags: ValueId,
         /// Cull mask (`i32`).
@@ -1118,12 +1126,14 @@ pub enum Op {
         array_index: ValueId,
         /// True when `NonUniform` across subgroup lanes.
         non_uniform: bool,
-        /// Integer texel coordinate (`vec2<i32>` / `vec3<i32>`).
+        /// Integer texel coordinate (`i32` / `ivec2` / `ivec3`).
         coord: ValueId,
         /// Optional mip level (`i32`).
         lod: Option<ValueId>,
         /// Optional multisample sample index (`i32`).
         sample: Option<ValueId>,
+        /// Image dimensionality.
+        dim: ImageDim,
     },
     /// Storage image store into an image array.
     ImageStoreIndexed {
@@ -1135,10 +1145,12 @@ pub enum Op {
         array_index: ValueId,
         /// True when `NonUniform` across subgroup lanes.
         non_uniform: bool,
-        /// Integer texel coordinate (`vec2<i32>` / `vec3<i32>`).
+        /// Integer texel coordinate (`i32` / `ivec2` / `ivec3`).
         coord: ValueId,
         /// Texel value (`vec4`).
         texel: ValueId,
+        /// Image dimensionality.
+        dim: ImageDim,
     },
     /// Query image dimensions from an image array.
     ImageQuerySizeIndexed {
@@ -1315,8 +1327,12 @@ impl Op {
                 }
                 v
             }
-            Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
-                vec![*ray_flags, *cull_mask, *sbt_offset, *sbt_stride, *miss_index, *origin, *t_min, *direction, *t_max]
+            Op::TraceRay { accel, ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
+                let mut v = vec![*ray_flags, *cull_mask, *sbt_offset, *sbt_stride, *miss_index, *origin, *t_min, *direction, *t_max];
+                if let AccelTarget::DynamicVa(va) = accel {
+                    v.push(*va);
+                }
+                v
             }
             Op::LoadIndexed { array_index, offset, .. } => vec![*array_index, *offset],
             Op::StoreIndexed { array_index, offset, val, .. } => vec![*array_index, *offset, *val],
@@ -1438,8 +1454,12 @@ impl Op {
                 }
                 v
             }
-            Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
-                vec![ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max]
+            Op::TraceRay { accel, ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
+                let mut v = vec![ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max];
+                if let AccelTarget::DynamicVa(va) = accel {
+                    v.push(va);
+                }
+                v
             }
             Op::LoadIndexed { array_index, offset, .. } => vec![array_index, offset],
             Op::StoreIndexed { array_index, offset, val, .. } => vec![array_index, offset, val],
@@ -1667,7 +1687,9 @@ fn collect_region_bindings(
                     }
                 }
                 Op::TraceRay { accel, .. } => {
-                    accels.push(*accel);
+                    if let AccelTarget::Binding(s, b) = *accel {
+                        accels.push((s, b));
+                    }
                 }
                 Op::ImageSampleIndexed { image, sampler, .. } => {
                     if let DescriptorSource::Scalar(s, b) = image {
@@ -1769,7 +1791,7 @@ impl Function {
                         Op::ImageGather { image, sampler, coord, component, dim } => format!("image_gather.{dim:?} {image:?} {sampler:?} {coord}, comp={component}"),
                         Op::ImageSampleDref { image, sampler, coord, dref, lod, dim } => format!("image_sample_dref.{dim:?} {image:?} {sampler:?} {coord}, dref={dref} lod={lod:?}"),
                         Op::ImageLoad { image, coord, lod, sample, dim } => format!("image_load.{dim:?} {image:?} {coord} lod={lod:?} sample={sample:?}"),
-                        Op::ImageStore { image, coord, texel } => format!("image_store {image:?} {coord}, {texel}"),
+                        Op::ImageStore { image, coord, texel, dim } => format!("image_store.{dim:?} {image:?} {coord}, {texel}"),
                         Op::ImageAtomic { op, image, coord, val, dim } => format!("image_atomic.{op:?}.{dim:?} {image:?} {coord}, {val}"),
                         Op::ImageAtomicCompareExchange { image, coord, expected, desired, dim } => format!("image_atomic.cmpxchg.{dim:?} {image:?} {coord}, {expected}, {desired}"),
                         Op::ImageQuerySize { image, lod } => format!("image_query_size {image:?} lod={lod:?}"),
@@ -1804,11 +1826,11 @@ impl Function {
                         Op::ImageSampleIndexed { image, sampler, coord, bias, lod, dref, dim } => {
                             format!("image_sample_idx.{dim:?} {image:?} {sampler:?} {coord} bias={bias:?} lod={lod:?} dref={dref:?}")
                         }
-                        Op::ImageLoadIndexed { set, binding, array_index, non_uniform, coord, lod, sample } => {
-                            format!("image_load_idx ({set}, {binding})[{array_index} nu={non_uniform}] {coord} lod={lod:?} sample={sample:?}")
+                        Op::ImageLoadIndexed { set, binding, array_index, non_uniform, coord, lod, sample, dim } => {
+                            format!("image_load_idx.{dim:?} ({set}, {binding})[{array_index} nu={non_uniform}] {coord} lod={lod:?} sample={sample:?}")
                         }
-                        Op::ImageStoreIndexed { set, binding, array_index, non_uniform, coord, texel } => {
-                            format!("image_store_idx ({set}, {binding})[{array_index} nu={non_uniform}] {coord}, {texel}")
+                        Op::ImageStoreIndexed { set, binding, array_index, non_uniform, coord, texel, dim } => {
+                            format!("image_store_idx.{dim:?} ({set}, {binding})[{array_index} nu={non_uniform}] {coord}, {texel}")
                         }
                         Op::ImageQuerySizeIndexed { set, binding, array_index, non_uniform, lod } => {
                             format!("image_query_size_idx ({set}, {binding})[{array_index} nu={non_uniform}] lod={lod:?}")

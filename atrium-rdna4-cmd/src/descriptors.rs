@@ -40,6 +40,8 @@ pub const SQ_RSRC_IMG_TYPE_2D: u32 = 9;
 pub const SQ_RSRC_IMG_TYPE_3D: u32 = 10;
 /// Hardware cubemap image resource type tag (`SQ_RSRC_IMG_CUBE`) in `SQ_IMG_RSRC_WORD3[31:28]`.
 pub const SQ_RSRC_IMG_TYPE_CUBE: u32 = 11;
+/// Hardware 1D array image resource type tag (`SQ_RSRC_IMG_1D_ARRAY`) in `SQ_IMG_RSRC_WORD3[31:28]`.
+pub const SQ_RSRC_IMG_TYPE_1D_ARRAY: u32 = 12;
 /// Hardware 2D array image resource type tag (`SQ_RSRC_IMG_2D_ARRAY`) in `SQ_IMG_RSRC_WORD3[31:28]`.
 pub const SQ_RSRC_IMG_TYPE_2D_ARRAY: u32 = 13;
 /// Hardware 2D MSAA image resource type tag (`SQ_RSRC_IMG_2D_MSAA`) in `SQ_IMG_RSRC_WORD3[31:28]`.
@@ -440,6 +442,8 @@ pub enum ImageUsage {
 pub enum ImageViewType {
     /// 1D image or linear texel buffer (`SQ_RSRC_IMG_1D = 8`).
     Tex1D = SQ_RSRC_IMG_TYPE_1D,
+    /// 1D array image (`SQ_RSRC_IMG_1D_ARRAY = 12`).
+    Tex1DArray = SQ_RSRC_IMG_TYPE_1D_ARRAY,
     /// Standard 2D image (`SQ_RSRC_IMG_2D = 9`).
     #[default]
     Tex2D = SQ_RSRC_IMG_TYPE_2D,
@@ -562,6 +566,10 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
         if !(1..=MAX_TEXEL_BUFFER_ELEMENTS).contains(&p.width) || p.height != 1 {
             return Err("Tex1D descriptor requires width in 1..=65536 and height == 1");
         }
+    } else if p.view_type == ImageViewType::Tex1DArray {
+        if !(1..=MAX_IMAGE_DIM).contains(&p.width) || p.height != 1 {
+            return Err("Tex1DArray descriptor requires width in 1..=16384 and height == 1");
+        }
     } else if !(1..=MAX_IMAGE_DIM).contains(&p.width) || !(1..=MAX_IMAGE_DIM).contains(&p.height) {
         return Err("image dimensions must be within 1..=16384");
     }
@@ -587,15 +595,23 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
         ImageViewType::Tex1D => {
             if p.sw_mode != SW_MODE_LINEAR
                 || p.samples != 1
-                || p.mip_levels != 1
-                || p.base_level != 0
-                || p.last_level != 0
                 || p.array_layers != 1
                 || p.base_array_layer != 0
                 || p.format.is_bc()
             {
                 return Err(
-                    "Tex1D descriptors require SW_MODE_LINEAR, samples=1, single mip/layer, and uncompressed format",
+                    "Tex1D descriptors require SW_MODE_LINEAR, samples=1, single layer, and uncompressed format",
+                );
+            }
+        }
+        ImageViewType::Tex1DArray => {
+            if p.sw_mode != SW_MODE_LINEAR
+                || p.samples != 1
+                || p.height != 1
+                || p.format.is_bc()
+            {
+                return Err(
+                    "Tex1DArray descriptors require SW_MODE_LINEAR, samples=1, height=1, and uncompressed format",
                 );
             }
         }
@@ -638,7 +654,10 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
     }
     let (blk_w, blk_h) = p.format.block_extent();
     let blk_bytes = p.format.block_bytes();
-    let (pitch_elems, computed_total_bytes) = if p.view_type == ImageViewType::Tex1D {
+    let (pitch_elems, computed_total_bytes) = if p.view_type == ImageViewType::Tex1D
+        && p.mip_levels == 1
+        && p.pitch_bytes == 0
+    {
         let total = u64::from(p.width)
             .checked_mul(u64::from(blk_bytes))
             .ok_or("Tex1D byte footprint overflow")?;
@@ -664,8 +683,15 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
         let min_pitch = width_blocks
             .checked_mul(blk_bytes)
             .ok_or("image row byte size overflow")?;
-        let is_128b_linear =
-            p.mip_levels > 1 || p.view_type == ImageViewType::Tex3D || p.format.is_bc();
+        let is_128b_linear = p.mip_levels > 1
+            || p.format.is_bc()
+            || matches!(
+                p.view_type,
+                ImageViewType::Tex1DArray
+                    | ImageViewType::Tex2DArray
+                    | ImageViewType::Cube
+                    | ImageViewType::Tex3D
+            );
         let linear_row_align: u32 = if is_128b_linear {
             GFX12_LINEAR_ROW_ALIGN_BYTES as u32
         } else {
@@ -680,14 +706,19 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
         let pitch_bytes = if p.pitch_bytes == 0 {
             aligned_min_pitch
         } else {
-            if p.pitch_bytes < min_pitch || p.pitch_bytes % linear_row_align != 0 {
+            let explicit_pitch_align = if p.view_type == ImageViewType::Tex2D {
+                GFX12_LINEAR_ROW_ALIGN_BYTES as u32
+            } else {
+                linear_row_align
+            };
+            if p.pitch_bytes < min_pitch || p.pitch_bytes % explicit_pitch_align != 0 {
                 return Err("image pitch_bytes must be >= min_row and aligned");
             }
-            if matches!(p.view_type, ImageViewType::Tex2DArray | ImageViewType::Cube | ImageViewType::Tex3D)
+            if matches!(p.view_type, ImageViewType::Tex1DArray | ImageViewType::Tex2DArray | ImageViewType::Cube | ImageViewType::Tex3D)
                 && p.pitch_bytes != aligned_min_pitch
                 && !(p.view_type != ImageViewType::Tex3D && p.pitch_bytes == aligned_256_pitch)
             {
-                return Err("Tex2DArray, Cube, and Tex3D views require implicit GFX12 linear pitch");
+                return Err("Tex1DArray, Tex2DArray, Cube, and Tex3D views require implicit GFX12 linear pitch");
             }
             p.pitch_bytes
         };
@@ -785,7 +816,7 @@ pub fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static 
                 0
             }
         }
-        ImageViewType::Tex2DArray | ImageViewType::Cube | ImageViewType::Tex3D => {
+        ImageViewType::Tex1DArray | ImageViewType::Tex2DArray | ImageViewType::Cube | ImageViewType::Tex3D => {
             ((p.array_layers - 1) & 0x3fff) | ((p.base_array_layer & 0x3fff) << 16)
         }
     };
@@ -2417,5 +2448,76 @@ mod tests {
             ..Default::default()
         })
         .is_err());
+    }
+
+    #[test]
+    fn wave43_tex1d_multimip_and_tex1d_array_descriptors() {
+        let mip1d = build_image_descriptor(&ImageDescParams {
+            va: 0x20_0000,
+            width: 64,
+            height: 1,
+            mip_levels: 4,
+            last_level: 3,
+            array_layers: 1,
+            format: ImageFormat::Rgba8Unorm,
+            view_type: ImageViewType::Tex1D,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(mip1d[3] >> 28, SQ_RSRC_IMG_TYPE_1D);
+        assert_eq!((mip1d[1] >> 12) & 0x1f, 3);
+        assert_eq!((mip1d[3] >> 15) & 0x1f, 3);
+
+        let arr1d = build_image_descriptor(&ImageDescParams {
+            va: 0x20_0000,
+            width: 64,
+            height: 1,
+            mip_levels: 2,
+            array_layers: 3,
+            format: ImageFormat::Rgba8Unorm,
+            view_type: ImageViewType::Tex1DArray,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(arr1d[3] >> 28, SQ_RSRC_IMG_TYPE_1D_ARRAY);
+        assert_eq!(arr1d[4] & 0x1fff, 2);
+    }
+
+    #[test]
+    fn wave43_layered_cube_and_2d_slice_accept_gfx12_128b_linear_pitch() {
+        let cube = build_image_descriptor(&ImageDescParams {
+            va: 0x20_0000,
+            width: 5,
+            height: 5,
+            mip_levels: 1,
+            last_level: 0,
+            array_layers: 6,
+            pitch_bytes: 128,
+            format: ImageFormat::Rg32Sfloat,
+            view_type: ImageViewType::Cube,
+            byte_size: Some(7680),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(cube[3] >> 28, SQ_RSRC_IMG_TYPE_CUBE);
+        assert_eq!(cube[4] & 0x3fff, 5);
+
+        let slice2d = build_image_descriptor(&ImageDescParams {
+            va: 0x20_0000,
+            width: 5,
+            height: 5,
+            mip_levels: 1,
+            last_level: 0,
+            array_layers: 1,
+            pitch_bytes: 128,
+            format: ImageFormat::Rg32Sfloat,
+            view_type: ImageViewType::Tex2D,
+            byte_size: Some(1280),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(slice2d[3] >> 28, SQ_RSRC_IMG_TYPE_2D);
+        // pitch_elems = 128 / 8 = 16 -> WORD4 = 15
+        assert_eq!(slice2d[4] & 0xffff, 15);
     }
 }

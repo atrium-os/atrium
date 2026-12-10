@@ -160,6 +160,20 @@ pub trait Backend: Send + Sync {
         self.buffer_create_checked(id, size)
     }
 
+    /// Allocate buffer storage within `backing_region` (supporting buffer-buffer
+    /// aliasing when multiple `VkBuffer`s bind overlapping ranges of the same region).
+    fn buffer_create_checked_in_region(
+        &self,
+        id: ResourceId,
+        size: u64,
+        _backing_region: ResourceId,
+        _region_offset: u64,
+        _region_size: u64,
+        memory_usage: u8,
+    ) -> Result<(), String> {
+        self.buffer_create_checked_with_usage(id, size, memory_usage)
+    }
+
     /// Notify the backend a buffer was destroyed. Default no-op.
     fn buffer_destroyed(&self, _buffer_id: ResourceId) {}
 

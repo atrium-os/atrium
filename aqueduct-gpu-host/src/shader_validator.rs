@@ -558,6 +558,7 @@ fn is_allowed_capability(cap: u32, opts: &ValidatorOptions) -> bool {
         || cap == C::StorageImageExtendedFormats as u32
         || cap == C::DerivativeControl as u32
         || cap == C::DemoteToHelperInvocation as u32
+        || cap == C::ExpectAssumeKHR as u32
         || cap == C::DrawParameters as u32
         || cap == C::GroupNonUniform as u32
         || cap == C::GroupNonUniformVote as u32
@@ -2268,6 +2269,20 @@ mod tests {
         push_inst(&mut m_matrix, op::OP_CAPABILITY, &[rspirv::spirv::Capability::Shader as u32]);
         push_inst(&mut m_matrix, op::OP_CAPABILITY, &[rspirv::spirv::Capability::Matrix as u32]);
         validate_spirv(&m_matrix).expect("Capability::Matrix (0) must be allowed");
+
+        // Wave 43: SPV_KHR_expect_assume + Capability::ExpectAssumeKHR must be accepted.
+        let mut m_ea = minimal_header(0x0001_0300);
+        let ea_bytes = b"SPV_KHR_expect_assume\0\0\0";
+        let ea_words: Vec<u32> = ea_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        push_inst(&mut m_ea, op::OP_EXTENSION, &ea_words);
+        push_inst(&mut m_ea, op::OP_CAPABILITY, &[rspirv::spirv::Capability::Shader as u32]);
+        push_inst(&mut m_ea, op::OP_CAPABILITY, &[rspirv::spirv::Capability::ExpectAssumeKHR as u32]);
+        push_inst(&mut m_ea, 5630, &[1]); // OpAssumeTrueKHR %cond
+        push_inst(&mut m_ea, 5631, &[2, 3, 4, 5]); // OpExpectKHR %ty %res %val %exp
+        validate_spirv(&m_ea).expect("SPV_KHR_expect_assume + ExpectAssumeKHR must be allowed");
     }
 
     #[cfg(feature = "spirv-tools-cross-check")]

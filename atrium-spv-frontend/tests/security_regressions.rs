@@ -340,19 +340,18 @@ fn arrayed_non_2d_image_and_malformed_arrayed_operand_fail_closed() {
         m
     };
 
-    // Cube + Arrayed=1 must fail closed with Unsupported (not silently drop array layer).
-    let cube_arr = build_with_image(Dim::DimCube, Operand::LiteralBit32(1));
+    // Dim3D + Arrayed=1 must fail closed with Unsupported (no 3D arrays in SPIR-V/Vulkan).
+    let d3_arr = build_with_image(Dim::Dim3D, Operand::LiteralBit32(1));
     assert!(matches!(
-        translate(&assemble_bytes(&cube_arr)),
+        translate(&assemble_bytes(&d3_arr)),
         Err(FrontendError::Unsupported(_))
     ));
 
-    // Dim1D + Arrayed=1 must also fail closed with Unsupported.
+    // DimCube + Arrayed=1 and Dim1D + Arrayed=1 are supported in Wave 43.
+    let cube_arr = build_with_image(Dim::DimCube, Operand::LiteralBit32(1));
+    assert!(translate(&assemble_bytes(&cube_arr)).is_ok());
     let d1_arr = build_with_image(Dim::Dim1D, Operand::LiteralBit32(1));
-    assert!(matches!(
-        translate(&assemble_bytes(&d1_arr)),
-        Err(FrontendError::Unsupported(_))
-    ));
+    assert!(translate(&assemble_bytes(&d1_arr)).is_ok());
 
     // Dim2D + Arrayed=1 remains supported as Dim2DArray.
     let mut d2_arr_b = Builder::new();
@@ -447,4 +446,152 @@ fn bitcast_with_bool_rejected() {
             .expect_err("OpBitcast with Bool must be rejected");
         assert!(matches!(err, FrontendError::Unsupported(_)), "got {err:?}");
     }
+}
+
+#[test]
+fn wave43_1d_array_cube_array_helper_scratch_bitfield_and_f16_exp2() {
+    use rspirv::spirv::{BuiltIn, Dim, ImageFormat};
+
+    // 1. Sampled1D + Image1D + SampledCubeArray + ImageCubeArray + F16 Exp2 + HelperInvocation (Frag).
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    let glsl_ext = b.ext_inst_import("GLSL.std.450");
+    b.capability(Capability::Shader);
+    b.capability(Capability::Float16);
+    b.capability(Capability::Sampled1D);
+    b.capability(Capability::Image1D);
+    b.capability(Capability::SampledCubeArray);
+    b.capability(Capability::ImageCubeArray);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let f16_t = b.type_float(16, None);
+    let f32_t = b.type_float(32, None);
+    let bool_t = b.type_bool();
+    let f16v2 = b.type_vector(f16_t, 2);
+    let f32v4 = b.type_vector(f32_t, 4);
+    let img1d_arr = b.type_image(f32_t, Dim::Dim1D, 0, 1, 0, 1, ImageFormat::Unknown, None);
+    let imgcube_arr = b.type_image(f32_t, Dim::DimCube, 0, 1, 0, 1, ImageFormat::Unknown, None);
+    let p_in_bool = b.type_pointer(None, StorageClass::Input, bool_t);
+    let p_out_v4 = b.type_pointer(None, StorageClass::Output, f32v4);
+    let p_img1d = b.type_pointer(None, StorageClass::UniformConstant, img1d_arr);
+    let p_imgca = b.type_pointer(None, StorageClass::UniformConstant, imgcube_arr);
+
+    let helper_var = b.variable(p_in_bool, None, StorageClass::Input, None);
+    b.decorate(helper_var, Decoration::BuiltIn, [Operand::BuiltIn(BuiltIn::HelperInvocation)]);
+    let out_var = b.variable(p_out_v4, None, StorageClass::Output, None);
+    b.decorate(out_var, Decoration::Location, [Operand::LiteralBit32(0)]);
+    let v1d = b.variable(p_img1d, None, StorageClass::UniformConstant, None);
+    b.decorate(v1d, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(v1d, Decoration::Binding, [Operand::LiteralBit32(0)]);
+    let vca = b.variable(p_imgca, None, StorageClass::UniformConstant, None);
+    b.decorate(vca, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b.decorate(vca, Decoration::Binding, [Operand::LiteralBit32(1)]);
+
+    let c1_f16 = b.constant_bit32(f16_t, 0x3c00);
+    let cv_f16 = b.constant_composite(f16v2, [c1_f16, c1_f16]);
+    let c0_f32 = b.constant_bit32(f32_t, 0.0f32.to_bits());
+    let fn_t = b.type_function(void, []);
+    let f = b.begin_function(void, None, FunctionControl::NONE, fn_t).unwrap();
+    b.begin_block(None).unwrap();
+    let _is_h = b.load(bool_t, None, helper_var, None, []).unwrap();
+    let e2 = b.ext_inst(f16v2, None, glsl_ext, 28, [Operand::IdRef(cv_f16)]).unwrap();
+    let e0 = b.composite_extract(f16_t, None, e2, [0]).unwrap();
+    let e0_32 = b.f_convert(f32_t, None, e0).unwrap();
+    let out_v = b.composite_construct(f32v4, None, [e0_32, c0_f32, c0_f32, c0_f32]).unwrap();
+    b.store(out_var, out_v, None, []).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, f, "main", [helper_var, out_var]);
+    b.execution_mode(f, ExecutionMode::OriginUpperLeft, []);
+
+    let ir = translate(&assemble_bytes(&b.module()))
+        .expect("1DArray + CubeArray + HelperInvocation + F16 Exp2 must translate");
+    assert!(ir.uniforms.iter().any(|u| matches!(
+        u.ty,
+        atrium_spv_ir::Type::Image(atrium_spv_ir::ImageDimensionality::Dim1DArray)
+    )));
+    assert!(ir.uniforms.iter().any(|u| matches!(
+        u.ty,
+        atrium_spv_ir::Type::Image(atrium_spv_ir::ImageDimensionality::CubeArray)
+    )));
+
+    // 2. Compute with BitFieldSExtract (i64 offset/count) + 8192-byte function scratch array.
+    let mut b2 = Builder::new();
+    b2.capability(Capability::Shader);
+    b2.capability(Capability::Int64);
+    b2.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void2 = b2.type_void();
+    let i32_t2 = b2.type_int(32, 1);
+    let i64_t2 = b2.type_int(64, 1);
+    let i32v4 = b2.type_vector(i32_t2, 4);
+    let u32_t2 = b2.type_int(32, 0);
+    let c2048 = b2.constant_bit32(u32_t2, 2048); // 8192 bytes > 4096
+    let arr_t = b2.type_array(u32_t2, c2048);
+    let ptr_fn_arr = b2.type_pointer(None, StorageClass::Function, arr_t);
+    let c0_32 = b2.constant_bit32(i32_t2, 0x1234_5678u32);
+    let cv4 = b2.constant_composite(i32v4, [c0_32, c0_32, c0_32, c0_32]);
+    let off64 = b2.constant_bit64(i64_t2, 4);
+    let cnt64 = b2.constant_bit64(i64_t2, 8);
+    let fn_t2 = b2.type_function(void2, []);
+    let f2 = b2.begin_function(void2, None, FunctionControl::NONE, fn_t2).unwrap();
+    b2.begin_block(None).unwrap();
+    let _scratch = b2.variable(ptr_fn_arr, None, StorageClass::Function, None);
+    let _ext = b2.bit_field_s_extract(i32v4, None, cv4, off64, cnt64).unwrap();
+    b2.ret().unwrap();
+    b2.end_function().unwrap();
+    b2.entry_point(ExecutionModel::GLCompute, f2, "main", &[] as &[Word]);
+    b2.execution_mode(f2, ExecutionMode::LocalSize, [1u32, 1, 1]);
+
+    translate(&assemble_bytes(&b2.module()))
+        .expect("i64 BitFieldSExtract + 8192-byte scratch must translate");
+
+    // 3. OpImageSampleExplicitLod with ImageOperands::GRAD translates and rejects missing grad args.
+    let mut b3 = Builder::new();
+    b3.capability(Capability::Shader);
+    b3.capability(Capability::SampledCubeArray);
+    b3.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void3 = b3.type_void();
+    let f32_t3 = b3.type_float(32, None);
+    let f32v3 = b3.type_vector(f32_t3, 3);
+    let f32v4 = b3.type_vector(f32_t3, 4);
+    let img_ca = b3.type_image(f32_t3, Dim::DimCube, 0, 1, 0, 1, ImageFormat::Unknown, None);
+    let si_ca = b3.type_sampled_image(img_ca);
+    let p_si = b3.type_pointer(None, StorageClass::UniformConstant, si_ca);
+    let si_var = b3.variable(p_si, None, StorageClass::UniformConstant, None);
+    b3.decorate(si_var, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+    b3.decorate(si_var, Decoration::Binding, [Operand::LiteralBit32(0)]);
+    let c0_f32_3 = b3.constant_bit32(f32_t3, 0.5f32.to_bits());
+    let grad = b3.constant_composite(f32v3, [c0_f32_3, c0_f32_3, c0_f32_3]);
+    let coord4 = b3.constant_composite(f32v4, [c0_f32_3, c0_f32_3, c0_f32_3, c0_f32_3]);
+    let fn_t3 = b3.type_function(void3, []);
+    let f3 = b3.begin_function(void3, None, FunctionControl::NONE, fn_t3).unwrap();
+    b3.begin_block(None).unwrap();
+    let si_loaded = b3.load(si_ca, None, si_var, None, []).unwrap();
+    let _sampled = b3
+        .image_sample_explicit_lod(
+            f32v4,
+            None,
+            si_loaded,
+            coord4,
+            rspirv::spirv::ImageOperands::GRAD,
+            [Operand::IdRef(grad), Operand::IdRef(grad)],
+        )
+        .unwrap();
+    b3.ret().unwrap();
+    b3.end_function().unwrap();
+    b3.entry_point(ExecutionModel::GLCompute, f3, "main", &[] as &[Word]);
+    b3.execution_mode(f3, ExecutionMode::LocalSize, [1u32, 1, 1]);
+    let mut m_bad = b3.module();
+    translate(&assemble_bytes(&m_bad))
+        .expect("OpImageSampleExplicitLod with Grad operands must translate");
+
+    for inst in &mut m_bad.functions[0].blocks[0].instructions {
+        if inst.class.opcode == SpvOp::ImageSampleExplicitLod {
+            *inst.operands.last_mut().unwrap() = Operand::IdRef(99999);
+        }
+    }
+    let err = translate(&assemble_bytes(&m_bad))
+        .expect_err("Grad missing dy definition must return Malformed");
+    assert!(matches!(err, FrontendError::Malformed(_)), "got {err:?}");
 }

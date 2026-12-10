@@ -148,8 +148,9 @@ impl<'a> V<'a> {
         let image_coord_ok = |coord_ty: Ty, dim: ImageDim| -> bool {
             let min_comps = match dim {
                 ImageDim::Dim1D => 1,
-                ImageDim::Dim2D => 2,
+                ImageDim::Dim1DArray | ImageDim::Dim2D => 2,
                 ImageDim::Dim3D | ImageDim::Dim2DArray | ImageDim::Cube => 3,
+                ImageDim::CubeArray => 4,
                 ImageDim::SubpassData | ImageDim::SubpassDataMs => return false,
             };
             coord_ty.scalar() == Scalar::F32 && coord_ty.comps() >= min_comps
@@ -188,6 +189,7 @@ impl<'a> V<'a> {
             return bad();
         }
         let ok = match &inst.op {
+            Op::Builtin(Builtin::HelperInvocation) => self.f.stage == Stage::Fragment && res == Some(Ty::BOOL),
             Op::Builtin(Builtin::DrawIndex) => self.f.stage == Stage::Vertex && res == Some(Ty::I32),
             Op::Builtin(Builtin::ViewIndex) => matches!(self.f.stage, Stage::Vertex | Stage::Fragment) && res == Some(Ty::I32),
             Op::Builtin(Builtin::ObjectToWorldCol(c)) | Op::Builtin(Builtin::WorldToObjectCol(c)) => {
@@ -436,8 +438,13 @@ impl<'a> V<'a> {
                 };
                 idx_ok && c_ok && r_ok
             }
-            Op::TraceRay { ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
-                ty(*ray_flags) == Ty::I32
+            Op::TraceRay { accel, ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, .. } => {
+                let accel_ok = match accel {
+                    AccelTarget::Binding(_, _) => true,
+                    AccelTarget::DynamicVa(va) => ty(*va) == Ty::V(Scalar::I32, 2),
+                };
+                accel_ok
+                    && ty(*ray_flags) == Ty::I32
                     && ty(*cull_mask) == Ty::I32
                     && ty(*sbt_offset) == Ty::I32
                     && ty(*sbt_stride) == Ty::I32

@@ -476,6 +476,33 @@ impl DirectImageKind {
             _ => None,
         }
     }
+
+    pub const fn is_integer_color(self) -> bool {
+        matches!(
+            self,
+            Self::Color {
+                cb_format: ColorFormat::R8Uint
+                    | ColorFormat::R8Sint
+                    | ColorFormat::Rg8Uint
+                    | ColorFormat::Rg8Sint
+                    | ColorFormat::Rgba8Uint
+                    | ColorFormat::Rgba8Sint
+                    | ColorFormat::R16Uint
+                    | ColorFormat::R16Sint
+                    | ColorFormat::Rg16Uint
+                    | ColorFormat::Rg16Sint
+                    | ColorFormat::Rgba16Uint
+                    | ColorFormat::Rgba16Sint
+                    | ColorFormat::R32Uint
+                    | ColorFormat::R32Sint
+                    | ColorFormat::Rg32Uint
+                    | ColorFormat::Rg32Sint
+                    | ColorFormat::Rgba32Uint
+                    | ColorFormat::Rgba32Sint,
+                ..
+            }
+        )
+    }
 }
 
 /// Map a Vulkan `VkFormat` integer to [`DirectImageKind`].
@@ -923,7 +950,7 @@ pub(crate) fn compute_image_footprint(
     let is_color_att = (req.usage & 0x10) != 0;
     let linear_row_align = if is_3d
         || kind.is_bc()
-        || (req.mip_levels > 1 && !is_color_att)
+        || ((req.mip_levels > 1 || req.array_layers > 1) && !is_color_att)
     {
         GFX12_LINEAR_ROW_ALIGN_BYTES
     } else {
@@ -1036,6 +1063,13 @@ pub(crate) fn resolve_view_array_slice(
         .checked_add(layer_off)
         .ok_or("image view layer VA overflow")?;
     match view_type {
+        WireImageViewType::Tex1D => Ok((va, ImageViewType::Tex1D, 1, 0, one_layer_bytes)),
+        WireImageViewType::Tex1DArray => {
+            let slice_bytes = u64::from(layer_count)
+                .checked_mul(one_layer_bytes)
+                .ok_or("image view slice byte size overflow")?;
+            Ok((va, ImageViewType::Tex1DArray, layer_count, 0, slice_bytes))
+        }
         WireImageViewType::Tex2D => Ok((va, ImageViewType::Tex2D, 1, 0, one_layer_bytes)),
         WireImageViewType::Tex2DArray => {
             let slice_bytes = u64::from(layer_count)
@@ -1275,6 +1309,8 @@ pub(crate) fn validate_copy_image_regions(
 
 pub(crate) fn wire_view_type_to_cmd(vt: WireImageViewType) -> ImageViewType {
     match vt {
+        WireImageViewType::Tex1D => ImageViewType::Tex1D,
+        WireImageViewType::Tex1DArray => ImageViewType::Tex1DArray,
         WireImageViewType::Tex2D => ImageViewType::Tex2D,
         WireImageViewType::Tex2DArray => ImageViewType::Tex2DArray,
         WireImageViewType::Cube => ImageViewType::Cube,
@@ -3491,16 +3527,110 @@ fn f32_to_f16_bits(val: f32) -> u16 {
     sign | ((new_exp as u16) << 10) | ((frac >> 13) as u16)
 }
 
+fn uf11_bits_to_f32(bits: u32) -> f32 {
+    let exp = (bits >> 6) & 0x1f;
+    let mant = bits & 0x3f;
+    if exp == 0 {
+        if mant == 0 {
+            return 0.0;
+        }
+        return (mant as f32 / 64.0) * (2.0f32).powi(-14);
+    }
+    if exp == 31 {
+        return if mant == 0 { f32::INFINITY } else { f32::NAN };
+    }
+    (1.0 + mant as f32 / 64.0) * (2.0f32).powi(exp as i32 - 15)
+}
+
+fn uf10_bits_to_f32(bits: u32) -> f32 {
+    let exp = (bits >> 5) & 0x1f;
+    let mant = bits & 0x1f;
+    if exp == 0 {
+        if mant == 0 {
+            return 0.0;
+        }
+        return (mant as f32 / 32.0) * (2.0f32).powi(-14);
+    }
+    if exp == 31 {
+        return if mant == 0 { f32::INFINITY } else { f32::NAN };
+    }
+    (1.0 + mant as f32 / 32.0) * (2.0f32).powi(exp as i32 - 15)
+}
+
+fn f32_to_uf11_bits(v: f32) -> u32 {
+    if !v.is_finite() {
+        return if v.is_sign_negative() { 0 } else if v.is_nan() { 0x7ff } else { 0x7c0 };
+    }
+    if v <= 0.0 {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -5 {
+            return 0;
+        }
+        let m = mant | 0x0080_0000;
+        return (m >> (18 - exp)) & 0x3f;
+    }
+    if exp >= 31 {
+        return 0x7bf;
+    }
+    ((exp as u32) << 6) | (mant >> 17)
+}
+
+fn f32_to_uf10_bits(v: f32) -> u32 {
+    if !v.is_finite() {
+        return if v.is_sign_negative() { 0 } else if v.is_nan() { 0x3ff } else { 0x3e0 };
+    }
+    if v <= 0.0 {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -4 {
+            return 0;
+        }
+        let m = mant | 0x0080_0000;
+        return (m >> (19 - exp)) & 0x1f;
+    }
+    if exp >= 31 {
+        return 0x3df;
+    }
+    ((exp as u32) << 5) | (mant >> 18)
+}
+
 fn decode_rgba_texel(src: &[u8], off: usize, kind: DirectImageKind) -> Option<[f32; 4]> {
+    let snorm8 = |b: u8| -> f32 { (b as i8 as f32 / 127.0).clamp(-1.0, 1.0) };
+    let unorm16 = |b0: u8, b1: u8| -> f32 { f32::from(u16::from_le_bytes([b0, b1])) / 65_535.0 };
+    let snorm16 = |b0: u8, b1: u8| -> f32 {
+        (f32::from(i16::from_le_bytes([b0, b1])) / 32_767.0).clamp(-1.0, 1.0)
+    };
     match kind {
         DirectImageKind::Color {
             desc_format,
             is_srgb,
             ..
         } => match desc_format {
+            CmdImageFormat::R5G6B5Unorm => {
+                let v = u16::from_le_bytes([src[off], src[off + 1]]);
+                Some([
+                    f32::from((v >> 11) & 0x1f) / 31.0,
+                    f32::from((v >> 5) & 0x3f) / 63.0,
+                    f32::from(v & 0x1f) / 31.0,
+                    1.0,
+                ])
+            }
             CmdImageFormat::R8Unorm => Some([f32::from(src[off]) / 255.0, 0.0, 0.0, 1.0]),
+            CmdImageFormat::R8Snorm => Some([snorm8(src[off]), 0.0, 0.0, 1.0]),
             CmdImageFormat::Rg8Unorm => {
                 Some([f32::from(src[off]) / 255.0, f32::from(src[off + 1]) / 255.0, 0.0, 1.0])
+            }
+            CmdImageFormat::Rg8Snorm => {
+                Some([snorm8(src[off]), snorm8(src[off + 1]), 0.0, 1.0])
             }
             CmdImageFormat::Rgba8Unorm | CmdImageFormat::Rgba8Srgb => {
                 if is_srgb {
@@ -3519,6 +3649,12 @@ fn decode_rgba_texel(src: &[u8], off: usize, kind: DirectImageKind) -> Option<[f
                     ])
                 }
             }
+            CmdImageFormat::Rgba8Snorm => Some([
+                snorm8(src[off]),
+                snorm8(src[off + 1]),
+                snorm8(src[off + 2]),
+                snorm8(src[off + 3]),
+            ]),
             CmdImageFormat::Bgra8Unorm | CmdImageFormat::Bgra8Srgb => {
                 if is_srgb {
                     Some([
@@ -3545,11 +3681,55 @@ fn decode_rgba_texel(src: &[u8], off: usize, kind: DirectImageKind) -> Option<[f
                     ((v >> 30) & 0x3) as f32 / 3.0,
                 ])
             }
+            CmdImageFormat::R16Unorm => Some([unorm16(src[off], src[off + 1]), 0.0, 0.0, 1.0]),
+            CmdImageFormat::R16Snorm => Some([snorm16(src[off], src[off + 1]), 0.0, 0.0, 1.0]),
+            CmdImageFormat::R16Sfloat => Some([
+                f16_bits_to_f32(u16::from_le_bytes([src[off], src[off + 1]])),
+                0.0,
+                0.0,
+                1.0,
+            ]),
+            CmdImageFormat::Rg16Unorm => Some([
+                unorm16(src[off], src[off + 1]),
+                unorm16(src[off + 2], src[off + 3]),
+                0.0,
+                1.0,
+            ]),
+            CmdImageFormat::Rg16Snorm => Some([
+                snorm16(src[off], src[off + 1]),
+                snorm16(src[off + 2], src[off + 3]),
+                0.0,
+                1.0,
+            ]),
+            CmdImageFormat::Rg16Sfloat => Some([
+                f16_bits_to_f32(u16::from_le_bytes([src[off], src[off + 1]])),
+                f16_bits_to_f32(u16::from_le_bytes([src[off + 2], src[off + 3]])),
+                0.0,
+                1.0,
+            ]),
+            CmdImageFormat::Rgba16Unorm => Some([
+                unorm16(src[off], src[off + 1]),
+                unorm16(src[off + 2], src[off + 3]),
+                unorm16(src[off + 4], src[off + 5]),
+                unorm16(src[off + 6], src[off + 7]),
+            ]),
+            CmdImageFormat::Rgba16Snorm => Some([
+                snorm16(src[off], src[off + 1]),
+                snorm16(src[off + 2], src[off + 3]),
+                snorm16(src[off + 4], src[off + 5]),
+                snorm16(src[off + 6], src[off + 7]),
+            ]),
             CmdImageFormat::Rgba16F => Some([
                 f16_bits_to_f32(u16::from_le_bytes([src[off], src[off + 1]])),
                 f16_bits_to_f32(u16::from_le_bytes([src[off + 2], src[off + 3]])),
                 f16_bits_to_f32(u16::from_le_bytes([src[off + 4], src[off + 5]])),
                 f16_bits_to_f32(u16::from_le_bytes([src[off + 6], src[off + 7]])),
+            ]),
+            CmdImageFormat::Rg32Sfloat => Some([
+                f32::from_le_bytes(src[off..off + 4].try_into().ok()?),
+                f32::from_le_bytes(src[off + 4..off + 8].try_into().ok()?),
+                0.0,
+                1.0,
             ]),
             CmdImageFormat::Rgba32F => Some([
                 f32::from_le_bytes(src[off..off + 4].try_into().ok()?),
@@ -3560,6 +3740,15 @@ fn decode_rgba_texel(src: &[u8], off: usize, kind: DirectImageKind) -> Option<[f
             CmdImageFormat::R32Float => {
                 let v = f32::from_le_bytes(src[off..off + 4].try_into().ok()?);
                 Some([v, 0.0, 0.0, 1.0])
+            }
+            CmdImageFormat::B10G11R11Ufloat => {
+                let v = u32::from_le_bytes(src[off..off + 4].try_into().ok()?);
+                Some([
+                    uf11_bits_to_f32(v & 0x7ff),
+                    uf11_bits_to_f32((v >> 11) & 0x7ff),
+                    uf10_bits_to_f32((v >> 22) & 0x3ff),
+                    1.0,
+                ])
             }
             _ => None,
         },
@@ -3575,18 +3764,35 @@ fn decode_rgba_texel(src: &[u8], off: usize, kind: DirectImageKind) -> Option<[f
 }
 
 fn encode_rgba_texel(dst: &mut [u8], off: usize, kind: DirectImageKind, rgba: [f32; 4]) {
+    let enc_snorm8 = |c: f32| -> u8 { (c.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8 };
+    let enc_unorm16 = |c: f32| -> [u8; 2] { ((c.clamp(0.0, 1.0) * 65_535.0).round() as u16).to_le_bytes() };
+    let enc_snorm16 = |c: f32| -> [u8; 2] { ((c.clamp(-1.0, 1.0) * 32_767.0).round() as i16).to_le_bytes() };
     match kind {
         DirectImageKind::Color {
             desc_format,
             is_srgb,
             ..
         } => match desc_format {
+            CmdImageFormat::R5G6B5Unorm => {
+                let r = (rgba[0].clamp(0.0, 1.0) * 31.0).round() as u16;
+                let g = (rgba[1].clamp(0.0, 1.0) * 63.0).round() as u16;
+                let b = (rgba[2].clamp(0.0, 1.0) * 31.0).round() as u16;
+                let packed = ((r & 0x1f) << 11) | ((g & 0x3f) << 5) | (b & 0x1f);
+                dst[off..off + 2].copy_from_slice(&packed.to_le_bytes());
+            }
             CmdImageFormat::R8Unorm => {
                 dst[off] = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            CmdImageFormat::R8Snorm => {
+                dst[off] = enc_snorm8(rgba[0]);
             }
             CmdImageFormat::Rg8Unorm => {
                 dst[off] = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
                 dst[off + 1] = (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            CmdImageFormat::Rg8Snorm => {
+                dst[off] = enc_snorm8(rgba[0]);
+                dst[off + 1] = enc_snorm8(rgba[1]);
             }
             CmdImageFormat::Rgba8Unorm | CmdImageFormat::Rgba8Srgb => {
                 if is_srgb {
@@ -3598,6 +3804,11 @@ fn encode_rgba_texel(dst: &mut [u8], off: usize, kind: DirectImageKind, rgba: [f
                     for c in 0..4 {
                         dst[off + c] = (rgba[c].clamp(0.0, 1.0) * 255.0).round() as u8;
                     }
+                }
+            }
+            CmdImageFormat::Rgba8Snorm => {
+                for c in 0..4 {
+                    dst[off + c] = enc_snorm8(rgba[c]);
                 }
             }
             CmdImageFormat::Bgra8Unorm | CmdImageFormat::Bgra8Srgb => {
@@ -3621,11 +3832,46 @@ fn encode_rgba_texel(dst: &mut [u8], off: usize, kind: DirectImageKind, rgba: [f
                 let packed = (r & 0x3ff) | ((g & 0x3ff) << 10) | ((b & 0x3ff) << 20) | ((a & 3) << 30);
                 dst[off..off + 4].copy_from_slice(&packed.to_le_bytes());
             }
+            CmdImageFormat::R16Unorm => {
+                dst[off..off + 2].copy_from_slice(&enc_unorm16(rgba[0]));
+            }
+            CmdImageFormat::R16Snorm => {
+                dst[off..off + 2].copy_from_slice(&enc_snorm16(rgba[0]));
+            }
+            CmdImageFormat::R16Sfloat => {
+                dst[off..off + 2].copy_from_slice(&f32_to_f16_bits(rgba[0]).to_le_bytes());
+            }
+            CmdImageFormat::Rg16Unorm => {
+                dst[off..off + 2].copy_from_slice(&enc_unorm16(rgba[0]));
+                dst[off + 2..off + 4].copy_from_slice(&enc_unorm16(rgba[1]));
+            }
+            CmdImageFormat::Rg16Snorm => {
+                dst[off..off + 2].copy_from_slice(&enc_snorm16(rgba[0]));
+                dst[off + 2..off + 4].copy_from_slice(&enc_snorm16(rgba[1]));
+            }
+            CmdImageFormat::Rg16Sfloat => {
+                dst[off..off + 2].copy_from_slice(&f32_to_f16_bits(rgba[0]).to_le_bytes());
+                dst[off + 2..off + 4].copy_from_slice(&f32_to_f16_bits(rgba[1]).to_le_bytes());
+            }
+            CmdImageFormat::Rgba16Unorm => {
+                for c in 0..4 {
+                    dst[off + c * 2..off + c * 2 + 2].copy_from_slice(&enc_unorm16(rgba[c]));
+                }
+            }
+            CmdImageFormat::Rgba16Snorm => {
+                for c in 0..4 {
+                    dst[off + c * 2..off + c * 2 + 2].copy_from_slice(&enc_snorm16(rgba[c]));
+                }
+            }
             CmdImageFormat::Rgba16F => {
                 for c in 0..4 {
                     dst[off + c * 2..off + c * 2 + 2]
                         .copy_from_slice(&f32_to_f16_bits(rgba[c]).to_le_bytes());
                 }
+            }
+            CmdImageFormat::Rg32Sfloat => {
+                dst[off..off + 4].copy_from_slice(&rgba[0].to_le_bytes());
+                dst[off + 4..off + 8].copy_from_slice(&rgba[1].to_le_bytes());
             }
             CmdImageFormat::Rgba32F => {
                 for c in 0..4 {
@@ -3634,6 +3880,12 @@ fn encode_rgba_texel(dst: &mut [u8], off: usize, kind: DirectImageKind, rgba: [f
             }
             CmdImageFormat::R32Float => {
                 dst[off..off + 4].copy_from_slice(&rgba[0].to_le_bytes());
+            }
+            CmdImageFormat::B10G11R11Ufloat => {
+                let packed = f32_to_uf11_bits(rgba[0])
+                    | (f32_to_uf11_bits(rgba[1]) << 11)
+                    | (f32_to_uf10_bits(rgba[2]) << 22);
+                dst[off..off + 4].copy_from_slice(&packed.to_le_bytes());
             }
             _ => {}
         },
@@ -3651,16 +3903,30 @@ fn supports_rgba_texel(kind: DirectImageKind) -> bool {
     matches!(
         kind,
         DirectImageKind::Color {
-            desc_format: CmdImageFormat::R8Unorm
+            desc_format: CmdImageFormat::R5G6B5Unorm
+                | CmdImageFormat::R8Unorm
+                | CmdImageFormat::R8Snorm
                 | CmdImageFormat::Rg8Unorm
+                | CmdImageFormat::Rg8Snorm
                 | CmdImageFormat::Rgba8Unorm
+                | CmdImageFormat::Rgba8Snorm
                 | CmdImageFormat::Rgba8Srgb
                 | CmdImageFormat::Bgra8Unorm
                 | CmdImageFormat::Bgra8Srgb
                 | CmdImageFormat::Rgb10A2Unorm
+                | CmdImageFormat::R16Unorm
+                | CmdImageFormat::R16Snorm
+                | CmdImageFormat::R16Sfloat
+                | CmdImageFormat::Rg16Unorm
+                | CmdImageFormat::Rg16Snorm
+                | CmdImageFormat::Rg16Sfloat
+                | CmdImageFormat::Rgba16Unorm
+                | CmdImageFormat::Rgba16Snorm
                 | CmdImageFormat::Rgba16F
+                | CmdImageFormat::Rg32Sfloat
                 | CmdImageFormat::Rgba32F
-                | CmdImageFormat::R32Float,
+                | CmdImageFormat::R32Float
+                | CmdImageFormat::B10G11R11Ufloat,
             ..
         } | DirectImageKind::StorageOnly {
             desc_format: CmdImageFormat::R32Float,
@@ -5741,6 +6007,135 @@ pub(crate) fn build_msaa4x_resolve_compute_spv() -> Vec<u8> {
         .collect()
 }
 
+/// Build compute SPIR-V that resolves `VK_RESOLVE_MODE_SAMPLE_ZERO_BIT` for integer
+/// color formats (`*Uint` / `*Sint`) from 4x MSAA `(0, 0)` into single-sample `(0, 1)`.
+pub(crate) fn build_msaa4x_resolve_uint_compute_spv() -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::{Builder, Operand};
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, Dim, ExecutionMode, ExecutionModel,
+        FunctionControl, ImageFormat as SpvImageFormat, ImageOperands, MemoryModel,
+        SelectionControl, StorageClass,
+    };
+
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+    let void = b.type_void();
+    let bool_ty = b.type_bool();
+    let u32_ty = b.type_int(32, 0);
+    let i32_ty = b.type_int(32, 1);
+    let ivec2 = b.type_vector(i32_ty, 2);
+    let uvec3 = b.type_vector(u32_ty, 3);
+    let uvec4 = b.type_vector(u32_ty, 4);
+    let fn_void = b.type_function(void, vec![]);
+
+    let src_img_ty = b.type_image(u32_ty, Dim::Dim2D, 0, 0, 1, 1, SpvImageFormat::Unknown, None);
+    let dst_img_ty = b.type_image(u32_ty, Dim::Dim2D, 0, 0, 0, 2, SpvImageFormat::Rgba32ui, None);
+    let ptr_src = b.type_pointer(None, StorageClass::UniformConstant, src_img_ty);
+    let ptr_dst = b.type_pointer(None, StorageClass::UniformConstant, dst_img_ty);
+    let src_var = b.variable(ptr_src, None, StorageClass::UniformConstant, None);
+    b.decorate(src_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(src_var, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
+    let dst_var = b.variable(ptr_dst, None, StorageClass::UniformConstant, None);
+    b.decorate(dst_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(dst_var, Decoration::Binding, vec![Operand::LiteralBit32(1)]);
+
+    let push_st = b.type_struct(vec![i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty]);
+    b.decorate(push_st, Decoration::Block, vec![]);
+    for m in 0..6u32 {
+        b.member_decorate(push_st, m, Decoration::Offset, vec![Operand::LiteralBit32(m * 4)]);
+    }
+    let ptr_push_st = b.type_pointer(None, StorageClass::PushConstant, push_st);
+    let ptr_push_i32 = b.type_pointer(None, StorageClass::PushConstant, i32_ty);
+    let push_var = b.variable(ptr_push_st, None, StorageClass::PushConstant, None);
+
+    let ptr_in_uvec3 = b.type_pointer(None, StorageClass::Input, uvec3);
+    let gid_var = b.variable(ptr_in_uvec3, None, StorageClass::Input, None);
+    b.decorate(gid_var, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let c_u: Vec<_> = (0..6u32).map(|i| b.constant_bit32(u32_ty, i)).collect();
+    let c_s0 = b.constant_bit32(i32_ty, 0);
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_void).unwrap();
+    b.begin_block(None).unwrap();
+
+    let gid = b.load(uvec3, None, gid_var, None, vec![]).unwrap();
+    let gx_u = b.composite_extract(u32_ty, None, gid, vec![0]).unwrap();
+    let gy_u = b.composite_extract(u32_ty, None, gid, vec![1]).unwrap();
+    let gx = b.bitcast(i32_ty, None, gx_u).unwrap();
+    let gy = b.bitcast(i32_ty, None, gy_u).unwrap();
+
+    let pw = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[4]]).unwrap();
+    let ph = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[5]]).unwrap();
+    let w_i = b.load(i32_ty, None, pw, None, vec![]).unwrap();
+    let h_i = b.load(i32_ty, None, ph, None, vec![]).unwrap();
+    let w_u = b.bitcast(u32_ty, None, w_i).unwrap();
+    let h_u = b.bitcast(u32_ty, None, h_i).unwrap();
+
+    let in_x = b.u_less_than(bool_ty, None, gx_u, w_u).unwrap();
+    let in_y = b.u_less_than(bool_ty, None, gy_u, h_u).unwrap();
+    let in_bounds = b.logical_and(bool_ty, None, in_x, in_y).unwrap();
+
+    let then_blk = b.id();
+    let merge_blk = b.id();
+    b.selection_merge(merge_blk, SelectionControl::NONE).unwrap();
+    b.branch_conditional(in_bounds, then_blk, merge_blk, vec![]).unwrap();
+
+    b.begin_block(Some(then_blk)).unwrap();
+    let psx = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[0]]).unwrap();
+    let psy = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[1]]).unwrap();
+    let pdx = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[2]]).unwrap();
+    let pdy = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[3]]).unwrap();
+    let sx0 = b.load(i32_ty, None, psx, None, vec![]).unwrap();
+    let sy0 = b.load(i32_ty, None, psy, None, vec![]).unwrap();
+    let dx0 = b.load(i32_ty, None, pdx, None, vec![]).unwrap();
+    let dy0 = b.load(i32_ty, None, pdy, None, vec![]).unwrap();
+
+    let sx = b.i_add(i32_ty, None, sx0, gx).unwrap();
+    let sy = b.i_add(i32_ty, None, sy0, gy).unwrap();
+    let dx = b.i_add(i32_ty, None, dx0, gx).unwrap();
+    let dy = b.i_add(i32_ty, None, dy0, gy).unwrap();
+
+    let src_coord = b.composite_construct(ivec2, None, vec![sx, sy]).unwrap();
+    let dst_coord = b.composite_construct(ivec2, None, vec![dx, dy]).unwrap();
+
+    let src_img = b.load(src_img_ty, None, src_var, None, vec![]).unwrap();
+    let dst_img = b.load(dst_img_ty, None, dst_var, None, vec![]).unwrap();
+    let sample0 = b
+        .image_fetch(
+            uvec4,
+            None,
+            src_img,
+            src_coord,
+            Some(ImageOperands::SAMPLE),
+            vec![Operand::IdRef(c_s0)],
+        )
+        .unwrap();
+    b.image_write(dst_img, dst_coord, sample0, None, vec![]).unwrap();
+    b.branch(merge_blk).unwrap();
+
+    b.begin_block(Some(merge_blk)).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+
+    b.entry_point(
+        ExecutionModel::GLCompute,
+        main,
+        "main",
+        vec![src_var, dst_var, push_var, gid_var],
+    );
+    b.execution_mode(main, ExecutionMode::LocalSize, [8u32, 8, 1]);
+
+    b.module()
+        .assemble()
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
 /// Build compute SPIR-V that detiles `[src_x, src_y, width, height]` from a 4 bpp
 /// `SW_MODE_64KB_2D` `R32_UINT` sampled image `(0, 0)` into a linear u32 SSBO `(0, 1)`.
 pub(crate) fn build_detile_64kb_2d_spv() -> Vec<u8> {
@@ -6170,6 +6565,65 @@ mod tests {
     }
 
     #[test]
+    fn wave43_resolve_uint_spv_and_1d_cube_slice() {
+        let spv = build_msaa4x_resolve_uint_compute_spv();
+        let ir = atrium_spv_frontend::translate(&spv)
+            .expect("build_msaa4x_resolve_uint_compute_spv must translate");
+        assert_eq!(ir.entry_points.len(), 1);
+
+        let (_, vt_1d, lc_1d, _, _) =
+            resolve_view_array_slice(0x1000, 4096, WireImageViewType::Tex1D, 0, 1, 1).unwrap();
+        assert_eq!((vt_1d, lc_1d), (atrium_rdna4_cmd::descriptors::ImageViewType::Tex1D, 1));
+
+        let (va_ca, vt_ca, lc_ca, _, _) =
+            resolve_view_array_slice(0x1000, 4096, WireImageViewType::Cube, 1, 6, 1).unwrap();
+        assert_eq!((va_ca, vt_ca, lc_ca), (0x2000, atrium_rdna4_cmd::descriptors::ImageViewType::Cube, 6));
+
+        // 5x5x6 R32G32_SFLOAT sampled CubeArray uses GFX12 implicit 128B row pitch and 256B slice pitch.
+        let cube_fp = compute_image_footprint(&aqueduct_gpu::payloads::ImageCreatePayload {
+            image_id: aqueduct_gpu::ids::ResourceId(1),
+            backing_region: aqueduct_gpu::ids::ResourceId(1),
+            region_offset: 0,
+            format: 103, // VK_FORMAT_R32G32_SFLOAT
+            width: 5,
+            height: 5,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 6,
+            samples: 1,
+            usage: 0x02 | 0x04,
+        })
+        .unwrap();
+        assert_eq!(cube_fp.pitch_bytes, 128);
+        assert_eq!(cube_fp.layout.mip_pitches, vec![128]);
+        assert_eq!(cube_fp.layout.one_layer_bytes, 1280);
+        assert_eq!(cube_fp.layout.total_bytes, 7680);
+        let cube_desc = atrium_rdna4_cmd::descriptors::build_image_descriptor(
+            &atrium_rdna4_cmd::descriptors::ImageDescParams {
+                va: 0x20_0000,
+                width: 5,
+                height: 5,
+                format: atrium_rdna4_cmd::descriptors::ImageFormat::Rg32Sfloat,
+                pitch_bytes: cube_fp.pitch_bytes,
+                usage: atrium_rdna4_cmd::descriptors::ImageUsage::Sampled,
+                view_type: atrium_rdna4_cmd::descriptors::ImageViewType::Cube,
+                base_level: 0,
+                last_level: 0,
+                mip_levels: 1,
+                array_layers: 6,
+                base_array_layer: 0,
+                byte_size: Some(cube_fp.layout.total_bytes),
+                sw_mode: atrium_rdna4_cmd::descriptors::SW_MODE_LINEAR,
+                samples: 1,
+                dcc: false,
+                swizzle_override: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cube_desc[3] >> 28, atrium_rdna4_cmd::descriptors::SQ_RSRC_IMG_TYPE_CUBE);
+    }
+
+    #[test]
     fn prepared_rt_pipeline_compiles_1x1_and_8x8_variants() {
         let mut rg = Function {
             name: "rg".into(),
@@ -6210,7 +6664,7 @@ mod tests {
             Node::Inst(Inst {
                 result: None,
                 op: Op::TraceRay {
-                    accel: (0, 0),
+                    accel: atrium_gir::AccelTarget::Binding(0, 0),
                     ray_flags: c1,
                     cull_mask: c_ff,
                     sbt_offset: c0,
@@ -6343,7 +6797,7 @@ mod tests {
             Node::Inst(Inst {
                 result: None,
                 op: Op::TraceRay {
-                    accel: (0, 0),
+                    accel: atrium_gir::AccelTarget::Binding(0, 0),
                     ray_flags: c1,
                     cull_mask: c_ff,
                     sbt_offset: c0,
@@ -6424,7 +6878,7 @@ mod tests {
             Node::Inst(Inst {
                 result: None,
                 op: Op::TraceRay {
-                    accel: (0, 0),
+                    accel: atrium_gir::AccelTarget::Binding(0, 0),
                     ray_flags: h_flags,
                     cull_mask: h_ff,
                     sbt_offset: h0,

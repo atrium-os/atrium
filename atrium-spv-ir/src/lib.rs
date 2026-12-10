@@ -300,6 +300,8 @@ pub enum StorageClass {
 pub enum ImageDimensionality {
     /// 1D texture.
     Dim1D,
+    /// 1D texture array.
+    Dim1DArray,
     /// 2D texture (the common case).
     Dim2D,
     /// 2D texture array.
@@ -310,6 +312,8 @@ pub enum ImageDimensionality {
     Dim3D,
     /// Cube map.
     Cube,
+    /// Cube map array.
+    CubeArray,
     /// 2D rect (no mipmaps, non-normalised coords).
     Rect,
     /// Buffer texture (1D, linear layout).
@@ -2033,6 +2037,8 @@ pub enum BuiltinKind {
     /// {x, y, z, w} parameters, and the backend materialises the
     /// load as a 4-lane vector straight from them.
     FragCoord,
+    /// `gl_HelperInvocation` (Fragment only).  bool.
+    HelperInvocation,
     /// `gl_SubgroupSize` (Compute).  uint.  Only produced with
     /// `native_subgroups`; the default lowering folds it to 1.
     SubgroupSize,

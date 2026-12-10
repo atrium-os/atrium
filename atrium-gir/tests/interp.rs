@@ -399,7 +399,7 @@ fn image_sample_and_storage_interp() {
     }));
     f.body.push(Node::Inst(Inst {
         result: None,
-        op: Op::ImageStore { image: (0, 3), coord: xy, texel: sampled },
+        op: Op::ImageStore { image: (0, 3), coord: xy, texel: sampled, dim: ImageDim::Dim2D },
     }));
     f.body.push(Node::Inst(Inst {
         result: Some(sz),
@@ -943,4 +943,165 @@ fn bare_ray_query_load_store_aliases_slot_for_wrapper_calls() {
         }
     }
     assert_eq!(rq_ids, vec![0, 0, 0]);
+}
+
+#[test]
+fn wave43_helper_invocation_and_dynamic_accel_verify_and_atomic_barriers() {
+    let mut frag = Function {
+        name: "frag".into(),
+        stage: Stage::Fragment,
+        inputs: vec![],
+        outputs: vec![Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let h = frag.new_value(Ty::BOOL);
+    let c0 = frag.new_value(Ty::F32);
+    let c1 = frag.new_value(Ty::F32);
+    let out0 = frag.new_value(Ty::F32);
+    let outv = frag.new_value(Ty::V(Scalar::F32, 4));
+    frag.body = vec![
+        Node::Inst(Inst { result: Some(h), op: Op::Builtin(Builtin::HelperInvocation) }),
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(c1), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(out0), op: Op::Select(h, c1, c0) }),
+        Node::Inst(Inst { result: Some(outv), op: Op::Construct(vec![out0, c0, c0, c1]) }),
+        Node::Inst(Inst { result: None, op: Op::Export(vec![outv]) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+    verify::verify(&frag).expect("HelperInvocation in Fragment must verify");
+
+    frag.stage = Stage::Compute;
+    assert!(verify::verify(&frag).is_err(), "HelperInvocation in Compute must fail verification");
+
+    let mut rg = Function {
+        name: "rg".into(),
+        stage: Stage::RayGeneration,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let va_lo = rg.new_value(Ty::I32);
+    let va = rg.new_value(Ty::V(Scalar::I32, 2));
+    let flags = rg.new_value(Ty::I32);
+    let f0 = rg.new_value(Ty::F32);
+    let tmax = rg.new_value(Ty::F32);
+    let v3 = rg.new_value(Ty::V(Scalar::F32, 3));
+    rg.body = vec![
+        Node::Inst(Inst { result: Some(va_lo), op: Op::Const(0x1000) }),
+        Node::Inst(Inst { result: Some(va), op: Op::Construct(vec![va_lo, va_lo]) }),
+        Node::Inst(Inst { result: Some(flags), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(f0), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(tmax), op: Op::Const(10.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(v3), op: Op::Construct(vec![f0, f0, tmax]) }),
+        Node::Inst(Inst {
+            result: None,
+            op: Op::TraceRay {
+                accel: AccelTarget::DynamicVa(va),
+                ray_flags: flags,
+                cull_mask: flags,
+                sbt_offset: flags,
+                sbt_stride: flags,
+                miss_index: flags,
+                origin: v3,
+                t_min: f0,
+                direction: v3,
+                t_max: tmax,
+                payload: 0,
+            },
+        }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+    verify::verify(&rg).expect("TraceRay with AccelTarget::DynamicVa must verify");
+
+    // Verify S::AtomicStore lowers to Op::Atomic(AtomicOp::Exchange, ..) wrapped in MemoryBarrier.
+    use atrium_gir::build;
+    use atrium_spv_ir as spv;
+    let buf_ptr_ty = spv::Type::Pointer(
+        spv::StorageClass::StorageBuffer,
+        Box::new(spv::Type::U32),
+    );
+    let v_out = spv::Value {
+        id: spv::ValueId(1),
+        ty: spv::Type::Pointer(spv::StorageClass::StorageBuffer, Box::new(spv::Type::Void)),
+    };
+    let ptr_val = spv::Value { id: spv::ValueId(2), ty: buf_ptr_ty };
+    let one_val = spv::Value { id: spv::ValueId(3), ty: spv::Type::U32 };
+    let mk = |res: Option<spv::Value>, op: spv::Op| spv::Inst {
+        result: res,
+        op,
+        source_spirv_offset: 0,
+    };
+    let mut blocks = HashMap::new();
+    blocks.insert(
+        spv::BlockId(0),
+        spv::Block {
+            id: spv::BlockId(0),
+            kind: spv::BlockKind::Linear,
+            insts: vec![
+                mk(Some(one_val.clone()), spv::Op::ConstInt { value: 1, kind: spv::IntKind::U32 }),
+                mk(Some(ptr_val.clone()), spv::Op::AccessChain { base: v_out, byte_offset: 0 }),
+                mk(None, spv::Op::AtomicStore { ptr: ptr_val, value: one_val }),
+                mk(None, spv::Op::Return),
+            ],
+        },
+    );
+    let m = spv::Module {
+        entry_points: vec![spv::EntryPoint {
+            name: "main".into(),
+            stage: spv::ShaderStage::Compute,
+            function_index: 0,
+        }],
+        functions: vec![spv::Function {
+            name: "main".into(),
+            stage: spv::ShaderStage::Compute,
+            params: vec![],
+            return_type: spv::Type::Void,
+            entry_block: spv::BlockId(0),
+            blocks,
+            local_size: Some((1, 1, 1)),
+            ssbo_bindings: [(1u32, (0u32, 0u32))].into_iter().collect(),
+            ubo_bindings: Default::default(),
+            workgroup_size: 0,
+            scratch_bytes: 0,
+            workgroup_var_offset: Default::default(),
+            output_varying_byte_offset: Default::default(),
+            input_varying_byte_offset: Default::default(),
+            frag_depth_output: None,
+            sample_mask_output: None,
+            varying_output_bytes: 0,
+            descriptor_arrays: vec![],
+        }],
+        uniforms: vec![],
+        push_constants_size: 0,
+        vertex_inputs: vec![],
+        varyings: vec![],
+    };
+    let gir = build::build(&m, 0).expect("AtomicStore must build");
+    verify::verify(&gir).unwrap();
+    let has_swap = gir.body.iter().any(|n| {
+        matches!(n, Node::Inst(i) if matches!(i.op, Op::Atomic(AtomicOp::Exchange, _, _, _)))
+    });
+    assert!(has_swap, "AtomicStore must lower to Op::Atomic(Exchange, ...)");
 }

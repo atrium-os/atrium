@@ -3571,9 +3571,13 @@ impl<'p, 'r> LinkState<'p, 'r> {
                             let payload_priv = *payload_map.get(payload).ok_or_else(|| {
                                 Error::Internal(format!("TraceRay payload slot {payload} missing"))
                             })?;
+                            let mapped_accel = match *accel {
+                                AccelTarget::Binding(s, b) => AccelTarget::Binding(s, b),
+                                AccelTarget::DynamicVa(va) => AccelTarget::DynamicVa(map_val(val_map, va)),
+                            };
                             self.lower_trace_ray(
                                 out,
-                                *accel,
+                                mapped_accel,
                                 map_val(val_map, *ray_flags),
                                 map_val(val_map, *cull_mask),
                                 map_val(val_map, *sbt_offset),
@@ -3986,7 +3990,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
     fn lower_trace_ray(
         &mut self,
         out: &mut Region,
-        accel: (u32, u32),
+        accel: AccelTarget,
         ray_flags: ValueId,
         cull_mask: ValueId,
         sbt_offset: ValueId,
@@ -4035,7 +4039,7 @@ impl<'p, 'r> LinkState<'p, 'r> {
             Op::RayQueryInitialize {
                 rq,
                 rq_index: None,
-                accel: AccelTarget::Binding(accel.0, accel.1),
+                accel,
                 ray_flags: traversal_ray_flags,
                 cull_mask,
                 origin,

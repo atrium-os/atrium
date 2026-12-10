@@ -1109,11 +1109,24 @@ fn encode_clear_color_pixel(kind: super::direct_wave_a::DirectImageKind, clear_w
     }
 }
 
+fn rp_preclear_layer_range(
+    multiview: bool,
+    view_index: u32,
+    array_layers: u32,
+) -> std::ops::Range<u32> {
+    if multiview {
+        view_index..view_index + 1
+    } else {
+        0..array_layers.max(1)
+    }
+}
+
 #[cfg(target_os = "freebsd")]
 mod hw {
     use super::{
         checked_mapped_read, checked_mapped_write, compute_layered_stencil_layout,
-        compute_multiview_preclear_span, stencil_layer_offset, validate_view_index_against_layers,
+        compute_multiview_preclear_span, rp_preclear_layer_range, stencil_layer_offset,
+        validate_view_index_against_layers,
         build_fast_clear_fp16_ps_gir, build_fast_clear_gir, build_fast_clear_mrt_gir,
         encode_clear_color_pixel, encode_color_pixel, pack_fast_clear_ps_bytes,
         PendingQueryWrites,
@@ -1123,7 +1136,8 @@ mod hw {
         build_as_from_entry_with_pointers, build_detile_64kb_2d_8bpp_spv,
         build_detile_64kb_2d_spv, build_graphics_pipeline_state_dynamic_vs,
         build_graphics_pipeline_state_with_kill,
-        build_msaa4x_resolve_compute_spv, build_ps_user_sgprs_with_push,
+        build_msaa4x_resolve_compute_spv, build_msaa4x_resolve_uint_compute_spv,
+        build_ps_user_sgprs_with_push,
         build_retile_64kb_2d_8bpp_spv, build_retile_64kb_2d_spv, build_sampler_desc_from_payload,
         build_vs_user_sgprs_with_push, blend_blit_z_slices, choose_buffer_slab_tier,
         choose_rt_trace_rays_local_size, clip_clear_rect, compute_blit_z_sample,
@@ -1562,6 +1576,16 @@ mod hw {
             offset: u64,
             size: u64,
         },
+        Shared {
+            key: u64,
+            rel_offset: u64,
+        },
+    }
+
+    struct SharedBufferBacking {
+        backing: BufferBacking,
+        base_va: u64,
+        refcount: usize,
     }
 
     struct BufferShadow {
@@ -1775,6 +1799,9 @@ mod hw {
 
     struct DirectState {
         buffers: HashMap<ResourceId, DirectBuffer>,
+        shared_buffer_backings: HashMap<u64, SharedBufferBacking>,
+        next_shared_backing_key: u64,
+        region_buffers: HashMap<ResourceId, Vec<(ResourceId, u64, u64)>>,
         targets: HashMap<ResourceId, DirectTarget>,
         image_views: HashMap<ResourceId, ImageViewRecord>,
         samplers: HashMap<ResourceId, [u32; 4]>,
@@ -1784,6 +1811,7 @@ mod hw {
         rt_pipelines: HashMap<ResourceId, DirectRtPipeline>,
         query_pools: HashMap<ResourceId, DirectQueryPool>,
         resolve_kernel: Option<DirectComputePipeline>,
+        resolve_uint_kernel: Option<DirectComputePipeline>,
         detile_kernel: Option<DirectComputePipeline>,
         retile_kernel: Option<DirectComputePipeline>,
         detile_8bpp_kernel: Option<DirectComputePipeline>,
@@ -1820,6 +1848,8 @@ mod hw {
     impl Drop for DirectState {
         fn drop(&mut self) {
             self.buffers.clear();
+            self.shared_buffer_backings.clear();
+            self.region_buffers.clear();
             self.targets.clear();
             self.image_views.clear();
             self.samplers.clear();
@@ -1829,6 +1859,7 @@ mod hw {
             self.rt_pipelines.clear();
             self.query_pools.clear();
             self.resolve_kernel = None;
+            self.resolve_uint_kernel = None;
             self.detile_kernel = None;
             self.retile_kernel = None;
             self.detile_8bpp_kernel = None;
@@ -2541,6 +2572,7 @@ mod hw {
                     .as_ref()
                     .filter(|s| end <= s.valid_end)
                     .map(|sh| sh.bytes[start..end].to_vec()),
+                BufferBacking::Shared { .. } => None,
             }
         }
 
@@ -2949,35 +2981,55 @@ mod hw {
                 _ => {}
             }
             let (slab_off, dst_base) = {
-                let buf = self
-                    .buffers
+                let DirectState {
+                    buffers,
+                    shared_buffer_backings,
+                    ..
+                } = self;
+                let buf = buffers
                     .get_mut(&id)
                     .ok_or_else(|| format!("unknown native buffer {}", id.raw()))?;
                 let logical = usize::try_from(buf.logical_size).unwrap_or(usize::MAX);
-                if buf.is_vram {
+                if buf.is_vram && !matches!(buf.backing, BufferBacking::Shared { .. }) {
                     Self::update_buffer_shadow_range(buf, start, data, logical);
                 }
-                match &mut buf.backing {
+                let is_vram = buf.is_vram;
+                let base_va = buf.base_va;
+                let (backing, eff_off) = match &mut buf.backing {
+                    BufferBacking::Shared { key, rel_offset } => {
+                        let rel = *rel_offset;
+                        let shared = shared_buffer_backings
+                            .get_mut(key)
+                            .ok_or("shared buffer backing missing")?;
+                        (&mut shared.backing, rel + offset)
+                    }
+                    other => (other, offset),
+                };
+                match backing {
                     BufferBacking::Dedicated { mapped, bo } => {
+                        let eff_start = usize::try_from(eff_off).map_err(|_| "buffer offset overflow")?;
                         if let Some(m) = mapped.as_mut() {
-                            m.as_mut_slice()[start..start + data.len()].copy_from_slice(data);
+                            m.as_mut_slice()[eff_start..eff_start + data.len()].copy_from_slice(data);
                             return Ok(());
                         }
-                        if !buf.is_vram {
+                        if !is_vram {
                             return bo
-                                .write(offset, data)
+                                .write(eff_off, data)
                                 .map_err(|e| format!("bo.write failed: {e}"));
                         }
-                        (None, buf.base_va)
+                        (None, base_va)
                     }
                     BufferBacking::StagingSlab { offset: slab_off, .. } => {
-                        (Some((false, *slab_off)), buf.base_va)
+                        (Some((false, *slab_off + (eff_off - offset))), base_va)
                     }
                     BufferBacking::LargeStagingSlab { offset: slab_off, .. } => {
-                        (Some((true, *slab_off)), buf.base_va)
+                        (Some((true, *slab_off + (eff_off - offset))), base_va)
                     }
                     BufferBacking::VramSlab { .. } | BufferBacking::LargeVramSlab { .. } => {
-                        (None, buf.base_va)
+                        (None, base_va)
+                    }
+                    BufferBacking::Shared { .. } => {
+                        return Err("nested shared buffer backing".into());
                     }
                 }
             };
@@ -3038,27 +3090,43 @@ mod hw {
                     .buffers
                     .get(&id)
                     .ok_or_else(|| format!("unknown native buffer {}", id.raw()))?;
-                match &buf.backing {
+                let is_vram = buf.is_vram;
+                let base_va = buf.base_va;
+                let (backing, eff_off) = match &buf.backing {
+                    BufferBacking::Shared { key, rel_offset } => {
+                        let shared = self
+                            .shared_buffer_backings
+                            .get(key)
+                            .ok_or("shared buffer backing missing")?;
+                        (&shared.backing, *rel_offset + offset)
+                    }
+                    other => (other, offset),
+                };
+                match backing {
                     BufferBacking::Dedicated { mapped, bo } => {
+                        let eff_start = usize::try_from(eff_off).map_err(|_| "buffer offset overflow")?;
                         if let Some(m) = mapped.as_ref() {
-                            return Ok(m.as_slice()[start..start + len].to_vec());
+                            return Ok(m.as_slice()[eff_start..eff_start + len].to_vec());
                         }
-                        if !buf.is_vram {
+                        if !is_vram {
                             let mut out = vec![0u8; len];
-                            bo.read(offset, &mut out)
+                            bo.read(eff_off, &mut out)
                                 .map_err(|e| format!("bo.read failed: {e}"))?;
                             return Ok(out);
                         }
-                        (None, buf.base_va)
+                        (None, base_va)
                     }
                     BufferBacking::StagingSlab { offset: slab_off, .. } => {
-                        (Some((false, *slab_off)), buf.base_va)
+                        (Some((false, *slab_off + (eff_off - offset))), base_va)
                     }
                     BufferBacking::LargeStagingSlab { offset: slab_off, .. } => {
-                        (Some((true, *slab_off)), buf.base_va)
+                        (Some((true, *slab_off + (eff_off - offset))), base_va)
                     }
                     BufferBacking::VramSlab { .. } | BufferBacking::LargeVramSlab { .. } => {
-                        (None, buf.base_va)
+                        (None, base_va)
+                    }
+                    BufferBacking::Shared { .. } => {
+                        return Err("nested shared buffer backing".into());
                     }
                 }
             };
@@ -4347,6 +4415,27 @@ mod hw {
             ))
         }
 
+        fn ensure_resolve_uint_kernel(
+            &mut self,
+        ) -> Result<(u64, Abi, u32, [u32; 3], u32, u32), String> {
+            if self.resolve_uint_kernel.is_none() {
+                let spv = build_msaa4x_resolve_uint_compute_spv();
+                self.resolve_uint_kernel = Some(self.compile_internal_compute_spv(&spv, "resolve_uint")?);
+            }
+            let p = self
+                .resolve_uint_kernel
+                .as_ref()
+                .expect("resolve_uint_kernel initialized");
+            Ok((
+                p.code_va,
+                p.abi.clone(),
+                p.vgprs,
+                p.local_size,
+                p.lds_bytes,
+                p.scratch_dwords,
+            ))
+        }
+
         fn compile_internal_compute_spv(
             &mut self,
             spv: &[u8],
@@ -4828,6 +4917,9 @@ mod hw {
 
             let mut state = DirectState {
                 buffers: HashMap::new(),
+                shared_buffer_backings: HashMap::new(),
+                next_shared_backing_key: 1,
+                region_buffers: HashMap::new(),
                 targets: HashMap::new(),
                 image_views: HashMap::new(),
                 samplers: HashMap::new(),
@@ -4837,6 +4929,7 @@ mod hw {
                 rt_pipelines: HashMap::new(),
                 query_pools: HashMap::new(),
                 resolve_kernel: None,
+                resolve_uint_kernel: None,
                 detile_kernel: None,
                 retile_kernel: None,
                 detile_8bpp_kernel: None,
@@ -5039,7 +5132,7 @@ mod hw {
             let Some(t) = st.targets.get(&cid0) else {
                 return false;
             };
-            if t.samples != 1 || t.width != rp.width || t.height != rp.height {
+            if t.samples != 1 || t.array_layers > 1 || t.width != rp.width || t.height != rp.height {
                 return false;
             }
             let color_ok = matches!(
@@ -5066,7 +5159,7 @@ mod hw {
                 let Some(dt) = st.targets.get(&did) else {
                     return false;
                 };
-                if dt.samples != 1 || dt.width != rp.width || dt.height != rp.height {
+                if dt.samples != 1 || dt.array_layers > 1 || dt.width != rp.width || dt.height != rp.height {
                     return false;
                 }
                 if !matches!(
@@ -5326,69 +5419,76 @@ mod hw {
             let is_full_rect = cx == 0 && cy == 0 && cw == rp.width && ch == rp.height;
             if need_color_clear {
                 for cid in rp.color_ids.iter().flatten().copied().collect::<Vec<_>>() {
-                    let (kind, bo_va, logical_bytes, clear_layer, is_layered, is_dcc) = {
-                        let t = st
-                            .targets
-                            .get(&cid)
-                            .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?;
-                        if t.array_layers > 1 {
-                            let clear_layer = if rp.multiview { rp.view_index } else { 0 };
-                            let bo_avail = t
-                                .bo
-                                .size()
-                                .checked_sub(t.va_offset)
-                                .ok_or("color target va_offset exceeds bo")?;
-                            let (sub_off, mip0_bytes) = compute_multiview_preclear_span(
-                                &t.layout,
+                    let array_layers = st
+                        .targets
+                        .get(&cid)
+                        .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?
+                        .array_layers
+                        .max(1);
+                    for clear_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, array_layers) {
+                        let (kind, bo_va, logical_bytes, is_layered, is_dcc) = {
+                            let t = st
+                                .targets
+                                .get(&cid)
+                                .ok_or_else(|| format!("missing color attachment {}", cid.raw()))?;
+                            if t.array_layers > 1 {
+                                let bo_avail = t
+                                    .bo
+                                    .size()
+                                    .checked_sub(t.va_offset)
+                                    .ok_or("color target va_offset exceeds bo")?;
+                                let (sub_off, mip0_bytes) = compute_multiview_preclear_span(
+                                    &t.layout,
+                                    clear_layer,
+                                    t.array_layers,
+                                    bo_avail,
+                                    false,
+                                )?;
+                                let va = t
+                                    .gpu_va()
+                                    .checked_add(sub_off)
+                                    .ok_or("multiview color clear VA overflow")?;
+                                (t.kind, va, mip0_bytes, true, false)
+                            } else {
+                                (t.kind, t.gpu_va(), t.logical_bytes, false, t.dcc)
+                            }
+                        };
+                        let pix = match rp.clear_words {
+                            Some(words) => encode_clear_color_pixel(kind, words),
+                            None => encode_color_pixel(kind, rp.clear_f32),
+                        };
+                        if !is_dcc
+                            && is_full_rect
+                            && pix.len() == 4
+                            && logical_bytes >= 4
+                            && (logical_bytes % 4 == 0)
+                        {
+                            let word = u32::from_le_bytes([pix[0], pix[1], pix[2], pix[3]]);
+                            rp.rp_builder
+                                .as_mut()
+                                .expect("rp_builder initialized")
+                                .dma_fill(bo_va, logical_bytes, word)
+                                .map_err(|e| format!("rp.dma_fill(color) failed: {e}"))?;
+                        } else if is_layered {
+                            st.fill_target_subresource_rect_bytes(
+                                cid,
+                                0,
                                 clear_layer,
-                                t.array_layers,
-                                bo_avail,
-                                false,
+                                cx,
+                                cy,
+                                cw,
+                                ch,
+                                &pix,
                             )?;
-                            let va = t
-                                .gpu_va()
-                                .checked_add(sub_off)
-                                .ok_or("multiview color clear VA overflow")?;
-                            (t.kind, va, mip0_bytes, clear_layer, true, false)
                         } else {
-                            (t.kind, t.gpu_va(), t.logical_bytes, 0, false, t.dcc)
+                            st.fill_target_rect_bytes(cid, cx, cy, cw, ch, &pix)?;
                         }
-                    };
-                    let pix = match rp.clear_words {
-                        Some(words) => encode_clear_color_pixel(kind, words),
-                        None => encode_color_pixel(kind, rp.clear_f32),
-                    };
-                    if !is_dcc
-                        && is_full_rect
-                        && pix.len() == 4
-                        && logical_bytes >= 4
-                        && (logical_bytes % 4 == 0)
-                    {
-                        let word = u32::from_le_bytes([pix[0], pix[1], pix[2], pix[3]]);
-                        rp.rp_builder
-                            .as_mut()
-                            .expect("rp_builder initialized")
-                            .dma_fill(bo_va, logical_bytes, word)
-                            .map_err(|e| format!("rp.dma_fill(color) failed: {e}"))?;
-                    } else if is_layered {
-                        st.fill_target_subresource_rect_bytes(
-                            cid,
-                            0,
-                            clear_layer,
-                            cx,
-                            cy,
-                            cw,
-                            ch,
-                            &pix,
-                        )?;
-                    } else {
-                        st.fill_target_rect_bytes(cid, cx, cy, cw, ch, &pix)?;
                     }
                 }
             }
             if (need_depth_clear || need_stencil_clear) && rp.depth_id.is_some() {
                 let did = rp.depth_id.expect("checked depth_id");
-                let (db_fmt, z_va, z_bytes, z_dcc, d_layer, s_va_bytes) = {
+                let (db_fmt, d_layers, has_stencil) = {
                     let t = st
                         .targets
                         .get(&did)
@@ -5397,98 +5497,112 @@ mod hw {
                         .kind
                         .depth_format()
                         .ok_or("bound depth attachment does not have a depth format")?;
-                    let (z_va, z_bytes, d_layer) = if t.array_layers > 1 {
-                        let d_layer = if rp.multiview { rp.view_index } else { 0 };
-                        let bo_avail = t
-                            .bo
-                            .size()
-                            .checked_sub(t.va_offset)
-                            .ok_or("depth target va_offset exceeds bo")?;
-                        let (sub_off, z_layer_bytes) = compute_multiview_preclear_span(
-                            &t.layout,
-                            d_layer,
-                            t.array_layers,
-                            bo_avail,
-                            true,
-                        )?;
-                        let va = t
-                            .gpu_va()
-                            .checked_add(sub_off)
-                            .ok_or("multiview depth clear VA overflow")?;
-                        (va, z_layer_bytes, d_layer)
-                    } else {
-                        (t.gpu_va(), t.logical_bytes, 0)
-                    };
-                    let s_info = if let Some(sva) = t.stencil_gpu_va() {
-                        if t.array_layers > 1 {
-                            let d_layer = if rp.multiview { rp.view_index } else { 0 };
-                            let (s_off, s_layer_bytes) = stencil_layer_offset(
-                                t.stencil_one_layer_bytes,
-                                t.stencil_bytes,
+                    (fmt, t.array_layers.max(1), t.stencil_gpu_va().is_some())
+                };
+                for d_layer in rp_preclear_layer_range(rp.multiview, rp.view_index, d_layers) {
+                    let (z_va, z_bytes, z_dcc, s_va_bytes) = {
+                        let t = st
+                            .targets
+                            .get(&did)
+                            .ok_or_else(|| format!("missing depth attachment {}", did.raw()))?;
+                        let (z_va, z_bytes) = if t.array_layers > 1 {
+                            let bo_avail = t
+                                .bo
+                                .size()
+                                .checked_sub(t.va_offset)
+                                .ok_or("depth target va_offset exceeds bo")?;
+                            let (sub_off, z_layer_bytes) = compute_multiview_preclear_span(
+                                &t.layout,
                                 d_layer,
                                 t.array_layers,
+                                bo_avail,
+                                true,
                             )?;
-                            let layer_sva = sva
-                                .checked_add(s_off)
-                                .ok_or("multiview stencil clear VA overflow")?;
-                            Some((layer_sva, s_layer_bytes))
+                            let va = t
+                                .gpu_va()
+                                .checked_add(sub_off)
+                                .ok_or("multiview depth clear VA overflow")?;
+                            (va, z_layer_bytes)
                         } else {
-                            Some((sva, t.stencil_bytes))
-                        }
-                    } else {
-                        None
-                    };
-                    (fmt, z_va, z_bytes, t.dcc, d_layer, s_info)
-                };
-                if need_depth_clear {
-                    let z_word = match db_fmt {
-                        atrium_rdna4_cmd::graphics::DepthStencilFormat::D32Sfloat
-                        | atrium_rdna4_cmd::graphics::DepthStencilFormat::D32SfloatS8Uint => {
-                            rp.depth_clear.to_bits()
-                        }
-                        atrium_rdna4_cmd::graphics::DepthStencilFormat::D24UnormS8Uint => {
-                            ((rp.depth_clear.clamp(0.0, 1.0) * 16_777_215.0 + 0.5) as u32) & 0x00ff_ffff
-                        }
-                        atrium_rdna4_cmd::graphics::DepthStencilFormat::D16Unorm => {
-                            let v = (rp.depth_clear.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u32 & 0xffff;
-                            v | (v << 16)
-                        }
-                    };
-                    if !z_dcc && is_full_rect && z_bytes >= 4 {
-                        rp.rp_builder
-                            .as_mut()
-                            .expect("rp_builder initialized")
-                            .dma_fill(z_va, z_bytes, z_word)
-                            .map_err(|e| format!("rp.dma_fill(depth) failed: {e}"))?;
-                    } else {
-                        let z_px: Vec<u8> = match db_fmt {
-                            atrium_rdna4_cmd::graphics::DepthStencilFormat::D16Unorm => {
-                                (z_word as u16).to_le_bytes().to_vec()
-                            }
-                            _ => z_word.to_le_bytes().to_vec(),
+                            (t.gpu_va(), t.logical_bytes)
                         };
-                        st.fill_target_layer_rect_bytes(did, d_layer, cx, cy, cw, ch, &z_px)?;
-                    }
-                }
-                if need_stencil_clear {
-                    if let Some((sva, sbytes)) = s_va_bytes {
-                        if is_full_rect && sbytes >= 4 {
-                            let s_word = u32::from_le_bytes([rp.stencil_clear; 4]);
+                        let s_info = if has_stencil {
+                            t.stencil_gpu_va().map(|sva| {
+                                if t.array_layers > 1 {
+                                    stencil_layer_offset(
+                                        t.stencil_one_layer_bytes,
+                                        t.stencil_bytes,
+                                        d_layer,
+                                        t.array_layers,
+                                    )
+                                    .and_then(|(s_off, s_layer_bytes)| {
+                                        sva.checked_add(s_off)
+                                            .ok_or_else(|| "multiview stencil clear VA overflow".to_string())
+                                            .map(|layer_sva| (layer_sva, s_layer_bytes))
+                                    })
+                                } else {
+                                    Ok((sva, t.stencil_bytes))
+                                }
+                            }).transpose()?
+                        } else {
+                            None
+                        };
+                        (z_va, z_bytes, t.dcc, s_info)
+                    };
+                    if need_depth_clear {
+                        let z_word = match db_fmt {
+                            atrium_rdna4_cmd::graphics::DepthStencilFormat::D32Sfloat
+                            | atrium_rdna4_cmd::graphics::DepthStencilFormat::D32SfloatS8Uint => {
+                                rp.depth_clear.to_bits()
+                            }
+                            atrium_rdna4_cmd::graphics::DepthStencilFormat::D24UnormS8Uint => {
+                                ((rp.depth_clear.clamp(0.0, 1.0) * 16_777_215.0 + 0.5) as u32)
+                                    & 0x00ff_ffff
+                            }
+                            atrium_rdna4_cmd::graphics::DepthStencilFormat::D16Unorm => {
+                                let v = (rp.depth_clear.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u32
+                                    & 0xffff;
+                                v | (v << 16)
+                            }
+                        };
+                        if !z_dcc && is_full_rect && z_bytes >= 4 {
                             rp.rp_builder
                                 .as_mut()
                                 .expect("rp_builder initialized")
-                                .dma_fill(sva, sbytes, s_word)
-                                .map_err(|e| format!("rp.dma_fill(stencil) failed: {e}"))?;
+                                .dma_fill(z_va, z_bytes, z_word)
+                                .map_err(|e| format!("rp.dma_fill(depth) failed: {e}"))?;
                         } else {
-                            st.fill_stencil_layer_rect(
-                                did,
-                                d_layer,
-                                cx,
-                                cy,
-                                cw,
-                                ch,
-                                rp.stencil_clear,
+                            let z_px: Vec<u8> = match db_fmt {
+                                atrium_rdna4_cmd::graphics::DepthStencilFormat::D16Unorm => {
+                                    (z_word as u16).to_le_bytes().to_vec()
+                                }
+                                _ => z_word.to_le_bytes().to_vec(),
+                            };
+                            st.fill_target_layer_rect_bytes(
+                                did, d_layer, cx, cy, cw, ch, &z_px,
                             )?;
+                        }
+                    }
+                    if need_stencil_clear {
+                        if let Some((sva, sbytes)) = s_va_bytes {
+                            if is_full_rect && sbytes >= 4 {
+                                let s_word = u32::from_le_bytes([rp.stencil_clear; 4]);
+                                rp.rp_builder
+                                    .as_mut()
+                                    .expect("rp_builder initialized")
+                                    .dma_fill(sva, sbytes, s_word)
+                                    .map_err(|e| format!("rp.dma_fill(stencil) failed: {e}"))?;
+                            } else {
+                                st.fill_stencil_layer_rect(
+                                    did,
+                                    d_layer,
+                                    cx,
+                                    cy,
+                                    cw,
+                                    ch,
+                                    rp.stencil_clear,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -8425,6 +8539,9 @@ mod hw {
                             (va, bytes)
                         };
                         if bytes > 0 {
+                            if comp_has_work {
+                                comp_blob.acquire_all();
+                            }
                             comp_blob.dma_fill(dst_va, bytes, word);
                             comp_blob.acquire_all();
                             comp_has_work = true;
@@ -9653,37 +9770,59 @@ mod hw {
                             let fmt = dst_kind
                                 .desc_format()
                                 .ok_or("ResolveImage dst has no descriptor format")?;
-                            let (_, _, mip_w, mip_h) = image_subresource_offset(
+                            let (sub_off, mip_pitch, mip_w, mip_h) = image_subresource_offset(
                                 &t.layout,
                                 dst_mip,
                                 dst_layer,
                                 t.array_layers,
                             )?;
-                            let layer_off = u64::from(dst_layer)
-                                .checked_mul(t.layout.one_layer_bytes)
-                                .ok_or("ResolveImage dst layer offset overflow")?;
-                            let layer_va = t
-                                .gpu_va()
-                                .checked_add(layer_off)
-                                .ok_or("ResolveImage dst layer VA overflow")?;
+                            let (dst_va, desc_w, desc_h, desc_pitch, desc_base_level, desc_last_level, desc_mip_levels, desc_bytes) =
+                                if !t.tiled_64kb && dst_mip > 0 {
+                                    let mip_va = t
+                                        .gpu_va()
+                                        .checked_add(sub_off)
+                                        .ok_or("ResolveImage dst mip VA overflow")?;
+                                    let mip_bytes = u64::from(mip_pitch)
+                                        .checked_mul(u64::from(mip_h))
+                                        .ok_or("ResolveImage dst mip bytes overflow")?;
+                                    (mip_va, mip_w, mip_h, mip_pitch, 0u32, 0u32, 1u32, mip_bytes)
+                                } else {
+                                    let layer_off = u64::from(dst_layer)
+                                        .checked_mul(t.layout.one_layer_bytes)
+                                        .ok_or("ResolveImage dst layer offset overflow")?;
+                                    let layer_va = t
+                                        .gpu_va()
+                                        .checked_add(layer_off)
+                                        .ok_or("ResolveImage dst layer VA overflow")?;
+                                    (
+                                        layer_va,
+                                        t.width,
+                                        t.height,
+                                        if t.tiled_64kb { 0 } else { t.pitch_bytes },
+                                        dst_mip,
+                                        dst_mip,
+                                        t.mip_levels,
+                                        t.layout.one_layer_bytes,
+                                    )
+                                };
                             (
                                 dst_kind,
                                 t.samples,
                                 mip_w,
                                 mip_h,
                                 ImageDescSource {
-                                    va: layer_va,
-                                    width: t.width,
-                                    height: t.height,
-                                    pitch_bytes: if t.tiled_64kb { 0 } else { t.pitch_bytes },
+                                    va: dst_va,
+                                    width: desc_w,
+                                    height: desc_h,
+                                    pitch_bytes: desc_pitch,
                                     format: fmt,
                                     view_type: ImageViewType::Tex2D,
-                                    base_level: dst_mip,
-                                    last_level: dst_mip,
-                                    mip_levels: t.mip_levels,
+                                    base_level: desc_base_level,
+                                    last_level: desc_last_level,
+                                    mip_levels: desc_mip_levels,
                                     array_layers: 1,
                                     base_array_layer: 0,
-                                    byte_size: Some(t.layout.one_layer_bytes),
+                                    byte_size: Some(desc_bytes),
                                     allow_storage: matches!(
                                         dst_kind,
                                         DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
@@ -9709,7 +9848,11 @@ mod hw {
 
                         if !cmd.regions.is_empty() {
                             let (code_va, abi, vgprs, local_size, lds_bytes, scratch_dwords) =
-                                st.ensure_resolve_kernel()?;
+                                if dst_desc.0.is_integer_color() {
+                                    st.ensure_resolve_uint_kernel()?
+                                } else {
+                                    st.ensure_resolve_kernel()?
+                                };
                             let mut resolve_bound = BoundDescriptors::default();
                             resolve_bound.images.insert((0, 0), (1, ImageUsage::Sampled));
                             resolve_bound.images.insert((0, 1), (2, ImageUsage::Storage));
@@ -11070,6 +11213,130 @@ mod hw {
             )
         }
 
+        fn buffer_create_checked_in_region(
+            &self,
+            id: ResourceId,
+            size: u64,
+            backing_region: ResourceId,
+            region_offset: u64,
+            _region_size: u64,
+            memory_usage: u8,
+        ) -> Result<(), String> {
+            let end = region_offset
+                .checked_add(size)
+                .ok_or("buffer region range overflow")?;
+            let existing = {
+                let st = self.state()?;
+                if size == 0
+                    || size > MAX_BUFFER_BYTES
+                    || st.buffers.len() >= MAX_BUFFERS
+                    || st.buffers.contains_key(&id)
+                {
+                    return Err("invalid native buffer id, size, or quota".into());
+                }
+                st.region_buffers.get(&backing_region).and_then(|list| {
+                    list.iter().find_map(|&(other_id, other_off, other_sz)| {
+                        let other_end = other_off.saturating_add(other_sz);
+                        if other_off < end && region_offset < other_end {
+                            Some((other_id, other_off, other_sz))
+                        } else {
+                            None
+                        }
+                    })
+                })
+            };
+            if let Some((other_id, other_off, other_sz)) = existing {
+                if other_off > region_offset || end > other_off.saturating_add(other_sz) {
+                    return Err("partially overlapping buffer aliasing exceeds existing buffer extent".into());
+                }
+                let diff = region_offset - other_off;
+                let mut st = self.state()?;
+                let need_flush = st
+                    .buffers
+                    .get(&other_id)
+                    .is_some_and(|b| b.shadow_dirty_for_gpu);
+                if need_flush {
+                    st.flush_dirty_shadow_sync(other_id)?;
+                }
+                let DirectState {
+                    buffers,
+                    shared_buffer_backings,
+                    next_shared_backing_key,
+                    region_buffers,
+                    ..
+                } = &mut *st;
+                let (key, new_rel, shared_base_va, is_vram) = {
+                    let other_buf = buffers
+                        .get_mut(&other_id)
+                        .ok_or("aliasing source buffer missing")?;
+                    let is_vram = other_buf.is_vram;
+                    match &other_buf.backing {
+                        BufferBacking::Shared { key, rel_offset } => {
+                            let k = *key;
+                            let r = *rel_offset;
+                            let shared = shared_buffer_backings
+                                .get_mut(&k)
+                                .ok_or("shared buffer backing missing")?;
+                            shared.refcount += 1;
+                            (k, r + diff, shared.base_va, is_vram)
+                        }
+                        _ => {
+                            let k = *next_shared_backing_key;
+                            *next_shared_backing_key += 1;
+                            let orig_va = other_buf.base_va;
+                            other_buf.shadow = None;
+                            other_buf.shadow_dirty_for_gpu = false;
+                            other_buf.gpu_touched = true;
+                            let orig_backing = std::mem::replace(
+                                &mut other_buf.backing,
+                                BufferBacking::Shared { key: k, rel_offset: 0 },
+                            );
+                            shared_buffer_backings.insert(
+                                k,
+                                SharedBufferBacking {
+                                    backing: orig_backing,
+                                    base_va: orig_va,
+                                    refcount: 2,
+                                },
+                            );
+                            (k, diff, orig_va, is_vram)
+                        }
+                    }
+                };
+                let new_va = shared_base_va
+                    .checked_add(new_rel)
+                    .ok_or("shared buffer VA overflow")?;
+                buffers.insert(
+                    id,
+                    DirectBuffer {
+                        backing: BufferBacking::Shared {
+                            key,
+                            rel_offset: new_rel,
+                        },
+                        base_va: new_va,
+                        logical_size: size,
+                        is_vram,
+                        gpu_touched: true,
+                        shadow: None,
+                        shadow_dirty_for_gpu: false,
+                    },
+                );
+                region_buffers
+                    .entry(backing_region)
+                    .or_default()
+                    .push((id, region_offset, size));
+                return Ok(());
+            }
+            self.buffer_create_checked_with_usage(id, size, memory_usage)?;
+            if let Ok(mut st) = self.state() {
+                st.region_buffers
+                    .entry(backing_region)
+                    .or_default()
+                    .push((id, region_offset, size));
+            }
+            Ok(())
+        }
+
         fn buffer_create_checked_with_usage(
             &self,
             id: ResourceId,
@@ -11269,27 +11536,49 @@ mod hw {
             if let Ok(mut st) = self.state() {
                 st.accel_structs.retain(|_, a| a.buffer_id != id);
                 st.dirty_gpu_shadow_bufs.retain(|&b| b != id);
+                st.region_buffers.retain(|_, list| {
+                    list.retain(|(bid, _, _)| *bid != id);
+                    !list.is_empty()
+                });
                 if let Some(buf) = st.buffers.remove(&id) {
-                    match buf.backing {
-                        BufferBacking::Dedicated { .. } => {}
-                        BufferBacking::VramSlab { offset, size } => {
-                            if let Some(slab) = st.vram_slab.as_mut() {
-                                slab.free.free(offset, size);
+                    let direct_backing = match buf.backing {
+                        BufferBacking::Shared { key, .. } => {
+                            let release = if let Some(shared) = st.shared_buffer_backings.get_mut(&key) {
+                                shared.refcount = shared.refcount.saturating_sub(1);
+                                shared.refcount == 0
+                            } else {
+                                false
+                            };
+                            if release {
+                                st.shared_buffer_backings.remove(&key).map(|s| s.backing)
+                            } else {
+                                None
                             }
                         }
-                        BufferBacking::LargeVramSlab { offset, size } => {
-                            if let Some(slab) = st.large_vram_slab.as_mut() {
-                                slab.free.free(offset, size);
+                        other => Some(other),
+                    };
+                    if let Some(backing) = direct_backing {
+                        match backing {
+                            BufferBacking::Dedicated { .. } | BufferBacking::Shared { .. } => {}
+                            BufferBacking::VramSlab { offset, size } => {
+                                if let Some(slab) = st.vram_slab.as_mut() {
+                                    slab.free.free(offset, size);
+                                }
                             }
-                        }
-                        BufferBacking::StagingSlab { offset, size } => {
-                            if let Some(slab) = st.staging_slab.as_mut() {
-                                slab.free.free(offset, size);
+                            BufferBacking::LargeVramSlab { offset, size } => {
+                                if let Some(slab) = st.large_vram_slab.as_mut() {
+                                    slab.free.free(offset, size);
+                                }
                             }
-                        }
-                        BufferBacking::LargeStagingSlab { offset, size } => {
-                            if let Some(slab) = st.large_staging_slab.as_mut() {
-                                slab.free.free(offset, size);
+                            BufferBacking::StagingSlab { offset, size } => {
+                                if let Some(slab) = st.staging_slab.as_mut() {
+                                    slab.free.free(offset, size);
+                                }
+                            }
+                            BufferBacking::LargeStagingSlab { offset, size } => {
+                                if let Some(slab) = st.large_staging_slab.as_mut() {
+                                    slab.free.free(offset, size);
+                                }
                             }
                         }
                     }
@@ -11503,8 +11792,16 @@ mod hw {
             {
                 return Err("image view subresource range out of bounds".into());
             }
+            if req.view_type == WireImageViewType::Tex1D
+                && (t.height != 1 || t.depth != 1 || req.layer_count != 1)
+            {
+                return Err("1D image view requires height == 1, depth == 1, and layer_count == 1".into());
+            }
+            if req.view_type == WireImageViewType::Tex1DArray && (t.height != 1 || t.depth != 1) {
+                return Err("1D array image view requires height == 1 and depth == 1".into());
+            }
             if req.view_type == WireImageViewType::Cube
-                && (t.array_layers < 6 || t.array_layers % 6 != 0 || req.layer_count < 6 || req.layer_count % 6 != 0)
+                && (t.array_layers < 6 || req.layer_count < 6 || req.layer_count % 6 != 0)
             {
                 return Err("Cube image view requires multiple-of-6 array layers".into());
             }
@@ -14989,6 +15286,48 @@ mod tests {
             usage: 0x20, // DEPTH_STENCIL_ATTACHMENT
         })
         .is_err());
+
+        // 7. Wave 43 Cause 2: linear BlitImage on R16Unorm bilinearly interpolates mipgen.
+        let r16_unorm = DirectImageKind::Color {
+            cb_format: ColorFormat::R16Unorm,
+            desc_format: ImageFormat::R16Unorm,
+            bpp: 2,
+            is_srgb: false,
+        };
+        let r16_src: Vec<u8> = [0u16, 65_535u16, 0u16, 65_535u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mipgen_reg = ImageBlitRegion {
+            src_mip: 0,
+            src_base_layer: 0,
+            src_layer_count: 1,
+            src_bounds: [0, 0, 4, 1],
+            dst_mip: 1,
+            dst_base_layer: 0,
+            dst_layer_count: 1,
+            dst_bounds: [0, 0, 2, 1],
+            src_z_bounds: [0, 1],
+            dst_z_bounds: [0, 1],
+        };
+        let (_, _, dw_r16, dh_r16, out_r16) = execute_blit_region_pixels_filtered(
+            &r16_src, 4, 1, 2, 1, 2, &mipgen_reg, Some(r16_unorm), Some(r16_unorm), 1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!((dw_r16, dh_r16), (2, 1));
+        let got_r16: Vec<u16> = out_r16
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert!(
+            (32_000..=33_500).contains(&got_r16[0]) && (32_000..=33_500).contains(&got_r16[1]),
+            "expected bilinear midpoints near 32768 for R16Unorm, got {got_r16:?}"
+        );
+
+        // 8. Wave 43 Cause 3: non-multiview layered render pass pre-clears all layers.
+        assert_eq!(rp_preclear_layer_range(true, 2, 4), 2..3);
+        assert_eq!(rp_preclear_layer_range(false, 2, 4), 0..4);
     }
 
     #[test]

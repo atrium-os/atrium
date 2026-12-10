@@ -517,6 +517,8 @@ impl InterfaceContext {
                                 Some(atrium_spv_ir::BuiltinKind::ViewIndex),
                             SpvBuiltIn::FragCoord =>
                                 Some(atrium_spv_ir::BuiltinKind::FragCoord),
+                            SpvBuiltIn::HelperInvocation =>
+                                Some(atrium_spv_ir::BuiltinKind::HelperInvocation),
                             SpvBuiltIn::SubgroupSize =>
                                 Some(atrium_spv_ir::BuiltinKind::SubgroupSize),
                             SpvBuiltIn::SubgroupLocalInvocationId =>
@@ -745,12 +747,20 @@ impl InterfaceContext {
                     // SPIR-V mandates exactly one PushConstant
                     // variable per entry point. Record it +
                     // compute the block's total size from
-                    // the struct layout.
+                    // the struct layout (including nested structs
+                    // and arrays of PhysicalStorageBuffer pointers).
                     ctx.push_constant_var = Some(*var_id);
                     if let Some(layout) = ctx.struct_layouts.get(pointee_id) {
                         let mut total: u32 = 0;
                         for m in layout {
-                            let size = ir_type_size_bytes_for(&types.types, m.type_id);
+                            let size = aggregate_type_size_checked(
+                                module,
+                                types,
+                                constants,
+                                &ctx.struct_layouts,
+                                m.type_id,
+                            )
+                            .unwrap_or_else(|_| ir_type_size_bytes_for(&types.types, m.type_id));
                             total = total.max(m.byte_offset.saturating_add(size));
                         }
                         ctx.push_constants_size = total;

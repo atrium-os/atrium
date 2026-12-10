@@ -817,6 +817,10 @@ pub enum WireImageViewType {
     Cube = 2,
     /// 3D texture view (`VK_IMAGE_VIEW_TYPE_3D`).
     Tex3D = 3,
+    /// 1D texture view (`VK_IMAGE_VIEW_TYPE_1D`).
+    Tex1D = 4,
+    /// 1D array texture view (`VK_IMAGE_VIEW_TYPE_1D_ARRAY`).
+    Tex1DArray = 5,
 }
 
 /// Client → server: create an image view over an existing image (`OP_GPU_IMAGE_VIEW_CREATE`).

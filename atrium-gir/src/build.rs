@@ -565,10 +565,12 @@ impl<'a> Builder<'a> {
         };
         match d {
             spv::ImageDimensionality::Dim1D | spv::ImageDimensionality::Buffer => Ok(ImageDim::Dim1D),
+            spv::ImageDimensionality::Dim1DArray => Ok(ImageDim::Dim1DArray),
             spv::ImageDimensionality::Dim2D => Ok(ImageDim::Dim2D),
             spv::ImageDimensionality::Dim2DArray => Ok(ImageDim::Dim2DArray),
             spv::ImageDimensionality::Dim3D => Ok(ImageDim::Dim3D),
             spv::ImageDimensionality::Cube => Ok(ImageDim::Cube),
+            spv::ImageDimensionality::CubeArray => Ok(ImageDim::CubeArray),
             other => unsup(format!("image dimensionality {other:?}")),
         }
     }
@@ -580,10 +582,12 @@ impl<'a> Builder<'a> {
         };
         match d {
             spv::ImageDimensionality::Dim1D | spv::ImageDimensionality::Buffer => Ok(ImageDim::Dim1D),
+            spv::ImageDimensionality::Dim1DArray => Ok(ImageDim::Dim1DArray),
             spv::ImageDimensionality::Dim2D | spv::ImageDimensionality::Dim2DMS => Ok(ImageDim::Dim2D),
             spv::ImageDimensionality::Dim2DArray => Ok(ImageDim::Dim2DArray),
             spv::ImageDimensionality::Dim3D => Ok(ImageDim::Dim3D),
             spv::ImageDimensionality::Cube => Ok(ImageDim::Cube),
+            spv::ImageDimensionality::CubeArray => Ok(ImageDim::CubeArray),
             spv::ImageDimensionality::SubpassData => Ok(ImageDim::SubpassData),
             spv::ImageDimensionality::SubpassDataMs => Ok(ImageDim::SubpassDataMs),
             other => unsup(format!("image dimensionality {other:?}")),
@@ -621,14 +625,6 @@ impl<'a> Builder<'a> {
                 non_uniform: *non_uniform,
             }),
             _ => malformed(format!("value {:?} is not a sampler handle", v.id)),
-        }
-    }
-
-    fn accel_handle(&self, v: &spv::Value) -> Result<(u32, u32), BuildError> {
-        match self.vals.get(&v.id) {
-            Some(Val::Accel(s, b)) => Ok((*s, *b)),
-            Some(Val::AccelVa(_)) => unsup("dynamic/BDA acceleration structure in TraceRay"),
-            _ => malformed(format!("value {:?} is not an acceleration structure handle", v.id)),
         }
     }
 
@@ -1444,6 +1440,7 @@ impl<'a> Builder<'a> {
                     spv::BuiltinKind::BaseInstance => (Builtin::BaseInstance, Ty::I32),
                     spv::BuiltinKind::DrawIndex => (Builtin::DrawIndex, Ty::I32),
                     spv::BuiltinKind::FragCoord => (Builtin::FragCoord, Ty::V(Scalar::F32, 4)),
+                    spv::BuiltinKind::HelperInvocation => (Builtin::HelperInvocation, Ty::BOOL),
                     spv::BuiltinKind::FrontFacing => (Builtin::FrontFacing, Ty::I32),
                     spv::BuiltinKind::PrimitiveId => (Builtin::PrimitiveId, Ty::I32),
                     spv::BuiltinKind::ViewIndex => {
@@ -1595,7 +1592,8 @@ impl<'a> Builder<'a> {
                 }
             }
             S::Load(p) | S::AtomicLoad(p) => {
-                if matches!(&inst.op, S::Load(_))
+                let is_atomic = matches!(&inst.op, S::AtomicLoad(_));
+                if !is_atomic
                     && matches!(&p.ty, spv::Type::Pointer(_, inner) if matches!(**inner, spv::Type::RayQuery))
                 {
                     let (q, rq_index) = self.ray_query_ref(r, p)?;
@@ -1604,7 +1602,10 @@ impl<'a> Builder<'a> {
                     }
                     Val::RayQuery(q)
                 } else {
-                    let image_texel = if matches!(&inst.op, S::AtomicLoad(_)) {
+                    if is_atomic {
+                        Self::emit_void(r, Op::MemoryBarrier);
+                    }
+                    let image_texel = if is_atomic {
                         match self.vals.get(&p.id).copied() {
                             Some(Val::ImageTexelPtr { image, coord, dim }) => Some((image, coord, dim)),
                             _ => None,
@@ -1612,7 +1613,7 @@ impl<'a> Builder<'a> {
                     } else {
                         None
                     };
-                    if let Some((image, coord, dim)) = image_texel {
+                    let loaded_val = if let Some((image, coord, dim)) = image_texel {
                         let t = rt()?;
                         let vec_ty = Ty::V(t.scalar(), 4);
                         let tex = match image {
@@ -1625,10 +1626,11 @@ impl<'a> Builder<'a> {
                                 coord,
                                 lod: None,
                                 sample: None,
+                                dim,
                             }),
                         };
                         Val::V(self.emit(r, t, Op::Extract(tex, 0)))
-                    } else if matches!(&inst.op, S::Load(_))
+                    } else if !is_atomic
                         && matches!(self.vals.get(&p.id), Some(Val::InputMat { .. }))
                     {
                         let Some(Val::InputMat { base_input, cols, rows, col_bytes }) =
@@ -1668,11 +1670,16 @@ impl<'a> Builder<'a> {
                         } else {
                             Val::V(self.emit(r, rt()?, Op::Load(s, o)))
                         }
+                    };
+                    if is_atomic {
+                        Self::emit_void(r, Op::MemoryBarrier);
                     }
+                    loaded_val
                 }
             }
             S::Store { ptr, value } | S::AtomicStore { ptr, value } => {
-                if matches!(&inst.op, S::Store { .. })
+                let is_atomic = matches!(&inst.op, S::AtomicStore { .. });
+                if !is_atomic
                     && matches!(&ptr.ty, spv::Type::Pointer(_, inner) if matches!(**inner, spv::Type::RayQuery))
                 {
                     let (src_q, src_idx) = self.ray_query_ref(r, value)?;
@@ -1682,22 +1689,49 @@ impl<'a> Builder<'a> {
                     self.vals.insert(ptr.id, Val::RayQuery(src_q));
                     return Ok(());
                 }
-                if matches!(&inst.op, S::AtomicStore { .. }) {
-                    if let Some(Val::ImageTexelPtr { image, coord, .. }) = self.vals.get(&ptr.id).copied() {
+                if is_atomic {
+                    Self::emit_void(r, Op::MemoryBarrier);
+                    if let Some(Val::ImageTexelPtr { image, coord, dim }) = self.vals.get(&ptr.id).copied() {
                         let v = self.val(value)?;
-                        let z = self.konst(0, self.out.ty(v));
-                        let texel = self.emit(r, Ty::V(self.out.ty(v).scalar(), 4), Op::Construct(vec![v, z, z, z]));
-                        match image {
-                            DescriptorSource::Scalar(s, b) => Self::emit_void(r, Op::ImageStore { image: (s, b), coord, texel }),
-                            DescriptorSource::Array { set, binding, index, non_uniform } => Self::emit_void(r, Op::ImageStoreIndexed {
-                                set,
-                                binding,
-                                array_index: index,
-                                non_uniform,
-                                coord,
-                                texel,
-                            }),
+                        let v_ty = self.out.ty(v);
+                        if v_ty == Ty::I32 {
+                            let op_node = match image {
+                                DescriptorSource::Scalar(s, b) => Op::ImageAtomic {
+                                    op: AtomicOp::Exchange,
+                                    image: (s, b),
+                                    coord,
+                                    val: v,
+                                    dim,
+                                },
+                                DescriptorSource::Array { set, binding, index, non_uniform } => Op::ImageAtomicIndexed {
+                                    op: AtomicOp::Exchange,
+                                    set,
+                                    binding,
+                                    array_index: index,
+                                    non_uniform,
+                                    coord,
+                                    val: v,
+                                    dim,
+                                },
+                            };
+                            let _ = self.emit(r, Ty::I32, op_node);
+                        } else {
+                            let z = self.konst(0, v_ty);
+                            let texel = self.emit(r, Ty::V(v_ty.scalar(), 4), Op::Construct(vec![v, z, z, z]));
+                            match image {
+                                DescriptorSource::Scalar(s, b) => Self::emit_void(r, Op::ImageStore { image: (s, b), coord, texel, dim }),
+                                DescriptorSource::Array { set, binding, index, non_uniform } => Self::emit_void(r, Op::ImageStoreIndexed {
+                                    set,
+                                    binding,
+                                    array_index: index,
+                                    non_uniform,
+                                    coord,
+                                    texel,
+                                    dim,
+                                }),
+                            }
                         }
+                        Self::emit_void(r, Op::MemoryBarrier);
                         return Ok(());
                     }
                 }
@@ -1707,7 +1741,22 @@ impl<'a> Builder<'a> {
                 }
                 let val = self.vals.get(&value.id).copied()
                     .ok_or_else(|| BuildError::Malformed(format!("value {:?} used before definition", value.id)))?;
+                if is_atomic
+                    && matches!(s, Space::Buffer { .. } | Space::PhysicalGlobal | Space::Workgroup)
+                {
+                    if let Val::V(vv) = val {
+                        let v_ty = self.out.ty(vv);
+                        if matches!(v_ty, Ty::I32 | Ty::I64) {
+                            let _ = self.emit(r, v_ty, Op::Atomic(AtomicOp::Exchange, s, o, vv));
+                            Self::emit_void(r, Op::MemoryBarrier);
+                            return Ok(());
+                        }
+                    }
+                }
                 self.store_val_at(r, s, o, val)?;
+                if is_atomic {
+                    Self::emit_void(r, Op::MemoryBarrier);
+                }
                 return Ok(());
             }
             S::AtomicIAdd { ptr, value } | S::AtomicAnd { ptr, value } | S::AtomicOr { ptr, value }
@@ -1724,9 +1773,12 @@ impl<'a> Builder<'a> {
                     S::AtomicUMax { .. } => AtomicOp::UMax,
                     _ => AtomicOp::Exchange,
                 };
+                if o == AtomicOp::Exchange {
+                    Self::emit_void(r, Op::MemoryBarrier);
+                }
                 let v = self.val(value)?;
                 let t = rt()?;
-                if let Some(Val::ImageTexelPtr { image, coord, dim }) = self.vals.get(&ptr.id).copied() {
+                let res_val = if let Some(Val::ImageTexelPtr { image, coord, dim }) = self.vals.get(&ptr.id).copied() {
                     let op_node = match image {
                         DescriptorSource::Scalar(s, b) => Op::ImageAtomic { op: o, image: (s, b), coord, val: v, dim },
                         DescriptorSource::Array { set, binding, index, non_uniform } => Op::ImageAtomicIndexed {
@@ -1744,13 +1796,18 @@ impl<'a> Builder<'a> {
                 } else {
                     let (s, off) = self.ptr(ptr)?;
                     Val::V(self.emit(r, t, Op::Atomic(o, s, off, v)))
+                };
+                if o == AtomicOp::Exchange {
+                    Self::emit_void(r, Op::MemoryBarrier);
                 }
+                res_val
             }
             S::AtomicCompareExchange { ptr, expected, desired } => {
+                Self::emit_void(r, Op::MemoryBarrier);
                 let exp = self.val(expected)?;
                 let des = self.val(desired)?;
                 let t = rt()?;
-                if let Some(Val::ImageTexelPtr { image, coord, dim }) = self.vals.get(&ptr.id).copied() {
+                let res_val = if let Some(Val::ImageTexelPtr { image, coord, dim }) = self.vals.get(&ptr.id).copied() {
                     let op_node = match image {
                         DescriptorSource::Scalar(s, b) => Op::ImageAtomicCompareExchange {
                             image: (s, b),
@@ -1774,7 +1831,9 @@ impl<'a> Builder<'a> {
                 } else {
                     let (s, off) = self.ptr(ptr)?;
                     Val::V(self.emit(r, t, Op::AtomicCompareExchange(s, off, exp, des)))
-                }
+                };
+                Self::emit_void(r, Op::MemoryBarrier);
+                res_val
             }
             S::LoadIndexed { set, binding, array_index, non_uniform, offset } => {
                 let idx = self.val(array_index)?;
@@ -2074,7 +2133,7 @@ impl<'a> Builder<'a> {
                         if dim.is_subpass() {
                             return unsup("descriptor-array SubpassData not supported");
                         }
-                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: None, sample: None }))
+                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: None, sample: None, dim }))
                     }
                 }
             }
@@ -2088,7 +2147,7 @@ impl<'a> Builder<'a> {
                 match self.image_source(image)? {
                     DescriptorSource::Scalar(s, b) => Val::V(self.emit(r, rt()?, Op::ImageLoad { image: (s, b), coord: c, lod: Some(l), sample: None, dim })),
                     DescriptorSource::Array { set, binding, index, non_uniform } => {
-                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: Some(l), sample: None }))
+                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: Some(l), sample: None, dim }))
                     }
                 }
             }
@@ -2115,18 +2174,19 @@ impl<'a> Builder<'a> {
                         if dim.is_subpass() {
                             return unsup("descriptor-array SubpassData not supported");
                         }
-                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: l, sample: samp }))
+                        Val::V(self.emit(r, rt()?, Op::ImageLoadIndexed { set, binding, array_index: index, non_uniform, coord: c, lod: l, sample: samp, dim }))
                     }
                 }
             }
             S::ImageWrite { image, coord, texel } => {
                 Self::reject_subpass_image_ty(&image.ty, "ImageWrite")?;
+                let dim = Self::image_load_dim(&image.ty)?;
                 let c = self.val(coord)?;
                 let t = self.val(texel)?;
                 match self.image_source(image)? {
-                    DescriptorSource::Scalar(s, b) => Self::emit_void(r, Op::ImageStore { image: (s, b), coord: c, texel: t }),
+                    DescriptorSource::Scalar(s, b) => Self::emit_void(r, Op::ImageStore { image: (s, b), coord: c, texel: t, dim }),
                     DescriptorSource::Array { set, binding, index, non_uniform } => {
-                        Self::emit_void(r, Op::ImageStoreIndexed { set, binding, array_index: index, non_uniform, coord: c, texel: t })
+                        Self::emit_void(r, Op::ImageStoreIndexed { set, binding, array_index: index, non_uniform, coord: c, texel: t, dim })
                     }
                 }
                 return Ok(());
@@ -2289,7 +2349,7 @@ impl<'a> Builder<'a> {
                 }
             }
             S::TraceRay { accel_struct, ray_flags, cull_mask, sbt_offset, sbt_stride, miss_index, origin, t_min, direction, t_max, payload } => {
-                let accel = self.accel_handle(accel_struct)?;
+                let accel = self.accel_target(accel_struct)?;
                 let ray_flags = self.val(ray_flags)?;
                 let cull_mask = self.val(cull_mask)?;
                 let sbt_offset = self.val(sbt_offset)?;

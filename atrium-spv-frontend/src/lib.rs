@@ -289,7 +289,14 @@ pub fn translate_with_options(
                 // Explicit workgroup memory layout (SPV_KHR_workgroup_memory_explicit_layout).
                 | C::WorkgroupMemoryExplicitLayoutKHR
                 | C::WorkgroupMemoryExplicitLayout8BitAccessKHR
-                | C::WorkgroupMemoryExplicitLayout16BitAccessKHR);
+                | C::WorkgroupMemoryExplicitLayout16BitAccessKHR
+                // Texture arrays (`Dim1DArray`, `DimCubeArray`).
+                | C::Sampled1D
+                | C::Image1D
+                | C::SampledCubeArray
+                | C::ImageCubeArray
+                // Optimization hints (SPV_KHR_expect_assume / VK_KHR_shader_expect_assume).
+                | C::ExpectAssumeKHR);
             if !accepted {
                 return Err(FrontendError::Unsupported(format!(
                     "capability {cap:?} not supported in phase-1 v1",
@@ -533,6 +540,72 @@ mod tests {
         let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let m = translate(&spv).expect("NonSemantic OpExtInst must translate cleanly");
         assert_eq!(m.functions.len(), 1);
+    }
+
+    #[test]
+    fn wave43_spv_khr_expect_assume_and_subgroup_uniform_control_flow() {
+        let mut b = rspirv::dr::Builder::new();
+        b.set_version(1, 5);
+        b.capability(Capability::Shader);
+        b.capability(Capability::ExpectAssumeKHR);
+        b.extension("SPV_KHR_expect_assume");
+        b.extension("SPV_KHR_subgroup_uniform_control_flow");
+        b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+
+        let void = b.type_void();
+        let bool_t = b.type_bool();
+        let u32_t = b.type_int(32, 0);
+        let c_true = b.constant_true(bool_t);
+        let c7 = b.constant_bit32(u32_t, 7);
+        let c9 = b.constant_bit32(u32_t, 9);
+        let c1 = b.constant_bit32(u32_t, 1);
+
+        // Storage buffer { u32 out_val; }
+        let arr_t = b.type_runtime_array(u32_t);
+        b.decorate(arr_t, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+        let struct_t = b.type_struct([u32_t]);
+        b.decorate(struct_t, Decoration::Block, []);
+        b.member_decorate(struct_t, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        let ptr_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, struct_t);
+        let ptr_u32 = b.type_pointer(None, StorageClass::StorageBuffer, u32_t);
+        let var = b.variable(ptr_ssbo, None, StorageClass::StorageBuffer, None);
+        b.decorate(var, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+        b.decorate(var, Decoration::Binding, [Operand::LiteralBit32(0)]);
+        let c0_i = b.constant_bit32(u32_t, 0);
+        let fn_t = b.type_function(void, []);
+
+        let main = b
+            .begin_function(void, None, FunctionControl::NONE, fn_t)
+            .unwrap();
+        b.begin_block(None).unwrap();
+        b.assume_true_khr(c_true).unwrap();
+        let exp = b.expect_khr(u32_t, None, c7, c9).unwrap();
+        let sum = b.i_add(u32_t, None, exp, c1).unwrap();
+        let elem = b
+            .access_chain(ptr_u32, None, var, [c0_i])
+            .unwrap();
+        b.store(elem, sum, None, []).unwrap();
+        b.ret().unwrap();
+        b.end_function().unwrap();
+
+        b.entry_point(ExecutionModel::GLCompute, main, "main", [var]);
+        b.execution_mode(
+            main,
+            rspirv::spirv::ExecutionMode::SubgroupUniformControlFlowKHR,
+            [],
+        );
+
+        let words = b.module().assemble();
+        let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let m = translate(&spv).expect("SPV_KHR_expect_assume must translate cleanly");
+        let entry_blk = &m.functions[0].blocks[&m.functions[0].entry_block];
+        assert!(
+            entry_blk
+                .insts
+                .iter()
+                .any(|inst| matches!(inst.op, Op::IAdd(_, _))),
+            "expected OpIAdd using OpExpectKHR value in entry block"
+        );
     }
 }
 

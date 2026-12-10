@@ -870,6 +870,9 @@ fn translate_inst(
             }
             Ok(())
         }
+        // SPV_KHR_expect_assume: OpAssumeTrueKHR is a pure optimization hint with no
+        // observable semantics and no result ID.
+        SpvOp::AssumeTrueKHR => Ok(()),
         // OpIsHelperInvocation returns false: no helpers in
         // Tier-2's serial dispatcher.  Lower as ConstInt 0
         // (Bool i32-backed).
@@ -1526,49 +1529,119 @@ fn translate_inst(
             let count_id  = expect_id(&spv_inst.operands, 2)?;
             let base  = resolve_value(base_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
-            let off   = resolve_value(off_id, types, constants, id_map,
+            let off_raw = resolve_value(off_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
-            let count = resolve_value(count_id, types, constants, id_map,
+            let count_raw = resolve_value(count_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
+            let coerce_u32 = |v: Value,
+                              insts: &mut Vec<Inst>,
+                              next_value_id: &mut u32|
+             -> Result<Value, FrontendError> {
+                match v.ty {
+                    Type::U32 => Ok(v),
+                    Type::I32 => Ok(push_u32(Op::Bitcast(v, Type::U32), source_spirv_offset, insts, next_value_id)),
+                    Type::I8 | Type::I16 => {
+                        let i = push_i32(Op::SConvert(v, IntKind::I32), source_spirv_offset, insts, next_value_id);
+                        Ok(push_u32(Op::Bitcast(i, Type::U32), source_spirv_offset, insts, next_value_id))
+                    }
+                    Type::U8 | Type::U16 | Type::U64 | Type::I64 => {
+                        Ok(push_u32(Op::UConvert(v, IntKind::U32), source_spirv_offset, insts, next_value_id))
+                    }
+                    other => Err(FrontendError::Unsupported(format!(
+                        "BitField offset/count type {other:?} not supported",
+                    ))),
+                }
+            };
+            let off = coerce_u32(off_raw, insts, next_value_id)?;
+            let count = coerce_u32(count_raw, insts, next_value_id)?;
             let signed = matches!(spv_inst.class.opcode, SpvOp::BitFieldSExtract);
             let result = alloc_or_get_result(
                 result_id, result_ty.clone(), id_map, next_value_id);
-            if signed {
-                // shift_left  = 32 - offset - count
-                // shift_right = 32 - count
-                // tmp = base << shift_left
-                // result = tmp >> shift_right  (AShr)
-                let c32 = push_ci(32, atrium_spv_ir::IntKind::U32,
-                    source_spirv_offset, insts, next_value_id);
-                let sub1 = push_i32(Op::ISub(c32.clone(), off),
-                    source_spirv_offset, insts, next_value_id);
-                let shift_left = push_i32(Op::ISub(sub1, count.clone()),
-                    source_spirv_offset, insts, next_value_id);
-                let shift_right = push_i32(Op::ISub(c32, count),
-                    source_spirv_offset, insts, next_value_id);
-                let tmp = push_i32(Op::Shl(base, shift_left),
-                    source_spirv_offset, insts, next_value_id);
-                insts.push(Inst {
-                    op: Op::AShr(tmp, shift_right),
-                    result: Some(result),
+            let c0 = push_ci(0, IntKind::U32, source_spirv_offset, insts, next_value_id);
+            let c32 = push_ci(32, IntKind::U32, source_spirv_offset, insts, next_value_id);
+            let c1 = push_ci(1, IntKind::U32, source_spirv_offset, insts, next_value_id);
+            let count_zero = push_typed(Op::IEq(count.clone(), c0.clone()), Type::Bool, source_spirv_offset, insts, next_value_id);
+            let count_ge32 = push_typed(Op::UGe(count.clone(), c32.clone()), Type::Bool, source_spirv_offset, insts, next_value_id);
+            let sub1 = push_u32(Op::ISub(c32.clone(), off.clone()), source_spirv_offset, insts, next_value_id);
+            let shift_left = push_u32(Op::ISub(sub1, count.clone()), source_spirv_offset, insts, next_value_id);
+            let shift_right = push_u32(Op::ISub(c32, count.clone()), source_spirv_offset, insts, next_value_id);
+            let pow = push_u32(Op::Shl(c1.clone(), count), source_spirv_offset, insts, next_value_id);
+            let mask = push_u32(Op::ISub(pow, c1), source_spirv_offset, insts, next_value_id);
+            let emit_scalar = |lane_base: Value,
+                               out_ty: &Type,
+                               insts: &mut Vec<Inst>,
+                               next_value_id: &mut u32|
+             -> Op {
+                let b_typed = if &lane_base.ty == out_ty {
+                    lane_base
+                } else {
+                    push_typed(Op::Bitcast(lane_base, out_ty.clone()), out_ty.clone(), source_spirv_offset, insts, next_value_id)
+                };
+                let extracted = if signed {
+                    let tmp = push_typed(Op::Shl(b_typed.clone(), shift_left.clone()), out_ty.clone(), source_spirv_offset, insts, next_value_id);
+                    push_typed(Op::AShr(tmp, shift_right.clone()), out_ty.clone(), source_spirv_offset, insts, next_value_id)
+                } else {
+                    let shifted = push_typed(Op::LShr(b_typed.clone(), off.clone()), out_ty.clone(), source_spirv_offset, insts, next_value_id);
+                    let m_typed = if *out_ty == Type::U32 {
+                        mask.clone()
+                    } else {
+                        push_typed(Op::Bitcast(mask.clone(), out_ty.clone()), out_ty.clone(), source_spirv_offset, insts, next_value_id)
+                    };
+                    push_typed(Op::BitAnd(shifted, m_typed), out_ty.clone(), source_spirv_offset, insts, next_value_id)
+                };
+                let full_or_extracted = push_typed(
+                    Op::Select { cond: count_ge32.clone(), t_val: b_typed, f_val: extracted },
+                    out_ty.clone(),
                     source_spirv_offset,
-                });
-            } else {
-                let shifted = push_i32(Op::LShr(base, off),
-                    source_spirv_offset, insts, next_value_id);
-                // mask = (1 << count) - 1
-                let c1 = push_ci(1, atrium_spv_ir::IntKind::U32,
-                    source_spirv_offset, insts, next_value_id);
-                let pow = push_i32(Op::Shl(c1.clone(), count),
-                    source_spirv_offset, insts, next_value_id);
-                let mask = push_i32(Op::ISub(pow, c1),
-                    source_spirv_offset, insts, next_value_id);
-                insts.push(Inst {
-                    op: Op::BitAnd(shifted, mask),
-                    result: Some(result),
-                    source_spirv_offset,
-                });
-            }
+                    insts,
+                    next_value_id,
+                );
+                let z_typed = if *out_ty == Type::U32 {
+                    c0.clone()
+                } else {
+                    push_typed(Op::Bitcast(c0.clone(), out_ty.clone()), out_ty.clone(), source_spirv_offset, insts, next_value_id)
+                };
+                Op::Select { cond: count_zero.clone(), t_val: z_typed, f_val: full_or_extracted }
+            };
+            let op = match &result_ty {
+                Type::Vec2(el) | Type::Vec3(el) | Type::Vec4(el) => {
+                    let n = match &result_ty {
+                        Type::Vec2(_) => 2u32,
+                        Type::Vec3(_) => 3u32,
+                        _ => 4u32,
+                    };
+                    let elem_ty = match el {
+                        VecElement::I32 => Type::I32,
+                        VecElement::U32 => Type::U32,
+                        other => return Err(FrontendError::Unsupported(format!(
+                            "BitFieldExtract vector element {other:?} not supported",
+                        ))),
+                    };
+                    let mut lanes = Vec::with_capacity(n as usize);
+                    for k in 0..n {
+                        let id = ValueId(*next_value_id);
+                        *next_value_id += 1;
+                        let lane_in = Value { id, ty: elem_ty.clone() };
+                        insts.push(Inst {
+                            op: Op::VectorExtract { vector: base.clone(), index: k },
+                            result: Some(lane_in.clone()),
+                            source_spirv_offset,
+                        });
+                        let lane_op = emit_scalar(lane_in, &elem_ty, insts, next_value_id);
+                        lanes.push(push_typed(lane_op, elem_ty.clone(), source_spirv_offset, insts, next_value_id));
+                    }
+                    Op::ConstVec(lanes)
+                }
+                Type::I32 | Type::U32 => emit_scalar(base, &result_ty, insts, next_value_id),
+                other => return Err(FrontendError::Unsupported(format!(
+                    "BitFieldExtract result type {other:?} not supported",
+                ))),
+            };
+            insts.push(Inst {
+                op,
+                result: Some(result),
+                source_spirv_offset,
+            });
             Ok(())
         }
         SpvOp::BitFieldInsert => {
@@ -1585,36 +1658,123 @@ fn translate_inst(
                 next_value_id, insts, source_spirv_offset)?;
             let insert = resolve_value(insert_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
-            let off    = resolve_value(off_id, types, constants, id_map,
+            let off_raw = resolve_value(off_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
-            let count  = resolve_value(count_id, types, constants, id_map,
+            let count_raw = resolve_value(count_id, types, constants, id_map,
                 next_value_id, insts, source_spirv_offset)?;
-            // mask_low = (1 << count) - 1
-            let c1 = push_ci(1, atrium_spv_ir::IntKind::U32,
-                source_spirv_offset, insts, next_value_id);
-            let pow = push_i32(Op::Shl(c1.clone(), count),
-                source_spirv_offset, insts, next_value_id);
-            let mask_low = push_i32(Op::ISub(pow, c1),
-                source_spirv_offset, insts, next_value_id);
-            // mask = mask_low << offset
-            let mask = push_i32(Op::Shl(mask_low, off.clone()),
-                source_spirv_offset, insts, next_value_id);
-            // not_mask = ~mask
-            let not_mask = push_i32(Op::BitNot(mask.clone()),
-                source_spirv_offset, insts, next_value_id);
-            // cleared = base & not_mask
-            let cleared = push_i32(Op::BitAnd(base, not_mask),
-                source_spirv_offset, insts, next_value_id);
-            // shifted = insert << offset
-            let shifted = push_i32(Op::Shl(insert, off),
-                source_spirv_offset, insts, next_value_id);
-            // placed = shifted & mask
-            let placed = push_i32(Op::BitAnd(shifted, mask),
-                source_spirv_offset, insts, next_value_id);
+            let coerce_u32 = |v: Value,
+                              insts: &mut Vec<Inst>,
+                              next_value_id: &mut u32|
+             -> Result<Value, FrontendError> {
+                match v.ty {
+                    Type::U32 => Ok(v),
+                    Type::I32 => Ok(push_u32(Op::Bitcast(v, Type::U32), source_spirv_offset, insts, next_value_id)),
+                    Type::I8 | Type::I16 => {
+                        let i = push_i32(Op::SConvert(v, IntKind::I32), source_spirv_offset, insts, next_value_id);
+                        Ok(push_u32(Op::Bitcast(i, Type::U32), source_spirv_offset, insts, next_value_id))
+                    }
+                    Type::U8 | Type::U16 | Type::U64 | Type::I64 => {
+                        Ok(push_u32(Op::UConvert(v, IntKind::U32), source_spirv_offset, insts, next_value_id))
+                    }
+                    other => Err(FrontendError::Unsupported(format!(
+                        "BitField offset/count type {other:?} not supported",
+                    ))),
+                }
+            };
+            let off = coerce_u32(off_raw, insts, next_value_id)?;
+            let count = coerce_u32(count_raw, insts, next_value_id)?;
+            let c0 = push_ci(0, IntKind::U32, source_spirv_offset, insts, next_value_id);
+            let c1 = push_ci(1, IntKind::U32, source_spirv_offset, insts, next_value_id);
+            let c32 = push_ci(32, IntKind::U32, source_spirv_offset, insts, next_value_id);
+            let count_zero = push_typed(Op::IEq(count.clone(), c0), Type::Bool, source_spirv_offset, insts, next_value_id);
+            let count_ge32 = push_typed(Op::UGe(count.clone(), c32), Type::Bool, source_spirv_offset, insts, next_value_id);
+            let pow = push_u32(Op::Shl(c1.clone(), count), source_spirv_offset, insts, next_value_id);
+            let mask_low = push_u32(Op::ISub(pow, c1), source_spirv_offset, insts, next_value_id);
+            let mask = push_u32(Op::Shl(mask_low, off.clone()), source_spirv_offset, insts, next_value_id);
+            let not_mask = push_u32(Op::BitNot(mask.clone()), source_spirv_offset, insts, next_value_id);
+            let emit_scalar = |lane_base: Value,
+                               lane_ins: Value,
+                               out_ty: &Type,
+                               insts: &mut Vec<Inst>,
+                               next_value_id: &mut u32|
+             -> Op {
+                let b_t = if &lane_base.ty == out_ty {
+                    lane_base
+                } else {
+                    push_typed(Op::Bitcast(lane_base, out_ty.clone()), out_ty.clone(), source_spirv_offset, insts, next_value_id)
+                };
+                let i_t = if &lane_ins.ty == out_ty {
+                    lane_ins
+                } else {
+                    push_typed(Op::Bitcast(lane_ins, out_ty.clone()), out_ty.clone(), source_spirv_offset, insts, next_value_id)
+                };
+                let m_t = if *out_ty == Type::U32 {
+                    mask.clone()
+                } else {
+                    push_typed(Op::Bitcast(mask.clone(), out_ty.clone()), out_ty.clone(), source_spirv_offset, insts, next_value_id)
+                };
+                let nm_t = if *out_ty == Type::U32 {
+                    not_mask.clone()
+                } else {
+                    push_typed(Op::Bitcast(not_mask.clone(), out_ty.clone()), out_ty.clone(), source_spirv_offset, insts, next_value_id)
+                };
+                let cleared = push_typed(Op::BitAnd(b_t.clone(), nm_t), out_ty.clone(), source_spirv_offset, insts, next_value_id);
+                let shifted = push_typed(Op::Shl(i_t.clone(), off.clone()), out_ty.clone(), source_spirv_offset, insts, next_value_id);
+                let placed = push_typed(Op::BitAnd(shifted, m_t), out_ty.clone(), source_spirv_offset, insts, next_value_id);
+                let inserted = push_typed(Op::BitOr(cleared, placed), out_ty.clone(), source_spirv_offset, insts, next_value_id);
+                let or_zero = push_typed(
+                    Op::Select { cond: count_zero.clone(), t_val: b_t, f_val: inserted },
+                    out_ty.clone(),
+                    source_spirv_offset,
+                    insts,
+                    next_value_id,
+                );
+                Op::Select { cond: count_ge32.clone(), t_val: i_t, f_val: or_zero }
+            };
             let result = alloc_or_get_result(
-                result_id, result_ty, id_map, next_value_id);
+                result_id, result_ty.clone(), id_map, next_value_id);
+            let op = match &result_ty {
+                Type::Vec2(el) | Type::Vec3(el) | Type::Vec4(el) => {
+                    let n = match &result_ty {
+                        Type::Vec2(_) => 2u32,
+                        Type::Vec3(_) => 3u32,
+                        _ => 4u32,
+                    };
+                    let elem_ty = match el {
+                        VecElement::I32 => Type::I32,
+                        VecElement::U32 => Type::U32,
+                        other => return Err(FrontendError::Unsupported(format!(
+                            "BitFieldInsert vector element {other:?} not supported",
+                        ))),
+                    };
+                    let mut lanes = Vec::with_capacity(n as usize);
+                    for k in 0..n {
+                        let lb = Value { id: ValueId(*next_value_id), ty: elem_ty.clone() };
+                        *next_value_id += 1;
+                        insts.push(Inst {
+                            op: Op::VectorExtract { vector: base.clone(), index: k },
+                            result: Some(lb.clone()),
+                            source_spirv_offset,
+                        });
+                        let li = Value { id: ValueId(*next_value_id), ty: elem_ty.clone() };
+                        *next_value_id += 1;
+                        insts.push(Inst {
+                            op: Op::VectorExtract { vector: insert.clone(), index: k },
+                            result: Some(li.clone()),
+                            source_spirv_offset,
+                        });
+                        let lane_op = emit_scalar(lb, li, &elem_ty, insts, next_value_id);
+                        lanes.push(push_typed(lane_op, elem_ty.clone(), source_spirv_offset, insts, next_value_id));
+                    }
+                    Op::ConstVec(lanes)
+                }
+                Type::I32 | Type::U32 => emit_scalar(base, insert, &result_ty, insts, next_value_id),
+                other => return Err(FrontendError::Unsupported(format!(
+                    "BitFieldInsert result type {other:?} not supported",
+                ))),
+            };
             insts.push(Inst {
-                op: Op::BitOr(cleared, placed),
+                op,
                 result: Some(result),
                 source_spirv_offset,
             });
@@ -2569,13 +2729,11 @@ fn translate_inst(
             });
             Ok(())
         }
-        SpvOp::CopyObject | SpvOp::CopyLogical => {
-            // OpCopyObject / OpCopyLogical(src): produce a new SSA Result Id
-            // with the same value (including struct_ssa / indexed pointer tracking).
-            // We alias at the SPIR-V id level unless an indexed image/sampler handle needs
-            // NonUniform promotion.
+        // OpCopyObject / OpCopyLogical / OpExpectKHR(val, ...): produce a new SSA Result Id
+        // aliasing operand 0 (`val`) so SPV_KHR_expect_assume evaluates transparently to `val`.
+        SpvOp::CopyObject | SpvOp::CopyLogical | SpvOp::ExpectKHR => {
             let result_id = spv_inst.result_id.ok_or_else(||
-                FrontendError::Malformed("CopyObject/CopyLogical without result id".into()))?;
+                FrontendError::Malformed("CopyObject/CopyLogical/ExpectKHR without result id".into()))?;
             let src_id = expect_id(&spv_inst.operands, 0)?;
             let nu = iface.non_uniform_ids.contains(&result_id)
                 || iface.non_uniform_ids.contains(&src_id);
@@ -4153,15 +4311,15 @@ fn translate_inst(
                 spv_inst.class.opcode,
                 SpvOp::ImageSampleDrefExplicitLod | SpvOp::ImageSampleProjDrefExplicitLod
             ) {
-                let lod_id = extract_image_operand_lod(&spv_inst.operands, 3)?
-                    .ok_or_else(|| FrontendError::Malformed(
-                        "ImageSampleDrefExplicitLod missing Image-Operands::Lod".to_string(),
-                    ))?;
-                let lod = id_map.get(&lod_id).cloned().ok_or_else(|| {
-                    FrontendError::Malformed(format!(
-                        "ImageSampleDrefExplicitLod lod id {lod_id} not yet defined"
-                    ))
-                })?;
+                let lod = resolve_explicit_lod_or_grad(
+                    &spv_inst.operands,
+                    3,
+                    "ImageSampleDrefExplicitLod",
+                    id_map,
+                    insts,
+                    next_value_id,
+                    source_spirv_offset,
+                )?;
                 Op::ImageSampleDrefExplicitLod { sampled_image, coord, dref, lod }
             } else {
                 Op::ImageSampleDref { sampled_image, coord, dref }
@@ -4264,17 +4422,17 @@ fn translate_inst(
             let op = if spv_inst.class.opcode == SpvOp::ImageSampleExplicitLod
                 || spv_inst.class.opcode == SpvOp::ImageSampleProjExplicitLod
             {
-                // ExplicitLod's LOD arrives via the Image
-                // Operands mask at index 2 (mask) + index 3
-                // (LOD IdRef), per the SPIR-V spec.  The mask
-                // is required (Lod or Grad), so reach past it.
-                let lod_id = extract_image_operand_lod(&spv_inst.operands, 2)?
-                    .ok_or_else(|| FrontendError::Malformed(
-                        "ImageSampleExplicitLod missing Image-Operands::Lod"
-                        .to_string()))?;
-                let lod = id_map.get(&lod_id).cloned().ok_or_else(||
-                    FrontendError::Malformed(format!(
-                        "ImageSampleExplicitLod lod id {lod_id} not yet defined")))?;
+                // ExplicitLod's LOD arrives via the Image Operands mask
+                // (Lod or Grad), per the SPIR-V spec.
+                let lod = resolve_explicit_lod_or_grad(
+                    &spv_inst.operands,
+                    2,
+                    "ImageSampleExplicitLod",
+                    id_map,
+                    insts,
+                    next_value_id,
+                    source_spirv_offset,
+                )?;
                 Op::ImageSampleExplicitLod { sampled_image, coord, lod }
             } else if let Some(bias_id) =
                 extract_image_operand_bias(&spv_inst.operands, 2)?
@@ -6184,13 +6342,16 @@ fn translate_inst(
                     } else {
                         None
                     };
-                    let n_lanes = match &result_ty {
-                        Type::Vec2(VecElement::F32) => Some(2u32),
-                        Type::Vec3(VecElement::F32) => Some(3u32),
-                        Type::Vec4(VecElement::F32) => Some(4u32),
+                    let vec_info = match &result_ty {
+                        Type::Vec2(VecElement::F32) => Some((2u32, Type::F32)),
+                        Type::Vec3(VecElement::F32) => Some((3u32, Type::F32)),
+                        Type::Vec4(VecElement::F32) => Some((4u32, Type::F32)),
+                        Type::Vec2(VecElement::F16) => Some((2u32, Type::F16)),
+                        Type::Vec3(VecElement::F16) => Some((3u32, Type::F16)),
+                        Type::Vec4(VecElement::F16) => Some((4u32, Type::F16)),
                         _ => None,
                     };
-                    if let Some(n) = n_lanes {
+                    if let Some((n, elem_ty)) = vec_info {
                         let extract = |v: &Value, k: u32,
                                            insts: &mut Vec<Inst>,
                                            next_value_id: &mut u32|
@@ -6200,7 +6361,7 @@ fn translate_inst(
                             }
                             let id = ValueId(*next_value_id);
                             *next_value_id += 1;
-                            let lane = Value { id, ty: Type::F32 };
+                            let lane = Value { id, ty: elem_ty.clone() };
                             insts.push(Inst {
                                 op: Op::VectorExtract {
                                     vector: v.clone(), index: k,
@@ -6220,7 +6381,7 @@ fn translate_inst(
                                 inst_enum, ax, bx,
                                 source_spirv_offset, insts,
                                 next_value_id)?;
-                            let lane = push_f32(op,
+                            let lane = push_typed(op, elem_ty.clone(),
                                 source_spirv_offset, insts,
                                 next_value_id);
                             lanes.push(lane);
@@ -8116,9 +8277,10 @@ fn alloc_local_variable(
         .ok_or_else(|| FrontendError::Unsupported(
             "function scratch size overflow".to_string(),
         ))?;
-    if next_scratch > 4096 {
+    const MAX_FUNCTION_SCRATCH_BYTES: u32 = 32768;
+    if next_scratch > MAX_FUNCTION_SCRATCH_BYTES {
         return Err(FrontendError::Unsupported(format!(
-            "function scratch exceeds 4096 bytes ({next_scratch} requested)",
+            "function scratch exceeds {MAX_FUNCTION_SCRATCH_BYTES} bytes ({next_scratch} requested)",
         )));
     }
     *scratch_bytes = next_scratch;
@@ -8278,6 +8440,79 @@ fn extract_image_operand_lod(
         other => Err(FrontendError::Malformed(format!(
             "Image-Operands::Lod expected IdRef after mask, got {other:?}"))),
     }
+}
+
+/// Extract explicit `(dx, dy)` IDs from `ImageOperands::GRAD` at `start`.
+fn extract_image_operand_grad(
+    operands: &[Operand],
+    start: usize,
+) -> Result<Option<(Word, Word)>, FrontendError> {
+    use rspirv::spirv::ImageOperands as IO;
+    let Some(first) = operands.get(start) else { return Ok(None); };
+    let mask = match first {
+        Operand::ImageOperands(m) => *m,
+        _ => return Ok(None),
+    };
+    if !mask.contains(IO::GRAD) {
+        return Ok(None);
+    }
+    let mut off = start + 1;
+    if mask.contains(IO::BIAS) {
+        off += 1;
+    }
+    if mask.contains(IO::LOD) {
+        off += 1;
+    }
+    match (operands.get(off), operands.get(off + 1)) {
+        (Some(Operand::IdRef(dx)), Some(Operand::IdRef(dy))) => Ok(Some((*dx, *dy))),
+        other => Err(FrontendError::Malformed(format!(
+            "Image-Operands::Grad expected two IdRefs after mask, got {other:?}"
+        ))),
+    }
+}
+
+/// Resolve `ImageOperands::LOD`, or validate `ImageOperands::GRAD` and synthesize `0.0f32` LOD.
+fn resolve_explicit_lod_or_grad(
+    operands: &[Operand],
+    start: usize,
+    op_name: &str,
+    id_map: &std::collections::HashMap<Word, Value>,
+    insts: &mut Vec<Inst>,
+    next_value_id: &mut u32,
+    source_spirv_offset: u32,
+) -> Result<Value, FrontendError> {
+    if let Some(lod_id) = extract_image_operand_lod(operands, start)? {
+        return id_map.get(&lod_id).cloned().ok_or_else(|| {
+            FrontendError::Malformed(format!("{op_name} lod id {lod_id} not yet defined"))
+        });
+    }
+    if let Some((dx_id, dy_id)) = extract_image_operand_grad(operands, start)? {
+        if !id_map.contains_key(&dx_id) {
+            return Err(FrontendError::Malformed(format!(
+                "{op_name} grad dx id {dx_id} not yet defined"
+            )));
+        }
+        if !id_map.contains_key(&dy_id) {
+            return Err(FrontendError::Malformed(format!(
+                "{op_name} grad dy id {dy_id} not yet defined"
+            )));
+        }
+        let id = ValueId(*next_value_id);
+        *next_value_id += 1;
+        let lod = Value { id, ty: Type::F32 };
+        insts.push(Inst {
+            op: Op::ConstFloat {
+                value: 0.0,
+                kind: atrium_spv_ir::FloatKind::F32,
+            },
+            result: Some(lod.clone()),
+            source_spirv_offset,
+        });
+        return Ok(lod);
+    }
+    Err(FrontendError::Malformed(format!(
+        "{op_name} missing Image-Operands::Lod or Grad"
+    )))
 }
 
 /// If the SPIR-V operand list at `start` begins with an
@@ -9352,11 +9587,34 @@ fn synth_transcendental(
     insts: &mut Vec<Inst>,
     next_value_id: &mut u32,
 ) -> Result<Op, FrontendError> {
+    let is_f16 = a.ty == Type::F16 || b.as_ref().is_some_and(|bv| bv.ty == Type::F16);
+    let a = if a.ty == Type::F16 {
+        push_f32(
+            Op::FConvert(a, atrium_spv_ir::FloatKind::F32),
+            source_spirv_offset,
+            insts,
+            next_value_id,
+        )
+    } else {
+        a
+    };
+    let b = b.map(|bv| {
+        if bv.ty == Type::F16 {
+            push_f32(
+                Op::FConvert(bv, atrium_spv_ir::FloatKind::F32),
+                source_spirv_offset,
+                insts,
+                next_value_id,
+            )
+        } else {
+            bv
+        }
+    });
     // Values with an explicit type (compare results, ints).
     let push = |op: Op, ty: Type, insts: &mut Vec<Inst>, next_value_id: &mut u32| -> Value {
         push_typed(op, ty, source_spirv_offset, insts, next_value_id)
     };
-    Ok(match inst_enum {
+    let res_op = match inst_enum {
         1 => {
         // Round(x): round half away from zero (Round(0.5) = 1,
         // Round(-0.5) = -1):
@@ -9628,7 +9886,13 @@ fn synth_transcendental(
         }
         other => return Err(FrontendError::Unsupported(format!(
             "synth_transcendental: enum {other} out of range"))),
-    })
+    };
+    if is_f16 {
+        let f32_res = push_f32(res_op, source_spirv_offset, insts, next_value_id);
+        Ok(Op::FConvert(f32_res, atrium_spv_ir::FloatKind::F16))
+    } else {
+        Ok(res_op)
+    }
 }
 
 

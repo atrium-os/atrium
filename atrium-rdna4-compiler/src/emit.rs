@@ -608,18 +608,14 @@ impl<'a> E<'a> {
                 self.a.sopp("S_BARRIER_WAIT", 0xffff);
             }
             MI::MemoryBarrier => {
-                // Flush LDS and pending VMEM stores/loads, write back and invalidate GL0/GL1/GL2
-                // caches at device scope (`SCOPE = 2`), then wait for completion.
+                // Flush LDS and pending VMEM stores/loads unconditionally before
+                // issuing device-scope GL0/GL1/GL2 writeback+invalidate (`SCOPE = 2`).
                 self.drain_ds();
-                if self.has_store {
-                    self.a.sopp("S_WAIT_STORECNT", 0);
-                    self.has_store = false;
-                    self.has_dyn_scratch_store = false;
-                }
-                if !self.loads.is_empty() {
-                    self.a.sopp("S_WAIT_LOADCNT", 0);
-                    self.loads.clear();
-                }
+                self.a.sopp("S_WAIT_STORECNT", 0);
+                self.a.sopp("S_WAIT_LOADCNT", 0);
+                self.has_store = false;
+                self.has_dyn_scratch_store = false;
+                self.loads.clear();
                 self.a.emit(
                     "GLOBAL_WBINV",
                     "ENC_VGLOBAL",

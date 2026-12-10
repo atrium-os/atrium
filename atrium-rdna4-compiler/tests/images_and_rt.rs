@@ -493,7 +493,7 @@ fn compile_rt_uber_kernel_links_and_executes_hit_miss_and_sbt() {
     rg.body.push(Node::Inst(Inst {
         result: None,
         op: Op::TraceRay {
-            accel: (0, 0),
+            accel: AccelTarget::Binding(0, 0),
             ray_flags: z,
             cull_mask: mask,
             sbt_offset: z,
@@ -1055,7 +1055,7 @@ fn rt_multi_bounce_reflection_and_depth_limit_error() {
     rg.body.push(Node::Inst(Inst {
         result: None,
         op: Op::TraceRay {
-            accel: (0, 0),
+            accel: AccelTarget::Binding(0, 0),
             ray_flags: z,
             cull_mask: mask,
             sbt_offset: z,
@@ -1110,7 +1110,7 @@ fn rt_multi_bounce_reflection_and_depth_limit_error() {
     ch0.body.push(Node::Inst(Inst {
         result: None,
         op: Op::TraceRay {
-            accel: (0, 0),
+            accel: AccelTarget::Binding(0, 0),
             ray_flags: cskip,
             cull_mask: cmask,
             sbt_offset: cz,
@@ -1224,7 +1224,7 @@ fn rt_multi_bounce_reflection_and_depth_limit_error() {
 
 #[test]
 fn procedural_hit_attribute_16_bytes_and_optional_closest_hit_with_nested_ray_query() {
-    use atrium_gir::{passes, Node, Op, Space, Stage, Ty};
+    use atrium_gir::{passes, AccelTarget, Node, Op, Space, Stage, Ty};
     let mk_fn = |name: &str, stage: Stage| Function {
         name: name.into(),
         stage,
@@ -1267,7 +1267,7 @@ fn procedural_hit_attribute_16_bytes_and_optional_closest_hit_with_nested_ray_qu
         Node::Inst(atrium_gir::Inst {
             result: None,
             op: Op::TraceRay {
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: c0,
                 cull_mask: c_ff,
                 sbt_offset: c0,
@@ -1526,7 +1526,7 @@ fn ray_query_get_integer_committed_coercion_links_rt_uber_kernel() {
         Node::Inst(atrium_gir::Inst {
             result: None,
             op: Op::TraceRay {
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: c0,
                 cull_mask: c_ff,
                 sbt_offset: c0,
@@ -1599,7 +1599,7 @@ fn rdna4_compiles_storage_image_atomics_and_store_scope() {
         Node::Inst(Inst { result: Some(c7), op: Op::Const(7) }),
         Node::Inst(Inst { result: Some(coord), op: Op::Construct(vec![lid, c0]) }),
         Node::Inst(Inst { result: Some(zero4), op: Op::Construct(vec![c0, c0, c0, c0]) }),
-        Node::Inst(Inst { result: None, op: Op::ImageStore { image: (0, 1), coord, texel: zero4 } }),
+        Node::Inst(Inst { result: None, op: Op::ImageStore { image: (0, 1), coord, texel: zero4, dim: ImageDim::Dim2D } }),
         Node::Inst(Inst { result: None, op: Op::Barrier }),
         Node::Inst(Inst { result: Some(prev), op: Op::ImageAtomic { op: AtomicOp::Add, image: (0, 1), coord, val: c1, dim: ImageDim::Dim2D } }),
         Node::Inst(Inst { result: Some(cas), op: Op::ImageAtomicCompareExchange { image: (0, 1), coord, expected: prev, desired: c7, dim: ImageDim::Dim2D } }),
@@ -2152,7 +2152,7 @@ fn wave26_rt_uber_local_size_override_and_hit_attribute_pruning() {
         Node::Inst(Inst {
             result: None,
             op: Op::TraceRay {
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: c1,
                 cull_mask: c_ff,
                 sbt_offset: c0,
@@ -2332,7 +2332,7 @@ fn wave27_multibounce_rt_aliases_non_overlapping_lds_stacks() {
         Node::Inst(Inst {
             result: None,
             op: Op::TraceRay {
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: c1,
                 cull_mask: c_ff,
                 sbt_offset: c0,
@@ -2382,7 +2382,7 @@ fn wave27_multibounce_rt_aliases_non_overlapping_lds_stacks() {
         Node::Inst(Inst {
             result: None,
             op: Op::TraceRay {
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: h_flags,
                 cull_mask: h_ff,
                 sbt_offset: h0,
@@ -2823,7 +2823,7 @@ fn rt_trace_ray_masks_extra_sbt_offset_stride_miss_bits() {
         Node::Inst(Inst {
             result: None,
             op: Op::TraceRay {
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: cz,
                 cull_mask: c_mask,
                 sbt_offset: sbt_off,
@@ -2954,7 +2954,7 @@ fn rt_shader_record_buffer_adds_handle_size_offset() {
         Node::Inst(Inst {
             result: None,
             op: Op::TraceRay {
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: cz,
                 cull_mask: cm,
                 sbt_offset: cz,
@@ -3093,7 +3093,7 @@ fn rt_procedural_aabb_anyhit_ignore_intersection_does_not_commit() {
         Node::Inst(Inst {
             result: None,
             op: Op::TraceRay {
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: z,
                 cull_mask: cm,
                 sbt_offset: z,
@@ -4171,7 +4171,7 @@ fn nested_ray_query_in_any_hit_and_callable_compiles_with_distinct_slots() {
         Node::Inst(Inst {
             result: None,
             op: Op::TraceRay {
-                accel: (0, 1),
+                accel: AccelTarget::Binding(0, 1),
                 ray_flags: c0,
                 cull_mask: cff,
                 sbt_offset: c0,
@@ -4361,7 +4361,7 @@ fn spv_transpose_object_to_world_3x4_and_ray_flags_cull_compile_clean() {
         Node::Inst(Inst {
             result: None,
             op: Op::TraceRay {
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: cull,
                 cull_mask: ff,
                 sbt_offset: z,
@@ -4466,7 +4466,7 @@ fn miss_shader_ray_tmax_uses_trace_tmax() {
         Node::Inst(Inst {
             result: None,
             op: Op::TraceRay {
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: cull,
                 cull_mask: ff,
                 sbt_offset: z,
@@ -4794,7 +4794,7 @@ fn wave41_rt_shader_record_i64_and_int_sample_gather_compile() {
         Node::Inst(Inst {
             result: None,
             op: Op::TraceRay {
-                accel: (0, 0),
+                accel: AccelTarget::Binding(0, 0),
                 ray_flags: z,
                 cull_mask: mask,
                 sbt_offset: z,
@@ -4918,4 +4918,178 @@ fn wave41_rt_shader_record_i64_and_int_sample_gather_compile() {
     let decs = decode_all(&fs_bin.code);
     let gather = decs.iter().find(|d| d.inst == "IMAGE_GATHER4_LZ").expect("expected IMAGE_GATHER4_LZ");
     assert_eq!(field(gather, "DMASK"), 1u64 << 2);
+}
+
+#[test]
+fn wave43_helper_invocation_memory_barrier_and_cube_1d_array_compile() {
+    // 1. Fragment HelperInvocation lowers using S_AND_NOT1_B32 (EXEC & ~EXEC_HI / lane mask).
+    let mut fs = Function {
+        name: "fs".into(),
+        stage: Stage::Fragment,
+        inputs: vec![],
+        outputs: vec![Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let h = fs.new_value(Ty::BOOL);
+    let fc = fs.new_value(Ty::V(Scalar::F32, 4));
+    let fc0 = fs.new_value(Ty::F32);
+    let ddx = fs.new_value(Ty::F32);
+    let c0 = fs.new_value(Ty::F32);
+    let c1 = fs.new_value(Ty::F32);
+    let out0 = fs.new_value(Ty::F32);
+    let sel0 = fs.new_value(Ty::F32);
+    let outv = fs.new_value(Ty::V(Scalar::F32, 4));
+    fs.body = vec![
+        Node::Inst(Inst { result: Some(h), op: Op::Builtin(Builtin::HelperInvocation) }),
+        Node::Inst(Inst { result: Some(fc), op: Op::Builtin(Builtin::FragCoord) }),
+        Node::Inst(Inst { result: Some(fc0), op: Op::Extract(fc, 0) }),
+        Node::Inst(Inst { result: Some(ddx), op: Op::Deriv(DerivOp::DPdx, fc0) }),
+        Node::Inst(Inst { result: Some(c0), op: Op::Const(0.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(c1), op: Op::Const(1.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(sel0), op: Op::Select(h, c1, c0) }),
+        Node::Inst(Inst { result: Some(out0), op: Op::Bin(BinOp::FAdd, sel0, ddx) }),
+        Node::Inst(Inst { result: Some(outv), op: Op::Construct(vec![out0, c0, c0, c1]) }),
+        Node::Inst(Inst { result: None, op: Op::Export(vec![outv]) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+    let fs_bin = compile(&fs).expect("HelperInvocation fragment compile");
+    let fs_decs = decode_all(&fs_bin.code);
+    assert!(
+        fs_decs.iter().any(|d| d.inst.starts_with("S_AND_NOT1")),
+        "HelperInvocation must emit S_AND_NOT1"
+    );
+
+    // 2. MemoryBarrier unconditionally emits S_WAIT_STORECNT + S_WAIT_LOADCNT + GLOBAL_WBINV.
+    let cs = Function {
+        name: "cs".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![
+            Node::Inst(Inst { result: None, op: Op::MemoryBarrier }),
+            Node::Inst(Inst { result: None, op: Op::Return }),
+        ],
+    };
+    let cs_bin = compile(&cs).expect("MemoryBarrier compute compile");
+    let cs_decs = decode_all(&cs_bin.code);
+    let insts: Vec<&str> = cs_decs.iter().map(|d| d.inst).collect();
+    assert!(insts.contains(&"S_WAIT_STORECNT"), "missing S_WAIT_STORECNT in {insts:?}");
+    assert!(insts.contains(&"S_WAIT_LOADCNT"), "missing S_WAIT_LOADCNT in {insts:?}");
+    assert!(insts.contains(&"GLOBAL_WBINV"), "missing GLOBAL_WBINV in {insts:?}");
+
+    // 3. CubeArray & Dim1DArray ImageSampleLod emit valid GFX12 instructions (V_MAX_NUM_F32 + V_RNDNE_F32).
+    let mut fs_arr = Function {
+        name: "fs_arr".into(),
+        stage: Stage::Fragment,
+        inputs: vec![],
+        outputs: vec![Output { kind: OutputKind::Location(0), ty: Ty::V(Scalar::F32, 4) }],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let fz = fs_arr.new_value(Ty::F32);
+    let fo = fs_arr.new_value(Ty::F32);
+    let uv1d = fs_arr.new_value(Ty::V(Scalar::F32, 2));
+    let uvw_ca = fs_arr.new_value(Ty::V(Scalar::F32, 4));
+    let s1d = fs_arr.new_value(Ty::V(Scalar::F32, 4));
+    let sca = fs_arr.new_value(Ty::V(Scalar::F32, 4));
+    let c0_ca = fs_arr.new_value(Ty::F32);
+    let c0_1d = fs_arr.new_value(Ty::F32);
+    let sum = fs_arr.new_value(Ty::F32);
+    let out = fs_arr.new_value(Ty::V(Scalar::F32, 4));
+    fs_arr.body = vec![
+        Node::Inst(Inst { result: Some(fz), op: Op::Const(0.5f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(fo), op: Op::Const(2.0f32.to_bits()) }),
+        Node::Inst(Inst { result: Some(uv1d), op: Op::Construct(vec![fz, fo]) }),
+        Node::Inst(Inst { result: Some(uvw_ca), op: Op::Construct(vec![fz, fz, fz, fo]) }),
+        Node::Inst(Inst {
+            result: Some(s1d),
+            op: Op::ImageSampleLod { image: (0, 0), sampler: (0, 0), coord: uv1d, lod: fz, dim: ImageDim::Dim1DArray },
+        }),
+        Node::Inst(Inst {
+            result: Some(sca),
+            op: Op::ImageSampleLod { image: (0, 1), sampler: (0, 1), coord: uvw_ca, lod: fz, dim: ImageDim::CubeArray },
+        }),
+        Node::Inst(Inst { result: Some(c0_1d), op: Op::Extract(s1d, 0) }),
+        Node::Inst(Inst { result: Some(c0_ca), op: Op::Extract(sca, 0) }),
+        Node::Inst(Inst { result: Some(sum), op: Op::Bin(BinOp::FAdd, c0_1d, c0_ca) }),
+        Node::Inst(Inst { result: Some(out), op: Op::Construct(vec![sum, fz, fz, fo]) }),
+        Node::Inst(Inst { result: None, op: Op::Export(vec![out]) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+    let arr_bin = compile(&fs_arr).expect("Dim1DArray + CubeArray fragment compile");
+    let arr_decs = decode_all(&arr_bin.code);
+    let arr_insts: Vec<&str> = arr_decs.iter().map(|d| d.inst).collect();
+    assert!(arr_insts.contains(&"V_MAX_NUM_F32"), "expected V_MAX_NUM_F32 in {arr_insts:?}");
+    assert!(arr_insts.contains(&"V_RNDNE_F32"), "expected V_RNDNE_F32 in {arr_insts:?}");
+    assert!(
+        arr_bin.code.contains(&8.0f32.to_bits()),
+        "expected CubeArray stride 8.0f32 literal"
+    );
+
+    // 4. MemoryBarrier promotes GLOBAL_LOAD/STORE SCOPE=2 for device/GL2 coherence.
+    let mut cs_coh = Function {
+        name: "cs_coh".into(),
+        stage: Stage::Compute,
+        inputs: vec![],
+        outputs: vec![],
+        local_size: [1, 1, 1],
+        types: vec![],
+        privates: vec![],
+        workgroup_bytes: 0,
+        buffers: vec![(0, 0)],
+        push_bytes: 0,
+        descriptor_arrays: vec![],
+        ray_query_arrays: vec![],
+        incoming_ray_payload: None,
+        incoming_callable_data: None,
+        has_explicit_rt_storage_classes: false,
+        body: vec![],
+    };
+    let cz = cs_coh.new_value(Ty::I32);
+    let ld = cs_coh.new_value(Ty::I32);
+    cs_coh.body = vec![
+        Node::Inst(Inst { result: Some(cz), op: Op::Const(0) }),
+        Node::Inst(Inst { result: Some(ld), op: Op::Load(Space::Buffer { set: 0, binding: 0 }, cz) }),
+        Node::Inst(Inst { result: None, op: Op::MemoryBarrier }),
+        Node::Inst(Inst { result: None, op: Op::Store(Space::Buffer { set: 0, binding: 0 }, cz, ld) }),
+        Node::Inst(Inst { result: None, op: Op::Return }),
+    ];
+    let coh_bin = compile(&cs_coh).expect("coherent MemoryBarrier + GlobalLoad/Store compile");
+    let coh_decs = decode_all(&coh_bin.code);
+    let gl = coh_decs.iter().find(|d| d.inst == "GLOBAL_LOAD_B32").expect("expected GLOBAL_LOAD_B32");
+    let gs = coh_decs.iter().find(|d| d.inst == "GLOBAL_STORE_B32").expect("expected GLOBAL_STORE_B32");
+    assert_eq!(field(gl, "SCOPE"), 2);
+    assert_eq!(field(gs, "SCOPE"), 2);
 }

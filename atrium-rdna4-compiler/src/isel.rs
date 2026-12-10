@@ -134,6 +134,7 @@ pub(crate) struct Isel<'a> {
     killed: VR,
     has_demote: bool,
     needs_wqm: bool,
+    has_mem_barrier: bool,
     /// Total workgroup LDS bytes needed (including ray query BVH traversal stack).
     pub lds_bytes: u32,
     pub(crate) ray_queries: HashMap<u32, crate::rt::RayQueryRegs>,
@@ -596,6 +597,7 @@ impl<'a> Isel<'a> {
             }
         }
         let has_demote = region_any(&f.body, &|op| matches!(op, Op::Discard | Op::Demote));
+        let has_mem_barrier = region_any(&f.body, &|op| matches!(op, Op::MemoryBarrier));
         let needs_wqm = f.stage == Stage::Fragment
             && region_any(&f.body, &|op| {
                 matches!(
@@ -788,6 +790,7 @@ impl<'a> Isel<'a> {
             killed: 0,
             has_demote,
             needs_wqm,
+            has_mem_barrier,
             lds_bytes: f.workgroup_bytes,
             ray_queries: HashMap::new(),
             rq_stack_base: HashMap::new(),
@@ -1573,8 +1576,9 @@ impl<'a> Isel<'a> {
     fn sample_coord_dim(&mut self, coord: ValueId, dim: ImageDim) -> Result<(Vec<O>, u8), Error> {
         let needed = match dim {
             ImageDim::Dim1D => 1,
-            ImageDim::Dim2D => 2,
+            ImageDim::Dim1DArray | ImageDim::Dim2D => 2,
             ImageDim::Dim3D | ImageDim::Dim2DArray | ImageDim::Cube => 3,
+            ImageDim::CubeArray => 4,
             ImageDim::SubpassData | ImageDim::SubpassDataMs => {
                 return unsup("SubpassData cannot be sampled");
             }
@@ -1587,10 +1591,11 @@ impl<'a> Isel<'a> {
         }
         match dim {
             ImageDim::Dim1D => Ok((vec![self.src(coord, 0)?], 0)),
+            ImageDim::Dim1DArray => Ok((vec![self.src(coord, 0)?, self.src(coord, 1)?], 4)),
             ImageDim::Dim2D => Ok((vec![self.src(coord, 0)?, self.src(coord, 1)?], 1)),
             ImageDim::Dim3D => Ok((vec![self.src(coord, 0)?, self.src(coord, 1)?, self.src(coord, 2)?], 2)),
             ImageDim::Dim2DArray => Ok((vec![self.src(coord, 0)?, self.src(coord, 1)?, self.src(coord, 2)?], 5)),
-            ImageDim::Cube => {
+            ImageDim::Cube | ImageDim::CubeArray => {
                 // Move x/y/z into VGPRs so V_CUBE* never hits the VOP3 constant-bus limit.
                 let mut xyz = [O::Imm(0); 3];
                 for (i, slot) in xyz.iter_mut().enumerate() {
@@ -1620,7 +1625,24 @@ impl<'a> Isel<'a> {
                 self.valu("V_MOV_B32", c15, vec![O::Imm(1.5f32.to_bits())], 0);
                 self.valu("V_FMA_F32", u, vec![sc, rcp_ma, c15], 0);
                 self.valu("V_FMA_F32", v, vec![tc, rcp_ma, c15], 0);
-                Ok((vec![u, v, face], 3))
+                let face_or_slice = if dim == ImageDim::CubeArray {
+                    let layer_src = self.src(coord, 3)?;
+                    let layer_vr = O::R(self.vreg(Class::V, 1), 0);
+                    let layer_clamped = O::R(self.vreg(Class::V, 1), 0);
+                    let layer_rnd = O::R(self.vreg(Class::V, 1), 0);
+                    let c8 = O::R(self.vreg(Class::V, 1), 0);
+                    let slice = O::R(self.vreg(Class::V, 1), 0);
+                    self.valu("V_MOV_B32", layer_vr, vec![layer_src], 0);
+                    self.valu("V_MAX_NUM_F32", layer_clamped, vec![O::Imm(0), layer_vr], 0);
+                    self.valu("V_RNDNE_F32", layer_rnd, vec![layer_clamped], 0);
+                    // GFX12 DIM=3 (SQ_RSRC_IMG_CUBE) packs cube face into bits [2:0] (stride 8 slices per cube).
+                    self.valu("V_MOV_B32", c8, vec![O::Imm(8.0f32.to_bits())], 0);
+                    self.valu("V_FMA_F32", slice, vec![layer_rnd, c8, face], 0);
+                    slice
+                } else {
+                    face
+                };
+                Ok((vec![u, v, face_or_slice], 3))
             }
             ImageDim::SubpassData | ImageDim::SubpassDataMs => {
                 unsup("SubpassData cannot be sampled")
@@ -2856,6 +2878,7 @@ impl<'a> Isel<'a> {
                     Space::Buffer { set, binding } if self.stream_nt_buffers.contains(&(set, binding)) => 1,
                     _ => 0,
                 };
+                let mem_scope = if self.has_mem_barrier { 2 } else { 0 };
                 if matches!(ty.scalar(), Scalar::I8 | Scalar::I16 | Scalar::F16) && ty.comps() > 1 {
                     let elem = ty.scalar().bytes() as usize;
                     let name = if elem == 1 { "GLOBAL_LOAD_U8" } else { "GLOBAL_LOAD_U16" };
@@ -2873,12 +2896,12 @@ impl<'a> Isel<'a> {
                             data: None,
                             ioff: ik,
                             th,
-                            scope: 0,
+                            scope: mem_scope,
                         });
                     }
                 } else if matches!(ty, Ty::I8 | Ty::I16 | Ty::F16) {
                     let name = if ty == Ty::I8 { "GLOBAL_LOAD_U8" } else { "GLOBAL_LOAD_U16" };
-                    self.mi.push(MI::Global { name, vdst: Some(O::R(d, 0)), vaddr, saddr, data: None, ioff, th, scope: 0 });
+                    self.mi.push(MI::Global { name, vdst: Some(O::R(d, 0)), vaddr, saddr, data: None, ioff, th, scope: mem_scope });
                 } else {
                     let total_dw = Self::dwords(ty);
                     let mut done = 0u8;
@@ -2892,7 +2915,7 @@ impl<'a> Isel<'a> {
                         } else {
                             self.global_address_plus(vaddr, ioff, i32::from(done) * 4)
                         };
-                        self.mi.push(MI::Global { name, vdst: Some(O::R(d, done)), vaddr: vk, saddr, data: None, ioff: ik, th, scope: 0 });
+                        self.mi.push(MI::Global { name, vdst: Some(O::R(d, done)), vaddr: vk, saddr, data: None, ioff: ik, th, scope: mem_scope });
                         done += chunk;
                     }
                 }
@@ -2940,6 +2963,7 @@ impl<'a> Isel<'a> {
                                 t
                             }
                         };
+                        let mem_scope = if self.has_mem_barrier { 2 } else { 0 };
                         self.mi.push(MI::Global {
                             name,
                             vdst: None,
@@ -2948,14 +2972,16 @@ impl<'a> Isel<'a> {
                             data: Some(dk),
                             ioff: ik,
                             th,
-                            scope: 0,
+                            scope: mem_scope,
                         });
                     }
                 } else if matches!(ty, Ty::I8 | Ty::I16 | Ty::F16) {
+                    let mem_scope = if self.has_mem_barrier { 2 } else { 0 };
                     let name = if ty == Ty::I8 { "GLOBAL_STORE_B8" } else { "GLOBAL_STORE_B16" };
                     let data = self.vgroup(*v)?;
-                    self.mi.push(MI::Global { name, vdst: None, vaddr, saddr, data: Some(data), ioff, th, scope: 0 });
+                    self.mi.push(MI::Global { name, vdst: None, vaddr, saddr, data: Some(data), ioff, th, scope: mem_scope });
                 } else {
+                    let mem_scope = if self.has_mem_barrier { 2 } else { 0 };
                     let total_dw = Self::dwords(ty);
                     let O::R(vr, base_c) = self.vgroup(*v)? else { unreachable!() };
                     let mut done = 0u8;
@@ -2969,7 +2995,7 @@ impl<'a> Isel<'a> {
                         } else {
                             self.global_address_plus(vaddr, ioff, i32::from(done) * 4)
                         };
-                        self.mi.push(MI::Global { name, vdst: None, vaddr: vk, saddr, data: Some(O::R(vr, base_c + done)), ioff: ik, th, scope: 0 });
+                        self.mi.push(MI::Global { name, vdst: None, vaddr: vk, saddr, data: Some(O::R(vr, base_c + done)), ioff: ik, th, scope: mem_scope });
                         done += chunk;
                     }
                 }
@@ -3346,6 +3372,7 @@ impl<'a> Isel<'a> {
                         (1u8, 2u8)
                     };
                     let vdst = O::R(self.def_v(res.unwrap()), 0);
+                    let mem_scope = if self.has_mem_barrier { 2 } else { 0 };
                     self.mi.push(MI::Image {
                         name: "IMAGE_LOAD",
                         vdst: Some(vdst),
@@ -3355,13 +3382,13 @@ impl<'a> Isel<'a> {
                         dim: hw_dim,
                         dmask: 0xf,
                         th: 0,
-                        scope: 0,
+                        scope: mem_scope,
                         r128: false,
                         addr_count,
                     });
                 } else {
                     let rsrc = self.image_rsrc(*image)?;
-                    let n = self.ty(*coord).comps() as u8;
+                    let (n, base_hw_dim) = Self::image_atomic_dim_comps(*dim)?;
                     let (hw_dim, name, vaddr, addr_count) = match (sample, lod) {
                         (Some(s), _) => {
                             let va = self.vreg(Class::V, n + 1);
@@ -3375,11 +3402,9 @@ impl<'a> Isel<'a> {
                             (ms_dim, "IMAGE_LOAD", O::R(va, 0), n + 1)
                         }
                         (None, None) => {
-                            let hw_dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
-                            (hw_dim, "IMAGE_LOAD", self.vgroup(*coord)?, n)
+                            (base_hw_dim, "IMAGE_LOAD", self.vgroup(*coord)?, n)
                         }
                         (None, Some(l)) => {
-                            let hw_dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
                             let va = self.vreg(Class::V, n + 1);
                             for c in 0..n {
                                 let s = self.src(*coord, c)?;
@@ -3387,10 +3412,11 @@ impl<'a> Isel<'a> {
                             }
                             let ls = self.src(*l, 0)?;
                             self.valu("V_MOV_B32", O::R(va, n), vec![ls], 0);
-                            (hw_dim, "IMAGE_LOAD_MIP", O::R(va, 0), n + 1)
+                            (base_hw_dim, "IMAGE_LOAD_MIP", O::R(va, 0), n + 1)
                         }
                     };
                     let vdst = O::R(self.def_v(res.unwrap()), 0);
+                    let mem_scope = if self.has_mem_barrier { 2 } else { 0 };
                     self.mi.push(MI::Image {
                         name,
                         vdst: Some(vdst),
@@ -3400,17 +3426,16 @@ impl<'a> Isel<'a> {
                         dim: hw_dim,
                         dmask: 0xf,
                         th: 0,
-                        scope: 0,
+                        scope: mem_scope,
                         r128: false,
                         addr_count,
                     });
                 }
             }
-            Op::ImageStore { image, coord, texel } => {
+            Op::ImageStore { image, coord, texel, dim } => {
                 let save = self.mask_fragment_side_effect_start();
                 let rsrc = self.image_rsrc(*image)?;
-                let n = self.ty(*coord).comps() as u8;
-                let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
+                let (n, hw_dim) = Self::image_atomic_dim_comps(*dim)?;
                 let vaddr = self.vgroup(*coord)?;
                 let data = self.vgroup(*texel)?;
                 self.mi.push(MI::Image {
@@ -3419,7 +3444,7 @@ impl<'a> Isel<'a> {
                     vaddr,
                     rsrc,
                     data: Some(data),
-                    dim,
+                    dim: hw_dim,
                     dmask: 0xf,
                     th: 0,
                     scope: 2,
@@ -3430,15 +3455,7 @@ impl<'a> Isel<'a> {
             }
             Op::ImageAtomic { op, image, coord, val, dim } => {
                 let save = self.mask_fragment_side_effect_start();
-                let (needed_comps, hw_dim) = match dim {
-                    ImageDim::Dim1D => (1u8, 0u8),
-                    ImageDim::Dim2D => (2, 1),
-                    ImageDim::Dim3D => (3, 2),
-                    ImageDim::Dim2DArray | ImageDim::Cube => (3, 5),
-                    ImageDim::SubpassData | ImageDim::SubpassDataMs => {
-                        return unsup("SubpassData image atomics are not supported");
-                    }
-                };
+                let (needed_comps, hw_dim) = Self::image_atomic_dim_comps(*dim)?;
                 let rsrc = self.image_rsrc(*image)?;
                 let mut coords = Vec::with_capacity(needed_comps as usize);
                 for c in 0..needed_comps {
@@ -3485,15 +3502,7 @@ impl<'a> Isel<'a> {
             }
             Op::ImageAtomicCompareExchange { image, coord, expected, desired, dim } => {
                 let save = self.mask_fragment_side_effect_start();
-                let (needed_comps, hw_dim) = match dim {
-                    ImageDim::Dim1D => (1u8, 0u8),
-                    ImageDim::Dim2D => (2, 1),
-                    ImageDim::Dim3D => (3, 2),
-                    ImageDim::Dim2DArray | ImageDim::Cube => (3, 5),
-                    ImageDim::SubpassData | ImageDim::SubpassDataMs => {
-                        return unsup("SubpassData image cmpxchg is not supported");
-                    }
-                };
+                let (needed_comps, hw_dim) = Self::image_atomic_dim_comps(*dim)?;
                 let rsrc = self.image_rsrc(*image)?;
                 let mut coords = Vec::with_capacity(needed_comps as usize);
                 for c in 0..needed_comps {
@@ -3627,11 +3636,11 @@ impl<'a> Isel<'a> {
             Op::ImageSampleIndexed { image, sampler, coord, bias, lod, dref, dim } => {
                 self.emit_image_sample_indexed(*image, *sampler, *coord, *bias, *lod, *dref, *dim, res.unwrap())?;
             }
-            Op::ImageLoadIndexed { set, binding, array_index, non_uniform, coord, lod, sample } => {
-                self.emit_image_load_indexed(*set, *binding, *array_index, *non_uniform, *coord, *lod, *sample, res.unwrap())?;
+            Op::ImageLoadIndexed { set, binding, array_index, non_uniform, coord, lod, sample, dim } => {
+                self.emit_image_load_indexed(*set, *binding, *array_index, *non_uniform, *coord, *lod, *sample, *dim, res.unwrap())?;
             }
-            Op::ImageStoreIndexed { set, binding, array_index, non_uniform, coord, texel } => {
-                self.emit_image_store_indexed(*set, *binding, *array_index, *non_uniform, *coord, *texel)?;
+            Op::ImageStoreIndexed { set, binding, array_index, non_uniform, coord, texel, dim } => {
+                self.emit_image_store_indexed(*set, *binding, *array_index, *non_uniform, *coord, *texel, *dim)?;
             }
             Op::ImageQuerySizeIndexed { set, binding, array_index, non_uniform, lod } => {
                 self.emit_image_query_size_indexed(*set, *binding, *array_index, *non_uniform, *lod, res.unwrap())?;
@@ -3875,6 +3884,7 @@ impl<'a> Isel<'a> {
                         soff: None,
                         ioff: 0,
                     });
+                    let mem_scope = if me.has_mem_barrier { 2 } else { 0 };
                     for (k, &(vk, ik)) in addrs.iter().enumerate() {
                         me.mi.push(MI::Global {
                             name,
@@ -3884,7 +3894,7 @@ impl<'a> Isel<'a> {
                             data: None,
                             ioff: ik,
                             th: 0,
-                            scope: 0,
+                            scope: mem_scope,
                         });
                     }
                     Ok(())
@@ -3909,6 +3919,7 @@ impl<'a> Isel<'a> {
                         soff: None,
                         ioff: 0,
                     });
+                    let mem_scope = if me.has_mem_barrier { 2 } else { 0 };
                     me.mi.push(MI::Global {
                         name,
                         vdst: Some(O::R(d, 0)),
@@ -3917,7 +3928,7 @@ impl<'a> Isel<'a> {
                         data: None,
                         ioff,
                         th: 0,
-                        scope: 0,
+                        scope: mem_scope,
                     });
                     Ok(())
                 },
@@ -3953,6 +3964,7 @@ impl<'a> Isel<'a> {
                         soff: None,
                         ioff: 0,
                     });
+                    let mem_scope = if me.has_mem_barrier { 2 } else { 0 };
                     for &(reg_off, name, vk, ik) in &chunks {
                         me.mi.push(MI::Global {
                             name,
@@ -3962,7 +3974,7 @@ impl<'a> Isel<'a> {
                             data: None,
                             ioff: ik,
                             th: 0,
-                            scope: 0,
+                            scope: mem_scope,
                         });
                     }
                     Ok(())
@@ -4010,6 +4022,7 @@ impl<'a> Isel<'a> {
                         soff: None,
                         ioff: 0,
                     });
+                    let mem_scope = if me.has_mem_barrier { 2 } else { 0 };
                     for (k, &(vk, ik)) in addrs.iter().enumerate() {
                         me.mi.push(MI::Global {
                             name,
@@ -4019,7 +4032,7 @@ impl<'a> Isel<'a> {
                             data: Some(O::R(vr, base_c + k as u8)),
                             ioff: ik,
                             th: 0,
-                            scope: 0,
+                            scope: mem_scope,
                         });
                     }
                     Ok(())
@@ -4044,6 +4057,7 @@ impl<'a> Isel<'a> {
                         soff: None,
                         ioff: 0,
                     });
+                    let mem_scope = if me.has_mem_barrier { 2 } else { 0 };
                     me.mi.push(MI::Global {
                         name,
                         vdst: None,
@@ -4052,7 +4066,7 @@ impl<'a> Isel<'a> {
                         data: Some(data),
                         ioff,
                         th: 0,
-                        scope: 0,
+                        scope: mem_scope,
                     });
                     Ok(())
                 },
@@ -4090,6 +4104,7 @@ impl<'a> Isel<'a> {
                         soff: None,
                         ioff: 0,
                     });
+                    let mem_scope = if me.has_mem_barrier { 2 } else { 0 };
                     for &(reg_off, name, vk, ik) in &chunks {
                         me.mi.push(MI::Global {
                             name,
@@ -4099,7 +4114,7 @@ impl<'a> Isel<'a> {
                             data: Some(O::R(vr, base_c + reg_off)),
                             ioff: ik,
                             th: 0,
-                            scope: 0,
+                            scope: mem_scope,
                         });
                     }
                     Ok(())
@@ -4545,6 +4560,7 @@ impl<'a> Isel<'a> {
             .ok_or_else(|| Error::Internal(format!("image array ({set}, {binding}) not in ABI")))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_image_load_indexed(
         &mut self,
         set: u32,
@@ -4554,10 +4570,11 @@ impl<'a> Isel<'a> {
         coord: ValueId,
         lod: Option<ValueId>,
         sample: Option<ValueId>,
+        img_dim: ImageDim,
         res: ValueId,
     ) -> Result<(), Error> {
         let kind = self.image_array_kind_for(set, binding)?;
-        let n = self.ty(coord).comps() as u8;
+        let (n, base_hw_dim) = Self::image_atomic_dim_comps(img_dim)?;
         let (dim, name, vaddr, addr_count) = match (sample, lod) {
             (Some(s), _) => {
                 let va = self.vreg(Class::V, n + 1);
@@ -4571,11 +4588,9 @@ impl<'a> Isel<'a> {
                 (ms_dim, "IMAGE_LOAD", O::R(va, 0), n + 1)
             }
             (None, None) => {
-                let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
-                (dim, "IMAGE_LOAD", self.vgroup(coord)?, n)
+                (base_hw_dim, "IMAGE_LOAD", self.vgroup(coord)?, n)
             }
             (None, Some(l)) => {
-                let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
                 let va = self.vreg(Class::V, n + 1);
                 for c in 0..n {
                     let s = self.src(coord, c)?;
@@ -4583,7 +4598,7 @@ impl<'a> Isel<'a> {
                 }
                 let ls = self.src(l, 0)?;
                 self.valu("V_MOV_B32", O::R(va, n), vec![ls], 0);
-                (dim, "IMAGE_LOAD_MIP", O::R(va, 0), n + 1)
+                (base_hw_dim, "IMAGE_LOAD_MIP", O::R(va, 0), n + 1)
             }
         };
         let dst_vr = self.def_v(res);
@@ -4604,6 +4619,7 @@ impl<'a> Isel<'a> {
                     soff: None,
                     ioff: 0,
                 });
+                let mem_scope = if me.has_mem_barrier { 2 } else { 0 };
                 me.mi.push(MI::Image {
                     name,
                     vdst: Some(O::R(dst_vr, 0)),
@@ -4613,7 +4629,7 @@ impl<'a> Isel<'a> {
                     dim,
                     dmask: 0xf,
                     th: 0,
-                    scope: 0,
+                    scope: mem_scope,
                     r128: false,
                     addr_count,
                 });
@@ -4622,6 +4638,7 @@ impl<'a> Isel<'a> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_image_store_indexed(
         &mut self,
         set: u32,
@@ -4630,9 +4647,9 @@ impl<'a> Isel<'a> {
         non_uniform: bool,
         coord: ValueId,
         texel: ValueId,
+        img_dim: ImageDim,
     ) -> Result<(), Error> {
-        let n = self.ty(coord).comps() as u8;
-        let dim = if n == 1 { 0 } else if n == 2 { 1 } else { 2 };
+        let (n, dim) = Self::image_atomic_dim_comps(img_dim)?;
         let vaddr = self.vgroup(coord)?;
         let data = self.vgroup(texel)?;
         self.emit_indexed_with_bounds(
@@ -4846,9 +4863,10 @@ impl<'a> Isel<'a> {
     fn image_atomic_dim_comps(dim: ImageDim) -> Result<(u8, u8), Error> {
         match dim {
             ImageDim::Dim1D => Ok((1, 0)),
+            ImageDim::Dim1DArray => Ok((2, 4)),
             ImageDim::Dim2D => Ok((2, 1)),
             ImageDim::Dim3D => Ok((3, 2)),
-            ImageDim::Dim2DArray | ImageDim::Cube => Ok((3, 5)),
+            ImageDim::Dim2DArray | ImageDim::Cube | ImageDim::CubeArray => Ok((3, 5)),
             ImageDim::SubpassData | ImageDim::SubpassDataMs => {
                 unsup("SubpassData image atomics are not supported")
             }
@@ -5718,6 +5736,22 @@ impl<'a> Isel<'a> {
                 let d = O::R(self.def_v(r), 0);
                 self.valu("V_MOV_B32", d, vec![O::R(pr, 0)], 0);
             }
+            Builtin::HelperInvocation => {
+                need(Stage::Fragment)?;
+                let d = O::R(self.def_s(r), 0);
+                if self.needs_wqm && self.has_demote {
+                    let t = O::R(self.vreg(Class::S, 1), 0);
+                    self.salu("S_AND_NOT1_B32", t, vec![O::Exec, O::R(self.coverage, 0)]);
+                    self.salu("S_OR_B32", t, vec![t, O::R(self.killed, 0)]);
+                    self.salu("S_AND_B32", d, vec![O::Exec, t]);
+                } else if self.needs_wqm {
+                    self.salu("S_AND_NOT1_B32", d, vec![O::Exec, O::R(self.coverage, 0)]);
+                } else if self.has_demote {
+                    self.salu("S_AND_B32", d, vec![O::Exec, O::R(self.killed, 0)]);
+                } else {
+                    self.salu("S_MOV_B32", d, vec![O::Imm(0)]);
+                }
+            }
             _ => return unsup(format!("{b:?}")),
         }
         Ok(())
@@ -5734,7 +5768,7 @@ impl<'a> Isel<'a> {
         match b {
             Builtin::VertexIndex | Builtin::InstanceIndex | Builtin::BaseVertex | Builtin::BaseInstance
             | Builtin::DrawIndex | Builtin::ViewIndex | Builtin::FragCoord | Builtin::FrontFacing
-            | Builtin::PrimitiveId => {
+            | Builtin::PrimitiveId | Builtin::HelperInvocation => {
                 return self.graphics_builtin(b, r);
             }
             Builtin::LocalId | Builtin::GlobalId => {
@@ -6697,8 +6731,8 @@ impl<'a> Isel<'a> {
     }
 
     fn preallocate_entry_state(&mut self) -> Result<(), Error> {
-        const MAX_ENTRY_STATE_SLOT_DWORDS: u32 = 1024;
-        const MAX_ENTRY_STATE_TOTAL_DWORDS: u32 = 4096;
+        const MAX_ENTRY_STATE_SLOT_DWORDS: u32 = 8192;
+        const MAX_ENTRY_STATE_TOTAL_DWORDS: u32 = 16384;
         const PRIV_VGPR_MAX_DWORDS: u32 = 64;
 
         let mut rq_accels: Vec<(u32, Option<(u32, u32)>)> = vec![];
