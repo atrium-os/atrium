@@ -17,6 +17,8 @@
 //! device by address instead. `agent` stays connected and answers prompts
 //! for pairings started elsewhere.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};

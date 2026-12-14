@@ -22,6 +22,8 @@
 //! verified); the SSP predictor (§3.4); real terminal-grid `StateDiff`
 //! (§3.3 — the byte stream is carried raw for now); scrollback (S3).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use stoa_proto::MsgType;
 
 pub mod link;

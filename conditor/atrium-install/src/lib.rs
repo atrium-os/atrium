@@ -6,6 +6,7 @@
 //! in `--demo` / headless test mode).
 
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod backend;
 pub mod state;

@@ -10,6 +10,7 @@
 //! It never answers anyone.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};

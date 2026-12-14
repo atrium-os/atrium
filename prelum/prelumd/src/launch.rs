@@ -60,10 +60,17 @@ pub fn send_fds(s: &UnixStream, fds: &[&OwnedFd]) -> io::Result<()> {
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf.as_mut_ptr().cast();
     // SAFETY: CMSG_SPACE only computes a size.
-    msg.msg_controllen = unsafe { libc::CMSG_SPACE(len) } as _;
-    // SAFETY: the header fits in cbuf (see above); data is written within it.
+    let cspace = unsafe { libc::CMSG_SPACE(len) } as usize;
+    if cspace > std::mem::size_of_val(&cbuf) {
+        return Err(io::Error::other("control buffer too small"));
+    }
+    msg.msg_controllen = cspace as _;
+    // SAFETY: the header fits in cbuf (checked above); data is written within it.
     unsafe {
         let c = libc::CMSG_FIRSTHDR(&msg);
+        if c.is_null() {
+            return Err(io::Error::other("CMSG_FIRSTHDR returned null"));
+        }
         (*c).cmsg_level = libc::SOL_SOCKET;
         (*c).cmsg_type = libc::SCM_RIGHTS;
         (*c).cmsg_len = libc::CMSG_LEN(len) as _;

@@ -11,6 +11,8 @@
 //! consumes the mechanism-agnostic [`policy::Change`]s this layer emits (a gain
 //! ramp, a re-route applied by the glitch-free reconfiguration), nothing more.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod app;
 pub mod capability;
 pub mod daemon;

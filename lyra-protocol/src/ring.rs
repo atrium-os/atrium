@@ -41,15 +41,25 @@ pub struct Ring {
     cursor: AtomicU64,
 }
 
+// SAFETY: `Ring` owns/references a shared memory mapping whose atomic cursors and data slots are accessed via SPSC protocol; it is safe to move across threads (though not `Sync`).
 unsafe impl Send for Ring {}
 
 impl Ring {
-    fn from_map(map: *mut libc::c_void, map_len: usize, producer: bool, owns_map: bool) -> Self {
+    fn from_map(
+        map: *mut libc::c_void,
+        map_len: usize,
+        capacity: u64,
+        frame_floats: u64,
+        producer: bool,
+        owns_map: bool,
+    ) -> Self {
         let hdr = map as *mut Header;
+        // SAFETY: `map` is a valid mapping of at least `size_of::<Header>()` bytes, so `add(size_of::<Header>())` stays within the mapped object and is 8-byte aligned (>= align_of::<f32>()).
         let data = unsafe { (map as *mut u8).add(std::mem::size_of::<Header>()) as *mut f32 };
-        let (capacity, frame_floats, own) = unsafe {
+        // SAFETY: `hdr` points to an initialized `Header` within `map`; `head`/`tail` are `AtomicU64`.
+        let own = unsafe {
             let own = if producer { &(*hdr).head } else { &(*hdr).tail };
-            ((*hdr).capacity_frames, (*hdr).frame_floats, own.load(Ordering::Acquire))
+            own.load(Ordering::Acquire)
         };
         Ring {
             hdr,
@@ -68,68 +78,106 @@ impl Ring {
     /// Check a header read from a mapping someone else initialised: a power-of-two
     /// capacity, 1 to 8 channels, and a ring that fits inside the mapping. Without
     /// this a peer that wrote the header could make this end index past the map.
-    fn header_fits(map: *mut libc::c_void, len: usize) -> io::Result<()> {
+    /// Returns the validated `(capacity_frames, frame_floats)` once so callers do
+    /// not re-read mutable shared header fields (preventing TOCTOU).
+    fn header_fits(map: *mut libc::c_void, len: usize) -> io::Result<(u64, u64)> {
         let hdr = map as *const Header;
-        let (cap, ff) = unsafe { ((*hdr).capacity_frames, (*hdr).frame_floats) };
+        // SAFETY: `map` has at least `size_of::<Header>()` mapped bytes; volatile reads capture a single snapshot of each field.
+        let (cap, ff) = unsafe {
+            (
+                std::ptr::addr_of!((*hdr).capacity_frames).read_volatile(),
+                std::ptr::addr_of!((*hdr).frame_floats).read_volatile(),
+            )
+        };
         let ok = cap.is_power_of_two()
             && cap <= 1 << 24
             && (1..=8).contains(&ff)
-            && Self::bytes_for(cap, ff) <= len;
+            && Self::bytes_for(cap, ff).is_some_and(|need| need <= len);
         if ok {
-            Ok(())
+            Ok((cap, ff))
         } else {
+            // SAFETY: `map` was mapped via `mmap` with length `len` and is unmapped on validation failure.
             unsafe { libc::munmap(map, len) };
             Err(io::Error::new(io::ErrorKind::InvalidData, "ring header does not fit its mapping"))
         }
     }
 
-    fn bytes_for(capacity_frames: u64, frame_floats: u64) -> usize {
-        std::mem::size_of::<Header>() + (capacity_frames * frame_floats) as usize * 4
+    fn bytes_for(capacity_frames: u64, frame_floats: u64) -> Option<usize> {
+        let samples = capacity_frames.checked_mul(frame_floats)?;
+        let sample_bytes = usize::try_from(samples)
+            .ok()?
+            .checked_mul(std::mem::size_of::<f32>())?;
+        let total = std::mem::size_of::<Header>().checked_add(sample_bytes)?;
+        if total > isize::MAX as usize {
+            return None;
+        }
+        Some(total)
+    }
+
+    fn validate_params(capacity_frames: u64, frame_floats: u64) -> io::Result<usize> {
+        assert!(capacity_frames.is_power_of_two(), "capacity must be 2^n");
+        if capacity_frames > (1 << 24) || !(1..=8).contains(&frame_floats) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid ring capacity or channel count",
+            ));
+        }
+        Self::bytes_for(capacity_frames, frame_floats)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ring size overflow"))
     }
 
     /// Create the shared ring (producer side). `capacity_frames` must be a power
     /// of two. The segment is `shm_unlink`ed when this handle drops.
     pub fn create(name: &str, capacity_frames: u64, frame_floats: u64) -> io::Result<Self> {
-        assert!(capacity_frames.is_power_of_two(), "capacity must be 2^n");
-        let cname = std::ffi::CString::new(name).unwrap();
-        let len = Self::bytes_for(capacity_frames, frame_floats);
+        let len = Self::validate_params(capacity_frames, frame_floats)?;
+        let cname = std::ffi::CString::new(name)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: `cname` is a valid NUL-terminated C string; `O_CREAT | O_EXCL` includes the required `mode_t` argument.
         let fd = unsafe {
             libc::shm_open(cname.as_ptr(), libc::O_CREAT | libc::O_RDWR | libc::O_EXCL, 0o600)
         };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `fd` is a newly created open shm descriptor resized to `len` (`<= isize::MAX`).
         let r = unsafe { libc::ftruncate(fd, len as libc::off_t) };
         if r != 0 {
             let e = io::Error::last_os_error();
+            // SAFETY: `fd` is open and `cname` is a valid C string created above.
             unsafe { libc::close(fd); libc::shm_unlink(cname.as_ptr()); }
             return Err(e);
         }
+        // SAFETY: `fd` is open and sized to `len` bytes; `MAP_SHARED` maps `len` bytes at offset 0.
         let map = unsafe {
             libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
         };
+        // SAFETY: `fd` is open and no longer needed after `mmap`.
         unsafe { libc::close(fd) };
         if map == libc::MAP_FAILED {
             let e = io::Error::last_os_error();
+            // SAFETY: `cname` is a valid C string for the shm segment created above.
             unsafe { libc::shm_unlink(cname.as_ptr()); }
             return Err(e);
         }
         // initialise the header.
         let hdr = map as *mut Header;
+        // SAFETY: `map` is a fresh page-aligned mapping of `len >= size_of::<Header>()` bytes with exclusive creator access.
         unsafe {
             (*hdr).capacity_frames = capacity_frames;
             (*hdr).frame_floats = frame_floats;
             (*hdr).head = AtomicU64::new(0);
             (*hdr).tail = AtomicU64::new(0);
         }
-        let mut ring = Self::from_map(map, len, true, true);
+        let mut ring = Self::from_map(map, len, capacity_frames, frame_floats, true, true);
         ring.owns_shm = Some(cname);
         Ok(ring)
     }
 
     /// Open an existing ring (consumer side, e.g. the jailed effect process).
     pub fn open(name: &str, producer: bool) -> io::Result<Self> {
-        let cname = std::ffi::CString::new(name).unwrap();
+        let cname = std::ffi::CString::new(name)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: `cname` is a valid NUL-terminated C string.
         let fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDWR, 0o600) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -137,26 +185,41 @@ impl Ring {
         // size the mapping from the segment length (ftruncate'd by the creator).
         // fstat works on a POSIX shm fd everywhere; read() does NOT (macOS forbids
         // it), so probe via fstat and read the header out of the mapping itself.
+        // SAFETY: `libc::stat` is a C POD struct; zero-initialization is valid before `fstat`.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is a valid open descriptor and `st` is writable.
         if unsafe { libc::fstat(fd, &mut st) } != 0 {
             let e = io::Error::last_os_error();
+            // SAFETY: `fd` is open.
             unsafe { libc::close(fd) };
             return Err(e);
         }
-        let len = st.st_size as usize;
-        if len < std::mem::size_of::<Header>() {
+        if st.st_size < std::mem::size_of::<Header>() as libc::off_t {
+            // SAFETY: `fd` is open.
             unsafe { libc::close(fd) };
             return Err(io::Error::new(io::ErrorKind::InvalidData, "short header"));
         }
+        let Ok(len) = usize::try_from(st.st_size) else {
+            // SAFETY: `fd` is open.
+            unsafe { libc::close(fd) };
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized ring"));
+        };
+        if len > isize::MAX as usize {
+            // SAFETY: `fd` is open.
+            unsafe { libc::close(fd) };
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized ring"));
+        }
+        // SAFETY: `fd` is open with size `len >= size_of::<Header>()`; `MAP_SHARED` maps `len` bytes.
         let map = unsafe {
             libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
         };
+        // SAFETY: `fd` is open and no longer needed after `mmap`.
         unsafe { libc::close(fd) };
         if map == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Self::header_fits(map, len)?;
-        Ok(Self::from_map(map, len, producer, true))
+        let (cap, ff) = Self::header_fits(map, len)?;
+        Ok(Self::from_map(map, len, cap, ff, producer, true))
     }
 
     /// Create an **anonymous** shared ring (FreeBSD `SHM_ANON`; a memfd on
@@ -172,37 +235,45 @@ impl Ring {
         producer: bool,
     ) -> io::Result<(Self, std::os::fd::OwnedFd)> {
         use std::os::fd::FromRawFd;
-        assert!(capacity_frames.is_power_of_two(), "capacity must be 2^n");
-        let len = Self::bytes_for(capacity_frames, frame_floats);
+        let len = Self::validate_params(capacity_frames, frame_floats)?;
         // A nameless segment shared only by fd-passing.
         #[cfg(target_os = "freebsd")]
+        // SAFETY: `SHM_ANON` creates an anonymous POSIX shared memory object with the provided flags and mode.
         let fd = unsafe { libc::shm_open(libc::SHM_ANON, libc::O_RDWR | libc::O_CREAT, 0o600) };
         #[cfg(target_os = "linux")]
+        // SAFETY: `"lyra-ring"` is a static NUL-terminated C string literal.
         let fd = unsafe { libc::memfd_create(c"lyra-ring".as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `fd` is a valid open descriptor resized to `len`.
         if unsafe { libc::ftruncate(fd, len as libc::off_t) } != 0 {
             let e = io::Error::last_os_error();
+            // SAFETY: `fd` is open.
             unsafe { libc::close(fd) };
             return Err(e);
         }
+        // SAFETY: `fd` is open and sized to `len` bytes.
         let map = unsafe {
             libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0)
         };
         if map == libc::MAP_FAILED {
             let e = io::Error::last_os_error();
+            // SAFETY: `fd` is open.
             unsafe { libc::close(fd) };
             return Err(e);
         }
         let hdr = map as *mut Header;
+        // SAFETY: `map` is a fresh page-aligned mapping of `len >= size_of::<Header>()` bytes.
         unsafe {
             (*hdr).capacity_frames = capacity_frames;
             (*hdr).frame_floats = frame_floats;
             (*hdr).head = AtomicU64::new(0);
             (*hdr).tail = AtomicU64::new(0);
         }
-        Ok((Self::from_map(map, len, producer, true), unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+        // SAFETY: `fd` is a valid open descriptor not owned anywhere else.
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        Ok((Self::from_map(map, len, capacity_frames, frame_floats, producer, true), owned))
     }
 
     #[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
@@ -216,14 +287,21 @@ impl Ring {
     pub fn from_fd(fd: std::os::fd::OwnedFd, producer: bool) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
         let raw = fd.as_raw_fd();
+        // SAFETY: `libc::stat` is a C POD struct; zero-initialization is valid before `fstat`.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `raw` is a valid open descriptor and `st` is writable.
         if unsafe { libc::fstat(raw, &mut st) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let len = st.st_size as usize;
-        if len < std::mem::size_of::<Header>() {
+        if st.st_size < std::mem::size_of::<Header>() as libc::off_t {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "short ring"));
         }
+        let len = usize::try_from(st.st_size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "oversized ring"))?;
+        if len > isize::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized ring"));
+        }
+        // SAFETY: `raw` is open with size `len >= size_of::<Header>()`; `MAP_SHARED` maps `len` bytes.
         let map = unsafe {
             libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, raw, 0)
         };
@@ -231,14 +309,16 @@ impl Ring {
             return Err(io::Error::last_os_error());
         }
         drop(fd); // mapping outlives the fd
-        Self::header_fits(map, len)?;
-        Ok(Self::from_map(map, len, producer, true))
+        let (cap, ff) = Self::header_fits(map, len)?;
+        Ok(Self::from_map(map, len, cap, ff, producer, true))
     }
 
     fn head(&self) -> u64 {
+        // SAFETY: `self.hdr` points to the mapped `Header` valid for the lifetime of `self`.
         unsafe { (*self.hdr).head.load(Ordering::Acquire) }
     }
     fn tail(&self) -> u64 {
+        // SAFETY: `self.hdr` points to the mapped `Header` valid for the lifetime of `self`.
         unsafe { (*self.hdr).tail.load(Ordering::Acquire) }
     }
 
@@ -247,6 +327,7 @@ impl Ring {
     /// consumer must not care (lyra-v1.md §8 test 2).
     #[doc(hidden)]
     pub fn scribble_header(&self, capacity: u64, frame_floats: u64, head: u64, tail: u64) {
+        // SAFETY: `self.hdr` points to the mapped `Header` valid for the lifetime of `self`.
         unsafe {
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*self.hdr).capacity_frames), capacity);
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*self.hdr).frame_floats), frame_floats);
@@ -272,8 +353,9 @@ impl Ring {
     /// which the next frame the producer writes will have.
     pub fn discard(&self) -> u64 {
         debug_assert!(!self.producer);
-        let pos = self.cursor.load(Ordering::Relaxed) + self.readable();
+        let pos = self.cursor.load(Ordering::Relaxed).wrapping_add(self.readable());
         self.cursor.store(pos, Ordering::Relaxed);
+        // SAFETY: `self.hdr` points to the mapped `Header` valid for the lifetime of `self`.
         unsafe { (*self.hdr).tail.store(pos, Ordering::Release) };
         pos
     }
@@ -310,17 +392,21 @@ impl Ring {
         let want = frames.len() as u64 / self.frame_floats;
         let n = want.min(self.writable());
         let head = self.cursor.load(Ordering::Relaxed);
+        let mask = self.capacity - 1;
         for i in 0..n {
-            let slot = ((head + i) % self.capacity) * self.frame_floats;
+            let slot = (head.wrapping_add(i) & mask) * self.frame_floats;
             for c in 0..self.frame_floats {
+                // SAFETY: `slot < capacity * frame_floats` and `c < frame_floats`, so `slot + c` is within the validated mapped sample region (`bytes_for(capacity, frame_floats) <= map_len`).
                 unsafe {
                     *self.data.add((slot + c) as usize) =
                         frames[(i * self.frame_floats + c) as usize];
                 }
             }
         }
-        self.cursor.store(head + n, Ordering::Relaxed);
-        unsafe { (*self.hdr).head.store(head + n, Ordering::Release) };
+        let next_head = head.wrapping_add(n);
+        self.cursor.store(next_head, Ordering::Relaxed);
+        // SAFETY: `self.hdr` points to the mapped `Header` valid for the lifetime of `self`.
+        unsafe { (*self.hdr).head.store(next_head, Ordering::Release) };
         n
     }
 
@@ -331,17 +417,21 @@ impl Ring {
         let want = out.len() as u64 / self.frame_floats;
         let n = want.min(self.readable());
         let tail = self.cursor.load(Ordering::Relaxed);
+        let mask = self.capacity - 1;
         for i in 0..n {
-            let slot = ((tail + i) % self.capacity) * self.frame_floats;
+            let slot = (tail.wrapping_add(i) & mask) * self.frame_floats;
             for c in 0..self.frame_floats {
+                // SAFETY: `slot < capacity * frame_floats` and `c < frame_floats`, so `slot + c` is within the validated mapped sample region (`bytes_for(capacity, frame_floats) <= map_len`).
                 unsafe {
                     out[(i * self.frame_floats + c) as usize] =
                         *self.data.add((slot + c) as usize);
                 }
             }
         }
-        self.cursor.store(tail + n, Ordering::Relaxed);
-        unsafe { (*self.hdr).tail.store(tail + n, Ordering::Release) };
+        let next_tail = tail.wrapping_add(n);
+        self.cursor.store(next_tail, Ordering::Relaxed);
+        // SAFETY: `self.hdr` points to the mapped `Header` valid for the lifetime of `self`.
+        unsafe { (*self.hdr).tail.store(next_tail, Ordering::Release) };
         n
     }
 }
@@ -349,9 +439,11 @@ impl Ring {
 impl Drop for Ring {
     fn drop(&mut self) {
         if self.owns_map {
+            // SAFETY: `self.map` was mapped via `mmap` with length `self.map_len` and is unmapped once here.
             unsafe { libc::munmap(self.map, self.map_len) };
         }
         if let Some(name) = &self.owns_shm {
+            // SAFETY: `name` is a valid C string owned by the creator of the shm segment.
             unsafe { libc::shm_unlink(name.as_ptr()) };
         }
     }
@@ -364,20 +456,23 @@ mod tests {
     /// Build a ring pair over a heap segment (no shm) to test the SPSC algorithm
     /// on host. Producer and consumer share the same backing.
     fn pair(capacity: u64, frame_floats: u64) -> (Ring, Ring, *mut libc::c_void) {
-        let len = Ring::bytes_for(capacity, frame_floats);
+        let len = Ring::bytes_for(capacity, frame_floats).unwrap();
+        // SAFETY: anonymous private mapping for unit test backing.
         let map = unsafe {
             libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
         };
+        assert_ne!(map, libc::MAP_FAILED);
         let hdr = map as *mut Header;
+        // SAFETY: `map` is a freshly allocated anonymous mapping of `len >= size_of::<Header>()` bytes.
         unsafe {
             (*hdr).capacity_frames = capacity;
             (*hdr).frame_floats = frame_floats;
             (*hdr).head = AtomicU64::new(0);
             (*hdr).tail = AtomicU64::new(0);
         }
-        let prod = Ring::from_map(map, len, true, false);
-        let cons = Ring::from_map(map, len, false, false);
+        let prod = Ring::from_map(map, len, capacity, frame_floats, true, false);
+        let cons = Ring::from_map(map, len, capacity, frame_floats, false, false);
         (prod, cons, map)
     }
 
@@ -389,11 +484,13 @@ mod tests {
         let (p, c, m) = pair(8, 1);
         assert_eq!(p.write(&[1.0, 2.0, 3.0]), 3);
         let hdr = m as *mut Header;
+        // SAFETY: `hdr` points to the test mapping kept alive for the test's duration.
         unsafe { (*hdr).tail.store(1_000_000, Ordering::Release) };
         let mut out = [0.0f32; 8];
         assert_eq!(c.read(&mut out), 3, "reads what was written, from its own cursor");
         assert_eq!(&out[..3], &[1.0, 2.0, 3.0]);
         assert_eq!(c.consumed(), 3);
+        // SAFETY: `hdr` points to the test mapping kept alive for the test's duration.
         unsafe { (*hdr).head.store(u64::MAX / 2, Ordering::Release) };
         assert_eq!(c.readable(), 8, "capped at capacity");
         assert_eq!(c.read(&mut out), 8);
@@ -403,12 +500,15 @@ mod tests {
     #[test]
     fn a_header_that_does_not_fit_its_mapping_is_refused() {
         for (cap, ff) in [(3u64, 2u64), (8, 0), (8, 9), (1 << 20, 2)] {
-            let len = Ring::bytes_for(8, 2);
+            let len = Ring::bytes_for(8, 2).unwrap();
+            // SAFETY: anonymous private mapping for unit test backing.
             let map = unsafe {
                 libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
             };
+            assert_ne!(map, libc::MAP_FAILED);
             let hdr = map as *mut Header;
+            // SAFETY: `map` is a valid mapping of `len >= size_of::<Header>()` bytes.
             unsafe { (*hdr).capacity_frames = cap; (*hdr).frame_floats = ff; }
             assert!(Ring::header_fits(map, len).is_err(), "cap {cap} ff {ff}");
         }
@@ -421,9 +521,11 @@ mod tests {
         let (p, _c, m) = pair(8, 1);
         assert_eq!(p.write(&[1.0; 5]), 5);
         let hdr = m as *mut Header;
+        // SAFETY: `hdr` points to the test mapping kept alive for the test's duration.
         unsafe { (*hdr).tail.store(1_000_000, Ordering::Release) };
         assert_eq!(p.writable(), 0, "a tail beyond the head reads as full");
         assert_eq!(p.peer_consumed(), 0);
+        // SAFETY: `hdr` points to the test mapping kept alive for the test's duration.
         unsafe { (*hdr).tail.store(3, Ordering::Release); (*hdr).head.store(0, Ordering::Release) };
         assert_eq!(p.peer_consumed(), 3);
         assert_eq!(p.writable(), 6, "from its own cursor, not the rewritten head");
@@ -490,12 +592,15 @@ mod tests {
     fn concurrent_producer_consumer_lose_no_frames() {
         // the SPSC guarantee: a producer thread and consumer thread streaming
         // 100k frames through a small ring transfer every frame in order.
-        let len = Ring::bytes_for(64, 1);
+        let len = Ring::bytes_for(64, 1).unwrap();
+        // SAFETY: anonymous private mapping for unit test backing.
         let map = unsafe {
             libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0)
         };
+        assert_ne!(map, libc::MAP_FAILED);
         let hdr = map as *mut Header;
+        // SAFETY: `map` is a fresh anonymous mapping of `len >= size_of::<Header>()` bytes.
         unsafe {
             (*hdr).capacity_frames = 64;
             (*hdr).frame_floats = 1;
@@ -505,7 +610,7 @@ mod tests {
         let addr = map as usize;
         let n = 100_000u64;
         let prod = std::thread::spawn(move || {
-            let p = Ring::from_map(addr as *mut libc::c_void, len, true, false);
+            let p = Ring::from_map(addr as *mut libc::c_void, len, 64, 1, true, false);
             let mut i = 0u64;
             while i < n {
                 if p.write(&[i as f32]) == 1 {
@@ -515,7 +620,7 @@ mod tests {
                 }
             }
         });
-        let cons = Ring::from_map(map, len, false, false);
+        let cons = Ring::from_map(map, len, 64, 1, false, false);
         let mut got = 0u64;
         let mut buf = [0.0f32; 1];
         while got < n {
@@ -527,6 +632,16 @@ mod tests {
             }
         }
         prod.join().unwrap();
+        // SAFETY: `map` was mapped in this test with length `len` and all users have joined.
         unsafe { libc::munmap(map, len) };
+    }
+
+    #[test]
+    fn bytes_for_overflow_and_invalid_params_are_rejected() {
+        assert!(Ring::bytes_for(u64::MAX, 2).is_none());
+        assert!(Ring::bytes_for(1 << 62, 8).is_none());
+        assert!(Ring::create("/ring\0nul", 8, 2).is_err());
+        assert!(Ring::create("/ring-zero-ch", 8, 0).is_err());
+        assert!(Ring::open("/ring\0nul", false).is_err());
     }
 }

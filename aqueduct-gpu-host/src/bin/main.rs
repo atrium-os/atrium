@@ -43,6 +43,8 @@
 //!
 //! Logs honour `RUST_LOG`. Default level: `info`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 

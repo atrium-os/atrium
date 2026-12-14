@@ -325,15 +325,30 @@ hand-written special case is a place the next check can be forgotten.
 its library has 101 `unwrap`/`expect` outside tests. A panic aborts the host
 app.
 
-**Fixed (`227919bc7`, `8af6dbe5d` + Wave 2):**
+**Fixed (`227919bc7`, `8af6dbe5d`, Wave 2 `ff4984bf5`, Wave 3):**
 
 - `#![deny(clippy::undocumented_unsafe_blocks)]` enforced across the kernel
   decoders and TCB/daemon crates: `tessera-decode/ffi`, `atrium-ksig` (`ffi`),
-  `atrium-fdpass`, `atrium-fde`, `atrium-klp`, `atrium-liveupd`,
-  `portcullis/{jaild/ffi,portcullis-peer,sockmux,ostiarius,atrium-volumes,opifex,portcullisd}`,
+  `atrium-fdpass`, `atrium-fde`, `atrium-klp`, `atrium-liveupd`, full
+  `portcullis/` workspace (`jaild/ffi`, `portcullis-peer`, `sockmux`,
+  `ostiarius`, `atrium-volumes`, `opifex`, `portcullisd`, `fabrica`,
+  `opifex-catalog`, `portcullis-identity`, `portcullis-ipc`,
+  `portcullis-mounts`, `portcullis-oneshot`, `portcullis-overlay`),
   `atrium-gpu-rs`, `atrium-net`, `arca/{arca-store,arcad,atrium-tpm,arca-courierd}`,
   `frescod`, `sigillum` (+ `sigillum-ui`), `crypta` (`crypta-ctl`,
-  `crypta-engine`, `cryptad`), `aura` (+ `aura_wlan_rs.rs`), and `capsa`.
+  `crypta-engine`, `cryptad`), `aura` (+ `aura_wlan_rs.rs`), `capsa`,
+  `hospes/` workspace, `libatrium`, `lyra-protocol`, `lyra`, `choragus`,
+  `stoa/` workspace, `vinculum/` workspace, `conditor/` workspace,
+  `moderamen`, `memfed`, `memoryd`, `praeco`, `scrinium`, `navigatord`,
+  `dispensator/` workspace, `prelum/` workspace, `limen`, and
+  `aqueduct-gpu-host` (with soundness/bounds/null/reentrancy fixes and
+  regression tests in `portcullis-oneshot`, `portcullis-mounts`, `hospes`,
+  `lyra-protocol`, `lyra`, `libatrium`, `stoad`, `vinculum-hid-wire`,
+  `memoryd`, `dispensatord`, `conditord`, `limen`, `scrinium`, `prelum`, and
+  `aqueduct-gpu-host`).
+- `atrium-gpu-app` updated for `atrium_gir::Function`'s RT fields, unblocking
+  `frescod` core binary clippy verification (`frescod-aqueduct{,-smoke}` still
+  await `ImageCreatePayload.samples`).
 - All 304/304 `atrium-vk-icd` `extern "C" fn` entry points wrapped in
   `catch_unwind` (`ffi_guard_result` returning `VK_ERROR_UNKNOWN` /
   `ffi_guard_or` returning safe defaults).
@@ -341,8 +356,7 @@ app.
 **Open:**
 
 - Enable `clippy::undocumented_unsafe_blocks` on `atrium-vk-icd`'s `unsafe`
-  blocks and the remaining userspace crates (e.g., `hospes`, `navigator-fonts`,
-  `aqueduct-gpu-host`, `portcullis-overlay`).
+  blocks (and `navigator-fonts` or remaining app crates).
 
 ### M6. One 36,480-line C file in the kernel
 

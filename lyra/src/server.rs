@@ -758,6 +758,7 @@ pub fn parse_peers(s: &str) -> io::Result<Vec<u32>> {
 /// Whether a peer uid may connect.
 pub fn peer_allowed(uid: u32, peers: &[u32]) -> bool {
     if peers.is_empty() {
+        // SAFETY: `getuid()` takes no arguments and cannot fail.
         uid == unsafe { libc::getuid() }
     } else {
         peers.contains(&uid)
@@ -926,6 +927,7 @@ fn event_writer(rx: mpsc::Receiver<(u64, FromEngine)>, writer: Writer) {
 /// `CLOCK_MONOTONIC` in ns.
 pub fn monotonic_ns() -> i64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid writable `libc::timespec`.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
 }
@@ -1229,7 +1231,8 @@ fn run_external(engine: &mut Engine, rx: &mpsc::Receiver<Cmd>, ev_tx: &mpsc::Sen
             for (o, m) in out16.iter_mut().zip(&mix) {
                 *o = (m * 32767.0) as i16;
             }
-            let n = put as usize * ch;
+            let n = (put as usize * ch).min(out16.len());
+            // SAFETY: `out16[..n]` is initialized `i16` memory, so reinterpreting `n * 2` bytes as `[u8]` is aligned and in-bounds.
             let bytes = unsafe { std::slice::from_raw_parts(out16.as_ptr() as *const u8, n * 2) };
             let _ = f.write_all(bytes);
         }
@@ -1456,6 +1459,7 @@ pub fn run(cfg: Config) -> ! {
             }
             if let Some(f) = dump.as_mut() {
                 use std::io::Write;
+                // SAFETY: `out` is a valid initialized `[i16]` slice, so reinterpreting its `out.len() * 2` bytes as `[u8]` is aligned and in-bounds.
                 let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 2) };
                 let _ = f.write_all(bytes);
             }
@@ -2128,6 +2132,7 @@ mod tests {
         assert!(parse_peers("_no_such_user_xyz").is_err());
         assert!(peer_allowed(65017, &[65017]));
         assert!(!peer_allowed(1234, &[65017]));
+        // SAFETY: `getuid()` takes no arguments and cannot fail.
         let me = unsafe { libc::getuid() };
         assert!(peer_allowed(me, &[]), "dev mode: own uid only");
         assert!(!peer_allowed(me.wrapping_add(1), &[]));
@@ -2138,6 +2143,7 @@ mod tests {
     fn socket_refuses_untrusted_and_serves_trusted() {
         let dir = std::env::temp_dir().join(format!("lyrad-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
+        // SAFETY: `getuid()` takes no arguments and cannot fail.
         let me = unsafe { libc::getuid() };
         let base = Config { socket: dir.join("a.sock"), peers: vec![me.wrapping_add(1)], rate: 48_000, channels: 2, period_frames: 4, nfrags: 2 };
         let (tx, rx) = mpsc::channel();

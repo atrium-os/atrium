@@ -8,6 +8,7 @@
 //! trips and fuzzing (a hostile stream must fail cleanly), and are bounded.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::io::{self, Write};
 

@@ -18,6 +18,8 @@
 //! (§3.3) ride *inside* an [`envelope::Envelope`]'s payload; the SSP
 //! predictor (§3.4) sits above the ack stream.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod envelope;
 pub mod replay;
 

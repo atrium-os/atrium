@@ -186,8 +186,9 @@ mod tests {
         let c = std::ffi::CString::new("open").unwrap();
         // SAFETY: as in sealed_file.
         let raw = unsafe { libc::memfd_create(c.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        assert!(raw >= 0);
         use std::os::fd::FromRawFd;
-        // SAFETY: a new descriptor nothing else owns.
+        // SAFETY: `raw >= 0` is a newly created descriptor nothing else owns.
         let open = unsafe { OwnedFd::from_raw_fd(raw) };
         assert_eq!(check(&open), Err("not read-only"));
     }

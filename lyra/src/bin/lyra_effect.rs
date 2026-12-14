@@ -26,6 +26,8 @@
 //! usage: lyra-effect <in_ring> <out_ring> [tremolo_hz] [--plugin <path.so>]
 //! `--crash-after <n>` exits after processing n buffers (the isolation gate).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use lyra::node_abi::HostedNode;
 use lyra::ring::Ring;
 use std::path::PathBuf;
@@ -44,6 +46,7 @@ const CH: usize = 2;
 /// cross-build + in-VM run.
 #[cfg(target_os = "freebsd")]
 fn enter_capsicum() -> bool {
+    // SAFETY: `cap_enter()` takes no arguments and transitions this process into Capsicum capability mode.
     unsafe { libc::cap_enter() == 0 }
 }
 #[cfg(not(target_os = "freebsd"))]
@@ -80,8 +83,8 @@ fn main() {
     // Hosted C node, if a plugin was given (the real third-party path); else the
     // built-in tremolo. The C node is dlopen'd HERE, inside the isolated
     // process, so its fault is contained exactly like the built-in crash gate.
-    // SAFETY: this process is the isolation boundary — a fault is contained.
     let mut node = plugin.as_ref().map(|p| {
+        // SAFETY: this process is the isolation boundary — a fault is contained.
         let n = unsafe { HostedNode::load(p, rate as u32, CH as u32) }
             .unwrap_or_else(|e| {
                 eprintln!("lyra-effect: plugin load failed: {e:?}");
@@ -117,6 +120,7 @@ fn main() {
         let n = inr.read(&mut buf) as usize;
         if n == 0 {
             std::hint::spin_loop();
+            // SAFETY: `usleep` pauses the calling thread for 200 us; no pointers involved.
             unsafe { libc::usleep(200) };
             continue;
         }
@@ -150,6 +154,7 @@ fn main() {
         while off < n {
             let w = outr.write(&buf[off * CH..n * CH]) as usize;
             if w == 0 {
+                // SAFETY: `usleep` pauses the calling thread for 200 us; no pointers involved.
                 unsafe { libc::usleep(200) };
             }
             off += w;

@@ -282,6 +282,7 @@ fn stage_workbook(dir: &Path, name: &str, write: impl FnOnce(&mut std::fs::File)
 
 pub(crate) fn random_token() -> io::Result<[u8; 16]> {
     let mut bytes = [0u8; 16];
+    // SAFETY: `bytes` is a 16-byte writable buffer (<= 256 bytes) for `getentropy`.
     if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -297,22 +298,28 @@ pub(crate) fn stage_in<W, T>(folder: &std::fs::File, write: impl FnOnce(&mut std
     let tmp = CString::new(format!(".scrinium-save-{:032x}", u128::from_ne_bytes(nonce))).unwrap();
     // Pin a private directory so a writer in a shared folder cannot replace
     // the staged source entry between copying and publication.
+    // SAFETY: `fd` is an open directory fd and `tmp` is a valid NUL-terminated name.
     if unsafe { libc::mkdirat(fd, tmp.as_ptr(), 0o700) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let result = (|| {
+        // SAFETY: `fd` is an open directory fd and `tmp` is NUL-terminated.
         let raw = unsafe { libc::openat(fd, tmp.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
         if raw < 0 { return Err(io::Error::last_os_error()); }
+        // SAFETY: `raw >= 0` is a newly opened directory descriptor owned exclusively here.
         let stage = unsafe { std::fs::File::from_raw_fd(raw) };
         use std::os::unix::fs::MetadataExt;
         let st = stage.metadata()?;
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
         if st.uid() != unsafe { libc::geteuid() } || st.mode() & 0o077 != 0 {
             return Err(io::Error::other("Workbook staging directory changed"));
         }
         let leaf = c"snapshot";
+        // SAFETY: `stage.as_raw_fd()` is an open directory fd and `leaf` is a NUL-terminated C literal.
         let raw = unsafe { libc::openat(stage.as_raw_fd(), leaf.as_ptr(),
             libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0o600 as libc::c_int) };
         if raw < 0 { return Err(io::Error::last_os_error()); }
+        // SAFETY: `raw >= 0` is a newly created file descriptor owned exclusively here.
         let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
         let saved = (|| {
             let written = write(&mut file)?;
@@ -322,6 +329,7 @@ pub(crate) fn stage_in<W, T>(folder: &std::fs::File, write: impl FnOnce(&mut std
             file.sync_all()?;
             publish(stage.as_raw_fd(), leaf, &file, written)
         })();
+        // SAFETY: `stage` is an open directory fd and `leaf` is a NUL-terminated C literal.
         unsafe { libc::unlinkat(stage.as_raw_fd(), leaf.as_ptr(), 0); }
         let published = saved?;
         // A cross-directory rename changes both directories. On UFS with
@@ -331,6 +339,7 @@ pub(crate) fn stage_in<W, T>(folder: &std::fs::File, write: impl FnOnce(&mut std
         stage.sync_all()?;
         Ok((file, published))
     })();
+    // SAFETY: `fd` is an open directory fd and `tmp` is a NUL-terminated staging name.
     unsafe { libc::unlinkat(fd, tmp.as_ptr(), libc::AT_REMOVEDIR); }
     result
 }
@@ -342,9 +351,11 @@ pub(crate) fn publish_new(stage: std::os::fd::RawFd, from: &std::ffi::CStr, dir:
             fn renameat2(fd1: libc::c_int, from: *const libc::c_char, fd2: libc::c_int, to: *const libc::c_char, flags: libc::c_uint) -> libc::c_int;
         }
         // AT_RENAME_NOREPLACE from FreeBSD 16 sys/fcntl.h.
+        // SAFETY: `stage` and `dir` are open directory fds and `from`/`to` are NUL-terminated C strings.
         unsafe { renameat2(stage, from.as_ptr(), dir, to.as_ptr(), 1) }
     };
     #[cfg(not(target_os = "freebsd"))]
+    // SAFETY: `stage` and `dir` are open directory fds and `from`/`to` are NUL-terminated C strings.
     let rc = unsafe { libc::linkat(stage, from.as_ptr(), dir, to.as_ptr(), 0) };
     if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }

@@ -13,6 +13,8 @@
 //! socket, where praecod (as `_praeco`) spends the press behind each
 //! notification action (tabula.md §5.3).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::process::ExitCode;

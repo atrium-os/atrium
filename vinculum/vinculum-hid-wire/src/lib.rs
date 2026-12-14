@@ -17,6 +17,7 @@
 //! This crate has no dependency on the rest of Vinculum so tactusd can use
 //! it directly.
 #![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use serde::{Deserialize, Serialize};
 
@@ -201,14 +202,21 @@ pub fn send_with_fd(sock: &UnixStream, bytes: &[u8], fd: RawFd) -> std::io::Resu
     let mut iov = libc::iovec { iov_base: bytes.as_ptr() as *mut libc::c_void, iov_len: bytes.len() };
     // SAFETY: CMSG_SPACE is a pure size computation.
     let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-    let mut cbuf = vec![0u8; space];
+    let hdr_sz = std::mem::size_of::<libc::cmsghdr>();
+    let n_hdrs = space.div_ceil(hdr_sz);
+    let mut cbuf: Vec<libc::cmsghdr> = Vec::with_capacity(n_hdrs);
+    // SAFETY: `libc::cmsghdr` is a plain C struct; zero-initialization of `n_hdrs` slots is valid and meets `cmsghdr` alignment.
+    unsafe {
+        std::ptr::write_bytes(cbuf.as_mut_ptr(), 0, n_hdrs);
+        cbuf.set_len(n_hdrs);
+    }
     // SAFETY: an all-zero msghdr is a valid empty header.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf.as_mut_ptr().cast();
     msg.msg_controllen = space as _;
-    // SAFETY: msg_control points at `space` bytes, enough for one cmsg
+    // SAFETY: msg_control points at `n_hdrs * hdr_sz >= space` aligned bytes, enough for one cmsg
     // holding one fd, so CMSG_FIRSTHDR is non-null and its data area holds
     // a RawFd.
     unsafe {
@@ -230,12 +238,19 @@ pub fn send_with_fd(sock: &UnixStream, bytes: &[u8], fd: RawFd) -> std::io::Resu
 }
 
 /// Reads up to `buf.len()` bytes, collecting any fds that arrive (at most
-/// 4 per call; extras are closed).
+/// 4 per call; returns an error if control data is truncated via `MSG_CTRUNC`).
 pub fn recv_with_fd(sock: &UnixStream, buf: &mut [u8]) -> std::io::Result<(usize, Vec<OwnedFd>)> {
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
     // SAFETY: pure size computation.
     let space = unsafe { libc::CMSG_SPACE((4 * std::mem::size_of::<RawFd>()) as u32) } as usize;
-    let mut cbuf = vec![0u8; space];
+    let hdr_sz = std::mem::size_of::<libc::cmsghdr>();
+    let n_hdrs = space.div_ceil(hdr_sz);
+    let mut cbuf: Vec<libc::cmsghdr> = Vec::with_capacity(n_hdrs);
+    // SAFETY: `libc::cmsghdr` is a plain C struct; zero-initialization of `n_hdrs` slots is valid and meets `cmsghdr` alignment.
+    unsafe {
+        std::ptr::write_bytes(cbuf.as_mut_ptr(), 0, n_hdrs);
+        cbuf.set_len(n_hdrs);
+    }
     // SAFETY: an all-zero msghdr is a valid empty header.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
@@ -257,20 +272,31 @@ pub fn recv_with_fd(sock: &UnixStream, buf: &mut [u8]) -> std::io::Result<(usize
     // SAFETY: walking the control buffer the kernel filled, with the
     // CMSG_* macros bounded by msg_controllen.
     unsafe {
+        let ctrl_end = (msg.msg_control as usize).saturating_add(msg.msg_controllen as usize);
         let mut c = libc::CMSG_FIRSTHDR(&msg);
         while !c.is_null() {
             if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                let data = libc::CMSG_DATA(c).cast::<RawFd>();
-                let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
-                for i in 0..count {
-                    let fd = std::ptr::read_unaligned(data.add(i));
-                    #[cfg(target_vendor = "apple")]
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                    fds.push(OwnedFd::from_raw_fd(fd));
+                let base_len = libc::CMSG_LEN(0) as usize;
+                let avail = ctrl_end.saturating_sub(c as usize);
+                let cmsg_len = ((*c).cmsg_len as usize).min(avail);
+                if cmsg_len >= base_len {
+                    let data = libc::CMSG_DATA(c).cast::<RawFd>();
+                    let count = (cmsg_len - base_len) / std::mem::size_of::<RawFd>();
+                    for i in 0..count {
+                        let fd = std::ptr::read_unaligned(data.add(i));
+                        if fd >= 0 {
+                            #[cfg(target_vendor = "apple")]
+                            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                            fds.push(OwnedFd::from_raw_fd(fd));
+                        }
+                    }
                 }
             }
             c = libc::CMSG_NXTHDR(&msg, c);
         }
+    }
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "truncated control message"));
     }
     Ok((n as usize, fds))
 }
@@ -349,7 +375,52 @@ mod tests {
         let mut ours = std::fs::File::from(mine);
         ours.write_all(&packet(ReportHeader { kind: Kind::Input, report_id: 0, ts_ns: 1 }, &[7])).unwrap();
         let mut got = [0u8; 64];
+        // SAFETY: `fds[0]` is a valid open socket fd and `got` has 64 writable bytes.
         let k = unsafe { libc::read(fds[0].as_raw_fd(), got.as_mut_ptr().cast(), got.len()) };
         assert_eq!(k, 11);
+    }
+
+    #[test]
+    fn recv_with_fd_rejects_ctrunc() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (p1, p2) = UnixStream::pair().unwrap();
+        let (p3, p4) = UnixStream::pair().unwrap();
+        let (p5, _) = UnixStream::pair().unwrap();
+        let fds = [
+            p1.as_raw_fd(),
+            p2.as_raw_fd(),
+            p3.as_raw_fd(),
+            p4.as_raw_fd(),
+            p5.as_raw_fd(),
+        ];
+        let payload = [0xAAu8; 1];
+        let mut iov = libc::iovec { iov_base: payload.as_ptr() as *mut libc::c_void, iov_len: 1 };
+        // SAFETY: pure size computation for 5 RawFds.
+        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of_val(&fds) as u32) } as usize;
+        let hdr_sz = std::mem::size_of::<libc::cmsghdr>();
+        let n_hdrs = space.div_ceil(hdr_sz);
+        let mut cbuf: Vec<libc::cmsghdr> = Vec::with_capacity(n_hdrs);
+        // SAFETY: zero-initialized aligned cmsghdr buffer.
+        unsafe {
+            std::ptr::write_bytes(cbuf.as_mut_ptr(), 0, n_hdrs);
+            cbuf.set_len(n_hdrs);
+        }
+        // SAFETY: valid msghdr sending 5 fds so a 4-fd receiver hits MSG_CTRUNC.
+        unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.as_mut_ptr().cast();
+            msg.msg_controllen = space as _;
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(&fds) as u32) as _;
+            std::ptr::copy_nonoverlapping(fds.as_ptr().cast::<u8>(), libc::CMSG_DATA(c), std::mem::size_of_val(&fds));
+            assert_eq!(libc::sendmsg(a.as_raw_fd(), &msg, 0), 1);
+        }
+        let mut buf = [0u8; 16];
+        let err = recv_with_fd(&b, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

@@ -6,6 +6,7 @@
 //! worker (it runs a closed library on attacker bitstreams), so [`Picture::parse`] checks
 //! sizes against the worker's limits before the worker touches a byte.
 #![no_std]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 #[cfg(feature = "std")]
 extern crate std;

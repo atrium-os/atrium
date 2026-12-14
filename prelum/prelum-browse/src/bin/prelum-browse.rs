@@ -13,6 +13,8 @@
 //! §6.7 legacy unicast, development only); its answers carry TTLs of at most
 //! 10 s, so questions are repeated every 5 s.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io;
 use std::net::UdpSocket;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
@@ -37,15 +39,20 @@ fn recv_fds(s: RawFd) -> io::Result<Vec<OwnedFd>> {
     }
     let mut fds = Vec::new();
     // SAFETY: the kernel filled the control buffer; the CMSG macros walk it
-    // within msg_controllen, and each descriptor it carries is now ours.
+    // within msg_controllen, and each valid descriptor it carries is now ours.
     unsafe {
         let mut c = libc::CMSG_FIRSTHDR(&msg);
         while !c.is_null() {
             if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
                 let data = libc::CMSG_DATA(c) as *const RawFd;
-                let n = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
+                let hdr_len = libc::CMSG_LEN(0) as usize;
+                let n = ((*c).cmsg_len as usize).saturating_sub(hdr_len) / std::mem::size_of::<RawFd>();
                 for i in 0..n {
-                    fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
+                    let fd = std::ptr::read_unaligned(data.add(i));
+                    if fd < 0 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "negative SCM_RIGHTS fd"));
+                    }
+                    fds.push(OwnedFd::from_raw_fd(fd));
                 }
             }
             c = libc::CMSG_NXTHDR(&msg, c);

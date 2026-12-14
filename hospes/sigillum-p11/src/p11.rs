@@ -225,6 +225,9 @@ impl Module {
         let mut slots = vec![0 as Ulong; n.min(16) as usize];
         let mut n2 = slots.len() as Ulong;
         check("C_GetSlotList", m.call::<FSlots>(C_GET_SLOT_LIST)(1, slots.as_mut_ptr(), &mut n2))?;
+        if n2 == 0 {
+            return Err(Fail::Driver(DriverError::Gone));
+        }
         m.slot = slots[0];
         Ok(m)
     }
@@ -237,14 +240,16 @@ impl Module {
     }
 
     pub fn token_info(&self) -> Result<TokenInfo, Fail> {
-        // Safety: zeroed CK_TOKEN_INFO is a valid out-parameter.
+        // SAFETY: `TokenInfo` is a `#[repr(C)]` POD struct; all-zero is a valid out-parameter.
         let mut ti: TokenInfo = unsafe { core::mem::zeroed() };
+        // SAFETY: `C_GetTokenInfo` is allow-listed and `&mut ti` points to a valid `TokenInfo`.
         check("C_GetTokenInfo", unsafe { self.call::<FToken>(C_GET_TOKEN_INFO)(self.slot, &mut ti) })?;
         Ok(ti)
     }
 
     fn open(&self) -> Result<Session<'_>, Fail> {
         let mut h: Ulong = 0;
+        // SAFETY: `C_OpenSession` is allow-listed and `&mut h` is a valid out-parameter.
         check("C_OpenSession", unsafe {
             self.call::<FOpen>(C_OPEN_SESSION)(self.slot, CKF_SERIAL_SESSION, core::ptr::null(), core::ptr::null(), &mut h)
         })?;
@@ -309,9 +314,11 @@ impl Module {
             }
             SignScheme::Ecdsa(_) => (Mechanism { kind: CKM_ECDSA, param: core::ptr::null(), param_len: 0 }, digest.to_vec()),
         };
+        // SAFETY: `C_SignInit` is allow-listed; `&mech` (and any `pss` param) remains valid for the call.
         check("C_SignInit", unsafe { self.call::<FSignInit>(C_SIGN_INIT)(s.h, &mech, key) })?;
         let mut sig = vec![0u8; MAX_SIG];
         let mut n = sig.len() as Ulong;
+        // SAFETY: `C_Sign` is allow-listed; `input` and `sig` outlive the call with matching lengths.
         check("C_Sign", unsafe { self.call::<FSign>(C_SIGN)(s.h, input.as_ptr(), input.len() as Ulong, sig.as_mut_ptr(), &mut n) })?;
         if n == 0 || n as usize > sig.len() {
             return Err(Fail::Driver(DriverError::Device));
@@ -321,7 +328,7 @@ impl Module {
     }
 
     pub fn finalize(self) {
-        // Safety: allowed entry 1; no session is open.
+        // SAFETY: `C_FINALIZE` is allow-listed and all sessions have been closed.
         let _ = unsafe { self.call::<F0>(C_FINALIZE)(core::ptr::null()) };
     }
 }
@@ -356,6 +363,7 @@ struct Session<'a> {
 impl Session<'_> {
     fn login(&mut self, pin: &Pin) -> Result<(), Fail> {
         let p = &pin.0;
+        // SAFETY: `C_Login` is allow-listed and `p` is valid for `p.len()` bytes.
         let rv = unsafe { self.m.call::<FLogin>(C_LOGIN)(self.h, CKU_USER, p.as_ptr(), p.len() as Ulong) };
         match rv {
             CKR_OK | CKR_USER_ALREADY_LOGGED_IN => {
@@ -383,10 +391,13 @@ impl Session<'_> {
             t.push(Attribute { kind: CKA_ID, value: id.as_ptr() as *mut c_void, len: id.len() as Ulong });
         }
         let f = &self.m;
+        // SAFETY: `C_FindObjectsInit` is allow-listed; `t` and its referenced `c`/`id` outlive the call.
         check("C_FindObjectsInit", unsafe { f.call::<FFindInit>(C_FIND_OBJECTS_INIT)(self.h, t.as_ptr(), t.len() as Ulong) })?;
         let mut objs = vec![0 as Ulong; max];
         let mut n: Ulong = 0;
+        // SAFETY: `C_FindObjects` is allow-listed; `objs` has capacity `max` and `&mut n` is valid.
         let r = check("C_FindObjects", unsafe { f.call::<FFind>(C_FIND_OBJECTS)(self.h, objs.as_mut_ptr(), max as Ulong, &mut n) });
+        // SAFETY: `C_FindObjectsFinal` is allow-listed and ends the active search on `self.h`.
         let _ = unsafe { f.call::<FSess>(C_FIND_OBJECTS_FINAL)(self.h) };
         r?;
         objs.truncate((n as usize).min(max));
@@ -395,13 +406,16 @@ impl Session<'_> {
 
     /// One attribute's bytes, `None` if the object doesn't have it (or it is sensitive).
     fn attr(&self, o: Ulong, kind: Ulong) -> Result<Option<Vec<u8>>, Fail> {
+        // SAFETY: `C_GetAttributeValue` is allow-listed and `FAttr` matches the PKCS#11 signature.
         let get = unsafe { self.m.call::<FAttr>(C_GET_ATTRIBUTE_VALUE) };
         let mut a = Attribute { kind, value: core::ptr::null_mut(), len: 0 };
+        // SAFETY: Size-query call with `value = null` only populates `a.len`.
         if unsafe { get(self.h, o, &mut a, 1) } != CKR_OK || a.len == UNAVAILABLE || a.len as usize > MAX_ATTR {
             return Ok(None);
         }
         let mut buf = vec![0u8; a.len as usize];
         a.value = buf.as_mut_ptr() as *mut c_void;
+        // SAFETY: `a.value` points to `buf` of `a.len` writable bytes for this call.
         check("C_GetAttributeValue", unsafe { get(self.h, o, &mut a, 1) })?;
         if a.len as usize > buf.len() {
             return Err(Fail::Driver(DriverError::Device));
@@ -436,7 +450,7 @@ impl Session<'_> {
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
-        // Safety: allowed entries; the handle is ours.
+        // SAFETY: `C_Logout` and `C_CloseSession` are allow-listed and `self.h` is an open session handle.
         unsafe {
             if self.logged_in {
                 let _ = self.m.call::<FSess>(C_LOGOUT)(self.h);

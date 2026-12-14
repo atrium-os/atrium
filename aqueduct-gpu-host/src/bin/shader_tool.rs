@@ -52,6 +52,8 @@
 //! `$XDG_CACHE_HOME/atrium/shaders/` when set). Overridden by
 //! `--cache`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};

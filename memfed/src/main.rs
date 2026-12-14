@@ -15,6 +15,8 @@
 //! would kill it) — an over-budget jail is *frozen* at its current use, to converge
 //! down as it shrinks or memoryd reaps, not killed outright.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;

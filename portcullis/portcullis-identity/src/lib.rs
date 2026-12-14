@@ -22,6 +22,8 @@
 //!
 //! The secret is 32 random bytes in a root-only file, created on first use.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;

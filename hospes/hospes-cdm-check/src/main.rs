@@ -18,6 +18,8 @@
 //! It plays the supervisor (control channel) and the decode worker (data channel), so the
 //! comparison covers hospes-proto as well as the host. The store directory defaults to a
 //! fresh one under the temp directory.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};

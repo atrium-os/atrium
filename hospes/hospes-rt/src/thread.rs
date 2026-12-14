@@ -14,11 +14,13 @@ pub struct Thread {
     stack_len: usize,
 }
 
+// SAFETY: Thread uniquely owns its child ThreadState and stack mapping until join.
 unsafe impl Send for Thread {}
 
 extern "C" fn trampoline(p: usize) {
     let st = p as *mut ThreadState;
     crate::trap::thread_start();
+    // SAFETY: spawn initialized st (start, arg, done) before starting this thread and keeps it live until join.
     unsafe {
         let f: Entry = core::mem::transmute((*st).start);
         (*st).result = f((*st).arg);
@@ -39,6 +41,7 @@ pub fn spawn(f: Entry, arg: usize, stack_len: usize) -> sys::R<Thread> {
             return Err(e);
         }
     };
+    // SAFETY: tcb.state is a freshly mapped ThreadState; stack + PAGE..stack + PAGE + stack_len is mapped RW above a guard page.
     unsafe {
         (*tcb.state).start = f as *const () as usize;
         (*tcb.state).arg = arg;
@@ -55,6 +58,7 @@ pub fn spawn(f: Entry, arg: usize, stack_len: usize) -> sys::R<Thread> {
 impl Thread {
     /// The thread's identity (its state pointer), which `pthread_t` carries.
     pub fn into_raw(self) -> *mut ThreadState {
+        // SAFETY: self uniquely owns self.state and transfers ownership to the raw pointer.
         unsafe {
             (*self.state).stack = self.stack;
             (*self.state).stack_len = self.stack_len;
@@ -68,6 +72,7 @@ impl Thread {
 
     /// Wait for the thread to finish and return its result.
     pub fn join(self) -> usize {
+        // SAFETY: self uniquely owns state and stack; once thread_done(v) holds, the child thread has exited.
         unsafe {
             let w = &*(core::ptr::addr_of!((*self.state).done) as *const AtomicU32);
             loop {

@@ -12,6 +12,8 @@
 //! jaild passes the listener to the controller's driver. When the host disconnects, the controller is reset,
 //! so no link outlives the host that knows its keys (§4).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
@@ -281,7 +283,7 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
     // SAFETY: `cred` and `len` are valid for writes of the sizes given; the
     // fd is an open socket owned by `s`.
     let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
-    (r == 0).then_some(cred.uid)
+    (r == 0 && (len as usize) >= std::mem::size_of::<libc::ucred>()).then_some(cred.uid)
 }
 
 #[cfg(not(target_os = "linux"))]

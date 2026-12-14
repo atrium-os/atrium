@@ -28,6 +28,7 @@ pub unsafe fn sc(n: usize, a: [usize; 6]) -> (usize, bool) {
 #[inline(always)]
 pub fn tp() -> usize {
     let v: usize;
+    // SAFETY: Caller has installed a valid TCB whose `%fs:0` word holds its own thread pointer.
     unsafe { asm!("mov {}, fs:0", out(reg) v, options(nostack, readonly, preserves_flags)) };
     v
 }

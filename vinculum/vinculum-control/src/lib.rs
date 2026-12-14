@@ -16,6 +16,7 @@
 //! Addresses are shown to this trusted UI (it is where the user picks a
 //! device), never to apps (§12).
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use serde::{Deserialize, Serialize};
 

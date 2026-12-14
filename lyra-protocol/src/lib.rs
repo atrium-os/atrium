@@ -10,6 +10,8 @@
 //! - [`peer`]   — the kernel's peer uid for a Unix socket.
 //! - [`client`] — the app API: connect, open streams, write samples, events.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod client;
 pub mod clock;
 pub mod device;

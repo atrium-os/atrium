@@ -9,6 +9,7 @@
 //! development backend.
 #![no_std]
 #![allow(clippy::missing_safety_doc)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 extern crate alloc;
 

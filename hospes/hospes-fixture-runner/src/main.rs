@@ -22,6 +22,7 @@
 //! Prints `PASS <name>` or `FAIL <name>: why`; exit status 0 on pass.
 #![no_std]
 #![no_main]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 extern crate alloc;
 use alloc::boxed::Box;
@@ -34,6 +35,10 @@ static mut HOST_DATA: [i32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 static mut __stack_chk_guard_value: usize = 0;
 
 extern "C" fn host_log(msg: *const u8) {
+    if msg.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `msg` is a valid NUL-terminated C string.
     let s = unsafe { hospes_rt::start::cstr(msg) };
     hlog!("fixture: {}", core::str::from_utf8(s).unwrap_or("?"));
 }
@@ -56,6 +61,7 @@ extern "C" fn host_thread_create(f: thread::Entry, arg: usize) -> usize {
     }
 }
 extern "C" fn host_thread_join(h: usize) -> usize {
+    // SAFETY: `h` was returned by `host_thread_create` via `Box::into_raw`.
     unsafe { Box::from_raw(h as *mut thread::Thread) }.join()
 }
 extern "C" fn host_canary() -> usize {
@@ -88,6 +94,7 @@ where
     T: Copy,
 {
     debug_assert_eq!(core::mem::size_of::<T>(), core::mem::size_of::<usize>());
+    // SAFETY: `T` is a `Copy` function pointer whose size equals `usize`.
     unsafe { core::mem::transmute_copy(&p) }
 }
 
@@ -180,6 +187,7 @@ pub fn hospes_main(info: &'static StartInfo) -> i32 {
         }
     };
     let _ = sys::close(fd);
+    // SAFETY: Single-threaded setup before fixture code runs.
     unsafe { __stack_chk_guard_value = tls::canary() };
     if mode == "refuse" {
         return fail(name, format_args!("loaded, but should have been refused"));
@@ -202,10 +210,12 @@ pub fn hospes_main(info: &'static StartInfo) -> i32 {
     if mode == "glibc" {
         hospes_glibc::library_loaded(&lib);
     }
+    // SAFETY: `info.argv` and `info.envp` are valid startup arrays from `_start`.
     unsafe { lib.run_init(info.argc, info.argv, info.envp) };
     match mode {
         "glibc" => {
             let Some(m) = lib.sym("fixture_glibc_main") else { return fail(name, format_args!("no fixture_glibc_main")) };
+            // SAFETY: `fixture_glibc_main` matches `extern "C" fn(i32) -> i32`.
             let m: extern "C" fn(i32) -> i32 = unsafe { core::mem::transmute(m) };
             match m(1) {
                 0 => {
@@ -227,15 +237,18 @@ pub fn hospes_main(info: &'static StartInfo) -> i32 {
         }
         "relro-write" => {
             let Some(t) = lib.sym("fixture_relro_target") else { return fail(name, format_args!("no fixture_relro_target")) };
+            // SAFETY: `fixture_relro_target` matches `extern "C" fn() -> *mut usize`.
             let t: extern "C" fn() -> *mut usize = unsafe { core::mem::transmute(t) };
             let p = t();
             hlog!("writing to RELRO at {:p}; this must fault", p);
+            // SAFETY: Intentional RELRO write test; must trap on read-only RELRO page.
             unsafe { core::ptr::write_volatile(p, 0) };
             fail(name, format_args!("RELRO write did not fault"))
         }
         "text-write" => {
             let Some(t) = lib.sym("fixture_main") else { return fail(name, format_args!("no fixture_main")) };
             hlog!("writing to text at {:#x}; this must fault", t);
+            // SAFETY: Intentional text write test; must trap on RX code page.
             unsafe { core::ptr::write_volatile(t as *mut u8, 0xcc) };
             fail(name, format_args!("text write did not fault"))
         }
@@ -261,6 +274,7 @@ fn set(info: &'static StartInfo, name: &str, user_fd: i32, opts: &load::Options,
         Err(e) => return fail(name, format_args!("load_set: {:?}", e)),
     };
     let _ = (sys::close(dep_fd), sys::close(user_fd));
+    // SAFETY: Single-threaded setup before fixture code runs.
     unsafe { __stack_chk_guard_value = tls::canary() };
     for l in &libs {
         if cxx {
@@ -268,10 +282,12 @@ fn set(info: &'static StartInfo, name: &str, user_fd: i32, opts: &load::Options,
         }
     }
     for l in &libs {
+        // SAFETY: `info.argv` and `info.envp` are valid startup arrays from `_start`.
         unsafe { l.run_init(info.argc, info.argv, info.envp) };
     }
     if cxx {
         let Some(m) = libs[1].sym("fixture_cxx_main") else { return fail(name, format_args!("no fixture_cxx_main")) };
+        // SAFETY: `fixture_cxx_main` matches `extern "C" fn() -> i32`.
         let m: extern "C" fn() -> i32 = unsafe { core::mem::transmute(m) };
         return match m() {
             0 => {
@@ -282,6 +298,7 @@ fn set(info: &'static StartInfo, name: &str, user_fd: i32, opts: &load::Options,
         };
     }
     let Some(m) = libs[1].sym("fixture_main") else { return fail(name, format_args!("no fixture_main")) };
+    // SAFETY: `fixture_main` matches `extern "C" fn() -> i32`.
     let m: extern "C" fn() -> i32 = unsafe { core::mem::transmute(m) };
     match m() {
         0 => {
@@ -307,6 +324,7 @@ fn trap(lib: &Library, name: &str, trapped: bool) -> i32 {
         return fail(name, format_args!("raw mode is the Linux reference run only"));
     }
     let Some(m) = lib.sym("fixture_trap_main") else { return fail(name, format_args!("no fixture_trap_main")) };
+    // SAFETY: `fixture_trap_main` matches `extern "C" fn(i32) -> i32`.
     let m: extern "C" fn(i32) -> i32 = unsafe { core::mem::transmute(m) };
     match m(trapped as i32) {
         0 => {
@@ -319,6 +337,7 @@ fn trap(lib: &Library, name: &str, trapped: bool) -> i32 {
 
 fn run(lib: &Library, name: &str, probe: bool) -> i32 {
     let Some(m) = lib.sym("fixture_main") else { return fail(name, format_args!("no fixture_main")) };
+    // SAFETY: `fixture_main` matches `extern "C" fn() -> i32`.
     let m: extern "C" fn() -> i32 = unsafe { core::mem::transmute(m) };
     let r = m();
     if probe {

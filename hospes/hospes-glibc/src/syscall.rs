@@ -74,6 +74,7 @@ unsafe fn path<'a>(p: *const u8) -> Result<&'a [u8], i32> {
 }
 
 fn openat(dirfd: i32, p: *const u8, flags: usize) -> Result<usize, i32> {
+    // SAFETY: `path` validates non-null, stops at NUL or `PATH_MAX`, and returns a bounded slice.
     let path = unsafe { path(p)? };
     // Only absolute paths name anything; a relative one would need a directory we never
     // gave out.
@@ -88,9 +89,13 @@ fn read(fd: i32, buf: *mut u8, len: usize) -> Result<usize, i32> {
     if !vfs::is_virtual(fd) {
         return Err(abi::EBADF);
     }
-    if buf.is_null() && len != 0 {
+    if len == 0 {
+        return Ok(0);
+    }
+    if buf.is_null() {
         return Err(abi::EFAULT);
     }
+    // SAFETY: `buf` is non-null and `len > 0` is capped at `isize::MAX`; caller owns the guest buffer.
     let out = unsafe { core::slice::from_raw_parts_mut(buf, len.min(isize::MAX as usize)) };
     vfs::read(fd, out)
 }
@@ -120,6 +125,7 @@ fn rt_sigaction(sig: i32, act: usize, old: *mut KSigAction, setsize: usize) -> R
     }
     if !old.is_null() {
         let v = query(sig);
+        // SAFETY: `old` is non-null and points to a caller-supplied `KSigAction` buffer.
         unsafe { old.write(v) };
     }
     Ok(0)
@@ -240,5 +246,15 @@ mod tests {
         assert_eq!(to_freebsd(16), None);
         assert_eq!(to_freebsd(34), None);
         assert_eq!(flags_to_linux(0x40 | 0x2), 0x4 | 0x1000_0000);
+    }
+
+    #[test]
+    fn zero_len_null_read_is_safe() {
+        let p = b"/proc/net/unix\0";
+        let fd = call(nr::OPENAT, [AT_FDCWD as isize as usize, p.as_ptr() as usize, 0, 0, 0, 0]);
+        assert!(fd >= vfs::FD_BASE as isize);
+        assert_eq!(call(nr::READ, [fd as usize, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(nr::READ, [fd as usize, 0, 16, 0, 0, 0]), -(abi::EFAULT as isize));
+        assert_eq!(call(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]), 0);
     }
 }

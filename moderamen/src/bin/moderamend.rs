@@ -1,5 +1,7 @@
 //! `moderamend` — unprivileged Focus Lease coordinator daemon (`docs/spec/game-mode.md` §2).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;

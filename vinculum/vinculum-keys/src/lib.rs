@@ -13,6 +13,7 @@
 //! memory, since the controller asks for keys without time for a round
 //! trip; new bonds are stored at once and removed bonds deleted (§9).
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 mod file;
 mod record;

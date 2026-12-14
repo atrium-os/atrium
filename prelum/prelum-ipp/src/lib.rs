@@ -3,6 +3,7 @@
 //! pinned in [`tls`]); [`worker`] is the jailed process's loop.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 mod auth;
 pub mod conn;

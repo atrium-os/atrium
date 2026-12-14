@@ -1,6 +1,8 @@
 //! `atrium-install-tui` library: typed Aqueduct `CLASS_INSTALLER = 22` client,
 //! unattended JSON installer runner, and human-readable console formatters.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::Duration;

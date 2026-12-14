@@ -17,6 +17,8 @@
 //!
 //! The files come from the caller (the system fetches them through Nuntius). Nothing from
 //! the package or the library is run.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use hospes_install::{apt, check_library, extract_cdm, install, Error};
 use std::path::Path;
 use std::process::ExitCode;

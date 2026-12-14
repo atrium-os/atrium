@@ -3,6 +3,8 @@
 //! jaild in Atrium: [`jail`]), [`store`] keeps saved printers, [`nearby`]
 //! finds printers on the LAN.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod daemon;
 #[cfg(target_os = "freebsd")]
 pub mod jail;

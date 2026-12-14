@@ -22,6 +22,8 @@
 //!   choragusd --demo
 //!       The policy layer on its own: ducking, hotplug, the privacy check.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use choragus::capability::{check, Access, Capability, Grant};
 use choragus::daemon::{self, Config};
 use choragus::grant::GrantStore;

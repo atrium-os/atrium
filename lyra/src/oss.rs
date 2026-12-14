@@ -186,11 +186,16 @@ impl OssSink {
     /// so a bit-perfect device answers with its own depth and a converting
     /// one keeps 24 bits of the mix. Feed it with [`OssSink::write_f32`].
     pub fn open_as(rate_hz: u32, channels: u32, frag_frames: u32, nfrags: u32, want: Format) -> io::Result<Self> {
+        if rate_hz == 0 || channels == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero rate or channels"));
+        }
+        // SAFETY: `"/dev/dsp"` is a static NUL-terminated C string literal.
         let fd = unsafe { libc::open(c"/dev/dsp".as_ptr(), libc::O_WRONLY) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         let mut sink = OssSink {
+            // SAFETY: `fd` is a valid non-negative descriptor newly returned by `open`.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             rate_hz,
             channels,
@@ -201,7 +206,7 @@ impl OssSink {
         // fragment first (latency), then format, channels, rate. Each ioctl
         // writes back the granted value; we require the device accept ours
         // exactly (bit-perfect — no silent feeder conversion).
-        let frag_bytes = (frag_frames * channels * 2).max(64);
+        let frag_bytes = frag_frames.saturating_mul(channels).saturating_mul(2).max(64);
         // SETFRAGMENT arg: (max_count << 16) | log2(bytes). max_count bounds the
         // total buffer = the latency; the device may grant fewer.
         let sz_sel = (31 - (frag_bytes.max(1)).leading_zeros()) as i32;
@@ -228,6 +233,7 @@ impl OssSink {
     }
 
     fn set(&self, req: u64, mut val: i32) -> io::Result<i32> {
+        // SAFETY: `self.fd` is an open OSS DSP fd; `req` expects a pointer to a single `c_int`.
         let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), req, &mut val) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -262,6 +268,7 @@ impl OssSink {
     pub fn card_name(&self) -> Option<String> {
         let mut info = [0u8; OSS_AUDIOINFO_LEN];
         info[..4].copy_from_slice(&(-1i32).to_ne_bytes()); // dev -1: this device
+        // SAFETY: `self.fd` is an open OSS DSP fd and `info` has `OSS_AUDIOINFO_LEN` writable bytes matching `SNDCTL_AUDIOINFO`.
         let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), SNDCTL_AUDIOINFO, info.as_mut_ptr()) };
         if rc != 0 {
             return None;
@@ -280,6 +287,7 @@ impl OssSink {
             encode_s16(samples, self.format, &mut wide);
             return self.write_bytes(&wide);
         }
+        // SAFETY: `samples` is a valid initialized `[i16]` slice; reinterpreting its `size_of_val(samples)` bytes as `[u8]` is aligned and within bounds.
         let bytes = unsafe {
             std::slice::from_raw_parts(samples.as_ptr() as *const u8, std::mem::size_of_val(samples))
         };
@@ -297,6 +305,7 @@ impl OssSink {
     fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
         let mut off = 0;
         while off < bytes.len() {
+            // SAFETY: `self.fd` is open and `bytes[off..]` has at least `bytes.len() - off` readable bytes.
             let n = unsafe {
                 libc::write(
                     self.fd.as_raw_fd(),
@@ -317,12 +326,13 @@ impl OssSink {
     /// and the measured-drift resampler (§4): `actual_rate = Δframes / Δmonotonic`.
     pub fn played_frames(&self) -> io::Result<u64> {
         let mut ci = CountInfo::default();
+        // SAFETY: `self.fd` is an open OSS DSP fd and `ci` matches `SNDCTL_DSP_GETOPTR`'s `CountInfo` layout.
         let rc =
             unsafe { libc::ioctl(self.fd.as_raw_fd(), SNDCTL_DSP_GETOPTR, &mut ci) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(ci.bytes as u64 / self.frame_bytes as u64)
+        Ok(ci.bytes.max(0) as u64 / self.frame_bytes as u64)
     }
 
     /// Total play underruns since the last call (`SNDCTL_DSP_GETERROR`) — the
@@ -331,18 +341,20 @@ impl OssSink {
     /// one does not. (GETERROR is consume-on-read in OSS v4.)
     pub fn play_underruns(&self) -> io::Result<u32> {
         let mut ei = AudioErrInfo::default();
+        // SAFETY: `self.fd` is an open OSS DSP fd and `ei` matches `SNDCTL_DSP_GETERROR`'s `AudioErrInfo` layout.
         let rc =
             unsafe { libc::ioctl(self.fd.as_raw_fd(), SNDCTL_DSP_GETERROR, &mut ei) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(ei.play_underruns as u32)
+        Ok(ei.play_underruns.max(0) as u32)
     }
 
     /// Block until every queued frame has played, then reset (`SNDCTL_DSP_SYNC`).
     /// Called at shutdown so closing the fd does not abort the buffer mid-play
     /// (the source of the stop-time crackle).
     pub fn drain(&self) -> io::Result<()> {
+        // SAFETY: `self.fd` is an open OSS DSP fd; `SNDCTL_DSP_SYNC` is `_IO` taking no pointer argument.
         let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), SNDCTL_DSP_SYNC) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -354,12 +366,13 @@ impl OssSink {
     /// (`SNDCTL_DSP_GETODELAY`) — the headroom before underrun.
     pub fn delay_frames(&self) -> io::Result<u64> {
         let mut bytes: i32 = 0;
+        // SAFETY: `self.fd` is an open OSS DSP fd and `&mut bytes` is a writable `c_int` matching `SNDCTL_DSP_GETODELAY`.
         let rc =
             unsafe { libc::ioctl(self.fd.as_raw_fd(), SNDCTL_DSP_GETODELAY, &mut bytes) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(bytes as u64 / self.frame_bytes as u64)
+        Ok(bytes.max(0) as u64 / self.frame_bytes as u64)
     }
 }
 
@@ -374,12 +387,15 @@ pub struct HwVolume {
 impl HwVolume {
     /// The mixer, if it has a master level.
     pub fn open() -> Option<HwVolume> {
+        // SAFETY: `"/dev/mixer"` is a static NUL-terminated C string literal.
         let fd = unsafe { libc::open(c"/dev/mixer".as_ptr(), libc::O_RDWR) };
         if fd < 0 {
             return None;
         }
+        // SAFETY: `fd` is a valid non-negative descriptor newly returned by `open`.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut mask: i32 = 0;
+        // SAFETY: `fd` is an open OSS mixer fd and `&mut mask` is a writable `c_int` matching `SOUND_MIXER_READ_DEVMASK`.
         let rc = unsafe { libc::ioctl(fd.as_raw_fd(), SOUND_MIXER_READ_DEVMASK, &mut mask) };
         (rc == 0 && mask & SOUND_MASK_VOLUME != 0).then_some(HwVolume { fd })
     }
@@ -387,6 +403,7 @@ impl HwVolume {
     /// Set the level, 0 to 1 (both channels).
     pub fn set(&self, volume: f32) -> io::Result<()> {
         let mut v = level(volume);
+        // SAFETY: `self.fd` is an open OSS mixer fd and `&mut v` is a writable `c_int` matching `SOUND_MIXER_WRITE_VOLUME`.
         let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), SOUND_MIXER_WRITE_VOLUME, &mut v) };
         if rc != 0 {
             return Err(io::Error::last_os_error());

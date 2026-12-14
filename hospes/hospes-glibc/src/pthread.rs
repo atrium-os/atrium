@@ -51,9 +51,11 @@ struct Start2 {
 /// Runs the library's start function, then its key destructors (POSIX: up to four rounds
 /// while values remain).
 extern "C" fn start_wrapper(p: usize) -> usize {
+    // SAFETY: `pthread_create` allocated `Start2` with `Box::into_raw` and passed it to `thread::spawn`.
     let b = unsafe { alloc::boxed::Box::from_raw(p as *mut Start2) };
     let r = (b.f)(b.arg);
     drop(b);
+    // SAFETY: Running on this thread's own `ThreadState` before exiting.
     unsafe { run_key_destructors() };
     r as usize
 }
@@ -68,14 +70,19 @@ fn reap_detached() {
             continue;
         }
         let st = p as *mut tls::ThreadState;
+        // SAFETY: `st` stays live in `DETACHED` until we atomically claim it with `compare_exchange` below.
         let done = unsafe { &*(core::ptr::addr_of!((*st).done) as *const AtomicU32) };
         if sys::thread_done(done.load(Ordering::Acquire)) && slot.compare_exchange(p, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            // SAFETY: Claimed slot uniquely owns `st`, and `thread_done` confirms the child thread exited.
             unsafe { thread::Thread::from_raw(st).join() };
         }
     }
 }
 
 pub unsafe extern "C" fn pthread_create(t: *mut usize, attr: *const c_void, f: Start, arg: *mut c_void) -> i32 {
+    if t.is_null() {
+        return abi::EINVAL;
+    }
     reap_detached();
     let (detached, stack) = if attr.is_null() {
         (false, 0)
@@ -208,6 +215,7 @@ fn lock_slow(w: &AtomicU32) {
         core::hint::spin_loop();
     }
     while w.swap(2, Ordering::Acquire) != 0 {
+        // SAFETY: `w` points to a valid 4-byte aligned `AtomicU32` futex word for the call duration.
         unsafe { sys::futex_wait(w.as_ptr(), 2) };
     }
 }
@@ -259,6 +267,7 @@ pub unsafe extern "C" fn pthread_mutex_unlock(m: *mut u8) -> i32 {
 }
 fn unlock_word(w: &AtomicU32) {
     if w.swap(0, Ordering::Release) == 2 {
+        // SAFETY: `w` points to a valid 4-byte aligned `AtomicU32` futex word.
         unsafe { sys::futex_wake(w.as_ptr(), 1) };
     }
 }
@@ -501,6 +510,9 @@ static NEXT_KEY: AtomicU32 = AtomicU32::new(0);
 static DTORS: [core::sync::atomic::AtomicUsize; KEYS] = [const { core::sync::atomic::AtomicUsize::new(0) }; KEYS];
 
 pub unsafe extern "C" fn pthread_key_create(k: *mut u32, dtor: Option<extern "C" fn(*mut c_void)>) -> i32 {
+    if k.is_null() {
+        return abi::EINVAL;
+    }
     let n = NEXT_KEY.fetch_add(1, Ordering::AcqRel);
     if n as usize >= KEYS {
         NEXT_KEY.store(KEYS as u32, Ordering::Release);
@@ -544,6 +556,9 @@ unsafe fn run_key_destructors() {
 }
 
 pub unsafe extern "C" fn pthread_setname_np(t: usize, name: *const u8) -> i32 {
+    if t == 0 || name.is_null() {
+        return abi::EINVAL;
+    }
     let n = crate::mem::strlen(name);
     if n > 15 {
         return abi::ERANGE;
@@ -555,6 +570,9 @@ pub unsafe extern "C" fn pthread_setname_np(t: usize, name: *const u8) -> i32 {
     0
 }
 pub unsafe extern "C" fn pthread_getname_np(t: usize, buf: *mut u8, len: usize) -> i32 {
+    if t == 0 || buf.is_null() {
+        return abi::EINVAL;
+    }
     let st = t as *mut tls::ThreadState;
     let src = core::ptr::addr_of!((*st).shim[NAME]) as *const u8;
     let n = crate::mem::strlen(src).min(15);
@@ -598,11 +616,14 @@ mod tests {
         m
     }
     struct P(*mut u8);
+    // SAFETY: Test synchronizes all accesses to the pointed-to mutex/condvar across threads.
     unsafe impl Send for P {}
+    // SAFETY: Test synchronizes all accesses to the pointed-to mutex/condvar across threads.
     unsafe impl Sync for P {}
     /// trylock from another thread (and release it if it got it).
     fn other_trylock(m: *mut u8) -> i32 {
         let p = P(m);
+        // SAFETY: `p.0` points to a heap-allocated `M` kept alive until `join()`.
         std::thread::spawn(move || unsafe {
             let p = p;
             let r = pthread_mutex_trylock(p.0);
@@ -620,6 +641,7 @@ mod tests {
     fn plain_mutex_excludes_others() {
         let mut m = with_kind(0);
         let p = m.0.as_mut_ptr();
+        // SAFETY: `m` is a properly aligned heap-allocated `pthread_mutex_t` buffer live for the test.
         unsafe {
             assert_eq!(pthread_mutex_lock(p), 0);
             assert_eq!(pthread_mutex_trylock(p), abi::EBUSY);
@@ -635,6 +657,7 @@ mod tests {
     fn recursive_mutex_relocks_and_counts() {
         let mut m = with_kind(abi::PTHREAD_MUTEX_RECURSIVE);
         let p = m.0.as_mut_ptr();
+        // SAFETY: `m` is a properly aligned heap-allocated recursive `pthread_mutex_t` buffer live for the test.
         unsafe {
             assert_eq!(pthread_mutex_lock(p), 0);
             assert_eq!(pthread_mutex_lock(p), 0);
@@ -653,6 +676,7 @@ mod tests {
     fn errorcheck_mutex_reports_misuse() {
         let mut m = with_kind(abi::PTHREAD_MUTEX_ERRORCHECK);
         let p = m.0.as_mut_ptr();
+        // SAFETY: `m` is a properly aligned heap-allocated error-check `pthread_mutex_t` buffer live for the test.
         unsafe {
             assert_eq!(pthread_mutex_unlock(p), abi::EPERM);
             assert_eq!(pthread_mutex_lock(p), 0);
@@ -669,6 +693,7 @@ mod tests {
         let mut mx = with_kind(abi::PTHREAD_MUTEX_RECURSIVE);
         let mut cv = Box::new(M([0; abi::SIZEOF_PTHREAD_MUTEX_T]));
         let (p, c) = (mx.0.as_mut_ptr(), cv.0.as_mut_ptr());
+        // SAFETY: `mx` and `cv` are heap-allocated, aligned buffers live until `t.join()` completes.
         unsafe {
             assert_eq!(pthread_mutex_lock(p), 0);
             assert_eq!(pthread_mutex_lock(p), 0);

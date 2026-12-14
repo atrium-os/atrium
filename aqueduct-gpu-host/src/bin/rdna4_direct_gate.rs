@@ -8,6 +8,8 @@
 //!   5. Descriptor-Table ABI (10 SSBOs -> descriptor_table == true, 256 u32s) — exact
 //!   6. Direct Hardware Graphics Triangle (interpolated vertex color, 8x8 RGBA8 + clear + readback)
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use anyhow::{bail, ensure, Context, Result};
 use aqueduct::Connection;
 use aqueduct_gpu::frame::{BindVertexBufCmd, DispatchCmd, DrawCmd, SetViewportCmd};

@@ -1125,10 +1125,11 @@ mod freebsd_impl {
             let got = unsafe { libc::getfsstat(stats.as_mut_ptr(), bufsize, libc::MNT_NOWAIT) };
             if got > 0 {
                 for s in &stats[..(got as usize).min(n)] {
-                    // SAFETY: f_mntfromname and f_mntonname are NUL-terminated char arrays.
+                    // SAFETY: `f_mntfromname` is a kernel-populated NUL-terminated char array.
                     let from = unsafe { CStr::from_ptr(s.f_mntfromname.as_ptr()) }
                         .to_string_lossy()
                         .into_owned();
+                    // SAFETY: `f_mntonname` is a kernel-populated NUL-terminated char array.
                     let on = unsafe { CStr::from_ptr(s.f_mntonname.as_ptr()) }
                         .to_string_lossy()
                         .into_owned();

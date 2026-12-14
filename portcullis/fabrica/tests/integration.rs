@@ -2891,8 +2891,9 @@ fn freebsd_jail_runner_mock_jaild_lifecycle_keep_work_and_timeout_teardown() {
                                 let mut pfds = [0i32; 2];
                                 // SAFETY: stack array of 2 i32s.
                                 assert_eq!(unsafe { libc::pipe(pfds.as_mut_ptr()) }, 0);
-                                // SAFETY: pipe succeeded.
+                                // SAFETY: pipe succeeded (`pfds[0]` is a fresh read fd).
                                 let pd_r = unsafe { OwnedFd::from_raw_fd(pfds[0]) };
+                                // SAFETY: pipe succeeded (`pfds[1]` is a fresh write fd).
                                 let pd_w = unsafe { OwnedFd::from_raw_fd(pfds[1]) };
 
                                 if matches!(mode, MockMode::Success) {
@@ -3384,8 +3385,9 @@ fn freebsd_jail_runner_exit_status_missing_procdesc_remove_failure_and_cmake_ins
                             let mut pfds = [0i32; 2];
                             // SAFETY: stack array of 2 i32s.
                             assert_eq!(unsafe { libc::pipe(pfds.as_mut_ptr()) }, 0);
-                            // SAFETY: pipe succeeded.
+                            // SAFETY: pipe succeeded (`pfds[0]` is a fresh read fd).
                             let pd_r = unsafe { OwnedFd::from_raw_fd(pfds[0]) };
+                            // SAFETY: pipe succeeded (`pfds[1]` is a fresh write fd).
                             let mut pd_w = fs::File::from(unsafe { OwnedFd::from_raw_fd(pfds[1]) });
                             if matches!(mode, FaultMode::NonZeroExit) {
                                 // Write non-zero exit status 42 into mock procdesc pipe.
@@ -3575,8 +3577,9 @@ strip = false
                 let mut pfds = [0i32; 2];
                 // SAFETY: stack array of 2 i32s.
                 assert_eq!(unsafe { libc::pipe(pfds.as_mut_ptr()) }, 0);
-                // SAFETY: pipe succeeded.
+                // SAFETY: pipe succeeded (`pfds[0]` is a fresh read fd).
                 let pd_r = unsafe { OwnedFd::from_raw_fd(pfds[0]) };
+                // SAFETY: pipe succeeded (`pfds[1]` is a fresh write fd).
                 let pd_w = unsafe { OwnedFd::from_raw_fd(pfds[1]) };
                 drop(pd_w);
                 let resp = JaildResponse::JailCreated {

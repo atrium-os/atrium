@@ -1288,6 +1288,7 @@ fn regular_file_size(fd: &OwnedFd) -> Option<u64> {
     if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
         return None;
     }
+    // SAFETY: `fstat` returned 0, so `stat` is fully initialized.
     let stat = unsafe { stat.assume_init() };
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
         return None;

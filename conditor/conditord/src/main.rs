@@ -1,5 +1,7 @@
 //! `conditord` — privileged live-media-only Atrium OS installer daemon (`CLASS_INSTALLER = 22`).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;

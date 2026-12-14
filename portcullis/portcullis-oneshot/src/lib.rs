@@ -36,6 +36,8 @@
 //! descriptor, which is how this crate waits for the worker and learns its real
 //! exit status. Root callers are refused: a worker never runs as uid 0.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -639,16 +641,35 @@ const JAILD_SOCK: &str = "/var/run/atrium/jaild.sock";
 /// The caller's user, as the jail will run it.
 struct PwEntry { uid: u32, gid: u32, home: String }
 
+/// Convert a NUL-terminated `passwd` string pointer to `String`, returning
+/// `None` if `ptr` is null.
+///
+/// # Safety
+/// If non-null, `ptr` must point to a valid NUL-terminated C string alive for
+/// the duration of this call (e.g. inside the buffer passed to `getpw*_r`).
+unsafe fn cstr_opt(ptr: *const libc::c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: checked non-null above, and caller guarantees valid NUL-terminated C string.
+    Some(unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+}
+
 fn passwd_entry(user: &str) -> Option<PwEntry> {
     let cuser = std::ffi::CString::new(user).ok()?;
+    // SAFETY: `libc::passwd` is a C POD struct; zero-initialization is valid before `getpwnam_r`.
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0 as libc::c_char; 4096];
     let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `cuser` is NUL-terminated, `pwd` and `result` are valid stack pointers,
+    // and `buf` is writable for `buf.len()` bytes.
     let r = unsafe {
         libc::getpwnam_r(cuser.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result)
     };
     if r != 0 || result.is_null() { return None }
-    let home = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }.to_string_lossy().into_owned();
+    // SAFETY: `getpwnam_r` succeeded with non-null `result`, so `pwd.pw_dir` is either
+    // null or points to a NUL-terminated string in `buf`.
+    let home = unsafe { cstr_opt(pwd.pw_dir) }?;
     Some(PwEntry { uid: pwd.pw_uid, gid: pwd.pw_gid, home })
 }
 
@@ -665,12 +686,16 @@ fn clean_env(pw: &PwEntry) -> Vec<jaild::protocol::EnvPair> {
 }
 
 fn passwd_name(uid: u32) -> Option<String> {
+    // SAFETY: `libc::passwd` is a C POD struct; zero-initialization is valid before `getpwuid_r`.
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0 as libc::c_char; 4096];
     let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `pwd` and `result` are valid stack pointers, and `buf` is writable for `buf.len()` bytes.
     let r = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
     if r != 0 || result.is_null() { return None }
-    Some(unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_string_lossy().into_owned())
+    // SAFETY: `getpwuid_r` succeeded with non-null `result`, so `pwd.pw_name` is either
+    // null or points to a NUL-terminated string in `buf`.
+    unsafe { cstr_opt(pwd.pw_name) }
 }
 
 /// Translate the build's capability mounts into jaild's. ★ Anything jaild's
@@ -809,6 +834,9 @@ fn run_via_jaild(req: &jaild::protocol::Request, stdio: Option<[std::os::fd::Own
     };
     // Owned at once, so every path below closes what jaild handed over.
     let mut got: Vec<OwnedFd> = got.into_iter()
+        .filter(|&fd| fd >= 0)
+        // SAFETY: `jaild::client::Client::send_with_fds` returns valid newly-received
+        // non-negative `SCM_RIGHTS` file descriptors converted from `OwnedFd`.
         .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }).collect();
     match resp {
         Response::JailCreated(r) if r.procdesc_attached => {
@@ -839,16 +867,22 @@ fn run_via_jaild(req: &jaild::protocol::Request, stdio: Option<[std::os::fd::Own
 #[cfg(target_os = "freebsd")]
 fn wait_procdesc(pd: &std::os::fd::OwnedFd) -> std::io::Result<i32> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
     let kq = unsafe { libc::kqueue() };
     if kq < 0 { return Err(std::io::Error::last_os_error()) }
+    // SAFETY: `kq >= 0` was just returned as a fresh kqueue fd by `libc::kqueue()`.
     let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+    // SAFETY: `libc::kevent` is a C POD struct; zero-initialization is valid before setting fields.
     let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
     ev.ident = pd.as_raw_fd() as usize;
     ev.filter = libc::EVFILT_PROCDESC;
     ev.flags = libc::EV_ADD | libc::EV_ONESHOT;
     ev.fflags = libc::NOTE_EXIT;
     loop {
+        // SAFETY: `libc::kevent` is a C POD struct; zero-initialization is valid for output buffer.
         let mut out: libc::kevent = unsafe { std::mem::zeroed() };
+        // SAFETY: `kq` is a valid kqueue fd, `ev` points to 1 valid `kevent`,
+        // `out` points to writable space for 1 `kevent`, and timeout is null (block).
         let n = unsafe { libc::kevent(kq.as_raw_fd(), &ev, 1, &mut out, 1, std::ptr::null()) };
         if n < 0 {
             let e = std::io::Error::last_os_error();
@@ -1042,6 +1076,15 @@ fn teardown(jail_path: &Path, jail_name: &str) {
 #[cfg(test)]
 mod limit_tests {
     use super::*;
+
+    #[test]
+    fn cstr_opt_handles_null_and_valid_cstrs() {
+        // SAFETY: passing null is explicitly permitted by `cstr_opt`.
+        assert_eq!(unsafe { cstr_opt(std::ptr::null()) }, None);
+        let c = std::ffi::CString::new("/home/alice").unwrap();
+        // SAFETY: `c` is a valid NUL-terminated string alive across the call.
+        assert_eq!(unsafe { cstr_opt(c.as_ptr()) }.as_deref(), Some("/home/alice"));
+    }
 
     #[test]
     fn reported_identity_must_match_the_passwd_record_used_for_jaild() {

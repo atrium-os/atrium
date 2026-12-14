@@ -18,6 +18,7 @@
 #![no_std]
 #![cfg_attr(target_arch = "aarch64", feature(f128))]
 #![allow(clippy::missing_safety_doc, non_upper_case_globals, non_snake_case)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 extern crate alloc;
 #[cfg(test)]
@@ -52,6 +53,7 @@ const BASE: &str = "GLIBC_2.17";
 
 /// Set the calling thread's errno (Linux numbering).
 pub(crate) fn set_errno(e: i32) {
+    // SAFETY: `errno_ptr()` returns a valid, thread-local `*mut i32` for the calling thread.
     unsafe { *errno_ptr() = e };
 }
 
@@ -59,6 +61,7 @@ pub(crate) fn set_errno(e: i32) {
 /// on std threads with no Hospes control block) a thread-local of the test's.
 #[cfg(not(test))]
 pub(crate) fn errno_ptr() -> *mut i32 {
+    // SAFETY: Every Hospes thread has an installed ThreadState returned by `tls::current()`.
     unsafe { core::ptr::addr_of_mut!((*hospes_rt::tls::current()).errno) }
 }
 #[cfg(test)]
@@ -618,7 +621,7 @@ pub fn library_loaded(lib: &hospes_rt::load::Library) {
     }
     if let Some((hdr, _)) = lib.img.eh_frame_hdr {
         if lo < hi {
-            unwind::register(lo, hi, lib.base, lib.base + hdr as usize);
+            unwind::register(lo, hi, lib.base, lib.base.wrapping_add(hdr as usize));
         }
     }
     vfs::set_library(lib);

@@ -118,6 +118,7 @@ mod tests {
 
     #[test]
     fn development_mode_trusts_the_hello_only_without_a_registry() {
+        // SAFETY: `getuid()` takes no arguments and cannot fail.
         let v = resolve(unsafe { libc::getuid() }, "org.atrium.player", None, false, ALL, grant).unwrap();
         assert_eq!((v.app_id.as_str(), v.caps), ("org.atrium.player", CAP_AUDIO));
     }

@@ -12,6 +12,8 @@
 //! that the host exits when the socket closes. It fails if the host ever calls a
 //! function-list entry outside the allow-list or the module's vendor export, or if a
 //! PIN shows up in the host's log.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;

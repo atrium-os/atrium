@@ -120,6 +120,10 @@ pub unsafe extern "C" fn __vsnprintf_chk(s: *mut u8, maxlen: usize, _flag: i32, 
 }
 /// The result is `malloc`ed (our heap, freed with the shim's `free`).
 pub unsafe extern "C" fn vasprintf(out: *mut *mut u8, fmt: *const u8, mut ap: VaList) -> i32 {
+    if out.is_null() || fmt.is_null() {
+        set_errno(abi::EINVAL);
+        return -1;
+    }
     let v = format_vec(fmt, &mut ap);
     let p = crate::mem::malloc(v.len() + 1) as *mut u8;
     if p.is_null() {
@@ -195,6 +199,14 @@ pub unsafe extern "C" fn fseek(f: *mut File, _off: i64, _whence: i32) -> i32 {
 pub unsafe extern "C" fn fwrite(p: *const c_void, size: usize, n: usize, f: *mut File) -> usize {
     let Some(f) = file(f) else { return 0 };
     let Some(len) = size.checked_mul(n) else { return 0 };
+    if len == 0 {
+        return n;
+    }
+    if p.is_null() {
+        f.err = true;
+        set_errno(abi::EINVAL);
+        return 0;
+    }
     if put_bytes(f, core::slice::from_raw_parts(p as *const u8, len)) { n } else { 0 }
 }
 pub unsafe extern "C" fn fputc(c: i32, f: *mut File) -> i32 {
@@ -266,7 +278,7 @@ pub unsafe extern "C" fn ungetwc(wc: u32, f: *mut File) -> u32 {
 }
 pub unsafe extern "C" fn fgets(s: *mut u8, n: i32, f: *mut File) -> *mut u8 {
     let Some(f) = file(f) else { return core::ptr::null_mut() };
-    if n <= 0 {
+    if s.is_null() || n <= 0 {
         return core::ptr::null_mut();
     }
     let mut i = 0usize;
@@ -344,6 +356,13 @@ pub unsafe extern "C" fn creat64(_path: *const u8, _mode: u32) -> i32 {
 }
 
 pub unsafe extern "C" fn read(fd: i32, p: *mut u8, n: usize) -> isize {
+    if n == 0 {
+        return if vfs::is_virtual(fd) { 0 } else { set_errno(abi::EBADF); -1 };
+    }
+    if p.is_null() {
+        set_errno(abi::EFAULT);
+        return -1;
+    }
     match vfs::read(fd, core::slice::from_raw_parts_mut(p, n)) {
         Ok(k) => k as isize,
         Err(e) => {
@@ -355,6 +374,13 @@ pub unsafe extern "C" fn read(fd: i32, p: *mut u8, n: usize) -> isize {
 pub unsafe extern "C" fn pread64(fd: i32, p: *mut u8, n: usize, off: i64) -> isize {
     if off < 0 {
         set_errno(abi::EINVAL);
+        return -1;
+    }
+    if n == 0 {
+        return if vfs::is_virtual(fd) { 0 } else { set_errno(abi::EBADF); -1 };
+    }
+    if p.is_null() {
+        set_errno(abi::EFAULT);
         return -1;
     }
     match vfs::pread(fd, core::slice::from_raw_parts_mut(p, n), off as u64) {
@@ -369,6 +395,13 @@ pub unsafe extern "C" fn pread64(fd: i32, p: *mut u8, n: usize, off: i64) -> isi
 pub unsafe extern "C" fn write(fd: i32, p: *const u8, n: usize) -> isize {
     match fd {
         1 | 2 => {
+            if n == 0 {
+                return 0;
+            }
+            if p.is_null() {
+                set_errno(abi::EFAULT);
+                return -1;
+            }
             log_bytes(core::slice::from_raw_parts(p, n));
             n as isize
         }
@@ -384,7 +417,6 @@ const F_SETFD: i32 = 2;
 const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
 const FD_CLOEXEC: i64 = 1;
-const O_CLOEXEC_FLAG: i64 = 0o2000000;
 
 pub unsafe extern "C" fn fcntl(fd: i32, cmd: i32, _arg: usize) -> i32 {
     if !vfs::is_virtual(fd) {
@@ -394,7 +426,7 @@ pub unsafe extern "C" fn fcntl(fd: i32, cmd: i32, _arg: usize) -> i32 {
     match cmd {
         F_GETFD => FD_CLOEXEC as i32,
         F_SETFD | F_SETFL => 0,
-        F_GETFL => (O_CLOEXEC_FLAG & 0) as i32, // O_RDONLY
+        F_GETFL => 0, // O_RDONLY
         _ => {
             set_errno(abi::EINVAL);
             -1
@@ -431,7 +463,7 @@ unsafe fn fill_stat(buf: *mut u8, k: vfs::Kind) {
 }
 
 pub unsafe extern "C" fn __xstat64(_ver: i32, path: *const u8, buf: *mut u8) -> i32 {
-    if path.is_null() {
+    if path.is_null() || buf.is_null() {
         set_errno(abi::EFAULT);
         return -1;
     }
@@ -447,6 +479,10 @@ pub unsafe extern "C" fn __xstat64(_ver: i32, path: *const u8, buf: *mut u8) -> 
     }
 }
 pub unsafe extern "C" fn __fxstat64(_ver: i32, fd: i32, buf: *mut u8) -> i32 {
+    if buf.is_null() {
+        set_errno(abi::EFAULT);
+        return -1;
+    }
     match vfs::fstat(fd) {
         Ok(k) => {
             fill_stat(buf, k);
@@ -465,6 +501,7 @@ mod tests {
 
     #[test]
     fn files_over_the_vfs() {
+        // SAFETY: All pointers in this test reference valid stack buffers or static NUL-terminated literals.
         unsafe {
             let f = fopen64(b"/proc/net/unix\0".as_ptr(), b"re\0".as_ptr());
             assert!(!f.is_null());
@@ -493,17 +530,23 @@ mod tests {
 
     #[test]
     fn formatting() {
+        // SAFETY: All pointers reference valid local buffers/literals and `p` is freed after inspection.
         unsafe {
             let mut b = [0u8; 8];
             assert_eq!(snprintf(b.as_mut_ptr(), 8, b"%d-%s\0".as_ptr(), 1234i32, b"abcdef\0".as_ptr()), 11);
             assert_eq!(&b, b"1234-ab\0");
             let mut p: *mut u8 = core::ptr::null_mut();
             unsafe extern "C" fn via(out: *mut *mut u8, fmt: *const u8, args: ...) -> i32 {
+                // SAFETY: Caller passes valid `out`, NUL-terminated `fmt`, and matching variadic args.
                 unsafe { vasprintf(out, fmt, args.clone()) }
             }
             assert_eq!(via(&mut p, b"%x/%c\0".as_ptr(), 255u32, b'z' as i32), 4);
             assert_eq!(core::slice::from_raw_parts(p, 5), b"ff/z\0");
             crate::mem::free(p as _);
+            assert_eq!(snprintf(core::ptr::null_mut(), 8, b"abc\0".as_ptr()), 3);
+            assert_eq!(write(2, core::ptr::null(), 0), 0);
+            assert_eq!(write(2, core::ptr::null(), 4), -1);
+            assert_eq!(read(vfs::FD_BASE + 15, core::ptr::null_mut(), 0), -1);
         }
     }
 }

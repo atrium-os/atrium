@@ -27,6 +27,8 @@
 //! all-stalled signal is a later kernel refinement), so — like systemd-oomd / lmkd
 //! — we gate sustained-high `some` (avg10) with a low-free-memory floor.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;
@@ -45,10 +47,11 @@ fn sysctl_i32(name: &str) -> Option<i32> {
     let c = CString::new(name).ok()?;
     let mut v: i32 = 0;
     let mut len = std::mem::size_of::<i32>();
+    // SAFETY: `c` is NUL-terminated; `v` and `len` are valid writable stack targets matching `i32`.
     let ok = unsafe {
         libc::sysctlbyname(c.as_ptr(), &mut v as *mut _ as *mut c_void, &mut len, std::ptr::null_mut(), 0)
     };
-    if ok == 0 {
+    if ok == 0 && len == std::mem::size_of::<i32>() {
         Some(v)
     } else {
         None
@@ -59,17 +62,17 @@ fn sysctl_i32(name: &str) -> Option<i32> {
 fn sysctl_string(name: &str) -> Result<String, ()> {
     let c = CString::new(name).map_err(|_| ())?;
     let mut len: libc::size_t = 0;
-    unsafe {
-        if libc::sysctlbyname(c.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) != 0 || len == 0 {
-            return Err(());
-        }
-        let mut buf = vec![0u8; len];
-        if libc::sysctlbyname(c.as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) != 0 {
-            return Err(());
-        }
-        buf.truncate(len.saturating_sub(1)); // drop the trailing NUL
-        String::from_utf8(buf).map_err(|_| ())
+    // SAFETY: `c` is NUL-terminated; null `oldp` queries the required buffer byte length into `len`.
+    if unsafe { libc::sysctlbyname(c.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) } != 0 || len == 0 {
+        return Err(());
     }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `c` is NUL-terminated; `buf` has `len` writable bytes matching the queried size.
+    if unsafe { libc::sysctlbyname(c.as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return Err(());
+    }
+    buf.truncate(len.saturating_sub(1)); // drop the trailing NUL
+    String::from_utf8(buf).map_err(|_| ())
 }
 
 fn physmem_mib() -> u64 {
@@ -86,7 +89,7 @@ fn physmem_mib() -> u64 {
             0,
         )
     };
-    if rc == 0 {
+    if rc == 0 && len == std::mem::size_of::<u64>() {
         v / (1024 * 1024)
     } else {
         0
@@ -152,6 +155,10 @@ fn jail_full_ns() -> std::collections::HashMap<i32, u64> {
 }
 
 fn alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: `pid > 0` targets only that single process with signal 0 (existence check).
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
@@ -177,8 +184,8 @@ fn read_members(path: &str) -> Vec<Member> {
         for line in s.lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
             if f.len() >= 2 {
-                if let (Ok(pid), Ok(tier)) = (f[0].parse(), f[1].parse()) {
-                    if alive(pid) {
+                if let (Ok(pid), Ok(tier)) = (f[0].parse::<i32>(), f[1].parse::<i32>()) {
+                    if pid > 0 && alive(pid) {
                         // optional 4th field = the member's jail id, 5th = the
                         // jail NAME (Portcullis supplies both); absent for bare
                         // host-process members (then --broker can't reap them).
@@ -322,6 +329,7 @@ struct PressureSnapshot {
     njails: u32,
     jails: [PressureJailStat; PRESSURE_MAX_JAILS],
 }
+const _: () = assert!(std::mem::size_of::<PressureSnapshot>() <= 8191);
 
 /// `_IOR('P', 1, struct pressure_snapshot)`, computed from the FreeBSD ioctl
 /// encoding so it tracks the struct size automatically.
@@ -347,28 +355,35 @@ struct PressureKq {
 impl PressureKq {
     fn new(trip_bp: i64, wake_r: Option<OwnedFd>) -> Option<Self> {
         let path = CString::new("/dev/pressure").ok()?;
+        // SAFETY: `path` is a valid NUL-terminated device path.
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
         if fd < 0 {
             return None; // older kernel without the trigger → caller falls back to polling
         }
+        // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
+            // SAFETY: `fd` is a valid open descriptor from `open` above and is not stored elsewhere.
             unsafe { libc::close(fd) };
             return None;
         }
+        // SAFETY: `libc::kevent` is a plain C POD struct where all-zero is valid.
         let mut kev: libc::kevent = unsafe { std::mem::zeroed() };
         kev.ident = fd as usize;
         kev.filter = libc::EVFILT_READ;
         kev.flags = (libc::EV_ADD | libc::EV_CLEAR) as u16;
         kev.data = trip_bp as _; // threshold delivered to the knote as kn_sdata
+        // SAFETY: `kq` is a valid kqueue fd and `kev` is a valid 1-element changelist.
         let r = unsafe {
             libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null())
         };
         if r < 0 {
+            // SAFETY: `kq` and `fd` are valid open descriptors owned exclusively here.
             unsafe { libc::close(kq); libc::close(fd) };
             return None;
         }
         if let Some(ref wfd) = wake_r {
+            // SAFETY: `libc::kevent` is a plain C POD struct where all-zero is valid.
             let mut wkev: libc::kevent = unsafe { std::mem::zeroed() };
             wkev.ident = wfd.as_raw_fd() as usize;
             wkev.filter = libc::EVFILT_READ;
@@ -384,12 +399,14 @@ impl PressureKq {
     /// Block until a pressure edge, status wake pipe, or `timeout`, draining
     /// any pending wake bytes. `None` = sleep indefinitely — zero-wakeup idle.
     fn wait(&self, timeout: Option<Duration>) {
+        // SAFETY: `[libc::kevent; 2]` is a plain C POD array where all-zero is valid.
         let mut evs: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
         let ts = timeout.map(|d| libc::timespec {
-            tv_sec: d.as_secs() as libc::time_t,
+            tv_sec: libc::time_t::try_from(d.as_secs()).unwrap_or(libc::time_t::MAX),
             tv_nsec: d.subsec_nanos() as libc::c_long,
         });
         let tsp = ts.as_ref().map_or(std::ptr::null(), |t| t as *const _);
+        // SAFETY: `self.kq` is a valid kqueue fd, `evs` holds 2 writable entries, and `tsp` is null or valid `timespec`.
         let n = unsafe { libc::kevent(self.kq, std::ptr::null(), 0, evs.as_mut_ptr(), 2, tsp) };
         if n > 0 {
             if let Some(ref wfd) = self.wake_r {
@@ -409,7 +426,9 @@ impl PressureKq {
     /// path: everything (global + per-jail) from this one granted device, no host
     /// sysctl. `None` if the ioctl fails (caller falls back to sysctls).
     fn snapshot(&self) -> Option<PressureSnapshot> {
+        // SAFETY: `PressureSnapshot` is a plain `#[repr(C)]` struct of integers/byte arrays.
         let mut s: PressureSnapshot = unsafe { std::mem::zeroed() };
+        // SAFETY: `self.fd` is an open `/dev/pressure` descriptor and `s` matches `pressure_get_ioctl()`.
         let r = unsafe {
             libc::ioctl(self.fd, pressure_get_ioctl(), &mut s as *mut PressureSnapshot)
         };
@@ -424,6 +443,7 @@ impl PressureKq {
 
 impl Drop for PressureKq {
     fn drop(&mut self) {
+        // SAFETY: `self.kq` and `self.fd` are valid open descriptors owned exclusively by `self`.
         unsafe { libc::close(self.kq); libc::close(self.fd) };
     }
 }
@@ -505,7 +525,11 @@ fn main() {
         }
         match (&broker, jail) {
             (Some(sock), Some(j)) => broker_reap(sock, j, gov_signal(sig)),
-            _ => unsafe { libc::kill(pid, sig) },
+            _ if pid <= 0 => -1,
+            _ => {
+                // SAFETY: `pid > 0` ensures `kill` only targets that single process.
+                unsafe { libc::kill(pid, sig) }
+            }
         }
     };
     let dry = |s: &str| if armed { format!(" {}", s) } else { format!(" [dry-run:{}]", s) };
@@ -1179,5 +1203,26 @@ mod gamemode_tests {
         assert!(!check_pressure_saturation(15));
         assert!(check_pressure_saturation(16));
         assert!(!check_pressure_saturation(2));
+    }
+
+    #[test]
+    fn read_members_rejects_nonpositive_pids() {
+        let dir = std::env::temp_dir().join(format!("memoryd-members-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("members");
+        let self_pid = std::process::id();
+        std::fs::write(
+            &path,
+            format!("0 100 zero\n-1 100 all\n-42 100 pgrp\n{self_pid} 200 self 7 jail-a\n"),
+        )
+        .unwrap();
+        let members = read_members(path.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].pid, self_pid as i32);
+        assert_eq!(members[0].name, "self");
+        assert!(!alive(0));
+        assert!(!alive(-1));
     }
 }

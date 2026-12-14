@@ -306,6 +306,7 @@ pub const ORIGIN_ATTR: &str = "atrium.origin";
 fn mark_origin(f: &std::fs::File, url: &str) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let name = std::ffi::CString::new(ORIGIN_ATTR).unwrap();
+    // SAFETY: `f` is an open file descriptor, `name` is NUL-terminated, and `url` provides `url.len()` readable bytes.
     let r = unsafe { libc::extattr_set_fd(f.as_raw_fd(), libc::EXTATTR_NAMESPACE_USER, name.as_ptr(), url.as_ptr().cast(), url.len()) };
     if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
@@ -314,6 +315,7 @@ fn mark_origin(f: &std::fs::File, url: &str) -> std::io::Result<()> {
 fn mark_origin(f: &std::fs::File, url: &str) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let name = std::ffi::CString::new(format!("user.{ORIGIN_ATTR}")).unwrap();
+    // SAFETY: `f` is an open file descriptor, `name` is NUL-terminated, and `url` provides `url.len()` readable bytes.
     let r = unsafe { libc::fsetxattr(f.as_raw_fd(), name.as_ptr(), url.as_ptr().cast(), url.len(), 0) };
     if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }

@@ -19,6 +19,7 @@ pub static mut __libc_stack_end: usize = 0;
 pub(crate) fn init(hwcap: (usize, usize), stack_end: usize) {
     HWCAP.store(hwcap.0, Ordering::Relaxed);
     HWCAP2.store(hwcap.1, Ordering::Relaxed);
+    // SAFETY: Called once during single-threaded startup before any library thread runs.
     unsafe {
         let _ = sys::getrandom(&mut *core::ptr::addr_of_mut!(AT_RANDOM_BYTES));
         __libc_stack_end = stack_end;
@@ -69,6 +70,10 @@ fn put(dst: &mut [u8; 65], s: &[u8]) {
 /// A Linux machine, as the library expects (it never runs anywhere else). The release is
 /// a current LTS kernel; nothing in it identifies the real host.
 pub unsafe extern "C" fn uname(u: *mut Utsname) -> i32 {
+    if u.is_null() {
+        set_errno(abi::EFAULT);
+        return -1;
+    }
     let u = &mut *u;
     put(&mut u.f[0], b"Linux");
     put(&mut u.f[1], b"localhost");
@@ -87,6 +92,10 @@ pub struct Rlimit {
 const RLIM_INFINITY: u64 = u64::MAX;
 
 pub unsafe extern "C" fn getrlimit64(res: i32, r: *mut Rlimit) -> i32 {
+    if r.is_null() {
+        set_errno(abi::EFAULT);
+        return -1;
+    }
     let (cur, max) = match res {
         3 => (crate::pthread::STACK as u64, RLIM_INFINITY), // RLIMIT_STACK
         7 => (1024, 4096),                                  // RLIMIT_NOFILE
@@ -111,6 +120,10 @@ pub unsafe extern "C" fn prctl(op: i32, a2: usize, _a3: usize, _a4: usize, _a5: 
     match op {
         PR_SET_NAME | PR_SET_VMA => 0,
         PR_GET_NAME => {
+            if a2 == 0 {
+                set_errno(abi::EFAULT);
+                return -1;
+            }
             core::ptr::copy_nonoverlapping(b"hospes\0".as_ptr(), a2 as *mut u8, 7);
             0
         }
@@ -297,6 +310,10 @@ pub struct Timespec {
 }
 
 pub unsafe extern "C" fn clock_gettime(id: i32, ts: *mut Timespec) -> i32 {
+    if ts.is_null() {
+        set_errno(abi::EFAULT);
+        return -1;
+    }
     match sys::clock_gettime_linux(id) {
         Ok((s, ns)) => {
             *ts = Timespec { sec: s, nsec: ns };
@@ -310,6 +327,10 @@ pub unsafe extern "C" fn clock_gettime(id: i32, ts: *mut Timespec) -> i32 {
 }
 
 pub unsafe extern "C" fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> i32 {
+    if req.is_null() {
+        set_errno(abi::EFAULT);
+        return -1;
+    }
     let r = &*req;
     if r.nsec < 0 || r.nsec >= 1_000_000_000 || r.sec < 0 {
         set_errno(abi::EINVAL);
@@ -326,6 +347,10 @@ pub unsafe extern "C" fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> 
 
 /// glibc's `sigset_t` is 128 bytes.
 pub unsafe extern "C" fn sigfillset(set: *mut u8) -> i32 {
+    if set.is_null() {
+        set_errno(abi::EINVAL);
+        return -1;
+    }
     core::ptr::write_bytes(set, 0xff, 128);
     0
 }
@@ -396,15 +421,15 @@ unsafe fn futex(addr: *const u32, op: i32, val: u32, timeout: *const [i64; 2], m
             let (ds, dn) = if cmd == WAIT {
                 (ts_s, ts_n)
             } else if op & CLOCK_REALTIME != 0 {
-                (ts_s - rs, ts_n - rn)
+                (ts_s.saturating_sub(rs), ts_n.saturating_sub(rn))
             } else {
                 let now = sys::monotonic_ns() as i64;
                 let until = ts_s.saturating_mul(1_000_000_000).saturating_add(ts_n);
                 let d = until.saturating_sub(now).max(0);
                 (d / 1_000_000_000, d % 1_000_000_000)
             };
-            let mut ns = rn + dn;
-            let mut s = rs + ds + ns.div_euclid(1_000_000_000);
+            let mut ns = rn.saturating_add(dn);
+            let mut s = rs.saturating_add(ds).saturating_add(ns.div_euclid(1_000_000_000));
             ns = ns.rem_euclid(1_000_000_000);
             if s < rs {
                 s = rs;
@@ -441,7 +466,10 @@ pub unsafe extern "C" fn syscall(n: i64, mut args: ...) -> i64 {
         nr::GETRANDOM => {
             let p: *mut u8 = args.next_arg::<usize>() as *mut u8;
             let len: usize = args.next_arg::<usize>();
-            if p.is_null() && len != 0 {
+            if len == 0 {
+                return 0;
+            }
+            if p.is_null() {
                 set_errno(abi::EFAULT);
                 return -1;
             }
@@ -471,6 +499,7 @@ mod tests {
 
     #[test]
     fn mapping_rules() {
+        // SAFETY: Test operates only on an anonymous mapping returned by `mmap64` in this process.
         unsafe {
             let p = mmap64(core::ptr::null_mut(), 8192, 3, L_MAP_PRIVATE | L_MAP_ANONYMOUS, -1, 0);
             assert_ne!(p as usize, usize::MAX);
@@ -487,12 +516,14 @@ mod tests {
     #[test]
     fn facts() {
         let mut u = Utsname { f: [[0; 65]; 6] };
+        // SAFETY: `&mut u` points to a valid `Utsname` on the stack.
         unsafe { uname(&mut u) };
         assert_eq!(&u.f[0][..6], b"Linux\0");
         assert_eq!(sysconf(30), 4096);
         assert_eq!(getauxval(AT_PAGESZ), 4096);
         assert!(getenv(b"HOME\0".as_ptr()).is_null());
         let mut b = [0u8; 16];
+        // SAFETY: `b` and `ts` are valid stack buffers passed to `syscall` and `clock_gettime`.
         unsafe {
             assert_eq!(syscall(nr::GETRANDOM, b.as_mut_ptr(), 16usize, 0u32), 16);
             assert!(syscall(nr::GETTID) > 0);

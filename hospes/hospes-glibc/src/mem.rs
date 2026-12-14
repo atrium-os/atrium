@@ -55,18 +55,27 @@ pub unsafe extern "C" fn realloc(p: *mut c_void, n: usize) -> *mut c_void {
 
 // These lower to compiler-builtins' optimised routines (our own Rust symbols, not these).
 pub unsafe extern "C" fn memcpy(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void {
-    core::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, n);
+    if n != 0 {
+        core::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, n);
+    }
     d
 }
 pub unsafe extern "C" fn memmove(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void {
-    core::ptr::copy(s as *const u8, d as *mut u8, n);
+    if n != 0 {
+        core::ptr::copy(s as *const u8, d as *mut u8, n);
+    }
     d
 }
 pub unsafe extern "C" fn memset(d: *mut c_void, c: i32, n: usize) -> *mut c_void {
-    core::ptr::write_bytes(d as *mut u8, c as u8, n);
+    if n != 0 {
+        core::ptr::write_bytes(d as *mut u8, c as u8, n);
+    }
     d
 }
 pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+    if n == 0 {
+        return 0;
+    }
     let (a, b) = (core::slice::from_raw_parts(a as *const u8, n), core::slice::from_raw_parts(b as *const u8, n));
     for i in 0..n {
         if a[i] != b[i] {
@@ -93,4 +102,20 @@ pub unsafe extern "C" fn strncpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8 
         i += 1;
     }
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_len_null_pointers_are_safe() {
+        // SAFETY: Zero-length operations must not dereference or construct slices from null pointers.
+        unsafe {
+            assert!(memcpy(core::ptr::null_mut(), core::ptr::null(), 0).is_null());
+            assert!(memmove(core::ptr::null_mut(), core::ptr::null(), 0).is_null());
+            assert!(memset(core::ptr::null_mut(), 0, 0).is_null());
+            assert_eq!(memcmp(core::ptr::null(), core::ptr::null(), 0), 0);
+        }
+    }
 }

@@ -14,6 +14,7 @@
 //! Version 1 carries sample and frame bytes inline. Shared frame slots (§8.2 `Allocate`)
 //! replace that later without changing the message set.
 #![no_std]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 extern crate alloc;
 #[cfg(feature = "std")]

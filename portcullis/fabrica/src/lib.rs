@@ -19,6 +19,8 @@
 //!    any divergence produces file-level diffs and downgrades cleanly to an
 //!    unsigned `dev.` bundle with all publisher signatures stripped.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod audit;
 pub mod build;
 pub mod fetch;

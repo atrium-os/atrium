@@ -11,6 +11,7 @@
 //! spec §7). B2: LE Secure Connections pairing as central (`security`),
 //! and encryption with a stored key. L2CAP channels and GATT come in B3–B4.
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod acl;
 mod classic;

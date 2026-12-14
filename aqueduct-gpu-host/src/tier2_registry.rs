@@ -2182,8 +2182,9 @@ fn rasterize_textured_rect(
 ) {
     let [x0, y0, x1, y1] = bounds;
     let [u0, v0, u1, v1] = uv;
-    let slot = UNIFORMS_DESC_BASE + (binding as usize) * 16;
-    if draw.uniforms.len() < slot + 16 { return; }
+    let Some(slot) = (binding as usize).checked_mul(16).and_then(|o| UNIFORMS_DESC_BASE.checked_add(o)) else { return; };
+    let Some(slot_end) = slot.checked_add(16) else { return; };
+    if draw.uniforms.len() < slot_end { return; }
     let tex_ptr = u64::from_le_bytes(
         draw.uniforms[slot..slot + 8].try_into().unwrap()) as *const TexDesc;
     let samp_ptr = u64::from_le_bytes(
@@ -2204,16 +2205,22 @@ fn rasterize_textured_rect(
     let inv_dx = if x1 != x0 { 1.0 / (x1 - x0) } else { 0.0 };
     let inv_dy = if y1 != y0 { 1.0 / (y1 - y0) } else { 0.0 };
     let width = setup.width as usize;
-    // SAFETY: descriptor pointers come from the daemon-built table and
-    // outlive the draw.
+    // SAFETY: descriptor pointer comes from the daemon-built table and
+    // outlives the draw.
     let t = unsafe { &*tex_ptr };
+    // SAFETY: sampler descriptor pointer comes from the daemon-built table and
+    // outlives the draw.
     let s = unsafe { &*samp_ptr };
+    if t.data.is_null() || t.width == 0 || t.height == 0 {
+        return;
+    }
     // Inline fast path for the glyph-common sampler: nearest + clamp-to-edge
     // + RGBA8, single-mip.  Bit-identical to `atrium_tex_sample_2d`'s nearest
     // branch (x = u*w-0.5, round, clamp(0,n-1), byte/255).  Any other
     // filter / wrap / format falls back to the extern helper per pixel.
     let nearest_rgba8 = s.mag_filter == 0 && s.wrap_s == 0 && s.wrap_t == 0
-        && t.format == 0 && !t.data.is_null();
+        && t.format == 0
+        && (t.stride_bytes as usize) >= (t.width as usize).saturating_mul(4);
     let (tw, th, tstride, tdata) =
         (t.width as i32, t.height as i32, t.stride_bytes as usize, t.data);
     let (twf, thf) = (t.width as f32, t.height as f32);
@@ -2709,6 +2716,8 @@ fn rasterize_stripe(
                         .clamp(0, (mip_count as i32) - 1) as usize;
                     // Redirect the descriptor's tex_desc ptr
                     // to mip_descs[mip] (mip 0 = base dup).
+                    // SAFETY: `mip` is clamped to `0..mip_count` and `mip_descs`
+                    // points to `mip_count` contiguous `TexDesc` values alive for the draw.
                     let chosen = unsafe { mip_descs.add(mip) } as u64;
                     uni_local[desc_off..desc_off + 8]
                         .copy_from_slice(&chosen.to_le_bytes());
@@ -2833,6 +2842,9 @@ fn rasterize_stripe(
                     out_color[2] = cc[2];
                     out_color[3] = cc[3];
                 } else {
+                    // SAFETY: `fs_main` is a dlopened C-ABI function checked at open time;
+                    // `in_varyings_ptr`, `uni_ptr`, `pc_ptr`, and `out_color`/`out_depth`
+                    // are valid for this call and disjoint per stripe.
                     unsafe {
                         fs_main(
                             in_varyings_ptr, uni_ptr, pc_ptr,
@@ -4134,5 +4146,72 @@ mod srgb_tests {
 
         // Blending src=0.5 alpha=0.5 over sRGB ~0.5 linear (byte 188) yields ~0.5 linear -> 188.
         assert!((187..=189).contains(&srgb_lut[0][188]), "got {}", srgb_lut[0][188]);
+    }
+
+    #[test]
+    fn rasterize_textured_rect_ignores_zero_dim_or_null_tex() {
+        let tex = TexDesc {
+            data: std::ptr::null(),
+            width: 0,
+            height: 0,
+            stride_bytes: 0,
+            format: 0,
+            mip_count: 0,
+            mip_descs: std::ptr::null(),
+            depth: 1,
+            slice_bytes: 0,
+        };
+        let samp = atrium_spv_runtime::SamplerDesc {
+            mag_filter: 0,
+            min_filter: 0,
+            wrap_s: 0,
+            wrap_t: 0,
+            compare_enable: 0,
+            compare_op: 0,
+        };
+        let mut uniforms = atrium_spv_runtime::descriptor_table_buffer(1);
+        // SAFETY: `tex` and `samp` live on stack for the duration of `rasterize_textured_rect`.
+        unsafe {
+            atrium_spv_runtime::write_descriptor_slot(&mut uniforms, 0, &tex, &samp);
+        }
+        let draw = DrawTriangle {
+            uniforms: &uniforms,
+            ..Default::default()
+        };
+        let setup = TriangleSetup {
+            a: (0.0, 0.0),
+            b: (4.0, 0.0),
+            c: (0.0, 4.0),
+            inv_w: [1.0; 3],
+            varying_over_w: [Vec::new(), Vec::new(), Vec::new()],
+            ndc: [[0.0; 3]; 3],
+            n: 0,
+            varying_bytes: 0,
+            total_edge: 16.0,
+            top_left: [true; 3],
+            front_facing: true,
+            primitive_id: 0,
+            min_x: 0,
+            max_x: 3,
+            min_y: 0,
+            max_y: 3,
+            tile_min_x: 0,
+            tile_max_x: 0,
+            width: 4,
+            depth_compare_op: CompareOp::Always,
+            depth_write: false,
+            depth_bounds: None,
+            depth_bias_offset: 0.0,
+            depth_min: 0.0,
+            depth_max: 1.0,
+            stencil_face: None,
+            fs_writes_depth: false,
+            draw_idx: 0,
+            rect: None,
+            rect_uv: None,
+        };
+        let mut pixels = vec![0xAAu8; 4 * 4 * 4];
+        rasterize_textured_rect(&mut pixels, &setup, &draw, [0.0, 0.0, 4.0, 4.0], [0.0, 0.0, 1.0, 1.0], 0, 0);
+        assert!(pixels.iter().all(|&b| b == 0xAA));
     }
 }

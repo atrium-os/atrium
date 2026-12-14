@@ -11,6 +11,7 @@
 //! sees the socket close.
 #![no_std]
 #![no_main]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 extern crate alloc;
 
@@ -143,6 +144,7 @@ fn run_init(lib: &Library) {
     static ARGV0: &[u8] = b"hospes-codec\0";
     let argv: [*const u8; 2] = [ARGV0.as_ptr(), core::ptr::null()];
     let envp: [*const u8; 1] = [core::ptr::null()];
+    // SAFETY: `argv` (argc = 1) and `envp` are valid NUL-terminated pointer arrays.
     unsafe { lib.run_init(1, argv.as_ptr(), envp.as_ptr()) };
 }
 

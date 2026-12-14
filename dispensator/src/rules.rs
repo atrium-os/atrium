@@ -615,6 +615,7 @@ mod tests {
         assert_eq!(r.rules.len(), 4);
         // Not root-owned (tests do not run as root, or the file is ours).
         let strict = Rules::load_dir(&d, true);
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
         let am_root = unsafe { libc::geteuid() } == 0;
         if !am_root {
             assert!(strict.is_err());

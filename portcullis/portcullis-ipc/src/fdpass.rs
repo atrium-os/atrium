@@ -74,8 +74,10 @@ mod tests {
         let mut writers: Vec<std::os::unix::io::OwnedFd> = Vec::new();
         for _ in 0..3 {
             let mut p = [0; 2];
+            // SAFETY: `p` is a valid stack-allocated 2-element `i32` array.
             let r = unsafe { libc::pipe(p.as_mut_ptr()) };
             assert_eq!(r, 0);
+            // SAFETY: `pipe` succeeded and returned two freshly opened distinct descriptors.
             unsafe {
                 readers.push(OwnedFd::from_raw_fd(p[0]));
                 writers.push(OwnedFd::from_raw_fd(p[1]));

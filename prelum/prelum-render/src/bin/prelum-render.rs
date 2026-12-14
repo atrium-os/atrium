@@ -18,6 +18,8 @@
 //! `--format pdf` writes the rewritten PDF (§6.2 1.) when the document
 //! allows it, else the `--fallback` raster: the first frame says which.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::os::fd::FromRawFd;

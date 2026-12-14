@@ -3,6 +3,7 @@
 //! Aqueduct `CLASS_PRINT`).
 
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod browse;
 pub mod frame;

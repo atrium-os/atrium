@@ -37,6 +37,8 @@
 //!       Connect to lyrad directly and ask for a stream. Prints `refused` if
 //!       lyrad hangs up (only _choragus may talk to it), `ACCEPTED` otherwise.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use lyra_protocol::client::{Client, Control};
 use lyra_protocol::wire::{self, FromControl, FromEngine, Role, StreamParams, ToControl, ToEngine, VolumeMode};
 use std::time::{Duration, Instant};
@@ -178,12 +180,14 @@ fn predict(s: &lyra_protocol::client::Stream, rate: u32, click_at: &dyn Fn(u64) 
 
 fn monotonic_ns() -> i64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid writable `libc::timespec`.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
 }
 
 fn sleep_until(ns: i64) {
     let ts = libc::timespec { tv_sec: (ns / 1_000_000_000) as _, tv_nsec: (ns % 1_000_000_000) as _ };
+    // SAFETY: `ts` is a valid initialized `libc::timespec` and `rmtp` is null as permitted by POSIX `clock_nanosleep`.
     while unsafe { libc::clock_nanosleep(libc::CLOCK_MONOTONIC, libc::TIMER_ABSTIME, &ts, std::ptr::null_mut()) } == libc::EINTR {}
 }
 

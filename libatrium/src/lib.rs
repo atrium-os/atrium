@@ -29,6 +29,7 @@
 //! message exchange (see `limen.md` §2 layering note).
 
 #![warn(missing_docs)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod inspect;
 pub mod plugin;
@@ -261,6 +262,9 @@ pub unsafe extern "C" fn atrium_container_path(
     };
     let bytes = path.as_os_str().as_encoded_bytes();
     let needed = bytes.len() + 1; // + NUL
+    let Ok(len_c) = c_int::try_from(bytes.len()) else {
+        return ATRIUM_ERR_BUF_TOO_SMALL;
+    };
     if buf.is_null() || needed > buf_len {
         return ATRIUM_ERR_BUF_TOO_SMALL;
     }
@@ -274,7 +278,7 @@ pub unsafe extern "C" fn atrium_container_path(
         );
         *buf.add(bytes.len()) = 0;
     }
-    bytes.len() as c_int
+    len_c
 }
 
 /// Open a file at `path` (NUL-terminated UTF-8,
@@ -299,6 +303,7 @@ pub unsafe extern "C" fn atrium_storage_open(
     if path.is_null() {
         return ATRIUM_ERR_INVALID_PATH;
     }
+    // SAFETY: `path` is checked non-null above and is NUL-terminated per the function's safety contract.
     let cstr = unsafe { CStr::from_ptr(path) };
     let rel = match cstr.to_str() {
         Ok(s) => s,
@@ -440,7 +445,7 @@ pub unsafe extern "C" fn atrium_keychain_pubkey(
     out: *mut u8,
     out_len: usize,
 ) -> c_int {
-    if service.is_null() {
+    if service.is_null() || out.is_null() {
         return ATRIUM_ERR_INVALID_PATH;
     }
     let svc_str = match CStr::from_ptr(service).to_str() {
@@ -743,7 +748,10 @@ pub unsafe extern "C" fn atrium_keychain_sign(
     sig_out: *mut u8,
     sig_out_len: usize,
 ) -> c_int {
-    if service.is_null() || challenge.is_null() {
+    if service.is_null() || challenge.is_null() || sig_out.is_null() {
+        return ATRIUM_ERR_INVALID_PATH;
+    }
+    if challenge_len > isize::MAX as usize {
         return ATRIUM_ERR_INVALID_PATH;
     }
     let svc_str = match CStr::from_ptr(service).to_str() {
@@ -1366,7 +1374,7 @@ pub unsafe extern "C" fn atrium_window_upload_texture(
     height: u32,
     format: u32,
 ) -> c_int {
-    if bytes.is_null() {
+    if bytes.is_null() || len > isize::MAX as usize {
         return ATRIUM_ERR_INVALID_PATH;
     }
     let format = match format {
@@ -1505,7 +1513,9 @@ pub unsafe extern "C" fn atrium_window_frame_glyph_run(
         Some(w) => w,
         None => return ATRIUM_ERR_FRESCO_RPC,
     };
-    if glyphs.is_null() && n_glyphs > 0 {
+    if (glyphs.is_null() && n_glyphs > 0)
+        || n_glyphs > isize::MAX as usize / std::mem::size_of::<AtriumGlyph>()
+    {
         return ATRIUM_ERR_INVALID_PATH;
     }
     let src = if n_glyphs == 0 {
@@ -1705,8 +1715,82 @@ mod tests {
         // within Rust tests cleanly without going to
         // external tooling; the smoke test here is
         // that the call returns.)
+        // SAFETY: `atrium_log` explicitly accepts NULL `msg`.
         unsafe {
             atrium_log(ATRIUM_LOG_INFO, std::ptr::null());
+        }
+    }
+
+    #[test]
+    fn null_and_oversized_ffi_buffers_are_rejected() {
+        let svc = std::ffi::CString::new("svc").unwrap();
+        let challenge = [1u8; 4];
+        let mut sig = [0u8; ATRIUM_KEYCHAIN_SIG_LEN];
+        // SAFETY: `svc` is NUL-terminated; testing null/oversized rejections before any dereference.
+        unsafe {
+            assert_eq!(
+                atrium_keychain_pubkey(svc.as_ptr(), std::ptr::null_mut(), ATRIUM_KEYCHAIN_PUBKEY_LEN),
+                ATRIUM_ERR_INVALID_PATH
+            );
+            assert_eq!(
+                atrium_keychain_sign(
+                    svc.as_ptr(),
+                    challenge.as_ptr(),
+                    challenge.len(),
+                    std::ptr::null_mut(),
+                    ATRIUM_KEYCHAIN_SIG_LEN,
+                ),
+                ATRIUM_ERR_INVALID_PATH
+            );
+            assert_eq!(
+                atrium_keychain_sign(
+                    svc.as_ptr(),
+                    challenge.as_ptr(),
+                    usize::MAX,
+                    sig.as_mut_ptr(),
+                    sig.len(),
+                ),
+                ATRIUM_ERR_INVALID_PATH
+            );
+            assert_eq!(
+                atrium_window_upload_texture(
+                    1,
+                    1,
+                    challenge.as_ptr(),
+                    usize::MAX,
+                    1,
+                    1,
+                    ATRIUM_TEX_FORMAT_RGBA8_SRGB,
+                ),
+                ATRIUM_ERR_INVALID_PATH
+            );
+            *FRESCO_FRAME_WINDOW.lock().unwrap() = Some(1);
+            let dummy = AtriumGlyph {
+                dx: 0.0,
+                dy: 0.0,
+                atlas_u: 0,
+                atlas_v: 0,
+                atlas_w: 1,
+                atlas_h: 1,
+                bearing_x: 0.0,
+                bearing_y: 0.0,
+            };
+            let rc = atrium_window_frame_glyph_run(
+                1,
+                1,
+                64,
+                64,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                &dummy,
+                usize::MAX,
+            );
+            *FRESCO_FRAME_WINDOW.lock().unwrap() = None;
+            assert_eq!(rc, ATRIUM_ERR_INVALID_PATH);
         }
     }
 }

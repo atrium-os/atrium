@@ -20,6 +20,8 @@
 //! privilege of its own — compromising it gains only what the invoking
 //! user already had.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 

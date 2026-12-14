@@ -40,6 +40,8 @@
 //! (`NAVIGATORD_FIXTURES`: `<dir>/<host>/<path>`, `index.html` for a
 //! directory) instead of the network.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -455,6 +457,7 @@ impl State {
         std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut r)).expect("/dev/urandom");
         // Our uid first: the page child redeems it at our socket, not
         // another instance's (personas.md §3).
+        // SAFETY: `getuid` takes no arguments and always succeeds.
         let t = ctl::ticket_for(unsafe { libc::getuid() }, r);
         self.tickets.insert(t, (p, now));
         t
@@ -1280,6 +1283,7 @@ fn serve_ui(cfg: Arc<Config>, state: Arc<Mutex<State>>, cookies: Option<Cookies>
                 match opened {
                     Some((c, handle, fd)) => {
                         strip.lock().unwrap().chan = Some((c, handle));
+                        // SAFETY: `geteuid` takes no arguments and always succeeds.
                         *presenter.lock().unwrap() = Some(unsafe { libc::geteuid() });
                         let s = w.lock().unwrap();
                         let ok = ctl::write_frame(&mut &*s, &Event::Chrome { fd: true }).and_then(|_| ctl::send_fd(&s, fd.as_raw_fd()));
@@ -2570,6 +2574,7 @@ fn main() {
     // directory (the `navigator-page` capability) and nothing else of ours.
     // Shared with every other navigatord (each person's, each persona's):
     // ours is named by our uid, which our tickets carry.
+    // SAFETY: `getuid` takes no arguments and always succeeds.
     let me = unsafe { libc::getuid() };
     let page_path = ctl::instance_path(&settings::path("NAVIGATORD_PAGE_SOCKET", ctl::PAGE_SOCKET), me);
     if let Some(dir) = Path::new(&page_path).parent() {

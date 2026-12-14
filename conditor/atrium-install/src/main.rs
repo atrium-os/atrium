@@ -2,6 +2,7 @@
 //! mock backend, and Pergola `Window` + `App::new_with_flag` + `win.step_with` loop.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::path::PathBuf;
 use std::process::ExitCode;

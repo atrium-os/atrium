@@ -25,6 +25,7 @@ pub unsafe fn sc(n: usize, a: [usize; 6]) -> (usize, bool) {
 #[inline(always)]
 pub fn tp() -> usize {
     let v: usize;
+    // SAFETY: Reading `tpidr_el0` has no memory side effects.
     unsafe { asm!("mrs {}, tpidr_el0", out(reg) v, options(nostack, nomem, preserves_flags)) };
     v
 }

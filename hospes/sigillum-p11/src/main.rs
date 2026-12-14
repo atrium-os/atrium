@@ -18,6 +18,7 @@
 //! or anything of the machine but its token.
 #![no_std]
 #![no_main]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 extern crate alloc;
 

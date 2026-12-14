@@ -24,6 +24,8 @@
 //! formats (§3.2/§3.3), the SSP predictor (§3.4), and the stoad-side
 //! session table that keeps the shell alive across client silence.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io;
 use std::net::{ToSocketAddrs, UdpSocket};
 

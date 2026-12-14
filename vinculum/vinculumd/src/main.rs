@@ -40,6 +40,8 @@
 //! connect instead of being paired again. `--classic ADDR` connects to a
 //! BR/EDR device by address (page) instead of scanning over LE.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};

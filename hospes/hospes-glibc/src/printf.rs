@@ -11,10 +11,11 @@ pub struct Buf {
 
 impl Buf {
     pub fn new(p: *mut u8, cap: usize) -> Buf {
-        Buf { p, cap, n: 0 }
+        Buf { p, cap: if p.is_null() { 0 } else { cap }, n: 0 }
     }
     pub fn byte(&mut self, b: u8) {
         if self.n + 1 < self.cap {
+            // SAFETY: `self.cap > 0` implies `self.p` is non-null, and `self.n + 1 < self.cap` keeps the write in bounds.
             unsafe { *self.p.add(self.n) = b };
         }
         self.n += 1;
@@ -24,6 +25,7 @@ impl Buf {
     }
     pub fn terminate(&mut self) {
         if self.cap > 0 {
+            // SAFETY: `self.cap > 0` implies `self.p` is non-null, and `self.n.min(self.cap - 1) < self.cap`.
             unsafe { *self.p.add(self.n.min(self.cap - 1)) = 0 };
         }
     }

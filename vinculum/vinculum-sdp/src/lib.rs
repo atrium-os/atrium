@@ -7,6 +7,7 @@
 //! total response [`MAX_RESPONSE`], continuation rounds [`MAX_ROUNDS`].
 //! It is fuzzed (`fuzz/fuzz_targets/sdp.rs`).
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub const PSM: u16 = 0x0001;
 pub const MAX_DEPTH: usize = 8;

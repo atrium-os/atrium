@@ -12,6 +12,8 @@
 //!   G5: Hardware VK_KHR_ray_tracing_pipeline (TraceRays RayGen + ClosestHit + Miss + SBT)
 //!   G6: Dynamic rendering (12B) + push descriptors + ClearAttachments + CopyImage + BDA
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use anyhow::{bail, ensure, Context, Result};
 use aqueduct::Connection;
 use aqueduct_gpu::frame::{

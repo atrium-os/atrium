@@ -136,6 +136,10 @@ pub unsafe extern "C" fn signal(sig: i32, h: usize) -> usize {
     0
 }
 pub unsafe extern "C" fn sigemptyset(set: *mut u8) -> i32 {
+    if set.is_null() {
+        set_errno(abi::EINVAL);
+        return -1;
+    }
     core::ptr::write_bytes(set, 0, 128);
     0
 }
@@ -181,6 +185,7 @@ mod tests {
 
     #[test]
     fn refusals_set_errno() {
+        // SAFETY: All pointers passed to FFI refusal stubs are valid stack/static buffers or null.
         unsafe {
             assert_eq!(socket(2, 1, 0), -1);
             assert_eq!(*crate::errno_ptr(), abi::EACCES);

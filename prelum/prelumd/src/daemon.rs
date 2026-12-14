@@ -1600,6 +1600,7 @@ mod tests {
             sheet_uid: None,
             person_of: Box::new(|_| None),
         }, Box::new(crate::launch::Direct { bin_dir: PathBuf::new() }));
+        // SAFETY: `getuid` takes no arguments and always succeeds.
         let uid = unsafe { libc::getuid() };
         let printer = toml::from_str(r#"
             id = 1
@@ -1656,6 +1657,7 @@ mod tests {
             network: Box::new(|| "test".into()), mdns: None, sheet_uid: None,
             person_of: Box::new(|_| None),
         }, Box::new(crate::launch::Direct { bin_dir: PathBuf::new() }));
+        // SAFETY: `getuid` takes no arguments and always succeeds.
         let uid = unsafe { libc::getuid() };
         let user = portcullis_peer::username(uid).unwrap();
         let printer = toml::from_str(r#"

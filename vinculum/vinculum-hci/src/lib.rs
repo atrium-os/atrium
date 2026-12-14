@@ -4,6 +4,7 @@
 //! says so, so that even a compromised host cannot send vendor commands that
 //! write controller memory (§5.3).
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod allow;
 pub mod relay;

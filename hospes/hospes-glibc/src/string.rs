@@ -81,7 +81,9 @@ pub unsafe extern "C" fn __memcpy_chk(d: *mut u8, s: *const u8, n: usize, dlen: 
     if n > dlen {
         die("__memcpy_chk: buffer overflow");
     }
-    core::ptr::copy_nonoverlapping(s, d, n);
+    if n != 0 {
+        core::ptr::copy_nonoverlapping(s, d, n);
+    }
     d
 }
 
@@ -91,10 +93,12 @@ pub unsafe extern "C" fn __strncat_chk(d: *mut u8, s: *const u8, n: usize, dlen:
     while i < n && *s.add(i) != 0 {
         i += 1;
     }
-    if dl + i + 1 > dlen {
+    if dl.checked_add(i).and_then(|x| x.checked_add(1)).is_none_or(|x| x > dlen) {
         die("__strncat_chk: buffer overflow");
     }
-    core::ptr::copy_nonoverlapping(s, d.add(dl), i);
+    if i != 0 {
+        core::ptr::copy_nonoverlapping(s, d.add(dl), i);
+    }
     *d.add(dl + i) = 0;
     d
 }
@@ -111,7 +115,7 @@ unsafe fn swap(a: *mut u8, b: *mut u8, size: usize) {
 
 /// Heapsort: in place, no allocation, O(n log n). glibc's `qsort` is not stable either.
 pub unsafe extern "C" fn qsort(base: *mut c_void, n: usize, size: usize, cmp: Cmp) {
-    if n < 2 || size == 0 {
+    if n < 2 || size == 0 || base.is_null() {
         return;
     }
     let b = base as *mut u8;
@@ -492,6 +496,7 @@ mod tests {
     fn integers_match_glibc() {
         for &s in INTS {
             for base in [0, 8, 10, 16, 36] {
+                // SAFETY: `s` is NUL-terminated and `e1`/`e2` are valid stack pointers.
                 unsafe {
                     let (mut e1, mut e2) = (core::ptr::null(), core::ptr::null());
                     assert_eq!(strtoll(s.as_ptr(), &mut e1, base), c_strtoll(s.as_ptr(), &mut e2, base), "{s:?} {base}");
@@ -511,6 +516,7 @@ mod tests {
             b"123456789012345678901234567890\0", b"2.2250738585072014e-308\0", b"0x.8p-2\0",
         ];
         for &s in cases {
+            // SAFETY: `s` is NUL-terminated and `e1`/`e2` are valid stack pointers.
             unsafe {
                 let (mut e1, mut e2) = (core::ptr::null(), core::ptr::null());
                 let (a, b) = (strtod(s.as_ptr(), &mut e1), c_strtod(s.as_ptr(), &mut e2));
@@ -518,6 +524,7 @@ mod tests {
                 assert_eq!(e1, e2, "{s:?}");
             }
         }
+        // SAFETY: Static NUL-terminated literal and stack pointer `e`.
         unsafe {
             let mut e = core::ptr::null();
             assert!(strtod(b"nan(123)x\0".as_ptr(), &mut e).is_nan());
@@ -528,15 +535,18 @@ mod tests {
     #[test]
     fn qsort_sorts() {
         unsafe extern "C" fn cmp(a: *const c_void, b: *const c_void) -> i32 {
+            // SAFETY: `qsort` invokes `cmp` with pointers to aligned `i32` elements inside `v`.
             unsafe { (*(a as *const i32)).cmp(&*(b as *const i32)) as i32 }
         }
         let mut v: [i32; 9] = [5, -1, 9, 3, 3, 0, 8, -7, 2];
+        // SAFETY: `v` has 9 contiguous 4-byte `i32` elements.
         unsafe { qsort(v.as_mut_ptr() as _, v.len(), 4, cmp) };
         assert_eq!(v, [-7, -1, 0, 2, 3, 3, 5, 8, 9]);
     }
 
     #[test]
     fn strings() {
+        // SAFETY: `s` and string literals are valid NUL-terminated byte arrays.
         unsafe {
             let s = b"hello\0";
             assert_eq!(strchr(s.as_ptr(), b'l' as i32), s.as_ptr().add(2));

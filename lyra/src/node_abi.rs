@@ -72,6 +72,9 @@ impl HostedNode {
         sample_rate: u32,
         nchannels: u32,
     ) -> Result<HostedNode, LoadError> {
+        if nchannels == 0 {
+            return Err(LoadError::Instantiate);
+        }
         let cpath = CString::new(path.as_os_str().to_string_lossy().as_bytes())
             .map_err(|_| LoadError::Dlopen("path has NUL".into()))?;
         let handle = libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
@@ -85,8 +88,7 @@ impl HostedNode {
             return Err(LoadError::Dlopen(msg));
         }
 
-        let sym = CString::new("lyra_node_descriptor").unwrap();
-        let dptr = libc::dlsym(handle, sym.as_ptr());
+        let dptr = libc::dlsym(handle, c"lyra_node_descriptor".as_ptr());
         if dptr.is_null() {
             libc::dlclose(handle);
             return Err(LoadError::NoDescriptor);
@@ -105,6 +107,10 @@ impl HostedNode {
                 got: d.abi_version,
                 want: LYRA_NODE_ABI_VERSION,
             });
+        }
+        if d.name.is_null() {
+            libc::dlclose(handle);
+            return Err(LoadError::MissingFn("name"));
         }
         let instantiate = d.instantiate.ok_or_else(|| {
             libc::dlclose(handle);
@@ -129,15 +135,25 @@ impl HostedNode {
     }
 
     pub fn name(&self) -> String {
-        unsafe { CStr::from_ptr((*self.desc).name).to_string_lossy().into_owned() }
+        // SAFETY: `self.desc` is non-null for the lifetime of `HostedNode`, and `load` verified `name` is non-null.
+        unsafe {
+            let p = (*self.desc).name;
+            if p.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(p).to_string_lossy().into_owned()
+            }
+        }
     }
 
     pub fn latency_frames(&self) -> u32 {
+        // SAFETY: `self.desc` points to a valid `NodeDesc` kept alive by `self.handle` until `Drop`.
         unsafe { (*self.desc).latency_frames }
     }
 
     /// Set a control parameter (no-op if the plugin doesn't provide set_param).
     pub fn set_param(&mut self, id: u32, value: f32) {
+        // SAFETY: `self.desc` and `self.instance` are valid until `Drop`.
         unsafe {
             if let Some(f) = (*self.desc).set_param {
                 f(self.instance, id, value);
@@ -148,7 +164,12 @@ impl HostedNode {
     /// Run one buffer of interleaved frames through the node (in place).
     /// `buf.len()` must be a multiple of the channel count.
     pub fn process(&mut self, frame_pos: u64, buf: &mut [f32]) {
-        let nframes = (buf.len() / self.nchannels.max(1) as usize) as u32;
+        if self.nchannels == 0 {
+            return;
+        }
+        let frames = buf.len() / self.nchannels as usize;
+        let nframes = u32::try_from(frames).unwrap_or(u32::MAX);
+        let usable = nframes as usize * self.nchannels as usize;
         let ctx = RunCtx {
             sample_rate: self.sample_rate,
             nframes,
@@ -156,17 +177,19 @@ impl HostedNode {
             _reserved: 0,
             frame_pos,
         };
+        // SAFETY: `self.desc` and `self.instance` are valid; `buf` has at least `nframes * nchannels` `f32` elements and the C ABI permits aliasing in/out pointers.
         unsafe {
-            let process = (*self.desc).process.unwrap();
-            // in-place: same pointer for in and out (the C ABI permits aliasing).
-            let p = buf.as_mut_ptr();
-            process(self.instance, &ctx, p as *const f32, p);
+            if let Some(process) = (*self.desc).process {
+                let p = buf[..usable].as_mut_ptr();
+                process(self.instance, &ctx, p as *const f32, p);
+            }
         }
     }
 }
 
 impl Drop for HostedNode {
     fn drop(&mut self) {
+        // SAFETY: `self.desc` and `self.instance` are valid; destroy is called once before `dlclose(self.handle)`.
         unsafe {
             if let Some(destroy) = (*self.desc).destroy {
                 destroy(self.instance);
@@ -205,6 +228,7 @@ mod tests {
     #[test]
     fn loads_and_reports_metadata() {
         let so = build_tremolo();
+        // SAFETY: `so` is compiled from the trusted in-repo `plugins/tremolo.c` fixture.
         let node = unsafe { HostedNode::load(&so, 48_000, 2).expect("loads") };
         assert_eq!(node.name(), "tremolo");
         assert_eq!(node.latency_frames(), 0);
@@ -213,6 +237,7 @@ mod tests {
     #[test]
     fn modulates_a_dc_signal() {
         let so = build_tremolo();
+        // SAFETY: `so` is compiled from the trusted in-repo `plugins/tremolo.c` fixture.
         let mut node = unsafe { HostedNode::load(&so, 48_000, 1).expect("loads") };
         // a DC input; tremolo should scale it by the 0..1 LFO -> varying output,
         // all within [0,1], not constant.
@@ -228,10 +253,12 @@ mod tests {
     fn streaming_state_persists_across_buffers() {
         let so = build_tremolo();
         // whole vs split: the LFO phase must carry across process() calls.
+        // SAFETY: `so` is compiled from the trusted in-repo `plugins/tremolo.c` fixture.
         let mut whole = unsafe { HostedNode::load(&so, 48_000, 1).unwrap() };
         let mut a = vec![1.0f32; 1000];
         whole.process(0, &mut a);
 
+        // SAFETY: `so` is compiled from the trusted in-repo `plugins/tremolo.c` fixture.
         let mut split = unsafe { HostedNode::load(&so, 48_000, 1).unwrap() };
         let mut b = vec![1.0f32; 1000];
         let (l, r) = b.split_at_mut(384);
@@ -246,6 +273,7 @@ mod tests {
     #[test]
     fn set_param_changes_behaviour() {
         let so = build_tremolo();
+        // SAFETY: `so` is compiled from the trusted in-repo `plugins/tremolo.c` fixture.
         let mut node = unsafe { HostedNode::load(&so, 48_000, 1).unwrap() };
         // depth 0 -> no modulation (passthrough at unity).
         node.set_param(1, 0.0); // PARAM_DEPTH = 0
@@ -269,8 +297,39 @@ mod tests {
                 c.wait()
             });
         if bogus.exists() {
+            // SAFETY: test-compiled shared object containing only `int unrelated(void)`.
             let r = unsafe { HostedNode::load(&bogus, 48_000, 1) };
             assert!(matches!(r, Err(LoadError::NoDescriptor)), "no descriptor -> rejected");
+        }
+    }
+
+    #[test]
+    fn null_descriptor_name_is_rejected() {
+        let null_name = std::env::temp_dir().join("lyra_null_name_plugin.so");
+        let src = format!(
+            "#include \"{}/include/lyra_node.h\"\n\
+             static void* inst(unsigned r, unsigned c) {{ (void)r; (void)c; return (void*)1; }}\n\
+             static void dest(void* p) {{ (void)p; }}\n\
+             static void proc(void* p, const lyra_run_ctx* c, const float* i, float* o) {{ (void)p; (void)c; (void)i; (void)o; }}\n\
+             static const lyra_node_desc DESC = {{ 1, 0, 1, 0, inst, dest, proc, 0 }};\n\
+             const lyra_node_desc* lyra_node_descriptor(void) {{ return &DESC; }}\n",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let ok = Command::new("cc")
+            .args(["-shared", "-fPIC", "-xc", "-", "-o"])
+            .arg(&null_name)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write;
+                c.stdin.take().unwrap().write_all(src.as_bytes())?;
+                c.wait()
+            })
+            .is_ok_and(|s| s.success());
+        if ok && null_name.exists() {
+            // SAFETY: test-compiled shared object with null `name` in `NodeDesc`.
+            let r = unsafe { HostedNode::load(&null_name, 48_000, 1) };
+            assert!(matches!(r, Err(LoadError::MissingFn("name"))));
         }
     }
 }

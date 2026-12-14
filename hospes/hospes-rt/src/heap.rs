@@ -38,6 +38,7 @@ struct Free {
 struct State {
     free: [*mut Free; CLASSES.len()],
 }
+// SAFETY: State is only accessed while holding STATE: Mutex<State>.
 unsafe impl Send for State {}
 
 static STATE: Mutex<State> = Mutex::new(State { free: [ptr::null_mut(); CLASSES.len()] });
@@ -68,7 +69,7 @@ fn class_for(size: usize, align: usize) -> Option<usize> {
 
 fn map_chunk(len: usize) -> Option<usize> {
     let len = sys::page_up(len);
-    if MAPPED.fetch_add(len, Ordering::Relaxed) + len > LIMIT.load(Ordering::Relaxed) {
+    if MAPPED.fetch_add(len, Ordering::Relaxed).saturating_add(len) > LIMIT.load(Ordering::Relaxed) {
         MAPPED.fetch_sub(len, Ordering::Relaxed);
         return None;
     }
@@ -85,7 +86,7 @@ fn map_chunk(len: usize) -> Option<usize> {
 pub fn alloc(size: usize, align: usize) -> *mut u8 {
     let size = size.max(1);
     let align = align.max(16);
-    if align > MAX_ALIGN || size > isize::MAX as usize / 2 {
+    if align > MAX_ALIGN || size > isize::MAX as usize / 2 || (align != 0 && !align.is_power_of_two()) {
         return ptr::null_mut();
     }
     if let Some(ci) = class_for(size, align) {
@@ -93,6 +94,8 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
         let mut st = STATE.lock();
         if st.free[ci].is_null() {
             let Some(c) = map_chunk(CHUNK) else { return ptr::null_mut() };
+            // SAFETY: map_chunk(CHUNK) returned a fresh 64 KiB-aligned RW mapping of CHUNK bytes;
+            // the ChunkHdr and Free nodes all lie within [c, c + CHUNK) and are guarded by STATE.
             unsafe {
                 ptr::write(c as *mut ChunkHdr, ChunkHdr { magic: MAGIC_SMALL, class: ci as u32, map_len: CHUNK, usable: class });
                 let mut p = c + first_block(class);
@@ -110,6 +113,7 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
             }
         }
         let f = st.free[ci];
+        // SAFETY: st.free[ci] is non-null and points to a live Free node inside a small chunk guarded by STATE.
         unsafe { st.free[ci] = (*f).next };
         return f as *mut u8;
     }
@@ -118,19 +122,22 @@ pub fn alloc(size: usize, align: usize) -> *mut u8 {
     let Some(total) = size.checked_add(off) else { return ptr::null_mut() };
     let Some(c) = map_chunk(total) else { return ptr::null_mut() };
     let map_len = sys::page_up(total);
+    // SAFETY: map_chunk(total) returned a fresh 64 KiB-aligned RW mapping of map_len >= HDR bytes.
     unsafe {
         ptr::write(c as *mut ChunkHdr, ChunkHdr { magic: MAGIC_LARGE, class: u32::MAX, map_len, usable: map_len - off });
     }
     (c + off) as *mut u8
 }
 
-unsafe fn hdr(p: *mut u8) -> &'static ChunkHdr {
-    let h = &*((p as usize & !(CHUNK - 1)) as *const ChunkHdr);
-    if h.magic != MAGIC_SMALL && h.magic != MAGIC_LARGE {
+unsafe fn hdr_ptr(p: *mut u8) -> *const ChunkHdr {
+    let ptr = (p as usize & !(CHUNK - 1)) as *const ChunkHdr;
+    let h = &*ptr;
+    let valid_small = h.magic == MAGIC_SMALL && (h.class as usize) < CLASSES.len();
+    if !valid_small && h.magic != MAGIC_LARGE {
         crate::hlog!("hospes: heap: free of a pointer we did not allocate: {:p}", p);
         sys::exit(134);
     }
-    h
+    ptr
 }
 
 /// Free a block from [`alloc`]. Null is ignored.
@@ -138,16 +145,17 @@ pub unsafe fn free(p: *mut u8) {
     if p.is_null() {
         return;
     }
-    let h = hdr(p);
-    if h.magic == MAGIC_SMALL {
-        let ci = h.class as usize;
+    let hp = hdr_ptr(p);
+    let magic = (*hp).magic;
+    if magic == MAGIC_SMALL {
+        let ci = (*hp).class as usize;
         let f = p as *mut Free;
         let mut st = STATE.lock();
         (*f).next = st.free[ci];
         st.free[ci] = f;
     } else {
         let base = p as usize & !(CHUNK - 1);
-        let len = h.map_len;
+        let len = (*hp).map_len;
         let _ = sys::munmap(base, len);
         MAPPED.fetch_sub(len, Ordering::Relaxed);
     }
@@ -158,11 +166,11 @@ pub unsafe fn usable_size(p: *mut u8) -> usize {
     if p.is_null() {
         return 0;
     }
-    let h = hdr(p);
-    if h.magic == MAGIC_SMALL {
-        CLASSES[h.class as usize]
+    let hp = hdr_ptr(p);
+    if (*hp).magic == MAGIC_SMALL {
+        CLASSES[(*hp).class as usize]
     } else {
-        h.usable
+        (*hp).usable
     }
 }
 
@@ -185,6 +193,7 @@ pub unsafe fn realloc(p: *mut u8, new: usize, align: usize) -> *mut u8 {
 /// `GlobalAlloc` over the same heap.
 pub struct Heap;
 
+// SAFETY: Heap delegates to the thread-safe global hospes-rt allocator.
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         alloc(l.size(), l.align())

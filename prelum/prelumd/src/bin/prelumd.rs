@@ -24,6 +24,8 @@
 //! that may act for an app (`FOR`); the app's person and persona come from
 //! the launch registry at `--registry` (portcullis-peer's default).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;

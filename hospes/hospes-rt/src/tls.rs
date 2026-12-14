@@ -55,6 +55,9 @@ pub fn add_module(t: Template) -> Option<usize> {
         return None;
     }
     let a = t.align.max(1);
+    if !a.is_power_of_two() || t.filesz > t.memsz {
+        return None;
+    }
     let off = align_up(TOTAL.load(Ordering::Relaxed), a);
     M_IMAGE[m].store(t.image, Ordering::Relaxed);
     M_FILESZ[m].store(t.filesz, Ordering::Relaxed);
@@ -176,6 +179,8 @@ pub fn new_tcb() -> sys::R<Tcb> {
     let region = sys::mmap_anon(len, sys::PROT_READ | sys::PROT_WRITE)?;
     let tp = region + tp_off;
     let block = region + block_off;
+    // SAFETY: `region` is a freshly mmap'd RW allocation of `len` bytes; `state`, `dtv`,
+    // module TLS blocks, and arch TCB header fields all fit inside `[region, region + len)`.
     unsafe {
         #[cfg(target_arch = "x86_64")]
         let state = (tp + STATE_OFF) as *mut ThreadState;
@@ -228,6 +233,7 @@ pub fn current() -> *mut ThreadState {
         (tp + STATE_OFF) as *mut ThreadState
     }
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: Calling thread has an installed Hospes TCB whose TPIDR_EL0 points to `{ dtv, state_ptr }`.
     unsafe {
         *((tp + 8) as *const *mut ThreadState)
     }
@@ -240,6 +246,7 @@ pub fn install_main() -> sys::R<()> {
         return Ok(());
     }
     let tcb = new_tcb()?;
+    // SAFETY: `tcb.tp` points to a freshly allocated arch-valid TCB for the main thread.
     unsafe { sys::set_tp(tcb.tp) }
 }
 

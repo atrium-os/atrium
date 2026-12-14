@@ -584,8 +584,9 @@ fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), String> {
     if rc != 0 {
         return Err(format!("pipe() failed: {}", io::Error::last_os_error()));
     }
-    // SAFETY: `pipe()` succeeded and returned two freshly created file descriptors.
+    // SAFETY: `pipe()` succeeded and returned `fds[0]` as a freshly created read fd.
     let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `pipe()` succeeded and returned `fds[1]` as a freshly created write fd.
     let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     for fd in [r.as_raw_fd(), w.as_raw_fd()] {
         // SAFETY: `fd` is a valid live pipe descriptor owned above.

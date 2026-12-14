@@ -105,7 +105,10 @@ impl Jailed {
     fn create(&self, req: Request, stdio: [std::os::fd::BorrowedFd<'_>; 3]) -> io::Result<OwnedFd> {
         let mut c = jaild::client::Client::connect(&self.jaild).map_err(|e| io::Error::other(format!("connect {}: {e}", self.jaild)))?;
         let (resp, got) = c.send_with_fds(&req, &stdio, 1).map_err(|e| io::Error::other(format!("jaild: {e}")))?;
-        // SAFETY: jaild handed these over; each is owned once.
+        if got.iter().any(|&fd| fd < 0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "jaild sent negative fd"));
+        }
+        // SAFETY: jaild handed these valid (`>= 0`) descriptors over; each is owned once.
         let mut got: Vec<OwnedFd> = got.into_iter().map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }).collect();
         match resp {
             Response::JailCreated(r) if r.procdesc_attached => got.pop().ok_or_else(|| io::Error::other("jaild sent no procdesc")),

@@ -71,6 +71,7 @@ fn fake_lyrad(sock: PathBuf) -> (mpsc::Receiver<ToEngine>, mpsc::Receiver<Ring>)
 }
 
 fn me() -> u32 {
+    // SAFETY: `getuid()` takes no arguments and cannot fail.
     unsafe { libc::getuid() }
 }
 

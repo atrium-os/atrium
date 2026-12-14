@@ -11,6 +11,8 @@
 //! - one module per role's messages: [`credential`], [`doc_viewer`], [`editor_ext`] (Artifex plugins), [`media_player`], [`picker`], [`print`],
 //!   [`share`] (the share sheet) and [`share_target`].
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod audio;
 pub mod catalogue;
 pub mod client;
@@ -48,7 +50,11 @@ pub fn start_trace_at(who: &str, stage: &str, us: u64, tag: &str) {
 /// CLOCK_MONOTONIC in microseconds: one clock for every process and jail.
 pub fn monotonic_us() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: clock_gettime writes the one timespec it is given.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000
+    // SAFETY: `clock_gettime` writes the valid stack `timespec` pointer.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return 0;
+    }
+    let sec = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nsec = u64::try_from(ts.tv_nsec).unwrap_or(0);
+    sec.saturating_mul(1_000_000).saturating_add(nsec / 1_000)
 }

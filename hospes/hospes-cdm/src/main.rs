@@ -15,6 +15,7 @@
 //! closes. The CDM never sees a path, a socket of its own or the network.
 #![no_std]
 #![no_main]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 extern crate alloc;
 
@@ -186,8 +187,8 @@ pub fn hospes_main(info: &'static StartInfo) -> i32 {
     let v = version();
     let mut ver = Vec::new();
     if !v.is_null() {
-        // Safety: a NUL-terminated string from the CDM; capped.
         for i in 0..256 {
+            // SAFETY: `GetCdmVersion` returns a valid NUL-terminated C string; loop stops at NUL or 256.
             let c = unsafe { *v.add(i) };
             if c == 0 {
                 break;
@@ -202,6 +203,7 @@ pub fn hospes_main(info: &'static StartInfo) -> i32 {
         c.destroy();
     }
     if let Some(deinit) = lib.sym("DeinitializeCdmModule") {
+        // SAFETY: `DeinitializeCdmModule` matches `extern "C" fn()` in `content_decryption_module.h`.
         let f: Init = unsafe { core::mem::transmute(deinit) };
         f();
     }
@@ -212,6 +214,7 @@ fn run_init(lib: &Library) {
     static ARGV0: &[u8] = b"hospes-cdm\0";
     let argv: [*const u8; 2] = [ARGV0.as_ptr(), core::ptr::null()];
     let envp: [*const u8; 1] = [core::ptr::null()];
+    // SAFETY: `argv` (argc = 1) and `envp` are valid NUL-terminated pointer arrays.
     unsafe { lib.run_init(1, argv.as_ptr(), envp.as_ptr()) };
 }
 

@@ -74,11 +74,12 @@ pub fn peer_uid(s: &std::os::unix::net::UnixStream) -> Option<u32> {
     }
     #[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
     {
+        // SAFETY: `libc::ucred` is a plain C struct initialized before `getsockopt` fills it.
         let mut c: libc::ucred = unsafe { std::mem::zeroed() };
         let mut n = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         // SAFETY: SO_PEERCRED into a ucred of the size given.
         let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut c as *mut libc::ucred).cast(), &mut n) };
-        (r == 0).then_some(c.uid)
+        (r == 0 && n as usize == std::mem::size_of::<libc::ucred>()).then_some(c.uid)
     }
 }
 

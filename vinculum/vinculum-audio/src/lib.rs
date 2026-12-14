@@ -1,6 +1,7 @@
 //! Initiator side of one AVDTP signalling session and its A2DP/SBC media stream.
 //! The channel owner must close both channels on any error or link loss.
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 #[allow(warnings, clippy::all)]
 mod avdtp {
     include!(concat!(env!("OUT_DIR"), "/avdtp.rs"));

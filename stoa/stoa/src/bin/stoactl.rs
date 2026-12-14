@@ -12,6 +12,8 @@
 //! Ctrl-] detaches (the shell keeps running in `stoad`); the shell exiting
 //! (`Bye`) ends the client.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::Read;
 use std::net::UdpSocket;
 use std::os::unix::net::UnixStream;
@@ -524,6 +526,7 @@ fn resize_loop(sock: UdpSocket, key: Vec<u8>, seq: Arc<AtomicU32>, stop: Arc<Ato
 /// Current terminal size of `fd` (cols, rows) via TIOCGWINSZ. `None` if not
 /// a tty (e.g. piped) or zero-sized.
 fn winsize(fd: i32) -> Option<(u16, u16)> {
+    // SAFETY: `libc::winsize` is a C POD struct; zero-initialization is valid before `ioctl`.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: TIOCGWINSZ writes the winsize struct for a tty fd.
     let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
@@ -555,11 +558,14 @@ impl RawMode {
     fn enable(fd: i32) -> Option<RawMode> {
         // SAFETY: zeroed termios is valid scratch for tcgetattr.
         let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is open and `orig` is a valid writable `libc::termios`.
         if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
             return None;
         }
         let mut raw = orig;
+        // SAFETY: `raw` is an initialized `libc::termios`.
         unsafe { libc::cfmakeraw(&mut raw) };
+        // SAFETY: `fd` is open and `raw` is an initialized `libc::termios`.
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
             return None;
         }
@@ -569,6 +575,7 @@ impl RawMode {
 
 impl Drop for RawMode {
     fn drop(&mut self) {
+        // SAFETY: `self.fd` is open and `self.orig` is the saved `libc::termios` from `tcgetattr`.
         unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig) };
     }
 }

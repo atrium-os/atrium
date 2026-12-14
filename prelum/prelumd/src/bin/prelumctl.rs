@@ -1,4 +1,7 @@
 //! prelumctl: prelumd from the console (docs/spec/printing.md §6.4).
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //!
 //! ```text
 //! prelumctl [--socket PATH] printers

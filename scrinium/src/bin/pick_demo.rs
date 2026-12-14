@@ -13,6 +13,8 @@
 //! Logs `pick-demo: file NAME SIZE <first line>`, `pick-demo: folder AT
 //! <entries>`, `pick-demo: cancelled`, `pick-demo: failed WHY`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{Read, Seek, Write};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;

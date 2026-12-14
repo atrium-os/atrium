@@ -29,6 +29,8 @@
 //! Arca save that entry for exactly this server and key, and dispensatord
 //! starts the share server, which gets the password from Arca itself.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};

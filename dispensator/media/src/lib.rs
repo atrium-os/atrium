@@ -31,6 +31,8 @@
 //! app's jail for as long as that jail runs (§4.8); only root may ask (the
 //! picker and the file manager's launch go through portcullisd).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use serde::{Deserialize, Serialize};
 
 pub use aqueduct::classes::CLASS_MEDIA as CLASS;

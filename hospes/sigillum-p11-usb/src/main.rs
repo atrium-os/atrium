@@ -17,6 +17,8 @@
 //! broker checks it. It never sends an APDU itself.
 //!
 //! `SIGILLUM_TOKEN=vvvv:pppp` picks another token than 338c:0032.
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -143,6 +145,7 @@ impl Token {
         // Safety: usbfs ioctls with their own structures.
         unsafe { libc::ioctl(fd, USBDEVFS_IOCTL, &mut io) };
         let mut n = self.ifno as u32;
+        // SAFETY: `fd` is an open usbfs node and `&mut n` points to a valid `u32` interface number.
         if unsafe { libc::ioctl(fd, USBDEVFS_CLAIMINTERFACE, &mut n) } < 0 {
             return Err(io::Error::other(format!("claim interface {}: {} (is pcscd running?)", self.ifno, io::Error::last_os_error())));
         }
@@ -206,13 +209,15 @@ fn socketpair(kind: i32) -> io::Result<(OwnedFd, OwnedFd)> {
 fn read_pin() -> io::Result<Pin> {
     let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
     let fd = tty.as_raw_fd();
-    // Safety: termios is plain data; restored below.
+    // SAFETY: `termios` is plain C data initialized immediately by `tcgetattr`.
     let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is `/dev/tty` and `&mut old` is a valid `libc::termios` buffer.
     if unsafe { libc::tcgetattr(fd, &mut old) } < 0 {
         return Err(io::Error::last_os_error());
     }
     let mut t = old;
     t.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    // SAFETY: `fd` is `/dev/tty` and `t` is a valid `termios` copied from `tcgetattr`.
     unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) };
     write!(tty, "Token PIN (not shown): ")?;
     let mut pin = Zeroizing::new(Vec::new());
@@ -221,6 +226,7 @@ fn read_pin() -> io::Result<Pin> {
         pin.push(c[0]);
     }
     zeroize::Zeroize::zeroize(&mut c);
+    // SAFETY: Restores the original `termios` saved by `tcgetattr` above.
     unsafe { libc::tcsetattr(fd, libc::TCSANOW, &old) };
     writeln!(tty)?;
     if pin.is_empty() {

@@ -14,6 +14,8 @@
 //!   exactly, so a recording shows every dropped, repeated or corrupted frame;
 //!   play it at volume 1 on a bit-perfect path; qemu-xhci-isoch.md §4 A).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use lyra_protocol::client::Client;
 use lyra_protocol::wire::{action, MediaAction, Role, SessionState, StreamParams, ToApp};
 

@@ -95,7 +95,9 @@ impl Revision {
 
 fn check_name(folder: &File, name: &CStr, file: &File) -> io::Result<()> {
     let m = file.metadata()?;
+    // SAFETY: `libc::stat` is a plain C struct initialized before `fstatat` populates it.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `folder` is an open directory fd, `name` is NUL-terminated, and `st` is writable.
     if unsafe {
         libc::fstatat(
             folder.as_raw_fd(),
@@ -133,6 +135,7 @@ pub fn grant(path: &Path, file: &File) -> io::Result<Token> {
 }
 
 pub(crate) fn grant_at(folder: File, name: CString, file: &File, bookmark_scope: Option<crate::bookmarks::Scope>) -> io::Result<Token> {
+    // SAFETY: `F_GETFL` on a live `File` descriptor takes no pointer arguments.
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
     if flags < 0 {
         return Err(io::Error::last_os_error());
@@ -215,6 +218,7 @@ fn may_retain(file: &File) -> bool {
     if unsafe { libc::fstatfs(file.as_raw_fd(), buf.as_mut_ptr()) } != 0 {
         return false;
     }
+    // SAFETY: `fstatfs` succeeded (returned 0), so `buf` is fully initialized.
     let buf = unsafe { buf.assume_init() };
     // SAFETY: f_fstypename is NUL-terminated by fstatfs.
     matches!(unsafe { CStr::from_ptr(buf.f_fstypename.as_ptr()) }.to_bytes(), b"tessera" | b"nullfs")
@@ -319,6 +323,7 @@ fn commit_with(
                     metadata: staged.metadata()?,
                     digest: Some(digest),
                 };
+                // SAFETY: `stage` and `grant.folder` are open directory fds and `tmp`/`grant.name` are NUL-terminated.
                 if unsafe {
                     libc::renameat(
                         stage,
@@ -365,8 +370,8 @@ fn prepare_replacement(file: &File, old: &Metadata, out: &File) -> io::Result<()
     }
     // The group first, while Scrinium owns the replacement; the owner is
     // given back just before publication (`give_back`).
-    // SAFETY: fchown on a descriptor we hold; -1 keeps the owner.
     if out.metadata()?.gid() != old.gid()
+        // SAFETY: fchown on a descriptor we hold; -1 keeps the owner.
         && unsafe { libc::fchown(out.as_raw_fd(), u32::MAX, old.gid()) } != 0
     {
         return Err(io::Error::other(
@@ -392,15 +397,19 @@ fn preserve_metadata(old: &File, new: &File) -> io::Result<()> {
         fn acl_free(acl: *mut libc::c_void) -> i32;
     }
     for (option, kind) in [(64, 4), (59, 2)] {
+        // SAFETY: `old` is an open file descriptor and `option` is a valid `fpathconf` query.
         if unsafe { libc::fpathconf(old.as_raw_fd(), option) } <= 0 {
             continue;
         }
+        // SAFETY: `old` is an open descriptor and `kind` is a valid FreeBSD `acl_type_t`.
         let acl = unsafe { acl_get_fd_np(old.as_raw_fd(), kind) };
         if acl.is_null() {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `new` is an open descriptor and `acl` is a non-null `acl_t` from `acl_get_fd_np`.
         let rc = unsafe { acl_set_fd_np(new.as_raw_fd(), acl, kind) };
         let err = io::Error::last_os_error();
+        // SAFETY: `acl` is non-null and freed exactly once after `acl_set_fd_np`.
         unsafe {
             acl_free(acl);
         }
@@ -410,6 +419,7 @@ fn preserve_metadata(old: &File, new: &File) -> io::Result<()> {
         break;
     }
     // Refuse an attributed file rather than discard its provenance or other attributes.
+    // SAFETY: `old` is an open descriptor and null/0 queries the required attribute list length.
     let n = unsafe {
         libc::extattr_list_fd(
             old.as_raw_fd(),
@@ -524,6 +534,7 @@ mod tests {
             assert_eq!(asked.get(), 1);
             std::process::exit(0);
         }
+        // SAFETY: `geteuid` takes no arguments and always succeeds.
         if unsafe { libc::geteuid() } != 0 {
             eprintln!("skipped: needs root to make a workbook owned by another uid");
             return;

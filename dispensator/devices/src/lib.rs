@@ -16,6 +16,8 @@
 //! no op sends it anywhere, and only Curia's jail is given the socket
 //! (capability `device-list`).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use serde::{Deserialize, Serialize};
 
 pub use aqueduct::classes::CLASS_DEVICES as CLASS;

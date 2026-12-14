@@ -1,5 +1,7 @@
 //! `atrium-install-tui` — serial/console Conditor installer client.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs;
 use std::io;
 use std::path::PathBuf;

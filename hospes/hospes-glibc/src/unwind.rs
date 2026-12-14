@@ -28,6 +28,7 @@ static FINDER: Finder = Finder {
     libs: [const { Lib { start: AtomicUsize::new(0), end: AtomicUsize::new(0), base: AtomicUsize::new(0), hdr: AtomicUsize::new(0) } }; 8],
 };
 
+// SAFETY: Finder accesses only atomic fields with Acquire/Release ordering across threads.
 unsafe impl EhFrameFinder for Finder {
     fn find(&self, pc: usize) -> Option<FrameInfo> {
         let n = self.n.load(Ordering::Acquire).min(self.libs.len());
@@ -66,6 +67,9 @@ pub(crate) fn register_self(auxv: &[(usize, usize)]) {
     const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
     let get = |k| auxv.iter().find(|e| e.0 == k).map(|e| e.1);
     let (Some(phdr), Some(n)) = (get(AT_PHDR), get(AT_PHNUM)) else { return };
+    if phdr == 0 || n == 0 {
+        return;
+    }
     #[repr(C)]
     struct Phdr {
         p_type: u32,
@@ -77,17 +81,17 @@ pub(crate) fn register_self(auxv: &[(usize, usize)]) {
         p_memsz: u64,
         p_align: u64,
     }
-    // Safety: the kernel's description of our own program headers.
+    // SAFETY: `AT_PHDR`/`AT_PHNUM` from the kernel auxv describe our own mapped program headers.
     let ph = unsafe { core::slice::from_raw_parts(phdr as *const Phdr, n) };
-    let base = ph.iter().find(|p| p.p_type == PT_PHDR).map_or(0, |p| phdr - p.p_vaddr as usize);
+    let base = ph.iter().find(|p| p.p_type == PT_PHDR).map_or(0, |p| phdr.wrapping_sub(p.p_vaddr as usize));
     let (mut lo, mut hi) = (usize::MAX, 0);
     for p in ph.iter().filter(|p| p.p_type == PT_LOAD && p.p_flags & 1 != 0) {
-        lo = lo.min(base + p.p_vaddr as usize);
-        hi = hi.max(base + (p.p_vaddr + p.p_memsz) as usize);
+        lo = lo.min(base.wrapping_add(p.p_vaddr as usize));
+        hi = hi.max(base.wrapping_add((p.p_vaddr + p.p_memsz) as usize));
     }
     if let Some(h) = ph.iter().find(|p| p.p_type == PT_GNU_EH_FRAME) {
         if lo < hi {
-            register(lo, hi, base, base + h.p_vaddr as usize);
+            register(lo, hi, base, base.wrapping_add(h.p_vaddr as usize));
         }
     }
 }

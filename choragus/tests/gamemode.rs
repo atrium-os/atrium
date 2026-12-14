@@ -25,6 +25,7 @@ fn dir(tag: &str) -> PathBuf {
 }
 
 fn me() -> u32 {
+    // SAFETY: `getuid()` takes no arguments and cannot fail.
     unsafe { libc::getuid() }
 }
 

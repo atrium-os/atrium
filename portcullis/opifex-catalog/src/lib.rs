@@ -21,6 +21,8 @@
 //! fetch function, so the jailed checker can run it on bytes the fetcher
 //! handed over.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};

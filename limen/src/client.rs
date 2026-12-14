@@ -281,6 +281,27 @@ impl Parent {
 /// one connection; every call names its embed).
 pub struct Child(Wire<ChildEvent>, VecDeque<std::os::fd::OwnedFd>);
 
+fn parse_limen_fd(val: Option<&str>) -> io::Result<i32> {
+    match val {
+        None | Some("") => Ok(0),
+        Some(s) => s
+            .parse::<i32>()
+            .ok()
+            .filter(|&fd| fd >= 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid LIMEN_FD")),
+    }
+}
+
+fn limen_fd() -> io::Result<i32> {
+    match std::env::var("LIMEN_FD") {
+        Ok(v) => parse_limen_fd(Some(v.as_str())),
+        Err(std::env::VarError::NotPresent) => Ok(0),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 LIMEN_FD"))
+        }
+    }
+}
+
 impl Child {
     /// A child limend started through portcullisd: its channel is its stdin
     /// (limen.md §4; `LIMEN_FD` names another descriptor, for development).
@@ -290,9 +311,9 @@ impl Child {
     /// this only in an app started as a role provider: it takes stdin over.
     pub fn embedded() -> Result<(Self, std::os::unix::net::UnixStream), Error> {
         use std::os::fd::FromRawFd;
-        let fd: i32 = std::env::var("LIMEN_FD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        // SAFETY: the descriptor is the limend channel portcullisd installed
-        // for this child, and nothing else in the process owns it.
+        let fd = limen_fd()?;
+        // SAFETY: `fd` is >= 0 (validated by `limen_fd`) and is the limend channel
+        // portcullisd installed for this child, owned exclusively once at startup.
         let s = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
         Self::embedded_on(s)
     }
@@ -304,9 +325,9 @@ impl Child {
     /// reads the frescod connection that follows.
     pub fn standby_fetch() -> io::Result<std::os::fd::OwnedFd> {
         use std::os::fd::BorrowedFd;
-        let fd: i32 = std::env::var("LIMEN_FD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        // SAFETY: the limend channel stays open for the process's life; this
-        // only borrows it for one receive.
+        let fd = limen_fd()?;
+        // SAFETY: `fd` is >= 0 (validated by `limen_fd`) and stays open for the
+        // process's life; this only borrows it for one receive.
         let channel = unsafe { BorrowedFd::borrow_raw(fd) };
         let mut fds = portcullis_ipc::recv_fds(&channel, 1)?;
         match (fds.pop(), fds.is_empty()) {
@@ -404,5 +425,21 @@ impl Child {
     /// The descriptor of the last [`ChildEvent::MessageFd`] polled.
     pub fn take_fd(&mut self) -> Option<std::os::fd::OwnedFd> {
         self.1.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limen_fd_rejects_negative_and_malformed() {
+        assert_eq!(parse_limen_fd(None).unwrap(), 0);
+        assert_eq!(parse_limen_fd(Some("")).unwrap(), 0);
+        assert_eq!(parse_limen_fd(Some("0")).unwrap(), 0);
+        assert_eq!(parse_limen_fd(Some("4")).unwrap(), 4);
+        assert!(parse_limen_fd(Some("-1")).is_err());
+        assert!(parse_limen_fd(Some("-42")).is_err());
+        assert!(parse_limen_fd(Some("abc")).is_err());
     }
 }

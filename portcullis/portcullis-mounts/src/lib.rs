@@ -28,6 +28,8 @@
 //! leave the pile, which is why teardown converges and why it complains when
 //! it cannot.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

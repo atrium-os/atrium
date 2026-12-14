@@ -121,6 +121,8 @@ const GLOBAL: usize = usize::MAX;
 static CURRENT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(GLOBAL);
 
 pub(crate) fn init() {
+    // SAFETY: Called once during single-threaded startup before any library code runs;
+    // B, TOLOWER, TOUPPER are static arrays of 384 elements, so `.add(128)` is in-bounds.
     unsafe {
         B_PTR = B.as_ptr().add(128);
         TOLOWER_PTR = TOLOWER.as_ptr().add(128);
@@ -214,6 +216,9 @@ pub unsafe extern "C" fn wcrtomb(s: *mut u8, wc: u32, _ps: *mut c_void) -> usize
 
 /// `mbsnrtowcs`: at most `nms` bytes of `*src`, at most `len` characters into `dst`.
 pub unsafe extern "C" fn mbsnrtowcs(dst: *mut u32, src: *mut *const u8, nms: usize, len: usize, _ps: *mut c_void) -> usize {
+    if src.is_null() || (*src).is_null() {
+        return 0;
+    }
     let mut s = *src;
     let mut n = 0;
     let mut used = 0;
@@ -248,6 +253,9 @@ pub unsafe extern "C" fn mbsrtowcs(dst: *mut u32, src: *mut *const u8, len: usiz
     mbsnrtowcs(dst, src, usize::MAX, len, ps)
 }
 pub unsafe extern "C" fn wcsnrtombs(dst: *mut u8, src: *mut *const u32, nwc: usize, len: usize, _ps: *mut c_void) -> usize {
+    if src.is_null() || (*src).is_null() {
+        return 0;
+    }
     let mut s = *src;
     let mut n = 0;
     let mut used = 0;
@@ -312,6 +320,7 @@ mod tests {
     #[test]
     fn tables_match_glibc_c_locale() {
         init();
+        // SAFETY: Both tables are indexed over `-128..256` from their +128 base pointers.
         unsafe {
             let (ours, theirs) = (*__ctype_b_loc(), *c_b_loc());
             let (ol, tl) = (*__ctype_tolower_loc(), *c_tolower_loc());
@@ -326,6 +335,7 @@ mod tests {
 
     #[test]
     fn multibyte_is_ascii() {
+        // SAFETY: Test passes valid stack buffers and NUL-terminated static byte literals.
         unsafe {
             let mut w = 0u32;
             assert_eq!(mbrtowc(&mut w, b"A".as_ptr(), 1, core::ptr::null_mut()), 1);

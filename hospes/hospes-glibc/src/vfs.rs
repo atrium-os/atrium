@@ -44,7 +44,9 @@ pub fn set_library(lib: &Library) {
 fn maps_for(path: &str, lib: &Library) -> String {
     let page_down = |x: usize| x & !(sys::PAGE - 1);
     let page_up = |x: usize| (x + sys::PAGE - 1) & !(sys::PAGE - 1);
-    let relro = lib.img.relro.map(|(a, l)| (page_down(lib.base + a as usize), page_down(lib.base + (a + l) as usize)));
+    let relro = lib.img.relro.map(|(a, l)| {
+        (page_down(lib.base.wrapping_add(a as usize)), page_down(lib.base.wrapping_add(a.wrapping_add(l) as usize)))
+    });
     let mut out = String::new();
     let mut line = |s: usize, e: usize, r: bool, w: bool, x: bool, off: usize, file: bool| {
         if e <= s {
@@ -67,7 +69,7 @@ fn maps_for(path: &str, lib: &Library) -> String {
         out.push_str(&l);
     };
     for seg in &lib.img.segments {
-        let va = lib.base + seg.vaddr as usize;
+        let va = lib.base.wrapping_add(seg.vaddr as usize);
         let start = page_down(va);
         let file_end = if seg.filesz > 0 { page_up(va + seg.filesz as usize) } else { start };
         let mem_end = page_up(va + seg.memsz as usize);

@@ -219,7 +219,7 @@ pub fn statvfs(p: &Path) -> Option<(u64, u64, bool)> {
             return None;
         }
         let f = s.f_frsize as u64;
-        Some((s.f_blocks as u64 * f, s.f_bavail as u64 * f, s.f_flag & libc::ST_RDONLY != 0))
+        Some(((s.f_blocks as u64).saturating_mul(f), (s.f_bavail as u64).saturating_mul(f), s.f_flag & libc::ST_RDONLY != 0))
     }
 }
 

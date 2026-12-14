@@ -26,6 +26,7 @@ pub struct StartInfo {
     pub auxv: &'static [(usize, usize)],
 }
 
+// SAFETY: StartInfo pointers (argv, envp) reference immutable process startup strings written by the kernel.
 unsafe impl Sync for StartInfo {}
 
 impl StartInfo {
@@ -34,10 +35,12 @@ impl StartInfo {
         if i >= self.argc {
             return None;
         }
+        // SAFETY: i < self.argc, and argv contains argc valid NUL-terminated C string pointers from startup.
         unsafe { Some(cstr(*self.argv.add(i))) }
     }
     /// Argument `i` including its NUL terminator, for system calls.
     pub fn arg_z(&self, i: usize) -> Option<&'static [u8]> {
+        // SAFETY: arg(i) returns the slice up to the NUL terminator, so len + 1 bytes including NUL are valid.
         self.arg(i).map(|a| unsafe { core::slice::from_raw_parts(a.as_ptr(), a.len() + 1) })
     }
     pub fn aux(&self, key: usize) -> Option<usize> {
@@ -45,6 +48,7 @@ impl StartInfo {
     }
     pub fn env(&self, name: &str) -> Option<&'static [u8]> {
         let mut p = self.envp;
+        // SAFETY: self.envp is a NULL-terminated array of NUL-terminated C strings from startup.
         unsafe {
             while !(*p).is_null() {
                 let e = cstr(*p);
@@ -69,6 +73,7 @@ pub unsafe fn cstr(p: *const u8) -> &'static [u8] {
 static INFO: AtomicPtr<StartInfo> = AtomicPtr::new(core::ptr::null_mut());
 
 pub fn info() -> &'static StartInfo {
+    // SAFETY: hospes_rt_entry publishes a &'static StartInfo in INFO with Release ordering before hospes_main.
     unsafe { &*INFO.load(Ordering::Acquire) }
 }
 

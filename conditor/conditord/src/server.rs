@@ -542,9 +542,15 @@ fn chown_socket_installer_if_root(path: &Path, dry_run: bool) -> io::Result<()> 
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let gname = std::ffi::CString::new("_installer")
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    // SAFETY: gname is NUL-terminated; getgrnam returns null or a static group record.
-    let grp = unsafe { libc::getgrnam(gname.as_ptr()) };
-    if grp.is_null() {
+    // SAFETY: `libc::group` is a plain C struct initialized before `getgrnam_r` populates it.
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut gbuf = vec![0 as libc::c_char; 4096];
+    let mut out: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: `gname` is NUL-terminated; `grp`, `gbuf`, and `out` remain valid across `getgrnam_r`.
+    let grc = unsafe {
+        libc::getgrnam_r(gname.as_ptr(), &mut grp, gbuf.as_mut_ptr(), gbuf.len(), &mut out)
+    };
+    if grc != 0 || out.is_null() {
         if dry_run {
             return Ok(());
         }
@@ -553,8 +559,7 @@ fn chown_socket_installer_if_root(path: &Path, dry_run: bool) -> io::Result<()> 
             "required group '_installer' not found for conditord socket access control",
         ));
     }
-    // SAFETY: grp is non-null.
-    let gid = unsafe { (*grp).gr_gid };
+    let gid = grp.gr_gid;
     // SAFETY: cpath is NUL-terminated; sets root:_installer ownership on the socket.
     let rc = unsafe { libc::chown(cpath.as_ptr(), 0, gid) };
     if rc != 0 {

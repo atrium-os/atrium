@@ -66,6 +66,7 @@ const LAMIOC_DROP: u64 = IOC_VOID | ((b'L' as u64) << 8) | 8; // _IO('L', 8)
 /// another thread or process can [`adopt`] it. FreeBSD-only; 0 elsewhere.
 #[cfg(target_os = "freebsd")]
 pub fn current_tid() -> i32 {
+    // SAFETY: `pthread_getthreadid_np()` takes no arguments and returns the calling thread's kernel id.
     unsafe { libc::pthread_getthreadid_np() as i32 }
 }
 #[cfg(not(target_os = "freebsd"))]
@@ -77,10 +78,12 @@ pub fn current_tid() -> i32 {
 /// before `cap_enter` (Capsicum blocks new opens); the returned fd is held for
 /// the node's life and the adopt/drop ioctls run on it after confinement.
 pub fn open_lane() -> io::Result<OwnedFd> {
+    // SAFETY: `"/dev/laminar"` is a static NUL-terminated C string literal.
     let fd = unsafe { libc::open(c"/dev/laminar".as_ptr(), libc::O_RDWR) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` is a valid non-negative descriptor newly returned by `open`.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
@@ -92,6 +95,7 @@ pub fn open_lane() -> io::Result<OwnedFd> {
 /// processes on the budget of whoever asked for the effect, self-regulating.
 pub fn adopt(fd: &OwnedFd, pid: i32, tid: i32) -> io::Result<()> {
     let req = LamLaneReqFor { pid, tid, ..Default::default() };
+    // SAFETY: `fd` is an open `/dev/laminar` descriptor and `&req` matches `LAMIOC_ADOPT`'s `LamLaneReqFor` input layout.
     let rc = unsafe { libc::ioctl(fd.as_raw_fd(), LAMIOC_ADOPT, &req) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
@@ -102,6 +106,7 @@ pub fn adopt(fd: &OwnedFd, pid: i32, tid: i32) -> io::Result<()> {
 /// Undo [`adopt`] for the calling thread. Also implicit when the adopted
 /// entity is torn down — the kernel invalidates stale adopters by generation.
 pub fn drop_adopt(fd: &OwnedFd) {
+    // SAFETY: `fd` is an open `/dev/laminar` descriptor; `LAMIOC_DROP` is `_IO` taking no pointer argument.
     unsafe { libc::ioctl(fd.as_raw_fd(), LAMIOC_DROP) };
 }
 
@@ -111,22 +116,27 @@ pub fn drop_adopt(fd: &OwnedFd) {
 /// (the metronome result, now driving real hardware). Open `/dev/laminar` here
 /// rather than via [`LaneBroker`] so the fd's lifetime matches the feed thread.
 pub fn self_sponsor(q_us: u64, t_us: u64) -> io::Result<OwnedFd> {
+    // SAFETY: `"/dev/laminar"` is a static NUL-terminated C string literal.
     let fd = unsafe { libc::open(c"/dev/laminar".as_ptr(), libc::O_RDWR) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     let req = LamLaneReq { q_us, t_us };
+    // SAFETY: `fd` is an open `/dev/laminar` descriptor and `&req` matches `LAMIOC_SPONSOR`'s `LamLaneReq` input layout.
     let rc = unsafe { libc::ioctl(fd, LAMIOC_SPONSOR, &req) };
     if rc != 0 {
         let e = io::Error::last_os_error();
+        // SAFETY: `fd` is open and not yet wrapped in `OwnedFd`.
         unsafe { libc::close(fd) };
         return Err(e);
     }
+    // SAFETY: `fd` is a valid non-negative descriptor newly returned by `open`.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Withdraw the calling thread's self-sponsorship (closing the fd also does it).
 pub fn self_withdraw(fd: &OwnedFd) {
+    // SAFETY: `fd` is an open `/dev/laminar` descriptor; `LAMIOC_WITHDRAW` is `_IO` taking no pointer argument.
     unsafe { libc::ioctl(fd.as_raw_fd(), LAMIOC_WITHDRAW) };
 }
 
@@ -144,11 +154,13 @@ impl LaneBroker {
     /// Open the broker fd. Fails cleanly when `/dev/laminar` is absent (non-Lyra
     /// host, or `deadline_enable=0`) — lyrad then runs without a deadline lane.
     pub fn open() -> io::Result<Self> {
+        // SAFETY: `"/dev/laminar"` is a static NUL-terminated C string literal.
         let fd = unsafe { libc::open(c"/dev/laminar".as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(LaneBroker {
+            // SAFETY: `fd` is a valid non-negative descriptor newly returned by `open`.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             anchor_ns: AtomicU64::new(0),
             sponsored: std::sync::Mutex::new(Vec::new()),
@@ -159,9 +171,14 @@ impl LaneBroker {
     /// grids phase-align to this so the lane ticks in phase with the DAC.
     pub fn set_anchor_now(&self) {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        self.anchor_ns
-            .store(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64, Ordering::Relaxed);
+        // SAFETY: `ts` is a valid writable `libc::timespec`.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0
+            && ts.tv_sec >= 0
+            && ts.tv_nsec >= 0
+        {
+            self.anchor_ns
+                .store(ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64, Ordering::Relaxed);
+        }
     }
 
     /// Sponsor one node thread `(pid, tid)` with the reservation the graph
@@ -175,6 +192,7 @@ impl LaneBroker {
             t_us: r.t_us,
             anchor_ns: self.anchor_ns.load(Ordering::Relaxed),
         };
+        // SAFETY: `self.fd` is an open `/dev/laminar` descriptor and `&req` matches `LAMIOC_SPONSOR_FOR`'s layout.
         let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), LAMIOC_SPONSOR_FOR, &req) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -188,6 +206,7 @@ impl LaneBroker {
         let ents = std::mem::take(&mut *self.sponsored.lock().unwrap());
         for (pid, tid) in ents {
             let req = LamLaneReqFor { pid, tid, ..Default::default() };
+            // SAFETY: `self.fd` is an open `/dev/laminar` descriptor and `&req` matches `LAMIOC_WITHDRAW_FOR`'s layout.
             unsafe { libc::ioctl(self.fd.as_raw_fd(), LAMIOC_WITHDRAW_FOR, &req) };
         }
     }
@@ -198,6 +217,7 @@ impl LaneBroker {
         let mut out = Vec::new();
         loop {
             let mut ev = LamMissEvent::default();
+            // SAFETY: `ev` is a writable `#[repr(C)]` struct of size `size_of::<LamMissEvent>()` bytes.
             let n = unsafe {
                 libc::read(
                     self.fd.as_raw_fd(),

@@ -15,6 +15,15 @@ pub struct Mount {
     pub id: [i32; 2],
     pub read_only: bool,
 }
+#[cfg(any(target_os = "freebsd", test))]
+fn getfsstat_alloc_params(n: libc::c_int, entry_size: usize) -> Option<(usize, libc::c_long)> {
+    let n = usize::try_from(n).ok()?;
+    let cap = n.checked_add(8)?;
+    let byte_len = cap.checked_mul(entry_size)?;
+    let bytes = libc::c_long::try_from(byte_len).ok()?;
+    Some((cap, bytes))
+}
+
 #[cfg(target_os = "freebsd")]
 pub fn mounts() -> Option<Vec<Mount>> {
     use std::os::unix::ffi::OsStrExt;
@@ -36,16 +45,15 @@ pub fn mounts() -> Option<Vec<Mount>> {
         // SAFETY: a size query with no buffer.
         let n = unsafe { libc::syscall(SYS_GETFSSTAT as _, std::ptr::null_mut::<Statfs>(), 0 as libc::c_long, libc::MNT_NOWAIT) };
         if n < 0 { return None }
-        let cap = n as usize + 8;
+        let (cap, bytes) = getfsstat_alloc_params(n, std::mem::size_of::<Statfs>())?;
         let mut buf: Vec<Statfs> = Vec::with_capacity(cap);
-        let bytes = (cap * std::mem::size_of::<Statfs>()) as libc::c_long;
-        // SAFETY: buf has room for `cap` entries; the kernel writes at most
-        // `bytes` and returns how many it wrote.
+        // SAFETY: buf has room for `cap` entries (`bytes == cap * size_of::<Statfs>()`);
+        // the kernel writes at most `cap` entries within `bytes` and returns how many it wrote.
         let got = unsafe { libc::syscall(SYS_GETFSSTAT as _, buf.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
         if got < 0 { return None }
         let got = got as usize;
         if got >= cap { continue } // mounts appeared meanwhile: ask again
-        // SAFETY: the kernel filled `got` entries.
+        // SAFETY: `got < cap <= buf.capacity()` and the kernel initialized `got` `Statfs` entries.
         unsafe { buf.set_len(got) };
         if buf.iter().any(|s| s.f_version != STATFS_VERSION) { return None }
         let path = |bytes: &[u8]| {
@@ -100,12 +108,13 @@ pub fn nmount(opts: &[(&str, &str)], flags: i32) -> std::io::Result<()> {
     let key = c"errmsg";
     iov.push(libc::iovec { iov_base: key.as_ptr() as *mut libc::c_void, iov_len: key.to_bytes_with_nul().len() });
     iov.push(libc::iovec { iov_base: errmsg.as_mut_ptr().cast(), iov_len: errmsg.len() });
+    let iov_len = u32::try_from(iov.len()).map_err(|_| std::io::Error::other("too many nmount options"))?;
     // SAFETY: every iovec points into `store`, `key` or `errmsg`, all alive
     // across the call; the kernel writes only into errmsg.
-    let r = unsafe { libc::nmount(iov.as_mut_ptr(), iov.len() as u32, flags) };
+    let r = unsafe { libc::nmount(iov.as_mut_ptr(), iov_len, flags) };
     if r == 0 { return Ok(()) }
     let e = std::io::Error::last_os_error();
-    let end = errmsg.iter().position(|b| *b == 0).unwrap_or(0);
+    let end = errmsg.iter().position(|b| *b == 0).unwrap_or(errmsg.len());
     let what: Vec<String> = opts.iter().map(|(k, v)| format!("{k}={v}")).collect();
     Err(std::io::Error::new(e.kind(), format!("nmount {}: {e}{}{}", what.join(" "),
         if end > 0 { ": " } else { "" }, String::from_utf8_lossy(&errmsg[..end]))))
@@ -148,3 +157,15 @@ pub fn jail_remove_by_name(name: &str) -> bool {
 
 #[cfg(not(target_os = "freebsd"))]
 pub fn jail_remove_by_name(_name: &str) -> bool { false }
+
+#[cfg(test)]
+mod tests {
+    use super::getfsstat_alloc_params;
+
+    #[test]
+    fn getfsstat_alloc_params_rejects_overflow() {
+        assert_eq!(getfsstat_alloc_params(-1, 2344), None);
+        assert_eq!(getfsstat_alloc_params(libc::c_int::MAX, usize::MAX / 2), None);
+        assert_eq!(getfsstat_alloc_params(10, 2344), Some((18, 18 * 2344)));
+    }
+}

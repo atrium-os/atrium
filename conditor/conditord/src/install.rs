@@ -303,8 +303,9 @@ impl SystemOps for RealFreeBsdOps {
         }
         let rfd = fds[0];
         let wfd = fds[1];
-        // SAFETY: clearing FD_CLOEXEC / closing write end across fork+exec on owned descriptors.
+        // SAFETY: setting FD_CLOEXEC on newly created pipe descriptors prevents leaks to concurrent children.
         unsafe {
+            libc::fcntl(rfd, libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(wfd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
         let fd_str = rfd.to_string();
@@ -327,9 +328,10 @@ impl SystemOps for RealFreeBsdOps {
             }
             format!("failed to exec {program}: {e}")
         })?;
-        // SAFETY: `rfd` and `wfd` are valid open descriptors in parent; wrapped `File` closes `wfd` on drop.
+        // SAFETY: `rfd` is a valid open descriptor in parent and is not used after spawn.
         unsafe { libc::close(rfd) };
         let write_res = {
+            // SAFETY: `wfd` is a valid open pipe write descriptor owned exclusively here.
             let mut wf = unsafe { File::from_raw_fd(wfd) };
             wf.write_all(key)
         };
@@ -384,8 +386,8 @@ impl SystemOps for RealFreeBsdOps {
             arg.owner_label[..lbl.len()].copy_from_slice(lbl);
             // SAFETY: `arg` matches `struct tkey_load` size & alignment for `_IOW('K', 1, struct tkey_load)`.
             let r = unsafe { libc::ioctl(f.as_raw_fd(), cmd, &mut arg as *mut TkeyLoad) };
-            // SAFETY: volatile wipe stack copy of key.
             for b in arg.key.iter_mut() {
+                // SAFETY: `b` is a valid mutable reference into our stack `arg.key` buffer.
                 unsafe { std::ptr::write_volatile(b, 0) };
             }
             if r != 0 {

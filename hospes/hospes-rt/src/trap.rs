@@ -128,6 +128,8 @@ pub fn thread_start() {
 }
 
 extern "C" fn on_sigsys(_sig: i32, _info: *mut u8, uc: *mut u8) {
+    // SAFETY: Kernel delivers SIGSYS with a valid `uc` (`*mut ucontext_t`) on this thread;
+    // `os::read` and `os::write_result` access saved registers in `uc`, and `HANDLER` holds a valid `Handler`.
     unsafe {
         let c = os::read(uc);
         if !in_ranges(c.pc) {
@@ -161,6 +163,7 @@ mod os {
     static NR: AtomicUsize = AtomicUsize::new(0);
 
     fn call(n: usize, a: [usize; 6]) -> R<usize> {
+        // SAFETY: Caller supplies a valid FreeBSD syscall number and arguments.
         let (v, err) = unsafe { arch_sc(n, a) };
         if err { Err(Errno(v as i32)) } else { Ok(v) }
     }
@@ -287,6 +290,7 @@ mod os {
     static SELECTOR: u8 = 1;
 
     fn call(n: usize, a: [usize; 6]) -> R<usize> {
+        // SAFETY: Caller supplies a valid Linux syscall number and arguments.
         let (v, _) = unsafe { arch_sc(n, a) };
         if (v as isize) < 0 && (v as isize) > -4096 { Err(Errno(-(v as isize) as i32)) } else { Ok(v) }
     }
@@ -337,6 +341,7 @@ mod os {
 
     /// Our own executable span, from our program headers.
     fn own_text() -> (usize, usize) {
+        // SAFETY: `__ehdr_start` is the linker-provided ELF header of the running binary, mapped readable.
         unsafe {
             let eh = core::ptr::addr_of!(__ehdr_start) as usize;
             let phoff = *((eh + 32) as *const u64) as usize;

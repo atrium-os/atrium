@@ -14,6 +14,7 @@
 //! document descriptor, budgets on time per page.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::io::Write;
 use std::time::{Duration, Instant};

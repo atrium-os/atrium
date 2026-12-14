@@ -15,6 +15,8 @@
 //! nothing the glibc shim does not provide ([`check_library`]): a CDM that needs more is
 //! refused here, not at load. Fetching the three files is the caller's (through Nuntius in
 //! the system; `curl` in tests).
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::io::Read;

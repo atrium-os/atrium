@@ -29,6 +29,8 @@
 //!      [--vendor <path>] [--work <path>] [--toolchains <path>] [--fstab <path>]
 //!      [--user <name>] [--allow-file-url]`
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 

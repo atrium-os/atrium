@@ -11,6 +11,8 @@
 //! the in-VM gate) is the next slice — this binary proves the planner + broker
 //! wiring compile and run, and degrades cleanly where the lane is absent.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use lyra::graph::consumer_graph;
 use lyra::lane::LaneBroker;
 use lyra::oss::OssSink;
@@ -168,6 +170,7 @@ fn run_feed_trial(secs: u64, spinners: usize, use_lane: bool, nfrags: u32, verbo
     // NOW start the load — buffer primed, thread banded.
     let mut kids = Vec::new();
     for _ in 0..spinners {
+        // SAFETY: `fork()` is safe to call here before any multi-threaded state is shared; child loops in pure arithmetic and never touches parent state.
         match unsafe { libc::fork() } {
             0 => {
                 let mut acc = 0u64;
@@ -204,6 +207,7 @@ fn run_feed_trial(secs: u64, spinners: usize, use_lane: bool, nfrags: u32, verbo
     let underruns = sink.play_underruns().unwrap_or(u32::MAX);
     let _ = sink.drain();
     for pid in kids {
+        // SAFETY: `pid` is a valid child pid returned by `fork()` above and not yet reaped.
         unsafe { libc::kill(pid, libc::SIGKILL); libc::waitpid(pid, std::ptr::null_mut(), 0); }
     }
     underruns
@@ -307,6 +311,7 @@ fn effect_mode(args: &[String]) {
     let secs: u64 = args.iter().position(|a| a == "--effect").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(8);
     let crash_at: u64 = args.iter().position(|a| a == "--effect").and_then(|i| args.get(i + 2)).and_then(|s| s.parse().ok()).unwrap_or(0);
 
+    // SAFETY: `getpid()` has no preconditions and cannot fail.
     let pid = unsafe { libc::getpid() };
     let dry_name = format!("/lyra_dry_{pid}");
     let wet_name = format!("/lyra_wet_{pid}");
@@ -396,6 +401,7 @@ fn effect_mode(args: &[String]) {
             if w == 0 {
                 spins += 1;
                 if spins > 100 && matches!(child.try_wait(), Ok(Some(_))) { return false; }
+                // SAFETY: `usleep` pauses the calling thread for 100 us; no pointers involved.
                 unsafe { libc::usleep(100) };
             } else { spins = 0; }
         }
@@ -412,6 +418,7 @@ fn effect_mode(args: &[String]) {
     // wait (bounded) for wet to have headroom.
     for _ in 0..2000 {
         if wet.readable() >= 4 * per { break; }
+        // SAFETY: `usleep` pauses the calling thread for 200 us; no pointers involved.
         unsafe { libc::usleep(200) };
     }
 
@@ -446,6 +453,7 @@ fn effect_mode(args: &[String]) {
                     eprintln!("lyrad: effect node exited; BYPASSING -> dry to device");
                     break;
                 }
+                // SAFETY: `usleep` pauses the calling thread for 100 us; no pointers involved.
                 unsafe { libc::usleep(100) };
             }
         }
@@ -454,6 +462,7 @@ fn effect_mode(args: &[String]) {
             for i in 0..dry_f.len() { out_buf[i] = (dry_f[i] * 32767.0) as i16; }
         }
         if let Some(f) = dump.as_mut() {
+            // SAFETY: `out_buf` is a valid initialized `[i16]` slice, so reinterpreting its `len * 2` bytes as `[u8]` is aligned and in-bounds.
             let bytes = unsafe { std::slice::from_raw_parts(out_buf.as_ptr() as *const u8, out_buf.len() * 2) };
             let _ = f.write_all(bytes);
         }

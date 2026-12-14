@@ -23,6 +23,9 @@ pub unsafe extern "C" fn sched_getaffinity(_pid: i32, size: usize, mask: *mut u8
 }
 
 pub unsafe extern "C" fn __sched_cpucount(size: usize, mask: *const u8) -> i32 {
+    if mask.is_null() {
+        return 0;
+    }
     (0..size).map(|i| (*mask.add(i)).count_ones() as i32).sum()
 }
 
@@ -34,6 +37,7 @@ pub extern "C" fn __stack_chk_fail() -> ! {
 pub static mut __stack_chk_guard: usize = 0;
 
 pub(crate) fn publish_canary() {
+    // SAFETY: Called once during single-threaded startup before library code runs.
     unsafe { __stack_chk_guard = tls::canary() };
 }
 
@@ -81,7 +85,9 @@ pub extern "C" fn round(x: f64) -> f64 {
 }
 pub unsafe extern "C" fn frexp(x: f64, e: *mut i32) -> f64 {
     let (m, ex) = libm::frexp(x);
-    *e = ex;
+    if !e.is_null() {
+        *e = ex;
+    }
     m
 }
 pub extern "C" fn ldexp(x: f64, n: i32) -> f64 {
@@ -102,6 +108,7 @@ mod tests {
     #[test]
     fn math() {
         let mut e = 0;
+        // SAFETY: `&mut e` is a valid aligned stack `i32`.
         assert_eq!(unsafe { super::frexp(8.0, &mut e) }, 0.5);
         assert_eq!(e, 4);
         assert_eq!(super::rint(2.5), 2.0);

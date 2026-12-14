@@ -5,6 +5,8 @@
 //! and stdout are one socket to prelumd carrying `prelum_proto::ipp`
 //! frames. It resolves no names and connects to Arca only for a PIN job.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 fn main() {
     let mut r = std::io::stdin().lock();
     let mut w = std::io::stdout().lock();

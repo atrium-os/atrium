@@ -36,6 +36,8 @@
 //! the supervisor binds its socket and hands it over (`atrium_listen`), so
 //! apps can connect before limend is up.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::fd::AsRawFd;
 
 use limen::daemon::Shared;

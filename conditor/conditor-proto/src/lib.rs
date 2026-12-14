@@ -5,6 +5,8 @@
 //! invariant validators shared by `conditord`, `atrium-install`, and
 //! `atrium-install-tui` (`docs/spec/conditor.md` §3).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod framing;
 pub mod validate;
 

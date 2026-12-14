@@ -10,6 +10,7 @@
 //! - [`btsnoop`]: btsnoop trace files (the format Wireshark reads), for the
 //!   recorded-trace tests and the dev-only HCI log, which never carries keys.
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod btsnoop;
 pub mod gap;

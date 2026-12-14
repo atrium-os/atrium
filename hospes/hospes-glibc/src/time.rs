@@ -90,11 +90,19 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 pub unsafe extern "C" fn localtime(t: *const i64) -> *mut Tm {
+    if t.is_null() {
+        crate::set_errno(abi::EFAULT);
+        return core::ptr::null_mut();
+    }
     let tm = &mut *core::ptr::addr_of_mut!(TM);
     fill(*t, tm);
     tm
 }
 pub unsafe extern "C" fn gmtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm {
+    if t.is_null() || tm.is_null() {
+        crate::set_errno(abi::EFAULT);
+        return core::ptr::null_mut();
+    }
     fill(*t, &mut *tm);
     tm
 }
@@ -105,6 +113,10 @@ pub unsafe extern "C" fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm {
 /// Out-of-range fields are normalised (month 13 is next January, and so on), and `tm` is
 /// rewritten with the normalised date, as glibc does.
 pub unsafe extern "C" fn timegm(tm: *mut Tm) -> i64 {
+    if tm.is_null() {
+        crate::set_errno(abi::EFAULT);
+        return -1;
+    }
     let r = &*tm;
     let mon = r.mon as i64;
     let y = r.year as i64 + 1900 + mon.div_euclid(12);
@@ -122,6 +134,9 @@ pub unsafe extern "C" fn strftime_l(s: *mut u8, max: usize, fmt: *const u8, tm: 
 }
 
 pub unsafe extern "C" fn strftime(s: *mut u8, max: usize, fmt: *const u8, tm: *const Tm) -> usize {
+    if tm.is_null() || fmt.is_null() {
+        return 0;
+    }
     let tm = &*tm;
     let mut out = crate::printf::Buf::new(s, max);
     let mut p = fmt;
@@ -182,15 +197,20 @@ mod tests {
     #[test]
     fn calendar() {
         for t in [0i64, 951_782_400, 1_700_000_000, -86_401, 4_102_444_800] {
+            // SAFETY: `Tm` is a `#[repr(C)]` POD struct; all-zero is a valid initial state.
             let mut tm: Tm = unsafe { core::mem::zeroed() };
+            // SAFETY: `&t` and `&mut tm` are valid stack variables.
             unsafe { gmtime_r(&t, &mut tm) };
+            // SAFETY: `&mut tm` is a valid `Tm`.
             assert_eq!(unsafe { timegm(&mut tm) }, t);
         }
         // 2000-02-29 from month 13 of 1999 plus 59 days.
+        // SAFETY: `Tm` is a `#[repr(C)]` POD struct; all-zero is a valid initial state.
         let mut tm: Tm = unsafe { core::mem::zeroed() };
         tm.year = 99;
         tm.mon = 12;
         tm.mday = 60;
+        // SAFETY: `&mut tm` is a valid `Tm`.
         assert_eq!(unsafe { mktime(&mut tm) }, 951_782_400);
         assert_eq!((tm.year, tm.mon, tm.mday, tm.yday, tm.wday), (100, 1, 29, 59, 2));
     }

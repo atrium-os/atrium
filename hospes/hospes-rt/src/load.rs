@@ -125,7 +125,7 @@ pub fn load_set(fds: &[i32], opts: &Options, res: &dyn Resolver) -> Result<Vec<L
     }
     if let Err(e) = r {
         for l in &libs {
-            let _ = sys::munmap(l.base + l.img.span.0 as usize, l.map_len);
+            let _ = sys::munmap(l.base.wrapping_add(l.img.span.0 as usize), l.map_len);
         }
         return Err(e);
     }
@@ -139,6 +139,7 @@ fn map_one(fd: i32, opts: &Options) -> Result<Library, LoadError> {
         return Err(LoadError::Elf(hospes_elf::Error::Truncated("empty file")));
     }
     let file = sys::mmap(0, size, sys::PROT_READ, sys::MAP_PRIVATE, fd, 0).map_err(|e| LoadError::Io("mmap file", e))?;
+    // SAFETY: mmap succeeded with PROT_READ for `size` bytes starting at `file`.
     let bytes = unsafe { core::slice::from_raw_parts(file as *const u8, size) };
     let parsed = hospes_elf::parse(bytes, Some(MACHINE));
     let _ = sys::munmap(file, size);
@@ -148,7 +149,7 @@ fn map_one(fd: i32, opts: &Options) -> Result<Library, LoadError> {
     let (lo, hi) = (img.span.0 as usize, img.span.1 as usize);
     let len = hi - lo;
     let resv = sys::mmap_aligned(len, 64 * 1024, sys::PROT_NONE).map_err(|e| LoadError::Io("reserve", e))?;
-    let base = resv - lo;
+    let base = resv.wrapping_sub(lo);
     let mut lib = Library { base, map_len: len, img, hwcap: opts.hwcap, stubbed: Vec::new(), tls_module: None };
     let r = map_segments(fd, &mut lib);
     if r.is_err() {
@@ -160,7 +161,7 @@ fn map_one(fd: i32, opts: &Options) -> Result<Library, LoadError> {
 fn map_segments(fd: i32, lib: &mut Library) -> Result<(), LoadError> {
     let base = lib.base;
     for s in &lib.img.segments {
-        let va = base + s.vaddr as usize;
+        let va = base.wrapping_add(s.vaddr as usize);
         let map_start = page_down(va);
         let file_end = va + s.filesz as usize;
         let mem_end = va + s.memsz as usize;
@@ -178,6 +179,7 @@ fn map_segments(fd: i32, lib: &mut Library) -> Result<(), LoadError> {
                     sys::mprotect(page_down(file_end), sys::PAGE, sys::PROT_READ | sys::PROT_WRITE)
                         .map_err(|e| LoadError::Io("mprotect bss", e))?;
                 }
+                // SAFETY: `file_end..page_up(file_end)` lies inside the RW-mapped tail page of this segment.
                 unsafe { core::ptr::write_bytes(file_end as *mut u8, 0, page_up(file_end) - file_end) };
                 if !s.flags.w {
                     sys::mprotect(page_down(file_end), sys::PAGE, p).map_err(|e| LoadError::Io("mprotect bss", e))?;
@@ -193,7 +195,7 @@ fn map_segments(fd: i32, lib: &mut Library) -> Result<(), LoadError> {
     // TLS: each module's block sits in one static block per thread.
     if let Some(t) = &lib.img.tls {
         let m = tls::add_module(tls::Template {
-            image: base + t.vaddr as usize,
+            image: base.wrapping_add(t.vaddr as usize),
             filesz: t.filesz as usize,
             memsz: t.memsz as usize,
             align: t.align as usize,
@@ -223,8 +225,15 @@ fn link_set(libs: &mut [Library], opts: &Options, res: &dyn Resolver) -> Result<
         let lib = &mut rest[0];
         relocate(lib, deps, opts, res)?;
         if let Some((a, l)) = lib.img.relro {
-            let start = page_down(lib.base + a as usize);
-            let end = page_down(lib.base + (a + l) as usize);
+            let (lo, hi) = lib.img.span;
+            let Some(relro_end) = a.checked_add(l) else {
+                return Err(LoadError::Reloc("RELRO overflow", a));
+            };
+            if a < lo || relro_end > hi {
+                return Err(LoadError::Reloc("RELRO outside image span", a));
+            }
+            let start = page_down(lib.base.wrapping_add(a as usize));
+            let end = page_down(lib.base.wrapping_add(relro_end as usize));
             if end > start {
                 sys::mprotect(start, end - start, sys::PROT_READ).map_err(|e| LoadError::Io("relro", e))?;
             }
@@ -319,9 +328,10 @@ fn resolve_all(lib: &mut Library, deps: &[Library], opts: &Options, res: &dyn Re
 fn from_deps(deps: &[Library], name: &str, version: Option<&str>) -> Result<Option<Val>, LoadError> {
     for d in deps {
         let Some(e) = d.img.export(name, version) else { continue };
-        let a = d.base + e.value as usize;
+        let a = d.base.wrapping_add(e.value as usize);
         return Ok(Some(match e.kind {
             SymKind::Tls => Val::Tls(d.tls_module.ok_or(LoadError::Tls("TLS export without PT_TLS"))?, e.value),
+            // SAFETY: `d` is an already-relocated dependency and `a` is its exported IFUNC resolver.
             SymKind::Ifunc => Val::Addr(unsafe { call_resolver(a, d.hwcap) }),
             _ => Val::Addr(a),
         }));
@@ -330,11 +340,12 @@ fn from_deps(deps: &[Library], name: &str, version: Option<&str>) -> Result<Opti
 }
 
 fn writable(img: &Image, off: u64) -> bool {
-    img.segments.iter().any(|s| s.flags.w && off >= s.vaddr && off + 8 <= s.vaddr + s.memsz)
+    let Some(off_end) = off.checked_add(8) else { return false };
+    img.segments.iter().any(|s| s.flags.w && off >= s.vaddr && off_end <= s.vaddr + s.memsz)
 }
 
 unsafe fn put(base: usize, off: u64, v: u64) {
-    core::ptr::write_unaligned((base + off as usize) as *mut u64, v);
+    core::ptr::write_unaligned(base.wrapping_add(off as usize) as *mut u64, v);
 }
 
 fn relocate(lib: &mut Library, deps: &[Library], opts: &Options, res: &dyn Resolver) -> Result<(), LoadError> {
@@ -347,8 +358,9 @@ fn relocate(lib: &mut Library, deps: &[Library], opts: &Options, res: &dyn Resol
         if !writable(img, a) {
             return Err(LoadError::Reloc("RELR target not writable", a));
         }
+        // SAFETY: `writable(img, a)` verified `[a, a + 8)` lies in a writable PT_LOAD segment.
         unsafe {
-            let p = (base + a as usize) as *mut u64;
+            let p = base.wrapping_add(a as usize) as *mut u64;
             core::ptr::write_unaligned(p, core::ptr::read_unaligned(p).wrapping_add(base as u64));
         }
     }
@@ -376,6 +388,8 @@ fn relocate(lib: &mut Library, deps: &[Library], opts: &Options, res: &dyn Resol
                 _ => Err(LoadError::Reloc("non-TLS symbol in a TLS relocation", r.offset)),
             }
         };
+        // SAFETY: `writable(img, r.offset)` verified the 8-byte target lies in a writable PT_LOAD segment;
+        // for `TlsDesc`, the second word at `r.offset + 8` is checked before writing.
         unsafe {
             match r.kind {
                 RelocKind::None => {}
@@ -397,7 +411,7 @@ fn relocate(lib: &mut Library, deps: &[Library], opts: &Options, res: &dyn Resol
                 }
                 RelocKind::TlsDesc => {
                     let (m, v) = s_tls()?;
-                    if !writable(img, r.offset + 8) {
+                    if r.offset.checked_add(8).is_none_or(|o| !writable(img, o)) {
                         return Err(LoadError::Reloc("TLSDESC second word not writable", r.offset));
                     }
                     put(base, r.offset, tls::hospes_tlsdesc_static as *const () as usize as u64);
@@ -411,9 +425,11 @@ fn relocate(lib: &mut Library, deps: &[Library], opts: &Options, res: &dyn Resol
     for i in deferred {
         let r = &img.relocs[i];
         let a = r.addend as u64;
+        // SAFETY: `deferred` holds only relocations whose writable target was verified above,
+        // and every non-ifunc relocation in `lib` is already applied.
         unsafe {
             let v = match r.kind {
-                RelocKind::IRelative => call_resolver(base + a as usize, hw) as u64,
+                RelocKind::IRelative => call_resolver(base.wrapping_add(a as usize), hw) as u64,
                 _ => {
                     let Some(Some(Val::Ifunc(res_addr))) = vals.get(r.sym as usize) else {
                         return Err(LoadError::Reloc("deferred relocation without ifunc", r.offset));
@@ -436,7 +452,7 @@ impl Library {
     /// The library's executable segments as page-aligned `[start, end)` ranges.
     pub fn text(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.img.segments.iter().filter(|s| s.flags.x).map(|s| {
-            let va = self.base + s.vaddr as usize;
+            let va = self.base.wrapping_add(s.vaddr as usize);
             (page_down(va), page_up(va + s.memsz as usize))
         })
     }
@@ -444,7 +460,8 @@ impl Library {
     /// Address of an exported symbol (ifuncs resolved).
     pub fn sym(&self, name: &str) -> Option<usize> {
         let s = self.img.export(name, None)?;
-        let a = self.base + s.value as usize;
+        let a = self.base.wrapping_add(s.value as usize);
+        // SAFETY: `self` is already relocated and `a` is its exported IFUNC resolver.
         Some(if s.kind == SymKind::Ifunc { unsafe { call_resolver(a, self.hwcap) } } else { a })
     }
 
@@ -452,12 +469,12 @@ impl Library {
     pub unsafe fn run_init(&self, argc: usize, argv: *const *const u8, envp: *const *const u8) {
         type Init = extern "C" fn(i32, *const *const u8, *const *const u8);
         if let Some(i) = self.img.init {
-            let f: Init = core::mem::transmute(self.base + i as usize);
+            let f: Init = core::mem::transmute(self.base.wrapping_add(i as usize));
             f(argc as i32, argv, envp);
         }
         if let Some((a, n)) = self.img.init_array {
             for k in 0..n as usize {
-                let e = core::ptr::read((self.base + a as usize + k * 8) as *const usize);
+                let e = core::ptr::read(self.base.wrapping_add(a as usize + k * 8) as *const usize);
                 if e == 0 || e == usize::MAX {
                     continue;
                 }
@@ -471,7 +488,7 @@ impl Library {
     pub unsafe fn run_fini(&self) {
         if let Some((a, n)) = self.img.fini_array {
             for k in (0..n as usize).rev() {
-                let e = core::ptr::read((self.base + a as usize + k * 8) as *const usize);
+                let e = core::ptr::read(self.base.wrapping_add(a as usize + k * 8) as *const usize);
                 if e == 0 || e == usize::MAX {
                     continue;
                 }
@@ -480,7 +497,7 @@ impl Library {
             }
         }
         if let Some(i) = self.img.fini {
-            let f: extern "C" fn() = core::mem::transmute(self.base + i as usize);
+            let f: extern "C" fn() = core::mem::transmute(self.base.wrapping_add(i as usize));
             f();
         }
     }

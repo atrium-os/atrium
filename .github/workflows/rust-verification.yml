@@ -39,7 +39,26 @@ on:
       - 'frescod/**'
       - 'atrium-gpu-rs/**'
       - 'atrium-net/**'
+      - 'atrium-gpu-app/**'
       - 'atrium-vk-icd/**'
+      - 'aqueduct-gpu-host/**'
+      - 'choragus/**'
+      - 'conditor/**'
+      - 'dispensator/**'
+      - 'hospes/**'
+      - 'libatrium/**'
+      - 'limen/**'
+      - 'lyra/**'
+      - 'lyra-protocol/**'
+      - 'memfed/**'
+      - 'memoryd/**'
+      - 'moderamen/**'
+      - 'navigatord/**'
+      - 'praeco/**'
+      - 'prelum/**'
+      - 'scrinium/**'
+      - 'stoa/**'
+      - 'vinculum/**'
       - 'scripts/kani-check.sh'
       - 'scripts/miri-check.sh'
       - 'scripts/tcb-fuzz-smoke.sh'
@@ -131,13 +150,47 @@ jobs:
             --config 'build.build-dir="/tmp/atrium-build-ci"' \
             --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
             -- -D clippy::undocumented_unsafe_blocks)
-          (cd portcullis && cargo clippy --target aarch64-unknown-freebsd \
-            -p portcullis-peer -p jaild -p sockmux -p atrium-volumes -p opifex \
+          (cd portcullis && cargo clippy --workspace --lib --bins --target aarch64-unknown-freebsd \
             --config 'build.build-dir="/tmp/atrium-build-ci"' \
             --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
             -- -D clippy::undocumented_unsafe_blocks)
-          (cd portcullis && cargo clippy --target aarch64-unknown-freebsd \
-            -p ostiarius -p portcullisd --no-deps \
+          (cd frescod && GIT_CONFIG_GLOBAL=/dev/null cargo clippy \
+            --bin frescod --bin fresco-renderer --bin frescod-vulkan-smoke \
+            --bin lane-client --bin frescod-wm-harness \
+            --target aarch64-unknown-freebsd \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
+          (cd hospes && cargo clippy \
+            -p hospes-elf -p hospes-rt -p hospes-glibc -p hospes-codec-wire \
+            -p hospes-proto -p hospes-cdm-check -p sigillum-p11-check \
+            --lib --bins --target aarch64-unknown-freebsd \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
+          for dir in lyra-protocol lyra choragus praeco scrinium limen moderamen; do
+            (cd "$dir" && cargo clippy --lib --bins --target aarch64-unknown-freebsd \
+              --config 'build.build-dir="/tmp/atrium-build-ci"' \
+              --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+              -- -D clippy::undocumented_unsafe_blocks)
+          done
+          (cd libatrium && cargo clippy --lib --target aarch64-unknown-freebsd \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
+          for dir in memfed memoryd; do
+            (cd "$dir" && cargo clippy --bins --target aarch64-unknown-freebsd \
+              --config 'build.build-dir="/tmp/atrium-build-ci"' \
+              --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+              -- -D clippy::undocumented_unsafe_blocks)
+          done
+          for dir in stoa vinculum conditor dispensator; do
+            (cd "$dir" && cargo clippy --workspace --lib --bins --target aarch64-unknown-freebsd \
+              --config 'build.build-dir="/tmp/atrium-build-ci"' \
+              --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+              -- -D clippy::undocumented_unsafe_blocks)
+          done
+          (cd aqueduct-gpu-host && cargo clippy --lib --bins --target aarch64-unknown-freebsd \
             --config 'build.build-dir="/tmp/atrium-build-ci"' \
             --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
             -- -D clippy::undocumented_unsafe_blocks)

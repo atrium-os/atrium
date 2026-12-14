@@ -12,6 +12,8 @@
 //! - [`shares`]: the saved network shares, in Arca.
 //! - [`open`]: opening a file in an app through portcullisd.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod browser;
 pub mod connect;
 pub mod shares;

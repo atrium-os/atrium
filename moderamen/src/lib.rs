@@ -3,6 +3,8 @@
 //! Runs strictly unprivileged as `_moderamen` with zero direct `rctl(4)` or
 //! `pf(4)` privileges, no access to user files, no secrets, and no app pixels.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod auth;
 pub mod downstream;
 pub mod identity;

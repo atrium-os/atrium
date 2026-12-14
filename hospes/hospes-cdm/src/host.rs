@@ -107,16 +107,33 @@ extern "C" fn buf_destroy(this: *mut BufferObj) {
         crate::fatal(12, "Destroy on a buffer that is not ours");
     }
 }
+// SAFETY: `BufferObj` is only read on the single host loop thread; `buf_*` are called with `this` by the CDM.
 extern "C" fn buf_capacity(this: *const BufferObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: Non-null `BufferObj` allocated by `allocate` and owned by `State::buffers`.
     unsafe { (*this).cap }
 }
 extern "C" fn buf_data(this: *mut BufferObj) -> *mut u8 {
+    if this.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: Non-null `BufferObj` allocated by `allocate` and owned by `State::buffers`.
     unsafe { (*this).data }
 }
 extern "C" fn buf_set_size(this: *mut BufferObj, n: u32) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: Non-null `BufferObj` allocated by `allocate`; `size` is clamped to `cap`.
     unsafe { (*this).size = n.min((*this).cap) };
 }
 extern "C" fn buf_size(this: *const BufferObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: Non-null `BufferObj` allocated by `allocate` and owned by `State::buffers`.
     unsafe { (*this).size }
 }
 
@@ -166,15 +183,19 @@ pub struct BlockObj {
     pub timestamp: i64,
 }
 extern "C" fn blk_set_buffer(this: *mut BlockObj, b: *mut BufferObj) {
+    // SAFETY: `BlockObj` lives on the stack of `data_call` for the duration of `c.decrypt`.
     unsafe { (*this).buffer = b };
 }
 extern "C" fn blk_buffer(this: *mut BlockObj) -> *mut BufferObj {
+    // SAFETY: `BlockObj` lives on the stack of `data_call` for the duration of `c.decrypt`.
     unsafe { (*this).buffer }
 }
 extern "C" fn blk_set_ts(this: *mut BlockObj, t: i64) {
+    // SAFETY: `BlockObj` lives on the stack of `data_call` for the duration of `c.decrypt`.
     unsafe { (*this).timestamp = t };
 }
 extern "C" fn blk_ts(this: *const BlockObj) -> i64 {
+    // SAFETY: `BlockObj` lives on the stack of `data_call` for the duration of `c.decrypt`.
     unsafe { (*this).timestamp }
 }
 static BLOCK_VT: VTable<6> = VTable {
@@ -201,43 +222,55 @@ pub struct FrameObj {
     pub timestamp: i64,
 }
 extern "C" fn fr_set_format(this: *mut FrameObj, f: u32) {
+    // SAFETY: `FrameObj` lives on the stack of `data_call` for `decrypt_and_decode_frame`.
     unsafe { (*this).format = f };
 }
 extern "C" fn fr_format(this: *const FrameObj) -> u32 {
+    // SAFETY: `FrameObj` lives on the stack of `data_call` for `decrypt_and_decode_frame`.
     unsafe { (*this).format }
 }
 extern "C" fn fr_set_size(this: *mut FrameObj, s: Size) {
+    // SAFETY: `FrameObj` lives on the stack of `data_call` for `decrypt_and_decode_frame`.
     unsafe { (*this).size = s };
 }
 extern "C" fn fr_size(this: *const FrameObj) -> Size {
+    // SAFETY: `FrameObj` lives on the stack of `data_call` for `decrypt_and_decode_frame`.
     unsafe { (*this).size }
 }
 extern "C" fn fr_set_buffer(this: *mut FrameObj, b: *mut BufferObj) {
+    // SAFETY: `FrameObj` lives on the stack of `data_call` for `decrypt_and_decode_frame`.
     unsafe { (*this).buffer = b };
 }
 extern "C" fn fr_buffer(this: *mut FrameObj) -> *mut BufferObj {
+    // SAFETY: `FrameObj` lives on the stack of `data_call` for `decrypt_and_decode_frame`.
     unsafe { (*this).buffer }
 }
 extern "C" fn fr_set_offset(this: *mut FrameObj, plane: u32, v: u32) {
     if plane < 3 {
+        // SAFETY: `FrameObj` lives on the stack of `data_call` and `plane < 3`.
         unsafe { (*this).offsets[plane as usize] = v };
     }
 }
 extern "C" fn fr_offset(this: *mut FrameObj, plane: u32) -> u32 {
+    // SAFETY: `FrameObj` lives on the stack of `data_call` and `plane < 3`.
     if plane < 3 { unsafe { (*this).offsets[plane as usize] } } else { 0 }
 }
 extern "C" fn fr_set_stride(this: *mut FrameObj, plane: u32, v: u32) {
     if plane < 3 {
+        // SAFETY: `FrameObj` lives on the stack of `data_call` and `plane < 3`.
         unsafe { (*this).strides[plane as usize] = v };
     }
 }
 extern "C" fn fr_stride(this: *mut FrameObj, plane: u32) -> u32 {
+    // SAFETY: `FrameObj` lives on the stack of `data_call` and `plane < 3`.
     if plane < 3 { unsafe { (*this).strides[plane as usize] } } else { 0 }
 }
 extern "C" fn fr_set_ts(this: *mut FrameObj, t: i64) {
+    // SAFETY: `FrameObj` lives on the stack of `data_call` for `decrypt_and_decode_frame`.
     unsafe { (*this).timestamp = t };
 }
 extern "C" fn fr_ts(this: *const FrameObj) -> i64 {
+    // SAFETY: `FrameObj` lives on the stack of `data_call` for `decrypt_and_decode_frame`.
     unsafe { (*this).timestamp }
 }
 static FRAME_VT: VTable<14> = VTable {
@@ -293,12 +326,16 @@ pub struct FileIo {
 }
 
 fn file<'a>(this: *mut FileIo) -> &'a mut FileIo {
-    // Safety: the CDM only has pointers we made; `close` removes it from `files`.
+    if this.is_null() || !st().files.iter().any(|f| f.as_ref().is_some_and(|b| core::ptr::eq(b.as_ref(), this))) {
+        crate::fatal(13, "FileIO used after Close or invalid pointer");
+    }
+    // SAFETY: Verified above that `this` is a live `FileIo` owned by `State::files` on this thread.
     unsafe { &mut *this }
 }
 
 extern "C" fn fio_open(this: *mut FileIo, name: *const u8, n: u32) {
     let f = file(this);
+    // SAFETY: `bytes()` handles null/zero; CDM guarantees `name` is valid for `n` bytes during `Open`.
     let name = unsafe { bytes(name, n) };
     let status = if f.open || f.busy {
         fio::IN_USE
@@ -335,6 +372,7 @@ extern "C" fn fio_write(this: *mut FileIo, d: *const u8, n: u32) {
         return;
     }
     f.busy = true;
+    // SAFETY: `bytes()` handles null/zero; CDM guarantees `d` is valid for `n` bytes during `Write`.
     let data = unsafe { bytes(d, n) };
     let r = st().store.as_mut().map(|s| s.write(&f.name, data));
     let status = match r {
@@ -381,30 +419,38 @@ extern "C" fn h_key_status(_this: *mut Obj, promise: u32, status: u32) {
     send(&Msg::KeyStatus { promise, status });
 }
 extern "C" fn h_new_session(_this: *mut Obj, promise: u32, id: *const u8, n: u32) {
+    // SAFETY: `bytes()` handles null/zero; CDM guarantees `id` is valid for `n` bytes during callback.
     send(&Msg::NewSession { promise, id: unsafe { bytes(id, n) }.to_vec() });
 }
 extern "C" fn h_resolve(_this: *mut Obj, promise: u32) {
     send(&Msg::Resolved { promise });
 }
 extern "C" fn h_reject(_this: *mut Obj, promise: u32, exception: u32, system_code: u32, m: *const u8, n: u32) {
+    // SAFETY: `bytes()` handles null/zero; length is capped at 1024 bytes.
     send(&Msg::Rejected { promise, exception, system_code, message: unsafe { bytes(m, n.min(1024)) }.to_vec() });
 }
 extern "C" fn h_session_message(_this: *mut Obj, id: *const u8, idn: u32, ty: u32, m: *const u8, n: u32) {
+    // SAFETY: `bytes()` handles null/zero; CDM guarantees `id`/`m` are valid for the callback duration.
     send(&Msg::SessionMessage { id: unsafe { bytes(id, idn) }.to_vec(), message_type: ty, message: unsafe { bytes(m, n) }.to_vec() });
 }
 extern "C" fn h_keys_change(_this: *mut Obj, id: *const u8, idn: u32, has_new: bool, k: *const KeyInformation, n: u32) {
     let mut keys = Vec::new();
-    for i in 0..n.min(hospes_proto::MAX_ITEMS) as usize {
-        // Safety: the CDM passes `n` entries.
+    let count = if k.is_null() { 0 } else { n.min(hospes_proto::MAX_ITEMS) as usize };
+    for i in 0..count {
+        // SAFETY: `k` is non-null and the CDM passes `n >= count` `KeyInformation` entries.
         let ki = unsafe { &*k.add(i) };
+        // SAFETY: `bytes()` handles null/zero; key_id length is capped at 1024 bytes.
         keys.push(KeyInfo { key_id: unsafe { bytes(ki.key_id, ki.key_id_size.min(1024)) }.to_vec(), status: ki.status, system_code: ki.system_code });
     }
+    // SAFETY: `bytes()` handles null/zero; CDM guarantees `id` is valid for `idn` bytes.
     send(&Msg::KeysChange { id: unsafe { bytes(id, idn) }.to_vec(), has_new_usable: has_new, keys });
 }
 extern "C" fn h_expiration(_this: *mut Obj, id: *const u8, n: u32, t: f64) {
+    // SAFETY: `bytes()` handles null/zero; CDM guarantees `id` is valid for `n` bytes.
     send(&Msg::Expiration { id: unsafe { bytes(id, n) }.to_vec(), time: t });
 }
 extern "C" fn h_closed(_this: *mut Obj, id: *const u8, n: u32) {
+    // SAFETY: `bytes()` handles null/zero; CDM guarantees `id` is valid for `n` bytes.
     send(&Msg::Closed { id: unsafe { bytes(id, n) }.to_vec() });
 }
 extern "C" fn h_platform_challenge(_this: *mut Obj, _s: *const u8, _sn: u32, _c: *const u8, _cn: u32) {

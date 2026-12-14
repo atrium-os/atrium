@@ -35,6 +35,8 @@
 //! Not done: combining characters (zero-width code points are dropped),
 //! left/right margins (DECLRMM), the kitty keyboard protocol, sixel.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use vte::{Params, Parser, Perform};
 
 mod diff;

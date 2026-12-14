@@ -74,6 +74,8 @@ impl Frame {
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         for (pl, (pw, ph)) in [(0, (w, h)), (1, (cw, ch)), (2, (cw, ch))] {
             for y in 0..ph {
+                // SAFETY: `Decoder::frame` verified non-null planes and `strides[pl] >= pw`,
+                // so `planes[pl].add(y * strides[pl])..+pw` lies within OpenH264's live frame buffer.
                 put(unsafe { core::slice::from_raw_parts(self.planes[pl].add(y * self.strides[pl]), pw) });
             }
         }
@@ -87,11 +89,14 @@ pub struct Decoder {
 
 impl Decoder {
     fn vt(&self) -> &Vtbl {
+        // SAFETY: `self.d` was returned by `WelsCreateDecoder`, verified non-null, and points to a valid `Vtbl`.
         unsafe { &**self.d }
     }
 
     pub fn new(lib: &Library) -> Option<Decoder> {
+        // SAFETY: `WelsCreateDecoder` matches OpenH264's `long (*)(ISVCDecoder**)` C ABI.
         let create: extern "C" fn(*mut This) -> i64 = unsafe { core::mem::transmute(lib.sym("WelsCreateDecoder")?) };
+        // SAFETY: `WelsDestroyDecoder` matches OpenH264's `void (*)(ISVCDecoder*)` C ABI.
         let destroy: extern "C" fn(This) = unsafe { core::mem::transmute(lib.sym("WelsDestroyDecoder")?) };
         let mut d: This = core::ptr::null_mut();
         if create(&mut d) != 0 || d.is_null() {
@@ -124,6 +129,10 @@ impl Decoder {
 
     fn frame(bi: &BufferInfo) -> Option<Frame> {
         if bi.status != 1 || bi.sys.width <= 0 || bi.sys.height <= 0 || bi.dst.iter().any(|p| p.is_null()) {
+            return None;
+        }
+        let cw = (bi.sys.width + 1) / 2;
+        if bi.sys.stride[0] < bi.sys.width || bi.sys.stride[1] < cw {
             return None;
         }
         let s = [bi.sys.stride[0] as usize, bi.sys.stride[1] as usize, bi.sys.stride[1] as usize];

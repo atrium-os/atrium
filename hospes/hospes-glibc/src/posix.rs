@@ -36,7 +36,7 @@ pub unsafe extern "C" fn __strcpy_chk(d: *mut u8, s: *const u8, dlen: usize) -> 
     strcpy(d, s)
 }
 pub unsafe extern "C" fn __strcat_chk(d: *mut u8, s: *const u8, dlen: usize) -> *mut u8 {
-    if mem::strlen(d) + mem::strlen(s) >= dlen {
+    if mem::strlen(d).checked_add(mem::strlen(s)).is_none_or(|n| n >= dlen) {
         crate::die("__strcat_chk: buffer overflow");
     }
     strcat(d, s)
@@ -181,11 +181,15 @@ pub unsafe extern "C" fn wcsncpy(d: *mut u32, s: *const u32, n: usize) -> *mut u
     d
 }
 pub unsafe extern "C" fn wmemcpy(d: *mut u32, s: *const u32, n: usize) -> *mut u32 {
-    core::ptr::copy_nonoverlapping(s, d, n);
+    if n != 0 {
+        core::ptr::copy_nonoverlapping(s, d, n);
+    }
     d
 }
 pub unsafe extern "C" fn wmemmove(d: *mut u32, s: *const u32, n: usize) -> *mut u32 {
-    core::ptr::copy(s, d, n);
+    if n != 0 {
+        core::ptr::copy(s, d, n);
+    }
     d
 }
 pub unsafe extern "C" fn wmemset(d: *mut u32, c: u32, n: usize) -> *mut u32 {
@@ -326,6 +330,9 @@ pub unsafe extern "C" fn __wcsxfrm_l(d: *mut u32, s: *const u32, n: usize, _l: *
 }
 /// Narrow the (ASCII) format, format, widen the result.
 pub unsafe extern "C" fn __wcsftime_l(d: *mut u32, max: usize, fmt: *const u32, tm: *const crate::time::Tm, _l: *mut c_void) -> usize {
+    if max == 0 || d.is_null() || fmt.is_null() || tm.is_null() {
+        return 0;
+    }
     let n = string::wcslen(fmt);
     let mut f = Vec::with_capacity(n + 1);
     for i in 0..n {
@@ -333,13 +340,13 @@ pub unsafe extern "C" fn __wcsftime_l(d: *mut u32, max: usize, fmt: *const u32, 
         f.push(if c < 0x80 { c as u8 } else { b'?' });
     }
     f.push(0);
-    let mut out = alloc::vec![0u8; max.max(1)];
+    let mut out = alloc::vec![0u8; max];
     let k = crate::time::strftime(out.as_mut_ptr(), max, f.as_ptr(), tm);
-    if k == 0 && max > 0 {
+    if k == 0 {
         *d = 0;
         return 0;
     }
-    for i in 0..=k.min(max.saturating_sub(1)) {
+    for i in 0..=k.min(max - 1) {
         *d.add(i) = out[i] as u32;
     }
     k
@@ -393,6 +400,10 @@ pub struct Iovec {
     len: usize,
 }
 pub unsafe extern "C" fn writev(fd: i32, iov: *const Iovec, n: i32) -> isize {
+    if n > 0 && iov.is_null() {
+        set_errno(abi::EFAULT);
+        return -1;
+    }
     let mut total = 0isize;
     for i in 0..n.max(0) as usize {
         let v = &*iov.add(i);
@@ -400,7 +411,7 @@ pub unsafe extern "C" fn writev(fd: i32, iov: *const Iovec, n: i32) -> isize {
         if k < 0 {
             return if total > 0 { total } else { k };
         }
-        total += k;
+        total = total.saturating_add(k);
     }
     total
 }
@@ -411,6 +422,10 @@ pub unsafe extern "C" fn poll(fds: *mut [i32; 2], n: u64, timeout: i32) -> i32 {
             hospes_rt::sys::nanosleep(timeout as i64 / 1000, (timeout as i64 % 1000) * 1_000_000);
         }
         return 0;
+    }
+    if fds.is_null() {
+        set_errno(abi::EFAULT);
+        return -1;
     }
     for i in 0..n as usize {
         (*fds.add(i))[1] = 0x20 << 16; // revents = POLLNVAL
@@ -439,12 +454,20 @@ pub unsafe extern "C" fn getcwd(buf: *mut u8, size: usize) -> *mut u8 {
 }
 /// Paths in the virtual filesystem are already canonical.
 pub unsafe extern "C" fn realpath(p: *const u8, out: *mut u8) -> *mut u8 {
+    if p.is_null() {
+        set_errno(abi::EINVAL);
+        return core::ptr::null_mut();
+    }
     let s = bytes(p);
     if let Err(e) = vfs::stat(s) {
         set_errno(e);
         return core::ptr::null_mut();
     }
     let d = if out.is_null() { mem::malloc(s.len() + 1) as *mut u8 } else { out };
+    if d.is_null() {
+        set_errno(abi::ENOMEM);
+        return core::ptr::null_mut();
+    }
     core::ptr::copy_nonoverlapping(p, d, s.len() + 1);
     d
 }
@@ -568,6 +591,13 @@ pub unsafe extern "C" fn getentropy(b: *mut u8, n: usize) -> i32 {
         set_errno(abi::EIO);
         return -1;
     }
+    if n == 0 {
+        return 0;
+    }
+    if b.is_null() {
+        set_errno(abi::EFAULT);
+        return -1;
+    }
     match hospes_rt::sys::getrandom(core::slice::from_raw_parts_mut(b, n)) {
         Ok(k) if k == n => 0,
         _ => {
@@ -610,6 +640,10 @@ fn dec(w: &mut Buf, v: u32) {
 }
 /// IPv4 dotted, IPv6 as eight groups (valid, not shortened).
 pub unsafe extern "C" fn inet_ntop(af: i32, src: *const u8, dst: *mut u8, size: u32) -> *const u8 {
+    if src.is_null() || dst.is_null() {
+        set_errno(abi::EFAULT);
+        return core::ptr::null();
+    }
     let mut tmp = [0u8; 48];
     let mut w = Buf::new(tmp.as_mut_ptr(), tmp.len());
     match af {
@@ -660,7 +694,9 @@ pub extern "C" fn fmod(x: f64, y: f64) -> f64 {
 }
 pub unsafe extern "C" fn modf(x: f64, ip: *mut f64) -> f64 {
     let (f, i) = libm::modf(x);
-    *ip = i;
+    if !ip.is_null() {
+        *ip = i;
+    }
     f
 }
 
@@ -743,6 +779,7 @@ mod tests {
 
     #[test]
     fn strings() {
+        // SAFETY: All pointers in this test reference valid local buffers or NUL-terminated static strings.
         unsafe {
             let mut b = [0u8; 32];
             strcpy(b.as_mut_ptr(), b"ab\0".as_ptr());
@@ -774,6 +811,7 @@ mod tests {
 
     #[test]
     fn wide_and_locale() {
+        // SAFETY: All pointers in this test reference valid local wide arrays or static NUL-terminated literals.
         unsafe {
             let a = [b'a' as u32, b'b' as u32, 0];
             let c = [b'a' as u32, b'c' as u32, 0];
@@ -794,6 +832,7 @@ mod tests {
 
     #[test]
     fn network_text() {
+        // SAFETY: All pointers in this test reference valid local buffers with known lengths.
         unsafe {
             assert_eq!(bytes(inet_ntoa(u32::from_ne_bytes([192, 168, 1, 20]))), b"192.168.1.20");
             let mut d = [0u8; 46];
@@ -806,6 +845,7 @@ mod tests {
 
     #[test]
     fn frexp_80() {
+        // SAFETY: `v`, `z`, and `e` are valid local stack variables of the required sizes.
         unsafe {
             // 12.0 as x87 extended: significand 0xC000.., exponent 0x3fff + 3.
             let mut v = [0u8; 10];
@@ -823,6 +863,7 @@ mod tests {
 
     #[test]
     fn writev_to_the_log_and_poll() {
+        // SAFETY: `parts`, `p`, and `buf` are valid local arrays matching the passed counts.
         unsafe {
             let parts = [Iovec { base: b"one \0".as_ptr(), len: 4 }, Iovec { base: b"two\n\0".as_ptr(), len: 4 }];
             assert_eq!(writev(2, parts.as_ptr(), 2), 8);
@@ -833,6 +874,24 @@ mod tests {
             let mut buf = [0u8; 8];
             assert!(!getcwd(buf.as_mut_ptr(), 8).is_null());
             assert_eq!(&buf[..2], b"/\0");
+        }
+    }
+
+    #[test]
+    fn null_and_zero_len_boundaries() {
+        // SAFETY: Intentional boundary tests: zero-length / null pointers must be rejected or no-op safely.
+        unsafe {
+            let tm: crate::time::Tm = core::mem::zeroed();
+            let fmt = [b'%' as u32, b'Y' as u32, 0];
+            let mut sentinel = [0x5a5a_5a5au32; 1];
+            assert_eq!(__wcsftime_l(sentinel.as_mut_ptr(), 0, fmt.as_ptr(), &tm, core::ptr::null_mut()), 0);
+            assert_eq!(sentinel[0], 0x5a5a_5a5a);
+            assert_eq!(__wcsftime_l(core::ptr::null_mut(), 4, fmt.as_ptr(), &tm, core::ptr::null_mut()), 0);
+            assert_eq!(getentropy(core::ptr::null_mut(), 0), 0);
+            assert_eq!(getentropy(core::ptr::null_mut(), 4), -1);
+            assert!(realpath(core::ptr::null(), core::ptr::null_mut()).is_null());
+            assert!(wmemcpy(core::ptr::null_mut(), core::ptr::null(), 0).is_null());
+            assert!(wmemmove(core::ptr::null_mut(), core::ptr::null(), 0).is_null());
         }
     }
 }

@@ -91,12 +91,29 @@ impl MvkBuffer {
     /// After a flip: the write side takes the other side's content (the last
     /// complete state) before any new write lands on it.
     fn sync_ring(&mut self) {
-        let (size, src, dst) = (self.size as usize, self.other_ptr(), self.write_ptr());
+        let size = usize::try_from(self.size).unwrap_or(usize::MAX);
+        let (src, dst) = (self.other_ptr(), self.write_ptr());
         if let Some(r) = self.ring.as_mut() {
-            if r.dirty && !r.device_written && !src.is_null() && !dst.is_null() { unsafe { std::ptr::copy_nonoverlapping(src, dst, size); } }
+            if r.dirty && !r.device_written && !src.is_null() && !dst.is_null() && size <= isize::MAX as usize {
+                // SAFETY: `src` and `dst` are distinct `vkMapMemory` regions of at least `size` bytes
+                // for the primary and alt sides of this ring buffer, and `size <= isize::MAX`.
+                unsafe { std::ptr::copy_nonoverlapping(src, dst, size); }
+            }
             r.dirty = false;
         }
     }
+}
+
+/// Validate that `[offset, offset + len)` fits within `buf_size` and `isize::MAX` without wrapping.
+fn checked_buffer_range(offset: u64, len: u64, buf_size: u64) -> Result<usize, String> {
+    let end = offset.checked_add(len).ok_or_else(|| "offset+size overflow".to_string())?;
+    if end > buf_size {
+        return Err(format!("range end {end} exceeds buffer size {buf_size}"));
+    }
+    if end > isize::MAX as u64 {
+        return Err(format!("range end {end} exceeds isize::MAX"));
+    }
+    Ok(offset as usize)
 }
 
 static SETTLE_FULL_NS: AtomicU64 = AtomicU64::new(0);
@@ -108,6 +125,7 @@ static SETTLE_RING_NS: AtomicU64 = AtomicU64::new(0);
 struct Staging { buffer: vk::Buffer, memory: vk::DeviceMemory, mapped: *mut u8, cap: u64 }
 // SAFETY: the mapped pointer is used only under the backend's locks, for the backend's lifetime.
 unsafe impl Send for Staging {}
+// SAFETY: Staging is only accessed while holding `self.staging` / `self.submit_lock`.
 unsafe impl Sync for Staging {}
 
 /// A GPU object a frame in flight may still use: destroyed when the newest
@@ -118,6 +136,7 @@ enum Grave { Accel(vk::AccelerationStructureKHR), Buffers(Vec<(vk::Buffer, vk::D
 // backend's `submit_lock`/map lifetime; the VkBuffer + memory are owned
 // for the backend's lifetime. The Backend trait requires Send+Sync.
 unsafe impl Send for MvkBuffer {}
+// SAFETY: MvkBuffer is stored inside `Mutex<HashMap<_, MvkBuffer>>` and only accessed under lock.
 unsafe impl Sync for MvkBuffer {}
 
 /// A built scene acceleration structure: one BLAS (a baked prefab mesh) +
@@ -187,6 +206,8 @@ struct TlasBufs {
     /// Position in `inst_log` up to which `inst` has been patched.
     synced: usize,
 }
+// SAFETY: `inst_map` is a host-visible `vkMapMemory` pointer owned by `TlasBufs` and
+// only accessed while holding `accels` / `submit_lock`.
 unsafe impl Send for TlasBufs {}
 impl TlasBufs {
     fn fits(&self, inst: u64, store: u64, scratch: u64) -> bool {
@@ -245,6 +266,9 @@ fn moltenvk_symbol(name: &std::ffi::CStr) -> Option<*mut std::ffi::c_void> {
     }
     const RTLD_LAZY: i32 = 1;
     const RTLD_NOLOAD: i32 = 0x10;
+    // SAFETY: dyld image count/name queries loaded Mach-O paths owned by dyld; `dlopen` with
+    // `RTLD_NOLOAD` returns a handle to the already-loaded MoltenVK image and `dlsym`
+    // looks up `name` (valid NUL-terminated CStr) within it.
     unsafe {
         for i in 0.._dyld_image_count() {
             let n = _dyld_get_image_name(i);
@@ -294,6 +318,7 @@ impl KernelCapture {
                 Err(e) => { eprintln!("aqueduct: kernel capture: blas.bin: {e}"); return; }
             }
         }
+        // SAFETY: `v` is a valid `&[f32]`, so `v.as_ptr() as *const u8` is valid for `v.len() * 4` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
         let off = g.off;
         if let Some(f) = g.file.as_mut() { if let Err(e) = f.write_all(bytes) { eprintln!("aqueduct: kernel capture: blas.bin: {e}"); return; } }
@@ -353,7 +378,10 @@ pub struct SceneInstance {
     /// Row-major 3×4 object-to-world transform.
     pub transform: [f32; 12],
 }
+// SAFETY: `MvkAccel` owns Vulkan AS handles and mapped `TlasBufs` pointers accessed
+// exclusively under `self.accels` mutex and retired only after frame completion.
 unsafe impl Send for MvkAccel {}
+// SAFETY: see `Send` impl above; all access to `MvkAccel` is synchronized by `self.accels`.
 unsafe impl Sync for MvkAccel {}
 
 /// A guest graphics pipeline. The VS+FS SPIR-V is stashed at create
@@ -784,6 +812,7 @@ fn fg_present_thread(c: FgCtx) {
     let dev = &c.dev;
     // Per image of the pair (staged path): a command buffer and a fence; one
     // acquire fence.
+    // SAFETY: `c.dev` and `c.qfam` are valid for the lifetime of the present thread.
     let setup = unsafe {
         dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(c.qfam)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)
@@ -823,17 +852,25 @@ fn fg_present_thread(c: FgCtx) {
     // first use of the texture — inside a submit; 8–12 ms a frame).
     let acquire_one = |sc: vk::SwapchainKHR, images: &[vk::Image]| -> Option<u32> {
         let t0 = MoltenVkBackend::host_time_ns();
+        // SAFETY: `sc` and `acq_fence` are valid live Vulkan handles; `acq_fence` is unsignalled.
         let idx = match unsafe { c.sd.acquire_next_image(sc, 1_000_000_000, vk::Semaphore::null(), acq_fence) } {
             Ok((i, _)) => i,
             Err(e) => { log::warn!("MoltenVk present thread: acquire {e:?}"); return None; }
         };
+        // SAFETY: `acq_fence` is valid and owned by this thread.
         let w = unsafe { dev.wait_for_fences(&[acq_fence], true, 1_000_000_000) };
+        // SAFETY: `acq_fence` is no longer in flight after wait_for_fences.
         unsafe { let _ = dev.reset_fences(&[acq_fence]); }
         if let Err(e) = w { log::warn!("MoltenVk present thread: acquire fence {e:?}"); return None; }
+        let Some(&img) = images.get(idx as usize) else {
+            log::warn!("MoltenVk present thread: acquired index {idx} out of bounds ({})", images.len());
+            return None;
+        };
         if let Some(f) = c.export_metal {
-            let mut ti = vk::ExportMetalTextureInfoEXT::default().image(images[idx as usize]).plane(vk::ImageAspectFlags::PLANE_0);
+            let mut ti = vk::ExportMetalTextureInfoEXT::default().image(img).plane(vk::ImageAspectFlags::PLANE_0);
             let mut info = vk::ExportMetalObjectsInfoEXT::default().push_next(&mut ti);
             let t1 = MoltenVkBackend::host_time_ns();
+            // SAFETY: `f` is `vkExportMetalObjectsEXT` queried for `dev`, and `info` points to stack `ti`.
             unsafe { f(dev.handle(), &mut info) };
             if c.log { eprintln!("acquire-one idx {idx} acquire+fence {:.1} ms drawable {:.1} ms", (t1 - t0) as f64 * 1e-6, (MoltenVkBackend::host_time_ns() - t1) as f64 * 1e-6); }
         }
@@ -893,6 +930,7 @@ fn fg_present_thread(c: FgCtx) {
                 let (idx, waits): (u32, Vec<vk::Semaphore>) = if let Some(d) = job.direct.filter(|d| d[k].0 == sc) {
                     if gen {
                         t = std::time::Instant::now();
+                        // SAFETY: `job.blit_fence` is a valid fence submitted with the direct blit.
                         let r = unsafe { dev.wait_for_fences(&[job.blit_fence], true, 1_000_000_000) };
                         if r.is_err() { log::warn!("MoltenVk present thread: direct blit fence {r:?}"); }
                         lap!(6);
@@ -905,8 +943,13 @@ fn fg_present_thread(c: FgCtx) {
                     if fresh.is_some() { c.sh.q.lock().unwrap().outstanding += 1; }
                     let Some(idx) = parked.or(fresh) else { stale = true; break };
                     lap!(if gen { 1 } else { 2 });
-                    let target = images[idx as usize];
+                    let (Some(&target), Some(&done_sem)) = (images.get(idx as usize), done.get(idx as usize)) else {
+                        stale = true;
+                        break;
+                    };
                     let cb = cbs[k];
+                    // SAFETY: `cb`, `src`, `target`, `done_sem`, and `fences[k]` are valid Vulkan handles;
+                    // `sl()` serializes `queue_submit` on `c.queue`.
                     unsafe {
                         let _ = dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty());
                         let _ = dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
@@ -923,7 +966,7 @@ fn fg_present_thread(c: FgCtx) {
                             &[barrier(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty())]);
                         let _ = dev.end_command_buffer(cb);
                         let one = [cb];
-                        let sig = [done[idx as usize]];
+                        let sig = [done_sem];
                         let si = vk::SubmitInfo::default().command_buffers(&one).signal_semaphores(&sig);
                         let sub = { let _g = sl(); dev.queue_submit(c.queue, &[si], fences[k]) };
                         lap!(3);
@@ -934,7 +977,7 @@ fn fg_present_thread(c: FgCtx) {
                         // one missed frame miss the next ones too. The staged
                         // path is the fallback; the direct path is the norm.
                     }
-                    (idx, vec![done[idx as usize]])
+                    (idx, vec![done_sem])
                 };
                 let id = if gen { job.seq as u32 | 0x8000_0000 } else { job.seq as u32 & 0x7fff_ffff };
                 let kid = next_id; next_id += 1;
@@ -944,6 +987,7 @@ fn fg_present_thread(c: FgCtx) {
                     // present ~12 ms after its on-screen time, 2026-10-02.)
                     if ids.len() >= 3 && ids[ids.len() - 3].0 == sc {
                         if let Some(pw) = c.present_wait.as_ref() {
+                            // SAFETY: `sc` is a live swapchain and `ids[ids.len() - 3].1` is a valid present id.
                             let r = unsafe { pw.wait_for_present(sc, ids[ids.len() - 3].1, 100_000_000) };
                             if r.is_err() && c.log { eprintln!("present-wait {:?}", r); }
                         }
@@ -976,6 +1020,7 @@ fn fg_present_thread(c: FgCtx) {
                 let mut pi = vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&scs).image_indices(&idxs);
                 if c.timing { pi = pi.push_next(&mut pt); }
                 if c.present_wait.is_some() { pi = pi.push_next(&mut pid); }
+                // SAFETY: `ql()` serializes queue access on `c.queue` and `pi` borrows live stack slices.
                 let r = { let _g = ql(); unsafe { c.sd.queue_present(c.queue, &pi) } };
                 { let mut q = c.sh.q.lock().unwrap(); q.outstanding = q.outstanding.saturating_sub(1); }
                 lap!(if gen { 4 } else { 5 });
@@ -991,6 +1036,7 @@ fn fg_present_thread(c: FgCtx) {
         // fence already said so).
         t = std::time::Instant::now();
         let waitf: Vec<vk::Fence> = (0..2).filter(|&k| submitted[k]).map(|k| fences[k]).collect();
+        // SAFETY: `waitf` contains only valid fences created by `dev`.
         let r = if waitf.is_empty() { Ok(()) } else { unsafe { dev.wait_for_fences(&waitf, true, MoltenVkBackend::wait_timeout_ns(5_000)) } };
         lap!(6);
         if fg_prof_on() {
@@ -1012,6 +1058,7 @@ fn fg_present_thread(c: FgCtx) {
             c.sh.cv.notify_all();
             return;   // the pool, buffers and fences are leaked with the stuck submission
         }
+        // SAFETY: `waitf` fences have all signalled above.
         if !waitf.is_empty() { unsafe { let _ = dev.reset_fences(&waitf); } }
         q.used[job.slot] = false;
         q.busy = false;
@@ -1024,7 +1071,8 @@ fn fg_present_thread(c: FgCtx) {
     if present && !parked.is_empty() {
         if let Some((sc, images, _, _)) = handles() {
             let cb = cbs[0];
-            let mine: Vec<u32> = parked.iter().filter(|p| p.0 == sc).map(|p| p.1).collect();
+            let mine: Vec<u32> = parked.iter().filter(|p| p.0 == sc && (p.1 as usize) < images.len()).map(|p| p.1).collect();
+            // SAFETY: `cb`, `fences[0]`, `sc`, and `images` are valid; `sl()` / `ql()` serialize queue ops.
             unsafe {
                 let _ = dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty());
                 let _ = dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
@@ -1044,6 +1092,7 @@ fn fg_present_thread(c: FgCtx) {
             }
         }
     }
+    // SAFETY: all queued work finished or was detached; `fences`, `acq_fence`, `cbs`, and `pool` are owned here.
     unsafe {
         for f in fences { dev.destroy_fence(f, None); }
         dev.destroy_fence(acq_fence, None);
@@ -1139,6 +1188,7 @@ impl MoltenVkBackend {
         let entry = unsafe { Entry::load() }.or_else(|first_err| {
             const BREW: &str = "/opt/homebrew/lib/libvulkan.dylib";
             if std::path::Path::new(BREW).exists() {
+                // SAFETY: `BREW` exists on disk and is the trusted Homebrew Vulkan loader path.
                 unsafe { Entry::load_from(BREW) }.map_err(|_| first_err)
             } else {
                 Err(first_err)
@@ -1166,6 +1216,7 @@ impl MoltenVkBackend {
         // Window presentation (VK_KHR_surface + VK_EXT_metal_surface) when the
         // loader offers it: harmless for headless users, and lets a viewer
         // attach a CAMetalLayer swapchain instead of reading every frame back.
+        // SAFETY: `entry` holds a loaded Vulkan loader for querying instance extensions.
         let inst_exts = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
         let has_inst = |want: &std::ffi::CStr| inst_exts.iter().any(|e| e.extension_name_as_c_str().map(|n| n == want).unwrap_or(false));
         let present_ok = has_inst(khr::surface::NAME) && has_inst(ash::ext::metal_surface::NAME);
@@ -1211,8 +1262,10 @@ impl MoltenVkBackend {
         let instance = unsafe { entry.create_instance(&create_info, None)? };
 
         // ── Pick a physical device ────────────────────────────────
+        // SAFETY: `instance` was just created cleanly above.
         let physicals = unsafe { instance.enumerate_physical_devices()? };
         if physicals.is_empty() {
+            // SAFETY: no devices or child handles exist; `instance` is owned locally.
             unsafe { instance.destroy_instance(None) };
             return Err(MoltenVkError::NoSuitableDevice(
                 "enumerate_physical_devices returned 0".into(),
@@ -1221,9 +1274,11 @@ impl MoltenVkBackend {
 
         let mut chosen: Option<(vk::PhysicalDevice, u32, GpuVendor, u16)> = None;
         for pd in physicals {
+            // SAFETY: `pd` is an enumerated physical device of `instance`.
             let props = unsafe { instance.get_physical_device_properties(pd) };
             let vendor = vendor_from_pci_id(props.vendor_id);
 
+            // SAFETY: `pd` is an enumerated physical device of `instance`.
             let q_families = unsafe {
                 instance.get_physical_device_queue_family_properties(pd)
             };
@@ -1242,6 +1297,7 @@ impl MoltenVkBackend {
 
         let (physical, queue_family, vendor, generation): (vk::PhysicalDevice, u32, GpuVendor, u16) = chosen
             .ok_or_else(|| {
+                // SAFETY: `instance` has no logical device yet and is owned locally.
                 unsafe { instance.destroy_instance(None) };
                 MoltenVkError::NoSuitableDevice(
                     "no graphics+transfer queue family on any device".into(),
@@ -1255,6 +1311,7 @@ impl MoltenVkBackend {
         let set_wg = if ls_ok {
             let mut drv = vk::PhysicalDeviceDriverProperties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
+            // SAFETY: `physical` is valid on `instance` and `p2` chains stack `drv`.
             unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
             if drv.driver_id != vk::DriverId::MOLTENVK {
                 eprintln!("aqueduct: native kernels: the driver is not MoltenVK ({:?}): SPIR-V kernels only", drv.driver_id);
@@ -1262,6 +1319,7 @@ impl MoltenVkBackend {
             } else {
                 let f = moltenvk_symbol(c"vkSetWorkgroupSizeMVK");
                 if f.is_none() { eprintln!("aqueduct: native kernels: vkSetWorkgroupSizeMVK not found in the loaded MoltenVK: SPIR-V kernels only"); }
+                // SAFETY: `vkSetWorkgroupSizeMVK` in libMoltenVK has signature `SetWorkgroupSizeMvk`.
                 f.map(|p| unsafe { std::mem::transmute::<*mut std::ffi::c_void, SetWorkgroupSizeMvk>(p) })
             }
         } else { None };
@@ -1271,6 +1329,7 @@ impl MoltenVkBackend {
         // A second queue in the frame's family, when it has one: frame
         // interpolation's present thread blits on it (its own MTLCommandQueue),
         // so the blits do not wait behind the next frame's render work.
+        // SAFETY: `physical` is a valid physical device of `instance`.
         let fam_count = unsafe { instance.get_physical_device_queue_family_properties(physical) }
             .get(queue_family as usize).map_or(1, |f| f.queue_count);
         let main_priorities = [1.0_f32, 1.0_f32];
@@ -1280,6 +1339,7 @@ impl MoltenVkBackend {
         let mut q_creates = vec![q_create];
         // A second family with compute for acceleration-structure builds.
         let build_family: Option<u32> = if std::env::var_os("AQUEDUCT_GPU_SINGLE_QUEUE").is_some() { None } else {
+            // SAFETY: `physical` is a valid physical device of `instance`.
             unsafe { instance.get_physical_device_queue_family_properties(physical) }
                 .iter().enumerate()
                 .find(|(i, f)| *i as u32 != queue_family && f.queue_count > 0 && f.queue_flags.contains(vk::QueueFlags::COMPUTE))
@@ -1325,6 +1385,7 @@ impl MoltenVkBackend {
             .push_next(&mut pid_query)
             .push_next(&mut pw_query)
             .push_next(&mut tl_query);
+        // SAFETY: `physical` is valid on `instance`; `feat_query` chains live stack structs.
         unsafe { instance.get_physical_device_features2(physical, &mut feat_query) };
         let (pid_feature, pw_feature) = (pid_query.present_id == vk::TRUE, pw_query.present_wait == vk::TRUE);
         let timeline_ok = tl_query.timeline_semaphore == vk::TRUE;
@@ -1393,15 +1454,19 @@ impl MoltenVkBackend {
             device_create = device_create.push_next(&mut pid_feat).push_next(&mut pw_feat);
         }
 
+        // SAFETY: `device_create` borrows live stack slices/structs for the call.
         let device = unsafe { instance.create_device(physical, &device_create, None) };
         let device = match device {
             Ok(d) => d,
             Err(e) => {
+                // SAFETY: `device` creation failed; `instance` is owned locally.
                 unsafe { instance.destroy_instance(None) };
                 return Err(MoltenVkError::Vulkan(e));
             }
         };
+        // SAFETY: `queue_family` was verified to exist on `physical`.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
+        // SAFETY: when `fam_count >= 2`, queue index 1 in `queue_family` was requested in `q_create`.
         let present_queue = if fam_count >= 2 { unsafe { device.get_device_queue(queue_family, 1) } } else { queue };
         let present_wait = present_wait_ok.then(|| khr::present_wait::Device::new(&instance, &device));
         let pacer = match std::env::var("AQUEDUCT_PACER").ok().as_deref() {
@@ -1411,13 +1476,17 @@ impl MoltenVkBackend {
             None => PacerKind::None,
         };
         let export_metal: Option<vk::PFN_vkExportMetalObjectsEXT> = if metal_objects_ok {
+            // SAFETY: `device` is a valid device on `instance` and name is a static CStr.
             unsafe { instance.get_device_proc_addr(device.handle(), c"vkExportMetalObjectsEXT".as_ptr()) }
+                // SAFETY: `vkExportMetalObjectsEXT` matches `vk::PFN_vkExportMetalObjectsEXT`.
                 .map(|f| unsafe { std::mem::transmute::<_, vk::PFN_vkExportMetalObjectsEXT>(f) })
         } else { None };
+        // SAFETY: when `build_family` is `Some(bf)`, queue index 0 of `bf` was requested in `q_creates`.
         let build_queue = build_family.map_or(queue, |bf| unsafe { device.get_device_queue(bf, 0) });
         // The host splits' sync (HostSync): a timeline semaphore exported as
         // an MTLSharedEvent.
         let split_sync: Option<(vk::Semaphore, u64)> = match (export_metal, timeline_ok) {
+            // SAFETY: `f` is `vkExportMetalObjectsEXT`, `device` is valid, and `tci`/`eci`/`ev`/`info` live on stack.
             (Some(f), true) => unsafe {
                 let mut tci = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
                 let mut eci = vk::ExportMetalObjectCreateInfoEXT::default().export_object_type(vk::ExportMetalObjectTypeFlagsEXT::METAL_SHARED_EVENT);
@@ -1441,10 +1510,16 @@ impl MoltenVkBackend {
             .queue_family_index(queue_family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT
                 | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: `device` and `queue_family` are valid.
         let cmd_pool = match unsafe { device.create_command_pool(&pool_info, None) } {
             Ok(p) => p,
             Err(e) => {
-                unsafe { device.destroy_device(None); instance.destroy_instance(None); }
+                // SAFETY: `split_sync` semaphore (if any), `device`, and `instance` are owned locally.
+                unsafe {
+                    if let Some((sem, _)) = split_sync { device.destroy_semaphore(sem, None); }
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
                 return Err(MoltenVkError::Vulkan(e));
             }
         };
@@ -1455,6 +1530,7 @@ impl MoltenVkBackend {
                 let bpi = vk::CommandPoolCreateInfo::default()
                     .queue_family_index(bf)
                     .flags(vk::CommandPoolCreateFlags::TRANSIENT | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+                // SAFETY: `device` and `bf` are valid.
                 match unsafe { device.create_command_pool(&bpi, None) } {
                     Ok(p) => {
                         log::info!("acceleration-structure builds on queue family {bf} (main {queue_family})");
@@ -1464,13 +1540,20 @@ impl MoltenVkBackend {
                         p
                     }
                     Err(e) => {
-                        unsafe { device.destroy_command_pool(cmd_pool, None); device.destroy_device(None); instance.destroy_instance(None); }
+                        // SAFETY: clean up locally-owned Vulkan objects on init failure.
+                        unsafe {
+                            if let Some((sem, _)) = split_sync { device.destroy_semaphore(sem, None); }
+                            device.destroy_command_pool(cmd_pool, None);
+                            device.destroy_device(None);
+                            instance.destroy_instance(None);
+                        }
                         return Err(MoltenVkError::Vulkan(e));
                     }
                 }
             }
         };
 
+        // SAFETY: `physical` is valid on `instance`.
         let mem_props = unsafe {
             instance.get_physical_device_memory_properties(physical)
         };
@@ -1478,8 +1561,10 @@ impl MoltenVkBackend {
         // Measured-GPU-time support (D-M6): the device must report a
         // non-zero timestampPeriod and the chosen queue family must have
         // timestampValidBits > 0. MoltenVK on Apple Silicon satisfies both.
+        // SAFETY: `physical` is valid on `instance`.
         let props = unsafe { instance.get_physical_device_properties(physical) };
         let timestamp_period_ns = props.limits.timestamp_period;
+        // SAFETY: `physical` is valid on `instance`.
         let qf_props =
             unsafe { instance.get_physical_device_queue_family_properties(physical) };
         let valid_bits = qf_props.get(queue_family as usize)
@@ -1488,6 +1573,7 @@ impl MoltenVkBackend {
         let query_pool = if timestamps_ok {
             let qpi = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP).query_count(2 * (3 + DISPATCH_STAMPS));   // one range per frame slot: top, bottom, after the TLAS refits, per dispatch
+            // SAFETY: `device` is valid and `qpi` describes a timestamp pool.
             unsafe { device.create_query_pool(&qpi, None) }
                 .unwrap_or(vk::QueryPool::null())
         } else {
@@ -1509,7 +1595,9 @@ impl MoltenVkBackend {
             .max_sets(64)
             .pool_sizes(&pool_sizes);
         let desc_pool = std::sync::Mutex::new([
+            // SAFETY: `device` is valid and `dp_info` borrows live `pool_sizes`.
             (unsafe { device.create_descriptor_pool(&dp_info, None) }.unwrap_or(vk::DescriptorPool::null()), 64),
+            // SAFETY: `device` is valid and `dp_info` borrows live `pool_sizes`.
             (unsafe { device.create_descriptor_pool(&dp_info, None) }.unwrap_or(vk::DescriptorPool::null()), 64),
         ]);
 
@@ -1523,6 +1611,7 @@ impl MoltenVkBackend {
         let (host_import, host_page) = if host_import_ok {
             let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
+            // SAFETY: `physical` is valid on `instance` and `p2` chains stack `hp`.
             unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
             (Some(ash::ext::external_memory_host::Device::new(&instance, &device)),
              hp.min_imported_host_pointer_alignment.max(4096))
@@ -1688,7 +1777,9 @@ impl MoltenVkBackend {
         if !self.can_import_host(ptr, len) {
             return Err(format!("host import: {ptr:?} is not page-aligned ({} B pages)", self.host_page));
         }
-        let len = len.div_ceil(self.host_page) * self.host_page;
+        let len = len
+            .checked_next_multiple_of(self.host_page)
+            .ok_or_else(|| "host import length overflow".to_string())?;
         let dev = &self.device;
         let ht = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
         let mut props = vk::MemoryHostPointerPropertiesEXT::default();
@@ -1873,6 +1964,7 @@ impl MoltenVkBackend {
         // Scratch alignment from the AS properties.
         let mut as_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut as_props);
+        // SAFETY: `self.physical` is valid on `self.instance` and `p2` chains stack `as_props`.
         unsafe { self.instance.get_physical_device_properties2(self.physical, &mut p2) };
         let scratch_align =
             as_props.min_acceleration_structure_scratch_offset_alignment.max(256) as u64;
@@ -1881,8 +1973,11 @@ impl MoltenVkBackend {
         let mut transient = Vec::new();
         let mut blas_handles: Vec<vk::AccelerationStructureKHR> = Vec::with_capacity(blases.len());
         let mut blas_addrs: Vec<u64> = Vec::with_capacity(blases.len());
+        // SAFETY: `asd` is valid for `self.device`, `blases` are validated non-empty triangles,
+        // and `transient` is freed immediately after `build_blases` completes.
         let stats = unsafe { self.build_blases(asd, blases, scratch_align, &mut owned_all, &mut transient, &mut blas_handles, &mut blas_addrs, None, import_host)? };
         // Synchronous builds: the inputs are done with once build_blases returns.
+        // SAFETY: synchronous `build_blases` waited for all builds before returning.
         unsafe { self.free_buffers(transient) };
         let accel = MvkAccel { tlas: vk::AccelerationStructureKHR::null(), blases: blas_handles, blas_addrs, owned: owned_all, tlas_owned: None, tlas_spares: Vec::new(), pending: Vec::new(), inline_refit: false, inline_build: false, tlas_retired: Vec::new(), free_slots: Vec::new(), tlas_pending: None, inst_shadow: Vec::new(), inst_log: Vec::new(), inst_gen: 0 };
         self.accels.lock().unwrap().insert(tlas_id.raw(), accel);
@@ -2037,6 +2132,7 @@ impl MoltenVkBackend {
         }
         let mut as_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut as_props);
+        // SAFETY: `self.physical` is valid on `self.instance` and `p2` chains stack `as_props`.
         unsafe { self.instance.get_physical_device_properties2(self.physical, &mut p2) };
         let scratch_align = as_props.min_acceleration_structure_scratch_offset_alignment.max(256) as u64;
         let mut accels = self.accels.lock().unwrap();
@@ -2044,7 +2140,9 @@ impl MoltenVkBackend {
         let first = acc.blases.len() as u32;
         let (mut owned, mut handles, mut addrs) = (std::mem::take(&mut acc.owned), std::mem::take(&mut acc.blases), std::mem::take(&mut acc.blas_addrs));
         let mut transient = Vec::new();
+        // SAFETY: `asd` is valid for `self.device` and `transient` is freed after synchronous completion.
         let res = unsafe { self.build_blases(asd, blases, scratch_align, &mut owned, &mut transient, &mut handles, &mut addrs, None, false) };
+        // SAFETY: synchronous `build_blases` waited for all builds before returning.
         unsafe { self.free_buffers(transient) };
         acc.owned = owned; acc.blases = handles; acc.blas_addrs = addrs;
         res.map(|_| first)
@@ -2072,6 +2170,7 @@ impl MoltenVkBackend {
         }
         let mut as_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut as_props);
+        // SAFETY: `self.physical` is valid on `self.instance` and `p2` chains stack `as_props`.
         unsafe { self.instance.get_physical_device_properties2(self.physical, &mut p2) };
         let scratch_align = as_props.min_acceleration_structure_scratch_offset_alignment.max(256) as u64;
         let mut accels = self.accels.lock().unwrap();
@@ -2080,6 +2179,8 @@ impl MoltenVkBackend {
         let (mut owned, mut handles, mut addrs) = (std::mem::take(&mut acc.owned), std::mem::take(&mut acc.blases), std::mem::take(&mut acc.blas_addrs));
         let mut fences = Vec::new();
         let mut transient = Vec::new();
+        // SAFETY: `asd` is valid; `transient` buffers are attached to the final `PendingBuild` fence
+        // (or freed immediately below if no batch was submitted).
         let res = unsafe { self.build_blases(asd, blases, scratch_align, &mut owned, &mut transient, &mut handles, &mut addrs, Some(&mut fences), import_host) };
         // One BLAS into a freed slot: build_blases appended it; move it down.
         let mut first = first;
@@ -2098,6 +2199,7 @@ impl MoltenVkBackend {
             let t = if i + 1 == n { std::mem::take(&mut transient) } else { Vec::new() };
             acc.pending.push(PendingBuild { fence: f, cb, first, count: blases.len() as u32, transient: t });
         }
+        // SAFETY: `fences` was empty (no GPU work submitted), so `transient` is unreferenced.
         if !transient.is_empty() { unsafe { self.free_buffers(transient) }; }
         res.map(|_| first)
     }
@@ -2139,8 +2241,10 @@ impl MoltenVkBackend {
         let mut done = Vec::new();
         let mut keep = Vec::with_capacity(acc.pending.len());
         for pb in acc.pending.drain(..) {
+            // SAFETY: `pb.fence` is a live fence owned by `PendingBuild`.
             let signalled = unsafe { dev.get_fence_status(pb.fence) }.map_err(|e| format!("fence status: {e:?}"))?;
             if signalled {
+                // SAFETY: `pb.fence` signalled, so `pb.cb` and `pb.transient` are no longer in flight.
                 unsafe {
                     dev.destroy_fence(pb.fence, None);
                     dev.free_command_buffers(self.build_pool, &[pb.cb]);
@@ -2270,6 +2374,7 @@ impl MoltenVkBackend {
             let a = accels.get_mut(&tlas_id.raw()).ok_or_else(|| format!("scene {tlas_id} not built"))?;
             if let Some(p) = a.tlas_pending.take() {
                 // An async rebuild is in flight: let it finish, then discard it.
+                // SAFETY: `p.fence` belongs to `p.cb` / `p.tlas` / `p.owned`; wait completes before teardown.
                 unsafe {
                     let _ = self.device.wait_for_fences(&[p.fence], true, Self::wait_timeout_ns(30_000));
                     self.device.destroy_fence(p.fence, None);
@@ -2281,6 +2386,7 @@ impl MoltenVkBackend {
             let old = std::mem::replace(&mut a.tlas, vk::AccelerationStructureKHR::null());
             (old, a.tlas_owned.take())
         };
+        // SAFETY: `old_tlas` is no longer referenced by any in-flight frame; `accels` lock guards `a`.
         unsafe {
             // Frames are synchronous (the previous frame's fence was waited
             // on), so nothing in flight references the old TLAS. Its
@@ -2370,6 +2476,8 @@ impl MoltenVkBackend {
         if a.inst_shadow.is_empty() { return Err("rebuild_scene_tlas_slots_async: no instances set".into()); }
         let src = if refit && a.tlas != vk::AccelerationStructureKHR::null() { Some(a.tlas) } else { None };
         let spare = a.tlas_spares.pop();
+        // SAFETY: `asd` is valid for `self.device`, `a.inst_shadow` is 64-byte-aligned instance records,
+        // and the returned fence/cb/tlas/buffers are stored in `a.tlas_pending`.
         let (tlas, owned, fence_cb, size) = unsafe { self.submit_tlas_build(asd, &a.inst_shadow, a.inst_gen, &a.inst_log, spare, false, src, None)? };
         let (fence, cb) = fence_cb.expect("async build returns its fence");
         a.tlas_pending = Some(PendingTlas { fence, cb, tlas, owned, size, instances: (a.inst_shadow.len() / 64) as u32 });
@@ -2388,11 +2496,13 @@ impl MoltenVkBackend {
         let mut accels = self.accels.lock().unwrap();
         let a = accels.get_mut(&tlas_id.raw()).ok_or_else(|| format!("scene {tlas_id} not built"))?;
         let Some(p) = a.tlas_pending.as_ref() else { return Ok(false) };
+        // SAFETY: `p.fence` is a live fence owned by `a.tlas_pending`.
         let signalled = unsafe { self.device.get_fence_status(p.fence) }.map_err(|e| format!("TLAS fence status: {e:?}"))?;
         if !signalled { return Ok(false); }
         let p = a.tlas_pending.take().unwrap();
         let old = std::mem::replace(&mut a.tlas, p.tlas);
         let old_owned = std::mem::replace(&mut a.tlas_owned, Some(p.owned));
+        // SAFETY: `p.fence` signalled above, so `p.fence` and `p.cb` are idle.
         unsafe {
             self.device.destroy_fence(p.fence, None);
             self.device.free_command_buffers(self.build_pool, &[p.cb]);
@@ -2495,12 +2605,17 @@ impl MoltenVkBackend {
         // (host-coherent: visible to the build on submit). Another
         // generation or a fresh set = the whole array; otherwise only the
         // slots logged since this set was last synced.
+        if bufs.inst_map.is_null() {
+            return Err("TLAS instance buffer is not mapped".into());
+        }
         if bufs.gen != gen {
             std::ptr::copy_nonoverlapping(shadow.as_ptr(), bufs.inst_map, shadow.len());
         } else {
             for &slot in &log[bufs.synced.min(log.len())..] {
-                let o = slot as usize * 64;
-                std::ptr::copy_nonoverlapping(shadow.as_ptr().add(o), bufs.inst_map.add(o), 64);
+                let o = (slot as usize).saturating_mul(64);
+                if o + 64 <= shadow.len() {
+                    std::ptr::copy_nonoverlapping(shadow.as_ptr().add(o), bufs.inst_map.add(o), 64);
+                }
             }
         }
         bufs.gen = gen;
@@ -2576,7 +2691,14 @@ impl MoltenVkBackend {
             rec.pipeline, rec.frame, rec.groups[0], rec.groups[1], rec.groups[2], rec.push.len());
         w("push.bin", &rec.push);
         for &(binding, size, pre, post, guest) in &rec.bufs {
-            let sl = |p: *mut u8| unsafe { std::slice::from_raw_parts(p as *const u8, size as usize) };
+            let sl = |p: *mut u8| -> &[u8] {
+                if p.is_null() || size == 0 || size > isize::MAX as u64 {
+                    &[]
+                } else {
+                    // SAFETY: `p` is a mapped capture/guest buffer of `size` bytes after `queue_wait_idle`.
+                    unsafe { std::slice::from_raw_parts(p as *const u8, size as usize) }
+                }
+            };
             if !guest.is_null() {
                 w(&format!("buf{binding}_in.bin"), sl(guest));
                 man += &format!("buffer {binding} {size} buf{binding}_in.bin -\n");
@@ -2609,6 +2731,7 @@ impl MoltenVkBackend {
         self.native_wg?;
         let mut g = self.timing_break.lock().ok()?;
         if g.is_none() {
+            // SAFETY: `self.device` is live and `64` bytes fits any host-visible/private alignment.
             match unsafe { self.make_as_buffer(64, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) } {
                 Ok((b, m, _)) => *g = Some((b, m)),
                 Err(e) => { eprintln!("aqueduct: timing break buffer: {e}"); return None; }
@@ -2685,6 +2808,8 @@ impl MoltenVkBackend {
             eprintln!("aqueduct: MSL override for a {}-byte SPIR-V module", cs_spirv.len());
         }
         let words = msl.as_ref().unwrap_or(&words);
+        // SAFETY: `self.device` is live and `words` is a 32-bit-aligned SPIR-V/MSL payload;
+        // all Vulkan handles created here are stored in `self.compute_pipelines`.
         unsafe {
             let module = dev.create_shader_module(
                 &vk::ShaderModuleCreateInfo::default().code(words), None)
@@ -2775,18 +2900,17 @@ impl MoltenVkBackend {
         let mut buffers = self.buffers.lock().unwrap();
         let b = buffers.get_mut(&buffer_id.raw())
             .ok_or_else(|| format!("buffer {buffer_id} not registered"))?;
-        let end = offset + data.len() as u64;
-        if end > b.size {
-            return Err(format!("write end {end} exceeds size {}", b.size));
-        }
+        let off = checked_buffer_range(offset, data.len() as u64, b.size)?;
         b.sync_ring();
         let dst = b.write_ptr();
         if dst.is_null() {
             return Err("buffer memory not mapped".to_string());
         }
+        // SAFETY: `checked_buffer_range` verified `offset + data.len() <= b.size <= isize::MAX`,
+        // `dst` is host-visible mapped memory for `b.size` bytes, and `settle` waited for any in-flight GPU read.
         unsafe {
             std::ptr::copy_nonoverlapping(
-                data.as_ptr(), dst.add(offset as usize), data.len());
+                data.as_ptr(), dst.add(off), data.len());
         }
         Ok(())
     }
@@ -2826,6 +2950,7 @@ impl MoltenVkBackend {
         let mut g = self.swap.lock().unwrap();
         let Some(sw) = g.as_mut() else { return };
         if sw.swapchain == vk::SwapchainKHR::null() { return; }
+        // SAFETY: `ql()` serializes queue access; `dt` and `sw.swapchain` are live.
         let Ok(v) = ({ let _q = self.ql(); unsafe { dt.get_past_presentation_timing(sw.swapchain) } }) else { return };
         let mut t = self.timings.lock().unwrap();
         // AQUEDUCT_PRESENT_LOG=1: every entry the extension returns, shown or
@@ -2854,6 +2979,7 @@ impl MoltenVkBackend {
     pub fn refresh_ns(&self) -> Option<u64> {
         let dt = self.disp_timing.as_ref()?;
         let sc = match self.swap.lock().unwrap().as_ref() { Some(s) if s.swapchain != vk::SwapchainKHR::null() => s.swapchain, _ => return None };
+        // SAFETY: `dt` is valid for `self.device` and `sc` is a live swapchain.
         unsafe { dt.get_refresh_cycle_duration(sc) }.ok().map(|r| r.refresh_duration)
     }
 
@@ -2866,7 +2992,9 @@ impl MoltenVkBackend {
     pub fn host_time_ns() -> u64 {
         extern "C" { fn mach_absolute_time() -> u64; fn mach_timebase_info(info: *mut [u32; 2]) -> i32; }
         static TB: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+        // SAFETY: `mach_timebase_info` writes two `u32`s to stack `i`; `mach_absolute_time` has no preconditions.
         let (n, d) = *TB.get_or_init(|| { let mut i = [0u32; 2]; unsafe { mach_timebase_info(&mut i) }; (i[0].max(1), i[1].max(1)) });
+        // SAFETY: `mach_absolute_time` is a pure macOS clock query with no preconditions.
         (unsafe { mach_absolute_time() } as u128 * n as u128 / d as u128) as u64
     }
 
@@ -2875,6 +3003,7 @@ impl MoltenVkBackend {
     #[cfg(not(target_os = "macos"))]
     pub fn host_time_ns() -> u64 {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` is a stack-allocated `libc::timespec`.
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
         ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
     }
@@ -2888,6 +3017,7 @@ impl MoltenVkBackend {
         let mut q = vk::ExportMetalCommandQueueInfoEXT::default().queue(self._queue);
         let mut d = vk::ExportMetalDeviceInfoEXT::default();
         let mut info = vk::ExportMetalObjectsInfoEXT::default().push_next(&mut d).push_next(&mut q);
+        // SAFETY: `f` is `vkExportMetalObjectsEXT`, `self.device` and `self._queue` are live, and `info` chains stack structs.
         unsafe { f(self.device.handle(), &mut info) };
         (!d.mtl_device.is_null() && !q.mtl_command_queue.is_null()).then(|| (d.mtl_device as *mut _, q.mtl_command_queue as *mut _))
     }
@@ -2914,6 +3044,7 @@ impl MoltenVkBackend {
         let mem = self.buffers.lock().unwrap().get(&buffer_id.raw())?.memory;
         let mut b = vk::ExportMetalBufferInfoEXT::default().memory(mem);
         let mut info = vk::ExportMetalObjectsInfoEXT::default().push_next(&mut b);
+        // SAFETY: `f` is `vkExportMetalObjectsEXT`, `self.device` and `mem` are live, and `info` chains stack `b`.
         unsafe { f(self.device.handle(), &mut info) };
         (!b.mtl_buffer.is_null()).then(|| b.mtl_buffer as *mut _)
     }
@@ -2965,14 +3096,19 @@ impl MoltenVkBackend {
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: `self.device` is live and `info` describes a 2D color image.
         let image = unsafe { self.device.create_image(&info, None) }.ok()?;
+        // SAFETY: `image` was just created on `self.device`.
         let req = unsafe { self.device.get_image_memory_requirements(image) };
         let mt = self.mem_type(req.memory_type_bits,
             vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
         let alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size).memory_type_index(mt);
+        // SAFETY: `self.device` is live and `mt` is a valid memory type for `image`.
         let memory = unsafe { self.device.allocate_memory(&alloc, None) }.ok()?;
+        // SAFETY: `image` and `memory` were created above with matching size/type.
         if unsafe { self.device.bind_image_memory(image, memory, 0) }.is_err() {
+            // SAFETY: clean up locally-created `memory` and `image` on bind failure.
             unsafe { self.device.free_memory(memory, None);
                      self.device.destroy_image(image, None); }
             return None;
@@ -2990,6 +3126,7 @@ impl MoltenVkBackend {
     /// Returns the Vulkan device properties (vendor name, device name,
     /// driver version). Diagnostic / smoke-test helper.
     pub fn device_summary(&self) -> String {
+        // SAFETY: `self.physical` is a live physical device on `self.instance`.
         let props = unsafe { self.instance.get_physical_device_properties(self.physical) };
         let name: String = props.device_name_as_c_str()
             .map(|s| s.to_string_lossy().into_owned())
@@ -3022,10 +3159,14 @@ impl MoltenVkBackend {
         self.wait_pending().map_err(|e| format!("{e:?}"))?;
         self.detach_present();
         let info = vk::MetalSurfaceCreateInfoEXT::default().layer(layer as *const vk::CAMetalLayer);
+        // SAFETY: `metal` is valid for `self.instance` and `layer` is a caller-supplied CAMetalLayer*.
         let surface = unsafe { metal.create_metal_surface(&info, None) }.map_err(|e| format!("metal surface: {e:?}"))?;
         let si = self.surface_i.as_ref().unwrap();
+        // SAFETY: `self.physical` and `surface` are live handles on `self.instance`.
         let ok = unsafe { si.get_physical_device_surface_support(self.physical, self._queue_family, surface) }.unwrap_or(false);
+        // SAFETY: `surface` is unsupported and owned locally; destroy before returning error.
         if !ok { unsafe { si.destroy_surface(surface, None) }; return Err("queue family cannot present to the surface".into()); }
+        // SAFETY: `self.physical` and `surface` are live handles on `self.instance`.
         let modes = unsafe { si.get_physical_device_surface_present_modes(self.physical, surface) }.unwrap_or_default();
         let want_immediate = std::env::var("AQUEDUCT_PRESENT").map(|v| v == "immediate").unwrap_or(false);
         let mode = if want_immediate && modes.contains(&vk::PresentModeKHR::IMMEDIATE) { vk::PresentModeKHR::IMMEDIATE } else { vk::PresentModeKHR::FIFO };
@@ -3051,6 +3192,7 @@ impl MoltenVkBackend {
     pub fn dump_presented(&self, path: &str) -> Result<(), String> {
         self.fg_drain();
         self.wait_pending().map_err(|e| format!("{e:?}"))?;
+        // SAFETY: `ql()` serializes queue access while draining `self._queue`.
         unsafe { let _q = self.ql(); let _ = self.device.queue_wait_idle(self._queue); }
         let g = self.swap.lock().unwrap();
         let sw = g.as_ref().ok_or("no swapchain")?;
@@ -3059,6 +3201,8 @@ impl MoltenVkBackend {
         let (w, h) = (sw.extent.width, sw.extent.height);
         let dev = &self.device;
         for (k, &img) in sw.images.iter().enumerate() {
+            // SAFETY: queue is idle; `img` is a live swapchain image and temporary buffer/cb
+            // are freed after `queue_wait_idle`.
             unsafe {
                 let size = (w as u64) * (h as u64) * 4;
                 let bi = vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_DST);
@@ -3108,6 +3252,7 @@ impl MoltenVkBackend {
             let g = self.swap.lock().unwrap();
             if let Some(sw) = g.as_ref() {
                 if sw.swapchain != vk::SwapchainKHR::null() && !sw.stale {
+                    // SAFETY: `self.physical` and `sw.surface` are live handles.
                     let caps = unsafe { si.get_physical_device_surface_capabilities(self.physical, sw.surface) }.map_err(|e| format!("{e:?}"))?;
                     let want = if caps.current_extent.width != u32::MAX { caps.current_extent } else { vk::Extent2D { width: w.max(1), height: h.max(1) } };
                     if want == sw.extent { return Ok(()); }
@@ -3118,10 +3263,13 @@ impl MoltenVkBackend {
         // it (they go with the old swapchain); it restarts on the next frame.
         self.fg_stop(false);
         self.wait_pending().map_err(|e| format!("{e:?}"))?;
+        // SAFETY: `ql()` serializes queue access while waiting for `self._queue` idle.
         unsafe { let _q = self.ql(); let _ = self.device.queue_wait_idle(self._queue); }
         let mut g = self.swap.lock().unwrap();
         let sw = g.as_mut().ok_or("no surface attached")?;
+        // SAFETY: `self.physical` and `sw.surface` are live handles.
         let caps = unsafe { si.get_physical_device_surface_capabilities(self.physical, sw.surface) }.map_err(|e| format!("{e:?}"))?;
+        // SAFETY: `self.physical` and `sw.surface` are live handles.
         let fmts = unsafe { si.get_physical_device_surface_formats(self.physical, sw.surface) }.map_err(|e| format!("{e:?}"))?;
         // UNORM, not SRGB: the frame is already sRGB-encoded by the tonemap.
         let fmt = fmts.iter().find(|f| f.format == vk::Format::B8G8R8A8_UNORM).or(fmts.first()).copied().ok_or("no surface format")?;
@@ -3134,15 +3282,20 @@ impl MoltenVkBackend {
             .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE).pre_transform(caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE).present_mode(sw.mode).clipped(true).old_swapchain(old);
+        // SAFETY: `sd` and `sw.surface` are live; `old` (if non-null) is retired into `ci`.
         let sc = unsafe { sd.create_swapchain(&ci, None) }.map_err(|e| format!("swapchain: {e:?}"))?;
+        // SAFETY: present thread stopped and queue is idle, so `old` and old semaphores are unused.
         unsafe {
             if old != vk::SwapchainKHR::null() { sd.destroy_swapchain(old, None); }
             for s in sw.acquire.drain(..).chain(sw.done.drain(..)) { self.device.destroy_semaphore(s, None); }
         }
         sw.swapchain = sc;
+        // SAFETY: `sc` is the newly created swapchain on `sd`.
         sw.images = unsafe { sd.get_swapchain_images(sc) }.map_err(|e| format!("{e:?}"))?;
         sw.extent = extent;
+        // SAFETY: `self.device` is live; create binary acquire semaphores for the swapchain.
         for _ in 0..2 * sw.images.len() + 2 { sw.acquire.push(unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.map_err(|e| format!("{e:?}"))?); }
+        // SAFETY: `self.device` is live; create binary render-done semaphores per swapchain image.
         for _ in 0..sw.images.len() { sw.done.push(unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }.map_err(|e| format!("{e:?}"))?); }
         sw.stale = false;
         log::info!("MoltenVk present: swapchain {}×{} {:?} ×{} {:?}", extent.width, extent.height, fmt.format, sw.images.len(), sw.mode);
@@ -3153,6 +3306,8 @@ impl MoltenVkBackend {
         self.fg_stop(false);
         let mut g = self.swap.lock().unwrap();
         if let Some(sw) = g.take() {
+            // SAFETY: present thread stopped above and `queue_wait_idle` drains GPU work before
+            // destroying swapchain, stage image, semaphores, and surface.
             unsafe {
                 { let _q = self.ql(); let _ = self.device.queue_wait_idle(self._queue); }
                 if let Some((img, mem, _, _)) = sw.stage { self.device.destroy_image(img, None); self.device.free_memory(mem, None); }
@@ -3195,6 +3350,7 @@ impl MoltenVkBackend {
 
     fn fg_free_slots(&self) {
         let mut f = self.fgp.lock().unwrap();
+        // SAFETY: `fg_drain` / `fg_stop` completed above, so slot images, fences, and command buffers are idle.
         unsafe {
             for s in f.slots.drain(..) {
                 for (img, mem) in [s.gen, s.real] { self.device.destroy_image(img, None); self.device.free_memory(mem, None); }
@@ -3207,6 +3363,7 @@ impl MoltenVkBackend {
 
     fn fg_image(&self, w: u32, h: u32) -> Option<(vk::Image, vk::DeviceMemory)> {
         let dev = &self.device;
+        // SAFETY: `self.device` is live and `ii` describes a 2D RGBA8 staging image.
         unsafe {
             let ii = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(vk::Format::R8G8B8A8_UNORM)
                 .extent(vk::Extent3D { width: w, height: h, depth: 1 }).mip_levels(1).array_layers(1)
@@ -3244,8 +3401,10 @@ impl MoltenVkBackend {
             self.fg_free_slots();
             let mut slots = Vec::new();
             for _ in 0..FG_SLOTS {
+                // SAFETY: `self.cmd_pool` is valid under `submit_lock` and freed in `fg_free_slots`.
                 let cb = unsafe { self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.cmd_pool)
                     .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1)) }.ok()?[0];
+                // SAFETY: `self.device` is valid and `fence` is destroyed in `fg_free_slots`.
                 let fence = unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) }.ok()?;
                 slots.push(FgSlot { gen: self.fg_image(w, h)?, real: self.fg_image(w, h)?, cb, fence });
             }
@@ -3296,6 +3455,7 @@ impl MoltenVkBackend {
             .old_layout(from).new_layout(to).src_access_mask(sa).dst_access_mask(da)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
         for (buf, img) in [(gen_buf, gen_img), (real_buf, real_img)] {
+            // SAFETY: `cb` is recording, and `buf` / `img` are live handles for this frame.
             unsafe {
                 let bb = vk::BufferMemoryBarrier::default().buffer(buf).offset(0).size(vk::WHOLE_SIZE)
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)
@@ -3342,6 +3502,7 @@ impl MoltenVkBackend {
                 q.parked.retain(|p| p.0 == sc);
                 if q.parked.len() >= 2 { let a = q.parked.remove(0); let b = q.parked.remove(0); sh.cv.notify_all(); break Some((a, b)); }
                 if q.dead || q.quit { break None; }
+                // SAFETY: `frame_fence` is a live fence for the currently-pending frame.
                 let frame_done = unsafe { dev.get_fence_status(frame_fence) }.unwrap_or(true);
                 if frame_done && done_at.is_none() { done_at = Some(std::time::Instant::now()); }
                 // The grace runs from the frame's completion; the frame itself
@@ -3357,12 +3518,20 @@ impl MoltenVkBackend {
         };
         if let Some(d) = done_at { FG_DIRECT_WAIT_NS.fetch_add(d.elapsed().as_nanos() as u64, Ordering::Relaxed); }
         let Some((g0, r0)) = pair else { return };
+        if (g0.1 as usize) >= images.len() || (r0.1 as usize) >= images.len() {
+            let mut q = sh.q.lock().unwrap();
+            q.parked.insert(0, r0);
+            q.parked.insert(0, g0);
+            return;
+        }
         let (cb, fence) = { let f = self.fgp.lock().unwrap(); (f.slots[j.slot].cb, f.slots[j.slot].fence) };
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
         let barrier = |img, from, to, sa, da| vk::ImageMemoryBarrier::default().image(img).subresource_range(range)
             .old_layout(from).new_layout(to).src_access_mask(sa).dst_access_mask(da)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+        // SAFETY: `cb` and `fence` belong to `slots[j.slot]` (owned exclusively until handed off),
+        // `g0.1`/`r0.1` were bounds-checked against `images`, and `ql()` serializes `queue_submit`.
         let ok = unsafe {
             let _ = dev.reset_fences(&[fence]);
             let _ = dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty());
@@ -3414,6 +3583,7 @@ impl MoltenVkBackend {
         let dev = &self.device;
         // The stage image, (re)made at the source size.
         if sw.stage.map_or(true, |s| s.2 != w || s.3 != h) {
+            // SAFETY: `self.device` is live and previous stage image (if any) is replaced after `settle(1)` / swap wait.
             unsafe {
                 if let Some((img, mem, _, _)) = sw.stage.take() { dev.destroy_image(img, None); dev.free_memory(mem, None); }
                 let ii = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(vk::Format::R8G8B8A8_UNORM)
@@ -3436,17 +3606,22 @@ impl MoltenVkBackend {
         let mut out = Vec::new();
         for (buf, gen) in srcs {
         let acq = sw.acquire[sw.ring % sw.acquire.len()];
+        // SAFETY: `sw.swapchain` and `acq` are valid Vulkan handles.
         let idx = match unsafe { sd.acquire_next_image(sw.swapchain, 1_000_000_000, acq, vk::Fence::null()) } {
             Ok((i, _)) => i,
             Err(e) => { sw.stale = true; log::warn!("MoltenVk present: acquire {e:?}"); return if out.is_empty() { None } else { Some(out) }; }
         };
         sw.ring += 1;
-        let target = sw.images[idx as usize];
+        let (Some(&target), Some(&done_sem)) = (sw.images.get(idx as usize), sw.done.get(idx as usize)) else {
+            sw.stale = true;
+            return if out.is_empty() { None } else { Some(out) };
+        };
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
         let barrier = |img, from, to, sa, da| vk::ImageMemoryBarrier::default().image(img).subresource_range(range)
             .old_layout(from).new_layout(to).src_access_mask(sa).dst_access_mask(da)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+        // SAFETY: `cb` is recording, `buf`/`stage`/`target` are valid live resources, and `idx` is bounds-checked.
         unsafe {
             let bb = vk::BufferMemoryBarrier::default().buffer(buf).offset(0).size(vk::WHOLE_SIZE)
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)
@@ -3468,7 +3643,7 @@ impl MoltenVkBackend {
             dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[],
                 &[barrier(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty())]);
         }
-        out.push((idx, sw.swapchain, acq, sw.done[idx as usize], gen));
+        out.push((idx, sw.swapchain, acq, done_sem, gen));
         }
         Some(out)
     }
@@ -3482,10 +3657,10 @@ impl Drop for MoltenVkBackend {
             log::warn!("MoltenVk drop: backend stalled — skipping device_wait_idle and teardown");
             return;
         }
-        // SAFETY: all handles were created via ash; destroy resources
-        // before the device, and the device before the instance.
         let _ = self.wait_pending();
         self.detach_present();
+        // SAFETY: all pending frames and present threads have been drained/stopped;
+        // destroy child resources before the device, and the device before the instance.
         unsafe {
             let _ = self.device.device_wait_idle();
             if let Some((sem, _)) = self.split_sync { self.device.destroy_semaphore(sem, None); }
@@ -3599,29 +3774,36 @@ impl Backend for MoltenVkBackend {
                 | vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::STORAGE_BUFFER)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: `self.device` is live and `info` specifies a valid buffer size/usage.
         let buffer = match unsafe { self.device.create_buffer(&info, None) } {
             Ok(b) => b,
             Err(e) => { log::warn!("MoltenVk buffer_created: create {e:?}"); return; }
         };
+        // SAFETY: `buffer` was just created on `self.device`.
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
         let Some(mt) = self.mem_type(req.memory_type_bits,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
         else {
             log::warn!("MoltenVk buffer_created: no host-visible memory type");
+            // SAFETY: `buffer` has no bound memory and is owned locally.
             unsafe { self.device.destroy_buffer(buffer, None); }
             return;
         };
         let alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size).memory_type_index(mt);
+        // SAFETY: `mt` is a valid host-visible coherent memory type for `buffer`.
         let memory = match unsafe { self.device.allocate_memory(&alloc, None) } {
             Ok(m) => m,
             Err(e) => {
                 log::warn!("MoltenVk buffer_created: alloc {e:?}");
+                // SAFETY: `buffer` has no bound memory and is owned locally.
                 unsafe { self.device.destroy_buffer(buffer, None); }
                 return;
             }
         };
+        // SAFETY: `buffer` and `memory` match in requirements and size.
         unsafe { let _ = self.device.bind_buffer_memory(buffer, memory, 0); }
+        // SAFETY: `memory` is host-visible and spans `req.size` bytes.
         let mapped = unsafe {
             self.device.map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty())
         }.map(|p| p as *mut u8).unwrap_or(std::ptr::null_mut());
@@ -3634,8 +3816,13 @@ impl Backend for MoltenVkBackend {
         if let Some(b) = self.buffers.lock().unwrap().remove(&buffer_id.raw()) {
             // A frame in flight may still read it: freed when it completes.
             let mut v = vec![(b.buffer, b.memory)];
-            unsafe { self.device.unmap_memory(b.memory); }
-            if let Some(r) = b.ring { unsafe { self.device.unmap_memory(r.memory); } v.push((r.buffer, r.memory)); }
+            // SAFETY: `b.memory` is mapped for the lifetime of `MvkBuffer` and unmapped once before deferring free.
+            if !b.mapped.is_null() { unsafe { self.device.unmap_memory(b.memory); } }
+            if let Some(r) = b.ring {
+                // SAFETY: `r.memory` is mapped for the lifetime of `RingSide` and unmapped once before deferring free.
+                if !r.mapped.is_null() { unsafe { self.device.unmap_memory(r.memory); } }
+                v.push((r.buffer, r.memory));
+            }
             self.defer(Grave::Buffers(v));
         }
     }
@@ -3648,20 +3835,18 @@ impl Backend for MoltenVkBackend {
         let buffers = self.buffers.lock().unwrap();
         let b = buffers.get(&buffer_id.raw())
             .ok_or_else(|| format!("buffer {buffer_id} not registered"))?;
-        let end = offset.checked_add(size)
-            .ok_or_else(|| "offset+size overflow".to_string())?;
-        if end > b.size {
-            return Err(format!("read end {end} exceeds buffer size {}", b.size));
-        }
+        let off = checked_buffer_range(offset, size, b.size)?;
         if b.mapped.is_null() {
             return Err("buffer memory not mapped".to_string());
         }
         // HOST_COHERENT: device writes are visible post-fence without
         // an explicit invalidate.
         let mut out = vec![0u8; size as usize];
+        // SAFETY: `wait_pending` finished GPU writes; `checked_buffer_range` verified
+        // `offset + size <= b.size <= isize::MAX` and `b.mapped` is valid for `b.size` bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(
-                b.mapped.add(offset as usize), out.as_mut_ptr(), size as usize);
+                b.mapped.add(off), out.as_mut_ptr(), size as usize);
         }
         Ok(out)
     }
@@ -3724,7 +3909,9 @@ impl MoltenVkBackend {
             .command_pool(self.cmd_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
+        // SAFETY: `self.cmd_pool` is guarded by `self.submit_lock` and freed in `finish`.
         let mut cb = unsafe { dev.allocate_command_buffers(&alloc)? }[0];
+        // SAFETY: `cb` is a freshly allocated primary command buffer.
         unsafe {
             dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
@@ -3739,6 +3926,7 @@ impl MoltenVkBackend {
         let timing = self.query_pool != vk::QueryPool::null();
         let mut n_stamped = 0u32;
         if timing {
+            // SAFETY: `self.query_pool` is valid for `[q0, q0 + 3 + DISPATCH_STAMPS)` on this slot.
             unsafe {
                 dev.cmd_reset_query_pool(cb, self.query_pool, q0, 3 + DISPATCH_STAMPS);
                 dev.cmd_write_timestamp(
@@ -3761,6 +3949,7 @@ impl MoltenVkBackend {
                 let spare = a.tlas_spares.pop();
                 // A full build ignores the source (its count may differ); the old TLAS still retires with this frame.
                 let refit_src = if full || src == vk::AccelerationStructureKHR::null() { None } else { Some(src) };
+                // SAFETY: `asd` is valid, `cb` is recording, and old TLAS buffers are retired on `seq`.
                 match unsafe { self.submit_tlas_build(asd, &a.inst_shadow, a.inst_gen, &a.inst_log, spare, false, refit_src, Some(cb)) } {
                     Ok((tlas, owned, _, _)) => {
                         let old_owned = std::mem::replace(&mut a.tlas_owned, Some(owned));
@@ -3776,6 +3965,7 @@ impl MoltenVkBackend {
                 let barrier = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
                     .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags::SHADER_READ);
+                // SAFETY: `cb` is recording and `barrier` lives on stack.
                 unsafe {
                     dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR,
                         vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
@@ -3793,16 +3983,20 @@ impl MoltenVkBackend {
         // (kIOGPUCommandBufferCallbackErrorHang) (2026-10-02). Queue order
         // across command buffers holds. AQUEDUCT_TLAS_SAME_CB=1: the old way.
         if !retire.is_empty() && std::env::var_os("AQUEDUCT_TLAS_SAME_CB").is_none() {
+            // SAFETY: `cb` is valid and recording; `ql()` serializes queue submission.
             unsafe {
                 dev.end_command_buffer(cb)?;
                 let cbs = [cb];
                 { let _q = self.ql(); dev.queue_submit(self._queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], vk::Fence::null()) }?;
             }
             split_cbs.push(cb);
+            // SAFETY: `self.cmd_pool` is guarded by `self.submit_lock`.
             cb = unsafe { dev.allocate_command_buffers(&alloc)? }[0];
+            // SAFETY: `cb` is a freshly allocated command buffer.
             unsafe { dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?; }
         }
         // The stamp after the refits: their GPU time is their own bucket, not the first dispatch's.
+        // SAFETY: `cb` is recording and `q0 + 2` is within this slot's timestamp query range.
         if timing { unsafe { dev.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query_pool, q0 + 2); } }
         let mut images = self.images.lock().unwrap();
         let buffers = self.buffers.lock().unwrap();
@@ -3813,14 +4007,20 @@ impl MoltenVkBackend {
             let total: u64 = staged.iter().map(|w| w.2.len() as u64).sum();
             let mut st = self.staging.lock().unwrap();
             if st[slot].map_or(true, |sg| sg.cap < total) {
+                // SAFETY: `settle(1)` finished the frame two back that used this slot's staging buffer.
                 if let Some(sg) = st[slot].take() { unsafe { dev.unmap_memory(sg.memory); dev.destroy_buffer(sg.buffer, None); dev.free_memory(sg.memory, None); } }
                 let cap = total.max(1 << 20).next_power_of_two();
                 let info = vk::BufferCreateInfo::default().size(cap).usage(vk::BufferUsageFlags::TRANSFER_SRC).sharing_mode(vk::SharingMode::EXCLUSIVE);
+                // SAFETY: `dev` is live and `info` describes a host-visible staging buffer of size `cap`.
                 let buffer = unsafe { dev.create_buffer(&info, None) }?;
+                // SAFETY: `buffer` was just created on `dev`.
                 let req = unsafe { dev.get_buffer_memory_requirements(buffer) };
                 let mt = self.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT).ok_or(vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
+                // SAFETY: `mt` is a valid host-visible coherent memory type for `buffer`.
                 let memory = unsafe { dev.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }?;
+                // SAFETY: `buffer` and `memory` match in size and memory type.
                 unsafe { dev.bind_buffer_memory(buffer, memory, 0)?; }
+                // SAFETY: `memory` is host-visible and spans `req.size` bytes.
                 let mapped = unsafe { dev.map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty()) }? as *mut u8;
                 st[slot] = Some(Staging { buffer, memory, mapped, cap });
             }
@@ -3828,6 +4028,8 @@ impl MoltenVkBackend {
             let mut at = 0u64;
             for (id, off, data) in &staged {
                 let Some(b) = buffers.get(id) else { continue };
+                if smap.is_null() { continue; }
+                // SAFETY: `smap` spans `cap >= total` bytes, `at + data.len() <= total`, and `cb` is recording.
                 unsafe {
                     std::ptr::copy_nonoverlapping(data.as_ptr(), smap.add(at as usize), data.len());
                     dev.cmd_copy_buffer(cb, sbuf, b.buffer, &[vk::BufferCopy { src_offset: at, dst_offset: *off, size: data.len() as u64 }]);
@@ -3835,6 +4037,7 @@ impl MoltenVkBackend {
                 at += data.len() as u64;
             }
             let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            // SAFETY: `cb` is recording and `barrier` lives on stack.
             unsafe { dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[barrier], &[], &[]); }
         }
         let mut pipelines = self.pipelines.lock().unwrap();
@@ -3859,13 +4062,14 @@ impl MoltenVkBackend {
             let mut pools = self.desc_pool.lock().unwrap();
             let pool = &mut pools[slot];
             if n_dispatch > pool.1 && pool.0 != vk::DescriptorPool::null() {
+                // SAFETY: `settle(1)` finished the frame two back that used `pool.0`.
                 unsafe { dev.destroy_descriptor_pool(pool.0, None) };
                 // Storage buffers for every binding; plus acceleration-structure
                 // descriptors (one per dispatch is plenty for the mesh path) when
                 // the device supports ray-query.
                 let mut pool_sizes = vec![vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(n_dispatch * 8)];
+                    .descriptor_count(n_dispatch.saturating_mul(8))];
                 if self.ray_query {
                     pool_sizes.push(vk::DescriptorPoolSize::default()
                         .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
@@ -3874,11 +4078,13 @@ impl MoltenVkBackend {
                 let dp_info = vk::DescriptorPoolCreateInfo::default()
                     .max_sets(n_dispatch)
                     .pool_sizes(&pool_sizes);
+                // SAFETY: `dev` is live and `dp_info` borrows live `pool_sizes`.
                 pool.0 = unsafe { dev.create_descriptor_pool(&dp_info, None) }
                     .unwrap_or(vk::DescriptorPool::null());
                 pool.1 = n_dispatch;
             }
             if pool.0 != vk::DescriptorPool::null() {
+                // SAFETY: `pool.0` is no longer in use after `settle(1)`.
                 unsafe {
                     let _ = dev.reset_descriptor_pool(
                         pool.0, vk::DescriptorPoolResetFlags::empty());
@@ -3911,6 +4117,7 @@ impl MoltenVkBackend {
         // Close the open render pass (if any) and queue its objects.
         macro_rules! end_rp { () => {
             if let Some(a) = active.take() {
+                // SAFETY: `cb` is recording inside an active render pass opened in `BeginRenderPass`.
                 unsafe { dev.cmd_end_render_pass(cb); }
                 trash.push((a.rp, a.fb, a.view));
             }
@@ -3932,6 +4139,7 @@ impl MoltenVkBackend {
                     let Some(img) = images.get_mut(&img_id) else { continue; };
                     let (w, h, format) = (img.width, img.height, img.format);
                     let Some(handle) = self.ensure_image(img) else { continue; };
+                    // SAFETY: `cb` is recording; `handle`, `view`, `rp`, and `fb` are valid and retained in `trash` until fence completion.
                     unsafe {
                         let view = dev.create_image_view(&vk::ImageViewCreateInfo::default()
                             .image(handle).view_type(vk::ImageViewType::TYPE_2D).format(format)
@@ -3994,6 +4202,7 @@ impl MoltenVkBackend {
                     let need = p.materialized.as_ref().map(|m| m.format != afmt).unwrap_or(true);
                     if need {
                         if let Some(old) = p.materialized.take() {
+                            // SAFETY: `ql()` serializes queue access while draining `dev` before destroying `old`.
                             unsafe { { let _q = self.ql(); let _ = dev.device_wait_idle(); }
                                      self.destroy_pipeline_vk(old); }
                         }
@@ -4003,6 +4212,7 @@ impl MoltenVkBackend {
                         }
                     }
                     if let Some(m) = p.materialized.as_ref() {
+                        // SAFETY: `cb` is recording inside an active render pass and `m.pipeline` is compatible with `afmt`.
                         unsafe {
                             dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, m.pipeline);
                             dev.cmd_set_viewport(cb, 0, &[vk::Viewport {
@@ -4023,6 +4233,7 @@ impl MoltenVkBackend {
                     let icount = u32::from_le_bytes(body[4..8].try_into().unwrap()).max(1);
                     let fvert  = u32::from_le_bytes(body[8..12].try_into().unwrap());
                     let finst  = u32::from_le_bytes(body[12..16].try_into().unwrap());
+                    // SAFETY: `cb` is recording inside an active render pass with a bound graphics pipeline.
                     unsafe { dev.cmd_draw(cb, vcount, icount, fvert, finst); }
                 }
                 FrameOp::EndRenderPass => { end_rp!(); }
@@ -4080,6 +4291,7 @@ impl MoltenVkBackend {
                         .filter(|(b, _)| *b < cp.ssbo_count)
                         .collect();
                     let set_layouts = [cp.dset_layout];
+                    // SAFETY: `desc_pool` was sized for `n_dispatch` sets on this slot and `cp.dset_layout` is live.
                     let dset = match unsafe { dev.allocate_descriptor_sets(
                         &vk::DescriptorSetAllocateInfo::default()
                             .descriptor_pool(desc_pool)
@@ -4118,6 +4330,7 @@ impl MoltenVkBackend {
                                     vk::DescriptorType::STORAGE_BUFFER)
                                 .buffer_info(std::slice::from_ref(info)))
                         .collect();
+                    // SAFETY: `writes` borrow live `infos` and target freshly allocated `dset`.
                     unsafe {
                         dev.update_descriptor_sets(&writes, &[]);
                     }
@@ -4148,6 +4361,7 @@ impl MoltenVkBackend {
                                         vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
                                     .push_next(&mut was);
                                 w.descriptor_count = 1;
+                                // SAFETY: `w` chains live stack `was` and targets `dset` with valid `acc.tlas`.
                                 unsafe { dev.update_descriptor_sets(&[w], &[]); }
                             }
                         }
@@ -4157,13 +4371,16 @@ impl MoltenVkBackend {
                         let mut rec = CapRec { pipeline: pid, frame: seq, push: push_bytes[..push_bytes.len().min(cp.push_size as usize)].to_vec(),
                                                groups: [gx, gy, gz], bufs: Vec::new(), tlas: Vec::new(), temps: Vec::new() };
                         let to_xfer = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                        // SAFETY: `cb` is recording and `to_xfer` lives on stack.
                         unsafe { dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[to_xfer], &[], &[]); }
                         for (binding, buf_id) in &binds {
                             let Some(b) = buffers.get(buf_id) else { continue };
                             if b.size > 512 << 20 { rec.bufs.push((*binding, b.size, std::ptr::null_mut(), std::ptr::null_mut(), b.write_ptr())); continue; }
+                            // SAFETY: `self.device` is live; capture temp buffers are freed post-wait in `record_and_submit`.
                             let mk = || unsafe { self.make_as_buffer(b.size, vk::BufferUsageFlags::TRANSFER_DST, true) };
                             match (mk(), mk()) {
                                 (Ok((pre, pm, pp)), Ok((post, qm, qp))) => {
+                                    // SAFETY: `cb` is recording and `pre` was sized to `b.size`.
                                     unsafe { dev.cmd_copy_buffer(cb, b.bound(), pre, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: b.size }]); }
                                     rec.temps.push((pre, pm)); rec.temps.push((post, qm));
                                     rec.bufs.push((*binding, b.size, pp, qp, std::ptr::null_mut()));
@@ -4172,6 +4389,7 @@ impl MoltenVkBackend {
                             }
                         }
                         let back = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_READ).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                        // SAFETY: `cb` is recording and `back` lives on stack.
                         unsafe { dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[back], &[], &[]); }
                         let accels = self.accels.lock().unwrap();
                         for (binding, accel_id) in stream_accel_binds.iter() {
@@ -4184,6 +4402,8 @@ impl MoltenVkBackend {
                         let _ = c;
                         cap = Some(rec);
                     }
+                    // SAFETY: `cb` is recording outside any render pass; `cp.pipeline`, `cp.layout`, `dset`,
+                    // and optional `self.query_pool` timestamp slot are valid.
                     unsafe {
                         dev.cmd_bind_pipeline(cb,
                             vk::PipelineBindPoint::COMPUTE, cp.pipeline);
@@ -4236,6 +4456,7 @@ impl MoltenVkBackend {
                     // Kernel capture: this dispatch's outputs.
                     if let Some(rec) = cap.as_ref().filter(|r| r.frame == seq && r.pipeline == pid && !r.temps.is_empty()) {
                         let to_xfer = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                        // SAFETY: `cb` is recording and `to_xfer` lives on stack.
                         unsafe { dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[to_xfer], &[], &[]); }
                         let mut k = 0;
                         for (binding, buf_id) in &binds {
@@ -4243,11 +4464,13 @@ impl MoltenVkBackend {
                             if b.size > 512 << 20 { continue; }
                             let _ = binding;
                             if let Some(&(post, _)) = rec.temps.get(2 * k + 1) {
+                                // SAFETY: `cb` is recording and `post` was sized to `b.size`.
                                 unsafe { dev.cmd_copy_buffer(cb, b.bound(), post, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: b.size }]); }
                             }
                             k += 1;
                         }
                         let back = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_READ).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+                        // SAFETY: `cb` is recording and `back` lives on stack.
                         unsafe { dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[back], &[], &[]); }
                     }
                 }
@@ -4282,6 +4505,7 @@ impl MoltenVkBackend {
                             .mip_level(0).base_array_layer(0).layer_count(1))
                         .image_offset(vk::Offset3D { x: ox, y: oy, z: 0 })
                         .image_extent(vk::Extent3D { width: ew, height: eh, depth: 1 });
+                    // SAFETY: `cb` is recording outside a render pass and `handle` / `buf.buffer` are valid.
                     unsafe {
                         dev.cmd_copy_image_to_buffer(cb, handle,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf.buffer, &[copy]);
@@ -4295,6 +4519,7 @@ impl MoltenVkBackend {
                     // Submit what is recorded (no fence, no semaphores: the
                     // frame's fence and the present ride on the last part),
                     // run the host's work, continue in a new command buffer.
+                    // SAFETY: `cb` is recording and `barrier` lives on stack.
                     unsafe {
                         let barrier = vk::MemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
@@ -4316,12 +4541,14 @@ impl MoltenVkBackend {
                             let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
                             let si = vk::SubmitInfo::default().command_buffers(&cbs).wait_semaphores(&ws).wait_dst_stage_mask(&wst)
                                 .signal_semaphores(&ss).push_next(&mut tsi);
+                            // SAFETY: `ql()` serializes queue submission; `si` borrows live stack slices.
                             { let _q = self.ql(); unsafe { dev.queue_submit(self._queue, &[si], vk::Fence::null()) } }?;
                             Some((sem, HostSync { event: ev, wait: v - 1, signal: v }))
                         }
                         None => {
                             static ONCE: std::sync::Once = std::sync::Once::new();
                             ONCE.call_once(|| log::warn!("MoltenVk host split: NO SYNC (no VK_EXT_metal_objects shared event or timeline semaphores) — the host's Metal work and the frame's are unordered"));
+                            // SAFETY: `ql()` serializes queue submission; `cbs` holds the closed command buffer.
                             { let _q = self.ql(); unsafe { dev.queue_submit(self._queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], vk::Fence::null()) } }?;
                             None
                         }
@@ -4334,11 +4561,14 @@ impl MoltenVkBackend {
                             let (ss, sv) = ([sem], [hs.signal]);
                             let mut tsi = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&sv);
                             let si = vk::SubmitInfo::default().signal_semaphores(&ss).push_next(&mut tsi);
+                            // SAFETY: `ql()` serializes queue submission; `si` borrows live stack slices.
                             { let _q = self.ql(); unsafe { dev.queue_submit(self._queue, &[si], vk::Fence::null()) } }?;
                         }
                         split_wait = Some(hs.signal);
                     }
+                    // SAFETY: `self.cmd_pool` is guarded by `self.submit_lock`.
                     cb = unsafe { dev.allocate_command_buffers(&alloc)? }[0];
+                    // SAFETY: `cb` is a freshly allocated command buffer.
                     unsafe {
                         dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()
                             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
@@ -4367,6 +4597,7 @@ impl MoltenVkBackend {
 
         // Everything the frame wrote, visible to host readback after the
         // fence (HOST_COHERENT memory): one barrier for the whole frame.
+        // SAFETY: `cb` is recording and `barrier` lives on stack.
         unsafe {
             let barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
@@ -4375,14 +4606,17 @@ impl MoltenVkBackend {
                 vk::DependencyFlags::empty(), &[barrier], &[], &[]);
         }
         if timing {
+            // SAFETY: `cb` is recording and `q0 + 1` is within this slot's query range.
             unsafe {
                 dev.cmd_write_timestamp(
                     cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.query_pool, q0 + 1);
             }
         }
+        // SAFETY: `cb` is recording and ready to close.
         unsafe { dev.end_command_buffer(cb)?; }
         let ms_record = t_rec.elapsed().as_secs_f64() * 1e3 - ms_present_rec;
         let t_sub = std::time::Instant::now();
+        // SAFETY: `dev` is live; `fence` is freed in `finish`.
         let fence = unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None)? };
         let cbs = [cb];
         let (wait_s, signal_s): (Vec<vk::Semaphore>, Vec<vk::Semaphore>) = match present.as_ref() {
@@ -4403,10 +4637,13 @@ impl MoltenVkBackend {
             .wait_semaphores(&wait_s).wait_dst_stage_mask(&wait_stage)
             .signal_semaphores(&signal_s);
         if split_wait.is_some() { submit = submit.push_next(&mut tsi); }
+        // SAFETY: `ql()` serializes queue submission; `submit` borrows live stack slices.
         { let _q = self.ql(); unsafe { dev.queue_submit(self._queue, &[submit], fence)?; } }
         if let Some(rec) = cap.take() {
+            // SAFETY: `ql()` serializes queue access while waiting for capture copies to complete.
             { let _q = self.ql(); unsafe { dev.queue_wait_idle(self._queue)?; } }
             if let Some(c) = kernel_capture() { Self::write_capture(c, &rec); }
+            // SAFETY: `queue_wait_idle` completed above, so capture temp buffers are idle.
             for (b, m) in rec.temps { unsafe { dev.destroy_buffer(b, None); dev.free_memory(m, None); } }
         }
         let ms_submit = t_sub.elapsed().as_secs_f64() * 1e3;
@@ -4428,6 +4665,7 @@ impl MoltenVkBackend {
                 let mut pt = vk::PresentTimesInfoGOOGLE::default().times(&times);
                 let mut pi = vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&scs).image_indices(&idxs);
                 if self.disp_timing.is_some() { pi = pi.push_next(&mut pt); }
+                // SAFETY: `ql()` serializes queue access and `pi` borrows live stack slices.
                 let r = { let _q = self.ql(); unsafe { sd.queue_present(self._queue, &pi) } };
                 match r {
                     Ok(false) => {}
@@ -4501,6 +4739,7 @@ impl MoltenVkBackend {
         let mut q = self.pending.lock().unwrap();
         match q.back_mut() {
             Some(back) => back.graveyard.push(g),
+            // SAFETY: no frame is in flight, so the deferred Vulkan object is unused.
             None => unsafe {
                 match g {
                     Grave::Accel(h) => { if let Some(asd) = self.as_device.as_ref() { asd.destroy_acceleration_structure(h, None); } }
@@ -4519,8 +4758,10 @@ impl MoltenVkBackend {
         match newest {
             Some(seq) => a.tlas_retired.push((seq, old, bufs)),
             None => {
+                // SAFETY: no frame is in flight, so `old` and excess spare buffers are unused.
                 if old != vk::AccelerationStructureKHR::null() { if let Some(asd) = self.as_device.as_ref() { unsafe { asd.destroy_acceleration_structure(old, None); } } }
                 a.tlas_spares.push(bufs);
+                // SAFETY: `tlas_spares` buffers are unreferenced by any live TLAS or frame.
                 while a.tlas_spares.len() > 2 { let s = a.tlas_spares.remove(0); unsafe { self.free_buffers(s.pairs().to_vec()); } }
             }
         }
@@ -4533,7 +4774,7 @@ impl MoltenVkBackend {
     /// tables on a LOD change, the cloud volume). Visible from that frame on.
     pub fn buffer_write_staged(&self, buffer_id: ResourceId, offset: u64, data: &[u8]) -> Result<(), String> {
         let size = self.buffers.lock().unwrap().get(&buffer_id.raw()).map(|b| b.size).ok_or_else(|| format!("buffer {buffer_id} not registered"))?;
-        if offset + data.len() as u64 > size { return Err(format!("write end {} exceeds size {size}", offset + data.len() as u64)); }
+        checked_buffer_range(offset, data.len() as u64, size)?;
         if !data.is_empty() { self.staged.lock().unwrap().push((buffer_id.raw(), offset, data.to_vec())); }
         Ok(())
     }
@@ -4560,13 +4801,19 @@ impl MoltenVkBackend {
         let info = vk::BufferCreateInfo::default().size(b.size)
             .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: `self.device` is live and `info` describes a mirror buffer of `b.size` bytes.
         let buffer = unsafe { self.device.create_buffer(&info, None) }.map_err(|e| format!("ring create: {e:?}"))?;
+        // SAFETY: `buffer` was just created on `self.device`.
         let req = unsafe { self.device.get_buffer_memory_requirements(buffer) };
         let mt = self.mem_type(req.memory_type_bits, vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT).ok_or("ring: no host-visible memory")?;
+        // SAFETY: `mt` is a valid host-visible coherent memory type for `buffer`.
         let memory = unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }.map_err(|e| format!("ring alloc: {e:?}"))?;
+        // SAFETY: `buffer` and `memory` match in size and type.
         unsafe { self.device.bind_buffer_memory(buffer, memory, 0).map_err(|e| format!("ring bind: {e:?}"))?; }
+        // SAFETY: `memory` is host-visible and spans `req.size` bytes.
         let mapped = unsafe { self.device.map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty()) }.map(|p| p as *mut u8).map_err(|e| format!("ring map: {e:?}"))?;
-        if !b.mapped.is_null() { unsafe { std::ptr::copy_nonoverlapping(b.mapped, mapped, b.size as usize); } }
+        // SAFETY: `b.mapped` and `mapped` are distinct allocations of at least `b.size` bytes (`settle(0)` finished GPU work).
+        if !b.mapped.is_null() && b.size <= isize::MAX as u64 { unsafe { std::ptr::copy_nonoverlapping(b.mapped, mapped, b.size as usize); } }
         b.ring = Some(RingSide { buffer, memory, mapped, side: 0, dirty: false, device_written });
         Ok(())
     }
@@ -4578,12 +4825,12 @@ impl MoltenVkBackend {
         let buffers = self.buffers.lock().unwrap();
         let b = buffers.get(&buffer_id.raw()).ok_or_else(|| format!("buffer {buffer_id} not registered"))?;
         if b.ring.is_none() { drop(buffers); return self.buffer_read_bytes(buffer_id, offset, size); }
-        let end = offset.checked_add(size).ok_or("offset+size overflow")?;
-        if end > b.size { return Err(format!("read end {end} exceeds buffer size {}", b.size)); }
+        let off = checked_buffer_range(offset, size, b.size)?;
         let src = b.write_ptr();
         if src.is_null() { return Err("buffer memory not mapped".into()); }
         let mut out = vec![0u8; size as usize];
-        unsafe { std::ptr::copy_nonoverlapping(src.add(offset as usize), out.as_mut_ptr(), size as usize); }
+        // SAFETY: `settle(1)` completed writes to this ring side; `checked_buffer_range` verified bounds.
+        unsafe { std::ptr::copy_nonoverlapping(src.add(off), out.as_mut_ptr(), size as usize); }
         Ok(out)
     }
 
@@ -4603,6 +4850,7 @@ impl MoltenVkBackend {
         // command buffer and fence are leaked on timeout (still in flight).
         let mut p = p;
         if let Some(j) = p.fg.as_mut() { if self.pacer == PacerKind::HostTimed { self.fg_direct(j, p.fence); } }
+        // SAFETY: `p.fence` is a live fence submitted for this frame.
         let res = unsafe { dev.wait_for_fences(&[p.fence], true, Self::wait_timeout_ns(10_000)) };
         if res == Err(vk::Result::TIMEOUT) {
             log::error!("MoltenVk submit_frame: GPU stall — frame did not complete within the wait budget");
@@ -4640,6 +4888,7 @@ impl MoltenVkBackend {
         // and record the modeled-vs-measured ground-truth exec time.
         if p.timing && res.is_ok() {
             let mut ts = vec![0u64; 3 + p.n_stamped as usize];
+            // SAFETY: `p.fence` signalled above and `ts` holds `3 + n_stamped` u64 entries matching the slot range.
             let got = unsafe {
                 dev.get_query_pool_results(
                     self.query_pool, p.slot as u32 * (3 + DISPATCH_STAMPS), &mut ts, vk::QueryResultFlags::TYPE_64)
@@ -4670,6 +4919,7 @@ impl MoltenVkBackend {
                 *self.last_dispatch_ns.lock().unwrap() = per;
             }
         }
+        // SAFETY: `p.fence` signalled above, so transient render passes, framebuffers, views, fence, and cbs are idle.
         unsafe {
             for (rp, fb, view) in p.trash {
                 dev.destroy_framebuffer(fb, None);
@@ -4689,8 +4939,10 @@ impl MoltenVkBackend {
                 let mut keep = Vec::new();
                 for (seq, old, bufs) in a.tlas_retired.drain(..) {
                     if seq > p.seq { keep.push((seq, old, bufs)); continue; }
+                    // SAFETY: frame `seq <= p.seq` has completed, so `old` is no longer in flight.
                     if old != vk::AccelerationStructureKHR::null() { if let Some(asd) = self.as_device.as_ref() { unsafe { asd.destroy_acceleration_structure(old, None); } } }
                     a.tlas_spares.push(bufs);
+                    // SAFETY: excess spare buffers are not referenced by any live TLAS or pending frame.
                     while a.tlas_spares.len() > 2 { let s = a.tlas_spares.remove(0); unsafe { self.free_buffers(s.pairs().to_vec()); } }
                 }
                 a.tlas_retired = keep;
@@ -4699,6 +4951,7 @@ impl MoltenVkBackend {
         }
         // Objects deferred while this frame (or an older one) was in flight.
         for g in p.graveyard {
+            // SAFETY: this frame and all older frames have completed, so `g` is unreferenced.
             unsafe {
                 match g {
                     Grave::Accel(h) => { if let Some(asd) = self.as_device.as_ref() { asd.destroy_acceleration_structure(h, None); } }
@@ -4725,6 +4978,7 @@ impl MoltenVkBackend {
                 .level_count(1).layer_count(1))
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        // SAFETY: `cb` is recording outside a render pass and `image` is a live `VkImage`.
         unsafe {
             self.device.cmd_pipeline_barrier(cb,
                 vk::PipelineStageFlags::ALL_COMMANDS,
@@ -4796,6 +5050,14 @@ impl MoltenVkBackend {
         tex: Option<TexBind>,
         blend_srcover: bool,
     ) -> Result<(), vk::Result> {
+        if let Some(t) = tex {
+            let need = (t.width as usize)
+                .checked_mul(t.height as usize)
+                .and_then(|n| n.checked_mul(4));
+            if t.width == 0 || t.height == 0 || need.map_or(true, |n| t.data.len() < n) {
+                return Err(vk::Result::ERROR_UNKNOWN);
+            }
+        }
         let _guard = self.submit_lock.lock().unwrap();
         let dev = &self.device;
 
@@ -4813,6 +5075,8 @@ impl MoltenVkBackend {
                 .ok_or(vk::Result::ERROR_UNKNOWN)?
         };
 
+        // SAFETY: `submit_lock` serializes pool/queue usage; `image`, `dst_buffer`, and optional `tex`
+        // (validated non-empty above) remain live while synchronous submit+wait runs to completion.
         unsafe {
             // ── Image view ────────────────────────────────────────
             let view_info = vk::ImageViewCreateInfo::default()
@@ -5206,6 +5470,7 @@ impl MoltenVkBackend {
             });
         if let Some(p) = prior {
             if let Some(vk) = p.materialized {
+                // SAFETY: `ql()` serializes queue access while draining `self.device` before destroying `vk`.
                 unsafe { { let _q = self.ql(); let _ = self.device.device_wait_idle(); }
                          self.destroy_pipeline_vk(vk); }
             }
@@ -5219,6 +5484,8 @@ impl MoltenVkBackend {
     fn materialize_pipeline(&self, vs_spirv: &[u8], fs_spirv: &[u8],
                             format: vk::Format) -> Result<MvkPipelineVk, vk::Result> {
         let dev = &self.device;
+        // SAFETY: `dev` is live; `vs_code`/`fs_code` are 32-bit SPIR-V words and all created handles
+        // are returned inside `MvkPipelineVk`.
         unsafe {
             let attach = [vk::AttachmentDescription::default()
                 .format(format).samples(vk::SampleCountFlags::TYPE_1)
@@ -5329,6 +5596,7 @@ fn host_supports_portability_subset(
 
 /// Whether the physical device enumerates device extension `want`.
 fn device_ext_present(instance: &ash::Instance, physical: vk::PhysicalDevice, want: &std::ffi::CStr) -> bool {
+    // SAFETY: `physical` is a valid physical device of `instance`.
     let exts = match unsafe { instance.enumerate_device_extension_properties(physical) } {
         Ok(v)  => v,
         Err(_) => return false,
@@ -5504,6 +5772,8 @@ mod tests {
         let Some(be) = try_init() else { return; };
         std::env::set_var("AQUEDUCT_GPU_WAIT_MS", "300");
         let dev = &be.device;
+        // SAFETY: `be.device` and `be.cmd_pool` are live; `sem`, `cb`, and `fence` intentionally remain
+        // wedged until `be` is forgotten at the end of this test.
         unsafe {
             let sem = dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap();
             let cb = dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
@@ -5822,5 +6092,13 @@ mod tests {
         // Green triangle (~[51,217,77,255]) over the dark clear.
         assert!(px[i] < 90 && px[i + 1] > 180 && px[i + 2] < 110 && px[i + 3] == 255,
             "centre should be the drawn (green) triangle, got {:?}", &px[i..i + 4]);
+    }
+
+    #[test]
+    fn checked_buffer_range_rejects_overflow_and_oob() {
+        assert_eq!(checked_buffer_range(4, 8, 16), Ok(4));
+        assert!(checked_buffer_range(u64::MAX - 2, 8, 1024).is_err());
+        assert!(checked_buffer_range(12, 8, 16).is_err());
+        assert!(checked_buffer_range(0, (isize::MAX as u64) + 1, u64::MAX).is_err());
     }
 }

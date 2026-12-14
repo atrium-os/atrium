@@ -90,6 +90,7 @@ pub static mut VMI_CLASS_TYPE_INFO_VTABLE: Vtable = vt();
 /// Point every virtual slot at a function that ends the process.
 pub fn init_vtables() {
     let f = type_info_method as *const () as usize;
+    // SAFETY: Called once during single-threaded startup before any library code reads the vtables.
     unsafe {
         for v in [
             core::ptr::addr_of_mut!(CLASS_TYPE_INFO_VTABLE),

@@ -122,10 +122,12 @@ fn mode() -> libc::c_int {
 }
 
 fn at(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+    // SAFETY: `dir.as_raw_fd()` is an open directory fd and `name` is NUL-terminated.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags | mode()) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd >= 0` is a newly opened descriptor owned exclusively here.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -364,6 +366,7 @@ struct Dir(*mut libc::DIR);
 
 impl Drop for Dir {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is a non-null `DIR*` returned by `fdopendir` and closed once here.
         unsafe {
             libc::closedir(self.0);
         }
@@ -383,8 +386,10 @@ fn search(
         return Ok(None);
     }
     let fd = folder.try_clone()?.into_raw_fd();
+    // SAFETY: `fd` is an open duplicated directory descriptor transferred to `fdopendir`.
     let dir = unsafe { libc::fdopendir(fd) };
     if dir.is_null() {
+        // SAFETY: `fdopendir` failed, so ownership of `fd` was not consumed and must be closed once.
         unsafe {
             libc::close(fd);
         }
@@ -392,10 +397,12 @@ fn search(
     }
     let dir = Dir(dir);
     loop {
+        // SAFETY: `dir.0` is a live `DIR*` owned exclusively by this single-threaded loop.
         let entry = unsafe { libc::readdir(dir.0) };
         if entry.is_null() {
             return Ok(None);
         }
+        // SAFETY: `entry` is non-null and its `d_name` buffer is NUL-terminated by `readdir`.
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
@@ -405,6 +412,7 @@ fn search(
                 "The folder is too large to locate this workbook. Open it from its new location.",
             )
         })?;
+        // SAFETY: `entry` is a valid non-null `dirent` pointer from `readdir` above.
         let entry_type = unsafe { (*entry).d_type };
         let Ok(name_text) = name.to_str() else {
             continue;

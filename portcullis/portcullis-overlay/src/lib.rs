@@ -39,6 +39,8 @@
 //! crate precisely to keep that out of `portcullis-jail`, which is deliberately
 //! pure and host-testable.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -123,13 +125,18 @@ pub fn home_of(person: &str) -> Option<PathBuf> {
         return None;
     }
     let c = std::ffi::CString::new(person).ok()?;
+    // SAFETY: `libc::passwd` is a C POD struct; zero-initialization is valid before `getpwnam_r`.
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0 as libc::c_char; 4096];
     let mut res: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `c` is NUL-terminated, `pwd` and `res` are valid stack pointers,
+    // and `buf` is writable for `buf.len()` bytes.
     let r = unsafe { libc::getpwnam_r(c.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut res) };
     if r != 0 || res.is_null() || pwd.pw_dir.is_null() {
         return None;
     }
+    // SAFETY: `getpwnam_r` succeeded with non-null `res` and `pwd.pw_dir` was checked non-null,
+    // so it points to a valid NUL-terminated string inside `buf`.
     let dir = PathBuf::from(unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }.to_string_lossy().into_owned());
     let m = fs::symlink_metadata(&dir).ok()?;
     (m.is_dir() && dir != Path::new("/") && dir.is_absolute()).then_some(dir)
@@ -407,18 +414,20 @@ pub fn max_quota_fitting(bytes: u64) -> u64 {
 /// Total size of the filesystem holding `dir`, in bytes.
 fn store_bytes(dir: &Path) -> Option<u64> {
     let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: `libc::statvfs` is a C POD struct; zero-initialization is valid before `statvfs`.
     let mut sfs: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: c outlives the call; sfs is a zeroed stack local of the right type.
     if unsafe { libc::statvfs(c.as_ptr(), &mut sfs) } != 0 {
         return None;
     }
-    Some(sfs.f_blocks as u64 * sfs.f_frsize as u64)
+    (sfs.f_blocks as u64).checked_mul(sfs.f_frsize as u64)
 }
 
 /// Is `dir` itself a mount point, and if so of what filesystem type and from
 /// what device? `None` when `dir` is merely inside some other mount.
 fn mount_at(dir: &Path) -> Option<(String, String)> {
     let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: `libc::statfs` is a C POD struct; zero-initialization is valid before `statfs`.
     let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: c outlives the call; sfs is a zeroed stack local of the right type.
     if unsafe { libc::statfs(c.as_ptr(), &mut sfs) } != 0 {

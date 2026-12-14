@@ -119,8 +119,9 @@ fn eval_const_fs(
     let pc = if push.is_empty() { std::ptr::null() } else { push.as_ptr() };
     let mut out = [0.0f32; 4];
     let mut depth = 0.0f32;
-    // in_varyings/front_facing/primitive_id/frag_coord are all unused by an
-    // invariant FS (the classifier guarantees it), so nulls / zeros are safe.
+    // SAFETY: `fs` was validated at dlopen time; `in_varyings` is unused by a
+    // pixel-invariant FS (verified by classifier), `uni`/`pc` are non-null when
+    // non-empty, and `out`/`depth` are stack-allocated outputs for this call.
     unsafe {
         fs(std::ptr::null(), uni, pc, 0.0, 0.0, 0.0, 1.0, 0,
            out.as_mut_ptr(), &mut depth, 0, 0);
@@ -776,14 +777,53 @@ const DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 /// -- that is stale; the real layout is 36.)
 const BIND_DESCRIPTORS_WRITE_BYTES: usize = 36;
 
+const MAX_TIER2_COMPUTE_INVOCATIONS: u64 = 1 << 24;
+
+/// Compute total compute invocations with overflow checking against `MAX_TIER2_COMPUTE_INVOCATIONS`.
+fn checked_compute_invocations(
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    lx: u32,
+    ly: u32,
+    lz: u32,
+) -> Result<u64, &'static str> {
+    if lx == 0 || ly == 0 || lz == 0 {
+        return Err("zero local workgroup dimension");
+    }
+    let workgroups = (gx as u64)
+        .checked_mul(gy as u64)
+        .and_then(|v| v.checked_mul(gz as u64))
+        .ok_or("workgroup count overflow")?;
+    let local_lanes = (lx as u64)
+        .checked_mul(ly as u64)
+        .and_then(|v| v.checked_mul(lz as u64))
+        .ok_or("local lane count overflow")?;
+    let total = workgroups
+        .checked_mul(local_lanes)
+        .ok_or("invocation count overflow")?;
+    if total > MAX_TIER2_COMPUTE_INVOCATIONS {
+        return Err("invocation count exceeds bring-up cap");
+    }
+    Ok(total)
+}
+
+/// Maximum descriptor binding slot accepted by Tier-2 dispatchers so a
+/// hostile guest cannot force huge descriptor-table allocations.
+const MAX_TIER2_DESCRIPTOR_BINDINGS: u32 = 1024;
+
+/// Fallback 1x1 zeroed RGBA8 texel storage used when a descriptor references
+/// an unknown or empty image so `TexDesc.data` is never null.
+static ZERO_TEXEL_RGBA8: [u8; 16] = [0; 16];
+
 /// Parse a `FrameOp::BindDescriptors` body and return the
 /// `(binding, image_id)` pairs whose descriptor type is
 /// `STORAGE_IMAGE`.  Body layout: an 8-byte header
 /// `{ set_index u32, write_count u32 }` followed by
 /// `write_count` 36-byte writes (see
 /// `BIND_DESCRIPTORS_WRITE_BYTES`).  Non-storage-image
-/// writes (SSBOs, samplers, UBOs) and writes with a zero
-/// image id are skipped.
+/// writes (SSBOs, samplers, UBOs), writes with a zero
+/// image id, and out-of-range bindings are skipped.
 fn parse_bind_descriptors_storage_images(body: &[u8]) -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     if body.len() < 8 { return out; }
@@ -797,7 +837,10 @@ fn parse_bind_descriptors_storage_images(body: &[u8]) -> Vec<(u32, u32)> {
         let binding  = u32_at(off);
         let dtype    = u32_at(off + 4);
         let image_id = u32_at(off + 12);
-        if dtype == DESCRIPTOR_TYPE_STORAGE_IMAGE && image_id != 0 {
+        if dtype == DESCRIPTOR_TYPE_STORAGE_IMAGE
+            && image_id != 0
+            && binding < MAX_TIER2_DESCRIPTOR_BINDINGS
+        {
             out.push((binding, image_id));
         }
     }
@@ -809,9 +852,8 @@ fn parse_bind_descriptors_storage_images(body: &[u8]) -> Vec<(u32, u32)> {
 /// descriptor type is `COMBINED_IMAGE_SAMPLER`.  Same body
 /// layout as `parse_bind_descriptors_storage_images`; both
 /// `image_id` (at off+12) and `sampler_id` (at off+16) get
-/// read out.  Triples with either id zero are skipped (the
-/// daemon's tex-table builder would emit a null pointer and
-/// the runtime sample helper would deref it).
+/// read out.  Triples with either id zero or out-of-range bindings
+/// are skipped.
 fn parse_bind_descriptors_combined_image_samplers(
     body: &[u8],
 ) -> Vec<(u32, u32, u32)> {
@@ -830,6 +872,7 @@ fn parse_bind_descriptors_combined_image_samplers(
         let sampler_id = u32_at(off + 16);
         if dtype == DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
             && image_id != 0 && sampler_id != 0
+            && binding < MAX_TIER2_DESCRIPTOR_BINDINGS
         {
             out.push((binding, image_id, sampler_id));
         }
@@ -1228,6 +1271,10 @@ impl Tier2Backend {
     /// the shader reach the image's pixel storage.  Consumed
     /// (drained) per dispatch.
     pub fn bind_compute_storage_image(&self, b: u32, image_id: ResourceId) {
+        if b >= MAX_TIER2_DESCRIPTOR_BINDINGS {
+            log::warn!("bind_compute_storage_image: binding {b} exceeds cap {MAX_TIER2_DESCRIPTOR_BINDINGS}; ignoring");
+            return;
+        }
         self.compute_image_by_binding.lock().unwrap()
             .insert(b, image_id.raw() as u64);
     }
@@ -2047,6 +2094,7 @@ impl Tier2Backend {
             state.bound_textures.iter()
                 .map(|(b, (iid, _))| {
                     let (data, w, h, layers, mips, fmt, bpp) = images.get(&(*iid as u64))
+                        .filter(|img| img.width > 0 && img.height > 0 && !img.pixels.is_empty())
                         .map(|img| (
                             img.pixels.as_ptr(),
                             img.width, img.height,
@@ -2057,7 +2105,7 @@ impl Tier2Backend {
                             img.tex_format,
                             img.bytes_per_texel as u32,
                         ))
-                        .unwrap_or((std::ptr::null(), 1, 1, 1, Vec::new(),
+                        .unwrap_or((ZERO_TEXEL_RGBA8.as_ptr(), 1, 1, 1, Vec::new(),
                                     atrium_spv_runtime::TexFormat::Rgba8Unorm as u32, 4));
                     (*b, data, w, h, layers, mips, fmt, bpp)
                 })
@@ -2326,6 +2374,9 @@ impl Tier2Backend {
             mip_desc_arrays = mip_arrays;
             // Allocate + populate.
             let mut buf = atrium_spv_runtime::descriptor_table_buffer(slot_count);
+            // SAFETY: helper fn pointers are static extern "C" symbols in
+            // atrium-spv-runtime; `tex_descs` and `sampler_descs` are moved into
+            // `OwnedDraw` (alongside `uniforms_buf`) so they outlive the pass flush.
             unsafe {
                 atrium_spv_runtime::write_helper_pointers(
                     &mut buf,
@@ -2358,6 +2409,8 @@ impl Tier2Backend {
             sampler_descs = Vec::new();
             mip_desc_arrays = Vec::new();
             let mut buf = atrium_spv_runtime::descriptor_table_buffer(0);
+            // SAFETY: helper fn pointers are static extern "C" symbols in
+            // atrium-spv-runtime and outlive the pass flush.
             unsafe {
                 atrium_spv_runtime::write_helper_pointers(
                     &mut buf,
@@ -3066,15 +3119,19 @@ impl Tier2Backend {
         let image_descs: Vec<atrium_spv_runtime::ImageDesc>;
         let mut image_table: Vec<u8>;
         let slot_count = img_bindings.iter()
-            .map(|(b, _)| *b as usize + 1).max().unwrap_or(0);
+            .filter(|(b, _)| *b < MAX_TIER2_DESCRIPTOR_BINDINGS)
+            .map(|(b, _)| *b as usize + 1)
+            .max()
+            .unwrap_or(0);
         image_table = atrium_spv_runtime::image_table_buffer(slot_count);
 
-        if !img_bindings.is_empty() {
+        if !img_bindings.is_empty() && slot_count > 0 {
             images_guard = Some(self.images.lock().unwrap());
             let mut descs: Vec<atrium_spv_runtime::ImageDesc> =
                 Vec::with_capacity(slot_count);
             let mut slot_of: Vec<Option<usize>> = vec![None; slot_count];
             for &(binding, image_raw) in &img_bindings {
+                if binding >= MAX_TIER2_DESCRIPTOR_BINDINGS { continue; }
                 if let Some(img) = images_guard.as_ref().unwrap().get(&image_raw) {
                     let idx = descs.len();
                     descs.push(atrium_spv_runtime::ImageDesc {
@@ -3143,20 +3200,20 @@ impl Tier2Backend {
         // pointers into it, so cs_main would deref garbage.
         let _retain_image_state = (images_guard, &image_descs);
 
-        let total_invocations = (cmd.group_count_x as u64)
-            * (cmd.group_count_y as u64) * (cmd.group_count_z as u64)
-            * (cs_state.local_size_x as u64)
-            * (cs_state.local_size_y as u64) * (cs_state.local_size_z as u64);
-        // Soft cap: a 1024^3 dispatch with 32^3 local size is 2^35
-        // invocations -- would lock the daemon for minutes.  Cap
-        // at 2^24 (16M) for bring-up; real workloads will need
-        // a proper async-dispatch path anyway.
-        const MAX_INVOCATIONS: u64 = 1 << 24;
-        if total_invocations > MAX_INVOCATIONS {
-            log::warn!("Dispatch: {total_invocations} invocations exceeds \
-                        bring-up cap {MAX_INVOCATIONS}; rejecting");
-            return;
-        }
+        let total_invocations = match checked_compute_invocations(
+            cmd.group_count_x,
+            cmd.group_count_y,
+            cmd.group_count_z,
+            cs_state.local_size_x,
+            cs_state.local_size_y,
+            cs_state.local_size_z,
+        ) {
+            Ok(total) => total,
+            Err(reason) => {
+                log::warn!("Dispatch rejected ({reason})");
+                return;
+            }
+        };
 
         // SSBO output buffer(s) for this dispatch.  Zeroed
         // at the start, mutated by `cs_main` invocations
@@ -3295,15 +3352,12 @@ impl Tier2Backend {
                             // chain so a shader that races on a
                             // single output gets a stable
                             // "last-writer wins" ordering.
-                            // SAFETY: cs_main is a dlopened
-                            // C-ABI function whose signature
-                            // matches CsMain (checked at open
-                            // time); output buffer + descriptor
-                            // table outlive this scope; wg_buf
-                            // outlives the inner block.
                             for lz in 0..lz_n {
                                 for ly in 0..ly_n {
                                     for lx in 0..lx_n {
+                                        // SAFETY: cs_main is a dlopened C-ABI function whose signature
+                                        // matches CsMain (checked at open time); output buffer +
+                                        // descriptor table outlive this scope; `wg_buf` outlives the call.
                                         unsafe {
                                             cs_main(
                                                 uni_ptr, pc_ptr, out_ptr,
@@ -4852,5 +4906,19 @@ mod tests {
         let mut b = body(&[(1, 3, 200)]);
         b[4..8].copy_from_slice(&2u32.to_le_bytes());
         assert_eq!(parse_bind_descriptors_storage_images(&b), vec![(1, 200)]);
+    }
+
+    #[test]
+    fn bind_descriptors_rejects_excessive_binding_index() {
+        let b = body(&[(u32::MAX, 3, 200), (7, 3, 201)]);
+        assert_eq!(parse_bind_descriptors_storage_images(&b), vec![(7, 201)]);
+    }
+
+    #[test]
+    fn checked_compute_invocations_rejects_wraparound_and_zero_local_size() {
+        // 65536^4 wraps u64 to 0 under unchecked multiplication, which used to bypass the 2^24 cap.
+        assert!(super::checked_compute_invocations(65_536, 65_536, 65_536, 65_536, 1, 1).is_err());
+        assert!(super::checked_compute_invocations(1, 1, 1, 0, 1, 1).is_err());
+        assert_eq!(super::checked_compute_invocations(4, 4, 1, 8, 8, 1), Ok(1024));
     }
 }

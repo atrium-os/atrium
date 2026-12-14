@@ -8,7 +8,9 @@ pub struct Mutex<T> {
     v: UnsafeCell<T>,
 }
 
+// SAFETY: Mutex serializes all access to the inner UnsafeCell<T> via atomic acquire/release state.
 unsafe impl<T: Send> Sync for Mutex<T> {}
+// SAFETY: T: Send allows transferring ownership of Mutex<T> across threads.
 unsafe impl<T: Send> Send for Mutex<T> {}
 
 pub struct Guard<'a, T> {
@@ -34,6 +36,7 @@ impl<T> Mutex<T> {
             core::hint::spin_loop();
         }
         while self.state.swap(2, Ordering::Acquire) != 0 {
+            // SAFETY: self.state is a valid, aligned AtomicU32 live for the duration of &self.
             unsafe { crate::sys::futex_wait(self.state.as_ptr(), 2) };
         }
     }
@@ -42,6 +45,7 @@ impl<T> Mutex<T> {
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         if self.m.state.swap(0, Ordering::Release) == 2 {
+            // SAFETY: self.m.state is a valid, aligned AtomicU32 live for the Guard lifetime.
             unsafe { crate::sys::futex_wake(self.m.state.as_ptr(), 1) };
         }
     }
@@ -50,11 +54,13 @@ impl<T> Drop for Guard<'_, T> {
 impl<T> Deref for Guard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
+        // SAFETY: Holding Guard guarantees no mutable alias exists while the lock is held.
         unsafe { &*self.m.v.get() }
     }
 }
 impl<T> DerefMut for Guard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: &mut Guard guarantees exclusive access to the locked inner value.
         unsafe { &mut *self.m.v.get() }
     }
 }

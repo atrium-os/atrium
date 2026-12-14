@@ -350,7 +350,7 @@ fn open(sel: Select) -> std::io::Result<(Usb, String)> {
             // libusb_open takes its own reference on the device, so the
             // handle outlives the list.
             let r = unsafe { libusb_open(dev, &mut h) };
-            if r < 0 {
+            if r < 0 || h.is_null() {
                 // SAFETY: frees the list this function got; `dev` is not used after.
                 unsafe { libusb_free_device_list(list, 1) };
                 return Err(io_err(&format!("open {name}"), r));
@@ -564,7 +564,7 @@ pub fn report(sel: Select) -> std::io::Result<String> {
         let mut h: *mut Handle = std::ptr::null_mut();
         // SAFETY: `dev` is from the live list; `h` is a live out-pointer.
         let r = unsafe { libusb_open(dev, &mut h) };
-        if r < 0 {
+        if r < 0 || h.is_null() {
             out.push_str(&format!("controller {name}: cannot open: {} (run as root?)\n", err_name(r)));
             continue;
         }

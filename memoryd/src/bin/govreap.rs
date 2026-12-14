@@ -9,6 +9,8 @@
 //!
 //! Usage: govreap <broker-sock> <jail-name> <trim|exit|kill>
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 

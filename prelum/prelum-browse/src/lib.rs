@@ -10,6 +10,7 @@
 //! fill the cache.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::io::{self, Write};
 use std::net::UdpSocket;

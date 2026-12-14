@@ -146,7 +146,7 @@ pub(crate) fn peer_uid(s: &UnixStream) -> Option<u32> {
         // SAFETY: `cred` and `len` are valid for writes of the sizes given;
         // fd is an open socket owned by `s`.
         let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
-        (r == 0).then_some(cred.uid)
+        (r == 0 && (len as usize) >= std::mem::size_of::<libc::ucred>()).then_some(cred.uid)
     }
     #[cfg(not(target_os = "linux"))]
     {

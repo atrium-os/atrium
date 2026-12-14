@@ -12,6 +12,8 @@
 //! so adding new variants is forward-compatible (older daemons reply
 //! `UnknownOp`; older clients ignore unknown response kinds).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{self, BufRead, Write};
 use std::os::unix::net::UnixStream;
 

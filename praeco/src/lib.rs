@@ -7,6 +7,8 @@
 //! subscribers on its allowlist (Forum). Nothing an app sends is drawn
 //! as markup, and nothing names an app but the registry.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod quiet;
 pub mod reminders;
 pub mod seat;

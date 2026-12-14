@@ -34,7 +34,7 @@ unsafe fn store_int(p: *mut u8, size: usize, v: u64) {
 unsafe fn in_set(set: *const u8, end: *const u8, c: u8) -> bool {
     let mut p = set;
     while p < end {
-        if *p.add(1) == b'-' && p.add(2) < end {
+        if p.add(2) < end && *p.add(1) == b'-' {
             if (*p..=*p.add(2)).contains(&c) {
                 return true;
             }
@@ -50,6 +50,9 @@ unsafe fn in_set(set: *const u8, end: *const u8, c: u8) -> bool {
 }
 
 pub unsafe fn scan(input: *const u8, fmt: *const u8, ap: &mut VaList) -> i32 {
+    if input.is_null() || fmt.is_null() {
+        return -1;
+    }
     let mut s = input;
     let mut f = fmt;
     let mut count = 0i32;
@@ -135,8 +138,11 @@ pub unsafe fn scan(input: *const u8, fmt: *const u8, ap: &mut VaList) -> i32 {
                 }
                 s = s.add(end.offset_from(t.as_ptr()) as usize);
                 if !suppress {
-                    let v = if neg { v.wrapping_neg() } else { v };
-                    store_int(ap.next_arg::<*mut u8>(), if conv == b'p' { 8 } else { size }, v);
+                    let p = ap.next_arg::<*mut u8>();
+                    if !p.is_null() {
+                        let v = if neg { v.wrapping_neg() } else { v };
+                        store_int(p, if conv == b'p' { 8 } else { size }, v);
+                    }
                     count += 1;
                 }
             }
@@ -154,10 +160,12 @@ pub unsafe fn scan(input: *const u8, fmt: *const u8, ap: &mut VaList) -> i32 {
                 s = s.add(end.offset_from(t.as_ptr()) as usize);
                 if !suppress {
                     let p = ap.next_arg::<*mut u8>();
-                    if size == 8 {
-                        *(p as *mut f64) = v;
-                    } else {
-                        *(p as *mut f32) = v as f32;
+                    if !p.is_null() {
+                        if size == 8 {
+                            *(p as *mut f64) = v;
+                        } else {
+                            *(p as *mut f32) = v as f32;
+                        }
                     }
                     count += 1;
                 }
@@ -231,7 +239,10 @@ pub unsafe fn scan(input: *const u8, fmt: *const u8, ap: &mut VaList) -> i32 {
             }
             b'n' => {
                 if !suppress {
-                    store_int(ap.next_arg::<*mut u8>(), size, s.offset_from(input) as u64);
+                    let p = ap.next_arg::<*mut u8>();
+                    if !p.is_null() {
+                        store_int(p, size, s.offset_from(input) as u64);
+                    }
                 }
             }
             other => {
@@ -279,7 +290,9 @@ mod tests {
             let mut b = [[0u8; 32]; 4];
             let (pa, pb): (alloc::vec::Vec<*mut u8>, alloc::vec::Vec<*mut u8>) =
                 (a.iter_mut().map(|x| x.as_mut_ptr()).collect(), b.iter_mut().map(|x| x.as_mut_ptr()).collect());
+            // SAFETY: Input/format strings are NUL-terminated and all output pointers are valid 32-byte stack buffers.
             let r1 = unsafe { __isoc99_sscanf(inp.as_ptr(), fmt.as_ptr(), pa[0], pa[1], pa[2], pa[3]) };
+            // SAFETY: Same valid buffers passed to the reference libc `sscanf`.
             let r2 = unsafe { c_sscanf(inp.as_ptr(), fmt.as_ptr(), pb[0], pb[1], pb[2], pb[3]) };
             assert_eq!(r1, r2, "{:?}", core::str::from_utf8(fmt));
             assert_eq!(a, b, "{:?}", core::str::from_utf8(fmt));

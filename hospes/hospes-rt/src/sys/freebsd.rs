@@ -49,6 +49,7 @@ pub const AT_HWCAP2: usize = 26;
 
 #[inline]
 fn call(n: usize, a: [usize; 6]) -> R<usize> {
+    // SAFETY: Caller supplies a valid FreeBSD syscall number and register arguments.
     let (v, err) = unsafe { sc(n, a) };
     if err {
         Err(Errno(v as i32))
@@ -351,16 +352,26 @@ pub fn recv_fds(sock: i32, buf: &mut [u8], out: &mut [i32]) -> R<(usize, usize)>
     let n = call(SYS_RECVMSG, [sock as usize, &mut m as *mut MsgHdr as usize, 0x0004_0000 /* MSG_CMSG_CLOEXEC */, 0, 0, 0])?;
     let mut k = 0;
     let c = ctl.as_ptr() as *const u8;
-    if m.controllen as usize >= HDR {
-        // Safety: the kernel filled `controllen` bytes of `ctl` with one cmsghdr.
+    let avail = (m.controllen as usize).min(core::mem::size_of_val(&ctl));
+    if avail >= HDR {
+        // SAFETY: `avail` bytes of `ctl` (`<= size_of_val(&ctl)`) were populated by the kernel;
+        // `ctl` is 8-byte aligned so `c`, `c + 4`, and `c + 8` are 4-byte aligned.
         let (len, level, ty) = unsafe { (*(c as *const u32), *(c.add(4) as *const i32), *(c.add(8) as *const i32)) };
-        if level == SOL_SOCKET && ty == SCM_RIGHTS && len as usize >= HDR {
-            let count = ((len as usize - HDR) / 4).min(out.len());
+        let cmsg_end = (len as usize).min(avail);
+        if level == SOL_SOCKET && ty == SCM_RIGHTS && cmsg_end >= HDR {
+            let count = ((cmsg_end - HDR) / 4).min(out.len());
             for (i, o) in out.iter_mut().enumerate().take(count) {
+                // SAFETY: `HDR + 4 * i + 4 <= cmsg_end <= size_of_val(&ctl)` and `c + HDR + 4 * i` is 4-byte aligned.
                 *o = unsafe { *(c.add(HDR + 4 * i) as *const i32) };
             }
             k = count;
         }
+    }
+    if (m.flags & 0x20 /* MSG_CTRUNC */) != 0 {
+        for &fd in &out[..k] {
+            let _ = close(fd);
+        }
+        return Err(Errno(5));
     }
     Ok((n, k))
 }

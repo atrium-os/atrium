@@ -8,6 +8,7 @@
 //! [`printer`] turns a `Get-Printer-Attributes` answer into checked values.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod ops;
 pub mod printer;

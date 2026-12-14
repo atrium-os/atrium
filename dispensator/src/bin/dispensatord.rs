@@ -44,6 +44,8 @@
 //! (atrium-devices, §6.10): every device, its owner, and why one has none,
 //! for the same callers.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -762,13 +764,13 @@ mod run {
     }
 
     fn primary_gid(uid: u32) -> Option<u32> {
-        // SAFETY: getpwuid's result is read at once, on this thread's own
-        // call (the daemon's connection threads are the only callers and
-        // only read pw_gid).
-        unsafe {
-            let p = libc::getpwuid(uid);
-            (!p.is_null()).then(|| (*p).pw_gid)
-        }
+        // SAFETY: `libc::passwd` is a plain C struct initialized before `getpwuid_r` fills it.
+        let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0 as libc::c_char; 4096];
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pw`, `buf`, and `out` remain valid for the duration of `getpwuid_r`.
+        let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
+        (rc == 0 && !out.is_null()).then_some(pw.pw_gid)
     }
 
     /// Does the installed manifest of `app_id` ask for the capability `cap`
@@ -797,20 +799,31 @@ mod run {
 
     /// `line` with `fd` attached (SCM_RIGHTS).
     fn send_with_fd(c: &UnixStream, line: &str, fd: i32) -> std::io::Result<()> {
+        if line.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty SCM_RIGHTS payload"));
+        }
         let mut iov = libc::iovec { iov_base: line.as_ptr() as *mut _, iov_len: line.len() };
-        let mut cbuf = [0u64; 4];
-        // SAFETY: a zeroed msghdr is valid; every pointer outlives the call;
-        // the CMSG macros work on our own buffer.
+        let mut cbuf = [0u64; 8];
+        // SAFETY: `CMSG_SPACE` only computes the required buffer size for one `i32` fd.
+        let cspace = unsafe { libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) } as usize;
+        if cspace > std::mem::size_of_val(&cbuf) {
+            return Err(std::io::Error::other("control buffer too small"));
+        }
+        // SAFETY: a zeroed msghdr is valid; `iov` and `cbuf` outlive the call;
+        // `cspace` fits in `cbuf`.
         unsafe {
             let mut m: libc::msghdr = std::mem::zeroed();
             m.msg_iov = &mut iov;
             m.msg_iovlen = 1;
             m.msg_control = cbuf.as_mut_ptr().cast();
-            m.msg_controllen = libc::CMSG_SPACE(4) as _;
+            m.msg_controllen = cspace as _;
             let h = libc::CMSG_FIRSTHDR(&m);
+            if h.is_null() {
+                return Err(std::io::Error::other("CMSG_FIRSTHDR returned null"));
+            }
             (*h).cmsg_level = libc::SOL_SOCKET;
             (*h).cmsg_type = libc::SCM_RIGHTS;
-            (*h).cmsg_len = libc::CMSG_LEN(4) as _;
+            (*h).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as _;
             std::ptr::write_unaligned(libc::CMSG_DATA(h) as *mut i32, fd);
             if libc::sendmsg(c.as_raw_fd(), &m, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -1744,25 +1757,25 @@ mod run {
         if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
             return None;
         }
-        // SAFETY: f_fstypename and f_mntonname are NUL-terminated by the kernel.
+        // SAFETY: `f_fstypename` is NUL-terminated by the kernel on `statfs` success.
         let ty = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) };
+        // SAFETY: `f_mntonname` is NUL-terminated by the kernel on `statfs` success.
         let on = unsafe { std::ffi::CStr::from_ptr(st.f_mntonname.as_ptr()) };
         // A FUSE server's mount, or a trusted stick's (the kernel's tessera).
         (matches!(ty.to_bytes(), b"fusefs" | b"tessera") && on.to_bytes() == mnt.as_bytes())
-            .then(|| (st.f_blocks * st.f_bsize, st.f_bavail.max(0) as u64 * st.f_bsize))
+            .then(|| (st.f_blocks.saturating_mul(st.f_bsize), (st.f_bavail.max(0) as u64).saturating_mul(st.f_bsize)))
     }
 
     /// A user name to (uid, gid), from the password database.
     fn lookup_user(name: &str) -> Option<(u32, u32)> {
         let c = std::ffi::CString::new(name).ok()?;
-        // SAFETY: c is a valid NUL-terminated name; the result points into
-        // libc's static buffer and is read at once on this thread.
-        let pw = unsafe { libc::getpwnam(c.as_ptr()) };
-        if pw.is_null() {
-            return None;
-        }
-        // SAFETY: non-null, as checked.
-        unsafe { Some(((*pw).pw_uid, (*pw).pw_gid)) }
+        // SAFETY: `libc::passwd` is a plain C struct initialized before `getpwnam_r` fills it.
+        let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0 as libc::c_char; 4096];
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `c` is NUL-terminated; `pw`, `buf`, and `out` remain valid across `getpwnam_r`.
+        let rc = unsafe { libc::getpwnam_r(c.as_ptr(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut out) };
+        (rc == 0 && !out.is_null()).then_some((pw.pw_uid, pw.pw_gid))
     }
 
     impl Agent {
@@ -2191,9 +2204,10 @@ mod run {
                     libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                     libc::pollfd { fd: self.ejects.as_ref().map_or(-1, |(_, w)| w.as_raw_fd()), events: libc::POLLIN, revents: 0 },
                 ];
-                // SAFETY: two valid pollfds (a negative fd is ignored).
                 let wait = if self.settling.is_empty() { reshow } else { Duration::from_millis(500).min(reshow) };
-                let r = unsafe { libc::poll(p.as_mut_ptr(), 2, wait.as_millis() as libc::c_int) };
+                let wait_ms = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
+                // SAFETY: `p` has two valid `pollfd` entries (a negative fd is ignored).
+                let r = unsafe { libc::poll(p.as_mut_ptr(), 2, wait_ms) };
                 if r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                     return;
                 }

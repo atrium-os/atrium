@@ -47,13 +47,16 @@ pub struct DeviceState {
 }
 
 fn map(fd: &OwnedFd, prot: libc::c_int) -> io::Result<*mut DevicePage> {
+    // SAFETY: `libc::stat` is a C POD struct; zero-initialization is valid before `fstat` fills it.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an owned open descriptor and `st` is a valid writable `libc::stat`.
     if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    if (st.st_size as usize) < PAGE_LEN {
+    if st.st_size < PAGE_LEN as libc::off_t {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "short device page"));
     }
+    // SAFETY: `fd` is a valid open descriptor of at least `PAGE_LEN` bytes; `MAP_SHARED` maps `PAGE_LEN` bytes at offset 0.
     let p = unsafe { libc::mmap(std::ptr::null_mut(), PAGE_LEN, prot, libc::MAP_SHARED, fd.as_raw_fd(), 0) };
     if p == libc::MAP_FAILED {
         return Err(io::Error::last_os_error());
@@ -65,6 +68,7 @@ fn map(fd: &OwnedFd, prot: libc::c_int) -> io::Result<*mut DevicePage> {
 pub struct DeviceReader {
     page: *const DevicePage,
 }
+// SAFETY: `DevicePage` consists solely of atomic fields and `DeviceReader` unmaps the page only on `Drop` (`&mut self`).
 unsafe impl Send for DeviceReader {}
 
 impl DeviceReader {
@@ -76,6 +80,7 @@ impl DeviceReader {
     /// A consistent reading, or `None` if the device is mid-write every time
     /// it looks (a stuck or hostile writer: lyrad treats the device as stopped).
     pub fn read(&self) -> Option<DeviceState> {
+        // SAFETY: `self.page` is a valid page-aligned `PAGE_LEN` read-only mapping of `DevicePage` alive until `Drop`.
         let p = unsafe { &*self.page };
         for _ in 0..16 {
             let s1 = p.seq.load(Ordering::Acquire);
@@ -102,6 +107,7 @@ impl DeviceReader {
 
 impl Drop for DeviceReader {
     fn drop(&mut self) {
+        // SAFETY: `self.page` was mapped via `mmap` with length `PAGE_LEN` and is unmapped exactly once here.
         unsafe { libc::munmap(self.page as *mut _, PAGE_LEN) };
     }
 }
@@ -110,6 +116,7 @@ impl Drop for DeviceReader {
 pub struct DeviceWriter {
     page: *mut DevicePage,
 }
+// SAFETY: `DevicePage` consists solely of atomic fields and `DeviceWriter` unmaps the page only on `Drop` (`&mut self`).
 unsafe impl Send for DeviceWriter {}
 
 impl DeviceWriter {
@@ -119,6 +126,7 @@ impl DeviceWriter {
     }
 
     pub fn publish(&self, d: &DeviceState) {
+        // SAFETY: `self.page` is a valid page-aligned `PAGE_LEN` mapping of `DevicePage` alive until `Drop`.
         let p = unsafe { &*self.page };
         let s = p.seq.load(Ordering::Relaxed);
         p.seq.store(s.wrapping_add(1), Ordering::Relaxed);
@@ -135,6 +143,7 @@ impl DeviceWriter {
 
 impl Drop for DeviceWriter {
     fn drop(&mut self) {
+        // SAFETY: `self.page` was mapped via `mmap` with length `PAGE_LEN` and is unmapped exactly once here.
         unsafe { libc::munmap(self.page as *mut _, PAGE_LEN) };
     }
 }
@@ -143,16 +152,25 @@ impl Drop for DeviceWriter {
 /// The segment has no name once this returns.
 pub fn create() -> io::Result<(DeviceReader, OwnedFd)> {
     use std::io::Read;
+    // macOS limits POSIX shm names to PSHMNAMLEN (31 bytes).
+    #[cfg(target_os = "macos")]
+    let mut b = [0u8; 8];
+    #[cfg(not(target_os = "macos"))]
     let mut b = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    let name = std::ffi::CString::new(format!("/lyra-device-{hex}")).unwrap();
+    let name = std::ffi::CString::new(format!("/lyra-device-{hex}"))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: `name` is a valid NUL-terminated C string; `O_CREAT | O_EXCL` requires the third `mode_t` argument.
     let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `name` is a valid NUL-terminated C string; unlinked immediately so the segment has no name.
     unsafe { libc::shm_unlink(name.as_ptr()) };
+    // SAFETY: `fd` is a valid open descriptor returned by `shm_open`.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `fd` is an open read-write shm descriptor resized to `PAGE_LEN`.
     if unsafe { libc::ftruncate(fd.as_raw_fd(), PAGE_LEN as libc::off_t) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -178,7 +196,19 @@ mod tests {
     fn a_writer_stuck_mid_update_reads_as_nothing() {
         let (r, fd) = create().unwrap();
         let w = DeviceWriter::from_fd(fd).unwrap();
+        // SAFETY: `w.page` is a valid mapped `DevicePage` for test fault injection.
         unsafe { (*w.page).seq.store(1, Ordering::Release) };
         assert_eq!(r.read(), None);
+    }
+
+    #[test]
+    fn short_fd_is_rejected() {
+        let f = std::fs::File::open("/dev/null").unwrap();
+        let fd: OwnedFd = f.into();
+        let err = match DeviceReader::from_fd(&fd) {
+            Ok(_) => panic!("expected short fd to fail"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

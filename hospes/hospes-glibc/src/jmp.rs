@@ -105,6 +105,7 @@ mod tests {
         let p = buf.as_mut_ptr();
         let mut hits = 0u32;
         let hits_p = core::ptr::addr_of_mut!(hits);
+        // SAFETY: `buf` is 312 bytes (large enough for `jmp_buf` on both arches) and stays live across `hospes_longjmp`.
         unsafe {
             let r = core::ptr::read_volatile(&hospes_setjmp(p));
             let n = core::ptr::read_volatile(hits_p) + 1;

@@ -9,6 +9,8 @@
 //! - [`graph`] — admission + topological-deadline assignment (host-portable).
 //! - [`lane`] — the `/dev/laminar` deadline-broker shim (the lane wiring).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod graph;
 pub mod lane;
 pub mod oss;

@@ -14,6 +14,7 @@
 //! Exit status 0 when every command completed and, with `--expect`, a device
 //! advertising that name was seen.
 #![forbid(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
