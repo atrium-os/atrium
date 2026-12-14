@@ -14,6 +14,8 @@
 //! restored at the next start. `.owrite` is the native file; anything else
 //! opens and saves as plain text (`.docx` and `.odt` come with O3e).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};

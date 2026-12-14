@@ -16,6 +16,8 @@
 //!   connection N frames F wholes W bytes B acks A resumed R resent S
 //!   idle_bytes B
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};

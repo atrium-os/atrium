@@ -23,6 +23,8 @@
 //! portcullisd. [`Channel::recv`] passes over links; an app that takes
 //! them reads [`Channel::recv_any`].
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, RawFd};
@@ -185,9 +187,9 @@ pub fn send_with_commit(s: &UnixStream, name: &str, mime: &str, write: bool, fd:
     let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
     // SAFETY: CMSG_SPACE is a size computation.
     let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
-    let mut cbuf = vec![0u8; space];
+    let mut cbuf = vec![0u64; space.div_ceil(std::mem::size_of::<u64>()).max(1)];
     // SAFETY: a zeroed msghdr is a valid empty one; every pointer set below
-    // points into `iov`, `data` or `cbuf`, which outlive the sendmsg.
+    // points into `iov`, `data` or `u64`-aligned `cbuf`, which outlive the sendmsg.
     unsafe {
         let mut msg: libc::msghdr = std::mem::zeroed();
         msg.msg_iov = &mut iov;
@@ -195,6 +197,9 @@ pub fn send_with_commit(s: &UnixStream, name: &str, mime: &str, write: bool, fd:
         msg.msg_control = cbuf.as_mut_ptr().cast();
         msg.msg_controllen = space as _;
         let c = libc::CMSG_FIRSTHDR(&msg);
+        if c.is_null() {
+            return Err(io::Error::other("CMSG_FIRSTHDR returned null"));
+        }
         (*c).cmsg_level = libc::SOL_SOCKET;
         (*c).cmsg_type = libc::SCM_RIGHTS;
         (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;

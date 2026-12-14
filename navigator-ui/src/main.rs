@@ -19,6 +19,8 @@
 //! start and written back as it changes, at `NAVIGATOR_TRAILS` or
 //! ~/.local/share/atrium/navigator/trails.json (§4.5).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,17 +63,20 @@ fn worker_channel() -> Option<std::os::unix::net::UnixStream> {
     if std::env::var_os("NAVIGATORD_SOCKET").is_some() {
         return None;
     }
+    // SAFETY: zeroed `stat` is valid for `libc::fstat` to populate.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstat(0)` checks whether stdin is a live socket.
     if unsafe { libc::fstat(0, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
         return None;
     }
-    use std::os::fd::FromRawFd;
-    let mut s = unsafe { std::os::unix::net::UnixStream::from_raw_fd(libc::dup(0)) };
+    use std::os::fd::AsFd;
+    let fd = std::io::stdin().as_fd().try_clone_to_owned().ok()?;
+    let mut s = std::os::unix::net::UnixStream::from(fd);
     match navigator_control::read_frame::<navigator_control::Event>(&mut s) {
         Ok(Some(navigator_control::Event::Settings { pairs })) => {
             for (k, v) in pairs.into_iter().filter(|(k, _)| k.starts_with("NAVIGATOR_UI_")) {
                 // Before any thread starts.
-                unsafe { std::env::set_var(k, v) };
+                std::env::set_var(k, v);
             }
             Some(s)
         }

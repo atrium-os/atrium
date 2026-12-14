@@ -6,6 +6,8 @@
 //! Env: FRESCO_SOCKET (default /tmp/frescod.sock), APP_TITLE, APP_W, APP_H,
 //!      APP_ROLE (document|panel|dialog|chrome|background; default document).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::{WindowHints, WmRole};
 

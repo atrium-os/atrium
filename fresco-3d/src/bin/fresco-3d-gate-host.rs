@@ -1,5 +1,7 @@
 //! Trusted supervisor for the two-app acceptance gate in a disposable FreeBSD guest.
 //! The two fixture apps never receive the supervisor's evidence directory.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
 #[path = "host/activation_roles.rs"]
 mod activation_roles;
 #[path = "gate/client.rs"]

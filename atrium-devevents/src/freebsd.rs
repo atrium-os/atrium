@@ -49,8 +49,9 @@ impl DeviceWatcher {
     /// running (typically only an issue inside heavily-stripped
     /// jails — desktop systems always have it).
     pub fn open() -> io::Result<Self> {
+        // SAFETY: `socket` creates a fresh SEQPACKET descriptor checked for `< 0` before wrapping in `UnixDatagram`.
         let sock = unsafe {
-            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0);
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0);
             if fd < 0 { return Err(io::Error::last_os_error()); }
             std::os::fd::FromRawFd::from_raw_fd(fd)
         };

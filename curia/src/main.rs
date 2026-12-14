@@ -17,6 +17,8 @@
 //! `CURIA_USER` / `USER` (account name for security keys),
 //! `CURIA_SIZE` (1280x720), `CURIA_SECS` (quit after, for checks).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -1780,6 +1782,7 @@ fn run_fde_set_pin(pin: &str) -> Result<String, String> {
     // SAFETY: `rfd` handed to child, `wfd` wrapped in `File` for single write + close.
     unsafe { libc::close(rfd) };
     let write_res = {
+        // SAFETY: `wfd` is the unique owned write end from `pipe(2)` above.
         let mut wf = unsafe { std::fs::File::from_raw_fd(wfd) };
         wf.write_all(pin.as_bytes())
     };

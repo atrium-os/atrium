@@ -17,7 +17,7 @@
 //! pass + sync primitives + command pool survive.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr};
+use std::ffi::c_char;
 use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
@@ -133,12 +133,14 @@ impl Renderer {
     pub fn new(window: &(impl HasWindowHandle + HasDisplayHandle))
         -> Result<Self>
     {
+        // SAFETY: loads the system Vulkan loader library (`libvulkan`).
         let entry = unsafe { ash::Entry::load() }
             .context("ash::Entry::load — install vulkan-loader + MoltenVK")?;
 
         let instance = create_instance(&entry, window)?;
 
         let surface_loader = khr::surface::Instance::new(&entry, &instance);
+        // SAFETY: `window` outlives the renderer and its handles are valid for surface creation.
         let surface = unsafe {
             ash_window::create_surface(
                 &entry, &instance,
@@ -157,6 +159,7 @@ impl Renderer {
         log_physical_device(&instance, physical_device);
 
         let device = create_device(&instance, physical_device, queue_family)?;
+        // SAFETY: `queue_family` was verified to have >= 1 queue on `device`.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
 
         let swapchain_loader = khr::swapchain::Device::new(&instance, &device);
@@ -320,6 +323,7 @@ impl Renderer {
          * upload could overwrite it (last-write-wins on slot reuse). */
         for slot_id in clears {
             if let Some(r) = self.resources.remove(&slot_id) {
+                // SAFETY: wait for device idle before destroying the slot's texture handles.
                 unsafe {
                     self.device.device_wait_idle().ok();
                     match r {
@@ -340,6 +344,7 @@ impl Renderer {
                     )?;
                     /* Replace any existing resource on this slot. */
                     if let Some(prev) = self.resources.remove(&slot_id) {
+                        // SAFETY: wait for device idle before destroying the replaced texture handles.
                         unsafe {
                             self.device.device_wait_idle().ok();
                             match prev {
@@ -387,6 +392,7 @@ impl Renderer {
 
     /// Render one frame: clear to `CLEAR_COLOR` and present.
     pub fn render(&mut self) -> Result<()> {
+        // SAFETY: `self` owns the device, swapchain, command buffer, sync objects, pipelines, and frame buffers.
         unsafe {
             self.device.wait_for_fences(
                 &[self.in_flight_fence], true, u64::MAX)?;
@@ -637,6 +643,7 @@ impl Renderer {
     }
 
     fn recreate_swapchain(&mut self) -> Result<()> {
+        // SAFETY: `device_wait_idle` ensures no swapchain image or framebuffer is in flight before destroying/recreating.
         unsafe {
             self.device.device_wait_idle()?;
             for fb in self.framebuffers.drain(..) {
@@ -670,6 +677,7 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        // SAFETY: `device_wait_idle` retires all GPU work before destroying owned Vulkan objects in reverse creation order.
         unsafe {
             let _ = self.device.device_wait_idle();
             for (_, r) in self.resources.drain() {
@@ -734,6 +742,7 @@ fn create_instance(
         .enabled_extension_names(&exts)
         .flags(create_flags);
 
+    // SAFETY: `entry` is loaded and `create_info` / extension name pointers remain live for the call.
     let instance = unsafe { entry.create_instance(&create_info, None) }
         .context("create_instance")?;
     Ok(instance)
@@ -744,11 +753,14 @@ fn pick_physical_device(
     surface_loader: &khr::surface::Instance,
     surface: vk::SurfaceKHR,
 ) -> Result<(vk::PhysicalDevice, u32)> {
+    // SAFETY: `instance` is a live Vulkan instance.
     let devices = unsafe { instance.enumerate_physical_devices() }?;
     for &pd in &devices {
+        // SAFETY: `pd` belongs to `instance`.
         let props = unsafe { instance.get_physical_device_queue_family_properties(pd) };
         for (i, p) in props.iter().enumerate() {
             if p.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+               // SAFETY: `pd` and `surface` belong to `instance`.
                && unsafe { surface_loader.get_physical_device_surface_support(
                        pd, i as u32, surface)? }
             {
@@ -760,9 +772,11 @@ fn pick_physical_device(
 }
 
 fn log_physical_device(instance: &ash::Instance, pd: vk::PhysicalDevice) {
+    // SAFETY: `pd` belongs to `instance`.
     let props = unsafe { instance.get_physical_device_properties(pd) };
-    let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
-        .to_string_lossy().into_owned();
+    let name = props.device_name_as_c_str()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "<invalid>".into());
     let api  = props.api_version;
     log::info!("vulkan device: {name} (api {}.{}.{})",
         vk::api_version_major(api),
@@ -788,10 +802,10 @@ fn create_device(
         khr::swapchain::NAME.as_ptr(),
     ];
     /* Probe whether portability_subset is available; if so, enable it. */
+    // SAFETY: `physical_device` belongs to `instance`.
     let avail = unsafe { instance.enumerate_device_extension_properties(physical_device) }?;
     let has_portability = avail.iter().any(|e| {
-        let cname = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
-        cname == khr::portability_subset::NAME
+        e.extension_name_as_c_str().ok() == Some(khr::portability_subset::NAME)
     });
     if has_portability {
         exts.push(khr::portability_subset::NAME.as_ptr());
@@ -802,6 +816,7 @@ fn create_device(
         .queue_create_infos(&queues)
         .enabled_extension_names(&exts);
 
+    // SAFETY: `physical_device` belongs to `instance` and `info` / `exts` remain live for the call.
     let device = unsafe { instance.create_device(physical_device, &info, None) }
         .context("create_device")?;
     Ok(device)
@@ -819,12 +834,15 @@ fn create_swapchain(
 {
     let _ = (instance, device);  /* unused outside of caller's lifetime; reserved */
 
+    // SAFETY: `physical_device` and `surface` belong to `instance`.
     let caps = unsafe {
         surface_loader.get_physical_device_surface_capabilities(physical_device, surface)
     }?;
+    // SAFETY: `physical_device` and `surface` belong to `instance`.
     let formats = unsafe {
         surface_loader.get_physical_device_surface_formats(physical_device, surface)
     }?;
+    // SAFETY: `physical_device` and `surface` belong to `instance`.
     let modes = unsafe {
         surface_loader.get_physical_device_surface_present_modes(physical_device, surface)
     }?;
@@ -871,7 +889,9 @@ fn create_swapchain(
         info = info.old_swapchain(old);
     }
 
+    // SAFETY: `surface` and `swapchain_loader` belong to `device`.
     let swapchain = unsafe { swapchain_loader.create_swapchain(&info, None) }?;
+    // SAFETY: `swapchain` was just created on `device`.
     let images = unsafe { swapchain_loader.get_swapchain_images(swapchain) }?;
     Ok((swapchain, surface_format, extent, images))
 }
@@ -894,6 +914,7 @@ fn create_image_views(
                 base_array_layer: 0,
                 layer_count: 1,
             });
+        // SAFETY: `img` is a live swapchain image on `device` with matching `fmt.format`.
         Ok(unsafe { device.create_image_view(&info, None) }?)
     }).collect()
 }
@@ -934,6 +955,7 @@ fn create_render_pass(device: &ash::Device, fmt: vk::SurfaceFormatKHR)
         .attachments(&attachments)
         .subpasses(&subpasses)
         .dependencies(&deps);
+    // SAFETY: `device` is valid and attachment/subpass slices remain live for the call.
     Ok(unsafe { device.create_render_pass(&info, None) }?)
 }
 
@@ -951,6 +973,7 @@ fn create_framebuffers(
             .width(extent.width)
             .height(extent.height)
             .layers(1);
+        // SAFETY: `render_pass` and `v` belong to `device`.
         Ok(unsafe { device.create_framebuffer(&info, None) }?)
     }).collect()
 }
@@ -961,12 +984,14 @@ fn create_command_pool(device: &ash::Device, queue_family: u32)
     let info = vk::CommandPoolCreateInfo::default()
         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
         .queue_family_index(queue_family);
+    // SAFETY: `device` is valid and `queue_family` is active on it.
     let pool = unsafe { device.create_command_pool(&info, None) }?;
 
     let alloc = vk::CommandBufferAllocateInfo::default()
         .command_pool(pool)
         .level(vk::CommandBufferLevel::PRIMARY)
         .command_buffer_count(1);
+    // SAFETY: `pool` belongs to `device`.
     let bufs = unsafe { device.allocate_command_buffers(&alloc) }?;
     Ok((pool, bufs[0]))
 }
@@ -977,6 +1002,7 @@ fn create_sync(device: &ash::Device)
     let sem = vk::SemaphoreCreateInfo::default();
     let fen = vk::FenceCreateInfo::default()
         .flags(vk::FenceCreateFlags::SIGNALED);
+    // SAFETY: `device` is valid and create infos are self-contained.
     Ok((
         unsafe { device.create_semaphore(&sem, None) }?,
         unsafe { device.create_semaphore(&sem, None) }?,

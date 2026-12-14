@@ -15,6 +15,8 @@
 //!
 //! Usage: atrium-surfaces-demo [client-sock] [wm-sock]
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::{RectParams, WindowHints, WmDeclareLayoutPayload, WmRect, WmSlot};
 use std::time::Duration;

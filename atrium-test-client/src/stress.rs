@@ -13,6 +13,8 @@
 //! frescod-aqueduct should be run with FRESCOD_UNCAPPED=1 to measure
 //! the renderer's actual ceiling rather than its frame-pacing cap.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::RectParams;
 

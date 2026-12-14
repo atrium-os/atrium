@@ -18,6 +18,8 @@
 //! window, which the host opens. Every frame is bounded before it is
 //! buffered.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod frame;
 pub mod keys;
 pub mod mint;

@@ -147,11 +147,14 @@ pub struct GlyphSlotBuffers {
     max_instances:    u32,
 }
 
+// SAFETY: `scene_ptr` and `glyphs_ptr` are persistently mapped host-coherent
+// pointers owned by this struct and only accessed from the renderer thread.
 unsafe impl Send for GlyphSlotBuffers {}
 
 impl GlyphSlotBuffers {
     pub fn write_scene(&self, nodes: &[GlyphRunNode]) -> u32 {
         let n = nodes.len().min(self.max_instances as usize) as u32;
+        // SAFETY: `scene_ptr` is a valid host-coherent mapping of `SCENE_HEADER_BYTES + max_instances * size_of::<GlyphRunNode>()` bytes.
         unsafe {
             let header = self.scene_ptr as *mut SceneHeader;
             (*header).node_count = n;
@@ -169,6 +172,7 @@ impl GlyphSlotBuffers {
     pub fn write_glyphs(&self, instances: &[GlyphInstance]) -> u32 {
         let n = instances.len().min(self.max_instances as usize) as u32;
         if n == 0 { return n; }
+        // SAFETY: `glyphs_ptr` is a valid host-coherent mapping of `max_instances * size_of::<GlyphInstance>()` bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 instances.as_ptr() as *const u8, self.glyphs_ptr,
@@ -177,17 +181,22 @@ impl GlyphSlotBuffers {
         n
     }
 
+    /// # Safety
+    /// Caller must ensure `device` is idle and owns all buffers/memories in `self`.
     unsafe fn destroy(&self, device: &ash::Device) {
-        device.unmap_memory(self.scene_mem);
-        device.destroy_buffer(self.scene_buf, None);
-        device.free_memory(self.scene_mem, None);
-        device.unmap_memory(self.glyphs_mem);
-        device.destroy_buffer(self.glyphs_buf, None);
-        device.free_memory(self.glyphs_mem, None);
-        device.destroy_buffer(self.instance_buf, None);
-        device.free_memory(self.instance_mem, None);
-        device.destroy_buffer(self.counter_buf, None);
-        device.free_memory(self.counter_mem, None);
+        // SAFETY: caller guarantees `device` is idle and owns these handles.
+        unsafe {
+            device.unmap_memory(self.scene_mem);
+            device.destroy_buffer(self.scene_buf, None);
+            device.free_memory(self.scene_mem, None);
+            device.unmap_memory(self.glyphs_mem);
+            device.destroy_buffer(self.glyphs_buf, None);
+            device.free_memory(self.glyphs_mem, None);
+            device.destroy_buffer(self.instance_buf, None);
+            device.free_memory(self.instance_mem, None);
+            device.destroy_buffer(self.counter_buf, None);
+            device.free_memory(self.counter_mem, None);
+        }
         /* Compute set lives in glyph_slot_pool, render set in
          * render_pool; both are reset/destroyed when the parent
          * OpFrameResources goes away. */
@@ -287,6 +296,7 @@ impl OpFrameResources {
         render_set_layout: vk::DescriptorSetLayout,
         max_instances:     u32,
     ) -> Result<Self> {
+        // SAFETY: `instance` owns `physical_device`.
         let mem_props = unsafe {
             instance.get_physical_device_memory_properties(physical_device)
         };
@@ -304,6 +314,7 @@ impl OpFrameResources {
             vk::BufferUsageFlags::STORAGE_BUFFER,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
+        // SAFETY: `scene_mem` is host-visible and at least `scene_size` bytes.
         let scene_ptr = unsafe {
             device.map_memory(scene_mem, 0, scene_size, vk::MemoryMapFlags::empty())?
         } as *mut u8;
@@ -323,6 +334,7 @@ impl OpFrameResources {
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
+        // SAFETY: `counter_mem` is host-visible and at least `counter_size` bytes.
         let counter_ptr = unsafe {
             device.map_memory(counter_mem, 0, counter_size, vk::MemoryMapFlags::empty())?
         } as *mut u8;
@@ -338,6 +350,7 @@ impl OpFrameResources {
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(1)
             .pool_sizes(&pool_sizes);
+        // SAFETY: `device` is valid and `pool_sizes` remains live for the call.
         let descriptor_pool = unsafe {
             device.create_descriptor_pool(&pool_info, None)
         }?;
@@ -346,6 +359,7 @@ impl OpFrameResources {
         let alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptor_pool)
             .set_layouts(&layouts);
+        // SAFETY: `descriptor_pool` and `set_layout` belong to `device` and `alloc` requests 1 set.
         let descriptor_set = unsafe { device.allocate_descriptor_sets(&alloc) }?[0];
 
         /* GlyphRun-only: allocate the per-frame glyphs storage
@@ -363,6 +377,7 @@ impl OpFrameResources {
                     vk::MemoryPropertyFlags::HOST_VISIBLE
                         | vk::MemoryPropertyFlags::HOST_COHERENT,
                 )?;
+                // SAFETY: `mem` is host-visible and at least `glyphs_size` bytes.
                 let ptr = unsafe {
                     device.map_memory(mem, 0, glyphs_size,
                         vk::MemoryMapFlags::empty())?
@@ -410,6 +425,7 @@ impl OpFrameResources {
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(&counter_info),
             ];
+            // SAFETY: `descriptor_set` and all 4 buffers belong to `device`.
             unsafe { device.update_descriptor_sets(&writes, &[]); }
         } else {
             let writes = [
@@ -426,6 +442,7 @@ impl OpFrameResources {
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(&counter_info),
             ];
+            // SAFETY: `descriptor_set` and all 3 buffers belong to `device`.
             unsafe { device.update_descriptor_sets(&writes, &[]); }
         }
 
@@ -435,6 +452,7 @@ impl OpFrameResources {
             vk::BufferUsageFlags::UNIFORM_BUFFER,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
+        // SAFETY: `screen_mem` is host-visible and at least 16 bytes.
         let screen_ptr = unsafe {
             device.map_memory(screen_mem, 0, 16, vk::MemoryMapFlags::empty())?
         } as *mut u8;
@@ -460,10 +478,12 @@ impl OpFrameResources {
                 ];
                 let info = vk::DescriptorPoolCreateInfo::default()
                     .max_sets(1).pool_sizes(&sizes);
+                // SAFETY: `device` is valid and `sizes` remains live for the call.
                 let pool = unsafe { device.create_descriptor_pool(&info, None) }?;
                 let layouts = [render_set_layout];
                 let alloc = vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(pool).set_layouts(&layouts);
+                // SAFETY: `pool` and `render_set_layout` belong to `device`.
                 let set = unsafe { device.allocate_descriptor_sets(&alloc) }?[0];
 
                 let r_inst = [vk::DescriptorBufferInfo {
@@ -482,6 +502,7 @@ impl OpFrameResources {
                         .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                         .buffer_info(&r_screen),
                 ];
+                // SAFETY: `set`, `instance_buf`, and `screen_buf` belong to `device`.
                 unsafe { device.update_descriptor_sets(&writes, &[]); }
                 (pool, Some(set), None, None)
             }
@@ -507,6 +528,7 @@ impl OpFrameResources {
                 ];
                 let info = vk::DescriptorPoolCreateInfo::default()
                     .max_sets(SLOT_CAP).pool_sizes(&sizes);
+                // SAFETY: `device` is valid and `sizes` remains live for the call.
                 let pool = unsafe { device.create_descriptor_pool(&info, None) }?;
 
                 /* One sampler shared across slots: linear filter, clamp
@@ -518,6 +540,7 @@ impl OpFrameResources {
                     .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                     .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                     .min_lod(0.0).max_lod(0.0);
+                // SAFETY: `device` is valid and `sampler_info` is self-contained.
                 let sampler = unsafe { device.create_sampler(&sampler_info, None) }?;
                 (pool, None, Some(sampler), Some(render_set_layout))
             }
@@ -534,6 +557,7 @@ impl OpFrameResources {
             }];
             let info = vk::DescriptorPoolCreateInfo::default()
                 .max_sets(SLOT_CAP).pool_sizes(&sizes);
+            // SAFETY: `device` is valid and `sizes` remains live for the call.
             Some(unsafe { device.create_descriptor_pool(&info, None) }?)
         } else {
             None
@@ -577,6 +601,7 @@ impl OpFrameResources {
         let layouts = [layout];
         let alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.render_pool).set_layouts(&layouts);
+        // SAFETY: `self.render_pool` and `layout` belong to `device`.
         let set = unsafe { device.allocate_descriptor_sets(&alloc) }?[0];
 
         let r_inst = [vk::DescriptorBufferInfo {
@@ -604,6 +629,7 @@ impl OpFrameResources {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&r_img),
         ];
+        // SAFETY: `set`, buffers, `sampler`, and `view` are valid on `device`.
         unsafe { device.update_descriptor_sets(&writes, &[]); }
         self.slot_descriptors.insert(slot_id, set);
         Ok(set)
@@ -668,6 +694,7 @@ impl OpFrameResources {
             vk::MemoryPropertyFlags::HOST_VISIBLE
                 | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
+        // SAFETY: `scene_mem` is host-visible and at least `scene_size` bytes.
         let scene_ptr = unsafe {
             device.map_memory(scene_mem, 0, scene_size,
                 vk::MemoryMapFlags::empty())?
@@ -679,6 +706,7 @@ impl OpFrameResources {
             vk::MemoryPropertyFlags::HOST_VISIBLE
                 | vk::MemoryPropertyFlags::HOST_COHERENT,
         )?;
+        // SAFETY: `glyphs_mem` is host-visible and at least `glyphs_size` bytes.
         let glyphs_ptr = unsafe {
             device.map_memory(glyphs_mem, 0, glyphs_size,
                 vk::MemoryMapFlags::empty())?
@@ -707,6 +735,7 @@ impl OpFrameResources {
         let layouts = [self.compute_set_layout];
         let alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool).set_layouts(&layouts);
+        // SAFETY: `pool` and `self.compute_set_layout` belong to `device`.
         let compute_set = unsafe { device.allocate_descriptor_sets(&alloc) }?[0];
 
         let scene_info   = [vk::DescriptorBufferInfo {
@@ -735,6 +764,7 @@ impl OpFrameResources {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&counter_info),
         ];
+        // SAFETY: `compute_set` and all 4 buffers belong to `device`.
         unsafe { device.update_descriptor_sets(&writes, &[]); }
 
         /* Render descriptor set: 1 storage (per-slot instance_buf) +
@@ -744,6 +774,7 @@ impl OpFrameResources {
         let r_layouts = [render_set_layout];
         let r_alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.render_pool).set_layouts(&r_layouts);
+        // SAFETY: `self.render_pool` and `render_set_layout` belong to `device`.
         let render_set = unsafe { device.allocate_descriptor_sets(&r_alloc) }?[0];
 
         let r_inst = [vk::DescriptorBufferInfo {
@@ -769,6 +800,7 @@ impl OpFrameResources {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&r_img),
         ];
+        // SAFETY: `render_set`, buffers, `sampler`, and `atlas_view` are valid on `device`.
         unsafe { device.update_descriptor_sets(&r_writes, &[]); }
 
         let slot = GlyphSlotBuffers {
@@ -785,6 +817,7 @@ impl OpFrameResources {
 
     /// Update the screen-size uniform. Call on resize and at startup.
     pub fn write_screen(&self, width: u32, height: u32) {
+        // SAFETY: `screen_ptr` is a persistently mapped 16-byte host-coherent buffer.
         unsafe {
             let p = self.screen_ptr as *mut [f32; 2];
             *p = [width as f32, height as f32];
@@ -819,6 +852,8 @@ impl OpFrameResources {
     fn write_raw(&self, src: *const u8, count: usize, item_bytes: usize) -> u32 {
         debug_assert_eq!(item_bytes as vk::DeviceSize, self.node_bytes);
         let n = count.min(self.max_instances as usize) as u32;
+        // SAFETY: `scene_ptr` is a live host-coherent mapping of `SCENE_HEADER_BYTES + max_instances * node_bytes`,
+        // and callers pass `src` from a slice of at least `count` items of size `item_bytes == node_bytes`.
         unsafe {
             let header = self.scene_ptr as *mut SceneHeader;
             (*header).node_count = n;
@@ -835,37 +870,45 @@ impl OpFrameResources {
     /// memory barrier from COMPUTE_SHADER → HOST has already executed
     /// (in practice: queue/fence wait completed since the dispatch).
     pub fn read_counter(&self) -> u32 {
+        // SAFETY: `counter_ptr` is a persistently mapped 4-byte host-coherent buffer and GPU writes have retired.
         unsafe { *(self.counter_ptr as *const u32) }
     }
 
+    /// Destroy all owned Vulkan resources.
+    ///
+    /// # Safety
+    /// Caller must ensure `device` is idle and owns all handles in `self`.
     pub unsafe fn destroy(&self, device: &ash::Device) {
-        for (_, slot) in self.glyph_slots.iter() {
-            slot.destroy(device);
+        // SAFETY: caller guarantees `device` is idle and owns these handles.
+        unsafe {
+            for (_, slot) in self.glyph_slots.iter() {
+                slot.destroy(device);
+            }
+            if let Some(pool) = self.glyph_slot_pool {
+                device.destroy_descriptor_pool(pool, None);
+            }
+            if let (Some(buf), Some(mem)) = (self.glyphs_buf, self.glyphs_mem) {
+                device.unmap_memory(mem);
+                device.destroy_buffer(buf, None);
+                device.free_memory(mem, None);
+            }
+            if let Some(s) = self.sampler {
+                device.destroy_sampler(s, None);
+            }
+            device.destroy_descriptor_pool(self.render_pool, None);
+            device.unmap_memory(self.screen_mem);
+            device.destroy_buffer(self.screen_buf, None);
+            device.free_memory(self.screen_mem, None);
+            device.destroy_descriptor_pool(self.descriptor_pool, None);
+            device.unmap_memory(self.counter_mem);
+            device.destroy_buffer(self.counter_buf, None);
+            device.free_memory(self.counter_mem, None);
+            device.destroy_buffer(self.instance_buf, None);
+            device.free_memory(self.instance_mem, None);
+            device.unmap_memory(self.scene_mem);
+            device.destroy_buffer(self.scene_buf, None);
+            device.free_memory(self.scene_mem, None);
         }
-        if let Some(pool) = self.glyph_slot_pool {
-            device.destroy_descriptor_pool(pool, None);
-        }
-        if let (Some(buf), Some(mem)) = (self.glyphs_buf, self.glyphs_mem) {
-            device.unmap_memory(mem);
-            device.destroy_buffer(buf, None);
-            device.free_memory(mem, None);
-        }
-        if let Some(s) = self.sampler {
-            device.destroy_sampler(s, None);
-        }
-        device.destroy_descriptor_pool(self.render_pool, None);
-        device.unmap_memory(self.screen_mem);
-        device.destroy_buffer(self.screen_buf, None);
-        device.free_memory(self.screen_mem, None);
-        device.destroy_descriptor_pool(self.descriptor_pool, None);
-        device.unmap_memory(self.counter_mem);
-        device.destroy_buffer(self.counter_buf, None);
-        device.free_memory(self.counter_mem, None);
-        device.destroy_buffer(self.instance_buf, None);
-        device.free_memory(self.instance_mem, None);
-        device.unmap_memory(self.scene_mem);
-        device.destroy_buffer(self.scene_buf, None);
-        device.free_memory(self.scene_mem, None);
     }
 }
 
@@ -883,13 +926,17 @@ fn create_buffer(
     let info = vk::BufferCreateInfo::default()
         .size(size).usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    // SAFETY: `device` is valid and `info` is self-contained.
     let buf = unsafe { device.create_buffer(&info, None) }
         .context("create_buffer")?;
+    // SAFETY: `buf` was created on `device`.
     let req = unsafe { device.get_buffer_memory_requirements(buf) };
     let mem_type = find_memory_type(mem_props, req.memory_type_bits, props)?;
     let alloc = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size).memory_type_index(mem_type);
+    // SAFETY: `device` is valid and `alloc` satisfies `req`.
     let mem = unsafe { device.allocate_memory(&alloc, None) }?;
+    // SAFETY: `buf` and `mem` belong to `device` and satisfy alignment/size.
     unsafe { device.bind_buffer_memory(buf, mem, 0) }?;
     Ok((buf, mem))
 }

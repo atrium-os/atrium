@@ -6,6 +6,8 @@
 //! Artifex itself holds no compilers and reaches nothing the workspace
 //! doesn't.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod assets;
 pub mod assist;
 pub mod composition;

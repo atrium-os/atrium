@@ -176,7 +176,7 @@ impl Launcher for Jailed {
         let uid = self.take()?;
         let (ours, theirs) = UnixStream::pair()?;
         let err = io::stderr();
-        let rctl = self.rctl.then(|| RctlLimits { memoryuse_mb: Some(BROWSE_MEMORY_MB), pcpu: Some(25) });
+        let rctl = self.rctl.then(|| RctlLimits { memoryuse_mb: Some(BROWSE_MEMORY_MB), pcpu: Some(25), ..Default::default() });
         let r = self.start(uid, BROWSE_EXEC, args, NetworkConfig::Disable, "renderer", [theirs.as_fd(), theirs.as_fd(), err.as_fd()], rctl, false);
         drop(theirs);
         match r {
@@ -192,7 +192,7 @@ impl Launcher for Jailed {
         let uid = self.take()?;
         let (ours, theirs) = UnixStream::pair()?;
         let err = io::stderr();
-        let rctl = self.rctl.then(|| RctlLimits { memoryuse_mb: Some(RENDER_MEMORY_MB), pcpu: Some(100) });
+        let rctl = self.rctl.then(|| RctlLimits { memoryuse_mb: Some(RENDER_MEMORY_MB), pcpu: Some(100), ..Default::default() });
         let r = self.start(uid, RENDER_EXEC, args, NetworkConfig::Disable, "renderer", [pdf.as_fd(), theirs.as_fd(), err.as_fd()], rctl, false);
         drop(theirs);
         drop(pdf);

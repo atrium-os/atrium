@@ -94,15 +94,18 @@ unsafe fn picture<'a>(raw: &RawPicture, max_w: u32, max_h: u32) -> Result<Pictur
     let mut strides = [0usize; 3];
     for i in 0..planes {
         let (pw, ph) = if i == 0 { (w, h) } else { (cw, ch) };
-        let row = pw as usize * bps;
+        let row = (pw as usize).checked_mul(bps).ok_or(Error::Decode)?;
         let stride = raw.stride[i];
         if raw.plane[i].is_null() || stride < row as isize {
             return Err(Error::Decode);
         }
         let len = (stride as usize).checked_mul(ph as usize - 1).and_then(|x| x.checked_add(row)).ok_or(Error::Decode)?;
+        if len > isize::MAX as usize {
+            return Err(Error::Decode);
+        }
         // SAFETY: the decoder owns a plane of at least `stride * rows` bytes
         // (both libraries allocate whole strided rows), valid until its next
-        // call; `len` never exceeds that.
+        // call; `len` never exceeds that and fits in `isize::MAX`.
         out[i] = unsafe { std::slice::from_raw_parts(raw.plane[i], len) };
         strides[i] = stride as usize;
     }
@@ -249,7 +252,12 @@ impl Opus {
         let mut ch: c_int = 0;
         // SAFETY: live slice; the shim validates it.
         let h = unsafe { atr_opus_new(head.as_ptr(), head.len(), &mut ch) };
-        if h.is_null() || !(1..=8).contains(&ch) {
+        if h.is_null() {
+            return Err(Error::Unsupported);
+        }
+        if !(1..=8).contains(&ch) {
+            // SAFETY: `h` was returned non-null by `atr_opus_new` and is freed on rejection.
+            unsafe { atr_opus_free(h) };
             return Err(Error::Unsupported);
         }
         Ok(Opus { h, channels: ch as u16 })
@@ -258,7 +266,11 @@ impl Opus {
         self.channels
     }
     pub fn decode(&mut self, pkt: &[u8], out: &mut Vec<f32>) -> Result<usize> {
-        decode_into(out, self.channels, |p, cap| unsafe { atr_opus_decode(self.h, pkt.as_ptr(), pkt.len(), p, cap) })
+        decode_into(out, self.channels, |p, cap| {
+            // SAFETY: `self.h` is live, `pkt` is a live slice, and `decode_into` allocated
+            // `cap * self.channels` writable `f32` elements at `p`.
+            unsafe { atr_opus_decode(self.h, pkt.as_ptr(), pkt.len(), p, cap) }
+        })
     }
     pub fn reset(&mut self) {
         // SAFETY: live handle.
@@ -290,6 +302,11 @@ impl Vorbis {
         if h.is_null() {
             return Err(Error::Unsupported);
         }
+        if !(1..=8).contains(&ch) || rate <= 0 {
+            // SAFETY: `h` was returned non-null by `atr_vorbis_new` and is freed on rejection.
+            unsafe { atr_vorbis_free(h) };
+            return Err(Error::Unsupported);
+        }
         Ok(Vorbis { h, rate: rate as u32, channels: ch as u16 })
     }
     pub fn rate(&self) -> u32 {
@@ -302,7 +319,11 @@ impl Vorbis {
         if pkt.is_empty() {
             return Ok(0);
         }
-        decode_into(out, self.channels, |p, cap| unsafe { atr_vorbis_decode(self.h, pkt.as_ptr(), pkt.len(), p, cap) })
+        decode_into(out, self.channels, |p, cap| {
+            // SAFETY: `self.h` is live, `pkt` is a live slice, and `decode_into` allocated
+            // `cap * self.channels` writable `f32` elements at `p`.
+            unsafe { atr_vorbis_decode(self.h, pkt.as_ptr(), pkt.len(), p, cap) }
+        })
     }
     pub fn reset(&mut self) {
         // SAFETY: live handle.
@@ -321,8 +342,9 @@ impl Drop for Vorbis {
 /// keep only what it wrote.
 fn decode_into(out: &mut Vec<f32>, channels: u16, f: impl FnOnce(*mut f32, c_int) -> c_int) -> Result<usize> {
     let start = out.len();
-    let room = MAX_PACKET_FRAMES * channels as usize;
-    out.resize(start + room, 0.0);
+    let room = MAX_PACKET_FRAMES.checked_mul(channels as usize).ok_or(Error::NoMemory)?;
+    let new_len = start.checked_add(room).ok_or(Error::NoMemory)?;
+    out.resize(new_len, 0.0);
     let n = f(out[start..].as_mut_ptr(), MAX_PACKET_FRAMES as c_int);
     if n < 0 {
         out.truncate(start);

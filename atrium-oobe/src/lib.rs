@@ -2,6 +2,8 @@
 //! 15 s Trusted GPU Trial Sheet, and RC-Stage GPU Boot Decision CLI
 //! (`docs/spec/conditor.md` §4.3 & §6.2).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod boot_decide;
 pub mod cli;
 pub mod first_boot;

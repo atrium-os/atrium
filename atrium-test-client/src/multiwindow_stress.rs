@@ -16,6 +16,8 @@
 //! Defaults: /tmp/frescod.sock, N=5, SWITCH_HZ=1 (active window
 //! cycles once per second).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::{RectParams, WindowHints};
 

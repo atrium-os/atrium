@@ -15,6 +15,8 @@
 //!
 //! Usage: tactus-console [--socket PATH] [--tty /dev/ttyv0] [--keyboard atkbd0]
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 

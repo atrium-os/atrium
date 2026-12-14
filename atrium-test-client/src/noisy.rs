@@ -16,6 +16,8 @@
 //! Each prints one `noisy: ...` summary line at the end; `nodes` and
 //! `fills` also print every refusal they are told about.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::{Connection, Event};
 use fresco_protocol::{fill_verb as v, FillPaint, FillParams, GroupParams, RectParams, WindowHints};
 use std::time::{Duration, Instant};

@@ -38,10 +38,17 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// Destroy the image view, image, and backing memory.
+    ///
+    /// # Safety
+    /// Caller must ensure `device` is idle and owns these Vulkan handles.
     pub unsafe fn destroy(&self, device: &ash::Device) {
-        device.destroy_image_view(self.view, None);
-        device.destroy_image(self.image, None);
-        device.free_memory(self.memory, None);
+        // SAFETY: caller guarantees `device` is idle and owns these handles.
+        unsafe {
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
     }
 }
 
@@ -89,6 +96,7 @@ pub fn upload_texture(
     height:          u32,
     format:          vk::Format,
 ) -> Result<Texture> {
+    // SAFETY: `instance` owns `physical_device`.
     let device_mem_props = unsafe {
         instance.get_physical_device_memory_properties(physical_device)
     };
@@ -102,6 +110,7 @@ pub fn upload_texture(
         vk::BufferUsageFlags::TRANSFER_SRC,
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
     )?;
+    // SAFETY: `staging_mem` is host-visible and at least `staging_size` bytes; unmapped before submit.
     unsafe {
         let p = device.map_memory(staging_mem, 0, staging_size,
             vk::MemoryMapFlags::empty())?;
@@ -121,8 +130,10 @@ pub fn upload_texture(
         .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
+    // SAFETY: `device` is valid and `image_info` is a self-contained create info.
     let image = unsafe { device.create_image(&image_info, None) }?;
 
+    // SAFETY: `image` was created on `device`.
     let req = unsafe { device.get_image_memory_requirements(image) };
     let mem_type = find_memory_type(
         &device_mem_props, req.memory_type_bits,
@@ -130,7 +141,9 @@ pub fn upload_texture(
     )?;
     let alloc = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size).memory_type_index(mem_type);
+    // SAFETY: `device` is valid and `alloc` satisfies `req`.
     let memory = unsafe { device.allocate_memory(&alloc, None) }?;
+    // SAFETY: `image` and `memory` belong to `device` and satisfy alignment/size.
     unsafe { device.bind_image_memory(image, memory, 0) }?;
 
     /* 3. Record + submit transfer + transition. */
@@ -138,7 +151,9 @@ pub fn upload_texture(
         .command_pool(cmd_pool)
         .level(vk::CommandBufferLevel::PRIMARY)
         .command_buffer_count(1);
+    // SAFETY: `cmd_pool` belongs to `device`.
     let cb = unsafe { device.allocate_command_buffers(&cb_alloc) }?[0];
+    // SAFETY: `cb`, `staging_buf`, and `image` belong to `device`; we wait for `queue` idle before freeing staging resources.
     unsafe {
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -213,6 +228,7 @@ pub fn upload_texture(
         .view_type(vk::ImageViewType::TYPE_2D)
         .format(format)
         .subresource_range(image_subresource());
+    // SAFETY: `image` is a live 2D image on `device` with matching `format`.
     let view = unsafe { device.create_image_view(&view_info, None) }?;
 
     Ok(Texture { image, view, memory, width, height, format })
@@ -236,6 +252,7 @@ pub fn upload_texture_region(
     width:           u32,
     height:          u32,
 ) -> Result<()> {
+    // SAFETY: `instance` owns `physical_device`.
     let device_mem_props = unsafe {
         instance.get_physical_device_memory_properties(physical_device)
     };
@@ -245,6 +262,7 @@ pub fn upload_texture_region(
         vk::BufferUsageFlags::TRANSFER_SRC,
         vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
     )?;
+    // SAFETY: `staging_mem` is host-visible and at least `staging_size` bytes; unmapped before submit.
     unsafe {
         let p = device.map_memory(staging_mem, 0, staging_size,
             vk::MemoryMapFlags::empty())?;
@@ -256,7 +274,9 @@ pub fn upload_texture_region(
         .command_pool(cmd_pool)
         .level(vk::CommandBufferLevel::PRIMARY)
         .command_buffer_count(1);
+    // SAFETY: `cmd_pool` belongs to `device`.
     let cb = unsafe { device.allocate_command_buffers(&cb_alloc) }?[0];
+    // SAFETY: `cb`, `staging_buf`, and `image` belong to `device`; we wait for `queue` idle before freeing staging resources.
     unsafe {
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -341,12 +361,16 @@ fn create_buffer(
         .size(size)
         .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    // SAFETY: `device` is valid and `info` is self-contained.
     let buf = unsafe { device.create_buffer(&info, None) }?;
+    // SAFETY: `buf` was created on `device`.
     let req = unsafe { device.get_buffer_memory_requirements(buf) };
     let mem_type = find_memory_type(mem_props, req.memory_type_bits, props)?;
     let alloc = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size).memory_type_index(mem_type);
+    // SAFETY: `device` is valid and `alloc` satisfies `req`.
     let mem = unsafe { device.allocate_memory(&alloc, None) }?;
+    // SAFETY: `buf` and `mem` belong to `device` and satisfy alignment/size.
     unsafe { device.bind_buffer_memory(buf, mem, 0) }?;
     Ok((buf, mem))
 }

@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! mkfs-tessera — format a file (or block device) as a Tessera volume.
 //!
 //! USAGE:
@@ -241,6 +243,7 @@ fn run() -> Result<(), String> {
         }
         let kid = args.key_id.unwrap_or([0u8; 16]);
         let mut sk_err: std::os::raw::c_int = 0;
+        // SAFETY: `vk` is 32 bytes, `uuid` and `kid` are 16 bytes, and `&mut sk_err` is valid.
         let seal = unsafe {
             tessera_seal_keys_make(args.suite, vk.as_ptr(), uuid.as_ptr(), kid.as_ptr(), &mut sk_err)
         };
@@ -252,12 +255,15 @@ fn run() -> Result<(), String> {
             return Err(format!("tessera_seal_keys_make failed: errno={sk_err}"));
         }
         let extra = if args.key_groups { TESSERA_INCOMPAT_KEY_GROUPS } else { 0 };
+        // SAFETY: `io`, `opts`, and non-null `seal` are valid for the format call.
         let r = unsafe { tessera_volume_format_sealed_opts(&io, &opts, seal, extra) };
+        // SAFETY: `seal` is a valid seal-keys handle consumed by free.
         unsafe { tessera_volume_seal_keys_free(seal) };
         if r != 0 {
             return Err(format!("tessera_volume_format_sealed_opts failed: errno={r}"));
         }
     } else {
+        // SAFETY: `io` points to live `ctx` and `opts` (with any seed pointers) outlives the call.
         let r = unsafe { tessera_volume_format(&io, &opts) };
         if r != 0 {
             return Err(format!("tessera_volume_format failed: errno={r}"));

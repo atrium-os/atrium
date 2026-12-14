@@ -31,6 +31,7 @@ pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
     let fd = stream.as_raw_fd();
     let mut pid: libc::pid_t = 0;
     let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `fd` is a connected local socket descriptor and `pid`/`len` are valid stack out-parameters for `LOCAL_PEERPID`.
     let r = unsafe {
         libc::getsockopt(
             fd,
@@ -40,7 +41,7 @@ pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
             &mut len,
         )
     };
-    if r == 0 && pid > 0 {
+    if r == 0 && len == std::mem::size_of::<libc::pid_t>() as libc::socklen_t && pid > 0 {
         Some(pid)
     } else {
         None
@@ -52,6 +53,7 @@ pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
 pub fn pid_executable_path(pid: i32) -> Option<PathBuf> {
     // Apple's PROC_PIDPATHINFO_MAXSIZE = 4096.
     let mut buf = vec![0u8; 4096];
+    // SAFETY: `buf` is a writable 4096-byte buffer matching `buf.len() as u32` (`PROC_PIDPATHINFO_MAXSIZE`).
     let n = unsafe {
         libc::proc_pidpath(
             pid,
@@ -59,7 +61,7 @@ pub fn pid_executable_path(pid: i32) -> Option<PathBuf> {
             buf.len() as u32,
         )
     };
-    if n <= 0 {
+    if n <= 0 || (n as usize) > buf.len() {
         return None;
     }
     buf.truncate(n as usize);

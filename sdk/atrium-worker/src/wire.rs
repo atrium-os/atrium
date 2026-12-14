@@ -11,19 +11,30 @@ pub const CAPSICUM_ENV: &str = "ATRIUM_WORKER_CAPSICUM";
 
 /// `data` (at least a byte) with `fds` in one sendmsg.
 pub fn send_with_fds(s: &UnixStream, fds: &[RawFd], data: &[u8]) -> io::Result<()> {
+    let fds_bytes = fds
+        .len()
+        .checked_mul(mem::size_of::<RawFd>())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "too many descriptors"))?;
     let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
-    let space = unsafe { libc::CMSG_SPACE((fds.len() * mem::size_of::<RawFd>()) as u32) } as usize;
-    let mut buf = vec![0u8; space];
+    // SAFETY: `CMSG_SPACE` is a pure size calculation on a `u32` byte count.
+    let space = unsafe { libc::CMSG_SPACE(fds_bytes) } as usize;
+    let mut buf = vec![0u64; space.div_ceil(mem::size_of::<u64>()).max(1)];
+    // SAFETY: `libc::msghdr` is a plain C struct valid when zero-initialized.
     let mut msg: libc::msghdr = unsafe { mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = buf.as_mut_ptr() as *mut _;
     msg.msg_controllen = space as _;
+    // SAFETY: `msg_iov` points to `iov` (`data`) and `msg_control` points to `u64`-aligned `buf` of `space` bytes; all outlive `sendmsg`.
     unsafe {
         let c = libc::CMSG_FIRSTHDR(&msg);
+        if c.is_null() {
+            return Err(io::Error::other("CMSG_FIRSTHDR returned null"));
+        }
         (*c).cmsg_level = libc::SOL_SOCKET;
         (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN((fds.len() * mem::size_of::<RawFd>()) as u32) as _;
+        (*c).cmsg_len = libc::CMSG_LEN(fds_bytes) as _;
         std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c) as *mut RawFd, fds.len());
         let n = libc::sendmsg(s.as_raw_fd(), &msg, flags());
         if n < 0 { return Err(io::Error::last_os_error()) }
@@ -37,6 +48,60 @@ fn flags() -> libc::c_int { libc::MSG_NOSIGNAL }
 #[cfg(not(target_os = "linux"))]
 fn flags() -> libc::c_int { 0 }
 
+/// Parse `SCM_RIGHTS` file descriptors from a `recvmsg` control buffer.
+///
+/// # Safety
+/// `msg.msg_control` must either be null or point into `cbuf` with
+/// `msg.msg_controllen as usize <= mem::size_of_val(cbuf)`.
+unsafe fn parse_rights_from_msg(msg: &libc::msghdr, cbuf: &[u64]) -> io::Result<Option<File>> {
+    let mut file: Option<File> = None;
+    let buf_start = cbuf.as_ptr() as usize;
+    let buf_end = buf_start.saturating_add(mem::size_of_val(cbuf));
+    // SAFETY: `CMSG_LEN(0)` is a pure header-size calculation.
+    let hdr_min = unsafe { libc::CMSG_LEN(0) } as usize;
+
+    // SAFETY: caller guarantees `msg.msg_control` is null or valid within `cbuf`.
+    let mut c = unsafe { libc::CMSG_FIRSTHDR(msg) };
+    while !c.is_null() {
+        let c_addr = c as usize;
+        if c_addr < buf_start || c_addr > buf_end || buf_end - c_addr < mem::size_of::<libc::cmsghdr>() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "control header out of bounds"));
+        }
+        // SAFETY: `c` is within `cbuf` and `cbuf` is `u64`-aligned (>= `cmsghdr` alignment).
+        let hdr = unsafe { &*c };
+        let cmsg_len = hdr.cmsg_len as usize;
+        if cmsg_len < hdr_min || cmsg_len > buf_end - c_addr {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid cmsg_len"));
+        }
+        if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SCM_RIGHTS {
+            let payload_len = cmsg_len - hdr_min;
+            // SAFETY: `c` is a valid control header within `cbuf`.
+            let data_ptr = unsafe { libc::CMSG_DATA(c) } as usize;
+            if data_ptr < c_addr || data_ptr > c_addr + cmsg_len {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "cmsg data out of bounds"));
+            }
+            let avail = (c_addr + cmsg_len) - data_ptr;
+            let count = payload_len.min(avail) / mem::size_of::<RawFd>();
+            let p = data_ptr as *const RawFd;
+            for i in 0..count {
+                // SAFETY: `i < count` keeps `p.add(i)` inside `[data_ptr, c_addr + cmsg_len] <= buf_end`.
+                let raw_fd = unsafe { std::ptr::read_unaligned(p.add(i)) };
+                // SAFETY: `raw_fd` was received from the kernel via `SCM_RIGHTS`; wrap it so any extras close on drop.
+                let f = unsafe { File::from_raw_fd(raw_fd) };
+                if file.is_none() {
+                    file = Some(f);
+                }
+            }
+        }
+        // SAFETY: `msg` and `c` are valid within `cbuf`.
+        c = unsafe { libc::CMSG_NXTHDR(msg, c) };
+    }
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "control message truncated (MSG_CTRUNC)"));
+    }
+    Ok(file)
+}
+
 /// Read exactly `buf.len()` bytes; any descriptors that ride with them are
 /// returned (at most one is kept: more is the peer's error).
 fn recv_exact(s: &UnixStream, buf: &mut [u8]) -> io::Result<Option<File>> {
@@ -44,31 +109,26 @@ fn recv_exact(s: &UnixStream, buf: &mut [u8]) -> io::Result<Option<File>> {
     let mut file = None;
     while got < buf.len() {
         let mut iov = libc::iovec { iov_base: buf[got..].as_mut_ptr() as *mut _, iov_len: buf.len() - got };
+        // SAFETY: `CMSG_SPACE` is a pure size calculation.
         let space = unsafe { libc::CMSG_SPACE((4 * mem::size_of::<RawFd>()) as u32) } as usize;
-        let mut cbuf = vec![0u8; space];
+        let mut cbuf = vec![0u64; space.div_ceil(mem::size_of::<u64>()).max(1)];
+        // SAFETY: `libc::msghdr` is valid when zero-initialized.
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cbuf.as_mut_ptr() as *mut _;
         msg.msg_controllen = space as _;
+        // SAFETY: `s` is a connected socket and `msg` points into `iov` (`buf`) and `cbuf` (`space` bytes).
         let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, cmsg_cloexec()) };
         if n < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted { continue }
             return Err(e);
         }
-        unsafe {
-            let mut c = libc::CMSG_FIRSTHDR(&msg);
-            while !c.is_null() {
-                if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                    let len = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
-                    let p = libc::CMSG_DATA(c) as *const RawFd;
-                    for i in 0..len / mem::size_of::<RawFd>() {
-                        let f = File::from_raw_fd(*p.add(i));
-                        if file.is_none() { file = Some(f) }
-                    }
-                }
-                c = libc::CMSG_NXTHDR(&msg, c);
+        // SAFETY: `msg.msg_control` points into `cbuf` with `msg_controllen <= mem::size_of_val(&cbuf)`.
+        if let Some(f) = unsafe { parse_rights_from_msg(&msg, &cbuf) }? {
+            if file.is_none() {
+                file = Some(f);
             }
         }
         if n == 0 {
@@ -99,6 +159,7 @@ pub fn send_call(s: &UnixStream, frame: &[u8], fd: Option<RawFd>) -> io::Result<
 
 fn write_all(s: &UnixStream, mut b: &[u8]) -> io::Result<()> {
     while !b.is_empty() {
+        // SAFETY: `s` is a live Unix socket fd and `b` is a readable slice of `b.len()` bytes.
         let n = unsafe { libc::send(s.as_raw_fd(), b.as_ptr() as *const _, b.len(), flags()) };
         if n < 0 {
             let e = io::Error::last_os_error();
@@ -157,8 +218,9 @@ where F: FnMut(&[u8], Option<File>) -> Result<Vec<u8>, String> {
             Ok(frame) => (0u8, frame),
             Err(why) => (1u8, why.into_bytes()),
         };
+        let out_len = u32::try_from(out.len()).map_err(|_| io::Error::other("answer too large"))?;
         let mut head = [status, 0, 0, 0, 0];
-        head[1..].copy_from_slice(&(out.len() as u32).to_le_bytes());
+        head[1..].copy_from_slice(&out_len.to_le_bytes());
         s.write_all(&head)?;
         s.write_all(&out)?;
     }
@@ -167,6 +229,7 @@ where F: FnMut(&[u8], Option<File>) -> Result<Vec<u8>, String> {
 #[cfg(target_os = "freebsd")]
 pub fn cap_enter() -> io::Result<()> {
     extern "C" { fn cap_enter() -> libc::c_int; }
+    // SAFETY: `cap_enter(2)` takes no arguments and enters Capsicum capability mode.
     if unsafe { cap_enter() } != 0 { return Err(io::Error::last_os_error()) }
     Ok(())
 }
@@ -174,4 +237,62 @@ pub fn cap_enter() -> io::Result<()> {
 #[cfg(not(target_os = "freebsd"))]
 pub fn cap_enter() -> io::Result<()> {
     Err(io::Error::other("capability mode is FreeBSD's (Capsicum)"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rights_rejects_short_cmsg_len_and_overflow_without_underflow() {
+        // SAFETY: `CMSG_SPACE` is a pure size computation.
+        let space = unsafe { libc::CMSG_SPACE(mem::size_of::<RawFd>() as u32) } as usize;
+        let mut cbuf = vec![0u64; space.div_ceil(mem::size_of::<u64>()).max(1)];
+        // SAFETY: zeroed `msghdr` is valid.
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        msg.msg_control = cbuf.as_mut_ptr() as *mut _;
+        msg.msg_controllen = space as _;
+
+        // 1. cmsg_len smaller than CMSG_LEN(0) must error cleanly instead of underflowing.
+        // SAFETY: `msg_control` points to `u64`-aligned `cbuf` of `space` bytes.
+        unsafe {
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            assert!(!c.is_null());
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = 1;
+        }
+        // SAFETY: `msg` points into `cbuf` with `msg_controllen <= size_of_val(&cbuf)`.
+        let err = unsafe { parse_rights_from_msg(&msg, &cbuf) }.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 2. cmsg_len exceeding buffer must error cleanly instead of reading OOB.
+        // SAFETY: `msg_control` points into `cbuf`.
+        unsafe {
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_len = (space + 64) as _;
+        }
+        // SAFETY: `msg` points into `cbuf` with `msg_controllen <= size_of_val(&cbuf)`.
+        let err = unsafe { parse_rights_from_msg(&msg, &cbuf) }.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 3. MSG_CTRUNC must be rejected.
+        msg.msg_controllen = 0;
+        msg.msg_control = std::ptr::null_mut();
+        msg.msg_flags = libc::MSG_CTRUNC;
+        // SAFETY: null `msg_control` with `controllen == 0`.
+        let err = unsafe { parse_rights_from_msg(&msg, &cbuf) }.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn recv_exact_rejects_msg_ctrunc_when_peer_sends_too_many_fds() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let (f, _keep) = UnixStream::pair().unwrap();
+        let fds = [f.as_raw_fd(); 8];
+        send_with_fds(&tx, &fds, b"hello").unwrap();
+        let mut buf = [0u8; 5];
+        let err = recv_exact(&rx, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

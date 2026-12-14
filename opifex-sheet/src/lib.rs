@@ -7,6 +7,8 @@
 //! frescod has counted it (`PROMPT`). opifexd then installs the release the
 //! sheet showed, for that person, and nothing else.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod sheet;
 pub mod view;
 

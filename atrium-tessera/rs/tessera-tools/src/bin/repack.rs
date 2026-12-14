@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! tessera-repack — offline, CRASH-SAFE meta-reserve recovery.
 //!
 //! The metadata-reserve bump pointer only ever advances: under sustained
@@ -48,6 +50,7 @@ fn read_tree(io: &tessera_block_io_t, root: u64, kind: u8, ksz: u32, vsz: u32)
 {
     if root == 0 { return Ok(Vec::new()); }
     let mut out = Vec::new();
+    // SAFETY: `io` points to a valid `DiskCtx`; tree and cursor are freed before returning.
     unsafe {
         let t = tessera_btree_open(io, root, kind, ksz, vsz);
         if t.is_null() { return Err(format!("open tree kind={kind} root={root}")); }
@@ -71,6 +74,8 @@ fn read_tree(io: &tessera_block_io_t, root: u64, kind: u8, ksz: u32, vsz: u32)
 
 /// Collect every node sector of a b-tree (internal + leaf) into `out`.
 extern "C" fn collect_cb(ctx: *mut std::ffi::c_void, sector: u64) -> i32 {
+    if ctx.is_null() { return -1; }
+    // SAFETY: `ctx` is a valid non-null `*mut Vec<u64>` passed to `tessera_btree_walk_nodes`.
     unsafe { (*(ctx as *mut Vec<u64>)).push(sector); }
     0
 }
@@ -78,6 +83,7 @@ fn live_nodes(io: &tessera_block_io_t, root: u64, kind: u8, ksz: u32, vsz: u32,
     out: &mut Vec<u64>) -> Result<(), String>
 {
     if root == 0 { return Ok(()); }
+    // SAFETY: `io` points to a valid `DiskCtx` and `out` outlives the synchronous `walk_nodes` call.
     unsafe {
         let t = tessera_btree_open(io, root, kind, ksz, vsz);
         if t.is_null() { return Err(format!("open tree kind={kind} root={root}")); }
@@ -97,6 +103,7 @@ fn write_tree(io: &tessera_block_io_t, existed: bool, kind: u8, ksz: u32, vsz: u
     entries: &[(Vec<u8>, Vec<u8>)]) -> Result<u64, String>
 {
     if !existed { return Ok(0); }
+    // SAFETY: `io` points to a valid `DiskCtx`; `keys`/`vals` hold `n` contiguous entries of `ksz`/`vsz`.
     unsafe {
         let mut root: u64 = 0;
         let t = tessera_btree_create(io, kind, ksz, vsz, &mut root);
@@ -154,12 +161,14 @@ struct Built { inode: u64, pack: u64, free: u64, quota: u64, dead: u64, bump: u6
 fn build_all(io: &tessera_block_io_t, ctxp: *mut DiskCtx, start: u64, cap: u64, t: &Trees)
     -> Result<Built, String>
 {
+    // SAFETY: `ctxp` is derived from `io.ctx` with no live `&mut DiskCtx` alias.
     unsafe { (*ctxp).bump.set(start); (*ctxp).bump_max = cap; }
     let inode = write_tree(io, t.existed.0, TESSERA_BTREE_KIND_INODE,   4,  TESSERA_INODE_RECORD_SIZE,   &t.inodes)?;
     let pack  = write_tree(io, t.existed.1, TESSERA_BTREE_KIND_PACK_REG, 16, TESSERA_REGISTRY_ENTRY_SIZE, &t.packs)?;
     let free  = write_tree(io, t.existed.2, TESSERA_BTREE_KIND_FREE_EXT, 8,  8,                           &t.frees)?;
     let quota = write_tree(io, t.existed.3, TESSERA_BTREE_KIND_QUOTA,    8,  128,                         &t.quotas)?;
     let dead  = write_tree(io, t.existed.4, TESSERA_BTREE_KIND_DEAD_EXT, 8,  24,                          &t.deads)?;
+    // SAFETY: `ctxp` is derived from `io.ctx` with no live `&mut DiskCtx` alias.
     let bump = unsafe { (*ctxp).bump.get() };
     Ok(Built { inode, pack, free, quota, dead, bump })
 }
@@ -171,8 +180,10 @@ fn build_one(io: &tessera_block_io_t, ctxp: *mut DiskCtx, start: u64, cap: u64,
     existed: bool, kind: u8, ksz: u32, vsz: u32, entries: &[(Vec<u8>, Vec<u8>)])
     -> Result<(u64, u64), String>
 {
+    // SAFETY: `ctxp` is derived from `io.ctx` with no live `&mut DiskCtx` alias.
     unsafe { (*ctxp).bump.set(start); (*ctxp).bump_max = cap; }
     let root = write_tree(io, existed, kind, ksz, vsz, entries)?;
+    // SAFETY: `ctxp` is derived from `io.ctx` with no live `&mut DiskCtx` alias.
     let frontier = unsafe { (*ctxp).bump.get() };
     Ok((root, frontier))
 }
@@ -186,12 +197,15 @@ fn build_one_gaps(io: &tessera_block_io_t, ctxp: *mut DiskCtx, gaps: &[(u64, u64
     cur_bump: u64, existed: bool, kind: u8, ksz: u32, vsz: u32,
     entries: &[(Vec<u8>, Vec<u8>)]) -> Result<(u64, u64), String>
 {
+    // SAFETY: `ctxp` is derived from `io.ctx` with no live `&mut DiskCtx` alias; `gaps` borrow ends before `write_tree`.
     unsafe {
         (*ctxp).bump.set(cur_bump);
         *(*ctxp).gaps.borrow_mut() = gaps.to_vec();
     }
     let r = write_tree(io, existed, kind, ksz, vsz, entries);
+    // SAFETY: `ctxp` is derived from `io.ctx` with no live `&mut DiskCtx` alias.
     let frontier = unsafe { (*ctxp).bump.get() };
+    // SAFETY: `ctxp` is derived from `io.ctx` with no live `&mut DiskCtx` alias.
     unsafe { (*ctxp).gaps.borrow_mut().clear(); }
     r.map(|root| (root, frontier))
 }
@@ -237,6 +251,7 @@ fn commit(v: *mut tessera_volume_t, io: &tessera_block_io_t, b: &Built, next_ino
     };
     let mut flags = TESSERA_COMMIT_DEAD_EXTENT;
     if bump_exact { flags |= TESSERA_COMMIT_BUMP_EXACT; }
+    // SAFETY: `v` is an open volume handle and `&roots` is valid.
     let rc = unsafe { tessera_volume_commit_roots_ex(v, &roots, flags) };
     if rc != 0 { return Err(format!("commit_roots rc={rc}")); }
     /*
@@ -247,9 +262,12 @@ fn commit(v: *mut tessera_volume_t, io: &tessera_block_io_t, b: &Built, next_ino
      * into sectors this repack recycled. For inode 2 that costs the entire
      * namespace. Format the ring: the committed SB is authoritative.
      */
+    // SAFETY: `v` is an open volume handle.
     let start = unsafe { tessera_volume_journal_start(v) };
+    // SAFETY: `v` is an open volume handle.
     let jlen  = unsafe { tessera_volume_journal_length(v) };
     if start != 0 && jlen != 0 {
+        // SAFETY: `io` points to live `DiskCtx` for the journal format.
         let jrc = unsafe { tessera_journal_format(io, start, jlen) };
         if jrc != 0 {
             eprintln!("tessera-repack: WARNING — journal reset failed (rc={jrc}); \
@@ -285,6 +303,7 @@ fn stage_bounded(v: *mut tessera_volume_t, io: &tessera_block_io_t, ctxp: *mut D
     // first tree that fit anywhere and re-moved the same tree forever without
     // converging; requiring strict improvement is what makes this terminate.
     for _ in 0..64 {
+        // SAFETY: `v` is an open volume handle.
         let (ir, pr, fr, qr, dr, cur_bump) = unsafe {(
             tessera_volume_inode_root(v), tessera_volume_pack_registry_root(v),
             tessera_volume_free_extent_root(v), tessera_volume_quota_tree_root(v),
@@ -382,6 +401,7 @@ fn stage_bounded(v: *mut tessera_volume_t, io: &tessera_block_io_t, ctxp: *mut D
     // exactly once, at the end — never during the loop, because a bump below a
     // live node is precisely the corruption build_all's aliasing note warns of.
     if moved > 0 {
+        // SAFETY: `v` is an open volume handle.
         let (ir, pr, fr, qr, dr) = unsafe {(
             tessera_volume_inode_root(v), tessera_volume_pack_registry_root(v),
             tessera_volume_free_extent_root(v), tessera_volume_quota_tree_root(v),
@@ -392,6 +412,7 @@ fn stage_bounded(v: *mut tessera_volume_t, io: &tessera_block_io_t, ctxp: *mut D
         // corrupt the volume; a generated sweep cannot be short a tree.
         let mut all: Vec<u64> = Vec::new();
         for t in RESERVE_TREES {
+            // SAFETY: `v` is an open volume handle and `t` is from `RESERVE_TREES`.
             let r = unsafe { reserve_tree_root(v, t) };
             live_nodes(io, r, t.kind, t.ksz, t.vsz, &mut all)?;
         }
@@ -421,20 +442,32 @@ fn run(path: &str, apply: bool, force: bool, stage_cap: Option<u64>) -> Result<i
     let ctxp = io.ctx as *mut DiskCtx;
 
     let mut v: *mut tessera_volume_t = std::ptr::null_mut();
+    // SAFETY: `io` points to live `ctx` and `&mut v` is a valid out-pointer.
     if unsafe { tessera_volume_open(&io, &mut v) } != 0 {
         return Err("SUPERBLOCK INVALID (tessera_volume_open failed)".into());
     }
 
+    // SAFETY: `v` is an open volume handle.
     let inode_root  = unsafe { tessera_volume_inode_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let pack_root   = unsafe { tessera_volume_pack_registry_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let free_root   = unsafe { tessera_volume_free_extent_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let quota_root  = unsafe { tessera_volume_quota_tree_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let dead_root   = unsafe { tessera_volume_dead_extent_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let snap_root   = unsafe { tessera_volume_snapshots_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let next_ino    = unsafe { tessera_volume_next_inode_no(v) };
+    // SAFETY: `v` is an open volume handle.
     let generation  = unsafe { tessera_volume_generation(v) };
+    // SAFETY: `v` is an open volume handle.
     let mr_start    = unsafe { tessera_volume_meta_reserve_start(v) };
+    // SAFETY: `v` is an open volume handle.
     let mr_len      = unsafe { tessera_volume_meta_reserve_length(v) };
+    // SAFETY: `v` is an open volume handle.
     let mr_bump     = unsafe { tessera_volume_meta_reserve_bump(v) };
     let used = mr_bump - mr_start;
 
@@ -455,6 +488,7 @@ fn run(path: &str, apply: bool, force: bool, stage_cap: Option<u64>) -> Result<i
         }
         println!("  re-run with -y/--apply to compact — retires snapshots, rewrites the 4 live");
         println!("  trees crash-safely (staged into unreferenced reserve sectors), lowers the bump.");
+        // SAFETY: `v` is an open volume handle consumed by close.
         unsafe { tessera_volume_close(v) };
         return Ok(0);
     }
@@ -513,10 +547,12 @@ fn run(path: &str, apply: bool, force: bool, stage_cap: Option<u64>) -> Result<i
     for _ in 0..3 {
         // The roots themselves are read per-tree by the sweep below; only the
         // bump is needed here. commit() updates v, so this is the CURRENT one.
+        // SAFETY: `v` is an open volume handle.
         let cur_bump = unsafe { tessera_volume_meta_reserve_bump(v) };
         // Same generated sweep as the reclaim step: every reserve tree.
         let mut live: Vec<u64> = Vec::new();
         for t in RESERVE_TREES {
+            // SAFETY: `v` is an open volume handle and `t` is from `RESERVE_TREES`.
             let r = unsafe { reserve_tree_root(v, t) };
             live_nodes(&io, r, t.kind, t.ksz, t.vsz, &mut live)?;
         }
@@ -588,24 +624,34 @@ first.",
 fn rebuild_index_after_repack(f: &std::fs::File, io: &tessera_block_io_t,
     ctxp: *mut DiskCtx, v: *mut tessera_volume_t, path: &str)
 {
+    // SAFETY: `v` is an open volume handle.
     let pack_root = unsafe { tessera_volume_pack_registry_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let bump0 = unsafe { tessera_volume_meta_reserve_bump(v) };
+    // SAFETY: `ctxp` is derived from `io.ctx` with no live `&mut DiskCtx` alias.
     unsafe { (*ctxp).bump.set(bump0); }
-    match rebuild_blob_index(f, io, ctxp, pack_root) {
+    // SAFETY: `ctxp` is derived from `io.ctx` with no live `&mut DiskCtx` alias.
+    match unsafe { rebuild_blob_index(f, io, ctxp, pack_root) } {
         Ok((root, nblobs, npacks, new_bump)) => {
             let commit = tessera_commit_roots_t {
+                // SAFETY: `v` is an open volume handle.
                 inode_root:         unsafe { tessera_volume_inode_root(v) },
                 pack_registry_root: pack_root,
+                // SAFETY: `v` is an open volume handle.
                 free_extent_root:   unsafe { tessera_volume_free_extent_root(v) },
+                // SAFETY: `v` is an open volume handle.
                 quota_tree_root:    unsafe { tessera_volume_quota_tree_root(v) },
+                // SAFETY: `v` is an open volume handle.
                 snapshots_root:     unsafe { tessera_volume_snapshots_root(v) },
                 meta_reserve_bump:  new_bump,
+                // SAFETY: `v` is an open volume handle.
                 next_inode_no:      unsafe { tessera_volume_next_inode_no(v) },
                 blob_index_root:    root,
                 // Ignored: TESSERA_COMMIT_DEAD_EXTENT is not set, so the
                 // superblock's own dead_extent_root is preserved.
                 dead_extent_root:   0,
             };
+            // SAFETY: `v` is an open volume handle and `&commit` is valid.
             let rc = unsafe { tessera_volume_commit_roots(v, &commit) };
             if rc == 0 {
                 println!("  blob index REBUILT: root@{root}, {nblobs} blobs from \
@@ -624,6 +670,7 @@ volume is fine, but run `tessera-reindex {path}` before mounting.");
 
 fn report_done(v: *mut tessera_volume_t, mr_start: u64, used: u64, new_bump: u64,
     path: &str, npacks: usize) {
+    // SAFETY: `v` is an open volume handle consumed by close.
     unsafe { tessera_volume_close(v) };
     let new_used = new_bump - mr_start;
     println!("  compacted:     bump {used} -> {new_used} sectors  (reclaimed {} sectors headroom)",

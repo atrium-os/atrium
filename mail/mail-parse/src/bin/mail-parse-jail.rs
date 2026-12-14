@@ -6,6 +6,8 @@
 //! tables in HTML mail), then enters capability mode, and from there can
 //! open nothing: every byte it sees came down stdin.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{BufReader, BufWriter};
 
 fn main() {

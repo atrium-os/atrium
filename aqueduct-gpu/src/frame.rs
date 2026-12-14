@@ -4581,3 +4581,118 @@ mod tests {
         assert!(dec.next().unwrap().is_none());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_frame_decoder_step_termination_and_bounds() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let cursor: usize = kani::any();
+        kani::assume(cursor <= len);
+
+        let mut dec = FrameDecoder { buf: &buf[..len], cursor };
+        let rem_before = dec.remaining();
+        let pos_before = dec.position();
+        assert_eq!(rem_before, len - pos_before);
+
+        match dec.next() {
+            Ok(Some((op, body))) => {
+                assert!(rem_before >= RECORD_HEADER_LEN);
+                assert!(dec.remaining() < rem_before);
+                assert_eq!(dec.position(), pos_before + RECORD_HEADER_LEN + body.len());
+                assert!(dec.position() <= len);
+                assert_eq!(dec.remaining(), len - dec.position());
+                assert_eq!(FrameOp::from_u16(op.as_u16()), Some(op));
+            }
+            Ok(None) => {
+                assert_eq!(rem_before, 0);
+                assert_eq!(dec.position(), len);
+                assert_eq!(dec.remaining(), 0);
+            }
+            Err(err) => {
+                assert_eq!(dec.position(), pos_before);
+                assert_eq!(dec.remaining(), rem_before);
+                match err {
+                    FrameDecodeError::Truncated(off) => assert_eq!(off, pos_before),
+                    FrameDecodeError::InvalidFlags(off) => {
+                        assert_eq!(off, pos_before);
+                        assert!(rem_before >= RECORD_HEADER_LEN);
+                    }
+                    FrameDecodeError::InvalidLength { offset, length } => {
+                        assert_eq!(offset, pos_before);
+                        assert!(rem_before >= RECORD_HEADER_LEN);
+                        assert!((length as usize) < RECORD_HEADER_LEN);
+                    }
+                    FrameDecodeError::UnknownOp(op_u16, off) => {
+                        assert_eq!(off, pos_before);
+                        assert!(FrameOp::from_u16(op_u16).is_none());
+                    }
+                    FrameDecodeError::OverCap { .. } | FrameDecodeError::InvalidBody(_) => {
+                        unreachable!("FrameDecoder::next never returns OverCap or InvalidBody");
+                    }
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn prove_frame_decoder_stream_terminates() {
+        let buf: [u8; 32] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let mut dec = FrameDecoder::new(&buf[..len]);
+        let mut terminated = false;
+        for _ in 0..=(32 / RECORD_HEADER_LEN) {
+            let rem = dec.remaining();
+            match dec.next() {
+                Ok(Some(_)) => {
+                    assert!(dec.remaining() < rem);
+                }
+                Ok(None) => {
+                    assert_eq!(rem, 0);
+                    terminated = true;
+                    break;
+                }
+                Err(_) => {
+                    assert_eq!(dec.remaining(), rem);
+                    terminated = true;
+                    break;
+                }
+            }
+        }
+        assert!(terminated);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_frame_builder_and_decoder_roundtrip() {
+        let cap: u32 = kani::any();
+        let op_idx: usize = kani::any();
+        kani::assume(op_idx < FrameOp::ALL.len());
+        let op = FrameOp::ALL[op_idx];
+
+        let body_buf: [u8; 16] = kani::any();
+        let body_len: usize = kani::any();
+        kani::assume(body_len <= body_buf.len());
+
+        let mut b = FrameBuilder::new(cap);
+        let res = b.push(op, &body_buf[..body_len]);
+        if RECORD_HEADER_LEN + body_len > cap as usize {
+            assert!(matches!(res, Err(FrameDecodeError::OverCap { .. })));
+        } else {
+            res.expect("record within cap must push");
+            assert_eq!(b.len(), RECORD_HEADER_LEN + body_len);
+            let mut dec = FrameDecoder::new(b.as_slice());
+            let (dec_op, dec_body) = dec.next().expect("no decode error").expect("some record");
+            assert_eq!(dec_op, op);
+            assert_eq!(dec_body, &body_buf[..body_len]);
+            assert!(dec.next().expect("no trailing error").is_none());
+        }
+    }
+}

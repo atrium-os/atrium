@@ -9,6 +9,8 @@
 //!
 //! Settings: `MONSTRATOR_SOCKET` (where to listen), `PORTCULLIS_SOCKET`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -32,6 +34,7 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
 /// (Host builds: the same answer from SO_PEERCRED.)
 #[cfg(target_os = "linux")]
 fn peer_uid(s: &UnixStream) -> Option<u32> {
+    // SAFETY: `libc::ucred` is a plain C struct valid when zero-initialized.
     let mut c: libc::ucred = unsafe { std::mem::zeroed() };
     let mut n = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: getsockopt into a ucred we own, its size given.
@@ -368,7 +371,9 @@ fn main() {
         eprintln!("monstratord: {}: {e}", path.display());
         std::process::exit(1);
     }
-    eprintln!("monstratord: listening on {} (uid {})", path.display(), unsafe { libc::getuid() });
+    // SAFETY: `getuid()` cannot fail.
+    let uid = unsafe { libc::getuid() };
+    eprintln!("monstratord: listening on {} (uid {uid})", path.display());
     let busy = Arc::new(Mutex::new(HashSet::new()));
     for s in l.incoming().flatten() {
         let busy = busy.clone();

@@ -6,6 +6,8 @@
 //! bytes) → slot_set_texture(slot=1) → scene_node_texture, since
 //! atrium-core's TEXTURE op carries position+size+slot directly.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::{TextureFormat, TextureParams};
 

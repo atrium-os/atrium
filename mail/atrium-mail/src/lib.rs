@@ -7,6 +7,8 @@
 //! in its own parse jail through the engine (§7.1) and never in this
 //! process.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod accounts;
 pub mod at_rest;
 pub mod compose;

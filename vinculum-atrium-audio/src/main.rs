@@ -1,6 +1,9 @@
 //! The jailed A2DP/AVRCP driver. The control socket carries AVDTP signalling
 //! and AVCTP control PDUs for one authorized link. The broker passes a dedicated
 //! datagram fd when the media channel opens.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use lyra_protocol::{client::Media, fdpass, peer, wire::OutputKind};
 use std::{
     collections::VecDeque,

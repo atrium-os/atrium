@@ -25,6 +25,8 @@
 //! - `INSULA_TABELLARIUSD_STORE` — substore dir. Default:
 //!   under `$XDG_RUNTIME_DIR/tabellarius-macos/subs/`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod peer;
 mod relay_client;
 mod substore;

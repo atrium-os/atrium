@@ -3,6 +3,8 @@
 //! Usage: prerender <file-or-dir>...
 //! The output is a measurement, not a rendering — see spec §11.4.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use navigator_prerender::{boa_impl::BoaEngine, convert_with, fetch::{Fetcher, HttpFetcher, NoNetwork}};
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
 

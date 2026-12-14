@@ -22,7 +22,7 @@
 //! frescod uses this headless path exclusively.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr};
+use std::ffi::c_char;
 use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
@@ -203,6 +203,7 @@ impl HeadlessRenderer {
     /// extent.height` BGRA8 image. Picks the first physical device
     /// that exposes a graphics queue. No surface / present support.
     pub fn new(width: u32, height: u32) -> Result<Self> {
+        // SAFETY: loads the system Vulkan loader library (`libvulkan`).
         let entry = unsafe { ash::Entry::load() }
             .context("ash::Entry::load — install vulkan-loader (lavapipe/venus/vendor)")?;
 
@@ -210,11 +211,13 @@ impl HeadlessRenderer {
         let (physical_device, queue_family) = pick_physical_device(&instance, vk::QueueFlags::GRAPHICS, vk::API_VERSION_1_0)?;
         log_physical_device(&instance, physical_device);
         let device = create_device(&instance, physical_device, queue_family)?;
+        // SAFETY: `queue_family` was verified to have >= 1 queue on `device`.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
 
         let extent = vk::Extent2D { width, height };
 
         /* Allocate render target image. */
+        // SAFETY: `instance` owns `physical_device`.
         let mem_props = unsafe {
             instance.get_physical_device_memory_properties(physical_device)
         };
@@ -246,6 +249,7 @@ impl HeadlessRenderer {
         let fence_info = vk::FenceCreateInfo::default();
         let mut fences = Vec::with_capacity(RING_DEPTH as usize);
         for _ in 0..RING_DEPTH {
+            // SAFETY: `device` is valid and `fence_info` is self-contained.
             fences.push(unsafe { device.create_fence(&fence_info, None) }
                 .context("create_fence")?);
         }
@@ -457,6 +461,7 @@ impl HeadlessRenderer {
     ) -> Result<()> {
         for slot_id in clears {
             if let Some(r) = self.resources.remove(&slot_id) {
+                // SAFETY: wait for device idle before destroying the slot's texture handles.
                 unsafe {
                     self.device.device_wait_idle().ok();
                     match r {
@@ -476,6 +481,7 @@ impl HeadlessRenderer {
                         &bytes, width, height, format,
                     )?;
                     if let Some(prev) = self.resources.remove(&slot_id) {
+                        // SAFETY: wait for device idle before destroying the replaced texture handles.
                         unsafe {
                             self.device.device_wait_idle().ok();
                             match prev {
@@ -528,6 +534,8 @@ impl HeadlessRenderer {
     /// readback buffer, and return per-run queue progress counters.
     pub fn render_to_buffer_with_progress(&mut self) -> Result<RenderProgress> {
         let mut progress = RenderProgress::default();
+        // SAFETY: `self` owns the Vulkan device, queue, command buffers, fences, pipelines, and frame buffers;
+        // prior submissions on this ring slot are waited on before reusing `cmd_buffer` or host-mapped buffers.
         unsafe {
             /* Advance the command-buffer ring. If this slot has been
              * submitted before, wait on its fence — by the time the
@@ -878,6 +886,7 @@ impl HeadlessRenderer {
     ///
     /// `color` is a BGRA8 quadruple (each component 0..=255).
     pub fn clear_and_readback(&mut self, color: [u8; 4]) -> Result<()> {
+        // SAFETY: `self` owns the command buffer, render pass, framebuffer, color image, readback buffer, and fence.
         unsafe {
             self.device.reset_command_buffer(
                 self.cmd_buffer, vk::CommandBufferResetFlags::empty())?;
@@ -966,6 +975,7 @@ impl HeadlessRenderer {
                 "read_pixels: dst.len()={} but readback buffer is {} bytes",
                 dst.len(), self.readback_size));
         }
+        // SAFETY: `readback_memory` is host-visible/coherent and `dst.len() == readback_size`.
         unsafe {
             let p = self.device.map_memory(
                 self.readback_memory, 0, self.readback_size,
@@ -987,6 +997,7 @@ impl HeadlessRenderer {
 
 impl Drop for HeadlessRenderer {
     fn drop(&mut self) {
+        // SAFETY: `device_wait_idle` retires all GPU work before destroying owned Vulkan objects in reverse creation order.
         unsafe {
             let _ = self.device.device_wait_idle();
             drop(self.physical_trace.take());
@@ -1048,6 +1059,7 @@ pub(crate) fn create_instance(entry: &ash::Entry) -> Result<ash::Instance> {
         .enabled_extension_names(&exts)
         .flags(create_flags);
 
+    // SAFETY: `entry` is loaded and all `info` / extension name pointers remain live for the call.
     Ok(unsafe { entry.create_instance(&info, None) }
         .context("create_instance")?)
 }
@@ -1064,13 +1076,16 @@ pub(crate) fn pick_physical_device(instance: &ash::Instance, required: vk::Queue
      *   3. virtual GPU
      *   4. anything else with a graphics queue (lavapipe lands here)
      * Within each tier, the first enumerated match wins. */
+    // SAFETY: `instance` is a live Vulkan instance.
     let devices = unsafe { instance.enumerate_physical_devices() }?;
     let mut by_type: [Option<(vk::PhysicalDevice, u32)>; 4] = [None; 4];
     for &pd in &devices {
+        // SAFETY: `pd` was returned by `instance.enumerate_physical_devices()`.
         let qf = unsafe { instance.get_physical_device_queue_family_properties(pd) };
         let Some(i) = qf.iter().position(
             |p| p.queue_count > 0 && p.queue_flags.contains(required)) else { continue };
 
+        // SAFETY: `pd` belongs to `instance`.
         let props = unsafe { instance.get_physical_device_properties(pd) };
         if vk::api_version_variant(props.api_version) != 0 || props.api_version < min_version { continue; }
         let bucket = match props.device_type {
@@ -1090,9 +1105,11 @@ pub(crate) fn pick_physical_device(instance: &ash::Instance, required: vk::Queue
 }
 
 fn log_physical_device(instance: &ash::Instance, pd: vk::PhysicalDevice) {
+    // SAFETY: `pd` belongs to `instance`.
     let props = unsafe { instance.get_physical_device_properties(pd) };
-    let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
-        .to_string_lossy().into_owned();
+    let name = props.device_name_as_c_str()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "<invalid>".into());
     let api  = props.api_version;
     log::info!("vulkan headless device: {name} (api {}.{}.{})",
         vk::api_version_major(api),
@@ -1113,10 +1130,10 @@ pub(crate) fn create_device(
     /* portability_subset must be enabled when the implementation is
      * non-conformant (MoltenVK on macOS); harmless to probe and skip
      * if the device doesn't expose it (real vendor Vulkan, lavapipe). */
+    // SAFETY: `physical_device` belongs to `instance`.
     let avail = unsafe { instance.enumerate_device_extension_properties(physical_device) }?;
     let has_portability = avail.iter().any(|e| {
-        let cname = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
-        cname == ash::khr::portability_subset::NAME
+        e.extension_name_as_c_str().ok() == Some(ash::khr::portability_subset::NAME)
     });
     let mut exts: Vec<*const c_char> = Vec::new();
     if has_portability {
@@ -1128,6 +1145,7 @@ pub(crate) fn create_device(
         .queue_create_infos(&queues)
         .enabled_extension_names(&exts);
 
+    // SAFETY: `physical_device` belongs to `instance` and `info` / `exts` remain live for the call.
     Ok(unsafe { instance.create_device(physical_device, &info, None) }
         .context("create_device")?)
 }
@@ -1151,15 +1169,19 @@ fn create_color_image(
              | vk::ImageUsageFlags::TRANSFER_DST)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
+    // SAFETY: `device` is valid and `info` is self-contained.
     let image = unsafe { device.create_image(&info, None) }?;
 
+    // SAFETY: `image` was created on `device`.
     let req = unsafe { device.get_image_memory_requirements(image) };
     let mem_type = find_memory_type(
         mem_props, req.memory_type_bits,
         vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
     let alloc = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size).memory_type_index(mem_type);
+    // SAFETY: `device` is valid and `alloc` satisfies `req`.
     let memory = unsafe { device.allocate_memory(&alloc, None) }?;
+    // SAFETY: `image` and `memory` belong to `device` and satisfy alignment/size.
     unsafe { device.bind_image_memory(image, memory, 0) }?;
 
     Ok((image, memory))
@@ -1179,6 +1201,7 @@ fn create_image_view(
             base_mip_level: 0, level_count: 1,
             base_array_layer: 0, layer_count: 1,
         });
+    // SAFETY: `image` is a live 2D image on `device` with matching `format`.
     Ok(unsafe { device.create_image_view(&info, None) }?)
 }
 
@@ -1249,11 +1272,13 @@ fn create_command_pool(
     let info = vk::CommandPoolCreateInfo::default()
         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
         .queue_family_index(queue_family);
+    // SAFETY: `device` is valid and `queue_family` is active on it.
     let pool = unsafe { device.create_command_pool(&info, None) }?;
     let alloc = vk::CommandBufferAllocateInfo::default()
         .command_pool(pool)
         .level(vk::CommandBufferLevel::PRIMARY)
         .command_buffer_count(count);
+    // SAFETY: `pool` belongs to `device`.
     let bufs = unsafe { device.allocate_command_buffers(&alloc) }?;
     Ok((pool, bufs))
 }
@@ -1296,6 +1321,7 @@ fn create_render_pass(device: &ash::Device, format: vk::Format)
         .attachments(&attachments)
         .subpasses(&subpasses)
         .dependencies(&deps);
+    // SAFETY: `device` is valid and attachment/subpass slices remain live for the call.
     Ok(unsafe { device.create_render_pass(&info, None) }?)
 }
 
@@ -1312,6 +1338,7 @@ fn create_framebuffer(
         .width(extent.width)
         .height(extent.height)
         .layers(1);
+    // SAFETY: `render_pass` and `view` belong to `device`.
     Ok(unsafe { device.create_framebuffer(&info, None) }?)
 }
 
@@ -1339,6 +1366,7 @@ fn transition_image(
             base_mip_level: 0, level_count: 1,
             base_array_layer: 0, layer_count: 1,
         });
+    // SAFETY: `cb` is recording on `device` and `image` belongs to `device`.
     unsafe {
         device.cmd_pipeline_barrier(
             cb, src_stage, dst_stage, vk::DependencyFlags::empty(),

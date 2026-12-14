@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(target_os = "freebsd")]
 fn main() {
     if arca_ui::legacy_smime_fixture::run().is_err() {

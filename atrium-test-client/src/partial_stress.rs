@@ -22,6 +22,8 @@
 //! Pass a positive DURATION_SECS to self-exit after that many seconds —
 //! convenient for scripted timing runs without an external pkill race.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::{RectParams, WindowHints};
 

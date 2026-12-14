@@ -1,5 +1,8 @@
 //! Trusted launch configuration supplies one store, account owner, persona and publisher.
 //! Installed instances accept on the listener inherited from the supervisor.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use atrium_calendar::{store::Store, wire};
 use portcullis_peer::{AppRegistry, DEFAULT_REGISTRY};
 use std::{

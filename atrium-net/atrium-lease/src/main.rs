@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! atrium-lease: one per interface, started by atrium-net with a stream
 //! socketpair on fd 3 (docs/spec/atrium-net.md §3). It sandboxes itself
 //! before reading anything: chroot to an empty directory, drop to its uid,
@@ -36,6 +38,8 @@ fn die(s: &str) -> ! {
 
 #[cfg(target_os = "freebsd")]
 fn sandbox(uid: u32) {
+    // SAFETY: plain system calls on integer IDs and NUL-terminated static paths;
+    // uid/gid/groups are verified immediately after dropping privileges.
     unsafe {
         if libc::chroot(c"/var/empty".as_ptr()) != 0 || libc::chdir(c"/".as_ptr()) != 0 {
             die("chroot /var/empty");
@@ -44,7 +48,15 @@ fn sandbox(uid: u32) {
         if libc::setgroups(1, &g) != 0 || libc::setgid(g) != 0 || libc::setuid(uid) != 0 {
             die("drop to the lease uid");
         }
-        if libc::setuid(0) == 0 {
+        let mut group = 0;
+        if libc::getuid() != uid
+            || libc::geteuid() != uid
+            || libc::getgid() != g
+            || libc::getegid() != g
+            || libc::getgroups(1, &mut group) != 1
+            || group != g
+            || libc::setuid(0) == 0
+        {
             die("could regain root");
         }
         if libc::cap_enter() != 0 {
@@ -65,6 +77,7 @@ fn rand() -> u32 {
 }
 
 fn getrandom(b: &mut [u8]) {
+    // SAFETY: b is a valid mutable buffer of b.len() bytes.
     let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
     if n != b.len() as isize {
         die("getrandom");
@@ -84,6 +97,7 @@ fn main() {
             _ => die("usage: atrium-lease [-v] [--no-sandbox] [--uid UID]"),
         }
     }
+    // SAFETY: fd 3 is inherited exclusively from the atrium-net spawner.
     let s = unsafe { UnixStream::from_raw_fd(3) };
     if sandboxed {
         sandbox(uid);

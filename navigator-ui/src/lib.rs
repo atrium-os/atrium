@@ -10,6 +10,8 @@
 //! Step 2 ([`live`]): with `NAVIGATORD_SOCKET` set, pages come from
 //! navigatord and the page slot holds a doc-viewer child (Limen L6).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod ax;
 pub mod clock;
 pub mod disk;

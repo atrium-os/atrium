@@ -4,6 +4,8 @@
 //! is recovered from; [`render`] turns a slide's display list into Pergola
 //! nodes; [`frame`] edits the text of one frame; [`app`] is the window; [`present`] runs a slideshow.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod app;
 pub mod chrome;
 pub mod clipboard;

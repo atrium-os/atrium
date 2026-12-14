@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! atrium-ssh-agent: Arca's SSH agent (arca.md §9.1). See the crate docs.
 //!
 //! Environment: `ARCA_SOCKET` (arcad's), `SSH_AGENT_ROOT` (default
@@ -276,6 +278,7 @@ fn control(a: &Arc<Agent>, c: UnixStream) {
             }
             let r = person(a, &user, &line, token.trim_end_matches(['\r', '\n']));
             // Not kept in this heap longer than it takes.
+            // SAFETY: filling all bytes with 0x00 produces valid UTF-8 and `token` is dropped right after.
             unsafe { token.as_bytes_mut().fill(0) };
             r
         }

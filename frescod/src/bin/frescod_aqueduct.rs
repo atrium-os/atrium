@@ -297,7 +297,7 @@ fn main() -> std::io::Result<()> {
         image_id: ResourceId(0),
         backing_region: mem.region_id, region_offset: 0,
         format: 37, width: mode.width, height: mode.height, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, samples: 1, usage: 0x07,
     }).map_err(|e| io_other(format!("create target image: {e:?}")))?;
     thread::sleep(Duration::from_millis(30));
 
@@ -861,7 +861,7 @@ fn render_one_frame_multipass(
                     image_id: ResourceId(0),
                     backing_region: mem.region_id, region_offset: 0,
                     format: 37, width, height, depth: 1,
-                    mip_levels: 1, array_layers: 1, usage: 0x07,
+                    mip_levels: 1, array_layers: 1, samples: 1, usage: 0x07,
                 }).map_err(|e| io_other(format!("create slot {slot_id}: {e:?}")))?;
                 // Don't sleep here on the hot path; the daemon
                 // dispatches sequentially per session and create
@@ -945,7 +945,7 @@ fn render_one_frame_multipass(
             image_id: ResourceId(0),
             backing_region: mem.region_id, region_offset: 0,
             format: 37, width: *sw, height: *sh, depth: 1,
-            mip_levels: 1, array_layers: 1, usage: 0x07,
+            mip_levels: 1, array_layers: 1, samples: 1, usage: 0x07,
         })?;
         window_surfaces.insert(*win_id, WindowSurface {
             image, width: *sw, height: *sh,

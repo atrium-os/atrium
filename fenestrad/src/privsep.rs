@@ -25,18 +25,42 @@ pub struct User {
     pub gid: u32,
 }
 
-/// `name` from the password database. Call before any thread starts
-/// (getpwnam is not thread-safe).
-pub fn lookup(name: &str) -> Result<User, String> {
+/// Look up `(uid, gid)` for `name` using reentrant `getpwnam_r`.
+fn getpwnam_uid_gid(name: &str) -> Result<(u32, u32), String> {
     let c = CString::new(name).map_err(|_| format!("{name}: not a user name"))?;
-    // SAFETY: getpwnam with a NUL-terminated name; the record it returns is
-    // read at once, before any other call that could reuse its buffer.
-    let pw = unsafe { libc::getpwnam(c.as_ptr()) };
-    if pw.is_null() {
-        return Err(format!("no user {name}"));
+    // SAFETY: an all-zero passwd struct is valid to pass as an out-parameter to getpwnam_r.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        // SAFETY: `c` is NUL-terminated, and `pwd`, `buf`, and `result` are valid
+        // exclusive buffers of the given length for the reentrant `getpwnam_r` call.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                c.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 {
+            return Err(format!("no user {name}: {}", std::io::Error::from_raw_os_error(rc)));
+        }
+        if result.is_null() {
+            return Err(format!("no user {name}"));
+        }
+        return Ok((pwd.pw_uid, pwd.pw_gid));
     }
-    // SAFETY: pw is non-null and points at a passwd record from libc.
-    let (uid, gid) = unsafe { ((*pw).pw_uid, (*pw).pw_gid) };
+}
+
+/// `name` from the password database (non-root uid/gid required).
+pub fn lookup(name: &str) -> Result<User, String> {
+    let (uid, gid) = getpwnam_uid_gid(name)?;
     if uid == 0 || gid == 0 {
         return Err(format!("{name} is root"));
     }
@@ -68,7 +92,10 @@ pub fn drop_to(u: &User) -> Result<(), String> {
     let mut groups = [0 as libc::gid_t; 64];
     // SAFETY: getgroups writes at most groups.len() gids.
     let n = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
-    if n < 0 || groups[..n as usize].iter().any(|&x| x != g) {
+    let Ok(n) = usize::try_from(n) else {
+        return Err("supplementary groups left after the drop".into());
+    };
+    if n > groups.len() || groups[..n].iter().any(|&x| x != g) {
         return Err("supplementary groups left after the drop".into());
     }
     // SAFETY: an attempt that must fail.
@@ -348,15 +375,9 @@ pub mod jailer {
             return "ERR a name that does not fit".into();
         }
         // Whoever is at the seat, root too, as the unjailed check takes it.
-        let Ok(c) = std::ffi::CString::new(name.as_str()) else { return "ERR not a user name".into() };
-        // SAFETY: getpwnam with a NUL-terminated name, from this thread
-        // only (the root side's one caller); the record is read at once.
-        let pw = unsafe { libc::getpwnam(c.as_ptr()) };
-        if pw.is_null() {
+        let Ok((uid, _)) = super::getpwnam_uid_gid(&name) else {
             return "ERR no such user".into();
-        }
-        // SAFETY: pw is non-null and points at a passwd record from libc.
-        let uid = unsafe { (*pw).pw_uid };
+        };
         format!("OK {uid} {name}")
     }
 
@@ -450,6 +471,22 @@ mod tests {
         assert!(lookup("root").is_err());
         assert!(lookup("no-such-user-here").is_err());
         assert!(lookup("bad\0name").is_err());
+    }
+
+    #[test]
+    fn reentrant_pwnam_lookup_works_concurrently() {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let (uid, _gid) = getpwnam_uid_gid("nobody").expect("nobody user exists");
+                    assert_ne!(uid, 0);
+                    assert!(getpwnam_uid_gid("no-such-user-atrium-test").is_err());
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 
     /// The drop in a forked child (it is for good): every id is the

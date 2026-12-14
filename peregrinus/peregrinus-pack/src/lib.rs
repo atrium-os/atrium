@@ -1,6 +1,8 @@
 //! Packager for `org.atrium.runtime.peregrinus` Opifex shared runtimes and
 //! Peregrinus `.insula` application bundles.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};

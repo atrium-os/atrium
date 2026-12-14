@@ -8,6 +8,8 @@
 //! file in its bundle) prints the state on each change, and `/.at` (`x,y`)
 //! places the window, for checks.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

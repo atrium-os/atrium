@@ -17,6 +17,8 @@
 //! library and never reads it: a web page must not see which fonts a system
 //! has.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 

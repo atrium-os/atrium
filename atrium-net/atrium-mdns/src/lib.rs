@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! `.local` names for unbound (docs/spec/atrium-net.md §6.1).
 //!
 //! unbound sends queries for `local.` here over TCP (its stub zone); each

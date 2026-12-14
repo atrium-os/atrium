@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! tessera-debug — open a Tessera volume and dump its high-level
 //! structures. Read-only; intended as the operator's first stop when
 //! something looks wrong with a volume.
@@ -31,21 +33,31 @@ fn run(path: &str) -> Result<(), String> {
     let mut ctx = DiskCtx::ro(fd_of(&f));
     let io = make_io(&mut ctx);
     let mut v: *mut tessera_sys::tessera_volume_t = std::ptr::null_mut();
+    // SAFETY: `io` points to a live `DiskCtx` and `&mut v` is a valid out-pointer.
     let r = unsafe { tessera_volume_open(&io, &mut v) };
     if r != 0 {
         return Err(format!("tessera_volume_open failed: errno={r}"));
     }
 
+    // SAFETY: `v` is an open volume handle returned by `tessera_volume_open`.
     let total_sectors = unsafe { tessera_volume_total_sectors(v) };
+    // SAFETY: `v` is an open volume handle.
     let generation    = unsafe { tessera_volume_generation(v) };
+    // SAFETY: `v` is an open volume handle.
     let inode_root    = unsafe { tessera_volume_inode_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let pack_root     = unsafe { tessera_volume_pack_registry_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let free_root     = unsafe { tessera_volume_free_extent_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let j_start       = unsafe { tessera_volume_journal_start(v) };
+    // SAFETY: `v` is an open volume handle.
     let j_length      = unsafe { tessera_volume_journal_length(v) };
+    // SAFETY: `v` is an open volume handle.
     let uuid_ptr      = unsafe { tessera_volume_uuid(v) };
     let mut uuid = [0u8; 16];
     if !uuid_ptr.is_null() {
+        // SAFETY: `uuid_ptr` is non-null and points to `v`'s 16-byte volume UUID while `v` is open.
         unsafe {
             std::ptr::copy_nonoverlapping(uuid_ptr, uuid.as_mut_ptr(), 16);
         }
@@ -62,6 +74,7 @@ fn run(path: &str) -> Result<(), String> {
     // read-verification benchmark (#87/#88) impossible to interpret: there
     // was no way to confirm --hash-alg had taken effect. Same class of gap
     // as blob_index_root being unobservable (#75).
+    // SAFETY: `v` is an open volume handle.
     let hash_alg = unsafe { tessera_volume_hash_alg(v) };
     println!("  hash_alg:         {} ({})", hash_alg,
         match hash_alg { 0 => "sha256", 1 => "blake3", _ => "UNKNOWN" });
@@ -76,6 +89,7 @@ fn run(path: &str) -> Result<(), String> {
     // minutes. tessera-repack drops the index and says so, but only if you
     // happen to be the one who ran it — anyone inspecting the volume later
     // had no way to ask.
+    // SAFETY: `v` is an open volume handle.
     let bidx = unsafe { tessera_volume_blob_index_root(v) };
     if bidx == 0 {
         println!("  blob_index_root:  0 (ABSENT — cold reads scan the whole \
@@ -84,12 +98,19 @@ pack registry; run tessera-reindex)");
         println!("  blob_index_root:  sector {bidx}");
     }
 
+    // SAFETY: `v` is an open volume handle.
     let snap_root = unsafe { tessera_volume_snapshots_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let snap_gen  = unsafe { tessera_volume_snapshots_gen(v) };
+    // SAFETY: `v` is an open volume handle.
     let mr_start  = unsafe { tessera_volume_meta_reserve_start(v) };
+    // SAFETY: `v` is an open volume handle.
     let mr_len    = unsafe { tessera_volume_meta_reserve_length(v) };
+    // SAFETY: `v` is an open volume handle.
     let mr_bump   = unsafe { tessera_volume_meta_reserve_bump(v) };
+    // SAFETY: `v` is an open volume handle.
     let enc_flags = unsafe { tessera_volume_encryption_flags(v) };
+    // SAFETY: `v` is an open volume handle.
     let act_slots = unsafe { tessera_volume_active_slot_count(v) };
 
     println!("  ── v2 snapshots ────────────────────────────────────");
@@ -107,7 +128,9 @@ pack registry; run tessera-reindex)");
         mr_start + mr_len);
     println!("  bump pointer:     sector {mr_bump} ({mr_used}/{mr_len} used, {mr_pct}%)");
 
+    // SAFETY: `v` is an open volume handle.
     let pz_start = unsafe { tessera_volume_pack_zone_start(v) };
+    // SAFETY: `v` is an open volume handle.
     let pz_len   = unsafe { tessera_volume_pack_zone_length(v) };
     println!("  ── pack zone ───────────────────────────────────────");
     println!("  range:            sectors {pz_start}..{} ({} sectors / {} MiB)",
@@ -123,6 +146,7 @@ pack registry; run tessera-reindex)");
         println!("  active slots:     {act_slots}/8");
     }
 
+    // SAFETY: `v` is an open volume handle consumed by close.
     unsafe { tessera_volume_close(v); }
     Ok(())
 }

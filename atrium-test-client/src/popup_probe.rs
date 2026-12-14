@@ -19,6 +19,8 @@
 //!
 //! Usage: atrium-popup-probe FRESCO_SOCK INPUT_SOCK
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};

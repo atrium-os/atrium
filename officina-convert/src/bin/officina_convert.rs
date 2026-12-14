@@ -23,6 +23,8 @@
 //! its own as a uid of its own, with no capability; started that way it takes its
 //! arguments as the first line on stdin. The sandbox here stays as a second wall.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{Read, Write};
 
 fn rl(v: u64) -> libc::rlimit {

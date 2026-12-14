@@ -13,6 +13,8 @@
 //! Settings: `OPIFEX_SHEET_SOCKET` (where to listen), `OPIFEX_SOCKET`
 //! (opifexd), `OPIFEX_SHEET_ACTIVATION` (frescod's activation socket).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -35,6 +37,7 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
 
 #[cfg(target_os = "linux")]
 fn peer_uid(s: &UnixStream) -> Option<u32> {
+    // SAFETY: `libc::ucred` is a plain C struct valid when zero-initialized.
     let mut c: libc::ucred = unsafe { std::mem::zeroed() };
     let mut n = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: getsockopt into a ucred we own, its size given.
@@ -493,7 +496,9 @@ fn main() {
         eprintln!("opifex-sheetd: {}: {e}", path.display());
         std::process::exit(1);
     }
-    eprintln!("opifex-sheetd: listening on {} (uid {})", path.display(), unsafe { libc::getuid() });
+    // SAFETY: `getuid()` cannot fail.
+    let uid = unsafe { libc::getuid() };
+    eprintln!("opifex-sheetd: listening on {} (uid {uid})", path.display());
     let askers = Arc::new(Mutex::new(Askers::default()));
     for s in l.incoming().flatten() {
         let askers = askers.clone();

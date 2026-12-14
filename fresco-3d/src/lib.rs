@@ -1,5 +1,7 @@
 //! Private per-connection physical scenes. The launch authority binds a
 //! worker to one owner and supplies its token, generation and capacity.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

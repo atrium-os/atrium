@@ -9,6 +9,8 @@
 //! delta. So this demo is now identical in shape to atrium-rect-bouncer,
 //! kept as a separate binary for parity with the legacy demo set.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::RectParams;
 

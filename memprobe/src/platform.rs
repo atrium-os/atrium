@@ -208,6 +208,8 @@ mod imp {
     struct Attached(libc::pid_t);
     impl Drop for Attached {
         fn drop(&mut self) {
+            // SAFETY: self.0 is a positive pid previously attached with PT_ATTACH;
+            // (caddr_t)1 tells FreeBSD ptrace to resume from the saved PC.
             unsafe {
                 libc::ptrace(libc::PT_DETACH, self.0, 1 as *mut libc::c_char, 0);
             }
@@ -215,11 +217,16 @@ mod imp {
     }
 
     fn attach(pid: i32) -> io::Result<Attached> {
+        if pid <= 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "pid must be positive"));
+        }
+        // SAFETY: pid is positive and ptrace(PT_ATTACH) does not dereference addr (null).
         if unsafe { libc::ptrace(libc::PT_ATTACH, pid, std::ptr::null_mut(), 0) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let g = Attached(pid);
         let mut status = 0;
+        // SAFETY: status is a valid stack i32 out-parameter for waitpid.
         if unsafe { libc::waitpid(pid, &mut status, 0) } != pid {
             return Err(io::Error::last_os_error());
         }
@@ -233,6 +240,8 @@ mod imp {
             piod_addr: buf.as_mut_ptr() as *mut libc::c_void,
             piod_len: buf.len(),
         };
+        // SAFETY: d is an initialized ptrace_io_desc whose piod_addr points to
+        // buf's writable slice of piod_len bytes.
         let r = unsafe { libc::ptrace(libc::PT_IO, pid, &mut d as *mut _ as *mut libc::c_char, 0) };
         r == 0 && d.piod_len == buf.len()
     }

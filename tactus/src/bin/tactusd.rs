@@ -24,6 +24,8 @@
 //! TACTUS_BLUETOOTH_SOCKET (vinculumd's HID socket, default
 //! /atrium/sockets/bluetooth-hid/hid.sock; `off` to not connect).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -115,6 +117,7 @@ mod ioc {
 fn descriptor(f: &File) -> Option<Vec<u8>> {
     let fd = f.as_raw_fd();
     let mut size: i32 = 0;
+    // SAFETY: `fd` is an open hidraw descriptor and `size` is a stack `i32` matching HIDIOCGRDESCSIZE.
     if unsafe { libc::ioctl(fd, ioc::HIDIOCGRDESCSIZE as _, &mut size) } < 0 {
         return None;
     }
@@ -122,6 +125,7 @@ fn descriptor(f: &File) -> Option<Vec<u8>> {
         return None;
     }
     let mut d = Box::new(HidrawReportDescriptor { size: size as u32, value: [0; HID_MAX_DESCRIPTOR_SIZE] });
+    // SAFETY: `fd` is an open hidraw descriptor and `d` is a heap-allocated `HidrawReportDescriptor` with `size <= HID_MAX_DESCRIPTOR_SIZE`.
     if unsafe { libc::ioctl(fd, ioc::HIDIOCGRDESC as _, &mut *d as *mut HidrawReportDescriptor) } < 0 {
         return None;
     }
@@ -131,6 +135,7 @@ fn descriptor(f: &File) -> Option<Vec<u8>> {
 fn info(f: &File, path: &str) -> (Bus, u16, u16, String) {
     let fd = f.as_raw_fd();
     let mut i = HidrawDevinfo::default();
+    // SAFETY: `fd` is an open hidraw descriptor and `i` is a valid `HidrawDevinfo` out-parameter.
     let ok = unsafe { libc::ioctl(fd, ioc::HIDIOCGRAWINFO as _, &mut i as *mut HidrawDevinfo) } >= 0;
     let bus = match (ok, i.bustype) {
         (false, _) => Bus::Other,
@@ -142,6 +147,7 @@ fn info(f: &File, path: &str) -> (Bus, u16, u16, String) {
         _ => Bus::Other,
     };
     let mut name = [0u8; 128];
+    // SAFETY: `fd` is an open hidraw descriptor and `name` is a 128-byte buffer matching `HIDIOCGRAWNAME_128`.
     let n = unsafe { libc::ioctl(fd, ioc::HIDIOCGRAWNAME_128 as _, name.as_mut_ptr()) };
     let name = if n > 0 {
         let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
@@ -407,12 +413,12 @@ fn ps2_loop(hub: &Arc<Hub>, devs: &Arc<Mutex<Devices>>) {
 fn ps2_open(path: &str) -> std::io::Result<File> {
     let f = File::open(path)?;
     let fd = f.as_raw_fd();
-    // SAFETY: plain ioctls on our fd; KDSKBMODE takes its int by value,
-    // MOUSE_SETLEVEL by pointer.
     let r = if path == PS2_KEYBOARD {
+        // SAFETY: `fd` is an open keyboard device fd and `KDSKBMODE` takes `K_RAW` (`c_int`) by value.
         unsafe { libc::ioctl(fd, KDSKBMODE as _, K_RAW) }
     } else {
         let mut level: libc::c_int = 1;
+        // SAFETY: `fd` is an open mouse device fd and `MOUSE_SETLEVEL` takes a pointer to `c_int`.
         unsafe { libc::ioctl(fd, MOUSE_SETLEVEL as _, &mut level as *mut libc::c_int) }
     };
     if r < 0 {
@@ -623,6 +629,7 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
 fn peer_uid(s: &UnixStream) -> Option<u32> {
     let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `s.as_raw_fd()` is a live Unix socket fd and `c` / `len` match `SO_PEERCRED`.
     let r = unsafe {
         libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, &mut c as *mut _ as *mut libc::c_void, &mut len)
     };

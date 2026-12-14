@@ -12,6 +12,8 @@
 //! cross-app enumerate/composite mechanism) is the remaining seam; this is the
 //! logic that drives it.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_protocol::{
     WmDeclareLayoutPayload, WmRect, WmRole, WmSetRenderingPayload, WmSlot, WmSurfaceInfo,
 };

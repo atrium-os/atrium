@@ -239,6 +239,7 @@ mod tests {
         f.read_to_string(&mut s).unwrap();
         assert_eq!(s, "quarterly numbers");
         assert!(f.write_all(b"x").is_err(), "read-only");
+        // SAFETY: `f` is an open memfd descriptor; `F_GETSEALS` returns seal bitflags.
         let seals = unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&f), libc::F_GET_SEALS) };
         assert_eq!(seals & libc::F_SEAL_WRITE, libc::F_SEAL_WRITE);
     }

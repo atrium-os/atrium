@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! arca-ui: Arca's trusted surfaces. For now, the credential field that
 //! Limen embeds in an app's window (arca-autofill.md §3, §5, §6, §8).
 //!

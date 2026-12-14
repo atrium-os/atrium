@@ -13,6 +13,8 @@
 //! sends the encoded revision to Scrinium. Save As obtains a new workbook grant.
 //! The window uses FRESCO_SOCKET and reconnects to LIMEN_SOCKET across broker restarts.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};

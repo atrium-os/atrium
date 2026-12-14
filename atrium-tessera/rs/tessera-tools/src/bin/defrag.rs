@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! tessera-defrag — offline data-zone fragmentation report.
 //!
 //! Reports data-zone health for an UNMOUNTED volume: free-space fragmentation
@@ -26,9 +28,12 @@ const PEL_MAGIC: u64 = 0x315056454C455054; // "TPELEV01"
 /// Read one 4096-byte sector via pread. Returns zeroed buf on short read.
 fn pread_sector(fd: i32, sector: u64) -> [u8; 4096] {
     let mut buf = [0u8; 4096];
+    let Some(off) = sector.checked_mul(SECTOR).and_then(|o| i64::try_from(o).ok()) else {
+        return buf;
+    };
+    // SAFETY: `buf` is a 4096-byte writable buffer and `off` is a valid non-negative i64 offset.
     unsafe {
-        libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, 4096,
-            (sector * SECTOR) as i64);
+        libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, 4096, off);
     }
     buf
 }
@@ -57,6 +62,7 @@ fn pel_extent_count(fd: i32, head_pel: u64) -> u64 {
 fn read_free_extents(io: &tessera_block_io_t, root: u64) -> Result<Vec<(u64, u64)>, String> {
     let mut out = Vec::new();
     if root == 0 { return Ok(out); }
+    // SAFETY: `io` points to a valid `DiskCtx`; tree and cursor are freed before returning.
     unsafe {
         let t = tessera_btree_open(io, root, TESSERA_BTREE_KIND_FREE_EXT, 8, 8);
         if t.is_null() { return Err("open free-extent tree".into()); }
@@ -90,6 +96,7 @@ struct RegStats {
 fn scan_registry(fd: i32, io: &tessera_block_io_t, root: u64) -> Result<RegStats, String> {
     let mut s = RegStats::default();
     if root == 0 { return Ok(s); }
+    // SAFETY: `io` points to a valid `DiskCtx`; tree and cursor are freed before returning.
     unsafe {
         let t = tessera_btree_open(io, root, TESSERA_BTREE_KIND_PACK_REG, 16,
             TESSERA_REGISTRY_ENTRY_SIZE);
@@ -133,17 +140,24 @@ fn run(path: &str) -> Result<i32, String> {
     let io = make_io(&mut ctx);
 
     let mut v: *mut tessera_volume_t = std::ptr::null_mut();
+    // SAFETY: `io` points to live `ctx` and `&mut v` is a valid out-pointer.
     if unsafe { tessera_volume_open(&io, &mut v) } != 0 {
         return Err("SUPERBLOCK INVALID (tessera_volume_open failed)".into());
     }
+    // SAFETY: `v` is an open volume handle.
     let pz_start = unsafe { tessera_volume_pack_zone_start(v) };
+    // SAFETY: `v` is an open volume handle.
     let pz_len   = unsafe { tessera_volume_pack_zone_length(v) };
+    // SAFETY: `v` is an open volume handle.
     let free_root = unsafe { tessera_volume_free_extent_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let pack_root = unsafe { tessera_volume_pack_registry_root(v) };
+    // SAFETY: `v` is an open volume handle.
     let generation = unsafe { tessera_volume_generation(v) };
 
     let frees = read_free_extents(&io, free_root)?;
     let rs = scan_registry(fd_of(&f), &io, pack_root)?;
+    // SAFETY: `v` is a valid open volume handle consumed by close.
     unsafe { tessera_volume_close(v) };
 
     let free_total: u64 = frees.iter().map(|(_, l)| *l).sum();

@@ -8,6 +8,7 @@
 
 // Without the readers, helpers only they use are left unused.
 #![cfg_attr(not(feature = "read"), allow(dead_code, unused_imports))]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod cfb;
 pub mod crypt;

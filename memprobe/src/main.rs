@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! memprobe — how much would compressed RAM actually buy on this workload?
 //!
 //! The evidence step for hardening `atrium_zram.ko` (docs/spec/atrium-zram-v2.md).

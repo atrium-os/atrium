@@ -6,6 +6,8 @@
 //! token lives one second); portcullisd spends it, not Monstrator. The
 //! answer says only whether the link was opened (D6), never in what.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod sheet;
 pub mod view;
 

@@ -1,6 +1,8 @@
 //! Shared bounded `argv -> CString` FFI invocation helper for `bin/launch` and
 //! `bin/vaahana-worker`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::ffi::{CStr, CString};
 use std::process::ExitCode;
 

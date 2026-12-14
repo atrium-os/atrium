@@ -18,6 +18,8 @@
 //! listed name that points inside is no way in. Each decision is a line on
 //! stderr.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::FromRawFd;
@@ -155,8 +157,15 @@ fn main() {
     // ★ Never the private-network grant: a workspace's registries are on
     // the internet.
     let policy = Policy { grant_private_network: false };
-    // SAFETY: portcullisd hands us the listening socket as stdin, and
-    // nothing else here owns descriptor 0.
+    // SAFETY: zeroed `stat` is valid for `libc::fstat` to populate.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstat(0)` verifies fd 0 is an open socket before adopting it.
+    if unsafe { libc::fstat(0, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+        eprintln!("egress: standard input is not a socket");
+        std::process::exit(1);
+    }
+    // SAFETY: fd 0 was verified to be an open socket handed to us by portcullisd,
+    // and nothing else here owns descriptor 0.
     let l = unsafe { TcpListener::from_raw_fd(0) };
     eprintln!("egress: up, {} hosts", hosts.len());
     let live = Arc::new(AtomicUsize::new(0));

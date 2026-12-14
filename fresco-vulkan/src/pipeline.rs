@@ -129,14 +129,20 @@ impl OpPipelines {
         })
     }
 
-    /// Destroy all owned Vulkan objects. Caller must hold device idle.
+    /// Destroy all owned Vulkan objects.
+    ///
+    /// # Safety
+    /// Caller must ensure `device` is idle and owns all handles in `self`.
     pub unsafe fn destroy(&self, device: &ash::Device) {
-        device.destroy_pipeline(self.render_pipeline, None);
-        device.destroy_pipeline_layout(self.render_pipe_layout, None);
-        device.destroy_descriptor_set_layout(self.render_set_layout, None);
-        device.destroy_pipeline(self.compute_pipeline, None);
-        device.destroy_pipeline_layout(self.compute_pipe_layout, None);
-        device.destroy_descriptor_set_layout(self.compute_set_layout, None);
+        // SAFETY: caller guarantees `device` is idle and owns these handles.
+        unsafe {
+            device.destroy_pipeline(self.render_pipeline, None);
+            device.destroy_pipeline_layout(self.render_pipe_layout, None);
+            device.destroy_descriptor_set_layout(self.render_set_layout, None);
+            device.destroy_pipeline(self.compute_pipeline, None);
+            device.destroy_pipeline_layout(self.compute_pipe_layout, None);
+            device.destroy_descriptor_set_layout(self.compute_set_layout, None);
+        }
     }
 }
 
@@ -147,6 +153,7 @@ fn create_set_layout(
     bindings: &[vk::DescriptorSetLayoutBinding],
 ) -> anyhow::Result<vk::DescriptorSetLayout> {
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings);
+    // SAFETY: `device` is valid and `info` / `bindings` remain live for the call.
     Ok(unsafe { device.create_descriptor_set_layout(&info, None) }?)
 }
 
@@ -155,6 +162,7 @@ fn create_pipe_layout(
     set_layouts: &[vk::DescriptorSetLayout],
 ) -> anyhow::Result<vk::PipelineLayout> {
     let info = vk::PipelineLayoutCreateInfo::default().set_layouts(set_layouts);
+    // SAFETY: `device` is valid and `set_layouts` remain live for the call.
     Ok(unsafe { device.create_pipeline_layout(&info, None) }?)
 }
 
@@ -164,6 +172,7 @@ fn create_shader_module(device: &ash::Device, spirv: &[u32])
     -> anyhow::Result<vk::ShaderModule>
 {
     let info = vk::ShaderModuleCreateInfo::default().code(spirv);
+    // SAFETY: `device` is valid and `spirv` remains live for the call.
     Ok(unsafe { device.create_shader_module(&info, None) }?)
 }
 
@@ -182,11 +191,13 @@ fn create_compute_pipeline(
     let info = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
         .layout(layout);
+    // SAFETY: `device`, `module`, `entry_c`, and `layout` are valid and live for the call.
     let pipelines = unsafe {
         device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
     }.map_err(|(_, e)| anyhow::anyhow!("create_compute_pipelines: {e:?}"))?;
     /* Shader modules can be destroyed after pipeline creation — they're
      * baked into the pipeline at this point. */
+    // SAFETY: `module` was created on `device` and is no longer referenced once pipeline creation returned.
     unsafe { device.destroy_shader_module(module, None); }
     Ok(pipelines[0])
 }
@@ -289,9 +300,11 @@ fn create_render_pipeline(
         .render_pass(render_pass)
         .subpass(0);
 
+    // SAFETY: `device`, shader modules, `layout`, and `render_pass` are valid and live for the call.
     let pipelines = unsafe {
         device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
     }.map_err(|(_, e)| anyhow::anyhow!("create_graphics_pipelines: {e:?}"))?;
+    // SAFETY: `vert` and `frag` were created on `device` and are no longer needed after pipeline creation.
     unsafe {
         device.destroy_shader_module(vert, None);
         device.destroy_shader_module(frag, None);

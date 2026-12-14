@@ -1,5 +1,7 @@
 //! The disabled integration build's networkless text-only reader.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(target_os = "freebsd")]
 fn main() {
     if freebsd::run().is_err() {

@@ -341,6 +341,7 @@ impl Sheet<'_> {
                 _ => continue,
             };
             if !gate
+                // SAFETY: geteuid cannot fail.
                 .approve(press, unsafe { libc::geteuid() })
                 .is_ok_and(|window| window == id)
             {

@@ -5,6 +5,8 @@
 //! the touchpad stage ([`touchpad`]) and the wire to clients ([`wire`]). `tactusd` (src/bin) does the I/O:
 //! it finds devices, reads them, runs the stages and serves frescod.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod decode;
 pub mod hid;
 pub mod pointer;

@@ -2,6 +2,8 @@
 //! end-to-end. No fresco-text dependency, no font file shipped, no
 //! client-side atlas.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

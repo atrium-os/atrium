@@ -12,7 +12,7 @@
 //! (FreeBSD encodes the payload length into the request), so they stay
 //! correct as long as the structs mirror the C ones byte-for-byte.
 
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
 // ── FreeBSD _IOC encoding (sys/ioccom.h). ───────────────────────────────
 const IOC_VOID: libc::c_ulong = 0x2000_0000;
@@ -128,12 +128,49 @@ struct DisplayPageFlip {
     _pad0: u32,
 }
 
+/// # Safety
+/// `fd` must be an open descriptor supporting `req`, and `arg` must be a valid
+/// writable pointer to `T` matching the ioctl's expected ABI.
 unsafe fn ioctl_ptr<T>(fd: RawFd, req: libc::c_ulong, arg: *mut T) -> Result<(), String> {
-    if libc::ioctl(fd, req, arg) != 0 {
+    // SAFETY: caller guarantees `fd` and `arg` match `req`.
+    if unsafe { libc::ioctl(fd, req, arg) } != 0 {
         let e = std::io::Error::last_os_error();
         return Err(format!("ioctl({req:#x}): {e}"));
     }
     Ok(())
+}
+
+pub(crate) fn checked_scanout_len(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("degenerate mode {width}x{height}"));
+    }
+    u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| format!("scanout dimensions overflow: {width}x{height}"))
+}
+
+pub(crate) fn validate_alloc_size(al_size: u64, fb_len: usize) -> Result<usize, String> {
+    if al_size < fb_len as u64 {
+        return Err(format!("allocated scanout BO ({al_size} bytes) smaller than framebuffer ({fb_len} bytes)"));
+    }
+    usize::try_from(al_size)
+        .map_err(|_| format!("allocated scanout BO size {al_size} exceeds usize"))
+}
+
+struct MmapGuard {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Drop for MmapGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            // SAFETY: `ptr` and `len` came from a successful `libc::mmap`.
+            unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len); }
+        }
+    }
 }
 
 /// An open, mode-set scanout surface: a CPU-visible BGRA framebuffer the
@@ -154,30 +191,43 @@ impl Scanout {
     /// allocate + map a scanout BO, and set the mode (showing a cleared
     /// frame). Returns the surface ready for [`Scanout::present_rgba`].
     pub fn open() -> Result<Scanout, String> {
-        let gpu_fd = unsafe { libc::open(c"/dev/atrium-gpu0".as_ptr(), libc::O_RDWR) };
-        if gpu_fd < 0 {
+        // SAFETY: static NUL-terminated path literal.
+        let gpu_raw = unsafe { libc::open(c"/dev/atrium-gpu0".as_ptr(), libc::O_RDWR) };
+        if gpu_raw < 0 {
             return Err(format!("open /dev/atrium-gpu0: {} (is the atrium-virtio-gpu \
                 kmod loaded? boot with run-vm.sh --virtio-gpu --display)",
                 std::io::Error::last_os_error()));
         }
-        let dpy_fd = unsafe { libc::open(c"/dev/atrium-display0".as_ptr(), libc::O_RDWR) };
-        if dpy_fd < 0 {
+        // SAFETY: `gpu_raw` is a fresh open fd checked `>= 0`.
+        let gpu_fd = unsafe { OwnedFd::from_raw_fd(gpu_raw) };
+
+        // SAFETY: static NUL-terminated path literal.
+        let dpy_raw = unsafe { libc::open(c"/dev/atrium-display0".as_ptr(), libc::O_RDWR) };
+        if dpy_raw < 0 {
             return Err(format!("open /dev/atrium-display0: {}", std::io::Error::last_os_error()));
         }
+        // SAFETY: `dpy_raw` is a fresh open fd checked `>= 0`.
+        let dpy_fd = unsafe { OwnedFd::from_raw_fd(dpy_raw) };
 
-        let mut bind = DisplayBindGpu { gpu_fd, _pad0: 0 };
-        unsafe { ioctl_ptr(dpy_fd, iow::<DisplayBindGpu>(D, 0), &mut bind)?; }
+        let mut bind = DisplayBindGpu { gpu_fd: gpu_fd.as_raw_fd(), _pad0: 0 };
+        // SAFETY: `dpy_fd` is open and `&mut bind` matches `DisplayBindGpu`.
+        unsafe { ioctl_ptr(dpy_fd.as_raw_fd(), iow::<DisplayBindGpu>(D, 0), &mut bind)?; }
 
         // Two-call connector enumeration: count, then list.
         let mut en = DisplayEnum { count_in: 0, count_out: 0, connectors_ptr: 0 };
-        unsafe { ioctl_ptr(dpy_fd, iowr::<DisplayEnum>(D, 1), &mut en)?; }
+        // SAFETY: `dpy_fd` is open and `&mut en` matches `DisplayEnum`.
+        unsafe { ioctl_ptr(dpy_fd.as_raw_fd(), iowr::<DisplayEnum>(D, 1), &mut en)?; }
         if en.count_out == 0 {
             return Err("no display connectors".into());
         }
         let mut conns = vec![DisplayConnector::default(); en.count_out as usize];
         en.count_in = en.count_out;
         en.connectors_ptr = conns.as_mut_ptr() as u64;
-        unsafe { ioctl_ptr(dpy_fd, iowr::<DisplayEnum>(D, 1), &mut en)?; }
+        // SAFETY: `conns` is sized for `en.count_in` `DisplayConnector` entries and outlives the ioctl.
+        unsafe { ioctl_ptr(dpy_fd.as_raw_fd(), iowr::<DisplayEnum>(D, 1), &mut en)?; }
+        if en.count_out == 0 {
+            return Err("no display connectors".into());
+        }
         let connector_id = conns[0].id;
 
         // First mode for connector 0.
@@ -186,42 +236,59 @@ impl Scanout {
             connector_id, count_in: 1, count_out: 0, _pad0: 0,
             modes_ptr: &mut mode as *mut _ as u64,
         };
-        unsafe { ioctl_ptr(dpy_fd, iowr::<DisplayModesQuery>(D, 2), &mut mq)?; }
-        let (width, height) = (mode.width, mode.height);
-        if width == 0 || height == 0 {
-            return Err(format!("degenerate mode {width}x{height}"));
+        // SAFETY: `mode` is a live `DisplayMode` matching `count_in = 1`.
+        unsafe { ioctl_ptr(dpy_fd.as_raw_fd(), iowr::<DisplayModesQuery>(D, 2), &mut mq)?; }
+        if mq.count_out == 0 {
+            return Err("connector reported no display modes".into());
         }
+        let (width, height) = (mode.width, mode.height);
+        let fb_len = checked_scanout_len(width, height)?;
+        let pixels = (width as usize) * (height as usize);
 
         // Allocate + map the scanout BO.
-        let fb_len = (width as usize) * (height as usize) * 4;
         let mut al = GpuAlloc {
             size: fb_len as u64,
             flags: ATRIUM_GPU_BO_GPU_VISIBLE | ATRIUM_GPU_BO_CPU_VISIBLE
                 | ATRIUM_GPU_BO_COHERENT | ATRIUM_GPU_BO_SCANOUT,
             ..Default::default()
         };
-        unsafe { ioctl_ptr(gpu_fd, iowr::<GpuAlloc>(G, 1), &mut al)?; }
-        let fb = unsafe {
-            libc::mmap(std::ptr::null_mut(), al.size as usize,
+        // SAFETY: `gpu_fd` is open and `&mut al` matches `GpuAlloc`.
+        unsafe { ioctl_ptr(gpu_fd.as_raw_fd(), iowr::<GpuAlloc>(G, 1), &mut al)?; }
+        let map_len = validate_alloc_size(al.size, fb_len)?;
+        // SAFETY: `gpu_fd` is an open GPU fd, `map_len >= fb_len`, and `al.mmap_offset` came from `GpuAlloc`.
+        let fb_raw = unsafe {
+            libc::mmap(std::ptr::null_mut(), map_len,
                 libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED,
-                gpu_fd, al.mmap_offset as libc::off_t)
+                gpu_fd.as_raw_fd(), al.mmap_offset as libc::off_t)
         };
-        if fb == libc::MAP_FAILED {
+        if fb_raw == libc::MAP_FAILED {
             return Err(format!("mmap scanout BO: {}", std::io::Error::last_os_error()));
         }
-        let fb = fb as *mut u32;
+        let mut guard = MmapGuard { ptr: fb_raw as *mut u8, len: map_len };
+        let fb = fb_raw as *mut u32;
         // Clear to opaque black so the first SET_MODE shows a defined frame.
-        unsafe { std::ptr::write_bytes(fb as *mut u8, 0, fb_len); }
-        for i in 0..(width as usize * height as usize) {
-            unsafe { *fb.add(i) = 0xff00_0000; }
+        // SAFETY: `fb` is a valid `map_len`-byte mapping (`>= fb_len`) and `fb_len == pixels * 4`.
+        unsafe {
+            std::ptr::write_bytes(fb as *mut u8, 0, fb_len);
+            for i in 0..pixels {
+                *fb.add(i) = 0xff00_0000;
+            }
         }
 
         let mut sm = DisplaySetMode { connector_id, scanout_handle: al.handle, mode };
-        unsafe { ioctl_ptr(dpy_fd, iow::<DisplaySetMode>(D, 3), &mut sm)?; }
+        // SAFETY: `dpy_fd` is open and `&mut sm` matches `DisplaySetMode`.
+        unsafe { ioctl_ptr(dpy_fd.as_raw_fd(), iow::<DisplaySetMode>(D, 3), &mut sm)?; }
 
+        guard.ptr = std::ptr::null_mut();
         Ok(Scanout {
-            gpu_fd, dpy_fd, width, height, connector_id,
-            scanout_handle: al.handle, fb, fb_len,
+            gpu_fd: gpu_fd.into_raw_fd(),
+            dpy_fd: dpy_fd.into_raw_fd(),
+            width,
+            height,
+            connector_id,
+            scanout_handle: al.handle,
+            fb,
+            fb_len: map_len,
         })
     }
 
@@ -236,6 +303,7 @@ impl Scanout {
             let (r, g, b, a) = (rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], rgba[i * 4 + 3]);
             // Little-endian u32 0xAARRGGBB stores bytes B,G,R,A → BGRA scanout.
             let bgra = (a as u32) << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
+            // SAFETY: `self.fb` points to a live mapping of at least `pixels * 4` bytes.
             unsafe { *self.fb.add(i) = bgra; }
         }
         let mut pf = DisplayPageFlip {
@@ -243,16 +311,33 @@ impl Scanout {
             scanout_handle: self.scanout_handle,
             ..Default::default()
         };
+        // SAFETY: `self.dpy_fd` is open and `&mut pf` matches `DisplayPageFlip`.
         unsafe { ioctl_ptr(self.dpy_fd, iow::<DisplayPageFlip>(D, 4), &mut pf) }
     }
 }
 
 impl Drop for Scanout {
     fn drop(&mut self) {
+        // SAFETY: `fb`/`fb_len` came from `mmap` and both fds are owned by `Scanout`.
         unsafe {
             libc::munmap(self.fb as *mut libc::c_void, self.fb_len);
             libc::close(self.gpu_fd);
             libc::close(self.dpy_fd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scanout_len_rejects_overflow_and_undersized_alloc() {
+        assert!(checked_scanout_len(0, 100).is_err());
+        assert!(checked_scanout_len(u32::MAX, u32::MAX).is_err());
+        let len = checked_scanout_len(1920, 1080).unwrap();
+        assert_eq!(len, 1920 * 1080 * 4);
+        assert!(validate_alloc_size(len as u64 - 4, len).is_err());
+        assert_eq!(validate_alloc_size(len as u64, len).unwrap(), len);
     }
 }

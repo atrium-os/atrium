@@ -18,6 +18,8 @@
 //! in-process instance to the channel changes the transport, not the
 //! interface.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use serde::{Deserialize, Serialize};
 
 pub mod client;
@@ -237,6 +239,7 @@ pub fn anon_file() -> std::io::Result<(std::fs::File, std::os::fd::OwnedFd)> {
     #[allow(unused_imports)]
     use std::os::fd::{FromRawFd, OwnedFd};
     #[cfg(target_os = "freebsd")]
+    // SAFETY: `memfd_create` / `dup` / `cap_rights_limit` operate on descriptors freshly created by this call; `fd` and `ro` are each wrapped in `File`/`OwnedFd` once.
     unsafe {
         // memfd_create is shm_open2(SHM_ANON) with SHM_GROW_ON_WRITE: a
         // plain SHM_ANON object refuses writes past its size, so filling it
@@ -251,6 +254,7 @@ pub fn anon_file() -> std::io::Result<(std::fs::File, std::os::fd::OwnedFd)> {
         return Ok((std::fs::File::from_raw_fd(fd), OwnedFd::from_raw_fd(ro)));
     }
     #[cfg(target_os = "linux")]
+    // SAFETY: `memfd_create` / `open("/proc/self/fd/...")` create and reopen an owned anonymous memfd; `fd` and `ro` are closed on error or owned once each.
     unsafe {
         let fd = libc::memfd_create(c"nuntius".as_ptr(), libc::MFD_CLOEXEC);
         if fd < 0 { return Err(std::io::Error::last_os_error()) }

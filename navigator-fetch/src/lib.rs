@@ -6,6 +6,8 @@
 //! it can do then is exactly `fetch`: resolve, connect, TLS, one bounded GET,
 //! a bounded number of redirects.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod addr;
 pub mod dns;
 pub mod http;

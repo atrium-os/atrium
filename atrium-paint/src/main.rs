@@ -17,6 +17,8 @@
 //! frescod (no $ATRIUM_FRESCO_SOCKET / connect refused);
 //! 2 = window creation failed.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use atrium::{
     atrium_exit, atrium_init, atrium_log,
     atrium_window_destroy, atrium_window_fill_rect,
@@ -28,13 +30,23 @@ use atrium::{
 use std::ffi::CString;
 use std::time::{Duration, Instant};
 
+fn to_cstring_lossy(msg: &str) -> CString {
+    if let Ok(c) = CString::new(msg) {
+        return c;
+    }
+    let sanitized: Vec<u8> = msg.bytes().map(|b| if b == 0 { b'?' } else { b }).collect();
+    CString::new(sanitized).expect("all interior NUL bytes were replaced")
+}
+
 fn log_info(msg: &str) {
-    let c = CString::new(msg).unwrap();
+    let c = to_cstring_lossy(msg);
+    // SAFETY: `c` is a valid NUL-terminated CString live for the duration of `atrium_log`.
     unsafe { atrium_log(ATRIUM_LOG_INFO, c.as_ptr()); }
 }
 
 fn log_error(msg: &str) {
-    let c = CString::new(msg).unwrap();
+    let c = to_cstring_lossy(msg);
+    // SAFETY: `c` is a valid NUL-terminated CString live for the duration of `atrium_log`.
     unsafe { atrium_log(ATRIUM_LOG_ERROR, c.as_ptr()); }
 }
 
@@ -51,7 +63,8 @@ fn main() {
     let max_ms: u64 = std::env::var("ATRIUM_PAINT_MAX_MS")
         .ok().and_then(|s| s.parse().ok()).unwrap_or(60_000);
 
-    let title = CString::new("atrium-paint").unwrap();
+    let title = to_cstring_lossy("atrium-paint");
+    // SAFETY: `title` is a valid NUL-terminated CString live for `atrium_window_open`.
     let id = unsafe { atrium_window_open(title.as_ptr(), 640, 480) };
     if id == ATRIUM_ERR_NO_FRESCO {
         log_error("atrium-paint: $ATRIUM_FRESCO_SOCKET not set; \
@@ -89,6 +102,7 @@ fn main() {
         let mut ev = AtriumWindowEvent {
             kind: 0, _pad: 0, window_id: 0, arg1: 0, arg2: 0,
         };
+        // SAFETY: `&mut ev` points to a valid writable `AtriumWindowEvent`.
         let rc = unsafe { atrium_window_poll_event(&mut ev) };
         match rc {
             1 => {
@@ -123,4 +137,15 @@ fn main() {
     }
     let _ = atrium_window_destroy(window_id);
     atrium_exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_cstring_lossy_handles_interior_nul() {
+        let c = to_cstring_lossy("bad\0msg");
+        assert_eq!(c.to_str().unwrap(), "bad?msg");
+    }
 }

@@ -1,6 +1,8 @@
 //! `peregrinus-runtime` — `libperegrinus.so.1` C-ABI runtime entry point for
 //! Peregrinus foreign application bundles.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod bridge_server;
 pub mod rootfs;
 pub mod worker;

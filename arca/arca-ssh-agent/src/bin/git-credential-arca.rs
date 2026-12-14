@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! git-credential-arca: git's credential helper in a workspace
 //! (dev-tools.md §8, arca.md §9.1). portcullisd puts it on the
 //! workspace's PATH and sets `credential.helper=arca` when the workspace

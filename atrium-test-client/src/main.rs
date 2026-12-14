@@ -9,6 +9,8 @@
 //! makes the scene description ~30 lines shorter and the wire bytes
 //! roughly 100× smaller for a one-rect scene.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::{PathParams, RectParams};
 

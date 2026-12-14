@@ -1,6 +1,8 @@
 //! Minimal native FreeBSD worker stub ELF (`bin/vaahana-worker`) dynamically
 //! linked against `libperegrinus.so.1` for §7.5 `[[workers]]` two-process isolation.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::process::ExitCode;
 
 use libc::{c_char, c_int};

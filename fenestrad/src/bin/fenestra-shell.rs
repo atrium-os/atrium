@@ -8,6 +8,8 @@
 //! else `$FENESTRA_MINT_SOCK`, else /var/run/fenestra/mint.sock. The mint holds `K_sess` and goes
 //! back to the viewer only inside the SSH channel.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;

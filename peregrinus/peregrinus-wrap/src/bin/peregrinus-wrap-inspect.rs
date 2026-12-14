@@ -7,6 +7,8 @@
 //! On FreeBSD, narrows capability rights on `fd 3`, `fd 4`, stdout, and stderr,
 //! and calls `cap_enter()` BEFORE reading a single byte from `fd 3`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};

@@ -14,6 +14,8 @@
 //!   flags, expunges, and which messages still want their text.
 //! - [`Engine::open`]: a message for reading, parsed alone in its own jail.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};

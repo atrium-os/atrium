@@ -1,5 +1,7 @@
 //! `peregrinus-mock-guest` — standalone mock guest binary speaking `FEN1` or headless CLI.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;

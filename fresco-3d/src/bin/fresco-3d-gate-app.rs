@@ -1,5 +1,7 @@
 //! Signed stimulus only. The jail has a private worker channel on fd 0 and a
 //! gate supervisor channel on fd 1. Neither channel provides image readback.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
 #[path = "../../../fresco-render-core/examples/physical_scene/fixture.rs"]
 mod fixture;
 #[path = "gate/window.rs"]

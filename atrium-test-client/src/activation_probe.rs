@@ -9,6 +9,8 @@
 //!
 //! Usage: atrium-activation-probe SOCK WM_SOCK INJECT_SOCK ACTIVATION_SOCK
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::{Connection, Event};
 use fresco_protocol::activation::{kind, op, purpose, refusal, Consume, ConsumeResult, Grant, GrantResult, Token};
 use fresco_protocol::{RectParams, WindowHints, WmRole};

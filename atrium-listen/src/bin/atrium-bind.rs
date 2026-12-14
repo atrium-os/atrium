@@ -11,6 +11,8 @@
 //! when the daemon has finished starting. If the bind fails, the daemon is
 //! started anyway and binds the socket itself.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::ffi::OsString;
 use std::os::fd::IntoRawFd;
 use std::os::unix::process::CommandExt;
@@ -52,7 +54,9 @@ fn main() {
                     libc::close(fd);
                 } else {
                     let fl = libc::fcntl(3, libc::F_GETFD);
-                    libc::fcntl(3, libc::F_SETFD, fl & !libc::FD_CLOEXEC);
+                    if fl >= 0 {
+                        libc::fcntl(3, libc::F_SETFD, fl & !libc::FD_CLOEXEC);
+                    }
                 }
             }
             cmd.env("ATRIUM_LISTEN_FDS", "1").env("ATRIUM_LISTEN_PATHS", &path);

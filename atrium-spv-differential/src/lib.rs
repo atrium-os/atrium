@@ -18,6 +18,8 @@
 //! interpreter ↔ Cranelift ↔ bespoke, no two of which
 //! share frontend code.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::Path;
 use std::process::Command;
 
@@ -204,6 +206,7 @@ fn run_via_dlopen(
     link_to_shared_library(&obj_path, &lib_path)
         .map_err(|e| BackendError::Runtime(format!("link: {e}")))?;
 
+    // SAFETY: `lib_path` was just linked by `cc` as a native shared library; its constructors (if any) are trusted compiler output.
     let lib = unsafe { libloading::Library::new(&lib_path) }
         .map_err(|e| BackendError::Runtime(format!("dlopen: {e}")))?;
     type FsMain = unsafe extern "C" fn(
@@ -211,6 +214,7 @@ fn run_via_dlopen(
         f32, f32, f32, f32, u32,
         *mut f32, *mut f32,
     );
+    // SAFETY: `atrium_fs_main` in the compiled shader follows the `FsMain` ABI and `lib` outlives `fs_main`.
     let fs_main: libloading::Symbol<FsMain> = unsafe {
         lib.get(b"atrium_fs_main")
             .map_err(|e| BackendError::Runtime(
@@ -244,6 +248,8 @@ fn run_via_dlopen(
             .get(i)
             .map(|v| v.as_ptr())
             .unwrap_or(std::ptr::null());
+        // SAFETY: input pointers reference valid slice data or are null when empty/unused,
+        // and `out_color` / `out_depth` are writable stack outputs for this call.
         unsafe {
             fs_main(
                 in_varyings_ptr, uni_ptr, pc_ptr,

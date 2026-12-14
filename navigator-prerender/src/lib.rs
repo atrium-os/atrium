@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod subresource;
 pub mod srcset;
 pub mod geometry;

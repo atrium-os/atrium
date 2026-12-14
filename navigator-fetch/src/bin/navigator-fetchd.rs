@@ -31,6 +31,8 @@
 //! capability mode with no casper at all, so it can dial nothing; each
 //! request brings the one connected socket it may use.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use navigator_fetch::{addr::Policy, tls_config, Conversation};
 
 /// Our stdin, when it is a Unix socket: navigatord's channel for the
@@ -116,8 +118,15 @@ fn main() {
     if args.iter().any(|a| a == "--gate-control") {
         let fs_probe = |path: &str| {
             let p = std::ffi::CString::new(path).unwrap();
+            // SAFETY: `p` is a NUL-terminated path; probing open refusal in capability mode.
             let rc = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-            let e = if rc < 0 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) } else { unsafe { libc::close(rc) }; 0 };
+            let e = if rc < 0 {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            } else {
+                // SAFETY: `rc` is a newly opened fd >= 0.
+                unsafe { libc::close(rc) };
+                0
+            };
             println!("control (no sandbox): open({path}) rc={rc} errno={e} — gate row would {}",
                      if rc < 0 && e == libc::ECAPMODE { "PASS (BROKEN CHECK)" } else { "FAIL (as it must)" });
         };
@@ -170,21 +179,38 @@ fn run_gate(net: &navigator_fetch::Locked<navigator_fetch::sandbox::Net>, tls: &
     // ENOENT or EACCES — those would mean the path was looked up.
     for (name, path) in [("open", trust), ("open", "/etc/passwd"), ("open", "/"), ("open", "/tmp/nf-probe")] {
         let p = CString::new(path).unwrap();
+        // SAFETY: `p` is a NUL-terminated path; probing open refusal under Capsicum.
         let rc = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         let e = errno_of(rc);
+        if rc >= 0 {
+            // SAFETY: close if unexpectedly opened in a broken test environment.
+            unsafe { libc::close(rc) };
+        }
         row(&format!("{name}({path}) refused with ECAPMODE"), rc < 0 && e == libc::ECAPMODE, format!("rc={rc} errno={e}"));
     }
     let p = CString::new("/tmp/nf-probe-create").unwrap();
+    // SAFETY: `p` is a NUL-terminated path; probing O_CREAT refusal under Capsicum.
     let rc = unsafe { libc::open(p.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC, 0o600) };
     let e = errno_of(rc);
+    if rc >= 0 {
+        // SAFETY: close if unexpectedly opened.
+        unsafe { libc::close(rc) };
+    }
     row("open(O_CREAT) refused with ECAPMODE", rc < 0 && e == libc::ECAPMODE, format!("rc={rc} errno={e}"));
+    // SAFETY: zeroed `stat` is valid for `libc::stat` to populate.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let p = CString::new("/etc").unwrap();
+    // SAFETY: `p` is NUL-terminated and `st` is valid writable storage.
     let rc = unsafe { libc::stat(p.as_ptr(), &mut st) };
     let e = errno_of(rc);
     row("stat(/etc) refused with ECAPMODE", rc < 0 && e == libc::ECAPMODE, format!("rc={rc} errno={e}"));
+    // SAFETY: `p` is NUL-terminated; probing openat refusal under Capsicum.
     let rc = unsafe { libc::openat(libc::AT_FDCWD, p.as_ptr(), libc::O_RDONLY) };
     let e = errno_of(rc);
+    if rc >= 0 {
+        // SAFETY: close if unexpectedly opened.
+        unsafe { libc::close(rc) };
+    }
     row("openat(AT_FDCWD, /etc) refused with ECAPMODE", rc < 0 && e == libc::ECAPMODE, format!("rc={rc} errno={e}"));
 
     // The network, directly: a plain connect() is refused by the mode too.

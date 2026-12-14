@@ -89,10 +89,7 @@ impl Ring {
                 std::ptr::addr_of!((*hdr).frame_floats).read_volatile(),
             )
         };
-        let ok = cap.is_power_of_two()
-            && cap <= 1 << 24
-            && (1..=8).contains(&ff)
-            && Self::bytes_for(cap, ff).is_some_and(|need| need <= len);
+        let ok = Self::header_params_fit(cap, ff, len);
         if ok {
             Ok((cap, ff))
         } else {
@@ -100,6 +97,13 @@ impl Ring {
             unsafe { libc::munmap(map, len) };
             Err(io::Error::new(io::ErrorKind::InvalidData, "ring header does not fit its mapping"))
         }
+    }
+
+    fn header_params_fit(cap: u64, ff: u64, len: usize) -> bool {
+        cap.is_power_of_two()
+            && cap <= 1 << 24
+            && (1..=8).contains(&ff)
+            && Self::bytes_for(cap, ff).is_some_and(|need| need <= len)
     }
 
     fn bytes_for(capacity_frames: u64, frame_floats: u64) -> Option<usize> {
@@ -114,6 +118,16 @@ impl Ring {
         Some(total)
     }
 
+    fn params_valid(capacity_frames: u64, frame_floats: u64) -> Option<usize> {
+        if !capacity_frames.is_power_of_two()
+            || capacity_frames > (1 << 24)
+            || !(1..=8).contains(&frame_floats)
+        {
+            return None;
+        }
+        Self::bytes_for(capacity_frames, frame_floats)
+    }
+
     fn validate_params(capacity_frames: u64, frame_floats: u64) -> io::Result<usize> {
         assert!(capacity_frames.is_power_of_two(), "capacity must be 2^n");
         if capacity_frames > (1 << 24) || !(1..=8).contains(&frame_floats) {
@@ -122,7 +136,7 @@ impl Ring {
                 "invalid ring capacity or channel count",
             ));
         }
-        Self::bytes_for(capacity_frames, frame_floats)
+        Self::params_valid(capacity_frames, frame_floats)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ring size overflow"))
     }
 
@@ -643,5 +657,124 @@ mod tests {
         assert!(Ring::create("/ring\0nul", 8, 2).is_err());
         assert!(Ring::create("/ring-zero-ch", 8, 0).is_err());
         assert!(Ring::open("/ring\0nul", false).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_bytes_for_overflow_and_isize_bound() {
+        let cap: u64 = kani::any();
+        let ff: u64 = kani::any();
+
+        if let Some(total) = Ring::bytes_for(cap, ff) {
+            assert!(total >= std::mem::size_of::<Header>());
+            assert!(total <= isize::MAX as usize);
+        }
+
+        // Any capacity above the maximum possible frame count for 1+ floats must reject.
+        if ff >= 1 && cap > (isize::MAX as u64 - std::mem::size_of::<Header>() as u64) / 4 {
+            assert!(Ring::bytes_for(cap, ff).is_none());
+        }
+    }
+
+    #[kani::proof]
+    fn prove_param_validation_rejects_invalid() {
+        let cap: u64 = kani::any();
+        let ff: u64 = kani::any();
+        let len: usize = kani::any();
+
+        let fits = Ring::header_params_fit(cap, ff, len);
+        let valid = Ring::params_valid(cap, ff);
+        if ff == 0 || ff > 8 || !cap.is_power_of_two() || cap > (1 << 24) {
+            assert!(!fits);
+            assert!(valid.is_none());
+        } else {
+            let need = valid.expect("valid cap/ff must succeed");
+            assert!(need <= isize::MAX as usize);
+            assert!(need >= std::mem::size_of::<Header>());
+            assert_eq!(fits, need <= len);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_ring_index_mask_and_wrapping_bounds() {
+        let cap: u64 = kani::any();
+        let ff: u64 = kani::any();
+        kani::assume(cap.is_power_of_two() && cap <= (1 << 24));
+        kani::assume((1..=8).contains(&ff));
+
+        let cursor: u64 = kani::any();
+        let n: u64 = kani::any();
+        kani::assume(n <= cap);
+        let i: u64 = kani::any();
+        kani::assume(i < n);
+        let c: u64 = kani::any();
+        kani::assume(c < ff);
+
+        let mask = cap - 1;
+        let frame_idx = cursor.wrapping_add(i) & mask;
+        assert!(frame_idx < cap);
+
+        let slot = frame_idx * ff;
+        assert!(slot + c < cap * ff);
+
+        let total = Ring::bytes_for(cap, ff).expect("valid ring size");
+        let byte_off = std::mem::size_of::<Header>()
+            + ((slot + c) as usize) * std::mem::size_of::<f32>();
+        assert!(byte_off + std::mem::size_of::<f32>() <= total);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_ring_read_write_hostile_peer_and_wrap() {
+        #[repr(C)]
+        struct Backing {
+            hdr: Header,
+            samples: [f32; 8],
+        }
+
+        const CAP: u64 = 4;
+        const FF: u64 = 2;
+
+        let init_head: u64 = kani::any();
+        let init_tail: u64 = kani::any();
+        let mut backing = Backing {
+            hdr: Header {
+                capacity_frames: CAP,
+                frame_floats: FF,
+                head: AtomicU64::new(init_head),
+                tail: AtomicU64::new(init_tail),
+            },
+            samples: [0.0f32; 8],
+        };
+        let len = std::mem::size_of::<Backing>();
+        let map = (&mut backing as *mut Backing).cast::<libc::c_void>();
+
+        let prod = Ring::from_map(map, len, CAP, FF, true, false);
+        let cons = Ring::from_map(map, len, CAP, FF, false, false);
+
+        assert!(prod.readable() <= CAP);
+        assert!(prod.writable() <= CAP);
+        assert_eq!(prod.readable() + prod.writable(), CAP);
+        assert!(prod.peer_consumed() <= prod.written());
+
+        assert!(cons.readable() <= CAP);
+        assert!(cons.writable() <= CAP);
+        assert_eq!(cons.readable() + cons.writable(), CAP);
+
+        let in_buf: [f32; 8] = kani::any();
+        let in_len: usize = kani::any();
+        kani::assume(in_len <= in_buf.len());
+        let written = prod.write(&in_buf[..in_len]);
+        assert!(written <= CAP);
+
+        let mut out_buf = [0.0f32; 8];
+        let out_len: usize = kani::any();
+        kani::assume(out_len <= out_buf.len());
+        let read = cons.read(&mut out_buf[..out_len]);
+        assert!(read <= CAP);
     }
 }

@@ -5,6 +5,8 @@
 //! per frame. A 1 Hz `EVFILT_TIMER` drives re-render; keyboard `Esc`
 //! quits via the EV_INPUT_KEY (M3a) event surface.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod render;
 
 use std::io;
@@ -20,13 +22,16 @@ const WIN_W: u32 = 480;
 const WIN_H: u32 = 480;
 
 fn local_hms() -> (u32, u32, u32) {
-    unsafe {
-        let mut t: libc::time_t = 0;
-        libc::time(&mut t);
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        (tm.tm_hour as u32, tm.tm_min as u32, tm.tm_sec as u32)
+    let mut t: libc::time_t = 0;
+    // SAFETY: `t` is a valid stack `time_t` out-parameter.
+    unsafe { libc::time(&mut t) };
+    // SAFETY: `libc::tm` is a C struct that is valid when zero-initialized.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `t` and `tm` are valid stack locals passed to reentrant `localtime_r`.
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return (0, 0, 0);
     }
+    (tm.tm_hour as u32, tm.tm_min as u32, tm.tm_sec as u32)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -47,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("atrium-clock-socket: first frame rendered ({h:02}:{m:02}:{s:02})");
 
     /* kqueue: socket fd (events) + 1-second timer. */
+    // SAFETY: `kqueue()` allocates a fresh kernel event queue descriptor.
     let kq = unsafe { libc::kqueue() };
     if kq < 0 { return Err(io::Error::last_os_error().into()); }
     let chgs = [
@@ -66,15 +72,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             udata:  ptr::null_mut(), ext: [0; 4],
         },
     ];
+    // SAFETY: `kq` is a live kqueue fd and `chgs` points to 2 initialized `kevent` entries.
     if unsafe { libc::kevent(kq, chgs.as_ptr(), 2, ptr::null_mut(), 0, ptr::null()) } < 0 {
         return Err(io::Error::last_os_error().into());
     }
 
-    let mut events: [MaybeUninit<libc::kevent>; 8] =
-        unsafe { MaybeUninit::uninit().assume_init() };
+    let mut events: [MaybeUninit<libc::kevent>; 8] = [const { MaybeUninit::uninit() }; 8];
     let mut alive = true;
 
     while alive {
+        // SAFETY: `kq` is a live kqueue fd and `events` is a writable 8-element kevent buffer.
         let n = unsafe {
             libc::kevent(kq, ptr::null(), 0,
                 events.as_mut_ptr() as *mut libc::kevent, events.len() as i32,
@@ -83,7 +90,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if n < 0 { return Err(io::Error::last_os_error().into()); }
 
         let mut tick = false;
-        for i in 0..n as usize {
+        for i in 0..(n as usize).min(events.len()) {
+            // SAFETY: `kevent(2)` initialized `n` elements of `events`.
             let ev = unsafe { events[i].assume_init() };
             if ev.filter == libc::EVFILT_TIMER {
                 tick = true;
@@ -112,6 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     eprintln!("atrium-clock-socket: exiting");
+    // SAFETY: `kq` is our owned kqueue descriptor, closed once on exit.
     let _ = unsafe { libc::close(kq) };
     Ok(())
 }

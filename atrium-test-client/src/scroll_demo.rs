@@ -10,6 +10,8 @@
 //! A whole-pixel step lets the renderer shift; a fractional one (6.5)
 //! makes it draw the viewport in full, for comparison.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::{Connection, Event};
 use fresco_protocol::{fill_verb as v, group_flags, FillPaint, FillParams, GroupParams, RectParams, WindowHints};
 use std::time::{Duration, Instant};

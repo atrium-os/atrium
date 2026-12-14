@@ -3,6 +3,8 @@
 //! 96-triangle notched plate (`ATRIUM_CORE_MESH`) and camera view
 //! (`ATRIUM_CORE_MESH_VIEW`), and updates the camera on remote arrow presses.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::error::Error;
 
 use fresco_client::{Connection, Event};

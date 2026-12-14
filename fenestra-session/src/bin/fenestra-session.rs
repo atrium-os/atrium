@@ -14,6 +14,8 @@
 //! With `--grace S` the session ends once it has had no viewer for S
 //! seconds (from the start, or from its last viewer leaving).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::sync::Arc;

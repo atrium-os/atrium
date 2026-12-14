@@ -1,4 +1,7 @@
 //! Persona-local planning with floating, all-day and source-zoned commitments.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod ical_format;
 pub mod import;
 pub mod invitation;

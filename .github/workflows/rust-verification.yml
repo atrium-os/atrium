@@ -23,7 +23,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'atrium-tessera/rs/tessera-decode/**'
+      - 'atrium-tessera/rs/**'
       - 'atrium-ksig/**'
       - 'atrium-fdpass/**'
       - 'atrium-fde/**'
@@ -31,13 +31,27 @@ on:
       - 'atrium-liveupd/**'
       - 'portcullis/**'
       - 'aqueduct/**'
+      - 'aqueduct-gpu/**'
       - 'arca/**'
       - 'sigillum/**'
       - 'crypta/**'
       - 'aura/**'
       - 'capsa/**'
       - 'frescod/**'
+      - 'fresco-vulkan/**'
+      - 'fresco-split/**'
+      - 'fresco-compute/**'
+      - 'fresco-scene-server/**'
+      - 'fresco-3d/**'
+      - 'fresco-render-core/**'
+      - 'carillon-transport/**'
+      - 'carillon-guest/**'
       - 'atrium-gpu-rs/**'
+      - 'atrium-gpu-amd/probe/**'
+      - 'atrium-bootfb-rs/**'
+      - 'atrium-paint/**'
+      - 'atrium-fonts/**'
+      - 'pergola/**'
       - 'atrium-net/**'
       - 'atrium-gpu-app/**'
       - 'atrium-vk-icd/**'
@@ -54,11 +68,36 @@ on:
       - 'memoryd/**'
       - 'moderamen/**'
       - 'navigatord/**'
+      - 'navigator-ui/**'
       - 'praeco/**'
       - 'prelum/**'
+      - 'prelum-sheet/**'
       - 'scrinium/**'
       - 'stoa/**'
       - 'vinculum/**'
+      - 'vinculum-atrium-audio/**'
+      - 'atrium-devevents/**'
+      - 'forum-wm/**'
+      - 'tactus/**'
+      - 'atrium-listen/**'
+      - 'curia/**'
+      - 'atrium-term-socket/**'
+      - 'sdk/atrium-worker/**'
+      - 'atrium-clock-socket/**'
+      - 'atrium-inspect/**'
+      - 'atrium-open/**'
+      - 'atrium-test-client/**'
+      - 'opifex-sheet/**'
+      - 'monstrator/**'
+      - 'nuntius/**'
+      - 'atrium-oobe/**'
+      - 'mail/mail-sync/**'
+      - 'atrium-calendar/**'
+      - 'atrium-sheets/**'
+      - 'atrium-slides/**'
+      - 'atrium-write/**'
+      - 'officina-convert/**'
+      - 'memprobe/**'
       - 'scripts/kani-check.sh'
       - 'scripts/miri-check.sh'
       - 'scripts/tcb-fuzz-smoke.sh'
@@ -155,8 +194,7 @@ jobs:
             --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
             -- -D clippy::undocumented_unsafe_blocks)
           (cd frescod && GIT_CONFIG_GLOBAL=/dev/null cargo clippy \
-            --bin frescod --bin fresco-renderer --bin frescod-vulkan-smoke \
-            --bin lane-client --bin frescod-wm-harness \
+            --bins \
             --target aarch64-unknown-freebsd \
             --config 'build.build-dir="/tmp/atrium-build-ci"' \
             --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
@@ -190,16 +228,42 @@ jobs:
               --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
               -- -D clippy::undocumented_unsafe_blocks)
           done
-          (cd aqueduct-gpu-host && cargo clippy --lib --bins --target aarch64-unknown-freebsd \
+          (cd aqueduct-gpu-host && GIT_CONFIG_GLOBAL=/dev/null cargo clippy --lib --bins --target aarch64-unknown-freebsd \
             --config 'build.build-dir="/tmp/atrium-build-ci"' \
             --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
             -- -D clippy::undocumented_unsafe_blocks)
+          (cd atrium-tessera/rs && GIT_CONFIG_GLOBAL=/dev/null cargo clippy --workspace --lib --bins --target aarch64-unknown-freebsd \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
+          (cd memprobe && cargo clippy --no-default-features --bins --target aarch64-unknown-freebsd \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
+          for dir in fresco-vulkan fresco-split fresco-compute fresco-scene-server carillon-transport atrium-bootfb-rs atrium-fonts pergola atrium-devevents sdk/atrium-worker atrium-open nuntius; do
+            (cd "$dir" && cargo clippy --lib --target aarch64-unknown-freebsd \
+              --config 'build.build-dir="/tmp/atrium-build-ci"' \
+              --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+              -- -D clippy::undocumented_unsafe_blocks)
+          done
+          for dir in carillon-guest atrium-gpu-amd/probe atrium-paint atrium-term-socket atrium-clock-socket; do
+            (cd "$dir" && GIT_CONFIG_GLOBAL=/dev/null cargo clippy --bins --target aarch64-unknown-freebsd \
+              --config 'build.build-dir="/tmp/atrium-build-ci"' \
+              --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+              -- -D clippy::undocumented_unsafe_blocks)
+          done
+          for dir in arca/arca-ssh-agent fresco-3d fresco-render-core navigator-ui vinculum-atrium-audio forum-wm tactus atrium-listen curia atrium-inspect opifex-sheet monstrator prelum-sheet atrium-oobe mail/mail-sync atrium-calendar atrium-sheets atrium-slides atrium-write officina-convert; do
+            (cd "$dir" && GIT_CONFIG_GLOBAL=/dev/null cargo clippy --lib --bins --target aarch64-unknown-freebsd \
+              --config 'build.build-dir="/tmp/atrium-build-ci"' \
+              --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+              -- -D clippy::undocumented_unsafe_blocks)
+          done
           (cd atrium-gpu-rs && cargo clippy --target aarch64-unknown-freebsd \
             --config 'build.build-dir="/tmp/atrium-build-ci"' \
             --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
             -- -D clippy::undocumented_unsafe_blocks)
-          (cd atrium-net && cargo clippy --target aarch64-unknown-freebsd \
-            -p atrium-net \
+          (cd atrium-net && GIT_CONFIG_GLOBAL=/dev/null cargo clippy \
+            --workspace --lib --bins --target aarch64-unknown-freebsd \
             --config 'build.build-dir="/tmp/atrium-build-ci"' \
             --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
             -- -D clippy::undocumented_unsafe_blocks)
@@ -220,7 +284,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cache/miri
-          key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'arca/arca-store/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'crypta/Cargo.lock') }}
+          key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'arca/arca-store/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'crypta/Cargo.lock', 'hospes/Cargo.lock') }}
           restore-keys: rust-verif-miri-
       - name: Run Miri checks
         run: sh scripts/miri-check.sh
@@ -236,7 +300,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: rust-verif-kani-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'arca/arca-store/Cargo.lock', 'crypta/Cargo.lock') }}
+          key: rust-verif-kani-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'arca/arca-store/Cargo.lock', 'crypta/Cargo.lock', 'hospes/Cargo.lock', 'lyra-protocol/Cargo.lock') }}
           restore-keys: rust-verif-kani-
       - name: Rust and Kani 0.68.0
         run: |

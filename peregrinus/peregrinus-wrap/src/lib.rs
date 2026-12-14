@@ -2,6 +2,8 @@
 //! PE32+, ELF64, or `.zip` artifacts into least-privilege, locally signed
 //! `.insula` bundles (`docs/spec/peregrinus.md` §7.4).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod inspect_report;
 pub mod keygen;
 pub mod pe_elf;

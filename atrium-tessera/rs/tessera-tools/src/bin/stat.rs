@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! tessera-stat — look up a blob by content hash and print where
 //! it lives on disk.
 //!
@@ -108,14 +110,19 @@ fn read_pack_body(
     if re.flags & FLAG_MULTI_EXTENT != 0 {
         return Err("multi-extent pack — not implemented (use mounted FS or extend tool)".into());
     }
+    let off = re.start_sector
+        .checked_mul(SECTOR_SIZE)
+        .and_then(|o| i64::try_from(o).ok())
+        .ok_or_else(|| format!("start sector {} offset overflow", re.start_sector))?;
     let pack_len = re.length_sectors * SECTOR_SIZE;
     let mut buf = vec![0u8; pack_len as usize];
+    // SAFETY: `buf` is a writable vector of `pack_len` bytes and `off` is a valid i64 offset.
     let n = unsafe {
         libc::pread(
             fd,
             buf.as_mut_ptr() as *mut c_void,
             pack_len as usize,
-            (re.start_sector * SECTOR_SIZE) as i64,
+            off,
         )
     };
     if n != pack_len as isize {
@@ -136,17 +143,21 @@ fn run(vol_path: &str, hash_hex: &str) -> Result<(), String> {
     let io = make_io(&mut ctx);
 
     let mut v: *mut tessera_sys::tessera_volume_t = std::ptr::null_mut();
+    // SAFETY: `io` points to live `ctx` and `&mut v` is a valid out-pointer.
     let r = unsafe { tessera_volume_open(&io, &mut v) };
     if r != 0 {
         return Err(format!("tessera_volume_open failed: errno={r}"));
     }
+    // SAFETY: `v` is an open volume handle.
     let pack_root = unsafe { tessera_volume_pack_registry_root(v) };
+    // SAFETY: `v` is an open volume handle consumed by close.
     unsafe { tessera_volume_close(v) };
     if pack_root == 0 {
         return Err("volume has no pack_registry_root (empty volume?)".into());
     }
 
     // tree_kind=1 is pack_registry (matches kmod's mountfs).
+    // SAFETY: `io` points to live `ctx` for the lifetime of `tree`.
     let tree: *mut tessera_btree_t = unsafe {
         tessera_btree_open(
             &io,
@@ -160,8 +171,10 @@ fn run(vol_path: &str, hash_hex: &str) -> Result<(), String> {
         return Err("tessera_btree_open(pack_registry) returned null".into());
     }
 
+    // SAFETY: `tree` is an open btree handle.
     let cursor = unsafe { tessera_btree_seek_first(tree) };
     if cursor.is_null() {
+        // SAFETY: `tree` is a valid btree handle consumed by close.
         unsafe { tessera_btree_close(tree) };
         return Err("pack_registry is empty".into());
     }
@@ -171,6 +184,7 @@ fn run(vol_path: &str, hash_hex: &str) -> Result<(), String> {
     loop {
         let mut key = [0u8; REGISTRY_KEY_SIZE];
         let mut value = [0u8; REGISTRY_ENTRY_SIZE];
+        // SAFETY: `cursor` is non-null; `key` and `value` match the tree's key/value sizes.
         let r = unsafe { tessera_btree_cursor_get(cursor, key.as_mut_ptr(), value.as_mut_ptr()) };
         if r != 0 {
             break;
@@ -180,6 +194,7 @@ fn run(vol_path: &str, hash_hex: &str) -> Result<(), String> {
         let re = match decode_registry(&value) {
             Some(re) => re,
             None => {
+                // SAFETY: `cursor` is a valid btree cursor.
                 if unsafe { tessera_btree_cursor_next(cursor) } != 0 { break; }
                 continue;
             }
@@ -188,26 +203,34 @@ fn run(vol_path: &str, hash_hex: &str) -> Result<(), String> {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("  skip pack {}: {}", hex(&re.pack_id), e);
+                // SAFETY: `cursor` is a valid btree cursor.
                 if unsafe { tessera_btree_cursor_next(cursor) } != 0 { break; }
                 continue;
             }
         };
+        // SAFETY: `body` is a valid byte slice of `body.len()` bytes.
         let pr = unsafe { tessera_pack_open(body.as_ptr(), body.len()) };
         if pr.is_null() {
+            // SAFETY: `cursor` is a valid btree cursor.
             if unsafe { tessera_btree_cursor_next(cursor) } != 0 { break; }
             continue;
         }
         let mut bytes_ptr: *const u8 = std::ptr::null();
         let mut blob_len: u32 = 0;
+        // SAFETY: `pr` is open, `target` is 32 bytes, and out-params are valid.
         let lr = unsafe {
             tessera_pack_lookup(pr, target.as_ptr(), &mut bytes_ptr, &mut blob_len)
         };
         if lr == 0 && !bytes_ptr.is_null() {
             // Hit. Snapshot a hex preview before closing the pack reader.
             let preview_len = blob_len.min(64) as usize;
-            let preview: Vec<u8> = unsafe {
-                std::slice::from_raw_parts(bytes_ptr, preview_len).to_vec()
+            let preview: Vec<u8> = if preview_len == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: `bytes_ptr` is non-null and valid for `blob_len >= preview_len` bytes while `pr` is open.
+                unsafe { std::slice::from_raw_parts(bytes_ptr, preview_len).to_vec() }
             };
+            // SAFETY: `pr` is a valid pack reader consumed by close.
             unsafe { tessera_pack_close(pr) };
 
             println!("FOUND blob {hash_hex}");
@@ -228,11 +251,14 @@ fn run(vol_path: &str, hash_hex: &str) -> Result<(), String> {
             found = true;
             break;
         }
+        // SAFETY: `pr` is a valid pack reader consumed by close.
         unsafe { tessera_pack_close(pr) };
 
+        // SAFETY: `cursor` is a valid btree cursor.
         if unsafe { tessera_btree_cursor_next(cursor) } != 0 { break; }
     }
 
+    // SAFETY: `cursor` and `tree` are valid handles consumed by free/close.
     unsafe {
         tessera_btree_cursor_free(cursor);
         tessera_btree_close(tree);

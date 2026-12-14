@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! arca-ui: the Limen `credential` provider (arca-autofill.md §8).
 //!
 //! One process serves every credential field on the screen. For each

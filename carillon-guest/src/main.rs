@@ -12,6 +12,8 @@
 //! Run in the VM after the host daemon + `run-vm.sh --carillon`:
 //!   carillon-guest
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::fd::{IntoRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -61,6 +63,7 @@ fn run() -> i32 {
     const H: u32 = 64;
 
     // Open + mmap the cdev (BAR2 shared region).
+    // SAFETY: static NUL-terminated path literal.
     let dev_fd: RawFd = unsafe {
         libc::open(c"/dev/carillon0".as_ptr(), libc::O_RDWR)
     };
@@ -70,7 +73,15 @@ fn run() -> i32 {
     }
     // Region::from_raw_fd takes ownership + mmaps the fd. We also need the
     // fd for ioctls, so dup it.
+    // SAFETY: `dev_fd` is a valid open descriptor checked above.
     let ioctl_fd = unsafe { libc::dup(dev_fd) };
+    if ioctl_fd < 0 {
+        eprintln!("dup /dev/carillon0: {}", std::io::Error::last_os_error());
+        // SAFETY: `dev_fd` is valid and owned here.
+        unsafe { libc::close(dev_fd); }
+        return 1;
+    }
+    // SAFETY: `dev_fd` is exclusively owned here and mapped for `TOTAL_SIZE`.
     let region = match unsafe { Region::from_raw_fd(dev_fd, layout::TOTAL_SIZE) } {
         Ok(r) => Arc::new(r),
         Err(e) => { eprintln!("mmap /dev/carillon0: {e}"); return 1; }
@@ -97,6 +108,7 @@ fn run() -> i32 {
             pump_fd_to_stream_with(
                 gs_a_fd, &region, layout::STREAM_G2H_OFFSET,
                 layout::C_STREAM_G2H_HEAD, layout::C_STREAM_G2H_TAIL,
+                // SAFETY: `ioctl_fd` is a live open descriptor to `/dev/carillon0`; `CARILLON_RING` takes no pointer arg.
                 || { unsafe { libc::ioctl(ioctl_fd, CARILLON_RING); } },
             );
         });
@@ -112,6 +124,7 @@ fn run() -> i32 {
                 layout::C_STREAM_H2G_HEAD, layout::C_STREAM_H2G_TAIL,
                 move || {
                     let mut cw = CarillonWait { timeout_ms: 1000, seq };
+                    // SAFETY: `ioctl_fd` is a live open descriptor to `/dev/carillon0` and `&mut cw` matches `CARILLON_WAIT`.
                     unsafe { libc::ioctl(ioctl_fd, CARILLON_WAIT, &mut cw); }
                     seq = cw.seq;
                     true
@@ -145,7 +158,7 @@ fn run() -> i32 {
     let img_mem = client.allocate_memory((W * H * 4) as u64, MemoryUsage::ImageBacking).unwrap();
     let image = client.create_image(ImageCreatePayload {
         image_id: ResourceId(0), backing_region: img_mem.region_id, region_offset: 0,
-        format: 37, width: W, height: H, depth: 1, mip_levels: 1, array_layers: 1, usage: 0x07,
+        format: 37, width: W, height: H, depth: 1, mip_levels: 1, array_layers: 1, samples: 1, usage: 0x07,
     }).unwrap();
     let buf_mem = client.allocate_memory((W * H * 4) as u64, MemoryUsage::Staging).unwrap();
     let buffer = client.create_buffer(BufferCreatePayload {
@@ -215,7 +228,7 @@ fn routing_demo(client: &mut GpuClient, backend_id: BackendId) -> i32 {
     let img_mem = client.allocate_memory((RW * RH * 4) as u64, MemoryUsage::ImageBacking).unwrap();
     let image = client.create_image(ImageCreatePayload {
         image_id: ResourceId(0), backing_region: img_mem.region_id, region_offset: 0,
-        format: 37, width: RW, height: RH, depth: 1, mip_levels: 1, array_layers: 1, usage: 0x07,
+        format: 37, width: RW, height: RH, depth: 1, mip_levels: 1, array_layers: 1, samples: 1, usage: 0x07,
     }).unwrap();
     let buf_mem = client.allocate_memory((RW * RH * 4) as u64, MemoryUsage::Staging).unwrap();
     let buffer = client.create_buffer(BufferCreatePayload {
@@ -297,7 +310,7 @@ fn scanout_demo(client: &mut GpuClient, backend_id: BackendId) -> i32 {
     let img_mem = client.allocate_memory(bytes, MemoryUsage::ImageBacking).unwrap();
     let image = client.create_image(ImageCreatePayload {
         image_id: ResourceId(0), backing_region: img_mem.region_id, region_offset: 0,
-        format: 37, width: w, height: h, depth: 1, mip_levels: 1, array_layers: 1, usage: 0x07,
+        format: 37, width: w, height: h, depth: 1, mip_levels: 1, array_layers: 1, samples: 1, usage: 0x07,
     }).unwrap();
     let buf_mem = client.allocate_memory(bytes, MemoryUsage::Staging).unwrap();
     let buffer = client.create_buffer(BufferCreatePayload {

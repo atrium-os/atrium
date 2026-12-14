@@ -41,6 +41,8 @@
 //! `--mint-dir` is the development form: one session through files, and
 //! fenestrad exits when it ends.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::os::fd::AsRawFd;
@@ -633,7 +635,7 @@ fn mint_request(relay: &Arc<Relay>, cfg: &Config, next: &mut u32, mut c: UnixStr
             relay.end_session(id);
         }
     }
-    *next += 1;
+    *next = next.wrapping_add(1);
     match start_session(relay, cfg, *next, MintBy::Key(key)) {
         Ok(Some(m)) => {
             if let Some(s) = relay.table.lock().unwrap_or_else(|e| e.into_inner()).sessions.get_mut(&*next) {

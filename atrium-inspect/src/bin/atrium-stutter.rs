@@ -4,6 +4,8 @@
 //! sysctls, and `moderamend-status.sock` fail-open live status to classify
 //! `PreventableContention` vs `GpuWorkloadBound` workload saturation.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

@@ -1,6 +1,8 @@
 //! `peregrinus-bridge` — bridges `FEN1` (`peregrinus-wire`), `fresco-client` Path A,
 //! Tabula clipboard, Lyra audio, Monstrator link validation, and headless CLI execution.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod cli;
 pub mod error;
 pub mod fresco;

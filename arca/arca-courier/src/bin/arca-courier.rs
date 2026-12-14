@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! arca-courier: one endpoint's courier (arca.md §5).
 //!
 //! arca-courierd runs it in its own jail under a courier uid, with the

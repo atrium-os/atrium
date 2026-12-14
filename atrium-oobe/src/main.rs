@@ -9,6 +9,8 @@
 //! - `--recover-cli --user NAME --recovery-file PATH --new-passcode-file PATH [--demo]`
 //! - `--provision-account [--oobe-file PATH] [--policy-dir PATH] [--home-base PATH] [--handoff-dir PATH] [--handoff-user NAME] [--no-handoff]`
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::process::ExitCode;
 
 use atrium_oobe::boot_decide::run_gpu_boot_decide;

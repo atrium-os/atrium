@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! tessera-property-tests — Phase-3 property + crash-recovery harness.
 //!
 //! Drives tessera-core through the in-memory `MemDisk` / `WriteRecorder`
@@ -49,6 +51,7 @@ fn scenario_volume_round_trip() -> Result<(), String> {
             seed_chunk_size: 0,
             hash_alg: 1, // BLAKE3, the default since 2026-07-09
         };
+        // SAFETY: `io` and `opts` are valid initialized references for this format call.
         let r = unsafe { tessera_volume_format(&io, &opts) };
         if r != 0 {
             return Err(format!(
@@ -57,15 +60,22 @@ fn scenario_volume_round_trip() -> Result<(), String> {
         }
 
         let mut v: *mut tessera_volume_t = std::ptr::null_mut();
+        // SAFETY: `io` and `&mut v` are valid for `tessera_volume_open`.
         let r = unsafe { tessera_volume_open(&io, &mut v) };
         if r != 0 {
             return Err(format!("open after format → {r}"));
         }
+        // SAFETY: `v` is a non-null open volume handle from `tessera_volume_open`.
         let total = unsafe { tessera_volume_total_sectors(v) };
+        // SAFETY: `v` is an open volume handle.
         let gen   = unsafe { tessera_volume_generation(v) };
+        // SAFETY: `v` is an open volume handle.
         let inode_root = unsafe { tessera_volume_inode_root(v) };
+        // SAFETY: `v` is an open volume handle.
         let pack_root  = unsafe { tessera_volume_pack_registry_root(v) };
+        // SAFETY: `v` is an open volume handle.
         let free_root  = unsafe { tessera_volume_free_extent_root(v) };
+        // SAFETY: `v` is an open volume handle consumed by close.
         unsafe { tessera_volume_close(v); }
 
         if total != total_sectors as u64 { return Err("total mismatch".into()); }
@@ -90,6 +100,7 @@ fn scenario_extent_persistence() -> Result<(), String> {
     let mut disk = MemDisk::new(256);
     let io = MemDisk::block_io(&mut disk);
 
+    // SAFETY: `io` points to a live `MemDisk` for the lifetime of `a`.
     let a = unsafe { tessera_extent_open(&io, 0) };
     if a.is_null() { return Err("extent_open failed".into()); }
 
@@ -98,24 +109,30 @@ fn scenario_extent_persistence() -> Result<(), String> {
     let mut cursor = 1000u64;
     for _ in 0..20 {
         let len = 1 + (rng.range(40));
+        // SAFETY: `a` is a valid non-null extent handle.
         let r = unsafe { tessera_extent_free(a, cursor, len) };
         if r != 0 { return Err(format!("free({cursor}, {len}) → {r}")); }
         placed.push((cursor, len));
         cursor += len + 1 + rng.range(10); /* gap */
     }
     let total: u64 = placed.iter().map(|&(_, n)| n).sum();
+    // SAFETY: `a` is a valid non-null extent handle.
     let blocks = unsafe { tessera_extent_free_blocks(a) };
     if blocks != total { return Err(format!("free_blocks {blocks} != total {total}")); }
 
     let mut root = 0u64;
+    // SAFETY: `a` and `&mut root` are valid for `tessera_extent_flush`.
     let r = unsafe { tessera_extent_flush(a, &mut root) };
     if r != 0 { return Err(format!("flush → {r}")); }
     if root == 0 { return Err("flush returned root=0".into()); }
+    // SAFETY: `a` is a valid non-null extent handle consumed by close.
     unsafe { tessera_extent_close(a); }
 
     /* Reopen and verify state matches. */
+    // SAFETY: `io` is valid and `root` came from `tessera_extent_flush`.
     let a2 = unsafe { tessera_extent_open(&io, root) };
     if a2.is_null() { return Err("reopen failed".into()); }
+    // SAFETY: `a2` is a valid non-null extent handle.
     let blocks2 = unsafe { tessera_extent_free_blocks(a2) };
     if blocks2 != total {
         return Err(format!("post-reopen free_blocks {blocks2} != total {total}"));
@@ -124,6 +141,7 @@ fn scenario_extent_persistence() -> Result<(), String> {
     let mut recovered: HashSet<u64> = HashSet::new();
     for &(_, len) in &placed {
         let mut s = 0u64;
+        // SAFETY: `a2` and `&mut s` are valid for `tessera_extent_alloc`.
         let r = unsafe { tessera_extent_alloc(a2, len, &mut s) };
         if r != 0 { return Err(format!("alloc({len}) → {r}")); }
         recovered.insert(s);
@@ -134,6 +152,7 @@ fn scenario_extent_persistence() -> Result<(), String> {
             "recovered starts {recovered:?} != placed {placed_starts:?}"
         ));
     }
+    // SAFETY: `a2` is a valid non-null extent handle consumed by close.
     unsafe { tessera_extent_close(a2); }
     println!("  extent_persistence: 20 extents flush+reopen+best-fit-recover");
     Ok(())
@@ -151,12 +170,17 @@ extern "C" fn replay_cb(
     hdr:  *const tessera_record_header_t,
     body: *const u8,
 ) -> i32 {
+    if ctx.is_null() || hdr.is_null() { return -1; }
+    // SAFETY: `ctx` is a valid `*mut ReplayCapture` passed to `tessera_journal_replay`.
     let cap = unsafe { &mut *(ctx as *mut ReplayCapture) };
+    // SAFETY: `hdr` is a valid non-null record header provided by `tessera_journal_replay`.
     let h = unsafe { &*hdr };
     cap.types.push(h.record_type);
     let n = h.body_length as usize;
     let mut v = vec![0u8; n];
     if n > 0 {
+        if body.is_null() { return -1; }
+        // SAFETY: `body` is non-null and valid for `n` bytes as indicated by `h.body_length`.
         let src = unsafe { std::slice::from_raw_parts(body, n) };
         v.copy_from_slice(src);
     }
@@ -196,6 +220,7 @@ fn scenario_journal_crash_replay() -> Result<(), String> {
     /* 1. Format the journal on a recorder-backed disk. */
     let mut rec = Box::new(WriteRecorder::new(total_sectors));
     let io = WriteRecorder::block_io(&mut *rec as *mut _);
+    // SAFETY: `io` points to a live `WriteRecorder` for this journal format.
     let r = unsafe { tessera_journal_format(&io, j_start, j_len) };
     if r != 0 { return Err(format!("journal_format → {r}")); }
 
@@ -203,6 +228,7 @@ fn scenario_journal_crash_replay() -> Result<(), String> {
     rec.rebaseline();
 
     /* 3. Replay the script through the live journal handle. */
+    // SAFETY: `io` points to a live `WriteRecorder`.
     let j = unsafe { tessera_journal_open(&io, j_start, j_len) };
     if j.is_null() { return Err("journal_open failed".into()); }
     let tag = b"prop-test\0\0\0\0\0\0\0";
@@ -210,25 +236,30 @@ fn scenario_journal_crash_replay() -> Result<(), String> {
     let mut tx_boundary_writes: Vec<usize> = Vec::new(); /* writes-count after each txn */
     for tx in &script {
         let mut tx_id = 0u64;
+        // SAFETY: `j`, `&mut tx_id`, and the 16-byte `tag` are valid.
         let r = unsafe { tessera_journal_tx_begin(j, &mut tx_id, tag.as_ptr()) };
         if r != 0 { return Err(format!("tx_begin → {r}")); }
         for (kind, body) in &tx.recs {
+            // SAFETY: `j` is open and `body` is valid for `body.len()` bytes.
             let r = unsafe { tessera_journal_append(j, tx_id, *kind,
                 body.as_ptr(), body.len() as u32) };
             if r != 0 { return Err(format!("append → {r}")); }
         }
         if tx.committed {
+            // SAFETY: `j` is open and `tx_id` is an active transaction.
             let r = unsafe { tessera_journal_tx_commit(j, tx_id) };
             if r != 0 { return Err(format!("commit → {r}")); }
             for (k, b) in &tx.recs {
                 expected_committed_bodies.push((*k as u32, b.clone()));
             }
         } else {
+            // SAFETY: `j` is open and `tx_id` is an active transaction.
             let r = unsafe { tessera_journal_tx_abort(j, tx_id, 0) };
             if r != 0 { return Err(format!("abort → {r}")); }
         }
         tx_boundary_writes.push(rec.write_count());
     }
+    // SAFETY: `j` is a valid open journal handle consumed by close.
     unsafe { tessera_journal_close(j); }
 
     /* 4. Replay across every per-txn-boundary crash point and check
@@ -237,13 +268,16 @@ fn scenario_journal_crash_replay() -> Result<(), String> {
     for (i, &boundary) in tx_boundary_writes.iter().enumerate() {
         let mut partial = rec.replay_through(boundary);
         let part_io = MemDisk::block_io(&mut partial);
+        // SAFETY: `part_io` points to live `partial`.
         let j2 = unsafe { tessera_journal_open(&part_io, j_start, j_len) };
         if j2.is_null() { return Err(format!("crash-{i}: open failed")); }
 
         let mut cap = ReplayCapture { types: Vec::new(), bodies: Vec::new() };
+        // SAFETY: `j2` is open and `&mut cap` outlives the replay call.
         let r = unsafe { tessera_journal_replay(j2, replay_cb,
             &mut cap as *mut _ as *mut c_void) };
         if r != 0 { return Err(format!("crash-{i}: replay → {r}")); }
+        // SAFETY: `j2` is a valid open journal handle consumed by close.
         unsafe { tessera_journal_close(j2); }
 
         let mut expected: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -278,11 +312,14 @@ fn scenario_journal_crash_replay() -> Result<(), String> {
             let mid = prev + (last_boundary - prev) / 2;
             let mut partial = rec.replay_through(mid);
             let part_io = MemDisk::block_io(&mut partial);
+            // SAFETY: `part_io` points to live `partial`.
             let j2 = unsafe { tessera_journal_open(&part_io, j_start, j_len) };
             if !j2.is_null() {
                 let mut cap = ReplayCapture { types: Vec::new(), bodies: Vec::new() };
+                // SAFETY: `j2` is open and `&mut cap` outlives the replay call.
                 let _ = unsafe { tessera_journal_replay(j2, replay_cb,
                     &mut cap as *mut _ as *mut c_void) };
+                // SAFETY: `j2` is a valid open journal handle consumed by close.
                 unsafe { tessera_journal_close(j2); }
                 /* Whatever happened, replay must not include the
                  * last (in-flight) txn. We don't assert exact count
@@ -329,6 +366,7 @@ fn scenario_btree_random_ops() -> Result<(), String> {
     let io = MemDisk::block_io(&mut disk);
 
     let mut root = 0u64;
+    // SAFETY: `io` points to a live `MemDisk` and `&mut root` is valid.
     let t = unsafe { tessera_btree_create(&io, 0, KEY_SIZE, VAL_SIZE, &mut root) };
     if t.is_null() { return Err("create failed".into()); }
 
@@ -347,6 +385,7 @@ fn scenario_btree_random_ops() -> Result<(), String> {
             /* put — overwrite OK. */
             let mut v = [0u8; 16];
             for i in 0..16 { v[i] = (rng.next() & 0xff) as u8; }
+            // SAFETY: `t` is open; `k` is KEY_SIZE bytes, `v` is VAL_SIZE bytes, `&mut root` is valid.
             let r = unsafe { tessera_btree_put(t, k.as_ptr(), v.as_ptr(),
                 &mut root) };
             if r != 0 { return Err(format!("put → {r}")); }
@@ -358,6 +397,7 @@ fn scenario_btree_random_ops() -> Result<(), String> {
             let dk = if pick_existing {
                 *oracle.keys().nth(rng.range(oracle.len() as u64) as usize).unwrap()
             } else { k };
+            // SAFETY: `t` is open; `dk` is KEY_SIZE bytes and `&mut root` is valid.
             let r = unsafe { tessera_btree_delete(t, dk.as_ptr(), &mut root) };
             match (oracle.contains_key(&dk), r) {
                 (true,  0) => { oracle.remove(&dk); del_count += 1; }
@@ -371,24 +411,29 @@ fn scenario_btree_random_ops() -> Result<(), String> {
     /* Pointwise check: every oracle key returns its value via get. */
     for (k, v) in &oracle {
         let mut got = [0u8; 16];
+        // SAFETY: `t` is open; `k` is KEY_SIZE bytes and `got` is VAL_SIZE bytes.
         let r = unsafe { tessera_btree_get(t, k.as_ptr(), got.as_mut_ptr()) };
         if r != 0 { return Err(format!("get(present) → {r}")); }
         if &got != v { return Err("get returned wrong value".into()); }
     }
 
     /* Cursor walk yields exactly the oracle's keys in ascending order. */
+    // SAFETY: `t` is an open btree handle.
     let c = unsafe { tessera_btree_seek_first(t) };
     if c.is_null() && !oracle.is_empty() { return Err("seek_first NULL".into()); }
     if !c.is_null() {
         let mut walked: Vec<[u8; 4]> = Vec::new();
         loop {
             let mut k = [0u8; 4]; let mut v = [0u8; 16];
+            // SAFETY: `c` is a valid non-null cursor; `k` and `v` match KEY_SIZE and VAL_SIZE.
             if unsafe { tessera_btree_cursor_get(c, k.as_mut_ptr(), v.as_mut_ptr()) } != 0 {
                 break;
             }
             walked.push(k);
+            // SAFETY: `c` is a valid non-null cursor.
             if unsafe { tessera_btree_cursor_next(c) } != 0 { break; }
         }
+        // SAFETY: `c` is a valid cursor consumed by free.
         unsafe { tessera_btree_cursor_free(c); }
 
         if walked.len() != oracle.len() {
@@ -404,6 +449,7 @@ fn scenario_btree_random_ops() -> Result<(), String> {
             return Err("cursor's key-set differs from oracle".into());
         }
     }
+    // SAFETY: `t` is a valid btree handle consumed by close.
     unsafe { tessera_btree_close(t); }
 
     println!("  btree_random_ops: {N_OPS} ops ({put_count} put, {del_count} del), \
@@ -419,6 +465,7 @@ fn scenario_pack_corruption_fuzz() -> Result<(), String> {
     /* Build a real pack with deterministic content. */
     let mut pack_id = [0u8; 16];
     for i in 0..16 { pack_id[i] = i as u8; }
+    // SAFETY: `pack_id` is a valid 16-byte array.
     let pb = unsafe { tessera_pack_begin(1, pack_id.as_ptr(), 0) };
     if pb.is_null() { return Err("pack_begin failed".into()); }
 
@@ -428,7 +475,9 @@ fn scenario_pack_corruption_fuzz() -> Result<(), String> {
         let mut bytes = vec![0u8; len];
         for j in 0..len { bytes[j] = (rng.next() & 0xff) as u8; }
         let mut h = [0u8; 32];
+        // SAFETY: `bytes` is valid for `len` bytes and `h` is 32 bytes.
         unsafe { tessera_sha256(bytes.as_ptr(), len, h.as_mut_ptr()); }
+        // SAFETY: `pb` is valid; `h` is 32 bytes and `bytes` is valid for `len` bytes.
         let r = unsafe { tessera_pack_add_blob(pb, h.as_ptr(),
             bytes.as_ptr(), len as u32, TESSERA_BLOB_FLAG_CHUNK) };
         if r != 0 { return Err(format!("add_blob[{i}] → {r}")); }
@@ -436,27 +485,41 @@ fn scenario_pack_corruption_fuzz() -> Result<(), String> {
     }
 
     let mut sz: usize = 0;
+    // SAFETY: size-probe call with null output buffer and valid `&mut sz`.
     let _ = unsafe { tessera_pack_finalize(pb, std::ptr::null_mut(), 0, &mut sz) };
     let mut buf = vec![0u8; sz];
+    // SAFETY: `buf` has capacity `sz` bytes and `&mut sz` is valid.
     let r = unsafe { tessera_pack_finalize(pb, buf.as_mut_ptr(), sz, &mut sz) };
     if r != 0 { return Err(format!("finalize → {r}")); }
+    // SAFETY: `pb` is a valid pack builder consumed by free.
     unsafe { tessera_pack_free(pb); }
 
     /* Sanity: clean pack opens and every blob looks up by hash. */
+    // SAFETY: `buf` is valid for `sz` bytes.
     let pr = unsafe { tessera_pack_open(buf.as_ptr(), sz) };
     if pr.is_null() { return Err("clean pack failed to open".into()); }
     for (bytes, h) in &blobs {
         let mut out_p: *const u8 = std::ptr::null();
         let mut out_n: u32 = 0;
+        // SAFETY: `pr` is open, `h` is 32 bytes, and out-params are valid.
         let r = unsafe { tessera_pack_lookup(pr, h.as_ptr(),
             &mut out_p, &mut out_n) };
         if r != 0 { return Err(format!("lookup → {r}")); }
         if out_n as usize != bytes.len() {
             return Err("len mismatch".into());
         }
-        let got = unsafe { std::slice::from_raw_parts(out_p, out_n as usize) };
+        if out_n > 0 && out_p.is_null() {
+            return Err("lookup returned null pointer with non-zero len".into());
+        }
+        let got = if out_n == 0 {
+            &[]
+        } else {
+            // SAFETY: `out_p` is non-null and valid for `out_n` bytes while `pr` is open.
+            unsafe { std::slice::from_raw_parts(out_p, out_n as usize) }
+        };
         if got != bytes.as_slice() { return Err("content mismatch".into()); }
     }
+    // SAFETY: `pr` is a valid pack reader consumed by close.
     unsafe { tessera_pack_close(pr); }
 
     /* Fuzz: flip 1 byte at 1000 random positions. The reader must
@@ -478,6 +541,7 @@ fn scenario_pack_corruption_fuzz() -> Result<(), String> {
         let pos = (rng.range(copy.len() as u64)) as usize;
         copy[pos] ^= 0xff;
 
+        // SAFETY: `copy` is valid for `copy.len()` bytes.
         let pr = unsafe { tessera_pack_open(copy.as_ptr(), copy.len()) };
         if pr.is_null() {
             rejected += 1;
@@ -491,6 +555,7 @@ fn scenario_pack_corruption_fuzz() -> Result<(), String> {
         for (h, exp) in &expected {
             let mut out_p: *const u8 = std::ptr::null();
             let mut out_n: u32 = 0;
+            // SAFETY: `pr` is open, `h` is 32 bytes, and out-params are valid.
             let r = unsafe { tessera_pack_lookup(pr, h.as_ptr(),
                 &mut out_p, &mut out_n) };
             if r != 0 {
@@ -499,12 +564,18 @@ fn scenario_pack_corruption_fuzz() -> Result<(), String> {
                  * content" outcome. */
                 continue;
             }
-            if out_n as usize != exp.len() {
+            if out_n as usize != exp.len() || (out_n > 0 && out_p.is_null()) {
                 content_ok = false; break;
             }
-            let got = unsafe { std::slice::from_raw_parts(out_p, out_n as usize) };
+            let got = if out_n == 0 {
+                &[]
+            } else {
+                // SAFETY: `out_p` is non-null and valid for `out_n` bytes while `pr` is open.
+                unsafe { std::slice::from_raw_parts(out_p, out_n as usize) }
+            };
             if got != exp.as_slice() { content_ok = false; break; }
         }
+        // SAFETY: `pr` is a valid pack reader consumed by close.
         unsafe { tessera_pack_close(pr); }
         if content_ok {
             accepted_ok += 1;
@@ -535,6 +606,7 @@ fn scenario_format_crash_partial() -> Result<(), String> {
             seed_chunk_size: 0,
             hash_alg: 1, // BLAKE3, the default since 2026-07-09
     };
+    // SAFETY: `io` points to a live `WriteRecorder` and `opts` is valid.
     let r = unsafe { tessera_volume_format(&io, &opts) };
     if r != 0 { return Err(format!("baseline format → {r}")); }
     let total_writes = rec.write_count();
@@ -548,14 +620,20 @@ fn scenario_format_crash_partial() -> Result<(), String> {
         let mut partial = rec.replay_through(n);
         let p_io = MemDisk::block_io(&mut partial);
         let mut v: *mut tessera_volume_t = std::ptr::null_mut();
+        // SAFETY: `p_io` points to live `partial` and `&mut v` is valid.
         let r = unsafe { tessera_volume_open(&p_io, &mut v) };
         if r == 0 {
             /* Full consistency: all roots must point at writeable
              * sectors and all SB fields self-consistent. */
+            // SAFETY: `v` is an open volume handle.
             let total = unsafe { tessera_volume_total_sectors(v) };
+            // SAFETY: `v` is an open volume handle.
             let inode_root = unsafe { tessera_volume_inode_root(v) };
+            // SAFETY: `v` is an open volume handle.
             let pack_root  = unsafe { tessera_volume_pack_registry_root(v) };
+            // SAFETY: `v` is an open volume handle.
             let free_root  = unsafe { tessera_volume_free_extent_root(v) };
+            // SAFETY: `v` is an open volume handle consumed by close.
             unsafe { tessera_volume_close(v); }
             if total != total_sectors as u64 {
                 return Err(format!("crash@{n}: total mismatch {total}"));
@@ -589,50 +667,72 @@ fn scenario_manifest_round_trip() -> Result<(), String> {
         let mut data = vec![0u8; len];
         for i in 0..len { data[i] = (rng.next() & 0xff) as u8; }
 
+        // SAFETY: `TESSERA_MFT_INLINE` is a valid manifest kind.
         let b = unsafe { tessera_manifest_begin(TESSERA_MFT_INLINE) };
         if b.is_null() { return Err("inline begin null".into()); }
+        // SAFETY: `b` is valid and `data` is valid for `len` bytes.
         let r = unsafe { tessera_manifest_set_inline(b, data.as_ptr(), len) };
         if r != 0 { return Err(format!("set_inline → {r}")); }
 
         let mut sz: usize = 0;
         let mut h1 = [0u8; 32];
+        // SAFETY: size-probe finalize with null buffer and valid `&mut sz`, `h1`.
         let _ = unsafe { tessera_manifest_finalize(b, std::ptr::null_mut(), 0,
             &mut sz, h1.as_mut_ptr()) };
         let mut buf = vec![0u8; sz];
+        // SAFETY: `buf` has capacity `sz` bytes and out-params are valid.
         let r = unsafe { tessera_manifest_finalize(b, buf.as_mut_ptr(),
             sz, &mut sz, h1.as_mut_ptr()) };
         if r != 0 { return Err(format!("finalize → {r}")); }
+        // SAFETY: `b` is a valid manifest builder consumed by free.
         unsafe { tessera_manifest_free(b); }
 
+        // SAFETY: `buf` is valid for `sz` bytes.
         let p = unsafe { tessera_manifest_parse(buf.as_ptr(), sz) };
         if p.is_null() { return Err("parse null on clean bytes".into()); }
+        // SAFETY: `p` is a valid non-null manifest parser.
         if unsafe { tessera_manifest_parser_kind(p) } != TESSERA_MFT_INLINE {
             return Err("kind mismatch".into());
         }
+        // SAFETY: `p` is a valid non-null manifest parser.
         if unsafe { tessera_manifest_parser_size(p) } != len as u64 {
             return Err("size mismatch".into());
         }
         let mut od: *const u8 = std::ptr::null();
         let mut ol: usize = 0;
+        // SAFETY: `p` and out-params `&mut od`, `&mut ol` are valid.
         let r = unsafe { tessera_manifest_inline_data(p, &mut od, &mut ol) };
         if r != 0 { return Err(format!("inline_data → {r}")); }
         if ol != len { return Err("inline len mismatch".into()); }
-        let got = unsafe { std::slice::from_raw_parts(od, ol) };
+        if ol > 0 && od.is_null() { return Err("inline_data returned null".into()); }
+        let got = if ol == 0 {
+            &[]
+        } else {
+            // SAFETY: `od` is non-null and valid for `ol` bytes while `p` is live.
+            unsafe { std::slice::from_raw_parts(od, ol) }
+        };
         if got != data.as_slice() { return Err("inline content mismatch".into()); }
+        // SAFETY: `p` is a valid manifest parser consumed by free.
         unsafe { tessera_manifest_parser_free(p); }
 
         /* Hash determinism: rebuild the same manifest, verify identical
          * hash. (libmd vs portable stay in sync; same input → same
          * digest.) */
+        // SAFETY: `TESSERA_MFT_INLINE` is a valid manifest kind.
         let b2 = unsafe { tessera_manifest_begin(TESSERA_MFT_INLINE) };
+        if b2.is_null() { return Err("inline begin2 null".into()); }
+        // SAFETY: `b2` is valid and `data` is valid for `len` bytes.
         let _ = unsafe { tessera_manifest_set_inline(b2, data.as_ptr(), len) };
         let mut sz2: usize = 0;
         let mut h2 = [0u8; 32];
+        // SAFETY: size-probe finalize with null buffer and valid out-params.
         let _ = unsafe { tessera_manifest_finalize(b2, std::ptr::null_mut(),
             0, &mut sz2, h2.as_mut_ptr()) };
         let mut buf2 = vec![0u8; sz2];
+        // SAFETY: `buf2` has capacity `sz2` bytes and out-params are valid.
         let _ = unsafe { tessera_manifest_finalize(b2, buf2.as_mut_ptr(),
             sz2, &mut sz2, h2.as_mut_ptr()) };
+        // SAFETY: `b2` is a valid manifest builder consumed by free.
         unsafe { tessera_manifest_free(b2); }
         if h1 != h2 { return Err("manifest hash not deterministic".into()); }
         if buf != buf2 { return Err("manifest bytes not deterministic".into()); }
@@ -641,13 +741,16 @@ fn scenario_manifest_round_trip() -> Result<(), String> {
     /* CHUNK_LIST: random hashes + offsets. */
     for _ in 0..32 {
         let n = 1 + (rng.range(64) as u32);
+        // SAFETY: `TESSERA_MFT_CHUNK_LIST` is a valid manifest kind.
         let b = unsafe { tessera_manifest_begin(TESSERA_MFT_CHUNK_LIST) };
+        if b.is_null() { return Err("CL begin null".into()); }
         let mut entries: Vec<([u8; 32], u64, u32)> = Vec::new();
         let mut off = 0u64;
         for _ in 0..n {
             let mut h = [0u8; 32];
             for i in 0..32 { h[i] = (rng.next() & 0xff) as u8; }
             let size = 4096 + (rng.range(128 * 1024) as u32);
+            // SAFETY: `b` is valid and `h` is a 32-byte hash.
             let r = unsafe { tessera_manifest_add_chunk(b,
                 h.as_ptr(), off, size, TESSERA_BLOB_FLAG_CHUNK) };
             if r != 0 { return Err(format!("add_chunk → {r}")); }
@@ -657,19 +760,25 @@ fn scenario_manifest_round_trip() -> Result<(), String> {
 
         let mut sz: usize = 0;
         let mut h1 = [0u8; 32];
+        // SAFETY: size-probe finalize with null buffer and valid out-params.
         let _ = unsafe { tessera_manifest_finalize(b, std::ptr::null_mut(),
             0, &mut sz, h1.as_mut_ptr()) };
         let mut buf = vec![0u8; sz];
+        // SAFETY: `buf` has capacity `sz` bytes and out-params are valid.
         let r = unsafe { tessera_manifest_finalize(b, buf.as_mut_ptr(),
             sz, &mut sz, h1.as_mut_ptr()) };
         if r != 0 { return Err(format!("CL finalize → {r}")); }
+        // SAFETY: `b` is a valid manifest builder consumed by free.
         unsafe { tessera_manifest_free(b); }
 
+        // SAFETY: `buf` is valid for `sz` bytes.
         let p = unsafe { tessera_manifest_parse(buf.as_ptr(), sz) };
         if p.is_null() { return Err("CL parse null".into()); }
+        // SAFETY: `p` is a valid non-null manifest parser.
         if unsafe { tessera_manifest_parser_kind(p) } != TESSERA_MFT_CHUNK_LIST {
             return Err("CL kind".into());
         }
+        // SAFETY: `p` is a valid non-null manifest parser.
         if unsafe { tessera_manifest_parser_count(p) } != n {
             return Err("CL count".into());
         }
@@ -678,6 +787,7 @@ fn scenario_manifest_round_trip() -> Result<(), String> {
                 chunk_hash: [0; 32], logical_offset: 0,
                 uncompressed_size: 0, flags: 0,
             };
+            // SAFETY: `p` is open and `&mut r` is a valid out-struct.
             let rc = unsafe { tessera_manifest_chunk_at(p, i as u32, &mut r) };
             if rc != 0 { return Err(format!("chunk_at[{i}] → {rc}")); }
             if &r.chunk_hash != eh
@@ -686,6 +796,7 @@ fn scenario_manifest_round_trip() -> Result<(), String> {
                 return Err(format!("CL entry {i} mismatch"));
             }
         }
+        // SAFETY: `p` is a valid manifest parser consumed by free.
         unsafe { tessera_manifest_parser_free(p); }
     }
 
@@ -716,6 +827,7 @@ fn scenario_manifest_parser_fuzz() -> Result<(), String> {
             buf[0] = b'T'; buf[1] = b'M'; buf[2] = b'F'; buf[3] = b'T';
         }
 
+        // SAFETY: `buf` is valid for `len` bytes.
         let p = unsafe { tessera_manifest_parse(buf.as_ptr(), len) };
         if p.is_null() {
             rejected += 1;
@@ -725,8 +837,11 @@ fn scenario_manifest_parser_fuzz() -> Result<(), String> {
 
         /* parser still must self-validate: kind/size/count are consistent
          * with the body length. We probe via the public accessors. */
+        // SAFETY: `p` is a valid non-null manifest parser.
         let kind  = unsafe { tessera_manifest_parser_kind(p) };
+        // SAFETY: `p` is a valid non-null manifest parser.
         let _size = unsafe { tessera_manifest_parser_size(p) };
+        // SAFETY: `p` is a valid non-null manifest parser.
         let count = unsafe { tessera_manifest_parser_count(p) };
 
         if kind == TESSERA_MFT_CHUNK_LIST {
@@ -737,6 +852,7 @@ fn scenario_manifest_parser_fuzz() -> Result<(), String> {
                     chunk_hash: [0; 32], logical_offset: 0,
                     uncompressed_size: 0, flags: 0,
                 };
+                // SAFETY: `p` is open and `&mut r` is valid.
                 let _ = unsafe { tessera_manifest_chunk_at(p, i, &mut r) };
                 /* No assertion on the value — fuzz doesn't know what's
                  * "right"; just that no UB occurs. */
@@ -746,11 +862,13 @@ fn scenario_manifest_parser_fuzz() -> Result<(), String> {
                 chunk_hash: [0; 32], logical_offset: 0,
                 uncompressed_size: 0, flags: 0,
             };
+            // SAFETY: `p` is open and `&mut r` is valid.
             let rc = unsafe { tessera_manifest_chunk_at(p, count + 1000, &mut r) };
             if rc != TESSERA_ENOENT && rc != TESSERA_ECORRUPT {
                 return Err(format!("OOB chunk_at gave {rc}, want ENOENT or ECORRUPT"));
             }
         }
+        // SAFETY: `p` is a valid manifest parser consumed by free.
         unsafe { tessera_manifest_parser_free(p); }
     }
 
@@ -763,12 +881,14 @@ fn scenario_manifest_parser_fuzz() -> Result<(), String> {
 
 fn scenario_cdc_determinism() -> Result<(), String> {
     let rng = Xorshift64::new(0xc0ffee_0009);
+    // SAFETY: `tessera_cdc_default_params` is an initialized static C struct.
     let params = unsafe { &tessera_cdc_default_params };
 
     let split = |buf: &[u8]| -> Vec<usize> {
         let cap = buf.len() / params.min_chunk as usize + 4;
         let mut bounds = vec![0usize; cap];
         let mut n = 0usize;
+        // SAFETY: `buf` is valid for `buf.len()` bytes, `params` is valid, and `bounds` has `cap` entries.
         let r = unsafe { tessera_cdc_split(buf.as_ptr(), buf.len(),
             params, bounds.as_mut_ptr(), cap, &mut n) };
         if r != 0 { panic!("cdc_split → {r}"); }
@@ -833,18 +953,24 @@ fn scenario_journal_multi_block_torn() -> Result<(), String> {
 
     let mut rec = Box::new(WriteRecorder::new(total));
     let io = WriteRecorder::block_io(&mut *rec as *mut _);
+    // SAFETY: `io` points to a live `WriteRecorder`.
     let r = unsafe { tessera_journal_format(&io, j_start, j_len) };
     if r != 0 { return Err(format!("format → {r}")); }
     rec.rebaseline();
 
     /* tx-1: small committed record (must survive). */
+    // SAFETY: `io` points to a live `WriteRecorder`.
     let j = unsafe { tessera_journal_open(&io, j_start, j_len) };
+    if j.is_null() { return Err("journal_open failed".into()); }
     let tag = b"surv-tx-1xxxxxxx";
     let mut tx1 = 0u64;
+    // SAFETY: `j`, `&mut tx1`, and 16-byte `tag` are valid.
     let _ = unsafe { tessera_journal_tx_begin(j, &mut tx1, tag.as_ptr()) };
     let body1 = vec![0xa1u8; 64];
+    // SAFETY: `j` is open and `body1` is valid for `body1.len()` bytes.
     let _ = unsafe { tessera_journal_append(j, tx1, TESSERA_INODE_WRITE,
         body1.as_ptr(), body1.len() as u32) };
+    // SAFETY: `j` is open and `tx1` is active.
     let _ = unsafe { tessera_journal_tx_commit(j, tx1) };
 
     /* writes-after-tx1 boundary */
@@ -854,10 +980,12 @@ fn scenario_journal_multi_block_torn() -> Result<(), String> {
      * crash mid-body to simulate torn write. */
     let mut tx2 = 0u64;
     let tag2 = b"big-body-tornxxx";
+    // SAFETY: `j`, `&mut tx2`, and 16-byte `tag2` are valid.
     let _ = unsafe { tessera_journal_tx_begin(j, &mut tx2, tag2.as_ptr()) };
     let big_len = 12_000usize;
     let mut big = vec![0u8; big_len];
     for i in 0..big_len { big[i] = (rng.next() & 0xff) as u8; }
+    // SAFETY: `j` is open and `big` is valid for `big_len` bytes.
     let r = unsafe { tessera_journal_append(j, tx2, TESSERA_PACK_PUBLISH,
         big.as_ptr(), big_len as u32) };
     if r != 0 { return Err(format!("big append → {r}")); }
@@ -868,15 +996,20 @@ fn scenario_journal_multi_block_torn() -> Result<(), String> {
     if big_writes < 2 {
         return Err(format!("expected >=2 sectors for big body, got {big_writes}"));
     }
+    // SAFETY: `j` is open and `tx2` is active.
     let _ = unsafe { tessera_journal_tx_commit(j, tx2) };
 
     /* tx-3: another small committed record AFTER tx-2's commit. */
     let mut tx3 = 0u64;
+    // SAFETY: `j`, `&mut tx3`, and 16-byte `tag` are valid.
     let _ = unsafe { tessera_journal_tx_begin(j, &mut tx3, tag.as_ptr()) };
     let body3 = vec![0xc3u8; 32];
+    // SAFETY: `j` is open and `body3` is valid for `body3.len()` bytes.
     let _ = unsafe { tessera_journal_append(j, tx3, TESSERA_DIR_INSERT,
         body3.as_ptr(), body3.len() as u32) };
+    // SAFETY: `j` is open and `tx3` is active.
     let _ = unsafe { tessera_journal_tx_commit(j, tx3) };
+    // SAFETY: `j` is a valid journal handle consumed by close.
     unsafe { tessera_journal_close(j); }
 
     /* Materialise the disk WITH tx-1's writes applied but with one of
@@ -888,11 +1021,14 @@ fn scenario_journal_multi_block_torn() -> Result<(), String> {
     let mut partial = rec.replay_through(torn_point);
     let p_io = MemDisk::block_io(&mut partial);
 
+    // SAFETY: `p_io` points to live `partial`.
     let j2 = unsafe { tessera_journal_open(&p_io, j_start, j_len) };
     if j2.is_null() { return Err("torn replay: open failed".into()); }
     let mut cap = ReplayCapture { types: Vec::new(), bodies: Vec::new() };
+    // SAFETY: `j2` is open and `&mut cap` outlives the replay call.
     let _ = unsafe { tessera_journal_replay(j2, replay_cb,
         &mut cap as *mut _ as *mut c_void) };
+    // SAFETY: `j2` is a valid journal handle consumed by close.
     unsafe { tessera_journal_close(j2); }
 
     /* tx-1 fully committed before torn → must be replayed. tx-2's
@@ -925,8 +1061,10 @@ fn scenario_btree_persistence() -> Result<(), String> {
     const VAL: u32 = 32;
 
     let mut root = 0u64;
+    // SAFETY: `io` points to a live `MemDisk` and `&mut root` is valid.
     let t = unsafe { tessera_btree_create(&io, 0, KEY, VAL, &mut root) };
     if t.is_null() { return Err("create null".into()); }
+    // SAFETY: `t` is a valid btree handle consumed by close.
     unsafe { tessera_btree_close(t); }
 
     let mut oracle: HashMap<[u8; 4], [u8; 32]> = HashMap::new();
@@ -934,6 +1072,7 @@ fn scenario_btree_persistence() -> Result<(), String> {
     /* Three sessions: open, do random ops, close, save root. Verify
      * each session sees what the previous one wrote. */
     for session in 0..3 {
+        // SAFETY: `io` points to live `MemDisk` and `root` is a valid btree root.
         let t = unsafe { tessera_btree_open(&io, root, 0, KEY, VAL) };
         if t.is_null() { return Err(format!("session {session}: open null")); }
 
@@ -941,6 +1080,7 @@ fn scenario_btree_persistence() -> Result<(), String> {
          * session. */
         for (k, v) in &oracle {
             let mut got = [0u8; 32];
+            // SAFETY: `t` is open; `k` is KEY bytes and `got` is VAL bytes.
             let r = unsafe { tessera_btree_get(t, k.as_ptr(), got.as_mut_ptr()) };
             if r != 0 { return Err(format!("session {session}: get → {r}")); }
             if &got != v { return Err(format!("session {session}: value drifted")); }
@@ -954,21 +1094,27 @@ fn scenario_btree_persistence() -> Result<(), String> {
             k[2] = (key32 >>  8) as u8; k[3] =  key32        as u8;
             let mut v = [0u8; 32];
             for i in 0..32 { v[i] = (rng.next() & 0xff) as u8; }
+            // SAFETY: `t` is open; `k` is KEY bytes, `v` is VAL bytes, `&mut root` is valid.
             let _ = unsafe { tessera_btree_put(t, k.as_ptr(), v.as_ptr(),
                 &mut root) };
             oracle.insert(k, v);
         }
+        // SAFETY: `t` is a valid btree handle consumed by close.
         unsafe { tessera_btree_close(t); }
     }
 
     /* Final verification: open one more time, walk via cursor, oracle
      * matches. */
+    // SAFETY: `io` points to live `MemDisk` and `root` is a valid btree root.
     let t = unsafe { tessera_btree_open(&io, root, 0, KEY, VAL) };
+    if t.is_null() { return Err("final session: open null".into()); }
+    // SAFETY: `t` is a valid open btree handle.
     let c = unsafe { tessera_btree_seek_first(t) };
     let mut walked = 0usize;
     if !c.is_null() {
         loop {
             let mut k = [0u8; 4]; let mut v = [0u8; 32];
+            // SAFETY: `c` is a valid non-null cursor; `k` and `v` match KEY and VAL.
             if unsafe { tessera_btree_cursor_get(c, k.as_mut_ptr(), v.as_mut_ptr()) } != 0 {
                 break;
             }
@@ -977,10 +1123,13 @@ fn scenario_btree_persistence() -> Result<(), String> {
                 Some(ev) if ev == &v => {}
                 _ => return Err("cursor saw key not in oracle or wrong value".into()),
             }
+            // SAFETY: `c` is a valid non-null cursor.
             if unsafe { tessera_btree_cursor_next(c) } != 0 { break; }
         }
+        // SAFETY: `c` is a valid cursor consumed by free.
         unsafe { tessera_btree_cursor_free(c); }
     }
+    // SAFETY: `t` is a valid btree handle consumed by close.
     unsafe { tessera_btree_close(t); }
     if walked != oracle.len() {
         return Err(format!("walked {walked} != oracle {}", oracle.len()));
@@ -1008,6 +1157,7 @@ fn scenario_format_size_boundary() -> Result<(), String> {
             seed_chunk_size: 0,
             hash_alg: 1, // BLAKE3, the default since 2026-07-09
         };
+        // SAFETY: `io` points to live `disk` and `opts` is valid.
         unsafe { tessera_volume_format(&io, &opts) }
     };
 

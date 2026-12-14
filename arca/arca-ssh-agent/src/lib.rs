@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! Arca's SSH agent (arca.md §9.1, dev-tools.md §8).
 //!
 //! portcullisd asks the agent, at each workspace start, to open a socket

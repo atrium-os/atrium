@@ -1,4 +1,7 @@
 //! File-format code runs only in a disposable worker.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(test)]
 use atrium_calendar::import::{Candidates, Issue};
 #[cfg(test)]

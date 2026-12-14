@@ -10,6 +10,8 @@
 //!
 //! Usage: atrium-video-probe SOCK INJECT_SOCK
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::{Connection, Event};
 use fresco_protocol::video::{buffer_bytes, format};
 use fresco_protocol::{RectParams, WindowHints};

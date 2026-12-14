@@ -25,6 +25,7 @@
 //! Wiring the drained FrameOp stream into `Session`/`Backend` is T3.
 
 #![cfg(unix)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::fs::OpenOptions;
 use std::io;
@@ -194,10 +195,12 @@ pub struct Region {
     _file: std::fs::File,
 }
 
-// The mapping is plain shared memory; cross-thread/process coordination
-// goes through the atomic ring indices. Send is sound (the pointer is a
-// stable mapping for the Region's lifetime).
+// SAFETY: the mapping is plain shared memory; cross-thread/process coordination
+// goes through the atomic ring indices. Send/Sync are sound because the pointer
+// is a stable mapping for the Region's lifetime.
 unsafe impl Send for Region {}
+// SAFETY: concurrent accesses go through atomic operations on the control page
+// or disjoint/SPSC ring slots.
 unsafe impl Sync for Region {}
 
 impl Region {
@@ -232,13 +235,20 @@ impl Region {
     /// bytes long and not used elsewhere.
     pub unsafe fn from_raw_fd(fd: RawFd, len: usize) -> io::Result<Self> {
         use std::os::unix::io::FromRawFd;
-        let file = std::fs::File::from_raw_fd(fd);
+        // SAFETY: caller guarantees `fd` is a valid, exclusively owned descriptor.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
         Self::map(file, len)
     }
 
     fn map(file: std::fs::File, len: usize) -> io::Result<Self> {
+        if len < TOTAL_SIZE || len > isize::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "carillon: mapping length out of range",
+            ));
+        }
         // SAFETY: fd is valid for the file's lifetime (we keep `file`);
-        // len matches the file size.
+        // len is checked to be within [TOTAL_SIZE, isize::MAX].
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -278,6 +288,7 @@ impl Region {
     #[inline]
     fn ctrl_u64(&self, off: usize) -> &AtomicU64 {
         debug_assert!(off + 8 <= 0x1000 && off % 8 == 0);
+        // SAFETY: control page is within the mapping; off is 8-aligned.
         unsafe { AtomicU64::from_ptr(self.ptr.add(CTRL_OFFSET + off) as *mut u64) }
     }
 
@@ -332,9 +343,15 @@ impl Region {
     /// producer advances `head_f`; `tail_f` is the consumer's position.
     pub fn stream_write(&self, area_off: usize, head_f: usize, tail_f: usize,
                         data: &[u8]) -> usize {
+        if area_off.checked_add(STREAM_BYTES).is_none_or(|e| e > self.len) {
+            return 0;
+        }
         let head = self.ctrl(head_f).load(Ordering::Relaxed);
         let tail = self.ctrl(tail_f).load(Ordering::Acquire);
         let used = head.wrapping_sub(tail) as usize;
+        if used > STREAM_BYTES {
+            return 0;
+        }
         let free = STREAM_BYTES - used;
         let n = data.len().min(free);
         for i in 0..n {
@@ -352,9 +369,15 @@ impl Region {
     /// `out` (may be 0 if empty). The consumer advances `tail_f`.
     pub fn stream_read(&self, area_off: usize, head_f: usize, tail_f: usize,
                        out: &mut [u8]) -> usize {
+        if area_off.checked_add(STREAM_BYTES).is_none_or(|e| e > self.len) {
+            return 0;
+        }
         let head = self.ctrl(head_f).load(Ordering::Acquire);
         let tail = self.ctrl(tail_f).load(Ordering::Relaxed);
         let avail = head.wrapping_sub(tail) as usize;
+        if avail > STREAM_BYTES {
+            return 0;
+        }
         let n = out.len().min(avail);
         for (i, slot) in out.iter_mut().enumerate().take(n) {
             let pos = area_off + ((tail as usize + i) % STREAM_BYTES);
@@ -368,14 +391,23 @@ impl Region {
     }
 
     /// Copy a descriptor's 64 bytes into the ring at `byte_off`.
+    ///
+    /// # Safety
+    /// `byte_off + DESC_SIZE` must lie within `[0, self.len)`.
     #[inline]
     unsafe fn write_desc(&self, byte_off: usize, desc: &[u8; DESC_SIZE]) {
-        std::ptr::copy_nonoverlapping(desc.as_ptr(), self.ptr.add(byte_off), DESC_SIZE);
+        // SAFETY: caller guarantees `byte_off + DESC_SIZE <= self.len`.
+        unsafe { std::ptr::copy_nonoverlapping(desc.as_ptr(), self.ptr.add(byte_off), DESC_SIZE); }
     }
+    /// Read a descriptor's 64 bytes from the ring at `byte_off`.
+    ///
+    /// # Safety
+    /// `byte_off + DESC_SIZE` must lie within `[0, self.len)`.
     #[inline]
     unsafe fn read_desc(&self, byte_off: usize) -> [u8; DESC_SIZE] {
         let mut buf = [0u8; DESC_SIZE];
-        std::ptr::copy_nonoverlapping(self.ptr.add(byte_off), buf.as_mut_ptr(), DESC_SIZE);
+        // SAFETY: caller guarantees `byte_off + DESC_SIZE <= self.len`.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.add(byte_off), buf.as_mut_ptr(), DESC_SIZE); }
         buf
     }
 }
@@ -522,6 +554,7 @@ impl Waiter {
         kev.ident = fd as usize;
         kev.filter = libc::EVFILT_READ;
         kev.flags = libc::EV_ADD | libc::EV_ENABLE;
+        // SAFETY: `self.kq` is a live kqueue descriptor and `kev` is a single initialized change entry.
         let r = unsafe {
             libc::kevent(self.kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null())
         };
@@ -533,6 +566,7 @@ impl Waiter {
 
     /// Block until at least one watched fd is readable.
     pub fn wait(&self) -> io::Result<Wake> {
+        // SAFETY: `libc::kevent` is a plain C struct where zeroed is valid.
         let mut evs: [libc::kevent; 4] = unsafe { std::mem::zeroed() };
         // SAFETY: evs is owned; null timeout = block forever.
         let n = unsafe {
@@ -989,8 +1023,10 @@ pub fn send_fd(sock: RawFd, fd: RawFd) -> io::Result<()> {
         iov_base: byte.as_mut_ptr() as *mut libc::c_void,
         iov_len: 1,
     };
+    // SAFETY: `CMSG_SPACE` is a pure size calculation for a single `RawFd`.
     let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
     let mut cmsg_buf = vec![0u8; space];
+    // SAFETY: `libc::msghdr` is a plain C struct where zeroed is valid.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
@@ -1005,6 +1041,7 @@ pub fn send_fd(sock: RawFd, fd: RawFd) -> io::Result<()> {
         (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
         std::ptr::copy_nonoverlapping(&fd, libc::CMSG_DATA(cmsg) as *mut RawFd, 1);
     }
+    // SAFETY: `sock` is a Unix socket and `msg` points to valid iov/cmsg buffers for this call.
     let n = unsafe { libc::sendmsg(sock, &msg, 0) };
     if n < 0 {
         Err(io::Error::last_os_error())
@@ -1021,8 +1058,10 @@ pub fn recv_fd(sock: RawFd) -> io::Result<RawFd> {
         iov_base: byte.as_mut_ptr() as *mut libc::c_void,
         iov_len: 1,
     };
+    // SAFETY: `CMSG_SPACE` is a pure size calculation for a single `RawFd`.
     let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
     let mut cmsg_buf = vec![0u8; space];
+    // SAFETY: `libc::msghdr` is a plain C struct where zeroed is valid.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
@@ -1036,9 +1075,32 @@ pub fn recv_fd(sock: RawFd) -> io::Result<RawFd> {
     // SAFETY: inspect the first ancillary header for our SCM_RIGHTS fd.
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        let min_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize;
+        if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+            if !cmsg.is_null()
+                && (*cmsg).cmsg_level == libc::SOL_SOCKET
+                && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+            {
+                let data = libc::CMSG_DATA(cmsg) as *const RawFd;
+                let hdr_len = (data as usize).saturating_sub(cmsg as usize);
+                let avail = (cmsg_buf.as_ptr() as usize + space).saturating_sub(data as usize);
+                let len = ((*cmsg).cmsg_len as usize).saturating_sub(hdr_len).min(avail);
+                for i in 0..len / std::mem::size_of::<RawFd>() {
+                    let raw = std::ptr::read_unaligned(data.add(i));
+                    if raw >= 0 {
+                        libc::close(raw);
+                    }
+                }
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "carillon: recv_fd control message truncated",
+            ));
+        }
         if cmsg.is_null()
             || (*cmsg).cmsg_level != libc::SOL_SOCKET
             || (*cmsg).cmsg_type != libc::SCM_RIGHTS
+            || ((*cmsg).cmsg_len as usize) < min_len
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1071,12 +1133,14 @@ fn send_i64(sock: RawFd, val: i64, fd: Option<RawFd>) -> io::Result<()> {
         iov_base: data.as_ptr() as *mut libc::c_void,
         iov_len: 8,
     };
+    // SAFETY: `libc::msghdr` is a plain C struct where zeroed is valid.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
 
     let mut cmsg_buf;
     if let Some(fd) = fd {
+        // SAFETY: `CMSG_SPACE` is a pure size calculation for a single `RawFd`.
         let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
         cmsg_buf = vec![0u8; space];
         msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
@@ -1090,6 +1154,7 @@ fn send_i64(sock: RawFd, val: i64, fd: Option<RawFd>) -> io::Result<()> {
             std::ptr::copy_nonoverlapping(&fd, libc::CMSG_DATA(cmsg) as *mut RawFd, 1);
         }
     }
+    // SAFETY: `sock` is a Unix socket and `msg` points to valid iov/cmsg buffers for this call.
     let n = unsafe { libc::sendmsg(sock, &msg, 0) };
     if n < 0 {
         Err(io::Error::last_os_error())
@@ -1124,10 +1189,11 @@ pub struct IvshmemServer {
 }
 
 // SAFETY: the contained fds + mapping are a stable owned bundle; the
-// region is Send+Sync and the doorbell fds are only read (wait) / written
-// (notify) — safe to share `&IvshmemServer` across the bridge pump threads
-// (try_accept, the only `&mut` op, is done before the pumps start).
+// region is Send and the doorbell fds are owned by this server.
 unsafe impl Send for IvshmemServer {}
+// SAFETY: `region` is Sync and the doorbell fds are only read (wait) /
+// written (notify) across the bridge pump threads (`try_accept`, the only
+// `&mut` op, completes before sharing `&IvshmemServer`).
 unsafe impl Sync for IvshmemServer {}
 
 impl IvshmemServer {
@@ -1284,10 +1350,12 @@ mod tests {
     fn scm_rights_passes_a_working_fd() {
         let mut sv = [0 as RawFd; 2];
         assert_eq!(
+            // SAFETY: `sv` is a valid 2-element array for `socketpair`.
             unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) },
             0
         );
         let mut pfd = [0 as RawFd; 2];
+        // SAFETY: `pfd` is a valid 2-element array for `pipe`.
         assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
         let (pipe_r, pipe_w) = (pfd[0], pfd[1]);
 
@@ -1299,17 +1367,20 @@ mod tests {
         // Writing through the received fd must surface on the original
         // pipe's read end — same open file description.
         let token: u64 = 0xABCD;
+        // SAFETY: `recv_w` is a valid pipe write fd and `token` is readable for 8 bytes.
         let n = unsafe {
             libc::write(recv_w, &token as *const u64 as *const libc::c_void, 8)
         };
         assert_eq!(n, 8);
         let mut got: u64 = 0;
+        // SAFETY: `pipe_r` is a valid pipe read fd and `got` is writable for 8 bytes.
         let m = unsafe {
             libc::read(pipe_r, &mut got as *mut u64 as *mut libc::c_void, 8)
         };
         assert_eq!(m, 8);
         assert_eq!(got, token, "bytes written via the passed fd reached the pipe");
 
+        // SAFETY: all 5 descriptors are live and owned by this test.
         unsafe {
             libc::close(sv[0]);
             libc::close(sv[1]);
@@ -1431,5 +1502,62 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_file(&shm);
+    }
+
+    #[test]
+    fn corrupted_stream_indices_do_not_underflow() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("carillon-corrupt-{}.shm", std::process::id()));
+        let r = Region::create(&path, TOTAL_SIZE).unwrap();
+        // Corrupt head so `head.wrapping_sub(tail) > STREAM_BYTES`.
+        r.ctrl(C_STREAM_G2H_HEAD).store(STREAM_BYTES as u32 + 128, Ordering::Relaxed);
+        r.ctrl(C_STREAM_G2H_TAIL).store(0, Ordering::Relaxed);
+
+        assert_eq!(r.stream_write(STREAM_G2H_OFFSET, C_STREAM_G2H_HEAD, C_STREAM_G2H_TAIL, &[1, 2, 3]), 0);
+        let mut out = [0u8; 8];
+        assert_eq!(r.stream_read(STREAM_G2H_OFFSET, C_STREAM_G2H_HEAD, C_STREAM_G2H_TAIL, &mut out), 0);
+
+        drop(r);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn region_rejects_undersized_mapping_and_recv_fd_rejects_truncated_cmsg() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("carillon-small-{}.shm", std::process::id()));
+        assert!(Region::create(&path, 64).is_err());
+
+        // Sending 2 fds when recv_fd only allocates room for 1 triggers MSG_CTRUNC (or missing cmsg).
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut pfd = [0 as RawFd; 2];
+        // SAFETY: `pfd` is a valid 2-element array for `pipe`.
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        let mut byte = [0u8; 1];
+        let mut iov = libc::iovec { iov_base: byte.as_mut_ptr() as *mut _, iov_len: 1 };
+        // SAFETY: `CMSG_SPACE` is a pure size calculation for two `RawFd`s.
+        let space = unsafe { libc::CMSG_SPACE((2 * std::mem::size_of::<RawFd>()) as u32) } as usize;
+        let mut cmsg_buf = vec![0u8; space];
+        // SAFETY: `libc::msghdr` is a plain C struct where zeroed is valid.
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr() as *mut _;
+        msg.msg_controllen = space as _;
+        // SAFETY: `msg.msg_control` is sized for two `RawFd`s via `CMSG_SPACE`.
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN((2 * std::mem::size_of::<RawFd>()) as u32) as _;
+            std::ptr::copy_nonoverlapping(pfd.as_ptr(), libc::CMSG_DATA(cmsg) as *mut RawFd, 2);
+            assert_eq!(libc::sendmsg(a.as_raw_fd(), &msg, 0), 1);
+        }
+        let err = recv_fd(b.as_raw_fd()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // SAFETY: pipe descriptors belong to this test.
+        unsafe {
+            libc::close(pfd[0]);
+            libc::close(pfd[1]);
+        }
     }
 }

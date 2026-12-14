@@ -18,6 +18,8 @@
 //! `atrium-slides/autosave/`); a deck that did not close cleanly is restored
 //! at the next start.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};

@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! arca-ssh: the person's SSH keys in Arca (arca.md §9.1).
 //!
 //!     arca-ssh new [--persona P] [--verify-each-use] [--p256] COMMENT
@@ -95,14 +97,18 @@ fn main() -> ExitCode {
 
 /// Run `f` with the terminal's echo off (the token isn't shown).
 fn no_echo<T>(tty: bool, f: impl FnOnce() -> T) -> T {
+    // SAFETY: libc::termios is a C POD struct where all-zero is a valid bit pattern.
     let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: fd 0 is stdin and `old` is a valid mutable termios struct.
     let off = tty && unsafe { libc::tcgetattr(0, &mut old) } == 0 && {
         let mut t = old;
         t.c_lflag &= !libc::ECHO;
+        // SAFETY: `t` is a valid initialized termios struct for fd 0.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) == 0 }
     };
     let r = f();
     if off {
+        // SAFETY: `old` was populated by tcgetattr above and restores fd 0.
         unsafe { libc::tcsetattr(0, libc::TCSANOW, &old) };
         eprintln!();
     }

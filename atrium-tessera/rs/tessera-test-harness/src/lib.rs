@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! In-memory block-device simulator + crash-injection helpers.
 //!
 //! Phase-3 infrastructure that lets us drive tessera-core without
@@ -67,18 +69,24 @@ impl MemDisk {
 }
 
 extern "C" fn md_read(ctx: *mut c_void, s: u64, out: *mut u8) -> i32 {
+    if ctx.is_null() || out.is_null() { return -1; }
+    // SAFETY: `ctx` is a valid non-null `*mut MemDisk` from `MemDisk::block_io`.
     let d = unsafe { &*(ctx as *const MemDisk) };
     let i = s as usize;
     if i >= d.blocks.len() || !d.used[i] { return -1; }
+    // SAFETY: `out` is a non-null caller-provided buffer of at least `SECTOR` bytes.
     let dst = unsafe { std::slice::from_raw_parts_mut(out, SECTOR) };
     dst.copy_from_slice(&d.blocks[i]);
     0
 }
 
 extern "C" fn md_write(ctx: *mut c_void, s: u64, buf: *const u8) -> i32 {
+    if ctx.is_null() || buf.is_null() { return -1; }
+    // SAFETY: `ctx` is a valid non-null `*mut MemDisk` from `MemDisk::block_io` with exclusive callback access.
     let d = unsafe { &mut *(ctx as *mut MemDisk) };
     let i = s as usize;
     if i >= d.blocks.len() { return -1; }
+    // SAFETY: `buf` is a non-null caller-provided buffer of at least `SECTOR` bytes.
     let src = unsafe { std::slice::from_raw_parts(buf, SECTOR) };
     d.blocks[i].copy_from_slice(src);
     d.used[i] = true;
@@ -86,12 +94,15 @@ extern "C" fn md_write(ctx: *mut c_void, s: u64, buf: *const u8) -> i32 {
 }
 
 extern "C" fn md_alloc(ctx: *mut c_void, n: u64, out: *mut u64) -> i32 {
+    if ctx.is_null() || out.is_null() { return -1; }
+    // SAFETY: `ctx` is a valid non-null `*mut MemDisk` from `MemDisk::block_io` with exclusive callback access.
     let d = unsafe { &mut *(ctx as *mut MemDisk) };
     if n != 1 { return -1; }
     for i in d.next_alloc..d.blocks.len() as u64 {
         if !d.used[i as usize] {
             d.used[i as usize] = true;
             d.next_alloc = i + 1;
+            // SAFETY: `out` is a valid non-null caller-provided `*mut u64`.
             unsafe { *out = i; }
             return 0;
         }
@@ -99,6 +110,7 @@ extern "C" fn md_alloc(ctx: *mut c_void, n: u64, out: *mut u64) -> i32 {
     for i in 1..d.next_alloc {
         if !d.used[i as usize] {
             d.used[i as usize] = true;
+            // SAFETY: `out` is a valid non-null caller-provided `*mut u64`.
             unsafe { *out = i; }
             return 0;
         }
@@ -107,6 +119,8 @@ extern "C" fn md_alloc(ctx: *mut c_void, n: u64, out: *mut u64) -> i32 {
 }
 
 extern "C" fn md_free(ctx: *mut c_void, s: u64, n: u64) -> i32 {
+    if ctx.is_null() { return -1; }
+    // SAFETY: `ctx` is a valid non-null `*mut MemDisk` from `MemDisk::block_io` with exclusive callback access.
     let d = unsafe { &mut *(ctx as *mut MemDisk) };
     let i = s as usize;
     if n != 1 || i >= d.blocks.len() { return -1; }
@@ -190,15 +204,20 @@ impl WriteRecorder {
 }
 
 extern "C" fn rec_read(ctx: *mut c_void, s: u64, out: *mut u8) -> i32 {
+    if ctx.is_null() { return -1; }
+    // SAFETY: `ctx` is a valid non-null `*mut WriteRecorder` from `WriteRecorder::block_io`.
     let r = unsafe { &*(ctx as *const WriteRecorder) };
     md_read(&r.disk as *const _ as *mut c_void, s, out)
 }
 
 extern "C" fn rec_write(ctx: *mut c_void, s: u64, buf: *const u8) -> i32 {
+    if ctx.is_null() || buf.is_null() { return -1; }
+    // SAFETY: `ctx` is a valid non-null `*mut WriteRecorder` from `WriteRecorder::block_io` with exclusive callback access.
     let r = unsafe { &mut *(ctx as *mut WriteRecorder) };
     let rc = md_write(&mut r.disk as *mut _ as *mut c_void, s, buf);
     if rc == 0 {
         let mut payload = [0u8; SECTOR];
+        // SAFETY: `buf` is a non-null caller-provided buffer of at least `SECTOR` bytes.
         let src = unsafe { std::slice::from_raw_parts(buf, SECTOR) };
         payload.copy_from_slice(src);
         r.writes.borrow_mut().push((s, payload));
@@ -207,11 +226,15 @@ extern "C" fn rec_write(ctx: *mut c_void, s: u64, buf: *const u8) -> i32 {
 }
 
 extern "C" fn rec_alloc(ctx: *mut c_void, n: u64, out: *mut u64) -> i32 {
+    if ctx.is_null() { return -1; }
+    // SAFETY: `ctx` is a valid non-null `*mut WriteRecorder` from `WriteRecorder::block_io` with exclusive callback access.
     let r = unsafe { &mut *(ctx as *mut WriteRecorder) };
     md_alloc(&mut r.disk as *mut _ as *mut c_void, n, out)
 }
 
 extern "C" fn rec_free(ctx: *mut c_void, s: u64, n: u64) -> i32 {
+    if ctx.is_null() { return -1; }
+    // SAFETY: `ctx` is a valid non-null `*mut WriteRecorder` from `WriteRecorder::block_io` with exclusive callback access.
     let r = unsafe { &mut *(ctx as *mut WriteRecorder) };
     md_free(&mut r.disk as *mut _ as *mut c_void, s, n)
 }
@@ -235,4 +258,30 @@ impl Xorshift64 {
         s
     }
     pub fn range(&self, n: u64) -> u64 { self.next() % n }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callbacks_reject_null_pointers() {
+        let mut disk = MemDisk::new(4);
+        let mut sector = [0u8; SECTOR];
+        let mut out_s = 0u64;
+        assert_eq!(md_read(std::ptr::null_mut(), 0, sector.as_mut_ptr()), -1);
+        assert_eq!(md_read(&mut disk as *mut _ as *mut c_void, 0, std::ptr::null_mut()), -1);
+        assert_eq!(md_write(std::ptr::null_mut(), 0, sector.as_ptr()), -1);
+        assert_eq!(md_write(&mut disk as *mut _ as *mut c_void, 0, std::ptr::null()), -1);
+        assert_eq!(md_alloc(std::ptr::null_mut(), 1, &mut out_s), -1);
+        assert_eq!(md_alloc(&mut disk as *mut _ as *mut c_void, 1, std::ptr::null_mut()), -1);
+        assert_eq!(md_free(std::ptr::null_mut(), 0, 1), -1);
+
+        let mut rec = WriteRecorder::new(4);
+        assert_eq!(rec_read(std::ptr::null_mut(), 0, sector.as_mut_ptr()), -1);
+        assert_eq!(rec_write(std::ptr::null_mut(), 0, sector.as_ptr()), -1);
+        assert_eq!(rec_write(&mut rec as *mut _ as *mut c_void, 0, std::ptr::null()), -1);
+        assert_eq!(rec_alloc(std::ptr::null_mut(), 1, &mut out_s), -1);
+        assert_eq!(rec_free(std::ptr::null_mut(), 0, 1), -1);
+    }
 }

@@ -1,6 +1,9 @@
 //! An exec-only Navigator worker. Its installed bundle restricts the caller
 //! to the broker. One Start opens the entry, followed by bounded anonymous
 //! requests for scripts, styles and the Play icon on the same private socket.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use navigator_fetch::{addr::Policy, tls_config, youtube, Conversation};
 use std::io::Write;
 

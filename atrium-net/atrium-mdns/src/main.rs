@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! atrium-mdns: `.local` names for unbound (docs/spec/atrium-net.md §6.1).
 //!
 //! Started by atrium-net's spawner with fd 3, a socket to atrium-net. The

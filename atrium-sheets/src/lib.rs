@@ -3,6 +3,8 @@
 //! [`doc`] holds the document: the workbook, undo, and the autosave journal that a crash
 //! is recovered from. [`source`] shows a sheet through Pergola's `GridView`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod app;
 pub mod bench;
 pub mod chrome;

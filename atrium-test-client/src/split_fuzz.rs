@@ -15,6 +15,8 @@
 //! What must hold: frescod never stops, never blocks its frame loop on a
 //! renderer, and is left with nothing of a renderer it retired.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::HashMap;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::mpsc;

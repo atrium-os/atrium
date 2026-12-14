@@ -176,13 +176,19 @@ impl Chan {
                 return Err(io::Error::last_os_error());
             }
             // Take ownership of every fd that arrived, whatever happens next.
+            let cbuf_end = cbuf.as_ptr() as usize + std::mem::size_of_val(&cbuf);
             let mut c = libc::CMSG_FIRSTHDR(&h);
             while !c.is_null() {
                 if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
                     let data = libc::CMSG_DATA(c) as *const RawFd;
-                    let len = (*c).cmsg_len as usize - (data as usize - c as usize);
-                    for i in 0..len / 4 {
-                        fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
+                    let hdr_len = (data as usize).saturating_sub(c as usize);
+                    let avail = cbuf_end.saturating_sub(data as usize);
+                    let len = ((*c).cmsg_len as usize).saturating_sub(hdr_len).min(avail);
+                    for i in 0..len / std::mem::size_of::<RawFd>() {
+                        let raw = std::ptr::read_unaligned(data.add(i));
+                        if raw >= 0 {
+                            fds.push(OwnedFd::from_raw_fd(raw));
+                        }
                     }
                 }
                 c = libc::CMSG_NXTHDR(&h, c);
@@ -299,13 +305,17 @@ const SEALS: libc::c_int = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEA
 impl Shm {
     /// A new sealed object of `len` bytes.
     pub fn create(len: usize) -> io::Result<Shm> {
+        let off_len = libc::off_t::try_from(len)
+            .ok()
+            .filter(|&l| l > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "shm: invalid length"))?;
         // SAFETY: memfd_create takes a NUL-terminated name.
         let fd = cvt(unsafe { libc::memfd_create(c"fresco-slot".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) })?;
         // SAFETY: fresh fd, ours.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         // SAFETY: plain syscalls on our fd.
         unsafe {
-            cvt(libc::ftruncate(fd.as_raw_fd(), len as libc::off_t))?;
+            cvt(libc::ftruncate(fd.as_raw_fd(), off_len))?;
             cvt(libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, SEALS))?;
         }
         Shm::map(fd, len)
@@ -314,13 +324,16 @@ impl Shm {
     /// Map an object someone handed us; it must be exactly `len` bytes and
     /// sealed against resizing.
     pub fn open(fd: OwnedFd, len: usize) -> io::Result<Shm> {
+        if len == 0 || len > isize::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "shm: invalid length"));
+        }
         // SAFETY: fstat and fcntl on an fd we own.
         let (size, seals) = unsafe {
             let mut st: libc::stat = std::mem::zeroed();
             cvt(libc::fstat(fd.as_raw_fd(), &mut st))?;
-            (st.st_size as u64, cvt(libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS))?)
+            (st.st_size, cvt(libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS))?)
         };
-        if size != len as u64 || seals & SEALS != SEALS {
+        if size < 0 || size as u64 != len as u64 || seals & SEALS != SEALS {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "shm: wrong size or not sealed"));
         }
         Shm::map(fd, len)

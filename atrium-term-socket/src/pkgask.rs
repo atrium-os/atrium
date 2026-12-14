@@ -145,9 +145,12 @@ impl Admin {
         }
         let out = File::from(fds.pop().unwrap());
         let stdin = File::from(fds.pop().unwrap());
+        // SAFETY: `out` is an owned file descriptor returned by `recv_fds`.
         unsafe {
             let fl = libc::fcntl(out.as_raw_fd(), libc::F_GETFL);
-            libc::fcntl(out.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+            if fl >= 0 {
+                libc::fcntl(out.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
         }
         let mut view = stoa_term::Terminal::new(cols, rows);
         view.feed(format!("$ pkg {words}\r\n").as_bytes());

@@ -20,6 +20,7 @@
 //! EVFILT_VNODE on its directory on FreeBSD and macOS) until a deadline.
 
 #![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -283,6 +284,7 @@ mod tests {
         // Put it in the second slot, as jaild would (slots 300, 301 here,
         // where no other test's descriptor can be).
         let raw = l.into_raw_fd();
+        // SAFETY: `raw` is an open listening socket moved onto unused test slot 301, then closed.
         #[allow(unsafe_code)]
         unsafe { assert!(libc::dup2(raw, 301) == 301); libc::close(raw); }
         let names = Some("/in/a.sock:/in/b.sock");
@@ -303,6 +305,7 @@ mod tests {
     fn ready_writes_once_to_the_pipe() {
         use std::io::Read;
         let mut fds = [0i32; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe`; `fds[1]` is duped onto unused test slot 302.
         #[allow(unsafe_code)]
         unsafe {
             assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
@@ -312,6 +315,7 @@ mod tests {
         std::env::set_var("ATRIUM_READY_FD", "302");
         ready().unwrap();
         ready().unwrap(); // second call: nothing more, fd already closed
+        // SAFETY: `fds[0]` is the unique read end created by `pipe` above.
         #[allow(unsafe_code)]
         let mut r = unsafe { std::fs::File::from_raw_fd(fds[0]) };
         let mut got = String::new();

@@ -29,6 +29,8 @@
 //! navigator-fetchd (the line protocol) stays for the converter until it
 //! moves to the channel.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use navigator_fetch::{addr::Policy, tls_config, Conversation};
 use std::os::fd::FromRawFd;
 
@@ -45,10 +47,13 @@ fn fail(why: String) -> ! { eprintln!("nuntiusd: {why}"); std::process::exit(1) 
 
 /// Standard input as the channel; refused unless it is a socket.
 fn channel() -> std::os::unix::net::UnixStream {
+    // SAFETY: zeroed `stat` is valid for `libc::fstat` to populate.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstat(0)` checks whether fd 0 is an open socket.
     if unsafe { libc::fstat(0, &mut st) } != 0 || st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
         fail("standard input is not a socket: nuntiusd serves an Aqueduct channel, not lines (navigator-fetchd serves lines)".into())
     }
+    // SAFETY: fd 0 was verified to be an open socket and is owned solely by this UnixStream.
     unsafe { std::os::unix::net::UnixStream::from_raw_fd(0) }
 }
 

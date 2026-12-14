@@ -10,6 +10,8 @@
 //! else does. Frames are a little-endian `u32` length then postcard, each
 //! way, bounded by [`MAX_FRAME`]; the IDE is a peer like any other.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use serde::{Deserialize, Serialize};
 
 pub mod stutter;
@@ -135,8 +137,9 @@ impl Link {
         if fd < 3 || TAKEN.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return None;
         }
-        // SAFETY: fstat on a descriptor number only reads its status.
+        // SAFETY: `libc::stat` is a plain C struct valid when zero-initialized.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fstat` only queries status of `fd` into our stack `st`.
         if unsafe { libc::fstat(fd, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
             return None;
         }

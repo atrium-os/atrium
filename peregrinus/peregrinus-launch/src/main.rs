@@ -1,5 +1,7 @@
 //! Minimal native stub ELF (`bin/launch`) dynamically linked against `libperegrinus.so.1`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::process::ExitCode;
 
 use libc::{c_char, c_int};

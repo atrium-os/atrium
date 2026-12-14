@@ -325,30 +325,23 @@ hand-written special case is a place the next check can be forgotten.
 its library has 101 `unwrap`/`expect` outside tests. A panic aborts the host
 app.
 
-**Fixed (`227919bc7`, `8af6dbe5d`, Wave 2 `ff4984bf5`, Wave 3):**
+**Fixed (`227919bc7`, `8af6dbe5d`, Wave 2 `ff4984bf5`, Wave 3 `da0cf433d`, Wave 4):**
 
-- `#![deny(clippy::undocumented_unsafe_blocks)]` enforced across the kernel
-  decoders and TCB/daemon crates: `tessera-decode/ffi`, `atrium-ksig` (`ffi`),
-  `atrium-fdpass`, `atrium-fde`, `atrium-klp`, `atrium-liveupd`, full
-  `portcullis/` workspace (`jaild/ffi`, `portcullis-peer`, `sockmux`,
-  `ostiarius`, `atrium-volumes`, `opifex`, `portcullisd`, `fabrica`,
-  `opifex-catalog`, `portcullis-identity`, `portcullis-ipc`,
-  `portcullis-mounts`, `portcullis-oneshot`, `portcullis-overlay`),
-  `atrium-gpu-rs`, `atrium-net`, `arca/{arca-store,arcad,atrium-tpm,arca-courierd}`,
-  `frescod`, `sigillum` (+ `sigillum-ui`), `crypta` (`crypta-ctl`,
-  `crypta-engine`, `cryptad`), `aura` (+ `aura_wlan_rs.rs`), `capsa`,
-  `hospes/` workspace, `libatrium`, `lyra-protocol`, `lyra`, `choragus`,
-  `stoa/` workspace, `vinculum/` workspace, `conditor/` workspace,
-  `moderamen`, `memfed`, `memoryd`, `praeco`, `scrinium`, `navigatord`,
-  `dispensator/` workspace, `prelum/` workspace, `limen`, and
-  `aqueduct-gpu-host` (with soundness/bounds/null/reentrancy fixes and
-  regression tests in `portcullis-oneshot`, `portcullis-mounts`, `hospes`,
-  `lyra-protocol`, `lyra`, `libatrium`, `stoad`, `vinculum-hid-wire`,
-  `memoryd`, `dispensatord`, `conditord`, `limen`, `scrinium`, `prelum`, and
-  `aqueduct-gpu-host`).
-- `atrium-gpu-app` updated for `atrium_gir::Function`'s RT fields, unblocking
-  `frescod` core binary clippy verification (`frescod-aqueduct{,-smoke}` still
-  await `ImageCreatePayload.samples`).
+- `#![deny(clippy::undocumented_unsafe_blocks)]` (or `#![forbid(unsafe_code)]`)
+  is now enforced across every first-party crate in the tree except
+  `atrium-vk-icd` (covering kernel decoders, `portcullis/` workspace,
+  `hospes/` workspace, `atrium-tessera/rs/` workspace, `atrium-net/` workspace,
+  `arca/`, `sigillum`, `crypta`, `aura`, `capsa`, `libatrium`, `lyra*`,
+  `choragus`, `stoa`, `vinculum`, `conditor`, `moderamen`, `memfed`, `memoryd`,
+  `praeco`, `scrinium`, `navigatord`, `navigator-*`, `dispensator`, `prelum*`,
+  `limen`, `aqueduct-gpu-host`, `frescod` + `fresco-*` + `carillon-*`,
+  `fenestra*`, `peregrinus-*`, `atrium-player/*`, `forum-wm`, `tactus`,
+  `curia`, `artifex/app`, `mail/*`, `officina-convert`, `atrium-{calendar,sheets,slides,write}`,
+  and supporting SDK/UI crates; regression-tested bounds/null/TOCTOU/reentrancy
+  fixes landed alongside).
+- `atrium-gpu-app` (`atrium_gir::Function` RT fields), `frescod` /
+  `carillon-guest` (`ImageCreatePayload.samples`), and `prelumd` (`RctlLimits`)
+  struct drift resolved so `frescod --bins` and `prelumd` compile cleanly.
 - All 304/304 `atrium-vk-icd` `extern "C" fn` entry points wrapped in
   `catch_unwind` (`ffi_guard_result` returning `VK_ERROR_UNKNOWN` /
   `ffi_guard_or` returning safe defaults).
@@ -356,7 +349,7 @@ app.
 **Open:**
 
 - Enable `clippy::undocumented_unsafe_blocks` on `atrium-vk-icd`'s `unsafe`
-  blocks (and `navigator-fonts` or remaining app crates).
+  blocks (plus vendored `external/qemu-build/rust/*` if desired).
 
 ### M6. One 36,480-line C file in the kernel
 

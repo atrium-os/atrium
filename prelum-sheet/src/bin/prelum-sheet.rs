@@ -18,6 +18,8 @@
 //! - `PRELUM_SHEET_NEARBY`: seconds to listen for printers nearby (default 4,
 //!   0: don't look).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;

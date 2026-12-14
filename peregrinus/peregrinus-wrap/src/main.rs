@@ -1,6 +1,8 @@
 //! `peregrinus-wrap` CLI — wrap downloaded PE32+, ELF64, or `.zip` artifacts
 //! inside a Capsicum-confined child inspector and pack a locally signed `.insula` bundle.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 

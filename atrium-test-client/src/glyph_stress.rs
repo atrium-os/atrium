@@ -12,6 +12,8 @@
 //! shape of one terminal window). Run with FRESCOD_UNCAPPED=1 on the
 //! daemon side to measure the rasterisation ceiling.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::{GlyphInstance, GlyphRunParams, TextureFormat};
 use fresco_text::shape_and_rasterize;

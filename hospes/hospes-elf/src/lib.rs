@@ -318,9 +318,7 @@ pub fn reloc_kind(m: Machine, t: u32) -> Result<RelocKind, Error> {
     })
 }
 
-/// Parse a shared object's file bytes.
-pub fn parse(data: &[u8], expect: Option<Machine>) -> Result<Image, Error> {
-    let r = R { d: data };
+fn parse_ehdr(r: &R, expect: Option<Machine>) -> Result<(Machine, u64, usize), Error> {
     if r.bytes(0, 4, "ident")? != b"\x7fELF" {
         return Err(Error::BadMagic);
     }
@@ -347,8 +345,10 @@ pub fn parse(data: &[u8], expect: Option<Machine>) -> Result<Image, Error> {
     if phentsize != 56 || phnum == 0 || phnum > MAX_PHDRS {
         return Err(Error::BadSegment("program header table"));
     }
+    Ok((machine, phoff, phnum))
+}
 
-    let mut img = Image { machine: Some(machine), ..Default::default() };
+fn parse_phdrs(r: &R, img: &mut Image, phoff: u64, phnum: usize) -> Result<(u64, u64), Error> {
     let mut dyn_ph: Option<(u64, u64)> = None;
     let (mut lo, mut hi) = (u64::MAX, 0u64);
     for i in 0..phnum as u64 {
@@ -418,7 +418,15 @@ pub fn parse(data: &[u8], expect: Option<Machine>) -> Result<Image, Error> {
             return Err(Error::BadSegment("TLS template outside a loaded segment"));
         }
     }
-    let (dyn_va, dyn_sz) = dyn_ph.ok_or(Error::BadDynamic("no PT_DYNAMIC"))?;
+    dyn_ph.ok_or(Error::BadDynamic("no PT_DYNAMIC"))
+}
+
+/// Parse a shared object's file bytes.
+pub fn parse(data: &[u8], expect: Option<Machine>) -> Result<Image, Error> {
+    let r = R { d: data };
+    let (machine, phoff, phnum) = parse_ehdr(&r, expect)?;
+    let mut img = Image { machine: Some(machine), ..Default::default() };
+    let (dyn_va, dyn_sz) = parse_phdrs(&r, &mut img, phoff, phnum)?;
     img.dynamic = (dyn_va, dyn_sz);
     parse_dynamic(&r, &mut img, machine, dyn_va, dyn_sz)?;
     Ok(img)
@@ -746,3 +754,149 @@ fn parse_verdef(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_reloc_kind_total() {
+        let m = if kani::any::<bool>() { Machine::X86_64 } else { Machine::Aarch64 };
+        let t: u32 = kani::any();
+        match reloc_kind(m, t) {
+            Ok(RelocKind::None) => assert_eq!(t, 0),
+            Ok(_) => assert_ne!(t, 0),
+            Err(Error::UnsupportedReloc { machine, rtype }) => {
+                assert_eq!(machine, m);
+                assert_eq!(rtype, t);
+                assert_ne!(t, 0);
+            }
+            Err(_) => unreachable!(),
+        }
+    }
+
+    #[kani::proof]
+    fn prove_reader_bounds_no_panic() {
+        let buf: [u8; 32] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let r = R { d: &buf[..len] };
+
+        let off: u64 = kani::any();
+        let req: u64 = kani::any();
+        if let Ok(slice) = r.bytes(off, req, "test") {
+            let end = off.checked_add(req).expect("no overflow");
+            assert!(end <= len as u64);
+            assert_eq!(slice.len() as u64, req);
+        }
+        let _ = r.u8(off, "u8");
+        let _ = r.u16(off, "u16");
+        let _ = r.u32(off, "u32");
+        let _ = r.u64(off, "u64");
+    }
+
+    #[kani::proof]
+    fn prove_parse_ehdr_no_panic_and_bounds() {
+        let buf: [u8; 72] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let r = R { d: &buf[..len] };
+        let expect = match kani::any::<u8>() % 3 {
+            0 => None,
+            1 => Some(Machine::X86_64),
+            _ => Some(Machine::Aarch64),
+        };
+        if let Ok((machine, _phoff, phnum)) = parse_ehdr(&r, expect) {
+            if let Some(exp) = expect {
+                assert_eq!(machine, exp);
+            }
+            assert!(phnum >= 1 && phnum <= MAX_PHDRS);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_parse_phdrs_no_panic_and_invariants() {
+        // Symbolic 1-Phdr buffer (56B) with pre-reserved segment capacity.
+        let buf: [u8; 56] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let r = R { d: &buf[..len] };
+
+        let mut img = Image { machine: Some(Machine::Aarch64), ..Default::default() };
+        img.segments.reserve(1);
+        let _ = parse_phdrs(&r, &mut img, 0, 1);
+        for s in &img.segments {
+            assert!(s.filesz <= s.memsz);
+            assert!(!(s.flags.w && s.flags.x));
+            assert_eq!(s.offset % PAGE, s.vaddr % PAGE);
+            assert!(s.offset.checked_add(s.filesz).is_some_and(|e| e <= len as u64));
+        }
+        if let Some(t) = &img.tls {
+            assert!(t.filesz <= t.memsz);
+            assert!(t.align >= 1 && t.align <= PAGE);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_read_rela_no_panic_and_bounds() {
+        let buf: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let r = R { d: &buf[..len] };
+
+        let mut img = Image::default();
+        img.segments.push(Segment {
+            vaddr: 0,
+            memsz: PAGE,
+            offset: 0,
+            filesz: len as u64,
+            flags: Flags { r: true, w: true, x: false },
+        });
+        img.relocs.reserve(1);
+        let m = if kani::any::<bool>() { Machine::X86_64 } else { Machine::Aarch64 };
+        let sz: u64 = if kani::any() { 24 } else { 0 };
+        let nsyms: usize = kani::any();
+        kani::assume(nsyms <= MAX_SYMBOLS);
+        if read_rela(&r, &mut img, m, 0, sz, nsyms).is_ok() {
+            for rl in &img.relocs {
+                assert!((rl.sym as usize) < nsyms.max(1));
+                assert_ne!(rl.kind, RelocKind::None);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_va2off_and_in_image_bounds() {
+        let file_len: u64 = kani::any();
+        kani::assume(file_len <= 1 << 20);
+        let seg = Segment {
+            vaddr: kani::any(),
+            memsz: kani::any(),
+            offset: kani::any(),
+            filesz: kani::any(),
+            flags: Flags { r: true, w: false, x: false },
+        };
+        kani::assume(seg.filesz <= seg.memsz);
+        kani::assume(seg.vaddr.checked_add(seg.memsz).is_some());
+        kani::assume(seg.offset.checked_add(seg.filesz).is_some_and(|e| e <= file_len));
+
+        let mut img = Image::default();
+        img.segments.push(seg.clone());
+
+        let va: u64 = kani::any();
+        let len: u64 = kani::any();
+        if let Ok(off) = va2off(&img, va, len) {
+            let end = off.checked_add(len).expect("va2off file end");
+            assert!(end <= file_len);
+            assert!(va >= seg.vaddr);
+        }
+        if let Ok(ret) = in_image(&img, va, len) {
+            assert_eq!(ret, va);
+            let end = va.checked_add(len).expect("in_image vaddr end");
+            assert!(va >= seg.vaddr && end <= seg.vaddr + seg.memsz);
+        }
+    }
+}

@@ -3200,7 +3200,9 @@ fn write_icon(dir: &Path, rel: &str, svg: &str) -> Result<(), String> {
 fn save_file(path: &Path, text: &str, title: &str) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok();
-    let ours = meta.as_ref().is_none_or(|m| m.uid() == unsafe { libc::geteuid() });
+    // SAFETY: `geteuid()` takes no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let ours = meta.as_ref().is_none_or(|m| m.uid() == euid);
     if !ours {
         match std::fs::write(path, text) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}

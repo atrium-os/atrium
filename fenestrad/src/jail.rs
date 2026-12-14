@@ -367,6 +367,9 @@ pub fn wait(pd: &OwnedFd) -> io::Result<()> {
             }
             return Err(e);
         }
+        if n == 1 && out.flags & libc::EV_ERROR != 0 {
+            return Err(io::Error::from_raw_os_error(out.data as i32));
+        }
         if n == 1 && out.fflags & libc::NOTE_EXIT != 0 {
             return Ok(());
         }

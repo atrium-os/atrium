@@ -10,6 +10,8 @@
 //!
 //! Usage: atrium-chrome-demo <chrome-sock> <wm-sock>
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::{RectParams, WindowHints, WmDeclareLayoutPayload, WmRect, WmSlot};
 use fresco_split::chan::{self, Raw};

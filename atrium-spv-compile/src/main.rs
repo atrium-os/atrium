@@ -63,6 +63,8 @@
 //!   §G3 (`can_handle` discipline) + §G7 (structured
 //!   metrics output)
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;

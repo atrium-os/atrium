@@ -83,6 +83,7 @@ pub fn read(r: &mut impl Read) -> io::Result<Message> {
 /// CLOCK_MONOTONIC in ns, the timestamp every event carries.
 pub fn now_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid stack `timespec` out-parameter for `clock_gettime`.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }

@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! atrium-probe: the connectivity and captive-portal probe
 //! (docs/spec/atrium-net.md §4.2). atrium-net starts one before it enters
 //! capability mode (where it can no longer connect anywhere) with a stream
@@ -37,6 +39,8 @@ fn die(s: &str) -> ! {
 
 #[cfg(target_os = "freebsd")]
 fn sandbox(uid: u32) {
+    // SAFETY: plain system calls on integer IDs, stack rlimits, and static C strings;
+    // uid/gid/groups are verified immediately after dropping privileges.
     unsafe {
         if libc::chroot(c"/var/empty".as_ptr()) != 0 || libc::chdir(c"/".as_ptr()) != 0 {
             die("chroot /var/empty");
@@ -45,7 +49,15 @@ fn sandbox(uid: u32) {
         if libc::setgroups(1, &g) != 0 || libc::setgid(g) != 0 || libc::setuid(uid) != 0 {
             die("drop to the probe uid");
         }
-        if libc::setuid(0) == 0 {
+        let mut group = 0;
+        if libc::getuid() != uid
+            || libc::geteuid() != uid
+            || libc::getgid() != g
+            || libc::getegid() != g
+            || libc::getgroups(1, &mut group) != 1
+            || group != g
+            || libc::setuid(0) == 0
+        {
             die("could regain root");
         }
         // No children, and room for fd 3 plus one socket at a time.
@@ -64,6 +76,7 @@ fn sandbox(_uid: u32) {
 
 fn rand16() -> u16 {
     let mut b = [0u8; 2];
+    // SAFETY: b is a valid mutable 2-byte array.
     if unsafe { libc::getrandom(b.as_mut_ptr().cast(), 2, 0) } != 2 {
         die("getrandom");
     }
@@ -139,6 +152,7 @@ fn main() {
             _ => die("usage: atrium-probe [-v] [--no-sandbox] [--uid UID]"),
         }
     }
+    // SAFETY: fd 3 is inherited exclusively from the atrium-net spawner.
     let s = unsafe { UnixStream::from_raw_fd(3) };
     if sandboxed {
         sandbox(uid);

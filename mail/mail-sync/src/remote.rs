@@ -830,6 +830,7 @@ impl<I: Write + AsFd, O: Read + AsFd> Remote<I, O> {
             ];
             // A JMAP worker's wait is the HTTP's, not a courier's.
             let ms = if self.courier.is_some() { wait.as_millis().min(i32::MAX as u128) as i32 } else { -1 };
+            // SAFETY: `fds` holds 2 initialized `pollfd` entries for live descriptors (or `-1`) owned by `self`.
             let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
             if n < 0 {
                 let e = io::Error::last_os_error();

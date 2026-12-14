@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! Network settings on Aqueduct (`CLASS_NETCONF`, docs/spec/atrium-net.md §7.1).
 //!
 //! atrium-net runs as root and takes requests only as lines on its own

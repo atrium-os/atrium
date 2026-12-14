@@ -6,6 +6,7 @@
 //! This crate links into the decode worker only, which runs in Capsicum
 //! capability mode: the C code is treated as exploitable.
 #![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod convert;
 mod ffi;

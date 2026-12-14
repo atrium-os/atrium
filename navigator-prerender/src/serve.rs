@@ -405,6 +405,7 @@ pub fn kernel_says_jailed() -> Result<bool, String> {
         let mut v: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>();
         let name = std::ffi::CString::new("security.jail.jailed").unwrap();
+        // SAFETY: `name` is NUL-terminated, `v` is writable for `len` bytes, and newp is null with length 0.
         let rc = unsafe { libc::sysctlbyname(name.as_ptr(), &mut v as *mut _ as *mut libc::c_void, &mut len, std::ptr::null(), 0) };
         if rc != 0 { return Err(format!("sysctl security.jail.jailed: {}", std::io::Error::last_os_error())) }
         Ok(v == 1)
@@ -430,15 +431,18 @@ pub fn limit_self(cpu_s: u64, mem_mb: u64) -> Result<String, String> {
             // FreeBSD jail run). Lowering is all this is for; a stricter
             // inherited ceiling is already the goal.
             let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: `cur` is a valid mutable `rlimit` struct for `getrlimit`.
             if unsafe { libc::getrlimit(res, &mut cur) } != 0 {
                 return Err(format!("getrlimit {what}: {}", std::io::Error::last_os_error()));
             }
             let n = if cur.rlim_max == libc::RLIM_INFINITY { ask } else { ask.min(cur.rlim_max as u64) };
             let lim = libc::rlimit { rlim_cur: n as libc::rlim_t, rlim_max: n as libc::rlim_t };
+            // SAFETY: `lim` is a valid `rlimit` struct for `setrlimit`.
             if unsafe { libc::setrlimit(res, &lim) } != 0 {
                 return Err(format!("setrlimit {what}={n}: {}", std::io::Error::last_os_error()));
             }
             let mut got = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: `got` is a valid mutable `rlimit` struct for `getrlimit`.
             if unsafe { libc::getrlimit(res, &mut got) } != 0 || got.rlim_max as u64 != n || got.rlim_cur as u64 != n {
                 return Err(format!("{what}: asked for {n}, kernel reports {}/{}", got.rlim_cur, got.rlim_max));
             }
@@ -448,7 +452,7 @@ pub fn limit_self(cpu_s: u64, mem_mb: u64) -> Result<String, String> {
         // macOS refuses RLIMIT_AS below its own reservations; the ceiling
         // that matters is the FreeBSD one, where the jail runs.
         #[cfg(target_os = "freebsd")]
-        set(libc::RLIMIT_AS, mem_mb * 1024 * 1024, "RLIMIT_AS")?;
+        set(libc::RLIMIT_AS, mem_mb.saturating_mul(1024 * 1024), "RLIMIT_AS")?;
         #[cfg(target_os = "freebsd")]
         return Ok(format!("cpu {cpu_s}s, address space {mem_mb} MiB"));
         #[cfg(not(target_os = "freebsd"))]

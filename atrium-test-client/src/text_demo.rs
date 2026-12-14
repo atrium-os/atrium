@@ -9,6 +9,8 @@
 //! node carrying all 14 GlyphInstances. Atlas coverage is multiplied
 //! against the run's tint colour in the bundle's fragment shader.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::TextureFormat;
 use fresco_text::shape_and_rasterize;

@@ -19,6 +19,8 @@
 //! both carry baggage from the systems they're modelled after. The
 //! BSDs already produce the events; this crate is just a parser.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(target_os = "freebsd")]
 mod freebsd;
 

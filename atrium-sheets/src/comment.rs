@@ -205,8 +205,9 @@ fn timestamp() -> String {
     let Ok(elapsed) = SystemTime::now().duration_since(UNIX_EPOCH) else { return String::new(); };
     let Ok(seconds) = libc::time_t::try_from(elapsed.as_secs()) else { return String::new(); };
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // gmtime_r initializes tm on success.
+    // SAFETY: `seconds` and `tm` are valid stack locals passed to reentrant `gmtime_r`.
     if unsafe { libc::gmtime_r(&seconds, tm.as_mut_ptr()) }.is_null() { return String::new(); }
+    // SAFETY: `gmtime_r` returned non-null, so `tm` is fully initialized.
     let tm = unsafe { tm.assume_init() };
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", tm.tm_year + 1900, tm.tm_mon + 1,
         tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec)

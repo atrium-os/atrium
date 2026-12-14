@@ -7,6 +7,8 @@
 //! Fenestra's viewers both use it, so a remote viewer draws a scene with
 //! exactly the code the host would.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod mesh;
 pub mod pack;
 pub mod physical;

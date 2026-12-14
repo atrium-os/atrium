@@ -6,6 +6,7 @@
 /// Seconds east of UTC here at `t`.
 pub fn local_offset(t: i64) -> i64 {
     let tt = t as libc::time_t;
+    // SAFETY: `libc::tm` is a plain C struct valid when zero-initialized.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: localtime_r writes only the tm passed to it.
     if unsafe { libc::localtime_r(&tt, &mut tm) }.is_null() {

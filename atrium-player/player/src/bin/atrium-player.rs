@@ -11,6 +11,9 @@
 //!   the player plays it as it arrives.
 //!   options: --seek SECS (after the first frame), --probe-sandbox,
 //!            --kill-worker-after N (frames)
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::File;
 use std::time::{Duration, Instant};
 

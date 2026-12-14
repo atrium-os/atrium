@@ -12,6 +12,8 @@
 //!   fb.blit_damage(&bgra_pixels, fb.width(), fb.height(), [0, 0, fb.width(), fb.height()]);
 //!   // visible immediately on scanout, no flush needed.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};

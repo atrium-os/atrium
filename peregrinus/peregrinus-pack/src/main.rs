@@ -1,6 +1,8 @@
 //! `peregrinus-pack` CLI for building `org.atrium.runtime.peregrinus` runtimes
 //! and Peregrinus `.insula` app bundles.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 

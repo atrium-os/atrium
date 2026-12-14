@@ -108,6 +108,7 @@ fn landlock_deny_all() -> Result<Level, String> {
     // SAFETY: fd is the ruleset we just created.
     let r = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, fd as libc::c_int, 0u32) };
     let err = std::io::Error::last_os_error();
+    // SAFETY: fd is the open ruleset descriptor created above and is not used after close.
     unsafe { libc::close(fd as libc::c_int) };
     if r != 0 {
         return Err(format!("landlock_restrict_self: {err}"));

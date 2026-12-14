@@ -16,6 +16,8 @@
 //!
 //! Usage: atrium-span-probe [fresco socket]
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::time::{Duration, Instant};
 
 use fresco_client::{Connection, Event};

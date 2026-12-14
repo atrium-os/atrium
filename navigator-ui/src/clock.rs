@@ -9,11 +9,17 @@ pub fn now_s() -> u64 {
 /// Local (day number since the epoch, weekday 0 = Sunday, day of month,
 /// month 0–11, hour, minute) for `t`.
 fn local(t: u64) -> (i64, usize, u32, usize, u32, u32) {
-    let tt = t as libc::time_t;
-    // SAFETY: localtime_r writes only the tm we pass it.
+    let Ok(tt) = libc::time_t::try_from(t) else {
+        return (0, 0, 1, 0, 0, 0);
+    };
+    // SAFETY: zeroed `tm` is valid as an out-parameter for `localtime_r`.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&tt, &mut tm) };
-    let day = (t as i64 + tm.tm_gmtoff as i64).div_euclid(86_400);
+    // SAFETY: `tt` and `tm` are valid pointers; `localtime_r` is reentrant and
+    // returns null if `tt` cannot be represented as local time.
+    if unsafe { libc::localtime_r(&tt, &mut tm) }.is_null() {
+        return (0, 0, 1, 0, 0, 0);
+    }
+    let day = (t as i64).saturating_add(tm.tm_gmtoff as i64).div_euclid(86_400);
     (day, tm.tm_wday as usize, tm.tm_mday as u32, tm.tm_mon as usize, tm.tm_hour as u32, tm.tm_min as u32)
 }
 
@@ -51,5 +57,10 @@ mod tests {
         assert_eq!(day_label(now - 86_400, now), "Yesterday");
         assert!(DAYS.contains(&day_label(now - 3 * 86_400, now).as_str()));
         assert!(MONTHS.iter().any(|m| day_label(now - 20 * 86_400, now).ends_with(m)));
+    }
+
+    #[test]
+    fn overflow_timestamp_does_not_panic_or_wrap() {
+        assert_eq!(local(u64::MAX), (0, 0, 1, 0, 0, 0));
     }
 }

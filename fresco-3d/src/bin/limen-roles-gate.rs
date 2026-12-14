@@ -1,4 +1,6 @@
 //! Signed parent and providers for the commissioned Limen identity gate.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
 use fresco_client::{Connection, Event};
 use fresco_protocol::WindowHints;
 use limen::client::{Child, Error, Parent};

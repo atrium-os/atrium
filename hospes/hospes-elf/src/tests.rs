@@ -268,3 +268,122 @@ fn real_libraries() {
         std::println!("{f}: {} imports, {} relocs, needed {:?}", img.imports().count(), img.relocs.len(), img.needed);
     }
 }
+
+// ---- pure-Rust tests (no clang / filesystem; Miri-safe) --------------------------------
+
+fn make_minimal_elf64(machine: Machine) -> StdVec<u8> {
+    let mut b = vec![0u8; 512];
+    let put_u16 = |buf: &mut [u8], off: usize, v: u16| buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    let put_u32 = |buf: &mut [u8], off: usize, v: u32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    let put_u64 = |buf: &mut [u8], off: usize, v: u64| buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+
+    // Elf64_Ehdr
+    b[0..4].copy_from_slice(b"\x7fELF");
+    b[4] = 2; // ELFCLASS64
+    b[5] = 1; // ELFDATA2LSB
+    b[6] = 1; // EV_CURRENT
+    put_u16(&mut b, 16, 3); // ET_DYN
+    put_u16(&mut b, 18, match machine { Machine::X86_64 => 62, Machine::Aarch64 => 183 });
+    put_u64(&mut b, 32, 64); // e_phoff
+    put_u16(&mut b, 54, 56); // e_phentsize
+    put_u16(&mut b, 56, 2); // e_phnum
+
+    // Phdr 0: PT_LOAD (RW, vaddr 0..512, offset 0..512)
+    put_u32(&mut b, 64, PT_LOAD);
+    put_u32(&mut b, 68, 6); // PF_R | PF_W
+    put_u64(&mut b, 72, 0); // p_offset
+    put_u64(&mut b, 80, 0); // p_vaddr
+    put_u64(&mut b, 96, 512); // p_filesz
+    put_u64(&mut b, 104, 512); // p_memsz
+    put_u64(&mut b, 112, PAGE); // p_align
+
+    // Phdr 1: PT_DYNAMIC (at 200..360 -> 10 * 16 bytes)
+    put_u32(&mut b, 120, PT_DYNAMIC);
+    put_u32(&mut b, 124, 6);
+    put_u64(&mut b, 128, 200);
+    put_u64(&mut b, 136, 200);
+    put_u64(&mut b, 152, 160);
+    put_u64(&mut b, 160, 160);
+    put_u64(&mut b, 168, 8);
+
+    // Dynamic entries at 200
+    let dyn_entries: [(u64, u64); 10] = [
+        (DT_STRTAB, 368),
+        (DT_STRSZ, 32),
+        (DT_SYMTAB, 400),
+        (DT_SYMENT, 24),
+        (DT_HASH, 448),
+        (DT_RELA, 464),
+        (DT_RELASZ, 24),
+        (DT_RELAENT, 24),
+        (DT_NEEDED, 1),
+        (DT_NULL, 0),
+    ];
+    for (idx, (tag, val)) in dyn_entries.iter().enumerate() {
+        put_u64(&mut b, 200 + idx * 16, *tag);
+        put_u64(&mut b, 200 + idx * 16 + 8, *val);
+    }
+
+    // String table at 368: "\0libfoo.so\0exp_fn\0"
+    let strtab = b"\0libfoo.so\0exp_fn\0";
+    b[368..368 + strtab.len()].copy_from_slice(strtab);
+
+    // Symbol table at 400 (2 symbols * 24 bytes = 48 bytes -> 400..448)
+    // sym 1 at 424: exp_fn at strtab+11
+    put_u32(&mut b, 424, 11);
+    b[428] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+    put_u16(&mut b, 430, 1); // defined (shndx != 0)
+    put_u64(&mut b, 432, 0x100);
+    put_u64(&mut b, 440, 16);
+
+    // DT_HASH at 448 (16 bytes -> 448..464): nbucket=1, nchain=2
+    put_u32(&mut b, 448, 1);
+    put_u32(&mut b, 452, 2);
+
+    // DT_RELA at 464 (24 bytes -> 464..488): Relative reloc at offset 0x10
+    put_u64(&mut b, 464, 0x10);
+    let r_type: u64 = match machine { Machine::X86_64 => 8, Machine::Aarch64 => 1027 };
+    put_u64(&mut b, 472, r_type);
+    put_u64(&mut b, 480, 0x20);
+
+    b
+}
+
+#[test]
+fn pure_parse_minimal_elf64_both_arches() {
+    for m in [Machine::X86_64, Machine::Aarch64] {
+        let b = make_minimal_elf64(m);
+        let img = parse(&b, Some(m)).expect("minimal ELF64 must parse");
+        assert_eq!(img.machine, Some(m));
+        assert_eq!(img.needed, vec!["libfoo.so"]);
+        assert_eq!(img.span, (0, PAGE));
+        let sym = img.export("exp_fn", None).expect("exported exp_fn");
+        assert_eq!(sym.value, 0x100);
+        assert_eq!(sym.kind, SymKind::Func);
+        assert_eq!(img.relocs.len(), 1);
+        assert_eq!(img.relocs[0].kind, RelocKind::Relative);
+        assert_eq!(img.relocs[0].offset, 0x10);
+    }
+}
+
+#[test]
+fn pure_parse_refusals_and_truncations() {
+    let good = make_minimal_elf64(Machine::Aarch64);
+    assert_eq!(parse(&good, Some(Machine::X86_64)), Err(Error::WrongMachine { found: 183 }));
+
+    let mut bad_magic = good.clone();
+    bad_magic[0] = 0;
+    assert_eq!(parse(&bad_magic, None), Err(Error::BadMagic));
+
+    let mut bad_wx = good.clone();
+    bad_wx[68] = 7; // PF_R | PF_W | PF_X
+    assert_eq!(parse(&bad_wx, None), Err(Error::BadSegment("writable and executable")));
+
+    let mut bad_interp = good.clone();
+    bad_interp[120..124].copy_from_slice(&PT_INTERP.to_le_bytes());
+    assert_eq!(parse(&bad_interp, None), Err(Error::HasInterp));
+
+    for n in [0usize, 3, 16, 63, 128, 256, 400, 511] {
+        let _ = parse(&good[..n], None);
+    }
+}

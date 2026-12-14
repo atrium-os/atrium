@@ -1450,8 +1450,9 @@ fn shape_nodes(s: &officina_grid::look::Shape, w: f32, h: f32, zoom: f32) -> Vec
 /// The local date and time now: year, month, day, hour, minute.
 pub(crate) fn local_now() -> Option<(i32, u32, u32, u32, u32)> {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as libc::time_t;
-    // SAFETY: localtime_r writes only into `tm`, which outlives the call.
+    // SAFETY: `libc::tm` is a plain C struct valid when zero-initialized.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` writes only into `tm`, which outlives the call.
     if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
         return None;
     }

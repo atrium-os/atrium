@@ -9,6 +9,7 @@
 //! - [`ring`]: the PCM ring.
 //! - [`supervisor`]: the worker's lifecycle and the player state.
 #![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod app;
 pub mod audio_out;

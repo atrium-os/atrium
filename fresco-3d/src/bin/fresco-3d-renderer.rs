@@ -1,5 +1,7 @@
 //! Trusted launcher binds one worker socket to an application and provides
 //! the capability on a separate bootstrap descriptor. Captures stay private.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
 use aqueduct::{envelope, flag, Header, HEADER_LEN};
 use fresco_3d::{Session, Snapshot, HELLO, MAX_RECORD, QUIT};
 use fresco_protocol::{control, scene_ops, SceneNodeClearPayload, CLASS_DISPLAY};

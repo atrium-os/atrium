@@ -13,6 +13,8 @@
 //! Step 7+ adds the compute traversal kernel and indirect-instanced
 //! draws on top of this scaffolding.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod renderer;
 mod headless;
 pub mod physical;

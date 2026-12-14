@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! tessera-fsck — offline consistency checker for a Tessera volume.
 //!
 //! Read-only. Validates the on-disk structures a crash or a GC/recovery
@@ -61,6 +63,8 @@ struct Sealed {
     v: *mut tessera_volume_t,
 }
 
+/// # Safety
+/// `v` must be a valid open `tessera_volume_t` handle.
 unsafe fn sb_root(v: *mut tessera_volume_t, kind: u8) -> u64 {
     match kind {
         TESSERA_BTREE_KIND_INODE => tessera_volume_inode_root(v),
@@ -76,6 +80,9 @@ unsafe fn sb_root(v: *mut tessera_volume_t, kind: u8) -> u64 {
 
 /// Open a tree. On a sealed volume only a superblock root opens, under its
 /// tag, and the registry's values are 80 bytes whatever the caller asked.
+///
+/// # Safety
+/// `io` must point to a valid `DiskCtx` for the lifetime of the returned tree, and any `Sealed` handles must be valid and open.
 unsafe fn open_tree(io: &tessera_block_io_t, s: Option<&Sealed>, root: u64,
                     kind: u8, ks: u32, vs: u32) -> *mut tessera_btree_t {
     let Some(s) = s else { return tessera_btree_open(io, root, kind, ks, vs) };
@@ -352,6 +359,7 @@ impl Fsck {
                 return;
             }
         };
+        // SAFETY: `bytes` is valid for `bytes.len()` bytes; `p` is freed before returning.
         unsafe {
             let p = tessera_manifest_parse(bytes.as_ptr(), bytes.len());
             if p.is_null() {
@@ -427,6 +435,7 @@ impl Fsck {
             // are no dirents here; reach() already flagged a truly absent one.
             Some(None) | None => return,
         };
+        // SAFETY: `bytes` is valid for `bytes.len()` bytes; `p` is freed before returning.
         unsafe {
             let p = tessera_manifest_parse(bytes.as_ptr(), bytes.len());
             if p.is_null() {
@@ -521,6 +530,8 @@ fn resolve_pel(f: &std::fs::File, head: u64) -> Option<(Vec<(u64, u64)>, Vec<u64
     Some((extents, pels))
 }
 
+/// # Safety
+/// When `p` is non-null and `len > 0`, `p` must be valid for reads of `len` bytes.
 unsafe fn name_str(p: *const core::ffi::c_char, len: u16) -> String {
     if p.is_null() || len == 0 {
         return String::new();
@@ -555,11 +566,14 @@ unsafe fn name_str(p: *const core::ffi::c_char, len: u16) -> String {
 /// by a kmod that predates the guard. Formatting the ring leaves nothing to
 /// replay: the committed superblock is authoritative by construction.
 fn reset_journal_after_commit(v: *mut tessera_volume_t, io: &tessera_block_io_t) {
+    // SAFETY: `v` is an open volume handle.
     let start = unsafe { tessera_volume_journal_start(v) };
+    // SAFETY: `v` is an open volume handle.
     let len   = unsafe { tessera_volume_journal_length(v) };
     if start == 0 || len == 0 {
         return;
     }
+    // SAFETY: `io` points to a live `DiskCtx` for the journal format.
     let rc = unsafe { tessera_journal_format(io, start, len) };
     if rc != 0 {
         eprintln!("WARNING — journal reset failed (rc={rc}); the ring still \
@@ -584,6 +598,7 @@ fn try_front(f: &std::fs::File, s: &Sealed, sector: u64, tag: &[u8; 16])
     if !f.read_at(&mut buf, sector * SECTOR_SIZE).map(|r| r == buf.len()).unwrap_or(false) {
         return None;
     }
+    // SAFETY: `s.k` is valid, `tag` is 16 bytes, and `buf` is mutable for `buf.len()` bytes.
     if unsafe { tessera_volume_open_pack_front(s.k, tag.as_ptr(), buf.as_mut_ptr(),
                                                 buf.len()) } != 0 {
         return None;
@@ -678,11 +693,13 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
         }
         tessera_tools::crypt::install();
         let mut err = 0;
+        // SAFETY: `io` points to live `ctx`, `vk` is 32 bytes, and `&mut err` is valid.
         let k = unsafe { tessera_volume_seal_keys_for(&io, vk.as_ptr(), &mut err) };
         if k.is_null() {
             return Err(format!("{path}: not a sealed volume, or its suite is \
                                 unknown (errno={err})"));
         }
+        // SAFETY: `io`, non-null `k`, and `&mut v` are valid.
         let r = unsafe { tessera_volume_open_sealed(&io, k, &mut v) };
         if r == -12 /* EINCOMPAT */ || r == -26 /* ENOKEY */ || r == -25 {
             eprintln!("tessera-fsck: the key does not open this sealed volume \
@@ -693,6 +710,7 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
         if r == 0 { seal = Some(Sealed { k, v }); }
         r
     } else {
+        // SAFETY: `io` points to live `ctx` and `&mut v` is valid.
         unsafe { tessera_volume_open(&io, &mut v) }
     };
     if r != 0 {
@@ -706,28 +724,34 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
         return Ok((1, 0, false));
     }
 
-    let total = unsafe { tessera_volume_total_sectors(v) };
-    let inode_root = unsafe { tessera_volume_inode_root(v) };
-    let pack_root = unsafe { tessera_volume_pack_registry_root(v) };
-    let free_root = unsafe { tessera_volume_free_extent_root(v) };
-    let pz_start = unsafe { tessera_volume_pack_zone_start(v) };
-    let pz_len = unsafe { tessera_volume_pack_zone_length(v) };
-    let generation = unsafe { tessera_volume_generation(v) };
-    /* volume content-hash algorithm (0=sha256, 1=blake3) — all blob
-     * re-hash verification below must use it, not raw sha256 */
-    let hash_alg = unsafe { tessera_volume_hash_alg(v) };
-    let quota_root = unsafe { tessera_volume_quota_tree_root(v) };
-    let blob_index_root = unsafe { tessera_volume_blob_index_root(v) };
-    let snapshots_root = unsafe { tessera_volume_snapshots_root(v) };
-    let next_inode_no = unsafe { tessera_volume_next_inode_no(v) };
-    let feature_flags = unsafe { tessera_volume_feature_flags(v) };
-    let mr_start = unsafe { tessera_volume_meta_reserve_start(v) };
-    let mr_len = unsafe { tessera_volume_meta_reserve_length(v) };
-    let mr_bump = unsafe { tessera_volume_meta_reserve_bump(v) };
+    // SAFETY: `v` is an open volume handle returned by `tessera_volume_open*`.
+    let (total, inode_root, pack_root, free_root, pz_start, pz_len, generation,
+         hash_alg, quota_root, blob_index_root, snapshots_root, next_inode_no,
+         feature_flags, mr_start, mr_len, mr_bump) = unsafe {(
+        tessera_volume_total_sectors(v),
+        tessera_volume_inode_root(v),
+        tessera_volume_pack_registry_root(v),
+        tessera_volume_free_extent_root(v),
+        tessera_volume_pack_zone_start(v),
+        tessera_volume_pack_zone_length(v),
+        tessera_volume_generation(v),
+        /* volume content-hash algorithm (0=sha256, 1=blake3) — all blob
+         * re-hash verification below must use it, not raw sha256 */
+        tessera_volume_hash_alg(v),
+        tessera_volume_quota_tree_root(v),
+        tessera_volume_blob_index_root(v),
+        tessera_volume_snapshots_root(v),
+        tessera_volume_next_inode_no(v),
+        tessera_volume_feature_flags(v),
+        tessera_volume_meta_reserve_start(v),
+        tessera_volume_meta_reserve_length(v),
+        tessera_volume_meta_reserve_bump(v),
+    )};
 
     // Arm the metadata-reserve bump allocator for --repair. COW btree /
     // free-tree nodes written during apply come from [mr_bump, mr_start+mr_len).
     if repair {
+        // SAFETY: `ctxp` is derived from `io.ctx` with no live `&mut DiskCtx` alias.
         unsafe {
             (*ctxp).bump.set(mr_bump);
             (*ctxp).bump_max = mr_start + mr_len;
@@ -788,10 +812,12 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
     // pinscan expands — so this sweep cannot fall behind a newly added tree
     // the way the hand-written version did.
     for t in RESERVE_TREES {
+        // SAFETY: `v` is an open volume handle and `t` is from `RESERVE_TREES`.
         let root = unsafe { reserve_tree_root(v, t) };
         if root == 0 { continue; }          // an unset root is not damage
         // Sealed: a node is ciphertext; the test is that it opens under the
         // superblock's tag for that root, as its own kind.
+        // SAFETY: `io` points to live `ctx`, `seal` holds valid open handles, and tree/cursor are closed before returning.
         let sealed_why = seal.as_ref().and_then(|_| unsafe {
             let tr = open_tree(&io, seal.as_ref(), root, t.kind, t.ksz, t.vsz);
             if tr.is_null() {
@@ -844,6 +870,7 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
     let mut skipped_key_group_packs: u64 = 0;
     let mut inode_qdom: HashMap<u32, u64> = HashMap::new();
     if quota_root != 0 && !quota_root_stale {
+        // SAFETY: `io` points to live `ctx` and `seal` handles are valid; tree and cursor are closed before exiting.
         unsafe {
             let qt = open_tree(&io, seal.as_ref(), quota_root, TESSERA_BTREE_KIND_QUOTA, 8, 128);
             if !qt.is_null() {
@@ -893,6 +920,7 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
     let mut sealed_entries: Vec<([u8; 16], u64, [u8; 16])> = Vec::new();
     let mut bad_fronts: Vec<usize> = Vec::new();
     let mut blob_pack: HashMap<Hash, Vec<[u8; 16]>> = HashMap::new();
+    // SAFETY: `io` points to live `ctx` and `seal` handles are valid; tree and cursor are closed before exiting.
     unsafe {
         let t = open_tree(&io, seal.as_ref(), pack_root, TESSERA_BTREE_KIND_PACK_REG, 16,
             TESSERA_REGISTRY_ENTRY_SIZE);
@@ -1126,6 +1154,7 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
     // GC freeing index nodes — and it is exactly the damage that sat
     // invisible through a whole dogfood, because nothing audited it.
     if blob_index_root != 0 {
+        // SAFETY: `io` points to live `ctx` and `seal` handles are valid; tree and cursor are closed before exiting.
         unsafe {
             let t = open_tree(&io, seal.as_ref(), blob_index_root,
                 TESSERA_BTREE_KIND_BLOB_INDEX,
@@ -1214,6 +1243,7 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
     }
 
     // ── Pass B: inode tree → sanity + reachability ───────────────
+    // SAFETY: `io` points to live `ctx` and `seal` handles are valid; tree and cursor are closed before exiting.
     unsafe {
         let t = open_tree(&io, seal.as_ref(), inode_root, TESSERA_BTREE_KIND_INODE, 4,
             TESSERA_INODE_RECORD_SIZE);
@@ -1316,6 +1346,7 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
     // Snapshots are immutable history: the only repair is to retire the whole
     // snapshot, so damage is bucketed per generation rather than per inode.
     if snapshots_root != 0 {
+        // SAFETY: `io` points to live `ctx` and `seal` handles are valid; tree and cursor are closed before exiting.
         unsafe {
             let st = open_tree(&io, seal.as_ref(), snapshots_root,
                 TESSERA_BTREE_KIND_SNAPSHOT, 8, TESSERA_SNAPSHOT_RECORD_SIZE);
@@ -1618,10 +1649,12 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
     // them in as allocated, and say how much is held so the transient double
     // storage §20.2 accepts is visible rather than implied.
     {
+        // SAFETY: `v` is an open volume handle.
         let dead_root = unsafe { tessera_volume_dead_extent_root(v) };
         let mut dead_n = 0u64;
         let mut dead_sectors = 0u64;
         if dead_root != 0 {
+            // SAFETY: `io` points to live `ctx` and `seal` handles are valid; tree and cursor are closed before exiting.
             unsafe {
                 let t = open_tree(&io, seal.as_ref(), dead_root,
                     TESSERA_BTREE_KIND_DEAD_EXT, 8, 24);
@@ -1675,6 +1708,7 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
         let free_root_stale = fsck.stale_rebuild.contains(&"free_extent_root");
         let mut free: Vec<(u64, u64)> = Vec::new();
         if free_root != 0 && !free_root_stale {
+            // SAFETY: `io` points to live `ctx` and `seal` handles are valid; tree and cursor are closed before exiting.
             unsafe {
                 let t = open_tree(&io, seal.as_ref(), free_root, TESSERA_BTREE_KIND_FREE_EXT, 8, 8);
                 if t.is_null() {
@@ -1788,6 +1822,7 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
     // regular files in it (quota is charged on file bytes via vop_write).
     // quota_root read up-front (also needed by apply_repairs).
     if quota_root != 0 && !quota_root_stale {
+        // SAFETY: `io` points to live `ctx` and `seal` handles are valid; tree and cursor are closed before exiting.
         unsafe {
             let t = open_tree(&io, seal.as_ref(), quota_root, TESSERA_BTREE_KIND_QUOTA, 8, 128);
             if t.is_null() {
@@ -1844,6 +1879,7 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
     // sits at "Loading kernel..." for many minutes looking exactly like a
     // hang. tessera-repack drops the index and warns, but only the person
     // who ran repack ever sees that warning (#75).
+    // SAFETY: `v` is an open volume handle.
     if unsafe { tessera_volume_blob_index_root(v) } == 0 && fsck.packs > 0 {
         fsck.notes.push(format!(
             "no blob->pack index (blob_index_root=0): every cold read scans \
@@ -1893,6 +1929,7 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
     }
     if fsck.problems.is_empty() && fsck.snapshot_problems.is_empty() {
         println!("  result:       CLEAN — no inconsistencies found");
+        // SAFETY: `v` is an open volume handle consumed by close.
         unsafe { tessera_volume_close(v); }
         return Ok((0, 0, false));
     }
@@ -1908,6 +1945,7 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
     }
 
     if !repair {
+        // SAFETY: `v` is an open volume handle consumed by close.
         unsafe { tessera_volume_close(v); }
         return Ok((1, 0, false));
     }
@@ -1930,7 +1968,11 @@ fn run(path: &str, verbose: bool, repair: bool, repair_budget: u32)
         repair_budget, &mut truncated)
     {
         Ok(x) => x,
-        Err(e) => { unsafe { tessera_volume_close(v); } return Err(format!("repair aborted: {e}")); }
+        Err(e) => {
+            // SAFETY: `v` is an open volume handle consumed by close.
+            unsafe { tessera_volume_close(v); }
+            return Err(format!("repair aborted: {e}"));
+        }
     };
     // ── stale superblock roots (#115) ────────────────────────────────
     // These are not btree work, so apply_repairs knows nothing about them:
@@ -1958,6 +2000,7 @@ filesystem, and this tool will not do that. Restore from backup.");
 
     if applied + stale_applied == 0 {
         println!("tessera-fsck: nothing safely repairable by this tool (superblock-level or unrecoverable damage) — see problems above");
+        // SAFETY: `v` is an open volume handle consumed by close.
         unsafe { tessera_volume_close(v); }
         return Ok((1, 0, refused));
     }
@@ -1971,12 +2014,16 @@ filesystem, and this tool will not do that. Restore from backup.");
         free_extent_root:   new_roots.free_extent_root,
         quota_tree_root:    if clear_quota { 0 } else { new_roots.quota_tree_root },
         snapshots_root:     new_roots.snapshots_root,
+        // SAFETY: `ctxp` is derived from `io.ctx` with no live `&mut DiskCtx` alias.
         meta_reserve_bump:  unsafe { (*ctxp).bump.get() },
         next_inode_no:      new_roots.next_inode_no,
         // repair appends to the bump (never rewrites the reserve start), so the
         // blob→pack index nodes survive — preserve its root.
         blob_index_root:    if clear_blob_index { 0 }
-                            else { unsafe { tessera_volume_blob_index_root(v) } },
+                            else {
+                                // SAFETY: `v` is an open volume handle.
+                                unsafe { tessera_volume_blob_index_root(v) }
+                            },
         // Only read when the flag below is set; 0 clears the stale tree.
         dead_extent_root:   0,
     };
@@ -1990,12 +2037,14 @@ filesystem, and this tool will not do that. Restore from backup.");
         cflags |= TESSERA_COMMIT_FEATURE_UNLINKED;
         println!("  feature: setting UNLINKED_FLAG (no legacy orphan sweep needed)");
     }
+    // SAFETY: `v` is an open volume handle and `&commit` is valid.
     let rc = unsafe { tessera_volume_commit_roots_ex(v, &commit, cflags) };
     if rc == 0 {
         // #137: the new superblock is sealed — drop the ring that still
         // describes the old one, BEFORE closing the volume.
         reset_journal_after_commit(v, &io);
     }
+    // SAFETY: `v` is an open volume handle consumed by close.
     unsafe { tessera_volume_close(v); }
     if rc != 0 {
         return Err(format!("commit_roots failed: rc={rc}"));
@@ -2171,6 +2220,7 @@ fn apply_repairs(
         fsck.orphans.iter().copied().partition(|o|
             fsck.inode_map.get(o).map(|x| x.1 == 0).unwrap_or(false));
     if !free_orphans.is_empty() {
+        // SAFETY: `io` points to a live `DiskCtx` and `key` matches inode key size (4); tree is closed before returning.
         unsafe {
             let t = tessera_btree_open(io, new.inode_root, TESSERA_BTREE_KIND_INODE,
                 4, TESSERA_INODE_RECORD_SIZE);
@@ -2264,6 +2314,7 @@ fn apply_repairs(
     // Children that the lost directory listing referenced become orphans and
     // the iterate-to-fixpoint pass relinks them into lost+found.
     if !fsck.dangling_manifests.is_empty() {
+        // SAFETY: `io` points to a live `DiskCtx` and `key`/`patched` match inode sizes; tree is closed before returning.
         unsafe {
             let t = tessera_btree_open(io, new.inode_root, TESSERA_BTREE_KIND_INODE,
                 4, TESSERA_INODE_RECORD_SIZE);
@@ -2323,6 +2374,7 @@ fn apply_repairs(
     }
 
     if !fsck.nlink_fixes.is_empty() {
+        // SAFETY: `io` points to a live `DiskCtx` and `key`/`val` match inode sizes; tree is closed before returning.
         unsafe {
             let t = tessera_btree_open(io, new.inode_root, TESSERA_BTREE_KIND_INODE,
                 4, TESSERA_INODE_RECORD_SIZE);
@@ -2376,6 +2428,7 @@ entry(ies) — the entries in the missing subtree are gone for good.", ents.len(
     // The pack opens and parses; only the registry's cached count is stale.
     // Always safe, so it is unconditional — no gate, no data touched.
     if !fsck.pack_count_fixes.is_empty() {
+        // SAFETY: `io` points to a live `DiskCtx` and `key`/`val` match pack-registry sizes; tree is closed before returning.
         unsafe {
             let t = tessera_btree_open(io, new.pack_registry_root,
                 TESSERA_BTREE_KIND_PACK_REG, 16, TESSERA_REGISTRY_ENTRY_SIZE);
@@ -2414,6 +2467,7 @@ nothing live. Their sectors stay allocated (recoverable by hand); everything els
 above was still repaired.",
                 fsck.bad_packs.len(), fsck.dangling_blob_refs);
         } else {
+            // SAFETY: `io` points to a live `DiskCtx` and `key` matches pack-registry key size (16); tree is closed before returning.
             unsafe {
                 let t = tessera_btree_open(io, new.pack_registry_root,
                     TESSERA_BTREE_KIND_PACK_REG, 16, TESSERA_REGISTRY_ENTRY_SIZE);
@@ -2451,6 +2505,7 @@ reclaiming {sectors} sector(s) — nothing referenced them.");
 
     // ── Tier A.2: quota used_bytes correction ──
     if !fsck.quota_fixes.is_empty() {
+        // SAFETY: `io` points to a live `DiskCtx` and `key`/`val` match quota sizes; tree is closed before returning.
         unsafe {
             let t = tessera_btree_open(io, new.quota_tree_root, TESSERA_BTREE_KIND_QUOTA,
                 8, 128);
@@ -2487,6 +2542,7 @@ reclaiming {sectors} sector(s) — nothing referenced them.");
         if r.snapshots_root == 0 {
             return Err("damaged snapshots reported but snapshots_root is 0".into());
         }
+        // SAFETY: `io` points to a live `DiskCtx` and `key` matches snapshot key size (8); tree is closed before returning.
         unsafe {
             let t = tessera_btree_open(io, new.snapshots_root,
                 TESSERA_BTREE_KIND_SNAPSHOT, 8, TESSERA_SNAPSHOT_RECORD_SIZE);
@@ -2517,6 +2573,7 @@ reclaiming {sectors} sector(s) — nothing referenced them.");
     //    shot, and keeps new packs out of the free tree. ──
     if free_dirty {
         let runs: Vec<(u64, u64)> = free.iter().copied().filter(|(_, l)| *l > 0).collect();
+        // SAFETY: `io` points to a live `DiskCtx`; `ea` is closed before returning.
         unsafe {
             let ea = tessera_extent_open(io, 0); // fresh, empty
             if ea.is_null() { return Err("open extent allocator for repair".into()); }
@@ -2601,6 +2658,7 @@ fn make_dir_inode(ino: u32, hash: &Hash) -> Vec<u8> {
 fn put_inode(io: &tessera_block_io_t, inode_root: u64, key: &[u8], val: &[u8])
     -> Result<u64, String>
 {
+    // SAFETY: `io` points to a live `DiskCtx`; `key` (4 B) and `val` (144 B) match inode tree sizes.
     unsafe {
         let t = tessera_btree_open(io, inode_root, TESSERA_BTREE_KIND_INODE, 4,
             TESSERA_INODE_RECORD_SIZE);
@@ -2632,6 +2690,7 @@ fn set_inode_manifest(io: &tessera_block_io_t, inode_root: u64, ino: u32, hash: 
 fn publish_dir(io: &tessera_block_io_t, f: &std::fs::File, entries: &[(String, u64)],
     free: &mut [(u64, u64)], hash_alg: u32, pack_root: u64) -> Result<(Hash, u64), String>
 {
+    // SAFETY: `io` points to a live `DiskCtx`, all C buffers/slices match declared lengths, and handles are freed before returning.
     unsafe {
         // 1. build the manifest
         let mb = tessera_manifest_begin(TESSERA_MFT_DIRECTORY);
@@ -2787,6 +2846,7 @@ fn main() -> ExitCode {
                 let mut k = [0u8; 32];
                 k.copy_from_slice(&b);
                 for byte in b.iter_mut() {
+                    // SAFETY: plain byte; volatile wipe so key material is cleared from heap.
                     unsafe { std::ptr::write_volatile(byte, 0); }
                 }
                 std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
@@ -2819,6 +2879,7 @@ fn main() -> ExitCode {
         }
         if buf.len() != 32 {
             for byte in buf.iter_mut() {
+                // SAFETY: plain byte; volatile wipe so partial key material is cleared from heap.
                 unsafe { std::ptr::write_volatile(byte, 0); }
             }
             eprintln!("tessera-fsck: --key-fd {fd}: must provide exactly 32 bytes (got {})", buf.len());
@@ -2827,6 +2888,7 @@ fn main() -> ExitCode {
         let mut k = [0u8; 32];
         k.copy_from_slice(&buf);
         for byte in buf.iter_mut() {
+            // SAFETY: plain byte; volatile wipe so key material is cleared from heap.
             unsafe { std::ptr::write_volatile(byte, 0); }
         }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);

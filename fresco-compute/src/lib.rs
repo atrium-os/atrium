@@ -26,6 +26,8 @@
 //! paths, then filled paths ([`fill`]), then texture batches, then glyph
 //! batches, each in list order.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod compose;
 pub mod cost;
 pub mod damage;

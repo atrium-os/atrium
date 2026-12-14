@@ -19,6 +19,8 @@
 //!
 //! The parsers are the kmod's own (../rs/fw.rs, ../rs/discovery.rs).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[allow(dead_code)]
 #[path = "../../rs/fw.rs"]
 mod fw;

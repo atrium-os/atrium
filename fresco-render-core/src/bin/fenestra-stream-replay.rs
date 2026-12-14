@@ -4,6 +4,8 @@
 //! same bytes as the host. Prints one line per recording and exits 1 if
 //! any failed (fenestra.md §19, R1; `scripts/fenestra-stream-check.sh`).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_render_core::record;
 
 fn main() {

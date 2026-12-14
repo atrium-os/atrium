@@ -28,6 +28,8 @@
 //!   in the core's jail (decision C4: for many tiny calls).
 //!
 //! In every mode the worker enters capability mode (FreeBSD's
+
+#![deny(clippy::undocumented_unsafe_blocks)]
 //! `cap_enter`) before it reads a call: [`serve`] and [`socket_worker`] do
 //! it. The jail and capability mode do different jobs: the jail decides
 //! what exists, and capability mode stops the worker reaching any of it by
@@ -452,7 +454,10 @@ fn confine() -> io::Result<()> {
 fn take_socket(extra: usize) -> io::Result<SocketStart> {
     let mut fds = Vec::with_capacity(extra);
     for i in 0..extra {
-        let fd = 3 + i as i32;
+        let fd = i32::try_from(i)
+            .ok()
+            .and_then(|n| 3i32.checked_add(n))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "too many descriptors"))?;
         // SAFETY: fcntl(F_GETFD) only asks whether the descriptor is open.
         if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("descriptor {fd} wasn't given (expected {extra} extra)")));

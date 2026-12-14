@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! atrium-netconf: network settings for apps (docs/spec/atrium-net.md §7.1).
 //!
 //! Serves `CLASS_NETCONF` on one socket per capability under `--dir`
@@ -492,11 +494,22 @@ fn listen(dir: &Path, g: Grant) -> UnixListener {
 }
 
 fn drop_to(uid: u32) {
-    // SAFETY: plain system calls on integers.
+    // SAFETY: plain system calls on integer IDs; uid/gid/groups are verified after dropping.
     unsafe {
         let g = uid as libc::gid_t;
         if libc::setgroups(1, &g) != 0 || libc::setgid(g) != 0 || libc::setuid(uid) != 0 {
             die("could not drop to its own uid");
+        }
+        let mut group = 0;
+        if libc::getuid() != uid
+            || libc::geteuid() != uid
+            || libc::getgid() != g
+            || libc::getegid() != g
+            || libc::getgroups(1, &mut group) != 1
+            || group != g
+            || (uid != 0 && libc::setuid(0) == 0)
+        {
+            die("could not verify dropped uid/gid");
         }
     }
 }

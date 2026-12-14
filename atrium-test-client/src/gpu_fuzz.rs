@@ -14,6 +14,8 @@
 //!   at random addresses, and connection storms. Prints PASS if an honest
 //!   app is still served at the end.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 

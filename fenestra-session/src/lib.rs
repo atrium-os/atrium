@@ -15,6 +15,8 @@
 //! Atrium the same loop runs in fenestra-session's jail over records from
 //! the renderers (§3.2).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

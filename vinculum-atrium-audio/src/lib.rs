@@ -1,4 +1,7 @@
 //! Atrium's external-device adapter. The portable A2DP/AVRCP profile lives in Vinculum.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use lyra_protocol::client::{Announce, Device, Media};
 use lyra_protocol::device::{DeviceState, STATE_STREAMING};
 use lyra_protocol::wire::{MediaAction, OutputKind};
@@ -180,7 +183,7 @@ impl<C: Channels> Output<C> {
             rate,
             underruns: self.underruns,
             delay_frames: self.downstream_delay_frames().saturating_add(read as u32),
-            at_ns: ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64,
+            at_ns: u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0),
             consumed: self.device.ring.consumed(),
         });
         // Answer any delay report that arrived while encoding/sending.

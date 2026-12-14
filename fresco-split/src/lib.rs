@@ -18,6 +18,8 @@
 //! maps them to the global ids the WM sees. A renderer never learns another
 //! renderer's ids.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(any(target_os = "freebsd", target_os = "linux"))]
 pub mod chan;
 pub mod chrome;

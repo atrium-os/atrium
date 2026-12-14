@@ -22,6 +22,8 @@
 //! stdout. Wire-protocol emission (the actual `fresco-client` calls)
 //! lands in phase 4 alongside the `Window` API.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod anim;
 pub mod app;
 pub mod clipboard;

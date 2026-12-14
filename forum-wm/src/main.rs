@@ -11,6 +11,8 @@
 //! core (`lib.rs`) is written against. The placement/occlusion policy lives in
 //! the lib and is unit-tested without a live frescod; here we just drive it.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

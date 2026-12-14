@@ -42,6 +42,8 @@
 //! Paints one frame and exits. The kmod's last page-flip stays on
 //! display until something else replaces it.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io;
 use std::sync::Arc;
 use std::thread;
@@ -106,7 +108,7 @@ fn main() -> io::Result<()> {
         region_offset: 0,
         format: 37, // VK_FORMAT_R8G8B8A8_UNORM
         width: mode.width, height: mode.height, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, samples: 1, usage: 0x07,
     }).map_err(|e| io_other(format!("create image: {e:?}")))?;
     thread::sleep(Duration::from_millis(30));
 
@@ -164,7 +166,7 @@ fn main() -> io::Result<()> {
         image_id: ResourceId(0),
         backing_region: atlas_mem.region_id, region_offset: 0,
         format: 37, width: atlas.width, height: atlas.height, depth: 1,
-        mip_levels: 1, array_layers: 1, usage: 0x07,
+        mip_levels: 1, array_layers: 1, samples: 1, usage: 0x07,
     }).map_err(|e| io_other(format!("create atlas image: {e:?}")))?;
     thread::sleep(Duration::from_millis(30));
     client.write_image(atlas_image, atlas.width * 4, atlas_rgba)

@@ -5,6 +5,8 @@
 //! pages through Pergola's `RichTextEditor`, status line. [`files`] says what
 //! a file is by its name.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod app;
 pub mod autocorrect;
 pub mod chrome;

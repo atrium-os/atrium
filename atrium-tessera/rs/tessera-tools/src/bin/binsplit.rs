@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! tessera-binsplit — function-level dedup analysis for ELF binaries.
 //!
 //! Phase 1: research tool. Walks an ELF binary, identifies functions,

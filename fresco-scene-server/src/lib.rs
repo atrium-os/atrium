@@ -13,6 +13,8 @@
 //! envelope wire is in `fresco-protocol` and dispatched through
 //! `command::envelope_frontend::EnvelopeFrontend`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod budget;
 pub mod cas;
 pub mod scene;

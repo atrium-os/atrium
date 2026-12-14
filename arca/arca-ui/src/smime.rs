@@ -12,6 +12,7 @@ use arca_store::secret::LockedBuf;
 use crate::arca::{Arcad, Error};
 
 fn read_der(file: File, max: usize) -> Result<LockedBuf, Error> {
+    // SAFETY: `file` owns an open fd and F_GETFL takes no extra arguments.
     let mode = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
     if mode < 0 {
         return Err(io::Error::last_os_error().into());

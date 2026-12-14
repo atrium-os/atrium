@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! Arca's courier (arca.md §5): the only process that sends a bearer
 //! secret over the network, and only to the one endpoint in its label.
 //!

@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 12
+    gate_begin kani 18
 else
     RUN_VAAHANA=1
-    gate_begin kani 14
+    gate_begin kani 20
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -104,5 +104,20 @@ run_kani_crate \
     "crypta-wg" \
     "$ROOT/crypta/crypta-wg/Cargo.toml" \
     3
+
+run_kani_crate \
+    "hospes-elf" \
+    "$ROOT/hospes/hospes-elf/Cargo.toml" \
+    6
+
+run_kani_crate \
+    "aqueduct-gpu" \
+    "$ROOT/aqueduct-gpu/Cargo.toml" \
+    3
+
+run_kani_crate \
+    "lyra-protocol" \
+    "$ROOT/lyra-protocol/Cargo.toml" \
+    4
 
 gate_end

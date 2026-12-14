@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! tessera-import — copy a directory tree into a mounted Tessera volume,
 //! relying on the kernel's content-addressed dedup to fold identical
 //! files / chunks across imports into a single on-disk representation.
@@ -196,6 +198,7 @@ fn run(src: &str, dst: &str) -> Result<(), String> {
     // Force a flush so the on-disk delta is what we measure with df.
     // sync(2) on FreeBSD with our tessera_sync_impl drains
     // dirty_content + commits SB.
+    // SAFETY: `libc::sync()` takes no arguments and has no preconditions.
     unsafe {
         libc::sync();
     }

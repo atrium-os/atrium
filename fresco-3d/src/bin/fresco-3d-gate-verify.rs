@@ -1,5 +1,7 @@
 //! Root-side verification of two workers' captured wire streams and completed
 //! output. Oracle selection uses the test role/version independently of input.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
 #[path = "../../../fresco-render-core/examples/physical_scene/fixture.rs"]
 mod fixture;
 #[path = "../../../fresco-render-core/examples/physical_scene/reference.rs"]

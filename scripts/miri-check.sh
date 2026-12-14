@@ -34,7 +34,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 8
+gate_begin miri 10
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -187,5 +187,13 @@ run_miri_crate "aqueduct" "$REPO_ROOT/aqueduct" "" \
 #    Skips replay::tests::matches_a_set_model (200,000-iteration BTreeSet walk).
 run_miri_crate "crypta-wg" "$REPO_ROOT/crypta/crypta-wg" "-Zmiri-disable-isolation" \
     --lib -- --skip matches_a_set_model
+
+# 9. hospes-elf (--lib): pure-Rust ELF64 parsing & refusal tests (skips clang-invoking fixtures).
+run_miri_crate "hospes-elf" "$REPO_ROOT/hospes" "" \
+    -p hospes-elf --lib -- pure_
+
+# 10. aqueduct-gpu (--lib): pure-Rust frame/opcode/backend/pipeline/id tests.
+run_miri_crate "aqueduct-gpu" "$REPO_ROOT/aqueduct-gpu" "" \
+    --lib
 
 gate_end

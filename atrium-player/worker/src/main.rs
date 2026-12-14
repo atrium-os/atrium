@@ -7,6 +7,7 @@
 //! input for `Load`, the layer buffers and the PCM ring). Everything it
 //! parses or decodes is hostile.
 #![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 mod cdmvideo;
 mod cue;
@@ -245,6 +246,28 @@ struct Worker {
 
 const KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+fn validate_cli_fd(fd: i32) -> Result<i32, &'static str> {
+    if fd < 3 {
+        return Err("descriptor must be >= 3");
+    }
+    Ok(fd)
+}
+
+#[allow(unsafe_code)]
+fn adopt_cli_stream(fd: i32, label: &str) -> UnixStream {
+    if let Err(why) = validate_cli_fd(fd) {
+        eprintln!("atrium-player-decode: {label} {fd}: {why}");
+        std::process::exit(2);
+    }
+    // SAFETY: `fcntl(F_GETFD)` queries descriptor validity without side effects.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        eprintln!("atrium-player-decode: {label} descriptor {fd} wasn't given");
+        std::process::exit(2);
+    }
+    // SAFETY: `fd` was verified >= 3 and open, and is owned once by this worker.
+    UnixStream::from(unsafe { sys::adopt(fd) })
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut fd = None;
@@ -264,9 +287,7 @@ fn main() {
     // through atrium-worker: the socket on standard input, a SdkStart on it
     // first, the codec and CDM sockets it names from descriptor 3 on.
     let sock = match fd {
-        #[allow(unsafe_code)]
-        // SAFETY: the supervisor gave us this descriptor for exactly this.
-        Some(fd) => UnixStream::from(unsafe { sys::adopt(fd) }),
+        Some(fd) => adopt_cli_stream(fd, "--fd"),
         None => {
             let st = match atrium_worker::socket_worker(0) {
                 Ok(st) => st,
@@ -285,14 +306,6 @@ fn main() {
             let mut take = |on: bool| on.then(|| { let f = next; next += 1; f });
             h264_fd = take(start.h264);
             cdm_fd = take(start.cdm);
-            for f in h264_fd.iter().chain(cdm_fd.iter()) {
-                // SAFETY: fcntl(F_GETFD) only asks whether it is open.
-                #[allow(unsafe_code)]
-                if unsafe { libc::fcntl(*f, libc::F_GETFD) } < 0 {
-                    eprintln!("atrium-player-decode: descriptor {f} wasn't given");
-                    std::process::exit(2);
-                }
-            }
             mem = u64::from(start.mem_mib) << 20;
             st.sock
         }
@@ -302,12 +315,8 @@ fn main() {
         eprintln!("atrium-player-decode: cap_rights_limit: {e}");
         std::process::exit(1);
     }
-    #[allow(unsafe_code)]
-    // SAFETY: as for --fd.
-    let h264 = h264_fd.map(|f| UnixStream::from(unsafe { sys::adopt(f) }));
-    #[allow(unsafe_code)]
-    // SAFETY: as for --fd.
-    let cdm = cdm_fd.map(|f| UnixStream::from(unsafe { sys::adopt(f) }));
+    let h264 = h264_fd.map(|f| adopt_cli_stream(f, "--h264-fd"));
+    let cdm = cdm_fd.map(|f| adopt_cli_stream(f, "--cdm-fd"));
     for h in h264.iter().chain(cdm.iter()) {
         if let Err(e) = sys::limit(&std::os::fd::OwnedFd::from(h.try_clone().unwrap()), sys::Rights::Socket) {
             eprintln!("atrium-player-decode: cap_rights_limit: {e}");
@@ -1066,5 +1075,18 @@ impl Worker {
             self.fail(err::DECODE);
         }
         did
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_cli_fd;
+
+    #[test]
+    fn cli_fd_rejects_negative_and_stdio() {
+        assert!(validate_cli_fd(-1).is_err());
+        assert!(validate_cli_fd(0).is_err());
+        assert!(validate_cli_fd(2).is_err());
+        assert_eq!(validate_cli_fd(3), Ok(3));
     }
 }

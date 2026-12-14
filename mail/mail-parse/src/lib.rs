@@ -11,6 +11,8 @@
 //! (winmail.dat). Not here yet: the HTML →
 //! document conversion (navigator-normalize) and the postcard wire schema.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod address;
 pub mod decode;
 pub mod dkim;

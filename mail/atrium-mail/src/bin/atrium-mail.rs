@@ -14,6 +14,8 @@
 //!                     this program, else in this process] where IMAP runs
 //!   MAIL_TRACE        print the window's state after each change (VM gates)
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -50,10 +52,12 @@ fn now() -> i64 {
 /// Bytes as an anonymous file for the doc-viewer, read from the start.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn anon(bytes: &[u8]) -> std::io::Result<File> {
+    // SAFETY: static NUL-terminated name `"mail"` passed to `memfd_create`.
     let fd = unsafe { libc::memfd_create(c"mail".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `fd >= 0` is a freshly created owned descriptor from `memfd_create`.
     let mut f = unsafe { File::from_raw_fd(fd) };
     f.write_all(bytes)?;
     f.rewind()?;

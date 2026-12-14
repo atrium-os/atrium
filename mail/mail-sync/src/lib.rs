@@ -25,6 +25,8 @@
 //! Read-only (M2): folders are opened with `EXAMINE`, so syncing never
 //! marks anything read.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod jmap;
 pub mod remote;
 pub mod setup;

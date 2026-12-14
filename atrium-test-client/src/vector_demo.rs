@@ -6,6 +6,8 @@
 //!
 //! Usage: atrium-vector-demo [SOCK] [SECONDS]
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::{Connection, Event};
 use fresco_protocol::{fill_verb as v, FillParams, FillPaint, FillTransformParams, GradientStop, RectParams, WindowHints};
 use std::time::{Duration, Instant};

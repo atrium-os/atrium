@@ -492,6 +492,7 @@ pub fn serve(
                 picker: Parent::at(&limen)?,
                 arcad: Arcad::new(&arcad),
                 gate: Frescod::new(&activation),
+                // SAFETY: getuid cannot fail.
                 uid: unsafe { libc::getuid() },
                 registry: registry.clone(),
             };

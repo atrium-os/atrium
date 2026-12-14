@@ -456,11 +456,11 @@ pub fn own_addresses() -> Vec<IpAddr> {
             if !a.is_null() {
                 match (*a).sa_family as i32 {
                     libc::AF_INET => {
-                        let s = &*(a as *const libc::sockaddr_in);
+                        let s = std::ptr::read_unaligned(a as *const libc::sockaddr_in);
                         out.push(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(s.sin_addr.s_addr))));
                     }
                     libc::AF_INET6 => {
-                        let s = &*(a as *const libc::sockaddr_in6);
+                        let s = std::ptr::read_unaligned(a as *const libc::sockaddr_in6);
                         out.push(IpAddr::V6(std::net::Ipv6Addr::from(s.sin6_addr.s6_addr)));
                     }
                     _ => {}

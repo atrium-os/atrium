@@ -22,7 +22,10 @@ impl Mapped {
     /// Maps all of `f` (which stays valid after `f` is closed).
     pub fn new(f: &File) -> io::Result<Mapped> {
         let len = f.metadata()?.len();
-        let len = usize::try_from(len).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file too large to map"))?;
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "file too large to map"))?;
         if len == 0 {
             return Ok(Mapped { ptr: std::ptr::null_mut(), len: 0 });
         }

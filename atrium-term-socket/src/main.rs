@@ -30,6 +30,8 @@
 //! person's workspaces. Choosing one is a press that moves this window to
 //! a shell there (portcullisd starts or reattaches it).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod clipboard;
 mod keymap;
 mod mouse;
@@ -483,6 +485,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending: Option<(u32, String)> = None;
     let short = libc::timespec { tv_sec: 0, tv_nsec: 200_000_000 };
 
+    // SAFETY: `kqueue()` allocates a fresh kernel event queue descriptor.
     let kq = unsafe { libc::kqueue() };
     if kq < 0 { return Err(io::Error::last_os_error().into()); }
     let sock_fd = conn.as_raw_fd();
@@ -498,8 +501,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         draw(&mut conn, s, trace)?;
     }
 
-    let mut events: [MaybeUninit<libc::kevent>; 16] =
-        unsafe { MaybeUninit::uninit().assume_init() };
+    let mut events: [MaybeUninit<libc::kevent>; 16] = [const { MaybeUninit::uninit() }; 16];
     let mut buf = vec![0u8; 65536];
     let mut tabula = clipboard::Tabula::default();
     // With nothing open after the last console closed, wait this long for
@@ -509,6 +511,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let waiting_alone = !ever && !asked_alone && alone_at.is_some();
         let timeout = if waiting_alone { &short as *const _ } else if ever && sessions.is_empty() { &idle as *const _ } else { ptr::null() };
+        // SAFETY: `kq` is a live kqueue fd, `events` is a writable 16-element kevent buffer, and `timeout` is either null or a valid `timespec`.
         let n = unsafe {
             libc::kevent(kq, ptr::null(), 0,
                 events.as_mut_ptr() as *mut libc::kevent, events.len() as libc::c_int, timeout)
@@ -538,7 +541,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let mut closed: Vec<u32> = Vec::new();
-        for i in 0..n as usize {
+        for i in 0..(n as usize).min(events.len()) {
+            // SAFETY: `kevent(2)` initialized `n` elements of `events`.
             let ev = unsafe { events[i].assume_init() };
             let fd = ev.ident as i32;
             if Some(fd) == chan_fd {
@@ -923,6 +927,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // SAFETY: `kq` is our owned kqueue descriptor, closed once on exit.
     let _ = unsafe { libc::close(kq) };
     Ok(())
 }
@@ -937,6 +942,7 @@ fn unregister(kq: i32, fd: i32) -> io::Result<()> {
         udata:  ptr::null_mut(),
         ext:    [0; 4],
     };
+    // SAFETY: `kq` is a live kqueue fd and `chg` points to one initialized `kevent`.
     let r = unsafe { libc::kevent(kq, &chg as *const _, 1, ptr::null_mut(), 0, ptr::null()) };
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
@@ -951,6 +957,7 @@ fn register_read(kq: i32, fd: i32) -> io::Result<()> {
         udata:  ptr::null_mut(),
         ext:    [0; 4],
     };
+    // SAFETY: `kq` is a live kqueue fd and `chg` points to one initialized `kevent`.
     let r = unsafe {
         libc::kevent(kq, &chg as *const _, 1, ptr::null_mut(), 0, ptr::null())
     };

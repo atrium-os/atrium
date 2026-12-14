@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod ui;
 
 #[cfg(target_os = "freebsd")]

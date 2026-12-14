@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! Shared internals for the Tessera CLI tools.
 //!
 //! The block-I/O glue lives here so both `mkfs-tessera` and
@@ -59,26 +61,42 @@ impl DiskCtx {
 }
 
 pub extern "C" fn disk_read(ctx: *mut c_void, sector: u64, out: *mut u8) -> i32 {
+    if ctx.is_null() || out.is_null() {
+        return -1;
+    }
+    let Some(off) = sector.checked_mul(SECTOR_SIZE).and_then(|o| i64::try_from(o).ok()) else {
+        return -1;
+    };
+    // SAFETY: `ctx` is a valid non-null `*const DiskCtx` from `make_io`.
     let d = unsafe { &*(ctx as *const DiskCtx) };
+    // SAFETY: `out` is a non-null caller buffer of at least `SECTOR_SIZE` bytes.
     let n = unsafe {
         libc::pread(
             d.fd,
             out as *mut c_void,
             SECTOR_SIZE as usize,
-            (sector * SECTOR_SIZE) as i64,
+            off,
         )
     };
     if n == SECTOR_SIZE as isize { 0 } else { -1 }
 }
 
 pub extern "C" fn disk_write(ctx: *mut c_void, sector: u64, buf: *const u8) -> i32 {
+    if ctx.is_null() || buf.is_null() {
+        return -1;
+    }
+    let Some(off) = sector.checked_mul(SECTOR_SIZE).and_then(|o| i64::try_from(o).ok()) else {
+        return -1;
+    };
+    // SAFETY: `ctx` is a valid non-null `*const DiskCtx` from `make_io`.
     let d = unsafe { &*(ctx as *const DiskCtx) };
+    // SAFETY: `buf` is a non-null caller buffer of at least `SECTOR_SIZE` bytes.
     let n = unsafe {
         libc::pwrite(
             d.fd,
             buf as *const c_void,
             SECTOR_SIZE as usize,
-            (sector * SECTOR_SIZE) as i64,
+            off,
         )
     };
     if n == SECTOR_SIZE as isize { 0 } else { -1 }
@@ -89,7 +107,12 @@ pub extern "C" fn disk_write(ctx: *mut c_void, sector: u64, buf: *const u8) -> i
 /// Read-only contexts (bump_max == 0) return -1, preserving the old stub
 /// behaviour for tools that never mutate. On exhaustion returns -1
 /// (ENOSPC) — the repair aborts before committing a partial change.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // tessera_block_io_t::alloc requires safe `extern "C" fn`; null is checked before deref.
 pub extern "C" fn disk_alloc(ctx: *mut c_void, n: u64, out_start: *mut u64) -> i32 {
+    if ctx.is_null() || out_start.is_null() || n == 0 {
+        return -1;
+    }
+    // SAFETY: `ctx` is a valid non-null `*const DiskCtx` from `make_io`.
     let d = unsafe { &*(ctx as *const DiskCtx) };
     if d.bump_max == 0 {
         return -1;
@@ -101,13 +124,15 @@ pub extern "C" fn disk_alloc(ctx: *mut c_void, n: u64, out_start: *mut u64) -> i
         let mut g = d.gaps.borrow_mut();
         if !g.is_empty() {
             for i in 0..g.len() {
-                if g[i].1 - g[i].0 >= n {
+                if g[i].1.saturating_sub(g[i].0) >= n {
                     let s = g[i].0;
-                    g[i].0 += n;
+                    let Some(end) = s.checked_add(n) else { return -1; };
+                    g[i].0 = end;
                     if g[i].0 >= g[i].1 { g.remove(i); }
                     // Keep `bump` as the high-water mark so the committed
                     // meta_reserve_bump still covers every node written.
-                    if s + n > d.bump.get() { d.bump.set(s + n); }
+                    if end > d.bump.get() { d.bump.set(end); }
+                    // SAFETY: `out_start` is a valid non-null `*mut u64`.
                     unsafe { *out_start = s; }
                     return 0;
                 }
@@ -116,10 +141,14 @@ pub extern "C" fn disk_alloc(ctx: *mut c_void, n: u64, out_start: *mut u64) -> i
         }
     }
     let start = d.bump.get();
-    if start + n > d.bump_max {
+    let Some(end) = start.checked_add(n) else {
+        return -1;
+    };
+    if end > d.bump_max {
         return -1;
     }
-    d.bump.set(start + n);
+    d.bump.set(end);
+    // SAFETY: `out_start` is a valid non-null `*mut u64`.
     unsafe { *out_start = start; }
     0
 }
@@ -196,6 +225,7 @@ pub fn file_size(f: &File) -> io::Result<u64> {
         // _IOR('d', 129, off_t) — see <sys/disk.h>.
         const DIOCGMEDIASIZE: libc::c_ulong = 0x40086481;
         let mut sz: i64 = 0;
+        // SAFETY: `f` is an open file descriptor and `&mut sz` is a valid i64 out-parameter.
         let r = unsafe {
             libc::ioctl(f.as_raw_fd(), DIOCGMEDIASIZE, &mut sz as *mut i64)
         };
@@ -267,6 +297,7 @@ fn tt_read_pack_body_multi(f: &std::fs::File, start: u64) -> Option<Vec<u8>> {
 fn tt_collect_pack_hashes(f: &std::fs::File, start: u64, flags: u32, out: &mut Vec<([u8; 32], [u8; 16])>, pack_id: [u8; 16]) {
     if flags & TT_FLAG_MULTI_EXTENT != 0 {
         if let Some(body) = tt_read_pack_body_multi(f, start) {
+            // SAFETY: `body` is a valid byte slice of `body.len()` bytes; `pr` is closed before returning.
             unsafe {
                 let pr = tessera_pack_open(body.as_ptr(), body.len());
                 if !pr.is_null() {
@@ -291,7 +322,9 @@ fn tt_collect_pack_hashes(f: &std::fs::File, start: u64, flags: u32, out: &mut V
     let blob_count = u32::from_le_bytes(hdr[48..52].try_into().unwrap()) as usize;
     let index_blocks = u32::from_le_bytes(hdr[52..56].try_into().unwrap()) as usize;
     if index_blocks == 0 || blob_count == 0 { return; }
-    let mut idx = vec![0u8; index_blocks * 4096];
+    let Some(idx_bytes) = index_blocks.checked_mul(4096) else { return; };
+    if idx_bytes > 64 * 1024 * 1024 { return; }
+    let mut idx = vec![0u8; idx_bytes];
     if f.read_at(&mut idx, (start + 1) * TT_SECTOR).map(|n| n == idx.len()).unwrap_or(false) == false { return; }
     for j in 0..blob_count {
         let o = j * 48;
@@ -304,7 +337,10 @@ fn tt_collect_pack_hashes(f: &std::fs::File, start: u64, flags: u32, out: &mut V
 
 /// Scan every pack and build a fresh blob→pack index tree in the reserve.
 /// Returns (root, distinct blobs, packs scanned, new bump). Does NOT commit.
-pub fn rebuild_blob_index(
+///
+/// # Safety
+/// `io` must point to a live `DiskCtx` and `ctxp` must be a valid pointer derived from `io.ctx` with no live `&mut DiskCtx` alias.
+pub unsafe fn rebuild_blob_index(
     f: &File,
     io: &tessera_block_io_t,
     ctxp: *mut DiskCtx,
@@ -313,6 +349,7 @@ pub fn rebuild_blob_index(
     if pack_root == 0 { return Err("volume has no pack registry".into()); }
     let mut pairs: Vec<([u8; 32], [u8; 16])> = Vec::new();
     let mut npacks = 0u64;
+    // SAFETY: `io` points to a valid `DiskCtx` whose `fd` stays open across the tree walk.
     unsafe {
         let t = tessera_btree_open(io, pack_root, TESSERA_BTREE_KIND_PACK_REG, 16,
             TESSERA_REGISTRY_ENTRY_SIZE);
@@ -342,6 +379,7 @@ pub fn rebuild_blob_index(
     for (h, p) in &pairs { keys.extend_from_slice(h); vals.extend_from_slice(p); }
 
     let mut root: u64 = 0;
+    // SAFETY: `io` points to a valid `DiskCtx` and `keys`/`vals` hold `pairs.len()` contiguous entries.
     unsafe {
         let t = tessera_btree_create(io, TESSERA_BTREE_KIND_BLOB_INDEX, 32, 16, &mut root);
         if t.is_null() { return Err("create blob-index tree (reserve full?)".into()); }
@@ -357,6 +395,32 @@ pub fn rebuild_blob_index(
         }
         tessera_btree_close(t);
     }
+    // SAFETY: `ctxp` is derived from `io.ctx` with no live `&mut DiskCtx` alias.
     let new_bump = unsafe { (*ctxp).bump.get() };
     Ok((root, pairs.len(), npacks, new_bump))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_callbacks_reject_null_and_overflow() {
+        let mut ctx = DiskCtx::rw(-1, 10, 20);
+        let mut buf = [0u8; SECTOR_SIZE as usize];
+        let mut out_s = 0u64;
+
+        assert_eq!(disk_read(std::ptr::null_mut(), 0, buf.as_mut_ptr()), -1);
+        assert_eq!(disk_read(&mut ctx as *mut _ as *mut c_void, 0, std::ptr::null_mut()), -1);
+        assert_eq!(disk_read(&mut ctx as *mut _ as *mut c_void, u64::MAX, buf.as_mut_ptr()), -1);
+
+        assert_eq!(disk_write(std::ptr::null_mut(), 0, buf.as_ptr()), -1);
+        assert_eq!(disk_write(&mut ctx as *mut _ as *mut c_void, 0, std::ptr::null()), -1);
+        assert_eq!(disk_write(&mut ctx as *mut _ as *mut c_void, u64::MAX, buf.as_ptr()), -1);
+
+        assert_eq!(disk_alloc(std::ptr::null_mut(), 1, &mut out_s), -1);
+        assert_eq!(disk_alloc(&mut ctx as *mut _ as *mut c_void, 1, std::ptr::null_mut()), -1);
+        assert_eq!(disk_alloc(&mut ctx as *mut _ as *mut c_void, u64::MAX, &mut out_s), -1);
+        assert_eq!(disk_alloc(&mut ctx as *mut _ as *mut c_void, 0, &mut out_s), -1);
+    }
 }

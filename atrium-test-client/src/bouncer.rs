@@ -9,6 +9,8 @@
 //! ~30 fps; per frame = 1 SCENE_FRAME_BEGIN + 1 SCENE_NODE_SET +
 //! 1 SCENE_FRAME_END = 3 messages, no waits.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::RectParams;
 

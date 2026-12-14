@@ -12,6 +12,8 @@
 //! (RESIZED / FOCUS_CHANGED / CLOSE_REQUESTED / DPI_CHANGED) instead
 //! of the legacy COMP_INPUT_KEY / COMP_FOCUS_CHANGED.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use fresco_client::Connection;
 use fresco_protocol::WindowHints;
 

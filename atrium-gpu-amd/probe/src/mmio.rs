@@ -86,13 +86,13 @@ impl Device {
     pub fn len(&self) -> usize { self.len }
 
     pub fn read32(&self, off: usize) -> u32 {
-        assert!(off % 4 == 0 && off + 4 <= self.len);
+        assert!(off % 4 == 0 && off.checked_add(4).is_some_and(|end| end <= self.len));
         // SAFETY: in bounds and aligned (asserted).
         unsafe { std::ptr::read_volatile(self.map.add(off / 4)) }
     }
 
     fn write32(&mut self, off: usize, v: u32) {
-        assert!(self.writable && off % 4 == 0 && off + 4 <= self.len);
+        assert!(self.writable && off % 4 == 0 && off.checked_add(4).is_some_and(|end| end <= self.len));
         // SAFETY: in bounds and aligned (asserted); mapping is writable.
         unsafe { std::ptr::write_volatile(self.map.add(off / 4), v) }
     }

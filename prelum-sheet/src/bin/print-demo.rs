@@ -18,6 +18,8 @@
 //! `print-demo: refused WHY` (limend said no), `print-demo: the app got a
 //! press` (a press that reached the app, not the sheet).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::fd::AsFd;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
