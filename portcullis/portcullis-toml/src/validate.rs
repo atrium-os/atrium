@@ -642,18 +642,14 @@ pub fn is_valid_app_id(s: &str) -> bool {
 
 /// "120s", "5m", "1h", "30m". Integer + unit, where unit is s/m/h.
 fn is_valid_duration(s: &str) -> bool {
-    if s.len() < 2 { return false; }
-    let (num, unit) = s.split_at(s.len() - 1);
-    if !matches!(unit, "s" | "m" | "h") { return false; }
-    num.parse::<u64>().map(|n| n > 0).unwrap_or(false)
+    let Some(num) = s.strip_suffix(['s', 'm', 'h']) else { return false };
+    !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) && num.parse::<u64>().is_ok_and(|n| n > 0)
 }
 
 /// "512M", "2G", "16K". Integer + unit K/M/G.
 fn is_valid_size(s: &str) -> bool {
-    if s.len() < 2 { return false; }
-    let (num, unit) = s.split_at(s.len() - 1);
-    if !matches!(unit, "K" | "M" | "G") { return false; }
-    num.parse::<u64>().map(|n| n > 0).unwrap_or(false)
+    let Some(num) = s.strip_suffix(['K', 'M', 'G']) else { return false };
+    !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) && num.parse::<u64>().is_ok_and(|n| n > 0)
 }
 
 #[cfg(test)]
@@ -933,6 +929,39 @@ mod extra_libs_tests {
             )).unwrap();
             let rep = crate::validate(&m);
             assert!(!rep.is_ok(), "fonts.paths entry {bad_font:?} must fail validation");
+        }
+    }
+
+    #[test]
+    fn duration_and_size_reject_multibyte_utf8_without_panicking() {
+        let base = "[app]\nid = \"org.example.utf8\"\nname = \"Utf8\"\nversion = \"1.0.0\"\nentry = \"bin/app\"\n";
+
+        for good_mem in ["512M", "2G", "16K"] {
+            let m = crate::Manifest::from_str(&format!(
+                "{base}\n[resources]\nmemory = \"{good_mem}\"\n"
+            )).unwrap();
+            assert!(crate::validate(&m).is_ok(), "{good_mem:?} should be valid");
+        }
+        for good_dur in ["120s", "5m", "1h"] {
+            let m = crate::Manifest::from_str(&format!(
+                "{base}\n[setup]\ncommand = \"scripts/a.sh\"\ntimeout = \"{good_dur}\"\n"
+            )).unwrap();
+            assert!(crate::validate(&m).is_ok(), "{good_dur:?} should be valid");
+        }
+
+        for bad_mem in ["51Ϋ", "Ϋ", "+512M", "0M", "M"] {
+            let m = crate::Manifest::from_str(&format!(
+                "{base}\n[resources]\nmemory = \"{bad_mem}\"\n"
+            )).unwrap();
+            let rep = crate::validate(&m);
+            assert!(!rep.is_ok(), "memory {bad_mem:?} must be rejected without panicking");
+        }
+        for bad_dur in ["120Ϋ", "Ϋ", "+120s", "0s", "s"] {
+            let m = crate::Manifest::from_str(&format!(
+                "{base}\n[setup]\ncommand = \"scripts/a.sh\"\ntimeout = \"{bad_dur}\"\n"
+            )).unwrap();
+            let rep = crate::validate(&m);
+            assert!(!rep.is_ok(), "timeout {bad_dur:?} must be rejected without panicking");
         }
     }
 }

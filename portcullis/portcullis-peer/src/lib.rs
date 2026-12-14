@@ -12,6 +12,8 @@
 //! primitive, written once by the launcher, read by every service — not a copy
 //! per service (the mistake this crate corrects: it started life inside choragus).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::RawFd;
@@ -80,6 +82,8 @@ pub fn uid_gid(fd: RawFd) -> io::Result<(u32, u32)> {
     // Only for building and testing off-target (the cloud containers).
     let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` is a valid mutable `libc::ucred` and `len` is its byte
+    // size, so `getsockopt(SO_PEERCRED)` only writes within `cred`.
     let r = unsafe {
         libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len)
     };
@@ -94,6 +98,8 @@ pub fn uid_gid(fd: RawFd) -> io::Result<(u32, u32)> {
 pub fn uid_gid(fd: RawFd) -> io::Result<(u32, u32)> {
     let mut uid: libc::uid_t = 0;
     let mut gid: libc::gid_t = 0;
+    // SAFETY: `uid` and `gid` are valid stack-allocated locals writable for
+    // the duration of `getpeereid`.
     let r = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
     if r < 0 {
         return Err(io::Error::last_os_error());
@@ -109,6 +115,7 @@ pub fn uid_gid(fd: RawFd) -> io::Result<(u32, u32)> {
 /// anything deriving the user from $USER can disagree with the daemon about
 /// whose policy is in play (see the note on the CLI's `current_user`).
 pub fn current_username() -> Option<String> {
+    // SAFETY: `getuid()` takes no pointers and always succeeds.
     username(unsafe { libc::getuid() })
 }
 
@@ -132,11 +139,32 @@ pub fn account_uid(name: &str) -> io::Result<Option<u32>> {
 }
 
 pub fn username(uid: u32) -> Option<String> {
-    let pw = unsafe { libc::getpwuid(uid) };
-    if pw.is_null() {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = [0u8; 16384];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: `pwd`, `found`, and the 16 KiB scratch buffer `buf` remain
+    // valid and writable throughout this reentrant `getpwuid_r` lookup.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut found,
+        )
+    };
+    if rc != 0 || found.is_null() {
         return None;
     }
-    let name = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) };
+    // SAFETY: `rc == 0` and `found` is non-null, so `found` points to an
+    // initialized `libc::passwd` whose `pw_name` points into `buf`.
+    let pw_name = unsafe { (*found).pw_name };
+    if pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_name` is a non-null NUL-terminated C string inside `buf`, and
+    // we copy it into an owned `String` before `buf` goes out of scope.
+    let name = unsafe { std::ffi::CStr::from_ptr(pw_name) };
     Some(name.to_string_lossy().into_owned())
 }
 
@@ -888,6 +916,31 @@ mod tests {
         assert!(AppRegistry::load(dir.to_str().unwrap()).is_err());
         assert!(allocate(dir.to_str().unwrap()).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn username_is_reentrant_across_threads() {
+        // SAFETY: `getuid()` takes no pointers and always succeeds.
+        let uid = unsafe { libc::getuid() };
+        let expected = username(uid).expect("current uid should resolve in passwd");
+        assert!(!expected.is_empty());
+        assert_eq!(current_username().as_deref(), Some(expected.as_str()));
+
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        for _ in 0..32 {
+                            assert_eq!(username(uid).as_deref(), Some(expected.as_str()));
+                            assert_eq!(current_username().as_deref(), Some(expected.as_str()));
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 }
 

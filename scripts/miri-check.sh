@@ -22,7 +22,12 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
 . "$SCRIPT_DIR/lib/gate.sh"
 
-MIRI_SYSROOT="${MIRI_SYSROOT:-/Users/girivs/Library/Caches/org.rust-lang.miri}"
+if [ -z "${MIRI_SYSROOT:-}" ]; then
+    case "$(uname -s)" in
+        Darwin) MIRI_SYSROOT="$HOME/Library/Caches/org.rust-lang.miri" ;;
+        *)      MIRI_SYSROOT="${XDG_CACHE_HOME:-$HOME/.cache}/miri" ;;
+    esac
+fi
 export MIRI_SYSROOT
 
 WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"

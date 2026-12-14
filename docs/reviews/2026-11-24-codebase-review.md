@@ -78,8 +78,8 @@ Effort: **S** = under a day, **M** = a few days, **L** = a design change.
 | M1 | Medium | 25 crates | SCM_RIGHTS receive code is hand-rolled 25 times, with inconsistent hardening | M | **Mostly fixed `3208109`**: one crate, `atrium-fdpass`; the broker-facing receivers use it, 15 lower-risk copies remain (listed below) |
 | M2 | Medium | netconf, navigatord | Socket permission changes that act as access control ignore their errors | S | **Fixed `61feb4a`** |
 | M3 | Medium | portcullisd | One root daemon carries 71 request kinds, with app features inside the broker | L | Open |
-| M4 | Medium | jaild, many crates | Security predicates and helpers are copy-pasted | M | **jaild part fixed `a716051`**; peer-uid, username and hex copies still open |
-| M5 | Medium | tessera, gpu-rs, vk-icd, atrium-net | `unsafe` without justification; FFI entry points with no panic boundary | M | Open |
+| M4 | Medium | jaild, many crates | Security predicates and helpers are copy-pasted | M | **jaild part fixed `a716051`; `portcullis_peer::username` now reentrant (`getpwuid_r`)**; peer-uid, username and hex copies still open |
+| M5 | Medium | tessera, gpu-rs, vk-icd, atrium-net | `unsafe` without justification; FFI entry points with no panic boundary | M | **Partially fixed (`227919bc7` + `portcullis-peer`)**: `#![deny(clippy::undocumented_unsafe_blocks)]` on `tessera-decode/ffi`, `atrium-ksig`, `jaild/ffi`, `portcullis-peer`, `atrium-gpu-rs`, `atrium-net`; all 304/304 `atrium-vk-icd` `extern "C" fn` entry points wrapped in `catch_unwind`; `atrium-vk-icd` `unsafe` blocks and remaining userspace crates open |
 | M6 | Medium | atrium-tessera | One 36,480-line C file in the kernel | L | Open |
 | M7 | Medium | repo | The licence policy describes enforcement that does not exist | S | **Fixed**: `scripts/licence-audit.py`, policy text matches it |
 | M8 | Medium→Low | frescod, tabula, others | A poisoned mutex takes down every client | M | **Reframed**: no lock rewrite; see below |
@@ -307,9 +307,10 @@ hand-written special case is a place the next check can be forgotten.
   data.
 - The peer-uid helper has 16 copies in 13 crates. `fn hex` has 43 copies in
   18 crates.
-- `portcullis_peer::username` (`lib.rs:103`) uses non-reentrant `getpwuid`
-  and is called from threaded daemons, while portcullisd has its own
-  reentrant copy (`username_for_uid`). Keep one reentrant version.
+- `portcullis_peer::username` (`portcullis-peer/src/lib.rs`) now uses
+  reentrant `getpwuid_r` (matching `account_uid`); consolidating
+  `portcullisd`'s `username_for_uid` and remaining peer-uid/hex copies is
+  still open.
 
 ### M5. `unsafe` without justification, and FFI with no panic boundary
 
@@ -324,12 +325,19 @@ hand-written special case is a place the next check can be forgotten.
 its library has 101 `unwrap`/`expect` outside tests. A panic aborts the host
 app.
 
-**Fix:**
+**Fixed (`227919bc7` + `portcullis-peer`):**
 
-- Enable `clippy::undocumented_unsafe_blocks` crate by crate, starting with
-  the kernel crates.
-- Add a panic guard at the ICD's entry points that returns
-  `VK_ERROR_UNKNOWN`.
+- `#![deny(clippy::undocumented_unsafe_blocks)]` enforced on
+  `tessera-decode/ffi`, `atrium-ksig` (`ffi`), `jaild/ffi`, `portcullis-peer`,
+  `atrium-gpu-rs`, and `atrium-net`.
+- All 304/304 `atrium-vk-icd` `extern "C" fn` entry points wrapped in
+  `catch_unwind` (`ffi_guard_result` returning `VK_ERROR_UNKNOWN` /
+  `ffi_guard_or` returning safe defaults).
+
+**Open:**
+
+- Enable `clippy::undocumented_unsafe_blocks` on `atrium-vk-icd`'s `unsafe`
+  blocks and the remaining userspace crates.
 
 ### M6. One 36,480-line C file in the kernel
 

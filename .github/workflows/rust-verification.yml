@@ -1,0 +1,211 @@
+# Rust verification suite: static checks, Miri UB checks, Kani bounded model
+# checking, and TCB fuzz smoke runs.
+#
+# Runs on push to main for TCB/verification paths, weekly on Sunday, and on
+# manual workflow_dispatch.
+#
+# Root .cargo/config.toml sets build.build-dir and [unstable] build-std for
+# Mac->FreeBSD cross-builds; every host cargo invocation here overrides them
+# (or passes --target aarch64-unknown-freebsd with empty rustflags for
+# FreeBSD-only crates during metadata-only clippy checks).
+
+name: rust-verification
+
+on:
+  schedule:
+    - cron: '19 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      fuzz_secs:
+        description: 'Seconds per TCB fuzz target'
+        type: string
+        default: '30'
+  push:
+    branches: [main]
+    paths:
+      - 'atrium-tessera/rs/tessera-decode/**'
+      - 'atrium-ksig/**'
+      - 'portcullis/**'
+      - 'aqueduct/**'
+      - 'atrium-liveupd/**'
+      - 'arca/arca-store/**'
+      - 'atrium-gpu-rs/**'
+      - 'atrium-net/**'
+      - 'atrium-vk-icd/**'
+      - 'scripts/kani-check.sh'
+      - 'scripts/miri-check.sh'
+      - 'scripts/tcb-fuzz-smoke.sh'
+      - 'scripts/tessera-decode-check.sh'
+      - '.github/workflows/rust-verification.yml'
+
+concurrency:
+  group: rust-verification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: detect fuzz/TCB path changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tcb_fuzz: ${{ steps.filter.outputs.tcb_fuzz }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 2
+      - name: Check changed paths
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "push" ]; then
+            echo "tcb_fuzz=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          before="${{ github.event.before }}"
+          if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ]; then
+            changed=$(git diff-tree --no-commit-id --name-only -r HEAD || true)
+          else
+            changed=$(git diff --name-only "$before" "${{ github.sha }}" || git diff-tree --no-commit-id --name-only -r HEAD || true)
+          fi
+          if printf '%s\n' "$changed" | grep -qE '^(portcullis/|aqueduct/|atrium-ksig/|atrium-liveupd/|scripts/tcb-fuzz-smoke\.sh|\.github/workflows/rust-verification\.yml)'; then
+            echo "tcb_fuzz=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tcb_fuzz=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  static-and-unsafe:
+    name: static checks, licence audit, and clippy unsafe docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install LLVM tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q llvm
+      - name: Rust toolchain (from rust-toolchain.toml) + clippy
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup component add clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: rust-verif-static-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'portcullis/Cargo.lock', 'atrium-gpu-rs/Cargo.lock', 'atrium-net/Cargo.lock') }}
+          restore-keys: rust-verif-static-
+      - name: tessera-decode static checks
+        env:
+          CARGO_BUILD_BUILD_DIR: /tmp/atrium-build-ci
+        run: |
+          mkdir -p /tmp/atrium-build-ci
+          sh scripts/tessera-decode-check.sh
+      - name: Licence audit on fuzz lockfiles
+        run: python3 scripts/licence-audit.py portcullis/fuzz aqueduct/fuzz atrium-ksig/fuzz atrium-liveupd/fuzz
+      - name: Clippy undocumented_unsafe_blocks
+        run: |
+          mkdir -p /tmp/atrium-build-ci
+          (cd atrium-tessera/rs && cargo clippy -p tessera-decode --features ffi \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'unstable.build-std=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
+          (cd atrium-ksig && cargo clippy --features std \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'unstable.build-std=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
+          (cd portcullis && cargo clippy --target aarch64-unknown-freebsd \
+            -p portcullis-peer -p jaild \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
+          (cd atrium-gpu-rs && cargo clippy --target aarch64-unknown-freebsd \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
+          (cd atrium-net && cargo clippy --target aarch64-unknown-freebsd \
+            -p atrium-net \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
+
+  miri:
+    name: Miri UB checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust nightly + Miri
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup toolchain install nightly --component miri --component rust-src
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/miri
+          key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'arca/arca-store/Cargo.lock', 'portcullis/Cargo.lock') }}
+          restore-keys: rust-verif-miri-
+      - name: Run Miri checks
+        run: sh scripts/miri-check.sh
+
+  kani:
+    name: Kani bounded model checking
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: rust-verif-kani-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'portcullis/Cargo.lock') }}
+          restore-keys: rust-verif-kani-
+      - name: Rust and Kani 0.68.0
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          (cd /tmp && cargo install -q kani-verifier --version 0.68.0 --locked)
+          (cd /tmp && cargo kani setup)
+      - name: Run Kani checks
+        run: SKIP_VAAHANA=1 sh scripts/kani-check.sh
+
+  tcb-fuzz:
+    name: TCB fuzz smoke (${{ inputs.fuzz_secs || '30' }}s per target)
+    needs: changes
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.tcb_fuzz == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: rust-verif-fuzz-${{ hashFiles('rust-toolchain.toml', 'portcullis/fuzz/Cargo.lock', 'aqueduct/fuzz/Cargo.lock', 'atrium-ksig/fuzz/Cargo.lock', 'atrium-liveupd/fuzz/Cargo.lock') }}
+          restore-keys: rust-verif-fuzz-
+      - name: Rust nightly and cargo-fuzz
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup toolchain install nightly --component rust-src
+          (cd /tmp && cargo +nightly install -q cargo-fuzz --version 0.13.2 --locked)
+      - name: Run TCB fuzz smoke suite
+        env:
+          FUZZ_SECS: ${{ inputs.fuzz_secs || '30' }}
+          TMPDIR: ${{ runner.temp }}/tcb-fuzz
+          CARGO_NET_OFFLINE: 'false'
+          CARGO_BUILD_BUILD_DIR: /tmp/atrium-build-fuzz
+          CARGO_TARGET_DIR: /tmp/atrium-fuzz-targets
+        run: |
+          mkdir -p "$TMPDIR"
+          sh scripts/tcb-fuzz-smoke.sh
+      - name: Upload fuzz artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tcb-fuzz-artifacts
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/tcb-fuzz/tcb-fuzz-smoke/artifacts
+            ${{ runner.temp }}/tcb-fuzz/tcb-fuzz-smoke/*.log

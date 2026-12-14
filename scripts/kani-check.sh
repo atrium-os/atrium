@@ -10,7 +10,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true)}"
 
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin kani 8
+if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
+    RUN_VAAHANA=0
+    gate_begin kani 6
+else
+    RUN_VAAHANA=1
+    gate_begin kani 8
+fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
     gate_abort "cargo-kani not found in PATH"
@@ -28,6 +34,7 @@ if [ -n "$KANI_TOOLCHAIN_LINK" ]; then
     KANI_TOOLCHAIN_DIR="$(readlink "$KANI_TOOLCHAIN_LINK" 2>/dev/null || printf '%s' "$KANI_TOOLCHAIN_LINK")"
     if [ -d "$KANI_TOOLCHAIN_DIR/lib" ]; then
         export DYLD_LIBRARY_PATH="$KANI_TOOLCHAIN_DIR/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+        export LD_LIBRARY_PATH="$KANI_TOOLCHAIN_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     fi
 fi
 
@@ -67,15 +74,14 @@ run_kani_crate \
     2 \
     --features no-panic-handler
 
-if [ -n "$VAAHANA_ROOT" ] && [ -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
+if [ "$RUN_VAAHANA" -eq 1 ]; then
     run_kani_crate \
         "vaahana-x86-sys" \
         "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" \
         3 \
         -Z unstable-options --ignore-global-asm
 else
-    bad "vaahana-x86-sys Cargo.toml not found"
-    bad "vaahana-x86-sys skipped"
+    echo "== cargo kani: skipping vaahana-x86-sys (SKIP_VAAHANA=${SKIP_VAAHANA:-0}, VAAHANA_ROOT=${VAAHANA_ROOT:-unset})"
 fi
 
 run_kani_crate \
