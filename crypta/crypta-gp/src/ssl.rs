@@ -148,3 +148,55 @@ mod tests {
         assert_eq!(decode(&wire), Err(Error::Packet));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_ssl_decode_arbitrary_no_panic() {
+        let raw: [u8; 64] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+
+        if let Ok(Some((frame, rest))) = decode(&raw[..len]) {
+            assert!(rest.len() <= len);
+            if let Frame::Packet(pkt) = frame {
+                assert!(pkt.len() >= 20 && pkt.len() <= MAX_PACKET);
+                assert!(packet_type(pkt).is_ok());
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn prove_ssl_encode_decode_roundtrip() {
+        let raw: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let is_keepalive: bool = kani::any();
+
+        let frame = if is_keepalive {
+            Frame::Keepalive
+        } else {
+            Frame::Packet(&raw[..len])
+        };
+
+        if let Ok(wire) = encode(frame) {
+            let decoded = decode(&wire).expect("encoded frame must decode");
+            match decoded {
+                Some((Frame::Keepalive, rest)) => {
+                    assert!(is_keepalive);
+                    assert!(rest.is_empty());
+                }
+                Some((Frame::Packet(pkt), rest)) => {
+                    assert!(!is_keepalive);
+                    assert_eq!(pkt, &raw[..len]);
+                    assert!(rest.is_empty());
+                }
+                None => panic!("encoded frame must be complete"),
+            }
+        }
+    }
+}

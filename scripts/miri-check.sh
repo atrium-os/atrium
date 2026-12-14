@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 16
+gate_begin miri 26
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -222,5 +222,47 @@ run_miri_crate "crypta-proto" "$REPO_ROOT/crypta/crypta-proto" "" \
 # 16. atrium-devevents (--lib): pure-Rust devd/HID parser tests (skips 20k-iter junk sweep).
 run_miri_crate "atrium-devevents" "$REPO_ROOT/atrium-devevents" "" \
     --lib -- --skip junk_never_panics
+
+# 17. prelum-dnssd (--lib): pure-Rust DNS decompression, TXT, and mDNS RR tests (skips 400-pkt cache_is_bounded).
+run_miri_crate "prelum-dnssd" "$REPO_ROOT/prelum" "" \
+    -p prelum-dnssd --lib -- --skip cache_is_bounded
+
+# 18. prelum-raster (--lib): pure-Rust PWG/URF header and packbits parser tests (skips slow page round_trip loops).
+run_miri_crate "prelum-raster" "$REPO_ROOT/prelum" "" \
+    -p prelum-raster --lib -- --skip round_trip
+
+# 19. vinculum-sdp (--lib): pure-Rust Bluetooth SDP DES/DEA parser tests.
+run_miri_crate "vinculum-sdp" "$REPO_ROOT/vinculum" "" \
+    -p vinculum-sdp --lib
+
+# 20. vinculum-gatt (--lib): pure-Rust ATT/GATT PDU and discovery ordering tests.
+run_miri_crate "vinculum-gatt" "$REPO_ROOT/vinculum" "" \
+    -p vinculum-gatt --lib
+
+# 21. crypta-ac (--lib): pure-Rust CSTP, HTTP chunked, and XML parser tests.
+run_miri_crate "crypta-ac" "$REPO_ROOT/crypta" "" \
+    -p crypta-ac --lib
+
+# 22. crypta-gp (--lib): pure-Rust ESP, SSL framing, and GlobalProtect config parser tests.
+run_miri_crate "crypta-gp" "$REPO_ROOT/crypta" "" \
+    -p crypta-gp --lib
+
+# 23. mail-proto (--lib): pure-Rust IMAP, SMTP, and Sieve parser tests.
+run_miri_crate "mail-proto" "$REPO_ROOT/mail/mail-proto" "" \
+    --lib
+
+# 24. portcullis-sig (--lib): pure-Rust PEM/format parser tests (skips P-256 curve arithmetic sweeps).
+run_miri_crate "portcullis-sig" "$REPO_ROOT/portcullis" "" \
+    -p portcullis-sig --lib -- \
+    --skip sign_tests --skip a_signed --skip a_tampered --skip an_untrusted --skip the_signing_publisher
+
+# 25. portcullis-trust (--lib): pure-Rust trust-config & fail-closed gate tests (skips P-256 verify tests).
+run_miri_crate "portcullis-trust" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p portcullis-trust --lib -- \
+    --skip dev_bundles_take_the_dev_key_alone --skip third_party_catalog_apps_take_their_publishers_keys
+
+# 26. capsa-fat-state-machine: fast FAT32 & exFAT stateful oracle + remount smoke tests.
+run_miri_crate "capsa-fat-state-machine" "$REPO_ROOT/capsa" "" \
+    -p capsa-fat --test state_machine -- miri_smoke
 
 gate_end

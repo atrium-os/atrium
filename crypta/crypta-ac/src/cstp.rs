@@ -217,28 +217,38 @@ impl Deframer {
 
     /// The next whole frame: its type and payload. An error ends the tunnel.
     pub fn next(&mut self) -> Result<Option<(u8, Vec<u8>)>, FrameError> {
-        if self.buf.len() < 8 {
+        let Some((kind, payload, total)) = decode_frame(&self.buf)? else {
             return Ok(None);
-        }
-        if &self.buf[..4] != b"STF\x01" || self.buf[7] != 0 {
-            return Err(FrameError::Header);
-        }
-        let n = u16::from_be_bytes([self.buf[4], self.buf[5]]) as usize;
-        if n > MAX_PAYLOAD {
-            return Err(FrameError::TooLong);
-        }
-        let kind = self.buf[6];
-        if !matches!(kind, DATA | DPD_REQ | DPD_RESP | DISCONNECT | KEEPALIVE | TERMINATE) {
-            // COMPRESSED included: never asked for.
-            return Err(FrameError::Kind(kind));
-        }
-        if self.buf.len() < 8 + n {
-            return Ok(None);
-        }
-        let p = self.buf[8..8 + n].to_vec();
-        self.buf.drain(..8 + n);
+        };
+        let p = payload.to_vec();
+        self.buf.drain(..total);
         Ok(Some((kind, p)))
     }
+}
+
+fn decode_frame(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, FrameError> {
+    if buf.len() < 8 {
+        return Ok(None);
+    }
+    if &buf[..4] != b"STF\x01" || buf[7] != 0 {
+        return Err(FrameError::Header);
+    }
+    let n = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    if n > MAX_PAYLOAD {
+        return Err(FrameError::TooLong);
+    }
+    let kind = buf[6];
+    if !matches!(
+        kind,
+        DATA | DPD_REQ | DPD_RESP | DISCONNECT | KEEPALIVE | TERMINATE
+    ) {
+        // COMPRESSED included: never asked for.
+        return Err(FrameError::Kind(kind));
+    }
+    if buf.len() < 8 + n {
+        return Ok(None);
+    }
+    Ok(Some((kind, &buf[8..8 + n], 8 + n)))
 }
 
 #[cfg(test)]
@@ -324,5 +334,64 @@ mod tests {
         let c = String::from_utf8(connect("gw.example", "abc", "atrium", 1406)).unwrap();
         assert!(c.starts_with("CONNECT /CSCOSSLC/tunnel HTTP/1.1\r\nHost: gw.example\r\n"));
         assert!(c.contains("Cookie: webvpn=abc\r\n") && c.ends_with("\r\n\r\n") && !c.contains("X-DTLS"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_cstp_frame_roundtrip_and_bounds() {
+        let kind: u8 = kani::any();
+        kani::assume(matches!(
+            kind,
+            DATA | DPD_REQ | DPD_RESP | DISCONNECT | KEEPALIVE | TERMINATE
+        ));
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let payload = &raw[..len];
+
+        let wire = frame(kind, payload);
+        assert_eq!(wire.len(), 8 + len);
+        assert_eq!(&wire[..4], b"STF\x01");
+        assert_eq!(u16::from_be_bytes([wire[4], wire[5]]) as usize, len);
+        assert_eq!(wire[6], kind);
+        assert_eq!(wire[7], 0);
+
+        let decoded = decode_frame(&wire).expect("valid encoded frame must decode");
+        assert_eq!(decoded, Some((kind, payload, wire.len())));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_cstp_decode_arbitrary_no_panic() {
+        let raw: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+
+        if let Ok(Some((kind, payload, total))) = decode_frame(&raw[..len]) {
+            assert!(matches!(
+                kind,
+                DATA | DPD_REQ | DPD_RESP | DISCONNECT | KEEPALIVE | TERMINATE
+            ));
+            assert!(payload.len() <= MAX_PAYLOAD);
+            assert_eq!(total, 8 + payload.len());
+            assert!(total <= len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_cstp_deframer_rejects_oversized_length() {
+        let len: u16 = kani::any();
+        kani::assume(usize::from(len) > MAX_PAYLOAD);
+        let kind: u8 = kani::any();
+        let mut hdr = [b'S', b'T', b'F', 1, 0, 0, kind, 0];
+        hdr[4..6].copy_from_slice(&len.to_be_bytes());
+
+        assert_eq!(decode_frame(&hdr), Err(FrameError::TooLong));
     }
 }

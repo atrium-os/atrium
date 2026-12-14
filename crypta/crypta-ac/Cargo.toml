@@ -10,3 +10,6 @@ description = "Crypta's AnyConnect engine core (docs/spec/vpn.md §9): the confi
 crypta-proto = { path = "../crypta-proto" }
 serde        = { version = "1", features = ["derive"] }
 zeroize      = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

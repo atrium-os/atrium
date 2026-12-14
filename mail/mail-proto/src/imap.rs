@@ -190,30 +190,7 @@ impl Decoder {
     /// Length of the first complete response in the buffer: lines joined
     /// by literals, ending in a CRLF not preceded by a literal marker.
     fn complete_len(&self) -> Result<Option<usize>, Error> {
-        let b = &self.buf;
-        let mut i = 0;
-        loop {
-            let Some(nl) = b[i..].iter().position(|&c| c == b'\n') else { return Ok(None) };
-            let end = i + nl; // index of \n
-            let line = &b[i..end];
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            match literal_marker(line) {
-                Some(n) => {
-                    if n > self.limits.max_literal {
-                        return Err(Error::TooLarge);
-                    }
-                    let after = end + 1 + n;
-                    if after > self.limits.max_response {
-                        return Err(Error::TooLarge);
-                    }
-                    if b.len() < after {
-                        return Ok(None);
-                    }
-                    i = after;
-                }
-                None => return Ok(Some(end + 1)),
-            }
-        }
+        complete_len_slice(&self.buf, &self.limits)
     }
 
     fn parse_unit(&self, unit: &[u8]) -> Result<Response, Error> {
@@ -235,6 +212,41 @@ impl Decoder {
     }
 }
 
+/// Length of the first complete response in `b`, bounded by `limits`.
+fn complete_len_slice(b: &[u8], limits: &Limits) -> Result<Option<usize>, Error> {
+    let mut i = 0;
+    loop {
+        let Some(nl) = b[i..].iter().position(|&c| c == b'\n') else { return Ok(None) };
+        let end = i + nl; // index of \n
+        let line = &b[i..end];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        match literal_marker(line) {
+            Some(n) => {
+                if n > limits.max_literal {
+                    return Err(Error::TooLarge);
+                }
+                let Some(after) = (end + 1).checked_add(n) else {
+                    return Err(Error::TooLarge);
+                };
+                if after > limits.max_response {
+                    return Err(Error::TooLarge);
+                }
+                if b.len() < after {
+                    return Ok(None);
+                }
+                i = after;
+            }
+            None => {
+                let total = end + 1;
+                if total > limits.max_response {
+                    return Err(Error::TooLarge);
+                }
+                return Ok(Some(total));
+            }
+        }
+    }
+}
+
 /// `{123}` or `{123+}` at the end of a line.
 fn literal_marker(line: &[u8]) -> Option<usize> {
     if !line.ends_with(b"}") {
@@ -246,7 +258,11 @@ fn literal_marker(line: &[u8]) -> Option<usize> {
     if inner.is_empty() || inner.len() > 10 || !inner.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    std::str::from_utf8(inner).ok()?.parse().ok()
+    let mut n: usize = 0;
+    for &d in inner {
+        n = n.checked_mul(10)?.checked_add((d - b'0') as usize)?;
+    }
+    Some(n)
 }
 
 fn text(b: &[u8]) -> String {
@@ -272,7 +288,7 @@ impl Parser<'_> {
     fn at_end(&self) -> bool {
         matches!(self.peek(), None | Some(b'\r') | Some(b'\n'))
     }
-    fn atom_raw(&mut self) -> Option<String> {
+    fn atom_raw_span(&mut self) -> Option<(usize, usize)> {
         let s = self.i;
         while let Some(c) = self.peek() {
             if c <= b' ' || c == b'(' || c == b')' || c == b'{' || c == b'"' || c == b']' || c == 0x7f {
@@ -280,7 +296,7 @@ impl Parser<'_> {
             }
             if c == b'[' {
                 // section spec: read to the matching ']' (may hold spaces)
-                let mut depth = 0;
+                let mut depth = 0usize;
                 while let Some(c) = self.peek() {
                     self.i += 1;
                     if c == b'[' {
@@ -298,22 +314,30 @@ impl Parser<'_> {
             }
             self.i += 1;
         }
-        if self.i == s {
-            return None;
+        (self.i > s).then_some((s, self.i))
+    }
+    fn atom_raw(&mut self) -> Option<String> {
+        let (s, e) = self.atom_raw_span()?;
+        Some(String::from_utf8_lossy(&self.b[s..e]).into_owned())
+    }
+    fn status_from_bytes(b: &[u8]) -> Option<Status> {
+        if b.eq_ignore_ascii_case(b"OK") {
+            Some(Status::Ok)
+        } else if b.eq_ignore_ascii_case(b"NO") {
+            Some(Status::No)
+        } else if b.eq_ignore_ascii_case(b"BAD") {
+            Some(Status::Bad)
+        } else if b.eq_ignore_ascii_case(b"BYE") {
+            Some(Status::Bye)
+        } else if b.eq_ignore_ascii_case(b"PREAUTH") {
+            Some(Status::PreAuth)
+        } else {
+            None
         }
-        Some(String::from_utf8_lossy(&self.b[s..self.i]).into_owned())
     }
     fn status(&mut self) -> Option<Status> {
-        let a = self.atom_raw()?.to_ascii_uppercase();
-        let st = match a.as_str() {
-            "OK" => Status::Ok,
-            "NO" => Status::No,
-            "BAD" => Status::Bad,
-            "BYE" => Status::Bye,
-            "PREAUTH" => Status::PreAuth,
-            _ => return None,
-        };
-        Some(st)
+        let (s, e) = self.atom_raw_span()?;
+        Self::status_from_bytes(&self.b[s..e])
     }
 
     fn value(&mut self, depth: usize) -> Result<Value, Error> {
@@ -373,6 +397,9 @@ impl Parser<'_> {
                 }
                 let close = self.b[self.i..].iter().position(|&c| c == b'}').ok_or(Error::Syntax("literal"))? + self.i;
                 let n = literal_marker(&self.b[self.i..=close]).ok_or(Error::Syntax("literal size"))?;
+                if n > self.limits.max_literal {
+                    return Err(Error::TooLarge);
+                }
                 let mut j = close + 1;
                 if self.b.get(j) == Some(&b'\r') {
                     j += 1;
@@ -381,11 +408,14 @@ impl Parser<'_> {
                     return Err(Error::Syntax("literal newline"));
                 }
                 j += 1;
-                if j + n > self.b.len() {
+                let Some(end_lit) = j.checked_add(n) else {
+                    return Err(Error::TooLarge);
+                };
+                if end_lit > self.b.len() {
                     return Err(Error::Syntax("literal short"));
                 }
-                self.i = j + n;
-                Ok(Value::Str(self.b[j..j + n].to_vec()))
+                self.i = end_lit;
+                Ok(Value::Str(self.b[j..end_lit].to_vec()))
             }
             _ => {
                 let a = self.atom_raw().ok_or(Error::Syntax("atom"))?;
@@ -421,15 +451,15 @@ impl Parser<'_> {
         if self.peek() == Some(b'[') {
             self.i += 1;
             let s = self.i;
-            let mut depth = 0;
+            let mut depth = 0i32;
             while let Some(c) = self.peek() {
                 if c == b'\n' {
                     break;
                 }
                 if c == b'(' {
-                    depth += 1;
+                    depth = depth.saturating_add(1);
                 } else if c == b')' {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                 } else if c == b']' && depth <= 0 {
                     break;
                 }
@@ -577,10 +607,7 @@ fn fetch_items(v: Value) -> Result<Vec<FetchItem>, Error> {
             "X-GM-THRID" => FetchItem::GmThrId(val.as_num().unwrap_or(0)),
             "X-GM-LABELS" => FetchItem::GmLabels(strs(&val).into_iter().map(|s| utf7::decode(&s)).collect()),
             _ if up.starts_with("BODY[") || up.starts_with("BINARY[") || up.starts_with("RFC822") => {
-                let open = key.find('[').unwrap_or(key.len());
-                let close = key.rfind(']').unwrap_or(key.len());
-                let section = if open < close { key[open + 1..close].to_string() } else { String::new() };
-                let origin = key.rfind('<').and_then(|a| key[a + 1..].trim_end_matches('>').parse().ok());
+                let (section, origin) = parse_body_key(&key);
                 let data = match val {
                     Value::Str(b) => Some(b),
                     Value::Nil => None,
@@ -592,6 +619,31 @@ fn fetch_items(v: Value) -> Result<Vec<FetchItem>, Error> {
         });
     }
     Ok(out)
+}
+
+fn parse_body_key_slices(key: &str) -> (&str, Option<u32>) {
+    let b = key.as_bytes();
+    let open = b.iter().position(|&c| c == b'[').unwrap_or(b.len());
+    let close = b.iter().rposition(|&c| c == b']').unwrap_or(b.len());
+    let section = if open < close { &key[open + 1..close] } else { "" };
+    let origin = b.iter().rposition(|&c| c == b'<').and_then(|a| {
+        let tail = key[a + 1..].trim_end_matches('>');
+        let tb = tail.as_bytes();
+        if tb.is_empty() || !tb.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let mut n: u32 = 0;
+        for &d in tb {
+            n = n.checked_mul(10)?.checked_add((d - b'0') as u32)?;
+        }
+        Some(n)
+    });
+    (section, origin)
+}
+
+fn parse_body_key(key: &str) -> (String, Option<u32>) {
+    let (sec, orig) = parse_body_key_slices(key);
+    (sec.to_string(), orig)
 }
 
 // ---------------------------------------------------------------- commands
@@ -724,7 +776,7 @@ impl Encoder {
 
     fn start(&mut self) -> (String, Vec<Chunk>, Vec<u8>) {
         let tag = format!("A{}", self.next);
-        self.next += 1;
+        self.next = self.next.wrapping_add(1);
         let line = format!("{tag} ").into_bytes();
         (tag, Vec::new(), line)
     }
@@ -1054,4 +1106,152 @@ impl FetchWant {
 fn valid_flag(f: &str) -> bool {
     let body = f.strip_prefix('\\').unwrap_or(f);
     !body.is_empty() && f.len() <= 64 && body.bytes().all(|c| c.is_ascii_alphanumeric() || b"$_.-".contains(&c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_single_line_response_is_rejected() {
+        let limits = Limits { max_literal: 16, max_response: 32, max_depth: 8, max_items: 16 };
+        let mut dec = Decoder::new(limits);
+        let mut line = b"* OK ".to_vec();
+        line.extend_from_slice(&[b'x'; 40]);
+        line.extend_from_slice(b"\r\n");
+        dec.feed(&line);
+        assert_eq!(dec.next(), Some(Err(Error::TooLarge)));
+    }
+
+    #[test]
+    fn tagged_literal_and_fetch_parse() {
+        let mut dec = Decoder::new(Limits::default());
+        dec.feed(b"* 7 FETCH (UID 42 BODY[HEADER]<0> {5}\r\nhello)\r\nA1 OK [UIDVALIDITY 9] done\r\n");
+        let r1 = dec.next().unwrap().unwrap();
+        assert_eq!(
+            r1,
+            Response::Fetch {
+                seq: 7,
+                items: vec![
+                    FetchItem::Uid(42),
+                    FetchItem::Body { section: "HEADER".into(), origin: Some(0), data: Some(b"hello".to_vec()) },
+                ],
+            }
+        );
+        let r2 = dec.next().unwrap().unwrap();
+        assert_eq!(
+            r2,
+            Response::Tagged {
+                tag: "A1".into(),
+                status: Status::Ok,
+                code: Some(Code::UidValidity(9)),
+                text: "done".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn fetch_items_handles_utf8_keys_without_panic() {
+        let v = Value::List(vec![
+            Value::Atom("BODY[1\u{e9}]<\u{e9}0>".into()),
+            Value::Str(b"ok".to_vec()),
+            Value::Atom("RFC822\u{1f600}".into()),
+            Value::Nil,
+        ]);
+        let items = fetch_items(v).unwrap();
+        assert_eq!(items.len(), 2);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn imap_complete_len_bounded_no_panic_and_enforces_limits() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let max_lit: usize = kani::any();
+        let max_resp: usize = kani::any();
+        kani::assume(max_resp <= 4);
+        let limits = Limits { max_literal: max_lit, max_response: max_resp, max_depth: 2, max_items: 4 };
+        match complete_len_slice(&raw[..len], &limits) {
+            Ok(Some(n)) => {
+                assert!(n >= 1 && n <= len);
+                assert!(n <= max_resp);
+            }
+            Ok(None) => {}
+            Err(e) => assert_eq!(e, Error::TooLarge),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn imap_literal_marker_no_panic_and_bounds() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let line = &raw[..len];
+        if let Some(_n) = literal_marker(line) {
+            assert!(line.ends_with(b"}"));
+            assert!(line.contains(&b'{'));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn imap_fetch_body_key_utf8_boundary_no_panic() {
+        // Test slice extraction across multi-byte UTF-8 characters (2-byte 'é')
+        // and arbitrary combinations of '[', ']', '<', '>', digits.
+        let mut buf = [0u8; 12];
+        let mut idx = 0;
+        for b in *b"BODY[" {
+            buf[idx] = b;
+            idx += 1;
+        }
+        if kani::any() {
+            // 2-byte UTF-8 'é' = [0xC3, 0xA9]
+            buf[idx] = 0xC3;
+            buf[idx + 1] = 0xA9;
+            idx += 2;
+        }
+        if kani::any() {
+            buf[idx] = b']';
+            idx += 1;
+        }
+        if kani::any() {
+            buf[idx] = b'<';
+            if kani::any() {
+                buf[idx + 1] = b'7';
+                buf[idx + 2] = b'>';
+                idx += 3;
+            } else {
+                buf[idx + 1] = 0xC3;
+                buf[idx + 2] = 0xA9;
+                idx += 3;
+            }
+        }
+        // SAFETY: only ASCII bytes and valid 2-byte UTF-8 sequence [0xC3, 0xA9] are written.
+        let key = unsafe { std::str::from_utf8_unchecked(&buf[..idx]) };
+        let (_sec, _orig) = parse_body_key_slices(key);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn imap_parser_tag_and_status_no_panic() {
+        let raw: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let limits = Limits { max_literal: 4, max_response: 8, max_depth: 2, max_items: 4 };
+        let mut p = Parser { b: &raw[..len], i: 0, limits: &limits };
+        if let Some((s, e)) = p.atom_raw_span() {
+            assert!(s < e && e <= len);
+        }
+        let mut p2 = Parser { b: &raw[..len], i: 0, limits: &limits };
+        if let Some((s, e)) = p2.atom_raw_span() {
+            let _ = Parser::status_from_bytes(&raw[s..e]);
+        }
+    }
 }

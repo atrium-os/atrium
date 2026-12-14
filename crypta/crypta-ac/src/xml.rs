@@ -152,7 +152,7 @@ impl<'a> P<'a> {
         }
     }
 
-    fn name(&mut self) -> Result<String, Error> {
+    fn name_slice(&mut self) -> Result<&'a str, Error> {
         let s = self.i;
         while let Some(c) = self.peek() {
             if !is_name_byte(c, self.i == s) {
@@ -166,18 +166,31 @@ impl<'a> P<'a> {
         if self.i - s > MAX_NAME {
             return Err(Error::TooLarge);
         }
-        Ok(String::from_utf8_lossy(&self.b[s..self.i]).into_owned())
+        // SAFETY: every byte accepted by `is_name_byte` is ASCII (< 0x80).
+        Ok(unsafe { std::str::from_utf8_unchecked(&self.b[s..self.i]) })
+    }
+
+    fn name(&mut self) -> Result<String, Error> {
+        Ok(self.name_slice()?.to_owned())
     }
 
     /// Skip to just past `end`.
     fn skip_past(&mut self, end: &str) -> Result<(), Error> {
-        match self.b[self.i..].windows(end.len()).position(|w| w == end.as_bytes()) {
-            Some(p) => {
-                self.i += p + end.len();
-                Ok(())
+        let needle = end.as_bytes();
+        let hay = &self.b[self.i..];
+        let mut p = 0;
+        while p + needle.len() <= hay.len() {
+            let mut m = 0;
+            while m < needle.len() && hay[p + m] == needle[m] {
+                m += 1;
             }
-            None => Err(Error::Syntax("unterminated")),
+            if m == needle.len() {
+                self.i += p + needle.len();
+                return Ok(());
+            }
+            p += 1;
         }
+        Err(Error::Syntax("unterminated"))
     }
 
     /// Comments, the declaration, whitespace. A DTD is refused.
@@ -189,7 +202,7 @@ impl<'a> P<'a> {
                 self.skip_past("-->")?;
             } else if self.starts("<?") {
                 self.i += 2;
-                let n = self.name()?;
+                let n = self.name_slice()?;
                 if !n.eq_ignore_ascii_case("xml") {
                     return Err(Error::Syntax("processing instruction"));
                 }
@@ -264,7 +277,7 @@ impl<'a> P<'a> {
         loop {
             if self.starts("</") {
                 self.i += 2;
-                let n = self.name()?;
+                let n = self.name_slice()?;
                 self.ws();
                 if self.peek() != Some(b'>') {
                     return Err(Error::Syntax("> expected"));
@@ -301,35 +314,51 @@ impl<'a> P<'a> {
     }
 }
 
+fn find_ascii_byte(s: &str, needle: u8) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_entity(ent: &str) -> Option<char> {
+    match ent {
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "amp" => Some('&'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let n = if let Some(h) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                u32::from_str_radix(h, 16).ok()
+            } else if let Some(d) = ent.strip_prefix('#') {
+                d.parse::<u32>().ok()
+            } else {
+                None
+            };
+            n.and_then(char::from_u32).filter(|c| *c != '\0')
+        }
+    }
+}
+
 fn unescape(b: &[u8]) -> Result<String, Error> {
     let s = std::str::from_utf8(b).map_err(|_| Error::NotUtf8)?;
-    if !s.contains('&') {
+    if find_ascii_byte(s, b'&').is_none() {
         return Ok(s.to_string());
     }
     let mut o = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(p) = rest.find('&') {
+    while let Some(p) = find_ascii_byte(rest, b'&') {
         o.push_str(&rest[..p]);
         let after = &rest[p + 1..];
-        let end = after.find(';').filter(|e| *e <= 10).ok_or(Error::Entity)?;
+        let end = find_ascii_byte(after, b';').filter(|e| *e <= 10).ok_or(Error::Entity)?;
         let ent = &after[..end];
-        let c = match ent {
-            "lt" => '<',
-            "gt" => '>',
-            "amp" => '&',
-            "quot" => '"',
-            "apos" => '\'',
-            _ => {
-                let n = if let Some(h) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
-                    u32::from_str_radix(h, 16).ok()
-                } else if let Some(d) = ent.strip_prefix('#') {
-                    d.parse::<u32>().ok()
-                } else {
-                    None
-                };
-                n.and_then(char::from_u32).filter(|c| *c != '\0').ok_or(Error::Entity)?
-            }
-        };
+        let c = parse_entity(ent).ok_or(Error::Entity)?;
         o.push(c);
         rest = &after[end + 1..];
     }
@@ -394,5 +423,86 @@ mod tests {
         assert_eq!(parse(many.as_bytes()), Err(Error::TooMany));
         assert_eq!(parse(&vec![b' '; MAX_DOC + 1]), Err(Error::TooLarge));
         assert!(parse(b"<x>\xff</x>").is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_xml_name_and_skip_no_panic() {
+        let raw: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+
+        let mut p1 = P {
+            b: &raw[..len],
+            i: 0,
+            nodes: 0,
+        };
+        if let Ok(n) = p1.name_slice() {
+            assert!(!n.is_empty() && n.len() <= MAX_NAME);
+        }
+        assert!(p1.i <= len);
+
+        let mut p2 = P {
+            b: &raw[..len],
+            i: 0,
+            nodes: 0,
+        };
+        let _ = p2.skip_past("-->");
+        assert!(p2.i <= len);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_xml_misc_prefix_no_panic() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+
+        let mut p = P {
+            b: &raw[..len],
+            i: 0,
+            nodes: 0,
+        };
+        let _ = p.misc();
+        assert!(p.i <= len);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_xml_parse_entity_no_panic() {
+        let raw: [u8; 8] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes are < 0x80.
+        let ent = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if let Some(c) = parse_entity(ent) {
+            assert_ne!(c, '\0');
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_xml_depth_and_node_caps() {
+        let mut p = P {
+            b: b"<a/>",
+            i: 0,
+            nodes: 0,
+        };
+        assert_eq!(p.element(MAX_DEPTH + 1), Err(Error::TooDeep));
+
+        let mut p2 = P {
+            b: b"<a/>",
+            i: 0,
+            nodes: MAX_NODES,
+        };
+        assert_eq!(p2.element(0), Err(Error::TooMany));
     }
 }

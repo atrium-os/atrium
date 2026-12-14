@@ -109,6 +109,9 @@ impl std::error::Error for Error {}
 /// pixel repeats (n + 1) times; 129..=255 means (257 - n) literal pixels
 /// follow. 128 is never written.
 pub fn encode_row(row: &[u8], bpp: usize, out: &mut Vec<u8>) {
+    if bpp == 0 {
+        return;
+    }
     let n = row.len() / bpp;
     let px = |i: usize| &row[i * bpp..(i + 1) * bpp];
     let mut i = 0;
@@ -416,7 +419,7 @@ fn decode_rows(c: &mut Cursor, width: u32, height: u32, color: ColorSpace, max_b
                 }
             } else if ctl < 128 {
                 let n = (ctl as usize + 1) * bpp;
-                if x + n > bpl {
+                if n > bpl - x {
                     return Err(Error::Invalid("run past end of line"));
                 }
                 let p = c.take(bpp)?;
@@ -426,7 +429,7 @@ fn decode_rows(c: &mut Cursor, width: u32, height: u32, color: ColorSpace, max_b
                 x += n;
             } else {
                 let n = (257 - ctl as usize) * bpp;
-                if x + n > bpl {
+                if n > bpl - x {
                     return Err(Error::Invalid("literal past end of line"));
                 }
                 row[x..x + n].copy_from_slice(c.take(n)?);
@@ -444,61 +447,77 @@ fn decode_rows(c: &mut Cursor, width: u32, height: u32, color: ColorSpace, max_b
     Ok(out)
 }
 
+fn parse_pwg_page_header(h: &[u8]) -> Result<(u32, u32, (u32, u32), ColorSpace, Duplex, u8), Error> {
+    if h.len() < PWG_HEADER_LEN {
+        return Err(Error::Invalid("truncated"));
+    }
+    let width = be32(h, 372);
+    let height = be32(h, 376);
+    let bpc = be32(h, 384);
+    let bpp = be32(h, 388);
+    let color = match (be32(h, 400), bpc, bpp) {
+        (CSPACE_SGRAY, 8, 8) => ColorSpace::SGray8,
+        (CSPACE_SRGB, 8, 24) => ColorSpace::SRgb8,
+        _ => return Err(Error::Invalid("colour space")),
+    };
+    if (width as usize).checked_mul(color.bytes_per_pixel()) != Some(be32(h, 392) as usize) || be32(h, 396) != 0 {
+        return Err(Error::Invalid("bytes per line"));
+    }
+    let duplex = match (be32(h, 272), be32(h, 368)) {
+        (0, _) => Duplex::Simplex,
+        (_, 0) => Duplex::LongEdge,
+        _ => Duplex::ShortEdge,
+    };
+    Ok((width, height, (be32(h, 276), be32(h, 280)), color, duplex, be32(h, 484).min(255) as u8))
+}
+
 /// Reads a whole PWG Raster stream; `max_page_bytes` bounds each page.
 pub fn read_pwg(b: &[u8], max_page_bytes: usize) -> Result<Vec<Page>, Error> {
     let mut c = Cursor { b, p: 0 };
-    if c.take(4)? != PWG_SYNC {
+    if be32(c.take(4)?, 0) != u32::from_be_bytes(*PWG_SYNC) {
         return Err(Error::Invalid("sync word"));
     }
     let mut pages = Vec::new();
     while c.p < b.len() {
         let h = c.take(PWG_HEADER_LEN)?;
-        let width = be32(h, 372);
-        let height = be32(h, 376);
-        let bpc = be32(h, 384);
-        let bpp = be32(h, 388);
-        let color = match (be32(h, 400), bpc, bpp) {
-            (CSPACE_SGRAY, 8, 8) => ColorSpace::SGray8,
-            (CSPACE_SRGB, 8, 24) => ColorSpace::SRgb8,
-            _ => return Err(Error::Invalid("colour space")),
-        };
-        if be32(h, 392) as usize != width as usize * color.bytes_per_pixel() || be32(h, 396) != 0 {
-            return Err(Error::Invalid("bytes per line"));
-        }
-        let duplex = match (be32(h, 272), be32(h, 368)) {
-            (0, _) => Duplex::Simplex,
-            (_, 0) => Duplex::LongEdge,
-            _ => Duplex::ShortEdge,
-        };
+        let (width, height, dpi, color, duplex, quality) = parse_pwg_page_header(h)?;
         let pixels = decode_rows(&mut c, width, height, color, max_page_bytes)?;
-        pages.push(Page { width, height, dpi: (be32(h, 276), be32(h, 280)), color, duplex, quality: be32(h, 484).min(255) as u8, pixels });
+        pages.push(Page { width, height, dpi, color, duplex, quality, pixels });
     }
     Ok(pages)
+}
+
+fn parse_urf_page_header(h: &[u8]) -> Result<(u32, u32, u32, ColorSpace, Duplex, u8), Error> {
+    if h.len() < URF_HEADER_LEN {
+        return Err(Error::Invalid("truncated"));
+    }
+    let color = match (h[0], h[1]) {
+        (8, 0) | (8, 4) => ColorSpace::SGray8,
+        (24, 1) => ColorSpace::SRgb8,
+        _ => return Err(Error::Invalid("colour space")),
+    };
+    let duplex = match h[2] {
+        2 => Duplex::ShortEdge,
+        3 => Duplex::LongEdge,
+        _ => Duplex::Simplex,
+    };
+    Ok((be32(h, 12), be32(h, 16), be32(h, 20), color, duplex, h[3]))
 }
 
 /// Reads a whole URF stream; `max_page_bytes` bounds each page.
 pub fn read_urf(b: &[u8], max_page_bytes: usize) -> Result<Vec<Page>, Error> {
     let mut c = Cursor { b, p: 0 };
-    if c.take(8)? != URF_MAGIC {
+    let m = c.take(8)?;
+    if u64::from_be_bytes([m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]]) != u64::from_be_bytes(*URF_MAGIC) {
         return Err(Error::Invalid("magic"));
     }
     let count = be32(c.take(4)?, 0);
     let mut pages = Vec::new();
     for _ in 0..count {
         let h = c.take(URF_HEADER_LEN)?;
-        let color = match (h[0], h[1]) {
-            (8, 0) | (8, 4) => ColorSpace::SGray8,
-            (24, 1) => ColorSpace::SRgb8,
-            _ => return Err(Error::Invalid("colour space")),
-        };
-        let duplex = match h[2] {
-            2 => Duplex::ShortEdge,
-            3 => Duplex::LongEdge,
-            _ => Duplex::Simplex,
-        };
-        let (width, height, dpi) = (be32(h, 12), be32(h, 16), be32(h, 20));
+        let (width, height, dpi, color, duplex, quality) = parse_urf_page_header(h)?;
         let pixels = decode_rows(&mut c, width, height, color, max_page_bytes)?;
-        pages.push(Page { width, height, dpi: (dpi, dpi), color, duplex, quality: h[3], pixels });
+        pages.push(Page { width, height, dpi: (dpi, dpi), color, duplex, quality, pixels });
     }
     if c.p != b.len() {
         return Err(Error::Invalid("trailing bytes"));
@@ -651,5 +670,168 @@ mod tests {
         big[4 + 372..4 + 376].copy_from_slice(&100_000u32.to_be_bytes());
         big[4 + 392..4 + 396].copy_from_slice(&300_000u32.to_be_bytes());
         assert!(matches!(read_pwg(&big, 1 << 20), Err(Error::TooLarge)));
+    }
+
+    #[test]
+    fn encode_row_zero_bpp_does_not_panic() {
+        let mut out = Vec::new();
+        encode_row(&[1, 2, 3], 0, &mut out);
+        assert!(out.is_empty());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_encode_row_zero_bpp() {
+        let row: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= row.len());
+        let mut out = Vec::with_capacity(4);
+        encode_row(&row[..len], 0, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_encode_row_gray() {
+        let row: [u8; 2] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= row.len());
+        let mut out = Vec::with_capacity(4);
+        encode_row(&row[..len], 1, &mut out);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_encode_row_rgb() {
+        let row: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= row.len());
+        let mut out = Vec::with_capacity(6);
+        encode_row(&row[..len], 3, &mut out);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_encode_decode_roundtrip_gray() {
+        let row: [u8; 1] = kani::any();
+        let mut encoded = Vec::with_capacity(4);
+        encoded.push(0u8);
+        encode_row(&row, 1, &mut encoded);
+        let mut c = Cursor { b: &encoded, p: 0 };
+        let decoded = decode_rows(&mut c, 1, 1, ColorSpace::SGray8, 1).unwrap();
+        assert_eq!(decoded, &row);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_encode_decode_roundtrip_rgb() {
+        let row: [u8; 3] = kani::any();
+        let mut encoded = Vec::with_capacity(6);
+        encoded.push(0u8);
+        encode_row(&row, 3, &mut encoded);
+        let mut c = Cursor { b: &encoded, p: 0 };
+        let decoded = decode_rows(&mut c, 1, 1, ColorSpace::SRgb8, 3).unwrap();
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[0], row[0]);
+        assert_eq!(decoded[1], row[1]);
+        assert_eq!(decoded[2], row[2]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_decode_rows_dimensions() {
+        let width: u32 = kani::any();
+        let height: u32 = kani::any();
+        let is_rgb: bool = kani::any();
+        let color = if is_rgb { ColorSpace::SRgb8 } else { ColorSpace::SGray8 };
+        let mut c = Cursor { b: &[], p: 0 };
+        let res = decode_rows(&mut c, width, height, color, 0);
+        assert!(matches!(res, Err(Error::TooLarge)));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_decode_rows_packets() {
+        let payload: [u8; 4] = kani::any();
+        let plen: usize = kani::any();
+        kani::assume(plen <= payload.len());
+        let mut c = Cursor { b: &payload[..plen], p: 0 };
+        if let Ok(pixels) = decode_rows(&mut c, 1, 1, ColorSpace::SGray8, 1) {
+            assert_eq!(pixels.len(), 1);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_read_urf_headers() {
+        let h: [u8; URF_HEADER_LEN] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= h.len());
+        let _ = parse_urf_page_header(&h[..len]);
+    }
+
+    #[kani::proof]
+    fn prove_read_pwg_headers() {
+        let mut h = [0u8; PWG_HEADER_LEN];
+        let hdr_fields_a: [u8; 12] = kani::any();
+        h[272..284].copy_from_slice(&hdr_fields_a);
+        let hdr_fields_b: [u8; 12] = kani::any();
+        h[368..380].copy_from_slice(&hdr_fields_b);
+        let hdr_fields_c: [u8; 20] = kani::any();
+        h[384..404].copy_from_slice(&hdr_fields_c);
+        let hdr_fields_d: [u8; 4] = kani::any();
+        h[484..488].copy_from_slice(&hdr_fields_d);
+        let len: usize = kani::any();
+        kani::assume(len <= h.len());
+        let _ = parse_pwg_page_header(&h[..len]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn prove_pwg_prefix_truncation() {
+        let pwg_short: [u8; 12] = kani::any();
+        let plen: usize = kani::any();
+        kani::assume(plen <= pwg_short.len());
+        let res = read_pwg(&pwg_short[..plen], 64);
+        assert!(res.is_err() || plen == 4);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn prove_urf_prefix_truncation() {
+        let urf_short: [u8; 16] = kani::any();
+        let ulen: usize = kani::any();
+        kani::assume(ulen <= urf_short.len());
+        let _ = read_urf(&urf_short[..ulen], 64);
+    }
+
+    #[kani::proof]
+    fn prove_dimension_arithmetic() {
+        let width: u32 = kani::any();
+        let height: u32 = kani::any();
+        let dpi_x: u32 = kani::any();
+        let dpi_y: u32 = kani::any();
+        let is_rgb: bool = kani::any();
+        let color = if is_rgb { ColorSpace::SRgb8 } else { ColorSpace::SGray8 };
+        let h = PageHeader {
+            width,
+            height,
+            dpi: (dpi_x, dpi_y),
+            color,
+            duplex: Duplex::Simplex,
+            quality: 0,
+            media_name: String::new(),
+            media_type: String::new(),
+            total_pages: 0,
+            transform: (1, 1),
+        };
+        let _ = h.bytes_per_line();
+        let _ = h.size_pt();
+        let _ = pwg_header(&h);
+        let _ = urf_header(&h);
     }
 }

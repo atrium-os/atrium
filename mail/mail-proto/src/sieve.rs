@@ -60,6 +60,24 @@ fn more<T>() -> Result<Got<T>, DecodeError> {
     Ok(Got::More)
 }
 
+fn parse_sieve_literal_len(inner: &[u8]) -> Result<usize, DecodeError> {
+    let digits = inner.strip_suffix(b"+").unwrap_or(inner);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(DecodeError::Malformed("a literal's length".into()));
+    }
+    let mut n: usize = 0;
+    for &d in digits {
+        n = n
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((d - b'0') as usize))
+            .ok_or(DecodeError::TooLong)?;
+        if n > RESPONSE_MAX {
+            return Err(DecodeError::TooLong);
+        }
+    }
+    Ok(n)
+}
+
 /// One line of items from `b[at..]`: the items and where the next line
 /// starts.
 fn line(b: &[u8], mut at: usize) -> Result<Got<Vec<Item>>, DecodeError> {
@@ -108,21 +126,21 @@ fn line(b: &[u8], mut at: usize) -> Result<Got<Vec<Item>>, DecodeError> {
                     None if b.len() - at > 16 => return Err(DecodeError::Malformed("a literal's length".into())),
                     None => return more(),
                 };
-                let n: usize = std::str::from_utf8(&b[at + 1..end]).ok().map(|s| s.trim_end_matches('+')).and_then(|s| s.parse().ok()).ok_or_else(|| DecodeError::Malformed("a literal's length".into()))?;
-                if n > RESPONSE_MAX {
-                    return Err(DecodeError::TooLong);
-                }
+                let n = parse_sieve_literal_len(&b[at + 1..end])?;
                 let start = match (b.get(end + 1), b.get(end + 2)) {
                     (Some(b'\r'), Some(b'\n')) => end + 3,
                     (Some(b'\n'), _) => end + 2,
                     (None, _) | (Some(b'\r'), None) => return more(),
                     _ => return Err(DecodeError::Malformed("a literal without its line break".into())),
                 };
-                if b.len() < start + n {
+                let Some(end_lit) = start.checked_add(n) else {
+                    return Err(DecodeError::TooLong);
+                };
+                if b.len() < end_lit {
                     return more();
                 }
-                items.push(Item::Str(String::from_utf8_lossy(&b[start..start + n]).into_owned()));
-                at = start + n;
+                items.push(Item::Str(String::from_utf8_lossy(&b[start..end_lit]).into_owned()));
+                at = end_lit;
             }
             Some(b'(') => {
                 // A response code: kept as written, quoted strings and all.
@@ -182,14 +200,21 @@ impl Decoder {
 
     /// The next whole response, if one has come.
     pub fn next(&mut self) -> Option<Result<Response, DecodeError>> {
+        self.next_with_max(RESPONSE_MAX)
+    }
+
+    fn next_with_max(&mut self, max_response: usize) -> Option<Result<Response, DecodeError>> {
         let mut at = 0;
         let mut lines = Vec::new();
         loop {
             match line(&self.buf, at) {
                 Err(e) => return Some(Err(e)),
-                Ok(Got::More) if self.buf.len() > RESPONSE_MAX => return Some(Err(DecodeError::TooLong)),
+                Ok(Got::More) if self.buf.len() > max_response => return Some(Err(DecodeError::TooLong)),
                 Ok(Got::More) => return None,
                 Ok(Got::Done(items, next)) => {
+                    if next > max_response {
+                        return Some(Err(DecodeError::TooLong));
+                    }
                     at = next;
                     if let Some(status) = status_of(&items) {
                         let mut rest = items.into_iter().skip(1).peekable();
@@ -267,7 +292,11 @@ pub fn quoted(s: &str) -> String {
 }
 
 fn name_ok(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
+    !name.is_empty()
+        && name.len() <= 128
+        && !name
+            .chars()
+            .any(|c| c.is_ascii_control() || ('\u{0080}'..='\u{009F}').contains(&c))
 }
 
 pub fn listscripts() -> Vec<u8> {
@@ -287,7 +316,15 @@ pub fn putscript(name: &str, script: &[u8]) -> Option<Vec<u8>> {
 
 /// Read script `name` back: its text comes as the response's one line.
 pub fn getscript(name: &str) -> Option<Vec<u8>> {
-    name_ok(name).then(|| format!("GETSCRIPT {}\r\n", quoted(name)).into_bytes())
+    if !name_ok(name) {
+        return None;
+    }
+    let q = quoted(name);
+    let mut b = Vec::with_capacity(12 + q.len());
+    b.extend_from_slice(b"GETSCRIPT ");
+    b.extend_from_slice(q.as_bytes());
+    b.extend_from_slice(b"\r\n");
+    Some(b)
 }
 
 /// The text from a `GETSCRIPT` answer.
@@ -296,7 +333,15 @@ pub fn script_text(r: &Response) -> Option<&str> {
 }
 
 pub fn setactive(name: &str) -> Option<Vec<u8>> {
-    name_ok(name).then(|| format!("SETACTIVE {}\r\n", quoted(name)).into_bytes())
+    if !name_ok(name) {
+        return None;
+    }
+    let q = quoted(name);
+    let mut b = Vec::with_capacity(12 + q.len());
+    b.extend_from_slice(b"SETACTIVE ");
+    b.extend_from_slice(q.as_bytes());
+    b.extend_from_slice(b"\r\n");
+    Some(b)
 }
 
 pub fn logout() -> Vec<u8> {
@@ -351,5 +396,67 @@ mod tests {
         let mut d = Decoder::default();
         d.feed(b"\"a\rb\"\r\n");
         assert!(matches!(d.next(), Some(Err(DecodeError::Malformed(_)))));
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn oversized_completed_response_is_rejected() {
+        let mut d = Decoder::default();
+        let mut msg = format!("{{{RESPONSE_MAX}}}\r\n").into_bytes();
+        msg.extend(std::iter::repeat_n(b'a', RESPONSE_MAX));
+        msg.extend_from_slice(b"\r\nOK\r\n");
+        d.feed(&msg);
+        assert_eq!(d.next(), Some(Err(DecodeError::TooLong)));
+    }
+
+    #[test]
+    fn oversized_completed_response_is_rejected_under_bound() {
+        let mut d = Decoder::default();
+        d.feed(b"{64}\r\n");
+        d.feed(&[b'a'; 64]);
+        d.feed(b"\r\nOK\r\n");
+        assert_eq!(d.next_with_max(64), Some(Err(DecodeError::TooLong)));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn sieve_literal_len_bounds_and_no_panic() {
+        let raw: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(n) = parse_sieve_literal_len(&raw[..len]) {
+            assert!(n <= RESPONSE_MAX);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn sieve_oversized_literal_len_rejected() {
+        let d0: u8 = kani::any();
+        kani::assume((b'2'..=b'9').contains(&d0));
+        let inner = [d0, b'0', b'0', b'0', b'0', b'0', b'0'];
+        assert_eq!(parse_sieve_literal_len(&inner), Err(DecodeError::TooLong));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn sieve_name_ok_no_panic_and_rejects_empty_or_control() {
+        let raw: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        kani::assume(raw[..len].iter().all(|b| b.is_ascii()));
+        // SAFETY: every byte in `raw[..len]` is ASCII (< 0x80), which is valid UTF-8.
+        let name = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let ok = name_ok(name);
+        if len == 0 || (0..len).any(|i| raw[i] < 0x20 || raw[i] == 0x7f) {
+            assert!(!ok);
+        } else {
+            assert!(ok);
+        }
     }
 }

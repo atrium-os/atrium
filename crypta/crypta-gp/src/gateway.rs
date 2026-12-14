@@ -99,8 +99,7 @@ impl Session {
     }
 
     pub fn restore(raw: &str) -> Option<Self> {
-        let [version, cookie, user, portal, domain, ip] =
-            raw.split('\n').collect::<Vec<_>>().try_into().ok()?;
+        let [version, cookie, user, portal, domain, ip] = parse_session_lines(raw)?;
         if version != "gp1" {
             return None;
         }
@@ -415,27 +414,64 @@ fn attr(attrs: &[(String, String)], key: &str) -> Option<String> {
     attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
 }
 
+fn find_ascii_byte(s: &str, needle: u8) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_session_lines(raw: &str) -> Option<[&str; 6]> {
+    let mut out = [""; 6];
+    let mut rest = raw;
+    let mut idx = 0;
+    while idx < 5 {
+        let nl = find_ascii_byte(rest, b'\n')?;
+        out[idx] = &rest[..nl];
+        rest = &rest[nl + 1..];
+        idx += 1;
+    }
+    if find_ascii_byte(rest, b'\n').is_some() {
+        return None;
+    }
+    out[5] = rest;
+    Some(out)
+}
+
+fn parse_html_entity(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let n = name
+                .strip_prefix("#x")
+                .or_else(|| name.strip_prefix("#X"))
+                .map(|h| u32::from_str_radix(h, 16))
+                .or_else(|| name.strip_prefix('#').map(str::parse::<u32>))?
+                .ok()?;
+            char::from_u32(n)
+        }
+    }
+}
+
 /// The character references a form's attribute may carry.
 fn entities(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(at) = rest.find('&') {
+    while let Some(at) = find_ascii_byte(rest, b'&') {
         out.push_str(&rest[..at]);
         rest = &rest[at + 1..];
-        let end = rest.find(';').filter(|&e| e <= 10)?;
+        let end = find_ascii_byte(rest, b';').filter(|&e| e <= 10)?;
         let name = &rest[..end];
-        let c = match name {
-            "amp" => '&',
-            "lt" => '<',
-            "gt" => '>',
-            "quot" => '"',
-            "apos" => '\'',
-            _ => {
-                let n = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")).map(|h| u32::from_str_radix(h, 16))
-                    .or_else(|| name.strip_prefix('#').map(str::parse::<u32>))?.ok()?;
-                char::from_u32(n)?
-            }
-        };
+        let c = parse_html_entity(name)?;
         out.push(c);
         rest = &rest[end + 1..];
     }
@@ -458,15 +494,28 @@ fn form_encode(fields: &[(String, String)]) -> String {
     fields.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&")
 }
 
+fn encode_base64url_chunk(c: &[u8], buf: &mut [u8; 4]) -> usize {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let n = (u32::from(c[0]) << 16)
+        | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+        | u32::from(*c.get(2).unwrap_or(&0));
+    let len = c.len() + 1;
+    let mut k = 0;
+    while k < len {
+        buf[k] = A[(n >> (18 - 6 * k)) as usize & 63];
+        k += 1;
+    }
+    len
+}
+
 /// Base64url without padding (RFC 4648 §5).
 fn base64url(b: &[u8]) -> String {
-    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    let mut buf = [0u8; 4];
     for c in b.chunks(3) {
-        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
-        for k in 0..=c.len() {
-            out.push(A[(n >> (18 - 6 * k)) as usize & 63] as char);
-        }
+        let len = encode_base64url_chunk(c, &mut buf);
+        // SAFETY: `encode_base64url_chunk` writes only ASCII bytes from `A`.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[..len]) });
     }
     out
 }
@@ -517,17 +566,34 @@ impl SamlKind {
     }
 }
 
-/// The token as Arca's courier files it: `<kind>\n<saml-username>\n<token>`.
-pub fn saml_token(v: &[u8]) -> Result<(SamlKind, String, Zeroizing<String>)> {
+fn validate_saml_user_and_token(after_kind: &str) -> Result<(&str, &str)> {
+    let nl2 = find_ascii_byte(after_kind, b'\n').ok_or("invalid GlobalProtect SAML token")?;
+    let user = &after_kind[..nl2];
+    if user.is_empty() || user.len() > 256 {
+        return Err("the GlobalProtect SAML answer names no user");
+    }
+    let token = &after_kind[nl2 + 1..];
+    if token.is_empty() || find_ascii_byte(token, b'\n').is_some() {
+        return Err("invalid GlobalProtect SAML token");
+    }
+    Ok((user, token))
+}
+
+fn parse_saml_token_parts(v: &[u8]) -> Result<(SamlKind, &str, &str)> {
     let text = std::str::from_utf8(v).map_err(|_| "invalid GlobalProtect SAML token")?;
-    let mut parts = text.splitn(3, '\n');
-    let kind = match parts.next() {
-        Some("prelogin-cookie") => SamlKind::PreloginCookie,
-        Some("portal-userauthcookie") => SamlKind::PortalUserAuthCookie,
+    let nl1 = find_ascii_byte(text, b'\n').ok_or("the GlobalProtect SAML answer names no user")?;
+    let kind = match &text[..nl1] {
+        "prelogin-cookie" => SamlKind::PreloginCookie,
+        "portal-userauthcookie" => SamlKind::PortalUserAuthCookie,
         _ => return Err("invalid GlobalProtect SAML token"),
     };
-    let user = parts.next().filter(|u| !u.is_empty() && u.len() <= 256).ok_or("the GlobalProtect SAML answer names no user")?;
-    let token = parts.next().filter(|t| !t.is_empty() && !t.contains('\n')).ok_or("invalid GlobalProtect SAML token")?;
+    let (user, token) = validate_saml_user_and_token(&text[nl1 + 1..])?;
+    Ok((kind, user, token))
+}
+
+/// The token as Arca's courier files it: `<kind>\n<saml-username>\n<token>`.
+pub fn saml_token(v: &[u8]) -> Result<(SamlKind, String, Zeroizing<String>)> {
+    let (kind, user, token) = parse_saml_token_parts(v)?;
     Ok((kind, user.to_string(), Zeroizing::new(token.to_string())))
 }
 
@@ -549,6 +615,13 @@ pub fn saml_sign_in(host: &str, computer: &str, user: &str, kind: SamlKind, toke
         ("os-version", "Atrium"),
         ("clientgpversion", "Atrium"),
     ])
+}
+
+fn is_valid_challenge_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 512
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.~+/=".contains(&b))
 }
 
 /// Read the challenge token from the fixed wire envelopes. The gateway
@@ -614,12 +687,7 @@ pub fn challenge(bytes: &[u8]) -> Result<Option<&str>> {
         first
     };
     token
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 512
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.~+/=".contains(&b))
-        })
+        .filter(|s| is_valid_challenge_token(s))
         .map(Some)
         .ok_or("invalid GlobalProtect challenge token")
 }
@@ -828,12 +896,11 @@ fn esp_config(root: &Element) -> Option<EspConfig> {
     })
 }
 
-fn hex_key<const N: usize>(esp: &Element, field: &str) -> Option<Zeroizing<[u8; N]>> {
-    let key = unique(esp, field).ok()??;
-    if scalar(key, "bits").ok()??.parse::<usize>().ok()? != N * 8 {
+fn decode_hex_key<const N: usize>(bits: &str, val: &str) -> Option<Zeroizing<[u8; N]>> {
+    if bits.parse::<usize>().ok()? != N * 8 {
         return None;
     }
-    let encoded = scalar(key, "val").ok()??.as_bytes();
+    let encoded = val.as_bytes();
     if encoded.len() != N * 2 {
         return None;
     }
@@ -843,6 +910,32 @@ fn hex_key<const N: usize>(esp: &Element, field: &str) -> Option<Zeroizing<[u8; 
             (char::from(pair[0]).to_digit(16)? * 16 + char::from(pair[1]).to_digit(16)?) as u8;
     }
     Some(out)
+}
+
+fn hex_key<const N: usize>(esp: &Element, field: &str) -> Option<Zeroizing<[u8; N]>> {
+    let key = unique(esp, field).ok()??;
+    decode_hex_key(scalar(key, "bits").ok()??, scalar(key, "val").ok()??)
+}
+
+fn parse_mtu_value(raw: Option<&str>, fallback_mtu: u16) -> Result<u16> {
+    let mtu = match raw {
+        None | Some("0") => fallback_mtu,
+        Some(mtu) => mtu
+            .parse::<u16>()
+            .map_err(|_| "invalid GlobalProtect MTU")?,
+    };
+    Ok(mtu.clamp(1280, 1500))
+}
+
+fn parse_timeout_duration(raw: Option<&str>) -> Result<Duration> {
+    let timeout = match raw {
+        None | Some("0") => 3600,
+        Some(seconds) => seconds
+            .parse::<u64>()
+            .map_err(|_| "invalid GlobalProtect timeout")?,
+    };
+    // Refresh before the gateway expires the TLS tunnel.
+    Ok(Duration::from_secs(timeout.clamp(15, 86400) * 9 / 10))
 }
 
 fn proposal(root: &Element, fallback_mtu: u16) -> Result<Config> {
@@ -877,13 +970,7 @@ fn proposal(root: &Element, fallback_mtu: u16) -> Result<Config> {
     if mask != crypta_proto::net::mask(prefix) {
         return Err("non-contiguous GlobalProtect netmask");
     }
-    let mtu = match scalar(root, "mtu")? {
-        None | Some("0") => fallback_mtu,
-        Some(mtu) => mtu
-            .parse::<u16>()
-            .map_err(|_| "invalid GlobalProtect MTU")?,
-    }
-    .clamp(1280, 1500);
+    let mtu = parse_mtu_value(scalar(root, "mtu")?, fallback_mtu)?;
     let includes = entries(root, "access-routes", 1024)?
         .into_iter()
         .map(Prefix4::parse)
@@ -904,14 +991,7 @@ fn proposal(root: &Element, fallback_mtu: u16) -> Result<Config> {
     if domains.iter().any(|domain| domain.len() > 253) {
         return Err("GlobalProtect DNS suffix is too long");
     }
-    let timeout = match scalar(root, "timeout")? {
-        None | Some("0") => 3600,
-        Some(seconds) => seconds
-            .parse::<u64>()
-            .map_err(|_| "invalid GlobalProtect timeout")?,
-    };
-    // Refresh before the gateway expires the TLS tunnel.
-    let renew_after = Duration::from_secs(timeout.clamp(15, 86400) * 9 / 10);
+    let renew_after = parse_timeout_duration(scalar(root, "timeout")?)?;
     Ok(Config {
         esp: esp_config(root),
         renew_after,
@@ -1089,15 +1169,19 @@ pub fn hip_check(bytes: &[u8]) -> Result<bool> {
     Err("unrecognized GlobalProtect HIP check")
 }
 
-pub fn hip_interval(bytes: &[u8]) -> Result<Duration> {
-    let root = document(bytes)?;
-    let seconds = match scalar(&root, "hip-report-interval")? {
+fn parse_hip_interval_value(raw: Option<&str>) -> Result<Duration> {
+    let seconds = match raw {
         Some(value) => value
             .parse::<u64>()
             .map_err(|_| "invalid GlobalProtect HIP interval")?,
         None => 600,
     };
     Ok(Duration::from_secs(seconds.clamp(5, 3600)))
+}
+
+pub fn hip_interval(bytes: &[u8]) -> Result<Duration> {
+    let root = document(bytes)?;
+    parse_hip_interval_value(scalar(&root, "hip-report-interval")?)
 }
 
 pub fn hip_accepted(bytes: &[u8]) -> Result<()> {
@@ -1402,5 +1486,141 @@ thisForm.inputStr.value = getValue();"#;
             hip_check(b"<response><hip-report-needed>yes</hip-report-needed></response>")
                 == Ok(true)
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_gateway_base64_no_panic() {
+        let raw: [u8; 4] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let _ = base64(s);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_gateway_base64url_no_panic() {
+        let data: [u8; 3] = kani::any();
+        let dlen: usize = kani::any();
+        kani::assume((1..=3).contains(&dlen));
+        let mut buf = [0u8; 4];
+        let out_len = encode_base64url_chunk(&data[..dlen], &mut buf);
+        assert_eq!(out_len, dlen + 1);
+        let mut i = 0;
+        while i < out_len {
+            let b = buf[i];
+            assert!(b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            i += 1;
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_gateway_html_entity_no_panic() {
+        let raw: [u8; 8] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let _ = parse_html_entity(s);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_gateway_saml_token_parts_no_panic() {
+        let raw: [u8; 6] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if let Ok((user, token)) = validate_saml_user_and_token(s) {
+            assert!(!user.is_empty() && user.len() <= 256);
+            assert!(!token.is_empty() && find_ascii_byte(token, b'\n').is_none());
+        }
+        let _ = parse_saml_token_parts(&raw[..len]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_gateway_session_lines_no_panic() {
+        let raw: [u8; 16] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let _ = parse_session_lines(s);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_gateway_challenge_token_no_panic() {
+        let raw: [u8; 8] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if is_valid_challenge_token(s) {
+            assert!(!s.is_empty() && s.len() <= 512);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_gateway_config_and_hip_helpers_no_panic() {
+        let raw: [u8; 6] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+
+        let fallback_mtu: u16 = kani::any();
+        if let Ok(mtu) = parse_mtu_value(Some(s), fallback_mtu) {
+            assert!(mtu >= 1280 && mtu <= 1500);
+        }
+        if let Ok(d) = parse_timeout_duration(Some(s)) {
+            assert!(d >= Duration::from_secs(13) && d <= Duration::from_secs(77760));
+        }
+        if let Ok(d) = parse_hip_interval_value(Some(s)) {
+            assert!(d >= Duration::from_secs(5) && d <= Duration::from_secs(3600));
+        }
+
+        let bits: [u8; 2] = kani::any();
+        for &b in &bits {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: all bytes are < 0x80.
+        let bits_s = unsafe { std::str::from_utf8_unchecked(&bits) };
+        let val: [u8; 4] = kani::any();
+        for &b in &val {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: all bytes are < 0x80.
+        let val_s = unsafe { std::str::from_utf8_unchecked(&val) };
+        let _ = decode_hex_key::<2>(bits_s, val_s);
     }
 }

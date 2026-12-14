@@ -56,27 +56,27 @@ impl ReplyDecoder {
             }
             let line = String::from_utf8_lossy(&raw);
             let line = line.trim_end_matches(['\r', '\n']);
-            let b = line.as_bytes();
-            if b.len() < 3 || !b[..3].iter().all(u8::is_ascii_digit) {
-                return Some(Err(Error::Syntax));
-            }
-            let code: u16 = line[..3].parse().unwrap();
-            if !(200..600).contains(&code) {
-                return Some(Err(Error::Syntax));
-            }
+            let (code, sep, rest) = match parse_reply_line_slices(line) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let text: String = rest.chars().filter(|&c| !is_control_char(c)).collect();
             if self.code.is_some_and(|c| c != code) {
                 return Some(Err(Error::Syntax));
             }
             self.code = Some(code);
-            let sep = b.get(3).copied();
-            let text: String = line.get(4..).unwrap_or("").chars().filter(|c| !c.is_control()).collect();
-            if self.lines.len() >= MAX_LINES {
-                return Some(Err(Error::TooLong));
-            }
-            self.lines.push(text);
             match sep {
-                Some(b'-') => continue,
+                Some(b'-') => {
+                    if self.lines.len() >= MAX_LINES {
+                        return Some(Err(Error::TooLong));
+                    }
+                    self.lines.push(text);
+                }
                 None | Some(b' ') => {
+                    if self.lines.len() >= MAX_LINES {
+                        return Some(Err(Error::TooLong));
+                    }
+                    self.lines.push(text);
                     let r = Reply { code, lines: std::mem::take(&mut self.lines) };
                     self.code = None;
                     return Some(Ok(r));
@@ -85,6 +85,24 @@ impl ReplyDecoder {
             }
         }
     }
+}
+
+fn is_control_char(c: char) -> bool {
+    c.is_ascii_control() || ('\u{0080}'..='\u{009F}').contains(&c)
+}
+
+fn parse_reply_line_slices(line: &str) -> Result<(u16, Option<u8>, &str), Error> {
+    let b = line.as_bytes();
+    if b.len() < 3 || !b[..3].iter().all(u8::is_ascii_digit) {
+        return Err(Error::Syntax);
+    }
+    let code: u16 = (b[0] - b'0') as u16 * 100 + (b[1] - b'0') as u16 * 10 + (b[2] - b'0') as u16;
+    if !(200..600).contains(&code) {
+        return Err(Error::Syntax);
+    }
+    let sep = b.get(3).copied();
+    let rest = line.get(4..).unwrap_or("");
+    Ok((code, sep, rest))
 }
 
 /// What the server offers, from its EHLO reply.
@@ -287,10 +305,43 @@ impl Submission {
     }
 }
 
+fn dot_stuffed_len(m: &[u8]) -> usize {
+    let mut len = 0usize;
+    let mut at_line_start = true;
+    let mut i = 0;
+    while i < m.len() {
+        let c = m[i];
+        if at_line_start && c == b'.' {
+            len += 1;
+        }
+        match c {
+            b'\r' if m.get(i + 1) == Some(&b'\n') => {
+                len += 2;
+                i += 2;
+                at_line_start = true;
+                continue;
+            }
+            b'\r' | b'\n' => {
+                len += 2;
+                at_line_start = true;
+            }
+            _ => {
+                len += 1;
+                at_line_start = false;
+            }
+        }
+        i += 1;
+    }
+    if !at_line_start {
+        len += 2;
+    }
+    len + 3
+}
+
 /// CRLF line ends, a leading dot doubled, and the final `.` line
 /// (RFC 5321 §4.5.2).
 pub fn dot_stuff(m: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(m.len() + m.len() / 50 + 5);
+    let mut out = Vec::with_capacity(dot_stuffed_len(m));
     let mut at_line_start = true;
     let mut i = 0;
     while i < m.len() {
@@ -321,4 +372,81 @@ pub fn dot_stuff(m: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(b".\r\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_decoder_handles_multibyte_utf8_at_sep_without_panic() {
+        let mut d = ReplyDecoder::default();
+        // Byte 3 starts a 2-byte UTF-8 sequence 'é' (0xC3 0xA9), so byte 4 is not a char boundary.
+        d.feed("250é\r\n".as_bytes());
+        assert_eq!(d.next(), Some(Err(Error::Syntax)));
+    }
+
+    #[test]
+    fn reply_decoder_parses_multiline_and_status() {
+        let mut d = ReplyDecoder::default();
+        d.feed(b"250-smtp.example\r\n250-SIZE 1024\r\n250 SMTPUTF8\r\n");
+        let r = d.next().unwrap().unwrap();
+        assert!(r.positive());
+        assert!(!r.transient());
+        let caps = Caps::from_ehlo(&r);
+        assert_eq!(caps.size, Some(1024));
+        assert!(caps.smtputf8);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn smtp_parse_reply_line_utf8_and_bounds_no_panic() {
+        let mut buf = [0u8; 6];
+        let mut idx = 0;
+        if kani::any() {
+            buf[idx] = if kani::any() { b'2' } else { b'6' };
+            idx += 1;
+        }
+        if kani::any() {
+            buf[idx] = if kani::any() { b'5' } else { b'x' };
+            idx += 1;
+        }
+        if kani::any() {
+            buf[idx] = b'0';
+            idx += 1;
+        }
+        if kani::any() {
+            if kani::any() {
+                buf[idx] = b' ';
+                idx += 1;
+            } else {
+                // 2-byte UTF-8 'é' right at index 3 so byte 4 is mid-character.
+                buf[idx] = 0xC3;
+                buf[idx + 1] = 0xA9;
+                idx += 2;
+            }
+        }
+        // SAFETY: only ASCII bytes and valid 2-byte UTF-8 sequence [0xC3, 0xA9] are written.
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..idx]) };
+        if let Ok((code, _sep, rest)) = parse_reply_line_slices(s) {
+            assert!((200..600).contains(&code));
+            assert!(rest.len() <= s.len());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn smtp_dot_stuffed_len_bounds_and_no_panic() {
+        let raw: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let out_len = dot_stuffed_len(&raw[..len]);
+        assert!(out_len >= len + 3);
+        assert!(out_len <= 2 * len + 5);
+    }
 }

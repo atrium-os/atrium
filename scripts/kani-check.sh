@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 30
+    gate_begin kani 48
 else
     RUN_VAAHANA=1
-    gate_begin kani 32
+    gate_begin kani 50
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -149,5 +149,50 @@ run_kani_crate \
     "atrium-devevents" \
     "$ROOT/atrium-devevents/Cargo.toml" \
     9
+
+run_kani_crate \
+    "prelum-dnssd" \
+    "$ROOT/prelum/prelum-dnssd/Cargo.toml" \
+    11
+
+run_kani_crate \
+    "prelum-raster" \
+    "$ROOT/prelum/prelum-raster/Cargo.toml" \
+    12
+
+run_kani_crate \
+    "vinculum-sdp" \
+    "$ROOT/vinculum/vinculum-sdp/Cargo.toml" \
+    8
+
+run_kani_crate \
+    "vinculum-gatt" \
+    "$ROOT/vinculum/vinculum-gatt/Cargo.toml" \
+    5
+
+run_kani_crate \
+    "crypta-ac" \
+    "$ROOT/crypta/crypta-ac/Cargo.toml" \
+    11
+
+run_kani_crate \
+    "crypta-gp" \
+    "$ROOT/crypta/crypta-gp/Cargo.toml" \
+    12
+
+run_kani_crate \
+    "mail-proto" \
+    "$ROOT/mail/mail-proto/Cargo.toml" \
+    9
+
+run_kani_crate \
+    "portcullis-sig" \
+    "$ROOT/portcullis/portcullis-sig/Cargo.toml" \
+    3
+
+run_kani_crate \
+    "portcullis-trust" \
+    "$ROOT/portcullis/portcullis-trust/Cargo.toml" \
+    4
 
 gate_end

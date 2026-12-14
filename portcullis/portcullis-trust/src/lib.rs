@@ -114,19 +114,13 @@ impl Trust {
         let require_signatures = match std::fs::read_to_string(config) {
             // Absent is the documented default: a machine with no trust
             // configuration behaves as it always has.
-            Err(_) => false,
-            Ok(text) => match text.parse::<toml::Value>() {
-                Ok(v) => v.get("require_signatures").and_then(|b| b.as_bool()).unwrap_or(false),
-                // ★ FAIL CLOSED. A security setting whose file cannot be parsed
-                // is an operator error, and guessing "permissive" would turn a
-                // typo into an open door — silently, since the machine would
-                // keep launching exactly as before.
-                Err(e) => {
-                    eprintln!("portcullis: {} is malformed ({e}); \
-                               REQUIRING signatures until it is fixed", config.display());
-                    true
-                }
-            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                eprintln!("portcullis: {} cannot be read ({e}); \
+                           REQUIRING signatures until it is fixed", config.display());
+                true
+            }
+            Ok(text) => parse_trust_config(&text, Some(config)),
         };
         Trust { publishers_dir, require_signatures, dev_dir: PathBuf::from(DEV_PUBLISHER_DIR),
                 opifex_state: PathBuf::from(OPIFEX_STATE) }
@@ -190,47 +184,68 @@ impl Trust {
                 None => manifest_signature(&tree.join("atrium.toml.sig")),
             }
         };
-        // ★ A dev bundle: the machine's dev key alone, never unsigned.
-        if tree.file_name().and_then(|n| n.to_str()).is_some_and(is_dev) {
-            let key = std::fs::read_to_string(self.dev_dir.join("public.pem"))
-                .map_err(|_| "a dev build, and this machine has no dev publisher".to_string())?;
-            let sig = sig_bytes();
-            return portcullis_sig::verify_trusted_publisher(manifest_text.as_bytes(), &sig, &[key])
-                .map(Some)
-                .map_err(|e| format!("a dev build not signed by this machine's dev publisher ({e:?})"));
-        }
-        // ★ An app from a third-party catalog: its publisher's keys in that
-        // catalog alone, never unsigned (opifex.md §6.5, C7).
-        if let Some(app_id) = tree.file_name().and_then(|n| n.to_str()) {
-            if let Some(keys) = self.catalog_publisher_keys(app_id)? {
+        let app_id = tree.file_name().and_then(|n| n.to_str());
+        let is_dev_app = app_id.is_some_and(is_dev);
+        let catalog_keys = if !is_dev_app {
+            match app_id {
+                Some(id) => self.catalog_publisher_keys(id)?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let publishers = if !is_dev_app && catalog_keys.is_none() {
+            let dir = self.publishers_dir.to_str().ok_or_else(|| "invalid publisher directory".to_string())?;
+            load_trusted_publishers(dir)
+        } else {
+            Vec::new()
+        };
+        match select_trust_lane(
+            is_dev_app,
+            catalog_keys.is_some(),
+            !publishers.is_empty(),
+            self.require_signatures,
+            demand,
+        ) {
+            // ★ A dev bundle: the machine's dev key alone, never unsigned.
+            TrustLane::DevOnly => {
+                let key = std::fs::read_to_string(self.dev_dir.join("public.pem"))
+                    .map_err(|_| "a dev build, and this machine has no dev publisher".to_string())?;
                 let sig = sig_bytes();
-                return portcullis_sig::verify_trusted_publisher(manifest_text.as_bytes(), &sig, &keys)
+                portcullis_sig::verify_trusted_publisher(manifest_text.as_bytes(), &sig, &[key])
                     .map(Some)
-                    .map_err(|e| format!("{app_id}: not signed by its catalog publisher's key ({e:?})"));
+                    .map_err(|e| format!("a dev build not signed by this machine's dev publisher ({e:?})"))
+            }
+            // ★ An app from a third-party catalog: its publisher's keys in that
+            // catalog alone, never unsigned (opifex.md §6.5, C7).
+            TrustLane::CatalogOnly => {
+                let id = app_id.unwrap_or_default();
+                let keys = catalog_keys.unwrap_or_default();
+                let sig = sig_bytes();
+                portcullis_sig::verify_trusted_publisher(manifest_text.as_bytes(), &sig, &keys)
+                    .map(Some)
+                    .map_err(|e| format!("{id}: not signed by its catalog publisher's key ({e:?})"))
+            }
+            TrustLane::RefuseUnconfigured => Err(format!(
+                "manifest trust is required but not configured: no publisher keys in {}",
+                self.publishers_dir.display())),
+            TrustLane::AllowUnsigned => {
+                eprintln!(
+                    "portcullisd: WARNING manifest trust not configured ({} empty); allowing UNSIGNED {}",
+                    self.publishers_dir.display(), tree.display());
+                Ok(None)
+            }
+            TrustLane::SystemPublishers => {
+                let sig = sig_bytes();
+                portcullis_sig::verify_trusted_publisher(manifest_text.as_bytes(), &sig, &publishers)
+                    .map(|id| {
+                        eprintln!("portcullis: {} manifest signature verified (trusted publisher)",
+                                  tree.display());
+                        Some(id)
+                    })
+                    .map_err(|e| format!("manifest not signed by a trusted publisher ({e:?})"))
             }
         }
-        let publishers = load_trusted_publishers(
-            self.publishers_dir.to_str().unwrap_or(PUBLISHERS_DIR));
-        if publishers.is_empty() {
-            let demanded = self.require_signatures || demand == Demand::Required;
-            if demanded {
-                return Err(format!(
-                    "manifest trust is required but not configured: no publisher keys in {}",
-                    self.publishers_dir.display()));
-            }
-            eprintln!(
-                "portcullisd: WARNING manifest trust not configured ({} empty); allowing UNSIGNED {}",
-                self.publishers_dir.display(), tree.display());
-            return Ok(None);
-        }
-        let sig = sig_bytes();
-        portcullis_sig::verify_trusted_publisher(manifest_text.as_bytes(), &sig, &publishers)
-            .map(|id| {
-                eprintln!("portcullis: {} manifest signature verified (trusted publisher)",
-                          tree.display());
-                Some(id)
-            })
-            .map_err(|e| format!("manifest not signed by a trusted publisher ({e:?})"))
     }
 }
 
@@ -251,36 +266,134 @@ impl Trust {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("installed package records: {e}")),
         };
-        let installed: toml::Value = text.parse()
-            .map_err(|e| format!("{}/installed.toml is malformed ({e}); refusing catalog apps", self.opifex_state.display()))?;
-        let Some(rec) = installed.get("app").and_then(|a| a.as_array())
-            .and_then(|a| a.iter().find(|r| r.get("id").and_then(|v| v.as_str()) == Some(app_id))) else { return Ok(None) };
-        let field = |k: &str| rec.get(k).and_then(|v| v.as_str()).unwrap_or("");
-        let Some(slug) = field("source").strip_prefix("catalog:") else { return Ok(None) };
-        if slug.is_empty() || slug.contains('/') || slug.starts_with('.') {
-            return Err(format!("{app_id}: installed from {:?}, not a catalog this machine follows", field("source")));
-        }
-        let dir = self.opifex_state.join("catalogs").join(slug);
+        let Some((slug, want)) = parse_installed_catalog_entry(&text, app_id, &self.opifex_state.display().to_string())? else {
+            return Ok(None);
+        };
+        let dir = self.opifex_state.join("catalogs").join(&slug);
         if !dir.is_dir() {
             // The Atrium catalog (`catalog/`): its signers are the system's.
             return Ok(None);
         }
-        let local: toml::Value = std::fs::read_to_string(dir.join("catalog.toml"))
-            .map_err(|e| format!("{app_id}: catalog {slug}: {e}"))?
-            .parse().map_err(|e| format!("{app_id}: catalog {slug}: {e}"))?;
-        let want = field("publisher");
-        let p = local.get("publisher").and_then(|a| a.as_array())
-            .and_then(|a| a.iter().find(|p| !want.is_empty() && p.get("id").and_then(|v| v.as_str()) == Some(want)))
-            .ok_or_else(|| format!("{app_id}: its publisher {want:?} is no longer in catalog {slug}"))?;
-        let strs = |k: &str| p.get(k).and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default();
-        if !strs("prefixes").iter().any(|pre| !pre.is_empty() && app_id.starts_with(pre.as_str())) {
-            return Err(format!("{app_id}: not under a domain its publisher {want} proved in catalog {slug}"));
-        }
-        let mut keys: Vec<String> = p.get("key").and_then(|v| v.as_str()).map(String::from).into_iter().collect();
-        keys.extend(strs("past_keys"));
-        Ok(Some(keys))
+        let catalog_text = std::fs::read_to_string(dir.join("catalog.toml"))
+            .map_err(|e| format!("{app_id}: catalog {slug}: {e}"))?;
+        resolve_catalog_publisher_keys(&catalog_text, &slug, &want, app_id).map(Some)
     }
+}
+
+fn parse_trust_config(text: &str, config: Option<&Path>) -> bool {
+    let label = config.map(|p| p.display().to_string()).unwrap_or_else(|| TRUST_CONFIG.to_string());
+    match text.parse::<toml::Value>() {
+        Ok(v) => match v.get("require_signatures") {
+            None => false,
+            Some(b) => match b.as_bool() {
+                Some(flag) => flag,
+                // ★ FAIL CLOSED: a present non-boolean setting is malformed.
+                None => {
+                    eprintln!("portcullis: {label} has non-boolean require_signatures; \
+                               REQUIRING signatures until it is fixed");
+                    true
+                }
+            },
+        },
+        // ★ FAIL CLOSED. A security setting whose file cannot be parsed
+        // is an operator error, and guessing "permissive" would turn a
+        // typo into an open door — silently, since the machine would
+        // keep launching exactly as before.
+        Err(e) => {
+            eprintln!("portcullis: {label} is malformed ({e}); \
+                       REQUIRING signatures until it is fixed");
+            true
+        }
+    }
+}
+
+fn allows_unsigned(require_signatures: bool, demand: Demand, publishers_empty: bool) -> bool {
+    publishers_empty && !require_signatures && demand == Demand::PolicyDefault
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrustLane {
+    DevOnly,
+    CatalogOnly,
+    SystemPublishers,
+    AllowUnsigned,
+    RefuseUnconfigured,
+}
+
+fn select_trust_lane(
+    is_dev_app: bool,
+    has_catalog_keys: bool,
+    has_system_publishers: bool,
+    require_signatures: bool,
+    demand: Demand,
+) -> TrustLane {
+    if is_dev_app {
+        TrustLane::DevOnly
+    } else if has_catalog_keys {
+        TrustLane::CatalogOnly
+    } else if has_system_publishers {
+        TrustLane::SystemPublishers
+    } else if allows_unsigned(require_signatures, demand, true) {
+        TrustLane::AllowUnsigned
+    } else {
+        TrustLane::RefuseUnconfigured
+    }
+}
+
+fn valid_catalog_slug(slug: &str) -> bool {
+    let b = slug.as_bytes();
+    !b.is_empty() && !b.contains(&b'/') && !b.contains(&b'\\') && !b.starts_with(b".") && !b.windows(2).any(|w| w == b"..")
+}
+
+fn parse_installed_catalog_entry(
+    installed_toml: &str,
+    app_id: &str,
+    state_label: &str,
+) -> Result<Option<(String, String)>, String> {
+    let installed: toml::Value = installed_toml.parse()
+        .map_err(|e| format!("{state_label}/installed.toml is malformed ({e}); refusing catalog apps"))?;
+    let Some(rec) = installed.get("app").and_then(|a| a.as_array())
+        .and_then(|a| a.iter().find(|r| r.get("id").and_then(|v| v.as_str()) == Some(app_id))) else { return Ok(None) };
+    let field = |k: &str| rec.get(k).and_then(|v| v.as_str()).unwrap_or("");
+    let Some(slug) = field("source").strip_prefix("catalog:") else { return Ok(None) };
+    if !valid_catalog_slug(slug) {
+        return Err(format!("{app_id}: installed from {:?}, not a catalog this machine follows", field("source")));
+    }
+    Ok(Some((slug.to_string(), field("publisher").to_string())))
+}
+
+fn check_publisher_prefix_and_keys(
+    prefixes: &[&str],
+    app_id: &str,
+    key: Option<&str>,
+    past_keys: &[&str],
+) -> Option<Vec<String>> {
+    if !prefixes.iter().any(|pre| !pre.is_empty() && app_id.starts_with(pre)) {
+        return None;
+    }
+    let mut keys: Vec<String> = key.map(String::from).into_iter().collect();
+    keys.extend(past_keys.iter().map(|s| (*s).to_string()));
+    Some(keys)
+}
+
+fn resolve_catalog_publisher_keys(
+    catalog_toml: &str,
+    slug: &str,
+    want: &str,
+    app_id: &str,
+) -> Result<Vec<String>, String> {
+    let local: toml::Value = catalog_toml.parse()
+        .map_err(|e| format!("{app_id}: catalog {slug}: {e}"))?;
+    let p = local.get("publisher").and_then(|a| a.as_array())
+        .and_then(|a| a.iter().find(|p| !want.is_empty() && p.get("id").and_then(|v| v.as_str()) == Some(want)))
+        .ok_or_else(|| format!("{app_id}: its publisher {want:?} is no longer in catalog {slug}"))?;
+    let strs = |k: &str| p.get(k).and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>()).unwrap_or_default();
+    let prefixes = strs("prefixes");
+    let past_keys = strs("past_keys");
+    let key = p.get("key").and_then(|v| v.as_str());
+    check_publisher_prefix_and_keys(&prefixes, app_id, key, &past_keys)
+        .ok_or_else(|| format!("{app_id}: not under a domain its publisher {want} proved in catalog {slug}"))
 }
 
 /// Load every trusted-publisher public key (`*.pem`) from `dir`. Empty (missing
@@ -511,5 +624,137 @@ mod tests {
         t.verify(&tree, &text, Demand::PolicyDefault).expect("system publisher");
         let (tree, text) = app("org.side.load", &cur);
         t.verify(&tree, &text, Demand::PolicyDefault).expect_err("the catalog publisher's key isn't a system one");
+    }
+
+    #[test]
+    fn non_bool_require_signatures_fails_closed() {
+        let d = tmp();
+        let cfg = d.path().join("trust.toml");
+        std::fs::write(&cfg, "require_signatures = \"false\"\n").unwrap();
+        let t = Trust::load_from(&cfg, d.path().join("no-keys"));
+        assert!(t.require_signatures(), "non-boolean require_signatures must fail closed");
+        t.verify(d.path(), "[app]\n", Demand::PolicyDefault).unwrap_err();
+    }
+
+    #[test]
+    fn unreadable_non_utf8_config_fails_closed() {
+        let d = tmp();
+        let cfg = d.path().join("trust.toml");
+        std::fs::write(&cfg, b"\xff\xfe\xfd").unwrap();
+        let t = Trust::load_from(&cfg, d.path().join("no-keys"));
+        assert!(t.require_signatures(), "corrupt config must fail closed");
+        t.verify(d.path(), "[app]\n", Demand::PolicyDefault).unwrap_err();
+    }
+
+    #[test]
+    fn pure_trust_helpers_work_without_fs() {
+        assert!(is_dev("dev.ws.app"));
+        assert!(!is_dev("org.atrium.app"));
+        assert!(!parse_trust_config("", None));
+        assert!(!parse_trust_config("require_signatures = false\n", None));
+        assert!(parse_trust_config("require_signatures = true\n", None));
+        assert!(parse_trust_config("require_signatures = \"no\"\n", None));
+        assert!(parse_trust_config("= broken", None));
+        assert!(allows_unsigned(false, Demand::PolicyDefault, true));
+        assert!(!allows_unsigned(true, Demand::PolicyDefault, true));
+        assert!(!allows_unsigned(false, Demand::Required, true));
+        assert!(!allows_unsigned(false, Demand::PolicyDefault, false));
+        assert!(valid_catalog_slug("acme-1"));
+        assert!(!valid_catalog_slug(""));
+        assert!(!valid_catalog_slug("../evil"));
+        assert!(!valid_catalog_slug("a\\b"));
+        assert_eq!(decode_signature(b"YWJj"), b"abc");
+        assert_eq!(decode_signature(b"\xff\x00"), b"\xff\x00");
+        assert!(parse_installed_catalog_entry("=bad", "org.x", "st").is_err());
+        assert_eq!(parse_installed_catalog_entry("", "org.x", "st").unwrap(), None);
+        let keys = resolve_catalog_publisher_keys(
+            "[[publisher]]\nid = \"p1\"\nprefixes = [\"org.x.\"]\nkey = \"K1\"\npast_keys = [\"K0\"]\n",
+            "acme",
+            "p1",
+            "org.x.app",
+        ).unwrap();
+        assert_eq!(keys, vec!["K1", "K0"]);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn trust_policy_gate_fails_closed() {
+        let req: bool = kani::any();
+        let pubs_empty: bool = kani::any();
+        let demand = if kani::any() { Demand::PolicyDefault } else { Demand::Required };
+        let allowed = allows_unsigned(req, demand, pubs_empty);
+        if req || demand == Demand::Required || !pubs_empty {
+            assert!(!allowed);
+        } else {
+            assert!(allowed);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn trust_is_dev_and_slug_validation_fail_closed() {
+        let raw: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        kani::assume(raw[..len].iter().all(|b| b.is_ascii()));
+        // SAFETY: every byte in `raw[..len]` was constrained to ASCII (< 0x80), which is valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        assert_eq!(is_dev(s), s.starts_with("dev."));
+        let valid = valid_catalog_slug(s);
+        let b = &raw[..len];
+        let has_dotdot = (1..len).any(|i| b[i - 1] == b'.' && b[i] == b'.');
+        let has_slash = (0..len).any(|i| b[i] == b'/' || b[i] == b'\\');
+        if len == 0 || has_slash || b[0] == b'.' || has_dotdot {
+            assert!(!valid);
+        }
+    }
+
+    #[kani::proof]
+    fn trust_select_lane_fails_closed() {
+        let is_dev_app: bool = kani::any();
+        let has_catalog: bool = kani::any();
+        let has_sys: bool = kani::any();
+        let req_sig: bool = kani::any();
+        let demand = if kani::any() { Demand::PolicyDefault } else { Demand::Required };
+        let lane = select_trust_lane(is_dev_app, has_catalog, has_sys, req_sig, demand);
+        if is_dev_app {
+            assert_eq!(lane, TrustLane::DevOnly);
+        } else if has_catalog {
+            assert_eq!(lane, TrustLane::CatalogOnly);
+        } else if has_sys {
+            assert_eq!(lane, TrustLane::SystemPublishers);
+        } else if req_sig || demand == Demand::Required {
+            assert_eq!(lane, TrustLane::RefuseUnconfigured);
+        } else {
+            assert_eq!(lane, TrustLane::AllowUnsigned);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn trust_catalog_prefix_lookup_fails_closed() {
+        let pre_bytes: [u8; 4] = kani::any();
+        let plen: usize = kani::any();
+        kani::assume(plen <= pre_bytes.len());
+        kani::assume(pre_bytes[..plen].iter().all(|b| b.is_ascii()));
+        let app_bytes: [u8; 6] = kani::any();
+        let alen: usize = kani::any();
+        kani::assume(alen <= app_bytes.len());
+        kani::assume(app_bytes[..alen].iter().all(|b| b.is_ascii()));
+        // SAFETY: both slices were constrained to ASCII (< 0x80), which is valid UTF-8.
+        let pre = unsafe { std::str::from_utf8_unchecked(&pre_bytes[..plen]) };
+        // SAFETY: both slices were constrained to ASCII (< 0x80), which is valid UTF-8.
+        let app = unsafe { std::str::from_utf8_unchecked(&app_bytes[..alen]) };
+        assert!(check_publisher_prefix_and_keys(&[""], app, Some("k"), &[]).is_none());
+        let res = check_publisher_prefix_and_keys(&[pre], app, Some("k"), &["k0"]);
+        if pre.is_empty() || !app.starts_with(pre) {
+            assert!(res.is_none());
+        } else {
+            assert_eq!(res.as_deref(), Some(["k".to_string(), "k0".to_string()].as_slice()));
+        }
     }
 }

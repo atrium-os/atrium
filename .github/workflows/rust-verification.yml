@@ -93,6 +93,7 @@ on:
       - 'nuntius/**'
       - 'atrium-oobe/**'
       - 'mail/mail-sync/**'
+      - 'mail/mail-proto/**'
       - 'atrium-calendar/**'
       - 'atrium-sheets/**'
       - 'atrium-slides/**'
@@ -289,7 +290,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cache/miri
-          key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'arca/arca-store/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'crypta/Cargo.lock', 'hospes/Cargo.lock', 'capsa/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock') }}
+          key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'arca/arca-store/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'crypta/Cargo.lock', 'hospes/Cargo.lock', 'capsa/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock', 'mail/mail-proto/Cargo.lock') }}
           restore-keys: rust-verif-miri-
       - name: Run Miri checks
         run: sh scripts/miri-check.sh
@@ -305,7 +306,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: rust-verif-kani-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'arca/arca-store/Cargo.lock', 'crypta/Cargo.lock', 'hospes/Cargo.lock', 'lyra-protocol/Cargo.lock', 'capsa/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock') }}
+          key: rust-verif-kani-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'arca/arca-store/Cargo.lock', 'crypta/Cargo.lock', 'hospes/Cargo.lock', 'lyra-protocol/Cargo.lock', 'capsa/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock', 'mail/mail-proto/Cargo.lock') }}
           restore-keys: rust-verif-kani-
       - name: Rust and Kani 0.68.0
         run: |

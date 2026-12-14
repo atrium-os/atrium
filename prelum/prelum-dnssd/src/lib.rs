@@ -147,10 +147,11 @@ impl<'a> Reader<'a> {
         let b = self.take(4)?;
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
-    /// Reads a name at the cursor, following compression pointers only to
-    /// earlier offsets, at most `MAX_JUMPS` times.
-    fn name(&mut self) -> Result<Name, Error> {
-        let mut labels = Vec::new();
+    /// Validates and collects `(start, end)` label spans at the cursor,
+    /// following compression pointers only to earlier offsets, at most
+    /// `MAX_JUMPS` times.
+    fn name_spans(&mut self) -> Result<Vec<(usize, usize)>, Error> {
+        let mut spans = Vec::with_capacity(4);
         let mut total = 0usize;
         let mut pos = self.pos;
         let mut jumped = false;
@@ -163,16 +164,17 @@ impl<'a> Reader<'a> {
                     if !jumped {
                         self.pos = pos + 1;
                     }
-                    return Ok(Name(labels));
+                    return Ok(spans);
                 }
                 1..=63 => {
-                    let l = self.buf.get(pos + 1..pos + 1 + len).ok_or(Error::Truncated)?;
+                    let end = pos + 1 + len;
+                    let _ = self.buf.get(pos + 1..end).ok_or(Error::Truncated)?;
                     total += len + 1;
                     if total > MAX_NAME {
                         return Err(Error::BadName);
                     }
-                    labels.push(l.to_vec());
-                    pos += 1 + len;
+                    spans.push((pos + 1, end));
+                    pos = end;
                 }
                 0xC0..=0xFF => {
                     let lo = *self.buf.get(pos + 1).ok_or(Error::Truncated)? as usize;
@@ -195,6 +197,83 @@ impl<'a> Reader<'a> {
             }
         }
     }
+
+    /// Reads a name at the cursor, following compression pointers only to
+    /// earlier offsets, at most `MAX_JUMPS` times.
+    fn name(&mut self) -> Result<Name, Error> {
+        let spans = self.name_spans()?;
+        Ok(Name(spans.into_iter().map(|(s, e)| self.buf[s..e].to_vec()).collect()))
+    }
+}
+
+fn parse_txt_rdata_spans(buf: &[u8], start: usize, end: usize) -> Result<Vec<(usize, usize)>, Error> {
+    let mut spans = Vec::with_capacity(4);
+    let mut p = start;
+    while p < end {
+        let n = buf[p] as usize;
+        let s_end = p + 1 + n;
+        if s_end > end || s_end > buf.len() {
+            return Err(Error::Truncated);
+        }
+        if n > 0 && spans.len() < 64 {
+            spans.push((p + 1, s_end));
+        }
+        p = s_end;
+    }
+    Ok(spans)
+}
+
+enum RrSpans {
+    Ptr(Vec<(usize, usize)>),
+    Srv { priority: u16, weight: u16, port: u16, target: Vec<(usize, usize)> },
+    Txt(Vec<(usize, usize)>),
+    Addr(IpAddr),
+    Other,
+}
+
+fn parse_rr_header(r: &mut Reader<'_>) -> Result<(u16, u16, u32, usize, usize), Error> {
+    let rtype = r.u16()?;
+    let class = r.u16()? & 0x7FFF;
+    let ttl = r.u32()?;
+    let rdlen = r.u16()? as usize;
+    let start = r.pos;
+    let end = start.checked_add(rdlen).filter(|e| *e <= r.buf.len()).ok_or(Error::Truncated)?;
+    Ok((rtype, class, ttl, start, end))
+}
+
+fn parse_rr_data(r: &mut Reader<'_>, rtype: u16, class: u16, start: usize, end: usize) -> Result<RrSpans, Error> {
+    let rdlen = end - start;
+    let spans = if class != CLASS_IN {
+        RrSpans::Other
+    } else {
+        match rtype {
+            TYPE_PTR => RrSpans::Ptr(r.name_spans()?),
+            TYPE_SRV if rdlen >= 7 => {
+                let priority = r.u16()?;
+                let weight = r.u16()?;
+                let port = r.u16()?;
+                RrSpans::Srv { priority, weight, port, target: r.name_spans()? }
+            }
+            TYPE_TXT => RrSpans::Txt(parse_txt_rdata_spans(r.buf, start, end)?),
+            TYPE_A if rdlen == 4 => {
+                let b = &r.buf[start..end];
+                RrSpans::Addr(IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3])))
+            }
+            TYPE_AAAA if rdlen == 16 => {
+                let mut a = [0u8; 16];
+                a.copy_from_slice(&r.buf[start..end]);
+                RrSpans::Addr(IpAddr::V6(Ipv6Addr::from(a)))
+            }
+            _ => RrSpans::Other,
+        }
+    };
+    // A record's data never extends past its declared length, and the
+    // next record starts right after it, whatever the name reader did.
+    if r.pos > end {
+        return Err(Error::Truncated);
+    }
+    r.pos = end;
+    Ok(spans)
 }
 
 impl Packet {
@@ -222,54 +301,19 @@ impl Packet {
         let mut records = Vec::with_capacity(rr);
         for _ in 0..rr {
             let name = r.name()?;
-            let rtype = r.u16()?;
-            let class = r.u16()? & 0x7FFF;
-            let ttl = r.u32()?;
-            let rdlen = r.u16()? as usize;
-            let start = r.pos;
-            let end = start.checked_add(rdlen).filter(|e| *e <= buf.len()).ok_or(Error::Truncated)?;
-            let data = if class != CLASS_IN {
-                Rdata::Other
-            } else {
-                match rtype {
-                    TYPE_PTR => Rdata::Ptr(r.name()?),
-                    TYPE_SRV if rdlen >= 7 => {
-                        let priority = r.u16()?;
-                        let weight = r.u16()?;
-                        let port = r.u16()?;
-                        Rdata::Srv { priority, weight, port, target: r.name()? }
-                    }
-                    TYPE_TXT => {
-                        let mut strings = Vec::new();
-                        let mut p = start;
-                        while p < end {
-                            let n = buf[p] as usize;
-                            let s = buf.get(p + 1..p + 1 + n).filter(|_| p + 1 + n <= end).ok_or(Error::Truncated)?;
-                            if !s.is_empty() && strings.len() < 64 {
-                                strings.push(s.to_vec());
-                            }
-                            p += 1 + n;
-                        }
-                        Rdata::Txt(strings)
-                    }
-                    TYPE_A if rdlen == 4 => {
-                        let b = &buf[start..end];
-                        Rdata::Addr(IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3])))
-                    }
-                    TYPE_AAAA if rdlen == 16 => {
-                        let mut a = [0u8; 16];
-                        a.copy_from_slice(&buf[start..end]);
-                        Rdata::Addr(IpAddr::V6(Ipv6Addr::from(a)))
-                    }
-                    _ => Rdata::Other,
-                }
+            let (rtype, class, ttl, start, end) = parse_rr_header(&mut r)?;
+            let data = match parse_rr_data(&mut r, rtype, class, start, end)? {
+                RrSpans::Ptr(s) => Rdata::Ptr(Name(s.into_iter().map(|(a, b)| buf[a..b].to_vec()).collect())),
+                RrSpans::Srv { priority, weight, port, target } => Rdata::Srv {
+                    priority,
+                    weight,
+                    port,
+                    target: Name(target.into_iter().map(|(a, b)| buf[a..b].to_vec()).collect()),
+                },
+                RrSpans::Txt(s) => Rdata::Txt(s.into_iter().map(|(a, b)| buf[a..b].to_vec()).collect()),
+                RrSpans::Addr(a) => Rdata::Addr(a),
+                RrSpans::Other => Rdata::Other,
             };
-            // A record's data never extends past its declared length, and the
-            // next record starts right after it, whatever the name reader did.
-            if r.pos > end {
-                return Err(Error::Truncated);
-            }
-            r.pos = end;
             records.push(Record { name, rtype, ttl, data });
         }
         Ok(Packet { records })
@@ -308,8 +352,19 @@ fn clean(v: &[u8], max: usize) -> String {
     out.trim().to_string()
 }
 
-fn list(v: &[u8]) -> Vec<String> {
-    clean(v, 255).split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(32).collect()
+fn clean_list(cleaned: String) -> Vec<String> {
+    cleaned.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(32).collect()
+}
+
+fn split_txt_kv(s: &[u8]) -> (&[u8], &[u8]) {
+    match s.iter().position(|b| *b == b'=') {
+        Some(i) => (&s[..i], &s[i + 1..]),
+        None => (s, &[]),
+    }
+}
+
+fn is_valid_uuid(u: &[u8]) -> bool {
+    u.len() == 36 && u.iter().all(|b| b.is_ascii_hexdigit() || *b == b'-')
 }
 
 impl Txt {
@@ -317,10 +372,7 @@ impl Txt {
         let mut t = Txt::default();
         let mut seen: Vec<Vec<u8>> = Vec::new();
         for s in strings {
-            let (k, v) = match s.iter().position(|b| *b == b'=') {
-                Some(i) => (&s[..i], &s[i + 1..]),
-                None => (&s[..], &[][..]),
-            };
+            let (k, v) = split_txt_kv(s);
             let key = k.to_ascii_lowercase();
             // RFC 6763 §6.4: only the first occurrence of a key counts.
             if key.is_empty() || seen.contains(&key) {
@@ -328,23 +380,38 @@ impl Txt {
             }
             seen.push(key.clone());
             let yes = || matches!(v, b"T" | b"t");
+            let max = match &key[..] {
+                b"ty" | b"note" | b"rp" => 128,
+                b"tls" => 8,
+                b"adminurl" => 256,
+                b"pdl" | b"urf" | b"kind" => 255,
+                b"uuid" => 64,
+                b"color" => {
+                    t.color = Some(yes());
+                    continue;
+                }
+                b"duplex" => {
+                    t.duplex = Some(yes());
+                    continue;
+                }
+                _ => continue,
+            };
+            let c = clean(v, max);
             match &key[..] {
-                b"ty" => t.ty = Some(clean(v, 128)),
-                b"note" => t.note = Some(clean(v, 128)),
-                b"pdl" => t.pdl = list(v),
-                b"urf" => t.urf = list(v),
+                b"ty" => t.ty = Some(c),
+                b"note" => t.note = Some(c),
+                b"tls" => t.tls = Some(c),
+                b"rp" => t.rp = Some(c),
+                b"adminurl" => t.adminurl = Some(c),
+                b"pdl" => t.pdl = clean_list(c),
+                b"urf" => t.urf = clean_list(c),
+                b"kind" => t.kind = clean_list(c),
                 b"uuid" => {
-                    let u = clean(v, 64).to_ascii_lowercase();
-                    if u.len() == 36 && u.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+                    let u = c.to_ascii_lowercase();
+                    if is_valid_uuid(u.as_bytes()) {
                         t.uuid = Some(u);
                     }
                 }
-                b"tls" => t.tls = Some(clean(v, 8)),
-                b"color" => t.color = Some(yes()),
-                b"duplex" => t.duplex = Some(yes()),
-                b"rp" => t.rp = Some(clean(v, 128)),
-                b"kind" => t.kind = list(v),
-                b"adminurl" => t.adminurl = Some(clean(v, 256)),
                 _ => {}
             }
         }
@@ -427,7 +494,7 @@ impl Browser {
     /// SRV/TXT for instances no PTR announced, are ignored.
     pub fn feed(&mut self, p: &Packet, now: u64) {
         self.expire(now);
-        let until = |ttl: u32| now + (ttl as u64).min(MAX_TTL);
+        let until = |ttl: u32| now.saturating_add((ttl as u64).min(MAX_TTL));
         // PTRs first, so SRV and TXT in the same packet find their instance.
         for r in &p.records {
             if let Rdata::Ptr(inst) = &r.data {
@@ -729,5 +796,194 @@ mod tests {
             b.feed(&Packet::parse(&r.done()).unwrap(), 0);
         }
         assert_eq!(b.services(1).len(), MAX_SERVICES);
+    }
+
+    #[test]
+    fn feed_near_u64_max_does_not_overflow() {
+        let mut b = Browser::new(&[IPP]);
+        let p = Packet::parse(&printer_packet(120)).unwrap();
+        b.feed(&p, u64::MAX - 10);
+        assert_eq!(b.services(u64::MAX - 10).len(), 1);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_dns_name_decompression() {
+        let buf: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let start_pos: usize = kani::any();
+        kani::assume(start_pos <= len);
+
+        let mut r = Reader { buf: &buf[..len], pos: start_pos };
+        if let Ok(spans) = r.name_spans() {
+            assert!(r.pos > start_pos);
+            assert!(r.pos <= len);
+            let mut total_wire = 0usize;
+            let mut i = 0;
+            while i < spans.len() {
+                let (s, e) = spans[i];
+                assert!(s < e && e <= len);
+                let label_len = e - s;
+                assert!(label_len <= 63);
+                total_wire += label_len + 1;
+                i += 1;
+            }
+            assert!(total_wire <= MAX_NAME);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_dns_pointer_loops_and_forward_jumps_rejected() {
+        let mut buf: [u8; 4] = kani::any();
+        let pos: usize = kani::any();
+        kani::assume(pos <= buf.len() - 2);
+        let hi: u8 = kani::any();
+        kani::assume(hi >= 0xC0);
+        let lo: u8 = kani::any();
+        buf[pos] = hi;
+        buf[pos + 1] = lo;
+        let target = (((hi as usize) & 0x3F) << 8) | (lo as usize);
+
+        let mut r = Reader { buf: &buf, pos };
+        let res = r.name_spans();
+        if target >= pos {
+            assert!(matches!(res, Err(Error::BadName)));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_txt_rdata_decoding() {
+        let buf: [u8; 3] = kani::any();
+        let start: usize = kani::any();
+        let end: usize = kani::any();
+        kani::assume(start <= end && end <= buf.len());
+
+        if let Ok(spans) = parse_txt_rdata_spans(&buf, start, end) {
+            assert!(spans.len() <= 64);
+            let mut i = 0;
+            while i < spans.len() {
+                let (s, e) = spans[i];
+                assert!(s >= start && s < e && e <= end);
+                i += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_clean_bounded() {
+        let raw: [u8; 1] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let max: usize = kani::any();
+        kani::assume(max <= 4);
+        let s = clean(&raw[..len], max);
+        assert!(s.len() <= max);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_txt_kv_bounded() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let (k, v) = split_txt_kv(&raw[..len]);
+        assert!(k.len() + v.len() <= len);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(38)]
+    fn prove_uuid_validation() {
+        let uuid_raw: [u8; 37] = kani::any();
+        let ulen: usize = kani::any();
+        kani::assume(ulen <= uuid_raw.len());
+        if is_valid_uuid(&uuid_raw[..ulen]) {
+            assert_eq!(ulen, 36);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn prove_packet_parse_header_and_counts() {
+        let buf: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let res = Packet::parse(&buf[..len]);
+        if let Ok(pkt) = res {
+            assert!(pkt.records.is_empty());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn prove_packet_parse_rr_header() {
+        let buf: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let mut r = Reader { buf: &buf[..len], pos: 0 };
+        if let Ok((_rtype, _class, _ttl, start, end)) = parse_rr_header(&mut r) {
+            assert!(start <= end && end <= len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_packet_parse_rr_decoding() {
+        let buf: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let start: usize = kani::any();
+        let end: usize = kani::any();
+        kani::assume(start <= end && end <= len);
+        let rtype: u16 = kani::any();
+        let class: u16 = kani::any();
+
+        let mut r = Reader { buf: &buf[..len], pos: start };
+        if let Ok(spans) = parse_rr_data(&mut r, rtype, class, start, end) {
+            assert!(r.pos == end && end <= len);
+            if let RrSpans::Txt(ref strs) = spans {
+                assert!(strs.len() <= 64);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn prove_packet_parse_rr_addr() {
+        let mut buf: [u8; 26] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let rtype = if kani::any() { TYPE_A } else { TYPE_AAAA };
+        buf[0..2].copy_from_slice(&rtype.to_be_bytes());
+
+        let mut r = Reader { buf: &buf[..len], pos: 0 };
+        if let Ok((rt, class, _ttl, start, end)) = parse_rr_header(&mut r) {
+            if let Ok(_spans) = parse_rr_data(&mut r, rt, class, start, end) {
+                assert!(r.pos == end && end <= len);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn prove_packet_parse_rr_srv() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let end: usize = kani::any();
+        kani::assume(end <= len);
+
+        let mut r = Reader { buf: &buf[..len], pos: 0 };
+        if let Ok(_spans) = parse_rr_data(&mut r, TYPE_SRV, CLASS_IN, 0, end) {
+            assert!(r.pos == end && end <= len);
+        }
     }
 }

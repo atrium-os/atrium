@@ -48,7 +48,29 @@ static EXTERNAL: std::sync::OnceLock<ExternalSigner> = std::sync::OnceLock::new(
 /// Install the signer for non-PEM key files (once per process).
 pub fn set_external_signer(s: ExternalSigner) { let _ = EXTERNAL.set(s); }
 
-fn is_pem(key: &str) -> bool { key.trim_start().starts_with("-----BEGIN") }
+fn is_pem(key: &str) -> bool { key.trim_ascii_start().starts_with("-----BEGIN") }
+
+fn check_trusted_nonempty<T>(trusted_keys_pem: &[T]) -> Result<(), SigError> {
+    if trusted_keys_pem.is_empty() {
+        Err(SigError::Untrusted)
+    } else {
+        Ok(())
+    }
+}
+
+fn external_sign_or_err(manifest: &[u8], key_pem: &str) -> Result<Vec<u8>, SigError> {
+    match EXTERNAL.get().and_then(|x| (x.sign)(manifest, key_pem)) {
+        Some(r) => r.map_err(SigError::External),
+        None => Err(SigError::BadKey),
+    }
+}
+
+fn external_public_pem_or_err(key_pem: &str) -> Result<String, SigError> {
+    match EXTERNAL.get().and_then(|x| (x.public_pem)(key_pem)) {
+        Some(r) => r.map_err(SigError::External),
+        None => Err(SigError::BadKey),
+    }
+}
 
 /// Verify `manifest` against one publisher key. `sig_der` is the raw DER ECDSA
 /// signature (what `openssl dgst -sha256 -sign` and cosign produce); `pubkey_pem`
@@ -74,7 +96,8 @@ pub fn verify_trusted(
             Err(e) => last = e,
         }
     }
-    Err(if trusted_keys_pem.is_empty() { SigError::Untrusted } else { last })
+    check_trusted_nonempty(trusted_keys_pem)?;
+    Err(last)
 }
 
 /// As [`verify_trusted`], and say WHICH publisher signed: the SHA-256 of the
@@ -93,7 +116,8 @@ pub fn verify_trusted_publisher(
             Err(e) => last = e,
         }
     }
-    Err(if trusted_keys_pem.is_empty() { SigError::Untrusted } else { last })
+    check_trusted_nonempty(trusted_keys_pem)?;
+    Err(last)
 }
 
 /// The publisher id of a PEM public key: SHA-256 over its SPKI DER, so the
@@ -106,10 +130,41 @@ pub fn publisher_id(pubkey_pem: &str) -> Result<[u8; 32], SigError> {
     Ok(sha2::Sha256::digest(der.as_bytes()).into())
 }
 
+fn validate_base64_sig(s: &str) -> Result<(&str, usize), SigError> {
+    let trimmed = s.trim_ascii();
+    let b = trimmed.as_bytes();
+    if b.len() % 4 != 0 {
+        return Err(SigError::BadEncoding);
+    }
+    if b.is_empty() {
+        return Ok((trimmed, 0));
+    }
+    let mut pad = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        let is_b64 = c.is_ascii_alphanumeric() || c == b'+' || c == b'/';
+        if c == b'=' {
+            if i + 2 < b.len() {
+                return Err(SigError::BadEncoding);
+            }
+            if i + 2 == b.len() && b[i + 1] != b'=' {
+                return Err(SigError::BadEncoding);
+            }
+            pad += 1;
+        } else if !is_b64 || pad > 0 {
+            return Err(SigError::BadEncoding);
+        }
+        i += 1;
+    }
+    Ok((trimmed, (b.len() / 4) * 3 - pad))
+}
+
 /// Decode a base64 signature (cosign's on-disk form) to DER bytes.
 pub fn sig_from_base64(s: &str) -> Result<Vec<u8>, SigError> {
+    let (trimmed, _) = validate_base64_sig(s)?;
     base64::engine::general_purpose::STANDARD
-        .decode(s.trim())
+        .decode(trimmed)
         .map_err(|_| SigError::BadEncoding)
 }
 
@@ -179,6 +234,22 @@ mod tests {
     #[test]
     fn no_trusted_keys_denies() {
         assert_eq!(verify_trusted(b"x", b"y", &[]), Err(SigError::Untrusted));
+        assert_eq!(verify_trusted_publisher(b"x", b"y", &[]), Err(SigError::Untrusted));
+    }
+
+    #[test]
+    fn base64_and_pem_helpers_enforce_format() {
+        assert_eq!(sig_from_base64(" YWJj\n").unwrap(), b"abc");
+        assert_eq!(sig_from_base64("YWI=").unwrap(), b"ab");
+        assert_eq!(sig_from_base64("YQ==").unwrap(), b"a");
+        assert_eq!(sig_from_base64("").unwrap(), b"");
+        assert_eq!(sig_from_base64("abc"), Err(SigError::BadEncoding));
+        assert_eq!(sig_from_base64("ab=c"), Err(SigError::BadEncoding));
+        assert_eq!(sig_from_base64("ab!d"), Err(SigError::BadEncoding));
+        assert!(is_pem("  \n-----BEGIN PUBLIC KEY-----\n"));
+        assert!(!is_pem("token:abc"));
+        assert_eq!(sign(b"m", "token:abc"), Err(SigError::BadKey));
+        assert_eq!(public_pem("token:abc"), Err(SigError::BadKey));
     }
 }
 
@@ -191,10 +262,7 @@ mod tests {
 pub fn sign(manifest: &[u8], key_pem: &str) -> Result<Vec<u8>, SigError> {
     use p256::ecdsa::signature::Signer;
     if !is_pem(key_pem) {
-        return match EXTERNAL.get().and_then(|x| (x.sign)(manifest, key_pem)) {
-            Some(r) => r.map_err(SigError::External),
-            None => Err(SigError::BadKey),
-        };
+        return external_sign_or_err(manifest, key_pem);
     }
     let k = signing_key(key_pem)?;
     let s: Signature = k.sign(manifest);
@@ -225,10 +293,7 @@ pub fn new_key(seed: [u8; 32]) -> Result<(String, String), SigError> {
 pub fn public_pem(key_pem: &str) -> Result<String, SigError> {
     use p256::ecdsa::SigningKey;
     if !is_pem(key_pem) {
-        return match EXTERNAL.get().and_then(|x| (x.public_pem)(key_pem)) {
-            Some(r) => r.map_err(SigError::External),
-            None => Err(SigError::BadKey),
-        };
+        return external_public_pem_or_err(key_pem);
     }
     use p256::pkcs8::{EncodePublicKey, LineEnding};
     let k: SigningKey = signing_key(key_pem)?;
@@ -257,5 +322,56 @@ mod sign_tests {
         let s = super::sign(b"[app]\nid = \"dev.scratch.hello\"\n", &k).unwrap();
         super::verify_one(b"[app]\nid = \"dev.scratch.hello\"\n", &s, &p).unwrap();
         assert!(super::verify_one(b"[app]\nid = \"dev.scratch.other\"\n", &s, &p).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn sig_is_pem_prefix_invariant() {
+        let raw: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        kani::assume(raw[..len].iter().all(|b| b.is_ascii()));
+        // SAFETY: every byte in `raw[..len]` is ASCII (< 0x80), which is valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let pem = is_pem(s);
+        assert_eq!(pem, s.trim_ascii_start().starts_with("-----BEGIN"));
+        if !pem {
+            assert_eq!(external_sign_or_err(b"m", s), Err(SigError::BadKey));
+            assert_eq!(external_public_pem_or_err(s), Err(SigError::BadKey));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn sig_base64_format_no_panic_and_length() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        kani::assume(raw[..len].iter().all(|b| b.is_ascii()));
+        // SAFETY: every byte in `raw[..len]` is ASCII (< 0x80), which is valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let trimmed = s.trim_ascii();
+        match validate_base64_sig(s) {
+            Ok((out_s, out_len)) => {
+                assert_eq!(out_s.len(), trimmed.len());
+                assert!(out_s.len() % 4 == 0);
+                assert!(out_len <= (out_s.len() / 4) * 3);
+            }
+            Err(e) => assert_eq!(e, SigError::BadEncoding),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn sig_empty_trusted_keys_fails_closed() {
+        let empty: [String; 0] = [];
+        assert_eq!(check_trusted_nonempty(&empty), Err(SigError::Untrusted));
+        let non_empty = ["key".to_string()];
+        assert_eq!(check_trusted_nonempty(&non_empty), Ok(()));
     }
 }
