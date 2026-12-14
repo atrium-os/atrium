@@ -1,0 +1,23 @@
+[package]
+name = "atrium-ksig-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+atrium-ksig = { path = "..", features = ["std"] }
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
+sha2 = "0.10.9"
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

@@ -14,6 +14,8 @@
 //! the frame-pacing signal a display flip's in-fence slips on. Under accounting
 //! both return instantly (the modeled time is telemetry only).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::ptr;
@@ -50,6 +52,7 @@ fn main() {
 /// how long the kqueue wait on the signalling syncobj took.
 fn timed(gpu: &Gpu, vm: &Vm, x: u32, y: u32, z: u32) -> io::Result<f64> {
     let so = gpu.create_syncobj()?;
+    // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
         return Err(io::Error::last_os_error());
@@ -63,7 +66,9 @@ fn timed(gpu: &Gpu, vm: &Vm, x: u32, y: u32, z: u32) -> io::Result<f64> {
         udata: ptr::null_mut(),
         ext: [0; 4],
     };
+    // SAFETY: `kq` is open and `chg` is a valid single change entry.
     if unsafe { libc::kevent(kq, &chg, 1, ptr::null_mut(), 0, ptr::null()) } != 0 {
+        // SAFETY: `kq` was opened above and is closed on error.
         unsafe { libc::close(kq) };
         return Err(io::Error::last_os_error());
     }
@@ -97,10 +102,13 @@ fn timed(gpu: &Gpu, vm: &Vm, x: u32, y: u32, z: u32) -> io::Result<f64> {
 
     let t0 = Instant::now();
     vm.submit(&ring, r.len() as u32, ENGINE_COMPUTE, Some((&so, 1)))?;
+    // SAFETY: `libc::kevent` is a plain C struct where zero-initialization is valid.
     let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
     let ts = libc::timespec { tv_sec: 2, tv_nsec: 0 };
+    // SAFETY: `kq` is open, `&mut ev` has 1 output slot, and `&ts` is a valid `timespec`.
     let n = unsafe { libc::kevent(kq, ptr::null(), 0, &mut ev, 1, &ts) };
     let dt = t0.elapsed().as_secs_f64() * 1000.0; // ms
+    // SAFETY: `kq` was opened above and is closed once here.
     unsafe { libc::close(kq) };
     if n != 1 {
         return Err(io::Error::other(format!("grid {x}x{y}x{z}: fence never signalled (n={n})")));

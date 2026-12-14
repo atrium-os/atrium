@@ -33,6 +33,8 @@
 //!   wired-remember-eap method=.. identity=.. [..]  (wifi.md §7.5: the machine's
 //!     wired 802.1X profile, as wifi-remember-eap; used on whichever port asks)
 //!   wired-eap-seen | wired-eap-trust | wired-eap-key cn=HEX | wired-forget
+
+#![deny(clippy::undocumented_unsafe_blocks)]
 //!
 //! Wired 802.1X: EAPOL frames on an Ethernet port are relayed, unparsed, to
 //! aura-keys over one connection held for that port (dot1x.rs); `dot1x`

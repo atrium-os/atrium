@@ -12,6 +12,8 @@
 //!
 //! We register both syncobjs on one kqueue and check WHICH fires first.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::ptr;
@@ -78,6 +80,7 @@ fn trial(gpu: &Gpu, comp_deadline_ns: u32) -> io::Result<(f64, f64)> {
     let vm = gpu.create_vm()?;
     let so_bg = gpu.create_syncobj()?;
     let so_comp = gpu.create_syncobj()?;
+    // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
     let kq = unsafe { libc::kqueue() };
     for so in [&so_bg, &so_comp] {
         let chg = libc::kevent {
@@ -89,6 +92,7 @@ fn trial(gpu: &Gpu, comp_deadline_ns: u32) -> io::Result<(f64, f64)> {
             udata: ptr::null_mut(),
             ext: [0; 4],
         };
+        // SAFETY: `kq` is open and `chg` is a valid single change entry.
         if unsafe { libc::kevent(kq, &chg, 1, ptr::null_mut(), 0, ptr::null()) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -105,8 +109,10 @@ fn trial(gpu: &Gpu, comp_deadline_ns: u32) -> io::Result<(f64, f64)> {
     // Read both fence events as they fire, timestamping each by which syncobj.
     let (mut comp_ms, mut bg_ms) = (0.0, 0.0);
     for _ in 0..2 {
+        // SAFETY: `libc::kevent` is a plain C struct where zero-initialization is valid.
         let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
         let ts = libc::timespec { tv_sec: 3, tv_nsec: 0 };
+        // SAFETY: `kq` is open, `&mut ev` has 1 output slot, and `&ts` is a valid `timespec`.
         if unsafe { libc::kevent(kq, ptr::null(), 0, &mut ev, 1, &ts) } != 1 {
             return Err(io::Error::other("a fence never fired"));
         }
@@ -117,6 +123,7 @@ fn trial(gpu: &Gpu, comp_deadline_ns: u32) -> io::Result<(f64, f64)> {
             bg_ms = ms;
         }
     }
+    // SAFETY: `kq` was opened above and is closed once here.
     unsafe { libc::close(kq) };
     Ok((comp_ms, bg_ms))
 }

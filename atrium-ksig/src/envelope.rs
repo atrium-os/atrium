@@ -95,11 +95,18 @@ pub struct SignedEnvelope<'a> {
 }
 
 pub fn is_valid_target_name(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes.len() <= MAX_TARGET_NAME_LEN
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    if bytes.is_empty() || bytes.len() > MAX_TARGET_NAME_LEN {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 pub fn is_valid_build_id_len(len: usize) -> bool {
@@ -107,13 +114,28 @@ pub fn is_valid_build_id_len(len: usize) -> bool {
 }
 
 pub fn is_valid_key_id(bytes: &[u8]) -> bool {
-    !bytes.is_empty()
-        && bytes.len() <= MAX_KEY_ID_LEN
-        && bytes.iter().all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    if bytes.is_empty() || bytes.len() > MAX_KEY_ID_LEN {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn is_all_zero(bytes: &[u8]) -> bool {
-    bytes.iter().all(|&b| b == 0)
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn read_u16_be(buf: &[u8], off: usize) -> Option<u16> {
@@ -329,4 +351,63 @@ pub fn encode_envelope(
         .copy_from_slice(&(sig_der.len() as u16).to_be_bytes());
     out[OFF_SIG_DER..OFF_SIG_DER + sig_der.len()].copy_from_slice(sig_der);
     Ok(out)
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(82)]
+    fn prove_envelope_parse_no_panic_and_invariants() {
+        let buf: [u8; ENVELOPE_SIZE] = kani::any();
+        if let Ok(env) = SignedEnvelope::parse(&buf) {
+            assert_eq!(env.signed_header.len(), HEADER_SIGNED_END);
+            assert!(is_valid_target_name(env.target_name));
+            assert!(is_valid_build_id_len(env.target_build_id.len()));
+            assert!(is_valid_key_id(env.key_id));
+            assert!(env.payload_len > 0 && env.payload_len <= MAX_PAYLOAD_LEN);
+            assert!(!env.sig_der.is_empty() && env.sig_der.len() <= MAX_SIG_DER_LEN);
+
+            for i in 0..MAX_TARGET_NAME_LEN {
+                if i >= env.target_name.len() {
+                    assert_eq!(buf[OFF_TARGET_NAME + i], 0);
+                }
+            }
+            for i in 0..MAX_BUILD_ID_LEN {
+                if i >= env.target_build_id.len() {
+                    assert_eq!(buf[OFF_BUILD_ID + i], 0);
+                }
+            }
+            for i in 0..MAX_KEY_ID_LEN {
+                if i >= env.key_id.len() {
+                    assert_eq!(buf[OFF_KEY_ID + i], 0);
+                }
+            }
+            for i in 0..MAX_SIG_DER_LEN {
+                if i >= env.sig_der.len() {
+                    assert_eq!(buf[OFF_SIG_DER + i], 0);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_envelope_rejects_wrong_len() {
+        let buf: [u8; ENVELOPE_SIZE + 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len() && len != ENVELOPE_SIZE);
+
+        let res = SignedEnvelope::parse(&buf[..len]);
+        assert!(matches!(
+            res,
+            Err(VerifyError::InvalidLength | VerifyError::TrailingBytes)
+        ));
+        if len < ENVELOPE_SIZE {
+            assert_eq!(res, Err(VerifyError::InvalidLength));
+        } else {
+            assert_eq!(res, Err(VerifyError::TrailingBytes));
+        }
+    }
 }

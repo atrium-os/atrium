@@ -23,6 +23,7 @@
 //! thiserror + log`.
 
 #![allow(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::ffi::{CStr, CString};
 use std::io;
@@ -388,6 +389,7 @@ pub fn pdfork() -> io::Result<PdforkOutcome> {
         // A kernel older than the zombie-reference change rejects the flag —
         // and on such a kernel closing the procdesc already reaps, so the
         // flag is not needed there.
+        // SAFETY: `fd` lives on this stack frame and is written only by the parent on success.
         pid = unsafe { libc::pdfork(&mut fd, libc::PD_CLOEXEC) };
     }
     if pid < 0 {
@@ -1263,9 +1265,9 @@ pub fn drop_privileges_groups(uid: u32, gid: u32, extra: &[u32]) -> io::Result<(
     // both the historical semantics (groups[0] is the egid) and FreeBSD 15+'s
     // (setgroups no longer touches the egid).
     //
-    // SAFETY: leaf syscalls; the groups array outlives the call.
     let mut groups: Vec<libc::gid_t> = vec![gid as libc::gid_t];
     groups.extend(extra.iter().filter(|&&g| g != gid).map(|&g| g as libc::gid_t));
+    // SAFETY: leaf syscalls; `groups` outlives the `setgroups` call.
     unsafe {
         if libc::setgroups(groups.len() as libc::c_int, groups.as_ptr()) != 0 {
             return Err(io::Error::last_os_error());
@@ -1521,6 +1523,7 @@ pub fn install_child_stdio(fds: [libc::c_int; 3]) -> io::Result<()> {
         if unsafe { libc::dup2(*d, i as libc::c_int) } < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: closes the temporary high fd (`>= 3`) duplicated onto stdio above.
         unsafe { libc::close(*d) };
     }
     Ok(())
@@ -1602,10 +1605,14 @@ pub fn reap_jail(jid: i32, sig: i32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if pid == 0 {
+        // SAFETY: async-signal-safe leaf syscall in the forked child; `jid` is a valid jail id.
         if unsafe { libc::jail_attach(jid) } != 0 {
+            // SAFETY: async-signal-safe `_exit` on attach failure; never returns.
             unsafe { libc::_exit(127) };
         }
+        // SAFETY: async-signal-safe `kill(-1, sig)` signals all processes inside the attached jail.
         let _ = unsafe { libc::kill(-1, sig) };
+        // SAFETY: async-signal-safe `_exit` terminates the forked helper; never returns.
         unsafe { libc::_exit(0) };
     }
     let mut status: libc::c_int = 0;
@@ -2096,9 +2103,12 @@ jail:system-fabrica-1:readbps:throttle=2000000\n";
     /// passing vacuously.
     #[test]
     fn the_self_check_refuses_a_credential_with_extra_groups() {
+        // SAFETY: `getuid`/`getgid` are thread-safe, side-effect-free credential getters.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        // SAFETY: `getgroups(0, null)` queries the supplementary group count without writing.
         let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
         let mut buf = vec![0 as libc::gid_t; n.max(0) as usize];
+        // SAFETY: `buf` has capacity for `n` `gid_t` elements as queried above.
         let n = unsafe { libc::getgroups(n, buf.as_mut_ptr()) };
         let extra = buf[..n.max(0) as usize].iter().filter(|&&g| g != gid).count();
         if extra == 0 {
@@ -2114,6 +2124,7 @@ jail:system-fabrica-1:readbps:throttle=2000000\n";
     /// about groups.
     #[test]
     fn the_self_check_refuses_a_wrong_uid() {
+        // SAFETY: `getuid`/`getgid` are thread-safe, side-effect-free credential getters.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         let err = verify_dropped(uid.wrapping_add(1), gid)
             .expect_err("a mismatched uid must be refused");

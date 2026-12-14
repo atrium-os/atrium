@@ -15,6 +15,8 @@
 //!
 //! [`docs/spec/gpu-abi.md`]: ../../docs/spec/gpu-abi.md
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod abi;
 pub mod virtio_gpu;
 /// Canonical v2 GPU/display ABI binding (ioctl group `'A'`/`'D'`), the surface
@@ -31,6 +33,7 @@ use libc::{c_int, c_void, ioctl, mmap, munmap, MAP_FAILED, MAP_SHARED, PROT_READ
 
 fn open_rdwr(path: &str) -> io::Result<RawFd> {
     let cpath = CString::new(path).unwrap();
+    // SAFETY: `cpath` is a valid NUL-terminated path string.
     let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR) };
     if fd < 0 {
         Err(io::Error::last_os_error())
@@ -74,12 +77,14 @@ impl Gpu {
 
     pub fn caps(&self) -> io::Result<abi::atrium_gpu_caps> {
         let mut c = abi::atrium_gpu_caps::default();
+        // SAFETY: `self.fd` is an open GPU cdev fd and `&mut c` is a valid `atrium_gpu_caps` out-struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_CAPS, &mut c) };
         rc(r, c)
     }
 
     pub fn family(&self) -> io::Result<String> {
         let c = self.caps()?;
+        // SAFETY: `c.family` is a `[c_char; 64]` array of initialized bytes; viewing as `[u8; 64]` is valid.
         let bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(c.family.as_ptr() as *const u8, c.family.len())
         };
@@ -102,6 +107,7 @@ impl Gpu {
             count_out: 0,
             backends_ptr: 0,
         };
+        // SAFETY: `self.fd` is an open GPU cdev fd and `&mut q` is a valid `atrium_gpu_list_backends` probe struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_LIST_BACKENDS, &mut q) };
         rc(r, ())?;
         let n = q.count_out as usize;
@@ -112,10 +118,12 @@ impl Gpu {
             vec![abi::atrium_gpu_backend_info::default(); n];
         q.count_in     = n as u32;
         q.backends_ptr = buf.as_mut_ptr() as u64;
+        // SAFETY: `buf` has capacity `n == q.count_in` and stays alive for the duration of the ioctl.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_LIST_BACKENDS, &mut q) };
         rc(r, ())?;
 
         Ok(buf.iter().map(|b| {
+            // SAFETY: `b.name` is a `[c_char; 32]` array of initialized bytes; viewing as `[u8; 32]` is valid.
             let bytes: &[u8] = unsafe {
                 std::slice::from_raw_parts(b.name.as_ptr() as *const u8, b.name.len())
             };
@@ -146,6 +154,7 @@ impl Gpu {
             handle: bo.handle,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open GPU cdev fd and `&mut m` is a valid `atrium_gpu_mint_token` struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_MINT_TOKEN, &mut m) };
         if r != 0 {
             return Err(io::Error::last_os_error());
@@ -164,12 +173,15 @@ impl Gpu {
             token: *token,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open GPU cdev fd and `&mut i` is a valid `atrium_gpu_import_region` struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_IMPORT_REGION, &mut i) };
         if r != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `sysconf(_SC_PAGE_SIZE)` has no preconditions or pointer arguments.
         let page = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) } as usize;
         let map_len = ((i.size as usize) + page - 1) & !(page - 1);
+        // SAFETY: `self.fd` is an open GPU cdev fd and `i.mmap_offset` / `map_len` came from `IMPORT_REGION`.
         let p = unsafe {
             mmap(
                 ptr::null_mut(),
@@ -182,6 +194,7 @@ impl Gpu {
         };
         if p == MAP_FAILED {
             let e = io::Error::last_os_error();
+            // SAFETY: best-effort release of the handle imported above on `mmap` failure.
             unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_FREE, &i.handle) };
             return Err(e);
         }
@@ -201,6 +214,7 @@ impl Gpu {
             flags,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open GPU cdev fd and `&mut a` is a valid `atrium_gpu_alloc` struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_ALLOC, &mut a) };
         if r != 0 {
             return Err(io::Error::last_os_error());
@@ -208,8 +222,10 @@ impl Gpu {
 
         // Round up to page granularity to match kernel's allocation, so
         // mmap covers the full region the kernel sees.
+        // SAFETY: `sysconf(_SC_PAGE_SIZE)` has no preconditions or pointer arguments.
         let page = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) } as usize;
         let map_len = ((size as usize) + page - 1) & !(page - 1);
+        // SAFETY: `self.fd` is an open GPU cdev fd and `a.mmap_offset` / `map_len` came from `ALLOC`.
         let p = unsafe {
             mmap(
                 ptr::null_mut(),
@@ -223,6 +239,7 @@ impl Gpu {
         if p == MAP_FAILED {
             let e = io::Error::last_os_error();
             // Best-effort free of the BO; caller can't recover it.
+            // SAFETY: best-effort release of the handle allocated above on `mmap` failure.
             unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_FREE, &a.handle) };
             return Err(e);
         }
@@ -245,12 +262,14 @@ impl Gpu {
             engine: abi::FRESCO_ENGINE_GRAPHICS,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open GPU cdev fd and `&mut s` is a valid `atrium_gpu_submit` struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_SUBMIT, &mut s) };
         rc(r, s.fence_out)
     }
 
     pub fn fence_query(&self, engine: u32) -> io::Result<u64> {
         let mut q = abi::atrium_gpu_fence_query { engine, ..Default::default() };
+        // SAFETY: `self.fd` is an open GPU cdev fd and `&mut q` is a valid `atrium_gpu_fence_query` struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_FENCE_QUERY, &mut q) };
         rc(r, q.latest_retired)
     }
@@ -262,6 +281,7 @@ impl AsRawFd for Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned exclusively by `Gpu` and closed once on drop.
         unsafe { libc::close(self.fd) };
     }
 }
@@ -283,9 +303,11 @@ impl<'a> Bo<'a> {
     pub fn is_empty(&self) -> bool { self.map_len == 0 }
 
     pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.map` is a valid shared `mmap` region of `self.map_len` bytes until `Drop`.
         unsafe { std::slice::from_raw_parts(self.map, self.map_len) }
     }
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.map` is a valid writable shared `mmap` region of `self.map_len` bytes and `&mut self` prevents aliasing.
         unsafe { std::slice::from_raw_parts_mut(self.map, self.map_len) }
     }
 
@@ -293,12 +315,14 @@ impl<'a> Bo<'a> {
     /// size are sane for the layout.
     pub fn as_mut_typed<T>(&mut self) -> &mut [T] {
         let n = self.map_len / std::mem::size_of::<T>();
+        // SAFETY: `self.map` is page-aligned (`mmap`) and covers `self.map_len >= n * size_of::<T>()` writable bytes; `&mut self` ensures exclusivity.
         unsafe { std::slice::from_raw_parts_mut(self.map as *mut T, n) }
     }
 }
 
 impl<'a> Drop for Bo<'a> {
     fn drop(&mut self) {
+        // SAFETY: `self.map` / `self.map_len` came from `mmap`, and `self.handle` is owned on `self.gpu.fd`.
         unsafe {
             munmap(self.map as *mut c_void, self.map_len);
             ioctl(self.gpu.fd, abi::ATRIUM_GPU_IOC_FREE, &self.handle);
@@ -337,12 +361,14 @@ impl Display {
     /// Bind a Gpu cdev fd so subsequent ioctls can resolve BO handles.
     pub fn bind(&self, gpu: &Gpu) -> io::Result<()> {
         let mut b = abi::atrium_display_bind_gpu { gpu_fd: gpu.as_raw_fd(), _pad0: 0 };
+        // SAFETY: `self.fd` is an open display cdev fd and `&mut b` is a valid `atrium_display_bind_gpu` struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_DISPLAY_IOC_BIND_GPU, &mut b) };
         rc(r, ())
     }
 
     pub fn connectors(&self) -> io::Result<Vec<Connector>> {
         let mut probe = abi::atrium_display_enum::default();
+        // SAFETY: `self.fd` is an open display cdev fd and `&mut probe` is a valid `atrium_display_enum` probe struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_DISPLAY_IOC_ENUM_CONNECTORS, &mut probe) };
         if r != 0 { return Err(io::Error::last_os_error()); }
 
@@ -354,6 +380,7 @@ impl Display {
             count_out: 0,
             connectors_ptr: buf.as_mut_ptr() as u64,
         };
+        // SAFETY: `buf` has capacity `>= q.count_in` and stays alive for the duration of the ioctl.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_DISPLAY_IOC_ENUM_CONNECTORS, &mut q) };
         if r != 0 { return Err(io::Error::last_os_error()); }
 
@@ -370,6 +397,7 @@ impl Display {
             modes_ptr: &mut m as *mut _ as u64,
             ..Default::default()
         };
+        // SAFETY: `m` stays alive for the ioctl and `q.count_in == 1` matches the single `atrium_display_mode` slot.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_DISPLAY_IOC_MODES, &mut q) };
         if r != 0 { return Err(io::Error::last_os_error()); }
         Ok(Mode {
@@ -388,6 +416,7 @@ impl Display {
                 ..Default::default()
             },
         };
+        // SAFETY: `self.fd` is an open display cdev fd and `&mut s` is a valid `atrium_display_set_mode` struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_DISPLAY_IOC_SET_MODE, &mut s) };
         rc(r, ())
     }
@@ -398,6 +427,7 @@ impl Display {
             scanout_handle: scanout.handle,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open display cdev fd and `&mut p` is a valid `atrium_display_page_flip` struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_DISPLAY_IOC_PAGE_FLIP, &mut p) };
         rc(r, ())
     }
@@ -439,6 +469,7 @@ impl Display {
             flags: abi::ATRIUM_PAGE_FLIP_QUEUE_VBLANK,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open display cdev fd and `&mut p` is a valid `atrium_display_page_flip` struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_DISPLAY_IOC_PAGE_FLIP, &mut p) };
         rc(r, ())
     }
@@ -458,6 +489,7 @@ impl Display {
             _pad0: 0,
             seq: 0,
         };
+        // SAFETY: `self.fd` is an open display cdev fd and `&mut w` is a valid `atrium_display_wait_vblank` struct.
         let r = unsafe { ioctl(self.fd, abi::ATRIUM_DISPLAY_IOC_WAIT_VBLANK, &mut w) };
         rc(r, w.seq)
     }
@@ -465,6 +497,7 @@ impl Display {
 
 impl Drop for Display {
     fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned exclusively by `Display` and closed once on drop.
         unsafe { libc::close(self.fd) };
     }
 }

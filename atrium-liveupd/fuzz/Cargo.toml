@@ -1,0 +1,24 @@
+[package]
+name = "atrium-liveupd-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+atrium-liveupd = { path = ".." }
+opifex-catalog = { path = "../../portcullis/opifex-catalog" }
+p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+serde_json = "1"
+
+[[bin]]
+name = "boot_manifest"
+path = "fuzz_targets/boot_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

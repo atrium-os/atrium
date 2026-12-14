@@ -3526,3 +3526,299 @@ mod tests {
         assert_eq!(rule_of(validate_create(&spoof, &p)), "build_jail.name");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use jaild_policy::{
+        AppsPolicy, ChildrenMax, DevfsRulesets, EnvAllow, ExecPaths, GidPolicy, GpuDrivers,
+        MountSources, NetworkPolicy, Policy, SysfilParams, SysfilPolicy, UidPolicy,
+    };
+    use std::collections::BTreeMap;
+
+    fn minimal_request() -> CreateJailRequest {
+        CreateJailRequest {
+            name: String::new(),
+            path: String::new(),
+            children_max: 0,
+            mounts: Vec::new(),
+            devfs_ruleset: 0,
+            network: NetworkConfig::Disable,
+            exec: None,
+            rctl: None,
+            hostname: None,
+            hostid: None,
+            hostuuid: None,
+            allow_mlock: false,
+            allow_tessera_keys: false,
+            syscall_profile: None,
+            devfs_grant: None,
+            devfs_grants: Vec::new(),
+            fuse: None,
+            class: None,
+            devices: Vec::new(),
+        }
+    }
+
+    fn minimal_policy() -> Policy {
+        Policy {
+            schema_version: 1,
+            mount_sources: MountSources {
+                ro_paths: Vec::new(),
+                rw_paths: Vec::new(),
+                rw_patterns: Vec::new(),
+                rw_subtrees: Vec::new(),
+                rw_owned_patterns: Vec::new(),
+                ro_subtrees: Vec::new(),
+                ro_patterns: Vec::new(),
+                max_tmpfs_mb: 256,
+            },
+            devfs_rulesets: DevfsRulesets {
+                allowed: Vec::new(),
+                allowed_ids: Vec::new(),
+                pinned: Vec::new(),
+            },
+            exec_paths: ExecPaths {
+                allowed_prefixes: Vec::new(),
+                instance_root_dir: None,
+            },
+            env: EnvAllow {
+                allowed_keys: Vec::new(),
+                allowed_prefixes: Vec::new(),
+            },
+            uid: UidPolicy {
+                min_user_uid: 1000,
+                max_user_uid: 60000,
+                allowed_system_uids: Vec::new(),
+            },
+            gid: GidPolicy {
+                allowed_system_gids: Vec::new(),
+            },
+            children_max: ChildrenMax { max: 0 },
+            network: NetworkPolicy {
+                allow_disable: true,
+                allow_host: false,
+                allowed_addrs_on_lo0: Vec::new(),
+                allow_inherit_jails: Vec::new(),
+            },
+            gpu_drivers: GpuDrivers {
+                attested: BTreeMap::new(),
+            },
+            services: BTreeMap::new(),
+            apps: AppsPolicy {
+                allowed_exec_root: String::new(),
+                default_devfs_ruleset: String::new(),
+                max_simultaneous_per_user: 0,
+                sockets_dir: String::new(),
+                sockets: Vec::new(),
+                class_roots: Vec::new(),
+                class_ro_subtrees: Vec::new(),
+                class_rw_subtrees: Vec::new(),
+            },
+            resource_control: Default::default(),
+            mlock: Default::default(),
+            tessera_keys: Default::default(),
+            couriers: None,
+            share_servers: None,
+            stick_servers: None,
+            print_workers: None,
+            crypta_engines: None,
+            fenestra_sessions: None,
+            fenestra_daemon: None,
+            build_jails: None,
+            sysfil: SysfilPolicy::default(),
+            sysfil_class_modes: BTreeMap::new(),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn stub_format(_args: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    #[allow(dead_code)]
+    fn stub_eprint(_args: std::fmt::Arguments<'_>) {}
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn prove_host_identity_rejects_zero_and_metachars() {
+        let mut req = minimal_request();
+
+        let has_hostname: bool = kani::any();
+        if has_hostname {
+            let hbuf: [u8; 7] = kani::any();
+            let hlen: usize = kani::any();
+            kani::assume(hlen <= hbuf.len());
+            if let Ok(s) = core::str::from_utf8(&hbuf[..hlen]) {
+                req.hostname = Some(String::from(s));
+            }
+        }
+
+        let has_hostid: bool = kani::any();
+        if has_hostid {
+            req.hostid = Some(kani::any());
+        }
+
+        let short_uuid: bool = kani::any();
+        if short_uuid {
+            let ubuf: [u8; 7] = kani::any();
+            let ulen: usize = kani::any();
+            kani::assume(ulen <= ubuf.len());
+            if let Ok(s) = core::str::from_utf8(&ubuf[..ulen]) {
+                req.hostuuid = Some(String::from(s));
+            }
+        }
+
+        let res = validate_host_identity(&req);
+        if req.hostid == Some(0) {
+            assert!(res.is_err());
+        }
+        if short_uuid && req.hostuuid.is_some() {
+            assert!(res.is_err());
+        }
+        if res.is_ok() {
+            if let Some(h) = &req.hostname {
+                let b = h.as_bytes();
+                assert!(!b.is_empty());
+                assert!(b[0] != b'-' && b[0] != b'.');
+                assert!(b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.'));
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(38)]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn prove_host_identity_rejects_zero_uuid() {
+        let mut req = minimal_request();
+        let choice: u8 = kani::any();
+        kani::assume(choice < 4);
+        let uuid = match choice {
+            0 => "00000000-0000-0000-0000-000000000000",
+            1 => "00000000-0000-0000-0000-000000000001",
+            2 => "00000000-0000-0000-0000-00000000000g",
+            _ => "00000000_0000-0000-0000-000000000000",
+        };
+        req.hostuuid = Some(String::from(uuid));
+
+        let res = validate_host_identity(&req);
+        if choice == 0 || choice == 2 || choice == 3 {
+            assert!(res.is_err());
+        } else {
+            assert!(res.is_ok());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(std::fmt::format, stub_format)]
+    #[kani::stub(std::io::_eprint, stub_eprint)]
+    fn prove_sysfil_fail_closed_when_required() {
+        let mut req = minimal_request();
+        req.name = String::from("app-test");
+        let mut policy = minimal_policy();
+        policy.sysfil.required = kani::any();
+        let kernel_has_sysfil: bool = kani::any();
+
+        let has_sysfil: bool = kani::any();
+        let sysfil = if has_sysfil {
+            Some(SysfilParams {
+                mode: 2,
+                syscalls: None,
+                ioctls: None,
+                sockopts: None,
+                families: None,
+            })
+        } else {
+            None
+        };
+
+        let res = sysfil_on_this_kernel(&req, &policy, sysfil, kernel_has_sysfil);
+        if policy.sysfil.required && !kernel_has_sysfil && has_sysfil {
+            assert!(res.is_err());
+        }
+        if !kernel_has_sysfil && !policy.sysfil.required {
+            assert!(matches!(res, Ok(None)));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn prove_name_validator_rejects_shell_and_path_chars() {
+        let buf: [u8; 7] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let Ok(s) = core::str::from_utf8(&buf[..len]) else {
+            return;
+        };
+        let bytes = s.as_bytes();
+
+        if validate_name(s).is_ok() {
+            assert!(!bytes.is_empty() && bytes.len() <= 64);
+            for i in 0..bytes.len() {
+                let b = bytes[i];
+                assert!(b != b'/' && b != 0 && b != b'\'' && b != b'"' && !b.is_ascii_whitespace());
+                if i + 1 < bytes.len() {
+                    assert!(!(b == b'.' && bytes[i + 1] == b'.'));
+                }
+            }
+            assert!(
+                s.starts_with("atrium-")
+                    || s.starts_with("system-")
+                    || s.starts_with("user-")
+                    || s.starts_with("app-")
+            );
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn prove_class_name_validator_rejects_shell_and_path_chars() {
+        let buf: [u8; 7] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let Ok(s) = core::str::from_utf8(&buf[..len]) else {
+            return;
+        };
+        let bytes = s.as_bytes();
+
+        if validate_class_name(s).is_ok() {
+            assert!(!bytes.is_empty() && bytes.len() <= 64);
+            assert!(bytes[0] != b'-');
+            for i in 0..bytes.len() {
+                let b = bytes[i];
+                assert!(b != b'/' && b != 0 && b != b'\'' && b != b'"' && !b.is_ascii_whitespace());
+                if i + 1 < bytes.len() {
+                    assert!(!(b == b'.' && bytes[i + 1] == b'.'));
+                }
+            }
+            assert!(
+                !(s.starts_with("atrium-")
+                    || s.starts_with("system-")
+                    || s.starts_with("user-")
+                    || s.starts_with("app-"))
+            );
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(std::fmt::format, stub_format)]
+    fn prove_children_max_and_devfs_ruleset_bounds() {
+        let mut policy = minimal_policy();
+        policy.children_max.max = kani::any();
+        let n: u32 = kani::any();
+        let res_c = validate_children_max(n, &policy);
+        assert_eq!(res_c.is_ok(), n <= policy.children_max.max);
+
+        let a0: u32 = kani::any();
+        let a1: u32 = kani::any();
+        policy.devfs_rulesets.allowed_ids = vec![a0, a1];
+        let id: u32 = kani::any();
+        let res_d = validate_devfs_ruleset(id, &policy);
+        assert_eq!(res_d.is_ok(), id == 0 || id == a0 || id == a1);
+    }
+}

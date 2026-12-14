@@ -1,0 +1,176 @@
+#!/bin/sh
+# Run Miri undefined-behavior checks across pure-Rust and unsafe/FFI test suites.
+#
+# Usage:
+#   sh scripts/miri-check.sh
+#
+# Notes:
+#   - Root .cargo/config.toml sets build.build-dir and [unstable] build-std,
+#     which conflict with Miri; every cargo invocation overrides them with:
+#       --config 'build.build-dir="/tmp/atrium-build-miri"'
+#       --config 'unstable.build-std=[]'
+#   - vaahana-x86-sys (--lib paging) currently contains only #[cfg(kani)] proofs
+#     and 0 #[test] unit tests, and its workspace (../vaahana) references
+#     ../pptk (outside the bsd sandbox) plus target.aarch64-apple-darwin.runner
+#     ("scripts/codesign-run.sh"). Add unit tests and a runner override before
+#     enabling it in a host gate.
+
+set -u
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+
+. "$SCRIPT_DIR/lib/gate.sh"
+
+MIRI_SYSROOT="${MIRI_SYSROOT:-/Users/girivs/Library/Caches/org.rust-lang.miri}"
+export MIRI_SYSROOT
+
+WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
+trap 'rm -rf "$WORK_TMP"' EXIT
+mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
+
+gate_begin miri 6
+
+if ! command -v cargo >/dev/null 2>&1; then
+    gate_abort "cargo not found in PATH"
+fi
+if ! command -v rustup >/dev/null 2>&1; then
+    gate_abort "rustup not found in PATH"
+fi
+if ! rustup +nightly component list --installed 2>/dev/null | grep -q '^miri'; then
+    gate_abort "miri component missing on nightly toolchain (run: rustup component add miri --toolchain nightly)"
+fi
+
+if [ ! -d "$MIRI_SYSROOT" ]; then
+    echo "== Building Miri sysroot at $MIRI_SYSROOT =="
+    if ! (cd /tmp && cargo +nightly miri setup) >"$WORK_TMP/miri-setup.log" 2>&1; then
+        tail -n 30 "$WORK_TMP/miri-setup.log" || true
+        gate_abort "cargo +nightly miri setup failed"
+    fi
+fi
+
+# run_miri_crate NAME WORKDIR MIRIFLAGS_VAL [CARGO_MIRI_TEST_ARGS...]
+run_miri_crate() {
+    name=$1
+    workdir=$2
+    miriflags_val=$3
+    shift 3
+
+    slug=$(printf '%s' "$name" | tr -cs 'A-Za-z0-9._-' '_')
+    log_file="$WORK_TMP/$slug.log"
+
+    echo "== Miri: $name =="
+    if [ -n "$miriflags_val" ]; then
+        (cd "$workdir" && env MIRIFLAGS="$miriflags_val" cargo +nightly miri test \
+            --config 'build.build-dir="/tmp/atrium-build-miri"' \
+            --config 'unstable.build-std=[]' \
+            "$@") >"$log_file" 2>&1
+    else
+        (cd "$workdir" && cargo +nightly miri test \
+            --config 'build.build-dir="/tmp/atrium-build-miri"' \
+            --config 'unstable.build-std=[]' \
+            "$@") >"$log_file" 2>&1
+    fi
+    rc=$?
+
+    counts=$(awk '/^test result: / {
+        for (i = 1; i <= NF; i++) {
+            if ($i == "passed;") p += $(i - 1) + 0
+            if ($i == "failed;") f += $(i - 1) + 0
+        }
+    }
+    END { printf "%d %d\n", p + 0, f + 0 }' "$log_file")
+    passed=${counts%% *}
+    failed=${counts#* }
+
+    if grep -q "Undefined Behavior:" "$log_file"; then
+        bad "$name: Miri reported Undefined Behavior (see log below)"
+        tail -n 40 "$log_file" || true
+        return
+    fi
+    if [ "$rc" -ne 0 ]; then
+        bad "$name: cargo miri test exited $rc"
+        tail -n 40 "$log_file" || true
+        return
+    fi
+    if [ "$failed" -ne 0 ]; then
+        bad "$name: $failed test(s) failed"
+        tail -n 40 "$log_file" || true
+        return
+    fi
+    if [ "$passed" -le 0 ]; then
+        bad "$name: 0 tests executed (empty filter)"
+        tail -n 40 "$log_file" || true
+        return
+    fi
+
+    ok "$name ($passed passed, 0 failed, 0 UB)"
+}
+
+# 1. tessera-decode (--features ffi): 15 tests; skip 5 slow sweep tests (>20s under Miri):
+#    - btree::cmp_tests::matches_slice_order (156,800 key comparisons)
+#    - btree::edit_tests::insert_and_split_every_position (exhaustive split loop over 4 KiB blocks)
+#    - journal::tests::block_count_sweep (65,600 CRC32C block sweeps)
+#    - journal::tests::sealed_payload_sweep (4,682 CRC32C block sweeps)
+#    - pack::span_tests::entry_span_boundaries (40,803 boundary checks)
+run_miri_crate "tessera-decode" "$REPO_ROOT/atrium-tessera/rs" "" \
+    -p tessera-decode --features ffi -- \
+    --skip matches_slice_order \
+    --skip insert_and_split_every_position \
+    --skip block_count_sweep \
+    --skip sealed_payload_sweep \
+    --skip entry_span_boundaries
+
+# 2. atrium-ksig (--features std): exercises VerifyWorkspace::init_at, write_fields,
+#    SpinMutex, C-ABI ffi entry points, envelope parsing, and real P-256 verification.
+#    Skips the 5 other P-256 signing/verify tests (each takes 65-130s+ under Miri).
+run_miri_crate "atrium-ksig" "$REPO_ROOT/atrium-ksig" "" \
+    --features std -- ffi_set_boot_keys_and_verify_klp_round_trip
+
+# 3. arca-store: run pure-Rust recipient/kind tests; skip secret::tests (2) and
+#    the 18 Store/RootKey gate tests that call LockedBuf (libc::mlock, unsupported
+#    by Miri on macOS).
+run_miri_crate "arca-store" "$REPO_ROOT/arca/arca-store" "-Zmiri-disable-isolation" \
+    --test gates -- non_canonical_recipients_are_refused device_bound_kinds_have_key_shape
+
+# 4. portcullis-jail: lib + devfs + identity + instances + fast sysfil tests.
+#    Skips the 2 sysfil tests that parse the 1306-line etc/jaild.policy.toml under Miri.
+run_miri_crate "portcullis-jail" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p portcullis-jail -- \
+    --skip every_shipped_app_manifest_resolves_to_a_shipped_profile \
+    --skip the_resolved_filter_is_set_in_the_config
+
+# 5. portcullis-toml (--lib): 29 fast unit tests; skip 6 multi-parse TOML loops (>10-30s each).
+run_miri_crate "portcullis-toml" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p portcullis-toml --lib -- \
+    --skip a_settings_pane_is_its_own_program_in_the_bundle \
+    --skip bad_workers_are_errors \
+    --skip editor_extension_section \
+    --skip share_target_types \
+    --skip game_mode_hints_parse_and_validate_strictly \
+    --skip entries_are_plain_paths
+
+# 6. jaild (--lib): 11 pure-Rust validator tests + 6 pure-Rust ffi tests.
+#    Skips 68 validator tests calling Policy::load(etc/jaild.policy.toml) and
+#    2 ffi tests calling libc::getgid() (unsupported by Miri on macOS).
+run_miri_crate "jaild" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p jaild --lib -- \
+    validator::tests::name_accepts_valid \
+    validator::tests::name_rejects_bad_charset \
+    validator::tests::name_rejects_bad_prefix \
+    validator::tests::name_rejects_empty_or_long \
+    validator::tests::glob_basics \
+    validator::tests::listen_paths_must_lie_under_an_rw_nullfs_source \
+    validator::tests::cidr_basics \
+    validator::tests::glob_star_is_one_plain_segment_anywhere \
+    validator::tests::an_app_uid_must_be_the_registrys_for_that_app_and_owner \
+    validator::tests::who_may_run_in_a_classed_jail \
+    validator::tests::files_groups_belong_to_their_owner \
+    ffi::grant_name_tests::grant_names_are_plain \
+    ffi::privilege_drop_tests::a_moved_cap_supersedes_every_other_amount_and_nothing_else \
+    ffi::privilege_drop_tests::memory_use_and_cap_from_rctl_output \
+    ffi::privilege_drop_tests::rctl_no_matching_rule_is_esrch_only \
+    ffi::privilege_drop_tests::rctl_rules_are_exactly_these_strings \
+    ffi::privilege_drop_tests::restore_preserves_permanent_ceilings_and_clears_only_transient_io
+
+gate_end

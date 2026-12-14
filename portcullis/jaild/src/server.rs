@@ -2137,6 +2137,7 @@ fn handle_create_with_exec(
                 // clears FD_CLOEXEC there.
                 #[allow(unsafe_code)]
                 let r = unsafe { libc::dup2(d, 3) };
+                // SAFETY: `d` is a freshly received fd no longer needed after `dup2` onto fd 3.
                 #[allow(unsafe_code)]
                 unsafe { libc::close(d) };
                 if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }

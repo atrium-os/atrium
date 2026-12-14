@@ -1,4 +1,5 @@
 #![allow(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 extern crate std;
 
@@ -290,9 +291,11 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
     let env = sign_envelope(&sk, &key_id, SigKind::Klp, 42, b"tessera_fs.ko", &bid, elf);
 
     // Clear keys -> fail closed with EACCES (13) and out_epoch = 0.
+    // SAFETY: null pointer with count 0 is valid to clear the boot key store.
     assert_eq!(unsafe { atrium_ksig_set_boot_keys(core::ptr::null(), 0) }, 0);
     assert_eq!(atrium_ksig_boot_key_count(), 0);
     let mut out_epoch = 999u64;
+    // SAFETY: `elf`, `env`, `c"tessera_fs.ko"`, `bid`, and `&mut out_epoch` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_klp(
             elf.as_ptr(),
@@ -317,10 +320,12 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
         pubkey_len: sec1.len() as u16,
     };
     c_key.pubkey[..sec1.len()].copy_from_slice(&sec1);
+    // SAFETY: `&c_key` points to 1 initialized `AtriumKsigBootKey`.
     assert_eq!(unsafe { atrium_ksig_set_boot_keys(&c_key, 1) }, 0);
     assert_eq!(atrium_ksig_boot_key_count(), 1);
 
     // Valid verify succeeds and writes out_epoch = 42.
+    // SAFETY: all input slices, C string literal, and `out_epoch` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_klp(
             elf.as_ptr(),
@@ -338,6 +343,7 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
     assert_eq!(out_epoch, 42);
 
     // Replay at min_epoch = 42 fails closed with EACCES (13) and resets out_epoch = 0.
+    // SAFETY: all input slices, C string literal, and `out_epoch` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_klp(
             elf.as_ptr(),
@@ -355,6 +361,7 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
     assert_eq!(out_epoch, 0);
 
     // Null pointer check returns EINVAL (22).
+    // SAFETY: null `elf` pointer tests the null-check path; remaining pointers are valid.
     let rc = unsafe {
         atrium_ksig_verify_klp(
             core::ptr::null(),
@@ -373,6 +380,7 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
     // Valid verify via heap-allocated workspace (matching kmod path) succeeds too.
     let mut ws_buf = vec![0u64; (atrium_ksig_workspace_size() + 7) / 8];
     out_epoch = 0;
+    // SAFETY: `ws_buf` provides 8-byte-aligned workspace >= `atrium_ksig_workspace_size()` bytes; other pointers are valid.
     let rc = unsafe {
         atrium_ksig_verify_klp_ws(
             elf.as_ptr(),
@@ -392,6 +400,7 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
     assert_eq!(out_epoch, 42);
 
     // Undersized workspace returns EINVAL (22) and resets out_epoch = 0.
+    // SAFETY: passes intentionally small `ws_len = 16` to test size validation; pointers are valid.
     let rc = unsafe {
         atrium_ksig_verify_klp_ws(
             elf.as_ptr(),
@@ -421,6 +430,7 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
     bad_pad_key.pubkey[..compressed.len()].copy_from_slice(&compressed);
     bad_pad_key.pubkey[compressed.len()] = 1;
     assert_eq!(
+        // SAFETY: `&bad_pad_key` points to 1 initialized `AtriumKsigBootKey`.
         unsafe { atrium_ksig_set_boot_keys(&bad_pad_key, 1) },
         22
     );
@@ -428,6 +438,7 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
 
     let dup_keys = [c_key, c_key];
     assert_eq!(
+        // SAFETY: `dup_keys` has 2 initialized `AtriumKsigBootKey` entries.
         unsafe { atrium_ksig_set_boot_keys(dup_keys.as_ptr(), 2) },
         22
     );
@@ -437,6 +448,7 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
     bad_point_key.pubkey.fill(0);
     bad_point_key.pubkey[0] = 0x04;
     assert_eq!(
+        // SAFETY: `&bad_point_key` points to 1 initialized `AtriumKsigBootKey`.
         unsafe { atrium_ksig_set_boot_keys(&bad_point_key, 1) },
         22
     );
@@ -444,12 +456,14 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
 
     // Too many keys (> MAX_BOOT_KEYS = 8) rejected.
     assert_eq!(
+        // SAFETY: `count = 9 > MAX_BOOT_KEYS` is rejected before dereferencing `keys`.
         unsafe { atrium_ksig_set_boot_keys(&c_key, 9) },
         22
     );
     assert_eq!(atrium_ksig_boot_key_count(), 1);
 
     // Invalid target_name and build_id_len rejected with EINVAL (22).
+    // SAFETY: all input pointers and `out_epoch` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_klp(
             elf.as_ptr(),
@@ -464,6 +478,7 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
         )
     };
     assert_eq!(rc, 22);
+    // SAFETY: `build_id_len = 16` is smaller than `bid.len()` and valid to test length rejection.
     let rc = unsafe {
         atrium_ksig_verify_klp(
             elf.as_ptr(),
@@ -480,6 +495,7 @@ fn ffi_set_boot_keys_and_verify_klp_round_trip() {
     assert_eq!(rc, 22);
 
     // Clean up global store.
+    // SAFETY: null pointer with count 0 is valid to clear the boot key store.
     assert_eq!(unsafe { atrium_ksig_set_boot_keys(core::ptr::null(), 0) }, 0);
 }
 
@@ -512,6 +528,7 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
         pubkey_len: sec1.len() as u16,
     };
     c_key.pubkey[..sec1.len()].copy_from_slice(&sec1);
+    // SAFETY: `&c_key` points to 1 initialized `AtriumKsigBootKey`.
     assert_eq!(unsafe { atrium_ksig_set_boot_keys(&c_key, 1) }, 0);
 
     let mut ws_buf = vec![0u64; (atrium_ksig_workspace_size() + 7) / 8];
@@ -520,6 +537,7 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
     let mut out_epoch = 0u64;
 
     // 1. Valid KMOD with full path and ".ko" basename (min_epoch == patch_epoch allowed for KMOD).
+    // SAFETY: all input slices, C string literal, `out_epoch`, and aligned `ws_ptr` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_kld_ws(
             c"/boot/modules/hospes_trap.ko".as_ptr(),
@@ -540,6 +558,7 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
 
     // 2. Valid KMOD when envelope target_name omits ".ko" and path includes ".ko".
     out_epoch = 0;
+    // SAFETY: all input slices, C string literal, `out_epoch`, and aligned `ws_ptr` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_kld_ws(
             c"/var/db/atrium/liveupd/staged/tx1/hospes_trap.ko".as_ptr(),
@@ -560,6 +579,7 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
 
     // 3. Valid KMOD when path omits ".ko" and envelope target_name includes ".ko".
     out_epoch = 0;
+    // SAFETY: all input slices, C string literal, `out_epoch`, and aligned `ws_ptr` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_kld_ws(
             c"/tmp/hospes_trap".as_ptr(),
@@ -580,6 +600,7 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
 
     // 4. Valid KMOD via direct kld_verify_fn_t entry point ("fresco.ko").
     out_epoch = 0;
+    // SAFETY: all input slices, C string literal, and `out_epoch` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_kld(
             c"/boot/modules/fresco.ko".as_ptr(),
@@ -598,6 +619,7 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
 
     // 5. Wrong signing key rejected (EACCES = 13).
     out_epoch = 99;
+    // SAFETY: all input slices, C string literal, `out_epoch`, and aligned `ws_ptr` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_kld_ws(
             c"/boot/modules/hospes_trap.ko".as_ptr(),
@@ -619,6 +641,7 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
     // 6. Tampered .ko payload rejected (EACCES = 13).
     let mut tampered_ko = ko.to_vec();
     tampered_ko[5] ^= 0x55;
+    // SAFETY: all input slices, C string literal, `out_epoch`, and aligned `ws_ptr` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_kld_ws(
             c"/boot/modules/hospes_trap.ko".as_ptr(),
@@ -640,6 +663,7 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
     // 7. Wrong build-id rejected (EACCES = 13).
     let mut wrong_bid = bid;
     wrong_bid[0] ^= 0x01;
+    // SAFETY: all input slices, C string literal, `out_epoch`, and aligned `ws_ptr` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_kld_ws(
             c"/boot/modules/hospes_trap.ko".as_ptr(),
@@ -659,6 +683,7 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
     assert_eq!(out_epoch, 0);
 
     // 8. Stale epoch (patch_epoch < min_epoch) rejected (EACCES = 13).
+    // SAFETY: all input slices, C string literal, `out_epoch`, and aligned `ws_ptr` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_kld_ws(
             c"/boot/modules/hospes_trap.ko".as_ptr(),
@@ -678,6 +703,7 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
     assert_eq!(out_epoch, 0);
 
     // 9. Kind confusion (KLP envelope passed to KLD verifier) rejected (EACCES = 13).
+    // SAFETY: all input slices, C string literal, `out_epoch`, and aligned `ws_ptr` are valid for this call.
     let rc = unsafe {
         atrium_ksig_verify_kld_ws(
             c"/boot/modules/hospes_trap.ko".as_ptr(),
@@ -701,6 +727,7 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
         c"/boot/modules/hospes_trap.ko.bak".as_ptr(),
         c"/boot/modules/hospes_trap_v2.ko".as_ptr(),
     ] {
+        // SAFETY: `bad_path` is a NUL-terminated C string literal; remaining pointers and `ws_ptr` are valid.
         let rc = unsafe {
             atrium_ksig_verify_kld_ws(
                 bad_path,
@@ -727,6 +754,7 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
         c"/boot/modules/..".as_ptr(),
         c"/boot/modules/.ko".as_ptr(),
     ] {
+        // SAFETY: `invalid_path` is a NUL-terminated C string literal; remaining pointers and `ws_ptr` are valid.
         let rc = unsafe {
             atrium_ksig_verify_kld_ws(
                 invalid_path,
@@ -746,5 +774,6 @@ fn ffi_verify_kld_ws_enforces_kmod_kind_basename_build_id_key_and_epoch() {
     }
 
     // Clean up global store.
+    // SAFETY: null pointer with count 0 is valid to clear the boot key store.
     assert_eq!(unsafe { atrium_ksig_set_boot_keys(core::ptr::null(), 0) }, 0);
 }

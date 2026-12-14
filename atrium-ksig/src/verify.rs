@@ -1,5 +1,7 @@
 //! ECDSA P-256 verification and pinned boot key trust store (`no_std`, no alloc).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use p256::ecdsa::{Signature, VerifyingKey};
 use p256::elliptic_curve::{
     group::Group,

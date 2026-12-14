@@ -106,6 +106,7 @@ pub struct atrium_gpu_backend_info {
 }
 impl Default for atrium_gpu_backend_info {
     fn default() -> Self {
+        // SAFETY: zeroing a `repr(C)` struct of integer and `c_char` POD fields is well-defined.
         unsafe { std::mem::zeroed() }
     }
 }
@@ -138,7 +139,10 @@ pub struct atrium_gpu_mint_token {
     pub token:  [u8; ATRIUM_GPU_TOKEN_LEN],
 }
 impl Default for atrium_gpu_mint_token {
-    fn default() -> Self { unsafe { std::mem::zeroed() } }
+    fn default() -> Self {
+        // SAFETY: zeroing a `repr(C)` struct of integer/byte POD fields is well-defined.
+        unsafe { std::mem::zeroed() }
+    }
 }
 
 /// Resolve a token to a BO and register it with this fd.
@@ -155,7 +159,10 @@ pub struct atrium_gpu_import_region {
     pub _reserved:   [u64; 4],
 }
 impl Default for atrium_gpu_import_region {
-    fn default() -> Self { unsafe { std::mem::zeroed() } }
+    fn default() -> Self {
+        // SAFETY: zeroing a `repr(C)` struct of integer/byte POD fields is well-defined.
+        unsafe { std::mem::zeroed() }
+    }
 }
 
 #[repr(C)]

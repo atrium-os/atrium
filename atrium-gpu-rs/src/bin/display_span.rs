@@ -26,6 +26,8 @@
 //! Build (host cross): cargo build --target x86_64-unknown-freebsd --bin display_span
 //! Run (guest, as root, frescod stopped and the lease cleared): /root/d4/display_span
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
@@ -80,6 +82,7 @@ fn scanout() -> io::Result<[u64; 4]> {
     let name = CString::new("dev.atrium_gpu_amd_display.0.sim_scanout").unwrap();
     let mut buf = [0u8; 128];
     let mut len = buf.len();
+    // SAFETY: `name` is a NUL-terminated sysctl name and `buf` is writable for `len` bytes.
     let r = unsafe {
         libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null(), 0)
     };

@@ -10,6 +10,8 @@
 //! Run (guest): /tmp/vblank_kq   (kill display_anim first — its flips would also
 //! generate vblanks but that's fine; with EV_CLEAR each wake just counts more).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::ptr;
@@ -43,6 +45,7 @@ fn run() -> io::Result<()> {
 
     // Register the display fd for EVFILT_READ — fires once the ISR delivers a
     // vblank. No threshold (data=0): any vblank wakes us.
+    // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
         return Err(io::Error::last_os_error());
@@ -56,17 +59,22 @@ fn run() -> io::Result<()> {
         udata: ptr::null_mut(),
         ext: [0; 4],
     };
+    // SAFETY: `kq` is open and `chg` is a valid single change entry.
     if unsafe { libc::kevent(kq, &chg, 1, ptr::null_mut(), 0, ptr::null()) } != 0 {
+        // SAFETY: `kq` was opened above and is closed on error.
         unsafe { libc::close(kq) };
         return Err(io::Error::last_os_error());
     }
 
     // First wait proves we BLOCK on hardware, not poll: a 2s timeout that should
     // fire well within ~17ms at 60Hz.
+    // SAFETY: `libc::kevent` is a plain C struct where zero-initialization is valid.
     let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
     let ts = libc::timespec { tv_sec: 2, tv_nsec: 0 };
+    // SAFETY: `kq` is open, `&mut ev` has 1 output slot, and `&ts` is valid.
     let n = unsafe { libc::kevent(kq, ptr::null(), 0, &mut ev, 1, &ts) };
     if n != 1 || ev.ident != dpy.as_raw_fd() as libc::uintptr_t {
+        // SAFETY: `kq` was opened above and is closed on error.
         unsafe { libc::close(kq) };
         return Err(io::Error::other(format!(
             "kqueue did not fire on vblank (n={n}) — IRQ→knote path broken?"
@@ -79,14 +87,17 @@ fn run() -> io::Result<()> {
     let t0 = Instant::now();
     let mut vblanks: i64 = ev.data; // count the one we already got
     for _ in 0..N {
+        // SAFETY: `kq` is open, `&mut ev` has 1 output slot, and `&ts` is valid.
         let n = unsafe { libc::kevent(kq, ptr::null(), 0, &mut ev, 1, &ts) };
         if n != 1 {
+            // SAFETY: `kq` was opened above and is closed on error.
             unsafe { libc::close(kq) };
             return Err(io::Error::other(format!("vblank wait timed out (n={n})")));
         }
         vblanks += ev.data.max(1);
     }
     let secs = t0.elapsed().as_secs_f64();
+    // SAFETY: `kq` was opened above and is closed once here.
     unsafe { libc::close(kq) };
 
     let hz = vblanks as f64 / secs;

@@ -40,3 +40,6 @@ pub mod pack;
 
 #[cfg(feature = "ffi")]
 pub mod ffi;
+
+#[cfg(kani)]
+mod kani_proofs;

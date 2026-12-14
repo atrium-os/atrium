@@ -6,6 +6,8 @@
 //! Build (host cross): cargo build --target aarch64-unknown-freebsd --bin amd_smoke
 //! Run (guest): /tmp/amd_smoke   (needs run-vm.sh --gpusim)
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::ptr;
@@ -100,6 +102,7 @@ fn run() -> io::Result<()> {
     //    syncobj fd is EVFILT_READ-able at the threshold.
     {
         let so = gpu.create_syncobj()?;
+        // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
             return Err(io::Error::last_os_error());
@@ -113,6 +116,7 @@ fn run() -> io::Result<()> {
             udata: ptr::null_mut(),
             ext: [0; 4],
         };
+        // SAFETY: `kq` is open, `chg` is valid for 1 change entry, and no event list is passed.
         if unsafe { libc::kevent(kq, &chg, 1, ptr::null_mut(), 0, ptr::null()) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -134,9 +138,12 @@ fn run() -> io::Result<()> {
         ring.write(0, &as_bytes(&r))?;
         vm.submit(&ring, r.len() as u32, ENGINE_GFX, Some((&so, 1)))?;
 
+        // SAFETY: `libc::kevent` is a plain C struct where zero-initialization is valid.
         let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
         let ts = libc::timespec { tv_sec: 2, tv_nsec: 0 };
+        // SAFETY: `kq` is open, `&mut ev` has 1 output slot, and `&ts` is a valid `timespec`.
         let n = unsafe { libc::kevent(kq, ptr::null(), 0, &mut ev, 1, &ts) };
+        // SAFETY: `kq` was opened above and is closed once here.
         unsafe { libc::close(kq) };
         if n != 1 || ev.ident != so.as_raw_fd() as libc::uintptr_t {
             return Err(io::Error::other(format!("syncobj: kqueue did not fire (n={n})")));

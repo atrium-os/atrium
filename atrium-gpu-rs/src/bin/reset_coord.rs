@@ -15,6 +15,8 @@
 //! It also re-submits a trivial fence after the reset to confirm the GFX block
 //! itself came back (the gpu's restore hook reloaded firmware + MES).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::ptr;
@@ -33,8 +35,10 @@ fn main() {
 
 fn wait_vblanks(kq: i32, dpy: &Display, n: u32) -> io::Result<()> {
     let ts = libc::timespec { tv_sec: 2, tv_nsec: 0 };
+    // SAFETY: `libc::kevent` is a plain C struct where zero-initialization is valid.
     let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
     for _ in 0..n {
+        // SAFETY: `kq` is an open kqueue fd, `&mut ev` has 1 output slot, and `&ts` is valid.
         let r = unsafe { libc::kevent(kq, ptr::null(), 0, &mut ev, 1, &ts) };
         if r != 1 || ev.ident != dpy.as_raw_fd() as libc::uintptr_t {
             return Err(io::Error::other(format!("vblank wait failed (r={r})")));
@@ -55,6 +59,7 @@ fn run() -> io::Result<()> {
         return Err(io::Error::other("set_mode fault"));
     }
 
+    // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
         return Err(io::Error::last_os_error());
@@ -68,7 +73,9 @@ fn run() -> io::Result<()> {
         udata: ptr::null_mut(),
         ext: [0; 4],
     };
+    // SAFETY: `kq` is open and `chg` is a valid single change entry.
     if unsafe { libc::kevent(kq, &chg, 1, ptr::null_mut(), 0, ptr::null()) } != 0 {
+        // SAFETY: `kq` was opened above and is closed on error.
         unsafe { libc::close(kq) };
         return Err(io::Error::last_os_error());
     }
@@ -94,6 +101,7 @@ fn run() -> io::Result<()> {
 
     // Vblanks must STILL flow — the display was re-armed, not left for dead.
     wait_vblanks(kq, &dpy, 5)?;
+    // SAFETY: `kq` was opened above and is closed once here.
     unsafe { libc::close(kq) };
     eprintln!("display vblank STILL flowing after the GPU reset — not collateral damage");
 

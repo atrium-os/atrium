@@ -133,6 +133,24 @@ const VK_ERROR_OUT_OF_DATE_KHR: VkResult =
 /// `VK_ERROR_OUT_OF_HOST_MEMORY` (-1) — returned when ICD host allocations exceed bounds.
 const VK_ERROR_OUT_OF_HOST_MEMORY: VkResult =
     ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw();
+/// `VK_ERROR_UNKNOWN` (-13) — returned by the FFI panic guard when an
+/// `extern "C"` entry point catches an unwinding panic.
+const VK_ERROR_UNKNOWN: VkResult =
+    ash::vk::Result::ERROR_UNKNOWN.as_raw();
+
+/// Runs a Vulkan `extern "C"` entry point returning `VkResult`, catching any
+/// unwinding panic at the FFI boundary and returning `VK_ERROR_UNKNOWN`.
+#[inline]
+fn ffi_guard_result<F: FnOnce() -> VkResult>(f: F) -> VkResult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(VK_ERROR_UNKNOWN)
+}
+
+/// Runs a Vulkan `extern "C"` entry point returning `T`, catching any
+/// unwinding panic at the FFI boundary and returning `fallback`.
+#[inline]
+fn ffi_guard_or<T, F: FnOnce() -> T>(fallback: T, f: F) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
 /// Upper bound on requested device extensions scanned in `vkCreateDevice`.
 const MAX_DEVICE_EXTENSION_REQUESTS: u32 = 256;
 /// Upper bound on `VkDeviceCreateInfo::queueCreateInfoCount`.
@@ -3425,6 +3443,7 @@ pub unsafe extern "C" fn vk_icdGetPhysicalDeviceProcAddr(
     _instance: *mut c_void,
     name:      *const c_char,
 ) -> PFN_vkVoidFunction {
+    ffi_guard_or(None, || {
     if name.is_null() {
         return None;
     }
@@ -3436,6 +3455,7 @@ pub unsafe extern "C" fn vk_icdGetPhysicalDeviceProcAddr(
         return None;
     }
     vk_icdGetInstanceProcAddr(std::ptr::null_mut(), name)
+    })
 }
 
 /// Names that vkGetDeviceProcAddr must NOT resolve (per spec).
@@ -3526,6 +3546,7 @@ pub unsafe extern "C" fn vkGetDeviceProcAddr(
     device: VkDevice,
     name:   *const c_char,
 ) -> PFN_vkVoidFunction {
+    ffi_guard_or(None, || {
     if name.is_null() {
         return None;
     }
@@ -3604,6 +3625,7 @@ pub unsafe extern "C" fn vkGetDeviceProcAddr(
     // accepts that for any name it knows.
     // SAFETY: `name` was verified non-null and NUL-terminated above.
     unsafe { vk_icdGetInstanceProcAddr(std::ptr::null_mut(), name) }
+    })
 }
 
 /// `vk_icdGetInstanceProcAddr` — the only symbol the Vulkan loader
@@ -3626,6 +3648,7 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
     _instance: *mut c_void, /* VkInstance — opaque */
     name: *const c_char,
 ) -> PFN_vkVoidFunction {
+    ffi_guard_or(None, || {
     if name.is_null() {
         return None;
     }
@@ -4922,6 +4945,7 @@ pub unsafe extern "C" fn vk_icdGetInstanceProcAddr(
             >(vkCmdSetLineRasterizationModeEXT)),
         _ => None,
     }
+    })
 }
 
 /// `vkGetPhysicalDeviceProperties` — describe the device's vendor /
@@ -4949,6 +4973,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceProperties(
     physical_device: VkPhysicalDevice,
     p_properties:    *mut ash::vk::PhysicalDeviceProperties,
 ) {
+    ffi_guard_or((), || {
     if physical_device.is_null() || p_properties.is_null() {
         return;
     }
@@ -5092,6 +5117,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceProperties(
     props.device_name[n] = 0;
 
     *p_properties = props;
+    })
 }
 
 /// `vkGetPhysicalDeviceQueueFamilyProperties` — describe each queue
@@ -5116,6 +5142,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceQueueFamilyProperties(
     p_queue_family_property_count: *mut u32,
     p_properties:                  *mut ash::vk::QueueFamilyProperties,
 ) {
+    ffi_guard_or((), || {
     if p_queue_family_property_count.is_null() {
         return;
     }
@@ -5142,6 +5169,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceQueueFamilyProperties(
     };
     *p_properties.offset(0) = qfp;
     *p_queue_family_property_count = 1;
+    })
 }
 
 /// `vkGetPhysicalDeviceFeatures` — feature set this device supports.
@@ -5154,6 +5182,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFeatures(
     physical_device: VkPhysicalDevice,
     p_features:      *mut ash::vk::PhysicalDeviceFeatures,
 ) {
+    ffi_guard_or((), || {
     if p_features.is_null() { return; }
     let mut f = ash::vk::PhysicalDeviceFeatures::default();
     if !physical_device.is_null() {
@@ -5199,6 +5228,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFeatures(
         }
     }
     *p_features = f;
+    })
 }
 
 /// `vkGetPhysicalDeviceMemoryProperties` — heap + memory-type layout.
@@ -5216,6 +5246,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceMemoryProperties(
     physical_device:     VkPhysicalDevice,
     p_memory_properties: *mut ash::vk::PhysicalDeviceMemoryProperties,
 ) {
+    ffi_guard_or((), || {
     if p_memory_properties.is_null() { return; }
     let mut mp = ash::vk::PhysicalDeviceMemoryProperties::default();
     // SAFETY: physical_device is null or a live AtriumPhysicalDevice whose instance outlives it.
@@ -5272,6 +5303,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceMemoryProperties(
     }
 
     *p_memory_properties = mp;
+    })
 }
 
 /// `vkGetPhysicalDeviceFormatProperties` — format support reconciled with
@@ -5282,6 +5314,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
     format:              ash::vk::Format,
     p_format_properties: *mut ash::vk::FormatProperties,
 ) {
+    ffi_guard_or((), || {
     if p_format_properties.is_null() { return; }
     use ash::vk::FormatFeatureFlags as F;
     use ash::vk::Format as Fmt;
@@ -5535,6 +5568,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties(
     }
 
     *p_format_properties = props;
+    })
 }
 
 /// `vkGetPhysicalDeviceImageFormatProperties` — describe whether
@@ -5550,6 +5584,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
     flags:                      ash::vk::ImageCreateFlags,
     p_image_format_properties:  *mut ash::vk::ImageFormatProperties,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_image_format_properties.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -5691,6 +5726,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
     props.max_resource_size = if is_fg { 256 * 1024 * 1024 } else { 16384u64 * 16384u64 * 16u64 };
     std::ptr::write_unaligned(p_image_format_properties, props);
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
@@ -5699,6 +5735,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties2(
     p_image_format_info: *const c_void,
     p_image_format_properties: *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_image_format_info.is_null() || p_image_format_properties.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -5732,6 +5769,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties2(
     );
     let _ = walk_p_next_chain(out_p_next);
     r
+    })
 }
 
 // ── Vulkan 1.1+ pNext-chain variants ─────────────────────────────
@@ -7181,6 +7219,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceProperties2(
     physical_device:  VkPhysicalDevice,
     p_properties:     *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if physical_device.is_null() || p_properties.is_null() { return; }
     let base = p_properties as *mut u8;
     // SAFETY: `VkPhysicalDeviceProperties2` has `pNext` at offset 8 and `properties` at offset 16.
@@ -7193,6 +7232,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceProperties2(
     let pd = unsafe { &*(physical_device as *const AtriumPhysicalDevice) };
     // SAFETY: p_next is null or a caller-owned Vulkan pNext chain.
     unsafe { populate_properties2_pnext(pd, p_next); }
+    })
 }
 
 /// `vkGetPhysicalDeviceFeatures2` — fill `VkPhysicalDeviceFeatures2` and its `pNext` chain.
@@ -7206,6 +7246,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFeatures2(
     physical_device: VkPhysicalDevice,
     p_features:      *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if physical_device.is_null() || p_features.is_null() { return; }
     let base = p_features as *mut u8;
     // SAFETY: `VkPhysicalDeviceFeatures2` has `pNext` at offset 8 and `features` at offset 16.
@@ -7218,6 +7259,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFeatures2(
     let pd = unsafe { &*(physical_device as *const AtriumPhysicalDevice) };
     // SAFETY: p_next is null or a caller-owned Vulkan pNext chain.
     unsafe { populate_features2_pnext(pd, p_next); }
+    })
 }
 
 #[no_mangle]
@@ -7225,6 +7267,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceMemoryProperties2(
     physical_device:    VkPhysicalDevice,
     p_memory_properties: *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if physical_device.is_null() || p_memory_properties.is_null() { return; }
     let base = p_memory_properties as *mut u8;
     let p_next = std::ptr::read_unaligned(base.add(8) as *const *mut c_void);
@@ -7252,6 +7295,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceMemoryProperties2(
             }
         });
     }
+    })
 }
 
 #[no_mangle]
@@ -7260,6 +7304,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties2(
     format:              ash::vk::Format,
     p_format_properties: *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if physical_device.is_null() || p_format_properties.is_null() { return; }
     let base = p_format_properties as *mut u8;
     let p_next = std::ptr::read_unaligned(base.add(8) as *const *mut c_void);
@@ -7282,6 +7327,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFormatProperties2(
             });
         }
     });
+    })
 }
 
 #[no_mangle]
@@ -7290,6 +7336,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceQueueFamilyProperties2(
     p_queue_family_property_count: *mut u32,
     p_queue_family_properties:     *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if p_queue_family_property_count.is_null() { return; }
     if p_queue_family_properties.is_null() {
         vkGetPhysicalDeviceQueueFamilyProperties(
@@ -7326,6 +7373,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceQueueFamilyProperties2(
             }
         });
     }
+    })
 }
 
 /// `vkCreateDevice` — allocate an `AtriumDevice` with one or more
@@ -7520,6 +7568,7 @@ pub unsafe extern "C" fn vkCreateDevice(
     _p_allocator:     *const c_void, /* const VkAllocationCallbacks* */
     p_device:         *mut VkDevice,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_device.is_null() || physical_device.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -7665,6 +7714,7 @@ pub unsafe extern "C" fn vkCreateDevice(
     // SAFETY: `p_device` was checked non-null and caller guarantees it is writable.
     unsafe { *p_device = Box::into_raw(dev) as VkDevice; }
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroyDevice` — reclaim the AtriumDevice + all its queues.
@@ -7678,6 +7728,7 @@ pub unsafe extern "C" fn vkDestroyDevice(
     device:       VkDevice,
     _p_allocator: *const c_void, /* const VkAllocationCallbacks* */
 ) {
+    ffi_guard_or((), || {
     if device.is_null() {
         return;
     }
@@ -7802,6 +7853,7 @@ pub unsafe extern "C" fn vkDestroyDevice(
     for q in &dev.queues {
         let _ = Box::from_raw(*q);
     }
+    })
 }
 
 /// Populate `VkPipelineCreationFeedbackCreateInfo` chained onto a pipeline
@@ -7890,6 +7942,7 @@ pub unsafe extern "C" fn vkCreatePipelineLayout(
     _p_allocator:     *const c_void,
     p_pipeline_layout: *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_pipeline_layout.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -7900,6 +7953,7 @@ pub unsafe extern "C" fn vkCreatePipelineLayout(
     };
     *p_pipeline_layout = id.raw() as u64;
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroyPipelineLayout` — no-op today; pipeline layouts hold
@@ -7911,6 +7965,8 @@ pub unsafe extern "C" fn vkDestroyPipelineLayout(
     _layout:        u64,
     _p_allocator:   *const c_void,
 ) {
+    ffi_guard_or((), || {
+    })
 }
 
 /// `vkCreateGraphicsPipelines` — allocate one ResourceId per
@@ -7935,6 +7991,7 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
     _p_allocator:       *const c_void,
     p_pipelines:        *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_pipelines.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -8455,6 +8512,7 @@ pub unsafe extern "C" fn vkCreateGraphicsPipelines(
         }
     }
     overall_result
+    })
 }
 
 const DUMMY_FS_SPV_WORDS: [u32; 32] = [
@@ -9906,6 +9964,7 @@ pub unsafe extern "C" fn vkDestroyPipeline(
     pipeline:     u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || pipeline == 0 { return; }
     // SAFETY: `device` is non-null and borrows a live AtriumDevice.
     let dev = unsafe { &*(device as *const AtriumDevice) };
@@ -9931,6 +9990,7 @@ pub unsafe extern "C" fn vkDestroyPipeline(
             let _ = client.destroy_pipeline(id);
         }
     }
+    })
 }
 
 /// `vkAllocateMemory` — allocate device-memory storage on the ICD
@@ -9947,6 +10007,7 @@ pub unsafe extern "C" fn vkAllocateMemory(
     _p_allocator:    *const c_void,
     p_memory:        *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_allocate_info.is_null() || p_memory.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -10052,6 +10113,7 @@ pub unsafe extern "C" fn vkAllocateMemory(
     }
     *p_memory = handle;
     VK_SUCCESS
+    })
 }
 
 /// `vkFreeMemory` — drop the storage behind a VkDeviceMemory.
@@ -10061,6 +10123,7 @@ pub unsafe extern "C" fn vkFreeMemory(
     memory:       u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || memory == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
     let freed = dev.memories.lock().ok().and_then(|mut m| m.remove(&memory));
@@ -10094,6 +10157,7 @@ pub unsafe extern "C" fn vkFreeMemory(
             let _ = client.destroy_memory(id);
         }
     }
+    })
 }
 
 /// `vkMapMemory` — return a host pointer to a sub-range of the
@@ -10117,6 +10181,7 @@ pub unsafe extern "C" fn vkMapMemory(
     _flags:    u32,
     pp_data:   *mut *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || memory == 0 || pp_data.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -10166,6 +10231,7 @@ pub unsafe extern "C" fn vkMapMemory(
     // SAFETY: the validated subrange lies in a live, fixed-address allocation.
     *pp_data = unsafe { mem.storage.as_mut_ptr().add(offset as usize) }.cast();
     VK_SUCCESS
+    })
 }
 
 /// `vkUnmapMemory` — local storage is HOST_VISIBLE|COHERENT so
@@ -10183,6 +10249,7 @@ pub unsafe extern "C" fn vkUnmapMemory(
     device: VkDevice,
     memory: u64,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || memory == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
 
@@ -10194,6 +10261,7 @@ pub unsafe extern "C" fn vkUnmapMemory(
     }
     // The next submit or map retries a failed upload.
     flush_host_buffers_to_daemon(dev, Some(memory));
+    })
 }
 
 /// `vkMapMemory2KHR` — `VK_KHR_map_memory2` / Vulkan 1.4 entry delegating to `vkMapMemory`.
@@ -10203,6 +10271,7 @@ pub unsafe extern "C" fn vkMapMemory2KHR(
     p_memory_map_info: *const c_void,
     pp_data:           *mut *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_memory_map_info.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -10219,6 +10288,7 @@ pub unsafe extern "C" fn vkMapMemory2KHR(
             pp_data,
         )
     }
+    })
 }
 
 /// `vkUnmapMemory2KHR` — `VK_KHR_map_memory2` / Vulkan 1.4 entry delegating to `vkUnmapMemory`.
@@ -10227,6 +10297,7 @@ pub unsafe extern "C" fn vkUnmapMemory2KHR(
     device:              VkDevice,
     p_memory_unmap_info: *const c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_memory_unmap_info.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -10239,6 +10310,7 @@ pub unsafe extern "C" fn vkUnmapMemory2KHR(
     // SAFETY: delegates to `vkUnmapMemory` with validated device and memory handle.
     unsafe { vkUnmapMemory(device, mem) };
     VK_SUCCESS
+    })
 }
 
 /// A coherent map may receive host writes until unmap. Only the intersection
@@ -10377,6 +10449,7 @@ pub unsafe extern "C" fn vkCreateBuffer(
     _p_allocator:    *const c_void,
     p_buffer:        *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_create_info.is_null() || p_buffer.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -10423,6 +10496,7 @@ pub unsafe extern "C" fn vkCreateBuffer(
     }
     *p_buffer = handle;
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroyBuffer` — drop the AtriumBuffer entry and release any
@@ -10433,6 +10507,7 @@ pub unsafe extern "C" fn vkDestroyBuffer(
     buffer:       u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || buffer == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
     let mut orphaned_as = Vec::new();
@@ -10456,6 +10531,7 @@ pub unsafe extern "C" fn vkDestroyBuffer(
             }
         }
     }
+    })
 }
 
 /// `vkGetBufferMemoryRequirements` — describe what memory shape
@@ -10473,6 +10549,7 @@ pub unsafe extern "C" fn vkGetBufferMemoryRequirements(
     buffer:           u64,
     p_requirements:   *mut ash::vk::MemoryRequirements,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || p_requirements.is_null() { return; }
     let dev = &*(device as *const AtriumDevice);
     let size = dev.buffers.lock().ok()
@@ -10483,6 +10560,7 @@ pub unsafe extern "C" fn vkGetBufferMemoryRequirements(
         alignment:        16,
         memory_type_bits: if full_graphics(dev.instance) { 0b111 } else { 0b1 },
     };
+    })
 }
 
 /// `vkBindBufferMemory` — associate `buffer` with `memory_offset`
@@ -10498,6 +10576,7 @@ pub unsafe extern "C" fn vkBindBufferMemory(
     memory:         u64,
     memory_offset:  u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || buffer == 0 || memory == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -10637,6 +10716,7 @@ pub unsafe extern "C" fn vkBindBufferMemory(
         }
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkCmdBindPipeline` — push a `BindPipeline` FrameOp with the
@@ -10648,6 +10728,7 @@ pub unsafe extern "C" fn vkCmdBindPipeline(
     _pipeline_bind_point: u32, /* VkPipelineBindPoint */
     pipeline:             u64,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if pipeline != 0 {
         residency::push_unique_bounded(&mut cb.referenced_pipelines, pipeline);
@@ -10707,6 +10788,7 @@ pub unsafe extern "C" fn vkCmdBindPipeline(
             }
         }
     }
+    })
 }
 
 /// Helper: get the AtriumCommandBuffer behind a handle, with state
@@ -10739,6 +10821,7 @@ pub unsafe extern "C" fn vkCmdSetViewport(
     viewport_count:  u32,
     p_viewports:     *const ash::vk::Viewport,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if cb.device.as_ref().is_some_and(|dev| legacy_checked_graphics(dev.instance)) && (_first_viewport != 0 || viewport_count != 1 || p_viewports.is_null()) {
         let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetViewport, &[]); return;
@@ -10752,6 +10835,7 @@ pub unsafe extern "C" fn vkCmdSetViewport(
             min_depth: vp.min_depth, max_depth: vp.max_depth,
         });
     }
+    })
 }
 
 /// `vkCmdSetScissor` — record a scissor rect.
@@ -10768,6 +10852,7 @@ pub unsafe extern "C" fn vkCmdSetScissor(
     scissor_count:  u32,
     p_scissors:     *const ash::vk::Rect2D,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if cb.device.as_ref().is_some_and(|dev| legacy_checked_graphics(dev.instance)) && (_first_scissor != 0 || scissor_count != 1 || p_scissors.is_null()
         || (*p_scissors).offset.x < 0 || (*p_scissors).offset.y < 0) {
@@ -10785,6 +10870,7 @@ pub unsafe extern "C" fn vkCmdSetScissor(
         body[12..16].copy_from_slice(&s.extent.height.to_le_bytes());
         let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetScissor, &body);
     }
+    })
 }
 
 // ── Extended dynamic state (Vk 1.3 + VK_EXT_extended_dynamic_state{,2,3})
@@ -10807,10 +10893,12 @@ pub unsafe extern "C" fn vkCmdSetViewportWithCount(
     viewport_count: u32,
     p_viewports:    *const ash::vk::Viewport,
 ) {
+    ffi_guard_or((), || {
     if let Some(cb) = cmdbuf_recording(command_buffer) {
         cb.has_ext_dyn_state = true;
     }
     vkCmdSetViewport(command_buffer, 0, viewport_count, p_viewports)
+    })
 }
 
 #[no_mangle]
@@ -10819,10 +10907,12 @@ pub unsafe extern "C" fn vkCmdSetScissorWithCount(
     scissor_count:  u32,
     p_scissors:     *const ash::vk::Rect2D,
 ) {
+    ffi_guard_or((), || {
     if let Some(cb) = cmdbuf_recording(command_buffer) {
         cb.has_ext_dyn_state = true;
     }
     vkCmdSetScissor(command_buffer, 0, scissor_count, p_scissors)
+    })
 }
 
 #[no_mangle]
@@ -10835,6 +10925,7 @@ pub unsafe extern "C" fn vkCmdBindVertexBuffers2(
     _p_sizes:       *const u64,
     p_strides:      *const u64,
 ) {
+    ffi_guard_or((), || {
     vkCmdBindVertexBuffers(command_buffer, first_binding, binding_count, p_buffers, p_offsets);
     if !p_strides.is_null() && binding_count > 0 && binding_count <= 32 {
         let Some(cb) = cmdbuf_recording(command_buffer) else { return };
@@ -10850,6 +10941,7 @@ pub unsafe extern "C" fn vkCmdBindVertexBuffers2(
         }
         let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetExtDynState3, &body);
     }
+    })
 }
 
 // Every extended-dynamic-state setter that tier-2 honours
@@ -10867,10 +10959,12 @@ pub unsafe extern "C" fn vkCmdSetCullMode(
     command_buffer: VkCommandBuffer,
     cull_mode:      u32, /* VkCullModeFlags */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let body = cull_mode.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetCullMode, &body);
+    })
 }
 
 #[no_mangle]
@@ -10878,10 +10972,12 @@ pub unsafe extern "C" fn vkCmdSetFrontFace(
     command_buffer: VkCommandBuffer,
     front_face:     u32, /* VkFrontFace */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let body = front_face.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetFrontFace, &body);
+    })
 }
 
 // Dynamic primitive topology (`vkCmdSetPrimitiveTopology`).
@@ -10892,10 +10988,12 @@ pub unsafe extern "C" fn vkCmdSetPrimitiveTopology(
     command_buffer: VkCommandBuffer,
     topology:       u32, /* VkPrimitiveTopology */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let body = topology.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetPrimitiveTopology, &body);
+    })
 }
 
 // Dynamic depth-test toggle (`vkCmdSetDepthTestEnable` /
@@ -10908,10 +11006,12 @@ pub unsafe extern "C" fn vkCmdSetDepthTestEnable(
     command_buffer: VkCommandBuffer,
     enable:         u32, /* VkBool32 */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthTestEnable, &body);
+    })
 }
 
 #[no_mangle]
@@ -10919,10 +11019,12 @@ pub unsafe extern "C" fn vkCmdSetDepthWriteEnable(
     command_buffer: VkCommandBuffer,
     enable:         u32, /* VkBool32 */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthWriteEnable, &body);
+    })
 }
 
 // Dynamic depth-compare op (`vkCmdSetDepthCompareOp`):
@@ -10933,10 +11035,12 @@ pub unsafe extern "C" fn vkCmdSetDepthCompareOp(
     command_buffer: VkCommandBuffer,
     op:             u32, /* VkCompareOp */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let body = op.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthCompareOp, &body);
+    })
 }
 
 // Dynamic depth-bounds-test toggle
@@ -10946,10 +11050,12 @@ pub unsafe extern "C" fn vkCmdSetDepthBoundsTestEnable(
     command_buffer: VkCommandBuffer,
     enable:         u32, /* VkBool32 */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthBoundsTestEnable, &body);
+    })
 }
 
 // Dynamic depth-bounds range (`vkCmdSetDepthBounds`).  Body
@@ -10960,11 +11066,13 @@ pub unsafe extern "C" fn vkCmdSetDepthBounds(
     min_depth:      f32,
     max_depth:      f32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     let mut body = [0u8; 8];
     body[0..4].copy_from_slice(&min_depth.to_le_bytes());
     body[4..8].copy_from_slice(&max_depth.to_le_bytes());
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthBounds, &body);
+    })
 }
 // Dynamic stencil-test toggle (`vkCmdSetStencilTestEnable`).
 #[no_mangle]
@@ -10972,10 +11080,12 @@ pub unsafe extern "C" fn vkCmdSetStencilTestEnable(
     command_buffer: VkCommandBuffer,
     enable:         u32, /* VkBool32 */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetStencilTestEnable, &body);
+    })
 }
 // Dynamic rasterizer-discard toggle
 // (`vkCmdSetRasterizerDiscardEnable`).  Takes a VkBool32;
@@ -10986,10 +11096,12 @@ pub unsafe extern "C" fn vkCmdSetRasterizerDiscardEnable(
     command_buffer: VkCommandBuffer,
     enable:         u32, /* VkBool32 */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetRasterizerDiscardEnable, &body);
+    })
 }
 // Dynamic depth-bias toggle (`vkCmdSetDepthBiasEnable`).
 #[no_mangle]
@@ -10997,10 +11109,12 @@ pub unsafe extern "C" fn vkCmdSetDepthBiasEnable(
     command_buffer: VkCommandBuffer,
     enable:         u32, /* VkBool32 */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthBiasEnable, &body);
+    })
 }
 // Dynamic primitive-restart toggle
 // (`vkCmdSetPrimitiveRestartEnable`).  4-byte VkBool32.
@@ -11009,10 +11123,12 @@ pub unsafe extern "C" fn vkCmdSetPrimitiveRestartEnable(
     command_buffer: VkCommandBuffer,
     enable:         u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let body = enable.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetPrimitiveRestartEnable, &body);
+    })
 }
 
 /// `vkCmdSetColorWriteEnableEXT` — dynamic per-attachment color write enables (`VK_EXT_color_write_enable`).
@@ -11022,6 +11138,7 @@ pub unsafe extern "C" fn vkCmdSetColorWriteEnableEXT(
     attachment_count:      u32,
     p_color_write_enables: *const u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if attachment_count > residency::MAX_COLOR_ATTACHMENTS
         || (attachment_count > 0 && p_color_write_enables.is_null())
@@ -11039,6 +11156,7 @@ pub unsafe extern "C" fn vkCmdSetColorWriteEnableEXT(
     }
     cb.has_ext_dyn_state = true;
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetColorWriteEnable, &mask.to_le_bytes());
+    })
 }
 
 unsafe fn push_eds3_u32(command_buffer: VkCommandBuffer, tag: u8, val: u32) {
@@ -11085,6 +11203,7 @@ pub unsafe extern "C" fn vkCmdSetLineStipple(
     line_stipple_factor: u32,
     line_stipple_pattern: u16,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let mut body = [0u8; 7];
@@ -11092,48 +11211,63 @@ pub unsafe extern "C" fn vkCmdSetLineStipple(
     body[1..5].copy_from_slice(&line_stipple_factor.to_le_bytes());
     body[5..7].copy_from_slice(&line_stipple_pattern.to_le_bytes());
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetExtDynState3, &body);
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdSetPolygonModeEXT(command_buffer: VkCommandBuffer, polygon_mode: u32) {
+    ffi_guard_or((), || {
     // SAFETY: forwarded to bounded frame encoder.
     unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::POLYGON_MODE, polygon_mode) };
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdSetDepthClampEnableEXT(command_buffer: VkCommandBuffer, depth_clamp_enable: u32) {
+    ffi_guard_or((), || {
     // SAFETY: forwarded to bounded frame encoder.
     unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::DEPTH_CLAMP_ENABLE, depth_clamp_enable) };
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdSetDepthClipEnableEXT(command_buffer: VkCommandBuffer, depth_clip_enable: u32) {
+    ffi_guard_or((), || {
     // SAFETY: forwarded to bounded frame encoder.
     unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::DEPTH_CLIP_ENABLE, depth_clip_enable) };
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdSetDepthClipNegativeOneToOneEXT(command_buffer: VkCommandBuffer, negative_one_to_one: u32) {
+    ffi_guard_or((), || {
     // SAFETY: forwarded to bounded frame encoder.
     unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::DEPTH_CLIP_NEGATIVE_ONE_TO_ONE, negative_one_to_one) };
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdSetProvokingVertexModeEXT(command_buffer: VkCommandBuffer, provoking_vertex_mode: u32) {
+    ffi_guard_or((), || {
     // SAFETY: forwarded to bounded frame encoder.
     unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::PROVOKING_VERTEX_MODE, provoking_vertex_mode) };
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdSetLogicOpEnableEXT(command_buffer: VkCommandBuffer, logic_op_enable: u32) {
+    ffi_guard_or((), || {
     // SAFETY: forwarded to bounded frame encoder.
     unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::LOGIC_OP_ENABLE, logic_op_enable) };
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdSetLineRasterizationModeEXT(command_buffer: VkCommandBuffer, line_rasterization_mode: u32) {
+    ffi_guard_or((), || {
     // SAFETY: forwarded to bounded frame encoder.
     unsafe { push_eds3_u32(command_buffer, aqueduct_gpu::opcodes::ext_dyn3::LINE_RASTERIZATION_MODE, line_rasterization_mode) };
+    })
 }
 
 #[no_mangle]
@@ -11143,6 +11277,7 @@ pub unsafe extern "C" fn vkCmdSetColorBlendEnableEXT(
     attachment_count: u32,
     p_color_blend_enables: *const u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: forwarded to bounded frame encoder.
     unsafe {
         push_eds3_per_att_flags(
@@ -11154,6 +11289,7 @@ pub unsafe extern "C" fn vkCmdSetColorBlendEnableEXT(
             true,
         );
     }
+    })
 }
 
 #[no_mangle]
@@ -11163,6 +11299,7 @@ pub unsafe extern "C" fn vkCmdSetColorWriteMaskEXT(
     attachment_count: u32,
     p_color_write_masks: *const u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: forwarded to bounded frame encoder.
     unsafe {
         push_eds3_per_att_flags(
@@ -11174,6 +11311,7 @@ pub unsafe extern "C" fn vkCmdSetColorWriteMaskEXT(
             false,
         );
     }
+    })
 }
 
 #[no_mangle]
@@ -11183,6 +11321,7 @@ pub unsafe extern "C" fn vkCmdSetColorBlendEquationEXT(
     attachment_count: u32,
     p_color_blend_equations: *const ash::vk::ColorBlendEquationEXT,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if attachment_count == 0 {
         return;
@@ -11215,6 +11354,7 @@ pub unsafe extern "C" fn vkCmdSetColorBlendEquationEXT(
     }
     cb.has_ext_dyn_state = true;
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetExtDynState3, &body);
+    })
 }
 
 /// `vkCmdSetVertexInputEXT` — dynamic vertex input bindings & attributes (`VK_EXT_vertex_input_dynamic_state`).
@@ -11226,6 +11366,7 @@ pub unsafe extern "C" fn vkCmdSetVertexInputEXT(
     vertex_attribute_description_count: u32,
     p_vertex_attribute_descriptions:    *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if vertex_binding_description_count > aqueduct_gpu::MAX_SET_VERTEX_BINDINGS
         || vertex_attribute_description_count > aqueduct_gpu::MAX_SET_VERTEX_ATTRS
@@ -11269,6 +11410,7 @@ pub unsafe extern "C" fn vkCmdSetVertexInputEXT(
     if cb.frame.push_set_vertex_input(&cmd).is_err() {
         cb.recording_error = true;
     }
+    })
 }
 
 // Dynamic stencil per-face state entries.  Each pushes a
@@ -11282,12 +11424,14 @@ pub unsafe extern "C" fn vkCmdSetStencilCompareMask(
     face_mask:      u32, /* VkStencilFaceFlags */
     compare_mask:   u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let mut body = [0u8; 8];
     body[0..4].copy_from_slice(&face_mask.to_le_bytes());
     body[4..8].copy_from_slice(&compare_mask.to_le_bytes());
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetStencilCompareMask, &body);
+    })
 }
 
 #[no_mangle]
@@ -11296,12 +11440,14 @@ pub unsafe extern "C" fn vkCmdSetStencilWriteMask(
     face_mask:      u32,
     write_mask:     u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let mut body = [0u8; 8];
     body[0..4].copy_from_slice(&face_mask.to_le_bytes());
     body[4..8].copy_from_slice(&write_mask.to_le_bytes());
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetStencilWriteMask, &body);
+    })
 }
 
 #[no_mangle]
@@ -11310,12 +11456,14 @@ pub unsafe extern "C" fn vkCmdSetStencilReference(
     face_mask:      u32,
     reference:      u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let mut body = [0u8; 8];
     body[0..4].copy_from_slice(&face_mask.to_le_bytes());
     body[4..8].copy_from_slice(&reference.to_le_bytes());
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetStencilReference, &body);
+    })
 }
 
 /// `vkCmdSetStencilOp` — face_mask + failOp/passOp/depthFailOp/compareOp.
@@ -11329,6 +11477,7 @@ pub unsafe extern "C" fn vkCmdSetStencilOp(
     depth_fail_op:  u32,
     compare_op:     u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let mut body = [0u8; 20];
@@ -11338,6 +11487,7 @@ pub unsafe extern "C" fn vkCmdSetStencilOp(
     body[12..16].copy_from_slice(&depth_fail_op.to_le_bytes());
     body[16..20].copy_from_slice(&compare_op.to_le_bytes());
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetStencilOp, &body);
+    })
 }
 
 /// `vkCmdPushConstants` — record push-constant bytes.
@@ -11363,6 +11513,7 @@ pub unsafe extern "C" fn vkCmdPushConstants(
     size:           u32,
     p_values:       *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if p_values.is_null() || size == 0 { return; }
     let Some(end) = (offset as usize).checked_add(size as usize) else { return };
@@ -11395,6 +11546,7 @@ pub unsafe extern "C" fn vkCmdPushConstants(
     body[4..4 + effective.len()].copy_from_slice(effective);
     cb.last_emitted_push_constants = Some((stage_byte, effective.len(), cb.push_constants));
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::PushConstants, &body[..4 + effective.len()]);
+    })
 }
 
 /// `vkCmdDraw` — record a non-indexed draw.
@@ -11410,11 +11562,13 @@ pub unsafe extern "C" fn vkCmdDraw(
     first_vertex:   u32,
     first_instance: u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_device_write_work = true;
     let _ = cb.frame.push_draw(aqueduct_gpu::frame::DrawCmd {
         vertex_count, instance_count, first_vertex, first_instance,
     });
+    })
 }
 
 /// Helper: resolve a VkBuffer u64 to its daemon-side ResourceId via
@@ -11446,6 +11600,7 @@ pub unsafe extern "C" fn vkCmdBindVertexBuffers(
     p_buffers:       *const u64,
     p_offsets:       *const u64,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if p_buffers.is_null() || p_offsets.is_null() { return; }
     for i in 0..binding_count {
@@ -11461,6 +11616,7 @@ pub unsafe extern "C" fn vkCmdBindVertexBuffers(
             offset,
         });
     }
+    })
 }
 
 /// `vkCmdBindIndexBuffer` — one `BindIndexBuf` FrameOp using the
@@ -11477,6 +11633,7 @@ pub unsafe extern "C" fn vkCmdBindIndexBuffer(
     offset:         u64,
     index_type:     u32, /* VkIndexType */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if buffer != 0 {
         residency::push_unique_bounded(&mut cb.referenced_buffers, buffer);
@@ -11493,6 +11650,7 @@ pub unsafe extern "C" fn vkCmdBindIndexBuffer(
         index_type: it,
         offset,
     });
+    })
 }
 
 /// `vkCmdBindIndexBuffer2KHR` — `VK_KHR_maintenance5` / Vulkan 1.4 entry.
@@ -11504,8 +11662,10 @@ pub unsafe extern "C" fn vkCmdBindIndexBuffer2KHR(
     _size:          u64,
     index_type:     u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: delegates to `vkCmdBindIndexBuffer`.
     unsafe { vkCmdBindIndexBuffer(command_buffer, buffer, offset, index_type) };
+    })
 }
 
 /// `vkCmdDrawIndexed` — like vkCmdDraw but with an index-buffer
@@ -11520,12 +11680,14 @@ pub unsafe extern "C" fn vkCmdDrawIndexed(
     vertex_offset:  i32,
     first_instance: u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_device_write_work = true;
     let _ = cb.frame.push_draw_indexed(aqueduct_gpu::frame::DrawIndexedCmd {
         index_count, instance_count, first_index,
         vertex_offset, first_instance,
     });
+    })
 }
 
 /// `vkCmdDrawMultiEXT` — record a sequence of non-indexed draws sharing
@@ -11546,6 +11708,7 @@ pub unsafe extern "C" fn vkCmdDrawMultiEXT(
     first_instance: u32,
     stride:         u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is validated inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if draw_count == 0 || instance_count == 0 {
@@ -11586,6 +11749,7 @@ pub unsafe extern "C" fn vkCmdDrawMultiEXT(
     if cb.frame.push_draw_multi(&cmd).is_err() {
         cb.recording_error = true;
     }
+    })
 }
 
 /// `vkCmdDrawMultiIndexedEXT` — record a sequence of indexed draws sharing
@@ -11608,6 +11772,7 @@ pub unsafe extern "C" fn vkCmdDrawMultiIndexedEXT(
     stride:          u32,
     p_vertex_offset: *const i32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is validated inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if draw_count == 0 || instance_count == 0 {
@@ -11655,6 +11820,7 @@ pub unsafe extern "C" fn vkCmdDrawMultiIndexedEXT(
     if cb.frame.push_draw_multi_indexed(&cmd).is_err() {
         cb.recording_error = true;
     }
+    })
 }
 
 /// `vkCreateImage` — record an AtriumImage. The memory binding
@@ -11681,6 +11847,7 @@ pub unsafe extern "C" fn vkCreateImage(
     _p_allocator:    *const c_void,
     p_image:         *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_create_info.is_null() || p_image.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -11796,6 +11963,7 @@ pub unsafe extern "C" fn vkCreateImage(
     }
     std::ptr::write_unaligned(p_image, handle);
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroyImage` — drop the AtriumImage entry. Backing memory
@@ -11806,12 +11974,14 @@ pub unsafe extern "C" fn vkDestroyImage(
     image:        u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || image == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
     let id = dev.images.lock().ok().and_then(|mut map| map.remove(&image)).and_then(|img| img.image_id);
     if let (Some(id), Some(inst)) = (id, dev.instance.as_ref().filter(|inst| !inst.checked_compute || inst.checked_graphics)) {
         if let Some(mut c) = inst.client.as_ref().and_then(|mutex| mutex.lock().ok()) { let _ = c.destroy_image(id); }
     }
+    })
 }
 
 /// `vkGetImageMemoryRequirements` — report (width × height × depth
@@ -11830,6 +12000,7 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
     image:            u64,
     p_requirements:   *mut ash::vk::MemoryRequirements,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || p_requirements.is_null() { return; }
     // SAFETY: `device` is non-null and borrows a live `AtriumDevice`.
     let dev = unsafe { &*(device as *const AtriumDevice) };
@@ -11967,6 +12138,7 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements(
             },
         );
     }
+    })
 }
 
 /// `vkBindImageMemory` — associate `image` with `memory_offset` in
@@ -11981,6 +12153,7 @@ pub unsafe extern "C" fn vkBindImageMemory(
     memory:        u64,
     memory_offset: u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || image == 0 || memory == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -12043,6 +12216,7 @@ pub unsafe extern "C" fn vkBindImageMemory(
     img.image_id      = image_id;
     img.device_dirty  = false;
     VK_SUCCESS
+    })
 }
 
 /// `vkCreateShaderModule` — sha-256 the SPIR-V bytecode, attempt
@@ -12067,6 +12241,7 @@ pub unsafe extern "C" fn vkCreateShaderModule(
     _p_allocator:    *const c_void,
     p_shader_module: *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     use sha2::Digest;
     if device.is_null() || p_create_info.is_null() || p_shader_module.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -12210,6 +12385,7 @@ pub unsafe extern "C" fn vkCreateShaderModule(
     }
     *p_shader_module = handle;
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroyShaderModule` — drop the local mapping. The
@@ -12221,11 +12397,13 @@ pub unsafe extern "C" fn vkDestroyShaderModule(
     module:       u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || module == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
     if let Ok(mut s) = dev.shaders.lock() {
         s.remove(&module);
     }
+    })
 }
 
 /// `vkCreateImageView` — record a (VkImageView u64 → VkImage u64)
@@ -12249,6 +12427,7 @@ pub unsafe extern "C" fn vkCreateImageView(
     _p_allocator:  *const c_void,
     p_view:        *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_create_info.is_null() || p_view.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -12383,6 +12562,7 @@ pub unsafe extern "C" fn vkCreateImageView(
         *p_view = handle;
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroyImageView` — drop the mapping and destroy any daemon-side view.
@@ -12396,6 +12576,7 @@ pub unsafe extern "C" fn vkDestroyImageView(
     view:         u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || view == 0 { return; }
     // SAFETY: `device` is non-null and borrows a live `AtriumDevice`.
     let dev = unsafe { &*(device as *const AtriumDevice) };
@@ -12406,6 +12587,7 @@ pub unsafe extern "C" fn vkDestroyImageView(
             let _ = c.destroy_image_view(vid);
         }
     }
+    })
 }
 
 /// `vkCreateRenderPass` — return a unique non-zero u64. We don't
@@ -12420,6 +12602,7 @@ pub unsafe extern "C" fn vkCreateRenderPass(
     _p_allocator:    *const c_void,
     p_render_pass:   *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_render_pass.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -12539,6 +12722,7 @@ pub unsafe extern "C" fn vkCreateRenderPass(
     }
     *p_render_pass = h;
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroyRenderPass` — drop cached `AtriumRenderPass` metadata.
@@ -12548,9 +12732,11 @@ pub unsafe extern "C" fn vkDestroyRenderPass(
     render_pass:   u64,
     _p_allocator:   *const c_void,
 ) {
+    ffi_guard_or((), || {
     if let Some(dev) = device.cast::<AtriumDevice>().as_ref() {
         if let Ok(mut passes) = dev.render_passes.lock() {passes.remove(&render_pass);}
     }
+    })
 }
 
 /// `vkCreateRenderPass2` — Vulkan 1.2 / `VK_KHR_create_renderpass2` variant
@@ -12562,6 +12748,7 @@ pub unsafe extern "C" fn vkCreateRenderPass2(
     _p_allocator:    *const c_void,
     p_render_pass:   *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_create_info.is_null() || p_render_pass.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -12726,6 +12913,7 @@ pub unsafe extern "C" fn vkCreateRenderPass2(
     }
     *p_render_pass = h;
     VK_SUCCESS
+    })
 }
 
 /// `vkCmdBeginRenderPass2` — Vulkan 1.2 variant. Takes a second
@@ -12747,10 +12935,12 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass2(
     p_render_pass_begin: *const c_void,
     p_subpass_begin_info: *const c_void,
 ) {
+    ffi_guard_or((), || {
     let contents = if !p_subpass_begin_info.is_null() {
         std::ptr::read_unaligned((p_subpass_begin_info as *const u8).add(16) as *const u32)
     } else { 0 };
     vkCmdBeginRenderPass(command_buffer, p_render_pass_begin, contents)
+    })
 }
 
 /// `vkCmdNextSubpass2` — delegate to vkCmdNextSubpass with the
@@ -12761,10 +12951,12 @@ pub unsafe extern "C" fn vkCmdNextSubpass2(
     p_subpass_begin_info: *const c_void,
     _p_subpass_end_info:  *const c_void,
 ) {
+    ffi_guard_or((), || {
     let contents = if !p_subpass_begin_info.is_null() {
         std::ptr::read_unaligned((p_subpass_begin_info as *const u8).add(16) as *const u32)
     } else { 0 };
     vkCmdNextSubpass(command_buffer, contents)
+    })
 }
 
 /// `vkCmdEndRenderPass2` — VkSubpassEndInfo carries no payload
@@ -12774,7 +12966,9 @@ pub unsafe extern "C" fn vkCmdEndRenderPass2(
     command_buffer: VkCommandBuffer,
     _p_subpass_end_info: *const c_void,
 ) {
+    ffi_guard_or((), || {
     vkCmdEndRenderPass(command_buffer)
+    })
 }
 
 /// `vkCreateFramebuffer` — record the attachment image views +
@@ -12792,6 +12986,7 @@ pub unsafe extern "C" fn vkCreateFramebuffer(
     _p_allocator:    *const c_void,
     p_framebuffer:   *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_create_info.is_null() || p_framebuffer.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -12853,6 +13048,7 @@ pub unsafe extern "C" fn vkCreateFramebuffer(
     }
     *p_framebuffer = handle;
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroyFramebuffer` — drop the mapping.
@@ -12862,11 +13058,13 @@ pub unsafe extern "C" fn vkDestroyFramebuffer(
     framebuffer:  u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || framebuffer == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
     if let Ok(mut f) = dev.framebuffers.lock() {
         f.remove(&framebuffer);
     }
+    })
 }
 
 /// `vkCmdBeginRenderPass` — push a `BeginRenderPass` FrameOp
@@ -13584,6 +13782,7 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
     p_render_pass_begin: *const c_void,
     _contents:         u32, /* VkSubpassContents */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if p_render_pass_begin.is_null() || cb.device.is_null() { return; }
     if cb.in_render_pass || cb.in_dynamic_rendering || cb.multiview_capture.is_some() {
@@ -13782,6 +13981,7 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
         cb.in_render_pass = false;
         cb.active_render_pass = None;
     }
+    })
 }
 
 /// `vkCmdEndRenderPass` — close the current subpass (replaying multiview if active).
@@ -13789,6 +13989,7 @@ pub unsafe extern "C" fn vkCmdBeginRenderPass(
 pub unsafe extern "C" fn vkCmdEndRenderPass(
     command_buffer: VkCommandBuffer,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if !cb.in_render_pass {
         return;
@@ -13796,6 +13997,7 @@ pub unsafe extern "C" fn vkCmdEndRenderPass(
     end_current_subpass(cb);
     cb.in_render_pass = false;
     cb.active_render_pass = None;
+    })
 }
 
 /// `vkCmdBeginRendering` — Vulkan 1.3 dynamic-rendering entry.
@@ -13828,6 +14030,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
     command_buffer:    VkCommandBuffer,
     p_rendering_info:  *const c_void,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if p_rendering_info.is_null() || cb.device.is_null() { return; }
@@ -14238,6 +14441,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
             });
         }
     }
+    })
 }
 
 /// `vkCmdEndRendering` — 1.3 dynamic-rendering counterpart to
@@ -14250,6 +14454,7 @@ pub unsafe extern "C" fn vkCmdBeginRendering(
 pub unsafe extern "C" fn vkCmdEndRendering(
     command_buffer: VkCommandBuffer,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.device.is_null() {
@@ -14268,6 +14473,7 @@ pub unsafe extern "C" fn vkCmdEndRendering(
     cb.dynamic_rendering_color_views.clear();
     cb.dynamic_rendering_depth_view = None;
     end_current_subpass(cb);
+    })
 }
 
 /// `vkCreateFence` — allocate a u64 handle + signaled bit. Reads
@@ -14280,6 +14486,7 @@ pub unsafe extern "C" fn vkCreateFence(
     _p_allocator:    *const c_void,
     p_fence:         *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_fence.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -14316,6 +14523,7 @@ pub unsafe extern "C" fn vkCreateFence(
     }
     *p_fence = h;
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
@@ -14324,11 +14532,13 @@ pub unsafe extern "C" fn vkDestroyFence(
     fence:        u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || fence == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
     if let Ok(mut f) = dev.fences.lock() {
         f.remove(&fence);
     }
+    })
 }
 
 #[doc(hidden)]
@@ -14420,6 +14630,7 @@ pub unsafe extern "C" fn vkWaitForFences(
     wait_all:     u32, /* VkBool32 */
     timeout_ns:   u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || fence_count > residency::MAX_SUBMIT_COUNT {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -14491,6 +14702,7 @@ pub unsafe extern "C" fn vkWaitForFences(
         .map(|dl| dl.saturating_duration_since(std::time::Instant::now()).as_nanos().min(u64::MAX as u128) as u64)
         .unwrap_or(u64::MAX);
     sync_device_queue(dev, sync_timeout)
+    })
 }
 
 /// `vkResetFences` — clear the signaled bit on each.
@@ -14500,6 +14712,7 @@ pub unsafe extern "C" fn vkResetFences(
     fence_count:  u32,
     p_fences:     *const u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_fences.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -14513,6 +14726,7 @@ pub unsafe extern "C" fn vkResetFences(
         }
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkGetFenceStatus` — VK_SUCCESS = signaled, VK_NOT_READY (3)
@@ -14522,6 +14736,7 @@ pub unsafe extern "C" fn vkGetFenceStatus(
     device: VkDevice,
     fence:  u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || fence == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -14535,6 +14750,7 @@ pub unsafe extern "C" fn vkGetFenceStatus(
         Some(false) => VK_NOT_READY,
         None        => VK_ERROR_DEVICE_LOST,
     }
+    })
 }
 
 /// `vkCreateSemaphore` — opaque non-zero u64. Atrium's
@@ -14547,6 +14763,7 @@ pub unsafe extern "C" fn vkCreateSemaphore(
     _p_allocator:     *const c_void,
     p_semaphore:      *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_semaphore.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -14603,6 +14820,7 @@ pub unsafe extern "C" fn vkCreateSemaphore(
     map.insert(h, sem);
     std::ptr::write_unaligned(p_semaphore, h);
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
@@ -14611,6 +14829,7 @@ pub unsafe extern "C" fn vkDestroySemaphore(
     semaphore:    u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || semaphore == 0 {
         return;
     }
@@ -14618,6 +14837,7 @@ pub unsafe extern "C" fn vkDestroySemaphore(
     if let Ok(mut map) = dev.semaphores.lock() {
         map.remove(&semaphore);
     }
+    })
 }
 
 /// `vkCreateSampler` — read filter/address/lod fields and call
@@ -14647,6 +14867,7 @@ pub unsafe extern "C" fn vkCreateSampler(
     _p_allocator:  *const c_void,
     p_sampler:     *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_create_info.is_null() || p_sampler.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -14731,6 +14952,7 @@ pub unsafe extern "C" fn vkCreateSampler(
         *p_sampler = h;
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroySampler` — drop the sampler handle and destroy any daemon-side sampler.
@@ -14744,6 +14966,7 @@ pub unsafe extern "C" fn vkDestroySampler(
     sampler:      u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || sampler == 0 { return; }
     // SAFETY: `device` is non-null and borrows a live `AtriumDevice`.
     let dev = unsafe { &*(device as *const AtriumDevice) };
@@ -14754,6 +14977,7 @@ pub unsafe extern "C" fn vkDestroySampler(
             let _ = c.destroy_sampler(sid);
         }
     }
+    })
 }
 
 /// `vkCreateDescriptorSetLayout` — opaque non-zero u64. The host
@@ -14767,6 +14991,7 @@ pub unsafe extern "C" fn vkCreateDescriptorSetLayout(
     _p_allocator:     *const c_void,
     p_set_layout:     *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_set_layout.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -14901,6 +15126,7 @@ pub unsafe extern "C" fn vkCreateDescriptorSetLayout(
     // SAFETY: `p_set_layout` was checked non-null and caller guarantees 8 writable bytes.
     unsafe { std::ptr::write_unaligned(p_set_layout, h); }
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
@@ -14909,6 +15135,7 @@ pub unsafe extern "C" fn vkDestroyDescriptorSetLayout(
     set_layout:     u64,
     _p_allocator:   *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || set_layout == 0 {
         return;
     }
@@ -14917,6 +15144,7 @@ pub unsafe extern "C" fn vkDestroyDescriptorSetLayout(
     if let Ok(mut dsls) = dev.descriptor_set_layouts.lock() {
         dsls.remove(&set_layout);
     }
+    })
 }
 
 /// `vkCreateDescriptorPool` — opaque non-zero u64. We don't
@@ -14928,6 +15156,7 @@ pub unsafe extern "C" fn vkCreateDescriptorPool(
     _p_allocator:    *const c_void,
     p_pool:          *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_pool.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -14937,6 +15166,7 @@ pub unsafe extern "C" fn vkCreateDescriptorPool(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *p_pool = h;
     VK_SUCCESS
+    })
 }
 
 /// Drain all backend `UNIFORM_BUFFER` and `DeviceMemory` IDs backing inline
@@ -14977,6 +15207,7 @@ pub unsafe extern "C" fn vkDestroyDescriptorPool(
     pool:         u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || pool == 0 {
         return;
     }
@@ -14994,6 +15225,7 @@ pub unsafe extern "C" fn vkDestroyDescriptorPool(
         }
     }
     destroy_inline_ubo_resources(dev, to_destroy);
+    })
 }
 
 /// `vkAllocateDescriptorSets` — allocate N empty descriptor sets.
@@ -15008,6 +15240,7 @@ pub unsafe extern "C" fn vkAllocateDescriptorSets(
     p_allocate_info:  *const c_void,
     p_descriptor_sets: *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_allocate_info.is_null() || p_descriptor_sets.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -15145,6 +15378,7 @@ pub unsafe extern "C" fn vkAllocateDescriptorSets(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     VK_SUCCESS
+    })
 }
 
 const DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK: u32 =
@@ -15822,6 +16056,7 @@ pub unsafe extern "C" fn vkUpdateDescriptorSets(
     descriptor_copy_count:  u32,
     p_descriptor_copies:    *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() {
         return;
     }
@@ -15973,6 +16208,7 @@ pub unsafe extern "C" fn vkUpdateDescriptorSets(
             }
         }
     }
+    })
 }
 
 /// `vkCmdBindDescriptorSets` — push one `BindDescriptors` FrameOp
@@ -15996,6 +16232,7 @@ pub unsafe extern "C" fn vkCmdBindDescriptorSets(
     dynamic_offset_count:  u32,
     p_dynamic_offsets:     *const u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if descriptor_set_count == 0 {
@@ -16063,6 +16300,7 @@ pub unsafe extern "C" fn vkCmdBindDescriptorSets(
             });
         }
     }
+    })
 }
 
 /// `vkCmdCopyBuffer` — buffer-to-buffer region copy (`FrameOp::CopyBuffer`).
@@ -16079,6 +16317,7 @@ pub unsafe extern "C" fn vkCmdCopyBuffer(
     region_count:   u32,
     p_regions:      *const c_void,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if p_regions.is_null() || cb.device.is_null() || region_count == 0 { return; }
@@ -16109,6 +16348,7 @@ pub unsafe extern "C" fn vkCmdCopyBuffer(
         dst_buffer_id: dst_id,
         regions,
     });
+    })
 }
 
 /// `vkCmdCopyBufferToImage` — push a CopyBufToImg FrameOp with
@@ -16138,6 +16378,7 @@ pub unsafe extern "C" fn vkCmdCopyBufferToImage(
     region_count:    u32,
     p_regions:       *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if region_count == 0
         || p_regions.is_null()
@@ -16186,6 +16427,7 @@ pub unsafe extern "C" fn vkCmdCopyBufferToImage(
         body.extend_from_slice(slice);
     }
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::CopyBufToImg, &body);
+    })
 }
 
 /// `vkCmdPipelineBarrier` — push a PipelineBarrier FrameOp.
@@ -16216,6 +16458,7 @@ pub unsafe extern "C" fn vkCmdPipelineBarrier(
     image_barrier_count:      u32,
     _p_image_memory_barriers: *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     let compute = ash::vk::PipelineStageFlags::COMPUTE_SHADER.as_raw();
     let host = ash::vk::PipelineStageFlags::HOST.as_raw();
@@ -16241,6 +16484,7 @@ pub unsafe extern "C" fn vkCmdPipelineBarrier(
     body[ 9..10].copy_from_slice(&[buffer_barrier_count.min(255) as u8]);
     body[10..11].copy_from_slice(&[image_barrier_count.min(255)  as u8]);
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::PipelineBarrier, &body);
+    })
 }
 
 /// `vkGetImageSubresourceLayout` — describe the linear layout of
@@ -16268,6 +16512,7 @@ pub unsafe extern "C" fn vkGetImageSubresourceLayout(
     _p_subresource: *const c_void, /* VkImageSubresource — accepted but ignored */
     p_layout:      *mut c_void,    /* VkSubresourceLayout */
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || p_layout.is_null() || image == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
     let (width, height, format) = {
@@ -16295,6 +16540,7 @@ pub unsafe extern "C" fn vkGetImageSubresourceLayout(
     put64(16, row_pitch);  // rowPitch
     put64(24, size);       // arrayPitch
     put64(32, size);       // depthPitch
+    })
 }
 
 /// `vkGetImageSubresourceLayout2KHR` — `VK_KHR_maintenance5` / Vulkan 1.4 entry.
@@ -16305,6 +16551,7 @@ pub unsafe extern "C" fn vkGetImageSubresourceLayout2KHR(
     p_subresource: *const c_void,
     p_layout:      *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || image == 0 || p_subresource.is_null() || p_layout.is_null() {
         return;
     }
@@ -16321,6 +16568,7 @@ pub unsafe extern "C" fn vkGetImageSubresourceLayout2KHR(
             (&mut out.subresource_layout as *mut ash::vk::SubresourceLayout).cast(),
         );
     }
+    })
 }
 
 /// `vkGetDeviceImageSubresourceLayoutKHR` — `VK_KHR_maintenance5` / Vulkan 1.4 entry.
@@ -16330,6 +16578,7 @@ pub unsafe extern "C" fn vkGetDeviceImageSubresourceLayoutKHR(
     p_info:   *const c_void,
     p_layout: *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if p_info.is_null() || p_layout.is_null() {
         return;
     }
@@ -16363,6 +16612,7 @@ pub unsafe extern "C" fn vkGetDeviceImageSubresourceLayoutKHR(
         array_pitch: size,
         depth_pitch,
     };
+    })
 }
 
 /// `vkGetRenderAreaGranularity` — Vulkan 1.0 core render-area granularity (`1x1`).
@@ -16372,6 +16622,7 @@ pub unsafe extern "C" fn vkGetRenderAreaGranularity(
     _render_pass:  u64,
     p_granularity: *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || p_granularity.is_null() {
         return;
     }
@@ -16382,6 +16633,7 @@ pub unsafe extern "C" fn vkGetRenderAreaGranularity(
             ash::vk::Extent2D { width: 1, height: 1 },
         );
     }
+    })
 }
 
 /// `vkGetRenderingAreaGranularityKHR` — `VK_KHR_maintenance5` / Vulkan 1.4 entry.
@@ -16391,6 +16643,7 @@ pub unsafe extern "C" fn vkGetRenderingAreaGranularityKHR(
     _p_rendering_area_info: *const c_void,
     p_granularity:         *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if p_granularity.is_null() {
         return;
     }
@@ -16401,6 +16654,7 @@ pub unsafe extern "C" fn vkGetRenderingAreaGranularityKHR(
             ash::vk::Extent2D { width: 1, height: 1 },
         );
     }
+    })
 }
 
 /// `vkCmdPipelineBarrier2` — Vulkan 1.3 mandatory barrier with
@@ -16438,6 +16692,7 @@ pub unsafe extern "C" fn vkCmdPipelineBarrier2(
     command_buffer: VkCommandBuffer,
     p_dependency_info: *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if p_dependency_info.is_null() { return; }
     let dep = p_dependency_info as *const u8;
@@ -16468,6 +16723,7 @@ pub unsafe extern "C" fn vkCmdPipelineBarrier2(
     body[ 9..10].copy_from_slice(&[buf_count.min(255) as u8]);
     body[10..11].copy_from_slice(&[img_count.min(255) as u8]);
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::PipelineBarrier, &body);
+    })
 }
 
 /// `vkDeviceWaitIdle` — every prior vkQueueSubmit was synchronous
@@ -16478,10 +16734,12 @@ pub unsafe extern "C" fn vkCmdPipelineBarrier2(
 pub unsafe extern "C" fn vkDeviceWaitIdle(
     device: VkDevice,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if !device.is_null() {
         return sync_device_queue(&*(device as *const AtriumDevice), u64::MAX);
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkQueueWaitIdle` — wait for the single queue's owning device to finish
@@ -16490,6 +16748,7 @@ pub unsafe extern "C" fn vkDeviceWaitIdle(
 pub unsafe extern "C" fn vkQueueWaitIdle(
     queue: VkQueue,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if !queue.is_null() {
         let q = &*(queue as *const AtriumQueue);
         if !q._device.is_null() {
@@ -16497,6 +16756,7 @@ pub unsafe extern "C" fn vkQueueWaitIdle(
         }
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkCreateComputePipelines` — like `vkCreateGraphicsPipelines`
@@ -16514,6 +16774,7 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
     _p_allocator:       *const c_void,
     p_pipelines:        *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_pipelines.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -16756,6 +17017,7 @@ pub unsafe extern "C" fn vkCreateComputePipelines(
         }
     }
     overall_result
+    })
 }
 
 enum PreparedComputeStage {
@@ -16963,11 +17225,13 @@ pub unsafe extern "C" fn vkCmdDispatch(
     group_count_y:  u32,
     group_count_z:  u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_compute_dispatch = true;
     let _ = cb.frame.push_dispatch(aqueduct_gpu::frame::DispatchCmd {
         group_count_x, group_count_y, group_count_z,
     });
+    })
 }
 
 /// `vkCmdFillBuffer` — fill `[dst_offset, dst_offset+size)` of
@@ -16984,6 +17248,7 @@ pub unsafe extern "C" fn vkCmdFillBuffer(
     size:           u64,
     data:           u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if dst_buffer != 0 {
         residency::push_unique_bounded(&mut cb.referenced_buffers, dst_buffer);
@@ -16998,6 +17263,7 @@ pub unsafe extern "C" fn vkCmdFillBuffer(
     body[16..24].copy_from_slice(&size.to_le_bytes());
     body[24..28].copy_from_slice(&data.to_le_bytes());
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::FillBuffer, &body);
+    })
 }
 
 /// True when `cb` belongs to a `checked_compute` instance whose negotiated caps lack `CAPS_EXTENDED_CMDS`.
@@ -17024,6 +17290,7 @@ pub unsafe extern "C" fn vkCmdUpdateBuffer(
     data_size:      u64,
     p_data:         *const c_void,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is validated inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.in_render_pass
@@ -17052,6 +17319,7 @@ pub unsafe extern "C" fn vkCmdUpdateBuffer(
         offset: dst_offset,
         data,
     });
+    })
 }
 
 /// `vkCmdNextSubpass` — no-op today. Atrium's render-pass model
@@ -17064,6 +17332,7 @@ pub unsafe extern "C" fn vkCmdNextSubpass(
     command_buffer: VkCommandBuffer,
     _contents:      u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if !cb.in_render_pass || cb.device.is_null() {
         return;
@@ -17096,6 +17365,7 @@ pub unsafe extern "C" fn vkCmdNextSubpass(
         cb.in_render_pass = false;
         cb.active_render_pass = None;
     }
+    })
 }
 
 /// `vkCmdDrawIndirect` — push `DrawIndirect`. Body:
@@ -17109,6 +17379,7 @@ pub unsafe extern "C" fn vkCmdDrawIndirect(
     draw_count:     u32,
     stride:         u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if buffer != 0 {
         residency::push_unique_bounded(&mut cb.referenced_buffers, buffer);
@@ -17121,6 +17392,7 @@ pub unsafe extern "C" fn vkCmdDrawIndirect(
     body[16..20].copy_from_slice(&draw_count.to_le_bytes());
     body[20..24].copy_from_slice(&stride.to_le_bytes());
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::DrawIndirect, &body);
+    })
 }
 
 /// `vkCmdDrawIndexedIndirect` — indirect indexed draw (`FrameOp::DrawIndexedIndirect`).
@@ -17132,6 +17404,7 @@ pub unsafe extern "C" fn vkCmdDrawIndexedIndirect(
     draw_count:     u32,
     stride:         u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if buffer != 0 {
         residency::push_unique_bounded(&mut cb.referenced_buffers, buffer);
@@ -17144,6 +17417,7 @@ pub unsafe extern "C" fn vkCmdDrawIndexedIndirect(
         draw_count,
         stride,
     });
+    })
 }
 
 /// `vkCmdDispatchIndirect` — push `DispatchIndirect`. Body:
@@ -17154,6 +17428,7 @@ pub unsafe extern "C" fn vkCmdDispatchIndirect(
     buffer:         u64,
     offset:         u64,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_compute_dispatch = true;
     if buffer != 0 {
@@ -17164,6 +17439,7 @@ pub unsafe extern "C" fn vkCmdDispatchIndirect(
     body[ 0.. 4].copy_from_slice(&rid.to_le_bytes());
     body[ 8..16].copy_from_slice(&offset.to_le_bytes());
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::DispatchIndirect, &body);
+    })
 }
 
 /// `vkCmdSetLineWidth` — dynamic state. No FrameOp; today the
@@ -17174,7 +17450,9 @@ pub unsafe extern "C" fn vkCmdDispatchIndirect(
 pub unsafe extern "C" fn vkCmdSetLineWidth(
     _command_buffer: VkCommandBuffer,
     _line_width:     f32,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 /// `vkCmdSetDepthBias` -- 3 f32 args (constant factor,
 /// clamp, slope factor) pushed into the frame as a single
@@ -17186,6 +17464,7 @@ pub unsafe extern "C" fn vkCmdSetDepthBias(
     clamp:           f32,
     slope_factor:    f32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
     let mut body = [0u8; 12];
@@ -17193,6 +17472,7 @@ pub unsafe extern "C" fn vkCmdSetDepthBias(
     body[4..8].copy_from_slice(&clamp.to_le_bytes());
     body[8..12].copy_from_slice(&slope_factor.to_le_bytes());
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthBias, &body);
+    })
 }
 
 /// `vkCmdSetBlendConstants` — dynamic blend constant color `[f32; 4]`.
@@ -17201,6 +17481,7 @@ pub unsafe extern "C" fn vkCmdSetBlendConstants(
     command_buffer:    VkCommandBuffer,
     p_blend_constants: *const f32, /* [f32; 4] */
 ) {
+    ffi_guard_or((), || {
     if p_blend_constants.is_null() {
         return;
     }
@@ -17217,6 +17498,7 @@ pub unsafe extern "C" fn vkCmdSetBlendConstants(
     let _ = cb.frame.push_set_blend_constants(aqueduct_gpu::frame::SetBlendConstantsCmd {
         constants,
     });
+    })
 }
 
 /// Helper: resolve a VkImage u64 to its daemon-side ResourceId and `(mip_levels, array_layers)`.
@@ -17303,6 +17585,7 @@ pub unsafe extern "C" fn vkCmdClearColorImage(
     range_count:    u32,
     p_ranges:       *const c_void,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is validated inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.in_render_pass
@@ -17331,6 +17614,7 @@ pub unsafe extern "C" fn vkCmdClearColorImage(
         clear_words,
         ranges,
     });
+    })
 }
 
 /// `vkCmdClearDepthStencilImage` — outside active render pass; pushes
@@ -17344,6 +17628,7 @@ pub unsafe extern "C" fn vkCmdClearDepthStencilImage(
     range_count:      u32,
     p_ranges:         *const c_void,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is validated inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.in_render_pass
@@ -17376,6 +17661,7 @@ pub unsafe extern "C" fn vkCmdClearDepthStencilImage(
             ranges,
         },
     );
+    })
 }
 
 /// `vkCmdClearAttachments` — mid-render-pass clear (`FrameOp::ClearAttachments`).
@@ -17469,6 +17755,7 @@ pub unsafe extern "C" fn vkCmdClearAttachments(
     rect_count:        u32,
     p_rects:           *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if attachment_count == 0 || rect_count == 0 || p_attachments.is_null() || p_rects.is_null() {
         return;
@@ -17520,6 +17807,7 @@ pub unsafe extern "C" fn vkCmdClearAttachments(
             }
         }
     }
+    })
 }
 
 /// `vkCmdCopyImage` — image-to-image region copy (`FrameOp::CopyImage`).
@@ -17533,6 +17821,7 @@ pub unsafe extern "C" fn vkCmdCopyImage(
     region_count:    u32,
     p_regions:       *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if region_count == 0 || p_regions.is_null() { return; }
     if region_count > residency::MAX_COPY_REGIONS { return; }
@@ -17563,6 +17852,7 @@ pub unsafe extern "C" fn vkCmdCopyImage(
         dst_layout: dst_image_layout,
         regions,
     });
+    })
 }
 
 /// `vkCmdBlitImage` — scaled image-to-image copy with filter.
@@ -17585,6 +17875,7 @@ pub unsafe extern "C" fn vkCmdBlitImage(
     p_regions:       *const c_void,
     filter:          u32, /* VkFilter */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if region_count == 0 || p_regions.is_null() || region_count > residency::MAX_COPY_REGIONS {
         return;
@@ -17614,6 +17905,7 @@ pub unsafe extern "C" fn vkCmdBlitImage(
         body.extend_from_slice(slice);
     }
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::Blit, &body);
+    })
 }
 
 fn emit_resolve_image_regions(
@@ -17692,6 +17984,7 @@ pub unsafe extern "C" fn vkCmdResolveImage(
     region_count:     u32,
     p_regions:        *const c_void,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if region_count == 0
@@ -17721,6 +18014,7 @@ pub unsafe extern "C" fn vkCmdResolveImage(
         });
     }
     emit_resolve_image_regions(cb, src_image, dst_image, regions);
+    })
 }
 
 /// `vkCmdCopyImageToBuffer` — image readback. Body:
@@ -17740,6 +18034,7 @@ pub unsafe extern "C" fn vkCmdCopyImageToBuffer(
     region_count:    u32,
     p_regions:       *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     // SAFETY: `cb.device` is null or borrows a live `AtriumDevice`.
     if unsafe { cb.device.as_ref() }.is_some_and(|dev| legacy_checked_graphics(dev.instance))
@@ -17785,6 +18080,7 @@ pub unsafe extern "C" fn vkCmdCopyImageToBuffer(
         body.extend_from_slice(slice);
     }
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::CopyImgToBuf, &body);
+    })
 }
 
 // ───── Query pools ──────────────────────────────────────────────
@@ -17796,6 +18092,7 @@ pub unsafe extern "C" fn vkCreateQueryPool(
     _p_allocator:   *const c_void,
     p_query_pool:   *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_query_pool.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -17885,6 +18182,7 @@ pub unsafe extern "C" fn vkCreateQueryPool(
     // SAFETY: `p_query_pool` was checked non-null.
     unsafe { std::ptr::write_unaligned(p_query_pool, h); }
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
@@ -17893,6 +18191,7 @@ pub unsafe extern "C" fn vkDestroyQueryPool(
     query_pool: u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || query_pool == 0 {
         return;
     }
@@ -17911,6 +18210,7 @@ pub unsafe extern "C" fn vkDestroyQueryPool(
             }
         }
     }
+    })
 }
 
 #[no_mangle]
@@ -17920,6 +18220,7 @@ pub unsafe extern "C" fn vkCmdBeginQuery(
     query: u32,
     flags: u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
         return;
@@ -17955,6 +18256,7 @@ pub unsafe extern "C" fn vkCmdBeginQuery(
         query,
         flags,
     });
+    })
 }
 
 #[no_mangle]
@@ -17963,6 +18265,7 @@ pub unsafe extern "C" fn vkCmdEndQuery(
     query_pool: u64,
     query: u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
         return;
@@ -17997,6 +18300,7 @@ pub unsafe extern "C" fn vkCmdEndQuery(
         pool_id: pool_id.raw(),
         query,
     });
+    })
 }
 
 #[no_mangle]
@@ -18006,6 +18310,7 @@ pub unsafe extern "C" fn vkCmdResetQueryPool(
     first_query: u32,
     query_count: u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
         return;
@@ -18041,6 +18346,7 @@ pub unsafe extern "C" fn vkCmdResetQueryPool(
         first_query,
         query_count,
     });
+    })
 }
 
 #[no_mangle]
@@ -18050,6 +18356,7 @@ pub unsafe extern "C" fn vkCmdWriteTimestamp(
     query_pool: u64,
     query: u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
         return;
@@ -18085,6 +18392,7 @@ pub unsafe extern "C" fn vkCmdWriteTimestamp(
         query,
         stage,
     });
+    })
 }
 
 /// `vkCmdCopyQueryPoolResults` — record query results copy into a VkBuffer.
@@ -18099,6 +18407,7 @@ pub unsafe extern "C" fn vkCmdCopyQueryPoolResults(
     stride: u64,
     flags: u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
         return;
@@ -18145,6 +18454,7 @@ pub unsafe extern "C" fn vkCmdCopyQueryPoolResults(
             stride,
             flags,
         });
+    })
 }
 
 /// `vkGetQueryPoolResults` — query hardware timestamp/occlusion results when
@@ -18160,6 +18470,7 @@ pub unsafe extern "C" fn vkGetQueryPoolResults(
     stride:     u64,
     flags:      u32,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -18293,6 +18604,7 @@ pub unsafe extern "C" fn vkGetQueryPoolResults(
     } else {
         VK_NOT_READY
     }
+    })
 }
 
 // ───── Events ───────────────────────────────────────────────────
@@ -18304,6 +18616,7 @@ pub unsafe extern "C" fn vkCreateEvent(
     _p_allocator:    *const c_void,
     p_event:         *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_event.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -18321,41 +18634,49 @@ pub unsafe extern "C" fn vkCreateEvent(
     }
     *p_event = h;
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroyEvent(
     device: VkDevice, event: u64, _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || event == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
     if let Ok(mut e) = dev.events.lock() {
         e.remove(&event);
     }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkSetEvent(device: VkDevice, event: u64) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || event == 0 { return VK_ERROR_INITIALIZATION_FAILED; }
     let dev = &*(device as *const AtriumDevice);
     if let Ok(mut e) = dev.events.lock() {
         if let Some(s) = e.get_mut(&event) { *s = true; }
     }
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkResetEvent(device: VkDevice, event: u64) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || event == 0 { return VK_ERROR_INITIALIZATION_FAILED; }
     let dev = &*(device as *const AtriumDevice);
     if let Ok(mut e) = dev.events.lock() {
         if let Some(s) = e.get_mut(&event) { *s = false; }
     }
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkGetEventStatus(device: VkDevice, event: u64) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || event == 0 { return VK_ERROR_INITIALIZATION_FAILED; }
     let dev = &*(device as *const AtriumDevice);
     match dev.events.lock().ok().and_then(|e| e.get(&event).copied()) {
@@ -18366,6 +18687,7 @@ pub unsafe extern "C" fn vkGetEventStatus(device: VkDevice, event: u64) -> VkRes
         Some(false) => VK_EVENT_RESET,
         None        => VK_ERROR_INITIALIZATION_FAILED,
     }
+    })
 }
 
 const MAX_EVENT_BARRIERS: u32 = 64;
@@ -18385,6 +18707,7 @@ pub unsafe extern "C" fn vkCmdSetEvent(
     event:          u64,
     stage_mask:     u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if cb.device.is_null() {
         return;
@@ -18418,6 +18741,7 @@ pub unsafe extern "C" fn vkCmdSetEvent(
         return;
     }
     cb.pending_event_updates.push((event, true));
+    })
 }
 
 #[no_mangle]
@@ -18426,6 +18750,7 @@ pub unsafe extern "C" fn vkCmdResetEvent(
     event:          u64,
     stage_mask:     u32,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if cb.device.is_null() {
         return;
@@ -18459,6 +18784,7 @@ pub unsafe extern "C" fn vkCmdResetEvent(
         return;
     }
     cb.pending_event_updates.push((event, false));
+    })
 }
 
 #[no_mangle]
@@ -18475,6 +18801,7 @@ pub unsafe extern "C" fn vkCmdWaitEvents(
     image_barrier_count:       u32,
     p_image_memory_barriers:   *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if cb.device.is_null() {
         return;
@@ -18526,6 +18853,7 @@ pub unsafe extern "C" fn vkCmdWaitEvents(
     {
         cb.recording_error = true;
     }
+    })
 }
 
 unsafe fn dependency_info_stage_masks(dep: &ash::vk::DependencyInfo) -> Result<(u64, u64), ()> {
@@ -18567,6 +18895,7 @@ pub unsafe extern "C" fn vkCmdSetEvent2(
     event:             u64,
     p_dependency_info: *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if cb.device.is_null() {
         return;
@@ -18612,6 +18941,7 @@ pub unsafe extern "C" fn vkCmdSetEvent2(
         return;
     }
     cb.pending_event_updates.push((event, true));
+    })
 }
 
 #[no_mangle]
@@ -18620,6 +18950,7 @@ pub unsafe extern "C" fn vkCmdResetEvent2(
     event:          u64,
     stage_mask:     u64, /* VkPipelineStageFlags2 — wider than 1.0 */
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if cb.device.is_null() {
         return;
@@ -18653,6 +18984,7 @@ pub unsafe extern "C" fn vkCmdResetEvent2(
         return;
     }
     cb.pending_event_updates.push((event, false));
+    })
 }
 
 #[no_mangle]
@@ -18662,6 +18994,7 @@ pub unsafe extern "C" fn vkCmdWaitEvents2(
     p_events:           *const u64,
     p_dependency_infos: *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if cb.device.is_null() {
         return;
@@ -18718,6 +19051,7 @@ pub unsafe extern "C" fn vkCmdWaitEvents2(
     {
         cb.recording_error = true;
     }
+    })
 }
 
 /// `vkCmdWriteTimestamp2` — 1.3 timestamp write. tier-1 has no
@@ -18733,8 +19067,10 @@ pub unsafe extern "C" fn vkCmdWriteTimestamp2(
     query_pool:     u64,
     query:          u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: forwards to `vkCmdWriteTimestamp` with truncated low-32 stage mask.
     unsafe { vkCmdWriteTimestamp(command_buffer, stage as u32, query_pool, query) };
+    })
 }
 
 // ───── VkBufferView ─────────────────────────────────────────────
@@ -18746,6 +19082,7 @@ pub unsafe extern "C" fn vkCreateBufferView(
     _p_allocator:  *const c_void,
     p_view:        *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_create_info.is_null() || p_view.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -18806,12 +19143,14 @@ pub unsafe extern "C" fn vkCreateBufferView(
     // SAFETY: `p_view` was checked non-null and caller guarantees it is writable.
     unsafe { *p_view = h };
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroyBufferView(
     device: VkDevice, view: u64, _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || view == 0 {
         return;
     }
@@ -18820,6 +19159,7 @@ pub unsafe extern "C" fn vkDestroyBufferView(
     if let Ok(mut views) = dev.buffer_views.lock() {
         views.remove(&view);
     }
+    })
 }
 
 // ───── Secondary cmdbuf execution ───────────────────────────────
@@ -18835,6 +19175,7 @@ pub unsafe extern "C" fn vkCmdExecuteCommands(
     command_buffer_count:  u32,
     p_command_buffers:     *const VkCommandBuffer,
 ) {
+    ffi_guard_or((), || {
     let Some(primary) = cmdbuf_recording(command_buffer) else { return };
     if p_command_buffers.is_null() { return; }
     for i in 0..command_buffer_count {
@@ -18880,6 +19221,7 @@ pub unsafe extern "C" fn vkCmdExecuteCommands(
             off += total;
         }
     }
+    })
 }
 
 /// `vkCreateCommandPool` — allocate a non-dispatchable
@@ -18897,12 +19239,14 @@ pub unsafe extern "C" fn vkCreateCommandPool(
     _p_allocator:     *const c_void, /* const VkAllocationCallbacks* */
     p_command_pool:   *mut VkCommandPool,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_command_pool.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let pool = Box::new(AtriumCommandPool { buffers: Vec::new() });
     *p_command_pool = Box::into_raw(pool) as VkCommandPool;
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroyCommandPool` — reclaim the pool + every buffer it
@@ -18920,6 +19264,7 @@ pub unsafe extern "C" fn vkDestroyCommandPool(
     command_pool:   VkCommandPool,
     _p_allocator:   *const c_void, /* const VkAllocationCallbacks* */
 ) {
+    ffi_guard_or((), || {
     if command_pool == 0 {
         return;
     }
@@ -18927,6 +19272,7 @@ pub unsafe extern "C" fn vkDestroyCommandPool(
     for b in &pool.buffers {
         let _ = Box::from_raw(*b);
     }
+    })
 }
 
 /// `vkAllocateCommandBuffers` — allocate N command buffers from the
@@ -18948,6 +19294,7 @@ pub unsafe extern "C" fn vkAllocateCommandBuffers(
     p_allocate_info:    *const c_void, /* const VkCommandBufferAllocateInfo* */
     p_command_buffers:  *mut VkCommandBuffer,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_allocate_info.is_null() || p_command_buffers.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -19002,6 +19349,7 @@ pub unsafe extern "C" fn vkAllocateCommandBuffers(
         *p_command_buffers.offset(i as isize) = cb_raw as VkCommandBuffer;
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkFreeCommandBuffers` — return the listed buffers to the pool.
@@ -19018,6 +19366,7 @@ pub unsafe extern "C" fn vkFreeCommandBuffers(
     command_buffer_count:  u32,
     p_command_buffers:     *const VkCommandBuffer,
 ) {
+    ffi_guard_or((), || {
     if command_pool == 0 || p_command_buffers.is_null() {
         return;
     }
@@ -19030,6 +19379,7 @@ pub unsafe extern "C" fn vkFreeCommandBuffers(
         pool.buffers.retain(|&b| b != cb_raw);
         let _ = Box::from_raw(cb_raw);
     }
+    })
 }
 
 /// `vkBeginCommandBuffer` — transition Initial/Executable →
@@ -19044,6 +19394,7 @@ pub unsafe extern "C" fn vkBeginCommandBuffer(
     command_buffer:    VkCommandBuffer,
     _p_begin_info:     *const c_void, /* const VkCommandBufferBeginInfo* */
 ) -> VkResult {
+    ffi_guard_result(|| {
     if command_buffer.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -19072,6 +19423,7 @@ pub unsafe extern "C" fn vkBeginCommandBuffer(
     cb.has_ext_dyn_state = false;
     cb.recording_error = false;
     VK_SUCCESS
+    })
 }
 
 /// `vkEndCommandBuffer` — finalize Recording → Executable.
@@ -19083,6 +19435,7 @@ pub unsafe extern "C" fn vkBeginCommandBuffer(
 pub unsafe extern "C" fn vkEndCommandBuffer(
     command_buffer: VkCommandBuffer,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if command_buffer.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -19095,6 +19448,7 @@ pub unsafe extern "C" fn vkEndCommandBuffer(
     }
     cb.state = CmdBufferState::Executable;
     VK_SUCCESS
+    })
 }
 
 /// `vkResetCommandBuffer` — drop any recorded FrameOps, return to
@@ -19105,6 +19459,7 @@ pub unsafe extern "C" fn vkResetCommandBuffer(
     command_buffer: VkCommandBuffer,
     _flags:         u32, /* VkCommandBufferResetFlags */
 ) -> VkResult {
+    ffi_guard_result(|| {
     if command_buffer.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -19133,6 +19488,7 @@ pub unsafe extern "C" fn vkResetCommandBuffer(
     cb.has_ext_dyn_state = false;
     cb.recording_error = false;
     VK_SUCCESS
+    })
 }
 
 /// `vkGetBufferMemoryRequirements2` — Vulkan 1.1 pNext-chain
@@ -19175,6 +19531,7 @@ pub unsafe extern "C" fn vkGetBufferMemoryRequirements2(
     p_info:           *const c_void,
     p_requirements:   *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if p_info.is_null() || p_requirements.is_null() { return; }
     let info = p_info as *const u8;
     let info_p_next = std::ptr::read_unaligned(info.add(8) as *const *mut c_void);
@@ -19191,6 +19548,7 @@ pub unsafe extern "C" fn vkGetBufferMemoryRequirements2(
         std::mem::size_of::<ash::vk::MemoryRequirements>(),
     );
     fill_memory_dedicated_requirements(out_p_next);
+    })
 }
 
 /// `vkGetImageMemoryRequirements2` — Vulkan 1.1 pNext-chain
@@ -19201,6 +19559,7 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements2(
     p_info:           *const c_void,
     p_requirements:   *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if p_info.is_null() || p_requirements.is_null() { return; }
     let info = p_info as *const u8;
     let info_p_next = std::ptr::read_unaligned(info.add(8) as *const *mut c_void);
@@ -19217,6 +19576,7 @@ pub unsafe extern "C" fn vkGetImageMemoryRequirements2(
         std::mem::size_of::<ash::vk::MemoryRequirements>(),
     );
     fill_memory_dedicated_requirements(out_p_next);
+    })
 }
 
 /// `vkGetDeviceBufferMemoryRequirements` — Vulkan 1.3 entry that
@@ -19240,6 +19600,7 @@ pub unsafe extern "C" fn vkGetDeviceBufferMemoryRequirements(
     p_info:         *const c_void,
     p_requirements: *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if p_info.is_null() || p_requirements.is_null() { return; }
     let info = p_info as *const u8;
     let info_p_next = std::ptr::read_unaligned(info.add(8) as *const *mut c_void);
@@ -19264,6 +19625,7 @@ pub unsafe extern "C" fn vkGetDeviceBufferMemoryRequirements(
         std::mem::size_of::<ash::vk::MemoryRequirements>(),
     );
     fill_memory_dedicated_requirements(out_p_next);
+    })
 }
 
 /// `vkGetDeviceImageMemoryRequirements` — image-side counterpart.
@@ -19284,6 +19646,7 @@ pub unsafe extern "C" fn vkGetDeviceImageMemoryRequirements(
     p_info:         *const c_void,
     p_requirements: *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if p_info.is_null() || p_requirements.is_null() { return; }
     let info = p_info as *const u8;
     let info_p_next = std::ptr::read_unaligned(info.add(8) as *const *mut c_void);
@@ -19325,6 +19688,7 @@ pub unsafe extern "C" fn vkGetDeviceImageMemoryRequirements(
         std::mem::size_of::<ash::vk::MemoryRequirements>(),
     );
     fill_memory_dedicated_requirements(out_p_next);
+    })
 }
 
 // ── Push-descriptor + descriptor-update-template stubs ──────────
@@ -19352,6 +19716,7 @@ pub unsafe extern "C" fn vkCreateDescriptorUpdateTemplate(
     _p_allocator:   *const c_void,
     p_template:     *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_create_info.is_null() || p_template.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -19435,6 +19800,7 @@ pub unsafe extern "C" fn vkCreateDescriptorUpdateTemplate(
     );
     std::ptr::write_unaligned(p_template, h);
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
@@ -19443,6 +19809,7 @@ pub unsafe extern "C" fn vkDestroyDescriptorUpdateTemplate(
     template:     u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || template == 0 {
         return;
     }
@@ -19450,6 +19817,7 @@ pub unsafe extern "C" fn vkDestroyDescriptorUpdateTemplate(
     if let Ok(mut templates) = dev.descriptor_update_templates.lock() {
         templates.remove(&template);
     }
+    })
 }
 
 #[no_mangle]
@@ -19459,6 +19827,7 @@ pub unsafe extern "C" fn vkUpdateDescriptorSetWithTemplate(
     template:  u64,
     p_data:    *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || set == 0 || template == 0 || p_data.is_null() {
         return;
     }
@@ -19526,6 +19895,7 @@ pub unsafe extern "C" fn vkUpdateDescriptorSetWithTemplate(
             dst_set.generation = dst_set.generation.wrapping_add(1);
         }
     }
+    })
 }
 
 /// `vkCmdPushDescriptorSet` — `VK_KHR_push_descriptor` inline descriptor
@@ -19545,6 +19915,7 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSet(
     descriptor_write_count: u32,
     p_descriptor_writes:    *const c_void,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.device.is_null() || p_descriptor_writes.is_null() || descriptor_write_count == 0 {
@@ -19565,6 +19936,7 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSet(
     };
     let writes: Vec<AtriumDescriptorWrite> = resolved.into_iter().map(|(_, w)| w).collect();
     emit_descriptor_writes(cb, set, &writes, None, caps.descriptor_indexing);
+    })
 }
 
 #[no_mangle]
@@ -19575,6 +19947,7 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSetWithTemplate(
     set:            u32,
     p_data:         *const c_void,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.device.is_null() || template == 0 || p_data.is_null() {
@@ -19602,6 +19975,7 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSetWithTemplate(
         return;
     };
     emit_descriptor_writes(cb, set, &writes, None, caps.descriptor_indexing);
+    })
 }
 
 /// `vkCmdBindDescriptorSets2KHR` — `VK_KHR_maintenance6` / Vulkan 1.4 entry.
@@ -19610,6 +19984,7 @@ pub unsafe extern "C" fn vkCmdBindDescriptorSets2KHR(
     command_buffer: VkCommandBuffer,
     p_bind_descriptor_sets_info: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if p_bind_descriptor_sets_info.is_null() {
         return;
     }
@@ -19633,6 +20008,7 @@ pub unsafe extern "C" fn vkCmdBindDescriptorSets2KHR(
             info.p_dynamic_offsets,
         );
     }
+    })
 }
 
 /// `vkCmdPushConstants2KHR` — `VK_KHR_maintenance6` / Vulkan 1.4 entry.
@@ -19641,6 +20017,7 @@ pub unsafe extern "C" fn vkCmdPushConstants2KHR(
     command_buffer: VkCommandBuffer,
     p_push_constants_info: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if p_push_constants_info.is_null() {
         return;
     }
@@ -19660,6 +20037,7 @@ pub unsafe extern "C" fn vkCmdPushConstants2KHR(
             info.p_values,
         );
     }
+    })
 }
 
 /// `vkCmdPushDescriptorSet2KHR` — `VK_KHR_maintenance6` / Vulkan 1.4 entry.
@@ -19668,6 +20046,7 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSet2KHR(
     command_buffer: VkCommandBuffer,
     p_push_descriptor_set_info: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if p_push_descriptor_set_info.is_null() {
         return;
     }
@@ -19689,6 +20068,7 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSet2KHR(
             info.p_descriptor_writes as *const c_void,
         );
     }
+    })
 }
 
 /// `vkCmdPushDescriptorSetWithTemplate2KHR` — `VK_KHR_maintenance6` / Vulkan 1.4 entry.
@@ -19697,6 +20077,7 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSetWithTemplate2KHR(
     command_buffer: VkCommandBuffer,
     p_push_descriptor_set_with_template_info: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if p_push_descriptor_set_with_template_info.is_null() {
         return;
     }
@@ -19713,6 +20094,7 @@ pub unsafe extern "C" fn vkCmdPushDescriptorSetWithTemplate2KHR(
     unsafe {
         vkCmdPushDescriptorSetWithTemplate(command_buffer, tmpl, layout, info.set, info.p_data);
     }
+    })
 }
 
 /// `vkResetQueryPool` — 1.2 host-side query-pool reset.
@@ -19723,6 +20105,7 @@ pub unsafe extern "C" fn vkResetQueryPool(
     first_query: u32,
     query_count: u32,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || query_pool == 0 || query_count == 0 {
         return;
     }
@@ -19755,6 +20138,7 @@ pub unsafe extern "C" fn vkResetQueryPool(
             let _ = c.reset_query_pool(pool_id, first_query, query_count);
         }
     }
+    })
 }
 
 // ── WSI device-group extras (VK_KHR_swapchain DG additions) ─────
@@ -19773,6 +20157,7 @@ pub unsafe extern "C" fn vkGetDeviceGroupPresentCapabilitiesKHR(
     device: VkDevice,
     p_device_group_present_capabilities: *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_device_group_present_capabilities.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -19790,6 +20175,7 @@ pub unsafe extern "C" fn vkGetDeviceGroupPresentCapabilitiesKHR(
     }
     let _ = walk_p_next_chain(out_p_next);
     VK_SUCCESS
+    })
 }
 
 /// `vkGetDeviceGroupSurfacePresentModesKHR` — writes the supported
@@ -19801,6 +20187,7 @@ pub unsafe extern "C" fn vkGetDeviceGroupSurfacePresentModesKHR(
     surface:  u64,
     p_modes:  *mut u32,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_modes.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
     // SAFETY: device is null or a live AtriumDevice handle for this call.
     if surface == 0 || !unsafe { device_can_present(device) } {
@@ -19809,6 +20196,7 @@ pub unsafe extern "C" fn vkGetDeviceGroupSurfacePresentModesKHR(
     }
     *p_modes = 1; // VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR
     VK_SUCCESS
+    })
 }
 
 /// `vkGetPhysicalDevicePresentRectanglesKHR` — returns the
@@ -19822,6 +20210,7 @@ pub unsafe extern "C" fn vkGetPhysicalDevicePresentRectanglesKHR(
     p_rect_count:    *mut u32,
     _p_rects:        *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_rect_count.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
     *p_rect_count = 0;
     // SAFETY: physical_device is null or a live AtriumPhysicalDevice handle.
@@ -19829,6 +20218,7 @@ pub unsafe extern "C" fn vkGetPhysicalDevicePresentRectanglesKHR(
         return VK_ERROR_SURFACE_LOST_KHR;
     }
     VK_SUCCESS
+    })
 }
 
 // ── Sparse + tooling honest-zero stubs ──────────────────────────
@@ -19846,7 +20236,9 @@ pub unsafe extern "C" fn vkGetImageSparseMemoryRequirements(
     p_count:        *mut u32,
     _p_requirements: *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if !p_count.is_null() { *p_count = 0; }
+    })
 }
 
 #[no_mangle]
@@ -19856,7 +20248,9 @@ pub unsafe extern "C" fn vkGetImageSparseMemoryRequirements2(
     p_count:        *mut u32,
     _p_requirements: *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if !p_count.is_null() { *p_count = 0; }
+    })
 }
 
 /// `vkGetDeviceImageSparseMemoryRequirements` — Vulkan 1.3 maintenance4
@@ -19868,10 +20262,12 @@ pub unsafe extern "C" fn vkGetDeviceImageSparseMemoryRequirements(
     p_count:         *mut u32,
     _p_requirements: *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if !p_count.is_null() {
         // SAFETY: caller passed writable `pSparseMemoryRequirementCount`.
         unsafe { *p_count = 0; }
     }
+    })
 }
 
 #[no_mangle]
@@ -19885,7 +20281,9 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSparseImageFormatProperties(
     p_count:          *mut u32,
     _p_properties:    *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if !p_count.is_null() { *p_count = 0; }
+    })
 }
 
 #[no_mangle]
@@ -19895,7 +20293,9 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSparseImageFormatProperties2(
     p_count:          *mut u32,
     _p_properties:    *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if !p_count.is_null() { *p_count = 0; }
+    })
 }
 
 #[no_mangle]
@@ -19904,7 +20304,9 @@ pub unsafe extern "C" fn vkQueueBindSparse(
     _bind_info_count: u32,
     _p_bind_info:  *const c_void,
     _fence:        *mut c_void,
-) -> VkResult { VK_SUCCESS }
+) -> VkResult {
+    ffi_guard_result(|| { VK_SUCCESS })
+}
 
 /// `vkGetPhysicalDeviceToolProperties` — 1.3 mandatory. Reports
 /// no tools active (count=0); apps that probe for RenderDoc /
@@ -19916,8 +20318,10 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceToolProperties(
     p_tool_count:      *mut u32,
     _p_tool_properties: *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if !p_tool_count.is_null() { *p_tool_count = 0; }
     VK_SUCCESS
+    })
 }
 
 // ── 1.3 private-data slots + 1.1 device-group cmds ──────────────
@@ -19942,6 +20346,7 @@ pub unsafe extern "C" fn vkCreatePrivateDataSlot(
     _p_allocator:  *const c_void,
     p_slot:        *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_slot.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -19971,12 +20376,14 @@ pub unsafe extern "C" fn vkCreatePrivateDataSlot(
     slots.insert(id);
     *p_slot = id;
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroyPrivateDataSlot(
     device: VkDevice, slot: u64, _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || slot == 0 {
         return;
     }
@@ -19990,6 +20397,7 @@ pub unsafe extern "C" fn vkDestroyPrivateDataSlot(
     if let Ok(mut data) = dev.private_data.lock() {
         data.retain(|k, _| k.0 != slot);
     }
+    })
 }
 
 #[no_mangle]
@@ -19997,6 +20405,7 @@ pub unsafe extern "C" fn vkSetPrivateData(
     device: VkDevice, object_type: u32, object_handle: u64,
     slot: u64, data: u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if slot == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -20024,6 +20433,7 @@ pub unsafe extern "C" fn vkSetPrivateData(
     }
     map.insert(key, data);
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
@@ -20031,6 +20441,7 @@ pub unsafe extern "C" fn vkGetPrivateData(
     device: VkDevice, object_type: u32, object_handle: u64,
     slot: u64, p_data: *mut u64,
 ) {
+    ffi_guard_or((), || {
     if p_data.is_null() {
         return;
     }
@@ -20050,12 +20461,15 @@ pub unsafe extern "C" fn vkGetPrivateData(
         }
     }
     std::ptr::write_unaligned(p_data, val);
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdSetDeviceMask(
     _command_buffer: VkCommandBuffer, _device_mask: u32,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdDispatchBase(
@@ -20067,6 +20481,7 @@ pub unsafe extern "C" fn vkCmdDispatchBase(
     group_count_y:    u32,
     group_count_z:    u32,
 ) {
+    ffi_guard_or((), || {
     if base_group_x == 0 && base_group_y == 0 && base_group_z == 0 {
         // SAFETY: zero-base dispatch maps identically to `vkCmdDispatch`.
         unsafe { vkCmdDispatch(command_buffer, group_count_x, group_count_y, group_count_z) };
@@ -20093,6 +20508,7 @@ pub unsafe extern "C" fn vkCmdDispatchBase(
         group_y: group_count_y,
         group_z: group_count_z,
     });
+    })
 }
 
 /// `vkCmdDispatchBaseKHR` — KHR alias exported alongside `vkCmdDispatchBase`.
@@ -20106,6 +20522,7 @@ pub unsafe extern "C" fn vkCmdDispatchBaseKHR(
     group_count_y:  u32,
     group_count_z:  u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: delegates directly to `vkCmdDispatchBase`.
     unsafe {
         vkCmdDispatchBase(
@@ -20118,6 +20535,7 @@ pub unsafe extern "C" fn vkCmdDispatchBaseKHR(
             group_count_z,
         )
     };
+    })
 }
 
 /// `vkGetDeviceQueue2` — VkDeviceQueueInfo2 layout (24 bytes):
@@ -20131,11 +20549,13 @@ pub unsafe extern "C" fn vkGetDeviceQueue2(
     p_queue_info: *const c_void,
     p_queue:      *mut VkQueue,
 ) {
+    ffi_guard_or((), || {
     if p_queue_info.is_null() || p_queue.is_null() { return; }
     let b = p_queue_info as *const u8;
     let family = std::ptr::read_unaligned(b.add(20) as *const u32);
     let index  = std::ptr::read_unaligned(b.add(24) as *const u32);
     vkGetDeviceQueue(device, family, index, p_queue)
+    })
 }
 
 // ── 1.1 batch bind + device groups ─────────────────────────────
@@ -20158,6 +20578,7 @@ pub unsafe extern "C" fn vkBindBufferMemory2(
     bind_info_count: u32,
     p_bind_infos:    *const c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if bind_info_count > 0 && p_bind_infos.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -20186,6 +20607,7 @@ pub unsafe extern "C" fn vkBindBufferMemory2(
         }
     }
     first_err
+    })
 }
 
 /// VkBindImageMemoryInfo (40 bytes): same shape as buffer.
@@ -20195,6 +20617,7 @@ pub unsafe extern "C" fn vkBindImageMemory2(
     bind_info_count: u32,
     p_bind_infos:    *const c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if bind_info_count > 0 && p_bind_infos.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -20223,6 +20646,7 @@ pub unsafe extern "C" fn vkBindImageMemory2(
         }
     }
     first_err
+    })
 }
 
 /// `vkEnumeratePhysicalDeviceGroups` — tier-1 is single-device,
@@ -20235,6 +20659,7 @@ pub unsafe extern "C" fn vkEnumeratePhysicalDeviceGroups(
     p_physical_device_group_count: *mut u32,
     p_physical_device_groups:      *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_physical_device_group_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -20267,6 +20692,7 @@ pub unsafe extern "C" fn vkEnumeratePhysicalDeviceGroups(
 
     *p_physical_device_group_count = 1;
     VK_SUCCESS
+    })
 }
 
 /// `vkGetDeviceGroupPeerMemoryFeatures` — single-device group:
@@ -20281,12 +20707,14 @@ pub unsafe extern "C" fn vkGetDeviceGroupPeerMemoryFeatures(
     remote_device_index: u32,
     p_peer_memory_features: *mut u32,
 ) {
+    ffi_guard_or((), || {
     if p_peer_memory_features.is_null() { return; }
     *p_peer_memory_features = if local_device_index == remote_device_index {
         0xF // all 4 PEER_MEMORY_FEATURE_* bits
     } else {
         0   // no peer (tier-1 is single-device)
     };
+    })
 }
 
 // ── Capability-probe entries (1.1 + maintenance) ───────────────
@@ -20310,11 +20738,13 @@ pub unsafe extern "C" fn vkGetDescriptorSetLayoutSupport(
     _p_create_info: *const c_void,
     p_support:      *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if p_support.is_null() { return; }
     let out = p_support as *mut u8;
     let out_p_next = std::ptr::read_unaligned(out.add(8) as *const *mut c_void);
     std::ptr::write_unaligned(out.add(16) as *mut u32, VK_TRUE);
     let _ = walk_p_next_chain(out_p_next);
+    })
 }
 
 /// `vkGetPhysicalDeviceExternalBufferProperties` — output
@@ -20327,6 +20757,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceExternalBufferProperties(
     p_info:           *const c_void,
     p_props:          *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if p_props.is_null() { return; }
     let out = p_props as *mut u8;
     let out_p_next = std::ptr::read_unaligned(out.add(8) as *const *mut c_void);
@@ -20337,6 +20768,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceExternalBufferProperties(
         let _ = walk_p_next_chain(info_p_next);
     }
     let _ = walk_p_next_chain(out_p_next);
+    })
 }
 
 /// `vkGetPhysicalDeviceExternalFenceProperties` — same shape;
@@ -20348,6 +20780,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceExternalFenceProperties(
     p_info:           *const c_void,
     p_props:          *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if p_props.is_null() { return; }
     let out = p_props as *mut u8;
     let out_p_next = std::ptr::read_unaligned(out.add(8) as *const *mut c_void);
@@ -20357,6 +20790,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceExternalFenceProperties(
         let _ = walk_p_next_chain(info_p_next);
     }
     let _ = walk_p_next_chain(out_p_next);
+    })
 }
 
 /// `vkGetPhysicalDeviceExternalSemaphoreProperties` — same shape;
@@ -20367,6 +20801,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceExternalSemaphoreProperties(
     p_info:           *const c_void,
     p_props:          *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if p_props.is_null() { return; }
     let out = p_props as *mut u8;
     let out_p_next = std::ptr::read_unaligned(out.add(8) as *const *mut c_void);
@@ -20376,6 +20811,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceExternalSemaphoreProperties(
         let _ = walk_p_next_chain(info_p_next);
     }
     let _ = walk_p_next_chain(out_p_next);
+    })
 }
 
 #[inline]
@@ -20426,6 +20862,7 @@ pub unsafe extern "C" fn vkGetShaderModuleIdentifierEXT(
     shader_module: u64,
     p_identifier:  *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || shader_module == 0 || p_identifier.is_null() {
         return;
     }
@@ -20442,6 +20879,7 @@ pub unsafe extern "C" fn vkGetShaderModuleIdentifierEXT(
     let out = unsafe { &mut *(p_identifier as *mut ash::vk::ShaderModuleIdentifierEXT) };
     out.identifier_size = 32;
     out.identifier[..32].copy_from_slice(&id_bytes);
+    })
 }
 
 /// `vkGetShaderModuleCreateInfoIdentifierEXT` — compute the 32-byte SHA-256
@@ -20452,6 +20890,7 @@ pub unsafe extern "C" fn vkGetShaderModuleCreateInfoIdentifierEXT(
     p_create_info: *const c_void,
     p_identifier:  *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || p_create_info.is_null() || p_identifier.is_null() {
         return;
     }
@@ -20472,6 +20911,7 @@ pub unsafe extern "C" fn vkGetShaderModuleCreateInfoIdentifierEXT(
     let digest = compute_shader_module_identifier(&bytes);
     out.identifier_size = 32;
     out.identifier[..32].copy_from_slice(&digest);
+    })
 }
 
 /// `vkGetPhysicalDeviceCalibrateableTimeDomainsKHR` / `EXT` — advertises `CLOCK_MONOTONIC`.
@@ -20481,6 +20921,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(
     p_time_domain_count: *mut u32,
     p_time_domains:      *mut ash::vk::TimeDomainKHR,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if physical_device.is_null() || p_time_domain_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -20500,6 +20941,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(
         std::ptr::write_unaligned(p_time_domains, ash::vk::TimeDomainKHR::CLOCK_MONOTONIC);
     }
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
@@ -20508,8 +20950,10 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(
     p_time_domain_count: *mut u32,
     p_time_domains:      *mut ash::vk::TimeDomainKHR,
 ) -> VkResult {
+    ffi_guard_result(|| {
     // SAFETY: same ABI contract as `vkGetPhysicalDeviceCalibrateableTimeDomainsKHR`.
     unsafe { vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(physical_device, p_time_domain_count, p_time_domains) }
+    })
 }
 
 /// `vkGetCalibratedTimestampsKHR` / `EXT` — samples `CLOCK_MONOTONIC` nanoseconds.
@@ -20521,6 +20965,7 @@ pub unsafe extern "C" fn vkGetCalibratedTimestampsKHR(
     p_timestamps:      *mut u64,
     p_max_deviation:   *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_max_deviation.is_null() || timestamp_count > 64 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -20556,6 +21001,7 @@ pub unsafe extern "C" fn vkGetCalibratedTimestampsKHR(
     // SAFETY: `p_max_deviation` is non-null writable u64.
     unsafe { std::ptr::write_unaligned(p_max_deviation, t1.saturating_sub(t0)) };
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
@@ -20566,6 +21012,7 @@ pub unsafe extern "C" fn vkGetCalibratedTimestampsEXT(
     p_timestamps:      *mut u64,
     p_max_deviation:   *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     // SAFETY: same ABI contract as `vkGetCalibratedTimestampsKHR`.
     unsafe {
         vkGetCalibratedTimestampsKHR(
@@ -20576,6 +21023,7 @@ pub unsafe extern "C" fn vkGetCalibratedTimestampsEXT(
             p_max_deviation,
         )
     }
+    })
 }
 
 /// `vkSetDeviceMemoryPriorityEXT` — updates allocation priority (`[0.0, 1.0]`).
@@ -20585,6 +21033,7 @@ pub unsafe extern "C" fn vkSetDeviceMemoryPriorityEXT(
     memory:   u64,
     priority: f32,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || memory == 0 || !priority.is_finite() || !(0.0..=1.0).contains(&priority) {
         return;
     }
@@ -20595,6 +21044,7 @@ pub unsafe extern "C" fn vkSetDeviceMemoryPriorityEXT(
             m.priority = priority;
         }
     }
+    })
 }
 
 /// `vkCmdSetDepthBias2EXT` — encodes `VkDepthBiasInfoEXT` + `VkDepthBiasRepresentationInfoEXT`
@@ -20604,6 +21054,7 @@ pub unsafe extern "C" fn vkCmdSetDepthBias2EXT(
     command_buffer:    VkCommandBuffer,
     p_depth_bias_info: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if p_depth_bias_info.is_null() {
         return;
     }
@@ -20654,6 +21105,7 @@ pub unsafe extern "C" fn vkCmdSetDepthBias2EXT(
     body[8..12].copy_from_slice(&info.depth_bias_slope_factor.to_le_bytes());
     body[12..16].copy_from_slice(&flags.to_le_bytes());
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetDepthBias, &body);
+    })
 }
 
 // ── VkPipelineCache (Phase 2 persistent cache) ──────────────────
@@ -20671,6 +21123,7 @@ pub unsafe extern "C" fn vkCreatePipelineCache(
     _p_allocator:   *const c_void,
     p_cache:        *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_cache.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
     if device.is_null() {
         static NEXT_ID: std::sync::atomic::AtomicU64 =
@@ -20716,17 +21169,20 @@ pub unsafe extern "C" fn vkCreatePipelineCache(
     caches.insert(handle, cache);
     *p_cache = handle;
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroyPipelineCache(
     device: VkDevice, cache: u64, _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || cache == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
     if let Ok(mut caches) = dev.pipeline_caches.lock() {
         caches.remove(&cache);
     }
+    })
 }
 
 /// `vkGetPipelineCacheData` — two-call query returning the versioned,
@@ -20739,6 +21195,7 @@ pub unsafe extern "C" fn vkGetPipelineCacheData(
     p_size:  *mut usize,
     p_data:  *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_size.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
     if device.is_null() || cache == 0 {
         *p_size = 0;
@@ -20771,6 +21228,7 @@ pub unsafe extern "C" fn vkGetPipelineCacheData(
     } else {
         VK_SUCCESS
     }
+    })
 }
 
 #[no_mangle]
@@ -20780,6 +21238,7 @@ pub unsafe extern "C" fn vkMergePipelineCaches(
     src_cache_count: u32,
     p_src_caches:    *const u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || dst_cache == 0 {
         return VK_SUCCESS;
     }
@@ -20811,6 +21270,7 @@ pub unsafe extern "C" fn vkMergePipelineCaches(
         dst.merge_from(s);
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkFreeDescriptorSets` — release descriptor sets back to the
@@ -20821,6 +21281,7 @@ pub unsafe extern "C" fn vkMergePipelineCaches(
 pub unsafe extern "C" fn vkFreeDescriptorSets(
     device: VkDevice, _pool: u64, count: u32, p_sets: *const u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || count == 0 || p_sets.is_null() {
         return VK_SUCCESS;
     }
@@ -20839,6 +21300,7 @@ pub unsafe extern "C" fn vkFreeDescriptorSets(
     }
     destroy_inline_ubo_resources(dev, to_destroy);
     VK_SUCCESS
+    })
 }
 
 /// `vkResetDescriptorPool` — recycle all descriptor sets from a pool
@@ -20847,6 +21309,7 @@ pub unsafe extern "C" fn vkFreeDescriptorSets(
 pub unsafe extern "C" fn vkResetDescriptorPool(
     device: VkDevice, pool: u64, _flags: u32,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || pool == 0 {
         return VK_SUCCESS;
     }
@@ -20865,6 +21328,7 @@ pub unsafe extern "C" fn vkResetDescriptorPool(
     }
     destroy_inline_ubo_resources(dev, to_destroy);
     VK_SUCCESS
+    })
 }
 
 /// `vkSignalSemaphore` — host-side timeline-semaphore signal
@@ -21019,6 +21483,7 @@ pub unsafe extern "C" fn vkSignalSemaphore(
     device:        VkDevice,
     p_signal_info: *const c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_signal_info.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -21044,6 +21509,7 @@ pub unsafe extern "C" fn vkSignalSemaphore(
         }
     };
     advance_timeline_semaphore_state(&state, &dev.timeline_notify, si.value, true)
+    })
 }
 
 #[no_mangle]
@@ -21052,6 +21518,7 @@ pub unsafe extern "C" fn vkWaitSemaphores(
     p_wait_info: *const c_void,
     timeout:     u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_wait_info.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -21088,6 +21555,7 @@ pub unsafe extern "C" fn vkWaitSemaphores(
         }
     }
     rc
+    })
 }
 
 #[no_mangle]
@@ -21096,6 +21564,7 @@ pub unsafe extern "C" fn vkGetSemaphoreCounterValue(
     semaphore: u64,
     p_value:   *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || semaphore == 0 || p_value.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -21118,6 +21587,7 @@ pub unsafe extern "C" fn vkGetSemaphoreCounterValue(
     };
     std::ptr::write_unaligned(p_value, val);
     VK_SUCCESS
+    })
 }
 
 // ── Indirect-count draws + sync2 copy variants ──────────────────
@@ -21147,6 +21617,7 @@ pub unsafe extern "C" fn vkCmdDrawIndirectCount(
     max_draw_count:      u32,
     stride:              u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
         return;
@@ -21180,6 +21651,7 @@ pub unsafe extern "C" fn vkCmdDrawIndirectCount(
             max_draw_count,
             stride,
         });
+    })
 }
 
 #[no_mangle]
@@ -21192,6 +21664,7 @@ pub unsafe extern "C" fn vkCmdDrawIndexedIndirectCount(
     max_draw_count:      u32,
     stride:              u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else {
         return;
@@ -21227,6 +21700,7 @@ pub unsafe extern "C" fn vkCmdDrawIndexedIndirectCount(
             max_draw_count,
             stride,
         });
+    })
 }
 
 /// `vkCmdCopyBuffer2` — Vulkan 1.3 / `VK_KHR_copy_commands2` buffer copy.
@@ -21240,6 +21714,7 @@ pub unsafe extern "C" fn vkCmdCopyBuffer2(
     command_buffer: VkCommandBuffer,
     p_copy_info:    *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if p_copy_info.is_null() || cb.device.is_null() { return; }
     // SAFETY: non-null `p_copy_info` points to a readable VkCopyBufferInfo2.
@@ -21278,6 +21753,7 @@ pub unsafe extern "C" fn vkCmdCopyBuffer2(
         dst_buffer_id: dst_id,
         regions,
     });
+    })
 }
 
 /// `vkCmdCopyImage2` — Vulkan 1.3 / `VK_KHR_copy_commands2` image copy.
@@ -21291,6 +21767,7 @@ pub unsafe extern "C" fn vkCmdCopyImage2(
     command_buffer: VkCommandBuffer,
     p_copy_info:    *const c_void,
 ) {
+    ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     if p_copy_info.is_null() || cb.device.is_null() { return; }
     // SAFETY: non-null `p_copy_info` points to a readable VkCopyImageInfo2.
@@ -21342,6 +21819,7 @@ pub unsafe extern "C" fn vkCmdCopyImage2(
         dst_layout: info.dst_image_layout.as_raw() as u32,
         regions,
     });
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -21360,6 +21838,7 @@ pub unsafe extern "C" fn vkGetBufferDeviceAddress(
     device: VkDevice,
     p_info: *const c_void,
 ) -> u64 {
+    ffi_guard_or(0, || {
     if device.is_null() || p_info.is_null() {
         return 0;
     }
@@ -21413,6 +21892,7 @@ pub unsafe extern "C" fn vkGetBufferDeviceAddress(
         }
     }
     addr
+    })
 }
 
 /// `vkGetBufferOpaqueCaptureAddress` / `vkGetBufferOpaqueCaptureAddressKHR` (Vulkan 1.2 core).
@@ -21426,6 +21906,7 @@ pub unsafe extern "C" fn vkGetBufferOpaqueCaptureAddress(
     device: VkDevice,
     p_info: *const c_void,
 ) -> u64 {
+    ffi_guard_or(0, || {
     if device.is_null() || p_info.is_null() {
         return 0;
     }
@@ -21435,6 +21916,7 @@ pub unsafe extern "C" fn vkGetBufferOpaqueCaptureAddress(
     }
     // SAFETY: arguments forwarded verbatim to `vkGetBufferDeviceAddress`.
     unsafe { vkGetBufferDeviceAddress(device, p_info) }
+    })
 }
 
 /// `vkGetDeviceMemoryOpaqueCaptureAddress` / `vkGetDeviceMemoryOpaqueCaptureAddressKHR` (Vulkan 1.2 core).
@@ -21448,6 +21930,7 @@ pub unsafe extern "C" fn vkGetDeviceMemoryOpaqueCaptureAddress(
     device: VkDevice,
     p_info: *const c_void,
 ) -> u64 {
+    ffi_guard_or(0, || {
     if device.is_null() || p_info.is_null() {
         return 0;
     }
@@ -21458,6 +21941,7 @@ pub unsafe extern "C" fn vkGetDeviceMemoryOpaqueCaptureAddress(
     // SAFETY: `p_info` points to a caller-owned `VkDeviceMemoryOpaqueCaptureAddressInfo`.
     let _info = unsafe { &*(p_info as *const ash::vk::DeviceMemoryOpaqueCaptureAddressInfo) };
     0
+    })
 }
 
 fn vk_as_type_to_wire(
@@ -21487,6 +21971,7 @@ pub unsafe extern "C" fn vkGetAccelerationStructureBuildSizesKHR(
     p_max_primitive_counts: *const u32,
     p_size_info:            *mut c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || p_build_info.is_null() || p_size_info.is_null() {
         return;
     }
@@ -21610,6 +22095,7 @@ pub unsafe extern "C" fn vkGetAccelerationStructureBuildSizesKHR(
     out.acceleration_structure_size = resp.acceleration_structure_size;
     out.update_scratch_size = resp.update_scratch_size;
     out.build_scratch_size = resp.build_scratch_size;
+    })
 }
 
 /// `vkCreateAccelerationStructureKHR` — allocate an acceleration structure
@@ -21626,6 +22112,7 @@ pub unsafe extern "C" fn vkCreateAccelerationStructureKHR(
     _p_allocator:             *const c_void,
     p_acceleration_structure: *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_create_info.is_null() || p_acceleration_structure.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -21709,6 +22196,7 @@ pub unsafe extern "C" fn vkCreateAccelerationStructureKHR(
     // SAFETY: `p_acceleration_structure` is a writable u64 out-pointer.
     unsafe { *p_acceleration_structure = handle; }
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroyAccelerationStructureKHR` — release an acceleration structure.
@@ -21722,6 +22210,7 @@ pub unsafe extern "C" fn vkDestroyAccelerationStructureKHR(
     acceleration_structure: u64,
     _p_allocator:           *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || acceleration_structure == 0 {
         return;
     }
@@ -21746,6 +22235,7 @@ pub unsafe extern "C" fn vkDestroyAccelerationStructureKHR(
             }
         }
     }
+    })
 }
 
 /// `vkGetAccelerationStructureDeviceAddressKHR` — return the GPU virtual
@@ -21760,6 +22250,7 @@ pub unsafe extern "C" fn vkGetAccelerationStructureDeviceAddressKHR(
     device: VkDevice,
     p_info: *const c_void,
 ) -> u64 {
+    ffi_guard_or(0, || {
     if device.is_null() || p_info.is_null() {
         return 0;
     }
@@ -21778,6 +22269,7 @@ pub unsafe extern "C" fn vkGetAccelerationStructureDeviceAddressKHR(
         .ok()
         .and_then(|m| m.get(&handle).filter(|e| e.daemon_created).map(|e| e.device_address))
         .unwrap_or(0)
+    })
 }
 
 /// `vkCmdBuildAccelerationStructuresKHR` — encode acceleration structure
@@ -21794,6 +22286,7 @@ pub unsafe extern "C" fn vkCmdBuildAccelerationStructuresKHR(
     p_infos:              *const c_void,
     pp_build_range_infos: *const *const c_void,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked non-null inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.device.is_null() || info_count == 0 || p_infos.is_null() || pp_build_range_infos.is_null() {
@@ -21966,6 +22459,7 @@ pub unsafe extern "C" fn vkCmdBuildAccelerationStructuresKHR(
     let _ = cb.frame.push_build_acceleration_structures(
         &aqueduct_gpu::BuildAccelerationStructuresCmd { entries },
     );
+    })
 }
 
 /// `vkCmdCopyAccelerationStructureKHR` — clone or compact an acceleration
@@ -21980,6 +22474,7 @@ pub unsafe extern "C" fn vkCmdCopyAccelerationStructureKHR(
     command_buffer: VkCommandBuffer,
     p_info:         *const c_void,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.device.is_null() || p_info.is_null() {
@@ -22031,6 +22526,7 @@ pub unsafe extern "C" fn vkCmdCopyAccelerationStructureKHR(
             mode,
         },
     );
+    })
 }
 
 /// `vkCmdCopyAccelerationStructureToMemoryKHR` — serialize an acceleration
@@ -22045,6 +22541,7 @@ pub unsafe extern "C" fn vkCmdCopyAccelerationStructureToMemoryKHR(
     command_buffer: VkCommandBuffer,
     p_info:         *const c_void,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.device.is_null() || p_info.is_null() {
@@ -22091,6 +22588,7 @@ pub unsafe extern "C" fn vkCmdCopyAccelerationStructureToMemoryKHR(
             dst_device_address,
         },
     );
+    })
 }
 
 /// `vkCmdWriteAccelerationStructuresPropertiesKHR` — write compacted or
@@ -22111,6 +22609,7 @@ pub unsafe extern "C" fn vkCmdWriteAccelerationStructuresPropertiesKHR(
     query_pool:                 u64,
     first_query:                u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.device.is_null()
@@ -22199,6 +22698,7 @@ pub unsafe extern "C" fn vkCmdWriteAccelerationStructuresPropertiesKHR(
             as_ids,
         },
     );
+    })
 }
 
 #[repr(C)]
@@ -22228,6 +22728,7 @@ pub unsafe extern "C" fn vkGetDeviceAccelerationStructureCompatibilityKHR(
     p_version_info:  *const VkAccelerationStructureVersionInfoKHR,
     p_compatibility: *mut u32,
 ) {
+    ffi_guard_or((), || {
     if p_compatibility.is_null() {
         return;
     }
@@ -22249,6 +22750,7 @@ pub unsafe extern "C" fn vkGetDeviceAccelerationStructureCompatibilityKHR(
     }
     // SAFETY: `p_compatibility` is non-null and writable for one `u32`.
     unsafe { std::ptr::write_unaligned(p_compatibility, compat) };
+    })
 }
 
 const MAX_DEFERRED_OPERATIONS: usize = 4096;
@@ -22264,6 +22766,7 @@ pub unsafe extern "C" fn vkCreateDeferredOperationKHR(
     _p_allocator:         *const c_void,
     p_deferred_operation: *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_deferred_operation.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -22291,6 +22794,7 @@ pub unsafe extern "C" fn vkCreateDeferredOperationKHR(
     // SAFETY: caller guarantees `p_deferred_operation` is non-null and writable.
     unsafe { *p_deferred_operation = id; }
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroyDeferredOperationKHR` — destroy a deferred-operation handle.
@@ -22304,6 +22808,7 @@ pub unsafe extern "C" fn vkDestroyDeferredOperationKHR(
     operation:    u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || operation == 0 {
         return;
     }
@@ -22312,6 +22817,7 @@ pub unsafe extern "C" fn vkDestroyDeferredOperationKHR(
     if let Ok(mut ops) = dev.deferred_ops.lock() {
         ops.remove(&operation);
     }
+    })
 }
 
 /// `vkGetDeferredOperationMaxConcurrencyKHR` — return 0 because deferred operations complete synchronously.
@@ -22324,7 +22830,9 @@ pub unsafe extern "C" fn vkGetDeferredOperationMaxConcurrencyKHR(
     _device:    VkDevice,
     _operation: u64,
 ) -> u32 {
+    ffi_guard_or(0, || {
     0
+    })
 }
 
 /// `vkGetDeferredOperationResultKHR` — query completion status for a deferred operation.
@@ -22337,6 +22845,7 @@ pub unsafe extern "C" fn vkGetDeferredOperationResultKHR(
     device:    VkDevice,
     operation: u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || operation == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -22346,6 +22855,7 @@ pub unsafe extern "C" fn vkGetDeferredOperationResultKHR(
         return VK_ERROR_INITIALIZATION_FAILED;
     };
     ops.get(&operation).copied().unwrap_or(VK_ERROR_INITIALIZATION_FAILED)
+    })
 }
 
 /// `vkDeferredOperationJoinKHR` — complete/join a deferred operation synchronously.
@@ -22358,6 +22868,7 @@ pub unsafe extern "C" fn vkDeferredOperationJoinKHR(
     device:    VkDevice,
     operation: u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || operation == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -22371,6 +22882,7 @@ pub unsafe extern "C" fn vkDeferredOperationJoinKHR(
     } else {
         VK_ERROR_INITIALIZATION_FAILED
     }
+    })
 }
 
 /// `vkGetPipelineExecutablePropertiesKHR` — report compiled stage executables (`VK_KHR_pipeline_executable_properties`).
@@ -22385,6 +22897,7 @@ pub unsafe extern "C" fn vkGetPipelineExecutablePropertiesKHR(
     p_executable_count: *mut u32,
     p_properties: *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_pipeline_info.is_null() || p_executable_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -22433,6 +22946,7 @@ pub unsafe extern "C" fn vkGetPipelineExecutablePropertiesKHR(
     // SAFETY: `p_executable_count` is writable.
     unsafe { *p_executable_count = n as u32 };
     if n < recs.len() { 5 /* VK_INCOMPLETE */ } else { VK_SUCCESS }
+    })
 }
 
 /// `vkGetPipelineExecutableStatisticsKHR` — report per-executable wave/subgroup statistics.
@@ -22447,6 +22961,7 @@ pub unsafe extern "C" fn vkGetPipelineExecutableStatisticsKHR(
     p_statistic_count: *mut u32,
     p_statistics: *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_executable_info.is_null() || p_statistic_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -22483,6 +22998,7 @@ pub unsafe extern "C" fn vkGetPipelineExecutableStatisticsKHR(
     // SAFETY: `p_statistic_count` is writable.
     unsafe { *p_statistic_count = n as u32 };
     if n < stats_meta.len() { 5 /* VK_INCOMPLETE */ } else { VK_SUCCESS }
+    })
 }
 
 /// `vkGetPipelineExecutableInternalRepresentationsKHR` — expose GIR/RDNA4 summary text (`VK_KHR_pipeline_executable_properties`).
@@ -22497,6 +23013,7 @@ pub unsafe extern "C" fn vkGetPipelineExecutableInternalRepresentationsKHR(
     p_internal_representation_count: *mut u32,
     p_internal_representations: *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_executable_info.is_null() || p_internal_representation_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -22544,6 +23061,7 @@ pub unsafe extern "C" fn vkGetPipelineExecutableInternalRepresentationsKHR(
     // SAFETY: `p_internal_representation_count` is writable.
     unsafe { *p_internal_representation_count = 1 };
     res
+    })
 }
 
 /// `vkCreateRayTracingPipelinesKHR` — compile & register ray-tracing
@@ -22563,6 +23081,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
     _p_allocator:        *const c_void,
     p_pipelines:         *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_create_infos.is_null() || p_pipelines.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -23013,6 +23532,7 @@ pub unsafe extern "C" fn vkCreateRayTracingPipelinesKHR(
         }
     }
     overall_result
+    })
 }
 
 /// `vkGetRayTracingShaderGroupHandlesKHR` — copy packed SBT shader group
@@ -23031,6 +23551,7 @@ pub unsafe extern "C" fn vkGetRayTracingShaderGroupHandlesKHR(
     data_size:   usize,
     p_data:      *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || pipeline == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -23094,6 +23615,7 @@ pub unsafe extern "C" fn vkGetRayTracingShaderGroupHandlesKHR(
         std::ptr::copy_nonoverlapping(handles.as_ptr(), p_data as *mut u8, handles.len());
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkGetRayTracingShaderGroupStackSizeKHR` — return the conservative stack
@@ -23109,6 +23631,7 @@ pub unsafe extern "C" fn vkGetRayTracingShaderGroupStackSizeKHR(
     group:        u32,
     group_shader: u32,
 ) -> u64 {
+    ffi_guard_or(0, || {
     if device.is_null() || pipeline == 0 {
         return 0;
     }
@@ -23136,6 +23659,7 @@ pub unsafe extern "C" fn vkGetRayTracingShaderGroupStackSizeKHR(
         return 0;
     }
     128u64
+    })
 }
 
 /// `vkCmdSetRayTracingPipelineStackSizeKHR` — validate recording state and
@@ -23149,6 +23673,7 @@ pub unsafe extern "C" fn vkCmdSetRayTracingPipelineStackSizeKHR(
     command_buffer:       VkCommandBuffer,
     _pipeline_stack_size: u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.device.is_null() {
@@ -23158,6 +23683,7 @@ pub unsafe extern "C" fn vkCmdSetRayTracingPipelineStackSizeKHR(
     if !unsafe { device_extended_caps(cb.device.cast()) }.ray_tracing_pipeline {
         cb.recording_error = true;
     }
+    })
 }
 
 /// `vkCmdTraceRaysKHR` — record a ray-tracing dispatch (`FrameOp::TraceRays`).
@@ -23177,6 +23703,7 @@ pub unsafe extern "C" fn vkCmdTraceRaysKHR(
     height:                      u32,
     depth:                       u32,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked non-null inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.device.is_null() {
@@ -23209,6 +23736,7 @@ pub unsafe extern "C" fn vkCmdTraceRaysKHR(
     };
     cb.has_device_write_work = true;
     let _ = cb.frame.push_trace_rays(&cmd);
+    })
 }
 
 /// `vkCmdTraceRaysIndirectKHR` — record an indirect ray-tracing dispatch
@@ -23227,6 +23755,7 @@ pub unsafe extern "C" fn vkCmdTraceRaysIndirectKHR(
     p_callable_shader_binding_table: *const c_void,
     indirect_device_address: u64,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked non-null inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.device.is_null() {
@@ -23257,6 +23786,7 @@ pub unsafe extern "C" fn vkCmdTraceRaysIndirectKHR(
     };
     cb.has_device_write_work = true;
     let _ = cb.frame.push_trace_rays_indirect(&cmd);
+    })
 }
 
 /// `vkCmdTraceRaysIndirect2KHR` — record an indirect ray-tracing dispatch v2
@@ -23270,6 +23800,7 @@ pub unsafe extern "C" fn vkCmdTraceRaysIndirect2KHR(
     command_buffer: VkCommandBuffer,
     indirect_device_address: u64,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked non-null inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if cb.device.is_null() {
@@ -23283,6 +23814,7 @@ pub unsafe extern "C" fn vkCmdTraceRaysIndirect2KHR(
     let _ = cb.frame.push_trace_rays_indirect2(aqueduct_gpu::TraceRaysIndirect2Cmd {
         indirect_device_address,
     });
+    })
 }
 
 /// # Safety
@@ -23294,6 +23826,7 @@ pub unsafe extern "C" fn vkCmdCopyBufferToImage2(
     command_buffer: VkCommandBuffer,
     p_copy_info: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if command_buffer.is_null() || p_copy_info.is_null() { return; }
     // SAFETY: caller passed a readable VkCopyBufferToImageInfo2.
     let info = unsafe { &*(p_copy_info as *const ash::vk::CopyBufferToImageInfo2) };
@@ -23327,6 +23860,7 @@ pub unsafe extern "C" fn vkCmdCopyBufferToImage2(
             regions.as_ptr() as *const c_void,
         );
     }
+    })
 }
 
 /// # Safety
@@ -23338,6 +23872,7 @@ pub unsafe extern "C" fn vkCmdCopyImageToBuffer2(
     command_buffer: VkCommandBuffer,
     p_copy_info: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if command_buffer.is_null() || p_copy_info.is_null() { return; }
     // SAFETY: caller passed a readable VkCopyImageToBufferInfo2.
     let info = unsafe { &*(p_copy_info as *const ash::vk::CopyImageToBufferInfo2) };
@@ -23371,6 +23906,7 @@ pub unsafe extern "C" fn vkCmdCopyImageToBuffer2(
             regions.as_ptr() as *const c_void,
         );
     }
+    })
 }
 
 /// # Safety
@@ -23382,6 +23918,7 @@ pub unsafe extern "C" fn vkCmdBlitImage2(
     command_buffer: VkCommandBuffer,
     p_blit_info: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if command_buffer.is_null() || p_blit_info.is_null() { return; }
     // SAFETY: caller passed a readable VkBlitImageInfo2.
     let info = unsafe { &*(p_blit_info as *const ash::vk::BlitImageInfo2) };
@@ -23415,6 +23952,7 @@ pub unsafe extern "C" fn vkCmdBlitImage2(
             info.filter.as_raw() as u32,
         );
     }
+    })
 }
 
 #[no_mangle]
@@ -23422,6 +23960,7 @@ pub unsafe extern "C" fn vkCmdResolveImage2(
     command_buffer:  VkCommandBuffer,
     p_resolve_info:  *const c_void,
 ) {
+    ffi_guard_or((), || {
     // SAFETY: `command_buffer` is checked inside `cmdbuf_recording`.
     let Some(cb) = (unsafe { cmdbuf_recording(command_buffer) }) else { return };
     if p_resolve_info.is_null() {
@@ -23456,6 +23995,7 @@ pub unsafe extern "C" fn vkCmdResolveImage2(
         });
     }
     emit_resolve_image_regions(cb, src_image, dst_image, regions);
+    })
 }
 
 /// `vkResetCommandPool` — reset all cmdbufs in a pool. Today this
@@ -23477,7 +24017,9 @@ pub unsafe extern "C" fn vkResetCommandPool(
     _device:     VkDevice,
     _pool:       u64,
     _flags:      u32, /* VkCommandPoolResetFlags */
-) -> VkResult { VK_SUCCESS }
+) -> VkResult {
+    ffi_guard_result(|| { VK_SUCCESS })
+}
 
 /// `vkTrimCommandPool` — release unused command-pool memory back
 /// to the system. We allocate per-cmdbuf via Box, so there's no
@@ -23485,7 +24027,9 @@ pub unsafe extern "C" fn vkResetCommandPool(
 #[no_mangle]
 pub unsafe extern "C" fn vkTrimCommandPool(
     _device: VkDevice, _pool: u64, _flags: u32,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 /// `vkFlushMappedMemoryRanges` — flush writes to non-coherent
 /// host-visible memory. atrium-vk-icd advertises every memory
@@ -23499,6 +24043,7 @@ pub unsafe extern "C" fn vkTrimCommandPool(
 pub unsafe extern "C" fn vkFlushMappedMemoryRanges(
     device: VkDevice, range_count: u32, p_ranges: *const c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if range_count == 0 {
         return VK_SUCCESS;
     }
@@ -23526,6 +24071,7 @@ pub unsafe extern "C" fn vkFlushMappedMemoryRanges(
         }
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkInvalidateMappedMemoryRanges` — pull daemon-side buffer
@@ -23883,6 +24429,7 @@ unsafe fn pull_dirty_mapped_buffers(dev: &AtriumDevice) -> VkResult {
 pub unsafe extern "C" fn vkInvalidateMappedMemoryRanges(
     device: VkDevice, range_count: u32, p_ranges: *const c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -23908,6 +24455,7 @@ pub unsafe extern "C" fn vkInvalidateMappedMemoryRanges(
     }
     if ranges.is_empty() { return VK_SUCCESS; }
     pull_mapped_ranges(dev, Some(&ranges))
+    })
 }
 
 fn validate_cmdbuf_resources_live(dev: &AtriumDevice, cb: &AtriumCommandBuffer) -> bool {
@@ -24273,6 +24821,7 @@ pub unsafe extern "C" fn vkQueueSubmit(
     p_submits:     *const c_void, /* const VkSubmitInfo* */
     fence:         *mut c_void,   /* VkFence (non-dispatchable u64 ABI) */
 ) -> VkResult {
+    ffi_guard_result(|| {
     if queue.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
     let q = &*(queue as *const AtriumQueue);
     if q._device.is_null() { return VK_SUCCESS; }
@@ -24451,6 +25000,7 @@ pub unsafe extern "C" fn vkQueueSubmit(
         dev.fence_notify.notify_all();
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkQueueSubmit2` — Vulkan 1.3 mandatory submit. Differs from
@@ -24486,6 +25036,7 @@ pub unsafe extern "C" fn vkQueueSubmit2(
     p_submits:     *const c_void, /* const VkSubmitInfo2* */
     fence:         *mut c_void,   /* VkFence (non-dispatchable u64 ABI) */
 ) -> VkResult {
+    ffi_guard_result(|| {
     if queue.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
     let q = &*(queue as *const AtriumQueue);
     if q._device.is_null() { return VK_SUCCESS; }
@@ -24630,6 +25181,7 @@ pub unsafe extern "C" fn vkQueueSubmit2(
         dev.fence_notify.notify_all();
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkGetDeviceQueue` — return the queue for `(family, index)`.
@@ -24649,6 +25201,7 @@ pub unsafe extern "C" fn vkGetDeviceQueue(
     queue_index:        u32,
     p_queue:            *mut VkQueue,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || p_queue.is_null() {
         return;
     }
@@ -24661,6 +25214,7 @@ pub unsafe extern "C" fn vkGetDeviceQueue(
             return;
         }
     }
+    })
 }
 
 /// `vkCreateInstance` — allocate an ICD-owned VkInstance handle.
@@ -24681,6 +25235,7 @@ pub unsafe extern "C" fn vkCreateInstance(
     _p_allocator:   *const c_void, /* const VkAllocationCallbacks* */
     p_instance:     *mut VkInstance,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_instance.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -24759,6 +25314,7 @@ devices: Vec::new(),
 
     *p_instance = Box::into_raw(inst) as VkInstance;
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroyInstance` — reclaim the AtriumInstance allocation.
@@ -24772,6 +25328,7 @@ pub unsafe extern "C" fn vkDestroyInstance(
     instance:     VkInstance,
     _p_allocator: *const c_void, /* const VkAllocationCallbacks* */
 ) {
+    ffi_guard_or((), || {
     if instance.is_null() {
         return;
     }
@@ -24783,6 +25340,7 @@ pub unsafe extern "C" fn vkDestroyInstance(
         let _ = Box::from_raw(*pd);
     }
     // inst goes out of scope here, dropping the GpuClient + Vec.
+    })
 }
 
 /// `vkEnumeratePhysicalDevices` — list the GPUs this ICD can target.
@@ -24806,6 +25364,7 @@ pub unsafe extern "C" fn vkEnumeratePhysicalDevices(
     p_count:   *mut u32,
     p_devices: *mut VkPhysicalDevice,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_count.is_null() || instance.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -24828,6 +25387,7 @@ pub unsafe extern "C" fn vkEnumeratePhysicalDevices(
     // is 0 or 1 today, so this fires only when cap=0 and we have a
     // device — also a legitimate "size probe" call pattern.
     if to_copy < n { VK_INCOMPLETE } else { VK_SUCCESS }
+    })
 }
 
 /// `vkEnumerateInstanceVersion` — loader's first probe to learn what
@@ -24838,10 +25398,12 @@ pub unsafe extern "C" fn vkEnumeratePhysicalDevices(
 pub unsafe extern "C" fn vkEnumerateInstanceVersion(
     p_api_version: *mut u32,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if !p_api_version.is_null() {
         *p_api_version = ATRIUM_ICD_API_VERSION;
     }
     VK_SUCCESS
+    })
 }
 
 /// `vkEnumerateInstanceExtensionProperties` — returns the
@@ -24888,6 +25450,7 @@ pub unsafe extern "C" fn vkEnumerateInstanceExtensionProperties(
     p_property_count: *mut u32,
     p_properties:     *mut VkExtensionProperties,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_property_count.is_null() {
         // Arc 92: was `-7` with a comment claiming
         // VK_ERROR_INITIALIZATION_FAILED -- but -7 is
@@ -24918,6 +25481,7 @@ pub unsafe extern "C" fn vkEnumerateInstanceExtensionProperties(
     }
     *p_property_count = to_copy;
     if to_copy < n { VK_INCOMPLETE } else { VK_SUCCESS }
+    })
 }
 
 /// `vkEnumerateDeviceExtensionProperties` — returns the device-
@@ -24933,6 +25497,7 @@ pub unsafe extern "C" fn vkEnumerateDeviceExtensionProperties(
     p_property_count: *mut u32,
     p_properties:     *mut VkExtensionProperties,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_property_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -24959,6 +25524,7 @@ pub unsafe extern "C" fn vkEnumerateDeviceExtensionProperties(
     }
     *p_property_count = to_copy;
     if to_copy < n { VK_INCOMPLETE } else { VK_SUCCESS }
+    })
 }
 
 /// `vkEnumerateInstanceLayerProperties` — returns ICD-side instance
@@ -24969,6 +25535,7 @@ pub unsafe extern "C" fn vkEnumerateInstanceLayerProperties(
     p_property_count: *mut u32,
     p_properties:     *mut VkLayerProperties,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_property_count.is_null() {
         // Arc 93: was `-7` -- same INITIALIZATION_FAILED
         // mislabel as Arc 92.
@@ -24977,6 +25544,7 @@ pub unsafe extern "C" fn vkEnumerateInstanceLayerProperties(
     *p_property_count = 0;
     let _ = p_properties;
     VK_SUCCESS
+    })
 }
 
 /// `vk_icdNegotiateLoaderICDInterfaceVersion` — the loader proposes
@@ -24994,6 +25562,7 @@ pub unsafe extern "C" fn vkEnumerateInstanceLayerProperties(
 pub unsafe extern "C" fn vk_icdNegotiateLoaderICDInterfaceVersion(
     p_version: *mut u32,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_version.is_null() {
         // Defensive — Khronos loader always provides this, but a
         // malicious or buggy caller might not.
@@ -25012,6 +25581,7 @@ pub unsafe extern "C" fn vk_icdNegotiateLoaderICDInterfaceVersion(
     let agreed = loader_version.min(ATRIUM_LOADER_ICD_INTERFACE_VERSION_MAX);
     *p_version = agreed;
     VK_SUCCESS
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -25038,7 +25608,9 @@ static ATRIUM_NEXT_SURFACE_ID: std::sync::atomic::AtomicU64 =
 #[no_mangle]
 pub unsafe extern "C" fn vkDestroySurfaceKHR(
     _instance: VkInstance, _surface: u64, _p_allocator: *const c_void,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 /// `vkCreateAtriumSurfaceEXT` — Atrium's canonical
 /// VkSurfaceKHR creator (VK_EXT_atrium_surface). The create-info
@@ -25064,6 +25636,7 @@ pub unsafe extern "C" fn vkCreateAtriumSurfaceEXT(
     _p_allocator:  *const c_void,
     p_surface:     *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_create_info.is_null() || p_surface.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -25083,6 +25656,7 @@ pub unsafe extern "C" fn vkCreateAtriumSurfaceEXT(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *p_surface = window_id as u64;
     VK_SUCCESS
+    })
 }
 
 // ── VK_EXT_debug_utils stubs ─────────────────────────────────────
@@ -25121,6 +25695,7 @@ pub unsafe extern "C" fn vkCreateDebugUtilsMessengerEXT(
     _p_allocator:   *const c_void,
     p_messenger:    *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_messenger.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -25128,6 +25703,7 @@ pub unsafe extern "C" fn vkCreateDebugUtilsMessengerEXT(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *p_messenger = id;
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
@@ -25135,7 +25711,9 @@ pub unsafe extern "C" fn vkDestroyDebugUtilsMessengerEXT(
     _instance:    VkInstance,
     _messenger:   u64,
     _p_allocator: *const c_void,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkSubmitDebugUtilsMessageEXT(
@@ -25143,53 +25721,71 @@ pub unsafe extern "C" fn vkSubmitDebugUtilsMessageEXT(
     _message_severity: u32,
     _message_types:    u32,
     _p_callback_data:  *const c_void,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkSetDebugUtilsObjectNameEXT(
     _device:      VkDevice,
     _p_name_info: *const c_void,
-) -> VkResult { VK_SUCCESS }
+) -> VkResult {
+    ffi_guard_result(|| { VK_SUCCESS })
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkSetDebugUtilsObjectTagEXT(
     _device:     VkDevice,
     _p_tag_info: *const c_void,
-) -> VkResult { VK_SUCCESS }
+) -> VkResult {
+    ffi_guard_result(|| { VK_SUCCESS })
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkQueueBeginDebugUtilsLabelEXT(
     _queue:       VkQueue,
     _p_label_info: *const c_void,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkQueueEndDebugUtilsLabelEXT(
     _queue: VkQueue,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkQueueInsertDebugUtilsLabelEXT(
     _queue:        VkQueue,
     _p_label_info: *const c_void,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdBeginDebugUtilsLabelEXT(
     _cmd_buffer:   VkCommandBuffer,
     _p_label_info: *const c_void,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdEndDebugUtilsLabelEXT(
     _cmd_buffer: VkCommandBuffer,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkCmdInsertDebugUtilsLabelEXT(
     _cmd_buffer:   VkCommandBuffer,
     _p_label_info: *const c_void,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 static ATRIUM_NEXT_DEBUG_REPORT_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
@@ -25201,6 +25797,7 @@ pub unsafe extern "C" fn vkCreateDebugReportCallbackEXT(
     _p_allocator:   *const c_void,
     p_callback:     *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_callback.is_null() {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
@@ -25209,6 +25806,7 @@ pub unsafe extern "C" fn vkCreateDebugReportCallbackEXT(
         *p_callback = ATRIUM_NEXT_DEBUG_REPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     VK_SUCCESS
+    })
 }
 
 #[no_mangle]
@@ -25216,7 +25814,9 @@ pub unsafe extern "C" fn vkDestroyDebugReportCallbackEXT(
     _instance:    VkInstance,
     _callback:    u64,
     _p_allocator: *const c_void,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn vkDebugReportMessageEXT(
@@ -25228,7 +25828,9 @@ pub unsafe extern "C" fn vkDebugReportMessageEXT(
     _message_code:   i32,
     _p_layer_prefix: *const c_char,
     _p_message:      *const c_char,
-) {}
+) {
+    ffi_guard_or((), || { })
+}
 
 /// `vkGetPhysicalDeviceSurfaceSupportKHR` — returns `VK_TRUE` iff
 /// `queue_family_index == 0`, `surface != 0`, and the negotiated
@@ -25240,6 +25842,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceSupportKHR(
     surface:             u64,
     p_supported:         *mut u32,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_supported.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
     // SAFETY: physical_device is null or a live AtriumPhysicalDevice handle.
     let supported = queue_family_index == 0
@@ -25247,6 +25850,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceSupportKHR(
         && unsafe { physical_device_can_present(physical_device) };
     *p_supported = if supported { VK_TRUE } else { VK_FALSE };
     VK_SUCCESS
+    })
 }
 
 /// VkSurfaceCapabilitiesKHR layout (52 bytes):
@@ -25292,6 +25896,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
     surface:          u64,
     p_caps:           *mut c_void, /* VkSurfaceCapabilitiesKHR */
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_caps.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
     let b = p_caps as *mut u8;
     std::ptr::write_bytes(b, 0, 52);
@@ -25326,6 +25931,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
     put32(44, 0x1);               // supportedCompositeAlpha = OPAQUE only
     put32(48, 0x10);              // supportedUsageFlags = COLOR_ATTACHMENT
     VK_SUCCESS
+    })
 }
 
 /// Surface formats atrium-vk-icd exposes. Listed in priority
@@ -25370,6 +25976,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceFormatsKHR(
     p_surface_format_count: *mut u32,
     p_surface_formats:    *mut c_void, /* VkSurfaceFormatKHR* */
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_surface_format_count.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
     // SAFETY: physical_device is null or a live AtriumPhysicalDevice handle.
     if surface == 0 || !unsafe { physical_device_can_present(physical_device) } {
@@ -25397,6 +26004,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceFormatsKHR(
     }
     *p_surface_format_count = to_copy;
     if to_copy < n { VK_INCOMPLETE } else { VK_SUCCESS }
+    })
 }
 
 /// `vkGetPhysicalDeviceSurfaceCapabilities2KHR` — VK_KHR_
@@ -25410,6 +26018,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceCapabilities2KHR(
     p_surface_info:   *const c_void,
     p_caps:           *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_surface_info.is_null() || p_caps.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -25424,6 +26033,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceCapabilities2KHR(
     let r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, inner);
     let _ = walk_p_next_chain(out_p_next);
     r
+    })
 }
 
 /// `vkGetPhysicalDeviceSurfaceFormats2KHR` — VK_KHR_get_surface_
@@ -25436,6 +26046,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceFormats2KHR(
     p_surface_format_count: *mut u32,
     p_surface_formats:     *mut c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_surface_info.is_null() || p_surface_format_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -25480,6 +26091,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfaceFormats2KHR(
     }
     *p_surface_format_count = to_copy;
     if to_copy < n { VK_INCOMPLETE } else { VK_SUCCESS }
+    })
 }
 
 /// `vkGetPhysicalDeviceSurfacePresentModesKHR` — FIFO only when the
@@ -25492,6 +26104,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfacePresentModesKHR(
     p_present_mode_count:    *mut u32,
     p_present_modes:         *mut u32,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_present_mode_count.is_null() { return VK_ERROR_INITIALIZATION_FAILED; }
     // SAFETY: physical_device is null or a live AtriumPhysicalDevice handle.
     if surface == 0 || !unsafe { physical_device_can_present(physical_device) } {
@@ -25506,6 +26119,7 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceSurfacePresentModesKHR(
     *p_present_modes = VK_PRESENT_MODE_FIFO_KHR;
     *p_present_mode_count = 1;
     VK_SUCCESS
+    })
 }
 
 /// `vkCreateSwapchainKHR` — allocate the swapchain's ring of
@@ -25544,6 +26158,7 @@ pub unsafe extern "C" fn vkCreateSwapchainKHR(
     _p_allocator:     *const c_void,
     p_swapchain:      *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || p_create_info.is_null() || p_swapchain.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -25634,6 +26249,7 @@ pub unsafe extern "C" fn vkCreateSwapchainKHR(
     }
     std::ptr::write_unaligned(p_swapchain, h);
     VK_SUCCESS
+    })
 }
 
 /// `vkDestroySwapchainKHR` — free the ring's images + owned backing memories + drop the
@@ -25644,6 +26260,7 @@ pub unsafe extern "C" fn vkDestroySwapchainKHR(
     swapchain:    u64,
     _p_allocator: *const c_void,
 ) {
+    ffi_guard_or((), || {
     if device.is_null() || swapchain == 0 { return; }
     let dev = &*(device as *const AtriumDevice);
     let removed = if let Ok(mut s) = dev.swapchains.lock() {
@@ -25656,6 +26273,7 @@ pub unsafe extern "C" fn vkDestroySwapchainKHR(
     for m in sc.owned_memories {
         vkFreeMemory(device, m, std::ptr::null());
     }
+    })
 }
 
 /// `vkGetSwapchainImagesKHR` — two-call query for the ring of
@@ -25667,6 +26285,7 @@ pub unsafe extern "C" fn vkGetSwapchainImagesKHR(
     p_swapchain_image_count: *mut u32,
     p_swapchain_images:   *mut u64,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || swapchain == 0 || p_swapchain_image_count.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -25686,6 +26305,7 @@ pub unsafe extern "C" fn vkGetSwapchainImagesKHR(
     }
     *p_swapchain_image_count = to_copy as u32;
     if to_copy < images.len() { VK_INCOMPLETE } else { VK_SUCCESS }
+    })
 }
 
 /// `vkAcquireNextImageKHR` — round-robin pull from the ring.
@@ -25702,6 +26322,7 @@ pub unsafe extern "C" fn vkAcquireNextImageKHR(
     fence:        u64,
     p_image_index: *mut u32,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if device.is_null() || swapchain == 0 || p_image_index.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -25736,6 +26357,7 @@ pub unsafe extern "C" fn vkAcquireNextImageKHR(
     }
     *p_image_index = idx;
     VK_SUCCESS
+    })
 }
 
 /// `vkAcquireNextImage2KHR` — 1.1 pNext-chain variant. Parses
@@ -25747,6 +26369,7 @@ pub unsafe extern "C" fn vkAcquireNextImage2KHR(
     p_acquire_info: *const c_void,
     p_image_index: *mut u32,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if p_acquire_info.is_null() || p_image_index.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -25756,6 +26379,7 @@ pub unsafe extern "C" fn vkAcquireNextImage2KHR(
     let semaphore = std::ptr::read_unaligned(b.add(32) as *const u64);
     let fence     = std::ptr::read_unaligned(b.add(40) as *const u64);
     vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, p_image_index)
+    })
 }
 
 /// `vkQueuePresentKHR` — for each (swapchain, imageIndex) tuple
@@ -25779,6 +26403,7 @@ pub unsafe extern "C" fn vkQueuePresentKHR(
     queue:           VkQueue,
     p_present_info:  *const c_void,
 ) -> VkResult {
+    ffi_guard_result(|| {
     if queue.is_null() || p_present_info.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -25916,6 +26541,7 @@ pub unsafe extern "C" fn vkQueuePresentKHR(
         }
     }
     overall_res
+    })
 }
 
 #[cfg(test)]
@@ -41909,5 +42535,44 @@ devices: Vec::new(),
         let _ = BackendId::new(GpuVendor::Intel, 20);
 
         unsafe { vkDestroyDevice(dev, std::ptr::null()) };
+    }
+
+    #[test]
+    fn ffi_panic_guards_catch_unwinds_and_preserve_normal_returns() {
+        // Positive control: every guard catches an unwinding panic and returns its fallback.
+        assert_eq!(VK_ERROR_UNKNOWN, -13);
+        assert_eq!(
+            ffi_guard_result(|| panic!("boom")),
+            VK_ERROR_UNKNOWN,
+        );
+        assert_eq!(ffi_guard_result(|| VK_SUCCESS), VK_SUCCESS);
+
+        let void_res: () = ffi_guard_or((), || panic!("boom"));
+        assert_eq!(void_res, ());
+        assert!(ffi_guard_or::<PFN_vkVoidFunction, _>(None, || panic!("boom")).is_none());
+        assert_eq!(ffi_guard_or(0u64, || panic!("boom")), 0u64);
+        assert_eq!(ffi_guard_or(0u32, || panic!("boom")), 0u32);
+
+        // Real guarded `extern "C"` entry points across all return-type categories.
+        let mut version = 0u32;
+        assert_eq!(unsafe { vkEnumerateInstanceVersion(&mut version) }, VK_SUCCESS);
+        assert_eq!(version, ATRIUM_ICD_API_VERSION);
+        assert_eq!(
+            unsafe { vkEnumerateInstanceVersion(std::ptr::null_mut()) },
+            VK_SUCCESS
+        );
+        assert!(unsafe {
+            vk_icdGetInstanceProcAddr(std::ptr::null_mut(), c"vkEnumerateInstanceVersion".as_ptr())
+        }
+        .is_some());
+        assert_eq!(
+            unsafe { vkGetBufferDeviceAddress(std::ptr::null_mut(), std::ptr::null()) },
+            0
+        );
+        assert_eq!(
+            unsafe { vkGetDeferredOperationMaxConcurrencyKHR(std::ptr::null_mut(), 0) },
+            0
+        );
+        unsafe { vkDestroyInstance(std::ptr::null_mut(), std::ptr::null()) };
     }
 }

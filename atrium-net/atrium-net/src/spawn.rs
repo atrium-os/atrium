@@ -37,11 +37,13 @@ struct Prog {
 
 fn close_from(n: RawFd) {
     #[cfg(target_os = "freebsd")]
+    // SAFETY: called in the freshly forked single-threaded child before `execv` to close inherited fds `>= n`.
     unsafe {
         libc::closefrom(n);
     }
     #[cfg(not(target_os = "freebsd"))]
     for fd in n..1024 {
+        // SAFETY: called in the freshly forked single-threaded child before `execv` to close inherited fds `>= n`.
         unsafe {
             libc::close(fd);
         }
@@ -64,6 +66,7 @@ impl Spawner {
             })
             .collect::<io::Result<_>>()?;
         let (ours, theirs) = UnixStream::pair()?;
+        // SAFETY: called while single-threaded; parent returns `Spawner`, child closes inherited fds and enters `serve`.
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             return Err(io::Error::last_os_error());
@@ -71,6 +74,7 @@ impl Spawner {
         if pid == 0 {
             // The spawner: its socket as fd 3, stdio kept for messages.
             let fd = theirs.into_raw_fd();
+            // SAFETY: in the forked child, `fd` is our end of the socketpair and `dup2`/`signal` are async-signal-safe.
             unsafe {
                 if fd != 3 && libc::dup2(fd, 3) < 0 {
                     libc::_exit(1);
@@ -174,6 +178,7 @@ impl Spawner {
         let fd = self.s.as_raw_fd();
         let mut off = 0;
         while off < req.len() {
+            // SAFETY: `fd` is the live spawner socket and `req[off..]` is readable for `req.len() - off` bytes.
             let n = unsafe { libc::write(fd, req[off..].as_ptr().cast(), req.len() - off) };
             if n <= 0 {
                 return Err(io::Error::last_os_error());
@@ -204,6 +209,7 @@ impl Spawner {
 
     fn ask(&self, req: &[u8], want: usize, why: &str) -> io::Result<Vec<OwnedFd>> {
         let fd = self.s.as_raw_fd();
+        // SAFETY: `fd` is the live spawner socket and `req` is readable for `req.len()` bytes.
         if unsafe { libc::write(fd, req.as_ptr().cast(), req.len()) } != req.len() as isize {
             return Err(io::Error::last_os_error());
         }
@@ -219,6 +225,7 @@ impl Spawner {
 fn read_exact(s: RawFd, buf: &mut [u8]) -> bool {
     let mut n = 0;
     while n < buf.len() {
+        // SAFETY: `s` is an open socket fd and `buf[n..]` is writable for `buf.len() - n` bytes.
         let r = unsafe { libc::read(s, buf[n..].as_mut_ptr().cast(), buf.len() - n) };
         if r > 0 {
             n += r as usize;
@@ -230,6 +237,7 @@ fn read_exact(s: RawFd, buf: &mut [u8]) -> bool {
 }
 
 fn sockopt<T>(s: RawFd, level: libc::c_int, name: libc::c_int, v: &T) -> io::Result<()> {
+    // SAFETY: `s` is an open socket fd and `v` is a readable `T` of size `size_of::<T>()`.
     if unsafe { libc::setsockopt(s, level, name, (v as *const T).cast(), std::mem::size_of::<T>() as libc::socklen_t) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -237,6 +245,7 @@ fn sockopt<T>(s: RawFd, level: libc::c_int, name: libc::c_int, v: &T) -> io::Res
 }
 
 fn sin(a: [u8; 4], port: u16) -> libc::sockaddr_in {
+    // SAFETY: `libc::sockaddr_in` is a C POD struct where all-zero is valid before setting fields.
     let mut x: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     #[cfg(target_os = "freebsd")]
     {
@@ -249,15 +258,19 @@ fn sin(a: [u8; 4], port: u16) -> libc::sockaddr_in {
 }
 
 fn stub_listener(port: u16) -> io::Result<OwnedFd> {
+    // SAFETY: `socket` takes integer domain/type/protocol arguments and returns a fresh fd or -1.
     let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     if s < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `s` is a freshly opened socket fd with no other owner.
     let s = unsafe { OwnedFd::from_raw_fd(s) };
     let one: libc::c_int = 1;
     sockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, &one)?;
     let a = sin([127, 0, 0, 1], port);
+    // SAFETY: `s` is an open socket fd and `a` is a valid `sockaddr_in` of exact length.
     if unsafe { libc::bind(s.as_raw_fd(), (&a as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as _) } != 0
+        // SAFETY: `s` is an open bound stream socket fd.
         || unsafe { libc::listen(s.as_raw_fd(), 16) } != 0
     {
         return Err(io::Error::last_os_error());
@@ -271,17 +284,22 @@ const MDNS_PORT: u16 = 5353;
 /// One of the two mDNS sockets (in the spawner, before any capability mode).
 /// A port nobody uses now (the kernel's pick for a socket bound to 0).
 fn free_port() -> io::Result<u16> {
+    // SAFETY: `socket` takes integer domain/type/protocol arguments and returns a fresh fd or -1.
     let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
     if s < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `s` is a freshly opened socket fd with no other owner.
     let s = unsafe { OwnedFd::from_raw_fd(s) };
     let a = sin([0; 4], 0);
+    // SAFETY: `s` is an open socket fd and `a` is a valid `sockaddr_in`.
     if unsafe { libc::bind(s.as_raw_fd(), (&a as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as _) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `libc::sockaddr_in` is a C POD struct where all-zero is valid for kernel output.
     let mut b: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     let mut n = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: `s` is an open socket fd and `b` is writable for `n == size_of::<sockaddr_in>()` bytes.
     if unsafe { libc::getsockname(s.as_raw_fd(), (&mut b as *mut libc::sockaddr_in).cast(), &mut n) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -289,16 +307,19 @@ fn free_port() -> io::Result<u16> {
 }
 
 fn mdns_socket(ifaddr: [u8; 4], send: bool, port: u16, join: bool) -> io::Result<OwnedFd> {
+    // SAFETY: `socket` takes integer domain/type/protocol arguments and returns a fresh fd or -1.
     let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
     if s < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `s` is a freshly opened socket fd with no other owner.
     let s = unsafe { OwnedFd::from_raw_fd(s) };
     let f = s.as_raw_fd();
     let one: libc::c_int = 1;
     sockopt(f, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one)?;
     sockopt(f, libc::SOL_SOCKET, libc::SO_REUSEPORT, &one)?;
     let any = sin([0; 4], port);
+    // SAFETY: `f` is an open socket fd and `any` is a valid `sockaddr_in`.
     if unsafe { libc::bind(f, (&any as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as _) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -310,6 +331,7 @@ fn mdns_socket(ifaddr: [u8; 4], send: bool, port: u16, join: bool) -> io::Result
         let off: u8 = 0;
         sockopt(f, libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP, &off)?;
         let g = sin(MDNS_GROUP, MDNS_PORT);
+        // SAFETY: `f` is an open socket fd and `g` is a valid `sockaddr_in`.
         if unsafe { libc::connect(f, (&g as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as _) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -319,6 +341,7 @@ fn mdns_socket(ifaddr: [u8; 4], send: bool, port: u16, join: bool) -> io::Result
         // FreeBSD shuts an unconnected datagram socket's sending side and
         // still says ENOTCONN; Linux only says ENOTCONN (host tests).
     }
+    // SAFETY: `f` is an open socket fd; `SHUT_WR` takes no pointer arguments.
     if !send && unsafe { libc::shutdown(f, libc::SHUT_WR) } != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ENOTCONN) {
         return Err(io::Error::last_os_error());
     }
@@ -328,8 +351,10 @@ fn mdns_socket(ifaddr: [u8; 4], send: bool, port: u16, join: bool) -> io::Result
 fn serve(s: RawFd, progs: &[Prog]) -> ! {
     loop {
         let mut k = 0u8;
+        // SAFETY: `s` is the open control socket fd and `k` is a 1-byte stack buffer.
         let n = unsafe { libc::read(s, (&mut k as *mut u8).cast(), 1) };
         if n == 0 || (n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted) {
+            // SAFETY: terminates the spawner process on control-socket EOF/error.
             unsafe { libc::_exit(0) };
         }
         if n != 1 {
@@ -356,6 +381,7 @@ fn serve(s: RawFd, progs: &[Prog]) -> ! {
         if k == b'M' || k == b'U' {
             let mut a = [0u8; 4];
             if !read_exact(s, &mut a) {
+                // SAFETY: terminates the spawner process on control-socket EOF.
                 unsafe { libc::_exit(0) };
             }
             let port = if k == b'M' { Ok(MDNS_PORT) } else { free_port() };
@@ -377,6 +403,7 @@ fn serve(s: RawFd, progs: &[Prog]) -> ! {
                     if send_fds(s, b'K', &[t.as_raw_fd()]).is_ok() {
                         let mut b = vec![name.len() as u8];
                         b.extend_from_slice(name.as_bytes());
+                        // SAFETY: `s` is the live control socket and `b` is readable for `b.len()` bytes.
                         unsafe { libc::write(s, b.as_ptr().cast(), b.len()) };
                     }
                 }
@@ -395,15 +422,18 @@ fn serve(s: RawFd, progs: &[Prog]) -> ! {
         if k == b'F' {
             let mut n = [0u8; 1];
             if !read_exact(s, &mut n) {
+                // SAFETY: terminates the spawner process on control-socket EOF.
                 unsafe { libc::_exit(0) };
             }
             let mut iface = vec![0u8; n[0] as usize];
             let mut len = [0u8; 4];
             if !read_exact(s, &mut iface) || !read_exact(s, &mut len) {
+                // SAFETY: terminates the spawner process on control-socket EOF.
                 unsafe { libc::_exit(0) };
             }
             let mut rules = vec![0u8; u32::from_be_bytes(len) as usize];
             if !read_exact(s, &mut rules) {
+                // SAFETY: terminates the spawner process on control-socket EOF.
                 unsafe { libc::_exit(0) };
             }
             let ok = load_anchor(&rules, &String::from_utf8_lossy(&iface));
@@ -413,6 +443,7 @@ fn serve(s: RawFd, progs: &[Prog]) -> ! {
         if k == b'S' {
             let mut p = [0u8; 2];
             if !read_exact(s, &mut p) {
+                // SAFETY: terminates the spawner process on control-socket EOF.
                 unsafe { libc::_exit(0) };
             }
             match stub_listener(u16::from_be_bytes(p)) {
@@ -430,14 +461,17 @@ fn serve(s: RawFd, progs: &[Prog]) -> ! {
             continue;
         };
         let mut sv = [0 as RawFd; 2];
+        // SAFETY: `sv` is a 2-element `RawFd` array filled by `socketpair`.
         if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
             let _ = send_fd(s, b'E', None);
             continue;
         }
         let mut argv: Vec<*const libc::c_char> = p.argv.iter().map(|a| a.as_ptr()).collect();
         argv.push(std::ptr::null());
+        // SAFETY: forks the spawner; the child only calls async-signal-safe functions before `execv`/`_exit`.
         let pid = unsafe { libc::fork() };
         if pid == 0 {
+            // SAFETY: in the forked child, `sv[1]` is valid and `signal`/`dup2`/`_exit` are async-signal-safe.
             unsafe {
                 // Default SIGCHLD for the program; its socket as fd 3.
                 libc::signal(libc::SIGCHLD, libc::SIG_DFL);
@@ -446,17 +480,20 @@ fn serve(s: RawFd, progs: &[Prog]) -> ! {
                 }
             }
             close_from(4);
+            // SAFETY: `p.path` and `argv` are NUL-terminated and live until `execv` replaces the process image.
             unsafe {
                 libc::execv(p.path.as_ptr(), argv.as_ptr());
                 libc::_exit(127);
             }
         }
+        // SAFETY: `sv[1]` is the child's end of the socketpair, closed in the parent.
         unsafe { libc::close(sv[1]) };
         if pid < 0 {
             let _ = send_fd(s, b'E', None);
         } else {
             let _ = send_fd(s, b'K', Some(sv[0]));
         }
+        // SAFETY: `sv[0]` was sent to the caller (if `pid >= 0`) and is closed here.
         unsafe { libc::close(sv[0]) };
     }
 }
@@ -470,8 +507,10 @@ fn load_anchor(rules: &[u8], iface: &str) -> bool {
     // The spawner ignores SIGCHLD so its children are reaped by the kernel;
     // pfctl's status is wanted here, so the default for the while. A helper
     // that exits meanwhile is reaped below.
+    // SAFETY: single-threaded spawner temporarily sets `SIGCHLD` to `SIG_DFL` so `Command` can wait on `pfctl`.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let ok = run_pfctl(rules, iface);
+    // SAFETY: restores `SIG_IGN` and reaps any exited helper children with `WNOHANG`.
     unsafe {
         libc::signal(libc::SIGCHLD, libc::SIG_IGN);
         while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
@@ -482,8 +521,10 @@ fn load_anchor(rules: &[u8], iface: &str) -> bool {
 fn pf_running() -> Option<bool> {
     use std::process::Command;
     // The spawner normally auto-reaps helpers. Temporarily wait for pfctl.
+    // SAFETY: single-threaded spawner temporarily sets `SIGCHLD` to `SIG_DFL` so `Command` can wait on `pfctl`.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
     let result = Command::new(PFCTL).args(["-s", "info"]).env("LC_ALL", "C").output();
+    // SAFETY: restores `SIG_IGN` and reaps any exited helper children with `WNOHANG`.
     unsafe {
         libc::signal(libc::SIGCHLD, libc::SIG_IGN);
         while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
@@ -529,17 +570,22 @@ const TUNSIFHEAD: libc::c_ulong = 0x8000_0000 | (4 << 16) | ((b't' as libc::c_ul
 
 #[cfg(target_os = "freebsd")]
 fn open_tun() -> io::Result<(OwnedFd, String)> {
+    // SAFETY: `c"/dev/tun"` is a valid NUL-terminated static C string.
     let fd = unsafe { libc::open(c"/dev/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` is a freshly opened `/dev/tun` descriptor with no other owner.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let mut buf = [0 as libc::c_char; 32];
+    // SAFETY: `fd` is open and `buf` is writable for `buf.len()` bytes.
     if unsafe { fdevname_r(fd.as_raw_fd(), buf.as_mut_ptr(), buf.len() as libc::c_int) }.is_null() {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fdevname_r` succeeded, so `buf` contains a NUL-terminated device name.
     let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned();
     let one: libc::c_int = 1;
+    // SAFETY: `fd` is an open tun descriptor and `TUNSIFHEAD` takes a `c_int` pointer.
     if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSIFHEAD, &one) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -573,11 +619,13 @@ pub fn send_bytes_fds(s: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<usize>
     assert!(fds.len() <= 4 && !data.is_empty());
     let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
     let mut cbuf = [0u64; CMSG_SPACE / 8];
+    // SAFETY: `libc::msghdr` is a plain C struct where zero-initialization is valid before filling fields.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     if !fds.is_empty() {
         let n = (std::mem::size_of::<RawFd>() * fds.len()) as u32;
+        // SAFETY: `cbuf` is 8-byte aligned and `CMSG_SPACE >= CMSG_SPACE(4 * sizeof(RawFd))`; `fds.len() <= 4`.
         unsafe {
             msg.msg_control = cbuf.as_mut_ptr().cast();
             msg.msg_controllen = libc::CMSG_SPACE(n) as _;
@@ -591,6 +639,7 @@ pub fn send_bytes_fds(s: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<usize>
             }
         }
     }
+    // SAFETY: `s` is an open Unix socket and `msg` points to live `iov` and `cbuf` buffers.
     let r = unsafe { libc::sendmsg(s, &msg, 0) };
     if r < 0 {
         return Err(io::Error::last_os_error());
@@ -611,20 +660,26 @@ fn recv_fds(s: RawFd) -> io::Result<(u8, Vec<OwnedFd>)> {
 pub fn recv_bytes_fds(s: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
     let mut cbuf = [0u64; CMSG_SPACE / 8];
+    // SAFETY: `libc::msghdr` is a plain C struct where zero-initialization is valid before filling fields.
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf.as_mut_ptr().cast();
     msg.msg_controllen = CMSG_SPACE as _;
+    // SAFETY: `s` is an open Unix socket and `msg` points to writable `buf` and `cbuf`.
     let n = unsafe { libc::recvmsg(s, &mut msg, 0) };
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
     let mut fds = Vec::new();
+    // SAFETY: `msg` holds kernel-written control data bounded by `msg.msg_controllen <= CMSG_SPACE`.
     unsafe {
         let c = libc::CMSG_FIRSTHDR(&msg);
         if !c.is_null() && (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-            let k = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
+            let hdr_len = libc::CMSG_LEN(0) as usize;
+            let max_data = (msg.msg_controllen as usize).saturating_sub(hdr_len);
+            let data_len = ((*c).cmsg_len as usize).saturating_sub(hdr_len).min(max_data);
+            let k = data_len / std::mem::size_of::<RawFd>();
             let d = libc::CMSG_DATA(c) as *const RawFd;
             for i in 0..k {
                 fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(d.add(i))));
@@ -726,6 +781,7 @@ mod tests {
         let pid = sp.pid();
         drop(sp);
         let mut st = 0;
+        // SAFETY: `pid` is our child spawner process and `st` is a writable `c_int`.
         let r = unsafe { libc::waitpid(pid, &mut st, 0) };
         assert_eq!(r, pid);
         assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0);

@@ -16,3 +16,6 @@ path = "src/lib.rs"
 # Export the C ABI (tessera_rs_*). On for the C core and the kernel module;
 # Rust users call the safe API directly.
 ffi = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

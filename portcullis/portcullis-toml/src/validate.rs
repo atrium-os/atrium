@@ -362,19 +362,22 @@ fn validate_capabilities(c: &Capabilities, ctx: &str, r: &mut Report) {
         }
     }
 
-    /* filesystem paths: must be absolute (after `~/` expansion);
-     * must not start with reserved prefixes. */
+    /* filesystem paths: must be absolute (or `~/`), plain path components
+     * without traversal/control/injection chars, and not under reserved prefixes. */
     if let Some(paths) = &c.filesystem {
         for p in paths {
-            if !p.starts_with('/') && !p.starts_with("~/") {
+            let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix('/')) else {
                 r.errors.push(format!(
                     "{ctx}.filesystem: path {p:?} must be absolute or start with `~/`"));
+                continue;
+            };
+            if !is_safe_capability_path(rest) {
+                r.errors.push(format!(
+                    "{ctx}.filesystem: path {p:?} must be a plain path without `.`, `..`, whitespace, or control/injection characters"));
             }
-            for reserved in ["/atrium/", "/dev/", "/var/lib/tessera/"] {
-                if p.starts_with(reserved) {
-                    r.errors.push(format!(
-                        "{ctx}.filesystem: path {p:?} starts with reserved prefix {reserved}"));
-                }
+            if let Some(reserved) = has_reserved_prefix(p) {
+                r.errors.push(format!(
+                    "{ctx}.filesystem: path {p:?} starts with reserved prefix {reserved}"));
             }
         }
     }
@@ -387,9 +390,18 @@ fn validate_capabilities(c: &Capabilities, ctx: &str, r: &mut Report) {
                 f.mode));
         }
         for p in &f.paths {
-            if !p.starts_with('/') {
+            let Some(rest) = p.strip_prefix('/') else {
                 r.errors.push(format!(
                     "{ctx}.fonts.paths: path {p:?} must be absolute"));
+                continue;
+            };
+            if !is_safe_capability_path(rest) {
+                r.errors.push(format!(
+                    "{ctx}.fonts.paths: path {p:?} must be a plain path without `.`, `..`, whitespace, or control/injection characters"));
+            }
+            if let Some(reserved) = has_reserved_prefix(p) {
+                r.errors.push(format!(
+                    "{ctx}.fonts.paths: path {p:?} starts with reserved prefix {reserved}"));
             }
         }
     }
@@ -583,6 +595,28 @@ pub fn is_safe_entry(e: &str) -> bool {
         !c.is_empty() && c != "." && c != ".."
             && c.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
     })
+}
+
+/// Validates the relative remainder after `/` or `~/` in capability paths so
+/// fstab/jail.conf/mount consumers never see traversal, empty segments,
+/// whitespace, or control/injection characters.
+fn is_safe_capability_path(rest: &str) -> bool {
+    !rest.is_empty()
+        && rest.len() <= 1024
+        && rest.split('/').all(|c| {
+            !c.is_empty()
+                && c != "."
+                && c != ".."
+                && c.bytes().all(|b| {
+                    b > 0x20 && b < 0x7f && !matches!(b, b'"' | b'\'' | b'\\' | b'$' | b';')
+                })
+        })
+}
+
+fn has_reserved_prefix(p: &str) -> Option<&'static str> {
+    ["/atrium", "/dev", "/var/lib/tessera"]
+        .into_iter()
+        .find(|&prefix| p.strip_prefix(prefix).is_some_and(|r| r.is_empty() || r.starts_with('/')))
 }
 
 /// Whether an app ID uses the installed manifest's identifier syntax.
@@ -852,5 +886,53 @@ mod extra_libs_tests {
         let empty_perf = crate::Manifest::from_str(&format!("{base}\n[performance]\n")).unwrap();
         assert!(!crate::validate(&empty_perf).is_ok());
         assert!(crate::Manifest::from_str(&format!("{base}\n[performance]\nextra = 1\n")).is_err());
+    }
+
+    #[test]
+    fn capability_paths_reject_traversal_injection_and_reserved_roots() {
+        let base = "[app]\nid = \"org.example.cap\"\nname = \"Cap\"\nversion = \"1.0.0\"\nentry = \"bin/cap\"\n";
+
+        let ok_manifest = crate::Manifest::from_str(&format!(
+            "{base}\n[capabilities]\nfilesystem = [\"~/Documents\", \"/usr/share/atrium-edit\"]\n[capabilities.fonts]\nmode = \"read-only\"\npaths = [\"/usr/share/fonts\"]\n"
+        )).unwrap();
+        assert!(crate::validate(&ok_manifest).is_ok(), "{:?}", crate::validate(&ok_manifest));
+
+        for bad_fs in [
+            "~/../etc/passwd",
+            "/usr/share/../../etc",
+            "~/./secret",
+            "~/Docs\\\"; exec.prestart=\\\"id",
+            "~/a;b",
+            "~/a$HOME",
+            "~/has space",
+            "/usr/share/fonts\\nfoo",
+            "/dev",
+            "/atrium",
+            "/var/lib/tessera",
+            "/atrium/sockets",
+        ] {
+            let m = crate::Manifest::from_str(&format!(
+                "{base}\n[capabilities]\nfilesystem = [\"{bad_fs}\"]\n"
+            )).unwrap();
+            let rep = crate::validate(&m);
+            assert!(!rep.is_ok(), "filesystem path {bad_fs:?} must fail validation");
+        }
+
+        for bad_font in [
+            "/usr/share/fonts/../../etc",
+            "/usr/share/fonts/./sub",
+            "/usr/share/fonts\\nfoo",
+            "/usr/share/fonts;id",
+            "/usr/share/fonts$HOME",
+            "/usr/share/fonts space",
+            "/dev",
+            "/atrium/fonts",
+        ] {
+            let m = crate::Manifest::from_str(&format!(
+                "{base}\n[capabilities.fonts]\nmode = \"read-only\"\npaths = [\"{bad_font}\"]\n"
+            )).unwrap();
+            let rep = crate::validate(&m);
+            assert!(!rep.is_ok(), "fonts.paths entry {bad_font:?} must fail validation");
+        }
     }
 }

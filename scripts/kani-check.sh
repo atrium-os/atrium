@@ -1,0 +1,87 @@
+#!/bin/sh
+# Run Kani bounded model checking across the Atrium and Vaahana verification crates.
+#
+# Runs from a clean temporary working directory with --manifest-path so Cargo
+# does not inherit the repo's cross-compile .cargo/config.toml (build-std /
+# shared build-dir / codesign runner).
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true)}"
+
+. "$ROOT/scripts/lib/gate.sh"
+gate_begin kani 8
+
+if ! command -v cargo-kani >/dev/null 2>&1; then
+    gate_abort "cargo-kani not found in PATH"
+fi
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/kani-check.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/atrium-kani-target}"
+
+# Kani's bundled nightly-2026-08-21 rust-lld needs libLLVM.dylib from its
+# toolchain lib/ directory when vaahana-x86-sys/build.rs links C helpers.
+KANI_TOOLCHAIN_LINK="$(ls -d "${KANI_HOME:-$HOME/.kani}"/kani-*/toolchain 2>/dev/null | tail -1 || true)"
+if [ -n "$KANI_TOOLCHAIN_LINK" ]; then
+    KANI_TOOLCHAIN_DIR="$(readlink "$KANI_TOOLCHAIN_LINK" 2>/dev/null || printf '%s' "$KANI_TOOLCHAIN_LINK")"
+    if [ -d "$KANI_TOOLCHAIN_DIR/lib" ]; then
+        export DYLD_LIBRARY_PATH="$KANI_TOOLCHAIN_DIR/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+    fi
+fi
+
+run_kani_crate() {
+    name=$1
+    manifest=$2
+    expect_count=$3
+    shift 3
+
+    echo "== cargo kani: $name ($manifest)"
+    log="$WORK/$name.log"
+    if (cd "$WORK" && cargo kani -j --output-format=terse --manifest-path "$manifest" "$@" >"$log" 2>&1); then
+        ok "$name exited 0"
+    else
+        cat "$log"
+        bad "$name exited non-zero"
+        return 0
+    fi
+    grep -E 'Checking harness|VERIFICATION:-|Verification Time:|Manual Harness Summary|Complete -' "$log" || true
+    summary="$(grep -E "Complete - $expect_count successfully verified harnesses, 0 failures, $expect_count total\." "$log" || true)"
+    if [ -n "$summary" ]; then
+        ok "$name verified $expect_count/$expect_count harnesses"
+    else
+        cat "$log"
+        bad "$name missing expected summary ($expect_count verified, 0 failures)"
+    fi
+}
+
+run_kani_crate \
+    "tessera-decode" \
+    "$ROOT/atrium-tessera/rs/tessera-decode/Cargo.toml" \
+    8
+
+run_kani_crate \
+    "atrium-ksig" \
+    "$ROOT/atrium-ksig/Cargo.toml" \
+    2 \
+    --features no-panic-handler
+
+if [ -n "$VAAHANA_ROOT" ] && [ -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
+    run_kani_crate \
+        "vaahana-x86-sys" \
+        "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" \
+        3 \
+        -Z unstable-options --ignore-global-asm
+else
+    bad "vaahana-x86-sys Cargo.toml not found"
+    bad "vaahana-x86-sys skipped"
+fi
+
+run_kani_crate \
+    "jaild" \
+    "$ROOT/portcullis/jaild/Cargo.toml" \
+    6 \
+    -Z stubbing
+
+gate_end

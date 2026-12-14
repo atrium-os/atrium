@@ -347,7 +347,10 @@ struct DConnector {
     edid: [u8; 128],
 }
 impl Default for DConnector {
-    fn default() -> Self { unsafe { std::mem::zeroed() } }
+    fn default() -> Self {
+        // SAFETY: zeroing a `repr(C)` struct of integer/byte POD fields is well-defined.
+        unsafe { std::mem::zeroed() }
+    }
 }
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -355,7 +358,10 @@ pub struct Mode { pub width: u32, pub height: u32, pub refresh_mhz: u32, pad: u3
 #[repr(C)]
 struct DModes { count: u32, pad: u32, modes: [Mode; 8] }
 impl Default for DModes {
-    fn default() -> Self { unsafe { std::mem::zeroed() } }
+    fn default() -> Self {
+        // SAFETY: zeroing a `repr(C)` struct of integer/POD `Mode` fields is well-defined.
+        unsafe { std::mem::zeroed() }
+    }
 }
 #[repr(C)]
 #[derive(Default)]
@@ -628,6 +634,7 @@ pub const CONN_HDMI21: u32 = 2;
 
 fn open_rdwr(path: &str) -> io::Result<RawFd> {
     let c = CString::new(path).unwrap();
+    // SAFETY: `c` is a valid NUL-terminated path string.
     let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR) };
     if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(fd) }
 }
@@ -705,6 +712,7 @@ impl Gpu {
         // generous fixed buffer up front (driver TLV is <128 bytes), like the C test.
         let mut buf = vec![0u8; 512];
         let mut q = CapsQuery { caps_ptr: buf.as_mut_ptr() as u64, caps_size: buf.len() as u64 };
+        // SAFETY: `self.fd` is an open GPU fd, `q` matches `CapsQuery`, and `buf` stays alive for the ioctl.
         unsafe { call(self.fd, iowr(G, 15, std::mem::size_of::<CapsQuery>()), &mut q)? };
         buf.truncate(q.caps_size as usize);
         let mut caps = Caps::default();
@@ -771,6 +779,7 @@ impl Gpu {
     /// Create a per-process address space (VMID + page tables).
     pub fn create_vm(&self) -> io::Result<Vm<'_>> {
         let mut v = VmCreate::default();
+        // SAFETY: `self.fd` is an open GPU fd and `v` matches `VmCreate`.
         unsafe { call(self.fd, iowr(G, 12, std::mem::size_of::<VmCreate>()), &mut v)? };
         Ok(Vm {
             gpu: self,
@@ -782,6 +791,7 @@ impl Gpu {
     /// Create a timeline syncobj (its fd is kqueue-able, see [`Syncobj`]).
     pub fn create_syncobj(&self) -> io::Result<Syncobj<'_>> {
         let mut c = SyncobjCreate::default();
+        // SAFETY: `self.fd` is an open GPU fd and `c` matches `SyncobjCreate`.
         unsafe { call(self.fd, iowr(G, 8, std::mem::size_of::<SyncobjCreate>()), &mut c)? };
         Ok(Syncobj { gpu: self, fd: c.out_fd as RawFd })
     }
@@ -791,6 +801,7 @@ impl Gpu {
     /// on vblank IRQs — the observable that the DCN-like vblank interrupt fires.
     pub fn irq_count(&self) -> io::Result<u64> {
         let mut q = Irqs::default();
+        // SAFETY: `self.fd` is an open GPU fd and `q` matches `Irqs`.
         unsafe { call(self.fd, ior(G, 6, std::mem::size_of::<Irqs>()), &mut q)? };
         Ok(q.count)
     }
@@ -800,6 +811,7 @@ impl Gpu {
             struct_size: std::mem::size_of::<QueryUsage>() as u32,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open GPU fd and `q` matches `QueryUsage`.
         unsafe { call(self.fd, iowr(G, 67, std::mem::size_of::<QueryUsage>()), &mut q)? };
         Ok((q.out_used, q.out_limit))
     }
@@ -811,6 +823,7 @@ impl Gpu {
             share_fd,
             out_bo_fd: -1,
         };
+        // SAFETY: `self.fd` is an open GPU fd and `im` matches `BoImportShare`.
         unsafe { call(self.fd, iowr(G, 77, std::mem::size_of::<BoImportShare>()), &mut im)? };
         if im.out_bo_fd < 0 {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -821,7 +834,12 @@ impl Gpu {
 }
 
 impl AsRawFd for Gpu { fn as_raw_fd(&self) -> RawFd { self.fd } }
-impl Drop for Gpu { fn drop(&mut self) { unsafe { libc::close(self.fd) }; } }
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned by `Gpu` and closed once on drop.
+        unsafe { libc::close(self.fd) };
+    }
+}
 
 // ---------------------------------------------------------------------------
 // GpuCtl — /dev/atrium-gpu0ctl: device-wide control (reset, firmware scheduler,
@@ -839,6 +857,7 @@ impl GpuCtl {
     // --- firmware scheduler (regSCHED via the 'A' SCHED ioctl) ---
 
     fn sched(&self, mut s: Sched) -> io::Result<Sched> {
+        // SAFETY: `self.fd` is an open control fd and `s` matches `Sched`.
         unsafe { call(self.fd, iowr(G, 25, std::mem::size_of::<Sched>()), &mut s)? };
         Ok(s)
     }
@@ -882,6 +901,7 @@ impl GpuCtl {
             out_device_fd: -1,
             pad: 0,
         };
+        // SAFETY: `self.fd` is an open control fd and `co` matches `ClientOpen`.
         unsafe { call(self.fd, iowr(G, 65, std::mem::size_of::<ClientOpen>()), &mut co)? };
         if co.out_device_fd < 0 {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -897,6 +917,7 @@ impl GpuCtl {
             jail_id,
             quota,
         };
+        // SAFETY: `self.fd` is an open control fd and `sq` matches `SetQuota`.
         unsafe { call(self.fd, iow(G, 66, std::mem::size_of::<SetQuota>()), &mut sq) }
     }
 
@@ -907,6 +928,7 @@ impl GpuCtl {
             jail_id,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open control fd and `q` matches `QueryUsage`.
         unsafe { call(self.fd, iowr(G, 67, std::mem::size_of::<QueryUsage>()), &mut q)? };
         Ok((q.out_used, q.out_limit))
     }
@@ -945,7 +967,12 @@ impl GpuCtl {
 }
 
 impl AsRawFd for GpuCtl { fn as_raw_fd(&self) -> RawFd { self.fd } }
-impl Drop for GpuCtl { fn drop(&mut self) { unsafe { libc::close(self.fd) }; } }
+impl Drop for GpuCtl {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned by `GpuCtl` and closed once on drop.
+        unsafe { libc::close(self.fd) };
+    }
+}
 
 // ---------------------------------------------------------------------------
 // GpuSched — /dev/atrium-gpu0sched: scoped compositor/Game-Mode scheduler &
@@ -1012,6 +1039,7 @@ impl AsRawFd for GpuSched {
 
 impl Drop for GpuSched {
     fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned by `GpuSched` and closed once on drop.
         unsafe { libc::close(self.fd) };
     }
 }
@@ -1024,6 +1052,7 @@ fn ioctl_sched_ctl(fd: RawFd, op: u32, target_fd: RawFd, value: u64) -> io::Resu
         pad: 0,
         value,
     };
+    // SAFETY: `fd` is an open GPU control/sched fd and `s` matches `SchedCtl`.
     unsafe { call(fd, iow(G, 91, std::mem::size_of::<SchedCtl>()), &mut s) }
 }
 
@@ -1040,6 +1069,7 @@ fn ioctl_resp_lease(fd: RawFd, flags: u32, ttl_ms: u32) -> io::Result<()> {
         ttl_ms,
         pad: 0,
     };
+    // SAFETY: `fd` is an open GPU control/sched fd and `l` matches `RespLease`.
     unsafe { call(fd, iow(G, 94, std::mem::size_of::<RespLease>()), &mut l) }
 }
 
@@ -1050,6 +1080,7 @@ fn ioctl_vram_evict(fd: RawFd, max_priority: u32, target_bytes: u64) -> io::Resu
         target_bytes,
         ..Default::default()
     };
+    // SAFETY: `fd` is an open GPU control/sched fd and `ev` matches `VramEvict`.
     unsafe { call(fd, iowr(G, 95, std::mem::size_of::<VramEvict>()), &mut ev)? };
     Ok(VramEvictStats {
         freed_bytes: ev.out_freed_bytes,
@@ -1084,9 +1115,12 @@ impl<'a> Vm<'a> {
     /// it through [`Bo::write`]. For an app's code and constants (F6).
     pub fn alloc_readonly(&self, size: u64, flags: u32) -> io::Result<Bo<'a>> {
         let mut a = BoAlloc { size, flags, ..Default::default() };
+        // SAFETY: `self.gpu.fd` is an open GPU fd and `a` matches `BoAlloc`.
         unsafe { call(self.gpu.fd, iowr(G, 0, std::mem::size_of::<BoAlloc>()), &mut a)? };
         let mut b = VmBind2 { vm_fd: self.fd as u32, bo_fd: a.bo_fd, flags: BIND_READONLY, ..Default::default() };
+        // SAFETY: `self.gpu.fd`, `self.fd`, and `a.bo_fd` are open fds and `b` matches `VmBind2`.
         if let Err(e) = unsafe { call(self.gpu.fd, iowr(G, 27, std::mem::size_of::<VmBind2>()), &mut b) } {
+            // SAFETY: `a.bo_fd` was returned by `BoAlloc` above and is not yet owned by a `Bo`.
             unsafe { libc::close(a.bo_fd as RawFd) };
             return Err(e);
         }
@@ -1099,11 +1133,13 @@ impl<'a> Vm<'a> {
     /// (EINVAL) gets a plain read-only bind, which it executes from anyway.
     pub fn alloc_exec(&self, size: u64, flags: u32) -> io::Result<Bo<'a>> {
         let mut a = BoAlloc { size, flags, ..Default::default() };
+        // SAFETY: `self.gpu.fd` is an open GPU fd and `a` matches `BoAlloc`.
         unsafe { call(self.gpu.fd, iowr(G, 0, std::mem::size_of::<BoAlloc>()), &mut a)? };
         let mut va = 0;
         let mut last = None;
         for f in [BIND_READONLY | BIND_EXEC, BIND_READONLY] {
             let mut b = VmBind2 { vm_fd: self.fd as u32, bo_fd: a.bo_fd, flags: f, ..Default::default() };
+            // SAFETY: `self.gpu.fd`, `self.fd`, and `a.bo_fd` are open fds and `b` matches `VmBind2`.
             match unsafe { call(self.gpu.fd, iowr(G, 27, std::mem::size_of::<VmBind2>()), &mut b) } {
                 Ok(_) => {
                     va = b.va;
@@ -1118,6 +1154,7 @@ impl<'a> Vm<'a> {
             }
         }
         if let Some(e) = last {
+            // SAFETY: `a.bo_fd` was returned by `BoAlloc` above and is not yet owned by a `Bo`.
             unsafe { libc::close(a.bo_fd as RawFd) };
             return Err(e);
         }
@@ -1141,9 +1178,12 @@ impl<'a> Vm<'a> {
 
     pub fn alloc(&self, size: u64, flags: u32) -> io::Result<Bo<'a>> {
         let mut a = BoAlloc { size, flags, ..Default::default() };
+        // SAFETY: `self.gpu.fd` is an open GPU fd and `a` matches `BoAlloc`.
         unsafe { call(self.gpu.fd, iowr(G, 0, std::mem::size_of::<BoAlloc>()), &mut a)? };
         let mut b = VmBind { va: 0, vm_fd: self.fd as u32, bo_fd: a.bo_fd };
+        // SAFETY: `self.gpu.fd`, `self.fd`, and `a.bo_fd` are open fds and `b` matches `VmBind`.
         if let Err(e) = unsafe { call(self.gpu.fd, iowr(G, 13, std::mem::size_of::<VmBind>()), &mut b) } {
+            // SAFETY: `a.bo_fd` was returned by `BoAlloc` above and is not yet owned by a `Bo`.
             unsafe { libc::close(a.bo_fd as RawFd) };
             return Err(e);
         }
@@ -1176,6 +1216,7 @@ impl<'a> Vm<'a> {
         bind_flags: u32,
     ) -> io::Result<Bo<'a>> {
         let mut a = BoAlloc { size, flags: alloc_flags, ..Default::default() };
+        // SAFETY: `self.gpu.fd` is an open GPU fd and `a` matches `BoAlloc`.
         unsafe { call(self.gpu.fd, iowr(G, 0, std::mem::size_of::<BoAlloc>()), &mut a)? };
         let mut b = VmBind2 {
             va,
@@ -1184,7 +1225,9 @@ impl<'a> Vm<'a> {
             flags: bind_flags,
             pad: 0,
         };
+        // SAFETY: `self.gpu.fd`, `self.fd`, and `a.bo_fd` are open fds and `b` matches `VmBind2`.
         if let Err(e) = unsafe { call(self.gpu.fd, iowr(G, 27, std::mem::size_of::<VmBind2>()), &mut b) } {
+            // SAFETY: `a.bo_fd` was returned by `BoAlloc` above and is not yet owned by a `Bo`.
             unsafe { libc::close(a.bo_fd as RawFd) };
             return Err(e);
         }
@@ -1215,11 +1258,13 @@ impl<'a> Vm<'a> {
                 return Err(e);
             }
             c = QueueCreate { struct_size: std::mem::size_of::<QueueCreate>() as u32, family_id: QUEUE_FAMILY_COMPUTE, ..Default::default() };
+            // SAFETY: `self.fd` is an open VM fd and `c` matches `QueueCreate`.
             unsafe { call(self.fd, create, &mut c)? };
         }
         match slot.compare_exchange(-1, c.out_queue_fd, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => Ok(c.out_queue_fd),
             Err(other) => {
+                // SAFETY: `c.out_queue_fd` was just created and lost the race to populate `slot`.
                 unsafe { libc::close(c.out_queue_fd) };
                 Ok(other)
             }
@@ -1245,6 +1290,7 @@ impl<'a> Vm<'a> {
             out_queue_fd: -1,
             pad: 0,
         };
+        // SAFETY: `self.fd` is an open VM fd and `c` matches `QueueCreate`.
         unsafe { call(self.fd, iowr(G, 79, std::mem::size_of::<QueueCreate>()), &mut c)? };
         if c.out_queue_fd < 0 {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -1325,6 +1371,7 @@ impl<'a> Vm<'a> {
             out_dep_count: pt.is_some() as u32,
             ..Default::default()
         };
+        // SAFETY: `q` is an open queue fd and `pt` (if `Some`) stays alive on the stack for the ioctl.
         unsafe { call(q, iowr(G, 83, std::mem::size_of::<QueueSubmit>()), &mut s) }
     }
 
@@ -1358,6 +1405,7 @@ impl<'a> Vm<'a> {
             out_dep_count: outs.len() as u32,
             ..Default::default()
         };
+        // SAFETY: `q` is an open queue fd and `ins`/`outs` stay alive for the duration of the ioctl.
         unsafe { call(q, iowr(G, 83, std::mem::size_of::<QueueSubmit>()), &mut s)? };
         Ok(s.out_seqno)
     }
@@ -1378,9 +1426,11 @@ impl Drop for Vm<'_> {
         for q in &self.queues {
             let fd = q.load(Ordering::Acquire);
             if fd >= 0 {
+                // SAFETY: `fd` is owned by this `Vm` queue cache and closed once on drop.
                 unsafe { libc::close(fd) };
             }
         }
+        // SAFETY: `self.fd` is owned by `Vm` and closed once after its queue fds.
         unsafe { libc::close(self.fd) };
     }
 }
@@ -1418,6 +1468,7 @@ impl<'a> Bo<'a> {
             bo_fd: self.fd as u32,
             pad: 0,
         };
+        // SAFETY: `self.gpu.fd` and `self.fd` are open fds and `data` stays alive for the ioctl read.
         unsafe { call(self.gpu.fd, iow(G, 1, std::mem::size_of::<BoXfer>()), &mut x) }
     }
 
@@ -1430,6 +1481,7 @@ impl<'a> Bo<'a> {
             bo_fd: self.fd as u32,
             pad: 0,
         };
+        // SAFETY: `self.gpu.fd` and `self.fd` are open fds and `out` is writable for `out.len()` bytes during the ioctl.
         unsafe { call(self.gpu.fd, iow(G, 2, std::mem::size_of::<BoXfer>()), &mut x) }
     }
 
@@ -1438,6 +1490,7 @@ impl<'a> Bo<'a> {
             struct_size: std::mem::size_of::<BoMmapInfo>() as u32,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open BO fd and `mi` matches `BoMmapInfo`.
         unsafe { call(self.fd, iowr(G, 71, std::mem::size_of::<BoMmapInfo>()), &mut mi)? };
         Ok((mi.out_offset, mi.out_size))
     }
@@ -1447,6 +1500,7 @@ impl<'a> Bo<'a> {
             struct_size: std::mem::size_of::<BoQuery>() as u32,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open BO fd and `bq` matches `BoQuery`.
         unsafe { call(self.fd, iowr(G, 72, std::mem::size_of::<BoQuery>()), &mut bq)? };
         Ok(BoInfo {
             size: bq.out_size,
@@ -1463,6 +1517,7 @@ impl<'a> Bo<'a> {
             pad: 0,
             wait_value: wait.map_or(0, |(_, v)| v),
         };
+        // SAFETY: `self.fd` is an open BO fd and `bs` matches `BoSeal`.
         unsafe { call(self.fd, iow(G, 75, std::mem::size_of::<BoSeal>()), &mut bs) }
     }
 
@@ -1473,6 +1528,7 @@ impl<'a> Bo<'a> {
             out_share_fd: -1,
             pad: 0,
         };
+        // SAFETY: `self.fd` is an open BO fd and `ex` matches `BoExportShare`.
         unsafe { call(self.fd, iowr(G, 76, std::mem::size_of::<BoExportShare>()), &mut ex)? };
         if ex.out_share_fd < 0 {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -1519,7 +1575,9 @@ pub struct MappedBo {
     logical_len: usize,
 }
 
+// SAFETY: `MappedBo` uniquely owns its `mmap` range until `Drop`; shared `&[u8]`/`&mut [u8]` follow Rust aliasing rules.
 unsafe impl Send for MappedBo {}
+// SAFETY: `MappedBo` exposes only `&[u8]` on `&self` and `&mut [u8]` on `&mut self`.
 unsafe impl Sync for MappedBo {}
 
 impl MappedBo {
@@ -1552,6 +1610,7 @@ impl Drop for Bo<'_> {
             // SAFETY: the BO and its retained VM descriptor are live until drop completes.
             let _ = unsafe { call(self.gpu.fd, iow(G, 28, std::mem::size_of::<VmUnbind>()), &mut u) };
         }
+        // SAFETY: `self.fd` is owned by `Bo` and closed once on drop.
         unsafe { libc::close(self.fd) };
     }
 }
@@ -1709,15 +1768,18 @@ pub struct Syncobj<'a> { gpu: &'a Gpu, fd: RawFd }
 impl<'a> Syncobj<'a> {
     pub fn signal(&self, value: u64) -> io::Result<()> {
         let mut o = SyncobjOp { value, syncobj_fd: self.fd as u32, pad: 0 };
+        // SAFETY: `self.gpu.fd` and `self.fd` are open fds and `o` matches `SyncobjOp`.
         unsafe { call(self.gpu.fd, iow(G, 9, std::mem::size_of::<SyncobjOp>()), &mut o) }
     }
     pub fn query(&self) -> io::Result<u64> {
         let mut o = SyncobjOp { value: 0, syncobj_fd: self.fd as u32, pad: 0 };
+        // SAFETY: `self.gpu.fd` and `self.fd` are open fds and `o` matches `SyncobjOp`.
         unsafe { call(self.gpu.fd, iowr(G, 10, std::mem::size_of::<SyncobjOp>()), &mut o)? };
         Ok(o.value)
     }
     pub fn wait(&self, value: u64, timeout_ms: u32) -> io::Result<()> {
         let mut w = SyncobjWait { value, syncobj_fd: self.fd as u32, timeout_ms };
+        // SAFETY: `self.gpu.fd` and `self.fd` are open fds and `w` matches `SyncobjWait`.
         unsafe { call(self.gpu.fd, iow(G, 11, std::mem::size_of::<SyncobjWait>()), &mut w) }
     }
 }
@@ -1725,7 +1787,12 @@ impl<'a> Syncobj<'a> {
 /// The syncobj fd is `EVFILT_READ`-able — register it on a kqueue with the wait
 /// threshold in the kevent `data` field; it fires when the counter reaches it.
 impl AsRawFd for Syncobj<'_> { fn as_raw_fd(&self) -> RawFd { self.fd } }
-impl Drop for Syncobj<'_> { fn drop(&mut self) { unsafe { libc::close(self.fd) }; } }
+impl Drop for Syncobj<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned by `Syncobj` and closed once on drop.
+        unsafe { libc::close(self.fd) };
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Display — /dev/atrium-display0 (decoupled, dma-buf-style scanout)
@@ -1875,6 +1942,7 @@ impl Display {
 
     pub fn connector(&self) -> io::Result<Connector> {
         let mut c = DConnector::default();
+        // SAFETY: `self.fd` is an open display fd and `c` matches `DConnector`.
         unsafe { call(self.fd, ior(D, 1, std::mem::size_of::<DConnector>()), &mut c)? };
         Ok(Connector {
             connected: c.connected != 0,
@@ -1886,24 +1954,29 @@ impl Display {
 
     pub fn modes(&self) -> io::Result<Vec<Mode>> {
         let mut m = DModes::default();
+        // SAFETY: `self.fd` is an open display fd and `m` matches `DModes`.
         unsafe { call(self.fd, ior(D, 2, std::mem::size_of::<DModes>()), &mut m)? };
         Ok(m.modes[..(m.count as usize).min(8)].to_vec())
     }
 
     /// The monitor, its raw EDID and every mode it offers (display ABI 2.1).
     pub fn connector_v2(&self) -> io::Result<ConnectorV2> {
+        // SAFETY: zeroing `DConnectorV2` (`repr(C)` POD fields) is well-defined.
         let mut c: DConnectorV2 = unsafe { std::mem::zeroed() };
         c.struct_size = std::mem::size_of::<DConnectorV2>() as u32;
+        // SAFETY: `self.fd` is an open display fd and `c` matches `DConnectorV2`.
         unsafe { call(self.fd, iowr(D, 66, std::mem::size_of::<DConnectorV2>()), &mut c)? };
         Ok(Self::conn_v2(&c))
     }
 
     /// (3.0) [`Self::connector_v2`] for any output, with the monitor's identity.
     pub fn connector_at(&self, output: u32) -> io::Result<(ConnectorV2, u64)> {
+        // SAFETY: zeroing `DConnectorAt` (`repr(C)` POD fields) is well-defined.
         let mut c: DConnectorAt = unsafe { std::mem::zeroed() };
         c.struct_size = std::mem::size_of::<DConnectorAt>() as u32;
         c.output = output;
         c.conn.struct_size = std::mem::size_of::<DConnectorV2>() as u32;
+        // SAFETY: `self.fd` is an open display fd and `c` matches `DConnectorAt`.
         unsafe { call(self.fd, iowr(D, 69, std::mem::size_of::<DConnectorAt>()), &mut c)? };
         Ok((Self::conn_v2(&c.conn), c.out_identity))
     }
@@ -1911,6 +1984,7 @@ impl Display {
     /// (3.0) Every output at a glance.
     pub fn outputs(&self) -> io::Result<Outputs> {
         let mut v = DOutputs { struct_size: std::mem::size_of::<DOutputs>() as u32, ..Default::default() };
+        // SAFETY: `self.fd` is an open display fd and `v` matches `DOutputs`.
         unsafe { call(self.fd, iowr(D, 68, std::mem::size_of::<DOutputs>()), &mut v)? };
         let n = (v.out_count as usize).min(8);
         Ok(Outputs {
@@ -1969,6 +2043,7 @@ impl Display {
             commits: oc.as_mut_ptr() as u64,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open display fd, `m` matches `DCommitMulti`, and `oc` stays alive for the ioctl.
         unsafe { call(self.fd, iowr(D, 71, std::mem::size_of::<DCommitMulti>()), &mut m)? };
         Ok(MultiResult {
             failed: (m.out_failed != u32::MAX).then_some(m.out_failed as usize),
@@ -1990,6 +2065,7 @@ impl Display {
             flip_lock,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open display fd and `g` matches `DSyncGroup`.
         unsafe { call(self.fd, iowr(D, 72, std::mem::size_of::<DSyncGroup>()), &mut g)? };
         Ok(MultiResult {
             failed: (g.out_failed != u32::MAX).then_some(g.out_failed as usize),
@@ -2001,6 +2077,7 @@ impl Display {
     pub fn status_at(&self, output: u32) -> io::Result<StatusV2> {
         let mut st = DStatusAt { struct_size: std::mem::size_of::<DStatusAt>() as u32, output, ..Default::default() };
         st.status.struct_size = std::mem::size_of::<DStatusV2>() as u32;
+        // SAFETY: `self.fd` is an open display fd and `st` matches `DStatusAt`.
         unsafe { call(self.fd, iowr(D, 70, std::mem::size_of::<DStatusAt>()), &mut st)? };
         let s = &st.status;
         Ok(StatusV2 {
@@ -2037,6 +2114,7 @@ impl Display {
 
     fn hdr_call(&self, d: &mut DHdr) -> io::Result<HdrCaps> {
         d.struct_size = std::mem::size_of::<DHdr>() as u32;
+        // SAFETY: `self.fd` is an open display fd and `d` matches `DHdr`.
         unsafe { call(self.fd, iowr(D, 67, std::mem::size_of::<DHdr>()), d)? };
         Ok(HdrCaps {
             eotfs: d.out_eotfs,
@@ -2103,6 +2181,7 @@ impl Display {
     /// on a connector type, or unplug it ([`UNPLUG`]).
     pub fn sim_plug(&self, connector_type: u32, plug: u32) -> io::Result<()> {
         let mut c = DConfig { connector_type, plug_mode: plug };
+        // SAFETY: `self.fd` is an open display fd and `c` matches `DConfig`.
         unsafe { call(self.fd, iow(D, 6, std::mem::size_of::<DConfig>()), &mut c) }
     }
 
@@ -2157,6 +2236,7 @@ impl Display {
             mode_generation: generation,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open display fd and `c` matches `DCommit`.
         unsafe { call(self.fd, iowr(D, 64, std::mem::size_of::<DCommit>()), &mut c) }?;
         Ok(c.out_fault)
     }
@@ -2191,6 +2271,7 @@ impl Display {
             ..Default::default()
         };
         // A referee fault comes back as success with out_fault set.
+        // SAFETY: `self.fd` is an open display fd and `c` matches `DCommit`.
         unsafe { call(self.fd, iowr(D, 64, std::mem::size_of::<DCommit>()), &mut c) }?;
         Ok(c.out_fault)
     }
@@ -2227,6 +2308,7 @@ impl Display {
             struct_size: std::mem::size_of::<DStatusV2>() as u32,
             ..Default::default()
         };
+        // SAFETY: `self.fd` is an open display fd and `st` matches `DStatusV2`.
         unsafe { call(self.fd, iowr(D, 65, std::mem::size_of::<DStatusV2>()), &mut st)? };
         Ok(StatusV2 {
             flags: st.out_flags,
@@ -2242,6 +2324,7 @@ impl Display {
     /// (vblank_count, dropped_flips, tear_line).
     pub fn status(&self) -> io::Result<(u64, u32, u32)> {
         let mut st = DStatus::default();
+        // SAFETY: `self.fd` is an open display fd and `st` matches `DStatus`.
         unsafe { call(self.fd, ior(D, 5, std::mem::size_of::<DStatus>()), &mut st)? };
         Ok((st.vblank_count, st.dropped_flips, st.tear_line))
     }
@@ -2270,17 +2353,21 @@ pub struct EventWatch { kq: RawFd, notes: u32 }
 
 impl EventWatch {
     pub fn new(dpy: &Display, notes: u32) -> io::Result<Self> {
+        // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid before filling fields.
         let mut chg: libc::kevent = unsafe { std::mem::zeroed() };
         chg.ident = dpy.fd as libc::uintptr_t;
         chg.filter = libc::EVFILT_READ;
         chg.flags = libc::EV_ADD | libc::EV_CLEAR;
         chg.fflags = notes;
+        // SAFETY: `kq` is open, `chg` is valid for 1 change entry, and no event list is passed.
         if unsafe { libc::kevent(kq, &chg, 1, std::ptr::null_mut(), 0, std::ptr::null()) } != 0 {
             let e = io::Error::last_os_error();
+            // SAFETY: `kq` was opened above and is not stored on error.
             unsafe { libc::close(kq) };
             return Err(e);
         }
@@ -2294,8 +2381,10 @@ impl EventWatch {
             tv_nsec: t.subsec_nanos() as libc::c_long,
         });
         let tsp = ts.as_ref().map_or(std::ptr::null(), |t| t as *const libc::timespec);
+        // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid before kernel output.
         let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
         loop {
+            // SAFETY: `self.kq` is open, `&mut ev` holds 1 output slot, and `tsp` is null or valid `timespec`.
             let r = unsafe { libc::kevent(self.kq, std::ptr::null(), 0, &mut ev, 1, tsp) };
             if r < 0 {
                 let e = io::Error::last_os_error();
@@ -2315,7 +2404,12 @@ impl EventWatch {
     }
 }
 
-impl Drop for EventWatch { fn drop(&mut self) { unsafe { libc::close(self.kq) }; } }
+impl Drop for EventWatch {
+    fn drop(&mut self) {
+        // SAFETY: `self.kq` is owned by `EventWatch` and closed once on drop.
+        unsafe { libc::close(self.kq) };
+    }
+}
 
 /// (3.0) A kqueue counting the vblanks of the outputs in `outputs` (a mask
 /// of [`note_output`] bits). Borrows the display's fd.
@@ -2323,17 +2417,21 @@ pub struct VblankWatch { kq: RawFd }
 
 impl VblankWatch {
     pub fn new(dpy: &Display, outputs: u32) -> io::Result<Self> {
+        // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid before filling fields.
         let mut chg: libc::kevent = unsafe { std::mem::zeroed() };
         chg.ident = dpy.fd as libc::uintptr_t;
         chg.filter = libc::EVFILT_READ;
         chg.flags = libc::EV_ADD | libc::EV_CLEAR;
         chg.fflags = outputs;
+        // SAFETY: `kq` is open, `chg` is valid for 1 change entry, and no event list is passed.
         if unsafe { libc::kevent(kq, &chg, 1, std::ptr::null_mut(), 0, std::ptr::null()) } != 0 {
             let e = io::Error::last_os_error();
+            // SAFETY: `kq` was opened above and is not stored on error.
             unsafe { libc::close(kq) };
             return Err(e);
         }
@@ -2348,8 +2446,10 @@ impl VblankWatch {
             tv_nsec: t.subsec_nanos() as libc::c_long,
         });
         let tsp = ts.as_ref().map_or(std::ptr::null(), |t| t as *const libc::timespec);
+        // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid before kernel output.
         let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
         loop {
+            // SAFETY: `self.kq` is open, `&mut ev` holds 1 output slot, and `tsp` is null or valid `timespec`.
             let r = unsafe { libc::kevent(self.kq, std::ptr::null(), 0, &mut ev, 1, tsp) };
             if r < 0 {
                 let e = io::Error::last_os_error();
@@ -2362,21 +2462,30 @@ impl VblankWatch {
     }
 }
 
-impl Drop for VblankWatch { fn drop(&mut self) { unsafe { libc::close(self.kq) }; } }
+impl Drop for VblankWatch {
+    fn drop(&mut self) {
+        // SAFETY: `self.kq` is owned by `VblankWatch` and closed once on drop.
+        unsafe { libc::close(self.kq) };
+    }
+}
 
 impl ResetWatch {
     pub fn new(dpy: &Display) -> io::Result<Self> {
+        // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid before filling fields.
         let mut chg: libc::kevent = unsafe { std::mem::zeroed() };
         chg.ident = dpy.fd as libc::uintptr_t;
         chg.filter = libc::EVFILT_READ;
         chg.flags = libc::EV_ADD | libc::EV_CLEAR;
         chg.fflags = NOTE_RESET;
+        // SAFETY: `kq` is open, `chg` is valid for 1 change entry, and no event list is passed.
         if unsafe { libc::kevent(kq, &chg, 1, std::ptr::null_mut(), 0, std::ptr::null()) } != 0 {
             let e = io::Error::last_os_error();
+            // SAFETY: `kq` was opened above and is not stored on error.
             unsafe { libc::close(kq) };
             return Err(e);
         }
@@ -2391,8 +2500,10 @@ impl ResetWatch {
             tv_nsec: t.subsec_nanos() as libc::c_long,
         });
         let tsp = ts.as_ref().map_or(std::ptr::null(), |t| t as *const libc::timespec);
+        // SAFETY: `libc::kevent` is a plain C struct; zero-initialization is valid before kernel output.
         let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
         loop {
+            // SAFETY: `self.kq` is open, `&mut ev` holds 1 output slot, and `tsp` is null or valid `timespec`.
             let r = unsafe { libc::kevent(self.kq, std::ptr::null(), 0, &mut ev, 1, tsp) };
             if r < 0 {
                 let e = io::Error::last_os_error();
@@ -2405,12 +2516,23 @@ impl ResetWatch {
     }
 }
 
-impl Drop for ResetWatch { fn drop(&mut self) { unsafe { libc::close(self.kq) }; } }
+impl Drop for ResetWatch {
+    fn drop(&mut self) {
+        // SAFETY: `self.kq` is owned by `ResetWatch` and closed once on drop.
+        unsafe { libc::close(self.kq) };
+    }
+}
 
-impl Drop for Display { fn drop(&mut self) { unsafe { libc::close(self.fd) }; } }
+impl Drop for Display {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned by `Display` and closed once on drop.
+        unsafe { libc::close(self.fd) };
+    }
+}
 
 /// GPU reset (`_IO('A',16)`) — exposed for harness/recovery paths.
 pub fn gpu_reset(ctl: &GpuCtl) -> io::Result<()> {
+    // SAFETY: `ctl.fd` is an open control fd and `_IO('A', 16)` takes no pointer argument.
     let r = unsafe { ioctl(ctl.fd, io(G, 16) as _, 0 as c_int) };
     if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }

@@ -5,6 +5,7 @@
 //! Callers pass C pointers whose lifetimes span the duration of each call.
 
 #![allow(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
@@ -268,10 +269,11 @@ pub unsafe extern "C" fn atrium_ksig_set_boot_keys(
     if count > 0 && keys.is_null() {
         return EINVAL;
     }
-    // SAFETY: caller contract — `keys` points to `count` readable structs when `count > 0`.
     let raw_keys = if count == 0 {
         &[]
     } else {
+        // SAFETY: caller contract — `keys` is non-null (checked above), aligned for
+        // `AtriumKsigBootKey`, and points to `count` readable entries for the call.
         unsafe { core::slice::from_raw_parts(keys, count) }
     };
 
@@ -389,19 +391,24 @@ unsafe fn verify_ws_common(
         return EINVAL;
     }
 
+    // SAFETY: caller contract — `payload` is NULL or points to `payload_len` readable bytes.
     let Ok(payload_slice) = (unsafe { bytes_slice(payload, payload_len) }) else {
         return EINVAL;
     };
+    // SAFETY: caller contract — `sig` is NULL or points to `sig_len` readable bytes.
     let Ok(sig_slice) = (unsafe { bytes_slice(sig, sig_len) }) else {
         return EINVAL;
     };
     let name_res = match expected_kind {
+        // SAFETY: caller contract — `target_cstr` is NULL or a NUL-terminated C string.
         SigKind::Klp => unsafe { c_target_name(target_cstr) },
+        // SAFETY: caller contract — `target_cstr` is NULL or a NUL-terminated C path string.
         SigKind::Kmod => unsafe { c_kmod_basename(target_cstr) },
     };
     let Ok(name_slice) = name_res else {
         return EINVAL;
     };
+    // SAFETY: caller contract — `target_build_id` is NULL or points to `build_id_len` readable bytes.
     let Ok(build_id_slice) = (unsafe { bytes_slice(target_build_id, build_id_len) }) else {
         return EINVAL;
     };
@@ -449,6 +456,7 @@ pub unsafe extern "C" fn atrium_ksig_verify_klp_ws(
     ws_ptr: *mut c_void,
     ws_len: usize,
 ) -> c_int {
+    // SAFETY: forwards the C-ABI caller contract for all input, output, and workspace pointers.
     unsafe {
         verify_ws_common(
             SigKind::Klp,
@@ -516,6 +524,7 @@ pub unsafe extern "C" fn atrium_ksig_verify_kld_ws(
     ws_ptr: *mut c_void,
     ws_len: usize,
 ) -> c_int {
+    // SAFETY: forwards the C-ABI caller contract for all input, output, and workspace pointers.
     unsafe {
         verify_ws_common(
             SigKind::Kmod,

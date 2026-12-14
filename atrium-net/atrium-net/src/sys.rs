@@ -90,15 +90,19 @@ pub struct Ifc {
 
 impl Ifc {
     pub fn new() -> io::Result<Ifc> {
+        // SAFETY: `socket` takes integer domain/type/protocol arguments and returns a fresh fd or -1.
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             return err("socket");
         }
+        // SAFETY: `fd` is a freshly opened socket descriptor with no other owner.
         let s = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `socket` takes integer domain/type/protocol arguments and returns a fresh fd or -1.
         let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             return err("socket6");
         }
+        // SAFETY: `fd` is a freshly opened socket descriptor with no other owner.
         Ok(Ifc { s, s6: unsafe { OwnedFd::from_raw_fd(fd) } })
     }
 
@@ -134,6 +138,7 @@ impl Ifc {
     pub fn flush_routers6(&self) -> io::Result<()> {
         let mut r = [0u8; IN6_IFREQ];
         r[..16].copy_from_slice(&ifreq("lo0")[..16]);
+        // SAFETY: `r` is an `IN6_IFREQ`-sized buffer matching `SIOCSRTRFLUSH_IN6` on our own AF_INET6 socket.
         if unsafe { ioctl(self.s6.as_raw_fd(), SIOCSRTRFLUSH_IN6, r.as_mut_ptr()) } != 0 {
             return err("SIOCSRTRFLUSH_IN6");
         }
@@ -146,6 +151,7 @@ impl Ifc {
     pub fn linkmtu6(&self, name: &str) -> io::Result<u32> {
         let mut r = [0u8; IN6_NDIREQ];
         r[..16].copy_from_slice(&ifreq(name)[..16]);
+        // SAFETY: `r` is an `IN6_NDIREQ`-sized buffer matching `SIOCGIFINFO_IN6` on our own AF_INET6 socket.
         if unsafe { ioctl(self.s6.as_raw_fd(), SIOCGIFINFO_IN6, r.as_mut_ptr()) } != 0 {
             return err("SIOCGIFINFO_IN6");
         }
@@ -155,11 +161,13 @@ impl Ifc {
     fn nd6_flags(&self, name: &str, set: u32, clear: u32) -> io::Result<()> {
         let mut r = [0u8; IN6_NDIREQ];
         r[..16].copy_from_slice(&ifreq(name)[..16]);
+        // SAFETY: `r` is an `IN6_NDIREQ`-sized buffer matching `SIOCGIFINFO_IN6` on our own AF_INET6 socket.
         if unsafe { ioctl(self.s6.as_raw_fd(), SIOCGIFINFO_IN6, r.as_mut_ptr()) } != 0 {
             return err("SIOCGIFINFO_IN6");
         }
         let f = (u32::from_ne_bytes(r[36..40].try_into().unwrap()) | set) & !clear;
         r[36..40].copy_from_slice(&f.to_ne_bytes());
+        // SAFETY: `r` is an `IN6_NDIREQ`-sized buffer matching `SIOCSIFINFO_FLAGS` on our own AF_INET6 socket.
         if unsafe { ioctl(self.s6.as_raw_fd(), SIOCSIFINFO_FLAGS, r.as_mut_ptr()) } != 0 {
             return err("SIOCSIFINFO_FLAGS");
         }
@@ -182,6 +190,7 @@ impl Ifc {
         // computes them), vltime, pltime.
         r[120..124].copy_from_slice(&valid.to_ne_bytes());
         r[124..128].copy_from_slice(&pref.to_ne_bytes());
+        // SAFETY: `r` is an `IN6_ALIASREQ`-sized buffer matching `SIOCAIFADDR_IN6` on our own AF_INET6 socket.
         if unsafe { ioctl(self.s6.as_raw_fd(), SIOCAIFADDR_IN6, r.as_mut_ptr()) } != 0 {
             return err("SIOCAIFADDR_IN6");
         }
@@ -195,6 +204,7 @@ impl Ifc {
         r[16] = 28;
         r[17] = libc::AF_INET6 as u8;
         r[24..40].copy_from_slice(&a.octets());
+        // SAFETY: `r` is an `IN6_IFREQ`-sized buffer matching `SIOCGIFAFLAG_IN6` on our own AF_INET6 socket.
         if unsafe { ioctl(self.s6.as_raw_fd(), SIOCGIFAFLAG_IN6, r.as_mut_ptr()) } != 0 {
             return err("SIOCGIFAFLAG_IN6");
         }
@@ -208,6 +218,7 @@ impl Ifc {
         r[16] = 28;
         r[17] = libc::AF_INET6 as u8;
         r[24..40].copy_from_slice(&a.octets());
+        // SAFETY: `r` is an `IN6_IFREQ`-sized buffer matching `SIOCDIFADDR_IN6` on our own AF_INET6 socket.
         if unsafe { ioctl(self.s6.as_raw_fd(), SIOCDIFADDR_IN6, r.as_mut_ptr()) } != 0 {
             return err("SIOCDIFADDR_IN6");
         }
@@ -231,11 +242,13 @@ impl Ifc {
 
     pub fn up(&self, name: &str) -> io::Result<()> {
         let mut r = ifreq(name);
+        // SAFETY: `r` is an `ifreq` buffer matching `SIOCGIFFLAGS` on our own socket.
         if unsafe { ioctl(self.s.as_raw_fd(), SIOCGIFFLAGS, r.as_mut_ptr()) } != 0 {
             return err("SIOCGIFFLAGS");
         }
         let f = i16::from_ne_bytes([r[16], r[17]]) | IFF_UP;
         r[16..18].copy_from_slice(&f.to_ne_bytes());
+        // SAFETY: `r` is an `ifreq` buffer matching `SIOCSIFFLAGS` on our own socket.
         if unsafe { ioctl(self.s.as_raw_fd(), SIOCSIFFLAGS, r.as_mut_ptr()) } != 0 {
             return err("SIOCSIFFLAGS");
         }
@@ -250,6 +263,7 @@ impl Ifc {
         let g = group.as_bytes();
         r[24..24 + g.len().min(15)].copy_from_slice(&g[..g.len().min(15)]);
         let req = if add { SIOCAIFGROUP } else { SIOCDIFGROUP };
+        // SAFETY: `r` is an `IFGROUPREQ`-sized buffer matching `SIOCAIFGROUP`/`SIOCDIFGROUP` on our own socket.
         if unsafe { ioctl(self.s.as_raw_fd(), req, r.as_mut_ptr()) } != 0 {
             let e = io::Error::last_os_error();
             return match e.raw_os_error() {
@@ -268,6 +282,7 @@ impl Ifc {
         r[16..32].copy_from_slice(&sin(a));
         r[32..48].copy_from_slice(&sin(Ipv4Addr::from(u32::from(a) | !m)));
         r[48..64].copy_from_slice(&sin(Ipv4Addr::from(m)));
+        // SAFETY: `r` is a 68-byte `ifaliasreq` buffer matching `SIOCAIFADDR` on our own socket.
         if unsafe { ioctl(self.s.as_raw_fd(), SIOCAIFADDR, r.as_mut_ptr()) } != 0 {
             return err("SIOCAIFADDR");
         }
@@ -282,6 +297,7 @@ impl Ifc {
         r[16..32].copy_from_slice(&sin(a));
         r[32..48].copy_from_slice(&sin(dst));
         r[48..64].copy_from_slice(&sin(Ipv4Addr::from(net_proto::mask(prefix))));
+        // SAFETY: `r` is a 68-byte `ifaliasreq` buffer matching `SIOCAIFADDR` on our own socket.
         if unsafe { ioctl(self.s.as_raw_fd(), SIOCAIFADDR, r.as_mut_ptr()) } != 0 {
             return err("SIOCAIFADDR");
         }
@@ -291,6 +307,7 @@ impl Ifc {
     pub fn del_addr(&self, name: &str, a: Ipv4Addr) -> io::Result<()> {
         let mut r = ifreq(name);
         r[16..32].copy_from_slice(&sin(a));
+        // SAFETY: `r` is an `ifreq` buffer matching `SIOCDIFADDR` on our own socket.
         if unsafe { ioctl(self.s.as_raw_fd(), SIOCDIFADDR, r.as_mut_ptr()) } != 0 {
             return err("SIOCDIFADDR");
         }
@@ -299,6 +316,7 @@ impl Ifc {
 
     pub fn mtu(&self, name: &str) -> io::Result<u32> {
         let mut r = ifreq(name);
+        // SAFETY: `r` is an `ifreq` buffer matching `SIOCGIFMTU` on our own socket.
         if unsafe { ioctl(self.s.as_raw_fd(), SIOCGIFMTU, r.as_mut_ptr()) } != 0 {
             return err("SIOCGIFMTU");
         }
@@ -311,6 +329,7 @@ impl Ifc {
     pub fn set_fib(&self, name: &str, fib: u32) -> io::Result<()> {
         let mut r = ifreq(name);
         r[16..20].copy_from_slice(&fib.to_ne_bytes());
+        // SAFETY: `r` is an `ifreq` buffer matching `SIOCSIFFIB` on our own socket.
         if unsafe { ioctl(self.s.as_raw_fd(), SIOCSIFFIB, r.as_mut_ptr()) } != 0 {
             return err("SIOCSIFFIB");
         }
@@ -320,6 +339,7 @@ impl Ifc {
     pub fn set_mtu(&self, name: &str, mtu: u16) -> io::Result<()> {
         let mut r = ifreq(name);
         r[16..20].copy_from_slice(&(mtu as i32).to_ne_bytes());
+        // SAFETY: `r` is an `ifreq` buffer matching `SIOCSIFMTU` on our own socket.
         if unsafe { ioctl(self.s.as_raw_fd(), SIOCSIFMTU, r.as_mut_ptr()) } != 0 {
             return err("SIOCSIFMTU");
         }
@@ -338,42 +358,59 @@ pub struct IfInfo {
 
 pub fn interfaces() -> io::Result<Vec<IfInfo>> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` allocates a linked list of `ifaddrs` and stores its head in `head`.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return err("getifaddrs");
     }
     let mut out: Vec<IfInfo> = Vec::new();
     let mut p = head;
     while !p.is_null() {
+        // SAFETY: `p` is a non-null node in the `getifaddrs` list alive until `freeifaddrs`.
         let ifa = unsafe { &*p };
         p = ifa.ifa_next;
         if ifa.ifa_addr.is_null() {
             continue;
         }
+        // SAFETY: `ifa.ifa_name` is a kernel-provided NUL-terminated interface name string.
         let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
         let idx = out.iter().position(|i| i.name == name).unwrap_or_else(|| {
             out.push(IfInfo { name: name.clone(), index: 0, mac: None, v4: Vec::new(), v6: Vec::new() });
             out.len() - 1
         });
         let sa = ifa.ifa_addr as *const u8;
-        let fam = unsafe { *sa.add(1) } as i32;
-        if fam == libc::AF_LINK {
-            let b = unsafe { std::slice::from_raw_parts(sa, 8 + 46) };
+        // SAFETY: non-null FreeBSD `sockaddr` begins with `sa_len` (u8) and `sa_family` (u8).
+        let (sa_len, fam) = unsafe { (*sa as usize, *sa.add(1) as i32) };
+        if fam == libc::AF_LINK && sa_len >= 8 {
+            // SAFETY: `sa` points to a `sockaddr_dl` of `sa_len` bytes.
+            let b = unsafe { std::slice::from_raw_parts(sa, sa_len) };
             out[idx].index = u16::from_ne_bytes([b[2], b[3]]);
             let (nlen, alen) = (b[5] as usize, b[6] as usize);
             if alen == 6 && 8 + nlen + 6 <= b.len() {
                 out[idx].mac = Some(b[8 + nlen..8 + nlen + 6].try_into().unwrap());
             }
-        } else if fam == libc::AF_INET {
+        } else if fam == libc::AF_INET && sa_len >= 16 {
+            // SAFETY: `sa` points to a `sockaddr_in` of at least 16 bytes.
             let a = unsafe { std::slice::from_raw_parts(sa, 16) };
             let addr = Ipv4Addr::new(a[4], a[5], a[6], a[7]);
             let prefix = if ifa.ifa_netmask.is_null() {
                 32
             } else {
-                let m = unsafe { std::slice::from_raw_parts(ifa.ifa_netmask as *const u8, 8) };
-                u32::from_be_bytes([m[4], m[5], m[6], m[7]]).leading_ones() as u8
+                let nm = ifa.ifa_netmask as *const u8;
+                // SAFETY: non-null `ifa_netmask` starts with `sa_len`.
+                let mlen = unsafe { *nm } as usize;
+                // SAFETY: `nm` is readable for `mlen` bytes (kernel may truncate trailing zero bytes).
+                let m = unsafe { std::slice::from_raw_parts(nm, mlen.min(8)) };
+                let b = [
+                    m.get(4).copied().unwrap_or(0),
+                    m.get(5).copied().unwrap_or(0),
+                    m.get(6).copied().unwrap_or(0),
+                    m.get(7).copied().unwrap_or(0),
+                ];
+                u32::from_be_bytes(b).leading_ones() as u8
             };
             out[idx].v4.push((addr, prefix));
-        } else if fam == libc::AF_INET6 {
+        } else if fam == libc::AF_INET6 && sa_len >= 28 {
+            // SAFETY: `sa` points to a `sockaddr_in6` of at least 28 bytes.
             let a = unsafe { std::slice::from_raw_parts(sa, 28) };
             let mut o: [u8; 16] = a[8..24].try_into().unwrap();
             // KAME keeps the scope in the second word of link-local addresses.
@@ -384,6 +421,7 @@ pub fn interfaces() -> io::Result<Vec<IfInfo>> {
             out[idx].v6.push(Ipv6Addr::from(o));
         }
     }
+    // SAFETY: `head` was returned by `getifaddrs` and is freed once here.
     unsafe { libc::freeifaddrs(head) };
     Ok(out)
 }
@@ -413,10 +451,12 @@ pub struct Rtsock {
 
 impl Rtsock {
     pub fn new() -> io::Result<Rtsock> {
+        // SAFETY: `socket` takes integer domain/type/protocol arguments and returns a fresh fd or -1.
         let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::AF_UNSPEC) };
         if fd < 0 {
             return err("routing socket");
         }
+        // SAFETY: `fd` is a freshly opened routing socket descriptor with no other owner.
         Ok(Rtsock { s: unsafe { OwnedFd::from_raw_fd(fd) }, seq: 0 })
     }
 
@@ -431,6 +471,7 @@ impl Rtsock {
             return err("SO_SETFIB");
         }
         // Never read: shut its receive side so its queue cannot fill.
+        // SAFETY: `r.s` is an open routing socket; `SHUT_RD` takes no pointer arguments.
         unsafe { libc::shutdown(r.s.as_raw_fd(), libc::SHUT_RD) };
         Ok(r)
     }
@@ -455,6 +496,7 @@ impl Rtsock {
         m[8..12].copy_from_slice(&flags.to_ne_bytes());
         m[12..16].copy_from_slice(&(RTA_DST | RTA_GATEWAY | RTA_NETMASK).to_ne_bytes());
         m[20..24].copy_from_slice(&self.seq.to_ne_bytes());
+        // SAFETY: `self.s` is an open routing socket and `m` is readable for `m.len()` bytes.
         let n = unsafe { libc::write(self.s.as_raw_fd(), m.as_ptr().cast(), m.len()) };
         if n != m.len() as isize {
             return err(match op { RTM_ADD => "RTM_ADD", RTM_DELETE => "RTM_DELETE", _ => "RTM_CHANGE" });
@@ -483,6 +525,7 @@ impl Rtsock {
         m[8..12].copy_from_slice(&(RTF_UP | RTF_STATIC).to_ne_bytes());
         m[12..16].copy_from_slice(&(RTA_DST | RTA_GATEWAY | RTA_NETMASK).to_ne_bytes());
         m[20..24].copy_from_slice(&self.seq.to_ne_bytes());
+        // SAFETY: `self.s` is an open routing socket and `m` is readable for `m.len()` bytes.
         let n = unsafe { libc::write(self.s.as_raw_fd(), m.as_ptr().cast(), m.len()) };
         if n != m.len() as isize {
             return err(match op { RTM_ADD => "RTM_ADD", RTM_DELETE => "RTM_DELETE", _ => "RTM_CHANGE" });
@@ -504,6 +547,7 @@ impl Rtsock {
         m[8..12].copy_from_slice(&RTF_UP.to_ne_bytes());
         m[12..16].copy_from_slice(&(RTA_DST | RTA_NETMASK).to_ne_bytes());
         m[20..24].copy_from_slice(&self.seq.to_ne_bytes());
+        // SAFETY: `self.s` is an open routing socket and `m` is readable for `m.len()` bytes.
         let n = unsafe { libc::write(self.s.as_raw_fd(), m.as_ptr().cast(), m.len()) };
         if n != m.len() as isize {
             return err("RTM_DELETE default");
@@ -517,6 +561,7 @@ impl Rtsock {
         let mut out = Vec::new();
         let mut b = [0u8; 2048];
         loop {
+            // SAFETY: `self.s` is an open routing socket and `b` is writable for `b.len()` bytes.
             let n = unsafe { libc::recv(self.s.as_raw_fd(), b.as_mut_ptr().cast(), b.len(), libc::MSG_DONTWAIT) };
             if n <= 0 {
                 break;
@@ -619,10 +664,12 @@ pub struct Bpf {
 
 impl Bpf {
     pub fn open(ifname: &str) -> io::Result<Bpf> {
+        // SAFETY: `c"/dev/bpf"` is a valid NUL-terminated static C string.
         let fd = unsafe { libc::open(c"/dev/bpf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if fd < 0 {
             return err("/dev/bpf");
         }
+        // SAFETY: `fd` is a freshly opened `/dev/bpf` descriptor with no other owner.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let r = fd.as_raw_fd();
         let mut one: u32 = 1;
@@ -636,6 +683,7 @@ impl Bpf {
             insns: *const BpfInsn,
         }
         let mut prog = Prog { len: insns.len() as u32, insns: insns.as_ptr() };
+        // SAFETY: `r` is an open `/dev/bpf` fd, each ioctl arg matches its BPF ioctl type, and `insns` outlives `BIOCSETF`.
         unsafe {
             if ioctl(r, BIOCSETIF, ir.as_mut_ptr()) != 0 {
                 return err("BIOCSETIF");
@@ -665,6 +713,7 @@ impl Bpf {
 
     /// Frames received since the last read (bpf headers come from the kernel).
     pub fn read(&mut self) -> Vec<Vec<u8>> {
+        // SAFETY: `self.fd` is an open `/dev/bpf` fd and `self.buf` is writable for `self.buf.len()` bytes.
         let n = unsafe { libc::read(self.fd.as_raw_fd(), self.buf.as_mut_ptr().cast(), self.buf.len()) };
         let mut out = Vec::new();
         if n <= 0 {
@@ -674,9 +723,10 @@ impl Bpf {
         let mut off = 0;
         let hl = std::mem::size_of::<libc::bpf_hdr>();
         while off + hl <= n {
+            // SAFETY: `off + hl <= n <= self.buf.len()`, so `bpf_hdr` lies within `self.buf`.
             let h = unsafe { std::ptr::read_unaligned(self.buf.as_ptr().add(off) as *const libc::bpf_hdr) };
             let (cap, hdr) = (h.bh_caplen as usize, h.bh_hdrlen as usize);
-            if off + hdr + cap > n {
+            if hdr < hl || off.checked_add(hdr).and_then(|x| x.checked_add(cap)).is_none_or(|end| end > n) {
                 break;
             }
             out.push(self.buf[off + hdr..off + hdr + cap].to_vec());
@@ -686,6 +736,7 @@ impl Bpf {
     }
 
     pub fn write(&self, f: &[u8]) -> io::Result<()> {
+        // SAFETY: `self.fd` is an open `/dev/bpf` fd and `f` is readable for `f.len()` bytes.
         let n = unsafe { libc::write(self.fd.as_raw_fd(), f.as_ptr().cast(), f.len()) };
         if n != f.len() as isize {
             return err("bpf write");
@@ -709,20 +760,25 @@ pub struct Dir {
 impl Dir {
     pub fn open(path: &str) -> io::Result<Dir> {
         let d = CString::new(path).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: `d` is a valid NUL-terminated path string.
         let fd = unsafe { libc::open(d.as_ptr(), libc::O_DIRECTORY | libc::O_CLOEXEC) };
         if fd < 0 {
             return err("open directory");
         }
+        // SAFETY: `fd` is a freshly opened directory descriptor with no other owner.
         Ok(Dir { fd: unsafe { OwnedFd::from_raw_fd(fd) } })
     }
 
     /// Connect to the Unix socket `name` in this directory.
     pub fn connect(&self, name: &str) -> io::Result<std::os::unix::net::UnixStream> {
+        // SAFETY: `socket` takes integer domain/type/protocol arguments and returns a fresh fd or -1.
         let s = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         if s < 0 {
             return err("socket");
         }
+        // SAFETY: `s` is a freshly opened Unix socket descriptor with no other owner.
         let s = unsafe { OwnedFd::from_raw_fd(s) };
+        // SAFETY: `libc::sockaddr_un` is a C POD struct where all-zero is valid before setting fields.
         let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         sa.sun_family = libc::AF_UNIX as _;
         let n = name.as_bytes();
@@ -733,6 +789,7 @@ impl Dir {
             sa.sun_path[i] = *b as libc::c_char;
         }
         sa.sun_len = std::mem::size_of::<libc::sockaddr_un>() as u8;
+        // SAFETY: `self.fd` is an open dirfd, `s` is an open socket, and `sa` is a valid `sockaddr_un` of length `sa.sun_len`.
         if unsafe { connectat(self.fd.as_raw_fd(), s.as_raw_fd(), (&sa as *const libc::sockaddr_un).cast(), sa.sun_len as libc::socklen_t) } != 0 {
             return err("connectat");
         }
@@ -740,15 +797,18 @@ impl Dir {
     }
 
     pub fn read(&self, name: &str, max: usize) -> io::Result<Vec<u8>> {
-        let n = CString::new(name).unwrap();
+        let n = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: `self.fd` is an open dirfd and `n` is a valid NUL-terminated relative name.
         let fd = unsafe { libc::openat(self.fd.as_raw_fd(), n.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
         if fd < 0 {
             return err("openat");
         }
+        // SAFETY: `fd` is a freshly opened file descriptor with no other owner.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let mut out = Vec::new();
         let mut b = [0u8; 4096];
         loop {
+            // SAFETY: `fd` is an open file descriptor and `b` is writable for `b.len()` bytes.
             let r = unsafe { libc::read(fd.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
             if r < 0 {
                 return err("read");
@@ -771,23 +831,29 @@ impl Dir {
 
     /// As [`Dir::write`], with the file's mode (one another daemon reads).
     pub fn write_mode(&self, name: &str, data: &[u8], mode: libc::c_uint) -> io::Result<()> {
-        let tmp = CString::new(format!("{name}.tmp")).unwrap();
-        let fin = CString::new(name).unwrap();
+        let tmp = CString::new(format!("{name}.tmp")).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let fin = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let d = self.fd.as_raw_fd();
+        // SAFETY: `d` is an open dirfd and `tmp` is a valid NUL-terminated relative name.
         let fd = unsafe { libc::openat(d, tmp.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC | libc::O_NOFOLLOW, mode) };
         if fd < 0 {
             return err("openat");
         }
+        // SAFETY: `fd` is a freshly opened file descriptor with no other owner.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         // An existing temporary keeps its mode: set it.
+        // SAFETY: `fd` is an open file descriptor we just opened/created.
         if unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
             return err("fchmod");
         }
+        // SAFETY: `fd` is an open file descriptor and `data` is readable for `data.len()` bytes.
         let n = unsafe { libc::write(fd.as_raw_fd(), data.as_ptr().cast(), data.len()) };
+        // SAFETY: `fd` is an open file descriptor.
         if n != data.len() as isize || unsafe { libc::fsync(fd.as_raw_fd()) } != 0 {
             return err("write");
         }
         drop(fd);
+        // SAFETY: `d` is an open dirfd and `tmp`/`fin` are valid NUL-terminated relative names.
         if unsafe { libc::renameat(d, tmp.as_ptr(), d, fin.as_ptr()) } != 0 {
             return err("renameat");
         }
@@ -821,6 +887,7 @@ impl Unbound {
 /// Set an integer sysctl (before capability mode).
 pub fn sysctl_int(name: &str, v: i32) -> io::Result<()> {
     let n = CString::new(name).map_err(|_| io::Error::other("bad sysctl name"))?;
+    // SAFETY: `n` is a NUL-terminated sysctl name and `v` is a 4-byte `i32` input buffer.
     let r = unsafe { libc::sysctlbyname(n.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), (&v as *const i32).cast(), 4) };
     if r != 0 {
         return err(name);
@@ -849,6 +916,7 @@ pub fn raise_fibs(n: u32) -> io::Result<()> {
 }
 
 pub fn cap_enter() -> io::Result<()> {
+    // SAFETY: `cap_enter()` takes no arguments and enters capability mode for this process.
     if unsafe { libc::cap_enter() } != 0 {
         return err("cap_enter");
     }
