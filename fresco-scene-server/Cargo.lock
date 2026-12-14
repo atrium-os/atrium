@@ -149,6 +149,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-listen"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "atrium-trace"
 version = "0.1.0"
 
@@ -507,6 +514,7 @@ dependencies = [
  "portcullis-policy",
  "praeco",
  "serde",
+ "serde_json",
  "toml",
 ]
 
@@ -954,7 +962,9 @@ name = "praeco"
 version = "0.1.0"
 dependencies = [
  "aqueduct",
+ "atrium-listen",
  "fresco-protocol",
+ "libc",
  "portcullis-peer",
  "postcard",
  "serde",
