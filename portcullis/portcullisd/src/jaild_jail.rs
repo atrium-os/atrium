@@ -275,8 +275,9 @@ fn next_exit(kq: &OwnedFd, timeout: Option<Duration>) -> io::Result<Option<i32>>
     });
     let tsp = ts.as_ref().map_or(std::ptr::null(), |t| t as *const libc::timespec);
     loop {
-        // SAFETY: as in watch_exit; one event out into `out`.
+        // SAFETY: `kevent` is a C POD struct; zero-initialization is valid.
         let mut out: libc::kevent = unsafe { std::mem::zeroed() };
+        // SAFETY: `kq` is an open kqueue fd, `out` holds 1 writable entry, and `tsp` is null or a live `timespec`.
         let n = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut out, 1, tsp) };
         if n < 0 {
             let e = io::Error::last_os_error();

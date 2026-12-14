@@ -4,6 +4,8 @@
 //! (Start, then DH answers with a key it holds) and the kernel (packets in
 //! and out of the "tun").
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::os::fd::AsRawFd;
@@ -48,6 +50,7 @@ fn the_engine_carries_packets_with_its_key_held_elsewhere() {
     let (tun, tun_engine) = UnixDatagram::pair().unwrap();
     tun.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
     let (c, t) = (ctl_engine.as_raw_fd(), tun_engine.as_raw_fd());
+    // SAFETY: `pre_exec` runs between fork and exec and only calls async-signal-safe `dup2` on live fds `c` and `t`.
     let mut child = unsafe {
         Command::new(env!("CARGO_BIN_EXE_atrium-crypta-wg"))
             .stdin(Stdio::null())

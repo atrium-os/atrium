@@ -74,6 +74,7 @@ impl LaneBroker {
     /// or the scheduler is not Laminar — frescod then runs without a
     /// deadline lane, which is fine.
     pub fn open(t_us: u64) -> io::Result<Self> {
+        // SAFETY: `c"/dev/laminar"` is NUL-terminated; `open` without `O_CREAT` takes 2 args.
         let fd = unsafe {
             libc::open(
                 c"/dev/laminar".as_ptr(),
@@ -84,6 +85,7 @@ impl LaneBroker {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
+            // SAFETY: `fd` was just returned >= 0 by `open` and is uniquely owned here.
             fd: unsafe { OwnedFd::from_raw_fd(fd) },
             anchor_ns: AtomicU64::new(0),
             t_us: AtomicU64::new(t_us),
@@ -103,6 +105,7 @@ impl LaneBroker {
     /// loop right after `wait_vblank` returns.
     pub fn set_anchor_now(&self) {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` is a live `timespec` out-parameter on the stack.
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
         let ns = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
         self.anchor_ns.store(ns, Ordering::Relaxed);
@@ -136,6 +139,7 @@ impl LaneBroker {
             t_us: self.t_us(),
             anchor_ns: self.anchor_ns.load(Ordering::Relaxed),
         };
+        // SAFETY: `self.fd` is an open `/dev/laminar` descriptor and `req` matches `LAMIOC_SPONSOR_FOR`.
         let r = unsafe {
             libc::ioctl(self.fd.as_raw_fd(), LAMIOC_SPONSOR_FOR, &req)
         };
@@ -218,6 +222,7 @@ impl LaneBroker {
         let ents = self.clients.lock().unwrap().remove(&client_id);
         for (pid, tid, _q_us) in ents.unwrap_or_default() {
             let req = LamLaneReqFor { pid, tid, ..Default::default() };
+            // SAFETY: `self.fd` is an open `/dev/laminar` descriptor and `req` matches `LAMIOC_WITHDRAW_FOR`.
             let r = unsafe {
                 libc::ioctl(self.fd.as_raw_fd(), LAMIOC_WITHDRAW_FOR, &req)
             };
@@ -250,6 +255,7 @@ impl LaneBroker {
     /// a heavy client throttles itself, not frescod).
     pub fn adopt_self(&self, pid: i32, tid: i32) -> io::Result<()> {
         let req = LamLaneReqFor { pid, tid, ..Default::default() };
+        // SAFETY: `self.fd` is an open `/dev/laminar` descriptor and `req` matches `LAMIOC_ADOPT`.
         let r = unsafe {
             libc::ioctl(self.fd.as_raw_fd(), LAMIOC_ADOPT, &req)
         };
@@ -261,6 +267,7 @@ impl LaneBroker {
 
     /// Undo `adopt_self` for the calling thread.
     pub fn drop_self(&self) {
+        // SAFETY: `self.fd` is an open `/dev/laminar` descriptor and `LAMIOC_DROP` takes no pointer arg.
         unsafe { libc::ioctl(self.fd.as_raw_fd(), LAMIOC_DROP) };
     }
 
@@ -270,6 +277,7 @@ impl LaneBroker {
         let mut out = Vec::new();
         loop {
             let mut ev = LamMissEvent::default();
+            // SAFETY: `self.fd` is an open descriptor and `ev` provides `size_of::<LamMissEvent>()` writable bytes.
             let n = unsafe {
                 libc::read(
                     self.fd.as_raw_fd(),

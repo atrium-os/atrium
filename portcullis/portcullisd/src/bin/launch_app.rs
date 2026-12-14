@@ -18,6 +18,8 @@
 //! usage: atrium-launch <app-id> <owner-user> <manifest> <sig> <jail-path> <bin> [args...]
 //!   trusted publishers: /etc/atrium/publishers/*.pem ; jaild: /var/run/atrium/jaild.sock
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use jaild::protocol::{CreateJailRequest, EnvPair, ExecSpec, NetworkConfig, Request, Response};
 use portcullisd::jaild_client::Client;
 use portcullisd::manifest_trust;

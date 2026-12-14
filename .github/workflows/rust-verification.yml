@@ -25,10 +25,18 @@ on:
     paths:
       - 'atrium-tessera/rs/tessera-decode/**'
       - 'atrium-ksig/**'
+      - 'atrium-fdpass/**'
+      - 'atrium-fde/**'
+      - 'atrium-klp/**'
+      - 'atrium-liveupd/**'
       - 'portcullis/**'
       - 'aqueduct/**'
-      - 'atrium-liveupd/**'
-      - 'arca/arca-store/**'
+      - 'arca/**'
+      - 'sigillum/**'
+      - 'crypta/**'
+      - 'aura/**'
+      - 'capsa/**'
+      - 'frescod/**'
       - 'atrium-gpu-rs/**'
       - 'atrium-net/**'
       - 'atrium-vk-icd/**'
@@ -92,7 +100,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: rust-verif-static-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'portcullis/Cargo.lock', 'atrium-gpu-rs/Cargo.lock', 'atrium-net/Cargo.lock') }}
+          key: rust-verif-static-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'atrium-fdpass/Cargo.lock', 'atrium-fde/Cargo.lock', 'atrium-klp/Cargo.lock', 'atrium-liveupd/Cargo.lock', 'portcullis/Cargo.lock', 'arca/arca-store/Cargo.lock', 'arca/atrium-tpm/Cargo.lock', 'sigillum/Cargo.lock', 'atrium-gpu-rs/Cargo.lock', 'atrium-net/Cargo.lock') }}
           restore-keys: rust-verif-static-
       - name: tessera-decode static checks
         env:
@@ -113,8 +121,23 @@ jobs:
             --config 'build.build-dir="/tmp/atrium-build-ci"' \
             --config 'unstable.build-std=[]' \
             -- -D clippy::undocumented_unsafe_blocks)
+          for dir in atrium-fdpass atrium-fde atrium-klp atrium-liveupd arca/atrium-tpm sigillum; do
+            (cd "$dir" && cargo clippy --target aarch64-unknown-freebsd \
+              --config 'build.build-dir="/tmp/atrium-build-ci"' \
+              --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+              -- -D clippy::undocumented_unsafe_blocks)
+          done
+          (cd arca/arca-store && cargo clippy --lib --bins --target aarch64-unknown-freebsd \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
           (cd portcullis && cargo clippy --target aarch64-unknown-freebsd \
-            -p portcullis-peer -p jaild \
+            -p portcullis-peer -p jaild -p sockmux -p atrium-volumes -p opifex \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
+          (cd portcullis && cargo clippy --target aarch64-unknown-freebsd \
+            -p ostiarius -p portcullisd --no-deps \
             --config 'build.build-dir="/tmp/atrium-build-ci"' \
             --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
             -- -D clippy::undocumented_unsafe_blocks)
@@ -144,7 +167,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cache/miri
-          key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'arca/arca-store/Cargo.lock', 'portcullis/Cargo.lock') }}
+          key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'arca/arca-store/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'crypta/Cargo.lock') }}
           restore-keys: rust-verif-miri-
       - name: Run Miri checks
         run: sh scripts/miri-check.sh
@@ -160,7 +183,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: rust-verif-kani-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'portcullis/Cargo.lock') }}
+          key: rust-verif-kani-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'arca/arca-store/Cargo.lock', 'crypta/Cargo.lock') }}
           restore-keys: rust-verif-kani-
       - name: Rust and Kani 0.68.0
         run: |

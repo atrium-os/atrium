@@ -31,6 +31,7 @@
 //! ```
 
 #![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 mod framed;
 mod kqueue;

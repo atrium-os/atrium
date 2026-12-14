@@ -13,6 +13,7 @@ use arcad::server::State;
 #[test]
 fn identity_is_the_peer_uid_not_the_message() {
     let d = tempfile::tempdir().unwrap();
+    // SAFETY: getuid has no preconditions and cannot fail.
     let me = unsafe { libc::getuid() };
     let reg = d.path().join("registry");
     std::fs::write(&reg, format!("{me} alice org.example.mail {} persona=work\n", "07".repeat(32))).unwrap();

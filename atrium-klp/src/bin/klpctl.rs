@@ -1,5 +1,7 @@
 //! Guest CLI (`klpctl`) for FreeBSD `aarch64` `/dev/klp`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read};

@@ -318,10 +318,12 @@ mod tests {
 
     fn unsafe_getuid() -> u32 {
         #[allow(unsafe_code)]
+        // SAFETY: `getuid()` has no preconditions and cannot fail.
         unsafe { libc::getuid() }
     }
     fn unsafe_getgid() -> u32 {
         #[allow(unsafe_code)]
+        // SAFETY: `getgid()` has no preconditions and cannot fail.
         unsafe { libc::getgid() }
     }
 

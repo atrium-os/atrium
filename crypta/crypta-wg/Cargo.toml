@@ -18,3 +18,6 @@ getrandom        = { version = "0.2", features = ["std"] }
 # Interop only (vpn.md §11): an independent WireGuard implementation to
 # handshake with on the host. BSD-3-Clause; never linked into the engine.
 boringtun = { version = "0.7", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

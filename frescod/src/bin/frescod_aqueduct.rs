@@ -74,6 +74,8 @@
 //! - `FRESCOD_DAMAGE_THRESHOLD=<f32>` — override the level-3
 //!   partial-redraw threshold (0.0..=1.0; 0.0 disables level-3).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[path = "../tactus_client.rs"]
 mod tactus_client;
 #[path = "../screen.rs"]

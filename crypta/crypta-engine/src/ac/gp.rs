@@ -738,7 +738,10 @@ pub(super) fn hip_os() -> Option<String> {
     }
     // SAFETY: successful uname initialized the structure and NUL-terminated its fields.
     let raw = unsafe { raw.assume_init() };
-    let text = |p| unsafe { std::ffi::CStr::from_ptr(p) }.to_str().ok();
+    let text = |p| {
+        // SAFETY: `p` points to a fixed-size NUL-terminated field inside `raw` initialized by `uname`.
+        unsafe { std::ffi::CStr::from_ptr(p) }.to_str().ok()
+    };
     Some(format!(
         "{} {}",
         text(raw.sysname.as_ptr())?,

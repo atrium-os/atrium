@@ -168,6 +168,7 @@ mod tests {
     #[test]
     fn a_folder_with_the_wrong_mode_is_refused() {
         let b = base("mode");
+        // SAFETY: `getuid()` has no preconditions and cannot fail.
         let me = unsafe { libc::getuid() };
         let d = open_at(&fs::File::open(&b).unwrap().into(), ".").unwrap();
         dir_at(&d, "x", me, 0o700).unwrap();
@@ -184,6 +185,7 @@ mod tests {
     #[test]
     fn a_link_anywhere_below_the_home_is_refused() {
         let b = base("walk");
+        // SAFETY: `getuid()` has no preconditions and cannot fail.
         let me = unsafe { libc::getuid() };
         let (home, other) = (b.join("home"), b.join("other"));
         mkdirs(&home.join(".atrium/persona-apps/work"));

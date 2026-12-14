@@ -1,4 +1,6 @@
 //! `opifex` — Atrium's binary app installer for FreeBSD.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
 //!
 //! The pkg-style counterpart to `insula` (the ports/Homebrew-style
 //! compile-from-source tool): opifex takes a *pre-built*, signed Insula bundle and

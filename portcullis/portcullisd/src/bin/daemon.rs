@@ -28,6 +28,8 @@
 //!
 //! One thread (smallest-TCB carve-out per LANGUAGE-POLICY), every client
 //! connection multiplexed over kqueue by sockmux: one request per
+
+#![deny(clippy::undocumented_unsafe_blocks)]
 //! connection per round, so an in-jail client that holds its connection
 //! open — atrium-portcullisd-aq lingers after its attach — never holds up
 //! another jail's request. It used to serve each connection to completion,
@@ -438,6 +440,7 @@ fn send_reply(conn: &mut Connection, reply: MountReply) -> io::Result<()> {
 #[cfg(target_os = "freebsd")]
 fn peer_uid(s: &UnixStream) -> Option<u32> {
     use std::os::unix::io::AsRawFd;
+    // SAFETY: `s` is an open Unix domain socket and `uid`/`gid` are stack out-pointers.
     #[allow(unsafe_code)]
     unsafe {
         let mut uid: libc::uid_t = 0;

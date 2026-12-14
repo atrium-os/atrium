@@ -26,6 +26,8 @@
 //! Jail isolation (`--jail` via `sandbox = true`), `--enforce-license`, and
 //! provenance fetching (no local source/vendor overrides) cannot be disabled.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -56,6 +58,7 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
 
 #[cfg(target_os = "linux")]
 fn peer_uid(s: &UnixStream) -> Option<u32> {
+    // SAFETY: `libc::ucred` is a C POD struct of integer fields.
     let mut c: libc::ucred = unsafe { std::mem::zeroed() };
     let mut n = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: getsockopt into a ucred we own, its size given.

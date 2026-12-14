@@ -323,12 +323,15 @@ mod native {
         line: c_int,
     ) -> *mut c_void {
         if data.is_null() {
+            // SAFETY: null `data` requests a fresh allocation of `size` bytes.
             return unsafe { allocate(size, file, line) };
         }
         if size == 0 {
+            // SAFETY: `data` is a live pointer from `allocate` and `size == 0` requests freeing it.
             unsafe { free(data, file, line) };
             return ptr::null_mut();
         }
+        // SAFETY: `allocate` returns either null or a fresh locked buffer of `size` bytes.
         let new = unsafe { allocate(size, file, line) };
         if !new.is_null() {
             // SAFETY: the old header still owns its mapping. The new block
@@ -346,6 +349,7 @@ mod native {
     fn require_locked_heap() -> Result<(), Error> {
         static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *INSTALLED
+            // SAFETY: `allocate`, `resize`, and `free` implement OpenSSL's allocator ABI.
             .get_or_init(|| unsafe { CRYPTO_set_mem_functions(allocate, resize, free) == 1 })
         {
             Ok(())
@@ -448,24 +452,28 @@ mod native {
 
     impl Drop for Key {
         fn drop(&mut self) {
+            // SAFETY: this owns the EVP_PKEY pointer.
             unsafe { EVP_PKEY_free(self.0.as_ptr()) }
         }
     }
 
     impl Drop for Context {
         fn drop(&mut self) {
+            // SAFETY: this owns the EVP_PKEY_CTX pointer.
             unsafe { EVP_PKEY_CTX_free(self.0.as_ptr()) }
         }
     }
 
     impl Drop for Pkcs8 {
         fn drop(&mut self) {
+            // SAFETY: this owns the PKCS8_PRIV_KEY_INFO pointer.
             unsafe { PKCS8_PRIV_KEY_INFO_free(self.0.as_ptr()) }
         }
     }
 
     impl Drop for ClearErrors {
         fn drop(&mut self) {
+            // SAFETY: clears the calling thread's OpenSSL error queue.
             unsafe { ERR_clear_error() }
         }
     }
@@ -483,13 +491,15 @@ mod native {
         let _errors = ClearErrors;
         const INVALID_CERT: Error = Error::BadInput("S/MIME certificate");
         let mut input = der.as_ptr();
+        let der_len: c_long = der.len().try_into().map_err(|_| INVALID_CERT)?;
         // SAFETY: the decoder may consume only the provided bounded input.
         let cert = Certificate(
-            NonNull::new(unsafe { d2i_X509(ptr::null_mut(), &mut input, der.len() as c_long) })
+            NonNull::new(unsafe { d2i_X509(ptr::null_mut(), &mut input, der_len) })
                 .ok_or(INVALID_CERT)?,
         );
         const KEY_ENCIPHERMENT: u32 = 0x20;
         if input != der.as_ptr().wrapping_add(der.len())
+            // SAFETY: `cert` holds a live X509 object from `d2i_X509`.
             || unsafe {
                 X509_check_ca(cert.0.as_ptr()) != 0
                     || X509_get_key_usage(cert.0.as_ptr()) & KEY_ENCIPHERMENT == 0
@@ -497,8 +507,10 @@ mod native {
         {
             return Err(INVALID_CERT);
         }
+        // SAFETY: `cert` holds a live X509 object; `X509_get_pubkey` returns an owned EVP_PKEY or null.
         let key =
             Key(NonNull::new(unsafe { X509_get_pubkey(cert.0.as_ptr()) }).ok_or(INVALID_CERT)?);
+        // SAFETY: `key` holds a live EVP_PKEY and `"RSA"` is NUL-terminated.
         if unsafe { EVP_PKEY_is_a(key.0.as_ptr(), c"RSA".as_ptr()) } != 1 {
             return Err(INVALID_CERT);
         }
@@ -510,29 +522,27 @@ mod native {
             require_locked_heap()?;
             let _errors = ClearErrors;
             let mut input = der.as_ptr();
+            let der_len: c_long = der.len().try_into().map_err(|_| INVALID_KEY)?;
             // EVP owns its normalized key. Neither OpenSSL nor Arca returns
             // either representation to the caller.
+            // SAFETY: `input` points to `der_len` readable bytes.
             let info = Pkcs8(
                 NonNull::new(unsafe {
-                    d2i_PKCS8_PRIV_KEY_INFO(
-                        ptr::null_mut(),
-                        &mut input,
-                        der.len().try_into().map_err(|_| INVALID_KEY)?,
-                    )
+                    d2i_PKCS8_PRIV_KEY_INFO(ptr::null_mut(), &mut input, der_len)
                 })
                 .ok_or(INVALID_KEY)?,
             );
             if input != der.as_ptr().wrapping_add(der.len()) {
                 return Err(INVALID_KEY);
             }
+            // SAFETY: `info` holds a live PKCS8_PRIV_KEY_INFO object.
             let key =
                 Self(NonNull::new(unsafe { EVP_PKCS82PKEY(info.0.as_ptr()) }).ok_or(INVALID_KEY)?);
-            if unsafe { EVP_PKEY_is_a(key.0.as_ptr(), c"RSA".as_ptr()) } != 1
-                || !matches!(
-                    unsafe { EVP_PKEY_get_bits(key.0.as_ptr()) },
-                    2048 | 3072 | 4096
-                )
-            {
+            // SAFETY: `key` holds a live EVP_PKEY and `"RSA"` is NUL-terminated.
+            let is_rsa = unsafe { EVP_PKEY_is_a(key.0.as_ptr(), c"RSA".as_ptr()) } == 1;
+            // SAFETY: `key` holds a live EVP_PKEY.
+            let bits = unsafe { EVP_PKEY_get_bits(key.0.as_ptr()) };
+            if !is_rsa || !matches!(bits, 2048 | 3072 | 4096) {
                 return Err(INVALID_KEY);
             }
             Ok(key)
@@ -541,6 +551,7 @@ mod native {
         pub(super) fn check_private(&self) -> Result<(), Error> {
             let _errors = ClearErrors;
             let ctx = self.context()?;
+            // SAFETY: `ctx` holds a live EVP_PKEY_CTX for `self`.
             if unsafe { EVP_PKEY_private_check(ctx.0.as_ptr()) } == 1 {
                 Ok(())
             } else {
@@ -550,11 +561,13 @@ mod native {
 
         pub(super) fn fingerprint(&self) -> Result<[u8; 32], Error> {
             let _errors = ClearErrors;
+            // SAFETY: `self` holds a live EVP_PKEY; passing null `out` queries the encoded length.
             let n = unsafe { i2d_PUBKEY(self.0.as_ptr(), ptr::null_mut()) };
             if !(1..=1024).contains(&n) {
                 return Err(INVALID_KEY);
             }
             let mut spki = vec![0; n as usize];
+            // SAFETY: `spki` has capacity `n` bytes matching the length just queried.
             if unsafe { i2d_PUBKEY(self.0.as_ptr(), &mut spki.as_mut_ptr()) } != n {
                 return Err(INVALID_KEY);
             }
@@ -562,6 +575,7 @@ mod native {
         }
 
         fn context(&self) -> Result<Context, Error> {
+            // SAFETY: `self` holds a live EVP_PKEY and `"provider=default"` is NUL-terminated.
             NonNull::new(unsafe {
                 EVP_PKEY_CTX_new_from_pkey(
                     ptr::null_mut(),
@@ -575,21 +589,25 @@ mod native {
 
         fn size(&self) -> usize {
             // The key was already checked to be RSA of an allowed size.
-            unsafe { EVP_PKEY_get_size(self.0.as_ptr()) as usize }
+            // SAFETY: `self` holds a live EVP_PKEY.
+            usize::try_from(unsafe { EVP_PKEY_get_size(self.0.as_ptr()) }).unwrap_or(0)
         }
 
         pub(super) fn unwrap(&self, ciphertext: &[u8]) -> Result<LockedBuf, Error> {
             let _errors = ClearErrors;
             let mut n = self.size();
-            if n != ciphertext.len() {
+            if n == 0 || n != ciphertext.len() {
                 return Err(INVALID_CIPHERTEXT);
             }
             let ctx = self.context()?;
+            // SAFETY: `ctx` holds a live EVP_PKEY_CTX.
             if unsafe { EVP_PKEY_decrypt_init(ctx.0.as_ptr()) } != 1 {
                 return Err(INVALID_CIPHERTEXT);
             }
             ctx.set_oaep()?;
             let mut out = LockedBuf::zeroed(n).map_err(Error::Io)?;
+            // SAFETY: `ctx` is initialized for RSA-OAEP decryption, `out` has `n` writable bytes,
+            // and `ciphertext` has `ciphertext.len()` readable bytes.
             if unsafe {
                 EVP_PKEY_decrypt(
                     ctx.0.as_ptr(),
@@ -640,11 +658,14 @@ mod native {
         pub(super) fn wrap_for_test(&self, key: &[u8]) -> Vec<u8> {
             let _errors = ClearErrors;
             let ctx = self.context().unwrap();
+            // SAFETY: `ctx` holds a live EVP_PKEY_CTX.
             assert_eq!(unsafe { EVP_PKEY_encrypt_init(ctx.0.as_ptr()) }, 1);
             ctx.set_oaep().unwrap();
             let mut n = self.size();
             let mut ciphertext = vec![0; n];
             assert_eq!(
+                // SAFETY: `ctx` is initialized for RSA-OAEP encryption, `ciphertext` has `n` writable bytes,
+                // and `key` has `key.len()` readable bytes.
                 unsafe {
                     EVP_PKEY_encrypt(
                         ctx.0.as_ptr(),
@@ -693,6 +714,7 @@ mod native {
 
         fn set_oaep(&self) -> Result<(), Error> {
             let p = self.0.as_ptr();
+            // SAFETY: `p` is a live initialized EVP_PKEY_CTX and `"SHA256"` is NUL-terminated.
             if unsafe {
                 EVP_PKEY_CTX_set_rsa_padding(p, RSA_PKCS1_OAEP_PADDING) == 1
                     && EVP_PKEY_CTX_set_rsa_oaep_md_name(p, c"SHA256".as_ptr(), ptr::null()) == 1

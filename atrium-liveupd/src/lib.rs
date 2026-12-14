@@ -6,6 +6,7 @@
 //! zero-drop jailed service reloads (`portcullisd`).
 
 #![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod ab_boot;
 pub mod fde;

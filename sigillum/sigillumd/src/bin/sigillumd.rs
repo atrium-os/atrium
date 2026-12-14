@@ -23,6 +23,8 @@
 //! It hardens itself before anything else (no core dumps, not traceable)
 //! and never opens a device or a network socket.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -43,11 +45,13 @@ fn harden() -> std::io::Result<()> {
     #[cfg(target_os = "freebsd")]
     {
         let mut arg: libc::c_int = libc::PROC_TRACE_CTL_DISABLE;
+        // SAFETY: `arg` is a valid writable `c_int` for `PROC_TRACE_CTL` on the current process (`P_PID`, 0).
         if unsafe { libc::procctl(libc::P_PID, 0, libc::PROC_TRACE_CTL, &mut arg as *mut _ as *mut libc::c_void) } != 0 {
             return Err(std::io::Error::last_os_error());
         }
     }
     #[cfg(target_os = "linux")]
+    // SAFETY: `PR_SET_DUMPABLE` with `0` has no pointer arguments and only updates this process's dumpable flag.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }

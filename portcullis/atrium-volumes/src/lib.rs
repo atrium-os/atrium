@@ -22,6 +22,7 @@
 //!   V0; zfs in a follow-up commit; future btrfs/etc. trivial.
 
 #![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod arca;
 pub mod error;

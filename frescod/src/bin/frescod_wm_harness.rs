@@ -12,6 +12,8 @@
 //! Set FRESCOD_SOCK to choose the socket (default /tmp/frescod.sock) and
 //! FORUM_WM_UID to the uid that should be granted window-management.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 

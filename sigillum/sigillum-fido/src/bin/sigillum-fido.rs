@@ -23,6 +23,8 @@
 //! A `Cancel` from the broker is read on a second thread and reaches the
 //! authenticator as `CTAPHID_CANCEL` within one poll (100 ms).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -80,6 +82,7 @@ impl HidDevice for Hidraw {
 
     fn read_report(&mut self, timeout_ms: u32) -> Result<[u8; REPORT], Error> {
         let mut p = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: `p` is a valid single-element pollfd for the open HID device fd.
         let r = unsafe { libc::poll(&mut p, 1, timeout_ms as libc::c_int) };
         if r < 0 {
             return Err(Error::Io(std::io::Error::last_os_error().to_string()));
@@ -123,6 +126,7 @@ fn printable(raw: &[u8]) -> Option<String> {
 
 #[cfg(target_os = "freebsd")]
 fn info_u2f(f: &File) -> (u16, u16, String) {
+    // SAFETY: `UsbDeviceInfo` contains only integer and byte-array fields, so all-zeroes is valid.
     let mut i: UsbDeviceInfo = unsafe { std::mem::zeroed() };
     // SAFETY: the kernel fills a struct usb_device_info, which this mirrors.
     if unsafe { libc::ioctl(f.as_raw_fd(), USB_GET_DEVICEINFO as _, &mut i as *mut UsbDeviceInfo) } < 0 {
@@ -142,8 +146,10 @@ const _: () = assert!(std::mem::size_of::<UsbDeviceInfo>() == 368);
 fn info(f: &File) -> (u16, u16, String) {
     let fd = f.as_raw_fd();
     let mut i = HidrawDevinfo::default();
+    // SAFETY: `fd` is an open hidraw fd and `i` is a valid writable `HidrawDevinfo`.
     let ok = unsafe { libc::ioctl(fd, ioc::HIDIOCGRAWINFO as _, &mut i as *mut HidrawDevinfo) } >= 0;
     let mut name = [0u8; 128];
+    // SAFETY: `fd` is an open hidraw fd and `name` is a 128-byte writable buffer matching `HIDIOCGRAWNAME_128`.
     let n = unsafe { libc::ioctl(fd, ioc::HIDIOCGRAWNAME_128 as _, name.as_mut_ptr()) };
     let name = (n > 0).then(|| printable(&name)).flatten().unwrap_or_else(|| String::from("Security key"));
     if ok {
@@ -158,6 +164,7 @@ fn capsicum() -> std::io::Result<()> {
     extern "C" {
         fn cap_enter() -> libc::c_int;
     }
+    // SAFETY: `cap_enter` takes no arguments and switches this process into Capsicum capability mode.
     if unsafe { cap_enter() } != 0 {
         return Err(std::io::Error::last_os_error());
     }

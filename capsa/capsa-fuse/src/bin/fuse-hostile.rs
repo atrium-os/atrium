@@ -21,6 +21,8 @@
 //! Prints `fuse-hostile: seed S: R requests, M mutated, N notifies, D dropped`
 //! and exits 0 if the mount came back down.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(not(target_os = "freebsd"))]
 fn main() {
     eprintln!("fuse-hostile: FreeBSD only (it mounts fusefs)");
@@ -576,7 +578,12 @@ mod freebsd {
                     let c = CString::new(m).unwrap();
                     // SAFETY: unmounting the mount we made.
                     let rc = unsafe { libc::unmount(c.as_ptr(), 0) };
-                    if rc != 0 { unsafe { libc::unmount(c.as_ptr(), libc::MNT_FORCE) } } else { 0 }
+                    if rc != 0 {
+                        // SAFETY: forcing unmount of the same mount we made after clean unmount failed.
+                        unsafe { libc::unmount(c.as_ptr(), libc::MNT_FORCE) }
+                    } else {
+                        0
+                    }
                 }));
             }
             if unmounter.as_ref().is_some_and(|t| t.is_finished()) {

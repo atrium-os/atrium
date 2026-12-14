@@ -31,6 +31,8 @@
 //! collisions across windows are not yet handled (M3+); typical
 //! single-window apps render correctly.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod activation;
 mod bootfb_scanout;
 mod caps;

@@ -2,6 +2,8 @@
 //! The worker serves its fixture on the jail's private loopback. Its only
 //! Arca channel is the inherited Portcullis stream; it never opens arcad.sock.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use arca_store::codec::Writer;
 use arcad::proto::{self, op, status};
 use mail_proto::jmap;
@@ -255,6 +257,7 @@ fn worker() -> io::Result<()> {
     let mut jailed: libc::c_int = 0;
     let mut len = std::mem::size_of_val(&jailed);
     // The dispatcher always installs a private Unix stream on fd 0.
+    // SAFETY: `c"security.jail.jailed"` is NUL-terminated and `jailed` provides `len` writable bytes.
     if unsafe {
         libc::sysctlbyname(
             c"security.jail.jailed".as_ptr(),
@@ -268,6 +271,7 @@ fn worker() -> io::Result<()> {
     {
         return Err(invalid());
     }
+    // SAFETY: the dispatcher installed an exclusive UnixStream on fd 0 for this worker.
     let mut control = unsafe { UnixStream::from_raw_fd(0) };
     control.set_read_timeout(Some(TIMEOUT))?;
     control.set_write_timeout(Some(TIMEOUT))?;

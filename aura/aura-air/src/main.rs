@@ -18,6 +18,8 @@
 //!
 //! usage: aura-air [-v] [PORT]     (default 7701; the peer is whoever sends)
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod crypt;
 
 use aura_proto::{decode, encode, scan_flags, Direction, KeyKind, Mac, Msg, HEADER_LEN, MAX_BODY};

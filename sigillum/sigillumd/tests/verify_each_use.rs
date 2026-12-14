@@ -3,6 +3,8 @@
 //! passcode, a passcode checker standing in for ostiarius answers, and only
 //! then does Arca sign.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +35,7 @@ mod arca_store_codec {
 }
 
 fn me() -> u32 {
+    // SAFETY: `getuid` takes no pointers and always succeeds.
     unsafe { libc::getuid() }
 }
 

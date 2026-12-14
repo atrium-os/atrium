@@ -10,6 +10,7 @@
 //! never logged: a `VERIFY` carries the PIN.
 #![no_std]
 #![allow(non_snake_case, clippy::missing_safety_doc)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
@@ -141,6 +142,7 @@ struct Lock {
     busy: AtomicBool,
     state: UnsafeCell<Option<State>>,
 }
+// SAFETY: all accesses to `state` are serialized by the `busy` acquire/release spinlock, and `State` is `Send`.
 unsafe impl Sync for Lock {}
 
 static LOCK: Lock = Lock { busy: AtomicBool::new(false), state: UnsafeCell::new(None) };
@@ -188,6 +190,7 @@ fn give(bytes: &[u8]) -> *mut u8 {
     v.extend_from_slice(&(bytes.len() as u64).to_ne_bytes());
     v.extend_from_slice(bytes);
     let b = Box::into_raw(v.into_boxed_slice()) as *mut u8;
+    // SAFETY: `v` was allocated with `8 + bytes.len()` bytes, so `b.add(8)` is within the same allocation.
     unsafe { b.add(8) }
 }
 
@@ -509,10 +512,11 @@ fn reader_state(st: &mut State) -> (Dword, Vec<u8>) {
 pub unsafe extern "C" fn SCardGetStatusChange(ctx: Context, timeout: Dword, states: *mut ReaderState, n: Dword) -> Long {
     #[allow(clippy::redundant_closure_call)]
     let r = (|| {
-        if n > 0 && states.is_null() {
+        let count = n as usize;
+        if count > 0 && (states.is_null() || count.checked_mul(core::mem::size_of::<ReaderState>()).is_none_or(|bytes| bytes > isize::MAX as usize)) {
             return SCARD_E_INVALID_PARAMETER;
         }
-        let rs = core::slice::from_raw_parts_mut(states, n as usize);
+        let rs = if count == 0 { &mut [] } else { core::slice::from_raw_parts_mut(states, count) };
         let mut waited: u64 = 0;
         loop {
             let (r, sleep) = with(|s| {

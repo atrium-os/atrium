@@ -1,5 +1,7 @@
 //! `atrium-fde` CLI (`docs/spec/tessera-fde.md`).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::FromRawFd;

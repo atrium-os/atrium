@@ -18,9 +18,9 @@ use crate::system_services::ManifestSocket;
 /// Mark `fd` close-on-exec (`FD_CLOEXEC`) so supervisor-held descriptors never
 /// leak across unrelated child `execve`s.
 pub fn set_cloexec(fd: &impl AsRawFd) -> io::Result<()> {
+    // SAFETY: `fd` is an open file descriptor borrowed for this fcntl call.
     #[allow(unsafe_code)]
     unsafe {
-        // SAFETY: `fd` is an open file descriptor borrowed for this fcntl call.
         let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFD);
         if flags < 0 {
             return Err(io::Error::last_os_error());
@@ -93,9 +93,15 @@ mod tests {
         }
     }
     #[allow(unsafe_code)]
-    fn nix_uid() -> u32 { unsafe { libc::getuid() } }
+    fn nix_uid() -> u32 {
+        // SAFETY: `getuid()` has no preconditions and cannot fail.
+        unsafe { libc::getuid() }
+    }
     #[allow(unsafe_code)]
-    fn nix_gid() -> u32 { unsafe { libc::getgid() } }
+    fn nix_gid() -> u32 {
+        // SAFETY: `getgid()` has no preconditions and cannot fail.
+        unsafe { libc::getgid() }
+    }
 
     fn tmpdir(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("listeners-{tag}-{}", std::process::id()));

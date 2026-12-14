@@ -175,11 +175,18 @@ fn production() -> bool {
     if std::env::var_os("FRESCOD_PEER_SOURCE").is_some() || jailed() {
         return true;
     }
+    // SAFETY: `getuid` has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
-    let frescod = std::ffi::CString::new("_frescod").ok()
-        .map(|c| unsafe { libc::getpwnam(c.as_ptr()) })
-        .filter(|p| !p.is_null())
-        .map(|p| unsafe { (*p).pw_uid });
+    let frescod = std::ffi::CString::new("_frescod").ok().and_then(|c| {
+        // SAFETY: `c` is NUL-terminated; the returned pointer is checked non-null and read immediately.
+        let p = unsafe { libc::getpwnam(c.as_ptr()) };
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: `p` is non-null from `getpwnam` above and read before any other passwd call.
+            Some(unsafe { (*p).pw_uid })
+        }
+    });
     frescod == Some(uid)
 }
 

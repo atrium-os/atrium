@@ -405,6 +405,7 @@ fn uid_of(person: &str) -> Option<u32> {
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0 as libc::c_char; 4096];
     let mut res: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `c` is NUL-terminated; `pwd`, `buf`, and `res` are valid out-buffers for `getpwnam_r`.
     let r = unsafe { libc::getpwnam_r(c.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut res) };
     (r == 0 && !res.is_null()).then_some(pwd.pw_uid)
 }

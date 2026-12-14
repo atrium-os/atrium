@@ -9,6 +9,8 @@
 //! Requests from the kernel are trusted only as far as their framing: every
 //! length is checked before use, and a malformed request gets `EINVAL`.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod backend;
 pub mod proto;
 pub mod server;

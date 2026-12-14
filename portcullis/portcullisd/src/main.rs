@@ -27,6 +27,8 @@
 //! policy state lives behind `Arc<Mutex<Tenants>>`; lock is held
 //! only across the small read/modify/write window for Grant/Revoke.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::io::BufReader;
@@ -358,6 +360,7 @@ fn publish_colours(user: &str, policy: &Policy) {
 fn peer_eid(stream: &UnixStream) -> std::io::Result<(u32, u32)> {
     let mut uid: libc::uid_t = 0;
     let mut gid: libc::gid_t = 0;
+    // SAFETY: `stream` is an open Unix domain socket and `uid`/`gid` are valid stack out-pointers.
     let r = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
     if r < 0 {
         Err(std::io::Error::last_os_error())
@@ -371,18 +374,21 @@ fn peer_eid(stream: &UnixStream) -> std::io::Result<(u32, u32)> {
 /// means the connecting process is somehow attached to a uid we
 /// can't account for — refuse to serve).
 fn username_for_uid(uid: u32) -> std::io::Result<String> {
+    // SAFETY: `libc::passwd` is a C POD struct; zero-initialization is valid before `getpwuid_r`.
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0u8 as libc::c_char; 4096];
     let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `pwd`, `buf`, and `result` are valid out-buffers for `getpwuid_r`.
     let r = unsafe {
         libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result)
     };
     if r != 0 {
         return Err(std::io::Error::from_raw_os_error(r));
     }
-    if result.is_null() {
+    if result.is_null() || pwd.pw_name.is_null() {
         return Err(std::io::Error::other(format!("uid {uid} not in passwd")));
     }
+    // SAFETY: `getpwuid_r` succeeded with non-null `pwd.pw_name` pointing into `buf`.
     let name = unsafe { CStr::from_ptr(pwd.pw_name) };
     Ok(name.to_string_lossy().into_owned())
 }
@@ -5274,6 +5280,7 @@ mod tests {
         /* Smoke check: peer_eid returns our own uid for a self-connection. */
         let (a, _b) = UnixStream::pair().unwrap();
         let (uid, _gid) = peer_eid(&a).unwrap();
+        // SAFETY: `geteuid()` has no preconditions and cannot fail.
         let me = unsafe { libc::geteuid() };
         assert_eq!(uid, me);
     }

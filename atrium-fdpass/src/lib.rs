@@ -16,6 +16,8 @@
 //!
 //! The only `unsafe` code is in this file.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};

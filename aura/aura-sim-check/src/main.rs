@@ -6,6 +6,8 @@
 //! and reads the drop counters afterwards. Prints one line per check and
 //! exits non-zero on the first failure.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use aura_proto::{decode, encode, Bss, Direction, Mac, Msg, Width, HEADER_LEN, MAX_BODY};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -30,6 +32,7 @@ static mut PASSED: u32 = 0;
 
 fn ok(what: &str) {
     println!("ok   {what}");
+    // SAFETY: `aura-sim-check` is single-threaded; `PASSED` is only accessed on the main thread.
     unsafe { PASSED += 1 };
 }
 
@@ -289,5 +292,6 @@ fn main() {
     rx_data(&mut sim, &from_ap(OWN, FAR, 0x0800, &icmp_echo(3)));
     check(sim_expect(&mut sim, SIM_TX, 300).is_none(), "and data is no longer answered");
 
+    // SAFETY: `aura-sim-check` is single-threaded; `PASSED` is only accessed on the main thread.
     println!("aura-sim-check: {} checks passed", unsafe { PASSED });
 }

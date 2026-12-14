@@ -125,3 +125,61 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_window_rejects_after_limit_and_no_panic() {
+        let mut w = Window::default();
+        let cs: [u64; 3] = [kani::any(), kani::any(), kani::any()];
+        for c in cs {
+            let prev_next = w.next;
+            let prev_bitmap = w.bitmap;
+            let can = w.check(c);
+            let marked = w.mark(c);
+            assert_eq!(can, marked);
+            if c >= REJECT_AFTER_MESSAGES {
+                assert!(!can);
+                assert!(!marked);
+                assert_eq!(w.next, prev_next);
+                for i in 0..WORDS {
+                    assert_eq!(w.bitmap[i], prev_bitmap[i]);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_window_no_replay_within_window() {
+        let mut w = Window::default();
+        let c1: u64 = kani::any();
+        let c2: u64 = kani::any();
+        kani::assume(w.mark(c1));
+        assert!(!w.check(c1));
+        assert!(!w.mark(c1));
+        let _ = w.mark(c2);
+        assert!(!w.check(c1));
+        assert!(!w.mark(c1));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_window_accepts_unseen_in_window() {
+        let mut w = Window::default();
+        let c1: u64 = kani::any();
+        kani::assume(c1 < REJECT_AFTER_MESSAGES);
+        assert!(w.mark(c1));
+
+        let c2: u64 = kani::any();
+        kani::assume(c2 < c1);
+        if c1 - c2 < WINDOW {
+            assert!(w.check(c2));
+        } else {
+            assert!(!w.check(c2));
+        }
+    }
+}

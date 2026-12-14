@@ -1176,8 +1176,10 @@ pub fn peer_xucred(stream: &UnixStream) -> Option<(i32, u32)> {
         cr_pid: i32, /* low word of the union (little-endian) */
         _pad1: i32,
     }
+    // SAFETY: `Xucred` is a C-layout POD struct of integer fields.
     let mut xu: Xucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<Xucred>() as libc::socklen_t;
+    // SAFETY: `stream.as_raw_fd()` is a live Unix socket and `xu`/`len` are valid out-parameters.
     let r = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),

@@ -17,6 +17,8 @@
 //! only to the peer's allowed destinations. The static key's work is done
 //! by asking cryptad (`Dh`), which asks Arca.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -43,6 +45,7 @@ fn log(s: &str) {
 fn nonblocking(fd: RawFd) -> io::Result<()> {
     // SAFETY: plain fcntl on a descriptor we own.
     let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: `fd` is owned by this process and `fl` is the flags word just returned by `F_GETFL`.
     if fl < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -194,9 +197,9 @@ fn sandbox() -> io::Result<()> {
 
 fn main() {
     limits();
-    // SAFETY: fd 0 is the socket cryptad (or jaild for it) gave us; fd 3 is
-    // the tun. Each is owned once, here.
+    // SAFETY: fd 0 is the socket cryptad (or jaild for it) gave us, owned once here.
     let ctl_sock = unsafe { UnixStream::from_raw_fd(0) };
+    // SAFETY: fd 3 is the tun descriptor cryptad (or jaild for it) gave us, owned once here.
     let mut tun = unsafe { std::fs::File::from_raw_fd(3) };
     let start: Start = match engine::read::<ToEngine>(&mut &ctl_sock) {
         Ok(Some(ToEngine::Start(s))) => s,

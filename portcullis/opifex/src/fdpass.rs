@@ -41,6 +41,11 @@ pub fn write_line(s: &UnixStream, line: &[u8], fd: Option<RawFd>) -> io::Result<
     Ok(())
 }
 
+fn cmsg_fd_count(cmsg_len: usize, data_offset: usize, copied_bytes: usize) -> usize {
+    let payload_len = cmsg_len.saturating_sub(data_offset).min(copied_bytes);
+    payload_len / std::mem::size_of::<RawFd>()
+}
+
 /// Read one line (at most `max` bytes, without the `\n`) and the descriptor
 /// sent with it, if any. Bytes after the newline are not expected (one
 /// request per connection) and are dropped.
@@ -59,13 +64,21 @@ pub fn read_line(s: &UnixStream, max: usize) -> io::Result<(String, Option<Owned
         msg.msg_controllen = std::mem::size_of_val(&cmsgbuf) as _;
         let n = libc::recvmsg(s.as_raw_fd(), &mut msg, 0);
         if n >= 0 {
+            let ctrl_end = msg.msg_control as usize
+                + std::mem::size_of_val(&cmsgbuf).min(msg.msg_controllen as usize);
             let mut c = libc::CMSG_FIRSTHDR(&msg);
             while !c.is_null() {
                 if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                    let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
+                    let data = libc::CMSG_DATA(c);
+                    let copied = ctrl_end.saturating_sub(data as usize);
+                    let count = cmsg_fd_count(
+                        (*c).cmsg_len as usize,
+                        (data as usize).saturating_sub(c as usize),
+                        copied,
+                    );
                     for i in 0..count {
                         let mut f: RawFd = -1;
-                        std::ptr::copy_nonoverlapping(libc::CMSG_DATA(c).cast::<RawFd>().add(i), &mut f, 1);
+                        std::ptr::copy_nonoverlapping(data.cast::<RawFd>().add(i), &mut f, 1);
                         // The first is the one; any others are closed.
                         if f >= 0 {
                             let owned = OwnedFd::from_raw_fd(f);
@@ -125,6 +138,44 @@ mod tests {
         let (line, fd) = read_line(&b, 200_000).unwrap();
         t.join().unwrap();
         assert_eq!((line.len(), fd.is_none()), (100_000, true));
+    }
+
+    #[test]
+    fn cmsg_fd_count_bounds_short_and_truncated_headers() {
+        assert_eq!(cmsg_fd_count(0, 16, 48), 0);
+        assert_eq!(cmsg_fd_count(12, 16, 48), 0);
+        assert_eq!(cmsg_fd_count(96, 16, 48), 48 / std::mem::size_of::<RawFd>());
+    }
+
+    #[test]
+    fn truncated_cmsg_drops_fds_without_oob_read() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let pairs: Vec<(UnixStream, UnixStream)> = (0..20)
+            .map(|_| UnixStream::pair().unwrap())
+            .collect();
+        let raw_fds: Vec<RawFd> = pairs.iter().map(|(x, _)| x.as_raw_fd()).collect();
+        let line = b"{\"ask\":\"x\"}\n";
+        let mut iov = libc::iovec { iov_base: line.as_ptr() as *mut _, iov_len: line.len() };
+        // SAFETY: `cbuf` is sized via `CMSG_SPACE` for `raw_fds.len()` descriptors and
+        // `iov`/`cbuf` stay alive across `sendmsg`.
+        unsafe {
+            let space = libc::CMSG_SPACE(std::mem::size_of_val(raw_fds.as_slice()) as u32) as usize;
+            let mut cbuf = vec![0u64; space.div_ceil(8)];
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.as_mut_ptr().cast();
+            msg.msg_controllen = space as _;
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(raw_fds.as_slice()) as u32) as _;
+            std::ptr::copy_nonoverlapping(raw_fds.as_ptr(), libc::CMSG_DATA(c).cast::<RawFd>(), raw_fds.len());
+            assert!(libc::sendmsg(a.as_raw_fd(), &msg, 0) >= 0);
+        }
+        let (got_line, got_fd) = read_line(&b, 1024).unwrap();
+        assert_eq!(got_line, "{\"ask\":\"x\"}");
+        assert!(got_fd.is_none());
     }
 
     fn tempfile() -> OwnedFd {

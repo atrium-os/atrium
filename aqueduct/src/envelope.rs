@@ -94,13 +94,13 @@ impl Header {
         if version != ENVELOPE_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unsupported envelope version {version}"),
+                "unsupported envelope version",
             ));
         }
         if length > MAX_PAYLOAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("payload {length} exceeds MAX_PAYLOAD"),
+                "payload exceeds MAX_PAYLOAD",
             ));
         }
         Ok(Self { version, opcode_class, op, flags, length })
@@ -207,5 +207,52 @@ mod tests {
         let mut bad = [0u8; HEADER_LEN];
         bad[0] = 99;
         assert!(Header::decode(&bad).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_header_decode_no_panic_and_bounds() {
+        let buf: [u8; HEADER_LEN] = kani::any();
+        let res = Header::decode(&buf);
+        let version = buf[0];
+        let length = u32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]);
+        if version != ENVELOPE_VERSION || length > MAX_PAYLOAD {
+            assert!(res.is_err());
+        } else {
+            let Ok(h) = res else {
+                panic!("valid header must decode");
+            };
+            assert_eq!(h.version, ENVELOPE_VERSION);
+            assert!(h.length <= MAX_PAYLOAD);
+            assert_eq!(h.encode(), buf);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_header_truncated_rejected() {
+        let buf: [u8; HEADER_LEN] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len < HEADER_LEN);
+        assert!(Header::decode(&buf[..len]).is_err());
+    }
+
+    #[kani::proof]
+    fn prove_header_encode_decode_roundtrip() {
+        let h = Header {
+            version: ENVELOPE_VERSION,
+            opcode_class: kani::any(),
+            op: kani::any(),
+            flags: kani::any(),
+            length: kani::any(),
+        };
+        kani::assume(h.length <= MAX_PAYLOAD);
+        let bytes = h.encode();
+        let decoded = Header::decode(&bytes).expect("valid encoded header must decode");
+        assert_eq!(decoded, h);
     }
 }

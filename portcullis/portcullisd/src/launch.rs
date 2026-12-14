@@ -605,15 +605,18 @@ fn launch_inner(
     eprintln!("portcullisd: launching {app_id} as uid {app_uid} ({run_as_user}); owner={user} persona={}",
               persona.unwrap_or("personal"));
     let user_home = match std::ffi::CString::new(run_as_user.as_str()).ok().and_then(|cuser| {
+        // SAFETY: `libc::passwd` is a C POD struct; zero-initialization is valid before `getpwnam_r`.
         let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
         let mut buf = vec![0u8 as libc::c_char; 4096];
         let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `cuser` is NUL-terminated; `pwd`, `buf`, and `result` are valid out-buffers.
         let r = unsafe {
             libc::getpwnam_r(cuser.as_ptr(), &mut pwd, buf.as_mut_ptr(),
                              buf.len(), &mut result)
         };
-        if r != 0 || result.is_null() { None }
+        if r != 0 || result.is_null() || pwd.pw_dir.is_null() { None }
         else {
+            // SAFETY: `getpwnam_r` succeeded with non-null `pwd.pw_dir` pointing into `buf`.
             let dir = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) };
             Some(PathBuf::from(dir.to_string_lossy().into_owned()))
         }
@@ -1373,6 +1376,7 @@ fn account_shell(user: &str) -> Option<String> {
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0 as libc::c_char; 4096];
     let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `cuser` is NUL-terminated; `pwd`, `buf`, and `result` are valid out-buffers.
     let r = unsafe { libc::getpwnam_r(cuser.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
     if r != 0 || result.is_null() || pwd.pw_shell.is_null() {
         return None;
@@ -1394,7 +1398,8 @@ fn account_groups(user: &str, gid: u32) -> Result<Vec<u32>, String> {
     if rc != 0 {
         return Err(format!("{user} is in more than {} groups", jaild::protocol::MAX_EXEC_GROUPS));
     }
-    let mut out: Vec<u32> = groups[..n.max(0) as usize].iter().map(|&g| g as u32).filter(|&g| g != gid).collect();
+    let count = (n.max(0) as usize).min(groups.len());
+    let mut out: Vec<u32> = groups[..count].iter().map(|&g| g as u32).filter(|&g| g != gid).collect();
     out.sort_unstable();
     out.dedup();
     Ok(out)
@@ -1802,7 +1807,9 @@ fn is_tessera(dir: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
         return false;
     };
+    // SAFETY: `libc::statfs` is a C POD struct; zero-initialization is valid before `statfs`.
     let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is NUL-terminated and `sfs` is a valid out-pointer.
     if unsafe { libc::statfs(c.as_ptr(), &mut sfs) } != 0 { return false; }
     let name: Vec<u8> = sfs.f_fstypename.iter()
         .take_while(|&&ch| ch != 0).map(|&ch| ch as u8).collect();
@@ -1909,12 +1916,14 @@ fn arm_overlay_dedup(overlay_dir: &Path) -> Result<(), LaunchError> {
     let fd = std::os::unix::io::AsRawFd::as_raw_fd(&f);
 
     let mut limit: u64 = OVERLAY_DOMAIN_QUOTA_BYTES;
+    // SAFETY: `fd` is an open directory fd and `limit` is a live `u64` matching `_IOW('T', 1, uint64_t)`.
     if unsafe { libc::ioctl(fd, TESSERA_IOC_QUOTA_SET, &mut limit) } != 0 {
         return Err(LaunchError::Failed("mount", format!(
             "quota-set on {}: {} — cannot create the dedup domain",
             overlay_dir.display(), std::io::Error::last_os_error())));
     }
     let mut pol: u64 = TESSERA_DEDUP_DEFERRED;
+    // SAFETY: `fd` is an open directory fd and `pol` is a live `u64` matching `_IOW('T', 3, uint64_t)`.
     if unsafe { libc::ioctl(fd, TESSERA_IOC_DEDUP_POLICY, &mut pol) } != 0 {
         /* HARD FAILURE, deliberately. Launching with the oracle open would be
          * a silent security regression, and the failure is actionable. */

@@ -26,6 +26,8 @@
 //! dialer, checking the GUID and logging in again; status 3 or 4 ends the
 //! share when the server changed or the login is refused.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{TcpStream, ToSocketAddrs};

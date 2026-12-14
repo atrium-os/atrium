@@ -480,6 +480,7 @@ mod tests {
         // The socket path, including the persona suffix, must fit sockaddr_un.
         let tmp = tempfile::tempdir_in("/tmp").unwrap();
         let d = tmp.path();
+        // SAFETY: `getuid()` has no preconditions and cannot fail.
         let me = unsafe { libc::getuid() };
         let reg = d.join("registry");
         std::fs::write(&reg, format!("{me} alice org.test.player\n")).unwrap();
@@ -547,6 +548,7 @@ mod tests {
         // The socket path, including the persona suffix, must fit sockaddr_un.
         let tmp = tempfile::tempdir_in("/tmp").unwrap();
         let d = tmp.path();
+        // SAFETY: `getuid()` has no preconditions and cannot fail.
         let me = unsafe { libc::getuid() };
         let reg = d.join("registry");
         // This uid is alice's Work player: the Personal channel isn't its.

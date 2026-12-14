@@ -40,10 +40,10 @@ pub fn install_shutdown_handlers() -> io::Result<()> {
     extern "C" fn handler(_sig: libc::c_int) {
         SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
     }
+    // SAFETY: `handler` performs only a single atomic store, which is
+    // async-signal-safe.
     #[allow(unsafe_code)]
     unsafe {
-        // SAFETY: `handler` performs only a single atomic store, which is
-        // async-signal-safe.
         for sig in [libc::SIGTERM, libc::SIGINT] {
             let rc = libc::signal(sig, handler as *const () as libc::sighandler_t);
             if rc == libc::SIG_ERR {
@@ -665,6 +665,7 @@ impl Supervisor {
             0o600
         } else if policy.allowed_uids.len() == 1 {
             #[allow(unsafe_code)]
+            // SAFETY: `geteuid()` has no preconditions and cannot fail.
             let is_root = unsafe { libc::geteuid() } == 0;
             if is_root {
                 std::os::unix::fs::chown(path, Some(policy.allowed_uids[0]), None)?;
@@ -2384,6 +2385,7 @@ mod reload_tests {
             sockets: vec![ManifestSocket {
                 path: sock_path.to_string_lossy().into_owned(),
                 owner: current_uid(),
+                // SAFETY: `getgid()` has no preconditions and cannot fail.
                 group: unsafe { libc::getgid() },
                 mode: "0660".into(),
             }],

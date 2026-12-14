@@ -111,10 +111,12 @@ pub fn mounted_geli() -> Option<u32> {
     if count <= 0 || mounts.is_null() {
         return None;
     }
+    // SAFETY: `getmntinfo` returned `count > 0` entries in a valid array at `mounts`.
     let entries = unsafe { std::slice::from_raw_parts(mounts, count as usize) };
     let mounted: HashSet<_> = entries
         .iter()
         .filter_map(|entry| {
+            // SAFETY: `f_mntfromname` in `struct statfs` is NUL-terminated by the kernel.
             let source = unsafe { CStr::from_ptr(entry.f_mntfromname.as_ptr()) }
                 .to_str()
                 .ok()?;

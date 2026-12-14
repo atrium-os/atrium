@@ -9,6 +9,8 @@
 //! creation, compared exactly; deciding *who* is asking is arcad's job
 //! (arca.md §4.1), and arcad passes in what the system verified.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod codec;
 pub mod model;
 pub mod root;

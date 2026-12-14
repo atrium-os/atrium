@@ -3,6 +3,8 @@
 //! trusted UI, out to a relying party that verifies the response the way a
 //! server library would (clientDataJSON, RP ID hash, flags, signature).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +26,7 @@ use sigillumd::label::{AppId, Label, Registry};
 use zeroize::Zeroizing;
 
 fn me() -> u32 {
+    // SAFETY: `getuid` takes no pointers and always succeeds.
     unsafe { libc::getuid() }
 }
 

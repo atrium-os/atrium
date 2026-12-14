@@ -226,3 +226,115 @@ mod tests {
         assert_eq!(nc2.classes, vec![0, 2, 3, 4]);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn prove_upload_begin_decode_bounded_and_roundtrip() {
+        let buf: [u8; 64] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let res = UploadBegin::decode(&buf[..len]);
+        if len < 40 {
+            assert!(res.is_err());
+        } else {
+            let ub = res.expect("len >= 40 must decode");
+            assert_eq!(ub.inline.len(), len - 40);
+            assert_eq!(ub.inline, &buf[40..len]);
+            let reencoded = ub.encode();
+            assert_eq!(reencoded.as_slice(), &buf[..len]);
+        }
+
+        let hash: Hash = kani::any();
+        let total_size: u64 = kani::any();
+        let inline_buf: [u8; 16] = kani::any();
+        let inline_len: usize = kani::any();
+        kani::assume(inline_len <= inline_buf.len());
+        let ub = UploadBegin {
+            hash,
+            total_size,
+            inline: &inline_buf[..inline_len],
+        };
+        let encoded = ub.encode();
+        let decoded = UploadBegin::decode(&encoded).expect("encoded UploadBegin must decode");
+        assert_eq!(decoded.hash, hash);
+        assert_eq!(decoded.total_size, total_size);
+        assert_eq!(decoded.inline, &inline_buf[..inline_len]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn prove_upload_data_decode_bounded_and_roundtrip() {
+        let buf: [u8; 64] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let res = UploadData::decode(&buf[..len]);
+        if len < 40 {
+            assert!(res.is_err());
+        } else {
+            let ud = res.expect("len >= 40 must decode");
+            assert_eq!(ud.data.len(), len - 40);
+            assert_eq!(ud.data, &buf[40..len]);
+            let reencoded = ud.encode();
+            assert_eq!(reencoded.as_slice(), &buf[..len]);
+        }
+
+        let hash: Hash = kani::any();
+        let offset: u64 = kani::any();
+        let data_buf: [u8; 16] = kani::any();
+        let data_len: usize = kani::any();
+        kani::assume(data_len <= data_buf.len());
+        let ud = UploadData {
+            hash,
+            offset,
+            data: &data_buf[..data_len],
+        };
+        let encoded = ud.encode();
+        let decoded = UploadData::decode(&encoded).expect("encoded UploadData must decode");
+        assert_eq!(decoded.hash, hash);
+        assert_eq!(decoded.offset, offset);
+        assert_eq!(decoded.data, &data_buf[..data_len]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_negotiate_caps_decode_bounded_and_roundtrip() {
+        let buf: [u8; 32] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let res = NegotiateCaps::decode(&buf[..len]);
+        if len < 2 {
+            assert!(res.is_err());
+        } else {
+            let n = buf[1] as usize;
+            if len < 2 + n {
+                assert!(res.is_err());
+            } else {
+                let nc = res.expect("non-truncated NegotiateCaps must decode");
+                assert_eq!(nc.envelope_version_max, buf[0]);
+                assert_eq!(nc.classes.len(), n);
+                assert!(nc.classes.len() <= len - 2);
+                assert_eq!(nc.classes.as_slice(), &buf[2..2 + n]);
+            }
+        }
+
+        let envelope_version_max: u8 = kani::any();
+        let classes_buf: [u8; 16] = kani::any();
+        let classes_len: usize = kani::any();
+        kani::assume(classes_len <= classes_buf.len());
+        let nc = NegotiateCaps {
+            envelope_version_max,
+            classes: classes_buf[..classes_len].to_vec(),
+        };
+        let encoded = nc.encode();
+        let decoded = NegotiateCaps::decode(&encoded).expect("encoded NegotiateCaps must decode");
+        assert_eq!(decoded.envelope_version_max, envelope_version_max);
+        assert_eq!(decoded.classes, nc.classes);
+    }
+}

@@ -23,6 +23,8 @@
 //! `--as-uid N` then mounts first and drops to uid and gid N before
 //! connecting, standing in for jaild's launch as a share-server uid.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::File;
 use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};

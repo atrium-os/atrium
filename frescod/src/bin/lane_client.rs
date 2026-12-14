@@ -10,6 +10,8 @@
 //!
 //! usage: lane-client <q_us> <work_us> <n_periods> [stall]
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::ErrorKind;
 use std::os::unix::net::UnixStream;
 
@@ -37,6 +39,7 @@ const LAMIOC_STATS: u64 = IOC_OUT
 
 fn now_sec() -> f64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a live `timespec` out-parameter on the stack.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
 }
@@ -58,7 +61,9 @@ fn main() -> std::io::Result<()> {
     let mut conn = AqConn::wrap(stream)?;
 
     let req = LaneRequestPayload {
+        // SAFETY: `getpid` has no preconditions and cannot fail.
         pid: unsafe { libc::getpid() },
+        // SAFETY: `pthread_getthreadid_np` queries the calling thread's kernel id.
         tid: unsafe { libc::pthread_getthreadid_np() },
         q_us,
     };
@@ -88,6 +93,7 @@ fn main() -> std::io::Result<()> {
     );
 
     /* The lane fd for YIELD/STATS — self ops on our own entity. */
+    // SAFETY: `c"/dev/laminar"` is NUL-terminated; `open` without `O_CREAT` takes 2 args.
     let fd = unsafe {
         libc::open(c"/dev/laminar".as_ptr(), libc::O_RDWR)
     };
@@ -97,8 +103,10 @@ fn main() -> std::io::Result<()> {
     }
 
     /* Sync onto the period grid (consume the partial first period). */
+    // SAFETY: `fd` is an open `/dev/laminar` descriptor and `LAMIOC_YIELD` takes no pointer arg.
     unsafe { libc::ioctl(fd, LAMIOC_YIELD) };
     let mut base = LamLaneStats::default();
+    // SAFETY: `fd` is an open `/dev/laminar` descriptor and `base` matches `LamLaneStats`.
     unsafe { libc::ioctl(fd, LAMIOC_STATS, &mut base) };
 
     let t0 = now_sec();
@@ -114,6 +122,7 @@ fn main() -> std::io::Result<()> {
             acc = acc.wrapping_add(p);
         }
         std::hint::black_box(acc);
+        // SAFETY: `fd` is an open `/dev/laminar` descriptor and `LAMIOC_YIELD` takes no pointer arg.
         unsafe { libc::ioctl(fd, LAMIOC_YIELD) };
         if !stall {
             /* wake jitter vs the grid (only meaningful without misses) */
@@ -126,6 +135,7 @@ fn main() -> std::io::Result<()> {
     }
 
     let mut st = LamLaneStats::default();
+    // SAFETY: `fd` is an open `/dev/laminar` descriptor and `st` matches `LamLaneStats`.
     unsafe { libc::ioctl(fd, LAMIOC_STATS, &mut st) };
     let misses = st.misses - base.misses;
     println!(
@@ -134,6 +144,7 @@ fn main() -> std::io::Result<()> {
         st.cpu, st.periods, misses, base.misses, st.throttles,
         st.max_late_us, wake_max_us
     );
+    // SAFETY: `fd` was opened above and is not used after closing.
     unsafe { libc::close(fd) };
     std::process::exit(if stall || misses == 0 { 0 } else { 1 });
 }

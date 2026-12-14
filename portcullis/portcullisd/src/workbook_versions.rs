@@ -22,11 +22,12 @@ mod native {
     static LOOKUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn mount(file: &File) -> io::Result<libc::statfs> {
-        // SAFETY: fstatfs initializes the output on success.
         let mut buf = std::mem::MaybeUninit::uninit();
+        // SAFETY: `file` is an open fd and `buf` is a live `MaybeUninit<libc::statfs>` out-pointer.
         if unsafe { libc::fstatfs(file.as_raw_fd(), buf.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `fstatfs` succeeded, so `buf` is fully initialized.
         Ok(unsafe { buf.assume_init() })
     }
 
@@ -35,6 +36,7 @@ mod native {
         // at most kf_structsize bytes to the supplied record.
         let mut info: libc::kinfo_file = unsafe { std::mem::zeroed() };
         info.kf_structsize = std::mem::size_of_val(&info) as libc::c_int;
+        // SAFETY: `file` is an open fd and `info` has `kf_structsize` set to its byte size.
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_KINFO, &mut info) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -68,6 +70,7 @@ mod native {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
             dir = unsafe { File::from_raw_fd(fd) };
             if parts.peek().is_none() {
                 return Ok(dir);
@@ -145,6 +148,7 @@ mod native {
 
         let Some((fs, path, lower)) = backing_file(current)? else { return Ok(None) };
         let path = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: `libc::fhandle_t` is a C POD struct of integers/bytes.
         let mut handle: libc::fhandle_t = unsafe { std::mem::zeroed() };
         // SAFETY: this writes the FreeBSD fhandle_t record for the named file.
         if unsafe { libc::lgetfh(path.as_ptr(), &mut handle) } != 0 {
@@ -152,7 +156,7 @@ mod native {
             return if err.raw_os_error() == Some(libc::EOPNOTSUPP) { Ok(None) } else { Err(err) };
         }
         let fsid_bytes = |id: libc::fsid_t| {
-            // fsid_t consists of two initialized 32-bit ints.
+            // SAFETY: `libc::fsid_t` is `[i32; 2]` (8 initialized bytes with no padding).
             unsafe { std::mem::transmute::<libc::fsid_t, [u8; 8]>(id) }
         };
         if fsid_bytes(handle.fh_fsid) != fsid_bytes(fs.f_fsid) {
@@ -166,6 +170,7 @@ mod native {
         // compare it with the descriptor from the no-symlink traversal.
         let raw = unsafe { libc::fhopen(&handle, libc::O_PATH | libc::O_CLOEXEC) };
         if raw < 0 { return Err(io::Error::last_os_error()); }
+        // SAFETY: `raw` was just returned by `fhopen` and is exclusively owned here.
         let reopened = unsafe { File::from_raw_fd(raw) };
         let check = reopened.metadata()?;
         if !info_matches(&actual, &check) || actual.dev() != check.dev() || check.nlink() != 1 {
@@ -176,12 +181,15 @@ mod native {
             const VOLUME_UUID: libc::c_ulong = 0x4010_540c;
             let mut uuid = [0u8; 16];
             // Reopen the verified vnode so ioctl has a real file descriptor.
+            // SAFETY: `reopened` is an open `O_PATH` fd and `O_EMPTY_PATH` reopens that vnode.
             let raw = unsafe {
                 libc::openat(reopened.as_raw_fd(), c"".as_ptr(),
                     libc::O_EMPTY_PATH | libc::O_RDONLY | libc::O_CLOEXEC)
             };
             if raw < 0 { return Err(io::Error::last_os_error()); }
+            // SAFETY: `raw` was just returned by `openat` and is exclusively owned here.
             let file = unsafe { File::from_raw_fd(raw) };
+            // SAFETY: `file` is an open fd and `uuid` is 16 writable bytes matching `_IOR('T', 12, uint8_t[16])`.
             if unsafe { libc::ioctl(file.as_raw_fd(), VOLUME_UUID, uuid.as_mut_ptr()) } != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -235,6 +243,7 @@ mod native {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `fd` was just returned by `memfd_create` and is exclusively owned here.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
@@ -330,6 +339,7 @@ mod native {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
             let file = unsafe { File::from_raw_fd(fd) };
             // A snapshot vnode can stop serving reads when its generation
             // ages out, including while Portcullis creates the next jail.

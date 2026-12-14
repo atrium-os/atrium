@@ -45,10 +45,13 @@ struct Io<D> {
 }
 
 extern "C" fn read_block<D: BlockDev>(ctx: *mut c_void, sector: u64, out: *mut u8) -> i32 {
+    if ctx.is_null() || out.is_null() {
+        return -1;
+    }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // SAFETY: ctx is the Box<Io<D>> this volume owns for as long as the
-        // reader lives; out is a 4096-byte buffer (reader.h's contract).
+        // SAFETY: `ctx` is non-null and points to the `Box<Io<D>>` this volume owns for as long as the reader lives.
         let io = unsafe { &mut *(ctx as *mut Io<D>) };
+        // SAFETY: `out` is non-null and points to a `SECTOR`-byte writable buffer per `reader.h` contract.
         let buf = unsafe { std::slice::from_raw_parts_mut(out, SECTOR as usize) };
         match sector.checked_mul(SECTOR) {
             Some(off) => io.dev.read_at(off, buf).is_ok(),
@@ -123,11 +126,18 @@ impl<D: BlockDev> TesseraVolume<D> {
     fn entries(&mut self, dir: u32) -> Result<Vec<(u32, String)>> {
         struct Acc(Vec<(u32, String)>);
         extern "C" fn each(ctx: *mut c_void, child: u64, name: *const std::ffi::c_char, nlen: u16) -> i32 {
+            if ctx.is_null() {
+                return 1;
+            }
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // SAFETY: ctx is the Acc below, live for the call; name has
-                // nlen bytes (reader.h).
+                // SAFETY: `ctx` is non-null and points to the `Acc` below, live for the duration of `tessera_reader_foreach`.
                 let acc = unsafe { &mut *(ctx as *mut Acc) };
-                let bytes = unsafe { std::slice::from_raw_parts(name as *const u8, usize::from(nlen)) };
+                let bytes = if name.is_null() || nlen == 0 {
+                    &[]
+                } else {
+                    // SAFETY: `name` is non-null and valid for `nlen` bytes per `reader.h`.
+                    unsafe { std::slice::from_raw_parts(name as *const u8, usize::from(nlen)) }
+                };
                 if acc.0.len() >= MAX_ENTRIES {
                     return 1;
                 }

@@ -12,6 +12,8 @@
 //! §4.6). FAT12/16/32 and exFAT are served read-write unless `--ro`;
 //! Tessera read-only.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::File;
 use std::os::fd::FromRawFd;
 use std::process::ExitCode;
@@ -54,8 +56,8 @@ fn main() -> ExitCode {
         let mut val = || it.next();
         let fd = |v: Option<String>| v.and_then(|s| s.parse::<i32>().ok()).filter(|&n| n > 2);
         match a.as_str() {
-            // SAFETY: the caller handed us this descriptor and nothing else owns it.
             "--dev-fd" => match fd(val()) {
+                // SAFETY: the caller handed us this descriptor and nothing else owns it.
                 Some(n) => dev = Some(unsafe { File::from_raw_fd(n) }),
                 None => return usage(),
             },
@@ -63,8 +65,8 @@ fn main() -> ExitCode {
                 Some(Ok(f)) => dev = Some(f),
                 _ => return usage(),
             },
-            // SAFETY: as above.
             "--fuse-fd" => match fd(val()) {
+                // SAFETY: the caller handed us this descriptor and nothing else owns it.
                 Some(n) => fuse = Some(unsafe { File::from_raw_fd(n) }),
                 None => return usage(),
             },
@@ -77,8 +79,8 @@ fn main() -> ExitCode {
                 None => return usage(),
             },
             "--ro" => opts.read_only = true,
-            // SAFETY: as above; jaild checked it is a socket.
             "--control-fd" => match fd(val()) {
+                // SAFETY: the caller handed us this descriptor and nothing else owns it; jaild checked it is a socket.
                 Some(n) => control = Some(unsafe { UnixStream::from_raw_fd(n) }),
                 None => return usage(),
             },

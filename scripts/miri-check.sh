@@ -34,7 +34,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 6
+gate_begin miri 8
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -177,5 +177,15 @@ run_miri_crate "jaild" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
     ffi::privilege_drop_tests::rctl_no_matching_rule_is_esrch_only \
     ffi::privilege_drop_tests::rctl_rules_are_exactly_these_strings \
     ffi::privilege_drop_tests::restore_preserves_permanent_ceilings_and_clears_only_transient_io
+
+# 7. aqueduct (--lib): 10 pure-Rust envelope/CAS/class codec tests.
+#    Skips connection::* tests that use UnixStream::pair(), threads, and fd passing.
+run_miri_crate "aqueduct" "$REPO_ROOT/aqueduct" "" \
+    --lib -- cas:: classes:: envelope::
+
+# 8. crypta-wg (--lib): 10 pure-Rust crypto/messages/noise/replay/tunnel tests.
+#    Skips replay::tests::matches_a_set_model (200,000-iteration BTreeSet walk).
+run_miri_crate "crypta-wg" "$REPO_ROOT/crypta/crypta-wg" "-Zmiri-disable-isolation" \
+    --lib -- --skip matches_a_set_model
 
 gate_end

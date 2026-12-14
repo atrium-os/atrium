@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 6
+    gate_begin kani 12
 else
     RUN_VAAHANA=1
-    gate_begin kani 8
+    gate_begin kani 14
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -89,5 +89,20 @@ run_kani_crate \
     "$ROOT/portcullis/jaild/Cargo.toml" \
     6 \
     -Z stubbing
+
+run_kani_crate \
+    "aqueduct" \
+    "$ROOT/aqueduct/Cargo.toml" \
+    6
+
+run_kani_crate \
+    "arca-store" \
+    "$ROOT/arca/arca-store/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "crypta-wg" \
+    "$ROOT/crypta/crypta-wg/Cargo.toml" \
+    3
 
 gate_end

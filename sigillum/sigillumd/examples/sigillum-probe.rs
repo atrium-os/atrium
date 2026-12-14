@@ -21,6 +21,8 @@
 //! `ui` must run as `_sigillum-ui`; the client as a uid the launch
 //! registry names as the web broker app. Prints one line per result.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -96,13 +98,16 @@ fn read_pin_tty(prompt: &str) -> Option<Pin> {
         Err(e) => { eprintln!("ui-tty: open controlling terminal: {e}"); return None; }
     };
     let fd = tty.as_raw_fd();
+    // SAFETY: `libc::termios` is a plain C struct of integers/byte arrays, so zero-initialization is valid before `tcgetattr`.
     let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open `/dev/tty` descriptor and `old` is a valid writable `termios`.
     if unsafe { libc::tcgetattr(fd, &mut old) } != 0 {
         eprintln!("ui-tty: read terminal mode: {}", std::io::Error::last_os_error());
         return None;
     }
     let mut quiet = old;
     quiet.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    // SAFETY: `fd` is an open `/dev/tty` descriptor and `quiet` is a valid initialized `termios`.
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) } != 0 {
         eprintln!("ui-tty: disable terminal echo: {}", std::io::Error::last_os_error());
         return None;
@@ -113,6 +118,7 @@ fn read_pin_tty(prompt: &str) -> Option<Pin> {
     let mut b = zeroize::Zeroizing::new([0u8; 1]);
     let mut ok = false;
     loop {
+        // SAFETY: `fd` is an open `/dev/tty` descriptor and `b` has 1 writable byte.
         let n = unsafe { libc::read(fd, b.as_mut_ptr().cast(), 1) };
         if n < 0 {
             let error = std::io::Error::last_os_error();
@@ -134,11 +140,13 @@ fn read_pin_tty(prompt: &str) -> Option<Pin> {
         if buf.len() == 63 {
             buf.clear();
             ok = false;
+            // SAFETY: `fd` is an open `/dev/tty` descriptor and `b` has 1 writable byte.
             while unsafe { libc::read(fd, b.as_mut_ptr().cast(), 1) } == 1 && b[0] != b'\n' {}
             break;
         }
         buf.push(b[0]);
     }
+    // SAFETY: `fd` is an open `/dev/tty` descriptor and `old` was populated by `tcgetattr`.
     unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &old) };
     eprintln!();
     if !ok || buf.len() < 4 {

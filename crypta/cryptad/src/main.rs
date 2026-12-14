@@ -52,6 +52,8 @@
 //! `atrium-cryptad ctl VERB [k=v ...]` sends one (with stdin as the file for
 //! `import`) and prints the answer.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod csr;
 mod fd;
 mod key;

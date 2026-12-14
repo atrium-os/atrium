@@ -4,6 +4,8 @@
 //! for the driver and UI sockets; the tests that need a refused uid name
 //! another one.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +24,7 @@ use sigillumd::label::{AppId, Label, Registry};
 use zeroize::Zeroizing;
 
 fn me() -> u32 {
+    // SAFETY: `getuid` takes no pointers and always succeeds.
     unsafe { libc::getuid() }
 }
 

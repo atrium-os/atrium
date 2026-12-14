@@ -14,6 +14,7 @@ use arcad::server::State;
 #[test]
 fn login_unlocks_and_logout_locks() {
     let d = tempfile::tempdir().unwrap();
+    // SAFETY: getuid has no preconditions and cannot fail.
     let me = unsafe { libc::getuid() };
     let resolver = Resolver {
         registry: d.path().join("registry"),

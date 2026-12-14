@@ -221,8 +221,8 @@ pub mod dev {
             let lb = info.owner_label.as_bytes();
             l.owner_label[..lb.len().min(31)].copy_from_slice(&lb[..lb.len().min(31)]);
             let r = self.ioctl(TKEY_LOAD, &mut l);
-            // SAFETY: plain bytes; volatile so the wipe is not elided.
             for b in l.key.iter_mut() {
+                // SAFETY: plain bytes; volatile so the wipe is not elided.
                 unsafe { std::ptr::write_volatile(b, 0) };
             }
             r
@@ -248,8 +248,8 @@ pub mod dev {
                 k_arca_bind: b.k_arca_bind,
                 flags: b.flags,
             };
-            // SAFETY: plain bytes; volatile wipe so kernel binding does not linger.
             for x in b.k_arca_bind.iter_mut() {
+                // SAFETY: plain bytes; volatile wipe so kernel binding does not linger.
                 unsafe { std::ptr::write_volatile(x, 0) };
             }
             Ok(res)
@@ -264,8 +264,8 @@ pub mod dev {
             };
             let res = self.ioctl(TKEY_FDE_EXPORT_ONCE, &mut ex);
             let mk = zeroize::Zeroizing::new(ex.fde_mk);
-            // SAFETY: plain bytes; volatile wipe so FDE_MK leaves stack frame.
             for x in ex.fde_mk.iter_mut() {
+                // SAFETY: plain bytes; volatile wipe so FDE_MK leaves stack frame.
                 unsafe { std::ptr::write_volatile(x, 0) };
             }
             res?;

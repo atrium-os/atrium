@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 //! fresco-renderer: one client connection's window renderer (F4b,
 //! docs/spec/fresco-f4-split.md; threat model §2.5.2).
 //!

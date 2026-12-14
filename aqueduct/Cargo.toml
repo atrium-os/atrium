@@ -17,3 +17,6 @@ atrium-fdpass = { path = "../atrium-fdpass" }
 
 [dev-dependencies]
 # unit tests use the std stuff that's already in the library
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

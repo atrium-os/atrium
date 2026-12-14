@@ -10,6 +10,7 @@
 //! are told apart by their uid (getpeereid), never by what they say.
 
 #![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod sock;
 

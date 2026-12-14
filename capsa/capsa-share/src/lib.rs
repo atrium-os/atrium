@@ -6,6 +6,8 @@
 //! node ids survive renames (a renamed folder's children are re-keyed with
 //! it).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod arca;
 pub mod cert;
 pub mod dialer;

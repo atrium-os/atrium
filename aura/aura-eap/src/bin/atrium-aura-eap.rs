@@ -11,6 +11,8 @@
 //! PEM, default /etc/ssl/cert.pem; opened before capability mode, read only
 //! for a profile that uses them)
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::VecDeque;
 use std::io::Read;
 use std::os::fd::FromRawFd;

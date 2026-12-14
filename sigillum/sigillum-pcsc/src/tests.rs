@@ -17,6 +17,7 @@ fn setup(card: impl FnMut(&[u8]) -> Vec<u8> + Send + 'static, present: bool) {
 
 fn ctx() -> Context {
     let mut c = 0;
+    // SAFETY: `c` is a valid writable `Context` out-pointer; reader state was installed by `setup`.
     assert_eq!(unsafe { SCardEstablishContext(2, core::ptr::null(), core::ptr::null(), &mut c) }, SCARD_S_SUCCESS);
     c
 }
@@ -30,6 +31,7 @@ fn list_connect_transmit_disconnect() {
     let _g = SERIAL.lock().unwrap();
     setup(|a: &[u8]| if a[1] == 0xA4 { vec![0x90, 0x00] } else { vec![0x6D, 0x00] }, true);
     let c = ctx();
+    // SAFETY: all pointers, buffer lengths, and C strings passed to `SCard*` are valid for the test scope.
     unsafe {
         // Size, then the multi-string.
         let mut n: Dword = 0;
@@ -88,6 +90,7 @@ fn unknown_reader_and_no_card() {
     let _g = SERIAL.lock().unwrap();
     setup(|_: &[u8]| vec![0x90, 0x00], false);
     let c = ctx();
+    // SAFETY: `other` and `name()` are NUL-terminated C strings and `h`/`p` are writable out-pointers.
     unsafe {
         let (mut h, mut p) = (0, 0);
         let other = std::ffi::CString::new("Some Other Reader 00 00").unwrap();
@@ -97,6 +100,7 @@ fn unknown_reader_and_no_card() {
     }
     uninstall();
     let mut c2 = 0;
+    // SAFETY: `c2` is a valid writable `Context` out-pointer.
     assert_eq!(unsafe { SCardEstablishContext(2, core::ptr::null(), core::ptr::null(), &mut c2) }, SCARD_E_NO_READERS_AVAILABLE);
 }
 
@@ -111,6 +115,7 @@ fn status_change() {
         ReaderState { reader: n.as_ptr(), user: core::ptr::null_mut(), current: 0, event: 0, atr_len: 0, atr: [0; 33] },
         ReaderState { reader: pnp.as_ptr(), user: core::ptr::null_mut(), current: 0, event: 0, atr_len: 0, atr: [0; 33] },
     ];
+    // SAFETY: `rs` is a live 2-element array whose `reader` pointers outlive the `SCardGetStatusChange` calls.
     unsafe {
         // Unaware: the present card is a change, with its ATR.
         assert_eq!(SCardGetStatusChange(c, 0, rs.as_mut_ptr(), 2), SCARD_S_SUCCESS);
@@ -122,6 +127,8 @@ fn status_change() {
         rs[1].current = rs[1].event;
         assert_eq!(SCardGetStatusChange(c, 600, rs.as_mut_ptr(), 2), SCARD_E_TIMEOUT);
         assert_eq!(rs[0].event & SCARD_STATE_CHANGED, 0);
+        // Zero reader states with a null pointer must not construct a slice from null.
+        assert_eq!(SCardGetStatusChange(c, 0, core::ptr::null_mut(), 0), SCARD_S_SUCCESS);
     }
     uninstall();
 }

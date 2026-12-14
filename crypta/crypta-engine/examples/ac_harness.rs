@@ -16,6 +16,8 @@
 //! `<kind>\n<user>\n<token>`), handed out once; `--sso` again queues
 //! the next sign-on's token.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{BufRead, BufReader, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixDatagram, UnixStream};

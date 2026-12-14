@@ -19,6 +19,8 @@
 //! A lost connection or a changed network reconnects with the session
 //! cookie and asks nobody; an ended session signs in again.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod gp;
 mod gp_esp;
 mod link;
@@ -701,10 +703,11 @@ fn sandbox() -> io::Result<()> {
 }
 
 fn main() {
-    // SAFETY: fds 0, 3 and 4 are what cryptad (through jaild) gave us, each
-    // owned once, here.
+    // SAFETY: fd 0 is the socket cryptad (through jaild) gave us, owned once here.
     let ctl_sock = unsafe { UnixStream::from_raw_fd(0) };
+    // SAFETY: fd 3 is the tun descriptor cryptad (through jaild) gave us, owned once here.
     let tun = unsafe { std::fs::File::from_raw_fd(3) };
+    // SAFETY: fd 4 is the secrets helper socket cryptad (through jaild) gave us, owned once here.
     let secrets_sock = unsafe { UnixStream::from_raw_fd(4) };
     let (st, globalprotect) = match engine::read::<ToEngine>(&mut &ctl_sock) {
         Ok(Some(ToEngine::StartAc(s))) => (s, None),

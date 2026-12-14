@@ -242,11 +242,13 @@ impl Table {
 
 fn random() -> [u8; 16] {
     let mut t = [0u8; 16];
-    // SAFETY: arc4random_buf fills exactly `len` bytes of the buffer.
     #[cfg(any(target_os = "freebsd", target_os = "macos"))]
-    unsafe {
-        libc::arc4random_buf(t.as_mut_ptr().cast(), t.len())
-    };
+    {
+        // SAFETY: arc4random_buf fills exactly `len` bytes of the buffer.
+        unsafe {
+            libc::arc4random_buf(t.as_mut_ptr().cast(), t.len())
+        };
+    }
     #[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
     {
         use std::io::Read;
@@ -583,7 +585,11 @@ fn uid_of(name: &str) -> Option<u32> {
     // SAFETY: getpwnam with a NUL-terminated name; the result is read at
     // once, before any other passwd call on this thread.
     let p = unsafe { libc::getpwnam(c.as_ptr()) };
-    (!p.is_null()).then(|| unsafe { (*p).pw_uid })
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: `p` is non-null from `getpwnam` above and read before any other passwd call.
+    Some(unsafe { (*p).pw_uid })
 }
 
 /// The window that has the keyboard: the focused one, else the topmost

@@ -120,19 +120,26 @@ unsafe fn bytes<'a>(p: *const u8, n: usize) -> &'a [u8] {
     if p.is_null() || n == 0 {
         &[]
     } else {
+        // SAFETY: caller guarantees `p` is valid for `n` readable bytes; non-null and non-zero checked above.
         unsafe { slice::from_raw_parts(p, n) }
     }
 }
 
 /// # Safety
-/// `p` is valid for `n` writable bytes.
+/// `p` is null or valid for `n` writable bytes.
 unsafe fn bytes_mut<'a>(p: *mut u8, n: usize) -> &'a mut [u8] {
-    unsafe { slice::from_raw_parts_mut(p, n) }
+    if p.is_null() || n == 0 {
+        &mut []
+    } else {
+        // SAFETY: caller guarantees `p` is valid for `n` writable bytes; non-null and non-zero checked above.
+        unsafe { slice::from_raw_parts_mut(p, n) }
+    }
 }
 
 /// # Safety
 /// `s` came from aura_rs_init and the radio lock is held.
 unsafe fn st<'a>(s: *mut c_void) -> &'a mut State {
+    // SAFETY: caller guarantees `s` points to an initialized `State` under the radio lock.
     unsafe { &mut *(s as *mut State) }
 }
 
@@ -158,6 +165,10 @@ pub unsafe extern "C" fn aura_rs_init(
     caps: *const CCaps,
     scratch: *mut u8,
 ) -> i32 {
+    if mem.is_null() || caps.is_null() || scratch.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: `caps` was checked non-null and points to a valid `CCaps` per C ABI contract.
     let c = unsafe { &*caps };
     let nchan = c.nchan as usize;
     if nchan > MAX_CHANNELS || c.mac[0] & 1 != 0 {
@@ -196,6 +207,10 @@ pub unsafe extern "C" fn aura_rs_init(
 /// `mem` came from aura_rs_init; not used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aura_rs_fini(mem: *mut c_void) {
+    if mem.is_null() {
+        return;
+    }
+    // SAFETY: `mem` came from `aura_rs_init` and is not used after this teardown.
     unsafe { ptr::drop_in_place(mem as *mut State) };
 }
 
@@ -222,11 +237,16 @@ pub unsafe extern "C" fn aura_rs_write(
     out_len: *mut usize,
     tx: *mut CTx,
 ) -> i32 {
+    // SAFETY: `mem` points to initialized `State` under the radio lock.
     let s = unsafe { st(mem) };
+    // SAFETY: `buf`/`len` is valid for reading per C ABI contract.
     let input = unsafe { bytes(buf, len) };
+    // SAFETY: `out`/`cap` is valid for writing per C ABI contract.
     let out = unsafe { bytes_mut(out, cap) };
+    // SAFETY: `tx` is non-null and writable per C ABI contract.
     let tx = unsafe { &mut *tx };
     tx.send = 0;
+    // SAFETY: `out_len` is non-null and writable per C ABI contract.
     unsafe { *out_len = 0 };
     let dir = match chan {
         0 => Direction::MlmeToKernel,
@@ -252,6 +272,7 @@ pub unsafe extern "C" fn aura_rs_write(
                 channels,
             });
             let n = reply(h.seq, &caps, out);
+            // SAFETY: `out_len` is non-null and writable per C ABI contract.
             unsafe { *out_len = n };
             return 0;
         }
@@ -282,6 +303,7 @@ pub unsafe extern "C" fn aura_rs_write(
         (_, _) => s.wlan.keys(&m),
     };
     let n = reply(h.seq, &Msg::Ack { status: -status }, out);
+    // SAFETY: `out_len` is non-null and writable per C ABI contract.
     unsafe { *out_len = n };
     0
 }
@@ -292,6 +314,7 @@ pub unsafe extern "C" fn aura_rs_write(
 /// Lock held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aura_rs_close(mem: *mut c_void, _chan: u32) {
+    // SAFETY: `mem` points to initialized `State` under the radio lock.
     let s = unsafe { st(mem) };
     if s.wlan.bss().is_some() {
         s.wlan.disassociated();
@@ -304,12 +327,15 @@ pub unsafe extern "C" fn aura_rs_close(mem: *mut c_void, _chan: u32) {
 /// `out` 6 writable bytes; lock held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aura_rs_mac(mem: *mut c_void, out: *mut u8) {
+    // SAFETY: `mem` points to initialized `State` under the radio lock.
     let m = (unsafe { st(mem) }).wlan.radio.mac;
+    // SAFETY: `out` is valid for 6 writable bytes per C ABI contract.
     unsafe { ptr::copy_nonoverlapping(m.as_ptr(), out, 6) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aura_rs_port_open(mem: *mut c_void) -> i32 {
+    // SAFETY: `mem` points to initialized `State` under the radio lock.
     (unsafe { st(mem) }).wlan.port_open() as i32
 }
 
@@ -327,13 +353,17 @@ pub unsafe extern "C" fn aura_rs_tx_hdr(
     prio: u8,
     tx: *mut CTx,
 ) -> i32 {
+    // SAFETY: `mem` points to initialized `State` under the radio lock.
     let s = unsafe { st(mem) };
     let mut d = [0u8; 6];
     let mut sa = [0u8; 6];
+    // SAFETY: `dst` and `src` are valid for 6 readable bytes per C ABI contract.
     d.copy_from_slice(unsafe { bytes(dst, 6) });
+    // SAFETY: `src` is valid for 6 readable bytes per C ABI contract.
     sa.copy_from_slice(unsafe { bytes(src, 6) });
     match s.wlan.tx_data(TxFrom::Stack, &d, &sa, ethertype, prio) {
         Ok(t) => {
+            // SAFETY: `tx` is non-null and writable per C ABI contract.
             let tx = unsafe { &mut *tx };
             tx.hdr = t.bytes;
             tx.hdr_len = t.len as u8;
@@ -365,11 +395,20 @@ pub unsafe extern "C" fn aura_rs_rx_data(
     max: usize,
     n_out: *mut usize,
 ) -> i32 {
+    // SAFETY: `mem` points to initialized `State` under the radio lock.
     let s = unsafe { st(mem) };
+    // SAFETY: `frame`/`len` is valid for reading per C ABI contract.
     let f = unsafe { bytes(frame, len) };
+    // SAFETY: `info` is non-null and readable per C ABI contract.
     let i = unsafe { &*info };
     let info = RxInfo { decrypted: i.decrypted != 0, pn: i.pn, key_idx: i.key_idx };
-    let out = unsafe { slice::from_raw_parts_mut(out, max) };
+    let out = if out.is_null() || max == 0 {
+        &mut []
+    } else {
+        // SAFETY: `out` has `max` writable `CMsdu` entries per C ABI contract.
+        unsafe { slice::from_raw_parts_mut(out, max) }
+    };
+    // SAFETY: `n_out` is non-null and writable per C ABI contract.
     unsafe { *n_out = 0 };
     let rx = match s.wlan.rx_data(f, &info) {
         Ok(r) => r,
@@ -393,6 +432,7 @@ pub unsafe extern "C" fn aura_rs_rx_data(
         };
         n += 1;
     }
+    // SAFETY: `n_out` is non-null and writable per C ABI contract.
     unsafe { *n_out = n };
     0
 }
@@ -413,7 +453,9 @@ pub unsafe extern "C" fn aura_rs_enc_mgmt_rx(
     out: *mut u8,
     cap: usize,
 ) -> usize {
+    // SAFETY: `frame`/`len` is valid for reading per C ABI contract.
     let f = unsafe { bytes(frame, len) };
+    // SAFETY: `out`/`cap` is valid for writing per C ABI contract.
     let out = unsafe { bytes_mut(out, cap) };
     reply(0, &Msg::MgmtRx { freq, rssi, flags, tsf_us, frame: f }, out)
 }
@@ -431,8 +473,11 @@ pub unsafe extern "C" fn aura_rs_enc_eapol_rx(
     cap: usize,
 ) -> usize {
     let mut sa = [0u8; 6];
+    // SAFETY: `src` is valid for 6 readable bytes per C ABI contract.
     sa.copy_from_slice(unsafe { bytes(src, 6) });
+    // SAFETY: `body`/`len` is valid for reading per C ABI contract.
     let b = unsafe { bytes(body, len) };
+    // SAFETY: `out`/`cap` is valid for writing per C ABI contract.
     let out = unsafe { bytes_mut(out, cap) };
     reply(0, &Msg::EapolRx { src: sa, body: b }, out)
 }
@@ -445,7 +490,9 @@ pub unsafe extern "C" fn aura_rs_enc_eapol_rx(
 /// `msg`/`len` valid; lock held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aura_rs_event(mem: *mut c_void, msg: *const u8, len: usize) -> i32 {
+    // SAFETY: `mem` points to initialized `State` under the radio lock.
     let s = unsafe { st(mem) };
+    // SAFETY: `msg`/`len` is valid for reading per C ABI contract.
     let b = unsafe { bytes(msg, len) };
     let Ok((_, m)) = decode(b, Direction::KernelToMlme) else {
         return -1;
@@ -471,6 +518,10 @@ pub unsafe extern "C" fn aura_rs_event(mem: *mut c_void, msg: *const u8, len: us
 /// Size checks for the C mirrors (aura_wlan.c asserts the same numbers).
 #[unsafe(no_mangle)]
 pub extern "C" fn aura_rs_abi_sizes(caps: *mut usize, rxinfo: *mut usize, msdu: *mut usize, tx: *mut usize) {
+    if caps.is_null() || rxinfo.is_null() || msdu.is_null() || tx.is_null() {
+        return;
+    }
+    // SAFETY: all four output pointers were checked non-null and are writable `usize` slots per C ABI.
     unsafe {
         *caps = mem::size_of::<CCaps>();
         *rxinfo = mem::size_of::<CRxInfo>();

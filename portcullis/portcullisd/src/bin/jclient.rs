@@ -20,6 +20,8 @@
 //! person's policy and atrium-net, then jaild's epair in that table.
 //! Prints `fib=N epair_b app_addr host_addr` (fib=0: the host's table).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::process::ExitCode;
 
 use jaild::protocol::{
@@ -217,6 +219,7 @@ fn main() -> ExitCode {
 /// needs it in a binary. (jaild_client itself contains all the
 /// unsafe for the protocol.)
 fn unsafe_close(fd: i32) -> std::io::Result<()> {
+    // SAFETY: caller received ownership of `fd` from `jaild_client` and closes it once.
     #[allow(unsafe_code)]
     unsafe {
         if libc::close(fd) < 0 {

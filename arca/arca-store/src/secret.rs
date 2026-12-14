@@ -29,14 +29,22 @@ pub struct LockedBuf {
 
 // SAFETY: the mapping is owned exclusively by this value.
 unsafe impl Send for LockedBuf {}
+// SAFETY: shared references only expose read-only access to the owned mapping (no interior mutability).
 unsafe impl Sync for LockedBuf {}
 
 impl LockedBuf {
     /// A zero-filled buffer of `len` bytes. Fails if the memory can't be
     /// locked: Arca refuses to hold a secret in pageable memory.
     pub fn zeroed(len: usize) -> io::Result<LockedBuf> {
+        if len > isize::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "secret length exceeds isize::MAX"));
+        }
         let ps = page_size();
-        let map_len = len.max(1).div_ceil(ps) * ps;
+        let map_len = len
+            .max(1)
+            .div_ceil(ps)
+            .checked_mul(ps)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "secret mapping size overflow"))?;
         // SAFETY: anonymous private mapping, checked below.
         let p = unsafe {
             libc::mmap(
@@ -54,14 +62,17 @@ impl LockedBuf {
         // SAFETY: p..p+map_len is the mapping we just made.
         if unsafe { libc::mlock(p, map_len) } != 0 {
             let e = io::Error::last_os_error();
+            // SAFETY: p..p+map_len is the mapping we just created and are discarding after mlock failed.
             unsafe { libc::munmap(p, map_len) };
             return Err(e);
         }
         #[cfg(target_os = "linux")]
+        // SAFETY: p..p+map_len is our live mapping.
         unsafe {
             libc::madvise(p, map_len, libc::MADV_DONTDUMP);
         }
         #[cfg(target_os = "freebsd")]
+        // SAFETY: p..p+map_len is our live mapping.
         unsafe {
             libc::madvise(p, map_len, libc::MADV_NOCORE);
         }
@@ -151,12 +162,14 @@ pub fn harden_process() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     #[cfg(target_os = "linux")]
+    // SAFETY: PR_SET_DUMPABLE with 0 disables core dumps for the calling process.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
     #[cfg(target_os = "freebsd")]
     {
         let mut v: libc::c_int = libc::PROC_TRACE_CTL_DISABLE;
+        // SAFETY: P_PID 0 targets the calling process with a valid c_int pointer for PROC_TRACE_CTL.
         if unsafe {
             libc::procctl(libc::P_PID, 0, libc::PROC_TRACE_CTL, &mut v as *mut _ as *mut libc::c_void)
         } != 0
@@ -184,5 +197,11 @@ mod tests {
     fn random_is_not_zero() {
         let b = LockedBuf::random(32).unwrap();
         assert!(b.as_ref().iter().any(|&x| x != 0));
+    }
+
+    #[test]
+    fn zeroed_rejects_oversized_length() {
+        assert!(LockedBuf::zeroed(usize::MAX).is_err());
+        assert!(LockedBuf::zeroed(isize::MAX as usize + 1).is_err());
     }
 }

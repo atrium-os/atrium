@@ -97,3 +97,72 @@ impl<'a> Reader<'a> {
         if self.b.is_empty() { Ok(()) } else { Err(Error::Corrupt("trailing bytes")) }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_reader_bytes_and_str_bounded() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let cap: usize = kani::any();
+
+        let mut r = Reader::new(&buf[..len]);
+        let init_rem = r.remaining();
+        match r.bytes(cap) {
+            Ok(out) => {
+                assert!(out.len() <= cap);
+                assert!(out.len() <= init_rem);
+                assert_eq!(r.remaining(), init_rem - 4 - out.len());
+            }
+            Err(_) => {
+                assert!(r.remaining() <= init_rem);
+            }
+        }
+
+        let mut rs = Reader::new(&buf[..len]);
+        let init_rem_s = rs.remaining();
+        match rs.str(cap) {
+            Ok(s) => {
+                assert!(s.len() <= cap);
+                assert!(s.len() <= init_rem_s);
+                assert_eq!(rs.remaining(), init_rem_s - 4 - s.len());
+            }
+            Err(_) => {
+                assert!(rs.remaining() <= init_rem_s);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn prove_writer_reader_roundtrip() {
+        let v8: u8 = kani::any();
+        let v16: u16 = kani::any();
+        let v32: u32 = kani::any();
+        let v64: u64 = kani::any();
+        let slice_buf: [u8; 16] = kani::any();
+        let slice_len: usize = kani::any();
+        kani::assume(slice_len <= slice_buf.len());
+        let slice = &slice_buf[..slice_len];
+
+        let mut w = Writer::new();
+        w.u8(v8);
+        w.u16(v16);
+        w.u32(v32);
+        w.u64(v64);
+        w.bytes(slice);
+
+        let mut r = Reader::new(&w.buf);
+        assert_eq!(r.u8().expect("u8 roundtrip"), v8);
+        assert_eq!(r.u16().expect("u16 roundtrip"), v16);
+        assert_eq!(r.u32().expect("u32 roundtrip"), v32);
+        assert_eq!(r.u64().expect("u64 roundtrip"), v64);
+        assert_eq!(r.bytes(slice_buf.len()).expect("bytes roundtrip"), slice);
+        assert_eq!(r.remaining(), 0);
+        assert!(r.end().is_ok());
+    }
+}

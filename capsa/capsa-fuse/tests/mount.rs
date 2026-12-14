@@ -132,7 +132,9 @@ fn fat32_through_the_kernel() {
     assert_eq!(std::fs::read(p("documents/GREETING.TXT")).unwrap(), b"HELLO, wor");
     // statvfs sees the volume.
     let c = CString::new(m_dir.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `libc::statvfs` is a plain C struct; zero-initialization is valid before filling.
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `s` is a valid writable `statvfs`.
     assert_eq!(unsafe { libc::statvfs(c.as_ptr(), &mut s) }, 0);
     assert!(s.f_blocks > 0 && s.f_bfree < s.f_blocks);
     m.unmount().unwrap();

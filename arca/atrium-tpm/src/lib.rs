@@ -1,5 +1,7 @@
 //! Pure-Rust TPM 2.0 client and probe library for Atrium (`docs/spec/tpm-boot.md`).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod boot;
 pub mod client;
 pub mod crypto;

@@ -10,6 +10,8 @@
 //!
 //!   atrium-crypta-ctl [--ctl PATH] [--dir DIR] [--uid N] [--capsicum] [-v]
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;

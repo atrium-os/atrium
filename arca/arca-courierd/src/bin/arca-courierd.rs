@@ -14,6 +14,8 @@
 //!                            the one app that may ask for web couriers
 //!   ARCA_COURIERD_GRANT_PRIVATE_NETWORK=1   tests only: couriers may reach LAN addresses
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(not(target_os = "freebsd"))]
 fn main() -> std::process::ExitCode {
     eprintln!("arca-courierd: jails are FreeBSD's");

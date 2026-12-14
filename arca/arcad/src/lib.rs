@@ -12,6 +12,8 @@
 //! granted it (app-held, §4.3). Couriers (A1) and the web profile (A2) come
 //! next.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod client;
 pub mod cookie;
 pub mod courier;

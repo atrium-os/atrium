@@ -11,6 +11,8 @@
 //!   FRESCO_SOCKET         [fresco-client's default]
 //!   FRESCO_ACTIVATION     [/var/run/atrium/fresco-activation.sock]
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -38,6 +40,7 @@ fn harden() -> std::io::Result<()> {
     #[cfg(target_os = "freebsd")]
     {
         let mut arg: libc::c_int = libc::PROC_TRACE_CTL_DISABLE;
+        // SAFETY: `arg` is a valid writable `c_int` for `PROC_TRACE_CTL` on the current process (`P_PID`, 0).
         if unsafe { libc::procctl(libc::P_PID, 0, libc::PROC_TRACE_CTL, &mut arg as *mut _ as *mut libc::c_void) } != 0 {
             return Err(std::io::Error::last_os_error());
         }

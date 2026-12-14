@@ -231,6 +231,7 @@ mod ffi {
     use std::time::Duration;
 
     pub fn kqueue() -> io::Result<i32> {
+        // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
         let fd = unsafe { libc::kqueue() };
         if fd < 0 { return Err(io::Error::last_os_error()); }
         Ok(fd)
@@ -246,6 +247,7 @@ mod ffi {
             udata:  udata as *mut libc::c_void,
             ext:    [0; 4],
         };
+        // SAFETY: `ev` is an initialized `kevent` on the stack; `kevent` reads 1 entry.
         let rc = unsafe {
             libc::kevent(kq, &mut ev as *mut _, 1, ptr::null_mut(), 0, ptr::null())
         };
@@ -265,7 +267,9 @@ mod ffi {
                 &ts_buf as *const _
             }
         };
+        // SAFETY: `libc::kevent` is a C POD struct; zero-initialization is valid.
         let mut out: [libc::kevent; 4] = unsafe { std::mem::zeroed() };
+        // SAFETY: `out` holds 4 `kevent` slots and `ts_ptr` is either null or a live `timespec`.
         let n = unsafe {
             libc::kevent(kq, ptr::null_mut(), 0,
                 out.as_mut_ptr(), out.len() as i32, ts_ptr)
@@ -283,6 +287,7 @@ mod ffi {
     }
 
     pub fn close_fd(fd: i32) -> io::Result<()> {
+        // SAFETY: caller passes an owned kqueue fd to close once.
         let rc = unsafe { libc::close(fd) };
         if rc < 0 { return Err(io::Error::last_os_error()); }
         Ok(())

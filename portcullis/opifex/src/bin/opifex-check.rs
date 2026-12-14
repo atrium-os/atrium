@@ -7,6 +7,8 @@
 //!
 //! usage: opifex-check unpack <size> --into <dir> [--uid UID] [--no-sandbox]
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::path::Path;
 
 const OPIFEX_UID: u32 = 65041;

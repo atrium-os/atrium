@@ -62,21 +62,28 @@ extern "C" fn converse(
         return PAM_CONV_ERR;
     }
     let n = num_msg as usize;
+    // SAFETY: `n > 0`; `calloc` allocates `n` zero-initialized `PamResponse` slots freed by PAM.
     let responses = unsafe { libc::calloc(n, std::mem::size_of::<PamResponse>()) as *mut PamResponse };
     if responses.is_null() {
         return PAM_BUF_ERR;
     }
     let password = appdata as *const c_char;
     for i in 0..n {
+        // SAFETY: PAM guarantees `msg` points to an array of `n` `PamMessage` pointers.
         let m = unsafe { *msg.add(i) };
+        // SAFETY: `responses` holds `n` allocated `PamResponse` slots.
         let r = unsafe { &mut *responses.add(i) };
         r.resp_retcode = 0;
-        r.resp = if !m.is_null() && unsafe { (*m).msg_style } == PAM_PROMPT_ECHO_OFF {
+        // SAFETY: `m` was checked non-null and points to a valid `PamMessage` from PAM.
+        let echo_off = !m.is_null() && unsafe { (*m).msg_style } == PAM_PROMPT_ECHO_OFF;
+        r.resp = if echo_off {
+            // SAFETY: `password` is a NUL-terminated `CString` from `authenticate`; PAM frees the `strdup` copy.
             unsafe { libc::strdup(password) }
         } else {
             ptr::null_mut()
         };
     }
+    // SAFETY: `resp` was checked non-null and receives the allocated response array.
     unsafe { *resp = responses };
     PAM_SUCCESS
 }
@@ -91,12 +98,16 @@ pub fn authenticate(service: &str, user: &str, password: &str) -> Result<(), Str
     let conv = PamConv { conv: converse, appdata_ptr: pw.as_ptr() as *mut c_void };
     let mut pamh: *mut PamHandle = ptr::null_mut();
 
+    // SAFETY: `svc`, `usr`, and `pw` stay alive until after `pam_end`; `conv` and `pamh` are valid locals.
     let rc = unsafe { pam_start(svc.as_ptr(), usr.as_ptr(), &conv, &mut pamh) };
     if rc != PAM_SUCCESS || pamh.is_null() {
         return Err(format!("pam_start failed ({rc})"));
     }
+    // SAFETY: `pamh` is an initialized PAM handle from `pam_start` and `pw` remains live.
     let auth = unsafe { pam_authenticate(pamh, 0) };
+    // SAFETY: `pamh` is an initialized PAM handle; `pam_acct_mgmt` checks account validity.
     let acct = if auth == PAM_SUCCESS { unsafe { pam_acct_mgmt(pamh, 0) } } else { auth };
+    // SAFETY: `pamh` is always ended once after `pam_start` succeeds.
     unsafe { pam_end(pamh, acct) };
 
     if auth != PAM_SUCCESS {

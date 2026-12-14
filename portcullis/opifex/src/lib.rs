@@ -1,6 +1,8 @@
 //! Opifex, Atrium's package system (docs/spec/opifex.md). The library behind
 //! the `opifex` CLI, `opifexd` and the `opifex-check` worker.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod advisory;
 pub mod app;
 pub mod archive;

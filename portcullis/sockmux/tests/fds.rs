@@ -3,6 +3,8 @@
 //! descriptors belong to the frame they were sent with, they are bounded,
 //! they are never silently dropped, and none can leak into a child.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -20,6 +22,8 @@ fn frame(body: &[u8]) -> Vec<u8> {
 /// One sendmsg: `data` plus `fds` as SCM_RIGHTS — how a client sends a
 /// request with its descriptors.
 fn send_with_fds(s: &UnixStream, data: &[u8], fds: &[RawFd]) {
+    // SAFETY: `iov` points to `data` and `msg.msg_control` points to `cbuf`
+    // sized for `fds.len()` `SCM_RIGHTS` descriptors; all remain live across `sendmsg`.
     unsafe {
         let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
         let space = libc::CMSG_SPACE((fds.len() * 4) as u32) as usize;
@@ -124,6 +128,7 @@ fn received_descriptors_are_close_on_exec() {
     send_with_fds(&client, &frame(b"x"), &[p.as_raw_fd()]);
     s.fill().unwrap();
     let (_, fds) = s.take_frame_with_fds().unwrap().unwrap();
+    // SAFETY: `fds[0]` is a live `OwnedFd`; `F_GETFD` only queries its flags.
     let flags = unsafe { libc::fcntl(fds[0].as_raw_fd(), libc::F_GETFD) };
     assert!(flags & libc::FD_CLOEXEC != 0, "received fd is inheritable");
 }

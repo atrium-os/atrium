@@ -20,6 +20,8 @@
 //! `window-management`; every session app runs as the human; ostiarius only ever
 //! *requests* (no exec path here).
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 

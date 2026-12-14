@@ -8,6 +8,8 @@
 //! usage: aura-mlme [-v] [--dev /dev/aura/ctl0] [--sock PATH] [--keys PATH]
 //!                  [--ctl-uid UID] [--capsicum]
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use aura_ipc::sock::{self, Conn};
 use aura_ipc::{Got, Line};
 use aura_mlme::sta::{Out, Req, Station};

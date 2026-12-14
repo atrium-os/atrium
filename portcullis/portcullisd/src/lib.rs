@@ -8,6 +8,7 @@
 //! gets migrated to `jaild_client` over the course of Phase 4.
 
 #![deny(unsafe_code)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 /// Boot order: `after` edges, classes, held dependents (fast-boot.md §6).
 pub mod boot_graph;

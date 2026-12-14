@@ -56,10 +56,12 @@ pub fn tessera_set_quota(path: &Path, limit_bytes: u64) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let mut lim = limit_bytes;
+    // SAFETY: `fd` is an open directory fd and `lim` is a live `u64` matching `_IOW('T', 1, uint64_t)`.
     let rc = unsafe {
         libc::ioctl(fd, TESSERA_IOC_QUOTA_SET, &mut lim as *mut u64)
     };
     let err = io::Error::last_os_error();
+    // SAFETY: `fd` is owned here and closed exactly once.
     unsafe { libc::close(fd) };
     if rc != 0 {
         return Err(err);
@@ -97,10 +99,12 @@ pub fn tessera_set_dedup_policy(path: &Path, policy: u64) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let mut pol = policy;
+    // SAFETY: `fd` is an open directory fd and `pol` is a live `u64` matching `_IOW('T', 3, uint64_t)`.
     let rc = unsafe {
         libc::ioctl(fd, TESSERA_IOC_DEDUP_POLICY, &mut pol as *mut u64)
     };
     let err = io::Error::last_os_error();
+    // SAFETY: `fd` is owned here and closed exactly once.
     unsafe { libc::close(fd) };
     if rc != 0 {
         return Err(err);
@@ -136,8 +140,10 @@ pub fn tessera_detach_quota_domain(path: &Path) -> io::Result<()> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` is an open directory fd and `_IO('T', 5)` takes no argument.
     let rc = unsafe { libc::ioctl(fd, TESSERA_IOC_QUOTA_DETACH) };
     let err = io::Error::last_os_error();
+    // SAFETY: `fd` is owned here and closed exactly once.
     unsafe { libc::close(fd) };
     if rc != 0 {
         return Err(err);
@@ -219,8 +225,10 @@ fn dir_ioctl<T>(path: &Path, cmd: u64, arg: &mut T) -> io::Result<()> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` is an open directory fd and `arg` points to a live `#[repr(C)]` struct matching `cmd`.
     let rc = unsafe { libc::ioctl(fd, cmd as libc::c_ulong, arg as *mut T) };
     let err = io::Error::last_os_error();
+    // SAFETY: `fd` is owned here and closed exactly once.
     unsafe { libc::close(fd) };
     if rc != 0 {
         return Err(err);
@@ -325,6 +333,7 @@ pub fn mounts_under(dir: &Path) -> bool {
     if n <= 0 {
         return false;
     }
+    // SAFETY: `libc::statfs` is a C POD struct; zero-initialization is valid before `getfsstat` fills it.
     let mut v: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; n as usize + 8];
     let size = (v.len() * std::mem::size_of::<libc::statfs>()) as libc::c_long;
     // SAFETY: v holds `size` bytes of statfs records.
@@ -335,7 +344,8 @@ pub fn mounts_under(dir: &Path) -> bool {
     let s = |b: &[libc::c_char]| -> std::path::PathBuf {
         std::path::PathBuf::from(b.iter().take_while(|&&c| c != 0).map(|&c| c as u8 as char).collect::<String>())
     };
-    v[..n as usize].iter().any(|f| s(&f.f_mntonname).starts_with(dir) || s(&f.f_mntfromname).starts_with(dir))
+    let count = (n as usize).min(v.len());
+    v[..count].iter().any(|f| s(&f.f_mntonname).starts_with(dir) || s(&f.f_mntfromname).starts_with(dir))
 }
 
 #[cfg(not(target_os = "freebsd"))]
@@ -357,9 +367,11 @@ pub fn copy_origin(from: &std::fs::File, to: &std::fs::File) -> io::Result<()> {
         let e = io::Error::last_os_error();
         return if e.raw_os_error() == Some(libc::ENOATTR) { Ok(()) } else { Err(e) };
     }
+    let len = (n as usize).min(buf.len());
+    // SAFETY: `to` is an open file descriptor, `name` is NUL-terminated, and `buf[..len]` is valid initialized memory.
     let r = unsafe {
         libc::extattr_set_fd(to.as_raw_fd(), libc::EXTATTR_NAMESPACE_USER,
-            name.as_ptr(), buf.as_ptr().cast(), n as usize)
+            name.as_ptr(), buf.as_ptr().cast(), len)
     };
     if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }

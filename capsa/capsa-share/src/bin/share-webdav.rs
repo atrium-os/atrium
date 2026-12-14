@@ -26,6 +26,8 @@
 //! or not and why, the key's fingerprint, names and expiry) and stops
 //! before anything is sent. Exit status 3: the pinned key changed.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -276,8 +278,8 @@ fn main() -> ExitCode {
     };
     http.set_basic(&a.user, &pw);
     drop(pw);
-    // SAFETY: best effort; the credential's pages stay out of swap.
     #[cfg(target_os = "freebsd")]
+    // SAFETY: best effort; the credential's pages stay out of swap.
     unsafe {
         libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE);
     }
