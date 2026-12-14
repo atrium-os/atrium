@@ -9,3 +9,6 @@ description = "Capsa: FAT12/16/32 (and exFAT) for removable media, read by a jai
 [dependencies]
 
 [dev-dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -66,3 +66,45 @@ mod tests {
         assert_eq!(Prefix4::parse("1.2.3/8"), None);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn prove_prefix4_parse_no_panic_and_canonical() {
+        let raw: [u8; 5] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if let Some(p) = Prefix4::parse(s) {
+            assert!(p.len <= 32);
+            assert_eq!(u32::from(p.addr) & !mask(p.len), 0);
+            assert!(p.contains(p.addr));
+            assert!(p.covers(&p));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_prefix4_new_bounds_and_relations() {
+        let addr = Ipv4Addr::from(kani::any::<u32>());
+        let len: u8 = kani::any();
+        let res = Prefix4::new(addr, len);
+        if len > 32 {
+            assert!(res.is_none());
+        } else {
+            let p = res.expect("len <= 32 must succeed");
+            assert_eq!(p.len, len);
+            assert_eq!(u32::from(p.addr) & !mask(len), 0);
+            assert!(p.contains(addr));
+            assert!(p.contains(p.addr));
+            assert!(p.covers(&p));
+            assert!(p.overlaps(&p));
+        }
+    }
+}

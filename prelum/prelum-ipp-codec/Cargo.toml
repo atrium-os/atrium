@@ -10,3 +10,6 @@ serde = { version = "1", features = ["derive"], optional = true }
 
 [dev-dependencies]
 prelum-raster = { path = "../prelum-raster" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

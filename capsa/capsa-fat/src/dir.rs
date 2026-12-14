@@ -65,19 +65,24 @@ pub fn name_ok(n: &str) -> bool {
 
 /// The 8.3 name as text, with NT's lowercase bits (0x08 base, 0x10 ext).
 pub fn short_name(raw: &[u8; 11], nt: u8) -> String {
-    let mut base: Vec<u8> = raw[..8].to_vec();
+    let mut base = [0u8; 8];
+    base.copy_from_slice(&raw[..8]);
     if base[0] == 0x05 {
         base[0] = 0xE5;
     }
     let base = trim(&base);
     let ext = trim(&raw[8..]);
-    let conv = |s: &[u8], lower: bool| -> String {
-        s.iter().map(|&b| if lower { oem(b).to_ascii_lowercase() } else { oem(b) }).collect()
-    };
-    let mut s = conv(base, nt & 0x08 != 0);
+    let mut s = String::with_capacity(base.len() * 3 + 1 + ext.len() * 3);
+    for &b in base {
+        let c = oem(b);
+        s.push(if nt & 0x08 != 0 { c.to_ascii_lowercase() } else { c });
+    }
     if !ext.is_empty() {
         s.push('.');
-        s.push_str(&conv(ext, nt & 0x10 != 0));
+        for &b in ext {
+            let c = oem(b);
+            s.push(if nt & 0x10 != 0 { c.to_ascii_lowercase() } else { c });
+        }
     }
     s
 }
@@ -89,12 +94,19 @@ fn trim(b: &[u8]) -> &[u8] {
 
 /// The volume label from a boot sector or a label entry.
 pub fn label(raw: &[u8]) -> Option<String> {
-    let t: String = trim(raw).iter().map(|&b| oem(b)).collect();
-    (!t.is_empty() && t != "NO NAME").then_some(t)
+    let trimmed = trim(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut t = String::with_capacity(trimmed.len() * 3);
+    for &b in trimmed {
+        t.push(oem(b));
+    }
+    (t != "NO NAME").then_some(t)
 }
 
 pub fn checksum(short: &[u8; 11]) -> u8 {
-    short.iter().fold(0u8, |s, &b| (s >> 1 | s << 7).wrapping_add(b))
+    short.iter().fold(0u8, |s, &b| s.rotate_right(1).wrapping_add(b))
 }
 
 /// The 13 UTF-16 units of one LFN slot.
@@ -130,6 +142,28 @@ pub enum Slot {
 }
 
 impl Assembler {
+    fn step_lfn(&mut self, index: u32, first: u8, e: &[u8]) {
+        let ord = first & 0x1F;
+        if first & 0x40 != 0 {
+            // The last part comes first and says how many there are.
+            if ord == 0 || ord > 20 {
+                self.parts.clear();
+                self.skipped += 1;
+                return;
+            }
+            self.parts = vec![[0u16; 13]; usize::from(ord)];
+            self.expect = ord;
+            self.sum = e[13];
+            self.start = index;
+        } else if self.parts.is_empty() || ord == 0 || ord != self.expect || e[13] != self.sum {
+            self.parts.clear();
+            self.skipped += 1;
+            return;
+        }
+        self.parts[usize::from(ord) - 1] = lfn_units(e);
+        self.expect = ord - 1;
+    }
+
     pub fn feed(&mut self, dir: crate::DirRef, index: u32, e: &[u8]) -> Slot {
         if e.len() < 32 {
             return Slot::End;
@@ -144,25 +178,7 @@ impl Assembler {
         }
         let attr = e[11];
         if attr & 0x3F == ATTR_LFN {
-            let ord = first & 0x1F;
-            if first & 0x40 != 0 {
-                // The last part comes first and says how many there are.
-                if ord == 0 || ord > 20 {
-                    self.parts.clear();
-                    self.skipped += 1;
-                    return Slot::Other;
-                }
-                self.parts = vec![[0u16; 13]; usize::from(ord)];
-                self.expect = ord;
-                self.sum = e[13];
-                self.start = index;
-            } else if self.parts.is_empty() || ord == 0 || ord != self.expect || e[13] != self.sum {
-                self.parts.clear();
-                self.skipped += 1;
-                return Slot::Other;
-            }
-            self.parts[usize::from(ord) - 1] = lfn_units(e);
-            self.expect = ord - 1;
+            self.step_lfn(index, first, e);
             return Slot::Other;
         }
         let mut short = [0u8; 11];
@@ -195,21 +211,26 @@ impl Assembler {
     }
 }
 
-fn decode_lfn(parts: &[[u16; 13]]) -> Option<String> {
-    let mut units: Vec<u16> = parts.iter().flatten().copied().collect();
-    if let Some(p) = units.iter().position(|&u| u == 0) {
+fn lfn_validate_units(units: &[u16]) -> Option<&[u16]> {
+    let trimmed = if let Some(p) = units.iter().position(|&u| u == 0) {
         // After the NUL only 0xFFFF padding is allowed.
         if units[p + 1..].iter().any(|&u| u != 0xFFFF) {
             return None;
         }
-        units.truncate(p);
-    } else if units.iter().any(|&u| u == 0xFFFF) {
+        &units[..p]
+    } else {
+        units
+    };
+    if trimmed.is_empty() || trimmed.len() > 255 || trimmed.contains(&0xFFFF) {
         return None;
     }
-    if units.is_empty() || units.len() > 255 {
-        return None;
-    }
-    String::from_utf16(&units).ok()
+    Some(trimmed)
+}
+
+fn decode_lfn(parts: &[[u16; 13]]) -> Option<String> {
+    let units: Vec<u16> = parts.iter().flatten().copied().collect();
+    let trimmed = lfn_validate_units(&units)?;
+    String::from_utf16(trimmed).ok()
 }
 
 #[cfg(test)]
@@ -226,5 +247,70 @@ mod tests {
             assert!(!name_ok(bad), "{bad:?}");
         }
         assert_eq!(checksum(b"README  TXT"), checksum(b"README  TXT"));
+    }
+
+    #[test]
+    fn lfn_rejects_ffff_before_nul() {
+        let units = [b'a' as u16, 0xFFFF, 0x0000, 0xFFFF];
+        assert!(lfn_validate_units(&units).is_none());
+        let ok_units = [b'a' as u16, b'b' as u16, 0x0000, 0xFFFF];
+        assert_eq!(lfn_validate_units(&ok_units), Some(&[b'a' as u16, b'b' as u16][..]));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn prove_dir_oem_trim_checksum_and_lfn_units() {
+        let b: u8 = kani::any();
+        let _ = oem(b);
+
+        let raw: [u8; 11] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let t = trim(&raw[..len]);
+        assert!(t.len() <= len);
+        if let Some(&last) = t.last() {
+            assert_ne!(last, b' ');
+        }
+        let _ = checksum(&raw);
+
+        let slot: [u8; 32] = kani::any();
+        let slen: usize = kani::any();
+        kani::assume(slen <= slot.len());
+        let _ = lfn_units(&slot[..slen]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn prove_dir_step_lfn_no_panic_and_bounds() {
+        let mut a = Assembler::default();
+        let s0: [u8; 32] = kani::any();
+        let s1: [u8; 32] = kani::any();
+
+        for (idx, slot) in [s0, s1].into_iter().enumerate() {
+            a.step_lfn(idx as u32, slot[0], &slot);
+            assert!(a.parts.len() <= 20);
+            if !a.parts.is_empty() {
+                assert!(usize::from(a.expect) < a.parts.len());
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_dir_lfn_validate_units_no_panic_and_bounds() {
+        let units: [u16; 8] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= units.len());
+        if let Some(trimmed) = lfn_validate_units(&units[..n]) {
+            assert!(!trimmed.is_empty());
+            assert!(trimmed.len() <= n && trimmed.len() <= 255);
+            assert!(!trimmed.contains(&0));
+            assert!(!trimmed.contains(&0xFFFF));
+        }
     }
 }

@@ -325,20 +325,21 @@ hand-written special case is a place the next check can be forgotten.
 its library has 101 `unwrap`/`expect` outside tests. A panic aborts the host
 app.
 
-**Fixed (`227919bc7`, `8af6dbe5d`, Wave 2 `ff4984bf5`, Wave 3 `da0cf433d`, Wave 4):**
+**Fixed (`227919bc7`, `8af6dbe5d`, Wave 2 `ff4984bf5`, Wave 3 `da0cf433d`, Wave 4 `502d343f4`, Wave 5):**
 
 - `#![deny(clippy::undocumented_unsafe_blocks)]` (or `#![forbid(unsafe_code)]`)
-  is now enforced across every first-party crate in the tree except
-  `atrium-vk-icd` (covering kernel decoders, `portcullis/` workspace,
-  `hospes/` workspace, `atrium-tessera/rs/` workspace, `atrium-net/` workspace,
-  `arca/`, `sigillum`, `crypta`, `aura`, `capsa`, `libatrium`, `lyra*`,
-  `choragus`, `stoa`, `vinculum`, `conditor`, `moderamen`, `memfed`, `memoryd`,
-  `praeco`, `scrinium`, `navigatord`, `navigator-*`, `dispensator`, `prelum*`,
-  `limen`, `aqueduct-gpu-host`, `frescod` + `fresco-*` + `carillon-*`,
-  `fenestra*`, `peregrinus-*`, `atrium-player/*`, `forum-wm`, `tactus`,
-  `curia`, `artifex/app`, `mail/*`, `officina-convert`, `atrium-{calendar,sheets,slides,write}`,
-  and supporting SDK/UI crates; regression-tested bounds/null/TOCTOU/reentrancy
-  fixes landed alongside).
+  is now enforced across **100% of first-party Rust crates** in the tree —
+  covering kernel decoders, `portcullis/` workspace, `hospes/` workspace,
+  `atrium-tessera/rs/` workspace, `atrium-net/` workspace, `arca/`, `sigillum`,
+  `crypta/`, `aura`, `capsa`, `libatrium`, `lyra*`, `choragus`, `stoa`,
+  `vinculum`, `conditor`, `moderamen`, `memfed`, `memoryd`, `praeco`,
+  `scrinium`, `navigatord`, `navigator-*`, `dispensator`, `prelum*`, `limen`,
+  `aqueduct-gpu-host`, `frescod` + `fresco-*` + `carillon-*`, `fenestra*`,
+  `peregrinus-*`, `atrium-player/*`, `forum-wm`, `tactus`, `curia`,
+  `artifex/app`, `mail/*`, `officina-convert`, `atrium-{calendar,sheets,slides,write}`,
+  supporting SDK/UI crates, and `atrium-vk-icd` (all 89 previously
+  undocumented production `unsafe` blocks documented, plus unaligned
+  `pCode`/`pIdentifier` & `isize::MAX` stride overflow fixes).
 - `atrium-gpu-app` (`atrium_gir::Function` RT fields), `frescod` /
   `carillon-guest` (`ImageCreatePayload.samples`), and `prelumd` (`RctlLimits`)
   struct drift resolved so `frescod --bins` and `prelumd` compile cleanly.
@@ -348,8 +349,7 @@ app.
 
 **Open:**
 
-- Enable `clippy::undocumented_unsafe_blocks` on `atrium-vk-icd`'s `unsafe`
-  blocks (plus vendored `external/qemu-build/rust/*` if desired).
+- None for first-party code (`external/qemu-build/rust/*` third-party glue left outside scope).
 
 ### M6. One 36,480-line C file in the kernel
 

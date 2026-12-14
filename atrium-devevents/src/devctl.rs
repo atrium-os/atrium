@@ -81,80 +81,149 @@ fn key_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= MAX_KEY && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
+struct ScannedField<'a> {
+    key: &'a str,
+    v0: usize,
+    v1: usize,
+    quoted: bool,
+    next_i: usize,
+}
+
+fn scan_field(s: &str, mut i: usize) -> Option<Option<ScannedField<'_>>> {
+    let b = s.as_bytes();
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    if i == b.len() {
+        return Some(None);
+    }
+    let k0 = i;
+    while i < b.len() && b[i] != b'=' && b[i] != b' ' {
+        i += 1;
+    }
+    let key = &s[k0..i];
+    if !key_ok(key) {
+        return None;
+    }
+    if i < b.len() && b[i] == b'=' {
+        i += 1;
+        if i < b.len() && b[i] == b'"' {
+            i += 1;
+            let v0 = i;
+            let mut val_len = 0usize;
+            let mut has_escape = false;
+            loop {
+                if i == b.len() {
+                    return None; // unterminated quote
+                }
+                match b[i] {
+                    b'"' => {
+                        let v1 = i;
+                        i += 1;
+                        if i < b.len() && b[i] != b' ' {
+                            return None;
+                        }
+                        return Some(Some(ScannedField { key, v0, v1, quoted: has_escape, next_i: i }));
+                    }
+                    b'\\' if i + 1 < b.len() => {
+                        has_escape = true;
+                        val_len += if b[i + 1] < 0x80 { 1 } else { 2 };
+                        i += 2;
+                    }
+                    c => {
+                        val_len += if c < 0x80 { 1 } else { 2 };
+                        i += 1;
+                    }
+                }
+                if val_len > MAX_VALUE {
+                    return None;
+                }
+            }
+        } else {
+            let v0 = i;
+            while i < b.len() && b[i] != b' ' {
+                i += 1;
+            }
+            if i - v0 > MAX_VALUE {
+                return None;
+            }
+            return Some(Some(ScannedField { key, v0, v1: i, quoted: false, next_i: i }));
+        }
+    }
+    Some(Some(ScannedField { key, v0: i, v1: i, quoted: false, next_i: i }))
+}
+
+fn unescape_quoted(b: &[u8]) -> Option<String> {
+    let mut val = String::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            val.push(b[i + 1] as char);
+            i += 2;
+        } else {
+            val.push(b[i] as char);
+            i += 1;
+        }
+        if val.len() > MAX_VALUE {
+            return None;
+        }
+    }
+    Some(val)
+}
+
 /// `k=v k="quoted v" ...`. `None` on anything malformed or over a bound.
 pub fn parse_fields(s: &str) -> Option<Fields> {
     let b = s.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
-    loop {
-        while i < b.len() && b[i] == b' ' {
-            i += 1;
-        }
-        if i == b.len() {
-            return Some(Fields(out));
-        }
+    while let Some(f) = scan_field(s, i)? {
         if out.len() == MAX_FIELDS {
             return None;
         }
-        let k0 = i;
-        while i < b.len() && b[i] != b'=' && b[i] != b' ' {
-            i += 1;
-        }
-        let key = &s[k0..i];
-        if !key_ok(key) {
-            return None;
-        }
-        let mut val = String::new();
-        if i < b.len() && b[i] == b'=' {
-            i += 1;
-            if i < b.len() && b[i] == b'"' {
-                i += 1;
-                loop {
-                    if i == b.len() {
-                        return None; // unterminated quote
-                    }
-                    match b[i] {
-                        b'"' => {
-                            i += 1;
-                            break;
-                        }
-                        b'\\' if i + 1 < b.len() => {
-                            val.push(b[i + 1] as char);
-                            i += 2;
-                        }
-                        c => {
-                            val.push(c as char);
-                            i += 1;
-                        }
-                    }
-                    if val.len() > MAX_VALUE {
-                        return None;
-                    }
-                }
-                if i < b.len() && b[i] != b' ' {
-                    return None;
-                }
-            } else {
-                let v0 = i;
-                while i < b.len() && b[i] != b' ' {
-                    i += 1;
-                }
-                val.push_str(&s[v0..i]);
-            }
-        }
+        let val = if f.quoted {
+            unescape_quoted(&b[f.v0..f.v1])?
+        } else {
+            s[f.v0..f.v1].to_string()
+        };
         if val.len() > MAX_VALUE {
             return None;
         }
-        out.push((key.to_string(), val));
+        out.push((f.key.to_string(), val));
+        i = f.next_i;
     }
+    Some(Fields(out))
+}
+
+fn trim_devd_line(line: &str) -> Option<&str> {
+    let mut b = line.as_bytes();
+    while let Some(&last) = b.last() {
+        if last == b'\0' || last == b'\n' {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    if b.len() > MAX_LINE || !b.iter().all(u8::is_ascii) {
+        return None;
+    }
+    Some(&line[..b.len()])
+}
+
+fn split_at_on(rest: &str) -> Option<(&str, &str, &str)> {
+    let b = rest.as_bytes();
+    let at_pos = b.windows(4).position(|w| w == b" at ")?;
+    let name = &rest[..at_pos];
+    let after = &rest[at_pos + 4..];
+    let ab = after.as_bytes();
+    let on_pos = ab.windows(4).rposition(|w| w == b" on ")?;
+    let fields = &after[..on_pos];
+    let parent = after[on_pos + 4..].trim_ascii();
+    Some((name, fields, parent))
 }
 
 /// One devd line. `None` if it is not one of the four forms or breaks a bound.
 pub fn parse_line(line: &str) -> Option<DevEvent> {
-    let line = line.trim_end_matches(['\0', '\n']);
-    if line.len() > MAX_LINE || !line.is_ascii() {
-        return None;
-    }
+    let line = trim_devd_line(line)?;
     let kind = *line.as_bytes().first()?;
     let rest = &line[1..];
     if kind == b'!' {
@@ -167,9 +236,7 @@ pub fn parse_line(line: &str) -> Option<DevEvent> {
     if !matches!(kind, b'+' | b'-' | b'?') {
         return None;
     }
-    let (name, after) = rest.split_once(" at ")?;
-    let (fields, parent) = after.rsplit_once(" on ")?;
-    let parent = parent.trim();
+    let (name, fields, parent) = split_at_on(rest)?;
     if !name_ok(parent) {
         return None;
     }
@@ -483,5 +550,82 @@ nexus0
             let _ = devinfo_events(&s);
         }
         assert!(r.len() <= MAX_DEVICES);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_scan_field_no_panic_and_bounds() {
+        let raw: [u8; 8] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: every byte in `raw` is < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if let Some(Some(f)) = scan_field(s, 0) {
+            assert!(key_ok(f.key));
+            assert!(f.v0 <= f.v1 && f.v1 <= len);
+            assert!(f.v1 - f.v0 <= MAX_VALUE);
+            assert!(f.next_i <= len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_trim_devd_line_no_panic_and_bounds() {
+        let raw: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let Ok(s) = std::str::from_utf8(&raw[..len]) else {
+            return;
+        };
+        if let Some(trimmed) = trim_devd_line(s) {
+            assert!(trimmed.len() <= MAX_LINE);
+            assert!(trimmed.is_ascii());
+            assert!(!trimmed.ends_with('\0') && !trimmed.ends_with('\n'));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_split_at_on_no_panic_and_bounds() {
+        let raw: [u8; 8] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: every byte in `raw` is < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if let Some((name, fields, parent)) = split_at_on(s) {
+            assert!(name.len() + fields.len() + parent.len() <= len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_devctl_name_key_and_hex_no_panic() {
+        let raw: [u8; 10] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: every byte in `raw` is < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if name_ok(s) {
+            assert!(!s.is_empty() && s.len() <= MAX_NAME);
+        }
+        if key_ok(s) {
+            assert!(!s.is_empty() && s.len() <= MAX_KEY);
+        }
+        let fields = Fields(vec![(String::from("k"), String::from(s))]);
+        let _ = fields.hex("k");
     }
 }

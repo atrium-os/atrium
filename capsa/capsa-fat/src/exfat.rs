@@ -101,7 +101,7 @@ fn boot_checksum(sectors: &[u8], bps: usize) -> u32 {
         if i == 106 || i == 107 || i == 112 {
             continue;
         }
-        c = (c >> 1 | c << 31).wrapping_add(u32::from(b));
+        c = c.rotate_right(1).wrapping_add(u32::from(b));
     }
     c
 }
@@ -112,91 +112,113 @@ pub fn entry_set_checksum(set: &[u8]) -> u16 {
         if i == 2 || i == 3 {
             continue;
         }
-        c = (c >> 1 | c << 15).wrapping_add(u16::from(b));
+        c = c.rotate_right(1).wrapping_add(u16::from(b));
     }
     c
+}
+
+pub(crate) fn parse_boot_header(bs: &[u8]) -> Result<(u64, u64)> {
+    if bs.len() < 512 || bs.get(3..11) != Some(b"EXFAT   ") || bs[510] != 0x55 || bs[511] != 0xAA {
+        return Err(Error::NotFat("not exFAT"));
+    }
+    if bs[11..64].iter().any(|&b| b != 0) {
+        return Err(Error::NotFat("exFAT MustBeZero field"));
+    }
+    let bps_shift = bs[108];
+    let spc_shift = bs[109];
+    if !(9..=12).contains(&bps_shift) || u32::from(spc_shift) > 25 - u32::from(bps_shift) {
+        return Err(Error::NotFat("exFAT sector or cluster size"));
+    }
+    let bps = 1u64 << bps_shift;
+    let cluster_size = 1u64 << (bps_shift + spc_shift);
+    if cluster_size > 32 << 20 {
+        return Err(Error::NotFat("cluster size"));
+    }
+    if le16(bs, 104) >> 8 != 1 {
+        return Err(Error::NotFat("exFAT revision"));
+    }
+    Ok((bps, cluster_size))
+}
+
+pub(crate) fn parse_boot_geometry(bs: &[u8], bps: u64, cluster_size: u64, dev_len: u64) -> Result<Geometry> {
+    if bs.len() < 512 {
+        return Err(Error::NotFat("not exFAT"));
+    }
+    let vol_sectors = u64::from_le_bytes(bs[72..80].try_into().map_err(|_| Error::NotFat("length"))?);
+    let fat_off = u64::from(le32(bs, 80));
+    let fat_len = u64::from(le32(bs, 84));
+    let heap = u64::from(le32(bs, 88));
+    let count = le32(bs, 92);
+    let root = le32(bs, 96);
+    let flags = le16(bs, 106);
+    let nfats = bs[110];
+    if !(1..=2).contains(&nfats) || fat_off < 24 || fat_len == 0 || count == 0 || count >= 0x0FFF_FFF0 {
+        return Err(Error::NotFat("exFAT layout"));
+    }
+    if fat_len.checked_mul(bps).is_none_or(|b| b < (u64::from(count) + 2) * 4) {
+        return Err(Error::NotFat("exFAT FAT too small"));
+    }
+    if heap < fat_off + fat_len * u64::from(nfats) {
+        return Err(Error::NotFat("exFAT heap overlaps the FAT"));
+    }
+    let vol_bytes = vol_sectors.checked_mul(bps).ok_or(Error::NotFat("length"))?;
+    let heap_end = heap.checked_mul(bps).and_then(|h| h.checked_add(u64::from(count) * cluster_size)).ok_or(Error::NotFat("heap"))?;
+    if heap_end > vol_bytes || vol_bytes > dev_len {
+        return Err(Error::NotFat("exFAT volume larger than the device"));
+    }
+    let g = Geometry {
+        fat_type: FatType::Fat32,
+        bytes_per_sector: bps as u32,
+        cluster_size: cluster_size as u32,
+        clusters: count,
+        fat_offset: fat_off * bps,
+        fat_bytes: fat_len * bps,
+        num_fats: nfats,
+        active_fat: Some(if nfats == 2 { (flags & 1) as u8 } else { 0 }),
+        root_offset: 0,
+        root_entries: 0,
+        root_cluster: root,
+        data_offset: heap * bps,
+        fsinfo_offset: None,
+        volume_bytes: vol_bytes,
+        label: None,
+    };
+    if !g.valid_cluster(root) {
+        return Err(Error::NotFat("exFAT root cluster"));
+    }
+    Ok(g)
+}
+
+pub(crate) fn contiguous_clusters(g: &Geometry, first: u32, len: u64) -> Result<Vec<u32>> {
+    let cs = u64::from(g.cluster_size);
+    let n = len.div_ceil(cs);
+    if n > u64::from(g.clusters) || !g.valid_cluster(first) || u64::from(first) + n > u64::from(g.clusters) + 2 {
+        return Err(Error::Corrupt("contiguous run outside the heap"));
+    }
+    Ok((0..n as u32).map(|k| first + k).collect())
 }
 
 impl<D: BlockDev> ExVolume<D> {
     pub fn open(mut dev: D) -> Result<Self> {
         let mut bs = vec![0u8; 512];
         dev.read_at(0, &mut bs)?;
-        if bs.get(3..11) != Some(b"EXFAT   ") || bs[510] != 0x55 || bs[511] != 0xAA {
-            return Err(Error::NotFat("not exFAT"));
-        }
-        if bs[11..64].iter().any(|&b| b != 0) {
-            return Err(Error::NotFat("exFAT MustBeZero field"));
-        }
-        let bps_shift = bs[108];
-        let spc_shift = bs[109];
-        if !(9..=12).contains(&bps_shift) || u32::from(spc_shift) > 25 - u32::from(bps_shift) {
-            return Err(Error::NotFat("exFAT sector or cluster size"));
-        }
-        let bps = 1u64 << bps_shift;
-        let cluster_size = 1u64 << (bps_shift + spc_shift);
-        if cluster_size > 32 << 20 {
-            return Err(Error::NotFat("cluster size"));
-        }
-        if le16(&bs, 104) >> 8 != 1 {
-            return Err(Error::NotFat("exFAT revision"));
-        }
+        let (bps, cluster_size) = parse_boot_header(&bs)?;
         // The boot region's checksum (sector 11 repeats it).
         let mut region = vec![0u8; 12 * bps as usize];
         dev.read_at(0, &mut region)?;
         let sum = boot_checksum(&region, bps as usize);
         let stored = &region[11 * bps as usize..];
-        if stored.chunks_exact(4).any(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) != sum) {
+        if stored.as_chunks::<4>().0.iter().any(|c| u32::from_le_bytes(*c) != sum) {
             return Err(Error::NotFat("exFAT boot checksum"));
         }
-        let vol_sectors = u64::from_le_bytes(bs[72..80].try_into().map_err(|_| Error::NotFat("length"))?);
-        let fat_off = u64::from(le32(&bs, 80));
-        let fat_len = u64::from(le32(&bs, 84));
-        let heap = u64::from(le32(&bs, 88));
-        let count = le32(&bs, 92);
-        let root = le32(&bs, 96);
-        let flags = le16(&bs, 106);
-        let nfats = bs[110];
-        if !(1..=2).contains(&nfats) || fat_off < 24 || fat_len == 0 || count == 0 || count >= 0x0FFF_FFF0 {
-            return Err(Error::NotFat("exFAT layout"));
-        }
-        if fat_len.checked_mul(bps).map_or(true, |b| b < (u64::from(count) + 2) * 4) {
-            return Err(Error::NotFat("exFAT FAT too small"));
-        }
-        if heap < fat_off + fat_len * u64::from(nfats) {
-            return Err(Error::NotFat("exFAT heap overlaps the FAT"));
-        }
-        let vol_bytes = vol_sectors.checked_mul(bps).ok_or(Error::NotFat("length"))?;
-        let heap_end = heap.checked_mul(bps).and_then(|h| h.checked_add(u64::from(count) * cluster_size)).ok_or(Error::NotFat("heap"))?;
-        if heap_end > vol_bytes || vol_bytes > dev.len() {
-            return Err(Error::NotFat("exFAT volume larger than the device"));
-        }
-        let g = Geometry {
-            fat_type: FatType::Fat32,
-            bytes_per_sector: bps as u32,
-            cluster_size: cluster_size as u32,
-            clusters: count,
-            fat_offset: fat_off * bps,
-            fat_bytes: fat_len * bps,
-            num_fats: nfats,
-            active_fat: Some(if nfats == 2 { (flags & 1) as u8 } else { 0 }),
-            root_offset: 0,
-            root_entries: 0,
-            root_cluster: root,
-            data_offset: heap * bps,
-            fsinfo_offset: None,
-            volume_bytes: vol_bytes,
-            label: None,
-        };
-        if !g.valid_cluster(root) {
-            return Err(Error::NotFat("exFAT root cluster"));
-        }
+        let g = parse_boot_geometry(&bs, bps, cluster_size, dev.len())?;
         let mut fat = Table::default();
         fat.exfat = true;
         let mut v = Self { dev, g, fat, label: None, bitmap: None, upcase_at: None, w: Default::default() };
         // Label and allocation bitmap live in the root.
         let r = v.root();
         let data = v.dir_bytes(r)?;
-        for e in data.chunks_exact(32) {
+        for e in data.as_chunks::<32>().0 {
             match e[0] {
                 0x00 => break,
                 0x83 => {
@@ -225,11 +247,7 @@ impl<D: BlockDev> ExVolume<D> {
     pub(crate) fn clusters(&mut self, first: u32, len: u64, contiguous: bool) -> Result<Vec<u32>> {
         let cs = u64::from(self.g.cluster_size);
         if contiguous {
-            let n = len.div_ceil(cs);
-            if n > u64::from(self.g.clusters) || !self.g.valid_cluster(first) || u64::from(first) + n > u64::from(self.g.clusters) + 2 {
-                return Err(Error::Corrupt("contiguous run outside the heap"));
-            }
-            return Ok((0..n as u32).map(|k| first + k).collect());
+            return contiguous_clusters(&self.g, first, len);
         }
         let chain = self.fat.chain(&mut self.dev, &self.g, first)?;
         if len > 0 && (chain.len() as u64) < len.div_ceil(cs) {
@@ -440,5 +458,91 @@ impl<D: BlockDev> ExVolume<D> {
             left -= take;
         }
         Ok(u32::try_from(u64::from(self.g.clusters).saturating_sub(used)).unwrap_or(0))
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(56)]
+    fn prove_exfat_boot_sector_no_panic_and_invariants() {
+        let bs: [u8; 512] = kani::any();
+        let dev_len: u64 = kani::any();
+
+        if let Ok((bps, cluster_size)) = parse_boot_header(&bs) {
+            assert!(matches!(bps, 512 | 1024 | 2048 | 4096));
+            assert!(cluster_size >= bps && cluster_size <= (32 << 20));
+            assert_eq!(cluster_size % bps, 0);
+
+            if let Ok(g) = parse_boot_geometry(&bs, bps, cluster_size, dev_len) {
+                assert_eq!(g.bytes_per_sector as u64, bps);
+                assert_eq!(g.cluster_size as u64, cluster_size);
+                assert!(g.clusters >= 1 && g.clusters < 0x0FFF_FFF0);
+                assert!(matches!(g.num_fats, 1 | 2));
+                assert!(g.fat_bytes >= (u64::from(g.clusters) + 2) * 4);
+                assert!(g.fat_offset >= 24 * bps);
+                assert!(g.data_offset >= g.fat_offset + u64::from(g.num_fats) * g.fat_bytes);
+                assert!(g.volume_bytes <= dev_len);
+                assert!(g.data_offset + u64::from(g.clusters) * u64::from(g.cluster_size) <= g.volume_bytes);
+                assert!(g.valid_cluster(g.root_cluster));
+                assert!(g.active_fat.is_some_and(|a| a < g.num_fats));
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_exfat_short_boot_sector_rejected() {
+        let buf: [u8; 512] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len < 512);
+        assert!(parse_boot_header(&buf[..len]).is_err());
+        assert!(parse_boot_geometry(&buf[..len], 512, 512, u64::MAX).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn prove_exfat_entry_set_checksum_and_ts_no_panic() {
+        let set: [u8; 64] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= set.len());
+        let _ = entry_set_checksum(&set[..len]);
+
+        let v: u32 = kani::any();
+        let utc: u8 = kani::any();
+        let _ = ts(v, utc);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_exfat_contiguous_clusters_bounded() {
+        let clusters: u32 = kani::any();
+        kani::assume((1..=4).contains(&clusters));
+        let g = Geometry {
+            fat_type: FatType::Fat32,
+            bytes_per_sector: 512,
+            cluster_size: 512,
+            clusters,
+            fat_offset: 24 * 512,
+            fat_bytes: 512,
+            num_fats: 1,
+            active_fat: Some(0),
+            root_offset: 0,
+            root_entries: 0,
+            root_cluster: 2,
+            data_offset: 25 * 512,
+            fsinfo_offset: None,
+            volume_bytes: 32 * 512,
+            label: None,
+        };
+        let first: u32 = kani::any();
+        let len: u64 = kani::any();
+        if let Ok(cl) = contiguous_clusters(&g, first, len) {
+            for c in cl {
+                assert!(g.valid_cluster(c));
+            }
+        }
     }
 }

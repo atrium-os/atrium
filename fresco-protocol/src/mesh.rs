@@ -33,19 +33,30 @@ impl MeshParams {
         }
         let pos_bytes = vertices.checked_mul(12)?;
         let pos_slice = rest.get(..pos_bytes)?;
+        let (tris, indices) = postcard::take_from_bytes::<usize>(&rest[pos_bytes..]).ok()?;
+        Self::decode_body(vertices, pos_slice, tris, indices)
+    }
+
+    fn validate_body(vertices: usize, pos_slice: &[u8], tris: usize, indices: &[u8]) -> Option<()> {
+        if !(3..=MAX_VERTICES).contains(&vertices)
+            || pos_slice.len() != vertices.checked_mul(12)?
+            || !(1..=MAX_TRIANGLES).contains(&tris)
+            || indices.len() != tris * 3
+            || indices.iter().any(|&i| usize::from(i) >= vertices)
+        {
+            return None;
+        }
         for chunk in pos_slice.chunks_exact(4) {
             let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             if !v.is_finite() {
                 return None;
             }
         }
-        let (tris, indices) = postcard::take_from_bytes::<usize>(&rest[pos_bytes..]).ok()?;
-        if !(1..=MAX_TRIANGLES).contains(&tris)
-            || indices.len() != tris * 3
-            || indices.iter().any(|&i| usize::from(i) >= vertices)
-        {
-            return None;
-        }
+        Some(())
+    }
+
+    fn decode_body(vertices: usize, pos_slice: &[u8], tris: usize, indices: &[u8]) -> Option<Self> {
+        Self::validate_body(vertices, pos_slice, tris, indices)?;
         let mut positions = Vec::with_capacity(vertices);
         for chunk in pos_slice.chunks_exact(12) {
             positions.push([
@@ -172,6 +183,100 @@ mod tests {
                 bad.clip_from_mesh[0][0] = f32::NAN;
             }
             assert!(MeshViewParams::from_wire(&crate::encode(&bad).unwrap()).is_none());
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_mesh_params_from_wire_count_and_truncation_bounds() {
+        let buf: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        // Fewer than 41 bytes cannot encode 3 vertices + 1 triangle + counts.
+        assert!(MeshParams::from_wire(&buf[..len]).is_none());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_mesh_params_validate_body_bounds() {
+        let vertices: usize = kani::any();
+        let tris: usize = kani::any();
+        let mut pos_buf = [0u8; 36];
+        // Make one full vertex position (3 f32s) symbolic so non-finite floats and valid coords are exercised.
+        let v0: [u8; 12] = kani::any();
+        pos_buf[..12].copy_from_slice(&v0);
+        let pos_len: usize = kani::any();
+        kani::assume(pos_len <= pos_buf.len());
+        let idx_buf: [u8; 6] = kani::any();
+        let idx_len: usize = kani::any();
+        kani::assume(idx_len <= idx_buf.len());
+
+        if MeshParams::validate_body(vertices, &pos_buf[..pos_len], tris, &idx_buf[..idx_len]).is_some() {
+            assert!((3..=MAX_VERTICES).contains(&vertices));
+            assert!((1..=MAX_TRIANGLES).contains(&tris));
+            assert_eq!(pos_len, vertices * 12);
+            assert_eq!(idx_len, tris * 3);
+            for chunk in pos_buf[..pos_len].chunks_exact(4) {
+                assert!(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).is_finite());
+            }
+            for &idx in &idx_buf[..idx_len] {
+                assert!(usize::from(idx) < vertices);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_mesh_params_rejects_over_wire_cap() {
+        let head: u8 = kani::any();
+        let mut buf = [0u8; MAX_MESH_WIRE + 1];
+        buf[0] = head;
+        assert!(MeshParams::from_wire(&buf).is_none());
+    }
+
+    #[kani::proof]
+    fn prove_mesh_view_valid_enforces_bounds() {
+        let view = MeshViewParams {
+            mesh: kani::any(),
+            clip_from_mesh: kani::any(),
+            viewport: kani::any(),
+            color: kani::any(),
+        };
+        if view.valid() {
+            let [x, y, w, h] = view.viewport;
+            assert!(w > 0.0 && h > 0.0);
+            assert!(x.is_finite() && x.abs() <= crate::FILL_MAX_COORD);
+            assert!(y.is_finite() && y.abs() <= crate::FILL_MAX_COORD);
+            assert!((x + w).is_finite() && (x + w).abs() <= crate::FILL_MAX_COORD);
+            assert!((y + h).is_finite() && (y + h).abs() <= crate::FILL_MAX_COORD);
+            for c in view.color {
+                assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+            }
+            for row in view.clip_from_mesh {
+                for v in row {
+                    assert!(v.is_finite());
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_mesh_view_from_wire_no_panic_and_bounds() {
+        let buf: [u8; MAX_MESH_VIEW_WIRE + 2] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let res = MeshViewParams::from_wire(&buf[..len]);
+        if len > MAX_MESH_VIEW_WIRE {
+            assert!(res.is_none());
+        } else if let Some(view) = res {
+            assert!(view.valid());
         }
     }
 }

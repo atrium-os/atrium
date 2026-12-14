@@ -95,3 +95,65 @@ mod tests {
         assert!(parse(&[]).unwrap().is_empty());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_gap_padding_start_terminates_and_bounded() {
+        let buf: [u8; 32] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let end = padding_start(&buf[..len]);
+        assert!(end <= len);
+        if end < len {
+            assert_eq!(buf[end], 0);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn prove_gap_single_structure_decode_bounds() {
+        let buf: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let end = padding_start(&buf[..len]);
+        assert!(end <= len);
+        if end == 0 {
+            return;
+        }
+        match generated::AdStructure::decode(&buf[..end]) {
+            Ok((st, rem)) => {
+                assert!(!st.body.is_empty());
+                assert_eq!(st.body.len(), buf[0] as usize);
+                assert_eq!(rem.len(), end - 1 - st.body.len());
+            }
+            Err(_) => {
+                assert!((buf[0] as usize) + 1 > end);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_gap_local_name_no_panic() {
+        let ad_type = match kani::any::<u8>() % 3 {
+            0 => ad::COMPLETE_LOCAL_NAME,
+            1 => ad::SHORTENED_LOCAL_NAME,
+            _ => ad::FLAGS,
+        };
+        let d0: u8 = kani::any();
+        let data = if kani::any() { vec![] } else { vec![d0] };
+        let structs = [AdStructure { ad_type, data }];
+        let name = local_name(&structs);
+        if ad_type == ad::FLAGS {
+            assert!(name.is_none());
+        } else {
+            assert!(name.is_some());
+        }
+    }
+}

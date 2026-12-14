@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 //! What Crypta's processes say to each other (docs/spec/vpn.md §3), and the
 //! one file format it reads from outside: WireGuard's `.conf`.
 //!

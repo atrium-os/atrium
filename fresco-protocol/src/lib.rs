@@ -430,10 +430,12 @@ pub enum WmRole {
 /// [`NOTIFICATION_BAND_W`] wide and half the rest of the screen high.
 /// `[x, y, w, h]`.
 pub fn notification_band(width: u32, height: u32, reserved_top: u32) -> [i32; 4] {
-    let w = NOTIFICATION_BAND_W.min(width) as i32;
-    let top = reserved_top.min(height) as i32;
-    let h = (height as i32 - top) / 2;
-    [width as i32 - w, top, w, h.max(0)]
+    let width_i = width.min(i32::MAX as u32) as i32;
+    let height_i = height.min(i32::MAX as u32) as i32;
+    let w = (NOTIFICATION_BAND_W as i32).min(width_i);
+    let top = reserved_top.min(height_i as u32) as i32;
+    let h = (height_i - top) / 2;
+    [width_i - w, top, w, h]
 }
 
 /// The notification band's width, pixels.
@@ -640,7 +642,7 @@ pub fn auto_scale(size_mm: Option<(u32, u32)>, width: u32, height: u32) -> u32 {
 /// [`OUTPUT_SCALE_MIN`]..=[`OUTPUT_SCALE_MAX`].
 pub fn output_scale(auto_scale_milli: u32, ui_size_milli: u32) -> u32 {
     let s = (u64::from(auto_scale_milli) * u64::from(ui_size_milli) + 500) / 1000;
-    (s as u32).clamp(OUTPUT_SCALE_MIN, OUTPUT_SCALE_MAX)
+    u32::try_from(s).unwrap_or(u32::MAX).clamp(OUTPUT_SCALE_MIN, OUTPUT_SCALE_MAX)
 }
 
 /// `OP_WM_SPAN_GROUP` — window `window_id`, zoomed by the WM, spans the
@@ -3510,6 +3512,200 @@ mod tests {
             seq: 42,
         };
         assert_eq!(decode::<SlotReleasedEvent>(&encode(&rel).unwrap()).unwrap(), rel);
+    }
+
+    #[test]
+    fn notification_band_and_output_scale_handle_extreme_inputs() {
+        let [x, y, w, h] = notification_band(u32::MAX, u32::MAX, 1);
+        assert!(x >= 0 && y == 1 && w == NOTIFICATION_BAND_W as i32 && h >= 0);
+        assert_eq!(output_scale(1_000_000, 4_294_968), OUTPUT_SCALE_MAX);
+        assert_eq!(output_scale(u32::MAX, u32::MAX), OUTPUT_SCALE_MAX);
+        assert_eq!(output_scale(0, 1000), OUTPUT_SCALE_MIN);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_notification_band_no_overflow_and_bounds() {
+        let width: u32 = kani::any();
+        let height: u32 = kani::any();
+        let reserved_top: u32 = kani::any();
+        let [x, y, w, h] = notification_band(width, height, reserved_top);
+        assert!(x >= 0);
+        assert!(y >= 0);
+        assert!(w >= 0 && w <= NOTIFICATION_BAND_W as i32);
+        assert!(h >= 0);
+        assert!(x + w <= width.min(i32::MAX as u32) as i32);
+        assert!(y + h <= height.min(i32::MAX as u32) as i32);
+    }
+
+    #[kani::proof]
+    fn prove_scale_and_video_bounds_no_overflow() {
+        let auto_scale_milli: u32 = kani::any();
+        let ui_size_milli: u32 = kani::any();
+        let scaled = output_scale(auto_scale_milli, ui_size_milli);
+        assert!((OUTPUT_SCALE_MIN..=OUTPUT_SCALE_MAX).contains(&scaled));
+        if u64::from(auto_scale_milli) * u64::from(ui_size_milli) >= u64::from(OUTPUT_SCALE_MAX) * 1000 {
+            assert_eq!(scaled, OUTPUT_SCALE_MAX);
+        }
+
+        let pt: f32 = kani::any();
+        let dev = pt_to_device(pt, scaled);
+        assert!(dev >= 1);
+
+        let fmt: u8 = kani::any();
+        let vw: u32 = kani::any();
+        let vh: u32 = kani::any();
+        match video::buffer_bytes(fmt, vw, vh) {
+            Some(bytes) => {
+                assert!((1..=video::MAX_W).contains(&vw));
+                assert!((1..=video::MAX_H).contains(&vh));
+                assert!(bytes > 0 && bytes <= u64::from(video::MAX_W) * u64::from(video::MAX_H) * 4);
+            }
+            None => {}
+        }
+    }
+
+    #[kani::proof]
+    fn prove_scene_validators_no_panic_and_bounds() {
+        let xf = TextureXfParams {
+            slot_id: kani::any(),
+            transform: kani::any(),
+            w: kani::any(),
+            h: kani::any(),
+            uv_rect: kani::any(),
+            opacity: kani::any(),
+            clip: kani::any(),
+        };
+        if xf.validate().is_ok() {
+            assert!(xf.w > 0.0 && xf.w <= TextureXfParams::MAX_COORD);
+            assert!(xf.h > 0.0 && xf.h <= TextureXfParams::MAX_COORD);
+            assert!((0.0..=1.0).contains(&xf.opacity));
+            assert!(xf.uv_rect[0] >= 0.0 && xf.uv_rect[1] >= 0.0);
+            assert!(xf.uv_rect[2] <= 1.0 && xf.uv_rect[3] <= 1.0);
+            assert!(xf.uv_rect[0] <= xf.uv_rect[2] && xf.uv_rect[1] <= xf.uv_rect[3]);
+        }
+
+        let grp = GroupParams {
+            parent: kani::any(),
+            order: kani::any(),
+            transform: kani::any(),
+            clip: kani::any(),
+            opacity: kani::any(),
+            flags: kani::any(),
+        };
+        if grp.validate().is_ok() {
+            assert!(grp.transform[1] == 0.0 && grp.transform[2] == 0.0);
+            assert!(grp.transform[0] == grp.transform[3]);
+            assert!(grp.transform[0] >= 1.0 / 64.0 && grp.transform[0] <= 64.0);
+            assert!((0.0..=1.0).contains(&grp.opacity));
+            assert_eq!(grp.flags & !group_flags::KNOWN, 0);
+        }
+
+        let turn = GlyphTurnParams { turn: kani::any() };
+        if turn.validate().is_ok() {
+            for v in turn.turn {
+                assert!(v.is_finite() && v.abs() <= GlyphTurnParams::MAX);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_fill_params_validate_bounded() {
+        let verbs = if kani::any() {
+            vec![]
+        } else {
+            vec![kani::any(), kani::any()]
+        };
+        let points = if kani::any() {
+            vec![[kani::any(), kani::any()]]
+        } else {
+            vec![[kani::any(), kani::any()], [kani::any(), kani::any()]]
+        };
+
+        let fill = FillParams {
+            rule: kani::any(),
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            paint: FillPaint::Solid { r: 1.0, g: 0.5, b: 0.25, a: 1.0 },
+            opacity: 1.0,
+            clip: None,
+            verbs,
+            points,
+        };
+        if fill.validate().is_ok() {
+            assert!(fill.rule <= 1);
+            assert!(!fill.verbs.is_empty() && fill.verbs[0] == fill_verb::MOVE);
+            for p in &fill.points {
+                assert!(p[0].is_finite() && p[0].abs() <= FILL_MAX_COORD);
+                assert!(p[1].is_finite() && p[1].abs() <= FILL_MAX_COORD);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_fill_paint_validate_bounded() {
+        let s0 = GradientStop { offset: kani::any(), r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let s1 = GradientStop { offset: kani::any(), r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
+        let stops = match kani::any::<u8>() % 3 {
+            0 => vec![],
+            1 => vec![s0],
+            _ => vec![s0, s1],
+        };
+        let paint = FillPaint::Radial {
+            cx: kani::any(),
+            cy: kani::any(),
+            radius: kani::any(),
+            stops,
+        };
+        if paint.validate().is_ok() {
+            if let FillPaint::Radial { stops, .. } = &paint {
+                assert!(!stops.is_empty() && stops.len() <= FILL_MAX_STOPS);
+                let mut prev = 0.0f32;
+                for s in stops {
+                    assert!(s.offset.is_finite() && s.offset >= prev && s.offset <= 1.0);
+                    prev = s.offset;
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_anim_track_validate_no_panic() {
+        let track = AnimTrack {
+            node: kani::any(),
+            delay_ms: kani::any(),
+            duration_ms: kani::any(),
+            curve: kani::any(),
+            hold_before: kani::any(),
+            value: AnimValue::Opacity {
+                from: kani::any(),
+                to: kani::any(),
+            },
+        };
+        if track.validate().is_ok() {
+            assert!(track.delay_ms <= ANIM_MAX_MS && track.duration_ms <= ANIM_MAX_MS);
+            assert!(track.curve <= anim_curve::STEP);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_window_create_reply_decode_prefix_no_panic() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Ok((reply, rest)) = decode_prefix::<WindowCreateReply>(&buf[..len]) {
+            assert!(rest.len() <= len);
+            let encoded = encode(&reply).expect("WindowCreateReply always encodes");
+            let back: WindowCreateReply = decode(&encoded).expect("roundtrip decodes");
+            assert_eq!(back, reply);
+        }
     }
 }
 

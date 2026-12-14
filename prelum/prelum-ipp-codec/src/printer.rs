@@ -14,12 +14,13 @@ pub const MAX_LIST: usize = 256;
 /// Free text (`printer-info`, `printer-location`, ...) is cut to this.
 pub const MAX_TEXT: usize = 200;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PrinterState {
     Idle,
     Processing,
     Stopped,
+    #[default]
     Unknown,
 }
 
@@ -101,12 +102,6 @@ pub struct PrinterInfo {
     pub markers: Vec<Marker>,
     /// `printer-uri-supported` paired with `uri-security-supported`.
     pub uris: Vec<(String, String)>,
-}
-
-impl Default for PrinterState {
-    fn default() -> Self {
-        PrinterState::Unknown
-    }
 }
 
 fn is_keyword(s: &str) -> bool {

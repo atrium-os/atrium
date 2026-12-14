@@ -17,6 +17,9 @@
 
 set -u
 
+export GIT_CONFIG_GLOBAL="${GIT_CONFIG_GLOBAL:-/dev/null}"
+export GIT_CONFIG_NOSYSTEM="${GIT_CONFIG_NOSYSTEM:-1}"
+
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
@@ -34,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 10
+gate_begin miri 16
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -195,5 +198,29 @@ run_miri_crate "hospes-elf" "$REPO_ROOT/hospes" "" \
 # 10. aqueduct-gpu (--lib): pure-Rust frame/opcode/backend/pipeline/id tests.
 run_miri_crate "aqueduct-gpu" "$REPO_ROOT/aqueduct-gpu" "" \
     --lib
+
+# 11. capsa-fat (--lib): pure-Rust FAT/exFAT boot sector, FAT table, and dir parser tests.
+run_miri_crate "capsa-fat" "$REPO_ROOT/capsa/capsa-fat" "" \
+    --lib
+
+# 12. prelum-ipp-codec (--lib): pure-Rust IPP binary message decode/validate tests.
+run_miri_crate "prelum-ipp-codec" "$REPO_ROOT/prelum/prelum-ipp-codec" "" \
+    --lib
+
+# 13. fresco-protocol (--lib): pure-Rust display/mesh wire codec tests.
+run_miri_crate "fresco-protocol" "$REPO_ROOT/fresco-protocol" "" \
+    --lib
+
+# 14. vinculum-hci-proto (--lib): pure-Rust H4/GAP/btsnoop parser tests.
+run_miri_crate "vinculum-hci-proto" "$REPO_ROOT/vinculum/vinculum-hci-proto" "" \
+    --lib
+
+# 15. crypta-proto (--lib): pure-Rust WireGuard .conf & engine IPC codec tests.
+run_miri_crate "crypta-proto" "$REPO_ROOT/crypta/crypta-proto" "" \
+    --lib
+
+# 16. atrium-devevents (--lib): pure-Rust devd/HID parser tests (skips 20k-iter junk sweep).
+run_miri_crate "atrium-devevents" "$REPO_ROOT/atrium-devevents" "" \
+    --lib -- --skip junk_never_panics
 
 gate_end

@@ -99,13 +99,37 @@ impl std::fmt::Display for Error {
 /// labels of 1 to 63, at most 253 in all, not all digits (that would be an
 /// address).
 pub fn valid_name(n: &str) -> bool {
-    let n = n.strip_suffix('.').unwrap_or(n);
-    !n.is_empty()
-        && n.len() <= 253
-        && n.split('.').all(|l| {
-            !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-        && !n.split('.').next_back().is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()))
+    let b = n.as_bytes();
+    let b = b.strip_suffix(b".").unwrap_or(b);
+    if b.is_empty() || b.len() > 253 {
+        return false;
+    }
+    let mut label_len = 0usize;
+    let mut last_byte = 0u8;
+    let mut all_digits = true;
+    for &c in b {
+        if c == b'.' {
+            if label_len == 0 || last_byte == b'-' {
+                return false;
+            }
+            label_len = 0;
+            all_digits = true;
+        } else {
+            if !(c.is_ascii_alphanumeric() || c == b'-') {
+                return false;
+            }
+            if label_len == 0 && c == b'-' {
+                return false;
+            }
+            label_len += 1;
+            if label_len > 63 {
+                return false;
+            }
+            all_digits &= c.is_ascii_digit();
+        }
+        last_byte = c;
+    }
+    label_len > 0 && last_byte != b'-' && !all_digits
 }
 
 fn prefix6(s: &str) -> Option<(Ipv6Addr, u8)> {
@@ -133,16 +157,43 @@ enum Section {
     Peer,
 }
 
-pub fn parse(bytes: &[u8]) -> Result<Conf, Error> {
+fn check_text(bytes: &[u8]) -> Result<&str, Error> {
     if bytes.len() > MAX_FILE {
         return Err(Error::TooLarge);
     }
     // Text, and nothing that could hide a line from whoever reads it.
-    let text = std::str::from_utf8(bytes).map_err(|_| Error::NotText)?;
-    if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+    if bytes.iter().any(|&b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f) {
         return Err(Error::NotText);
     }
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::NotText)?;
+    if !text.is_ascii() && text.chars().any(char::is_control) {
+        return Err(Error::NotText);
+    }
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(text))
+}
+
+fn parse_section(line: &str) -> Option<Section> {
+    if line.eq_ignore_ascii_case("[interface]") {
+        Some(Section::Interface)
+    } else if line.eq_ignore_ascii_case("[peer]") {
+        Some(Section::Peer)
+    } else {
+        None
+    }
+}
+
+fn split_conf_line(raw: &str) -> Option<&str> {
+    let b = raw.as_bytes();
+    let end = b.iter().position(|&c| c == b'#').unwrap_or(b.len());
+    let line = raw[..end].trim();
+    (!line.is_empty()).then_some(line)
+}
+
+pub fn parse(bytes: &[u8]) -> Result<Conf, Error> {
+    if bytes.len() > MAX_FILE {
+        return Err(Error::TooLarge);
+    }
+    let text = check_text(bytes)?;
     let mut sec = Section::None;
     let (mut interfaces, mut peers) = (0, 0);
     let mut private_key: Option<Zeroizing<[u8; 32]>> = None;
@@ -167,37 +218,45 @@ pub fn parse(bytes: &[u8]) -> Result<Conf, Error> {
         if raw.len() > MAX_LINE {
             return Err(Error::Line(n, "line too long"));
         }
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+        let Some(line) = split_conf_line(raw) else {
             continue;
-        }
+        };
         if line.starts_with('[') {
-            match line.to_ascii_lowercase().as_str() {
-                "[interface]" => {
+            match parse_section(line) {
+                Some(Section::Interface) => {
                     interfaces += 1;
                     if interfaces > 1 {
                         return Err(Error::Line(n, "a second [Interface]"));
                     }
                     sec = Section::Interface;
                 }
-                "[peer]" => {
+                Some(Section::Peer) => {
                     peers += 1;
                     if peers > 1 {
                         return Err(Error::ManyPeers);
                     }
                     sec = Section::Peer;
                 }
-                _ => return Err(Error::Line(n, "an unknown section")),
+                Some(Section::None) | None => return Err(Error::Line(n, "an unknown section")),
             }
             continue;
         }
         let Some((k, v)) = line.split_once('=') else { return Err(Error::Line(n, "not key = value")) };
-        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+        let (k, v) = (k.trim(), v.trim());
         let list = || v.split(',').map(str::trim).filter(|s| !s.is_empty());
         let bad = |why| Err(Error::Line(n, why));
-        match (&sec, k.as_str()) {
+        let mut kl_buf = [0u8; 24];
+        let kl = if k.len() <= kl_buf.len() {
+            for (dst, &src) in kl_buf[..k.len()].iter_mut().zip(k.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            std::str::from_utf8(&kl_buf[..k.len()]).ok()
+        } else {
+            None
+        };
+        match (&sec, kl) {
             (Section::None, _) => return bad("a setting outside any section"),
-            (Section::Interface, "privatekey") => {
+            (Section::Interface, Some("privatekey")) => {
                 if private_key.is_some() {
                     return bad("a second PrivateKey");
                 }
@@ -206,7 +265,7 @@ pub fn parse(bytes: &[u8]) -> Result<Conf, Error> {
                     None => return bad("PrivateKey is not a key"),
                 }
             }
-            (Section::Interface, "address") => {
+            (Section::Interface, Some("address")) => {
                 for a in list() {
                     if let Some(p) = a.contains('.').then(|| Prefix4::parse(a)).flatten() {
                         // The address itself, with its prefix (wg-quick's "10.0.0.2/24").
@@ -223,7 +282,7 @@ pub fn parse(bytes: &[u8]) -> Result<Conf, Error> {
                     return Err(Error::TooMany("addresses"));
                 }
             }
-            (Section::Interface, "dns") => {
+            (Section::Interface, Some("dns")) => {
                 for d in list() {
                     if let Ok(a) = d.parse::<IpAddr>() {
                         c.dns_servers.push(a);
@@ -240,28 +299,28 @@ pub fn parse(bytes: &[u8]) -> Result<Conf, Error> {
                     return Err(Error::TooMany("DNS domains"));
                 }
             }
-            (Section::Interface, "mtu") => match v.parse::<u16>() {
+            (Section::Interface, Some("mtu")) => match v.parse::<u16>() {
                 Ok(m) if !v.starts_with('+') && c.mtu.is_none() => c.mtu = Some(m),
                 _ => return bad("a bad MTU"),
             },
-            (Section::Interface, "listenport" | "table" | "fwmark" | "saveconfig" | "preup" | "postup" | "predown" | "postdown") => {
+            (Section::Interface, Some(ig @ ("listenport" | "table" | "fwmark" | "saveconfig" | "preup" | "postup" | "predown" | "postdown"))) => {
                 if c.ignored.len() < 32 {
-                    c.ignored.push(k.clone());
+                    c.ignored.push(ig.to_string());
                 }
             }
-            (Section::Peer, "publickey") => {
+            (Section::Peer, Some("publickey")) => {
                 if public.is_some() {
                     return bad("a second PublicKey");
                 }
                 public = Some(crate::b64::key(v).ok_or(Error::Line(n, "PublicKey is not a key"))?);
             }
-            (Section::Peer, "presharedkey") => {
+            (Section::Peer, Some("presharedkey")) => {
                 if c.psk.is_some() {
                     return bad("a second PresharedKey");
                 }
                 c.psk = Some(Zeroizing::new(crate::b64::key(v).ok_or(Error::Line(n, "PresharedKey is not a key"))?));
             }
-            (Section::Peer, "allowedips") => {
+            (Section::Peer, Some("allowedips")) => {
                 for a in list() {
                     if let Some(p) = a.contains('.').then(|| Prefix4::parse(a)).flatten() {
                         if !c.allowed4.contains(&p) {
@@ -279,13 +338,13 @@ pub fn parse(bytes: &[u8]) -> Result<Conf, Error> {
                     }
                 }
             }
-            (Section::Peer, "endpoint") => {
+            (Section::Peer, Some("endpoint")) => {
                 if c.endpoint.is_some() {
                     return bad("a second Endpoint");
                 }
                 c.endpoint = Some(endpoint(v).ok_or(Error::Line(n, "a bad Endpoint"))?);
             }
-            (Section::Peer, "persistentkeepalive") => {
+            (Section::Peer, Some("persistentkeepalive")) => {
                 c.keepalive = match v {
                     "off" | "0" => None,
                     _ => Some(v.parse::<u16>().ok().filter(|_| !v.starts_with('+')).ok_or(Error::Line(n, "a bad PersistentKeepalive"))?),
@@ -353,5 +412,82 @@ mod tests {
         assert!(!valid_name("a..b"));
         assert!(!valid_name(&"a".repeat(64)));
         assert!(!valid_name("a_b.c"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_valid_name_no_panic_and_limits() {
+        let raw: [u8; 4] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let ok = valid_name(s);
+        if s.is_empty() {
+            assert!(!ok);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_conf_check_text_rejects_bad_utf8_and_control() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let res = check_text(&raw[..len]);
+        if raw[..len].iter().any(|&b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f) {
+            assert!(matches!(res, Err(Error::NotText)));
+        }
+        if let Ok(s) = res {
+            assert!(s.len() <= len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(13)]
+    fn prove_conf_section_no_panic() {
+        let raw: [u8; 11] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if let Some(sec) = parse_section(s) {
+            assert!(matches!(sec, Section::Interface | Section::Peer));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_conf_comment_split_no_panic() {
+        let raw: [u8; 6] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if let Some(line) = split_conf_line(s) {
+            assert!(!line.is_empty());
+            assert!(!line.as_bytes().contains(&b'#'));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_conf_parse_rejects_oversized() {
+        let buf = vec![b'#'; MAX_FILE + 1];
+        assert!(matches!(parse(&buf), Err(Error::TooLarge)));
     }
 }

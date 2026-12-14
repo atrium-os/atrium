@@ -37,6 +37,34 @@ pub struct Writer<W: Write> {
     out: W,
 }
 
+/// Encodes a 24-byte btsnoop record header for `frame_len` bytes.
+fn encode_record_header(
+    direction: Direction,
+    kind: Kind,
+    frame_len: usize,
+    unix_us: i64,
+) -> io::Result<[u8; 24]> {
+    let len = u32::try_from(frame_len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "btsnoop frame too large"))?;
+    let ts = unix_us
+        .checked_add(EPOCH_DELTA_US)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "btsnoop timestamp out of range"))?;
+    let mut flags: u32 = match direction {
+        Direction::HostToController => 0,
+        Direction::ControllerToHost => 1,
+    };
+    if matches!(kind, Kind::Command | Kind::Event) {
+        flags |= 2;
+    }
+    let mut hdr = [0u8; 24];
+    hdr[0..4].copy_from_slice(&len.to_be_bytes()); // original length
+    hdr[4..8].copy_from_slice(&len.to_be_bytes()); // included length
+    hdr[8..12].copy_from_slice(&flags.to_be_bytes());
+    // hdr[12..16] cumulative drops = 0
+    hdr[16..24].copy_from_slice(&ts.to_be_bytes());
+    Ok(hdr)
+}
+
 impl<W: Write> Writer<W> {
     pub fn new(mut out: W) -> io::Result<Writer<W>> {
         out.write_all(MAGIC)?;
@@ -49,19 +77,8 @@ impl<W: Write> Writer<W> {
     pub fn write(&mut self, r: &Record) -> io::Result<()> {
         let mut bytes = r.frame.to_bytes();
         redact(&mut bytes);
-        let len = bytes.len() as u32;
-        let mut flags = match r.direction {
-            Direction::HostToController => 0,
-            Direction::ControllerToHost => 1,
-        };
-        if matches!(r.frame.kind, Kind::Command | Kind::Event) {
-            flags |= 2;
-        }
-        self.out.write_all(&len.to_be_bytes())?; // original length
-        self.out.write_all(&len.to_be_bytes())?; // included length
-        self.out.write_all(&(flags as u32).to_be_bytes())?;
-        self.out.write_all(&0u32.to_be_bytes())?; // cumulative drops
-        self.out.write_all(&(r.unix_us + EPOCH_DELTA_US).to_be_bytes())?;
+        let hdr = encode_record_header(r.direction, r.frame.kind, bytes.len(), r.unix_us)?;
+        self.out.write_all(&hdr)?;
         self.out.write_all(&bytes)
     }
 
@@ -82,35 +99,55 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
     Ok(true)
 }
 
+fn btsnoop_invalid_data(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+/// Validates a 16-byte btsnoop file header (magic + H4 datalink).
+fn parse_file_header(hdr: &[u8; 16]) -> io::Result<()> {
+    if &hdr[..8] != MAGIC {
+        return Err(btsnoop_invalid_data("not a btsnoop file"));
+    }
+    if u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) != DATALINK_H4 {
+        return Err(btsnoop_invalid_data("btsnoop datalink is not H4 (1002)"));
+    }
+    Ok(())
+}
+
+/// Validates a 24-byte btsnoop record header, returning `(included_len, direction, unix_us)`.
+fn parse_record_header(rec: &[u8; 24]) -> io::Result<(u32, Direction, i64)> {
+    let incl = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]);
+    if incl > MAX_RECORD {
+        return Err(btsnoop_invalid_data("btsnoop record too large"));
+    }
+    let flags = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]);
+    let ts = i64::from_be_bytes([rec[16], rec[17], rec[18], rec[19], rec[20], rec[21], rec[22], rec[23]]);
+    let unix_us = ts
+        .checked_sub(EPOCH_DELTA_US)
+        .ok_or_else(|| btsnoop_invalid_data("btsnoop timestamp out of range"))?;
+    let direction = if flags & 1 == 0 {
+        Direction::HostToController
+    } else {
+        Direction::ControllerToHost
+    };
+    Ok((incl, direction, unix_us))
+}
+
 /// Reads every record of a btsnoop file. Each record's bytes must be one
 /// well-formed H4 frame ([`Frame::parse`]).
 pub fn read_all<R: Read>(mut r: R) -> io::Result<Vec<Record>> {
-    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
     let mut hdr = [0u8; 16];
     r.read_exact(&mut hdr)?;
-    if &hdr[..8] != MAGIC {
-        return Err(bad("not a btsnoop file"));
-    }
-    if u32::from_be_bytes(hdr[12..16].try_into().unwrap()) != DATALINK_H4 {
-        return Err(bad("btsnoop datalink is not H4 (1002)"));
-    }
+    parse_file_header(&hdr)?;
     let mut out = Vec::new();
     let mut rec = [0u8; 24];
     while read_exact_or_eof(&mut r, &mut rec)? {
-        let incl = u32::from_be_bytes(rec[4..8].try_into().unwrap());
-        if incl > MAX_RECORD {
-            return Err(bad("btsnoop record too large"));
-        }
-        let flags = u32::from_be_bytes(rec[8..12].try_into().unwrap());
-        let ts = i64::from_be_bytes(rec[16..24].try_into().unwrap());
+        let (incl, direction, unix_us) = parse_record_header(&rec)?;
         let mut data = vec![0u8; incl as usize];
         r.read_exact(&mut data)?;
-        let frame = Frame::parse(&data).map_err(|e| bad(&format!("btsnoop record: {e}")))?;
-        out.push(Record {
-            direction: if flags & 1 == 0 { Direction::HostToController } else { Direction::ControllerToHost },
-            unix_us: ts - EPOCH_DELTA_US,
-            frame,
-        });
+        let frame = Frame::parse(&data)
+            .map_err(|e| btsnoop_invalid_data(&format!("btsnoop record: {e}")))?;
+        out.push(Record { direction, unix_us, frame });
     }
     Ok(out)
 }
@@ -120,7 +157,7 @@ pub fn read_all<R: Read>(mut r: R) -> io::Result<Vec<Record>> {
 /// key. Unknown or short packets are left alone.
 pub fn redact(h4: &mut [u8]) {
     fn zero(b: &mut [u8], from: usize, len: usize) {
-        if let Some(s) = b.get_mut(from..from + len) {
+        if let Some(s) = from.checked_add(len).and_then(|end| b.get_mut(from..end)) {
             s.fill(0);
         }
     }
@@ -200,5 +237,123 @@ mod tests {
         w.extend_from_slice(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]); // huge included length
         w.extend_from_slice(&[0; 16]);
         assert!(read_all(&w[..]).is_err());
+    }
+
+    #[test]
+    fn refuses_timestamp_overflow() {
+        let mut w = Writer::new(Vec::new()).unwrap();
+        let frame = Frame::parse(&[0x01, 0x03, 0x0c, 0x00]).unwrap();
+        let err = w.write(&Record {
+            direction: Direction::HostToController,
+            unix_us: i64::MAX,
+            frame: frame.clone(),
+        });
+        assert!(err.is_err());
+
+        w.write(&Record {
+            direction: Direction::HostToController,
+            unix_us: 0,
+            frame,
+        })
+        .unwrap();
+        let mut raw = w.into_inner();
+        // Overwrite the record's 8-byte timestamp (bytes 32..40) with i64::MIN.
+        raw[32..40].copy_from_slice(&i64::MIN.to_be_bytes());
+        assert!(read_all(&raw[..]).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_btsnoop_file_and_record_headers_no_panic_and_bounds() {
+        let hdr: [u8; 16] = kani::any();
+        let hdr_res = parse_file_header(&hdr);
+        if &hdr[..8] != MAGIC || u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) != DATALINK_H4 {
+            assert!(hdr_res.is_err());
+        } else {
+            assert!(hdr_res.is_ok());
+        }
+
+        let rec: [u8; 24] = kani::any();
+        let incl = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]);
+        let ts = i64::from_be_bytes([rec[16], rec[17], rec[18], rec[19], rec[20], rec[21], rec[22], rec[23]]);
+        match parse_record_header(&rec) {
+            Ok((got_incl, _, unix_us)) => {
+                assert_eq!(got_incl, incl);
+                assert!(got_incl <= MAX_RECORD);
+                assert_eq!(unix_us.checked_add(EPOCH_DELTA_US), Some(ts));
+            }
+            Err(_) => {
+                assert!(incl > MAX_RECORD || ts.checked_sub(EPOCH_DELTA_US).is_none());
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_btsnoop_encode_decode_record_header_roundtrip() {
+        let dir = if kani::any() {
+            Direction::HostToController
+        } else {
+            Direction::ControllerToHost
+        };
+        let kind = match kani::any::<u8>() % 5 {
+            0 => Kind::Command,
+            1 => Kind::Acl,
+            2 => Kind::Sco,
+            3 => Kind::Event,
+            _ => Kind::Iso,
+        };
+        let frame_len: usize = kani::any();
+        let unix_us: i64 = kani::any();
+
+        match encode_record_header(dir, kind, frame_len, unix_us) {
+            Ok(hdr) => {
+                assert!(frame_len <= u32::MAX as usize);
+                assert!(unix_us.checked_add(EPOCH_DELTA_US).is_some());
+                match parse_record_header(&hdr) {
+                    Ok((incl, got_dir, got_us)) => {
+                        assert_eq!(incl as usize, frame_len);
+                        assert!(incl <= MAX_RECORD);
+                        assert_eq!(got_dir, dir);
+                        assert_eq!(got_us, unix_us);
+                    }
+                    Err(_) => {
+                        assert!(frame_len > MAX_RECORD as usize);
+                    }
+                }
+            }
+            Err(_) => {
+                assert!(frame_len > u32::MAX as usize || unix_us.checked_add(EPOCH_DELTA_US).is_none());
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_btsnoop_redact_no_panic() {
+        let mut buf: [u8; 48] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        redact(&mut buf[..len]);
+    }
+
+    #[kani::proof]
+    fn prove_btsnoop_redact_zeroes_key_material() {
+        let mut cmd: [u8; 22] = kani::any();
+        cmd[0] = 0x01;
+        cmd[1] = 0x1A;
+        cmd[2] = 0x20; // LE_Long_Term_Key_Request_Reply
+        redact(&mut cmd);
+        assert_eq!(&cmd[6..22], &[0u8; 16]);
+
+        let mut ev: [u8; 26] = kani::any();
+        ev[0] = 0x04;
+        ev[1] = 0x18; // Link_Key_Notification
+        redact(&mut ev);
+        assert_eq!(&ev[9..25], &[0u8; 16]);
     }
 }

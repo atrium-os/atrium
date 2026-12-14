@@ -81,7 +81,7 @@ pub fn creatable(name: &str) -> Result<()> {
 /// The up-case table as stored: `0xFFFF, n` skips `n` identity entries.
 fn decompress_upcase(raw: &[u8]) -> Vec<u16> {
     let mut t: Vec<u16> = (0..=u16::MAX).collect();
-    let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     let mut i = 0usize;
     let mut k = 0usize;
     while i < units.len() && k < t.len() {
@@ -112,7 +112,7 @@ impl<D: BlockDev> ExVolume<D> {
     pub(crate) fn load_upcase(&mut self) {
         let t = self
             .upcase_at
-            .filter(|&(_, len)| len >= 2 && len <= 256 * 1024)
+            .filter(|&(_, len)| (2..=256 * 1024).contains(&len))
             .and_then(|(first, len)| {
                 let cl = self.clusters(first, len, false).or_else(|_| self.clusters(first, len, true)).ok()?;
                 let cs = self.g.cluster_size as usize;
@@ -147,7 +147,7 @@ impl<D: BlockDev> ExVolume<D> {
         let mut h = 0u16;
         for u in name.encode_utf16() {
             for b in self.up(u).to_le_bytes() {
-                h = (h >> 1 | h << 15).wrapping_add(u16::from(b));
+                h = h.rotate_right(1).wrapping_add(u16::from(b));
             }
         }
         h
@@ -424,6 +424,7 @@ impl<D: BlockDev> ExVolume<D> {
     }
 
     /// A new entry set for `name`.
+    #[allow(clippy::too_many_arguments)]
     fn new_set(&self, name: &str, attr: u16, first: u32, len: u64, valid: u64, flags: u8, now: i64) -> Vec<u8> {
         let units: Vec<u16> = name.encode_utf16().collect();
         let names = units.len().div_ceil(15);
@@ -689,7 +690,7 @@ impl<D: BlockDev> ExVolume<D> {
                 None => e.first = 0,
             }
         }
-        self.w.chain = (e.first != 0).then(|| (e.first, chain));
+        self.w.chain = (e.first != 0).then_some((e.first, chain));
         e.len = len;
         e.valid = e.valid.min(len);
         e.mtime = now;

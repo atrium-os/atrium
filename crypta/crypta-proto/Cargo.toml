@@ -10,3 +10,6 @@ description = "What Crypta's processes say to each other (docs/spec/vpn.md §3):
 serde    = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 zeroize  = { version = "1" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

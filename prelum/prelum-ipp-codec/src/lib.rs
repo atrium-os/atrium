@@ -276,9 +276,17 @@ impl Message {
         out
     }
 
+    /// Validates the wire framing, limits, nesting, and fixed-size value
+    /// payloads of an IPP message without allocating. Returns the offset where
+    /// document data (if any) starts.
+    pub fn validate(buf: &[u8], limits: &Limits) -> Result<usize, Error> {
+        Validator { buf, pos: 0, limits, attributes: 0, values: 0 }.message()
+    }
+
     /// Decodes a message. Returns it and the offset where document data (if
     /// any) starts.
     pub fn decode(buf: &[u8], limits: &Limits) -> Result<(Message, usize), Error> {
+        Self::validate(buf, limits)?;
         Decoder { buf, pos: 0, limits, attributes: 0, values: 0 }.message()
     }
 }
@@ -381,6 +389,183 @@ fn encode_value(out: &mut Vec<u8>, name: &str, v: &Value) {
             put_u16(out, 0);
         }
         Value::Unsupported | Value::Unknown | Value::NoValue => put_u16(out, 0),
+    }
+}
+
+struct ValidateState {
+    groups: usize,
+    has_group: bool,
+    has_attr: bool,
+    depth: usize,
+    member_mask: u64,
+    max_depth: usize,
+}
+
+impl ValidateState {
+    fn new(max_depth: usize) -> Self {
+        Self { groups: 0, has_group: false, has_attr: false, depth: 0, member_mask: 0, max_depth: max_depth.min(64) }
+    }
+    fn set_member(&mut self, val: bool) {
+        let bit = 1u64 << (self.depth - 1);
+        if val {
+            self.member_mask |= bit;
+        } else {
+            self.member_mask &= !bit;
+        }
+    }
+    fn has_member(&self) -> bool {
+        (self.member_mask & (1u64 << (self.depth - 1))) != 0
+    }
+}
+
+struct Validator<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    limits: &'a Limits,
+    attributes: usize,
+    values: usize,
+}
+
+impl<'a> Validator<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        let end = self.pos.checked_add(n).ok_or(Error::Truncated)?;
+        if end > self.buf.len() {
+            return Err(Error::Truncated);
+        }
+        if end > self.limits.max_bytes {
+            return Err(Error::TooLarge("bytes"));
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16, Error> {
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+    fn field(&mut self) -> Result<&'a [u8], Error> {
+        let n = self.u16()? as usize;
+        self.take(n)
+    }
+    fn count_attribute(&mut self) -> Result<(), Error> {
+        if self.attributes >= self.limits.max_attributes {
+            return Err(Error::TooLarge("attributes"));
+        }
+        self.attributes += 1;
+        Ok(())
+    }
+    fn validate_scalar(&mut self, t: u8) -> Result<(), Error> {
+        let bytes = self.field()?;
+        let fixed = |n: usize| if bytes.len() == n { Ok(()) } else { Err(Error::BadLength { tag: t }) };
+        match t {
+            tag::INTEGER | tag::ENUM => fixed(4),
+            tag::BOOLEAN => fixed(1),
+            tag::DATE_TIME => fixed(11),
+            tag::RESOLUTION => fixed(9),
+            tag::RANGE_OF_INTEGER => fixed(8),
+            tag::TEXT_WITH_LANGUAGE | tag::NAME_WITH_LANGUAGE => {
+                split_lang(bytes).ok_or(Error::BadLength { tag: t })?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn step(&mut self, s: &mut ValidateState) -> Result<Option<usize>, Error> {
+        let t = self.u8()?;
+        if s.depth == 0 {
+            if t == tag::END {
+                return Ok(Some(self.pos));
+            }
+            if t < 0x10 {
+                if t == 0x00 {
+                    return Err(Error::UnsupportedTag(t));
+                }
+                if s.groups >= self.limits.max_groups {
+                    return Err(Error::TooLarge("groups"));
+                }
+                s.groups += 1;
+                s.has_group = true;
+                s.has_attr = false;
+                return Ok(None);
+            }
+            if !s.has_group {
+                return Err(Error::Malformed("value before any group"));
+            }
+            let name = self.field()?;
+            if name.is_empty() {
+                if !s.has_attr {
+                    return Err(Error::Malformed("additional value with no attribute"));
+                }
+            } else {
+                self.count_attribute()?;
+                s.has_attr = true;
+            }
+        } else {
+            if t < 0x10 {
+                return Err(Error::Malformed("group tag inside a collection"));
+            }
+            let name = self.field()?;
+            if !name.is_empty() {
+                return Err(Error::Malformed("named value inside a collection"));
+            }
+            if t == tag::END_COLLECTION {
+                let _ = self.field()?;
+                s.depth -= 1;
+                if s.depth > 0 && !s.has_member() {
+                    return Err(Error::Malformed("collection value before a member name"));
+                }
+                return Ok(None);
+            }
+            if t == tag::MEMBER_ATTR_NAME {
+                self.count_attribute()?;
+                let n = self.field()?;
+                if n.is_empty() {
+                    return Err(Error::Malformed("empty member name"));
+                }
+                s.set_member(true);
+                return Ok(None);
+            }
+        }
+
+        if self.values >= self.limits.max_values {
+            return Err(Error::TooLarge("values"));
+        }
+        self.values += 1;
+        if t == tag::EXTENSION {
+            return Err(Error::UnsupportedTag(t));
+        }
+        if t == tag::BEG_COLLECTION {
+            let _ = self.field()?;
+            if s.depth >= s.max_depth {
+                return Err(Error::TooDeep);
+            }
+            s.depth += 1;
+            s.set_member(false);
+            return Ok(None);
+        }
+        if t == tag::END_COLLECTION || t == tag::MEMBER_ATTR_NAME {
+            let _ = self.field()?;
+            return Err(Error::Malformed("collection tag outside a collection"));
+        }
+        self.validate_scalar(t)?;
+        if s.depth > 0 && !s.has_member() {
+            return Err(Error::Malformed("collection value before a member name"));
+        }
+        Ok(None)
+    }
+
+    fn message(mut self) -> Result<usize, Error> {
+        let _ = self.take(8)?;
+        let mut s = ValidateState::new(self.limits.max_depth);
+        loop {
+            if let Some(end) = self.step(&mut s)? {
+                return Ok(end);
+            }
+        }
     }
 }
 
@@ -707,5 +892,140 @@ mod tests {
     fn display_text_cleans() {
         assert_eq!(display_text("Office\u{202E}evil\x07 printer", 200), "Officeevil printer");
         assert_eq!(display_text("ééé", 5), "éé");
+    }
+
+    #[test]
+    fn validate_matches_decode() {
+        let m = sample();
+        let mut b = m.encode();
+        b.extend_from_slice(b"%PDF-");
+        assert_eq!(Message::validate(&b, &Limits::default()), Ok(b.len() - 5));
+        for n in 0..b.len() {
+            assert_eq!(Message::validate(&b[..n], &Limits::default()).err(), Message::decode(&b[..n], &Limits::default()).err(), "prefix {n}");
+        }
+        let cases: &[&[u8]] = &[
+            &[2, 0, 0, 0, 0, 0, 0, 1, tag::INTEGER, 0, 1, b'a', 0, 4, 0, 0, 0, 1, 3],
+            &[2, 0, 0, 0, 0, 0, 0, 1, 1, tag::INTEGER, 0, 1, b'a', 0, 3, 0, 0, 1, 3],
+            &[2, 0, 0, 0, 0, 0, 0, 1, 1, 0x7F, 0, 1, b'a', 0, 4, 0, 0, 0, 1, 3],
+            &[2, 0, 0, 0, 0, 0, 0, 1, 0, 3],
+            &[2, 0, 0, 0, 0, 0, 0, 1, 1, tag::END_COLLECTION, 0, 1, b'a', 0, 0, 3],
+            &[2, 0, 0, 0, 0, 0, 0, 1, 1, tag::BEG_COLLECTION, 0, 1, b'c', 0, 0, tag::INTEGER, 0, 0, 0, 4, 0, 0, 0, 1, tag::END_COLLECTION, 0, 0, 0, 0, 3],
+            &[2, 0, 0, 0, 0, 0, 0, 1, 1, tag::BEG_COLLECTION, 0, 1, b'c', 0, 0, 1, 0, 0, 0, 0, 3],
+            &[2, 0, 0, 0, 0, 0, 0, 1, 1, tag::BEG_COLLECTION, 0, 1, b'c', 0, 0, tag::MEMBER_ATTR_NAME, 0, 0, 0, 0, 3],
+        ];
+        for c in cases {
+            assert_eq!(Message::validate(c, &Limits::default()).err(), Message::decode(c, &Limits::default()).err());
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_validate_32_no_panic_and_bounds() {
+        let buf: [u8; 32] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let max_groups: usize = kani::any();
+        let max_attributes: usize = kani::any();
+        let max_values: usize = kani::any();
+        let max_bytes: usize = kani::any();
+        kani::assume(max_groups <= 1 && max_attributes <= 1 && max_values <= 1);
+
+        let lim = Limits { max_bytes, max_attributes, max_values, max_depth: 0, max_groups };
+
+        if let Ok(off) = Message::validate(&buf[..len], &lim) {
+            assert!(off <= len);
+            assert!(off <= lim.max_bytes);
+            assert!(off >= 9);
+            assert_eq!(buf[off - 1], tag::END);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_validate_step_64_no_panic_and_progress() {
+        let buf: [u8; 64] = kani::any();
+        let len: usize = kani::any();
+        let pos: usize = kani::any();
+        kani::assume(len <= buf.len() && pos <= len);
+
+        let max_groups: usize = kani::any();
+        let max_attributes: usize = kani::any();
+        let max_values: usize = kani::any();
+        let max_depth: usize = kani::any();
+        let max_bytes: usize = kani::any();
+        let groups: usize = kani::any();
+        let attributes: usize = kani::any();
+        let values: usize = kani::any();
+        let depth: usize = kani::any();
+        kani::assume(depth <= 64);
+
+        let lim = Limits { max_bytes, max_attributes, max_values, max_depth, max_groups };
+        let mut v = Validator { buf: &buf[..len], pos, limits: &lim, attributes, values };
+        let mut s = ValidateState {
+            groups,
+            has_group: kani::any(),
+            has_attr: kani::any(),
+            depth,
+            member_mask: kani::any(),
+            max_depth: max_depth.min(64),
+        };
+
+        if let Ok(done) = v.step(&mut s) {
+            assert!(v.pos > pos && v.pos <= len && v.pos <= max_bytes);
+            assert!(s.depth <= s.max_depth.max(depth));
+            if let Some(end) = done {
+                assert_eq!(end, v.pos);
+                assert_eq!(buf[end - 1], tag::END);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_validate_scalar_32_no_panic() {
+        let buf: [u8; 32] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let lim = Limits::default();
+        let mut v = Validator { buf: &buf[..len], pos: 0, limits: &lim, attributes: 0, values: 0 };
+        let t: u8 = kani::any();
+        if v.validate_scalar(t).is_ok() {
+            assert!(v.pos >= 2 && v.pos <= len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_validate_short_header_fails() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len < 8);
+        let res = Message::validate(&buf[..len], &Limits::default());
+        assert_eq!(res, Err(Error::Truncated));
+    }
+
+    #[kani::proof]
+    fn prove_split_lang_no_panic_and_exact_len() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Some((l, t)) = split_lang(&buf[..len]) {
+            assert_eq!(4 + l.len() + t.len(), len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_printer_reason_no_panic() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            let _ = printer::reason(s);
+        }
     }
 }

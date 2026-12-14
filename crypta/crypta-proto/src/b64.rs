@@ -2,6 +2,18 @@
 
 const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+#[inline]
+fn decode_char(ch: u8) -> Option<u32> {
+    match ch {
+        b'A'..=b'Z' => Some(u32::from(ch - b'A')),
+        b'a'..=b'z' => Some(u32::from(ch - b'a') + 26),
+        b'0'..=b'9' => Some(u32::from(ch - b'0') + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
 pub fn encode(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
     for c in b.chunks(3) {
@@ -30,7 +42,7 @@ pub fn key(s: &str) -> Option<[u8; 32]> {
     let mut bits = 0;
     let mut k = 0;
     for &ch in &b[..43] {
-        let v = A.iter().position(|&a| a == ch)? as u32;
+        let v = decode_char(ch)?;
         n = (n << 6) | v;
         bits += 6;
         if bits >= 8 {
@@ -70,11 +82,14 @@ mod tests {
 /// Any standard base64 (padding optional, no whitespace inside): a PEM
 /// body's lines joined, for one.
 pub fn decode(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim_end_matches('=');
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut b = s.as_bytes();
+    while b.last() == Some(&b'=') {
+        b = &b[..b.len() - 1];
+    }
+    let mut out = Vec::with_capacity(b.len() * 3 / 4);
     let (mut n, mut bits) = (0u32, 0);
-    for ch in s.bytes() {
-        n = (n << 6) | A.iter().position(|&a| a == ch)? as u32;
+    for &ch in b {
+        n = (n << 6) | decode_char(ch)?;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
@@ -94,5 +109,73 @@ mod decode_tests {
             assert_eq!(super::decode(&super::encode(&b)), Some(b));
         }
         assert_eq!(super::decode("a b"), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(46)]
+    fn prove_b64_key_no_panic_and_rejects_bad_shape() {
+        // Length != 44 is rejected immediately without entering the decode loop.
+        let short_len: usize = kani::any();
+        kani::assume(short_len <= 4);
+        let short_raw: [u8; 4] = kani::any();
+        for &b in &short_raw {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: all bytes are < 0x80.
+        let short_s = unsafe { std::str::from_utf8_unchecked(&short_raw[..short_len]) };
+        assert!(key(short_s).is_none());
+
+        // 44-byte key with symbolic last data char (index 42, where spare bits
+        // live) and symbolic padding char (index 43): exercises alphabet lookup,
+        // padding check, and spare-bit canonical check without heap allocation.
+        let mut buf = [b'A'; 44];
+        let c42: u8 = kani::any();
+        let c43: u8 = kani::any();
+        kani::assume(c42 < 0x80 && c43 < 0x80);
+        buf[42] = c42;
+        buf[43] = c43;
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&buf) };
+        let res = key(s);
+        if c43 != b'=' {
+            assert!(res.is_none());
+        } else if let Some(v) = decode_char(c42) {
+            if (v & 0x03) != 0 {
+                assert!(res.is_none());
+            } else {
+                assert!(res.is_some());
+            }
+        } else {
+            assert!(res.is_none());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_b64_decode_no_panic() {
+        let sym: [u8; 4] = kani::any();
+        for &b in &sym {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= sym.len());
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&sym[..len]) };
+        if let Some(out) = decode(s) {
+            assert!(out.len() <= (len * 3) / 4);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_b64_encode_no_panic_and_length() {
+        let raw: [u8; 3] = kani::any();
+        let enc = encode(&raw);
+        assert_eq!(enc.len(), 4);
     }
 }

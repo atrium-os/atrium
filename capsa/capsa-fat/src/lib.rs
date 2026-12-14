@@ -70,6 +70,9 @@ pub trait BlockDev {
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<()>;
     fn write_at(&mut self, off: u64, buf: &[u8]) -> Result<()>;
     fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }
@@ -162,7 +165,7 @@ impl<D: BlockDev> Aligned<D> {
 
 impl<D: BlockDev> BlockDev for Aligned<D> {
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<()> {
-        if off % self.sector == 0 && buf.len() as u64 % self.sector == 0 {
+        if off.is_multiple_of(self.sector) && (buf.len() as u64).is_multiple_of(self.sector) {
             return self.inner.read_at(off, buf);
         }
         let (a, n) = self.span(off, buf.len())?;
@@ -173,7 +176,7 @@ impl<D: BlockDev> BlockDev for Aligned<D> {
         Ok(())
     }
     fn write_at(&mut self, off: u64, buf: &[u8]) -> Result<()> {
-        if off % self.sector == 0 && buf.len() as u64 % self.sector == 0 {
+        if off.is_multiple_of(self.sector) && (buf.len() as u64).is_multiple_of(self.sector) {
             return self.inner.write_at(off, buf);
         }
         let (a, n) = self.span(off, buf.len())?;

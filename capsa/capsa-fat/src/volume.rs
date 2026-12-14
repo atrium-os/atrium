@@ -90,7 +90,7 @@ impl<D: BlockDev> Volume<D> {
         let (_, data) = self.dir_data(dir)?;
         let mut a = Assembler::default();
         let mut out = Vec::new();
-        for (i, e) in data.chunks_exact(32).enumerate() {
+        for (i, e) in data.as_chunks::<32>().0.iter().enumerate() {
             match a.feed(dir, i as u32, e) {
                 Slot::End => break,
                 Slot::Entry(mut x) => {

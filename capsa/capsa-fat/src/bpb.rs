@@ -40,6 +40,12 @@ impl Geometry {
     /// Parse and check a boot sector (`bs`: at least 512 bytes) for a
     /// device of `dev_len` bytes.
     pub fn parse(bs: &[u8], dev_len: u64) -> Result<Self> {
+        let (mut g, label_bytes) = Self::parse_core(bs, dev_len)?;
+        g.label = label_bytes.and_then(crate::dir::label);
+        Ok(g)
+    }
+
+    pub(crate) fn parse_core(bs: &[u8], dev_len: u64) -> Result<(Self, Option<&[u8]>)> {
         if bs.len() < 512 {
             return Err(Error::NotFat("short boot sector"));
         }
@@ -141,35 +147,101 @@ impl Geometry {
             return Err(Error::NotFat("volume larger than the device"));
         }
         let ext_sig = if fat_type == FatType::Fat32 { bs[0x42] } else { bs[0x26] };
-        let label = if ext_sig == 0x29 { bs.get(label_at..label_at + 11).and_then(crate::dir::label) } else { None };
-        Ok(Geometry {
-            fat_type,
-            bytes_per_sector: bps,
-            cluster_size,
-            clusters,
-            fat_offset: reserved * bps64,
-            fat_bytes,
-            num_fats,
-            active_fat,
-            root_offset: (reserved + u64::from(num_fats) * fat_sectors) * bps64,
-            root_entries,
-            root_cluster,
-            data_offset: meta * bps64,
-            fsinfo_offset,
-            volume_bytes,
-            label,
-        })
+        let label_bytes = if ext_sig == 0x29 { bs.get(label_at..label_at + 11) } else { None };
+        Ok((
+            Geometry {
+                fat_type,
+                bytes_per_sector: bps,
+                cluster_size,
+                clusters,
+                fat_offset: reserved * bps64,
+                fat_bytes,
+                num_fats,
+                active_fat,
+                root_offset: (reserved + u64::from(num_fats) * fat_sectors) * bps64,
+                root_entries,
+                root_cluster,
+                data_offset: meta * bps64,
+                fsinfo_offset,
+                volume_bytes,
+                label: None,
+            },
+            label_bytes,
+        ))
     }
 
     /// The byte offset of cluster `c` (2..clusters+2).
     pub fn cluster_offset(&self, c: u32) -> Option<u64> {
-        if c < 2 || c >= self.clusters + 2 {
+        if !self.valid_cluster(c) {
             return None;
         }
         Some(self.data_offset + u64::from(c - 2) * u64::from(self.cluster_size))
     }
 
     pub fn valid_cluster(&self, c: u32) -> bool {
-        c >= 2 && c < self.clusters + 2
+        c >= 2 && c - 2 < self.clusters
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_bpb_parse_no_panic_and_invariants() {
+        let bs: [u8; 512] = kani::any();
+        let dev_len: u64 = kani::any();
+
+        if let Ok((g, label_bytes)) = Geometry::parse_core(&bs, dev_len) {
+            assert!(matches!(g.bytes_per_sector, 512 | 1024 | 2048 | 4096));
+            assert!(g.cluster_size >= g.bytes_per_sector && g.cluster_size <= 256 * 1024);
+            assert_eq!(g.cluster_size % g.bytes_per_sector, 0);
+            assert!(g.clusters >= 1 && g.clusters <= 0x0FFF_FFF5);
+            assert!(g.num_fats >= 1 && g.num_fats <= 4);
+            assert!(g.fat_bytes > 0 && g.fat_bytes % u64::from(g.bytes_per_sector) == 0);
+            assert!(g.fat_offset > 0);
+            assert!(g.data_offset > g.fat_offset);
+            assert!(g.volume_bytes <= dev_len);
+            let data_end = g.data_offset + u64::from(g.clusters) * u64::from(g.cluster_size);
+            assert!(data_end <= g.volume_bytes);
+            if g.fat_type == FatType::Fat32 {
+                assert_eq!(g.root_entries, 0);
+                assert!(g.valid_cluster(g.root_cluster));
+            } else {
+                assert!(g.root_entries > 0);
+            }
+            if let Some(active) = g.active_fat {
+                assert!(active < g.num_fats);
+            }
+            if let Some(lb) = label_bytes {
+                assert_eq!(lb.len(), 11);
+            }
+            assert!(g.cluster_offset(0).is_none());
+            assert!(g.cluster_offset(1).is_none());
+            assert!(g.cluster_offset(g.clusters + 2).is_none());
+
+            let c: u32 = kani::any();
+            match g.cluster_offset(c) {
+                Some(off) => {
+                    assert!(g.valid_cluster(c));
+                    assert!(off >= g.data_offset);
+                    assert!(off + u64::from(g.cluster_size) <= g.volume_bytes);
+                }
+                None => {
+                    assert!(!g.valid_cluster(c));
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_bpb_short_sector_rejected() {
+        let bs: [u8; 512] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len < 512);
+        let dev_len: u64 = kani::any();
+        assert!(Geometry::parse_core(&bs[..len], dev_len).is_err());
     }
 }

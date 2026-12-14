@@ -38,6 +38,7 @@ on:
       - 'aura/**'
       - 'capsa/**'
       - 'frescod/**'
+      - 'fresco-protocol/**'
       - 'fresco-vulkan/**'
       - 'fresco-split/**'
       - 'fresco-compute/**'
@@ -232,6 +233,10 @@ jobs:
             --config 'build.build-dir="/tmp/atrium-build-ci"' \
             --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
             -- -D clippy::undocumented_unsafe_blocks)
+          (cd atrium-vk-icd && cargo clippy --lib --bins --target aarch64-unknown-freebsd \
+            --config 'build.build-dir="/tmp/atrium-build-ci"' \
+            --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
+            -- -D clippy::undocumented_unsafe_blocks)
           (cd atrium-tessera/rs && GIT_CONFIG_GLOBAL=/dev/null cargo clippy --workspace --lib --bins --target aarch64-unknown-freebsd \
             --config 'build.build-dir="/tmp/atrium-build-ci"' \
             --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
@@ -284,7 +289,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cache/miri
-          key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'arca/arca-store/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'crypta/Cargo.lock', 'hospes/Cargo.lock') }}
+          key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'arca/arca-store/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'crypta/Cargo.lock', 'hospes/Cargo.lock', 'capsa/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock') }}
           restore-keys: rust-verif-miri-
       - name: Run Miri checks
         run: sh scripts/miri-check.sh
@@ -300,7 +305,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: rust-verif-kani-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'arca/arca-store/Cargo.lock', 'crypta/Cargo.lock', 'hospes/Cargo.lock', 'lyra-protocol/Cargo.lock') }}
+          key: rust-verif-kani-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'arca/arca-store/Cargo.lock', 'crypta/Cargo.lock', 'hospes/Cargo.lock', 'lyra-protocol/Cargo.lock', 'capsa/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock') }}
           restore-keys: rust-verif-kani-
       - name: Rust and Kani 0.68.0
         run: |

@@ -179,56 +179,64 @@ impl Decoder {
         }
     }
 
+    /// Advances the decoder by one state transition, consuming `1..=data.len()`
+    /// bytes when `Ok(consumed)` is returned (`data` must be non-empty).
+    fn step(&mut self, data: &[u8], out: &mut impl FnMut(Frame)) -> Result<usize, Error> {
+        let consumed = match self.state {
+            State::Failed => return Err(Error::Failed),
+            State::Type => {
+                let t = data[0];
+                match Kind::from_byte(t) {
+                    Some(k) => {
+                        self.buf.clear();
+                        self.state = State::Header(k);
+                        1
+                    }
+                    None => {
+                        self.state = State::Failed;
+                        return Err(Error::UnknownType(t));
+                    }
+                }
+            }
+            State::Header(k) => {
+                let need = k.header_len() - self.buf.len();
+                let n = need.min(data.len());
+                self.buf.extend_from_slice(&data[..n]);
+                if self.buf.len() == k.header_len() {
+                    let pl = k.payload_len(&self.buf);
+                    if pl > max_payload(k) {
+                        self.state = State::Failed;
+                        return Err(Error::TooLong { kind: k, len: pl });
+                    }
+                    self.state = State::Payload(k, k.header_len() + pl);
+                }
+                n
+            }
+            State::Payload(_, total) => {
+                let n = (total - self.buf.len()).min(data.len());
+                self.buf.extend_from_slice(&data[..n]);
+                n
+            }
+        };
+        // A zero-length payload completes as soon as the header does.
+        if let State::Payload(k, total) = self.state {
+            if self.buf.len() == total {
+                out(Frame { kind: k, packet: std::mem::take(&mut self.buf) });
+                self.state = match self.typed {
+                    Some(k) => State::Header(k),
+                    None => State::Type,
+                };
+            }
+        }
+        Ok(consumed)
+    }
+
     /// Feeds bytes; calls `out` for each complete frame. Stops at the first
     /// error and stays failed.
     pub fn push(&mut self, mut data: &[u8], mut out: impl FnMut(Frame)) -> Result<(), Error> {
         while !data.is_empty() {
-            match self.state {
-                State::Failed => return Err(Error::Failed),
-                State::Type => {
-                    let t = data[0];
-                    data = &data[1..];
-                    match Kind::from_byte(t) {
-                        Some(k) => {
-                            self.buf.clear();
-                            self.state = State::Header(k);
-                        }
-                        None => {
-                            self.state = State::Failed;
-                            return Err(Error::UnknownType(t));
-                        }
-                    }
-                }
-                State::Header(k) => {
-                    let need = k.header_len() - self.buf.len();
-                    let n = need.min(data.len());
-                    self.buf.extend_from_slice(&data[..n]);
-                    data = &data[n..];
-                    if self.buf.len() == k.header_len() {
-                        let pl = k.payload_len(&self.buf);
-                        if pl > max_payload(k) {
-                            self.state = State::Failed;
-                            return Err(Error::TooLong { kind: k, len: pl });
-                        }
-                        self.state = State::Payload(k, k.header_len() + pl);
-                    }
-                }
-                State::Payload(_, total) => {
-                    let n = (total - self.buf.len()).min(data.len());
-                    self.buf.extend_from_slice(&data[..n]);
-                    data = &data[n..];
-                }
-            }
-            // A zero-length payload completes as soon as the header does.
-            if let State::Payload(k, total) = self.state {
-                if self.buf.len() == total {
-                    out(Frame { kind: k, packet: std::mem::take(&mut self.buf) });
-                    self.state = match self.typed {
-                        Some(k) => State::Header(k),
-                        None => State::Type,
-                    };
-                }
-            }
+            let n = self.step(data, &mut out)?;
+            data = &data[n..];
         }
         Ok(())
     }
@@ -332,5 +340,147 @@ mod tests {
         extra.push(0);
         assert_eq!(Frame::parse(&extra), Err(Error::TrailingBytes));
         assert_eq!(Frame::parse(&[]), Err(Error::Truncated));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn prove_frame_parse_no_panic_and_roundtrip() {
+        let buf: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let res = Frame::parse(&buf[..len]);
+        if len == 0 {
+            assert_eq!(res, Err(Error::Truncated));
+            return;
+        }
+        match Kind::from_byte(buf[0]) {
+            None => assert_eq!(res, Err(Error::UnknownType(buf[0]))),
+            Some(kind) => {
+                if let Ok(frame) = res {
+                    assert_eq!(frame.kind, kind);
+                    assert!(frame.packet.len() >= kind.header_len());
+                    assert!(frame.packet.len() <= kind.header_len() + max_payload(kind));
+                    assert_eq!(frame.to_bytes(), &buf[..len]);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_oversized_acl_and_iso_rejected_before_buffering() {
+        let is_iso: bool = kani::any();
+        let kind = if is_iso { Kind::Iso } else { Kind::Acl };
+        let h0: u8 = kani::any();
+        let h1: u8 = kani::any();
+        let lo: u8 = kani::any();
+        let hi: u8 = kani::any();
+        let pkt = [kind as u8, h0, h1, lo, hi];
+
+        let raw_len = u16::from_le_bytes([lo, hi]);
+        let pl = if is_iso { (raw_len & 0x3fff) as usize } else { raw_len as usize };
+        kani::assume(pl > max_payload(kind));
+
+        assert_eq!(Frame::parse(&pkt), Err(Error::TooLong { kind, len: pl }));
+
+        // Step from State::Type -> State::Header, then feed the 4-byte header directly.
+        let mut d = Decoder::new();
+        let c1 = d.step(&pkt, &mut |_| {}).expect("type byte must consume 1");
+        assert_eq!(c1, 1);
+        let err = d.step(&pkt[1..], &mut |_| {}).unwrap_err();
+        assert_eq!(err, Error::TooLong { kind, len: pl });
+        assert!(matches!(d.state, State::Failed));
+        assert!(d.buf.len() <= kind.header_len());
+        assert_eq!(d.step(&[0x01], &mut |_| {}), Err(Error::Failed));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_decoder_step_progress_and_bounds() {
+        let kind = match kani::any::<u8>() % 5 {
+            0 => Kind::Command,
+            1 => Kind::Acl,
+            2 => Kind::Sco,
+            3 => Kind::Event,
+            _ => Kind::Iso,
+        };
+        let typed = if kani::any() { Some(kind) } else { None };
+        let data: [u8; 6] = kani::any();
+        let dlen: usize = kani::any();
+        kani::assume((1..=data.len()).contains(&dlen));
+
+        let state_sel: u8 = kani::any();
+        let (state, buf) = match state_sel % 4 {
+            0 => (State::Type, Vec::new()),
+            1 => {
+                let mut b = vec![0u8; 4];
+                let blen: usize = kani::any();
+                kani::assume(blen < kind.header_len());
+                b.truncate(blen);
+                (State::Header(kind), b)
+            }
+            2 => {
+                let mut b = vec![0u8; 4];
+                b.truncate(kind.header_len());
+                let pl: usize = kani::any();
+                kani::assume((1..=max_payload(kind)).contains(&pl));
+                let total = kind.header_len() + pl;
+                let extra: usize = kani::any();
+                kani::assume(extra < pl);
+                // Keep buffered size <= 6 so step stays bounded for CBMC.
+                kani::assume(extra <= 2);
+                b.resize(kind.header_len() + extra, kani::any());
+                (State::Payload(kind, total), b)
+            }
+            _ => (State::Failed, Vec::new()),
+        };
+
+        let mut d = Decoder { state, buf, typed };
+        let mut emitted: Option<Frame> = None;
+        match d.step(&data[..dlen], &mut |f| emitted = Some(f)) {
+            Ok(consumed) => {
+                assert!((1..=dlen).contains(&consumed));
+                assert!(d.buf.len() <= 4 + MAX_ACL_PAYLOAD);
+                if let Some(f) = emitted {
+                    assert!(f.packet.len() >= f.kind.header_len());
+                    assert!(f.packet.len() <= f.kind.header_len() + max_payload(f.kind));
+                    assert!(d.idle());
+                }
+            }
+            Err(err) => {
+                if !matches!(state_sel % 4, 3) {
+                    assert!(matches!(d.state, State::Failed));
+                }
+                if matches!(err, Error::Failed) {
+                    assert_eq!(state_sel % 4, 3);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_decoder_reset_restores_idle() {
+        let kind = match kani::any::<u8>() % 5 {
+            0 => Kind::Command,
+            1 => Kind::Acl,
+            2 => Kind::Sco,
+            3 => Kind::Event,
+            _ => Kind::Iso,
+        };
+        let typed = if kani::any() { Some(kind) } else { None };
+        let mut d = Decoder {
+            state: State::Failed,
+            buf: vec![1, 2, 3],
+            typed,
+        };
+        assert!(!d.idle());
+        d.reset();
+        assert!(d.idle());
+        assert_eq!(d.typed, typed);
     }
 }

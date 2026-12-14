@@ -87,6 +87,44 @@ impl Owners {
     }
 }
 
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_devinfo_line(l: &str) -> Option<(usize, &str, &str, &str)> {
+    let t = l.trim_ascii_start();
+    if t.is_empty() {
+        return None;
+    }
+    let indent = l.len() - t.len();
+    // `name [<description>] [pnpinfo ...] [at ...]`. The description
+    // is the driver's free text (FreeBSD 16 prints it), so it is
+    // skipped before looking for the keywords.
+    let (name, mut rest) = match t.as_bytes().iter().position(|&b| b == b' ') {
+        Some(i) => (&t[..i], &t[i + 1..]),
+        None => (t, ""),
+    };
+    if rest.starts_with('<') {
+        rest = rest.as_bytes().iter().position(|&b| b == b'>').map_or("", |e| &rest[e + 1..]);
+    }
+    let rest = rest.trim_ascii();
+    let (head, loc) = if let Some(after) = rest.strip_prefix("at ") {
+        ("", after.trim_ascii())
+    } else if let Some(i) = find_bytes(rest.as_bytes(), b" at ") {
+        (&rest[..i], rest[i + 4..].trim_ascii())
+    } else {
+        (rest, "")
+    };
+    let pnp = if let Some(after) = head.strip_prefix("pnpinfo ") {
+        after.trim_ascii()
+    } else if let Some(i) = find_bytes(head.as_bytes(), b" pnpinfo ") {
+        head[i + 9..].trim_ascii()
+    } else {
+        ""
+    };
+    Some((indent, name, pnp, loc))
+}
+
 /// `devinfo -v` prints the device tree, two spaces of indent per level,
 /// each device as `name pnpinfo P at L` (`unknown` for a child with no
 /// driver; `pnpinfo` and `at` omitted when empty). This turns every child
@@ -103,24 +141,7 @@ pub fn devinfo_lines(text: &str) -> Vec<String> {
     let devs: Vec<Dev> = text
         .lines()
         .filter_map(|l| {
-            let t = l.trim_start();
-            if t.is_empty() {
-                return None;
-            }
-            let indent = l.len() - t.len();
-            // `name [<description>] [pnpinfo ...] [at ...]`. The description
-            // is the driver's free text (FreeBSD 16 prints it), so it is
-            // skipped before looking for the keywords.
-            let (name, mut rest) = t.split_once(' ').unwrap_or((t, ""));
-            if rest.starts_with('<') {
-                rest = rest.find('>').map_or("", |e| &rest[e + 1..]);
-            }
-            let rest = format!(" {}", rest.trim());
-            let (head, loc) = match rest.find(" at ") {
-                Some(i) => (&rest[..i], rest[i + 4..].trim()),
-                None => (&rest[..], ""),
-            };
-            let pnp = head.find(" pnpinfo ").map_or("", |i| head[i + 9..].trim());
+            let (indent, name, pnp, loc) = parse_devinfo_line(l)?;
             Some(Dev { indent, name, pnp: pnp.to_string(), loc: loc.to_string() })
         })
         .collect();
@@ -248,5 +269,27 @@ nexus0
         assert!(matches!(ops[0], Op::Log(_)));
         assert!(matches!(ops[1], Op::StartIdentity { hidraw: 5, mixed: true, .. }));
         assert_eq!(o.input_nodes().count(), 0);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_devinfo_lines_no_panic() {
+        let raw: [u8; 7] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes in `raw` are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if let Some((indent, name, _pnp, _loc)) = parse_devinfo_line(s) {
+            assert!(indent <= len);
+            assert!(!name.is_empty());
+        }
     }
 }

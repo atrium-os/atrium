@@ -186,7 +186,7 @@ impl<D: BlockDev> Volume<D> {
         loop {
             let (_, data) = self.dir_data(dir)?;
             let mut run = 0u32;
-            for (i, e) in data.chunks_exact(32).enumerate() {
+            for (i, e) in data.as_chunks::<32>().0.iter().enumerate() {
                 if e[0] == 0x00 {
                     // Everything after the end marker is free too.
                     let left = (data.len() / 32 - i) as u32;
@@ -220,7 +220,7 @@ impl<D: BlockDev> Volume<D> {
     pub fn entry_at(&mut self, loc: Loc) -> Result<Entry> {
         let (_, data) = self.dir_data(loc.dir)?;
         let mut a = Assembler::default();
-        for (i, e) in data.chunks_exact(32).enumerate().take(loc.index as usize + 1) {
+        for (i, e) in data.as_chunks::<32>().0.iter().enumerate().take(loc.index as usize + 1) {
             if let Slot::Entry(mut x) = a.feed(loc.dir, i as u32, e) {
                 if i as u32 == loc.index {
                     if self.g.fat_type != FatType::Fat32 {

@@ -11,3 +11,6 @@ pdl-runtime = "0.4"
 
 [build-dependencies]
 pdl-compiler = "=0.5.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

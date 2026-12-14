@@ -51,50 +51,118 @@ fn unit(name: &str, prefix: &str) -> Option<u32> {
 }
 
 fn hex16(v: &str) -> Option<u16> {
-    u16::from_str_radix(v.strip_prefix("0x")?, 16).ok()
-}
-
-/// Parse one devd line. Anything that is not about a HID device is `None`.
-pub fn parse(line: &str) -> Option<Notice> {
-    let line = line.trim_end_matches(['\0', '\n']);
-    let kind = line.chars().next()?;
-    if !matches!(kind, '+' | '-' | '?') {
+    let h = v.strip_prefix("0x")?;
+    if h.is_empty() {
         return None;
     }
-    let (what, rest) = line[1..].split_once(" at ")?;
-    let (fields, parent) = rest.rsplit_once(" on ")?;
-    let parent = parent.trim();
-    if kind == '-' {
+    let mut acc: u16 = 0;
+    for &b in h.as_bytes() {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        acc = acc.checked_mul(16)?.checked_add(u16::from(d))?;
+    }
+    Some(acc)
+}
+
+fn split_once_ascii<'a>(s: &'a str, sep: &[u8]) -> Option<(&'a str, &'a str)> {
+    let pos = s.as_bytes().windows(sep.len()).position(|w| w == sep)?;
+    Some((&s[..pos], &s[pos + sep.len()..]))
+}
+
+fn rsplit_once_ascii<'a>(s: &'a str, sep: &[u8]) -> Option<(&'a str, &'a str)> {
+    let pos = s.as_bytes().windows(sep.len()).rposition(|w| w == sep)?;
+    Some((&s[..pos], &s[pos + sep.len()..]))
+}
+
+fn parse_hid_fields(fields: &str) -> Option<(u16, u16, u16, u16)> {
+    let mut page = None;
+    let mut usage = None;
+    let mut vendor = 0;
+    let mut product = 0;
+    let fb = fields.as_bytes();
+    let mut i = 0;
+    let mut start = None;
+    let mut eq_pos = None;
+    while i <= fb.len() {
+        if i == fb.len() || fb[i].is_ascii_whitespace() {
+            if let (Some(s), Some(eq)) = (start.take(), eq_pos.take()) {
+                let k = &fields[s..eq];
+                let v = &fields[eq + 1..i];
+                match k {
+                    "page" => page = hex16(v),
+                    "usage" => usage = hex16(v),
+                    "vendor" => vendor = hex16(v).unwrap_or(0),
+                    "product" => product = hex16(v).unwrap_or(0),
+                    _ => {}
+                }
+            } else {
+                start = None;
+                eq_pos = None;
+            }
+        } else if start.is_none() {
+            start = Some(i);
+            eq_pos = None;
+        } else if fb[i] == b'=' && eq_pos.is_none() {
+            eq_pos = Some(i);
+        }
+        i += 1;
+    }
+    Some((page?, usage?, vendor, product))
+}
+
+enum HidHeader<'a> {
+    Done(Notice),
+    Collection { kind: u8, what: &'a str, fields: &'a str, hidbus: u32 },
+}
+
+fn parse_hid_header(line: &str) -> Option<HidHeader<'_>> {
+    let mut b = line.as_bytes();
+    while let Some(&last) = b.last() {
+        if last == b'\0' || last == b'\n' {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    let line = &line[..b.len()];
+    let kind = *b.first()?;
+    if !matches!(kind, b'+' | b'-' | b'?') {
+        return None;
+    }
+    let (what, rest) = split_once_ascii(&line[1..], b" at ")?;
+    let (fields, parent) = rsplit_once_ascii(rest, b" on ")?;
+    let parent = parent.trim_ascii();
+    if kind == b'-' {
         if let Some(b) = unit(what, "hidbus") {
-            return Some(Notice::HidbusDetached { hidbus: b });
+            return Some(HidHeader::Done(Notice::HidbusDetached { hidbus: b }));
         }
         if let Some(r) = unit(what, "hidraw") {
-            return Some(Notice::HidrawDetached { hidraw: r });
+            return Some(HidHeader::Done(Notice::HidrawDetached { hidraw: r }));
         }
         return None;
     }
     let hidbus = unit(parent, "hidbus")?;
     if let Some(r) = unit(what, "hidraw") {
-        return if kind == '+' { Some(Notice::HidrawAttached { hidraw: r, hidbus }) } else { None };
+        return if kind == b'+' { Some(HidHeader::Done(Notice::HidrawAttached { hidraw: r, hidbus })) } else { None };
     }
-    let mut page = None;
-    let mut usage = None;
-    let mut vendor = 0;
-    let mut product = 0;
-    for kv in fields.split_whitespace() {
-        let Some((k, v)) = kv.split_once('=') else { continue };
-        match k {
-            "page" => page = hex16(v),
-            "usage" => usage = hex16(v),
-            "vendor" => vendor = hex16(v).unwrap_or(0),
-            "product" => product = hex16(v).unwrap_or(0),
-            _ => {}
+    Some(HidHeader::Collection { kind, what, fields, hidbus })
+}
+
+/// Parse one devd line. Anything that is not about a HID device is `None`.
+pub fn parse(line: &str) -> Option<Notice> {
+    match parse_hid_header(line)? {
+        HidHeader::Done(n) => Some(n),
+        HidHeader::Collection { kind, what, fields, hidbus } => {
+            let (page, usage, vendor, product) = parse_hid_fields(fields)?;
+            // u2f(4)'s driver name is `uhid` (or `uf2`, built without the alias).
+            let u2f = (kind == b'+' && page == PAGE_FIDO).then(|| unit(what, "uhid").or_else(|| unit(what, "uf2")).or_else(|| unit(what, "u2f"))).flatten();
+            Some(Notice::Collection { hidbus, page, usage, vendor, product, u2f })
         }
     }
-    let page = page?;
-    // u2f(4)'s driver name is `uhid` (or `uf2`, built without the alias).
-    let u2f = (kind == '+' && page == PAGE_FIDO).then(|| unit(what, "uhid").or_else(|| unit(what, "uf2")).or_else(|| unit(what, "u2f"))).flatten();
-    Some(Notice::Collection { hidbus, page, usage: usage?, vendor, product, u2f })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,5 +320,90 @@ mod tests {
         assert!(matches!(d[1], Decision::Attach { hidraw: 6, kind: HidKind::Unknown, .. }));
         assert_eq!(d[2], Decision::Detach { hidraw: 5 });
         assert!(matches!(d[3], Decision::Attach { hidraw: 5, kind: HidKind::Input, .. }));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_hidclass_unit_and_hex16_no_panic() {
+        let raw: [u8; 8] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if let Some(u) = unit(s, "hidbus") {
+            assert!(u < 1_000_000);
+        }
+        if let Some(u) = unit(s, "hidraw") {
+            assert!(u < 1_000_000);
+        }
+        let _ = hex16(s);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_hidclass_parse_header_no_panic_and_bounds() {
+        let raw: [u8; 8] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes in `raw` are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if let Some(hdr) = parse_hid_header(s) {
+            match hdr {
+                HidHeader::Done(Notice::HidrawAttached { hidraw, hidbus }) => {
+                    assert!(hidraw < 1_000_000);
+                    assert!(hidbus < 1_000_000);
+                }
+                HidHeader::Done(Notice::HidrawDetached { hidraw }) => {
+                    assert!(hidraw < 1_000_000);
+                }
+                HidHeader::Done(Notice::HidbusDetached { hidbus }) => {
+                    assert!(hidbus < 1_000_000);
+                }
+                HidHeader::Done(Notice::Collection { .. }) => unreachable!(),
+                HidHeader::Collection { kind, hidbus, .. } => {
+                    assert!(matches!(kind, b'+' | b'?'));
+                    assert!(hidbus < 1_000_000);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_hidclass_parse_no_panic_and_bounds() {
+        let raw: [u8; 3] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes in `raw` are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        assert!(parse(s).is_none());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_hidclass_parse_fields_no_panic() {
+        let raw: [u8; 3] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        // SAFETY: all bytes in `raw` are < 0x80.
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let _ = parse_hid_fields(s);
     }
 }

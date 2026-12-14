@@ -312,3 +312,62 @@ mod tests {
         assert!(junk.next::<FromEngine>().is_err());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_engine_decode_no_panic() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let _ = decode::<HipFacts>(&raw[..len]);
+        let _ = decode::<HipPatchStatus>(&raw[..len]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_engine_reader_rejects_oversized() {
+        let mut big = Reader::default();
+        let n: u32 = kani::any();
+        kani::assume((n as usize) > MAX_FRAME);
+        big.push(&n.to_le_bytes());
+        assert!(big.next::<u8>().is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_engine_reader_partial_header_returns_none() {
+        let short: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= short.len());
+        let mut partial = Reader::default();
+        partial.push(&short[..len]);
+        assert_eq!(partial.next::<u8>().unwrap(), None);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_engine_read_rejects_oversized() {
+        let n: u32 = kani::any();
+        kani::assume((n as usize) > MAX_FRAME);
+        let hdr = n.to_le_bytes();
+        let mut r = &hdr[..];
+        assert!(read::<HipPatchStatus>(&mut r).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_engine_write_decode_roundtrip() {
+        let val: u16 = kani::any();
+        let mut buf = [0u8; 16];
+        let mut w = &mut buf[..];
+        write(&mut w, &val).expect("u16 frame fits in 16 bytes");
+        let written = 16 - w.len();
+        assert!(written > 4);
+        let decoded: u16 = decode(&buf[4..written]).expect("encoded frame body must decode");
+        assert_eq!(decoded, val);
+    }
+}
