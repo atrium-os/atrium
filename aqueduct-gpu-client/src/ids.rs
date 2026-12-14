@@ -105,3 +105,52 @@ mod tests {
         assert_eq!(id.namespace(), Some(IdNamespace::Bundle(0x3)));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_id_allocator_monotonic_and_bounded() {
+        let ns_tag: u8 = kani::any();
+        kani::assume(ns_tag <= 0xF);
+        let ns = IdNamespace::from_tag(ns_tag).expect("4-bit tag always maps to a namespace");
+
+        let start: u32 = kani::any();
+        kani::assume(start >= 1);
+        let mut alloc = IdAllocator { namespace: ns, next: start };
+
+        if start > ResourceId::LOCAL_MAX {
+            assert!(alloc.next().is_none());
+            assert_eq!(alloc.count_used(), start - 1);
+        } else {
+            let id1 = alloc.next().expect("valid range must allocate");
+            assert_eq!(id1.namespace(), Some(ns));
+            assert_eq!(id1.local_id(), start);
+            assert_ne!(id1.local_id(), 0);
+            assert_eq!(alloc.count_used(), start);
+
+            if start == ResourceId::LOCAL_MAX {
+                assert!(alloc.next().is_none());
+                assert_eq!(alloc.count_used(), ResourceId::LOCAL_MAX);
+            } else {
+                let id2 = alloc.next().expect("next below LOCAL_MAX must allocate");
+                assert_eq!(id2.namespace(), Some(ns));
+                assert_eq!(id2.local_id(), id1.local_id() + 1);
+                assert!(id2.raw() > id1.raw());
+                assert_eq!(alloc.count_used(), start + 1);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_id_allocator_default_skips_zero() {
+        let mut alloc = IdAllocator::default();
+        assert_eq!(alloc.namespace(), IdNamespace::IcdRuntime);
+        assert_eq!(alloc.count_used(), 0);
+        let first = alloc.next().expect("first allocation succeeds");
+        assert_eq!(first.local_id(), 1);
+        assert_ne!(first.local_id(), 0);
+        assert_eq!(alloc.count_used(), 1);
+    }
+}

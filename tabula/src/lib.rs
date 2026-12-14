@@ -446,9 +446,12 @@ pub mod store {
     /// `type/subtype` in `[a-z0-9.+-]`, nothing else (no parameters): a
     /// format name is a label, never parsed further.
     pub fn valid_mime(m: &str) -> bool {
+        if m.is_empty() || m.len() > MAX_MIME {
+            return false;
+        }
         let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '+' | '-');
         let Some((a, b)) = m.split_once('/') else { return false };
-        !m.is_empty() && m.len() <= MAX_MIME && !a.is_empty() && !b.is_empty() && a.chars().all(ok) && b.chars().all(ok)
+        !a.is_empty() && !b.is_empty() && a.chars().all(ok) && b.chars().all(ok)
     }
 
     #[derive(Debug, Clone)]
@@ -522,7 +525,7 @@ pub mod store {
                 if *n > MAX_FORMAT_BYTES {
                     return Err(refusal::TOO_BIG);
                 }
-                total += n;
+                total = total.saturating_add(*n);
             }
             if total > MAX_ENTRY_BYTES {
                 return Err(refusal::TOO_BIG);
@@ -551,7 +554,9 @@ pub mod store {
 
         /// Drop a sensitive entry past its time. Returns whether it did.
         pub fn expire(&mut self, now: Instant) -> bool {
-            let old = self.entry.as_ref().is_some_and(|e| e.sensitive && now.duration_since(e.at) >= Duration::from_secs(SENSITIVE_SECS));
+            let old = self.entry.as_ref().is_some_and(|e| {
+                e.sensitive && now.saturating_duration_since(e.at) >= Duration::from_secs(SENSITIVE_SECS)
+            });
             if old {
                 self.clear();
             }
@@ -571,6 +576,23 @@ pub mod store {
             accept.iter().find_map(|a| e.formats.iter().find(|(m, _)| m == a).cloned())
         }
 
+        /// The first of `accept` the entry has, if `may` lets the caller take
+        /// it from the entry's side; expires stale sensitive entries first so an
+        /// expired secret never leaks its origin via a persona refusal.
+        pub fn get_for(
+            &mut self,
+            accept: &[String],
+            now: Instant,
+            may: impl FnOnce(&Side) -> Result<(), u8>,
+        ) -> Result<Option<(String, Vec<u8>)>, u8> {
+            self.expire(now);
+            let Some(e) = self.entry.as_ref() else {
+                return Ok(None);
+            };
+            may(&e.side)?;
+            Ok(accept.iter().find_map(|a| e.formats.iter().find(|(m, _)| m == a).cloned()))
+        }
+
         pub fn owner(&self) -> Option<u32> { self.entry.as_ref().map(|e| e.owner) }
 
         /// The side the entry was copied on.
@@ -579,7 +601,7 @@ pub mod store {
         /// Hold a drag's payload. A source has one drag at a time: a new
         /// one replaces its old one.
         pub fn drag_begin(&mut self, owner: u32, side: Side, formats: Vec<(String, Vec<u8>)>, now: Instant) -> u64 {
-            self.drags.retain(|_, d| d.owner != owner && now.duration_since(d.at) < Duration::from_secs(DRAG_SECS));
+            self.drags.retain(|_, d| d.owner != owner && now.saturating_duration_since(d.at) < Duration::from_secs(DRAG_SECS));
             self.next_drag += 1;
             self.drags.insert(self.next_drag, Drag { owner, side, formats, at: now });
             self.next_drag
@@ -590,7 +612,7 @@ pub mod store {
         /// gone either way.
         pub fn drop_take(&mut self, drag_id: u64, accept: &[String], now: Instant, may: impl FnOnce(&Side) -> Result<(), u8>) -> Result<Option<(String, Vec<u8>)>, u8> {
             let d = self.drags.remove(&drag_id).ok_or(refusal::NO_DRAG)?;
-            if now.duration_since(d.at) >= Duration::from_secs(DRAG_SECS) {
+            if now.saturating_duration_since(d.at) >= Duration::from_secs(DRAG_SECS) {
                 return Err(refusal::NO_DRAG);
             }
             may(&d.side)?;
@@ -732,6 +754,12 @@ pub mod server {
     /// this connection (no naming content by hash, aqueduct.md §6.6),
     /// checked against the limits.
     fn uploaded(conn: &mut Connection, formats: &[Format]) -> Result<Vec<(String, Vec<u8>)>, Reply> {
+        if formats.is_empty() {
+            return Err(Reply::Refused { reason: refusal::NO_FORMATS, detail: 0 });
+        }
+        if formats.len() > store::MAX_FORMATS {
+            return Err(Reply::Refused { reason: refusal::TOO_MANY_FORMATS, detail: 0 });
+        }
         let mut out = Vec::with_capacity(formats.len());
         for f in formats {
             match conn.cache_get(&f.hash) {
@@ -796,19 +824,24 @@ pub mod server {
                     Ok(w) => w,
                     Err(r) => return r,
                 };
-                // Copied in another persona: only with the person's switch.
-                let owner = shared.store.lock().unwrap().side().cloned();
-                if let Some(o) = owner {
-                    if let Err(r) = shared.may_take(&o, uid) {
-                        eprintln!("tabulad: a paste by uid {uid} refused: copied {}", say(&o));
-                        shared.note_refused(&o, uid, window);
-                        return Reply::Refused { reason: r, detail: 0 };
+                // Copied in another persona: expire sensitive entries and check
+                // policy atomically under the store lock.
+                let mut refused = None;
+                let got = shared.store.lock().unwrap().get_for(&req.accept, now, |o| {
+                    let r = shared.may_take(o, uid);
+                    if r.is_err() {
+                        refused = Some(o.clone());
                     }
+                    r
+                });
+                if let Some(o) = refused {
+                    eprintln!("tabulad: a paste by uid {uid} refused: copied {}", say(&o));
+                    shared.note_refused(&o, uid, window);
                 }
-                let got = shared.store.lock().unwrap().get(&req.accept, now);
                 match got {
-                    None => Reply::Empty,
-                    Some((mime, bytes)) => match conn.upload_blob(&bytes) {
+                    Err(r) => Reply::Refused { reason: r, detail: 0 },
+                    Ok(None) => Reply::Empty,
+                    Ok(Some((mime, bytes))) => match conn.upload_blob(&bytes) {
                         Ok(hash) => Reply::Got { format: Format { mime, hash } },
                         Err(_) => malformed(),
                     },
@@ -927,5 +960,223 @@ mod tests {
         s.set(7, crate::personas::Side::System, vec![("text/plain".into(), b"a".to_vec()), ("text/html".into(), b"<i>a</i>".to_vec())], false, t);
         let (m, _) = s.get(&["image/png".into(), "text/html".into(), "text/plain".into()], t).unwrap();
         assert_eq!(m, "text/html");
+    }
+
+    #[test]
+    fn expired_sensitive_entry_returns_empty_without_leaking_origin_persona() {
+        let mut s = Store::new();
+        let t0 = Instant::now();
+        let work = crate::personas::Side::Person {
+            person: "ana".into(),
+            persona: Some("work".into()),
+        };
+        s.set(7, work, vec![("text/plain".into(), b"pw".to_vec())], true, t0);
+        let expired = t0 + Duration::from_secs(SENSITIVE_SECS);
+        let mut may_called = false;
+        let res = s.get_for(&["text/plain".into()], expired, |_| {
+            may_called = true;
+            Err(crate::proto::refusal::OTHER_PERSONA)
+        });
+        assert_eq!(res, Ok(None));
+        assert!(!may_called, "expired secret must not invoke cross-persona policy or leak origin");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use crate::personas::{may_take, Personas, Side};
+    use crate::proto::refusal;
+    use crate::store::{valid_mime, Store, MAX_ENTRY_BYTES, MAX_FORMATS, MAX_FORMAT_BYTES, MAX_MIME};
+
+    struct SymbolicPersonas {
+        allow_cross: bool,
+    }
+
+    impl Personas for SymbolicPersonas {
+        fn side(&self, _uid: u32) -> Side {
+            Side::System
+        }
+
+        fn may_cross(&self, _person: &str, _from: Option<&str>, _to: Option<&str>) -> bool {
+            self.allow_cross
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_valid_mime_bounds_and_syntax() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        for &b in &raw[..len] {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: all bytes in raw[..len] are ASCII (< 0x80).
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let ok = valid_mime(s);
+        if ok {
+            assert!(!s.is_empty() && s.len() <= MAX_MIME);
+            let mut slashes = 0usize;
+            for &b in s.as_bytes() {
+                if b == b'/' {
+                    slashes += 1;
+                } else {
+                    assert!(
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || matches!(b, b'.' | b'+' | b'-')
+                    );
+                }
+            }
+            assert_eq!(slashes, 1);
+            assert!(s.as_bytes()[0] != b'/');
+            assert!(s.as_bytes()[s.len() - 1] != b'/');
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_valid_mime_rejects_overlong() {
+        let mut raw = [b'a'; MAX_MIME + 1];
+        raw[1] = b'/';
+        // SAFETY: all bytes in raw are ASCII ('a' or '/').
+        let s = unsafe { std::str::from_utf8_unchecked(&raw) };
+        assert!(!valid_mime(s));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_store_validate_limits_and_duplicates() {
+        assert_eq!(Store::validate(&[]), Err(refusal::NO_FORMATS));
+
+        let n1: usize = kani::any();
+        let n2: usize = kani::any();
+        let same_mime: bool = kani::any();
+        let m1 = String::from("a/b");
+        let m2 = if same_mime {
+            String::from("a/b")
+        } else {
+            String::from("c/d")
+        };
+        let res = Store::validate(&[(m1, n1), (m2, n2)]);
+        if n1 > MAX_FORMAT_BYTES {
+            assert_eq!(res, Err(refusal::TOO_BIG));
+        } else if same_mime {
+            assert_eq!(res, Err(refusal::DUPLICATE_MIME));
+        } else if n2 > MAX_FORMAT_BYTES || n1 + n2 > MAX_ENTRY_BYTES {
+            assert_eq!(res, Err(refusal::TOO_BIG));
+        } else {
+            assert_eq!(res, Ok(()));
+        }
+
+        let bad_mime_res = Store::validate(&[(String::from("A/b"), 1)]);
+        assert_eq!(bad_mime_res, Err(refusal::BAD_MIME));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn prove_store_validate_max_formats_and_entry_cap() {
+        let many = vec![(String::new(), 0); MAX_FORMATS + 1];
+        assert_eq!(Store::validate(&many), Err(refusal::TOO_MANY_FORMATS));
+
+        // 5 formats of MAX_FORMAT_BYTES (16 MiB) = 80 MiB > 64 MiB MAX_ENTRY_BYTES.
+        let big = vec![
+            (String::from("i/a"), MAX_FORMAT_BYTES),
+            (String::from("i/b"), MAX_FORMAT_BYTES),
+            (String::from("i/c"), MAX_FORMAT_BYTES),
+            (String::from("i/d"), MAX_FORMAT_BYTES),
+            (String::from("i/e"), MAX_FORMAT_BYTES),
+        ];
+        assert_eq!(Store::validate(&big), Err(refusal::TOO_BIG));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn prove_proto_clear_cancel_changed_roundtrip_and_refusals() {
+        let token: [u8; 16] = kani::any();
+        let clear = crate::proto::Clear { token };
+        let bytes = postcard::to_stdvec(&clear).expect("Clear encodes");
+        let (decoded, rest): (crate::proto::Clear, &[u8]) =
+            postcard::take_from_bytes(&bytes).expect("Clear decodes");
+        assert!(rest.is_empty());
+        assert_eq!(decoded, clear);
+
+        let drag_id: u64 = kani::any();
+        let cancel = crate::proto::DragCancel { drag_id };
+        let cbytes = postcard::to_stdvec(&cancel).expect("DragCancel encodes");
+        let (cdec, crest): (crate::proto::DragCancel, &[u8]) =
+            postcard::take_from_bytes(&cbytes).expect("DragCancel decodes");
+        assert!(crest.is_empty());
+        assert_eq!(cdec, cancel);
+
+        let generation: u64 = kani::any();
+        let changed = crate::proto::Changed { generation };
+        let chbytes = postcard::to_stdvec(&changed).expect("Changed encodes");
+        let (chdec, chrest): (crate::proto::Changed, &[u8]) =
+            postcard::take_from_bytes(&chbytes).expect("Changed decodes");
+        assert!(chrest.is_empty());
+        assert_eq!(chdec, changed);
+
+        let codes = [
+            refusal::NO_GESTURE,
+            refusal::NOT_UPLOADED,
+            refusal::TOO_MANY_FORMATS,
+            refusal::BAD_MIME,
+            refusal::TOO_BIG,
+            refusal::MALFORMED,
+            refusal::NO_FORMATS,
+            refusal::DUPLICATE_MIME,
+            refusal::NO_DRAG,
+            refusal::OTHER_PERSONA,
+        ];
+        let i: usize = kani::any();
+        let j: usize = kani::any();
+        kani::assume(i < codes.len() && j < codes.len());
+        assert_ne!(codes[i], 0);
+        if i != j {
+            assert_ne!(codes[i], codes[j]);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_may_take_persona_isolation() {
+        let pick_side = |kind: u8, p: u8, per: u8| -> Side {
+            match kind % 2 {
+                0 => Side::System,
+                _ => Side::Person {
+                    person: if p % 2 == 0 { String::from("ana") } else { String::from("bob") },
+                    persona: match per % 3 {
+                        0 => None,
+                        1 => Some(String::from("work")),
+                        _ => Some(String::from("home")),
+                    },
+                },
+            }
+        };
+
+        let owner = pick_side(kani::any(), kani::any(), kani::any());
+        let taker = pick_side(kani::any(), kani::any(), kani::any());
+        let allow_cross: bool = kani::any();
+        let policy = SymbolicPersonas { allow_cross };
+
+        let res = may_take(&policy, &owner, &taker);
+        match (&owner, &taker) {
+            (Side::System, _) | (_, Side::System) => assert_eq!(res, Ok(())),
+            (
+                Side::Person { person: pa, persona: fa },
+                Side::Person { person: pb, persona: tb },
+            ) => {
+                if pa != pb {
+                    assert_eq!(res, Err(refusal::OTHER_PERSONA));
+                } else if fa == tb {
+                    assert_eq!(res, Ok(()));
+                } else if allow_cross {
+                    assert_eq!(res, Ok(()));
+                } else {
+                    assert_eq!(res, Err(refusal::OTHER_PERSONA));
+                }
+            }
+        }
     }
 }

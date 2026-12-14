@@ -888,3 +888,41 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn prove_redact_for_lock_screen_strips_sensitive_fields() {
+        let urgency: u8 = kani::any();
+        let count: usize = if kani::any() { 0 } else { 1 };
+        let make = || Notification {
+            id: kani::any(),
+            app: String::from("a"),
+            user: String::from("u"),
+            urgency,
+            title: String::from("Secret"),
+            body: String::from("Body"),
+            at_ms: kani::any(),
+            actions: vec![proto::Action {
+                id: String::from("s"),
+                label: String::from("S"),
+            }],
+            uid: kani::any(),
+            persona: Some(String::from("work")),
+        };
+        let redacted = redact_for_lock_screen(make(), count);
+        assert_eq!(redacted.urgency, proto::urgency::LOW);
+        assert!(redacted.body.is_empty());
+        assert!(redacted.actions.is_empty());
+        assert_eq!(redacted.title, REDACTED_REMINDER_TITLE);
+
+        let multi = redact_for_lock_screen(make(), 3);
+        assert_eq!(multi.urgency, proto::urgency::LOW);
+        assert!(multi.body.is_empty());
+        assert!(multi.actions.is_empty());
+        assert_eq!(multi.title, "3 reminders");
+    }
+}

@@ -345,3 +345,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_valid_username_and_parse_seat_bytes() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        for &b in &raw[..len] {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: all bytes in raw[..len] are ASCII (< 0x80).
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if valid_username(s) {
+            assert_ne!(s, crate::proto::SYSTEM_USER);
+            assert!(!s.is_empty() && s.len() <= MAX_USERNAME_BYTES);
+            for &b in s.as_bytes() {
+                assert!(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+            }
+        }
+
+        // SeatState invariants: never both locked and unlocked.
+        let pick: u8 = kani::any();
+        let state = match pick % 4 {
+            0 => SeatState::ActiveUnlocked,
+            1 => SeatState::ActiveLocked,
+            2 => SeatState::OtherUser,
+            _ => SeatState::Unavailable,
+        };
+        assert!(!(state.is_unlocked() && state.is_locked()));
+        assert_eq!(state.is_active_owner(), state.is_unlocked() || state.is_locked());
+    }
+}

@@ -58,7 +58,13 @@ impl Sites {
     /// sites. A literal address never is.
     pub fn admits(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        if host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() { return false }
+        if host.starts_with('[')
+            || host.as_bytes().contains(&b':')
+            || (host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && host.parse::<std::net::IpAddr>().is_ok())
+        {
+            return false;
+        }
         self.0.iter().any(|e| match e {
             Entry::Exact(n) => host == *n,
             Entry::Below(n) => host.len() > n.len() + 1 && host.ends_with(n.as_str())
@@ -71,7 +77,11 @@ impl Sites {
 
 fn valid_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty() || name.len() > 253 { return Err("not a host name") }
-    if name.parse::<std::net::IpAddr>().is_ok() { return Err("an address is not a site") }
+    if name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && name.parse::<std::net::IpAddr>().is_ok()
+    {
+        return Err("an address is not a site");
+    }
     for label in name.split('.') {
         if label.is_empty() || label.len() > 63 { return Err("empty or overlong label") }
         if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
@@ -119,5 +129,40 @@ mod tests {
         let none = Sites::from_env_value("").unwrap();
         assert!(none.is_empty() && !none.admits("a.com"));
         assert!(Sites::parse(&vec!["a.com"; MAX_SITES + 1]).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_valid_name_invariants() {
+        assert!(valid_name("a.b").is_ok());
+        assert!(valid_name("-a.b").is_err());
+        assert!(valid_name("a..b").is_err());
+        assert!(valid_name("ab").is_err());
+        assert!(valid_name("1.2.3.4").is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_sites_admits_below_boundary() {
+        let sites = Sites(vec![Entry::Below(String::from("a.b"))]);
+        let ch: u8 = kani::any();
+        kani::assume(ch.is_ascii_lowercase());
+        let sub = [ch, b'.', b'a', b'.', b'b'];
+        // SAFETY: sub is valid ASCII.
+        let sub_s = unsafe { std::str::from_utf8_unchecked(&sub) };
+        assert!(sites.admits(sub_s));
+        assert!(!sites.admits("a.b"));
+        assert!(!sites.admits(".a.b"));
+        let sibling = [ch, b'a', b'.', b'b'];
+        // SAFETY: sibling is valid ASCII.
+        let sib_s = unsafe { std::str::from_utf8_unchecked(&sibling) };
+        assert!(!sites.admits(sib_s));
+        assert!(!sites.admits("1.2.3.4"));
+        assert!(!sites.admits("[::1]"));
     }
 }

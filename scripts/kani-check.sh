@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 82
+    gate_begin kani 100
 else
     RUN_VAAHANA=1
-    gate_begin kani 84
+    gate_begin kani 102
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -280,5 +280,50 @@ run_kani_crate \
     "atrium-icon" \
     "$ROOT/sdk/atrium-icon/Cargo.toml" \
     5
+
+run_kani_crate \
+    "atrium-rdna4-isa" \
+    "$ROOT/atrium-rdna4-isa/Cargo.toml" \
+    6
+
+run_kani_crate \
+    "atrium-spv-ir" \
+    "$ROOT/atrium-spv-ir/Cargo.toml" \
+    5
+
+run_kani_crate \
+    "aqueduct-gpu-client" \
+    "$ROOT/aqueduct-gpu-client/Cargo.toml" \
+    8
+
+run_kani_crate \
+    "carillon-transport" \
+    "$ROOT/carillon-transport/Cargo.toml" \
+    6
+
+run_kani_crate \
+    "tabula" \
+    "$ROOT/tabula/Cargo.toml" \
+    6
+
+run_kani_crate \
+    "praeco" \
+    "$ROOT/praeco/Cargo.toml" \
+    9
+
+run_kani_crate \
+    "atrium-fonts" \
+    "$ROOT/atrium-fonts/Cargo.toml" \
+    8
+
+run_kani_crate \
+    "atrium-open" \
+    "$ROOT/atrium-open/Cargo.toml" \
+    7
+
+run_kani_crate \
+    "nuntius" \
+    "$ROOT/nuntius/Cargo.toml" \
+    8
 
 gate_end

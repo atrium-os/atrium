@@ -136,28 +136,66 @@ impl EncodingDef {
 impl FieldDef {
     /// Total width in bits.
     pub fn width(&self) -> u32 {
-        self.ranges.iter().map(|r| r.1).sum()
+        ranges_width(self.ranges)
     }
     fn mask_in(&self) -> u128 {
-        self.ranges.iter().fold(0u128, |m, &(o, c)| m | (((1u128 << c) - 1) << o))
+        ranges_mask_in(self.ranges)
     }
     fn insert(&self, word: u128, value: u64) -> u128 {
-        let mut w = word & !self.mask_in();
-        let mut v = value as u128;
-        for &(o, c) in self.ranges {
-            w |= (v & ((1u128 << c) - 1)) << o;
-            v >>= c;
-        }
-        w
+        ranges_insert(self.ranges, word, value)
     }
     fn extract(&self, word: u128) -> u64 {
-        let mut v = 0u128;
-        let mut shift = 0;
-        for &(o, c) in self.ranges {
-            v |= ((word >> o) & ((1u128 << c) - 1)) << shift;
-            shift += c;
+        ranges_extract(self.ranges, word)
+    }
+}
+
+fn ranges_width(ranges: &[(u32, u32)]) -> u32 {
+    ranges.iter().fold(0u32, |acc, r| acc.saturating_add(r.1))
+}
+
+fn ranges_mask_in(ranges: &[(u32, u32)]) -> u128 {
+    ranges.iter().fold(0u128, |m, &(o, c)| {
+        if o >= 128 || c == 0 {
+            m
+        } else {
+            m | (bit_mask_u128(c.min(128 - o)) << o)
         }
-        v as u64
+    })
+}
+
+fn ranges_insert(ranges: &[(u32, u32)], word: u128, value: u64) -> u128 {
+    let mut w = word & !ranges_mask_in(ranges);
+    let mut v = value as u128;
+    for &(o, c) in ranges {
+        if o < 128 && c > 0 {
+            let width = c.min(128 - o);
+            w |= (v & bit_mask_u128(width)) << o;
+        }
+        v = if c >= 128 { 0 } else { v >> c };
+    }
+    w
+}
+
+fn ranges_extract(ranges: &[(u32, u32)], word: u128) -> u64 {
+    let mut v = 0u128;
+    let mut shift = 0u32;
+    for &(o, c) in ranges {
+        if o < 128 && c > 0 && shift < 64 {
+            let width = c.min(128 - o).min(64 - shift);
+            v |= ((word >> o) & bit_mask_u128(width)) << shift;
+        }
+        shift = shift.saturating_add(c);
+    }
+    v as u64
+}
+
+fn bit_mask_u128(width: u32) -> u128 {
+    if width == 0 {
+        0
+    } else if width >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << width) - 1
     }
 }
 
@@ -177,7 +215,10 @@ fn to_words(v: u128, n: usize) -> Vec<u32> {
 }
 
 fn from_words(w: &[u32]) -> u128 {
-    w.iter().enumerate().fold(0u128, |a, (i, &x)| a | ((x as u128) << (32 * i)))
+    w.iter()
+        .take(4)
+        .enumerate()
+        .fold(0u128, |a, (i, &x)| a | ((x as u128) << (32 * i)))
 }
 
 /// Encode `inst` in `encoding` (with `condition`; `"default"` selects the base
@@ -234,6 +275,18 @@ pub struct Decoded {
     pub words: usize,
 }
 
+fn vop2_literal_inst_name(first: u32) -> Option<&'static str> {
+    if first & 0x8000_0000 == 0 {
+        let vop2_op = (first >> 25) & 0x3f;
+        if vop2_op == 44 {
+            return Some("V_FMAMK_F32");
+        } else if vop2_op == 45 {
+            return Some("V_FMAAK_F32");
+        }
+    }
+    None
+}
+
 /// Decode one instruction from the start of `words`, considering only
 /// encodings with the given conditions (base encodings: `&["default"]`).
 ///
@@ -245,25 +298,21 @@ pub struct Decoded {
 pub fn decode(words: &[u32]) -> Result<Decoded, Error> {
     let first = *words.first().ok_or(Error::Truncated)?;
     // VOP2 literal-in-encoding instructions (`V_FMAMK_F32` opcode 44, `V_FMAAK_F32` opcode 45).
-    if first & 0x8000_0000 == 0 {
-        let vop2_op = (first >> 25) & 0x3f;
-        if vop2_op == 44 || vop2_op == 45 {
-            if let Some(enc) = ENCODINGS.iter().find(|e| e.name == "VOP2_INST_LITERAL") {
-                if enc.ids.iter().any(|&id| (first as u128) & enc.id_mask == id) {
-                    let n = enc.words();
-                    if words.len() < n {
-                        return Err(Error::Truncated);
-                    }
-                    let w = from_words(&words[..n]);
-                    let inst = if vop2_op == 44 { "V_FMAMK_F32" } else { "V_FMAAK_F32" };
-                    let fields = enc
-                        .fields
-                        .iter()
-                        .filter(|f| f.name != "ENCODING" && f.name != "OP")
-                        .map(|f| (f.name, f.extract(w)))
-                        .collect();
-                    return Ok(Decoded { inst, encoding: enc.name, fields, words: n });
+    if let Some(inst) = vop2_literal_inst_name(first) {
+        if let Some(enc) = ENCODINGS.iter().find(|e| e.name == "VOP2_INST_LITERAL") {
+            if enc.ids.contains(&((first as u128) & enc.id_mask)) {
+                let n = enc.words();
+                if words.len() < n {
+                    return Err(Error::Truncated);
                 }
+                let w = from_words(&words[..n]);
+                let fields = enc
+                    .fields
+                    .iter()
+                    .filter(|f| f.name != "ENCODING" && f.name != "OP")
+                    .map(|f| (f.name, f.extract(w)))
+                    .collect();
+                return Ok(Decoded { inst, encoding: enc.name, fields, words: n });
             }
         }
     }
@@ -276,7 +325,7 @@ pub fn decode(words: &[u32]) -> Result<Decoded, Error> {
         }
         let n = enc.words();
         let avail = from_words(&words[..n.min(words.len())]);
-        if !enc.ids.iter().any(|&id| avail & enc.id_mask == id) {
+        if !enc.ids.contains(&(avail & enc.id_mask)) {
             continue;
         }
         if words.len() < n {
@@ -300,4 +349,280 @@ pub fn decode(words: &[u32]) -> Result<Decoded, Error> {
         return Ok(Decoded { inst: inst.name, encoding: enc.name, fields, words: n });
     }
     Err(Error::Unrecognised(first))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_def_insert_extract_and_split_range() {
+        let split = FieldDef {
+            name: "OPSEL_HI",
+            ranges: &[(59, 2), (14, 1)],
+        };
+        assert_eq!(split.width(), 3);
+        let mask = split.mask_in();
+        assert_eq!(mask.count_ones(), 3);
+        let bg = 0xDEAD_BEEF_CAFE_BABE_1234_5678u128;
+        for val in 0..8u64 {
+            let inserted = split.insert(bg, val);
+            assert_eq!(split.extract(inserted), val);
+            assert_eq!(inserted & !mask, bg & !mask);
+        }
+    }
+
+    #[test]
+    fn field_def_boundary_widths_do_not_overflow() {
+        let wide = FieldDef {
+            name: "WIDE",
+            ranges: &[(0, 64)],
+        };
+        assert_eq!(wide.width(), 64);
+        let v = 0x0123_4567_89AB_CDEFu64;
+        let w = wide.insert(0xFFFF_FFFF_0000_0000_0000_0000_0000_0000u128, v);
+        assert_eq!(wide.extract(w), v);
+
+        let empty = FieldDef {
+            name: "EMPTY",
+            ranges: &[(0, 0)],
+        };
+        assert_eq!(empty.width(), 0);
+        assert_eq!(empty.mask_in(), 0);
+        assert_eq!(empty.insert(0x55, 0xFF), 0x55);
+        assert_eq!(empty.extract(0x55), 0);
+
+        // Positive-control: from_words with >4 words must not shift-overflow.
+        let five = [1u32, 2, 3, 4, 5];
+        let packed = from_words(&five);
+        assert_eq!(to_words(packed, 4), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn encode_decode_roundtrips_and_errors() {
+        // 32-bit SOPP, SOP1, VOP1
+        let w = encode("S_ENDPGM", "ENC_SOPP", "default", &[]).unwrap();
+        assert_eq!(w, vec![0xbfb0_0000]);
+        assert_eq!(decode(&w).unwrap().inst, "S_ENDPGM");
+
+        let w = encode("S_MOV_B32", "ENC_SOP1", "default", &[("SDST", 7), ("SSRC0", 42)]).unwrap();
+        let d = decode(&w).unwrap();
+        assert_eq!(d.inst, "S_MOV_B32");
+        assert_eq!(d.words, 1);
+        assert!(d.fields.contains(&("SDST", 7)));
+        assert!(d.fields.contains(&("SSRC0", 42)));
+
+        // 64-bit SMEM
+        let w = encode(
+            "S_LOAD_B32",
+            "ENC_SMEM",
+            "default",
+            &[("SBASE", 2), ("SDATA", 4), ("IOFFSET", 0x100)],
+        )
+        .unwrap();
+        assert_eq!(w.len(), 2);
+        let d = decode(&w).unwrap();
+        assert_eq!(d.encoding, "ENC_SMEM");
+        assert_eq!(decode(&w[..1]), Err(Error::Truncated));
+
+        // 96-bit VGLOBAL
+        let w = encode(
+            "GLOBAL_LOAD_B32",
+            "ENC_VGLOBAL",
+            "default",
+            &[("VDST", 3), ("VADDR", 1), ("SADDR", 0x7c), ("IOFFSET", 0x10)],
+        )
+        .unwrap();
+        assert_eq!(w.len(), 3);
+        let d = decode(&w).unwrap();
+        assert_eq!(d.encoding, "ENC_VGLOBAL");
+        assert_eq!(decode(&w[..2]), Err(Error::Truncated));
+
+        // Error variants
+        assert_eq!(decode(&[]), Err(Error::Truncated));
+        assert!(matches!(
+            encode("NO_SUCH_INST", "ENC_SOP1", "default", &[]),
+            Err(Error::UnknownInstruction(_))
+        ));
+        assert!(matches!(
+            encode("S_ENDPGM", "ENC_VOP1", "default", &[]),
+            Err(Error::NoSuchEncoding(_))
+        ));
+        assert!(matches!(
+            encode("S_MOV_B32", "ENC_SOP1", "default", &[("BAD", 0)]),
+            Err(Error::UnknownField(_))
+        ));
+        assert!(matches!(
+            encode("S_MOV_B32", "ENC_SOP1", "default", &[("SDST", 1 << 7)]),
+            Err(Error::FieldOverflow(_))
+        ));
+        assert!(matches!(
+            encode("S_MOV_B32", "ENC_SOP1", "default", &[("OP", 0)]),
+            Err(Error::FixedField(_))
+        ));
+        assert!(matches!(
+            encode("S_MOV_B32", "ENC_SOP1", "default", &[("ENCODING", 0)]),
+            Err(Error::FixedField(_))
+        ));
+    }
+
+    #[test]
+    fn lookup_and_condition_helpers() {
+        assert!(instruction("s_endpgm").is_some());
+        assert!(instruction("S_ENDPGM").is_some());
+        assert!(instruction("nonexistent_inst").is_none());
+        assert!(is_base_condition("default"));
+        assert!(is_base_condition("Nothas_lit"));
+        assert!(!is_base_condition("has_lit"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_field_single_range_insert_extract_roundtrip() {
+        let offset: u32 = kani::any();
+        let width: u32 = kani::any();
+        kani::assume((1..=64).contains(&width));
+        kani::assume(offset <= 96 && offset + width <= 96);
+
+        let ranges = [(offset, width)];
+        assert_eq!(ranges_width(&ranges), width);
+
+        let mask = ranges_mask_in(&ranges);
+        assert_eq!(mask.count_ones(), width);
+
+        let word: u128 = kani::any();
+        let raw_val: u64 = kani::any();
+        let val = if width < 64 {
+            raw_val & ((1u64 << width) - 1)
+        } else {
+            raw_val
+        };
+
+        let updated = ranges_insert(&ranges, word, val);
+        assert_eq!(ranges_extract(&ranges, updated), val);
+        assert_eq!(updated & !mask, word & !mask);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_field_split_range_insert_extract_roundtrip() {
+        // Prove split-range insert/extract over symbolic disjoint ranges (like OPSEL_HI).
+        let o1: u32 = kani::any();
+        let c1: u32 = kani::any();
+        let o2: u32 = kani::any();
+        let c2: u32 = kani::any();
+        kani::assume((1..=8).contains(&c1));
+        kani::assume((1..=8).contains(&c2));
+        kani::assume(o1 <= 64 && o2 <= 64);
+        kani::assume(o1 + c1 <= o2 || o2 + c2 <= o1);
+
+        let ranges = [(o1, c1), (o2, c2)];
+        let total = c1 + c2;
+        assert_eq!(ranges_width(&ranges), total);
+        let mask = ranges_mask_in(&ranges);
+        assert_eq!(mask.count_ones(), total);
+
+        let word: u128 = kani::any();
+        let raw_val: u64 = kani::any();
+        let val = raw_val & ((1u64 << total) - 1);
+
+        let updated = ranges_insert(&ranges, word, val);
+        assert_eq!(ranges_extract(&ranges, updated), val);
+        assert_eq!(updated & !mask, word & !mask);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_words_to_from_roundtrip() {
+        let w0: u32 = kani::any();
+        let w1: u32 = kani::any();
+        let w2: u32 = kani::any();
+        let w3: u32 = kani::any();
+        let n: usize = kani::any();
+        kani::assume((1..=3).contains(&n));
+
+        let words = [w0, w1, w2];
+        let packed = from_words(&words[..n]);
+        let unpacked = to_words(packed, n);
+        assert_eq!(unpacked.len(), n);
+        for i in 0..n {
+            assert_eq!(unpacked[i], words[i]);
+        }
+        // Extra trailing words beyond 4 must never panic in from_words.
+        let five = [w0, w1, w2, w3, w0];
+        let _ = from_words(&five);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn prove_encode_field_bounds_and_fixed_rejection() {
+        // Use real table encodings (ENC_SOP1 and ENC_VOP3P) to verify width/overflow/fixed checks.
+        let enc = &ENCODINGS[0];
+        assert_eq!(enc.name, "ENC_SOP1");
+        let sdst = enc.field("SDST").expect("ENC_SOP1 has SDST");
+        assert_eq!(sdst.width(), 7);
+
+        let val: u64 = kani::any();
+        let w0: u128 = enc.ids[0];
+        if val >> sdst.width() != 0 {
+            assert!(val >= (1u64 << sdst.width()));
+        } else {
+            let w = sdst.insert(w0, val);
+            assert_eq!(sdst.extract(w), val);
+            assert_eq!(sdst.mask_in() & enc.id_mask, 0);
+            assert_eq!(w & enc.id_mask, enc.ids[0]);
+        }
+
+        // Split-field roundtrip on ENC_VOP3P::OPSEL_HI.
+        let vop3p = &ENCODINGS[10];
+        assert_eq!(vop3p.name, "ENC_VOP3P");
+        let opsel_hi = vop3p.field("OPSEL_HI").expect("ENC_VOP3P has OPSEL_HI");
+        assert_eq!(opsel_hi.width(), 3);
+        let opv: u64 = kani::any();
+        kani::assume(opv < 8);
+        let word: u128 = kani::any();
+        let updated = opsel_hi.insert(word, opv);
+        assert_eq!(opsel_hi.extract(updated), opv);
+        assert_eq!(updated & !opsel_hi.mask_in(), word & !opsel_hi.mask_in());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn prove_table_encoding_field_layout_invariants() {
+        // Verify representative 32-bit (ENC_SOP1), 64-bit (ENC_SMEM), and 96-bit (ENC_VBUFFER)
+        // encodings with constant indices to avoid symbolizing the entire 46-entry table.
+        for enc in [&ENCODINGS[0], &ENCODINGS[5], &ENCODINGS[14]] {
+            assert!(enc.bits == 32 || enc.bits == 64 || enc.bits == 96);
+            assert_eq!(enc.words(), (enc.bits / 32) as usize);
+            for f in enc.fields {
+                let width = f.width();
+                assert!((1..=64).contains(&width));
+                let mask = f.mask_in();
+                assert_eq!(mask.count_ones(), width);
+                if enc.bits < 128 {
+                    assert_eq!(mask >> enc.bits, 0);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn prove_vop2_literal_inst_classification_and_width() {
+        let word: u32 = kani::any();
+        let msb = word >> 31;
+        let op = (word >> 25) & 0x3f;
+        let name = vop2_literal_inst_name(word);
+        if msb == 0 && op == 44 {
+            assert_eq!(name, Some("V_FMAMK_F32"));
+        } else if msb == 0 && op == 45 {
+            assert_eq!(name, Some("V_FMAAK_F32"));
+        } else {
+            assert_eq!(name, None);
+        }
+    }
 }

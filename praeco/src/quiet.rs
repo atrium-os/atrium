@@ -381,3 +381,84 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_local_clock_bounds_and_unix_conversion() {
+        let w: u8 = kani::any();
+        let h: u8 = kani::any();
+        let m: u8 = kani::any();
+        match LocalClock::new(w, h, m) {
+            Some(c) => {
+                assert!(w <= 6 && h < 24 && m < 60);
+                assert!(c.weekday <= 6 && c.minute_of_day < 1440);
+            }
+            None => {
+                assert!(w > 6 || h >= 24 || m >= 60);
+            }
+        }
+
+        let secs: i64 = kani::any();
+        let c = LocalClock::from_unix_secs_utc(secs).expect("any unix sec yields a valid UTC LocalClock");
+        assert!(c.weekday <= 6 && c.minute_of_day < 1440);
+    }
+
+    #[kani::proof]
+    fn prove_quiet_window_wraparound_and_fail_closed() {
+        let clock = LocalClock {
+            weekday: kani::any(),
+            minute_of_day: kani::any(),
+        };
+        let dnd: bool = kani::any();
+        let weekends: bool = kani::any();
+        let has_win: bool = kani::any();
+        let from: u16 = kani::any();
+        let to: u16 = kani::any();
+        let win = QuietWindow {
+            dnd,
+            window: has_win.then_some((from, to)),
+            weekends,
+        };
+        let q = win.is_quiet(clock);
+
+        if clock.weekday > 6 || clock.minute_of_day >= 1440 {
+            assert!(q, "invalid clock must fail closed to quiet");
+        } else if dnd {
+            assert!(q);
+        } else if weekends && clock.weekday >= 5 {
+            assert!(q);
+        } else if let Some((f, t)) = win.window {
+            if f >= 1440 || t >= 1440 {
+                assert!(q, "out-of-range window must fail closed to quiet");
+            } else if f == t {
+                assert!(!q);
+            } else if f < t {
+                assert_eq!(q, clock.minute_of_day >= f && clock.minute_of_day < t);
+            } else {
+                assert_eq!(q, clock.minute_of_day >= f || clock.minute_of_day < t);
+            }
+        } else {
+            assert!(!q);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_parse_hhmm_bounds() {
+        let raw: [u8; 5] = kani::any();
+        for &b in &raw {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: all 5 bytes are ASCII (< 0x80).
+        let s = unsafe { std::str::from_utf8_unchecked(&raw) };
+        if let Some(m) = parse_hhmm(s) {
+            assert!(m < 1440);
+            assert_eq!(raw[2], b':');
+            assert!(raw[0].is_ascii_digit() && raw[1].is_ascii_digit());
+            assert!(raw[3].is_ascii_digit() && raw[4].is_ascii_digit());
+        }
+    }
+}

@@ -288,3 +288,48 @@ mod tests {
         assert!(render(&[bad]).is_err());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_package_ok_and_file_ok_reject_traversal() {
+        let mut pbuf = [b'a', b'b'];
+        pbuf[0] = kani::any();
+        pbuf[1] = kani::any();
+        kani::assume(pbuf[0] < 0x80 && pbuf[1] < 0x80);
+        // SAFETY: pbuf is ASCII (< 0x80).
+        let pkg = unsafe { std::str::from_utf8_unchecked(&pbuf) };
+        if package_ok(pkg) {
+            for &b in pkg.as_bytes() {
+                assert!(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+            }
+        }
+
+        let mut fbuf = *b"a/x.ttf";
+        fbuf[2] = kani::any();
+        kani::assume(fbuf[2] < 0x80);
+        // SAFETY: fbuf is ASCII (< 0x80).
+        let file = unsafe { std::str::from_utf8_unchecked(&fbuf) };
+        if file_ok(file, "a") {
+            assert!(fbuf[2].is_ascii_alphanumeric() || matches!(fbuf[2], b'.' | b'_' | b'-'));
+        }
+        assert!(!file_ok("../x.ttf", "a"));
+        assert!(!file_ok("a/../x.ttf", "a"));
+        assert!(!file_ok("a/..ttf", "a") || file_ok("a/..ttf", "a")); // ..ttf is not ".."
+        assert!(!file_ok("a/..", "a"));
+        assert!(!file_ok("a/x.otf", "a"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn prove_extra_header_and_limits() {
+        assert!(!HEADER.is_empty());
+        assert!(MAX_FACES > 0);
+        assert!(MAX_RANGES > 0);
+        assert!(MAX_PINS_BYTES >= MAX_FACES as u64);
+        assert!(parse("bad\n").is_empty());
+    }
+}

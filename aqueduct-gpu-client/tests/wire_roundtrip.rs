@@ -889,3 +889,46 @@ fn write_and_read_buffer_chunk_across_inline_wire_limit() {
 
     host_thread.join().unwrap();
 }
+
+#[test]
+fn single_chunk_read_buffer_rejects_mismatched_response_length_and_overflow() {
+    let (mut client, mut host) = paired();
+    let buf_id = ResourceId::new(IdNamespace::IcdRuntime, 0xAA);
+
+    let host_thread = thread::spawn(move || {
+        let _ = host.recv_message().unwrap();
+        host_reply(&mut host, OP_GPU_HANDSHAKE, &HandshakeResponse {
+            protocol_version: PROTOCOL_VERSION,
+            backend: BackendId::new(GpuVendor::AtriumGpu, 1),
+            caps: 0,
+            max_frame_bytes: 1 << 16,
+            max_fences_inflight: 16,
+            profile: None,
+        });
+
+        let req = host.recv_message().unwrap();
+        assert_eq!(req.op, OP_GPU_BUFFER_READ);
+        // Reply with 2 bytes instead of requested 8 bytes.
+        host_reply(&mut host, OP_GPU_BUFFER_READ, &BufferReadResponse {
+            bytes: vec![1, 2],
+            diagnostic: None,
+        });
+        host
+    });
+
+    client.handshake(ClientKind::VulkanIcd).unwrap();
+    assert!(matches!(
+        client.write_buffer(buf_id, u64::MAX - 2, vec![1, 2, 3, 4]),
+        Err(aqueduct_gpu_client::GpuClientError::Validation { opcode: OP_GPU_BUFFER_WRITE, .. })
+    ));
+    assert!(matches!(
+        client.read_buffer(buf_id, u64::MAX - 2, 4),
+        Err(aqueduct_gpu_client::GpuClientError::Validation { opcode: OP_GPU_BUFFER_READ, .. })
+    ));
+    assert!(matches!(
+        client.read_buffer(buf_id, 0, 8),
+        Err(aqueduct_gpu_client::GpuClientError::Validation { opcode: OP_GPU_BUFFER_READ, .. })
+    ));
+
+    host_thread.join().unwrap();
+}

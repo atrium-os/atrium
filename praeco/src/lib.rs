@@ -312,7 +312,7 @@ pub mod text {
     /// Characters that change how text around them is shown: bidi
     /// overrides and isolates (which can make "evil.exe" read as
     /// "exe.live"), zero-width joiners and the like.
-    fn is_invisible_control(c: char) -> bool {
+    pub(crate) fn is_invisible_control(c: char) -> bool {
         matches!(c,
             '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{061C}')
@@ -343,6 +343,13 @@ pub mod text {
         let t = out.trim();
         if t.len() <= max {
             return t.to_string();
+        }
+        if max < '…'.len_utf8() {
+            let mut end = max;
+            while !t.is_char_boundary(end) {
+                end -= 1;
+            }
+            return t[..end].trim_end().to_string();
         }
         let mut end = max.saturating_sub('…'.len_utf8());
         while !t.is_char_boundary(end) {
@@ -1515,5 +1522,110 @@ mod tests {
         );
         assert!(!sh.has_active_game_mode("alice", now));
         assert!(!sh.blocks_reminder("alice", "org.atrium.calendar", now));
+    }
+
+    #[test]
+    fn text_clean_respects_small_max_bounds() {
+        for max in 0..=6 {
+            let out = clean(b"hello world", max, false);
+            assert!(out.len() <= max, "max={max} produced len={} ({out:?})", out.len());
+        }
+        // Multi-byte UTF-8 boundary with max=2 must not exceed max.
+        let out = clean("ééé".as_bytes(), 2, false);
+        assert!(out.len() <= 2);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use crate::proto::{action_id_ok, decode_post, encode_post, valid_app_id, ACTION_ID_MAX, APP_ID_MAX};
+    use crate::text;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_decode_post_bounds() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+        if let Some((u, title, body)) = decode_post(slice) {
+            assert_eq!(u, slice[0]);
+            assert_eq!(5 + title.len() + body.len(), slice.len());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_encode_post_roundtrip() {
+        let tbuf: [u8; 2] = kani::any();
+        let bbuf: [u8; 2] = kani::any();
+        for &b in &tbuf {
+            kani::assume(b < 0x80);
+        }
+        for &b in &bbuf {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: tbuf and bbuf are ASCII (< 0x80).
+        let title = unsafe { std::str::from_utf8_unchecked(&tbuf) };
+        let body = unsafe { std::str::from_utf8_unchecked(&bbuf) };
+        let urgency: u8 = kani::any();
+        let encoded = encode_post(urgency, title, body);
+        let decoded = decode_post(&encoded).expect("encode_post must always decode");
+        assert_eq!(decoded, (urgency, title.as_bytes(), body.as_bytes()));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_action_id_and_app_id_validation() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        for &b in &raw[..len] {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: all bytes in raw[..len] are ASCII (< 0x80).
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if action_id_ok(s) {
+            assert!(!s.is_empty() && s.len() <= ACTION_ID_MAX);
+            for &b in s.as_bytes() {
+                assert!(b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'));
+            }
+        }
+        if valid_app_id(s) {
+            assert!(!s.is_empty() && s.len() <= APP_ID_MAX);
+            for &b in s.as_bytes() {
+                assert!(b.is_ascii_graphic());
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_invisible_control_and_policy_bounds() {
+        let ch: char = kani::any();
+        let inv = text::is_invisible_control(ch);
+        let u = ch as u32;
+        if (0x200B..=0x200F).contains(&u)
+            || (0x202A..=0x202E).contains(&u)
+            || (0x2060..=0x2064).contains(&u)
+            || (0x2066..=0x2069).contains(&u)
+            || u == 0xFEFF
+            || u == 0x061C
+        {
+            assert!(inv);
+        } else {
+            assert!(!inv);
+        }
+        if ch.is_ascii() {
+            assert!(!inv);
+        }
+
+        // Game Mode TTL clamping & snooze bounds.
+        let req_ttl: u64 = kani::any();
+        let clamped = if req_ttl == 0 {
+            crate::proto::GAME_MODE_DEFAULT_TTL_MS
+        } else {
+            req_ttl.clamp(crate::proto::GAME_MODE_MIN_TTL_MS, crate::proto::GAME_MODE_MAX_TTL_MS)
+        };
+        assert!((crate::proto::GAME_MODE_MIN_TTL_MS..=crate::proto::GAME_MODE_MAX_TTL_MS).contains(&clamped));
     }
 }

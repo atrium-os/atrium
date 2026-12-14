@@ -78,7 +78,8 @@ impl Han {
 
     /// Whether `family` writes this convention.
     pub fn writes(self, family: &str) -> bool {
-        family.rsplit(' ').next() == Some(self.suffix())
+        // `0x20` never appears in a multi-byte UTF-8 codepoint, so splitting bytes on `b' '` matches `rsplit(' ')`.
+        family.as_bytes().rsplit(|&b| b == b' ').next() == Some(self.suffix().as_bytes())
     }
 }
 
@@ -101,5 +102,52 @@ mod tests {
         assert_eq!(Han::of_locale("C"), None);
         assert!(Han::Jp.writes("Noto Sans JP"));
         assert!(!Han::Jp.writes("Noto Sans KR"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_han_of_text_codepoints() {
+        let ch: char = kani::any();
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let got = Han::of_text(s);
+        let code = ch as u32;
+        if matches!(code, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F) {
+            assert_eq!(got, Some(Han::Jp));
+        } else if matches!(code, 0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF) {
+            assert_eq!(got, Some(Han::Kr));
+        } else {
+            assert_eq!(got, None);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_han_writes_and_suffix() {
+        let variants = [Han::Sc, Han::Tc, Han::Hk, Han::Jp, Han::Kr];
+        let i: usize = kani::any();
+        kani::assume(i < variants.len());
+        let fam = match variants[i] {
+            Han::Sc => "A SC",
+            Han::Tc => "A TC",
+            Han::Hk => "A HK",
+            Han::Jp => "A JP",
+            Han::Kr => "A KR",
+        };
+        assert!(variants[i].writes(fam));
+        assert_eq!(variants[i].suffix().len(), 2);
+        assert!(!variants[i].writes("A"));
+        assert!(!variants[i].writes(match variants[(i + 1) % 5] {
+            Han::Sc => "A SC",
+            Han::Tc => "A TC",
+            Han::Hk => "A HK",
+            Han::Jp => "A JP",
+            Han::Kr => "A KR",
+        }));
     }
 }

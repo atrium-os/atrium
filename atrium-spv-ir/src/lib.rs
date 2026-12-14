@@ -217,6 +217,61 @@ impl Type {
             _ => None,
         }
     }
+
+    /// If `self` is a vector type (`Vec2`/`Vec3`/`Vec4`), returns `(lanes, element)`.
+    pub const fn vector_lanes_and_elem(&self) -> Option<(u8, VecElement)> {
+        match *self {
+            Type::Vec2(e) => Some((2, e)),
+            Type::Vec3(e) => Some((3, e)),
+            Type::Vec4(e) => Some((4, e)),
+            _ => None,
+        }
+    }
+
+    /// Construct a vector `Type` from `(lanes, elem)` for `2..=4`.
+    pub const fn vector(lanes: u8, elem: VecElement) -> Option<Self> {
+        match lanes {
+            2 => Some(Type::Vec2(elem)),
+            3 => Some(Type::Vec3(elem)),
+            4 => Some(Type::Vec4(elem)),
+            _ => None,
+        }
+    }
+
+    /// True if `self` is a scalar integer type (including `Bool`).
+    pub const fn is_int(&self) -> bool {
+        matches!(
+            self,
+            Type::Bool
+                | Type::I8
+                | Type::U8
+                | Type::I16
+                | Type::U16
+                | Type::I32
+                | Type::U32
+                | Type::I64
+                | Type::U64
+        )
+    }
+}
+
+impl VecElement {
+    /// Convert a vector lane element type to its corresponding scalar `Type`.
+    pub const fn scalar_type(self) -> Type {
+        match self {
+            VecElement::F16 => Type::F16,
+            VecElement::F32 => Type::F32,
+            VecElement::F64 => Type::F64,
+            VecElement::I8 => Type::I8,
+            VecElement::U8 => Type::U8,
+            VecElement::I16 => Type::I16,
+            VecElement::U16 => Type::U16,
+            VecElement::I32 => Type::I32,
+            VecElement::U32 => Type::U32,
+            VecElement::I64 => Type::I64,
+            VecElement::U64 => Type::U64,
+        }
+    }
 }
 
 /// Scalar element type for vectors.
@@ -1531,6 +1586,19 @@ pub enum SubgroupOp {
 }
 
 impl Op {
+    /// Returns `true` if this op is a basic-block terminator.
+    pub const fn is_terminator(&self) -> bool {
+        matches!(
+            self,
+            Op::Branch(_)
+                | Op::BranchCond { .. }
+                | Op::Switch { .. }
+                | Op::Return
+                | Op::ReturnValue(_)
+                | Op::Discard
+        )
+    }
+
     /// Append every SSA `ValueId` this op **reads** (its operands) to `out`.
     ///
     /// Exhaustive — there is no wildcard arm, so adding an `Op` variant
@@ -1697,7 +1765,10 @@ pub fn fuse_fma(module: &mut Module) {
             for inst in &block.insts {
                 scratch.clear();
                 inst.op.referenced_value_ids(&mut scratch);
-                for id in &scratch { *uses.entry(*id).or_insert(0) += 1; }
+                for id in &scratch {
+                    let count = uses.entry(*id).or_insert(0);
+                    *count = count.saturating_add(1);
+                }
             }
         }
         for block in func.blocks.values_mut() {
@@ -2261,17 +2332,880 @@ pub const TIER2_SHADER_ABI_VERSION: u32 = 5;
 //         them into a different cache directory, forcing
 //         transparent recompile on first run.
 
-// ── Doc-only re-exports ────────────────────────────────────────
-//
-// The crate is types-only at phase-0 v0b. Methods land
-// alongside their consumers:
-//
-// - Module::validate()  — alongside the IR validator
-//   (phase 2, used by every backend boundary)
-// - Module::display()   — alongside debugging tools
-//   (lands when we need to read IR dumps)
-// - Module::builder()   — alongside the frontend
-//   (phase 1; small helpers for SSA-construction)
-//
-// Resist adding these speculatively. Build them when the
-// first consumer concretely needs them.
+// ── IR Validation ───────────────────────────────────────────────
+
+/// Maximum push-constant block size allowed by Vulkan `PhysicalDeviceLimits`.
+pub const MAX_PUSH_CONSTANTS_SIZE: u32 = 128;
+
+/// Errors returned by [`Module::validate`] and [`Function::validate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidationError {
+    /// `Module::push_constants_size` exceeds [`MAX_PUSH_CONSTANTS_SIZE`].
+    PushConstantsTooLarge(u32),
+    /// `EntryPoint::function_index` is out of bounds of `Module::functions`.
+    InvalidEntryPointFunction(usize),
+    /// `EntryPoint::stage` does not match the target `Function::stage`.
+    EntryPointStageMismatch {
+        /// Entry point index.
+        entry_index: usize,
+        /// Target function index.
+        function_index: usize,
+    },
+    /// `Function::entry_block` does not exist in `Function::blocks`.
+    MissingEntryBlock(BlockId),
+    /// Map key `BlockId` does not match `Block::id`.
+    BlockIdMismatch {
+        /// Key in `Function::blocks`.
+        key: BlockId,
+        /// `Block::id`.
+        block_id: BlockId,
+    },
+    /// Duplicate `BlockId` in a block slice.
+    DuplicateBlockId(BlockId),
+    /// A basic block has no instructions.
+    EmptyBlock(BlockId),
+    /// A `Phi` instruction appears after a non-`Phi` instruction.
+    MisplacedPhi(BlockId),
+    /// A terminator instruction appears before the end of the block.
+    NonTerminalTerminator(BlockId),
+    /// The last instruction of a block is not a terminator.
+    MissingTerminator(BlockId),
+    /// `BlockKind` header does not match its block terminator (`IfHeader` / `SwitchHeader`).
+    InvalidHeaderTerminator(BlockId),
+    /// A branch, `BlockKind` merge/continue, or `PhiArm` targets a missing `BlockId`.
+    UnknownBlockTarget {
+        /// Owning block.
+        from: BlockId,
+        /// Missing target block.
+        target: BlockId,
+    },
+    /// Duplicate SSA `ValueId` definition within a function.
+    DuplicateValueId(ValueId),
+    /// Instruction references an SSA `ValueId` with no definition in the function.
+    UndefinedValueId {
+        /// Owning block.
+        block: BlockId,
+        /// Undefined SSA id.
+        value: ValueId,
+    },
+    /// Instruction operands or result type violate IR type/lane invariants.
+    TypeOrBoundsViolation(BlockId),
+}
+
+/// Check block instruction ordering (`Phi`s first, single terminator at end,
+/// and header-terminator match) over boolean slices.
+#[cfg(any(test, kani))]
+fn check_block_inst_order(
+    block_id: BlockId,
+    is_phi: &[bool],
+    is_term: &[bool],
+    kind: &BlockKind,
+    last_is_branch_cond: bool,
+    last_is_switch: bool,
+) -> Result<(), ValidationError> {
+    if is_phi.is_empty() || is_phi.len() != is_term.len() {
+        return Err(ValidationError::EmptyBlock(block_id));
+    }
+    let last_idx = is_phi.len() - 1;
+    let mut seen_non_phi = false;
+    for i in 0..is_phi.len() {
+        if is_phi[i] {
+            if seen_non_phi {
+                return Err(ValidationError::MisplacedPhi(block_id));
+            }
+        } else {
+            seen_non_phi = true;
+        }
+        if i < last_idx && is_term[i] {
+            return Err(ValidationError::NonTerminalTerminator(block_id));
+        }
+    }
+    if !is_term[last_idx] {
+        return Err(ValidationError::MissingTerminator(block_id));
+    }
+    match kind {
+        BlockKind::IfHeader { .. } if !last_is_branch_cond => {
+            return Err(ValidationError::InvalidHeaderTerminator(block_id));
+        }
+        BlockKind::SwitchHeader { .. } if !last_is_switch => {
+            return Err(ValidationError::InvalidHeaderTerminator(block_id));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Validate block-level instruction ordering (`Phi`s first, single terminator at end,
+/// and header-terminator match).
+pub fn validate_block_structure(block: &Block) -> Result<(), ValidationError> {
+    if block.insts.is_empty() {
+        return Err(ValidationError::EmptyBlock(block.id));
+    }
+    let last_idx = block.insts.len() - 1;
+    let mut seen_non_phi = false;
+    for (i, inst) in block.insts.iter().enumerate() {
+        if matches!(inst.op, Op::Phi(_)) {
+            if seen_non_phi {
+                return Err(ValidationError::MisplacedPhi(block.id));
+            }
+        } else {
+            seen_non_phi = true;
+        }
+        if i < last_idx && inst.op.is_terminator() {
+            return Err(ValidationError::NonTerminalTerminator(block.id));
+        }
+    }
+    let term = &block.insts[last_idx].op;
+    if !term.is_terminator() {
+        return Err(ValidationError::MissingTerminator(block.id));
+    }
+    match (&block.kind, term) {
+        (BlockKind::IfHeader { .. }, Op::BranchCond { .. })
+        | (BlockKind::SwitchHeader { .. }, Op::Switch { .. }) => {}
+        (BlockKind::IfHeader { .. }, _) | (BlockKind::SwitchHeader { .. }, _) => {
+            return Err(ValidationError::InvalidHeaderTerminator(block.id));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_vector_extract_types(
+    vector_ty: &Type,
+    index: u32,
+    result_ty: Option<&Type>,
+) -> bool {
+    let Some((lanes, elem)) = vector_ty.vector_lanes_and_elem() else {
+        return false;
+    };
+    if index >= lanes as u32 {
+        return false;
+    }
+    result_ty.is_none_or(|rt| *rt == elem.scalar_type())
+}
+
+fn check_vector_insert_types(
+    vector_ty: &Type,
+    scalar_ty: &Type,
+    index: u32,
+    result_ty: Option<&Type>,
+) -> bool {
+    let Some((lanes, elem)) = vector_ty.vector_lanes_and_elem() else {
+        return false;
+    };
+    if index >= lanes as u32 || *scalar_ty != elem.scalar_type() {
+        return false;
+    }
+    result_ty.is_none_or(|rt| rt == vector_ty)
+}
+
+fn check_vector_shuffle_types(
+    src1_ty: &Type,
+    src2_ty: &Type,
+    components: &[u32],
+    result_ty: Option<&Type>,
+) -> bool {
+    let Some((l1, e1)) = src1_ty.vector_lanes_and_elem() else {
+        return false;
+    };
+    let Some((l2, e2)) = src2_ty.vector_lanes_and_elem() else {
+        return false;
+    };
+    if e1 != e2 {
+        return false;
+    }
+    let total_lanes = (l1 as u32) + (l2 as u32);
+    for &c in components {
+        if c != u32::MAX && c >= total_lanes {
+            return false;
+        }
+    }
+    if let Some(res) = result_ty {
+        let Some((rl, re)) = res.vector_lanes_and_elem() else {
+            return false;
+        };
+        if re != e1 || components.len() != rl as usize {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_select_types(
+    cond_ty: &Type,
+    t_ty: &Type,
+    f_ty: &Type,
+    result_ty: Option<&Type>,
+) -> bool {
+    matches!(cond_ty, Type::Bool)
+        && t_ty == f_ty
+        && result_ty.is_none_or(|rt| rt == t_ty)
+}
+
+fn check_return_types(
+    ret_val_ty: Option<&Type>,
+    return_type: &Type,
+) -> bool {
+    match ret_val_ty {
+        None => matches!(return_type, Type::Void),
+        Some(vt) => !matches!(return_type, Type::Void) && vt == return_type,
+    }
+}
+
+#[cfg(any(test, kani))]
+fn check_ssa_defs_and_uses(
+    block_id: BlockId,
+    defs: &[u32],
+    uses: &[u32],
+) -> Result<(), ValidationError> {
+    for i in 0..defs.len() {
+        for j in (i + 1)..defs.len() {
+            if defs[i] == defs[j] {
+                return Err(ValidationError::DuplicateValueId(ValueId(defs[i])));
+            }
+        }
+    }
+    for &u in uses {
+        if !defs.contains(&u) {
+            return Err(ValidationError::UndefinedValueId {
+                block: block_id,
+                value: ValueId(u),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validate local operand types, lane indices, and terminator return types for `inst`.
+pub fn validate_inst_types_and_bounds(
+    block_id: BlockId,
+    inst: &Inst,
+    return_type: &Type,
+) -> Result<(), ValidationError> {
+    let err = || Err(ValidationError::TypeOrBoundsViolation(block_id));
+    let res_ty = inst.result.as_ref().map(|r| &r.ty);
+    match &inst.op {
+        Op::VectorExtract { vector, index } => {
+            if !check_vector_extract_types(&vector.ty, *index, res_ty) {
+                return err();
+            }
+        }
+        Op::VectorInsert { vector, scalar, index } => {
+            if !check_vector_insert_types(&vector.ty, &scalar.ty, *index, res_ty) {
+                return err();
+            }
+        }
+        Op::VectorShuffle { src1, src2, components } => {
+            if !check_vector_shuffle_types(&src1.ty, &src2.ty, components, res_ty) {
+                return err();
+            }
+        }
+        Op::Select { cond, t_val, f_val } => {
+            if !check_select_types(&cond.ty, &t_val.ty, &f_val.ty, res_ty) {
+                return err();
+            }
+        }
+        Op::BranchCond { cond, .. } => {
+            if cond.ty != Type::Bool {
+                return err();
+            }
+        }
+        Op::Switch { selector, .. } => {
+            if !selector.ty.is_int() {
+                return err();
+            }
+        }
+        Op::Return => {
+            if !check_return_types(None, return_type) {
+                return err();
+            }
+        }
+        Op::ReturnValue(v) if !check_return_types(Some(&v.ty), return_type) => {
+            return err();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_block_targets<F>(block: &Block, has_block: F) -> Result<(), ValidationError>
+where
+    F: Fn(BlockId) -> bool,
+{
+    match block.kind {
+        BlockKind::IfHeader { merge } | BlockKind::SwitchHeader { merge } => {
+            if !has_block(merge) {
+                return Err(ValidationError::UnknownBlockTarget { from: block.id, target: merge });
+            }
+        }
+        BlockKind::LoopHeader { merge, continue_ } => {
+            if !has_block(merge) {
+                return Err(ValidationError::UnknownBlockTarget { from: block.id, target: merge });
+            }
+            if !has_block(continue_) {
+                return Err(ValidationError::UnknownBlockTarget { from: block.id, target: continue_ });
+            }
+        }
+        BlockKind::Linear | BlockKind::Merge => {}
+    }
+    for inst in &block.insts {
+        match &inst.op {
+            Op::Branch(target) => {
+                if !has_block(*target) {
+                    return Err(ValidationError::UnknownBlockTarget {
+                        from: block.id,
+                        target: *target,
+                    });
+                }
+            }
+            Op::BranchCond { t_block, f_block, .. } => {
+                if !has_block(*t_block) {
+                    return Err(ValidationError::UnknownBlockTarget {
+                        from: block.id,
+                        target: *t_block,
+                    });
+                }
+                if !has_block(*f_block) {
+                    return Err(ValidationError::UnknownBlockTarget {
+                        from: block.id,
+                        target: *f_block,
+                    });
+                }
+            }
+            Op::Switch { cases, default, .. } => {
+                for &(_, target) in cases {
+                    if !has_block(target) {
+                        return Err(ValidationError::UnknownBlockTarget {
+                            from: block.id,
+                            target,
+                        });
+                    }
+                }
+                if !has_block(*default) {
+                    return Err(ValidationError::UnknownBlockTarget {
+                        from: block.id,
+                        target: *default,
+                    });
+                }
+            }
+            Op::Phi(arms) => {
+                for arm in arms {
+                    if !has_block(arm.from) {
+                        return Err(ValidationError::UnknownBlockTarget {
+                            from: block.id,
+                            target: arm.from,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Validate a function given as a slice of [`Block`]s (deterministic, no `HashMap` needed).
+pub fn validate_function_blocks(
+    entry_block: BlockId,
+    params: &[Value],
+    return_type: &Type,
+    blocks: &[Block],
+) -> Result<(), ValidationError> {
+    let mut block_ids: Vec<u32> = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        if block_ids.contains(&b.id.0) {
+            return Err(ValidationError::DuplicateBlockId(b.id));
+        }
+        block_ids.push(b.id.0);
+    }
+    if !block_ids.contains(&entry_block.0) {
+        return Err(ValidationError::MissingEntryBlock(entry_block));
+    }
+
+    let mut defs: Vec<u32> = Vec::with_capacity(params.len());
+    for p in params {
+        if defs.contains(&p.id.0) {
+            return Err(ValidationError::DuplicateValueId(p.id));
+        }
+        defs.push(p.id.0);
+    }
+    for b in blocks {
+        validate_block_structure(b)?;
+        check_block_targets(b, |target| block_ids.contains(&target.0))?;
+        for inst in &b.insts {
+            validate_inst_types_and_bounds(b.id, inst, return_type)?;
+            if let Some(res) = &inst.result {
+                if defs.contains(&res.id.0) {
+                    return Err(ValidationError::DuplicateValueId(res.id));
+                }
+                defs.push(res.id.0);
+            }
+        }
+    }
+
+    let mut refs = Vec::new();
+    for b in blocks {
+        for inst in &b.insts {
+            refs.clear();
+            inst.op.referenced_value_ids(&mut refs);
+            for id in &refs {
+                if !defs.contains(&id.0) {
+                    return Err(ValidationError::UndefinedValueId {
+                        block: b.id,
+                        value: *id,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Function {
+    /// Validate structural, CFG, SSA def-use, and type/lane-bounds invariants.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.blocks.contains_key(&self.entry_block) {
+            return Err(ValidationError::MissingEntryBlock(self.entry_block));
+        }
+        for (&key, block) in &self.blocks {
+            if block.id != key {
+                return Err(ValidationError::BlockIdMismatch {
+                    key,
+                    block_id: block.id,
+                });
+            }
+        }
+
+        let mut defs: std::collections::HashSet<ValueId> =
+            std::collections::HashSet::with_capacity(self.params.len());
+        for p in &self.params {
+            if !defs.insert(p.id) {
+                return Err(ValidationError::DuplicateValueId(p.id));
+            }
+        }
+        for block in self.blocks.values() {
+            validate_block_structure(block)?;
+            check_block_targets(block, |target| self.blocks.contains_key(&target))?;
+            for inst in &block.insts {
+                validate_inst_types_and_bounds(block.id, inst, &self.return_type)?;
+                if let Some(res) = &inst.result {
+                    if !defs.insert(res.id) {
+                        return Err(ValidationError::DuplicateValueId(res.id));
+                    }
+                }
+            }
+        }
+
+        let mut refs = Vec::new();
+        for block in self.blocks.values() {
+            for inst in &block.insts {
+                refs.clear();
+                inst.op.referenced_value_ids(&mut refs);
+                for id in &refs {
+                    if !defs.contains(id) {
+                        return Err(ValidationError::UndefinedValueId {
+                            block: block.id,
+                            value: *id,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Module {
+    /// Validate module-level limits, entry points, and every function.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.push_constants_size > MAX_PUSH_CONSTANTS_SIZE {
+            return Err(ValidationError::PushConstantsTooLarge(self.push_constants_size));
+        }
+        for (idx, ep) in self.entry_points.iter().enumerate() {
+            let Some(func) = self.functions.get(ep.function_index) else {
+                return Err(ValidationError::InvalidEntryPointFunction(ep.function_index));
+            };
+            if func.stage != ep.stage {
+                return Err(ValidationError::EntryPointStageMismatch {
+                    entry_index: idx,
+                    function_index: ep.function_index,
+                });
+            }
+        }
+        for func in &self.functions {
+            func.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn val(id: u32, ty: Type) -> Value {
+        Value { id: ValueId(id), ty }
+    }
+
+    fn inst(op: Op, result: Option<Value>) -> Inst {
+        Inst { op, result, source_spirv_offset: 0 }
+    }
+
+    fn simple_func(blocks: Vec<Block>, params: Vec<Value>, return_type: Type) -> Function {
+        let map = blocks.into_iter().map(|b| (b.id, b)).collect();
+        Function {
+            name: "main".into(),
+            stage: ShaderStage::Compute,
+            params,
+            return_type,
+            entry_block: BlockId(0),
+            blocks: map,
+            local_size: None,
+            ssbo_bindings: HashMap::new(),
+            ubo_bindings: HashMap::new(),
+            descriptor_arrays: Vec::new(),
+            workgroup_size: 0,
+            scratch_bytes: 0,
+            workgroup_var_offset: HashMap::new(),
+            output_varying_byte_offset: HashMap::new(),
+            input_varying_byte_offset: HashMap::new(),
+            frag_depth_output: None,
+            sample_mask_output: None,
+            varying_output_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn matrix_and_vector_type_helpers_roundtrip() {
+        for cols in 2..=4u8 {
+            for rows in 2..=4u8 {
+                let m = Type::matrix(cols, rows, VecElement::F32).unwrap();
+                assert_eq!(m.matrix_shape(), Some((cols, rows, VecElement::F32)));
+                let col_ty = m.matrix_col_type().unwrap();
+                assert_eq!(col_ty.vector_lanes_and_elem(), Some((rows, VecElement::F32)));
+                assert_eq!(Type::vector(rows, VecElement::F32), Some(col_ty));
+            }
+        }
+        assert!(Type::matrix(1, 4, VecElement::F32).is_none());
+        assert!(Type::matrix(4, 5, VecElement::F32).is_none());
+        assert!(Type::vector(1, VecElement::I32).is_none());
+        assert!(Type::vector(5, VecElement::I32).is_none());
+    }
+
+    #[test]
+    fn valid_module_and_fuse_fma_preserve_invariants() {
+        let a = val(0, Type::F32);
+        let b = val(1, Type::F32);
+        let c = val(2, Type::F32);
+        let mul = val(3, Type::F32);
+        let add = val(4, Type::F32);
+        let blk = Block {
+            id: BlockId(0),
+            kind: BlockKind::Linear,
+            insts: vec![
+                inst(Op::FMul(a.clone(), b.clone()), Some(mul.clone())),
+                inst(Op::FAdd(mul, c.clone()), Some(add.clone())),
+                inst(Op::ReturnValue(add), None),
+            ],
+        };
+        let mut module = Module {
+            functions: vec![simple_func(vec![blk], vec![a, b, c], Type::F32)],
+            entry_points: vec![EntryPoint {
+                stage: ShaderStage::Compute,
+                function_index: 0,
+                name: "main".into(),
+            }],
+            uniforms: Vec::new(),
+            push_constants_size: 128,
+            vertex_inputs: Vec::new(),
+            varyings: Vec::new(),
+        };
+        assert_eq!(module.validate(), Ok(()));
+        fuse_fma(&mut module);
+        assert_eq!(module.validate(), Ok(()));
+        let insts = &module.functions[0].blocks[&BlockId(0)].insts;
+        assert_eq!(insts.len(), 2);
+        assert!(matches!(insts[0].op, Op::Fma(..)));
+    }
+
+    #[test]
+    fn validator_rejects_structural_cfg_ssa_and_type_errors() {
+        let v0 = val(0, Type::Vec2(VecElement::F32));
+        let bad_extract = Block {
+            id: BlockId(0),
+            kind: BlockKind::Linear,
+            insts: vec![
+                inst(Op::VectorExtract { vector: v0.clone(), index: 2 }, Some(val(1, Type::F32))),
+                inst(Op::Return, None),
+            ],
+        };
+        assert_eq!(
+            simple_func(vec![bad_extract], vec![v0.clone()], Type::Void).validate(),
+            Err(ValidationError::TypeOrBoundsViolation(BlockId(0)))
+        );
+
+        let misplaced_phi = Block {
+            id: BlockId(0),
+            kind: BlockKind::Merge,
+            insts: vec![
+                inst(Op::ConstNull, Some(val(1, Type::F32))),
+                inst(Op::Phi(vec![PhiArm { from: BlockId(0), value: val(1, Type::F32) }]), Some(val(2, Type::F32))),
+                inst(Op::Return, None),
+            ],
+        };
+        assert_eq!(
+            simple_func(vec![misplaced_phi], vec![], Type::Void).validate(),
+            Err(ValidationError::MisplacedPhi(BlockId(0)))
+        );
+
+        let undef_use = Block {
+            id: BlockId(0),
+            kind: BlockKind::Linear,
+            insts: vec![inst(Op::ReturnValue(val(99, Type::F32)), None)],
+        };
+        assert_eq!(
+            simple_func(vec![undef_use], vec![], Type::F32).validate(),
+            Err(ValidationError::UndefinedValueId {
+                block: BlockId(0),
+                value: ValueId(99),
+            })
+        );
+
+        let dup_def = Block {
+            id: BlockId(0),
+            kind: BlockKind::Linear,
+            insts: vec![
+                inst(Op::ConstNull, Some(val(0, Type::F32))),
+                inst(Op::Return, None),
+            ],
+        };
+        assert_eq!(
+            simple_func(vec![dup_def], vec![val(0, Type::F32)], Type::Void).validate(),
+            Err(ValidationError::DuplicateValueId(ValueId(0)))
+        );
+
+        let m_bad_pc = Module {
+            functions: vec![],
+            entry_points: vec![],
+            uniforms: vec![],
+            push_constants_size: MAX_PUSH_CONSTANTS_SIZE + 4,
+            vertex_inputs: vec![],
+            varyings: vec![],
+        };
+        assert_eq!(
+            m_bad_pc.validate(),
+            Err(ValidationError::PushConstantsTooLarge(MAX_PUSH_CONSTANTS_SIZE + 4))
+        );
+    }
+
+    #[test]
+    fn referenced_value_ids_covers_multi_operand_ops() {
+        let v = |id| val(id, Type::F32);
+        let op = Op::RayQueryInitialize {
+            ray_query: v(1),
+            accel_struct: v(2),
+            ray_flags: v(3),
+            cull_mask: v(4),
+            origin: v(5),
+            t_min: v(6),
+            direction: v(7),
+            t_max: v(8),
+        };
+        let mut ids = Vec::new();
+        op.referenced_value_ids(&mut ids);
+        assert_eq!(ids, (1..=8).map(ValueId).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn slice_validation_helpers_match_function_validator() {
+        let p = val(0, Type::Bool);
+        let b0 = Block {
+            id: BlockId(0),
+            kind: BlockKind::IfHeader { merge: BlockId(1) },
+            insts: vec![inst(
+                Op::BranchCond {
+                    cond: p.clone(),
+                    t_block: BlockId(1),
+                    f_block: BlockId(1),
+                },
+                None,
+            )],
+        };
+        let b1 = Block {
+            id: BlockId(1),
+            kind: BlockKind::Merge,
+            insts: vec![inst(Op::Return, None)],
+        };
+        assert_eq!(
+            validate_function_blocks(BlockId(0), &[p], &Type::Void, &[b0, b1]),
+            Ok(())
+        );
+        assert_eq!(
+            check_block_inst_order(
+                BlockId(0),
+                &[false, true],
+                &[false, true],
+                &BlockKind::Linear,
+                false,
+                false,
+            ),
+            Err(ValidationError::MisplacedPhi(BlockId(0)))
+        );
+        assert_eq!(
+            check_ssa_defs_and_uses(BlockId(0), &[1, 1], &[1]),
+            Err(ValidationError::DuplicateValueId(ValueId(1)))
+        );
+        assert_eq!(
+            check_ssa_defs_and_uses(BlockId(0), &[1], &[2]),
+            Err(ValidationError::UndefinedValueId {
+                block: BlockId(0),
+                value: ValueId(2),
+            })
+        );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_vec_elem() -> VecElement {
+        match kani::any::<u8>() % 11 {
+            0 => VecElement::F16,
+            1 => VecElement::F32,
+            2 => VecElement::F64,
+            3 => VecElement::I8,
+            4 => VecElement::U8,
+            5 => VecElement::I16,
+            6 => VecElement::U16,
+            7 => VecElement::I32,
+            8 => VecElement::U32,
+            9 => VecElement::I64,
+            _ => VecElement::U64,
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_matrix_and_vector_type_invariants() {
+        let cols: u8 = kani::any();
+        let rows: u8 = kani::any();
+        let elem = any_vec_elem();
+
+        match Type::matrix(cols, rows, elem) {
+            None => {
+                assert!(!(2..=4).contains(&cols) || !(2..=4).contains(&rows));
+            }
+            Some(mat) => {
+                assert!((2..=4).contains(&cols) && (2..=4).contains(&rows));
+                assert_eq!(mat.matrix_shape(), Some((cols, rows, elem)));
+                let col_ty = mat.matrix_col_type().expect("matrix has col type");
+                assert_eq!(col_ty.vector_lanes_and_elem(), Some((rows, elem)));
+                assert_eq!(Type::vector(rows, elem), Some(col_ty));
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_vector_extract_insert_bounds_and_types() {
+        let lanes: u8 = kani::any();
+        kani::assume((2..=4).contains(&lanes));
+        let elem = any_vec_elem();
+        let vec_ty = Type::vector(lanes, elem).expect("2..=4 produces vector type");
+        let scalar_ty = elem.scalar_type();
+        let index: u32 = kani::any();
+
+        assert_eq!(
+            check_vector_extract_types(&vec_ty, index, Some(&scalar_ty)),
+            index < lanes as u32
+        );
+        assert_eq!(
+            check_vector_insert_types(&vec_ty, &scalar_ty, index, Some(&vec_ty)),
+            index < lanes as u32
+        );
+        // Non-vector base type must always be rejected.
+        assert!(!check_vector_extract_types(&scalar_ty, 0, Some(&scalar_ty)));
+        assert!(!check_vector_insert_types(&scalar_ty, &scalar_ty, 0, Some(&scalar_ty)));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_vector_shuffle_lane_bounds() {
+        let l1: u8 = kani::any();
+        let l2: u8 = kani::any();
+        let out_lanes: u8 = kani::any();
+        kani::assume((2..=4).contains(&l1));
+        kani::assume((2..=4).contains(&l2));
+        kani::assume((2..=4).contains(&out_lanes));
+        let elem = any_vec_elem();
+
+        let comps_arr: [u32; 4] = kani::any();
+        let comps = &comps_arr[..out_lanes as usize];
+
+        let src1_ty = Type::vector(l1, elem).unwrap();
+        let src2_ty = Type::vector(l2, elem).unwrap();
+        let out_ty = Type::vector(out_lanes, elem).unwrap();
+        let total = (l1 as u32) + (l2 as u32);
+        let all_in_bounds = comps.iter().all(|&c| c == u32::MAX || c < total);
+
+        assert_eq!(
+            check_vector_shuffle_types(&src1_ty, &src2_ty, comps, Some(&out_ty)),
+            all_in_bounds
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_validate_block_structure_and_ssa_no_panic() {
+        let id0: u32 = kani::any();
+        let id1: u32 = kani::any();
+        let use0: u32 = kani::any();
+        let phi0: bool = kani::any();
+        let phi1: bool = kani::any();
+        let term0: bool = kani::any();
+        let term1: bool = kani::any();
+        let is_if: bool = kani::any();
+        let last_bc: bool = kani::any();
+
+        let kind = if is_if {
+            BlockKind::IfHeader { merge: BlockId(0) }
+        } else {
+            BlockKind::Linear
+        };
+        let order_res = check_block_inst_order(
+            BlockId(0),
+            &[phi0, phi1],
+            &[term0, term1],
+            &kind,
+            last_bc,
+            false,
+        );
+        let expect_order_ok = !term0 && term1 && !(phi1 && !phi0) && (!is_if || last_bc);
+        assert_eq!(order_res.is_ok(), expect_order_ok);
+
+        let ssa_res = check_ssa_defs_and_uses(BlockId(0), &[id0, id1], &[use0]);
+        let expect_ssa_ok = id0 != id1 && (use0 == id0 || use0 == id1);
+        assert_eq!(ssa_res.is_ok(), expect_ssa_ok);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_select_and_return_type_validation() {
+        let cond_bool: bool = kani::any();
+        let arms_match: bool = kani::any();
+        let cond_ty = if cond_bool { Type::Bool } else { Type::I32 };
+        let t_ty = Type::F32;
+        let f_ty = if arms_match { Type::F32 } else { Type::I32 };
+
+        assert_eq!(
+            check_select_types(&cond_ty, &t_ty, &f_ty, Some(&t_ty)),
+            cond_bool && arms_match
+        );
+        assert!(check_return_types(None, &Type::Void));
+        assert!(!check_return_types(None, &Type::F32));
+        assert!(check_return_types(Some(&Type::F32), &Type::F32));
+        assert!(!check_return_types(Some(&Type::F32), &Type::Void));
+        assert!(!check_return_types(Some(&Type::I32), &Type::F32));
+    }
+}

@@ -111,6 +111,14 @@ pub mod layout {
     pub const STREAM_H2G_OFFSET: usize = COMP_RING_OFFSET;
     /// Byte FIFO capacity (per direction).
     pub const STREAM_BYTES: usize = SUB_RING_BYTES;
+    /// Stream head/tail wrap modulus (`2 * STREAM_BYTES`).
+    ///
+    /// `STREAM_BYTES` (`0xF000 = 61440`) does not divide `2^32` (`2^32 % 61440 = 4096`),
+    /// so wrapping stream indices modulo `2^32` would shift byte-ring positions by
+    /// 4096 bytes after 4 GiB. Wrapping modulo `2 * STREAM_BYTES` preserves exact
+    /// emptiness (`head == tail`) vs fullness (`used == STREAM_BYTES`) with zero
+    /// discontinuity across wraparound.
+    pub const STREAM_RING_MOD: usize = 2 * STREAM_BYTES;
 }
 
 use layout::*;
@@ -137,6 +145,22 @@ impl SubDesc {
     /// T0 shutdown sentinel — host breaks its serve-loop.
     pub const KIND_STOP: u32 = 0xFFFF_FFFF;
 
+    /// Serialize this submission descriptor into a 64-byte ring slot.
+    pub fn to_bytes(&self) -> [u8; DESC_SIZE] {
+        let mut dst = [0u8; DESC_SIZE];
+        self.write_to(&mut dst);
+        dst
+    }
+
+    /// Decode a submission descriptor from a slice of at least `DESC_SIZE` bytes.
+    pub fn from_bytes(src: &[u8]) -> Option<Self> {
+        if src.len() < DESC_SIZE {
+            return None;
+        }
+        let u = |o: usize| u32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
+        Some(SubDesc { kind: u(0), fence_id: u(4), frame_off: u(8), frame_len: u(12), flags: u(16) })
+    }
+
     fn write_to(&self, dst: &mut [u8; DESC_SIZE]) {
         dst.fill(0);
         dst[0..4].copy_from_slice(&self.kind.to_le_bytes());
@@ -146,7 +170,7 @@ impl SubDesc {
         dst[16..20].copy_from_slice(&self.flags.to_le_bytes());
     }
     fn read_from(src: &[u8; DESC_SIZE]) -> Self {
-        let u = |o: usize| u32::from_le_bytes(src[o..o + 4].try_into().unwrap());
+        let u = |o: usize| u32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
         SubDesc { kind: u(0), fence_id: u(4), frame_off: u(8), frame_len: u(12), flags: u(16) }
     }
 }
@@ -172,6 +196,28 @@ impl CompDesc {
     /// Frame failed; `result` carries the error code.
     pub const KIND_ERROR: u32 = 2;
 
+    /// Serialize this completion descriptor into a 64-byte ring slot.
+    pub fn to_bytes(&self) -> [u8; DESC_SIZE] {
+        let mut dst = [0u8; DESC_SIZE];
+        self.write_to(&mut dst);
+        dst
+    }
+
+    /// Decode a completion descriptor from a slice of at least `DESC_SIZE` bytes.
+    pub fn from_bytes(src: &[u8]) -> Option<Self> {
+        if src.len() < DESC_SIZE {
+            return None;
+        }
+        let u = |o: usize| u32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
+        Some(CompDesc {
+            kind: u(0),
+            fence_id: u(4),
+            result: u(8),
+            readback_off: u(12),
+            readback_len: u(16),
+        })
+    }
+
     fn write_to(&self, dst: &mut [u8; DESC_SIZE]) {
         dst.fill(0);
         dst[0..4].copy_from_slice(&self.kind.to_le_bytes());
@@ -181,9 +227,63 @@ impl CompDesc {
         dst[16..20].copy_from_slice(&self.readback_len.to_le_bytes());
     }
     fn read_from(src: &[u8; DESC_SIZE]) -> Self {
-        let u = |o: usize| u32::from_le_bytes(src[o..o + 4].try_into().unwrap());
+        let u = |o: usize| u32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
         CompDesc { kind: u(0), fence_id: u(4), result: u(8), readback_off: u(12), readback_len: u(16) }
     }
+}
+
+/// Validate a frame-staging arena span `(frame_off, len)` and return the
+/// `(region_byte_offset, byte_len)` pair if it lies within `FRAME_ARENA_BYTES`.
+pub fn frame_arena_range(frame_off: u32, len: u32) -> Option<(usize, usize)> {
+    let f_off = frame_off as usize;
+    let f_len = len as usize;
+    let end = f_off.checked_add(f_len)?;
+    if end > FRAME_ARENA_BYTES {
+        return None;
+    }
+    Some((FRAME_ARENA_OFFSET + f_off, f_len))
+}
+
+/// Compute the number of unread bytes in a byte-stream FIFO from its
+/// double-capacity modular `(head, tail)` cursors in `[0, STREAM_RING_MOD)`.
+/// Returns `None` if either cursor is out of range or `used > STREAM_BYTES`.
+pub fn stream_used(head: u32, tail: u32) -> Option<usize> {
+    let h = head as usize;
+    let t = tail as usize;
+    if h >= STREAM_RING_MOD || t >= STREAM_RING_MOD {
+        return None;
+    }
+    let used = if h >= t { h - t } else { STREAM_RING_MOD - (t - h) };
+    if used > STREAM_BYTES {
+        return None;
+    }
+    Some(used)
+}
+
+/// Advance a byte-stream FIFO cursor by `n` bytes modulo `STREAM_RING_MOD`.
+pub fn stream_advance(idx: u32, n: usize) -> u32 {
+    (((idx as usize) + (n % STREAM_RING_MOD)) % STREAM_RING_MOD) as u32
+}
+
+/// Byte offset within the shared-memory region for slot `i` relative to `idx`.
+pub fn stream_slot_offset(area_off: usize, idx: u32, i: usize) -> usize {
+    area_off + ((((idx as usize) % STREAM_BYTES) + (i % STREAM_BYTES)) % STREAM_BYTES)
+}
+
+/// Compute pending descriptor count `write_idx - read_idx` in a ring of `capacity`
+/// entries, returning `None` if the gap exceeds `capacity` (corrupted/overflowed).
+pub fn ring_pending(write_idx: u32, read_idx: u32, capacity: u32) -> Option<u32> {
+    let pending = write_idx.wrapping_sub(read_idx);
+    if pending > capacity {
+        None
+    } else {
+        Some(pending)
+    }
+}
+
+/// Compute the byte offset of descriptor index `idx` within a ring of `entries` slots.
+pub fn ring_slot_offset(ring_off: usize, idx: u32, entries: u32) -> usize {
+    ring_off + ((idx % entries) as usize) * DESC_SIZE
 }
 
 /// A `MAP_SHARED` mapping of the Carillon shared-memory region, backed
@@ -272,7 +372,9 @@ impl Region {
         self.ctrl(C_ABI).store(ABI_VERSION, Ordering::Relaxed);
         self.ctrl(C_HOST_PAGE_SIZE).store(host_page_size(), Ordering::Relaxed);
         for off in [C_SUB_WRITE, C_SUB_READ, C_COMP_WRITE, C_COMP_READ,
-                    C_HOST_STATUS, C_GUEST_STATUS] {
+                    C_HOST_STATUS, C_GUEST_STATUS,
+                    C_STREAM_G2H_HEAD, C_STREAM_G2H_TAIL,
+                    C_STREAM_H2G_HEAD, C_STREAM_H2G_TAIL] {
             self.ctrl(off).store(0, Ordering::Relaxed);
         }
         self.ctrl_u64(C_CAPS).store(0, Ordering::Relaxed);
@@ -316,11 +418,9 @@ impl Region {
     /// is out of bounds (a malformed descriptor never reads past the
     /// mapping — part of the trust boundary).
     pub fn frame_bytes(&self, frame_off: u32, len: u32) -> &[u8] {
-        let off = FRAME_ARENA_OFFSET + frame_off as usize;
-        let len = len as usize;
-        if frame_off as usize + len > FRAME_ARENA_BYTES {
+        let Some((off, len)) = frame_arena_range(frame_off, len) else {
             return &[];
-        }
+        };
         // SAFETY: bounds-checked into the frame arena within the mapping;
         // the slice borrows the live mapping for `&self`.
         unsafe { std::slice::from_raw_parts(self.ptr.add(off), len) }
@@ -329,9 +429,9 @@ impl Region {
     /// Guest write of a FrameOp stream into the arena at `frame_off`.
     /// Panics on overflow (the guest must size its staging correctly).
     pub fn stage_frame(&self, frame_off: u32, bytes: &[u8]) {
-        let off = FRAME_ARENA_OFFSET + frame_off as usize;
-        assert!(frame_off as usize + bytes.len() <= FRAME_ARENA_BYTES,
-            "carillon: frame stage overflows arena");
+        let len = u32::try_from(bytes.len()).expect("carillon: frame stage overflows u32");
+        let (off, _) = frame_arena_range(frame_off, len)
+            .expect("carillon: frame stage overflows arena");
         // SAFETY: bounds-checked; dst within the mapping.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(off), bytes.len());
@@ -348,19 +448,18 @@ impl Region {
         }
         let head = self.ctrl(head_f).load(Ordering::Relaxed);
         let tail = self.ctrl(tail_f).load(Ordering::Acquire);
-        let used = head.wrapping_sub(tail) as usize;
-        if used > STREAM_BYTES {
+        let Some(used) = stream_used(head, tail) else {
             return 0;
-        }
+        };
         let free = STREAM_BYTES - used;
         let n = data.len().min(free);
-        for i in 0..n {
-            let pos = area_off + ((head as usize + i) % STREAM_BYTES);
+        for (i, &byte) in data.iter().take(n).enumerate() {
+            let pos = stream_slot_offset(area_off, head, i);
             // SAFETY: pos within the FIFO area inside the mapping.
-            unsafe { std::ptr::write(self.ptr.add(pos), data[i]); }
+            unsafe { std::ptr::write(self.ptr.add(pos), byte); }
         }
         if n > 0 {
-            self.ctrl(head_f).store(head.wrapping_add(n as u32), Ordering::Release);
+            self.ctrl(head_f).store(stream_advance(head, n), Ordering::Release);
         }
         n
     }
@@ -374,18 +473,17 @@ impl Region {
         }
         let head = self.ctrl(head_f).load(Ordering::Acquire);
         let tail = self.ctrl(tail_f).load(Ordering::Relaxed);
-        let avail = head.wrapping_sub(tail) as usize;
-        if avail > STREAM_BYTES {
+        let Some(avail) = stream_used(head, tail) else {
             return 0;
-        }
+        };
         let n = out.len().min(avail);
         for (i, slot) in out.iter_mut().enumerate().take(n) {
-            let pos = area_off + ((tail as usize + i) % STREAM_BYTES);
+            let pos = stream_slot_offset(area_off, tail, i);
             // SAFETY: pos within the FIFO area inside the mapping.
             *slot = unsafe { std::ptr::read(self.ptr.add(pos)) };
         }
         if n > 0 {
-            self.ctrl(tail_f).store(tail.wrapping_add(n as u32), Ordering::Release);
+            self.ctrl(tail_f).store(stream_advance(tail, n), Ordering::Release);
         }
         n
     }
@@ -738,8 +836,7 @@ impl Host {
 /// Push one completion descriptor onto the completion ring (host side).
 fn push_completion(region: &Region, comp: &CompDesc) {
     let w = region.ctrl(C_COMP_WRITE).load(Ordering::Relaxed);
-    let idx = (w % COMP_ENTRIES) as usize;
-    let off = COMP_RING_OFFSET + idx * DESC_SIZE;
+    let off = ring_slot_offset(COMP_RING_OFFSET, w, COMP_ENTRIES);
     let mut raw = [0u8; DESC_SIZE];
     comp.write_to(&mut raw);
     // SAFETY: idx < COMP_ENTRIES, off within completion ring.
@@ -759,14 +856,13 @@ fn drain_submission_ring<H: FnMut(&SubDesc, &[u8]) -> CompDesc>(
 ) -> (bool, bool) {
     let mut completed_any = false;
     let mut stop = false;
-    loop {
+    for _ in 0..SUB_ENTRIES {
         let w = region.ctrl(C_SUB_WRITE).load(Ordering::Acquire);
         let r = region.ctrl(C_SUB_READ).load(Ordering::Relaxed);
-        if r == w {
+        if ring_pending(w, r, SUB_ENTRIES).is_none_or(|p| p == 0) {
             break;
         }
-        let idx = (r % SUB_ENTRIES) as usize;
-        let off = SUB_RING_OFFSET + idx * DESC_SIZE;
+        let off = ring_slot_offset(SUB_RING_OFFSET, r, SUB_ENTRIES);
         // SAFETY: idx < SUB_ENTRIES, off within submission ring.
         let raw = unsafe { region.read_desc(off) };
         let sub = SubDesc::read_from(&raw);
@@ -957,8 +1053,7 @@ impl GuestRing {
     /// completion via [`wait_completions`].
     pub fn submit(&self, sub: &SubDesc) {
         let w = self.region.ctrl(C_SUB_WRITE).load(Ordering::Relaxed);
-        let idx = (w % SUB_ENTRIES) as usize;
-        let off = SUB_RING_OFFSET + idx * DESC_SIZE;
+        let off = ring_slot_offset(SUB_RING_OFFSET, w, SUB_ENTRIES);
         let mut raw = [0u8; DESC_SIZE];
         sub.write_to(&mut raw);
         // SAFETY: idx < SUB_ENTRIES.
@@ -993,14 +1088,13 @@ impl GuestRing {
     /// Drain the completion ring without blocking.
     pub fn drain_completions(&self) -> Vec<CompDesc> {
         let mut out = Vec::new();
-        loop {
+        for _ in 0..COMP_ENTRIES {
             let w = self.region.ctrl(C_COMP_WRITE).load(Ordering::Acquire);
             let r = self.region.ctrl(C_COMP_READ).load(Ordering::Relaxed);
-            if r == w {
+            if ring_pending(w, r, COMP_ENTRIES).is_none_or(|p| p == 0) {
                 break;
             }
-            let idx = (r % COMP_ENTRIES) as usize;
-            let off = COMP_RING_OFFSET + idx * DESC_SIZE;
+            let off = ring_slot_offset(COMP_RING_OFFSET, r, COMP_ENTRIES);
             // SAFETY: idx < COMP_ENTRIES.
             let raw = unsafe { self.region.read_desc(off) };
             out.push(CompDesc::read_from(&raw));
@@ -1559,5 +1653,318 @@ mod tests {
             libc::close(pfd[0]);
             libc::close(pfd[1]);
         }
+    }
+
+    /// Positive control: byte-stream head/tail wrap cleanly at `STREAM_RING_MOD`
+    /// (`2 * STREAM_BYTES`) without drifting across `u32` wraparound, and
+    /// preserve exact byte ordering across wraparound boundaries.
+    #[test]
+    fn stream_write_read_wraps_cleanly_at_double_capacity() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("carillon-stream-wrap-{}.shm", std::process::id()));
+        let r = Region::create(&path, TOTAL_SIZE).unwrap();
+
+        let chunk = [0x5Au8; 4096];
+        let mut out = [0u8; 4096];
+        // Pump 2 * STREAM_BYTES (30 chunks of 4096 bytes = 122880 bytes).
+        for i in 0..30u32 {
+            let mut pat = chunk;
+            pat[0] = i as u8;
+            assert_eq!(
+                r.stream_write(STREAM_G2H_OFFSET, C_STREAM_G2H_HEAD, C_STREAM_G2H_TAIL, &pat),
+                4096
+            );
+            assert_eq!(
+                r.stream_read(STREAM_G2H_OFFSET, C_STREAM_G2H_HEAD, C_STREAM_G2H_TAIL, &mut out),
+                4096
+            );
+            assert_eq!(out[0], i as u8);
+        }
+        // Pre-fix code left head/tail at 122880 (and eventually drifted by 4096 at u32::MAX).
+        assert_eq!(r.ctrl(C_STREAM_G2H_HEAD).load(Ordering::Relaxed), 0);
+        assert_eq!(r.ctrl(C_STREAM_G2H_TAIL).load(Ordering::Relaxed), 0);
+
+        drop(r);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Positive control: corrupted `C_SUB_WRITE` beyond `SUB_ENTRIES` must not
+    /// spin `drain_submission_ring` across billions of iterations.
+    #[test]
+    fn corrupted_submission_write_index_is_rejected_without_spin() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("carillon-sub-corrupt-{}.shm", std::process::id()));
+        let r = Region::create(&path, TOTAL_SIZE).unwrap();
+        r.ctrl(C_SUB_READ).store(0, Ordering::Relaxed);
+        r.ctrl(C_SUB_WRITE).store(SUB_ENTRIES + 500, Ordering::Relaxed);
+
+        let mut frames = 0u64;
+        let (completed, stop) = drain_submission_ring(&r, &mut |_, _| CompDesc::default(), &mut frames);
+        assert!(!completed);
+        assert!(!stop);
+        assert_eq!(frames, 0);
+
+        drop(r);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod pure_tests {
+    use super::*;
+
+    #[test]
+    fn pure_descriptor_from_bytes_rejects_short_slices() {
+        let sub = SubDesc {
+            kind: SubDesc::KIND_FRAME,
+            fence_id: 11,
+            frame_off: 64,
+            frame_len: 128,
+            flags: 3,
+        };
+        let raw = sub.to_bytes();
+        assert_eq!(SubDesc::from_bytes(&raw), Some(sub));
+        assert_eq!(SubDesc::from_bytes(&raw[..DESC_SIZE - 1]), None);
+
+        let comp = CompDesc {
+            kind: CompDesc::KIND_FRAME_DONE,
+            fence_id: 11,
+            result: 0,
+            readback_off: 64,
+            readback_len: 128,
+        };
+        let craw = comp.to_bytes();
+        assert_eq!(CompDesc::from_bytes(&craw), Some(comp));
+        assert_eq!(CompDesc::from_bytes(&craw[..DESC_SIZE - 1]), None);
+    }
+
+    #[test]
+    fn pure_frame_arena_range_bounds_and_overflow() {
+        assert_eq!(frame_arena_range(0, 0), Some((FRAME_ARENA_OFFSET, 0)));
+        assert_eq!(
+            frame_arena_range(0, FRAME_ARENA_BYTES as u32),
+            Some((FRAME_ARENA_OFFSET, FRAME_ARENA_BYTES))
+        );
+        assert_eq!(frame_arena_range(1, FRAME_ARENA_BYTES as u32), None);
+        assert_eq!(frame_arena_range(u32::MAX, 1), None);
+    }
+
+    #[test]
+    fn pure_stream_math_wraparound_and_corruption() {
+        assert_eq!(stream_used(0, 0), Some(0));
+        assert_eq!(stream_used(STREAM_BYTES as u32, 0), Some(STREAM_BYTES));
+        assert_eq!(stream_used(STREAM_BYTES as u32 + 1, 0), None);
+        assert_eq!(stream_used(STREAM_RING_MOD as u32, 0), None);
+        assert_eq!(stream_used(0, STREAM_RING_MOD as u32), None);
+
+        // Wrap across STREAM_RING_MOD.
+        let head = (STREAM_RING_MOD - 10) as u32;
+        let tail = (STREAM_RING_MOD - 10) as u32;
+        assert_eq!(stream_used(head, tail), Some(0));
+        let next_head = stream_advance(head, 32);
+        assert_eq!(next_head, 22);
+        assert_eq!(stream_used(next_head, tail), Some(32));
+        for i in 0..32usize {
+            let write_pos = stream_slot_offset(STREAM_G2H_OFFSET, head, i);
+            let read_pos = stream_slot_offset(STREAM_G2H_OFFSET, tail, i);
+            assert_eq!(write_pos, read_pos);
+            assert!((STREAM_G2H_OFFSET..STREAM_G2H_OFFSET + STREAM_BYTES).contains(&write_pos));
+        }
+        // Split read across STREAM_RING_MOD boundary (10 bytes then 22 bytes).
+        let mid_tail = stream_advance(tail, 10);
+        assert_eq!(mid_tail, 0);
+        assert_eq!(stream_used(next_head, mid_tail), Some(22));
+        for j in 0..22usize {
+            let write_pos = stream_slot_offset(STREAM_G2H_OFFSET, head, 10 + j);
+            let read_pos = stream_slot_offset(STREAM_G2H_OFFSET, mid_tail, j);
+            assert_eq!(write_pos, read_pos);
+        }
+    }
+
+    #[test]
+    fn pure_ring_pending_and_slot_offset() {
+        assert_eq!(ring_pending(0, 0, SUB_ENTRIES), Some(0));
+        assert_eq!(ring_pending(SUB_ENTRIES, 0, SUB_ENTRIES), Some(SUB_ENTRIES));
+        assert_eq!(ring_pending(SUB_ENTRIES + 1, 0, SUB_ENTRIES), None);
+        assert_eq!(ring_pending(5, u32::MAX - 2, SUB_ENTRIES), Some(8));
+
+        let off = ring_slot_offset(SUB_RING_OFFSET, SUB_ENTRIES - 1, SUB_ENTRIES);
+        assert_eq!(off + DESC_SIZE, SUB_RING_OFFSET + SUB_RING_BYTES);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_layout_alignment_and_bounds() {
+        assert_eq!(CTRL_OFFSET, 0);
+        assert!(SUB_RING_OFFSET >= 0x1000);
+        assert!(SUB_RING_OFFSET + SUB_RING_BYTES <= COMP_RING_OFFSET);
+        assert!(COMP_RING_OFFSET + COMP_RING_BYTES <= REGION_TABLE_OFFSET);
+        assert!(REGION_TABLE_OFFSET <= FRAME_ARENA_OFFSET);
+        assert_eq!(FRAME_ARENA_OFFSET + FRAME_ARENA_BYTES, TOTAL_SIZE);
+        assert_eq!(SUB_ENTRIES as usize * DESC_SIZE, SUB_RING_BYTES);
+        assert_eq!(COMP_ENTRIES as usize * DESC_SIZE, COMP_RING_BYTES);
+        assert_eq!(STREAM_RING_MOD, 2 * STREAM_BYTES);
+        assert!(STREAM_RING_MOD <= u32::MAX as usize);
+        assert_eq!(C_CAPS % 8, 0);
+        for off in [
+            C_MAGIC,
+            C_ABI,
+            C_HOST_STATUS,
+            C_GUEST_STATUS,
+            C_HOST_PAGE_SIZE,
+            C_SUB_WRITE,
+            C_SUB_READ,
+            C_COMP_WRITE,
+            C_COMP_READ,
+            C_STREAM_G2H_HEAD,
+            C_STREAM_G2H_TAIL,
+            C_STREAM_H2G_HEAD,
+            C_STREAM_H2G_TAIL,
+        ] {
+            assert_eq!(off % 4, 0);
+            assert!(off + 4 <= 0x1000);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_sub_desc_roundtrip_and_bounds() {
+        let sub = SubDesc {
+            kind: kani::any(),
+            fence_id: kani::any(),
+            frame_off: kani::any(),
+            frame_len: kani::any(),
+            flags: kani::any(),
+        };
+        let raw = sub.to_bytes();
+        assert_eq!(SubDesc::from_bytes(&raw), Some(sub));
+
+        let buf: [u8; 70] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let decoded = SubDesc::from_bytes(&buf[..len]);
+        if len < DESC_SIZE {
+            assert!(decoded.is_none());
+        } else {
+            assert!(decoded.is_some());
+        }
+    }
+
+    #[kani::proof]
+    fn prove_comp_desc_roundtrip_and_bounds() {
+        let comp = CompDesc {
+            kind: kani::any(),
+            fence_id: kani::any(),
+            result: kani::any(),
+            readback_off: kani::any(),
+            readback_len: kani::any(),
+        };
+        let raw = comp.to_bytes();
+        assert_eq!(CompDesc::from_bytes(&raw), Some(comp));
+
+        let buf: [u8; 70] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let decoded = CompDesc::from_bytes(&buf[..len]);
+        if len < DESC_SIZE {
+            assert!(decoded.is_none());
+        } else {
+            assert!(decoded.is_some());
+        }
+    }
+
+    #[kani::proof]
+    fn prove_frame_arena_range_bounds() {
+        let frame_off: u32 = kani::any();
+        let len: u32 = kani::any();
+        let res = frame_arena_range(frame_off, len);
+        let sum = (frame_off as u64) + (len as u64);
+        if sum > FRAME_ARENA_BYTES as u64 {
+            assert!(res.is_none());
+        } else {
+            let (off, n) = res.expect("in-bounds arena span must succeed");
+            assert_eq!(n, len as usize);
+            assert!(off >= FRAME_ARENA_OFFSET);
+            assert!(off + n <= TOTAL_SIZE);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_stream_ring_math_and_wraparound() {
+        let head: u32 = kani::any();
+        let tail: u32 = kani::any();
+        let write_len: usize = kani::any();
+        let read_len: usize = kani::any();
+
+        match stream_used(head, tail) {
+            None => {
+                assert!(
+                    (head as usize) >= STREAM_RING_MOD
+                        || (tail as usize) >= STREAM_RING_MOD
+                        || {
+                            let h = head as usize;
+                            let t = tail as usize;
+                            let u = if h >= t { h - t } else { STREAM_RING_MOD - (t - h) };
+                            u > STREAM_BYTES
+                        }
+                );
+            }
+            Some(used) => {
+                assert!(used <= STREAM_BYTES);
+                let free = STREAM_BYTES - used;
+                let n = write_len.min(free);
+                let new_head = stream_advance(head, n);
+                assert!((new_head as usize) < STREAM_RING_MOD);
+                assert_eq!(stream_used(new_head, tail), Some(used + n));
+
+                if n > 0 {
+                    let i: usize = kani::any();
+                    kani::assume(i < n);
+                    let pos = stream_slot_offset(STREAM_G2H_OFFSET, head, i);
+                    assert!(pos >= STREAM_G2H_OFFSET && pos < STREAM_G2H_OFFSET + STREAM_BYTES);
+                }
+
+                // Now read up to `used + n` bytes and verify cursor consistency.
+                let avail = stream_used(new_head, tail).expect("valid state after write");
+                let m = read_len.min(avail);
+                let new_tail = stream_advance(tail, m);
+                assert!((new_tail as usize) < STREAM_RING_MOD);
+                assert_eq!(stream_used(new_head, new_tail), Some(avail - m));
+
+                if m > 0 {
+                    let j: usize = kani::any();
+                    kani::assume(j < m);
+                    let pos = stream_slot_offset(STREAM_G2H_OFFSET, tail, j);
+                    assert!(pos >= STREAM_G2H_OFFSET && pos < STREAM_G2H_OFFSET + STREAM_BYTES);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_ring_pending_and_slot_bounds() {
+        let write_idx: u32 = kani::any();
+        let read_idx: u32 = kani::any();
+
+        match ring_pending(write_idx, read_idx, SUB_ENTRIES) {
+            None => {
+                assert!(write_idx.wrapping_sub(read_idx) > SUB_ENTRIES);
+            }
+            Some(p) => {
+                assert!(p <= SUB_ENTRIES);
+                assert_eq!(read_idx.wrapping_add(p), write_idx);
+            }
+        }
+
+        let off = ring_slot_offset(SUB_RING_OFFSET, read_idx, SUB_ENTRIES);
+        assert!(off >= SUB_RING_OFFSET);
+        assert!(off + DESC_SIZE <= SUB_RING_OFFSET + SUB_RING_BYTES);
+
+        let coff = ring_slot_offset(COMP_RING_OFFSET, write_idx, COMP_ENTRIES);
+        assert!(coff >= COMP_RING_OFFSET);
+        assert!(coff + DESC_SIZE <= COMP_RING_OFFSET + COMP_RING_BYTES);
     }
 }

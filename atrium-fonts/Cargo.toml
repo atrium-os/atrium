@@ -12,3 +12,6 @@ memmap2 = "0.9"
 
 [dev-dependencies]
 ttf-parser = "0.25"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

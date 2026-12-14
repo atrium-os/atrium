@@ -137,3 +137,125 @@ impl WireEvent {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_request_and_event_pure_checks() {
+        let mut get = Open::get(1, "https://example.com/");
+        get.body = Some(Body { content_type: "text/plain".into(), bytes: vec![1] });
+        assert!(!Request::Open(get).valid(), "GET must not carry body");
+
+        let mut post = Open::post(2, "https://example.com/submit", "application/json", b"{}".to_vec());
+        post.range = Some((0, Some(10)));
+        assert!(!Request::Open(post).valid(), "POST must not carry range");
+
+        let req = Request::Cancel { id: 7 };
+        let enc = req.encode();
+        assert_eq!(Request::decode(&enc), Some(req));
+        let mut trailing = enc;
+        trailing.push(0);
+        assert_eq!(Request::decode(&trailing), None);
+
+        let (w, fd) = WireEvent::from_event(Event::Cors {
+            id: 3,
+            allow_origin: "https://evil.example/path".into(),
+            allow_credentials: true,
+        });
+        assert!(fd.is_none());
+        assert_eq!(
+            w,
+            WireEvent::Cors {
+                id: 3,
+                allow_origin: String::new(),
+                allow_credentials: true
+            }
+        );
+        assert!(WireEvent::Fd { id: 1 }.into_event(None).is_none());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn prove_request_cancel_and_budget_roundtrip() {
+        let req = Request::Cancel { id: 7 };
+        let enc = req.encode();
+        assert_eq!(Request::decode(&enc), Some(req));
+        let mut trailing = enc;
+        trailing.push(0);
+        assert_eq!(Request::decode(&trailing), None);
+
+        let breq = Request::Budget { bytes: 1024 };
+        let benc = breq.encode();
+        assert_eq!(Request::decode(&benc), Some(breq));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn prove_request_open_method_and_body_policy() {
+        let is_post: bool = kani::any();
+        let has_body: bool = kani::any();
+        let has_range: bool = kani::any();
+        let o = Open {
+            id: kani::any(),
+            url: String::from("https://a.b"),
+            method: if is_post { Method::Post } else { Method::Get },
+            range: has_range.then_some((0, Some(1))),
+            if_range: None,
+            deliver: Deliver::Stream,
+            limits: Limits::default(),
+            retry: Retry::default(),
+            priority: 1,
+            accept: None,
+            body: has_body.then(|| Body {
+                content_type: String::from("a/b"),
+                bytes: vec![1],
+            }),
+        };
+        let ok = Request::Open(o).valid();
+        if is_post {
+            assert_eq!(ok, has_body && !has_range);
+        } else {
+            assert_eq!(ok, !has_body);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn prove_wire_event_progress_and_fd_roundtrip() {
+        let ev = WireEvent::Progress { id: 3, received: 512 };
+        let enc = ev.encode();
+        assert_eq!(WireEvent::decode(&enc), Some(ev));
+        assert!(WireEvent::Fd { id: kani::any() }.into_event(None).is_none());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn prove_wire_event_cors_sanitizes_and_data_bounds() {
+        let good_cors: bool = kani::any();
+        let origin = if good_cors {
+            String::from("https://a.b")
+        } else {
+            String::from("https://a.b/bad")
+        };
+        let (w, fd) = WireEvent::from_event(Event::Cors {
+            id: 1,
+            allow_origin: origin,
+            allow_credentials: kani::any(),
+        });
+        assert!(fd.is_none());
+        if let WireEvent::Cors { allow_origin, .. } = &w {
+            if good_cors {
+                assert_eq!(allow_origin, "https://a.b");
+            } else {
+                assert!(allow_origin.is_empty());
+            }
+        }
+    }
+}

@@ -62,40 +62,79 @@ pub struct Opened {
 /// `OPEN\0type\0r|w\0name`, the name made safe (no NUL, no `/`, at most
 /// [`MAX_NAME`] bytes).
 pub fn encode(name: &str, mime: &str, write: bool) -> Vec<u8> {
-    let mut n: String = name.chars().map(|c| if c == '\0' || c == '/' { '_' } else { c }).collect();
-    while n.len() > MAX_NAME {
-        n.pop();
+    let mut n: Vec<u8> = name.bytes().map(|b| if b == 0 || b == b'/' { b'_' } else { b }).collect();
+    if n.len() > MAX_NAME {
+        let mut end = MAX_NAME;
+        while end > 0 && (n[end] & 0b1100_0000) == 0b1000_0000 {
+            end -= 1;
+        }
+        n.truncate(end);
     }
     let mut v = Vec::with_capacity(8 + mime.len() + n.len());
     v.extend_from_slice(b"OPEN\0");
-    v.extend_from_slice(mime.replace('\0', "").as_bytes());
+    if !mime.as_bytes().contains(&0) {
+        v.extend_from_slice(mime.as_bytes());
+    } else {
+        for b in mime.bytes() {
+            if b != 0 {
+                v.push(b);
+            }
+        }
+    }
     v.push(0);
     v.push(if write { b'w' } else { b'r' });
     v.push(0);
-    v.extend_from_slice(n.as_bytes());
+    v.extend_from_slice(&n);
     v
 }
 
-/// The (name, type, write) of a message, or `None` if it isn't one.
-pub fn decode(b: &[u8]) -> Option<(String, String, bool)> {
+fn utf8_str(b: &[u8]) -> Option<&str> {
+    if b.iter().all(|&c| c < 0x80) {
+        // SAFETY: every byte was checked `< 0x80`, which is valid ASCII/UTF-8.
+        Some(unsafe { std::str::from_utf8_unchecked(b) })
+    } else {
+        std::str::from_utf8(b).ok()
+    }
+}
+
+/// Borrowed validation and decoding for `OPEN\0type\0r|w\0name`.
+fn decode_borrowed(b: &[u8]) -> Option<(&str, &str, bool)> {
+    if b.len() > MAX {
+        return None;
+    }
     let rest = b.strip_prefix(b"OPEN\0")?;
-    let mut it = rest.splitn(3, |&c| c == 0);
-    let mime = std::str::from_utf8(it.next()?).ok()?;
-    let write = match it.next()? {
+    let m_end = rest.iter().position(|&c| c == 0)?;
+    let mime_b = &rest[..m_end];
+    let rest = &rest[m_end + 1..];
+    let w_end = rest.iter().position(|&c| c == 0)?;
+    let mode_b = &rest[..w_end];
+    let name_b = &rest[w_end + 1..];
+    let write = match mode_b {
         b"w" => true,
         b"r" => false,
         _ => return None,
     };
-    let name = std::str::from_utf8(it.next()?).ok()?;
-    if mime.is_empty() || name.is_empty() || name.len() > MAX_NAME || name.contains('/') {
+    if mime_b.is_empty()
+        || name_b.is_empty()
+        || name_b.len() > MAX_NAME
+        || name_b.contains(&b'/')
+        || name_b.contains(&0)
+    {
         return None;
     }
-    Some((name.to_string(), mime.to_string(), write))
+    let mime = utf8_str(mime_b)?;
+    let name = utf8_str(name_b)?;
+    Some((name, mime, write))
+}
+
+/// The (name, type, write) of a message, or `None` if it isn't one.
+pub fn decode(b: &[u8]) -> Option<(String, String, bool)> {
+    decode_borrowed(b).map(|(n, m, w)| (n.to_string(), m.to_string(), w))
 }
 
 /// `LINK\0url`, or `None` for a link too long or with a NUL.
 pub fn encode_link(url: &str) -> Option<Vec<u8>> {
-    if url.is_empty() || url.len() > MAX_LINK || url.contains('\0') {
+    if url.is_empty() || url.len() > MAX_LINK || url.as_bytes().contains(&0) {
         return None;
     }
     let mut v = b"LINK\0".to_vec();
@@ -103,11 +142,22 @@ pub fn encode_link(url: &str) -> Option<Vec<u8>> {
     Some(v)
 }
 
+fn valid_crossed_from_bytes(from: &[u8]) -> bool {
+    !from.is_empty()
+        && from.len() <= 32
+        && from
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_crossed_from(from: &str) -> bool {
+    valid_crossed_from_bytes(from.as_bytes())
+}
+
 /// `XLINK\0from\0url`: a link the person sent here from another of their
 /// personas (personas.md §6), `from` its name (`personal` for Personal).
 pub fn encode_crossed_link(url: &str, from: &str) -> Option<Vec<u8>> {
-    let ok = !from.is_empty() && from.len() <= 32 && from.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if !ok {
+    if !valid_crossed_from(from) {
         return None;
     }
     let link = encode_link(url)?;
@@ -118,21 +168,39 @@ pub fn encode_crossed_link(url: &str, from: &str) -> Option<Vec<u8>> {
     Some(v)
 }
 
-/// The link and its persona of an `XLINK` message.
-pub fn decode_crossed_link(b: &[u8]) -> Option<(String, String)> {
+fn decode_crossed_link_borrowed(b: &[u8]) -> Option<(&str, &str)> {
     let rest = b.strip_prefix(b"XLINK\0")?;
     let i = rest.iter().position(|c| *c == 0)?;
-    let from = std::str::from_utf8(&rest[..i]).ok()?;
-    let mut link = b"LINK\0".to_vec();
-    link.extend_from_slice(&rest[i + 1..]);
-    let url = decode_link(&link)?;
-    encode_crossed_link(&url, from).map(|_| (url, from.to_string()))
+    let from_b = &rest[..i];
+    if !valid_crossed_from_bytes(from_b) {
+        return None;
+    }
+    // SAFETY: `valid_crossed_from_bytes` verified every byte is ASCII `[a-z0-9-]`.
+    let from = unsafe { std::str::from_utf8_unchecked(from_b) };
+    let url_b = &rest[i + 1..];
+    if url_b.is_empty() || url_b.len() > MAX_LINK || url_b.contains(&0) {
+        return None;
+    }
+    let url = utf8_str(url_b)?;
+    Some((url, from))
+}
+
+/// The link and its persona of an `XLINK` message.
+pub fn decode_crossed_link(b: &[u8]) -> Option<(String, String)> {
+    decode_crossed_link_borrowed(b).map(|(u, f)| (u.to_string(), f.to_string()))
+}
+
+fn decode_link_borrowed(b: &[u8]) -> Option<&str> {
+    let raw = b.strip_prefix(b"LINK\0")?;
+    if raw.is_empty() || raw.len() > MAX_LINK || raw.contains(&0) {
+        return None;
+    }
+    utf8_str(raw)
 }
 
 /// The link of a `LINK` message.
 pub fn decode_link(b: &[u8]) -> Option<String> {
-    let u = std::str::from_utf8(b.strip_prefix(b"LINK\0")?).ok()?;
-    (!u.is_empty() && u.len() <= MAX_LINK && !u.contains('\0')).then(|| u.to_string())
+    decode_link_borrowed(b).map(str::to_string)
 }
 
 /// Send one link (no descriptor).
@@ -403,5 +471,132 @@ mod tests {
     fn no_channel_outside_portcullis() {
         std::env::set_var(SOCKET_ENV, "/nonexistent/opens.sock");
         assert!(Channel::connect().unwrap().is_none());
+    }
+
+    #[test]
+    fn decode_rejects_embedded_nul_and_oversized_frame() {
+        assert_eq!(decode(b"OPEN\0text/plain\0r\0safe.txt\0/etc/passwd"), None);
+        assert_eq!(decode(b"OPEN\0text/plain\0w\0a\0b"), None);
+        let mut oversized = b"OPEN\0".to_vec();
+        oversized.extend(std::iter::repeat_n(b'a', MAX));
+        oversized.extend_from_slice(b"\0r\0ok.txt");
+        assert_eq!(decode(&oversized), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(13)]
+    fn prove_open_decode_fail_closed_name() {
+        let mut raw = *b"OPEN\0a\0r\0xy";
+        raw[9] = match kani::any::<u8>() % 3 {
+            0 => b'x',
+            1 => b'/',
+            _ => 0,
+        };
+        if let Some((name, mime, write)) = decode_borrowed(&raw) {
+            assert_eq!(mime, "a");
+            assert!(!write);
+            assert!(!name.is_empty() && name.len() <= MAX_NAME);
+            assert!(!name.as_bytes().contains(&b'/'));
+            assert!(!name.as_bytes().contains(&0));
+        } else {
+            assert!(raw[9] == b'/' || raw[9] == 0);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(13)]
+    fn prove_open_decode_mode_write_and_bad() {
+        let valid_mode: bool = kani::any();
+        let res = if valid_mode {
+            decode_borrowed(b"OPEN\0a\0w\0xy")
+        } else {
+            decode_borrowed(b"OPEN\0a\0x\0xy")
+        };
+        match res {
+            Some((name, mime, write)) => {
+                assert!(valid_mode);
+                assert!(write);
+                assert_eq!(mime.len(), 1);
+                assert_eq!(name.len(), 2);
+            }
+            None => {
+                assert!(!valid_mode);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_open_encode_sanitizes() {
+        let write: bool = kani::any();
+        let encoded = encode("a/b\0c", "a/b", write);
+        assert!(encoded.starts_with(b"OPEN\0a/b\0"));
+        assert!(!encoded[11..].contains(&b'/'));
+        assert!(!encoded[11..].contains(&0));
+        assert_eq!(encoded[11..], *b"a_b_c");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_link_decode_invariants() {
+        let mut raw = *b"LINK\0ab";
+        raw[5] = match kani::any::<u8>() % 4 {
+            0 => b'a',
+            1 => 0,
+            2 => b'/',
+            _ => 0xFF,
+        };
+        if let Some(u) = decode_link_borrowed(&raw) {
+            assert!(!u.is_empty() && u.len() <= MAX_LINK);
+            assert!(!u.as_bytes().contains(&0));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_link_encode_bounds() {
+        let enc = encode_link("hi").expect("valid link must encode");
+        assert_eq!(enc, b"LINK\0hi");
+        assert_eq!(encode_link(""), None);
+        assert_eq!(encode_link("a\0b"), None);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_valid_crossed_from_bounds() {
+        let fbuf: [u8; 3] = kani::any();
+        let flen: usize = kani::any();
+        kani::assume(flen <= fbuf.len());
+        for &b in &fbuf[..flen] {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: fbuf[..flen] is ASCII (< 0x80).
+        let from = unsafe { std::str::from_utf8_unchecked(&fbuf[..flen]) };
+        if valid_crossed_from(from) {
+            assert!(!from.is_empty() && from.len() <= 32);
+            assert!(from.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_crossed_link_decode_invariants() {
+        let good: bool = kani::any();
+        let res = if good {
+            decode_crossed_link_borrowed(b"XLINK\0a\0x")
+        } else {
+            decode_crossed_link_borrowed(b"XLINK\0A\0x")
+        };
+        if good {
+            let (url, from) = res.expect("lowercase from must decode");
+            assert!(url.len() == 1 && from.len() == 1);
+        } else {
+            assert!(res.is_none());
+        }
     }
 }

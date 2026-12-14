@@ -463,3 +463,57 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(120)]
+    fn prove_catalog_entries_well_formed() {
+        let i: usize = kani::any();
+        kani::assume(i < FACES.len());
+        let f = &FACES[i];
+        assert!(!f.family.is_empty());
+        assert!(!f.file.is_empty());
+        assert!(f.file.as_bytes()[0] != b'/');
+        assert!(f.file.ends_with(".ttf"));
+        assert!((1..=1000).contains(&f.weight));
+        assert!(f.size > 0);
+        assert!(f.address.starts_with("blake3:"));
+        assert_eq!(f.address.len(), 7 + 64);
+    }
+
+    #[kani::proof]
+    fn prove_scripts_bounds() {
+        let si: usize = kani::any();
+        kani::assume(si < SCRIPTS.len());
+        let (lo, hi, sfam) = SCRIPTS[si];
+        assert!(lo <= hi);
+        assert!(hi <= 0x10FFFF);
+        assert!(!sfam.is_empty());
+    }
+
+    #[kani::proof]
+    fn prove_aliases_bounds() {
+        let ai: usize = kani::any();
+        kani::assume(ai < ALIASES.len());
+        let (name, afam, _) = ALIASES[ai];
+        assert!(!name.is_empty());
+        assert!(!afam.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(60)]
+    fn prove_script_family_and_color_twin_bounds() {
+        let ch: char = kani::any();
+        if let Some(fam) = Library::script_family(ch) {
+            assert!(fam.starts_with("Noto "));
+        }
+        assert_eq!(Library::color_twin("Noto Emoji"), Some("Noto Color Emoji"));
+        assert_eq!(Library::color_twin("Noto Sans"), None);
+        assert!(matches!(family_class("Liberation Mono"), Class::Mono));
+        assert!(matches!(family_class("Liberation Serif"), Class::Serif));
+        assert!(matches!(family_class("Inter"), Class::Sans));
+    }
+}

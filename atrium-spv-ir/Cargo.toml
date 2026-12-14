@@ -13,3 +13,6 @@ path = "src/lib.rs"
 # No runtime deps — this crate is types only. Frontend / backends /
 # interpreter pull in their own dependencies (rspirv, cranelift,
 # pptk-codegen-arm64, etc.).
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -156,8 +156,11 @@ pub const TXT_MAX: usize = 4096;
 /// A name a lookup may ask for: letters, digits, `-` and `_` in labels of
 /// 1–63, at least two of them, no trailing dot.
 pub fn name_ok(n: &str) -> bool {
-    n.len() <= NAME_MAX && n.split('.').count() >= 2
-        && n.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    let mut parts = n.as_bytes().split(|&b| b == b'.');
+    n.len() <= NAME_MAX
+        && parts.next().is_some_and(|l| !l.is_empty() && l.len() <= 63 && l.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        && parts.clone().next().is_some()
+        && parts.all(|l| !l.is_empty() && l.len() <= 63 && l.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
 }
 
 impl Record {
@@ -284,5 +287,40 @@ pub fn anon_file() -> std::io::Result<(std::fs::File, std::os::fd::OwnedFd)> {
         let ro = std::fs::File::open(&p)?;
         let _ = std::fs::remove_file(&p);
         Ok((w, OwnedFd::from(ro)))
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_name_ok_bounds() {
+        assert!(name_ok("a.b"));
+        assert!(!name_ok("a..b"));
+        assert!(!name_ok(""));
+        assert!(!name_ok("ab"));
+        assert!(!name_ok("a.b."));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn prove_cors_origin_bounds() {
+        let mut buf = *b"https://a:1";
+        buf[8] = match kani::any::<u8>() % 4 {
+            0 => b'a',
+            1 => b'/',
+            2 => b' ',
+            _ => b',',
+        };
+        // SAFETY: buf is ASCII (< 0x80).
+        let cs = unsafe { std::str::from_utf8_unchecked(&buf) };
+        let ok = cors_origin(cs);
+        assert_eq!(ok, buf[8] == b'a');
+        assert!(cors_origin("*"));
+        assert!(cors_origin("null"));
+        assert!(!cors_origin("https://"));
+        assert!(!cors_origin("ftp://a.b"));
     }
 }

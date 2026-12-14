@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 47
+gate_begin miri 58
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -349,5 +349,49 @@ run_miri_crate "crypta-wg-state-machine" "$REPO_ROOT/crypta/crypta-wg" "" \
 # 47. atrium-calendar-state-machine: fast Fasti reminder/receipt/reload smoke test.
 run_miri_crate "atrium-calendar-state-machine" "$REPO_ROOT/atrium-calendar" "-Zmiri-disable-isolation" \
     --no-default-features --test state_machine -- miri_smoke
+
+# 48. atrium-rdna4-isa (--lib): pure RDNA4 encoding/decoding and bitfield bounds tests.
+run_miri_crate "atrium-rdna4-isa" "$REPO_ROOT/atrium-rdna4-isa" "" \
+    --lib
+
+# 49. atrium-spv-ir (--lib): pure SPIR-V/Tier-2 IR validation and pass tests.
+run_miri_crate "atrium-spv-ir" "$REPO_ROOT/atrium-spv-ir" "" \
+    --lib
+
+# 50. aqueduct-gpu-client (--lib): GPU client ID/handle/buffer framing and length checks.
+run_miri_crate "aqueduct-gpu-client" "$REPO_ROOT/aqueduct-gpu-client" "" \
+    --lib
+
+# 51. carillon-transport (--lib): pure-Rust descriptor roundtrip, SHM stream wraparound & arena math.
+run_miri_crate "carillon-transport" "$REPO_ROOT/carillon-transport" "" \
+    --lib -- descriptors_roundtrip_bytes pure_tests::
+
+# 52. tabula (--lib): clipboard broker MIME, store expiry, and framing tests.
+run_miri_crate "tabula" "$REPO_ROOT/tabula" "" \
+    --lib
+
+# 53. tabula-state-machine: fast seeded clipboard isolation & expiry smoke test.
+run_miri_crate "tabula-state-machine" "$REPO_ROOT/tabula" "" \
+    --test state_machine -- miri_smoke
+
+# 54. praeco (--lib): notification codec, quiet-hours, and policy tests (skips O_NONBLOCK|O_NOFOLLOW seat/reminder fds).
+run_miri_crate "praeco" "$REPO_ROOT/praeco" "" \
+    --lib -- --skip seat::tests --skip reminders::tests --skip parses_policy_and_fails_closed_on_malformed_or_unreadable_files
+
+# 55. praeco-state-machine: fast seeded quiet-hours, seat redaction, and reply-grant smoke test.
+run_miri_crate "praeco-state-machine" "$REPO_ROOT/praeco" "-Zmiri-disable-isolation" \
+    --test state_machine -- miri_smoke
+
+# 56. atrium-fonts (--lib): catalog, Han script, and extra font table tests (skips mmap tests).
+run_miri_crate "atrium-fonts" "$REPO_ROOT/atrium-fonts" "-Zmiri-disable-isolation -Zmiri-ignore-leaks" \
+    --lib -- --skip catalog_matches_files --skip script_faces_cover_their_blocks --skip a_changed_file_is_refused
+
+# 57. atrium-open (--lib): pure URI/link/crossed-link framing & sanitization tests (skips UnixStream fd tests).
+run_miri_crate "atrium-open" "$REPO_ROOT/atrium-open" "-Zmiri-disable-isolation" \
+    --lib -- --skip opens_arrive_with_their_files --skip links_come_on_the_same_channel
+
+# 58. nuntius (--lib): pure wire framing, CORS sanitization, and site-list tests.
+run_miri_crate "nuntius" "$REPO_ROOT/nuntius" "" \
+    --lib
 
 gate_end

@@ -10,3 +10,6 @@ description = "RDNA4 (GFX12) instruction encodings, generated from AMD's machine
 path = "src/lib.rs"
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

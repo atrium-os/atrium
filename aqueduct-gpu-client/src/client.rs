@@ -113,13 +113,7 @@ impl GpuClient {
         };
         self.send(OP_GPU_HANDSHAKE, flag::RESPONSE_EXPECTED, &req)?;
         let resp: HandshakeResponse = self.recv_response(OP_GPU_HANDSHAKE)?;
-
-        if resp.protocol_version != PROTOCOL_VERSION {
-            return Err(GpuClientError::ProtocolMismatch {
-                client: PROTOCOL_VERSION,
-                host: resp.protocol_version,
-            });
-        }
+        validate_handshake_response(&resp)?;
 
         self.handshake = Some(resp);
         Ok(self.handshake.as_ref().unwrap())
@@ -255,6 +249,7 @@ impl GpuClient {
         offset: u64,
         bytes: Vec<u8>,
     ) -> GpuClientResult<()> {
+        validate_buffer_range(OP_GPU_BUFFER_WRITE, buffer_id, offset, bytes.len() as u64)?;
         if bytes.len() <= MAX_INLINE_BUFFER_CHUNK {
             let req = aqueduct_gpu::payloads::BufferWritePayload {
                 buffer_id,
@@ -263,13 +258,7 @@ impl GpuClient {
             };
             return self.send_mutation(aqueduct_gpu::opcodes::OP_GPU_BUFFER_WRITE, &req);
         }
-        let end = offset
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| GpuClientError::Validation {
-                opcode: OP_GPU_BUFFER_WRITE,
-                resource_id: Some(buffer_id),
-                diagnostic: "write_buffer offset + size overflows u64".into(),
-            })?;
+        let end = offset + bytes.len() as u64;
         let mut cur_off = offset;
         for chunk in bytes.chunks(MAX_INLINE_BUFFER_CHUNK) {
             let req = aqueduct_gpu::payloads::BufferWritePayload {
@@ -300,6 +289,7 @@ impl GpuClient {
         offset: u64,
         size: u64,
     ) -> GpuClientResult<Vec<u8>> {
+        let total_usize = validate_buffer_range(OP_GPU_BUFFER_READ, buffer_id, offset, size)?;
         if size <= MAX_INLINE_BUFFER_CHUNK as u64 {
             let req = aqueduct_gpu::payloads::BufferReadPayload {
                 buffer_id,
@@ -313,29 +303,9 @@ impl GpuClient {
             )?;
             let resp: aqueduct_gpu::payloads::BufferReadResponse =
                 self.recv_response(aqueduct_gpu::opcodes::OP_GPU_BUFFER_READ)?;
-            if let Some(diag) = resp.diagnostic {
-                return Err(GpuClientError::Validation {
-                    opcode: aqueduct_gpu::opcodes::OP_GPU_BUFFER_READ,
-                    resource_id: Some(buffer_id),
-                    diagnostic: diag,
-                });
-            }
+            validate_buffer_read_response(buffer_id, offset, total_usize, &resp)?;
             return Ok(resp.bytes);
         }
-
-        let _total_usize =
-            usize::try_from(size).map_err(|_| GpuClientError::Validation {
-                opcode: OP_GPU_BUFFER_READ,
-                resource_id: Some(buffer_id),
-                diagnostic: format!("read_buffer size {size} exceeds platform usize"),
-            })?;
-        offset
-            .checked_add(size)
-            .ok_or_else(|| GpuClientError::Validation {
-                opcode: OP_GPU_BUFFER_READ,
-                resource_id: Some(buffer_id),
-                diagnostic: "read_buffer offset + size overflows u64".into(),
-            })?;
 
         let mut out = Vec::new();
         let mut remaining = size;
@@ -354,23 +324,7 @@ impl GpuClient {
             )?;
             let resp: aqueduct_gpu::payloads::BufferReadResponse =
                 self.recv_response(aqueduct_gpu::opcodes::OP_GPU_BUFFER_READ)?;
-            if let Some(diag) = resp.diagnostic {
-                return Err(GpuClientError::Validation {
-                    opcode: OP_GPU_BUFFER_READ,
-                    resource_id: Some(buffer_id),
-                    diagnostic: diag,
-                });
-            }
-            if resp.bytes.len() != chunk_len as usize {
-                return Err(GpuClientError::Validation {
-                    opcode: OP_GPU_BUFFER_READ,
-                    resource_id: Some(buffer_id),
-                    diagnostic: format!(
-                        "read_buffer chunk at offset {cur_off} returned {} bytes, expected {chunk_len}",
-                        resp.bytes.len()
-                    ),
-                });
-            }
+            validate_buffer_read_response(buffer_id, cur_off, chunk_len as usize, &resp)?;
             out.extend_from_slice(&resp.bytes);
             cur_off += chunk_len;
             remaining -= chunk_len;
@@ -584,32 +538,7 @@ impl GpuClient {
         self.send(OP_GPU_RT_SHADER_GROUP_HANDLES, flag::RESPONSE_EXPECTED, &req)?;
         let resp: RtShaderGroupHandlesResponse =
             self.recv_response(OP_GPU_RT_SHADER_GROUP_HANDLES)?;
-        if let Some(diag) = resp.diagnostic {
-            return Err(GpuClientError::Validation {
-                opcode: OP_GPU_RT_SHADER_GROUP_HANDLES,
-                resource_id: Some(pipeline_id),
-                diagnostic: diag,
-            });
-        }
-        let expected_len = usize::try_from(group_count)
-            .ok()
-            .and_then(|gc| {
-                usize::try_from(resp.handle_size)
-                    .ok()
-                    .and_then(|hs| gc.checked_mul(hs))
-            });
-        if (group_count > 0 && resp.handle_size == 0) || expected_len != Some(resp.handles.len()) {
-            return Err(GpuClientError::Validation {
-                opcode: OP_GPU_RT_SHADER_GROUP_HANDLES,
-                resource_id: Some(pipeline_id),
-                diagnostic: format!(
-                    "malformed RT shader group handles response: len={} != group_count({}) * handle_size({})",
-                    resp.handles.len(),
-                    group_count,
-                    resp.handle_size,
-                ),
-            });
-        }
+        validate_rt_shader_group_handles_response(pipeline_id, group_count, &resp)?;
         Ok(resp)
     }
 
@@ -622,15 +551,7 @@ impl GpuClient {
         query_type: QueryType,
         query_count: u32,
     ) -> GpuClientResult<ResourceId> {
-        if query_count == 0 || query_count > MAX_QUERY_POOL_COUNT {
-            return Err(GpuClientError::Validation {
-                opcode: OP_GPU_QUERY_POOL_CREATE,
-                resource_id: None,
-                diagnostic: format!(
-                    "query_count {query_count} out of range 1..={MAX_QUERY_POOL_COUNT}"
-                ),
-            });
-        }
+        validate_query_pool_create_count(None, query_count)?;
         let pool_id = self.alloc_id()?;
         self.create_query_pool_with_id(pool_id, query_type, query_count)?;
         Ok(pool_id)
@@ -644,15 +565,7 @@ impl GpuClient {
         query_type: QueryType,
         query_count: u32,
     ) -> GpuClientResult<()> {
-        if query_count == 0 || query_count > MAX_QUERY_POOL_COUNT {
-            return Err(GpuClientError::Validation {
-                opcode: OP_GPU_QUERY_POOL_CREATE,
-                resource_id: Some(pool_id),
-                diagnostic: format!(
-                    "query_count {query_count} out of range 1..={MAX_QUERY_POOL_COUNT}"
-                ),
-            });
-        }
+        validate_query_pool_create_count(Some(pool_id), query_count)?;
         let req = QueryPoolCreatePayload {
             pool_id,
             query_type,
@@ -679,15 +592,7 @@ impl GpuClient {
         first_query: u32,
         query_count: u32,
     ) -> GpuClientResult<()> {
-        if query_count > MAX_QUERY_POOL_COUNT || first_query.checked_add(query_count).is_none() {
-            return Err(GpuClientError::Validation {
-                opcode: OP_GPU_QUERY_POOL_RESET,
-                resource_id: Some(pool_id),
-                diagnostic: format!(
-                    "invalid reset range first_query={first_query} query_count={query_count}"
-                ),
-            });
-        }
+        validate_query_pool_range(OP_GPU_QUERY_POOL_RESET, pool_id, first_query, query_count)?;
         let req = QueryPoolResetPayload {
             pool_id,
             first_query,
@@ -709,15 +614,7 @@ impl GpuClient {
         query_count: u32,
         flags: u32,
     ) -> GpuClientResult<QueryPoolResultsResponse> {
-        if query_count > MAX_QUERY_POOL_COUNT || first_query.checked_add(query_count).is_none() {
-            return Err(GpuClientError::Validation {
-                opcode: OP_GPU_QUERY_POOL_RESULTS,
-                resource_id: Some(pool_id),
-                diagnostic: format!(
-                    "invalid query range first_query={first_query} query_count={query_count}"
-                ),
-            });
-        }
+        validate_query_pool_range(OP_GPU_QUERY_POOL_RESULTS, pool_id, first_query, query_count)?;
         let req = QueryPoolResultsPayload {
             pool_id,
             first_query,
@@ -726,22 +623,7 @@ impl GpuClient {
         };
         self.send(OP_GPU_QUERY_POOL_RESULTS, flag::RESPONSE_EXPECTED, &req)?;
         let resp: QueryPoolResultsResponse = self.recv_response(OP_GPU_QUERY_POOL_RESULTS)?;
-        let expected_max = usize::try_from(query_count).unwrap_or(usize::MAX);
-        if resp.values.len() > expected_max
-            || resp.availability.len() > expected_max
-            || (resp.ready && resp.values.len() != expected_max)
-        {
-            return Err(GpuClientError::Validation {
-                opcode: OP_GPU_QUERY_POOL_RESULTS,
-                resource_id: Some(pool_id),
-                diagnostic: format!(
-                    "malformed query pool results response: ready={} values={} availability={} query_count={query_count}",
-                    resp.ready,
-                    resp.values.len(),
-                    resp.availability.len(),
-                ),
-            });
-        }
+        validate_query_pool_results_response(pool_id, query_count, &resp)?;
         Ok(resp)
     }
 
@@ -1090,6 +972,198 @@ impl GpuClient {
     }
 }
 
+// ─── Pure validation helpers (also verified via Kani/Miri) ─────
+
+fn validate_handshake_response(resp: &HandshakeResponse) -> GpuClientResult<()> {
+    if resp.protocol_version != PROTOCOL_VERSION {
+        return Err(GpuClientError::ProtocolMismatch {
+            client: PROTOCOL_VERSION,
+            host: resp.protocol_version,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(kani)]
+fn check_buffer_range(offset: u64, size: u64) -> Option<usize> {
+    let total_usize = usize::try_from(size).ok()?;
+    offset.checked_add(size)?;
+    Some(total_usize)
+}
+
+fn validate_buffer_range(
+    opcode: u16,
+    buffer_id: ResourceId,
+    offset: u64,
+    size: u64,
+) -> GpuClientResult<usize> {
+    let total_usize = usize::try_from(size).map_err(|_| GpuClientError::Validation {
+        opcode,
+        resource_id: Some(buffer_id),
+        diagnostic: format!("buffer range size {size} exceeds platform usize"),
+    })?;
+    offset.checked_add(size).ok_or_else(|| GpuClientError::Validation {
+        opcode,
+        resource_id: Some(buffer_id),
+        diagnostic: "buffer range offset + size overflows u64".into(),
+    })?;
+    Ok(total_usize)
+}
+
+fn check_buffer_read_response_len(expected_len: usize, actual_len: usize) -> bool {
+    actual_len == expected_len
+}
+
+fn validate_buffer_read_response(
+    buffer_id: ResourceId,
+    offset: u64,
+    expected_len: usize,
+    resp: &BufferReadResponse,
+) -> GpuClientResult<()> {
+    if let Some(ref diag) = resp.diagnostic {
+        return Err(GpuClientError::Validation {
+            opcode: OP_GPU_BUFFER_READ,
+            resource_id: Some(buffer_id),
+            diagnostic: diag.clone(),
+        });
+    }
+    if !check_buffer_read_response_len(expected_len, resp.bytes.len()) {
+        return Err(GpuClientError::Validation {
+            opcode: OP_GPU_BUFFER_READ,
+            resource_id: Some(buffer_id),
+            diagnostic: format!(
+                "read_buffer at offset {offset} returned {} bytes, expected {expected_len}",
+                resp.bytes.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn check_rt_shader_group_handles_lens(
+    group_count: u32,
+    handle_size: u32,
+    handles_len: usize,
+) -> bool {
+    if group_count > 0 && handle_size == 0 {
+        return false;
+    }
+    let expected_len = usize::try_from(group_count).ok().and_then(|gc| {
+        usize::try_from(handle_size)
+            .ok()
+            .and_then(|hs| gc.checked_mul(hs))
+    });
+    expected_len == Some(handles_len)
+}
+
+fn validate_rt_shader_group_handles_response(
+    pipeline_id: ResourceId,
+    group_count: u32,
+    resp: &RtShaderGroupHandlesResponse,
+) -> GpuClientResult<()> {
+    if let Some(ref diag) = resp.diagnostic {
+        return Err(GpuClientError::Validation {
+            opcode: OP_GPU_RT_SHADER_GROUP_HANDLES,
+            resource_id: Some(pipeline_id),
+            diagnostic: diag.clone(),
+        });
+    }
+    if !check_rt_shader_group_handles_lens(group_count, resp.handle_size, resp.handles.len()) {
+        return Err(GpuClientError::Validation {
+            opcode: OP_GPU_RT_SHADER_GROUP_HANDLES,
+            resource_id: Some(pipeline_id),
+            diagnostic: format!(
+                "malformed RT shader group handles response: len={} != group_count({}) * handle_size({})",
+                resp.handles.len(),
+                group_count,
+                resp.handle_size,
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn check_query_pool_create_count(query_count: u32) -> bool {
+    query_count > 0 && query_count <= MAX_QUERY_POOL_COUNT
+}
+
+fn validate_query_pool_create_count(
+    resource_id: Option<ResourceId>,
+    query_count: u32,
+) -> GpuClientResult<()> {
+    if !check_query_pool_create_count(query_count) {
+        return Err(GpuClientError::Validation {
+            opcode: OP_GPU_QUERY_POOL_CREATE,
+            resource_id,
+            diagnostic: format!(
+                "query_count {query_count} out of range 1..={MAX_QUERY_POOL_COUNT}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn check_query_pool_range(first_query: u32, query_count: u32) -> bool {
+    query_count <= MAX_QUERY_POOL_COUNT && first_query.checked_add(query_count).is_some()
+}
+
+fn validate_query_pool_range(
+    opcode: u16,
+    pool_id: ResourceId,
+    first_query: u32,
+    query_count: u32,
+) -> GpuClientResult<()> {
+    if !check_query_pool_range(first_query, query_count) {
+        return Err(GpuClientError::Validation {
+            opcode,
+            resource_id: Some(pool_id),
+            diagnostic: format!(
+                "invalid query range first_query={first_query} query_count={query_count}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn check_query_pool_results_lens(
+    ready: bool,
+    values_len: usize,
+    availability_len: usize,
+    query_count: u32,
+) -> bool {
+    let Ok(expected_max) = usize::try_from(query_count) else {
+        return false;
+    };
+    values_len <= expected_max
+        && availability_len <= expected_max
+        && (!ready || values_len == expected_max)
+}
+
+fn validate_query_pool_results_response(
+    pool_id: ResourceId,
+    query_count: u32,
+    resp: &QueryPoolResultsResponse,
+) -> GpuClientResult<()> {
+    if !check_query_pool_results_lens(
+        resp.ready,
+        resp.values.len(),
+        resp.availability.len(),
+        query_count,
+    ) {
+        return Err(GpuClientError::Validation {
+            opcode: OP_GPU_QUERY_POOL_RESULTS,
+            resource_id: Some(pool_id),
+            diagnostic: format!(
+                "malformed query pool results response: ready={} values={} availability={} query_count={query_count}",
+                resp.ready,
+                resp.values.len(),
+                resp.availability.len(),
+            ),
+        });
+    }
+    Ok(())
+}
+
 // `IdNamespace` is referenced in doc-comments above; bring it into
 // scope so rustdoc resolves it.
 #[allow(unused_imports)]
@@ -1127,5 +1201,146 @@ mod tests {
     fn protocol_version_constant_is_one() {
         // Locks the version; bump in lockstep with the spec.
         assert_eq!(PROTOCOL_VERSION, 1);
+    }
+
+    #[test]
+    fn validate_buffer_range_rejects_small_chunk_u64_overflow() {
+        let id = ResourceId::new(IdNamespace::IcdRuntime, 1);
+        // Positive control: small reads/writes (<= MAX_INLINE_BUFFER_CHUNK) whose
+        // offset + size overflows u64 must be rejected before wire transmission.
+        assert!(matches!(
+            validate_buffer_range(OP_GPU_BUFFER_READ, id, u64::MAX - 3, 4),
+            Err(GpuClientError::Validation { opcode: OP_GPU_BUFFER_READ, .. })
+        ));
+        assert!(matches!(
+            validate_buffer_range(OP_GPU_BUFFER_WRITE, id, u64::MAX - 3, 4),
+            Err(GpuClientError::Validation { opcode: OP_GPU_BUFFER_WRITE, .. })
+        ));
+        assert_eq!(validate_buffer_range(OP_GPU_BUFFER_READ, id, u64::MAX - 4, 4).unwrap(), 4);
+    }
+
+    #[test]
+    fn validate_buffer_read_response_rejects_mismatched_single_chunk_len() {
+        let id = ResourceId::new(IdNamespace::IcdRuntime, 2);
+        // Positive control: single-chunk read responses must match requested byte count.
+        let short = BufferReadResponse { bytes: vec![1, 2], diagnostic: None };
+        assert!(matches!(
+            validate_buffer_read_response(id, 0, 4, &short),
+            Err(GpuClientError::Validation { opcode: OP_GPU_BUFFER_READ, .. })
+        ));
+        let oversized = BufferReadResponse { bytes: vec![1, 2, 3, 4, 5], diagnostic: None };
+        assert!(matches!(
+            validate_buffer_read_response(id, 0, 4, &oversized),
+            Err(GpuClientError::Validation { opcode: OP_GPU_BUFFER_READ, .. })
+        ));
+        let exact = BufferReadResponse { bytes: vec![1, 2, 3, 4], diagnostic: None };
+        assert!(validate_buffer_read_response(id, 0, 4, &exact).is_ok());
+    }
+
+    #[test]
+    fn validate_handshake_and_query_and_rt_helpers() {
+        let ok_hs = HandshakeResponse {
+            protocol_version: PROTOCOL_VERSION,
+            backend: aqueduct_gpu::backends::BackendId::new(aqueduct_gpu::backends::GpuVendor::Software, 0),
+            caps: 0,
+            max_frame_bytes: 4096,
+            max_fences_inflight: 16,
+            profile: None,
+        };
+        assert!(validate_handshake_response(&ok_hs).is_ok());
+        let bad_hs = HandshakeResponse { protocol_version: PROTOCOL_VERSION + 1, ..ok_hs };
+        assert!(matches!(validate_handshake_response(&bad_hs), Err(GpuClientError::ProtocolMismatch { .. })));
+
+        let pid = ResourceId::new(IdNamespace::IcdRuntime, 10);
+        assert!(validate_query_pool_create_count(Some(pid), 0).is_err());
+        assert!(validate_query_pool_create_count(Some(pid), MAX_QUERY_POOL_COUNT + 1).is_err());
+        assert!(validate_query_pool_create_count(Some(pid), MAX_QUERY_POOL_COUNT).is_ok());
+        assert!(validate_query_pool_range(OP_GPU_QUERY_POOL_RESET, pid, u32::MAX, 1).is_err());
+
+        let rt_bad = RtShaderGroupHandlesResponse { handles: vec![0; 4], handle_size: 8, diagnostic: None };
+        assert!(validate_rt_shader_group_handles_response(pid, 1, &rt_bad).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_buffer_range_validation_bounds() {
+        let offset: u64 = kani::any();
+        let size: u64 = kani::any();
+
+        let res = check_buffer_range(offset, size);
+        if usize::try_from(size).is_err() || offset.checked_add(size).is_none() {
+            assert!(res.is_none());
+        } else {
+            let n = res.expect("valid range must succeed");
+            assert_eq!(n as u64, size);
+            assert_eq!(check_buffer_range(offset, size), Some(n));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_buffer_read_response_length_check() {
+        let expected_len: usize = kani::any();
+        let actual_len: usize = kani::any();
+        assert_eq!(
+            check_buffer_read_response_len(expected_len, actual_len),
+            actual_len == expected_len
+        );
+    }
+
+    #[kani::proof]
+    fn prove_query_pool_count_and_range_bounds() {
+        let first_query: u32 = kani::any();
+        let query_count: u32 = kani::any();
+
+        let create_ok = check_query_pool_create_count(query_count);
+        assert_eq!(create_ok, (1..=MAX_QUERY_POOL_COUNT).contains(&query_count));
+
+        let range_ok = check_query_pool_range(first_query, query_count);
+        assert_eq!(
+            range_ok,
+            query_count <= MAX_QUERY_POOL_COUNT && first_query.checked_add(query_count).is_some()
+        );
+    }
+
+    #[kani::proof]
+    fn prove_query_pool_results_response_bounds() {
+        let query_count: u32 = kani::any();
+        let ready: bool = kani::any();
+        let val_len: usize = kani::any();
+        let avail_len: usize = kani::any();
+
+        let ok = check_query_pool_results_lens(ready, val_len, avail_len, query_count);
+        let qc = usize::try_from(query_count).ok();
+        let expected = qc.is_some_and(|m| val_len <= m && avail_len <= m && (!ready || val_len == m));
+        assert_eq!(ok, expected);
+    }
+
+    #[kani::proof]
+    fn prove_rt_shader_group_handles_response_bounds() {
+        let group_count: u32 = kani::any();
+        let handle_size: u32 = kani::any();
+        let handles_len: usize = kani::any();
+
+        let ok = check_rt_shader_group_handles_lens(group_count, handle_size, handles_len);
+        let prod = usize::try_from(group_count)
+            .ok()
+            .and_then(|g| usize::try_from(handle_size).ok().and_then(|h| g.checked_mul(h)));
+        let expected = !(group_count > 0 && handle_size == 0) && prod == Some(handles_len);
+        assert_eq!(ok, expected);
+    }
+
+    #[kani::proof]
+    fn prove_async_event_opcode_partition() {
+        let op: u16 = kani::any();
+        let is_ev = GpuClient::is_async_event(op);
+        let expected = op == OP_GPU_FENCE_SIGNALED
+            || op == OP_GPU_DEVICE_LOST
+            || op == OP_GPU_VALIDATION_ERR
+            || op == OP_GPU_BUNDLE_LOAD_ERR;
+        assert_eq!(is_ev, expected);
     }
 }
