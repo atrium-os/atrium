@@ -349,7 +349,7 @@ impl Decoder {
                 .fields
                 .iter()
                 .find(|f| self.desc.apps[f.app].class == Class::Touchpad && f.collection_usage == FINGER && f.usage_at(0) == Some(u))
-                .map(|f| (f.logical_max - f.logical_min) as f32 * f.mm_per_unit().unwrap_or(0.1))
+                .map(|f| (i64::from(f.logical_max) - i64::from(f.logical_min)) as f32 * f.mm_per_unit().unwrap_or(0.1))
         };
         Some((f(hid::X)?, f(hid::Y)?))
     }
@@ -602,7 +602,12 @@ impl Decoder {
                 let Some(u) = (if f.array { f.usage_of_index(v) } else { f.usage_at(k) }) else { continue };
                 if f.collection_usage != FINGER {
                     match u {
-                        CONTACT_COUNT => count = Some(v.max(0) as usize),
+                        CONTACT_COUNT => {
+                            let clamped = usize::try_from(v.max(0))
+                                .unwrap_or(MAX_TOUCH_CONTACTS)
+                                .min(MAX_TOUCH_CONTACTS);
+                            count = Some(clamped);
+                        }
                         _ if u >> 16 == u32::from(hid::PAGE_BUTTON) => button |= v != 0,
                         _ => {}
                     }
@@ -1292,5 +1297,179 @@ mod tests {
         assert_eq!(ev.len(), 2, "{ev:?}");
         assert_abs(&ev[0], 0.5, 0.5);
         assert_eq!(ev[1], Input::Button { usage: BTN_PRIMARY, down: true });
+    }
+
+    #[test]
+    fn pad_mm_extreme_logical_range_does_not_overflow() {
+        let desc = Descriptor {
+            apps: vec![hid::App { usage: hid::usage(hid::PAGE_DIGITIZER, 5), class: Class::Touchpad }],
+            fields: vec![
+                hid::Field {
+                    app: 0,
+                    report_id: 0,
+                    bit: 0,
+                    size: 32,
+                    count: 1,
+                    array: false,
+                    relative: false,
+                    usages: vec![hid::X],
+                    usage_min: 0,
+                    usage_max: 0,
+                    logical_min: -1,
+                    logical_max: i32::MAX,
+                    physical_min: 0,
+                    physical_max: 1000,
+                    unit: 0x11,
+                    unit_exponent: -1,
+                    collection: 1,
+                    collection_usage: FINGER,
+                },
+                hid::Field {
+                    app: 0,
+                    report_id: 0,
+                    bit: 32,
+                    size: 32,
+                    count: 1,
+                    array: false,
+                    relative: false,
+                    usages: vec![hid::Y],
+                    usage_min: 0,
+                    usage_max: 0,
+                    logical_min: -1,
+                    logical_max: i32::MAX,
+                    physical_min: 0,
+                    physical_max: 600,
+                    unit: 0x11,
+                    unit_exponent: -1,
+                    collection: 1,
+                    collection_usage: FINGER,
+                },
+            ],
+            numbered: false,
+        };
+        let dec = Decoder::new(desc);
+        let (w, h) = dec.pad_mm().unwrap();
+        assert!(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
+    }
+
+    #[test]
+    fn touchpad_oversized_contact_count_is_clamped() {
+        let mut d = dec(&ptp(1));
+        let mut a = vec![1];
+        a.extend(finger(true, 1, 10, 10));
+        a.extend([0, 0, 127, 0]);
+        assert_eq!(run(&mut d, &a), vec![]);
+        assert_eq!(d.touch[0].expect, MAX_TOUCH_CONTACTS);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_scale_axis_and_hat_position_bounds() {
+        let v: i64 = kani::any();
+        let lo: i32 = kani::any();
+        let hi: i32 = kani::any();
+        kani::assume(hi > lo);
+        let scaled = scale_axis(v, lo, hi);
+        assert!((-32768..=32767).contains(&scaled));
+        let hat = hat_position(v, lo, hi);
+        assert!(hat == -1 || (0..=7).contains(&hat));
+    }
+
+    #[kani::proof]
+    fn prove_normalize_abs_bounds() {
+        let v: i64 = kani::any();
+        let lo: i32 = kani::any();
+        let hi: i32 = kani::any();
+        match normalize_abs(v, lo, hi) {
+            None => { assert!(hi <= lo); }
+            Some(x) => {
+                assert!(hi > lo);
+                assert!(x.is_finite());
+                assert!((0.0..=1.0).contains(&x));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_pad_control_and_phantom_invariants() {
+        let u: Usage = kani::any();
+        let relative: bool = kani::any();
+        let lmin: i32 = kani::any();
+        let lmax: i32 = kani::any();
+        let f = hid::Field {
+            app: 0,
+            report_id: 0,
+            bit: 0,
+            size: 8,
+            count: 1,
+            array: false,
+            relative,
+            usages: Vec::new(),
+            usage_min: u,
+            usage_max: u,
+            logical_min: lmin,
+            logical_max: lmax,
+            physical_min: 0,
+            physical_max: 0,
+            unit: 0,
+            unit_exponent: 0,
+            collection: 0,
+            collection_usage: 0,
+        };
+        let ctrl = pad_control(&f, u);
+        if relative || (u & 0xffff) == 0 {
+            assert!(ctrl == PadControl::Ignored);
+        }
+        if phantom(u) {
+            assert_eq!((u >> 16) as u16, hid::PAGE_KEYBOARD);
+            assert!((1..=3).contains(&(u & 0xffff)));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_pointer_field_value_and_normalize_no_panic() {
+        let size: u32 = kani::any();
+        kani::assume((1..=8).contains(&size));
+        let lmin: i32 = kani::any();
+        let lmax: i32 = kani::any();
+        let f = hid::Field {
+            app: 0,
+            report_id: 0,
+            bit: 0,
+            size,
+            count: 1,
+            array: kani::any(),
+            relative: kani::any(),
+            usages: Vec::new(),
+            usage_min: hid::X,
+            usage_max: hid::Y,
+            logical_min: lmin,
+            logical_max: lmax,
+            physical_min: 0,
+            physical_max: 0,
+            unit: 0,
+            unit_exponent: 0,
+            collection: 0,
+            collection_usage: 0,
+        };
+        let report: [u8; 2] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= report.len());
+        if let Some(v) = f.value(&report[..len], 0) {
+            if f.array {
+                let _ = f.usage_of_index(v);
+            } else if let Some(u) = f.usage_at(0) {
+                if !f.relative && (u == hid::X || u == hid::Y) {
+                    if let Some(norm) = normalize_abs(v, f.logical_min, f.logical_max) {
+                        assert!(norm.is_finite() && (0.0..=1.0).contains(&norm));
+                    }
+                }
+            }
+        }
     }
 }

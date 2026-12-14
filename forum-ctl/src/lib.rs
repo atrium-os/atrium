@@ -662,19 +662,47 @@ pub fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, postcard::Error> {
     postcard::to_allocvec(v)
 }
 
-/// Decode a message from the wire.
+/// Decode a message from the wire, rejecting frames over [`MAX_FRAME`] or trailing bytes.
 pub fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, postcard::Error> {
-    postcard::from_bytes(bytes)
+    if bytes.len() > MAX_FRAME {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    let (val, rest) = postcard::take_from_bytes(bytes)?;
+    if !rest.is_empty() {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    Ok(val)
 }
 
 // ── framing + the request/serve helpers (the actual socket I/O) ──────────────
 
 use std::io::{self, Read, Write};
 
-/// Write one length-prefixed (u32 LE) frame. postcard isn't self-delimiting over a
-/// stream, so each message carries its length.
+/// Validate a frame length against [`MAX_FRAME`] before writing.
+pub(crate) const fn check_frame_len(len: usize) -> Option<[u8; 4]> {
+    if len > MAX_FRAME {
+        None
+    } else {
+        Some((len as u32).to_le_bytes())
+    }
+}
+
+/// Validate and decode a 4-byte little-endian frame length prefix against [`MAX_FRAME`].
+pub(crate) const fn decode_frame_len(len: [u8; 4]) -> Option<usize> {
+    let n = u32::from_le_bytes(len) as usize;
+    if n > MAX_FRAME {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+/// Write one length-prefixed (u32 LE) frame of at most [`MAX_FRAME`] bytes.
+/// postcard isn't self-delimiting over a stream, so each message carries its length.
 pub fn write_frame<W: Write>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
-    w.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    let hdr = check_frame_len(bytes.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "forum-ctl frame exceeds MAX_FRAME"))?;
+    w.write_all(&hdr)?;
     w.write_all(bytes)?;
     w.flush()
 }
@@ -689,10 +717,8 @@ pub const MAX_FRAME: usize = 1 << 20;
 pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
-    let n = u32::from_le_bytes(len) as usize;
-    if n > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("forum-ctl frame of {n} bytes > {MAX_FRAME}")));
-    }
+    let n = decode_frame_len(len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "forum-ctl frame exceeds MAX_FRAME"))?;
     let mut buf = vec![0u8; n];
     r.read_exact(&mut buf)?;
     Ok(buf)
@@ -798,5 +824,257 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
         let edge = ((MAX_FRAME + 1) as u32).to_le_bytes();
         assert_eq!(read_frame(&mut &edge[..]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn write_frame_refuses_oversized_payload() {
+        let oversized = vec![0u8; MAX_FRAME + 1];
+        let mut out = Vec::new();
+        let err = write_frame(&mut out, &oversized).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(out.is_empty());
+
+        let at_limit = vec![0x5Au8; MAX_FRAME];
+        write_frame(&mut out, &at_limit).unwrap();
+        assert_eq!(read_frame(&mut &out[..]).unwrap(), at_limit);
+    }
+
+    #[test]
+    fn decode_rejects_trailing_bytes_and_oversized_buffer() {
+        let mut bytes = encode(&Intent::ListSurfaces).unwrap();
+        bytes.push(0x99);
+        assert!(decode::<Intent>(&bytes).is_err());
+
+        let huge = vec![0u8; MAX_FRAME + 1];
+        assert!(decode::<Intent>(&huge).is_err());
+    }
+
+    #[test]
+    fn status_panel_bounded_enforces_depth_nodes_width_and_f32_bounds() {
+        let deep = StatusPanel {
+            width: 50,
+            nodes: vec![StatusNode::Group {
+                title: "L1".into(),
+                children: vec![StatusNode::Row {
+                    children: vec![StatusNode::Column {
+                        children: vec![
+                            StatusNode::Group {
+                                title: "DroppedL4".into(),
+                                children: vec![StatusNode::Separator],
+                            },
+                            StatusNode::Slider {
+                                id: 7,
+                                label: "Vol".into(),
+                                value: f32::NAN,
+                                enabled: true,
+                            },
+                            StatusNode::Choice {
+                                id: 8,
+                                options: (0..12).map(|i| format!("Opt {i}")).collect(),
+                                selected: 99,
+                                segmented: false,
+                                enabled: true,
+                            },
+                        ],
+                    }],
+                }],
+            }],
+        }
+        .bounded();
+        assert_eq!(deep.width, STATUS_PANEL_MIN_W);
+        assert!(deep.control(7).is_some());
+        if let Some(StatusNode::Slider { value, .. }) = deep.control(7) {
+            assert_eq!(*value, 0.0);
+        } else {
+            panic!("expected slider 7");
+        }
+        if let Some(StatusNode::Choice { options, selected, .. }) = deep.control(8) {
+            assert_eq!(options.len(), STATUS_MAX_OPTIONS);
+            assert_eq!(*selected as usize, STATUS_MAX_OPTIONS - 1);
+        } else {
+            panic!("expected choice 8");
+        }
+        assert!(deep.accepts(7, StatusValue::Level(f32::NAN)).is_none());
+        assert_eq!(deep.accepts(7, StatusValue::Level(2.5)), Some(StatusValue::Level(1.0)));
+        assert!(deep.accepts(8, StatusValue::Chosen(STATUS_MAX_OPTIONS as u32)).is_none());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_frame_len_cap_enforced() {
+        let len_bytes: [u8; 4] = kani::any();
+        let n = u32::from_le_bytes(len_bytes) as usize;
+        match decode_frame_len(len_bytes) {
+            Some(v) => {
+                assert_eq!(v, n);
+                assert!(v <= MAX_FRAME);
+                assert_eq!(check_frame_len(v), Some(len_bytes));
+            }
+            None => {
+                assert!(n > MAX_FRAME);
+            }
+        }
+
+        let raw_len: usize = kani::any();
+        match check_frame_len(raw_len) {
+            Some(hdr) => {
+                assert!(raw_len <= MAX_FRAME);
+                assert_eq!(decode_frame_len(hdr), Some(raw_len));
+            }
+            None => {
+                assert!(raw_len > MAX_FRAME);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_read_frame_rejects_oversized_length_prefix() {
+        let len_bytes: [u8; 4] = kani::any();
+        let n = u32::from_le_bytes(len_bytes) as usize;
+        kani::assume(n > MAX_FRAME);
+        let mut r: &[u8] = &len_bytes;
+        match read_frame(&mut r) {
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidData),
+            Ok(_) => panic!("oversized length prefix must fail"),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_write_frame_bounded() {
+        let payload: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= payload.len());
+        let mut wire = Vec::new();
+        let Ok(()) = write_frame(&mut wire, &payload[..len]) else {
+            panic!("small frame writes");
+        };
+        assert_eq!(wire.len(), 4 + len);
+        let hdr = [wire[0], wire[1], wire[2], wire[3]];
+        assert_eq!(decode_frame_len(hdr), Some(len));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_read_frame_bounded_and_truncated() {
+        let buf: [u8; 6] = kani::any();
+        let total: usize = kani::any();
+        kani::assume(total <= buf.len());
+        if total >= 4 {
+            let declared = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            kani::assume(declared <= 2);
+            let mut r = &buf[..total];
+            match read_frame(&mut r) {
+                Ok(got) => {
+                    assert_eq!(got.len(), declared);
+                    assert!(4 + declared <= total);
+                }
+                Err(_) => {
+                    assert!(4 + declared > total);
+                }
+            }
+        } else {
+            let mut r = &buf[..total];
+            assert!(read_frame(&mut r).is_err());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_decode_wire_types_no_panic_and_trailing_rejected() {
+        let buf: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let _ = decode::<Side>(&buf[..len]);
+        let _ = decode::<GameModeCommand>(&buf[..len]);
+        let _ = decode::<DockMode>(&buf[..len]);
+        let _ = decode::<Corner>(&buf[..len]);
+
+        let cmd = match kani::any::<u8>() % 4 {
+            0 => GameModeCommand::Toggle,
+            1 => GameModeCommand::On,
+            2 => GameModeCommand::Off,
+            _ => GameModeCommand::Status,
+        };
+        let Ok(mut enc) = encode(&cmd) else {
+            panic!("GameModeCommand encodes");
+        };
+        let Ok(back) = decode::<GameModeCommand>(&enc) else {
+            panic!("GameModeCommand decodes");
+        };
+        assert_eq!(back, cmd);
+        enc.push(kani::any());
+        assert!(decode::<GameModeCommand>(&enc).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_intent_settings_partition_and_bounds() {
+        let intent = match kani::any::<u8>() % 12 {
+            0 => Intent::ListSurfaces,
+            1 => Intent::Focus { surface_id: kani::any() },
+            2 => Intent::ListDisplayModes,
+            3 => Intent::SetDisplayMode {
+                width: kani::any(),
+                height: kani::any(),
+                refresh_mhz: kani::any(),
+            },
+            4 => Intent::ListOutputs,
+            5 => Intent::SetOutputUiSize {
+                output: kani::any(),
+                ui_size_milli: kani::any(),
+            },
+            6 => Intent::SetAppearance { dark: kani::any() },
+            7 => Intent::SetTextSize { text_size_milli: kani::any() },
+            8 => Intent::GetAppearance,
+            9 => Intent::ReserveBottom { pt: kani::any() },
+            10 => Intent::ReserveTop { pt: kani::any() },
+            _ => Intent::GameMode {
+                action: if kani::any() {
+                    GameModeCommand::Toggle
+                } else {
+                    GameModeCommand::Status
+                },
+            },
+        };
+        let is_priv_wm = matches!(
+            intent,
+            Intent::ListSurfaces
+                | Intent::Focus { .. }
+                | Intent::ReserveBottom { .. }
+                | Intent::ReserveTop { .. }
+                | Intent::GameMode { .. }
+        );
+        assert_eq!(!settings_intent(&intent), is_priv_wm);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_status_bounds_and_accepts_invariants() {
+        let raw_val: f32 = kani::any();
+        let u = unit(raw_val);
+        assert!(!u.is_nan() && (0.0..=1.0).contains(&u));
+
+        let drawn = StatusContent::Drawn {
+            width: kani::any(),
+            height: kani::any(),
+        }
+        .bounded();
+        if let StatusContent::Drawn { width, height } = drawn {
+            assert!((STATUS_PANEL_MIN_W..=STATUS_PANEL_MAX_W).contains(&width));
+            assert!((STATUS_DRAWN_MIN_H..=STATUS_PANEL_MAX_H).contains(&height));
+        }
+
+        let sep = StatusEntry::Separator.bounded();
+        assert_eq!(sep, StatusEntry::Separator);
+
+        let w: u16 = kani::any();
+        let clamped_w = w.clamp(STATUS_PANEL_MIN_W, STATUS_PANEL_MAX_W);
+        assert!((STATUS_PANEL_MIN_W..=STATUS_PANEL_MAX_W).contains(&clamped_w));
     }
 }

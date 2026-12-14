@@ -79,13 +79,14 @@ pub fn decode_seen(mut b: &[u8]) -> Option<(Vec<String>, Vec<Vec<u8>>)> {
     let (mut names, mut chain) = (Vec::new(), Vec::new());
     while !b.is_empty() {
         let n = u32::from_le_bytes(b.get(1..5)?.try_into().ok()?) as usize;
-        let v = b.get(5..5 + n)?;
+        let end = 5usize.checked_add(n)?;
+        let v = b.get(5..end)?;
         match b[0] {
             b'n' => names.push(String::from_utf8(v.to_vec()).ok()?),
             b'c' => chain.push(v.to_vec()),
             _ => return None,
         }
-        b = &b[5 + n..];
+        b = &b[end..];
     }
     (!chain.is_empty()).then_some((names, chain))
 }
@@ -111,5 +112,51 @@ mod tests {
         let s = encode_seen(&["a.example".into()], &[vec![1, 2], vec![3]]);
         assert_eq!(decode_seen(&s), Some((vec!["a.example".into()], vec![vec![1, 2], vec![3]])));
         assert_eq!(decode_seen(&s[..s.len() - 1]), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_helper_reader_no_panic_and_oversized_rejected() {
+        let buf: [u8; 8] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
+
+        let mut r = Reader::default();
+        r.push(&buf[..n]);
+        let res = r.next();
+        if n >= 5 {
+            let declared = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+            if declared > MAX_FRAME {
+                assert!(res.is_err());
+            } else if n < 5 + declared {
+                assert_eq!(res, Ok(None));
+            } else if let Ok(Some((tag, data))) = res {
+                assert_eq!(tag, buf[0]);
+                assert_eq!(data.len(), declared);
+            }
+        } else {
+            assert_eq!(res, Ok(None));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_helper_decode_seen_no_panic() {
+        let buf: [u8; 4] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
+        assert_eq!(decode_seen(&buf[..n]), None);
+
+        let b0: u8 = kani::any();
+        let cert_frame = [b'c', 1, 0, 0, 0, b0];
+        let (names, chain) = decode_seen(&cert_frame).expect("single cert frame must decode");
+        assert!(names.is_empty());
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0], [b0]);
     }
 }

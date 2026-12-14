@@ -18,3 +18,6 @@ postcard = { version = "1", features = ["alloc"], default-features = false }
 [[bin]]
 name = "forum-ctl"
 path = "src/bin/forum-ctl.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

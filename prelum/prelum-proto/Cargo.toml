@@ -12,3 +12,6 @@ prelum-ipp-codec = { path = "../prelum-ipp-codec", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 aqueduct = { path = "../../aqueduct" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

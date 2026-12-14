@@ -102,7 +102,7 @@ fn compound_mac(cmk: &[u8; 20], tlv: &[u8]) -> [u8; 20] {
 /// the same header, sub-type response, the nonce plus one, our MAC.
 pub fn binding_response(req: &Tlv<'_>, cmk: &[u8; 20]) -> Option<Vec<u8>> {
     let v = req.value;
-    if v.len() != BINDING_LEN || v[1] != 0 || v[3] != 0 {
+    if v.len() != BINDING_LEN || req.raw.len() != 4 + BINDING_LEN || v[1] != 0 || v[3] != 0 {
         return None;
     }
     let want = compound_mac(cmk, req.raw);
@@ -152,5 +152,40 @@ mod tests {
         assert_eq!(&r[40..], &compound_mac(&cmk, &r));
         assert_eq!(binding_response(t, &[8; 20]), None, "wrong key");
         assert_eq!(prf_plus(b"k", b"l", b"s", 50).len(), 50);
+        // Positive control: a hand-crafted TLV with mismatched raw length fails closed instead of panicking.
+        let bad = Tlv { typ: CRYPTO_BINDING, mandatory: false, value: &[0u8; 56], raw: &[0u8; 10] };
+        assert_eq!(binding_response(&bad, &cmk), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_peap_tlv_parse_no_panic_and_bounds() {
+        let buf: [u8; 16] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
+        if let Some(tlvs) = parse(&buf[..n]) {
+            assert!(tlvs.len() <= n / 4);
+            for t in &tlvs {
+                assert!(t.typ <= 0x3fff);
+                assert_eq!(t.raw.len(), 4 + t.value.len());
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_peap_result_roundtrip() {
+        let status: u16 = kani::any();
+        let raw = result(status);
+        let tlvs = parse(&raw).expect("result TLV must parse");
+        assert_eq!(tlvs.len(), 1);
+        assert_eq!(tlvs[0].typ, RESULT);
+        assert!(tlvs[0].mandatory);
+        assert_eq!(tlvs[0].value, &status.to_be_bytes());
     }
 }

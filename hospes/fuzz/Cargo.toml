@@ -13,6 +13,8 @@ libfuzzer-sys = "0.4"
 hospes-elf = { path = "../hospes-elf" }
 hospes-proto = { path = "../hospes-proto", features = ["std"] }
 hospes-codec-wire = { path = "../hospes-codec-wire" }
+
+[target.'cfg(any(target_os = "freebsd", target_os = "linux"))'.dependencies]
 hospes-glibc = { path = "../hospes-glibc" }
 hospes-install = { path = "../hospes-install" }
 

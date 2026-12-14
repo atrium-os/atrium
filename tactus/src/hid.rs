@@ -6,8 +6,6 @@
 //! everything (item sizes, field counts, report bits) and returns `None`
 //! rather than panicking on anything malformed.
 
-use std::collections::HashMap;
-
 /// A usage with its page: `page << 16 | id`.
 pub type Usage = u32;
 
@@ -125,12 +123,12 @@ impl Field {
 
     /// The usage an array field's value `v` names; `None` for an empty slot.
     pub fn usage_of_index(&self, v: i64) -> Option<Usage> {
-        let idx = v - i64::from(self.logical_min);
-        if idx < 0 || v > i64::from(self.logical_max) {
+        if v < i64::from(self.logical_min) || v > i64::from(self.logical_max) {
             return None;
         }
+        let idx = (v - i64::from(self.logical_min)) as u64;
         let u = if !self.usages.is_empty() {
-            *self.usages.get(idx as usize)?
+            *self.usages.get(usize::try_from(idx).ok()?)?
         } else {
             let u = self.usage_min.checked_add(u32::try_from(idx).ok()?)?;
             if self.usage_max != 0 && u > self.usage_max {
@@ -149,8 +147,9 @@ impl Field {
         }
         let offset = self.bit.checked_add(k.checked_mul(self.size)?)?;
         let raw = bits(report, offset, self.size)?;
-        Some(if self.logical_min < 0 && self.size < 64 && raw >> (self.size - 1) & 1 != 0 {
-            raw as i64 - (1i64 << self.size)
+        Some(if self.logical_min < 0 {
+            let shift = 64 - self.size;
+            ((raw << shift) as i64) >> shift
         } else {
             raw as i64
         })
@@ -213,7 +212,7 @@ impl Descriptor {
         let mut stack: Vec<Globals> = Vec::new();
         let mut usages: Vec<Usage> = Vec::new();
         let (mut umin, mut umax): (Option<Usage>, Option<Usage>) = (None, None);
-        let mut at: HashMap<u8, u32> = HashMap::new();
+        let mut at: Vec<(u8, u32)> = Vec::new();
         let mut depth = 0u32;
         let mut app: Option<usize> = None;
         // Collections opened so far, and the open ones (number, usage).
@@ -225,6 +224,8 @@ impl Descriptor {
             let b = desc[i];
             if b == 0xfe {
                 let n = *desc.get(i + 1)? as usize;
+                let _tag = *desc.get(i + 2)?;
+                let _data = desc.get(i + 3..i + 3 + n)?;
                 i += 3 + n;
                 continue;
             }
@@ -290,7 +291,13 @@ impl Descriptor {
                 }
                 (0, 8) => {
                     // Input.
-                    let bit = at.entry(g.report_id).or_insert(0);
+                    let bit = match at.iter().position(|(id, _)| *id == g.report_id) {
+                        Some(idx) => &mut at[idx].1,
+                        None => {
+                            at.push((g.report_id, 0));
+                            &mut at.last_mut().expect("just pushed").1
+                        }
+                    };
                     let flags = u;
                     let constant = flags & 1 != 0;
                     let logical_max = if g.logical_min < 0 {
@@ -497,6 +504,149 @@ pub(crate) mod tests {
                     let _ = f.value(&v, f.count.saturating_sub(1));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn field_value_63_bit_and_usage_of_index_extreme_do_not_overflow() {
+        let f63 = Field {
+            app: 0,
+            report_id: 0,
+            bit: 0,
+            size: 63,
+            count: 1,
+            array: false,
+            relative: false,
+            usages: vec![],
+            usage_min: 0,
+            usage_max: 0,
+            logical_min: -1,
+            logical_max: i32::MAX,
+            physical_min: 0,
+            physical_max: 0,
+            unit: 0,
+            unit_exponent: 0,
+            collection: 0,
+            collection_usage: 0,
+        };
+        let report = [0xffu8; 8];
+        assert_eq!(f63.value(&report, 0), Some(-1));
+
+        let arr = Field {
+            array: true,
+            usage_min: usage(7, 0),
+            usage_max: usage(7, 10),
+            logical_min: 1,
+            logical_max: 10,
+            ..f63
+        };
+        assert_eq!(arr.usage_of_index(i64::MIN), None);
+        assert_eq!(arr.usage_of_index(i64::MAX), None);
+        assert_eq!(arr.usage_of_index(1), None);
+        assert_eq!(arr.usage_of_index(2), Some(usage(7, 1)));
+    }
+
+    #[test]
+    fn truncated_long_item_is_rejected() {
+        let mut desc = BOOT_KEYBOARD.to_vec();
+        // Append a truncated long item (0xfe, length=4, missing tag and payload).
+        let pos = desc.len() - 1;
+        desc.splice(pos..pos, [0xfe, 0x04]);
+        assert!(Descriptor::parse(&desc).is_none());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_descriptor_parse_truncated_long_item() {
+        let long_len: u8 = kani::any();
+        let desc = [0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0xfe, long_len];
+        assert!(Descriptor::parse(&desc).is_none());
+        assert!(Descriptor::parse(&[]).is_none());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_descriptor_parse_symbolic_items() {
+        let app_u: u8 = kani::any();
+        let size: u8 = kani::any();
+        let count: u8 = kani::any();
+        let flags: u8 = kani::any();
+        let desc = [
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, app_u, // Usage (symbolic)
+            0xa1, 0x01, // Collection (Application)
+            0x75, size, // Report Size (symbolic)
+            0x95, count, // Report Count (symbolic)
+            0x81, flags, // Input (symbolic)
+            0xc0, // End Collection
+        ];
+        if let Some(d) = Descriptor::parse(&desc) {
+            assert_eq!(d.apps.len(), 1);
+            assert!(d.fields.len() <= 1);
+            if let Some(f) = d.fields.first() {
+                assert_eq!(f.app, 0);
+                assert!((1..=32).contains(&f.size));
+                assert!(f.count > 0);
+                assert!(f.bit + f.size * f.count <= MAX_REPORT_BITS);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_bits_and_field_value_no_panic() {
+        let report: [u8; 4] = kani::any();
+        let rlen: usize = kani::any();
+        kani::assume(rlen <= report.len());
+        let bit: u32 = kani::any();
+        let size: u32 = kani::any();
+        kani::assume(size <= 8);
+        let k: u32 = kani::any();
+        kani::assume(k <= 4);
+        let logical_min: i32 = kani::any();
+        let logical_max: i32 = kani::any();
+        let f = Field {
+            app: 0,
+            report_id: 0,
+            bit,
+            size,
+            count: 1,
+            array: kani::any(),
+            relative: kani::any(),
+            usages: Vec::new(),
+            usage_min: kani::any(),
+            usage_max: kani::any(),
+            logical_min,
+            logical_max,
+            physical_min: 0,
+            physical_max: 0,
+            unit: 0,
+            unit_exponent: 0,
+            collection: 0,
+            collection_usage: 0,
+        };
+        let _ = bits(&report[..rlen], bit, size);
+        if let Some(v) = f.value(&report[..rlen], k) {
+            let _ = f.usage_of_index(v);
+        }
+        let _ = f.usage_at(k);
+    }
+
+    #[kani::proof]
+    fn prove_class_of_and_usage_invariants() {
+        let page: u16 = kani::any();
+        let id: u16 = kani::any();
+        let u = usage(page, id);
+        assert_eq!((u >> 16) as u16, page);
+        assert_eq!((u & 0xffff) as u16, id);
+        let class = Class::of(u);
+        if page == 0xf1d0 {
+            assert_eq!(class, Class::Identity);
         }
     }
 }

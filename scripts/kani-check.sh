@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 66
+    gate_begin kani 82
 else
     RUN_VAAHANA=1
-    gate_begin kani 68
+    gate_begin kani 84
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -240,5 +240,45 @@ run_kani_crate \
     "vinculum-audio" \
     "$ROOT/vinculum/vinculum-audio/Cargo.toml" \
     13
+
+run_kani_crate \
+    "aura-eap" \
+    "$ROOT/aura/aura-eap/Cargo.toml" \
+    18
+
+run_kani_crate \
+    "atrium-links" \
+    "$ROOT/atrium-links/Cargo.toml" \
+    11
+
+run_kani_crate \
+    "conditor-proto" \
+    "$ROOT/conditor/conditor-proto/Cargo.toml" \
+    15
+
+run_kani_crate \
+    "prelum-proto" \
+    "$ROOT/prelum/prelum-proto/Cargo.toml" \
+    9
+
+run_kani_crate \
+    "forum-ctl" \
+    "$ROOT/forum-ctl/Cargo.toml" \
+    7
+
+run_kani_crate \
+    "tactus" \
+    "$ROOT/tactus/Cargo.toml" \
+    12
+
+run_kani_crate \
+    "mail-schema" \
+    "$ROOT/mail/mail-schema/Cargo.toml" \
+    6
+
+run_kani_crate \
+    "atrium-icon" \
+    "$ROOT/sdk/atrium-icon/Cargo.toml" \
+    5
 
 gate_end

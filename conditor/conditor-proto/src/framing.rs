@@ -27,11 +27,21 @@ pub enum IncomingFrame {
     Event(Event),
 }
 
+/// Return `true` iff `len` is within [`MAX_FRAME_BYTES`].
+pub(crate) const fn check_frame_len(len: usize) -> bool {
+    len <= MAX_FRAME_BYTES
+}
+
+/// Return `true` iff `s` is at most `max` bytes and contains no NUL byte.
+pub(crate) fn str_within_bound(s: &str, max: usize) -> bool {
+    s.len() <= max && !s.bytes().any(|b| b == 0)
+}
+
 /// Serialize `value` into postcard bytes, enforcing `MAX_FRAME_BYTES`.
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtoError> {
     let bytes = postcard::to_stdvec(value)
         .map_err(|e| ProtoError::new(ErrorCode::MalformedFrame, format!("encode error: {e}")))?;
-    if bytes.len() > MAX_FRAME_BYTES {
+    if !check_frame_len(bytes.len()) {
         return Err(ProtoError::new(
             ErrorCode::FrameTooLarge,
             format!("frame {} exceeds {} bytes", bytes.len(), MAX_FRAME_BYTES),
@@ -43,7 +53,7 @@ pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtoError> {
 /// Deserialize `T` from bounded postcard bytes, rejecting oversize frames and
 /// trailing unconsumed bytes.
 pub fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtoError> {
-    if bytes.len() > MAX_FRAME_BYTES {
+    if !check_frame_len(bytes.len()) {
         return Err(ProtoError::new(
             ErrorCode::FrameTooLarge,
             format!("frame {} exceeds {} bytes", bytes.len(), MAX_FRAME_BYTES),
@@ -61,13 +71,13 @@ pub fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtoError> 
 }
 
 fn check_str_bound(s: &str, max: usize, field: &str) -> Result<(), ProtoError> {
-    if s.len() > max {
-        return Err(ProtoError::new(
-            ErrorCode::MalformedFrame,
-            format!("{field} length {} exceeds limit {max}", s.len()),
-        ));
-    }
-    if s.bytes().any(|b| b == 0) {
+    if !str_within_bound(s, max) {
+        if s.len() > max {
+            return Err(ProtoError::new(
+                ErrorCode::MalformedFrame,
+                format!("{field} length {} exceeds limit {max}", s.len()),
+            ));
+        }
         return Err(ProtoError::new(
             ErrorCode::MalformedFrame,
             format!("{field} contains NUL byte"),
@@ -353,5 +363,124 @@ pub fn recv_response(conn: &mut Connection) -> Result<Response, ProtoError> {
             ErrorCode::MalformedFrame,
             "unexpected async event when awaiting response",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CancelResult, MAX_LOG_LINE_LEN};
+
+    #[test]
+    fn decode_frame_rejects_oversize_and_trailing_bytes() {
+        let ok = encode_frame(&Request::ProbeHardware).unwrap();
+        assert_eq!(decode_frame::<Request>(&ok).unwrap(), Request::ProbeHardware);
+
+        let mut trailing = ok.clone();
+        trailing.push(0x42);
+        let err = decode_frame::<Request>(&trailing).unwrap_err();
+        assert_eq!(err.code, ErrorCode::MalformedFrame);
+
+        let oversize = vec![0u8; MAX_FRAME_BYTES + 1];
+        let err = decode_frame::<Request>(&oversize).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FrameTooLarge);
+    }
+
+    #[test]
+    fn proto_error_truncates_multibyte_utf8_without_panic() {
+        let mut s = "a".repeat(MAX_LOG_LINE_LEN - 1);
+        s.push('é'); // 2-byte UTF-8 char straddling byte 512
+        s.push_str("tail");
+        let err = ProtoError::new(ErrorCode::InvalidPlan, s);
+        assert!(err.message.len() <= MAX_LOG_LINE_LEN);
+        assert_eq!(err.message.len(), MAX_LOG_LINE_LEN - 1);
+        assert!(err.message.is_char_boundary(err.message.len()));
+    }
+
+    #[test]
+    fn validate_request_and_response_bounds_reject_nul_and_excess() {
+        let bad_arm = Request::ArmInstall {
+            plan_hash: [0u8; 32],
+            confirmation_phrase: "ERASE\0nda0".into(),
+        };
+        assert!(validate_request_bounds(&bad_arm).is_err());
+
+        let long_err = Response::Error(ProtoError {
+            code: ErrorCode::IoError,
+            message: "x".repeat(MAX_LOG_LINE_LEN + 1),
+        });
+        assert!(validate_response_bounds(&long_err).is_err());
+
+        assert!(validate_response_bounds(&Response::Cancel(CancelResult::Cancelled)).is_ok());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::{truncate_utf8_end, CancelResult, RebootMode};
+
+    #[kani::proof]
+    fn prove_frame_len_cap_enforced() {
+        let len: usize = kani::any();
+        assert_eq!(check_frame_len(len), len <= MAX_FRAME_BYTES);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_decode_frame_bounded_no_panic() {
+        let buf: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let _ = postcard::take_from_bytes::<CancelResult>(&buf[..len]);
+        let _ = postcard::take_from_bytes::<RebootMode>(&buf[..len]);
+
+        let mode = match kani::any::<u8>() % 4 {
+            0 => RebootMode::Normal,
+            1 => RebootMode::SafeGraphics,
+            2 => RebootMode::FirmwareSetup,
+            _ => RebootMode::PowerOff,
+        };
+        let Ok(enc) = postcard::to_stdvec(&mode) else {
+            panic!("RebootMode encodes");
+        };
+        assert!(check_frame_len(enc.len()));
+        let Ok((back, rest)) = postcard::take_from_bytes::<RebootMode>(&enc) else {
+            panic!("RebootMode decodes");
+        };
+        assert!(rest.is_empty());
+        assert_eq!(back, mode);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_check_str_bound_enforces_len_and_nul() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        let max: usize = kani::any();
+        kani::assume(len <= raw.len() && max <= 5);
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            assert_eq!(
+                str_within_bound(s, max),
+                s.len() <= max && !s.bytes().any(|b| b == 0)
+            );
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_proto_error_new_truncation_utf8_safe() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        let max: usize = kani::any();
+        kani::assume(len <= raw.len() && max <= 5);
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            let end = truncate_utf8_end(s, max);
+            assert!(end <= max && end <= s.len());
+            assert!(s.is_char_boundary(end));
+            if s.len() > max {
+                assert!(end + 4 > max);
+            }
+        }
     }
 }

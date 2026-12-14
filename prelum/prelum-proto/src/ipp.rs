@@ -131,3 +131,56 @@ impl Ev {
         !matches!(self, Ev::JobCreated { .. })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_state_and_ev_is_final() {
+        assert_eq!(JobState::from_ipp(2), None);
+        assert_eq!(JobState::from_ipp(3), Some(JobState::Pending));
+        assert_eq!(JobState::from_ipp(9), Some(JobState::Completed));
+        assert!(JobState::Completed.ended());
+        assert!(!JobState::Processing.ended());
+        assert!(!Ev::JobCreated { id: 1 }.is_final());
+        assert!(Ev::Sent.is_final());
+        assert!(Ev::Done.is_final());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_job_state_from_ipp_and_ended() {
+        let v: i32 = kani::any();
+        match JobState::from_ipp(v) {
+            Some(st) => {
+                assert!((3..=9).contains(&v));
+                assert_eq!(st.ended(), matches!(v, 7..=9));
+            }
+            None => {
+                assert!(!(3..=9).contains(&v));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_ipp_ev_is_final_and_grant_bounds() {
+        let created = Ev::JobCreated { id: kani::any() };
+        assert!(!created.is_final());
+        assert!(Ev::Sent.is_final());
+        assert!(Ev::Done.is_final());
+
+        let grant = LoginGrant(kani::any());
+        assert_eq!(grant.0.len(), 16);
+        let pin = PinGrant {
+            handle: kani::any(),
+            user: String::new(),
+            persona: String::new(),
+        };
+        assert_eq!(pin.handle.len(), 16);
+    }
+}

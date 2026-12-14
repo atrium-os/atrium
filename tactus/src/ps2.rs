@@ -287,6 +287,22 @@ pub struct SysMouse {
 
 pub const SYSMOUSE_PACKET: usize = 8;
 
+fn sysmouse_buttons(p0: u8, p7: u8) -> u16 {
+    let std = !p0 & 0x07;
+    let mut now = 0u16;
+    // Left, right, middle are HID buttons 1, 2, 3.
+    if std & 0x04 != 0 {
+        now |= 1;
+    }
+    if std & 0x01 != 0 {
+        now |= 2;
+    }
+    if std & 0x02 != 0 {
+        now |= 4;
+    }
+    now | (u16::from(!p7 & 0x7f) << 3)
+}
+
 impl SysMouse {
     pub fn new() -> SysMouse {
         SysMouse::default()
@@ -297,19 +313,7 @@ impl SysMouse {
         let dx = i8_(p[1]) + i8_(p[3]);
         let dy = -(i8_(p[2]) + i8_(p[4]));
         let dz = (i8_(p[5] << 1) + i8_(p[6] << 1)) >> 1;
-        let std = !p[0] & 0x07;
-        let mut now = 0u16;
-        // Left, right, middle are HID buttons 1, 2, 3.
-        if std & 0x04 != 0 {
-            now |= 1;
-        }
-        if std & 0x01 != 0 {
-            now |= 2;
-        }
-        if std & 0x02 != 0 {
-            now |= 4;
-        }
-        now |= u16::from(!p[7] & 0x7f) << 3;
+        let now = sysmouse_buttons(p[0], p[7]);
         if dx != 0 || dy != 0 {
             out.push(Input::Motion { dx, dy });
         }
@@ -465,5 +469,60 @@ mod tests {
         out.clear();
         m.report(&pkt(0x05, 0, 0, 0, 0x7f), &mut out);
         assert_eq!(out, vec![Input::Button { usage: usage(9, 3), down: true }]);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_set1_byte_and_release_no_panic() {
+        let b: u8 = kani::any();
+        let e0: bool = kani::any();
+        let mut k = Set1 { e0, e1: 0, held: Vec::with_capacity(2) };
+        let mut out = Vec::with_capacity(4);
+        k.byte(b, &mut out);
+        for ev in &out {
+            assert!(matches!(ev, Input::Key { usage, .. } if *usage != 0));
+        }
+        out.clear();
+        k.release_all(&mut out);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_sysmouse_motion_and_scroll() {
+        let mut p: [u8; SYSMOUSE_PACKET] = kani::any();
+        p[0] = 0x87;
+        p[7] = 0x7f;
+        let mut m = SysMouse::new();
+        let mut out = Vec::with_capacity(4);
+        m.packet(&p, &mut out);
+        for ev in &out {
+            match *ev {
+                Input::Motion { dx, dy } => {
+                    assert!((-256..=254).contains(&dx));
+                    assert!((-254..=256).contains(&dy));
+                }
+                Input::Scroll { detents, .. } => {
+                    assert!((-127..=128).contains(&detents));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_sysmouse_buttons_mapping() {
+        let p0: u8 = kani::any();
+        let p7: u8 = kani::any();
+        let mask = sysmouse_buttons(p0, p7);
+        assert_eq!(mask & !0x03ff, 0);
+        assert_eq!(mask & 1 != 0, (!p0 & 0x04) != 0);
+        assert_eq!(mask & 2 != 0, (!p0 & 0x01) != 0);
+        assert_eq!(mask & 4 != 0, (!p0 & 0x02) != 0);
+        assert_eq!(mask >> 3, u16::from(!p7 & 0x7f));
     }
 }

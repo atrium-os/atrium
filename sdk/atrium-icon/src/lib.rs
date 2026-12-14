@@ -50,6 +50,128 @@ fn fills_of(svg: &[u8]) -> Result<(usvg::Tree, Vec<Fill>), String> {
     Ok((tree, fills))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IconReject {
+    TooManyBytes,
+    NoSize,
+    Empty,
+    TooManyShapes,
+    TooManyPoints,
+    InvalidFill(&'static str),
+}
+
+fn fill_problem(f: &Fill) -> Option<&'static str> {
+    if f.points.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+        return Some("non-finite coordinates");
+    }
+    if f.transform.iter().any(|x| !x.is_finite()) {
+        return Some("non-finite transform");
+    }
+    if !f.opacity.is_finite() || !(0.0..=1.0).contains(&f.opacity) {
+        return Some("invalid opacity");
+    }
+    if let Some([x0, y0, x1, y1]) = f.clip {
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() || x0 > x1 || y0 > y1 {
+            return Some("invalid clip rectangle");
+        }
+    }
+    let stops_bad = |stops: &[(f32, [u8; 4])]| {
+        stops.is_empty()
+            || stops.len() > vector::MAX_STOPS
+            || stops.iter().any(|(o, _)| !o.is_finite() || !(0.0..=1.0).contains(o))
+    };
+    match &f.paint {
+        Paint::Solid(_) => {}
+        Paint::Linear { p0, p1, stops } => {
+            if !p0[0].is_finite() || !p0[1].is_finite() || !p1[0].is_finite() || !p1[1].is_finite() || stops_bad(stops) {
+                return Some("invalid linear gradient");
+            }
+        }
+        Paint::Radial { c, r, stops } => {
+            if !c[0].is_finite() || !c[1].is_finite() || !r.is_finite() || *r < 0.0 || stops_bad(stops) {
+                return Some("invalid radial gradient");
+            }
+        }
+    }
+    let mut need = 0usize;
+    for &v in &f.verbs {
+        let take = match v {
+            vector::VERB_MOVE | vector::VERB_LINE => 1usize,
+            vector::VERB_QUAD => 2,
+            vector::VERB_CUBIC => 3,
+            vector::VERB_CLOSE => 0,
+            _ => return Some("invalid path verb"),
+        };
+        need = need.saturating_add(take);
+    }
+    if need != f.points.len() {
+        return Some("mismatched path verbs and points");
+    }
+    None
+}
+
+fn check_icon_bounds(bytes: usize, width: f32, height: f32, shapes: usize, points: usize) -> Result<(), IconReject> {
+    if bytes as u64 > MAX_ICON_BYTES {
+        return Err(IconReject::TooManyBytes);
+    }
+    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        return Err(IconReject::NoSize);
+    }
+    if shapes == 0 {
+        return Err(IconReject::Empty);
+    }
+    if shapes > MAX_ICON_SHAPES {
+        return Err(IconReject::TooManyShapes);
+    }
+    if points > MAX_ICON_POINTS {
+        return Err(IconReject::TooManyPoints);
+    }
+    Ok(())
+}
+
+fn validate_fills(bytes: usize, width: f32, height: f32, fills: &[Fill]) -> Result<(usize, usize), IconReject> {
+    let points = fills.iter().fold(0usize, |acc, f| acc.saturating_add(f.points.len()));
+    check_icon_bounds(bytes, width, height, fills.len(), points)?;
+    if let Some(why) = fills.iter().find_map(fill_problem) {
+        return Err(IconReject::InvalidFill(why));
+    }
+    Ok((fills.len(), points))
+}
+
+/// Validates extracted icon fills against the dock's limits without XML/SVG parsing.
+pub fn check_fills(bytes: usize, width: f32, height: f32, fills: &[Fill]) -> Report {
+    let points = fills.iter().fold(0usize, |acc, f| acc.saturating_add(f.points.len()));
+    match validate_fills(bytes, width, height, fills) {
+        Ok((shapes, pts)) => Report { shapes, points: pts, bytes, problem: None },
+        Err(IconReject::TooManyBytes) => Report {
+            shapes: 0,
+            points: 0,
+            bytes,
+            problem: Some(format!("{} KB: an icon is at most {} KB", bytes.div_ceil(1024), MAX_ICON_BYTES / 1024)),
+        },
+        Err(IconReject::NoSize) => Report { shapes: 0, points: 0, bytes, problem: Some("no size".into()) },
+        Err(IconReject::Empty) => Report { shapes: 0, points: 0, bytes, problem: Some("nothing to draw".into()) },
+        Err(IconReject::TooManyShapes) => Report {
+            shapes: fills.len(),
+            points,
+            bytes,
+            problem: Some(format!("{} shapes: the dock draws at most {MAX_ICON_SHAPES}", fills.len())),
+        },
+        Err(IconReject::TooManyPoints) => Report {
+            shapes: fills.len(),
+            points,
+            bytes,
+            problem: Some(format!("{points} points: the dock draws at most {MAX_ICON_POINTS}")),
+        },
+        Err(IconReject::InvalidFill(why)) => Report {
+            shapes: fills.len(),
+            points,
+            bytes,
+            problem: Some(why.into()),
+        },
+    }
+}
+
 /// The dock's check (forum-dock's `bundle_icon::parse`, without drawing).
 pub fn check(svg: &[u8]) -> Report {
     let bytes = svg.len();
@@ -58,18 +180,9 @@ pub fn check(svg: &[u8]) -> Report {
     }
     match fills_of(svg) {
         Err(why) => Report { shapes: 0, points: 0, bytes, problem: Some(why) },
-        Ok((_, fills)) => {
-            let points = fills.iter().map(|f| f.points.len()).sum();
-            let problem = if fills.is_empty() {
-                Some("nothing to draw".into())
-            } else if fills.len() > MAX_ICON_SHAPES {
-                Some(format!("{} shapes: the dock draws at most {MAX_ICON_SHAPES}", fills.len()))
-            } else if points > MAX_ICON_POINTS {
-                Some(format!("{points} points: the dock draws at most {MAX_ICON_POINTS}"))
-            } else {
-                None
-            };
-            Report { shapes: fills.len(), points, bytes, problem }
+        Ok((tree, fills)) => {
+            let s = tree.size();
+            check_fills(bytes, s.width(), s.height(), &fills)
         }
     }
 }
@@ -222,8 +335,8 @@ fn clean(n: roxmltree::Node, c: &mut Clean, depth: usize) {
         let v = if an == "style" {
             // Declarations one by one: the ones an icon can't keep go.
             let kept: Vec<&str> = v.split(';').filter(|d| {
-                let k = d.split(':').next().unwrap_or("").trim();
-                let keep = !matches!(k, "filter" | "mask") && !k.starts_with("marker") && local_refs_only(d);
+                let k = d.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+                let keep = !matches!(k.as_str(), "filter" | "mask") && !k.starts_with("marker") && local_refs_only(d);
                 if !keep && !d.trim().is_empty() {
                     c.dropped.insert(if k == "mask" { "a mask" } else if k == "filter" { "a filter effect (blur, shadow)" } else { "an outside reference" });
                 }
@@ -463,5 +576,172 @@ mod tests {
         let many: String = (0..80).map(|i| format!("<rect x=\"{i}\" width=\"1\" height=\"1\"/>")).collect();
         let e = import(format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 80 1\">{many}</svg>").as_bytes()).unwrap_err();
         assert!(e.contains("80 shapes"), "{e}");
+    }
+
+    #[test]
+    fn check_fills_refuses_non_finite_and_out_of_bounds_primitives() {
+        let base = Fill {
+            verbs: vec![vector::VERB_MOVE, vector::VERB_LINE, vector::VERB_CLOSE],
+            points: vec![[0.0, 0.0], [24.0, 24.0]],
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            even_odd: false,
+            paint: Paint::Solid([0x20, 0x50, 0xa0, 0xff]),
+            opacity: 1.0,
+            clip: None,
+        };
+        assert!(check_fills(128, 24.0, 24.0, &[base.clone()]).ok());
+        assert!(!check_fills(128, f32::NAN, 24.0, &[base.clone()]).ok());
+        assert!(!check_fills(128, 24.0, 0.0, &[base.clone()]).ok());
+
+        let mut bad_pt = base.clone();
+        bad_pt.points[0][0] = f32::NAN;
+        assert!(!check_fills(128, 24.0, 24.0, &[bad_pt]).ok());
+
+        let mut bad_opacity = base.clone();
+        bad_opacity.opacity = 1.5;
+        assert!(!check_fills(128, 24.0, 24.0, &[bad_opacity]).ok());
+
+        let mut bad_clip = base.clone();
+        bad_clip.clip = Some([10.0, 0.0, 5.0, 24.0]);
+        assert!(!check_fills(128, 24.0, 24.0, &[bad_clip]).ok());
+
+        let mut bad_grad = base.clone();
+        bad_grad.paint = Paint::Radial { c: [12.0, 12.0], r: -1.0, stops: vec![(0.0, [0, 0, 0, 255])] };
+        assert!(!check_fills(128, 24.0, 24.0, &[bad_grad]).ok());
+
+        let mut bad_verbs = base;
+        bad_verbs.verbs.push(vector::VERB_LINE);
+        assert!(!check_fills(128, 24.0, 24.0, &[bad_verbs]).ok());
+    }
+
+    #[test]
+    fn clean_drops_case_insensitive_style_filter_and_mask() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" style="Filter: url(#f); MASK: url(#m); fill:#112233"/></svg>"##;
+        let imp = import(svg).unwrap();
+        assert!(imp.dropped.iter().any(|d| d == "a filter effect (blur, shadow)"));
+        assert!(imp.dropped.iter().any(|d| d == "a mask"));
+        assert!(!imp.svg.contains("Filter"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_validate_fills_byte_and_viewport_fail_closed() {
+        let bytes: usize = kani::any();
+        let width: f32 = kani::any();
+        let height: f32 = kani::any();
+        let res = validate_fills(bytes, width, height, &[]);
+        assert!(res.is_err());
+        if bytes as u64 > MAX_ICON_BYTES {
+            assert_eq!(res, Err(IconReject::TooManyBytes));
+        } else if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            assert_eq!(res, Err(IconReject::NoSize));
+        } else {
+            assert_eq!(res, Err(IconReject::Empty));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_validate_fills_primitive_bounds_and_validation() {
+        let bytes: usize = kani::any();
+        kani::assume(bytes <= MAX_ICON_BYTES as usize);
+        let x: f32 = kani::any();
+        let y: f32 = kani::any();
+        let opacity: f32 = kani::any();
+        let rgba: [u8; 4] = kani::any();
+        let verb: u8 = kani::any();
+        let f = Fill {
+            verbs: vec![verb],
+            points: vec![[x, y]],
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            even_odd: kani::any(),
+            paint: Paint::Solid(rgba),
+            opacity,
+            clip: None,
+        };
+        if let Ok((shapes, pts)) = validate_fills(bytes, 24.0, 24.0, &[f]) {
+            assert_eq!(shapes, 1);
+            assert_eq!(pts, 1);
+            assert!(x.is_finite() && y.is_finite());
+            assert!(opacity.is_finite() && (0.0..=1.0).contains(&opacity));
+            assert!(matches!(verb, vector::VERB_MOVE | vector::VERB_LINE));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_validate_fills_clip_and_radial_gradient() {
+        let bytes: usize = kani::any();
+        kani::assume(bytes <= MAX_ICON_BYTES as usize);
+        let clip_x0: f32 = kani::any();
+        let clip_x1: f32 = kani::any();
+        let rad_r: f32 = kani::any();
+        let stop_off: f32 = kani::any();
+        let f = Fill {
+            verbs: vec![vector::VERB_MOVE],
+            points: vec![[12.0, 12.0]],
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            even_odd: false,
+            paint: Paint::Radial { c: [12.0, 12.0], r: rad_r, stops: vec![(stop_off, [0, 0, 0, 255])] },
+            opacity: 1.0,
+            clip: Some([clip_x0, 0.0, clip_x1, 24.0]),
+        };
+        if validate_fills(bytes, 24.0, 24.0, &[f]).is_ok() {
+            assert!(clip_x0.is_finite() && clip_x1.is_finite() && clip_x0 <= clip_x1);
+            assert!(rad_r.is_finite() && rad_r >= 0.0);
+            assert!(stop_off.is_finite() && (0.0..=1.0).contains(&stop_off));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_validate_fills_linear_gradient_and_transform() {
+        let bytes: usize = kani::any();
+        kani::assume(bytes <= MAX_ICON_BYTES as usize);
+        let p0x: f32 = kani::any();
+        let p1y: f32 = kani::any();
+        let tx: f32 = kani::any();
+        let stop_off: f32 = kani::any();
+        let f = Fill {
+            verbs: vec![vector::VERB_MOVE],
+            points: vec![[0.0, 0.0]],
+            transform: [1.0, 0.0, 0.0, 1.0, tx, 0.0],
+            even_odd: kani::any(),
+            paint: Paint::Linear { p0: [p0x, 0.0], p1: [24.0, p1y], stops: vec![(stop_off, [255, 255, 255, 255])] },
+            opacity: 1.0,
+            clip: None,
+        };
+        if validate_fills(bytes, 24.0, 24.0, &[f]).is_ok() {
+            assert!(p0x.is_finite() && p1y.is_finite() && tx.is_finite());
+            assert!(stop_off.is_finite() && (0.0..=1.0).contains(&stop_off));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_check_icon_bounds_fail_closed() {
+        let bytes: usize = kani::any();
+        let width: f32 = kani::any();
+        let height: f32 = kani::any();
+        let shapes: usize = kani::any();
+        let points: usize = kani::any();
+        let res = check_icon_bounds(bytes, width, height, shapes, points);
+        if res.is_ok() {
+            assert!(bytes as u64 <= MAX_ICON_BYTES);
+            assert!(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0);
+            assert!((1..=MAX_ICON_SHAPES).contains(&shapes));
+            assert!(points <= MAX_ICON_POINTS);
+        } else {
+            assert!(
+                bytes as u64 > MAX_ICON_BYTES
+                    || !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+                    || shapes == 0
+                    || shapes > MAX_ICON_SHAPES
+                    || points > MAX_ICON_POINTS
+            );
+        }
     }
 }

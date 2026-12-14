@@ -32,3 +32,6 @@ libc = "0.2"
 [dev-dependencies]
 md-5 = "0.10"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

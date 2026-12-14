@@ -524,11 +524,7 @@ impl Store {
                 .iter()
                 .find(|r| r.same_trigger_as_alarm(alarm))
             {
-                if let Some(pos) = receipts.iter().position(|r| r.slot == current_receipt.slot) {
-                    receipts[pos] = current_receipt.clone();
-                } else {
-                    receipts.push(current_receipt.clone());
-                }
+                reminders::record_receipt(&mut receipts, current_receipt.clone());
             } else if let Some(current) = self.state.reminders.iter().find(|r| r.same_trigger(alarm))
             {
                 alarms.push(current.clone());

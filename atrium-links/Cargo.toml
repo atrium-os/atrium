@@ -10,3 +10,6 @@ url = "2"
 idna = "1"
 
 [workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -20,80 +20,47 @@ pub const PERSONA_COLORS: &[&str] = &[
     "teal", "blue", "indigo", "violet", "rose", "amber", "emerald", "slate",
 ];
 
-/// Reserved Unix usernames that Conditor refuses to provision for a human user.
-const RESERVED_USERNAMES: &[&str] = &[
-    "root",
-    "toor",
-    "daemon",
-    "operator",
-    "bin",
-    "tty",
-    "kmem",
-    "games",
-    "news",
-    "man",
-    "sshd",
-    "smmsp",
-    "mailnull",
-    "bind",
-    "unbound",
-    "proxy",
-    "authpf",
-    "www",
-    "nobody",
-    "ntpd",
-    "uucp",
-    "pop",
-    "auditdistd",
-    "hast",
-    "tests",
-    "admin",
-];
-
-/// Supported whole-disk device prefixes per `docs/spec/conditor.md` §5.1.
-const SUPPORTED_DISK_PREFIXES: &[&str] = &["nda", "nvd", "ada", "da", "mmcsd", "vtbd"];
-
 /// Check whether `dev` is a supported whole-disk node (excluding eMMC boot/rpmb).
 pub fn is_supported_disk_node(dev: &str) -> bool {
-    if validate_dev_node(dev).is_err() {
-        return false;
-    }
-    if dev.contains("boot") || dev.contains("rpmb") {
+    if check_dev_node(dev).is_err() {
         return false;
     }
     let alpha_len = dev.bytes().take_while(|b| b.is_ascii_lowercase()).count();
     let prefix = &dev[..alpha_len];
-    SUPPORTED_DISK_PREFIXES.contains(&prefix)
+    matches!(prefix, "nda" | "nvd" | "ada" | "da" | "mmcsd" | "vtbd")
 }
 
-/// Validate a whole-disk device node: strictly `^[a-z]+[0-9]+$`, max 32 bytes.
-pub fn validate_dev_node(dev: &str) -> Result<(), String> {
+pub(crate) fn check_dev_node(dev: &str) -> Result<(), &'static str> {
     if dev.is_empty() || dev.len() > 32 {
-        return Err(format!("invalid device node length: '{dev}'"));
-    }
-    if dev.contains("boot") || dev.contains("rpmb") {
-        return Err(format!("excluded eMMC hardware partition: '{dev}'"));
+        return Err("invalid device node length");
     }
     let bytes = dev.as_bytes();
+    if bytes.windows(4).any(|w| w == b"boot" || w == b"rpmb") {
+        return Err("excluded eMMC hardware partition");
+    }
     let alpha_end = bytes.iter().take_while(|b| b.is_ascii_lowercase()).count();
     if alpha_end == 0 || alpha_end == bytes.len() {
-        return Err(format!("device node must match ^[a-z]+[0-9]+$: '{dev}'"));
+        return Err("device node must match ^[a-z]+[0-9]+$");
     }
     if !bytes[alpha_end..].iter().all(|b| b.is_ascii_digit()) {
-        return Err(format!("device node must match ^[a-z]+[0-9]+$: '{dev}'"));
+        return Err("device node must match ^[a-z]+[0-9]+$");
     }
     Ok(())
 }
 
-/// Validate a partition device node: `^[a-z]+[0-9]+(p[0-9]+|s[0-9]+[a-h]?)$`.
-pub fn validate_part_dev_node(dev: &str) -> Result<(), String> {
+/// Validate a whole-disk device node: strictly `^[a-z]+[0-9]+$`, max 32 bytes.
+pub fn validate_dev_node(dev: &str) -> Result<(), String> {
+    check_dev_node(dev).map_err(|msg| format!("{msg}: '{dev}'"))
+}
+
+pub(crate) fn check_part_dev_node(dev: &str) -> Result<(), &'static str> {
     if dev.is_empty() || dev.len() > 40 {
-        return Err(format!("invalid partition device node length: '{dev}'"));
+        return Err("invalid partition device node length");
     }
     let bytes = dev.as_bytes();
     let alpha_end = bytes.iter().take_while(|b| b.is_ascii_lowercase()).count();
     if alpha_end == 0 {
-        return Err(format!("invalid partition device node: '{dev}'"));
+        return Err("invalid partition device node");
     }
     let unit_end = alpha_end
         + bytes[alpha_end..]
@@ -101,72 +68,148 @@ pub fn validate_part_dev_node(dev: &str) -> Result<(), String> {
             .take_while(|b| b.is_ascii_digit())
             .count();
     if unit_end == alpha_end || unit_end >= bytes.len() {
-        return Err(format!("invalid partition device node: '{dev}'"));
+        return Err("invalid partition device node");
     }
     let suffix = &bytes[unit_end..];
     match suffix[0] {
         b'p' => {
             if suffix.len() < 2 || !suffix[1..].iter().all(|b| b.is_ascii_digit()) {
-                return Err(format!("invalid GPT partition suffix: '{dev}'"));
+                return Err("invalid GPT partition suffix");
             }
             Ok(())
         }
         b's' => {
             let digits = suffix[1..].iter().take_while(|b| b.is_ascii_digit()).count();
             if digits == 0 {
-                return Err(format!("invalid MBR slice suffix: '{dev}'"));
+                return Err("invalid MBR slice suffix");
             }
             let tail = &suffix[1 + digits..];
             match tail {
                 [] => Ok(()),
                 [c] if (b'a'..=b'h').contains(c) => Ok(()),
-                _ => Err(format!("invalid bsdlabel partition suffix: '{dev}'")),
+                _ => Err("invalid bsdlabel partition suffix"),
             }
         }
-        _ => Err(format!("invalid partition device node: '{dev}'")),
+        _ => Err("invalid partition device node"),
     }
 }
 
-/// Validate a Unix username per `docs/spec/conditor.md` §6.2:
-/// `^[a-z][a-z0-9_-]{0,31}$`, excluding reserved system account names.
-pub fn validate_username(name: &str) -> Result<(), String> {
+/// Validate a partition device node: `^[a-z]+[0-9]+(p[0-9]+|s[0-9]+[a-h]?)$`.
+pub fn validate_part_dev_node(dev: &str) -> Result<(), String> {
+    check_part_dev_node(dev).map_err(|msg| format!("{msg}: '{dev}'"))
+}
+
+pub(crate) fn check_username(name: &str) -> Result<(), &'static str> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > 32 {
-        return Err("username must be 1..=32 characters".into());
+        return Err("username must be 1..=32 characters");
     }
     if !bytes[0].is_ascii_lowercase() {
-        return Err("username must start with a lowercase ASCII letter".into());
+        return Err("username must start with a lowercase ASCII letter");
     }
     if !bytes
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
     {
-        return Err("username may contain only [a-z0-9_-]".into());
+        return Err("username may contain only [a-z0-9_-]");
     }
-    if RESERVED_USERNAMES.contains(&name) {
-        return Err(format!("username '{name}' is reserved"));
+    if matches!(
+        name,
+        "root"
+            | "toor"
+            | "daemon"
+            | "operator"
+            | "bin"
+            | "tty"
+            | "kmem"
+            | "games"
+            | "news"
+            | "man"
+            | "sshd"
+            | "smmsp"
+            | "mailnull"
+            | "bind"
+            | "unbound"
+            | "proxy"
+            | "authpf"
+            | "www"
+            | "nobody"
+            | "ntpd"
+            | "uucp"
+            | "pop"
+            | "auditdistd"
+            | "hast"
+            | "tests"
+            | "admin"
+    ) {
+        return Err("username is reserved");
+    }
+    Ok(())
+}
+
+/// Validate a Unix username per `docs/spec/conditor.md` §6.2:
+/// `^[a-z][a-z0-9_-]{0,31}$`, excluding reserved system account names.
+pub fn validate_username(name: &str) -> Result<(), String> {
+    match check_username(name) {
+        Ok(()) => Ok(()),
+        Err("username is reserved") => Err(format!("username '{name}' is reserved")),
+        Err(msg) => Err(msg.into()),
+    }
+}
+
+pub(crate) fn check_hostname(host: &str) -> Result<(), &'static str> {
+    if host.is_empty() || host.len() > 63 {
+        return Err("hostname must be 1..=63 characters");
+    }
+    for bytes in host.as_bytes().split(|&b| b == b'.') {
+        if bytes.is_empty() || bytes.len() > 63 {
+            return Err("hostname label must be 1..=63 characters");
+        }
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return Err("hostname labels must start and end with [a-z0-9]");
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        {
+            return Err("hostname may contain only lowercase [a-z0-9-] and dots");
+        }
     }
     Ok(())
 }
 
 /// Validate an RFC 1123 hostname (lowercase ASCII labels separated by `.`).
 pub fn validate_hostname(host: &str) -> Result<(), String> {
-    if host.is_empty() || host.len() > 63 {
-        return Err("hostname must be 1..=63 characters".into());
+    check_hostname(host).map_err(str::to_owned)
+}
+
+pub(crate) fn check_timezone(tz: &str) -> Result<(), &'static str> {
+    if tz.is_empty() || tz.len() > 64 {
+        return Err("timezone must be 1..=64 characters");
     }
-    for label in host.split('.') {
-        let bytes = label.as_bytes();
-        if bytes.is_empty() || bytes.len() > 63 {
-            return Err("hostname label must be 1..=63 characters".into());
+    let bytes = tz.as_bytes();
+    if bytes[0] == b'/'
+        || bytes[bytes.len() - 1] == b'/'
+        || bytes.windows(2).any(|w| w == b".." || w == b"//")
+    {
+        return Err("invalid timezone path");
+    }
+    let mut part_count = 0usize;
+    for pbytes in bytes.split(|&b| b == b'/') {
+        part_count += 1;
+        if part_count > 3 {
+            return Err("timezone has too many segments");
         }
-        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
-            return Err("hostname labels must start and end with [a-z0-9]".into());
+        if pbytes.is_empty() {
+            return Err("empty timezone segment");
         }
-        if !bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-        {
-            return Err("hostname may contain only lowercase [a-z0-9-] and dots".into());
+        if !pbytes[0].is_ascii_alphabetic() {
+            return Err("timezone segment must start with a letter");
+        }
+        if !pbytes.iter().all(|b| {
+            b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'+'
+        }) {
+            return Err("invalid character in timezone");
         }
     }
     Ok(())
@@ -174,93 +217,119 @@ pub fn validate_hostname(host: &str) -> Result<(), String> {
 
 /// Validate an IANA timezone name (e.g. `UTC`, `America/Los_Angeles`, `Asia/Kolkata`).
 pub fn validate_timezone(tz: &str) -> Result<(), String> {
-    if tz.is_empty() || tz.len() > 64 {
-        return Err("timezone must be 1..=64 characters".into());
+    match check_timezone(tz) {
+        Ok(()) => Ok(()),
+        Err("timezone must be 1..=64 characters") => Err("timezone must be 1..=64 characters".into()),
+        Err(msg) => Err(format!("{msg}: '{tz}'")),
     }
-    if tz.starts_with('/') || tz.ends_with('/') || tz.contains("..") || tz.contains("//") {
-        return Err(format!("invalid timezone path: '{tz}'"));
+}
+
+pub(crate) fn check_keymap(km: &str) -> Result<(), &'static str> {
+    if km.is_empty() || km.len() > 32 {
+        return Err("keymap must be 1..=32 characters");
     }
-    let parts: Vec<&str> = tz.split('/').collect();
-    if parts.len() > 3 {
-        return Err(format!("timezone has too many segments: '{tz}'"));
+    let bytes = km.as_bytes();
+    if bytes[0] == b'.' || bytes[0] == b'-' || bytes.windows(2).any(|w| w == b"..") {
+        return Err("invalid keymap token");
     }
-    for part in parts {
-        if part.is_empty() {
-            return Err(format!("empty timezone segment in '{tz}'"));
-        }
-        let bytes = part.as_bytes();
-        if !bytes[0].is_ascii_alphabetic() {
-            return Err(format!("timezone segment must start with a letter: '{tz}'"));
-        }
-        if !bytes.iter().all(|b| {
-            b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'+'
-        }) {
-            return Err(format!("invalid character in timezone: '{tz}'"));
-        }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_' || *b == b'-')
+    {
+        return Err("invalid character in keymap");
     }
     Ok(())
 }
 
 /// Validate a console/keyboard layout token (e.g. `us`, `us.dvorak`, `de.kbd`).
 pub fn validate_keymap(km: &str) -> Result<(), String> {
-    if km.is_empty() || km.len() > 32 {
-        return Err("keymap must be 1..=32 characters".into());
+    match check_keymap(km) {
+        Ok(()) => Ok(()),
+        Err("keymap must be 1..=32 characters") => Err("keymap must be 1..=32 characters".into()),
+        Err(msg) => Err(format!("{msg}: '{km}'")),
     }
-    if km.contains("..") || km.starts_with('.') || km.starts_with('-') {
-        return Err(format!("invalid keymap token: '{km}'"));
+}
+
+pub(crate) fn check_persona_name(name: &str) -> Result<(), &'static str> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return Err("persona name must be 1..=32 characters");
     }
-    if !km
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    if !bytes[0].is_ascii_lowercase() {
+        return Err("persona name must start with a lowercase ASCII letter");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
     {
-        return Err(format!("invalid character in keymap: '{km}'"));
+        return Err("persona name may contain only [a-z0-9-]");
+    }
+    if matches!(name, "personal" | "portal" | "vpn") {
+        return Err("persona name is reserved");
     }
     Ok(())
 }
 
 /// Validate a user-chosen persona name (`portcullis-peer::valid_person_persona` rules).
 pub fn validate_persona_name(name: &str) -> Result<(), String> {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 {
-        return Err("persona name must be 1..=32 characters".into());
+    match check_persona_name(name) {
+        Ok(()) => Ok(()),
+        Err("persona name is reserved") => Err(format!("persona name '{name}' is reserved")),
+        Err(msg) => Err(msg.into()),
     }
-    if !bytes[0].is_ascii_lowercase() {
-        return Err("persona name must start with a lowercase ASCII letter".into());
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-    {
-        return Err("persona name may contain only [a-z0-9-]".into());
-    }
-    if matches!(name, "personal" | "portal" | "vpn") {
-        return Err(format!("persona name '{name}' is reserved"));
-    }
-    Ok(())
+}
+
+pub(crate) fn is_persona_color(color: &str) -> bool {
+    matches!(
+        color,
+        "teal" | "blue" | "indigo" | "violet" | "rose" | "amber" | "emerald" | "slate"
+    )
 }
 
 /// Validate one of the 8 Atrium persona colour tokens.
 pub fn validate_color_token(color: &str) -> Result<(), String> {
-    if PERSONA_COLORS.contains(&color) {
+    if is_persona_color(color) {
         Ok(())
     } else {
         Err(format!("unsupported persona color token: '{color}'"))
     }
 }
 
+pub(crate) fn check_payload_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() || path.len() > 256 || !path.starts_with('/') {
+        return Err("payload path must be absolute (1..=256 bytes)");
+    }
+    let bytes = path.as_bytes();
+    if bytes.windows(2).any(|w| w == b".." || w == b"//") {
+        return Err("payload path must not contain '..' or '//'");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'/' | b'.' | b'_' | b'-'))
+    {
+        return Err("payload path contains disallowed character");
+    }
+    Ok(())
+}
+
 /// Validate a payload directory path (absolute, no `..`, safe characters).
 pub fn validate_payload_path(path: &str) -> Result<(), String> {
-    if path.is_empty() || path.len() > 256 || !path.starts_with('/') {
-        return Err(format!("payload path must be absolute (1..=256 bytes): '{path}'"));
+    check_payload_path(path).map_err(|msg| format!("{msg}: '{path}'"))
+}
+
+pub(crate) fn check_gpt_label(lbl: &str) -> Result<(), &'static str> {
+    let bytes = lbl.as_bytes();
+    if bytes.is_empty() || bytes.len() > 36 {
+        return Err("GPT label must be 1..=36 ASCII characters");
     }
-    if path.contains("..") || path.contains("//") {
-        return Err(format!("payload path must not contain '..' or '//': '{path}'"));
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err("GPT label must start with [A-Za-z0-9] (no leading dash/dot)");
     }
-    if !path
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
     {
-        return Err(format!("payload path contains disallowed character: '{path}'"));
+        return Err("GPT label may contain only [A-Za-z0-9._-]");
     }
     Ok(())
 }
@@ -268,40 +337,25 @@ pub fn validate_payload_path(path: &str) -> Result<(), String> {
 /// Validate a GPT partition label handed to `gpart add -l` and `/dev/gpt/<label>`:
 /// strictly `^[A-Za-z0-9][A-Za-z0-9._-]{0,35}$` (no leading dash, no whitespace/newlines).
 pub fn validate_gpt_label(lbl: &str) -> Result<(), String> {
-    let bytes = lbl.as_bytes();
-    if bytes.is_empty() || bytes.len() > 36 {
-        return Err(format!(
-            "GPT label must be 1..=36 ASCII characters: '{lbl}'"
-        ));
+    check_gpt_label(lbl).map_err(|msg| format!("{msg}: '{lbl}'"))
+}
+
+pub(crate) fn check_full_name(name: &str) -> Result<(), &'static str> {
+    if name.len() > 128 {
+        return Err("full name exceeds 128 bytes");
     }
-    if !bytes[0].is_ascii_alphanumeric() {
-        return Err(format!(
-            "GPT label must start with [A-Za-z0-9] (no leading dash/dot): '{lbl}'"
-        ));
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
+    if name
+        .chars()
+        .any(|c| c.is_control() || c == '"' || c == '\\')
     {
-        return Err(format!(
-            "GPT label may contain only [A-Za-z0-9._-]: '{lbl}'"
-        ));
+        return Err("full name must not contain control characters, quotes, or backslashes");
     }
     Ok(())
 }
 
 /// Validate a sanitized display name (no control characters, quotes, or backslashes; <= 128 bytes).
 pub fn validate_full_name(name: &str) -> Result<(), String> {
-    if name.len() > 128 {
-        return Err("full name exceeds 128 bytes".into());
-    }
-    if name
-        .chars()
-        .any(|c| c.is_control() || c == '"' || c == '\\')
-    {
-        return Err("full name must not contain control characters, quotes, or backslashes".into());
-    }
-    Ok(())
+    check_full_name(name).map_err(str::to_owned)
 }
 
 /// Compute the deterministic SHA-256 hash of a canonical [`InstallPlan`].
@@ -334,6 +388,49 @@ fn ranges_overlap(a_start: u64, a_size: u64, b_start: u64, b_size: u64) -> bool 
     let a_end = a_start.saturating_add(a_size);
     let b_end = b_start.saturating_add(b_size);
     a_start < b_end && b_start < a_end
+}
+
+/// Compute `(avail, slot_size, data_size)` for the 5-partition UEFI A/B GuidedErase layout.
+/// Returns `Err(avail)` if the disk lacks space for two 4 GiB root slots and 4 GiB `/var`.
+pub(crate) fn compute_guided_uefi_ab_sizes(
+    usable_end: u64,
+    slots_start: u64,
+    backing_bytes: u64,
+) -> Result<(u64, u64, u64), u64> {
+    let avail = usable_end
+        .saturating_sub(slots_start)
+        .saturating_sub(backing_bytes);
+    let cap = 16 * 1024 * 1024 * 1024_u64;
+    let slot_size = align_down(avail / 4, ALIGNMENT_BYTES)
+        .max(MIN_ROOT_BYTES)
+        .min(cap);
+    let data_size = avail.saturating_sub(slot_size.saturating_mul(2));
+    if avail < MIN_ROOT_BYTES.saturating_mul(3) || data_size < MIN_ROOT_BYTES {
+        Err(avail)
+    } else {
+        Ok((avail, slot_size, data_size))
+    }
+}
+
+/// Check that a dual-boot allocation does not overflow `u64` and fits in `free_regions`.
+pub(crate) fn check_dual_boot_free_fit(
+    offset_bytes: u64,
+    size_bytes: u64,
+    free_regions: &[crate::FreeRegion],
+) -> Result<u64, &'static str> {
+    let alloc_end = offset_bytes
+        .checked_add(size_bytes)
+        .ok_or("dual-boot allocation offset + size overflows")?;
+    let fits_free = free_regions.iter().any(|r| {
+        offset_bytes >= r.offset_bytes
+            && r.offset_bytes
+                .checked_add(r.size_bytes)
+                .is_some_and(|r_end| alloc_end <= r_end)
+    });
+    if !fits_free {
+        return Err("dual-boot allocation does not fit inside an unallocated free region");
+    }
+    Ok(alloc_end)
 }
 
 fn short_label_suffix(plan_hash: &[u8; 32]) -> String {
@@ -561,21 +658,15 @@ pub fn validate_plan_invariants(
                         let ufs_boot_offset = esp_offset + esp_size;
                         let ufs_boot_size = BIOS_UFS_BOOT_BYTES;
                         let slots_start = ufs_boot_offset + ufs_boot_size;
-                        let avail = usable_end
-                            .saturating_sub(slots_start)
-                            .saturating_sub(backing_bytes);
-                        let cap = 16 * 1024 * 1024 * 1024_u64;
-                        let slot_size = align_down(avail / 4, ALIGNMENT_BYTES)
-                            .max(MIN_ROOT_BYTES)
-                            .min(cap);
-                        let data_size = avail.saturating_sub(slot_size.saturating_mul(2));
-                        if avail < MIN_ROOT_BYTES.saturating_mul(3) || data_size < MIN_ROOT_BYTES {
-                            errors.push(format!(
-                                "insufficient space for A/B Tessera roots + /var data ({} bytes available, {} required)",
-                                avail,
-                                MIN_ROOT_BYTES.saturating_mul(3)
-                            ));
-                        } else {
+                        match compute_guided_uefi_ab_sizes(usable_end, slots_start, backing_bytes) {
+                            Err(avail) => {
+                                errors.push(format!(
+                                    "insufficient space for A/B Tessera roots + /var data ({} bytes available, {} required)",
+                                    avail,
+                                    MIN_ROOT_BYTES.saturating_mul(3)
+                                ));
+                            }
+                            Ok((_, slot_size, data_size)) => {
                             let ra_lbl = format!("atrium-root-a-{suffix}");
                             let rb_lbl = format!("atrium-root-b-{suffix}");
                             let b_lbl = format!("atrium-boot-{suffix}");
@@ -628,6 +719,7 @@ pub fn validate_plan_invariants(
                                     size_bytes: backing_bytes,
                                     existing_dev: None,
                                 });
+                            }
                             }
                         }
                     }
@@ -833,15 +925,9 @@ pub fn validate_plan_invariants(
                     size_bytes
                 ));
             }
-            let alloc_end = offset_bytes.saturating_add(*size_bytes);
-            let fits_free = disk.free_regions.iter().any(|r| {
-                *offset_bytes >= r.offset_bytes
-                    && alloc_end <= r.offset_bytes.saturating_add(r.size_bytes)
-            });
-            if !fits_free {
-                errors.push(
-                    "dual-boot allocation does not fit inside an unallocated free region".into(),
-                );
+            if let Err(msg) = check_dual_boot_free_fit(*offset_bytes, *size_bytes, &disk.free_regions)
+            {
+                errors.push(msg.into());
             }
             for p in &disk.partitions {
                 if ranges_overlap(*offset_bytes, *size_bytes, p.offset_bytes, p.size_bytes) {
@@ -884,7 +970,7 @@ pub fn validate_plan_invariants(
                 layout_preview.push(PlannedPartition {
                     role: PlannedPartitionRole::ZramBackingGeli,
                     label: Some(format!("atrium-zram-{suffix}")),
-                    offset_bytes: *offset_bytes + root_size,
+                    offset_bytes: offset_bytes.saturating_add(root_size),
                     size_bytes: backing_bytes,
                     existing_dev: None,
                 });
@@ -1809,5 +1895,255 @@ mod tests {
             64 * gib,
             None
         ));
+    }
+
+    #[test]
+    fn dual_boot_overflowing_offset_plus_size_is_rejected_without_panic() {
+        let id = sample_identity("nda0", 128, 512);
+        let disk = DiskInfo {
+            identity: id.clone(),
+            table_kind: PartitionTableKind::Gpt,
+            partitions: vec![PartitionInfo {
+                index: 1,
+                dev_node: "nda0p1".into(),
+                label: Some("EFI".into()),
+                part_type: "efi".into(),
+                offset_bytes: ALIGNMENT_BYTES,
+                size_bytes: 260 * 1024 * 1024,
+                detected_os: DetectedOs::EfiSystemPartition {
+                    has_microsoft_boot: true,
+                    has_atrium_boot: false,
+                    has_freebsd_boot: false,
+                    free_bytes: Some(128 * 1024 * 1024),
+                },
+                mounted_at: None,
+                active_swap: false,
+            }],
+            free_regions: vec![FreeRegion {
+                offset_bytes: 0,
+                size_bytes: u64::MAX,
+            }],
+            blocked_reason: None,
+            is_removable: false,
+        };
+        let aligned_near_max = align_down(u64::MAX, ALIGNMENT_BYTES);
+        let plan = InstallPlan {
+            target_disk: id,
+            strategy: PartitionStrategy::DualBootAlongside {
+                existing_esp_dev: "nda0p1".into(),
+                offset_bytes: aligned_near_max,
+                size_bytes: 16 * 1024 * 1024 * 1024,
+                preserve_boot_order: true,
+                boot_next_once: true,
+            },
+            account: sample_account(),
+            enable_gpu_trial: false,
+            zram_geli_backing_bytes: Some(512 * 1024 * 1024),
+            payload_source: None,
+            enable_ab_roots: false,
+            fde: None,
+        };
+        let v = validate_plan_invariants(&plan, &disk, &uefi_fw());
+        assert!(!v.valid);
+        assert!(v.errors.iter().any(|e| e.contains("overflows")));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::{default_enable_ab_roots_for_disk, FreeRegion};
+
+    #[kani::proof]
+    fn prove_align_and_overlap_no_panic() {
+        let v: u64 = kani::any();
+        let d = align_down(v, ALIGNMENT_BYTES);
+        assert!(d <= v && d % ALIGNMENT_BYTES == 0);
+        if let Some(u) = align_up(v, ALIGNMENT_BYTES) {
+            assert!(u >= v && u % ALIGNMENT_BYTES == 0);
+        }
+
+        let a_start: u64 = kani::any();
+        let a_size: u64 = kani::any();
+        let b_start: u64 = kani::any();
+        let b_size: u64 = kani::any();
+        assert_eq!(
+            ranges_overlap(a_start, a_size, b_start, b_size),
+            ranges_overlap(b_start, b_size, a_start, a_size)
+        );
+
+        let ab_uefi = default_enable_ab_roots_for_disk(BootLayout::UefiGpt, v, Some(a_size));
+        if ab_uefi {
+            assert!(v >= crate::MIN_AB_ROOTS_DISK_BYTES);
+        }
+        assert!(!default_enable_ab_roots_for_disk(BootLayout::BiosMbr, v, None));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_dev_node_validator_no_panic() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            let dev_ok = check_dev_node(s).is_ok();
+            if is_supported_disk_node(s) {
+                assert!(dev_ok);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_part_dev_node_validator_no_panic() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            if check_part_dev_node(s).is_ok() {
+                assert!(!s.is_empty() && s.len() <= 40);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_username_validator_no_panic() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            if check_username(s).is_ok() {
+                assert!(!s.is_empty() && s.len() <= 32);
+                assert!(s.as_bytes()[0].is_ascii_lowercase());
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_persona_and_color_validators_no_panic() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            if check_persona_name(s).is_ok() {
+                assert!(!s.is_empty() && s.len() <= 32);
+                assert!(s != "personal" && s != "portal" && s != "vpn");
+            }
+            let _ = is_persona_color(s);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_hostname_validator_no_panic() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            if check_hostname(s).is_ok() {
+                assert!(!s.is_empty() && s.len() <= 63);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_gpt_label_and_full_name_no_panic() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            if check_gpt_label(s).is_ok() {
+                assert!(!s.is_empty() && s.len() <= 36);
+                assert!(s.as_bytes()[0].is_ascii_alphanumeric());
+            }
+            if check_full_name(s).is_ok() {
+                assert!(s.len() <= 128);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_timezone_validator_no_panic() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            if check_timezone(s).is_ok() {
+                assert!(!s.is_empty());
+                assert!(!s.as_bytes().windows(2).any(|w| w == b".." || w == b"//"));
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_keymap_and_payload_path_no_panic() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            if check_keymap(s).is_ok() {
+                assert!(!s.is_empty() && !s.starts_with('.') && !s.starts_with('-'));
+            }
+            if check_payload_path(s).is_ok() {
+                assert!(s.starts_with('/'));
+                assert!(!s.as_bytes().windows(2).any(|w| w == b".." || w == b"//"));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_guided_erase_layout_arithmetic() {
+        let disk_size: u64 = kani::any();
+        let backing_bytes: u64 = kani::any();
+        let usable_end = align_down(disk_size.saturating_sub(ALIGNMENT_BYTES), ALIGNMENT_BYTES);
+        let slots_start = ALIGNMENT_BYTES + MIN_ESP_NEW_BYTES + BIOS_UFS_BOOT_BYTES;
+
+        if let Ok((avail, slot_size, data_size)) =
+            compute_guided_uefi_ab_sizes(usable_end, slots_start, backing_bytes)
+        {
+            assert!(avail >= MIN_ROOT_BYTES * 3);
+            assert!(slot_size >= MIN_ROOT_BYTES);
+            assert!(slot_size <= 16 * 1024 * 1024 * 1024);
+            assert_eq!(slot_size % ALIGNMENT_BYTES, 0);
+            assert!(data_size >= MIN_ROOT_BYTES);
+            let total_slots = slot_size.checked_mul(2).and_then(|s| s.checked_add(data_size));
+            assert_eq!(total_slots, Some(avail));
+            let end = slots_start.checked_add(avail).and_then(|e| e.checked_add(backing_bytes));
+            assert!(end.is_some_and(|e| e <= usable_end && e <= disk_size));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_dual_boot_bounds_and_overflow() {
+        let offset_bytes: u64 = kani::any();
+        let size_bytes: u64 = kani::any();
+        let free_off: u64 = kani::any();
+        let free_sz: u64 = kani::any();
+        let regions = [FreeRegion {
+            offset_bytes: free_off,
+            size_bytes: free_sz,
+        }];
+
+        match check_dual_boot_free_fit(offset_bytes, size_bytes, &regions) {
+            Ok(alloc_end) => {
+                assert_eq!(offset_bytes.checked_add(size_bytes), Some(alloc_end));
+                assert!(offset_bytes >= free_off);
+                let free_end = free_off.checked_add(free_sz);
+                assert!(free_end.is_some_and(|e| alloc_end <= e));
+            }
+            Err(_) => {
+                let valid_fit = offset_bytes.checked_add(size_bytes).is_some_and(|end| {
+                    offset_bytes >= free_off
+                        && free_off.checked_add(free_sz).is_some_and(|r_end| end <= r_end)
+                });
+                assert!(!valid_fit);
+            }
+        }
     }
 }

@@ -27,3 +27,6 @@ vinculum-hid-wire = { path = "../vinculum/vinculum-hid-wire" }
 
 [target.'cfg(target_os = "freebsd")'.dependencies]
 atrium-devevents = { path = "../atrium-devevents" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -402,6 +402,7 @@ impl Tunnel {
                 if now.saturating_sub(h.first_at) >= REKEY_ATTEMPT_TIME {
                     self.handshake = None;
                     self.queue.clear();
+                    self.data_sent_unanswered = None;
                     out.push(Action::Event(Event::HandshakeGaveUp));
                 } else {
                     self.initiate(now, &mut out);

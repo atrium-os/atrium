@@ -85,3 +85,57 @@ mod tests {
         assert_eq!(padded_password("0123456789abcdefg").len(), 32);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_ttls_avp_parse_no_panic_and_bounds() {
+        let buf: [u8; 24] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
+        if let Some(avps) = parse(&buf[..n]) {
+            assert!(avps.len() <= n / 8);
+            for a in &avps {
+                let hdr = if a.vendor != 0 { 12 } else { 8 };
+                assert!(hdr + a.data.len() <= n);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_ttls_avp_put_roundtrip() {
+        let b0: u8 = kani::any();
+        let data = [b0];
+        let n: usize = kani::any();
+        kani::assume(n <= data.len());
+
+        let mut out = Vec::new();
+        put(&mut out, MICROSOFT, MS_CHAP_CHALLENGE, &data[..n]);
+        assert_eq!(out.len() % 4, 0);
+        let parsed = parse(&out).expect("put AVP must parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].vendor, MICROSOFT);
+        assert_eq!(parsed[0].code, MS_CHAP_CHALLENGE);
+        assert!(parsed[0].mandatory);
+        assert_eq!(parsed[0].data, &data[..n]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(36)]
+    fn prove_ttls_padded_password_aligned() {
+        let raw = [b'a'; 17];
+        let lens = [0usize, 1, 15, 16, 17];
+        let idx: usize = kani::any();
+        kani::assume(idx < lens.len());
+        let n = lens[idx];
+        // SAFETY: every byte in raw[..n] is ASCII b'a'.
+        let pw = unsafe { std::str::from_utf8_unchecked(&raw[..n]) };
+        let padded = padded_password(pw);
+        assert!(padded.len() >= 16);
+        assert_eq!(padded.len() % 16, 0);
+    }
+}

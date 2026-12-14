@@ -56,9 +56,18 @@ impl Seen {
 /// Whether `name` is `domain` or a name under it (case-insensitive, no
 /// wildcards: a server proves one name).
 pub fn name_matches(name: &str, domain: &str) -> bool {
-    let name = name.trim_end_matches('.');
-    let domain = domain.trim_end_matches('.');
-    if domain.is_empty() || name.starts_with("*.") {
+    if name.as_bytes().contains(&b'*') || domain.as_bytes().contains(&b'*') {
+        return false;
+    }
+    fn trim_dots(mut s: &str) -> &str {
+        while let Some(rest) = s.strip_suffix('.') {
+            s = rest;
+        }
+        s
+    }
+    let name = trim_dots(name);
+    let domain = trim_dots(domain);
+    if domain.is_empty() || name.is_empty() {
         return false;
     }
     if name.eq_ignore_ascii_case(domain) {
@@ -233,6 +242,13 @@ impl Frames {
             *self = Frames::default();
             return Ok(In::Start);
         }
+        if self.sending() {
+            return if flags & (LENGTH | MORE) == 0 && rest.is_empty() && self.rx.is_empty() {
+                Ok(In::Ack)
+            } else {
+                Err(Bad::Inconsistent)
+            };
+        }
         if flags & LENGTH != 0 {
             let l: [u8; 4] = rest.get(..4).ok_or(Bad::Short)?.try_into().unwrap();
             let l = u32::from_be_bytes(l) as usize;
@@ -247,9 +263,6 @@ impl Frames {
             rest = &rest[4..];
         }
         if rest.is_empty() && flags & MORE == 0 && self.rx.is_empty() {
-            return if self.sending() { Ok(In::Ack) } else { Err(Bad::Inconsistent) };
-        }
-        if self.sending() {
             return Err(Bad::Inconsistent);
         }
         self.rx.extend_from_slice(rest);
@@ -316,6 +329,10 @@ mod tests {
         assert!(!name_matches("corp.example.evil", "corp.example"));
         assert!(!name_matches("*.corp.example", "corp.example"));
         assert!(!name_matches("radius.corp.example", ""));
+        // Positive control: trailing dot trimming must not turn "*." into a match against "*".
+        assert!(!name_matches("*.", "*"));
+        assert!(!name_matches("*.", "*."));
+        assert!(!name_matches(".", "."));
     }
 
     #[test]
@@ -349,5 +366,120 @@ mod tests {
         assert_eq!(Frames::default().take(&[0]), Err(Bad::Inconsistent), "an ack of nothing");
         assert_eq!(Frames::default().take(&[]), Err(Bad::Short));
         assert_eq!(Frames::default().take(&[START | 1]), Ok(In::Start));
+
+        // Positive control: an Ack with LENGTH while sending must be rejected and must not poison rx_total.
+        let mut f = Frames::default();
+        f.queue(vec![1u8; FRAGMENT + 10]);
+        let _ = f.next(0);
+        assert!(f.sending());
+        assert_eq!(f.take(&[LENGTH, 0, 0, 0, 0]), Err(Bad::Inconsistent));
+        assert_eq!(f.take(&[0]), Ok(In::Ack));
+        let _ = f.next(0);
+        assert!(!f.sending());
+        assert_eq!(f.take(&[LENGTH, 0, 0, 0, 2, 0xaa, 0xbb]), Ok(In::Message(vec![0xaa, 0xbb])));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn prove_tls_frames_take_no_panic_and_bounded() {
+        let mut rx = Frames::default();
+        let a: [u8; 10] = kani::any();
+        let na: usize = kani::any();
+        kani::assume(na <= a.len());
+        let r1 = rx.take(&a[..na]);
+        if let Ok(In::Partial) = r1 {
+            assert!(rx.rx.len() <= REASSEMBLY_MAX);
+            let b: [u8; 10] = kani::any();
+            let nb: usize = kani::any();
+            kani::assume(nb <= b.len());
+            if let Ok(In::Message(m)) = rx.take(&b[..nb]) {
+                assert!(m.len() <= REASSEMBLY_MAX);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_tls_frames_ack_does_not_poison_rx_total() {
+        let mut f = Frames::default();
+        f.queue(vec![0x42u8; FRAGMENT + 4]);
+        let frag1 = f.next(0);
+        assert!(frag1.len() <= FRAGMENT + 5);
+        assert!(f.sending());
+
+        let pkt: [u8; 8] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= pkt.len());
+        let res = f.take(&pkt[..n]);
+        if res == Ok(In::Ack) {
+            assert!(n == 1 && (pkt[0] & (START | LENGTH | MORE)) == 0);
+            assert!(f.rx_total.is_none());
+            let frag2 = f.next(0);
+            assert!(!frag2.is_empty());
+            assert!(!f.sending());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_tls_frames_roundtrip() {
+        let payload: [u8; 2] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= payload.len());
+        let ver: u8 = kani::any();
+        kani::assume((ver & (LENGTH | MORE | START)) == 0);
+
+        let mut tx = Frames::default();
+        tx.queue(payload[..len].to_vec());
+        let frag = tx.next(ver);
+        assert!(!tx.sending());
+        assert_eq!(tx.tx_off, 0);
+        assert!(frag.len() <= FRAGMENT + 5);
+
+        let mut rx = Frames::default();
+        if len == 0 {
+            assert_eq!(frag, vec![ver]);
+            assert_eq!(rx.take(&frag), Err(Bad::Inconsistent));
+        } else {
+            assert_eq!(rx.take(&frag), Ok(In::Message(payload[..len].to_vec())));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_tls_name_matches_no_panic_and_fail_closed() {
+        let n_raw: [u8; 3] = kani::any();
+        let n_len: usize = kani::any();
+        kani::assume(n_len <= n_raw.len());
+        for &b in &n_raw[..n_len] {
+            kani::assume(b < 0x80);
+        }
+        let d_raw: [u8; 3] = kani::any();
+        let d_len: usize = kani::any();
+        kani::assume(d_len <= d_raw.len());
+        for &b in &d_raw[..d_len] {
+            kani::assume(b < 0x80);
+        }
+
+        // SAFETY: every byte in both slices is ASCII (< 0x80).
+        let (name, domain) = unsafe {
+            (
+                std::str::from_utf8_unchecked(&n_raw[..n_len]),
+                std::str::from_utf8_unchecked(&d_raw[..d_len]),
+            )
+        };
+        let matched = name_matches(name, domain);
+        if domain.as_bytes().iter().all(|&b| b == b'.')
+            || name.as_bytes().iter().all(|&b| b == b'.')
+            || name.as_bytes().contains(&b'*')
+            || domain.as_bytes().contains(&b'*')
+        {
+            assert!(!matched);
+        }
     }
 }

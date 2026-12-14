@@ -532,3 +532,76 @@ pub fn reply<T: Serialize>(r: Result<T, (u8, String)>) -> Vec<u8> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_phase_and_alert_basics() {
+        assert!(Phase::Done.ended());
+        assert!(!Phase::Printing.ended());
+        let (title, _) = Alert::OutOfPaper.words("deskjet");
+        assert!(title.contains("deskjet"));
+        let ok = reply::<u64>(Ok(42));
+        assert_eq!(ok[0], status::OK);
+        let err = reply::<u64>(Err((status::MALFORMED, "bad".into())));
+        assert_eq!(err[0], status::MALFORMED);
+        assert_eq!(Print::new(1, "doc").copies, 1);
+        assert_eq!(Layout::new("iso_a4_210x297mm").per_sheet, 1);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_print_reply_phase_and_alert_no_panic() {
+        let phase = match kani::any::<u8>() % 8 {
+            0 => Phase::Pending,
+            1 => Phase::Preparing,
+            2 => Phase::Sending,
+            3 => Phase::Printing,
+            4 => Phase::Done,
+            5 => Phase::Cancelled,
+            6 => Phase::Failed,
+            _ => Phase::Held,
+        };
+        assert_eq!(
+            phase.ended(),
+            matches!(phase, Phase::Done | Phase::Cancelled | Phase::Failed)
+        );
+
+        let ok_bytes = reply::<u32>(Ok(kani::any()));
+        assert_eq!(ok_bytes[0], status::OK);
+        let st: u8 = kani::any();
+        kani::assume(st != status::OK);
+        let err_bytes = reply::<u32>(Err((st, String::new())));
+        assert_eq!(err_bytes[0], st);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_print_and_browse_wire_bounds_no_panic() {
+        let buf: [u8; 10] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let _ = postcard::take_from_bytes::<Share>(&buf[..len]);
+        let _ = postcard::take_from_bytes::<Scale>(&buf[..len]);
+        let _ = postcard::take_from_bytes::<crate::browse::Req>(&buf[..len]);
+
+        let printer: u32 = kani::any();
+        let p = Print::new(printer, "doc");
+        assert_eq!(p.printer, printer);
+        assert_eq!(p.copies, 1);
+        assert_eq!(p.per_sheet, 1);
+
+        let l = Layout::new("iso_a4_210x297mm");
+        assert_eq!(l.per_sheet, 1);
+        assert!(crate::frame::DATA_CHUNK <= crate::frame::MAX_FRAME);
+        assert!(MAX_PREVIEWS > 0 && MAX_PREVIEW > 0);
+    }
+}

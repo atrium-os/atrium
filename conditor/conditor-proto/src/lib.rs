@@ -123,12 +123,23 @@ pub struct ProtoError {
     pub message: String,
 }
 
+/// Return the largest UTF-8 character boundary `<= max_bytes` in `s`.
+pub(crate) fn truncate_utf8_end(s: &str, max_bytes: usize) -> usize {
+    if s.len() <= max_bytes {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
 impl ProtoError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         let mut msg = message.into();
-        if msg.len() > MAX_LOG_LINE_LEN {
-            msg.truncate(MAX_LOG_LINE_LEN);
-        }
+        let end = truncate_utf8_end(&msg, MAX_LOG_LINE_LEN);
+        msg.truncate(end);
         Self { code, message: msg }
     }
 }

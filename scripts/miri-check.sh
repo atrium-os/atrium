@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 37
+gate_begin miri 47
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -309,5 +309,45 @@ run_miri_crate "portcullis-peer-state-machine" "$REPO_ROOT/portcullis" "-Zmiri-d
 # 37. opifex-catalog-state-machine: fast CAS & Merkle catalog tamper/recovery smoke test.
 run_miri_crate "opifex-catalog-state-machine" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
     -p opifex-catalog --test state_machine -- miri_smoke
+
+# 38. aura-eap (--lib): pure-Rust EAP/EAPOL/PEAP/TTLS/MSCHAPv2 framing & state tests.
+run_miri_crate "aura-eap" "$REPO_ROOT/aura" "" \
+    -p aura-eap --lib
+
+# 39. atrium-links (--lib): pure-Rust URL/scheme classification and VPN boundary tests.
+run_miri_crate "atrium-links" "$REPO_ROOT/atrium-links" "" \
+    --lib
+
+# 40. conditor-proto (--lib): pure-Rust installer plan & UTF-8 framing tests.
+run_miri_crate "conditor-proto" "$REPO_ROOT/conditor" "" \
+    -p conditor-proto --lib
+
+# 41. prelum-proto (--lib): print broker framing & trailing-byte tests (skips 1 MiB frames loop).
+run_miri_crate "prelum-proto" "$REPO_ROOT/prelum" "" \
+    -p prelum-proto --lib -- --skip frame::tests::frames
+
+# 42. forum-ctl (--lib): window-manager control frame cap & codec tests.
+run_miri_crate "forum-ctl" "$REPO_ROOT/forum-ctl" "" \
+    --lib
+
+# 43. tactus (--lib): HID report descriptor, PS/2, touch/pad, and wire framing tests.
+run_miri_crate "tactus" "$REPO_ROOT/tactus" "" \
+    --lib
+
+# 44. mail-schema (--lib): mail wire schema & verified-domain validation tests.
+run_miri_crate "mail-schema" "$REPO_ROOT/mail/mail-schema" "" \
+    --lib
+
+# 45. atrium-icon (--lib): 24x24 icon bounds & CSS/SVG sanitizer tests.
+run_miri_crate "atrium-icon" "$REPO_ROOT/sdk" "" \
+    -p atrium-icon --lib
+
+# 46. crypta-wg-state-machine: fast Noise/AEAD/replay/decapsulate smoke test.
+run_miri_crate "crypta-wg-state-machine" "$REPO_ROOT/crypta/crypta-wg" "" \
+    --test state_machine -- miri_smoke
+
+# 47. atrium-calendar-state-machine: fast Fasti reminder/receipt/reload smoke test.
+run_miri_crate "atrium-calendar-state-machine" "$REPO_ROOT/atrium-calendar" "-Zmiri-disable-isolation" \
+    --no-default-features --test state_machine -- miri_smoke
 
 gate_end

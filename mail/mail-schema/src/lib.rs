@@ -552,12 +552,117 @@ fn addresses(list: &[Address], c: &Caps) -> Result<(), Lie> {
     Ok(())
 }
 
+fn check_part_body(body: (u64, u64), raw_len: u64) -> Result<(), Lie> {
+    if body.0 > body.1 || body.1 > raw_len {
+        return Err(Lie("part outside the message"));
+    }
+    Ok(())
+}
+
+fn ascii_lower_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| x.to_ascii_lowercase() == y)
+}
+
+fn check_verified_domain(from: &[Address], domain: &str) -> Result<(), Lie> {
+    if domain.is_empty() || domain.starts_with('.') || domain.ends_with('.') {
+        return Err(Lie("verified domain is not From's"));
+    }
+    // Verified means aligned with From: the domain must be From's or its parent.
+    let db = domain.as_bytes();
+    let aligned = from
+        .first()
+        .and_then(|a| {
+            let ab = a.addr.as_bytes();
+            ab.iter().rposition(|&b| b == b'@').map(|at| &ab[at + 1..])
+        })
+        .is_some_and(|fb| {
+            ascii_lower_eq(fb, db)
+                || (fb.len() > db.len()
+                    && fb[fb.len() - db.len() - 1] == b'.'
+                    && ascii_lower_eq(&fb[fb.len() - db.len()..], db))
+        });
+    if !aligned {
+        return Err(Lie("verified domain is not From's"));
+    }
+    Ok(())
+}
+
+fn check_oaep_keys(keys: &[OaepKey]) -> Result<(), Lie> {
+    if keys.len() > MY_CERTS_MAX
+        || keys.iter().any(|k| {
+            k.cert as usize >= MY_CERTS_MAX
+                || !matches!(k.key_bytes, 16 | 32)
+                || !matches!(k.wrapped.len(), 256 | 384 | 512)
+        })
+        || keys.windows(2).any(|pair| pair[0].cert >= pair[1].cert)
+    {
+        return Err(Lie("OAEP wrapped keys"));
+    }
+    Ok(())
+}
+
+fn check_key_for(which: Option<&(u32, Vec<u8>)>) -> Result<(), Lie> {
+    if let Some((i, w)) = which {
+        if *i as usize >= MY_CERTS_MAX || w.is_empty() || w.len() > WRAPPED_KEY_MAX {
+            return Err(Lie("wrapped key"));
+        }
+    }
+    Ok(())
+}
+
+fn check_attachment_bytes(bytes_len: usize, text_len: Option<usize>, raw_len: u64) -> Result<(), Lie> {
+    if bytes_len as u64 > raw_len {
+        return Err(Lie("attachment larger than its message"));
+    }
+    if text_len.is_some_and(|len| len > ATTACHMENT_TEXT_MAX) {
+        return Err(Lie("attachment text too long"));
+    }
+    Ok(())
+}
+
+fn check_scheduling_part(bytes_len: usize, raw_len: u64, scope: Option<&str>) -> Result<(), Lie> {
+    if bytes_len > 4 << 20
+        || bytes_len as u64 > raw_len
+        || scope.is_some_and(|s| s.len() > 1024 || !s.is_ascii() || s.bytes().any(|b| b.is_ascii_control()))
+    {
+        return Err(Lie("invalid scheduling part"));
+    }
+    Ok(())
+}
+
+fn check_attachment_meta(a: &Attachment, c: &Caps, raw_len: u64, has_part: bool) -> Result<(), Lie> {
+    short(&a.name, c, "attachment name")?;
+    short(&a.content_type, c, "attachment type")?;
+    if a.name.is_empty() || a.name.contains(['/', '\\']) || a.name == ".." {
+        return Err(Lie("attachment name with a path"));
+    }
+    if a.head.len() > ATTACHMENT_HEAD || a.head.len() as u64 > a.size {
+        return Err(Lie("attachment head"));
+    }
+    if a.size > raw_len {
+        return Err(Lie("attachment larger than its message"));
+    }
+    match &a.which {
+        Which::Part(_) => {
+            if !has_part {
+                return Err(Lie("attachment for no part"));
+            }
+        }
+        Which::Unpacked(n) => {
+            if *n as usize >= c.attachments {
+                return Err(Lie("unpacked index"));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Summary {
     /// `raw_len`: the length of the message the engine sent, so part ranges
     /// can be checked against it.
     pub fn check(&self, c: &Caps, raw_len: u64) -> Result<(), Lie> {
         for s in [&self.subject].into_iter().chain(&self.message_id).chain(&self.list_id) { short(s, c, "header")? }
-        if self.in_reply_to.len() + self.references.len() > c.ids { return Err(Lie("too many message ids")) }
+        if self.in_reply_to.len().saturating_add(self.references.len()) > c.ids { return Err(Lie("too many message ids")) }
         for s in self.in_reply_to.iter().chain(&self.references) { short(s, c, "message id")? }
         if self.list_unsubscribe.len() > 8 { return Err(Lie("too many unsubscribe targets")) }
         for u in &self.list_unsubscribe { if u.len() > c.url { return Err(Lie("unsubscribe target")) } }
@@ -569,15 +674,13 @@ impl Summary {
             short(&p.content_type, c, "content type")?;
             if let Some(f) = &p.filename { short(f, c, "filename")?; if f.contains(['/', '\\']) || f == ".." { return Err(Lie("filename with a path")) } }
             if let Some(i) = &p.content_id { short(i, c, "content id")? }
-            if p.body.0 > p.body.1 || p.body.1 > raw_len { return Err(Lie("part outside the message")) }
+            check_part_body(p.body, raw_len)?;
         }
         if self.text.as_ref().is_some_and(|t| t.len() > c.text) { return Err(Lie("text too long")) }
         if self.preview.len() > c.preview { return Err(Lie("preview too long")) }
         if let SenderCheck::Verified { domain, .. } = &self.sender_check {
             short(domain, c, "verified domain")?;
-            // Verified means aligned with From: the domain must be From's or its parent.
-            let from = self.from.first().and_then(|a| a.addr.rsplit_once('@')).map(|(_, d)| d.to_ascii_lowercase());
-            if !from.is_some_and(|f| f == *domain || f.ends_with(&format!(".{domain}"))) { return Err(Lie("verified domain is not From's")) }
+            check_verified_domain(&self.from, domain)?;
         }
         if let Some(m) = &self.smime {
             if m.issuers.len() > 8 { return Err(Lie("too many issuers")) }
@@ -630,7 +733,7 @@ impl Opened {
                 let own = d.resources.iter().any(|r| r.id == *id && matches!(r.source, Source::Cid(_) | Source::Data(_)));
                 if !own { return Err(Lie("picture for no inline resource")) }
                 if b.len() > PICTURE_BYTES_MAX || b.len() as u64 > raw_len { return Err(Lie("picture too large")) }
-                total += b.len();
+                total = total.saturating_add(b.len());
             }
             if total > PICTURES_BYTES_MAX { return Err(Lie("pictures too large")) }
             if d.links.len() > LINKS_MAX { return Err(Lie("too many links")) }
@@ -654,15 +757,8 @@ impl Opened {
         }
         if self.attachments.len() > c.attachments { return Err(Lie("too many attachments")) }
         for a in &self.attachments {
-            short(&a.name, c, "attachment name")?;
-            short(&a.content_type, c, "attachment type")?;
-            if a.name.is_empty() || a.name.contains(['/', '\\']) || a.name == ".." { return Err(Lie("attachment name with a path")) }
-            if a.head.len() > ATTACHMENT_HEAD || a.head.len() as u64 > a.size { return Err(Lie("attachment head")) }
-            if a.size > raw_len { return Err(Lie("attachment larger than its message")) }
-            match &a.which {
-                Which::Part(p) => if !self.summary.parts.iter().any(|q| q.path == *p) { return Err(Lie("attachment for no part")) },
-                Which::Unpacked(n) => if *n as usize >= c.attachments { return Err(Lie("unpacked index")) },
-            }
+            let has_part = matches!(&a.which, Which::Part(p) if self.summary.parts.iter().any(|q| q.path == *p));
+            check_attachment_meta(a, c, raw_len, has_part)?;
         }
         Ok(())
     }
@@ -695,16 +791,31 @@ pub fn dmarc_strict(record: &str) -> Option<bool> {
     modes.next().is_none().then_some(strict)
 }
 
+fn dns_label_ok(l: &[u8]) -> bool {
+    !l.is_empty() && l.len() <= 63 && l.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Is `name` a lookup the jail may ask for? (`<sel>._domainkey.<domain>` or
 /// `_dmarc.<domain>`, each label a DNS label.)
 pub fn query_allowed(name: &str) -> bool {
     if name.len() > 253 { return false }
-    let labels: Vec<&str> = name.split('.').collect();
-    let label_ok = |l: &str| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !labels.iter().all(|l| label_ok(l)) { return false }
-    let domain_after = |i: usize| labels.len() >= i + 2; // at least "x.tld"
-    if labels[0].eq_ignore_ascii_case("_dmarc") { return domain_after(1) }
-    labels.iter().position(|l| l.eq_ignore_ascii_case("_domainkey")).is_some_and(|i| i >= 1 && domain_after(i + 1))
+    let mut count = 0usize;
+    let mut is_dmarc = false;
+    let mut dk_pos: Option<usize> = None;
+    for l in name.as_bytes().split(|&b| b == b'.') {
+        if !dns_label_ok(l) { return false }
+        if count == 0 && l.eq_ignore_ascii_case(b"_dmarc") {
+            is_dmarc = true;
+        }
+        if dk_pos.is_none() && l.eq_ignore_ascii_case(b"_domainkey") {
+            dk_pos = Some(count);
+        }
+        count += 1;
+    }
+    if is_dmarc {
+        return count >= 3;
+    }
+    dk_pos.is_some_and(|i| i >= 1 && count >= i + 3)
 }
 
 impl FromJail {
@@ -722,29 +833,13 @@ impl FromJail {
             }
             FromJail::IndividualUpdate { proposal: Some(p), .. } if p.len() > 4096 => Err(Lie("oversized meeting update")),
             FromJail::SchedulingPart { result: Ok((bytes, scope)), .. } => {
-                if bytes.len() > 4 << 20 || bytes.len() as u64 > raw_len || scope.as_ref().is_some_and(|s| s.len()>1024 || !s.is_ascii() || s.bytes().any(|b| b.is_ascii_control())) {
-                    return Err(Lie("invalid scheduling part"));
-                }
-                Ok(())
+                check_scheduling_part(bytes.len(), raw_len, scope.as_deref())
             }
             FromJail::Attachment { result: Ok(a), .. } => {
-                if a.bytes.len() as u64 > raw_len { return Err(Lie("attachment larger than its message")) }
-                if a.text.as_ref().is_some_and(|t| t.len() > ATTACHMENT_TEXT_MAX) { return Err(Lie("attachment text too long")) }
-                Ok(())
+                check_attachment_bytes(a.bytes.len(), a.text.as_ref().map(|t| t.len()), raw_len)
             }
-            FromJail::KeyFor { which: Some((i, w)), .. } => {
-                if *i as usize >= MY_CERTS_MAX || w.is_empty() || w.len() > WRAPPED_KEY_MAX { return Err(Lie("wrapped key")) }
-                Ok(())
-            }
-            FromJail::KeyForOaep { keys, .. } => {
-                if keys.len() > MY_CERTS_MAX || keys.iter().any(|k|
-                    k.cert as usize >= MY_CERTS_MAX || !matches!(k.key_bytes, 16 | 32)
-                    || !matches!(k.wrapped.len(), 256 | 384 | 512)
-                ) || keys.windows(2).any(|pair| pair[0].cert >= pair[1].cert) {
-                    return Err(Lie("OAEP wrapped keys"));
-                }
-                Ok(())
-            }
+            FromJail::KeyFor { which, .. } => check_key_for(which.as_ref()),
+            FromJail::KeyForOaep { keys, .. } => check_oaep_keys(keys),
             _ => Ok(()),
         }
     }
@@ -819,5 +914,138 @@ mod tests {
         assert!(o.check(&c, 100).is_err());
         o.document.as_mut().unwrap().pictures = vec![("mail-res:0".into(), vec![1; 101])];
         assert_eq!(o.check(&c, 100), Err(Lie("picture too large")));
+    }
+
+    #[test]
+    fn verified_domain_cannot_be_empty_or_dot_edged() {
+        let c = Caps::default();
+        let make = |addr: &str, domain: &str| Summary {
+            from: vec![Address { name: String::new(), addr: addr.into(), name_looks_like_address: false }],
+            sender_check: SenderCheck::Verified { domain: domain.into(), by_provider: false },
+            ..Default::default()
+        };
+        assert!(make("user@", "").check(&c, 100).is_err());
+        assert!(make("user@example.com.", "").check(&c, 100).is_err());
+        assert!(make("user@example.com..", ".").check(&c, 100).is_err());
+        assert!(make("user@a..example.com", ".example.com").check(&c, 100).is_err());
+        assert_eq!(make("user@sub.example.com", "example.com").check(&c, 100), Ok(()));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_query_allowed_label_and_length_caps() {
+        let ch: u8 = kani::any();
+        let expected = ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_';
+        assert_eq!(dns_label_ok(&[ch]), expected);
+        assert!(!dns_label_ok(&[]));
+
+        let over = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(over.len(), 254);
+        assert!(!query_allowed(over));
+
+        let kind: u8 = kani::any();
+        kani::assume(kind < 6);
+        match kind {
+            0 => { assert!(!query_allowed("")); }
+            1 => { assert!(!query_allowed("_dmarc.tld")); }
+            2 => { assert!(!query_allowed("_domainkey.x.tld")); }
+            3 => { assert!(!query_allowed("s._domainkey.tld")); }
+            4 => { assert!(query_allowed("_dmarc.x.tld")); }
+            _ => { assert!(query_allowed("s._domainkey.x.tld")); }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_dns_budget_caps() {
+        let mut budget = DnsBudget::default();
+        for _ in 0..MAX_DMARC_QUERIES_PER_MESSAGE {
+            assert!(budget.take("_dmarc.a"));
+        }
+        assert!(!budget.take("_dmarc.a"));
+        for _ in 0..MAX_DKIM_QUERIES_PER_MESSAGE {
+            assert!(budget.take("s.a"));
+        }
+        assert!(!budget.take("s.a"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_part_and_attachment_bounds() {
+        let raw_len: u64 = kani::any();
+        let p0: u64 = kani::any();
+        let p1: u64 = kani::any();
+        let part_ok = check_part_body((p0, p1), raw_len).is_ok();
+        assert_eq!(part_ok, p0 <= p1 && p1 <= raw_len);
+
+        let bytes_len: usize = kani::any();
+        let has_text: bool = kani::any();
+        let text_len: usize = kani::any();
+        let att_ok = check_attachment_bytes(bytes_len, has_text.then_some(text_len), raw_len).is_ok();
+        assert_eq!(
+            att_ok,
+            bytes_len as u64 <= raw_len && (!has_text || text_len <= ATTACHMENT_TEXT_MAX)
+        );
+
+        let sched_bytes: usize = kani::any();
+        let sched_ok = check_scheduling_part(sched_bytes, raw_len, Some("1.2")).is_ok();
+        assert_eq!(sched_ok, sched_bytes <= (4 << 20) && sched_bytes as u64 <= raw_len);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_key_for_and_oaep_caps() {
+        let cert: u32 = kani::any();
+        let wlen: usize = kani::any();
+        kani::assume(wlen <= 4);
+        let kf = check_key_for(Some(&(cert, vec![0u8; wlen])));
+        assert_eq!(kf.is_ok(), (cert as usize) < MY_CERTS_MAX && wlen > 0);
+
+        let c0: u32 = kani::any();
+        let c1: u32 = kani::any();
+        let kb0: u8 = kani::any();
+        let kb1: u8 = kani::any();
+        let oaep = check_oaep_keys(&[
+            OaepKey { cert: c0, key_bytes: kb0, wrapped: vec![0u8; 256] },
+            OaepKey { cert: c1, key_bytes: kb1, wrapped: vec![0u8; 256] },
+        ]);
+        assert_eq!(
+            oaep.is_ok(),
+            c0 < c1 && (c1 as usize) < MY_CERTS_MAX && matches!(kb0, 16 | 32) && matches!(kb1, 16 | 32)
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_verified_domain_fail_closed() {
+        let addr_empty: bool = kani::any();
+        let addr = if addr_empty { "u@" } else { "u@x.y" };
+        let from = [Address { name: String::new(), addr: addr.into(), name_looks_like_address: false }];
+        let domain_kind: u8 = kani::any();
+        kani::assume(domain_kind < 4);
+        let domain = match domain_kind {
+            0 => "",
+            1 => ".",
+            2 => ".y",
+            _ => "x.y",
+        };
+        let ok = check_verified_domain(&from, domain).is_ok();
+        assert_eq!(ok, !addr_empty && domain_kind == 3);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_read_frame_rejects_oversized() {
+        let raw: [u8; 4] = kani::any();
+        let len = u32::from_be_bytes(raw) as usize;
+        kani::assume(len > MAX_FRAME);
+        let mut r = &raw[..];
+        let res: io::Result<Option<u32>> = read_frame(&mut r);
+        assert!(res.is_err());
     }
 }

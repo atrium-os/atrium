@@ -120,20 +120,128 @@ struct Mschap {
     nt: [u8; 24],
 }
 
-pub struct Peer {
-    cfg: Config,
+/// Pure outer EAP protocol state machine (decoupled from `rustls`/crypto).
+struct OuterState {
+    method: Method,
+    outer_identity: String,
     frames: Frames,
-    conn: Option<ClientConnection>,
-    verifier: Option<Arc<tls::Verifier>>,
     last: Option<(u8, Vec<u8>)>,
     started: bool,
     phase2: bool,
     sent_credentials: bool,
+    ended: bool,
+}
+
+enum OuterStep {
+    Ready(Out),
+    Success,
+    StartTls(u8),
+    TlsMessage(u8, Vec<u8>),
+}
+
+impl OuterState {
+    fn new(method: Method, outer_identity: String) -> Self {
+        Self {
+            method,
+            outer_identity,
+            frames: Frames::default(),
+            last: None,
+            started: false,
+            phase2: false,
+            sent_credentials: false,
+            ended: false,
+        }
+    }
+
+    fn end(&mut self, o: Out) -> Out {
+        self.ended = true;
+        o
+    }
+
+    fn fail(&mut self, w: Why) -> Out {
+        self.end(Out::Failed(w))
+    }
+
+    fn send(&mut self, id: u8, t: u8, data: &[u8]) -> Out {
+        let p = eap::response(id, t, data);
+        self.last = Some((id, p.clone()));
+        Out::Send(p)
+    }
+
+    fn step(&mut self, pkt: &[u8], has_conn: bool) -> OuterStep {
+        if self.ended {
+            return OuterStep::Ready(Out::Dropped("conversation over"));
+        }
+        let Ok(p) = eap::parse(pkt) else {
+            return OuterStep::Ready(Out::Dropped("malformed EAP packet"));
+        };
+        match p.code {
+            eap::SUCCESS => OuterStep::Success,
+            eap::FAILURE => OuterStep::Ready(self.fail(if self.sent_credentials { Why::Rejected } else { Why::Refused })),
+            eap::REQUEST => {
+                if let Some((id, r)) = &self.last {
+                    if *id == p.id {
+                        return OuterStep::Ready(Out::Send(r.clone()));
+                    }
+                }
+                let t = p.typ.unwrap();
+                match t {
+                    typ::IDENTITY => {
+                        let id = self.outer_identity.clone();
+                        OuterStep::Ready(self.send(p.id, typ::IDENTITY, id.as_bytes()))
+                    }
+                    typ::NOTIFICATION => OuterStep::Ready(self.send(p.id, typ::NOTIFICATION, &[])),
+                    t if t == self.method.eap_type() => {
+                        self.started = true;
+                        self.method_step(p.id, p.data, has_conn)
+                    }
+                    _ if !self.started => {
+                        let want = self.method.eap_type();
+                        OuterStep::Ready(self.send(p.id, typ::NAK, &[want]))
+                    }
+                    _ => OuterStep::Ready(self.fail(Why::Method)),
+                }
+            }
+            _ => OuterStep::Ready(Out::Dropped("a response")),
+        }
+    }
+
+    fn method_step(&mut self, id: u8, data: &[u8], has_conn: bool) -> OuterStep {
+        if !has_conn && !self.phase2 && data.first().is_some_and(|f| f & tls::START == 0) {
+            // A retransmission from an earlier conversation the AP still
+            // holds (a lost deauth): ours starts with the S flag.
+            return OuterStep::Ready(Out::Dropped("TLS before start"));
+        }
+        let input = match self.frames.take(data) {
+            Ok(i) => i,
+            Err(_) => return OuterStep::Ready(self.fail(Why::Malformed("TLS framing"))),
+        };
+        let t = self.method.eap_type();
+        match input {
+            In::Start => {
+                if self.sent_credentials || self.phase2 {
+                    return OuterStep::Ready(self.fail(Why::Malformed("a second start")));
+                }
+                OuterStep::StartTls(id)
+            }
+            In::Partial | In::Ack => {
+                let f = self.frames.next(0);
+                OuterStep::Ready(self.send(id, t, &f))
+            }
+            In::Message(m) => OuterStep::TlsMessage(id, m),
+        }
+    }
+}
+
+pub struct Peer {
+    cfg: Config,
+    outer: OuterState,
+    conn: Option<ClientConnection>,
+    verifier: Option<Arc<tls::Verifier>>,
     proved: bool,
     mschap: Option<Mschap>,
     isk: Zeroizing<[u8; 32]>,
     msk: Option<Zeroizing<[u8; 64]>>,
-    ended: bool,
 }
 
 fn random16() -> [u8; 16] {
@@ -150,97 +258,38 @@ fn export<const N: usize>(conn: &ClientConnection, label: &[u8]) -> Result<Zeroi
 
 impl Peer {
     pub fn new(cfg: Config) -> Self {
+        let outer = OuterState::new(cfg.method, cfg.outer_identity.clone());
         Peer {
             cfg,
-            frames: Frames::default(),
+            outer,
             conn: None,
             verifier: None,
-            last: None,
-            started: false,
-            phase2: false,
-            sent_credentials: false,
             proved: false,
             mschap: None,
             isk: Zeroizing::new([0; 32]),
             msk: None,
-            ended: false,
         }
     }
 
     fn end(&mut self, o: Out) -> Out {
-        self.ended = true;
         self.conn = None;
-        o
+        self.outer.end(o)
     }
 
     fn fail(&mut self, w: Why) -> Out {
         self.end(Out::Failed(w))
     }
 
-    fn send(&mut self, id: u8, t: u8, data: &[u8]) -> Out {
-        let p = eap::response(id, t, data);
-        self.last = Some((id, p.clone()));
-        Out::Send(p)
-    }
-
     /// One EAP packet from the authenticator.
     pub fn handle(&mut self, pkt: &[u8]) -> Out {
-        if self.ended {
-            return Out::Dropped("conversation over");
-        }
-        let Ok(p) = eap::parse(pkt) else {
-            return Out::Dropped("malformed EAP packet");
-        };
-        match p.code {
-            eap::SUCCESS => match self.msk.take() {
+        let t = self.cfg.method.eap_type();
+        match self.outer.step(pkt, self.conn.is_some()) {
+            OuterStep::Ready(o) => o,
+            OuterStep::Success => match self.msk.take() {
                 Some(m) => self.end(Out::Done(m)),
                 None => self.fail(Why::EarlySuccess),
             },
-            eap::FAILURE => self.fail(if self.sent_credentials { Why::Rejected } else { Why::Refused }),
-            eap::REQUEST => {
-                if let Some((id, r)) = &self.last {
-                    if *id == p.id {
-                        return Out::Send(r.clone());
-                    }
-                }
-                let t = p.typ.unwrap();
-                match t {
-                    typ::IDENTITY => {
-                        let id = self.cfg.outer_identity.clone();
-                        self.send(p.id, typ::IDENTITY, id.as_bytes())
-                    }
-                    typ::NOTIFICATION => self.send(p.id, typ::NOTIFICATION, &[]),
-                    t if t == self.cfg.method.eap_type() => {
-                        self.started = true;
-                        self.method(p.id, p.data)
-                    }
-                    _ if !self.started => {
-                        let want = self.cfg.method.eap_type();
-                        self.send(p.id, typ::NAK, &[want])
-                    }
-                    _ => self.fail(Why::Method),
-                }
-            }
-            _ => Out::Dropped("a response"),
-        }
-    }
-
-    fn method(&mut self, id: u8, data: &[u8]) -> Out {
-        if self.conn.is_none() && !self.phase2 && data.first().is_some_and(|f| f & tls::START == 0) {
-            // A retransmission from an earlier conversation the AP still
-            // holds (a lost deauth): ours starts with the S flag.
-            return Out::Dropped("TLS before start");
-        }
-        let input = match self.frames.take(data) {
-            Ok(i) => i,
-            Err(_) => return self.fail(Why::Malformed("TLS framing")),
-        };
-        let t = self.cfg.method.eap_type();
-        match input {
-            In::Start => {
-                if self.sent_credentials || self.phase2 {
-                    return self.fail(Why::Malformed("a second start"));
-                }
+            OuterStep::StartTls(id) => {
                 // The AP began again (our EAPOL-Start crossed its first
                 // request): a new handshake, nothing was sent yet.
                 self.conn = None;
@@ -256,18 +305,14 @@ impl Peer {
                 }
                 self.conn = Some(conn);
                 self.verifier = Some(v);
-                self.frames.queue(out);
-                let f = self.frames.next(0);
-                self.send(id, t, &f)
+                self.outer.frames.queue(out);
+                let f = self.outer.frames.next(0);
+                self.outer.send(id, t, &f)
             }
-            In::Partial | In::Ack => {
-                let f = self.frames.next(0);
-                self.send(id, t, &f)
-            }
-            In::Message(m) => match self.tls_message(id, &m) {
+            OuterStep::TlsMessage(id, m) => match self.tls_message(id, &m) {
                 Ok(()) => {
-                    let f = self.frames.next(0);
-                    self.send(id, t, &f)
+                    let f = self.outer.frames.next(0);
+                    self.outer.send(id, t, &f)
                 }
                 Err(o) => self.end(o),
             },
@@ -315,15 +360,15 @@ impl Peer {
         while conn.wants_write() {
             conn.write_tls(&mut out).expect("writing to a Vec");
         }
-        self.frames.queue(out);
+        self.outer.frames.queue(out);
         self.conn = Some(conn);
         Ok(())
     }
 
     /// Inside the finished tunnel: what to write back.
     fn phase2(&mut self, conn: &ClientConnection, id: u8, plain: &[u8]) -> Result<Zeroizing<Vec<u8>>, Why> {
-        let first = !self.phase2;
-        self.phase2 = true;
+        let first = !self.outer.phase2;
+        self.outer.phase2 = true;
         match self.cfg.method {
             Method::Tls => {
                 if !plain.is_empty() {
@@ -365,7 +410,7 @@ impl Peer {
             ttls::put(&mut out, ttls::MICROSOFT, ttls::MS_CHAP2_RESPONSE, &r);
             self.mschap = Some(Mschap { ident: ch[16], auth, peer, nt });
         }
-        self.sent_credentials = true;
+        self.outer.sent_credentials = true;
         Ok(Zeroizing::new(out))
     }
 
@@ -390,17 +435,7 @@ impl Peer {
     }
 
     fn peap(&mut self, conn: &ClientConnection, outer_id: u8, plain: &[u8]) -> Result<Zeroizing<Vec<u8>>, Why> {
-        // PEAPv0 drops the inner header, except on the extensions
-        // (type 33) and on a bare inner Success or Failure.
-        let full = plain.len() >= 4 && u16::from_be_bytes([plain[2], plain[3]]) as usize == plain.len();
-        if full && plain.len() == 4 && plain[0] == eap::FAILURE {
-            return Err(Why::Rejected);
-        }
-        let (id, t, data, full) = if full && plain.len() >= 5 && plain[0] == eap::REQUEST && plain[4] == typ::TLV {
-            (plain[1], typ::TLV, &plain[5..], true)
-        } else {
-            (outer_id, plain[0], &plain[1..], false)
-        };
+        let (id, t, data, full) = peap_inner_frame(outer_id, plain)?;
         let (rt, body) = match t {
             typ::IDENTITY => (typ::IDENTITY, self.cfg.identity.as_bytes().to_vec()),
             typ::MSCHAPV2 => (typ::MSCHAPV2, self.peap_mschapv2(data)?),
@@ -437,7 +472,7 @@ impl Peer {
                 r.push(0);
                 r.extend_from_slice(name);
                 self.mschap = Some(Mschap { ident: d[1], auth, peer, nt });
-                self.sent_credentials = true;
+                self.outer.sent_credentials = true;
                 Ok(r)
             }
             3 => {
@@ -484,6 +519,23 @@ impl Peer {
             None => self.msk = Some(tk),
         }
         Ok(out)
+    }
+}
+
+/// PEAPv0 inner header dispatch (RFC/MS-PEAP): drops the inner EAP header
+/// except on TLV extensions (type 33) and on a bare inner Failure.
+fn peap_inner_frame(outer_id: u8, plain: &[u8]) -> Result<(u8, u8, &[u8], bool), Why> {
+    if plain.is_empty() {
+        return Err(Why::Malformed("empty PEAP payload"));
+    }
+    let full = plain.len() >= 4 && u16::from_be_bytes([plain[2], plain[3]]) as usize == plain.len();
+    if full && plain.len() == 4 && plain[0] == eap::FAILURE {
+        return Err(Why::Rejected);
+    }
+    if full && plain.len() >= 5 && plain[0] == eap::REQUEST && plain[4] == typ::TLV {
+        Ok((plain[1], typ::TLV, &plain[5..], true))
+    } else {
+        Ok((outer_id, plain[0], &plain[1..], false))
     }
 }
 
@@ -534,5 +586,105 @@ mod tests {
         let _ = p.handle(&[1, 3, 0, 6, typ::PEAP, tls::START]);
         let o = p.handle(&[1, 4, 0, 10, typ::PEAP, 0, 22, 3, 3, 0]);
         assert!(matches!(o, Out::Send(_) | Out::Failed(Why::Tls(_))), "{o:?}");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_peer_outer_state_machine_no_panic() {
+        let m_idx: u8 = kani::any();
+        let method = match m_idx % 4 {
+            0 => Method::Peap,
+            1 => Method::TtlsPap,
+            2 => Method::TtlsMschapv2,
+            _ => Method::Tls,
+        };
+        let has_conn: bool = kani::any();
+        let mut st = OuterState::new(method, String::new());
+        st.sent_credentials = kani::any();
+        st.phase2 = kani::any();
+        st.started = kani::any();
+
+        let pkt1: [u8; 5] = kani::any();
+        let n1: usize = kani::any();
+        kani::assume(n1 <= pkt1.len());
+
+        let step = st.step(&pkt1[..n1], has_conn);
+        match step {
+            OuterStep::Ready(Out::Done(_)) | OuterStep::Ready(Out::NeedTrust(_)) => {
+                unreachable!("outer state machine never emits Done or NeedTrust directly");
+            }
+            OuterStep::Ready(Out::Failed(_)) => {
+                assert!(st.ended);
+                assert!(matches!(st.step(&[eap::REQUEST, 1, 0, 5, typ::IDENTITY], false), OuterStep::Ready(Out::Dropped(_))));
+            }
+            OuterStep::Ready(Out::Send(_)) | OuterStep::Ready(Out::Dropped(_)) => {
+                assert!(!st.ended);
+            }
+            OuterStep::Success => {
+                assert!(!st.ended);
+            }
+            OuterStep::StartTls(_) => {
+                assert!(st.started);
+                assert!(!st.sent_credentials && !st.phase2);
+            }
+            OuterStep::TlsMessage(_, _) => {
+                assert!(st.started);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn prove_peer_success_failure_and_nak_invariants() {
+        let id: u8 = kani::any();
+        let other_typ: u8 = kani::any();
+        kani::assume(other_typ != typ::IDENTITY && other_typ != typ::NOTIFICATION && other_typ != typ::PEAP);
+
+        let mut st = OuterState::new(Method::Peap, "a".into());
+        let nak = st.step(&[eap::REQUEST, id, 0, 5, other_typ], false);
+        assert!(matches!(nak, OuterStep::Ready(Out::Send(_))));
+        assert!(!st.started);
+
+        // Once started, switching method fails closed with Why::Method.
+        st.started = true;
+        let id2 = id.wrapping_add(1);
+        let mismatch = st.step(&[eap::REQUEST, id2, 0, 5, other_typ], false);
+        assert!(matches!(mismatch, OuterStep::Ready(Out::Failed(Why::Method))));
+        assert!(st.ended);
+
+        // Failure maps to Refused before credentials, Rejected after.
+        let mut st2 = OuterState::new(Method::TtlsPap, "a".into());
+        assert!(matches!(st2.step(&[eap::FAILURE, id, 0, 4], false), OuterStep::Ready(Out::Failed(Why::Refused))));
+
+        let mut st3 = OuterState::new(Method::TtlsPap, "a".into());
+        st3.sent_credentials = true;
+        assert!(matches!(st3.step(&[eap::FAILURE, id, 0, 4], true), OuterStep::Ready(Out::Failed(Why::Rejected))));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn prove_peap_inner_frame_no_panic() {
+        let outer_id: u8 = kani::any();
+        let plain: [u8; 8] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= plain.len());
+
+        let res = peap_inner_frame(outer_id, &plain[..n]);
+        if n == 0 {
+            assert!(matches!(res, Err(Why::Malformed(_))));
+        } else if let Ok((id, t, data, full)) = res {
+            if full {
+                assert_eq!(t, typ::TLV);
+                assert!(5 + data.len() == n);
+            } else {
+                assert_eq!(id, outer_id);
+                assert_eq!(1 + data.len(), n);
+            }
+        }
     }
 }

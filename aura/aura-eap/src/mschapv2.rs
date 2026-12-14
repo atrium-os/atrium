@@ -29,7 +29,10 @@ pub fn challenge_hash(peer: &[u8; 16], auth: &[u8; 16], user: &str) -> [u8; 8] {
 
 /// The user name without a leading `DOMAIN\`.
 pub fn bare(user: &str) -> &str {
-    user.rsplit_once('\\').map_or(user, |(_, u)| u)
+    match user.as_bytes().iter().rposition(|&b| b == b'\\') {
+        Some(i) => &user[i + 1..],
+        None => user,
+    }
 }
 
 /// 7 key bytes spread over 8, the low bit of each left for parity.
@@ -155,5 +158,44 @@ mod tests {
         // RFC 3079 §3.5.3's SendStartKey128 is the server's send key, so
         // our receive key (the second half).
         assert_eq!(session_key("clientPass", &nt)[16..].to_vec(), h("8B7CDC149B993A1BA118CB153F56DCCB"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(48)]
+    fn prove_mschapv2_check_success_no_panic_and_bounds() {
+        let want = "S=0123456789ABCDEF0123456789ABCDEF012345";
+        let mut msg = *b"S=0123456789ABCDEF0123456789ABCDEF012345    ";
+        msg[0] = kani::any();
+        msg[41] = kani::any();
+        msg[42] = kani::any();
+        msg[43] = kani::any();
+        let mlen: usize = kani::any();
+        kani::assume(mlen <= msg.len());
+
+        let ok = check_success(&msg[..mlen], want);
+        if mlen < 42 || (mlen > 42 && msg[42] != b' ') {
+            assert!(!ok);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_mschapv2_bare_no_panic() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        for &b in &raw[..len] {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: every byte in raw[..len] is ASCII (< 0x80).
+        let user = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        let b = bare(user);
+        assert!(!b.as_bytes().contains(&b'\\'));
+        assert!(b.len() <= user.len());
     }
 }

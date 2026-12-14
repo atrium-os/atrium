@@ -58,13 +58,16 @@ pub enum Message {
 
 pub fn write(w: &mut impl Write, m: &Message) -> io::Result<()> {
     let body = postcard::to_stdvec(m).map_err(io::Error::other)?;
+    if body.len() > MAX_MESSAGE {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "tactus: message too long"));
+    }
     let mut buf = Vec::with_capacity(4 + body.len());
     buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
     buf.extend_from_slice(&body);
     w.write_all(&buf)
 }
 
-pub fn read(r: &mut impl Read) -> io::Result<Message> {
+fn read_frame_bytes(r: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let n = u32::from_le_bytes(len) as usize;
@@ -73,6 +76,11 @@ pub fn read(r: &mut impl Read) -> io::Result<Message> {
     }
     let mut body = vec![0u8; n];
     r.read_exact(&mut body)?;
+    Ok(body)
+}
+
+pub fn read(r: &mut impl Read) -> io::Result<Message> {
+    let body = read_frame_bytes(r)?;
     let (m, rest) = postcard::take_from_bytes(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if !rest.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "tactus: trailing bytes"));
@@ -117,5 +125,43 @@ mod tests {
         assert!(read(&mut big).is_err());
         let mut trailing = &[3, 0, 0, 0, 0, 1, 9][..];
         assert!(read(&mut trailing).is_err());
+
+        let oversized = Message::Device {
+            id: 1,
+            bus: Bus::Usb,
+            classes: vec![Class::Keyboard],
+            vendor: 0,
+            product: 0,
+            name: "x".repeat(MAX_MESSAGE + 1),
+        };
+        let mut sink = Vec::new();
+        assert!(write(&mut sink, &oversized).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_wire_read_frame_bytes_bounded() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if len >= 4 {
+            let declared = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+            if declared > MAX_MESSAGE {
+                let mut cursor = &raw[..len];
+                assert!(read_frame_bytes(&mut cursor).is_err());
+                return;
+            }
+            kani::assume(declared <= 4);
+        }
+        let mut cursor = &raw[..len];
+        if let Ok(body) = read_frame_bytes(&mut cursor) {
+            assert!(body.len() <= MAX_MESSAGE);
+            assert!(body.len() <= 4);
+        }
     }
 }

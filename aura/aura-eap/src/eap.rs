@@ -96,3 +96,47 @@ mod tests {
         assert_eq!(response(4, typ::IDENTITY, b"me"), vec![2, 4, 0, 7, 1, b'm', b'e']);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_eap_parse_no_panic_and_bounds() {
+        let buf: [u8; 16] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= buf.len());
+        if let Ok(pkt) = parse(&buf[..n]) {
+            match pkt.code {
+                REQUEST | RESPONSE => {
+                    assert!(pkt.typ.is_some());
+                    assert!(5 + pkt.data.len() <= n);
+                    assert!(5 + pkt.data.len() <= MAX);
+                }
+                SUCCESS | FAILURE => {
+                    assert!(pkt.typ.is_none());
+                    assert!(pkt.data.is_empty());
+                }
+                _ => unreachable!("parse must reject unknown EAP code"),
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_eap_response_roundtrip() {
+        let id: u8 = kani::any();
+        let typ_val: u8 = kani::any();
+        let data: [u8; 4] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= data.len());
+
+        let pkt = response(id, typ_val, &data[..n]);
+        let parsed = parse(&pkt).expect("response must parse");
+        assert_eq!(parsed.code, RESPONSE);
+        assert_eq!(parsed.id, id);
+        assert_eq!(parsed.typ, Some(typ_val));
+        assert_eq!(parsed.data, &data[..n]);
+    }
+}

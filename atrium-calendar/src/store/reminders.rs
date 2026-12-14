@@ -263,7 +263,7 @@ pub(super) fn valid_series(series: &[SeriesAlarm], entries: &[Entry]) -> bool {
         })
 }
 
-fn record_receipt(receipts: &mut Vec<Receipt>, receipt: Receipt) {
+pub(super) fn record_receipt(receipts: &mut Vec<Receipt>, receipt: Receipt) {
     if let Some(pos) = receipts.iter().position(|r| r.slot == receipt.slot) {
         receipts[pos] = receipt;
     } else {
