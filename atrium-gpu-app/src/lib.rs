@@ -216,7 +216,8 @@ impl CodeHeader {
 
     /// Encode (for apps and tests).
     pub fn encode(&self, code: &[u8]) -> Vec<u8> {
-        let mut v = vec![0u8; CODE_HEADER_SIZE];
+        let mut v = Vec::with_capacity(CODE_HEADER_SIZE + code.len());
+        v.extend_from_slice(&[0u8; CODE_HEADER_SIZE]);
         v[0..4].copy_from_slice(&CODE_MAGIC);
         let put = |v: &mut Vec<u8>, at: usize, x: u32| v[at..at + 4].copy_from_slice(&x.to_le_bytes());
         put(&mut v, 4, CODE_VERSION);
@@ -278,7 +279,115 @@ pub fn record(op: u32, words: &[u32]) -> [u8; OP_RECORD] {
 }
 
 fn padding_clear(r: &[u8], used_words: usize) -> bool {
-    r[4 + used_words * 4..].iter().all(|&b| b == 0)
+    let mut i = 4 + used_words * 4;
+    while i + 4 <= r.len() {
+        if le32(r, i) != 0 {
+            return false;
+        }
+        i += 4;
+    }
+    i == r.len()
+}
+
+#[derive(Default)]
+struct ValidateState {
+    bound: Option<CodeBinding>,
+    sgpr_len: Option<u32>,
+    dispatches: usize,
+}
+
+fn validate_record(
+    state: &mut ValidateState,
+    index: usize,
+    r: &[u8],
+    code: &dyn Fn(u32) -> Option<CodeBinding>,
+) -> Result<(), Refusal> {
+    use limits::*;
+    let w = |i: usize| le32(r, 4 + i * 4);
+    match le32(r, 0) {
+        op::BIND_CODE => {
+            if !padding_clear(r, 1) {
+                return Err(Refusal::RecordPadding { index });
+            }
+            let id = w(0);
+            state.bound = Some(code(id).ok_or(Refusal::UnknownCode { index, code: id })?);
+        }
+        op::USER_SGPRS => {
+            if !padding_clear(r, 17) {
+                return Err(Refusal::RecordPadding { index });
+            }
+            let count = w(0);
+            if count > MAX_USER_SGPRS {
+                return Err(Refusal::SgprCount { index, count });
+            }
+            let mut i = count as usize;
+            while i < 16 {
+                if w(1 + i) != 0 {
+                    return Err(Refusal::RecordPadding { index });
+                }
+                i += 1;
+            }
+            state.sgpr_len = Some(count);
+        }
+        op::DISPATCH => {
+            if !padding_clear(r, 6) {
+                return Err(Refusal::RecordPadding { index });
+            }
+            let b = state.bound.ok_or(Refusal::NoCode { index })?;
+            let set = state.sgpr_len.unwrap_or(0);
+            if set != b.header.user_sgprs {
+                return Err(Refusal::SgprMismatch {
+                    index, set, declared: b.header.user_sgprs,
+                });
+            }
+            let groups = [w(0), w(1), w(2)];
+            let start = [w(3), w(4), w(5)];
+            let total = if groups.iter().any(|&g| (g as u64) > MAX_GROUPS) {
+                None
+            } else {
+                (groups[0] as u64)
+                    .checked_mul(groups[1] as u64)
+                    .and_then(|p| p.checked_mul(groups[2] as u64))
+            };
+            if groups.contains(&0)
+                || total.map_or(true, |t| t > MAX_GROUPS)
+                || start[0].checked_add(groups[0]).is_none()
+                || start[1].checked_add(groups[1]).is_none()
+                || start[2].checked_add(groups[2]).is_none()
+            {
+                return Err(Refusal::Groups { index });
+            }
+            state.dispatches += 1;
+            if state.dispatches > MAX_DISPATCHES {
+                return Err(Refusal::TooManyDispatches);
+            }
+        }
+        op::BARRIER => {
+            if !padding_clear(r, 0) {
+                return Err(Refusal::RecordPadding { index });
+            }
+        }
+        other => return Err(Refusal::UnknownOp { index, op: other }),
+    }
+    Ok(())
+}
+
+/// Validate a submission's record sequence without emitting any PM4 packets.
+fn validate_records(
+    records: &[u8],
+    code: &dyn Fn(u32) -> Option<CodeBinding>,
+) -> Result<(), Refusal> {
+    use limits::*;
+    if records.is_empty() || records.len() % OP_RECORD != 0
+        || records.len() / OP_RECORD > MAX_RECORDS
+    {
+        return Err(Refusal::RecordCount(records.len()));
+    }
+    let mut state = ValidateState::default();
+    for (index, r) in records.chunks_exact(OP_RECORD).enumerate() {
+        validate_record(&mut state, index, r, code)?;
+    }
+    Ok(())
 }
 
 /// Check a submission and build its command blob. `code` resolves the app's
@@ -288,70 +397,35 @@ pub fn build(
     records: &[u8],
     code: &dyn Fn(u32) -> Option<CodeBinding>,
 ) -> Result<Blob, Refusal> {
-    use limits::*;
-    if records.is_empty() || records.len() % OP_RECORD != 0
-        || records.len() / OP_RECORD > MAX_RECORDS
-    {
-        return Err(Refusal::RecordCount(records.len()));
-    }
+    validate_records(records, code)?;
     let mut blob = Blob::compute();
+    blob.dw.reserve(128);
     blob.acquire_all();
     let mut bound: Option<CodeBinding> = None;
-    let mut sgprs: Option<Vec<u32>> = None;
-    let mut dispatches = 0usize;
+    let mut sgprs = [0u32; limits::MAX_USER_SGPRS as usize];
+    let mut sgpr_len: Option<usize> = None;
 
-    for (index, r) in records.chunks_exact(OP_RECORD).enumerate() {
+    for r in records.chunks_exact(OP_RECORD) {
         let w = |i: usize| le32(r, 4 + i * 4);
         match le32(r, 0) {
             op::BIND_CODE => {
-                if !padding_clear(r, 1) {
-                    return Err(Refusal::RecordPadding { index });
-                }
-                let id = w(0);
-                bound = Some(code(id).ok_or(Refusal::UnknownCode { index, code: id })?);
+                bound = code(w(0));
             }
             op::USER_SGPRS => {
-                if !padding_clear(r, 17) {
-                    return Err(Refusal::RecordPadding { index });
+                let n = w(0) as usize;
+                for i in 0..n {
+                    sgprs[i] = w(1 + i);
                 }
-                let count = w(0);
-                if count > MAX_USER_SGPRS {
-                    return Err(Refusal::SgprCount { index, count });
-                }
-                // Unused value slots must be zero too.
-                if (count as usize..16).any(|i| w(1 + i) != 0) {
-                    return Err(Refusal::RecordPadding { index });
-                }
-                sgprs = Some((0..count as usize).map(|i| w(1 + i)).collect());
+                sgpr_len = Some(n);
             }
             op::DISPATCH => {
-                if !padding_clear(r, 6) {
-                    return Err(Refusal::RecordPadding { index });
-                }
-                let b = bound.ok_or(Refusal::NoCode { index })?;
-                let set = sgprs.as_ref().map_or(0, |s| s.len() as u32);
-                if set != b.header.user_sgprs {
-                    return Err(Refusal::SgprMismatch {
-                        index, set, declared: b.header.user_sgprs,
-                    });
-                }
+                let b = bound.expect("validated");
                 let groups = [w(0), w(1), w(2)];
                 let start = [w(3), w(4), w(5)];
-                // Checked: three u32 counts can overflow even a u64 product.
-                let total = groups.iter().try_fold(1u64, |t, &g| t.checked_mul(g as u64));
-                if groups.contains(&0) || total.map_or(true, |t| t > MAX_GROUPS)
-                    || (0..3).any(|i| start[i].checked_add(groups[i]).is_none())
-                {
-                    return Err(Refusal::Groups { index });
-                }
-                dispatches += 1;
-                if dispatches > MAX_DISPATCHES {
-                    return Err(Refusal::TooManyDispatches);
-                }
                 let d = Dispatch {
                     shader_va: b.va,
                     vgprs: b.header.vgprs,
-                    user_sgprs: sgprs.clone().unwrap_or_default(),
+                    user_sgprs: sgpr_len.map_or_else(Vec::new, |n| sgprs[..n].to_vec()),
                     threads: b.header.threads,
                     groups,
                     wave32: b.header.wave32,
@@ -362,13 +436,10 @@ pub fn build(
                 emit_dispatch_at(&mut blob, &d, start);
             }
             op::BARRIER => {
-                if !padding_clear(r, 0) {
-                    return Err(Refusal::RecordPadding { index });
-                }
                 blob.cs_partial_flush();
                 blob.acquire_all();
             }
-            other => return Err(Refusal::UnknownOp { index, op: other }),
+            _ => unreachable!("validated"),
         }
     }
     blob.cs_partial_flush();
@@ -515,5 +586,284 @@ mod tests {
         }
         // Mutation leaves some inputs valid, so both accept paths are reached.
         assert!(ok_h > 0 && ok_b > 0, "accept paths not reached: {ok_h} {ok_b}");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use atrium_rdna4_cmd::op as pm4_op;
+
+    fn check_pm4_stream(dw: &[u32]) {
+        let mut pos = 0usize;
+        while pos < dw.len() {
+            let hdr = dw[pos];
+            // PM4 type-3 packet: bits 31:30 == 3
+            assert_eq!(hdr >> 30, 3);
+            // Compute queue shader type bit: bit 1 == 1
+            assert_ne!(hdr & (1 << 1), 0);
+            let body_dwords = (((hdr >> 16) & 0x3fff) as usize) + 1;
+            let opcode = (hdr >> 8) & 0xff;
+            assert!(matches!(
+                opcode,
+                pm4_op::ACQUIRE_MEM
+                    | pm4_op::SET_SH_REG
+                    | pm4_op::DISPATCH_DIRECT
+                    | pm4_op::EVENT_WRITE
+            ));
+            let next = pos.checked_add(1 + body_dwords).unwrap();
+            assert!(next <= dw.len());
+            pos = next;
+        }
+        assert_eq!(pos, dw.len());
+    }
+
+    fn any_valid_code_header_fast() -> CodeHeader {
+        let code_bytes: u32 = if kani::any() { 4 } else { 8 };
+        let vgprs: u32 = kani::any();
+        kani::assume(vgprs >= 1 && vgprs <= limits::MAX_VGPRS);
+        let user_sgprs: u32 = kani::any();
+        kani::assume(user_sgprs <= limits::MAX_USER_SGPRS);
+        let lds_bytes: u32 = kani::any();
+        kani::assume(lds_bytes <= limits::MAX_LDS_BYTES);
+        let scratch_dwords: u32 = if kani::any() { 0 } else { 4 };
+        let tx: u32 = kani::any();
+        kani::assume(tx >= 1 && tx <= limits::MAX_THREADS_PER_AXIS);
+        CodeHeader {
+            code_bytes,
+            vgprs,
+            user_sgprs,
+            lds_bytes,
+            scratch_dwords,
+            threads: [tx, 1, 1],
+            wave32: kani::any(),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn prove_code_header_parse_no_panic_and_bounds() {
+        let buf: [u8; 80] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        if let Ok((h, code)) = CodeHeader::parse(&buf[..len]) {
+            assert!(len >= CODE_HEADER_SIZE);
+            assert!(h.code_bytes >= 1 && h.code_bytes <= limits::MAX_CODE_BYTES);
+            assert_eq!(h.code_bytes % 4, 0);
+            assert_eq!(code.len(), h.code_bytes as usize);
+            assert!(len - CODE_HEADER_SIZE >= h.code_bytes as usize);
+            assert!(h.vgprs >= 1 && h.vgprs <= limits::MAX_VGPRS);
+            assert!(h.user_sgprs <= limits::MAX_USER_SGPRS);
+            assert!(h.lds_bytes <= limits::MAX_LDS_BYTES);
+            assert!(h.threads[0] >= 1 && h.threads[0] <= limits::MAX_THREADS_PER_AXIS);
+            assert!(h.threads[1] >= 1 && h.threads[1] <= limits::MAX_THREADS_PER_AXIS);
+            assert!(h.threads[2] >= 1 && h.threads[2] <= limits::MAX_THREADS_PER_AXIS);
+            assert!(
+                (h.threads[0] as u64) * (h.threads[1] as u64) * (h.threads[2] as u64)
+                    <= limits::MAX_THREADS as u64
+            );
+            assert!(h.scratch_dwords <= limits::MAX_SCRATCH_DWORDS);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_code_header_roundtrip() {
+        let mut h = any_valid_code_header_fast();
+        h.code_bytes = 4;
+        let code: [u8; 4] = kani::any();
+        let slot = h.encode(&code);
+        let (parsed, parsed_code) = CodeHeader::parse(&slot).expect("valid encoded header");
+        assert_eq!(parsed, h);
+        assert_eq!(parsed_code, &code);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn prove_validate_arbitrary_record_no_panic() {
+        let buf: [u8; OP_RECORD] = kani::any();
+        let h = CodeHeader {
+            code_bytes: 4,
+            vgprs: 16,
+            user_sgprs: if kani::any() { 0 } else { 2 },
+            lds_bytes: 0,
+            scratch_dwords: 0,
+            threads: [64, 1, 1],
+            wave32: true,
+        };
+        let b = CodeBinding { header: h, va: 0x1000, scratch: None };
+        let mut state = ValidateState {
+            bound: if kani::any() { Some(b) } else { None },
+            sgpr_len: if kani::any() { Some(kani::any()) } else { None },
+            dispatches: if kani::any() { 0 } else { limits::MAX_DISPATCHES },
+        };
+        let _ = validate_record(&mut state, kani::any(), &buf, &|id| (id == 0).then_some(b));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_validate_records_length_bounds() {
+        let buf: [u8; OP_RECORD + 1] = kani::any();
+        let bad_len: usize = kani::any();
+        kani::assume(bad_len <= buf.len() && bad_len != OP_RECORD);
+        assert!(matches!(
+            validate_records(&buf[..bad_len], &|_| None),
+            Err(Refusal::RecordCount(n)) if n == bad_len
+        ));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_validate_sgpr_binding() {
+        let h = CodeHeader {
+            code_bytes: 4,
+            vgprs: 16,
+            user_sgprs: if kani::any() { 0 } else { 2 },
+            lds_bytes: 0,
+            scratch_dwords: 0,
+            threads: [64, 1, 1],
+            wave32: true,
+        };
+        let b = CodeBinding { header: h, va: 0x1000, scratch: None };
+        let sgpr_count: u32 = kani::any();
+
+        let r1 = record(op::USER_SGPRS, &[sgpr_count, kani::any(), kani::any()]);
+        let r2 = record(op::DISPATCH, &[1, 1, 1, 0, 0, 0]);
+
+        let mut state = ValidateState { bound: Some(b), sgpr_len: None, dispatches: 0 };
+        let lookup = |_: u32| None;
+        let ok = validate_record(&mut state, 0, &r1, &lookup).is_ok()
+            && validate_record(&mut state, 1, &r2, &lookup).is_ok();
+
+        if ok {
+            assert_eq!(sgpr_count, h.user_sgprs);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn prove_validate_dispatch_groups_bounds() {
+        let h = CodeHeader {
+            code_bytes: 4,
+            vgprs: 16,
+            user_sgprs: 0,
+            lds_bytes: 0,
+            scratch_dwords: 0,
+            threads: [64, 1, 1],
+            wave32: true,
+        };
+        let b = CodeBinding { header: h, va: 0x1000, scratch: None };
+        let g0: u32 = kani::any();
+        let g1: u32 = kani::any();
+        let g2: u32 = if kani::any() { 1 } else { 2 };
+        let start: [u32; 3] = kani::any();
+
+        let r0 = record(op::BIND_CODE, &[0]);
+        let r1 = record(op::DISPATCH, &[g0, g1, g2, start[0], start[1], start[2]]);
+        let mut state = ValidateState::default();
+        let lookup = |id: u32| (id == 0).then_some(b);
+        if validate_record(&mut state, 0, &r0, &lookup).is_ok()
+            && validate_record(&mut state, 1, &r1, &lookup).is_ok()
+        {
+            assert!(g0 >= 1 && g1 >= 1);
+            assert!((g0 as u64) * (g1 as u64) * (g2 as u64) <= limits::MAX_GROUPS);
+            assert!(start[0].checked_add(g0).is_some());
+            assert!(start[1].checked_add(g1).is_some());
+            assert!(start[2].checked_add(g2).is_some());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_validate_refuses_sgpr_count() {
+        let h = CodeHeader {
+            code_bytes: 4,
+            vgprs: 16,
+            user_sgprs: 2,
+            lds_bytes: 0,
+            scratch_dwords: 0,
+            threads: [64, 1, 1],
+            wave32: true,
+        };
+        let b = CodeBinding { header: h, va: 0x1000, scratch: None };
+        let bad_count: u32 = kani::any();
+        kani::assume(bad_count > limits::MAX_USER_SGPRS);
+        let r_bad_sgpr = record(op::USER_SGPRS, &[bad_count]);
+        assert!(matches!(
+            validate_records(&r_bad_sgpr, &|_| Some(b)),
+            Err(Refusal::SgprCount { index: 0, .. })
+        ));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(15)]
+    fn prove_validate_refuses_no_code() {
+        let r_disp = record(op::DISPATCH, &[1, 1, 1, 0, 0, 0]);
+        assert!(matches!(
+            validate_records(&r_disp, &|_| None),
+            Err(Refusal::NoCode { index: 0 })
+        ));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn prove_validate_refuses_sgpr_mismatch() {
+        let h = CodeHeader {
+            code_bytes: 4,
+            vgprs: 16,
+            user_sgprs: 2,
+            lds_bytes: 0,
+            scratch_dwords: 0,
+            threads: [64, 1, 1],
+            wave32: true,
+        };
+        let b = CodeBinding { header: h, va: 0x1000, scratch: None };
+        let mut r_pair = [0u8; OP_RECORD * 2];
+        r_pair[..OP_RECORD].copy_from_slice(&record(op::BIND_CODE, &[0]));
+        r_pair[OP_RECORD..].copy_from_slice(&record(op::DISPATCH, &[1, 1, 1, 0, 0, 0]));
+        assert!(matches!(
+            validate_records(&r_pair, &|_| Some(b)),
+            Err(Refusal::SgprMismatch { index: 1, set: 0, declared: 2 })
+        ));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_pm4_acquire_and_flush_invariants() {
+        let mut blob = Blob::compute();
+        blob.dw.reserve(16);
+        blob.acquire_all();
+        blob.cs_partial_flush();
+        check_pm4_stream(&blob.dw);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(15)]
+    fn prove_pm4_dispatch_invariants() {
+        let va: u64 = kani::any();
+        kani::assume((va & 0xff) == 0);
+        let start: [u32; 3] = [kani::any(), 0, 0];
+        let groups = [4, 2, 1];
+        kani::assume(start[0].checked_add(groups[0]).is_some());
+
+        let mut blob = Blob::compute();
+        blob.dw.reserve(64);
+        emit_dispatch_at(
+            &mut blob,
+            &Dispatch {
+                shader_va: va,
+                vgprs: 16,
+                user_sgprs: Vec::new(),
+                threads: [64, 1, 1],
+                groups,
+                wave32: kani::any(),
+                wgp_mode: false,
+                lds_bytes: 0,
+                scratch: None,
+            },
+            start,
+        );
+        check_pm4_stream(&blob.dw);
     }
 }

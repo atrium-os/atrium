@@ -101,6 +101,40 @@ impl core::fmt::Display for ProtoError {
 
 impl std::error::Error for ProtoError {}
 
+/// Encode the fixed 6-byte header (`ver | type | seq`).
+fn encode_header(msg_type: MsgType, seq: u32) -> [u8; HEADER_LEN] {
+    let s = seq.to_be_bytes();
+    [VERSION, msg_type as u8, s[0], s[1], s[2], s[3]]
+}
+
+/// Write the unsigned frame (`ver | type | seq | payload`) into `dst` and
+/// return the number of bytes written, or `None` if `dst` is too small.
+fn write_unsigned_frame(dst: &mut [u8], msg_type: MsgType, seq: u32, payload: &[u8]) -> Option<usize> {
+    let n = HEADER_LEN.checked_add(payload.len())?;
+    if dst.len() < n {
+        return None;
+    }
+    dst[..HEADER_LEN].copy_from_slice(&encode_header(msg_type, seq));
+    dst[HEADER_LEN..n].copy_from_slice(payload);
+    Some(n)
+}
+
+/// Split a wire datagram into `(signed_frame, mac_tag)` and validate the fixed
+/// header (`ver` and `type`) before MAC verification.
+fn parse_frame_header(bytes: &[u8]) -> Result<(&[u8], &[u8], MsgType, u32), ProtoError> {
+    if bytes.len() < MIN_LEN {
+        return Err(ProtoError::TooShort);
+    }
+    let (signed, tag) = bytes.split_at(bytes.len() - MAC_LEN);
+
+    if signed[0] != VERSION {
+        return Err(ProtoError::BadVersion(signed[0]));
+    }
+    let msg_type = MsgType::from_u8(signed[1]).ok_or(ProtoError::BadType(signed[1]))?;
+    let seq = u32::from_be_bytes([signed[2], signed[3], signed[4], signed[5]]);
+    Ok((signed, tag, msg_type, seq))
+}
+
 impl Envelope {
     pub fn new(msg_type: MsgType, seq: u32, payload: Vec<u8>) -> Self {
         Envelope { msg_type, seq, payload }
@@ -108,16 +142,15 @@ impl Envelope {
 
     /// Serialize + append the MAC, keyed by `key` (the session `K_sess`).
     pub fn encode(&self, key: &[u8]) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(HEADER_LEN + self.payload.len() + MAC_LEN);
-        buf.push(VERSION);
-        buf.push(self.msg_type as u8);
-        buf.extend_from_slice(&self.seq.to_be_bytes());
-        buf.extend_from_slice(&self.payload);
+        let frame_len = HEADER_LEN + self.payload.len();
+        let mut buf = vec![0u8; frame_len + MAC_LEN];
+        write_unsigned_frame(&mut buf, self.msg_type, self.seq, &self.payload)
+            .expect("buffer pre-sized for frame");
 
         let mut mac = HmacSha256::new_from_slice(key).expect("HMAC takes any key length");
-        mac.update(&buf);
+        mac.update(&buf[..frame_len]);
         let tag = mac.finalize().into_bytes();
-        buf.extend_from_slice(&tag[..MAC_LEN]);
+        buf[frame_len..].copy_from_slice(&tag[..MAC_LEN]);
         buf
     }
 
@@ -125,21 +158,12 @@ impl Envelope {
     /// crate's `verify_truncated_left`); a failure reveals nothing about
     /// where it diverged.
     pub fn decode(key: &[u8], bytes: &[u8]) -> Result<Envelope, ProtoError> {
-        if bytes.len() < MIN_LEN {
-            return Err(ProtoError::TooShort);
-        }
-        let (signed, tag) = bytes.split_at(bytes.len() - MAC_LEN);
-
-        if signed[0] != VERSION {
-            return Err(ProtoError::BadVersion(signed[0]));
-        }
-        let msg_type = MsgType::from_u8(signed[1]).ok_or(ProtoError::BadType(signed[1]))?;
+        let (signed, tag, msg_type, seq) = parse_frame_header(bytes)?;
 
         let mut mac = HmacSha256::new_from_slice(key).expect("HMAC takes any key length");
         mac.update(signed);
         mac.verify_truncated_left(tag).map_err(|_| ProtoError::BadMac)?;
 
-        let seq = u32::from_be_bytes([signed[2], signed[3], signed[4], signed[5]]);
         let payload = signed[HEADER_LEN..].to_vec();
         Ok(Envelope { msg_type, seq, payload })
     }
@@ -214,5 +238,115 @@ mod tests {
         let tag = mac.finalize().into_bytes();
         signed.extend_from_slice(&tag[..MAC_LEN]);
         assert_eq!(Envelope::decode(KEY, &signed), Err(ProtoError::BadType(0)));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_msg_type_from_u8_exhaustive() {
+        let v: u8 = kani::any();
+        let parsed = MsgType::from_u8(v);
+        match v {
+            1..=5 => {
+                let mt = parsed.expect("1..=5 must decode");
+                assert_eq!(mt as u8, v);
+            }
+            _ => {
+                assert!(parsed.is_none());
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn kani_parse_frame_header_panic_free_and_caps() {
+        let bytes: [u8; 32] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let slice = &bytes[..len];
+
+        match parse_frame_header(slice) {
+            Err(ProtoError::TooShort) => {
+                assert!(len < MIN_LEN);
+            }
+            Err(ProtoError::BadVersion(v)) => {
+                assert!(len >= MIN_LEN);
+                assert_ne!(v, VERSION);
+                assert_eq!(v, slice[0]);
+            }
+            Err(ProtoError::BadType(t)) => {
+                assert!(len >= MIN_LEN);
+                assert_eq!(slice[0], VERSION);
+                assert!(MsgType::from_u8(t).is_none());
+                assert_eq!(t, slice[1]);
+            }
+            Err(ProtoError::BadMac) => unreachable!("header parser does not verify MAC"),
+            Ok((signed, tag, msg_type, seq)) => {
+                assert!(len >= MIN_LEN);
+                assert_eq!(tag.len(), MAC_LEN);
+                assert_eq!(signed.len(), len - MAC_LEN);
+                assert!(signed.len() >= HEADER_LEN);
+                assert_eq!(signed[0], VERSION);
+                assert_eq!(signed[1], msg_type as u8);
+                assert_eq!(seq, u32::from_be_bytes([signed[2], signed[3], signed[4], signed[5]]));
+                assert_eq!(signed[HEADER_LEN..].len(), len - MIN_LEN);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn kani_frame_encode_parse_roundtrip() {
+        let type_raw: u8 = kani::any();
+        let msg_type = match MsgType::from_u8(type_raw) {
+            Some(mt) => mt,
+            None => return,
+        };
+        let seq: u32 = kani::any();
+        let tag: [u8; MAC_LEN] = kani::any();
+
+        // Empty payload (0 bytes)
+        let mut wire0 = [0u8; HEADER_LEN + MAC_LEN];
+        assert_eq!(write_unsigned_frame(&mut wire0, msg_type, seq, &[]), Some(HEADER_LEN));
+        wire0[HEADER_LEN..].copy_from_slice(&tag);
+        let (signed0, tag0, mt0, seq0) = parse_frame_header(&wire0).expect("empty payload parses");
+        assert_eq!(mt0, msg_type);
+        assert_eq!(seq0, seq);
+        assert_eq!(tag0, &tag);
+        assert!(signed0[HEADER_LEN..].is_empty());
+
+        // Non-empty payload (4 bytes)
+        let payload: [u8; 4] = kani::any();
+        let mut wire4 = [0u8; HEADER_LEN + 4 + MAC_LEN];
+        assert_eq!(
+            write_unsigned_frame(&mut wire4, msg_type, seq, &payload),
+            Some(HEADER_LEN + 4)
+        );
+        wire4[HEADER_LEN + 4..].copy_from_slice(&tag);
+        let (signed4, tag4, mt4, seq4) = parse_frame_header(&wire4).expect("4-byte payload parses");
+        assert_eq!(mt4, msg_type);
+        assert_eq!(seq4, seq);
+        assert_eq!(tag4, &tag);
+        assert_eq!(&signed4[HEADER_LEN..], &payload);
+    }
+
+    #[kani::proof]
+    fn kani_write_unsigned_frame_length_cap() {
+        let msg_type = MsgType::Input;
+        let seq: u32 = kani::any();
+        let payload: [u8; 8] = kani::any();
+        let plen: usize = kani::any();
+        kani::assume(plen <= payload.len());
+        let mut dst = [0u8; 10];
+        let dlen: usize = kani::any();
+        kani::assume(dlen <= dst.len());
+
+        let res = write_unsigned_frame(&mut dst[..dlen], msg_type, seq, &payload[..plen]);
+        if dlen < HEADER_LEN + plen {
+            assert!(res.is_none());
+        } else {
+            assert_eq!(res, Some(HEADER_LEN + plen));
+        }
     }
 }

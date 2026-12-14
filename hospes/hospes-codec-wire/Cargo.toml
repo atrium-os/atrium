@@ -8,3 +8,6 @@ description = "Messages between the player's decode worker and hospes-codec, plu
 [features]
 # The worker-side client over a UnixStream.
 std = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

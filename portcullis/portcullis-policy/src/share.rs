@@ -56,12 +56,13 @@ impl SharePrefs {
     /// What Settings asked for, keeping only apps in `known` (the
     /// share-targets installed for the person), each once.
     pub fn chosen(order: &[String], hidden: &[String], known: &[String]) -> Self {
-        let mut o: Vec<String> = Vec::new();
-        for id in order.iter().filter(|id| known.contains(id)) {
-            if !o.contains(id) && o.len() < MAX_IDS {
-                o.push(id.clone());
-            }
-        }
+        let o: Vec<String> = filter_known_strs(
+            &order.iter().map(String::as_str).collect::<Vec<_>>(),
+            &known.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .into_iter()
+        .map(str::to_string)
+        .collect();
         let h = hidden.iter().filter(|id| known.contains(id)).take(MAX_IDS).cloned().collect();
         SharePrefs { order: o, hidden: h }
     }
@@ -81,6 +82,17 @@ impl SharePrefs {
         let v = self.arrange(items, &id);
         v.into_iter().filter(|t| !self.hidden.contains(id(t))).collect()
     }
+}
+
+/// Filter `order` to unique entries present in `known`, bounded by [`MAX_IDS`].
+pub fn filter_known_strs<'a>(order: &[&'a str], known: &[&str]) -> Vec<&'a str> {
+    let mut o: Vec<&'a str> = Vec::with_capacity(order.len().min(MAX_IDS));
+    for &id in order {
+        if known.contains(&id) && !o.contains(&id) && o.len() < MAX_IDS {
+            o.push(id);
+        }
+    }
+    o
 }
 
 #[cfg(test)]
@@ -109,5 +121,38 @@ mod tests {
         p.save(&path).unwrap();
         assert_eq!(SharePrefs::load(&path).unwrap(), p);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn verify_share_prefs_bounds_and_hidden_exclusion() {
+        let k_a: bool = kani::any();
+        let k_b: bool = kani::any();
+        let known: &[&str] = match (k_a, k_b) {
+            (false, false) => &[],
+            (true, false) => &["a"],
+            (false, true) => &["b"],
+            (true, true) => &["a", "b"],
+        };
+
+        let o1 = if kani::any() { "a" } else { "x" };
+        let o2 = if kani::any() { "a" } else { "b" };
+        let order = [o1, o2];
+
+        let filtered = filter_known_strs(&order, known);
+        assert!(filtered.len() <= MAX_IDS);
+        assert!(filtered.len() <= 2);
+        if !filtered.is_empty() {
+            assert!(known.contains(&filtered[0]));
+        }
+        if filtered.len() == 2 {
+            assert!(known.contains(&filtered[1]));
+            assert_ne!(filtered[0], filtered[1]);
+        }
     }
 }

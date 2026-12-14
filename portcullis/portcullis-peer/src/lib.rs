@@ -261,7 +261,7 @@ impl AppRegistry {
                 let mut document = None;
                 for f in it {
                     if let Some(slot) = f.strip_prefix("document=") {
-                        if document.is_some() {
+                        if document.is_some() || slot.is_empty() || !slot.bytes().all(|b| b.is_ascii_digit()) {
                             continue 'lines;
                         }
                         let Ok(slot) = slot.parse::<u8>() else { continue 'lines };
@@ -287,8 +287,10 @@ impl AppRegistry {
                 if session && (persona.is_some() || document.is_some()) {
                     continue;
                 }
-                if let Ok(uid) = uid.parse::<u32>() {
-                    map.insert(uid, Entry { user: user.to_string(), app_id: app.to_string(), publisher, session, persona, document });
+                if uid.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(uid) = uid.parse::<u32>() {
+                        map.insert(uid, Entry { user: user.to_string(), app_id: app.to_string(), publisher, session, persona, document });
+                    }
                 }
             }
         }
@@ -469,6 +471,10 @@ pub fn register_instance(
     register_document(path, uid, user, app_id, publisher, persona, None)
 }
 
+fn valid_registry_token(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control() || c == '#')
+}
+
 pub fn register_document(
     path: &str,
     uid: u32,
@@ -478,6 +484,9 @@ pub fn register_document(
     persona: Option<&str>,
     document: Option<u8>,
 ) -> io::Result<()> {
+    if !valid_registry_token(user) || !valid_registry_token(app_id) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid registry token"));
+    }
     if persona.is_some_and(|p| !valid_persona(p)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid persona name"));
     }
@@ -500,6 +509,9 @@ pub fn register_document(
 /// the root-owned session.d set): marked `session`, so shell roles can be
 /// granted to it and never to an app installed under the same id.
 pub fn register_session(path: &str, uid: u32, user: &str, component_id: &str) -> io::Result<()> {
+    if !valid_registry_token(user) || !valid_registry_token(component_id) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid registry token"));
+    }
     append_binding(path, &format!("{uid} {user} {component_id} session"))
 }
 

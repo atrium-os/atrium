@@ -299,7 +299,7 @@ impl Initiator {
             init_dist: 0,
             peer_irk: None,
             peer_identity: None,
-            deadline: now_ms + SMP_TIMEOUT_MS,
+            deadline: now_ms.saturating_add(SMP_TIMEOUT_MS),
         };
         (me, vec![Action::Send(encode(req))])
     }
@@ -346,7 +346,7 @@ impl Initiator {
             self.state = State::Failed;
             return vec![Action::Failed { reason: f.reason, why: "peer failed the pairing" }];
         }
-        self.deadline = now_ms + SMP_TIMEOUT_MS;
+        self.deadline = now_ms.saturating_add(SMP_TIMEOUT_MS);
         match (self.state, child) {
             (State::WaitResponse, SmpChild::PairingResponse(r)) => self.on_response(r),
             (State::WaitPublicKey, SmpChild::PairingPublicKey(p)) => self.on_public_key(p),
@@ -573,5 +573,552 @@ impl Initiator {
             peer_identity: self.peer_identity,
         })));
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_saturates_near_u64_max() {
+        let cfg = Config {
+            io_cap: IoCap::KeyboardDisplay,
+            local_irk: [0x11; 16],
+            local_identity: (0, [1, 2, 3, 4, 5, 6]),
+        };
+        let (mut ini, _) = Initiator::start(cfg, [0; 7], [1; 7], u64::MAX - 10);
+        assert_eq!(ini.deadline(), Some(u64::MAX));
+        assert!(ini.on_pdu(&[0x0E, 0x00], u64::MAX - 5).is_empty());
+        assert_eq!(ini.deadline(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn rejects_all_non_16_key_sizes_including_7_to_15_and_over_16() {
+        let cfg = Config {
+            io_cap: IoCap::NoInputNoOutput,
+            local_irk: [0x22; 16],
+            local_identity: (0, [1, 2, 3, 4, 5, 6]),
+        };
+        for ks in (0u8..=255).filter(|&k| k != 16) {
+            let mut ini = Initiator {
+                cfg: cfg.clone(),
+                state: State::WaitResponse,
+                a: [0; 7],
+                b: [1; 7],
+                preq: [IoCap::NoInputNoOutput as u8, 0, auth::BONDING | auth::MITM | auth::SC | auth::CT2, 16, dist::ID_KEY, dist::ID_KEY],
+                pres: [0; 6],
+                keys: KeyPair::empty_for_kani([0x33; 64]),
+                pkb: [0; 64],
+                dhkey: [0; 32],
+                na: [0; 16],
+                nb: [0; 16],
+                cb: [0; 16],
+                method: Method::JustWorks,
+                passkey: 0,
+                round: 0,
+                mackey: [0; 16],
+                ltk: [0; 16],
+                resp_dist: 0,
+                init_dist: 0,
+                peer_irk: None,
+                peer_identity: None,
+                deadline: SMP_TIMEOUT_MS,
+            };
+            let rsp = [0x02, IoCap::NoInputNoOutput as u8, 0, auth::SC, ks, 0, 0];
+            let acts = ini.on_pdu(&rsp, 1);
+            assert!(ini.finished());
+            assert!(matches!(
+                acts.as_slice(),
+                [Action::Send(_), Action::Failed { reason: reason::ENCRYPTION_KEY_SIZE, .. }]
+            ));
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn test_cfg(io_cap: IoCap) -> Config {
+        Config {
+            io_cap,
+            local_irk: [0x55; 16],
+            local_identity: (0, [1, 2, 3, 4, 5, 6]),
+        }
+    }
+
+    fn any_iocap() -> IoCap {
+        let idx: u8 = kani::any();
+        kani::assume(idx <= 4);
+        IoCap::from_u8(idx).unwrap()
+    }
+
+    fn init_in_state(state: State, method: Method, io_cap: IoCap) -> Initiator {
+        let preq = [io_cap as u8, 0, auth::BONDING | auth::MITM | auth::SC | auth::CT2, 16, dist::ID_KEY, dist::ID_KEY];
+        Initiator {
+            cfg: test_cfg(io_cap),
+            state,
+            a: [0x11; 7],
+            b: [0x22; 7],
+            preq,
+            pres: [IoCap::NoInputNoOutput as u8, 0, auth::SC, 16, dist::ID_KEY, dist::ID_KEY],
+            keys: KeyPair::empty_for_kani([0x33; 64]),
+            pkb: [0x44; 64],
+            dhkey: [0x55; 32],
+            na: [0x66; 16],
+            nb: [0x77; 16],
+            cb: [0x88; 16],
+            method,
+            passkey: 123_456,
+            round: 0,
+            mackey: [0x99; 16],
+            ltk: [0xAA; 16],
+            resp_dist: 0,
+            init_dist: 0,
+            peer_irk: None,
+            peer_identity: None,
+            deadline: SMP_TIMEOUT_MS,
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn prove_iocap_and_method_invariants() {
+        let raw_io: u8 = kani::any();
+        match IoCap::from_u8(raw_io) {
+            Some(io) => {
+                assert!((io as u8) <= 4 && io as u8 == raw_io);
+            }
+            None => {
+                assert!(raw_io > 4);
+            }
+        }
+
+        let init_io = any_iocap();
+        let resp_io = any_iocap();
+        let mitm: bool = kani::any();
+        let m = method(init_io, resp_io, mitm);
+        if !mitm || init_io == IoCap::NoInputNoOutput || resp_io == IoCap::NoInputNoOutput {
+            assert_eq!(m, Method::JustWorks);
+        }
+        assert_eq!(m.authenticated(), m != Method::JustWorks);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn prove_smp_decode_arbitrary_bytes_no_panic() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+
+        match pdu::Smp::decode_full(slice) {
+            Ok(smp) => {
+                assert!(len >= 1);
+                assert!((1..=14).contains(&u8::from(smp.code)));
+                assert_eq!(smp.payload.len(), len - 1);
+            }
+            Err(_) => {
+                assert!(len == 0 || !(1..=14).contains(&buf[0]));
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_smp_short_pdu_roundtrip() {
+        let code_idx: usize = kani::any();
+        kani::assume(code_idx < 6);
+        let buf: [u8; 8] = kani::any();
+        let out = match code_idx {
+            0 => {
+                let mut raw = buf;
+                raw[0] = 0x01;
+                let p = pdu::PairingRequest::decode_full(&raw[..7]).expect("valid request");
+                let enc = encode(p);
+                assert_eq!(enc.as_slice(), &raw[..7]);
+                enc
+            }
+            1 => {
+                let mut raw = buf;
+                raw[0] = 0x02;
+                let p = pdu::PairingResponse::decode_full(&raw[..7]).expect("valid response");
+                let enc = encode(p);
+                assert_eq!(enc.as_slice(), &raw[..7]);
+                enc
+            }
+            2 => {
+                let mut raw = buf;
+                raw[0] = 0x05;
+                let p = pdu::PairingFailed::decode_full(&raw[..2]).expect("valid failed");
+                let enc = encode(p);
+                assert_eq!(enc.as_slice(), &raw[..2]);
+                enc
+            }
+            3 => {
+                let mut raw = buf;
+                raw[0] = 0x09;
+                let p = pdu::IdentityAddressInformation::decode_full(&raw[..8]).expect("valid id addr");
+                let enc = encode(p);
+                assert_eq!(enc.as_slice(), &raw[..8]);
+                enc
+            }
+            4 => {
+                let mut raw = buf;
+                raw[0] = 0x0B;
+                let p = pdu::SecurityRequest::decode_full(&raw[..2]).expect("valid sec req");
+                let enc = encode(p);
+                assert_eq!(enc.as_slice(), &raw[..2]);
+                enc
+            }
+            _ => {
+                let mut raw = buf;
+                raw[0] = 0x0E;
+                let p = pdu::PairingKeypressNotification::decode_full(&raw[..2]).expect("valid keypress");
+                let enc = encode(p);
+                assert_eq!(enc.as_slice(), &raw[..2]);
+                enc
+            }
+        };
+        std::mem::forget(out);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_smp_confirm_random_dhcheck_roundtrip() {
+        let code_idx: usize = kani::any();
+        kani::assume(code_idx < 3);
+        let mut buf: [u8; 17] = kani::any();
+        let out = match code_idx {
+            0 => {
+                buf[0] = 0x03;
+                let p = pdu::PairingConfirm::decode_full(&buf).expect("valid confirm");
+                encode(p)
+            }
+            1 => {
+                buf[0] = 0x04;
+                let p = pdu::PairingRandom::decode_full(&buf).expect("valid random");
+                encode(p)
+            }
+            _ => {
+                buf[0] = 0x0D;
+                let p = pdu::PairingDhKeyCheck::decode_full(&buf).expect("valid dhkey check");
+                encode(p)
+            }
+        };
+        assert_eq!(out.as_slice(), &buf);
+        std::mem::forget(out);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_smp_key_info_roundtrip() {
+        let code_idx: usize = kani::any();
+        kani::assume(code_idx < 3);
+        let mut buf: [u8; 17] = kani::any();
+        let out = match code_idx {
+            0 => {
+                buf[0] = 0x06;
+                let p = pdu::EncryptionInformation::decode_full(&buf).expect("valid enc info");
+                encode(p)
+            }
+            1 => {
+                buf[0] = 0x08;
+                let p = pdu::IdentityInformation::decode_full(&buf).expect("valid id info");
+                encode(p)
+            }
+            _ => {
+                buf[0] = 0x0A;
+                let p = pdu::SigningInformation::decode_full(&buf).expect("valid sign info");
+                encode(p)
+            }
+        };
+        assert_eq!(out.as_slice(), &buf);
+        std::mem::forget(out);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_smp_public_key_decode() {
+        let mut buf: [u8; 65] = kani::any();
+        buf[0] = 0x0C;
+        let pk = pdu::PairingPublicKey::decode_full(&buf).expect("exact 65-byte public key");
+        assert_eq!(pk.public_key_x, buf[1..33]);
+        assert_eq!(pk.public_key_y, buf[33..65]);
+        std::mem::forget(pk);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_smp_public_key_encode() {
+        let pk = pdu::PairingPublicKey {
+            public_key_x: kani::any(),
+            public_key_y: kani::any(),
+        };
+        let out = encode(pk.clone());
+        assert_eq!(out.len(), 65);
+        assert_eq!(out[0], 0x0C);
+        assert_eq!(out[1..33], pk.public_key_x);
+        assert_eq!(out[33..65], pk.public_key_y);
+        std::mem::forget(out);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_pairing_response_key_size_and_sc_fail_closed() {
+        let io_cap = any_iocap();
+        let mut ini = init_in_state(State::WaitResponse, Method::JustWorks, io_cap);
+
+        let resp_io: u8 = kani::any();
+        let oob: u8 = kani::any();
+        let auth_req: u8 = kani::any();
+        let key_size: u8 = kani::any();
+        let init_dist: u8 = kani::any();
+        let resp_dist: u8 = kani::any();
+        let now_ms: u64 = kani::any();
+
+        let pdu = [0x02, resp_io, oob, auth_req, key_size, init_dist, resp_dist];
+        // Note: on success, on_response encodes PairingPublicKey (32+32 bytes).
+        // Skip the valid-16 branch's 64-byte encode here so unwind(18) suffices,
+        // and verify valid key_size=16 state transition separately.
+        kani::assume(!(resp_io <= 4 && (auth_req & auth::SC != 0) && key_size == 16));
+        let acts = ini.on_pdu(&pdu, now_ms);
+
+        if resp_io > 4 {
+            assert_eq!(ini.state, State::Failed);
+            assert!(ini.finished());
+            assert!(matches!(
+                acts.as_slice(),
+                [Action::Send(_), Action::Failed { reason: reason::INVALID_PARAMETERS, .. }]
+            ));
+        } else if auth_req & auth::SC == 0 {
+            assert_eq!(ini.state, State::Failed);
+            assert!(ini.finished());
+            assert!(matches!(
+                acts.as_slice(),
+                [Action::Send(_), Action::Failed { reason: reason::AUTHENTICATION_REQUIREMENTS, .. }]
+            ));
+        } else {
+            assert_ne!(key_size, 16);
+            // Covers key_size < 7, 7..=15, and > 16 (KNOB protection).
+            assert_eq!(ini.state, State::Failed);
+            assert!(ini.finished());
+            assert!(matches!(
+                acts.as_slice(),
+                [Action::Send(_), Action::Failed { reason: reason::ENCRYPTION_KEY_SIZE, .. }]
+            ));
+        }
+        std::mem::forget(acts);
+        std::mem::forget(ini);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_pairing_response_valid_sc_16byte_transitions_to_public_key() {
+        let io_cap = any_iocap();
+        let mut ini = init_in_state(State::WaitResponse, Method::JustWorks, io_cap);
+
+        let resp_io: u8 = kani::any();
+        kani::assume(resp_io <= 4);
+        let auth_req: u8 = kani::any();
+        kani::assume(auth_req & auth::SC != 0);
+
+        let r = pdu::PairingResponse {
+            io_capability: resp_io,
+            oob_data_flag: 0,
+            auth_req,
+            maximum_encryption_key_size: 16,
+            initiator_key_distribution: kani::any(),
+            responder_key_distribution: kani::any(),
+        };
+        let acts = ini.on_response(r);
+        assert_eq!(ini.state, State::WaitPublicKey);
+        assert!(!ini.finished());
+        assert!(matches!(acts.as_slice(), [Action::Send(bytes)] if bytes.len() == 65 && bytes[0] == 0x0C));
+        std::mem::forget(acts);
+        std::mem::forget(ini);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_encrypted_key_size_bounds_and_fail_closed() {
+        let mut ini = init_in_state(State::WaitEncryption, Method::NumericComparison, IoCap::KeyboardDisplay);
+        let resp_dist: u8 = kani::any();
+        let init_dist: u8 = kani::any();
+        ini.resp_dist = resp_dist;
+        ini.init_dist = init_dist;
+
+        let ok: bool = kani::any();
+        let key_size: u8 = kani::any();
+        let acts = ini.encrypted(ok, key_size);
+
+        if !ok {
+            assert_eq!(ini.state, State::Failed);
+            assert!(matches!(
+                acts.as_slice(),
+                [Action::Failed { reason: reason::UNSPECIFIED_REASON, .. }]
+            ));
+        } else if key_size != 16 {
+            // Key size outside 16 (including 7..=15 and > 16) must fail closed.
+            assert_eq!(ini.state, State::Failed);
+            assert!(matches!(
+                acts.as_slice(),
+                [Action::Send(_), Action::Failed { reason: reason::ENCRYPTION_KEY_SIZE, .. }]
+            ));
+        } else if resp_dist & dist::ID_KEY != 0 {
+            assert_eq!(ini.state, State::WaitIdInfo);
+            assert!(acts.is_empty());
+        } else {
+            assert_eq!(ini.state, State::Done);
+            match acts.last() {
+                Some(Action::Done(bond)) => {
+                    assert_eq!(bond.key_size, 16);
+                    assert!(bond.secure_connections);
+                    assert!(bond.authenticated);
+                }
+                _ => panic!("expected Action::Done"),
+            }
+        }
+        std::mem::forget(acts);
+        std::mem::forget(ini);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_terminal_states_ignore_all_inputs() {
+        let state = if kani::any() { State::Done } else { State::Failed };
+        let mut ini = init_in_state(state, Method::NumericComparison, IoCap::KeyboardDisplay);
+        assert!(ini.finished());
+        assert_eq!(ini.deadline(), None);
+        let pdu_fail = [0x05, kani::any()];
+        let pdu_rsp = [0x02, kani::any(), 0, kani::any(), kani::any(), 0, 0];
+        let now_ms: u64 = kani::any();
+        let a1 = ini.on_pdu(&pdu_fail, now_ms);
+        let a2 = ini.on_pdu(&pdu_rsp, now_ms);
+        let a3 = ini.tick(now_ms);
+        assert_eq!(ini.state, state);
+        assert!(a1.is_empty() && a2.is_empty() && a3.is_empty());
+        std::mem::forget((a1, a2, a3, ini));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_id_distribution_fail_closed() {
+        // WaitIdInfo -> WaitIdAddr on IdentityInformation.
+        let mut ini_info = init_in_state(State::WaitIdInfo, Method::JustWorks, IoCap::NoInputNoOutput);
+        let mut id_info_pdu: [u8; 17] = kani::any();
+        id_info_pdu[0] = 0x08;
+        let acts_info = ini_info.on_pdu(&id_info_pdu, 100);
+        assert!(acts_info.is_empty());
+        assert_eq!(ini_info.state, State::WaitIdAddr);
+        assert_eq!(ini_info.peer_irk, Some(id_info_pdu[1..17].try_into().unwrap()));
+        std::mem::forget((acts_info, ini_info));
+
+        // WaitIdAddr rejects addr_type > 1, completes Bond on addr_type <= 1.
+        let mut ini_addr = init_in_state(State::WaitIdAddr, Method::NumericComparison, IoCap::KeyboardDisplay);
+        let mut id_addr_pdu: [u8; 8] = kani::any();
+        id_addr_pdu[0] = 0x09;
+        let acts_addr = ini_addr.on_pdu(&id_addr_pdu, 200);
+        if id_addr_pdu[1] > 1 {
+            assert_eq!(ini_addr.state, State::Failed);
+            assert!(matches!(
+                acts_addr.as_slice(),
+                [Action::Send(_), Action::Failed { reason: reason::INVALID_PARAMETERS, .. }]
+            ));
+        } else {
+            assert_eq!(ini_addr.state, State::Done);
+            assert_eq!(ini_addr.peer_identity, Some((id_addr_pdu[1], id_addr_pdu[2..8].try_into().unwrap())));
+        }
+        std::mem::forget((acts_addr, ini_addr));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_unexpected_pdu_in_wait_states_fails_closed() {
+        let wait_states = [State::WaitPasskey, State::WaitUser, State::WaitEncryption];
+        let s_idx: usize = kani::any();
+        kani::assume(s_idx < wait_states.len());
+        let mut ini_wait = init_in_state(wait_states[s_idx], Method::JustWorks, IoCap::NoInputNoOutput);
+        let bad_pdu: [u8; 7] = [0x01, 0, 0, 0, 16, 0, 0];
+        let acts_wait = ini_wait.on_pdu(&bad_pdu, 300);
+        assert_eq!(ini_wait.state, State::Failed);
+        assert!(matches!(
+            acts_wait.as_slice(),
+            [Action::Send(_), Action::Failed { reason: reason::UNSPECIFIED_REASON, .. }]
+        ));
+        std::mem::forget((acts_wait, ini_wait));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_passkey_entry_fail_closed() {
+        let mut pk_ini = init_in_state(State::WaitPasskey, Method::PasskeyWeEnter, IoCap::KeyboardDisplay);
+        let passkey: Option<u32> = kani::any();
+        kani::assume(passkey.is_none_or(|p| p > 999_999));
+        let pk_acts = pk_ini.passkey_entered(passkey);
+        assert_eq!(pk_ini.state, State::Failed);
+        assert!(matches!(
+            pk_acts.as_slice(),
+            [Action::Send(_), Action::Failed { reason: reason::PASSKEY_ENTRY_FAILED, .. }]
+        ));
+        std::mem::forget(pk_acts);
+        std::mem::forget(pk_ini);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_user_confirm_fail_closed() {
+        let is_nc: bool = kani::any();
+        let method = if is_nc { Method::NumericComparison } else { Method::JustWorks };
+        let mut usr_ini = init_in_state(State::WaitUser, method, IoCap::KeyboardDisplay);
+        let usr_acts = usr_ini.confirmed(false);
+        assert_eq!(usr_ini.state, State::Failed);
+        let expected_reason = if is_nc {
+            reason::NUMERIC_COMPARISON_FAILED
+        } else {
+            reason::UNSPECIFIED_REASON
+        };
+        assert!(matches!(
+            usr_acts.as_slice(),
+            [Action::Send(_), Action::Failed { reason, .. }] if *reason == expected_reason
+        ));
+        std::mem::forget(usr_acts);
+        std::mem::forget(usr_ini);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_timeout_tick_fail_closed() {
+        let mut ini = init_in_state(State::WaitResponse, Method::JustWorks, IoCap::NoInputNoOutput);
+        let tick_now: u64 = kani::any();
+        let tick_acts = ini.tick(tick_now);
+        if tick_now >= SMP_TIMEOUT_MS {
+            assert_eq!(ini.state, State::Failed);
+            assert!(matches!(tick_acts.as_slice(), [Action::Failed { .. }]));
+        } else {
+            assert_eq!(ini.state, State::WaitResponse);
+            assert!(tick_acts.is_empty());
+        }
+        std::mem::forget(tick_acts);
+        std::mem::forget(ini);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_drop_zeroizes_without_panic() {
+        let ini = init_in_state(State::Done, Method::JustWorks, IoCap::NoInputNoOutput);
+        drop(ini);
+        let has_irk: bool = kani::any();
+        let bond = Bond {
+            ltk: kani::any(),
+            key_size: 16,
+            secure_connections: true,
+            authenticated: true,
+            method: Method::NumericComparison,
+            peer_irk: has_irk.then(kani::any),
+            peer_identity: None,
+        };
+        drop(bond);
     }
 }

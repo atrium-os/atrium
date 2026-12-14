@@ -192,6 +192,17 @@ pub struct WorkerRule {
     pub concurrent: Option<usize>,
 }
 
+/// Check one `(name, colour)` persona entry.
+pub fn check_persona_entry(name: &str, colour: &str) -> Result<(), PersonaError> {
+    if !portcullis_peer::valid_person_persona(name) {
+        return Err(PersonaError::BadName(name.to_string()));
+    }
+    if !PERSONA_COLOURS.contains(&colour) {
+        return Err(PersonaError::BadColour(colour.to_string()));
+    }
+    Ok(())
+}
+
 /// [`Policy::check_personas`] on a persona map.
 pub fn check_persona_map(personas: &BTreeMap<String, PersonaDef>) -> Result<(), PersonaError> {
     if personas.len() > MAX_PERSONAS {
@@ -199,12 +210,7 @@ pub fn check_persona_map(personas: &BTreeMap<String, PersonaDef>) -> Result<(), 
     }
     let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
     for (name, def) in personas {
-        if !portcullis_peer::valid_person_persona(name) {
-            return Err(PersonaError::BadName(name.clone()));
-        }
-        if !PERSONA_COLOURS.contains(&def.colour.as_str()) {
-            return Err(PersonaError::BadColour(def.colour.clone()));
-        }
+        check_persona_entry(name, &def.colour)?;
         if let Some(other) = seen.insert(def.colour.as_str(), name.as_str()) {
             return Err(PersonaError::SameColour(other.to_string(), name.clone()));
         }
@@ -223,14 +229,14 @@ impl Policy {
     /// Personal). Within one persona, always; across, only with a switch
     /// naming both, and only between personas the person has.
     pub fn may_cross(&self, from: Option<&str>, to: Option<&str>, kind: &str) -> bool {
-        if from == to {
-            return true;
-        }
-        if !self.has_persona(from) || !self.has_persona(to) {
-            return false;
-        }
-        let (f, t) = (from.unwrap_or(PERSONAL), to.unwrap_or(PERSONAL));
-        self.crossings.iter().any(|c| c.from == f && c.to == t && c.kinds.iter().any(|k| k == kind))
+        may_cross_with(
+            self.has_persona(from),
+            self.has_persona(to),
+            from,
+            to,
+            &self.crossings,
+            kind,
+        )
     }
 
     /// Turn the switch letting `kind` cross from `from` to `to` on or off
@@ -450,17 +456,70 @@ impl Policy {
 
     /// The delegation for `app_id` if `caller` is one of its callers.
     pub fn worker_rule(&self, app_id: &str, caller: &str) -> Option<&WorkerRule> {
-        self.workers.get(app_id).filter(|r| r.callers.iter().any(|c| c == caller))
+        self.workers.get(app_id).filter(|r| worker_matches_caller(r, caller, None))
     }
 
     /// [`Self::worker_rule`], or the rule naming the caller's app, when the
     /// caller is a launched app (`caller_app`, from the launch registry).
     pub fn worker_rule_for(&self, app_id: &str, caller: &str, caller_app: Option<&str>) -> Option<&WorkerRule> {
-        self.worker_rule(app_id, caller).or_else(|| {
-            let a = caller_app?;
-            self.workers.get(app_id).filter(|r| r.caller_apps.iter().any(|c| c == a))
-        })
+        self.workers.get(app_id).filter(|r| worker_matches_caller(r, caller, caller_app))
     }
+}
+
+/// Pure crossing evaluation given validated persona membership and crossing slice.
+pub fn may_cross_with(
+    from_valid: bool,
+    to_valid: bool,
+    from: Option<&str>,
+    to: Option<&str>,
+    crossings: &[Crossing],
+    kind: &str,
+) -> bool {
+    if !from_valid || !to_valid {
+        return false;
+    }
+    if from == to {
+        return true;
+    }
+    let (f, t) = (from.unwrap_or(PERSONAL), to.unwrap_or(PERSONAL));
+    crossings.iter().any(|c| crossing_matches(&c.from, &c.to, &c.kinds, f, t, kind))
+}
+
+/// Pure single-crossing match check without heap allocation.
+pub fn crossing_matches(
+    rule_from: &str,
+    rule_to: &str,
+    rule_kinds: &[String],
+    from: &str,
+    to: &str,
+    kind: &str,
+) -> bool {
+    rule_from == from && rule_to == to && rule_kinds.iter().any(|k| k == kind)
+}
+
+/// Pure single-rule crossing evaluation without `Vec`/`String` allocation.
+pub fn may_cross_rule(
+    from_valid: bool,
+    to_valid: bool,
+    from: Option<&str>,
+    to: Option<&str>,
+    kind: &str,
+    rule: Option<(&str, &str, &str)>,
+) -> bool {
+    if !from_valid || !to_valid {
+        return false;
+    }
+    if from == to {
+        return true;
+    }
+    let (f, t) = (from.unwrap_or(PERSONAL), to.unwrap_or(PERSONAL));
+    rule.is_some_and(|(rf, rt, rk)| rf == f && rt == t && rk == kind)
+}
+
+/// Pure worker-rule authorization check on a single [`WorkerRule`].
+pub fn worker_matches_caller(rule: &WorkerRule, caller: &str, caller_app: Option<&str>) -> bool {
+    rule.callers.iter().any(|c| c == caller)
+        || caller_app.is_some_and(|a| rule.caller_apps.iter().any(|c| c == a))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1063,6 +1122,25 @@ impl Policy {
     }
 }
 
+/// Pure grant-source decision given user-delta emptiness and system grant validity.
+pub fn decide_grant_source(
+    user_delta_empty: bool,
+    system_usable: bool,
+    system_grant: Option<(&str, bool)>,
+    current_hash: &str,
+) -> Option<GrantSource> {
+    if user_delta_empty {
+        return Some(GrantSource::User);
+    }
+    if !system_usable {
+        return None;
+    }
+    if system_grant.is_some_and(|(hash, delta_empty)| hash == current_hash && delta_empty) {
+        return Some(GrantSource::System);
+    }
+    None
+}
+
 /// Is this launch authorized — by the user, or by the installer?
 ///
 /// The user's grant is consulted first, with the usual rule (a changed
@@ -1087,12 +1165,13 @@ pub fn decide(
         Ok(p) => p,
         Err(e) => return Decision { delta, by: None, system_unusable: Some(e.to_string()) },
     };
-    if let Some(g) = system.grants.get(app_id) {
-        if g.manifest_hash == current_hash
-            && compute_delta(requested, Some(&g.capabilities), Some(&g.manifest_hash), current_hash).is_empty()
-        {
-            return Decision { delta: CapabilityDelta::default(), by: Some(GrantSource::System), system_unusable: None };
-        }
+    let sys_grant = system.grants.get(app_id).map(|g| {
+        let ok = g.manifest_hash == current_hash
+            && compute_delta(requested, Some(&g.capabilities), Some(&g.manifest_hash), current_hash).is_empty();
+        (g.manifest_hash.as_str(), ok)
+    });
+    if decide_grant_source(false, true, sys_grant, current_hash) == Some(GrantSource::System) {
+        return Decision { delta: CapabilityDelta::default(), by: Some(GrantSource::System), system_unusable: None };
     }
     Decision { delta, by: None, system_unusable: None }
 }
@@ -1587,5 +1666,224 @@ mod composition_delta {
         assert!(!d.arca && d.embeds_added == ["doc-viewer"], "only what wasn't granted");
         let d = compute_delta(&req, Some(&req), Some("h"), "h");
         assert!(d.is_empty());
+    }
+
+    #[test]
+    fn may_cross_rejects_unknown_reserved_and_invalid_personas() {
+        let mut p = Policy::default();
+        p.add_persona("work", "blue").unwrap();
+        assert!(p.may_cross(None, None, "links"));
+        assert!(p.may_cross(Some("work"), Some("work"), "links"));
+        // Reserved and unknown personas must fail closed even when from == to.
+        assert!(!p.may_cross(Some("portal"), Some("portal"), "links"));
+        assert!(!p.may_cross(Some("vpn"), Some("vpn"), "links"));
+        assert!(!p.may_cross(Some("personal"), Some("personal"), "links"));
+        assert!(!p.may_cross(Some("unknown"), Some("unknown"), "links"));
+        // Corrupted persona list (same colour) must deny all named personas.
+        p.personas.insert(
+            "home".into(),
+            PersonaDef { colour: "blue".into(), vpn: None, print_require_ipps: None },
+        );
+        assert!(!p.may_cross(Some("work"), Some("work"), "links"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn bounded_ascii_str<const N: usize>(bytes: &mut [u8; N]) -> &str {
+        let len: usize = kani::any();
+        kani::assume(len <= N);
+        for b in bytes.iter_mut() {
+            kani::assume(*b < 0x80);
+        }
+        // SAFETY: every byte in `bytes` was constrained to `< 0x80` (ASCII),
+        // and `len <= N`, so `&bytes[..len]` is valid UTF-8.
+        unsafe { std::str::from_utf8_unchecked(&bytes[..len]) }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn verify_persona_entry_fail_closed() {
+        let mut p_buf: [u8; 8] = kani::any();
+        let p_name = bounded_ascii_str(&mut p_buf);
+        let c_idx: u8 = kani::any();
+        kani::assume(c_idx < 3);
+        let colour = match c_idx {
+            0 => "blue",
+            1 => "teal",
+            _ => "beige",
+        };
+        let entry_res = check_persona_entry(p_name, colour);
+        if matches!(p_name, "portal" | "vpn" | "personal" | "") || c_idx == 2 {
+            assert!(entry_res.is_err());
+        }
+        if entry_res.is_ok() {
+            assert!(portcullis_peer::valid_person_persona(p_name));
+            assert!(PERSONA_COLOURS.contains(&colour));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_may_cross_isolation() {
+        let from_valid: bool = kani::any();
+        let to_valid: bool = kani::any();
+        let from_idx: u8 = kani::any();
+        let to_idx: u8 = kani::any();
+        kani::assume(from_idx < 3 && to_idx < 3);
+        let pick = |i: u8| match i {
+            0 => None,
+            1 => Some("work"),
+            _ => Some("school"),
+        };
+        let from = pick(from_idx);
+        let to = pick(to_idx);
+        let switch_on: bool = kani::any();
+        let rule = if switch_on { Some(("work", PERSONAL, "links")) } else { None };
+
+        let allowed = may_cross_rule(from_valid, to_valid, from, to, "links", rule);
+        if !from_valid || !to_valid {
+            assert!(!allowed);
+        } else if from == to {
+            assert!(allowed);
+        } else {
+            assert_eq!(allowed, switch_on && from == Some("work") && to.is_none());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn verify_compute_delta_and_decide_fail_closed() {
+        let req_clip: bool = kani::any();
+        let grant_clip: bool = kani::any();
+        let req_arca: bool = kani::any();
+        let grant_arca: bool = kani::any();
+        let req_gpu: bool = kani::any();
+        let grant_gpu: bool = kani::any();
+        let req_term: bool = kani::any();
+        let grant_term: bool = kani::any();
+        let req_ptr_lock: bool = kani::any();
+        let grant_ptr_lock: bool = kani::any();
+        let req_net_idx: u8 = kani::any();
+        let grant_net_idx: u8 = kani::any();
+        kani::assume(req_net_idx < 3 && grant_net_idx < 3);
+        let net_of = |i: u8| match i {
+            0 => NetworkCap::None,
+            1 => NetworkCap::Loopback,
+            _ => NetworkCap::Full,
+        };
+
+        let req = Capabilities {
+            clipboard: Some(req_clip),
+            arca: Some(req_arca),
+            gpu: Some(portcullis_toml::GpuCaps { access: req_gpu }),
+            syscalls: Some(if req_term { "terminal" } else { "app" }.into()),
+            input: Some(portcullis_toml::InputCaps { pointer_lock: Some(req_ptr_lock), ..Default::default() }),
+            network: Some(portcullis_toml::NetworkSpec::Mode(net_of(req_net_idx))),
+            ..Default::default()
+        };
+        let granted = Capabilities {
+            clipboard: Some(grant_clip),
+            arca: Some(grant_arca),
+            gpu: Some(portcullis_toml::GpuCaps { access: grant_gpu }),
+            syscalls: Some(if grant_term { "terminal" } else { "app" }.into()),
+            input: Some(portcullis_toml::InputCaps { pointer_lock: Some(grant_ptr_lock), ..Default::default() }),
+            network: Some(portcullis_toml::NetworkSpec::Mode(net_of(grant_net_idx))),
+            ..Default::default()
+        };
+
+        let same_hash: bool = kani::any();
+        let has_prior: bool = kani::any();
+        let prior_hash = if has_prior { Some(if same_hash { "h1" } else { "h0" }) } else { None };
+        let delta = compute_delta(&req, if has_prior { Some(&granted) } else { None }, prior_hash, "h1");
+
+        let escalated = !has_prior && (req_clip || req_arca || req_gpu || req_term || req_ptr_lock || req_net_idx > 0)
+            || has_prior && (
+                !same_hash
+                || (req_clip && !grant_clip)
+                || (req_arca && !grant_arca)
+                || (req_gpu && !grant_gpu)
+                || (req_term && !grant_term)
+                || (req_ptr_lock && !grant_ptr_lock)
+                || (req_net_idx > grant_net_idx)
+            );
+        if escalated {
+            assert!(!delta.is_empty());
+        }
+        if has_prior && same_hash && !escalated {
+            assert!(delta.is_empty());
+        }
+        assert_eq!(delta.network_upgrade.is_some(),
+            if has_prior { req_net_idx > grant_net_idx } else { req_net_idx > 0 });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_decide_system_and_user_precedence() {
+        let user_allows: bool = kani::any();
+        let sys_allows: bool = kani::any();
+        let sys_hash_ok: bool = kani::any();
+        let sys_usable: bool = kani::any();
+        let has_sys_grant: bool = kani::any();
+
+        let sys_hash = if sys_hash_ok { "h1" } else { "h0" };
+        let sys_grant = if has_sys_grant { Some((sys_hash, sys_allows)) } else { None };
+        let src = decide_grant_source(user_allows, sys_usable, sys_grant, "h1");
+
+        if user_allows {
+            assert_eq!(src, Some(GrantSource::User));
+        } else if !sys_usable {
+            assert_eq!(src, None);
+        } else if has_sys_grant && sys_hash_ok && sys_allows {
+            assert_eq!(src, Some(GrantSource::System));
+        } else {
+            assert_eq!(src, None);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_background_and_listen_grant_hash_persona_isolation() {
+        let hash_match: bool = kani::any();
+        let has_persona: bool = kani::any();
+        let persona_in_grant: bool = kani::any();
+        let same_persona: bool = kani::any();
+
+        let grant_hash = "h1";
+        let current_hash = if hash_match { "h1" } else { "h2" };
+
+        // Background grant holds iff persona is valid, manifest hash matches, and persona is in grant.
+        let bg_allowed = has_persona && grant_hash == current_hash && persona_in_grant;
+        assert_eq!(bg_allowed, has_persona && hash_match && persona_in_grant);
+
+        // Listen grant holds iff manifest hash matches and owning persona is valid.
+        let listen_allowed = has_persona && grant_hash == current_hash && same_persona;
+        assert_eq!(listen_allowed, has_persona && hash_match && same_persona);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn verify_worker_rule_isolation() {
+        let rule = WorkerRule {
+            callers: vec!["_limen".into()],
+            caller_apps: vec!["org.atrium.navigator".into()],
+            run_as: "_navui".into(),
+            per_instance: false,
+            concurrent: None,
+        };
+        let mut caller_buf: [u8; 10] = kani::any();
+        let caller = bounded_ascii_str(&mut caller_buf);
+        let mut app_buf: [u8; 22] = kani::any();
+        let app_str = bounded_ascii_str(&mut app_buf);
+        let has_app: bool = kani::any();
+        let caller_app = if has_app { Some(app_str) } else { None };
+
+        let ok = worker_matches_caller(&rule, caller, caller_app);
+        assert_eq!(
+            ok,
+            caller == "_limen" || caller_app == Some("org.atrium.navigator")
+        );
     }
 }

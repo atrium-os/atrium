@@ -140,3 +140,44 @@ mod tests {
         assert!(!w2.accept(1)); // diff 128 → out
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn kani_replay_window_first_and_duplicate() {
+        let seq: u32 = kani::any();
+        let mut w = ReplayWindow::new();
+        assert!(w.accept(seq));
+        assert_eq!(w.highest, Some(seq));
+        assert_eq!(w.bits & 1, 1);
+        assert!(!w.accept(seq));
+    }
+
+    #[kani::proof]
+    fn kani_replay_window_bounds_and_idempotence() {
+        let s1: u32 = kani::any();
+        let s2: u32 = kani::any();
+        let s3: u32 = kani::any();
+        let mut w = ReplayWindow::new();
+        assert!(w.accept(s1));
+
+        let before_highest = w.highest;
+        let before_bits = w.bits;
+        let accepted2 = w.accept(s2);
+        if s2 == s1 || (s2 < s1 && s1 - s2 >= WINDOW) {
+            assert!(!accepted2);
+            assert_eq!(w.highest, before_highest);
+            assert_eq!(w.bits, before_bits);
+        } else {
+            assert!(accepted2);
+            // Immediate replay of s2 must be rejected regardless of ordering.
+            assert!(!w.accept(s2));
+        }
+
+        // Third arbitrary sequence never panics and preserves bit 0 invariant.
+        let _ = w.accept(s3);
+        assert_eq!(w.bits & 1, 1);
+    }
+}

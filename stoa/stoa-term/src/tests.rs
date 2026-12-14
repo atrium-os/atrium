@@ -651,3 +651,12 @@ fn osc_7770_pkg_requests() {
     // Nothing shows on the screen.
     assert!(t.rows_text().iter().all(|r| r.trim().is_empty()));
 }
+
+#[test]
+fn rep_large_grid_does_not_overflow() {
+    let mut t = Terminal::new(300, 300);
+    t.feed(b"a\x1b[3b");
+    assert_eq!(t.grid().cell(0, 0).c, 'a');
+    assert_eq!(t.grid().cell(0, 3).c, 'a');
+    assert_eq!(t.grid().cursor(), (0, 4));
+}

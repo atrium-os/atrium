@@ -250,7 +250,11 @@ impl<'a> Rd<'a> {
         if n > max {
             return Err(Malformed("field too long"));
         }
-        Ok(self.take(n as usize)?.to_vec())
+        let s = self.take(n as usize)?;
+        if s.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(s.to_vec())
     }
     fn short(&mut self) -> Result<Vec<u8>, Malformed> {
         self.bytes_max(MAX_SHORT)
@@ -270,7 +274,7 @@ impl<'a> Rd<'a> {
         let key_id = self.short()?;
         let iv = self.short()?;
         let n = self.count()?;
-        let mut subsamples = Vec::with_capacity(n as usize);
+        let mut subsamples = Vec::with_capacity((n as usize).min(self.0.len() / 8));
         for _ in 0..n {
             subsamples.push((self.u32()?, self.u32()?));
         }
@@ -298,7 +302,8 @@ impl Msg {
     /// The whole message, header included.
     pub fn encode(&self) -> Vec<u8> {
         use kind::*;
-        let mut w = W(Vec::with_capacity(64));
+        let mut w = W(Vec::with_capacity(72));
+        w.0.extend_from_slice(&[0u8; 8]);
         let k = match self {
             Msg::Init { allow_persistent, link_mask } => {
                 w.u32(*allow_persistent as u32).u32(*link_mask);
@@ -422,11 +427,10 @@ impl Msg {
             }
             Msg::Done => DONE,
         };
-        let mut out = Vec::with_capacity(8 + w.0.len());
-        out.extend_from_slice(&k.to_le_bytes());
-        out.extend_from_slice(&(w.0.len() as u32).to_le_bytes());
-        out.extend_from_slice(&w.0);
-        out
+        let payload_len = (w.0.len() - 8) as u32;
+        w.0[..4].copy_from_slice(&k.to_le_bytes());
+        w.0[4..8].copy_from_slice(&payload_len.to_le_bytes());
+        w.0
     }
 
     /// Decode one payload of kind `k` (the header already read and its length checked).
@@ -458,7 +462,7 @@ impl Msg {
                 let id = r.short()?;
                 let has_new_usable = r.bool()?;
                 let n = r.count()?;
-                let mut keys = Vec::with_capacity(n as usize);
+                let mut keys = Vec::with_capacity((n as usize).min(r.0.len() / 12));
                 for _ in 0..n {
                     keys.push(KeyInfo { key_id: r.short()?, status: r.u32()?, system_code: r.u32()? });
                 }
@@ -626,5 +630,341 @@ mod tests {
         assert_eq!(f.planes(3, 64), None); // over the limit
         f.offsets[1] = u32::MAX; // overflow
         assert_eq!(f.planes(64, 64), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use alloc::vec::Vec;
+
+    fn any_small_vec() -> Vec<u8> {
+        alloc::vec![kani::any(), kani::any()]
+    }
+
+    fn assert_roundtrip(expected_kind: u32, m: &Msg) {
+        let encoded = m.encode();
+        let hdr: [u8; 8] = encoded[..8].try_into().unwrap();
+        let (k, n) = parse_header(&hdr).expect("encoded header valid");
+        assert_eq!(k, expected_kind);
+        assert_eq!(n as usize, encoded.len() - 8);
+        let decoded = Msg::decode(expected_kind, &encoded[8..]).expect("encoded msg decodes");
+        assert_eq!(&decoded, m);
+    }
+
+    #[kani::proof]
+    fn prove_parse_header_bounds_and_no_panic() {
+        let h: [u8; 8] = kani::any();
+        let raw_len = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
+        match parse_header(&h) {
+            Ok((_, len)) => {
+                assert_eq!(len, raw_len);
+                assert!(len <= MAX_LEN);
+            }
+            Err(_) => {
+                assert!(raw_len > MAX_LEN);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_rd_primitives_caps_and_no_panic() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let mut r = Rd(&buf[..len]);
+        let max: u32 = kani::any();
+        if let Ok(v) = r.bytes_max(max) {
+            assert!(v.len() <= max as usize);
+            assert!(4 + v.len() <= len);
+        }
+
+        let mut rc = Rd(&buf[..len]);
+        if let Ok(n) = rc.count() {
+            assert!(n <= MAX_ITEMS);
+        }
+
+        let mut rb = Rd(&buf[..len]);
+        let _ = rb.bool();
+        let _ = rb.u32();
+        let _ = rb.i64();
+        let _ = rb.end();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_decode_unknown_and_truncated() {
+        let buf: [u8; 7] = kani::any();
+        let short_len: usize = if kani::any() { 0 } else if kani::any() { 1 } else if kani::any() { 2 } else { 3 };
+        assert!(matches!(Msg::decode(0x7777, &buf[..short_len]), Err(Malformed(_))));
+        assert!(Msg::decode(kind::INIT, &buf).is_err());
+        assert!(Msg::decode(kind::CLOSED, &buf[..short_len]).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_decode_cap_short_and_items() {
+        if kani::any() {
+            let over_short: u32 = kani::any();
+            kani::assume(over_short > MAX_SHORT);
+            let mut closed_buf = [0u8; 8];
+            closed_buf[..4].copy_from_slice(&over_short.to_le_bytes());
+            assert!(Msg::decode(kind::CLOSED, &closed_buf).is_err());
+        } else {
+            let over_items: u32 = kani::any();
+            kani::assume(over_items > MAX_ITEMS);
+            let mut keys_buf = [0u8; 12];
+            keys_buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+            keys_buf[8..12].copy_from_slice(&over_items.to_le_bytes());
+            assert!(Msg::decode(kind::KEYS, &keys_buf).is_err());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_decode_cap_bool_version_end() {
+        match kani::any::<u8>() % 3 {
+            0 => {
+                let bad_bool: u32 = kani::any();
+                kani::assume(bad_bool > 1);
+                let mut init_buf = [0u8; 8];
+                init_buf[..4].copy_from_slice(&bad_bool.to_le_bytes());
+                assert!(Msg::decode(kind::INIT, &init_buf).is_err());
+            }
+            1 => {
+                let bad_ver: u32 = kani::any();
+                kani::assume(bad_ver != VERSION);
+                let mut ready_buf = [0u8; 8];
+                ready_buf[..4].copy_from_slice(&bad_ver.to_le_bytes());
+                assert!(Msg::decode(kind::READY, &ready_buf).is_err());
+            }
+            _ => {
+                let trail: [u8; 2] = kani::any();
+                let trail_len: usize = if kani::any() { 1 } else { 2 };
+                assert!(Msg::decode(kind::DONE, &trail[..trail_len]).is_err());
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_roundtrip_control_fixed_msgs() {
+        if kani::any() {
+            assert_roundtrip(kind::INIT, &Msg::Init { allow_persistent: kani::any(), link_mask: kani::any() });
+        } else {
+            assert_roundtrip(kind::POLICY, &Msg::GetStatusForPolicy { promise: kani::any(), min_hdcp: kani::any() });
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_roundtrip_control_ready() {
+        assert_roundtrip(kind::READY, &Msg::Ready { cdm_version: any_small_vec() });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_roundtrip_control_closed() {
+        assert_roundtrip(kind::CLOSED, &Msg::Closed { id: any_small_vec() });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_roundtrip_control_keys() {
+        let id = any_small_vec();
+        let has_new_usable: bool = kani::any();
+        let encoded = Msg::KeysChange {
+            id: id.clone(),
+            has_new_usable,
+            keys: Vec::new(),
+        }
+        .encode();
+        let hdr: [u8; 8] = encoded[..8].try_into().unwrap();
+        let (k, n) = parse_header(&hdr).unwrap();
+        assert_eq!(k, kind::KEYS);
+        assert_eq!(n as usize, encoded.len() - 8);
+        match Msg::decode(kind::KEYS, &encoded[8..]).unwrap() {
+            Msg::KeysChange { id: dec_id, has_new_usable: dec_new, keys: dec_keys } => {
+                assert_eq!(dec_id, id);
+                assert_eq!(dec_new, has_new_usable);
+                assert!(dec_keys.is_empty());
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_roundtrip_control_load_session() {
+        assert_roundtrip(kind::LOAD, &Msg::LoadSession {
+            promise: kani::any(),
+            session_type: kani::any(),
+            id: any_small_vec(),
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_roundtrip_control_update_session() {
+        assert_roundtrip(kind::UPDATE, &Msg::UpdateSession {
+            promise: kani::any(),
+            id: Vec::new(),
+            response: any_small_vec(),
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_roundtrip_control_expiration() {
+        let id = any_small_vec();
+        let time: f64 = f64::from_bits(kani::any());
+        let m = Msg::Expiration { id: id.clone(), time };
+        let encoded = m.encode();
+        let hdr: [u8; 8] = encoded[..8].try_into().unwrap();
+        let (k, n) = parse_header(&hdr).unwrap();
+        assert_eq!(k, kind::EXPIRATION);
+        assert_eq!(n as usize, encoded.len() - 8);
+        match Msg::decode(kind::EXPIRATION, &encoded[8..]).unwrap() {
+            Msg::Expiration { id: dec_id, time: dec_time } => {
+                assert_eq!(dec_id, id);
+                assert_eq!(dec_time.to_bits(), time.to_bits());
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_roundtrip_data_sample_direct() {
+        let scheme: u32 = kani::any();
+        let crypt_byte_block: u32 = kani::any();
+        let skip_byte_block: u32 = kani::any();
+        let timestamp: i64 = kani::any();
+        let mut w = W(Vec::with_capacity(48));
+        w.sample(&Sample {
+            scheme,
+            key_id: Vec::new(),
+            iv: Vec::new(),
+            subsamples: Vec::new(),
+            crypt_byte_block,
+            skip_byte_block,
+            timestamp,
+            data: Vec::new(),
+        });
+        let mut r = Rd(&w.0);
+        let dec = r.sample().expect("encoded sample decodes");
+        r.end().expect("exact sample length");
+        assert_eq!(dec.scheme, scheme);
+        assert!(dec.key_id.is_empty());
+        assert!(dec.iv.is_empty());
+        assert!(dec.subsamples.is_empty());
+        assert_eq!(dec.crypt_byte_block, crypt_byte_block);
+        assert_eq!(dec.skip_byte_block, skip_byte_block);
+        assert_eq!(dec.timestamp, timestamp);
+        assert!(dec.data.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_roundtrip_data_init_video_msg() {
+        assert_roundtrip(kind::INIT_VIDEO, &Msg::InitVideo {
+            codec: kani::any(),
+            profile: kani::any(),
+            format: kani::any(),
+            width: kani::any(),
+            height: kani::any(),
+            extra: any_small_vec(),
+            scheme: kani::any(),
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_roundtrip_data_decrypted_ctrl_msgs() {
+        if kani::any() {
+            assert_roundtrip(kind::RESET, &Msg::ResetDecoder { stream: kani::any() });
+        } else {
+            assert_roundtrip(kind::DECRYPTED, &Msg::Decrypted {
+                status: kani::any(),
+                timestamp: kani::any(),
+                data: any_small_vec(),
+            });
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn prove_roundtrip_data_decoded_frame_msg() {
+        let frame = Frame {
+            status: kani::any(),
+            format: kani::any(),
+            width: kani::any(),
+            height: kani::any(),
+            offsets: kani::any(),
+            strides: kani::any(),
+            timestamp: kani::any(),
+            data: any_small_vec(),
+        };
+        let encoded = Msg::Decoded { frame: frame.clone() }.encode();
+        let hdr: [u8; 8] = encoded[..8].try_into().unwrap();
+        let (k, n) = parse_header(&hdr).unwrap();
+        assert_eq!(k, kind::DECODED);
+        assert_eq!(n as usize, encoded.len() - 8);
+        match Msg::decode(kind::DECODED, &encoded[8..]).unwrap() {
+            Msg::Decoded { frame: dec } => {
+                assert_eq!(dec.status, frame.status);
+                assert_eq!(dec.format, frame.format);
+                assert_eq!(dec.width, frame.width);
+                assert_eq!(dec.height, frame.height);
+                assert_eq!(dec.offsets[0], frame.offsets[0]);
+                assert_eq!(dec.offsets[1], frame.offsets[1]);
+                assert_eq!(dec.offsets[2], frame.offsets[2]);
+                assert_eq!(dec.strides[0], frame.strides[0]);
+                assert_eq!(dec.strides[1], frame.strides[1]);
+                assert_eq!(dec.strides[2], frame.strides[2]);
+                assert_eq!(dec.timestamp, frame.timestamp);
+                assert_eq!(dec.data, frame.data);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_frame_planes_bounds_no_panic() {
+        let data_len: usize = kani::any();
+        kani::assume(data_len <= 24);
+        let f = Frame {
+            status: kani::any(),
+            format: kani::any(),
+            width: kani::any(),
+            height: kani::any(),
+            offsets: kani::any(),
+            strides: kani::any(),
+            timestamp: kani::any(),
+            data: alloc::vec![0u8; data_len],
+        };
+        let max_w: u32 = kani::any();
+        let max_h: u32 = kani::any();
+
+        if let Some(planes) = f.planes(max_w, max_h) {
+            assert_eq!(f.status, status::SUCCESS);
+            assert!(f.width >= 1 && f.width <= max_w);
+            assert!(f.height >= 1 && f.height <= max_h);
+            assert!(f.format == 1 || f.format == 2);
+            let w = f.width as usize;
+            let h = f.height as usize;
+            let cw = w.div_ceil(2);
+            let ch = h.div_ceil(2);
+            for (i, &(off, stride, rows)) in planes.iter().enumerate() {
+                let (pw, ph) = if i == 0 { (w, h) } else { (cw, ch) };
+                assert_eq!(rows, ph);
+                assert!(stride >= pw);
+                let end = off.checked_add(stride.checked_mul(rows - 1).unwrap()).unwrap().checked_add(pw).unwrap();
+                assert!(end <= f.data.len());
+            }
+        }
     }
 }

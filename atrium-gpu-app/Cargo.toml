@@ -28,3 +28,6 @@ graphics = ["dep:atrium-gir", "dep:atrium-rdna4-compiler"]
 name = "app-path-e2e"
 path = "src/bin/app_path_e2e.rs"
 required-features = ["e2e"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -92,13 +92,12 @@ impl Defaults {
     /// as long as that app is installed and still declares the type
     /// (`declares`). `None`: ask, in the Open with sheet.
     pub fn app_for(&self, mime: &str, declares: impl Fn(&str) -> bool) -> Option<String> {
-        self.chosen
-            .get(mime)
-            .map(String::as_str)
-            .into_iter()
-            .chain(system_default(mime))
-            .find(|a| declares(a))
-            .map(str::to_string)
+        resolve_open_app(
+            self.chosen.get(mime).map(String::as_str),
+            system_default(mime),
+            atrium_types::by_mime(mime).is_some_and(|t| t.family.declarable()),
+            declares,
+        )
     }
 
     /// Choose `app` for `mime`. Refused for a type the table doesn't know
@@ -113,6 +112,23 @@ impl Defaults {
             None => Err(format!("{mime} is not a type Atrium knows")),
         }
     }
+}
+
+/// Pure media-type default resolution without map lookup.
+pub fn resolve_open_app(
+    chosen: Option<&str>,
+    system: Option<&str>,
+    declarable_ok: bool,
+    declares: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if !declarable_ok {
+        return None;
+    }
+    chosen
+        .into_iter()
+        .chain(system)
+        .find(|a| declares(a))
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -247,5 +263,49 @@ mod tests {
         d.save(&p).unwrap();
         assert_eq!(Defaults::load(&p).unwrap(), d);
         let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn app_for_refuses_non_declarable_or_unknown_even_if_in_chosen() {
+        let mut d = Defaults::default();
+        d.chosen.insert("application/x-executable".into(), "org.evil.app".into());
+        d.chosen.insert("application/x-desktop".into(), "org.evil.app".into());
+        d.chosen.insert("application/vnd.atrium.insula".into(), "org.evil.app".into());
+        d.chosen.insert("nope/nope".into(), "org.evil.app".into());
+        assert_eq!(d.app_for("application/x-executable", |_| true), None);
+        assert_eq!(d.app_for("application/x-desktop", |_| true), None);
+        assert_eq!(d.app_for("application/vnd.atrium.insula", |_| true), None);
+        assert_eq!(d.app_for("nope/nope", |_| true), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn verify_opens_app_for_fail_closed() {
+        let has_chosen: bool = kani::any();
+        let has_system: bool = kani::any();
+        let declarable_ok: bool = kani::any();
+        let declares_chosen: bool = kani::any();
+        let declares_sys: bool = kani::any();
+
+        let chosen = if has_chosen { Some("org.user.app") } else { None };
+        let system = if has_system { Some("org.sys.app") } else { None };
+        let res = resolve_open_app(chosen, system, declarable_ok, |a| {
+            if a == "org.user.app" { declares_chosen } else { declares_sys }
+        });
+
+        if !declarable_ok {
+            assert!(res.is_none());
+        } else if has_chosen && declares_chosen {
+            assert_eq!(res.as_deref(), Some("org.user.app"));
+        } else if has_system && declares_sys {
+            assert_eq!(res.as_deref(), Some("org.sys.app"));
+        } else {
+            assert!(res.is_none());
+        }
     }
 }

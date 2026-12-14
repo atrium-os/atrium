@@ -53,10 +53,16 @@ pub struct Picture<'a> {
     pub v: &'a [u8],
 }
 
-pub fn i420_size(w: u32, h: u32) -> Option<usize> {
+fn i420_planes(w: u32, h: u32) -> Option<(usize, usize, usize)> {
     let (w, h) = (w as usize, h as usize);
-    let c = w.div_ceil(2).checked_mul(h.div_ceil(2))?;
-    w.checked_mul(h)?.checked_add(c.checked_mul(2)?)
+    let ys = w.checked_mul(h)?;
+    let cs = w.div_ceil(2).checked_mul(h.div_ceil(2))?;
+    let total = ys.checked_add(cs.checked_mul(2)?)?;
+    Some((ys, cs, total))
+}
+
+pub fn i420_size(w: u32, h: u32) -> Option<usize> {
+    i420_planes(w, h).map(|(_, _, total)| total)
 }
 
 impl<'a> Picture<'a> {
@@ -79,12 +85,11 @@ impl<'a> Picture<'a> {
         if w == 0 || h == 0 || w > max_w || h > max_h {
             return None;
         }
+        let (ys, cs, total) = i420_planes(w, h)?;
         let body = &p[PIC_HEADER..];
-        if body.len() != i420_size(w, h)? {
+        if body.len() != total {
             return None;
         }
-        let ys = (w * h) as usize;
-        let cs = (w.div_ceil(2) * h.div_ceil(2)) as usize;
         Some(Picture { pts, width: w, height: h, y: &body[..ys], u: &body[ys..ys + cs], v: &body[ys + cs..] })
     }
 }
@@ -225,5 +230,166 @@ impl Iterator for AnnexB<'_> {
         }
         self.i = j;
         Some(start..j)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_round_trips() {
+        for (k, n) in [(DECODE, 0), (PICTURE, MAX_LEN), (u32::MAX, u32::MAX)] {
+            assert_eq!(parse_header(&header(k, n)), (k, n));
+        }
+    }
+
+    #[test]
+    fn picture_parse_and_limits() {
+        let mut payload = [0u8; PIC_HEADER + 12];
+        payload[..PIC_HEADER].copy_from_slice(&Picture::header(-42, 4, 2));
+        for (i, b) in payload[PIC_HEADER..].iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let pic = Picture::parse(&payload, 4, 2).unwrap();
+        assert_eq!(pic.pts, -42);
+        assert_eq!(pic.width, 4);
+        assert_eq!(pic.height, 2);
+        assert_eq!(pic.y, &payload[PIC_HEADER..PIC_HEADER + 8]);
+        assert_eq!(pic.u, &payload[PIC_HEADER + 8..PIC_HEADER + 10]);
+        assert_eq!(pic.v, &payload[PIC_HEADER + 10..PIC_HEADER + 12]);
+
+        assert!(Picture::parse(&payload, 3, 2).is_none());
+        assert!(Picture::parse(&payload, 4, 1).is_none());
+        assert!(Picture::parse(&payload[..payload.len() - 1], 4, 2).is_none());
+        assert!(Picture::parse(&payload[..PIC_HEADER - 1], 4, 2).is_none());
+
+        let mut zero_dim = payload;
+        zero_dim[..PIC_HEADER].copy_from_slice(&Picture::header(0, 0, 2));
+        assert!(Picture::parse(&zero_dim, 64, 64).is_none());
+    }
+
+    #[test]
+    fn i420_planes_handles_64bit_dimensions_without_u32_overflow() {
+        if usize::BITS >= 64 {
+            // w * h == 2^32, which overflows u32 in the old (w * h) calculation.
+            let (ys, cs, total) = i420_planes(65536, 65536).unwrap();
+            assert_eq!(ys, 1usize << 32);
+            assert_eq!(cs, 1usize << 30);
+            assert_eq!(total, (1usize << 32) + 2 * (1usize << 30));
+        }
+        assert_eq!(i420_size(u32::MAX, u32::MAX), None);
+    }
+
+    #[test]
+    fn split_annexb_partitions_stream() {
+        let stream = [0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x65, 9, 0, 0, 1, 0x41, 3];
+        let mut it = split_annexb(&stream);
+        assert_eq!(it.next(), Some(0..12));
+        assert_eq!(it.next(), Some(12..stream.len()));
+        assert_eq!(it.next(), None);
+        assert_eq!(split_annexb(&[]).next(), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_header_roundtrip() {
+        let kind: u32 = kani::any();
+        let len: u32 = kani::any();
+        let h = header(kind, len);
+        assert_eq!(parse_header(&h), (kind, len));
+
+        let raw: [u8; 8] = kani::any();
+        let (rk, rl) = parse_header(&raw);
+        assert_eq!(header(rk, rl), raw);
+    }
+
+    #[kani::proof]
+    fn prove_i420_size_bounds() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        if let Some(total) = i420_size(w, h) {
+            if w > 0 && h > 0 {
+                let luma = (w as usize).checked_mul(h as usize).unwrap();
+                assert!(total >= luma);
+            }
+        }
+        if w <= 7680 && h <= 4320 {
+            let total = i420_size(w, h).expect("8K I420 must fit in usize");
+            assert!(total <= MAX_LEN as usize);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_picture_parse_no_panic_and_bounds() {
+        let buf: [u8; 48] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let max_w: u32 = kani::any();
+        let max_h: u32 = kani::any();
+
+        if let Some(pic) = Picture::parse(&buf[..len], max_w, max_h) {
+            assert!(pic.width >= 1 && pic.width <= max_w);
+            assert!(pic.height >= 1 && pic.height <= max_h);
+            assert_eq!(pic.y.len(), (pic.width as usize) * (pic.height as usize));
+            assert_eq!(pic.u.len(), pic.v.len());
+            assert_eq!(PIC_HEADER + pic.y.len() + pic.u.len() + pic.v.len(), len);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_picture_roundtrip() {
+        let pts: i64 = kani::any();
+        let (w, h): (u32, u32) = match kani::any::<u8>() % 4 {
+            0 => (1, 1),
+            1 => (1, 2),
+            2 => (2, 1),
+            _ => (2, 2),
+        };
+        let max_w: u32 = kani::any();
+        let max_h: u32 = kani::any();
+        kani::assume(max_w >= w && max_h >= h);
+
+        let (ys, cs, total) = i420_planes(w, h).unwrap();
+        let mut buf: [u8; PIC_HEADER + 6] = kani::any();
+        buf[..PIC_HEADER].copy_from_slice(&Picture::header(pts, w, h));
+
+        let pic = Picture::parse(&buf[..PIC_HEADER + total], max_w, max_h).expect("valid picture");
+        assert_eq!(pic.pts, pts);
+        assert_eq!(pic.width, w);
+        assert_eq!(pic.height, h);
+        assert_eq!(pic.y.len(), ys);
+        assert_eq!(pic.u.len(), cs);
+        assert_eq!(pic.v.len(), cs);
+        assert_eq!(pic.y.as_ptr(), buf[PIC_HEADER..].as_ptr());
+        assert_eq!(pic.u.as_ptr(), buf[PIC_HEADER + ys..].as_ptr());
+        assert_eq!(pic.v.as_ptr(), buf[PIC_HEADER + ys + cs..].as_ptr());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn prove_split_annexb_no_panic_and_partition() {
+        let buf: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let mut it = split_annexb(&buf[..len]);
+        let mut prev_end = 0usize;
+        if let Some(r0) = it.next() {
+            assert_eq!(r0.start, prev_end);
+            assert!(r0.start < r0.end && r0.end <= len);
+            prev_end = r0.end;
+            if let Some(r1) = it.next() {
+                assert_eq!(r1.start, prev_end);
+                assert!(r1.start < r1.end && r1.end <= len);
+                prev_end = r1.end;
+                assert_eq!(it.next(), None);
+            }
+        }
+        assert_eq!(prev_end, len);
     }
 }

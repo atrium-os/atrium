@@ -50,13 +50,12 @@ impl LinkDefaults {
     /// as long as it is installed and still declares it (`declares`).
     /// `None`: ask.
     pub fn app_for(&self, scheme: &str, declares: impl Fn(&str) -> bool) -> Option<String> {
-        self.chosen
-            .get(scheme)
-            .map(String::as_str)
-            .into_iter()
-            .chain(system_default(scheme))
-            .find(|a| declares(a))
-            .map(str::to_string)
+        resolve_link_app(
+            self.chosen.get(scheme).map(String::as_str),
+            system_default(scheme),
+            atrium_links::declarable(scheme).is_ok(),
+            declares,
+        )
     }
 
     /// Choose `app` for `scheme`; the caller checks the app declares it.
@@ -65,6 +64,23 @@ impl LinkDefaults {
         self.chosen.insert(scheme.to_string(), app.to_string());
         Ok(())
     }
+}
+
+/// Pure link-default resolution without map lookup.
+pub fn resolve_link_app(
+    chosen: Option<&str>,
+    system: Option<&str>,
+    declarable_ok: bool,
+    declares: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if !declarable_ok {
+        return None;
+    }
+    chosen
+        .into_iter()
+        .chain(system)
+        .find(|a| declares(a))
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -86,5 +102,47 @@ mod tests {
         d.save(&p).unwrap();
         assert_eq!(LinkDefaults::load(&p).unwrap(), d);
         let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn app_for_refuses_never_taken_and_atrium_app_even_if_in_chosen() {
+        let mut d = LinkDefaults::default();
+        d.chosen.insert("javascript".into(), "org.evil.app".into());
+        d.chosen.insert("file".into(), "org.evil.app".into());
+        d.chosen.insert("atrium-app".into(), "org.evil.app".into());
+        assert_eq!(d.app_for("javascript", |_| true), None);
+        assert_eq!(d.app_for("file", |_| true), None);
+        assert_eq!(d.app_for("atrium-app", |_| true), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn verify_links_app_for_fail_closed() {
+        let has_chosen: bool = kani::any();
+        let has_system: bool = kani::any();
+        let declarable_ok: bool = kani::any();
+        let declares_chosen: bool = kani::any();
+        let declares_sys: bool = kani::any();
+
+        let chosen = if has_chosen { Some("org.user.app") } else { None };
+        let system = if has_system { Some("org.sys.app") } else { None };
+        let res = resolve_link_app(chosen, system, declarable_ok, |a| {
+            if a == "org.user.app" { declares_chosen } else { declares_sys }
+        });
+
+        if !declarable_ok {
+            assert!(res.is_none());
+        } else if has_chosen && declares_chosen {
+            assert_eq!(res.as_deref(), Some("org.user.app"));
+        } else if has_system && declares_sys {
+            assert_eq!(res.as_deref(), Some("org.sys.app"));
+        } else {
+            assert!(res.is_none());
+        }
     }
 }

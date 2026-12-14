@@ -485,10 +485,11 @@ impl Grid {
             }
         }
         let (start, end) = (top as usize * w, (bottom as usize + 1) * w);
-        self.cells[start..end].rotate_left(n as usize * w);
+        let shift = n as usize * w;
+        self.cells.copy_within(start + shift..end, start);
         let blank = self.blank();
-        for cell in &mut self.cells[end - n as usize * w..end] {
-            *cell = blank;
+        for idx in end - shift..end {
+            self.cells[idx] = blank;
         }
     }
 
@@ -501,10 +502,11 @@ impl Grid {
         let n = n.min(height);
         let w = self.cols as usize;
         let (start, end) = (top as usize * w, (bottom as usize + 1) * w);
-        self.cells[start..end].rotate_right(n as usize * w);
+        let shift = n as usize * w;
+        self.cells.copy_within(start..end - shift, start + shift);
         let blank = self.blank();
-        for cell in &mut self.cells[start..start + n as usize * w] {
-            *cell = blank;
+        for idx in start..start + shift {
+            self.cells[idx] = blank;
         }
     }
 
@@ -555,10 +557,10 @@ impl Grid {
         self.break_wide(row, col);
         let start = self.idx(row, col);
         let end = self.idx(row, 0) + self.cols as usize;
-        self.cells[start..end].rotate_right(n);
+        self.cells.copy_within(start..end - n, start + n);
         let blank = self.blank();
-        for cell in &mut self.cells[start..start + n] {
-            *cell = blank;
+        for idx in start..start + n {
+            self.cells[idx] = blank;
         }
         // A wide character pushed half off the right edge.
         let last = end - 1;
@@ -651,7 +653,7 @@ impl Grid {
     }
 
     fn tab_forward(&mut self, n: u16) {
-        for _ in 0..n {
+        for _ in 0..n.min(self.cols) {
             let mut c = self.cur_col + 1;
             while c < self.cols - 1 && !self.tabs[c as usize] {
                 c += 1;
@@ -662,7 +664,7 @@ impl Grid {
     }
 
     fn tab_back(&mut self, n: u16) {
-        for _ in 0..n {
+        for _ in 0..n.min(self.cols) {
             let mut c = self.cur_col.saturating_sub(1);
             while c > 0 && !self.tabs[c as usize] {
                 c -= 1;
@@ -747,8 +749,8 @@ impl Grid {
             let (r, c) = (((to - 1) / w) as u16, ((to - 1) % w) as u16);
             self.break_wide(r, c);
         }
-        for cell in &mut self.cells[from..to] {
-            *cell = blank;
+        for idx in from..to {
+            self.cells[idx] = blank;
         }
     }
 
@@ -791,10 +793,10 @@ impl Grid {
         }
         let start = self.idx(r, c);
         let end = self.idx(r, 0) + self.cols as usize;
-        self.cells[start..end].rotate_left(n);
+        self.cells.copy_within(start + n..end, start);
         let blank = self.blank();
-        for cell in &mut self.cells[end - n..end] {
-            *cell = blank;
+        for idx in end - n..end {
+            self.cells[idx] = blank;
         }
         self.pending_wrap = false;
     }
@@ -1265,7 +1267,7 @@ impl Perform for Grid {
             ([], 'T') if params.len() <= 1 => self.scroll_down_in(self.top, self.bottom, nth(params, 0, 1)),
             ([], 'b') => {
                 if let Some(c) = self.last {
-                    for _ in 0..nth(params, 0, 1).min(self.cols * self.rows) {
+                    for _ in 0..nth(params, 0, 1).min(self.cols.saturating_mul(self.rows)) {
                         self.put(c);
                     }
                 }
@@ -1278,10 +1280,10 @@ impl Perform for Grid {
                 3 => self.tabs.iter_mut().for_each(|t| *t = false),
                 _ => {}
             },
-            ([], 'h') => params.iter().for_each(|p| self.ansi_mode(p[0], true)),
-            ([], 'l') => params.iter().for_each(|p| self.ansi_mode(p[0], false)),
-            ([b'?'], 'h') => params.iter().for_each(|p| self.dec_mode(p[0], true)),
-            ([b'?'], 'l') => params.iter().for_each(|p| self.dec_mode(p[0], false)),
+            ([], 'h') => params.iter().for_each(|p| self.ansi_mode(p.first().copied().unwrap_or(0), true)),
+            ([], 'l') => params.iter().for_each(|p| self.ansi_mode(p.first().copied().unwrap_or(0), false)),
+            ([b'?'], 'h') => params.iter().for_each(|p| self.dec_mode(p.first().copied().unwrap_or(0), true)),
+            ([b'?'], 'l') => params.iter().for_each(|p| self.dec_mode(p.first().copied().unwrap_or(0), false)),
             ([], 'm') => {
                 let ps = param_list(params);
                 self.sgr(&ps);
@@ -1507,3 +1509,256 @@ impl Terminal {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn assert_grid_invariants(g: &Grid) {
+        assert!(g.cols >= 1 && g.rows >= 1);
+        assert_eq!(g.cells.len(), g.cols as usize * g.rows as usize);
+        assert_eq!(g.other.len(), g.cols as usize * g.rows as usize);
+        assert_eq!(g.tabs.len(), g.cols as usize);
+        assert!(g.cur_row < g.rows && g.cur_col < g.cols);
+        assert!(g.top <= g.bottom && g.bottom < g.rows);
+        assert!(g.gl < 2);
+        assert!(g.saved.row < g.rows && g.saved.col < g.cols);
+        assert!(g.other_saved.row < g.rows && g.other_saved.col < g.cols);
+    }
+
+    #[kani::proof]
+    fn kani_grid_cursor_and_margins_invariants() {
+        let mut g = Grid::new(4, 3);
+        let top: u16 = kani::any();
+        let bottom: u16 = kani::any();
+        let row: u16 = kani::any();
+        let col: u16 = kani::any();
+        let delta: u16 = kani::any();
+        let origin: bool = kani::any();
+
+        g.set_margins(top, bottom);
+        assert_grid_invariants(&g);
+
+        g.dec_mode(6, origin);
+        g.goto(row, col);
+        assert_grid_invariants(&g);
+
+        g.save_cursor();
+        g.cursor_up(delta);
+        assert_grid_invariants(&g);
+        g.cursor_down(delta);
+        assert_grid_invariants(&g);
+        g.restore_cursor();
+        assert_grid_invariants(&g);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_grid_editing_invariants() {
+        let mut g = Grid::new(2, 2);
+        let row: u16 = kani::any();
+        let col: u16 = kani::any();
+        let n: u16 = kani::any();
+        let do_insert: bool = kani::any();
+
+        g.move_to(row, col);
+        if do_insert {
+            g.insert_blanks(n);
+        } else {
+            g.delete_chars(n);
+        }
+        assert_grid_invariants(&g);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_grid_scroll_up_down_invariants() {
+        let mut g = Grid::new(2, 2);
+        let top: u16 = kani::any();
+        let bottom: u16 = kani::any();
+        let n: u16 = kani::any();
+        let up: bool = kani::any();
+
+        g.set_margins(top, bottom);
+        if up {
+            g.scroll_up_keep(g.top, g.bottom, n, false);
+        } else {
+            g.scroll_down_in(g.top, g.bottom, n);
+        }
+        assert_grid_invariants(&g);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_grid_insert_delete_lines_invariants() {
+        let mut g = Grid::new(2, 2);
+        let top: u16 = kani::any();
+        let bottom: u16 = kani::any();
+        let row: u16 = kani::any();
+        let col: u16 = kani::any();
+        let n: u16 = kani::any();
+        let insert: bool = kani::any();
+
+        g.set_margins(top, bottom);
+        g.move_to(row, col);
+        if insert {
+            g.insert_lines(n);
+        } else {
+            g.delete_lines(n);
+        }
+        assert_grid_invariants(&g);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_grid_resize_and_wide_char_invariants() {
+        let mut g = Grid::new(2, 2);
+        let row: u16 = kani::any();
+        let col: u16 = kani::any();
+
+        g.cells[0] = Cell { c: '漢', flags: flags::WIDE, ..Cell::default() };
+        g.cells[1] = Cell { c: ' ', flags: flags::WIDE_SPACER, ..Cell::default() };
+        g.move_to(row, col);
+        g.save_cursor();
+        assert_grid_invariants(&g);
+
+        g.resize(0, 0);
+        assert_grid_invariants(&g);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_perform_execute_and_esc_invariants() {
+        let mut g = Grid::new(2, 2);
+        let b0: u8 = kani::any();
+        let inter: u8 = kani::any();
+        let b1: u8 = kani::any();
+        let ignore: bool = kani::any();
+        let has_inter: bool = kani::any();
+
+        g.execute(b0);
+        assert_grid_invariants(&g);
+
+        if has_inter {
+            g.esc_dispatch(&[inter], ignore, b1);
+        } else {
+            g.esc_dispatch(&[], ignore, b1);
+        }
+        assert_grid_invariants(&g);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_perform_csi_cursor_and_margins_invariants() {
+        let finals = [b'H', b'f', b'r', b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'`', b'd', b's', b'u'];
+        let idx: usize = kani::any();
+        kani::assume(idx < finals.len());
+        let ignore: bool = kani::any();
+        let params = Params::default();
+
+        let mut g = Grid::new(2, 2);
+        g.csi_dispatch(&params, &[], ignore, finals[idx] as char);
+        assert_grid_invariants(&g);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_perform_csi_edit_and_erase_invariants() {
+        let finals = [b'L', b'M', b'@', b'P', b'X', b'S', b'T', b'J', b'K', b'I', b'Z', b'g', b'b'];
+        let idx: usize = kani::any();
+        kani::assume(idx < finals.len());
+        let ignore: bool = kani::any();
+        let params = Params::default();
+
+        let mut g = Grid::new(2, 2);
+        g.last = Some('a');
+        g.csi_dispatch(&params, &[], ignore, finals[idx] as char);
+        assert_grid_invariants(&g);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_perform_csi_modes_and_reset_invariants() {
+        let modes = [1u16, 6, 7, 9, 25, 47, 1000, 1002, 1003, 1004, 1006, 1007, 1047, 1048, 1049, 2004];
+        let idx: usize = kani::any();
+        kani::assume(idx < modes.len());
+        let on: bool = kani::any();
+
+        let mut g = Grid::new(2, 2);
+        g.dec_mode(modes[idx], on);
+        assert_grid_invariants(&g);
+        g.soft_reset();
+        assert_grid_invariants(&g);
+        g.full_reset();
+        assert_grid_invariants(&g);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_base64_decode_panic_free_and_cap() {
+        let b0: u8 = kani::any();
+        let b1: u8 = kani::any();
+        let b2: u8 = kani::any();
+        let bytes = [b0, b1, b2];
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let slice = &bytes[..len];
+
+        if let Some(decoded) = base64_decode(slice) {
+            assert!(decoded.len() <= len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_grid_write_run_and_set_cursor_invariants() {
+        let mut g = Grid::new(2, 2);
+        let row: u16 = kani::any();
+        let col: u16 = kani::any();
+        let cr: u16 = kani::any();
+        let cc: u16 = kani::any();
+        let cells = [Cell::default(), Cell { c: 'x', ..Cell::default() }];
+
+        g.write_run(row, col, &cells);
+        g.set_cursor(cr, cc);
+        assert_grid_invariants(&g);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_perform_print_ascii_invariants() {
+        let mut g = Grid::new(2, 2);
+        let b0: u8 = kani::any();
+        let autowrap: bool = kani::any();
+        let insert: bool = kani::any();
+        let dec_charset: bool = kani::any();
+        let row: u16 = kani::any();
+        let col: u16 = kani::any();
+
+        g.dec_mode(7, autowrap);
+        g.ansi_mode(4, insert);
+        if dec_charset {
+            g.esc_dispatch(&[b'('], false, b'0');
+        }
+        g.move_to(row, col);
+        g.print((b0 & 0x7f) as char);
+        assert_grid_invariants(&g);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_perform_print_wide_and_combining_invariants() {
+        let mut g = Grid::new(2, 2);
+        let wide: bool = kani::any();
+        let autowrap: bool = kani::any();
+        let insert: bool = kani::any();
+        let row: u16 = kani::any();
+        let col: u16 = kani::any();
+
+        g.dec_mode(7, autowrap);
+        g.ansi_mode(4, insert);
+        g.move_to(row, col);
+        g.print(if wide { '漢' } else { '\u{0301}' });
+        assert_grid_invariants(&g);
+    }
+}

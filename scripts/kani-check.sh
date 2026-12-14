@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 48
+    gate_begin kani 66
 else
     RUN_VAAHANA=1
-    gate_begin kani 50
+    gate_begin kani 68
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -194,5 +194,51 @@ run_kani_crate \
     "portcullis-trust" \
     "$ROOT/portcullis/portcullis-trust/Cargo.toml" \
     4
+
+run_kani_crate \
+    "jaild-policy" \
+    "$ROOT/portcullis/jaild-policy/Cargo.toml" \
+    14
+
+run_kani_crate \
+    "portcullis-policy" \
+    "$ROOT/portcullis/portcullis-policy/Cargo.toml" \
+    9
+
+run_kani_crate \
+    "hospes-codec-wire" \
+    "$ROOT/hospes/hospes-codec-wire/Cargo.toml" \
+    5
+
+run_kani_crate \
+    "hospes-proto" \
+    "$ROOT/hospes/hospes-proto/Cargo.toml" \
+    17
+
+run_kani_crate \
+    "atrium-gpu-app" \
+    "$ROOT/atrium-gpu-app/Cargo.toml" \
+    11 \
+    --lib
+
+run_kani_crate \
+    "stoa-proto" \
+    "$ROOT/stoa/stoa-proto/Cargo.toml" \
+    6
+
+run_kani_crate \
+    "stoa-term" \
+    "$ROOT/stoa/stoa-term/Cargo.toml" \
+    13
+
+run_kani_crate \
+    "vinculum-smp" \
+    "$ROOT/vinculum/vinculum-smp/Cargo.toml" \
+    17
+
+run_kani_crate \
+    "vinculum-audio" \
+    "$ROOT/vinculum/vinculum-audio/Cargo.toml" \
+    13
 
 gate_end

@@ -145,7 +145,11 @@ impl StateDiff {
             o.extend_from_slice(&m.to_be_bytes());
         }
         if let Some(t) = &self.title {
-            let b = &t.as_bytes()[..t.len().min(u16::MAX as usize)];
+            let mut len = t.len().min(u16::MAX as usize);
+            while len > 0 && !t.is_char_boundary(len) {
+                len -= 1;
+            }
+            let b = &t.as_bytes()[..len];
             o.extend_from_slice(&(b.len() as u16).to_be_bytes());
             o.extend_from_slice(b);
         }
@@ -486,5 +490,16 @@ mod tests {
         let mut client = old.grid().clone();
         diff.apply(&mut client);
         assert_eq!(&client, &new);
+    }
+
+    #[test]
+    fn encode_long_utf8_title_stays_valid_utf8() {
+        let mut title = "a".repeat(u16::MAX as usize - 1);
+        title.push('é'); // 2-byte UTF-8 sequence straddling u16::MAX
+        let mut diff = StateDiff::between(&Grid::new(4, 2), &Grid::new(4, 2));
+        diff.title = Some(title);
+        let wire = diff.encode();
+        let decoded = StateDiff::decode(&wire).expect("truncated UTF-8 title must decode cleanly");
+        assert_eq!(decoded.title.as_deref().map(str::len), Some(u16::MAX as usize - 1));
     }
 }

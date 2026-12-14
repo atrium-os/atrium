@@ -438,3 +438,147 @@ mod tests {
         assert!(target.handle(&bad_play).is_err());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    struct OneShotAvctp {
+        pdu: [u8; 12],
+        len: usize,
+        delivered: bool,
+    }
+
+    impl AvctpChannel for OneShotAvctp {
+        fn try_recv_avctp(&mut self, buf: &mut [u8; MAX_AVCTP_SDU]) -> io::Result<Option<usize>> {
+            if self.delivered {
+                return Ok(None);
+            }
+            self.delivered = true;
+            if self.len <= buf.len() {
+                buf[..self.len].copy_from_slice(&self.pdu[..self.len]);
+            }
+            Ok(Some(self.len))
+        }
+        fn send_avctp(&mut self, packet: &[u8]) -> io::Result<()> {
+            assert!(packet.len() <= MAX_AVCTP_SDU);
+            Ok(())
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_avrcp_decode_arbitrary_bytes_no_panic() {
+        let buf: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+
+        if let Ok(pkt) = pdl::AvctpSingle::decode_full(slice) {
+            assert!(len >= 3);
+            assert_eq!(pkt.payload.len(), len - 3);
+        }
+        let _ = pdl::AvcHeader::decode_full(slice);
+        let _ = pdl::PassThrough::decode_full(slice);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn prove_avrcp_passthrough_press_release_invariants() {
+        let mut target = Target::new();
+        let label: u8 = kani::any::<u8>() & 0x0F;
+        let op_byte: u8 = kani::any();
+        let buf = [
+            label << 4,
+            0x11,
+            0x0E,
+            CTYPE_CONTROL,
+            SUBUNIT_PANEL << 3,
+            OP_PASS_THROUGH,
+            op_byte,
+            0,
+        ];
+
+        let resp = target.handle(&buf).expect("valid pass-through PDU must be answered");
+        assert!(resp.pdu.len() <= MAX_AVCTP_SDU);
+        if op_byte & 0x80 != 0 {
+            assert_eq!(resp.action, None);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_avrcp_handle_unit_and_subunit_info_bounds() {
+        let mut target = Target::new();
+        let label: u8 = kani::any::<u8>() & 0x0F;
+        let first_op: u8 = kani::any();
+        let buf = [
+            label << 4,
+            0x11,
+            0x0E,
+            CTYPE_STATUS,
+            (SUBUNIT_UNIT << 3) | 7,
+            OP_SUBUNIT_INFO,
+            first_op,
+            0xFF,
+            0xFF,
+            0xFF,
+            0xFF,
+        ];
+        let resp = target.handle(&buf).expect("valid SUBUNIT INFO must succeed");
+        assert!(resp.pdu.len() <= MAX_AVCTP_SDU);
+        assert_eq!(resp.action, None);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_avrcp_bad_pdu_flood_and_poll_bounds() {
+        let bad_count: u8 = kani::any();
+        kani::assume(bad_count < MAX_BAD_PDUS);
+        let mut target = Target { bad_pdus: bad_count };
+
+        assert!(target.handle(&[]).is_err());
+        let oversized = [0u8; MAX_AVCTP_SDU + 1];
+        assert!(target.handle(&oversized).is_err());
+
+        let wrong_pid = [0x10, 0x11, 0x0A, 0x00];
+        let res = target.handle(&wrong_pid);
+        if bad_count + 1 >= MAX_BAD_PDUS {
+            assert!(res.is_err());
+        } else {
+            assert!(res.is_ok());
+            assert_eq!(target.bad_pdus, bad_count + 1);
+        }
+
+        // Poll rejects out-of-bounds SDU lengths returned by channel without panicking.
+        let mut ch = OneShotAvctp {
+            pdu: [0; 12],
+            len: MAX_AVCTP_SDU + 1,
+            delivered: false,
+        };
+        assert!(target.poll(&mut ch).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_avrcp_non_empty_passthrough_rejected() {
+        let mut target = Target::new();
+        let non_empty_play = [
+            0x20,
+            0x11,
+            0x0E,
+            CTYPE_CONTROL,
+            SUBUNIT_PANEL << 3,
+            OP_PASS_THROUGH,
+            PT_PLAY,
+            1,
+            kani::any(),
+        ];
+        let resp = target
+            .handle(&non_empty_play)
+            .expect("first non-empty pass-through returns REJECTED");
+        assert_eq!(resp.action, None);
+        assert!(resp.pdu.len() <= MAX_AVCTP_SDU);
+        assert_eq!(target.bad_pdus, 1);
+    }
+}

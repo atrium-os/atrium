@@ -199,13 +199,15 @@ pub fn render_composite(
     for p in panes {
         let g = p.grid;
         for r in 0..g.rows() {
-            let wr = p.top + r;
+            let Some(wr) = p.top.checked_add(r) else {
+                break;
+            };
             if wr >= rows {
                 break;
             }
-            let _ = write!(out, "\x1b[{};{}H", wr + 1, p.left + 1);
+            let _ = write!(out, "\x1b[{};{}H", u32::from(wr) + 1, u32::from(p.left) + 1);
             for c in 0..g.cols() {
-                if p.left + c >= cols {
+                if p.left.checked_add(c).is_none_or(|wc| wc >= cols) {
                     break;
                 }
                 emit_cell(&mut out, g.cell(r, c), &mut cur);
@@ -232,7 +234,7 @@ pub fn render_composite(
     }
 
     let (cr, cc) = cursor;
-    let _ = write!(out, "\x1b[{};{}H", cr + 1, cc + 1);
+    let _ = write!(out, "\x1b[{};{}H", u32::from(cr) + 1, u32::from(cc) + 1);
     out.into_bytes()
 }
 
@@ -259,14 +261,14 @@ pub fn render_diff(diff: &crate::StateDiff) -> Vec<u8> {
     }
     let mut cur: Option<(Color, Color, u16)> = None;
     for run in &diff.runs {
-        let _ = write!(out, "\x1b[{};{}H", run.row + 1, run.col + 1);
+        let _ = write!(out, "\x1b[{};{}H", u32::from(run.row) + 1, u32::from(run.col) + 1);
         for cell in &run.cells {
             emit_cell(&mut out, cell, &mut cur);
         }
     }
     out.push_str("\x1b[0m");
     let (cr, cc) = diff.cursor;
-    let _ = write!(out, "\x1b[{};{}H", cr + 1, cc + 1);
+    let _ = write!(out, "\x1b[{};{}H", u32::from(cr) + 1, u32::from(cc) + 1);
     out.into_bytes()
 }
 
@@ -287,7 +289,9 @@ pub fn compose_grid(
     for p in panes {
         let pg = p.grid;
         for r in 0..pg.rows() {
-            let wr = p.top + r;
+            let Some(wr) = p.top.checked_add(r) else {
+                break;
+            };
             if wr >= rows {
                 break;
             }
@@ -487,5 +491,25 @@ mod tests {
         let mut mid = Terminal::new(8, 2);
         mid.feed(&render_scrollback(t.grid(), 1));
         assert_eq!(mid.rows_text(), vec!["l2".to_string(), "l3".to_string()]);
+    }
+
+    #[test]
+    fn render_diff_max_u16_coords_does_not_overflow() {
+        let diff = crate::StateDiff {
+            resized: None,
+            runs: vec![crate::CellRun {
+                row: u16::MAX,
+                col: u16::MAX,
+                cells: vec![Cell::default()],
+            }],
+            cursor: (u16::MAX, u16::MAX),
+            modes: None,
+            title: None,
+            clipboard: None,
+            ask: None,
+        };
+        let bytes = render_diff(&diff);
+        let s = String::from_utf8(bytes).unwrap();
+        assert!(s.contains("\x1b[65536;65536H"));
     }
 }

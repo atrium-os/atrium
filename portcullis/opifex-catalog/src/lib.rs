@@ -973,7 +973,11 @@ impl Client {
     }
 
     fn leaves(&self) -> Result<Vec<Hash>, String> {
-        let b = fs::read(self.dir.join(LEAVES)).unwrap_or_default();
+        let b = match fs::read(self.dir.join(LEAVES)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(format!("{LEAVES}: {e}")),
+        };
         if b.len() % 32 != 0 {
             return Err(format!("{LEAVES}: damaged"));
         }
@@ -1009,11 +1013,15 @@ impl Client {
         }
         // 3. New entries, from the bundle that holds entry `old`.
         // A new root.toml may retire a key, so the whole log is checked again
-        // under it (old entries still against the leaves seen before).
-        let mut local = if new_root { Local::default() } else { self.local()? };
+        // under it (old entries still against the leaves seen before). Also
+        // rebuild if a prior partial commit left `catalog.toml` out of sync
+        // with `leaves`.
+        let existing_local = self.local()?;
+        let rebuild = new_root || existing_local.size != old;
+        let mut local = if rebuild { Local::default() } else { existing_local };
         local.name = root.name.clone();
         let mut seen = seen_set(&local);
-        let mut n = if new_root { 0 } else { old / BUNDLE };
+        let mut n = if rebuild { 0 } else { old / BUNDLE };
         while n * BUNDLE < head.size {
             let count = (head.size - n * BUNDLE).min(BUNDLE);
             let bytes = fetch(&bundle_name(n, count))?;
@@ -1025,7 +1033,7 @@ impl Client {
                     if leaves[idx] != h {
                         return Err(format!("entry {idx} differs from the one seen before (history rewritten)"));
                     }
-                    if !new_root {
+                    if !rebuild {
                         continue;
                     }
                 }

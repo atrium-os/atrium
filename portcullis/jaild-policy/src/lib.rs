@@ -186,6 +186,26 @@ impl SysfilParams {
     }
 }
 
+/// Validate a single sysfil token (syscall name, ioctl hex, sockopt, or address family).
+pub fn valid_sysfil_token(it: &str) -> bool {
+    let it = it.trim_ascii();
+    !it.is_empty() && it.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.'))
+}
+
+/// Resolve the effective `sysfil.mode` for a profile: never looser than `policy_mode`.
+pub fn resolve_sysfil_mode(policy_mode: i32, class_mode: Option<i32>) -> Result<i32, &'static str> {
+    if !(1..=3).contains(&policy_mode) {
+        return Err("policy sysfil.mode is not 1, 2 or 3");
+    }
+    if let Some(m) = class_mode {
+        if !(1..=3).contains(&m) {
+            return Err("class sysfil.mode is not 1, 2 or 3");
+        }
+        return Ok(m.max(policy_mode));
+    }
+    Ok(policy_mode)
+}
+
 impl SysfilPolicy {
     /// Resolve a profile by name, following `include`s (no cycles, depth 8).
     pub fn resolve(&self, name: &str) -> Result<SysfilParams, String> {
@@ -198,7 +218,7 @@ impl SysfilPolicy {
         if let Some(m) = own.filter(|m| !(1..=3).contains(m)) {
             return Err(format!("sysfil profile {name:?}: mode {m} is not 1, 2 or 3"));
         }
-        let mode = own.map_or(self.mode, |m| m.max(self.mode));
+        let mode = resolve_sysfil_mode(self.mode, own).map_err(str::to_string)?;
         let join = |s: &Option<std::collections::BTreeSet<String>>| {
             s.as_ref().map(|v| v.iter().cloned().collect::<Vec<_>>().join(","))
         };
@@ -234,7 +254,7 @@ impl SysfilPolicy {
                 for it in items.iter() {
                     let it = it.trim();
                     // The kernel splits on commas; an entry must be one token.
-                    if it.is_empty() || !it.chars().all(|c| c.is_ascii_alphanumeric() || "_:.".contains(c)) {
+                    if !valid_sysfil_token(it) {
                         return Err(format!("sysfil profile {name:?}: bad entry {it:?}"));
                     }
                     set.insert(it.to_string());
@@ -498,14 +518,34 @@ fn is_safe_build_jail_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn has_clean_segments(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes[0] == b'/' || bytes[bytes.len() - 1] == b'/' {
+        return false;
+    }
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' {
+            let seg = &bytes[seg_start..i];
+            if seg.is_empty() || seg == b"." || seg == b".." {
+                return false;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    true
+}
+
 fn is_clean_abs_path(p: &str) -> bool {
-    if !p.starts_with('/') || p.len() < 2 || p.len() > 512 || p.ends_with('/') {
+    let b = p.as_bytes();
+    if b.len() < 2 || b.len() > 512 || b[0] != b'/' || b[b.len() - 1] == b'/' {
         return false;
     }
-    if p.bytes().any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace()) {
+    if b.iter().any(|&c| c < 0x20 || c == 0x7f || c.is_ascii_whitespace()) {
         return false;
     }
-    p[1..].split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+    has_clean_segments(&b[1..])
 }
 
 fn normalize_rel_dest(dest: &str) -> Option<&str> {
@@ -516,10 +556,7 @@ fn normalize_rel_dest(dest: &str) -> Option<&str> {
         return None;
     }
     let rel = dest.strip_prefix('/').unwrap_or(dest);
-    if rel.is_empty() || rel.ends_with('/') {
-        return None;
-    }
-    if !rel.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..") {
+    if !has_clean_segments(rel.as_bytes()) {
         return None;
     }
     Some(rel)
@@ -565,21 +602,25 @@ fn is_forbidden_build_env_key(k: &str) -> bool {
 /// Parse a signed toolchain layer directory name `<name>@<version>` matching
 /// `portcullis_toml::layer::parse_ref`.
 fn parse_layer_ref(seg: &str) -> Option<(&str, &str)> {
-    if seg.is_empty() || seg.len() > 128 || seg.contains('/') || seg.contains('\0') {
+    let b = seg.as_bytes();
+    if b.is_empty() || b.len() > 128 || b.iter().any(|&c| c == b'/' || c == 0) {
         return None;
     }
-    let (name, ver) = seg.split_once('@')?;
+    let at = b.iter().position(|&c| c == b'@')?;
+    let name = &seg[..at];
+    let ver = &seg[at + 1..];
     let nb = name.as_bytes();
     let vb = ver.as_bytes();
     let name_ok = !nb.is_empty()
         && nb.len() <= 32
         && nb[0].is_ascii_lowercase()
         && nb.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    let has_dotdot = vb.windows(2).any(|w| w == b"..");
     let ver_ok = !vb.is_empty()
         && vb.len() <= 32
         && vb[0].is_ascii_alphanumeric()
         && vb.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'+'))
-        && !ver.contains("..");
+        && !has_dotdot;
     (name_ok && ver_ok).then_some((name, ver))
 }
 
@@ -667,6 +708,35 @@ impl BuildJailPolicy {
                 format!("wallclock_secs {} outside 1..={BUILD_JAIL_MAX_WALLCLOCK_SECS}", self.wallclock_secs)));
         }
         Ok(())
+    }
+
+    /// Validate mandatory `rctl` bounds for a build-jail request without allocation.
+    pub fn validate_rctl_bounds(
+        &self,
+        rctl_memoryuse_mb: Option<u64>,
+        rctl_pcpu: Option<u32>,
+    ) -> Result<BuildJailRctl, &'static str> {
+        if rctl_memoryuse_mb.is_none() && rctl_pcpu.is_none() {
+            return Err("build_jail.rctl.missing");
+        }
+        let Some(memoryuse_mb) = rctl_memoryuse_mb else {
+            return Err("build_jail.rctl.memoryuse");
+        };
+        if !(BUILD_JAIL_MIN_MEMORY_MB..=self.max_memoryuse_mb).contains(&memoryuse_mb) {
+            return Err("build_jail.rctl.memoryuse");
+        }
+        let Some(pcpu) = rctl_pcpu else {
+            return Err("build_jail.rctl.pcpu");
+        };
+        if !(1..=self.max_pcpu).contains(&pcpu) {
+            return Err("build_jail.rctl.pcpu");
+        }
+        Ok(BuildJailRctl {
+            memoryuse_mb,
+            pcpu,
+            max_procs: self.max_procs,
+            wallclock_secs: self.wallclock_secs,
+        })
     }
 
     /// Validate a build-jail create request fail-closed. Returns the four
@@ -1091,13 +1161,24 @@ impl PinnedRuleset {
     /// May a jail on this ruleset run `path`?
     pub fn allows_exec(&self, path: &str) -> bool {
         if !self.exec_dir {
-            return path == self.exec_path;
+            return is_clean_abs_path(&self.exec_path) && path == self.exec_path;
+        }
+        let Some(dir) = self.exec_path.strip_suffix('/') else { return false };
+        if !is_clean_abs_path(dir) {
+            return false;
         }
         let Some(rest) = path.strip_prefix(&self.exec_path) else { return false };
-        let parts: Vec<&str> = rest.split('/').collect();
-        self.exec_path.ends_with('/') && parts.len() == 2
-            && parts.iter().all(|c| !c.is_empty() && c.len() <= 128 && !c.starts_with('.')
-                && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+        let rb = rest.as_bytes();
+        let Some(slash) = rb.iter().position(|&b| b == b'/') else { return false };
+        let pkg = &rb[..slash];
+        let file = &rb[slash + 1..];
+        !file.contains(&b'/')
+            && [pkg, file].iter().all(|c| {
+                !c.is_empty()
+                    && c.len() <= 128
+                    && c[0] != b'.'
+                    && c.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
     }
 
     /// May a jail on this ruleset run as `uid`?
@@ -1110,6 +1191,9 @@ impl PinnedRuleset {
 
     /// Does this pin allow `name` as a request's jail name?
     pub fn matches_name(&self, name: &str) -> bool {
+        if self.jail_name.is_empty() || !is_safe_build_jail_name(name) {
+            return false;
+        }
         if self.name_prefix {
             name.len() > self.jail_name.len() && name.starts_with(&self.jail_name)
         } else {
@@ -1126,10 +1210,14 @@ impl PinnedRuleset {
     /// mountpoint must be one plain component directly under the prefix.
     pub fn allows_fuse(&self, device: &str, mnt: &str) -> bool {
         let Some(prefix) = self.fuse_mount_prefix.as_deref() else { return false };
-        let leaf = mnt.strip_prefix(prefix.trim_end_matches('/')).and_then(|r| r.strip_prefix('/'));
+        let clean_prefix = prefix.trim_end_matches('/');
+        if !is_clean_abs_path(clean_prefix) {
+            return false;
+        }
+        let leaf = mnt.strip_prefix(clean_prefix).and_then(|r| r.strip_prefix('/'));
         let leaf_ok = leaf.is_some_and(|l| !l.is_empty() && l.len() <= 64 && !l.starts_with('.')
             && l.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)));
-        leaf_ok && prefix.starts_with('/') && self.fuse_devices.iter().any(|pat| grant_matches(pat, device))
+        leaf_ok && self.fuse_devices.iter().any(|pat| grant_matches(pat, device))
     }
 }
 
@@ -1137,6 +1225,9 @@ impl PinnedRuleset {
 /// literal: `hidraw#`, `u2f/#`, `ugen#.#`, `usb/#.#.0`. A `#` is never
 /// followed by a digit in a pattern, so the match is unambiguous.
 pub fn grant_matches(pat: &str, node: &str) -> bool {
+    if pat.is_empty() || node.is_empty() {
+        return false;
+    }
     let (mut p, mut n) = (pat.as_bytes(), node.as_bytes());
     while let Some((&c, rest)) = p.split_first() {
         if c == b'#' {
@@ -1269,7 +1360,76 @@ pub enum GpuGrantRefusal {
     StaleAttestation { attested: String, live: String },
 }
 
+/// Allocation-free verdict for [`GpuDrivers::check_attestation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuAttestationVerdict {
+    Ok,
+    TestNotPassed,
+    NotProduction,
+    NoAttestedCommit,
+    DirtyBuild,
+    StaleAttestation,
+}
+
 impl GpuDrivers {
+    /// Allocation-free attestation check on raw fields.
+    pub fn check_attestation_fields(
+        status: &GpuDriverStatus,
+        isolation_test_passed: bool,
+        isolation_test_commit: &str,
+        live_build_id: &str,
+    ) -> GpuAttestationVerdict {
+        if !isolation_test_passed {
+            return GpuAttestationVerdict::TestNotPassed;
+        }
+        if *status != GpuDriverStatus::Production {
+            return GpuAttestationVerdict::NotProduction;
+        }
+        let attested = isolation_test_commit.trim_ascii();
+        if attested.is_empty()
+            || attested.bytes().all(|b| b == b'0')
+            || !attested.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return GpuAttestationVerdict::NoAttestedCommit;
+        }
+        let live = live_build_id.trim_ascii();
+        if live.is_empty() || live == "unknown" || live.as_bytes().ends_with(b"-dirty") {
+            return GpuAttestationVerdict::DirtyBuild;
+        }
+        if !live.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return GpuAttestationVerdict::StaleAttestation;
+        }
+        // Either side may be an abbreviated hash: match on the common prefix,
+        // but never on fewer than 7 hex digits.
+        let n = attested.len().min(live.len());
+        if n < 7 || attested.as_bytes()[..n] != live.as_bytes()[..n] {
+            return GpuAttestationVerdict::StaleAttestation;
+        }
+        GpuAttestationVerdict::Ok
+    }
+
+    /// Pure attestation gate on a single `GpuDriverAttestation`.
+    pub fn check_attestation(a: &GpuDriverAttestation, live_build_id: &str) -> Result<(), GpuGrantRefusal> {
+        match Self::check_attestation_fields(
+            &a.status,
+            a.isolation_test_passed,
+            &a.isolation_test_commit,
+            live_build_id,
+        ) {
+            GpuAttestationVerdict::Ok => Ok(()),
+            GpuAttestationVerdict::TestNotPassed => Err(GpuGrantRefusal::TestNotPassed),
+            GpuAttestationVerdict::NotProduction => Err(GpuGrantRefusal::NotProduction),
+            GpuAttestationVerdict::NoAttestedCommit => Err(GpuGrantRefusal::NoAttestedCommit),
+            GpuAttestationVerdict::DirtyBuild => {
+                Err(GpuGrantRefusal::DirtyBuild { live: live_build_id.trim().to_string() })
+            }
+            GpuAttestationVerdict::StaleAttestation => Err(GpuGrantRefusal::StaleAttestation {
+                attested: a.isolation_test_commit.trim().to_string(),
+                live: live_build_id.trim().to_string(),
+            }),
+        }
+    }
+
     /// The capability gate. `live_build_id` is what the bound driver reports
     /// (`dev.<driver>.0.build_id`, a `git describe` of the kmod tree). Every
     /// condition must hold; anything unknown refuses, the safe direction.
@@ -1277,30 +1437,7 @@ impl GpuDrivers {
         -> Result<(), GpuGrantRefusal>
     {
         let a = self.attested.get(driver).ok_or(GpuGrantRefusal::NotAttested)?;
-        if !a.isolation_test_passed {
-            return Err(GpuGrantRefusal::TestNotPassed);
-        }
-        if a.status != GpuDriverStatus::Production {
-            return Err(GpuGrantRefusal::NotProduction);
-        }
-        let attested = a.isolation_test_commit.trim();
-        if attested.is_empty() || attested.chars().all(|c| c == '0') {
-            return Err(GpuGrantRefusal::NoAttestedCommit);
-        }
-        let live = live_build_id.trim();
-        if live.is_empty() || live == "unknown" || live.ends_with("-dirty") {
-            return Err(GpuGrantRefusal::DirtyBuild { live: live.to_string() });
-        }
-        // Either side may be an abbreviated hash: match on the common prefix,
-        // but never on fewer than 7 hex digits.
-        let n = attested.len().min(live.len());
-        if n < 7 || attested[..n] != live[..n] {
-            return Err(GpuGrantRefusal::StaleAttestation {
-                attested: attested.to_string(),
-                live: live.to_string(),
-            });
-        }
-        Ok(())
+        Self::check_attestation(a, live_build_id)
     }
 }
 
@@ -1967,5 +2104,454 @@ max_simultaneous_per_user = 1
         // Removing 65058 from allowed_system_uids also fails policy validation.
         p.uid.allowed_system_uids.retain(|&u| u != 65058);
         assert_eq!(base.validate_policy(&p).unwrap_err().rule, "build_jail.policy.uid");
+    }
+
+    #[test]
+    fn gpu_grant_check_rejects_non_hex_and_non_utf8_without_panicking() {
+        let d = drivers(r#"
+            [attested.atrium-gpu-amd]
+            status = "production"
+            isolation_test_passed = true
+            isolation_test_commit = "4c9f6b2c"
+
+            [attested.bad-commit]
+            status = "production"
+            isolation_test_passed = true
+            isolation_test_commit = "4c9f6b2\u00e9"
+        "#);
+        // Must not panic on multi-byte UTF-8 at byte boundary 7/8, and must refuse.
+        assert!(matches!(
+            d.grant_check("atrium-gpu-amd", "4c9f6b2\u{00e9}"),
+            Err(GpuGrantRefusal::StaleAttestation { .. })
+        ));
+        assert!(matches!(
+            d.grant_check("atrium-gpu-amd", "4c9f6b2c-evil"),
+            Err(GpuGrantRefusal::StaleAttestation { .. })
+        ));
+        assert!(matches!(
+            d.grant_check("atrium-gpu-amd", "4c9f6b2c-dirty-2"),
+            Err(GpuGrantRefusal::StaleAttestation { .. })
+        ));
+        assert_eq!(
+            d.grant_check("bad-commit", "4c9f6b2c"),
+            Err(GpuGrantRefusal::NoAttestedCommit)
+        );
+    }
+
+    #[test]
+    fn pinned_ruleset_rejects_root_prefixes_empty_names_and_empty_grants() {
+        let root_fuse = PinnedRuleset {
+            id: 31,
+            jail_name: "atrium-capsa-".into(),
+            exec_path: "/usr/local/bin/atrium-capsa-fuse".into(),
+            uid: 65031,
+            name_prefix: true,
+            fuse_devices: vec!["da#".into()],
+            fuse_mount_prefix: Some("/".into()),
+            ..Default::default()
+        };
+        assert!(!root_fuse.allows_fuse("da0", "/etc"));
+
+        let dirty_fuse = PinnedRuleset {
+            fuse_mount_prefix: Some("/media/../etc".into()),
+            ..root_fuse.clone()
+        };
+        assert!(!dirty_fuse.allows_fuse("da0", "/media/../etc/passwd"));
+
+        let root_exec = PinnedRuleset {
+            id: 33,
+            jail_name: "atrium-driver-".into(),
+            exec_path: "/".into(),
+            exec_dir: true,
+            uid: 61000,
+            uid_last: Some(61499),
+            name_prefix: true,
+            ..Default::default()
+        };
+        assert!(!root_exec.allows_exec("/etc/passwd"));
+
+        let empty_prefix = PinnedRuleset {
+            jail_name: String::new(),
+            name_prefix: true,
+            ..Default::default()
+        };
+        assert!(!empty_prefix.matches_name("anything"));
+        assert!(!root_fuse.matches_name("atrium-capsa-../etc"));
+        assert!(!grant_matches("", ""));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn bounded_ascii_str<const N: usize>(bytes: &mut [u8; N]) -> &str {
+        let len: usize = kani::any();
+        kani::assume(len <= N);
+        for b in bytes.iter_mut() {
+            kani::assume(*b < 0x80);
+        }
+        // SAFETY: every byte in `bytes` was constrained to `< 0x80` (ASCII),
+        // and `len <= N`, so `&bytes[..len]` is valid UTF-8.
+        unsafe { std::str::from_utf8_unchecked(&bytes[..len]) }
+    }
+
+    #[kani::proof]
+    fn verify_pinned_ruleset_uid_bounds() {
+        let pin_uid: u32 = kani::any();
+        let uid_last: Option<u32> = kani::any();
+        let req_uid: u32 = kani::any();
+        let pin = PinnedRuleset {
+            uid: pin_uid,
+            uid_last,
+            ..Default::default()
+        };
+        let allowed = pin.allows_uid(req_uid);
+        match uid_last {
+            Some(last) => {
+                if last < pin_uid {
+                    assert!(!allowed);
+                } else {
+                    assert_eq!(allowed, req_uid >= pin_uid && req_uid <= last);
+                }
+            }
+            None => assert_eq!(allowed, req_uid == pin_uid),
+        }
+        if pin_uid > 0 {
+            assert!(!pin.allows_uid(0));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn verify_pinned_ruleset_name_matching_fail_closed() {
+        let mut buf: [u8; 16] = kani::any();
+        let name = bounded_ascii_str(&mut buf);
+        let name_prefix: bool = kani::any();
+        let use_empty: bool = kani::any();
+        let jail_name = if use_empty { "" } else { "atrium-cap-" };
+        let pin = PinnedRuleset {
+            jail_name: jail_name.to_string(),
+            name_prefix,
+            ..Default::default()
+        };
+        let ok = pin.matches_name(name);
+        if use_empty || name.is_empty() {
+            assert!(!ok);
+        }
+        if ok {
+            assert!(is_safe_build_jail_name(name));
+            if name_prefix {
+                assert!(name.len() > jail_name.len());
+                assert!(name.starts_with(jail_name));
+            } else {
+                assert_eq!(name, jail_name);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_pinned_ruleset_exec_exact_fail_closed() {
+        let mut buf: [u8; 7] = kani::any();
+        let path = bounded_ascii_str(&mut buf);
+        let pin = PinnedRuleset {
+            exec_path: "/bin/s".to_string(),
+            exec_dir: false,
+            ..Default::default()
+        };
+        assert_eq!(pin.allows_exec(path), path == "/bin/s");
+        let empty_pin = PinnedRuleset { exec_path: String::new(), exec_dir: false, ..Default::default() };
+        assert!(!empty_pin.allows_exec(""));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_pinned_ruleset_exec_dir_fail_closed() {
+        let mut buf: [u8; 8] = kani::any();
+        let path = bounded_ascii_str(&mut buf);
+        let pin = PinnedRuleset {
+            exec_path: "/d/".to_string(),
+            exec_dir: true,
+            ..Default::default()
+        };
+        if pin.allows_exec(path) {
+            assert!(!path.as_bytes().contains(&0));
+            assert!(path.starts_with("/d/"));
+            let rest = &path.as_bytes()["/d/".len()..];
+            let slash = rest.iter().position(|&b| b == b'/').unwrap();
+            let pkg = &rest[..slash];
+            let file = &rest[slash + 1..];
+            assert!(!pkg.is_empty() && pkg[0] != b'.');
+            assert!(!file.is_empty() && file[0] != b'.' && !file.contains(&b'/'));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_pinned_ruleset_fuse_fail_closed() {
+        let mut mnt_buf: [u8; 6] = kani::any();
+        let mnt = bounded_ascii_str(&mut mnt_buf);
+        let pin = PinnedRuleset {
+            fuse_devices: vec!["da#".to_string()],
+            fuse_mount_prefix: Some("/m".to_string()),
+            ..Default::default()
+        };
+        if pin.allows_fuse("da0", mnt) {
+            assert!(mnt.starts_with("/m/"));
+            let leaf = &mnt.as_bytes()["/m/".len()..];
+            assert!(!leaf.is_empty() && leaf[0] != b'.' && !leaf.contains(&b'/'));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_pinned_ruleset_misconfigured_prefixes_fail_closed() {
+        let root_exec = PinnedRuleset { exec_path: "/".into(), exec_dir: true, ..Default::default() };
+        assert!(!root_exec.allows_exec("/a/b"));
+
+        let none_fuse = PinnedRuleset { fuse_mount_prefix: None, ..Default::default() };
+        assert!(!none_fuse.allows_fuse("da0", "/m/x"));
+
+        let root_fuse = PinnedRuleset { fuse_mount_prefix: Some("/".into()), ..Default::default() };
+        assert!(!root_fuse.allows_fuse("da0", "/etc"));
+
+        let dirty_fuse = PinnedRuleset { fuse_mount_prefix: Some("/m/../e".into()), ..Default::default() };
+        assert!(!dirty_fuse.allows_fuse("da0", "/m/../e/x"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_grant_matches_bounds() {
+        let mut n_buf: [u8; 9] = kani::any();
+        let node = bounded_ascii_str(&mut n_buf);
+        assert!(!grant_matches("", node));
+        if grant_matches("u2f/#", node) {
+            assert!(node.starts_with("u2f/"));
+            let suffix = &node["u2f/".len()..];
+            assert!(!suffix.is_empty() && suffix.len() <= 4);
+            assert!(suffix.bytes().all(|b| b.is_ascii_digit()));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn verify_gpu_grant_check_fail_closed() {
+        let mut live_buf: [u8; 8] = kani::any();
+        let live = bounded_ascii_str(&mut live_buf);
+        let passed: bool = kani::any();
+        let st_idx: u8 = kani::any();
+        kani::assume(st_idx < 3);
+        let status = match st_idx {
+            0 => GpuDriverStatus::Production,
+            1 => GpuDriverStatus::Experimental,
+            _ => GpuDriverStatus::Broken,
+        };
+        let att = if kani::any() { "4c9f6b2c" } else { "00000000" };
+        let verdict = GpuDrivers::check_attestation_fields(&status, passed, att, live);
+        if verdict == GpuAttestationVerdict::Ok {
+            assert!(passed);
+            assert_eq!(st_idx, 0);
+            assert_eq!(att, "4c9f6b2c");
+            let l_t = live.trim_ascii();
+            assert!(l_t.len() >= 7);
+            assert!(l_t.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(!l_t.as_bytes().ends_with(b"-dirty"));
+        }
+        // Explicit multi-byte UTF-8 boundary check: must not panic and must fail closed.
+        assert_ne!(
+            GpuDrivers::check_attestation_fields(&status, passed, att, "4c9f6b2\u{00e9}"),
+            GpuAttestationVerdict::Ok
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_clean_abs_path_fail_closed() {
+        let mut buf: [u8; 6] = kani::any();
+        let s = bounded_ascii_str(&mut buf);
+
+        if is_clean_abs_path(s) {
+            let b = s.as_bytes();
+            assert!(b.len() >= 2 && b[0] == b'/' && b[b.len() - 1] != b'/');
+            assert!(!b.contains(&0));
+            assert!(has_clean_segments(&b[1..]));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_normalize_rel_dest_fail_closed() {
+        let mut buf: [u8; 6] = kani::any();
+        let s = bounded_ascii_str(&mut buf);
+
+        if let Some(rel) = normalize_rel_dest(s) {
+            let b = rel.as_bytes();
+            assert!(!b.is_empty() && b[0] != b'/' && b[b.len() - 1] != b'/');
+            assert!(has_clean_segments(b));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_layer_ref_fail_closed() {
+        let mut buf: [u8; 6] = kani::any();
+        let s = bounded_ascii_str(&mut buf);
+
+        if let Some((name, ver)) = parse_layer_ref(s) {
+            assert!(!name.is_empty() && !ver.is_empty());
+            assert!(!s.as_bytes().contains(&b'/') && !s.as_bytes().contains(&0));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn verify_forbidden_filters_fail_closed() {
+        let path_idx: u8 = kani::any();
+        kani::assume(path_idx < 5);
+        let p = match path_idx {
+            0 => "/etc",
+            1 => "/etc/atrium",
+            2 => "/atrium/sockets",
+            3 => "/var/db/arca",
+            _ => "/usr/local/etc/x",
+        };
+        assert!(is_forbidden_build_ro_path(p));
+
+        let key_idx: u8 = kani::any();
+        kani::assume(key_idx < 4);
+        let k = match key_idx {
+            0 => "ARCA_TOKEN",
+            1 => "LD_PRELOAD",
+            2 => "RUSTC_WRAPPER",
+            _ => "AWS_SECRET_ACCESS_KEY",
+        };
+        assert!(is_forbidden_build_env_key(k));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_sysfil_mode_and_token_invariants() {
+        let mode: i32 = kani::any();
+        let class_mode: Option<i32> = kani::any();
+        let mut tok_buf: [u8; 5] = kani::any();
+        let tok = bounded_ascii_str(&mut tok_buf);
+
+        let res = resolve_sysfil_mode(mode, class_mode);
+        if !(1..=3).contains(&mode) || class_mode.is_some_and(|cm| !(1..=3).contains(&cm)) {
+            assert!(res.is_err());
+        }
+        if let Ok(resolved) = res {
+            assert!((1..=3).contains(&resolved));
+            assert!(resolved >= mode);
+        }
+        if valid_sysfil_token(tok) {
+            assert!(!tok.trim_ascii().is_empty());
+            assert!(!tok.contains(','));
+            assert!(!tok.contains('\0'));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(40)]
+    fn verify_build_jail_claims_and_rctl_bounds() {
+        let policy = Policy {
+            schema_version: SCHEMA_VERSION,
+            mount_sources: MountSources {
+                ro_paths: vec![],
+                rw_paths: vec![],
+                rw_patterns: vec![],
+                rw_subtrees: vec![],
+                rw_owned_patterns: vec![],
+                ro_subtrees: vec![],
+                ro_patterns: vec![],
+                max_tmpfs_mb: 256,
+            },
+            devfs_rulesets: DevfsRulesets {
+                allowed: vec![],
+                allowed_ids: vec![22],
+                pinned: vec![],
+            },
+            exec_paths: ExecPaths {
+                allowed_prefixes: vec![],
+                instance_root_dir: None,
+            },
+            env: EnvAllow {
+                allowed_keys: vec![],
+                allowed_prefixes: vec![],
+            },
+            uid: UidPolicy {
+                min_user_uid: 1000,
+                max_user_uid: 60000,
+                allowed_system_uids: vec![65058],
+            },
+            gid: GidPolicy {
+                allowed_system_gids: vec![65058],
+            },
+            children_max: ChildrenMax { max: 64 },
+            network: NetworkPolicy {
+                allow_disable: true,
+                allow_host: false,
+                allowed_addrs_on_lo0: vec![],
+                allow_inherit_jails: vec![],
+            },
+            gpu_drivers: GpuDrivers { attested: BTreeMap::new() },
+            services: BTreeMap::new(),
+            apps: AppsPolicy {
+                allowed_exec_root: "/apps".into(),
+                default_devfs_ruleset: "atrium-app".into(),
+                max_simultaneous_per_user: 4,
+                sockets_dir: String::new(),
+                sockets: vec![],
+                class_roots: vec![],
+                class_ro_subtrees: vec![],
+                class_rw_subtrees: vec![],
+            },
+            resource_control: ResourceControl::default(),
+            mlock: MlockPolicy::default(),
+            tessera_keys: TesseraKeysPolicy::default(),
+            couriers: None,
+            share_servers: None,
+            stick_servers: None,
+            print_workers: None,
+            crypta_engines: None,
+            fenestra_sessions: None,
+            fenestra_daemon: None,
+            build_jails: Some(BuildJailPolicy {
+                name_prefix: "system-fabrica-".into(),
+                root_dir: "/var/db/atrium/fabrica".into(),
+                uid: 65058,
+                gid: 65058,
+                devfs_ruleset: 22,
+                syscall_profile: "develop".into(),
+                ro_layer_root: "/var/lib/atrium/layers".into(),
+                ro_paths: vec![],
+                exec_prefixes: vec![],
+                allowed_env_keys: vec![],
+                max_memoryuse_mb: 4096,
+                max_pcpu: 400,
+                max_procs: 256,
+                wallclock_secs: 1800,
+            }),
+            sysfil: SysfilPolicy::default(),
+            sysfil_class_modes: BTreeMap::new(),
+        };
+
+        let bj = policy.build_jails.as_ref().unwrap();
+        let uid: Option<u32> = kani::any();
+        let gid: Option<u32> = kani::any();
+        let name_fab: bool = kani::any();
+        let name = if name_fab { "system-fabrica-r1" } else { "atrium-app-1" };
+        let path_fab: bool = kani::any();
+        let path = if path_fab { "/var/db/atrium/fabrica/r1/root" } else { "/var/lib/atrium/jails/x" };
+        let claimed = policy.claims_build_jail(name, path, uid, gid, &[]);
+        assert_eq!(claimed, name_fab || path_fab || uid == Some(65058) || gid == Some(65058));
+
+        let rctl_memoryuse_mb: Option<u64> = kani::any();
+        let rctl_pcpu: Option<u32> = kani::any();
+        let res = bj.validate_rctl_bounds(rctl_memoryuse_mb, rctl_pcpu);
+        let expect_ok = rctl_memoryuse_mb.is_some_and(|m| (BUILD_JAIL_MIN_MEMORY_MB..=4096).contains(&m))
+            && rctl_pcpu.is_some_and(|c| (1..=400).contains(&c));
+        assert_eq!(res.is_ok(), expect_ok);
     }
 }

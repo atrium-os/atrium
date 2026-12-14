@@ -8,3 +8,6 @@ description = "Messages between hospes-cdm and the player: the control channel (
 [features]
 # Blocking send/receive over a UnixStream.
 std = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 26
+gate_begin miri 37
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -264,5 +264,50 @@ run_miri_crate "portcullis-trust" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolat
 # 26. capsa-fat-state-machine: fast FAT32 & exFAT stateful oracle + remount smoke tests.
 run_miri_crate "capsa-fat-state-machine" "$REPO_ROOT/capsa" "" \
     -p capsa-fat --test state_machine -- miri_smoke
+
+# 27. jaild-policy (--lib): pure-Rust ruleset/sysfil/attestation policy tests (skips full 1306-line TOML loads).
+run_miri_crate "jaild-policy" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p jaild-policy --lib -- \
+    --skip shipped --skip parses_shipped_sample --skip resource_control_defaults_off --skip fabrica --skip misconfigured_build_jails
+
+# 28. portcullis-policy (--lib): capability/persona/link/open policy tests (skips chmod syscall test).
+run_miri_crate "portcullis-policy" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p portcullis-policy --lib -- --skip a_group_writable_system_policy_is_refused
+
+# 29. hospes-codec-wire (--lib): pure-Rust wire codec framing tests.
+run_miri_crate "hospes-codec-wire" "$REPO_ROOT/hospes" "" \
+    -p hospes-codec-wire --lib
+
+# 30. hospes-proto (--lib): pure-Rust sandbox IPC wire decode/encode tests.
+run_miri_crate "hospes-proto" "$REPO_ROOT/hospes" "" \
+    -p hospes-proto --lib
+
+# 31. atrium-gpu-app (--lib): app GPU code-header & dispatch validator + 200-iter hostile-bytes fuzz.
+APP_FUZZ_ITERS=200 run_miri_crate "atrium-gpu-app" "$REPO_ROOT/atrium-gpu-app" "-Zmiri-disable-isolation" \
+    --lib
+
+# 32. stoa-proto (--lib): pure-Rust session framing and replay-window tests.
+run_miri_crate "stoa-proto" "$REPO_ROOT/stoa" "" \
+    -p stoa-proto --lib
+
+# 33. stoa-term (--lib): VT/CSI terminal grid & diff codec tests (skips 80k-iter noise_never_panics).
+run_miri_crate "stoa-term" "$REPO_ROOT/stoa" "" \
+    -p stoa-term --lib -- --skip noise_never_panics
+
+# 34. vinculum-smp (--lib): BLE Security Manager PDU tests.
+run_miri_crate "vinculum-smp" "$REPO_ROOT/vinculum" "" \
+    -p vinculum-smp --lib
+
+# 35. vinculum-audio (--lib): AVDTP/AVRCP/SBC signaling tests.
+run_miri_crate "vinculum-audio" "$REPO_ROOT/vinculum" "" \
+    -p vinculum-audio --lib
+
+# 36. portcullis-peer-state-machine: fast seeded AppRegistry oracle & crash-recovery smoke test.
+run_miri_crate "portcullis-peer-state-machine" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p portcullis-peer --test state_machine -- miri_smoke
+
+# 37. opifex-catalog-state-machine: fast CAS & Merkle catalog tamper/recovery smoke test.
+run_miri_crate "opifex-catalog-state-machine" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p opifex-catalog --test state_machine -- miri_smoke
 
 gate_end

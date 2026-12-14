@@ -955,3 +955,232 @@ mod tests {
         assert_eq!(delay_tenths_ms_to_frames(u16::MAX, 48_000), 48_000);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use nanoaudio_sbc::{SbcAllocation, SBC_MAXIMUM_FRAME_LENGTH, SBC_MAXIMUM_FRAME_SAMPLES};
+
+    struct OneShotChannel {
+        sdu: [u8; 8],
+        len: usize,
+        sent_responses: usize,
+        delivered: bool,
+    }
+
+    impl Channels for OneShotChannel {
+        fn send_signal(&mut self, packet: &[u8]) -> io::Result<()> {
+            assert!(packet.len() <= MAX_SDU);
+            self.sent_responses += 1;
+            Ok(())
+        }
+        fn recv_signal(&mut self, _reply: &mut [u8; MAX_SDU]) -> io::Result<usize> {
+            Err(io::Error::new(ErrorKind::UnexpectedEof, "unused"))
+        }
+        fn try_recv_signal(&mut self, buf: &mut [u8; MAX_SDU]) -> io::Result<Option<usize>> {
+            if self.delivered {
+                return Ok(None);
+            }
+            self.delivered = true;
+            if self.len <= buf.len() {
+                buf[..self.len].copy_from_slice(&self.sdu[..self.len]);
+            }
+            Ok(Some(self.len))
+        }
+        fn open_media(&mut self) -> io::Result<u16> {
+            Ok(MAX_SDU as u16)
+        }
+        fn send_media(&mut self, _packet: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn close_media(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_avdtp_signal_decode_no_panic() {
+        let buf: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Ok(sig) = avdtp::Signal::decode_full(&buf[..len]) {
+            assert!(len >= 2);
+            assert!(sig.message_type <= 3);
+            assert!(sig.packet_type <= 3);
+            assert!(sig.label <= 15);
+            assert_eq!(sig.body.len(), len - 2);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_avdtp_discovery_decode_no_panic() {
+        let dbuf: [u8; 4] = kani::any();
+        let dlen: usize = kani::any();
+        kani::assume(dlen <= dbuf.len());
+        if let Ok(disc) = avdtp::Discovery::decode_full(&dbuf[..dlen]) {
+            assert_eq!(dlen % 2, 0);
+            assert_eq!(disc.endpoints.len(), dlen / 2);
+            for ep in &disc.endpoints {
+                assert!(ep.seid <= 0x3F);
+                assert!(ep.in_use <= 1);
+                assert!(ep.sink <= 1);
+                assert!(ep.media_type <= 0x0F);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_avdtp_delay_report_and_signalling_bounds() {
+        let delay_reporting: bool = kani::any();
+        let bad_commands: u8 = kani::any();
+        kani::assume(bad_commands < MAX_BAD_COMMANDS);
+        let has_prev: bool = kani::any();
+        let prev_delay: u16 = kani::any();
+        kani::assume(prev_delay <= MAX_DELAY_TENTHS_MS);
+
+        let mut signalling = Signalling {
+            label: kani::any::<u8>() & 0x0F,
+            delay_reporting,
+            delay_tenths_ms: has_prev.then_some(prev_delay),
+            bad_commands,
+        };
+
+        let body: [u8; 3] = kani::any();
+        let sig = avdtp::Signal {
+            message_type: MSG_COMMAND,
+            packet_type: 0,
+            label: kani::any::<u8>() & 0x0F,
+            signal_id: kani::any(),
+            body: body.to_vec(),
+        };
+        let mut ch = OneShotChannel {
+            sdu: [0; 8],
+            len: 0,
+            sent_responses: 0,
+            delivered: true,
+        };
+
+        let res = signalling.handle_incoming_command(&mut ch, sig);
+        if let Some(d) = signalling.delay_tenths_ms {
+            assert!(d <= MAX_DELAY_TENTHS_MS);
+        }
+        if !delay_reporting {
+            assert_eq!(signalling.delay_tenths_ms, has_prev.then_some(prev_delay));
+        }
+        if res.is_ok() {
+            assert_eq!(ch.sent_responses, 1);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_delay_tenths_ms_to_frames_bounds() {
+        let raw_d: u16 = kani::any();
+        let rates = [8_000u32, 16_000, 32_000, 44_100, 48_000, 96_000, u32::MAX];
+        let idx: usize = kani::any();
+        kani::assume(idx < rates.len());
+        let rate = rates[idx];
+
+        let frames = delay_tenths_ms_to_frames(raw_d, rate);
+        if raw_d == 0 {
+            assert_eq!(frames, 0);
+        } else if raw_d >= MAX_DELAY_TENTHS_MS {
+            assert_eq!(frames, rate);
+        } else {
+            assert!(frames <= rate);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_avdtp_poll_oversized_sdu_rejected() {
+        let mut signalling = Signalling::new();
+        let oversized_len: usize = kani::any();
+        kani::assume(oversized_len > MAX_SDU);
+        let mut bad_ch = OneShotChannel {
+            sdu: [0; 8],
+            len: oversized_len,
+            sent_responses: 0,
+            delivered: false,
+        };
+        assert!(signalling.poll(&mut bad_ch).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_avdtp_capabilities_decode_arbitrary_bytes() {
+        let b0: u8 = kani::any();
+        let b1: u8 = kani::any();
+        // Truncated 1-byte capability and 2-byte capability with empty payload.
+        assert!(avdtp::Capability::decode_full(&[b0]).is_err());
+        if let Ok(cap) = avdtp::Capability::decode_full(&[b0, b1]) {
+            assert_eq!(b1, 0);
+            assert!(cap.value.is_empty());
+        }
+        // Duplicate or unknown 2-byte capability lists never negotiate SBC and never panic.
+        let _ = Config::from_capabilities(&[b0, 0]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_avdtp_sbc_codec_negotiation_bounds() {
+        let codec: [u8; 6] = kani::any();
+        let pkt = [
+            CAT_MEDIA_TRANSPORT,
+            0,
+            CAT_MEDIA_CODEC,
+            6,
+            codec[0],
+            codec[1],
+            codec[2],
+            codec[3],
+            codec[4],
+            codec[5],
+        ];
+
+        if let Ok(Some(cfg)) = Config::from_capabilities(&pkt) {
+            assert!(!cfg.delay_reporting);
+            assert!(matches!(cfg.parameters.sample_rate, 44_100 | 48_000));
+            assert!(matches!(
+                cfg.parameters.channel_mode,
+                SbcChannelMode::Stereo | SbcChannelMode::JointStereo
+            ));
+            assert_eq!(cfg.parameters.blocks, 16);
+            assert_eq!(cfg.parameters.subbands, 8);
+            assert_eq!(cfg.parameters.allocation, SbcAllocation::Loudness);
+            assert!((2..=53).contains(&cfg.parameters.bitpool));
+            assert!(cfg.parameters.validate().is_ok());
+
+            let fl = cfg.parameters.frame_length();
+            assert!(fl > 0 && fl <= SBC_MAXIMUM_FRAME_LENGTH);
+            // At default L2CAP SDU 672, at least 1 SBC frame fits and payload never exceeds MAX_SDU.
+            let count = ((MAX_SDU - HEADER) / fl).min(MAX_SBC_PER_PACKET);
+            assert!(count >= 1);
+            assert!(HEADER + count * fl <= MAX_SDU);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_sbc_frame_header_parse_no_panic_and_bounds() {
+        let hdr: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= hdr.len());
+
+        let parsed = SbcParameters::parse(&hdr[..len]);
+        if len < 3 {
+            assert!(parsed.is_err());
+            return;
+        }
+        if let Ok(params) = parsed {
+            assert!(params.validate().is_ok());
+            assert!(matches!(params.channels(), 1 | 2));
+            let fl = params.frame_length();
+            assert!(fl > 0 && fl <= SBC_MAXIMUM_FRAME_LENGTH);
+            assert!(params.frame_samples() <= SBC_MAXIMUM_FRAME_SAMPLES);
+        }
+    }
+}

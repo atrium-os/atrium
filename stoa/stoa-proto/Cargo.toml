@@ -13,3 +13,6 @@ path = "src/lib.rs"
 [dependencies]
 sha2 = { workspace = true }
 hmac = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

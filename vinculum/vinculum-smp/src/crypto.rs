@@ -139,6 +139,11 @@ fn from_wire(w: &[u8; 64]) -> Option<PublicKey> {
 }
 
 impl KeyPair {
+    #[cfg(any(kani, test))]
+    pub(crate) fn empty_for_kani(public: [u8; 64]) -> KeyPair {
+        KeyPair { secret: None, public }
+    }
+
     pub fn generate() -> KeyPair {
         let secret = EphemeralSecret::random(&mut rand_core::OsRng);
         let public = to_wire(&secret.public_key());
