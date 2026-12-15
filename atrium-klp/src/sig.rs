@@ -347,26 +347,32 @@ pub fn read_elf_build_id(elf_bytes: &[u8]) -> Result<Vec<u8>, SigError> {
     ))
 }
 
-fn parse_gnu_build_id_note(data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn parse_gnu_build_id_note_slice(data: &[u8]) -> Option<&[u8]> {
     let mut off = 0usize;
-    while off + 12 <= data.len() {
+    while data.len().saturating_sub(off) >= 12 {
         let namesz = u32::from_le_bytes(data[off..off + 4].try_into().ok()?) as usize;
         let descsz = u32::from_le_bytes(data[off + 4..off + 8].try_into().ok()?) as usize;
         let ntype = u32::from_le_bytes(data[off + 8..off + 12].try_into().ok()?);
         off += 12;
-        let name_aligned = (namesz + 3) & !3;
-        let desc_aligned = (descsz + 3) & !3;
-        if off + name_aligned + desc_aligned > data.len() {
+        let name_aligned = namesz.checked_add(3)? & !3;
+        let desc_aligned = descsz.checked_add(3)? & !3;
+        let desc_off = off.checked_add(name_aligned)?;
+        let next_off = desc_off.checked_add(desc_aligned)?;
+        if next_off > data.len() {
             return None;
         }
         let name = &data[off..off + namesz];
-        let desc = &data[off + name_aligned..off + name_aligned + descsz];
+        let desc = &data[desc_off..desc_off + descsz];
         if ntype == 3 && name == b"GNU\0" {
-            return Some(desc.to_vec());
+            return Some(desc);
         }
-        off += name_aligned + desc_aligned;
+        off = next_off;
     }
     None
+}
+
+fn parse_gnu_build_id_note(data: &[u8]) -> Option<Vec<u8>> {
+    parse_gnu_build_id_note_slice(data).map(|s| s.to_vec())
 }
 
 /// Abstract P-256 ECDSA (SHA-256 prehash) signer for `atrium-klp-sig/1` envelopes.
@@ -737,7 +743,7 @@ pub fn verify_envelope(
     Ok(env)
 }
 
-pub fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SigError> {
+    pub fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SigError> {
     use std::io::Read;
     let mut file = fs::File::open(path)?;
     let meta = file.metadata()?;

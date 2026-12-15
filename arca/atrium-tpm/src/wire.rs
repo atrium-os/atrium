@@ -430,9 +430,9 @@ pub struct ParsedResponse {
     pub params: Vec<u8>,
 }
 
-/// Parse and validate a raw TPM 2.0 response frame, enforcing header bounds,
-/// handle count, session area length, and `TPM_RC` error handling.
-pub fn parse_response(raw: &[u8], expected_handles: usize) -> Result<ParsedResponse> {
+/// Validate a raw TPM 2.0 response frame header without allocating, returning
+/// `(tag, declared_size, response_code)`.
+pub fn validate_response_header(raw: &[u8], expected_handles: usize) -> Result<(u16, usize, u32)> {
     if raw.len() < HEADER_SIZE {
         return Err(TpmError::Framing("response shorter than 10-byte header"));
     }
@@ -469,6 +469,15 @@ pub fn parse_response(raw: &[u8], expected_handles: usize) -> Result<ParsedRespo
         }
         return Err(TpmError::TpmRc(response_code));
     }
+
+    Ok((tag, declared_size, response_code))
+}
+
+/// Parse and validate a raw TPM 2.0 response frame, enforcing header bounds,
+/// handle count, session area length, and `TPM_RC` error handling.
+pub fn parse_response(raw: &[u8], expected_handles: usize) -> Result<ParsedResponse> {
+    let (tag, _declared_size, response_code) = validate_response_header(raw, expected_handles)?;
+    let mut r = Reader::new(&raw[HEADER_SIZE..]);
 
     let mut handles = Vec::with_capacity(expected_handles);
     for _ in 0..expected_handles {
@@ -1107,5 +1116,31 @@ impl SensitiveBytes {
 impl std::fmt::Debug for SensitiveBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SensitiveBytes([{} bytes])", self.0.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_reader_and_response_header_enforce_bounds() {
+        assert!(validate_response_header(&[0u8; 9], 0).is_err());
+        let mut frame = [0u8; 12];
+        frame[0..2].copy_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+        frame[2..6].copy_from_slice(&12u32.to_be_bytes());
+        assert_eq!(validate_response_header(&frame, 0).unwrap(), (TPM_ST_NO_SESSIONS, 12, 0));
+
+        // Non-zero RC with trailing bytes must fail closed.
+        frame[6..10].copy_from_slice(&TPM_RC_VALUE.to_be_bytes());
+        assert!(validate_response_header(&frame, 0).is_err());
+
+        // Zero-alloc tpm2b_slice & SymDef decode.
+        let mut r = Reader::new(&[0x00, 0x03, 1, 2, 3]);
+        assert_eq!(r.tpm2b_slice(4).unwrap(), &[1, 2, 3]);
+        let mut r2 = Reader::new(&[0x00, 0x03, 1, 2, 3]);
+        assert!(r2.tpm2b_slice(2).is_err());
+        let mut sr = Reader::new(&[0x00, 0x06, 0x00, 0x80, 0x00, 0x43]);
+        assert_eq!(SymDef::decode(&mut sr).unwrap(), SymDef::AesCfb { key_bits: 128 });
     }
 }

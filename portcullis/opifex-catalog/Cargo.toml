@@ -19,3 +19,6 @@ sha2   = "0.10"
 base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc   = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

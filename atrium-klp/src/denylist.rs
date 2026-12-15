@@ -84,8 +84,43 @@ pub fn collect_nopatch_symbols(obj: &object::File<'_>) -> HashSet<String> {
     set
 }
 
+pub(crate) fn valid_arm64_prologue_bytes(code: &[u8]) -> bool {
+    if code.len() < 8 {
+        return false;
+    }
+    let w0 = u32::from_le_bytes([code[0], code[1], code[2], code[3]]);
+    let w1 = u32::from_le_bytes([code[4], code[5], code[6], code[7]]);
+    if w0 == ARM64_NOP && w1 == ARM64_NOP {
+        return true;
+    }
+    if w0 == ARM64_BTI_C && code.len() >= 12 {
+        let w2 = u32::from_le_bytes([code[8], code[9], code[10], code[11]]);
+        return w1 == ARM64_NOP && w2 == ARM64_NOP;
+    }
+    false
+}
+
+pub(crate) fn valid_x86_64_prologue_bytes(code: &[u8]) -> bool {
+    if code.len() < 6 {
+        return false;
+    }
+    let nop_off = if code[0..4] == X86_ENDBR64 {
+        if code.len() < 10 {
+            return false;
+        }
+        4
+    } else {
+        0
+    };
+    let slot = &code[nop_off..nop_off + 5];
+    X86_NOP5_VARIANTS.iter().any(|v| v.as_slice() == slot)
+}
+
 /// Verify that AArch64 function machine code begins with `bti c; nop; nop` or `nop; nop`.
 pub fn validate_arm64_prologue(name: &str, code: &[u8]) -> Result<(), DenylistError> {
+    if valid_arm64_prologue_bytes(code) {
+        return Ok(());
+    }
     if code.len() < 8 {
         return Err(DenylistError::BadPrologue(
             name.to_owned(),
@@ -94,9 +129,6 @@ pub fn validate_arm64_prologue(name: &str, code: &[u8]) -> Result<(), DenylistEr
     }
     let w0 = u32::from_le_bytes(code[0..4].try_into().unwrap());
     let w1 = u32::from_le_bytes(code[4..8].try_into().unwrap());
-    if w0 == ARM64_NOP && w1 == ARM64_NOP {
-        return Ok(());
-    }
     if w0 == ARM64_BTI_C {
         if code.len() < 12 {
             return Err(DenylistError::BadPrologue(
@@ -105,9 +137,6 @@ pub fn validate_arm64_prologue(name: &str, code: &[u8]) -> Result<(), DenylistEr
             ));
         }
         let w2 = u32::from_le_bytes(code[8..12].try_into().unwrap());
-        if w1 == ARM64_NOP && w2 == ARM64_NOP {
-            return Ok(());
-        }
         return Err(DenylistError::BadPrologue(
             name.to_owned(),
             format!("got [0x{w0:08x}, 0x{w1:08x}, 0x{w2:08x}]"),
@@ -122,6 +151,9 @@ pub fn validate_arm64_prologue(name: &str, code: &[u8]) -> Result<(), DenylistEr
 /// Verify that x86_64 function machine code begins with a recognized 5-byte NOP
 /// (or `endbr64` followed by a 5-byte NOP) plus at least 1 body instruction byte.
 pub fn validate_x86_64_prologue(name: &str, code: &[u8]) -> Result<(), DenylistError> {
+    if valid_x86_64_prologue_bytes(code) {
+        return Ok(());
+    }
     if code.len() < 6 {
         return Err(DenylistError::BadPrologue(
             name.to_owned(),
@@ -140,9 +172,6 @@ pub fn validate_x86_64_prologue(name: &str, code: &[u8]) -> Result<(), DenylistE
         0
     };
     let slot = &code[nop_off..nop_off + 5];
-    if X86_NOP5_VARIANTS.iter().any(|v| v.as_slice() == slot) {
-        return Ok(());
-    }
     Err(DenylistError::BadPrologue(
         name.to_owned(),
         format!(

@@ -25,3 +25,6 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 [[bin]]
 name = "atrium-prelum-ipp"
 path = "src/bin/prelum-ipp.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

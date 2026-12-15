@@ -75,22 +75,31 @@ impl Default for FastCdcParams {
 }
 
 impl FastCdcParams {
-    pub fn validate(&self) -> Result<(), String> {
+    /// Zero-allocation parameter validator used by [`Self::validate`].
+    pub(crate) fn check_valid(&self) -> Result<(), &'static str> {
         if self.min_chunk < MIN_CDC_CHUNK || self.max_chunk > MAX_CDC_CHUNK {
-            return Err(format!(
-                "cdc chunk sizes out of range ({MIN_CDC_CHUNK}..={MAX_CDC_CHUNK})"
-            ));
+            return Err("cdc chunk sizes out of range");
         }
         if self.min_chunk > self.avg_chunk || self.avg_chunk > self.max_chunk {
-            return Err("invalid cdc ordering: need min <= avg <= max".into());
+            return Err("invalid cdc ordering: need min <= avg <= max");
         }
         if !self.avg_chunk.is_power_of_two() {
-            return Err("cdc_avg must be a power of two".into());
+            return Err("cdc_avg must be a power of two");
         }
         Ok(())
     }
 
-    fn masks(&self) -> (u64, u64) {
+    pub fn validate(&self) -> Result<(), String> {
+        self.check_valid().map_err(|msg| {
+            if msg == "cdc chunk sizes out of range" {
+                format!("cdc chunk sizes out of range ({MIN_CDC_CHUNK}..={MAX_CDC_CHUNK})")
+            } else {
+                msg.into()
+            }
+        })
+    }
+
+    pub(crate) fn masks(&self) -> (u64, u64) {
         let avg_log2 = self.avg_chunk.trailing_zeros();
         let mask_s = ((1u64 << (avg_log2 + 1)) - 1) << 32;
         let mask_l = if avg_log2 >= 1 {

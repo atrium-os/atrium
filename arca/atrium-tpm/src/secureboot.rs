@@ -324,6 +324,62 @@ struct DerCursor<'a> {
     pos: usize,
 }
 
+/// Zero-allocation DER TLV scanner validating canonical minimal length encoding
+/// and checked offset bounds. Returns `(tag, value_start, tlv_end)`.
+pub fn scan_der_tlv_bounds(buf: &[u8], pos: usize) -> Result<(u8, usize, usize)> {
+    let tag = *buf.get(pos).ok_or(TpmError::Framing("DER truncated tag"))?;
+    if (tag & 0x1F) == 0x1F {
+        return Err(TpmError::Framing("DER high-tag-number unsupported"));
+    }
+    let len_pos = pos
+        .checked_add(1)
+        .ok_or(TpmError::BoundedLimit("DER offset overflow"))?;
+    let len_first = *buf
+        .get(len_pos)
+        .ok_or(TpmError::Framing("DER truncated length"))?;
+    let mut cur = len_pos
+        .checked_add(1)
+        .ok_or(TpmError::BoundedLimit("DER offset overflow"))?;
+
+    let len: usize = if (len_first & 0x80) == 0 {
+        usize::from(len_first)
+    } else {
+        let n_octets = usize::from(len_first & 0x7F);
+        if n_octets == 0 {
+            return Err(TpmError::Framing("DER indefinite length forbidden"));
+        }
+        if n_octets > 4 {
+            return Err(TpmError::BoundedLimit("DER length octets > 4"));
+        }
+        let octets_end = cur
+            .checked_add(n_octets)
+            .ok_or(TpmError::BoundedLimit("DER length octets overflow"))?;
+        let len_bytes = buf
+            .get(cur..octets_end)
+            .ok_or(TpmError::Framing("DER truncated long length"))?;
+        if len_bytes.first() == Some(&0) {
+            return Err(TpmError::Framing("DER non-minimal length encoding"));
+        }
+        cur = octets_end;
+        let mut acc: usize = 0;
+        for &b in len_bytes {
+            acc = (acc << 8) | usize::from(b);
+        }
+        if acc < 128 {
+            return Err(TpmError::Framing("DER long-form used for length < 128"));
+        }
+        acc
+    };
+
+    let end = cur
+        .checked_add(len)
+        .ok_or(TpmError::BoundedLimit("DER length overflow"))?;
+    if end > buf.len() {
+        return Err(TpmError::Framing("DER truncated value"));
+    }
+    Ok((tag, cur, end))
+}
+
 impl<'a> DerCursor<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
@@ -339,56 +395,10 @@ impl<'a> DerCursor<'a> {
 
     fn next_tlv(&mut self) -> Result<DerTlv<'a>> {
         let start = self.pos;
-        let tag = *self
-            .buf
-            .get(self.pos)
-            .ok_or(TpmError::Framing("DER truncated tag"))?;
-        if (tag & 0x1F) == 0x1F {
-            return Err(TpmError::Framing("DER high-tag-number unsupported"));
-        }
-        self.pos += 1;
-
-        let len_first = *self
-            .buf
-            .get(self.pos)
-            .ok_or(TpmError::Framing("DER truncated length"))?;
-        self.pos += 1;
-
-        let len: usize = if (len_first & 0x80) == 0 {
-            usize::from(len_first)
-        } else {
-            let n_octets = usize::from(len_first & 0x7F);
-            if n_octets == 0 {
-                return Err(TpmError::Framing("DER indefinite length forbidden"));
-            }
-            if n_octets > 4 {
-                return Err(TpmError::BoundedLimit("DER length octets > 4"));
-            }
-            let len_bytes = self
-                .buf
-                .get(self.pos..self.pos + n_octets)
-                .ok_or(TpmError::Framing("DER truncated long length"))?;
-            if len_bytes.first() == Some(&0) {
-                return Err(TpmError::Framing("DER non-minimal length encoding"));
-            }
-            self.pos += n_octets;
-            let mut acc: usize = 0;
-            for &b in len_bytes {
-                acc = (acc << 8) | usize::from(b);
-            }
-            if acc < 128 {
-                return Err(TpmError::Framing("DER long-form used for length < 128"));
-            }
-            acc
-        };
-
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or(TpmError::BoundedLimit("DER length overflow"))?;
+        let (tag, val_start, end) = scan_der_tlv_bounds(self.buf, start)?;
         let value = self
             .buf
-            .get(self.pos..end)
+            .get(val_start..end)
             .ok_or(TpmError::Framing("DER truncated value"))?;
         let tlv = self
             .buf
@@ -2327,4 +2337,18 @@ pub fn verify_pe_image_against_db(
     }
     let refs: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
     verify_pe_image_p256(image, &refs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn der_tlv_scanner_rejects_non_minimal_indefinite_and_overflow() {
+        assert_eq!(scan_der_tlv_bounds(&[0x04, 0x02, 0xaa, 0xbb], 0).unwrap(), (0x04, 2, 4));
+        assert!(scan_der_tlv_bounds(&[0x30, 0x80], 0).is_err());
+        assert!(scan_der_tlv_bounds(&[0x30, 0x81, 0x05, 1, 2, 3, 4, 5], 0).is_err());
+        assert!(scan_der_tlv_bounds(&[0x30, 0x82, 0x00, 0x80], 0).is_err());
+        assert!(scan_der_tlv_bounds(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff], 0).is_err());
+    }
 }

@@ -73,7 +73,7 @@ pub fn fingerprint(d: &[u8; 32]) -> String {
 }
 
 /// One DER element: (tag, whole element, contents, rest).
-fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
+pub(crate) fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
     let tag = *b.first()?;
     let l0 = *b.get(1)?;
     let (len, hdr) = if l0 < 0x80 {

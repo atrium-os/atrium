@@ -95,3 +95,121 @@ pub fn collect_live_update_status<B: KlpBackend>(
         },
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use crate::game_mode::{
+        evaluate_deferral_policy, DeferralDecision, ProceedReason, UpdateKind,
+        MAX_DEFERRAL_CAP_SECS,
+    };
+    use crate::kexec::{phys_interval_fits_any, PhysMemRange};
+    use crate::sig::{
+        is_valid_ident_token_bytes, is_valid_kmod_token_bytes, parse_gnu_build_id_note_slice,
+    };
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_gnu_build_id_note_slice_total_and_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 40);
+        let buf: [u8; 40] = kani::any();
+        if let Some(desc) = parse_gnu_build_id_note_slice(&buf[..len]) {
+            assert!(desc.len() <= len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_token_validators_total_and_reject_traversal() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let max_len: usize = kani::any();
+        let bytes: [u8; 8] = kani::any();
+        let slice = &bytes[..len];
+        if is_valid_kmod_token_bytes(slice) {
+            assert!(!slice.is_empty() && slice.len() <= 64);
+            assert!(slice[0].is_ascii_alphanumeric());
+        }
+        if is_valid_ident_token_bytes(slice, max_len) {
+            assert!(!slice.is_empty() && slice.len() <= max_len);
+            assert!(slice[0].is_ascii_alphanumeric());
+            assert!(!slice.windows(2).any(|w| w == b".."));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_evaluate_deferral_policy_24h_cap_and_bounds() {
+        let active: bool = kani::any();
+        let now_unix_s: u64 = kani::any();
+        let kind = if kani::any() {
+            UpdateKind::Standard
+        } else {
+            UpdateKind::Security
+        };
+        let unattended: bool = kani::any();
+        let since: Option<u64> = kani::any();
+        let decision = evaluate_deferral_policy(active, now_unix_s, kind, unattended, since);
+        if !unattended {
+            assert_eq!(
+                decision,
+                DeferralDecision::Proceed(ProceedReason::InteractiveImmediate)
+            );
+        } else if !active {
+            assert_eq!(
+                decision,
+                DeferralDecision::Proceed(ProceedReason::GameModeInactive)
+            );
+        } else {
+            match decision {
+                DeferralDecision::Proceed(ProceedReason::Cap24hReached { elapsed_secs }) => {
+                    assert!(elapsed_secs >= MAX_DEFERRAL_CAP_SECS);
+                }
+                DeferralDecision::Defer {
+                    first_deferred_unix_s,
+                    remaining_secs,
+                    kind: out_kind,
+                } => {
+                    assert_eq!(out_kind, kind);
+                    assert!(first_deferred_unix_s <= now_unix_s);
+                    assert!(remaining_secs >= 1 && remaining_secs <= MAX_DEFERRAL_CAP_SECS);
+                }
+                _ => panic!("unexpected deferral decision variant"),
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_phys_interval_fits_any_containment() {
+        let s0: u64 = kani::any();
+        let e0: u64 = kani::any();
+        let s1: u64 = kani::any();
+        let e1: u64 = kani::any();
+        let seg_start: u64 = kani::any();
+        let seg_end: u64 = kani::any();
+        let phys = [
+            PhysMemRange { start: s0, end: e0 },
+            PhysMemRange { start: s1, end: e1 },
+        ];
+        let fits = phys_interval_fits_any(seg_start, seg_end, &phys);
+        if fits {
+            assert!(seg_start <= seg_end);
+            assert!(
+                (s0 <= e0 && seg_start >= s0 && seg_end <= e0)
+                    || (s1 <= e1 && seg_start >= s1 && seg_end <= e1)
+            );
+        }
+        // Adjacent touching ranges [0x1000, 0x2000) and [0x2000, 0x3000) must not
+        // accept a single spanning interval [0x1800, 0x2800).
+        let split = [
+            PhysMemRange {
+                start: 0x1000,
+                end: 0x2000,
+            },
+            PhysMemRange {
+                start: 0x2000,
+                end: 0x3000,
+            },
+        ];
+        assert!(!phys_interval_fits_any(0x1800, 0x2800, &split));
+    }
+}

@@ -9,13 +9,35 @@ use crate::write::base64;
 /// header lines, the blank line and the body, exactly as signed or
 /// encrypted.
 pub fn split(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    let end = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let mut i = 0;
-    while i < end {
-        if bytes[i..].len() >= 13 && bytes[i..i + 13].eq_ignore_ascii_case(b"content-type:") {
-            return Some((&bytes[..i], &bytes[i..]));
+    let mut end = None;
+    let mut k = 0;
+    while k + 4 <= bytes.len() {
+        if bytes[k] == b'\r'
+            && bytes[k + 1] == b'\n'
+            && bytes[k + 2] == b'\r'
+            && bytes[k + 3] == b'\n'
+        {
+            end = Some(k);
+            break;
         }
-        i += bytes[i..].windows(2).position(|w| w == b"\r\n")? + 2;
+        k += 1;
+    }
+    let end = end?;
+    let mut i = 0;
+    let mut line_start = true;
+    while i < end {
+        if line_start {
+            if bytes.len() - i >= 13 && bytes[i..i + 13].eq_ignore_ascii_case(b"content-type:") {
+                return Some((&bytes[..i], &bytes[i..]));
+            }
+            line_start = false;
+        }
+        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+            i += 2;
+            line_start = true;
+        } else {
+            i += 1;
+        }
     }
     None
 }
@@ -57,6 +79,20 @@ pub fn enveloped(outer: &[u8], env: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Checked budget accounting for folded `Autocrypt-Gossip` headers before
+/// allocating base64 output.
+pub(crate) fn gossip_fits_budget(
+    out_len: usize,
+    header_len: usize,
+    raw_key_len: usize,
+    budget: usize,
+) -> Option<usize> {
+    let data_len = raw_key_len.div_ceil(3).checked_mul(4)?;
+    let fold_overhead = data_len.div_ceil(68).checked_mul(3)?;
+    let folded_len = header_len.checked_add(data_len)?.checked_add(fold_overhead)?;
+    out_len.checked_add(folded_len).filter(|&n| n <= budget)
+}
+
 /// Add visible recipients' Autocrypt gossip to the entity that will be
 /// encrypted. Fold the key data so even large certificates fit on the wire.
 pub fn autocrypt_gossip<'a>(entity: &[u8], keys: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Vec<u8> {
@@ -67,12 +103,11 @@ pub fn autocrypt_gossip<'a>(entity: &[u8], keys: impl IntoIterator<Item = (&'a s
         if addr.len() > 254 || key.is_empty() {
             continue;
         }
-        let data = base64(key);
         let header = format!("Autocrypt-Gossip: addr={addr};\r\n keydata=");
-        let folded_len = header.len() + data.len() + 3 * data.len().div_ceil(68);
-        if out.len() + folded_len > HEADER_BUDGET {
+        if gossip_fits_budget(out.len(), header.len(), key.len(), HEADER_BUDGET).is_none() {
             break;
         }
+        let data = base64(key);
         out.extend_from_slice(header.as_bytes());
         for (i, chunk) in data.as_bytes().chunks(68).enumerate() {
             if i != 0 {
@@ -125,5 +160,15 @@ mod tests {
         assert!(p.contains("Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"E\"\r\n\r\n"), "{p}");
         assert!(p.contains("\r\n--E\r\nContent-Type: application/pgp-encrypted\r\n") && p.contains("Version: 1\r\n"));
         assert!(p.contains("\r\nwV4D\r\n-----END PGP MESSAGE-----\r\n\r\n--E--\r\n"), "{p}");
+    }
+
+    #[test]
+    fn gossip_budget_rejects_overflow_and_caps_headers() {
+        assert_eq!(gossip_fits_budget(0, 32, usize::MAX, 256 << 10), None);
+        assert_eq!(gossip_fits_budget(256 << 10, 40, 3, 256 << 10), None);
+        assert_eq!(gossip_fits_budget(0, 40, 3, 100), Some(47));
+        let big = vec![0xAAu8; 256 << 10];
+        let out = autocrypt_gossip(b"BODY", [("a@b.example", big.as_slice())]);
+        assert_eq!(out, b"BODY");
     }
 }

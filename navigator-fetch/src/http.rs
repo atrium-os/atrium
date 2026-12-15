@@ -52,6 +52,19 @@ pub fn write_request_conn(w: &mut impl Write, host_header: &str, path_and_query:
     write_request_range(w, host_header, path_and_query, keep_alive, None)
 }
 
+fn format_range_header(range: Option<(u64, Option<u64>)>) -> io::Result<String> {
+    match range {
+        Some((s, Some(n))) if n > 0 => {
+            let end = s
+                .checked_add(n - 1)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range end overflow"))?;
+            Ok(format!("Range: bytes={s}-{end}\r\n"))
+        }
+        Some((s, None)) => Ok(format!("Range: bytes={s}-\r\n")),
+        _ => Ok(String::new()),
+    }
+}
+
 /// `write_request_conn`, asking for bytes `start .. start + len` of the
 /// resource only (`Range`, RFC 9110 §14), when `range` is given: an image's
 /// header (legacy-web §5.4.5.7, cut A). A server may ignore it and send the
@@ -60,7 +73,7 @@ pub fn write_request_conn(w: &mut impl Write, host_header: &str, path_and_query:
 pub fn write_request_range(w: &mut impl Write, host_header: &str, path_and_query: &str, keep_alive: bool,
                            range: Option<(u64, u64)>) -> io::Result<()> {
     let conn = if keep_alive { "keep-alive" } else { "close" };
-    let range = match range { Some((s, n)) if n > 0 => format!("Range: bytes={s}-{}\r\n", s + n - 1), _ => String::new() };
+    let range = format_range_header(range.map(|(s, n)| (s, Some(n))))?;
     // One write (see write_request_full).
     w.write_all(format!("GET {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\n\
                User-Agent: atrium-navigator-fetch/0.1\r\nAccept: */*\r\n\
@@ -207,6 +220,35 @@ fn read_to_cap(rest: &mut Vec<u8>, r: &mut impl Read, cap: usize) -> Result<Vec<
     Ok(std::mem::take(rest))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkStep {
+    EndOfChunks,
+    TruncateAtCap(usize),
+    ReadFullChunk { need_with_crlf: usize },
+}
+
+/// Checked step transition for HTTP/1.1 chunked decoding without `body_len + size` wraparound.
+pub fn check_chunk_advance(
+    body_len: usize,
+    size: usize,
+    cap: usize,
+    max_body_bytes: usize,
+) -> Result<ChunkStep, HttpError> {
+    if size == 0 {
+        return Ok(ChunkStep::EndOfChunks);
+    }
+    let next_len = body_len.checked_add(size).ok_or(HttpError::BodyTooLarge)?;
+    if cap < max_body_bytes && next_len > cap {
+        let take = cap.saturating_sub(body_len);
+        return Ok(ChunkStep::TruncateAtCap(take));
+    }
+    if next_len > max_body_bytes {
+        return Err(HttpError::BodyTooLarge);
+    }
+    let need_with_crlf = size.checked_add(2).ok_or(HttpError::BodyTooLarge)?;
+    Ok(ChunkStep::ReadFullChunk { need_with_crlf })
+}
+
 /// A chunked body, and whether it was read to its last chunk: reading stops
 /// once `cap` bytes are in hand (`cap` is at most `MAX_BODY_BYTES`, the
 /// refusal limit when there is no cap).
@@ -226,19 +268,21 @@ fn read_chunked(rest: &mut Vec<u8>, r: &mut impl Read, cap: usize) -> Result<(Ve
         let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|_| HttpError::Malformed("chunk size"))?;
         rest.drain(..line_end + 2);
-        if size == 0 { return Ok((body, true)) } // trailers ignored
-        if capped && body.len() + size > cap {
-            // Only what the cap still admits of this chunk.
-            let take = cap - body.len();
-            fill(rest, r, take)?;
-            body.extend_from_slice(&rest[..take]);
-            return Ok((body, false));
+        match check_chunk_advance(body.len(), size, cap, MAX_BODY_BYTES)? {
+            ChunkStep::EndOfChunks => return Ok((body, true)), // trailers ignored
+            ChunkStep::TruncateAtCap(take) => {
+                // Only what the cap still admits of this chunk.
+                fill(rest, r, take)?;
+                body.extend_from_slice(&rest[..take]);
+                return Ok((body, false));
+            }
+            ChunkStep::ReadFullChunk { need_with_crlf } => {
+                fill(rest, r, need_with_crlf)?;
+                body.extend_from_slice(&rest[..size]);
+                if &rest[size..need_with_crlf] != b"\r\n" { return Err(HttpError::Malformed("chunk not CRLF-terminated")) }
+                rest.drain(..need_with_crlf);
+            }
         }
-        if body.len() + size > MAX_BODY_BYTES { return Err(HttpError::BodyTooLarge) }
-        fill(rest, r, size + 2)?;
-        body.extend_from_slice(&rest[..size]);
-        if &rest[size..size + 2] != b"\r\n" { return Err(HttpError::Malformed("chunk not CRLF-terminated")) }
-        rest.drain(..size + 2);
     }
 }
 
@@ -258,11 +302,7 @@ pub fn write_request_full(w: &mut impl Write, host_header: &str, path_and_query:
                           post: Option<(&str, &[u8])>) -> io::Result<()> {
     let method = if post.is_some() { "POST" } else if head_only { "HEAD" } else { "GET" };
     let clean = |v: &str| v.chars().filter(|c| !c.is_control()).collect::<String>();
-    let range = match range {
-        Some((s, Some(n))) if n > 0 => format!("Range: bytes={s}-{}\r\n", s + n - 1),
-        Some((s, None)) => format!("Range: bytes={s}-\r\n"),
-        _ => String::new(),
-    };
+    let range = format_range_header(range)?;
     let if_range = match if_range { Some(v) if !range.is_empty() => format!("If-Range: {}\r\n", clean(v)), _ => String::new() };
     let accept = clean(accept.unwrap_or("*/*"));
     let body = match post {
@@ -520,5 +560,22 @@ mod tests {
         assert!(s.starts_with("get /a?b http/1.1\r\nhost: example.com\r\n"));
         for banned in ["cookie", "referer", "authorization", "sec-ch-"] { assert!(!s.contains(banned), "{banned}") }
         assert!(s.contains("accept-encoding: identity"));
+    }
+
+    #[test]
+    fn huge_chunk_size_and_range_end_overflow_are_rejected() {
+        let mut out = vec![];
+        let err = write_request_range(&mut out, "example.com", "/", false, Some((u64::MAX, 2)))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Two-byte chunk followed by `ffffffffffffffff` chunk must fail closed without wrapping.
+        let hostile = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\nffffffffffffffff\r\n";
+        let err = read_response(&mut &hostile[..]).unwrap_err();
+        assert_eq!(err, HttpError::BodyTooLarge);
+        assert_eq!(
+            check_chunk_advance(2, usize::MAX, MAX_BODY_BYTES, MAX_BODY_BYTES),
+            Err(HttpError::BodyTooLarge)
+        );
     }
 }

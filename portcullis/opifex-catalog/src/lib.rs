@@ -56,27 +56,37 @@ pub type Hash = [u8; 32];
 
 pub fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 
-pub fn unhex32(s: &str) -> Option<Hash> {
-    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+pub(crate) fn hex_nibble(b: u8, lowercase_only: bool) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' if !lowercase_only => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn unhex32_bytes(b: &[u8], lowercase_only: bool) -> Option<Hash> {
+    if b.len() != 64 {
         return None;
     }
     let mut o = [0u8; 32];
-    for i in 0..32 {
-        o[i] = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    let mut i = 0;
+    while i < 32 {
+        let hi = hex_nibble(b[2 * i], lowercase_only)?;
+        let lo = hex_nibble(b[2 * i + 1], lowercase_only)?;
+        o[i] = (hi << 4) | lo;
+        i += 1;
     }
     Some(o)
 }
 
+pub fn unhex32(s: &str) -> Option<Hash> {
+    unhex32_bytes(s.as_bytes(), false)
+}
+
 /// Strict canonical lowercase 64-hex SHA-256 decoder for CAS indexes and chunk keys.
 pub fn unhex32_lower(s: &str) -> Option<Hash> {
-    if s.len() != 64 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    let mut o = [0u8; 32];
-    for i in 0..32 {
-        o[i] = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(o)
+    unhex32_bytes(s.as_bytes(), true)
 }
 
 fn b64(b: &[u8]) -> String { base64::engine::general_purpose::STANDARD.encode(b) }
@@ -616,19 +626,41 @@ pub fn encode_bundle(entries: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// Zero-allocation entry-bundle scanner verifying frame lengths and exact count.
+pub(crate) fn scan_bundle<'a>(
+    b: &'a [u8],
+    want: u64,
+    mut on_entry: impl FnMut(&'a [u8]),
+) -> Result<usize, &'static str> {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        let end_len = i.checked_add(4).ok_or("bundle: cut length")?;
+        let hdr = b.get(i..end_len).ok_or("bundle: cut length")?;
+        let n = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        if n > MAX_ENTRY {
+            return Err("bundle: entry too big");
+        }
+        let end = end_len.checked_add(n).ok_or("bundle: cut entry")?;
+        let slice = b.get(end_len..end).ok_or("bundle: cut entry")?;
+        on_entry(slice);
+        count += 1;
+        i = end;
+    }
+    if count as u64 != want {
+        return Err("bundle: count mismatch");
+    }
+    Ok(count)
+}
+
 pub fn decode_bundle(b: &[u8], want: u64) -> Result<Vec<Vec<u8>>, String> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let n = u32::from_be_bytes(b.get(i..i + 4).ok_or("bundle: cut length")?.try_into().unwrap()) as usize;
-        if n > MAX_ENTRY {
-            return Err("bundle: entry too big".into());
-        }
-        out.push(b.get(i + 4..i + 4 + n).ok_or("bundle: cut entry")?.to_vec());
-        i += 4 + n;
-    }
-    if out.len() as u64 != want {
-        return Err(format!("bundle: {} entries, want {want}", out.len()));
+    if let Err(err) = scan_bundle(b, want, |slice| out.push(slice.to_vec())) {
+        return if err == "bundle: count mismatch" {
+            Err(format!("bundle: {} entries, want {want}", out.len()))
+        } else {
+            Err(err.into())
+        };
     }
     Ok(out)
 }
@@ -1169,3 +1201,70 @@ pub fn by_id(local: &Local) -> BTreeMap<String, Vec<&Release>> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{scan_bundle, unhex32_bytes, MAX_ENTRY};
+    use crate::cas::{FastCdcParams, MAX_CDC_CHUNK, MIN_CDC_CHUNK};
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn prove_unhex32_total_and_case_strict() {
+        let lower: bool = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 66);
+        let buf: [u8; 66] = kani::any();
+        let res = unhex32_bytes(&buf[..len], lower);
+        if len != 64 {
+            assert!(res.is_none());
+        }
+        if let Some(h) = res {
+            let mut i = 0;
+            while i < 64 {
+                let c = buf[i];
+                let valid = c.is_ascii_digit()
+                    || (b'a'..=b'f').contains(&c)
+                    || (!lower && (b'A'..=b'F').contains(&c));
+                assert!(valid);
+                i += 1;
+            }
+            assert_eq!(h.len(), 32);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_scan_bundle_bounds_total() {
+        let len: usize = kani::any();
+        let want: u64 = kani::any();
+        kani::assume(len <= 16);
+        let buf: [u8; 16] = kani::any();
+        let mut total_payload = 0usize;
+        let mut entries = 0usize;
+        if let Ok(count) = scan_bundle(&buf[..len], want, |e| {
+            assert!(e.len() <= MAX_ENTRY);
+            total_payload += e.len();
+            entries += 1;
+        }) {
+            assert_eq!(count, entries);
+            assert_eq!(count as u64, want);
+            assert_eq!(count * 4 + total_payload, len);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_fastcdc_params_and_masks_bounds() {
+        let p = FastCdcParams {
+            min_chunk: kani::any(),
+            avg_chunk: kani::any(),
+            max_chunk: kani::any(),
+        };
+        if p.check_valid().is_ok() {
+            let (mask_s, mask_l) = p.masks();
+            assert!(p.min_chunk >= MIN_CDC_CHUNK && p.max_chunk <= MAX_CDC_CHUNK);
+            assert!(p.min_chunk <= p.avg_chunk && p.avg_chunk <= p.max_chunk);
+            assert!(p.avg_chunk.is_power_of_two());
+            assert!(mask_s >= mask_l);
+        }
+    }
+}

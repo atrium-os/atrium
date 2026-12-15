@@ -65,67 +65,114 @@ pub struct VerifiedArtifactMeta {
     pub key_id: String,
 }
 
-/// Validate a kernel module token (`1..=64` ASCII `[a-zA-Z0-9_-]`, must start
-/// with ASCII alphanumeric so it can never be parsed as a CLI option).
-pub fn validate_kmod_token(name: &str) -> Result<(), SigVerifyError> {
-    if name.is_empty() || name.len() > MAX_TOKEN_LEN {
-        return Err(SigVerifyError::InvalidToken(
-            name.to_owned(),
-            format!("length {} out of range 1..={MAX_TOKEN_LEN}", name.len()),
-        ));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenRejection {
+    Length,
+    FirstChar,
+    ParentDir,
+    DisallowedChar,
+}
+
+fn check_kmod_token(bytes: &[u8]) -> Result<(), TokenRejection> {
+    if bytes.is_empty() || bytes.len() > MAX_TOKEN_LEN {
+        return Err(TokenRejection::Length);
     }
-    let bytes = name.as_bytes();
     if !bytes[0].is_ascii_alphanumeric() {
-        return Err(SigVerifyError::InvalidToken(
-            name.to_owned(),
-            "must start with ASCII alphanumeric".into(),
-        ));
+        return Err(TokenRejection::FirstChar);
     }
     if !bytes
         .iter()
         .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
-        return Err(SigVerifyError::InvalidToken(
-            name.to_owned(),
-            "disallowed characters (expected [a-zA-Z0-9_-])".into(),
-        ));
+        return Err(TokenRejection::DisallowedChar);
     }
     Ok(())
+}
+
+fn check_ident_token(bytes: &[u8], max_len: usize) -> Result<(), TokenRejection> {
+    if bytes.is_empty() || bytes.len() > max_len {
+        return Err(TokenRejection::Length);
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(TokenRejection::FirstChar);
+    }
+    if bytes.windows(2).any(|w| w == b"..") {
+        return Err(TokenRejection::ParentDir);
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(TokenRejection::DisallowedChar);
+    }
+    Ok(())
+}
+
+/// Zero-allocation byte-slice predicate matching [`validate_kmod_token`].
+pub fn is_valid_kmod_token_bytes(bytes: &[u8]) -> bool {
+    check_kmod_token(bytes).is_ok()
+}
+
+/// Zero-allocation byte-slice predicate matching [`validate_ident_token`].
+pub fn is_valid_ident_token_bytes(bytes: &[u8], max_len: usize) -> bool {
+    check_ident_token(bytes, max_len).is_ok()
+}
+
+/// Zero-allocation predicate matching [`validate_kmod_token`].
+pub fn is_valid_kmod_token(name: &str) -> bool {
+    is_valid_kmod_token_bytes(name.as_bytes())
+}
+
+/// Zero-allocation predicate matching [`validate_ident_token`].
+pub fn is_valid_ident_token(name: &str, max_len: usize) -> bool {
+    is_valid_ident_token_bytes(name.as_bytes(), max_len)
+}
+
+/// Validate a kernel module token (`1..=64` ASCII `[a-zA-Z0-9_-]`, must start
+/// with ASCII alphanumeric so it can never be parsed as a CLI option).
+pub fn validate_kmod_token(name: &str) -> Result<(), SigVerifyError> {
+    match check_kmod_token(name.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(TokenRejection::Length) => Err(SigVerifyError::InvalidToken(
+            name.to_owned(),
+            format!("length {} out of range 1..={MAX_TOKEN_LEN}", name.len()),
+        )),
+        Err(TokenRejection::FirstChar) => Err(SigVerifyError::InvalidToken(
+            name.to_owned(),
+            "must start with ASCII alphanumeric".into(),
+        )),
+        Err(TokenRejection::DisallowedChar | TokenRejection::ParentDir) => {
+            Err(SigVerifyError::InvalidToken(
+                name.to_owned(),
+                "disallowed characters (expected [a-zA-Z0-9_-])".into(),
+            ))
+        }
+    }
 }
 
 /// Validate an Atrium identifier token (`[a-zA-Z0-9._-]`, starts with
 /// alphanumeric, no `..` traversal). Used for service names, patch names, and
 /// `target_name`.
 pub fn validate_ident_token(name: &str, max_len: usize) -> Result<(), SigVerifyError> {
-    if name.is_empty() || name.len() > max_len {
-        return Err(SigVerifyError::InvalidToken(
+    match check_ident_token(name.as_bytes(), max_len) {
+        Ok(()) => Ok(()),
+        Err(TokenRejection::Length) => Err(SigVerifyError::InvalidToken(
             name.to_owned(),
             format!("length {} out of range 1..={max_len}", name.len()),
-        ));
-    }
-    let bytes = name.as_bytes();
-    if !bytes[0].is_ascii_alphanumeric() {
-        return Err(SigVerifyError::InvalidToken(
+        )),
+        Err(TokenRejection::FirstChar) => Err(SigVerifyError::InvalidToken(
             name.to_owned(),
             "must start with ASCII alphanumeric".into(),
-        ));
-    }
-    if name.contains("..") {
-        return Err(SigVerifyError::InvalidToken(
+        )),
+        Err(TokenRejection::ParentDir) => Err(SigVerifyError::InvalidToken(
             name.to_owned(),
             "must not contain '..'".into(),
-        ));
-    }
-    if !bytes
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(SigVerifyError::InvalidToken(
+        )),
+        Err(TokenRejection::DisallowedChar) => Err(SigVerifyError::InvalidToken(
             name.to_owned(),
             "disallowed characters (expected [a-zA-Z0-9._-])".into(),
-        ));
+        )),
     }
-    Ok(())
 }
 
 /// Open and read a regular, non-symlink file strictly bounded to
@@ -305,9 +352,9 @@ pub fn extract_elf_build_id(elf_bytes: &[u8]) -> Result<Vec<u8>, SigVerifyError>
     ))
 }
 
-fn parse_gnu_build_id_note(data: &[u8]) -> Option<Vec<u8>> {
+pub fn parse_gnu_build_id_note_slice(data: &[u8]) -> Option<&[u8]> {
     let mut off = 0usize;
-    while off.saturating_add(12) <= data.len() {
+    while off.checked_add(12).is_some_and(|hdr_end| hdr_end <= data.len()) {
         let namesz = u32::from_le_bytes(data.get(off..off + 4)?.try_into().ok()?) as usize;
         let descsz = u32::from_le_bytes(data.get(off + 4..off + 8)?.try_into().ok()?) as usize;
         let ntype = u32::from_le_bytes(data.get(off + 8..off + 12)?.try_into().ok()?);
@@ -318,14 +365,20 @@ fn parse_gnu_build_id_note(data: &[u8]) -> Option<Vec<u8>> {
         if off.checked_add(total)? > data.len() {
             return None;
         }
-        let name = data.get(off..off + namesz)?;
-        let desc = data.get(off + name_aligned..off + name_aligned + descsz)?;
+        let desc_off = off.checked_add(name_aligned)?;
+        let desc_end = desc_off.checked_add(descsz)?;
+        let name = data.get(off..off.checked_add(namesz)?)?;
+        let desc = data.get(desc_off..desc_end)?;
         if ntype == 3 && name == b"GNU\0" {
-            return Some(desc.to_vec());
+            return Some(desc);
         }
-        off += total;
+        off = off.checked_add(total)?;
     }
     None
+}
+
+fn parse_gnu_build_id_note(data: &[u8]) -> Option<Vec<u8>> {
+    parse_gnu_build_id_note_slice(data).map(|desc| desc.to_vec())
 }
 
 /// Fail-closed pre-load verification for a candidate kernel module `.ko`
@@ -694,5 +747,41 @@ mod tests {
             ensure_owned_dir(&link, 0o755),
             Err(SigVerifyError::UnsafeStagingPath(_, _))
         ));
+    }
+
+    #[test]
+    fn gnu_build_id_note_slice_handles_valid_truncated_and_huge_sizes() {
+        let mut note = Vec::new();
+        note.extend_from_slice(&4u32.to_le_bytes()); // namesz = 4 ("GNU\0")
+        note.extend_from_slice(&4u32.to_le_bytes()); // descsz = 4
+        note.extend_from_slice(&3u32.to_le_bytes()); // NT_GNU_BUILD_ID = 3
+        note.extend_from_slice(b"GNU\0");
+        note.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            parse_gnu_build_id_note_slice(&note),
+            Some(&[0xde, 0xad, 0xbe, 0xef][..])
+        );
+
+        let mut huge = Vec::new();
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge.extend_from_slice(&3u32.to_le_bytes());
+        huge.extend_from_slice(b"GNU\0abcd");
+        assert_eq!(parse_gnu_build_id_note_slice(&huge), None);
+        assert_eq!(parse_gnu_build_id_note_slice(&note[..10]), None);
+    }
+
+    #[test]
+    fn token_validators_agree_and_reject_traversal() {
+        assert!(is_valid_kmod_token("virtio_gpu-1"));
+        assert!(validate_kmod_token("virtio_gpu-1").is_ok());
+        assert!(!is_valid_kmod_token("-bad"));
+        assert!(validate_kmod_token("-bad").is_err());
+
+        assert!(is_valid_ident_token("curia.service_1", MAX_TOKEN_LEN));
+        assert!(validate_ident_token("curia.service_1", MAX_TOKEN_LEN).is_ok());
+        assert!(!is_valid_ident_token("bad..name", MAX_TOKEN_LEN));
+        assert!(validate_ident_token("bad..name", MAX_TOKEN_LEN).is_err());
+        assert!(!is_valid_ident_token("ok", 0));
     }
 }

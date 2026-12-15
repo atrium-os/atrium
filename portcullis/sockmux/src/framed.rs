@@ -7,6 +7,36 @@ use std::os::unix::net::UnixStream;
 
 use crate::Session;
 
+/// Overflow-safe length-prefix check on a buffered `[u32 LE][body]` stream.
+pub(crate) fn check_frame_len(buf: &[u8], max_frame: u32) -> Result<Option<usize>, u32> {
+    if buf.len() < 4 {
+        return Ok(None);
+    }
+    let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if len > max_frame {
+        return Err(len);
+    }
+    let Some(total) = 4usize.checked_add(len as usize) else {
+        return Err(len);
+    };
+    Ok((buf.len() >= total).then_some(total))
+}
+
+/// Overflow-safe pending descriptor budget check.
+pub(crate) fn fds_within_budget(existing: usize, incoming: usize, max_fds: usize) -> bool {
+    incoming <= max_fds.saturating_sub(existing) && existing <= max_fds
+}
+
+/// Shifts a queued descriptor byte offset past a consumed `total`-byte frame, or
+/// returns `None` when the descriptor belongs to that consumed frame.
+pub(crate) fn rebase_fd_offset(off: usize, total: usize) -> Option<usize> {
+    if off < total {
+        None
+    } else {
+        Some(off - total)
+    }
+}
+
 /// A connection speaking `[u32 LE length][body]` frames, optionally carrying
 /// descriptors (SCM_RIGHTS) on a frame.
 pub struct LengthPrefixed {
@@ -44,18 +74,13 @@ impl LengthPrefixed {
 
     /// Total length (header + body) of the first buffered frame, if complete.
     fn frame_len(&self) -> io::Result<Option<usize>> {
-        if self.buf.len() < 4 {
-            return Ok(None);
-        }
-        let len = u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
-        if len > self.max_frame {
-            return Err(io::Error::new(
+        match check_frame_len(&self.buf, self.max_frame) {
+            Ok(opt) => Ok(opt),
+            Err(len) => Err(io::Error::new(
                 ErrorKind::InvalidData,
                 format!("frame too large: {len} > {}", self.max_frame),
-            ));
+            )),
         }
-        let total = 4 + len as usize;
-        Ok((self.buf.len() >= total).then_some(total))
     }
 
     /// Take the next complete frame's body. `Ok(None)` if none is buffered;
@@ -82,10 +107,16 @@ impl LengthPrefixed {
         let Some(total) = self.frame_len()? else { return Ok(None) };
         let body = self.buf[4..total].to_vec();
         self.buf.drain(..total);
-        let (mine, rest): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.fds).into_iter().partition(|(off, _)| *off < total);
-        self.fds = rest.into_iter().map(|(off, fd)| (off - total, fd)).collect();
-        Ok(Some((body, mine.into_iter().map(|(_, fd)| fd).collect())))
+        let mut mine = Vec::new();
+        let mut rest = Vec::new();
+        for (off, fd) in std::mem::take(&mut self.fds) {
+            match rebase_fd_offset(off, total) {
+                None => mine.push(fd),
+                Some(shifted) => rest.push((shifted, fd)),
+            }
+        }
+        self.fds = rest;
+        Ok(Some((body, mine)))
     }
 }
 
@@ -128,7 +159,7 @@ impl Session for LengthPrefixed {
                     // this a peer could drip descriptors in many small sends
                     // and exhaust the broker's fd table — and the broker is
                     // the TCB.
-                    if self.fds.len() + r.fds.len() > self.max_fds {
+                    if !fds_within_budget(self.fds.len(), r.fds.len(), self.max_fds) {
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
                             if self.max_fds == 0 {
@@ -152,5 +183,80 @@ impl Session for LengthPrefixed {
 
     fn ready(&self) -> bool {
         !matches!(self.frame_len(), Ok(None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_frame_len_handles_partial_exact_and_oversized() {
+        assert_eq!(check_frame_len(&[1, 0, 0], 64), Ok(None));
+        assert_eq!(check_frame_len(&[4, 0, 0, 0, b'a', b'b'], 64), Ok(None));
+        assert_eq!(check_frame_len(&[2, 0, 0, 0, b'a', b'b', 99], 64), Ok(Some(6)));
+        assert_eq!(check_frame_len(&[65, 0, 0, 0], 64), Err(65));
+    }
+
+    #[test]
+    fn fds_budget_and_rebase_are_overflow_safe() {
+        assert!(fds_within_budget(2, 3, 5));
+        assert!(!fds_within_budget(usize::MAX, 1, usize::MAX));
+        assert!(!fds_within_budget(0, 1, 0));
+        assert_eq!(rebase_fd_offset(3, 6), None);
+        assert_eq!(rebase_fd_offset(6, 6), Some(0));
+        assert_eq!(rebase_fd_offset(10, 6), Some(4));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_check_frame_len_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 12);
+        let buf: [u8; 12] = kani::any();
+        let max_frame: u32 = kani::any();
+        match check_frame_len(&buf[..len], max_frame) {
+            Ok(Some(total)) => {
+                assert!(len >= 4);
+                let decl = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                assert!(decl <= max_frame);
+                assert_eq!(total, 4 + decl as usize);
+                assert!(total <= len);
+            }
+            Ok(None) => {}
+            Err(decl) => {
+                assert!(len >= 4);
+                let raw = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                assert_eq!(decl, raw);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_fds_budget_and_rebase_total() {
+        let existing: usize = kani::any();
+        let incoming: usize = kani::any();
+        let max_fds: usize = kani::any();
+        let ok = fds_within_budget(existing, incoming, max_fds);
+        if ok {
+            let sum = existing.checked_add(incoming);
+            assert!(sum.is_some_and(|s| s <= max_fds));
+        }
+
+        let off: usize = kani::any();
+        let total: usize = kani::any();
+        match rebase_fd_offset(off, total) {
+            None => {
+                assert!(off < total);
+            }
+            Some(shifted) => {
+                assert!(off >= total);
+                assert_eq!(shifted + total, off);
+            }
+        }
     }
 }

@@ -190,6 +190,22 @@ pub fn by_mime(mime: &str) -> Option<&'static Type> {
     TYPES.iter().find(|t| t.mime == mime)
 }
 
+/// Zero-allocation byte-slice extension lookup (after last `.`, non-empty stem and ext).
+pub fn ext_bytes(name: &[u8]) -> Option<&[u8]> {
+    let dot = name.iter().rposition(|&b| b == b'.')?;
+    if dot == 0 || dot + 1 >= name.len() {
+        return None;
+    }
+    Some(&name[dot + 1..])
+}
+
+/// Zero-allocation magic signature check with checked offset arithmetic.
+pub fn check_bytes_at(head: &[u8], offset: usize, magic: &[u8]) -> bool {
+    offset
+        .checked_add(magic.len())
+        .is_some_and(|end| head.get(offset..end) == Some(magic))
+}
+
 /// The extension a name gives: after the last dot, lowercase; none for a
 /// dot file (`.bashrc`) or no dot.
 pub fn ext_of(name: &str) -> Option<String> {
@@ -228,7 +244,7 @@ fn lead(head: &[u8]) -> String {
 
 fn check(c: &Check, head: &[u8]) -> bool {
     match c {
-        Bytes(pairs) => pairs.iter().all(|(o, b)| head.get(*o..o + b.len()) == Some(*b)),
+        Bytes(pairs) => pairs.iter().all(|(o, b)| check_bytes_at(head, *o, b)),
         Text => is_text(head),
         DelimitedText => is_text(head) || (head.iter().copied().all(|b| {
             matches!(b, b'\t' | b'\r' | b'\n' | 0x20..=0x7e | 0x80..=0xff)
@@ -591,5 +607,75 @@ mod tests {
         assert_eq!(words_for_name(".bashrc"), "File");
         assert_eq!(words_for_name("x.ods"), "Spreadsheet");
         assert_eq!(words_for_name("setup.exe"), "Program");
+        assert_eq!(ext_bytes(b"a.PDF"), Some(&b"PDF"[..]));
+        assert_eq!(ext_bytes(b".bashrc"), None);
+        assert_eq!(ext_bytes(b"a."), None);
+        assert!(!check_bytes_at(b"PNG", usize::MAX - 1, b"PNG"));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_ext_bytes_and_check_bytes_at_no_overflow() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let name: [u8; 16] = kani::any();
+        if let Some(ext) = ext_bytes(&name[..len]) {
+            assert!(!ext.is_empty() && ext.len() <= len.saturating_sub(2));
+        }
+
+        let off: usize = kani::any();
+        let mlen: usize = kani::any();
+        kani::assume(mlen <= 8);
+        let magic: [u8; 8] = kani::any();
+        if check_bytes_at(&name[..len], off, &magic[..mlen]) {
+            assert!(off <= len && off + mlen <= len);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_non_declarable_families_cannot_be_opened_as_apps() {
+        let fams = [
+            Family::Text,
+            Family::Document,
+            Family::Spreadsheet,
+            Family::Presentation,
+            Family::WebPage,
+            Family::Image,
+            Family::Audio,
+            Family::Video,
+            Family::Archive,
+            Family::Program,
+            Family::Link,
+            Family::Bundle,
+        ];
+        let idx: usize = kani::any();
+        kani::assume(idx < fams.len());
+        let fam = fams[idx];
+        assert_eq!(
+            fam.declarable(),
+            !matches!(fam, Family::Program | Family::Link | Family::Bundle)
+        );
+    }
+
+    #[kani::proof]
+    fn prove_program_override_on_detected() {
+        // Any Program entry anywhere in Detected::Mismatch or Known dominates family() and is_program().
+        let t_prog = by_mime("application/x-executable").unwrap();
+        let t_img = by_mime("image/png").unwrap();
+        let d_known = Detected::Known(t_prog);
+        assert!(d_known.is_program());
+        assert_eq!(d_known.family(), Some(Family::Program));
+
+        let d_disguised = Detected::Mismatch {
+            named: t_img,
+            actual: Some(t_prog),
+        };
+        assert!(d_disguised.is_program());
+        assert_eq!(d_disguised.family(), Some(Family::Program));
     }
 }

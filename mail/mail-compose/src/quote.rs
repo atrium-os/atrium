@@ -34,9 +34,23 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+pub(crate) fn is_safe_link_bytes(b: &[u8]) -> bool {
+    let mut start = 0;
+    while start < b.len() && b[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let mut end = b.len();
+    while end > start && b[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let trimmed = &b[start..end];
+    (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case(b"https://"))
+        || (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case(b"http://"))
+        || (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case(b"mailto:"))
+}
+
 fn safe_link(u: &str) -> bool {
-    let l = u.trim().to_ascii_lowercase();
-    ["https://", "http://", "mailto:"].iter().any(|p| l.starts_with(p))
+    is_safe_link_bytes(u.as_bytes())
 }
 
 /// An attribute's value from a tag's text (`name="v"`, `name='v'`, or bare).

@@ -8,3 +8,6 @@ description = "The origins a persona runs live every time (navigator-islands.md 
 
 [dependencies]
 url = "2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

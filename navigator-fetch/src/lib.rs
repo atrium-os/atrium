@@ -975,3 +975,95 @@ mod policy_tests {
         assert!(e.contains("router.example") && e.contains("10.0.0.5") && e.contains("RFC 1918"), "{e}");
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use crate::addr::{classify, classify_v4, classify_v6, embedded_v4, Policy, Range};
+    use crate::http::{check_chunk_advance, ChunkStep, MAX_BODY_BYTES};
+
+    #[kani::proof]
+    fn prove_addr_policy_never_admits_metadata_or_non_private_reserved() {
+        let v4 = Ipv4Addr::from(kani::any::<u32>());
+        let policy_pub = Policy {
+            grant_private_network: false,
+        };
+        let policy_priv = Policy {
+            grant_private_network: true,
+        };
+        let cls4 = classify_v4(v4);
+        if cls4.is_some() {
+            assert!(policy_pub.admit(IpAddr::V4(v4)).is_err());
+        }
+        if v4 == Ipv4Addr::new(169, 254, 169, 254) {
+            assert_eq!(cls4, Some(Range::Metadata));
+            assert!(policy_priv.admit(IpAddr::V4(v4)).is_err());
+        }
+        if let Some(r) = cls4 {
+            assert_eq!(policy_priv.admit(IpAddr::V4(v4)).is_ok(), r.is_private_network());
+        }
+
+        // Mapped IPv4 inside IPv6 inherits the exact same private/metadata refusal.
+        let v6_mapped = Ipv6Addr::from(0x0000_ffff_0000_0000u128 | u128::from(u32::from(v4)));
+        assert_eq!(embedded_v4(v6_mapped), Some(v4));
+        assert_eq!(classify(IpAddr::V6(v6_mapped)), cls4);
+    }
+
+    #[kani::proof]
+    fn prove_ipv6_non_global_never_admitted_as_public() {
+        let octets: [u8; 16] = kani::any();
+        let v6 = Ipv6Addr::from(octets);
+        let pub_res = Policy {
+            grant_private_network: false,
+        }
+        .admit(IpAddr::V6(v6));
+        if v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+            assert_eq!(classify_v6(v6), Some(Range::Metadata));
+            assert!(pub_res.is_err());
+            assert!(Policy {
+                grant_private_network: true,
+            }
+            .admit(IpAddr::V6(v6))
+            .is_err());
+        }
+        if (octets[0] & 0xE0) != 0x20 {
+            if let Some(v4) = embedded_v4(v6) {
+                assert_eq!(classify_v6(v6), classify_v4(v4));
+            } else {
+                assert!(pub_res.is_err());
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_chunk_advance_bounds_never_wrap() {
+        let body_len: usize = kani::any();
+        let size: usize = kani::any();
+        let cap: usize = kani::any();
+        kani::assume(body_len <= MAX_BODY_BYTES);
+        match check_chunk_advance(body_len, size, cap, MAX_BODY_BYTES) {
+            Ok(ChunkStep::EndOfChunks) => assert_eq!(size, 0),
+            Ok(ChunkStep::TruncateAtCap(take)) => {
+                assert!(size > 0 && cap < MAX_BODY_BYTES);
+                assert_eq!(take, cap.saturating_sub(body_len));
+                if body_len <= cap {
+                    assert_eq!(body_len.checked_add(take), Some(cap));
+                }
+            }
+            Ok(ChunkStep::ReadFullChunk { need_with_crlf }) => {
+                assert!(size > 0);
+                assert_eq!(need_with_crlf, size + 2);
+                assert!(body_len.checked_add(size).is_some_and(|n| n <= MAX_BODY_BYTES));
+            }
+            Err(_) => {
+                assert!(size > 0);
+                let overflow_or_too_big = body_len
+                    .checked_add(size)
+                    .is_none_or(|n| n > MAX_BODY_BYTES)
+                    || size.checked_add(2).is_none();
+                assert!(overflow_or_too_big);
+            }
+        }
+    }
+}

@@ -13,3 +13,6 @@ atrium-message-derive = { path = "../atrium-message-derive", version = "0.1.0" }
 # Only to check the encoding is postcard's.
 postcard = { version = "1", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

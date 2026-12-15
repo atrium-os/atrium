@@ -154,6 +154,9 @@ impl<'a> Reader<'a> {
     }
     /// A varint of at most `bits` bits (postcard: LEB128, no excess bits).
     pub fn varint(&mut self, bits: u32) -> Result<u64, Error> {
+        if bits == 0 || bits > 64 {
+            return Err(Error::BadVarint);
+        }
         let max_bytes = bits.div_ceil(7);
         let mut v: u64 = 0;
         for i in 0..max_bytes {
@@ -176,10 +179,13 @@ impl<'a> Reader<'a> {
     }
     /// Into a nested message.
     pub fn enter(&mut self) -> Result<(), Error> {
+        if self.depth >= MAX_DEPTH {
+            return Err(Error::TooDeep);
+        }
         self.depth += 1;
-        if self.depth > MAX_DEPTH { Err(Error::TooDeep) } else { Ok(()) }
+        Ok(())
     }
-    pub fn leave(&mut self) { self.depth -= 1; }
+    pub fn leave(&mut self) { self.depth = self.depth.saturating_sub(1); }
     pub fn finish(&self) -> Result<(), Error> {
         if self.pos == self.buf.len() { Ok(()) } else { Err(Error::TrailingBytes) }
     }
@@ -351,7 +357,7 @@ fn length(r: &mut Reader<'_>, b: &Bounds) -> Result<usize, Error> {
     if n > max {
         return Err(Error::TooLong { field: b.field, len: n, max });
     }
-    Ok(n as usize)
+    usize::try_from(n).map_err(|_| Error::TooLong { field: b.field, len: n, max })
 }
 
 impl Wire for String {
@@ -438,4 +444,90 @@ pub mod __private {
     pub use super::{Bounds, Error, Reader, Registry, Ty, Wire};
     pub use crate::put_varint;
     pub use crate::schema::{Field, TypeDef, Variant};
+}
+
+/// Zero-allocation ZigZag encode/decode helpers (matching `i64`/`u64` `Wire`).
+pub fn zigzag_encode_i64(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+pub fn zigzag_decode_i64(z: u64) -> i64 {
+    ((z >> 1) as i64) ^ -((z & 1) as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_varint_depth_and_zigzag_enforce_bounds() {
+        let mut r = Reader::new(&[0x01, 0x02]);
+        assert_eq!(r.varint(0), Err(Error::BadVarint));
+        assert_eq!(r.varint(65), Err(Error::BadVarint));
+        assert_eq!(r.varint(8).unwrap(), 1);
+        assert_eq!(r.take(1).unwrap(), &[0x02]);
+        assert_eq!(r.finish(), Ok(()));
+
+        // Depth limit and safe underflow guard on leave().
+        let mut d = Reader::new(&[]);
+        d.leave();
+        for _ in 0..MAX_DEPTH {
+            d.enter().unwrap();
+        }
+        assert_eq!(d.enter(), Err(Error::TooDeep));
+
+        for x in [0i64, 1, -1, i64::MIN, i64::MAX] {
+            assert_eq!(zigzag_decode_i64(zigzag_encode_i64(x)), x);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_reader_varint_and_take_total() {
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
+        let buf: [u8; 10] = kani::any();
+        let bits: u32 = kani::any();
+        let mut r = Reader::new(&buf[..len]);
+        let res = r.varint(bits);
+        if bits == 0 || bits > 64 {
+            assert_eq!(res, Err(Error::BadVarint));
+        } else if let Ok(v) = res {
+            if bits < 64 {
+                assert!(v < (1u64 << bits));
+            }
+            assert!(r.remaining() <= len);
+        }
+        let n: usize = kani::any();
+        let take_res = r.take(n);
+        if let Ok(slice) = take_res {
+            assert_eq!(slice.len(), n);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_zigzag_bijection_all_i64() {
+        let v: i64 = kani::any();
+        let z = zigzag_encode_i64(v);
+        assert_eq!(zigzag_decode_i64(z), v);
+
+        let u: u64 = kani::any();
+        assert_eq!(zigzag_encode_i64(zigzag_decode_i64(u)), u);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn prove_reader_depth_bound_never_exceeds_max() {
+        let mut r = Reader::new(&[]);
+        r.leave();
+        for _ in 0..MAX_DEPTH {
+            assert!(r.enter().is_ok());
+        }
+        assert_eq!(r.enter(), Err(Error::TooDeep));
+    }
 }

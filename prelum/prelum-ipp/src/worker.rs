@@ -56,19 +56,36 @@ fn arca_secret(path: &Path, op: u16, body: &[u8], max: usize) -> io::Result<Zero
 /// What a `Get-Printer-Attributes` asks for.
 pub const ATTRS: &[&str] = &["all", "media-col-database", "job-password-supported"];
 
-/// `ipp://host[:port]/path` or `ipps://…` → (tls, host[:port], path).
-pub fn split_uri(uri: &str) -> Option<(bool, &str, &str)> {
-    let (tls, rest) = if let Some(r) = uri.strip_prefix("ipps://") {
+/// `ipp://host[:port]/path` or `ipps://…` → (tls, host[:port], path) over raw bytes.
+pub fn split_uri_bytes(uri: &[u8]) -> Option<(bool, &[u8], &[u8])> {
+    let (tls, rest) = if let Some(r) = uri.strip_prefix(b"ipps://") {
         (true, r)
     } else {
-        (false, uri.strip_prefix("ipp://")?)
+        (false, uri.strip_prefix(b"ipp://")?)
     };
-    let (host, path) = match rest.find('/') {
+    let (host, path) = match rest.iter().position(|&b| b == b'/') {
         Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/ipp/print"),
+        None => (rest, b"/ipp/print".as_slice()),
     };
-    let ok = |s: &str| !s.is_empty() && s.len() <= 1023 && s.bytes().all(|b| b.is_ascii_graphic());
-    (ok(host) && ok(path) && !host.contains('@')).then_some((tls, host, path))
+    let ok = |s: &[u8]| !s.is_empty() && s.len() <= 1023 && s.iter().all(u8::is_ascii_graphic);
+    (ok(host) && ok(path) && !host.contains(&b'@')).then_some((tls, host, path))
+}
+
+/// `ipp://host[:port]/path` or `ipps://…` → (tls, host[:port], path).
+pub fn split_uri(uri: &str) -> Option<(bool, &str, &str)> {
+    let (tls, host, path) = split_uri_bytes(uri.as_bytes())?;
+    Some((
+        tls,
+        std::str::from_utf8(host).ok()?,
+        std::str::from_utf8(path).ok()?,
+    ))
+}
+
+/// Advance an IPP `request-id`, wrapping cleanly within RFC 8011 `1..=i32::MAX`.
+pub fn next_request_id(cur: u32) -> u32 {
+    cur.checked_add(1)
+        .filter(|&v| v <= i32::MAX as u32)
+        .unwrap_or(1)
 }
 
 pub struct Session {
@@ -95,7 +112,7 @@ impl Session {
     }
 
     fn id(&mut self) -> u32 {
-        self.next_id += 1;
+        self.next_id = next_request_id(self.next_id);
         self.next_id
     }
 
@@ -430,5 +447,8 @@ mod tests {
         assert_eq!(split_uri("http://x/"), None);
         assert_eq!(split_uri("ipp://user@x/"), None);
         assert_eq!(split_uri("ipp:// x/"), None);
+        assert_eq!(next_request_id(1), 2);
+        assert_eq!(next_request_id(i32::MAX as u32), 1);
+        assert_eq!(next_request_id(u32::MAX), 1);
     }
 }

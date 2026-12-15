@@ -534,4 +534,34 @@ mod tests {
         );
         assert_eq!(reloaded.unattended_deferred_since_unix_s, None);
     }
+
+    #[test]
+    fn pure_evaluate_deferral_policy_respects_24h_cap_and_json_parser() {
+        let t0 = 1_700_000_000u64;
+        assert_eq!(
+            evaluate_deferral_policy(true, t0, UpdateKind::Security, false, Some(t0 - 10)),
+            DeferralDecision::Proceed(ProceedReason::InteractiveImmediate)
+        );
+        assert_eq!(
+            evaluate_deferral_policy(false, t0, UpdateKind::Standard, true, Some(t0 - 10)),
+            DeferralDecision::Proceed(ProceedReason::GameModeInactive)
+        );
+        assert_eq!(
+            evaluate_deferral_policy(true, t0, UpdateKind::Security, true, Some(t0 - 100)),
+            DeferralDecision::Defer {
+                first_deferred_unix_s: t0 - 100,
+                remaining_secs: MAX_DEFERRAL_CAP_SECS - 100,
+                kind: UpdateKind::Security,
+            }
+        );
+        assert_eq!(
+            evaluate_deferral_policy(true, t0, UpdateKind::Standard, true, Some(t0 - MAX_DEFERRAL_CAP_SECS)),
+            DeferralDecision::Proceed(ProceedReason::Cap24hReached {
+                elapsed_secs: MAX_DEFERRAL_CAP_SECS
+            })
+        );
+        assert_eq!(parse_status_active_json(br#"{"active":true,"pid":42}"#), Some(true));
+        assert_eq!(parse_status_active_json(br#"{"active":false}"#), Some(false));
+        assert_eq!(parse_status_active_json(br#"{"other":1}"#), None);
+    }
 }

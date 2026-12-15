@@ -33,3 +33,6 @@ thiserror = "1"
 [dev-dependencies]
 tabula = { path = "../../tabula" }
 tempfile = "3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

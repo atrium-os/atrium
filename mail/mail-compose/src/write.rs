@@ -221,17 +221,26 @@ fn list_pieces(l: &[Mailbox]) -> Result<Vec<String>, Error> {
     Ok(v)
 }
 
+pub(crate) fn valid_msg_id_inner_bytes(inner: &[u8]) -> bool {
+    !inner.is_empty()
+        && inner.len() <= 990
+        && inner.contains(&b'@')
+        && inner.iter().all(|&b| (0x21..=0x7e).contains(&b) && b != b'<' && b != b'>')
+}
+
 /// A message-id, with or without its angle brackets (the parser keeps
 /// them without), written with them.
 fn msg_id(s: &str) -> Result<String, Error> {
     let s = s.trim();
     let inner = s.strip_prefix('<').and_then(|x| x.strip_suffix('>')).unwrap_or(s);
-    let ok = !inner.is_empty() && inner.len() <= 990 && inner.contains('@') && inner.chars().all(|c| c.is_ascii_graphic() && c != '<' && c != '>');
-    if ok { Ok(format!("<{inner}>")) } else { Err(Error::BadId) }
+    if valid_msg_id_inner_bytes(inner.as_bytes()) {
+        Ok(format!("<{inner}>"))
+    } else {
+        Err(Error::BadId)
+    }
 }
 
-/// RFC 5322 date in UTC: "Tue, 17 Nov 2026 17:25:53 +0000".
-pub fn date(t: i64) -> String {
+pub(crate) fn civil_from_unix(t: i64) -> (i64, u8, u8, u8, u8, u8, u8) {
     let days = t.div_euclid(86_400);
     let secs = t.rem_euclid(86_400);
     // Civil from days (Howard Hinnant's algorithm).
@@ -244,9 +253,23 @@ pub fn date(t: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days.rem_euclid(7) as usize];
+    (
+        y,
+        m as u8,
+        d as u8,
+        days.rem_euclid(7) as u8,
+        (secs / 3600) as u8,
+        (secs % 3600 / 60) as u8,
+        (secs % 60) as u8,
+    )
+}
+
+/// RFC 5322 date in UTC: "Tue, 17 Nov 2026 17:25:53 +0000".
+pub fn date(t: i64) -> String {
+    let (y, m, d, wd_i, hh, mm, ss) = civil_from_unix(t);
+    let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][wd_i as usize];
     let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(m - 1) as usize];
-    format!("{wd}, {d} {mon} {y} {:02}:{:02}:{:02} +0000", secs / 3600, secs % 3600 / 60, secs % 60)
+    format!("{wd}, {d} {mon} {y} {hh:02}:{mm:02}:{ss:02} +0000")
 }
 
 /// Text with CRLF line ends.

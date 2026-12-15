@@ -91,15 +91,38 @@ pub enum Select {
     Ids { vendor: u16, product: u16 },
 }
 
-pub fn parse_select(rest: &str) -> Option<Select> {
+fn hex16_4(b: &[u8]) -> Option<u16> {
+    if b.len() != 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &c in b {
+        let nib = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => return None,
+        };
+        val = (val << 4) | u16::from(nib);
+    }
+    Some(val)
+}
+
+pub fn parse_select_bytes(rest: &[u8]) -> Option<Select> {
     if rest.is_empty() {
         return Some(Select::First);
     }
-    let (v, p) = rest.split_once(':')?;
-    if v.len() != 4 || p.len() != 4 {
+    if rest.len() != 9 || rest[4] != b':' {
         return None;
     }
-    Some(Select::Ids { vendor: u16::from_str_radix(v, 16).ok()?, product: u16::from_str_radix(p, 16).ok()? })
+    Some(Select::Ids {
+        vendor: hex16_4(&rest[..4])?,
+        product: hex16_4(&rest[5..])?,
+    })
+}
+
+pub fn parse_select(rest: &str) -> Option<Select> {
+    parse_select_bytes(rest.as_bytes())
 }
 
 #[cfg(test)]

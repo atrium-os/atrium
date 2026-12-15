@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 109
+gate_begin miri 125
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -597,6 +597,70 @@ run_miri_crate "tabellarius-relay" "$REPO_ROOT/tabellarius-relay" "-Zmiri-disabl
 # 109. mail-parse (--no-default-features --lib): RFC 5322 headers, transfer decoders, iCal, TNEF, and DKIM (skips 300 KB canon & ring digest tests).
 run_miri_crate "mail-parse" "$REPO_ROOT/mail/mail-parse" "" \
     --no-default-features --lib -- --skip body_canonicalization_preserves_internal_blank_lines --skip body_hashes_reuse_only_full_hashes_in_the_same_mode --skip streamed_hash_can_stop_at_any_prefix_boundary --skip streamed_hash_handles_partial_and_full_digest_buffers
+
+# 110. opifex-catalog (--lib): release index, manifest, and metadata validators (skips ring/gzip/symlink/merkle tests).
+run_miri_crate "opifex-catalog" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p opifex-catalog --lib -- --skip decompression_bomb_and_tamper_rejected --skip open_rel_regular_file_nofollow_refuses_intermediate_dir_symlink --skip delta_reassembly_reuses_seed_handles_bitrot_and_dedups_repeated_chunks --skip fastcdc_gear_table_matches_cdc_c_and_streaming_parity --skip boot --skip check_release_validates_optional_cas_fields --skip client_refuses_tampering --skip klp_merkle --skip os_catalog_merkle --skip publish_and_sync --skip publishing_refuses --skip retired_platform_key --skip root_rotation --skip source_provenance --skip third_party
+
+# 111. portcullis-protocol (--lib): portcullis IPC request/reply codec and bounds.
+run_miri_crate "portcullis-protocol" "$REPO_ROOT/portcullis" "" \
+    -p portcullis-protocol --lib
+
+# 112. sockmux (--lib): socket multiplexer stream framing and table invariants.
+run_miri_crate "sockmux" "$REPO_ROOT/portcullis" "" \
+    -p sockmux --lib
+
+# 113. atrium-klp (--lib): live-patch ELF build-id note, denylist, and signature parser.
+run_miri_crate "atrium-klp" "$REPO_ROOT/atrium-klp" "" \
+    --lib
+
+# 114. atrium-liveupd (--lib): live update token, build-id note, and phys interval validators (skips socket/symlink/Argon2id tests).
+run_miri_crate "atrium-liveupd" "$REPO_ROOT/atrium-liveupd" "" \
+    --lib -- --skip game_mode::tests::unattended_deferral --skip game_mode::tests::check_and_record_deferral --skip game_mode::tests::status_socket_fail_open --skip ensure_owned_dir_handles_exact_repair_and_symlink --skip upsert_fde_volume_entry_inserts_and_replaces_role_with_valid_re_mac
+
+# 115. atrium-tpm (--lib): TPM wire header, DER TLV bounds, and FDE label validators (skips Argon2id/swtpm tests).
+run_miri_crate "atrium-tpm" "$REPO_ROOT/arca/atrium-tpm" "" \
+    --lib -- --skip argon2id_matches_loader_c_kat --skip header_hwm_roundtrip_and_tamper --skip boot_policy_pcr11_split_enforces_pre_and_post
+
+# 116. prelum-ipp (--lib): IPP URI splitter, TLV tag bounds, and request-id wrapping (skips TCP loopback/rcgen tests).
+run_miri_crate "prelum-ipp" "$REPO_ROOT/prelum" "" \
+    -p prelum-ipp --lib -- --skip conn::tests:: --skip tls::tests::spki_matches_rcgen
+
+# 117. vinculum-hci (--lib): Bluetooth HCI USB/RTL firmware and device policy allowlist validators.
+run_miri_crate "vinculum-hci" "$REPO_ROOT/vinculum" "-Zmiri-disable-isolation" \
+    -p vinculum-hci --lib
+
+# 118. atrium-devices (--lib): dispensator device reply framing and generation wrapping (skips Unix socket test).
+run_miri_crate "atrium-devices" "$REPO_ROOT/dispensator/devices" "" \
+    --lib -- --skip over_a_socket
+
+# 119. peregrinus-bridge (--lib): X11/Wayland bridge budget reserve and raster band geometry.
+run_miri_crate "peregrinus-bridge" "$REPO_ROOT/peregrinus/peregrinus-bridge" "" \
+    --lib
+
+# 120. atrium-types (--lib): MIME, file extension, and checked magic-bytes detectors.
+run_miri_crate "atrium-types" "$REPO_ROOT/atrium-types" "" \
+    --lib
+
+# 121. atrium-schema (--lib): schema range-bound classifier and C identifier validators.
+run_miri_crate "atrium-schema" "$REPO_ROOT/sdk" "" \
+    -p atrium-schema --lib
+
+# 122. atrium-message (--lib): variable-length int, zigzag, and bounded container reader/writer.
+run_miri_crate "atrium-message" "$REPO_ROOT/sdk" "" \
+    -p atrium-message --lib
+
+# 123. navigator-live-origins (--lib): origin list parsing and HTTPS origin validation (skips flock/file tests).
+run_miri_crate "navigator-live-origins" "$REPO_ROOT/navigator-live-origins" "" \
+    --lib -- --skip an_origin_is_remembered --skip changes_from_two_navigatords --skip a_change_keeps_the_file --skip a_list_that_does_not_read --skip the_list_is_bounded_and_the_oldest_goes
+
+# 124. navigator-fetch (--lib): URL/IP/range/chunk-advance SSRF and HTTP framing guards (skips socket/policy tests).
+run_miri_crate "navigator-fetch" "$REPO_ROOT/navigator-fetch" "" \
+    --lib -- --skip dns::tests::over_a_socket --skip dns::tests::a_sign_in_window_never_reaches_the_machine --skip http::tests::headers_that_never_end_are_refused --skip local::tests::a_post_carries_its_type --skip local::tests::one_exchange_per_socket --skip local::tests::a_request_without_a_socket --skip policy_tests::
+
+# 125. mail-compose (--lib): RFC 5322 writer, S/MIME gossip budget, reply quoting, and HTML sanitizer.
+run_miri_crate "mail-compose" "$REPO_ROOT/mail/mail-compose" "" \
+    --lib
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
 # crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`

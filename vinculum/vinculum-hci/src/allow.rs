@@ -29,20 +29,28 @@ pub const VENDOR_ALLOWED: &[(u16, u16)] = &[
     (0x05F1, 0xFC09),
 ];
 
+/// Fast policy pre-check before consulting the generated PDL grammar:
+/// - `Some(true)` for explicitly allowlisted vendor commands (`VENDOR_ALLOWED`),
+/// - `Some(false)` for all other vendor commands, out-of-range OGFs (`!(0x01..=0x08)`), or `DENY`,
+/// - `None` when standard command validity must check `OpCode::try_from(opcode)`.
+pub fn policy_precheck(opcode: u16, manufacturer: Option<u16>) -> Option<bool> {
+    let ogf = opcode >> 10;
+    if ogf == OGF_VENDOR {
+        return Some(manufacturer.is_some_and(|m| VENDOR_ALLOWED.contains(&(m, opcode))));
+    }
+    if !(0x01..=0x08).contains(&ogf) || DENY.contains(&opcode) {
+        return Some(false);
+    }
+    None
+}
+
 /// Whether the host may send `opcode` to a controller that reported
 /// `manufacturer` (None: not reported yet).
 pub fn allowed(opcode: u16, manufacturer: Option<u16>) -> bool {
-    let ogf = opcode >> 10;
-    if ogf == OGF_VENDOR {
-        return manufacturer.is_some_and(|m| VENDOR_ALLOWED.contains(&(m, opcode)));
+    match policy_precheck(opcode, manufacturer) {
+        Some(decision) => decision,
+        None => matches!(OpCode::try_from(opcode), Ok(op) if op != OpCode::None),
     }
-    if !(0x01..=0x08).contains(&ogf) {
-        return false;
-    }
-    if DENY.contains(&opcode) {
-        return false;
-    }
-    matches!(OpCode::try_from(opcode), Ok(op) if op != OpCode::None)
 }
 
 #[cfg(test)]

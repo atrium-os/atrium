@@ -682,6 +682,15 @@ fn resolve_entry_paddr(
     )))
 }
 
+/// Zero-allocation check that `[seg_start, seg_end)` is contained inside a
+/// single `PhysMemRange` entry.
+pub fn phys_interval_fits_any(seg_start: u64, seg_end: u64, phys_segs: &[PhysMemRange]) -> bool {
+    seg_start <= seg_end
+        && phys_segs
+            .iter()
+            .any(|r| r.start <= r.end && seg_start >= r.start && seg_end <= r.end)
+}
+
 /// Validate that every parsed `PT_LOAD` physical range `[mem_paddr, mem_paddr + memsz)`
 /// fits completely within a single `vm.phys_segs` range (cannot span adjacent entries).
 pub fn validate_segments_in_phys_segs(
@@ -700,10 +709,7 @@ pub fn validate_segments_in_phys_segs(
             .mem_paddr
             .checked_add(memsz_u64)
             .ok_or_else(|| KexecError::SegmentValidation("segment physical end overflow".into()))?;
-        let fits = phys_segs
-            .iter()
-            .any(|r| seg.mem_paddr >= r.start && seg_end <= r.end);
-        if !fits {
+        if !phys_interval_fits_any(seg.mem_paddr, seg_end, phys_segs) {
             return Err(KexecError::SegmentValidation(format!(
                 "segment {:#x}..{:#x} does not fit inside any single vm.phys_segs entry",
                 seg.mem_paddr, seg_end
@@ -1092,4 +1098,26 @@ pub fn exec_kexec_reboot() -> Result<(), KexecError> {
     Err(KexecError::UnsupportedPlatform(
         "reboot(RB_KEXEC) requires FreeBSD".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phys_interval_fits_any_handles_containment_split_and_bounds() {
+        let segs = [
+            PhysMemRange {
+                start: 0x1000,
+                end: 0x2000,
+            },
+            PhysMemRange {
+                start: 0x2000,
+                end: 0x3000,
+            },
+        ];
+        assert!(phys_interval_fits_any(0x1000, 0x2000, &segs));
+        assert!(!phys_interval_fits_any(0x1800, 0x2800, &segs));
+        assert!(!phys_interval_fits_any(0x2000, 0x1000, &segs));
+    }
 }

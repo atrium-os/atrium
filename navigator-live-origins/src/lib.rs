@@ -43,10 +43,34 @@ pub const ORIGIN_MAX: usize = 300;
 /// The longest file read: every line at its longest.
 const FILE_MAX: u64 = (REMEMBERED_MAX * (ORIGIN_MAX + 1)) as u64;
 
+/// Zero-allocation byte check for the narrow persisted HTTPS origin format:
+/// `https://host[:port]` with non-empty host, `<= ORIGIN_MAX` bytes, no `/`
+/// in authority, and only `[a-z0-9.:/-\[\]_]`.
+pub fn is_valid_https_origin_bytes(b: &[u8]) -> bool {
+    if b.len() > ORIGIN_MAX || !b.starts_with(b"https://") {
+        return false;
+    }
+    let auth = &b[8..];
+    !auth.is_empty()
+        && !auth.contains(&b'/')
+        && auth.iter().all(|c| {
+            matches!(
+                c,
+                b'a'..=b'z' | b'0'..=b'9' | b'.' | b':' | b'-' | b'[' | b']' | b'_'
+            )
+        })
+}
+
+/// Zero-allocation frame check matching `parse`: empty or newline-terminated
+/// within `FILE_MAX`.
+pub fn is_well_formed_origin_list_bytes(bytes: &[u8]) -> bool {
+    bytes.len() as u64 <= FILE_MAX && (bytes.is_empty() || bytes.ends_with(b"\n"))
+}
+
 /// Whether `o` is an origin as navigatord writes one: `https://host` or
 /// `https://host:port`, nothing else.
 fn origin_ok(o: &str) -> bool {
-    o.len() <= ORIGIN_MAX && o.starts_with("https://") && origin(o).as_deref() == Some(o)
+    is_valid_https_origin_bytes(o.as_bytes()) && origin(o).as_deref() == Some(o)
 }
 
 /// At most [`FILE_MAX`] and one bytes of `file`, from its start.
@@ -60,7 +84,7 @@ fn read_all(file: &std::fs::File) -> std::io::Result<Vec<u8>> {
 /// The list in `bytes`: whole lines, each an origin, at most
 /// [`REMEMBERED_MAX`] of them; anything else is empty.
 fn parse(path: &std::path::Path, bytes: &[u8]) -> Vec<String> {
-    let list = (bytes.len() as u64 <= FILE_MAX && (bytes.is_empty() || bytes.ends_with(b"\n")))
+    let list = is_well_formed_origin_list_bytes(bytes)
         .then(|| std::str::from_utf8(bytes).ok()).flatten()
         .map(|t| t.lines().map(str::to_string).collect::<Vec<_>>())
         .filter(|l| l.len() <= REMEMBERED_MAX && l.iter().all(|o| origin_ok(o)));
@@ -273,5 +297,48 @@ mod tests {
         assert!(!m.holds("https://app.example/"), "a last line cut short: it may be a shorter origin than the one chosen");
         std::fs::write(&file, "https://app.example\n").unwrap();
         assert!(m.holds("https://app.example/"), "the control");
+    }
+
+    #[test]
+    fn pure_origin_and_parse_validators_enforce_isolation() {
+        assert!(is_valid_https_origin_bytes(b"https://app.example:8443"));
+        assert!(!is_valid_https_origin_bytes(b"http://app.example"));
+        assert!(!is_valid_https_origin_bytes(b"https://app.example/path"));
+        assert!(!is_valid_https_origin_bytes(b"https://"));
+        assert!(is_well_formed_origin_list_bytes(b""));
+        assert!(is_well_formed_origin_list_bytes(b"https://a.example\n"));
+        assert!(!is_well_formed_origin_list_bytes(b"https://a.example"));
+        assert!(parse(std::path::Path::new("mem"), b"https://a.example\n").len() == 1);
+        assert!(parse(std::path::Path::new("mem"), b"https://a.example").is_empty());
+        assert!(parse(std::path::Path::new("mem"), b"https://a.example/p\n").is_empty());
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_https_origin_bytes_isolation() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let buf: [u8; 16] = kani::any();
+        if is_valid_https_origin_bytes(&buf[..len]) {
+            assert!(len > 8 && len <= ORIGIN_MAX);
+            assert!(buf[..len].starts_with(b"https://"));
+            assert!(!buf[8..len].contains(&b'/'));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_origin_list_frame_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let buf: [u8; 16] = kani::any();
+        if is_well_formed_origin_list_bytes(&buf[..len]) {
+            assert!((len as u64) <= FILE_MAX);
+            assert!(len == 0 || buf[len - 1] == b'\n');
+        }
     }
 }

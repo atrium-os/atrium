@@ -184,23 +184,31 @@ fn le32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// The file's format and the ROM LMP subversion it is for (from the
-/// project-id instruction in its trailing extension, read backwards from the
-/// extension signature at the end).
-pub fn fw_type(fw: &[u8]) -> Result<(FwType, u16), Error> {
-    let bad = |s: &str| Err(Error::File(s.to_string()));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FwTypeErr {
+    BadSignature,
+    TooSmall,
+    NoExtSig,
+    ExtRunsIntoHeader,
+    BadProjectIdLen,
+    UnknownProjectId(u8),
+    NoProjectId,
+}
+
+/// Zero-allocation firmware header/extension parser used by [`fw_type`].
+pub fn parse_fw_type_pure(fw: &[u8]) -> Result<(FwType, u16), FwTypeErr> {
     let (t, header) = if fw.starts_with(SIG_V1) {
         (FwType::V1, HEADER_V1)
     } else if fw.starts_with(SIG_V2) {
         (FwType::V2, HEADER_V2)
     } else {
-        return bad("not a Realtek patch file (signature)");
+        return Err(FwTypeErr::BadSignature);
     };
     if fw.len() < header + EXT_SIG.len() + 4 {
-        return bad("file too small");
+        return Err(FwTypeErr::TooSmall);
     }
     if fw[fw.len() - 4..] != EXT_SIG {
-        return bad("no extension signature");
+        return Err(FwTypeErr::NoExtSig);
     }
     // Instructions run backwards from the signature: opcode, length, then
     // `length` bytes of data before them. Opcode 0xff ends the list.
@@ -209,24 +217,40 @@ pub fn fw_type(fw: &[u8]) -> Result<(FwType, u16), Error> {
         let opcode = fw[p - 1];
         let len = fw[p - 2] as usize;
         if p - 2 < header + len {
-            return bad("extension instruction runs into the header");
+            return Err(FwTypeErr::ExtRunsIntoHeader);
         }
         p = p - 2 - len;
         if opcode == 0x00 {
             if len != 1 {
-                return bad("project id instruction has the wrong length");
+                return Err(FwTypeErr::BadProjectIdLen);
             }
             let id = fw[p];
             return match project(id) {
                 Some(lmp) => Ok((t, lmp)),
-                None => Err(Error::File(format!("unknown project id {id}"))),
+                None => Err(FwTypeErr::UnknownProjectId(id)),
             };
         }
         if opcode == 0xff {
             break;
         }
     }
-    bad("no project id instruction")
+    Err(FwTypeErr::NoProjectId)
+}
+
+/// The file's format and the ROM LMP subversion it is for (from the
+/// project-id instruction in its trailing extension, read backwards from the
+/// extension signature at the end).
+pub fn fw_type(fw: &[u8]) -> Result<(FwType, u16), Error> {
+    match parse_fw_type_pure(fw) {
+        Ok(v) => Ok(v),
+        Err(FwTypeErr::BadSignature) => Err(Error::File("not a Realtek patch file (signature)".into())),
+        Err(FwTypeErr::TooSmall) => Err(Error::File("file too small".into())),
+        Err(FwTypeErr::NoExtSig) => Err(Error::File("no extension signature".into())),
+        Err(FwTypeErr::ExtRunsIntoHeader) => Err(Error::File("extension instruction runs into the header".into())),
+        Err(FwTypeErr::BadProjectIdLen) => Err(Error::File("project id instruction has the wrong length".into())),
+        Err(FwTypeErr::UnknownProjectId(id)) => Err(Error::File(format!("unknown project id {id}"))),
+        Err(FwTypeErr::NoProjectId) => Err(Error::File("no project id instruction".into())),
+    }
 }
 
 /// v1: the patch for `rom_version` out of the file, with the file's version

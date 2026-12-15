@@ -141,6 +141,78 @@ struct Gen<'a> {
     tmp:    usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeCheck {
+    AlwaysFail,
+    LessThanI64(i64),
+    GreaterThanI64(i64),
+    LessThanU64(u64),
+    GreaterThanU64(u64),
+}
+
+/// Classify an optional `[min, max]` bound against a 64-bit signed or unsigned value
+/// without generating redundant or out-of-range C literals (e.g. `INT64_C(INT64_MIN)`).
+pub fn classify_range_bounds(
+    signed: bool,
+    min: Option<i128>,
+    max: Option<i128>,
+) -> (Option<RangeCheck>, Option<RangeCheck>) {
+    let lo = min.and_then(|m| {
+        if signed {
+            if m > i64::MAX as i128 {
+                Some(RangeCheck::AlwaysFail)
+            } else if m <= i64::MIN as i128 {
+                None
+            } else {
+                Some(RangeCheck::LessThanI64(m as i64))
+            }
+        } else if m > u64::MAX as i128 {
+            Some(RangeCheck::AlwaysFail)
+        } else if m <= 0 {
+            None
+        } else {
+            Some(RangeCheck::LessThanU64(m as u64))
+        }
+    });
+    let hi = max.and_then(|m| {
+        if signed {
+            if m < i64::MIN as i128 {
+                Some(RangeCheck::AlwaysFail)
+            } else if m >= i64::MAX as i128 {
+                None
+            } else {
+                Some(RangeCheck::GreaterThanI64(m as i64))
+            }
+        } else if m < 0 {
+            Some(RangeCheck::AlwaysFail)
+        } else if m >= u64::MAX as i128 {
+            None
+        } else {
+            Some(RangeCheck::GreaterThanU64(m as u64))
+        }
+    });
+    (lo, hi)
+}
+
+/// Evaluate the concrete C condition for `signed` (`i64`) or unsigned (`u64`) values.
+pub fn range_check_allows_i64(check: RangeCheck, v: i64) -> bool {
+    match check {
+        RangeCheck::AlwaysFail => false,
+        RangeCheck::LessThanI64(m) => v >= m,
+        RangeCheck::GreaterThanI64(m) => v <= m,
+        _ => false,
+    }
+}
+
+pub fn range_check_allows_u64(check: RangeCheck, v: u64) -> bool {
+    match check {
+        RangeCheck::AlwaysFail => false,
+        RangeCheck::LessThanU64(m) => v >= m,
+        RangeCheck::GreaterThanU64(m) => v <= m,
+        _ => false,
+    }
+}
+
 impl Gen<'_> {
     fn cname(&self, rust: &str) -> String { format!("{}{}", self.prefix, snake(rust)) }
 
@@ -198,7 +270,9 @@ impl Gen<'_> {
                 }
                 seen.push(r.clone());
                 let s = match self.def(r) {
-                    Ok(Def::Struct { fields, .. }) => fields.iter().map(|f| self.min_size(&f.ty, seen)).sum(),
+                    Ok(Def::Struct { fields, .. }) => fields
+                        .iter()
+                        .fold(0u64, |acc, f| acc.saturating_add(self.min_size(&f.ty, seen))),
                     _ => 1,
                 };
                 seen.pop();
@@ -257,19 +331,22 @@ impl Gen<'_> {
     }
 
     fn range(o: &mut String, ind: &str, v: &str, signed: bool, min: Option<i128>, max: Option<i128>) {
-        let lit = |x: i128| if signed { format!("INT64_C({x})") } else { format!("UINT64_C({x})") };
+        let fmt_check = |c: RangeCheck| -> String {
+            match c {
+                RangeCheck::AlwaysFail => "1".into(),
+                RangeCheck::LessThanI64(m) => format!("{v} < INT64_C({m})"),
+                RangeCheck::GreaterThanI64(m) => format!("{v} > INT64_C({m})"),
+                RangeCheck::LessThanU64(m) => format!("{v} < UINT64_C({m})"),
+                RangeCheck::GreaterThanU64(m) => format!("{v} > UINT64_C({m})"),
+            }
+        };
+        let (lo, hi) = classify_range_bounds(signed, min, max);
         let mut conds = Vec::new();
-        if let Some(m) = min {
-            if signed || m > 0 {
-                conds.push(format!("{v} < {}", if signed { lit(m.max(i64::MIN as i128)) } else { lit(m.min(u64::MAX as i128)) }));
-            }
+        if let Some(c) = lo {
+            conds.push(fmt_check(c));
         }
-        if let Some(m) = max {
-            if m < 0 && !signed {
-                conds.push("1".into());
-            } else {
-                conds.push(format!("{v} > {}", if signed { lit(m.min(i64::MAX as i128)) } else { lit(m.min(u64::MAX as i128)) }));
-            }
+        if let Some(c) = hi {
+            conds.push(fmt_check(c));
         }
         if !conds.is_empty() {
             writeln!(o, "{ind}if ({}) return ATRIUM_MSG_OUT_OF_RANGE;", conds.join(" || ")).unwrap();
@@ -728,3 +805,86 @@ static inline int atrium_rd_bytes(atrium_rd *r, uint64_t max, atrium_bytes *out)
 }
 #endif
 "#;
+
+/// Zero-allocation check that a raw byte identifier starts with ASCII alphabetic/`_` and
+/// contains only ASCII alphanumeric/`_`.
+pub fn is_valid_c_ident_bytes(b: &[u8]) -> bool {
+    !b.is_empty()
+        && b.len() <= 128
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_range_bounds_handles_extremes_and_impossible_ranges() {
+        // Unsigned min > u64::MAX must fail closed rather than silently clamping to u64::MAX.
+        let (lo, _) = classify_range_bounds(false, Some(i128::from(u64::MAX) + 1), None);
+        assert_eq!(lo, Some(RangeCheck::AlwaysFail));
+        assert!(!range_check_allows_u64(lo.unwrap(), u64::MAX));
+
+        // Signed min == i64::MIN is redundant and must not emit INT64_C(-9223372036854775808).
+        let (lo_min, hi_max) =
+            classify_range_bounds(true, Some(i128::from(i64::MIN)), Some(i128::from(i64::MAX)));
+        assert_eq!(lo_min, None);
+        assert_eq!(hi_max, None);
+
+        let schema = r#"{"schema":"atrium-message/1","version":1,"root":"Req","types":[{"name":"Req","kind":"struct","fields":[{"name":"x","ty":{"prim":"u64","min":5}},{"name":"y","ty":{"prim":"i64","min":-9223372036854775808}}]}]}"#;
+        let (_, c_src) = generate(schema, "test_", "test.h").unwrap();
+        assert!(c_src.contains("UINT64_C(5)"));
+        assert!(c_src.contains("ATRIUM_MSG_OUT_OF_RANGE"));
+        assert!(!c_src.contains("INT64_C(-9223372036854775808)"));
+        assert!(is_valid_c_ident_bytes(b"atrium_req_1"));
+        assert!(!is_valid_c_ident_bytes(b"1bad"));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_classify_range_bounds_sound_for_all_values() {
+        let min_i: Option<i64> = kani::any();
+        let max_i: Option<i64> = kani::any();
+        let signed: bool = kani::any();
+        let (lo, hi) = classify_range_bounds(
+            signed,
+            min_i.map(i128::from),
+            max_i.map(i128::from),
+        );
+        if signed {
+            let v: i64 = kani::any();
+            let allowed = lo.is_none_or(|c| range_check_allows_i64(c, v))
+                && hi.is_none_or(|c| range_check_allows_i64(c, v));
+            let expected =
+                min_i.is_none_or(|m| v >= m) && max_i.is_none_or(|m| v <= m);
+            assert_eq!(allowed, expected);
+        } else {
+            let v: u64 = kani::any();
+            let min_raw: Option<i128> = min_i.map(i128::from);
+            let max_raw: Option<i128> = max_i.map(i128::from);
+            let (lo_u, hi_u) = classify_range_bounds(false, min_raw, max_raw);
+            let allowed = lo_u.is_none_or(|c| range_check_allows_u64(c, v))
+                && hi_u.is_none_or(|c| range_check_allows_u64(c, v));
+            let expected = min_raw.is_none_or(|m| i128::from(v) >= m)
+                && max_raw.is_none_or(|m| i128::from(v) <= m);
+            assert_eq!(allowed, expected);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_is_valid_c_ident_bytes_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let buf: [u8; 16] = kani::any();
+        if is_valid_c_ident_bytes(&buf[..len]) {
+            assert!(len >= 1 && len <= 128);
+            assert!(buf[0].is_ascii_alphabetic() || buf[0] == b'_');
+        }
+    }
+}

@@ -25,11 +25,16 @@
 //! manifest-side capability check used by the operator CLI
 //! `atrium-portcullisd-attach`. See `docs/spec/storage.md` §6.2.
 
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 
 pub const OP_ATTACH_MOUNT: u16 = 0x01;
 pub const OP_DETACH_MOUNT: u16 = 0x02;
 pub const OP_MOUNT_REPLY:  u16 = 0x10;
+
+pub const MAX_JAIL_NAME_LEN: usize = 255;
+pub const MAX_MOUNT_PATH_LEN: usize = 1024;
 
 /// Mount kinds. Mirror of `jaild::protocol::MountKind`. Kept as
 /// a separate type so this crate doesn't pull in jaild.
@@ -79,4 +84,184 @@ pub enum MountReply {
     JaildSyscallFailed { name: String, errno: i32, msg: String },
     /// Catch-all (RPC error, malformed request, etc.).
     Error { detail: String },
+}
+
+/// Validates a non-empty bounded jail name token (`[A-Za-z0-9._-]`, `1..=255`).
+pub fn valid_jail_name(name: &str) -> bool {
+    valid_jail_name_bytes(name.as_bytes())
+}
+
+pub(crate) fn valid_jail_name_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > MAX_JAIL_NAME_LEN {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if !(c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.') {
+            return false;
+        }
+        i += 1;
+    }
+    !(b.len() == 1 && b[0] == b'.') && !(b.len() == 2 && b[0] == b'.' && b[1] == b'.')
+}
+
+/// Validates a bounded absolute mount path without NUL, control chars, or `..` segments.
+pub fn valid_mount_path(path: &str) -> bool {
+    valid_mount_path_bytes(path.as_bytes())
+}
+
+pub(crate) fn valid_mount_path_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > MAX_MOUNT_PATH_LEN || b[0] != b'/' {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == 0 || c == b'\n' || c == b'\r' {
+            return false;
+        }
+        i += 1;
+    }
+    let mut s = 1;
+    while s <= b.len() {
+        let mut e = s;
+        while e < b.len() && b[e] != b'/' {
+            e += 1;
+        }
+        if e - s == 2 && b[s] == b'.' && b[s + 1] == b'.' {
+            return false;
+        }
+        s = e + 1;
+    }
+    true
+}
+
+/// Returns `true` for recognized client request opcodes.
+pub const fn is_request_op(op: u16) -> bool {
+    matches!(op, OP_ATTACH_MOUNT | OP_DETACH_MOUNT)
+}
+
+impl AttachMountReq {
+    /// Validate framing/path bounds before capability checking.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !valid_jail_name(&self.jail_name) {
+            return Err("invalid jail_name");
+        }
+        if !valid_mount_path(&self.dest) {
+            return Err("invalid dest mount path");
+        }
+        match self.mount_kind {
+            MountKind::Tmpfs => {
+                if !self.source.is_empty() && self.source != "tmpfs" {
+                    return Err("invalid tmpfs source");
+                }
+            }
+            MountKind::RoNullfs | MountKind::RwNullfs => {
+                if !valid_mount_path(&self.source) {
+                    return Err("invalid source mount path");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DetachMountReq {
+    /// Validate framing/path bounds before capability checking.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !valid_jail_name(&self.jail_name) {
+            return Err("invalid jail_name");
+        }
+        if !valid_mount_path(&self.dest) {
+            return Err("invalid dest mount path");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_and_detach_validate_bounds_and_reject_traversal() {
+        let req = AttachMountReq {
+            jail_name: "app-1".into(),
+            source: "/media/da0s1/Photos".into(),
+            dest: "/mnt/photos".into(),
+            mount_kind: MountKind::RoNullfs,
+        };
+        assert!(req.validate().is_ok());
+
+        let tmpfs = AttachMountReq {
+            jail_name: "app-1".into(),
+            source: String::new(),
+            dest: "/tmp".into(),
+            mount_kind: MountKind::Tmpfs,
+        };
+        assert!(tmpfs.validate().is_ok());
+
+        for bad_dest in ["relative/path", "/a/../b", "/a/..", "/a\nb", "/a\0b", ""] {
+            let bad = AttachMountReq { dest: bad_dest.into(), ..req.clone() };
+            assert!(bad.validate().is_err(), "accepted {bad_dest:?}");
+        }
+        for bad_jail in ["", ".", "..", "a/b", "a b"] {
+            let bad = DetachMountReq { jail_name: bad_jail.into(), dest: "/mnt".into(), force: false };
+            assert!(bad.validate().is_err(), "accepted {bad_jail:?}");
+        }
+    }
+
+    #[test]
+    fn serde_roundtrip_mount_reply_and_op_codes() {
+        assert!(is_request_op(OP_ATTACH_MOUNT) && is_request_op(OP_DETACH_MOUNT));
+        assert!(!is_request_op(OP_MOUNT_REPLY));
+        let reply = MountReply::CapabilityDenied {
+            rule: "mount".into(),
+            detail: "missing cap".into(),
+        };
+        let encoded = serde_json::to_string(&reply).unwrap();
+        let decoded: MountReply = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(decoded, MountReply::CapabilityDenied { .. }));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_valid_jail_and_mount_path_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let b: [u8; 8] = kani::any();
+
+        if valid_jail_name_bytes(&b[..len]) {
+            assert!(len >= 1 && len <= MAX_JAIL_NAME_LEN);
+            assert!(b[..len] != *b"." && b[..len] != *b"..");
+            let mut i = 0;
+            while i < len {
+                assert!(!matches!(b[i], b'/' | 0 | b'\n' | b'\r'));
+                i += 1;
+            }
+        }
+
+        if valid_mount_path_bytes(&b[..len]) {
+            assert!(len >= 1 && len <= MAX_MOUNT_PATH_LEN);
+            assert_eq!(b[0], b'/');
+            if len >= 3 && b[1] == b'.' && b[2] == b'.' && (len == 3 || b[3] == b'/') {
+                panic!("leading .. segment must be rejected");
+            }
+        }
+        assert!(!valid_mount_path("/.."));
+        assert!(!valid_mount_path("/a/../b"));
+    }
+
+    #[kani::proof]
+    fn prove_op_code_dispatch() {
+        let op: u16 = kani::any();
+        assert_eq!(is_request_op(op), op == OP_ATTACH_MOUNT || op == OP_DETACH_MOUNT);
+        assert!(!is_request_op(OP_MOUNT_REPLY));
+    }
 }

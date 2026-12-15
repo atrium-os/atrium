@@ -33,3 +33,6 @@ portcullis-token = { path = "../portcullis/portcullis-token", optional = true }
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

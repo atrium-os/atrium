@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 202
+    gate_begin kani 234
 else
     RUN_VAAHANA=1
-    gate_begin kani 204
+    gate_begin kani 236
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -592,5 +592,101 @@ run_kani_crate \
     "$ROOT/mail/mail-parse/Cargo.toml" \
     4 \
     --no-default-features --lib
+
+run_kani_crate \
+    "opifex-catalog" \
+    "$ROOT/portcullis/Cargo.toml" \
+    3 \
+    -p opifex-catalog --lib
+
+run_kani_crate \
+    "portcullis-protocol" \
+    "$ROOT/portcullis/Cargo.toml" \
+    2 \
+    -p portcullis-protocol --lib
+
+run_kani_crate \
+    "sockmux" \
+    "$ROOT/portcullis/Cargo.toml" \
+    2 \
+    -p sockmux --lib
+
+run_kani_crate \
+    "atrium-klp" \
+    "$ROOT/atrium-klp/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-liveupd" \
+    "$ROOT/atrium-liveupd/Cargo.toml" \
+    4 \
+    --lib
+
+run_kani_crate \
+    "atrium-tpm" \
+    "$ROOT/arca/atrium-tpm/Cargo.toml" \
+    4 \
+    --lib
+
+run_kani_crate \
+    "prelum-ipp" \
+    "$ROOT/prelum/Cargo.toml" \
+    3 \
+    -p prelum-ipp --lib
+
+run_kani_crate \
+    "vinculum-hci" \
+    "$ROOT/vinculum/Cargo.toml" \
+    4 \
+    -p vinculum-hci --lib
+
+run_kani_crate \
+    "atrium-devices" \
+    "$ROOT/dispensator/devices/Cargo.toml" \
+    2 \
+    --lib
+
+run_kani_crate \
+    "peregrinus-bridge" \
+    "$ROOT/peregrinus/peregrinus-bridge/Cargo.toml" \
+    4 \
+    --lib
+
+run_kani_crate \
+    "atrium-types" \
+    "$ROOT/atrium-types/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-schema" \
+    "$ROOT/sdk/Cargo.toml" \
+    2 \
+    -p atrium-schema --lib
+
+run_kani_crate \
+    "atrium-message" \
+    "$ROOT/sdk/Cargo.toml" \
+    3 \
+    -p atrium-message --lib
+
+run_kani_crate \
+    "navigator-live-origins" \
+    "$ROOT/navigator-live-origins/Cargo.toml" \
+    2 \
+    --lib
+
+run_kani_crate \
+    "navigator-fetch" \
+    "$ROOT/navigator-fetch/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "mail-compose" \
+    "$ROOT/mail/mail-compose/Cargo.toml" \
+    4 \
+    --lib
 
 gate_end

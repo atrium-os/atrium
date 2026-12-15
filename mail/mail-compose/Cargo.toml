@@ -13,3 +13,6 @@ serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 mail-parse = { path = "../mail-parse", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

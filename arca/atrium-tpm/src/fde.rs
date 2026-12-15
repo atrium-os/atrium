@@ -96,9 +96,13 @@ impl FdeVolumeEntry {
         std::str::from_utf8(&self.gpt_label[..len]).unwrap_or("")
     }
 
-    pub fn set_label(role: u8, uuid: [u8; 16], key_id: [u8; 16], label: &str) -> Result<Self> {
-        let bytes = label.as_bytes();
-        if bytes.len() > 28 || !label.is_ascii() {
+    pub fn set_label_bytes(
+        role: u8,
+        uuid: [u8; 16],
+        key_id: [u8; 16],
+        bytes: &[u8],
+    ) -> Result<Self> {
+        if bytes.len() > 28 || !bytes.is_ascii() {
             return Err(TpmError::InvalidArg("GPT label exceeds 28 ASCII bytes"));
         }
         let mut gpt_label = [0u8; 28];
@@ -109,6 +113,10 @@ impl FdeVolumeEntry {
             key_id,
             gpt_label,
         })
+    }
+
+    pub fn set_label(role: u8, uuid: [u8; 16], key_id: [u8; 16], label: &str) -> Result<Self> {
+        Self::set_label_bytes(role, uuid, key_id, label.as_bytes())
     }
 }
 

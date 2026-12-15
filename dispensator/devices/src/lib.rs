@@ -81,6 +81,35 @@ impl Owner {
     }
 }
 
+/// Zero-allocation wire helpers shared by client, server, and verification.
+pub fn is_valid_op(o: u16) -> bool {
+    matches!(o, op::LIST | op::SUBSCRIBE | op::EV)
+}
+
+pub fn is_valid_status(st: u8) -> bool {
+    matches!(st, status::OK | status::MALFORMED | status::NOT_ALLOWED)
+}
+
+pub fn next_generation(cur: u64) -> u64 {
+    cur.wrapping_add(1)
+}
+
+pub fn split_list_reply(payload: &[u8]) -> Result<&[u8], u8> {
+    match payload.split_first() {
+        Some((&status::OK, rest)) => Ok(rest),
+        Some((&st, _)) => Err(st),
+        None => Err(status::MALFORMED),
+    }
+}
+
+pub fn is_response_for(opcode_class: u8, expected_op: u16, actual_op: u16, flags: u16, response_flag: u16) -> bool {
+    opcode_class == CLASS && actual_op == expected_op && (flags & response_flag) != 0
+}
+
+pub fn is_ev_frame(opcode_class: u8, op: u16) -> bool {
+    opcode_class == CLASS && op == op::EV
+}
+
 fn enc<T: Serialize>(st: u8, v: &T) -> Vec<u8> {
     let mut p = vec![st];
     p.extend(postcard::to_stdvec(v).unwrap_or_default());
@@ -126,7 +155,7 @@ pub mod server {
             let changed = st.devices != devices;
             if changed {
                 st.devices = devices;
-                st.generation += 1;
+                st.generation = next_generation(st.generation);
             }
             let g = st.generation;
             let host = &self.host;
@@ -207,7 +236,7 @@ pub mod client {
         c.send_message(CLASS, o, flag::RESPONSE_EXPECTED, &[])?;
         loop {
             let m = c.recv_message()?;
-            if m.opcode_class == CLASS && m.op == o && m.flags & flag::IS_RESPONSE != 0 {
+            if is_response_for(m.opcode_class, o, m.op, m.flags, flag::IS_RESPONSE) {
                 return Ok(m.payload);
             }
         }
@@ -221,10 +250,13 @@ pub mod client {
     pub fn list(sock: &Path) -> io::Result<Vec<Device>> {
         let mut c = Connection::connect(sock)?;
         let p = call(&mut c, op::LIST)?;
-        match p.split_first() {
-            Some((&status::OK, rest)) => postcard::from_bytes(rest).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
-            Some((&st, _)) => Err(refused(st, "list refused")),
-            None => Err(io::Error::new(io::ErrorKind::InvalidData, "empty reply")),
+        match split_list_reply(&p) {
+            Ok(rest) => postcard::from_bytes(rest).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
+            Err(st) if p.is_empty() => {
+                let _ = st;
+                Err(io::Error::new(io::ErrorKind::InvalidData, "empty reply"))
+            }
+            Err(st) => Err(refused(st, "list refused")),
         }
     }
 
@@ -261,7 +293,7 @@ pub mod client {
         pub fn next(&mut self) -> io::Result<u64> {
             loop {
                 let m = self.0.recv_message()?;
-                if m.opcode_class == CLASS && m.op == op::EV {
+                if is_ev_frame(m.opcode_class, m.op) {
                     return postcard::from_bytes(&m.payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
                 }
             }
@@ -326,5 +358,68 @@ mod tests {
         assert!(ch.next().is_err(), "dropped when the session changes");
         assert_eq!(client::list(&sock).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wire_helpers_enforce_bounds_and_frames() {
+        assert!(is_valid_op(op::LIST) && is_valid_op(op::SUBSCRIBE) && is_valid_op(op::EV));
+        assert!(!is_valid_op(0x99));
+        assert!(is_valid_status(status::OK) && is_valid_status(status::NOT_ALLOWED));
+        assert!(!is_valid_status(9));
+        assert_eq!(next_generation(u64::MAX), 0);
+        assert_eq!(split_list_reply(&[status::OK, 1, 2]), Ok(&[1, 2][..]));
+        assert_eq!(split_list_reply(&[]), Err(status::MALFORMED));
+        assert_eq!(split_list_reply(&[status::NOT_ALLOWED, 1]), Err(status::NOT_ALLOWED));
+        assert!(is_response_for(CLASS, op::LIST, op::LIST, 0x01, 0x01));
+        assert!(!is_response_for(CLASS, op::LIST, op::SUBSCRIBE, 0x01, 0x01));
+        assert!(is_ev_frame(CLASS, op::EV));
+        assert!(!is_ev_frame(CLASS, op::LIST));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_split_list_reply_total() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        match split_list_reply(&buf[..len]) {
+            Ok(rest) => {
+                assert!(len >= 1 && buf[0] == status::OK);
+                assert_eq!(rest.len(), len - 1);
+            }
+            Err(st) => {
+                if len == 0 {
+                    assert_eq!(st, status::MALFORMED);
+                } else {
+                    assert_eq!(st, buf[0]);
+                    assert_ne!(st, status::OK);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_wire_frame_and_generation_predicates() {
+        let g: u64 = kani::any();
+        assert_eq!(next_generation(g), g.wrapping_add(1));
+
+        let cls: u8 = kani::any();
+        let exp: u16 = kani::any();
+        let act: u16 = kani::any();
+        let flags: u16 = kani::any();
+        let resp_flag: u16 = kani::any();
+        if is_response_for(cls, exp, act, flags, resp_flag) {
+            assert_eq!(cls, CLASS);
+            assert_eq!(exp, act);
+            assert_ne!(flags & resp_flag, 0);
+        }
+        if is_ev_frame(cls, act) {
+            assert_eq!(cls, CLASS);
+            assert_eq!(act, op::EV);
+        }
     }
 }
