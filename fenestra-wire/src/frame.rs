@@ -127,16 +127,59 @@ impl ControlRecv {
     }
 }
 
+pub(crate) fn valid_control_len(len: usize) -> bool {
+    len > 0 && len <= MAX_CONTROL
+}
+
 async fn recv_on(recv: &mut quinn::RecvStream) -> Result<Msg, WireError> {
     {
         let mut head = [0u8; 4];
         recv.read_exact(&mut head).await.map_err(crate::quic)?;
         let len = u32::from_le_bytes(head) as usize;
-        if len == 0 || len > MAX_CONTROL {
+        if !valid_control_len(len) {
             return Err(WireError::Protocol("control frame length"));
         }
         let mut b = vec![0u8; len];
         recv.read_exact(&mut b).await.map_err(crate::quic)?;
         Msg::decode(b[0], &b[1..])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msg_encode_decode_roundtrip_and_bounds() {
+        for m in [
+            Msg::Hello,
+            Msg::Nonce([0x5a; 32]),
+            Msg::Proof { id: [0x11; 16], tag: [0x22; 32] },
+            Msg::Welcome,
+            Msg::App(b"abc".to_vec()),
+        ] {
+            let enc = m.encode();
+            let len = u32::from_le_bytes(enc[..4].try_into().unwrap()) as usize;
+            assert!(valid_control_len(len));
+            assert_eq!(Msg::decode(enc[4], &enc[5..]).unwrap(), m);
+        }
+        assert!(!valid_control_len(0));
+        assert!(valid_control_len(MAX_CONTROL));
+        assert!(!valid_control_len(MAX_CONTROL + 1));
+        assert!(Msg::decode(tag::HELLO, &[1]).is_err());
+        assert!(Msg::decode(tag::NONCE, &[1; 31]).is_err());
+        assert!(Msg::decode(tag::PROOF, &[1; 47]).is_err());
+        assert!(Msg::decode(99, &[]).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_control_len_bounds() {
+        let len: usize = kani::any();
+        assert_eq!(valid_control_len(len), len >= 1 && len <= MAX_CONTROL);
     }
 }

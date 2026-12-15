@@ -11,3 +11,6 @@ portcullis-identity = { path = "../portcullis-identity" }
 portcullis-toml = { path = "../portcullis-toml" }
 jaild-policy    = { path = "../jaild-policy" }
 thiserror       = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

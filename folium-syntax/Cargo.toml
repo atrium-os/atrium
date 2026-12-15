@@ -17,5 +17,8 @@ aes = "0.8"
 [dev-dependencies]
 miniz_oxide = "0.8"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [profile.release]
 debug = 1

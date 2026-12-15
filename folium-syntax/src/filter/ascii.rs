@@ -1,24 +1,50 @@
 //! ASCIIHexDecode and ASCII85Decode.
 
-use super::Capped;
+use super::{ByteSink, Capped};
 use crate::lexer::is_white;
 use crate::{Error, Result};
 
-pub fn hex(data: &[u8], limit: usize) -> Result<Vec<u8>> {
-    let mut out = Capped::new(limit, data.len() / 2);
+#[inline]
+pub(crate) fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn hex_into(data: &[u8], out: &mut impl ByteSink) -> bool {
     let mut hi: Option<u8> = None;
-    for &b in data {
+    let mut i = 0;
+    while i < data.len() {
+        let b = data[i];
+        i += 1;
         if b == b'>' {
             break;
         }
-        let Some(d) = (b as char).to_digit(16) else { continue };
+        let Some(d) = hex_digit(b) else { continue };
         match hi.take() {
-            None => hi = Some(d as u8),
-            Some(h) => out.push(h << 4 | d as u8)?,
+            None => hi = Some(d),
+            Some(h) => {
+                if !out.push_byte((h << 4) | d) {
+                    return false;
+                }
+            }
         }
     }
     if let Some(h) = hi {
-        out.push(h << 4)?;
+        if !out.push_byte(h << 4) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn hex(data: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut out = Capped::new(limit, data.len() / 2);
+    if !hex_into(data, &mut out) {
+        return Err(Error::Limit("a stream decoded"));
     }
     Ok(out.v)
 }

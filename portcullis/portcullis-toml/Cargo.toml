@@ -15,3 +15,6 @@ atrium-links = { path = "../../atrium-links" }
 
 [dev-dependencies]
 # Golden-file tests use the standard fs APIs, no extra deps needed.
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

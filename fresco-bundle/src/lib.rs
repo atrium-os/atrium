@@ -180,6 +180,19 @@ impl Bundle {
 
 const MAX_SPV_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Zero-allocation SPIR-V framing & magic check returning decoded word count.
+pub(crate) fn validate_spv_words(bytes: &[u8]) -> Result<usize, &'static str> {
+    if bytes.len() < 4 || bytes.len() % 4 != 0 {
+        return Err("not a non-empty multiple of 4 bytes");
+    }
+    const SPIRV_MAGIC: u32 = 0x07230203;
+    let first = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if first != SPIRV_MAGIC {
+        return Err("bad SPIR-V magic");
+    }
+    Ok(bytes.len() / 4)
+}
+
 fn load_spv(path: &Path) -> Result<Vec<u32>, BundleError> {
     let meta = std::fs::metadata(path).map_err(|e| BundleError::SpvRead {
         path: path.to_path_buf(), source: e,
@@ -193,24 +206,15 @@ fn load_spv(path: &Path) -> Result<Vec<u32>, BundleError> {
     let bytes = std::fs::read(path).map_err(|e| BundleError::SpvRead {
         path: path.to_path_buf(), source: e,
     })?;
-    if bytes.len() % 4 != 0 {
+    if validate_spv_words(&bytes).is_err() {
         return Err(BundleError::SpvDecode {
             path: path.to_path_buf(),
-            msg: format!("not a multiple of 4 bytes (len={})", bytes.len()),
+            msg: format!("invalid SPIR-V header/length (len={})", bytes.len()),
         });
     }
     let mut words = Vec::with_capacity(bytes.len() / 4);
     for chunk in bytes.chunks_exact(4) {
         words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    /* SPIR-V magic number (little-endian) — sanity check before
-     * shelling out to spirv-val. */
-    const SPIRV_MAGIC: u32 = 0x07230203;
-    if words.first().copied() != Some(SPIRV_MAGIC) {
-        return Err(BundleError::SpvDecode {
-            path: path.to_path_buf(),
-            msg: format!("bad SPIR-V magic: {:#x}", words.first().copied().unwrap_or(0)),
-        });
     }
     Ok(words)
 }
@@ -317,5 +321,80 @@ mod tests {
             matches!(err, BundleError::DuplicateOpId { op_id: 24577, .. }),
             "expected DuplicateOpId(24577), got: {err:?}"
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::validate_spv_words;
+    use crate::physical::{ct_eq_32, parse_negotiate_request, parse_part, valid_physical_name};
+
+    #[kani::proof]
+    fn prove_validate_spv_words_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let buf: [u8; 16] = kani::any();
+        if let Ok(words) = validate_spv_words(&buf[..len]) {
+            assert!(len >= 4 && len % 4 == 0);
+            assert_eq!(words, len / 4);
+            assert_eq!(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), 0x07230203);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_physical_part_and_name_bounds() {
+        let len: usize = kani::any();
+        let limit: usize = kani::any();
+        kani::assume(len <= 16 && limit <= 12);
+        let buf: [u8; 16] = kani::any();
+        let mut rest = &buf[..len];
+        if let Some(p) = parse_part(&mut rest, limit) {
+            assert!(!p.is_empty() && p.len() <= limit);
+            assert_eq!(4 + p.len() + rest.len(), len);
+        }
+
+        let nlen: usize = kani::any();
+        kani::assume(nlen <= 8);
+        let mut nbuf: [u8; 8] = kani::any();
+        let mut i = 0;
+        while i < nlen {
+            nbuf[i] &= 0x7f;
+            i += 1;
+        }
+        // SAFETY: bit 7 is cleared on all bytes in `..nlen`, so the slice is valid ASCII UTF-8.
+        let s = unsafe { core::str::from_utf8_unchecked(&nbuf[..nlen]) };
+        if valid_physical_name(s) {
+            assert!(nlen >= 1 && nlen <= 128);
+            let mut j = 0;
+            while j < nlen {
+                let c = nbuf[j];
+                assert!(c.is_ascii_alphanumeric() || c == b'.' || c == b'-');
+                j += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_negotiate_request_and_ct_eq_32() {
+        let len: usize = kani::any();
+        kani::assume(len <= 42);
+        let buf: [u8; 42] = kani::any();
+        match parse_negotiate_request(&buf[..len]) {
+            Some((digest, op, schema)) => {
+                assert_eq!(len, 40);
+                assert!(ct_eq_32(&digest, &digest));
+                assert_eq!(op, u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]));
+                assert_eq!(schema, u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]));
+            }
+            None => {
+                assert!(len != 40);
+            }
+        }
+
+        let a: [u8; 32] = kani::any();
+        let b: [u8; 32] = kani::any();
+        assert_eq!(ct_eq_32(&a, &b), a == b);
     }
 }

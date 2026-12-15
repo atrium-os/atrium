@@ -44,16 +44,45 @@ fn invalid() -> io::Error {
     )
 }
 
-fn part<'a>(rest: &mut &'a [u8], limit: usize) -> io::Result<&'a [u8]> {
-    let (size, tail) = rest.split_at_checked(4).ok_or_else(invalid)?;
-    let size = usize::try_from(u32::from_le_bytes(size.try_into().map_err(|_| invalid())?))
-        .map_err(|_| invalid())?;
+pub(crate) fn parse_part<'a>(rest: &mut &'a [u8], limit: usize) -> Option<&'a [u8]> {
+    let (size, tail) = rest.split_at_checked(4)?;
+    let size = usize::try_from(u32::from_le_bytes(size.try_into().ok()?)).ok()?;
     if size == 0 || size > limit {
-        return Err(invalid());
+        return None;
     }
-    let (part, next) = tail.split_at_checked(size).ok_or_else(invalid)?;
+    let (part, next) = tail.split_at_checked(size)?;
     *rest = next;
-    Ok(part)
+    Some(part)
+}
+
+pub(crate) fn valid_physical_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty() || b.len() > 128 {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if !(c.is_ascii_alphanumeric() || c == b'.' || c == b'-') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) fn parse_negotiate_request(request: &[u8]) -> Option<([u8; 32], u32, u32)> {
+    if request.len() != NEGOTIATE_REQUEST_LEN {
+        return None;
+    }
+    let digest: [u8; 32] = request.get(..32)?.try_into().ok()?;
+    let operation = u32::from_le_bytes(request.get(32..36)?.try_into().ok()?);
+    let schema = u32::from_le_bytes(request.get(36..40)?.try_into().ok()?);
+    Some((digest, operation, schema))
+}
+
+fn part<'a>(rest: &mut &'a [u8], limit: usize) -> io::Result<&'a [u8]> {
+    parse_part(rest, limit).ok_or_else(invalid)
 }
 
 impl PhysicalBundle {
@@ -72,12 +101,7 @@ impl PhysicalBundle {
         let manifest: Manifest = serde_json::from_slice(part(&mut rest, 4096)?)?;
         if manifest.schema != 1
             || manifest.operation != 0x6001
-            || manifest.name.is_empty()
-            || manifest.name.len() > 128
-            || !manifest
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+            || !valid_physical_name(&manifest.name)
         {
             return Err(invalid());
         }
@@ -150,14 +174,7 @@ impl PhysicalOpDescriptor {
         scope: BundleScope,
     ) -> Result<Self, PhysicalOpError> {
         let name = name.into();
-        if operation == 0
-            || schema == 0
-            || name.is_empty()
-            || name.len() > 128
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-        {
+        if operation == 0 || schema == 0 || !valid_physical_name(&name) {
             return Err(PhysicalOpError::InvalidDescriptor);
         }
         Ok(Self {
@@ -232,10 +249,12 @@ pub struct PhysicalOpTable {
     negotiated: BTreeMap<u32, PhysicalBinding>,
 }
 
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    let mut i = 0;
+    while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
     }
     diff == 0
 }
@@ -308,25 +327,8 @@ impl PhysicalOpTable {
         request: &[u8],
         sha256: impl Fn(&[u8]) -> [u8; 32],
     ) -> Result<PhysicalBinding, PhysicalOpError> {
-        if request.len() != NEGOTIATE_REQUEST_LEN {
-            return Err(PhysicalOpError::InvalidRequest);
-        }
-        let digest: [u8; 32] = request
-            .get(..32)
-            .and_then(|s| s.try_into().ok())
-            .ok_or(PhysicalOpError::InvalidRequest)?;
-        let operation = u32::from_le_bytes(
-            request
-                .get(32..36)
-                .and_then(|s| s.try_into().ok())
-                .ok_or(PhysicalOpError::InvalidRequest)?,
-        );
-        let schema = u32::from_le_bytes(
-            request
-                .get(36..40)
-                .and_then(|s| s.try_into().ok())
-                .ok_or(PhysicalOpError::InvalidRequest)?,
-        );
+        let (digest, operation, schema) =
+            parse_negotiate_request(request).ok_or(PhysicalOpError::InvalidRequest)?;
         let Some(&idx) = self.by_operation.get(&operation) else {
             return Err(PhysicalOpError::Unauthorized);
         };

@@ -111,8 +111,8 @@ impl PcMap {
         Ok(Self { entries })
     }
 
-    /// Parse + validate a sidecar from raw bytes.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ParseError> {
+    /// Zero-allocation header + size + sort-order validator for [`Self::from_bytes`].
+    pub(crate) fn validate_bytes(bytes: &[u8]) -> Result<usize, ParseError> {
         if bytes.len() < HEADER_SIZE {
             return Err(ParseError::Truncated);
         }
@@ -127,13 +127,42 @@ impl PcMap {
             });
         }
         let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        let expected_size = HEADER_SIZE + count * ENTRY_SIZE;
+        let Some(expected_size) = count
+            .checked_mul(ENTRY_SIZE)
+            .and_then(|n| HEADER_SIZE.checked_add(n))
+        else {
+            return Err(ParseError::SizeMismatch {
+                found: bytes.len(),
+                expected: usize::MAX,
+            });
+        };
         if bytes.len() != expected_size {
             return Err(ParseError::SizeMismatch {
                 found: bytes.len(),
                 expected: expected_size,
             });
         }
+        let mut prev_host: Option<u32> = None;
+        let mut i = 0;
+        while i < count {
+            let base = HEADER_SIZE + i * ENTRY_SIZE;
+            let host_offset = u32::from_le_bytes(
+                bytes[base..base + 4].try_into().unwrap(),
+            );
+            if let Some(prev) = prev_host {
+                if host_offset < prev {
+                    return Err(ParseError::EntriesNotSorted { index: i });
+                }
+            }
+            prev_host = Some(host_offset);
+            i += 1;
+        }
+        Ok(count)
+    }
+
+    /// Parse + validate a sidecar from raw bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ParseError> {
+        let count = Self::validate_bytes(bytes)?;
         let mut entries = Vec::with_capacity(count);
         for i in 0..count {
             let base = HEADER_SIZE + i * ENTRY_SIZE;
@@ -143,15 +172,16 @@ impl PcMap {
             let spirv_offset = u32::from_le_bytes(
                 bytes[base + 4..base + 8].try_into().unwrap(),
             );
-            if let Some(prev) = entries.last() {
-                let prev: &Entry = prev;
-                if host_offset < prev.host_offset {
-                    return Err(ParseError::EntriesNotSorted { index: i });
-                }
-            }
             entries.push(Entry { host_offset, spirv_offset });
         }
         Ok(Self { entries })
+    }
+
+    /// Pure slice lookup helper for [`Self::lookup`].
+    pub(crate) fn lookup_in_entries(entries: &[Entry], host_pc: u32) -> Option<u32> {
+        if entries.is_empty() { return None; }
+        let idx = entries.partition_point(|e| e.host_offset <= host_pc);
+        if idx == 0 { None } else { Some(entries[idx - 1].spirv_offset) }
     }
 
     /// All entries.
@@ -168,11 +198,7 @@ impl PcMap {
     /// if host_pc is before the first entry (e.g. before
     /// the function prologue).
     pub fn lookup(&self, host_pc: u32) -> Option<u32> {
-        if self.entries.is_empty() { return None; }
-        // Binary search for the largest entry with
-        // host_offset ≤ host_pc.
-        let idx = self.entries.partition_point(|e| e.host_offset <= host_pc);
-        if idx == 0 { None } else { Some(self.entries[idx - 1].spirv_offset) }
+        Self::lookup_in_entries(&self.entries, host_pc)
     }
 
     /// Serialize the sidecar to a byte buffer.
@@ -487,5 +513,73 @@ mod tests {
         let bytes_b = b2.finish().to_bytes();
 
         assert_eq!(bytes_a, bytes_b);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_validate_bytes_bounds_total() {
+        let len: usize = kani::any();
+        kani::assume(len <= HEADER_SIZE + 2 * ENTRY_SIZE);
+        let buf: [u8; HEADER_SIZE + 2 * ENTRY_SIZE] = kani::any();
+        if let Ok(count) = PcMap::validate_bytes(&buf[..len]) {
+            assert_eq!(len, HEADER_SIZE + count * ENTRY_SIZE);
+            assert!(count <= 2);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_sorted_validate_accepts_and_unsorted_rejects() {
+        let h0: u32 = kani::any();
+        let s0: u32 = kani::any();
+        let h1: u32 = kani::any();
+        let s1: u32 = kani::any();
+        let mut buf = [0u8; HEADER_SIZE + 2 * ENTRY_SIZE];
+        buf[0..8].copy_from_slice(MAGIC);
+        buf[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        buf[12..16].copy_from_slice(&2u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&h0.to_le_bytes());
+        buf[20..24].copy_from_slice(&s0.to_le_bytes());
+        buf[24..28].copy_from_slice(&h1.to_le_bytes());
+        buf[28..32].copy_from_slice(&s1.to_le_bytes());
+        let res = PcMap::validate_bytes(&buf);
+        if h0 <= h1 {
+            assert_eq!(res, Ok(2));
+        } else {
+            assert_eq!(res, Err(ParseError::EntriesNotSorted { index: 1 }));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_lookup_returns_largest_le_host_pc() {
+        let h0: u32 = kani::any();
+        let h1: u32 = kani::any();
+        let h2: u32 = kani::any();
+        let s0: u32 = kani::any();
+        let s1: u32 = kani::any();
+        let s2: u32 = kani::any();
+        kani::assume(h0 <= h1 && h1 <= h2);
+        let entries = [
+            Entry { host_offset: h0, spirv_offset: s0 },
+            Entry { host_offset: h1, spirv_offset: s1 },
+            Entry { host_offset: h2, spirv_offset: s2 },
+        ];
+        let pc: u32 = kani::any();
+        let got = PcMap::lookup_in_entries(&entries, pc);
+        if pc < h0 {
+            assert_eq!(got, None);
+        } else if pc < h1 {
+            assert_eq!(got, Some(s0));
+        } else if pc < h2 {
+            assert_eq!(got, Some(s1));
+        } else {
+            assert_eq!(got, Some(s2));
+        }
     }
 }

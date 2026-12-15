@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 170
+    gate_begin kani 202
 else
     RUN_VAAHANA=1
-    gate_begin kani 172
+    gate_begin kani 204
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -502,5 +502,95 @@ run_kani_crate \
     "$ROOT/scrinium/Cargo.toml" \
     3 \
     --lib
+
+run_kani_crate \
+    "portcullis-jail" \
+    "$ROOT/portcullis/Cargo.toml" \
+    2 \
+    -p portcullis-jail
+
+run_kani_crate \
+    "portcullis-toml" \
+    "$ROOT/portcullis/Cargo.toml" \
+    3 \
+    -p portcullis-toml
+
+run_kani_crate \
+    "peregrinus-manifest" \
+    "$ROOT/peregrinus/peregrinus-manifest/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "portcullis-peer" \
+    "$ROOT/portcullis/Cargo.toml" \
+    2 \
+    -p portcullis-peer --lib
+
+run_kani_crate \
+    "fenestra-wire" \
+    "$ROOT/fenestra-wire/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-media" \
+    "$ROOT/dispensator/media/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "folium-syntax" \
+    "$ROOT/folium-syntax/Cargo.toml" \
+    4 \
+    --lib
+
+run_kani_crate \
+    "atrium-spv-blob" \
+    "$ROOT/atrium-spv-blob/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "atrium-spv-pcmap" \
+    "$ROOT/atrium-spv-pcmap/Cargo.toml" \
+    3
+
+run_kani_crate \
+    "atrium-bootfb-rs" \
+    "$ROOT/atrium-bootfb-rs/Cargo.toml" \
+    5
+
+run_kani_crate \
+    "fresco-bundle" \
+    "$ROOT/fresco-bundle/Cargo.toml" \
+    3
+
+run_kani_crate \
+    "aura-wlan-core" \
+    "$ROOT/aura/Cargo.toml" \
+    4 \
+    -p aura-wlan-core
+
+run_kani_crate \
+    "aura-regdb" \
+    "$ROOT/aura/Cargo.toml" \
+    2 \
+    -p aura-regdb
+
+run_kani_crate \
+    "atrium-netconf" \
+    "$ROOT/atrium-net/Cargo.toml" \
+    3 \
+    -p atrium-netconf --lib
+
+run_kani_crate \
+    "tabellarius-relay" \
+    "$ROOT/tabellarius-relay/Cargo.toml" \
+    2 \
+    --lib
+
+run_kani_crate \
+    "mail-parse" \
+    "$ROOT/mail/mail-parse/Cargo.toml" \
+    4 \
+    --no-default-features --lib
 
 gate_end

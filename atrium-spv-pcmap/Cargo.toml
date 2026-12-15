@@ -13,3 +13,6 @@ path = "src/lib.rs"
 # No deps. The format is a tight binary structure
 # (8-byte magic, 4-byte version, 4-byte count, N×8-byte
 # entries). Build + parse with std only.
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -19,16 +19,31 @@ const MAX_FILE: u64 = 4096;
 /// Longest mint line (a host key is well under 128 bytes).
 pub const MAX_LINE: usize = 1024;
 
+pub(crate) fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 pub fn unhex(s: &str) -> Result<Vec<u8>, WireError> {
-    let s = s.trim();
-    if s.len() % 2 != 0 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+    let b = s.trim().as_bytes();
+    if b.len() % 2 != 0 {
         return Err(WireError::Protocol("not hex"));
     }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| WireError::Protocol("not hex"))).collect()
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for i in (0..b.len()).step_by(2) {
+        let hi = hex_nibble(b[i]).ok_or(WireError::Protocol("not hex"))?;
+        let lo = hex_nibble(b[i + 1]).ok_or(WireError::Protocol("not hex"))?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
 fn write_new(path: &Path, text: &str) -> Result<(), WireError> {
@@ -134,4 +149,44 @@ pub fn fresh_secret() -> Result<SessionSecret, WireError> {
     ring::rand::SecureRandom::fill(&rng, &mut s.id).map_err(|_| WireError::Protocol("no randomness"))?;
     ring::rand::SecureRandom::fill(&rng, &mut s.k_sess).map_err(|_| WireError::Protocol("no randomness"))?;
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_unhex_and_parse_line_roundtrip() {
+        let mint = DevMint {
+            addr: "127.0.0.1:4433".parse().unwrap(),
+            host_key: vec![0x01, 0xab, 0xff],
+            secret: SessionSecret { id: [0x12; 16], k_sess: [0x34; 32] },
+        };
+        let parsed = DevMint::parse_line(&mint.line()).unwrap();
+        assert_eq!(parsed.addr, mint.addr);
+        assert_eq!(parsed.host_key, mint.host_key);
+        assert_eq!(parsed.secret.id, mint.secret.id);
+        assert_eq!(parsed.secret.k_sess, mint.secret.k_sess);
+        assert!(unhex("01abFF").unwrap() == [0x01, 0xab, 0xff]);
+        assert!(unhex("abc").is_err());
+        assert!(unhex("zz").is_err());
+        assert!(DevMint::parse_line("not a mint line").is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_hex_nibble_bijection() {
+        let b: u8 = kani::any();
+        let res = hex_nibble(b);
+        if let Some(v) = res {
+            assert!(v < 16);
+            assert!(b.is_ascii_hexdigit());
+        } else {
+            assert!(!b.is_ascii_hexdigit());
+        }
+    }
 }

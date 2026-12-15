@@ -2,13 +2,51 @@
 
 use encoding_rs::{Encoding, WINDOWS_1252};
 
-/// Decodes base64, skipping whitespace and anything outside the alphabet
-/// (as mail readers do), stopping at padding. Never fails.
-pub fn base64(input: &[u8], cap: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity((input.len() / 4 * 3).min(cap));
+pub(crate) trait ByteOut {
+    fn at_cap(&self) -> bool;
+    fn push(&mut self, b: u8);
+}
+
+struct VecOut {
+    v: Vec<u8>,
+    cap: usize,
+}
+
+impl ByteOut for VecOut {
+    fn at_cap(&self) -> bool { self.v.len() >= self.cap }
+    fn push(&mut self, b: u8) { self.v.push(b); }
+}
+
+#[cfg_attr(not(kani), allow(dead_code))]
+pub(crate) struct SliceOut<'a> {
+    pub buf: &'a mut [u8],
+    pub len: usize,
+    pub cap: usize,
+}
+
+impl<'a> SliceOut<'a> {
+    #[cfg_attr(not(kani), allow(dead_code))]
+    pub fn new(buf: &'a mut [u8], cap: usize) -> Self {
+        let cap = buf.len().min(cap);
+        SliceOut { buf, len: 0, cap }
+    }
+}
+
+impl ByteOut for SliceOut<'_> {
+    fn at_cap(&self) -> bool { self.len >= self.cap }
+    fn push(&mut self, b: u8) {
+        self.buf[self.len] = b;
+        self.len += 1;
+    }
+}
+
+pub(crate) fn base64_into(input: &[u8], out: &mut impl ByteOut) {
     let mut acc: u32 = 0;
     let mut bits = 0u32;
-    for &c in input {
+    let mut i = 0;
+    while i < input.len() {
+        let c = input[i];
+        i += 1;
         let v = match c {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,
@@ -22,14 +60,21 @@ pub fn base64(input: &[u8], cap: usize) -> Vec<u8> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            if out.len() >= cap {
+            if out.at_cap() {
                 break;
             }
             out.push((acc >> bits) as u8);
             acc &= (1 << bits) - 1;
         }
     }
-    out
+}
+
+/// Decodes base64, skipping whitespace and anything outside the alphabet
+/// (as mail readers do), stopping at padding. Never fails.
+pub fn base64(input: &[u8], cap: usize) -> Vec<u8> {
+    let mut out = VecOut { v: Vec::with_capacity((input.len() / 4 * 3).min(cap)), cap };
+    base64_into(input, &mut out);
+    out.v
 }
 
 fn hex(c: u8) -> Option<u8> {
@@ -41,12 +86,9 @@ fn hex(c: u8) -> Option<u8> {
     }
 }
 
-/// Quoted-printable (RFC 2045 §6.7). `header` is the RFC 2047 "Q" variant,
-/// where `_` is a space. A malformed `=` sequence is kept as it is.
-pub fn quoted_printable(input: &[u8], header: bool, cap: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len().min(cap));
+pub(crate) fn quoted_printable_into(input: &[u8], header: bool, out: &mut impl ByteOut) {
     let mut i = 0;
-    while i < input.len() && out.len() < cap {
+    while i < input.len() && !out.at_cap() {
         let c = input[i];
         if c == b'=' {
             // soft line break: "=" then optional whitespace then CRLF/LF
@@ -82,7 +124,14 @@ pub fn quoted_printable(input: &[u8], header: bool, cap: usize) -> Vec<u8> {
             i += 1;
         }
     }
-    out
+}
+
+/// Quoted-printable (RFC 2045 §6.7). `header` is the RFC 2047 "Q" variant,
+/// where `_` is a space. A malformed `=` sequence is kept as it is.
+pub fn quoted_printable(input: &[u8], header: bool, cap: usize) -> Vec<u8> {
+    let mut out = VecOut { v: Vec::with_capacity(input.len().min(cap)), cap };
+    quoted_printable_into(input, header, &mut out);
+    out.v
 }
 
 /// Text from bytes in a named charset (WHATWG labels). Returns the text and

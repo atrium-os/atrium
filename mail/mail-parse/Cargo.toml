@@ -59,5 +59,8 @@ required-features = ["legacy-receive-worker"]
 [patch.crates-io]
 pathfinder_simd = { path = "../../navigator-fonts/vendor/pathfinder_simd" }
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [profile.release]
 debug = 1

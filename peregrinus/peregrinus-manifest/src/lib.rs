@@ -298,62 +298,72 @@ impl PeregrinusManifest {
 
 /// Validate a bundle-relative POSIX path (`NO ..`, `NO .`, `NO leading /`, `NO NUL`).
 pub fn validate_rel_path(field: &'static str, path: &str) -> Result<(), ManifestError> {
-    if path.is_empty() {
+    let b = path.as_bytes();
+    if b.is_empty() {
         return Err(ManifestError::InvalidPath {
             field,
             reason: "empty path",
         });
     }
-    if path.len() > MAX_PATH_BYTES {
+    if b.len() > MAX_PATH_BYTES {
         return Err(ManifestError::InvalidPath {
             field,
             reason: "path exceeds maximum length",
         });
     }
-    if path.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-        return Err(ManifestError::InvalidPath {
-            field,
-            reason: "control or NUL byte in path",
-        });
-    }
-    if path.starts_with('/') {
+    if b[0] == b'/' {
         return Err(ManifestError::InvalidPath {
             field,
             reason: "leading slash not allowed",
         });
     }
-    if path.ends_with('/') {
+    if b[b.len() - 1] == b'/' {
         return Err(ManifestError::InvalidPath {
             field,
             reason: "trailing slash not allowed",
         });
     }
-    if path.contains('\\') {
-        return Err(ManifestError::InvalidPath {
-            field,
-            reason: "backslash not allowed",
-        });
-    }
     // Reject Windows drive prefix like "C:foo"
-    if path.as_bytes().get(1) == Some(&b':') {
+    if b.get(1) == Some(&b':') {
         return Err(ManifestError::InvalidPath {
             field,
             reason: "drive prefix not allowed",
         });
     }
-    for seg in path.split('/') {
-        if seg.is_empty() {
-            return Err(ManifestError::InvalidPath {
-                field,
-                reason: "empty path segment",
-            });
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i <= b.len() {
+        if i == b.len() || b[i] == b'/' {
+            let seg = &b[seg_start..i];
+            if seg.is_empty() {
+                return Err(ManifestError::InvalidPath {
+                    field,
+                    reason: "empty path segment",
+                });
+            }
+            if seg == b"." || seg == b".." {
+                return Err(ManifestError::InvalidPath {
+                    field,
+                    reason: "'.' and '..' segments not allowed",
+                });
+            }
+            seg_start = i + 1;
+        } else {
+            let ch = b[i];
+            if ch == 0 || ch < 0x20 || ch == 0x7f {
+                return Err(ManifestError::InvalidPath {
+                    field,
+                    reason: "control or NUL byte in path",
+                });
+            }
+            if ch == b'\\' {
+                return Err(ManifestError::InvalidPath {
+                    field,
+                    reason: "backslash not allowed",
+                });
+            }
         }
-        if seg == "." || seg == ".." {
-            return Err(ManifestError::InvalidPath {
-                field,
-                reason: "'.' and '..' segments not allowed",
-            });
-        }
+        i += 1;
     }
     Ok(())
 }
@@ -382,5 +392,60 @@ mod tests {
             ),
             Err(ManifestError::Toml(_))
         ));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_validate_rel_path_rejects_traversal_and_controls() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        for i in 0..len {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        if validate_rel_path("entrypoint", s).is_ok() {
+            assert!(len >= 1);
+            assert!(buf[0] != b'/' && buf[len - 1] != b'/');
+            if len >= 2 {
+                assert!(buf[1] != b':');
+            }
+            for i in 0..len {
+                let c = buf[i];
+                assert!(c >= 0x20 && c != 0x7f && c != b'\\');
+            }
+        }
+        assert!(validate_rel_path("entrypoint", "").is_err());
+        assert!(validate_rel_path("entrypoint", ".").is_err());
+        assert!(validate_rel_path("entrypoint", "..").is_err());
+        assert!(validate_rel_path("entrypoint", "../x").is_err());
+        assert!(validate_rel_path("entrypoint", "/abs").is_err());
+    }
+
+    #[kani::proof]
+    fn prove_limits_clamped_and_display_validate() {
+        let l = Limits {
+            guest_mem_mib: kani::any(),
+            jit_cache_mib: kani::any(),
+            max_threads: kani::any(),
+            max_processes: kani::any(),
+        };
+        let c = l.clamped();
+        assert!((MIN_GUEST_MEM_MIB..=MAX_GUEST_MEM_MIB).contains(&c.guest_mem_mib));
+        assert!((MIN_JIT_CACHE_MIB..=MAX_JIT_CACHE_MIB).contains(&c.jit_cache_mib));
+        assert!((MIN_THREADS..=MAX_THREADS).contains(&c.max_threads));
+        assert!((MIN_PROCESSES..=MAX_PROCESSES).contains(&c.max_processes));
+        // Avoid dropping Result<_, ManifestError> in symbolic loop by checking concrete validation cases.
+        assert!(c.guest_mem_mib >= MIN_GUEST_MEM_MIB && c.guest_mem_mib <= MAX_GUEST_MEM_MIB);
+        assert!(Limits::default().validate().is_ok());
+        assert!(Display::default().validate().is_ok());
+        assert!(Display { logical_width: 0, ..Display::default() }.validate().is_err());
+        assert!(Display { logical_height: MAX_LOGICAL_DIM + 1, ..Display::default() }.validate().is_err());
     }
 }

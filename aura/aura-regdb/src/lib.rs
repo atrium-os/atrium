@@ -27,9 +27,37 @@ pub fn world() -> &'static Country {
     country(*b"00").expect("regdb has 00")
 }
 
+/// Zero-allocation country lookup in an arbitrary table slice.
+pub(crate) fn country_in<'a>(table: &'a [Country], alpha2: [u8; 2]) -> Option<&'a Country> {
+    let mut i = 0;
+    while i < table.len() {
+        if table[i].alpha2 == alpha2 {
+            return Some(&table[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// A country's rules, by ISO 3166 alpha-2 code (upper case).
 pub fn country(alpha2: [u8; 2]) -> Option<&'static Country> {
-    COUNTRIES.iter().find(|c| c.alpha2 == alpha2)
+    country_in(COUNTRIES, alpha2)
+}
+
+/// Tighten-only intersection of a single rule pair.
+pub(crate) fn intersect_rule(x: &RegRule, y: &RegRule) -> Option<RegRule> {
+    let start = x.start_khz.max(y.start_khz);
+    let end = x.end_khz.min(y.end_khz);
+    if end <= start {
+        return None;
+    }
+    Some(RegRule {
+        start_khz: start,
+        end_khz: end,
+        max_bw_khz: x.max_bw_khz.min(y.max_bw_khz).min(end - start),
+        max_eirp_mbm: x.max_eirp_mbm.min(y.max_eirp_mbm),
+        flags: (x.flags | y.flags) & reg_flags::ALL,
+    })
 }
 
 /// The rules allowed by both `a` and `b`: overlapping ranges only, the
@@ -39,18 +67,12 @@ pub fn intersect(a: &[RegRule], b: &[RegRule]) -> Vec<RegRule> {
     let mut out = Vec::new();
     for x in a {
         for y in b {
-            let start = x.start_khz.max(y.start_khz);
-            let end = x.end_khz.min(y.end_khz);
-            if end <= start || out.len() == MAX_REG_RULES {
+            if out.len() == MAX_REG_RULES {
                 continue;
             }
-            out.push(RegRule {
-                start_khz: start,
-                end_khz: end,
-                max_bw_khz: x.max_bw_khz.min(y.max_bw_khz).min(end - start),
-                max_eirp_mbm: x.max_eirp_mbm.min(y.max_eirp_mbm),
-                flags: (x.flags | y.flags) & reg_flags::ALL,
-            });
+            if let Some(rule) = intersect_rule(x, y) {
+                out.push(rule);
+            }
         }
     }
     out
@@ -103,5 +125,69 @@ mod tests {
         let ok = |rules: &[RegRule], mhz: u32| rules.iter().any(|r| r.start_khz <= mhz * 1000 - 10_000 && mhz * 1000 + 10_000 <= r.end_khz);
         assert!(ok(jp, 2472) && !ok(us, 2472));
         assert!(!ok(&intersect(jp, us), 2472));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_intersect_rule_symmetric_and_tightening() {
+        let x = RegRule {
+            start_khz: kani::any(),
+            end_khz: kani::any(),
+            max_bw_khz: kani::any(),
+            max_eirp_mbm: kani::any(),
+            flags: kani::any(),
+        };
+        let y = RegRule {
+            start_khz: kani::any(),
+            end_khz: kani::any(),
+            max_bw_khz: kani::any(),
+            max_eirp_mbm: kani::any(),
+            flags: kani::any(),
+        };
+        let xy = intersect_rule(&x, &y);
+        let yx = intersect_rule(&y, &x);
+        assert_eq!(xy, yx);
+        if let Some(r) = xy {
+            assert!(r.start_khz < r.end_khz);
+            assert!(r.start_khz >= x.start_khz && r.start_khz >= y.start_khz);
+            assert!(r.end_khz <= x.end_khz && r.end_khz <= y.end_khz);
+            assert!(r.max_bw_khz <= x.max_bw_khz && r.max_bw_khz <= y.max_bw_khz);
+            assert!(r.max_bw_khz <= r.end_khz - r.start_khz);
+            assert!(r.max_eirp_mbm <= x.max_eirp_mbm && r.max_eirp_mbm <= y.max_eirp_mbm);
+            assert_eq!(r.flags & (x.flags & reg_flags::ALL), x.flags & reg_flags::ALL);
+            assert_eq!(r.flags & (y.flags & reg_flags::ALL), y.flags & reg_flags::ALL);
+            assert_eq!(r.flags & !reg_flags::ALL, 0);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_country_lookup_bounds() {
+        static R: [RegRule; 1] = [RegRule {
+            start_khz: 2_402_000,
+            end_khz: 2_472_000,
+            max_bw_khz: 20_000,
+            max_eirp_mbm: 2000,
+            flags: 0,
+        }];
+        let tbl = [
+            Country { alpha2: *b"00", rules: &R },
+            Country { alpha2: *b"US", rules: &R },
+            Country { alpha2: *b"DE", rules: &R },
+        ];
+        let code: [u8; 2] = kani::any();
+        match country_in(&tbl, code) {
+            Some(c) => {
+                assert_eq!(c.alpha2, code);
+                assert!(!c.rules.is_empty());
+            }
+            None => {
+                assert!(code != *b"00" && code != *b"US" && code != *b"DE");
+            }
+        }
     }
 }

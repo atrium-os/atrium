@@ -12,3 +12,6 @@ path = "src/lib.rs"
 [dependencies]
 # No deps. The format is a tight binary structure built +
 # parsed with std only — same discipline as atrium-spv-pcmap.
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

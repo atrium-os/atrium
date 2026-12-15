@@ -160,10 +160,39 @@ pub struct EditorExtensionSection {
 /// (`a-z A-Z 0-9 . _ -`, never `.` or `..`), not under `dev/` or `atrium/`,
 /// where the jail's own mounts go.
 pub fn pane_data_ok(d: &str) -> bool {
-    let parts: Vec<&str> = d.split('/').collect();
-    !d.is_empty() && d.len() <= 255 && parts.len() <= 8 && !matches!(parts[0], "dev" | "atrium")
-        && parts.iter().all(|p| !p.is_empty() && *p != "." && *p != ".."
-            && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+    if d.is_empty() || d.len() > 255 {
+        return false;
+    }
+    let b = d.as_bytes();
+    let mut parts = 1usize;
+    let mut seg_start = 0usize;
+    let mut i = 0;
+    while i <= b.len() {
+        if i == b.len() || b[i] == b'/' {
+            if parts > 8 {
+                return false;
+            }
+            let seg = &b[seg_start..i];
+            if seg.is_empty() || seg == b"." || seg == b".." {
+                return false;
+            }
+            if parts == 1 && (seg == b"dev" || seg == b"atrium") {
+                return false;
+            }
+            let mut j = 0;
+            while j < seg.len() {
+                let ch = seg[j];
+                if !(ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'_' | b'-')) {
+                    return false;
+                }
+                j += 1;
+            }
+            parts += 1;
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// `[roles.app-settings]`.
@@ -364,16 +393,30 @@ pub fn valid_extra_lib(p: &str) -> bool {
 
 /// Whether file name `name` matches pattern `pat` (`*` any run, `?` one).
 pub fn glob_match(pat: &str, name: &str) -> bool {
-    fn m(p: &[u8], n: &[u8]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => m(&p[1..], n) || (!n.is_empty() && m(p, &n[1..])),
-            (Some(b'?'), Some(_)) => m(&p[1..], &n[1..]),
-            (Some(a), Some(b)) if a == b => m(&p[1..], &n[1..]),
-            _ => false,
+    let (p, n) = (pat.as_bytes(), name.as_bytes());
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let mut star_pi = None;
+    let mut match_ni = 0usize;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            match_ni = ni;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_ni += 1;
+            ni = match_ni;
+        } else {
+            return false;
         }
     }
-    m(pat.as_bytes(), name.as_bytes())
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// How the entry artifact is shipped: a native ELF per arch, or a portable IR
@@ -1226,5 +1269,69 @@ mod opens_tests {
             "Open video files: MP4 video".to_string(),
             "Open and change document files: OpenDocument text".to_string(),
         ]);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_pane_data_ok_rejects_traversal_and_reserved() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        for i in 0..len {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        if pane_data_ok(s) {
+            assert!(len >= 1);
+            assert!(buf[0] != b'/' && buf[len - 1] != b'/');
+            assert!(!s.starts_with("dev/") && s != "dev");
+            assert!(!s.starts_with("atrium/") && s != "atrium");
+            for i in 0..len {
+                let c = buf[i];
+                assert!(c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'/'));
+            }
+        }
+        assert!(!pane_data_ok("dev/tty"));
+        assert!(!pane_data_ok("atrium/sock"));
+        assert!(!pane_data_ok("../etc"));
+        assert!(!pane_data_ok("a/../b"));
+        assert!(!pane_data_ok(""));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_glob_match_total_and_reflexive() {
+        let plen: usize = kani::any();
+        let nlen: usize = kani::any();
+        kani::assume(plen <= 4 && nlen <= 4);
+        let pbuf: [u8; 4] = kani::any();
+        let nbuf: [u8; 4] = kani::any();
+        for i in 0..plen {
+            kani::assume(pbuf[i] <= 0x7f);
+        }
+        for i in 0..nlen {
+            kani::assume(nbuf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in pbuf[..plen] and nbuf[..nlen] is <= 0x7f (valid ASCII UTF-8).
+        let pat = unsafe { std::str::from_utf8_unchecked(&pbuf[..plen]) };
+        // SAFETY: see above.
+        let name = unsafe { std::str::from_utf8_unchecked(&nbuf[..nlen]) };
+        let _ = glob_match(pat, name);
+
+        let mut no_wild = true;
+        for i in 0..nlen {
+            if nbuf[i] == b'*' || nbuf[i] == b'?' {
+                no_wild = false;
+            }
+        }
+        if no_wild {
+            assert!(glob_match(name, name));
+        }
     }
 }

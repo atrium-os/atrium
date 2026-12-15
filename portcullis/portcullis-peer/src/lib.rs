@@ -214,9 +214,18 @@ pub fn valid_person_persona(name: &str) -> bool {
 
 pub fn valid_persona(name: &str) -> bool {
     let b = name.as_bytes();
-    !b.is_empty() && b.len() <= 32 && b[0].is_ascii_lowercase()
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
-        && name != "personal"
+    if b.is_empty() || b.len() > 32 || !b[0].is_ascii_lowercase() || b == b"personal" {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 #[derive(Default)]
@@ -224,13 +233,28 @@ pub struct AppRegistry {
     map: HashMap<u32, Entry>,
 }
 
+#[inline]
+pub(crate) fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn parse_publisher(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+    let b = hex.as_bytes();
+    if b.len() != 64 {
         return None;
     }
     let mut out = [0u8; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    let mut i = 0;
+    while i < 32 {
+        let hi = hex_nibble(b[2 * i])?;
+        let lo = hex_nibble(b[2 * i + 1])?;
+        out[i] = (hi << 4) | lo;
+        i += 1;
     }
     Some(out)
 }
@@ -1007,6 +1031,72 @@ mod kept_registry_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_persona_validation_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
+        let buf: [u8; 10] = kani::any();
+        for i in 0..len {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let ok = valid_persona(s);
+        if ok {
+            assert!(len >= 1 && buf[0].is_ascii_lowercase());
+            assert!(s != "personal");
+            for i in 0..len {
+                let c = buf[i];
+                assert!(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+            }
+        }
+        let pok = valid_person_persona(s);
+        if pok {
+            assert!(ok);
+            assert!(s != PORTAL_PERSONA && s != VPN_PERSONA);
+        }
+        assert!(!valid_persona(""));
+        assert!(!valid_persona("personal"));
+        assert!(!valid_person_persona(PORTAL_PERSONA));
+        assert!(!valid_person_persona(VPN_PERSONA));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn prove_hex_nibble_and_publisher_parse() {
+        let b0: u8 = kani::any();
+        let b1: u8 = kani::any();
+        kani::assume(b0 <= 0x7f && b1 <= 0x7f);
+
+        let short = [b0, b1];
+        // SAFETY: b0 and b1 are <= 0x7f (valid ASCII UTF-8).
+        let short_s = unsafe { std::str::from_utf8_unchecked(&short) };
+        assert!(parse_publisher(short_s).is_none());
+
+        let mut buf = [b'a'; 64];
+        buf[0] = b0;
+        buf[1] = b1;
+        // SAFETY: every byte in `buf` is <= 0x7f (valid ASCII UTF-8).
+        let hex_s = unsafe { std::str::from_utf8_unchecked(&buf) };
+        let parsed = parse_publisher(hex_s);
+        match (hex_nibble(b0), hex_nibble(b1)) {
+            (Some(hi), Some(lo)) => {
+                let out = parsed.expect("64 valid hex bytes must parse");
+                assert_eq!(out[0], (hi << 4) | lo);
+                assert_eq!(out[1], 0xaa);
+            }
+            _ => {
+                assert!(parsed.is_none());
+            }
+        }
     }
 }
 

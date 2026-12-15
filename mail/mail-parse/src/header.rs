@@ -11,15 +11,23 @@ pub struct Field {
     pub value: Vec<u8>,
 }
 
-/// Splits `raw` into its header fields and the offset where the body starts.
-/// Lines may end in CRLF or bare LF. A line that is neither a field nor a
-/// continuation (no colon) is skipped, as mail readers do.
-pub fn split(raw: &[u8], max_block: usize, max_fields: usize) -> Result<(Vec<Field>, usize), Refused> {
-    let mut fields: Vec<Field> = Vec::new();
-    let mut i = 0;
+pub(crate) enum HeaderEvent<'a> {
+    Cont(&'a [u8]),
+    Field(&'a [u8], &'a [u8]),
+}
+
+/// Zero-allocation header block scanner enforcing `max_block` and `max_fields`.
+pub(crate) fn scan_header_block<'a>(
+    raw: &'a [u8],
+    max_block: usize,
+    max_fields: usize,
+    mut on_event: impl FnMut(HeaderEvent<'a>),
+) -> Result<(usize, usize), Refused> {
+    let mut count = 0usize;
+    let mut i = 0usize;
     loop {
         if i >= raw.len() {
-            return Ok((fields, raw.len()));
+            return Ok((count, raw.len()));
         }
         if i > max_block {
             return Err(Refused::HeaderTooLarge);
@@ -31,28 +39,45 @@ pub fn split(raw: &[u8], max_block: usize, max_fields: usize) -> Result<(Vec<Fie
         }
         let next = (end + 1).min(raw.len());
         if line.is_empty() {
-            return Ok((fields, next));
+            return Ok((count, next));
         }
         if line[0] == b' ' || line[0] == b'\t' {
-            if let Some(f) = fields.last_mut() {
-                // unfold: the CRLF goes, the whitespace stays (RFC 5322 §2.2.3)
-                f.value.extend_from_slice(line);
-            }
+            on_event(HeaderEvent::Cont(line));
         } else if let Some(colon) = memchr(b':', line) {
             let name = &line[..colon];
             if !name.is_empty() && name.iter().all(|&c| (33..=126).contains(&c)) {
-                if fields.len() >= max_fields {
+                if count >= max_fields {
                     return Err(Refused::TooManyHeaders);
                 }
                 let mut v = &line[colon + 1..];
                 while let [b' ' | b'\t', rest @ ..] = v {
                     v = rest;
                 }
-                fields.push(Field { name: String::from_utf8_lossy(name).into_owned(), value: v.to_vec() });
+                count += 1;
+                on_event(HeaderEvent::Field(name, v));
             }
         }
         i = next;
     }
+}
+
+/// Splits `raw` into its header fields and the offset where the body starts.
+/// Lines may end in CRLF or bare LF. A line that is neither a field nor a
+/// continuation (no colon) is skipped, as mail readers do.
+pub fn split(raw: &[u8], max_block: usize, max_fields: usize) -> Result<(Vec<Field>, usize), Refused> {
+    let mut fields: Vec<Field> = Vec::new();
+    let (_, body_at) = scan_header_block(raw, max_block, max_fields, |ev| match ev {
+        HeaderEvent::Cont(line) => {
+            if let Some(f) = fields.last_mut() {
+                // unfold: the CRLF goes, the whitespace stays (RFC 5322 §2.2.3)
+                f.value.extend_from_slice(line);
+            }
+        }
+        HeaderEvent::Field(name, v) => {
+            fields.push(Field { name: String::from_utf8_lossy(name).into_owned(), value: v.to_vec() });
+        }
+    })?;
+    Ok((fields, body_at))
 }
 
 pub fn memchr(needle: u8, hay: &[u8]) -> Option<usize> {

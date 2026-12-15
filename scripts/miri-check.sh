@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 96
+gate_begin miri 109
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -545,6 +545,58 @@ run_miri_crate "folium-doc" "$REPO_ROOT/folium-doc" "" \
 # 96. atrium-media-demux (--lib): safe WebM/MP4/DASH EBML and box demuxer parsers.
 run_miri_crate "atrium-media-demux" "$REPO_ROOT/atrium-player" "" \
     -p atrium-media-demux --lib
+
+# 97. portcullis-peer (--lib): pure persona and publisher parser helpers (skips filesystem/seat-lock registry tests).
+run_miri_crate "portcullis-peer" "$REPO_ROOT/portcullis" "" \
+    -p portcullis-peer --lib -- --skip seat_lock_names_its_user --skip registry_records_the_publisher --skip persona_instances_have_their_own_uids --skip seat_binds_and_reads_back_the_active_session --skip a_bad_registry_fails_closed --skip username_is_reentrant_across_threads --skip kept_registry_tests
+
+# 98. fenestra-wire (--lib): Fenestra wire framing and control header codecs.
+run_miri_crate "fenestra-wire" "$REPO_ROOT/fenestra-wire" "" \
+    --lib
+
+# 99. atrium-media (--lib): dispensator media state, grant, and subpath validators (skips Unix socket tests).
+run_miri_crate "atrium-media" "$REPO_ROOT/dispensator/media" "" \
+    --lib -- --skip over_a_socket --skip open_hands_over_a_file
+
+# 100. folium-syntax (--lib): PDF lexer, filters, predictor row guards, and object writer (skips 64 MiB level-9 deflate test).
+run_miri_crate "folium-syntax" "$REPO_ROOT/folium-syntax" "" \
+    --lib -- --skip round_trip_raw_and_bomb
+
+# 101. atrium-spv-blob (--lib): tier-2 shader executable-blob header and offset validator.
+run_miri_crate "atrium-spv-blob" "$REPO_ROOT/atrium-spv-blob" "" \
+    --lib
+
+# 102. atrium-spv-pcmap (--lib): tier-2 SPIR-V PC-map sidecar parser and binary-search lookup.
+run_miri_crate "atrium-spv-pcmap" "$REPO_ROOT/atrium-spv-pcmap" "" \
+    --lib
+
+# 103. atrium-bootfb-rs (--lib): boot framebuffer ABI geometry, mask parser, and bounds-clamped blit.
+run_miri_crate "atrium-bootfb-rs" "$REPO_ROOT/atrium-bootfb-rs" "" \
+    --lib
+
+# 104. fresco-bundle (--lib): Fresco bundle physical-op table and negotiation framing (skips disk/spirv-val Command tests).
+run_miri_crate "fresco-bundle" "$REPO_ROOT/fresco-bundle" "" \
+    --lib -- --skip load_atrium_core --skip load_rejects_duplicate_op_id_instead_of_last_wins
+
+# 105. aura-wlan-core (--lib): 802.11 data headers, A-MSDU FragAttacks, KRACK keys, and regulatory checks (skips rx mutation sweep).
+run_miri_crate "aura-wlan-core" "$REPO_ROOT/aura" "" \
+    -p aura-wlan-core --lib -- --skip rx_mutations_never_panic
+
+# 106. aura-regdb (--lib): regulatory country table lookup and tighten-only rule intersection.
+run_miri_crate "aura-regdb" "$REPO_ROOT/aura" "" \
+    -p aura-regdb --lib
+
+# 107. atrium-netconf (--lib): DoT hostname validator, signal bars, and network line decoders (skips Unix socket tests).
+run_miri_crate "atrium-netconf" "$REPO_ROOT/atrium-net" "" \
+    -p atrium-netconf --lib -- --skip over_sockets --skip a_hung_service_times_out
+
+# 108. tabellarius-relay (--lib): CBOR frame reader/writer and routing core (skips ring/TCP tls::tests).
+run_miri_crate "tabellarius-relay" "$REPO_ROOT/tabellarius-relay" "-Zmiri-disable-isolation" \
+    --lib -- --skip tls::tests
+
+# 109. mail-parse (--no-default-features --lib): RFC 5322 headers, transfer decoders, iCal, TNEF, and DKIM (skips 300 KB canon & ring digest tests).
+run_miri_crate "mail-parse" "$REPO_ROOT/mail/mail-parse" "" \
+    --no-default-features --lib -- --skip body_canonicalization_preserves_internal_blank_lines --skip body_hashes_reuse_only_full_hashes_in_the_same_mode --skip streamed_hash_can_stop_at_any_prefix_boundary --skip streamed_hash_handles_partial_and_full_digest_buffers
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
 # crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`

@@ -185,19 +185,51 @@ fn inside(p: &str) -> bool {
 
 pub fn valid_name(n: &str) -> bool {
     let b = n.as_bytes();
-    !b.is_empty() && b.len() <= 32 && b[0].is_ascii_lowercase()
-        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    if b.is_empty() || b.len() > 32 || !b[0].is_ascii_lowercase() {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 pub fn valid_version(v: &str) -> bool {
     let b = v.as_bytes();
-    !b.is_empty() && b.len() <= 32 && b[0].is_ascii_alphanumeric()
-        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
+    if b.is_empty() || b.len() > 32 || !b[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if !(c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// `name@version` → (name, version).
 pub fn parse_ref(r: &str) -> Option<(&str, &str)> {
-    let (n, v) = r.split_once('@')?;
+    let b = r.as_bytes();
+    let mut at = None;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'@' {
+            at = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let idx = at?;
+    let n = &r[..idx];
+    let v = &r[idx + 1..];
     (valid_name(n) && valid_version(v)).then_some((n, v))
 }
 
@@ -331,6 +363,39 @@ mod tests {
         assert_eq!(parse_ref("c-dev@1"), Some(("c-dev", "1")));
         for bad in ["rust", "@1", "rust@", "../x@1", "rust@../1", "rust@1/2"] {
             assert!(parse_ref(bad).is_none(), "{bad}");
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_layer_name_version_and_parse_ref() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        for i in 0..len {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+
+        if valid_name(s) {
+            assert!(len >= 1 && buf[0].is_ascii_lowercase());
+            for i in 0..len {
+                let c = buf[i];
+                assert!(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+            }
+        }
+        if valid_version(s) {
+            assert!(len >= 1 && buf[0].is_ascii_alphanumeric());
+        }
+        if let Some((n, v)) = parse_ref(s) {
+            assert!(valid_name(n) && valid_version(v));
+            assert_eq!(n.len() + 1 + v.len(), len);
         }
     }
 }

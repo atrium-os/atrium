@@ -558,16 +558,36 @@ pub fn org_domain(d: &str) -> String {
     }
 }
 
+/// Zero-allocation DNS name comparator: trims trailing `.` bytes and compares ASCII case-insensitively.
+pub(crate) fn eq_domain_bytes(mut a: &[u8], mut b: &[u8]) -> bool {
+    while a.last() == Some(&b'.') {
+        a = &a[..a.len() - 1];
+    }
+    while b.last() == Some(&b'.') {
+        b = &b[..b.len() - 1];
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// `adkim` from the DMARC record: strict alignment needs the same domain,
 /// relaxed (the default) the same organizational domain.
 pub fn aligned(from_domain: &str, dkim_domain: &str, strict: bool) -> bool {
+    if strict {
+        return eq_domain_bytes(from_domain.as_bytes(), dkim_domain.as_bytes());
+    }
     let f = from_domain.trim_end_matches('.').to_ascii_lowercase();
     let k = dkim_domain.trim_end_matches('.').to_ascii_lowercase();
-    if strict {
-        f == k
-    } else {
-        org_domain(&f) == org_domain(&k)
-    }
+    org_domain(&f) == org_domain(&k)
 }
 
 /// The verdict for one message. `alignment` is true for strict, false for
@@ -611,6 +631,7 @@ pub struct ProviderResult {
 }
 
 /// A single From field with the spelling the message parser recognizes.
+#[cfg_attr(not(feature = "html"), allow(dead_code))]
 pub(crate) fn has_single_from(raw: &[u8]) -> bool {
     let (fields, _) = raw_fields(raw);
     single_from(&fields)

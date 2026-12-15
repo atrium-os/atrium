@@ -343,8 +343,11 @@ pub mod server {
             if uid != 0 && !self.host.allowed(uid) {
                 return (status::NOT_ALLOWED, "only the session's user may format".into());
             }
-            let ok = |s: &str, max: usize| !s.is_empty() && s.len() <= max && !s.contains('\n') && !s.contains('\0');
-            if !ok(&f.part, 32) || !ok(&f.persona, 64) || !ok(&f.label, 128) || f.part.starts_with("share-") {
+            if !valid_field(&f.part, 32, true)
+                || !valid_field(&f.persona, 64, true)
+                || !valid_field(&f.label, 128, true)
+                || f.part.starts_with("share-")
+            {
                 return (status::MALFORMED, "malformed".into());
             }
             self.host.format(f)
@@ -356,9 +359,8 @@ pub mod server {
             if uid != 0 && !self.host.allowed(uid) {
                 return (status::NOT_ALLOWED, "only the session's user may open a stick".into());
             }
-            let ok = |s: &str, max: usize| !s.is_empty() && s.len() <= max && !s.contains('\n') && !s.contains('\0');
-            let code_ok = if a.handle == [0; 16] { ok(&a.code, 64) } else { a.code.is_empty() };
-            if !ok(&a.part, 32) || !ok(&a.persona, 64) || !code_ok {
+            let code_ok = if a.handle == [0; 16] { valid_field(&a.code, 64, true) } else { a.code.is_empty() };
+            if !valid_field(&a.part, 32, true) || !valid_field(&a.persona, 64, true) || !code_ok {
                 return (status::MALFORMED, "malformed".into());
             }
             if !self.state.lock().unwrap().volumes.iter().any(|v| v.part == a.part && v.locked && v.recovery) {
@@ -418,14 +420,56 @@ pub mod server {
         }
     }
 
+    /// Non-empty bounded field free of NUL (and optionally LF) bytes.
+    pub(crate) fn valid_field(s: &str, max: usize, forbid_newline: bool) -> bool {
+        let b = s.as_bytes();
+        if b.is_empty() || b.len() > max {
+            return false;
+        }
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == 0 || (forbid_newline && b[i] == b'\n') {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// Bounded absolute stick-relative subpath without `..` segments.
+    pub(crate) fn valid_mount_subpath(p: &str, forbid_newline: bool) -> bool {
+        if !valid_field(p, 1024, forbid_newline) {
+            return false;
+        }
+        let b = p.as_bytes();
+        if b[0] != b'/' {
+            return false;
+        }
+        let mut i = 1;
+        while i <= b.len() {
+            let mut j = i;
+            while j < b.len() && b[j] != b'/' {
+                j += 1;
+            }
+            if j - i == 2 && b[i] == b'.' && b[i + 1] == b'.' {
+                return false;
+            }
+            i = j + 1;
+        }
+        true
+    }
+
     /// Grants are root's alone: portcullisd, for the picker and the file
     /// manager. Not the session's user, whose own mount has it all already.
     pub(crate) fn grant_checked(shared: &Shared, uid: u32, g: &Grant) -> (u8, String) {
         if uid != 0 {
             return (status::NOT_ALLOWED, "only root may grant".into());
         }
-        let ok = |s: &str, max: usize| !s.is_empty() && s.len() <= max && !s.contains('\n') && !s.contains('\0');
-        if !ok(&g.part, 32) || !ok(&g.jail, 255) || !ok(&g.path, 1024) || !g.path.starts_with('/') || g.path.split('/').any(|c| c == "..") || g.uid == 0 {
+        if !valid_field(&g.part, 32, true)
+            || !valid_field(&g.jail, 255, true)
+            || !valid_mount_subpath(&g.path, true)
+            || g.uid == 0
+        {
             return (status::MALFORMED, "malformed grant".into());
         }
         if !shared.state.lock().unwrap().volumes.iter().any(|v| v.part == g.part) {
@@ -435,8 +479,11 @@ pub mod server {
     }
 
     pub(crate) fn picked_checked(shared: &Shared, uid: u32, p: &Picked) -> (u8, String) {
-        let ok = |s: &str, max: usize| !s.is_empty() && s.len() <= max && !s.contains('\n') && !s.contains('\0');
-        if !ok(&p.part, 32) || !ok(&p.path, 1024) || !p.path.starts_with('/') || p.path.split('/').any(|c| c == "..") || p.app_uid == 0 || uid == 0 {
+        if !valid_field(&p.part, 32, true)
+            || !valid_mount_subpath(&p.path, true)
+            || p.app_uid == 0
+            || uid == 0
+        {
             return (status::MALFORMED, "malformed pick".into());
         }
         if !shared.state.lock().unwrap().volumes.iter().any(|v| v.part == p.part) {
@@ -494,7 +541,7 @@ pub mod server {
                 op::OPEN => {
                     let r = match postcard::from_bytes::<Open>(&m.payload) {
                         Ok(_) if uid != 0 => Err((status::NOT_ALLOWED, "only root may open".into())),
-                        Ok(o) if o.part.is_empty() || o.part.len() > 32 || !o.path.starts_with('/') || o.path.len() > 1024 || o.path.split('/').any(|c| c == "..") || o.path.contains('\0') => {
+                        Ok(o) if !valid_field(&o.part, 32, false) || !valid_mount_subpath(&o.path, false) => {
                             Err((status::MALFORMED, "malformed".into()))
                         }
                         Ok(o) => {
@@ -1050,5 +1097,71 @@ mod tests {
         for p in ["da2p1", "da3p1", "da4p1"] {
             assert_eq!(shared.remove_code(1000, p).0, status::NOT_FOUND, "{p}");
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use crate::server::{valid_field, valid_mount_subpath};
+
+    fn ascii_sym<const N: usize>(len: usize) -> ([u8; N], usize) {
+        let mut buf: [u8; N] = kani::any();
+        kani::assume(len <= N);
+        let mut i = 0;
+        while i < len {
+            buf[i] &= 0x7f;
+            i += 1;
+        }
+        (buf, len)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_valid_field_bounds() {
+        let max: usize = kani::any();
+        kani::assume(max <= 8);
+        let forbid_nl: bool = kani::any();
+        let len: usize = kani::any();
+        let (buf, len) = ascii_sym::<8>(len);
+        // SAFETY: `ascii_sym` clears bit 7 on every byte in `..len`, so the slice is valid ASCII and UTF-8.
+        let s = unsafe { core::str::from_utf8_unchecked(&buf[..len]) };
+        let ok = valid_field(s, max, forbid_nl);
+        if len == 0 || len > max {
+            assert!(!ok);
+        }
+        if ok {
+            let mut i = 0;
+            while i < len {
+                assert!(buf[i] != 0);
+                if forbid_nl {
+                    assert!(buf[i] != b'\n');
+                }
+                i += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_valid_mount_subpath_rejects_traversal() {
+        let forbid_nl: bool = kani::any();
+        let len: usize = kani::any();
+        let (buf, len) = ascii_sym::<8>(len);
+        // SAFETY: `ascii_sym` clears bit 7 on every byte in `..len`, so the slice is valid ASCII and UTF-8.
+        let s = unsafe { core::str::from_utf8_unchecked(&buf[..len]) };
+        let ok = valid_mount_subpath(s, forbid_nl);
+        if ok {
+            assert!(len > 0 && buf[0] == b'/');
+            assert!(!s.as_bytes().contains(&0));
+            if forbid_nl {
+                assert!(!s.as_bytes().contains(&b'\n'));
+            }
+            if len >= 3 && buf[1] == b'.' && buf[2] == b'.' && (len == 3 || buf[3] == b'/') {
+                panic!("leading .. component must be rejected");
+            }
+        }
+        assert!(!valid_mount_subpath("/..", forbid_nl));
+        assert!(!valid_mount_subpath("/a/../b", forbid_nl));
+        assert!(!valid_mount_subpath("Photos", forbid_nl));
     }
 }

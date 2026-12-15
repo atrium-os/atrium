@@ -419,3 +419,93 @@ impl<R: Radio> Wlan<R> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use crate::amsdu::Amsdu;
+    use crate::frame::{decap, is_group, DataHdr, RFC1042};
+    use crate::keys::{Install, Table};
+    use crate::reg::Regulatory;
+    use aura_proto::{Cipher, Key, KeyKind, Mac};
+
+    #[kani::proof]
+    fn prove_frame_hdr_and_decap_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 36);
+        let f: [u8; 36] = kani::any();
+        if let Ok(h) = DataHdr::parse(&f[..len]) {
+            assert!(h.len >= 24 && h.len <= len);
+            assert!(h.tid <= 7);
+            assert!(h.frag < 16);
+        }
+
+        let dlen: usize = kani::any();
+        kani::assume(dlen <= 16);
+        if let Ok((et, pay)) = decap(&f[..dlen]) {
+            assert!(et >= 0x0600);
+            assert_eq!(pay.len(), dlen - 8);
+            let bt = matches!(et, 0x80f3 | 0x8137);
+            if bt {
+                assert_ne!(f[5], 0x00);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_amsdu_fragattacks_enforced() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let body: [u8; 16] = kani::any();
+        let own: Mac = kani::any();
+        if let Ok(amsdu) = Amsdu::parse(&body[..len], &own) {
+            assert!(len >= 15);
+            if len >= 6 {
+                assert!(body[..6] != RFC1042);
+            }
+            let first = amsdu.iter().next().unwrap();
+            assert!(first.da == own || is_group(&first.da));
+            assert!(!is_group(&first.sa));
+            assert!(first.sa != own);
+            assert!(!first.msdu.is_empty());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_keys_krack_and_replay_window() {
+        let mut tbl = Table::default();
+        let mut rsc = [0u8; 6];
+        rsc[0] = kani::any();
+        let k = Key {
+            kind: KeyKind::Pairwise,
+            idx: 0,
+            cipher: Cipher::Ccmp128,
+            key: [0x42; 32],
+            addr: [0xaa; 6],
+            rsc,
+        };
+        assert_eq!(tbl.install(&k), Install::New);
+        let pn1: u64 = kani::any();
+        kani::assume(pn1 > rsc[0] as u64 && pn1 < 100);
+        assert!(tbl.check_pn(KeyKind::Pairwise, 0, 0, pn1));
+        assert_eq!(tbl.install(&k), Install::Unchanged);
+        let pn2: u64 = kani::any();
+        if pn2 <= pn1 || pn2 > (1u64 << 48) - 1 {
+            assert!(!tbl.check_pn(KeyKind::Pairwise, 0, 0, pn2));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_reg_flags_for_no_underflow() {
+        let reg = Regulatory::default();
+        let mhz: u16 = kani::any();
+        if reg.may_initiate(mhz) {
+            assert!(reg.allowed(mhz));
+        }
+        if mhz < 10 {
+            assert!(!reg.allowed(mhz));
+        }
+    }
+}

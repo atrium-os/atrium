@@ -275,3 +275,72 @@ fn angle_urls(v: &[u8], max: usize) -> Vec<String> {
     }
     out
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use crate::decode::{base64_into, quoted_printable_into, SliceOut};
+    use crate::dkim::eq_domain_bytes;
+    use crate::header::{memchr, scan_header_block};
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_decode_base64_and_qp_bounds() {
+        let len: usize = kani::any();
+        let cap: usize = kani::any();
+        kani::assume(len <= 6 && cap <= 6);
+        let input: [u8; 6] = kani::any();
+
+        let mut b64_buf = [0u8; 6];
+        let mut b64_out = SliceOut::new(&mut b64_buf, cap);
+        base64_into(&input[..len], &mut b64_out);
+        assert!(b64_out.len <= cap && b64_out.len <= len);
+
+        let header: bool = kani::any();
+        let mut qp_buf = [0u8; 6];
+        let mut qp_out = SliceOut::new(&mut qp_buf, cap);
+        quoted_printable_into(&input[..len], header, &mut qp_out);
+        assert!(qp_out.len <= cap && qp_out.len <= len);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_memchr_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let raw: [u8; 8] = kani::any();
+        let needle: u8 = kani::any();
+        if let Some(pos) = memchr(needle, &raw[..len]) {
+            assert!(pos < len);
+            assert_eq!(raw[pos], needle);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_header_scan_bounds() {
+        let len: usize = kani::any();
+        let max_block: usize = kani::any();
+        let max_fields: usize = kani::any();
+        kani::assume(len <= 4 && max_block <= 5 && max_fields <= 2);
+        let raw: [u8; 4] = kani::any();
+        if let Ok((count, body_at)) = scan_header_block(&raw[..len], max_block, max_fields, |_| {}) {
+            assert!(count <= max_fields);
+            assert!(body_at <= len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_dkim_eq_domain_bytes_equiv() {
+        let la: usize = kani::any();
+        let lb: usize = kani::any();
+        kani::assume(la <= 6 && lb <= 6);
+        let a: [u8; 6] = kani::any();
+        let b: [u8; 6] = kani::any();
+        assert!(eq_domain_bytes(&a[..la], &a[..la]));
+        assert_eq!(
+            eq_domain_bytes(&a[..la], &b[..lb]),
+            eq_domain_bytes(&b[..lb], &a[..la])
+        );
+    }
+}

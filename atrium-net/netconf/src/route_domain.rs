@@ -6,9 +6,43 @@ use std::time::Duration;
 
 const SOCK: &str = "/atrium/sockets/atrium-net/ctl.sock";
 
+/// Bounded VPN route-domain identifier validator (`[a-z0-9-]`, `1..=32`).
+pub(crate) fn valid_vpn_name(vpn: &str) -> bool {
+    let b = vpn.as_bytes();
+    if b.is_empty() || b.len() > 32 {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Bounded tunnel endpoint hostname/address token validator (`1..=253`).
+pub(crate) fn valid_tunnel_host(host: &str) -> bool {
+    let b = host.as_bytes();
+    if b.is_empty() || b.len() > 253 {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if !(c.is_ascii_alphanumeric() || matches!(c, b':' | b'-' | b'.')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// The FIB for route domain `vpn`, or why there is none.
 pub fn fib_for(vpn: &str) -> Result<u32, String> {
-    if vpn.is_empty() || vpn.len() > 32 || !vpn.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+    if !valid_vpn_name(vpn) {
         return Err(format!("bad vpn name {vpn:?}"));
     }
     let path = std::env::var("ATRIUM_NET_SOCK").unwrap_or_else(|_| SOCK.into());
@@ -36,8 +70,7 @@ pub fn fib_for(vpn: &str) -> Result<u32, String> {
 pub fn link_may_leave(vpn: &str, host: &str) -> bool {
     use std::io::Read;
     let query = || -> std::io::Result<bool> {
-        if vpn.is_empty() || vpn.len() > 32 || !vpn.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            || host.is_empty() || host.len() > 253 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'.')) {
+        if !valid_vpn_name(vpn) || !valid_tunnel_host(host) {
             return Ok(false);
         }
         let path = std::env::var_os("ATRIUM_NET_SOCK").unwrap_or_else(|| SOCK.into());

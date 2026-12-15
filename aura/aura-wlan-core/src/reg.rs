@@ -57,13 +57,18 @@ impl Regulatory {
     /// The rule covering the 20 MHz channel centred on `mhz`, if any. Where
     /// two rules overlap, the stricter flags win.
     fn flags_for(&self, mhz: u16) -> Option<u32> {
-        let lo = mhz as u32 * 1000 - 10_000;
-        let hi = mhz as u32 * 1000 + 10_000;
+        let center = (mhz as u32).checked_mul(1000)?;
+        let lo = center.checked_sub(10_000)?;
+        let hi = center.checked_add(10_000)?;
         let mut out: Option<u32> = None;
-        for r in self.rules.iter().flatten() {
-            if r.start_khz <= lo && hi <= r.end_khz {
-                out = Some(out.map_or(r.flags, |f| f | r.flags));
+        let mut i = 0;
+        while i < self.rules.len() {
+            if let Some(ref r) = self.rules[i] {
+                if r.start_khz <= lo && hi <= r.end_khz {
+                    out = Some(out.map_or(r.flags, |f| f | r.flags));
+                }
             }
+            i += 1;
         }
         out
     }
@@ -77,5 +82,19 @@ impl Regulatory {
     /// before an AP was heard there).
     pub fn may_initiate(&self, mhz: u16) -> bool {
         matches!(self.flags_for(mhz), Some(f) if f & reg_flags::NO_IR == 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_mhz_does_not_underflow() {
+        let reg = Regulatory::default();
+        for mhz in 0..10u16 {
+            assert!(!reg.allowed(mhz));
+            assert!(!reg.may_initiate(mhz));
+        }
     }
 }

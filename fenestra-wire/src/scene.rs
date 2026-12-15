@@ -34,13 +34,33 @@ impl WindowHeader {
     }
 
     pub fn decode(b: &[u8; WINDOW_HEADER_LEN]) -> Result<WindowHeader, WireError> {
-        let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-        if u32_at(0) != WINDOW_MAGIC {
-            return Err(WireError::Protocol("not a window stream"));
-        }
-        let mut e = [0u8; 8];
-        e.copy_from_slice(&b[8..16]);
-        Ok(WindowHeader { window: u32_at(4), epoch: u64::from_le_bytes(e) })
+        decode_window_header(b).ok_or(WireError::Protocol("not a window stream"))
+    }
+}
+
+pub(crate) fn decode_window_header(b: &[u8; WINDOW_HEADER_LEN]) -> Option<WindowHeader> {
+    let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    if u32_at(0) != WINDOW_MAGIC {
+        return None;
+    }
+    let mut e = [0u8; 8];
+    e.copy_from_slice(&b[8..16]);
+    Some(WindowHeader { window: u32_at(4), epoch: u64::from_le_bytes(e) })
+}
+
+pub(crate) fn decode_ack(b: &[u8]) -> Option<Ack> {
+    if b.len() != ACK_LEN {
+        return None;
+    }
+    let window = u32::from_le_bytes([b[1], b[2], b[3], b[4]]);
+    let mut e = [0u8; 8];
+    let mut v = [0u8; 8];
+    e.copy_from_slice(&b[5..13]);
+    v.copy_from_slice(&b[13..21]);
+    match b[0] {
+        1 => Some(Ack::Holds { window, epoch: u64::from_le_bytes(e), version: u64::from_le_bytes(v) }),
+        2 => Some(Ack::Whole { window }),
+        _ => None,
     }
 }
 
@@ -77,16 +97,7 @@ impl Ack {
         if b.len() != ACK_LEN {
             return Err(WireError::Protocol("ack of the wrong length"));
         }
-        let window = u32::from_le_bytes([b[1], b[2], b[3], b[4]]);
-        let mut e = [0u8; 8];
-        let mut v = [0u8; 8];
-        e.copy_from_slice(&b[5..13]);
-        v.copy_from_slice(&b[13..21]);
-        match b[0] {
-            1 => Ok(Ack::Holds { window, epoch: u64::from_le_bytes(e), version: u64::from_le_bytes(v) }),
-            2 => Ok(Ack::Whole { window }),
-            _ => Err(WireError::Protocol("unknown ack")),
-        }
+        decode_ack(b).ok_or(WireError::Protocol("unknown ack"))
     }
 }
 
@@ -367,6 +378,70 @@ impl Control {
             Some(13) if b.len() == 5 => Ok(Control::Capabilities { features: u32_at(1)? }),
             Some(8) => fenestra_link::chrome::Chrome::decode(&b[1..]).map(Control::Chrome).map_err(|_| bad()),
             _ => Err(bad()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_header_ack_and_control_roundtrip() {
+        let h = WindowHeader { window: 42, epoch: 9 };
+        assert_eq!(WindowHeader::decode(&h.encode()).unwrap(), h);
+        let mut bad_h = h.encode();
+        bad_h[0] ^= 1;
+        assert!(WindowHeader::decode(&bad_h).is_err());
+
+        for ack in [
+            Ack::Holds { window: 7, epoch: 11, version: 99 },
+            Ack::Whole { window: 3 },
+        ] {
+            assert_eq!(Ack::decode(&ack.encode()).unwrap(), ack);
+        }
+        assert!(Ack::decode(&[0u8; ACK_LEN - 1]).is_err());
+        assert!(Ack::decode(&[9u8; ACK_LEN]).is_err());
+
+        for c in [
+            Control::Capabilities { features: HOST_FEATURES },
+            Control::Closed(5),
+            Control::Output { width: 1280, height: 720, scale_milli: 2000 },
+        ] {
+            assert_eq!(Control::decode(&c.encode()).unwrap(), c);
+        }
+        assert!(Control::decode(&[]).is_err());
+        assert!(Control::decode(&[99u8]).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_window_header_and_ack_roundtrip_and_bounds() {
+        let h = WindowHeader { window: kani::any(), epoch: kani::any() };
+        assert_eq!(decode_window_header(&h.encode()), Some(h));
+
+        let arbitrary_hdr: [u8; WINDOW_HEADER_LEN] = kani::any();
+        let _ = decode_window_header(&arbitrary_hdr);
+
+        let a = if kani::any() {
+            Ack::Holds { window: kani::any(), epoch: kani::any(), version: kani::any() }
+        } else {
+            Ack::Whole { window: kani::any() }
+        };
+        assert_eq!(decode_ack(&a.encode()), Some(a));
+
+        let arbitrary_ack: [u8; ACK_LEN] = kani::any();
+        let ack_len: usize = kani::any();
+        kani::assume(ack_len <= ACK_LEN);
+        let res = decode_ack(&arbitrary_ack[..ack_len]);
+        if ack_len != ACK_LEN || !matches!(arbitrary_ack[0], 1 | 2) {
+            assert!(res.is_none());
+        } else {
+            assert!(res.is_some());
         }
     }
 }

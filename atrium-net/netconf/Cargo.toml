@@ -16,3 +16,6 @@ postcard = { version = "1", features = ["use-std"] }
 aura-ipc = { path = "../../aura/aura-ipc" }
 atrium-fdpass = { path = "../../atrium-fdpass" }
 libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

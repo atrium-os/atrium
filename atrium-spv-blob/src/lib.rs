@@ -170,8 +170,8 @@ impl ShaderBlob {
         out
     }
 
-    /// Parse + validate a blob from raw bytes.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ParseError> {
+    /// Borrowed zero-allocation header + bounds validation for [`Self::from_bytes`].
+    pub(crate) fn parse_borrowed(bytes: &[u8]) -> Result<(u32, EntryOffsets, &[u8]), ParseError> {
         if bytes.len() < HEADER_SIZE {
             return Err(ParseError::Truncated);
         }
@@ -188,7 +188,11 @@ impl ShaderBlob {
         }
         let arch = u32_at(12);
         let code_len = u32_at(20) as usize;
-        let expected = HEADER_SIZE + code_len;
+        let Some(expected) = HEADER_SIZE.checked_add(code_len) else {
+            return Err(ParseError::SizeMismatch {
+                found: bytes.len(), expected: usize::MAX,
+            });
+        };
         if bytes.len() != expected {
             return Err(ParseError::SizeMismatch {
                 found: bytes.len(), expected,
@@ -218,9 +222,15 @@ impl ShaderBlob {
             cs: entry(u32_at(32), Stage::Compute)?,
             fs_span: entry(u32_at(36), Stage::Fragment)?,
         };
+        Ok((arch, entries, &bytes[HEADER_SIZE..]))
+    }
+
+    /// Parse + validate a blob from raw bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ParseError> {
+        let (arch, entries, code) = Self::parse_borrowed(bytes)?;
         Ok(Self {
             arch,
-            code: bytes[HEADER_SIZE..].to_vec(),
+            code: code.to_vec(),
             entries,
         })
     }
@@ -397,5 +407,64 @@ mod tests {
             entries: EntryOffsets { fs: Some(3), ..Default::default() },
         };
         assert_eq!(ShaderBlob::from_bytes(&blob.to_bytes()).unwrap(), blob);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_parse_borrowed_bounds_total() {
+        let len: usize = kani::any();
+        kani::assume(len <= HEADER_SIZE + 8);
+        let buf: [u8; HEADER_SIZE + 8] = kani::any();
+        if let Ok((arch, entries, code)) = ShaderBlob::parse_borrowed(&buf[..len]) {
+            assert_eq!(len, HEADER_SIZE + code.len());
+            let check = |slot: Option<u32>| {
+                if let Some(off) = slot {
+                    assert!((off as usize) < code.len());
+                    if arch == ARCH_AARCH64 {
+                        assert_eq!(off % 4, 0);
+                    }
+                }
+            };
+            check(entries.vs);
+            check(entries.fs);
+            check(entries.cs);
+            check(entries.fs_span);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_header_encode_decode_roundtrip() {
+        let arch: u32 = kani::any();
+        kani::assume(arch == ARCH_AARCH64 || arch == ARCH_X86_64);
+        let code_len: u32 = kani::any();
+        kani::assume(code_len <= 16);
+        let vs: u32 = kani::any();
+        let fs: u32 = kani::any();
+        let mut buf = [0u8; HEADER_SIZE + 16];
+        buf[0..8].copy_from_slice(MAGIC);
+        buf[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        buf[12..16].copy_from_slice(&arch.to_le_bytes());
+        buf[20..24].copy_from_slice(&code_len.to_le_bytes());
+        buf[24..28].copy_from_slice(&vs.to_le_bytes());
+        buf[28..32].copy_from_slice(&fs.to_le_bytes());
+        buf[32..36].copy_from_slice(&ENTRY_ABSENT.to_le_bytes());
+        buf[36..40].copy_from_slice(&ENTRY_ABSENT.to_le_bytes());
+        let total = HEADER_SIZE + code_len as usize;
+        let vs_ok = vs == ENTRY_ABSENT || (vs < code_len && (arch != ARCH_AARCH64 || vs % 4 == 0));
+        let fs_ok = fs == ENTRY_ABSENT || (fs < code_len && (arch != ARCH_AARCH64 || fs % 4 == 0));
+        let res = ShaderBlob::parse_borrowed(&buf[..total]);
+        if vs_ok && fs_ok {
+            let (got_arch, entries, code) = res.unwrap();
+            assert_eq!(got_arch, arch);
+            assert_eq!(code.len(), code_len as usize);
+            assert_eq!(entries.vs, if vs == ENTRY_ABSENT { None } else { Some(vs) });
+            assert_eq!(entries.fs, if fs == ENTRY_ABSENT { None } else { Some(fs) });
+        } else {
+            assert!(matches!(res, Err(ParseError::EntryOutOfRange { .. })));
+        }
     }
 }

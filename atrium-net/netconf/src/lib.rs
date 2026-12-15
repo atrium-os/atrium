@@ -298,11 +298,35 @@ impl DnsTls {
 /// more labels of letters, digits and '-', at most 253 bytes, not all digits
 /// at the end (that is an address).
 pub fn tls_name_ok(n: &str) -> bool {
-    let labels: Vec<&str> = n.split('.').collect();
-    n.len() <= 253
-        && labels.len() >= 2
-        && labels.iter().all(|l| (1..=63).contains(&l.len()) && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-        && !labels.last().unwrap().bytes().all(|b| b.is_ascii_digit())
+    let b = n.as_bytes();
+    if b.len() > 253 || b.is_empty() {
+        return false;
+    }
+    let mut labels = 0usize;
+    let mut i = 0usize;
+    let mut last_all_digits = false;
+    while i <= b.len() {
+        let start = i;
+        let mut all_digits = true;
+        while i < b.len() && b[i] != b'.' {
+            let c = b[i];
+            if !(c.is_ascii_alphanumeric() || c == b'-') {
+                return false;
+            }
+            if !c.is_ascii_digit() {
+                all_digits = false;
+            }
+            i += 1;
+        }
+        let len = i - start;
+        if len == 0 || len > 63 || b[start] == b'-' || b[i - 1] == b'-' {
+            return false;
+        }
+        labels += 1;
+        last_all_digits = all_digits;
+        i += 1;
+    }
+    labels >= 2 && !last_all_digits
 }
 
 /// A fixed IPv4 setting, used instead of DHCP.
@@ -1026,3 +1050,73 @@ pub mod lines;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{bars, tls_name_ok};
+    use crate::route_domain::{valid_tunnel_host, valid_vpn_name};
+
+    fn ascii_sym<const N: usize>(len: usize) -> ([u8; N], usize) {
+        let mut buf: [u8; N] = kani::any();
+        kani::assume(len <= N);
+        let mut i = 0;
+        while i < len {
+            buf[i] &= 0x7f;
+            i += 1;
+        }
+        (buf, len)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_tls_name_ok_bounds() {
+        let len: usize = kani::any();
+        let (buf, len) = ascii_sym::<8>(len);
+        // SAFETY: `ascii_sym` clears bit 7 on `..len`, so the slice is valid ASCII UTF-8.
+        let s = unsafe { core::str::from_utf8_unchecked(&buf[..len]) };
+        if tls_name_ok(s) {
+            assert!(len >= 3 && len <= 253);
+            assert!(buf[0] != b'.' && buf[0] != b'-');
+            assert!(buf[len - 1] != b'.' && buf[len - 1] != b'-');
+            assert!(buf[..len].contains(&b'.'));
+        }
+        assert!(!tls_name_ok("127.0.0.1"));
+        assert!(!tls_name_ok("-bad.net"));
+        assert!(!tls_name_ok("single"));
+        assert!(tls_name_ok("a.b"));
+    }
+
+    #[kani::proof]
+    fn prove_bars_monotone_and_bounded() {
+        let r1: i32 = kani::any();
+        let r2: i32 = kani::any();
+        let b1 = bars(r1);
+        let b2 = bars(r2);
+        assert!(b1 <= 4 && b2 <= 4);
+        if r1 <= r2 {
+            assert!(b1 <= b2);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_route_domain_validators_bounds() {
+        let len: usize = kani::any();
+        let (buf, len) = ascii_sym::<8>(len);
+        // SAFETY: `ascii_sym` clears bit 7 on `..len`, so the slice is valid ASCII UTF-8.
+        let s = unsafe { core::str::from_utf8_unchecked(&buf[..len]) };
+        if valid_vpn_name(s) {
+            assert!(len >= 1 && len <= 32);
+            let mut i = 0;
+            while i < len {
+                let c = buf[i];
+                assert!(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+                i += 1;
+            }
+        }
+        if valid_tunnel_host(s) {
+            assert!(len >= 1 && len <= 253);
+            assert!(!buf[..len].contains(&b'\n') && !buf[..len].contains(&b' '));
+        }
+    }
+}

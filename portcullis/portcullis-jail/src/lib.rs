@@ -123,6 +123,27 @@ pub fn sysfil_class(caps: &portcullis_toml::Capabilities) -> String {
     }
 }
 
+pub(crate) fn sanitize_jail_tag_char(c: char) -> char {
+    if c.is_ascii_alphanumeric() { c } else { '_' }
+}
+
+pub(crate) fn sanitize_jaild_char(c: char) -> char {
+    let c = c.to_ascii_lowercase();
+    if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '-' }
+}
+
+pub(crate) fn jaild_name_fits(app_len: usize, tag_len: usize) -> bool {
+    4usize
+        .checked_add(app_len)
+        .and_then(|n| n.checked_add(2))
+        .and_then(|n| n.checked_add(tag_len))
+        .is_some_and(|n| n <= 64)
+}
+
+pub(crate) fn jaild_prefix_fits(app_len: usize) -> bool {
+    app_len > 0 && jaild_name_fits(app_len, 1)
+}
+
 /// Jail name for one instance of an app.
 ///
 /// ★ The tag is sanitized the same way the id is. A caller that passed a
@@ -134,9 +155,7 @@ pub fn jail_name_for_instance(app_id: &str, instance: Option<&str>) -> String {
     match instance {
         None => base,
         Some(tag) => {
-            let tag: String = tag.chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect();
+            let tag: String = tag.chars().map(sanitize_jail_tag_char).collect();
             format!("{base}__{tag}")
         }
     }
@@ -156,13 +175,12 @@ pub fn jail_name_for_instance(app_id: &str, instance: Option<&str>) -> String {
 /// ★ Two ids that differ only in punctuation (`org.a-b`, `org.a.b`) map to one
 /// name. A collision is refused as "already running" at creation, never merged.
 pub fn jaild_instance_name(app_id: &str, instance: Option<&str>) -> Option<String> {
-    let clean = |s: &str| -> String {
-        s.chars().map(|c| {
-            let c = c.to_ascii_lowercase();
-            if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '-' }
-        }).collect()
-    };
-    let name = format!("app-{}--{}", clean(app_id), clean(instance.unwrap_or("0")));
+    let tag = instance.unwrap_or("0");
+    if !jaild_name_fits(app_id.len(), tag.len()) {
+        return None;
+    }
+    let clean = |s: &str| -> String { s.chars().map(sanitize_jaild_char).collect() };
+    let name = format!("app-{}--{}", clean(app_id), clean(tag));
     (name.len() <= 64).then_some(name)
 }
 
@@ -172,7 +190,13 @@ pub fn jaild_instance_name(app_id: &str, instance: Option<&str>) -> Option<Strin
 /// prefix, which would match every jail on the machine.
 pub fn jaild_instance_prefix(app_id: &str) -> Option<String> {
     let n = jaild_instance_name(app_id, Some("x"))?;
-    n.strip_suffix('x').filter(|p| p.len() > "app---".len()).map(str::to_string)
+    n.strip_suffix('x')
+        .filter(|p| {
+            p.strip_prefix("app-")
+                .and_then(|rest| rest.strip_suffix("--"))
+                .is_some_and(|core| jaild_prefix_fits(core.len()))
+        })
+        .map(str::to_string)
 }
 
 /// FreeBSD jail names use dots as hierarchy separators. Atrium app
@@ -316,5 +340,37 @@ mod instance_prefix_tests {
         assert!(!jaild_instance_name("org.atrium.navigator.converterx", Some("1")).unwrap().starts_with(&p));
         // Too long to name an instance: no prefix, never "" (which matches all).
         assert_eq!(jaild_instance_prefix(&"a".repeat(80)), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_jail_sanitizers_total_over_all_chars() {
+        let c: char = kani::any();
+        let dt = sanitize_jaild_char(c);
+        assert!(dt.is_ascii_lowercase() || dt.is_ascii_digit() || dt == '-');
+
+        let tg = sanitize_jail_tag_char(c);
+        assert!(tg.is_ascii_alphanumeric() || tg == '_');
+        assert_ne!(tg, '.');
+        assert_ne!(tg, '/');
+    }
+
+    #[kani::proof]
+    fn prove_jaild_name_and_prefix_length_bounds() {
+        let app_len: usize = kani::any();
+        let tag_len: usize = kani::any();
+        let fits = jaild_name_fits(app_len, tag_len);
+        if app_len > 58 || tag_len > 58 {
+            assert!(!fits);
+        } else {
+            assert_eq!(fits, 4 + app_len + 2 + tag_len <= 64);
+        }
+
+        let p_fits = jaild_prefix_fits(app_len);
+        assert_eq!(p_fits, app_len >= 1 && app_len <= 57);
     }
 }

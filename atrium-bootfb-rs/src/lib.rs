@@ -125,81 +125,96 @@ impl PixelLayout {
 
     /// Derive the pixel layout from validated `AtriumBootfbInfo` metadata.
     pub fn from_info(info: &AtriumBootfbInfo) -> io::Result<Self> {
-        let bpp = info.bpp;
-        if bpp != 16 && bpp != 24 && bpp != 32 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unsupported bootfb bpp: {bpp}"),
-            ));
-        }
-
-        let mr = info.mask_red;
-        let mg = info.mask_green;
-        let mb = info.mask_blue;
-
-        // When explicit RGB masks are provided, validate and classify from them.
-        if mr != 0 || mg != 0 || mb != 0 {
-            let bpp_mask = if bpp == 32 { u32::MAX } else { (1u32 << bpp) - 1 };
-            if mr == 0 || mg == 0 || mb == 0
-                || ((mr | mg | mb) & !bpp_mask) != 0
-                || (mr & mg) != 0
-                || (mr & mb) != 0
-                || (mg & mb) != 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "malformed or overlapping bootfb RGB masks",
-                ));
-            }
-            let red = parse_contiguous_mask(mr).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "discontiguous red mask")
-            })?;
-            let green = parse_contiguous_mask(mg).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "discontiguous green mask")
-            })?;
-            let blue = parse_contiguous_mask(mb).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "discontiguous blue mask")
-            })?;
-
-            let mres = (info.mask_reserved & bpp_mask) & !(mr | mg | mb);
-            let reserved = if mres == 0 {
-                ChannelMask { shift: 0, bits: 0 }
-            } else {
-                parse_contiguous_mask(mres).unwrap_or(ChannelMask { shift: 0, bits: 0 })
+        layout_from_info_pure(info).map_err(|msg| {
+            let detail = match msg {
+                "unsupported bpp" => format!("unsupported bootfb bpp: {}", info.bpp),
+                "unrecognized format" => format!("unrecognized bootfb format {} for {}bpp", info.format, info.bpp),
+                _ => msg.to_string(),
             };
-
-            return Ok(match (bpp, mr, mg, mb) {
-                (32, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF) if mres == 0 => PixelLayout::Bgrx8,
-                (32, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF) => PixelLayout::Bgra8,
-                (32, 0x0000_00FF, 0x0000_FF00, 0x00FF_0000) => PixelLayout::Rgba8,
-                (32, 0x0000_FF00, 0x00FF_0000, 0xFF00_0000) => PixelLayout::Xrgb8,
-                (24, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF) => PixelLayout::Bgr24,
-                (24, 0x0000_00FF, 0x0000_FF00, 0x00FF_0000) => PixelLayout::Rgb24,
-                (16, 0x0000_F800, 0x0000_07E0, 0x0000_001F) => PixelLayout::Rgb565,
-                _ => PixelLayout::Custom(CustomFormat {
-                    bytes_per_pixel: (bpp / 8) as u8,
-                    red,
-                    green,
-                    blue,
-                    reserved,
-                }),
-            });
-        }
-
-        // Fall back to explicit format code when masks are omitted.
-        match (bpp, info.format) {
-            (32, ATRIUM_BOOTFB_FORMAT_BGRA8) => Ok(PixelLayout::Bgra8),
-            (32, ATRIUM_BOOTFB_FORMAT_RGBA8) => Ok(PixelLayout::Rgba8),
-            (32, ATRIUM_BOOTFB_FORMAT_XRGB8) => Ok(PixelLayout::Xrgb8),
-            (24, ATRIUM_BOOTFB_FORMAT_BGR24) => Ok(PixelLayout::Bgr24),
-            (24, ATRIUM_BOOTFB_FORMAT_RGB24) => Ok(PixelLayout::Rgb24),
-            (16, ATRIUM_BOOTFB_FORMAT_RGB565) => Ok(PixelLayout::Rgb565),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unrecognized bootfb format {} for {}bpp", info.format, bpp),
-            )),
-        }
+            io::Error::new(io::ErrorKind::InvalidData, detail)
+        })
     }
+}
+
+/// Zero-allocation pixel layout derivation from firmware metadata.
+pub(crate) fn layout_from_info_pure(info: &AtriumBootfbInfo) -> Result<PixelLayout, &'static str> {
+    let bpp = info.bpp;
+    if bpp != 16 && bpp != 24 && bpp != 32 {
+        return Err("unsupported bpp");
+    }
+
+    let mr = info.mask_red;
+    let mg = info.mask_green;
+    let mb = info.mask_blue;
+
+    if mr != 0 || mg != 0 || mb != 0 {
+        let bpp_mask = if bpp == 32 { u32::MAX } else { (1u32 << bpp) - 1 };
+        if mr == 0 || mg == 0 || mb == 0
+            || ((mr | mg | mb) & !bpp_mask) != 0
+            || (mr & mg) != 0
+            || (mr & mb) != 0
+            || (mg & mb) != 0
+        {
+            return Err("malformed or overlapping bootfb RGB masks");
+        }
+        let red = parse_contiguous_mask(mr).ok_or("discontiguous red mask")?;
+        let green = parse_contiguous_mask(mg).ok_or("discontiguous green mask")?;
+        let blue = parse_contiguous_mask(mb).ok_or("discontiguous blue mask")?;
+
+        let mres = (info.mask_reserved & bpp_mask) & !(mr | mg | mb);
+        let reserved = if mres == 0 {
+            ChannelMask { shift: 0, bits: 0 }
+        } else {
+            parse_contiguous_mask(mres).unwrap_or(ChannelMask { shift: 0, bits: 0 })
+        };
+
+        return Ok(match (bpp, mr, mg, mb) {
+            (32, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF) if mres == 0 => PixelLayout::Bgrx8,
+            (32, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF) => PixelLayout::Bgra8,
+            (32, 0x0000_00FF, 0x0000_FF00, 0x00FF_0000) => PixelLayout::Rgba8,
+            (32, 0x0000_FF00, 0x00FF_0000, 0xFF00_0000) => PixelLayout::Xrgb8,
+            (24, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF) => PixelLayout::Bgr24,
+            (24, 0x0000_00FF, 0x0000_FF00, 0x00FF_0000) => PixelLayout::Rgb24,
+            (16, 0x0000_F800, 0x0000_07E0, 0x0000_001F) => PixelLayout::Rgb565,
+            _ => PixelLayout::Custom(CustomFormat {
+                bytes_per_pixel: (bpp / 8) as u8,
+                red,
+                green,
+                blue,
+                reserved,
+            }),
+        });
+    }
+
+    match (bpp, info.format) {
+        (32, ATRIUM_BOOTFB_FORMAT_BGRA8) => Ok(PixelLayout::Bgra8),
+        (32, ATRIUM_BOOTFB_FORMAT_RGBA8) => Ok(PixelLayout::Rgba8),
+        (32, ATRIUM_BOOTFB_FORMAT_XRGB8) => Ok(PixelLayout::Xrgb8),
+        (24, ATRIUM_BOOTFB_FORMAT_BGR24) => Ok(PixelLayout::Bgr24),
+        (24, ATRIUM_BOOTFB_FORMAT_RGB24) => Ok(PixelLayout::Rgb24),
+        (16, ATRIUM_BOOTFB_FORMAT_RGB565) => Ok(PixelLayout::Rgb565),
+        _ => Err("unrecognized format"),
+    }
+}
+
+/// Zero-allocation framebuffer geometry bounds validator.
+pub(crate) fn geometry_map_len_pure(info: &AtriumBootfbInfo, bytes_per_pixel: u32) -> Result<usize, &'static str> {
+    if info.width == 0 || info.height == 0 || info.width > MAX_DIM || info.height > MAX_DIM {
+        return Err("invalid bootfb dimensions");
+    }
+    let min_stride = u64::from(info.width)
+        .checked_mul(u64::from(bytes_per_pixel))
+        .ok_or("bootfb stride overflow")?;
+    if u64::from(info.stride) < min_stride {
+        return Err("bootfb stride smaller than row width");
+    }
+    let required = u64::from(info.height)
+        .checked_mul(u64::from(info.stride))
+        .ok_or("bootfb size overflow")?;
+    if required == 0 || info.size < required || info.size > MAX_SIZE {
+        return Err("bootfb size invalid");
+    }
+    usize::try_from(info.size).map_err(|_| "bootfb size exceeds usize")
 }
 
 fn parse_contiguous_mask(mask: u32) -> Option<ChannelMask> {
@@ -209,7 +224,7 @@ fn parse_contiguous_mask(mask: u32) -> Option<ChannelMask> {
     let shift = mask.trailing_zeros() as u8;
     let shifted = mask >> shift;
     let bits = shifted.trailing_ones() as u8;
-    if shifted >> bits != 0 {
+    if shifted.checked_shr(u32::from(bits)).unwrap_or(0) != 0 {
         return None;
     }
     Some(ChannelMask { shift, bits })
@@ -219,40 +234,9 @@ fn parse_contiguous_mask(mask: u32) -> Option<ChannelMask> {
 /// rejecting zero dimensions, unsupported bpp, overflow, insufficient stride,
 /// or out-of-range sizes.
 pub fn validate_info(info: &AtriumBootfbInfo) -> io::Result<(PixelLayout, usize)> {
-    if info.width == 0 || info.height == 0 || info.width > MAX_DIM || info.height > MAX_DIM {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid bootfb dimensions {}x{}", info.width, info.height),
-        ));
-    }
     let layout = PixelLayout::from_info(info)?;
-    let bpp_bytes = u64::from(layout.bytes_per_pixel());
-    let min_stride = u64::from(info.width)
-        .checked_mul(bpp_bytes)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bootfb stride overflow"))?;
-    if u64::from(info.stride) < min_stride {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "bootfb stride {} smaller than row width {} bytes",
-                info.stride, min_stride
-            ),
-        ));
-    }
-    let required = u64::from(info.height)
-        .checked_mul(u64::from(info.stride))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bootfb size overflow"))?;
-    if required == 0 || info.size < required || info.size > MAX_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "bootfb size {} invalid (required {}, max {})",
-                info.size, required, MAX_SIZE
-            ),
-        ));
-    }
-    let map_len = usize::try_from(info.size)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bootfb size exceeds usize"))?;
+    let map_len = geometry_map_len_pure(info, layout.bytes_per_pixel())
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     Ok((layout, map_len))
 }
 
@@ -269,6 +253,51 @@ fn pack_channel(val: u8, mask: ChannelMask) -> u32 {
         (v << extra) | (v >> (8 - extra))
     };
     scaled.checked_shl(u32::from(mask.shift)).unwrap_or(0)
+}
+
+pub(crate) struct ClippedDamage {
+    pub x0: usize,
+    pub y0: usize,
+    pub y1: usize,
+    pub row_px: usize,
+    pub row_bytes: usize,
+    pub x0_bytes: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clip_damage_rect(
+    dst_w: u32,
+    dst_h: u32,
+    dst_stride: u32,
+    bpp: usize,
+    src_len: usize,
+    src_w: u32,
+    src_h: u32,
+    damage: [u32; 4],
+) -> Option<ClippedDamage> {
+    if !(1..=4).contains(&bpp) || dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 || dst_stride == 0 {
+        return None;
+    }
+    let stride = dst_stride as usize;
+    let src_stride = src_w as usize;
+    let max_dst_w = (stride / bpp).min(dst_w as usize);
+    let max_w = max_dst_w.min(src_stride);
+    let max_src_h = (src_len / src_stride).min(src_h as usize);
+    let max_h = max_src_h.min(dst_h as usize);
+
+    let x0 = (damage[0] as usize).min(max_w);
+    let x1 = (damage[2] as usize).min(max_w);
+    let y0 = (damage[1] as usize).min(max_h);
+    let y1 = (damage[3] as usize).min(max_h);
+
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+
+    let row_px = x1 - x0;
+    let row_bytes = row_px.checked_mul(bpp)?;
+    let x0_bytes = x0.checked_mul(bpp)?;
+    Some(ClippedDamage { x0, y0, y1, row_px, row_bytes, x0_bytes })
 }
 
 /// Blit a half-open damage rectangle `[x0, y0, x1, y1)` from a `src_w x src_h`
@@ -292,33 +321,13 @@ pub fn blit_damage_to_slice(
     damage: [u32; 4],
 ) -> usize {
     let bpp = layout.bytes_per_pixel() as usize;
-    if !(1..=4).contains(&bpp) || dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 || dst_stride == 0 {
+    let Some(ClippedDamage { x0, y0, y1, row_px, row_bytes, x0_bytes }) = clip_damage_rect(
+        dst_w, dst_h, dst_stride, bpp, src_bgra.len(), src_w, src_h, damage,
+    ) else {
         return 0;
-    }
-
+    };
     let stride = dst_stride as usize;
     let src_stride = src_w as usize;
-    let max_dst_w = (stride / bpp).min(dst_w as usize);
-    let max_w = max_dst_w.min(src_stride);
-    let max_src_h = (src_bgra.len() / src_stride).min(src_h as usize);
-    let max_h = max_src_h.min(dst_h as usize);
-
-    let x0 = (damage[0] as usize).min(max_w);
-    let x1 = (damage[2] as usize).min(max_w);
-    let y0 = (damage[1] as usize).min(max_h);
-    let y1 = (damage[3] as usize).min(max_h);
-
-    if x0 >= x1 || y0 >= y1 {
-        return 0;
-    }
-
-    let row_px = x1 - x0;
-    let Some(row_bytes) = row_px.checked_mul(bpp) else {
-        return 0;
-    };
-    let Some(x0_bytes) = x0.checked_mul(bpp) else {
-        return 0;
-    };
 
     let mut written = 0usize;
     for y in y0..y1 {
@@ -761,5 +770,122 @@ mod tests {
         let (layout, len) = validate_info(&good).unwrap();
         assert_eq!(layout, PixelLayout::Bgra8);
         assert_eq!(len, 1920 * 1080 * 4);
+    }
+
+    #[test]
+    fn parse_contiguous_mask_full_u32_does_not_overflow() {
+        assert_eq!(
+            parse_contiguous_mask(u32::MAX),
+            Some(ChannelMask { shift: 0, bits: 32 })
+        );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_parse_contiguous_mask_and_pack_channel() {
+        let mask: u32 = kani::any();
+        match parse_contiguous_mask(mask) {
+            None => {
+                if mask != 0 {
+                    let s = mask >> mask.trailing_zeros();
+                    assert!(s.checked_shr(s.trailing_ones()).unwrap_or(0) != 0);
+                }
+            }
+            Some(cm) => {
+                assert!(cm.bits >= 1 && cm.bits <= 32);
+                assert!(cm.shift < 32);
+                assert!(u32::from(cm.shift) + u32::from(cm.bits) <= 32);
+                let recon = (((1u64 << cm.bits) - 1) << cm.shift) as u32;
+                assert_eq!(recon, mask);
+            }
+        }
+        let val: u8 = kani::any();
+        let shift: u8 = kani::any();
+        let bits: u8 = kani::any();
+        let packed = pack_channel(val, ChannelMask { shift, bits });
+        if bits == 0 || shift >= 32 {
+            assert_eq!(packed, 0);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_geometry_map_len_bounds() {
+        let mut info = AtriumBootfbInfo::default();
+        info.width = kani::any();
+        info.height = kani::any();
+        info.stride = kani::any();
+        info.size = kani::any();
+        let bpp_kind: u8 = kani::any();
+        let bpp = match bpp_kind % 3 {
+            0 => 2,
+            1 => 3,
+            _ => 4,
+        };
+        if let Ok(len) = geometry_map_len_pure(&info, bpp) {
+            assert!(info.width >= 1 && info.width <= MAX_DIM);
+            assert!(info.height >= 1 && info.height <= MAX_DIM);
+            assert!(u64::from(info.stride) >= u64::from(info.width) * u64::from(bpp));
+            assert!(u64::from(info.height) * u64::from(info.stride) <= info.size);
+            assert!(info.size <= MAX_SIZE);
+            assert_eq!(len as u64, info.size);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_layout_from_info_formats() {
+        let mut info = AtriumBootfbInfo::default();
+        info.bpp = kani::any();
+        info.format = kani::any();
+        info.mask_red = kani::any();
+        info.mask_green = kani::any();
+        info.mask_blue = kani::any();
+        if let Ok(layout) = layout_from_info_pure(&info) {
+            let bpp = layout.bytes_per_pixel();
+            assert!(bpp == 2 || bpp == 3 || bpp == 4);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_clip_damage_rect_bounds_safe() {
+        let dst_w: u32 = kani::any();
+        let dst_h: u32 = kani::any();
+        let dst_stride: u32 = kani::any();
+        let src_len: usize = kani::any();
+        let src_w: u32 = kani::any();
+        let src_h: u32 = kani::any();
+        kani::assume(src_w <= 64 && dst_stride <= 256);
+        let bpp_kind: u8 = kani::any();
+        let bpp = match bpp_kind & 3 {
+            0 => 2,
+            1 => 3,
+            _ => 4,
+        };
+        let damage: [u32; 4] = kani::any();
+        if let Some(c) = clip_damage_rect(dst_w, dst_h, dst_stride, bpp, src_len, src_w, src_h, damage) {
+            assert!(c.row_px >= 1);
+            assert_eq!(c.row_bytes, c.row_px * bpp);
+            assert_eq!(c.x0_bytes, c.x0 * bpp);
+            assert!(c.y0 < c.y1);
+            assert!(c.x0 + c.row_px <= dst_w as usize);
+            assert!(c.x0 + c.row_px <= src_w as usize);
+            assert!(c.y1 <= dst_h as usize);
+            assert!(c.y1 <= src_h as usize);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_blit_damage_to_slice_bounds_safe() {
+        let mut dst: [u8; 8] = [0; 8];
+        let src: [u32; 2] = kani::any();
+        let damage: [u32; 4] = kani::any();
+        let written = blit_damage_to_slice(
+            &mut dst, 2, 1, 8, PixelLayout::Bgra8, &src, 2, 1, damage,
+        );
+        assert!(written <= 2);
     }
 }

@@ -6,11 +6,11 @@
 //! stops before the first of them and hands back the rest of the chain, for
 //! the image decoders to take at the painted size (folium.md §7.1).
 
-mod ascii;
+pub(crate) mod ascii;
 mod flate;
 mod lzw;
-mod predictor;
-mod runlength;
+pub(crate) mod predictor;
+pub(crate) mod runlength;
 
 use crate::object::{Dict, Name, Object};
 use crate::{Error, Result};
@@ -85,27 +85,80 @@ pub fn decode(data: Vec<u8>, stages: &[Stage], limit: usize) -> Result<(Vec<u8>,
     Ok((data, Vec::new()))
 }
 
+/// Sink that stops at a configured byte budget.
+pub(crate) trait ByteSink {
+    fn push_byte(&mut self, b: u8) -> bool;
+    fn extend_slice(&mut self, s: &[u8]) -> bool;
+}
+
+/// Fixed-capacity stack sink used for zero-allocation verification.
+#[cfg_attr(not(kani), allow(dead_code))]
+pub(crate) struct SliceSink<'a> {
+    pub buf: &'a mut [u8],
+    pub len: usize,
+    pub limit: usize,
+}
+
+impl<'a> SliceSink<'a> {
+    #[cfg_attr(not(kani), allow(dead_code))]
+    pub fn new(buf: &'a mut [u8], limit: usize) -> Self {
+        let cap = buf.len().min(limit);
+        SliceSink { buf, len: 0, limit: cap }
+    }
+}
+
+impl ByteSink for SliceSink<'_> {
+    fn push_byte(&mut self, b: u8) -> bool {
+        if self.len >= self.limit {
+            return false;
+        }
+        self.buf[self.len] = b;
+        self.len += 1;
+        true
+    }
+
+    fn extend_slice(&mut self, s: &[u8]) -> bool {
+        if self.limit.saturating_sub(self.len) < s.len() {
+            return false;
+        }
+        let end = self.len + s.len();
+        self.buf[self.len..end].copy_from_slice(s);
+        self.len = end;
+        true
+    }
+}
+
 /// A `Vec` that refuses to grow past `limit`.
 pub(crate) struct Capped {
     pub v: Vec<u8>,
     pub limit: usize,
 }
 
-impl Capped {
-    pub fn new(limit: usize, hint: usize) -> Self { Capped { v: Vec::with_capacity(hint.min(limit).min(1 << 20)), limit } }
+impl ByteSink for Capped {
     #[inline]
-    pub fn push(&mut self, b: u8) -> Result<()> {
+    fn push_byte(&mut self, b: u8) -> bool {
         if self.v.len() >= self.limit {
-            return Err(Error::Limit("a stream decoded"));
+            return false;
         }
         self.v.push(b);
-        Ok(())
+        true
     }
-    pub fn extend(&mut self, s: &[u8]) -> Result<()> {
-        if self.v.len() + s.len() > self.limit {
-            return Err(Error::Limit("a stream decoded"));
+
+    fn extend_slice(&mut self, s: &[u8]) -> bool {
+        if self.limit.saturating_sub(self.v.len()) < s.len() {
+            return false;
         }
         self.v.extend_from_slice(s);
+        true
+    }
+}
+
+impl Capped {
+    pub fn new(limit: usize, hint: usize) -> Self { Capped { v: Vec::with_capacity(hint.min(limit).min(1 << 20)), limit } }
+    pub fn extend(&mut self, s: &[u8]) -> Result<()> {
+        if !self.extend_slice(s) {
+            return Err(Error::Limit("a stream decoded"));
+        }
         Ok(())
     }
 }

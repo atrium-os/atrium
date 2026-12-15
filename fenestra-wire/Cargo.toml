@@ -17,3 +17,6 @@ fenestra-link = { path = "../fenestra-link" }
 [dev-dependencies]
 bytes = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync", "io-util"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
