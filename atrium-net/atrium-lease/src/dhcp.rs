@@ -273,3 +273,21 @@ pub fn build_reply(r: &Reply) -> Vec<u8> {
     b.push(opt::END);
     b
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn dhcp_classless_bounds() {
+        let buf: [u8; 14] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Some(routes) = classless(&buf[..len]) {
+            for (_, prefix, _) in routes {
+                assert!(prefix <= 32);
+            }
+        }
+    }
+}

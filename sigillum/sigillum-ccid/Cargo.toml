@@ -10,3 +10,6 @@ license.workspace = true
 fake = []
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

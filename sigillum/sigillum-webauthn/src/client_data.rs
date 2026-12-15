@@ -19,10 +19,15 @@ pub fn client_data_json(ty: Type, challenge: &[u8], origin: &Origin, top_origin:
         Type::Create => "webauthn.create",
         Type::Get => "webauthn.get",
     };
-    let mut s = String::from("{\"type\":");
+    let mut s = String::with_capacity(128 + challenge.len() * 2);
+    s.push_str("{\"type\":");
     ccd_string(&mut s, ty);
     s.push_str(",\"challenge\":");
-    ccd_string(&mut s, &crate::b64url(challenge));
+    if challenge.is_empty() {
+        s.push_str("\"\"");
+    } else {
+        ccd_string(&mut s, &crate::b64url(challenge));
+    }
     s.push_str(",\"origin\":");
     ccd_string(&mut s, &origin.serialize());
     s.push_str(",\"crossOrigin\":");
@@ -41,12 +46,18 @@ pub fn hash(client_data_json: &str) -> [u8; 32] {
 
 /// `CCDToString`: a JSON string, escaping `"`, `\` and controls as `\uXXXX`.
 fn ccd_string(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let b = c as u8;
+                out.push_str("\\u00");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
             c => out.push(c),
         }
     }
@@ -72,5 +83,28 @@ mod tests {
         let mut s = String::new();
         ccd_string(&mut s, "a\"b\\c\n");
         assert_eq!(s, r#""a\"b\\c\u000a""#);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_ccd_string_escapes_controls_and_quotes() {
+        let mut esc = String::new();
+        let ch: u8 = kani::any();
+        kani::assume(ch < 0x80);
+        let one = [ch];
+        // SAFETY: ch < 0x80 is valid UTF-8 ASCII.
+        let s = unsafe { core::str::from_utf8_unchecked(&one) };
+        ccd_string(&mut esc, s);
+        assert!(esc.starts_with('"') && esc.ends_with('"'));
+        if ch == b'"' || ch == b'\\' || ch < 0x20 {
+            assert!(esc.len() > 3);
+        } else {
+            assert_eq!(esc.len(), 3);
+        }
     }
 }

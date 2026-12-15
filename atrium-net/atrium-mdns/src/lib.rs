@@ -161,10 +161,21 @@ impl Net {
 
     pub fn allows(&self, a: Ipv4Addr) -> bool {
         let (m, x, ours) = (self.mask(), u32::from(a), u32::from(self.addr));
-        if a.is_link_local() {
-            return true;
+        let o = a.octets();
+        if a.is_unspecified()
+            || o[0] == 0
+            || a.is_loopback()
+            || a.is_multicast()
+            || a.is_broadcast()
+            || o[0] >= 240
+            || x == ours
+        {
+            return false;
         }
-        if self.prefix < 8 || self.prefix > 30 || x & m != ours & m || x == ours {
+        if a.is_link_local() {
+            return !(o[2] == 0 && o[3] == 0) && !(o[2] == 255 && o[3] == 255);
+        }
+        if self.prefix < 8 || self.prefix > 30 || x & m != ours & m {
             return false;
         }
         let host = x & !m;
@@ -183,8 +194,11 @@ pub fn answers(m: &[u8], want: &Name, qtype: u16, net: &Net) -> Vec<(IpAddr, u32
     }
     let count = |i| u16at(m, i).unwrap_or(0) as usize;
     let (qd, rrs) = (count(4), count(6) + count(8) + count(10));
+    if qd > MAX_RECORDS {
+        return out;
+    }
     let mut i = 12;
-    for _ in 0..qd.min(MAX_RECORDS) {
+    for _ in 0..qd {
         let Some((_, e)) = read_name(m, i) else { return out };
         i = e + 4;
     }
@@ -363,7 +377,8 @@ pub fn link_addresses(msg: &[u8], id: u16, host: &str) -> Option<(u16, Vec<IpAdd
     }
     let (mut name, end) = read_name(msg, 12)?;
     let question = u16at(msg, end)?;
-    if !name.iter().map(Vec::as_slice).eq(host.as_bytes().split(|b| *b == b'.'))
+    if !name.iter().map(Vec::as_slice).zip(host.as_bytes().split(|b| *b == b'.')).all(|(a, b)| a.eq_ignore_ascii_case(b))
+        || name.len() != host.as_bytes().split(|b| *b == b'.').count()
         || !matches!(question, TYPE_A | TYPE_AAAA) || u16at(msg, end + 2)? != CLASS_IN {
         return None;
     }
@@ -403,4 +418,49 @@ pub fn link_addresses(msg: &[u8], id: u16, host: &str) -> Option<(u16, Vec<IpAdd
         return None;
     }
     Some((question, records.into_iter().map(|(_, ip)| ip).collect()))
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn read_name_rejects_self_and_forward_pointers() {
+        let mut buf = [0u8; 10];
+        let off = 4usize;
+        let target: u16 = kani::any();
+        kani::assume((target as usize) >= off && target < 0x4000);
+        buf[off] = 0xc0 | ((target >> 8) as u8 & 0x3f);
+        buf[off + 1] = target as u8;
+        assert!(read_name(&buf, off).is_none());
+
+        // Mutual backward/forward 2-node compression cycle must also terminate and reject.
+        let cyc = [0xc0, 0x02, 0xc0, 0x00];
+        assert!(read_name(&cyc, 2).is_none());
+    }
+
+    #[kani::proof]
+    fn net_allows_rejects_hostile_ips() {
+        let net_addr = Ipv4Addr::from(kani::any::<[u8; 4]>());
+        let prefix: u8 = kani::any();
+        let net = Net { addr: net_addr, prefix, v6: Vec::new() };
+        let probe = Ipv4Addr::from(kani::any::<[u8; 4]>());
+        if net.allows(probe) && !probe.is_link_local() {
+            assert!((8..=30).contains(&prefix));
+            assert_ne!(probe, net_addr);
+            let m = net.mask();
+            let x = u32::from(probe);
+            assert_eq!(x & m, u32::from(net_addr) & m);
+            assert_ne!(x & !m, 0);
+            assert_ne!(x & !m, !m);
+        }
+        assert!(!net.allows(Ipv4Addr::UNSPECIFIED));
+        assert!(!net.allows(Ipv4Addr::LOCALHOST));
+        assert!(!net.allows(Ipv4Addr::new(224, 0, 0, 251)));
+
+        let v6_net = Net { addr: Ipv4Addr::new(10, 88, 0, 50), prefix: 24, v6: vec![Ipv6Addr::new(0xfd77, 0, 0, 0x88, 0, 0, 0, 1)] };
+        let anycast = Ipv6Addr::new(0xfd77, 0, 0, 0x88, 0, 0, 0, 0);
+        assert!(!v6_net.allows_ip(IpAddr::V6(anycast)));
+    }
 }

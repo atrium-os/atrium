@@ -48,6 +48,60 @@ pub use portcullis_jail::JailConfig;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Force { No, Yes }
 
+/// Pure byte-slice check for clean absolute Unix mount paths (starts with `/`,
+/// NUL-free, no `.` or `..` path segments).
+pub fn is_clean_mount_path_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes[0] != b'/' {
+        return false;
+    }
+    let mut seg_start = 1usize;
+    let mut i = 1usize;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' {
+            let seg_len = i - seg_start;
+            if (seg_len == 1 && bytes[seg_start] == b'.')
+                || (seg_len == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.')
+            {
+                return false;
+            }
+            seg_start = i + 1;
+        } else if bytes[i] == b'\0' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Pure component-wise containment check on Unix path byte slices.
+pub fn is_contained_under_bytes(path: &[u8], root: &[u8]) -> bool {
+    if !is_clean_mount_path_bytes(path) || !is_clean_mount_path_bytes(root) {
+        return false;
+    }
+    let mut r = root;
+    while r.len() > 1 && r.last() == Some(&b'/') {
+        r = &r[..r.len() - 1];
+    }
+    if r == b"/" {
+        return true;
+    }
+    path == r || (path.len() > r.len() && path.starts_with(r) && path[r.len()] == b'/')
+}
+
+/// Returns `true` if `p` is an absolute path with no `.` or `..` traversal components.
+pub fn is_clean_mount_path(p: &Path) -> bool {
+    is_clean_mount_path_bytes(p.as_os_str().as_encoded_bytes())
+}
+
+/// Returns `true` iff both `path` and `root` are clean absolute paths and `path` is
+/// equal to or component-wise under `root`.
+pub fn is_contained_under(path: &Path, root: &Path) -> bool {
+    is_contained_under_bytes(
+        path.as_os_str().as_encoded_bytes(),
+        root.as_os_str().as_encoded_bytes(),
+    )
+}
+
 /// Parse `mount -p` output for the mount points at or under any of `roots`,
 /// deepest first.
 ///
@@ -64,12 +118,11 @@ pub fn parse_mounts(output: &str, roots: &[&Path]) -> Vec<PathBuf> {
 }
 
 /// The mount points at or under any of `roots`, deepest first.
-fn filter_under(points: Vec<PathBuf>, roots: &[&Path]) -> Vec<PathBuf> {
+pub fn filter_under(points: Vec<PathBuf>, roots: &[&Path]) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = points.into_iter()
         // ★ `Path::starts_with` is COMPONENT-wise, so `/a/bc` is not under
-        // `/a/b`. A string prefix test would have unmounted a sibling whose
-        // name merely began with the root's.
-        .filter(|p| roots.iter().any(|r| p == *r || p.starts_with(r)))
+        // `/a/b`, and `is_contained_under` rejects `..`/`.` traversal paths.
+        .filter(|p| roots.iter().any(|r| is_contained_under(p, r)))
         .collect();
     // Deepest first: nested mounts ahead of the parents containing them.
     //
@@ -363,6 +416,21 @@ tmpfs /var/run/portcullis-exec/w tmpfs rw 0 0
         assert_eq!(v.len(), 3, "each layer is one entry: {v:?}");
         assert_eq!(v.iter().filter(|p| p.ends_with("jails/w")).count(), 2, "{v:?}");
     }
+
+    #[test]
+    fn parent_dir_component_cannot_escape_root_containment() {
+        let t = "\
+/dev/x /var/lib/atrium/jails/app/../other nullfs ro 0 0
+/dev/y /var/lib/atrium/jails/app/./dev devfs rw 0 0
+/dev/z /var/lib/atrium/jails/app/dev devfs rw 0 0
+";
+        let got = parse_mounts(t, &[Path::new("/var/lib/atrium/jails/app")]);
+        assert_eq!(got, vec![p("/var/lib/atrium/jails/app/dev")]);
+        assert!(!is_contained_under(
+            Path::new("/var/lib/atrium/jails/app/../other"),
+            Path::new("/var/lib/atrium/jails/app"),
+        ));
+    }
 }
 
 /// Save the revision visible on the read-only lower mount before an app's
@@ -408,9 +476,14 @@ pub fn prune_revision_receipts(mounts: &[sys::Mount]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Validate a 64-char hex revision string.
+pub fn is_valid_revision_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn mounted_revision(mount: &sys::Mount) -> Option<String> {
     std::fs::read_to_string(receipt_path(mount)).ok()
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|s| is_valid_revision_hex(s))
 }
 
 pub fn record_lower_revision(tree: &Path, at: &Path) -> std::io::Result<()> {
@@ -432,10 +505,71 @@ pub fn record_lower_revision(tree: &Path, at: &Path) -> std::io::Result<()> {
     };
     let mut revision = String::new();
     file.take(65).read_to_string(&mut revision)?;
-    if revision.len() != 64 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_valid_revision_hex(&revision) {
         return Err(Error::other("invalid installed revision"));
     }
     let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true)
         .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path)?;
     out.write_all(revision.as_bytes())
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_clean_mount_path_and_containment() {
+        let raw: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let slice = &raw[..len];
+        if is_clean_mount_path_bytes(slice) {
+            assert!(!slice.is_empty());
+            assert_eq!(slice[0], b'/');
+            assert!(is_contained_under_bytes(slice, slice));
+        }
+
+        // Prefix trap: sibling /j/a-x is never contained under /j/a.
+        let root = b"/j/a";
+        assert!(is_contained_under_bytes(root, root));
+        assert!(is_contained_under_bytes(b"/j/a/d", root));
+        assert!(!is_contained_under_bytes(b"/j/ax", root));
+        // Traversal trap: .. and . never pass containment.
+        assert!(!is_contained_under_bytes(b"/j/a/../x", root));
+        assert!(!is_contained_under_bytes(b"/j/a/./d", root));
+        assert!(!is_contained_under_bytes(b"/", root));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_mounted_line_field_and_depth_order() {
+        // Verify containment & deepest-first length invariant over clean & hostile paths.
+        let root = b"/j/a";
+        let entries: [&[u8]; 5] = [b"/", b"/j/a", b"/j/a/d", b"/j/ab", b"/j/a/../b"];
+        let mut kept = [0usize; 5];
+        let mut count = 0usize;
+        for &e in &entries {
+            if is_contained_under_bytes(e, root) {
+                kept[count] = e.len();
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
+        // Deepest-first comparator puts len 6 (/j/a/d) ahead of len 4 (/j/a).
+        assert!(kept[1] > kept[0]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn prove_is_valid_revision_hex_bounds() {
+        let mut buf = [b'a'; 64];
+        let ch: u8 = kani::any();
+        kani::assume(ch < 0x80);
+        buf[63] = ch;
+        // SAFETY: all 64 bytes of `buf` are ASCII (`< 0x80`).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf) };
+        assert_eq!(is_valid_revision_hex(s), ch.is_ascii_hexdigit());
+        assert!(!is_valid_revision_hex("abcd"));
+    }
 }

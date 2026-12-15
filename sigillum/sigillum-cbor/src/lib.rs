@@ -80,7 +80,7 @@ pub fn decode_with(input: &[u8], limits: Limits) -> Result<Value, Error> {
         return Err(Error::TooLong);
     }
     let mut d = Decoder { input, pos: 0, items: 0, limits };
-    let v = d.item(0)?;
+    let v = d.decode_item()?;
     if d.pos != input.len() {
         return Err(Error::TrailingBytes);
     }
@@ -93,7 +93,7 @@ pub fn decode_with(input: &[u8], limits: Limits) -> Result<Value, Error> {
 pub fn decode_prefix(input: &[u8], limits: Limits) -> Result<(Value, usize), Error> {
     let input = &input[..input.len().min(limits.max_len)];
     let mut d = Decoder { input, pos: 0, items: 0, limits };
-    let v = d.item(0)?;
+    let v = d.decode_item()?;
     Ok((v, d.pos))
 }
 
@@ -155,57 +155,92 @@ impl<'a> Decoder<'a> {
         Ok(n as usize)
     }
 
-    fn item(&mut self, depth: usize) -> Result<Value, Error> {
-        if depth > self.limits.max_depth {
-            return Err(Error::TooDeep);
+    fn decode_item(&mut self) -> Result<Value, Error> {
+        enum Frame {
+            Array { items: Vec<Value>, rem: usize },
+            MapKey { pairs: Vec<(Value, Value)>, rem: usize },
+            MapVal { pairs: Vec<(Value, Value)>, rem: usize, key: Value },
         }
-        self.items += 1;
-        if self.items > self.limits.max_items {
-            return Err(Error::TooManyItems);
-        }
-        let head = self.byte()?;
-        let (major, info) = (head >> 5, head & 0x1f);
-        Ok(match major {
-            0 => Value::Uint(self.arg(info)?),
-            1 => Value::Nint(self.arg(info)?),
-            2 => {
-                let n = self.len(info)?;
-                Value::Bytes(self.take(n)?.to_vec())
+
+        let mut stack: Vec<Frame> = Vec::new();
+        loop {
+            if stack.len() > self.limits.max_depth {
+                return Err(Error::TooDeep);
             }
-            3 => {
-                let n = self.len(info)?;
-                let s = self.take(n)?;
-                Value::Text(std::str::from_utf8(s).map_err(|_| Error::BadUtf8)?.to_owned())
+            self.items = self.items.checked_add(1).ok_or(Error::TooManyItems)?;
+            if self.items > self.limits.max_items {
+                return Err(Error::TooManyItems);
             }
-            4 => {
-                let n = self.len(info)?;
-                let mut v = Vec::with_capacity(n.min(64));
-                for _ in 0..n {
-                    v.push(self.item(depth + 1)?);
+            let head = self.byte()?;
+            let (major, info) = (head >> 5, head & 0x1f);
+            let mut val = match major {
+                0 => Value::Uint(self.arg(info)?),
+                1 => Value::Nint(self.arg(info)?),
+                2 => {
+                    let n = self.len(info)?;
+                    Value::Bytes(self.take(n)?.to_vec())
                 }
-                Value::Array(v)
-            }
-            5 => {
-                let n = self.len(info)?;
-                let mut v: Vec<(Value, Value)> = Vec::with_capacity(n.min(64));
-                for _ in 0..n {
-                    let k = self.item(depth + 1)?;
-                    if v.iter().any(|(e, _)| *e == k) {
-                        return Err(Error::DuplicateKey);
+                3 => {
+                    let n = self.len(info)?;
+                    let s = self.take(n)?;
+                    Value::Text(std::str::from_utf8(s).map_err(|_| Error::BadUtf8)?.to_owned())
+                }
+                4 => {
+                    let n = self.len(info)?;
+                    if n > 0 {
+                        stack.push(Frame::Array { items: Vec::with_capacity(n.min(64)), rem: n });
+                        continue;
                     }
-                    let val = self.item(depth + 1)?;
-                    v.push((k, val));
+                    Value::Array(Vec::new())
                 }
-                Value::Map(v)
+                5 => {
+                    let n = self.len(info)?;
+                    if n > 0 {
+                        stack.push(Frame::MapKey { pairs: Vec::with_capacity(n.min(64)), rem: n });
+                        continue;
+                    }
+                    Value::Map(Vec::new())
+                }
+                7 => match info {
+                    20 => Value::Bool(false),
+                    21 => Value::Bool(true),
+                    22 => Value::Null,
+                    _ => return Err(Error::Unsupported),
+                },
+                _ => return Err(Error::Unsupported), // 6: tags
+            };
+
+            loop {
+                match stack.pop() {
+                    None => return Ok(val),
+                    Some(Frame::Array { mut items, rem }) => {
+                        items.push(val);
+                        if rem == 1 {
+                            val = Value::Array(items);
+                        } else {
+                            stack.push(Frame::Array { items, rem: rem - 1 });
+                            break;
+                        }
+                    }
+                    Some(Frame::MapKey { pairs, rem }) => {
+                        if pairs.iter().any(|(e, _)| *e == val) {
+                            return Err(Error::DuplicateKey);
+                        }
+                        stack.push(Frame::MapVal { pairs, rem, key: val });
+                        break;
+                    }
+                    Some(Frame::MapVal { mut pairs, rem, key }) => {
+                        pairs.push((key, val));
+                        if rem == 1 {
+                            val = Value::Map(pairs);
+                        } else {
+                            stack.push(Frame::MapKey { pairs, rem: rem - 1 });
+                            break;
+                        }
+                    }
+                }
             }
-            7 => match info {
-                20 => Value::Bool(false),
-                21 => Value::Bool(true),
-                22 => Value::Null,
-                _ => return Err(Error::Unsupported),
-            },
-            _ => return Err(Error::Unsupported), // 6: tags
-        })
+        }
     }
 }
 
@@ -439,5 +474,25 @@ mod tests {
         let (v, n) = decode_prefix(&hex("a10102ffff"), Limits::default()).unwrap();
         assert_eq!(v.get_int(1), Some(&Value::Uint(2)));
         assert_eq!(n, 3);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_arg_and_head_roundtrip() {
+        let major: u8 = kani::any();
+        let n: u64 = kani::any();
+        kani::assume(major < 8);
+        let mut buf = Vec::new();
+        head(&mut buf, major, n);
+        let (got_major, info) = (buf[0] >> 5, buf[0] & 0x1f);
+        assert_eq!(got_major, major);
+        let mut d = Decoder { input: &buf[1..], pos: 0, items: 0, limits: Limits::default() };
+        assert_eq!(d.arg(info), Ok(n));
+        assert_eq!(d.pos, buf.len() - 1);
     }
 }

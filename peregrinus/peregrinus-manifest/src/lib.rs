@@ -357,3 +357,30 @@ pub fn validate_rel_path(field: &'static str, path: &str) -> Result<(), Manifest
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lib_manifest_validate_and_parse_fail_closed() {
+        assert!(validate_rel_path("entrypoint", "guest/app.exe").is_ok());
+        assert!(validate_rel_path("entrypoint", "../app.exe").is_err());
+        assert!(validate_rel_path("entrypoint", "/abs").is_err());
+        assert!(validate_rel_path("entrypoint", "C:app.exe").is_err());
+        assert!(validate_rel_path("entrypoint", "a//b").is_err());
+
+        let m = PeregrinusManifest::parse(
+            "schema = 1\ntarget = \"windows-x86_64\"\nmode = \"gui\"\nisolation = \"worker\"\nentrypoint = \"guest/app.exe\"\n",
+        )
+        .unwrap();
+        assert_eq!(m.isolation, IsolationMode::Worker);
+
+        assert!(matches!(
+            PeregrinusManifest::parse(
+                "schema = 1\ntarget = \"windows-x86_64\"\nmode = \"gui\"\nisolation = \"bad\"\nentrypoint = \"guest/app.exe\"\n"
+            ),
+            Err(ManifestError::Toml(_))
+        ));
+    }
+}

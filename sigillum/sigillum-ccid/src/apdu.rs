@@ -42,6 +42,9 @@ impl Command {
 
     /// Encode, short form when it fits, else extended (if `allow_extended`).
     pub fn encode(&self, allow_extended: bool) -> Result<Vec<u8>, Error> {
+        if self.le == Some(0) {
+            return Err(Error::Protocol("APDU Le cannot be zero"));
+        }
         if self.data.len() > MAX_DATA || self.le.is_some_and(|l| l > 65_536) {
             return Err(Error::TooLong);
         }
@@ -128,6 +131,12 @@ mod tests {
     }
 
     #[test]
+    fn zero_le_is_rejected() {
+        assert!(Command::new(0, 0xA4, 0, 0).le(0).encode(false).is_err());
+        assert!(Command::new(0, 0xA4, 0, 0).le(0).encode(true).is_err());
+    }
+
+    #[test]
     fn responses() {
         let r = Response::parse(&[0x6F, 0x10, 0x90, 0x00]).unwrap();
         assert!(r.ok());
@@ -135,5 +144,89 @@ mod tests {
         let r = Response::parse(&[0x61, 0x20]).unwrap();
         assert_eq!((r.sw1(), r.sw2()), (0x61, 0x20));
         assert!(Response::parse(&[0x90]).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_command_encode_bounds_and_cases() {
+        let data_len: usize = kani::any();
+        kani::assume(data_len <= 2);
+        let le: Option<u32> = match kani::any::<u8>() % 7 {
+            0 => None,
+            1 => Some(0),
+            2 => Some(1),
+            3 => Some(256),
+            4 => Some(257),
+            5 => Some(65_536),
+            _ => Some(65_537),
+        };
+        let allow_extended: bool = kani::any();
+        let cmd = Command {
+            cla: kani::any(),
+            ins: kani::any(),
+            p1: kani::any(),
+            p2: kani::any(),
+            data: alloc::vec![0xAA; data_len],
+            le,
+        };
+
+        let res = cmd.encode(allow_extended);
+        if le == Some(0) {
+            assert!(matches!(res, Err(Error::Protocol(_))));
+        } else if le.is_some_and(|l| l > 65_536) {
+            assert_eq!(res, Err(Error::TooLong));
+        } else if le.is_some_and(|l| l > 256) && !allow_extended {
+            assert_eq!(res, Err(Error::TooLong));
+        } else {
+            let out = res.expect("valid APDU encodes");
+            assert!(out.len() >= 4);
+            assert_eq!(&out[..4], &[cmd.cla, cmd.ins, cmd.p1, cmd.p2]);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_command_extended_data_boundary() {
+        let over: bool = kani::any();
+        let allow_ext: bool = kani::any();
+        let len = if over { 256 } else { 255 };
+        let cmd = Command {
+            cla: 0,
+            ins: 0x2A,
+            p1: 0,
+            p2: 0,
+            data: alloc::vec![0x11; len],
+            le: None,
+        };
+        assert_eq!(cmd.extended(), over);
+        let res = cmd.encode(allow_ext);
+        if over && !allow_ext {
+            assert_eq!(res, Err(Error::TooLong));
+        } else {
+            let out = res.expect("valid data length");
+            assert_eq!(out.len(), 4 + (if over { 3 } else { 1 }) + len);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_response_parse_bounds() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        match Response::parse(&buf[..len]) {
+            Ok(r) => {
+                assert!(len >= 2);
+                assert_eq!(r.data.len(), len - 2);
+                assert_eq!(r.sw, u16::from_be_bytes([buf[len - 2], buf[len - 1]]));
+                assert_eq!(r.ok(), r.sw == 0x9000);
+            }
+            Err(_) => assert!(len < 2),
+        }
     }
 }

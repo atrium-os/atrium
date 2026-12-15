@@ -15,8 +15,8 @@ pub struct Mount {
     pub id: [i32; 2],
     pub read_only: bool,
 }
-#[cfg(any(target_os = "freebsd", test))]
-fn getfsstat_alloc_params(n: libc::c_int, entry_size: usize) -> Option<(usize, libc::c_long)> {
+/// Compute checked `(capacity, byte_length)` for a `getfsstat` buffer allocation.
+pub fn getfsstat_alloc_params(n: libc::c_int, entry_size: usize) -> Option<(usize, libc::c_long)> {
     let n = usize::try_from(n).ok()?;
     let cap = n.checked_add(8)?;
     let byte_len = cap.checked_mul(entry_size)?;
@@ -167,5 +167,26 @@ mod tests {
         assert_eq!(getfsstat_alloc_params(-1, 2344), None);
         assert_eq!(getfsstat_alloc_params(libc::c_int::MAX, usize::MAX / 2), None);
         assert_eq!(getfsstat_alloc_params(10, 2344), Some((18, 18 * 2344)));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::getfsstat_alloc_params;
+
+    #[kani::proof]
+    fn prove_getfsstat_alloc_params_no_overflow() {
+        let n: libc::c_int = kani::any();
+        let entry_size: usize = kani::any();
+        match getfsstat_alloc_params(n, entry_size) {
+            None => {}
+            Some((cap, bytes)) => {
+                assert!(n >= 0);
+                let nu = n as usize;
+                assert_eq!(cap, nu + 8);
+                assert!(bytes >= 0);
+                assert_eq!(bytes as usize, cap * entry_size);
+            }
+        }
     }
 }

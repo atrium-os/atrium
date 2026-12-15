@@ -125,19 +125,23 @@ impl fmt::Display for ResolveError {
 
 impl std::error::Error for ResolveError {}
 
+/// Returns `true` if `jail_name` names a protected Tier S1 control-plane jail.
+pub fn is_protected_s1_name(jail_name: &str) -> bool {
+    PROTECTED_S1_JAILS.contains(&jail_name)
+        || jail_name.starts_with("app-org-atrium-forum-wm")
+        || jail_name.starts_with("app-org-atrium-vestibulum")
+        || jail_name.starts_with("app-org-atrium-forum-bar")
+        || jail_name.starts_with("app-org-atrium-forum-dock")
+        || jail_name.starts_with("atrium-aura-")
+        || jail_name.starts_with("system-arca-")
+        || jail_name.starts_with("system-crypta-")
+        || jail_name.starts_with("atrium-sigillum-")
+        || jail_name.starts_with("atrium-vinculum-")
+}
+
 /// Returns `true` if `jail_name` or `tier_s1` marks a protected Tier S1 jail.
 pub fn is_protected_s1(inst: &JailInstanceInfo) -> bool {
-    inst.tier_s1
-        || PROTECTED_S1_JAILS.contains(&inst.jail_name.as_str())
-        || inst.jail_name.starts_with("app-org-atrium-forum-wm")
-        || inst.jail_name.starts_with("app-org-atrium-vestibulum")
-        || inst.jail_name.starts_with("app-org-atrium-forum-bar")
-        || inst.jail_name.starts_with("app-org-atrium-forum-dock")
-        || inst.jail_name.starts_with("atrium-aura-")
-        || inst.jail_name.starts_with("system-arca-")
-        || inst.jail_name.starts_with("system-crypta-")
-        || inst.jail_name.starts_with("atrium-sigillum-")
-        || inst.jail_name.starts_with("atrium-vinculum-")
+    inst.tier_s1 || is_protected_s1_name(&inst.jail_name)
 }
 
 /// Returns `true` if `inst` is a protected Tier S1 jail or declared session
@@ -212,6 +216,31 @@ pub fn resolve_keep_responsive_uids(
     uids
 }
 
+/// Decide whether an instance is admitted as a Tier U1 companion.
+///
+/// Enforces same-owner isolation, Tier S1 / session exclusion, and exclusion of
+/// competing `interactive_realtime` apps unless explicitly pinned via Curia's
+/// `keep_responsive` list.
+pub fn may_admit_companion(
+    same_owner: bool,
+    is_protected: bool,
+    interactive_realtime: bool,
+    curia_pinned: bool,
+) -> bool {
+    same_owner && !is_protected && (curia_pinned || !interactive_realtime)
+}
+
+/// Decide whether a non-protected jail belongs in Tier U2 `background_jails`.
+pub fn should_throttle_background(
+    is_protected: bool,
+    same_owner: bool,
+    throttle_other_users: bool,
+    batch_worker: bool,
+    in_u0_or_u1: bool,
+) -> bool {
+    !is_protected && !in_u0_or_u1 && (same_owner || throttle_other_users || batch_worker)
+}
+
 /// Resolve a validated `WmLeaseRequest` against the authoritative `SystemSnapshot`,
 /// `choragusd` active audio UIDs, and `AppRegistry`.
 ///
@@ -267,7 +296,7 @@ pub fn resolve_focus_lease(
         if worker_jails.len() >= MAX_WORKERS_PER_LEASE {
             break;
         }
-        if valid_jail_ref(w) && u0_set.insert(w.clone()) {
+        if valid_jail_ref(w) && !is_protected_s1_name(&w.0) && u0_set.insert(w.clone()) {
             worker_jails.push(w.clone());
         }
     }
@@ -288,11 +317,12 @@ pub fn resolve_focus_lease(
         }
         let snap_match = snapshot.instances.iter().find(|inst| inst.uid == cuid);
         let allowed = match snap_match {
-            Some(inst) => {
-                inst.owner == peer.owner
-                    && !is_protected_instance(inst, peer, registry)
-                    && (curia_set.contains(&cuid) || !inst.interactive_realtime)
-            }
+            Some(inst) => may_admit_companion(
+                inst.owner == peer.owner,
+                is_protected_instance(inst, peer, registry),
+                inst.interactive_realtime,
+                curia_set.contains(&cuid),
+            ),
             None => registry
                 .resolve(cuid)
                 .is_some_and(|(u, _)| u == peer.owner)
@@ -328,15 +358,16 @@ pub fn resolve_focus_lease(
         if background_jails.len() >= MAX_BACKGROUND_JAILS {
             break;
         }
-        if is_protected_instance(inst, peer, registry) {
-            continue;
-        }
-        let same_owner = inst.owner == peer.owner;
-        if !same_owner && !throttle_other_users && !inst.batch_worker {
-            continue;
-        }
         let jref = (inst.jail_name.clone(), inst.jail_gen);
-        if !valid_jail_ref(&jref) || u0_set.contains(&jref) || u1_set.contains(&jref) {
+        let in_u0_or_u1 = u0_set.contains(&jref) || u1_set.contains(&jref);
+        if !should_throttle_background(
+            is_protected_instance(inst, peer, registry),
+            inst.owner == peer.owner,
+            throttle_other_users,
+            inst.batch_worker,
+            in_u0_or_u1,
+        ) || !valid_jail_ref(&jref)
+        {
             continue;
         }
         if u2_set.insert(jref.clone()) {
@@ -409,5 +440,122 @@ pub fn may_elevate_power_posture(source: ActivationSource, power_policy: i32) ->
     match source {
         ActivationSource::Auto => power_policy > 2,
         ActivationSource::Manual => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::LeaseProfile;
+
+    #[test]
+    fn resolve_focus_lease_excludes_protected_s1_from_worker_jails() {
+        let reg = AppRegistry::parse("50001 alice org.atrium.forum-wm session\n50010 alice org.atrium.game\n");
+        let snap = SystemSnapshot {
+            instances: vec![JailInstanceInfo {
+                uid: 50_010,
+                owner: "alice".into(),
+                app_id: "org.atrium.game".into(),
+                persona: None,
+                jail_name: "app-org-atrium-game".into(),
+                jail_gen: 101,
+                worker_jails: vec![
+                    ("worker-game-physics".into(), 102),
+                    ("atrium-frescod".into(), 1),
+                    ("app-org-atrium-forum-wm--alice".into(), 2),
+                ],
+                tier_s1: false,
+                batch_worker: false,
+                interactive_realtime: true,
+            }],
+        };
+        let peer = WmPeer {
+            uid: 50_001,
+            owner: "alice".into(),
+            app_id: crate::proto::FORUM_WM_APP_ID.into(),
+        };
+        let req = WmLeaseRequest {
+            lease_id: 1,
+            focused_uid: 50_010,
+            surface_id: 1,
+            output_id: 1,
+            profile: LeaseProfile::InteractiveRealtime,
+            target_period_us: 8_333,
+            activated_by: ActivationSource::Auto,
+        };
+        let lease = resolve_focus_lease(&peer, &req, &snap, &[], &[], &reg, false).unwrap();
+        assert_eq!(lease.worker_jails, vec![("worker-game-physics".into(), 102)]);
+        assert!(!lease.worker_jails.iter().any(|(n, _)| is_protected_s1_name(n)));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::laminar_ctl::{
+        LAMINAR_WEIGHT_TIER_S1, LAMINAR_WEIGHT_TIER_U0, LAMINAR_WEIGHT_TIER_U1,
+        LAMINAR_WEIGHT_TIER_U2,
+    };
+
+    #[kani::proof]
+    fn prove_tier_policy_and_companion_exclusion_invariants() {
+        // Tier weight hierarchy: S1 > U0 > U1 > U2 > 0.
+        assert!(LAMINAR_WEIGHT_TIER_S1 > LAMINAR_WEIGHT_TIER_U0);
+        assert!(LAMINAR_WEIGHT_TIER_U0 > LAMINAR_WEIGHT_TIER_U1);
+        assert!(LAMINAR_WEIGHT_TIER_U1 > LAMINAR_WEIGHT_TIER_U2);
+        assert!(LAMINAR_WEIGHT_TIER_U2 > 0);
+
+        // Battery Saver elevation policy: Auto requires power_policy > 2; Manual always allowed.
+        let policy: i32 = kani::any();
+        assert_eq!(may_elevate_power_posture(ActivationSource::Auto, policy), policy > 2);
+        assert!(may_elevate_power_posture(ActivationSource::Manual, policy));
+
+        // Companion admission vs keep_responsive vs interactive_realtime exclusion.
+        let same_owner: bool = kani::any();
+        let protected: bool = kani::any();
+        let interactive_realtime: bool = kani::any();
+        let curia_pinned: bool = kani::any();
+        let admitted = may_admit_companion(same_owner, protected, interactive_realtime, curia_pinned);
+        if !same_owner || protected {
+            assert!(!admitted);
+        }
+        if interactive_realtime && !curia_pinned {
+            assert!(!admitted);
+        }
+        if same_owner && !protected && curia_pinned {
+            assert!(admitted);
+        }
+
+        // Background Tier U2 throttling never admits protected S1 or U0/U1 jails,
+        // and never throttles other users unless throttle_other_users or batch_worker.
+        let throttle_other_users: bool = kani::any();
+        let batch_worker: bool = kani::any();
+        let in_u0_or_u1: bool = kani::any();
+        let bg = should_throttle_background(
+            protected,
+            same_owner,
+            throttle_other_users,
+            batch_worker,
+            in_u0_or_u1,
+        );
+        if protected || in_u0_or_u1 {
+            assert!(!bg);
+        }
+        if !same_owner && !throttle_other_users && !batch_worker {
+            assert!(!bg);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(28)]
+    fn prove_protected_s1_names_recognized() {
+        let pick: u8 = kani::any();
+        let name = match pick % 3 {
+            0 => "atrium-frescod",
+            1 => "app-org-atrium-forum-wm--alice",
+            _ => "system-arca-alice",
+        };
+        assert!(is_protected_s1_name(name));
+        assert!(!is_protected_s1_name("app-org-atrium-game"));
     }
 }

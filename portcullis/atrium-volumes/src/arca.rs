@@ -110,7 +110,7 @@ pub fn hex(b: &[u8]) -> String {
 }
 
 pub fn unhex16(s: &str) -> Option<[u8; 16]> {
-    if s.len() != 32 {
+    if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut o = [0u8; 16];

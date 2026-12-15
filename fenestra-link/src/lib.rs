@@ -420,11 +420,12 @@ impl Rec {
                 let desktop = flag(h.flag)?;
                 let side = |v: u64| if (1..=u64::from(MAX_SCREEN)).contains(&v) { Ok(v as u32) } else { Err(Refused("screen size")) };
                 let screen = (side(h.a)?, side(h.b)?);
-                if payload.len() % PLACED != 0 {
+                if !payload.len().is_multiple_of(PLACED) {
                     return Err(Refused("layout length"));
                 }
                 let mut windows = Vec::with_capacity(payload.len() / PLACED);
-                for c in payload.chunks_exact(PLACED) {
+                let (chunks, _) = payload.as_chunks::<PLACED>();
+                for c in chunks {
                     let w = |i: usize| u32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
                     let kind = u8::try_from(w(24)).ok().filter(|k| *k <= placed_kind::POPUP).ok_or(Refused("placed kind"))?;
                     let p = Placed { window: window(w(0))?, x: w(4) as i32, y: w(8) as i32, width: w(12), height: w(16), parent: w(20), kind };
@@ -519,4 +520,175 @@ pub fn read<R: Read>(r: &mut R) -> io::Result<Option<Rec>> {
 /// Write one record (blocking).
 pub fn write<W: Write>(w: &mut W, rec: &Rec) -> io::Result<()> {
     w.write_all(&rec.encode())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lib_records_roundtrip_and_reject_trailing_truncated() {
+        let samples = [
+            Rec::Session { on: true },
+            Rec::Want {
+                window: 1,
+                ticket: 2,
+                base: Some((10, 20)),
+                features: FEATURE_MESH_VIEW,
+            },
+            Rec::Changed { window: 1 },
+            Rec::Data {
+                window: 1,
+                ticket: 2,
+                bytes: vec![1, 2, 3],
+            },
+            Rec::End {
+                window: 1,
+                ticket: 2,
+                now: None,
+            },
+            Rec::Layout {
+                screen: (1280, 720),
+                desktop: true,
+                windows: vec![Placed {
+                    window: 1,
+                    x: 0,
+                    y: 0,
+                    width: 640,
+                    height: 480,
+                    parent: 0,
+                    kind: placed_kind::TOP,
+                }],
+            },
+            Rec::Output {
+                width: 800,
+                height: 600,
+                scale_milli: 1000,
+            },
+            Rec::Input(Input::Resize {
+                window: 1,
+                width: 800,
+                height: 600,
+            }),
+            Rec::Viewer {
+                viewers: 1,
+                addr: "192.0.2.1".into(),
+                key: "alice".into(),
+            },
+            Rec::Peer {
+                addr: "192.0.2.1".into(),
+            },
+            Rec::Disconnect,
+        ];
+        for r in &samples {
+            let raw = r.encode();
+            let hdr: [u8; HEADER] = raw[..HEADER].try_into().unwrap();
+            let payload = &raw[HEADER..];
+            assert_eq!(Rec::decode(&hdr, payload).unwrap(), *r);
+
+            // Trailing byte in payload must be rejected.
+            let mut trailing = payload.to_vec();
+            trailing.push(0);
+            assert!(Rec::decode(&hdr, &trailing).is_err());
+
+            // Truncated payload (when non-empty) must be rejected.
+            if !payload.is_empty() {
+                assert!(Rec::decode(&hdr, &payload[..payload.len() - 1]).is_err());
+            }
+        }
+        // Truncated header in stream read returns UnexpectedEof.
+        let half = [0u8; HEADER - 1];
+        assert!(read(&mut std::io::Cursor::new(half)).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_payload_len_bounded_before_alloc() {
+        let header: [u8; HEADER] = kani::any();
+        if let Ok(len) = Rec::payload_len(&header) {
+            let k = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+            let max = match k {
+                kind::DATA => MAX_DATA,
+                kind::LAYOUT => MAX_LAYOUT * PLACED,
+                kind::CHROME => chrome::MAX_BODY,
+                kind::VIEWER => MAX_ADDR + MAX_VIEWER,
+                kind::PEER => MAX_ADDR,
+                kind::SESSION
+                | kind::WANT
+                | kind::CHANGED
+                | kind::END
+                | kind::INPUT
+                | kind::OUTPUT
+                | kind::DISCONNECT => 0,
+                _ => unreachable!(),
+            };
+            assert!(len <= max);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_input_and_output_roundtrip_and_bounds() {
+        let width: u32 = kani::any();
+        let height: u32 = kani::any();
+        let scale_milli: u32 = kani::any();
+        let out_rec = Rec::Output {
+            width,
+            height,
+            scale_milli,
+        };
+        let raw = out_rec.encode();
+        let hdr: [u8; HEADER] = raw[..HEADER].try_into().unwrap();
+        let ok_out = OUTPUT_SIDE.contains(&width)
+            && OUTPUT_SIDE.contains(&height)
+            && OUTPUT_SCALE.contains(&scale_milli);
+        assert_eq!(Rec::decode(&hdr, &[]).is_ok(), ok_out);
+        if ok_out {
+            assert_eq!(Rec::decode(&hdr, &[]).unwrap(), out_rec);
+        }
+
+        let win: u32 = kani::any();
+        let inp_choice: u8 = kani::any();
+        kani::assume(inp_choice < 4);
+        let inp = match inp_choice {
+            0 => Input::Key {
+                usage: kani::any(),
+                pressed: kani::any(),
+                modifiers: kani::any(),
+            },
+            1 => Input::Button {
+                button: kani::any(),
+                pressed: kani::any(),
+            },
+            2 => Input::Focus { window: win },
+            _ => Input::Resize {
+                window: win,
+                width,
+                height,
+            },
+        };
+        let irec = Rec::Input(inp);
+        let iraw = irec.encode();
+        let ihdr: [u8; HEADER] = iraw[..HEADER].try_into().unwrap();
+        if let Ok(decoded) = Rec::decode(&ihdr, &[]) {
+            assert_eq!(decoded, irec);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_viewer_label_and_zero_viewers_invariant() {
+        let b0: u8 = kani::any();
+        let b1: u8 = kani::any();
+        kani::assume(b0 < 0x80 && b1 < 0x80);
+        let arr = [b0, b1];
+        // SAFETY: b0 and b1 are ASCII (< 0x80).
+        let s = unsafe { std::str::from_utf8_unchecked(&arr) };
+        let ok = viewer_label_ok(s);
+        assert_eq!(ok, (0x20..0x7f).contains(&b0) && (0x20..0x7f).contains(&b1));
+    }
 }

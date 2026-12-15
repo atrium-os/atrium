@@ -112,9 +112,13 @@ impl<'a> BootRwGuard<'a> {
 
     fn restore_ro_inner(&mut self) -> io::Result<()> {
         if self.remounted_rw {
-            self.remounted_rw = false;
-            self.ops.sync_filesystem(&self.dir)?;
-            self.ops.remount_ro_noatime(&self.dir)?;
+            let sync_res = self.ops.sync_filesystem(&self.dir);
+            let ro_res = self.ops.remount_ro_noatime(&self.dir);
+            if ro_res.is_ok() {
+                self.remounted_rw = false;
+            }
+            sync_res?;
+            ro_res?;
         }
         Ok(())
     }
@@ -126,7 +130,8 @@ impl Drop for BootRwGuard<'_> {
     }
 }
 
-fn validate_single_component(name: &str) -> io::Result<()> {
+/// Validate that `name` is a safe single path component (no slashes, NUL, `.` or `..`).
+pub fn validate_single_component(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -175,10 +180,12 @@ pub fn write_boot_file_atomic_with_bak(
     if target.exists() {
         let prev = fs::read(&target)?;
         write_excl_fsync(&bak_tmp, &prev, mode)?;
+        fs::set_permissions(&bak_tmp, fs::Permissions::from_mode(mode))?;
         fs::rename(&bak_tmp, &bak)?;
     } else {
         // Seed initial `.bak` alongside first creation so dual copies always exist.
         write_excl_fsync(&bak_tmp, contents, mode)?;
+        fs::set_permissions(&bak_tmp, fs::Permissions::from_mode(mode))?;
         fs::rename(&bak_tmp, &bak)?;
     }
 
@@ -198,6 +205,8 @@ mod tests {
     struct MockOps {
         separate: bool,
         fail_rw: bool,
+        fail_sync: bool,
+        fail_ro_once: RefCell<bool>,
         log: RefCell<Vec<&'static str>>,
     }
 
@@ -206,6 +215,8 @@ mod tests {
             Self {
                 separate,
                 fail_rw: false,
+                fail_sync: false,
+                fail_ro_once: RefCell::new(false),
                 log: RefCell::new(Vec::new()),
             }
         }
@@ -225,11 +236,21 @@ mod tests {
         }
         fn sync_filesystem(&self, _dir: &Path) -> io::Result<()> {
             self.log.borrow_mut().push("sync");
-            Ok(())
+            if self.fail_sync {
+                Err(io::Error::other("injected sync failure"))
+            } else {
+                Ok(())
+            }
         }
         fn remount_ro_noatime(&self, _dir: &Path) -> io::Result<()> {
             self.log.borrow_mut().push("ro");
-            Ok(())
+            let mut once = self.fail_ro_once.borrow_mut();
+            if *once {
+                *once = false;
+                Err(io::Error::other("injected ro failure"))
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -263,5 +284,32 @@ mod tests {
         assert_eq!(fs::read(d.path().join("fde.hdr.bak")).unwrap(), b"v1-header");
 
         assert!(write_boot_file_atomic_with_bak(d.path(), "../evil", b"x", 0o600).is_err());
+        assert!(validate_single_component("fde.hdr").is_ok());
+        assert!(validate_single_component("").is_err());
+        assert!(validate_single_component(".").is_err());
+        assert!(validate_single_component("..").is_err());
+        assert!(validate_single_component("a/b").is_err());
+        assert!(validate_single_component("a\\b").is_err());
+        assert!(validate_single_component("a\0b").is_err());
+    }
+
+    #[test]
+    fn guard_still_remounts_ro_when_sync_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ops = MockOps::new(true);
+        ops.fail_sync = true;
+        let g = BootRwGuard::acquire(d.path(), &ops).unwrap();
+        assert!(g.commit_ro().is_err());
+        assert_eq!(*ops.log.borrow(), vec!["rw", "sync", "ro"]);
+    }
+
+    #[test]
+    fn guard_retries_ro_on_drop_if_commit_ro_remount_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let ops = MockOps::new(true);
+        *ops.fail_ro_once.borrow_mut() = true;
+        let g = BootRwGuard::acquire(d.path(), &ops).unwrap();
+        assert!(g.commit_ro().is_err());
+        assert_eq!(*ops.log.borrow(), vec!["rw", "sync", "ro", "sync", "ro"]);
     }
 }

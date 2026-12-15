@@ -103,7 +103,9 @@ pub fn build(version: u8, info: u16, key_len: u16, replay: u64, nonce: &[u8; 32]
 /// A copy of `f` with the MIC field zeroed, for checking.
 pub fn zero_mic(f: &[u8]) -> Vec<u8> {
     let mut v = f.to_vec();
-    v[MIC_OFF..MIC_OFF + 16].fill(0);
+    if let Some(m) = v.get_mut(MIC_OFF..MIC_OFF + 16) {
+        m.fill(0);
+    }
     v
 }
 
@@ -204,4 +206,32 @@ pub fn parse_key_data(d: &[u8]) -> Result<KeyData, BadFrame> {
         i += 2 + n;
     }
     Ok(k)
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn keyframe_parse_bounds_and_descriptor() {
+        let buf: [u8; 112] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        match KeyFrame::parse(&buf[..len]) {
+            Ok(k) => {
+                assert!(len >= HDR_LEN);
+                assert_eq!(buf[1], TYPE_KEY);
+                assert_eq!(buf[4], DESC_RSN);
+                assert_eq!(k.mic.len(), 16);
+                let body_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                assert!(body_len >= HDR_LEN - 4);
+                assert!(4 + body_len <= len);
+                assert_eq!(HDR_LEN + k.data.len(), 4 + body_len);
+            }
+            Err(BadFrame::Descriptor) => {
+                assert!(len >= HDR_LEN && buf[1] == TYPE_KEY && buf[4] != DESC_RSN);
+            }
+            Err(_) => {}
+        }
+    }
 }

@@ -335,3 +335,137 @@ pub(crate) fn rd_f32(b: &[u8], off: usize) -> Result<f32, WireError> {
     })?;
     Ok(f32::from_le_bytes(arr))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framing_and_window_header_lib_roundtrip() {
+        let hdr = WindowHeader { window: 9, epoch: 77 };
+        let enc = hdr.encode();
+        assert_eq!(WindowHeader::decode(&enc).unwrap(), hdr);
+        let mut bad = enc;
+        bad[0] ^= 1;
+        assert!(matches!(WindowHeader::decode(&bad), Err(WireError::InvalidMagic(_))));
+
+        let msg = GuestMessage::End { version: 42 };
+        let rec = msg.to_record().unwrap();
+        let bytes = rec.encode().unwrap();
+        let mut dec = RecordDecoder::new();
+        let mut recs = dec.push(&bytes[..3]).unwrap();
+        assert!(recs.is_empty());
+        recs = dec.push(&bytes[3..]).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(GuestMessage::decode_record(recs.pop().unwrap()).unwrap(), msg);
+        assert_eq!(dec.buffered_len(), 0);
+    }
+
+    #[test]
+    fn scene_shm_cursor_clipboard_and_input_lib_checks() {
+        let shm = ShmSurfaceDesc {
+            slot_id: 2,
+            width: 4,
+            height: 2,
+            stride: 16,
+            format: PixelFormat::Bgra8,
+            dmg_x: 1,
+            dmg_y: 0,
+            dmg_w: 3,
+            dmg_h: 2,
+            segments: vec![GuestSgSeg { gpa: 0x1000, len: 32 }],
+        };
+        let raw = shm.encode().unwrap();
+        assert_eq!(ShmSurfaceDesc::decode(&raw).unwrap(), shm);
+
+        let cur = Cursor {
+            window: 1,
+            hint: cursor_hint::HAND,
+            w: 1,
+            h: 1,
+            hot: (0, 0),
+            pixels: vec![1, 2, 3, 4],
+        };
+        assert_eq!(Cursor::decode(&cur.encode().unwrap()).unwrap(), cur);
+
+        let cb = clipboard_record_encode(3, "ok").unwrap();
+        assert_eq!(clipboard_record_decode(&cb).unwrap(), (3, "ok"));
+        assert!(clipboard_record_encode(3, "a\0b").is_err());
+
+        let ev = InputEvent::Resize { window: 3, width: 800, height: 600 };
+        assert_eq!(InputEvent::decode(&ev.encode().unwrap()).unwrap(), ev);
+
+        let ack = Ack::Holds { window: 3, epoch: 1, version: 2 };
+        assert_eq!(Ack::decode(&ack.encode()).unwrap(), ack);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_frame_begin_roundtrip_and_dim_bounds() {
+        let fb = FrameBegin {
+            window: kani::any(),
+            epoch: kani::any(),
+            base: kani::any(),
+            version: kani::any(),
+            width: kani::any(),
+            height: kani::any(),
+            features: kani::any(),
+        };
+        let valid = fb.width >= 1
+            && fb.width <= MAX_SURFACE_DIM
+            && fb.height >= 1
+            && fb.height <= MAX_SURFACE_DIM;
+        assert_eq!(fb.validate().is_ok(), valid);
+        let enc = fb.encode();
+        let dec = FrameBegin::decode(&enc);
+        if valid {
+            assert_eq!(dec.unwrap(), fb);
+        } else {
+            assert!(dec.is_err());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_shm_surface_validation_and_roundtrip() {
+        let fmt_u8: u8 = kani::any();
+        let format = match PixelFormat::from_u8(fmt_u8) {
+            Some(f) => f,
+            None => return,
+        };
+        let desc = ShmSurfaceDesc {
+            slot_id: kani::any(),
+            width: kani::any(),
+            height: kani::any(),
+            stride: kani::any(),
+            format,
+            dmg_x: kani::any(),
+            dmg_y: kani::any(),
+            dmg_w: kani::any(),
+            dmg_h: kani::any(),
+            segments: vec![GuestSgSeg {
+                gpa: kani::any(),
+                len: kani::any(),
+            }],
+        };
+        if let Ok(req) = desc.validate() {
+            assert!(desc.width >= 1 && desc.width <= MAX_SURFACE_DIM);
+            assert!(desc.height >= 1 && desc.height <= MAX_SURFACE_DIM);
+            assert!(desc.stride >= desc.width * 4 && desc.stride <= MAX_STRIDE);
+            assert_eq!(desc.stride % 4, 0);
+            assert!(desc.dmg_w > 0 && desc.dmg_h > 0);
+            assert!(desc.dmg_x + desc.dmg_w <= desc.width);
+            assert!(desc.dmg_y + desc.dmg_h <= desc.height);
+            assert!(req <= MAX_SURFACE_BYTES);
+            let seg = desc.segments[0];
+            assert!(seg.len > 0);
+            assert!(seg.gpa.checked_add(u64::from(seg.len)).is_some());
+            assert!(u64::from(seg.len) >= req as u64);
+        }
+    }
+}

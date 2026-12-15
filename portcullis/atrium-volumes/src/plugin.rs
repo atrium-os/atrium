@@ -17,7 +17,7 @@ use log::debug;
 
 use crate::ffi;
 use crate::policy::{BackendConfig, BackendKind};
-use crate::protocol::VolumeSpec;
+use crate::protocol::{valid_volume_token, VolumeSpec};
 
 pub trait BackendPlugin: Send + Sync {
     fn kind(&self) -> &'static str;
@@ -212,7 +212,7 @@ impl BackendPlugin for TmpfsPlugin {
 // Helpers.
 // =====================================================================
 
-fn compose_host_path(
+pub fn compose_host_path(
     backend: &BackendConfig,
     jail_name: &str,
     volume_name: &str,
@@ -222,17 +222,14 @@ fn compose_host_path(
             format!("backend {:?} ({:?}) has no root configured",
                 backend.name, backend.kind))
     })?;
-    /* Defence in depth: refuse jail/volume names with traversal
-     * characters. The name validator upstream should already
-     * have caught this, but path manipulation is the unsafe
-     * boundary. */
-    if jail_name.contains('/') || jail_name.contains("..") {
+    /* Defence in depth: refuse empty, dot, or traversal jail/volume names. */
+    if !valid_volume_token(jail_name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput,
-            format!("jail name {jail_name:?} contains forbidden chars")));
+            format!("jail name {jail_name:?} is invalid")));
     }
-    if volume_name.contains('/') || volume_name.contains("..") {
+    if !valid_volume_token(volume_name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput,
-            format!("volume name {volume_name:?} contains forbidden chars")));
+            format!("volume name {volume_name:?} is invalid")));
     }
     let mut p = PathBuf::from(root);
     p.push("jails");
@@ -265,13 +262,51 @@ fn ensure_dir(path: &str, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn is_safe_managed_volume_path(host_path: &str) -> bool {
+    let bytes = host_path.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'/' {
+        return false;
+    }
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    // Check every segment is NUL-free, non-traversal, and extract the final 3 segments.
+    let mut segs: [&str; 3] = ["", "", ""];
+    let mut count = 0usize;
+    let mut seg_start = 1usize;
+    let mut i = 1usize;
+    while i <= end {
+        if i == end || bytes[i] == b'/' {
+            let seg = match host_path.get(seg_start..i) {
+                Some(s) => s,
+                None => return false,
+            };
+            if seg == "." || seg == ".." {
+                return false;
+            }
+            if !seg.is_empty() {
+                segs[0] = segs[1];
+                segs[1] = segs[2];
+                segs[2] = seg;
+                count += 1;
+            }
+            seg_start = i + 1;
+        } else if bytes[i] == b'\0' {
+            return false;
+        }
+        i += 1;
+    }
+    // Check any trailing slashes beyond `end` are also NUL-free (already guaranteed not NUL since == b'/').
+    // Must end in .../jails/<jail_name>/<volume_name> where both are valid tokens.
+    count >= 3 && segs[0] == "jails" && valid_volume_token(segs[1]) && valid_volume_token(segs[2])
+}
+
 fn rm_rf_safe(host_path: &str) -> io::Result<()> {
-    /* Refuse paths outside our managed area as a final defence —
-     * caller should already have validated against state, but
-     * this catches programmer errors. We require host_path to
-     * contain "/jails/" somewhere; that's the convention
-     * compose_host_path produces. */
-    if !host_path.contains("/jails/") {
+    /* Refuse paths outside our managed .../jails/<jail>/<vol> area as a final
+     * defence — caller should already have validated against state, but this
+     * catches programmer errors and dot/empty-segment paths. */
+    if !is_safe_managed_volume_path(host_path) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput,
             format!("refusing rm-rf on suspicious path {host_path:?}")));
     }
@@ -454,5 +489,57 @@ mod tests {
         assert_eq!(plugin_for(BackendKind::Plain).unwrap().kind(),   "plain");
         assert_eq!(plugin_for(BackendKind::Tmpfs).unwrap().kind(),   "tmpfs");
         assert!(plugin_for(BackendKind::Zfs).is_none());
+    }
+
+    #[test]
+    fn compose_and_destroy_reject_empty_and_dot_segments() {
+        let dir = tempdir().unwrap();
+        let jails_dir = dir.path().join("jails");
+        let sentinel_dir = jails_dir.join("real-jail").join("data");
+        fs::create_dir_all(&sentinel_dir).unwrap();
+        let backend = BackendConfig {
+            name: "x".into(),
+            kind: BackendKind::Plain,
+            root: Some(dir.path().to_string_lossy().into_owned()),
+            default: true,
+            dedup_policy: None,
+        };
+        assert!(compose_host_path(&backend, "", "data").is_err());
+        assert!(compose_host_path(&backend, "ok", "").is_err());
+        assert!(compose_host_path(&backend, ".", "data").is_err());
+        assert!(compose_host_path(&backend, "ok", ".").is_err());
+
+        let p = PlainPlugin;
+        let slash_jails = format!("{}/", jails_dir.display());
+        let dot_jails = format!("{}/.", jails_dir.display());
+        let dotdot_jails = format!("{}/real-jail/data/..", jails_dir.display());
+        assert!(p.destroy(&backend, &slash_jails).is_err());
+        assert!(p.destroy(&backend, &dot_jails).is_err());
+        assert!(p.destroy(&backend, &dotdot_jails).is_err());
+        assert!(sentinel_dir.exists(), "existing jail volume must remain intact");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn prove_safe_managed_volume_path_containment() {
+        assert!(is_safe_managed_volume_path("/jails/a/d"));
+        assert!(!is_safe_managed_volume_path("/jails/"));
+        assert!(!is_safe_managed_volume_path("/jails/."));
+        assert!(!is_safe_managed_volume_path("/jails/a/."));
+        assert!(!is_safe_managed_volume_path("/jails/a/.."));
+        assert!(!is_safe_managed_volume_path("/etc/passwd"));
+        assert!(!is_safe_managed_volume_path("jails/a/d"));
+
+        let pick: u8 = kani::any();
+        let jail_ok = pick & 1 == 0;
+        let vol_ok = pick & 2 == 0;
+        let jail = if jail_ok { "a" } else { "." };
+        let vol = if vol_ok { "d" } else { "a/b" };
+        assert_eq!(valid_volume_token(jail) && valid_volume_token(vol), jail_ok && vol_ok);
     }
 }

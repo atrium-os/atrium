@@ -23,3 +23,6 @@ sigillum-softkey = { path = "../sigillum-softkey" }
 p256 = { workspace = true }
 zeroize = { workspace = true }
 libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

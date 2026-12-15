@@ -226,6 +226,17 @@ impl StatusSnapshot {
     }
 }
 
+fn has_dotdot(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'.' && bytes[i + 1] == b'.' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Validate a username/owner token: bounded ASCII `[a-zA-Z0-9._-]`, never `"*"` or `".."`.
 pub fn valid_owner(name: &str) -> bool {
     !name.is_empty()
@@ -233,7 +244,7 @@ pub fn valid_owner(name: &str) -> bool {
         && name != "*"
         && name != "."
         && name != ".."
-        && !name.contains("..")
+        && !has_dotdot(name.as_bytes())
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -245,7 +256,7 @@ pub fn valid_jail_name(name: &str) -> bool {
         && name.len() <= MAX_JAIL_NAME_LEN
         && name != "."
         && name != ".."
-        && !name.contains("..")
+        && !has_dotdot(name.as_bytes())
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -282,6 +293,26 @@ pub fn bound_reason(reason: &str) -> String {
     reason.get(..end).unwrap_or("denied").to_string()
 }
 
+/// Pure pre-allocation check for inbound frame lengths (`1..=max_bytes.min(MAX_FRAME_BYTES)`).
+pub fn check_frame_len(len: u32, max_bytes: u32) -> Result<usize, &'static str> {
+    let capped = max_bytes.min(MAX_FRAME_BYTES);
+    if len == 0 || len > capped {
+        return Err("frame length out of bounds");
+    }
+    usize::try_from(len).map_err(|_| "frame length exceeds usize")
+}
+
+/// Validate an inbound frame length `len` against `1..=max_bytes.min(MAX_FRAME_BYTES)`.
+pub fn validate_frame_len(len: u32, max_bytes: u32) -> io::Result<usize> {
+    let capped = max_bytes.min(MAX_FRAME_BYTES);
+    check_frame_len(len, max_bytes).map_err(|_| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("frame length {len} outside 1..={capped}"),
+        )
+    })
+}
+
 /// Read one `[u32 LE len][JSON]` frame with strict pre-allocation size bounds.
 ///
 /// Returns `Ok(None)` only on clean EOF at a frame boundary (0 header bytes read).
@@ -314,16 +345,7 @@ pub fn read_frame_bounded<T: DeserializeOwned, R: Read>(
     }
 
     let len = u32::from_le_bytes(hdr);
-    let capped = max_bytes.min(MAX_FRAME_BYTES);
-    if len == 0 || len > capped {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!("frame length {len} outside 1..={capped}"),
-        ));
-    }
-
-    let len_usize = usize::try_from(len)
-        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "frame length exceeds usize"))?;
+    let len_usize = validate_frame_len(len, max_bytes)?;
     let mut body = vec![0u8; len_usize];
     reader.read_exact(&mut body)?;
 
@@ -354,4 +376,79 @@ pub fn write_frame<T: Serialize, W: Write>(writer: &mut W, msg: &T) -> io::Resul
     frame.extend_from_slice(&body);
     writer.write_all(&frame)?;
     writer.flush()
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_validate_wm_request() {
+        let lease_id: u64 = kani::any();
+        let focused_uid: u32 = kani::any();
+        let surface_id: u32 = kani::any();
+        let output_id: u32 = kani::any();
+        let target_period_us: u64 = kani::any();
+        let profile = if kani::any() {
+            LeaseProfile::InteractiveRealtime
+        } else {
+            LeaseProfile::MediaPlayback
+        };
+        let activated_by = if kani::any() {
+            ActivationSource::Auto
+        } else {
+            ActivationSource::Manual
+        };
+
+        let req = WmLeaseRequest {
+            lease_id,
+            focused_uid,
+            surface_id,
+            output_id,
+            profile,
+            target_period_us,
+            activated_by,
+        };
+        let res = validate_wm_request(&req);
+        let period_ok = target_period_us == 0 || (1_000..=1_000_000).contains(&target_period_us);
+        let expected_ok = lease_id != 0 && focused_uid >= 1000 && focused_uid != u32::MAX && period_ok;
+        assert_eq!(res.is_ok(), expected_ok);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_valid_owner_and_jail_tokens() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        for &b in &raw[..len] {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: all bytes in `raw[..len]` are assumed ASCII (`< 0x80`).
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if valid_owner(s) {
+            assert!(!s.is_empty() && s.len() <= MAX_OWNER_LEN);
+            assert!(s != "*" && s != "." && s != ".." && !has_dotdot(s.as_bytes()));
+            assert!(valid_jail_name(s));
+        }
+        assert!(!valid_owner(""));
+        assert!(!valid_owner("*"));
+        assert!(!valid_owner("."));
+        assert!(!valid_owner(".."));
+        assert!(!valid_jail_name("a..b"));
+    }
+
+    #[kani::proof]
+    fn prove_frame_bounds_reject_zero_and_oversized() {
+        let raw_len: u32 = kani::any();
+        let max_bytes: u32 = kani::any();
+        let capped = max_bytes.min(MAX_FRAME_BYTES);
+        let res = check_frame_len(raw_len, max_bytes);
+        if raw_len == 0 || raw_len > capped {
+            assert!(res.is_err());
+        } else {
+            assert_eq!(res.unwrap(), raw_len as usize);
+        }
+        assert!(capped <= MAX_FRAME_BYTES);
+    }
 }

@@ -15,3 +15,6 @@ std = ["postcard/use-std", "serde/std", "zeroize/std"]
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 zeroize = { version = "1", default-features = false, features = ["serde", "alloc"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -19,6 +19,13 @@ use crate::proto::{
 };
 use crate::seat::SeatState;
 
+/// Clamp downstream TTL duration in milliseconds to the spec-mandated `[5_000, 10_000]` window.
+pub fn clamp_downstream_ttl_ms(ttl: Duration) -> u64 {
+    u64::try_from(ttl.as_millis())
+        .unwrap_or(10_000)
+        .clamp(5_000, 10_000)
+}
+
 /// Configuration for `LeaseCoordinator` timers and multi-user throttling policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseConfig {
@@ -159,9 +166,7 @@ impl LeaseCoordinator {
             Err(e) => return Err((resolve_err_msg(&e), None)),
         };
 
-        lease.ttl_ms = u64::try_from(self.config.downstream_ttl.as_millis())
-            .unwrap_or(DEFAULT_DOWNSTREAM_TTL_MS)
-            .clamp(5_000, 10_000);
+        lease.ttl_ms = clamp_downstream_ttl_ms(self.config.downstream_ttl);
 
         let superseded = self.active.take().map(|a| a.lease);
         self.active = Some(ActiveLease {
@@ -371,5 +376,31 @@ mod tests {
         assert_eq!(dropped.lease_id, 42);
         assert!(coord.active().is_none(), "active lease must be cleared");
         assert!(!coord.status_snapshot().active);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_clamp_downstream_ttl_ms_bounds() {
+        let secs: u64 = kani::any();
+        let nanos: u32 = kani::any();
+        kani::assume(nanos < 1_000_000_000);
+        let dur = Duration::new(secs, nanos);
+        let clamped = clamp_downstream_ttl_ms(dur);
+        assert!((5_000..=10_000).contains(&clamped));
+
+        let ms: u64 = kani::any();
+        let exact = clamp_downstream_ttl_ms(Duration::from_millis(ms));
+        assert!((5_000..=10_000).contains(&exact));
+        if (5_000..=10_000).contains(&ms) {
+            assert_eq!(exact, ms);
+        } else if ms < 5_000 {
+            assert_eq!(exact, 5_000);
+        } else {
+            assert_eq!(exact, 10_000);
+        }
     }
 }

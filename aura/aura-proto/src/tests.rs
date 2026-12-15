@@ -262,6 +262,15 @@ fn bad_values_are_refused() {
 }
 
 #[test]
+fn list_build_rejects_invalid_items() {
+    let mut buf = [0u8; 8];
+    assert_eq!(List::build(&[Freq(9999)], &mut buf), Err(Error::BadValue));
+    let mut sbuf = [0u8; 64];
+    let bad_ssid = Ssid { len: 33, bytes: [0; SSID_MAX] };
+    assert_eq!(List::build(&[bad_ssid], &mut sbuf), Err(Error::BadValue));
+}
+
+#[test]
 fn header_checks() {
     let mut out = [0u8; 64];
     let n = encode(&Msg::GetCaps, 1, &mut out).unwrap();

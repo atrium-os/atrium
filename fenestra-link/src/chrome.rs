@@ -164,7 +164,8 @@ impl Chrome {
             return Err(Refused("rects length"));
         }
         let mut rects = Vec::with_capacity(n);
-        for c in b[at..].chunks_exact(RECT) {
+        let (chunks, _) = b[at..].as_chunks::<RECT>();
+        for c in chunks {
             let r = Rect {
                 x: i16::from_le_bytes([c[0], c[1]]),
                 y: i16::from_le_bytes([c[2], c[3]]),
@@ -209,7 +210,7 @@ mod tests {
         let lots = (0..MAX_RECTS + 1).map(|_| ([0.0, 0.0, 1.0, 1.0], red, 0.0));
         assert!(Chrome::from_rects([0; 3], (10, 10), lots).is_err());
         // The largest chrome fits one control message.
-        assert!(MAX_BODY < 64 * 1024);
+        const { assert!(MAX_BODY < 64 * 1024); }
     }
 
     #[test]
@@ -237,5 +238,42 @@ mod tests {
         let w = empty.len() - 6;
         empty[w..w + 2].copy_from_slice(&0u16.to_le_bytes());
         assert!(Chrome::decode(&empty).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_chrome_roundtrip_and_trailing_truncated() {
+        let bg: [u8; 3] = kani::any();
+        let size: (u16, u16) = kani::any();
+        let x: i16 = kani::any();
+        let y: i16 = kani::any();
+        let w: u16 = kani::any();
+        let h: u16 = kani::any();
+        let radius_half: u8 = kani::any();
+        kani::assume(w > 0 && h > 0);
+
+        let c = Chrome {
+            background: bg,
+            size,
+            palette: vec![[0.25, 0.5, 0.75, 1.0]],
+            rects: vec![Rect {
+                x,
+                y,
+                w,
+                h,
+                colour: 0,
+                radius_half,
+            }],
+        };
+        let enc = c.encode();
+        assert_eq!(Chrome::decode(&enc).unwrap(), c);
+
+        // Truncated by 1 byte must fail.
+        assert!(Chrome::decode(&enc[..enc.len() - 1]).is_err());
     }
 }

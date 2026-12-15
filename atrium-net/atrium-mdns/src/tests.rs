@@ -277,3 +277,33 @@ fn tunnel_link_needs_a_complete_answer_for_its_question() {
     let q = parse_query(&dq(17, "public.example", TYPE_AAAA)).unwrap();
     assert_eq!(link_addresses(&response(&q, 0, &[]), 17, "public.example"), Some((TYPE_AAAA, vec![])));
 }
+
+#[test]
+fn answers_rejects_excessive_qd_count() {
+    let mut m = resp(&[]);
+    m[4..6].copy_from_slice(&(MAX_RECORDS as u16 + 1).to_be_bytes());
+    m[6..8].copy_from_slice(&1u16.to_be_bytes());
+    for _ in 0..MAX_RECORDS {
+        m.extend_from_slice(&[0, 0, 1, 0, 1]);
+    }
+    m.extend(a_rr(&wire("nas.local"), 60, [10, 88, 0, 77]));
+    assert!(answers(&m, &name("nas.local"), TYPE_A, &NET()).is_empty());
+}
+
+#[test]
+fn link_addresses_matches_uppercase_host() {
+    let q = parse_query(&dq(17, "Public.Example", TYPE_A)).unwrap();
+    let ips = [v4([203, 0, 113, 9])];
+    let msg = response(&q, 0, &[(ips[0], 60)]);
+    assert_eq!(link_addresses(&msg, 17, "Public.Example"), Some((TYPE_A, ips.to_vec())));
+}
+
+#[test]
+fn net_allows_rejects_non_unicast_and_link_local_bcast() {
+    let loopback_net = Net { addr: Ipv4Addr::new(127, 0, 0, 2), prefix: 8, v6: vec![] };
+    assert!(!loopback_net.allows(Ipv4Addr::LOCALHOST));
+    let mcast_net = Net { addr: Ipv4Addr::new(224, 0, 0, 1), prefix: 24, v6: vec![] };
+    assert!(!mcast_net.allows(Ipv4Addr::new(224, 0, 0, 251)));
+    assert!(!NET().allows(Ipv4Addr::new(169, 254, 0, 0)));
+    assert!(!NET().allows(Ipv4Addr::new(169, 254, 255, 255)));
+}

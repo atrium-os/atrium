@@ -211,6 +211,11 @@ impl Supplicant {
         if self.cfg.pmf && kd.igtk.is_none() {
             return Err(Ignored::NoIgtk);
         }
+        if let Some((_, _, key)) = &kd.igtk {
+            if key.len() != 16 {
+                return Err(Ignored::KeyData);
+            }
+        }
         self.replay = Some(k.replay);
         let info = self.version() | info::PAIRWISE | info::MIC | info::SECURE;
         let msg4 = self.signed(&ptk.kck, k.version, info, k.replay, &[0; 32], &[]);
@@ -226,9 +231,6 @@ impl Supplicant {
             Action::SetGtk { idx: *gidx, key: gtk.clone(), rsc },
         ];
         if let Some((idx, ipn, key)) = &kd.igtk {
-            if key.len() != 16 {
-                return Err(Ignored::KeyData);
-            }
             out.push(Action::SetIgtk { idx: *idx, key: key.clone(), ipn: *ipn });
         }
         if let Some(b) = kd.transition_disable {
@@ -267,6 +269,11 @@ impl Supplicant {
         if self.cfg.pmf && kd.igtk.is_none() {
             return Err(Ignored::NoIgtk);
         }
+        if let Some((_, _, key)) = &kd.igtk {
+            if key.len() != 16 {
+                return Err(Ignored::KeyData);
+            }
+        }
         self.replay = Some(k.replay);
         let info = self.version() | info::MIC | info::SECURE;
         let reply = self.signed(&ptk.kck, k.version, info, k.replay, &[0; 32], &[]);
@@ -274,11 +281,53 @@ impl Supplicant {
         rsc.copy_from_slice(&k.rsc[..6]);
         let mut out = vec![Action::Send(reply), Action::SetGtk { idx: *gidx, key: gtk.clone(), rsc }];
         if let Some((idx, ipn, key)) = &kd.igtk {
-            if key.len() != 16 {
-                return Err(Ignored::KeyData);
-            }
             out.push(Action::SetIgtk { idx: *idx, key: key.clone(), ipn: *ipn });
         }
         Ok(out)
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn replay_counter_strictly_monotonic() {
+        let cfg = Config {
+            akm: Akm::PskSha256,
+            pmk: Pmk([0u8; 32]),
+            aa: [0; 6],
+            spa: [0; 6],
+            own_rsne: Vec::new(),
+            ap_rsne: Vec::new(),
+            own_rsnxe: None,
+            ap_rsnxe: None,
+            pmf: false,
+        };
+        let mut s = Supplicant::new(cfg, [0; 32]);
+        let r0: u64 = kani::any();
+        assert!(s.replay_ok(r0));
+        s.replay = Some(r0);
+        let r1: u64 = kani::any();
+        assert_eq!(s.replay_ok(r1), r1 > r0);
+        assert!(!s.replay_ok(0));
+    }
+
+    #[kani::proof]
+    fn akm_suite_and_descriptor_version_validation() {
+        let suite: u32 = kani::any();
+        match Akm::from_suite(suite) {
+            Some(akm) => {
+                assert_eq!(akm.suite(), suite);
+                let v = akm.key_version();
+                assert!(matches!(v, 0 | 2 | 3));
+            }
+            None => {
+                assert!(!matches!(
+                    suite,
+                    0x000f_ac01 | 0x000f_ac02 | 0x000f_ac05 | 0x000f_ac06 | 0x000f_ac08
+                ));
+            }
+        }
     }
 }

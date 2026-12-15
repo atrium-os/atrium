@@ -118,3 +118,19 @@ pub fn arp_for_test(op: u16, sha: [u8; 6], spa: Ipv4Addr, tpa: Ipv4Addr) -> Vec<
     f.extend_from_slice(&tpa.octets());
     f
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn arp_frame_bounds() {
+        let buf: [u8; 42] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Some(arp) = arp_from_frame(&buf[..len]) {
+            assert!(len >= 14 + 28);
+            assert!(arp.op == 1 || arp.op == 2);
+        }
+    }
+}

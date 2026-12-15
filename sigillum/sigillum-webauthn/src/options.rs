@@ -269,3 +269,41 @@ mod tests {
         assert_eq!(RequestOptions::from_json(&many), Err(DomError::Type));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn prove_options_display_and_timeout_and_uv_bounds() {
+        let t: Option<u64> = kani::any();
+        let clamped = timeout(t);
+        match t {
+            None => assert_eq!(clamped, 0),
+            Some(v) if v >= u32::MAX as u64 => assert_eq!(clamped, u32::MAX),
+            Some(v) => assert_eq!(clamped as u64, v),
+        }
+
+        let s_kind: u8 = kani::any::<u8>() % 4;
+        let u = match s_kind {
+            0 => uv(Some("required")),
+            1 => uv(Some("discouraged")),
+            2 => uv(Some("preferred")),
+            _ => uv(Some("unknown")),
+        };
+        assert_eq!(u == Uv::Required, s_kind == 0);
+        assert_eq!(u == Uv::Discouraged, s_kind == 1);
+        assert_eq!(u == Uv::Preferred, s_kind >= 2);
+
+        let long_ascii = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let d1 = display(long_ascii);
+        assert_eq!(d1.len(), 64);
+        assert!(d1.is_char_boundary(d1.len()));
+
+        let multi = "ééééééééééééééééééééééééééééééééé"; // 33 * 2 = 66 bytes
+        let d2 = display(multi);
+        assert!(d2.len() <= 64);
+        assert!(d2.is_char_boundary(d2.len()));
+    }
+}

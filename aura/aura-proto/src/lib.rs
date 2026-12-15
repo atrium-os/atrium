@@ -195,15 +195,17 @@ impl<'a, T: Item> List<'a, T> {
     /// Encodes `items` as a list into `out` and returns it borrowed from
     /// `out`, for building messages.
     pub fn build(items: &[T], out: &'a mut [u8]) -> Result<List<'a, T>, Error> {
-        let n = items.len() * T::SIZE;
+        let n = items.len().checked_mul(T::SIZE).ok_or(Error::BufTooSmall)?;
         if out.len() < n {
             return Err(Error::BufTooSmall);
         }
-        let mut w = Wr::new(&mut out[..n]);
-        for it in items {
-            it.write(&mut w)?;
+        {
+            let mut w = Wr::new(&mut out[..n]);
+            for it in items {
+                it.write(&mut w)?;
+            }
         }
-        Ok(List { raw: &out[..n], _t: core::marker::PhantomData })
+        List::from_raw(&out[..n]).ok_or(Error::BadValue)
     }
 }
 
@@ -1143,3 +1145,188 @@ fn encode_body(m: &Msg<'_>, w: &mut Wr<'_>) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_dir() -> Direction {
+        match kani::any::<u8>() % 4 {
+            0 => Direction::MlmeToKernel,
+            1 => Direction::KeysToKernel,
+            2 => Direction::KernelToMlme,
+            _ => Direction::KernelToKeys,
+        }
+    }
+
+    #[kani::proof]
+    fn header_decode_bounded() {
+        let buf: [u8; 20] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Ok(h) = Header::decode(&buf[..len]) {
+            assert!(len >= HEADER_LEN);
+            assert!(h.len as usize <= MAX_BODY);
+        }
+    }
+
+    #[kani::proof]
+    fn check_mgmt_bounds_and_subtype() {
+        let buf: [u8; 32] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        match check_mgmt(&buf[..len]) {
+            Ok(subtype) => {
+                assert!(len >= MIN_MGMT_FRAME && len <= MAX_MGMT_FRAME);
+                assert!(subtype < 16);
+                assert_eq!(buf[0] & 0x0f, 0);
+                // Beacons (8) and AP responses (1, 3, 5, 9) are never TX-permitted.
+                if matches!(subtype, 1 | 3 | 5 | 8 | 9) {
+                    assert!(!mgmt_tx_allowed(subtype));
+                }
+            }
+            Err(e) => {
+                assert_eq!(e, Error::BadValue);
+                assert!(len < MIN_MGMT_FRAME || (buf[0] & 0x0f) != 0);
+            }
+        }
+        // Upper bound check above MAX_MGMT_FRAME.
+        let over = [0x80u8; MAX_MGMT_FRAME + 1];
+        assert_eq!(check_mgmt(&over), Err(Error::BadValue));
+    }
+
+    #[kani::proof]
+    fn tx_mgmt_and_mgmt_rx_decode_body_bounds() {
+        let buf: [u8; 40] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let mut r_tx = Rd::new(&buf[..len]);
+        if let Ok(Msg::TxMgmt { freq, frame }) = decode_body(kind::TX_MGMT, &mut r_tx) {
+            assert!(freq_valid(freq));
+            assert!(frame.len() >= MIN_MGMT_FRAME && frame.len() <= MAX_MGMT_FRAME);
+            assert!(mgmt_tx_allowed(check_mgmt(frame).unwrap()));
+        }
+        let mut r_rx = Rd::new(&buf[..len]);
+        if let Ok(Msg::MgmtRx { freq, flags, frame, .. }) = decode_body(kind::MGMT_RX, &mut r_rx) {
+            assert!(freq_valid(freq));
+            assert_eq!(flags & !rx_flags::ALL, 0);
+            assert!(frame.len() >= MIN_MGMT_FRAME && frame.len() <= MAX_MGMT_FRAME);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn decode_direction_and_length_gate() {
+        let dir = any_dir();
+        let k: u16 = match kani::any::<u8>() % 5 {
+            0 => kind::GET_CAPS,
+            1 => kind::SET_KEY,
+            2 => kind::CAPS,
+            3 => kind::EAPOL_RX,
+            _ => 0x7777,
+        };
+        if is_known(k) {
+            let mut n = 0usize;
+            for d in [Direction::MlmeToKernel, Direction::KeysToKernel, Direction::KernelToMlme, Direction::KernelToKeys] {
+                if permitted(k, d) {
+                    n += 1;
+                }
+            }
+            assert_eq!(n, 1);
+        }
+        // Verify decode direction/length enforcement without lowering all 23 body decoders.
+        let mut buf = [0u8; HEADER_LEN];
+        buf[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        buf[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        buf[6..8].copy_from_slice(&kind::GET_CAPS.to_le_bytes());
+        let res = decode(&buf, dir);
+        if permitted(kind::GET_CAPS, dir) {
+            assert!(matches!(res, Ok((_, Msg::GetCaps))));
+        } else {
+            assert_eq!(res, Err(Error::NotPermitted));
+        }
+        buf[6..8].copy_from_slice(&0x7777u16.to_le_bytes());
+        assert_eq!(decode(&buf, Direction::MlmeToKernel), Err(Error::UnknownKind(0x7777)));
+        buf[6..8].copy_from_slice(&kind::GET_CAPS.to_le_bytes());
+        buf[12] = 1;
+        assert_eq!(decode(&buf, Direction::MlmeToKernel), Err(Error::Short));
+    }
+
+    #[kani::proof]
+    fn list_build_freq_validates_items() {
+        let f: u16 = kani::any();
+        let mut buf = [0u8; 4];
+        match List::build(&[Freq(f)], &mut buf) {
+            Ok(list) => {
+                assert!(freq_valid(f));
+                assert_eq!(list.len(), 1);
+                assert_eq!(list.iter().next(), Some(Freq(f)));
+            }
+            Err(Error::BadValue) => assert!(!freq_valid(f)),
+            Err(_) => unreachable!(),
+        }
+    }
+
+    #[kani::proof]
+    fn ssid_read_and_new_bounds() {
+        let b0: u8 = kani::any();
+        let s = Ssid::new(&[b0]).unwrap();
+        assert_eq!(s.as_bytes(), &[b0]);
+        assert_eq!(Ssid::new(&[0u8; SSID_MAX + 1]), Err(Error::BadValue));
+
+        let mut buf = [0u8; 33];
+        buf[0] = 31;
+        buf[32] = kani::any();
+        match Ssid::read(&mut Rd::new(&buf)) {
+            Ok(got) => {
+                assert_eq!(buf[32], 0);
+                assert_eq!(got.len, 31);
+            }
+            Err(Error::BadValue) => assert_ne!(buf[32], 0),
+            Err(_) => unreachable!(),
+        }
+        buf[0] = 33;
+        assert_eq!(Ssid::read(&mut Rd::new(&buf)), Err(Error::BadValue));
+    }
+
+    #[kani::proof]
+    fn ack_and_del_key_roundtrip() {
+        let seq: u32 = kani::any();
+        let status: i32 = kani::any();
+        let mut out = [0u8; 20];
+        let msg = Msg::Ack { status };
+        let (head, body) = out.split_at_mut(HEADER_LEN);
+        let mut w = Wr::new(body);
+        encode_body(&msg, &mut w).unwrap();
+        let n = w.pos();
+        Header { kind: msg.kind(), seq, len: n as u32 }.encode(&mut Wr::new(head)).unwrap();
+        let h = Header::decode(&out[..HEADER_LEN + n]).unwrap();
+        let back = decode_body(h.kind, &mut Rd::new(&out[HEADER_LEN..HEADER_LEN + n])).unwrap();
+        assert_eq!(h.seq, seq);
+        assert_eq!(back, msg);
+
+        let kind = match kani::any::<u8>() % 4 {
+            0 => KeyKind::Pairwise,
+            1 => KeyKind::Group,
+            2 => KeyKind::Igtk,
+            _ => KeyKind::Bigtk,
+        };
+        let idx: u8 = kani::any();
+        let addr: Mac = kani::any();
+        let del = Msg::DelKey { kind, idx, addr };
+        let mut out2 = [0u8; 24];
+        let (head2, body2) = out2.split_at_mut(HEADER_LEN);
+        let mut w2 = Wr::new(body2);
+        encode_body(&del, &mut w2).unwrap();
+        let n2 = w2.pos();
+        Header { kind: del.kind(), seq, len: n2 as u32 }.encode(&mut Wr::new(head2)).unwrap();
+        match decode_body(kind::DEL_KEY, &mut Rd::new(&out2[HEADER_LEN..HEADER_LEN + n2])) {
+            Ok(back2) => {
+                assert!(kind.idx_ok(idx));
+                assert_eq!(back2, del);
+            }
+            Err(Error::BadValue) => assert!(!kind.idx_ok(idx)),
+            Err(_) => unreachable!(),
+        }
+    }
+}

@@ -18,7 +18,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use crate::downstream::DownstreamSink;
-use crate::identity::{is_protected_s1, JailInstanceInfo};
+use crate::identity::is_protected_s1_name;
 use crate::proto::{
     valid_jail_ref, ActivationSource, FocusLease, JailRef, LeaseProfile,
 };
@@ -145,19 +145,7 @@ fn clamp_ttl_ms(ttl_ms: u64) -> u32 {
 }
 
 fn is_protected_jail_name(name: &str) -> bool {
-    let probe = JailInstanceInfo {
-        uid: 0,
-        owner: String::new(),
-        app_id: String::new(),
-        persona: None,
-        jail_name: name.to_string(),
-        jail_gen: 1,
-        worker_jails: Vec::new(),
-        tier_s1: false,
-        batch_worker: false,
-        interactive_realtime: false,
-    };
-    is_protected_s1(&probe)
+    is_protected_s1_name(name)
 }
 
 /// Abstract backend for `/dev/laminar-ctl` `cdevpriv` ioctls and sysctl reads.

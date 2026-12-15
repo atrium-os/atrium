@@ -189,14 +189,97 @@ fn transports(c: AuthenticatorClass) -> Vec<&'static str> {
     }]
 }
 
-/// The checks every reply's authenticator data must pass.
-fn check(auth_data: &[u8], rp_id: &str, uv: Uv) -> Result<AuthData, DomError> {
-    let ad = AuthData::parse(auth_data).map_err(|_| DomError::NotAllowed)?;
-    let want: [u8; 32] = Sha256::digest(rp_id.as_bytes()).into();
-    if ad.rp_id_hash != want || ad.flags & flags::UP == 0 {
+/// Validate the 37-byte authenticator data header (`rpIdHash[32] | flags | signCount[4]`).
+pub(crate) fn check_auth_data_header(auth_data: &[u8], want_rp_id_hash: &[u8; 32], uv: Uv) -> Result<(u8, u32), DomError> {
+    if auth_data.len() < 37 {
         return Err(DomError::NotAllowed);
     }
-    if uv == Uv::Required && ad.flags & flags::UV == 0 {
+    for chunk in 0..4 {
+        let off = chunk * 8;
+        let a = u64::from_ne_bytes([
+            auth_data[off],
+            auth_data[off + 1],
+            auth_data[off + 2],
+            auth_data[off + 3],
+            auth_data[off + 4],
+            auth_data[off + 5],
+            auth_data[off + 6],
+            auth_data[off + 7],
+        ]);
+        let b = u64::from_ne_bytes([
+            want_rp_id_hash[off],
+            want_rp_id_hash[off + 1],
+            want_rp_id_hash[off + 2],
+            want_rp_id_hash[off + 3],
+            want_rp_id_hash[off + 4],
+            want_rp_id_hash[off + 5],
+            want_rp_id_hash[off + 6],
+            want_rp_id_hash[off + 7],
+        ]);
+        if a != b {
+            return Err(DomError::NotAllowed);
+        }
+    }
+    let fl = auth_data[32];
+    if fl & flags::UP == 0 {
+        return Err(DomError::NotAllowed);
+    }
+    if uv == Uv::Required && fl & flags::UV == 0 {
+        return Err(DomError::NotAllowed);
+    }
+    let sign_count = u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
+    Ok((fl, sign_count))
+}
+
+/// The checks every reply's authenticator data must pass against an expected RP ID hash.
+pub(crate) fn check_auth_data_with_hash(auth_data: &[u8], want_rp_id_hash: &[u8; 32], uv: Uv) -> Result<AuthData, DomError> {
+    check_auth_data_header(auth_data, want_rp_id_hash, uv)?;
+    AuthData::parse(auth_data).map_err(|_| DomError::NotAllowed)
+}
+
+/// The checks every reply's authenticator data must pass.
+fn check(auth_data: &[u8], rp_id: &str, uv: Uv) -> Result<AuthData, DomError> {
+    let want: [u8; 32] = Sha256::digest(rp_id.as_bytes()).into();
+    check_auth_data_with_hash(auth_data, &want, uv)
+}
+
+/// Fail-closed validation of an assertion reply's header and credential/signature fields.
+pub(crate) fn verify_assertion_header_fields(
+    auth_data: &[u8],
+    want_rp_id_hash: &[u8; 32],
+    uv: Uv,
+    allow: &[Vec<u8>],
+    cred_id: &[u8],
+    signature: &[u8],
+    user_handle: Option<&[u8]>,
+) -> Result<(u8, u32), DomError> {
+    let (fl, sign_count) = check_auth_data_header(auth_data, want_rp_id_hash, uv)?;
+    if fl & flags::AT != 0 || cred_id.is_empty() || signature.is_empty() {
+        return Err(DomError::NotAllowed);
+    }
+    if !allow.is_empty() && !allow.iter().any(|c| c.as_slice() == cred_id) {
+        return Err(DomError::NotAllowed);
+    }
+    // A discoverable credential (empty allow list) must name its user.
+    if allow.is_empty() && user_handle.is_none_or(|h| h.is_empty()) {
+        return Err(DomError::NotAllowed);
+    }
+    Ok((fl, sign_count))
+}
+
+/// Fail-closed validation of an assertion reply's fields.
+pub(crate) fn verify_assertion_fields(
+    auth_data: &[u8],
+    want_rp_id_hash: &[u8; 32],
+    uv: Uv,
+    allow: &[Vec<u8>],
+    cred_id: &[u8],
+    signature: &[u8],
+    user_handle: Option<&[u8]>,
+) -> Result<AuthData, DomError> {
+    verify_assertion_header_fields(auth_data, want_rp_id_hash, uv, allow, cred_id, signature, user_handle)?;
+    let ad = AuthData::parse(auth_data).map_err(|_| DomError::NotAllowed)?;
+    if ad.attested.is_some() {
         return Err(DomError::NotAllowed);
     }
     Ok(ad)
@@ -293,14 +376,8 @@ pub fn get(t: &mut impl Transport, origin: &Origin, top_origin: Option<&Origin>,
         Reply::Refused { ceremony: c, reason } if c == ceremony => return Err(refusal(reason)),
         _ => return Err(DomError::NotAllowed),
     };
-    check(&auth_data, &rp_id, o.uv)?;
-    if !o.allow.is_empty() && !o.allow.contains(&cred_id) {
-        return Err(DomError::NotAllowed);
-    }
-    // A discoverable credential (empty allow list) must name its user.
-    if o.allow.is_empty() && user_handle.as_ref().is_none_or(|h| h.is_empty()) {
-        return Err(DomError::NotAllowed);
-    }
+    let want: [u8; 32] = Sha256::digest(rp_id.as_bytes()).into();
+    verify_assertion_fields(&auth_data, &want, o.uv, &o.allow, &cred_id, &signature, user_handle.as_deref())?;
     Ok(Authentication {
         id: b64url(&cred_id),
         raw_id: b64url(&cred_id),
@@ -314,4 +391,143 @@ pub fn get(t: &mut impl Transport, origin: &Origin, top_origin: Option<&Origin>,
         },
         client_extension_results: Empty {},
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::RequestOptions;
+
+    struct StubTransport(Reply);
+    impl Transport for StubTransport {
+        fn next_ceremony(&mut self) -> CeremonyId {
+            1
+        }
+        fn ask(&mut self, _: &Request) -> io::Result<Reply> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn get_rejects_attested_flag_empty_cred_id_and_empty_signature() {
+        let origin = Origin::parse("https://example.com").unwrap();
+        let req = RequestOptions::from_json(r#"{"challenge":"AQID","rpId":"example.com","userVerification":"preferred"}"#).unwrap();
+
+        let mut ad_at = Sha256::digest(b"example.com").to_vec();
+        ad_at.push(flags::UP | flags::AT);
+        ad_at.extend_from_slice(&1u32.to_be_bytes());
+        ad_at.extend_from_slice(&[0u8; 16]); // aaguid
+        ad_at.extend_from_slice(&3u16.to_be_bytes());
+        ad_at.extend_from_slice(&[1, 2, 3]); // cred_id
+        ad_at.extend_from_slice(&sigillum_cbor::encode(&CoseKey::Ed25519 { x: [7; 32] }.to_value()));
+
+        let mut t1 = StubTransport(Reply::Asserted {
+            ceremony: 1,
+            cred_id: vec![1, 2, 3],
+            auth_data: ad_at,
+            signature: vec![1, 2],
+            user_handle: Some(vec![9]),
+            authenticator: AuthenticatorClass::Usb,
+        });
+        assert_eq!(get(&mut t1, &origin, None, &req).unwrap_err(), DomError::NotAllowed);
+
+        let mut ad_ok = Sha256::digest(b"example.com").to_vec();
+        ad_ok.push(flags::UP);
+        ad_ok.extend_from_slice(&1u32.to_be_bytes());
+
+        let mut t2 = StubTransport(Reply::Asserted {
+            ceremony: 1,
+            cred_id: vec![],
+            auth_data: ad_ok.clone(),
+            signature: vec![1, 2],
+            user_handle: Some(vec![9]),
+            authenticator: AuthenticatorClass::Usb,
+        });
+        assert_eq!(get(&mut t2, &origin, None, &req).unwrap_err(), DomError::NotAllowed);
+
+        let mut t3 = StubTransport(Reply::Asserted {
+            ceremony: 1,
+            cred_id: vec![1, 2, 3],
+            auth_data: ad_ok,
+            signature: vec![],
+            user_handle: Some(vec![9]),
+            authenticator: AuthenticatorClass::Usb,
+        });
+        assert_eq!(get(&mut t3, &origin, None, &req).unwrap_err(), DomError::NotAllowed);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_auth_data_flags_and_sign_count_validation() {
+        let want_hash: [u8; 32] = [0x11; 32];
+        let rp_match: bool = kani::any();
+        let up: bool = kani::any();
+        let uv_bit: bool = kani::any();
+        let sign_count: u32 = kani::any();
+        let uv_req = match kani::any::<u8>() % 3 {
+            0 => Uv::Required,
+            1 => Uv::Preferred,
+            _ => Uv::Discouraged,
+        };
+
+        let mut ad_bytes = [0u8; 37];
+        ad_bytes[..32].copy_from_slice(&want_hash);
+        if !rp_match {
+            ad_bytes[0] ^= 0xff;
+        }
+        let mut fl = 0u8;
+        if up {
+            fl |= flags::UP;
+        }
+        if uv_bit {
+            fl |= flags::UV;
+        }
+        ad_bytes[32] = fl;
+        ad_bytes[33..37].copy_from_slice(&sign_count.to_be_bytes());
+
+        let res = check_auth_data_header(&ad_bytes, &want_hash, uv_req);
+        let should_ok = rp_match && up && (uv_req != Uv::Required || uv_bit);
+        assert_eq!(res.is_ok(), should_ok);
+        if let Ok((got_fl, got_cnt)) = res {
+            assert_eq!(got_cnt, sign_count);
+            assert_eq!(got_fl, fl);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_verify_assertion_fields_fail_closed() {
+        let want_hash: [u8; 32] = [0x22; 32];
+        let mut ad_bytes = [0u8; 37];
+        ad_bytes[..32].copy_from_slice(&want_hash);
+        let has_at: bool = kani::any();
+        ad_bytes[32] = flags::UP | flags::UV | if has_at { flags::AT } else { 0 };
+        ad_bytes[33..37].copy_from_slice(&7u32.to_be_bytes());
+
+        let empty_cred: bool = kani::any();
+        let empty_sig: bool = kani::any();
+        let has_allow: bool = kani::any();
+        let allow_match: bool = kani::any();
+        let has_uh: bool = kani::any();
+
+        let cred_id = if empty_cred { &[][..] } else { &[1u8, 2][..] };
+        let sig = if empty_sig { &[][..] } else { &[3u8][..] };
+        let allow = if !has_allow {
+            Vec::new()
+        } else if allow_match {
+            vec![vec![1u8, 2]]
+        } else {
+            vec![vec![9u8, 9]]
+        };
+        let uh = if has_uh { Some(&[4u8][..]) } else { None };
+
+        let res = verify_assertion_header_fields(&ad_bytes, &want_hash, Uv::Required, &allow, cred_id, sig, uh);
+        let expect_ok = !has_at && !empty_cred && !empty_sig && (!has_allow || allow_match) && (has_allow || has_uh);
+        assert_eq!(res.is_ok(), expect_ok);
+    }
 }

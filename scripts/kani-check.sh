@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 100
+    gate_begin kani 138
 else
     RUN_VAAHANA=1
-    gate_begin kani 102
+    gate_begin kani 140
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -46,7 +46,7 @@ run_kani_crate() {
 
     echo "== cargo kani: $name ($manifest)"
     log="$WORK/$name.log"
-    if (cd "$WORK" && cargo kani -j --output-format=terse --manifest-path "$manifest" "$@" >"$log" 2>&1); then
+    if (cd "$WORK" && cargo kani -j "${KANI_JOBS:-2}" --output-format=terse --manifest-path "$manifest" "$@" >"$log" 2>&1); then
         ok "$name exited 0"
     else
         cat "$log"
@@ -325,5 +325,101 @@ run_kani_crate \
     "nuntius" \
     "$ROOT/nuntius/Cargo.toml" \
     8
+
+run_kani_crate \
+    "sigillum-cbor" \
+    "$ROOT/sigillum/sigillum-cbor/Cargo.toml" \
+    1
+
+run_kani_crate \
+    "sigillum-ctap" \
+    "$ROOT/sigillum/sigillum-ctap/Cargo.toml" \
+    10
+
+run_kani_crate \
+    "sigillum-ccid" \
+    "$ROOT/sigillum/sigillum-ccid/Cargo.toml" \
+    7
+
+run_kani_crate \
+    "sigillum-webauthn" \
+    "$ROOT/sigillum/sigillum-webauthn/Cargo.toml" \
+    9
+
+run_kani_crate \
+    "sigillum-proto" \
+    "$ROOT/sigillum/sigillum-proto/Cargo.toml" \
+    9
+
+run_kani_crate \
+    "aura-proto" \
+    "$ROOT/aura/aura-proto/Cargo.toml" \
+    7
+
+run_kani_crate \
+    "aura-rsn" \
+    "$ROOT/aura/aura-rsn/Cargo.toml" \
+    5
+
+run_kani_crate \
+    "aura-ipc" \
+    "$ROOT/aura/aura-ipc/Cargo.toml" \
+    4
+
+run_kani_crate \
+    "net-proto" \
+    "$ROOT/atrium-net/net-proto/Cargo.toml" \
+    10
+
+run_kani_crate \
+    "atrium-mdns" \
+    "$ROOT/atrium-net/atrium-mdns/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "atrium-lease" \
+    "$ROOT/atrium-net/atrium-lease/Cargo.toml" \
+    2 \
+    --lib
+
+run_kani_crate \
+    "peregrinus-wire" \
+    "$ROOT/peregrinus/peregrinus-wire/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "peregrinus-input" \
+    "$ROOT/peregrinus/peregrinus-input/Cargo.toml" \
+    8
+
+run_kani_crate \
+    "fenestra-link" \
+    "$ROOT/fenestra-link/Cargo.toml" \
+    4
+
+run_kani_crate \
+    "atrium-fde" \
+    "$ROOT/atrium-fde/Cargo.toml" \
+    3
+
+run_kani_crate \
+    "moderamen" \
+    "$ROOT/moderamen/Cargo.toml" \
+    7
+
+run_kani_crate \
+    "atrium-volumes" \
+    "$ROOT/portcullis/atrium-volumes/Cargo.toml" \
+    6
+
+run_kani_crate \
+    "portcullis-ipc" \
+    "$ROOT/portcullis/portcullis-ipc/Cargo.toml" \
+    4
+
+run_kani_crate \
+    "portcullis-mounts" \
+    "$ROOT/portcullis/portcullis-mounts/Cargo.toml" \
+    4
 
 gate_end

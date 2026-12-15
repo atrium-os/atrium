@@ -9,3 +9,6 @@ license.workspace = true
 net-proto = { path = "../net-proto" }
 aura-ipc = { path = "../../aura/aura-ipc" }
 libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

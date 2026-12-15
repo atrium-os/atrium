@@ -123,16 +123,22 @@ fn list<'a>(l: &'a Line, k: &str) -> impl Iterator<Item = &'a str> {
 /// Names a tunnel may never take over (§5.2): the host's own and the local
 /// link's.
 pub fn reserved_domain(d: &str) -> bool {
-    let d = d.trim_end_matches('.');
+    let d = d.strip_suffix('.').unwrap_or(d);
     ["localhost", "local", "atrium", "home.arpa", "in-addr.arpa", "ip6.arpa"]
         .iter()
-        .any(|r| d == *r || d.ends_with(&format!(".{r}")))
+        .any(|r| d == *r || d.strip_suffix(r).is_some_and(|p| p.ends_with('.')))
 }
 
 pub fn valid_domain(d: &str) -> bool {
     !d.is_empty()
         && d.len() <= 253
-        && d.split('.').all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+        && d.as_bytes().split(|&b| b == b'.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l[0] != b'-'
+                && l[l.len() - 1] != b'-'
+                && l.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        })
 }
 
 impl Tunnel {
@@ -228,6 +234,9 @@ pub fn check_tunnel(t: &mut Tunnel, host: &HostView) -> Result<(), TunnelRefused
     for a in &t.addrs {
         if !(8..=32).contains(&a.prefix) || !ordinary_unicast(a.addr) {
             return Err(TunnelRefused::Address);
+        }
+        if FORBIDDEN.iter().any(|&(n, p)| a.overlaps(&Net4 { addr: n, prefix: p })) {
+            return Err(TunnelRefused::Overlap);
         }
         // Not one of this host's other networks: a tunnel address inside
         // the LAN's subnet would take the LAN's traffic.
@@ -592,5 +601,87 @@ mod tests {
         // AnyConnect's engine: TCP to the gateway.
         let ac = AnchorTunnel { iface: "tun4", gateway: Ipv4Addr::new(198, 51, 100, 52), port: 443, tcp: true, gp_esp: false, full: false, block: false, rdr: None };
         assert!(render_anchor(&[ac], Some("vtnet1")).contains("pass out quick on vtnet1 inet proto tcp from any to 198.51.100.52 port 443 tagged CRYPTA_OUTER keep state"));
+    }
+
+    #[test]
+    fn tunnel_addr_overlapping_app_net_is_refused() {
+        let mut t = tunnel();
+        t.addrs = vec![Net4::parse("100.65.0.2/10").unwrap()];
+        assert_eq!(check_tunnel(&mut t, &host()), Err(TunnelRefused::Overlap));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn check_tunnel_fail_closed_and_mtu_clamped() {
+        let addr = Net4 { addr: Ipv4Addr::from(kani::any::<[u8; 4]>()), prefix: kani::any() };
+        let inc = Net4 { addr: Ipv4Addr::from(kani::any::<[u8; 4]>()), prefix: kani::any() };
+        let gw = Ipv4Addr::from(kani::any::<[u8; 4]>());
+        let port: u16 = kani::any();
+        let mtu: u16 = kani::any();
+        let full: bool = kani::any();
+        let block: bool = kani::any();
+        let mut t = Tunnel {
+            addrs: vec![addr],
+            mtu,
+            includes: vec![inc],
+            full,
+            dns: Vec::new(),
+            domains: Vec::new(),
+            insecure: false,
+            gateway: gw,
+            port,
+            tcp: false,
+            gp_esp: false,
+            block,
+            scoped: false,
+        };
+        let other = (Ipv4Addr::new(10, 88, 0, 50), 24);
+        let host = HostView { others: vec![other] };
+        let res = check_tunnel(&mut t, &host);
+        assert!((TUN_MTU_MIN..=TUN_MTU_MAX).contains(&t.mtu));
+        if res.is_ok() {
+            assert!((8..=32).contains(&addr.prefix));
+            assert!(ordinary_unicast(addr.addr));
+            assert!(!addr.overlaps(&Net4 { addr: APP_NET.0, prefix: APP_NET.1 }));
+            assert!(!addr.overlaps(&Net4 { addr: other.0, prefix: other.1 }));
+            assert!(inc.prefix != 0);
+            assert!(!inc.overlaps(&Net4 { addr: APP_NET.0, prefix: APP_NET.1 }));
+            assert!(!inc.overlaps(&Net4 { addr: Ipv4Addr::new(127, 0, 0, 0), prefix: 8 }));
+            assert!(ordinary_unicast(gw) && port != 0);
+            assert!(!addr.contains(gw) && !inc.contains(gw));
+            assert!(!block || full);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn domain_validation_rejects_uppercase_and_hyphens() {
+        let b0: u8 = kani::any();
+        let b1: u8 = kani::any();
+        kani::assume(b0 < 0x80 && b1 < 0x80);
+        let buf = [b0, b'.', b1];
+        // SAFETY: every byte in buf is ASCII (< 0x80).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf) };
+        if valid_domain(s) {
+            assert!(b0 != b'-' && b1 != b'-');
+            assert!(b0.is_ascii_lowercase() || b0.is_ascii_digit());
+            assert!(b1.is_ascii_lowercase() || b1.is_ascii_digit());
+        }
+        assert!(!valid_domain(""));
+        assert!(!valid_domain("A.b"));
+    }
+
+    #[kani::proof]
+    fn reserved_domains_always_refused() {
+        assert!(reserved_domain("local"));
+        assert!(reserved_domain("a.local"));
+        assert!(reserved_domain("localhost."));
+        assert!(reserved_domain("x.atrium"));
+        assert!(reserved_domain("sub.home.arpa"));
+        assert!(!reserved_domain("corp.example"));
     }
 }

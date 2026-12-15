@@ -19,8 +19,8 @@ use crate::ffi;
 use crate::plugin::plugin_for;
 use crate::policy::Policy;
 use crate::protocol::{
-    self, BackendInfo, DestroyRequest, ProvisionRequest, Request, Response,
-    VolumeKind, VolumeRecord as ProtoVolumeRecord,
+    self, validate_destroy_request, validate_provision_request, BackendInfo, DestroyRequest,
+    ProvisionRequest, Request, Response, VolumeKind, VolumeRecord as ProtoVolumeRecord,
 };
 use crate::arca::Arcad;
 use crate::groups::Groups;
@@ -121,7 +121,7 @@ fn serve_request(
     send(stream, &resp)
 }
 
-fn dispatch(
+pub fn dispatch(
     req:        Request,
     policy:     &Policy,
     state:      &mut State,
@@ -181,6 +181,8 @@ fn handle_provision(
     state:      &mut State,
     state_path: &Path,
 ) -> Result<Response, VolumesError> {
+    validate_provision_request(req)?;
+
     /* Tmpfs short-circuits — no persistent state, no plugin. */
     if let VolumeKind::Tmpfs = req.volume.kind {
         let host_path = format!("tmpfs::{}/{}", req.jail_name, req.volume.name);
@@ -246,6 +248,7 @@ fn handle_destroy(
     state:      &mut State,
     state_path: &Path,
 ) -> Result<Response, VolumesError> {
+    validate_destroy_request(req)?;
     if !req.really_yes {
         return Err(VolumesError::PolicyViolation {
             rule:   "destroy.requires_really_yes",

@@ -13,3 +13,6 @@ path = "src/lib.rs"
 [dependencies]
 portcullis-jail = { path = "../portcullis-jail" }
 libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -117,3 +117,45 @@ mod tests {
         assert!(parse_authentication(&[1, 0, 0, 0, 1]).is_err());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_u2f_split_and_auth_bounds() {
+        let buf: [u8; 88] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let sp = split(&buf[..len]);
+        assert_eq!(sp.is_ok(), len >= 2);
+        if let Ok((body, sw)) = sp {
+            assert_eq!(body.len(), len - 2);
+            assert_eq!(sw, u16::from_be_bytes([buf[len - 2], buf[len - 1]]));
+        }
+
+        let auth = parse_authentication(&buf[..len]);
+        assert_eq!(auth.is_ok(), (6..=85).contains(&len));
+        if let Ok(a) = auth {
+            assert_eq!(a.up, buf[0]);
+            assert_eq!(a.signature.len(), len - 5);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_u2f_registration_bounds() {
+        let buf: [u8; 72] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Ok(reg) = parse_registration(&buf[..len]) {
+            assert!(len >= 67);
+            assert_eq!(buf[0], 0x05);
+            assert_eq!(buf[1], 0x04);
+            assert!(!reg.key_handle.is_empty());
+            assert!(67 + reg.key_handle.len() <= len);
+        }
+    }
+}

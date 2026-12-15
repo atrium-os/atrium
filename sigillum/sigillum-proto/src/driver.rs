@@ -242,50 +242,102 @@ pub enum FromDriver {
 }
 
 impl FromDriver {
+    pub(crate) fn check_hello_caps(name_len: usize) -> Result<(), &'static str> {
+        if name_len > cap::NAME { Err("name") } else { Ok(()) }
+    }
+
+    pub(crate) fn check_registered_caps(cred_id_len: usize, public_key_len: usize, auth_data_len: usize, att_obj_len: usize) -> Result<(), &'static str> {
+        if cred_id_len == 0 {
+            return Err("empty credential id");
+        }
+        if cred_id_len > cap::CRED_ID {
+            return Err("credential id");
+        }
+        if public_key_len > cap::PUBLIC_KEY {
+            return Err("public key");
+        }
+        if auth_data_len > cap::AUTH_DATA {
+            return Err("authenticator data");
+        }
+        if att_obj_len > cap::ATT_OBJ {
+            return Err("attestation object");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_asserted_caps(cred_id_len: usize, auth_data_len: usize, signature_len: usize, user_handle_len: usize) -> Result<(), &'static str> {
+        if cred_id_len == 0 {
+            return Err("empty credential id");
+        }
+        if cred_id_len > cap::CRED_ID {
+            return Err("credential id");
+        }
+        if auth_data_len > cap::AUTH_DATA {
+            return Err("authenticator data");
+        }
+        if signature_len > cap::SIGNATURE {
+            return Err("signature");
+        }
+        if user_handle_len > cap::USER_HANDLE {
+            return Err("user handle");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_signed_caps(signature_len: usize) -> Result<(), &'static str> {
+        if signature_len == 0 {
+            return Err("empty signature");
+        }
+        if signature_len > cap::SIGNATURE {
+            return Err("signature");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_cert_entry_caps(key_id_len: usize, label_len: usize, cert_len: usize) -> Result<(), &'static str> {
+        if key_id_len == 0 || cert_len == 0 {
+            return Err("empty key id or certificate");
+        }
+        if key_id_len > cap::KEY_ID {
+            return Err("key id");
+        }
+        if label_len > cap::LABEL {
+            return Err("label");
+        }
+        if cert_len > cap::CERT {
+            return Err("certificate");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_certificates_header_caps(token_label_len: usize, certs_len: usize) -> Result<(), &'static str> {
+        if token_label_len > cap::LABEL {
+            return Err("token label");
+        }
+        if certs_len > cap::CERTS {
+            return Err("too many certificates");
+        }
+        Ok(())
+    }
+
     /// Enforce §14.2's caps. A record that fails is a device fault.
     pub fn check_caps(&self) -> Result<(), &'static str> {
-        let within = |b: &[u8], max: usize, what| if b.len() > max { Err(what) } else { Ok(()) };
         match self {
-            FromDriver::Hello { name, .. } => within(name.as_bytes(), cap::NAME, "name"),
+            FromDriver::Hello { name, .. } => Self::check_hello_caps(name.len()),
             FromDriver::Registered { cred_id, public_key, auth_data, att_obj, .. } => {
-                if cred_id.is_empty() {
-                    return Err("empty credential id");
-                }
-                within(cred_id, cap::CRED_ID, "credential id")?;
-                within(public_key, cap::PUBLIC_KEY, "public key")?;
-                within(auth_data, cap::AUTH_DATA, "authenticator data")?;
-                within(att_obj, cap::ATT_OBJ, "attestation object")
+                Self::check_registered_caps(cred_id.len(), public_key.len(), auth_data.len(), att_obj.len())
             }
             FromDriver::Asserted { cred_id, auth_data, signature, user_handle, .. } => {
-                if cred_id.is_empty() {
-                    return Err("empty credential id");
-                }
-                within(cred_id, cap::CRED_ID, "credential id")?;
-                within(auth_data, cap::AUTH_DATA, "authenticator data")?;
-                within(signature, cap::SIGNATURE, "signature")?;
-                within(user_handle.as_deref().unwrap_or(&[]), cap::USER_HANDLE, "user handle")
+                Self::check_asserted_caps(cred_id.len(), auth_data.len(), signature.len(), user_handle.as_deref().unwrap_or(&[]).len())
             }
             FromDriver::Certificates { token_label, certs, .. } => {
-                within(token_label.as_bytes(), cap::LABEL, "token label")?;
-                if certs.len() > cap::CERTS {
-                    return Err("too many certificates");
-                }
+                Self::check_certificates_header_caps(token_label.len(), certs.len())?;
                 for c in certs {
-                    if c.key_id.is_empty() || c.cert.is_empty() {
-                        return Err("empty key id or certificate");
-                    }
-                    within(&c.key_id, cap::KEY_ID, "key id")?;
-                    within(c.label.as_bytes(), cap::LABEL, "label")?;
-                    within(&c.cert, cap::CERT, "certificate")?;
+                    Self::check_cert_entry_caps(c.key_id.len(), c.label.len(), c.cert.len())?;
                 }
                 Ok(())
             }
-            FromDriver::Signed { signature, .. } => {
-                if signature.is_empty() {
-                    return Err("empty signature");
-                }
-                within(signature, cap::SIGNATURE, "signature")
-            }
+            FromDriver::Signed { signature, .. } => Self::check_signed_caps(signature.len()),
             _ => Ok(()),
         }
     }

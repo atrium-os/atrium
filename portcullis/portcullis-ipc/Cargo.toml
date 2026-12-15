@@ -13,3 +13,6 @@ serde             = { version = "1", features = ["derive"] }
 serde_json        = "1"
 libc              = "0.2"
 atrium-fdpass     = { path = "../../atrium-fdpass" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

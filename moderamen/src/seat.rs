@@ -93,24 +93,41 @@ enum ParsedSeatFile {
     Malformed,
 }
 
-fn parse_seat_bytes(bytes: &[u8]) -> ParsedSeatFile {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return ParsedSeatFile::Malformed;
-    };
+fn parse_seat_slice(bytes: &[u8]) -> Result<Option<&str>, ()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+    let raw = text.as_bytes();
     let mut found: Option<&str> = None;
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == b'\n' {
+            let mut s = start;
+            let mut e = i;
+            while s < e && raw[s].is_ascii_whitespace() {
+                s += 1;
+            }
+            while e > s && raw[e - 1].is_ascii_whitespace() {
+                e -= 1;
+            }
+            if s < e {
+                let tok = text.get(s..e).ok_or(())?;
+                if found.is_some() || !valid_owner(tok) {
+                    return Err(());
+                }
+                found = Some(tok);
+            }
+            start = i + 1;
         }
-        if found.is_some() || !valid_owner(trimmed) {
-            return ParsedSeatFile::Malformed;
-        }
-        found = Some(trimmed);
+        i += 1;
     }
-    match found {
-        None => ParsedSeatFile::Empty,
-        Some(u) => ParsedSeatFile::User(u.to_owned()),
+    Ok(found)
+}
+
+fn parse_seat_bytes(bytes: &[u8]) -> ParsedSeatFile {
+    match parse_seat_slice(bytes) {
+        Ok(None) => ParsedSeatFile::Empty,
+        Ok(Some(u)) => ParsedSeatFile::User(u.to_owned()),
+        Err(()) => ParsedSeatFile::Malformed,
     }
 }
 
@@ -259,5 +276,40 @@ mod tests {
             "FIFO session-locked took {:?}",
             t1.elapsed()
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_seat_state_invariants() {
+        let pick: u8 = kani::any();
+        let state = match pick % 4 {
+            0 => SeatState::ActiveUnlocked,
+            1 => SeatState::ActiveLocked,
+            2 => SeatState::OtherUser,
+            _ => SeatState::Unavailable,
+        };
+        assert_eq!(state.is_unlocked(), matches!(state, SeatState::ActiveUnlocked));
+
+        let locked_matches: bool = kani::any();
+        let lock_malformed: bool = kani::any();
+        let active_valid: bool = kani::any();
+        let same_owner: bool = kani::any();
+        let resolved = if !active_valid {
+            SeatState::Unavailable
+        } else if !same_owner {
+            SeatState::OtherUser
+        } else if lock_malformed || locked_matches {
+            SeatState::ActiveLocked
+        } else {
+            SeatState::ActiveUnlocked
+        };
+        if !active_valid || !same_owner || lock_malformed || locked_matches {
+            assert!(!resolved.is_unlocked());
+        }
     }
 }

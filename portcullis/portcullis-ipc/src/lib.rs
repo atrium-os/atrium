@@ -1461,6 +1461,69 @@ pub const MAX_USAGE_LINE: usize = 128;
 /// data; the largest (argv lists, workspace layouts) are a few KiB.
 pub const MAX_REQUEST_LINE: usize = 1 << 20;
 
+/// The longest response line a client reads from portcullisd.
+pub const MAX_RESPONSE_LINE: usize = MAX_REQUEST_LINE;
+
+/// Maximum wire identifier token length (`app_id`, `jail_name`, `persona`, `worker`).
+pub const MAX_TOKEN_LEN: usize = 128;
+
+fn has_dotdot_bytes(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'.' && bytes[i + 1] == b'.' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Validate a bounded ASCII wire token (`[A-Za-z0-9._-]`, non-empty, no `..`, not `.`).
+pub fn valid_wire_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_TOKEN_LEN
+        && s != "."
+        && s != ".."
+        && !has_dotdot_bytes(s.as_bytes())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Validate a `WorkerJailRef` (`jail_name` valid token and `jail_gen != 0`).
+pub fn valid_jail_ref(r: &WorkerJailRef) -> bool {
+    valid_wire_token(&r.jail_name) && r.jail_gen != 0
+}
+
+/// Validate a single newline-terminated wire frame slice within `max_bytes`.
+pub fn valid_line_frame(bytes: &[u8], max_bytes: usize) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= max_bytes
+        && bytes.last() == Some(&b'\n')
+        && !bytes[..bytes.len() - 1].contains(&b'\n')
+}
+
+/// Validate a wire line read length and newline termination against `max_bytes`.
+pub fn check_wire_line_bounds(
+    n: usize,
+    ends_with_nl: bool,
+    max_bytes: usize,
+) -> Result<(), &'static str> {
+    if n == 0 {
+        return Err("eof");
+    }
+    if !ends_with_nl {
+        return Err(if n > max_bytes {
+            "frame too long"
+        } else {
+            "frame cut off by close"
+        });
+    }
+    if n > max_bytes {
+        return Err("frame too long");
+    }
+    Ok(())
+}
+
 /// Read one request line. The daemon reads from any local uid, jailed apps
 /// included, so the line is bounded: past [`MAX_REQUEST_LINE`] without a
 /// newline is an error, not more memory.
@@ -1470,9 +1533,13 @@ pub fn read_request<R: BufRead>(r: &mut R) -> io::Result<Request> {
     if n == 0 {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "client closed"));
     }
-    if line.last() != Some(&b'\n') {
-        let why = if n > MAX_REQUEST_LINE { "request frame too long" } else { "request frame cut off by close" };
-        return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+    if let Err(why) = check_wire_line_bounds(n, line.last() == Some(&b'\n'), MAX_REQUEST_LINE) {
+        let msg = if why == "frame too long" {
+            "request frame too long"
+        } else {
+            "request frame cut off by close"
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
     }
     serde_json::from_slice(line.trim_ascii_end())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData,
@@ -1501,13 +1568,22 @@ pub fn read_response_unbuffered<R: Read>(r: &mut R) -> io::Result<Response> {
 }
 
 pub fn read_response<R: Read>(r: &mut R) -> io::Result<Response> {
-    let mut br = io::BufReader::new(r);
-    let mut line = String::new();
-    let n = br.read_line(&mut line)?;
+    let br = io::BufReader::new(r);
+    let mut line = Vec::new();
+    let max_u64 = u64::try_from(MAX_RESPONSE_LINE).unwrap_or(1 << 20);
+    let n = br.take(max_u64.saturating_add(1)).read_until(b'\n', &mut line)?;
     if n == 0 {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed"));
     }
-    serde_json::from_str(line.trim_end())
+    if let Err(why) = check_wire_line_bounds(n, line.last() == Some(&b'\n'), MAX_RESPONSE_LINE) {
+        let msg = if why == "frame too long" {
+            "response frame too long"
+        } else {
+            "response frame cut off by close"
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, msg));
+    }
+    serde_json::from_slice(line.trim_ascii_end())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData,
                  format!("bad response frame: {e}")))
 }
@@ -1625,8 +1701,28 @@ mod tests {
         let mut br = io::BufReader::new(Cursor::new(buf));
         let r1 = read_request(&mut br).unwrap();
         let r2 = read_request(&mut br).unwrap();
-        matches!(r1, Request::Ping);
-        matches!(r2, Request::Reload);
+        assert!(matches!(r1, Request::Ping));
+        assert!(matches!(r2, Request::Reload));
+    }
+
+    #[test]
+    fn response_lines_are_bounded_and_require_newline() {
+        let ok = format!("{}\n", serde_json::to_string(&Response::Pong).unwrap());
+        assert!(matches!(read_response(&mut ok.as_bytes()).unwrap(), Response::Pong));
+
+        let endless = vec![b' '; MAX_RESPONSE_LINE + 4096];
+        let e = read_response(&mut &endless[..]).unwrap_err();
+        assert!(e.to_string().contains("too long"), "{e}");
+
+        let cut = &ok.as_bytes()[..ok.len() - 1];
+        let mut cut_slice = cut;
+        let e_cut = read_response(&mut cut_slice).unwrap_err();
+        assert!(e_cut.to_string().contains("cut off"), "{e_cut}");
+
+        assert_eq!(
+            read_response(&mut &b""[..]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     /// Review 2026-11-24 (H2): a client that never sends a newline used to
@@ -1708,5 +1804,64 @@ mod tests {
         let encoded = serde_json::to_string(&resp).unwrap();
         let back: Response = serde_json::from_str(&encoded).unwrap();
         assert_eq!(serde_json::to_string(&back).unwrap(), encoded);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_valid_wire_token_bounds() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        for &b in &raw[..len] {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: all bytes in `raw[..len]` are assumed ASCII (`< 0x80`).
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if valid_wire_token(s) {
+            assert!(!s.is_empty() && s.len() <= MAX_TOKEN_LEN);
+            assert!(s != "." && s != ".." && !has_dotdot_bytes(s.as_bytes()));
+        }
+        assert!(!valid_wire_token(""));
+        assert!(!valid_wire_token("."));
+        assert!(!valid_wire_token(".."));
+        assert!(!valid_wire_token("a/b"));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_valid_jail_ref_bounds() {
+        let gen: u64 = kani::any();
+        let good_name: bool = kani::any();
+        let jr = WorkerJailRef {
+            jail_name: if good_name { "j1".into() } else { "..".into() },
+            jail_gen: gen,
+        };
+        assert_eq!(valid_jail_ref(&jr), good_name && gen != 0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_line_frame_bounds() {
+        let buf: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        let max_bytes: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+        if valid_line_frame(slice, max_bytes) {
+            assert!(!slice.is_empty());
+            assert!(slice.len() <= max_bytes);
+            assert_eq!(slice.last(), Some(&b'\n'));
+            assert!(!slice[..slice.len() - 1].contains(&b'\n'));
+        }
+
+        let n: usize = kani::any();
+        let ends_nl: bool = kani::any();
+        let res = check_wire_line_bounds(n, ends_nl, max_bytes);
+        assert_eq!(res.is_ok(), n > 0 && ends_nl && n <= max_bytes);
     }
 }

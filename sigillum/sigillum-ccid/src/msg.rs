@@ -117,3 +117,48 @@ mod tests {
         assert_eq!((r.icc(), r.command(), r.error), (ICC_ABSENT, CMD_FAILED, 0xFE));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_reply_parse_arbitrary_bytes() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        let cap: usize = kani::any();
+        kani::assume(len <= buf.len());
+        kani::assume(cap <= 32);
+
+        match Reply::parse(&buf[..len], cap) {
+            Ok(r) => {
+                assert!(len >= HEADER && len <= cap);
+                assert_eq!(r.data.len(), len - HEADER);
+                assert!(r.kind == RDR_TO_PC_DATA_BLOCK || r.kind == RDR_TO_PC_SLOT_STATUS);
+                assert_eq!(r.icc(), r.status & 0x03);
+                assert_eq!(r.command(), r.status >> 6);
+            }
+            Err(_) => {}
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_xfr_block_header_invariants() {
+        let data: [u8; 2] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= data.len());
+        let slot: u8 = kani::any();
+        let seq: u8 = kani::any();
+        let level: u16 = kani::any();
+
+        let msg = xfr_block(slot, seq, level, &data[..len]);
+        assert_eq!(msg.len(), HEADER + len);
+        assert_eq!(msg[0], PC_TO_RDR_XFR_BLOCK);
+        assert_eq!(u32::from_le_bytes([msg[1], msg[2], msg[3], msg[4]]) as usize, len);
+        assert_eq!(msg[5], slot);
+        assert_eq!(msg[6], seq);
+        assert_eq!(u16::from_le_bytes([msg[8], msg[9]]), level);
+    }
+}

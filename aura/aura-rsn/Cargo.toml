@@ -16,3 +16,6 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 subtle = "2"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 p256 = { version = "0.13", default-features = false, features = ["arithmetic", "hash2curve", "expose-field"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

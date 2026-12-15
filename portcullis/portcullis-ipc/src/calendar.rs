@@ -40,18 +40,32 @@ pub struct BackgroundUpdate {
 }
 
 pub fn address(s: &str) -> bool {
-    let Some((local, domain)) = s.split_once('@') else {
+    let bytes = s.as_bytes();
+    if bytes.len() > 254 {
+        return false;
+    }
+    let mut at_pos = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            at_pos = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(at) = at_pos else {
         return false;
     };
+    let local = &bytes[..at];
+    let domain = &bytes[at + 1..];
     !local.is_empty()
         && !domain.is_empty()
-        && s.len() <= 254
         && local
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b".+_-'".contains(&c))
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'+' | b'_' | b'-' | b'\''))
         && domain
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c))
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
 }
 impl Source {
     pub fn valid(&self) -> bool {
@@ -138,4 +152,43 @@ pub fn read_deposit(s: &mut UnixStream) -> io::Result<BackgroundUpdate> {
     let mut bytes = vec![0; n];
     fill(&mut bytes)?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_calendar_address_bounds() {
+        let raw: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        for &b in &raw[..len] {
+            kani::assume(b < 0x80);
+        }
+        // SAFETY: all bytes in `raw[..len]` are assumed ASCII (`< 0x80`).
+        let s = unsafe { std::str::from_utf8_unchecked(&raw[..len]) };
+        if address(s) {
+            assert!(s.len() <= 254);
+            let mut has_at = false;
+            for &b in s.as_bytes() {
+                if b == b'@' {
+                    has_at = true;
+                }
+            }
+            assert!(has_at);
+        }
+        assert!(!address("abc"));
+        assert!(!address("@d"));
+        assert!(!address("a@"));
+
+        let pick: u8 = kani::any();
+        let ans = match pick % 3 {
+            0 => Answer::Accept,
+            1 => Answer::Maybe,
+            _ => Answer::Decline,
+        };
+        assert!(!ans.partstat().is_empty());
+    }
 }

@@ -8,3 +8,6 @@ description = "FEN1 Fenestra wire protocol framing, validation, and codec for Pe
 
 [dependencies]
 thiserror = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

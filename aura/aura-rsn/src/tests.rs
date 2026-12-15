@@ -473,3 +473,98 @@ mod sae_annex_j10 {
         assert_eq!(&pwe.as_bytes()[33..], &PWE_19_Y);
     }
 }
+
+#[test]
+fn zero_mic_short_frame_does_not_panic() {
+    assert_eq!(eapol::zero_mic(&[1, 3, 0, 0]), vec![1, 3, 0, 0]);
+}
+
+#[test]
+fn eapol_keyframe_and_key_data_fast_checks() {
+    let f = eapol::build(2, 3 | info::PAIRWISE | info::ACK, 16, 42, &[0x11; 32], &[1, 2, 3]);
+    let k = KeyFrame::parse(&f).unwrap();
+    assert_eq!((k.version, k.replay, k.data), (2, 42, &[1u8, 2, 3][..]));
+    let mut bad_desc = f.clone();
+    bad_desc[4] = 99;
+    assert_eq!(KeyFrame::parse(&bad_desc).unwrap_err(), eapol::BadFrame::Descriptor);
+    let mut bad_len = f.clone();
+    bad_len[98] = 99;
+    assert_eq!(KeyFrame::parse(&bad_len).unwrap_err(), eapol::BadFrame::Length);
+    // Replay counter monotonicity with fixed PMK (no PBKDF2).
+    let pmk = Pmk([0x22; 32]);
+    let ap_rsne = Rsne::build(rsne::CIPHER_CCMP128, rsne::CIPHER_CCMP128, Akm::PskSha256.suite(), rsne::CAP_MFPC, None);
+    let cfg = Config {
+        akm: Akm::PskSha256,
+        pmk: pmk.clone(),
+        aa: [2, 0, 0, 0, 0, 0],
+        spa: [2, 0, 0, 0, 0, 1],
+        own_rsne: ap_rsne.clone(),
+        ap_rsne,
+        own_rsnxe: None,
+        ap_rsnxe: None,
+        pmf: false,
+    };
+    let mut s = Supplicant::new(cfg, [0x5e; 32]);
+    let m1 = eapol::build(2, Akm::PskSha256.key_version() | info::PAIRWISE | info::ACK, 16, 10, &[0xa1; 32], &[]);
+    assert!(s.rx(&m1).is_ok());
+    // Wrong descriptor version rejected before replay/MIC.
+    let bad_ver = eapol::build(2, 2 | info::PAIRWISE | info::ACK, 16, 11, &[0xa1; 32], &[]);
+    assert_eq!(s.rx(&bad_ver).unwrap_err(), Ignored::WrongVersion);
+}
+
+#[test]
+fn msg3_invalid_igtk_len_does_not_advance_replay() {
+    let pmk = Pmk([0x33; 32]);
+    let aa = [2, 0, 0, 0, 0, 0];
+    let spa = [2, 0, 0, 0, 0, 1];
+    let anonce = [0xa1; 32];
+    let snonce = [0x5e; 32];
+    let rsne = Rsne::build(rsne::CIPHER_CCMP128, rsne::CIPHER_CCMP128, Akm::PskSha256.suite(), rsne::CAP_MFPC | rsne::CAP_MFPR, None);
+    let cfg = Config {
+        akm: Akm::PskSha256,
+        pmk: pmk.clone(),
+        aa,
+        spa,
+        own_rsne: rsne.clone(),
+        ap_rsne: rsne.clone(),
+        own_rsnxe: None,
+        ap_rsnxe: None,
+        pmf: true,
+    };
+    let mut s = Supplicant::new(cfg, snonce);
+    let m1 = eapol::build(2, Akm::PskSha256.key_version() | info::PAIRWISE | info::ACK, 16, 1, &anonce, &[]);
+    assert!(s.rx(&m1).is_ok());
+    let ptk = crypto::ptk(Akm::PskSha256, &pmk, &aa, &spa, &anonce, &snonce);
+
+    let sign_msg3 = |kd_plain: &[u8], replay: u64| {
+        let mut padded = kd_plain.to_vec();
+        if padded.len() % 8 != 0 || padded.len() < 16 {
+            padded.push(0xdd);
+            while padded.len() % 8 != 0 || padded.len() < 16 {
+                padded.push(0);
+            }
+        }
+        let wrapped = crypto::wrap(&ptk.kek, &padded).unwrap();
+        let i = Akm::PskSha256.key_version() | info::PAIRWISE | info::ACK | info::MIC | info::INSTALL | info::SECURE | info::ENCRYPTED;
+        let mut f = eapol::build(2, i, 16, replay, &anonce, &wrapped);
+        let m = crypto::mic(Akm::PskSha256.key_version(), &ptk.kck, &f).unwrap();
+        f[eapol::MIC_OFF..eapol::MIC_OFF + 16].copy_from_slice(&m);
+        f
+    };
+
+    // Build msg3 with a 32-byte IGTK (accepted by parse_key_data, rejected by msg3).
+    let mut bad_kd = rsne.clone();
+    bad_kd.extend_from_slice(&[0xdd, 22, 0x00, 0x0f, 0xac, 1, 1, 0]);
+    bad_kd.extend_from_slice(&[0x47; 16]);
+    bad_kd.extend_from_slice(&[0xdd, 44, 0x00, 0x0f, 0xac, 9, 4, 0, 1, 0, 0, 0, 0, 0]);
+    bad_kd.extend_from_slice(&[0x49; 32]);
+    assert_eq!(s.rx(&sign_msg3(&bad_kd, 2)).unwrap_err(), Ignored::KeyData);
+
+    // Valid msg3 at the same replay counter 2 must still succeed (not rejected as Replay).
+    let mut good_kd = rsne.clone();
+    good_kd.extend_from_slice(&[0xdd, 22, 0x00, 0x0f, 0xac, 1, 1, 0]);
+    good_kd.extend_from_slice(&[0x47; 16]);
+    good_kd.extend_from_slice(&[0xdd, 28, 0x00, 0x0f, 0xac, 9, 4, 0, 1, 0, 0, 0, 0, 0]);
+    good_kd.extend_from_slice(&[0x49; 16]);
+    assert!(s.rx(&sign_msg3(&good_kd, 2)).is_ok());
+}

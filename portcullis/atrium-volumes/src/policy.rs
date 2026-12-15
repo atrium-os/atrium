@@ -7,6 +7,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::valid_volume_token;
 use crate::VolumesError;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -76,10 +77,14 @@ impl Policy {
         Ok(p)
     }
 
-    fn validate(&self) -> Result<(), VolumesError> {
+    pub fn validate(&self) -> Result<(), VolumesError> {
         let mut by_name: BTreeMap<&str, &BackendConfig> = BTreeMap::new();
         let mut default_count = 0;
         for b in &self.backends {
+            if !valid_volume_token(&b.name) {
+                return Err(VolumesError::Policy(format!(
+                    "invalid backend name: {:?}", b.name)));
+            }
             if by_name.insert(&b.name, b).is_some() {
                 return Err(VolumesError::Policy(format!(
                     "duplicate backend name: {:?}", b.name)));

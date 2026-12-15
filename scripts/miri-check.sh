@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 58
+gate_begin miri 80
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -393,5 +393,93 @@ run_miri_crate "atrium-open" "$REPO_ROOT/atrium-open" "-Zmiri-disable-isolation"
 # 58. nuntius (--lib): pure wire framing, CORS sanitization, and site-list tests.
 run_miri_crate "nuntius" "$REPO_ROOT/nuntius" "" \
     --lib
+
+# 59. sigillum-cbor (--lib): canonical CBOR decoder/encoder & nesting bounds.
+run_miri_crate "sigillum-cbor" "$REPO_ROOT/sigillum" "" \
+    -p sigillum-cbor --lib
+
+# 60. sigillum-ctap (--lib): CTAP2/HID/U2F framing & authdata (skips PIN/COSE ring RNG tests).
+run_miri_crate "sigillum-ctap" "$REPO_ROOT/sigillum" "" \
+    -p sigillum-ctap --lib -- --skip pin::tests --skip cose::tests
+
+# 61. sigillum-ccid (--lib): CCID descriptors, ATR, APDU, and message framing.
+run_miri_crate "sigillum-ccid" "$REPO_ROOT/sigillum" "" \
+    -p sigillum-ccid --lib
+
+# 62. sigillum-webauthn (--lib): WebAuthn origin/RP/clientData/assertion validation.
+run_miri_crate "sigillum-webauthn" "$REPO_ROOT/sigillum" "" \
+    -p sigillum-webauthn --lib
+
+# 63. sigillum-proto (--lib): Sigillum wire protocol, RP domain checks, and driver framing.
+run_miri_crate "sigillum-proto" "$REPO_ROOT/sigillum" "" \
+    -p sigillum-proto --lib
+
+# 64. aura-proto (--lib): Aura wire framing and TLV validation (skips heavy mutation fuzz loop).
+run_miri_crate "aura-proto" "$REPO_ROOT/aura" "" \
+    -p aura-proto --lib -- --skip mutations_never_panic_and_encoding_is_canonical
+
+# 65. aura-rsn (--lib): RSNE/EAPOL/supplicant pure state transitions (skips heavy crypto/fuzz tests).
+run_miri_crate "aura-rsn" "$REPO_ROOT/aura" "" \
+    -p aura-rsn --lib -- --skip sae_ --skip psk_vectors --skip four_way_ --skip parsers_total --skip msg3_rules
+
+# 66. aura-ipc (--lib): Aura IPC line kv escaping/parsing and MAC formatting.
+run_miri_crate "aura-ipc" "$REPO_ROOT/aura" "" \
+    -p aura-ipc --lib
+
+# 67. net-proto (--lib): Atrium net protocol & tunnel framing.
+run_miri_crate "net-proto" "$REPO_ROOT/atrium-net" "" \
+    -p net-proto --lib
+
+# 68. atrium-mdns (--lib): mDNS packet codec and net allowlists (skips long fuzz/resolver loops).
+run_miri_crate "atrium-mdns" "$REPO_ROOT/atrium-net" "-Zmiri-disable-isolation" \
+    -p atrium-mdns --lib -- --skip hostile_messages_are_bounded --skip resolver_flow
+
+# 69. atrium-lease (--lib): DHCPv4/v6/RA/frame codecs (skips slow fuzz & socket probe tests).
+run_miri_crate "atrium-lease" "$REPO_ROOT/atrium-net" "-Zmiri-disable-isolation" \
+    -p atrium-lease --lib -- --skip _fuzz --skip ::fuzz --skip lan_py_ra_parses --skip probe_http --skip probe_dns --skip renew_then_rebind_then_expire --skip solicit_advertise_request_reply
+
+# 70. peregrinus-wire (--lib): Peregrinus wire envelope & capability encoding.
+run_miri_crate "peregrinus-wire" "$REPO_ROOT/peregrinus/peregrinus-wire" "" \
+    --lib
+
+# 71. peregrinus-manifest (--lib): Peregrinus bundle manifest parser and rel-path validator.
+run_miri_crate "peregrinus-manifest" "$REPO_ROOT/peregrinus/peregrinus-manifest" "" \
+    --lib
+
+# 72. peregrinus-input (--lib): Activation ledger, HiDPI scaling, and keymap tables.
+run_miri_crate "peregrinus-input" "$REPO_ROOT/peregrinus/peregrinus-input" "" \
+    --lib
+
+# 73. fenestra-link (--lib): Fenestra browser IPC wire codec and chrome layout.
+run_miri_crate "fenestra-link" "$REPO_ROOT/fenestra-link" "" \
+    --lib
+
+# 74. atrium-fde (--lib): FDE client wire codec and volume math (skips boot_guard tempfile tests).
+run_miri_crate "atrium-fde" "$REPO_ROOT/atrium-fde" "-Zmiri-disable-isolation" \
+    --lib -- --skip boot_guard::tests
+
+# 75. moderamen (--lib): Moderamen protocol & identity rules (skips Unix socket/seat/config/server/status IO tests).
+run_miri_crate "moderamen" "$REPO_ROOT/moderamen" "" \
+    --lib -- --skip downstream::tests --skip seat::tests --skip user_config::tests --skip server::tests --skip status::tests
+
+# 76. moderamen-state-machine: fast seeded lease/seat/laminar_ctl model-checking smoke test.
+run_miri_crate "moderamen-state-machine" "$REPO_ROOT/moderamen" "-Zmiri-disable-isolation" \
+    --test state_machine -- miri_smoke
+
+# 77. atrium-volumes (--lib): Volume protocol, policy, and plugin helpers (skips filesystem persona/plugin IO tests).
+run_miri_crate "atrium-volumes" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p atrium-volumes --lib -- --skip persona::tests --skip plugin::tests::plugin_dispatch --skip plugin::tests::dedup_policy_precedence --skip plugin::tests::plain_ --skip plugin::tests::tmpfs_returns_sentinel --skip plugin::tests::provision_idempotent
+
+# 78. atrium-volumes-state-machine: fast seeded state/protocol model-checking smoke test.
+run_miri_crate "atrium-volumes-state-machine" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p atrium-volumes --test state_machine -- miri_smoke
+
+# 79. portcullis-ipc (--lib): Portcullis IPC framing & calendar requests (skips SCM_RIGHTS fdpass tests).
+run_miri_crate "portcullis-ipc" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p portcullis-ipc --lib -- --skip fdpass::tests
+
+# 80. portcullis-mounts (--lib): Mount specification validation and fstab rendering.
+run_miri_crate "portcullis-mounts" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p portcullis-mounts --lib
 
 gate_end

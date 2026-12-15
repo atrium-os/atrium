@@ -205,10 +205,18 @@ impl MakeCredential {
             None => Vec::new(),
         };
         let ext = v.get_int(6);
-        let pin_auth = match (v.get_int(8).and_then(Value::as_bytes), v.get_int(9).and_then(Value::as_u64)) {
-            (Some(p), Some(n)) if n <= 255 => Some(PinAuth { param: p.to_vec(), protocol: n as u8 }),
+        let pin_auth = match (v.get_int(8), v.get_int(9)) {
+            (Some(p), Some(n)) => {
+                let p = p.as_bytes().ok_or_else(bad)?;
+                let n = n.as_u64().filter(|n| *n <= 255).ok_or_else(bad)?;
+                Some(PinAuth { param: p.to_vec(), protocol: n as u8 })
+            }
             (None, _) => None,
             _ => return Err(bad()),
+        };
+        let cred_protect = match ext.and_then(|e| e.get_text("credProtect")) {
+            Some(cp) => Some(cp.as_u64().filter(|n| *n <= 255).ok_or_else(bad)? as u8),
+            None => None,
         };
         Ok(MakeCredential {
             client_data_hash: cdh,
@@ -221,7 +229,7 @@ impl MakeCredential {
             },
             exclude,
             resident_key: v.get_int(7).and_then(|o| o.get_text("rk")).and_then(Value::as_bool).unwrap_or(false),
-            cred_protect: ext.and_then(|e| e.get_text("credProtect")).and_then(Value::as_u64).map(|n| n as u8),
+            cred_protect,
             hmac_secret: ext.and_then(|e| e.get_text("hmac-secret")).and_then(Value::as_bool).unwrap_or(false),
             pin_auth,
         })
@@ -324,8 +332,12 @@ impl GetAssertion {
                 .collect(),
             None => Vec::new(),
         };
-        let pin_auth = match (v.get_int(6).and_then(Value::as_bytes), v.get_int(7).and_then(Value::as_u64)) {
-            (Some(p), Some(n)) if n <= 255 => Some(PinAuth { param: p.to_vec(), protocol: n as u8 }),
+        let pin_auth = match (v.get_int(6), v.get_int(7)) {
+            (Some(p), Some(n)) => {
+                let p = p.as_bytes().ok_or_else(bad)?;
+                let n = n.as_u64().filter(|n| *n <= 255).ok_or_else(bad)?;
+                Some(PinAuth { param: p.to_vec(), protocol: n as u8 })
+            }
             (None, _) => None,
             _ => return Err(bad()),
         };
@@ -453,6 +465,10 @@ impl ClientPin {
     pub fn parse(body: &[u8]) -> Result<ClientPin, Error> {
         let v = decode(body)?;
         let bytes = |k| v.get_int(k).and_then(Value::as_bytes).map(<[u8]>::to_vec);
+        let permissions = match v.get_int(9) {
+            Some(p) => Some(p.as_u64().filter(|n| *n <= 255).ok_or(Error::Protocol("ClientPIN permissions"))? as u8),
+            None => None,
+        };
         Ok(ClientPin {
             protocol: v.get_int(1).and_then(Value::as_u64).filter(|n| *n <= 255).ok_or(Error::Protocol("ClientPIN protocol"))? as u8,
             sub: v.get_int(2).and_then(Value::as_u64).filter(|n| *n <= 255).ok_or(Error::Protocol("ClientPIN subcommand"))? as u8,
@@ -460,7 +476,7 @@ impl ClientPin {
             pin_auth: bytes(4),
             new_pin_enc: bytes(5),
             pin_hash_enc: bytes(6),
-            permissions: v.get_int(9).and_then(Value::as_u64).map(|n| n as u8),
+            permissions,
             rp_id: v.get_int(10).and_then(Value::as_text).map(str::to_owned),
         })
     }
@@ -505,5 +521,45 @@ impl ClientPinResponse {
             m.push((Value::Uint(3), Value::Uint(r)));
         }
         encode(&Value::Map(m))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflowing_u8_fields_and_malformed_pin_auth_are_rejected() {
+        // ClientPin permissions = 0x101 must not truncate to 0x01 (MAKE_CREDENTIAL).
+        let bad_pin = encode(&Value::Map(vec![
+            (Value::Uint(1), Value::Uint(2)),
+            (Value::Uint(2), Value::Uint(pin_sub::GET_PIN_UV_AUTH_TOKEN_USING_PIN_WITH_PERMISSIONS as u64)),
+            (Value::Uint(9), Value::Uint(0x101)),
+        ]));
+        assert!(ClientPin::parse(&bad_pin).is_err());
+
+        // MakeCredential credProtect = 258 must not truncate to 2.
+        let mut mc = MakeCredential {
+            client_data_hash: [1; 32],
+            rp_id: "example.com".into(),
+            rp_name: "Example".into(),
+            user: User { id: vec![1, 2, 3], name: "alice".into(), display_name: "Alice".into() },
+            exclude: vec![],
+            resident_key: false,
+            cred_protect: None,
+            hmac_secret: false,
+            pin_auth: None,
+        };
+        let mut val = sigillum_cbor::decode(&mc.encode().unwrap()).unwrap();
+        let Value::Map(ref mut entries) = val else { unreachable!() };
+        entries.push((Value::Uint(6), Value::Map(vec![(Value::text("credProtect"), Value::Uint(258))])));
+        assert!(MakeCredential::parse(&encode(&val)).is_err());
+
+        // Malformed pinUvAuthParam (uint instead of bytes) must not silently become None.
+        mc.cred_protect = None;
+        let mut val2 = sigillum_cbor::decode(&mc.encode().unwrap()).unwrap();
+        let Value::Map(ref mut entries2) = val2 else { unreachable!() };
+        entries2.push((Value::Uint(8), Value::Uint(1)));
+        assert!(MakeCredential::parse(&encode(&val2)).is_err());
     }
 }

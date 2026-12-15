@@ -8,15 +8,17 @@ use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use atrium_fde::{write_boot_file_atomic_with_bak, ArcaFdeClient, BootRwGuard};
+use atrium_fde::{
+    decode_hex_fixed, parse_boot_policy_pubkey, parse_hwm_for_bump, parse_sec1_pubkey_hex,
+    slot_summary, write_boot_file_atomic_with_bak, ArcaFdeClient, BootRwGuard,
+};
 use atrium_tpm::crypto::verifying_key_to_point;
 use atrium_tpm::fde::{
     derive_fde_subkeys, derive_volume_key, encode_recovery_key, seal_passphrase_or_recovery_slot,
     FdeHeader, FdeHwm, FdeVolumeEntry, FDE_ARGON2_MEM_KIB, FDE_ARGON2_TIME,
-    FDE_HDR_ROOT_REQUIRED, FDE_HDR_VERSION, FDE_HWM_VERSION, FDE_NV_HWM_INDEX,
-    FDE_ROLE_DATA, FDE_ROLE_ROOT, FDE_ROLE_ROOT_A, FDE_ROLE_ROOT_B, FDE_SLOT_PASSPHRASE,
-    FDE_SLOT_RECOVERY, FDE_SLOT_TPM2, FDE_SLOT_TPM_PIN_REQUIRED, FDE_SUITE_XAES_256_GCM,
-    FDE_SUITE_XCHACHA20_POLY,
+    FDE_HDR_ROOT_REQUIRED, FDE_HDR_VERSION, FDE_HWM_VERSION, FDE_NV_HWM_INDEX, FDE_ROLE_DATA,
+    FDE_ROLE_ROOT, FDE_ROLE_ROOT_A, FDE_ROLE_ROOT_B, FDE_SLOT_PASSPHRASE, FDE_SLOT_RECOVERY,
+    FDE_SUITE_XAES_256_GCM, FDE_SUITE_XCHACHA20_POLY,
 };
 use p256::ecdsa::SigningKey;
 use zeroize::Zeroizing;
@@ -28,7 +30,7 @@ fn read_secret_from_fd(fd: i32) -> io::Result<Zeroizing<Vec<u8>>> {
     // SAFETY: Caller explicitly passed `--*-fd N` inherited across exec.
     let f = unsafe { File::from_raw_fd(fd) };
     let mut buf = Zeroizing::new(Vec::new());
-    f.take(1024).read_to_end(&mut *buf)?;
+    f.take(1024).read_to_end(&mut buf)?;
     while matches!(buf.last(), Some(b'\n' | b'\r')) {
         buf.pop();
     }
@@ -44,51 +46,13 @@ fn read_sysctl(name: &str) -> Option<String> {
     }
 }
 
-fn decode_hex_fixed<const N: usize>(s: &str) -> Result<[u8; N], String> {
-    if s.len() != N * 2 {
-        return Err(format!("expected {} hex chars, got {}", N * 2, s.len()));
-    }
-    let mut out = [0u8; N];
-    for (i, pair) in s.as_bytes().chunks_exact(2).enumerate() {
-        let hs = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
-        out[i] = u8::from_str_radix(hs, 16).map_err(|e| e.to_string())?;
-    }
-    Ok(out)
-}
-
 fn parse_signer_pubkey(boot_dir: &Path, hex_opt: Option<&str>) -> Result<([u8; 32], [u8; 32]), String> {
     if let Some(h) = hex_opt {
-        let b = decode_hex_fixed::<65>(h)?;
-        if b[0] != 0x04 {
-            return Err("signer SEC1 pubkey must start with 0x04".into());
-        }
-        let mut x = [0u8; 32];
-        let mut y = [0u8; 32];
-        x.copy_from_slice(&b[1..33]);
-        y.copy_from_slice(&b[33..65]);
-        return Ok((x, y));
+        return parse_sec1_pubkey_hex(h);
     }
     let pol_path = boot_dir.join("boot.policy");
     let bytes = fs::read(&pol_path).map_err(|e| format!("read {}: {e}", pol_path.display()))?;
-    let pol = atrium_tpm::BootPolicy::decode(&bytes).map_err(|e| format!("decode boot.policy: {e}"))?;
-    let mut x = [0u8; 32];
-    let mut y = [0u8; 32];
-    if pol.boot_pubkey.x.len() != 32 || pol.boot_pubkey.y.len() != 32 {
-        return Err("boot.policy pubkey coordinate length invalid".into());
-    }
-    x.copy_from_slice(&pol.boot_pubkey.x);
-    y.copy_from_slice(&pol.boot_pubkey.y);
-    Ok((x, y))
-}
-
-fn slot_summary(s: &atrium_tpm::fde::FdeKeySlot) -> &'static str {
-    match s.slot_type {
-        FDE_SLOT_PASSPHRASE => "passphrase",
-        FDE_SLOT_TPM2 if (s.slot_flags & FDE_SLOT_TPM_PIN_REQUIRED) != 0 => "tpm-pin",
-        FDE_SLOT_TPM2 => "tpm-sealed",
-        FDE_SLOT_RECOVERY => "recovery",
-        _ => "unknown",
-    }
+    parse_boot_policy_pubkey(&bytes)
 }
 
 fn cmd_status(boot_dir: &Path, json_out: bool) -> Result<(), String> {
@@ -354,7 +318,7 @@ fn cmd_init_hdr(args: &[String]) -> Result<(), String> {
     if let Some(p) = rec_out {
         fs::write(&p, rec_str.as_bytes()).map_err(|e| e.to_string())?;
     } else {
-        println!("recovery_key: {}", &*rec_str);
+        println!("recovery_key: {}", *rec_str);
     }
     if let Some(vk_path) = vk_out {
         let vk = derive_volume_key(&mk, vol_role, &vol_uuid).map_err(|e| format!("{e}"))?;
@@ -492,7 +456,7 @@ fn run(argv: &[String]) -> Result<(), String> {
             let _guard = BootRwGuard::acquire_default(&boot_dir).map_err(|e| e.to_string())?;
             write_boot_file_atomic_with_bak(&boot_dir, "fde.hdr", &new_hdr, 0o600)
                 .map_err(|e| e.to_string())?;
-            println!("{}", &*code);
+            println!("{}", *code);
             Ok(())
         }
         "hwm-bump" => {
@@ -510,17 +474,18 @@ fn run(argv: &[String]) -> Result<(), String> {
             }
             let hdr_raw = fs::read(boot_dir.join("fde.hdr")).map_err(|e| e.to_string())?;
             let hwm_raw = fs::read(boot_dir.join("fde.hwm")).map_err(|e| e.to_string())?;
-            if hwm_raw.len() != atrium_tpm::fde::FDE_HWM_SIZE {
-                return Err("fde.hwm length mismatch".into());
-            }
-            let nv = u64::from_le_bytes(hwm_raw[32..40].try_into().unwrap());
-            let gr = u64::from_le_bytes(hwm_raw[40..48].try_into().unwrap());
-            let ga = u64::from_le_bytes(hwm_raw[48..56].try_into().unwrap());
-            let gb = u64::from_le_bytes(hwm_raw[56..64].try_into().unwrap());
-            let gd = u64::from_le_bytes(hwm_raw[64..72].try_into().unwrap());
+            let hwm = parse_hwm_for_bump(&hdr_raw, &hwm_raw)?;
             let mut c = ArcaFdeClient::connect_default().map_err(|e| e.to_string())?;
             let (new_hdr, new_hwm) = c
-                .update_hdr_mac(&hdr_raw, nv, gr, ga, gb, gd, bump_nv)
+                .update_hdr_mac(
+                    &hdr_raw,
+                    hwm.nv_counter,
+                    hwm.gen_root,
+                    hwm.gen_root_a,
+                    hwm.gen_root_b,
+                    hwm.gen_data,
+                    bump_nv,
+                )
                 .map_err(|e| e.to_string())?;
             let _guard = BootRwGuard::acquire_default(&boot_dir).map_err(|e| e.to_string())?;
             write_boot_file_atomic_with_bak(&boot_dir, "fde.hdr", &new_hdr, 0o600)

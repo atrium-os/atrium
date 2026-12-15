@@ -130,16 +130,7 @@ impl<D: HidDevice> Client<D> {
         msg.push(command);
         msg.extend_from_slice(params);
         let (c, body) = self.transact(hid::cmd::CBOR, &msg)?;
-        if c != hid::cmd::CBOR || body.is_empty() {
-            return Err(Error::Protocol("unexpected CTAPHID response"));
-        }
-        if body[0] == status::KEEPALIVE_CANCEL && self.cancel.load(Ordering::SeqCst) {
-            return Err(Error::Cancelled);
-        }
-        if body[0] != status::OK {
-            return Err(Error::Status(body[0]));
-        }
-        Ok(body[1..].to_vec())
+        Ok(parse_cbor_reply(c, &body, self.cancel.load(Ordering::SeqCst))?.to_vec())
     }
 
     /// One U2F APDU over `CTAPHID_MSG`: (body, status word).
@@ -229,5 +220,44 @@ impl PinToken {
     /// `pinUvAuthParam` over a clientDataHash.
     pub fn auth(&self, client_data_hash: &[u8; 32]) -> PinAuth {
         PinAuth { param: pin::authenticate_with(self.1, &self.0, client_data_hash), protocol: self.1 }
+    }
+}
+
+pub(crate) fn parse_cbor_reply(hid_cmd: u8, body: &[u8], cancelled: bool) -> Result<&[u8], Error> {
+    if hid_cmd != hid::cmd::CBOR || body.is_empty() {
+        return Err(Error::Protocol("unexpected CTAPHID response"));
+    }
+    if body[0] == status::KEEPALIVE_CANCEL && cancelled {
+        return Err(Error::Cancelled);
+    }
+    if body[0] != status::OK {
+        return Err(Error::Status(body[0]));
+    }
+    Ok(&body[1..])
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_ctap2_cbor_status_parsing_bounds() {
+        let hid_cmd: u8 = kani::any();
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let cancelled: bool = kani::any();
+
+        let res = parse_cbor_reply(hid_cmd, &buf[..len], cancelled);
+        if hid_cmd != hid::cmd::CBOR || len == 0 {
+            assert!(matches!(res, Err(Error::Protocol(_))));
+        } else if buf[0] == status::KEEPALIVE_CANCEL && cancelled {
+            assert!(matches!(res, Err(Error::Cancelled)));
+        } else if buf[0] != status::OK {
+            assert!(matches!(res, Err(Error::Status(s)) if s == buf[0]));
+        } else {
+            let payload = res.expect("CTAP2 OK status");
+            assert_eq!(payload.len(), len - 1);
+        }
     }
 }

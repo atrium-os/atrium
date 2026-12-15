@@ -8,3 +8,6 @@ license.workspace = true
 [dependencies]
 zeroize = "1"
 libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

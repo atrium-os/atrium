@@ -126,3 +126,28 @@ mod tests {
         assert_eq!(Ccid::parse(&d).unwrap().message_cap(), 65_536);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_descriptor_parse_and_message_cap_bounds() {
+        let d: [u8; 54] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= d.len());
+        match Ccid::parse(&d[..len]) {
+            Ok(c) => {
+                assert_eq!(len, LEN);
+                assert_eq!(d[0] as usize, LEN);
+                assert_eq!(d[1], DESCRIPTOR_TYPE);
+                let cap = c.message_cap();
+                assert!(cap >= msg::HEADER + 1 && cap <= 65_536);
+            }
+            Err(_) => {
+                assert!(len < LEN || d[0] as usize != LEN || d[1] != DESCRIPTOR_TYPE);
+            }
+        }
+    }
+}

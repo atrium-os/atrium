@@ -239,3 +239,132 @@ mod tests {
         assert!(r.feed(&lie).is_err());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_frame_rejects_oversized_payload() {
+        static TOO_BIG: [u8; MAX_MESSAGE + 1] = [0u8; MAX_MESSAGE + 1];
+        let cid: u32 = kani::any();
+        let command: u8 = kani::any();
+        assert!(matches!(frame(cid, command, &TOO_BIG), Err(Error::Request(_))));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_frame_bounds_and_reassembly_roundtrip() {
+        let cid: u32 = kani::any();
+        let command: u8 = kani::any();
+        kani::assume(command < 0x80 && command != cmd::KEEPALIVE && command != cmd::ERROR);
+
+        let payload: [u8; 58] = kani::any();
+        let len: usize = match kani::any::<u8>() % 4 {
+            0 => 0,
+            1 => 1,
+            2 => INIT_DATA,
+            _ => INIT_DATA + 1,
+        };
+        let pkts = frame(cid, command, &payload[..len]).expect("len <= MAX_MESSAGE");
+        let expected_pkts = if len <= INIT_DATA { 1 } else { 2 };
+        assert_eq!(pkts.len(), expected_pkts);
+
+        let mut r = Reassembler::new(cid);
+        if pkts.len() == 1 {
+            match r.feed(&pkts[0]) {
+                Ok(Event::Message(c, d)) => {
+                    assert_eq!(c, command);
+                    assert_eq!(d.len(), len);
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            assert!(matches!(r.feed(&pkts[0]), Ok(Event::Partial)));
+            match r.feed(&pkts[1]) {
+                Ok(Event::Message(c, d)) => {
+                    assert_eq!(c, command);
+                    assert_eq!(d.len(), len);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_reassembler_channel_and_header_validation() {
+        let my_cid: u32 = kani::any();
+        let p: [u8; REPORT] = kani::any();
+        let pkt_cid = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+        let mut r = Reassembler::new(my_cid);
+        let res = r.feed(&p);
+        if pkt_cid != my_cid {
+            assert!(matches!(res, Ok(Event::Ignored)));
+        } else if p[4] & 0x80 == 0 {
+            assert!(matches!(res, Ok(Event::Ignored)));
+        } else {
+            let total = u16::from_be_bytes([p[5], p[6]]) as usize;
+            if total > MAX_MESSAGE {
+                assert!(matches!(res, Err(Error::Protocol(_))));
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_reassembler_seq_and_overlap_rejected() {
+        let cid: u32 = kani::any();
+        let mut init = [0u8; REPORT];
+        init[..4].copy_from_slice(&cid.to_be_bytes());
+        init[4] = 0x80 | cmd::CBOR;
+        init[5..7].copy_from_slice(&100u16.to_be_bytes());
+
+        let mut r = Reassembler::new(cid);
+        assert!(matches!(r.feed(&init), Ok(Event::Partial)));
+
+        let second_init: bool = kani::any();
+        if second_init {
+            assert!(matches!(r.feed(&init), Err(Error::Protocol(_))));
+        } else {
+            let seq: u8 = kani::any();
+            kani::assume(seq < 0x80);
+            let mut cont = [0u8; REPORT];
+            cont[..4].copy_from_slice(&cid.to_be_bytes());
+            cont[4] = seq;
+            let res = r.feed(&cont);
+            if seq != 0 {
+                assert!(matches!(res, Err(Error::Protocol(_))));
+            } else {
+                match res {
+                    Ok(Event::Message(c, d)) => {
+                        assert_eq!(c, cmd::CBOR);
+                        assert_eq!(d.len(), 100);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_init_response_parse_bounds() {
+        let buf: [u8; 18] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let res = InitResponse::parse(&buf[..len]);
+        if len < 17 {
+            assert!(matches!(res, Err(Error::Protocol(_))));
+        } else {
+            let cid = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+            if cid == 0 || cid == BROADCAST {
+                assert!(matches!(res, Err(Error::Protocol(_))));
+            } else {
+                let ir = res.expect("valid INIT response");
+                assert_eq!(ir.cid, cid);
+                assert_eq!(ir.encode().len(), 17);
+            }
+        }
+    }
+}

@@ -35,7 +35,9 @@ pub struct AuthData {
 }
 
 impl AuthData {
-    pub fn parse(b: &[u8]) -> Result<AuthData, Error> {
+    /// Parse the fixed 37-byte header and, when `AT` is set, the AAGUID + credential id slice,
+    /// returning `(rp_id_hash, flags, sign_count, attested_header, next_pos)`.
+    pub(crate) fn parse_prefix_fields(b: &[u8]) -> Result<([u8; 32], u8, u32, Option<([u8; 16], &[u8])>, usize), Error> {
         if b.len() < 37 {
             return Err(Error::Protocol("short authenticator data"));
         }
@@ -43,8 +45,7 @@ impl AuthData {
         let flags = b[32];
         let sign_count = u32::from_be_bytes(b[33..37].try_into().unwrap());
         let mut pos = 37;
-        let lim = Limits { max_len: 4096, ..Limits::default() };
-        let attested = if flags & flags::AT != 0 {
+        let attested_hdr = if flags & flags::AT != 0 {
             if b.len() < pos + 18 {
                 return Err(Error::Protocol("short attested credential data"));
             }
@@ -54,11 +55,22 @@ impl AuthData {
             if n == 0 || n > MAX_CRED_ID || b.len() < pos + n {
                 return Err(Error::Protocol("credential id length"));
             }
-            let cred_id = b[pos..pos + n].to_vec();
+            let cred_id = &b[pos..pos + n];
             pos += n;
+            Some((aaguid, cred_id))
+        } else {
+            None
+        };
+        Ok((rp_id_hash, flags, sign_count, attested_hdr, pos))
+    }
+
+    pub fn parse(b: &[u8]) -> Result<AuthData, Error> {
+        let (rp_id_hash, flags, sign_count, attested_hdr, mut pos) = Self::parse_prefix_fields(b)?;
+        let lim = Limits { max_len: 4096, ..Limits::default() };
+        let attested = if let Some((aaguid, cred_id)) = attested_hdr {
             let (key, used) = decode_prefix(&b[pos..], lim)?;
             pos += used;
-            Some(Attested { aaguid, cred_id, public_key: CoseKey::parse(&key)? })
+            Some(Attested { aaguid, cred_id: cred_id.to_vec(), public_key: CoseKey::parse(&key)? })
         } else {
             None
         };
@@ -135,6 +147,56 @@ mod tests {
         let b = a.encode();
         for n in 0..b.len() {
             let _ = AuthData::parse(&b[..n]);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_authdata_basic_length_and_trailing_bounds() {
+        let buf: [u8; 40] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if len >= 33 {
+            kani::assume(buf[32] & flags::AT == 0);
+        }
+        let res = AuthData::parse_prefix_fields(&buf[..len]);
+        if len >= 37 {
+            let (rp_hash, fl, cnt, att, pos) = res.expect("valid header without AT");
+            assert_eq!(rp_hash, buf[..32]);
+            assert_eq!(fl, buf[32]);
+            assert_eq!(cnt, u32::from_be_bytes([buf[33], buf[34], buf[35], buf[36]]));
+            assert!(att.is_none());
+            assert_eq!(pos, 37);
+        } else {
+            assert!(res.is_err());
+        }
+    }
+
+    #[kani::proof]
+    fn prove_authdata_attested_cred_id_bounds() {
+        let mut buf: [u8; 58] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if len >= 33 {
+            buf[32] |= flags::AT;
+        }
+        let res = AuthData::parse_prefix_fields(&buf[..len]);
+        if len < 55 {
+            assert!(res.is_err());
+        } else {
+            let cred_len = u16::from_be_bytes([buf[53], buf[54]]) as usize;
+            if cred_len == 0 || cred_len > MAX_CRED_ID || len < 55 + cred_len {
+                assert!(res.is_err());
+            } else {
+                let (_, _, _, att, pos) = res.expect("valid attested header");
+                let (_, cid) = att.expect("AT flag set");
+                assert_eq!(cid.len(), cred_len);
+                assert_eq!(pos, 55 + cred_len);
+            }
         }
     }
 }

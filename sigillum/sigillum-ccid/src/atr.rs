@@ -115,3 +115,22 @@ mod tests {
         assert!(Atr::parse(&[0x3B, 0x80]).is_err());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn prove_atr_parse_arbitrary_bytes() {
+        let buf: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Ok(atr) = Atr::parse(&buf[..len]) {
+            assert!(len >= 2 && len <= MAX);
+            assert!(atr.bytes[0] == 0x3B || atr.bytes[0] == 0x3F);
+            assert_eq!(atr.bytes.len(), len);
+            assert_eq!(atr.historical.len(), (buf[1] & 0x0F) as usize);
+        }
+    }
+}

@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 aura-ipc = { path = "../../aura/aura-ipc" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -374,3 +374,108 @@ pub const fn hid_to_win(hid_usage: u16, modifiers: u8, caps_lock: bool) -> Optio
         None => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhaustive_hid_u16_keymap_never_panics() {
+        for u in 0..=u16::MAX {
+            let vk = hid_to_vk(u);
+            let sc = hid_to_set1_scancode(u);
+            let ev = hid_to_evdev(u);
+            assert_eq!(vk.is_some(), sc.is_some());
+            assert_eq!(vk.is_some(), ev.is_some());
+            if let Some(code) = ev {
+                assert!(evdev_to_xkb_keycode(code).is_some());
+            }
+        }
+        assert_eq!(evdev_to_xkb_keycode(u16::MAX), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_hid_keymap_total_and_consistent() {
+        let usage: u16 = kani::any();
+        let mods: u8 = kani::any();
+        let caps: bool = kani::any();
+
+        let vk = hid_to_vk(usage);
+        let sc = hid_to_set1_scancode(usage);
+        let ev = hid_to_evdev(usage);
+        let win = hid_to_win(usage, mods, caps);
+
+        assert_eq!(vk.is_some(), sc.is_some());
+        assert_eq!(vk.is_some(), ev.is_some());
+        assert_eq!(vk.is_some(), win.is_some());
+
+        if let Some(w) = win {
+            assert_eq!(Some(w.vk), vk);
+            assert_eq!(Some((w.scancode, w.extended)), sc);
+            if w.extended {
+                assert_eq!(w.set1_code(), 0xE000 | (w.scancode as u16));
+            } else {
+                assert_eq!(w.set1_code(), w.scancode as u16);
+            }
+            // All Set-1 make codes fit in 0x01..=0x7F.
+            assert!(w.scancode >= 0x01 && w.scancode <= 0x7F);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_hid_ascii_and_utf16_modifier_invariants() {
+        let usage: u16 = kani::any();
+        let mods: u8 = kani::any();
+        let caps: bool = kani::any();
+
+        // Alt or Gui always suppresses text translation.
+        if mod_bits::is_alt(mods) || mod_bits::is_gui(mods) {
+            assert_eq!(hid_to_utf16(usage, mods, caps), None);
+        } else if mod_bits::is_ctrl(mods) {
+            let u = hid_to_utf16(usage, mods, caps);
+            if (0x04..=0x1D).contains(&usage) {
+                assert_eq!(u, Some((usage - 0x04) + 1));
+            } else {
+                assert_eq!(u, None);
+            }
+        } else {
+            assert_eq!(
+                hid_to_utf16(usage, mods, caps),
+                hid_to_ascii(usage, mod_bits::is_shift(mods), caps).map(u16::from)
+            );
+        }
+
+        // CapsLock toggles alpha case with Shift (XOR) and never shifts digits.
+        let shift: bool = kani::any();
+        if (0x04..=0x1D).contains(&usage) {
+            let ch = hid_to_ascii(usage, shift, caps).unwrap();
+            if shift ^ caps {
+                assert!(ch.is_ascii_uppercase());
+            } else {
+                assert!(ch.is_ascii_lowercase());
+            }
+        } else if (0x1E..=0x27).contains(&usage) && !shift {
+            let ch = hid_to_ascii(usage, false, caps).unwrap();
+            assert!(ch.is_ascii_digit());
+        }
+    }
+
+    #[kani::proof]
+    fn prove_evdev_to_xkb_overflow_safe() {
+        let evdev: u16 = kani::any();
+        match evdev_to_xkb_keycode(evdev) {
+            Some(k) => {
+                assert!(evdev <= u16::MAX - 8);
+                assert_eq!(k, evdev + 8);
+            }
+            None => {
+                assert!(evdev > u16::MAX - 8);
+            }
+        }
+    }
+}

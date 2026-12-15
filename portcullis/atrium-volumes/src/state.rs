@@ -95,9 +95,24 @@ impl State {
             .find(|v| v.jail_name == jail && v.volume_name == vol)
     }
 
-    pub fn add(&mut self, rec: VolumeRecord) {
+    pub fn add_at(&mut self, rec: VolumeRecord, now: u64) {
         self.volumes.push(rec);
-        self.written_at_unix = now_unix();
+        self.written_at_unix = now;
+    }
+
+    pub fn add(&mut self, rec: VolumeRecord) {
+        self.add_at(rec, now_unix());
+    }
+
+    pub fn remove_at(&mut self, jail: &str, vol: &str, now: u64) -> bool {
+        let before = self.volumes.len();
+        self.volumes.retain(|v| !(v.jail_name == jail && v.volume_name == vol));
+        if self.volumes.len() != before {
+            self.written_at_unix = now;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn remove(&mut self, jail: &str, vol: &str) -> bool {
@@ -173,5 +188,41 @@ mod tests {
         let p = dir.path().join("state.toml");
         std::fs::write(&p, "schema_version = 999\n").unwrap();
         assert!(State::load(&p).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_state_add_find_remove_invariants() {
+        let uid: u32 = kani::any();
+        let gid: u32 = kani::any();
+        let mode: u32 = kani::any();
+        let mut st = State {
+            schema_version: SCHEMA_VERSION,
+            written_at_unix: 0,
+            volumes: Vec::new(),
+        };
+        st.volumes.push(VolumeRecord {
+            jail_name: "a".into(),
+            volume_name: "d".into(),
+            backend: String::new(),
+            backend_kind: String::new(),
+            host_path: String::new(),
+            mount_at: String::new(),
+            allocated_at_unix: 1,
+            mode,
+            owner_uid: uid,
+            owner_gid: gid,
+            size_max: None,
+        });
+        assert!(st.find("a", "d").is_some());
+        assert!(st.remove_at("a", "d", 2));
+        assert!(st.find("a", "d").is_none());
+        assert_eq!(st.written_at_unix, 2);
+        assert_eq!(st.schema_version, SCHEMA_VERSION);
     }
 }

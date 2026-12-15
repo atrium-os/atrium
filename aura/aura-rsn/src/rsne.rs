@@ -131,3 +131,50 @@ impl Rsne {
         self.caps & CAP_MFPR != 0
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn rsne_parse_bounds() {
+        let buf: [u8; 10] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Ok(r) = Rsne::parse(&buf[..len]) {
+            assert!(len >= 2);
+            assert_eq!(u16::from_le_bytes([buf[0], buf[1]]), 1);
+            assert!((1..=MAX_SUITES).contains(&r.pairwise.len()));
+            assert!((1..=MAX_SUITES).contains(&r.akms.len()));
+            assert!(r.pmkids <= 16);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn rsne_counts_reject_zero_or_overflow() {
+        let pw_n: u16 = kani::any();
+        let pmk_n: u16 = kani::any();
+        // Zero or > MAX_SUITES pairwise count must be refused.
+        let mut b = [0u8; 12];
+        b[0..2].copy_from_slice(&1u16.to_le_bytes());
+        b[2..6].copy_from_slice(&CIPHER_CCMP128.to_be_bytes());
+        b[6..8].copy_from_slice(&pw_n.to_le_bytes());
+        if pw_n == 0 || (pw_n as usize) > MAX_SUITES {
+            assert!(Rsne::parse(&b).is_err());
+        }
+        // > 16 PMKIDs must be refused.
+        let mut p = [0u8; 22];
+        p[0..2].copy_from_slice(&1u16.to_le_bytes());
+        p[2..6].copy_from_slice(&CIPHER_CCMP128.to_be_bytes());
+        p[6..8].copy_from_slice(&1u16.to_le_bytes());
+        p[8..12].copy_from_slice(&CIPHER_CCMP128.to_be_bytes());
+        p[12..14].copy_from_slice(&1u16.to_le_bytes());
+        p[14..18].copy_from_slice(&0x000f_ac06u32.to_be_bytes());
+        p[20..22].copy_from_slice(&pmk_n.to_le_bytes());
+        if pmk_n > 16 {
+            assert!(Rsne::parse(&p).is_err());
+        }
+    }
+}
