@@ -405,15 +405,31 @@ pub struct SetProfile {
     pub personas: Option<bool>,
 }
 
+pub(crate) fn valid_name_bytes(b: &[u8]) -> bool {
+    !b.is_empty()
+        && b.len() <= 32
+        && b[0] != b'-'
+        && b.iter()
+            .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
 /// A tunnel's name: lowercase letters, digits and `-`, 1 to 32, not
 /// starting with `-` (cryptad's `profile::valid_name`).
 pub fn valid_name(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 32 && !n.starts_with('-') && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    valid_name_bytes(n.as_bytes())
+}
+
+pub(crate) fn valid_key_bytes(b: &[u8]) -> bool {
+    b.len() == 44
+        && b[43] == b'='
+        && b[..43]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
 }
 
 /// A WireGuard public key in base64: 44 characters ending in `=`.
 pub fn valid_key(k: &str) -> bool {
-    k.len() == 44 && k.ends_with('=') && k[..43].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    valid_key_bytes(k.as_bytes())
 }
 
 fn usable(a: Ipv4Addr) -> bool {
@@ -782,3 +798,74 @@ pub mod client {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_grant_lattice_monotonic() {
+        let o: u16 = kani::any();
+        if Grant::Read.allows(o) {
+            assert!(Grant::Use.allows(o));
+            assert!(Grant::Configure.allows(o));
+        }
+        if Grant::Use.allows(o) {
+            assert!(Grant::Configure.allows(o));
+        }
+        if matches!(
+            o,
+            op::DETAILS
+                | op::IMPORT_WIREGUARD
+                | op::CREATE_WIREGUARD
+                | op::SET
+                | op::REMOVE
+                | op::CREATE_ANYCONNECT
+                | op::PROMPT
+                | op::ANSWER
+                | op::SSO_DONE
+                | op::CERT_REQUEST
+                | op::CERTIFICATE
+        ) {
+            assert!(!Grant::Read.allows(o));
+            assert!(!Grant::Use.allows(o));
+            assert!(Grant::Configure.allows(o));
+        }
+        if matches!(o, op::LIST | op::CONNECT | op::DISCONNECT) {
+            assert!(!Grant::Read.allows(o));
+            assert!(Grant::Use.allows(o));
+        }
+        if o > op::CERTIFICATE && o != op::EV {
+            assert!(!Grant::Configure.allows(o));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn prove_valid_name_rejects_bad_chars_and_leading_dash() {
+        let buf: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let b = &buf[..len];
+        if valid_name_bytes(b) {
+            assert!(b[0] != b'-');
+            let mut i = 0;
+            while i < len {
+                let c = b[i];
+                assert!(c != b'/' && c != b'.' && !c.is_ascii_uppercase());
+                i += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_usable_ipv4_rejects_reserved_addresses() {
+        let addr = Ipv4Addr::from(kani::any::<u32>());
+        if usable(addr) {
+            assert!(!addr.is_unspecified());
+            assert!(!addr.is_loopback());
+            assert!(!addr.is_multicast());
+            assert!(!addr.is_broadcast());
+        }
+    }
+}

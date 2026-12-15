@@ -51,7 +51,9 @@ fn is_name_start(c: char) -> bool { c.is_ascii_alphabetic() || c == '_' || !c.is
 fn is_name(c: char) -> bool { is_name_start(c) || c.is_ascii_digit() || c == '-' }
 
 impl Tz {
-    fn peek(&self, k: usize) -> Option<char> { self.c.get(self.i + k).copied() }
+    fn peek(&self, k: usize) -> Option<char> {
+        self.i.checked_add(k).and_then(|idx| self.c.get(idx)).copied()
+    }
     fn bump(&mut self) -> Option<char> {
         let c = self.c.get(self.i).copied()?;
         self.i += 1;

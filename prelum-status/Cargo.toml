@@ -20,3 +20,6 @@ forum-ctl = { path = "../forum-ctl" }
 praeco = { path = "../praeco" }
 
 [workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -49,16 +49,29 @@ fn parse_list_at(toks: &[Token], depth: usize) -> R<Vec<Complex>> {
     Ok(out)
 }
 
+/// Update paren nesting depth without wrapping or driving negative on unmatched `)`.
+#[inline]
+pub(crate) fn paren_depth_step(depth: usize, open: bool, close: bool) -> usize {
+    if open {
+        depth.saturating_add(1)
+    } else if close {
+        depth.saturating_sub(1)
+    } else {
+        depth
+    }
+}
+
 /// Split on top-level commas (not inside :is()/:where()).
 fn split_top(toks: &[Token]) -> Vec<&[Token]> {
-    let (mut parts, mut start, mut depth) = (vec![], 0, 0i32);
+    let (mut parts, mut start, mut depth) = (vec![], 0, 0usize);
     for (i, t) in toks.iter().enumerate() {
-        match t.tok {
-            Tok::Function(_) | Tok::LParen => depth += 1,
-            Tok::RParen => depth -= 1,
-            Tok::Comma if depth == 0 => { parts.push(&toks[start..i]); start = i + 1 }
-            _ => {}
+        let open = matches!(t.tok, Tok::Function(_) | Tok::LParen);
+        let close = matches!(t.tok, Tok::RParen);
+        if matches!(t.tok, Tok::Comma) && depth == 0 {
+            parts.push(&toks[start..i]);
+            start = i + 1;
         }
+        depth = paren_depth_step(depth, open, close);
     }
     parts.push(&toks[start..]);
     parts

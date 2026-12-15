@@ -76,6 +76,38 @@ pub fn bind_socket(path: &Path, mode: u32, owner: Option<u32>, group: Option<u32
     Ok(l)
 }
 
+pub(crate) fn resolve_fd_slot(first: i32, idx: usize) -> Option<i32> {
+    if first < 3 {
+        return None;
+    }
+    let off = i32::try_from(idx).ok()?;
+    let fd = first.checked_add(off)?;
+    (fd >= 3).then_some(fd)
+}
+
+pub(crate) fn match_colon_slot_bytes(target: &[u8], paths: &[u8], limit: usize) -> Option<usize> {
+    if limit == 0 || target.is_empty() {
+        return None;
+    }
+    let mut slot = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= paths.len() {
+        if i == paths.len() || paths[i] == b':' {
+            if slot >= limit {
+                return None;
+            }
+            if &paths[start..i] == target {
+                return Some(slot);
+            }
+            slot += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    None
+}
+
 fn inherited(path: &Path, fds: Option<&str>, paths: Option<&str>) -> Option<OwnedFd> {
     inherited_from(3, path, fds, paths)
 }
@@ -83,8 +115,8 @@ fn inherited(path: &Path, fds: Option<&str>, paths: Option<&str>) -> Option<Owne
 /// `first` is 3 in a service; tests use a high slot nothing else owns.
 fn inherited_from(first: i32, path: &Path, fds: Option<&str>, paths: Option<&str>) -> Option<OwnedFd> {
     let n: usize = fds?.parse().ok()?;
-    let i = paths?.split(':').take(n).position(|p| Path::new(p) == path)?;
-    let fd = first + i as i32;
+    let i = match_colon_slot_bytes(path.to_str()?.as_bytes(), paths?.as_bytes(), n)?;
+    let fd = resolve_fd_slot(first, i)?;
     let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
     if taken.contains(&fd) || !is_listening_socket(fd) {
         return None;
@@ -174,6 +206,15 @@ pub fn wait_for(path: impl AsRef<Path>, max: std::time::Duration) {
 /// 100 ms, doubles to `cap`, back to the start after a session that lasted.
 pub struct Backoff { next: std::time::Duration, cap: std::time::Duration }
 
+pub(crate) fn next_backoff(cur: std::time::Duration, cap: std::time::Duration, lasted: std::time::Duration) -> std::time::Duration {
+    let base = if lasted >= std::time::Duration::from_secs(10) {
+        std::time::Duration::from_millis(100)
+    } else {
+        cur
+    };
+    base.saturating_mul(2).min(cap)
+}
+
 impl Backoff {
     pub fn new(cap: std::time::Duration) -> Backoff {
         Backoff { next: std::time::Duration::from_millis(100), cap }
@@ -189,7 +230,7 @@ impl Backoff {
         if let Some(rest) = self.next.checked_sub(start.elapsed()) {
             std::thread::sleep(rest);
         }
-        self.next = (self.next * 2).min(self.cap);
+        self.next = next_backoff(self.next, self.cap, std::time::Duration::ZERO);
     }
 }
 
@@ -360,5 +401,65 @@ mod tests {
         std::fs::write(&f, b"x").unwrap();
         assert_eq!(bind_socket(&f, 0o600, None, None).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resolve_fd_slot_and_backoff_guards() {
+        assert_eq!(resolve_fd_slot(0, 0), None);
+        assert_eq!(resolve_fd_slot(2, 0), None);
+        assert_eq!(resolve_fd_slot(3, usize::MAX), None);
+        assert_eq!(resolve_fd_slot(i32::MAX, 1), None);
+        assert_eq!(resolve_fd_slot(3, 2), Some(5));
+        assert_eq!(match_colon_slot_bytes(b"/b.sock", b"/a.sock:/b.sock", 1), None);
+        assert_eq!(match_colon_slot_bytes(b"/b.sock", b"/a.sock:/b.sock", 2), Some(1));
+        let cap = std::time::Duration::from_secs(5);
+        assert_eq!(next_backoff(std::time::Duration::MAX, cap, std::time::Duration::ZERO), cap);
+        assert_eq!(
+            next_backoff(cap, std::time::Duration::from_secs(60), std::time::Duration::from_secs(10)),
+            std::time::Duration::from_millis(200)
+        );
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::{match_colon_slot_bytes, next_backoff, resolve_fd_slot};
+
+    #[kani::proof]
+    fn prove_resolve_fd_slot_never_wraps_or_aliases_stdio() {
+        let first: i32 = kani::any();
+        let idx: usize = kani::any();
+        if let Some(fd) = resolve_fd_slot(first, idx) {
+            assert!(first >= 3);
+            assert!(fd >= 3 && fd >= first);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_next_backoff_bounded_and_overflow_safe() {
+        let cur_ms: u64 = kani::any();
+        let cap_ms: u64 = kani::any();
+        let lasted_s: u64 = kani::any();
+        let cur = std::time::Duration::from_millis(cur_ms);
+        let cap = std::time::Duration::from_millis(cap_ms);
+        let lasted = std::time::Duration::from_secs(lasted_s.min(100));
+        let out = next_backoff(cur, cap, lasted);
+        assert!(out <= cap);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_match_colon_slot_bounds_index_lt_limit() {
+        let tbuf: [u8; 4] = kani::any();
+        let tlen: usize = kani::any();
+        kani::assume(tlen <= tbuf.len());
+        let pbuf: [u8; 10] = kani::any();
+        let plen: usize = kani::any();
+        kani::assume(plen <= pbuf.len());
+        let limit: usize = kani::any();
+        if let Some(slot) = match_colon_slot_bytes(&tbuf[..tlen], &pbuf[..plen], limit) {
+            assert!(limit > 0 && tlen > 0);
+            assert!(slot < limit);
+        }
     }
 }

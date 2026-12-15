@@ -22,19 +22,19 @@ pub const SA_QUERY_RESP: u8 = 1;
 pub const FC1_PROTECTED: u8 = 0x40;
 
 pub fn subtype(f: &[u8]) -> u8 {
-    f[0] >> 4
+    f.first().copied().unwrap_or(0) >> 4
 }
 pub fn addr1(f: &[u8]) -> Mac {
-    f[4..10].try_into().unwrap_or([0; 6])
+    f.get(4..10).and_then(|s| s.try_into().ok()).unwrap_or([0; 6])
 }
 pub fn addr2(f: &[u8]) -> Mac {
-    f[10..16].try_into().unwrap_or([0; 6])
+    f.get(10..16).and_then(|s| s.try_into().ok()).unwrap_or([0; 6])
 }
 pub fn addr3(f: &[u8]) -> Mac {
-    f[16..22].try_into().unwrap_or([0; 6])
+    f.get(16..22).and_then(|s| s.try_into().ok()).unwrap_or([0; 6])
 }
 pub fn protected(f: &[u8]) -> bool {
-    f[1] & FC1_PROTECTED != 0
+    f.get(1).copied().unwrap_or(0) & FC1_PROTECTED != 0
 }
 
 fn hdr(sub: u8, da: &Mac, sa: &Mac, bssid: &Mac, seq: u16, protect: bool) -> Vec<u8> {

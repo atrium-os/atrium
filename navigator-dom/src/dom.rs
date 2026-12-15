@@ -77,10 +77,17 @@ impl Dom {
     }
 
     fn is_ancestor(&self, maybe_anc: Handle, of: Handle) -> bool {
-        let mut cur = self.nodes[of as usize].parent;
+        let mut cur = self.get(of).and_then(|n| n.parent);
+        let mut remaining = self.nodes.len();
         while let Some(p) = cur {
-            if p == maybe_anc { return true; }
-            cur = self.nodes[p as usize].parent;
+            if remaining == 0 {
+                return false;
+            }
+            remaining -= 1;
+            if p == maybe_anc {
+                return true;
+            }
+            cur = self.get(p).and_then(|n| n.parent);
         }
         false
     }

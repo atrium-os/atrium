@@ -159,8 +159,12 @@ fn hex(id: &Id) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+pub(crate) fn valid_hex_id_bytes(b: &[u8]) -> bool {
+    b.len() == 32 && b.iter().all(|&c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
 fn unhex(s: &str) -> Option<Id> {
-    if s.len() != 32 || !s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+    if !valid_hex_id_bytes(s.as_bytes()) {
         return None;
     }
     let mut id = [0u8; 16];

@@ -54,3 +54,43 @@ pub mod oid {
 pub const MAX_CMS: usize = 4 << 20;
 /// Most certificates looked at in one signature.
 pub const MAX_CERTS: usize = 32;
+
+#[cfg(kani)]
+mod verification {
+    use crate::ber::{checked_tlv_end, parse_tlv_head};
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_parse_tlv_head_offsets_bounded() {
+        let buf: [u8; 14] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let b = &buf[..len];
+        if let Ok((tag_len, _plen, at, constructed)) = parse_tlv_head(b) {
+            assert!((1..=6).contains(&tag_len));
+            assert!(tag_len < at && at <= len && at <= 11);
+            assert_eq!(constructed, (b[0] & 0x20) != 0);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_parse_tlv_head_rejects_oversize_length_octets() {
+        let mut b: [u8; 8] = kani::any();
+        let n: u8 = kani::any();
+        kani::assume((5..=0x7f).contains(&n));
+        b[0] = 0x30;
+        b[1] = 0x80 | n;
+        assert!(parse_tlv_head(&b).is_err());
+    }
+
+    #[kani::proof]
+    fn prove_checked_tlv_end_bounds_and_no_overflow() {
+        let data_at: usize = kani::any();
+        let plen: usize = kani::any();
+        let limit: usize = kani::any();
+        if let Some(end) = checked_tlv_end(data_at, plen, limit) {
+            assert!(data_at <= end && end <= limit);
+            assert_eq!(u128::from(end as u64), u128::from(data_at as u64) + u128::from(plen as u64));
+        }
+    }
+}

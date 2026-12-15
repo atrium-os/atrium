@@ -63,7 +63,14 @@ impl Space {
             Space::Indexed { base, hival, lookup } => {
                 let i = (v.first().copied().unwrap_or(0.0).max(0.0) as usize).min(*hival);
                 let n = base.components();
-                let vals: Vec<f32> = (0..n).map(|k| lookup.get(i * n + k).copied().unwrap_or(0) as f32 / 255.0).collect();
+                let vals: Vec<f32> = (0..n)
+                    .map(|k| {
+                        indexed_lookup_offset(i, *hival, n, k)
+                            .and_then(|off| lookup.get(off).copied())
+                            .unwrap_or(0) as f32
+                            / 255.0
+                    })
+                    .collect();
                 base.to_rgb(&vals)
             }
             Space::Inks(n) => {
@@ -125,4 +132,19 @@ impl Space {
             _ => Space::Gray,
         }
     }
+}
+
+/// Compute the flat lookup-table byte index for `Indexed` color spaces
+/// without risking `idx * comps + chan` overflow on malformed lookups.
+#[inline]
+pub(crate) fn indexed_lookup_offset(
+    idx: usize,
+    hival: usize,
+    comps: usize,
+    chan: usize,
+) -> Option<usize> {
+    if chan >= comps {
+        return None;
+    }
+    idx.min(hival).checked_mul(comps)?.checked_add(chan)
 }

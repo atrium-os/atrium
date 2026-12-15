@@ -16,3 +16,6 @@ aes-gcm = "0.10"
 getrandom = "0.2"
 zeroize = "1"
 base64 = "0.22"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

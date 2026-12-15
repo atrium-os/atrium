@@ -28,11 +28,15 @@ pub struct KeyInfo {
     pub revoked: bool,
 }
 
+pub(crate) fn key_usable_at(can_encrypt: bool, revoked: bool, expires: Option<i64>, now: i64) -> bool {
+    can_encrypt && !revoked && expires.is_none_or(|e| e > now)
+}
+
 impl KeyInfo {
     /// Fit to encrypt to at `now`: not revoked, not expired, with a key
     /// that encrypts.
     pub fn usable(&self, now: i64) -> bool {
-        self.can_encrypt && !self.revoked && self.expires.is_none_or(|e| e > now)
+        key_usable_at(self.can_encrypt, self.revoked, self.expires, now)
     }
 
     /// "1A2B 3C4D …": the last 16 hex digits in fours, for showing.
@@ -63,12 +67,20 @@ pub fn read_key(bytes: &[u8]) -> Result<SignedPublicKey, String> {
     Ok(k)
 }
 
+pub(crate) fn checked_expiry(created: u32, delta_secs: u64) -> Option<i64> {
+    if delta_secs == 0 {
+        return None;
+    }
+    let delta = i64::try_from(delta_secs).ok()?;
+    i64::from(created).checked_add(delta)
+}
+
 /// When a key made at `created` expires, by the newest of `sigs` (its
 /// self-signatures) that says.
 fn expiry(created: u32, sigs: &[&pgp::packet::Signature]) -> Option<i64> {
     let newest = sigs.iter().max_by_key(|s| s.created().map(|t| t.as_secs()).unwrap_or(0))?;
     let d: std::time::Duration = newest.key_expiration_time()?.into();
-    (d.as_secs() > 0).then(|| created as i64 + d.as_secs() as i64)
+    checked_expiry(created, d.as_secs())
 }
 
 /// When the primary key of `k` expires.
@@ -130,17 +142,18 @@ pub fn autocrypt(value: &str) -> Option<(String, Vec<u8>)> {
     Some((addr, to_binary(&k).ok()?))
 }
 
+pub(crate) fn base64_val(c: u8) -> Option<u32> {
+    Some(match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => return None,
+    } as u32)
+}
+
 fn base64(s: &str) -> Option<Vec<u8>> {
-    let val = |c: u8| -> Option<u32> {
-        Some(match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        } as u32)
-    };
     let s = s.trim_end_matches('=').as_bytes();
     if s.len() > KEY_MAX * 2 {
         return None;
@@ -149,7 +162,7 @@ fn base64(s: &str) -> Option<Vec<u8>> {
     for c in s.chunks(4) {
         let mut n = 0u32;
         for (i, b) in c.iter().enumerate() {
-            n |= val(*b)? << (18 - 6 * i);
+            n |= base64_val(*b)? << (18 - 6 * i);
         }
         out.push((n >> 16) as u8);
         if c.len() > 2 {
@@ -336,5 +349,56 @@ mod tests {
         }
         assert_eq!(d.as_data_vec().unwrap(), content);
         assert!(encrypt(content, &[]).is_err());
+    }
+
+    #[test]
+    fn expiry_and_usable_bounds() {
+        assert_eq!(checked_expiry(100, 0), None);
+        assert_eq!(checked_expiry(100, 50), Some(150));
+        assert_eq!(checked_expiry(100, u64::MAX), None);
+        assert_eq!(checked_expiry(u32::MAX, i64::MAX as u64), None);
+        assert!(key_usable_at(true, false, Some(200), 199));
+        assert!(!key_usable_at(true, true, Some(200), 199));
+        assert!(!key_usable_at(true, false, Some(200), 200));
+        assert_eq!(base64("AQID"), Some(vec![1, 2, 3]));
+        assert_eq!(base64("AQ=="), Some(vec![1]));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::{base64_val, checked_expiry, key_usable_at};
+
+    #[kani::proof]
+    fn prove_checked_expiry_monotonic_and_no_wrap() {
+        let created: u32 = kani::any();
+        let delta: u64 = kani::any();
+        if let Some(exp) = checked_expiry(created, delta) {
+            assert!(delta > 0);
+            assert!(exp > i64::from(created));
+            assert_eq!(i128::from(exp), i128::from(created) + i128::from(delta));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_key_usable_at_enforces_revocation_and_expiry() {
+        let can_encrypt: bool = kani::any();
+        let revoked: bool = kani::any();
+        let expires: Option<i64> = kani::any();
+        let now: i64 = kani::any();
+        if key_usable_at(can_encrypt, revoked, expires, now) {
+            assert!(can_encrypt && !revoked);
+            if let Some(e) = expires {
+                assert!(e > now);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_base64_val_always_lt_64() {
+        let c: u8 = kani::any();
+        if let Some(v) = base64_val(c) {
+            assert!(v < 64);
+        }
     }
 }

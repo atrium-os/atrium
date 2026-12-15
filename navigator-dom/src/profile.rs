@@ -52,7 +52,7 @@ pub fn stylesheet_count(dom: &Dom) -> usize {
         dom.attr(h, "rel").map(|r| r.to_ascii_lowercase().contains("stylesheet"))
             .unwrap_or(false)
     }).count();
-    styles + links
+    styles.saturating_add(links)
 }
 
 /// Declared `@font-face` rules are NOT checked here, and that is a finding
@@ -84,4 +84,17 @@ pub fn element_depth(dom: &Dom) -> usize {
     let mut best = 0;
     go(dom, dom.root(), 0, &mut best);
     best
+}
+
+/// Checked RGBA decoded byte size for an image header, enforcing both
+/// `MAX_IMAGE_DIMENSION` per side and `MAX_DECODED_IMAGE_BYTES` total.
+#[inline]
+pub(crate) fn checked_decoded_image_bytes(w: u32, h: u32) -> Option<usize> {
+    if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
+        return None;
+    }
+    (w as usize)
+        .checked_mul(h as usize)?
+        .checked_mul(4)
+        .filter(|&bytes| bytes <= MAX_DECODED_IMAGE_BYTES)
 }

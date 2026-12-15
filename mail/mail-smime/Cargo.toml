@@ -28,3 +28,6 @@ sha2 = { version = "0.10", features = ["oid"] }
 
 [profile.dev.package.num-bigint-dig]
 opt-level = 3
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

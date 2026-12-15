@@ -225,6 +225,23 @@ pub struct StutterAttribution {
     pub headline: String,
 }
 
+pub(crate) fn io_throttle_score_bp(
+    io_wait_us: u64,
+    read_ns: u64,
+    write_ns: u64,
+    iops_ns: u64,
+) -> Option<u32> {
+    let io_throttle_ns = read_ns.saturating_add(write_ns).saturating_add(iops_ns);
+    if io_wait_us >= 1_000 || io_throttle_ns >= 1_000_000 {
+        let score = ((io_wait_us / 2)
+            .max(io_throttle_ns / 100_000)
+            .min(10_000)) as u32;
+        Some(score.max(1_200))
+    } else {
+        None
+    }
+}
+
 /// Classify a telemetry sample into preventable contention vs GPU-bound workload
 /// saturation (`docs/spec/game-mode.md` §10).
 pub fn classify_stutter(s: &StutterSample) -> StutterAttribution {
@@ -285,13 +302,15 @@ pub fn classify_stutter(s: &StutterSample) -> StutterAttribution {
         .readbps_throttle_ns
         .saturating_add(s.rctl_io.writebps_throttle_ns)
         .saturating_add(s.rctl_io.iops_throttle_ns);
-    if s.rctl_io.io_wait_us >= 1_000 || io_throttle_ns >= 1_000_000 {
-        let score = ((s.rctl_io.io_wait_us / 2)
-            .max(io_throttle_ns / 100_000)
-            .min(10_000)) as u32;
+    if let Some(score_bp) = io_throttle_score_bp(
+        s.rctl_io.io_wait_us,
+        s.rctl_io.readbps_throttle_ns,
+        s.rctl_io.writebps_throttle_ns,
+        s.rctl_io.iops_throttle_ns,
+    ) {
         findings.push(ContentionFinding {
             cause: ContentionCause::IoThrottleWait,
-            score_bp: score.max(1_200),
+            score_bp,
             detail: format!(
                 "{} us I/O wait, {} ns RCTL throttle",
                 s.rctl_io.io_wait_us, io_throttle_ns
@@ -617,11 +636,15 @@ pub struct StatusSummary {
     pub game_jail_gen: Option<u64>,
 }
 
+pub(crate) fn valid_token_bytes(b: &[u8], max_len: usize) -> bool {
+    !b.is_empty()
+        && b.len() <= max_len
+        && b.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b':'))
+}
+
 fn valid_token(s: &str, max_len: usize) -> bool {
-    !s.is_empty()
-        && s.len() <= max_len
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    valid_token_bytes(s.as_bytes(), max_len)
 }
 
 struct JsonCursor<'a> {

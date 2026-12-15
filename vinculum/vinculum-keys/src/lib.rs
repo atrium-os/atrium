@@ -152,3 +152,116 @@ impl KeyStore for MemoryStore {
 pub fn find<'a>(bonds: impl IntoIterator<Item = &'a Bond>, addr: &Address) -> Option<&'a Bond> {
     bonds.into_iter().find(|b| b.address == *addr || b.identity.as_ref() == Some(addr) || b.resolves(addr))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::validate_record_header;
+
+    fn sample_bond() -> Bond {
+        Bond {
+            address: Address::from_msb([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF], true),
+            classic: true,
+            audio_allowed: true,
+            identity: Some(Address { kind: 0, bytes: [1, 2, 3, 4, 5, 6] }),
+            ltk: [0x11; 16],
+            key_size: 16,
+            secure_connections: true,
+            authenticated: true,
+            peer_irk: Some([0x22; 16]),
+            paired_by: 1000,
+            name: "Écouteurs".into(),
+        }
+    }
+
+    #[test]
+    fn bond_record_round_trip_and_refusals() {
+        let bond = sample_bond();
+        let raw = bond.encode();
+        let decoded = Bond::decode(&raw).unwrap();
+        assert_eq!(decoded, bond);
+
+        let mut bad_ver = raw.clone();
+        bad_ver[0] = 2;
+        assert_eq!(Bond::decode(&bad_ver), Err(DecodeError("unknown record version")));
+
+        let mut bad_audio_flag = raw.clone();
+        bad_audio_flag[1] = 0x20;
+        assert_eq!(Bond::decode(&bad_audio_flag), Err(DecodeError("unknown flags")));
+
+        let mut bad_key = raw.clone();
+        bad_key[2] = 6;
+        assert_eq!(validate_record_header(&bad_key), Err(DecodeError("bad key size")));
+
+        let mut trunc = raw.clone();
+        trunc.pop();
+        assert_eq!(Bond::decode(&trunc), Err(DecodeError("bad name length")));
+    }
+
+    #[test]
+    fn split_duplicates_prefers_ungranted_and_drops_mismatched_keys() {
+        let mut a = sample_bond();
+        a.audio_allowed = false;
+        let b = sample_bond();
+        let mut c = sample_bond();
+        c.ltk[0] ^= 0xff;
+        let (keep, drop) = split_duplicates(vec![([1; 16], a.clone()), ([2; 16], b)]);
+        assert_eq!(keep.len(), 1);
+        assert!(!keep[0].1.audio_allowed);
+        assert_eq!(drop, vec![[2; 16]]);
+
+        let (keep2, drop2) = split_duplicates(vec![([1; 16], a), ([3; 16], c)]);
+        assert!(keep2.is_empty());
+        assert_eq!(drop2.len(), 2);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use crate::file::valid_hex_id_bytes;
+    use crate::record::validate_record_header;
+    use crate::Address;
+
+    #[kani::proof]
+    fn prove_validate_record_header_enforces_invariants() {
+        let buf: [u8; 64] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let b = &buf[..len];
+        if let Ok((flags, key_size, n)) = validate_record_header(b) {
+            assert_eq!(b[0], 1);
+            assert!(len == 54 + n && n <= 64);
+            assert!((7..=16).contains(&key_size));
+            assert_eq!(flags & !0x3F, 0);
+            if flags & 0x20 != 0 {
+                assert!(flags & 0x10 != 0);
+            }
+            assert!(b[3] <= 1);
+            if flags & 8 != 0 {
+                assert!(b[10] <= 1);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_address_resolvable_top_bits() {
+        let kind: u8 = kani::any();
+        let bytes: [u8; 6] = kani::any();
+        let a = Address { kind, bytes };
+        assert_eq!(a.is_resolvable(), kind == 1 && (bytes[5] >> 6) == 0b01);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn prove_valid_hex_id_bytes_exact() {
+        let buf: [u8; 32] = kani::any();
+        if valid_hex_id_bytes(&buf) {
+            let mut i = 0;
+            while i < 32 {
+                let c = buf[i];
+                assert!((b'0'..=b'9').contains(&c) || (b'a'..=b'f').contains(&c));
+                i += 1;
+            }
+        }
+    }
+}

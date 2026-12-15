@@ -24,3 +24,6 @@ libc     = "0.2"
 [[bin]]
 name = "atrium-vpnctl"
 path = "src/bin/atrium-vpnctl.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

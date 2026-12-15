@@ -1054,3 +1054,46 @@ impl Host {
         self.conns.get(&handle).is_some_and(|c| c.transport == Transport::BrEdr)
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::acl::{credit_return_step, l2cap_hdr_wanted, MAX_PDU};
+    use super::is_static_random;
+
+    #[kani::proof]
+    fn prove_credit_return_step_never_exceeds_pool() {
+        let free: u16 = kani::any();
+        let outstanding: u16 = kani::any();
+        let total: u16 = kani::any();
+        let returned: u16 = kani::any();
+        kani::assume(free <= total && outstanding <= total);
+        let (new_free, new_out, over) = credit_return_step(free, outstanding, total, returned);
+        assert!(new_free <= total);
+        assert!(new_out <= outstanding);
+        assert_eq!(over, returned > outstanding);
+    }
+
+    #[kani::proof]
+    fn prove_l2cap_hdr_wanted_bounded() {
+        let buf_len: usize = kani::any();
+        let h0: u8 = kani::any();
+        let h1: u8 = kani::any();
+        if let Some(w) = l2cap_hdr_wanted(buf_len, h0, h1) {
+            assert!(buf_len >= 4);
+            assert!((4..=MAX_PDU).contains(&w));
+        } else {
+            assert!(buf_len < 4);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_static_random_address_rules() {
+        let a: [u8; 6] = kani::any();
+        if is_static_random(a) {
+            assert_eq!(a[0] & 0xC0, 0xC0);
+            let all_zero = (a[0] & 0x3F) == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0 && a[4] == 0 && a[5] == 0;
+            let all_one = (a[0] & 0x3F) == 0x3F && a[1] == 0xFF && a[2] == 0xFF && a[3] == 0xFF && a[4] == 0xFF && a[5] == 0xFF;
+            assert!(!all_zero && !all_one);
+        }
+    }
+}

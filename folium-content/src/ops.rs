@@ -119,7 +119,7 @@ impl Op {
                 out.extend(code);
             }
             Op::MiterLimit(m) => {
-                let clamped = if m.is_finite() { m.max(1.0) } else { 10.0 };
+                let clamped = miter_limit_clamped(*m);
                 nums(out, &[clamped]);
                 out.extend(b"M");
             }
@@ -211,6 +211,12 @@ pub fn write_ops<'a>(ops: impl IntoIterator<Item = &'a Op>) -> Vec<u8> {
         out.push(b'\n');
     }
     out
+}
+
+/// PDF miter limit must be finite and at least `1.0` (spec default `10.0`).
+#[inline]
+pub(crate) fn miter_limit_clamped(m: f64) -> f64 {
+    if m.is_finite() { m.max(1.0) } else { 10.0 }
 }
 
 #[cfg(test)]

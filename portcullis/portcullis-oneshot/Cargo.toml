@@ -21,3 +21,6 @@ libc = "0.2"
 
 [dev-dependencies]
 toml = "0.8"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -195,15 +195,9 @@ impl<S: Read + Write> Client<S> {
     }
 
     fn send(&mut self, payload: &[u8]) -> Result<(), Error> {
-        let block = 16usize;
         let aead = self.tx.cipher.is_some();
-        // With AEAD the length isn't part of the padded block.
-        let base = if aead { 1 + payload.len() } else { 5 + payload.len() };
-        let mut pad = block - base % block;
-        if pad < 4 {
-            pad += block;
-        }
-        let plen = 1 + payload.len() + pad;
+        let (pad, plen) =
+            compute_tx_padding(payload.len(), aead).ok_or(Error::Protocol("packet too large"))?;
         let mut body = Vec::with_capacity(plen + 16);
         body.push(pad as u8);
         body.extend_from_slice(payload);
@@ -250,23 +244,21 @@ impl<S: Read + Write> Client<S> {
             return Err(Error::Protocol("packet length not a multiple of the block"));
         }
         let tag = if aead { 16 } else { 0 };
-        self.fill(4 + plen + tag)?;
+        let total = 4usize
+            .checked_add(plen)
+            .and_then(|n| n.checked_add(tag))
+            .ok_or(Error::Protocol("packet length overflow"))?;
+        self.fill(total)?;
         let mut body: Vec<u8> = self.inbuf[4..4 + plen].to_vec();
         if let Some(c) = self.rx.cipher.as_mut() {
             let t = self.inbuf[4 + plen..4 + plen + 16].to_vec();
             c.open(&len, &mut body, &t)?;
         }
-        self.inbuf.drain(..4 + plen + tag);
+        self.inbuf.drain(..total);
         self.rx.seq = self.rx.seq.wrapping_add(1);
-        let pad = body[0] as usize;
-        if pad < 4 || pad + 1 >= plen {
-            return Err(Error::Protocol("bad padding length"));
-        }
-        let payload = body[1..plen - pad].to_vec();
-        if payload.is_empty() {
-            return Err(Error::Protocol("empty packet"));
-        }
-        Ok(payload)
+        let payload_end =
+            validate_rx_packet(plen, aead, body[0]).ok_or(Error::Protocol("bad padding length"))?;
+        Ok(body[1..payload_end].to_vec())
     }
 
     /// The next packet that isn't transport noise; handles re-keying.
@@ -711,5 +703,151 @@ mod tests {
         assert_eq!(inbuf, b"\x00\x00");
         let mut src: &[u8] = b"SSH-1.5-old\r\n";
         assert!(read_version(&mut src, &mut Vec::new()).is_err());
+    }
+}
+
+/// Compute RFC 4253 / RFC 5647 SSH binary packet padding and packet length
+/// (`plen = 1 + payload_len + pad`) with 16-byte alignment and checked bounds.
+pub(crate) fn compute_tx_padding(payload_len: usize, aead: bool) -> Option<(usize, usize)> {
+    let block = 16usize;
+    let hdr = if aead { 1usize } else { 5usize };
+    let base = hdr.checked_add(payload_len)?;
+    let mut pad = block - (base % block);
+    if pad < 4 {
+        pad += block;
+    }
+    let plen = 1usize.checked_add(payload_len)?.checked_add(pad)?;
+    let _ = plen.checked_add(4 + 16)?;
+    if plen > u32::MAX as usize {
+        return None;
+    }
+    Some((pad, plen))
+}
+
+/// Validate an incoming SSH packet length and padding byte, returning the
+/// payload end offset (`plen - pad`) so `body[1..end]` is non-empty and in-bounds.
+#[inline]
+pub(crate) fn validate_rx_packet(plen: usize, aead: bool, pad: u8) -> Option<usize> {
+    if !(5..=MAX_PACKET).contains(&plen) {
+        return None;
+    }
+    if aead && plen % 16 != 0 {
+        return None;
+    }
+    let pad_len = pad as usize;
+    if pad_len < 4 || pad_len + 1 >= plen {
+        return None;
+    }
+    Some(plen - pad_len)
+}
+
+#[cfg(test)]
+mod w14_tests {
+    use super::*;
+
+    #[test]
+    fn cipher_short_slices_and_packet_framing_bounds() {
+        assert!(PacketCipher::new("aes128-gcm@openssh.com", &[0u8; 8], &[0u8; 12]).is_err());
+        assert!(PacketCipher::new("aes256-gcm@openssh.com", &[0u8; 32], &[0u8; 4]).is_err());
+
+        for aead in [false, true] {
+            for len in 0..=64 {
+                let (pad, plen) = compute_tx_padding(len, aead).unwrap();
+                assert!((4..=19).contains(&pad));
+                assert_eq!(plen, 1 + len + pad);
+                if aead {
+                    assert_eq!(plen % 16, 0);
+                } else {
+                    assert_eq!((4 + plen) % 16, 0);
+                }
+            }
+        }
+        assert_eq!(compute_tx_padding(usize::MAX, false), None);
+
+        assert_eq!(validate_rx_packet(16, true, 4), Some(12));
+        assert_eq!(validate_rx_packet(16, true, 15), None);
+        assert_eq!(validate_rx_packet(16, true, 3), None);
+        assert_eq!(validate_rx_packet(15, true, 4), None);
+
+        let mut iv = [0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 0, 0, 0, 0, 0xff];
+        crypto::bump_nonce(&mut iv);
+        assert_eq!(iv, [0xaa, 0xbb, 0xcc, 0xdd, 0, 0, 0, 0, 0, 0, 1, 0]);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_compute_tx_padding_aligns_and_bounds() {
+        let payload_len: usize = kani::any();
+        let aead: bool = kani::any();
+        kani::assume(payload_len <= MAX_PACKET);
+        let (pad, plen) = compute_tx_padding(payload_len, aead).unwrap();
+        assert!((4..=19).contains(&pad));
+        assert_eq!(plen, 1 + payload_len + pad);
+        if aead {
+            assert_eq!(plen % 16, 0);
+        } else {
+            assert_eq!((4 + plen) % 16, 0);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_validate_rx_packet_bounds_payload_slice() {
+        let plen: usize = kani::any();
+        let aead: bool = kani::any();
+        let pad: u8 = kani::any();
+        match validate_rx_packet(plen, aead, pad) {
+            Some(end) => {
+                assert!((5..=MAX_PACKET).contains(&plen));
+                if aead {
+                    assert_eq!(plen % 16, 0);
+                }
+                assert!(pad >= 4);
+                assert!(end > 1 && end <= plen - 4);
+            }
+            None => {
+                assert!(
+                    !(5..=MAX_PACKET).contains(&plen)
+                        || (aead && plen % 16 != 0)
+                        || pad < 4
+                        || (pad as usize) + 1 >= plen
+                );
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_bump_nonce_preserves_fixed_field_and_increments_counter() {
+        let mut iv: [u8; 12] = kani::any();
+        let fixed = [iv[0], iv[1], iv[2], iv[3]];
+        let ctr_before = u64::from_be_bytes([
+            iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10], iv[11],
+        ]);
+        crypto::bump_nonce(&mut iv);
+        assert_eq!([iv[0], iv[1], iv[2], iv[3]], fixed);
+        let ctr_after = u64::from_be_bytes([
+            iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10], iv[11],
+        ]);
+        assert_eq!(ctr_after, ctr_before.wrapping_add(1));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(2)]
+    fn prove_wire_reader_bounds_and_rejects_negative_mpint() {
+        let buf: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let mut r = wire::Reader::new(&buf[..len]);
+        match r.mpint_pos() {
+            Ok(mag) => {
+                assert!(len >= 4);
+                assert!(mag.len() <= len - 4);
+                assert!(r.rest().len() <= len - 4);
+            }
+            Err(_) => {}
+        }
     }
 }

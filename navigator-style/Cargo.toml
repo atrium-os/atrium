@@ -7,3 +7,6 @@ description = "M2.1: the Atrium Document Profile's CSS — tokenizer, strict par
 
 [dependencies]
 navigator-dom = { path = "../navigator-dom" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

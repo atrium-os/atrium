@@ -901,24 +901,23 @@ impl<'a> Interp<'a> {
         let start = lx.pos + 1;
         let buf = lx.buf;
         let len = d.int("Length").filter(|l| *l > 0).map(|l| l as usize);
-        let end = match len {
-            Some(l) if start + l <= buf.len() => start + l,
-            _ => {
-                let mut i = start;
-                let mut found = buf.len();
-                while i + 2 <= buf.len() {
-                    if buf[i] == b'E'
-                        && buf[i + 1] == b'I'
-                        && (i == start || folium_syntax::lexer::is_white(buf[i - 1]))
-                        && buf.get(i + 2).is_none_or(|&c| folium_syntax::lexer::is_white(c) || folium_syntax::lexer::is_delim(c))
-                    {
-                        found = i.saturating_sub(1).max(start);
-                        break;
-                    }
-                    i += 1;
+        let end = if let Some(e) = len.and_then(|l| checked_span_end(start, l, buf.len())) {
+            e
+        } else {
+            let mut i = start;
+            let mut found = buf.len();
+            while i + 2 <= buf.len() {
+                if buf[i] == b'E'
+                    && buf[i + 1] == b'I'
+                    && (i == start || folium_syntax::lexer::is_white(buf[i - 1]))
+                    && buf.get(i + 2).is_none_or(|&c| folium_syntax::lexer::is_white(c) || folium_syntax::lexer::is_delim(c))
+                {
+                    found = i.saturating_sub(1).max(start);
+                    break;
                 }
-                found
+                i += 1;
             }
+            found
         };
         let data: Arc<[u8]> = Arc::from(&buf[start.min(buf.len())..end.min(buf.len())]);
         lx.pos = (end + 1).min(buf.len());
@@ -960,4 +959,87 @@ pub fn interpret(doc: &Document, shared: &Shared, contents: &[Stream], resources
         Err(e) => return Err(e),
     }
     Ok(it.finish())
+}
+
+/// Checked `[start, start + len)` span end bounded by `buf_len`.
+/// Prevents `start + len` wraparound on hostile `/Length` entries in inline images.
+#[inline]
+pub(crate) fn checked_span_end(start: usize, len: usize, buf_len: usize) -> Option<usize> {
+    if start > buf_len {
+        return None;
+    }
+    start.checked_add(len).filter(|&end| end <= buf_len)
+}
+
+#[cfg(test)]
+mod w14_tests {
+    use super::*;
+
+    #[test]
+    fn checked_helpers_reject_overflow_and_clamp_bounds() {
+        assert_eq!(checked_span_end(usize::MAX - 3, 10, usize::MAX), None);
+        assert_eq!(checked_span_end(5, 4, 9), Some(9));
+        assert_eq!(checked_span_end(10, 0, 9), None);
+        assert_eq!(color::indexed_lookup_offset(usize::MAX, 255, 4, 3), Some(255 * 4 + 3));
+        assert_eq!(color::indexed_lookup_offset(usize::MAX, usize::MAX, 4, 0), None);
+        assert_eq!(color::indexed_lookup_offset(0, 10, 3, 3), None);
+        assert_eq!(ops::miter_limit_clamped(f64::NAN), 10.0);
+        assert_eq!(ops::miter_limit_clamped(0.25), 1.0);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_checked_span_end_bounds_and_no_wrap() {
+        let start: usize = kani::any();
+        let len: usize = kani::any();
+        let buf_len: usize = kani::any();
+        match checked_span_end(start, len, buf_len) {
+            Some(end) => {
+                assert!(start <= end);
+                assert!(end <= buf_len);
+                assert_eq!(end - start, len);
+            }
+            None => {
+                assert!(start > buf_len || start.checked_add(len).is_none_or(|e| e > buf_len));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_indexed_lookup_offset_never_overflows() {
+        let idx: usize = kani::any();
+        let hival: usize = kani::any();
+        let comps: usize = kani::any();
+        let chan: usize = kani::any();
+        kani::assume(comps <= 32);
+        kani::assume(hival <= 255 || hival >= usize::MAX - 16);
+        match color::indexed_lookup_offset(idx, hival, comps, chan) {
+            Some(off) => {
+                assert!(chan < comps);
+                assert!(off >= chan);
+                let clamped = idx.min(hival);
+                assert_eq!(off - chan, clamped * comps);
+            }
+            None => {
+                assert!(
+                    chan >= comps || idx.min(hival).checked_mul(comps).and_then(|b| b.checked_add(chan)).is_none()
+                );
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_miter_limit_clamped_finite_ge_one() {
+        let m: f64 = kani::any();
+        let out = ops::miter_limit_clamped(m);
+        assert!(out.is_finite());
+        assert!(out >= 1.0);
+        if !m.is_finite() {
+            assert!(out == 10.0);
+        }
+    }
 }

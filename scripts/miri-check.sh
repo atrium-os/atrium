@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 125
+gate_begin miri 141
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -661,6 +661,70 @@ run_miri_crate "navigator-fetch" "$REPO_ROOT/navigator-fetch" "" \
 # 125. mail-compose (--lib): RFC 5322 writer, S/MIME gossip budget, reply quoting, and HTML sanitizer.
 run_miri_crate "mail-compose" "$REPO_ROOT/mail/mail-compose" "" \
     --lib
+
+# 126. aura-mlme (--lib): 802.11 MLME management frame, IE, and capability validators (skips OS random/socket beacon test).
+run_miri_crate "aura-mlme" "$REPO_ROOT/aura" "" \
+    -p aura-mlme --lib -- --skip beacon_parsing_and_security
+
+# 127. crypta-ctl (--lib): VPN privilege-separation grant lattice, name/key validators (skips Unix socket test).
+run_miri_crate "crypta-ctl" "$REPO_ROOT/crypta" "" \
+    -p crypta-ctl --lib -- --skip over_sockets
+
+# 128. portcullis-oneshot (--lib): uid/limit containment and checked MiB parser (skips process/display socket tests).
+run_miri_crate "portcullis-oneshot" "$REPO_ROOT/portcullis" "" \
+    -p portcullis-oneshot --lib -- --skip the_uncapped_warning_reaches_the_callers_stderr --skip socket_only_display_translates_through_the_one_shot_lane_and_jaild_policy
+
+# 129. atrium-listen (--lib): socket activation fd-slot bounds, colon matcher, and backoff saturation (skips pipe/Unix socket tests).
+run_miri_crate "atrium-listen" "$REPO_ROOT/atrium-listen" "" \
+    --lib -- --skip binds_when_nothing_was_handed_over --skip takes_the_inherited_socket_once_and_only_if_it_listens --skip ready_writes_once_to_the_pipe --skip connect_waits_for_a_late_bind_and_honours_its_deadline --skip bind_socket_replaces_stale_but_not_live_or_files
+
+# 130. atrium-inspect (--lib): frame length bounds, I/O throttle basis points, and token validation (skips Unix socket/FIFO tests).
+run_miri_crate "atrium-inspect" "$REPO_ROOT/atrium-inspect" "" \
+    --lib -- --skip the_link_says_hello_hears_asks_and_notices_the_ide_go --skip bounded_regular_file_rejects_symlinks_and_fifo_without_blocking
+
+# 131. prelum-render (--lib): preview RGB capacity, sheet window, and sheet-count arithmetic (skips Ghostscript/PDF subprocess tests).
+run_miri_crate "prelum-render" "$REPO_ROOT/prelum" "" \
+    -p prelum-render --lib -- --skip actual_size_lands_where_the_pdf_says --skip fit_grows_and_shrink_does_not --skip landscape_page_is_turned_onto_portrait_paper --skip two_per_sheet_uses_both_halves --skip back_of_sheet_follows_the_printer --skip urf_and_colour --skip rewrite_keeps_drawing_and_nothing_else --skip rewrite_lays_out_like_the_raster_path --skip previews_are_small_and_laid_out_like_the_print
+
+# 132. prelum-status (--lib): saturated offline deadline calculation and job action button routing.
+run_miri_crate "prelum-status" "$REPO_ROOT/prelum-status" "" \
+    --lib
+
+# 133. vinculum-host (--lib): HCI ACL credit accounting, L2CAP header sizing, and command timeouts.
+run_miri_crate "vinculum-host" "$REPO_ROOT/vinculum" "" \
+    -p vinculum-host --lib
+
+# 134. vinculum-control (--lib): Bluetooth control frame parser, safe-name check, and BD_ADDR parser.
+run_miri_crate "vinculum-control" "$REPO_ROOT/vinculum" "" \
+    -p vinculum-control --lib
+
+# 135. vinculum-keys (--lib): Bluetooth bond key record validation and duplicate splitting.
+run_miri_crate "vinculum-keys" "$REPO_ROOT/vinculum" "" \
+    -p vinculum-keys --lib
+
+# 136. mail-smime (--lib): BER TLV length/header bounds and implicit octet chunk assembly.
+run_miri_crate "mail-smime" "$REPO_ROOT/mail/mail-smime" "" \
+    --lib
+
+# 137. mail-pgp (--lib): checked OpenPGP expiry timestamps and key usability checks (skips slow keygen under Miri).
+run_miri_crate "mail-pgp" "$REPO_ROOT/mail/mail-pgp" "-Zmiri-disable-isolation" \
+    --lib -- --skip keys_autocrypt_verify_encrypt
+
+# 138. folium-content (--lib): inline-image span bounds, indexed color lookup offset, and miter limit clamp.
+run_miri_crate "folium-content" "$REPO_ROOT/folium-content" "" \
+    --lib
+
+# 139. navigator-style (--lib): CSS tokenizer, hex color parser, selector paren depth, and value grammar (skips slow HTML cascade & huge-sheet tests).
+run_miri_crate "navigator-style" "$REPO_ROOT/navigator-style" "" \
+    --lib -- --skip cascade::tests:: --skip sheet::tests::ceilings_refuse_the_whole_sheet
+
+# 140. navigator-dom (--lib): island URL allowlist, image ceiling checks, and parent-chain cycle bounds (skips html5ever string_cache wildcard test).
+run_miri_crate "navigator-dom" "$REPO_ROOT/navigator-dom" "-Zmiri-permissive-provenance" \
+    --lib -- --skip an_island_attribute_is_read_back_through_the_list
+
+# 141. capsa-ssh (--lib): SSH-2 binary packet padding, nonce counter bump, wire reader, and AEAD round-trip.
+run_miri_crate "capsa-ssh" "$REPO_ROOT/capsa" "" \
+    -p capsa-ssh --lib
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
 # crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`

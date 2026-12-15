@@ -145,7 +145,7 @@ pub fn security(cap: u16, rsne_el: Option<&[u8]>, wpa1: bool) -> Security {
     let Some(el) = rsne_el else {
         return if cap & CAP_PRIVACY != 0 || wpa1 { Security::Refused(if wpa1 { "wpa1" } else { "wep" }) } else { Security::Open };
     };
-    let Ok(r) = Rsne::parse(&el[2..]) else {
+    let Some(r) = el.get(2..).and_then(|b| Rsne::parse(b).ok()) else {
         return Security::Refused("bad-rsne");
     };
     if r.group != rsne::CIPHER_CCMP128 {

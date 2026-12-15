@@ -121,15 +121,23 @@ pub struct Spec {
     pub fib: Option<u32>,
 }
 
+/// Pure UID invariant for one-shot workers: never root (`0`) or `u32::MAX`,
+/// and must match `expected` if pinned.
+pub(crate) fn check_run_uid_ok(uid: u32, expected: Option<u32>) -> bool {
+    if uid == 0 || uid == u32::MAX {
+        return false;
+    }
+    expected.is_none_or(|exp| exp == uid)
+}
+
 /// Verify the resolved execution account before accepting or using its UID.
 pub fn check_run_uid(account: &str, uid: u32, expected: Option<u32>) -> Result<(), String> {
     if uid == 0 || uid == u32::MAX {
         return Err(format!("one-shot account {account} cannot run as UID {uid}"));
     }
-    if let Some(expected) = expected {
-        if expected != uid {
-            return Err(format!("one-shot account {account} now has UID {uid}, expected {expected}"));
-        }
+    if !check_run_uid_ok(uid, expected) {
+        let exp = expected.unwrap_or(uid);
+        return Err(format!("one-shot account {account} now has UID {uid}, expected {exp}"));
     }
     Ok(())
 }
@@ -169,18 +177,24 @@ pub fn resolve_limits(manifest: Option<&portcullis_toml::ResourcesSection>, memo
 /// stderr is portcullisd's log, and a warning printed there never reached
 /// the person who asked for the limit (portcullis.md §6.5.2e′ snags):
 /// `run_with_stdio` also writes it to the CALLER's stderr (`tell_caller`).
+pub(crate) fn tighter_limit(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
 pub fn resolve_limits_noted(manifest: Option<&portcullis_toml::ResourcesSection>, memory_mb: Option<u64>,
                       cpu_pct: Option<u32>, require_memory_limit: bool, racct: bool)
     -> Result<(Option<jaild::protocol::RctlLimits>, Option<String>), String>
 {
-    let tighter = |a: Option<u64>, b: Option<u64>| match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)), (x, None) => x, (None, y) => y };
     let declared_mb = match manifest.and_then(|r| r.memory.as_deref()) {
         Some(m) => Some(parse_mib(m).ok_or_else(|| format!("[resources].memory {m:?} is not a size"))?),
         None => None,
     };
-    let mem = tighter(declared_mb, memory_mb);
-    let cpu = tighter(manifest.and_then(|r| r.cpu).map(u64::from), cpu_pct.map(u64::from)).map(|c| c as u32);
+    let mem = tighter_limit(declared_mb, memory_mb);
+    let cpu = tighter_limit(manifest.and_then(|r| r.cpu).map(u64::from), cpu_pct.map(u64::from)).map(|c| c as u32);
     if require_memory_limit && mem.is_none() {
         return Err("a memory limit is required and none was given (neither --memory nor \
                     the manifest's [resources].memory)".into());
@@ -219,19 +233,46 @@ pub fn tell_caller(msg: &str, caller_stderr: Option<&std::os::fd::OwnedFd>) {
     }
 }
 
+pub(crate) fn parse_mib_bytes(mut s: &[u8]) -> Option<u64> {
+    while let Some((&b, rest)) = s.split_first() {
+        if b.is_ascii_whitespace() { s = rest; } else { break; }
+    }
+    while let Some((&b, rest)) = s.split_last() {
+        if b.is_ascii_whitespace() { s = rest; } else { break; }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let (mut digits, mult) = match s[s.len() - 1].to_ascii_uppercase() {
+        b'K' => (&s[..s.len() - 1], 1024u64),
+        b'M' => (&s[..s.len() - 1], 1024u64 * 1024),
+        b'G' => (&s[..s.len() - 1], 1024u64 * 1024 * 1024),
+        b'T' => (&s[..s.len() - 1], 1024u64 * 1024 * 1024 * 1024),
+        _ => (s, 1u64),
+    };
+    while let Some((&b, rest)) = digits.split_first() {
+        if b.is_ascii_whitespace() { digits = rest; } else { break; }
+    }
+    while let Some((&b, rest)) = digits.split_last() {
+        if b.is_ascii_whitespace() { digits = rest; } else { break; }
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    let bytes = val.checked_mul(mult)?;
+    Some(bytes.div_ceil(1024 * 1024))
+}
+
 /// `512M`, `2G`, `1024K`, or a bare byte count → MiB (rounded up).
 pub fn parse_mib(s: &str) -> Option<u64> {
-    let s = s.trim();
-    if s.is_empty() { return None }
-    let (digits, mult) = match s.as_bytes()[s.len() - 1].to_ascii_uppercase() {
-        b'K' => (&s[..s.len() - 1], 1024u64),
-        b'M' => (&s[..s.len() - 1], 1024 * 1024),
-        b'G' => (&s[..s.len() - 1], 1024 * 1024 * 1024),
-        b'T' => (&s[..s.len() - 1], 1024u64 * 1024 * 1024 * 1024),
-        _ => (s, 1),
-    };
-    let bytes = digits.trim().parse::<u64>().ok()?.checked_mul(mult)?;
-    Some(bytes.div_ceil(1024 * 1024))
+    parse_mib_bytes(s.as_bytes())
 }
 
 /// Why a one-shot run did not happen. `Exit` is the jailed process's own
@@ -1221,5 +1262,50 @@ mod pane_tests {
         assert_eq!((r.memory.as_deref(), r.storage.as_deref()), (Some("1G"), None));
         let mut none = portcullis_toml::Manifest::from_str(&text.replace("\"app-settings\"", "").replace("[roles.app-settings]\nentry = \"bin/web-settings\"\ndata = \"var/db/web\"\n", "")).unwrap();
         assert!(super::as_pane(&mut none).is_err(), "no pane, nothing run");
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::{check_run_uid_ok, parse_mib_bytes, tighter_limit};
+
+    #[kani::proof]
+    fn prove_check_run_uid_refuses_root_and_mismatch() {
+        let uid: u32 = kani::any();
+        let exp: Option<u32> = kani::any();
+        assert!(!check_run_uid_ok(0, exp));
+        assert!(!check_run_uid_ok(u32::MAX, exp));
+        if let Some(e) = exp {
+            if uid != e {
+                assert!(!check_run_uid_ok(uid, Some(e)));
+            } else if uid != 0 && uid != u32::MAX {
+                assert!(check_run_uid_ok(uid, Some(e)));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_tighter_limit_never_loosens_bounds() {
+        let a: Option<u64> = kani::any();
+        let b: Option<u64> = kani::any();
+        let res = tighter_limit(a, b);
+        if let (Some(av), Some(r)) = (a, res) {
+            assert!(r <= av);
+        }
+        if let (Some(bv), Some(r)) = (b, res) {
+            assert!(r <= bv);
+        }
+        assert_eq!(res.is_none(), a.is_none() && b.is_none());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_parse_mib_bytes_total_and_checked() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Some(mib) = parse_mib_bytes(&buf[..len]) {
+            assert!(mib <= u64::MAX / (1024 * 1024) + 1);
+        }
     }
 }

@@ -123,24 +123,37 @@ pub struct PacketCipher {
     iv: [u8; 12],
 }
 
+/// Increment the 64-bit invocation counter in `iv[4..12]` while keeping the
+/// 4-byte fixed field `iv[0..4]` untouched (RFC 5647 / OpenSSH AEAD).
+#[inline]
+pub(crate) fn bump_nonce(iv: &mut [u8; 12]) {
+    let mut c = u64::from_be_bytes([iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10], iv[11]]);
+    c = c.wrapping_add(1);
+    iv[4..].copy_from_slice(&c.to_be_bytes());
+}
+
 impl PacketCipher {
     pub fn new(name: &str, key: &[u8], iv: &[u8]) -> Result<Self, Error> {
         let gcm = match name {
             "aes256-gcm@openssh.com" => Gcm::A256(Box::new(Aes256Gcm::new_from_slice(key).map_err(|_| Error::Protocol("key length"))?)),
-            "aes128-gcm@openssh.com" => Gcm::A128(Box::new(Aes128Gcm::new_from_slice(&key[..16]).map_err(|_| Error::Protocol("key length"))?)),
+            "aes128-gcm@openssh.com" => {
+                let k16 = key.get(..16).ok_or(Error::Protocol("key length"))?;
+                Gcm::A128(Box::new(Aes128Gcm::new_from_slice(k16).map_err(|_| Error::Protocol("key length"))?))
+            }
             _ => return Err(Error::Protocol("cipher not offered")),
         };
-        let mut v = [0u8; 12];
-        v.copy_from_slice(&iv[..12]);
+        let v: [u8; 12] = iv
+            .get(..12)
+            .ok_or(Error::Protocol("iv length"))?
+            .try_into()
+            .map_err(|_| Error::Protocol("iv length"))?;
         Ok(PacketCipher { gcm, iv: v })
     }
     pub fn key_len(name: &str) -> usize {
         if name == "aes128-gcm@openssh.com" { 16 } else { 32 }
     }
     fn bump(&mut self) {
-        let mut c = u64::from_be_bytes(self.iv[4..].try_into().unwrap());
-        c = c.wrapping_add(1);
-        self.iv[4..].copy_from_slice(&c.to_be_bytes());
+        bump_nonce(&mut self.iv);
     }
     /// Encrypts `body` (padding length, payload, padding) in place; returns the tag.
     pub fn seal(&mut self, len: &[u8; 4], body: &mut [u8]) -> [u8; 16] {

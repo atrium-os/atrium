@@ -41,26 +41,55 @@ impl std::fmt::Display for Addr {
     }
 }
 
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_addr_bytes(b: &[u8]) -> Result<Addr, &'static str> {
+    let (hex, random) = if b.len() >= 2 && b[b.len() - 2] == b'/' && b[b.len() - 1] == b'r' {
+        (&b[..b.len() - 2], true)
+    } else {
+        (b, false)
+    };
+    if hex.len() != 17 {
+        let mut colons = 0usize;
+        let mut j = 0usize;
+        while j < hex.len() {
+            if hex[j] == b':' {
+                colons += 1;
+            }
+            j += 1;
+        }
+        if colons != 5 {
+            return Err("address is six hex octets AA:BB:CC:DD:EE:FF[/r]");
+        }
+        return Err("address octet is two hex digits");
+    }
+    let mut bytes = [0u8; 6];
+    let mut i = 0;
+    while i < 6 {
+        let base = i * 3;
+        if i > 0 && hex[base - 1] != b':' {
+            return Err("address is six hex octets AA:BB:CC:DD:EE:FF[/r]");
+        }
+        let hi = hex_val(hex[base]).ok_or("address octet is two hex digits")?;
+        let lo = hex_val(hex[base + 1]).ok_or("address octet is two hex digits")?;
+        bytes[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    Ok(Addr { bytes, random })
+}
+
 impl std::str::FromStr for Addr {
     type Err = &'static str;
     /// `AA:BB:CC:DD:EE:FF`, with `/r` for a random address.
     fn from_str(s: &str) -> Result<Addr, &'static str> {
-        let (hex, random) = match s.strip_suffix("/r") {
-            Some(h) => (h, true),
-            None => (s, false),
-        };
-        let parts: Vec<&str> = hex.split(':').collect();
-        if parts.len() != 6 {
-            return Err("address is six hex octets AA:BB:CC:DD:EE:FF[/r]");
-        }
-        let mut bytes = [0u8; 6];
-        for (b, p) in bytes.iter_mut().zip(parts) {
-            if p.len() != 2 {
-                return Err("address octet is two hex digits");
-            }
-            *b = u8::from_str_radix(p, 16).map_err(|_| "address octet is two hex digits")?;
-        }
-        Ok(Addr { bytes, random })
+        parse_addr_bytes(s.as_bytes())
     }
 }
 
@@ -152,9 +181,23 @@ pub enum Event {
 /// to U+200D, U+2060, U+FEFF) are removed, so a device cannot break or
 /// redraw the line it is shown on, hide a character or pose as another;
 /// whitespace at the ends is trimmed.
+pub(crate) fn is_safe_name_char(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{2060}'
+                | '\u{FEFF}'
+                | '\u{061C}'
+        )
+}
+
 pub fn clean_name(name: &str) -> String {
-    let keep = |c: &char| !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}' | '\u{2028}' | '\u{2029}' | '\u{2060}' | '\u{FEFF}' | '\u{061C}');
-    name.chars().filter(keep).collect::<String>().trim().to_string()
+    name.chars().filter(|&c| is_safe_name_char(c)).collect::<String>().trim().to_string()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -178,6 +221,18 @@ pub struct Reader {
     buf: Vec<u8>,
 }
 
+pub(crate) fn parse_frame_end(buf_len: usize, head: [u8; 4]) -> Result<Option<usize>, WireError> {
+    let n = u32::from_le_bytes(head) as usize;
+    if n > MAX_MESSAGE {
+        return Err(WireError::TooLong);
+    }
+    let end = 4usize.checked_add(n).ok_or(WireError::TooLong)?;
+    if buf_len < end {
+        return Ok(None);
+    }
+    Ok(Some(end))
+}
+
 impl Reader {
     pub fn push(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
@@ -186,18 +241,15 @@ impl Reader {
     /// The next whole message, if one has arrived. An error poisons the
     /// stream: the caller drops the connection.
     pub fn next<T: for<'de> Deserialize<'de>>(&mut self) -> Result<Option<T>, WireError> {
-        if self.buf.len() < 4 {
+        let Some(head) = self.buf.get(..4) else {
             return Ok(None);
-        }
-        let n = u32::from_le_bytes(self.buf[..4].try_into().expect("4")) as usize;
-        if n > MAX_MESSAGE {
-            return Err(WireError::TooLong);
-        }
-        if self.buf.len() < 4 + n {
+        };
+        let hdr = [head[0], head[1], head[2], head[3]];
+        let Some(end) = parse_frame_end(self.buf.len(), hdr)? else {
             return Ok(None);
-        }
-        let m = postcard::from_bytes(&self.buf[4..4 + n]).map_err(|_| WireError::Malformed)?;
-        self.buf.drain(..4 + n);
+        };
+        let m = postcard::from_bytes(&self.buf[4..end]).map_err(|_| WireError::Malformed)?;
+        self.buf.drain(..end);
         Ok(Some(m))
     }
 }
@@ -261,5 +313,59 @@ pub mod audio {
         OpenMedia,
         CloseMedia,
         Avctp(Vec<u8>),
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::{is_safe_name_char, parse_addr_bytes, parse_frame_end, WireError, MAX_MESSAGE};
+
+    #[kani::proof]
+    fn prove_parse_frame_end_bounds() {
+        let buf_len: usize = kani::any();
+        let head: [u8; 4] = kani::any();
+        let n = u32::from_le_bytes(head) as usize;
+        match parse_frame_end(buf_len, head) {
+            Ok(None) => {
+                assert!(n <= MAX_MESSAGE && buf_len < 4 + n);
+            }
+            Ok(Some(end)) => {
+                assert!((4..=4 + MAX_MESSAGE).contains(&end) && end <= buf_len);
+            }
+            Err(e) => {
+                assert_eq!(e, WireError::TooLong);
+                assert!(n > MAX_MESSAGE);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_is_safe_name_char_blocks_controls_and_bidi() {
+        let c: char = kani::any();
+        if is_safe_name_char(c) {
+            assert!(!c.is_control());
+            assert!(c != '\u{202E}' && c != '\u{202A}' && c != '\u{200B}' && c != '\u{FEFF}' && c != '\u{2028}');
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn prove_parse_addr_bytes_exact_format() {
+        let buf: [u8; 19] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Ok(addr) = parse_addr_bytes(&buf[..len]) {
+            if addr.random {
+                assert_eq!(len, 19);
+                assert_eq!(&buf[17..19], b"/r");
+            } else {
+                assert_eq!(len, 17);
+            }
+            assert_eq!(buf[2], b':');
+            assert_eq!(buf[5], b':');
+            assert_eq!(buf[8], b':');
+            assert_eq!(buf[11], b':');
+            assert_eq!(buf[14], b':');
+        }
     }
 }

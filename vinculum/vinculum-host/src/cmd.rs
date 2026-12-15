@@ -61,7 +61,7 @@ impl<T> CommandQueue<T> {
             return None;
         }
         let (cmd, tag) = self.queue.pop_front()?;
-        self.in_flight = Some(InFlight { op: cmd.op_code, tag, deadline_ms: now_ms + COMMAND_TIMEOUT_MS });
+        self.in_flight = Some(InFlight { op: cmd.op_code, tag, deadline_ms: now_ms.saturating_add(COMMAND_TIMEOUT_MS) });
         Some(cmd)
     }
 
@@ -76,7 +76,7 @@ impl<T> CommandQueue<T> {
         match &self.in_flight {
             Some(f) if f.op == op => self.in_flight.take().map(|f| f.tag),
             _ => {
-                self.violations += 1;
+                self.violations = self.violations.saturating_add(1);
                 None
             }
         }

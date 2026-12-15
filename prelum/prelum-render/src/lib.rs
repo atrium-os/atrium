@@ -269,10 +269,32 @@ pub struct Stats {
     pub bands: u32,
 }
 
+/// Checked byte capacity for an RGB sheet preview (`w * h * 3`), refusing integer wraparound.
+pub(crate) fn preview_rgb_capacity(w: u32, h: u32) -> Result<usize, Error> {
+    let w = usize::try_from(w).map_err(|_| Error::Settings("preview size"))?;
+    let h = usize::try_from(h).map_err(|_| Error::Settings("preview size"))?;
+    w.checked_mul(h)
+        .and_then(|px| px.checked_mul(3))
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .ok_or(Error::Settings("preview size"))
+}
+
+/// Bounded 1-based `(first, end)` preview window clamped by `MAX_PREVIEWS` and `sheets`.
+pub(crate) fn preview_sheet_window(first: u32, count: u32, sheets: u32) -> (u32, u32) {
+    let start = first.max(1);
+    let cap = start.saturating_add(count.min(MAX_PREVIEWS));
+    let ceil = sheets.saturating_add(1);
+    (start, cap.min(ceil))
+}
+
+pub(crate) fn sheet_count_for(pages_len: usize, per_sheet: u8) -> u32 {
+    let per = per_sheet.clamp(1, 4) as usize;
+    u32::try_from(pages_len.div_ceil(per)).unwrap_or(u32::MAX)
+}
+
 /// Sheet count for these settings (URF states it up front; the sheet shows it).
 pub fn sheet_count(s: &Settings) -> u32 {
-    let per = s.per_sheet.clamp(1, 4) as usize;
-    s.pages.len().div_ceil(per) as u32
+    sheet_count_for(s.pages.len(), s.per_sheet)
 }
 
 fn check(doc: &Doc, s: &Settings) -> Result<(f64, f64), Error> {
@@ -334,8 +356,9 @@ struct Collect {
 
 impl Sheets for Collect {
     fn begin(&mut self, h: &PageHeader) -> Result<(), Error> {
-        self.next += 1;
-        self.out.push(Preview { sheet: self.next, w: h.width, h: h.height, rgb: Vec::with_capacity((h.width * h.height * 3) as usize) });
+        let cap = preview_rgb_capacity(h.width, h.height)?;
+        self.next = self.next.saturating_add(1);
+        self.out.push(Preview { sheet: self.next, w: h.width, h: h.height, rgb: Vec::with_capacity(cap) });
         Ok(())
     }
     fn row(&mut self, r: &[u8]) -> Result<(), Error> {
@@ -362,8 +385,7 @@ pub fn preview(doc: &Doc, s: &Settings, first: u32, count: u32, longest: u32, ca
     p.color = ColorSpace::SRgb8;
     p.duplex = Duplex::Simplex;
     let sheets = sheet_count(&p);
-    let first = first.max(1);
-    let last = first.saturating_add(count.min(MAX_PREVIEWS)).min(sheets + 1);
+    let (first, last) = preview_sheet_window(first, count, sheets);
     let mut c = Collect { out: Vec::new(), next: first - 1 };
     if first <= sheets {
         draw_sheets(doc, &p, &mut c, first - 1..last - 1, cancel, &mut |_, _| {})?;
@@ -532,3 +554,62 @@ fn draw_band(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod w14_tests {
+    use super::{preview_rgb_capacity, preview_sheet_window, MAX_PREVIEWS};
+
+    #[test]
+    fn preview_rgb_capacity_and_window_prevent_overflow() {
+        assert!(preview_rgb_capacity(u32::MAX, u32::MAX).is_err());
+        assert!(preview_rgb_capacity(1u32 << 31, 1u32 << 31).is_err());
+        assert_eq!(preview_rgb_capacity(10, 20).unwrap(), 600);
+        let (start, end) = preview_sheet_window(1, u32::MAX, u32::MAX);
+        assert_eq!(start, 1);
+        assert_eq!(end - start, MAX_PREVIEWS);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::{preview_rgb_capacity, preview_sheet_window, sheet_count_for, MAX_PREVIEWS};
+
+    #[kani::proof]
+    fn prove_preview_rgb_capacity_no_overflow() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        if let Ok(cap) = preview_rgb_capacity(w, h) {
+            let expected = (w as u128) * (h as u128) * 3;
+            assert_eq!(cap as u128, expected);
+            assert!(cap <= isize::MAX as usize);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_preview_sheet_window_bounds() {
+        let first: u32 = kani::any();
+        let count: u32 = kani::any();
+        let sheets: u32 = kani::any();
+        let (start, end) = preview_sheet_window(first, count, sheets);
+        assert!(start >= 1);
+        if start <= sheets {
+            assert!(end >= start);
+            assert!(end - start <= MAX_PREVIEWS);
+            assert!(end <= sheets.saturating_add(1));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_sheet_count_for_never_underestimates_or_wraps() {
+        let pages_len: usize = kani::any();
+        let per_sheet: u8 = kani::any();
+        let sheets = sheet_count_for(pages_len, per_sheet);
+        let per = per_sheet.clamp(1, 4) as u128;
+        let ceil = (pages_len as u128).div_ceil(per);
+        if ceil <= u32::MAX as u128 {
+            assert_eq!(u128::from(sheets), ceil);
+        } else {
+            assert_eq!(sheets, u32::MAX);
+        }
+    }
+}

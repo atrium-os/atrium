@@ -303,15 +303,60 @@ fn number(cv: &Cv) -> R<f64> {
     match cv { Cv::T(Tok::Number { value, .. }) => finite(*value), _ => Err("expected a number".into()) }
 }
 
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Zero-alloc parser for CSS hex colors (`#rgb`, `#rrggbb`, `#rrggbbaa`).
+/// Rejects invalid lengths before decoding nibbles so malformed hashes never allocate.
+pub(crate) fn parse_hex_color_bytes(b: &[u8]) -> Option<Rgba> {
+    match b.len() {
+        3 => {
+            let (r, g, b0) = (hex_nibble(b[0])?, hex_nibble(b[1])?, hex_nibble(b[2])?);
+            Some(Rgba { r: r * 17, g: g * 17, b: b0 * 17, a: 255 })
+        }
+        6 => {
+            let r = hex_nibble(b[0])? * 16 + hex_nibble(b[1])?;
+            let g = hex_nibble(b[2])? * 16 + hex_nibble(b[3])?;
+            let b0 = hex_nibble(b[4])? * 16 + hex_nibble(b[5])?;
+            Some(Rgba { r, g, b: b0, a: 255 })
+        }
+        8 => {
+            let r = hex_nibble(b[0])? * 16 + hex_nibble(b[1])?;
+            let g = hex_nibble(b[2])? * 16 + hex_nibble(b[3])?;
+            let b0 = hex_nibble(b[4])? * 16 + hex_nibble(b[5])?;
+            let a = hex_nibble(b[6])? * 16 + hex_nibble(b[7])?;
+            Some(Rgba { r, g, b: b0, a })
+        }
+        _ => None,
+    }
+}
+
+/// Quantize a CSS channel or scaled alpha in `[0, 255]` with half-up rounding,
+/// clamping non-finite inputs safely to `0`.
+#[inline]
+pub(crate) fn quantize_u8(v: f64) -> u8 {
+    if v.is_finite() {
+        (v.clamp(0.0, 255.0) + 0.5).floor() as u8
+    } else {
+        0
+    }
+}
+
 fn hex_color(h: &str) -> R<Rgba> {
-    let d: Vec<u8> = h.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect::<Option<_>>().ok_or("bad hex colour")?;
-    let (r, g, b, a) = match d.len() {
-        3 => (d[0] * 17, d[1] * 17, d[2] * 17, 255),
-        6 => (d[0] * 16 + d[1], d[2] * 16 + d[3], d[4] * 16 + d[5], 255),
-        8 => (d[0] * 16 + d[1], d[2] * 16 + d[3], d[4] * 16 + d[5], d[6] * 16 + d[7]),
-        _ => return Err(format!("#{h}: hex colours are #rgb, #rrggbb or #rrggbbaa (§3.6)")),
-    };
-    Ok(Rgba { r, g, b, a })
+    if let Some(rgba) = parse_hex_color_bytes(h.as_bytes()) {
+        return Ok(rgba);
+    }
+    if !h.bytes().all(|b| hex_nibble(b).is_some()) {
+        return Err("bad hex colour".into());
+    }
+    Err(format!("#{h}: hex colours are #rgb, #rrggbb or #rrggbbaa (§3.6)"))
 }
 
 fn color(cv: &Cv) -> R<Color> {
@@ -348,8 +393,12 @@ fn color(cv: &Cv) -> R<Color> {
                 (hue(h + 1.0 / 3.0) * 255.0, hue(h) * 255.0, hue(h - 1.0 / 3.0) * 255.0)
             };
             // Round half to even is avoided: one stated rule, half up.
-            let q8 = |v: f64| (v + 0.5).floor() as u8;
-            Ok(Color::Rgba(Rgba { r: q8(r), g: q8(g), b: q8(b), a: q8(alpha * 255.0) }))
+            Ok(Color::Rgba(Rgba {
+                r: quantize_u8(r),
+                g: quantize_u8(g),
+                b: quantize_u8(b),
+                a: quantize_u8(alpha * 255.0),
+            }))
         }
         _ => Err("expected a colour".into()),
     }

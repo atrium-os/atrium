@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 234
+    gate_begin kani 266
 else
     RUN_VAAHANA=1
-    gate_begin kani 236
+    gate_begin kani 268
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -688,5 +688,101 @@ run_kani_crate \
     "$ROOT/mail/mail-compose/Cargo.toml" \
     4 \
     --lib
+
+run_kani_crate \
+    "aura-mlme" \
+    "$ROOT/aura/Cargo.toml" \
+    3 \
+    -p aura-mlme --lib
+
+run_kani_crate \
+    "crypta-ctl" \
+    "$ROOT/crypta/Cargo.toml" \
+    3 \
+    -p crypta-ctl --lib
+
+run_kani_crate \
+    "portcullis-oneshot" \
+    "$ROOT/portcullis/Cargo.toml" \
+    3 \
+    -p portcullis-oneshot --lib
+
+run_kani_crate \
+    "atrium-listen" \
+    "$ROOT/atrium-listen/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-inspect" \
+    "$ROOT/atrium-inspect/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "prelum-render" \
+    "$ROOT/prelum/Cargo.toml" \
+    3 \
+    -p prelum-render --lib
+
+run_kani_crate \
+    "prelum-status" \
+    "$ROOT/prelum-status/Cargo.toml" \
+    2 \
+    --lib
+
+run_kani_crate \
+    "vinculum-host" \
+    "$ROOT/vinculum/Cargo.toml" \
+    3 \
+    -p vinculum-host --lib
+
+run_kani_crate \
+    "vinculum-control" \
+    "$ROOT/vinculum/Cargo.toml" \
+    3 \
+    -p vinculum-control --lib
+
+run_kani_crate \
+    "vinculum-keys" \
+    "$ROOT/vinculum/Cargo.toml" \
+    3 \
+    -p vinculum-keys --lib
+
+run_kani_crate \
+    "mail-smime" \
+    "$ROOT/mail/mail-smime/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "mail-pgp" \
+    "$ROOT/mail/mail-pgp/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "folium-content" \
+    "$ROOT/folium-content/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "navigator-style" \
+    "$ROOT/navigator-style/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "navigator-dom" \
+    "$ROOT/navigator-dom/Cargo.toml" \
+    4 \
+    --lib
+
+run_kani_crate \
+    "capsa-ssh" \
+    "$ROOT/capsa/Cargo.toml" \
+    4 \
+    -p capsa-ssh --lib
 
 gate_end

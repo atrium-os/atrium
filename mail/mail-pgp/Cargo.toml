@@ -10,3 +10,6 @@ pgp = { version = "0.21", default-features = false }
 rand = "0.8"
 
 [dev-dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

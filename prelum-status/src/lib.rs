@@ -45,6 +45,10 @@ pub struct Notices {
     started: bool,
 }
 
+pub(crate) fn offline_due_in(alert_since: u64, offline_after: u64, now: u64) -> u64 {
+    alert_since.saturating_add(offline_after).saturating_sub(now)
+}
+
 impl Notices {
     pub fn new(offline_after: u64) -> Notices {
         Notices { offline_after, printed_notice: true, told_ended: HashSet::new(), up: HashSet::new(), started: false }
@@ -107,7 +111,7 @@ impl Notices {
     pub fn next_due(&self, jobs: &[Job], now: u64) -> Option<u64> {
         jobs.iter()
             .filter(|j| !j.phase.ended() && j.alert == Some(Alert::Offline) && !self.up.contains(&Key::Alert(j.id, Alert::Offline)))
-            .map(|j| (j.alert_since + self.offline_after).saturating_sub(now))
+            .map(|j| offline_due_in(j.alert_since, self.offline_after, now))
             .min()
     }
 }
@@ -287,5 +291,46 @@ mod tests {
         assert!(p.nodes.contains(&StatusNode::Text { text: "Office \u{b7} Printing page 2 of 3".into(), style: StatusText::Secondary }));
         assert!(p.nodes.contains(&StatusNode::Button { id: 7, label: "Cancel".into(), primary: false, enabled: true }));
         assert!(ICON.len() <= forum_ctl::STATUS_MAX_SVG);
+    }
+
+    #[test]
+    fn next_due_saturates_near_u64_max() {
+        let mut n = Notices::new(120);
+        n.update(&[], &names(), 0);
+        let j = [job(1, Phase::Pending, Some(Alert::Offline), u64::MAX - 10)];
+        assert_eq!(n.next_due(&j, u64::MAX - 20), Some(20));
+        assert_eq!(offline_due_in(u64::MAX, 120, 10), u64::MAX - 10);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::{offline_due_in, JobAction, RELEASE_BIT};
+
+    #[kani::proof]
+    fn prove_offline_due_in_never_overflows() {
+        let alert_since: u64 = kani::any();
+        let offline_after: u64 = kani::any();
+        let now: u64 = kani::any();
+        let rem = offline_due_in(alert_since, offline_after, now);
+        if now >= alert_since.saturating_add(offline_after) {
+            assert_eq!(rem, 0);
+        } else {
+            assert_eq!(u128::from(rem), (u128::from(alert_since) + u128::from(offline_after)).min(u128::from(u64::MAX)) - u128::from(now));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_job_action_button_id_roundtrip() {
+        let job: u64 = kani::any();
+        let is_release: bool = kani::any();
+        let action = if is_release { JobAction::Release(job) } else { JobAction::Cancel(job) };
+        if let Some(btn) = action.button_id() {
+            assert!(job < u64::from(RELEASE_BIT));
+            assert_eq!(btn & RELEASE_BIT != 0, is_release);
+            assert_eq!(JobAction::from_button(btn), action);
+        } else {
+            assert!(job >= u64::from(RELEASE_BIT));
+        }
     }
 }

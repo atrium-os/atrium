@@ -59,24 +59,88 @@ pub const ISLAND_ATTR: &str = "atrium-island";
 /// Whether the address is public is the fetcher's rule at press time
 /// (threat model §2.1), and whether the box is big enough to be content is
 /// the renderer's ([`ISLAND_MIN_W`] × [`ISLAND_MIN_H`]).
+#[inline]
+fn scheme_eq_http_or_https(s: &[u8]) -> bool {
+    (s.len() == 4 && s.eq_ignore_ascii_case(b"http"))
+        || (s.len() == 5 && s.eq_ignore_ascii_case(b"https"))
+}
+
+#[inline]
+pub(crate) fn authority_bytes_ok(rest: &[u8]) -> bool {
+    let mut end = 0usize;
+    while end < rest.len() {
+        let b = rest[end];
+        if b == b'/' || b == b'?' || b == b'#' {
+            break;
+        }
+        if b == b'@' {
+            return false;
+        }
+        end += 1;
+    }
+    end > 0
+}
+
+/// Zero-alloc byte validator for untrusted `<video>` / `<iframe>` island URLs.
+/// Rejects control chars, whitespace, backslashes, userinfo (`@`), and any scheme
+/// other than `http:` / `https:`.
+pub(crate) fn island_url_bytes_allowed(s: &[u8]) -> bool {
+    if s.is_empty() || s.len() > ISLAND_URL_MAX {
+        return false;
+    }
+    let mut first_colon = None;
+    let mut i = 0usize;
+    while i < s.len() {
+        let b = s[i];
+        if b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\' {
+            return false;
+        }
+        if b == b':' && first_colon.is_none() {
+            first_colon = Some(i);
+        }
+        i += 1;
+    }
+    let scheme_end = first_colon.filter(|&colon| {
+        if colon == 0 {
+            return false;
+        }
+        let mut k = 0usize;
+        while k < colon {
+            let b = s[k];
+            let valid = if k == 0 {
+                b.is_ascii_alphabetic()
+            } else {
+                b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.'
+            };
+            if !valid {
+                return false;
+            }
+            k += 1;
+        }
+        true
+    });
+    match scheme_end {
+        Some(colon) => {
+            if !scheme_eq_http_or_https(&s[..colon]) {
+                return false;
+            }
+            match s.get(colon + 1..colon + 3) {
+                Some(b"//") => authority_bytes_ok(&s[colon + 3..]),
+                _ => false,
+            }
+        }
+        None => match s.get(..2) {
+            Some(b"//") => authority_bytes_ok(&s[2..]),
+            _ => true,
+        },
+    }
+}
+
 pub fn island_url(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() || s.len() > ISLAND_URL_MAX || s.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') { return None }
     if let Some(c) = recognised_embed(s) { return Some(c) }
-    let authority_ok = |rest: &str| {
-        let auth = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-        !auth.is_empty() && !auth.contains('@')
-    };
-    let scheme_end = s.find(':').filter(|&i| i > 0 && s[..i].bytes().enumerate()
-        .all(|(k, b)| b.is_ascii_alphabetic() || (k > 0 && (b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.')))));
-    let ok = match scheme_end {
-        Some(i) => {
-            let scheme = s[..i].to_ascii_lowercase();
-            (scheme == "https" || scheme == "http") && s[i + 1..].strip_prefix("//").is_some_and(authority_ok)
-        }
-        None => match s.strip_prefix("//") { Some(rest) => authority_ok(rest), None => true },
-    };
-    ok.then(|| s.to_string())
+    island_url_bytes_allowed(s.as_bytes()).then(|| s.to_string())
 }
 
 /// The iframe source shared by the converter's recording and the normalizer.

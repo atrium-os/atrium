@@ -37,6 +37,18 @@ pub struct Credits {
     pub violations: u32,
 }
 
+pub(crate) fn credit_return_step(free: u16, outstanding: u16, total: u16, returned: u16) -> (u16, u16, bool) {
+    let over = returned > outstanding;
+    let back = returned.min(outstanding);
+    let new_out = outstanding - back;
+    let new_free = free.saturating_add(back).min(total);
+    (new_free, new_out, over)
+}
+
+pub(crate) fn l2cap_hdr_wanted(buf_len: usize, h0: u8, h1: u8) -> Option<usize> {
+    (buf_len >= 4).then(|| 4 + u16::from_le_bytes([h0, h1]) as usize)
+}
+
 impl Credits {
     pub fn new(bredr_total: u16, le_total: u16) -> Credits {
         Credits {
@@ -79,7 +91,8 @@ impl Credits {
             return false;
         }
         *f -= 1;
-        self.outstanding.entry(handle).or_insert((p, 0)).1 += 1;
+        let entry = &mut self.outstanding.entry(handle).or_insert((p, 0)).1;
+        *entry = entry.saturating_add(1);
         true
     }
 
@@ -92,24 +105,25 @@ impl Credits {
     pub fn completed(&mut self, handle: u16, n: u16) {
         let Some((p, out)) = self.outstanding.get_mut(&handle) else {
             if n > 0 {
-                self.violations += 1;
+                self.violations = self.violations.saturating_add(1);
             }
             return;
         };
-        let back = if n > *out {
-            self.violations += 1;
-            *out
-        } else {
-            n
-        };
-        *out -= back;
         let p = *p;
+        let cur_out = *out;
         let total = match self.pool_of(p) {
             Pool::Le => self.le_total,
             Pool::BrEdr => self.bredr_total,
         };
-        let f = self.free_mut(p);
-        *f = (*f + back).min(total);
+        let cur_free = *self.free_mut(p);
+        let (new_free, new_out, over) = credit_return_step(cur_free, cur_out, total, n);
+        if over {
+            self.violations = self.violations.saturating_add(1);
+        }
+        if let Some((_, o)) = self.outstanding.get_mut(&handle) {
+            *o = new_out;
+        }
+        *self.free_mut(p) = new_free;
     }
 
     /// A connection ended: the controller flushes its packets, so its
@@ -121,7 +135,7 @@ impl Credits {
                 Pool::BrEdr => self.bredr_total,
             };
             let f = self.free_mut(p);
-            *f = (*f + out).min(total);
+            *f = f.saturating_add(out).min(total);
         }
     }
 }
@@ -171,7 +185,7 @@ impl Reassembler {
         } else if !self.active {
             return Err(ReassemblyError::Orphan);
         }
-        if self.buf.len() + data.len() > MAX_PDU {
+        if self.buf.len().checked_add(data.len()).is_none_or(|n| n > MAX_PDU) {
             self.reset();
             return Err(ReassemblyError::TooLong);
         }
@@ -196,7 +210,7 @@ impl Reassembler {
     }
 
     fn wanted(&self) -> Option<usize> {
-        (self.buf.len() >= 4).then(|| 4 + u16::from_le_bytes([self.buf[0], self.buf[1]]) as usize)
+        l2cap_hdr_wanted(self.buf.len(), *self.buf.first()?, *self.buf.get(1)?)
     }
 
     fn take_complete(&mut self) -> Option<Pdu> {
@@ -279,5 +293,11 @@ mod tests {
         // a complete PDU in the interrupting fragment is not lost
         r.push(true, &[4, 0, 4, 0]).unwrap();
         assert_eq!(r.push(true, &[1, 0, 5, 0, 7]), Ok(Pushed { pdu: Some(Pdu { cid: 5, payload: vec![7] }), interrupted: true }));
+    }
+
+    #[test]
+    fn credit_return_step_saturates_free_and_clamps_total() {
+        assert_eq!(credit_return_step(u16::MAX, 5, u16::MAX, 5), (u16::MAX, 0, false));
+        assert_eq!(credit_return_step(1, 2, 3, 10), (3, 0, true));
     }
 }

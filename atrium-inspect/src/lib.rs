@@ -102,15 +102,31 @@ impl Decoder {
 
     pub fn next<T: for<'de> Deserialize<'de>>(&mut self) -> Result<Option<T>, String> {
         let Some(head) = self.buf.get(..4) else { return Ok(None) };
-        let n = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        if n > MAX_FRAME {
-            return Err(format!("a frame of {n} bytes (at most {MAX_FRAME})"));
-        }
-        let Some(body) = self.buf.get(4..4 + n) else { return Ok(None) };
+        let hdr = [head[0], head[1], head[2], head[3]];
+        let Some(end) = parse_frame_end(self.buf.len(), hdr).map_err(|n| {
+            format!("a frame of {n} bytes (at most {MAX_FRAME})")
+        })? else {
+            return Ok(None);
+        };
+        let body = &self.buf[4..end];
         let msg = postcard::from_bytes(body).map_err(|e| format!("a frame that does not decode: {e}"))?;
-        self.buf.drain(..4 + n);
+        self.buf.drain(..end);
         Ok(Some(msg))
     }
+}
+
+pub(crate) fn parse_frame_end(buf_len: usize, head: [u8; 4]) -> Result<Option<usize>, usize> {
+    let n = u32::from_le_bytes(head) as usize;
+    if n > MAX_FRAME {
+        return Err(n);
+    }
+    let Some(end) = 4usize.checked_add(n) else {
+        return Err(n);
+    };
+    if buf_len < end {
+        return Ok(None);
+    }
+    Ok(Some(end))
 }
 
 /// The app's end of the IDE's socket.
@@ -159,7 +175,7 @@ impl Link {
     /// Queue `msg` and send what the socket takes now.
     pub fn send(&mut self, msg: &Tell) {
         if let Some(f) = encode(msg) {
-            if self.tx.len() + f.len() <= 2 * MAX_FRAME {
+            if self.tx.len().checked_add(f.len()).is_some_and(|n| n <= 2 * MAX_FRAME) {
                 self.tx.extend_from_slice(&f);
             }
         }
@@ -241,5 +257,61 @@ mod tests {
         assert_eq!(l.poll().unwrap(), vec![Ask::Tree, Ask::Bounds(true)]);
         drop(ide);
         assert!(l.poll().is_err());
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::{parse_frame_end, MAX_FRAME};
+    use crate::stutter::{io_throttle_score_bp, valid_token_bytes};
+
+    #[kani::proof]
+    fn prove_parse_frame_end_bounds_and_never_wraps() {
+        let buf_len: usize = kani::any();
+        let head: [u8; 4] = kani::any();
+        match parse_frame_end(buf_len, head) {
+            Ok(None) => {
+                let n = u32::from_le_bytes(head) as usize;
+                assert!(n <= MAX_FRAME);
+                assert!(buf_len < 4 + n);
+            }
+            Ok(Some(end)) => {
+                assert!((4..=4 + MAX_FRAME).contains(&end));
+                assert!(end <= buf_len);
+            }
+            Err(n) => {
+                assert!(n > MAX_FRAME);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_io_throttle_score_bp_range() {
+        let io_wait_us: u64 = kani::any();
+        let read_ns: u64 = kani::any();
+        let write_ns: u64 = kani::any();
+        let iops_ns: u64 = kani::any();
+        if let Some(score) = io_throttle_score_bp(io_wait_us, read_ns, write_ns, iops_ns) {
+            assert!((1_200..=10_000).contains(&score));
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_stutter_token_validator_rejects_control_chars() {
+        let buf: [u8; 10] = kani::any();
+        let len: usize = kani::any();
+        let max_len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let s = &buf[..len];
+        if valid_token_bytes(s, max_len) {
+            assert!(len > 0 && len <= max_len);
+            let mut i = 0;
+            while i < len {
+                let b = s[i];
+                assert!(b >= 0x21 && b != 0x7f && b != b'/' && b != b'"' && b != b'\\');
+                i += 1;
+            }
+        }
     }
 }

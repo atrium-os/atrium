@@ -9,3 +9,6 @@ license.workspace = true
 vinculum-hci-proto = { path = "../vinculum-hci-proto" }
 vinculum-smp = { path = "../vinculum-smp" }
 zeroize = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -109,6 +109,31 @@ fn fit_name(name: &str) -> String {
 #[derive(Debug, PartialEq, Eq)]
 pub struct DecodeError(pub &'static str);
 
+pub(crate) fn validate_record_header(b: &[u8]) -> Result<(u8, u8, usize), DecodeError> {
+    if b.len() < FIXED {
+        return Err(DecodeError("short record"));
+    }
+    if b[0] != VERSION {
+        return Err(DecodeError("unknown record version"));
+    }
+    let flags = b[1];
+    if flags & !0x3F != 0 || flags & 0x30 == 0x20 {
+        return Err(DecodeError("unknown flags"));
+    }
+    if b[3] > 1 || (flags & 8 != 0 && b[10] > 1) {
+        return Err(DecodeError("bad address type"));
+    }
+    let n = b[53] as usize;
+    if n > MAX_NAME || b.len() != FIXED + n {
+        return Err(DecodeError("bad name length"));
+    }
+    let key_size = b[2];
+    if !(7..=16).contains(&key_size) {
+        return Err(DecodeError("bad key size"));
+    }
+    Ok((flags, key_size, n))
+}
+
 impl Bond {
     /// The record for a finished pairing with the peer at `address`.
     pub fn from_pairing(p: &vinculum_smp::pairing::Bond, address: Address, classic: bool, paired_by: u32, name: &str) -> Bond {
@@ -171,36 +196,13 @@ impl Bond {
     }
 
     pub fn decode(b: &[u8]) -> Result<Bond, DecodeError> {
-        if b.len() < FIXED {
-            return Err(DecodeError("short record"));
-        }
-        if b[0] != VERSION {
-            return Err(DecodeError("unknown record version"));
-        }
-        let flags = b[1];
-        if flags & !0x3F != 0 || flags & 0x30 == 0x20 {
-            return Err(DecodeError("unknown flags"));
-        }
-        let addr = |o: usize| -> Result<Address, DecodeError> {
-            if b[o] > 1 {
-                return Err(DecodeError("bad address type"));
-            }
-            Ok(Address { kind: b[o], bytes: b[o + 1..o + 7].try_into().expect("6") })
-        };
-        let address = addr(3)?;
-        let identity = if flags & 8 != 0 { Some(addr(10)?) } else { None };
+        let (flags, key_size, _n) = validate_record_header(b)?;
+        let address = Address { kind: b[3], bytes: b[4..10].try_into().expect("6") };
+        let identity = (flags & 8 != 0).then(|| Address { kind: b[10], bytes: b[11..17].try_into().expect("6") });
         let ltk: [u8; 16] = b[17..33].try_into().expect("16");
         let irk: [u8; 16] = b[33..49].try_into().expect("16");
         let paired_by = u32::from_le_bytes(b[49..53].try_into().expect("4"));
-        let n = b[53] as usize;
-        if n > MAX_NAME || b.len() != FIXED + n {
-            return Err(DecodeError("bad name length"));
-        }
         let name = std::str::from_utf8(&b[FIXED..]).map_err(|_| DecodeError("name not UTF-8"))?.to_string();
-        let key_size = b[2];
-        if !(7..=16).contains(&key_size) {
-            return Err(DecodeError("bad key size"));
-        }
         Ok(Bond {
             address,
             classic: flags & 0x10 != 0,
