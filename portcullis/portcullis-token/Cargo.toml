@@ -17,3 +17,6 @@ portcullis-sig = { path = "../portcullis-sig" }
 
 [dev-dependencies]
 opifex-catalog = { path = "../opifex-catalog" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

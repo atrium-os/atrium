@@ -264,3 +264,17 @@ mod tests {
         s
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_valid_pssh_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
+        let buf: [u8; 10] = kani::any();
+        assert!(!valid_pssh(&buf[..len], WIDEVINE));
+    }
+}

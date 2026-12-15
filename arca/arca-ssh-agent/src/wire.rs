@@ -73,13 +73,9 @@ pub fn sig_blob(k: &Key, sig: &[u8; 64]) -> Vec<u8> {
     o
 }
 
-/// The `r[32] | s[32]` of an `ecdsa-sha2-nistp256` signature blob (what a
-/// client such as opifex turns back into DER). `None` for anything else.
-pub fn ecdsa_rs(sig_blob: &[u8]) -> Option<[u8; 64]> {
-    let mut r = R(sig_blob);
-    (r.string()? == ECDSA_P256).then_some(())?;
-    let mut rs = R(r.string()?);
-    r.0.is_empty().then_some(())?;
+/// Parse the `(mpint r | mpint s)` payload of an `ecdsa-sha2-nistp256` signature.
+fn parse_ecdsa_rs_pair(rs_bytes: &[u8]) -> Option<[u8; 64]> {
+    let mut rs = R(rs_bytes);
     let mut out = [0u8; 64];
     for half in out.chunks_mut(32) {
         let n = rs.string()?;
@@ -90,6 +86,16 @@ pub fn ecdsa_rs(sig_blob: &[u8]) -> Option<[u8; 64]> {
         half[32 - n.len()..].copy_from_slice(n);
     }
     rs.0.is_empty().then_some(out)
+}
+
+/// The `r[32] | s[32]` of an `ecdsa-sha2-nistp256` signature blob (what a
+/// client such as opifex turns back into DER). `None` for anything else.
+pub fn ecdsa_rs(sig_blob: &[u8]) -> Option<[u8; 64]> {
+    let mut r = R(sig_blob);
+    (r.string()? == ECDSA_P256).then_some(())?;
+    let rs_bytes = r.string()?;
+    r.0.is_empty().then_some(())?;
+    parse_ecdsa_rs_pair(rs_bytes)
 }
 
 /// The uncompressed point of an `ecdsa-sha2-nistp256` key blob.
@@ -109,13 +115,18 @@ pub fn sign_request(blob: &[u8], data: &[u8]) -> Vec<u8> {
     o
 }
 
-/// The signature blob in a reply to [`sign_request`].
-pub fn sign_answer(reply: &[u8]) -> Option<Vec<u8>> {
+/// The raw signature slice in a reply to [`sign_request`].
+fn parse_sign_answer_slice(reply: &[u8]) -> Option<&[u8]> {
     let (&t, rest) = reply.split_first()?;
     (t == SIGN_RESPONSE).then_some(())?;
     let mut r = R(rest);
     let b = r.string()?;
-    r.0.is_empty().then(|| b.to_vec())
+    r.0.is_empty().then_some(b)
+}
+
+/// The signature blob in a reply to [`sign_request`].
+pub fn sign_answer(reply: &[u8]) -> Option<Vec<u8>> {
+    parse_sign_answer_slice(reply).map(|b| b.to_vec())
 }
 
 /// The key blobs and comments in a reply to `REQUEST_IDENTITIES`.
@@ -179,15 +190,20 @@ pub fn credential_request(host: &str) -> Vec<u8> {
     o
 }
 
-/// Its answer: the username and token, or `None` (none granted, locked).
-pub fn credential_answer(reply: &[u8]) -> Option<(String, Vec<u8>)> {
+/// Raw `(username_bytes, token_bytes)` slices from a git-credential reply.
+fn parse_credential_slices(reply: &[u8]) -> Option<(&[u8], &[u8])> {
     let (&t, rest) = reply.split_first()?;
     if t != SUCCESS {
         return None;
     }
     let mut r = R(rest);
     let (u, tok) = (r.string()?, r.string()?);
-    r.0.is_empty().then_some(())?;
+    r.0.is_empty().then_some((u, tok))
+}
+
+/// Its answer: the username and token, or `None` (none granted, locked).
+pub fn credential_answer(reply: &[u8]) -> Option<(String, Vec<u8>)> {
+    let (u, tok) = parse_credential_slices(reply)?;
     Some((String::from_utf8(u.to_vec()).ok()?, tok.to_vec()))
 }
 
@@ -358,5 +374,48 @@ mod tests {
         let mut o = Vec::new();
         put_mpint(&mut o, n);
         o
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_reader_bounds_and_no_panic() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let buf: [u8; 16] = kani::any();
+        let mut r = R(&buf[..len]);
+        let before = r.0.len();
+        if let Some(s) = r.string() {
+            assert!(s.len() <= before.saturating_sub(4));
+            assert_eq!(r.0.len() + 4 + s.len(), before);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_ecdsa_rs_and_answers_no_panic() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        let slice = &buf[..len];
+        let _ = ecdsa_rs(slice);
+        if let Some(b) = parse_sign_answer_slice(slice) {
+            assert!(slice.len() >= 5 && slice[0] == SIGN_RESPONSE);
+            assert!(b.len() <= slice.len() - 5);
+        }
+        if let Some((u, tok)) = parse_credential_slices(slice) {
+            assert!(slice.len() >= 9 && slice[0] == SUCCESS);
+            assert!(u.len() + tok.len() <= slice.len() - 9);
+        }
+
+        // Also exercise inner ECDSA r|s MPI pair parsing directly.
+        let tail_len: usize = kani::any();
+        kani::assume(tail_len <= 8);
+        let tail: [u8; 8] = kani::any();
+        let _ = parse_ecdsa_rs_pair(&tail[..tail_len]);
     }
 }

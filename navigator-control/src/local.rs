@@ -185,7 +185,14 @@ impl SetCookie {
 
 /// RFC 6265 §4.1.1 `token` (a cookie's name).
 pub fn token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                )
+        })
 }
 
 /// RFC 6265 §4.1.1 `cookie-octet`.
@@ -194,7 +201,8 @@ pub fn cookie_octet(b: u8) -> bool {
 }
 
 pub fn path_ok(p: &str) -> bool {
-    p.starts_with('/') && p.len() <= 256 && p.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b';')
+    let b = p.as_bytes();
+    !b.is_empty() && b[0] == b'/' && b.len() <= 256 && b.iter().all(|&c| (0x21..=0x7e).contains(&c) && c != b';')
 }
 
 #[cfg(test)]
@@ -236,6 +244,41 @@ mod tests {
         for other in ["http://localhost:9090/", "//localhost:9090/", "http://127.0.0.1:8080/", "https://example.com/",
                       "javascript:alert(1)", "../../etc", "http://localhost:8080/../x"] {
             assert!(join_same_origin(&b, other).is_none(), "{other} is not this origin");
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_byte_classifiers_reject_controls_and_delims() {
+        let b: u8 = kani::any();
+        if path_byte(b) {
+            assert!(b >= 0x21 && b <= 0x7e && b != b'\\' && b != b'<');
+        }
+        if cookie_octet(b) {
+            assert!(b != b';' && b != b' ' && b != b'"' && b != b',' && b != b'\\');
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_cookie_token_and_path_ok_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        for i in 0..8 {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        if token(s) {
+            assert!(!s.is_empty());
+        }
+        if path_ok(s) {
+            assert!(!s.is_empty() && s.as_bytes()[0] == b'/');
         }
     }
 }

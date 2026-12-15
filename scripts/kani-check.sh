@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 138
+    gate_begin kani 170
 else
     RUN_VAAHANA=1
-    gate_begin kani 140
+    gate_begin kani 172
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -421,5 +421,86 @@ run_kani_crate \
     "portcullis-mounts" \
     "$ROOT/portcullis/portcullis-mounts/Cargo.toml" \
     4
+
+run_kani_crate \
+    "portcullis-token" \
+    "$ROOT/portcullis/portcullis-token/Cargo.toml" \
+    4
+
+run_kani_crate \
+    "portcullis-identity" \
+    "$ROOT/portcullis/portcullis-identity/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "portcullis-overlay" \
+    "$ROOT/portcullis/portcullis-overlay/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "atrium-fdpass" \
+    "$ROOT/atrium-fdpass/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "stoa-net" \
+    "$ROOT/stoa/stoa-net/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "arca-ssh-agent" \
+    "$ROOT/arca/arca-ssh-agent/Cargo.toml" \
+    4
+
+run_kani_crate \
+    "vinculum-hid-wire" \
+    "$ROOT/vinculum/vinculum-hid-wire/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "navigator-image" \
+    "$ROOT/navigator-image/Cargo.toml" \
+    4
+
+run_kani_crate \
+    "navigator-svg" \
+    "$ROOT/navigator-svg/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "navigator-control" \
+    "$ROOT/navigator-control/Cargo.toml" \
+    5
+
+run_kani_crate \
+    "officina-core" \
+    "$ROOT/officina-core/Cargo.toml" \
+    5
+
+run_kani_crate \
+    "atrium-image-decode" \
+    "$ROOT/atrium-image-decode/Cargo.toml" \
+    1
+
+run_kani_crate \
+    "atrium-colr" \
+    "$ROOT/atrium-colr/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "folium-doc" \
+    "$ROOT/folium-doc/Cargo.toml" \
+    2
+
+run_kani_crate \
+    "atrium-media-demux" \
+    "$ROOT/atrium-player/demux/Cargo.toml" \
+    5
+
+run_kani_crate \
+    "scrinium" \
+    "$ROOT/scrinium/Cargo.toml" \
+    3 \
+    --lib
 
 gate_end

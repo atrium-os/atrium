@@ -559,7 +559,18 @@ pub enum Source {
 /// A store address as navigatord gives them: 64 lowercase hex digits
 /// (BLAKE3).
 pub fn is_address(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 64 {
+        if !matches!(b[i], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// What a ticket redeems for on the page socket.
@@ -775,3 +786,53 @@ pub mod local;
 pub mod video;
 pub mod youtube;
 pub mod youtube_media;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_ticket_roundtrip_and_instance() {
+        let inst: u32 = kani::any();
+        let rand: [u8; 12] = kani::any();
+        let t = ticket_for(inst, rand);
+        assert_eq!(ticket_instance(&t), inst);
+        assert_eq!(&t[4..], &rand);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(66)]
+    fn prove_address_and_image_address_bounds() {
+        // Short lengths always fail closed.
+        let len: usize = kani::any();
+        kani::assume(len <= 9);
+        let short: [u8; 9] = kani::any();
+        for i in 0..9 {
+            kani::assume(short[i] <= 0x7f);
+        }
+        // SAFETY: every byte in short[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&short[..len]) };
+        assert!(!is_address(s));
+        assert!(!is_image_address(s));
+
+        // At exact address length, mutating prefix, first hex digit, or tail byte is validated cleanly.
+        let mut buf = *b"blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let choice: u8 = kani::any();
+        kani::assume(choice < 3);
+        let b: u8 = kani::any();
+        kani::assume(b <= 0x7f);
+        match choice {
+            0 => buf[0] = b,
+            1 => buf[7] = b,
+            _ => buf[70] = b,
+        }
+        // SAFETY: all bytes in buf are valid ASCII UTF-8.
+        let full = unsafe { std::str::from_utf8_unchecked(&buf) };
+        let expected = if choice == 0 {
+            b == b'b'
+        } else {
+            matches!(b, b'0'..=b'9' | b'a'..=b'f')
+        };
+        assert_eq!(is_image_address(full), expected);
+    }
+}

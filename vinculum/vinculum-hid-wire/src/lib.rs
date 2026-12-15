@@ -424,3 +424,31 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_kind_from_u8_exhaustive() {
+        let b: u8 = kani::any();
+        match Kind::from_u8(b) {
+            Some(k) => assert_eq!(k as u8, b),
+            None => { assert!(b == 0 || b > 6); }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_parse_packet_bounds_and_roundtrip() {
+        let len: usize = kani::any();
+        kani::assume(len <= 24);
+        let buf: [u8; 24] = kani::any();
+        if let Some((hdr, rep)) = parse_packet(&buf[..len]) {
+            assert!(len >= HEADER_LEN);
+            assert_eq!(rep.len(), len - HEADER_LEN);
+            assert!(Kind::from_u8(hdr.kind as u8).is_some());
+        } else {
+            assert!(len < HEADER_LEN || Kind::from_u8(buf[0]).is_none());
+        }
+    }
+}

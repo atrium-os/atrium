@@ -22,7 +22,18 @@ pub struct Entry {
 
 /// A name a file may have here.
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 255 && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." {
+        return false;
+    }
+    let b = name.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' || b[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Hidden: starts with a dot.
@@ -725,5 +736,36 @@ mod tests {
         assert_eq!(kind_of("setup.exe", false), "Program");
         assert_eq!(kind_of(".bashrc", false), "File");
         assert_eq!(kind_of("x", true), "Folder");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_valid_name_and_hidden_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
+        let buf: [u8; 10] = kani::any();
+        for i in 0..len {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let name = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let ok = valid_name(name);
+        if len == 0 || (len == 1 && buf[0] == b'.') || (len == 2 && buf[0] == b'.' && buf[1] == b'.') {
+            assert!(!ok);
+        } else {
+            let mut bad = false;
+            for i in 0..len {
+                if buf[i] == b'/' || buf[i] == 0 {
+                    bad = true;
+                }
+            }
+            assert_eq!(ok, !bad);
+        }
+        assert_eq!(hidden(name), len > 0 && buf[0] == b'.');
     }
 }

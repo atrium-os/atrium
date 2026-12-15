@@ -113,7 +113,15 @@ fn parse_webdav(rest: &str) -> Result<Address, String> {
 
 /// A share name or folder name SMB can use (capsa-share's smb_name).
 fn smb_component(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 255 && n != "." && n != ".." && !n.contains(['\\', ':', '*', '?', '"', '<', '>', '|']) && !n.chars().any(|c| c.is_control())
+    !n.is_empty()
+        && n.len() <= 255
+        && n != "."
+        && n != ".."
+        && !n.bytes().any(|b| {
+            matches!(b, b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|')
+                || b < 0x20
+                || b == 0x7f
+        })
 }
 
 /// `smb://[domain;]user@host[:port]/share[/folder]`.
@@ -736,5 +744,55 @@ mod tests {
         f.learned(Err("no route".into()));
         assert_eq!(f.step, Step::Address);
         assert!(f.error.as_deref().unwrap().contains("nas.local"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_proto_roundtrip_and_validators() {
+        let raw: u8 = kani::any();
+        match Proto::from_byte(raw) {
+            Some(p) => assert_eq!(p.byte(), raw),
+            None => {
+                assert!(raw < 1 || raw > 3);
+            }
+        }
+
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        for i in 0..len {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let uok = user_ok(s);
+        let sok = smb_component(s);
+        if len == 0 {
+            assert!(!uok && !sok);
+        } else {
+            if buf[0] == b'-' {
+                assert!(!uok);
+            }
+            if (len == 1 && buf[0] == b'.') || (len == 2 && buf[0] == b'.' && buf[1] == b'.') {
+                assert!(!sok);
+            }
+            for i in 0..len {
+                let b = buf[i];
+                if !b.is_ascii_graphic() || b == b':' || b == b'/' {
+                    assert!(!uok);
+                }
+                if matches!(b, b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|')
+                    || b < 0x20
+                    || b == 0x7f
+                {
+                    assert!(!sok);
+                }
+            }
+        }
     }
 }

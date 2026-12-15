@@ -12,3 +12,6 @@ description = "The Navigator's SVG: one strict profile, then either a bitmap (th
 # usvg) BSD-3. Default features off: no fonts, no svgz, no raster decoders.
 usvg = { version = "0.49", default-features = false }
 roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -54,3 +54,21 @@ mod tests {
         assert_eq!(super::decode(&[0xEF, 0xBB, 0xBF, b'o', b'k']), "ok");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_pdfdoc_total() {
+        let b: u8 = kani::any();
+        let c = pdfdoc(b);
+        if (0x18..=0x1F).contains(&b) {
+            assert!(c as u32 >= 0x02C6);
+        } else if b == 0x9F {
+            assert_eq!(c, '\u{FFFD}');
+        } else if !(0x80..=0xA0).contains(&b) {
+            assert_eq!(c, b as char);
+        }
+    }
+}

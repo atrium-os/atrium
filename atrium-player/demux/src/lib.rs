@@ -379,3 +379,26 @@ pub fn mime_supported(mime: &str) -> bool {
         c == "vp8" || c == "vp9" || c.starts_with("vp09.") || c.starts_with("vp08.") || c.starts_with("av01.") || c == "opus" || c == "vorbis"
     })
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_probe_and_to_ns_no_panic() {
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
+        let buf: [u8; 10] = kani::any();
+        let res = probe(&buf[..len]);
+        if len < 4 {
+            assert_eq!(res, None);
+        }
+
+        let v = kani::any::<i64>() as i128;
+        assert_eq!(to_ns(v, 0), 0);
+        for ts in [1u64, 1000, 48_000, 90_000, 1_000_000] {
+            let _ = to_ns(v, ts);
+        }
+    }
+}

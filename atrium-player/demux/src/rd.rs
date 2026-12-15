@@ -65,3 +65,32 @@ pub fn be_float(b: &[u8]) -> Result<f64> {
         _ => Err(Error::Malformed("float size")),
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_rd_and_be_uint_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
+        let buf: [u8; 10] = kani::any();
+        let slice = &buf[..len];
+
+        assert_eq!(be_uint(slice).is_ok(), len <= 8);
+        assert_eq!(be_float(slice).is_ok(), matches!(len, 0 | 4 | 8));
+
+        let n: usize = kani::any();
+        kani::assume(n <= 12);
+        let mut r = Rd::new(slice);
+        let res = r.bytes(n);
+        assert_eq!(res.is_ok(), n <= len);
+        if let Ok(taken) = res {
+            assert_eq!(taken.len(), n);
+            assert_eq!(r.left(), len - n);
+        } else {
+            assert_eq!(r.left(), len);
+        }
+    }
+}

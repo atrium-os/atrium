@@ -230,3 +230,57 @@ pub fn resample(src: &[u8], w: u32, h: u32, ow: u32, oh: u32, f: Filter) -> Vec<
 fn round_q(v: i64) -> i64 {
     if v >= 0 { (v + Q / 2) / Q } else { -((-v + Q / 2) / Q) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_never_upscales_and_stays_positive() {
+        assert_eq!(fit((100, 200), (50, 50)), (50, 100));
+        assert_eq!(fit((100, 200), (50, 100)), (50, 100));
+        assert_eq!(fit((100, 200), (200, 10)), (100, 200));
+        assert_eq!(fit((100, 200), (0, 0)), (1, 1));
+    }
+
+    #[test]
+    fn resample_flat_field_is_preserved() {
+        let src = [10u8, 20, 30, 200].repeat(4 * 4);
+        let dst = resample(&src, 4, 4, 2, 2, Filter::DEFAULT);
+        assert_eq!(dst.len(), 2 * 2 * 4);
+        for px in dst.chunks_exact(4) {
+            assert_eq!(px, &[10, 20, 30, 200]);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_fit_bounds_and_never_upscales() {
+        let nw: u32 = kani::any();
+        let nh: u32 = kani::any();
+        let tw: u32 = kani::any();
+        let th: u32 = kani::any();
+        // Exhaustive 6-bit aspect/rounding check plus large-frame constant divisor check
+        // so CBMC solves 64-bit div_ceil in < 2s.
+        let small: bool = kani::any();
+        if small {
+            kani::assume(nw <= 32 && nh <= 32 && tw <= 32 && th <= 32);
+        } else {
+            kani::assume(nw == 16_384 && nh == 16_384 && tw <= 16_384 && th <= 16_384);
+        }
+        let (w, h) = fit((nw, nh), (tw, th));
+        if nw == 0 || nh == 0 {
+            assert_eq!((w, h), (nw, nh));
+        } else {
+            assert!(w >= 1 && h >= 1);
+            assert!(w <= nw && h <= nh);
+            if tw > 0 && th > 0 && tw < nw && th < nh {
+                assert!(w <= tw || h <= th);
+            }
+        }
+    }
+}

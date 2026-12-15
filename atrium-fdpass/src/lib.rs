@@ -48,6 +48,28 @@ fn space_for(fds: usize) -> usize {
     unsafe { libc::CMSG_SPACE((fds * mem::size_of::<RawFd>()) as u32) as usize }
 }
 
+/// Number of complete `RawFd` entries present in an `SCM_RIGHTS` control
+/// message, bounded by both the copied buffer (`buf_cap.min(msg_controllen)`)
+/// and `cmsg_len`. Saturates/returns 0 on malformed pointer geometry.
+pub(crate) fn cmsg_fd_count(
+    msg_control: usize,
+    buf_cap: usize,
+    msg_controllen: usize,
+    cmsg_addr: usize,
+    data_addr: usize,
+    cmsg_len: usize,
+) -> usize {
+    let Some(end) = msg_control.checked_add(buf_cap.min(msg_controllen)) else {
+        return 0;
+    };
+    let copied = end.saturating_sub(data_addr);
+    let Some(hdr_off) = data_addr.checked_sub(cmsg_addr) else {
+        return 0;
+    };
+    let len = cmsg_len.saturating_sub(hdr_off).min(copied);
+    len / mem::size_of::<RawFd>()
+}
+
 /// One `recvmsg` into `buf`, accepting at most `max_fds` descriptors.
 ///
 /// Errors: `max_fds > MAX_FDS`; truncated ancillary data; more than `max_fds`
@@ -100,12 +122,15 @@ pub fn recv(sock: RawFd, buf: &mut [u8], max_fds: usize) -> io::Result<Received>
                 let data = libc::CMSG_DATA(c) as *const RawFd;
                 // Darwin can retain the original cmsg_len on MSG_CTRUNC. Only
                 // complete descriptor slots copied into the buffer are readable.
-                let end = msg.msg_control as usize + space.min(msg.msg_controllen as usize);
-                let copied = end.saturating_sub(data as usize);
-                let len = ((*c).cmsg_len as usize)
-                    .saturating_sub(data as usize - c as usize)
-                    .min(copied);
-                for i in 0..len / mem::size_of::<RawFd>() {
+                let n_fds = cmsg_fd_count(
+                    msg.msg_control as usize,
+                    space,
+                    msg.msg_controllen as usize,
+                    c as usize,
+                    data as usize,
+                    (*c).cmsg_len as usize,
+                );
+                for i in 0..n_fds {
                     let fd = std::ptr::read_unaligned(data.add(i));
                     fds.push(OwnedFd::from_raw_fd(fd));
                 }
@@ -301,5 +326,49 @@ mod tests {
         let mut buf = [0u8; 1];
         assert_eq!(recv(b.as_raw_fd(), &mut buf, MAX_FDS + 1).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         assert_eq!(send(a.as_raw_fd(), b"", &[]).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn cmsg_fd_count_bounds_malformed_and_truncated_headers() {
+        let fd_sz = mem::size_of::<RawFd>();
+        // Normal 2-fd message at header offset 16.
+        assert_eq!(cmsg_fd_count(0x1000, 128, 16 + 2 * fd_sz, 0x1000, 0x1010, 16 + 2 * fd_sz), 2);
+        // Darwin MSG_CTRUNC case: cmsg_len claims 8 fds, buffer holds only 1.
+        assert_eq!(cmsg_fd_count(0x1000, 16 + fd_sz, 16 + 8 * fd_sz, 0x1000, 0x1010, 16 + 8 * fd_sz), 1);
+        // Malformed pointers/lengths never underflow or overflow.
+        assert_eq!(cmsg_fd_count(usize::MAX, 64, 64, 0x1000, 0x1010, 32), 0);
+        assert_eq!(cmsg_fd_count(0x1000, 64, 64, 0x1020, 0x1010, 32), 0);
+        assert_eq!(cmsg_fd_count(0x1000, 64, 64, 0x1000, 0x1010, 8), 0);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_cmsg_fd_count_bounded_and_total() {
+        let msg_control: usize = kani::any();
+        let buf_cap: usize = kani::any();
+        let msg_controllen: usize = kani::any();
+        let cmsg_addr: usize = kani::any();
+        let data_addr: usize = kani::any();
+        let cmsg_len: usize = kani::any();
+
+        let count = cmsg_fd_count(msg_control, buf_cap, msg_controllen, cmsg_addr, data_addr, cmsg_len);
+        let fd_sz = mem::size_of::<RawFd>();
+        assert!(count <= cmsg_len / fd_sz);
+        if data_addr >= msg_control {
+            assert!(count <= buf_cap / fd_sz);
+            assert!(count <= msg_controllen / fd_sz);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_space_for_bounded() {
+        let fds: usize = kani::any();
+        kani::assume(fds <= MAX_FDS);
+        let sp = space_for(fds);
+        assert!(sp >= fds * mem::size_of::<RawFd>());
     }
 }

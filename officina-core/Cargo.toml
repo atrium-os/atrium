@@ -9,3 +9,6 @@ description = "Officina's document core (docs/spec/officina.md §6, §5.1): boun
 [lib]
 name = "officina_core"
 path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

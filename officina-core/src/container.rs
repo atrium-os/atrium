@@ -214,7 +214,11 @@ impl<'a> ContainerReader<'a> {
             if h != e {
                 return Err(ContainerError::Bad("index entry disagrees with its chunk"));
             }
-            prev_end = e.offset + CHUNK_HEADER as u64 + e.len as u64;
+            prev_end = e
+                .offset
+                .checked_add(CHUNK_HEADER as u64)
+                .and_then(|x| x.checked_add(e.len as u64))
+                .ok_or(ContainerError::Bad("chunk length overflow"))?;
             entries.push(e);
         }
         if !r.is_empty() {
@@ -226,7 +230,10 @@ impl<'a> ContainerReader<'a> {
     /// The chunk header at `off`, which must end (with its payload) by `end`.
     fn header_at(data: &[u8], off: u64, end: u64, limits: Limits) -> Result<Entry, ContainerError> {
         let o = usize::try_from(off).map_err(|_| ContainerError::Bad("offset"))?;
-        if off < HEADER as u64 || off.checked_add(CHUNK_HEADER as u64).map_or(true, |x| x > end) {
+        if end > data.len() as u64
+            || off < HEADER as u64
+            || off.checked_add(CHUNK_HEADER as u64).map_or(true, |x| x > end)
+        {
             return Err(ContainerError::Bad("chunk offset"));
         }
         let h = &data[o..o + CHUNK_HEADER];
@@ -238,7 +245,11 @@ impl<'a> ContainerReader<'a> {
         if kind != INDEX && len > limits.max_chunk {
             return Err(ContainerError::Bad("chunk over the size limit"));
         }
-        if off + CHUNK_HEADER as u64 + len as u64 > end {
+        if off
+            .checked_add(CHUNK_HEADER as u64)
+            .and_then(|x| x.checked_add(len as u64))
+            .is_none_or(|x| x > end)
+        {
             return Err(ContainerError::Bad("chunk runs past its end"));
         }
         Ok(Entry { kind, offset: off, len })
@@ -334,5 +345,33 @@ mod tests {
         // The chunk size limit applies.
         let tight = Limits { max_chunk: 100, max_chunks: 10 };
         assert!(ContainerReader::open(&b, tight).is_err());
+        // Out-of-bounds `end` never panics header_at.
+        assert!(ContainerReader::header_at(&[0u8; 20], 16, 100, Limits::default()).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_header_at_bounds_and_no_overflow() {
+        let len: usize = kani::any();
+        kani::assume(len <= 20);
+        let data: [u8; 20] = kani::any();
+        let off: u64 = kani::any();
+        let end: u64 = kani::any();
+        let max_chunk: u32 = kani::any();
+        let lim = Limits { max_chunk, max_chunks: 10 };
+        if let Ok(entry) = ContainerReader::header_at(&data[..len], off, end, lim) {
+            assert!(off >= HEADER as u64);
+            let total = off
+                .checked_add(CHUNK_HEADER as u64)
+                .and_then(|x| x.checked_add(entry.len as u64));
+            assert!(total.is_some_and(|t| t <= end));
+            if entry.kind != INDEX {
+                assert!(entry.len <= max_chunk);
+            }
+        }
     }
 }

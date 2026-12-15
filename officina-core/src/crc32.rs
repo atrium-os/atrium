@@ -35,3 +35,19 @@ mod tests {
         assert_eq!(super::crc32(b""), 0);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn prove_crc32_deterministic_and_total() {
+        let len: usize = kani::any();
+        kani::assume(len <= 2);
+        let buf: [u8; 2] = kani::any();
+        let a = crc32(&buf[..len]);
+        let b = crc32(&buf[..len]);
+        assert_eq!(a, b);
+    }
+}

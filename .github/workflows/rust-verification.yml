@@ -109,6 +109,14 @@ on:
       - 'atrium-slides/**'
       - 'atrium-write/**'
       - 'officina-convert/**'
+      - 'officina-core/**'
+      - 'atrium-colr/**'
+      - 'atrium-image-decode/**'
+      - 'atrium-player/**'
+      - 'folium-doc/**'
+      - 'navigator-control/**'
+      - 'navigator-image/**'
+      - 'navigator-svg/**'
       - 'memprobe/**'
       - 'scripts/kani-check.sh'
       - 'scripts/miri-check.sh'
@@ -300,7 +308,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cache/miri
-          key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'arca/arca-store/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'aqueduct-gpu-client/Cargo.lock', 'atrium-fde/Cargo.lock', 'atrium-fonts/Cargo.lock', 'atrium-gpu-app/Cargo.lock', 'atrium-links/Cargo.lock', 'atrium-net/Cargo.lock', 'atrium-open/Cargo.lock', 'atrium-rdna4-isa/Cargo.lock', 'atrium-spv-ir/Cargo.lock', 'aura/Cargo.lock', 'carillon-transport/Cargo.lock', 'conditor/Cargo.lock', 'crypta/Cargo.lock', 'fenestra-link/Cargo.lock', 'forum-ctl/Cargo.lock', 'hospes/Cargo.lock', 'capsa/Cargo.lock', 'moderamen/Cargo.lock', 'nuntius/Cargo.lock', 'peregrinus/peregrinus-input/Cargo.lock', 'peregrinus/peregrinus-manifest/Cargo.lock', 'peregrinus/peregrinus-wire/Cargo.lock', 'praeco/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'sigillum/Cargo.lock', 'stoa/Cargo.lock', 'tabula/Cargo.lock', 'tactus/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock', 'mail/mail-proto/Cargo.lock', 'mail/mail-schema/Cargo.lock', 'sdk/Cargo.lock') }}
+          key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'atrium-fdpass/Cargo.lock', 'arca/arca-store/Cargo.lock', 'arca/arca-ssh-agent/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'aqueduct-gpu-client/Cargo.lock', 'atrium-fde/Cargo.lock', 'atrium-fonts/Cargo.lock', 'atrium-gpu-app/Cargo.lock', 'atrium-links/Cargo.lock', 'atrium-net/Cargo.lock', 'atrium-open/Cargo.lock', 'atrium-rdna4-isa/Cargo.lock', 'atrium-spv-ir/Cargo.lock', 'aura/Cargo.lock', 'carillon-transport/Cargo.lock', 'conditor/Cargo.lock', 'crypta/Cargo.lock', 'fenestra-link/Cargo.lock', 'forum-ctl/Cargo.lock', 'hospes/Cargo.lock', 'lyra-protocol/Cargo.lock', 'capsa/Cargo.lock', 'moderamen/Cargo.lock', 'navigator-image/Cargo.lock', 'navigator-svg/Cargo.lock', 'navigator-control/Cargo.lock', 'nuntius/Cargo.lock', 'officina-core/Cargo.lock', 'atrium-image-decode/Cargo.lock', 'atrium-colr/Cargo.lock', 'folium-doc/Cargo.lock', 'atrium-player/Cargo.lock', 'peregrinus/peregrinus-input/Cargo.lock', 'peregrinus/peregrinus-manifest/Cargo.lock', 'peregrinus/peregrinus-wire/Cargo.lock', 'praeco/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'sigillum/Cargo.lock', 'stoa/Cargo.lock', 'tabula/Cargo.lock', 'tactus/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock', 'mail/mail-proto/Cargo.lock', 'mail/mail-schema/Cargo.lock', 'sdk/Cargo.lock') }}
           restore-keys: rust-verif-miri-
       - name: Run Miri checks
         run: sh scripts/miri-check.sh
@@ -316,7 +324,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: rust-verif-kani-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'aqueduct-gpu-client/Cargo.lock', 'atrium-fde/Cargo.lock', 'atrium-fonts/Cargo.lock', 'atrium-gpu-app/Cargo.lock', 'atrium-links/Cargo.lock', 'atrium-net/Cargo.lock', 'atrium-open/Cargo.lock', 'atrium-rdna4-isa/Cargo.lock', 'atrium-spv-ir/Cargo.lock', 'arca/Cargo.lock', 'arca/arca-store/Cargo.lock', 'aura/Cargo.lock', 'carillon-transport/Cargo.lock', 'conditor/Cargo.lock', 'crypta/Cargo.lock', 'fenestra-link/Cargo.lock', 'forum-ctl/Cargo.lock', 'hospes/Cargo.lock', 'lyra-protocol/Cargo.lock', 'capsa/Cargo.lock', 'moderamen/Cargo.lock', 'nuntius/Cargo.lock', 'peregrinus/peregrinus-input/Cargo.lock', 'peregrinus/peregrinus-wire/Cargo.lock', 'praeco/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'sigillum/Cargo.lock', 'stoa/Cargo.lock', 'tabula/Cargo.lock', 'tactus/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock', 'mail/mail-proto/Cargo.lock', 'mail/mail-schema/Cargo.lock', 'sdk/Cargo.lock') }}
+          key: rust-verif-kani-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'atrium-fdpass/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'aqueduct-gpu-client/Cargo.lock', 'atrium-fde/Cargo.lock', 'atrium-fonts/Cargo.lock', 'atrium-gpu-app/Cargo.lock', 'atrium-links/Cargo.lock', 'atrium-net/Cargo.lock', 'atrium-open/Cargo.lock', 'atrium-rdna4-isa/Cargo.lock', 'atrium-spv-ir/Cargo.lock', 'arca/Cargo.lock', 'arca/arca-store/Cargo.lock', 'arca/arca-ssh-agent/Cargo.lock', 'aura/Cargo.lock', 'carillon-transport/Cargo.lock', 'conditor/Cargo.lock', 'crypta/Cargo.lock', 'fenestra-link/Cargo.lock', 'forum-ctl/Cargo.lock', 'hospes/Cargo.lock', 'lyra-protocol/Cargo.lock', 'capsa/Cargo.lock', 'moderamen/Cargo.lock', 'navigator-image/Cargo.lock', 'navigator-svg/Cargo.lock', 'navigator-control/Cargo.lock', 'nuntius/Cargo.lock', 'officina-core/Cargo.lock', 'atrium-image-decode/Cargo.lock', 'atrium-colr/Cargo.lock', 'folium-doc/Cargo.lock', 'atrium-player/Cargo.lock', 'scrinium/Cargo.lock', 'peregrinus/peregrinus-input/Cargo.lock', 'peregrinus/peregrinus-wire/Cargo.lock', 'praeco/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'sigillum/Cargo.lock', 'stoa/Cargo.lock', 'tabula/Cargo.lock', 'tactus/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock', 'mail/mail-proto/Cargo.lock', 'mail/mail-schema/Cargo.lock', 'sdk/Cargo.lock') }}
           restore-keys: rust-verif-kani-
       - name: Rust and Kani 0.68.0
         run: |

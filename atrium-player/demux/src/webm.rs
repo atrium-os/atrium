@@ -947,3 +947,24 @@ fn encrypted_frame(f: &[u8], p: &Protection) -> Result<(Vec<u8>, Option<Box<Cryp
     let crypto = Crypto { scheme: Scheme::Cenc, key_id: p.key_id, iv: iv.to_vec(), subsamples, crypt_byte_block: 0, skip_byte_block: 0 };
     Ok((rest.to_vec(), Some(Box::new(crypto))))
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_vint_and_header_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
+        let buf: [u8; 10] = kani::any();
+        let slice = &buf[..len];
+
+        if let Ok(Some((_, n))) = vint(slice) {
+            assert!(n >= 1 && n <= len);
+        }
+        if let Ok(Some((_, _, hlen))) = header(slice) {
+            assert!(hlen >= 2 && hlen <= len);
+        }
+    }
+}

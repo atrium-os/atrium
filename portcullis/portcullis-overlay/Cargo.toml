@@ -8,3 +8,6 @@ description = "Per-app overlay VOLUMES: create, mount and tear down the Tessera 
 
 [dependencies]
 libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

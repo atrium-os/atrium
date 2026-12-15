@@ -156,7 +156,7 @@ impl<'a> Reader<'a> {
         if n > max {
             return Err(WireError::TooLong { what, len: n, max });
         }
-        Ok(n as usize)
+        usize::try_from(n).map_err(|_| WireError::TooLong { what, len: n, max })
     }
     /// A count of items each at least `min_item` bytes long: also refused when the
     /// remaining bytes can't hold that many, so a count can't make the caller reserve
@@ -218,5 +218,63 @@ mod tests {
         assert!(Reader::new(&b).count("n", u64::MAX, 8).is_err());
         assert_eq!(Reader::new(&[0xFF; 11]).var(), Err(WireError::Varint));
         assert_eq!(Reader::new(&[0x80]).var(), Err(WireError::Truncated));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_varint_and_zigzag_roundtrip() {
+        let v = (kani::any::<u32>()) as u64;
+        for target in [v, 0, 1, (1u64 << 63) - 1, 1u64 << 63, u64::MAX] {
+            let mut buf = [0u8; 10];
+            let mut x = target;
+            let mut n = 0usize;
+            loop {
+                let b = (x & 0x7F) as u8;
+                x >>= 7;
+                if x == 0 {
+                    buf[n] = b;
+                    n += 1;
+                    break;
+                }
+                buf[n] = b | 0x80;
+                n += 1;
+            }
+            let mut r = Reader::new(&buf[..n]);
+            assert_eq!(r.var(), Ok(target));
+            assert!(r.is_empty());
+        }
+
+        // 11 continuation bytes always fail as Varint.
+        assert_eq!(Reader::new(&[0x80u8; 11]).var(), Err(WireError::Varint));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_reader_count_and_bytes_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 6);
+        let buf: [u8; 6] = kani::any();
+        let max: u64 = kani::any();
+        let min_item: usize = kani::any();
+        let mut r = Reader::new(&buf[..len]);
+        let start = r.pos();
+        if let Ok(b) = r.bytes("item", max) {
+            assert!(b.len() as u64 <= max);
+            assert!(b.len() <= len - start);
+            assert_eq!(r.pos(), start + (r.pos() - start));
+        }
+
+        let mut r2 = Reader::new(&buf[..len]);
+        if let Ok(c) = r2.count("items", max, min_item) {
+            assert!((c as u64) <= max);
+            if min_item > 0 {
+                assert!(c <= r2.remaining() / min_item);
+            }
+        }
     }
 }

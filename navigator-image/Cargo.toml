@@ -35,3 +35,6 @@ officina-pict = { path = "../officina-pict", optional = true }
 
 [features]
 office = ["dep:officina-pict"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -330,6 +330,12 @@ fn output_size(natural: (u32, u32), c: Ceilings) -> (u32, u32) {
     match c.target { Some(t) => crate::resample::fit(natural, t), None => natural }
 }
 
+fn pixel_bytes(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(BYTES_PER_PIXEL)
+}
+
 /// ★ THE ADMISSION CHECK, run on the header's dimensions before a frame is
 /// allocated: the natural frame against the transient ceiling, the output
 /// against the budget. Returns the natural frame's size in bytes.
@@ -338,11 +344,12 @@ fn admit(format: Format, width: u32, height: u32, c: Ceilings) -> Result<usize, 
     if width > c.max_dimension || height > c.max_dimension {
         return Err(DecodeError::TooLarge { format, width, height });
     }
-    // Cannot overflow: both axes are at most 16,384 here.
-    let frame = width as usize * height as usize * BYTES_PER_PIXEL;
+    let frame = pixel_bytes(width, height)
+        .ok_or(DecodeError::FrameTooLarge { format, needed: usize::MAX, limit: c.frame })?;
     if frame > c.frame { return Err(DecodeError::FrameTooLarge { format, needed: frame, limit: c.frame }) }
     let (ow, oh) = output_size((width, height), c);
-    let needed = ow as usize * oh as usize * BYTES_PER_PIXEL;
+    let needed = pixel_bytes(ow, oh)
+        .ok_or(DecodeError::OverBudget { format, needed: usize::MAX, left: c.budget })?;
     if needed > c.budget { return Err(DecodeError::OverBudget { format, needed, left: c.budget }) }
     Ok(frame)
 }
@@ -356,7 +363,8 @@ pub fn validate(width: u32, height: u32, len: usize, c: Ceilings) -> Result<(), 
     if width > c.max_dimension || height > c.max_dimension {
         return Err(format!("{width}x{height} is over {} on an axis", c.max_dimension));
     }
-    let want = width as usize * height as usize * BYTES_PER_PIXEL;
+    let want = pixel_bytes(width, height)
+        .ok_or_else(|| format!("{width}x{height} RGBA8 overflows byte count"))?;
     if len != want { return Err(format!("{width}x{height} RGBA8 is {want} bytes, the buffer is {len}")) }
     if want > c.budget { return Err(format!("{want} decoded bytes, {} left in the budget", c.budget)) }
     // ★ With a target, an honest decode is at or under it on at least one
@@ -568,4 +576,99 @@ fn gif_decode(b: &[u8], c: Ceilings) -> Result<Pixels, DecodeError> {
         dst.copy_from_slice(src);
     }
     Ok(Pixels { width: w, height: h, rgba: screen })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sniff_and_address_hex_checks() {
+        assert_eq!(sniff(b"\x89PNG\r\n\x1a\nxxxx"), Ok(Format::Png));
+        assert_eq!(sniff(&[0xFF, 0xD8, 0xFF, 0xE0]), Ok(Format::Jpeg));
+        assert_eq!(sniff(b"GIF89a......"), Ok(Format::Gif));
+        assert_eq!(sniff(b"RIFF1234WEBP"), Ok(Format::Webp));
+        assert_eq!(sniff(b"<svg xmlns='http://www.w3.org/2000/svg'/>"), Ok(Format::Svg));
+        assert_eq!(sniff(b"<html><svg/></html>"), Err("html"));
+        assert_eq!(sniff(b""), Err("empty"));
+
+        let good = format!("blake3:{}", "a".repeat(64));
+        assert!(address_hex(&good).is_some());
+        assert!(address_hex(&format!("blake3:{}", "A".repeat(64))).is_none());
+        assert!(address_hex(&format!("blake3:{}", "a".repeat(63))).is_none());
+    }
+
+    #[test]
+    fn header_sizes_admit_and_validate_handle_overflow_and_bounds() {
+        let vp8x = b"RIFFxxxxWEBPVP8X\x0a\0\0\0\0\0\0\0\x09\0\0\x04\0\0";
+        assert_eq!(webp_size(vp8x), Some((10, 5)));
+        assert_eq!(jpeg_frame_size(&[0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x20]), Some((32, 16)));
+
+        // Custom large max_dimension must reject overflow cleanly rather than wrapping/panicking.
+        let huge = Ceilings { max_dimension: u32::MAX, budget: usize::MAX, frame: usize::MAX, target: None };
+        assert!(matches!(admit(Format::Png, u32::MAX, u32::MAX, huge), Err(DecodeError::FrameTooLarge { .. })));
+        assert!(validate(u32::MAX, u32::MAX, 16, huge).is_err());
+
+        let c = Ceilings { max_dimension: 100, budget: 400, frame: 1600, target: Some((10, 10)) };
+        assert!(admit(Format::Png, 20, 20, c).is_ok());
+        assert!(validate(10, 10, 400, c).is_ok());
+        assert!(validate(11, 11, 11 * 11 * 4, Ceilings { budget: 1000, ..c }).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_pixel_bytes_and_admit_no_overflow() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let max_dim: u32 = kani::any();
+        let budget: usize = kani::any();
+        let frame: usize = kani::any();
+        let c = Ceilings {
+            max_dimension: max_dim,
+            budget,
+            frame,
+            target: None,
+        };
+        if let Ok(fb) = admit(Format::Png, w, h, c) {
+            assert!(w >= 1 && h >= 1);
+            assert!(w <= max_dim && h <= max_dim);
+            assert!(fb <= frame && fb <= budget);
+            assert_eq!(fb, (w as usize) * (h as usize) * BYTES_PER_PIXEL);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_jpeg_and_webp_header_parsers_no_panic() {
+        let len: usize = kani::any();
+        kani::assume(len <= 14);
+        let buf: [u8; 14] = kani::any();
+        let _ = jpeg_frame_size(&buf[..len]);
+
+        let wlen: usize = kani::any();
+        kani::assume(wlen <= 32);
+        let wbuf: [u8; 32] = kani::any();
+        let _ = webp_size(&wbuf[..wlen]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(74)]
+    fn prove_address_hex_exact_format() {
+        let len: usize = kani::any();
+        kani::assume(len <= 72);
+        let buf: [u8; 72] = kani::any();
+        for i in 0..72 {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        if let Some(hex) = address_hex(s) {
+            assert_eq!(len, 7 + 64);
+            assert_eq!(hex.len(), 64);
+        }
+    }
 }

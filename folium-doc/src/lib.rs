@@ -539,3 +539,38 @@ mod tests {
         assert_eq!(letters(28), "BB");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_rect_metrics_and_intersect() {
+        let ax0 = kani::any::<i16>() as f64;
+        let ay0 = kani::any::<i16>() as f64;
+        let ax1 = kani::any::<i16>() as f64;
+        let ay1 = kani::any::<i16>() as f64;
+        let bx0 = kani::any::<i16>() as f64;
+        let by0 = kani::any::<i16>() as f64;
+        let bx1 = kani::any::<i16>() as f64;
+        let by1 = kani::any::<i16>() as f64;
+        kani::assume(ax0 <= ax1 && ay0 <= ay1);
+        kani::assume(bx0 <= bx1 && by0 <= by1);
+
+        let a = Rect { x0: ax0, y0: ay0, x1: ax1, y1: ay1 };
+        let b = Rect { x0: bx0, y0: by0, x1: bx1, y1: by1 };
+        assert!(a.width() >= 0.0 && a.height() >= 0.0);
+        assert!(b.width() >= 0.0 && b.height() >= 0.0);
+
+        let ab = a.intersect(&b);
+        let ba = b.intersect(&a);
+        assert_eq!(ab, ba);
+        if let Some(r) = ab {
+            assert!(r.width() > 0.0 && r.height() > 0.0);
+            assert!(r.x0 >= a.x0 && r.x1 <= a.x1);
+            assert!(r.x0 >= b.x0 && r.x1 <= b.x1);
+            assert!(r.y0 >= a.y0 && r.y1 <= a.y1);
+            assert!(r.y0 >= b.y0 && r.y1 <= b.y1);
+        }
+    }
+}

@@ -239,3 +239,35 @@ fn path(p: &usvg::Path, opacity: f32, clip: Option<[f32; 4]>, out: &mut Vec<Fill
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn affine_and_clip_intersect_preserve_order() {
+        let id = [1.0, 0.0, 0.0, 1.0, 10.0, -5.0];
+        let sc = [2.0, 0.0, 0.0, 3.0, 0.0, 0.0];
+        let m = mul(&id, &sc);
+        assert_eq!(apply(&m, [1.0, 2.0]), [12.0, 1.0]);
+        assert!(axis_aligned(&m));
+        assert_eq!(intersect(Some([0.0, 0.0, 10.0, 10.0]), [5.0, 5.0, 20.0, 8.0]), [5.0, 5.0, 10.0, 8.0]);
+        assert_eq!(intersect(Some([0.0, 0.0, 2.0, 2.0]), [5.0, 5.0, 8.0, 8.0]), [5.0, 5.0, 5.0, 5.0]);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_intersect_non_negative_span() {
+        let ai: [i16; 4] = kani::any();
+        let bi: [i16; 4] = kani::any();
+        let a = [ai[0] as f32, ai[1] as f32, ai[2] as f32, ai[3] as f32];
+        let b = [bi[0] as f32, bi[1] as f32, bi[2] as f32, bi[3] as f32];
+        let r = intersect(Some(a), b);
+        assert!(r[2] >= r[0]);
+        assert!(r[3] >= r[1]);
+    }
+}

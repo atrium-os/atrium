@@ -115,7 +115,21 @@ pub fn legacy_place(app_id: &str) -> Place {
 
 /// A name that is one plain path segment (an app id, a login name).
 pub fn plain_segment(s: &str) -> bool {
-    !s.is_empty() && s != "." && s != ".." && s.len() <= 255 && !s.contains('/') && !s.contains('\0')
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > 255 {
+        return false;
+    }
+    if (b.len() == 1 && b[0] == b'.') || (b.len() == 2 && b[0] == b'.' && b[1] == b'.') {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' || b[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// The person's home from the password database, when it is a real
@@ -180,7 +194,18 @@ pub fn persona_apps_dir(home: &Path, persona: &str) -> PathBuf {
 }
 
 fn persona_ok(persona: &str) -> bool {
-    plain_segment(persona) && !persona.contains('@') && !persona.starts_with('.')
+    let b = persona.as_bytes();
+    if !plain_segment(persona) || b[0] == b'.' {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'@' {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// The overlay of the instance of `app_id` in `persona` (personas.md §3):
@@ -1034,5 +1059,63 @@ mod tests {
         assert_eq!(fs::read(t.join("b/sub/state")).unwrap(), b"kept");
         assert!(!t.join("a").exists());
         let _ = fs::remove_dir_all(&t);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_quota_and_image_fitting_invariants() {
+        let bytes: u64 = kani::any();
+        let mib = bytes / (1024 * 1024);
+        let q = max_quota_fitting(bytes);
+        let img = image_mib_for_quota(q);
+        if mib >= 64 {
+            assert!(img <= mib);
+            assert!(mib - img <= 4);
+        } else {
+            assert_eq!(q, 0);
+            assert_eq!(img, 64);
+        }
+
+        let q1: u64 = kani::any();
+        let q2: u64 = kani::any();
+        kani::assume(q1 <= q2);
+        assert!(image_mib_for_quota(q1) <= image_mib_for_quota(q2));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_segment_and_persona_validation() {
+        let len: usize = kani::any();
+        kani::assume(len <= 6);
+        let buf: [u8; 6] = kani::any();
+        for i in 0..6 {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let b = s.as_bytes();
+        if plain_segment(s) {
+            assert!(!b.is_empty());
+            assert!(!(b.len() == 1 && b[0] == b'.'));
+            assert!(!(b.len() == 2 && b[0] == b'.' && b[1] == b'.'));
+            for i in 0..6 {
+                if i < len {
+                    assert!(b[i] != b'/' && b[i] != 0);
+                }
+            }
+        }
+        if persona_ok(s) {
+            assert!(plain_segment(s));
+            assert!(b[0] != b'.');
+            for i in 0..6 {
+                if i < len {
+                    assert!(b[i] != b'@');
+                }
+            }
+        }
     }
 }

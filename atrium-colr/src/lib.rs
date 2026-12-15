@@ -47,6 +47,56 @@ pub fn is_color_font(data: &[u8]) -> bool {
     FontRef::new(data).is_ok_and(|f| f.colr().is_ok() && f.cpal().is_ok())
 }
 
+pub(crate) fn compute_canvas_bounds(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    scale: f32,
+) -> Option<(i32, i32, u32, u32)> {
+    if !(x0.is_finite()
+        && y0.is_finite()
+        && x1.is_finite()
+        && y1.is_finite()
+        && scale.is_finite()
+        && scale > 0.0)
+    {
+        return None;
+    }
+    let s = scale as f64;
+    let lf = ((x0 as f64) * s).floor() - 1.0;
+    let tp = ((y1 as f64) * s).ceil() + 1.0;
+    let rt = ((x1 as f64) * s).ceil() + 1.0;
+    let bt = ((y0 as f64) * s).floor() - 1.0;
+    let min_i = i32::MIN as f64;
+    let max_i = i32::MAX as f64;
+    if !(lf.is_finite()
+        && tp.is_finite()
+        && rt.is_finite()
+        && bt.is_finite()
+        && lf >= min_i
+        && lf <= max_i
+        && tp >= min_i
+        && tp <= max_i
+        && rt >= min_i
+        && rt <= max_i
+        && bt >= min_i
+        && bt <= max_i)
+    {
+        return None;
+    }
+    let left = lf as i32;
+    let top = tp as i32;
+    let right = rt as i32;
+    let bottom = bt as i32;
+    let w_i = (right as i64 - left as i64).max(1);
+    let h_i = (top as i64 - bottom as i64).max(1);
+    if w_i > MAX_PX as i64 || h_i > MAX_PX as i64 {
+        return None;
+    }
+    Some((left, top, w_i as u32, h_i as u32))
+}
+
 /// Draw glyph `gid` of the font in `data` at `size_px` pixels per em.
 /// `foreground` (straight RGBA, 0..=1) fills what the glyph paints in "the
 /// text's colour". `None` when the glyph has no colour version or draws
@@ -76,14 +126,7 @@ pub fn render(data: &[u8], gid: u32, size_px: f32, foreground: [f32; 4]) -> Opti
             (0.0, m.descent, adv, m.ascent)
         }
     };
-    let left = (x0 * scale).floor() as i32 - 1;
-    let top = (y1 * scale).ceil() as i32 + 1;
-    let right = (x1 * scale).ceil() as i32 + 1;
-    let bottom = (y0 * scale).floor() as i32 - 1;
-    let (w, h) = ((right - left).max(1) as u32, (top - bottom).max(1) as u32);
-    if w > MAX_PX || h > MAX_PX {
-        return None;
-    }
+    let (left, top, w, h) = compute_canvas_bounds(x0, y0, x1, y1, scale)?;
     let base = Transform::from_row(scale, 0.0, 0.0, -scale, -left as f32, top as f32);
     let mut p = Painter {
         font: &font,
@@ -435,5 +478,87 @@ mod tests {
         assert!(yellow * 3 > (b.width * b.height) as usize, "{yellow}");
         let outline = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../fonts/noto/NotoEmoji-Regular.ttf")).unwrap();
         assert!(!is_color_font(&outline));
+    }
+
+    #[test]
+    fn hostile_canvas_bounds_never_overflow_or_wrap() {
+        assert!(compute_canvas_bounds(f32::NAN, 0.0, 10.0, 10.0, 1.0).is_none());
+        assert!(compute_canvas_bounds(0.0, f32::INFINITY, 10.0, 10.0, 1.0).is_none());
+        assert!(compute_canvas_bounds(0.0, 0.0, 10.0, 10.0, 0.0).is_none());
+        assert!(compute_canvas_bounds(0.0, 0.0, 10.0, 10.0, -1.0).is_none());
+        assert!(compute_canvas_bounds(0.0, 0.0, 1e30, 1e30, 1.0).is_none());
+        assert!(compute_canvas_bounds(-1e30, -1e30, 1e30, 1e30, 1.0).is_none());
+        assert!(compute_canvas_bounds(0.0, 0.0, 1000.0, 10.0, 1.0).is_none());
+        assert_eq!(compute_canvas_bounds(10.0, 10.0, 5.0, 5.0, 1.0), Some((9, 6, 1, 1)));
+        assert_eq!(compute_canvas_bounds(0.0, 0.0, 10.0, 10.0, 1.0), Some((-1, 11, 12, 12)));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_compute_canvas_bounds_safe() {
+        let x0 = kani::any::<i16>() as f32;
+        let y0 = kani::any::<i16>() as f32;
+        let x1 = kani::any::<i16>() as f32;
+        let y1 = kani::any::<i16>() as f32;
+        let s: u8 = kani::any();
+        kani::assume(s >= 1 && s <= 32);
+        let scale = (s as f32) / 4.0;
+        if let Some((_, _, w, h)) = compute_canvas_bounds(x0, y0, x1, y1, scale) {
+            assert!(w >= 1 && w <= MAX_PX);
+            assert!(h >= 1 && h <= MAX_PX);
+        }
+
+        // Edge cases always fail closed without panic.
+        assert!(compute_canvas_bounds(f32::NAN, 0.0, 1.0, 1.0, 1.0).is_none());
+        assert!(compute_canvas_bounds(0.0, 0.0, 1e30, 1.0, 1.0).is_none());
+        assert!(compute_canvas_bounds(0.0, 0.0, 1.0, 1.0, 0.0).is_none());
+    }
+
+    #[kani::proof]
+    fn prove_mode_and_spread_total() {
+        use CompositeMode as C;
+        let modes = [
+            C::Clear,
+            C::Src,
+            C::Dest,
+            C::SrcOver,
+            C::DestOver,
+            C::SrcIn,
+            C::DestIn,
+            C::SrcOut,
+            C::DestOut,
+            C::SrcAtop,
+            C::DestAtop,
+            C::Xor,
+            C::Plus,
+            C::Screen,
+            C::Overlay,
+            C::Darken,
+            C::Lighten,
+            C::ColorDodge,
+            C::ColorBurn,
+            C::HardLight,
+            C::SoftLight,
+            C::Difference,
+            C::Exclusion,
+            C::Multiply,
+            C::HslHue,
+            C::HslSaturation,
+            C::HslColor,
+            C::HslLuminosity,
+            C::Unknown,
+        ];
+        let mi: usize = kani::any();
+        kani::assume(mi < modes.len());
+        let _ = mode(modes[mi]);
+
+        let spreads = [Extend::Pad, Extend::Repeat, Extend::Reflect, Extend::Unknown];
+        let si: usize = kani::any();
+        kani::assume(si < spreads.len());
+        let _ = spread(spreads[si]);
     }
 }

@@ -76,13 +76,25 @@ pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub fn unhex16(s: &str) -> Option<[u8; 16]> {
-    if s.len() != 32 {
+    let raw = s.as_bytes();
+    if raw.len() != 32 {
         return None;
     }
     let mut o = [0u8; 16];
-    for (i, b) in o.iter_mut().enumerate() {
-        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    for i in 0..16 {
+        let hi = hex_nibble(raw[2 * i])?;
+        let lo = hex_nibble(raw[2 * i + 1])?;
+        o[i] = (hi << 4) | lo;
     }
     Some(o)
 }
@@ -107,5 +119,54 @@ mod tests {
         assert_eq!(arca_persona("personal"), "main");
         assert_eq!(arca_persona("work"), "work");
         assert!(!valid_owner("a.b") && valid_owner("alice"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_owner_persona_and_arca_persona_rules() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        for i in 0..8 {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        if valid_owner(s) {
+            assert!(!s.is_empty());
+            for i in 0..8 {
+                if i < len {
+                    assert!(s.as_bytes()[i] != b'.');
+                }
+            }
+        }
+        let _ = valid_persona(s);
+        if s == "personal" {
+            assert_eq!(arca_persona(s), arcad::server::PERSONA);
+        } else {
+            assert_eq!(arca_persona(s), s);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(35)]
+    fn prove_unhex16_length_and_no_panic() {
+        let len: usize = kani::any();
+        kani::assume(len <= 33);
+        let buf: [u8; 33] = kani::any();
+        for i in 0..33 {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let res = unhex16(s);
+        if len != 32 {
+            assert!(res.is_none());
+        }
     }
 }

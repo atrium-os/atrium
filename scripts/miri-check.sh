@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 80
+gate_begin miri 96
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -481,5 +481,73 @@ run_miri_crate "portcullis-ipc" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolatio
 # 80. portcullis-mounts (--lib): Mount specification validation and fstab rendering.
 run_miri_crate "portcullis-mounts" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
     -p portcullis-mounts --lib
+
+# 81. portcullis-token (--lib): capability token wire parsing and ECDSA signature checks (skips Unix domain socket agent test).
+run_miri_crate "portcullis-token" "$REPO_ROOT/portcullis" "-Zmiri-disable-isolation" \
+    -p portcullis-token --lib -- --skip signs_a_manifest_through_the_agent_and_the_platform_verifies_it
+
+# 82. portcullis-identity (--lib): identity/UUIDv8/hostid/MAC derivation (skips root-only file secret test).
+run_miri_crate "portcullis-identity" "$REPO_ROOT/portcullis" "" \
+    -p portcullis-identity --lib -- --skip a_secret_that_is_not_root_only_is_refused
+
+# 83. portcullis-overlay (--lib): app overlay path segment and persona validation (skips filesystem IO tests).
+run_miri_crate "portcullis-overlay" "$REPO_ROOT/portcullis" "" \
+    -p portcullis-overlay --lib -- --skip a_person_with_a_home_gets_theirs --skip moving_a_folder_keeps_its_contents --skip paths_are_per_app
+
+# 84. atrium-fdpass (--lib): checked cmsg header fd-count parsing (SCM_RIGHTS socketpair requires real kernel).
+run_miri_crate "atrium-fdpass" "$REPO_ROOT/atrium-fdpass" "" \
+    --lib -- cmsg_fd_count_bounds_malformed_and_truncated_headers
+
+# 85. lyra-protocol (--lib): pure audio control/codec helpers (skips socket/shm/mmap tests).
+run_miri_crate "lyra-protocol" "$REPO_ROOT/lyra-protocol" "" \
+    --lib -- --skip peer::tests --skip clock::tests --skip device::tests --skip a_header_that_does_not_fit_its_mapping_is_refused --skip consumer_ignores_a_rewritten_tail --skip producer_ignores_a_wild_tail --skip discard_drops_what_is_queued --skip write_then_read_round_trips_frames --skip write_is_bounded --skip read_is_bounded --skip wraps_around_the_ring --skip concurrent_producer_consumer
+
+# 86. stoa-net (--lib): session sequence and replay window (skips real UDP socket loopback test).
+run_miri_crate "stoa-net" "$REPO_ROOT/stoa" "" \
+    -p stoa-net --lib -- --skip real_udp_loopback_round_trip
+
+# 87. arca-ssh-agent (--lib): SSH agent wire/credential/ECDSA slice parsers (skips Unix socket tests).
+run_miri_crate "arca-ssh-agent" "$REPO_ROOT/arca/arca-ssh-agent" "" \
+    --lib -- --skip p256_keys_list_and_sign_as_ecdsa_sha2_nistp256 --skip lists_and_signs_only_granted_keys
+
+# 88. vinculum-hid-wire (--lib): HID wire packet codec and descriptor checks (skips AF_UNIX SOCK_SEQPACKET fd tests).
+run_miri_crate "vinculum-hid-wire" "$REPO_ROOT/vinculum" "" \
+    -p vinculum-hid-wire --lib -- --skip fd_passing --skip recv_with_fd_rejects_ctrunc
+
+# 89. navigator-image (--lib): image sniffing, header dimension checks, pixel_bytes overflow guards, and resample fit.
+run_miri_crate "navigator-image" "$REPO_ROOT/navigator-image" "" \
+    --lib
+
+# 90. navigator-svg (--lib): strict SVG sanitization profile, CSS filtering, and vector clip helpers.
+run_miri_crate "navigator-svg" "$REPO_ROOT/navigator-svg" "" \
+    --lib
+
+# 91. navigator-control (--lib): page/ticket/cookie/youtube bounds (skips fd-passing and large-frame mmap IO tests).
+run_miri_crate "navigator-control" "$REPO_ROOT/navigator-control" "-Zmiri-disable-isolation" \
+    --lib -- --skip a_descriptor_follows_its_frame --skip large_appends_round_trip_and_bad_frames_are_refused
+
+# 92. officina-core (--lib): container, CRC-32, wire, journal, and undo/redo history (skips 5 KB byte-sweep stress test).
+run_miri_crate "officina-core" "$REPO_ROOT/officina-core" "" \
+    --lib -- --skip damage_is_caught
+
+# 93. atrium-image-decode (--lib): SVG render & fit_box_dims guards (skips png crc32fast aarch64 intrinsic test).
+run_miri_crate "atrium-image-decode" "$REPO_ROOT/atrium-image-decode" "" \
+    --lib -- --skip a_raster_picture_is_fitted_and_never_enlarged
+
+# 94. atrium-colr (--lib): canvas bounds overflow guards and gradient math (skips host font file IO test).
+run_miri_crate "atrium-colr" "$REPO_ROOT/atrium-colr" "" \
+    --lib -- --skip noto_color_emoji_draws_in_colour
+
+# 95. folium-doc (--lib): PDFDocEncoding table and page-label formatting.
+run_miri_crate "folium-doc" "$REPO_ROOT/folium-doc" "" \
+    --lib
+
+# 96. atrium-media-demux (--lib): safe WebM/MP4/DASH EBML and box demuxer parsers.
+run_miri_crate "atrium-media-demux" "$REPO_ROOT/atrium-player" "" \
+    -p atrium-media-demux --lib
+
+# Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
+# crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`
+# currently blocks Miri compilation on the pre-1.97 `nightly` toolchain.
 
 gate_end

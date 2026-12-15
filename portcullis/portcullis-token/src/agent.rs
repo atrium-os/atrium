@@ -126,12 +126,9 @@ fn point(blob: &[u8]) -> Option<Vec<u8>> {
     (r.0.is_empty() && q.len() == 65 && q[0] == 4).then(|| q.to_vec())
 }
 
-/// An `ecdsa-sha2-nistp256` signature blob as a P-256 signature.
-fn signature(blob: &[u8]) -> Option<Signature> {
-    let mut r = R(blob);
-    (r.string()? == ECDSA).then_some(())?;
-    let mut rs = R(r.string()?);
-    r.0.is_empty().then_some(())?;
+/// Parse the `(mpint r | mpint s)` payload of an `ecdsa-sha2-nistp256` signature.
+fn parse_ecdsa_rs_pair(rs_bytes: &[u8]) -> Option<[u8; 64]> {
+    let mut rs = R(rs_bytes);
     let mut out = [0u8; 64];
     for half in out.chunks_mut(32) {
         let n = rs.string()?;
@@ -141,7 +138,21 @@ fn signature(blob: &[u8]) -> Option<Signature> {
         }
         half[32 - n.len()..].copy_from_slice(n);
     }
-    rs.0.is_empty().then_some(())?;
+    rs.0.is_empty().then_some(out)
+}
+
+/// Extract the raw 64-byte `(r, s)` pair from an `ecdsa-sha2-nistp256` signature blob.
+fn parse_rs_sig(blob: &[u8]) -> Option<[u8; 64]> {
+    let mut r = R(blob);
+    (r.string()? == ECDSA).then_some(())?;
+    let rs_bytes = r.string()?;
+    r.0.is_empty().then_some(())?;
+    parse_ecdsa_rs_pair(rs_bytes)
+}
+
+/// An `ecdsa-sha2-nistp256` signature blob as a P-256 signature.
+fn signature(blob: &[u8]) -> Option<Signature> {
+    let out = parse_rs_sig(blob)?;
     Signature::from_slice(&out).ok()
 }
 
@@ -332,5 +343,65 @@ mod tests {
         // Not an agent file; a broken one.
         assert!(AgentRef::parse("-----BEGIN PRIVATE KEY-----").is_none());
         assert!(AgentRef::parse("atrium-agent-key = 1\npublic = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAA x\"\n").unwrap().is_err());
+    }
+
+    #[test]
+    fn wire_reader_and_rs_sig_pure_checks() {
+        let mut r = R(b"\x00\x00\x00\x02hi!");
+        assert_eq!(r.string(), Some(&b"hi"[..]));
+        assert_eq!(r.take(1), Some(&b"!"[..]));
+        assert_eq!(r.u32(), None);
+
+        // Oversized length prefix fails closed instead of panicking or truncating.
+        let mut bad = R(b"\xff\xff\xff\xff");
+        assert_eq!(bad.string(), None);
+
+        let mut rs = Vec::new();
+        mpint(&mut rs, &[0, 0, 1]);
+        mpint(&mut rs, &[2]);
+        let mut blob = Vec::new();
+        put_string(&mut blob, ECDSA);
+        put_string(&mut blob, &rs);
+        let parsed = parse_rs_sig(&blob).unwrap();
+        assert_eq!(parsed[31], 1);
+        assert_eq!(parsed[63], 2);
+
+        // Trailing bytes rejected.
+        blob.push(0);
+        assert!(parse_rs_sig(&blob).is_none());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_reader_bounds_and_no_panic() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let buf: [u8; 16] = kani::any();
+        let mut r = R(&buf[..len]);
+        let before = r.0.len();
+        if let Some(s) = r.string() {
+            assert!(s.len() <= before.saturating_sub(4));
+            assert_eq!(r.0.len() + 4 + s.len(), before);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_parse_rs_sig_no_panic() {
+        // Test short framing rejection on outer blob plus symbolic (r, s) pair parsing.
+        let short_len: usize = kani::any();
+        kani::assume(short_len <= 8);
+        let short_buf: [u8; 8] = kani::any();
+        assert!(parse_rs_sig(&short_buf[..short_len]).is_none());
+
+        let tail_len: usize = kani::any();
+        kani::assume(tail_len <= 8);
+        let tail: [u8; 8] = kani::any();
+        let _ = parse_ecdsa_rs_pair(&tail[..tail_len]);
     }
 }

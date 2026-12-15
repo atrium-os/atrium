@@ -26,6 +26,12 @@ pub struct DeliveryBudget {
     total: usize,
 }
 
+pub fn budget_needs_renewal(requests: usize, bytes: usize, elapsed: Duration) -> bool {
+    requests >= REQUESTS
+        || WINDOW_BYTES.saturating_sub(bytes) < REPLY
+        || elapsed >= crate::youtube::PLAYER_WINDOW
+}
+
 impl DeliveryBudget {
     pub fn new(now: Instant) -> Self {
         Self {
@@ -39,9 +45,7 @@ impl DeliveryBudget {
     }
 
     pub fn needs_renewal(&self, now: Instant) -> bool {
-        self.requests >= REQUESTS
-            || WINDOW_BYTES - self.bytes < REPLY
-            || now.duration_since(self.window) >= crate::youtube::PLAYER_WINDOW
+        budget_needs_renewal(self.requests, self.bytes, now.duration_since(self.window))
     }
 
     // The broker authorizes a renewal using native playback progress. The
@@ -198,6 +202,26 @@ pub fn permits(grant: &str, target: &str) -> bool {
         }))
     }
     matches(grant, target) == Some(true)
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_budget_renewal_boundaries() {
+        let reqs: usize = kani::any();
+        let bytes: usize = kani::any();
+        let secs: u64 = kani::any();
+        let elapsed = Duration::from_secs(secs);
+        let renew = budget_needs_renewal(reqs, bytes, elapsed);
+        if reqs >= REQUESTS || secs >= crate::youtube::PLAYER_WINDOW.as_secs() {
+            assert!(renew);
+        }
+        if bytes > WINDOW_BYTES {
+            assert!(renew);
+        }
+    }
 }
 
 #[test]

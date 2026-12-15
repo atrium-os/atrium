@@ -123,12 +123,23 @@ impl<'a> Cur<'a> {
     }
 }
 
-/// `SH_LIST`'s reply: the saved shares' password items.
-pub fn parse_list(b: &[u8]) -> Option<Vec<Saved>> {
+fn parse_list_count(b: &[u8]) -> Option<(usize, &[u8])> {
     let mut c = Cur(b);
     let n = c.u32()?;
+    let count = n.min(4096) as usize;
+    // A wire share entry has >= 65 bytes of fixed header/hash/length fields.
+    if count.saturating_mul(65) > c.0.len() {
+        return None;
+    }
+    Some((count, c.0))
+}
+
+/// `SH_LIST`'s reply: the saved shares' password items.
+pub fn parse_list(b: &[u8]) -> Option<Vec<Saved>> {
+    let (count, rest) = parse_list_count(b)?;
+    let mut c = Cur(rest);
     let mut out = Vec::new();
-    for _ in 0..n.min(4096) {
+    for _ in 0..count {
         let proto = crate::connect::Proto::from_byte(c.take(1)?[0])?;
         let host = c.str()?;
         let port = c.u16()?;
@@ -169,5 +180,41 @@ mod tests {
         let l = parse_list(&b).unwrap();
         assert_eq!(l, vec![Saved { addr: a, key: [5; 32], item: [7; 16] }], "keys aren't passwords");
         assert!(parse_list(&b[..b.len() - 1]).is_none());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_parse_list_header_and_cursor_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
+        let buf: [u8; 10] = kani::any();
+        let slice = &buf[..len];
+
+        let hdr = parse_list_count(slice);
+        if len < 4 {
+            assert!(hdr.is_none());
+        } else if buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0 {
+            assert_eq!(hdr, Some((0, &slice[4..])));
+        } else {
+            // One saved share takes at least 65 bytes, so <= 10 bytes cannot hold a record.
+            assert!(hdr.is_none());
+        }
+
+        let mut cur = Cur(slice);
+        let k: usize = kani::any();
+        kani::assume(k <= 12);
+        let taken = cur.take(k);
+        assert_eq!(taken.is_some(), k <= len);
+        if let Some(t) = taken {
+            assert_eq!(t.len(), k);
+            assert_eq!(cur.0.len(), len - k);
+        } else {
+            assert_eq!(cur.0.len(), len);
+        }
     }
 }

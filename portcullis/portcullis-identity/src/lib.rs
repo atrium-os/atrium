@@ -53,24 +53,51 @@ pub struct HostIdentity {
     pub mac: String,
 }
 
+fn uuid_v8_bytes(digest16: [u8; 16]) -> [u8; 16] {
+    let mut u = digest16;
+    u[6] = (u[6] & 0x0f) | 0x80; // version 8: custom
+    u[8] = (u[8] & 0x3f) | 0x80; // RFC variant
+    u
+}
+
+fn nonzero_hostid(bytes: [u8; 4]) -> u32 {
+    let raw = u32::from_be_bytes(bytes);
+    if raw == 0 { 1 } else { raw }
+}
+
+fn local_unicast_mac_bytes(digest6: [u8; 6]) -> [u8; 6] {
+    let mut out = digest6;
+    // Locally administered (bit 1 set), unicast (bit 0 clear).
+    out[0] = (out[0] & 0xfc) | 0x02;
+    out
+}
+
+fn hex_lower_bytes<const N: usize, const M: usize>(bytes: &[u8; N]) -> [u8; M] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; M];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
+}
+
 /// Derive the identity for `app_id` from the machine secret. Pure.
 pub fn derive(secret: &[u8; 32], app_id: &str) -> HostIdentity {
     let mac = hmac_sha256(secret, &[DOMAIN, app_id.as_bytes()].concat());
-    let mut u = [0u8; 16];
-    u.copy_from_slice(&mac[..16]);
-    u[6] = (u[6] & 0x0f) | 0x80; // version 8: custom
-    u[8] = (u[8] & 0x3f) | 0x80; // RFC variant
-    let hex: String = u.iter().map(|b| format!("{b:02x}")).collect();
+    let mut raw16 = [0u8; 16];
+    raw16.copy_from_slice(&mac[..16]);
+    let u = uuid_v8_bytes(raw16);
+    let hex_bytes: [u8; 32] = hex_lower_bytes(&u);
+    let hex = std::str::from_utf8(&hex_bytes).expect("HEX table is ASCII");
     let hostuuid = format!("{}-{}-{}-{}-{}",
         &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]);
     // ★ Never 0: hostid 0 is what an un-configured jail reports, and licence
     // managers commonly treat it as "no hostid".
-    let raw = u32::from_be_bytes([mac[16], mac[17], mac[18], mac[19]]);
-    let hostid = if raw == 0 { 1 } else { raw };
+    let hostid = nonzero_hostid([mac[16], mac[17], mac[18], mac[19]]);
     let m = hmac_sha256(secret, &[MAC_DOMAIN, app_id.as_bytes()].concat());
-    // Locally administered (bit 1 set), unicast (bit 0 clear).
-    let b0 = (m[0] & 0xfc) | 0x02;
-    let mac = format!("{b0:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[1], m[2], m[3], m[4], m[5]);
+    let mb = local_unicast_mac_bytes([m[0], m[1], m[2], m[3], m[4], m[5]]);
+    let mac = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mb[0], mb[1], mb[2], mb[3], mb[4], mb[5]);
     HostIdentity { hostid, hostuuid, mac }
 }
 
@@ -236,5 +263,40 @@ mod tests {
         std::fs::write(&p, [1u8; 32]).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load_or_create_secret(&p).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_uuid_v8_bits_and_nonzero_hostid() {
+        let raw: [u8; 16] = kani::any();
+        let u = uuid_v8_bytes(raw);
+        assert_eq!(u[6] >> 4, 8);
+        assert_eq!(u[8] >> 6, 0b10);
+
+        let hb: [u8; 4] = kani::any();
+        let hid = nonzero_hostid(hb);
+        assert_ne!(hid, 0);
+        if hb != [0; 4] {
+            assert_eq!(hid, u32::from_be_bytes(hb));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_local_unicast_mac_and_hex16_invariants() {
+        let raw_mac: [u8; 6] = kani::any();
+        let mac = local_unicast_mac_bytes(raw_mac);
+        assert_eq!(mac[0] & 0x01, 0);
+        assert_eq!(mac[0] & 0x02, 0x02);
+        assert_eq!(&mac[1..], &raw_mac[1..]);
+
+        let raw8: [u8; 8] = kani::any();
+        let hex: [u8; 16] = hex_lower_bytes(&raw8);
+        for &b in &hex {
+            assert!(matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        }
     }
 }

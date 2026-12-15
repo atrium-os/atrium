@@ -8,3 +8,6 @@ description = "The one audited SCM_RIGHTS send/receive for Atrium's Unix sockets
 
 [dependencies]
 libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

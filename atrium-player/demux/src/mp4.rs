@@ -1273,3 +1273,23 @@ mod tests {
         assert_eq!(clear_entries(&trak), 0);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_box_header_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let buf: [u8; 16] = kani::any();
+        if let Ok(Some((_, body, hlen))) = box_header(&buf[..len]) {
+            assert!(hlen == 8 || hlen == 16);
+            assert!(hlen <= len);
+            if let Some(s) = body {
+                assert!(s.checked_add(hlen as u64).is_some());
+            }
+        }
+    }
+}

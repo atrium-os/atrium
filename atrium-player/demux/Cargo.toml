@@ -7,3 +7,6 @@ description = "WebM/Matroska and MP4 demuxers for atrium-player, in safe Rust, b
 publish     = false
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

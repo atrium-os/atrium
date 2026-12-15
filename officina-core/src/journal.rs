@@ -89,3 +89,23 @@ mod tests {
         assert_eq!(read(&d).records, vec![&b"one"[..]]);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn prove_journal_read_accounting_and_no_panic() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        let r = read(&buf[..len]);
+        let mut accounted = r.torn_bytes;
+        for rec in &r.records {
+            assert!(rec.len() <= MAX_RECORD as usize);
+            accounted += rec.len() + 8;
+        }
+        assert_eq!(accounted, len);
+    }
+}

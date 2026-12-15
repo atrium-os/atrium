@@ -69,11 +69,18 @@ impl Session {
         self.tx_seq
     }
 
+    /// Advance and return the monotonic wrapping send sequence number.
+    fn take_tx_seq(&mut self) -> u32 {
+        let seq = self.tx_seq;
+        self.tx_seq = self.tx_seq.wrapping_add(1);
+        seq
+    }
+
     /// Build the next outbound datagram: stamp the current send-seq, MAC,
     /// and advance. Returns the wire bytes ready for the socket.
     pub fn seal(&mut self, msg_type: MsgType, payload: &[u8]) -> Vec<u8> {
-        let env = Envelope::new(msg_type, self.tx_seq, payload.to_vec());
-        self.tx_seq = self.tx_seq.wrapping_add(1);
+        let seq = self.take_tx_seq();
+        let env = Envelope::new(msg_type, seq, payload.to_vec());
         env.encode(&self.key)
     }
 
@@ -257,5 +264,32 @@ mod tests {
         b.send(MsgType::StateDiff, b"pong").unwrap();
         let got = a.recv(&mut buf).unwrap();
         assert_eq!(payloads(&got).as_deref(), Some(&b"pong"[..]));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_session_replay_window_rejects_duplicates() {
+        let mut s = Session::new([]);
+        let seq1: u32 = kani::any();
+        let seq2: u32 = kani::any();
+        assert!(s.admit_seq(seq1));
+        assert!(!s.admit_seq(seq1));
+        if seq2 == seq1 {
+            assert!(!s.admit_seq(seq2));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_session_tx_seq_wraps_cleanly() {
+        let mut s = Session::new([]);
+        let start: u32 = kani::any();
+        s.tx_seq = start;
+        let issued = s.take_tx_seq();
+        assert_eq!(issued, start);
+        assert_eq!(s.next_seq(), start.wrapping_add(1));
     }
 }

@@ -12,3 +12,6 @@ path = "src/lib.rs"
 
 [dependencies]
 stoa-proto = { path = "../stoa-proto" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -47,26 +47,76 @@ fn refused_element(name: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Checked { pub elements: usize, pub expanded: u64, pub layer_depth: usize, pub segments: usize }
 
-/// The text with a bare DOCTYPE removed, or a refusal for an internal subset
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return Some(0);
+    }
+    if hb.len() < nb.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i + nb.len() <= hb.len() {
+        let mut j = 0;
+        let mut eq = true;
+        while j < nb.len() {
+            if !hb[i + j].eq_ignore_ascii_case(&nb[j]) {
+                eq = false;
+                break;
+            }
+            j += 1;
+        }
+        if eq {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    find_ascii_ci(haystack, needle).is_some()
+}
+
+/// The text with any bare DOCTYPEs removed, or a refusal for an internal subset
 /// or an entity.
 pub fn without_doctype(text: &str) -> Result<std::borrow::Cow<'_, str>, &'static str> {
-    let low_has = |n: &str| text.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n.as_bytes()));
-    if low_has("<!ENTITY") { return Err("DTD entity") }
-    let Some(at) = text.find("<!DOCTYPE").or_else(|| text.find("<!doctype")) else { return Ok(text.into()) };
-    let rest = &text[at..];
-    let end = rest.find('>').ok_or("unterminated DOCTYPE")?;
-    if rest[..end].contains('[') { return Err("DTD internal subset") }
-    let mut s = String::with_capacity(text.len());
-    s.push_str(&text[..at]);
-    s.push_str(&rest[end + 1..]);
-    Ok(s.into())
+    if contains_ascii_ci(text, "<!ENTITY") {
+        return Err("DTD entity");
+    }
+    let mut rest = text;
+    let mut out: Option<String> = None;
+    while let Some(at) = find_ascii_ci(rest, "<!DOCTYPE") {
+        let after = &rest[at..];
+        let end = after.find('>').ok_or("unterminated DOCTYPE")?;
+        if after[..end].contains('[') {
+            return Err("DTD internal subset");
+        }
+        let s = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        s.push_str(&rest[..at]);
+        rest = &after[end + 1..];
+    }
+    match out {
+        Some(mut s) => {
+            s.push_str(rest);
+            Ok(s.into())
+        }
+        None => Ok(text.into()),
+    }
 }
 
 fn local_refs_only(v: &str) -> bool {
     let mut rest = v;
-    while let Some(i) = rest.find("url(") {
-        let after = rest[i + 4..].trim_start_matches([' ', '"', '\'']);
-        if !after.starts_with('#') { return false }
+    while let Some(i) = find_ascii_ci(rest, "url(") {
+        let b = &rest.as_bytes()[i + 4..];
+        let mut k = 0;
+        while k < b.len() && matches!(b[k], b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'') {
+            k += 1;
+        }
+        if k >= b.len() || b[k] != b'#' {
+            return false;
+        }
         rest = &rest[i + 4..];
     }
     true
@@ -74,7 +124,17 @@ fn local_refs_only(v: &str) -> bool {
 
 /// Path segments: one per command letter (implicit repeats are bounded by
 /// the bytes anyway, and usvg's own parser bounds them by length).
-fn segments(d: &str) -> usize { d.bytes().filter(|b| b"MLHVCSQTAZmlhvcsqtaz".contains(b)).count() }
+fn segments(d: &str) -> usize {
+    d.bytes()
+        .filter(|&b| {
+            matches!(
+                b,
+                b'M' | b'L' | b'H' | b'V' | b'C' | b'S' | b'Q' | b'T' | b'A' | b'Z'
+                    | b'm' | b'l' | b'h' | b'v' | b'c' | b's' | b'q' | b't' | b'a' | b'z'
+            )
+        })
+        .count()
+}
 
 /// Check a parsed document against the profile.
 pub fn check(doc: &roxmltree::Document) -> Result<Checked, &'static str> {
@@ -99,8 +159,8 @@ pub fn check(doc: &roxmltree::Document) -> Result<Checked, &'static str> {
             if an.starts_with("on") { return Err("event handler") }
             if an == "href" && !v.starts_with('#') { return Err("external reference") }
             if !local_refs_only(v) { return Err("external reference") }
-            if an == "filter" && v.trim() != "none" { return Err("filter") }
-            if an == "style" && (v.contains("@import") || v.contains("filter:") && !v.contains("filter:none")) { return Err("filter") }
+            if an == "filter" && !v.trim().eq_ignore_ascii_case("none") { return Err("filter") }
+            if an == "style" && (contains_ascii_ci(v, "@import") || (contains_ascii_ci(v, "filter:") && !contains_ascii_ci(v, "filter:none"))) { return Err("filter") }
             if an == "d" { st.1 += segments(v) }
             if an == "id" { ids.insert(v, n); }
         }
@@ -114,10 +174,10 @@ pub fn check(doc: &roxmltree::Document) -> Result<Checked, &'static str> {
         if name == "stop" { st.2 += 1; if st.2 > MAX_STOPS { return Err("too many gradient stops") } }
         if name == "style" {
             let css: String = n.children().filter_map(|c| c.text()).collect();
-            if css.contains("@import") { return Err("external reference") }
-            if css.contains("@font-face") { return Err("text (v1)") }
+            if contains_ascii_ci(&css, "@import") { return Err("external reference") }
+            if contains_ascii_ci(&css, "@font-face") { return Err("text (v1)") }
             if !local_refs_only(&css) { return Err("external reference") }
-            if css.contains("filter") { return Err("filter") }
+            if contains_ascii_ci(&css, "filter") { return Err("filter") }
         }
         for c in n.children() { walk(c, depth + 1, layer, st, ids)? }
         Ok(())
@@ -184,4 +244,54 @@ pub fn load(bytes: &[u8]) -> Result<(usvg::Tree, Checked), LoadError> {
     };
     let tree = usvg::Tree::from_xmltree(&doc, &options).map_err(|e| LoadError::Corrupt(format!("{e}")))?;
     Ok((tree, checked))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_case_and_multiple_doctypes_and_urls_are_handled() {
+        // Case-insensitive and repeated bare DOCTYPEs are stripped; internal subsets fail.
+        let cleaned = without_doctype("<!DoCtYpE svg><!doctype svg><svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+        assert_eq!(cleaned, "<svg xmlns='http://www.w3.org/2000/svg'/>");
+        assert_eq!(without_doctype("<!dOcTyPe svg [<!ELEMENT x ANY>]>"), Err("DTD internal subset"));
+        assert_eq!(without_doctype("<!entity x 'y'>"), Err("DTD entity"));
+
+        // Case-insensitive CSS url(...) external reference rejection.
+        assert!(local_refs_only("fill: URL(#grad); stroke: Url('#s')"));
+        assert!(!local_refs_only("fill: URL(https://evil.example/a)"));
+        assert!(!local_refs_only("background: Url(//evil.example/a)"));
+
+        // Case-insensitive CSS @import / filter: checks inside attributes and <style>.
+        let svg_import = b"<svg xmlns='http://www.w3.org/2000/svg'><style>@IMPORT url(#a);</style></svg>";
+        assert_eq!(load(svg_import).unwrap_err(), LoadError::Refused("external reference"));
+        let svg_filter = b"<svg xmlns='http://www.w3.org/2000/svg'><rect style='FILTER: blur(2px)'/></svg>";
+        assert_eq!(load(svg_filter).unwrap_err(), LoadError::Refused("filter"));
+
+        // Self-referential <use> cycle is refused.
+        let svg_cycle = b"<svg xmlns='http://www.w3.org/2000/svg'><g id='a'><use href='#a'/></g></svg>";
+        assert_eq!(load(svg_cycle).unwrap_err(), LoadError::Refused("use cycle"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_local_refs_and_ci_search_no_panic() {
+        let len: usize = kani::any();
+        kani::assume(len <= 6);
+        let buf: [u8; 6] = kani::any();
+        for i in 0..6 {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let _ = local_refs_only(s);
+        let _ = find_ascii_ci(s, "url(");
+        assert!(segments(s) <= len);
+    }
 }

@@ -78,11 +78,17 @@ impl KeyRef {
     fn what(&self) -> String { format!("token {} key {}", self.serial, self.id) }
 }
 
+fn valid_hex_id(s: &str) -> bool {
+    let b = s.as_bytes().trim_ascii();
+    !b.is_empty() && b.len() % 2 == 0 && b.iter().all(|c| c.is_ascii_hexdigit())
+}
+
 fn hex(s: &str) -> Result<Vec<u8>, String> {
-    let s = s.trim();
-    if s.is_empty() || s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("token key id {s:?}: hex bytes, e.g. \"01\""));
+    let b = s.as_bytes().trim_ascii();
+    if !valid_hex_id(s) {
+        return Err(format!("token key id {:?}: hex bytes, e.g. \"01\"", s.trim()));
     }
+    let s = std::str::from_utf8(b).expect("valid_hex_id guarantees ASCII");
     Ok((0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect())
 }
 
@@ -90,12 +96,81 @@ fn to_hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 
 fn ck(what: &str) -> impl Fn(CkError) -> String + '_ { move |e| format!("{what}: {e}") }
 
+fn ok_module_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b[0] != b'.'
+        && (b.ends_with(b".so") || b.ends_with(b".dylib") || b.windows(4).any(|w| w == b".so."))
+}
+
 fn ok_module_filename(path: &std::path::Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    !name.starts_with('.')
-        && (name.ends_with(".so") || name.ends_with(".dylib") || name.contains(".so."))
+    ok_module_name(name)
+}
+
+#[cfg(test)]
+mod lib_tests {
+    use super::*;
+
+    #[test]
+    fn hex_and_module_name_rules() {
+        assert_eq!(hex("01ab").unwrap(), vec![0x01, 0xab]);
+        assert!(hex("").is_err());
+        assert!(hex("0").is_err());
+        assert!(hex("0g").is_err());
+        assert!(ok_module_name("libykcs11.dylib"));
+        assert!(ok_module_name("opensc-pkcs11.so.1"));
+        assert!(!ok_module_name(""));
+        assert!(!ok_module_name(".hidden.so"));
+        assert!(!ok_module_name("libfoo.txt"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn prove_valid_hex_id_rules() {
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let buf: [u8; 4] = kani::any();
+        for i in 0..4 {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let trimmed = s.as_bytes().trim_ascii();
+        let ok = valid_hex_id(s);
+        if ok {
+            assert!(!trimmed.is_empty());
+            assert_eq!(trimmed.len() % 2, 0);
+            for &b in trimmed {
+                assert!(b.is_ascii_hexdigit());
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn prove_ok_module_name_bounds() {
+        let len: usize = kani::any();
+        kani::assume(len <= 6);
+        let buf: [u8; 6] = kani::any();
+        for i in 0..6 {
+            kani::assume(buf[i] <= 0x7f);
+        }
+        // SAFETY: every byte in buf[..len] is <= 0x7f (valid ASCII UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let ok = ok_module_name(s);
+        if ok {
+            assert!(!s.is_empty());
+            assert!(s.as_bytes()[0] != b'.');
+        }
+    }
 }
 
 /// Validate a PKCS#11 shared library path before passing it to `dlopen`:

@@ -45,6 +45,20 @@ pub fn decode_bytes(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Picture, Str
     Ok(Picture { width: px.width, height: px.height, rgba: px.rgba })
 }
 
+pub(crate) fn fit_box_dims(w: f64, h: f64, max_w: u32, max_h: u32, allow_upscale: bool) -> (u32, u32) {
+    if max_w == 0 || max_h == 0 {
+        return (max_w, max_h);
+    }
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+        return (max_w, max_h);
+    }
+    let mut k = (max_w as f64 / w).min(max_h as f64 / h);
+    if !allow_upscale {
+        k = k.min(1.0);
+    }
+    (((w * k).round() as u32).clamp(1, max_w), ((h * k).round() as u32).clamp(1, max_h))
+}
+
 /// The size to decode into: the largest size of the picture's own shape
 /// in the box (the decoders fill the target they are given, and SVG is
 /// stretched to it). A raster picture is never enlarged.
@@ -59,14 +73,7 @@ fn box_for(bytes: &[u8], max_w: u32, max_h: u32) -> (u32, u32) {
         let Ok((_, w, h)) = natural_size(bytes) else { return (max_w, max_h) };
         (w as f64, h as f64, false)
     };
-    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
-        return (max_w, max_h);
-    }
-    let mut k = (max_w as f64 / w).min(max_h as f64 / h);
-    if !up {
-        k = k.min(1.0);
-    }
-    (((w * k).round() as u32).clamp(1, max_w), ((h * k).round() as u32).clamp(1, max_h))
+    fit_box_dims(w, h, max_w, max_h, up)
 }
 
 #[cfg(test)]
@@ -113,5 +120,39 @@ mod tests {
         assert_eq!(&p.rgba[..4], &[0x30, 0x90, 0x40, 0xff]);
         let p = decode_bytes(&png(10, 5), 64, 64).unwrap();
         assert_eq!((p.width, p.height), (10, 5));
+    }
+
+    #[test]
+    fn fit_box_dims_guards_zero_and_non_finite() {
+        assert_eq!(fit_box_dims(f64::NAN, 10.0, 32, 32, false), (32, 32));
+        assert_eq!(fit_box_dims(0.0, 10.0, 32, 32, true), (32, 32));
+        assert_eq!(fit_box_dims(10.0, 10.0, 0, 32, false), (0, 32));
+        assert_eq!(fit_box_dims(200.0, 100.0, 64, 64, false), (64, 32));
+        assert_eq!(fit_box_dims(10.0, 5.0, 64, 64, false), (10, 5));
+        assert_eq!(fit_box_dims(10.0, 5.0, 64, 64, true), (64, 32));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_fit_box_dims_bounds() {
+        let w = kani::any::<u8>();
+        let h = kani::any::<u8>();
+        let max_w = kani::any::<u8>() as u32;
+        let max_h = kani::any::<u8>() as u32;
+        kani::assume(w >= 1 && w <= 64);
+        kani::assume(h >= 1 && h <= 64);
+        kani::assume(max_w >= 1 && max_w <= 64);
+        kani::assume(max_h >= 1 && max_h <= 64);
+        let up: bool = kani::any();
+        let (ow, oh) = fit_box_dims(w as f64, h as f64, max_w, max_h, up);
+        assert!(ow >= 1 && ow <= max_w);
+        assert!(oh >= 1 && oh <= max_h);
+        if !up {
+            assert!(ow <= w as u32 && oh <= h as u32);
+        }
     }
 }
