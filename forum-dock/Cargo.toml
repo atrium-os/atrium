@@ -25,3 +25,6 @@ fresco-protocol = { path = "../fresco-protocol" }
 navigator-svg = { path = "../navigator-svg" }
 # The dock asks forum-wm to raise an already-running app instead of erroring.
 forum-ctl = { path = "../forum-ctl" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

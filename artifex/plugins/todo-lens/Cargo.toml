@@ -12,3 +12,6 @@ limen = { path = "../../../limen" }
 pergola = { path = "../../../pergola" }
 fresco-protocol = { path = "../../../fresco-protocol" }
 fresco-client = { path = "../../../fresco-client" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

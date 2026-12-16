@@ -13,6 +13,35 @@
 //! crate). They're encoding-fixture tests: "this input must produce
 //! these exact bytes."
 
+use aqueduct::envelope::{Header, ENVELOPE_VERSION, MAX_PAYLOAD};
+
+/// Returns `true` iff `op` falls within a documented control/window opcode range.
+pub fn is_valid_control_op(op: u16) -> bool {
+    matches!(
+        op,
+        0x0020..=0x002F | 0x0030..=0x003F | 0x0040..=0x004F | 0x0500..=0x057F | 0x0580..=0x05FF
+    )
+}
+
+/// Returns `true` iff `op` falls within the documented `atrium-core` scene op range (`0x1000..=0x1FFF`).
+pub fn is_valid_scene_op(op: u16) -> bool {
+    (0x1000..=0x1FFF).contains(&op)
+}
+
+/// Encodes and decodes an [`aqueduct::envelope::Header`] and checks every field roundtrips identically.
+pub fn header_roundtrip_matches(class: u8, op: u16, flags: u16, length: u32) -> bool {
+    let h = Header::new(class, op, flags, length);
+    let bytes = h.encode();
+    let Ok(h2) = Header::decode(&bytes) else {
+        return false;
+    };
+    h2.version == ENVELOPE_VERSION
+        && h2.opcode_class == class
+        && h2.op == op
+        && h2.flags == flags
+        && h2.length == length
+}
+
 #[cfg(test)]
 mod envelope_fixtures {
     use aqueduct::envelope::{Header, ENVELOPE_VERSION, HEADER_LEN};
@@ -149,5 +178,50 @@ mod op_id_invariants {
         assert!((0x1000..=0x1FFF).contains(&scene_ops::ATRIUM_CORE_TEXTURE));
         assert!((0x1000..=0x1FFF).contains(&scene_ops::ATRIUM_CORE_PATH));
         assert!((0x1000..=0x1FFF).contains(&scene_ops::ATRIUM_CORE_GLYPH));
+    }
+}
+
+#[cfg(test)]
+mod w20_tests {
+    use super::*;
+
+    #[test]
+    fn op_ranges_disjoint_and_header_roundtrips() {
+        assert!(is_valid_control_op(0x0020));
+        assert!(!is_valid_control_op(0x1000));
+        assert!(is_valid_scene_op(0x1000));
+        assert!(!is_valid_scene_op(0x0500));
+        assert!(header_roundtrip_matches(1, 0x0020, 0x0003, 128));
+        assert!(!header_roundtrip_matches(1, 0x0020, 0x0003, MAX_PAYLOAD + 1));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_control_and_scene_ops_disjoint() {
+        let op: u16 = kani::any();
+        assert!(!(is_valid_control_op(op) && is_valid_scene_op(op)));
+    }
+
+    #[kani::proof]
+    fn verify_header_roundtrip_all_fields() {
+        let class: u8 = kani::any();
+        let op: u16 = kani::any();
+        let flags: u16 = kani::any();
+        let length: u32 = kani::any();
+        assert_eq!(
+            header_roundtrip_matches(class, op, flags, length),
+            length <= MAX_PAYLOAD
+        );
+    }
+
+    #[kani::proof]
+    fn verify_envelope_version_pinned() {
+        let h = Header::new(kani::any(), kani::any(), kani::any(), kani::any());
+        assert_eq!(h.version, ENVELOPE_VERSION);
+        assert_eq!(ENVELOPE_VERSION, 1);
     }
 }

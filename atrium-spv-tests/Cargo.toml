@@ -32,3 +32,6 @@ atrium-spv-runtime = { path = "../atrium-spv-runtime" }
 # Tests sometimes build SPIR-V by hand. Plus a few small
 # integration tests verifying constant-colour shaders flow
 # through the interpreter cleanly.
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

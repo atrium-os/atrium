@@ -34,3 +34,6 @@ atrium-fdpass = { path = "../../atrium-fdpass" }
 [dev-dependencies]
 # The dock's own check, to prove what the icon editor writes is drawn.
 atrium-icon = { path = "../../sdk/atrium-icon" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

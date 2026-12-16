@@ -21,6 +21,26 @@ pub struct Broken {
 
 /// Most problems reported for one file.
 pub const MAX_PROBLEMS: usize = 500;
+/// Maximum heading char prefix compared by [`distance`] to prevent quadratic blowup.
+pub const MAX_DISTANCE_CHARS: usize = 128;
+/// Maximum headings indexed per file in [`anchors`].
+pub const MAX_HEADINGS: usize = 2000;
+
+/// Returns `true` iff another problem can be recorded without exceeding [`MAX_PROBLEMS`].
+pub fn can_push_problem(current: usize) -> bool {
+    current < MAX_PROBLEMS
+}
+
+/// Bounds a heading comparison length to [`MAX_DISTANCE_CHARS`].
+pub fn bounded_distance_len(len: usize) -> usize {
+    len.min(MAX_DISTANCE_CHARS)
+}
+
+/// Computes an in-bounds `(start, end)` char span for an anchor on a line.
+pub fn checked_anchor_span(at: usize, anchor_chars: usize, line_chars: usize) -> Option<(usize, usize)> {
+    let end = at.checked_add(anchor_chars)?;
+    (end <= line_chars).then_some((at, end))
+}
 
 /// A heading's anchor as Markdown renderers make it: lower case, letters,
 /// digits, `-` and `_` kept, spaces made `-`, the rest dropped.
@@ -48,7 +68,7 @@ pub fn anchors(text: &str) -> Vec<String> {
         }
         let t = l.trim_start();
         let hashes = t.chars().take_while(|&c| c == '#').count();
-        if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
+        if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') && out.len() < MAX_HEADINGS {
             let base = slug(t[hashes..].trim_end_matches('#'));
             let n = out.iter().filter(|a| **a == base || a.starts_with(&format!("{base}-")) && a[base.len() + 1..].parse::<u32>().is_ok()).count();
             out.push(if n == 0 { base } else { format!("{base}-{n}") });
@@ -59,7 +79,8 @@ pub fn anchors(text: &str) -> Vec<String> {
 
 /// How far apart two anchors are (edits), for the closest-heading fix.
 fn distance(a: &str, b: &str) -> usize {
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let a: Vec<char> = a.chars().take(MAX_DISTANCE_CHARS).collect();
+    let b: Vec<char> = b.chars().take(MAX_DISTANCE_CHARS).collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     for i in 1..=a.len() {
         let mut cur = vec![i; b.len() + 1];
@@ -93,7 +114,7 @@ pub fn check(text: &str) -> Vec<Broken> {
         }
         let c: Vec<char> = l.chars().collect();
         let mut i = 0;
-        while i < c.len() {
+        while i < c.len() && can_push_problem(out.len()) {
             // `[text](target)` or `[text][ref]`, not an image's `![`.
             if c[i] != '[' || (i > 0 && c[i - 1] == '!') || (i > 0 && c[i - 1] == '\\') {
                 i += 1;
@@ -112,7 +133,9 @@ pub fn check(text: &str) -> Vec<Broken> {
                         if !heads.iter().any(|h| h == a) {
                             let fix = heads.iter().min_by_key(|h| distance(h, a)).cloned();
                             let at = close + 3;
-                            out.push(Broken { line: n, start: at, end: at + a.chars().count(), why: format!("No heading here has the anchor #{a}"), fix });
+                            if let Some((start, end)) = checked_anchor_span(at, a.chars().count(), c.len()) {
+                                out.push(Broken { line: n, start, end, why: format!("No heading here has the anchor #{a}"), fix });
+                            }
                         }
                     }
                     i = end + 1;
@@ -188,5 +211,57 @@ mod tests {
     #[test]
     fn repeated_headings_are_numbered() {
         assert_eq!(anchors("# A\n# A\n## B_c d!\n"), vec!["a", "a-1", "b_c-d"]);
+    }
+}
+
+#[cfg(test)]
+mod w20_tests {
+    use super::*;
+
+    #[test]
+    fn single_line_problems_and_distance_are_bounded() {
+        let single_line = "[a]() ".repeat(MAX_PROBLEMS + 50);
+        assert_eq!(check(&single_line).len(), MAX_PROBLEMS);
+        let long_a = "x".repeat(MAX_DISTANCE_CHARS + 100);
+        let long_b = "y".repeat(MAX_DISTANCE_CHARS + 100);
+        assert_eq!(distance(&long_a, &long_b), MAX_DISTANCE_CHARS);
+        assert_eq!(checked_anchor_span(usize::MAX, 1, 10), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_can_push_problem_bounded() {
+        let cur: usize = kani::any();
+        assert_eq!(can_push_problem(cur), cur < MAX_PROBLEMS);
+    }
+
+    #[kani::proof]
+    fn verify_bounded_distance_len_capped() {
+        let len: usize = kani::any();
+        let out = bounded_distance_len(len);
+        assert!(out <= MAX_DISTANCE_CHARS);
+        assert!(out <= len);
+    }
+
+    #[kani::proof]
+    fn verify_checked_anchor_span_in_bounds() {
+        let at: usize = kani::any();
+        let chars: usize = kani::any();
+        let line_len: usize = kani::any();
+        match checked_anchor_span(at, chars, line_len) {
+            Some((s, e)) => {
+                assert_eq!(s, at);
+                assert!(s <= e);
+                assert!(e <= line_len);
+                assert_eq!(e - s, chars);
+            }
+            None => {
+                assert!(at.checked_add(chars).is_none_or(|e| e > line_len));
+            }
+        }
     }
 }

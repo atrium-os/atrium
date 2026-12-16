@@ -21,3 +21,6 @@ tree-sitter-md = "=0.5.1"
 tree-sitter-bash = "=0.25.0"
 tree-sitter-python = "=0.25.0"
 tree-sitter-json = "=0.24.8"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

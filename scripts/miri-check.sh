@@ -156,7 +156,7 @@ cleanup_miri_tmp() {
 }
 trap cleanup_miri_tmp EXIT
 
-gate_begin miri 222
+gate_begin miri 236
 
 if [ "$LIST_ONLY" -eq 0 ]; then
     WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
@@ -1363,6 +1363,73 @@ run_miri_crate "atrium-install-tui" "$REPO_ROOT/conditor" "" \
 run_miri_crate "atrium-artifex-ext" "$REPO_ROOT/sdk" "" \
     -p atrium-artifex-ext --lib -- \
     --skip a_session_reads_lsp_and_commands_and_answers
+
+# 223. forum-bar (--lib): bounded control-stripped owner labels, pluralization, and focused surface lookup.
+run_miri_crate "forum-bar" "$REPO_ROOT/forum-bar" "" \
+    --lib
+
+# 224. forum-dock (--lib): pin ID byte validation rejecting comments/control chars and MAX_PINS admission bounds (skips disk save test).
+run_miri_crate "forum-dock" "$REPO_ROOT/forum-dock" "" \
+    --lib -- \
+    pins:: --skip saved_pins_load_back
+
+# 225. officina-chrome (--lib): finite non-negative ribbon widths, tab index clamping, and bounded title widths (pure ribbon::w20_tests).
+run_miri_crate "officina-chrome" "$REPO_ROOT/officina-chrome" "" \
+    --lib -- \
+    ribbon::w20_tests
+
+# 226. navigator-ui (--lib): history row caps, trail place bounds, and checked day-age subtraction (pure history::w20_tests; skips SystemTime tests).
+run_miri_crate "navigator-ui" "$REPO_ROOT/navigator-ui" "" \
+    --lib -- \
+    history::w20_tests
+
+# 227. atrium-install (-p atrium-install --lib): WizardStep 1-based bounds, log ring cap, and clamped install percentage (pure state::w20_tests).
+run_miri_crate "atrium-install" "$REPO_ROOT/conditor" "" \
+    -p atrium-install --lib -- \
+    state::w20_tests
+
+# 228. artifex (-p artifex --lib): pre-extend MAX_DECODER_BUF OOM guard, checked LSP frame end, and bounded UTF-32 columns (pure lsp suite).
+run_miri_crate "artifex" "$REPO_ROOT/artifex" "" \
+    -p artifex --lib -- \
+    lsp::
+
+# 229. artifex-syntax (-p artifex-syntax --lib): clamped highlight line/byte windows and checked chunk offsets (pure w20_tests; avoids C tree-sitter FFI).
+run_miri_crate "artifex-syntax" "$REPO_ROOT/artifex" "" \
+    -p artifex-syntax --lib -- \
+    w20_tests
+
+# 230. md-links (-p md-links --lib): MAX_DISTANCE_CHARS distance cap, MAX_HEADINGS bound, per-line MAX_PROBLEMS break, and checked anchor spans.
+run_miri_crate "md-links" "$REPO_ROOT/artifex" "" \
+    -p md-links --lib
+
+# 231. todo-lens (-p todo-lens --lib): checked word windows, MAX_WALK_DEPTH recursion guard, and MAX_TODOS cap (skips temp-dir tree walk).
+run_miri_crate "todo-lens" "$REPO_ROOT/artifex" "" \
+    -p todo-lens --lib -- \
+    --skip a_tree_without_hidden_folders_targets_or_links
+
+# 232. atrium-assets (-p atrium-assets --lib): non-zero decode box bounds, checked_rgba_len overflow guard, and byte-level asset name validation (skips /dev/null open).
+run_miri_crate "atrium-assets" "$REPO_ROOT/sdk" "" \
+    -p atrium-assets --lib -- \
+    --skip answers_are_checked
+
+# 233. aqueduct-conformance (--lib): disjoint control/scene opcode ranges and wire header encode/decode roundtrip invariants.
+run_miri_crate "aqueduct-conformance" "$REPO_ROOT/aqueduct-conformance" "" \
+    --lib
+
+# 234. atrium-spv-backend-bespoke-x86 (--lib): empty-VCode intervals safety, bounds-checked BitSet access, and reserved scratch/rsp exclusions (regalloc::w20_tests).
+run_miri_crate "atrium-spv-backend-bespoke-x86" "$REPO_ROOT/atrium-spv-backend-bespoke-x86" "" \
+    --lib -- \
+    regalloc::w20_tests
+
+# 235. atrium-gpu-amd-rs-host-tests (--lib): overflow-safe firmware le16/le32 & Region bounds and pure GPU kmod parsers (skips 4K-prefix r9700_ipinfo loop).
+run_miri_crate "atrium-gpu-amd-rs-host-tests" "$REPO_ROOT/atrium-gpu-amd/rs-host-tests" "" \
+    --lib -- \
+    --skip tests::r9700_ipinfo
+
+# 236. atrium-spv-tests (--lib): finite non-negative AbsEpsilon tolerance validation and checked pixel buffer length (pixels suite).
+run_miri_crate "atrium-spv-tests" "$REPO_ROOT/atrium-spv-tests" "" \
+    --lib -- \
+    pixels::
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
 # crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`

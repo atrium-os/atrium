@@ -97,12 +97,49 @@ pub fn assets_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("ATRIUM_APP_ROOT").unwrap_or_else(|| "/".into())).join("assets")
 }
 
+/// Byte-level validator for an asset path in `assets/`: 1..=255 bytes of
+/// `A-Z a-z 0-9 . _ - /` segments, none empty, `.`, or `..`.
+pub fn valid_name_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 255 {
+        return false;
+    }
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'/' {
+            let seg = &bytes[seg_start..i];
+            if seg.is_empty() || seg == b"." || seg == b".." {
+                return false;
+            }
+            seg_start = i + 1;
+        } else {
+            let b = bytes[i];
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Returns `true` iff both dimensions are in `1..=MAX_SIDE`.
+pub fn is_valid_decode_box(max_width: u32, max_height: u32) -> bool {
+    (1..=MAX_SIDE).contains(&max_width) && (1..=MAX_SIDE).contains(&max_height)
+}
+
+/// Computes `width * height * 4` for a decoded RGBA8 image with dimensions in `1..=MAX_SIDE`.
+pub fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
+    if !is_valid_decode_box(width, height) {
+        return None;
+    }
+    (width as usize).checked_mul(height as usize)?.checked_mul(4)
+}
+
 /// A name in `assets/`: one or more path parts of `A-Z a-z 0-9 . _ -`,
 /// none of them `.` or `..`, joined by `/`.
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 255 && name.split('/').all(|p| {
-        !p.is_empty() && p != "." && p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    })
+    valid_name_bytes(name.as_bytes())
 }
 
 /// The bundle's picture `name` (in `assets/`), fitted into `max_width` ×
@@ -120,7 +157,7 @@ pub fn decode(file: File, max_width: u32, max_height: u32) -> Result<Picture, Er
 }
 
 fn sized(max_width: u32, max_height: u32) -> Result<(), Error> {
-    if !(1..=MAX_SIDE).contains(&max_width) || !(1..=MAX_SIDE).contains(&max_height) {
+    if !is_valid_decode_box(max_width, max_height) {
         return Err(Error::Size(max_width, max_height));
     }
     Ok(())
@@ -165,10 +202,12 @@ impl Decoder {
 
 /// The answer fits the box and its bytes are its pixels.
 pub fn check(p: &Picture, max_width: u32, max_height: u32) -> Result<(), Error> {
-    if p.width > max_width || p.height > max_height {
-        return Err(Error::Answer(format!("{}x{} is larger than the {max_width}x{max_height} asked for", p.width, p.height)));
+    sized(max_width, max_height)?;
+    if p.width == 0 || p.height == 0 || p.width > max_width || p.height > max_height {
+        return Err(Error::Answer(format!("{}x{} does not fit 1..={max_width}x{max_height}", p.width, p.height)));
     }
-    let want = p.width as usize * p.height as usize * 4;
+    let want = checked_rgba_len(p.width, p.height)
+        .ok_or_else(|| Error::Answer(format!("{}x{} exceeds RGBA buffer bounds", p.width, p.height)))?;
     if p.rgba.len() != want {
         return Err(Error::Answer(format!("{} bytes for {}x{}, not {want}", p.rgba.len(), p.width, p.height)));
     }
@@ -204,5 +243,75 @@ mod tests {
         let d = Decode { max_width: 64, max_height: 48 };
         assert_eq!(Decode::from_frame(&d.to_frame(), 1 << 10).unwrap(), d);
         assert!(Decode::from_frame(&Decode { max_width: 0, max_height: 1 }.to_frame(), 1 << 10).is_err());
+    }
+}
+
+#[cfg(test)]
+mod w20_tests {
+    use super::*;
+
+    #[test]
+    fn zero_dimensions_and_overflow_are_rejected() {
+        assert!(check(&Picture { width: 2, height: 1, rgba: vec![0; 8] }, 2, 2).is_ok());
+        assert!(check(&Picture { width: 0, height: 0, rgba: vec![] }, 2, 2).is_err());
+        assert!(check(&Picture { width: 1, height: 0, rgba: vec![] }, 2, 2).is_err());
+        assert!(check(&Picture { width: 1, height: 1, rgba: vec![0; 4] }, 0, 2).is_err());
+        assert!(check(&Picture { width: 1, height: 1, rgba: vec![0; 4] }, MAX_SIDE + 1, 2).is_err());
+        assert_eq!(checked_rgba_len(MAX_SIDE, MAX_SIDE), Some(67_108_864));
+        assert_eq!(checked_rgba_len(MAX_SIDE + 1, 1), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn verify_valid_name_bytes_rejects_traversal_and_abs() {
+        let b: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let ok = valid_name_bytes(&b[..len]);
+        if len == 0 || (len > 0 && b[0] == b'/') {
+            assert!(!ok);
+        }
+        if len >= 2 && b[0] == b'.' && b[1] == b'.' && (len == 2 || b[2] == b'/') {
+            assert!(!ok);
+        }
+        if ok {
+            for i in 0..4 {
+                if i < len {
+                    assert!(b[i] != 0 && b[i] != b'\\');
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_rgba_len_bounded_no_overflow() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        match checked_rgba_len(w, h) {
+            Some(bytes) => {
+                assert!(w >= 1 && w <= MAX_SIDE);
+                assert!(h >= 1 && h <= MAX_SIDE);
+                assert!(bytes >= 4 && bytes <= 67_108_864);
+                assert_eq!(bytes % 4, 0);
+            }
+            None => {
+                assert!(!is_valid_decode_box(w, h));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_decode_box_bounds() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        assert_eq!(
+            is_valid_decode_box(w, h),
+            w >= 1 && w <= MAX_SIDE && h >= 1 && h <= MAX_SIDE
+        );
     }
 }

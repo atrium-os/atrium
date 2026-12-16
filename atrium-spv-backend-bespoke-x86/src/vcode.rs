@@ -687,6 +687,7 @@ fn elem_class(e: &VecElement) -> Result<Class, BackendError> {
             unsupported("8/16-bit vectors")
         }
         VecElement::F64 => unsupported("f64 vectors"),
+        VecElement::I64 | VecElement::U64 => unsupported("64-bit integer vectors"),
     }
 }
 

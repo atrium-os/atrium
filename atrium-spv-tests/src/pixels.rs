@@ -58,11 +58,26 @@ pub fn compare_buffers(
     Ok(())
 }
 
+/// Returns `true` iff `eps` is a finite, non-negative comparison tolerance.
+pub fn is_valid_epsilon(eps: f32) -> bool {
+    eps.is_finite() && eps >= 0.0
+}
+
+/// Returns `true` iff both channels are finite, `eps` is valid, and `|a - b| <= eps`.
+pub fn channel_within_eps(a: f32, b: f32, eps: f32) -> bool {
+    is_valid_epsilon(eps) && a.is_finite() && b.is_finite() && (a - b).abs() <= eps
+}
+
+/// Computes `width * height` pixels without overflowing `usize`.
+pub fn checked_pixel_buffer_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize).checked_mul(height as usize)
+}
+
 fn pixel_eq(a: &RgbaF32, b: &RgbaF32, tolerance: ColorTolerance) -> bool {
     match tolerance {
         ColorTolerance::Exact => a == b,
         ColorTolerance::AbsEpsilon { eps } => {
-            (0..4).all(|c| (a[c] - b[c]).abs() <= eps)
+            (0..4).all(|c| channel_within_eps(a[c], b[c], eps))
         }
     }
 }
@@ -153,6 +168,58 @@ mod tests {
                 assert_eq!((a_len, b_len), (1, 2));
             }
             other => panic!("expected LengthDiffers, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod w20_tests {
+    use super::*;
+
+    #[test]
+    fn epsilon_rejects_non_finite_and_negative_tolerances() {
+        let one = [[1.0, 0.0, 0.0, 1.0]];
+        assert!(compare_buffers(&one, &one, ColorTolerance::AbsEpsilon { eps: f32::INFINITY }).is_err());
+        assert!(compare_buffers(&one, &one, ColorTolerance::AbsEpsilon { eps: f32::NAN }).is_err());
+        assert!(compare_buffers(&one, &one, ColorTolerance::AbsEpsilon { eps: -0.1 }).is_err());
+        let nan_px = [[f32::NAN, 0.0, 0.0, 1.0]];
+        assert!(compare_buffers(&nan_px, &one, ColorTolerance::AbsEpsilon { eps: 1.0 }).is_err());
+        assert_eq!(checked_pixel_buffer_len(4096, 4096), Some(16_777_216));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_is_valid_epsilon_finite_non_neg() {
+        let eps: f32 = kani::any();
+        let ok = is_valid_epsilon(eps);
+        assert_eq!(ok, eps.is_finite() && eps >= 0.0);
+    }
+
+    #[kani::proof]
+    fn verify_channel_within_eps_rejects_non_finite() {
+        let a: f32 = kani::any();
+        let b: f32 = kani::any();
+        let eps: f32 = kani::any();
+        if !a.is_finite() || !b.is_finite() || !eps.is_finite() || eps < 0.0 {
+            assert!(!channel_within_eps(a, b, eps));
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_pixel_buffer_len_no_overflow() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        if let Some(len) = checked_pixel_buffer_len(w, h) {
+            if w > 0 && h > 0 {
+                assert!(len >= w as usize);
+                assert!(len >= h as usize);
+            } else {
+                assert_eq!(len, 0);
+            }
         }
     }
 }

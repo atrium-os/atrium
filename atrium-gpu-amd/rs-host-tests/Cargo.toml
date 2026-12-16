@@ -10,3 +10,6 @@ description = "Host tests for the pure (no kernel KPI) modules of atrium-gpu-amd
 path = "src/lib.rs"
 
 [workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

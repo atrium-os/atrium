@@ -15,3 +15,6 @@ atrium-artifex-ext = { path = "../../../sdk/atrium-artifex-ext" }
 artifex = { path = "../../app" }
 limen = { path = "../../../limen" }
 aqueduct = { path = "../../../aqueduct" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

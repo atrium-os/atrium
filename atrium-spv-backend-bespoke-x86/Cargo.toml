@@ -22,3 +22,6 @@ thiserror           = "1"
 [dev-dependencies]
 atrium-spv-runtime  = { path = "../atrium-spv-runtime" }
 atrium-spv-frontend = { path = "../atrium-spv-frontend" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

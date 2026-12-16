@@ -14,3 +14,6 @@ path = "src/lib.rs"
 atrium-chrome = { path = "../atrium-chrome" }
 officina-core = { path = "../officina-core" }
 pergola = { path = "../pergola" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

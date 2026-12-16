@@ -46,6 +46,26 @@ fn force_spill() -> bool {
     std::env::var("ATRIUM_SPV_FORCE_SPILL").map(|v| v != "0").unwrap_or(false)
 }
 
+/// Computes the linear-scan instruction position (`2 * inst_idx + u32::from(is_def)`),
+/// returning `None` if `inst_idx` overflows `u32`.
+pub(crate) fn checked_inst_pos(inst_idx: usize, is_def: bool) -> Option<u32> {
+    u32::try_from(inst_idx)
+        .ok()?
+        .checked_mul(2)?
+        .checked_add(u32::from(is_def))
+}
+
+/// Computes `(word_index, bit_mask)` within a `BitSet` of `word_count` 64-bit words.
+pub(crate) fn bitset_word_and_mask(bit: usize, word_count: usize) -> Option<(usize, u64)> {
+    let w = bit / 64;
+    (w < word_count).then_some((w, 1u64 << (bit % 64)))
+}
+
+/// Returns `true` iff physical GPR `reg` is in [`GPR_ORDER`] (excluding scratch/rsp).
+pub(crate) fn gpr_is_allocatable(reg: u8) -> bool {
+    GPR_ORDER.contains(&reg)
+}
+
 struct BitSet(Vec<u64>);
 
 impl BitSet {
@@ -53,10 +73,13 @@ impl BitSet {
         BitSet(vec![0; n.div_ceil(64)])
     }
     fn insert(&mut self, i: usize) {
-        self.0[i / 64] |= 1 << (i % 64);
+        if let Some((w, mask)) = bitset_word_and_mask(i, self.0.len()) {
+            self.0[w] |= mask;
+        }
     }
     fn contains(&self, i: usize) -> bool {
-        self.0[i / 64] & (1 << (i % 64)) != 0
+        bitset_word_and_mask(i, self.0.len())
+            .is_some_and(|(w, mask)| self.0[w] & mask != 0)
     }
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().enumerate().flat_map(|(w, &bits)| {
@@ -69,6 +92,9 @@ impl BitSet {
 fn intervals(vc: &VCode) -> Vec<Option<(u32, u32)>> {
     let n = vc.classes.len();
     let insts = &vc.insts;
+    if insts.is_empty() {
+        return vec![None; n];
+    }
 
     // Split into segments at labels.
     let mut seg_start = vec![0usize];
@@ -306,4 +332,83 @@ pub(crate) fn allocate(vc: &VCode) -> Allocation {
         }
     }
     Allocation { locs, num_slots: free_after.len() as u32 }
+}
+
+#[cfg(test)]
+mod w20_tests {
+    use super::*;
+    use crate::vcode::Class;
+
+    #[test]
+    fn empty_vcode_and_bitset_oob_do_not_panic() {
+        let vc = VCode {
+            insts: Vec::new(),
+            classes: vec![Class::G, Class::X],
+            fixed: HashMap::new(),
+            hints: HashMap::new(),
+            num_labels: 0,
+            local_bytes: 0,
+            helper_bytes: 0,
+        };
+        let alloc = allocate(&vc);
+        assert_eq!(alloc.locs.len(), 2);
+        assert_eq!(alloc.num_slots, 0);
+
+        let mut bs = BitSet::new(4);
+        bs.insert(999);
+        assert!(!bs.contains(999));
+        assert_eq!(checked_inst_pos(usize::MAX, false), None);
+        assert!(!gpr_is_allocatable(0));
+        assert!(!gpr_is_allocatable(4));
+        assert!(!gpr_is_allocatable(11));
+        for &r in &CALLEE_SAVED_ORDER {
+            assert!(gpr_is_allocatable(r));
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_checked_inst_pos_def_gt_use() {
+        let idx: usize = kani::any();
+        match (checked_inst_pos(idx, false), checked_inst_pos(idx, true)) {
+            (Some(u), Some(d)) => {
+                assert_eq!(u + 1, d);
+                assert_eq!(u % 2, 0);
+            }
+            _ => {
+                let overflow_u32 = u32::try_from(idx).is_err();
+                let overflow_mul = u32::try_from(idx).is_ok_and(|x| x > (u32::MAX - 1) / 2);
+                assert!(overflow_u32 || overflow_mul);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_bitset_word_and_mask_in_bounds() {
+        let bit: usize = kani::any();
+        let wc: usize = kani::any();
+        match bitset_word_and_mask(bit, wc) {
+            Some((w, mask)) => {
+                assert!(w < wc);
+                assert_eq!(mask.count_ones(), 1);
+            }
+            None => {
+                assert!(bit / 64 >= wc);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_gpr_order_excludes_scratch_and_rsp() {
+        assert!(!gpr_is_allocatable(0));
+        assert!(!gpr_is_allocatable(4));
+        assert!(!gpr_is_allocatable(11));
+        for &r in &CALLEE_SAVED_ORDER {
+            assert!(gpr_is_allocatable(r));
+        }
+    }
 }

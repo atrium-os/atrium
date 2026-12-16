@@ -31,6 +31,16 @@ use crate::backend::{InstallStream, InstallerBackend};
 pub const STEP_COUNT: usize = 7;
 pub const MAX_LOG_RING_LINES: usize = 200;
 
+/// Computes the bounded log-ring length after appending `incoming` lines.
+pub fn bounded_log_ring_len(current_len: usize, incoming: usize) -> usize {
+    current_len.saturating_add(incoming).min(MAX_LOG_RING_LINES)
+}
+
+/// Clamps reported install progress percentage to `0..=100`.
+pub fn clamp_install_percent(percent: u8) -> u8 {
+    percent.min(100)
+}
+
 pub const LANGUAGES: &[&str] = &[
     "English (United States)",
     "English (United Kingdom)",
@@ -1037,7 +1047,7 @@ impl WizardState {
         match item {
             Ok(prog) => {
                 self.install_stage.set(Some(prog.stage));
-                self.install_percent.set(prog.percent.min(100));
+                self.install_percent.set(clamp_install_percent(prog.percent));
                 self.install_message.set(prog.message.clone());
                 if !prog.log_lines.is_empty() {
                     let mut logs = self.install_logs.get_cloned();
@@ -1611,4 +1621,58 @@ fn align_down(v: u64, align: u64) -> u64 {
         return v;
     }
     v - (v % align)
+}
+
+#[cfg(test)]
+mod w20_tests {
+    use super::*;
+
+    #[test]
+    fn step_and_progress_bounds() {
+        for step in 1..=STEP_COUNT {
+            let ws = WizardStep::from_one_based(step).unwrap();
+            assert_eq!(ws.index(), step - 1);
+        }
+        assert!(WizardStep::from_one_based(0).is_none());
+        assert!(WizardStep::from_one_based(STEP_COUNT + 1).is_none());
+        assert_eq!(WizardStep::from_index(99), WizardStep::Complete);
+        assert_eq!(clamp_install_percent(250), 100);
+        assert_eq!(bounded_log_ring_len(MAX_LOG_RING_LINES, 10), MAX_LOG_RING_LINES);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_wizard_step_one_based_roundtrip() {
+        let step: usize = kani::any();
+        match WizardStep::from_one_based(step) {
+            Some(ws) => {
+                assert!(step >= 1 && step <= STEP_COUNT);
+                assert!(ws.index() < STEP_COUNT);
+                assert_eq!(ws.index() + 1, step);
+            }
+            None => {
+                assert!(step == 0 || step > STEP_COUNT);
+            }
+        }
+        let idx: usize = kani::any();
+        assert!(WizardStep::from_index(idx).index() < STEP_COUNT);
+    }
+
+    #[kani::proof]
+    fn verify_log_ring_len_bounded() {
+        let cur: usize = kani::any();
+        let inc: usize = kani::any();
+        let len = bounded_log_ring_len(cur, inc);
+        assert!(len <= MAX_LOG_RING_LINES);
+    }
+
+    #[kani::proof]
+    fn verify_install_percent_clamped() {
+        let pct: u8 = kani::any();
+        assert!(clamp_install_percent(pct) <= 100);
+    }
 }

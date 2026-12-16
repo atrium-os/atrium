@@ -407,6 +407,34 @@ pub fn fit_ribbon_groups(widths: &[f32], priorities: &[i32], avail_w: f32) -> Ve
     toolbar::fit(widths, priorities, avail_w, GROUP_DIVIDER_TOTAL, MORE_BTN_W)
 }
 
+/// Normalizes a ribbon width to a finite, non-negative value (`0.0` for NaN/Inf/negative).
+pub fn checked_ribbon_width(width: f32) -> f32 {
+    if !width.is_finite() || width < 0.0 {
+        0.0
+    } else {
+        width
+    }
+}
+
+/// Clamps `idx` to `0..tab_count`, returning `None` when there are no tabs.
+pub fn clamp_active_tab(idx: usize, tab_count: usize) -> Option<usize> {
+    if tab_count == 0 {
+        None
+    } else {
+        Some(idx.min(tab_count - 1))
+    }
+}
+
+/// Clamps `avail` for document title truncation, returning `0.0` for non-finite
+/// values or widths below [`TITLE_MIN_W`].
+pub fn checked_title_width(avail: f32) -> f32 {
+    if !avail.is_finite() || avail < TITLE_MIN_W {
+        0.0
+    } else {
+        avail.min(TITLE_MAX_W)
+    }
+}
+
 /// Unified 72 px Compact 2-Tier Officina Ribbon (`32 px` Tier 1 + `40 px` Tier 2,
 /// collapsible to `32 px`).
 pub struct OfficinaRibbon {
@@ -428,7 +456,7 @@ impl OfficinaRibbon {
         let h = state.height();
         Self {
             state,
-            rect: Rect::new(0.0, 0.0, width.max(0.0), h),
+            rect: Rect::new(0.0, 0.0, checked_ribbon_width(width), h),
             app_mark: None,
             quick_access: QuickAccessBar::new(),
             tabs,
@@ -505,7 +533,7 @@ impl View for OfficinaRibbon {
         let t = ctx.theme;
         let x0 = self.rect.x();
         let y0 = self.rect.y();
-        let w = self.rect.w().max(0.0);
+        let w = checked_ribbon_width(self.rect.w());
         let collapsed = self.state.collapsed.get();
 
         // ── Tier 1 (32 px, bg_surface + 1 px border_default bottom hairline) ──
@@ -631,7 +659,8 @@ impl View for OfficinaRibbon {
             };
         let avail_title_w = (target_cx - 2.0 * CAPSULE_MIN_GAP) - (x0 + title_overhead);
         let rendered_title = self.title.as_ref().and_then(|title| {
-            if avail_title_w < TITLE_MIN_W {
+            let max_title_w = checked_title_width(avail_title_w);
+            if max_title_w <= 0.0 {
                 return None;
             }
             let display = if self.title_dirty {
@@ -645,7 +674,7 @@ impl View for OfficinaRibbon {
                 weight: Weight::Medium,
                 color: t.text_primary(),
             };
-            let truncated = truncate_to_width(&display, &style, avail_title_w.min(TITLE_MAX_W));
+            let truncated = truncate_to_width(&display, &style, max_title_w);
             if truncated.is_empty() {
                 return None;
             }
@@ -692,12 +721,7 @@ impl View for OfficinaRibbon {
         let left_end = lx;
 
         // ── Centered Architectural Stone Capsule (delegated to atrium-chrome) ──
-        if !capsule_tabs.is_empty() {
-            let active_before = self
-                .state
-                .active_tab
-                .get()
-                .min(capsule_tabs.len().saturating_sub(1));
+        if let Some(active_before) = clamp_active_tab(self.state.active_tab.get(), capsule_tabs.len()) {
             let state_change = self.state.clone();
             let user_cb = self.on_tab_change.clone();
             let was_collapsed = collapsed;
@@ -740,11 +764,10 @@ impl View for OfficinaRibbon {
             radius: 0.0,
         });
 
-        let active_idx = self
-            .state
-            .active_tab
-            .get()
-            .min(self.tabs.len().saturating_sub(1));
+        let Some(active_idx) = clamp_active_tab(self.state.active_tab.get(), self.tabs.len())
+        else {
+            return;
+        };
         let Some(tab) = self.tabs.get(active_idx) else {
             return;
         };
@@ -825,5 +848,63 @@ impl View for OfficinaRibbon {
             .tooltip("More tools")
             .render(ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod w20_tests {
+    use super::*;
+
+    #[test]
+    fn width_and_tab_clamping_handle_degenerate_inputs() {
+        assert_eq!(checked_ribbon_width(f32::NAN), 0.0);
+        assert_eq!(checked_ribbon_width(f32::INFINITY), 0.0);
+        assert_eq!(checked_ribbon_width(-10.0), 0.0);
+        assert_eq!(checked_ribbon_width(1280.0), 1280.0);
+
+        assert_eq!(clamp_active_tab(3, 0), None);
+        assert_eq!(clamp_active_tab(99, 4), Some(3));
+        assert_eq!(clamp_active_tab(1, 4), Some(1));
+
+        assert_eq!(checked_title_width(f32::NAN), 0.0);
+        assert_eq!(checked_title_width(TITLE_MIN_W - 1.0), 0.0);
+        assert_eq!(checked_title_width(TITLE_MAX_W + 50.0), TITLE_MAX_W);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_checked_ribbon_width_finite_non_neg() {
+        let w: f32 = kani::any();
+        let out = checked_ribbon_width(w);
+        assert!(out.is_finite());
+        assert!(out >= 0.0);
+    }
+
+    #[kani::proof]
+    fn verify_clamp_active_tab_in_bounds() {
+        let idx: usize = kani::any();
+        let count: usize = kani::any();
+        match clamp_active_tab(idx, count) {
+            Some(i) => {
+                assert!(count > 0);
+                assert!(i < count);
+            }
+            None => {
+                assert!(count == 0);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_title_width_bounded() {
+        let avail: f32 = kani::any();
+        let out = checked_title_width(avail);
+        assert!(out.is_finite());
+        assert!(out >= 0.0);
+        assert!(out <= TITLE_MAX_W);
     }
 }

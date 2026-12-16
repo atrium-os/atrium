@@ -9,3 +9,6 @@ repository.workspace = true
 [dependencies]
 atrium-message = { path = "../atrium-message", version = "0.1.0" }
 atrium-worker = { path = "../atrium-worker", version = "0.1.0" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

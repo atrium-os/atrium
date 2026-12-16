@@ -37,13 +37,15 @@ pub enum FwError {
 
 #[inline]
 fn le16(b: &[u8], off: usize) -> Result<u16, FwError> {
-    let s = b.get(off..off + 2).ok_or(FwError::Truncated)?;
+    let end = off.checked_add(2).ok_or(FwError::Truncated)?;
+    let s = b.get(off..end).ok_or(FwError::Truncated)?;
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
 #[inline]
 fn le32(b: &[u8], off: usize) -> Result<u32, FwError> {
-    let s = b.get(off..off + 4).ok_or(FwError::Truncated)?;
+    let end = off.checked_add(4).ok_or(FwError::Truncated)?;
+    let s = b.get(off..end).ok_or(FwError::Truncated)?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
@@ -55,7 +57,8 @@ pub struct Region {
 }
 
 impl Region {
-    fn checked(file_len: usize, offset: u32, size: u32) -> Result<Region, FwError> {
+    /// Validates that `[offset, offset + size)` lies within `file_len`.
+    pub fn checked(file_len: usize, offset: u32, size: u32) -> Result<Region, FwError> {
         let end = (offset as u64) + (size as u64);
         if end > file_len as u64 {
             return Err(FwError::RegionOutOfBounds);
@@ -63,10 +66,11 @@ impl Region {
         Ok(Region { offset, size })
     }
 
-    /// The region's bytes. Cannot fail: the region was checked against this
-    /// file when it was made (pass the same file).
+    /// The region's bytes, or `None` if `[offset, offset + size)` overflows or exceeds `file`.
     pub fn bytes<'a>(&self, file: &'a [u8]) -> Option<&'a [u8]> {
-        file.get(self.offset as usize..(self.offset as usize + self.size as usize))
+        let start = self.offset as usize;
+        let end = start.checked_add(self.size as usize)?;
+        file.get(start..end)
     }
 }
 

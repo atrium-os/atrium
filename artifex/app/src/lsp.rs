@@ -16,6 +16,30 @@ use serde_json::{json, Value};
 /// A message body bigger than this ends the session: a server can't make
 /// Artifex buffer without bound.
 pub const MAX_MESSAGE: usize = 32 << 20;
+/// Maximum byte length of a single LSP/DAP header block before `\r\n\r\n`.
+pub const MAX_HEADER_BYTES: usize = 8192;
+/// Maximum buffered bytes permitted in [`Decoder`].
+pub const MAX_DECODER_BUF: usize = MAX_MESSAGE + MAX_HEADER_BYTES + 4;
+
+/// Returns `true` iff appending `incoming` bytes to `current` stays within
+/// [`MAX_DECODER_BUF`] without overflowing `usize`.
+pub fn decoder_can_buffer(current: usize, incoming: usize) -> bool {
+    current.checked_add(incoming).is_some_and(|t| t <= MAX_DECODER_BUF)
+}
+
+/// Computes the exclusive frame end offset (`header_end + 4 + content_len`) when
+/// both parts satisfy their protocol bounds without overflowing `usize`.
+pub fn checked_lsp_frame_end(header_end: usize, content_len: usize) -> Option<usize> {
+    if header_end > MAX_HEADER_BYTES || content_len > MAX_MESSAGE {
+        return None;
+    }
+    header_end.checked_add(4)?.checked_add(content_len)
+}
+
+/// Clamps a 0-based UTF-32 column index to `char_len`.
+pub fn bounded_utf32_col(col: usize, char_len: usize) -> usize {
+    col.min(char_len)
+}
 
 /// The server for a language, as run in the workspace.
 pub fn server_for(lang: artifex_syntax::Lang) -> Option<(&'static str, &'static [&'static str])> {
@@ -52,15 +76,21 @@ pub struct Decoder {
 impl Decoder {
     /// Add bytes; the complete bodies, or an error that ends the session.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Value>, String> {
+        if !decoder_can_buffer(self.buf.len(), bytes.len()) {
+            return Err("buffer limit exceeded".into());
+        }
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
         loop {
             let Some(end) = find(&self.buf, b"\r\n\r\n") else {
-                if self.buf.len() > 8192 {
+                if self.buf.len() > MAX_HEADER_BYTES {
                     return Err("header too long".into());
                 }
                 break;
             };
+            if end > MAX_HEADER_BYTES {
+                return Err("header too long".into());
+            }
             let head = std::str::from_utf8(&self.buf[..end]).map_err(|_| "header not UTF-8")?;
             let mut len = None;
             for l in head.split("\r\n") {
@@ -74,10 +104,11 @@ impl Decoder {
             if len > MAX_MESSAGE {
                 return Err(format!("message of {len} bytes"));
             }
-            if self.buf.len() < end + 4 + len {
+            let frame_end = checked_lsp_frame_end(end, len).ok_or("frame too large")?;
+            if self.buf.len() < frame_end {
                 break;
             }
-            let body: Vec<u8> = self.buf.drain(..end + 4 + len).skip(end + 4).collect();
+            let body: Vec<u8> = self.buf.drain(..frame_end).skip(end + 4).collect();
             match serde_json::from_slice(&body) {
                 Ok(v) => out.push(v),
                 Err(e) => return Err(format!("bad JSON: {e}")),
@@ -110,7 +141,7 @@ impl Encoding {
     /// Column `col` (in this encoding) of `line` as a char index.
     pub fn to_char(self, line: &str, col: usize) -> usize {
         match self {
-            Encoding::Utf32 => col.min(line.chars().count()),
+            Encoding::Utf32 => bounded_utf32_col(col, line.chars().count()),
             Encoding::Utf8 => {
                 let mut n = 0;
                 for (i, (b, _)) in line.char_indices().enumerate() {
@@ -1127,5 +1158,71 @@ mod tests {
         assert_eq!(strip_snippet("if ${1:cond} {\n\t$0\n}"), "if cond {\n\t\n}");
         assert_eq!(strip_snippet("${1|one,two|} \\$x $"), "one $x $");
         assert_eq!(strip_snippet("${1:Vec<${2:T}>}"), "Vec<T>");
+    }
+}
+
+#[cfg(test)]
+mod w20_tests {
+    use super::*;
+
+    #[test]
+    fn decoder_rejects_pre_extend_overflow_and_long_header_with_terminator() {
+        let mut d = Decoder::default();
+        assert!(!decoder_can_buffer(MAX_DECODER_BUF, 1));
+        assert!(!decoder_can_buffer(usize::MAX, 1));
+
+        let mut oversized_hdr = vec![b'X'; MAX_HEADER_BYTES + 1];
+        oversized_hdr.extend_from_slice(b"\r\n\r\n{}");
+        assert!(d.feed(&oversized_hdr).is_err());
+
+        let mut d2 = Decoder::default();
+        let big = vec![b'a'; MAX_DECODER_BUF + 1];
+        assert!(d2.feed(&big).is_err());
+
+        assert_eq!(checked_lsp_frame_end(MAX_HEADER_BYTES + 1, 10), None);
+        assert_eq!(checked_lsp_frame_end(16, MAX_MESSAGE), Some(20 + MAX_MESSAGE));
+        assert_eq!(bounded_utf32_col(50, 3), 3);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_decoder_can_buffer_no_overflow() {
+        let cur: usize = kani::any();
+        let inc: usize = kani::any();
+        if decoder_can_buffer(cur, inc) {
+            let total = cur.checked_add(inc);
+            assert!(total.is_some());
+            assert!(total.unwrap() <= MAX_DECODER_BUF);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_lsp_frame_end_bounded() {
+        let hend: usize = kani::any();
+        let clen: usize = kani::any();
+        match checked_lsp_frame_end(hend, clen) {
+            Some(end) => {
+                assert!(hend <= MAX_HEADER_BYTES);
+                assert!(clen <= MAX_MESSAGE);
+                assert_eq!(end, hend + 4 + clen);
+                assert!(end <= MAX_DECODER_BUF);
+            }
+            None => {
+                assert!(hend > MAX_HEADER_BYTES || clen > MAX_MESSAGE);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_bounded_utf32_col_in_bounds() {
+        let col: usize = kani::any();
+        let len: usize = kani::any();
+        let out = bounded_utf32_col(col, len);
+        assert!(out <= len);
+        assert!(out <= col);
     }
 }

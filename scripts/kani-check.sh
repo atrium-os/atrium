@@ -131,10 +131,10 @@ SEEN_LIST=""
 
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 428
+    gate_begin kani 456
 else
     RUN_VAAHANA=1
-    gate_begin kani 430
+    gate_begin kani 458
 fi
 
 WORK=""
@@ -1436,6 +1436,90 @@ run_kani_crate \
 run_kani_crate \
     "atrium-artifex-ext" \
     "$ROOT/sdk/atrium-artifex-ext/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "forum-bar" \
+    "$ROOT/forum-bar/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "forum-dock" \
+    "$ROOT/forum-dock/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "officina-chrome" \
+    "$ROOT/officina-chrome/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "navigator-ui" \
+    "$ROOT/navigator-ui/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-install" \
+    "$ROOT/conditor/atrium-install/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "artifex" \
+    "$ROOT/artifex/app/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "artifex-syntax" \
+    "$ROOT/artifex/syntax/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "md-links" \
+    "$ROOT/artifex/plugins/md-links/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "todo-lens" \
+    "$ROOT/artifex/plugins/todo-lens/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-assets" \
+    "$ROOT/sdk/atrium-assets/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "aqueduct-conformance" \
+    "$ROOT/aqueduct-conformance/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-spv-backend-bespoke-x86" \
+    "$ROOT/atrium-spv-backend-bespoke-x86/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-gpu-amd-rs-host-tests" \
+    "$ROOT/atrium-gpu-amd/rs-host-tests/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-spv-tests" \
+    "$ROOT/atrium-spv-tests/Cargo.toml" \
     3 \
     --lib
 

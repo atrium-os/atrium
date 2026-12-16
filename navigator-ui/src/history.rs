@@ -9,6 +9,29 @@ use crate::trail::{PageId, TrailStore};
 /// The most rows the view lists.
 pub const ROWS_MAX: usize = 200;
 
+/// Bounds a history row count to [`ROWS_MAX`].
+pub fn checked_history_row_limit(count: usize) -> usize {
+    count.min(ROWS_MAX)
+}
+
+/// Returns `true` iff `place` addresses a valid slot in `open_len` or `earlier_len`.
+pub fn is_valid_place(place: Place, open_len: usize, earlier_len: usize) -> bool {
+    match place {
+        Place::Open(i) => i < open_len,
+        Place::Earlier(i) => i < earlier_len,
+    }
+}
+
+/// Elapsed seconds since `at_s` at `now_s`, returning `None` when `at_s == 0`
+/// or `now_s < at_s`.
+pub fn checked_day_age_secs(at_s: u64, now_s: u64) -> Option<u64> {
+    if at_s == 0 {
+        None
+    } else {
+        now_s.checked_sub(at_s)
+    }
+}
+
 /// Where a row's page is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
@@ -48,7 +71,7 @@ pub fn rows(store: &TrailStore, filter: &str) -> Vec<Row> {
     v.sort_by(|a, b| b.at_s.cmp(&a.at_s));
     let mut seen = std::collections::HashSet::new();
     v.retain(|r| seen.insert(r.url.clone()));
-    v.truncate(ROWS_MAX);
+    v.truncate(checked_history_row_limit(v.len()));
     v
 }
 
@@ -139,7 +162,7 @@ pub fn clear(store: &mut TrailStore, what: &Clear, now_s: u64) -> Cleared {
             if let Some(a) = t.clear_page(i) {
                 saved.push((a, url));
             }
-            out.pages += 1;
+            out.pages = out.pages.saturating_add(1);
             out.keys.push((t.id, i));
         }
     }
@@ -250,5 +273,67 @@ mod tests {
         // The store on disk leaves cleared pages out.
         let t = s.trails.iter().find(|t| !t.unrecorded).unwrap().compacted();
         assert!(t.pages.iter().all(|p| !p.cleared()) && t.current.is_some_and(|c| c < t.pages.len()));
+    }
+}
+
+#[cfg(test)]
+mod w20_tests {
+    use super::*;
+
+    #[test]
+    fn history_bounds_and_place_checks() {
+        assert_eq!(checked_history_row_limit(500), ROWS_MAX);
+        assert_eq!(checked_history_row_limit(12), 12);
+        assert!(is_valid_place(Place::Open(1), 2, 0));
+        assert!(!is_valid_place(Place::Open(2), 2, 1));
+        assert!(is_valid_place(Place::Earlier(0), 0, 1));
+        assert!(!is_valid_place(Place::Earlier(1), 2, 1));
+        assert_eq!(checked_day_age_secs(0, 100), None);
+        assert_eq!(checked_day_age_secs(200, 100), None);
+        assert_eq!(checked_day_age_secs(50, 100), Some(50));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_history_row_limit_bounded() {
+        let count: usize = kani::any();
+        let n = checked_history_row_limit(count);
+        assert!(n <= ROWS_MAX);
+        assert!(n <= count);
+    }
+
+    #[kani::proof]
+    fn verify_is_valid_place_sound() {
+        let is_open: bool = kani::any();
+        let idx: usize = kani::any();
+        let open_len: usize = kani::any();
+        let earlier_len: usize = kani::any();
+        let place = if is_open { Place::Open(idx) } else { Place::Earlier(idx) };
+        let ok = is_valid_place(place, open_len, earlier_len);
+        if is_open {
+            assert_eq!(ok, idx < open_len);
+        } else {
+            assert_eq!(ok, idx < earlier_len);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_day_age_secs_no_underflow() {
+        let at_s: u64 = kani::any();
+        let now_s: u64 = kani::any();
+        match checked_day_age_secs(at_s, now_s) {
+            Some(age) => {
+                assert!(at_s != 0);
+                assert!(now_s >= at_s);
+                assert_eq!(age, now_s - at_s);
+            }
+            None => {
+                assert!(at_s == 0 || now_s < at_s);
+            }
+        }
     }
 }

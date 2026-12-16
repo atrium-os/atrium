@@ -18,6 +18,23 @@ pub struct Todo {
 /// Most kept from one file.
 pub const MAX_TODOS: usize = 1000;
 const WORDS: [&str; 2] = ["TODO", "FIXME"];
+/// Maximum directory depth walked by [`in_tree`].
+pub const MAX_WALK_DEPTH: usize = 16;
+
+/// Returns `start + word_len` iff it fits in `0..=line_len` without overflowing `usize`.
+pub fn checked_word_window_end(start: usize, word_len: usize, line_len: usize) -> Option<usize> {
+    start.checked_add(word_len).filter(|&end| end <= line_len)
+}
+
+/// Returns `true` iff directory traversal may descend from `depth`.
+pub fn can_descend_dir(depth: usize) -> bool {
+    depth < MAX_WALK_DEPTH
+}
+
+/// Returns `true` iff another TODO can be recorded without exceeding [`MAX_TODOS`].
+pub fn can_push_todo(current: usize) -> bool {
+    current < MAX_TODOS
+}
 
 /// The TODOs in `text`: the word whole, not inside another (`TODOS`).
 /// Files [`in_tree`] reads at most, and the most of each it reads.
@@ -29,7 +46,7 @@ pub const MAX_FILE: u64 = 512 << 10;
 /// aren't followed, and at most [`MAX_FILES`] files of at most
 /// [`MAX_FILE`] each are read, so a huge tree costs a bounded walk.
 pub fn in_tree(root: &std::path::Path) -> (usize, usize) {
-    let (mut files, mut count, mut seen) = (0, 0, 0);
+    let (mut files, mut count, mut seen) = (0usize, 0usize, 0usize);
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((d, depth)) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
@@ -41,12 +58,12 @@ pub fn in_tree(root: &std::path::Path) -> (usize, usize) {
                 continue;
             }
             if ft.is_dir() {
-                if depth < 16 && name != "target" {
+                if can_descend_dir(depth) && name != "target" {
                     stack.push((e.path(), depth + 1));
                 }
                 continue;
             }
-            seen += 1;
+            seen = seen.saturating_add(1);
             if seen > MAX_FILES {
                 return (files, count);
             }
@@ -58,8 +75,8 @@ pub fn in_tree(root: &std::path::Path) -> (usize, usize) {
             let Ok(text) = std::str::from_utf8(&bytes) else { continue };
             let n = todos(text).len();
             if n > 0 {
-                files += 1;
-                count += n;
+                files = files.saturating_add(1);
+                count = count.saturating_add(n);
             }
         }
     }
@@ -73,15 +90,15 @@ pub fn todos(text: &str) -> Vec<Todo> {
         for w in WORDS {
             let wc: Vec<char> = w.chars().collect();
             let mut i = 0;
-            while i + wc.len() <= c.len() {
-                let whole = c[i..i + wc.len()] == wc[..]
+            while let Some(end) = checked_word_window_end(i, wc.len(), c.len()) {
+                let whole = c[i..end] == wc[..]
                     && (i == 0 || !c[i - 1].is_alphanumeric())
-                    && c.get(i + wc.len()).is_none_or(|x| !x.is_alphanumeric());
-                if whole && out.len() < MAX_TODOS {
-                    let rest: String = c[i + wc.len()..].iter().collect();
+                    && c.get(end).is_none_or(|x| !x.is_alphanumeric());
+                if whole && can_push_todo(out.len()) {
+                    let rest: String = c[end..].iter().collect();
                     let rest = rest.trim_start_matches([':', ' ', '(']).trim().chars().take(200).collect();
                     out.push(Todo { line: n, col: i, word: w, text: rest });
-                    i += wc.len();
+                    i = end;
                 } else {
                     i += 1;
                 }
@@ -93,7 +110,8 @@ pub fn todos(text: &str) -> Vec<Todo> {
 }
 
 fn range(t: &Todo) -> Value {
-    json!({ "start": { "line": t.line, "character": t.col }, "end": { "line": t.line, "character": t.col + t.word.chars().count() } })
+    let end_col = t.col.saturating_add(t.word.chars().count());
+    json!({ "start": { "line": t.line, "character": t.col }, "end": { "line": t.line, "character": end_col } })
 }
 
 /// `textDocument/publishDiagnostics` for `uri`: hints (severity 4).
@@ -137,5 +155,54 @@ mod tests {
         let f = fixes("artifex:///a.rs", &t, 1);
         assert_eq!(f[0]["edit"]["changes"]["artifex:///a.rs"][0]["range"]["end"]["character"], 23);
         assert_eq!(diagnostics("artifex:///a.rs", &t)["params"]["diagnostics"][0]["message"], "TODO: say more");
+    }
+}
+
+#[cfg(test)]
+mod w20_tests {
+    use super::*;
+
+    #[test]
+    fn word_window_depth_and_todo_bounds() {
+        assert_eq!(checked_word_window_end(2, 4, 6), Some(6));
+        assert_eq!(checked_word_window_end(usize::MAX, 4, usize::MAX), None);
+        assert!(can_descend_dir(MAX_WALK_DEPTH - 1));
+        assert!(!can_descend_dir(MAX_WALK_DEPTH));
+        assert!(can_push_todo(MAX_TODOS - 1));
+        assert!(!can_push_todo(MAX_TODOS));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_word_window_end_in_bounds() {
+        let start: usize = kani::any();
+        let wlen: usize = kani::any();
+        let llen: usize = kani::any();
+        match checked_word_window_end(start, wlen, llen) {
+            Some(end) => {
+                assert!(start <= end);
+                assert!(end <= llen);
+                assert_eq!(end - start, wlen);
+            }
+            None => {
+                assert!(start.checked_add(wlen).is_none_or(|e| e > llen));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_can_descend_dir_bounded() {
+        let depth: usize = kani::any();
+        assert_eq!(can_descend_dir(depth), depth < MAX_WALK_DEPTH);
+    }
+
+    #[kani::proof]
+    fn verify_can_push_todo_bounded() {
+        let cur: usize = kani::any();
+        assert_eq!(can_push_todo(cur), cur < MAX_TODOS);
     }
 }

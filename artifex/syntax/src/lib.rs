@@ -151,6 +151,26 @@ pub const PARSE_BUDGET: Duration = Duration::from_millis(150);
 /// pathological tree mustn't stall a frame.
 const CAPTURE_BUDGET: usize = 200_000;
 
+/// Clamps `[start, end)` to `[0, total_lines]` ensuring `first <= last <= total_lines`.
+pub fn clamp_line_window(start: usize, end: usize, total_lines: usize) -> (usize, usize) {
+    let last = end.min(total_lines);
+    let first = start.min(last);
+    (first, last)
+}
+
+/// Clamps `[start, end)` to `[0, total_bytes]` ensuring `s <= e <= total_bytes`.
+pub fn clamp_byte_range(start: usize, end: usize, total_bytes: usize) -> (usize, usize) {
+    let e = end.min(total_bytes);
+    let s = start.min(e);
+    (s, e)
+}
+
+/// Computes `byte - chunk_start` iff it lies within `0..=chunk_len`.
+pub fn checked_chunk_offset(byte: usize, chunk_start: usize, chunk_len: usize) -> Option<usize> {
+    let off = byte.checked_sub(chunk_start)?;
+    (off <= chunk_len).then_some(off)
+}
+
 /// One open file's syntax tree.
 pub struct Syntax {
     lang: Lang,
@@ -214,7 +234,8 @@ impl Syntax {
                 return &[];
             }
             let (chunk, start, _, _) = text.chunk_at_byte(byte);
-            &chunk.as_bytes()[byte - start..]
+            let off = checked_chunk_offset(byte, start, chunk.len()).unwrap_or(chunk.len());
+            &chunk.as_bytes()[off..]
         };
         let deadline = Instant::now() + self.budget;
         let mut progress = |_: &tree_sitter::ParseState| Instant::now() >= deadline;
@@ -237,8 +258,7 @@ impl Syntax {
 
     /// Highlighting for `lines` (the ones on screen).
     pub fn highlight(&self, text: &Rope, lines: Range<usize>) -> LineSpans {
-        let last = lines.end.min(text.len_lines());
-        let first = lines.start.min(last);
+        let (first, last) = clamp_line_window(lines.start, lines.end, text.len_lines());
         let mut out = LineSpans { first, lines: Vec::with_capacity(last - first) };
         let Some(tree) = &self.tree else {
             out.lines.resize(last - first, Vec::new());
@@ -255,8 +275,8 @@ impl Syntax {
         cursor.set_byte_range(start_byte..end_byte);
         let provider = |node: Node<'_>| {
             let r = node.byte_range();
-            let r = r.start.min(text.len_bytes())..r.end.min(text.len_bytes());
-            text.byte_slice(r).chunks().map(str::as_bytes)
+            let (s, e) = clamp_byte_range(r.start, r.end, text.len_bytes());
+            text.byte_slice(s..e).chunks().map(str::as_bytes)
         };
         let mut captures = cursor.captures(&self.query, tree.root_node(), provider);
         let mut seen = 0usize;
@@ -339,3 +359,69 @@ impl Highlight for LineSpans {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod w20_tests {
+    use super::*;
+
+    #[test]
+    fn lang_classification_and_range_clamping() {
+        assert_eq!(Lang::from_path(Path::new("src/main.rs")), Some(Lang::Rust));
+        assert_eq!(Lang::from_path(Path::new("Cargo.lock")), Some(Lang::Toml));
+        assert_eq!(Lang::from_path(Path::new("Makefile")), None);
+        assert_eq!(Lang::from_shebang("#!/usr/bin/env python3"), Some(Lang::Python));
+        assert_eq!(Lang::from_shebang("#!/bin/sh"), Some(Lang::Shell));
+        assert_eq!(Lang::Rust.name(), "Rust");
+        assert_eq!(Lang::Rust.comment(), Some("//"));
+        assert_eq!(Lang::Json.comment(), None);
+
+        assert_eq!(clamp_line_window(10, 5, 8), (5, 5));
+        assert_eq!(clamp_line_window(2, 50, 8), (2, 8));
+        assert_eq!(clamp_byte_range(12, 4, 10), (4, 4));
+        assert_eq!(checked_chunk_offset(10, 4, 8), Some(6));
+        assert_eq!(checked_chunk_offset(2, 4, 8), None);
+        assert_eq!(checked_chunk_offset(20, 4, 8), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_clamp_line_window_ordered() {
+        let s: usize = kani::any();
+        let e: usize = kani::any();
+        let total: usize = kani::any();
+        let (first, last) = clamp_line_window(s, e, total);
+        assert!(first <= last);
+        assert!(last <= total);
+    }
+
+    #[kani::proof]
+    fn verify_clamp_byte_range_ordered() {
+        let s: usize = kani::any();
+        let e: usize = kani::any();
+        let total: usize = kani::any();
+        let (cs, ce) = clamp_byte_range(s, e, total);
+        assert!(cs <= ce);
+        assert!(ce <= total);
+    }
+
+    #[kani::proof]
+    fn verify_checked_chunk_offset_in_bounds() {
+        let byte: usize = kani::any();
+        let start: usize = kani::any();
+        let len: usize = kani::any();
+        match checked_chunk_offset(byte, start, len) {
+            Some(off) => {
+                assert!(byte >= start);
+                assert!(off <= len);
+                assert_eq!(byte - start, off);
+            }
+            None => {
+                assert!(byte < start || byte - start > len);
+            }
+        }
+    }
+}
