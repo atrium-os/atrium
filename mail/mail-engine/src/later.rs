@@ -46,9 +46,19 @@ pub enum Ask {
     Pushed,
 }
 
+/// Signed overdue duration without overflow on extreme timestamps.
+pub(crate) fn checked_overdue_secs(now: i64, due: i64) -> i64 {
+    now.saturating_sub(due)
+}
+
+/// Increments a pushed-back counter without panicking at `u32::MAX`.
+pub(crate) fn bump_pushed(pushed: u32) -> u32 {
+    pushed.saturating_add(1)
+}
+
 /// Whether the review asks about `l` at `now`.
 pub fn ask_of(l: &Later, now: i64) -> Option<Ask> {
-    if now - l.due >= ASK_DAYS * 86_400 {
+    if checked_overdue_secs(now, l.due) >= ASK_DAYS * 86_400 {
         Some(Ask::Stale)
     } else if l.pushed >= PUSHED_ASK {
         Some(Ask::Pushed)
@@ -146,7 +156,7 @@ impl Engine {
         let note = note.as_str();
         let item = match self.store.later_of(t)? {
             Some((id, mut l)) => {
-                l.pushed += 1;
+                l.pushed = bump_pushed(l.pushed);
                 l.due = due;
                 l.kind = k;
                 if !note.is_empty() {

@@ -49,3 +49,6 @@ arca-courier = { path = "../../arca/arca-courier" }
 arca-store = { path = "../../arca/arca-store" }
 navigator-fetch = { path = "../../navigator-fetch" }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

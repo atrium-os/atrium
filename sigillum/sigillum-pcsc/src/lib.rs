@@ -9,6 +9,8 @@
 //! one card, as they would through pcscd with an exclusive share. APDUs are
 //! never logged: a `VERIFY` carries the PIN.
 #![no_std]
+#![cfg_attr(miri, feature(c_variadic))]
+#![cfg_attr(miri, allow(stable_features))]
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 extern crate alloc;
@@ -73,6 +75,8 @@ pub const SCARD_STATE_PRESENT: Dword = 0x0020;
 pub const SCARD_STATE_INUSE: Dword = 0x0100;
 
 pub const MAX_ATR_SIZE: usize = 33;
+/// Maximum APDU transmit buffer accepted by [`SCardTransmit`] (covers ISO 7816 extended APDUs).
+pub const MAX_TRANSMIT_BYTES: usize = 65_546;
 const PNP: &[u8] = b"\\\\?PnP?\\Notification";
 
 #[repr(C)]
@@ -184,9 +188,34 @@ unsafe fn cstr<'a>(p: *const c_char) -> &'a [u8] {
     core::slice::from_raw_parts(p as *const u8, n)
 }
 
+/// Checked `bytes.len() + 8` allocation size for `SCARD_AUTOALLOCATE`.
+pub(crate) fn checked_autoalloc_size(bytes_len: usize) -> Option<usize> {
+    bytes_len.checked_add(8).filter(|&total| total <= isize::MAX as usize)
+}
+
+/// Checked APDU length for `SCardTransmit`, preventing empty or oversized `from_raw_parts`.
+pub(crate) fn checked_transmit_len(send_len: Dword) -> Option<usize> {
+    if send_len == 0 {
+        return None;
+    }
+    usize::try_from(send_len)
+        .ok()
+        .filter(|&len| len <= MAX_TRANSMIT_BYTES)
+}
+
+/// Checked `ReaderState` array count for `SCardGetStatusChange`.
+pub(crate) fn checked_reader_state_count(n: Dword) -> Option<usize> {
+    usize::try_from(n).ok().filter(|&count| {
+        count
+            .checked_mul(core::mem::size_of::<ReaderState>())
+            .is_some_and(|bytes| bytes <= isize::MAX as usize)
+    })
+}
+
 /// Memory handed out under `SCARD_AUTOALLOCATE`: a length word, then the bytes.
 fn give(bytes: &[u8]) -> *mut u8 {
-    let mut v = Vec::with_capacity(8 + bytes.len());
+    let total = checked_autoalloc_size(bytes.len()).expect("SCARD_AUTOALLOCATE size overflow");
+    let mut v = Vec::with_capacity(total);
     v.extend_from_slice(&(bytes.len() as u64).to_ne_bytes());
     v.extend_from_slice(bytes);
     let b = Box::into_raw(v.into_boxed_slice()) as *mut u8;
@@ -303,7 +332,10 @@ pub unsafe extern "C" fn SCardFreeMemory(_ctx: Context, mem: *const c_void) -> L
     if !mem.is_null() {
         let p = (mem as *mut u8).sub(8);
         let n = u64::from_ne_bytes(*(p as *const [u8; 8])) as usize;
-        drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, 8 + n)));
+        let Some(total) = checked_autoalloc_size(n) else {
+            return SCARD_E_INVALID_PARAMETER;
+        };
+        drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, total)));
     }
     SCARD_S_SUCCESS
 }
@@ -512,8 +544,10 @@ fn reader_state(st: &mut State) -> (Dword, Vec<u8>) {
 pub unsafe extern "C" fn SCardGetStatusChange(ctx: Context, timeout: Dword, states: *mut ReaderState, n: Dword) -> Long {
     #[allow(clippy::redundant_closure_call)]
     let r = (|| {
-        let count = n as usize;
-        if count > 0 && (states.is_null() || count.checked_mul(core::mem::size_of::<ReaderState>()).is_none_or(|bytes| bytes > isize::MAX as usize)) {
+        let Some(count) = checked_reader_state_count(n) else {
+            return SCARD_E_INVALID_PARAMETER;
+        };
+        if count > 0 && states.is_null() {
             return SCARD_E_INVALID_PARAMETER;
         }
         let rs = if count == 0 { &mut [] } else { core::slice::from_raw_parts_mut(states, count) };
@@ -583,7 +617,10 @@ pub unsafe extern "C" fn SCardTransmit(
 ) -> Long {
     #[allow(clippy::redundant_closure_call)]
     let r = (|| {
-        if send.is_null() || recv.is_null() || recv_len.is_null() || send_len == 0 {
+        let Some(apdu_len) = checked_transmit_len(send_len) else {
+            return SCARD_E_INVALID_PARAMETER;
+        };
+        if send.is_null() || recv.is_null() || recv_len.is_null() {
             return SCARD_E_INVALID_PARAMETER;
         }
         with(|s| {
@@ -595,7 +632,7 @@ pub unsafe extern "C" fn SCardTransmit(
             if st.atr.is_none() {
                 return SCARD_W_REMOVED_CARD;
             }
-            let apdu = core::slice::from_raw_parts(send, send_len as usize);
+            let apdu = core::slice::from_raw_parts(send, apdu_len);
             match st.setup.card.transmit(apdu) {
                 Ok(r) => {
                     if (*recv_len as usize) < r.len() {
@@ -654,3 +691,69 @@ pub mod platform;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod w17_tests {
+    use super::*;
+
+    #[test]
+    fn transmit_autoalloc_and_reader_state_bounds() {
+        assert_eq!(checked_transmit_len(0), None);
+        assert_eq!(checked_transmit_len(1), Some(1));
+        assert_eq!(checked_transmit_len(MAX_TRANSMIT_BYTES as Dword), Some(MAX_TRANSMIT_BYTES));
+        assert_eq!(checked_transmit_len(MAX_TRANSMIT_BYTES as Dword + 1), None);
+        assert_eq!(checked_transmit_len(Dword::MAX), None);
+
+        assert_eq!(checked_autoalloc_size(0), Some(8));
+        assert_eq!(checked_autoalloc_size(usize::MAX), None);
+        assert_eq!(checked_autoalloc_size(isize::MAX as usize), None);
+
+        assert_eq!(checked_reader_state_count(0), Some(0));
+        assert_eq!(checked_reader_state_count(4), Some(4));
+        assert_eq!(checked_reader_state_count(Dword::MAX), None);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::{
+        checked_autoalloc_size, checked_reader_state_count, checked_transmit_len, Dword,
+        ReaderState, MAX_TRANSMIT_BYTES,
+    };
+
+    #[kani::proof]
+    fn prove_checked_transmit_len_nonzero_and_bounded() {
+        let len: Dword = kani::any();
+        match checked_transmit_len(len) {
+            Some(n) => {
+                assert!(n >= 1 && n <= MAX_TRANSMIT_BYTES);
+            }
+            None => {
+                assert!(len == 0 || len > MAX_TRANSMIT_BYTES as Dword);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_autoalloc_size_no_overflow_and_isize_bound() {
+        let n: usize = kani::any();
+        match checked_autoalloc_size(n) {
+            Some(total) => {
+                assert_eq!(total, n + 8);
+                assert!(total <= isize::MAX as usize);
+            }
+            None => {
+                assert!(n > (isize::MAX as usize) - 8);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_reader_state_count_byte_size_safe() {
+        let count: Dword = kani::any();
+        if let Some(n) = checked_reader_state_count(count) {
+            let bytes = n.checked_mul(core::mem::size_of::<ReaderState>());
+            assert!(bytes.is_some_and(|b| b <= isize::MAX as usize));
+        }
+    }
+}

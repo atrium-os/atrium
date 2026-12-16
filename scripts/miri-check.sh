@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 174
+gate_begin miri 190
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -942,6 +942,103 @@ run_miri_crate "fabrica" "$REPO_ROOT/portcullis" "" \
 
 # 174. peregrinus-launch (--lib): fail-closed FFI exit-code mapping and bounded CArgv validation.
 run_miri_crate "peregrinus-launch" "$REPO_ROOT/peregrinus/peregrinus-launch" "" \
+    --lib
+
+# 175. portcullisd (-p portcullisd --lib): checked concurrency, token-bucket step, reload protocol tokens/timeouts, and link line validation (skips filesystem/jail tests).
+run_miri_crate "portcullisd" "$REPO_ROOT/portcullis" "" \
+    -p portcullisd --lib -- \
+    background::tests:: \
+    boot_graph::tests:: \
+    cdm::tests:: \
+    host_mount::tests:: \
+    links::tests::the_look_at_a_link \
+    ratelimit::tests:: \
+    reload_protocol::tests:: \
+    w17_tests::
+
+# 176. sigillum-pcsc (-p sigillum-pcsc --lib): bounded transmit/autoalloc sizes and reader-state counts.
+run_miri_crate "sigillum-pcsc" "$REPO_ROOT/sigillum" "" \
+    -p sigillum-pcsc --lib
+
+# 177. fresco-compute (--lib): checked mask/target words and validated Frame header bounds (skips tier2 JIT fn-ptr provenance/tempdir tests).
+run_miri_crate "fresco-compute" "$REPO_ROOT/fresco-compute" "" \
+    --lib -- \
+    --skip tier2::tests::
+
+# 178. fresco-3d (--lib): bounded op descriptors, mesh span byte lengths, and saturated mesh charging.
+run_miri_crate "fresco-3d" "$REPO_ROOT/fresco-3d" "" \
+    --lib
+
+# 179. tessera-tools (-p tessera-tools --lib): checked sector offsets, gap/bump allocators, and JSON cursor bounds (skips socket_fails_open).
+run_miri_crate "tessera-tools" "$REPO_ROOT/atrium-tessera/rs" "" \
+    -p tessera-tools --lib -- \
+    --skip game_mode::tests::socket_fails_open
+
+# 180. lyra (--lib): checked graph budget arithmetic, empty channel-map div0 guard, and finite gain ramp coeff (runs fast pure + w17 suites).
+run_miri_crate "lyra" "$REPO_ROOT/lyra" "" \
+    --lib -- \
+    graph::tests:: \
+    channels::tests:: \
+    gain::tests::steady_gain_just_scales \
+    oss::tests:: \
+    passthrough::tests:: \
+    w17_tests:: \
+    --skip oss::tests::open_degrades_cleanly_without_a_device
+
+# 181. libatrium (--lib): bounded keychain sign payload lengths, slice byte checks, and glyph run caps.
+run_miri_crate "libatrium" "$REPO_ROOT/libatrium" "" \
+    --lib
+
+# 182. navigator-cookies (--lib): bounded content-type bytes, secret splice indices, and redirect steps.
+run_miri_crate "navigator-cookies" "$REPO_ROOT/navigator-cookies" "" \
+    --lib
+
+# 183. mail-engine (--lib): saturated overdue duration, push counter, and clamped undo/follow-up scheduling (skips clock localtime_r, tempdir, and redb suites).
+run_miri_crate "mail-engine" "$REPO_ROOT/mail/mail-engine" "" \
+    --lib -- \
+    attachments::tests:: \
+    dns::tests:: \
+    dns_boundary_tests:: \
+    export::tests:: \
+    lanes::tests:: \
+    later::tests:: \
+    quick::tests:: \
+    search::tests::quick_filters_as_operators \
+    w17_tests::
+
+# 184. fenestra-session (--lib): checked unacked byte budgets, finite input rate refills, and bounded link diffs.
+run_miri_crate "fenestra-session" "$REPO_ROOT/fenestra-session" "" \
+    --lib
+
+# 185. fenestra-view (--no-default-features --lib): clamped output params, checked surface pixel dimensions, and control-free colour host names (skips tempdir and wall-clock rate tests).
+run_miri_crate "fenestra-view" "$REPO_ROOT/fenestra-view" "" \
+    --no-default-features --lib -- \
+    --skip colours::tests::a_picked_colour_is_kept_per_host_and_can_be_forgotten \
+    --skip tests::a_host_changing_its_chrome_every_frame_is_redrawn_at_most_the_budget
+
+# 186. atrium-storage (-p atrium-storage --lib): zero-alloc ATRIUM_APP_DATA byte parser and fail-closed Sealed guard.
+run_miri_crate "atrium-storage" "$REPO_ROOT/sdk" "" \
+    -p atrium-storage --lib
+
+# 187. cargo-atrium (-p cargo-atrium --lib): overflow-safe ELF64 slice bounds, vaddr translation, and PT_DYNAMIC stepping (skips filesystem/tempdir/process tests).
+run_miri_crate "cargo-atrium" "$REPO_ROOT/sdk" "" \
+    -p cargo-atrium --lib -- \
+    bundle::tests::reads_dynamic \
+    check::tests:: \
+    fuzz::tests:: \
+    w17_tests::
+
+# 188. vinculum-atrium-audio (--lib): saturating initial delay frames, checked stereo PCM length, and non-zero sample-rate duration bounds (skips UnixListener socket tests).
+run_miri_crate "vinculum-atrium-audio" "$REPO_ROOT/vinculum-atrium-audio" "" \
+    --lib -- \
+    w17_tests::
+
+# 189. atrium-gpu-rs (--lib): NUL-free cdev path checks, checked page-aligned BO map lengths, and non-negative mmap offsets.
+run_miri_crate "atrium-gpu-rs" "$REPO_ROOT/atrium-gpu-rs" "" \
+    --lib
+
+# 190. fresco-split (--lib): overflow-safe frame/pixel slot byte sizes and OUTPUT_IMPORT stride/cap validation.
+run_miri_crate "fresco-split" "$REPO_ROOT/fresco-split" "" \
     --lib
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful

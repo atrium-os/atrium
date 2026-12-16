@@ -12,3 +12,6 @@ libc = "0.2"
 
 [dev-dependencies]
 fresco-compute = { path = "../fresco-compute", features = ["cranelift"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

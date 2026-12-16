@@ -29,3 +29,6 @@ window = ["dep:winit", "dep:softbuffer", "dep:ab_glyph"]
 aqueduct = { path = "../aqueduct" }
 fenestra-session = { path = "../fenestra-session" }
 fresco-protocol = { path = "../fresco-protocol" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

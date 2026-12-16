@@ -103,6 +103,42 @@ impl Default for Limiter {
     fn default() -> Self { Limiter::new(Limits::default()) }
 }
 
+/// Advance concurrency counters if both per-user and global caps permit another jail.
+pub(crate) fn checked_concurrency_room(
+    held_user: usize,
+    per_user: usize,
+    held_total: usize,
+    global_cap: usize,
+) -> Option<(usize, usize)> {
+    if held_user >= per_user || held_total >= global_cap {
+        return None;
+    }
+    Some((held_user.checked_add(1)?, held_total.checked_add(1)?))
+}
+
+/// Refill a token bucket from monotonic timestamps and spend one token if `>= 1.0`.
+fn step_token_bucket(
+    tokens: f64,
+    last: Millis,
+    now: Millis,
+    burst: u32,
+    refill_per_sec: u32,
+) -> (bool, f64, Millis) {
+    let base = if tokens.is_finite() && tokens >= 0.0 {
+        tokens
+    } else {
+        0.0
+    };
+    let elapsed = now.saturating_sub(last) as f64 / 1000.0;
+    let refilled = (base + elapsed * refill_per_sec as f64).min(burst as f64);
+    let next_last = last.max(now);
+    if refilled < 1.0 {
+        (false, refilled, next_last)
+    } else {
+        (true, refilled - 1.0, next_last)
+    }
+}
+
 impl Limiter {
     pub fn new(limits: Limits) -> Self {
         Limiter { limits, users: HashMap::new(), held_total: 0 }
@@ -128,23 +164,24 @@ impl Limiter {
         let b = self.users.entry(user.to_string()).or_insert(Bucket {
             held: 0, tokens: limits.burst as f64, last: now,
         });
-        if b.held >= limits.per_user_concurrent {
+        let Some((next_held, next_total)) = checked_concurrency_room(
+            b.held,
+            limits.per_user_concurrent,
+            self.held_total,
+            limits.global_concurrent,
+        ) else {
             return Err(Refusal::TooManyForUser {
                 held: b.held, allowed: limits.per_user_concurrent });
-        }
-        // Refill. ★ `saturating_sub`: a clock that steps backwards must not
-        // hand out a negative elapsed time, which would drain the bucket
-        // rather than leave it alone.
-        let elapsed = now.saturating_sub(b.last) as f64 / 1000.0;
-        b.tokens = (b.tokens + elapsed * limits.refill_per_sec as f64)
-            .min(limits.burst as f64);
-        b.last = b.last.max(now);
-        if b.tokens < 1.0 {
+        };
+        let (spent, next_tokens, next_last) =
+            step_token_bucket(b.tokens, b.last, now, limits.burst, limits.refill_per_sec);
+        b.tokens = next_tokens;
+        b.last = next_last;
+        if !spent {
             return Err(Refusal::TooFast { allowed_per_sec: limits.refill_per_sec });
         }
-        b.tokens -= 1.0;
-        b.held += 1;
-        self.held_total += 1;
+        b.held = next_held;
+        self.held_total = next_total;
         Ok(())
     }
 
@@ -157,17 +194,17 @@ impl Limiter {
         let b = self.users.entry(key.to_string()).or_insert(Bucket {
             held: 0, tokens: limits.burst as f64, last: now,
         });
-        if b.held >= cap {
+        let Some((next_held, _)) = checked_concurrency_room(b.held, cap, 0, usize::MAX) else {
             return Err(Refusal::TooManyForUser { held: b.held, allowed: cap });
-        }
-        let elapsed = now.saturating_sub(b.last) as f64 / 1000.0;
-        b.tokens = (b.tokens + elapsed * limits.refill_per_sec as f64).min(limits.burst as f64);
-        b.last = b.last.max(now);
-        if b.tokens < 1.0 {
+        };
+        let (spent, next_tokens, next_last) =
+            step_token_bucket(b.tokens, b.last, now, limits.burst, limits.refill_per_sec);
+        b.tokens = next_tokens;
+        b.last = next_last;
+        if !spent {
             return Err(Refusal::TooFast { allowed_per_sec: limits.refill_per_sec });
         }
-        b.tokens -= 1.0;
-        b.held += 1;
+        b.held = next_held;
         Ok(())
     }
 

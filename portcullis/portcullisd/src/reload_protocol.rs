@@ -75,6 +75,35 @@ pub struct ReloadOutcome {
     pub reason: Option<String>,
 }
 
+/// Zero-allocation byte validator matching [`validate_service_name`].
+pub(crate) fn valid_service_name_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_SERVICE_NAME_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut prev_dot = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+            return false;
+        }
+        if b == b'.' && prev_dot {
+            return false;
+        }
+        prev_dot = b == b'.';
+        i += 1;
+    }
+    true
+}
+
+/// Zero-allocation bound check for [`validate_timeout_ms`].
+pub(crate) fn valid_timeout_ms(timeout_ms: u64) -> bool {
+    (MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&timeout_ms)
+}
+
 /// Validate a supervised service name: strict token `[a-zA-Z0-9._-]`,
 /// 1..=64 bytes, starting with ASCII alphanumeric, and free of `".."`.
 pub fn validate_service_name(name: &str) -> Result<(), String> {
@@ -98,7 +127,7 @@ pub fn validate_service_name(name: &str) -> Result<(), String> {
             "service name {name:?} contains invalid characters (allowed: [a-zA-Z0-9._-])"
         ));
     }
-    if name.contains("..") {
+    if !valid_service_name_bytes(bytes) {
         return Err(format!("service name {name:?} must not contain \"..\""));
     }
     Ok(())
@@ -106,7 +135,7 @@ pub fn validate_service_name(name: &str) -> Result<(), String> {
 
 /// Validate `timeout_ms` within `MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS`.
 pub fn validate_timeout_ms(timeout_ms: u64) -> Result<Duration, String> {
-    if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
+    if !valid_timeout_ms(timeout_ms) {
         return Err(format!(
             "timeout_ms {timeout_ms} out of bounds ({MIN_TIMEOUT_MS}..={MAX_TIMEOUT_MS})"
         ));

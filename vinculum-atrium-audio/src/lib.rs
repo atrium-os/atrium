@@ -33,6 +33,31 @@ pub fn media_action(action: avrcp::Action) -> MediaAction {
     }
 }
 
+/// Saturating initial announcement delay combining baseline, sink report, and one packet.
+pub(crate) fn initial_delay_frames(
+    downstream_delay: u32,
+    reported_frames: u32,
+    packet_frames: usize,
+) -> u32 {
+    downstream_delay
+        .saturating_add(reported_frames)
+        .saturating_add(u32::try_from(packet_frames).unwrap_or(u32::MAX))
+}
+
+/// Checked stereo sample buffer length (`frames * 2`).
+pub(crate) fn checked_stereo_sample_len(frames: usize) -> Option<usize> {
+    frames.checked_mul(2)
+}
+
+/// Checked nanosecond duration for `frames` at sample `rate`; rejects zero rate or `u64` overflow.
+pub(crate) fn checked_frame_duration_ns(frames: u64, rate: u32) -> Option<u64> {
+    if rate == 0 {
+        return None;
+    }
+    let ns = u128::from(frames).checked_mul(1_000_000_000)? / u128::from(rate);
+    u64::try_from(ns).ok()
+}
+
 pub struct Output<C> {
     device: Device,
     stream: Stream<C>,
@@ -67,6 +92,9 @@ impl<C: Channels> Output<C> {
         }
         let frames = stream.pcm_frames();
         let reported = stream.reported_delay_frames();
+        let pcm_len = checked_stereo_sample_len(frames).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "stereo PCM buffer overflow")
+        })?;
         let device = Device::connect(
             socket,
             &Announce {
@@ -76,9 +104,7 @@ impl<C: Channels> Output<C> {
                 rate: stream.rate(),
                 channels: 2,
                 hw_volume: false,
-                initial_delay_frames: downstream_delay
-                    .saturating_add(reported)
-                    .saturating_add(frames as u32),
+                initial_delay_frames: initial_delay_frames(downstream_delay, reported, frames),
             },
         )?;
         Ok(Self {
@@ -86,7 +112,7 @@ impl<C: Channels> Output<C> {
             stream,
             avrcp: avrcp::Target::new(),
             media: None,
-            pcm: vec![0.0; frames * 2],
+            pcm: vec![0.0; pcm_len],
             epoch: Instant::now(),
             played: 0,
             underruns: 0,
@@ -124,9 +150,7 @@ impl<C: Channels> Output<C> {
     pub fn pump(&mut self) -> io::Result<()> {
         let rate = self.stream.rate();
         let frames = self.stream.pcm_frames() as u64;
-        let duration = |n: u64| {
-            Duration::from_nanos(((u128::from(n) * 1_000_000_000) / u128::from(rate)) as u64)
-        };
+        let duration = |n: u64| Duration::from_nanos(checked_frame_duration_ns(n, rate).unwrap_or(0));
         let deadline = self.epoch + duration(self.played);
         let now = Instant::now();
         if deadline > now {
@@ -182,8 +206,13 @@ impl<C: Channels> Output<C> {
             state: STATE_STREAMING,
             rate,
             underruns: self.underruns,
-            delay_frames: self.downstream_delay_frames().saturating_add(read as u32),
-            at_ns: u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0),
+            delay_frames: self
+                .downstream_delay_frames()
+                .saturating_add(u32::try_from(read).unwrap_or(u32::MAX)),
+            at_ns: u64::try_from(ts.tv_sec)
+                .unwrap_or(0)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(u64::try_from(ts.tv_nsec).unwrap_or(0)),
             consumed: self.device.ring.consumed(),
         });
         // Answer any delay report that arrived while encoding/sending.
@@ -193,7 +222,7 @@ impl<C: Channels> Output<C> {
                 self.stream.reported_delay_frames()
             );
         }
-        self.played += frames;
+        self.played = self.played.saturating_add(frames);
         Ok(())
     }
 
@@ -670,5 +699,66 @@ mod tests {
         dev_fixture.join().unwrap().unwrap();
         let actions = media_server.join().unwrap().unwrap();
         assert_eq!(actions, vec![MediaAction::Pause, MediaAction::Play]);
+    }
+}
+
+#[cfg(test)]
+mod w17_tests {
+    use super::*;
+
+    #[test]
+    fn delay_stereo_and_duration_bounds() {
+        assert_eq!(initial_delay_frames(u32::MAX - 5, 100, usize::MAX), u32::MAX);
+        assert_eq!(initial_delay_frames(128, 64, 512), 704);
+        assert_eq!(checked_stereo_sample_len(usize::MAX), None);
+        assert_eq!(checked_stereo_sample_len(1024), Some(2048));
+        assert_eq!(checked_frame_duration_ns(48_000, 0), None);
+        assert_eq!(checked_frame_duration_ns(48_000, 48_000), Some(1_000_000_000));
+        assert_eq!(checked_frame_duration_ns(u64::MAX, 1), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_initial_delay_frames_monotonic_and_saturating() {
+        let base: u32 = kani::any();
+        let rep: u32 = kani::any();
+        let pkt: usize = kani::any();
+        let total = initial_delay_frames(base, rep, pkt);
+        assert!(total >= base && total >= rep);
+    }
+
+    #[kani::proof]
+    fn prove_checked_stereo_sample_len_exact_or_none() {
+        let frames: usize = kani::any();
+        match checked_stereo_sample_len(frames) {
+            Some(samples) => {
+                assert_eq!(samples / 2, frames);
+                assert_eq!(samples % 2, 0);
+            }
+            None => {
+                assert!(frames > usize::MAX / 2);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_frame_duration_ns_zero_rate_and_overflow_safe() {
+        let frames: u64 = kani::any();
+        let rate: u32 = kani::any();
+        kani::assume(frames <= 48_000 * 60 || frames == u64::MAX);
+        kani::assume(rate == 0 || rate == 44_100 || rate == 48_000 || rate == 1);
+        match checked_frame_duration_ns(frames, rate) {
+            Some(ns) => {
+                assert!(rate > 0);
+                assert!(ns <= u64::MAX);
+            }
+            None => {
+                assert!(rate == 0 || frames == u64::MAX);
+            }
+        }
     }
 }

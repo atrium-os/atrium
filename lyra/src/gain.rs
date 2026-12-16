@@ -17,11 +17,28 @@ pub struct Gain {
     coeff: f32,
 }
 
+/// Compute a finite smoothing coefficient in `(0.0, 1.0]` from sample rate and ramp duration.
+pub(crate) fn safe_ramp_coeff(fs: f32, ramp_ms: f32) -> f32 {
+    if !fs.is_finite() || !ramp_ms.is_finite() || fs <= 0.0 || ramp_ms <= 0.0 {
+        return 1.0;
+    }
+    let samples = (ramp_ms * 0.001) * fs;
+    if !samples.is_finite() || samples <= 1.0 {
+        return 1.0;
+    }
+    let coeff = 1.0 / samples;
+    if coeff.is_finite() && coeff > 0.0 {
+        coeff.min(1.0)
+    } else {
+        1.0
+    }
+}
+
 impl Gain {
     /// `ramp_ms` is the ~time-constant of the ramp at sample rate `fs`.
     pub fn new(initial: f32, fs: f32, ramp_ms: f32) -> Self {
-        let samples = (ramp_ms * 0.001 * fs).max(1.0);
-        Gain { current: initial, target: initial, coeff: 1.0 / samples }
+        let coeff = safe_ramp_coeff(fs, ramp_ms);
+        Gain { current: initial, target: initial, coeff }
     }
 
     pub fn set_target(&mut self, g: f32) {

@@ -23,3 +23,6 @@ tempfile         = "3"
 [[example]]
 name = "cookies-vm-probe"
 path = "examples/vm_probe.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -35,6 +35,25 @@ pub type Inputs = Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<scene::Inpu
 /// Most remote windows one viewer holds.
 pub const MAX_WINDOWS: usize = scene::MAX_RESUME;
 const CHUNK: usize = 64 * 1024;
+/// Upper dimension bound for viewer pixel allocations (16K square = 268M px).
+pub(crate) const MAX_SURFACE_SIDE: u32 = 16_384;
+
+/// Clamps output dimensions and scale to wire limits.
+pub(crate) fn clamp_output_params(width: u32, height: u32, scale_milli: u32) -> (u32, u32, u32) {
+    let side = |v: u32| v.clamp(*scene::OUTPUT_SIDE.start(), *scene::OUTPUT_SIDE.end());
+    let scale = scale_milli.clamp(*scene::OUTPUT_SCALE.start(), *scene::OUTPUT_SCALE.end());
+    (side(width), side(height), scale)
+}
+
+/// Overflow-safe `(pixel_count, byte_count)` bounded by [`MAX_SURFACE_SIDE`].
+pub(crate) fn checked_surface_dims(w: u32, h: u32) -> Option<(usize, usize)> {
+    if w > MAX_SURFACE_SIDE || h > MAX_SURFACE_SIDE {
+        return None;
+    }
+    let px = (w as usize).checked_mul(h as usize)?;
+    let bytes = px.checked_mul(4)?;
+    Some((px, bytes))
+}
 
 pub struct View {
     pub fe: EnvelopeFrontend,
@@ -141,9 +160,7 @@ impl Views {
     /// Ask for the host's remote output to be `width` x `height` device
     /// pixels at `scale_milli`, each brought into what the wire takes.
     pub fn set_output(&self, width: u32, height: u32, scale_milli: u32) {
-        let side = |v: u32| v.clamp(*scene::OUTPUT_SIDE.start(), *scene::OUTPUT_SIDE.end());
-        let scale = scale_milli.clamp(*scene::OUTPUT_SCALE.start(), *scene::OUTPUT_SCALE.end());
-        let new = Some((side(width), side(height), scale));
+        let new = Some(clamp_output_params(width, height, scale_milli));
         let mut o = self.output.lock().unwrap_or_else(|e| e.into_inner());
         if *o != new {
             *o = new;
@@ -538,9 +555,10 @@ pub fn desktop(views: &Views) -> Option<((u32, u32, Vec<u32>), String)> {
         }
     };
     let (sw, sh) = screen;
+    let (px_count, byte_count) = checked_surface_dims(sw, sh)?;
     let chrome = views.chrome.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let background = chrome.as_ref().map_or(0xff00_0000, |c| opaque(c.background));
-    let mut out = vec![background; sw as usize * sh as usize];
+    let mut out = vec![background; px_count];
     let windows = views.windows.lock().unwrap_or_else(|e| e.into_inner());
     for (id, x, y, _, _, _, _) in placed {
         let Some(v) = windows.get(&id) else { continue };
@@ -552,7 +570,7 @@ pub fn desktop(views: &Views) -> Option<((u32, u32, Vec<u32>), String)> {
         let (w, h, px) = chrome_pixels(views, &c, (sw, sh));
         blit(&mut out, (sw, sh), &px, (w, h), (0, 0), over);
     }
-    let mut bytes = Vec::with_capacity(out.len() * 4);
+    let mut bytes = Vec::with_capacity(byte_count);
     for p in &out {
         bytes.extend_from_slice(&p.to_le_bytes());
     }
@@ -566,7 +584,9 @@ pub fn desktop(views: &Views) -> Option<((u32, u32, Vec<u32>), String)> {
 /// columns the two share are walked, so a window placed far off costs
 /// nothing; a buffer shorter than its size draws nothing.
 pub(crate) fn blit(dst: &mut [u32], (dw, dh): (u32, u32), src: &[u32], (w, h): (u32, u32), (ox, oy): (i64, i64), f: impl Fn(u32, u32) -> u32) {
-    if src.len() < w as usize * h as usize || dst.len() < dw as usize * dh as usize {
+    let Some((src_need, _)) = checked_surface_dims(w, h) else { return };
+    let Some((dst_need, _)) = checked_surface_dims(dw, dh) else { return };
+    if src.len() < src_need || dst.len() < dst_need {
         return;
     }
     let (x0, x1) = (ox.max(0), (ox + i64::from(w)).min(i64::from(dw)));
@@ -683,5 +703,73 @@ mod tests {
             last = p;
         }
         assert!(redrawn as f64 <= CHROME_BURST + 1.0, "{redrawn} redraws");
+    }
+}
+
+#[cfg(test)]
+mod w17_tests {
+    use super::*;
+
+    #[test]
+    fn surface_output_and_colour_name_bounds() {
+        assert_eq!(clamp_output_params(0, 1_000_000, 0), (64, 8192, 500));
+        assert_eq!(checked_surface_dims(MAX_SURFACE_SIDE, MAX_SURFACE_SIDE).map(|(p, _)| p), Some((16_384) * (16_384)));
+        assert_eq!(checked_surface_dims(MAX_SURFACE_SIDE + 1, 1), None);
+        assert_eq!(checked_surface_dims(u32::MAX, u32::MAX), None);
+
+        assert!(colours::valid_colour_name_bytes(b"prod-host@1"));
+        assert!(!colours::valid_colour_name_bytes(b""));
+        assert!(!colours::valid_colour_name_bytes(b"bad\nhost"));
+        assert!(!colours::valid_colour_name_bytes(b"bad\x00host"));
+        assert!(!colours::valid_colour_name_bytes(&[b'a'; 257]));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_clamp_output_params_in_wire_ranges() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let s: u32 = kani::any();
+        let (cw, ch, cs) = clamp_output_params(w, h, s);
+        assert!(scene::OUTPUT_SIDE.contains(&cw));
+        assert!(scene::OUTPUT_SIDE.contains(&ch));
+        assert!(scene::OUTPUT_SCALE.contains(&cs));
+    }
+
+    #[kani::proof]
+    fn prove_checked_surface_dims_bounded_and_overflow_safe() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        match checked_surface_dims(w, h) {
+            Some((px, bytes)) => {
+                assert!(w <= MAX_SURFACE_SIDE && h <= MAX_SURFACE_SIDE);
+                assert_eq!(px, (w as usize) * (h as usize));
+                assert_eq!(bytes, px * 4);
+            }
+            None => {
+                assert!(w > MAX_SURFACE_SIDE || h > MAX_SURFACE_SIDE);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_valid_colour_name_bytes_rejects_controls() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+        if colours::valid_colour_name_bytes(slice) {
+            assert!(!slice.is_empty());
+            let mut i = 0;
+            while i < slice.len() {
+                assert!(slice[i] >= 0x20 && slice[i] != 0x7f);
+                i += 1;
+            }
+        }
     }
 }

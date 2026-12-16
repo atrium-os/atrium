@@ -922,44 +922,89 @@ impl Frame {
         }
         (finish(ops, tex, texels, scene.textures.len(), width, height, pitch), dropped)
     }
+}
 
+/// Checked mask-buffer word count (`max(tiles_x * tiles_y * wpt, 1)`).
+pub(crate) fn checked_mask_words(tiles_x: u32, tiles_y: u32, wpt: u32) -> Option<usize> {
+    let tiles = u64::from(tiles_x).checked_mul(u64::from(tiles_y))?;
+    let words = tiles.checked_mul(u64::from(wpt))?;
+    usize::try_from(words.max(1)).ok()
+}
+
+/// Checked target-buffer word count (`pitch * height`).
+pub(crate) fn checked_target_words(pitch: u32, height: u32) -> Option<usize> {
+    let words = u64::from(pitch).checked_mul(u64::from(height))?;
+    usize::try_from(words).ok()
+}
+
+/// Zero-allocation header validator matching [`Frame::validate`].
+pub(crate) fn valid_frame_header(
+    h: &Header,
+    target_words: usize,
+    ops_len: usize,
+    tex_len: usize,
+    texels_len: usize,
+    lut_len: usize,
+) -> Result<(), &'static str> {
+    if h.width == 0 || h.height == 0 || h.width > MAX_DIM || h.height > MAX_DIM {
+        return Err("size out of range");
+    }
+    if h.pitch < h.width
+        || checked_target_words(h.pitch, h.height).is_none_or(|n| n > target_words)
+    {
+        return Err("pitch or target too small");
+    }
+    if h.tiles_x != h.width.div_ceil(TILE) || h.tiles_y != h.height.div_ceil(TILE) {
+        return Err("tile grid does not match the size");
+    }
+    if h.op_count > MAX_OPS
+        || h.op_count as usize > ops_len
+        || h.wpt != h.op_count.div_ceil(32)
+    {
+        return Err("op count");
+    }
+    if checked_mask_words(h.tiles_x, h.tiles_y, h.wpt).is_none() {
+        return Err("mask buffer overflow");
+    }
+    if h.tex_count > MAX_TEXTURES
+        || h.tex_count as usize > tex_len
+        || h.texel_words as usize > texels_len
+    {
+        return Err("texture table or texels past their buffers");
+    }
+    if lut_len != 512 {
+        return Err("lut");
+    }
+    Ok(())
+}
+
+impl Frame {
     /// Check the header against the buffers, as the broker must before it
     /// submits a frame it did not pack itself (threat model §2.5.1, F2/F3):
     /// derived fields consistent, every count within its buffer, the target
     /// within `target_words`, and the work bounded. The kernels then need
     /// only the per-element checks they make on data-derived indices.
     pub fn validate(&self, target_words: usize) -> Result<(), String> {
-        let h = &self.header;
-        let bad = |m: &str| Err(format!("frame header: {m}"));
-        if h.width == 0 || h.height == 0 || h.width > MAX_DIM || h.height > MAX_DIM {
-            return bad("size out of range");
-        }
-        if h.pitch < h.width || (h.pitch as u64) * (h.height as u64) > target_words as u64 {
-            return bad("pitch or target too small");
-        }
-        if h.tiles_x != h.width.div_ceil(TILE) || h.tiles_y != h.height.div_ceil(TILE) {
-            return bad("tile grid does not match the size");
-        }
-        if h.op_count > MAX_OPS || h.op_count as usize > self.ops.len() || h.wpt != h.op_count.div_ceil(32) {
-            return bad("op count");
-        }
-        if h.tex_count > MAX_TEXTURES || h.tex_count as usize > self.tex.len() || h.texel_words as usize > self.texels.len() {
-            return bad("texture table or texels past their buffers");
-        }
-        if self.lut.len() != 512 {
-            return bad("lut");
-        }
-        Ok(())
+        valid_frame_header(
+            &self.header,
+            target_words,
+            self.ops.len(),
+            self.tex.len(),
+            self.texels.len(),
+            self.lut.len(),
+        )
+        .map_err(|m| format!("frame header: {m}"))
     }
 
     /// Words in the tile-mask buffer (at least 1).
     pub fn mask_words(&self) -> usize {
-        ((self.header.tiles_x * self.header.tiles_y * self.header.wpt) as usize).max(1)
+        checked_mask_words(self.header.tiles_x, self.header.tiles_y, self.header.wpt)
+            .unwrap_or(1)
     }
 
     /// Words in the target buffer.
     pub fn target_words(&self) -> usize {
-        (self.header.pitch * self.header.height) as usize
+        checked_target_words(self.header.pitch, self.header.height).unwrap_or(0)
     }
 
     /// Workgroups for the bin dispatch.
@@ -1017,6 +1062,96 @@ mod tests {
         for b in 0..256u32 {
             let v = l[b as usize];
             assert_eq!(reference::encode(&l, v), b, "byte {b}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod w17_tests {
+    use super::*;
+
+    #[test]
+    fn header_mask_and_target_word_bounds() {
+        assert_eq!(checked_mask_words(0, 0, 0), Some(1));
+        assert_eq!(checked_mask_words(1024, 1024, 2048), Some(2_147_483_648));
+        assert_eq!(checked_target_words(u32::MAX, 2), Some((u32::MAX as usize) * 2));
+
+        let mut h = Header {
+            width: 16,
+            height: 16,
+            pitch: 16,
+            tiles_x: 1,
+            tiles_y: 1,
+            op_count: 1,
+            wpt: 1,
+            tex_count: 0,
+            texel_words: 0,
+            ..Header::default()
+        };
+        assert!(valid_frame_header(&h, 256, 1, 0, 0, 512).is_ok());
+        h.pitch = 15;
+        assert!(valid_frame_header(&h, 256, 1, 0, 0, 512).is_err());
+        h.pitch = 16;
+        h.op_count = MAX_OPS + 1;
+        assert!(valid_frame_header(&h, 256, (MAX_OPS + 1) as usize, 0, 0, 512).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_checked_target_words_matches_exact_u64_product() {
+        let pitch: u32 = kani::any();
+        let height: u32 = kani::any();
+        let expected = u64::from(pitch) * u64::from(height);
+        assert_eq!(checked_target_words(pitch, height), usize::try_from(expected).ok());
+    }
+
+    #[kani::proof]
+    fn prove_checked_mask_words_at_least_one_and_overflow_safe() {
+        let tx: u32 = kani::any();
+        let ty: u32 = kani::any();
+        let wpt: u32 = kani::any();
+        kani::assume(tx <= 4096 || tx == u32::MAX);
+        kani::assume(ty <= 4096 || ty == u32::MAX);
+        if let Some(words) = checked_mask_words(tx, ty, wpt) {
+            assert!(words >= 1);
+            if tx == 0 || ty == 0 || wpt == 0 {
+                assert_eq!(words, 1);
+            }
+        } else {
+            assert!(tx == u32::MAX || ty == u32::MAX);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_valid_frame_header_enforces_dims_pitch_and_caps() {
+        let h = Header {
+            width: kani::any(),
+            height: kani::any(),
+            pitch: kani::any(),
+            tiles_x: kani::any(),
+            tiles_y: kani::any(),
+            op_count: kani::any(),
+            wpt: kani::any(),
+            tex_count: kani::any(),
+            texel_words: kani::any(),
+            ..Header::default()
+        };
+        let target_words: usize = kani::any();
+        let ops_len: usize = kani::any();
+        let tex_len: usize = kani::any();
+        let texels_len: usize = kani::any();
+        let lut_len: usize = kani::any();
+        if valid_frame_header(&h, target_words, ops_len, tex_len, texels_len, lut_len).is_ok() {
+            assert!(h.width >= 1 && h.width <= MAX_DIM);
+            assert!(h.height >= 1 && h.height <= MAX_DIM);
+            assert!(h.pitch >= h.width);
+            assert!(h.op_count <= MAX_OPS);
+            assert!(h.tex_count <= MAX_TEXTURES);
+            assert_eq!(lut_len, 512);
         }
     }
 }

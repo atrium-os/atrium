@@ -32,9 +32,42 @@ pub struct Dynamic {
     pub runpath: Vec<String>,
 }
 
-fn u16_at(b: &[u8], o: usize) -> Option<u16> { b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])) }
-fn u32_at(b: &[u8], o: usize) -> Option<u32> { b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap())) }
-fn u64_at(b: &[u8], o: usize) -> Option<u64> { b.get(o..o + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap())) }
+/// Overflow-safe subslice `[off .. off + len]` for untrusted ELF headers and segments.
+pub(crate) fn checked_elf_slice(b: &[u8], off: usize, len: usize) -> Option<&[u8]> {
+    let end = off.checked_add(len)?;
+    b.get(off..end)
+}
+
+/// Maps virtual address `v` inside a PT_LOAD `[va .. va + sz)` to its file offset without `u64` wrap.
+pub(crate) fn checked_vaddr_to_offset(v: u64, va: u64, sz: u64, off: u64) -> Option<usize> {
+    let va_end = va.checked_add(sz)?;
+    if v < va || v >= va_end {
+        return None;
+    }
+    let delta = v - va;
+    usize::try_from(off.checked_add(delta)?).ok()
+}
+
+/// Validates `[cur .. cur + 16)` fits within `end`, returning `(tag_off, val_off, next_off)`.
+pub(crate) fn checked_dyn_entry_offsets(cur: usize, end: usize) -> Option<(usize, usize, usize)> {
+    let val_off = cur.checked_add(8)?;
+    let next = cur.checked_add(16)?;
+    if next > end {
+        None
+    } else {
+        Some((cur, val_off, next))
+    }
+}
+
+fn u16_at(b: &[u8], o: usize) -> Option<u16> {
+    checked_elf_slice(b, o, 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+}
+fn u32_at(b: &[u8], o: usize) -> Option<u32> {
+    checked_elf_slice(b, o, 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+fn u64_at(b: &[u8], o: usize) -> Option<u64> {
+    checked_elf_slice(b, o, 8).map(|s| u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
 
 /// Read an ELF64 little-endian file's interpreter, needed libraries and
 /// run path. Bounds-checked throughout: it reads what the build made, but
@@ -47,7 +80,7 @@ pub fn dynamic(b: &[u8]) -> Result<Dynamic, String> {
         return Err("not ELF64 little-endian".into());
     }
     let t = || "truncated".to_string();
-    let phoff = u64_at(b, 0x20).ok_or_else(t)? as usize;
+    let phoff = usize::try_from(u64_at(b, 0x20).ok_or_else(t)?).map_err(|_| t())?;
     let phentsize = u16_at(b, 0x36).ok_or_else(t)? as usize;
     let phnum = u16_at(b, 0x38).ok_or_else(t)? as usize;
     let mut loads = Vec::new();
@@ -56,14 +89,16 @@ pub fn dynamic(b: &[u8]) -> Result<Dynamic, String> {
     for i in 0..phnum {
         let ph = phoff.checked_add(i.checked_mul(phentsize).ok_or_else(t)?).ok_or_else(t)?;
         let kind = u32_at(b, ph).ok_or_else(t)?;
-        let off = u64_at(b, ph + 0x08).ok_or_else(t)?;
-        let vaddr = u64_at(b, ph + 0x10).ok_or_else(t)?;
-        let filesz = u64_at(b, ph + 0x20).ok_or_else(t)?;
+        let off = u64_at(b, ph.checked_add(0x08).ok_or_else(t)?).ok_or_else(t)?;
+        let vaddr = u64_at(b, ph.checked_add(0x10).ok_or_else(t)?).ok_or_else(t)?;
+        let filesz = u64_at(b, ph.checked_add(0x20).ok_or_else(t)?).ok_or_else(t)?;
         match kind {
             1 => loads.push((vaddr, filesz, off)),
-            2 => dynseg = Some((off as usize, filesz as usize)),
+            2 => dynseg = Some((usize::try_from(off).map_err(|_| t())?, usize::try_from(filesz).map_err(|_| t())?)),
             3 => {
-                let s = b.get(off as usize..(off as usize).saturating_add(filesz as usize)).ok_or_else(t)?;
+                let off_us = usize::try_from(off).map_err(|_| t())?;
+                let sz_us = usize::try_from(filesz).map_err(|_| t())?;
+                let s = checked_elf_slice(b, off_us, sz_us).ok_or_else(t)?;
                 let s = s.split(|c| *c == 0).next().unwrap_or(&[]);
                 out.interp = Some(String::from_utf8_lossy(s).into_owned());
             }
@@ -71,12 +106,13 @@ pub fn dynamic(b: &[u8]) -> Result<Dynamic, String> {
         }
     }
     let Some((doff, dsz)) = dynseg else { return Ok(out) };
-    let to_off = |v: u64| loads.iter().find(|(va, sz, _)| v >= *va && v < va + sz).map(|(va, _, o)| (o + (v - va)) as usize);
+    let dend = doff.checked_add(dsz).ok_or_else(t)?;
+    let to_off = |v: u64| loads.iter().find_map(|&(va, sz, o)| checked_vaddr_to_offset(v, va, sz, o));
     let (mut strtab, mut needed, mut runpath, mut rpath) = (None, Vec::new(), None, None);
     let mut i = doff;
-    while i + 16 <= doff.saturating_add(dsz) {
-        let tag = u64_at(b, i).ok_or_else(t)?;
-        let val = u64_at(b, i + 8).ok_or_else(t)?;
+    while let Some((tag_off, val_off, next)) = checked_dyn_entry_offsets(i, dend) {
+        let tag = u64_at(b, tag_off).ok_or_else(t)?;
+        let val = u64_at(b, val_off).ok_or_else(t)?;
         match tag {
             0 => break,
             1 => needed.push(val),
@@ -85,7 +121,7 @@ pub fn dynamic(b: &[u8]) -> Result<Dynamic, String> {
             29 => runpath = Some(val),
             _ => {}
         }
-        i += 16;
+        i = next;
     }
     let str_at = |o: u64| -> Result<String, String> {
         let base = strtab.ok_or("DT_NEEDED without DT_STRTAB")?;

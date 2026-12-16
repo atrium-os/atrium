@@ -60,11 +60,37 @@ impl DiskCtx {
     }
 }
 
+/// Checked sector-to-byte offset conversion for `pread`/`pwrite`.
+pub(crate) fn checked_sector_offset(sector: u64) -> Option<i64> {
+    sector.checked_mul(SECTOR_SIZE).and_then(|o| i64::try_from(o).ok())
+}
+
+/// Checked free-gap allocation step returning `(alloc_start, next_gap_start)`.
+pub(crate) fn checked_gap_alloc(start: u64, end: u64, n: u64) -> Option<(u64, u64)> {
+    if n == 0 || end <= start || end - start < n {
+        return None;
+    }
+    let next_start = start.checked_add(n)?;
+    Some((start, next_start))
+}
+
+/// Checked metadata-reserve bump allocation step returning `(alloc_start, next_bump)`.
+pub(crate) fn checked_bump_alloc(bump: u64, bump_max: u64, n: u64) -> Option<(u64, u64)> {
+    if bump_max == 0 || n == 0 {
+        return None;
+    }
+    let next_bump = bump.checked_add(n)?;
+    if next_bump > bump_max {
+        return None;
+    }
+    Some((bump, next_bump))
+}
+
 pub extern "C" fn disk_read(ctx: *mut c_void, sector: u64, out: *mut u8) -> i32 {
     if ctx.is_null() || out.is_null() {
         return -1;
     }
-    let Some(off) = sector.checked_mul(SECTOR_SIZE).and_then(|o| i64::try_from(o).ok()) else {
+    let Some(off) = checked_sector_offset(sector) else {
         return -1;
     };
     // SAFETY: `ctx` is a valid non-null `*const DiskCtx` from `make_io`.
@@ -85,7 +111,7 @@ pub extern "C" fn disk_write(ctx: *mut c_void, sector: u64, buf: *const u8) -> i
     if ctx.is_null() || buf.is_null() {
         return -1;
     }
-    let Some(off) = sector.checked_mul(SECTOR_SIZE).and_then(|o| i64::try_from(o).ok()) else {
+    let Some(off) = checked_sector_offset(sector) else {
         return -1;
     };
     // SAFETY: `ctx` is a valid non-null `*const DiskCtx` from `make_io`.
@@ -124,9 +150,7 @@ pub extern "C" fn disk_alloc(ctx: *mut c_void, n: u64, out_start: *mut u64) -> i
         let mut g = d.gaps.borrow_mut();
         if !g.is_empty() {
             for i in 0..g.len() {
-                if g[i].1.saturating_sub(g[i].0) >= n {
-                    let s = g[i].0;
-                    let Some(end) = s.checked_add(n) else { return -1; };
+                if let Some((s, end)) = checked_gap_alloc(g[i].0, g[i].1, n) {
                     g[i].0 = end;
                     if g[i].0 >= g[i].1 { g.remove(i); }
                     // Keep `bump` as the high-water mark so the committed
@@ -140,13 +164,9 @@ pub extern "C" fn disk_alloc(ctx: *mut c_void, n: u64, out_start: *mut u64) -> i
             return -1;   /* out of free space anywhere in the reserve */
         }
     }
-    let start = d.bump.get();
-    let Some(end) = start.checked_add(n) else {
+    let Some((start, end)) = checked_bump_alloc(d.bump.get(), d.bump_max, n) else {
         return -1;
     };
-    if end > d.bump_max {
-        return -1;
-    }
     d.bump.set(end);
     // SAFETY: `out_start` is a valid non-null `*mut u64`.
     unsafe { *out_start = start; }
@@ -422,5 +442,74 @@ mod tests {
         assert_eq!(disk_alloc(&mut ctx as *mut _ as *mut c_void, 1, std::ptr::null_mut()), -1);
         assert_eq!(disk_alloc(&mut ctx as *mut _ as *mut c_void, u64::MAX, &mut out_s), -1);
         assert_eq!(disk_alloc(&mut ctx as *mut _ as *mut c_void, 0, &mut out_s), -1);
+    }
+}
+
+#[cfg(test)]
+mod w17_tests {
+    use super::*;
+
+    #[test]
+    fn sector_offset_bump_and_gap_alloc_invariants() {
+        assert_eq!(checked_sector_offset(0), Some(0));
+        assert_eq!(checked_sector_offset(1), Some(SECTOR_SIZE as i64));
+        assert_eq!(checked_sector_offset(u64::MAX), None);
+        assert_eq!(checked_sector_offset((i64::MAX as u64 / SECTOR_SIZE) + 1), None);
+
+        assert_eq!(checked_bump_alloc(10, 20, 5), Some((10, 15)));
+        assert_eq!(checked_bump_alloc(10, 0, 1), None);
+        assert_eq!(checked_bump_alloc(10, 20, 0), None);
+        assert_eq!(checked_bump_alloc(15, 20, 6), None);
+        assert_eq!(checked_bump_alloc(u64::MAX, u64::MAX, 1), None);
+
+        assert_eq!(checked_gap_alloc(10, 20, 5), Some((10, 15)));
+        assert_eq!(checked_gap_alloc(20, 10, 1), None);
+        assert_eq!(checked_gap_alloc(10, 20, 0), None);
+        assert_eq!(checked_gap_alloc(10, 20, 11), None);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_checked_sector_offset_nonnegative_and_exact() {
+        let sector: u64 = kani::any();
+        match checked_sector_offset(sector) {
+            Some(off) => {
+                assert!(off >= 0);
+                assert_eq!(off as u64, sector * SECTOR_SIZE);
+            }
+            None => {
+                assert!(sector > (i64::MAX as u64) / SECTOR_SIZE);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_bump_alloc_stays_within_bump_max() {
+        let bump: u64 = kani::any();
+        let bump_max: u64 = kani::any();
+        let n: u64 = kani::any();
+        if let Some((start, end)) = checked_bump_alloc(bump, bump_max, n) {
+            assert!(bump_max > 0 && n > 0);
+            assert_eq!(start, bump);
+            assert_eq!(end, bump + n);
+            assert!(end <= bump_max);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_gap_alloc_stays_within_gap_range() {
+        let start: u64 = kani::any();
+        let end: u64 = kani::any();
+        let n: u64 = kani::any();
+        if let Some((alloc_s, next_s)) = checked_gap_alloc(start, end, n) {
+            assert!(n > 0 && end > start);
+            assert_eq!(alloc_s, start);
+            assert_eq!(next_s, start + n);
+            assert!(next_s <= end);
+        }
     }
 }

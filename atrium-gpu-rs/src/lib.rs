@@ -31,8 +31,37 @@ use std::ptr;
 
 use libc::{c_int, c_void, ioctl, mmap, munmap, MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE};
 
+/// Validates a character-device path before passing to `CString`/`open`.
+pub(crate) fn valid_cdev_path_bytes(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.len() < 4096 && !bytes.contains(&0)
+}
+
+/// Computes a non-zero page-aligned `mmap` length without `sysconf(-1)` or addition overflow.
+pub(crate) fn checked_page_aligned_map_len(size: u64, page: libc::c_long) -> Option<usize> {
+    if size == 0 || page <= 0 {
+        return None;
+    }
+    let page_usize = usize::try_from(page).ok()?;
+    if !page_usize.is_power_of_two() {
+        return None;
+    }
+    let size_usize = usize::try_from(size).ok()?;
+    size_usize
+        .checked_add(page_usize - 1)
+        .map(|aligned| aligned & !(page_usize - 1))
+}
+
+/// Ensures an ioctl-returned mmap cookie fits non-negatively in `libc::off_t`.
+pub(crate) fn checked_mmap_offset(mmap_offset: u64) -> Option<libc::off_t> {
+    libc::off_t::try_from(mmap_offset).ok().filter(|&o| o >= 0)
+}
+
 fn open_rdwr(path: &str) -> io::Result<RawFd> {
-    let cpath = CString::new(path).unwrap();
+    if !valid_cdev_path_bytes(path.as_bytes()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid device path"));
+    }
+    let cpath = CString::new(path)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid device path"))?;
     // SAFETY: `cpath` is a valid NUL-terminated path string.
     let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR) };
     if fd < 0 {
@@ -179,9 +208,18 @@ impl Gpu {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `sysconf(_SC_PAGE_SIZE)` has no preconditions or pointer arguments.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) } as usize;
-        let map_len = ((i.size as usize) + page - 1) & !(page - 1);
-        // SAFETY: `self.fd` is an open GPU cdev fd and `i.mmap_offset` / `map_len` came from `IMPORT_REGION`.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) };
+        let Some(map_len) = checked_page_aligned_map_len(i.size, page) else {
+            // SAFETY: best-effort release of the handle imported above on invalid size.
+            unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_FREE, &i.handle) };
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid imported BO map length"));
+        };
+        let Some(mmap_off) = checked_mmap_offset(i.mmap_offset) else {
+            // SAFETY: best-effort release of the handle imported above on invalid offset.
+            unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_FREE, &i.handle) };
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid imported BO mmap offset"));
+        };
+        // SAFETY: `self.fd` is an open GPU cdev fd and `mmap_off` / `map_len` came from `IMPORT_REGION` and were validated.
         let p = unsafe {
             mmap(
                 ptr::null_mut(),
@@ -189,7 +227,7 @@ impl Gpu {
                 PROT_READ | PROT_WRITE,
                 MAP_SHARED,
                 self.fd,
-                i.mmap_offset as i64,
+                mmap_off,
             )
         };
         if p == MAP_FAILED {
@@ -223,9 +261,18 @@ impl Gpu {
         // Round up to page granularity to match kernel's allocation, so
         // mmap covers the full region the kernel sees.
         // SAFETY: `sysconf(_SC_PAGE_SIZE)` has no preconditions or pointer arguments.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) } as usize;
-        let map_len = ((size as usize) + page - 1) & !(page - 1);
-        // SAFETY: `self.fd` is an open GPU cdev fd and `a.mmap_offset` / `map_len` came from `ALLOC`.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGE_SIZE) };
+        let Some(map_len) = checked_page_aligned_map_len(size, page) else {
+            // SAFETY: best-effort release of the handle allocated above on invalid size.
+            unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_FREE, &a.handle) };
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid BO map length"));
+        };
+        let Some(mmap_off) = checked_mmap_offset(a.mmap_offset) else {
+            // SAFETY: best-effort release of the handle allocated above on invalid offset.
+            unsafe { ioctl(self.fd, abi::ATRIUM_GPU_IOC_FREE, &a.handle) };
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid BO mmap offset"));
+        };
+        // SAFETY: `self.fd` is an open GPU cdev fd and `mmap_off` / `map_len` came from `ALLOC` and were validated.
         let p = unsafe {
             mmap(
                 ptr::null_mut(),
@@ -233,7 +280,7 @@ impl Gpu {
                 PROT_READ | PROT_WRITE,
                 MAP_SHARED,
                 self.fd,
-                a.mmap_offset as i64,
+                mmap_off,
             )
         };
         if p == MAP_FAILED {
@@ -326,6 +373,79 @@ impl<'a> Drop for Bo<'a> {
         unsafe {
             munmap(self.map as *mut c_void, self.map_len);
             ioctl(self.gpu.fd, abi::ATRIUM_GPU_IOC_FREE, &self.handle);
+        }
+    }
+}
+
+#[cfg(test)]
+mod w17_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_open_and_mmap_bounds_never_panic_or_wrap() {
+        assert!(!valid_cdev_path_bytes(b""));
+        assert!(!valid_cdev_path_bytes(b"/dev/atrium\x00gpu"));
+        assert!(!valid_cdev_path_bytes(&[b'a'; 4096]));
+        assert!(valid_cdev_path_bytes(b"/dev/atrium-gpu0"));
+        assert_eq!(open_rdwr("bad\0path").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        assert_eq!(checked_page_aligned_map_len(4096, -1), None);
+        assert_eq!(checked_page_aligned_map_len(0, 4096), None);
+        assert_eq!(checked_page_aligned_map_len(1, 4096), Some(4096));
+        assert_eq!(checked_page_aligned_map_len(4097, 4096), Some(8192));
+        assert_eq!(checked_page_aligned_map_len(u64::MAX, 4096), None);
+        assert_eq!(checked_page_aligned_map_len(1024, 3000), None);
+
+        assert_eq!(checked_mmap_offset(0), Some(0));
+        assert_eq!(checked_mmap_offset(u64::MAX), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_valid_cdev_path_bytes_nul_free_and_bounded() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+        if valid_cdev_path_bytes(slice) {
+            assert!(!slice.is_empty());
+            let mut i = 0;
+            while i < slice.len() {
+                assert!(slice[i] != 0);
+                i += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_page_aligned_map_len_aligned_and_ge_size() {
+        let size: u64 = kani::any();
+        let page: libc::c_long = kani::any();
+        kani::assume(page == -1 || page == 0 || page == 4096 || page == 16384 || page == 3000);
+        if let Some(aligned) = checked_page_aligned_map_len(size, page) {
+            let p = page as usize;
+            assert!(size > 0 && page > 0 && p.is_power_of_two());
+            assert!(aligned >= size as usize);
+            assert_eq!(aligned & (p - 1), 0);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_mmap_offset_nonnegative() {
+        let cookie: u64 = kani::any();
+        match checked_mmap_offset(cookie) {
+            Some(off) => {
+                assert!(off >= 0);
+                assert_eq!(off as u64, cookie);
+            }
+            None => {
+                assert!(cookie > libc::off_t::MAX as u64);
+            }
         }
     }
 }

@@ -31,3 +31,6 @@ path = "src/bin/lyra_vmtest.rs"
 atrium-listen = { path = "../atrium-listen" }
 libc = "0.2"
 lyra-protocol = { path = "../lyra-protocol" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

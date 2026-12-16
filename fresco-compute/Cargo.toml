@@ -38,3 +38,6 @@ ash = "0.38"
 [[example]]
 name = "rdna4_regs"
 required-features = ["rdna4"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 332
+    gate_begin kani 364
 else
     RUN_VAAHANA=1
-    gate_begin kani 334
+    gate_begin kani 366
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -980,6 +980,102 @@ run_kani_crate \
 run_kani_crate \
     "peregrinus-launch" \
     "$ROOT/peregrinus/peregrinus-launch/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "portcullisd" \
+    "$ROOT/portcullis/Cargo.toml" \
+    3 \
+    -p portcullisd --lib
+
+run_kani_crate \
+    "sigillum-pcsc" \
+    "$ROOT/sigillum/Cargo.toml" \
+    3 \
+    -p sigillum-pcsc --lib
+
+run_kani_crate \
+    "fresco-compute" \
+    "$ROOT/fresco-compute/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "fresco-3d" \
+    "$ROOT/fresco-3d/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "tessera-tools" \
+    "$ROOT/atrium-tessera/rs/Cargo.toml" \
+    3 \
+    -p tessera-tools --lib
+
+run_kani_crate \
+    "lyra" \
+    "$ROOT/lyra/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "libatrium" \
+    "$ROOT/libatrium/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "navigator-cookies" \
+    "$ROOT/navigator-cookies/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "mail-engine" \
+    "$ROOT/mail/mail-engine/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "fenestra-session" \
+    "$ROOT/fenestra-session/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "fenestra-view" \
+    "$ROOT/fenestra-view/Cargo.toml" \
+    3 \
+    --no-default-features --lib
+
+run_kani_crate \
+    "atrium-storage" \
+    "$ROOT/sdk/Cargo.toml" \
+    3 \
+    -p atrium-storage --lib
+
+run_kani_crate \
+    "cargo-atrium" \
+    "$ROOT/sdk/Cargo.toml" \
+    3 \
+    -p cargo-atrium --lib
+
+run_kani_crate \
+    "vinculum-atrium-audio" \
+    "$ROOT/vinculum-atrium-audio/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-gpu-rs" \
+    "$ROOT/atrium-gpu-rs/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "fresco-split" \
+    "$ROOT/fresco-split/Cargo.toml" \
     3 \
     --lib
 

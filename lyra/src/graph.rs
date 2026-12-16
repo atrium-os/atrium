@@ -72,6 +72,23 @@ pub enum AdmitError {
     NoSink,
 }
 
+/// Compute available lane budget `period_us * u_lane_permille / 1000` without `u64` overflow.
+pub(crate) fn checked_available_budget(period_us: u64, u_lane_permille: u64) -> Option<u64> {
+    let capped = u_lane_permille.min(1000);
+    let avail = u128::from(period_us).checked_mul(u128::from(capped))? / 1000;
+    u64::try_from(avail).ok()
+}
+
+/// Advance cumulative deadline budget `acc + budget_us` while staying within `available`.
+pub(crate) fn checked_budget_step(acc: u64, budget_us: u64, available: u64) -> Option<u64> {
+    let next = acc.checked_add(budget_us)?;
+    if next > available {
+        None
+    } else {
+        Some(next)
+    }
+}
+
 impl Graph {
     fn sink(&self) -> Option<NodeId> {
         self.nodes.iter().position(|n| n.kind == NodeKind::Sink)
@@ -110,15 +127,21 @@ impl Graph {
             return Err(AdmitError::NoSink);
         }
         let order = self.toposort().ok_or(AdmitError::Cyclic)?;
-        let needed: u64 = self.nodes.iter().map(|n| n.budget_us).sum();
-        let available = self.period_us * self.u_lane_permille / 1000;
+        let available = checked_available_budget(self.period_us, self.u_lane_permille).unwrap_or(0);
+        let mut needed = 0u64;
+        for node in &self.nodes {
+            needed = needed.saturating_add(node.budget_us);
+        }
         if needed > available {
             return Err(AdmitError::OverSubscribed { needed_us: needed, available_us: available });
         }
         let mut acc = 0u64;
         let mut res = Vec::with_capacity(self.nodes.len());
         for &id in &order {
-            acc += self.nodes[id].budget_us;
+            let Some(next) = checked_budget_step(acc, self.nodes[id].budget_us, available) else {
+                return Err(AdmitError::OverSubscribed { needed_us: needed, available_us: available });
+            };
+            acc = next;
             res.push(Reservation {
                 node: id,
                 q_us: self.nodes[id].budget_us,

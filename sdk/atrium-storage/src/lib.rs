@@ -25,17 +25,35 @@ pub enum AppData {
 pub const VAR: &str = "ATRIUM_APP_DATA";
 
 impl AppData {
-    /// Parse the variable's value; anything else is `Unknown`.
-    pub fn parse(value: Option<&str>) -> Self {
+    /// Zero-allocation byte parser for `ATRIUM_APP_DATA`; anything unknown fails closed to `Unknown`.
+    pub(crate) fn parse_bytes(value: Option<&[u8]>) -> Self {
         match value {
-            Some("sealed") => AppData::Sealed,
-            Some("plain") => AppData::Plain,
+            Some(b"sealed") => AppData::Sealed,
+            Some(b"plain") => AppData::Plain,
             _ => AppData::Unknown,
         }
     }
 
+    /// Parse the variable's value; anything else is `Unknown`.
+    pub fn parse(value: Option<&str>) -> Self {
+        Self::parse_bytes(value.map(str::as_bytes))
+    }
+
+    pub(crate) fn is_sealed(self) -> bool {
+        matches!(self, AppData::Sealed)
+    }
+
+    /// Strict fail-closed check for data requiring hardware-sealed storage.
+    pub(crate) fn require_sealed(self) -> Result<(), AppData> {
+        if self.is_sealed() {
+            Ok(())
+        } else {
+            Err(self)
+        }
+    }
+
     pub fn sealed(self) -> bool {
-        self == AppData::Sealed
+        self.is_sealed()
     }
 }
 
@@ -56,5 +74,60 @@ mod tests {
             assert_eq!(AppData::parse(other), AppData::Unknown);
         }
         assert!(AppData::Sealed.sealed() && !AppData::Unknown.sealed());
+    }
+}
+
+#[cfg(test)]
+mod w17_tests {
+    use super::AppData;
+
+    #[test]
+    fn bytes_and_fail_closed_sealed_policy() {
+        assert_eq!(AppData::parse_bytes(Some(b"sealed")), AppData::Sealed);
+        assert_eq!(AppData::parse_bytes(Some(b"plain")), AppData::Plain);
+        assert_eq!(AppData::parse_bytes(Some(b"sealed\0")), AppData::Unknown);
+        assert_eq!(AppData::parse_bytes(Some(&[0xff; 8])), AppData::Unknown);
+        assert!(AppData::Sealed.require_sealed().is_ok());
+        assert_eq!(AppData::Plain.require_sealed(), Err(AppData::Plain));
+        assert_eq!(AppData::Unknown.require_sealed(), Err(AppData::Unknown));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::AppData;
+
+    #[kani::proof]
+    fn prove_parse_bytes_only_exact_tokens_seal() {
+        let len: usize = kani::any();
+        let buf: [u8; 8] = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+        let parsed = AppData::parse_bytes(Some(slice));
+        if parsed.is_sealed() {
+            assert_eq!(slice, b"sealed");
+        }
+        if parsed == AppData::Plain {
+            assert_eq!(slice, b"plain");
+        }
+    }
+
+    #[kani::proof]
+    fn prove_none_always_fails_closed() {
+        let parsed = AppData::parse_bytes(None);
+        assert_eq!(parsed, AppData::Unknown);
+        assert!(!parsed.sealed());
+        assert_eq!(parsed.require_sealed(), Err(AppData::Unknown));
+    }
+
+    #[kani::proof]
+    fn prove_require_sealed_iff_sealed() {
+        let idx: u8 = kani::any();
+        let st = match idx % 3 {
+            0 => AppData::Sealed,
+            1 => AppData::Plain,
+            _ => AppData::Unknown,
+        };
+        assert_eq!(st.require_sealed().is_ok(), st == AppData::Sealed);
     }
 }

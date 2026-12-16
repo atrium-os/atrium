@@ -74,6 +74,21 @@ pub struct JmapSendRow {
     pub status: JmapSendStatus,
 }
 
+/// Clamps undo delay to `UNDO_SEND_RANGE` and computes the overflow-safe deadline.
+pub(crate) fn checked_undo_deadline(t: i64, undo_secs: i64) -> (i64, i64) {
+    let undo = undo_secs.clamp(*UNDO_SEND_RANGE.start(), *UNDO_SEND_RANGE.end());
+    (undo, t.saturating_add(undo))
+}
+
+/// Overflow-safe follow-up reminder deadline; negative delays are rejected.
+pub(crate) fn checked_follow_up_at(base: i64, follow_up_secs: i64) -> Option<i64> {
+    if follow_up_secs < 0 {
+        None
+    } else {
+        Some(base.saturating_add(follow_up_secs))
+    }
+}
+
 pub(crate) fn random16() -> [u8; 16] {
     let mut r = [0u8; 16];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
@@ -120,8 +135,8 @@ impl Engine {
         protect: crate::smime::Protect, invitation: Option<(&str, u32, Option<&mail_store::CalendarRevisions>)>,
         t: i64,
     ) -> Result<u64, Error> {
-        let undo = when.undo_secs.clamp(*UNDO_SEND_RANGE.start(), *UNDO_SEND_RANGE.end());
-        let later = when.later.filter(|l| *l > t + undo);
+        let (_undo, due) = checked_undo_deadline(t, when.undo_secs);
+        let later = when.later.filter(|l| *l > due);
         let random = random16();
         let mut w = mail_compose::write(draft, &Stamp { date: later.unwrap_or(t), random }).map_err(|e| Error::Compose(e.to_string()))?;
         w.bytes = self.protect(&w, draft, protect, t, &random)?;
@@ -134,14 +149,14 @@ impl Engine {
             message_id: w.message_id,
             from: w.from,
             rcpts: w.rcpts,
-            due: t + undo,
+            due,
             later,
             hold_on_server: true,
             state: SendState::Waiting,
             tries: 0,
             last_error: None,
         };
-        let follow_up = when.follow_up.map(|s| later.unwrap_or(t) + s);
+        let follow_up = when.follow_up.and_then(|s| checked_follow_up_at(later.unwrap_or(t), s));
         Ok(self.store.write(|wr| {
             if let Some(due) = follow_up {
                 wr.set_follow_up(&o.message_id, account, due)?;

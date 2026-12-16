@@ -10,3 +10,6 @@ sigillum-ccid = { path = "../sigillum-ccid" }
 
 [dev-dependencies]
 sigillum-ccid = { path = "../sigillum-ccid", features = ["fake"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -89,12 +89,24 @@ pub fn matrix(from: &ChannelMap, to: &ChannelMap) -> Vec<Vec<f32>> {
     m
 }
 
+/// Checked frame and output sample count `(frames, out_samples)` for [`convert`].
+pub(crate) fn checked_convert_len(input_len: usize, ci: usize, co: usize) -> Option<(usize, usize)> {
+    if ci == 0 || co == 0 {
+        return None;
+    }
+    let frames = input_len / ci;
+    let out_samples = frames.checked_mul(co)?;
+    Some((frames, out_samples))
+}
+
 /// Convert interleaved frames from `from` to `to` using [`matrix`].
 pub fn convert(input: &[f32], from: &ChannelMap, to: &ChannelMap) -> Vec<f32> {
     let (ci, co) = (from.count(), to.count());
-    let frames = input.len() / ci;
+    let Some((frames, out_samples)) = checked_convert_len(input.len(), ci, co) else {
+        return Vec::new();
+    };
     let m = matrix(from, to);
-    let mut out = vec![0.0f32; frames * co];
+    let mut out = vec![0.0f32; out_samples];
     for f in 0..frames {
         for o in 0..co {
             let mut acc = 0.0f32;

@@ -58,10 +58,26 @@ pub fn get(dir: &Path, name: &str) -> Option<u32> {
     read(&dir.join("colours")).into_iter().find(|(_, n)| n == name).map(|(c, _)| c)
 }
 
+/// Zero-allocation host-name byte validator for the single-line `colours` file.
+pub(crate) fn valid_colour_name_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 256 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == 0x7f {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Remembers `colour` for `name` (None forgets it): the file is written
 /// whole to a fresh name, 0600, and renamed over the old one.
 pub fn set(dir: &Path, name: &str, colour: Option<u32>) -> Result<(), String> {
-    if name.is_empty() || name.contains(['\n', '\r']) {
+    if !valid_colour_name_bytes(name.as_bytes()) {
         return Err("a host name on one line is needed".into());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

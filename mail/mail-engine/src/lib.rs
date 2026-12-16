@@ -1007,3 +1007,67 @@ mod dns_boundary_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod w17_tests {
+    use super::*;
+
+    #[test]
+    fn later_and_send_scheduling_bounds() {
+        assert_eq!(later::checked_overdue_secs(100, -1), 101);
+        assert_eq!(later::checked_overdue_secs(i64::MAX, i64::MIN), i64::MAX);
+        assert_eq!(later::checked_overdue_secs(i64::MIN, i64::MAX), i64::MIN);
+        assert_eq!(later::bump_pushed(u32::MAX), u32::MAX);
+        assert_eq!(later::bump_pushed(2), 3);
+
+        assert_eq!(send::checked_undo_deadline(1_000, 0), (5, 1_005));
+        assert_eq!(send::checked_undo_deadline(1_000, 999), (30, 1_030));
+        assert_eq!(send::checked_undo_deadline(i64::MAX, 10), (10, i64::MAX));
+        assert_eq!(send::checked_follow_up_at(100, -5), None);
+        assert_eq!(send::checked_follow_up_at(i64::MAX - 5, 10), Some(i64::MAX));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_later_overdue_and_pushed_never_overflow() {
+        let now: i64 = kani::any();
+        let due: i64 = kani::any();
+        let diff = later::checked_overdue_secs(now, due);
+        if let Some(exact) = now.checked_sub(due) {
+            if now >= due {
+                assert_eq!(diff, exact);
+            }
+        }
+        let pushed: u32 = kani::any();
+        let next = later::bump_pushed(pushed);
+        assert!(next >= pushed);
+    }
+
+    #[kani::proof]
+    fn prove_checked_undo_deadline_clamped_and_monotonic() {
+        let t: i64 = kani::any();
+        let undo_req: i64 = kani::any();
+        let (undo, due) = send::checked_undo_deadline(t, undo_req);
+        assert!(undo >= *send::UNDO_SEND_RANGE.start() && undo <= *send::UNDO_SEND_RANGE.end());
+        assert!(due >= t);
+    }
+
+    #[kani::proof]
+    fn prove_checked_follow_up_at_nonnegative_and_saturated() {
+        let base: i64 = kani::any();
+        let delay: i64 = kani::any();
+        match send::checked_follow_up_at(base, delay) {
+            Some(at) => {
+                assert!(delay >= 0);
+                assert!(at >= base);
+            }
+            None => {
+                assert!(delay < 0);
+            }
+        }
+    }
+}

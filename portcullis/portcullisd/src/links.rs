@@ -97,13 +97,28 @@ impl Grants {
     }
 }
 
+/// Zero-allocation length and printable-ASCII validator for links.
+pub(crate) fn valid_link_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > atrium_links::MAX_URL {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !(0x21..0x7f).contains(&bytes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// The look portcullisd takes at a link: bounded, printable ASCII only
 /// (Monstrator hands on the parser's encoded form), and of `scheme`.
 pub fn url_ok(url: &str, scheme: &str) -> Result<(), String> {
     if url.is_empty() || url.len() > atrium_links::MAX_URL {
         return Err("a link of no or too great length".into());
     }
-    if url.bytes().any(|b| !(0x21..0x7f).contains(&b)) {
+    if !valid_link_bytes(url.as_bytes()) {
         return Err("a link with spaces, control or non-ASCII bytes".into());
     }
     if !atrium_links::starts_with_scheme(url, scheme) {

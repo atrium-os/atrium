@@ -38,6 +38,37 @@ pub const INPUT_BURST: f64 = 300.0;
 /// How long the host waits for a viewer's resume message.
 pub const RESUME_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Checked unacknowledged-byte budget advance; fails cleanly on `u64` overflow or past [`MAX_UNACKED`].
+pub(crate) fn checked_unacked_advance(sent_bytes: u64, acked_bytes: u64, frame_len: usize) -> Option<u64> {
+    let add = u64::try_from(frame_len).ok()?;
+    let next = sent_bytes.checked_add(add)?;
+    if next.saturating_sub(acked_bytes) > MAX_UNACKED {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+/// Refills and consumes one input token bounded to `[0.0, INPUT_BURST]`, safe against non-finite floats.
+pub(crate) fn step_input_budget(budget: f64, dt_secs: f64) -> (f64, bool) {
+    let cur = if budget.is_finite() && budget > 0.0 {
+        budget.min(INPUT_BURST)
+    } else {
+        0.0
+    };
+    let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+        dt_secs.min(INPUT_BURST)
+    } else {
+        0.0
+    };
+    let refilled = (cur + dt * INPUT_PER_S).min(INPUT_BURST);
+    if refilled >= 1.0 {
+        (refilled - 1.0, true)
+    } else {
+        (refilled, false)
+    }
+}
+
 pub struct HostScene {
     pub fe: EnvelopeFrontend,
     pub scene: SceneState,
@@ -227,10 +258,10 @@ pub async fn serve<S: Source>(
                     Ok(Msg::App(b)) => match Control::decode(&b) {
                         Ok(Control::Input(i)) => {
                             let now = tokio::time::Instant::now();
-                            budget = (budget + now.duration_since(last).as_secs_f64() * INPUT_PER_S).min(INPUT_BURST);
+                            let (next_budget, allow) = step_input_budget(budget, now.duration_since(last).as_secs_f64());
+                            budget = next_budget;
                             last = now;
-                            if budget >= 1.0 {
-                                budget -= 1.0;
+                            if allow {
                                 stats.inputs.fetch_add(1, Ordering::Relaxed);
                                 host.input(i);
                             } else {
@@ -296,12 +327,12 @@ pub async fn serve<S: Source>(
                 outs.insert(win, Out { stream, sent: None, acked: None, sent_bytes: 0, acked_bytes: 0 });
             }
             let Some(o) = outs.get_mut(&win) else { continue };
-            if o.sent_bytes.saturating_sub(o.acked_bytes) > MAX_UNACKED {
+            let Some(next_sent) = checked_unacked_advance(o.sent_bytes, o.acked_bytes, bytes.len()) else {
                 return Err(WireError::Protocol("viewer too far behind"));
-            }
+            };
             o.stream.write_all(&bytes).await.map_err(|e| WireError::Quic(e.to_string()))?;
             o.sent = Some(now);
-            o.sent_bytes += bytes.len() as u64;
+            o.sent_bytes = next_sent;
             stats.frames.fetch_add(1, Ordering::Relaxed);
             stats.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             if base.is_none() || base.is_some_and(|b| b.0 != now.0) {
@@ -353,3 +384,80 @@ pub async fn serve<S: Source>(
 pub use scene::MAX_RESUME;
 
 pub mod link;
+
+#[cfg(test)]
+mod w17_tests {
+    use super::*;
+
+    #[test]
+    fn session_unacked_input_and_diff_bounds() {
+        assert_eq!(checked_unacked_advance(0, 0, MAX_UNACKED as usize), Some(MAX_UNACKED));
+        assert_eq!(checked_unacked_advance(1, 0, MAX_UNACKED as usize), None);
+        assert_eq!(checked_unacked_advance(u64::MAX, u64::MAX, 1), None);
+
+        let (rem, allow) = step_input_budget(1.0, 0.0);
+        assert!(allow && rem == 0.0);
+        let (rem2, allow2) = step_input_budget(0.5, 0.0);
+        assert!(!allow2 && rem2 == 0.5);
+        let (rem3, allow3) = step_input_budget(f64::NAN, f64::INFINITY);
+        assert!(!allow3 && rem3 == 0.0);
+        let (rem4, allow4) = step_input_budget(0.0, f64::MAX);
+        assert!(allow4 && rem4 == INPUT_BURST - 1.0);
+
+        assert_eq!(link::checked_diff_append(10, 20), Some(30));
+        assert_eq!(link::checked_diff_append(link::MAX_DIFF, 1), None);
+        assert_eq!(link::checked_diff_append(usize::MAX, 1), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_checked_unacked_advance_bounded() {
+        let sent: u64 = kani::any();
+        let acked: u64 = kani::any();
+        let frame_len: usize = kani::any();
+        match checked_unacked_advance(sent, acked, frame_len) {
+            Some(next) => {
+                assert!(next >= sent);
+                assert!(next.saturating_sub(acked) <= MAX_UNACKED);
+            }
+            None => {
+                let over_max = u64::try_from(frame_len)
+                    .ok()
+                    .and_then(|add| sent.checked_add(add))
+                    .is_none_or(|next| next.saturating_sub(acked) > MAX_UNACKED);
+                assert!(over_max);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_step_input_budget_stays_finite_and_bounded() {
+        let budget: f64 = kani::any();
+        let dt_secs: f64 = kani::any();
+        let (next, allow) = step_input_budget(budget, dt_secs);
+        assert!(next.is_finite());
+        assert!(next >= 0.0 && next <= INPUT_BURST);
+        if allow {
+            assert!(next <= INPUT_BURST - 1.0);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_diff_append_never_overflows() {
+        let existing: usize = kani::any();
+        let chunk: usize = kani::any();
+        match link::checked_diff_append(existing, chunk) {
+            Some(total) => {
+                assert!(total >= existing && total >= chunk);
+                assert!(total <= link::MAX_DIFF);
+            }
+            None => {
+                assert!(existing.checked_add(chunk).is_none_or(|t| t > link::MAX_DIFF));
+            }
+        }
+    }
+}

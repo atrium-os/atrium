@@ -90,6 +90,19 @@ pub enum Input {
     Magnify { x: f32, y: f32, scale: f32, phase: u8 },
 }
 
+/// Validates an `OUTPUT_IMPORT` buffer byte size against `(width, height)` BGRA8 and cap.
+pub(crate) fn checked_output_import_bytes(width: u32, height: u32, bytes: u32) -> Result<u32, Refused> {
+    let min_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(Refused("output size overflow"))?;
+    if bytes == 0 || bytes > output_lease::MAX_OUTPUT_BO_BYTES || u64::from(bytes) < min_bytes {
+        Err(Refused("output buffer size"))
+    } else {
+        Ok(bytes)
+    }
+}
+
 /// The last `fresco_protocol::focus_cause` a `Focus` may carry (`REMOTE`).
 const FOCUS_CAUSE_MAX: u32 = 4;
 
@@ -1265,17 +1278,7 @@ impl Msg {
                 }
                 let width = dim(r.get(3))?;
                 let height = dim(r.get(4))?;
-                let bytes = r.get(5);
-                let min_bytes = u64::from(width)
-                    .checked_mul(u64::from(height))
-                    .and_then(|n| n.checked_mul(4))
-                    .ok_or(Refused("output size overflow"))?;
-                if bytes == 0
-                    || bytes > output_lease::MAX_OUTPUT_BO_BYTES
-                    || u64::from(bytes) < min_bytes
-                {
-                    return Err(Refused("output buffer size"));
-                }
+                let bytes = checked_output_import_bytes(width, height, r.get(5))?;
                 let generation = u64::from(r.get(6)) | u64::from(r.get(7)) << 32;
                 if generation == 0 {
                     return Err(Refused("generation zero"));
@@ -1333,5 +1336,72 @@ impl Msg {
                 | Msg::OutputImport { .. }
                 | Msg::OutputRetire { .. }
         )
+    }
+}
+
+#[cfg(test)]
+mod w17_tests {
+    use super::*;
+
+    #[test]
+    fn slot_and_output_import_size_bounds() {
+        assert_eq!(slot::checked_frame_slot_bytes(usize::MAX, 1, 1), None);
+        assert_eq!(slot::checked_frame_slot_bytes(1, usize::MAX, 1), None);
+        assert_eq!(slot::checked_frame_slot_bytes(0, 0, 0), Some(96));
+
+        assert_eq!(slot::checked_pixel_slot_bytes(u32::MAX, u32::MAX), None);
+        assert_eq!(slot::checked_pixel_slot_bytes(64, 64), Some((4096, 32 + 4096 * 4)));
+
+        assert!(checked_output_import_bytes(64, 64, 0).is_err());
+        assert!(checked_output_import_bytes(64, 64, 64 * 64 * 4 - 1).is_err());
+        assert!(checked_output_import_bytes(8192, 8192, u32::MAX).is_err());
+        assert_eq!(checked_output_import_bytes(64, 64, 64 * 64 * 4), Ok(64 * 64 * 4));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_checked_frame_slot_bytes_exact_without_overflow() {
+        let n_ops: usize = kani::any();
+        let n_tex: usize = kani::any();
+        let n_texels: usize = kani::any();
+        kani::assume((n_ops <= 4096 || n_ops == usize::MAX)
+            && (n_tex <= 4096 || n_tex == usize::MAX)
+            && (n_texels <= (1 << 20) || n_texels == usize::MAX));
+        match slot::checked_frame_slot_bytes(n_ops, n_tex, n_texels) {
+            Some(total) => {
+                assert!(total >= 96);
+                assert_eq!(total, 96 + n_ops * 80 + n_tex * 16 + n_texels * 4);
+            }
+            None => {
+                assert!(n_ops == usize::MAX || n_tex == usize::MAX || n_texels == usize::MAX);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_pixel_slot_bytes_overflow_safe() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        kani::assume((w <= 8192 || w == u32::MAX) && (h <= 8192 || h == u32::MAX));
+        if let Some((px, bytes)) = slot::checked_pixel_slot_bytes(w, h) {
+            assert_eq!(px, (w as usize) * (h as usize));
+            assert_eq!(bytes, 32 + px * 4);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_output_import_bytes_enforces_stride_and_cap() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let bytes: u32 = kani::any();
+        kani::assume((w <= 8192 || w == u32::MAX) && (h <= 8192 || h == u32::MAX));
+        if let Ok(accepted) = checked_output_import_bytes(w, h, bytes) {
+            assert!(accepted > 0 && accepted <= output_lease::MAX_OUTPUT_BO_BYTES);
+            assert!(u64::from(accepted) >= u64::from(w) * u64::from(h) * 4);
+        }
     }
 }

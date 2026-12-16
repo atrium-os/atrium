@@ -72,6 +72,39 @@ pub const ATRIUM_ERR_SDK_VERSION: c_int = -1;
 /// Status: a required platform service is unreachable.
 pub const ATRIUM_ERR_PLATFORM_UNREACHABLE: c_int = -2;
 
+/// Checked FFI byte-slice length against null and `isize::MAX`.
+pub(crate) fn checked_slice_bytes(is_null: bool, len: usize) -> Option<usize> {
+    if is_null || len > isize::MAX as usize {
+        None
+    } else {
+        Some(len)
+    }
+}
+
+/// Checked `[u16 len | service | challenge]` allocation length against overflow and `isize::MAX`.
+pub(crate) fn checked_keychain_payload_len(svc_len: usize, challenge_len: usize) -> Option<usize> {
+    if svc_len > u16::MAX as usize {
+        return None;
+    }
+    let total = 2usize.checked_add(svc_len)?.checked_add(challenge_len)?;
+    if total > isize::MAX as usize {
+        None
+    } else {
+        Some(total)
+    }
+}
+
+/// Checked `AtriumGlyph` slice element count against null (when `n > 0`) and `isize::MAX` byte span.
+pub(crate) fn checked_glyph_count(is_null: bool, n_glyphs: usize) -> Option<usize> {
+    if is_null && n_glyphs > 0 {
+        return None;
+    }
+    n_glyphs
+        .checked_mul(std::mem::size_of::<AtriumGlyph>())
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .map(|_| n_glyphs)
+}
+
 /// Initialize the Atrium platform connection.
 ///
 /// Apps call this exactly once, early in `main` (or
@@ -748,12 +781,12 @@ pub unsafe extern "C" fn atrium_keychain_sign(
     sig_out: *mut u8,
     sig_out_len: usize,
 ) -> c_int {
-    if service.is_null() || challenge.is_null() || sig_out.is_null() {
+    if service.is_null() || sig_out.is_null() {
         return ATRIUM_ERR_INVALID_PATH;
     }
-    if challenge_len > isize::MAX as usize {
+    let Some(challenge_len) = checked_slice_bytes(challenge.is_null(), challenge_len) else {
         return ATRIUM_ERR_INVALID_PATH;
-    }
+    };
     let svc_str = match CStr::from_ptr(service).to_str() {
         Ok(s) => s,
         Err(_) => return ATRIUM_ERR_INVALID_PATH,
@@ -761,9 +794,9 @@ pub unsafe extern "C" fn atrium_keychain_sign(
     if sig_out_len < ATRIUM_KEYCHAIN_SIG_LEN {
         return ATRIUM_ERR_BUF_TOO_SMALL;
     }
-    if svc_str.len() > u16::MAX as usize {
+    let Some(payload_cap) = checked_keychain_payload_len(svc_str.len(), challenge_len) else {
         return ATRIUM_ERR_INVALID_PATH;
-    }
+    };
     let Some(mut conn) = vestibulum_connect() else {
         return ATRIUM_ERR_NO_VESTIBULUM;
     };
@@ -772,7 +805,7 @@ pub unsafe extern "C" fn atrium_keychain_sign(
     // | name | challenge_bytes].
     let challenge_slice = std::slice::from_raw_parts(challenge, challenge_len);
     let mut payload =
-        Vec::with_capacity(2 + svc_str.len() + challenge_len);
+        Vec::with_capacity(payload_cap);
     payload.extend_from_slice(&(svc_str.len() as u16).to_le_bytes());
     payload.extend_from_slice(svc_str.as_bytes());
     payload.extend_from_slice(challenge_slice);
@@ -1374,9 +1407,9 @@ pub unsafe extern "C" fn atrium_window_upload_texture(
     height: u32,
     format: u32,
 ) -> c_int {
-    if bytes.is_null() || len > isize::MAX as usize {
+    let Some(len) = checked_slice_bytes(bytes.is_null(), len) else {
         return ATRIUM_ERR_INVALID_PATH;
-    }
+    };
     let format = match format {
         ATRIUM_TEX_FORMAT_RGBA8_SRGB => {
             fresco_protocol::TextureFormat::Rgba8UnormSrgb
@@ -1513,11 +1546,9 @@ pub unsafe extern "C" fn atrium_window_frame_glyph_run(
         Some(w) => w,
         None => return ATRIUM_ERR_FRESCO_RPC,
     };
-    if (glyphs.is_null() && n_glyphs > 0)
-        || n_glyphs > isize::MAX as usize / std::mem::size_of::<AtriumGlyph>()
-    {
+    let Some(n_glyphs) = checked_glyph_count(glyphs.is_null(), n_glyphs) else {
         return ATRIUM_ERR_INVALID_PATH;
-    }
+    };
     let src = if n_glyphs == 0 {
         &[][..]
     } else {
@@ -1791,6 +1822,67 @@ mod tests {
             );
             *FRESCO_FRAME_WINDOW.lock().unwrap() = None;
             assert_eq!(rc, ATRIUM_ERR_INVALID_PATH);
+        }
+    }
+}
+
+#[cfg(test)]
+mod w17_tests {
+    use super::*;
+
+    #[test]
+    fn ffi_slice_keychain_and_glyph_bounds() {
+        assert_eq!(checked_slice_bytes(true, 0), None);
+        assert_eq!(checked_slice_bytes(false, isize::MAX as usize), Some(isize::MAX as usize));
+        assert_eq!(checked_slice_bytes(false, usize::MAX), None);
+
+        assert_eq!(checked_keychain_payload_len(3, 4), Some(9));
+        assert_eq!(checked_keychain_payload_len(u16::MAX as usize + 1, 0), None);
+        assert_eq!(checked_keychain_payload_len(u16::MAX as usize, isize::MAX as usize), None);
+
+        assert_eq!(checked_glyph_count(true, 0), Some(0));
+        assert_eq!(checked_glyph_count(true, 1), None);
+        assert_eq!(checked_glyph_count(false, usize::MAX), None);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_checked_slice_bytes_enforces_null_and_isize_max() {
+        let is_null: bool = kani::any();
+        let len: usize = kani::any();
+        match checked_slice_bytes(is_null, len) {
+            Some(n) => {
+                assert!(!is_null && n == len && n <= isize::MAX as usize);
+            }
+            None => {
+                assert!(is_null || len > isize::MAX as usize);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_keychain_payload_len_bounded_to_isize_max() {
+        let svc: usize = kani::any();
+        let ch: usize = kani::any();
+        if let Some(total) = checked_keychain_payload_len(svc, ch) {
+            assert!(svc <= u16::MAX as usize);
+            assert_eq!(total, 2 + svc + ch);
+            assert!(total <= isize::MAX as usize);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_glyph_count_null_and_byte_span_safe() {
+        let is_null: bool = kani::any();
+        let n: usize = kani::any();
+        if let Some(cnt) = checked_glyph_count(is_null, n) {
+            assert!(!(is_null && cnt > 0));
+            let bytes = cnt.checked_mul(std::mem::size_of::<AtriumGlyph>());
+            assert!(bytes.is_some_and(|b| b <= isize::MAX as usize));
         }
     }
 }

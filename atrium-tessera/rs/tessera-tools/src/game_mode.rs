@@ -59,11 +59,14 @@ impl<'a> JsonCursor<'a> {
     }
 
     fn expect_bytes(&mut self, lit: &[u8]) -> bool {
-        let Some(slice) = self.bytes.get(self.pos..self.pos + lit.len()) else {
+        let Some(end) = self.pos.checked_add(lit.len()) else {
+            return false;
+        };
+        let Some(slice) = self.bytes.get(self.pos..end) else {
             return false;
         };
         if slice == lit {
-            self.pos += lit.len();
+            self.pos = end;
             true
         } else {
             false

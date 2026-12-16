@@ -432,16 +432,20 @@ impl<A: Arca, C: Couriers> Broker<A, C> {
         let form = (sign_in.is_some() || assertion || live && f.secret.is_none()) && f.method == Method::Post && f.reason == Reason::Form;
         // A live page's script POST, with its own content type.
         let script = live && f.method == Method::Post && f.reason == Reason::Subresource && f.secret.is_none()
-            && f.content_type.as_deref().is_some_and(|t| !t.is_empty() && t.len() <= CONTENT_TYPE_MAX && t.bytes().all(|b| (0x20..0x7f).contains(&b)));
+            && f.content_type.as_deref().is_some_and(|t| valid_content_type_bytes(t.as_bytes()));
         if !matches!(f.method, Method::Get | Method::Head) && !form && !script { return Err(Refused::Method) }
         if f.reason == Reason::Form && !form { return Err(Refused::Method) }
         if f.content_type.is_some() && !script { return Err(Refused::Malformed("a content type only on a live page's script POST".into())) }
-        if f.body.len() > arca_courier::schema::BODY_MAX { return Err(Refused::Malformed("the form is too big".into())) }
+        if f.body.len() > BODY_MAX { return Err(Refused::Malformed("the form is too big".into())) }
         if f.origin.as_ref().is_some_and(|o| !live || !arca_courier::schema::origin_value(o.as_bytes())) {
             return Err(Refused::Malformed("an origin only from a live page, as https://host".into()))
         }
         let (mut method, mut reason, mut form_body) = (f.method, f.reason, f.body.clone());
-        if f.secret.is_some_and(|(at, _)| at > f.body.len() || !form) { return Err(Refused::Malformed("a password goes only in a sign-in window's form".into())) }
+        if let Some((at, _)) = f.secret {
+            if checked_secret_split(at, f.body.len(), form).is_none() {
+                return Err(Refused::Malformed("a password goes only in a sign-in window's form".into()));
+            }
+        }
         let mut secret = f.secret;
         let mut url = url::Url::parse(&f.url).map_err(|e| Refused::Malformed(e.to_string()))?;
         if url.scheme() != "https" { return Err(Refused::NotHttps) }
@@ -519,8 +523,8 @@ impl<A: Arca, C: Couriers> Broker<A, C> {
             match (status, location) {
                 (301 | 302 | 303 | 307 | 308, Some(loc)) => {
                     let Some(limit) = limit else { return Ok(Fetched { status, headers, body, url: url.to_string(), redirects }); };
-                    redirects += 1;
-                    if redirects > limit { return Err(Refused::Redirect(format!("more than {limit} redirects"))) }
+                    redirects = next_redirect_step(redirects, limit)
+                        .ok_or_else(|| Refused::Redirect(format!("more than {limit} redirects")))?;
                     let next = url.join(&loc).map_err(|e| Refused::Redirect(e.to_string()))?;
                     if next.scheme() != "https" { return Err(Refused::Redirect(format!("down to {}", next.scheme()))) }
                     chain.push(host);
@@ -535,6 +539,39 @@ impl<A: Arca, C: Couriers> Broker<A, C> {
                 _ => return Ok(Fetched { status, headers, body, url: url.to_string(), redirects }),
             }
         }
+    }
+}
+
+/// Zero-allocation content-type header validator for script POSTs.
+pub(crate) fn valid_content_type_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > CONTENT_TYPE_MAX {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !(0x20..0x7f).contains(&bytes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Checked secret splice index within `body_len <= BODY_MAX` for form requests.
+pub(crate) fn checked_secret_split(secret_at: usize, body_len: usize, is_form: bool) -> Option<usize> {
+    if !is_form || body_len > BODY_MAX || secret_at > body_len {
+        None
+    } else {
+        Some(secret_at)
+    }
+}
+
+/// Checked redirect counter step strictly capped by `limit`.
+pub(crate) fn next_redirect_step(redirects: usize, limit: usize) -> Option<usize> {
+    if redirects >= limit {
+        None
+    } else {
+        redirects.checked_add(1)
     }
 }
 
@@ -754,5 +791,81 @@ mod tests {
         // A page about cookies that loads fine.
         assert!(!site_needs_cookies(&[hop("https://x.example/", 302, true), hop("https://x.example/cookie-policy", 200, false)]));
         assert!(!site_needs_cookies(&[]));
+    }
+}
+
+#[cfg(test)]
+mod w17_tests {
+    use super::*;
+
+    #[test]
+    fn content_type_secret_split_and_redirect_bounds() {
+        assert!(valid_content_type_bytes(b"application/json"));
+        assert!(!valid_content_type_bytes(b""));
+        assert!(!valid_content_type_bytes(b"text/plain\r\nX-Inject: 1"));
+        assert!(!valid_content_type_bytes(&[b'a'; CONTENT_TYPE_MAX + 1]));
+
+        assert_eq!(checked_secret_split(2, 5, true), Some(2));
+        assert_eq!(checked_secret_split(5, 5, true), Some(5));
+        assert_eq!(checked_secret_split(6, 5, true), None);
+        assert_eq!(checked_secret_split(0, 5, false), None);
+        assert_eq!(checked_secret_split(0, BODY_MAX + 1, true), None);
+
+        assert_eq!(next_redirect_step(0, MAX_REDIRECTS), Some(1));
+        assert_eq!(next_redirect_step(MAX_REDIRECTS, MAX_REDIRECTS), None);
+        assert_eq!(next_redirect_step(usize::MAX, usize::MAX), None);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_valid_content_type_bytes_printable_and_bounded() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+        let ok = valid_content_type_bytes(slice);
+        if ok {
+            assert!(!slice.is_empty());
+            let mut i = 0;
+            while i < slice.len() {
+                assert!((0x20..0x7f).contains(&slice[i]));
+                i += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_secret_split_always_in_bounds() {
+        let at: usize = kani::any();
+        let body_len: usize = kani::any();
+        let is_form: bool = kani::any();
+        match checked_secret_split(at, body_len, is_form) {
+            Some(off) => {
+                assert!(is_form && body_len <= BODY_MAX && off <= body_len);
+            }
+            None => {
+                assert!(!is_form || body_len > BODY_MAX || at > body_len);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_next_redirect_step_bounded_and_overflow_safe() {
+        let cur: usize = kani::any();
+        let limit: usize = kani::any();
+        match next_redirect_step(cur, limit) {
+            Some(next) => {
+                assert_eq!(next, cur + 1);
+                assert!(next <= limit);
+            }
+            None => {
+                assert!(cur >= limit);
+            }
+        }
     }
 }

@@ -51,3 +51,6 @@ optional = true
 name = "limen-roles-gate"
 path = "src/bin/limen-roles-gate.rs"
 required-features = ["guest-gate"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

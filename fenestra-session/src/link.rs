@@ -22,6 +22,16 @@ pub const MAX_DIFF: usize = fresco_render_core::stream::MAX_FRAME_BYTES;
 /// Wants this session may have outstanding.
 pub const MAX_PENDING: usize = 256;
 
+/// Checked diff accumulation length within [`MAX_DIFF`].
+pub(crate) fn checked_diff_append(existing: usize, chunk: usize) -> Option<usize> {
+    let total = existing.checked_add(chunk)?;
+    if total > MAX_DIFF {
+        None
+    } else {
+        Some(total)
+    }
+}
+
 type Answer = Result<Option<(Vec<u8>, (u64, u64))>, WireError>;
 
 struct Pending {
@@ -159,7 +169,7 @@ impl LinkSource {
                     if p.window != window {
                         return "data for another window".into();
                     }
-                    if p.bytes.len() + bytes.len() > MAX_DIFF {
+                    if checked_diff_append(p.bytes.len(), bytes.len()).is_none() {
                         return "a difference past its bound".into();
                     }
                     p.bytes.extend_from_slice(&bytes);

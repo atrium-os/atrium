@@ -39,6 +39,22 @@ pub struct AuthorizedOperation {
     pub scope: OperationScope,
 }
 
+/// Zero-allocation validator for [`AuthorizedOperation`] descriptors.
+pub(crate) fn valid_op_descriptor_bytes(operation: u32, schema: u32, name: &[u8]) -> bool {
+    if operation == 0 || schema == 0 || name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < name.len() {
+        let b = name[i];
+        if !(b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 impl AuthorizedOperation {
     pub fn new(
         digest: [u8; 32],
@@ -48,14 +64,7 @@ impl AuthorizedOperation {
         scope: OperationScope,
     ) -> Result<Self, OpTableError> {
         let name = name.into();
-        if operation == 0
-            || schema == 0
-            || name.is_empty()
-            || name.len() > 128
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-        {
+        if !valid_op_descriptor_bytes(operation, schema, name.as_bytes()) {
             return Err(OpTableError::InvalidDescriptor);
         }
         Ok(Self {
@@ -389,6 +398,29 @@ impl Snapshot {
 /// Maximum bytes for a resolved snapshot (shared meshes can appear once per binding).
 pub const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
 
+/// Checked vertex/face counts and byte spans `(verts_bytes, faces_bytes)` for snapshots.
+pub(crate) fn checked_mesh_span_bytes(
+    verts: usize,
+    faces: usize,
+    triangles_used: usize,
+) -> Option<(usize, usize)> {
+    if !(3..=MAX_VERTICES).contains(&verts) {
+        return None;
+    }
+    let rem = MAX_TRIANGLES.checked_sub(triangles_used)?;
+    if faces == 0 || faces > rem {
+        return None;
+    }
+    Some((verts.checked_mul(12)?, faces.checked_mul(3)?))
+}
+
+/// Checked byte charge for a retained mesh node (`128 + positions * 12 + triangles * 3`).
+pub(crate) fn checked_mesh_charge(positions_len: usize, triangles_len: usize) -> Option<usize> {
+    let pos_bytes = positions_len.checked_mul(12)?;
+    let tri_bytes = triangles_len.checked_mul(3)?;
+    128usize.checked_add(pos_bytes)?.checked_add(tri_bytes)
+}
+
 /// Decode a trusted-side capture with all vector lengths bounded before allocation.
 pub fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, &'static str> {
     if bytes.len() > MAX_SNAPSHOT_BYTES {
@@ -406,14 +438,18 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, &'static str> {
         if !(3..=MAX_VERTICES).contains(&verts) {
             return Err("invalid");
         }
-        let list = xyz.get(verts * 12..).ok_or("invalid")?;
-        let (faces, indices) = postcard::take_from_bytes::<usize>(list).map_err(|_| "invalid")?;
-        if !(1..=MAX_TRIANGLES - triangles).contains(&faces) {
+        let Some((verts_bytes, _)) = checked_mesh_span_bytes(verts, 1, 0) else {
             return Err("invalid");
-        }
+        };
+        let list = xyz.get(verts_bytes..).ok_or("invalid")?;
+        let (faces, indices) = postcard::take_from_bytes::<usize>(list).map_err(|_| "invalid")?;
+        let Some((_, faces_bytes)) = checked_mesh_span_bytes(verts, faces, triangles) else {
+            return Err("invalid");
+        };
         triangles += faces;
-        let next = indices.get(faces * 3..).ok_or("invalid")?;
-        let raw = start.get(..start.len() - next.len()).ok_or("invalid")?;
+        let next = indices.get(faces_bytes..).ok_or("invalid")?;
+        let raw_len = start.len().checked_sub(next.len()).ok_or("invalid")?;
+        let raw = start.get(..raw_len).ok_or("invalid")?;
         let mesh = MeshParams::from_wire(raw).ok_or("invalid")?;
         let (surface, tail) =
             postcard::take_from_bytes::<PhysicalSurfaceParams>(next).map_err(|_| "invalid")?;
@@ -498,10 +534,10 @@ enum Node {
 }
 impl Node {
     fn charge(&self) -> usize {
-        // Include map/value overhead in the logical capacity allowance.
-        128 + match self {
-            Self::Mesh(m) => m.positions.len() * 12 + m.triangles.len() * 3,
-            _ => 0,
+        // Include map/value overhead in the logical capacity allowance; saturate instead of wrapping.
+        match self {
+            Self::Mesh(m) => checked_mesh_charge(m.positions.len(), m.triangles.len()).unwrap_or(usize::MAX),
+            _ => 128,
         }
     }
     fn parse(p: &SceneNodeSetPayload, binding: Option<&[u8; 32]>) -> Result<Self, &'static str> {
@@ -1244,5 +1280,88 @@ mod tests {
             ),
             Ok(1)
         );
+    }
+}
+
+#[cfg(test)]
+mod w17_tests {
+    use super::*;
+
+    #[test]
+    fn op_descriptor_mesh_span_and_charge_bounds() {
+        assert!(valid_op_descriptor_bytes(1, 1, b"atrium.colour-1"));
+        assert!(!valid_op_descriptor_bytes(0, 1, b"op"));
+        assert!(!valid_op_descriptor_bytes(1, 0, b"op"));
+        assert!(!valid_op_descriptor_bytes(1, 1, b""));
+        assert!(!valid_op_descriptor_bytes(1, 1, &[b'a'; 129]));
+        assert!(!valid_op_descriptor_bytes(1, 1, b"bad/op"));
+
+        assert_eq!(checked_mesh_span_bytes(3, 1, 0), Some((36, 3)));
+        assert_eq!(checked_mesh_span_bytes(2, 1, 0), None);
+        assert_eq!(checked_mesh_span_bytes(MAX_VERTICES + 1, 1, 0), None);
+        assert_eq!(checked_mesh_span_bytes(3, 1, MAX_TRIANGLES), None);
+        assert_eq!(checked_mesh_span_bytes(3, 1, MAX_TRIANGLES + 1), None);
+
+        assert_eq!(checked_mesh_charge(0, 0), Some(128));
+        assert_eq!(checked_mesh_charge(usize::MAX, 0), None);
+        assert_eq!(checked_mesh_charge(0, usize::MAX), None);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_valid_op_descriptor_bytes_enforces_tokens_and_nonzero_ids() {
+        let op: u32 = kani::any();
+        let schema: u32 = kani::any();
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let name = &buf[..len];
+        let ok = valid_op_descriptor_bytes(op, schema, name);
+        if ok {
+            assert!(op != 0 && schema != 0 && !name.is_empty());
+        } else if op != 0 && schema != 0 && len == 0 {
+            assert!(!ok);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_mesh_span_bytes_enforces_vertex_and_triangle_caps() {
+        let verts: usize = kani::any();
+        let faces: usize = kani::any();
+        let used: usize = kani::any();
+        match checked_mesh_span_bytes(verts, faces, used) {
+            Some((vb, fb)) => {
+                assert!(verts >= 3 && verts <= MAX_VERTICES);
+                assert!(used < MAX_TRIANGLES);
+                assert!(faces >= 1 && used + faces <= MAX_TRIANGLES);
+                assert_eq!(vb, verts * 12);
+                assert_eq!(fb, faces * 3);
+            }
+            None => {
+                assert!(
+                    verts < 3
+                        || verts > MAX_VERTICES
+                        || used >= MAX_TRIANGLES
+                        || faces == 0
+                        || faces > MAX_TRIANGLES - used
+                );
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_mesh_charge_no_wraparound() {
+        let p: usize = kani::any();
+        let t: usize = kani::any();
+        if let Some(c) = checked_mesh_charge(p, t) {
+            assert!(c >= 128);
+            assert!(p <= (usize::MAX - 128) / 12);
+            assert!(t <= (usize::MAX - 128) / 3);
+        }
     }
 }

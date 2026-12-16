@@ -21,3 +21,6 @@ pdl-compiler = { path = "../vinculum/third_party/pdl-compiler" }
 [[bin]]
 name = "vinculum-audio"
 path = "src/main.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

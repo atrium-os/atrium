@@ -39,14 +39,29 @@ pub struct SlotHeader {
     pub _pad: [u32; 3],
 }
 
+/// Overflow-safe byte size for a frame slot holding `(n_ops, n_tex, n_texels)`.
+pub(crate) fn checked_frame_slot_bytes(
+    n_ops: usize,
+    n_tex: usize,
+    n_texels: usize,
+) -> Option<usize> {
+    SLOT_HDR
+        .checked_add(FRAME_HDR)?
+        .checked_add(n_ops.checked_mul(OP)?)?
+        .checked_add(n_tex.checked_mul(16)?)?
+        .checked_add(n_texels.checked_mul(4)?)
+}
+
 /// Bytes `f` takes in a slot.
 pub fn bytes_needed(f: &Frame) -> usize {
-    SLOT_HDR + FRAME_HDR + f.ops.len() * OP + f.tex.len() * 16 + f.texels.len() * 4
+    checked_frame_slot_bytes(f.ops.len(), f.tex.len(), f.texels.len()).unwrap_or(usize::MAX)
 }
 
 /// Write `f` (sequence `seq`) into `slot`. Renderer side.
 pub fn write(slot: &mut [u8], f: &Frame, seq: u32) -> Result<(), &'static str> {
-    if bytes_needed(f) > slot.len() {
+    let needed = checked_frame_slot_bytes(f.ops.len(), f.tex.len(), f.texels.len())
+        .ok_or("frame larger than the slot")?;
+    if needed > slot.len() {
         return Err("frame larger than the slot");
     }
     let h = SlotHeader {
@@ -132,16 +147,27 @@ pub fn read(slot: &[u8], width: u32, height: u32) -> Result<(u32, Frame), String
         [v[0], v[1], v[2], v[3]]
     }).collect();
     let texels = words(texel_b).collect();
+    let (px_count, _) = checked_pixel_slot_bytes(width, height)
+        .ok_or_else(|| "frame slot: surface dimensions overflow".to_string())?;
     let frame = Frame { header, ops, tex, texels, lut: lut() };
-    frame.validate((width * height) as usize).map_err(|e| format!("frame slot: {e}"))?;
+    frame.validate(px_count).map_err(|e| format!("frame slot: {e}"))?;
     Ok((seq, frame))
 }
 
 pub const PIXELS_MAGIC: u32 = u32::from_le_bytes(*b"FRP1");
 
+/// Overflow-safe `(pixel_count, slot_byte_count)` for a `width` x `height` BGRA pixel slot.
+pub(crate) fn checked_pixel_slot_bytes(width: u32, height: u32) -> Option<(usize, usize)> {
+    let px = (width as usize).checked_mul(height as usize)?;
+    let byte_len = SLOT_HDR.checked_add(px.checked_mul(4)?)?;
+    Some((px, byte_len))
+}
+
 /// Bytes a pixel slot for a `width` x `height` window needs.
 pub fn pixel_slot_bytes(width: u32, height: u32) -> usize {
-    SLOT_HDR + width as usize * height as usize * 4
+    checked_pixel_slot_bytes(width, height)
+        .map(|(_, b)| b)
+        .unwrap_or(usize::MAX)
 }
 
 /// A rect of window pixels, `[x0, y0, x1, y1)`.
@@ -166,8 +192,9 @@ pub fn write_pixels_damage(
     copy: Option<Rect>,
     damage: Option<Rect>,
 ) -> Result<(), &'static str> {
-    let n = width as usize * height as usize;
-    if px.len() != n || pixel_slot_bytes(width, height) > slot.len() {
+    let (n, total_bytes) =
+        checked_pixel_slot_bytes(width, height).ok_or("pixels larger than the slot")?;
+    if px.len() != n || total_bytes > slot.len() {
         return Err("pixels larger than the slot");
     }
     let fits = |r: &Rect| r[0] < r[2] && r[1] < r[3] && r[2] <= width && r[3] <= height;
@@ -194,7 +221,10 @@ pub fn write_pixels_damage(
 /// the sequence and the damage against `seq - 1` (`None`: the whole window).
 pub fn pixel_header(slot: &[u8], width: u32, height: u32) -> Result<(u32, Option<Rect>), String> {
     let bad = |m: &str| Err(format!("pixel slot: {m}"));
-    if slot.len() < pixel_slot_bytes(width, height) {
+    let Some((_, total_bytes)) = checked_pixel_slot_bytes(width, height) else {
+        return bad("surface dimensions overflow");
+    };
+    if slot.len() < total_bytes {
         return bad("slot smaller than the window");
     }
     let w: Vec<u32> = words(&slot[..SLOT_HDR]).collect();
@@ -218,8 +248,10 @@ pub fn pixel_header(slot: &[u8], width: u32, height: u32) -> Result<(u32, Option
 /// `dst` (`width * height` words). Broker side; check the header first
 /// ([`pixel_header`]).
 pub fn copy_pixels(slot: &[u8], width: u32, height: u32, dst: &mut [u32], only: Option<Rect>) -> Result<(), String> {
-    let n = width as usize * height as usize;
-    if dst.len() != n || slot.len() < pixel_slot_bytes(width, height) {
+    let Some((n, total_bytes)) = checked_pixel_slot_bytes(width, height) else {
+        return Err("pixel slot: wrong size".into());
+    };
+    if dst.len() != n || slot.len() < total_bytes {
         return Err("pixel slot: wrong size".into());
     }
     let r = only.unwrap_or([0, 0, width, height]);
@@ -240,7 +272,10 @@ pub fn copy_pixels(slot: &[u8], width: u32, height: u32, dst: &mut [u32], only: 
 /// memory; the header must name the size the broker decided.
 pub fn read_pixels(slot: &[u8], width: u32, height: u32) -> Result<(u32, Vec<u32>), String> {
     let (seq, _) = pixel_header(slot, width, height)?;
-    let mut px = vec![0u32; width as usize * height as usize];
+    let Some((n, _)) = checked_pixel_slot_bytes(width, height) else {
+        return Err("pixel slot: surface dimensions overflow".into());
+    };
+    let mut px = vec![0u32; n];
     copy_pixels(slot, width, height, &mut px, None)?;
     Ok((seq, px))
 }
