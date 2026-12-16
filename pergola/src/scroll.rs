@@ -223,6 +223,9 @@ impl Physics {
 
     /// Advance to `t` ms. Returns the new position.
     pub fn step(&mut self, t: f64) -> f64 {
+        if !t.is_finite() {
+            return self.y;
+        }
         match self.motion {
             Motion::Idle => {}
             // Fingers down and still: nothing moves until they do or lift.
@@ -291,7 +294,9 @@ impl Physics {
     /// fraction of the distance moved in a frame, capped at 12 px (the
     /// scroll harness's model).
     pub fn motion_blur_px(&self, period_ms: f64, reduce_motion: bool) -> f64 {
-        if reduce_motion || !self.is_fast() { return 0.0; }
+        if reduce_motion || !self.is_fast() || !period_ms.is_finite() || period_ms <= 0.0 {
+            return 0.0;
+        }
         let per_frame = self.velocity.abs() * period_ms / 1000.0;
         (per_frame * 0.25).min(12.0)
     }
@@ -379,6 +384,9 @@ impl Zoom {
 /// fixed when zoom goes from `z0` to `z1`: the new scroll position, in
 /// content px at zoom 1. `y` is the scroll position in content px.
 pub fn zoom_about(y: f64, focus_px: f64, z0: f64, z1: f64) -> f64 {
+    if !y.is_finite() || !focus_px.is_finite() || !z0.is_finite() || !z1.is_finite() || z0 <= 0.0 || z1 <= 0.0 {
+        return if y.is_finite() { y } else { 0.0 };
+    }
     let content = y + focus_px / z0;
     content - focus_px / z1
 }
@@ -395,10 +403,28 @@ pub struct DocRange {
 
 impl DocRange {
     pub fn new(start: i64, end: i64) -> Self { Self { start, end: end.max(start) } }
-    pub fn len(&self) -> i64 { self.end - self.start }
+    pub fn len(&self) -> i64 { self.end.saturating_sub(self.start) }
     pub fn is_empty(&self) -> bool { self.end <= self.start }
     pub fn contains_range(&self, o: &DocRange) -> bool { self.start <= o.start && o.end <= self.end }
     pub fn meets(&self, o: &DocRange) -> bool { self.start < o.end && o.start < self.end }
+}
+
+/// Converts a finite viewport height `vh >= 0` and `zoom > 0` to rounded `DOC_PX` units.
+pub(crate) fn checked_doc_height(vh: f64, zoom: f64) -> Option<i64> {
+    if !vh.is_finite() || vh < 0.0 || !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let scaled = (vh / zoom) * DOC_PX as f64;
+    if !scaled.is_finite() || scaled > (i64::MAX / 2) as f64 {
+        return None;
+    }
+    Some(scaled.round() as i64)
+}
+
+/// Computes a half-prefetch kept interval around `r` without `i64` overflow.
+pub(crate) fn kept_doc_range(r: DocRange, prefetch: i64) -> DocRange {
+    let slack = prefetch.max(0) / 2;
+    DocRange::new(r.start.saturating_sub(slack), r.end.saturating_add(slack))
 }
 
 /// View → source.
@@ -460,12 +486,11 @@ impl Viewport {
     /// only once the visible range leaves the last prefetched range by
     /// more than half the prefetch, or the zoom changed.
     pub fn want(&mut self, top: i64, vh: f64, zoom: f64) -> Option<Want> {
-        let h = ((vh / zoom) * DOC_PX as f64).round() as i64;
-        let range = DocRange::new(top, top + h);
+        let h = checked_doc_height(vh, zoom)?;
+        let range = DocRange::new(top, top.saturating_add(h));
         let w = Want { range, zoom, prefetch: h };
         if let Some(l) = self.last {
-            let slack = l.prefetch / 2;
-            let kept = DocRange::new(l.range.start - slack, l.range.end + slack);
+            let kept = kept_doc_range(l.range, l.prefetch);
             if (l.zoom - zoom).abs() < 1e-9 && kept.contains_range(&range) {
                 return None;
             }
@@ -495,7 +520,7 @@ impl Viewport {
         }
         match anchor {
             Some((band, within)) => match self.bands.get(&band) {
-                Some(r) => (r.start + within).max(0),
+                Some(r) => r.start.saturating_add(within).max(0),
                 None => top,
             },
             None => top,
@@ -515,7 +540,7 @@ impl Viewport {
     /// The parts of `[top, top + h)` no resident band covers: where the
     /// view draws placeholders (§10.1), never a blank or a frozen frame.
     pub fn placeholders(&self, top: i64, h: i64) -> Vec<DocRange> {
-        let view = DocRange::new(top, top + h);
+        let view = DocRange::new(top, top.saturating_add(h.max(0)));
         let mut covered: Vec<DocRange> = self.bands.values().copied().filter(|r| r.meets(&view)).collect();
         covered.sort_by_key(|r| r.start);
         let mut out = Vec::new();
@@ -765,5 +790,67 @@ mod tests {
         assert_eq!(t1, top, "band 1 has not moved yet");
         let t2 = v.apply(SourceEvent::BandUpdated { band: 1, range: DocRange::new(1050 * P, 2050 * P) }, t1);
         assert_eq!(t2, 1250 * P);
+    }
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn guards_nan_and_zero_zoom_in_scroll_math() {
+        let mut p = Physics::new(500.0);
+        p.drag(100.0, 0.0);
+        let y_before = p.y;
+        assert_eq!(p.step(f64::NAN), y_before);
+        assert!(p.step(10.0).is_finite());
+
+        assert_eq!(p.motion_blur_px(f64::NAN, false), 0.0);
+        assert_eq!(p.motion_blur_px(0.0, false), 0.0);
+        assert!(zoom_about(10.0, 50.0, 0.0, 1.0).is_finite());
+        assert!(zoom_about(10.0, 50.0, 1.0, f64::NAN).is_finite());
+
+        let mut vp = Viewport::new();
+        assert_eq!(vp.want(0, 600.0, 0.0), None);
+        assert_eq!(vp.want(0, f64::NAN, 1.0), None);
+        assert_eq!(vp.want(i64::MAX - 10, 600.0, 1.0).unwrap().range.end, i64::MAX);
+        assert_eq!(vp.placeholders(i64::MAX - 5, 100), vec![DocRange::new(i64::MAX - 5, i64::MAX)]);
+        let _ = kept_doc_range(DocRange::new(i64::MIN, i64::MAX), i64::MAX);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_doc_range_len_no_overflow() {
+        let start: i64 = kani::any();
+        let end: i64 = kani::any();
+        let r = DocRange::new(start, end);
+        assert!(r.end >= r.start);
+        assert!(r.len() >= 0);
+    }
+
+    #[kani::proof]
+    fn verify_kept_doc_range_contains_inner() {
+        let start: i64 = kani::any();
+        let end: i64 = kani::any();
+        let prefetch: i64 = kani::any();
+        let r = DocRange::new(start, end);
+        let kept = kept_doc_range(r, prefetch);
+        assert!(kept.start <= r.start);
+        assert!(kept.end >= r.end);
+    }
+
+    #[kani::proof]
+    fn verify_checked_doc_height_non_negative() {
+        let vh_i: i32 = kani::any();
+        let zoom_i: i16 = kani::any();
+        let vh = f64::from(vh_i);
+        let zoom = f64::from(zoom_i) * 0.25;
+        if let Some(h) = checked_doc_height(vh, zoom) {
+            assert!(h >= 0);
+        }
     }
 }

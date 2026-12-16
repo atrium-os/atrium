@@ -1632,7 +1632,17 @@ pub struct Function {
     pub body: Region,
 }
 
+/// Look up `v` in a flat value-type table, returning `None` if out of range.
+pub(crate) fn checked_ty_in(types: &[Ty], v: ValueId) -> Option<Ty> {
+    types.get(v.0 as usize).copied()
+}
+
 impl Function {
+    /// Type of a value, or `None` if `v` is out of range.
+    pub fn checked_ty(&self, v: ValueId) -> Option<Ty> {
+        checked_ty_in(&self.types, v)
+    }
+
     /// Type of a value.
     pub fn ty(&self, v: ValueId) -> Ty {
         self.types[v.0 as usize]

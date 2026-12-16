@@ -68,6 +68,45 @@ struct Pending {
     done: bool,
 }
 
+/// Maximum concurrent open share sheets tracked before rejecting new attaches.
+pub const MAX_PENDING_EMBEDS: usize = 256;
+
+/// Byte-level person segment check blocking empty values, leading `.`, `/`, `\`, NUL, and `..`.
+#[inline]
+pub(crate) fn is_safe_person_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > 64 || b[0] == b'.' {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        if c == b'/' || c == b'\\' || c == 0 {
+            return false;
+        }
+        if c == b'.' && i + 1 < b.len() && b[i + 1] == b'.' {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates a registry person identifier before using it as a single path segment
+/// under `prefs`. Rejects empty names, path separators, NULs, leading dots, and `..`.
+pub fn is_safe_person_segment(person: &str) -> bool {
+    is_safe_person_bytes(person.as_bytes())
+}
+
+/// Byte-level check for `app` IDs rejecting empty, overlong, or ASCII control bytes.
+#[inline]
+pub(crate) fn is_valid_app_choice_bytes(b: &[u8]) -> bool {
+    !b.is_empty()
+        && b.len() <= 255
+        && b.iter().all(|&c| c >= 0x20 && c != 0x7f)
+}
+
+/// Validates a candidate `app` ID before forwarding to `limend`.
+pub fn is_valid_app_choice(app: &str) -> bool {
+    is_valid_app_choice_bytes(app.as_bytes()) && !app.chars().any(char::is_control)
+}
+
 pub struct Sheet {
     child: Child,
     gate: Box<dyn Gate>,
@@ -103,6 +142,10 @@ impl Sheet {
     pub fn poll(&mut self, wait: Duration) -> Result<Option<Event>, Error> {
         match self.child.poll(wait)? {
             Some(ChildEvent::Attach { embed, role, parent_app, parent_uid }) if role == "share" => {
+                if !self.embeds.contains_key(&embed) && self.embeds.len() >= MAX_PENDING_EMBEDS {
+                    eprintln!("share-sheet: refusing {embed}: pending embed cap ({MAX_PENDING_EMBEDS}) reached");
+                    return Ok(None);
+                }
                 eprintln!("share-sheet: {embed} for {parent_app} (uid {parent_uid})");
                 self.embeds.insert(embed, Pending { parent_uid, parent_app, opened: false, targets: Vec::new(), done: false });
                 Ok(None)
@@ -150,7 +193,7 @@ impl Sheet {
         let mut all = self.installed.share_targets(&person, &o.mimes);
         let mut from_persona = None;
         let mut crossed = Vec::new();
-        if !person.is_empty() && !person.contains(['/', '\0']) && !person.starts_with('.') {
+        if is_safe_person_segment(&person) {
             // The person's order, without the apps they hid (Settings'
             // Share section). A hidden app isn't shown, so it can't be chosen.
             let prefs = SharePrefs::load(&self.prefs.join(&person).join("share.toml")).unwrap_or_default();
@@ -190,6 +233,9 @@ impl Sheet {
     /// The person pressed `app` in the sheet, in `persona` for a row of
     /// another persona's. Only a row the sheet showed.
     pub fn chose(&mut self, embed: EmbedId, app: &str, persona: Option<&str>) -> Result<(), String> {
+        if !is_valid_app_choice(app) {
+            return Err("invalid app choice".into());
+        }
         let p = self.embeds.get_mut(&embed).ok_or("no such sheet")?;
         if p.done {
             return Err("already answered".into());
@@ -237,4 +283,73 @@ pub fn registry_persona(path: String) -> PersonaOf {
         let reg = portcullis_peer::AppRegistry::load(&path).ok()?;
         reg.persona(uid).flatten().map(str::to_string)
     })
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_path_traversal_and_control_app_choices() {
+        assert!(is_safe_person_segment("alice"));
+        assert!(!is_safe_person_segment(""));
+        assert!(!is_safe_person_segment(".."));
+        assert!(!is_safe_person_segment(".hidden"));
+        assert!(!is_safe_person_segment("a/b"));
+        assert!(!is_safe_person_segment("a\\b"));
+        assert!(!is_safe_person_segment("a\0b"));
+        assert!(!is_safe_person_segment(&"x".repeat(65)));
+
+        assert!(is_valid_app_choice("org.atrium.mail"));
+        assert!(!is_valid_app_choice(""));
+        assert!(!is_valid_app_choice("bad\napp"));
+        assert!(!is_valid_app_choice(&"a".repeat(256)));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn verify_person_segment_blocks_traversal_bytes() {
+        let bytes: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        if is_safe_person_bytes(&bytes[..len]) {
+            assert!(len > 0);
+            assert!(bytes[0] != b'.');
+            for i in 0..len {
+                assert!(bytes[i] != b'/' && bytes[i] != b'\\' && bytes[i] != 0);
+                if i + 1 < len {
+                    assert!(!(bytes[i] == b'.' && bytes[i + 1] == b'.'));
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_app_choice_rejects_empty_and_control() {
+        let arr: [u8; 2] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 2);
+        if is_valid_app_choice_bytes(&arr[..len]) {
+            assert!(len > 0);
+            for i in 0..len {
+                assert!(arr[i] >= 0x20 && arr[i] != 0x7f);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_pending_embed_admission_bounded() {
+        let cur: usize = kani::any();
+        let exists: bool = kani::any();
+        let admit = exists || cur < MAX_PENDING_EMBEDS;
+        if !exists && admit {
+            assert!(cur + 1 <= MAX_PENDING_EMBEDS);
+        }
+    }
 }

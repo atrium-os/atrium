@@ -131,10 +131,10 @@ SEEN_LIST=""
 
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 396
+    gate_begin kani 428
 else
     RUN_VAAHANA=1
-    gate_begin kani 398
+    gate_begin kani 430
 fi
 
 WORK=""
@@ -1340,6 +1340,102 @@ run_kani_crate \
 run_kani_crate \
     "atrium-workspaces" \
     "$ROOT/atrium-workspaces/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-gir" \
+    "$ROOT/atrium-gir/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-rdna4" \
+    "$ROOT/atrium-rdna4/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "fresco-vulkan" \
+    "$ROOT/fresco-vulkan/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "pergola" \
+    "$ROOT/pergola/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-chrome" \
+    "$ROOT/atrium-chrome/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "forum-shelf" \
+    "$ROOT/forum-shelf/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "prelum-sheet" \
+    "$ROOT/prelum-sheet/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "opifex-sheet" \
+    "$ROOT/opifex-sheet/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "share-sheet" \
+    "$ROOT/share-sheet/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "sigillum-ui" \
+    "$ROOT/sigillum/sigillum-ui/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "arca-ui" \
+    "$ROOT/arca/arca-ui/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "curia" \
+    "$ROOT/curia/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-oobe" \
+    "$ROOT/atrium-oobe/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-calendar" \
+    "$ROOT/atrium-calendar/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-install-tui" \
+    "$ROOT/conditor/atrium-install-tui/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-artifex-ext" \
+    "$ROOT/sdk/atrium-artifex-ext/Cargo.toml" \
     3 \
     --lib
 

@@ -50,26 +50,55 @@ pub struct ImageData {
     pub texels: Vec<[f32; 4]>,
 }
 
+/// Checked linear texel count for a 2D image (`width * height > 0`).
+pub(crate) fn checked_image_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    width.checked_mul(height).and_then(|n| usize::try_from(n).ok())
+}
+
+/// Clamps signed coordinate `c` to `[0, extent - 1]`, or returns `None` when `extent == 0`.
+pub(crate) fn clamp_texel_coord(c: i32, extent: u32) -> Option<u32> {
+    if extent == 0 {
+        return None;
+    }
+    if c <= 0 {
+        return Some(0);
+    }
+    let u = c as u32;
+    Some(if u >= extent { extent - 1 } else { u })
+}
+
 impl ImageData {
     /// Create a 2D RGBA32F image.
     pub fn new_2d(width: u32, height: u32, texels: Vec<[f32; 4]>) -> Self {
-        assert!(width > 0 && height > 0, "ImageData::new_2d requires non-zero width and height");
-        let expected = width
-            .checked_mul(height)
-            .expect("ImageData::new_2d dimensions overflow") as usize;
+        let expected = checked_image_len(width, height)
+            .expect("ImageData::new_2d requires non-zero non-overflowing dimensions");
         assert_eq!(texels.len(), expected);
         Self { width, height, depth: 1, texels }
     }
 
     fn fetch(&self, x: i32, y: i32) -> [f32; 4] {
-        let cx = x.clamp(0, self.width as i32 - 1) as u32;
-        let cy = y.clamp(0, self.height as i32 - 1) as u32;
-        self.texels[(cy * self.width + cx) as usize]
+        let Some(cx) = clamp_texel_coord(x, self.width) else {
+            return [0.0; 4];
+        };
+        let Some(cy) = clamp_texel_coord(y, self.height) else {
+            return [0.0; 4];
+        };
+        let Some(idx) = (cy as usize).checked_mul(self.width as usize).and_then(|r| r.checked_add(cx as usize)) else {
+            return [0.0; 4];
+        };
+        self.texels.get(idx).copied().unwrap_or([0.0; 4])
     }
 
     fn store(&mut self, x: i32, y: i32, val: [f32; 4]) {
         if x >= 0 && y >= 0 && (x as u32) < self.width && (y as u32) < self.height {
-            self.texels[(y as u32 * self.width + x as u32) as usize] = val;
+            if let Some(idx) = (y as usize).checked_mul(self.width as usize).and_then(|r| r.checked_add(x as usize)) {
+                if let Some(slot) = self.texels.get_mut(idx) {
+                    *slot = val;
+                }
+            }
         }
     }
 

@@ -19,6 +19,8 @@ use zeroize::Zeroizing;
 
 /// Default request timeout for non-streaming RPCs.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard byte cap on a single interactive serial prompt line (`4 KiB`).
+pub const MAX_PROMPT_LINE_BYTES: usize = 4096;
 
 /// Typed client for `conditord`'s `CLASS_INSTALLER = 22` Unix socket.
 pub struct InstallerClient {
@@ -434,13 +436,12 @@ pub fn format_disk_list(list: &DiskList) -> String {
 pub fn read_secret_from_fd(fd: i32, max_bytes: usize) -> Result<Zeroizing<String>, String> {
     use std::io::Read;
     use std::os::fd::FromRawFd;
-    if fd < 3 {
-        return Err(format!("refusing secret fd {fd} (< 3)"));
-    }
+    let take_limit = checked_secret_fd_limit(fd, max_bytes)
+        .ok_or_else(|| format!("refusing secret fd {fd} with max_bytes={max_bytes}"))?;
     // SAFETY: Caller passes an open inherited fd >= 3; wrapping in `File` owns closing it once.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     let mut raw = Zeroizing::new(Vec::new());
-    let mut limited = (&mut file).take((max_bytes as u64).saturating_add(2));
+    let mut limited = (&mut file).take(take_limit);
     limited
         .read_to_end(&mut raw)
         .map_err(|e| format!("read secret fd {fd}: {e}"))?;
@@ -561,7 +562,7 @@ pub fn run_interactive_with_fde<R: BufRead, W: Write>(
                 if pin1.as_str() != pin2.as_str() {
                     return Err("TPM Boot PIN entries did not match".into());
                 }
-                if !(4..=64).contains(&pin1.len()) {
+                if !fde_secret_len_ok(true, pin1.len()) {
                     return Err("TPM Boot PIN must be 4..=64 bytes".into());
                 }
                 Some(FdePlan {
@@ -579,7 +580,7 @@ pub fn run_interactive_with_fde<R: BufRead, W: Write>(
                 if p1.as_str() != p2.as_str() {
                     return Err("Disk passphrase entries did not match".into());
                 }
-                if !(8..=256).contains(&p1.len()) {
+                if !fde_secret_len_ok(false, p1.len()) {
                     return Err("Disk passphrase must be 8..=256 bytes".into());
                 }
                 Some(FdePlan {
@@ -674,6 +675,29 @@ pub fn run_interactive_with_fde<R: BufRead, W: Write>(
     Ok(())
 }
 
+fn read_bounded_line<R: BufRead>(input: &mut R) -> Result<String, String> {
+    let mut raw = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let chunk = input.fill_buf().map_err(|e| e.to_string())?;
+        if chunk.is_empty() {
+            break;
+        }
+        let nl = chunk.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(chunk.len(), |i| i + 1);
+        total = total.saturating_add(take);
+        if total > MAX_PROMPT_LINE_BYTES {
+            return Err(format!("input line exceeds {MAX_PROMPT_LINE_BYTES} bytes"));
+        }
+        raw.extend_from_slice(&chunk[..take]);
+        input.consume(take);
+        if nl.is_some() {
+            break;
+        }
+    }
+    String::from_utf8(raw).map_err(|_| "input line is not valid UTF-8".to_string())
+}
+
 fn prompt_line<R: BufRead, W: Write>(
     input: &mut R,
     out: &mut W,
@@ -682,8 +706,7 @@ fn prompt_line<R: BufRead, W: Write>(
 ) -> Result<String, String> {
     write!(out, "{prompt}").map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    input.read_line(&mut line).map_err(|e| e.to_string())?;
+    let line = read_bounded_line(input)?;
     let trimmed = line.trim();
     if trimmed.is_empty() {
         Ok(default.to_string())
@@ -700,9 +723,94 @@ fn prompt_secret_line<R: BufRead, W: Write>(
     use zeroize::Zeroize;
     write!(out, "{prompt}").map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    input.read_line(&mut line).map_err(|e| e.to_string())?;
+    let mut line = read_bounded_line(input)?;
     let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
     line.zeroize();
     Ok(Zeroizing::new(trimmed))
+}
+
+#[inline]
+pub(crate) fn checked_secret_fd_limit(fd: i32, max_bytes: usize) -> Option<u64> {
+    if fd < 3 || max_bytes == 0 || max_bytes > 4096 {
+        return None;
+    }
+    Some((max_bytes as u64).saturating_add(2))
+}
+
+#[inline]
+pub(crate) fn fde_secret_len_ok(is_pin: bool, len: usize) -> bool {
+    if is_pin {
+        (4..=64).contains(&len)
+    } else {
+        (8..=256).contains(&len)
+    }
+}
+
+#[inline]
+pub(crate) fn checked_line_total(cur: usize, chunk_len: usize) -> Option<usize> {
+    let total = cur.checked_add(chunk_len)?;
+    (total <= MAX_PROMPT_LINE_BYTES).then_some(total)
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_prompt_and_secret_helpers_reject_oversize_and_invalid_fds() {
+        let ok = b"atrium\n";
+        assert_eq!(read_bounded_line(&mut &ok[..]).unwrap(), "atrium\n");
+
+        let huge = vec![b'x'; MAX_PROMPT_LINE_BYTES + 1];
+        assert!(read_bounded_line(&mut &huge[..]).is_err());
+
+        assert_eq!(checked_secret_fd_limit(2, 64), None);
+        assert_eq!(checked_secret_fd_limit(3, 0), None);
+        assert_eq!(checked_secret_fd_limit(3, 5000), None);
+        assert_eq!(checked_secret_fd_limit(3, 64), Some(66));
+
+        assert!(!fde_secret_len_ok(true, 3));
+        assert!(fde_secret_len_ok(true, 4));
+        assert!(!fde_secret_len_ok(false, 7));
+        assert!(fde_secret_len_ok(false, 8));
+        assert_eq!(checked_line_total(MAX_PROMPT_LINE_BYTES, 1), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_checked_secret_fd_limit_bounds() {
+        let fd: i32 = kani::any();
+        let max_bytes: usize = kani::any();
+        if let Some(limit) = checked_secret_fd_limit(fd, max_bytes) {
+            assert!(fd >= 3);
+            assert!(max_bytes > 0 && max_bytes <= 4096);
+            assert_eq!(limit, (max_bytes as u64) + 2);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_fde_secret_len_bounds() {
+        let is_pin: bool = kani::any();
+        let len: usize = kani::any();
+        if fde_secret_len_ok(is_pin, len) {
+            if is_pin {
+                assert!(len >= 4 && len <= 64);
+            } else {
+                assert!(len >= 8 && len <= 256);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_line_total_no_overflow() {
+        let cur: usize = kani::any();
+        let chunk: usize = kani::any();
+        if let Some(total) = checked_line_total(cur, chunk) {
+            assert!(total >= cur && total <= MAX_PROMPT_LINE_BYTES);
+        }
+    }
 }

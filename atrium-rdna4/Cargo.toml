@@ -14,3 +14,6 @@ atrium-spv-frontend = { path = "../atrium-spv-frontend" }
 atrium-gir = { path = "../atrium-gir" }
 atrium-rdna4-compiler = { path = "../atrium-rdna4-compiler" }
 atrium-rdna4-cmd = { path = "../atrium-rdna4-cmd" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -130,7 +130,8 @@ impl Sheet {
     }
 
     pub fn dest(&self) -> &Dest {
-        &self.dests[self.chosen.min(self.dests.len() - 1)]
+        let idx = checked_dest_index(self.chosen, self.dests.len()).unwrap_or(0);
+        &self.dests[idx]
     }
 
     fn same(a: &Dest, b: &Dest) -> bool {
@@ -360,8 +361,7 @@ impl Sheet {
 
     /// The preview's sheet number moves within the document.
     pub fn step(&mut self, by: i32) {
-        let n = (self.showing as i64 + by as i64).clamp(1, self.sheets.max(1) as i64);
-        self.showing = n as u32;
+        self.showing = step_sheet_index(self.showing, self.sheets, by);
     }
 
     /// The preview to show, if it came.
@@ -403,8 +403,33 @@ pub fn paper_pt(k: &str) -> Option<(u32, u32)> {
     let (d, per) = if let Some(d) = d.strip_suffix("mm") { (d, 72.0 / 25.4) } else { (d.strip_suffix("in")?, 72.0) };
     let (a, b) = d.split_once('x')?;
     let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
-    let (w, h) = ((a * per).round() as u32, (b * per).round() as u32);
-    (w > 0 && h > 0).then_some((w.min(h), w.max(h)))
+    checked_paper_pt_dims(a, b, per)
+}
+
+pub(crate) fn checked_dest_index(chosen: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        None
+    } else {
+        Some(chosen.min(len - 1))
+    }
+}
+
+pub(crate) fn step_sheet_index(showing: u32, sheets: u32, by: i32) -> u32 {
+    let max_sheet = i64::from(sheets.max(1));
+    i64::from(showing).saturating_add(i64::from(by)).clamp(1, max_sheet) as u32
+}
+
+pub(crate) fn checked_paper_pt_dims(a: f64, b: f64, per: f64) -> Option<(u32, u32)> {
+    if !a.is_finite() || !b.is_finite() || !per.is_finite() || a <= 0.0 || b <= 0.0 || per <= 0.0 {
+        return None;
+    }
+    let wf = (a * per).round();
+    let hf = (b * per).round();
+    if !wf.is_finite() || !hf.is_finite() || wf < 1.0 || hf < 1.0 || wf > 100_000.0 || hf > 100_000.0 {
+        return None;
+    }
+    let (w, h) = (wf as u32, hf as u32);
+    Some((w.min(h), w.max(h)))
 }
 
 /// "Q4 report" → "Q4 report.pdf", with nothing a file name can't hold.
@@ -566,5 +591,55 @@ mod tests {
         assert_eq!(pdf_name("Q4.pdf"), "Q4.pdf");
         assert_eq!(pdf_name("../a/b"), "ab.pdf");
         assert_eq!(pdf_name(""), "Document.pdf");
+    }
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn paper_pt_rejects_nan_negative_and_absurd_extents() {
+        assert_eq!(paper_pt("bad_NaNx10mm"), None);
+        assert_eq!(paper_pt("bad_infx10mm"), None);
+        assert_eq!(paper_pt("bad_-10x20mm"), None);
+        assert_eq!(paper_pt("bad_9999999x10mm"), None);
+        assert_eq!(checked_dest_index(5, 0), None);
+        assert_eq!(checked_dest_index(5, 3), Some(2));
+        assert_eq!(step_sheet_index(1, 0, -5), 1);
+        assert_eq!(step_sheet_index(3, 5, 100), 5);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_step_sheet_index_in_bounds() {
+        let showing: u32 = kani::any();
+        let sheets: u32 = kani::any();
+        let by: i32 = kani::any();
+        let next = step_sheet_index(showing, sheets, by);
+        assert!(next >= 1 && next <= sheets.max(1));
+    }
+
+    #[kani::proof]
+    fn verify_checked_dest_index_in_bounds() {
+        let chosen: usize = kani::any();
+        let len: usize = kani::any();
+        match checked_dest_index(chosen, len) {
+            None => { assert_eq!(len, 0); }
+            Some(idx) => { assert!(idx < len); }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_paper_pt_dims_bounded() {
+        let a: u16 = kani::any();
+        let b: u16 = kani::any();
+        if let Some((w, h)) = checked_paper_pt_dims(f64::from(a), f64::from(b), 72.0 / 25.4) {
+            assert!(w >= 1 && w <= h && h <= 100_000);
+        }
     }
 }

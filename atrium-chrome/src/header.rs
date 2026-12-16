@@ -1010,7 +1010,7 @@ impl PrimaryCta {
 
 /// Truncates `text` cleanly with an ellipsis so it fits inside `max_w`.
 pub fn truncate_to_width(text: &str, style: &TextStyle, max_w: f32) -> String {
-    if max_w <= 0.0 || text.is_empty() {
+    if !max_w.is_finite() || max_w <= 0.0 || text.is_empty() {
         return String::new();
     }
     if Node::measure_text(text, style).w <= max_w {

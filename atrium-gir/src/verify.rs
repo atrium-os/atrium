@@ -57,8 +57,10 @@ impl<'a> V<'a> {
             return err(format!("{what}: {} values for {} slots", a.len(), b.len()));
         }
         for (x, y) in a.iter().zip(b) {
-            if self.f.ty(*x) != self.f.ty(*y) {
-                return err(format!("{what}: {x} is {} but slot {y} is {}", self.f.ty(*x), self.f.ty(*y)));
+            let tx = self.f.checked_ty(*x).ok_or_else(|| VerifyError(format!("{what}: {x} has no type")))?;
+            let ty = self.f.checked_ty(*y).ok_or_else(|| VerifyError(format!("{what}: {y} has no type")))?;
+            if tx != ty {
+                return err(format!("{what}: {x} is {tx} but slot {y} is {ty}"));
             }
         }
         Ok(())
@@ -90,6 +92,11 @@ impl<'a> V<'a> {
                             None => return err("break outside a loop".into()),
                         },
                         _ => {}
+                    }
+                    if let Some(v) = inst.result {
+                        if self.f.checked_ty(v).is_none() {
+                            return err(format!("{v} has no type"));
+                        }
                     }
                     self.check_types(inst)?;
                     if let Some(v) = inst.result {
@@ -643,4 +650,109 @@ pub fn verify(f: &Function) -> Result<(), VerifyError> {
     }
     let mut v = V { f, defined: HashSet::new(), scopes: vec![], loops: vec![] };
     v.region(&f.body, Ctx::Plain)
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+    use crate::interp::{checked_image_len, clamp_texel_coord, ImageData};
+
+    fn blank_fn(types: Vec<Ty>, body: Region) -> Function {
+        Function {
+            name: "test".into(),
+            stage: Stage::Compute,
+            local_size: [1, 1, 1],
+            buffers: vec![],
+            privates: vec![],
+            workgroup_bytes: 0,
+            push_bytes: 0,
+            inputs: vec![],
+            outputs: vec![],
+            descriptor_arrays: vec![],
+            ray_query_arrays: vec![],
+            types,
+            incoming_ray_payload: None,
+            incoming_callable_data: None,
+            has_explicit_rt_storage_classes: false,
+            body,
+        }
+    }
+
+    #[test]
+    fn verify_rejects_out_of_bounds_result_and_loop_param_without_panic() {
+        let f_bad_res = blank_fn(
+            vec![],
+            vec![Node::Inst(Inst {
+                result: Some(ValueId(99)),
+                op: Op::Const(0),
+            })],
+        );
+        assert!(verify(&f_bad_res).is_err());
+
+        let f_bad_loop = blank_fn(
+            vec![Ty::I32],
+            vec![
+                Node::Inst(Inst { result: Some(ValueId(0)), op: Op::Const(0) }),
+                Node::Loop {
+                    inits: vec![ValueId(0)],
+                    params: vec![ValueId(50)],
+                    body: vec![],
+                    results: vec![],
+                },
+            ],
+        );
+        assert!(verify(&f_bad_loop).is_err());
+    }
+
+    #[test]
+    fn image_helpers_reject_zero_and_overflow_and_clamp_safely() {
+        assert_eq!(checked_image_len(0, 4), None);
+        assert_eq!(checked_image_len(4, 0), None);
+        assert_eq!(checked_image_len(u32::MAX, 2), None);
+        assert_eq!(checked_image_len(8, 4), Some(32));
+
+        assert_eq!(clamp_texel_coord(0, 0), None);
+        assert_eq!(clamp_texel_coord(-5, 4), Some(0));
+        assert_eq!(clamp_texel_coord(10, 4), Some(3));
+        assert_eq!(clamp_texel_coord(i32::MAX, u32::MAX), Some(i32::MAX as u32));
+
+        let empty = ImageData { width: 0, height: 0, depth: 1, texels: vec![] };
+        let _ = empty;
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::interp::{checked_image_len, clamp_texel_coord};
+
+    #[kani::proof]
+    fn verify_checked_ty_bounds() {
+        let types = [Ty::I32, Ty::F32, Ty::BOOL, Ty::I64];
+        let count: usize = kani::any();
+        kani::assume(count <= types.len());
+        let idx: u32 = kani::any();
+        let res = crate::checked_ty_in(&types[..count], ValueId(idx));
+        assert_eq!(res.is_some(), (idx as usize) < count);
+    }
+
+    #[kani::proof]
+    fn verify_checked_image_len_no_overflow() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        if let Some(len) = checked_image_len(w, h) {
+            assert!(w > 0 && h > 0);
+            assert_eq!(len as u64, u64::from(w) * u64::from(h));
+        }
+    }
+
+    #[kani::proof]
+    fn verify_clamp_texel_coord_in_bounds() {
+        let c: i32 = kani::any();
+        let ext: u32 = kani::any();
+        match clamp_texel_coord(c, ext) {
+            None => { assert_eq!(ext, 0); }
+            Some(v) => { assert!(v < ext); }
+        }
+    }
 }

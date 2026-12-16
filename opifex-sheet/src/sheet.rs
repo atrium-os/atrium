@@ -132,7 +132,7 @@ impl Sheet {
 
     /// Index of `Row::NotNow` in [`Sheet::rows`] (always the default focus).
     pub fn not_now_index(&self) -> usize {
-        self.rows().len() - 1
+        self.rows().len().saturating_sub(1)
     }
 
     /// The sanitized source provenance line shown for a release, if applicable.
@@ -189,12 +189,12 @@ impl Sheet {
     pub fn lines(&self) -> Vec<(String, Tone)> {
         let lines = self.body();
         if self.app.runtime_updates.is_empty() { return lines; }
-        let start = self.page * Self::PAGE_LINES;
+        let start = page_start_index(self.page, Self::PAGE_LINES);
         lines.into_iter().skip(start).take(Self::PAGE_LINES).collect()
     }
 
     fn more(&self) -> bool {
-        !self.app.runtime_updates.is_empty() && (self.page + 1) * Self::PAGE_LINES < self.body().len()
+        !self.app.runtime_updates.is_empty() && page_has_more(self.page, Self::PAGE_LINES, self.body().len())
     }
 
     fn body(&self) -> Vec<(String, Tone)> {
@@ -333,14 +333,14 @@ impl Sheet {
     pub fn key(&mut self, k: Key, token: [u8; 16]) -> Do {
         let rows = self.rows();
         let n = rows.len();
-        let cur = self.focus.min(n - 1);
+        let cur = if n == 0 { 0 } else { self.focus.min(n - 1) };
         match k {
             Key::Up => {
-                self.focus = (cur + n - 1) % n;
+                self.focus = step_row_focus(cur, n, false);
                 Do::Redraw
             }
             Key::Down | Key::Tab => {
-                self.focus = (cur + 1) % n;
+                self.focus = step_row_focus(cur, n, true);
                 Do::Redraw
             }
             // frescod counts a key for PROMPT only if it is Enter.
@@ -349,6 +349,31 @@ impl Sheet {
             Key::Escape => Do::Done(Outcome::NotNow),
             Key::Space | Key::Other => Do::Nothing,
         }
+    }
+}
+
+#[inline]
+pub(crate) fn page_start_index(page: usize, page_lines: usize) -> usize {
+    page.saturating_mul(page_lines)
+}
+
+#[inline]
+pub(crate) fn page_has_more(page: usize, page_lines: usize, total_lines: usize) -> bool {
+    page.saturating_add(1).saturating_mul(page_lines) < total_lines
+}
+
+#[inline]
+pub(crate) fn step_row_focus(cur: usize, len: usize, down: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let clamped = cur.min(len - 1);
+    if down {
+        if clamped + 1 >= len { 0 } else { clamped + 1 }
+    } else if clamped == 0 {
+        len - 1
+    } else {
+        clamped - 1
     }
 }
 
@@ -669,5 +694,59 @@ mod tests {
         // On the final page, RebuildFromSource requires Spend and then returns RebuildFromSource.
         assert_eq!(sheet.press(1, [8; 16]), Do::Spend { token: [8; 16] });
         assert_eq!(sheet.spent(true), Do::Done(Outcome::RebuildFromSource));
+    }
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn page_and_focus_helpers_resist_overflow_and_zero_len() {
+        assert_eq!(page_start_index(usize::MAX, 10), usize::MAX);
+        assert!(!page_has_more(usize::MAX, 10, 100));
+        assert!(page_has_more(0, 10, 11));
+        assert_eq!(step_row_focus(0, 0, true), 0);
+        assert_eq!(step_row_focus(usize::MAX, 3, true), 0);
+        assert_eq!(step_row_focus(0, 3, false), 2);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_step_row_focus_in_bounds() {
+        let cur: usize = kani::any();
+        let len: usize = kani::any();
+        let down: bool = kani::any();
+        let next = step_row_focus(cur, len, down);
+        if len == 0 {
+            assert_eq!(next, 0);
+        } else {
+            assert!(next < len);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_page_start_monotone_and_safe() {
+        let page: u16 = kani::any();
+        let pl: u8 = kani::any();
+        kani::assume(pl > 0 && pl <= 64);
+        let start = page_start_index(page as usize, pl as usize);
+        assert_eq!(start, (page as usize) * (pl as usize));
+    }
+
+    #[kani::proof]
+    fn verify_page_has_more_implies_nonempty_tail() {
+        let page: u16 = kani::any();
+        let pl: u8 = kani::any();
+        let total: u16 = kani::any();
+        kani::assume(pl > 0 && pl <= 64);
+        if page_has_more(page as usize, pl as usize, total as usize) {
+            let start = page_start_index(page as usize, pl as usize);
+            assert!(start < total as usize);
+        }
     }
 }

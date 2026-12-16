@@ -37,3 +37,6 @@ sigillum-proto = { path = "../sigillum/sigillum-proto" }
 [dev-dependencies]
 fresco-scene-server = { path = "../fresco-scene-server" }
 aqueduct = { path = "../aqueduct" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

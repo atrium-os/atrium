@@ -32,4 +32,7 @@ aqueduct = { path = "../aqueduct" }
 postcard = { version = "1", features = ["use-std"] }
 libc = "0.2"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [workspace]

@@ -137,14 +137,8 @@ impl Kernel {
     /// `waves` bytes), required when the kernel spills.
     pub fn dispatch_with(&self, code_va: u64, buffers: &[((u32, u32), u64)], push_va: Option<u64>, groups: [u32; 3], scratch: Option<(u64, u32)>) -> Result<Dispatch, Error> {
         let wave_bytes = self.scratch_wave_bytes();
-        let scratch = match (wave_bytes, scratch) {
-            (0, _) => None,
-            (_, Some((va, waves))) => Some(Scratch { va, wave_bytes, waves }),
-            (_, None) => return Err(Error::Binding(format!("kernel spills ({} dwords per lane) but no scratch ring was given", self.bin.scratch_dwords))),
-        };
-        if code_va % CODE_ALIGN != 0 {
-            return Err(Error::Binding(format!("code address {code_va:#x} is not {CODE_ALIGN}-byte aligned")));
-        }
+        let scratch = validate_scratch_ring(wave_bytes, scratch, self.bin.scratch_dwords)?;
+        validate_code_span(code_va, self.bin.code.len())?;
         let mut user = vec![];
         for b in &self.bin.abi.buffers {
             let va = buffers.iter().find(|(k, _)| k == b).map(|(_, va)| *va).ok_or_else(|| Error::Binding(format!("no address for buffer (set {}, binding {})", b.0, b.1)))?;
@@ -180,8 +174,154 @@ impl Kernel {
     /// Like [`Kernel::record`], for workgroup ids `start .. start + groups`
     /// of a larger grid (COMPUTE_START_X/Y/Z).
     pub fn record_at(&self, ib: &mut Blob, code_va: u64, buffers: &[((u32, u32), u64)], push_va: Option<u64>, start: [u32; 3], groups: [u32; 3]) -> Result<(), Error> {
+        validate_grid_range(start, groups)?;
         let d = self.dispatch(code_va, buffers, push_va, groups)?;
         atrium_rdna4_cmd::emit_dispatch_at(ib, &d, start);
         Ok(())
+    }
+}
+
+/// Pure check that a compiled shader binary fits in the GPU VA space at a
+/// [`CODE_ALIGN`]-aligned `code_va` without `u64` wraparound.
+#[inline]
+pub(crate) fn code_span_ok(code_va: u64, code_dwords: usize) -> bool {
+    if code_va % CODE_ALIGN != 0 {
+        return false;
+    }
+    let Some(code_bytes) = u64::try_from(code_dwords).ok().and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    code_va.checked_add(code_bytes).is_some()
+}
+
+/// Validates that a compiled shader binary fits in the GPU virtual address
+/// space at a [`CODE_ALIGN`]-aligned `code_va`.
+pub(crate) fn validate_code_span(code_va: u64, code_dwords: usize) -> Result<(), Error> {
+    if !code_span_ok(code_va, code_dwords) {
+        if code_va % CODE_ALIGN != 0 {
+            return Err(Error::Binding(format!("code address {code_va:#x} is not {CODE_ALIGN}-byte aligned")));
+        }
+        return Err(Error::Binding(format!("code range {code_va:#x} + {} dwords overflows GPU address space", code_dwords)));
+    }
+    Ok(())
+}
+
+/// Pure check returning a bounded [`Scratch`] config when `wave_bytes > 0`,
+/// or `None` when no scratch is needed or inputs are misaligned/zero/overflowing.
+#[inline]
+pub(crate) fn checked_scratch_ring(wave_bytes: u32, va: u64, waves: u32) -> Option<Scratch> {
+    if wave_bytes == 0 || va % CODE_ALIGN != 0 || waves == 0 {
+        return None;
+    }
+    let total = u64::from(wave_bytes).checked_mul(u64::from(waves))?;
+    va.checked_add(total)?;
+    Some(Scratch { va, wave_bytes, waves })
+}
+
+/// Validates a spill scratch ring `(va, waves)` when `wave_bytes > 0`.
+pub(crate) fn validate_scratch_ring(
+    wave_bytes: u32,
+    scratch: Option<(u64, u32)>,
+    scratch_dwords: u32,
+) -> Result<Option<Scratch>, Error> {
+    if wave_bytes == 0 {
+        return Ok(None);
+    }
+    let Some((va, waves)) = scratch else {
+        return Err(Error::Binding(format!(
+            "kernel spills ({scratch_dwords} dwords per lane) but no scratch ring was given"
+        )));
+    };
+    checked_scratch_ring(wave_bytes, va, waves)
+        .map(Some)
+        .ok_or_else(|| {
+            Error::Binding(format!(
+                "invalid scratch ring (va={va:#x}, wave_bytes={wave_bytes}, waves={waves})"
+            ))
+        })
+}
+
+/// Pure check that `start[i] + groups[i]` does not wrap `u32` on any axis.
+#[inline]
+pub(crate) fn grid_range_ok(start: [u32; 3], groups: [u32; 3]) -> bool {
+    start[0].checked_add(groups[0]).is_some()
+        && start[1].checked_add(groups[1]).is_some()
+        && start[2].checked_add(groups[2]).is_some()
+}
+
+/// Validates that `start[i] + groups[i]` does not wrap `u32` on any axis.
+pub(crate) fn validate_grid_range(start: [u32; 3], groups: [u32; 3]) -> Result<(), Error> {
+    if !grid_range_ok(start, groups) {
+        return Err(Error::Binding(format!(
+            "workgroup range start={start:?} + groups={groups:?} overflows u32"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn validates_code_span_alignment_and_va_overflow() {
+        assert!(validate_code_span(0x1000, 16).is_ok());
+        assert!(validate_code_span(0x1004, 16).is_err());
+        assert!(validate_code_span(u64::MAX - 255, 1024).is_err());
+    }
+
+    #[test]
+    fn validates_scratch_ring_alignment_waves_and_overflow() {
+        assert_eq!(validate_scratch_ring(0, None, 0).unwrap(), None);
+        assert!(validate_scratch_ring(1024, None, 4).is_err());
+        assert!(validate_scratch_ring(1024, Some((0x1004, 4)), 4).is_err());
+        assert!(validate_scratch_ring(1024, Some((0x1000, 0)), 4).is_err());
+        assert!(validate_scratch_ring(1024 * 1024, Some((u64::MAX - 255, 1024)), 4).is_err());
+        assert!(validate_scratch_ring(1024, Some((0x2000, 32)), 4).unwrap().is_some());
+    }
+
+    #[test]
+    fn validates_grid_range_without_u32_wrap() {
+        assert!(validate_grid_range([10, 20, 30], [5, 5, 5]).is_ok());
+        assert!(validate_grid_range([u32::MAX, 0, 0], [1, 0, 0]).is_err());
+        assert!(validate_grid_range([0, u32::MAX - 2, 0], [0, 3, 0]).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_code_span_soundness() {
+        let va: u64 = kani::any();
+        let dwords: u32 = kani::any();
+        if code_span_ok(va, dwords as usize) {
+            assert!(va % CODE_ALIGN == 0);
+            assert!(va.checked_add(u64::from(dwords) * 4).is_some());
+        }
+    }
+
+    #[kani::proof]
+    fn verify_scratch_ring_soundness() {
+        let wave_bytes: u32 = kani::any();
+        let va: u64 = kani::any();
+        let waves: u32 = kani::any();
+        if let Some(s) = checked_scratch_ring(wave_bytes, va, waves) {
+            assert!(s.wave_bytes > 0);
+            assert!(s.waves > 0);
+            assert!(s.va % CODE_ALIGN == 0);
+            let total = u64::from(s.wave_bytes).checked_mul(u64::from(s.waves)).unwrap();
+            assert!(s.va.checked_add(total).is_some());
+        }
+    }
+
+    #[kani::proof]
+    fn verify_grid_range_no_overflow() {
+        let sx: u32 = kani::any();
+        let gx: u32 = kani::any();
+        if grid_range_ok([sx, 0, 0], [gx, 0, 0]) {
+            assert!(sx.checked_add(gx).is_some());
+        }
     }
 }

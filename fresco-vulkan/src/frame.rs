@@ -96,6 +96,35 @@ struct SceneHeader {
 const SCENE_HEADER_BYTES: vk::DeviceSize =
     std::mem::size_of::<SceneHeader>() as vk::DeviceSize;
 
+pub(crate) fn checked_op_buffer_sizes(
+    max_instances:  u32,
+    node_bytes:     vk::DeviceSize,
+    instance_bytes: vk::DeviceSize,
+) -> Option<(vk::DeviceSize, vk::DeviceSize)> {
+    if max_instances == 0 || node_bytes == 0 || instance_bytes == 0 {
+        return None;
+    }
+    let count = vk::DeviceSize::from(max_instances);
+    let scene_payload = node_bytes.checked_mul(count)?;
+    let scene_size = SCENE_HEADER_BYTES.checked_add(scene_payload)?;
+    let instance_size = instance_bytes.checked_mul(count)?;
+    Some((scene_size, instance_size))
+}
+
+pub(crate) fn checked_glyph_slot_sizes(
+    max_instances: u32,
+) -> Option<(vk::DeviceSize, vk::DeviceSize, vk::DeviceSize)> {
+    if max_instances == 0 {
+        return None;
+    }
+    let count = vk::DeviceSize::from(max_instances);
+    let node_bytes = vk::DeviceSize::from(std::mem::size_of::<GlyphRunNode>() as u64);
+    let scene_size = SCENE_HEADER_BYTES.checked_add(node_bytes.checked_mul(count)?)?;
+    let glyphs_size = GLYPH_INSTANCE_BYTES.checked_mul(count)?;
+    let instance_size = 48u64.checked_mul(count)?;
+    Some((scene_size, glyphs_size, instance_size))
+}
+
 fn node_size_for(kind: OpKind) -> vk::DeviceSize {
     match kind {
         OpKind::Rect     => std::mem::size_of::<SceneNode>()    as vk::DeviceSize,
@@ -303,10 +332,9 @@ impl OpFrameResources {
 
         let node_bytes     = node_size_for(kind);
         let instance_bytes = instance_size_for(kind);
-        let scene_size: vk::DeviceSize =
-            SCENE_HEADER_BYTES + node_bytes * max_instances as vk::DeviceSize;
-        let instance_size: vk::DeviceSize =
-            instance_bytes * max_instances as vk::DeviceSize;
+        let (scene_size, instance_size) =
+            checked_op_buffer_sizes(max_instances, node_bytes, instance_bytes)
+                .ok_or_else(|| anyhow!("invalid op buffer dimensions for max_instances={max_instances}"))?;
         let counter_size: vk::DeviceSize = 4;
 
         let (scene_buf, scene_mem) = create_buffer(
@@ -679,13 +707,8 @@ impl OpFrameResources {
             .ok_or_else(|| anyhow!("GlyphRun op missing sampler"))?;
 
         let max_instances = self.max_instances;
-        let scene_size: vk::DeviceSize = SCENE_HEADER_BYTES
-            + std::mem::size_of::<GlyphRunNode>() as vk::DeviceSize
-              * max_instances as vk::DeviceSize;
-        let glyphs_size: vk::DeviceSize = GLYPH_INSTANCE_BYTES
-            * max_instances as vk::DeviceSize;
-        let instance_size: vk::DeviceSize = 48
-            * max_instances as vk::DeviceSize;
+        let (scene_size, glyphs_size, instance_size) = checked_glyph_slot_sizes(max_instances)
+            .ok_or_else(|| anyhow!("invalid glyph slot dimensions for max_instances={max_instances}"))?;
         let counter_size: vk::DeviceSize = 4;
 
         let (scene_buf, scene_mem) = create_buffer(

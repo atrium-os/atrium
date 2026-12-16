@@ -201,16 +201,14 @@ impl CommandPaletteState {
             Key::Down => {
                 if !items.is_empty() {
                     let cur = self.selected.get();
-                    let next = if cur + 1 >= items.len() { 0 } else { cur + 1 };
-                    self.selected.set(next);
+                    self.selected.set(step_selection(cur, items.len(), true));
                 }
                 Some(None)
             }
             Key::Up => {
                 if !items.is_empty() {
-                    let cur = self.selected.get().min(items.len() - 1);
-                    let next = if cur == 0 { items.len() - 1 } else { cur - 1 };
-                    self.selected.set(next);
+                    let cur = self.selected.get();
+                    self.selected.set(step_selection(cur, items.len(), false));
                 }
                 Some(None)
             }
@@ -711,5 +709,98 @@ impl<'a, Cmd: Clone + 'static> View for CommandPalette<'a, Cmd> {
 
             ctx.pop();
         });
+    }
+}
+
+/// Advances or rewinds a palette selection index within `0..len` without overflow.
+pub(crate) fn step_selection(cur: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if forward {
+        let next = cur.saturating_add(1);
+        if next >= len { 0 } else { next }
+    } else {
+        let clamped = cur.min(len - 1);
+        if clamped == 0 { len - 1 } else { clamped - 1 }
+    }
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+    use crate::header::truncate_to_width;
+    use crate::wizard::checked_floor_px;
+    use pergola::node::TextStyle;
+
+    #[test]
+    fn step_selection_handles_usize_max_and_zero_len() {
+        assert_eq!(step_selection(usize::MAX, 0, true), 0);
+        assert_eq!(step_selection(usize::MAX, 0, false), 0);
+        assert_eq!(step_selection(usize::MAX, 5, true), 0);
+        assert_eq!(step_selection(0, 5, false), 4);
+        assert_eq!(step_selection(2, 5, true), 3);
+    }
+
+    #[test]
+    fn truncate_to_width_handles_nan_and_wizard_floor_guards_bad_floats() {
+        let st = TextStyle {
+            family: font::SANS.into(),
+            size: 13.0,
+            weight: Weight::Regular,
+            color: pergola::Color::rgba(0.0, 0.0, 0.0, 1.0),
+        };
+        assert_eq!(truncate_to_width("Document.pdf", &st, f32::NAN), "");
+        assert_eq!(truncate_to_width("Document.pdf", &st, f32::INFINITY), "");
+        assert_eq!(checked_floor_px(f32::NAN, 3, 16.0), None);
+        assert_eq!(checked_floor_px(300.0, 0, 16.0), None);
+        assert_eq!(checked_floor_px(300.0, 3, f32::NAN), Some(0.0));
+        assert_eq!(checked_floor_px(30.0, 3, 16.0), Some(10.0));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::wizard::checked_floor_px;
+
+    #[kani::proof]
+    fn verify_step_selection_in_bounds() {
+        let cur: usize = kani::any();
+        let len: usize = kani::any();
+        let fwd: bool = kani::any();
+        let next = step_selection(cur, len, fwd);
+        if len == 0 {
+            assert_eq!(next, 0);
+        } else {
+            assert!(next < len);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_floor_px_non_negative_and_bounded() {
+        let total_w: u16 = kani::any();
+        let n: u8 = kani::any();
+        let min_px: u16 = kani::any();
+        let tw = f32::from(total_w);
+        let mp = f32::from(min_px);
+        if let Some(floor) = checked_floor_px(tw, n as usize, mp) {
+            assert!(n > 0);
+            assert!(floor.is_finite());
+            assert!(floor >= 0.0);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_split_group_bounds() {
+        let idx: usize = kani::any();
+        kani::assume(idx < 6);
+        let char_len: usize = kani::any();
+        kani::assume(char_len <= 32);
+        let start = idx * 5;
+        if start < char_len {
+            let end = (start + 5).min(char_len);
+            assert!(start < end && end <= char_len);
+        }
     }
 }

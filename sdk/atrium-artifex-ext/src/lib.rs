@@ -287,6 +287,19 @@ impl<C: Channel> Plugin<C> {
     }
 }
 
+#[inline]
+pub(crate) fn is_safe_rel_path_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b[0] == b'/' {
+        return false;
+    }
+    for &c in b {
+        if c == 0 || c == b'\\' {
+            return false;
+        }
+    }
+    true
+}
+
 /// The path in the workspace an `artifex:///` URI names, or `None` for
 /// any other URI or a path that climbs (`..`).
 pub fn path_of(uri: &str) -> Option<String> {
@@ -304,8 +317,11 @@ pub fn path_of(uri: &str) -> Option<String> {
             i += 1;
         }
     }
+    if !is_safe_rel_path_bytes(&out) {
+        return None;
+    }
     let s = String::from_utf8(out).ok()?;
-    if s.split('/').any(|c| c == ".." || c == ".") || s.contains('\0') {
+    if s.split('/').any(|c| c == ".." || c == ".") {
         return None;
     }
     Some(s)
@@ -422,28 +438,52 @@ pub struct Framer {
     buf: Vec<u8>,
 }
 
+pub const MAX_HEADER_BYTES: usize = 8192;
+pub const MAX_FRAMER_BUF: usize = MAX_HEADER_BYTES + 4 + ext::MAX_LSP;
+
+#[inline]
+pub(crate) fn checked_frame_total(head_end: usize, content_len: usize) -> Option<usize> {
+    if head_end > MAX_HEADER_BYTES || content_len > ext::MAX_LSP {
+        return None;
+    }
+    head_end.checked_add(4)?.checked_add(content_len)
+}
+
+#[inline]
+pub(crate) fn framer_can_buffer(cur_len: usize, incoming_len: usize) -> bool {
+    cur_len
+        .checked_add(incoming_len)
+        .is_some_and(|total| total <= MAX_FRAMER_BUF)
+}
+
 impl Framer {
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Value>, String> {
+        if !framer_can_buffer(self.buf.len(), bytes.len()) {
+            self.buf.clear();
+            return Err("framer buffer exceeded maximum frame size".into());
+        }
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
         loop {
             let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                if self.buf.len() > 8192 {
+                if self.buf.len() > MAX_HEADER_BYTES {
                     return Err("header too long".into());
                 }
                 return Ok(out);
             };
+            if end > MAX_HEADER_BYTES {
+                return Err("header too long".into());
+            }
             let head = std::str::from_utf8(&self.buf[..end]).map_err(|_| "header not UTF-8")?;
             let len = head.split("\r\n").filter_map(|l| l.split_once(':'))
                 .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
                 .and_then(|(_, v)| v.trim().parse::<usize>().ok()).ok_or("no Content-Length")?;
-            if len > ext::MAX_LSP {
-                return Err(format!("a message of {len} bytes"));
-            }
-            if self.buf.len() < end + 4 + len {
+            let total = checked_frame_total(end, len)
+                .ok_or_else(|| format!("a message of {len} bytes"))?;
+            if self.buf.len() < total {
                 return Ok(out);
             }
-            let body: Vec<u8> = self.buf.drain(..end + 4 + len).skip(end + 4).collect();
+            let body: Vec<u8> = self.buf.drain(..total).skip(end + 4).collect();
             out.push(serde_json::from_slice(&body).map_err(|e| format!("bad JSON: {e}"))?);
         }
     }
@@ -574,5 +614,65 @@ mod tests {
         let m = Memory::default();
         m.to_plugin.borrow_mut().push_back(ChildEvent::Attach { embed: 1, role: "doc-viewer".into(), parent_app: "x".into(), parent_uid: 1 });
         assert!(matches!(Plugin::attach(m), Err(Error::Protocol(_))));
+    }
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn path_and_framer_bounds_reject_traversal_backslash_and_overflow() {
+        assert_eq!(path_of("artifex:////etc/passwd"), None);
+        assert_eq!(path_of("artifex:///docs\\evil"), None);
+        assert!(!is_safe_rel_path_bytes(b""));
+        assert!(!is_safe_rel_path_bytes(b"/abs"));
+        assert!(!is_safe_rel_path_bytes(b"a\\b"));
+        assert_eq!(checked_frame_total(MAX_HEADER_BYTES + 1, 10), None);
+        assert_eq!(checked_frame_total(32, ext::MAX_LSP + 1), None);
+        assert_eq!(checked_frame_total(32, 100), Some(136));
+        assert!(!framer_can_buffer(MAX_FRAMER_BUF, 1));
+        assert!(Framer::default().feed(&vec![b'a'; MAX_FRAMER_BUF + 1]).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_checked_frame_total_bounded() {
+        let head: usize = kani::any();
+        let len: usize = kani::any();
+        if let Some(total) = checked_frame_total(head, len) {
+            assert!(head <= MAX_HEADER_BYTES);
+            assert!(len <= ext::MAX_LSP);
+            assert!(total <= MAX_FRAMER_BUF);
+            assert_eq!(total, head + 4 + len);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_framer_can_buffer_no_overflow() {
+        let cur: usize = kani::any();
+        let inc: usize = kani::any();
+        if framer_can_buffer(cur, inc) {
+            assert!(cur.checked_add(inc).is_some());
+            assert!(cur + inc <= MAX_FRAMER_BUF);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_is_safe_rel_path_bytes_no_abs_backslash_or_nul() {
+        let arr: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        if is_safe_rel_path_bytes(&arr[..len]) {
+            assert!(len > 0 && arr[0] != b'/');
+            for i in 0..len {
+                assert!(arr[i] != 0 && arr[i] != b'\\');
+            }
+        }
     }
 }

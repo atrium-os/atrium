@@ -30,3 +30,6 @@ forum-dock = { path = "../forum-dock" }
 [[bin]]
 name = "praeco-demo"
 path = "src/bin/praeco_demo.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

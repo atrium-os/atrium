@@ -132,8 +132,31 @@ pub struct EntForm {
 
 impl EntForm {
     pub fn tls(&self) -> bool {
-        EAP_METHODS[self.method].0 == "tls"
+        eap_is_tls(self.method)
     }
+}
+
+#[inline]
+pub(crate) fn eap_is_tls(method: usize) -> bool {
+    match method {
+        0 => EAP_METHODS[0].0.as_bytes() == b"tls",
+        1 => EAP_METHODS[1].0.as_bytes() == b"tls",
+        2 => EAP_METHODS[2].0.as_bytes() == b"tls",
+        3 => EAP_METHODS[3].0.as_bytes() == b"tls",
+        _ => false,
+    }
+}
+
+#[inline]
+pub(crate) fn step_eap_method(cur: usize) -> usize {
+    let n = EAP_METHODS.len();
+    let clamped = cur.min(n - 1);
+    if clamped + 1 >= n { 0 } else { clamped + 1 }
+}
+
+#[inline]
+pub(crate) fn valid_cert_user_bytes(b: &[u8]) -> bool {
+    !b.is_empty() && b.len() <= 64 && b.iter().all(|&c| c >= 0x20 && c != 0x7f)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -381,7 +404,7 @@ impl NetPage {
     /// The work-network sheet's method button: the next method.
     pub fn next_method(&mut self) {
         if let Some(f) = &mut self.ent {
-            f.method = (f.method + 1) % EAP_METHODS.len();
+            f.method = step_eap_method(f.method);
         }
     }
 
@@ -406,7 +429,7 @@ impl NetPage {
     pub fn request_certificate(&mut self, user: &str) {
         let (Some(ssid), Some(f)) = (self.asking.clone(), &mut self.ent) else { return };
         let user = user.trim();
-        if user.is_empty() || user.len() > 64 {
+        if !valid_cert_user_bytes(user.as_bytes()) {
             self.notice = Some(Notice { text: "Type your username first: the request carries it".into(), error: true });
             return;
         }
@@ -1156,5 +1179,54 @@ mod tests {
         assert_eq!(super::headline(None, false).0, "Network settings are not available");
         let s = Status { link: Link::Wired, online: Online::Captive, metered: true, bars: None, ssid: None, portal: Some("http://p/".into()) };
         assert_eq!(super::headline(Some(&s), true), ("Ethernet".into(), Some("Sign-in needed: http://p/ · Metered".into())));
+    }
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn eap_helpers_prevent_oob_index_and_overflow() {
+        assert!(!eap_is_tls(usize::MAX));
+        assert!(eap_is_tls(3));
+        assert_eq!(step_eap_method(usize::MAX), 0);
+        assert_eq!(step_eap_method(0), 1);
+        assert!(!valid_cert_user_bytes(b""));
+        assert!(!valid_cert_user_bytes(b"bad\nuser"));
+        assert!(!valid_cert_user_bytes(&[b'a'; 65]));
+        assert!(valid_cert_user_bytes(b"alice@example.org"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_eap_is_tls_never_panics() {
+        let m: usize = kani::any();
+        assert_eq!(eap_is_tls(m), m == 3);
+    }
+
+    #[kani::proof]
+    fn verify_step_eap_method_in_bounds() {
+        let cur: usize = kani::any();
+        let next = step_eap_method(cur);
+        assert!(next < EAP_METHODS.len());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_valid_cert_user_bytes_bounds() {
+        let arr: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        if valid_cert_user_bytes(&arr[..len]) {
+            assert!(len > 0 && len <= 64);
+            for i in 0..len {
+                assert!(arr[i] >= 0x20 && arr[i] != 0x7f);
+            }
+        }
     }
 }

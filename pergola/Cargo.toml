@@ -52,3 +52,6 @@ path = "examples/hello.rs"
 [[example]]
 name = "status_drawn"
 path = "examples/status_drawn.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

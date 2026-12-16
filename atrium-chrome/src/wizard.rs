@@ -1242,16 +1242,23 @@ impl PartitionSegment {
 /// clamping every segment to at least `min_sliver_px` (bounded by
 /// `total_w / segments.len()` when very many segments share a narrow bar) while
 /// preserving exact `sum(widths) == total_w`.
+pub(crate) fn checked_floor_px(total_w: f32, n: usize, min_sliver_px: f32) -> Option<f32> {
+    if n == 0 || !total_w.is_finite() || total_w <= 0.0 {
+        return None;
+    }
+    let clean_min = if min_sliver_px.is_finite() { min_sliver_px.max(0.0) } else { 0.0 };
+    Some(clean_min.min(total_w / n as f32))
+}
+
 pub fn compute_segment_widths(
     segments: &[PartitionSegment],
     total_w: f32,
     min_sliver_px: f32,
 ) -> Vec<f32> {
     let n = segments.len();
-    if n == 0 || total_w <= 0.0 || !total_w.is_finite() {
+    let Some(floor) = checked_floor_px(total_w, n, min_sliver_px) else {
         return vec![0.0; n];
-    }
-    let floor = min_sliver_px.max(0.0).min(total_w / n as f32);
+    };
     let total_bytes: u128 = segments.iter().map(|s| s.size_bytes as u128).sum();
     if total_bytes == 0 {
         return vec![total_w / n as f32; n];
@@ -1308,7 +1315,7 @@ pub fn compute_segment_widths(
     // Absorb any floating-point rounding drift into the widest segment.
     let sum: f32 = widths.iter().sum();
     let drift = total_w - sum;
-    if drift.abs() > 1e-4 {
+    if sum.is_finite() && drift.is_finite() && drift.abs() > 1e-4 {
         if let Some((max_idx, _)) = widths
             .iter()
             .enumerate()

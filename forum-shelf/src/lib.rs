@@ -431,6 +431,9 @@ impl Shelf {
         if !(MIN_SNOOZE_SECS..=MAX_SNOOZE_SECS).contains(&duration_secs) {
             return SnoozeOutcome::InvalidDuration;
         }
+        let Some(wake_at_ms) = checked_snooze_wake_ms(now, duration_secs) else {
+            return SnoozeOutcome::InvalidDuration;
+        };
         let Some(pos) = self
             .toasts
             .iter()
@@ -447,9 +450,9 @@ impl Shelf {
             return SnoozeOutcome::NotFound;
         };
         self.fill(now);
-        let wake_at_ms = now + f64::from(duration_secs) * 1000.0;
         let quiet = self.is_quiet_for(toast.n.persona.as_deref());
-        if self.snoozed_queue.len() >= MAX_TOASTS {
+        let trim = self.snoozed_queue.len().saturating_sub(bounded_queue_len(self.snoozed_queue.len(), MAX_TOASTS));
+        for _ in 0..trim {
             self.snoozed_queue.pop_front();
         }
         self.snoozed_queue.push_back(SnoozedReminder {
@@ -462,6 +465,9 @@ impl Shelf {
     /// Re-evaluate any snoozed reminders whose deadline has arrived against the
     /// current authoritative seat, lock, and quiet-hours policy.
     pub fn tick_snoozed(&mut self, now: f64) -> Vec<DeliveryOutcome> {
+        if !now.is_finite() {
+            return Vec::new();
+        }
         let mut ready = Vec::new();
         let mut remaining = VecDeque::with_capacity(self.snoozed_queue.len());
         while let Some(item) = self.snoozed_queue.pop_front() {
@@ -481,6 +487,9 @@ impl Shelf {
     /// Time out what has been up long enough; bring waiting ones on.
     /// High urgency stays until dismissed. Returns whether anything changed.
     pub fn tick(&mut self, now: f64) -> bool {
+        if !now.is_finite() {
+            return false;
+        }
         let before = self.toasts.len();
         self.toasts.retain(|t| match (t.shown_at, t.n.urgency) {
             (Some(at), urgency::LOW) => now - at < LOW_MS,
@@ -528,7 +537,7 @@ impl Shelf {
                 for t in self.visible() {
                     let is_rem = t.is_reminder || t.n.app == CALENDAR_APP_ID;
                     if let Some(entry) = grouped.iter_mut().find(|(app, _, _)| *app == t.n.app) {
-                        entry.1 += 1;
+                        entry.1 = entry.1.saturating_add(1);
                         entry.2 &= is_rem;
                     } else {
                         grouped.push((t.n.app.clone(), 1, is_rem));
@@ -1218,5 +1227,104 @@ mod tests {
         assert_eq!(s.silent_review.len(), MAX_SILENT_REVIEW);
         assert_eq!(s.pending_chimes.len(), MAX_SILENT_REVIEW);
         assert!(s.toasts.is_empty());
+    }
+}
+
+/// Computes a finite snooze wake-up deadline in milliseconds, returning `None`
+/// when `now` is non-finite or `duration_secs` is outside `[MIN_SNOOZE_SECS, MAX_SNOOZE_SECS]`.
+pub(crate) fn checked_snooze_wake_ms(now: f64, duration_secs: u32) -> Option<f64> {
+    if !now.is_finite() || !(MIN_SNOOZE_SECS..=MAX_SNOOZE_SECS).contains(&duration_secs) {
+        return None;
+    }
+    let wake = now + f64::from(duration_secs) * 1000.0;
+    wake.is_finite().then_some(wake)
+}
+
+/// Computes an evicted target queue length bounded strictly to `cap`.
+pub(crate) fn bounded_queue_len(cur: usize, cap: usize) -> usize {
+    if cap == 0 {
+        0
+    } else if cur >= cap {
+        cap - 1
+    } else {
+        cur
+    }
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn snooze_and_tick_reject_nonfinite_clocks() {
+        assert_eq!(checked_snooze_wake_ms(f64::NAN, DEFAULT_SNOOZE_SECS), None);
+        assert_eq!(checked_snooze_wake_ms(f64::INFINITY, DEFAULT_SNOOZE_SECS), None);
+        assert_eq!(checked_snooze_wake_ms(1000.0, MIN_SNOOZE_SECS - 1), None);
+        assert_eq!(checked_snooze_wake_ms(1000.0, MAX_SNOOZE_SECS + 1), None);
+        assert_eq!(checked_snooze_wake_ms(1000.0, 60), Some(61_000.0));
+
+        let mut s = Shelf::new("alice");
+        s.set_seat_state(SeatState::ActiveUnlocked);
+        let rem = Notification {
+            id: 7,
+            uid: 1000,
+            at_ms: 0,
+            app: CALENDAR_APP_ID.into(),
+            user: "alice".into(),
+            persona: None,
+            urgency: urgency::NORMAL,
+            title: "Meeting".into(),
+            body: String::new(),
+            actions: vec![],
+        };
+        let _ = s.posted_reminder(rem, 0.0);
+        assert_eq!(
+            s.snooze_reminder(7, DEFAULT_SNOOZE_SECS, f64::NAN),
+            SnoozeOutcome::InvalidDuration
+        );
+        assert_eq!(s.toasts.len(), 1, "refused NaN snooze keeps active reminder intact");
+        assert!(!s.tick(f64::NAN));
+        assert!(s.tick_snoozed(f64::NAN).is_empty());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_checked_snooze_wake_ms_bounds() {
+        let now_s: u32 = kani::any();
+        let dur: u32 = kani::any();
+        let now = f64::from(now_s);
+        if let Some(wake) = checked_snooze_wake_ms(now, dur) {
+            assert!(dur >= MIN_SNOOZE_SECS && dur <= MAX_SNOOZE_SECS);
+            assert!(wake.is_finite());
+            assert!(wake > now);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_bounded_queue_len_never_exceeds_cap() {
+        let cur: usize = kani::any();
+        let cap: usize = kani::any();
+        kani::assume(cap > 0);
+        let after_pop = bounded_queue_len(cur, cap);
+        assert!(after_pop < cap);
+        assert!(after_pop + 1 <= cap);
+    }
+
+    #[kani::proof]
+    fn verify_seat_state_redaction_fail_closed() {
+        let state_idx: u8 = kani::any();
+        let seat = match state_idx {
+            0 => SeatState::Unavailable,
+            1 => SeatState::OtherUser,
+            2 => SeatState::ActiveLocked,
+            _ => SeatState::ActiveUnlocked,
+        };
+        if !seat.is_unlocked() {
+            assert!(!matches!(seat, SeatState::ActiveUnlocked));
+        }
     }
 }

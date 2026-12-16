@@ -241,13 +241,15 @@ pub(super) fn valid(alarms: &[Alarm], receipts: &[Receipt]) -> bool {
         && alarms.iter().enumerate().all(|(i, a)| {
             !alarms[..i].iter().any(|b| b.slot == a.slot)
                 && !receipts.iter().any(|r| r.slot == a.slot)
-                && a.trigger.is_none_or(|t| t.due < t.end)
+                && a.trigger
+                    .is_none_or(|t| is_valid_trigger_window(t.due, t.end))
                 && (a.received.is_none() || a.trigger.is_some())
                 && a.snooze_count <= MAX_SNOOZE_COUNT
                 && (a.snooze_until.is_none() || (a.received.is_some() && a.trigger.is_some()))
         })
         && receipts.iter().enumerate().all(|(i, r)| {
-            !receipts[..i].iter().any(|b| b.slot == r.slot) && r.trigger.due < r.trigger.end
+            !receipts[..i].iter().any(|b| b.slot == r.slot)
+                && is_valid_trigger_window(r.trigger.due, r.trigger.end)
         })
 }
 
@@ -627,9 +629,6 @@ impl Store {
             return Err("Meeting has unreviewed organizer changes".into());
         }
         let stamp = now.timestamp();
-        let wake_at = stamp
-            .checked_add(duration_secs)
-            .ok_or("Snooze time out of range")?;
         let idx = self
             .state
             .reminders
@@ -647,6 +646,8 @@ impl Store {
         if alarm.snooze_count >= MAX_SNOOZE_COUNT {
             return Err("Snooze limit reached for this reminder".into());
         }
+        let wake_at = checked_snooze_wake_unix(stamp, duration_secs, t.end, alarm.snooze_count)
+            .ok_or("Snooze time out of range")?;
 
         let mut next = self.state.clone();
         next.reminders[idx].snooze_until = Some(wake_at);
@@ -979,5 +980,97 @@ impl Store {
             .iter()
             .map(|r| (r.series, r.from_date))
             .collect()
+    }
+}
+
+#[inline]
+pub(crate) fn is_valid_trigger_window(due: i64, end: i64) -> bool {
+    due < end
+}
+
+#[inline]
+pub(crate) fn checked_snooze_wake_unix(
+    stamp: i64,
+    duration_secs: i64,
+    meeting_end: i64,
+    snooze_count: u8,
+) -> Option<i64> {
+    if !(MIN_SNOOZE_SECONDS..=MAX_SNOOZE_SECONDS).contains(&duration_secs)
+        || meeting_end <= stamp
+        || snooze_count >= MAX_SNOOZE_COUNT
+    {
+        return None;
+    }
+    stamp.checked_add(duration_secs)
+}
+
+#[inline]
+pub(crate) fn next_reminder_revision(rev: u64) -> Option<u64> {
+    rev.checked_add(1)
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn reminder_math_enforces_snooze_and_revision_bounds() {
+        assert!(!is_valid_trigger_window(100, 100));
+        assert!(is_valid_trigger_window(100, 200));
+        assert_eq!(
+            checked_snooze_wake_unix(i64::MAX - 10, MIN_SNOOZE_SECONDS, i64::MAX, 0),
+            None
+        );
+        assert_eq!(
+            checked_snooze_wake_unix(100, MIN_SNOOZE_SECONDS, 100, 0),
+            None
+        );
+        assert_eq!(
+            checked_snooze_wake_unix(100, MIN_SNOOZE_SECONDS, 500, MAX_SNOOZE_COUNT),
+            None
+        );
+        assert_eq!(
+            checked_snooze_wake_unix(100, DEFAULT_SNOOZE_SECONDS, 500, 0),
+            Some(100 + DEFAULT_SNOOZE_SECONDS)
+        );
+        assert_eq!(next_reminder_revision(u64::MAX), None);
+        assert_eq!(next_reminder_revision(41), Some(42));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_snooze_wake_unix_bounds() {
+        let stamp: i64 = kani::any();
+        let dur: i64 = kani::any();
+        let end: i64 = kani::any();
+        let count: u8 = kani::any();
+        if let Some(wake) = checked_snooze_wake_unix(stamp, dur, end, count) {
+            assert!(dur >= MIN_SNOOZE_SECONDS && dur <= MAX_SNOOZE_SECONDS);
+            assert!(wake > stamp);
+            assert!(end > stamp);
+            assert!(count < MAX_SNOOZE_COUNT);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_next_reminder_revision_strictly_increasing() {
+        let rev: u64 = kani::any();
+        match next_reminder_revision(rev) {
+            None => { assert_eq!(rev, u64::MAX); }
+            Some(next) => { assert!(next > rev); }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_trigger_window_irreflexive() {
+        let due: i64 = kani::any();
+        let end: i64 = kani::any();
+        if is_valid_trigger_window(due, end) {
+            assert!(end > due);
+        }
     }
 }

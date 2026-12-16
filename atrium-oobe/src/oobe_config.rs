@@ -122,7 +122,11 @@ impl From<io::Error> for OobeConfigError {
 
 /// Validate a Unix username against `^[a-z][a-z0-9_-]{0,31}$` (`docs/spec/conditor.md` §6.2).
 pub fn is_valid_username(u: &str) -> bool {
-    let b = u.as_bytes();
+    is_valid_username_bytes(u.as_bytes())
+}
+
+#[inline]
+pub(crate) fn is_valid_username_bytes(b: &[u8]) -> bool {
     if b.is_empty() || b.len() > 32 {
         return false;
     }
@@ -132,6 +136,32 @@ pub fn is_valid_username(u: &str) -> bool {
     b[1..]
         .iter()
         .all(|&c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// Validate a single-label RFC-1123 hostname (`1..=63` ASCII alphanumerics or `-`,
+/// without leading or trailing `-`).
+pub fn is_valid_hostname_label(s: &str) -> bool {
+    is_valid_hostname_bytes(s.as_bytes())
+}
+
+#[inline]
+pub(crate) fn is_valid_hostname_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > 63 {
+        return false;
+    }
+    if b[0] == b'-' || b[b.len() - 1] == b'-' {
+        return false;
+    }
+    b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+#[inline]
+pub(crate) fn checked_oobe_file_cap(meta_len: u64) -> Option<usize> {
+    if meta_len > MAX_OOBE_FILE_BYTES as u64 {
+        None
+    } else {
+        Some(meta_len as usize)
+    }
 }
 
 fn is_safe_ascii_value(s: &str, max_len: usize) -> bool {
@@ -255,7 +285,7 @@ pub fn parse_oobe_pending(bytes: &[u8]) -> Result<OobePendingConfig, OobeConfigE
                 }
                 "hostname" => {
                     let s = parse_quoted(val, "hostname")?;
-                    if !is_safe_ascii_value(s, 63) {
+                    if !is_valid_hostname_label(s) {
                         return Err(OobeConfigError::Parse("invalid hostname".into()));
                     }
                     hostname = Some(s.to_string());
@@ -375,10 +405,8 @@ pub fn read_oobe_pending(path: &Path) -> Result<OobePendingConfig, OobeConfigErr
             "oobe-pending path is not a regular file".into(),
         ));
     }
-    if meta.len() > MAX_OOBE_FILE_BYTES as u64 {
-        return Err(OobeConfigError::Oversized);
-    }
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_OOBE_FILE_BYTES));
+    let cap = checked_oobe_file_cap(meta.len()).ok_or(OobeConfigError::Oversized)?;
+    let mut buf = Vec::with_capacity(cap);
     f.take(MAX_OOBE_FILE_BYTES as u64 + 1).read_to_end(&mut buf)?;
     if buf.len() > MAX_OOBE_FILE_BYTES {
         return Err(OobeConfigError::Oversized);
@@ -400,5 +428,69 @@ pub fn remove_oobe_pending(path: &Path) -> io::Result<()> {
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn oobe_hostname_and_username_enforce_strict_syntax() {
+        assert!(is_valid_hostname_label("atrium-workstation"));
+        assert!(!is_valid_hostname_label(""));
+        assert!(!is_valid_hostname_label("-bad"));
+        assert!(!is_valid_hostname_label("bad-"));
+        assert!(!is_valid_hostname_label("bad host"));
+        assert!(!is_valid_hostname_label("bad/host"));
+        assert!(!is_valid_hostname_label(&"a".repeat(64)));
+
+        let bad_cfg = b"schema = 1\nusername = \"alice\"\nhostname = \"bad host\"\n";
+        assert!(parse_oobe_pending(bad_cfg).is_err());
+
+        let ok_cfg = b"schema = 1\nusername = \"alice\"\nhostname = \"atrium-01\"\n";
+        assert_eq!(parse_oobe_pending(ok_cfg).unwrap().hostname, "atrium-01");
+        assert_eq!(checked_oobe_file_cap(MAX_OOBE_FILE_BYTES as u64 + 1), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_oobe_hostname_rejects_bad_boundaries() {
+        let arr: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        if is_valid_hostname_bytes(&arr[..len]) {
+            assert!(len > 0 && len <= 63);
+            assert!(arr[0] != b'-' && arr[len - 1] != b'-');
+            for i in 0..len {
+                assert!(arr[i].is_ascii_alphanumeric() || arr[i] == b'-');
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_oobe_username_starts_lowercase() {
+        let arr: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        if is_valid_username_bytes(&arr[..len]) {
+            assert!(len > 0 && len <= 32);
+            assert!(arr[0].is_ascii_lowercase());
+        }
+    }
+
+    #[kani::proof]
+    fn verify_oobe_file_cap_bounded() {
+        let meta_len: u64 = kani::any();
+        match checked_oobe_file_cap(meta_len) {
+            None => { assert!(meta_len > MAX_OOBE_FILE_BYTES as u64); }
+            Some(cap) => { assert!(cap <= MAX_OOBE_FILE_BYTES); }
+        }
     }
 }

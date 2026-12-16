@@ -258,7 +258,7 @@ impl State {
 
     /// A click on row `i` (from the layout), with its token.
     pub fn click(&mut self, i: usize, token: Token) -> Vec<Do> {
-        self.focus = i.min(self.rows.len() - 1);
+        self.focus = clamp_row_index(i, self.rows.len());
         self.pick(i, token)
     }
 
@@ -268,7 +268,7 @@ impl State {
         }
         if self.takes_secret() {
             match k {
-                Key::Char(c) if self.secret.len() < MAX_SECRET => self.secret.push(c),
+                Key::Char(c) if can_push_secret_byte(self.secret.len(), c) => self.secret.push(c),
                 Key::Backspace => {
                     self.secret.pop();
                 }
@@ -293,12 +293,37 @@ impl State {
         }
         let n = self.rows.len();
         match k {
-            Key::Down | Key::Tab { back: false } => self.focus = (self.focus + 1) % n,
-            Key::Up | Key::Tab { back: true } => self.focus = (self.focus + n - 1) % n,
+            Key::Down | Key::Tab { back: false } => self.focus = step_row_focus(self.focus, n, true),
+            Key::Up | Key::Tab { back: true } => self.focus = step_row_focus(self.focus, n, false),
             Key::Enter => return self.pick(self.focus, token),
             _ => return Vec::new(),
         }
         vec![Do::Redraw]
+    }
+}
+
+#[inline]
+pub(crate) fn clamp_row_index(i: usize, len: usize) -> usize {
+    if len == 0 { 0 } else { i.min(len - 1) }
+}
+
+#[inline]
+pub(crate) fn can_push_secret_byte(cur_len: usize, byte: u8) -> bool {
+    cur_len < MAX_SECRET && byte != 0
+}
+
+#[inline]
+pub(crate) fn step_row_focus(focus: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let cur = focus.min(len - 1);
+    if forward {
+        if cur + 1 >= len { 0 } else { cur + 1 }
+    } else if cur == 0 {
+        len - 1
+    } else {
+        cur - 1
     }
 }
 
@@ -464,5 +489,62 @@ mod tests {
         assert_eq!(s.key(Key::Enter, [0; 16]), vec![Do::Send(FromUi::Press { key: 4, choice: Choice::Cancel, activation_ok: true })]);
         s.key(Key::Down, [0; 16]);
         assert_eq!(s.focus, 0, "wraps");
+    }
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn focus_and_secret_helpers_reject_zero_len_nul_and_overflow() {
+        assert_eq!(clamp_row_index(10, 0), 0);
+        assert_eq!(clamp_row_index(10, 3), 2);
+        assert_eq!(step_row_focus(0, 0, true), 0);
+        assert_eq!(step_row_focus(usize::MAX, 4, true), 0);
+        assert_eq!(step_row_focus(0, 4, false), 3);
+        assert!(!can_push_secret_byte(MAX_SECRET, b'1'));
+        assert!(!can_push_secret_byte(0, 0));
+        assert!(can_push_secret_byte(0, b'1'));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_clamp_row_index_bounds() {
+        let i: usize = kani::any();
+        let len: usize = kani::any();
+        let clamped = clamp_row_index(i, len);
+        if len == 0 {
+            assert_eq!(clamped, 0);
+        } else {
+            assert!(clamped < len);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_step_row_focus_bounds() {
+        let focus: usize = kani::any();
+        let len: usize = kani::any();
+        let fwd: bool = kani::any();
+        let next = step_row_focus(focus, len, fwd);
+        if len == 0 {
+            assert_eq!(next, 0);
+        } else {
+            assert!(next < len);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_secret_byte_admission_bounded() {
+        let len: usize = kani::any();
+        let b: u8 = kani::any();
+        if can_push_secret_byte(len, b) {
+            assert!(len < MAX_SECRET);
+            assert!(b != 0);
+        }
     }
 }

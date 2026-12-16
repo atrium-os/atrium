@@ -156,7 +156,7 @@ cleanup_miri_tmp() {
 }
 trap cleanup_miri_tmp EXIT
 
-gate_begin miri 206
+gate_begin miri 222
 
 if [ "$LIST_ONLY" -eq 0 ]; then
     WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
@@ -1284,6 +1284,85 @@ run_miri_crate "fresco-client" "$REPO_ROOT/fresco-client" "" \
 # 206. atrium-workspaces (--lib): workspace name & RFC-1123 host byte validation plus finite row layout coordinates.
 run_miri_crate "atrium-workspaces" "$REPO_ROOT/atrium-workspaces" "" \
     --lib
+
+# 207. atrium-gir (--lib): bounds-checked ValueId types in verify() and checked image dims/coords in interp.
+run_miri_crate "atrium-gir" "$REPO_ROOT/atrium-gir" "" \
+    --lib
+
+# 208. atrium-rdna4 (--lib): CODE_ALIGN code/scratch alignment, waves>0, VA range overflow, and 3D grid overflow guards.
+run_miri_crate "atrium-rdna4" "$REPO_ROOT/atrium-rdna4" "" \
+    --lib
+
+# 209. fresco-vulkan (--lib): checked op/glyph buffer sizes, bounded memory_type_count<=32, and region offset guards (skips dlopen & leak-by-design timeout tests).
+run_miri_crate "fresco-vulkan" "$REPO_ROOT/fresco-vulkan" "" \
+    --lib -- \
+    --skip 'headless::tests::' \
+    --skip pending_fence_device_loss_and_timeout_isolate_sibling_and_allow_clean_recovery
+
+# 210. pergola (--lib): scroll physics/viewport finite clock & positive zoom guards without i64 overflow (pure scroll suite under Miri).
+run_miri_crate "pergola" "$REPO_ROOT/pergola" "" \
+    --lib -- \
+    scroll::
+
+# 211. atrium-chrome (--lib): command palette saturating selection, finite width truncation, and finite segment floors (skips UnixStream tests).
+run_miri_crate "atrium-chrome" "$REPO_ROOT/atrium-chrome" "" \
+    --lib -- \
+    w19_tests
+
+# 212. forum-shelf (--lib): finite clock/snooze deadline guards and bounded queue trim (skips O_NOFOLLOW praeco seat file tests).
+run_miri_crate "forum-shelf" "$REPO_ROOT/forum-shelf" "" \
+    --lib -- \
+    --skip locked_seat_redacts_reminder_title_location_body_and_actions \
+    --skip quiet_hours_suppress_intrusive_alerts_preserve_silent_review_and_isolate_personas \
+    --skip shelf_starts_fail_closed_and_denies_missing_unreadable_or_inactive_seat
+
+# 213. prelum-sheet (--lib): checked PWG paper_pt bounds, dest index clamping, and step_sheet_index (pure sheet suite).
+run_miri_crate "prelum-sheet" "$REPO_ROOT/prelum-sheet" "" \
+    --lib -- \
+    sheet::
+
+# 214. opifex-sheet (--lib): overflow-safe runtime pagination and row focus stepping (skips UnixStream view::tests).
+run_miri_crate "opifex-sheet" "$REPO_ROOT/opifex-sheet" "" \
+    --lib -- \
+    --skip 'view::tests::'
+
+# 215. share-sheet (--lib): person path-traversal rejection, valid app choices, and bounded pending embed admission.
+run_miri_crate "share-sheet" "$REPO_ROOT/share-sheet" "" \
+    --lib
+
+# 216. sigillum-ui (--lib): bounded row focus stepping and NUL-free secret byte admission (pure sheet + keymap suites).
+run_miri_crate "sigillum-ui" "$REPO_ROOT/sigillum/sigillum-ui" "" \
+    --lib -- \
+    sheet:: keymap::
+
+# 217. arca-ui (--lib): overflow-safe offer selection, NUL-free secret typing, and clamped slice zeroizing (pure field + keymap suites).
+run_miri_crate "arca-ui" "$REPO_ROOT/arca/arca-ui" "" \
+    --lib -- \
+    field:: keymap::
+
+# 218. curia (--lib): bounds-safe EAP TLS lookup, method cycling, and cert username validation (pure network suite).
+run_miri_crate "curia" "$REPO_ROOT/curia" "" \
+    --lib -- \
+    network::
+
+# 219. atrium-oobe (--lib): strict RFC-1123 hostname label validation, username checks, and file read cap (oobe_config suite).
+run_miri_crate "atrium-oobe" "$REPO_ROOT/atrium-oobe" "" \
+    --lib -- \
+    oobe_config::
+
+# 220. atrium-calendar (--lib): checked snooze deadlines, trigger windows, and revision increments (pure store::reminders suite).
+run_miri_crate "atrium-calendar" "$REPO_ROOT/atrium-calendar" "" \
+    --lib -- \
+    store::reminders::
+
+# 221. atrium-install-tui (-p atrium-install-tui --lib): bounded MAX_PROMPT_LINE_BYTES line reads and FDE secret/fd limits.
+run_miri_crate "atrium-install-tui" "$REPO_ROOT/conditor" "" \
+    -p atrium-install-tui --lib
+
+# 222. atrium-artifex-ext (-p atrium-artifex-ext --lib): pre-extend MAX_FRAMER_BUF cap, overflow-safe Content-Length total, and safe workspace relative URIs (skips slow 200KB LSP split test).
+run_miri_crate "atrium-artifex-ext" "$REPO_ROOT/sdk" "" \
+    -p atrium-artifex-ext --lib -- \
+    --skip a_session_reads_lsp_and_commands_and_answers
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
 # crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`

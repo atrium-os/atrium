@@ -104,7 +104,8 @@ pub fn upload_texture(
     /* 1. Staging buffer (host-visible) — we'll memcpy bytes here,
      *    then vkCmdCopyBufferToImage from it into the device-local
      *    image. */
-    let staging_size = bytes.len() as vk::DeviceSize;
+    let staging_size = checked_texture_staging_size(width, height, bytes.len())
+        .ok_or_else(|| anyhow!("invalid empty or oversized texture upload: {width}x{height}, {} bytes", bytes.len()))?;
     let (staging_buf, staging_mem) = create_buffer(
         device, &device_mem_props, staging_size,
         vk::BufferUsageFlags::TRANSFER_SRC,
@@ -256,7 +257,10 @@ pub fn upload_texture_region(
     let device_mem_props = unsafe {
         instance.get_physical_device_memory_properties(physical_device)
     };
-    let staging_size = bytes.len() as vk::DeviceSize;
+    let staging_size = checked_texture_staging_size(width, height, bytes.len())
+        .ok_or_else(|| anyhow!("invalid empty or oversized texture upload: {width}x{height}, {} bytes", bytes.len()))?;
+    let (off_x, off_y) = checked_region_offset(dst_x, dst_y)
+        .ok_or_else(|| anyhow!("texture region offset ({dst_x}, {dst_y}) overflows i32"))?;
     let (staging_buf, staging_mem) = create_buffer(
         device, &device_mem_props, staging_size,
         vk::BufferUsageFlags::TRANSFER_SRC,
@@ -305,7 +309,7 @@ pub fn upload_texture_region(
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 mip_level: 0, base_array_layer: 0, layer_count: 1,
             })
-            .image_offset(vk::Offset3D { x: dst_x as i32, y: dst_y as i32, z: 0 })
+            .image_offset(vk::Offset3D { x: off_x, y: off_y, z: 0 })
             .image_extent(vk::Extent3D { width, height, depth: 1 });
         device.cmd_copy_buffer_to_image(
             cb, staging_buf, image,
@@ -375,18 +379,120 @@ fn create_buffer(
     Ok((buf, mem))
 }
 
+pub(crate) fn checked_texture_staging_size(
+    width: u32,
+    height: u32,
+    byte_len: usize,
+) -> Option<vk::DeviceSize> {
+    if width == 0 || height == 0 || byte_len == 0 {
+        return None;
+    }
+    u64::try_from(byte_len).ok()
+}
+
+pub(crate) fn checked_region_offset(dst_x: u32, dst_y: u32) -> Option<(i32, i32)> {
+    let x = i32::try_from(dst_x).ok()?;
+    let y = i32::try_from(dst_y).ok()?;
+    Some((x, y))
+}
+
+pub(crate) fn select_memory_type_from_flags(
+    memory_type_count: u32,
+    memory_flags: &[u32; 32],
+    type_bits: u32,
+    needed_bits: u32,
+) -> Option<u32> {
+    let count = memory_type_count.min(32);
+    for i in 0..count {
+        let bit = 1u32 << i;
+        if (type_bits & bit) != 0 && (memory_flags[i as usize] & needed_bits) == needed_bits {
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn find_memory_type(
     props: &vk::PhysicalDeviceMemoryProperties,
     type_bits: u32,
     needed:  vk::MemoryPropertyFlags,
 ) -> Result<u32> {
-    for i in 0..props.memory_type_count {
-        let bit = 1u32 << i;
-        if (type_bits & bit) != 0
-           && props.memory_types[i as usize].property_flags.contains(needed)
-        {
-            return Ok(i);
+    let mut flags = [0u32; 32];
+    let count = props.memory_type_count.min(props.memory_types.len() as u32);
+    for i in 0..count as usize {
+        flags[i] = props.memory_types[i].property_flags.as_raw();
+    }
+    select_memory_type_from_flags(count, &flags, type_bits, needed.as_raw())
+        .ok_or_else(|| anyhow!("no memory type matches bits={type_bits:#x} props={needed:?}"))
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+    use crate::frame::{checked_glyph_slot_sizes, checked_op_buffer_sizes};
+
+    #[test]
+    fn buffer_size_helpers_reject_zero_and_overflow() {
+        assert_eq!(checked_op_buffer_sizes(0, 48, 32), None);
+        assert_eq!(checked_op_buffer_sizes(4, 0, 32), None);
+        assert_eq!(checked_op_buffer_sizes(4, u64::MAX, 32), None);
+        assert_eq!(checked_op_buffer_sizes(2, 48, 32), Some((16 + 96, 64)));
+        assert_eq!(checked_glyph_slot_sizes(0), None);
+        assert!(checked_glyph_slot_sizes(10).is_some());
+    }
+
+    #[test]
+    fn texture_upload_and_memory_type_selection_enforce_bounds() {
+        assert_eq!(checked_texture_staging_size(0, 4, 16), None);
+        assert_eq!(checked_texture_staging_size(4, 0, 16), None);
+        assert_eq!(checked_texture_staging_size(4, 4, 0), None);
+        assert_eq!(checked_texture_staging_size(4, 4, 64), Some(64));
+
+        assert_eq!(checked_region_offset(u32::MAX, 0), None);
+        assert_eq!(checked_region_offset(12, 34), Some((12, 34)));
+
+        let flags = [0u32; 32];
+        assert_eq!(select_memory_type_from_flags(u32::MAX, &flags, u32::MAX, 1), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::frame::checked_op_buffer_sizes;
+
+    #[kani::proof]
+    fn verify_op_buffer_sizes_soundness() {
+        let max_inst: u32 = kani::any();
+        let node_bytes: u64 = kani::any();
+        let inst_bytes: u64 = kani::any();
+        if let Some((scene_sz, inst_sz)) = checked_op_buffer_sizes(max_inst, node_bytes, inst_bytes) {
+            assert!(max_inst > 0);
+            assert!(scene_sz > 16);
+            assert!(inst_sz > 0);
         }
     }
-    Err(anyhow!("no memory type matches bits={type_bits:#x} props={needed:?}"))
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn verify_select_memory_type_bounded() {
+        let count: u32 = kani::any();
+        let type_bits: u32 = kani::any();
+        let needed: u32 = kani::any();
+        let flags = [needed; 32];
+        if let Some(idx) = select_memory_type_from_flags(count, &flags, type_bits, needed) {
+            assert!(idx < 32);
+            assert!(idx < count);
+            assert!((type_bits & (1u32 << idx)) != 0);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_region_offset_non_negative() {
+        let x: u32 = kani::any();
+        let y: u32 = kani::any();
+        if let Some((ix, iy)) = checked_region_offset(x, y) {
+            assert!(ix >= 0 && iy >= 0);
+        }
+    }
 }

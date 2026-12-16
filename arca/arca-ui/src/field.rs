@@ -161,7 +161,8 @@ impl Field {
     }
 
     pub fn clear_print_secret(&mut self) {
-        self.typed.as_mut()[..self.len].fill(0);
+        let used = clamp_clear_len(self.len, self.typed.as_ref().len());
+        self.typed.as_mut()[..used].fill(0);
         self.len = 0;
         self.content = Content::Empty;
     }
@@ -236,7 +237,8 @@ impl Field {
 
     fn clear(&mut self, out: &mut Vec<Do>) {
         self.void(out);
-        self.typed.as_mut()[..self.len].fill(0);
+        let used = clamp_clear_len(self.len, self.typed.as_ref().len());
+        self.typed.as_mut()[..used].fill(0);
         self.len = 0;
         self.content = Content::Empty;
     }
@@ -252,7 +254,12 @@ impl Field {
                 if matches!(self.content, Content::Filled(_)) {
                     self.clear(&mut out);
                 }
-                let allowed = if self.purpose == Purpose::PrintPin { self.len < 255 && c.is_ascii_digit() } else { self.len < TYPED_MAX };
+                let allowed = can_push_typed_byte(
+                    self.purpose == Purpose::PrintPin,
+                    self.len,
+                    self.typed.as_ref().len(),
+                    c,
+                );
                 if allowed {
                     self.void(&mut out);
                     self.typed.as_mut()[self.len] = c;
@@ -265,8 +272,11 @@ impl Field {
                 Content::Filled(_) => self.clear(&mut out),
                 Content::Typed => {
                     self.void(&mut out);
-                    self.len -= 1;
-                    self.typed.as_mut()[self.len] = 0;
+                    if self.len > 0 {
+                        self.len -= 1;
+                        let pos = clamp_clear_len(self.len, self.typed.as_ref().len().saturating_sub(1));
+                        self.typed.as_mut()[pos] = 0;
+                    }
                     if self.len == 0 {
                         self.content = Content::Empty;
                     }
@@ -283,7 +293,7 @@ impl Field {
             Key::Up | Key::Down => {
                 let n = self.offers().len();
                 if n > 0 {
-                    self.selected = if k == Key::Down { (self.selected + 1) % n } else { (self.selected + n - 1) % n };
+                    self.selected = step_selected(self.selected, n, k == Key::Down);
                 }
             }
             Key::Escape => {}
@@ -351,9 +361,99 @@ impl Field {
         if let Some(h) = self.handle.take() {
             out.push(Do::Drop(h));
         }
-        self.typed.as_mut()[..self.len].fill(0);
+        let used = clamp_clear_len(self.len, self.typed.as_ref().len());
+        self.typed.as_mut()[..used].fill(0);
         self.len = 0;
         self.content = Content::Empty;
         out
+    }
+}
+
+#[inline]
+pub(crate) fn clamp_clear_len(len: usize, cap: usize) -> usize {
+    len.min(cap)
+}
+
+#[inline]
+pub(crate) fn can_push_typed_byte(pin_only: bool, cur_len: usize, cap: usize, byte: u8) -> bool {
+    if byte == 0 || cur_len >= cap {
+        return false;
+    }
+    if pin_only {
+        cur_len < 255 && byte.is_ascii_digit()
+    } else {
+        cur_len < TYPED_MAX
+    }
+}
+
+#[inline]
+pub(crate) fn step_selected(cur: usize, len: usize, down: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let idx = cur.min(len - 1);
+    if down {
+        if idx + 1 >= len { 0 } else { idx + 1 }
+    } else if idx == 0 {
+        len - 1
+    } else {
+        idx - 1
+    }
+}
+
+#[cfg(test)]
+mod w19_tests {
+    use super::*;
+
+    #[test]
+    fn field_helpers_enforce_bounds_nul_rejection_and_overflow_safety() {
+        assert_eq!(step_selected(usize::MAX, 0, true), 0);
+        assert_eq!(step_selected(usize::MAX, 4, true), 0);
+        assert_eq!(step_selected(0, 4, false), 3);
+        assert_eq!(clamp_clear_len(2048, TYPED_MAX), TYPED_MAX);
+        assert!(!can_push_typed_byte(false, 0, TYPED_MAX, 0));
+        assert!(!can_push_typed_byte(true, 0, TYPED_MAX, b'a'));
+        assert!(can_push_typed_byte(true, 0, TYPED_MAX, b'7'));
+        assert!(!can_push_typed_byte(false, TYPED_MAX, TYPED_MAX, b'x'));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_step_selected_in_bounds() {
+        let cur: usize = kani::any();
+        let len: usize = kani::any();
+        let down: bool = kani::any();
+        let next = step_selected(cur, len, down);
+        if len == 0 {
+            assert_eq!(next, 0);
+        } else {
+            assert!(next < len);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_clamp_clear_len_bounded() {
+        let len: usize = kani::any();
+        let cap: usize = kani::any();
+        let out = clamp_clear_len(len, cap);
+        assert!(out <= cap && out <= len);
+    }
+
+    #[kani::proof]
+    fn verify_can_push_typed_byte_bounds() {
+        let pin_only: bool = kani::any();
+        let cur: usize = kani::any();
+        let cap: usize = kani::any();
+        let b: u8 = kani::any();
+        if can_push_typed_byte(pin_only, cur, cap, b) {
+            assert!(b != 0 && cur < cap && cur < TYPED_MAX);
+            if pin_only {
+                assert!(cur < 255 && b.is_ascii_digit());
+            }
+        }
     }
 }

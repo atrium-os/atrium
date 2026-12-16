@@ -16,3 +16,6 @@ zeroize = { version = "1", features = ["derive"] }
 [dev-dependencies]
 conditord = { path = "../conditord" }
 libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
