@@ -145,6 +145,100 @@ pub fn probe_bytes(bytes: &[u8]) -> Result<ProbeResult, PeElfError> {
     ))
 }
 
+pub(crate) fn classify_pe32_plus_fields(
+    pe_off_u32: u32,
+    size_of_opt_u16: u16,
+    machine: u16,
+    opt_magic: u16,
+    subsystem: u16,
+    characteristics: u16,
+    buf_len: usize,
+) -> Result<ProbeResult, &'static str> {
+    if buf_len < 64 {
+        return Err("DOS header shorter than 64 bytes");
+    }
+    let pe_off = usize::try_from(pe_off_u32).map_err(|_| "e_lfanew exceeds address space")?;
+    if pe_off < 0x40 || pe_off >= MAX_READ_HEADER {
+        return Err("e_lfanew out of valid range");
+    }
+    let sig_end = pe_off.checked_add(4).ok_or("PE signature offset overflow")?;
+    let opt = sig_end.checked_add(20).ok_or("COFF header offset overflow")?;
+    if opt > buf_len {
+        return Err("truncated COFF header");
+    }
+    match machine {
+        IMAGE_FILE_MACHINE_AMD64 => {}
+        IMAGE_FILE_MACHINE_I386 => return Err("32-bit x86 PE32 (0x014c) is not supported"),
+        _ => return Err("non-x86_64 PE machine architecture"),
+    }
+    let size_of_opt = usize::from(size_of_opt_u16);
+    if size_of_opt < 70 {
+        return Err("PE optional header too small for Subsystem");
+    }
+    let opt_end = opt.checked_add(size_of_opt).ok_or("optional header size overflow")?;
+    if opt_end > buf_len {
+        return Err("truncated PE optional header");
+    }
+    if opt_magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
+        return Err("invalid PE optional header magic");
+    }
+    let detected_mode = match subsystem {
+        IMAGE_SUBSYSTEM_WINDOWS_GUI => Mode::Gui,
+        IMAGE_SUBSYSTEM_WINDOWS_CUI => Mode::Cli,
+        _ => return Err("unsupported PE subsystem (expected GUI=2 or CLI=3)"),
+    };
+    Ok(ProbeResult {
+        kind: ProbeKind::Pe32Plus,
+        target: Target::WindowsX86_64,
+        detected_mode,
+        is_dll: (characteristics & IMAGE_FILE_DLL) != 0,
+        elf_type: None,
+    })
+}
+
+pub(crate) fn classify_elf64_fields(
+    ei_class: u8,
+    ei_data: u8,
+    ei_version: u8,
+    ei_osabi: u8,
+    e_type: u16,
+    e_machine: u16,
+    e_ehsize: u16,
+) -> Result<ProbeResult, &'static str> {
+    if ei_class != ELFCLASS64 {
+        return Err(if ei_class == ELFCLASS32 {
+            "32-bit ELF32 is not supported"
+        } else {
+            "invalid ELF class"
+        });
+    }
+    if ei_data != ELFDATA2LSB {
+        return Err("big-endian ELF is not supported");
+    }
+    if ei_version != EV_CURRENT {
+        return Err("invalid ELF ident version");
+    }
+    if ei_osabi != ELFOSABI_NONE && ei_osabi != ELFOSABI_LINUX {
+        return Err("non-Linux ELF OSABI is not supported");
+    }
+    if e_type != ET_EXEC && e_type != ET_DYN {
+        return Err("ELF must be ET_EXEC or ET_DYN");
+    }
+    if e_machine != EM_X86_64 {
+        return Err("non-x86_64 ELF machine architecture");
+    }
+    if e_ehsize != 0 && e_ehsize < 64 {
+        return Err("invalid ELF64 e_ehsize");
+    }
+    Ok(ProbeResult {
+        kind: ProbeKind::Elf64,
+        target: Target::LinuxX86_64,
+        detected_mode: Mode::Cli,
+        is_dll: false,
+        elf_type: Some(e_type),
+    })
+}
+
 fn probe_pe32_plus(bytes: &[u8]) -> Result<ProbeResult, PeElfError> {
     if bytes.len() < 64 {
         return Err(PeElfError::Truncated("DOS header shorter than 64 bytes"));
@@ -185,7 +279,8 @@ fn probe_pe32_plus(bytes: &[u8]) -> Result<ProbeResult, PeElfError> {
         }
     }
 
-    let size_of_opt = usize::from(read_u16_le(bytes, coff + 16)?);
+    let size_of_opt_u16 = read_u16_le(bytes, coff + 16)?;
+    let size_of_opt = usize::from(size_of_opt_u16);
     let characteristics = read_u16_le(bytes, coff + 18)?;
     if size_of_opt < 70 {
         return Err(PeElfError::InvalidHeader(
@@ -200,41 +295,37 @@ fn probe_pe32_plus(bytes: &[u8]) -> Result<ProbeResult, PeElfError> {
     }
 
     let opt_magic = read_u16_le(bytes, opt)?;
-    match opt_magic {
-        IMAGE_NT_OPTIONAL_HDR64_MAGIC => {}
-        IMAGE_NT_OPTIONAL_HDR32_MAGIC => {
-            return Err(PeElfError::UnsupportedFormat(
-                "32-bit PE32 optional header (0x010b) is not supported",
-            ));
-        }
-        _ => {
-            return Err(PeElfError::InvalidHeader(
-                "invalid PE optional header magic",
-            ));
-        }
+    if opt_magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC {
+        return Err(PeElfError::UnsupportedFormat(
+            "32-bit PE32 optional header (0x010b) is not supported",
+        ));
+    }
+    if opt_magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
+        return Err(PeElfError::InvalidHeader(
+            "invalid PE optional header magic",
+        ));
     }
 
     let subsystem_off = opt
         .checked_add(68)
         .ok_or(PeElfError::InvalidHeader("subsystem offset overflow"))?;
     let subsystem = read_u16_le(bytes, subsystem_off)?;
-    let detected_mode = match subsystem {
-        IMAGE_SUBSYSTEM_WINDOWS_GUI => Mode::Gui,
-        IMAGE_SUBSYSTEM_WINDOWS_CUI => Mode::Cli,
-        _ => {
-            return Err(PeElfError::UnsupportedFormat(
-                "unsupported PE subsystem (expected GUI=2 or CLI=3)",
-            ));
-        }
-    };
+    if subsystem != IMAGE_SUBSYSTEM_WINDOWS_GUI && subsystem != IMAGE_SUBSYSTEM_WINDOWS_CUI {
+        return Err(PeElfError::UnsupportedFormat(
+            "unsupported PE subsystem (expected GUI=2 or CLI=3)",
+        ));
+    }
 
-    Ok(ProbeResult {
-        kind: ProbeKind::Pe32Plus,
-        target: Target::WindowsX86_64,
-        detected_mode,
-        is_dll: (characteristics & IMAGE_FILE_DLL) != 0,
-        elf_type: None,
-    })
+    classify_pe32_plus_fields(
+        e_lfanew_u32,
+        size_of_opt_u16,
+        machine,
+        opt_magic,
+        subsystem,
+        characteristics,
+        bytes.len(),
+    )
+    .map_err(PeElfError::InvalidHeader)
 }
 
 fn probe_elf64(bytes: &[u8]) -> Result<ProbeResult, PeElfError> {
@@ -289,13 +380,8 @@ fn probe_elf64(bytes: &[u8]) -> Result<ProbeResult, PeElfError> {
         return Err(PeElfError::InvalidHeader("invalid ELF64 e_ehsize"));
     }
 
-    Ok(ProbeResult {
-        kind: ProbeKind::Elf64,
-        target: Target::LinuxX86_64,
-        detected_mode: Mode::Cli,
-        is_dll: false,
-        elf_type: Some(e_type),
-    })
+    classify_elf64_fields(ei_class, ei_data, ei_version, ei_osabi, e_type, e_machine, e_ehsize)
+        .map_err(PeElfError::InvalidHeader)
 }
 
 /// Read up to `MAX_READ_HEADER` bytes from `reader` and probe it.

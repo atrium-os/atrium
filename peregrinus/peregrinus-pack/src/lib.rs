@@ -91,8 +91,55 @@ struct RuntimeTemplateInner<'a> {
 /// Validates `libperegrinus.so.1` against `opifex_catalog::runtime::Package` and
 /// `opifex::shared_runtime::pack` (ELF64, matching arch, `DT_SONAME == "libperegrinus.so.1"`,
 /// no `PT_INTERP`, size `<= 32 MiB`), and optionally writes an `.insula` archive.
+/// Maximum byte length of an app version token emitted into `atrium.toml`.
+pub(crate) const MAX_VERSION_LEN: usize = 64;
+/// Maximum byte length of a human-readable app name emitted into `atrium.toml`.
+pub(crate) const MAX_APP_NAME_LEN: usize = 128;
+
+pub(crate) fn valid_runtime_arch_bytes(b: &[u8]) -> bool {
+    b == b"aarch64" || b == b"amd64"
+}
+
+pub(crate) fn valid_app_name_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > MAX_APP_NAME_LEN {
+        return false;
+    }
+    let mut has_non_ws = false;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c < 0x20 || c == 0x7f || c == b'"' || c == b'\\' {
+            return false;
+        }
+        if !matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
+            has_non_ws = true;
+        }
+        i += 1;
+    }
+    has_non_ws
+}
+
+pub(crate) fn valid_app_version_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > MAX_VERSION_LEN {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if !(c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) fn sanitize_guest_file_mode(mode: u32) -> u32 {
+    mode & 0o755
+}
+
 pub fn pack_runtime(spec: &RuntimePackSpec) -> Result<RuntimeInfo, PackError> {
-    if !matches!(spec.arch.as_str(), "aarch64" | "amd64") {
+    if !valid_runtime_arch_bytes(spec.arch.as_bytes()) {
         return Err(PackError::Manifest(format!(
             "unsupported runtime arch {:?} (expected aarch64 or amd64)",
             spec.arch
@@ -160,21 +207,13 @@ pub fn render_app_atrium_toml(spec: &AppPackSpec) -> Result<String, PackError> {
             spec.app_id
         )));
     }
-    if spec.app_name.trim().is_empty()
-        || spec.app_name.len() > 128
-        || spec
-            .app_name
-            .chars()
-            .any(|c| c.is_control() || c == '"' || c == '\\')
+    if !valid_app_name_bytes(spec.app_name.as_bytes())
+        || spec.app_name.trim().is_empty()
+        || spec.app_name.chars().any(|c| c.is_control())
     {
         return Err(PackError::Manifest("invalid app_name".into()));
     }
-    if spec.app_version.trim().is_empty()
-        || !spec
-            .app_version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-    {
+    if !valid_app_version_bytes(spec.app_version.as_bytes()) {
         return Err(PackError::Manifest("invalid app_version".into()));
     }
     if !portcullis_toml::validate::runtime_token(&spec.runtime_abi) {
@@ -474,7 +513,10 @@ fn copy_regular_file(src_file: &mut File, src_mode: u32, dst: &Path) -> Result<(
     io::copy(src_file, &mut out)?;
     out.flush()?;
     drop(out);
-    fs::set_permissions(dst, fs::Permissions::from_mode(src_mode & 0o755))?;
+    fs::set_permissions(
+        dst,
+        fs::Permissions::from_mode(sanitize_guest_file_mode(src_mode)),
+    )?;
     Ok(())
 }
 
@@ -517,4 +559,93 @@ fn copy_dir_fd_no_symlinks(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod w16_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_arch_app_metadata_and_mode_guards() {
+        assert!(valid_runtime_arch_bytes(b"aarch64"));
+        assert!(valid_runtime_arch_bytes(b"amd64"));
+        assert!(!valid_runtime_arch_bytes(b"riscv64"));
+
+        assert!(valid_app_name_bytes(b"Atrium Demo"));
+        assert!(!valid_app_name_bytes(b""));
+        assert!(!valid_app_name_bytes(b"   "));
+        assert!(!valid_app_name_bytes(b"bad\"quote"));
+        assert!(!valid_app_name_bytes(b"bad\\slash"));
+        assert!(!valid_app_name_bytes(&[b'a'; 129]));
+
+        assert!(valid_app_version_bytes(b"1.2.3-rc1+build4"));
+        assert!(!valid_app_version_bytes(b""));
+        assert!(!valid_app_version_bytes(b"1.0\n[capabilities]"));
+        assert!(!valid_app_version_bytes(&[b'1'; 65]));
+
+        assert_eq!(sanitize_guest_file_mode(0o4777), 0o755);
+        assert_eq!(sanitize_guest_file_mode(0o2664), 0o644);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_valid_app_version_bytes_bounded_and_charset() {
+        let oversized = [b'1'; MAX_VERSION_LEN + 1];
+        assert!(!valid_app_version_bytes(&oversized));
+        assert!(!valid_app_version_bytes(&[]));
+
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        let slice = &buf[..len];
+        if valid_app_version_bytes(slice) {
+            assert!(!slice.is_empty());
+            assert!(slice.len() <= MAX_VERSION_LEN);
+            assert!(slice[0] != b'"' && slice[0] != b'\\' && slice[0] != b'\n');
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_valid_app_name_bytes_blocks_toml_injection_and_controls() {
+        let oversized = [b'a'; MAX_APP_NAME_LEN + 1];
+        assert!(!valid_app_name_bytes(&oversized));
+        assert!(!valid_app_name_bytes(&[]));
+
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        let slice = &buf[..len];
+        if valid_app_name_bytes(slice) {
+            assert!(!slice.is_empty());
+            let mut i = 0;
+            while i < slice.len() {
+                let c = slice[i];
+                assert!(c >= 0x20 && c != 0x7f);
+                assert!(c != b'"' && c != b'\\');
+                i += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_sanitize_guest_file_mode_and_runtime_arch() {
+        let mode: u32 = kani::any();
+        let sanitized = sanitize_guest_file_mode(mode);
+        assert_eq!(sanitized & !0o755, 0);
+        assert_eq!(sanitized & 0o7022, 0);
+
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let arch: [u8; 8] = kani::any();
+        let s = &arch[..len];
+        if valid_runtime_arch_bytes(s) {
+            assert!(s == b"aarch64" || s == b"amd64");
+        }
+    }
 }

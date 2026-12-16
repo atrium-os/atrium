@@ -77,6 +77,23 @@ pub struct Egress {
     t: Vec<Track>,
 }
 
+pub(crate) fn next_flap_count(prev_flaps: u32, last_flap: u64, now: u64) -> u32 {
+    if prev_flaps > 0 && now.saturating_sub(last_flap) < FLAP_WINDOW_MS {
+        prev_flaps.saturating_add(1)
+    } else {
+        1
+    }
+}
+
+pub(crate) fn compute_hold_ms(flaps: u32, last_flap: u64, now: u64) -> u64 {
+    let n = if now.saturating_sub(last_flap) < FLAP_WINDOW_MS {
+        flaps
+    } else {
+        0
+    };
+    (HOLD_MS << n.saturating_sub(1).min(10)).min(HOLD_MAX_MS)
+}
+
 impl Egress {
     pub fn new(n: usize) -> Egress {
         Egress { cur: None, t: vec![Track::default(); n] }
@@ -85,15 +102,14 @@ impl Egress {
     /// Its link dropped, or its internet failed while it had the route.
     pub fn flap(&mut self, k: usize, now: u64) {
         let t = &mut self.t[k];
-        t.flaps = if t.flaps > 0 && now.saturating_sub(t.last_flap) < FLAP_WINDOW_MS { t.flaps + 1 } else { 1 };
+        t.flaps = next_flap_count(t.flaps, t.last_flap, now);
         t.last_flap = now;
     }
 
     /// How long `k` must stay good before the route moves to it.
     pub fn hold_ms(&self, k: usize, now: u64) -> u64 {
         let t = &self.t[k];
-        let n = if now.saturating_sub(t.last_flap) < FLAP_WINDOW_MS { t.flaps } else { 0 };
-        (HOLD_MS << n.saturating_sub(1).min(10)).min(HOLD_MAX_MS)
+        compute_hold_ms(t.flaps, t.last_flap, now)
     }
 
     /// The interface that should carry the default route now. Also returns

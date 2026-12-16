@@ -11,11 +11,15 @@
 /// The `ARCA_SERVICES` name of the agent, and its items' recipient.
 pub const SERVICE: &str = "ssh-agent";
 
+/// Zero-alloc workspace name check matching `portcullisd` limits.
+pub(crate) fn valid_workspace_bytes(b: &[u8]) -> bool {
+    !b.is_empty() && b.len() <= 32 && b[0] != b'-' && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
 /// A workspace name as portcullisd allows one: 1–32 lowercase letters,
 /// digits and dashes, not starting with a dash.
 pub fn valid_workspace(n: &str) -> bool {
-    let b = n.as_bytes();
-    !b.is_empty() && b.len() <= 32 && b[0] != b'-' && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+    valid_workspace_bytes(n.as_bytes())
 }
 
 /// A host a token may be for: a lowercase DNS name, no port, no wildcard.

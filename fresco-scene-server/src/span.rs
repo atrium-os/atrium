@@ -34,6 +34,28 @@ pub struct SpanLayout {
 /// The largest span surface, per side.
 pub const MAX_DIM: u32 = fresco_protocol::SPAN_MAX_DIM;
 
+/// Compute span surface `[width, height]` bounded by `MAX_DIM` without overflow.
+pub(crate) fn checked_grid_dims(
+    cols: usize,
+    rows: usize,
+    w: u32,
+    h: u32,
+    sum_gx: u64,
+    sum_gy: u64,
+) -> Option<(u32, u32)> {
+    if cols == 0 || rows == 0 || w == 0 || h == 0 || w < h {
+        return None;
+    }
+    let cols_u64 = u64::try_from(cols).ok()?;
+    let rows_u64 = u64::try_from(rows).ok()?;
+    let width = cols_u64.checked_mul(u64::from(w))?.checked_add(sum_gx)?;
+    let height = rows_u64.checked_mul(u64::from(h))?.checked_add(sum_gy)?;
+    if width > u64::from(MAX_DIM) || height > u64::from(MAX_DIM) {
+        return None;
+    }
+    Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
+}
+
 /// Lay out a span of `members` (identities) over the monitors `all`, with
 /// `gaps_x` between columns and `gaps_y` between rows (empty: none). The
 /// members must be at least two, all one size, landscape, and fill a grid
@@ -86,11 +108,11 @@ pub fn layout(all: &[Place], members: &[u64], gaps_x: &[u32], gaps_y: &[u32]) ->
     }
     let gx = |c: usize| -> u64 { gaps_x.iter().take(c).map(|&g| u64::from(g)).sum() };
     let gy = |r: usize| -> u64 { gaps_y.iter().take(r).map(|&g| u64::from(g)).sum() };
-    let width = cols as u64 * u64::from(w) + gx(cols);
-    let height = rows as u64 * u64::from(h) + gy(rows);
-    if width > u64::from(MAX_DIM) || height > u64::from(MAX_DIM) {
-        return Err(format!("a span of {width}x{height} is larger than {MAX_DIM} a side"));
-    }
+    let Some((width, height)) = checked_grid_dims(cols, rows, w, h, gx(cols), gy(rows)) else {
+        let width_u64 = (cols as u64).saturating_mul(u64::from(w)).saturating_add(gx(cols));
+        let height_u64 = (rows as u64).saturating_mul(u64::from(h)).saturating_add(gy(rows));
+        return Err(format!("a span of {width_u64}x{height_u64} is larger than {MAX_DIM} a side"));
+    };
     let tile = |c: usize, r: usize| -> [u32; 4] {
         [(c as u64 * u64::from(w) + gx(c)) as u32, (r as u64 * u64::from(h) + gy(r)) as u32, w, h]
     };
@@ -98,12 +120,12 @@ pub fn layout(all: &[Place], members: &[u64], gaps_x: &[u32], gaps_y: &[u32]) ->
     let mut hidden = Vec::new();
     for (c, &g) in gaps_x.iter().enumerate() {
         if g != 0 {
-            hidden.push([tile(c, 0)[0] + w, 0, g, height as u32]);
+            hidden.push([tile(c, 0)[0] + w, 0, g, height]);
         }
     }
     for (r, &g) in gaps_y.iter().enumerate() {
         if g != 0 {
-            hidden.push([0, tile(0, r)[1] + h, width as u32, g]);
+            hidden.push([0, tile(0, r)[1] + h, width, g]);
         }
     }
     /* Members spread; monitors wholly past the group move along. */

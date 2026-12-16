@@ -58,3 +58,91 @@ pub fn monotonic_us() -> u64 {
     let nsec = u64::try_from(ts.tv_nsec).unwrap_or(0);
     sec.saturating_mul(1_000_000).saturating_add(nsec / 1_000)
 }
+
+#[cfg(test)]
+mod w16_tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_place_rect_and_workspace_token_guards() {
+        let mut n = catalogue::MAX_MESSAGES_PER_SEC - 1;
+        let mut told = false;
+        assert_eq!(daemon::step_message_rate(false, &mut n, &mut told), (true, false));
+        assert_eq!(daemon::step_message_rate(false, &mut n, &mut told), (false, true));
+        assert_eq!(daemon::step_message_rate(false, &mut n, &mut told), (false, false));
+        n = u32::MAX;
+        assert_eq!(daemon::step_message_rate(false, &mut n, &mut told), (false, false));
+        assert_eq!(n, u32::MAX);
+        assert_eq!(daemon::step_message_rate(true, &mut n, &mut told), (true, false));
+        assert_eq!(n, 1);
+
+        assert!(daemon::valid_place_rect(None));
+        assert!(daemon::valid_place_rect(Some([0.0, 10.0, 100.0, 50.0])));
+        assert!(!daemon::valid_place_rect(Some([0.0, 0.0, 0.0, 50.0])));
+        assert!(!daemon::valid_place_rect(Some([f32::NAN, 0.0, 10.0, 10.0])));
+        assert!(!daemon::valid_place_rect(Some([0.0, 0.0, f32::INFINITY, 10.0])));
+
+        assert!(daemon::plausible_workspace_bytes(b"work-1"));
+        assert!(!daemon::plausible_workspace_bytes(b""));
+        assert!(!daemon::plausible_workspace_bytes(b"-bad"));
+        assert!(!daemon::plausible_workspace_bytes(b"Bad"));
+        assert!(!daemon::plausible_workspace_bytes(&[b'a'; 33]));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_step_message_rate_bounded_and_tells_once() {
+        let reset: bool = kani::any();
+        let mut n: u32 = kani::any();
+        let mut told: bool = kani::any();
+        let was_told = !reset && told;
+        let (allow, first_drop) = daemon::step_message_rate(reset, &mut n, &mut told);
+        assert!(n >= 1);
+        if allow {
+            assert!(n <= catalogue::MAX_MESSAGES_PER_SEC);
+            assert!(!first_drop);
+        } else {
+            assert!(n > catalogue::MAX_MESSAGES_PER_SEC);
+            assert!(told);
+            assert_eq!(first_drop, !was_told);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_valid_place_rect_rejects_nan_inf_and_nonpositive() {
+        let is_some: bool = kani::any();
+        let rect = if is_some {
+            Some([kani::any(), kani::any(), kani::any(), kani::any()])
+        } else {
+            None
+        };
+        if daemon::valid_place_rect(rect) {
+            if let Some(r) = rect {
+                assert!(r[0].is_finite() && r[1].is_finite());
+                assert!(r[2].is_finite() && r[3].is_finite());
+                assert!(r[2] > 0.0 && r[3] > 0.0);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_plausible_workspace_bytes_token_safety() {
+        assert!(!daemon::plausible_workspace_bytes(&[b'a'; 33]));
+
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        let w = &buf[..len];
+        if daemon::plausible_workspace_bytes(w) {
+            assert!(!w.is_empty() && w.len() <= 32);
+            assert!(w[0].is_ascii_lowercase() || w[0].is_ascii_digit());
+            assert_ne!(w[0], b'-');
+            assert_ne!(w[0], b'/');
+        }
+    }
+}

@@ -139,7 +139,7 @@ pub fn pack_stage_to_rootfs_tar(
         let hdr = build_ustar_header(&tar_path, mode, f.size, b'0')?;
         out.write_all(&hdr).map_err(|e| format!("write tar hdr: {e}"))?;
 
-        let mut reader = src.take(f.size + 1);
+        let mut reader = src.take(f.size.saturating_add(1));
         let mut copied: u64 = 0;
         loop {
             let n = reader

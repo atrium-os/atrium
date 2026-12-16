@@ -31,3 +31,6 @@ aqueduct = { path = "../../aqueduct" }
 fresco-protocol = { path = "../../fresco-protocol" }
 sha2 = "0.10"
 tempfile = "3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

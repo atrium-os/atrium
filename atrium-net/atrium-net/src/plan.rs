@@ -84,11 +84,40 @@ impl Applied {
     }
 }
 
+pub(crate) fn is_port_bytes(name: &[u8]) -> bool {
+    const VIRTUAL: [&[u8]; 13] = [
+        b"lo", b"bridge", b"tap", b"tun", b"epair", b"vlan", b"gif",
+        b"gre", b"pflog", b"pfsync", b"wg", b"lagg", b"enc",
+    ];
+    if name.is_empty() {
+        return false;
+    }
+    let mut k = 0usize;
+    while k < VIRTUAL.len() {
+        let p = VIRTUAL[k];
+        if name.len() >= p.len() {
+            let mut matched = true;
+            let mut j = 0usize;
+            while j < p.len() {
+                if name[j] != p[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched && (name.len() == p.len() || name[p.len()].is_ascii_digit()) {
+                return false;
+            }
+        }
+        k += 1;
+    }
+    true
+}
+
 /// An interface atrium-net could manage when it arrives: not loopback, a
 /// tunnel, a bridge, or a jail's or VPN's own virtual interface.
 pub fn is_port(name: &str) -> bool {
-    const VIRTUAL: [&str; 13] = ["lo", "bridge", "tap", "tun", "epair", "vlan", "gif", "gre", "pflog", "pfsync", "wg", "lagg", "enc"];
-    !name.is_empty() && !VIRTUAL.iter().any(|v| name.strip_prefix(v).is_some_and(|r| r.bytes().next().map_or(true, |c| c.is_ascii_digit())))
+    is_port_bytes(name.as_bytes())
 }
 
 #[cfg(test)]

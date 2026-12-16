@@ -193,12 +193,42 @@ pub struct Outcome {
     pub ended: bool,
 }
 
+pub(crate) fn is_report_line_bytes(b: &[u8]) -> bool {
+    let mut tab = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\t' {
+            tab = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(t) = tab else { return false };
+    if t == 0 || t > 2 {
+        return false;
+    }
+    if !b[0].is_ascii_uppercase() {
+        return false;
+    }
+    let mut j = 1usize;
+    while j < t {
+        if !(b[j].is_ascii_uppercase() || b[j].is_ascii_digit()) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+pub(crate) fn checked_peek_bounds(start: usize, len: usize, url_len: usize) -> bool {
+    url_len <= MAX_URL
+        && len > 0
+        && start.checked_add(len).is_some_and(|e| e <= MAX_PEEK)
+}
+
 /// A report line: a short upper-case tag, a tab. Nothing else is.
 fn is_report_line(l: &str) -> bool {
-    let tag = l.split('\t').next().unwrap_or("");
-    l.contains('\t') && (1..=2).contains(&tag.len())
-        && tag.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-        && tag.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    is_report_line_bytes(l.as_bytes())
 }
 
 fn read_n(r: &mut impl Read, n: usize, what: &str) -> Result<Vec<u8>, String> {
@@ -302,7 +332,7 @@ pub fn drive_streaming(
             let f: Vec<&str> = p.splitn(3, ' ').collect();
             let num = |i: usize| f.get(i).and_then(|v| v.parse::<usize>().ok());
             let frame = match (num(0), num(1), f.get(2)) {
-                (Some(start), Some(len), Some(url)) if url.len() <= MAX_URL && len > 0 && start.checked_add(len).is_some_and(|e| e <= MAX_PEEK) =>
+                (Some(start), Some(len), Some(url)) if checked_peek_bounds(start, len, url.len()) =>
                     fetch(Ask::Peek { url, start, len }),
                 (Some(_), Some(_), Some(url)) if url.len() > MAX_URL =>
                     crate::fetch::Reply::Err(format!("refused: a {}-byte URL, over the {MAX_URL}-byte limit", url.len())).to_frame(),
@@ -382,7 +412,7 @@ pub fn drive_streaming(
             o.ended = true;
             break;
         } else if is_report_line(&line) {
-            if o.report.len() + line.len() > MAX_REPORT { return Err("report over its limit".into()) }
+            if o.report.len().saturating_add(line.len()).saturating_add(1) > MAX_REPORT { return Err("report over its limit".into()) }
             o.report.push_str(&line);
             o.report.push('\n');
         } else {

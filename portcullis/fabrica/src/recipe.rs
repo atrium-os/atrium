@@ -1159,20 +1159,43 @@ pub fn is_lower_hex(s: &str, expected_len: usize) -> bool {
 /// Safe relative path: non-empty, bounded, no leading/trailing `/`, no `\`,
 /// no `.` or `..` segments, no empty segments, only plain safe ASCII bytes.
 pub fn is_safe_rel_path(p: &str, max_len: usize) -> bool {
-    if p.is_empty() || p.len() > max_len || p.starts_with('/') || p.ends_with('/') {
+    is_safe_rel_path_bytes(p.as_bytes(), max_len)
+}
+
+/// Zero-allocation byte-level validator for [`is_safe_rel_path`].
+pub(crate) fn is_safe_rel_path_bytes(bytes: &[u8], max_len: usize) -> bool {
+    if bytes.is_empty() || bytes.len() > max_len {
         return false;
     }
-    if p.contains('\\') {
+    if bytes[0] == b'/' || bytes[bytes.len() - 1] == b'/' {
         return false;
     }
-    p.split('/').all(|c| {
-        !c.is_empty()
-            && c != "."
-            && c != ".."
-            && c.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'@')
-            })
-    })
+    let mut seg_len = 0usize;
+    let mut all_dots = true;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            return false;
+        }
+        if b == b'/' {
+            if seg_len == 0 || (all_dots && (seg_len == 1 || seg_len == 2)) {
+                return false;
+            }
+            seg_len = 0;
+            all_dots = true;
+        } else {
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'@')) {
+                return false;
+            }
+            if b != b'.' {
+                all_dots = false;
+            }
+            seg_len += 1;
+        }
+        i += 1;
+    }
+    !(all_dots && (seg_len == 1 || seg_len == 2))
 }
 
 /// Safe Cargo binary name: 1..=64 bytes of `[A-Za-z0-9_-]`, never starting with `-`.

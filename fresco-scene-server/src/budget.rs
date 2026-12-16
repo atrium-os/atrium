@@ -61,8 +61,8 @@ impl Ledger {
         self.release(id);
         self.entries.insert(id, (writer, bytes));
         let t = self.by_writer.entry(writer).or_default();
-        t.0 += 1;
-        t.1 += bytes;
+        t.0 = t.0.saturating_add(1);
+        t.1 = t.1.saturating_add(bytes);
     }
 
     /// `id` is gone.
@@ -103,18 +103,34 @@ pub fn node_bytes(params_len: usize) -> u64 {
 }
 
 /// What a bound texture costs: its texels times their size.
-pub fn texture_bytes(desc: &fresco_protocol::TextureDesc) -> u64 {
-    let bpp = match desc.format {
+pub(crate) fn checked_texture_bytes_for(
+    width: u32,
+    height: u32,
+    format: fresco_protocol::TextureFormat,
+) -> u64 {
+    let bpp: u64 = match format {
         fresco_protocol::TextureFormat::Rgba8UnormSrgb => 4,
         fresco_protocol::TextureFormat::R8Unorm => 1,
     };
-    desc.width as u64 * desc.height as u64 * bpp
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(bpp)
+}
+
+pub fn texture_bytes(desc: &fresco_protocol::TextureDesc) -> u64 {
+    checked_texture_bytes_for(desc.width, desc.height, desc.format)
 }
 
 /// What a glyph run costs in scene bytes (it is shaped here, so its size is
 /// that of the run, not of the text sent).
+pub(crate) fn saturating_glyph_run_bytes(glyphs: usize, inst_size: usize) -> u64 {
+    let g = u64::try_from(glyphs).unwrap_or(u64::MAX);
+    let s = u64::try_from(inst_size).unwrap_or(u64::MAX);
+    64u64.saturating_add(g.saturating_mul(s))
+}
+
 pub fn glyph_run_bytes(glyphs: usize) -> u64 {
-    64 + glyphs as u64 * std::mem::size_of::<fresco_protocol::GlyphInstance>() as u64
+    saturating_glyph_run_bytes(glyphs, std::mem::size_of::<fresco_protocol::GlyphInstance>())
 }
 
 #[cfg(test)]

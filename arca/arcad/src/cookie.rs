@@ -297,7 +297,17 @@ pub fn applies(domain: &str, a: &Attrs, host: &str, path: &str, now: u64) -> boo
 /// earlier created.
 pub fn header(mut cs: Vec<(String, LockedBuf, usize, u64)>) -> std::io::Result<LockedBuf> {
     cs.sort_by(|a, b| b.2.cmp(&a.2).then(a.3.cmp(&b.3)));
-    let total: usize = cs.iter().map(|c| c.0.len() + 1 + c.1.len() + 2).sum::<usize>().saturating_sub(2);
+    let total = cs
+        .iter()
+        .try_fold(0usize, |acc, c| {
+            c.0.len()
+                .checked_add(1)?
+                .checked_add(c.1.len())?
+                .checked_add(2)?
+                .checked_add(acc)
+        })
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "cookie header overflow"))?
+        .saturating_sub(2);
     let mut out = LockedBuf::zeroed(total)?;
     let mut at = 0;
     for (i, (n, v, _, _)) in cs.iter().enumerate() {

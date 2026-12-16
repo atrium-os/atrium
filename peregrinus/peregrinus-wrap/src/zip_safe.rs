@@ -143,59 +143,118 @@ fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     !crc
 }
 
-/// Validate a ZIP entry path and normalize trailing `/` for directories.
-fn validate_zip_path(raw: &str) -> Result<(String, bool), ZipError> {
-    let bad = |reason: &'static str| ZipError::InvalidPath {
-        path: raw.to_owned(),
-        reason,
-    };
+pub(crate) fn valid_zip_path_bytes(raw: &[u8]) -> Result<(usize, bool), &'static str> {
     if raw.is_empty() {
-        return Err(bad("empty path"));
+        return Err("empty path");
     }
     if raw.len() > MAX_PATH_BYTES {
-        return Err(bad("path exceeds 256 bytes"));
+        return Err("path exceeds 256 bytes");
     }
-    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-        return Err(bad("control or NUL byte in path"));
+    if raw[0] == b'/' {
+        return Err("leading slash not allowed");
     }
-    if raw.starts_with('/') {
-        return Err(bad("leading slash not allowed"));
+    if raw[0] == b':' || (raw.len() > 1 && raw[1] == b':') {
+        return Err("drive prefix not allowed");
     }
-    if raw.contains('\\') {
-        return Err(bad("backslash not allowed"));
-    }
-    if raw.as_bytes().get(1) == Some(&b':') || raw.starts_with(':') {
-        return Err(bad("drive prefix not allowed"));
-    }
-
-    let (clean, is_dir) = match raw.strip_suffix('/') {
-        Some(stripped) => (stripped, true),
-        None => (raw, false),
+    let (clean_len, is_dir) = if raw[raw.len() - 1] == b'/' {
+        (raw.len() - 1, true)
+    } else {
+        (raw.len(), false)
     };
-    if clean.is_empty() || clean.ends_with('/') {
-        return Err(bad("empty path or double trailing slash"));
+    if clean_len == 0 || raw[clean_len - 1] == b'/' {
+        return Err("empty path or double trailing slash");
     }
-
     let mut depth = 0usize;
-    for seg in clean.split('/') {
-        if seg.is_empty() {
-            return Err(bad("empty path segment"));
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i <= clean_len {
+        let is_sep = i == clean_len || raw[i] == b'/';
+        if i < clean_len {
+            let b = raw[i];
+            if b == 0 || b < 0x20 || b == 0x7f {
+                return Err("control or NUL byte in path");
+            }
+            if b == b'\\' {
+                return Err("backslash not allowed");
+            }
         }
-        if seg == "." || seg == ".." {
-            return Err(bad("'.' and '..' segments are not allowed"));
+        if is_sep {
+            let seg_len = i - seg_start;
+            if seg_len == 0 {
+                return Err("empty path segment");
+            }
+            if (seg_len == 1 && raw[seg_start] == b'.')
+                || (seg_len == 2 && raw[seg_start] == b'.' && raw[seg_start + 1] == b'.')
+            {
+                return Err("'.' and '..' segments are not allowed");
+            }
+            depth = depth.saturating_add(1);
+            if depth > MAX_PATH_DEPTH {
+                return Err("path depth exceeds 32 segments");
+            }
+            seg_start = i + 1;
         }
-        depth = depth.saturating_add(1);
-        if depth > MAX_PATH_DEPTH {
-            return Err(bad("path depth exceeds 32 segments"));
-        }
+        i += 1;
     }
-    Ok((clean.to_owned(), is_dir))
+    Ok((clean_len, is_dir))
 }
 
-struct Eocd {
-    entries: usize,
-    cd_size: usize,
-    cd_offset: u64,
+/// Validate a ZIP entry path and normalize trailing `/` for directories.
+fn validate_zip_path(raw: &str) -> Result<(String, bool), ZipError> {
+    let (clean_len, is_dir) = valid_zip_path_bytes(raw.as_bytes()).map_err(|reason| {
+        ZipError::InvalidPath {
+            path: raw.to_owned(),
+            reason,
+        }
+    })?;
+    Ok((raw[..clean_len].to_owned(), is_dir))
+}
+
+pub(crate) struct Eocd {
+    pub(crate) entries: usize,
+    pub(crate) cd_size: usize,
+    pub(crate) cd_offset: u64,
+}
+
+pub(crate) fn validate_eocd_record(rec: &[u8; 22], eocd_offset: u64) -> Result<Eocd, ZipError> {
+    if rec[0..4] != SIG_EOCD {
+        return Err(ZipError::Corrupt("missing EOCD signature"));
+    }
+    let disk_num = u16_le(rec, 4)?;
+    let cd_disk = u16_le(rec, 6)?;
+    let disk_entries = u16_le(rec, 8)?;
+    let total_entries = u16_le(rec, 10)?;
+    let cd_size_u32 = u32_le(rec, 12)?;
+    let cd_offset_u32 = u32_le(rec, 16)?;
+
+    if disk_num != 0 || cd_disk != 0 || disk_entries != total_entries {
+        return Err(ZipError::Unsupported("multi-disk zip archives are unsupported"));
+    }
+    if total_entries == u16::MAX || cd_size_u32 == u32::MAX || cd_offset_u32 == u32::MAX {
+        return Err(ZipError::Unsupported("ZIP64 archives are unsupported"));
+    }
+
+    let entries = usize::from(total_entries);
+    if entries > MAX_ZIP_ENTRIES {
+        return Err(ZipError::LimitExceeded("zip entry count exceeds 4096"));
+    }
+    let cd_size = usize::try_from(cd_size_u32)
+        .map_err(|_| ZipError::LimitExceeded("central directory size overflow"))?;
+    if cd_size > MAX_CENTRAL_DIR_BYTES {
+        return Err(ZipError::LimitExceeded("central directory exceeds 16 MiB"));
+    }
+    let cd_offset = u64::from(cd_offset_u32);
+    let cd_end = cd_offset
+        .checked_add(u64::from(cd_size_u32))
+        .ok_or(ZipError::Corrupt("central directory end overflow"))?;
+    if cd_end > eocd_offset {
+        return Err(ZipError::Corrupt("central directory overlaps EOCD"));
+    }
+    Ok(Eocd {
+        entries,
+        cd_size,
+        cd_offset,
+    })
 }
 
 fn parse_eocd<R: Read + Seek>(r: &mut R, archive_len: u64) -> Result<Eocd, ZipError> {
@@ -217,47 +276,14 @@ fn parse_eocd<R: Read + Seek>(r: &mut R, archive_len: u64) -> Result<Eocd, ZipEr
         if tail.get(pos..pos + 4) == Some(&SIG_EOCD) {
             let comment_len = usize::from(u16_le(&tail, pos + 20)?);
             if pos.checked_add(22).and_then(|v| v.checked_add(comment_len)) == Some(tail.len()) {
-                let disk_num = u16_le(&tail, pos + 4)?;
-                let cd_disk = u16_le(&tail, pos + 6)?;
-                let disk_entries = u16_le(&tail, pos + 8)?;
-                let total_entries = u16_le(&tail, pos + 10)?;
-                let cd_size_u32 = u32_le(&tail, pos + 12)?;
-                let cd_offset_u32 = u32_le(&tail, pos + 16)?;
-
-                if disk_num != 0 || cd_disk != 0 || disk_entries != total_entries {
-                    return Err(ZipError::Unsupported("multi-disk zip archives are unsupported"));
-                }
-                if total_entries == u16::MAX
-                    || cd_size_u32 == u32::MAX
-                    || cd_offset_u32 == u32::MAX
-                {
-                    return Err(ZipError::Unsupported("ZIP64 archives are unsupported"));
-                }
-
-                let entries = usize::from(total_entries);
-                if entries > MAX_ZIP_ENTRIES {
-                    return Err(ZipError::LimitExceeded("zip entry count exceeds 4096"));
-                }
-                let cd_size = usize::try_from(cd_size_u32)
-                    .map_err(|_| ZipError::LimitExceeded("central directory size overflow"))?;
-                if cd_size > MAX_CENTRAL_DIR_BYTES {
-                    return Err(ZipError::LimitExceeded("central directory exceeds 16 MiB"));
-                }
-                let cd_offset = u64::from(cd_offset_u32);
+                let rec: [u8; 22] = tail
+                    .get(pos..pos + 22)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or(ZipError::Corrupt("truncated EOCD record"))?;
                 let eocd_offset = tail_start
                     .checked_add(u64::try_from(pos).map_err(|_| ZipError::Corrupt("eocd pos"))?)
                     .ok_or(ZipError::Corrupt("eocd offset overflow"))?;
-                let cd_end = cd_offset
-                    .checked_add(u64::from(cd_size_u32))
-                    .ok_or(ZipError::Corrupt("central directory end overflow"))?;
-                if cd_end > eocd_offset {
-                    return Err(ZipError::Corrupt("central directory overlaps EOCD"));
-                }
-                return Ok(Eocd {
-                    entries,
-                    cd_size,
-                    cd_offset,
-                });
+                return validate_eocd_record(&rec, eocd_offset);
             }
         }
         if pos == 0 {

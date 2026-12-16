@@ -63,6 +63,11 @@ pub struct Verifier<F: Fn(&str, &str) -> Result<String, String>> {
     tries: HashMap<String, Tries>,
 }
 
+/// Compute bounded exponential lockout duration without overflowing `u32` or `Duration`.
+pub(crate) fn lockout_duration(lockouts: u32) -> Duration {
+    FIRST_LOCKOUT.saturating_mul(1 << lockouts.min(10)).min(MAX_LOCKOUT)
+}
+
 impl<F: Fn(&str, &str) -> Result<String, String>> Verifier<F> {
     pub fn new(check: F) -> Verifier<F> {
         Verifier { check, tries: HashMap::new() }
@@ -85,10 +90,10 @@ impl<F: Fn(&str, &str) -> Result<String, String>> Verifier<F> {
             *t = Tries::default();
             return Answer { ok: true, locked_secs: 0 };
         }
-        t.failures += 1;
+        t.failures = t.failures.saturating_add(1);
         if t.failures >= FREE_FAILURES {
-            let lock = FIRST_LOCKOUT.saturating_mul(1 << t.lockouts.min(10)).min(MAX_LOCKOUT);
-            t.lockouts += 1;
+            let lock = lockout_duration(t.lockouts);
+            t.lockouts = t.lockouts.saturating_add(1);
             t.failures = 0;
             t.until = Some(now + lock);
             return Answer { ok: false, locked_secs: lock.as_secs() };

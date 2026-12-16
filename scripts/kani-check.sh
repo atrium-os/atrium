@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 298
+    gate_begin kani 330
 else
     RUN_VAAHANA=1
-    gate_begin kani 300
+    gate_begin kani 332
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -880,5 +880,101 @@ run_kani_crate \
     "$ROOT/mail/mail-sync/Cargo.toml" \
     3 \
     --lib
+
+run_kani_crate \
+    "arcad" \
+    "$ROOT/arca/arcad/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "arca-courierd" \
+    "$ROOT/arca/arca-courierd/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "opifex" \
+    "$ROOT/portcullis/Cargo.toml" \
+    3 \
+    -p opifex --lib
+
+run_kani_crate \
+    "ostiarius" \
+    "$ROOT/portcullis/Cargo.toml" \
+    3 \
+    -p ostiarius --lib
+
+run_kani_crate \
+    "sigillum-softkey" \
+    "$ROOT/sigillum/Cargo.toml" \
+    3 \
+    -p sigillum-softkey --lib
+
+run_kani_crate \
+    "peregrinus-pack" \
+    "$ROOT/peregrinus/peregrinus-pack/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "peregrinus-wrap" \
+    "$ROOT/peregrinus/peregrinus-wrap/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-worker" \
+    "$ROOT/sdk/Cargo.toml" \
+    3 \
+    -p atrium-worker --lib
+
+run_kani_crate \
+    "peregrinus-runtime" \
+    "$ROOT/peregrinus/peregrinus-runtime/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "navigator-prerender" \
+    "$ROOT/navigator-prerender/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-net" \
+    "$ROOT/atrium-net/Cargo.toml" \
+    3 \
+    -p atrium-net --lib
+
+run_kani_crate \
+    "fresco-scene-server" \
+    "$ROOT/fresco-scene-server/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "forum-wm" \
+    "$ROOT/forum-wm/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "limen" \
+    "$ROOT/limen/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "monstrator" \
+    "$ROOT/monstrator/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "fabrica" \
+    "$ROOT/portcullis/Cargo.toml" \
+    3 \
+    -p fabrica --lib
 
 gate_end

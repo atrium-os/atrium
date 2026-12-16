@@ -42,7 +42,7 @@ static BOARD: Mutex<Board> = Mutex::new(Board {
 /// Connection `conn` of app `app_id` (its events to `tx`) sent `m`.
 pub fn apply(app_id: &str, conn: u64, tx: &Sender<FromStatus>, m: ToStatus) {
     let mut b = BOARD.lock().unwrap();
-    b.generation += 1;
+    b.generation = b.generation.saturating_add(1);
     let generation = b.generation;
     match m {
         ToStatus::Set { glyph, svg, tint, tooltip, content } => {

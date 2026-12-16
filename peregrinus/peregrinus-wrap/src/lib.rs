@@ -454,3 +454,125 @@ pub fn wrap_artifact(opts: &WrapOptions) -> Result<WrapResult, WrapError> {
         manifest,
     })
 }
+
+#[cfg(test)]
+mod w16_tests {
+    use super::*;
+
+    #[test]
+    fn pe_elf_zip_path_and_eocd_guards() {
+        assert!(pe_elf::probe_bytes(b"#!/bin/sh\necho hi").is_err());
+        assert!(pe_elf::probe_bytes(&[0xfe, 0xed, 0xfa, 0xcf, 0, 0]).is_err());
+
+        let mut elf = [0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[7] = 3;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        let probed = pe_elf::probe_bytes(&elf).unwrap();
+        assert_eq!(probed.kind, pe_elf::ProbeKind::Elf64);
+        assert_eq!(probed.target, Target::LinuxX86_64);
+
+        assert_eq!(zip_safe::valid_zip_path_bytes(b"bin/app"), Ok((7, false)));
+        assert_eq!(zip_safe::valid_zip_path_bytes(b"dir/"), Ok((3, true)));
+        assert!(zip_safe::valid_zip_path_bytes(b"../evil").is_err());
+        assert!(zip_safe::valid_zip_path_bytes(b"C:evil").is_err());
+        assert!(zip_safe::valid_zip_path_bytes(b"a//b").is_err());
+
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        eocd[8..10].copy_from_slice(&1u16.to_le_bytes());
+        eocd[10..12].copy_from_slice(&1u16.to_le_bytes());
+        eocd[12..16].copy_from_slice(&64u32.to_le_bytes());
+        eocd[16..20].copy_from_slice(&100u32.to_le_bytes());
+        let parsed = zip_safe::validate_eocd_record(&eocd, 200).unwrap();
+        assert_eq!((parsed.entries, parsed.cd_size, parsed.cd_offset), (1, 64, 100));
+        assert!(zip_safe::validate_eocd_record(&eocd, 163).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_pe_elf_classification_fail_closed() {
+        let pe_off: u32 = kani::any();
+        let size_of_opt: u16 = kani::any();
+        let machine: u16 = kani::any();
+        let opt_magic: u16 = kani::any();
+        let subsystem: u16 = kani::any();
+        let characteristics: u16 = kani::any();
+        let buf_len: usize = kani::any();
+        if let Ok(res) = pe_elf::classify_pe32_plus_fields(
+            pe_off,
+            size_of_opt,
+            machine,
+            opt_magic,
+            subsystem,
+            characteristics,
+            buf_len,
+        ) {
+            assert_eq!(res.kind, pe_elf::ProbeKind::Pe32Plus);
+            assert_eq!(res.target, Target::WindowsX86_64);
+            assert!((pe_off as usize) >= 0x40);
+            assert!((pe_off as usize) < pe_elf::MAX_READ_HEADER);
+            let opt_end = (pe_off as usize) + 24 + (size_of_opt as usize);
+            assert!(opt_end <= buf_len);
+        }
+
+        let ei_class: u8 = kani::any();
+        let ei_data: u8 = kani::any();
+        let ei_version: u8 = kani::any();
+        let ei_osabi: u8 = kani::any();
+        let e_type: u16 = kani::any();
+        let e_machine: u16 = kani::any();
+        let e_ehsize: u16 = kani::any();
+        if let Ok(res) = pe_elf::classify_elf64_fields(
+            ei_class, ei_data, ei_version, ei_osabi, e_type, e_machine, e_ehsize,
+        ) {
+            assert_eq!(res.kind, pe_elf::ProbeKind::Elf64);
+            assert_eq!(res.target, Target::LinuxX86_64);
+            assert_eq!(res.detected_mode, Mode::Cli);
+            assert!(!res.is_dll);
+            assert!(e_type == 2 || e_type == 3);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_valid_zip_path_bytes_blocks_traversal_and_controls() {
+        let len: usize = kani::any();
+        kani::assume(len <= 10);
+        let buf: [u8; 10] = kani::any();
+        let raw = &buf[..len];
+        if let Ok((clean_len, is_dir)) = zip_safe::valid_zip_path_bytes(raw) {
+            assert!(clean_len >= 1 && clean_len <= len);
+            assert_ne!(raw[0], b'/');
+            assert_ne!(raw[0], b':');
+            if is_dir {
+                assert_eq!(raw[len - 1], b'/');
+                assert_eq!(clean_len, len - 1);
+            } else {
+                assert_eq!(clean_len, len);
+            }
+            assert_ne!(raw[clean_len - 1], b'/');
+        }
+    }
+
+    #[kani::proof]
+    fn prove_validate_eocd_record_enforces_caps_and_non_overlap() {
+        let rec: [u8; 22] = kani::any();
+        let eocd_offset: u64 = kani::any();
+        if let Ok(eocd) = zip_safe::validate_eocd_record(&rec, eocd_offset) {
+            assert!(eocd.entries <= zip_safe::MAX_ZIP_ENTRIES);
+            assert!(eocd.cd_size <= 16 * 1024 * 1024);
+            let cd_end = eocd.cd_offset.checked_add(eocd.cd_size as u64);
+            assert!(cd_end.is_some());
+            assert!(cd_end.unwrap() <= eocd_offset);
+        }
+    }
+}

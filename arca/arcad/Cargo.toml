@@ -67,3 +67,6 @@ path = "src/bin/arca-probe.rs"
 name = "arca-jmap-proof"
 path = "src/bin/arca-jmap-proof.rs"
 required-features = ["legacy-jmap-worker"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

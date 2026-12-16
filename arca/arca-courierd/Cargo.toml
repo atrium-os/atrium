@@ -32,3 +32,6 @@ arca-courier = { path = "../arca-courier" }
 [[example]]
 name = "courierd-vm-probe"
 path = "examples/vm_probe.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

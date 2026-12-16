@@ -59,8 +59,8 @@ pub fn parse(v: &str) -> Vec<Candidate> {
             let ds = i;
             while i < b.len() {
                 match b[i] {
-                    b'(' => depth += 1,
-                    b')' => depth -= 1,
+                    b'(' => depth = depth.saturating_add(1),
+                    b')' => depth = depth.saturating_sub(1),
                     b',' if depth <= 0 => break,
                     _ => {}
                 }

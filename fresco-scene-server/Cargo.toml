@@ -35,3 +35,6 @@ ash             = "0.38"
 # forum_wm::arrange against the real frescod handlers (enumerate → arrange →
 # declare) in one host test — proving the loop end-to-end without a VM.
 forum-wm = { path = "../forum-wm" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -248,18 +248,25 @@ pub fn write_jaild_frame<W: Write>(mut w: W, body: &[u8]) -> Result<(), String> 
         .map_err(|e| format!("jaild write frame: {e}"))
 }
 
+/// Bounded conversion of a `jaild` frame length prefix against [`JAILD_MAX_FRAME_BYTES`].
+pub(crate) fn checked_jaild_frame_len(len: u32) -> Option<usize> {
+    if len > JAILD_MAX_FRAME_BYTES {
+        None
+    } else {
+        usize::try_from(len).ok()
+    }
+}
+
 /// Read a bounded length-prefixed frame (4-byte LE u32 + body) without ancillary fds.
 pub fn read_jaild_frame<R: Read>(mut r: R) -> Result<Vec<u8>, String> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)
         .map_err(|e| format!("jaild read frame length: {e}"))?;
     let len = u32::from_le_bytes(len_buf);
-    if len > JAILD_MAX_FRAME_BYTES {
-        return Err(format!(
-            "jaild inbound frame too large: {len} > {JAILD_MAX_FRAME_BYTES}"
-        ));
-    }
-    let mut body = vec![0u8; len as usize];
+    let body_len = checked_jaild_frame_len(len).ok_or_else(|| {
+        format!("jaild inbound frame too large: {len} > {JAILD_MAX_FRAME_BYTES}")
+    })?;
+    let mut body = vec![0u8; body_len];
     r.read_exact(&mut body)
         .map_err(|e| format!("jaild read frame body: {e}"))?;
     Ok(body)
@@ -328,12 +335,10 @@ pub fn jaild_roundtrip(
             .map_err(|e| format!("jaild read remaining header bytes: {e}"))?;
     }
     let resp_len = u32::from_le_bytes(prefix);
-    if resp_len > JAILD_MAX_FRAME_BYTES {
-        return Err(format!(
-            "jaild response frame too large: {resp_len} > {JAILD_MAX_FRAME_BYTES}"
-        ));
-    }
-    let mut resp_body = vec![0u8; resp_len as usize];
+    let body_len = checked_jaild_frame_len(resp_len).ok_or_else(|| {
+        format!("jaild response frame too large: {resp_len} > {JAILD_MAX_FRAME_BYTES}")
+    })?;
+    let mut resp_body = vec![0u8; body_len];
     stream
         .read_exact(&mut resp_body)
         .map_err(|e| format!("jaild read response body: {e}"))?;

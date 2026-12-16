@@ -14,3 +14,6 @@ libc = "0.2"
 
 [dev-dependencies]
 atrium-lease = { path = "../atrium-lease" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

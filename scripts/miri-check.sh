@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 157
+gate_begin miri 173
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -789,6 +789,156 @@ run_miri_crate "mail-store" "$REPO_ROOT/mail/mail-store" "" \
 # 157. mail-sync (--lib): UTF-8-safe ASCII timezone parsing, overflow-checked internal_date, UID range caps, and remote frame bounds.
 run_miri_crate "mail-sync" "$REPO_ROOT/mail/mail-sync" "" \
     --lib
+
+# 158. arcad (--lib): checked frame lengths, reply bounds, and SSH workspace validation (skips tempdir/TPM/symlink tests).
+run_miri_crate "arcad" "$REPO_ROOT/arca/arcad" "" \
+    --lib -- \
+    --skip courier::tests::labels_retire_and_a_live_duplicate_voids \
+    --skip share::tests::retire_and_duplicates_follow_the_courier_rule \
+    --skip tpm::tests::discover_slot_boot_files_prefers_slot_and_rejects_symlinks \
+    --skip recovery::tests::a_slot_opens_with_its_code_only
+
+# 159. arca-courierd (--lib): checked request length, candidate admission, and pool slot indexing.
+run_miri_crate "arca-courierd" "$REPO_ROOT/arca/arca-courierd" "" \
+    --lib
+
+# 160. opifex (--lib): linear byte relative-path and link-containment validation plus archive entry/take caps (skips tempdir/socket/exec tests).
+run_miri_crate "opifex" "$REPO_ROOT/portcullis" "" \
+    -p opifex --lib -- \
+    --skip runtime::tests:: \
+    --skip archive::tests:: \
+    --skip font::tests:: \
+    --skip driver::tests::driver_and_firmware_install \
+    --skip driver::tests::install_refuses_symlinked_top_files \
+    --skip driver::tests::devices_claim_only_what_is_shown \
+    --skip moderamen::tests::should_defer_unattended_tick \
+    --skip moderamen::tests::socket_fails_open \
+    --skip fdpass::tests:: \
+    --skip fetch::tests::serve_ \
+    --skip app::tests:: \
+    --skip sign::tests:: \
+    --skip layer::tests::pack \
+    --skip layer::tests::install \
+    --skip layer::tests::what_ \
+    --skip layer::tests::unsigned_needs_the_flag \
+    --skip daemon::rebuild_security_tests::validate_exec_bin \
+    --skip daemon::rebuild_security_tests::tick_defers \
+    --skip daemon::rebuild_security_tests::run_fabrica_bounded \
+    --skip daemon::rebuild_security_tests::derive_rebuild_fetch_args
+
+# 161. ostiarius (--lib): lockout duration saturation, GPU trial token/reason validators, and Crockford decode (skips tempdir/socket tests).
+run_miri_crate "ostiarius" "$REPO_ROOT/portcullis" "" \
+    -p ostiarius --lib -- \
+    --skip gpu_trial::tests:: \
+    --skip verify::tests:: \
+    --skip recovery::tests::crockford_encode_decode_matches_arcad_and_tolerates_formatting \
+    --skip tests::a_refused_key \
+    --skip tests::background_apps \
+    --skip tests::boot_requests \
+    --skip tests::cli_login \
+    --skip tests::control_handle \
+    --skip tests::control_lock \
+    --skip tests::control_unlock \
+    --skip tests::fus_keeps \
+    --skip tests::lock_shows \
+    --skip tests::login_binds \
+    --skip tests::logout_ \
+    --skip tests::no_lock \
+    --skip tests::only_forum \
+    --skip tests::oobe_ \
+    --skip tests::ostiarius_gpu_trial \
+    --skip tests::session_apps \
+    --skip tests::switching_back \
+    --skip tests::the_lock_socket
+
+# 162. sigillum-softkey (--lib): non-zero CTAP CID allocation, U2F APDU bounds, and CTAP2 PIN retry consumption.
+run_miri_crate "sigillum-softkey" "$REPO_ROOT/sigillum" "" \
+    -p sigillum-softkey --lib
+
+# 163. peregrinus-pack (--lib): runtime arch/app name/version validators and guest file mode sanitization.
+run_miri_crate "peregrinus-pack" "$REPO_ROOT/peregrinus/peregrinus-pack" "" \
+    --lib
+
+# 164. peregrinus-wrap (--lib): zero-alloc PE32+/ELF64 header field validation, ZIP path/EOCD bounds, and checked tar packing.
+run_miri_crate "peregrinus-wrap" "$REPO_ROOT/peregrinus/peregrinus-wrap" "" \
+    --lib
+
+# 165. atrium-worker (--lib): checked wire/answer/call header decoding and SCM_RIGHTS fd-count clamping (skips socketpair test).
+run_miri_crate "atrium-worker" "$REPO_ROOT/sdk" "" \
+    -p atrium-worker --lib -- \
+    --skip wire::tests::recv_exact_rejects_msg_ctrunc_when_peer_sends_too_many_fds
+
+# 166. peregrinus-runtime (--lib): checked tar octal/path/symlink-target validation and FFI argc bounds.
+run_miri_crate "peregrinus-runtime" "$REPO_ROOT/peregrinus/peregrinus-runtime" "" \
+    --lib
+
+# 167. navigator-prerender (--lib): checked peek range/bounds, saturating selector/srcset depth, and bounded report lines (skips process/tempdir/socket tests).
+run_miri_crate "navigator-prerender" "$REPO_ROOT/navigator-prerender" "" \
+    --lib -- \
+    --skip fetch::fetchd_tests:: \
+    --skip timing::tests:: \
+    --skip serve::tests::this_test_process_is_not_jailed \
+    --skip serve::tests::a_blob_ \
+    --skip serve::tests::a_child_ \
+    --skip serve::tests::a_fetch_ \
+    --skip serve::tests::a_report_ \
+    --skip serve::tests::fetches_ \
+    --skip serve::tests::hints_ \
+    --skip serve::tests::images_ \
+    --skip serve::tests::launcher_ \
+    --skip serve::tests::peeks_ \
+    --skip serve::tests::progressive_ \
+    --skip serve::tests::stated_
+
+# 168. atrium-net (--lib): DNS name, flap backoff hold-ms, and port validation (skips mDNS/process spawn tests).
+run_miri_crate "atrium-net" "$REPO_ROOT/atrium-net" "" \
+    -p atrium-net --lib -- \
+    --skip spawn::tests::
+
+# 169. fresco-scene-server (--lib): checked texture/grid dimensions, crop overflow guards, and saturating ledger/dedup counters (skips socket/font/window tests).
+run_miri_crate "fresco-scene-server" "$REPO_ROOT/fresco-scene-server" "" \
+    --lib -- \
+    --skip command::envelope_frontend::tests::f0_forum_wm_reconcile_against_frescod \
+    --skip text::tests:: \
+    --skip window::notification_tests::an_embed_shows_only_while_bound_in_its_parent
+
+# 170. forum-wm (--lib): pure layout, status, media, swipe, and geometry invariants (skips Fresco/socket/tempdir tests).
+run_miri_crate "forum-wm" "$REPO_ROOT/forum-wm" "" \
+    --lib -- game_mode::tests:: media::tests:: status::tests:: swipe_tests:: w16_tests:: \
+    --skip game_mode::tests::telemetry_fifo \
+    --skip game_mode::tests::moderamen_socket \
+    --skip game_mode::tests::perf_hud \
+    --skip game_mode::tests::e2e_frescod
+
+# 171. limen (--lib): checked message rate, placement rect, and workspace name bounds (skips handoff/manifest/share/viewer/ext/idb tests).
+run_miri_crate "limen" "$REPO_ROOT/limen" "" \
+    --lib -- \
+    --skip launch::handoff_tests:: \
+    --skip launch::usage_tests:: \
+    --skip manifests::tests:: \
+    --skip share_target::tests::a_target_waits_for_the_whole_item \
+    --skip doc_viewer::tests::thumbnail_messages_have_bounded_rgba \
+    --skip editor_ext::tests::a_big_message_goes_in_parts_and_comes_back_whole \
+    --skip web_island::idb::tests::every_change_goes_through_the_c_fields_and_back \
+    --skip web_island::tests::generated_
+
+# 172. monstrator (--lib): bounded ask reply line, overflow-free sheet cycling, and finite guard geometry (skips UnixStream draw tests).
+run_miri_crate "monstrator" "$REPO_ROOT/monstrator" "" \
+    --lib -- \
+    --skip view::tests::draw_
+
+# 173. fabrica (--lib): zero-alloc safe relative path, checked tar octal/padding, and jaild frame length cap (skips tempdir/filesystem tests).
+run_miri_crate "fabrica" "$REPO_ROOT/portcullis" "" \
+    -p fabrica --lib -- \
+    --skip audit::tests::elf64_auditor \
+    --skip fetch::tests:: \
+    --skip build::tests::commit_staged_bundle \
+    --skip build::tests::cargo_target_cache \
+    --skip build::tests::host_cross_config \
+    --skip build::tests::lib_soname \
+    --skip fleet::tests::stage_file_excl \
+    --skip fleet::tests::deterministic_tar_gz \
+    --skip rebuild::tests::
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
 # crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`

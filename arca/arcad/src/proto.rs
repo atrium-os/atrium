@@ -675,6 +675,12 @@ pub mod status {
     pub const TPM_FIRMWARE_UNTRUSTED: u8 = 16;
 }
 
+/// Validate a 4-byte little-endian frame length against `[min, MAX_FRAME]`.
+pub(crate) fn checked_frame_len(len: [u8; 4], min: usize) -> Option<usize> {
+    let n = u32::from_le_bytes(len) as usize;
+    (min..=MAX_FRAME).contains(&n).then_some(n)
+}
+
 /// Read one frame into locked memory. `Ok(None)` at a clean end of stream.
 pub fn read_frame(r: &mut impl Read) -> io::Result<Option<LockedBuf>> {
     let mut len = [0u8; 4];
@@ -683,10 +689,8 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<LockedBuf>> {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e),
     }
-    let n = u32::from_le_bytes(len) as usize;
-    if !(2..=MAX_FRAME).contains(&n) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame length"));
-    }
+    let n = checked_frame_len(len, 2)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length"))?;
     let mut buf = LockedBuf::zeroed(n)?;
     r.read_exact(buf.as_mut())?;
     Ok(Some(buf))
@@ -695,10 +699,10 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<LockedBuf>> {
 /// Write a reply frame. The body may be secret (RELEASE); it goes straight
 /// from locked memory to the socket.
 pub fn write_reply(w: &mut impl Write, status: u8, body: &[u8]) -> io::Result<()> {
-    let n = 1 + body.len();
-    if n > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "reply too large"));
-    }
+    let n = 1usize
+        .checked_add(body.len())
+        .filter(|&n| n <= MAX_FRAME)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "reply too large"))?;
     w.write_all(&(n as u32).to_le_bytes())?;
     w.write_all(&[status])?;
     w.write_all(body)?;
@@ -707,10 +711,10 @@ pub fn write_reply(w: &mut impl Write, status: u8, body: &[u8]) -> io::Result<()
 
 /// Write a request frame (clients and tests).
 pub fn write_request(w: &mut impl Write, op: u16, body: &[u8]) -> io::Result<()> {
-    let n = 2 + body.len();
-    if n > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "request too large"));
-    }
+    let n = 2usize
+        .checked_add(body.len())
+        .filter(|&n| n <= MAX_FRAME)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "request too large"))?;
     w.write_all(&(n as u32).to_le_bytes())?;
     w.write_all(&op.to_le_bytes())?;
     w.write_all(body)?;
@@ -738,22 +742,25 @@ pub enum AppReply {
     SmimeCertificates,
 }
 
+/// Enforce exact status/length expectations before allocating for an ordinary app reply.
+pub(crate) fn app_reply_valid_len(status: u8, kind: &AppReply, len: usize) -> bool {
+    if status != status::OK {
+        return len == 0;
+    }
+    match kind {
+        AppReply::Empty => len == 0,
+        AppReply::MailItems => len == 32,
+        AppReply::Ticket => len == 16,
+        AppReply::Count => len == 4,
+        AppReply::AuthorizationUrl => (1..=8192).contains(&len),
+        AppReply::SmimeContentKey => matches!(len, 16 | 32),
+        AppReply::SmimeCertificates => (4..=4 + SMIME_CERTS_MAX * (4 + SMIME_CERT_MAX)).contains(&len),
+    }
+}
+
 pub fn read_app_reply(r: &mut impl Read, kind: AppReply) -> io::Result<(u8, Vec<u8>)> {
     let (status, len) = reply_header(r)?;
-    let valid = if status != status::OK {
-        len == 0
-    } else {
-        match kind {
-            AppReply::Empty => len == 0,
-            AppReply::MailItems => len == 32,
-            AppReply::Ticket => len == 16,
-            AppReply::Count => len == 4,
-            AppReply::AuthorizationUrl => (1..=8192).contains(&len),
-            AppReply::SmimeContentKey => matches!(len, 16 | 32),
-            AppReply::SmimeCertificates => (4..=4 + SMIME_CERTS_MAX * (4 + SMIME_CERT_MAX)).contains(&len),
-        }
-    };
-    if !valid {
+    if !app_reply_valid_len(status, &kind, len) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid app reply length"));
     }
     let mut body = vec![0; len];
@@ -764,10 +771,8 @@ pub fn read_app_reply(r: &mut impl Read, kind: AppReply) -> io::Result<(u8, Vec<
 fn reply_header(r: &mut impl Read) -> io::Result<(u8, usize)> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
-    let n = u32::from_le_bytes(len) as usize;
-    if !(1..=MAX_FRAME).contains(&n) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame length"));
-    }
+    let n = checked_frame_len(len, 1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame length"))?;
     let mut st = [0u8; 1];
     r.read_exact(&mut st)?;
     Ok((st[0], n - 1))

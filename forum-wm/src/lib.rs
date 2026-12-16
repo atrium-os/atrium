@@ -38,17 +38,36 @@ impl Screen {
     /// `pt` points in this screen's device pixels (rounded up, so a
     /// reservation never comes out short of what is drawn in it).
     pub fn px(&self, pt: i32) -> i32 {
-        (pt as i64 * self.scale_milli.max(1) as i64 + 999).div_euclid(1000) as i32
+        safe_screen_px(pt, self.scale_milli)
     }
 
     pub fn work_area(&self) -> WmRect {
-        let (bar, dock) = (self.px(self.bar_h), self.px(self.dock_h));
-        WmRect {
-            x: self.rect.x,
-            y: self.rect.y + bar,
-            w: self.rect.w,
-            h: self.rect.h - bar - dock,
-        }
+        safe_work_area(*self)
+    }
+}
+
+pub(crate) fn safe_screen_px(pt: i32, scale_milli: u32) -> i32 {
+    let scale = i64::from(scale_milli.max(1));
+    let num = i64::from(pt).saturating_mul(scale).saturating_add(999);
+    num.div_euclid(1000).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+pub(crate) fn safe_work_area(screen: Screen) -> WmRect {
+    let bar = i64::from(safe_screen_px(screen.bar_h, screen.scale_milli)).max(0);
+    let dock = i64::from(safe_screen_px(screen.dock_h, screen.scale_milli)).max(0);
+    let y = i64::from(screen.rect.y)
+        .saturating_add(bar)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let h = i64::from(screen.rect.h)
+        .saturating_sub(bar)
+        .saturating_sub(dock)
+        .max(0)
+        .min(i64::from(i32::MAX)) as i32;
+    WmRect {
+        x: screen.rect.x,
+        y,
+        w: screen.rect.w.max(0),
+        h,
     }
 }
 
@@ -95,16 +114,33 @@ fn slot_layer(s: &WmSurfaceInfo, front: u32, tiled: bool) -> i32 {
     }
 }
 
+pub(crate) fn safe_tile_column(wa: WmRect, i: usize, n: usize) -> WmRect {
+    if n <= 1 || i >= n || wa.w <= 0 || wa.h <= 0 {
+        return WmRect { w: wa.w.max(0), h: wa.h.max(0), ..wa };
+    }
+    let n_i64 = i64::try_from(n).unwrap_or(i64::MAX).max(1);
+    let i_i64 = i64::try_from(i).unwrap_or(n_i64 - 1);
+    let wa_w = i64::from(wa.w);
+    let wa_x = i64::from(wa.x);
+    let col_w = wa_w / n_i64;
+    let x = wa_x.saturating_add(i_i64.saturating_mul(col_w));
+    let width = if i == n - 1 {
+        wa_x.saturating_add(wa_w).saturating_sub(x)
+    } else {
+        col_w
+    };
+    WmRect {
+        x: x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        y: wa.y,
+        w: width.clamp(0, i64::from(i32::MAX)) as i32,
+        h: wa.h,
+    }
+}
+
 /// The i-th of `n` equal columns across the work area (the split-intent tiling).
 /// The last column absorbs any rounding remainder so there's no gap.
 fn tile_column(wa: WmRect, i: usize, n: usize) -> WmRect {
-    if n <= 1 {
-        return wa;
-    }
-    let w = wa.w / n as i32;
-    let x = wa.x + i as i32 * w;
-    let width = if i == n - 1 { wa.x + wa.w - x } else { w };
-    WmRect { x, y: wa.y, w: width, h: wa.h }
+    safe_tile_column(wa, i, n)
 }
 
 /// Columns across the work area for documents with minimum widths `mins`
@@ -147,14 +183,41 @@ fn tile_columns_fit(wa: WmRect, mins: &[i32]) -> Option<Vec<WmRect>> {
     }
 }
 
+pub(crate) fn safe_grow_to_min(r: WmRect, min: (i32, i32), wa: WmRect, keep_right: bool) -> WmRect {
+    let wa_w = i64::from(wa.w).max(0);
+    let wa_h = i64::from(wa.h).max(0);
+    let w = i64::from(r.w).max(0).max(i64::from(min.0)).min(wa_w);
+    let h = i64::from(r.h).max(0).max(i64::from(min.1)).min(wa_h);
+    let raw_x = if keep_right {
+        i64::from(r.x).saturating_add(i64::from(r.w)).saturating_sub(w)
+    } else {
+        i64::from(r.x).saturating_sub((w.saturating_sub(i64::from(r.w))) / 2)
+    };
+    let raw_y = i64::from(r.y).saturating_sub((h.saturating_sub(i64::from(r.h))) / 2);
+    let max_x = i64::from(wa.x).saturating_add(wa_w).saturating_sub(w);
+    let max_y = i64::from(wa.y).saturating_add(wa_h).saturating_sub(h);
+    let x = if max_x < i64::from(wa.x) {
+        i64::from(wa.x)
+    } else {
+        raw_x.clamp(i64::from(wa.x), max_x)
+    };
+    let y = if max_y < i64::from(wa.y) {
+        i64::from(wa.y)
+    } else {
+        raw_y.clamp(i64::from(wa.y), max_y)
+    };
+    WmRect {
+        x: x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        y: y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        w: w.clamp(0, i64::from(i32::MAX)) as i32,
+        h: h.clamp(0, i64::from(i32::MAX)) as i32,
+    }
+}
+
 /// `r` grown to at least `min` (device px), within the work area `wa`:
 /// centred on where it was for a dialog, its right edge kept for a panel.
 fn grow_to_min(r: WmRect, min: (i32, i32), wa: WmRect, keep_right: bool) -> WmRect {
-    let w = r.w.max(min.0).min(wa.w);
-    let h = r.h.max(min.1).min(wa.h);
-    let x = if keep_right { r.x + r.w - w } else { r.x - (w - r.w) / 2 };
-    let y = r.y - (h - r.h) / 2;
-    WmRect { x: x.clamp(wa.x, wa.x + wa.w - w), y: y.clamp(wa.y, wa.y + wa.h - h), w, h }
+    safe_grow_to_min(r, min, wa, keep_right)
 }
 
 /// `s`'s minimum size (points) in device pixels on `screen`.
@@ -5602,5 +5665,108 @@ pub mod apps_key {
             // Answered and dropped: the next press tells nobody.
             assert_eq!(fire(), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod w16_tests {
+    use super::*;
+
+    #[test]
+    fn screen_work_area_tiling_and_grow_to_min_bounds() {
+        let s = Screen {
+            rect: WmRect { x: 0, y: 0, w: 1920, h: 100 },
+            bar_h: 200,
+            dock_h: 200,
+            scale_milli: 2000,
+        };
+        let wa = safe_work_area(s);
+        assert!(wa.h == 0 && wa.w == 1920);
+
+        let big_wa = WmRect { x: 0, y: 32, w: 1920, h: 1000 };
+        let c0 = safe_tile_column(big_wa, 0, 3);
+        let c1 = safe_tile_column(big_wa, 1, 3);
+        let c2 = safe_tile_column(big_wa, 2, 3);
+        assert_eq!(c0.w + c1.w + c2.w, 1920);
+        assert_eq!(c2.x + c2.w, 1920);
+
+        let grown = safe_grow_to_min(
+            WmRect { x: 5000, y: -200, w: -10, h: 50 },
+            (400, 300),
+            WmRect { x: 0, y: 32, w: 1000, h: 800 },
+            false,
+        );
+        assert!(grown.w >= 400 && grown.h >= 300);
+        assert!(grown.x >= 0 && grown.x + grown.w <= 1000);
+        assert!(grown.y >= 32 && grown.y + grown.h <= 832);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_safe_work_area_nonnegative_dims() {
+        let s = Screen {
+            rect: WmRect {
+                x: kani::any(),
+                y: kani::any(),
+                w: kani::any(),
+                h: kani::any(),
+            },
+            bar_h: kani::any(),
+            dock_h: kani::any(),
+            scale_milli: kani::any(),
+        };
+        let wa = safe_work_area(s);
+        assert!(wa.w >= 0);
+        assert!(wa.h >= 0);
+        assert!(wa.x == s.rect.x);
+    }
+
+    #[kani::proof]
+    fn prove_safe_tile_column_no_overflow_and_bounded_width() {
+        let wa = WmRect {
+            x: kani::any(),
+            y: kani::any(),
+            w: kani::any(),
+            h: kani::any(),
+        };
+        let n: usize = kani::any();
+        let i: usize = kani::any();
+        kani::assume(n >= 2 && n <= 8 && i < n);
+        kani::assume(wa.w > 0 && wa.h > 0);
+        kani::assume(wa.x.checked_add(wa.w).is_some());
+        let col = safe_tile_column(wa, i, n);
+        assert!(col.w >= 0);
+        assert!(col.x >= wa.x);
+        assert!(col.x.saturating_add(col.w) <= wa.x + wa.w);
+    }
+
+    #[kani::proof]
+    fn prove_safe_grow_to_min_contained_no_panic() {
+        let r = WmRect {
+            x: kani::any(),
+            y: kani::any(),
+            w: kani::any(),
+            h: kani::any(),
+        };
+        let wa = WmRect {
+            x: kani::any(),
+            y: kani::any(),
+            w: kani::any(),
+            h: kani::any(),
+        };
+        let min = (kani::any(), kani::any());
+        let keep_right: bool = kani::any();
+        kani::assume(wa.w >= 0 && wa.h >= 0);
+        kani::assume(wa.x.checked_add(wa.w).is_some());
+        kani::assume(wa.y.checked_add(wa.h).is_some());
+        let g = safe_grow_to_min(r, min, wa, keep_right);
+        assert!(g.w >= 0 && g.w <= wa.w);
+        assert!(g.h >= 0 && g.h <= wa.h);
+        assert!(g.x >= wa.x && g.x + g.w <= wa.x + wa.w);
+        assert!(g.y >= wa.y && g.y + g.h <= wa.y + wa.h);
     }
 }

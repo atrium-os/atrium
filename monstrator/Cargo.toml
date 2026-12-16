@@ -24,4 +24,7 @@ aqueduct = { path = "../aqueduct" }
 tabula = { path = "../tabula" }
 postcard = { version = "1", features = ["use-std"] }
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [workspace]

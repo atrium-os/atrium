@@ -54,3 +54,6 @@ pathfinder_simd = { path = "../navigator-fonts/vendor/pathfinder_simd" }
 [[bin]]
 name = "prerender"
 path = "src/main.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

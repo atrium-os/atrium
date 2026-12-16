@@ -129,7 +129,7 @@ impl Sheet {
         ("Open this link in\u{2026}".into(), self.shown.clone())
     }
 
-    /// A click (or Enter) on row `i` with its press `token`.
+/// A click (or Enter) on row `i` with its press `token`.
     pub fn press(&mut self, i: usize, token: [u8; 16]) -> Do {
         match self.rows().get(i) {
             Some(Row::App(a)) => match self.opens(*a) {
@@ -141,7 +141,7 @@ impl Sheet {
                 }
             },
             Some(Row::Persona) => {
-                self.into = (self.into + 1) % self.personas.len();
+                self.into = cycle_index(self.into, self.personas.len(), true);
                 self.notice = None;
                 self.focus = i;
                 Do::Redraw
@@ -176,18 +176,33 @@ impl Sheet {
         let n = self.rows().len();
         match k {
             Key::Up => {
-                self.focus = (self.focus + n - 1) % n;
+                self.focus = cycle_index(self.focus, n, false);
                 Do::Redraw
             }
             Key::Down | Key::Tab => {
-                self.focus = (self.focus + 1) % n;
+                self.focus = cycle_index(self.focus, n, true);
                 Do::Redraw
             }
             Key::Enter => self.press(self.focus, token),
-            Key::Space if matches!(self.rows()[self.focus], Row::Always | Row::Persona) => self.press(self.focus, token),
+            Key::Space if matches!(self.rows().get(self.focus), Some(Row::Always | Row::Persona)) => self.press(self.focus, token),
             Key::Escape => Do::Done(Outcome::Cancelled),
             _ => Do::Nothing,
         }
+    }
+}
+
+/// Advance or rewind a sheet index within `0..len` without overflow.
+pub(crate) fn cycle_index(cur: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let rem = cur % len;
+    if forward {
+        if rem == len - 1 { 0 } else { rem + 1 }
+    } else if rem == 0 {
+        len - 1
+    } else {
+        rem - 1
     }
 }
 

@@ -806,3 +806,88 @@ macro_rules! main {
         fn main() { $crate::serve_jail_only($f) }
     };
 }
+
+#[cfg(test)]
+mod w16_tests {
+    use super::*;
+
+    #[test]
+    fn wire_headers_cmsg_bounds_and_fd_byte_cap_guards() {
+        assert_eq!(wire::clamp_fd_count_bytes(4, 4), Some(16));
+        assert_eq!(wire::clamp_fd_count_bytes(usize::MAX, 4), None);
+
+        assert_eq!(wire::decode_answer_header([0, 4, 0, 0, 0], 64), Ok((false, 4)));
+        assert_eq!(wire::decode_answer_header([1, 4, 0, 0, 0], 64), Ok((true, 4)));
+        assert!(wire::decode_answer_header([2, 4, 0, 0, 0], 64).is_err());
+        assert!(wire::decode_answer_header([0, 65, 0, 0, 0], 64).is_err());
+
+        assert_eq!(wire::decode_call_header([1, 8, 0, 0, 0], true, 64), Ok(8));
+        assert!(wire::decode_call_header([1, 8, 0, 0, 0], false, 64).is_err());
+        assert!(wire::decode_call_header([2, 8, 0, 0, 0], false, 64).is_err());
+
+        assert_eq!(
+            wire::checked_cmsg_fd_count(100, 100, 140, 12, 16, 24, 116, 4),
+            Ok(2)
+        );
+        assert!(wire::checked_cmsg_fd_count(100, 100, 140, 12, 16, 48, 116, 4).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_checked_cmsg_fd_count_prevents_oob_and_wrap() {
+        let c_addr: usize = kani::any();
+        let buf_start: usize = kani::any();
+        let buf_end: usize = kani::any();
+        let min_hdr: usize = kani::any();
+        let hdr_min: usize = kani::any();
+        let cmsg_len: usize = kani::any();
+        let data_ptr: usize = kani::any();
+        let fd_size: usize = if kani::any() { 4 } else { 8 };
+        if let Ok(count) = wire::checked_cmsg_fd_count(
+            c_addr, buf_start, buf_end, min_hdr, hdr_min, cmsg_len, data_ptr, fd_size,
+        ) {
+            assert!(buf_start <= c_addr && c_addr <= buf_end);
+            assert!(cmsg_len >= hdr_min && cmsg_len <= buf_end - c_addr);
+            let cmsg_end = c_addr + cmsg_len;
+            assert!(cmsg_end <= buf_end);
+            assert!(data_ptr >= c_addr && data_ptr <= cmsg_end);
+            let total = count.checked_mul(fd_size);
+            assert!(total.is_some());
+            assert!(total.unwrap() <= cmsg_end - data_ptr);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_wire_answer_and_call_headers_bounded() {
+        let head: [u8; 5] = kani::any();
+        let max: usize = kani::any();
+        let has_fd: bool = kani::any();
+
+        if let Ok((is_err, len)) = wire::decode_answer_header(head, max) {
+            assert!(len <= max);
+            assert_eq!(is_err, head[0] == 1);
+            assert!(head[0] == 0 || head[0] == 1);
+        }
+        if let Ok(len) = wire::decode_call_header(head, has_fd, max) {
+            assert!(len <= max);
+            assert!(head[0] <= 1);
+            assert_eq!(head[0] == 1, has_fd);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_clamp_fd_count_bytes_no_overflow() {
+        let fd_count: usize = kani::any();
+        let fd_size: usize = if kani::any() { 4 } else { 8 };
+        if let Some(bytes) = wire::clamp_fd_count_bytes(fd_count, fd_size) {
+            assert_eq!((bytes as usize) / fd_size, fd_count);
+            assert_eq!(fd_count * fd_size, bytes as usize);
+        } else {
+            assert!(fd_count > (u32::MAX as usize) / fd_size);
+        }
+    }
+}

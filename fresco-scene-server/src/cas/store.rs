@@ -68,8 +68,8 @@ impl CasStore {
         let gen = self.generation;
         if let Some(blob) = self.blobs.get_mut(&hash) {
             blob.last_seen = gen;
-            self.dedup_hits += 1;
-            self.dedup_bytes_saved += data.len() as u64;
+            self.dedup_hits = self.dedup_hits.saturating_add(1);
+            self.dedup_bytes_saved = self.dedup_bytes_saved.saturating_add(data.len() as u64);
         } else {
             self.blobs.insert(hash, Blob {
                 data: data.to_vec(),

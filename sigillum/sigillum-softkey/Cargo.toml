@@ -12,3 +12,6 @@ p256 = { workspace = true }
 sha2 = { workspace = true }
 getrandom = { workspace = true }
 zeroize = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

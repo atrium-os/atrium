@@ -11,7 +11,7 @@
 pub mod sheet;
 pub mod view;
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -61,15 +61,25 @@ pub fn open_link_with(sock: &Path, url: &str, activation: [u8; 16], wait: Durati
     ask(sock, Ask::OpenLink { url: url.into(), activation, choose: true }, wait)
 }
 
+pub(crate) fn bounded_line_len_ok(len: usize) -> bool {
+    len > 0 && len <= MAX_LINE
+}
+
 fn ask(sock: &Path, a: Ask, wait: Duration) -> io::Result<Result<(), String>> {
     let mut s = UnixStream::connect(sock)?;
     s.set_read_timeout(Some(wait))?;
     let mut line = serde_json::to_vec(&a).map_err(io::Error::other)?;
+    if !bounded_line_len_ok(line.len().saturating_add(1)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "request exceeds MAX_LINE"));
+    }
     line.push(b'\n');
     s.write_all(&line)?;
-    let mut r = BufReader::new(s);
+    let mut r = BufReader::new(s).take((MAX_LINE as u64).saturating_add(1));
     let mut back = String::new();
     r.read_line(&mut back)?;
+    if !bounded_line_len_ok(back.len()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "answer line out of bounds"));
+    }
     match serde_json::from_str::<Answer>(back.trim_end()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))? {
         Answer::Opened => Ok(Ok(())),
         Answer::NotOpened { why } => Ok(Err(why)),
@@ -107,5 +117,70 @@ mod tests {
         let s = serde_json::to_string(&a).unwrap();
         assert_eq!(serde_json::from_str::<Ask>(&s).unwrap(), a);
         assert!(s.len() < MAX_LINE);
+    }
+}
+
+#[cfg(test)]
+mod w16_tests {
+    use super::*;
+
+    #[test]
+    fn line_bounds_sheet_cycle_and_view_guard_invariants() {
+        assert!(bounded_line_len_ok(1));
+        assert!(bounded_line_len_ok(MAX_LINE));
+        assert!(!bounded_line_len_ok(0));
+        assert!(!bounded_line_len_ok(MAX_LINE + 1));
+
+        assert_eq!(sheet::cycle_index(0, 0, true), 0);
+        assert_eq!(sheet::cycle_index(usize::MAX, 4, true), 0);
+        assert_eq!(sheet::cycle_index(0, 4, false), 3);
+        assert_eq!(sheet::cycle_index(2, 4, true), 3);
+
+        let g0 = view::guard(0, 440.0, 1.0);
+        assert_eq!(g0.h, 0.0);
+        let (sw, sh) = view::checked_sheet_size(3, f32::NAN);
+        assert!(sw.is_finite() && sw > 0.0);
+        assert!(sh.is_finite() && sh > 0.0);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_bounded_line_len_ok_enforces_max_line() {
+        let len: usize = kani::any();
+        let ok = bounded_line_len_ok(len);
+        assert_eq!(ok, len > 0 && len <= MAX_LINE);
+    }
+
+    #[kani::proof]
+    fn prove_sheet_cycle_index_in_bounds_no_overflow() {
+        let cur: usize = kani::any();
+        let len: usize = kani::any();
+        let forward: bool = kani::any();
+        let next = sheet::cycle_index(cur, len, forward);
+        if len == 0 {
+            assert_eq!(next, 0);
+        } else {
+            assert!(next < len);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_view_checked_sheet_size_and_guard_nonnegative_finite() {
+        let rows: usize = kani::any();
+        let w: f32 = kani::any();
+        let text: f32 = kani::any();
+        let (sw, sh) = view::checked_sheet_size(rows, text);
+        assert!(sw.is_finite() && sw > 0.0);
+        assert!(sh.is_finite() && sh > 0.0);
+        let g = view::checked_guard_rect(rows, w, text);
+        assert!(g.w.is_finite() && g.w >= 0.0);
+        assert!(g.h.is_finite() && g.h >= 0.0);
+        if rows == 0 {
+            assert_eq!(g.h, 0.0);
+        }
     }
 }

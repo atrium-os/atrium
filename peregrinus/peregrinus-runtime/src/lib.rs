@@ -290,6 +290,14 @@ fn cstr_to_bounded_string(
         .map_err(|_| format!("{label}: invalid UTF-8"))
 }
 
+pub(crate) fn validate_ffi_argc(argc: c_int) -> Result<usize, &'static str> {
+    let argc_usize = usize::try_from(argc).map_err(|_| "argc: negative count")?;
+    if argc_usize > MAX_FFI_ARGC {
+        return Err("argc: exceeds MAX_FFI_ARGC");
+    }
+    Ok(argc_usize)
+}
+
 fn run_c_entry<F>(
     toml_path: *const c_char,
     argc: c_int,
@@ -304,13 +312,7 @@ where
         if path_str.is_empty() {
             return Err("toml_path: empty path".into());
         }
-        if argc < 0 {
-            return Err("argc: negative count".into());
-        }
-        let argc_usize = argc as usize;
-        if argc_usize > MAX_FFI_ARGC {
-            return Err(format!("argc: exceeds {MAX_FFI_ARGC}"));
-        }
+        let argc_usize = validate_ffi_argc(argc).map_err(str::to_owned)?;
 
         let mut extra_args = Vec::new();
         if argc_usize > 0 {
@@ -381,4 +383,95 @@ pub extern "C" fn peregrinus_run_worker(
     run_c_entry(toml_path, argc, argv, |path, _args| {
         worker::run_worker_entry(path)
     })
+}
+
+#[cfg(test)]
+mod w16_tests {
+    use super::*;
+
+    #[test]
+    fn ustar_octal_tar_paths_symlink_containment_and_argc_guards() {
+        assert_eq!(rootfs::parse_octal_u64_bytes(b" 0755 \0"), Ok(0o755));
+        assert_eq!(rootfs::parse_octal_u64_bytes(b"0000\0"), Ok(0));
+        assert!(rootfs::parse_octal_u64_bytes(b"\x80\x00\x00").is_err());
+        assert!(rootfs::parse_octal_u64_bytes(b"089\0").is_err());
+
+        assert_eq!(
+            rootfs::validate_tar_path_bytes(b"./bin/app", false),
+            Ok(Some((2, 9)))
+        );
+        assert_eq!(rootfs::validate_tar_path_bytes(b"./", true), Ok(None));
+        assert!(rootfs::validate_tar_path_bytes(b"../escape", false).is_err());
+        assert!(rootfs::validate_tar_path_bytes(b"a//b", false).is_err());
+        assert!(rootfs::validate_tar_path_bytes(b"C:drive", false).is_err());
+
+        assert!(rootfs::validate_symlink_target_bytes(b"a/b/link", b"../sibling").is_ok());
+        assert!(rootfs::validate_symlink_target_bytes(b"a/link", b"../../escape").is_err());
+        assert!(rootfs::validate_symlink_target_bytes(b"a/link", b"/abs").is_err());
+
+        assert_eq!(validate_ffi_argc(0), Ok(0));
+        assert_eq!(validate_ffi_argc(MAX_FFI_ARGC as c_int), Ok(MAX_FFI_ARGC));
+        assert!(validate_ffi_argc(-1).is_err());
+        assert!(validate_ffi_argc((MAX_FFI_ARGC as c_int) + 1).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_parse_octal_u64_bytes_strict_octal_no_binary() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        let field = &buf[..len];
+        if let Ok(val) = rootfs::parse_octal_u64_bytes(field) {
+            if !field.is_empty() {
+                assert_eq!(field[0] & 0x80, 0);
+            }
+            if len <= 4 {
+                assert!(val <= 0o7777);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_validate_tar_path_bytes_prevents_traversal() {
+        let oversized = [b'a'; rootfs::MAX_TAR_PATH_BYTES + 1];
+        assert!(rootfs::validate_tar_path_bytes(&oversized, false).is_err());
+
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        let raw = &buf[..len];
+        let is_dir: bool = kani::any();
+        if let Ok(Some((start, end))) = rootfs::validate_tar_path_bytes(raw, is_dir) {
+            assert!(start < end && end <= len);
+            assert_ne!(raw[0], b'/');
+            assert_ne!(raw[end - 1], b'/');
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn prove_validate_symlink_target_bytes_never_escapes_root() {
+        let link_len: usize = kani::any();
+        let tgt_len: usize = kani::any();
+        kani::assume(link_len <= 6 && tgt_len <= 6);
+        let link_buf: [u8; 6] = kani::any();
+        let tgt_buf: [u8; 6] = kani::any();
+        let link = &link_buf[..link_len];
+        let tgt = &tgt_buf[..tgt_len];
+        if rootfs::validate_symlink_target_bytes(link, tgt).is_ok() {
+            assert!(!tgt.is_empty());
+            assert_ne!(tgt[0], b'/');
+            // Top-level symlink (no '/' in link) can never point to "..".
+            if !link.contains(&b'/') {
+                assert!(!(tgt.len() >= 2 && tgt[0] == b'.' && tgt[1] == b'.' && (tgt.len() == 2 || tgt[2] == b'/')));
+            }
+        }
+    }
 }

@@ -48,34 +48,75 @@ impl Entry {
     }
 }
 
+/// Zero-alloc check for a normalized relative archive/index path without `.`/`..`/control bytes.
+pub(crate) fn valid_rel_path_bytes(p: &[u8]) -> bool {
+    if p.is_empty() || p.len() > 1024 || p[0] == b'/' {
+        return false;
+    }
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < p.len() {
+        let c = p[i];
+        if c < 0x20 || c == 0x7f {
+            return false;
+        }
+        if c == b'/' {
+            let seg = &p[start..i];
+            if seg.is_empty() || seg == b"." || seg == b".." {
+                return false;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let last = &p[start..];
+    !last.is_empty() && last != b"." && last != b".."
+}
+
+/// Zero-alloc check that symlink `target` from `path` never climbs outside the tree root.
+pub(crate) fn link_stays_inside_bytes(path: &[u8], target: &[u8]) -> bool {
+    if target.is_empty() || target[0] == b'/' {
+        return false;
+    }
+    let mut depth: i64 = 0;
+    let mut pi = 0usize;
+    while pi < path.len() {
+        if path[pi] == b'/' {
+            depth += 1;
+        }
+        pi += 1;
+    }
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= target.len() {
+        if i == target.len() || target[i] == b'/' {
+            let seg = &target[start..i];
+            if seg == b".." {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            } else if !seg.is_empty() && seg != b"." {
+                depth += 1;
+            }
+            start = i + 1;
+        } else if target[i] < 0x20 || target[i] == 0x7f {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// A path in the index: relative, inside, printable, no tabs.
 fn ok_path(p: &str) -> bool {
-    !p.is_empty() && p.len() <= 1024 && !p.starts_with('/')
-        && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
-        && !p.bytes().any(|c| c < 0x20 || c == 0x7f)
-        && !(TOP.contains(&p))
+    valid_rel_path_bytes(p.as_bytes()) && !TOP.contains(&p)
 }
 
 /// Does a link at `path` pointing to `target` stay inside the tree?
 /// Lexically: relative, and its `..`s never climb above the top.
 pub fn link_stays_inside(path: &str, target: &str) -> bool {
-    if target.is_empty() || target.starts_with('/') || target.bytes().any(|c| c < 0x20 || c == 0x7f) {
-        return false;
-    }
-    let mut depth: i64 = path.split('/').count() as i64 - 1; // the link's folder
-    for c in target.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-            }
-            _ => depth += 1,
-        }
-    }
-    true
+    link_stays_inside_bytes(path.as_bytes(), target.as_bytes())
 }
 
 pub fn parse_index(text: &str) -> Result<Vec<Entry>, String> {

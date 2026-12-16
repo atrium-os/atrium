@@ -827,3 +827,70 @@ fn detect_origin_refusal(dom: &dom::Dom) -> Option<&'static str> {
     }
     None
 }
+
+#[cfg(test)]
+mod w16_tests {
+    use super::*;
+
+    #[test]
+    fn peek_range_bounds_and_report_line_guards() {
+        assert_eq!(fetch::clamp_peek_range(10, usize::MAX - 2, 10), (10, 10));
+        assert_eq!(fetch::clamp_peek_range(10, 4, usize::MAX), (4, 10));
+        assert_eq!(fetch::clamp_peek_range(100, 10, 20), (10, 30));
+
+        assert!(serve::checked_peek_bounds(0, 1, 10));
+        assert!(!serve::checked_peek_bounds(0, 0, 10));
+        assert!(!serve::checked_peek_bounds(usize::MAX, 1, 10));
+        assert!(!serve::checked_peek_bounds(0, 1, serve::MAX_URL + 1));
+
+        assert!(serve::is_report_line_bytes(b"R\tok"));
+        assert!(serve::is_report_line_bytes(b"A1\trest"));
+        assert!(!serve::is_report_line_bytes(b"\tbad"));
+        assert!(!serve::is_report_line_bytes(b"ABC\tbad"));
+        assert!(!serve::is_report_line_bytes(b"a\tbad"));
+        assert!(!serve::is_report_line_bytes(b"NO_TAB"));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_clamp_peek_range_in_bounds_no_overflow() {
+        let body_len: usize = kani::any();
+        let start: usize = kani::any();
+        let len: usize = kani::any();
+        let (a, b) = fetch::clamp_peek_range(body_len, start, len);
+        assert!(a <= b);
+        assert!(b <= body_len);
+    }
+
+    #[kani::proof]
+    fn prove_checked_peek_bounds_no_overflow() {
+        let start: usize = kani::any();
+        let len: usize = kani::any();
+        let url_len: usize = kani::any();
+        if serve::checked_peek_bounds(start, len, url_len) {
+            assert!(url_len <= serve::MAX_URL);
+            assert!(len > 0);
+            let end = start.checked_add(len);
+            assert!(end.is_some());
+            assert!(end.unwrap() <= serve::MAX_PEEK);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_is_report_line_bytes_strict_tag() {
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let buf: [u8; 8] = kani::any();
+        let raw = &buf[..len];
+        if serve::is_report_line_bytes(raw) {
+            assert!(raw.len() >= 2);
+            assert!(raw[0].is_ascii_uppercase());
+            assert!(raw[1] == b'\t' || (raw.len() >= 3 && raw[2] == b'\t'));
+        }
+    }
+}

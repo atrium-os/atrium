@@ -9,12 +9,78 @@ use std::os::unix::net::UnixStream;
 /// Set for a capsicum child: enter capability mode before reading.
 pub const CAPSICUM_ENV: &str = "ATRIUM_WORKER_CAPSICUM";
 
+/// Compute `fd_count * fd_size` as `u32` without overflowing `usize` or `u32`.
+pub(crate) fn clamp_fd_count_bytes(fd_count: usize, fd_size: usize) -> Option<u32> {
+    fd_count.checked_mul(fd_size).and_then(|n| u32::try_from(n).ok())
+}
+
+/// Validate `cmsghdr` boundaries within `[buf_start, buf_end]` and return the bounded
+/// number of `RawFd` values readable from `data_ptr`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn checked_cmsg_fd_count(
+    c_addr: usize,
+    buf_start: usize,
+    buf_end: usize,
+    min_hdr: usize,
+    hdr_min: usize,
+    cmsg_len: usize,
+    data_ptr: usize,
+    fd_size: usize,
+) -> Result<usize, &'static str> {
+    if fd_size == 0 || buf_start > buf_end {
+        return Err("invalid control buffer range");
+    }
+    if c_addr < buf_start || c_addr > buf_end || buf_end - c_addr < min_hdr {
+        return Err("control header out of bounds");
+    }
+    if cmsg_len < hdr_min || cmsg_len > buf_end - c_addr {
+        return Err("invalid cmsg_len");
+    }
+    let cmsg_end = c_addr.checked_add(cmsg_len).ok_or("cmsg end overflow")?;
+    if data_ptr < c_addr || data_ptr > cmsg_end {
+        return Err("cmsg data out of bounds");
+    }
+    let avail = cmsg_end - data_ptr;
+    let payload_len = cmsg_len - hdr_min;
+    Ok(payload_len.min(avail) / fd_size)
+}
+
+/// Decode a 5-byte worker wire header `[flag_or_status, len_le; 4]` bounded by `max`.
+pub(crate) fn decode_wire_header(head: [u8; 5], max: usize) -> Result<(u8, usize), &'static str> {
+    let raw_len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
+    let len = usize::try_from(raw_len).map_err(|_| "frame length overflow")?;
+    if len > max {
+        return Err("frame exceeds maximum size");
+    }
+    Ok((head[0], len))
+}
+
+/// Decode a worker answer header into `(is_err, body_len)`.
+pub(crate) fn decode_answer_header(head: [u8; 5], max: usize) -> Result<(bool, usize), &'static str> {
+    let (status, len) = decode_wire_header(head, max)?;
+    match status {
+        0 => Ok((false, len)),
+        1 => Ok((true, len)),
+        _ => Err("invalid answer status"),
+    }
+}
+
+/// Decode a core->worker call header, verifying the descriptor flag matches `has_fd`.
+pub(crate) fn decode_call_header(
+    head: [u8; 5],
+    has_fd: bool,
+    max: usize,
+) -> Result<usize, &'static str> {
+    let (fd_flag, len) = decode_wire_header(head, max)?;
+    if fd_flag > 1 || (fd_flag == 1) != has_fd {
+        return Err("call's descriptor flag does not match");
+    }
+    Ok(len)
+}
+
 /// `data` (at least a byte) with `fds` in one sendmsg.
 pub fn send_with_fds(s: &UnixStream, fds: &[RawFd], data: &[u8]) -> io::Result<()> {
-    let fds_bytes = fds
-        .len()
-        .checked_mul(mem::size_of::<RawFd>())
-        .and_then(|n| u32::try_from(n).ok())
+    let fds_bytes = clamp_fd_count_bytes(fds.len(), mem::size_of::<RawFd>())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "too many descriptors"))?;
     let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut _, iov_len: data.len() };
     // SAFETY: `CMSG_SPACE` is a pure size calculation on a `u32` byte count.
@@ -70,18 +136,20 @@ unsafe fn parse_rights_from_msg(msg: &libc::msghdr, cbuf: &[u64]) -> io::Result<
         // SAFETY: `c` is within `cbuf` and `cbuf` is `u64`-aligned (>= `cmsghdr` alignment).
         let hdr = unsafe { &*c };
         let cmsg_len = hdr.cmsg_len as usize;
-        if cmsg_len < hdr_min || cmsg_len > buf_end - c_addr {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid cmsg_len"));
-        }
         if hdr.cmsg_level == libc::SOL_SOCKET && hdr.cmsg_type == libc::SCM_RIGHTS {
-            let payload_len = cmsg_len - hdr_min;
             // SAFETY: `c` is a valid control header within `cbuf`.
             let data_ptr = unsafe { libc::CMSG_DATA(c) } as usize;
-            if data_ptr < c_addr || data_ptr > c_addr + cmsg_len {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "cmsg data out of bounds"));
-            }
-            let avail = (c_addr + cmsg_len) - data_ptr;
-            let count = payload_len.min(avail) / mem::size_of::<RawFd>();
+            let count = checked_cmsg_fd_count(
+                c_addr,
+                buf_start,
+                buf_end,
+                mem::size_of::<libc::cmsghdr>(),
+                hdr_min,
+                cmsg_len,
+                data_ptr,
+                mem::size_of::<RawFd>(),
+            )
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
             let p = data_ptr as *const RawFd;
             for i in 0..count {
                 // SAFETY: `i < count` keeps `p.add(i)` inside `[data_ptr, c_addr + cmsg_len] <= buf_end`.
@@ -92,6 +160,18 @@ unsafe fn parse_rights_from_msg(msg: &libc::msghdr, cbuf: &[u64]) -> io::Result<
                     file = Some(f);
                 }
             }
+        } else {
+            let _ = checked_cmsg_fd_count(
+                c_addr,
+                buf_start,
+                buf_end,
+                mem::size_of::<libc::cmsghdr>(),
+                hdr_min,
+                cmsg_len,
+                c_addr.saturating_add(hdr_min).min(buf_end),
+                mem::size_of::<RawFd>(),
+            )
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
         }
         // SAFETY: `msg` and `c` are valid within `cbuf`.
         c = unsafe { libc::CMSG_NXTHDR(msg, c) };
@@ -175,16 +255,14 @@ fn write_all(s: &UnixStream, mut b: &[u8]) -> io::Result<()> {
 pub fn read_answer(s: &mut UnixStream, max: usize) -> io::Result<Result<Vec<u8>, String>> {
     let mut head = [0u8; 5];
     s.read_exact(&mut head)?;
-    let len = u32::from_le_bytes(head[1..].try_into().unwrap()) as usize;
-    if len > max {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("answer of {len} bytes, at most {max}")));
-    }
+    let (is_err, len) = decode_answer_header(head, max)
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     let mut body = vec![0u8; len];
     s.read_exact(&mut body)?;
-    match head[0] {
-        0 => Ok(Ok(body)),
-        1 => Ok(Err(String::from_utf8_lossy(&body).into_owned())),
-        b => Err(io::Error::new(io::ErrorKind::InvalidData, format!("answer status {b}"))),
+    if !is_err {
+        Ok(Ok(body))
+    } else {
+        Ok(Err(String::from_utf8_lossy(&body).into_owned()))
     }
 }
 
@@ -205,13 +283,7 @@ where F: FnMut(&[u8], Option<File>) -> Result<Vec<u8>, String> {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
         };
-        let len = u32::from_le_bytes(head[1..].try_into().unwrap()) as usize;
-        if len > max {
-            return Err(io::Error::other(format!("call of {len} bytes, at most {max}")));
-        }
-        if (head[0] == 1) != fd.is_some() {
-            return Err(io::Error::other("call's descriptor flag does not match"));
-        }
+        let len = decode_call_header(head, fd.is_some(), max).map_err(io::Error::other)?;
         let mut body = vec![0u8; len];
         s.read_exact(&mut body)?;
         let (status, out) = match f(&body, fd) {

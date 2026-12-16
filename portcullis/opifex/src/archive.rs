@@ -92,12 +92,19 @@ pub fn pack(tree: &Path) -> Result<Vec<u8>, String> {
 
 struct Reader<R: Read> { r: R, left: u64 }
 
+pub(crate) fn checked_archive_take(n: u64, left: u64) -> Option<usize> {
+    (n <= left).then(|| usize::try_from(n).ok()).flatten()
+}
+
+pub(crate) fn checked_entries_count(n: u64) -> Option<u64> {
+    (n <= MAX_ENTRIES).then_some(n)
+}
+
 impl<R: Read> Reader<R> {
     fn take(&mut self, n: u64) -> Result<Vec<u8>, String> {
-        if n > self.left {
-            return Err("archive: longer than expected".into());
-        }
-        let mut b = vec![0u8; n as usize];
+        let len = checked_archive_take(n, self.left)
+            .ok_or_else(|| "archive: longer than expected".to_string())?;
+        let mut b = vec![0u8; len];
         self.r.read_exact(&mut b).map_err(|_| "archive: cut short".to_string())?;
         self.left -= n;
         Ok(b)
@@ -108,9 +115,7 @@ impl<R: Read> Reader<R> {
 }
 
 fn ok_name(p: &str) -> bool {
-    !p.is_empty() && p.len() <= 1024 && !p.starts_with('/')
-        && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
-        && !p.bytes().any(|c| c < 0x20 || c == 0x7f)
+    content::valid_rel_path_bytes(p.as_bytes())
 }
 
 /// Unpack `size` bytes of archive from `r` into `dest` (an empty folder).
@@ -125,10 +130,8 @@ pub fn unpack(r: impl Read, size: u64, dest: &Path) -> Result<u64, String> {
     if head[4] != VERSION {
         return Err(format!("archive: version {} (want {VERSION})", head[4]));
     }
-    let n = a.u64()?;
-    if n > MAX_ENTRIES {
-        return Err("archive: too many entries".into());
-    }
+    let n = checked_entries_count(a.u64()?)
+        .ok_or_else(|| "archive: too many entries".to_string())?;
     for _ in 0..n {
         let kind = a.take(1)?[0];
         let len = a.u16()?;

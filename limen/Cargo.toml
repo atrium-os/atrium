@@ -61,3 +61,6 @@ path = "examples/show_probe.rs"
 [[example]]
 name = "limen-usage-probe"
 path = "examples/usage_probe.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

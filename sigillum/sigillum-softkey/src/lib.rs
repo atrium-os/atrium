@@ -106,6 +106,47 @@ fn new_secret() -> p256::SecretKey {
     p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng)
 }
 
+/// Allocate a non-zero, non-broadcast CTAPHID channel ID without overflowing.
+pub(crate) fn alloc_cid(next: &mut u32) -> u32 {
+    if *next == 0 || *next == hid::BROADCAST {
+        *next = 0x1000_0001;
+    }
+    let allocated = *next;
+    let mut nxt = allocated.wrapping_add(1);
+    if nxt == 0 || nxt == hid::BROADCAST {
+        nxt = 0x1000_0001;
+    }
+    *next = nxt;
+    allocated
+}
+
+/// Validate a U2F extended-length APDU header and return `(ins, p1, data)`.
+pub(crate) fn parse_u2f_apdu(apdu: &[u8]) -> Option<(u8, u8, &[u8])> {
+    if apdu.len() < 7 || apdu[0] != 0 || apdu[4] != 0 {
+        return None;
+    }
+    let n = u16::from_be_bytes([apdu[5], apdu[6]]) as usize;
+    let end = 7usize.checked_add(n)?;
+    let data = apdu.get(7..end)?;
+    Some((apdu[1], apdu[2], data))
+}
+
+/// Apply one PIN verification attempt and return the resulting CTAP status.
+pub(crate) fn consume_pin_retry(pin_retries: &mut u64, matched: bool) -> u8 {
+    if *pin_retries == 0 {
+        return status::PIN_BLOCKED;
+    }
+    *pin_retries -= 1;
+    if matched {
+        *pin_retries = 8;
+        status::OK
+    } else if *pin_retries == 0 {
+        status::PIN_BLOCKED
+    } else {
+        status::PIN_INVALID
+    }
+}
+
 impl SoftKey {
     pub fn new(pin_utf8: Option<&[u8]>) -> SoftKey {
         SoftKey {
@@ -146,9 +187,7 @@ impl SoftKey {
                     return self.send(cid, hid::cmd::ERROR, &[hid::err::INVALID_LEN]);
                 }
                 let new = if cid == hid::BROADCAST {
-                    let c = self.next_cid;
-                    self.next_cid += 1;
-                    c
+                    alloc_cid(&mut self.next_cid)
                 } else {
                     cid
                 };
@@ -199,12 +238,10 @@ impl SoftKey {
     fn u2f(&mut self, apdu: &[u8]) -> Vec<u8> {
         use sigillum_ctap::u2f;
         let sw = |s: u16| s.to_be_bytes().to_vec();
-        if apdu.len() < 7 || apdu[0] != 0 || apdu[4] != 0 {
+        let Some((ins, p1, data)) = parse_u2f_apdu(apdu) else {
             return sw(0x6700);
-        }
-        let (ins, p1) = (apdu[1], apdu[2]);
-        let n = u16::from_be_bytes([apdu[5], apdu[6]]) as usize;
-        let Some(data) = apdu.get(7..7 + n) else { return sw(0x6700) };
+        };
+        let n = data.len();
         self.commands.push(0x80 | ins);
         match ins {
             u2f::REGISTER if n == 64 => {
@@ -240,14 +277,15 @@ impl SoftKey {
                 let cdh: [u8; 32] = data[..32].try_into().unwrap();
                 let app: [u8; 32] = data[32..64].try_into().unwrap();
                 let l = data[64] as usize;
-                let Some(handle) = data.get(65..65 + l) else { return sw(0x6700) };
+                let Some(end) = 65usize.checked_add(l) else { return sw(0x6700) };
+                let Some(handle) = data.get(65..end) else { return sw(0x6700) };
                 let Some(i) = self.creds.iter().position(|c| c.id == handle && c.app == app) else {
                     return sw(u2f::sw::WRONG_DATA);
                 };
                 if p1 == u2f::P1_CHECK_ONLY || !self.touch {
                     return sw(u2f::sw::CONDITIONS_NOT_SATISFIED);
                 }
-                self.sign_count += 1;
+                self.sign_count = self.sign_count.saturating_add(1);
                 let up = self.up_flag();
                 let mut signed = app.to_vec();
                 signed.push(up);
@@ -338,7 +376,7 @@ impl SoftKey {
         }
         let key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
         let id = random::<32>().to_vec();
-        self.sign_count += 1;
+        self.sign_count = self.sign_count.saturating_add(1);
         let mut f = self.up_flag() | flags::AT;
         if uv {
             f |= flags::UV;
@@ -394,7 +432,7 @@ impl SoftKey {
         if req.up && !self.touch {
             return Err(Error::Status(status::OPERATION_DENIED));
         }
-        self.sign_count += 1;
+        self.sign_count = self.sign_count.saturating_add(1);
         let mut f = if req.up { self.up_flag() } else { 0 };
         if uv {
             f |= flags::UV;
@@ -444,12 +482,12 @@ impl SoftKey {
                 };
                 let shared = Shared::agree_with(req.protocol, &self.key_agreement, &peer)?;
                 let got = shared.decrypt(&enc)?;
-                self.pin_retries -= 1;
-                if got.len() != 16 || got[..] != stored[..] {
+                let matched = got.len() == 16 && got[..] == stored[..];
+                let st = consume_pin_retry(&mut self.pin_retries, matched);
+                if st != status::OK {
                     self.key_agreement = new_secret();
-                    return Err(Error::Status(if self.pin_retries == 0 { status::PIN_BLOCKED } else { status::PIN_INVALID }));
+                    return Err(Error::Status(st));
                 }
-                self.pin_retries = 8;
                 let value = Zeroizing::new(random::<32>());
                 let enc = shared.encrypt(&*value)?;
                 self.token = Some(Token { value, permissions: permission::MAKE_CREDENTIAL | permission::GET_ASSERTION, rp_id: None, proto: req.protocol });
@@ -470,12 +508,12 @@ impl SoftKey {
                 }
                 let shared = Shared::agree(&self.key_agreement, &peer)?;
                 let got = shared.decrypt(&enc)?;
-                self.pin_retries -= 1;
-                if got.len() != 16 || got[..] != stored[..] {
+                let matched = got.len() == 16 && got[..] == stored[..];
+                let st = consume_pin_retry(&mut self.pin_retries, matched);
+                if st != status::OK {
                     self.key_agreement = new_secret();
-                    return Err(Error::Status(if self.pin_retries == 0 { status::PIN_BLOCKED } else { status::PIN_INVALID }));
+                    return Err(Error::Status(st));
                 }
-                self.pin_retries = 8;
                 let value = Zeroizing::new(random::<32>());
                 let enc = shared.encrypt(&*value)?;
                 self.token = Some(Token { value, permissions: perms, rp_id: req.rp_id, proto: pin::PROTOCOL });
@@ -504,5 +542,87 @@ impl HidDevice for SoftKey {
 
     fn read_report(&mut self, _timeout_ms: u32) -> Result<[u8; REPORT], Error> {
         self.outbox.pop_front().ok_or(Error::Timeout)
+    }
+}
+
+#[cfg(test)]
+mod w16_tests {
+    use super::*;
+
+    #[test]
+    fn cid_allocation_apdu_parsing_and_pin_retry_state_machine() {
+        let mut next = 0xffff_fffe;
+        assert_eq!(alloc_cid(&mut next), 0xffff_fffe);
+        assert_ne!(next, hid::BROADCAST);
+        assert_ne!(next, 0);
+        let c2 = alloc_cid(&mut next);
+        assert_ne!(c2, hid::BROADCAST);
+        assert_ne!(c2, 0);
+
+        let mut apdu = vec![0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x04, 1, 2, 3, 4];
+        let (ins, p1, data) = parse_u2f_apdu(&apdu).unwrap();
+        assert_eq!((ins, p1, data), (0x03, 0x00, &[1, 2, 3, 4][..]));
+        apdu[5] = 0xff;
+        assert!(parse_u2f_apdu(&apdu).is_none());
+
+        let mut retries = 2;
+        assert_eq!(consume_pin_retry(&mut retries, false), status::PIN_INVALID);
+        assert_eq!(retries, 1);
+        assert_eq!(consume_pin_retry(&mut retries, true), status::OK);
+        assert_eq!(retries, 8);
+        retries = 1;
+        assert_eq!(consume_pin_retry(&mut retries, false), status::PIN_BLOCKED);
+        assert_eq!(retries, 0);
+        assert_eq!(consume_pin_retry(&mut retries, true), status::PIN_BLOCKED);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_alloc_cid_never_zero_or_broadcast() {
+        let mut next: u32 = kani::any();
+        let allocated = alloc_cid(&mut next);
+        assert_ne!(allocated, 0);
+        assert_ne!(allocated, hid::BROADCAST);
+        assert_ne!(next, 0);
+        assert_ne!(next, hid::BROADCAST);
+    }
+
+    #[kani::proof]
+    fn prove_parse_u2f_apdu_bounds_no_panic() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let buf: [u8; 16] = kani::any();
+        let slice = &buf[..len];
+        if let Some((_ins, _p1, data)) = parse_u2f_apdu(slice) {
+            assert!(slice.len() >= 7);
+            assert!(data.len() <= slice.len() - 7);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_consume_pin_retry_fail_closed_and_bounded() {
+        let mut retries: u64 = kani::any();
+        kani::assume(retries <= 8);
+        let matched: bool = kani::any();
+        let prev = retries;
+        let st = consume_pin_retry(&mut retries, matched);
+        if prev == 0 {
+            assert_eq!(st, status::PIN_BLOCKED);
+            assert_eq!(retries, 0);
+        } else if matched {
+            assert_eq!(st, status::OK);
+            assert_eq!(retries, 8);
+        } else {
+            assert_eq!(retries, prev - 1);
+            if retries == 0 {
+                assert_eq!(st, status::PIN_BLOCKED);
+            } else {
+                assert_eq!(st, status::PIN_INVALID);
+            }
+        }
     }
 }

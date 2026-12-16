@@ -1273,3 +1273,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod w16_tests {
+    use crate::gpu_trial::{valid_driver_token_bytes, valid_reason_bytes};
+    use crate::recovery::decode_crockford_byte;
+    use crate::verify::{lockout_duration, FIRST_LOCKOUT, MAX_LOCKOUT};
+
+    #[test]
+    fn lockout_gpu_tokens_and_crockford_guards() {
+        assert_eq!(lockout_duration(0), FIRST_LOCKOUT);
+        assert_eq!(lockout_duration(u32::MAX), MAX_LOCKOUT);
+
+        assert!(!valid_driver_token_bytes(b""));
+        assert!(!valid_driver_token_bytes(b"atrium-gpu"));
+        assert!(valid_driver_token_bytes(b"atrium_gpu_amd"));
+
+        assert!(!valid_reason_bytes(b"bad\"quote"));
+        assert!(!valid_reason_bytes(b"bad\\slash"));
+        assert!(!valid_reason_bytes(b"line\nbreak"));
+        assert!(valid_reason_bytes(b"timeout waiting for confirm"));
+
+        assert_eq!(decode_crockford_byte(b'o'), Some(0));
+        assert_eq!(decode_crockford_byte(b'l'), Some(1));
+        assert_eq!(decode_crockford_byte(b'u'), None);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use crate::gpu_trial::{valid_driver_token_bytes, valid_reason_bytes};
+    use crate::recovery::decode_crockford_byte;
+    use crate::verify::{lockout_duration, FIRST_LOCKOUT, MAX_LOCKOUT};
+
+    #[kani::proof]
+    fn prove_lockout_duration_clamped_and_monotonic() {
+        let a: u32 = kani::any();
+        let b: u32 = kani::any();
+        let da = lockout_duration(a);
+        let db = lockout_duration(b);
+        assert!(da >= FIRST_LOCKOUT && da <= MAX_LOCKOUT);
+        assert!(db >= FIRST_LOCKOUT && db <= MAX_LOCKOUT);
+        if a <= b {
+            assert!(da <= db);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_gpu_trial_driver_and_reason_bytes_block_injection() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let buf: [u8; 16] = kani::any();
+        let slice = &buf[..len];
+        if valid_driver_token_bytes(slice) {
+            assert!(len > 0);
+            for &c in slice {
+                assert!(matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_'));
+            }
+        }
+        if valid_reason_bytes(slice) {
+            assert!(len > 0);
+            for &c in slice {
+                assert!(c >= 0x20 && c <= 0x7e && c != b'"' && c != b'\\');
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_recovery_decode_crockford_byte_bounded() {
+        let b: u8 = kani::any();
+        if let Some(sym) = decode_crockford_byte(b) {
+            assert!(sym < 32);
+        }
+        assert_eq!(decode_crockford_byte(b'O'), Some(0));
+        assert_eq!(decode_crockford_byte(b'o'), Some(0));
+        assert_eq!(decode_crockford_byte(b'I'), Some(1));
+        assert_eq!(decode_crockford_byte(b'L'), Some(1));
+        assert!(decode_crockford_byte(b'U').is_none());
+        assert!(decode_crockford_byte(b'u').is_none());
+    }
+}

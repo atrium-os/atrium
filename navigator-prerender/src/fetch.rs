@@ -8,6 +8,12 @@
 
 use std::{collections::HashMap, fs, path::PathBuf, process::Command};
 
+pub(crate) fn clamp_peek_range(body_len: usize, start: usize, len: usize) -> (usize, usize) {
+    let a = start.min(body_len);
+    let b = a.saturating_add(len).min(body_len);
+    (a, b)
+}
+
 pub trait Fetcher {
     fn get(&mut self, url: &str) -> Result<String, String>;
     /// ★ RAW bytes. An image's intrinsic size lives in its header, and a
@@ -34,8 +40,8 @@ pub trait Fetcher {
     /// whole body and takes the slice; a fetcher that can ask for less does.
     fn peek(&mut self, url: &str, start: usize, len: usize) -> Result<Vec<u8>, String> {
         let b = self.get_bytes(url)?;
-        let a = start.min(b.len());
-        Ok(b[a..(a + len).min(b.len())].to_vec())
+        let (a, end) = clamp_peek_range(b.len(), start, len);
+        Ok(b[a..end].to_vec())
     }
 }
 

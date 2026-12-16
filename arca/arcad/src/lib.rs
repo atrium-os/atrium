@@ -82,3 +82,99 @@ pub fn serve_conn_with(stream: UnixStream, label: &label::Label, state: &Mutex<s
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod w16_tests {
+    use crate::proto::{app_reply_valid_len, checked_frame_len, status, AppReply, MAX_FRAME};
+    use crate::ssh::valid_workspace_bytes;
+
+    #[test]
+    fn frame_len_app_reply_and_workspace_guards() {
+        assert_eq!(checked_frame_len(1u32.to_le_bytes(), 2), None);
+        assert_eq!(checked_frame_len(2u32.to_le_bytes(), 2), Some(2));
+        assert_eq!(
+            checked_frame_len(((MAX_FRAME as u32) + 1).to_le_bytes(), 1),
+            None
+        );
+
+        assert!(app_reply_valid_len(status::LOCKED, &AppReply::Ticket, 0));
+        assert!(!app_reply_valid_len(status::LOCKED, &AppReply::Ticket, 16));
+        assert!(app_reply_valid_len(status::OK, &AppReply::SmimeContentKey, 32));
+        assert!(!app_reply_valid_len(status::OK, &AppReply::SmimeContentKey, 24));
+
+        assert!(!valid_workspace_bytes(b""));
+        assert!(!valid_workspace_bytes(b"-ws"));
+        assert!(!valid_workspace_bytes(&[b'a'; 33]));
+        assert!(valid_workspace_bytes(b"dev-01"));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use crate::proto::{
+        app_reply_valid_len, checked_frame_len, status, AppReply, MAX_FRAME, SMIME_CERTS_MAX,
+        SMIME_CERT_MAX,
+    };
+    use crate::ssh::valid_workspace_bytes;
+
+    #[kani::proof]
+    fn prove_checked_frame_len_bounds_and_no_wrap() {
+        let raw: [u8; 4] = kani::any();
+        let val = u32::from_le_bytes(raw) as usize;
+        match checked_frame_len(raw, 2) {
+            Some(n) => {
+                assert!(n >= 2 && n <= MAX_FRAME && n == val);
+            }
+            None => {
+                assert!(val < 2 || val > MAX_FRAME);
+            }
+        }
+        match checked_frame_len(raw, 1) {
+            Some(n) => {
+                assert!(n >= 1 && n <= MAX_FRAME && n == val);
+            }
+            None => {
+                assert!(val == 0 || val > MAX_FRAME);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_app_reply_valid_len_fail_closed() {
+        let st: u8 = kani::any();
+        let len: usize = kani::any();
+        let kind = match kani::any::<u8>() % 7 {
+            0 => AppReply::Empty,
+            1 => AppReply::MailItems,
+            2 => AppReply::Ticket,
+            3 => AppReply::Count,
+            4 => AppReply::AuthorizationUrl,
+            5 => AppReply::SmimeContentKey,
+            _ => AppReply::SmimeCertificates,
+        };
+        if app_reply_valid_len(st, &kind, len) {
+            if st != status::OK {
+                assert_eq!(len, 0);
+            } else {
+                let max_cert_bytes = 4 + SMIME_CERTS_MAX * (4 + SMIME_CERT_MAX);
+                assert!(len <= max_cert_bytes);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(36)]
+    fn prove_ssh_valid_workspace_bytes_invariants() {
+        let len: usize = kani::any();
+        kani::assume(len <= 34);
+        let buf: [u8; 34] = kani::any();
+        let slice = &buf[..len];
+        if valid_workspace_bytes(slice) {
+            assert!((1..=32).contains(&len));
+            assert!(slice[0] != b'-');
+            assert!(slice
+                .iter()
+                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+        }
+    }
+}

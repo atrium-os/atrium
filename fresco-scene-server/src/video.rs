@@ -331,12 +331,38 @@ impl Shared {
 /// to `dw` x `dh`, and write the part `crop` (`[x, y, w, h]` within that
 /// scaled picture) as BGRA words to `out` (`w * h` long). Nothing in `src`
 /// is trusted: it is only ever read as samples.
+/// Validate crop/output dimensions for `convert` with overflow-safe arithmetic.
+pub(crate) fn valid_convert_crop(
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    crop: [u32; 4],
+    out_len: usize,
+) -> bool {
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 || crop[2] == 0 || crop[3] == 0 {
+        return false;
+    }
+    let Some(px_count) = usize::try_from(crop[2])
+        .ok()
+        .and_then(|cw| usize::try_from(crop[3]).ok().and_then(|ch| cw.checked_mul(ch)))
+    else {
+        return false;
+    };
+    if out_len < px_count {
+        return false;
+    }
+    let x_ok = crop[0].checked_add(crop[2]).is_some_and(|e| e <= dw);
+    let y_ok = crop[1].checked_add(crop[3]).is_some_and(|e| e <= dh);
+    x_ok && y_ok
+}
+
 pub fn convert(format_: u8, colour: &Colour, src: Shared, sw: u32, sh: u32, dw: u32, dh: u32, crop: [u32; 4], out: &mut [u32]) {
-    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
-    let [cx0, cy0, cw, chh] = crop.map(|v| v as usize);
-    if dw == 0 || dh == 0 || sw == 0 || sh == 0 || cw == 0 || chh == 0 || out.len() < cw * chh || cx0 + cw > dw || cy0 + chh > dh {
+    if !valid_convert_crop(sw, sh, dw, dh, crop, out.len()) {
         return;
     }
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    let [cx0, cy0, cw, chh] = crop.map(|v| v as usize);
     // Source position of destination pixel centres.
     let sx = sw as f32 / dw as f32;
     let sy = sh as f32 / dh as f32;

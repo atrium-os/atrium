@@ -504,34 +504,48 @@ fn verify_ustar_header(header: &[u8; TAR_BLOCK_SIZE]) -> Result<(), RootfsError>
     Ok(())
 }
 
+pub(crate) fn parse_octal_u64_bytes(field: &[u8]) -> Result<u64, &'static str> {
+    // Reject base-256 GNU binary encoding (`0x80` high bit) so sizes/modes stay strict ustar octal.
+    if !field.is_empty() && (field[0] & 0x80) != 0 {
+        return Err("non-octal binary field");
+    }
+    let mut end = 0usize;
+    while end < field.len() && field[end] != 0 {
+        end += 1;
+    }
+    let mut start = 0usize;
+    while start < end && matches!(field[start], b' ' | b'\t' | b'\n' | b'\r') {
+        start += 1;
+    }
+    while end > start && matches!(field[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
+        end -= 1;
+    }
+    if start == end {
+        return Ok(0);
+    }
+    let mut val = 0u64;
+    let mut i = start;
+    while i < end {
+        let b = field[i];
+        if !(b'0'..=b'7').contains(&b) {
+            return Err("invalid octal digit");
+        }
+        val = val
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(u64::from(b - b'0')))
+            .ok_or("octal u64 overflow")?;
+        i += 1;
+    }
+    Ok(val)
+}
+
 fn parse_octal_u32(field: &[u8]) -> Result<u32, RootfsError> {
     let v = parse_octal_u64(field)?;
     u32::try_from(v).map_err(|_| RootfsError::InvalidHeader("octal u32 overflow"))
 }
 
 fn parse_octal_u64(field: &[u8]) -> Result<u64, RootfsError> {
-    // Reject base-256 GNU binary encoding (`0x80` high bit) so sizes/modes stay strict ustar octal.
-    if field.first().is_some_and(|&b| (b & 0x80) != 0) {
-        return Err(RootfsError::InvalidHeader("non-octal binary field"));
-    }
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    let s = std::str::from_utf8(&field[..end])
-        .map_err(|_| RootfsError::InvalidHeader("non-UTF8 octal field"))?
-        .trim();
-    if s.is_empty() {
-        return Ok(0);
-    }
-    let mut val = 0u64;
-    for b in s.bytes() {
-        if !(b'0'..=b'7').contains(&b) {
-            return Err(RootfsError::InvalidHeader("invalid octal digit"));
-        }
-        val = val
-            .checked_mul(8)
-            .and_then(|v| v.checked_add(u64::from(b - b'0')))
-            .ok_or(RootfsError::InvalidHeader("octal u64 overflow"))?;
-    }
-    Ok(val)
+    parse_octal_u64_bytes(field).map_err(RootfsError::InvalidHeader)
 }
 
 fn parse_tar_cstr(field: &[u8]) -> Result<&str, RootfsError> {
@@ -550,119 +564,168 @@ fn parse_tar_cstr(field: &[u8]) -> Result<&str, RootfsError> {
         .map_err(|_| RootfsError::InvalidPath("non-UTF8 tar path".into()))
 }
 
-fn normalize_and_validate_path(raw: &str, is_dir: bool) -> Result<Option<String>, RootfsError> {
+pub(crate) fn validate_tar_path_bytes(
+    raw: &[u8],
+    is_dir: bool,
+) -> Result<Option<(usize, usize)>, &'static str> {
     if raw.len() > MAX_TAR_PATH_BYTES {
-        return Err(RootfsError::LimitExceeded("path exceeds 512 bytes"));
+        return Err("path exceeds 512 bytes");
     }
-    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-        return Err(RootfsError::InvalidPath(
-            "control or NUL byte in path".into(),
-        ));
+    if !raw.is_empty() && raw[0] == b'/' {
+        return Err("leading '/' not allowed");
     }
-    if raw.starts_with('/') {
-        return Err(RootfsError::InvalidPath(format!(
-            "leading '/' not allowed: {raw:?}"
-        )));
+    let mut end = raw.len();
+    if is_dir && end > 0 && raw[end - 1] == b'/' {
+        end -= 1;
     }
-    if raw.contains('\\') {
-        return Err(RootfsError::InvalidPath(format!(
-            "backslash not allowed: {raw:?}"
-        )));
+    let mut start = 0usize;
+    if end >= 2 && raw[0] == b'.' && raw[1] == b'/' {
+        start = 2;
     }
-
-    let mut s = raw;
-    if is_dir {
-        s = s.strip_suffix('/').unwrap_or(s);
-    }
-    if let Some(rest) = s.strip_prefix("./") {
-        s = rest;
-    }
-    if is_dir && (s == "." || s.is_empty()) {
+    if is_dir && (end == start || (end - start == 1 && raw[start] == b'.')) {
+        let mut i = 0usize;
+        while i < raw.len() {
+            let b = raw[i];
+            if b == 0 || b < 0x20 || b == 0x7f || b == b'\\' {
+                return Err("control, NUL, or backslash in path");
+            }
+            i += 1;
+        }
         return Ok(None);
     }
-    if s.is_empty() {
-        return Err(RootfsError::InvalidPath("empty path".into()));
+    if start >= end {
+        return Err("empty path");
     }
-    if s.ends_with('/') {
-        return Err(RootfsError::InvalidPath(format!(
-            "trailing '/' not allowed: {raw:?}"
-        )));
+    if raw[end - 1] == b'/' {
+        return Err("trailing '/' not allowed");
     }
-    if s.as_bytes().get(1) == Some(&b':') {
-        return Err(RootfsError::InvalidPath(format!(
-            "drive prefix not allowed: {raw:?}"
-        )));
+    if end - start >= 2 && raw[start + 1] == b':' {
+        return Err("drive prefix not allowed");
     }
 
     let mut depth = 0usize;
-    for seg in s.split('/') {
-        if seg.is_empty() {
-            return Err(RootfsError::InvalidPath(format!(
-                "empty path component in {raw:?}"
-            )));
+    let mut seg_start = start;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if b == 0 || b < 0x20 || b == 0x7f {
+            return Err("control or NUL byte in path");
         }
-        if seg == "." || seg == ".." {
-            return Err(RootfsError::InvalidPath(format!(
-                "disallowed segment {seg:?} in {raw:?}"
-            )));
+        if b == b'\\' {
+            return Err("backslash not allowed");
         }
-        depth += 1;
-        if depth > MAX_TAR_PATH_DEPTH {
-            return Err(RootfsError::LimitExceeded("path exceeds max depth"));
-        }
+        i += 1;
     }
 
-    Ok(Some(s.to_owned()))
+    let mut j = start;
+    while j <= end {
+        if j == end || raw[j] == b'/' {
+            let seg_len = j - seg_start;
+            if seg_len == 0 {
+                return Err("empty path component");
+            }
+            if (seg_len == 1 && raw[seg_start] == b'.')
+                || (seg_len == 2 && raw[seg_start] == b'.' && raw[seg_start + 1] == b'.')
+            {
+                return Err("disallowed '.' or '..' segment");
+            }
+            depth += 1;
+            if depth > MAX_TAR_PATH_DEPTH {
+                return Err("path exceeds max depth");
+            }
+            seg_start = j + 1;
+        }
+        j += 1;
+    }
+
+    Ok(Some((start, end)))
+}
+
+fn normalize_and_validate_path(raw: &str, is_dir: bool) -> Result<Option<String>, RootfsError> {
+    match validate_tar_path_bytes(raw.as_bytes(), is_dir) {
+        Ok(None) => Ok(None),
+        Ok(Some((start, end))) => Ok(Some(raw[start..end].to_owned())),
+        Err(msg) if msg.contains("512 bytes") || msg.contains("max depth") => {
+            Err(RootfsError::LimitExceeded(msg))
+        }
+        Err(msg) => Err(RootfsError::InvalidPath(format!("{msg}: {raw:?}"))),
+    }
+}
+
+pub(crate) fn validate_symlink_target_bytes(
+    link_rel_path: &[u8],
+    target: &[u8],
+) -> Result<(), &'static str> {
+    if target.is_empty() {
+        return Err("empty symlink target");
+    }
+    if target.len() > MAX_TAR_PATH_BYTES {
+        return Err("symlink target exceeds 512 bytes");
+    }
+    if target[0] == b'/' {
+        return Err("absolute symlink target rejected");
+    }
+    let mut k = 0usize;
+    while k < target.len() {
+        let b = target[k];
+        if b == 0 || b < 0x20 || b == 0x7f {
+            return Err("control or NUL byte in symlink target");
+        }
+        if b == b'\\' {
+            return Err("backslash in symlink target");
+        }
+        k += 1;
+    }
+
+    let mut parent_depth = 0isize;
+    let mut p_idx = 0usize;
+    while p_idx < link_rel_path.len() {
+        if link_rel_path[p_idx] == b'/' {
+            parent_depth = parent_depth
+                .checked_add(1)
+                .ok_or("symlink parent depth overflow")?;
+        }
+        p_idx += 1;
+    }
+
+    let mut depth = parent_depth;
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i <= target.len() {
+        if i == target.len() || target[i] == b'/' {
+            let seg_len = i - seg_start;
+            let is_dot = seg_len == 1 && target[seg_start] == b'.';
+            let is_dotdot =
+                seg_len == 2 && target[seg_start] == b'.' && target[seg_start + 1] == b'.';
+            if seg_len > 0 && !is_dot {
+                if is_dotdot {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err("symlink target escapes extraction root");
+                    }
+                } else {
+                    depth = depth
+                        .checked_add(1)
+                        .ok_or("symlink target depth overflow")?;
+                }
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 fn validate_symlink_target(link_rel_path: &str, target: &str) -> Result<(), RootfsError> {
-    if target.is_empty() {
-        return Err(RootfsError::LinkEscape("empty symlink target".into()));
-    }
-    if target.len() > MAX_TAR_PATH_BYTES {
-        return Err(RootfsError::LimitExceeded(
-            "symlink target exceeds 512 bytes",
-        ));
-    }
-    if target.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-        return Err(RootfsError::LinkEscape(
-            "control or NUL byte in symlink target".into(),
-        ));
-    }
-    if target.starts_with('/') {
-        return Err(RootfsError::LinkEscape(format!(
-            "absolute symlink target {target:?} rejected"
-        )));
-    }
-    if target.contains('\\') {
-        return Err(RootfsError::LinkEscape(format!(
-            "backslash in symlink target {target:?}"
-        )));
-    }
-
-    let parent_depth = link_rel_path.split('/').count().saturating_sub(1);
-    let mut depth: isize = isize::try_from(parent_depth)
-        .map_err(|_| RootfsError::LimitExceeded("symlink depth overflow"))?;
-
-    for seg in target.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(RootfsError::LinkEscape(format!(
-                        "{link_rel_path} -> {target} escapes extraction root"
-                    )));
-                }
-            }
-            _ => {
-                depth = depth
-                    .checked_add(1)
-                    .ok_or(RootfsError::LimitExceeded("symlink target depth overflow"))?;
-            }
+    match validate_symlink_target_bytes(link_rel_path.as_bytes(), target.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(msg) if msg.contains("512 bytes") || msg.contains("overflow") => {
+            Err(RootfsError::LimitExceeded(msg))
         }
+        Err(msg) => Err(RootfsError::LinkEscape(format!(
+            "{msg}: {link_rel_path} -> {target}"
+        ))),
     }
-    Ok(())
 }
 
 /// Walk each parent component of `rel_path` under `dest_root`, rejecting any existing

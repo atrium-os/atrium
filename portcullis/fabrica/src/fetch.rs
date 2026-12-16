@@ -1663,7 +1663,8 @@ pub fn extract_tar_stream<R: Read>(
         let typeflag = header[156];
         let raw_mode = parse_tar_octal(&header[100..108], "mode")?;
         let raw_size = parse_tar_octal(&header[124..136], "size")?;
-        let raw_pad = (512 - (raw_size % 512)) % 512;
+        let (raw_pad, padded_raw_size) =
+            checked_tar_padding(raw_size).ok_or_else(|| "tar size overflow".to_string())?;
 
         match typeflag {
             b'x' => {
@@ -1688,10 +1689,7 @@ pub fn extract_tar_stream<R: Read>(
                         "tar global PAX header exceeds {MAX_PAX_BYTES} byte limit"
                     ));
                 }
-                skip_exact(
-                    reader,
-                    raw_size.checked_add(raw_pad).ok_or("tar size overflow")?,
-                )?;
+                skip_exact(reader, padded_raw_size)?;
                 continue;
             }
             b'L' => {
@@ -2746,7 +2744,8 @@ fn verify_tar_checksum(header: &[u8; 512]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_tar_octal(field: &[u8], what: &str) -> Result<u64, String> {
+/// Checked zero-alloc tar octal field parser.
+pub(crate) fn parse_tar_octal_bytes(field: &[u8]) -> Result<u64, &'static str> {
     let mut start = 0usize;
     while start < field.len() && matches!(field[start], b' ' | 0) {
         start += 1;
@@ -2759,16 +2758,30 @@ fn parse_tar_octal(field: &[u8], what: &str) -> Result<u64, String> {
         return Ok(0);
     }
     let mut val = 0u64;
-    for &b in &field[start..end] {
+    let mut i = start;
+    while i < end {
+        let b = field[i];
         if !(b'0'..=b'7').contains(&b) {
-            return Err(format!("tar {what}: invalid octal byte 0x{b:02x}"));
+            return Err("invalid octal byte");
         }
         val = val
             .checked_mul(8)
             .and_then(|v| v.checked_add(u64::from(b - b'0')))
-            .ok_or_else(|| format!("tar {what}: integer overflow"))?;
+            .ok_or("integer overflow")?;
+        i += 1;
     }
     Ok(val)
+}
+
+/// Checked 512-byte tar padding and total padded skip length `(pad, total)`.
+pub(crate) fn checked_tar_padding(raw_size: u64) -> Option<(u64, u64)> {
+    let rem = raw_size % 512;
+    let pad = if rem == 0 { 0 } else { 512 - rem };
+    raw_size.checked_add(pad).map(|total| (pad, total))
+}
+
+fn parse_tar_octal(field: &[u8], what: &str) -> Result<u64, String> {
+    parse_tar_octal_bytes(field).map_err(|why| format!("tar {what}: {why}"))
 }
 
 fn extract_cstr(field: &[u8], what: &str) -> Result<String, String> {

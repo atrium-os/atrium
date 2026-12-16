@@ -112,23 +112,29 @@ impl GpuTrialState {
     }
 }
 
+pub(crate) fn valid_driver_token_bytes(b: &[u8]) -> bool {
+    !b.is_empty()
+        && b.len() <= MAX_DRIVER_LEN
+        && b.iter()
+            .all(|&c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+}
+
+pub(crate) fn valid_reason_bytes(b: &[u8]) -> bool {
+    !b.is_empty()
+        && b.len() <= MAX_REASON_LEN
+        && b.iter()
+            .all(|&c| (0x20..=0x7e).contains(&c) && c != b'"' && c != b'\\')
+}
+
 /// Validate a GPU kmod driver token against `^[a-z0-9_]{1,64}$`.
 pub fn is_valid_driver_token(driver: &str) -> bool {
-    !driver.is_empty()
-        && driver.len() <= MAX_DRIVER_LEN
-        && driver
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
+    valid_driver_token_bytes(driver.as_bytes())
 }
 
 /// Validate a single-line revert reason: 1..=256 printable ASCII bytes without
 /// quotes or backslashes (refuses injection rather than escaping).
 pub fn is_valid_reason(reason: &str) -> bool {
-    !reason.is_empty()
-        && reason.len() <= MAX_REASON_LEN
-        && reason
-            .bytes()
-            .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+    valid_reason_bytes(reason.as_bytes())
 }
 
 /// Render a [`GpuTrialState`] to canonical key-value text, refusing any invalid

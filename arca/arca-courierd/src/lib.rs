@@ -108,13 +108,29 @@ pub fn decode_request(body: &[u8]) -> Option<(arca_store::Scheme, String, u16, O
 pub fn read_request(s: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut len = [0u8; 4];
     s.read_exact(&mut len)?;
-    let n = u32::from_le_bytes(len) as usize;
-    if n > MAX_REQUEST {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "request too long"));
-    }
+    let n = checked_request_len(len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "request length"))?;
     let mut b = vec![0u8; n];
     s.read_exact(&mut b)?;
     Ok(b)
+}
+
+/// Validate a 4-byte little-endian request length before allocating (`1..=MAX_REQUEST`).
+pub(crate) fn checked_request_len(len: [u8; 4]) -> Option<usize> {
+    let n = u32::from_le_bytes(len) as usize;
+    (1..=MAX_REQUEST).contains(&n).then_some(n)
+}
+
+/// Pure admission filter for one candidate `SocketAddr`: IPv4 only, policy-admitted, deduplicated and capped at [`MAX_ADDRS`].
+pub(crate) fn admit_candidate(current: &[Ipv4Addr], cand: SocketAddr, policy: addr::Policy) -> Option<Ipv4Addr> {
+    let IpAddr::V4(ip) = cand.ip() else { return None };
+    (current.len() < MAX_ADDRS && policy.admit(IpAddr::V4(ip)).is_ok() && !current.contains(&ip))
+        .then_some(ip)
+}
+
+/// Check owner quota and courier UID bounds before issuing a UID from `[UID_FIRST, UID_LAST]`.
+pub(crate) fn checked_pool_slot(owner_live: usize, cap: usize, candidate_uid: u32) -> Option<u32> {
+    (owner_live < cap && (UID_FIRST..=UID_LAST).contains(&candidate_uid)).then_some(candidate_uid)
 }
 
 /// The addresses a courier may reach: the resolved ones the policy admits,
@@ -124,8 +140,7 @@ pub fn read_request(s: &mut impl Read) -> io::Result<Vec<u8>> {
 pub fn admit(resolved: impl IntoIterator<Item = SocketAddr>, policy: addr::Policy) -> Vec<Ipv4Addr> {
     let mut out: Vec<Ipv4Addr> = Vec::new();
     for a in resolved {
-        let IpAddr::V4(ip) = a.ip() else { continue };
-        if policy.admit(IpAddr::V4(ip)).is_ok() && !out.contains(&ip) && out.len() < MAX_ADDRS {
+        if let Some(ip) = admit_candidate(&out, a, policy) {
             out.push(ip);
         }
     }
@@ -142,10 +157,14 @@ impl Pool {
     /// The lowest free uid for `owner` (an app's key), at most `cap` of
     /// them, or the refusal.
     pub fn take(&mut self, owner: &str, cap: usize) -> Result<u32, u8> {
-        if self.live.values().filter(|o| *o == owner).count() >= cap {
+        let owner_live = self.live.values().filter(|o| *o == owner).count();
+        if owner_live >= cap {
             return Err(reply::TOO_MANY);
         }
-        let uid = (UID_FIRST..=UID_LAST).find(|u| !self.live.contains_key(u)).ok_or(reply::TOO_MANY)?;
+        let uid = (UID_FIRST..=UID_LAST)
+            .find(|u| !self.live.contains_key(u))
+            .and_then(|u| checked_pool_slot(owner_live, cap, u))
+            .ok_or(reply::TOO_MANY)?;
         self.live.insert(uid, owner.to_string());
         Ok(uid)
     }
@@ -274,5 +293,103 @@ pub fn open_scheme(socket: &str, scheme: arca_store::Scheme, host: &str, port: u
         Ok((reply::OK, None)) => Err(reply::FAILED),
         Ok((code, _)) => Err(code),
         Err(_) => Err(reply::FAILED),
+    }
+}
+
+#[cfg(test)]
+mod w16_tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    use super::*;
+
+    #[test]
+    fn request_len_admit_pool_and_codec_guards() {
+        assert_eq!(checked_request_len(0u32.to_le_bytes()), None);
+        assert_eq!(checked_request_len(1u32.to_le_bytes()), Some(1));
+        assert_eq!(
+            checked_request_len(((MAX_REQUEST as u32) + 1).to_le_bytes()),
+            None
+        );
+
+        let frame = encode_request("api.example.com", 443, Some("p1"));
+        assert_eq!(
+            decode_request(&frame[4..]),
+            Some((
+                arca_store::Scheme::Https,
+                "api.example.com".into(),
+                443,
+                Some("p1".into())
+            ))
+        );
+
+        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
+        let lo = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let pub1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+        let addrs = admit([v6, lo, pub1, pub1], addr::Policy::default());
+        assert_eq!(addrs, vec![Ipv4Addr::new(93, 184, 216, 34)]);
+
+        let mut pool = Pool::default();
+        let u1 = pool.take("owner-a", 1).unwrap();
+        assert_eq!(u1, UID_FIRST);
+        assert_eq!(pool.take("owner-a", 1), Err(reply::TOO_MANY));
+        pool.give_back(u1);
+        assert_eq!(pool.take("owner-a", 1).unwrap(), UID_FIRST);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    use super::*;
+
+    #[kani::proof]
+    fn prove_checked_request_len_bounds_and_nonzero() {
+        let len: [u8; 4] = kani::any();
+        let val = u32::from_le_bytes(len) as usize;
+        match checked_request_len(len) {
+            Some(n) => {
+                assert!((1..=MAX_REQUEST).contains(&n));
+                assert_eq!(n, val);
+            }
+            None => {
+                assert!(val == 0 || val > MAX_REQUEST);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_admit_candidate_blocks_non_public_and_caps_at_max() {
+        let octets: [u8; 4] = kani::any();
+        let port: u16 = kani::any();
+        let ip = Ipv4Addr::from(octets);
+        let addr = SocketAddr::new(IpAddr::V4(ip), port);
+
+        if let Some(admitted) = admit_candidate(&[], addr, addr::Policy::default()) {
+            assert_eq!(admitted, ip);
+            assert!(!admitted.is_loopback() && !admitted.is_link_local() && !admitted.is_unspecified());
+        }
+
+        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)), port);
+        assert!(admit_candidate(&[], v6, addr::Policy::default()).is_none());
+
+        let full = [Ipv4Addr::new(1, 1, 1, 1); MAX_ADDRS];
+        assert!(admit_candidate(&full, addr, addr::Policy::default()).is_none());
+    }
+
+    #[kani::proof]
+    fn prove_checked_pool_slot_enforces_range_and_owner_cap() {
+        let owner_live: usize = kani::any();
+        let cap: usize = kani::any();
+        let uid: u32 = kani::any();
+        match checked_pool_slot(owner_live, cap, uid) {
+            Some(u) => {
+                assert!(owner_live < cap);
+                assert!(u >= UID_FIRST && u <= UID_LAST);
+            }
+            None => {
+                assert!(owner_live >= cap || uid < UID_FIRST || uid > UID_LAST);
+            }
+        }
     }
 }

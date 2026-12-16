@@ -52,8 +52,8 @@ fn split_top(s: &str, d: char) -> Vec<String> {
     let (mut out, mut cur, mut depth) = (vec![], String::new(), 0i32);
     for c in s.chars() {
         match c {
-            '[' | '(' => { depth += 1; cur.push(c) }
-            ']' | ')' => { depth -= 1; cur.push(c) }
+            '[' | '(' => { depth = depth.saturating_add(1); cur.push(c) }
+            ']' | ')' => { depth = depth.saturating_sub(1); cur.push(c) }
             _ if c == d && depth == 0 => { out.push(std::mem::take(&mut cur)) }
             _ => cur.push(c),
         }
@@ -70,8 +70,8 @@ fn parse_complex(s: &str) -> Option<Complex> {
     let mut depth = 0i32;
     while let Some(c) = chars.next() {
         match c {
-            '[' | '(' => { depth += 1; cur.push(c) }
-            ']' | ')' => { depth -= 1; cur.push(c) }
+            '[' | '(' => { depth = depth.saturating_add(1); cur.push(c) }
+            ']' | ')' => { depth = depth.saturating_sub(1); cur.push(c) }
             '>' | '+' | '~' if depth == 0 => {
                 if !cur.trim().is_empty() { items.push(Ok(parse_compound(cur.trim())?)); }
                 cur.clear();

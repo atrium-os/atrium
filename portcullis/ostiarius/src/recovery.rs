@@ -305,7 +305,7 @@ pub fn encode_recovery_code(secret: &[u8; RECOVERY_SECRET_LEN]) -> String {
     out
 }
 
-fn decode_crockford_byte(byte: u8) -> Option<u8> {
+pub(crate) fn decode_crockford_byte(byte: u8) -> Option<u8> {
     let upper = byte.to_ascii_uppercase();
     let canonical = match upper {
         b'O' => b'0',

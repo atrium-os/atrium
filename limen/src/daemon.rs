@@ -224,20 +224,29 @@ const SMIME_PICK_MAX: u64 = 16 * 1024;
 #[derive(Default)]
 struct Rate { since: Option<Instant>, n: u32, told: bool }
 
+pub(crate) fn step_message_rate(reset_window: bool, n: &mut u32, told: &mut bool) -> (bool, bool) {
+    if reset_window {
+        *n = 0;
+        *told = false;
+    }
+    *n = n.saturating_add(1);
+    if *n <= catalogue::MAX_MESSAGES_PER_SEC {
+        return (true, false);
+    }
+    let first = !*told;
+    *told = true;
+    (false, first)
+}
+
 impl Rate {
     /// Whether one more message fits this second. `first_drop` is set the
     /// first time a message is dropped in a second.
     fn take(&mut self, now: Instant) -> (bool, bool) {
-        if self.since.map_or(true, |s| now.duration_since(s) >= Duration::from_secs(1)) {
-            *self = Rate { since: Some(now), n: 0, told: false };
+        let reset = self.since.map_or(true, |s| now.duration_since(s) >= Duration::from_secs(1));
+        if reset {
+            self.since = Some(now);
         }
-        self.n += 1;
-        if self.n <= catalogue::MAX_MESSAGES_PER_SEC {
-            return (true, false);
-        }
-        let first = !self.told;
-        self.told = true;
-        (false, first)
+        step_message_rate(reset, &mut self.n, &mut self.told)
     }
 }
 
@@ -553,7 +562,7 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, uid: u32, opc: u16, payload: &[u8]
             }
             op::PLACE => {
                 let p: proto::Place = de(payload)?;
-                if p.rect.is_some_and(|r| !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0) {
+                if !valid_place_rect(p.rect) {
                     return Err(Reply::Refused { reason: refusal::MALFORMED });
                 }
                 as_parent(shared, conn, p.embed, |e| e.rect = p.rect)
@@ -639,11 +648,38 @@ enum Via {
     Plugin { app: String, workspace: Option<String> },
 }
 
+pub(crate) fn valid_place_rect(rect: Option<[f32; 4]>) -> bool {
+    let Some(r) = rect else { return true };
+    r[0].is_finite()
+        && r[1].is_finite()
+        && r[2].is_finite()
+        && r[3].is_finite()
+        && r[2] > 0.0
+        && r[3] > 0.0
+}
+
+pub(crate) fn plausible_workspace_bytes(w: &[u8]) -> bool {
+    if w.is_empty() || w.len() > 32 {
+        return false;
+    }
+    if !(w[0].is_ascii_lowercase() || w[0].is_ascii_digit()) {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < w.len() {
+        let c = w[i];
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// A workspace's name as portcullisd makes them: 1–32 of `a-z0-9-`,
 /// starting with a letter or digit.
 fn plausible_workspace(w: &str) -> bool {
-    (1..=32).contains(&w.len()) && w.bytes().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && w.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    plausible_workspace_bytes(w.as_bytes())
 }
 
 fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, via: Via) -> Result<Reply, Reply> {

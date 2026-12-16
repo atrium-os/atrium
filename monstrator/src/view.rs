@@ -45,11 +45,35 @@ fn head(t: f32) -> f32 {
     PAD + TITLE_PT * t + 2.0 * BODY_PT * t * 1.8 + 12.0
 }
 
+pub(crate) fn clamp_text_scale(text: f32) -> f32 {
+    if text.is_finite() { text.clamp(0.5, 4.0) } else { 1.0 }
+}
+
+pub(crate) fn checked_sheet_size(rows: usize, text: f32) -> (f32, f32) {
+    let t = clamp_text_scale(text);
+    let n = (rows.min(1024)) as f32;
+    (
+        (W - 2.0 * PAD) * t + 2.0 * PAD,
+        head(t) + n * ROW_H * t + (n - 1.0).max(0.0) * ROW_GAP + PAD,
+    )
+}
+
+pub(crate) fn checked_guard_rect(n: usize, w: f32, text: f32) -> Rect {
+    let t = clamp_text_scale(text);
+    let inner_w = if w.is_finite() { (w - 2.0 * PAD).max(0.0) } else { 0.0 };
+    if n == 0 {
+        return Rect { x: PAD, y: head(t), w: inner_w, h: 0.0 };
+    }
+    let clamped_n = n.min(1024);
+    let step = ROW_H * t + ROW_GAP;
+    let first_y = head(t);
+    let last_y = first_y + ((clamped_n - 1) as f32) * step;
+    Rect { x: PAD, y: first_y, w: inner_w, h: (last_y + ROW_H * t - first_y).max(0.0) }
+}
+
 /// The sheet's size in points for `rows` rows at text size `text`.
 pub fn size(rows: usize, text: f32) -> (f32, f32) {
-    let t = text.max(0.5);
-    let n = rows as f32;
-    ((W - 2.0 * PAD) * t + 2.0 * PAD, head(t) + n * ROW_H * t + (n - 1.0).max(0.0) * ROW_GAP + PAD)
+    checked_sheet_size(rows, text)
 }
 
 /// The rows' rects in points, top down.
@@ -61,6 +85,9 @@ pub fn rows(n: usize, w: f32, text: f32) -> Vec<Rect> {
 /// All the rows together: the window's guard (frescod counts a press only
 /// once it saw this whole, uncovered and still).
 pub fn guard(n: usize, w: f32, text: f32) -> Rect {
+    if n == 0 {
+        return checked_guard_rect(0, w, text);
+    }
     let r = rows(n, w, text);
     let (a, b) = (r[0], r[r.len() - 1]);
     Rect { x: a.x, y: a.y, w: a.w, h: b.y + b.h - a.y }
