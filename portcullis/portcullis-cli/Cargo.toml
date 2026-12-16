@@ -22,3 +22,6 @@ portcullis-trust  = { path = "../portcullis-trust" }
 portcullis-oneshot = { path = "../portcullis-oneshot" }
 portcullis-mounts = { path = "../portcullis-mounts" }
 jaild = { path = "../jaild" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

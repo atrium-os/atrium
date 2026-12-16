@@ -22,3 +22,6 @@ zstd = { version = "0.14", optional = true }
 
 [target.'cfg(target_os = "freebsd")'.dependencies]
 libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

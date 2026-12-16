@@ -11,3 +11,6 @@ aes = "0.8"
 ccm = "0.5"
 cmac = "0.7"
 libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -18,3 +18,6 @@ serde_json = "1"
 # portcullisd (which forwards to jaild) instead of signalling pids directly, so a
 # *jailed* memoryd can reap across jail boundaries. atrium-memory-pressure.md §9.5.
 portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

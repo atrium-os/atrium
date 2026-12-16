@@ -28,20 +28,19 @@ impl Store {
     }
 
     fn waiting_for_data(&self) -> bool {
-        self.pending.is_some() || self.decoded_end.zip(self.s.get(self.cursor)).is_some_and(|(end, next)| {
-            next.dts_ns > end.saturating_add(GAP_NS)
-        })
+        self.pending.is_some()
+            || self.decoded_end.zip(self.s.get(self.cursor)).is_some_and(|(end, next)| is_decode_gap(end, next.dts_ns))
     }
 
     pub fn push(&mut self, s: Sample) {
-        self.bytes += s.data.len() as u64;
+        self.bytes = self.bytes.saturating_add(s.data.len() as u64);
         match self.s.back() {
             Some(b) if s.dts_ns <= b.dts_ns => {
                 // An overlapping append (MSE): replace a sample at the same
                 // time, or insert in order.
                 let i = self.s.partition_point(|x| x.dts_ns < s.dts_ns);
                 if self.s.get(i).is_some_and(|x| x.dts_ns == s.dts_ns) {
-                    self.bytes -= self.s[i].data.len() as u64;
+                    self.bytes = self.bytes.saturating_sub(self.s[i].data.len() as u64);
                     self.s[i] = s;
                 } else {
                     self.s.insert(i, s);
@@ -79,7 +78,7 @@ impl Store {
                 self.decoded_end = Some(s.dts_ns.saturating_add(duration));
             }
         }
-        self.cursor = (self.cursor + 1).min(self.s.len());
+        self.cursor = advance_cursor(self.cursor, self.s.len());
     }
 
     pub fn rewind(&mut self) {
@@ -92,7 +91,7 @@ impl Store {
         if self.waiting_for_data() {
             return 0;
         }
-        self.s.len() - self.cursor
+        remaining_ahead(self.s.len(), self.cursor)
     }
 
     /// Media time buffered ahead of the cursor.
@@ -119,7 +118,7 @@ impl Store {
     pub fn evict_played(&mut self) {
         for _ in 0..self.cursor {
             if let Some(x) = self.s.pop_front() {
-                self.bytes -= x.data.len() as u64;
+                self.bytes = self.bytes.saturating_sub(x.data.len() as u64);
             }
         }
         self.cursor = 0;
@@ -154,7 +153,7 @@ impl Store {
             let t = self.s[i].pts_ns;
             if t >= start && t < end {
                 let x = self.s.remove(i).unwrap();
-                self.bytes -= x.data.len() as u64;
+                self.bytes = self.bytes.saturating_sub(x.data.len() as u64);
                 if i < self.cursor {
                     self.cursor -= 1;
                 }
@@ -249,5 +248,77 @@ mod tests {
         st.push(s(1000, true));
         assert_eq!(st.bytes(), 20);
         assert_eq!(intersect(&[(0, 10), (20, 30)], &[(5, 25)]), vec![(5, 10), (20, 25)]);
+    }
+}
+
+/// Advances the decode cursor by one without overflowing `usize::MAX` or exceeding `len`.
+#[inline]
+pub(crate) fn advance_cursor(cursor: usize, len: usize) -> usize {
+    cursor.saturating_add(1).min(len)
+}
+
+/// Returns how many samples remain ahead of `cursor` without underflowing when `cursor > len`.
+#[inline]
+pub(crate) const fn remaining_ahead(len: usize, cursor: usize) -> usize {
+    len.saturating_sub(cursor)
+}
+
+/// Checks whether the next queued sample lies past the contiguous decode gap threshold.
+#[inline]
+pub(crate) const fn is_decode_gap(decoded_end: i64, next_dts: i64) -> bool {
+    next_dts > decoded_end.saturating_add(GAP_NS)
+}
+
+#[cfg(test)]
+mod w22_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_ahead_and_decode_gap_guards() {
+        assert_eq!(advance_cursor(usize::MAX, 4), 4);
+        assert_eq!(advance_cursor(2, 4), 3);
+        assert_eq!(remaining_ahead(3, 5), 0);
+        assert_eq!(remaining_ahead(5, 2), 3);
+        assert!(!is_decode_gap(i64::MAX, i64::MAX));
+        assert!(is_decode_gap(0, GAP_NS + 1));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_advance_cursor() {
+        let cursor: usize = kani::any();
+        let len: usize = kani::any();
+        let next = advance_cursor(cursor, len);
+        assert!(next <= len);
+        if cursor < len {
+            assert_eq!(next, cursor + 1);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_remaining_ahead() {
+        let len: usize = kani::any();
+        let cursor: usize = kani::any();
+        let rem = remaining_ahead(len, cursor);
+        assert!(rem <= len);
+        if cursor >= len {
+            assert_eq!(rem, 0);
+        } else {
+            assert_eq!(rem + cursor, len);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_is_decode_gap_no_overflow() {
+        let end: i64 = kani::any();
+        let next_dts: i64 = kani::any();
+        let gap = is_decode_gap(end, next_dts);
+        if end >= i64::MAX - GAP_NS {
+            assert!(!gap);
+        }
     }
 }

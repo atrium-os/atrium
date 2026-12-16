@@ -140,23 +140,37 @@ unsafe fn ioctl_ptr<T>(fd: RawFd, req: libc::c_ulong, arg: *mut T) -> Result<(),
     Ok(())
 }
 
-pub(crate) fn checked_scanout_len(width: u32, height: u32) -> Result<usize, String> {
+pub(crate) fn checked_scanout_len_bytes(width: u32, height: u32) -> Option<usize> {
     if width == 0 || height == 0 {
-        return Err(format!("degenerate mode {width}x{height}"));
+        return None;
     }
     u64::from(width)
         .checked_mul(u64::from(height))
         .and_then(|px| px.checked_mul(4))
         .and_then(|bytes| usize::try_from(bytes).ok())
+}
+
+pub(crate) fn checked_scanout_len(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("degenerate mode {width}x{height}"));
+    }
+    checked_scanout_len_bytes(width, height)
         .ok_or_else(|| format!("scanout dimensions overflow: {width}x{height}"))
+}
+
+pub(crate) fn validate_alloc_size_bytes(al_size: u64, fb_len: usize) -> Option<usize> {
+    if al_size < fb_len as u64 {
+        return None;
+    }
+    usize::try_from(al_size).ok()
 }
 
 pub(crate) fn validate_alloc_size(al_size: u64, fb_len: usize) -> Result<usize, String> {
     if al_size < fb_len as u64 {
         return Err(format!("allocated scanout BO ({al_size} bytes) smaller than framebuffer ({fb_len} bytes)"));
     }
-    usize::try_from(al_size)
-        .map_err(|_| format!("allocated scanout BO size {al_size} exceeds usize"))
+    validate_alloc_size_bytes(al_size, fb_len)
+        .ok_or_else(|| format!("allocated scanout BO size {al_size} exceeds usize"))
 }
 
 struct MmapGuard {
@@ -339,5 +353,74 @@ mod tests {
         assert_eq!(len, 1920 * 1080 * 4);
         assert!(validate_alloc_size(len as u64 - 4, len).is_err());
         assert_eq!(validate_alloc_size(len as u64, len).unwrap(), len);
+    }
+}
+
+#[cfg(test)]
+mod w22_tests {
+    use super::*;
+
+    #[test]
+    fn ioc_encoding_and_scanout_alloc_bounds() {
+        let req = ioc(IOC_INOUT, D, 4, 256);
+        assert_eq!((req >> 16) & IOCPARM_MASK, 256);
+        assert_eq!((req >> 8) & 0xff, D as libc::c_ulong);
+        assert_eq!(req & 0xff, 4);
+        assert!(checked_scanout_len(1, 0).is_err());
+        assert!(checked_scanout_len(u32::MAX, u32::MAX).is_err());
+        assert!(checked_scanout_len(1u32 << 31, 1u32 << 31).is_err());
+        assert_eq!(checked_scanout_len(2, 3).unwrap(), 24);
+        assert!(validate_alloc_size(u64::MAX, 1).is_ok() == (usize::BITS >= 64));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_checked_scanout_len() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let px = u64::from(w) * u64::from(h);
+        match checked_scanout_len_bytes(w, h) {
+            None => { assert!(w == 0 || h == 0 || px > (usize::MAX / 4) as u64); }
+            Some(len) => {
+                assert!(w > 0 && h > 0);
+                assert!(len >= 4 && len % 4 == 0);
+                assert_eq!((len / 4) as u64, px);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_validate_alloc_size() {
+        let al_size: u64 = kani::any();
+        let fb_len: usize = kani::any();
+        match validate_alloc_size_bytes(al_size, fb_len) {
+            None => { assert!(al_size < fb_len as u64 || usize::try_from(al_size).is_err()); }
+            Some(n) => {
+                assert!(n >= fb_len);
+                assert_eq!(n as u64, al_size);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_ioc_encoding_fields() {
+        let dir_bits: u8 = kani::any();
+        let dir = match dir_bits & 3 {
+            0 => IOC_VOID,
+            1 => IOC_OUT,
+            2 => IOC_IN,
+            _ => IOC_INOUT,
+        };
+        let group: u8 = kani::any();
+        let num: u8 = kani::any();
+        let len: usize = kani::any();
+        let req = ioc(dir, group, num, len);
+        assert_eq!((req >> 8) & 0xff, group as libc::c_ulong);
+        assert_eq!(req & 0xff, num as libc::c_ulong);
+        assert!(((req >> 16) & IOCPARM_MASK) <= IOCPARM_MASK);
     }
 }

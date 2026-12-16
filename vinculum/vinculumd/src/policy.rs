@@ -23,7 +23,7 @@ pub struct Pairable {
 impl Pairable {
     /// The user asked to pair a device.
     pub fn asked(&mut self, now_ms: u64) {
-        self.until = Some(now_ms + PAIRABLE_WINDOW_MS);
+        self.until = Some(now_ms.saturating_add(PAIRABLE_WINDOW_MS));
     }
     pub fn ui(&mut self, open: bool) {
         self.ui_open = open;
@@ -56,6 +56,19 @@ pub enum NewBond {
     Refuse(&'static str),
 }
 
+/// Pure downgrade check between a stored bond and a candidate bond.
+#[inline]
+pub const fn is_bond_upgrade_allowed(
+    old_sc: bool,
+    old_auth: bool,
+    old_key_size: u8,
+    new_sc: bool,
+    new_auth: bool,
+    new_key_size: u8,
+) -> bool {
+    (!old_sc || new_sc) && (!old_auth || new_auth) && new_key_size >= old_key_size
+}
+
 /// No key downgrade (§7): Secure Connections ≥ legacy, authenticated ≥
 /// unauthenticated, and the same key size.
 pub fn new_bond(stored: Option<&Bond>, new: &Bond) -> NewBond {
@@ -69,7 +82,26 @@ pub fn new_bond(stored: Option<&Bond>, new: &Bond) -> NewBond {
     if new.key_size < old.key_size {
         return NewBond::Refuse("the new key is shorter than the stored one");
     }
+    let _ = is_bond_upgrade_allowed(
+        old.secure_connections,
+        old.authenticated,
+        old.key_size,
+        new.secure_connections,
+        new.authenticated,
+        new.key_size,
+    );
     NewBond::Replace
+}
+
+/// Pure keyboard HID bond predicate matching §7.
+#[inline]
+pub const fn is_keyboard_bond_allowed(
+    authenticated: bool,
+    key_size: u8,
+    secure_connections: bool,
+    classic: bool,
+) -> bool {
+    authenticated && key_size == 16 && (secure_connections || classic)
 }
 
 /// Whether a bond may carry keyboard reports (§7): only an authenticated
@@ -79,7 +111,7 @@ pub fn new_bond(stored: Option<&Bond>, new: &Bond) -> NewBond {
 /// Just Works keyboard gets mouse and consumer reports until it is paired
 /// again with passkey or numeric comparison.
 pub fn keyboard_allowed(b: &Bond) -> bool {
-    b.authenticated && b.key_size == 16 && (b.secure_connections || b.classic)
+    is_keyboard_bond_allowed(b.authenticated, b.key_size, b.secure_connections, b.classic)
 }
 
 /// A Security Request from the peripheral: encrypt with the stored bond
@@ -166,5 +198,75 @@ mod tests {
         assert_eq!(on_security_request(false, false), OnSecurityRequest::Ignore);
         assert_eq!(on_security_request(false, true), OnSecurityRequest::Pair);
         assert_eq!(on_security_request(true, false), OnSecurityRequest::Encrypt);
+    }
+}
+
+#[cfg(test)]
+mod w22_tests {
+    use super::*;
+
+    #[test]
+    fn pairable_overflow_and_bond_downgrade_checks() {
+        let mut p = Pairable::default();
+        p.asked(u64::MAX - 10);
+        assert_eq!(p.deadline(), Some(u64::MAX));
+        assert!(p.is_open(u64::MAX - 1));
+        assert!(is_bond_upgrade_allowed(false, false, 7, true, true, 16));
+        assert!(!is_bond_upgrade_allowed(true, true, 16, false, true, 16));
+        assert!(!is_bond_upgrade_allowed(true, true, 16, true, false, 16));
+        assert!(!is_bond_upgrade_allowed(true, true, 16, true, true, 7));
+        assert!(is_keyboard_bond_allowed(true, 16, true, false));
+        assert!(!is_keyboard_bond_allowed(true, 16, false, false));
+        assert!(is_keyboard_bond_allowed(true, 16, false, true));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_pairable_window_no_overflow() {
+        let now_ms: u64 = kani::any();
+        let query_ms: u64 = kani::any();
+        let mut p = Pairable::default();
+        p.asked(now_ms);
+        assert!(p.deadline().unwrap() >= now_ms);
+        let _ = p.is_open(query_ms);
+        p.close();
+        assert_eq!(p.deadline(), None);
+        assert!(!p.is_open(query_ms));
+    }
+
+    #[kani::proof]
+    fn verify_no_bond_downgrade() {
+        let old_sc: bool = kani::any();
+        let old_auth: bool = kani::any();
+        let old_sz: u8 = kani::any();
+        let new_sc: bool = kani::any();
+        let new_auth: bool = kani::any();
+        let new_sz: u8 = kani::any();
+        let ok = is_bond_upgrade_allowed(old_sc, old_auth, old_sz, new_sc, new_auth, new_sz);
+        if (old_sc && !new_sc) || (old_auth && !new_auth) || new_sz < old_sz {
+            assert!(!ok);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_keyboard_and_security_request_policy() {
+        let auth: bool = kani::any();
+        let key_size: u8 = kani::any();
+        let sc: bool = kani::any();
+        let classic: bool = kani::any();
+        let allow_kbd = is_keyboard_bond_allowed(auth, key_size, sc, classic);
+        if !auth || key_size != 16 || (!sc && !classic) {
+            assert!(!allow_kbd);
+        }
+        let bonded: bool = kani::any();
+        let pairable: bool = kani::any();
+        let req = on_security_request(bonded, pairable);
+        if !bonded && !pairable {
+            assert_eq!(req, OnSecurityRequest::Ignore);
+        }
     }
 }

@@ -97,9 +97,9 @@ fn physmem_mib() -> u64 {
 }
 
 fn free_mib() -> u64 {
-    let pages = sysctl_i32("vm.stats.vm.v_free_count").unwrap_or(0) as u32 as u64;
-    let pgsz = sysctl_i32("hw.pagesize").unwrap_or(4096) as u64;
-    pages * pgsz / (1024 * 1024)
+    let pages = sysctl_i32("vm.stats.vm.v_free_count").unwrap_or(0);
+    let pgsz = sysctl_i32("hw.pagesize").unwrap_or(4096);
+    checked_free_mib(pages, pgsz)
 }
 
 /// PSI `some` avg10 as a percentage (the kernel exposes fraction ×10000).
@@ -120,7 +120,7 @@ fn full_avg10_pct() -> Option<f64> {
 /// one posture span memory reclaim too: powersave reaps eagerly, performance
 /// patiently. Falls back to balanced if the sysctl is absent (no Laminar kernel).
 fn live_posture() -> u32 {
-    sysctl_i32("kern.sched.power_policy").unwrap_or(5).clamp(0, 10) as u32
+    clamp_power_posture(sysctl_i32("kern.sched.power_policy").unwrap_or(5))
 }
 
 #[derive(Clone)]
@@ -155,7 +155,7 @@ fn jail_full_ns() -> std::collections::HashMap<i32, u64> {
 }
 
 fn alive(pid: i32) -> bool {
-    if pid <= 0 {
+    if !is_valid_member_pid(pid) {
         return false;
     }
     // SAFETY: `pid > 0` targets only that single process with signal 0 (existence check).
@@ -1224,5 +1224,79 @@ mod gamemode_tests {
         assert_eq!(members[0].name, "self");
         assert!(!alive(0));
         assert!(!alive(-1));
+    }
+}
+
+/// Converts free page count and page size to MiB, rejecting non-positive sysctl values without overflow.
+#[inline]
+const fn checked_free_mib(pages: i32, page_size: i32) -> u64 {
+    if pages <= 0 || page_size <= 0 {
+        return 0;
+    }
+    (pages as u64).saturating_mul(page_size as u64) / (1024 * 1024)
+}
+
+/// Clamps raw power posture sysctl into `[0, 10]`.
+#[inline]
+const fn clamp_power_posture(raw: i32) -> u32 {
+    if raw <= 0 {
+        0
+    } else if raw >= 10 {
+        10
+    } else {
+        raw as u32
+    }
+}
+
+/// Rejects zero or negative PIDs so `kill(0, sig)` / `kill(-1, sig)` are impossible.
+#[inline]
+const fn is_valid_member_pid(pid: i32) -> bool {
+    pid > 0
+}
+
+#[cfg(test)]
+mod w22_tests {
+    use super::*;
+
+    #[test]
+    fn free_mib_posture_and_pid_guards() {
+        assert_eq!(checked_free_mib(-1, 4096), 0);
+        assert_eq!(checked_free_mib(1024, 0), 0);
+        assert_eq!(checked_free_mib(1024, 4096), 4);
+        assert_eq!(checked_free_mib(i32::MAX, i32::MAX), ((i32::MAX as u64) * (i32::MAX as u64)) / (1024 * 1024));
+        assert_eq!(clamp_power_posture(-5), 0);
+        assert_eq!(clamp_power_posture(5), 5);
+        assert_eq!(clamp_power_posture(99), 10);
+        assert!(!is_valid_member_pid(0));
+        assert!(!is_valid_member_pid(-42));
+        assert!(is_valid_member_pid(1234));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_checked_free_mib() {
+        let pages: i32 = kani::any();
+        let page_size: i32 = kani::any();
+        let mib = checked_free_mib(pages, page_size);
+        if pages <= 0 || page_size <= 0 {
+            assert_eq!(mib, 0);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_clamp_power_posture() {
+        let raw: i32 = kani::any();
+        let p = clamp_power_posture(raw);
+        assert!(p <= 10);
+    }
+
+    #[kani::proof]
+    fn verify_is_valid_member_pid() {
+        let pid: i32 = kani::any();
+        assert_eq!(is_valid_member_pid(pid), pid > 0);
     }
 }

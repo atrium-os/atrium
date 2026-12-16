@@ -25,3 +25,6 @@ path = "src/main.rs"
 [[bin]]
 name = "fenestra-shell"
 path = "src/bin/fenestra-shell.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

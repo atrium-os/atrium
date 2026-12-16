@@ -61,7 +61,7 @@ fn getpwnam_uid_gid(name: &str) -> Result<(u32, u32), String> {
 /// `name` from the password database (non-root uid/gid required).
 pub fn lookup(name: &str) -> Result<User, String> {
     let (uid, gid) = getpwnam_uid_gid(name)?;
-    if uid == 0 || gid == 0 {
+    if !is_non_root_uid_gid(uid, gid) {
         return Err(format!("{name} is root"));
     }
     Ok(User { name: name.into(), uid, gid })
@@ -95,7 +95,7 @@ pub fn drop_to(u: &User) -> Result<(), String> {
     let Ok(n) = usize::try_from(n) else {
         return Err("supplementary groups left after the drop".into());
     };
-    if n > groups.len() || groups[..n].iter().any(|&x| x != g) {
+    if !groups_match_single_gid(&groups[..n], g) {
         return Err("supplementary groups left after the drop".into());
     }
     // SAFETY: an attempt that must fail.
@@ -129,10 +129,7 @@ pub mod jailer {
     }
 
     fn text(m: &[u8]) -> Option<&str> {
-        let end = m.iter().position(|&b| b == 0).unwrap_or(m.len());
-        if m[end..].iter().any(|&b| b != 0) {
-            return None;
-        }
+        let end = crate::privsep::validate_privsep_msg_bytes(m)?;
         std::str::from_utf8(&m[..end]).ok()
     }
 
@@ -518,6 +515,113 @@ mod tests {
                 unsafe { libc::waitpid(pid, &mut st, 0) };
                 assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "the drop did not hold");
             }
+        }
+    }
+}
+
+/// Ensures dropped credentials carry neither root UID nor root GID.
+#[inline]
+pub(crate) const fn is_non_root_uid_gid(uid: u32, gid: u32) -> bool {
+    uid != 0 && gid != 0
+}
+
+/// Checks a fixed NUL-padded privsep message and returns its payload length before the first NUL.
+#[inline]
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+pub(crate) const fn validate_privsep_msg_bytes(m: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let mut end = m.len();
+    let mut saw_nul = false;
+    while i < m.len() {
+        let b = m[i];
+        if !saw_nul {
+            if b == 0 {
+                end = i;
+                saw_nul = true;
+            }
+        } else if b != 0 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(end)
+}
+
+/// Verifies every supplementary group equals `expected_gid`.
+#[inline]
+pub(crate) const fn groups_match_single_gid(groups: &[u32], expected_gid: u32) -> bool {
+    let mut i = 0;
+    while i < groups.len() {
+        if groups[i] != expected_gid {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+mod w22_tests {
+    use super::*;
+
+    #[test]
+    fn privsep_cred_and_message_guards() {
+        assert!(!is_non_root_uid_gid(0, 1000));
+        assert!(!is_non_root_uid_gid(1000, 0));
+        assert!(is_non_root_uid_gid(1000, 1000));
+        assert_eq!(validate_privsep_msg_bytes(b"OK 1\0\0"), Some(4));
+        assert_eq!(validate_privsep_msg_bytes(b"OK 1\0x"), None);
+        assert_eq!(validate_privsep_msg_bytes(b"ABCD"), Some(4));
+        assert!(groups_match_single_gid(&[], 100));
+        assert!(groups_match_single_gid(&[100, 100], 100));
+        assert!(!groups_match_single_gid(&[100, 0], 100));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_is_non_root_uid_gid() {
+        let uid: u32 = kani::any();
+        let gid: u32 = kani::any();
+        assert_eq!(is_non_root_uid_gid(uid, gid), uid != 0 && gid != 0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_validate_privsep_msg_bytes() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        match validate_privsep_msg_bytes(&buf[..len]) {
+            None => {}
+            Some(end) => {
+                assert!(end <= len);
+                let i: usize = kani::any();
+                kani::assume(i < len);
+                if i < end {
+                    assert_ne!(buf[i], 0);
+                } else {
+                    assert_eq!(buf[i], 0);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_groups_match_single_gid() {
+        let g: [u32; 8] = kani::any();
+        let len: usize = kani::any();
+        let expected: u32 = kani::any();
+        kani::assume(len <= 8);
+        let ok = groups_match_single_gid(&g[..len], expected);
+        if ok && len > 0 {
+            let idx: usize = kani::any();
+            kani::assume(idx < len);
+            assert_eq!(g[idx], expected);
         }
     }
 }

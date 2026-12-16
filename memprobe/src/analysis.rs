@@ -38,14 +38,18 @@ pub fn malloc9_cost(n: usize) -> usize {
 }
 
 pub fn packed_cost(n: usize) -> usize {
-    n.div_ceil(PACKED_CLASS) * PACKED_CLASS
+    n.div_ceil(PACKED_CLASS).saturating_mul(PACKED_CLASS)
 }
 
 /// Returns the fill byte if every byte of the page is the same.
 pub fn same_filled(p: &[u8]) -> Option<u8> {
-    let b = p[0];
+    let &b = p.first()?;
+    let chunks = p.chunks_exact(8);
+    if !chunks.remainder().iter().all(|&x| x == b) {
+        return None;
+    }
     let word = u64::from_ne_bytes([b; 8]);
-    if p.chunks_exact(8).all(|c| u64::from_ne_bytes(c.try_into().unwrap()) == word) {
+    if chunks.into_iter().all(|c| u64::from_ne_bytes(c.try_into().unwrap()) == word) {
         Some(b)
     } else {
         None
@@ -124,7 +128,7 @@ impl CodecStats {
             self.bytes_ideal += clen as u64;
             self.bytes_packed += packed_cost(clen) as u64;
             self.bytes_malloc9 += malloc9_cost(clen) as u64;
-            self.hist[clen / HIST_BUCKET] += 1;
+            self.hist[hist_bucket_index(clen)] += 1;
         }
     }
 
@@ -311,6 +315,77 @@ mod tests {
             assert_eq!(cs.raw, 1, "{} should store noise RAW", c.name());
             assert!(cs.bytes_ideal < 2 * PAGE as u64, "{}: text must compress", c.name());
             assert!(cs.bytes_ideal <= cs.bytes_packed && cs.bytes_packed <= cs.bytes_malloc9);
+        }
+    }
+}
+
+/// Maps compressed page byte length into `[0, HIST_LEN - 1]`.
+#[inline]
+pub(crate) const fn hist_bucket_index(clen: usize) -> usize {
+    if clen >= PAGE {
+        HIST_LEN - 1
+    } else {
+        clen / HIST_BUCKET
+    }
+}
+
+#[cfg(test)]
+mod w22_tests {
+    use super::*;
+
+    #[test]
+    fn empty_remainder_packed_overflow_and_hist_bucket_guards() {
+        assert_eq!(same_filled(&[]), None);
+        assert_eq!(same_filled(&[5]), Some(5));
+        assert_eq!(same_filled(&[5; 9]), Some(5));
+        assert_eq!(same_filled(&[5, 5, 5, 5, 5, 5, 5, 5, 6]), None);
+        assert_eq!(packed_cost(usize::MAX), usize::MAX);
+        assert_eq!(packed_cost(0), 0);
+        assert_eq!(hist_bucket_index(0), 0);
+        assert_eq!(hist_bucket_index(PAGE - 1), HIST_LEN - 2);
+        assert_eq!(hist_bucket_index(PAGE), HIST_LEN - 1);
+        assert_eq!(hist_bucket_index(usize::MAX), HIST_LEN - 1);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_same_filled_exact() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        match same_filled(&buf[..len]) {
+            None => {}
+            Some(b) => {
+                assert!(len > 0);
+                let idx: usize = kani::any();
+                kani::assume(idx < len);
+                assert_eq!(buf[idx], b);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_malloc9_and_packed_cost() {
+        let n: usize = kani::any();
+        let m = malloc9_cost(n);
+        assert!(m >= 16 && m <= PAGE);
+        assert!(m >= n.min(PAGE));
+        let p = packed_cost(n);
+        assert!(p >= n || p == usize::MAX);
+    }
+
+    #[kani::proof]
+    fn verify_hist_bucket_index() {
+        let clen: usize = kani::any();
+        let idx = hist_bucket_index(clen);
+        assert!(idx < HIST_LEN);
+        if clen >= PAGE {
+            assert_eq!(idx, HIST_LEN - 1);
         }
     }
 }

@@ -14,3 +14,6 @@ sha2 = "0.10"
 libc = "0.2"
 getrandom = "0.2"
 zeroize = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

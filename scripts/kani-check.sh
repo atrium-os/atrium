@@ -131,10 +131,10 @@ SEEN_LIST=""
 
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 482
+    gate_begin kani 508
 else
     RUN_VAAHANA=1
-    gate_begin kani 484
+    gate_begin kani 510
 fi
 
 WORK=""
@@ -1600,6 +1600,84 @@ run_kani_crate \
     "$ROOT/atrium-sheets/Cargo.toml" \
     3 \
     --lib
+
+run_kani_crate \
+    "cryptad" \
+    "$ROOT/crypta/cryptad/Cargo.toml" \
+    3 \
+    --bin atrium-cryptad
+
+run_kani_crate \
+    "crypta-engine" \
+    "$ROOT/crypta/crypta-engine/Cargo.toml" \
+    3 \
+    --bin atrium-crypta-ac
+
+run_kani_crate \
+    "fenestrad" \
+    "$ROOT/fenestrad/Cargo.toml" \
+    3 \
+    --bin fenestrad
+
+run_kani_crate \
+    "memfed" \
+    "$ROOT/memfed/Cargo.toml" \
+    3 \
+    --bin memfed
+
+run_kani_crate \
+    "memoryd" \
+    "$ROOT/memoryd/Cargo.toml" \
+    3 \
+    --bin memoryd
+
+run_kani_crate \
+    "vinculumd" \
+    "$ROOT/vinculum/vinculumd/Cargo.toml" \
+    3 \
+    --bin vinculumd
+
+run_kani_crate \
+    "portcullis-cli" \
+    "$ROOT/portcullis/portcullis-cli/Cargo.toml" \
+    3 \
+    --bin portcullis
+
+run_kani_crate \
+    "aura-air" \
+    "$ROOT/aura/aura-air/Cargo.toml" \
+    3 \
+    --bin aura-air
+
+run_kani_crate \
+    "aura-keys" \
+    "$ROOT/aura/aura-keys/Cargo.toml" \
+    3 \
+    --bin aura-keys
+
+run_kani_crate \
+    "atrium-player-decode" \
+    "$ROOT/atrium-player/worker/Cargo.toml" \
+    3 \
+    --bin atrium-player-decode
+
+run_kani_crate \
+    "memprobe" \
+    "$ROOT/memprobe/Cargo.toml" \
+    3 \
+    --no-default-features --bin memprobe
+
+run_kani_crate \
+    "carillon-guest" \
+    "$ROOT/carillon-guest/Cargo.toml" \
+    3 \
+    --bin carillon-guest
+
+run_kani_crate \
+    "navigator-settings" \
+    "$ROOT/navigator-settings/Cargo.toml" \
+    3 \
+    --bin navigator-settings
 
 validate_only_seen
 if [ "$LIST_ONLY" -eq 1 ]; then

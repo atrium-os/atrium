@@ -49,6 +49,9 @@ fn list_file(conf: &str, data: &Path, data_for: &Path) -> Option<PathBuf> {
         .filter_map(|l| l.split_once('='))
         .filter(|(k, _)| k.trim() == "NAVIGATORD_STORE")
         .map(|(_, v)| v.trim()).last().filter(|v| !v.is_empty())?;
+    if !is_valid_store_path_bytes(store.as_bytes()) {
+        return None;
+    }
     let store = Path::new(store);
     let mut parts = store.components();
     if parts.next() != Some(Component::RootDir) || !parts.all(|c| matches!(c, Component::Normal(_))) {
@@ -120,9 +123,7 @@ impl View for Pane {
         } else if s.list.is_empty() {
             ctx.add(Node::Text { rect: Rect::new(24.0, TOP + 8.0, 0.0, 20.0), content: "No site runs live without asking.".into(),
                                  style: style(type_size::MD, Weight::Regular, t.text_primary()) });
-        } else {
-            let pages = s.list.len().div_ceil(PER_PAGE);
-            let page = s.page.min(pages - 1);
+        } else if let Some((page, pages, first, last)) = page_slice_bounds(s.list.len(), s.page, PER_PAGE) {
             for (i, o) in s.list.iter().skip(page * PER_PAGE).take(PER_PAGE).enumerate() {
                 let y = TOP + i as f32 * ROW;
                 ctx.add(Node::Rect { rect: Rect::new(24.0, y + ROW - 1.0, W - 48.0, 1.0), fill: t.border_default(), radius: 0.0 });
@@ -133,8 +134,6 @@ impl View for Pane {
             let foot = TOP + PER_PAGE as f32 * ROW + 16.0;
             self.button(ctx, Rect::new(24.0, foot, 190.0, 32.0), "Ask again for every site", Some(Ask::All), None);
             if pages > 1 {
-                let first = page * PER_PAGE + 1;
-                let last = (first + PER_PAGE - 1).min(s.list.len());
                 ctx.add(Node::Text { rect: Rect::new(W - 24.0 - 200.0 - 96.0, foot + 7.0, 0.0, 18.0),
                                      content: format!("{first}–{last} of {}", s.list.len()),
                                      style: style(type_size::SM, Weight::Regular, t.text_secondary()) });
@@ -265,5 +264,113 @@ mod tests {
     #[test]
     fn a_site_is_shown_without_its_scheme() {
         assert_eq!(shown("https://app.example:8443"), "app.example:8443");
+    }
+}
+
+/// Computes `(clamped_page, page_count, first_1based, last_1based)` without overflow or empty-list underflow.
+#[inline]
+pub(crate) fn page_slice_bounds(
+    total: usize,
+    page: usize,
+    per_page: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    if total == 0 || per_page == 0 {
+        return None;
+    }
+    let pages = total.div_ceil(per_page);
+    let clamped = page.min(pages - 1);
+    let first = clamped.saturating_mul(per_page).saturating_add(1);
+    let last = first.saturating_add(per_page - 1).min(total);
+    Some((clamped, pages, first, last))
+}
+
+/// Validates a store path byte slice: absolute, no control chars, no `//`, and no `..` segment.
+#[inline]
+pub(crate) const fn is_valid_store_path_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b[0] != b'/' {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c < 0x20 || c == 0x7f {
+            return false;
+        }
+        if c == b'/' {
+            if i + 1 < b.len() && b[i + 1] == b'/' {
+                return false;
+            }
+            if i + 2 < b.len() && b[i + 1] == b'.' && b[i + 2] == b'.' {
+                if i + 3 == b.len() || b[i + 3] == b'/' {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+mod w22_tests {
+    use super::*;
+
+    #[test]
+    fn pagination_and_store_path_guards() {
+        assert_eq!(page_slice_bounds(0, 0, PER_PAGE), None);
+        assert_eq!(page_slice_bounds(10, 0, 0), None);
+        assert_eq!(page_slice_bounds(13, 99, PER_PAGE), Some((2, 3, 13, 13)));
+        assert_eq!(page_slice_bounds(13, 1, PER_PAGE), Some((1, 3, 7, 12)));
+        assert!(is_valid_store_path_bytes(b"/var/db/store"));
+        assert!(!is_valid_store_path_bytes(b"rel/store"));
+        assert!(!is_valid_store_path_bytes(b"/var//store"));
+        assert!(!is_valid_store_path_bytes(b"/var/../etc"));
+        assert!(!is_valid_store_path_bytes(b"/var/\x00etc"));
+        assert_eq!(shown("http://a"), "http://a");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_page_slice_bounds() {
+        let total: usize = kani::any();
+        let page: usize = kani::any();
+        match page_slice_bounds(total, page, PER_PAGE) {
+            None => { assert_eq!(total, 0); }
+            Some((clamped, pages, first, last)) => {
+                assert!(total > 0);
+                assert!(pages >= 1);
+                assert!(clamped < pages);
+                assert!(first >= 1 && first <= last && last <= total);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_is_valid_store_path_bytes() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let ok = is_valid_store_path_bytes(&buf[..len]);
+        if len == 0 || buf[0] != b'/' {
+            assert!(!ok);
+        }
+        if ok {
+            let idx: usize = kani::any();
+            kani::assume(idx < len);
+            assert!(buf[idx] >= 0x20 && buf[idx] != 0x7f);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_shown_strips_https_only() {
+        let raw = "https://example.org";
+        assert_eq!(shown(raw), "example.org");
+        let other = "http://example.org";
+        assert_eq!(shown(other), other);
     }
 }

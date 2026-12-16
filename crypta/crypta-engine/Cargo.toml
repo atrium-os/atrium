@@ -29,3 +29,6 @@ zeroize      = "1"
 [dev-dependencies]
 crypta-wg = { path = "../crypta-wg" }
 aura-ipc  = { path = "../../aura/aura-ipc" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

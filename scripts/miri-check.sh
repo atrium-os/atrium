@@ -156,7 +156,7 @@ cleanup_miri_tmp() {
 }
 trap cleanup_miri_tmp EXIT
 
-gate_begin miri 249
+gate_begin miri 262
 
 if [ "$LIST_ONLY" -eq 0 ]; then
     WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
@@ -1494,6 +1494,71 @@ run_miri_crate "atrium-diagram" "$REPO_ROOT/atrium-diagram" "" \
 run_miri_crate "atrium-sheets" "$REPO_ROOT/atrium-sheets" "" \
     --lib -- \
     comment::w21_tests
+
+# 250. cryptad (-p cryptad --bin atrium-cryptad): validated VPN profile name, host label, and traversal-free path bytes (profile::w22_tests).
+run_miri_crate "cryptad" "$REPO_ROOT/crypta" "" \
+    -p cryptad --bin atrium-cryptad -- \
+    profile::w22_tests
+
+# 251. crypta-engine (-p crypta-engine --bin atrium-crypta-ac): IPv4 header length, one's-complement checksum fold, and bounded probe-reply check (gp_esp::w22_tests).
+run_miri_crate "crypta-engine" "$REPO_ROOT/crypta" "" \
+    -p crypta-engine --bin atrium-crypta-ac -- \
+    gp_esp::w22_tests
+
+# 252. fenestrad (--bin fenestrad): non-root uid/gid checks, privsep message bounds, and supplementary group invariant (privsep::w22_tests).
+run_miri_crate "fenestrad" "$REPO_ROOT/fenestrad" "" \
+    --bin fenestrad -- \
+    privsep::w22_tests
+
+# 253. memfed (--bin memfed): pressure saturation, lease capacity guard, and control frame length bounds (w22_tests).
+run_miri_crate "memfed" "$REPO_ROOT/memfed" "" \
+    --bin memfed -- \
+    w22_tests
+
+# 254. memoryd (--bin memoryd): overflow-safe free_mib accounting, posture clamping, and member PID validation (w22_tests).
+run_miri_crate "memoryd" "$REPO_ROOT/memoryd" "" \
+    --bin memoryd -- \
+    w22_tests
+
+# 255. vinculumd (-p vinculumd --bin vinculumd): saturating pairable deadline, bond upgrade policy, and keyboard bond rules (policy::w22_tests).
+run_miri_crate "vinculumd" "$REPO_ROOT/vinculum" "" \
+    -p vinculumd --bin vinculumd -- \
+    policy::w22_tests
+
+# 256. portcullis-cli (-p portcullis-cli --bin portcullis): exit code clamping, exec mode allowlist, and positive CPU percentage parser (piped::w22_tests).
+run_miri_crate "portcullis-cli" "$REPO_ROOT/portcullis" "" \
+    -p portcullis-cli --bin portcullis -- \
+    piped::w22_tests
+
+# 257. aura-air (-p aura-air --bin aura-air): empty-slice-safe management/QoS frame classification, CCMP header decode, and BIP key ID check (crypt::w22_tests).
+run_miri_crate "aura-air" "$REPO_ROOT/aura" "" \
+    -p aura-air --bin aura-air -- \
+    crypt::w22_tests
+
+# 258. aura-keys (-p aura-keys --bin aura-keys): checked Arca request/reply lengths and SSID byte-length bounds (creds::w22_tests).
+run_miri_crate "aura-keys" "$REPO_ROOT/aura" "" \
+    -p aura-keys --bin aura-keys -- \
+    creds::w22_tests
+
+# 259. atrium-player-decode (-p atrium-player-decode --bin atrium-player-decode): saturating decode cursor advance, remaining ahead, and gap checks (store::w22_tests).
+run_miri_crate "atrium-player-decode" "$REPO_ROOT/atrium-player" "" \
+    -p atrium-player-decode --bin atrium-player-decode -- \
+    store::w22_tests
+
+# 260. memprobe (--no-default-features --bin memprobe): trailing-byte-complete same_filled check, saturating packed cost, and histogram binning (analysis::w22_tests).
+run_miri_crate "memprobe" "$REPO_ROOT/memprobe" "" \
+    --no-default-features --bin memprobe -- \
+    analysis::w22_tests
+
+# 261. carillon-guest (--bin carillon-guest): ioctl encoding fields, checked scanout byte length, and BO allocation size guard (scanout::w22_tests).
+run_miri_crate "carillon-guest" "$REPO_ROOT/carillon-guest" "" \
+    --bin carillon-guest -- \
+    scanout::w22_tests
+
+# 262. navigator-settings (--bin navigator-settings): pagination slice bounds, store path byte validation, and scheme stripping (w22_tests).
+run_miri_crate "navigator-settings" "$REPO_ROOT/navigator-settings" "" \
+    --bin navigator-settings -- \
+    w22_tests
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
 # crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`

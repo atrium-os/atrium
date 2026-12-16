@@ -60,7 +60,7 @@ impl Net {
     pub fn from_line(l: &aura_ipc::Line) -> Option<Net> {
         match (l.get("wired"), l.get("ssid")) {
             (Some("1"), None) => Some(Net::Wired),
-            (None, Some(_)) => l.hex("ssid").filter(|s| !s.is_empty() && s.len() <= 32).map(Net::Wifi),
+            (None, Some(_)) => l.hex("ssid").filter(|s| is_valid_ssid_len(s.len())).map(Net::Wifi),
             _ => None,
         }
     }
@@ -129,16 +129,17 @@ impl Arca {
         let mut s = UnixStream::connect(&self.path)?;
         s.set_read_timeout(Some(Duration::from_secs(5)))?;
         s.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let n = 2 + body.len();
-        let mut req = Zeroizing::new(Vec::with_capacity(4 + n));
-        req.extend_from_slice(&(n as u32).to_le_bytes());
+        let payload_len = checked_arca_req_len(body.len())
+            .ok_or_else(|| io::Error::other("arcad request length"))?;
+        let mut req = Zeroizing::new(Vec::with_capacity(4 + payload_len as usize));
+        req.extend_from_slice(&payload_len.to_le_bytes());
         req.extend_from_slice(&op.to_le_bytes());
         req.extend_from_slice(body);
         s.write_all(&req)?;
         let mut len = [0u8; 4];
         s.read_exact(&mut len)?;
         let n = u32::from_le_bytes(len) as usize;
-        if n == 0 || n > MAX_FRAME {
+        if !is_valid_arca_reply_len(n) {
             return Err(io::Error::other("arcad reply length"));
         }
         let mut reply = Zeroizing::new(vec![0u8; n]);
@@ -282,5 +283,75 @@ mod tests {
         assert!(Net::from_line(&Line::new("x").with("wired", 0)).is_none());
         assert!(Net::from_line(&Line::new("x").with("ssid", "-")).is_none(), "an empty SSID");
         assert!(Net::from_line(&Line::new("x").with_hex("ssid", &[1; 33])).is_none());
+    }
+}
+
+/// Computes `2 + body_len` as `u32` within [`MAX_FRAME`], preventing silent `u32` truncation.
+#[inline]
+pub(crate) fn checked_arca_req_len(body_len: usize) -> Option<u32> {
+    let total = body_len.checked_add(2)?;
+    if total > MAX_FRAME {
+        return None;
+    }
+    u32::try_from(total).ok()
+}
+
+/// Validates Arca reply frame length (`1..=MAX_FRAME`).
+#[inline]
+pub(crate) const fn is_valid_arca_reply_len(n: usize) -> bool {
+    n >= 1 && n <= MAX_FRAME
+}
+
+/// Validates IEEE 802.11 SSID byte length (`1..=32`).
+#[inline]
+pub(crate) const fn is_valid_ssid_len(len: usize) -> bool {
+    len >= 1 && len <= 32
+}
+
+#[cfg(test)]
+mod w22_tests {
+    use super::*;
+
+    #[test]
+    fn arca_framing_and_ssid_bounds() {
+        assert_eq!(checked_arca_req_len(0), Some(2));
+        assert_eq!(checked_arca_req_len(MAX_FRAME - 2), Some(MAX_FRAME as u32));
+        assert_eq!(checked_arca_req_len(MAX_FRAME - 1), None);
+        assert_eq!(checked_arca_req_len(usize::MAX), None);
+        assert!(!is_valid_arca_reply_len(0));
+        assert!(is_valid_arca_reply_len(MAX_FRAME));
+        assert!(!is_valid_arca_reply_len(MAX_FRAME + 1));
+        assert!(!is_valid_ssid_len(0));
+        assert!(is_valid_ssid_len(32));
+        assert!(!is_valid_ssid_len(33));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_checked_arca_req_len() {
+        let body_len: usize = kani::any();
+        match checked_arca_req_len(body_len) {
+            None => {}
+            Some(total) => {
+                assert!(total >= 2 && (total as usize) <= MAX_FRAME);
+                assert_eq!((total as usize) - 2, body_len);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_is_valid_arca_reply_len() {
+        let n: usize = kani::any();
+        assert_eq!(is_valid_arca_reply_len(n), n >= 1 && n <= MAX_FRAME);
+    }
+
+    #[kani::proof]
+    fn verify_is_valid_ssid_len() {
+        let len: usize = kani::any();
+        assert_eq!(is_valid_ssid_len(len), len >= 1 && len <= 32);
     }
 }

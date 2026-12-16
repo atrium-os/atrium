@@ -30,3 +30,6 @@ portcullis-mounts   = { path = "../../portcullis/portcullis-mounts" }
 [dev-dependencies]
 tempfile = "3"
 p256     = { version = "0.13", features = ["ecdsa"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

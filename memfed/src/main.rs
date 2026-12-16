@@ -122,7 +122,7 @@ const PRESSURE_JAIL_NAME: usize = 64;
 static PRESSURE_SATURATED_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn check_pressure_saturation(njails: u32, cap: usize) -> bool {
-    let saturated = (njails as usize) >= cap;
+    let saturated = is_pressure_saturated(njails, cap);
     if saturated {
         if !PRESSURE_SATURATED_WARNED.swap(true, Ordering::Relaxed) {
             eprintln!(
@@ -1027,7 +1027,7 @@ impl OverrideTable {
         }
         let clamped_ms = if ttl_ms == 0 { 8_000 } else { ttl_ms.clamp(5_000, 10_000) };
         self.prune_expired(now);
-        if !self.leases.contains_key(&(conn_id, lease_id)) && self.leases.len() >= MAX_CTL_LEASES {
+        if !can_accept_ctl_lease(self.leases.len(), self.leases.contains_key(&(conn_id, lease_id))) {
             return Err(format!("too many active tier-weight leases ({MAX_CTL_LEASES})"));
         }
         let count = overrides.len();
@@ -1646,5 +1646,66 @@ mod ctl_tests {
         drop(replacement);
         drop(held);
         assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+}
+
+/// Whether `/dev/pressure` returned at least `cap` jail entries (indicating slot saturation).
+#[inline]
+const fn is_pressure_saturated(njails: u32, cap: usize) -> bool {
+    (njails as usize) >= cap
+}
+
+/// Whether a lease table at `active` entries may admit a lease (`exists` refreshes cleanly).
+#[inline]
+const fn can_accept_ctl_lease(active: usize, exists: bool) -> bool {
+    exists || active < MAX_CTL_LEASES
+}
+
+/// Whether a memfed control frame length is non-zero and within [`MAX_CTL_FRAME_BYTES`].
+#[inline]
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+const fn is_valid_ctl_frame_len(len: usize) -> bool {
+    len > 0 && len <= MAX_CTL_FRAME_BYTES
+}
+
+#[cfg(test)]
+mod w22_tests {
+    use super::*;
+
+    #[test]
+    fn pressure_lease_and_ctl_frame_bounds() {
+        assert!(!is_pressure_saturated(63, PRESSURE_MAX_JAILS));
+        assert!(is_pressure_saturated(64, PRESSURE_MAX_JAILS));
+        assert!(is_pressure_saturated(16, PRESSURE_MAX_JAILS_V1));
+        assert!(can_accept_ctl_lease(MAX_CTL_LEASES, true));
+        assert!(!can_accept_ctl_lease(MAX_CTL_LEASES, false));
+        assert!(!is_valid_ctl_frame_len(0));
+        assert!(is_valid_ctl_frame_len(MAX_CTL_FRAME_BYTES));
+        assert!(!is_valid_ctl_frame_len(MAX_CTL_FRAME_BYTES + 1));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_is_pressure_saturated() {
+        let njails: u32 = kani::any();
+        let cap: usize = kani::any();
+        assert_eq!(is_pressure_saturated(njails, cap), (njails as usize) >= cap);
+    }
+
+    #[kani::proof]
+    fn verify_can_accept_ctl_lease() {
+        let active: usize = kani::any();
+        let exists: bool = kani::any();
+        assert_eq!(can_accept_ctl_lease(active, exists), exists || active < MAX_CTL_LEASES);
+    }
+
+    #[kani::proof]
+    fn verify_is_valid_ctl_frame_len() {
+        let len: usize = kani::any();
+        assert_eq!(is_valid_ctl_frame_len(len), len >= 1 && len <= MAX_CTL_FRAME_BYTES);
     }
 }

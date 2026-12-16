@@ -77,12 +77,12 @@ impl Ac {
 
 /// A gateway name: a DNS name (letters, digits, `-`, dots), at most 253.
 pub fn valid_host(h: &str) -> bool {
-    !h.is_empty() && h.len() <= 253 && h.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') && !l.starts_with('-'))
+    !h.is_empty() && h.len() <= 253 && h.split('.').all(|l| valid_host_label_bytes(l.as_bytes()))
 }
 
-/// A gateway path: `/` and URL-safe characters only.
+/// A gateway path: `/` and URL-safe characters only, rejecting `..` segments.
 pub fn valid_path(p: &str) -> bool {
-    p.starts_with('/') && !p.starts_with("//") && p.len() <= 128 && p.bytes().all(|c| c.is_ascii_alphanumeric() || b"/-_.~".contains(&c))
+    valid_path_bytes(p.as_bytes())
 }
 
 /// The hostname the gateway is told by default (§9.5): generic.
@@ -104,7 +104,69 @@ pub fn certs_of(text: &str) -> Option<Vec<Vec<u8>>> {
 /// A profile name: what the user calls the tunnel, as a file name and an
 /// Arca account. Lowercase letters, digits and `-`, 1 to 32.
 pub fn valid_name(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 32 && !n.starts_with('-') && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    valid_name_bytes(n.as_bytes())
+}
+
+/// Validates a tunnel profile name byte slice (1..=32 bytes, lowercase alphanumeric or `-`, not starting with `-`).
+#[inline]
+pub(crate) const fn valid_name_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > 32 || b[0] == b'-' {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validates a DNS label byte slice (1..=63 bytes, ASCII alphanumeric or `-`, not starting with `-`).
+#[inline]
+pub(crate) const fn valid_host_label_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > 63 || b[0] == b'-' {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if !(c.is_ascii_alphanumeric() || c == b'-') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validates a gateway URL path byte slice (`1..=128`, starts with `/`, not `//`, URL-safe, no `..` segment).
+#[inline]
+pub(crate) const fn valid_path_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > 128 || b[0] != b'/' {
+        return false;
+    }
+    if b.len() >= 2 && b[1] == b'/' {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let safe = c.is_ascii_alphanumeric()
+            || matches!(c, b'/' | b'-' | b'_' | b'.' | b'~');
+        if !safe {
+            return false;
+        }
+        // Reject any `/..` followed by end-of-path or `/` traversal segment.
+        if c == b'/' && i + 2 < b.len() && b[i + 1] == b'.' && b[i + 2] == b'.' {
+            if i + 3 == b.len() || b[i + 3] == b'/' {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
 }
 
 fn hexa<const N: usize>(l: &Line, k: &str) -> Option<[u8; N]> {
@@ -640,5 +702,82 @@ mod tests {
         assert!(!valid_name("a/b"));
         assert!(!valid_name(""));
         assert!(!valid_name(&"a".repeat(33)));
+    }
+}
+
+#[cfg(test)]
+mod w22_tests {
+    use super::*;
+
+    #[test]
+    fn profile_name_path_and_host_label_guards() {
+        assert!(valid_name_bytes(b"work-1"));
+        assert!(!valid_name_bytes(b"-bad"));
+        assert!(!valid_name_bytes(&[b'a'; 33]));
+        assert!(valid_host_label_bytes(b"gw-01"));
+        assert!(!valid_host_label_bytes(b""));
+        assert!(!valid_host_label_bytes(b"-gw"));
+        assert!(valid_path_bytes(b"/staff_group"));
+        assert!(!valid_path_bytes(b"//staff"));
+        assert!(!valid_path_bytes(b"/.."));
+        assert!(!valid_path_bytes(b"/a/../b"));
+        assert!(valid_path_bytes(b"/v1..2"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(36)]
+    fn verify_valid_name_bytes() {
+        let buf: [u8; 34] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 34);
+        let ok = valid_name_bytes(&buf[..len]);
+        if len == 0 || len > 32 {
+            assert!(!ok);
+        }
+        if ok {
+            let idx: usize = kani::any();
+            kani::assume(idx < len);
+            let c = buf[idx];
+            assert!(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+            assert_ne!(buf[0], b'-');
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_valid_path_bytes() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let ok = valid_path_bytes(&buf[..len]);
+        if len == 0 || buf[0] != b'/' {
+            assert!(!ok);
+        }
+        if ok && len >= 2 {
+            assert_ne!(buf[1], b'/');
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_valid_host_label_bytes() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let ok = valid_host_label_bytes(&buf[..len]);
+        if len == 0 {
+            assert!(!ok);
+        }
+        if ok {
+            assert_ne!(buf[0], b'-');
+            let idx: usize = kani::any();
+            kani::assume(idx < len);
+            assert!(buf[idx].is_ascii_alphanumeric() || buf[idx] == b'-');
+        }
     }
 }

@@ -77,8 +77,9 @@ pub fn cmd_exec(args: &[String]) -> ExitCode {
             "--require-memory-limit" => require_memory_limit = true,
             "--cpu" => {
                 i += 1;
-                cpu_pct = match args.get(i).and_then(|s| s.parse().ok()) {
-                    Some(n) if n > 0 => Some(n), _ => usage(),
+                cpu_pct = match args.get(i).and_then(|s| s.parse().ok()).and_then(parse_positive_cpu_pct) {
+                    Some(n) => Some(n),
+                    None => usage(),
                 };
             }
             "--memory" => {
@@ -100,16 +101,15 @@ pub fn cmd_exec(args: &[String]) -> ExitCode {
     }
     let Some(target) = target else { usage() };
 
+    if let Err(msg) = validate_exec_mode(via_daemon, run_as.is_some()) {
+        eprintln!("portcullis: {msg}");
+        return ExitCode::from(2);
+    }
+
     if via_daemon {
-        if run_as.is_some() {
-            // The daemon runs the worker as the CONNECTING user (peer
-            // credentials); a flag cannot choose someone else.
-            eprintln!("portcullis: --user does not apply to --daemon: the worker runs as you");
-            return ExitCode::from(2);
-        }
         let limits = crate::daemon::ExecLimits { memory_mb, cpu_pct, require_memory_limit };
         return match crate::daemon::exec_instance(&target, instance.as_deref(), tmpfs_mb, limits) {
-            Ok(Some(Some(c))) => ExitCode::from(c.clamp(0, 255) as u8),
+            Ok(Some(Some(c))) => ExitCode::from(clamp_exit_code(c)),
             Ok(Some(None)) => ExitCode::from(128),
             // ★ REFUSED, not silently done here instead. `--daemon` is a
             // request to put the privilege in the daemon; falling back to
@@ -154,9 +154,91 @@ pub fn cmd_exec(args: &[String]) -> ExitCode {
     };
     match portcullis_oneshot::run(&spec) {
         // ★ The worker's own exit code now (jaild reaps it), not jail(8)'s 0/1.
-        OneShot::Exit { code: Some(c), .. } => ExitCode::from(c.clamp(0, 255) as u8),
+        OneShot::Exit { code: Some(c), .. } => ExitCode::from(clamp_exit_code(c)),
         OneShot::Exit { ok, code: None } => ExitCode::from(if ok { 0 } else { 128 }),
         OneShot::Refused(why) => { eprintln!("portcullis: REFUSED — {why}"); ExitCode::from(1) }
         OneShot::Failed(why) => { eprintln!("portcullis: {why}"); ExitCode::from(1) }
+    }
+}
+
+/// Clamps an external child process exit status into `0..=255` without wrapping.
+#[inline]
+pub(crate) const fn clamp_exit_code(code: i32) -> u8 {
+    if code <= 0 {
+        0
+    } else if code >= 255 {
+        255
+    } else {
+        code as u8
+    }
+}
+
+/// Validates mutual exclusivity/requirement between `--daemon` and `--user`.
+#[inline]
+pub(crate) const fn validate_exec_mode(via_daemon: bool, has_run_as: bool) -> Result<(), &'static str> {
+    if via_daemon && has_run_as {
+        Err("--user does not apply to --daemon: the worker runs as you")
+    } else if !via_daemon && !has_run_as {
+        Err("exec without --daemon needs --user <name>: the unprivileged user the worker runs as (never root)")
+    } else {
+        Ok(())
+    }
+}
+
+/// Accepts strictly positive `--cpu <percent>` values.
+#[inline]
+pub(crate) const fn parse_positive_cpu_pct(raw: u32) -> Option<u32> {
+    if raw > 0 { Some(raw) } else { None }
+}
+
+#[cfg(test)]
+mod w22_tests {
+    use super::*;
+
+    #[test]
+    fn cli_exit_mode_and_cpu_validators() {
+        assert_eq!(clamp_exit_code(-5), 0);
+        assert_eq!(clamp_exit_code(42), 42);
+        assert_eq!(clamp_exit_code(999), 255);
+        assert!(validate_exec_mode(true, false).is_ok());
+        assert!(validate_exec_mode(false, true).is_ok());
+        assert!(validate_exec_mode(true, true).is_err());
+        assert!(validate_exec_mode(false, false).is_err());
+        assert_eq!(parse_positive_cpu_pct(0), None);
+        assert_eq!(parse_positive_cpu_pct(200), Some(200));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_clamp_exit_code() {
+        let code: i32 = kani::any();
+        let clamped = clamp_exit_code(code);
+        if code <= 0 {
+            assert_eq!(clamped, 0);
+        } else if code >= 255 {
+            assert_eq!(clamped, 255);
+        } else {
+            assert_eq!(clamped as i32, code);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_validate_exec_mode() {
+        let via_daemon: bool = kani::any();
+        let has_run_as: bool = kani::any();
+        assert_eq!(validate_exec_mode(via_daemon, has_run_as).is_ok(), via_daemon != has_run_as);
+    }
+
+    #[kani::proof]
+    fn verify_parse_positive_cpu_pct() {
+        let raw: u32 = kani::any();
+        match parse_positive_cpu_pct(raw) {
+            None => { assert_eq!(raw, 0); }
+            Some(v) => { assert!(v > 0 && v == raw); }
+        }
     }
 }

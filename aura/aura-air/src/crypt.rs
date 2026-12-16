@@ -10,11 +10,11 @@ use cmac::{Cmac, Mac};
 type Ccmp = ccm::Ccm<Aes128, U8, U13>;
 
 pub fn is_mgmt(f: &[u8]) -> bool {
-    f[0] & 0x0c == 0x00
+    f.first().is_some_and(|&b| b & 0x0c == 0x00)
 }
 
 fn is_qos_data(f: &[u8]) -> bool {
-    f[0] & 0x0c == 0x08 && f[0] & 0x80 != 0
+    f.first().is_some_and(|&b| b & 0x0c == 0x08 && b & 0x80 != 0)
 }
 
 /// MAC header length of a management or data frame.
@@ -104,11 +104,7 @@ pub fn ccmp_encrypt(tk: &[u8; 16], f: &[u8], pn: u64, keyid: u8) -> Option<Vec<u
 pub fn ccmp_hdr(f: &[u8]) -> Option<(u8, u64)> {
     let hlen = hdr_len(f)?;
     let h = f.get(hlen..hlen + 8)?;
-    if h[3] & 0x20 == 0 {
-        return None;
-    }
-    let pn = u64::from_le_bytes([h[0], h[1], h[4], h[5], h[6], h[7], 0, 0]);
-    Some((h[3] >> 6, pn))
+    checked_ccmp_hdr_from_bytes(h)
 }
 
 /// Decrypts a protected frame: the result keeps the MAC header (Protected
@@ -152,7 +148,7 @@ pub fn bip_check(igtk: &[u8; 16], f: &[u8]) -> Option<(u8, u64)> {
     c.update(&f[24..f.len() - 8]);
     c.update(&[0u8; 8]);
     let mic = c.finalize().into_bytes();
-    if mic[..8] != f[f.len() - 8..] || !(4..=5).contains(&keyid) {
+    if mic[..8] != f[f.len() - 8..] || !is_valid_bip_keyid(keyid) {
         return None;
     }
     Some((keyid as u8, ipn))
@@ -203,5 +199,89 @@ mod tests {
         deauth.extend_from_slice(&[2, 0xa5, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0x20, 0, 7, 0]);
         let e = ccmp_encrypt(&tk, &deauth, 3, 0).unwrap();
         assert!(ccmp_decrypt(&tk, &e).is_some());
+    }
+}
+
+/// Parses an 8-byte CCMP header into `(key_id, packet_number)` when the ExtIV bit (`0x20`) is set.
+#[inline]
+pub(crate) const fn checked_ccmp_hdr_from_bytes(h: &[u8]) -> Option<(u8, u64)> {
+    if h.len() < 8 || h[3] & 0x20 == 0 {
+        return None;
+    }
+    let pn = u64::from_le_bytes([h[0], h[1], h[4], h[5], h[6], h[7], 0, 0]);
+    Some((h[3] >> 6, pn))
+}
+
+/// Whether `keyid` is one of the valid IEEE 802.11 IGTK key IDs (`4..=5`).
+#[inline]
+pub(crate) const fn is_valid_bip_keyid(keyid: u16) -> bool {
+    keyid == 4 || keyid == 5
+}
+
+#[cfg(test)]
+mod w22_tests {
+    use super::*;
+
+    #[test]
+    fn empty_slices_hdr_len_and_ccmp_bip_helpers() {
+        assert!(!is_mgmt(&[]));
+        assert!(!is_qos_data(&[]));
+        assert_eq!(hdr_len(&[]), None);
+        assert_eq!(hdr_len(&[0u8; 23]), None);
+        assert_eq!(hdr_len(&[0x00; 24]), Some(24));
+        assert_eq!(hdr_len(&[0x04; 24]), None);
+        assert_eq!(checked_ccmp_hdr_from_bytes(&[0; 7]), None);
+        assert_eq!(checked_ccmp_hdr_from_bytes(&[1, 2, 0, 0, 3, 4, 5, 6]), None);
+        assert_eq!(checked_ccmp_hdr_from_bytes(&[1, 2, 0, 0xe0, 3, 4, 5, 6]), Some((3, 0x060504030201)));
+        assert!(is_valid_bip_keyid(4));
+        assert!(is_valid_bip_keyid(5));
+        assert!(!is_valid_bip_keyid(3));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_is_mgmt_and_qos_empty_safe() {
+        assert!(!is_mgmt(&[]));
+        assert!(!is_qos_data(&[]));
+        let b0: u8 = kani::any();
+        let buf = [b0];
+        let _ = is_mgmt(&buf);
+        let _ = is_qos_data(&buf);
+        assert!(!(is_mgmt(&buf) && is_qos_data(&buf)));
+    }
+
+    #[kani::proof]
+    fn verify_hdr_len_bounds() {
+        let buf: [u8; 40] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 40);
+        match hdr_len(&buf[..len]) {
+            None => {}
+            Some(n) => {
+                assert!(n >= 24 && n <= 36);
+                assert!(n <= len);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_ccmp_hdr_and_bip_keyid() {
+        let h: [u8; 8] = kani::any();
+        let hlen: usize = kani::any();
+        kani::assume(hlen <= 8);
+        match checked_ccmp_hdr_from_bytes(&h[..hlen]) {
+            None => { assert!(hlen < 8 || (h[3] & 0x20) == 0); }
+            Some((kid, pn)) => {
+                assert!(hlen == 8);
+                assert!(kid <= 3);
+                assert!(pn < (1u64 << 48));
+            }
+        }
+        let kid16: u16 = kani::any();
+        assert_eq!(is_valid_bip_keyid(kid16), (4..=5).contains(&kid16));
     }
 }
