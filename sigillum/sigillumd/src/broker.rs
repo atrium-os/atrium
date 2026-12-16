@@ -1108,6 +1108,23 @@ impl Broker {
     }
 }
 
+/// Checked attested credential verification: rejects missing `AT` flag,
+/// `cred_id` lengths above `u16::MAX` (no silent truncation), or mismatched
+/// length/bytes inside `auth_data[53..]`.
+#[inline]
+pub(crate) fn auth_data_attested_cred_ok(flags: u8, auth_data: &[u8], cred_id: &[u8]) -> bool {
+    if flags & AT == 0 || cred_id.len() > u16::MAX as usize {
+        return false;
+    }
+    let Some(end) = 55usize.checked_add(cred_id.len()) else {
+        return false;
+    };
+    if auth_data.len() < end {
+        return false;
+    }
+    auth_data[53..55] == (cred_id.len() as u16).to_be_bytes() && auth_data[55..end] == cred_id[..]
+}
+
 /// §14.2's byte comparisons between a record's fields and the blobs it
 /// forwards. `sigillumd` reads nothing else of device data.
 fn check(c: &Ceremony, rec: &FromDriver) -> Result<(), &'static str> {
@@ -1130,11 +1147,8 @@ fn check(c: &Ceremony, rec: &FromDriver) -> Result<(), &'static str> {
     }
     match (rec, &c.kind) {
         (FromDriver::Registered { cred_id, cose_alg, public_key, att_obj, .. }, Kind::Register(_) | Kind::Enrol(_)) => {
-            if flags & AT == 0 || auth_data.len() < 55 + cred_id.len() {
-                return Err("no attested credential data");
-            }
-            if auth_data[53..55] != (cred_id.len() as u16).to_be_bytes() || auth_data[55..55 + cred_id.len()] != cred_id[..] {
-                return Err("credential id is not the one in the authenticator data");
+            if !auth_data_attested_cred_ok(flags, auth_data, cred_id) {
+                return Err("credential id missing or mismatched in authenticator data");
             }
             if *cose_alg != -7 || public_key.len() != 65 || public_key[0] != 4 {
                 return Err("not an ES256 key");

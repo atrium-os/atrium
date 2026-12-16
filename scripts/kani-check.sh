@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 266
+    gate_begin kani 298
 else
     RUN_VAAHANA=1
-    gate_begin kani 268
+    gate_begin kani 300
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -784,5 +784,101 @@ run_kani_crate \
     "$ROOT/capsa/Cargo.toml" \
     4 \
     -p capsa-ssh --lib
+
+run_kani_crate \
+    "capsa-fuse" \
+    "$ROOT/capsa/Cargo.toml" \
+    3 \
+    -p capsa-fuse --no-default-features --lib
+
+run_kani_crate \
+    "capsa-share" \
+    "$ROOT/capsa/Cargo.toml" \
+    3 \
+    -p capsa-share --lib
+
+run_kani_crate \
+    "sigillum-fido" \
+    "$ROOT/sigillum/Cargo.toml" \
+    3 \
+    -p sigillum-fido --lib
+
+run_kani_crate \
+    "fresco-render-core" \
+    "$ROOT/fresco-render-core/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "sigillumd" \
+    "$ROOT/sigillum/Cargo.toml" \
+    3 \
+    -p sigillumd --lib
+
+run_kani_crate \
+    "arca-courier" \
+    "$ROOT/arca/arca-courier/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "prelum-browse" \
+    "$ROOT/prelum/Cargo.toml" \
+    3 \
+    -p prelum-browse --lib
+
+run_kani_crate \
+    "prelumd" \
+    "$ROOT/prelum/Cargo.toml" \
+    3 \
+    -p prelumd --lib
+
+run_kani_crate \
+    "conditord" \
+    "$ROOT/conditor/Cargo.toml" \
+    3 \
+    -p conditord --lib
+
+run_kani_crate \
+    "dispensator" \
+    "$ROOT/dispensator/Cargo.toml" \
+    3 \
+    -p dispensator --lib
+
+run_kani_crate \
+    "choragus" \
+    "$ROOT/choragus/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "stoa" \
+    "$ROOT/stoa/Cargo.toml" \
+    3 \
+    -p stoa --lib
+
+run_kani_crate \
+    "stoa-spawn" \
+    "$ROOT/stoa/Cargo.toml" \
+    3 \
+    -p stoa-spawn --lib
+
+run_kani_crate \
+    "folium-font" \
+    "$ROOT/folium-font/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "mail-store" \
+    "$ROOT/mail/mail-store/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "mail-sync" \
+    "$ROOT/mail/mail-sync/Cargo.toml" \
+    3 \
+    --lib
 
 gate_end

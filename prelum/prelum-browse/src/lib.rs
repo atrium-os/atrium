@@ -112,7 +112,7 @@ pub fn run(ctl: UnixStream, recv: UdpSocket, send: UdpSocket, o: &Opts) -> io::R
                 }
             }
             next_query = now + interval;
-            interval = (interval * 2).min(o.max_interval);
+            interval = next_query_interval(interval, o.max_interval);
         }
         if now >= next_follow {
             let w = b.wanting(secs());
@@ -162,5 +162,74 @@ pub fn run(ctl: UnixStream, recv: UdpSocket, send: UdpSocket, o: &Opts) -> io::R
             dirty = false;
             next_report = Instant::now() + o.report;
         }
+    }
+}
+
+/// RFC 6762 §5.2 exponential query interval backoff, saturated to `max_interval`.
+#[inline]
+pub(crate) fn next_query_interval(cur: Duration, max_interval: Duration) -> Duration {
+    cur.saturating_mul(2).min(max_interval)
+}
+
+/// Overflow-safe deadline calculation in whole seconds.
+#[inline]
+pub(crate) fn next_deadline_secs(elapsed_secs: u64, interval: Duration) -> u64 {
+    elapsed_secs.saturating_add(interval.as_secs())
+}
+
+#[cfg(test)]
+mod w15_tests {
+    use super::*;
+
+    #[test]
+    fn interval_backoff_and_deadline_saturation() {
+        let max = Duration::from_secs(20);
+        assert_eq!(next_query_interval(Duration::from_secs(1), max), Duration::from_secs(2));
+        assert_eq!(next_query_interval(Duration::from_secs(15), max), max);
+        assert_eq!(next_query_interval(Duration::MAX, Duration::MAX), Duration::MAX);
+        assert_eq!(next_deadline_secs(u64::MAX - 5, Duration::from_secs(20)), u64::MAX);
+
+        let d = Opts::default();
+        assert_eq!(d.max_interval, Duration::from_secs(20));
+        assert_eq!(d.follow_up, Duration::from_secs(1));
+        assert_eq!(d.report, Duration::from_millis(250));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_next_query_interval_bounded_and_never_panics() {
+        let secs: u64 = kani::any();
+        let nanos: u32 = kani::any();
+        kani::assume(nanos < 1_000_000_000);
+        let max_secs: u64 = kani::any();
+        let max_nanos: u32 = kani::any();
+        kani::assume(max_nanos < 1_000_000_000);
+
+        let cur = Duration::new(secs, nanos);
+        let max_interval = Duration::new(max_secs, max_nanos);
+        let out = next_query_interval(cur, max_interval);
+        assert!(out <= max_interval);
+    }
+
+    #[kani::proof]
+    fn prove_next_deadline_secs_monotonic_and_overflow_safe() {
+        let now: u64 = kani::any();
+        let secs: u64 = kani::any();
+        let nanos: u32 = kani::any();
+        kani::assume(nanos < 1_000_000_000);
+        let out = next_deadline_secs(now, Duration::new(secs, nanos));
+        assert!(out >= now);
+    }
+
+    #[kani::proof]
+    fn prove_opts_default_within_sane_bounds() {
+        let o = Opts::default();
+        assert!(o.max_interval >= o.follow_up);
+        assert!(o.follow_up >= o.report);
+        assert!(!o.max_interval.is_zero());
     }
 }

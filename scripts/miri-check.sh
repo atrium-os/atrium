@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 141
+gate_begin miri 157
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -725,6 +725,70 @@ run_miri_crate "navigator-dom" "$REPO_ROOT/navigator-dom" "-Zmiri-permissive-pro
 # 141. capsa-ssh (--lib): SSH-2 binary packet padding, nonce counter bump, wire reader, and AEAD round-trip.
 run_miri_crate "capsa-ssh" "$REPO_ROOT/capsa" "" \
     -p capsa-ssh --lib
+
+# 142. capsa-fuse (--no-default-features --lib): FUSE wire header parsing, reply formatting, and aligned dirent lengths (skips filesystem mount test).
+run_miri_crate "capsa-fuse" "$REPO_ROOT/capsa" "" \
+    -p capsa-fuse --no-default-features --lib -- --skip serves_a_directory_and_nothing_outside_it
+
+# 143. capsa-share (--lib): HTTP chunk bounds, NTLM offset decoding, and SFTP filename invariants (skips TLS/dialer/cert tests).
+run_miri_crate "capsa-share" "$REPO_ROOT/capsa" "" \
+    -p capsa-share --lib -- --skip the_dialer_connects_and_passes_back --skip tls::tests:: --skip reads_a_generated_certificate
+
+# 144. sigillum-fido (--lib): FIDO2/CTAP2 authdata flag/RP-ID verification and PIN retry saturation.
+run_miri_crate "sigillum-fido" "$REPO_ROOT/sigillum" "" \
+    -p sigillum-fido --lib
+
+# 145. fresco-render-core (--lib): scenegraph stream framing bounds, pending byte ceiling, and sprite rects (skips slow atlas packing stress suites).
+run_miri_crate "fresco-render-core" "$REPO_ROOT/fresco-render-core" "" \
+    --lib -- --skip pack::budget_tests:: --skip pack::group_tests::
+
+# 146. sigillumd (--lib): attested credential u16/length checks, DER TLV bounds, and user-store validation (skips filesystem/keychain tests).
+run_miri_crate "sigillumd" "$REPO_ROOT/sigillum" "" \
+    -p sigillumd --lib -- --skip resolve::tests::labels --skip keys::tests::file_store_round_trips_and_refuses_bad_names
+
+# 147. arca-courier (--lib): HTTP request body byte ceiling, port parsing, and header/URI control guards (skips OAuth HTTP redirect/token listener tests).
+run_miri_crate "arca-courier" "$REPO_ROOT/arca/arca-courier" "" \
+    --lib -- --skip sign_in_url_and_redirect --skip token_answers
+
+# 148. prelum-browse (--lib): saturated DNS-SD query backoff and deadline monotonic clamping.
+run_miri_crate "prelum-browse" "$REPO_ROOT/prelum" "" \
+    -p prelum-browse --lib
+
+# 149. prelumd (--lib): checked spool/PDF byte budgets, retry backoff saturation, and caller privilege ACL (skips socket/tempdir tests).
+run_miri_crate "prelumd" "$REPO_ROOT/prelum" "" \
+    -p prelumd --lib -- --skip sharing_stays_private_until_sigillum_verifies_and_unshare_needs_no_prompt --skip an_unnamed_file_has_no_name --skip work_cannot_list_or_submit_to_a_private_personal_printer --skip store::tests::round_trip
+
+# 150. conditord (--lib): 1 MiB alignment, clamped free-region spans, and fail-closed TPM tier classification (skips slow Argon2id FDE tests).
+run_miri_crate "conditord" "$REPO_ROOT/conditor" "" \
+    -p conditord --lib -- --skip install::tests::fde_
+
+# 151. dispensator (--lib): zero-alloc SHA-256 base64 fingerprint decode, SSRF dialable check, and username validation (skips tempdir/dir-load tests).
+run_miri_crate "dispensator" "$REPO_ROOT/dispensator" "" \
+    -p dispensator --lib -- --skip media::tests::session_files --skip plan::tests::a_driver_in_the_catalog --skip rules::tests::load_dir_order_and_strictness
+
+# 152. choragus (--lib): NaN/Inf-safe volume/balance clamps, Game Mode fill bounds, username filter, and frame cap (skips UnixStream/tempdir/getpwuid tests).
+run_miri_crate "choragus" "$REPO_ROOT/choragus" "" \
+    --lib -- --skip daemon::gamemode_tests::ring_fill_target_and_anti_ducking_apply_and_revert_on_ttl_and_eof --skip volumes::tests::levels_survive_a_restart --skip volumes::tests::a_damaged_file_cannot_amplify --skip volumes::tests::an_outputs_volume_mode_is_kept_and_auto_forgets_it --skip volumes::tests::balance_is_kept_and_clamped --skip volumes::tests::a_user_name_never_escapes_the_directory --skip identity::tests::
+
+# 153. stoa (--lib): control datagram decode, checked hex decode, predictor queue cap, and component validation (skips UnixDatagram/openat/arc4random tests).
+run_miri_crate "stoa" "$REPO_ROOT/stoa" "" \
+    -p stoa --lib -- --skip link::tests:: --skip persist::tests::save_then_load_is_identity --skip persist::tests::missing_dir_is_empty_state --skip persist::tests::wrong_version_is_empty_state --skip persist::tests::garbage_file_is_empty_state_not_error --skip persist::tests::scrollback_round_trips_and_caps --skip persist::tests::scrollback_retention_drops_oldest --skip persist::tests::remove_scrollback_clears_session --skip persist::tests::a_link_in_the_store_is_not_followed --skip tests::hex_round_trips --skip tests::keys_differ
+
+# 154. stoa-spawn (--lib): checked POSIX PTY read/write errno handling, wait-status decoding, and jail target refusal (skips forkpty tests).
+run_miri_crate "stoa-spawn" "$REPO_ROOT/stoa" "" \
+    -p stoa-spawn --lib -- --skip runs_a_command_on_a_pty --skip env_override_reaches_the_child --skip cwd_is_honored --skip resize_succeeds
+
+# 155. folium-font (--lib): SFNT table directory pre-allocation/span bounds and Type 1 PFB/charstring offset guards.
+run_miri_crate "folium-font" "$REPO_ROOT/folium-font" "" \
+    --lib
+
+# 156. mail-store (--lib): checked retry backoff/due addition, descending date_key, and zoned OccurrenceSlot matching (skips redb/tempdir tests).
+run_miri_crate "mail-store" "$REPO_ROOT/mail/mail-store" "" \
+    --lib -- --skip removal::tests:: --skip drafts::tests:: --skip imports::tests:: --skip people::tests:: --skip calendar::tests::upgrade_indexes_old_cancellations_and_weekly_requests_without_replaying_deliveries --skip dns::tests:: --skip migration_tests:: --skip outbox::tests::
+
+# 157. mail-sync (--lib): UTF-8-safe ASCII timezone parsing, overflow-checked internal_date, UID range caps, and remote frame bounds.
+run_miri_crate "mail-sync" "$REPO_ROOT/mail/mail-sync" "" \
+    --lib
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
 # crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`

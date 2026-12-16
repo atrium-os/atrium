@@ -63,9 +63,19 @@ impl KeyStore for NoKeys {
 /// `<dir>/<user>.json`, mode 0600, replaced whole by rename.
 pub struct FileKeys(pub PathBuf);
 
+/// Zero-alloc login-name check: `1..=32` ASCII `[A-Za-z0-9._-]` bytes, never leading `.`.
+#[inline]
+pub(crate) fn valid_user_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > 32 || b[0] == b'.' {
+        return false;
+    }
+    b.iter()
+        .all(|&c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'-')
+}
+
 /// A login name as a file name: nothing that can leave the directory.
 pub fn valid_user(u: &str) -> bool {
-    !u.is_empty() && u.len() <= 32 && !u.starts_with('.') && u.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    valid_user_bytes(u.as_bytes())
 }
 
 impl FileKeys {

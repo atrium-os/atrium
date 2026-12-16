@@ -20,6 +20,8 @@ use std::collections::VecDeque;
 
 /// Consecutive confirmed predictions before we start *displaying* them.
 const WARMUP: u32 = 6;
+/// Upper bound on unconfirmed predictions queued on a stalled link.
+pub(crate) const MAX_QUEUE: usize = 4096;
 
 /// Predictive-echo state. Pure: methods return the bytes to write and whether
 /// a server repaint is needed; the caller does the I/O (so it's testable).
@@ -86,6 +88,9 @@ impl Predictor {
             return None;
         }
         if (0x20..0x7f).contains(&byte) {
+            if self.queue.len() >= MAX_QUEUE {
+                self.queue.pop_front();
+            }
             self.queue.push_back((byte, self.display));
             if self.display {
                 return Some(byte);

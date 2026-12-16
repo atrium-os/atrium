@@ -91,6 +91,11 @@ pub fn retry_after(tries: u32) -> i64 {
     60 * (1i64 << tries.min(6)).min(60)
 }
 
+/// Compute next retry timestamp without signed `i64` overflow.
+pub(crate) fn next_due(now: i64, tries: u32) -> i64 {
+    now.saturating_add(retry_after(tries))
+}
+
 impl Writer<'_> {
     /// A reply can arrive after Remove Account has cleared its history.
     pub fn record_jmap_acceptance(&mut self, account: AccountId, subject: &str) -> Result<bool> {
@@ -239,8 +244,8 @@ impl Writer<'_> {
         let Some(mut o) = t.get(id)?.map(|v| dec::<Outgoing>(v.value())).transpose()? else { return Err(Error::NotFound) };
         o.last_error = Some(why.to_string());
         if transient {
-            o.due = now + retry_after(o.tries);
-            o.tries += 1;
+            o.due = next_due(now, o.tries);
+            o.tries = o.tries.saturating_add(1);
             o.state = if o.state == SendState::JmapSending { SendState::JmapRetry } else { SendState::Waiting };
         } else {
             o.state = SendState::Stopped { why: why.to_string() };
@@ -429,7 +434,7 @@ impl Store {
         Ok(self
             .sends_due(now)?
             .into_iter()
-            .filter(|(_, o)| o.later.is_some_and(|t| t + grace < now) && o.tries == 0)
+            .filter(|(_, o)| o.later.is_some_and(|t| t.saturating_add(grace) < now) && o.tries == 0)
             .collect())
     }
 }

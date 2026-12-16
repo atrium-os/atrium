@@ -478,3 +478,91 @@ mod tests {
         assert!(substitute("Symbol", None).is_none());
     }
 }
+
+#[cfg(test)]
+mod w15_tests {
+    use crate::subset::{checked_table_dir_bytes, checked_table_span, u16_at, u32_at, Face};
+    use crate::type1::checked_pfb_segment;
+
+    #[test]
+    fn sfnt_directory_span_and_pfb_bounds_guards() {
+        assert_eq!(u16_at(&[1, 2], usize::MAX), None);
+        assert_eq!(u32_at(&[1, 2, 3, 4], usize::MAX), None);
+        assert_eq!(checked_table_dir_bytes(u16::MAX, 64), None);
+        assert_eq!(checked_table_dir_bytes(2, 44), Some(2));
+        assert_eq!(checked_table_span(100, u32::MAX, 16), None);
+        assert_eq!(checked_table_span(100, 80, 20), Some((80, 20)));
+        assert_eq!(checked_pfb_segment(usize::MAX - 2, 4, 100), None);
+        assert_eq!(checked_pfb_segment(4, u32::MAX, 20), Some((10, 20)));
+
+        // Malicious SFNT header claiming 65535 tables in 12 bytes must return None without OOM.
+        let mut crafted = [0u8; 12];
+        crafted[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(Face::parse(&crafted).is_none());
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use crate::subset::{checked_table_dir_bytes, checked_table_span, u16_at, u32_at};
+    use crate::type1::checked_pfb_segment;
+
+    #[kani::proof]
+    fn prove_subset_table_dir_and_span_no_overflow() {
+        let num_tables: u16 = kani::any();
+        let data_len: usize = kani::any();
+        if let Some(n) = checked_table_dir_bytes(num_tables, data_len) {
+            assert_eq!(n, num_tables as usize);
+            let need = 12usize.checked_add(n.checked_mul(16).unwrap()).unwrap();
+            assert!(need <= data_len);
+        }
+
+        let off: u32 = kani::any();
+        let len: u32 = kani::any();
+        match checked_table_span(data_len, off, len) {
+            Some((s, l)) => {
+                let end = s.checked_add(l).unwrap();
+                assert!(end <= data_len);
+            }
+            None => {
+                let sum = (off as usize).checked_add(len as usize);
+                assert!(sum.is_none_or(|e| e > data_len));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_u16_u32_at_total_and_safe_at_usize_max() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+        let idx: usize = kani::any();
+
+        if let Some(v) = u16_at(slice, idx) {
+            assert!(idx + 2 <= len);
+            assert_eq!(v, u16::from_be_bytes([slice[idx], slice[idx + 1]]));
+        }
+        if let Some(v) = u32_at(slice, idx) {
+            assert!(idx + 4 <= len);
+            assert_eq!(
+                v,
+                u32::from_be_bytes([slice[idx], slice[idx + 1], slice[idx + 2], slice[idx + 3]])
+            );
+        }
+        assert!(u16_at(slice, usize::MAX).is_none());
+        assert!(u32_at(slice, usize::MAX).is_none());
+    }
+
+    #[kani::proof]
+    fn prove_pfb_segment_bounds_and_monotonic() {
+        let i: usize = kani::any();
+        let len: u32 = kani::any();
+        let data_len: usize = kani::any();
+        if let Some((start, end)) = checked_pfb_segment(i, len, data_len) {
+            assert!(start >= i);
+            assert!(start - i == 6);
+            assert!(start <= end && end <= data_len);
+        }
+    }
+}

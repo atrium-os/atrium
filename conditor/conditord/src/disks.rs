@@ -641,12 +641,10 @@ fn compute_free_regions(disk_size: u64, partitions: &[PartitionInfo]) -> Vec<Fre
     let mut cursor = start_bound;
     for (s, e) in intervals {
         if s > cursor {
-            let gap_start = align_up_1m(cursor);
-            let gap_end = s - (s % ALIGNMENT_BYTES);
-            if gap_end > gap_start && gap_end - gap_start >= ALIGNMENT_BYTES {
+            if let Some((offset_bytes, size_bytes)) = aligned_free_span(cursor, s, end_aligned) {
                 regions.push(FreeRegion {
-                    offset_bytes: gap_start,
-                    size_bytes: gap_end - gap_start,
+                    offset_bytes,
+                    size_bytes,
                 });
                 if regions.len() >= MAX_FREE_REGIONS_PER_DISK {
                     return regions;
@@ -658,18 +656,28 @@ fn compute_free_regions(disk_size: u64, partitions: &[PartitionInfo]) -> Vec<Fre
         }
     }
     if end_aligned > cursor {
-        let gap_start = align_up_1m(cursor);
-        if end_aligned > gap_start && end_aligned - gap_start >= ALIGNMENT_BYTES {
+        if let Some((offset_bytes, size_bytes)) =
+            aligned_free_span(cursor, end_aligned, end_aligned)
+        {
             regions.push(FreeRegion {
-                offset_bytes: gap_start,
-                size_bytes: end_aligned - gap_start,
+                offset_bytes,
+                size_bytes,
             });
         }
     }
     regions
 }
 
-fn align_up_1m(v: u64) -> u64 {
+/// Align an unallocated `[cursor, limit)` gap to `ALIGNMENT_BYTES`, clamping to `end_aligned`.
+pub(crate) fn aligned_free_span(cursor: u64, limit: u64, end_aligned: u64) -> Option<(u64, u64)> {
+    let gap_start = align_up_1m(cursor);
+    let clamped = limit.min(end_aligned);
+    let gap_end = clamped - (clamped % ALIGNMENT_BYTES);
+    let size = gap_end.checked_sub(gap_start)?;
+    (size >= ALIGNMENT_BYTES).then_some((gap_start, size))
+}
+
+pub(crate) fn align_up_1m(v: u64) -> u64 {
     let rem = v % ALIGNMENT_BYTES;
     if rem == 0 {
         v

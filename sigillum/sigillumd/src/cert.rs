@@ -39,43 +39,48 @@ struct Der<'a> {
     b: &'a [u8],
 }
 
+/// Strict definite-length DER TLV header parser returning `(tag, value_start, value_end)`.
+#[inline]
+pub(crate) fn parse_der_tl(b: &[u8]) -> Result<(u8, usize, usize), &'static str> {
+    if b.len() < 2 {
+        return Err("truncated");
+    }
+    let tag = b[0];
+    if tag & 0x1F == 0x1F {
+        return Err("high tag number");
+    }
+    let (len, hdr): (usize, usize) = match b[1] {
+        n if n < 0x80 => (n as usize, 2),
+        0x81 => {
+            let n = *b.get(2).ok_or("truncated")? as usize;
+            if n < 0x80 {
+                return Err("non-minimal length");
+            }
+            (n, 3)
+        }
+        0x82 => {
+            if b.len() < 4 {
+                return Err("truncated");
+            }
+            let n = u16::from_be_bytes([b[2], b[3]]) as usize;
+            if n < 0x100 {
+                return Err("non-minimal length");
+            }
+            (n, 4)
+        }
+        _ => return Err("length form"),
+    };
+    let end = hdr.checked_add(len).filter(|&e| e <= b.len()).ok_or("truncated")?;
+    Ok((tag, hdr, end))
+}
+
 impl<'a> Der<'a> {
     /// The next element: (tag, contents).
     fn next(&mut self) -> Result<(u8, &'a [u8]), &'static str> {
         let b = self.b;
-        if b.len() < 2 {
-            return Err("truncated");
-        }
-        let tag = b[0];
-        if tag & 0x1F == 0x1F {
-            return Err("high tag number");
-        }
-        let (len, hdr) = match b[1] {
-            n if n < 0x80 => (n as usize, 2),
-            0x81 => {
-                let n = *b.get(2).ok_or("truncated")? as usize;
-                if n < 0x80 {
-                    return Err("non-minimal length");
-                }
-                (n, 3)
-            }
-            0x82 => {
-                if b.len() < 4 {
-                    return Err("truncated");
-                }
-                let n = u16::from_be_bytes([b[2], b[3]]) as usize;
-                if n < 0x100 {
-                    return Err("non-minimal length");
-                }
-                (n, 4)
-            }
-            _ => return Err("length form"),
-        };
-        if b.len() - hdr < len {
-            return Err("truncated");
-        }
-        self.b = &b[hdr + len..];
-        Ok((tag, &b[hdr..hdr + len]))
+        let (tag, hdr, end) = parse_der_tl(b)?;
+        self.b = &b[end..];
+        Ok((tag, &b[hdr..end]))
     }
 
     fn expect(&mut self, tag: u8) -> Result<&'a [u8], &'static str> {

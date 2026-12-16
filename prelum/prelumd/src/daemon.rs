@@ -196,6 +196,21 @@ fn now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Accumulate stream byte counts with overflow checking against `cap`.
+pub(crate) fn checked_byte_budget(total: u64, chunk_len: u64, cap: u64) -> Option<u64> {
+    total.checked_add(chunk_len).filter(|&next| next <= cap)
+}
+
+/// Double the retry delay without overflowing `Duration`, capped at `RETRY_MAX`.
+pub(crate) fn next_retry_wait(cur: Duration) -> Duration {
+    cur.saturating_mul(2).min(RETRY_MAX)
+}
+
+/// Expose retry cap for verification.
+pub(crate) const fn retry_max() -> Duration {
+    RETRY_MAX
+}
+
 /// A PWG media keyword whose size Prelum knows how to read (`..._210x297mm`).
 pub(crate) fn media_ok(k: &str) -> bool {
     let Some(d) = k.rsplit('_').next() else { return false };
@@ -795,7 +810,7 @@ impl Daemon {
 
     /// Something about a job changed: wake `WATCH`.
     fn changed(&self, st: &mut State) {
-        st.generation += 1;
+        st.generation = st.generation.wrapping_add(1);
         self.watch_cv.notify_all();
     }
 
@@ -998,7 +1013,7 @@ impl Daemon {
         }
         let printer = s.id;
         let id = st.next_job;
-        st.next_job += 1;
+        st.next_job = st.next_job.saturating_add(1);
         let title: String = req.title.chars().filter(|c| !c.is_control()).take(200).collect();
         st.jobs.insert(id, JobRec {
             uid,
@@ -1139,7 +1154,7 @@ impl Daemon {
                 // Wait, unless something changes (a cancel, a release).
                 let (st2, _) = self.cv.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner());
                 drop(st2);
-                wait = (wait * 2).min(RETRY_MAX);
+                wait = next_retry_wait(wait);
             } else {
                 wait = RETRY_FIRST;
             }
@@ -1562,10 +1577,10 @@ fn read_render(mut sock: UnixStream, mut spool: File, prog: Arc<(Mutex<Progress>
                 cv.notify_all();
             }
             render::Ev::Data(d) => {
-                total += d.len() as u64;
-                if total > SPOOL_CAP {
+                let Some(next) = checked_byte_budget(total, d.len() as u64, SPOOL_CAP) else {
                     return finish(Err("the document is too large to print".into()));
-                }
+                };
+                total = next;
                 if let Err(e) = spool.write_all(&d) {
                     return finish(Err(format!("spool: {e}")));
                 }

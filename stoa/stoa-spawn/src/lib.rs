@@ -243,7 +243,7 @@ fn procdesc_wait(_pd: i32, _nonblock: bool) -> io::Result<Option<i32>> {
     }
 }
 
-fn decode_status(status: libc::c_int) -> i32 {
+pub(crate) fn decode_wait_status(status: libc::c_int) -> i32 {
     if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
     } else if libc::WIFSIGNALED(status) {
@@ -251,6 +251,23 @@ fn decode_status(status: libc::c_int) -> i32 {
     } else {
         -1
     }
+}
+
+/// Convert a POSIX `read(2)`/`write(2)` byte count and errno cleanly without wrapping negative `ssize_t`.
+pub(crate) fn checked_pty_rw(n: libc::ssize_t, raw_errno: i32, eio_is_eof: bool) -> Result<usize, i32> {
+    if n < 0 {
+        if eio_is_eof && raw_errno == libc::EIO {
+            Ok(0)
+        } else {
+            Err(raw_errno)
+        }
+    } else {
+        usize::try_from(n).map_err(|_| libc::EOVERFLOW)
+    }
+}
+
+fn decode_status(status: libc::c_int) -> i32 {
+    decode_wait_status(status)
 }
 
 impl io::Read for PtyShell {
@@ -263,16 +280,11 @@ impl io::Read for PtyShell {
                 buf.len(),
             )
         };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            // A pty master read after the slave side closes returns EIO on
-            // BSD/macOS — that is end-of-stream for us, not a real error.
-            if err.raw_os_error() == Some(libc::EIO) {
-                return Ok(0);
-            }
-            return Err(err);
-        }
-        Ok(n as usize)
+        let err = io::Error::last_os_error();
+        let raw_errno = err.raw_os_error().unwrap_or(libc::EIO);
+        // A pty master read after the slave side closes returns EIO on
+        // BSD/macOS — that is end-of-stream for us, not a real error.
+        checked_pty_rw(n, raw_errno, true).map_err(io::Error::from_raw_os_error)
     }
 }
 
@@ -286,10 +298,9 @@ impl io::Write for PtyShell {
                 buf.len(),
             )
         };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(n as usize)
+        let err = io::Error::last_os_error();
+        let raw_errno = err.raw_os_error().unwrap_or(libc::EIO);
+        checked_pty_rw(n, raw_errno, false).map_err(io::Error::from_raw_os_error)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -340,4 +351,64 @@ fn is_executable(path: &str) -> bool {
     };
     // SAFETY: access(2) with a valid C string; read-only probe.
     unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
+}
+
+#[cfg(test)]
+mod w15_tests {
+    use crate::{checked_pty_rw, decode_wait_status, SpawnSpec, Target};
+
+    #[test]
+    fn pty_rw_and_wait_status_decode_guards() {
+        assert_eq!(checked_pty_rw(-1, libc::EIO, true), Ok(0));
+        assert_eq!(checked_pty_rw(-1, libc::EIO, false), Err(libc::EIO));
+        assert_eq!(checked_pty_rw(42, 0, true), Ok(42));
+        // Exit code 7: high byte 7, low 7 bits 0.
+        assert_eq!(decode_wait_status(7 << 8), 7);
+        // Stopped (0x7f) maps to -1.
+        assert_eq!(decode_wait_status(0x7f), -1);
+        let spec = SpawnSpec::login_shell(80, 24);
+        assert_eq!(spec.target, Target::SessionJail);
+        assert_eq!((spec.cols, spec.rows), (80, 24));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use crate::{checked_pty_rw, decode_wait_status, SpawnSpec, Target};
+
+    #[kani::proof]
+    fn prove_checked_pty_rw_never_wraps_negative() {
+        let n: libc::ssize_t = kani::any();
+        let errno: i32 = kani::any();
+        let eio_eof: bool = kani::any();
+        match checked_pty_rw(n, errno, eio_eof) {
+            Ok(0) => {
+                assert!(n == 0 || (n < 0 && eio_eof && errno == libc::EIO));
+            }
+            Ok(count) => {
+                assert!(n > 0 && count as libc::ssize_t == n);
+            }
+            Err(err) => {
+                assert!(n < 0 && err == errno && !(eio_eof && errno == libc::EIO));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_decode_wait_status_bounded() {
+        let status: libc::c_int = kani::any();
+        let decoded = decode_wait_status(status);
+        assert!(decoded >= -127 && decoded <= 255);
+    }
+
+    #[kani::proof]
+    fn prove_spawn_spec_login_shell_defaults() {
+        let cols: u16 = kani::any();
+        let rows: u16 = kani::any();
+        let spec = SpawnSpec::login_shell(cols, rows);
+        assert!(matches!(spec.target, Target::SessionJail));
+        assert!(spec.cmd.is_empty());
+        assert_eq!(spec.cols, cols);
+        assert_eq!(spec.rows, rows);
+    }
 }

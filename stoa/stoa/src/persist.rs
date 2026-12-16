@@ -131,8 +131,17 @@ impl std::fmt::Debug for Store {
     }
 }
 
+/// Validate a single relative filename component without `/` or NUL traversal.
+pub(crate) fn valid_component_bytes(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name != b"."
+        && name != b".."
+        && !name.contains(&b'/')
+        && !name.contains(&b'\0')
+}
+
 fn cstr(name: &str) -> io::Result<CString> {
-    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+    if !valid_component_bytes(name.as_bytes()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file name"));
     }
     CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in a name"))

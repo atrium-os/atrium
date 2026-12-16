@@ -16,3 +16,6 @@ p256 = { version = "0.13", features = ["ecdsa"] }
 portcullis-peer = { path = "../../portcullis/portcullis-peer" }
 sha2 = "0.10"
 zeroize = { version = "1", features = ["derive"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

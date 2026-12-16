@@ -76,11 +76,13 @@ pub fn parse(buf: &[u8]) -> Option<Request<'_>> {
 }
 
 pub fn u32le(b: &[u8], o: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
+    let end = o.checked_add(4)?;
+    Some(u32::from_le_bytes(b.get(o..end)?.try_into().ok()?))
 }
 
 pub fn u64le(b: &[u8], o: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
+    let end = o.checked_add(8)?;
+    Some(u64::from_le_bytes(b.get(o..end)?.try_into().ok()?))
 }
 
 /// One NUL-terminated name at the start of `b`, and what follows it.
@@ -122,9 +124,10 @@ impl Default for Out {
 
 /// Header + body, ready for one write(2).
 pub fn reply(unique: u64, error: i32, body: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(OUT_HEADER + body.len());
-    v.extend_from_slice(&((OUT_HEADER + body.len()) as u32).to_le_bytes());
-    v.extend_from_slice(&(-error).to_le_bytes());
+    let total = OUT_HEADER.saturating_add(body.len());
+    let mut v = Vec::with_capacity(total);
+    v.extend_from_slice(&(total.min(u32::MAX as usize) as u32).to_le_bytes());
+    v.extend_from_slice(&error.saturating_neg().to_le_bytes());
     v.extend_from_slice(&unique.to_le_bytes());
     v.extend_from_slice(body);
     v
@@ -179,8 +182,14 @@ pub fn dirent(o: &mut Out, ino: u64, next: u64, dtype: u32, name: &str) {
     }
 }
 
+/// Checked byte length of one FUSE dirent record (`24 + name_len` rounded up to 8).
+#[inline]
+pub(crate) fn checked_dirent_len(name_len: usize) -> Option<usize> {
+    24usize.checked_add(name_len)?.checked_next_multiple_of(8)
+}
+
 pub fn dirent_len(name: &str) -> usize {
-    (24 + name.len()).div_ceil(8) * 8
+    checked_dirent_len(name.len()).unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]

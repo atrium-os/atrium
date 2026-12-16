@@ -19,3 +19,6 @@ lz4_flex            = { version = "0.11", default-features = false, features = [
 
 [dev-dependencies]
 fresco-3d = { path = "../fresco-3d" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

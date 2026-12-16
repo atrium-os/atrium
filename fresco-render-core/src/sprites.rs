@@ -73,7 +73,7 @@ pub struct Sprites {
     prewarm: u32,
 }
 
-fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+pub(crate) fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     if a[0] >= a[2] || a[1] >= a[3] {
         return b;
     }
@@ -83,11 +83,11 @@ fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
-fn meet(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+pub(crate) fn meet(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
 }
 
-fn empty(r: [u32; 4]) -> bool {
+pub(crate) fn empty(r: [u32; 4]) -> bool {
     r[0] >= r[2] || r[1] >= r[3]
 }
 

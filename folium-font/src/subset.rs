@@ -23,24 +23,44 @@ pub struct Face<'a> {
     hmetrics: u16,
 }
 
-fn u16_at(b: &[u8], i: usize) -> Option<u16> {
-    Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]))
+pub(crate) fn u16_at(b: &[u8], i: usize) -> Option<u16> {
+    let end = i.checked_add(2)?;
+    let s = b.get(i..end)?;
+    Some(u16::from_be_bytes([s[0], s[1]]))
 }
-fn u32_at(b: &[u8], i: usize) -> Option<u32> {
-    Some(u32::from_be_bytes([*b.get(i)?, *b.get(i + 1)?, *b.get(i + 2)?, *b.get(i + 3)?]))
+
+pub(crate) fn u32_at(b: &[u8], i: usize) -> Option<u32> {
+    let end = i.checked_add(4)?;
+    let s = b.get(i..end)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// Validate SFNT directory size before pre-allocating `Vec::with_capacity(n)`.
+pub(crate) fn checked_table_dir_bytes(num_tables: u16, data_len: usize) -> Option<usize> {
+    let bytes = 12usize.checked_add((num_tables as usize).checked_mul(16)?)?;
+    (bytes <= data_len).then_some(num_tables as usize)
+}
+
+/// Validate an SFNT table `(offset, len)` span against `data_len` without wrapping.
+pub(crate) fn checked_table_span(data_len: usize, off: u32, len: u32) -> Option<(usize, usize)> {
+    let off = off as usize;
+    let len = len as usize;
+    let end = off.checked_add(len)?;
+    (end <= data_len).then_some((off, len))
 }
 
 impl<'a> Face<'a> {
     /// A face from a TrueType (`glyf`) file; None for anything else.
     pub fn parse(data: &'a [u8]) -> Option<Face<'a>> {
-        let n = u16_at(data, 4)? as usize;
+        let num_tables = u16_at(data, 4)?;
+        let n = checked_table_dir_bytes(num_tables, data.len())?;
         let mut tables = Vec::with_capacity(n);
         for k in 0..n {
             let r = 12 + 16 * k;
             let tag: [u8; 4] = data.get(r..r + 4)?.try_into().ok()?;
-            let off = u32_at(data, r + 8)? as usize;
-            let len = u32_at(data, r + 12)? as usize;
-            data.get(off..off.checked_add(len)?)?;
+            let off = u32_at(data, r + 8)?;
+            let len = u32_at(data, r + 12)?;
+            let (off, len) = checked_table_span(data.len(), off, len)?;
             tables.push((tag, off, len));
         }
         let mut f = Face { data, tables, long_loca: false, info: FaceInfo { upem: 1000, ascent: 0, descent: 0, bbox: [0; 4], glyphs: 0, italic_angle: 0 }, hmetrics: 0 };

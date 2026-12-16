@@ -106,17 +106,20 @@ pub fn valid_host(h: &str) -> bool {
         })
 }
 
+pub(crate) fn valid_user_bytes(u: &[u8]) -> bool {
+    !u.is_empty() && u.len() <= 64 && u[0] != b'-' && u.iter().all(|&b| b.is_ascii_graphic() && b != b':')
+}
+
 fn valid_user(u: &str) -> bool {
-    !u.is_empty() && u.len() <= 64 && !u.starts_with('-') && u.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+    valid_user_bytes(u.as_bytes())
 }
 
 fn valid_path(p: &str) -> bool {
     !p.is_empty() && p.len() <= 1024 && !p.starts_with('-') && !p.chars().any(|c| c.is_control())
 }
 
-/// The digest in an OpenSSH-style fingerprint.
-pub fn key_of(fp: &str) -> Option<[u8; 32]> {
-    let b = fp.strip_prefix("SHA256:")?;
+/// Zero-allocation base64 decoder for 43-character unpadded SHA-256 digests.
+pub(crate) fn decode_sha256_b64_bytes(b: &[u8]) -> Option<[u8; 32]> {
     if b.len() != 43 {
         return None;
     }
@@ -130,23 +133,34 @@ pub fn key_of(fp: &str) -> Option<[u8; 32]> {
             _ => return None,
         } as u32)
     };
-    let mut out = Vec::with_capacity(33);
+    let mut out = [0u8; 32];
+    let mut idx = 0usize;
     let mut acc = 0u32;
-    let mut bits = 0;
-    for c in b.bytes() {
+    let mut bits = 0u32;
+    for &c in b {
         acc = (acc << 6) | val(c)?;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            out.push((acc >> bits) as u8);
+            if idx >= out.len() {
+                return None;
+            }
+            out[idx] = (acc >> bits) as u8;
+            idx += 1;
             acc &= (1 << bits) - 1;
         }
     }
     // 43 characters = 258 bits: 32 bytes and two zero bits.
-    if acc != 0 {
+    if acc != 0 || idx != 32 {
         return None;
     }
-    out.try_into().ok()
+    Some(out)
+}
+
+/// The digest in an OpenSSH-style fingerprint.
+pub fn key_of(fp: &str) -> Option<[u8; 32]> {
+    let b = fp.strip_prefix("SHA256:")?;
+    decode_sha256_b64_bytes(b.as_bytes())
 }
 
 pub fn check(proto: Proto, host: &str, port: u16, path: &str, user: &str, fingerprint: &str) -> Result<Share, String> {

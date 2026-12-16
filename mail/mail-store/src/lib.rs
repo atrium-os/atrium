@@ -305,7 +305,7 @@ fn set_aside_unborn_index(path: &Path) -> Result<()> {
 }
 
 /// Newest first: the key sorts ascending, so it is the date reversed.
-fn date_key(date: i64) -> u64 {
+pub(crate) fn date_key(date: i64) -> u64 {
     (i64::MAX - date.max(0)) as u64
 }
 
@@ -906,5 +906,80 @@ mod migration_tests {
         store.write(|w| w.set_sender_check(ids[0], verified.clone())).unwrap();
         drop(store);
         assert_eq!(Store::open(dir.path()).unwrap().message(ids[0]).unwrap().summary.sender_check, verified);
+    }
+}
+
+#[cfg(test)]
+mod w15_tests {
+    use crate::outbox::next_due;
+    use crate::{date_key, retry_after, OccurrenceSlot};
+
+    #[test]
+    fn date_key_retry_backoff_and_occurrence_slot_guards() {
+        assert_eq!(date_key(i64::MIN), i64::MAX as u64);
+        assert_eq!(date_key(-5), i64::MAX as u64);
+        assert_eq!(date_key(i64::MAX), 0);
+        assert!(date_key(200) < date_key(100));
+
+        assert_eq!(retry_after(0), 60);
+        assert_eq!(retry_after(6), 3600);
+        assert_eq!(retry_after(u32::MAX), 3600);
+        assert_eq!(next_due(i64::MAX - 10, 0), i64::MAX);
+
+        let a = OccurrenceSlot::Zoned { first: 100, last: 200 };
+        let b = OccurrenceSlot::Zoned { first: 200, last: 300 };
+        assert!(a.matches(a));
+        assert!(a.matches(b));
+        assert!(b.on_or_after(a));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use crate::outbox::next_due;
+    use crate::{date_key, retry_after, OccurrenceSlot};
+
+    #[kani::proof]
+    fn prove_date_key_reverses_order_without_overflow() {
+        let a: i64 = kani::any();
+        let b: i64 = kani::any();
+        let ka = date_key(a);
+        let kb = date_key(b);
+        assert!(ka <= i64::MAX as u64);
+        assert!(kb <= i64::MAX as u64);
+        if a >= b && b >= 0 {
+            assert!(ka <= kb);
+        }
+        if a <= 0 {
+            assert_eq!(ka, i64::MAX as u64);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_retry_after_and_next_due_bounded_and_monotonic() {
+        let t1: u32 = kani::any();
+        let t2: u32 = kani::any();
+        let r1 = retry_after(t1);
+        let r2 = retry_after(t2);
+        assert!((60..=3600).contains(&r1));
+        assert!((60..=3600).contains(&r2));
+        if t1 <= t2 {
+            assert!(r1 <= r2);
+        }
+
+        let now: i64 = kani::any();
+        assert!(next_due(now, t1) >= now);
+    }
+
+    #[kani::proof]
+    fn prove_occurrence_slot_zoned_matches_symmetric_and_reflexive() {
+        let a0: i64 = kani::any();
+        let a1: i64 = kani::any();
+        let b0: i64 = kani::any();
+        let b1: i64 = kani::any();
+        let a = OccurrenceSlot::Zoned { first: a0, last: a1 };
+        let b = OccurrenceSlot::Zoned { first: b0, last: b1 };
+        assert!(a.matches(a));
+        assert_eq!(a.matches(b), b.matches(a));
     }
 }

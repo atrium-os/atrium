@@ -16,7 +16,7 @@ use prelum_proto::frame;
 use prelum_proto::print::{self, op, status, Layout, PreviewReq, Previews, SheetImage};
 use prelum_proto::render;
 
-use crate::daemon::{media_ok, short, Daemon, Fail};
+use crate::daemon::{checked_byte_budget, media_ok, short, Daemon, Fail};
 
 /// A preview or a rewrite that takes longer than this is given up.
 const RENDER_FOR: Duration = Duration::from_secs(60);
@@ -134,10 +134,10 @@ impl Daemon {
                 }
                 Ok(Some(render::Ev::Started { .. })) | Ok(Some(render::Ev::Sheet(_))) => {}
                 Ok(Some(render::Ev::Data(d))) => {
-                    n += d.len() as u64;
-                    if n > MAX_SAVED {
+                    let Some(next) = checked_byte_budget(n, d.len() as u64, MAX_SAVED) else {
                         break Err((status::FAILED, "the PDF is too large".into()));
-                    }
+                    };
+                    n = next;
                     if let Err(e) = out.write_all(&d) {
                         break Err((status::FAILED, format!("spool: {e}")));
                     }

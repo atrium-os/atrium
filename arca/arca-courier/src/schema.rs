@@ -178,8 +178,30 @@ pub enum Malformed {
 }
 
 /// Visible ASCII, no '#'; the path also no '?'.
-fn uri_bytes(b: &[u8], path: bool) -> bool {
+pub(crate) fn uri_bytes(b: &[u8], path: bool) -> bool {
     b.iter().all(|&c| (0x21..=0x7e).contains(&c) && c != b'#' && !(path && c == b'?'))
+}
+
+/// Zero-alloc TCP port parser (`1..=65535`, no leading zero).
+#[inline]
+pub(crate) fn parse_u16_port_bytes(p: &[u8]) -> Option<u16> {
+    if p.is_empty() || p.len() > 5 || p[0] == b'0' {
+        return None;
+    }
+    let mut val = 0u32;
+    for &c in p {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + (c - b'0') as u32;
+    }
+    u16::try_from(val).ok()
+}
+
+/// Checked literal body accumulation against `BODY_MAX`.
+#[inline]
+pub(crate) fn checked_body_total(total: usize, seg_len: usize) -> Option<usize> {
+    total.checked_add(seg_len).filter(|&n| n <= BODY_MAX)
 }
 
 /// An `Origin` value: `https://`, a lower-case host name or IPv4 address
@@ -192,12 +214,11 @@ pub fn origin_value(b: &[u8]) -> bool {
     };
     let host_ok = !host.is_empty() && host.len() <= 253 && host[0] != b'.' && host[0] != b'-'
         && host.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.');
-    let port_ok = port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p[0] != b'0' && p.iter().all(u8::is_ascii_digit)
-        && std::str::from_utf8(p).ok().and_then(|p| p.parse::<u16>().ok()).is_some());
+    let port_ok = port.is_none_or(|p| parse_u16_port_bytes(p).is_some());
     host_ok && port_ok
 }
 
-fn header_value(b: &[u8]) -> bool {
+pub(crate) fn header_value(b: &[u8]) -> bool {
     !b.is_empty() && b.iter().all(|&c| (0x20..=0x7e).contains(&c)) && b[0] != b' ' && b[b.len() - 1] != b' '
 }
 
@@ -263,10 +284,7 @@ impl Request {
             match r.u8().map_err(t)? {
                 0 => {
                     let l = r.bytes(BODY_MAX).map_err(|_| Body)?;
-                    total += l.len();
-                    if total > BODY_MAX {
-                        return Err(Body);
-                    }
+                    total = checked_body_total(total, l.len()).ok_or(Body)?;
                     body.push(Segment::Literal(l.to_vec()));
                 }
                 1 => {

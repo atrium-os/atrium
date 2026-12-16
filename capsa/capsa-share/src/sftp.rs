@@ -451,9 +451,18 @@ impl<S: Read + Write> Sftp<S> {
     }
 }
 
+/// Zero-alloc check for a single kernel path component (`1..=255` bytes, no `/` or `\0`, not `.`/`..`).
+#[inline]
+pub(crate) fn valid_name_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > 255 || b == b"." || b == b".." {
+        return false;
+    }
+    !b.iter().any(|&c| c == b'/' || c == 0)
+}
+
 /// One path component the kernel could have asked for.
 pub fn valid_name(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 255 && n != "." && n != ".." && !n.contains('/') && !n.contains('\0')
+    valid_name_bytes(n.as_bytes())
 }
 
 fn send_frame<S: Read + Write>(c: &mut Client<S>, body: &[u8]) -> Result<(), capsa_ssh::Error> {

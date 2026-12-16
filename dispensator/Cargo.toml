@@ -33,3 +33,6 @@ praeco = { path = "../praeco" }
 
 # Standalone, like the other top-level crates.
 [workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

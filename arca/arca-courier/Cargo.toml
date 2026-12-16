@@ -40,3 +40,6 @@ path = "examples/vm_probe.rs"
 [[example]]
 name = "courier-test-server"
 path = "examples/test_server.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

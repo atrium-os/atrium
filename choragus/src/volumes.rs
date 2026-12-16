@@ -100,12 +100,19 @@ pub fn clamp(v: f32) -> f32 {
 /// not kept. (App ids come from the registry, but the file stays bounded.)
 pub const MAX_APPS: usize = 512;
 
-/// A user name safe to use as a file name.
-fn safe_user(user: &str) -> bool {
+/// Zero-alloc username check for storage file names.
+pub(crate) fn safe_user_bytes(user: &[u8]) -> bool {
     !user.is_empty()
         && user.len() <= 64
-        && !user.starts_with('.')
-        && user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        && user[0] != b'.'
+        && user
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// A user name safe to use as a file name.
+fn safe_user(user: &str) -> bool {
+    safe_user_bytes(user.as_bytes())
 }
 
 /// Every user's volumes, loaded on first use and saved on each change.

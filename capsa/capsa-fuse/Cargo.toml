@@ -32,3 +32,6 @@ path = "src/bin/capsa-local.rs"
 [[bin]]
 name = "atrium-fuse-hostile"
 path = "src/bin/fuse-hostile.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

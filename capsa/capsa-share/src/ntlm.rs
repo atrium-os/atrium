@@ -72,13 +72,26 @@ pub struct Challenge {
 }
 
 fn field(m: &[u8], at: usize) -> Result<&[u8], Error> {
-    let h = m.get(at..at + 8).ok_or(Error::Malformed("short"))?;
+    let end8 = at.checked_add(8).ok_or(Error::Malformed("short"))?;
+    let h = m.get(at..end8).ok_or(Error::Malformed("short"))?;
     let len = u16::from_le_bytes([h[0], h[1]]) as usize;
     let off = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
     if len == 0 {
         return Ok(&[]);
     }
     m.get(off..off.checked_add(len).ok_or(Error::Malformed("field"))?).ok_or(Error::Malformed("field outside the message"))
+}
+
+/// Checked parser for one NTLM AV pair at offset `at`: returns `(id, value, next_offset)`.
+#[inline]
+pub(crate) fn parse_av_pair(ti: &[u8], at: usize) -> Result<(u16, &[u8], usize), Error> {
+    let hdr_end = at.checked_add(4).ok_or(Error::Malformed("AV pair"))?;
+    let h = ti.get(at..hdr_end).ok_or(Error::Malformed("AV pair"))?;
+    let id = u16::from_le_bytes([h[0], h[1]]);
+    let len = u16::from_le_bytes([h[2], h[3]]) as usize;
+    let val_end = hdr_end.checked_add(len).ok_or(Error::Malformed("AV pair"))?;
+    let v = ti.get(hdr_end..val_end).ok_or(Error::Malformed("AV pair"))?;
+    Ok((id, v, val_end))
 }
 
 /// The server's challenge.
@@ -106,17 +119,15 @@ pub fn parse_challenge(m: &[u8]) -> Result<Challenge, Error> {
     let mut at = 0;
     let mut end = None;
     while at + 4 <= ti.len() {
-        let id = u16::from_le_bytes([ti[at], ti[at + 1]]);
-        let len = u16::from_le_bytes([ti[at + 2], ti[at + 3]]) as usize;
-        let v = ti.get(at + 4..at + 4 + len).ok_or(Error::Malformed("AV pair"))?;
+        let (id, v, next) = parse_av_pair(ti, at)?;
         if id == AV_EOL {
             end = Some(at + 4);
             break;
         }
-        if id == AV_TIMESTAMP && len == 8 {
+        if id == AV_TIMESTAMP && v.len() == 8 {
             timestamp = Some(u64::from_le_bytes(v.try_into().unwrap()));
         }
-        at += 4 + len;
+        at = next;
     }
     let end = end.ok_or(Error::Malformed("AV pairs don't end"))?;
     Ok(Challenge { flags, server_challenge, target_info: ti[..end].to_vec(), timestamp })

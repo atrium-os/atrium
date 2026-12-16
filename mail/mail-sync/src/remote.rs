@@ -197,6 +197,13 @@ pub fn write_frame(w: &mut (impl Write + ?Sized), kind: u8, payload: &[u8]) -> i
     w.flush()
 }
 
+/// Parse and validate `[u8 kind | u32 LE length]` wire frame header before allocating.
+pub(crate) fn checked_frame_header(head: [u8; 5]) -> Option<(u8, usize)> {
+    let kind = head[0];
+    let n = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    (kind <= ANSWER && n <= FRAME_MAX).then_some((kind, n))
+}
+
 /// One frame; `Ok(None)` at a clean end.
 pub fn read_frame(r: &mut (impl Read + ?Sized)) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut head = [0u8; 5];
@@ -206,13 +213,10 @@ pub fn read_frame(r: &mut (impl Read + ?Sized)) -> io::Result<Option<(u8, Vec<u8
         Err(e) => return Err(e),
     }
     r.read_exact(&mut head[1..])?;
-    let n = u32::from_le_bytes(head[1..].try_into().unwrap()) as usize;
-    if n > FRAME_MAX || head[0] > ANSWER {
-        return Err(bad("frame"));
-    }
+    let (kind, n) = checked_frame_header(head).ok_or_else(|| bad("frame"))?;
     let mut b = vec![0u8; n];
     r.read_exact(&mut b)?;
-    Ok(Some((head[0], b)))
+    Ok(Some((kind, b)))
 }
 
 fn enc<T: Serialize>(v: &T) -> io::Result<Vec<u8>> {

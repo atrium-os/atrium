@@ -186,6 +186,17 @@ pub fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Decode two ASCII hex bytes into one byte (`None` on non-hex).
+pub(crate) fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    Some((nibble(hi)? << 4) | nibble(lo)?)
+}
+
 /// Decode lowercase/uppercase hex; `None` on odd length or a non-hex digit.
 pub fn from_hex(s: &str) -> Option<Vec<u8>> {
     let s = s.trim();
@@ -195,9 +206,7 @@ pub fn from_hex(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(s.len() / 2);
     for pair in bytes.chunks(2) {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
-        out.push((hi * 16 + lo) as u8);
+        out.push(hex_byte(pair[0], pair[1])?);
     }
     Some(out)
 }
@@ -260,5 +269,105 @@ mod tests {
     #[test]
     fn keys_differ() {
         assert_ne!(gen_key(), gen_key());
+    }
+}
+
+#[cfg(test)]
+mod w15_tests {
+    use crate::persist::valid_component_bytes;
+    use crate::predict::{Predictor, MAX_QUEUE};
+    use crate::{hex_byte, seq_gap, Control};
+
+    #[test]
+    fn hex_component_control_and_predictor_cap_guards() {
+        assert_eq!(hex_byte(b'f', b'A'), Some(0xFA));
+        assert_eq!(hex_byte(b'0', b'g'), None);
+        assert!(!valid_component_bytes(b""));
+        assert!(!valid_component_bytes(b"."));
+        assert!(!valid_component_bytes(b".."));
+        assert!(!valid_component_bytes(b"a/b"));
+        assert!(!valid_component_bytes(b"a\0b"));
+        assert!(valid_component_bytes(b"win-0"));
+        assert!(!seq_gap(Some(u32::MAX), 0));
+        assert_eq!(Control::decode(&[5, 1, 2, 3]), None);
+
+        let mut p = Predictor::new();
+        for _ in 0..(MAX_QUEUE + 32) {
+            let _ = p.on_input(b'a');
+        }
+        let (out, _) = p.on_output(&vec![b'a'; MAX_QUEUE]);
+        assert_eq!(out.len(), MAX_QUEUE);
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use crate::persist::valid_component_bytes;
+    use crate::{hex_byte, seq_gap, Control};
+
+    #[kani::proof]
+    fn prove_control_decode_bounds_and_total() {
+        let buf: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+        match Control::decode(slice) {
+            Some(Control::Resize { cols, rows }) => {
+                assert!(len >= 5);
+                assert_eq!(buf[0], 5);
+                assert_eq!(cols, u16::from_be_bytes([buf[1], buf[2]]));
+                assert_eq!(rows, u16::from_be_bytes([buf[3], buf[4]]));
+            }
+            Some(Control::SwitchWindow(w)) => {
+                assert!(len >= 2);
+                assert_eq!(buf[0], 8);
+                assert_eq!(w, buf[1]);
+            }
+            Some(_) => {
+                assert!(len >= 1 && (4..=17).contains(&buf[0]));
+            }
+            None => {
+                assert!(
+                    len == 0
+                        || !(4..=17).contains(&buf[0])
+                        || (buf[0] == 5 && len < 5)
+                        || (buf[0] == 8 && len < 2)
+                );
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_hex_byte_and_seq_gap_invariants() {
+        let hi: u8 = kani::any();
+        let lo: u8 = kani::any();
+        match hex_byte(hi, lo) {
+            Some(_) => {
+                assert!(hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit());
+            }
+            None => {
+                assert!(!hi.is_ascii_hexdigit() || !lo.is_ascii_hexdigit());
+            }
+        }
+
+        let h: u32 = kani::any();
+        let seq: u32 = kani::any();
+        assert!(!seq_gap(None, seq));
+        assert_eq!(seq_gap(Some(h), seq), seq > h.wrapping_add(1));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn prove_valid_component_bytes_blocks_traversal_and_nul() {
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let buf: [u8; 16] = kani::any();
+        let slice = &buf[..len];
+        if valid_component_bytes(slice) {
+            assert!(len > 0);
+            assert!(slice != b"." && slice != b"..");
+            assert!(!slice.contains(&b'/'));
+            assert!(!slice.contains(&b'\0'));
+        }
     }
 }

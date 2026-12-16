@@ -489,3 +489,81 @@ pub fn mount_self(_dir: &str) -> std::io::Result<std::fs::File> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "--mnt needs FreeBSD"))
 }
 
+#[cfg(test)]
+mod w15_tests {
+    use super::*;
+
+    #[test]
+    fn http_chunk_overflow_ntlm_av_and_valid_name_guards() {
+        assert_eq!(http::checked_chunk_end(5, usize::MAX - 2, 1024), None);
+        assert_eq!(http::checked_chunk_end(11, 0, 10), None);
+        assert_eq!(http::checked_chunk_end(5, 5, 10), Some(10));
+
+        // Truncated AV pair length cannot wrap or panic.
+        let truncated_av = [0x01, 0x00, 0x10, 0x00, 0xaa];
+        assert!(ntlm::parse_av_pair(&truncated_av, 0).is_err());
+        assert!(ntlm::parse_av_pair(&truncated_av, usize::MAX - 1).is_err());
+
+        assert!(sftp::valid_name_bytes(b"doc.pdf"));
+        assert!(!sftp::valid_name_bytes(b""));
+        assert!(!sftp::valid_name_bytes(b"."));
+        assert!(!sftp::valid_name_bytes(b".."));
+        assert!(!sftp::valid_name_bytes(b"a/b"));
+        assert!(!sftp::valid_name_bytes(b"a\0b"));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_http_checked_chunk_end_bounds_and_no_wrap() {
+        let cur: usize = kani::any();
+        let size: usize = kani::any();
+        let limit: usize = kani::any();
+        match http::checked_chunk_end(cur, size, limit) {
+            Some(end) => {
+                assert!(cur <= end);
+                assert!(end <= limit);
+                assert_eq!(end - cur, size);
+            }
+            None => {
+                assert!(cur > limit || cur.checked_add(size).is_none_or(|e| e > limit));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_ntlm_parse_av_pair_bounds_and_no_overflow() {
+        let buf: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        let at: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Ok((_id, val, next)) = ntlm::parse_av_pair(&buf[..len], at) {
+            assert!(at <= len.saturating_sub(4));
+            assert!(next <= len);
+            assert_eq!(next - (at + 4), val.len());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_sftp_valid_name_bytes_enforces_invariants() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let s = &buf[..len];
+        let ok = sftp::valid_name_bytes(s);
+        if ok {
+            assert!(len >= 1);
+            assert!(s != b"." && s != b"..");
+            for i in 0..8 {
+                if i < len {
+                    assert!(buf[i] != b'/' && buf[i] != 0);
+                }
+            }
+        }
+    }
+}
+

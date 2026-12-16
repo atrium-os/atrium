@@ -36,6 +36,12 @@ fn decrypt(data: &[u8], mut r: u16, skip: usize) -> Vec<u8> {
 
 fn find(h: &[u8], n: &[u8]) -> Option<usize> { h.windows(n.len()).position(|w| w == n) }
 
+/// Compute `[start, end)` for a PFB chunk at offset `i`, saturating against EOF.
+pub(crate) fn checked_pfb_segment(i: usize, len: u32, data_len: usize) -> Option<(usize, usize)> {
+    let start = i.checked_add(6)?;
+    (start <= data_len).then(|| (start, start.saturating_add(len as usize).min(data_len)))
+}
+
 /// Strip PFB segment headers if the program has them.
 fn unpfb(data: &[u8]) -> (Vec<u8>, usize) {
     if data.first() != Some(&0x80) {
@@ -45,13 +51,14 @@ fn unpfb(data: &[u8]) -> (Vec<u8>, usize) {
     let mut clear = 0;
     let mut i = 0;
     while i + 6 <= data.len() && data[i] == 0x80 && data[i + 1] != 3 {
-        let len = u32::from_le_bytes([data[i + 2], data[i + 3], data[i + 4], data[i + 5]]) as usize;
-        let seg = &data[i + 6..(i + 6 + len).min(data.len())];
+        let len = u32::from_le_bytes([data[i + 2], data[i + 3], data[i + 4], data[i + 5]]);
+        let Some((start, end)) = checked_pfb_segment(i, len, data.len()) else { break };
+        let seg = &data[start..end];
         if data[i + 1] == 1 && clear == 0 {
             clear = seg.len();
         }
         out.extend_from_slice(seg);
-        i += 6 + len;
+        i = start.saturating_add(len as usize);
     }
     (out, clear)
 }
@@ -271,8 +278,9 @@ impl Interp {
                     247..=250 => ((v - 247) * 256 + *cs.get(i)? as i32 + 108) as f64,
                     251..=254 => (-(v - 251) * 256 - *cs.get(i)? as i32 - 108) as f64,
                     _ => {
-                        let b = cs.get(i..i + 4)?;
-                        i += 4;
+                        let end = i.checked_add(4)?;
+                        let b = cs.get(i..end)?;
+                        i = end;
                         i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64
                     }
                 };

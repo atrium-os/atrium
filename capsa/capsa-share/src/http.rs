@@ -254,6 +254,15 @@ fn line<R: BufRead>(r: &mut R, budget: &mut usize) -> Result<String, Error> {
     String::from_utf8(v).map_err(|_| Error::Protocol("header not UTF-8"))
 }
 
+/// Checked chunked-HTTP body append bound (`cur + size <= limit`).
+#[inline]
+pub(crate) fn checked_chunk_end(cur: usize, size: usize, limit: usize) -> Option<usize> {
+    if cur > limit {
+        return None;
+    }
+    cur.checked_add(size).filter(|&end| end <= limit)
+}
+
 /// Read one response from `r`.
 pub fn read_response<R: BufRead>(r: &mut R, head: bool, limit: usize) -> Result<Response, Error> {
     let mut budget = HEADERS_MAX;
@@ -299,11 +308,9 @@ pub fn read_response<R: BufRead>(r: &mut R, head: bool, limit: usize) -> Result<
                 while !line(r, &mut budget)?.is_empty() {}
                 break;
             }
-            if resp.body.len() + size > limit {
-                return Err(Error::TooBig);
-            }
             let start = resp.body.len();
-            resp.body.resize(start + size, 0);
+            let new_len = checked_chunk_end(start, size, limit).ok_or(Error::TooBig)?;
+            resp.body.resize(new_len, 0);
             r.read_exact(&mut resp.body[start..])?;
             if !line(r, &mut budget)?.is_empty() {
                 return Err(Error::Protocol("bad chunk end"));
@@ -320,7 +327,7 @@ pub fn read_response<R: BufRead>(r: &mut R, head: bool, limit: usize) -> Result<
         r.read_exact(&mut resp.body)?;
     } else {
         // Delimited by the close.
-        let mut take = r.take(limit as u64 + 1);
+        let mut take = r.take((limit as u64).saturating_add(1));
         take.read_to_end(&mut resp.body)?;
         if resp.body.len() > limit {
             return Err(Error::TooBig);
@@ -361,9 +368,11 @@ pub fn decode(s: &str) -> Option<String> {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' {
-            let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            let s1 = i.checked_add(1)?;
+            let s3 = i.checked_add(3)?;
+            let h = std::str::from_utf8(b.get(s1..s3)?).ok()?;
             o.push(u8::from_str_radix(h, 16).ok()?);
-            i += 3;
+            i = s3;
         } else {
             o.push(b[i]);
             i += 1;

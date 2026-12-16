@@ -689,6 +689,39 @@ pub struct Reader {
     pub stats: ReaderStats,
 }
 
+/// Checked record framing header parse: returns `Ok(None)` when incomplete,
+/// `Ok(Some((record_end, len)))` when a full `1..=MAX_RECORD` record is present,
+/// or `Err` on `len == 0` / `len > MAX_RECORD`.
+#[inline]
+pub(crate) fn checked_record_span(rest: &[u8]) -> Result<Option<(usize, usize)>, StreamError> {
+    let Some(head) = rest.get(..4) else {
+        return Ok(None);
+    };
+    let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+    if len == 0 {
+        return Err(StreamError::Framing("empty record"));
+    }
+    if len > MAX_RECORD {
+        return Err(StreamError::TooBig);
+    }
+    let Some(end) = 4usize.checked_add(len) else {
+        return Err(StreamError::TooBig);
+    };
+    if rest.len() < end {
+        return Ok(None);
+    }
+    Ok(Some((end, len)))
+}
+
+/// Checked update for per-frame pending byte and record count ceilings.
+#[inline]
+pub(crate) fn checked_pending_total(pending_bytes: usize, pending_count: usize, body_len: usize) -> Option<usize> {
+    if pending_count >= MAX_FRAME_RECORDS {
+        return None;
+    }
+    pending_bytes.checked_add(body_len).filter(|&b| b <= MAX_FRAME_BYTES)
+}
+
 impl Reader {
     /// A reader for the local `window`, which `client` owns in the
     /// frontend it will be given, supporting all [`HOST_FEATURES`].
@@ -755,17 +788,10 @@ impl Reader {
         let mut at = 0;
         loop {
             let rest = &self.buf[at..];
-            let Some(head) = rest.get(..4) else { break };
-            let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
-            if len == 0 {
-                return Err(StreamError::Framing("empty record"));
-            }
-            if len > MAX_RECORD {
-                return Err(StreamError::TooBig);
-            }
-            let Some(rec) = rest.get(4..4 + len) else { break };
+            let Some((end, _len)) = checked_record_span(rest)? else { break };
+            let rec = &rest[4..end];
             let (t, body) = (rec[0], rec[1..].to_vec());
-            at += 4 + len;
+            at += end;
             if let Some(a) = self.record(fe, scene, t, body)? {
                 ack = match (ack, a) {
                     (Ack::Whole, _) | (_, Ack::Whole) => Ack::Whole,
@@ -846,20 +872,26 @@ impl Reader {
                         if run.is_empty() {
                             return Err(StreamError::Framing("an empty packed run"));
                         }
-                        let mut at = 0;
+                        let mut at = 0usize;
                         while at < run.len() {
-                            let Some(head) = run.get(at..at + 4) else {
+                            let Some(hdr_end) = at.checked_add(4) else {
+                                return Err(StreamError::Framing("a packed record cut short"));
+                            };
+                            let Some(head) = run.get(at..hdr_end) else {
                                 return Err(StreamError::Framing("a packed record cut short"));
                             };
                             let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
-                            let Some(rec) = run.get(at + 4..).and_then(|r| r.get(..len)).filter(|r| !r.is_empty()) else {
+                            let Some(rec_end) = hdr_end.checked_add(len) else {
+                                return Err(StreamError::Framing("a packed record cut short"));
+                            };
+                            let Some(rec) = run.get(hdr_end..rec_end).filter(|r| !r.is_empty()) else {
                                 return Err(StreamError::Framing("a packed record cut short"));
                             };
                             if rec[0] != tag::OP {
                                 return Err(StreamError::Framing("a packed record that is not an OP"));
                             }
                             self.take(tag::OP, rec[1..].to_vec())?;
-                            at += 4 + len;
+                            at = rec_end;
                         }
                         Ok(None)
                     }
@@ -937,10 +969,10 @@ impl Reader {
                 }
             }
         }
-        self.pending_bytes += body.len();
-        if self.pending_bytes > MAX_FRAME_BYTES || self.pending.len() >= MAX_FRAME_RECORDS {
+        let Some(new_bytes) = checked_pending_total(self.pending_bytes, self.pending.len(), body.len()) else {
             return Err(StreamError::TooBig);
-        }
+        };
+        self.pending_bytes = new_bytes;
         self.pending.push((t, body));
         Ok(None)
     }

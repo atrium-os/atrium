@@ -1181,6 +1181,20 @@ impl<S: Read + Write> Session<S> {
     }
 }
 
+pub(crate) const UID_RANGE_MAX: u32 = 1_000_000;
+pub(crate) const UID_TOTAL_MAX: usize = 4_000_000;
+
+/// Bound a UID range `[a, b]` against both per-range width and cumulative output budget.
+pub(crate) fn checked_uid_range(a: u32, b: u32, cur_len: usize) -> Option<(u32, u32)> {
+    let (lo, hi) = (a.min(b), a.max(b));
+    let span = hi - lo;
+    if span > UID_RANGE_MAX {
+        return None;
+    }
+    let add = (span as usize).checked_add(1)?;
+    (cur_len.checked_add(add)? <= UID_TOTAL_MAX).then_some((lo, hi))
+}
+
 /// `1:3,7,9:10` → its UIDs (bounded: a hostile range can't make us allocate
 /// four billion entries).
 pub fn expand(set: &str) -> Vec<u32> {
@@ -1191,13 +1205,29 @@ pub fn expand(set: &str) -> Vec<u32> {
             None => (part.parse().ok(), part.parse().ok()),
         };
         let (Some(a), Some(b)) = (a, b) else { continue };
-        let (lo, hi) = (a.min(b), a.max(b));
-        if hi - lo > 1_000_000 || out.len() > 4_000_000 {
-            continue;
-        }
+        let Some((lo, hi)) = checked_uid_range(a, b, out.len()) else { continue };
         out.extend(lo..=hi);
     }
     out
+}
+
+/// Zero-alloc ASCII `[+-]HHMM` timezone offset parser without UTF-8 slicing panics.
+pub(crate) fn parse_tz_offset_secs(z: &[u8]) -> Option<i64> {
+    if z.len() != 5 {
+        return None;
+    }
+    let sign = match z[0] {
+        b'-' => -1i64,
+        b'+' => 1i64,
+        _ => return None,
+    };
+    let d = |b: u8| -> Option<i64> { b.is_ascii_digit().then(|| (b - b'0') as i64) };
+    let zh = d(z[1])? * 10 + d(z[2])?;
+    let zm = d(z[3])? * 10 + d(z[4])?;
+    if zh > 23 || zm > 59 {
+        return None;
+    }
+    Some(sign * (zh * 3600 + zm * 60))
 }
 
 /// INTERNALDATE `17-Jul-1996 02:44:25 -0700` → seconds since the epoch.
@@ -1214,22 +1244,20 @@ pub fn internal_date(s: &str) -> Option<i64> {
     let year: i64 = d.next()?.parse().ok()?;
     let mut t = time.split(':');
     let (h, m, sec): (i64, i64, i64) = (t.next()?.parse().ok()?, t.next()?.parse().ok()?, t.next()?.parse().ok()?);
-    let z = zone.trim();
-    if z.len() != 5 {
-        return None;
-    }
-    let sign = if z.starts_with('-') { -1 } else { 1 };
-    let zh: i64 = z[1..3].parse().ok()?;
-    let zm: i64 = z[3..5].parse().ok()?;
-    // Days from civil (Howard Hinnant's algorithm).
-    let y = if mon <= 2 { year - 1 } else { year };
+    let tz_off = parse_tz_offset_secs(zone.trim().as_bytes())?;
+    // Days from civil (Howard Hinnant's algorithm), checked against i64 overflow.
+    let y = if mon <= 2 { year.checked_sub(1)? } else { year };
     let era = y.div_euclid(400);
-    let yoe = y - era * 400;
+    let yoe = y.checked_sub(era.checked_mul(400)?)?;
     let mp = (mon + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doy = (153 * mp + 2) / 5 + day.checked_sub(1)?;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + h * 3600 + m * 60 + sec - sign * (zh * 3600 + zm * 60))
+    let days = era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)?;
+    days.checked_mul(86_400)?
+        .checked_add(h.checked_mul(3600)?)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(sec)?
+        .checked_sub(tz_off)
 }
 
 #[cfg(test)]
@@ -1259,5 +1287,83 @@ mod server_query_tests {
         assert!(line.contains("UID SEARCH CHARSET UTF-8 (TEXT \"deal\" FROM \"arun@acme.example\" SUBJECT \"q4\" SINCE 1-Nov-2026 BEFORE 15-Nov-2026 SEEN FLAGGED SMALLER 5000)"), "{line}");
         assert!(ServerQuery::default().is_empty() && !q.is_empty());
         assert_eq!(ServerQuery { unread: Some(true), ..Default::default() }.jmap(), serde_json::json!({ "notKeyword": "$seen" }));
+    }
+}
+
+#[cfg(test)]
+mod w15_tests {
+    use crate::remote::{checked_frame_header, ANSWER, FRAME_MAX};
+    use crate::{checked_uid_range, internal_date, parse_tz_offset_secs, UID_RANGE_MAX, UID_TOTAL_MAX};
+
+    #[test]
+    fn imap_internal_date_uid_range_and_remote_frame_guards() {
+        // Non-ASCII 5-byte timezone must fail cleanly without panicking on slice boundaries.
+        assert_eq!(internal_date("17-Jul-1996 02:44:25 +\u{00e9}00"), None);
+        assert_eq!(internal_date("17-Jul-9999999999999999 02:44:25 +0000"), None);
+        assert_eq!(parse_tz_offset_secs(b"x0700"), None);
+        assert_eq!(parse_tz_offset_secs(b"-0730"), Some(-(7 * 3600 + 30 * 60)));
+
+        assert_eq!(checked_uid_range(1, 1 + UID_RANGE_MAX, UID_TOTAL_MAX - 10), None);
+        assert_eq!(checked_uid_range(10, 5, 0), Some((5, 10)));
+
+        assert_eq!(
+            checked_frame_header([ANSWER + 1, 1, 0, 0, 0]),
+            None
+        );
+        assert_eq!(
+            checked_frame_header([0, 0xff, 0xff, 0xff, 0xff]),
+            None
+        );
+        let len_bytes = (FRAME_MAX as u32).to_le_bytes();
+        assert_eq!(
+            checked_frame_header([ANSWER, len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]),
+            Some((ANSWER, FRAME_MAX))
+        );
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use crate::remote::{checked_frame_header, ANSWER, FRAME_MAX};
+    use crate::{checked_uid_range, parse_tz_offset_secs, UID_RANGE_MAX, UID_TOTAL_MAX};
+
+    #[kani::proof]
+    fn prove_checked_frame_header_bounded_and_kind_valid() {
+        let head: [u8; 5] = kani::any();
+        let raw_len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        match checked_frame_header(head) {
+            Some((kind, len)) => {
+                assert!(kind <= ANSWER && len <= FRAME_MAX && len == raw_len);
+            }
+            None => {
+                assert!(head[0] > ANSWER || raw_len > FRAME_MAX);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_uid_range_enforces_range_and_total_caps() {
+        let a: u32 = kani::any();
+        let b: u32 = kani::any();
+        let cur_len: usize = kani::any();
+        if let Some((lo, hi)) = checked_uid_range(a, b, cur_len) {
+            assert!(lo <= hi);
+            assert!(hi - lo <= UID_RANGE_MAX);
+            let add = ((hi - lo) as usize).checked_add(1).unwrap();
+            let total = cur_len.checked_add(add).unwrap();
+            assert!(total <= UID_TOTAL_MAX);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_parse_tz_offset_secs_total_and_bounded() {
+        let buf: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Some(secs) = parse_tz_offset_secs(&buf[..len]) {
+            assert_eq!(len, 5);
+            assert!(buf[0] == b'+' || buf[0] == b'-');
+            assert!((-(23 * 3600 + 59 * 60)..=(23 * 3600 + 59 * 60)).contains(&secs));
+        }
     }
 }

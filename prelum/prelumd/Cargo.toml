@@ -39,3 +39,6 @@ path = "src/bin/prelumd.rs"
 [[bin]]
 name = "prelumctl"
 path = "src/bin/prelumctl.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

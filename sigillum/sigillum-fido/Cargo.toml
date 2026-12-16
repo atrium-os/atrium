@@ -19,3 +19,6 @@ sigillum-softkey = { path = "../sigillum-softkey" }
 [[bin]]
 name = "sigillum-fido"
 path = "src/bin/sigillum-fido.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

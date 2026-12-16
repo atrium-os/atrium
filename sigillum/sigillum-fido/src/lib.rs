@@ -217,18 +217,13 @@ impl<D: HidDevice> Driver<D> {
         let info = self.info.as_ref().expect("CTAP2");
         let pin_set = info.option("clientPin") == Some(true);
         if !pin_set {
-            if uv_required && info.option("uv") != Some(true) {
-                return Err(FromDriver::Error { ceremony, error: DriverError::UvUnavailable });
-            }
-            // Built-in UV through the PIN token API is S6's (on-key
-            // fingerprints); S1 keys either have a PIN or don't verify.
-            if uv_required {
+            if should_reject_missing_pin(pin_set, uv_required) {
                 return Err(FromDriver::Error { ceremony, error: DriverError::UvUnavailable });
             }
             return Ok(None);
         }
         let Some(pin) = pin else {
-            let retries = self.client.pin_retries().map(|r| r.min(255) as u8).unwrap_or(0);
+            let retries = self.client.pin_retries().map(clamp_pin_retries).unwrap_or(0);
             return Err(FromDriver::NeedPin { ceremony, retries });
         };
         let r = self.client.pin_token(&pin.0, perm, rp_id);
@@ -238,7 +233,7 @@ impl<D: HidDevice> Driver<D> {
         match r {
             Ok(t) => Ok(Some(t.auth(cdh))),
             Err(Error::Status(status::PIN_INVALID)) => {
-                let retries = self.client.pin_retries().map(|r| r.min(255) as u8).unwrap_or(0);
+                let retries = self.client.pin_retries().map(clamp_pin_retries).unwrap_or(0);
                 Err(FromDriver::Error { ceremony, error: DriverError::PinInvalid { retries } })
             }
             Err(e) => Err(FromDriver::Error { ceremony, error: map_err(e) }),
@@ -284,11 +279,8 @@ impl<D: HidDevice> Driver<D> {
         };
         let ad = &att.auth_data;
         let expected: [u8; 32] = Sha256::digest(rp_id.as_bytes()).into();
-        if ad.rp_id_hash != expected {
-            return fault("RP ID hash");
-        }
-        if ad.flags & flags::UP == 0 || (uv && ad.flags & flags::UV == 0) {
-            return fault("UP/UV flags");
+        if !verify_auth_data_flags(&ad.rp_id_hash, &expected, ad.flags, uv) {
+            return fault("RP ID hash or UP/UV flags");
         }
         let Some(cred) = ad.attested.as_ref() else { return fault("no attested credential") };
         let CoseKey::P256 { alg: alg::ES256, .. } = cred.public_key else { return fault("not an ES256 key") };
@@ -323,7 +315,7 @@ impl<D: HidDevice> Driver<D> {
         };
         let ad = &a.auth_data;
         let expected: [u8; 32] = Sha256::digest(rp_id.as_bytes()).into();
-        if ad.rp_id_hash != expected || ad.flags & flags::UP == 0 || (uv && ad.flags & flags::UV == 0) {
+        if !verify_auth_data_flags(&ad.rp_id_hash, &expected, ad.flags, uv) {
             return FromDriver::Error { ceremony, error: DriverError::Device };
         }
         FromDriver::Asserted {
@@ -517,5 +509,96 @@ mod sigillum_ctap_sec1 {
             use p256::elliptic_curve::sec1::ToEncodedPoint;
             self.to_encoded_point(false).as_bytes().to_vec()
         }
+    }
+}
+
+/// Verify authenticator response flags & RP-ID hash before forwarding to `sigillumd`.
+#[inline]
+pub(crate) fn verify_auth_data_flags(
+    rp_id_hash: &[u8; 32],
+    expected_rp_hash: &[u8; 32],
+    ad_flags: u8,
+    uv_required: bool,
+) -> bool {
+    *rp_id_hash == *expected_rp_hash
+        && (ad_flags & flags::UP != 0)
+        && (!uv_required || (ad_flags & flags::UV != 0))
+}
+
+/// Saturating clamp of CTAP2 `pinRetries` into the protocol's `u8` retry field.
+#[inline]
+pub(crate) fn clamp_pin_retries(retries: u64) -> u8 {
+    retries.min(255) as u8
+}
+
+/// S1 keys without `clientPin` cannot fulfill a `uv_required` ceremony.
+#[inline]
+pub(crate) fn should_reject_missing_pin(pin_set: bool, uv_required: bool) -> bool {
+    !pin_set && uv_required
+}
+
+#[cfg(test)]
+mod w15_tests {
+    use super::*;
+
+    #[test]
+    fn auth_data_and_retry_guards() {
+        let h = [0x11u8; 32];
+        let mut wrong = h;
+        wrong[0] ^= 1;
+
+        assert!(verify_auth_data_flags(&h, &h, flags::UP, false));
+        assert!(!verify_auth_data_flags(&h, &h, flags::UP, true));
+        assert!(verify_auth_data_flags(&h, &h, flags::UP | flags::UV, true));
+        assert!(!verify_auth_data_flags(&h, &h, flags::UV, false));
+        assert!(!verify_auth_data_flags(&wrong, &h, flags::UP | flags::UV, false));
+
+        assert_eq!(clamp_pin_retries(0), 0);
+        assert_eq!(clamp_pin_retries(8), 8);
+        assert_eq!(clamp_pin_retries(u64::MAX), 255);
+
+        assert!(should_reject_missing_pin(false, true));
+        assert!(!should_reject_missing_pin(false, false));
+        assert!(!should_reject_missing_pin(true, true));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_verify_auth_data_flags_fail_closed() {
+        let rp_id_hash: [u8; 32] = kani::any();
+        let expected: [u8; 32] = kani::any();
+        let ad_flags: u8 = kani::any();
+        let uv_required: bool = kani::any();
+
+        let ok = verify_auth_data_flags(&rp_id_hash, &expected, ad_flags, uv_required);
+        if ok {
+            assert_eq!(rp_id_hash, expected);
+            assert!(ad_flags & flags::UP != 0);
+            if uv_required {
+                assert!(ad_flags & flags::UV != 0);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn prove_clamp_pin_retries_exact_saturation() {
+        let r: u64 = kani::any();
+        let out = clamp_pin_retries(r);
+        if r <= 255 {
+            assert_eq!(out as u64, r);
+        } else {
+            assert_eq!(out, 255);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_should_reject_missing_pin_invariants() {
+        let pin_set: bool = kani::any();
+        let uv_required: bool = kani::any();
+        assert_eq!(should_reject_missing_pin(pin_set, uv_required), !pin_set && uv_required);
     }
 }

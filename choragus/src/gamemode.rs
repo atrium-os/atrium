@@ -151,17 +151,22 @@ pub fn gamemode_target_fill_frames(
     low_latency.min(cap).max(period.min(cap))
 }
 
+/// Validate a little-endian 4-byte frame length header before allocation.
+pub(crate) fn checked_frame_len(hdr: [u8; 4]) -> Option<usize> {
+    let len = u32::from_le_bytes(hdr) as usize;
+    (1..=MAX_FRAME_BYTES).contains(&len).then_some(len)
+}
+
 /// Read one `[u32 LE len][UTF-8 JSON]` frame, checking [`MAX_FRAME_BYTES`] before allocating.
 pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     let mut hdr = [0u8; 4];
     r.read_exact(&mut hdr)?;
-    let len = u32::from_le_bytes(hdr) as usize;
-    if len == 0 || len > MAX_FRAME_BYTES {
-        return Err(io::Error::new(
+    let len = checked_frame_len(hdr).ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::InvalidData,
             "gamemode frame out of bounds",
-        ));
-    }
+        )
+    })?;
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     Ok(buf)

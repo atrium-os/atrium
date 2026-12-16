@@ -13,3 +13,6 @@ ttf-parser = { version = "0.25", default-features = false, features = ["std", "g
 
 [profile.release]
 debug = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

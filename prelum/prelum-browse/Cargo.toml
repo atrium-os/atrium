@@ -14,3 +14,6 @@ libc = "0.2"
 [[bin]]
 name = "atrium-prelum-browse"
 path = "src/bin/prelum-browse.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
