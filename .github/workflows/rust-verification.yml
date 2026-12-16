@@ -148,6 +148,8 @@ on:
       - 'sdk/cargo-atrium/**'
       - 'scripts/kani-check.sh'
       - 'scripts/miri-check.sh'
+      - 'scripts/verif-select.py'
+      - 'scripts/lib/gate.sh'
       - 'scripts/tcb-fuzz-smoke.sh'
       - 'scripts/tessera-decode-check.sh'
       - '.github/workflows/rust-verification.yml'
@@ -158,11 +160,15 @@ concurrency:
 
 jobs:
   changes:
-    name: detect fuzz/TCB path changes
+    name: detect fuzz/TCB and selective verification scope
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       tcb_fuzz: ${{ steps.filter.outputs.tcb_fuzz }}
+      miri_mode: ${{ steps.filter.outputs.miri_mode }}
+      miri_only: ${{ steps.filter.outputs.miri_only }}
+      kani_mode: ${{ steps.filter.outputs.kani_mode }}
+      kani_only: ${{ steps.filter.outputs.kani_only }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'push'
@@ -173,19 +179,57 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" != "push" ]; then
             echo "tcb_fuzz=true" >> "$GITHUB_OUTPUT"
+            echo "miri_mode=full" >> "$GITHUB_OUTPUT"
+            echo "miri_only=" >> "$GITHUB_OUTPUT"
+            echo "kani_mode=full" >> "$GITHUB_OUTPUT"
+            echo "kani_only=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           before="${{ github.event.before }}"
-          if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ]; then
+          have_range=0
+          if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ]; then
+            if ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=50 origin "$before" || true
+            fi
+            if changed=$(git diff --name-only "$before" "${{ github.sha }}" 2>/dev/null); then
+              have_range=1
+            fi
+          fi
+          if [ "$have_range" -eq 0 ]; then
             changed=$(git diff-tree --no-commit-id --name-only -r HEAD || true)
-          else
-            changed=$(git diff --name-only "$before" "${{ github.sha }}" || git diff-tree --no-commit-id --name-only -r HEAD || true)
           fi
           if printf '%s\n' "$changed" | grep -qE '^(portcullis/|aqueduct/|atrium-ksig/|atrium-liveupd/|scripts/tcb-fuzz-smoke\.sh|\.github/workflows/rust-verification\.yml)'; then
             echo "tcb_fuzz=true" >> "$GITHUB_OUTPUT"
           else
             echo "tcb_fuzz=false" >> "$GITHUB_OUTPUT"
           fi
+          if [ "$have_range" -eq 0 ]; then
+            echo "miri_mode=full" >> "$GITHUB_OUTPUT"
+            echo "miri_only=" >> "$GITHUB_OUTPUT"
+            echo "kani_mode=full" >> "$GITHUB_OUTPUT"
+            echo "kani_only=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          select_for() {
+            tool=$1
+            res=$(printf '%s\n' "$changed" | python3 scripts/verif-select.py --tool "$tool" --max-selective 25 --format csv --stdin)
+            case "$res" in
+              ALL)
+                echo "${tool}_mode=full" >> "$GITHUB_OUTPUT"
+                echo "${tool}_only=" >> "$GITHUB_OUTPUT"
+                ;;
+              NONE)
+                echo "${tool}_mode=none" >> "$GITHUB_OUTPUT"
+                echo "${tool}_only=" >> "$GITHUB_OUTPUT"
+                ;;
+              *)
+                echo "${tool}_mode=changed" >> "$GITHUB_OUTPUT"
+                echo "${tool}_only=$res" >> "$GITHUB_OUTPUT"
+                ;;
+            esac
+          }
+          select_for miri
+          select_for kani
 
   static-and-unsafe:
     name: static checks, licence audit, and clippy unsafe docs
@@ -320,10 +364,39 @@ jobs:
             --config 'target.aarch64-unknown-freebsd.rustflags=[]' \
             -- -D clippy::undocumented_unsafe_blocks)
 
+  miri-changed:
+    name: Miri UB checks (changed crates)
+    needs: changes
+    if: needs.changes.outputs.miri_mode == 'changed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust nightly + Miri
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup toolchain install nightly --component miri --component rust-src
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/miri
+          key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'atrium-fdpass/Cargo.lock', 'atrium-klp/Cargo.lock', 'atrium-liveupd/Cargo.lock', 'arca/atrium-tpm/Cargo.lock', 'arca/arca-store/Cargo.lock', 'arca/arca-ssh-agent/Cargo.lock', 'arca/arca-courier/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'aqueduct-gpu-client/Cargo.lock', 'atrium-fde/Cargo.lock', 'atrium-fonts/Cargo.lock', 'atrium-gpu-app/Cargo.lock', 'atrium-links/Cargo.lock', 'atrium-net/Cargo.lock', 'atrium-open/Cargo.lock', 'atrium-rdna4-isa/Cargo.lock', 'atrium-spv-ir/Cargo.lock', 'atrium-types/Cargo.lock', 'aura/Cargo.lock', 'carillon-transport/Cargo.lock', 'choragus/Cargo.lock', 'conditor/Cargo.lock', 'crypta/Cargo.lock', 'fenestra-link/Cargo.lock', 'fenestra-wire/Cargo.lock', 'dispensator/Cargo.lock', 'folium-syntax/Cargo.lock', 'folium-font/Cargo.lock', 'atrium-spv-blob/Cargo.lock', 'atrium-spv-pcmap/Cargo.lock', 'atrium-bootfb-rs/Cargo.lock', 'fresco-bundle/Cargo.lock', 'fresco-render-core/Cargo.lock', 'tabellarius-relay/Cargo.lock', 'mail/mail-parse/Cargo.lock', 'mail/mail-compose/Cargo.lock', 'mail/mail-store/Cargo.lock', 'mail/mail-sync/Cargo.lock', 'forum-ctl/Cargo.lock', 'hospes/Cargo.lock', 'lyra-protocol/Cargo.lock', 'capsa/Cargo.lock', 'moderamen/Cargo.lock', 'navigator-fetch/Cargo.lock', 'navigator-live-origins/Cargo.lock', 'navigator-image/Cargo.lock', 'navigator-svg/Cargo.lock', 'navigator-control/Cargo.lock', 'nuntius/Cargo.lock', 'officina-core/Cargo.lock', 'atrium-image-decode/Cargo.lock', 'atrium-colr/Cargo.lock', 'folium-doc/Cargo.lock', 'atrium-player/Cargo.lock', 'peregrinus/peregrinus-bridge/Cargo.lock', 'peregrinus/peregrinus-input/Cargo.lock', 'peregrinus/peregrinus-manifest/Cargo.lock', 'peregrinus/peregrinus-wire/Cargo.lock', 'praeco/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'sigillum/Cargo.lock', 'stoa/Cargo.lock', 'tabula/Cargo.lock', 'tactus/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock', 'mail/mail-proto/Cargo.lock', 'mail/mail-schema/Cargo.lock', 'sdk/Cargo.lock', 'atrium-listen/Cargo.lock', 'atrium-inspect/Cargo.lock', 'prelum-status/Cargo.lock', 'mail/mail-smime/Cargo.lock', 'mail/mail-pgp/Cargo.lock', 'folium-content/Cargo.lock', 'navigator-style/Cargo.lock', 'navigator-dom/Cargo.lock', 'arca/arcad/Cargo.lock', 'arca/arca-courierd/Cargo.lock', 'peregrinus/peregrinus-pack/Cargo.lock', 'peregrinus/peregrinus-wrap/Cargo.lock', 'peregrinus/peregrinus-runtime/Cargo.lock', 'navigator-prerender/Cargo.lock', 'fresco-scene-server/Cargo.lock', 'forum-wm/Cargo.lock', 'limen/Cargo.lock', 'monstrator/Cargo.lock', 'peregrinus/peregrinus-launch/Cargo.lock', 'fresco-compute/Cargo.lock', 'fresco-3d/Cargo.lock', 'lyra/Cargo.lock', 'libatrium/Cargo.lock', 'navigator-cookies/Cargo.lock', 'mail/mail-engine/Cargo.lock', 'fenestra-session/Cargo.lock', 'fenestra-view/Cargo.lock', 'vinculum-atrium-audio/Cargo.lock', 'atrium-gpu-rs/Cargo.lock', 'fresco-split/Cargo.lock') }}
+          restore-keys: rust-verif-miri-
+      - name: Run selective Miri checks
+        run: sh scripts/miri-check.sh --only "${{ needs.changes.outputs.miri_only }}"
+
   miri:
-    name: Miri UB checks
+    name: Miri UB checks (shard ${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.miri_mode == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/4', '2/4', '3/4', '4/4']
     steps:
       - uses: actions/checkout@v4
       - name: Rust nightly + Miri
@@ -339,12 +412,41 @@ jobs:
           key: rust-verif-miri-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'atrium-fdpass/Cargo.lock', 'atrium-klp/Cargo.lock', 'atrium-liveupd/Cargo.lock', 'arca/atrium-tpm/Cargo.lock', 'arca/arca-store/Cargo.lock', 'arca/arca-ssh-agent/Cargo.lock', 'arca/arca-courier/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'aqueduct-gpu-client/Cargo.lock', 'atrium-fde/Cargo.lock', 'atrium-fonts/Cargo.lock', 'atrium-gpu-app/Cargo.lock', 'atrium-links/Cargo.lock', 'atrium-net/Cargo.lock', 'atrium-open/Cargo.lock', 'atrium-rdna4-isa/Cargo.lock', 'atrium-spv-ir/Cargo.lock', 'atrium-types/Cargo.lock', 'aura/Cargo.lock', 'carillon-transport/Cargo.lock', 'choragus/Cargo.lock', 'conditor/Cargo.lock', 'crypta/Cargo.lock', 'fenestra-link/Cargo.lock', 'fenestra-wire/Cargo.lock', 'dispensator/Cargo.lock', 'folium-syntax/Cargo.lock', 'folium-font/Cargo.lock', 'atrium-spv-blob/Cargo.lock', 'atrium-spv-pcmap/Cargo.lock', 'atrium-bootfb-rs/Cargo.lock', 'fresco-bundle/Cargo.lock', 'fresco-render-core/Cargo.lock', 'tabellarius-relay/Cargo.lock', 'mail/mail-parse/Cargo.lock', 'mail/mail-compose/Cargo.lock', 'mail/mail-store/Cargo.lock', 'mail/mail-sync/Cargo.lock', 'forum-ctl/Cargo.lock', 'hospes/Cargo.lock', 'lyra-protocol/Cargo.lock', 'capsa/Cargo.lock', 'moderamen/Cargo.lock', 'navigator-fetch/Cargo.lock', 'navigator-live-origins/Cargo.lock', 'navigator-image/Cargo.lock', 'navigator-svg/Cargo.lock', 'navigator-control/Cargo.lock', 'nuntius/Cargo.lock', 'officina-core/Cargo.lock', 'atrium-image-decode/Cargo.lock', 'atrium-colr/Cargo.lock', 'folium-doc/Cargo.lock', 'atrium-player/Cargo.lock', 'peregrinus/peregrinus-bridge/Cargo.lock', 'peregrinus/peregrinus-input/Cargo.lock', 'peregrinus/peregrinus-manifest/Cargo.lock', 'peregrinus/peregrinus-wire/Cargo.lock', 'praeco/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'sigillum/Cargo.lock', 'stoa/Cargo.lock', 'tabula/Cargo.lock', 'tactus/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock', 'mail/mail-proto/Cargo.lock', 'mail/mail-schema/Cargo.lock', 'sdk/Cargo.lock', 'atrium-listen/Cargo.lock', 'atrium-inspect/Cargo.lock', 'prelum-status/Cargo.lock', 'mail/mail-smime/Cargo.lock', 'mail/mail-pgp/Cargo.lock', 'folium-content/Cargo.lock', 'navigator-style/Cargo.lock', 'navigator-dom/Cargo.lock', 'arca/arcad/Cargo.lock', 'arca/arca-courierd/Cargo.lock', 'peregrinus/peregrinus-pack/Cargo.lock', 'peregrinus/peregrinus-wrap/Cargo.lock', 'peregrinus/peregrinus-runtime/Cargo.lock', 'navigator-prerender/Cargo.lock', 'fresco-scene-server/Cargo.lock', 'forum-wm/Cargo.lock', 'limen/Cargo.lock', 'monstrator/Cargo.lock', 'peregrinus/peregrinus-launch/Cargo.lock', 'fresco-compute/Cargo.lock', 'fresco-3d/Cargo.lock', 'lyra/Cargo.lock', 'libatrium/Cargo.lock', 'navigator-cookies/Cargo.lock', 'mail/mail-engine/Cargo.lock', 'fenestra-session/Cargo.lock', 'fenestra-view/Cargo.lock', 'vinculum-atrium-audio/Cargo.lock', 'atrium-gpu-rs/Cargo.lock', 'fresco-split/Cargo.lock') }}
           restore-keys: rust-verif-miri-
       - name: Run Miri checks
-        run: sh scripts/miri-check.sh
+        run: sh scripts/miri-check.sh --shard "${{ matrix.shard }}"
+
+  kani-changed:
+    name: Kani bounded model checking (changed crates)
+    needs: changes
+    if: needs.changes.outputs.kani_mode == 'changed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: rust-verif-kani-${{ hashFiles('rust-toolchain.toml', 'atrium-tessera/rs/Cargo.lock', 'atrium-ksig/Cargo.lock', 'atrium-fdpass/Cargo.lock', 'atrium-klp/Cargo.lock', 'atrium-liveupd/Cargo.lock', 'portcullis/Cargo.lock', 'aqueduct/Cargo.lock', 'aqueduct-gpu/Cargo.lock', 'aqueduct-gpu-client/Cargo.lock', 'atrium-fde/Cargo.lock', 'atrium-fonts/Cargo.lock', 'atrium-gpu-app/Cargo.lock', 'atrium-links/Cargo.lock', 'atrium-net/Cargo.lock', 'atrium-open/Cargo.lock', 'atrium-rdna4-isa/Cargo.lock', 'atrium-spv-ir/Cargo.lock', 'atrium-types/Cargo.lock', 'arca/Cargo.lock', 'arca/arca-store/Cargo.lock', 'arca/arca-ssh-agent/Cargo.lock', 'arca/arca-courier/Cargo.lock', 'arca/atrium-tpm/Cargo.lock', 'aura/Cargo.lock', 'carillon-transport/Cargo.lock', 'choragus/Cargo.lock', 'conditor/Cargo.lock', 'crypta/Cargo.lock', 'fenestra-link/Cargo.lock', 'fenestra-wire/Cargo.lock', 'dispensator/Cargo.lock', 'folium-syntax/Cargo.lock', 'folium-font/Cargo.lock', 'atrium-spv-blob/Cargo.lock', 'atrium-spv-pcmap/Cargo.lock', 'atrium-bootfb-rs/Cargo.lock', 'fresco-bundle/Cargo.lock', 'fresco-render-core/Cargo.lock', 'tabellarius-relay/Cargo.lock', 'mail/mail-parse/Cargo.lock', 'mail/mail-compose/Cargo.lock', 'mail/mail-store/Cargo.lock', 'mail/mail-sync/Cargo.lock', 'forum-ctl/Cargo.lock', 'hospes/Cargo.lock', 'lyra-protocol/Cargo.lock', 'capsa/Cargo.lock', 'moderamen/Cargo.lock', 'navigator-fetch/Cargo.lock', 'navigator-live-origins/Cargo.lock', 'navigator-image/Cargo.lock', 'navigator-svg/Cargo.lock', 'navigator-control/Cargo.lock', 'nuntius/Cargo.lock', 'officina-core/Cargo.lock', 'atrium-image-decode/Cargo.lock', 'atrium-colr/Cargo.lock', 'folium-doc/Cargo.lock', 'atrium-player/Cargo.lock', 'scrinium/Cargo.lock', 'peregrinus/peregrinus-bridge/Cargo.lock', 'peregrinus/peregrinus-input/Cargo.lock', 'peregrinus/peregrinus-manifest/Cargo.lock', 'peregrinus/peregrinus-wire/Cargo.lock', 'praeco/Cargo.lock', 'prelum/Cargo.lock', 'fresco-protocol/Cargo.lock', 'sigillum/Cargo.lock', 'stoa/Cargo.lock', 'tabula/Cargo.lock', 'tactus/Cargo.lock', 'vinculum/Cargo.lock', 'atrium-devevents/Cargo.lock', 'mail/mail-proto/Cargo.lock', 'mail/mail-schema/Cargo.lock', 'sdk/Cargo.lock', 'atrium-listen/Cargo.lock', 'atrium-inspect/Cargo.lock', 'prelum-status/Cargo.lock', 'mail/mail-smime/Cargo.lock', 'mail/mail-pgp/Cargo.lock', 'folium-content/Cargo.lock', 'navigator-style/Cargo.lock', 'navigator-dom/Cargo.lock', 'arca/arcad/Cargo.lock', 'arca/arca-courierd/Cargo.lock', 'peregrinus/peregrinus-pack/Cargo.lock', 'peregrinus/peregrinus-wrap/Cargo.lock', 'peregrinus/peregrinus-runtime/Cargo.lock', 'navigator-prerender/Cargo.lock', 'fresco-scene-server/Cargo.lock', 'forum-wm/Cargo.lock', 'limen/Cargo.lock', 'monstrator/Cargo.lock', 'peregrinus/peregrinus-launch/Cargo.lock', 'fresco-compute/Cargo.lock', 'fresco-3d/Cargo.lock', 'lyra/Cargo.lock', 'libatrium/Cargo.lock', 'navigator-cookies/Cargo.lock', 'mail/mail-engine/Cargo.lock', 'fenestra-session/Cargo.lock', 'fenestra-view/Cargo.lock', 'vinculum-atrium-audio/Cargo.lock', 'atrium-gpu-rs/Cargo.lock', 'fresco-split/Cargo.lock') }}
+          restore-keys: rust-verif-kani-
+      - name: Rust and Kani 0.68.0
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          (cd /tmp && cargo install -q kani-verifier --version 0.68.0 --locked)
+          (cd /tmp && cargo kani setup)
+      - name: Run selective Kani checks
+        run: SKIP_VAAHANA=1 sh scripts/kani-check.sh --only "${{ needs.changes.outputs.kani_only }}"
 
   kani:
-    name: Kani bounded model checking
+    name: Kani bounded model checking (shard ${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.kani_mode == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/6', '2/6', '3/6', '4/6', '5/6', '6/6']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -360,7 +462,7 @@ jobs:
           (cd /tmp && cargo install -q kani-verifier --version 0.68.0 --locked)
           (cd /tmp && cargo kani setup)
       - name: Run Kani checks
-        run: SKIP_VAAHANA=1 sh scripts/kani-check.sh
+        run: SKIP_VAAHANA=1 sh scripts/kani-check.sh --shard "${{ matrix.shard }}"
 
   tcb-fuzz:
     name: TCB fuzz smoke (${{ inputs.fuzz_secs || '30' }}s per target)

@@ -1,6 +1,9 @@
 #!/bin/sh
 # Run Kani bounded model checking across the Atrium and Vaahana verification crates.
 #
+# Usage:
+#   sh scripts/kani-check.sh [--only crate1,crate2] [--shard K/N] [--changed-from REF] [--list]
+#
 # Runs from a clean temporary working directory with --manifest-path so Cargo
 # does not inherit the repo's cross-compile .cargo/config.toml (build-std /
 # shared build-dir / codesign runner).
@@ -10,6 +13,122 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true)}"
 
 . "$ROOT/scripts/lib/gate.sh"
+
+ONLY_LIST=""
+SHARD_IDX=0
+SHARD_TOTAL=0
+CHANGED_FROM=""
+LIST_ONLY=0
+FILTERED=0
+
+kani_usage() {
+    cat <<'EOF'
+Usage: sh scripts/kani-check.sh [OPTIONS]
+
+Options:
+  --only LIST           Comma-separated crate names to verify (repeatable)
+  --shard K/N           Run deterministic round-robin shard K of N (1 <= K <= N)
+  --changed-from REF    Select crates affected since git ref REF (via verif-select.py)
+  --list                Print selected crate names without running Kani
+  -h, --help            Show this help message
+EOF
+}
+
+append_only_list() {
+    [ -n "$1" ] || gate_abort "--only requires a non-empty comma-separated list"
+    ONLY_LIST="${ONLY_LIST:+$ONLY_LIST,}$1"
+}
+
+parse_shard_spec() {
+    case "$1" in
+        */*)
+            k=${1%%/*}
+            n=${1#*/}
+            ;;
+        *) gate_abort "invalid --shard spec: $1 (expected K/N)" ;;
+    esac
+    case "$k" in
+        ''|*[!0-9]*) gate_abort "invalid --shard index: $1" ;;
+    esac
+    case "$n" in
+        ''|*[!0-9]*) gate_abort "invalid --shard total: $1" ;;
+    esac
+    if [ "$n" -lt 1 ] || [ "$k" -lt 1 ] || [ "$k" -gt "$n" ]; then
+        gate_abort "invalid --shard bounds: $1 (expected 1 <= K <= N)"
+    fi
+    SHARD_IDX=$k
+    SHARD_TOTAL=$n
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --only)
+            [ "$#" -ge 2 ] || gate_abort "--only requires an argument"
+            append_only_list "$2"
+            shift 2
+            ;;
+        --only=*)
+            append_only_list "${1#*=}"
+            shift
+            ;;
+        --shard)
+            [ "$#" -ge 2 ] || gate_abort "--shard requires an argument"
+            parse_shard_spec "$2"
+            shift 2
+            ;;
+        --shard=*)
+            parse_shard_spec "${1#*=}"
+            shift
+            ;;
+        --changed-from)
+            [ "$#" -ge 2 ] || gate_abort "--changed-from requires an argument"
+            CHANGED_FROM=$2
+            shift 2
+            ;;
+        --changed-from=*)
+            CHANGED_FROM=${1#*=}
+            shift
+            ;;
+        --list)
+            LIST_ONLY=1
+            shift
+            ;;
+        -h|--help)
+            kani_usage
+            exit 0
+            ;;
+        *)
+            gate_abort "unknown argument: $1"
+            ;;
+    esac
+done
+
+if [ -n "$CHANGED_FROM" ]; then
+    command -v python3 >/dev/null 2>&1 || gate_abort "python3 not found for --changed-from"
+    sel_out="$(python3 "$ROOT/scripts/verif-select.py" --tool kani --changed-from "$CHANGED_FROM" --format csv)" || gate_abort "verif-select.py failed"
+    case "$sel_out" in
+        NONE)
+            if [ -z "$ONLY_LIST" ]; then
+                echo "kani: 0 crates affected by changes since $CHANGED_FROM"
+                exit 0
+            fi
+            ;;
+        ALL)
+            ;;
+        *)
+            append_only_list "$sel_out"
+            ;;
+    esac
+fi
+
+if [ -n "$ONLY_LIST" ] || [ "$SHARD_TOTAL" -gt 0 ]; then
+    FILTERED=1
+fi
+
+MATCH_IDX=0
+SELECTED_COUNT=0
+SEEN_LIST=""
+
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
     gate_begin kani 364
@@ -18,31 +137,78 @@ else
     gate_begin kani 366
 fi
 
-if ! command -v cargo-kani >/dev/null 2>&1; then
-    gate_abort "cargo-kani not found in PATH"
-fi
+WORK=""
+cleanup_kani_work() {
+    if [ -n "$WORK" ]; then
+        rm -rf "$WORK"
+    fi
+}
+trap cleanup_kani_work EXIT
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/kani-check.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+if [ "$LIST_ONLY" -eq 0 ]; then
+    if ! command -v cargo-kani >/dev/null 2>&1; then
+        gate_abort "cargo-kani not found in PATH"
+    fi
 
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/atrium-kani-target}"
+    WORK="$(mktemp -d "${TMPDIR:-/tmp}/kani-check.XXXXXX")"
 
-# Kani's bundled nightly-2026-08-21 rust-lld needs libLLVM.dylib from its
-# toolchain lib/ directory when vaahana-x86-sys/build.rs links C helpers.
-KANI_TOOLCHAIN_LINK="$(ls -d "${KANI_HOME:-$HOME/.kani}"/kani-*/toolchain 2>/dev/null | tail -1 || true)"
-if [ -n "$KANI_TOOLCHAIN_LINK" ]; then
-    KANI_TOOLCHAIN_DIR="$(readlink "$KANI_TOOLCHAIN_LINK" 2>/dev/null || printf '%s' "$KANI_TOOLCHAIN_LINK")"
-    if [ -d "$KANI_TOOLCHAIN_DIR/lib" ]; then
-        export DYLD_LIBRARY_PATH="$KANI_TOOLCHAIN_DIR/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
-        export LD_LIBRARY_PATH="$KANI_TOOLCHAIN_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/atrium-kani-target}"
+
+    # Kani's bundled nightly-2026-08-21 rust-lld needs libLLVM.dylib from its
+    # toolchain lib/ directory when vaahana-x86-sys/build.rs links C helpers.
+    KANI_TOOLCHAIN_LINK="$(ls -d "${KANI_HOME:-$HOME/.kani}"/kani-*/toolchain 2>/dev/null | tail -1 || true)"
+    if [ -n "$KANI_TOOLCHAIN_LINK" ]; then
+        KANI_TOOLCHAIN_DIR="$(readlink "$KANI_TOOLCHAIN_LINK" 2>/dev/null || printf '%s' "$KANI_TOOLCHAIN_LINK")"
+        if [ -d "$KANI_TOOLCHAIN_DIR/lib" ]; then
+            export DYLD_LIBRARY_PATH="$KANI_TOOLCHAIN_DIR/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+            export LD_LIBRARY_PATH="$KANI_TOOLCHAIN_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
     fi
 fi
+
+validate_only_seen() {
+    [ -n "$ONLY_LIST" ] || return 0
+    rem="$ONLY_LIST,"
+    missing=""
+    while [ -n "$rem" ]; do
+        tok=${rem%%,*}
+        rem=${rem#*,}
+        [ -n "$tok" ] || continue
+        case ",$SEEN_LIST," in
+            *",$tok,"*) ;;
+            *) missing="${missing:+$missing, }$tok" ;;
+        esac
+    done
+    if [ -n "$missing" ]; then
+        gate_abort "unknown crate(s) in --only: $missing"
+    fi
+}
 
 run_kani_crate() {
     name=$1
     manifest=$2
     expect_count=$3
     shift 3
+
+    if [ -n "$ONLY_LIST" ]; then
+        case ",$ONLY_LIST," in
+            *",$name,"*) SEEN_LIST="${SEEN_LIST:+$SEEN_LIST,}$name" ;;
+            *) return 0 ;;
+        esac
+    fi
+
+    MATCH_IDX=$((MATCH_IDX + 1))
+    if [ "$SHARD_TOTAL" -gt 0 ]; then
+        if [ "$(((MATCH_IDX - 1) % SHARD_TOTAL + 1))" -ne "$SHARD_IDX" ]; then
+            return 0
+        fi
+    fi
+
+    SELECTED_COUNT=$((SELECTED_COUNT + 1))
+    if [ "$LIST_ONLY" -eq 1 ]; then
+        printf '%s\n' "$name"
+        return 0
+    fi
 
     echo "== cargo kani: $name ($manifest)"
     log="$WORK/$name.log"
@@ -81,7 +247,9 @@ if [ "$RUN_VAAHANA" -eq 1 ]; then
         3 \
         -Z unstable-options --ignore-global-asm
 else
-    echo "== cargo kani: skipping vaahana-x86-sys (SKIP_VAAHANA=${SKIP_VAAHANA:-0}, VAAHANA_ROOT=${VAAHANA_ROOT:-unset})"
+    if [ "$LIST_ONLY" -eq 0 ]; then
+        echo "== cargo kani: skipping vaahana-x86-sys (SKIP_VAAHANA=${SKIP_VAAHANA:-0}, VAAHANA_ROOT=${VAAHANA_ROOT:-unset})"
+    fi
 fi
 
 run_kani_crate \
@@ -1078,5 +1246,17 @@ run_kani_crate \
     "$ROOT/fresco-split/Cargo.toml" \
     3 \
     --lib
+
+validate_only_seen
+if [ "$LIST_ONLY" -eq 1 ]; then
+    exit 0
+fi
+if [ "$FILTERED" -eq 1 ]; then
+    if [ "$SELECTED_COUNT" -eq 0 ]; then
+        echo "kani: 0 crates matched filters"
+        exit 0
+    fi
+    GATE_EXPECT=$((SELECTED_COUNT * 2))
+fi
 
 gate_end

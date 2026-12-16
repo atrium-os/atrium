@@ -2,7 +2,7 @@
 # Run Miri undefined-behavior checks across pure-Rust and unsafe/FFI test suites.
 #
 # Usage:
-#   sh scripts/miri-check.sh
+#   sh scripts/miri-check.sh [--only crate1,crate2] [--shard K/N] [--changed-from REF] [--list]
 #
 # Notes:
 #   - Root .cargo/config.toml sets build.build-dir and [unstable] build-std,
@@ -25,6 +25,121 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
 . "$SCRIPT_DIR/lib/gate.sh"
 
+ONLY_LIST=""
+SHARD_IDX=0
+SHARD_TOTAL=0
+CHANGED_FROM=""
+LIST_ONLY=0
+FILTERED=0
+
+miri_usage() {
+    cat <<'EOF'
+Usage: sh scripts/miri-check.sh [OPTIONS]
+
+Options:
+  --only LIST           Comma-separated suite names to run (repeatable)
+  --shard K/N           Run deterministic round-robin shard K of N (1 <= K <= N)
+  --changed-from REF    Select suites affected since git ref REF (via verif-select.py)
+  --list                Print selected suite names without running Miri
+  -h, --help            Show this help message
+EOF
+}
+
+append_only_list() {
+    [ -n "$1" ] || gate_abort "--only requires a non-empty comma-separated list"
+    ONLY_LIST="${ONLY_LIST:+$ONLY_LIST,}$1"
+}
+
+parse_shard_spec() {
+    case "$1" in
+        */*)
+            k=${1%%/*}
+            n=${1#*/}
+            ;;
+        *) gate_abort "invalid --shard spec: $1 (expected K/N)" ;;
+    esac
+    case "$k" in
+        ''|*[!0-9]*) gate_abort "invalid --shard index: $1" ;;
+    esac
+    case "$n" in
+        ''|*[!0-9]*) gate_abort "invalid --shard total: $1" ;;
+    esac
+    if [ "$n" -lt 1 ] || [ "$k" -lt 1 ] || [ "$k" -gt "$n" ]; then
+        gate_abort "invalid --shard bounds: $1 (expected 1 <= K <= N)"
+    fi
+    SHARD_IDX=$k
+    SHARD_TOTAL=$n
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --only)
+            [ "$#" -ge 2 ] || gate_abort "--only requires an argument"
+            append_only_list "$2"
+            shift 2
+            ;;
+        --only=*)
+            append_only_list "${1#*=}"
+            shift
+            ;;
+        --shard)
+            [ "$#" -ge 2 ] || gate_abort "--shard requires an argument"
+            parse_shard_spec "$2"
+            shift 2
+            ;;
+        --shard=*)
+            parse_shard_spec "${1#*=}"
+            shift
+            ;;
+        --changed-from)
+            [ "$#" -ge 2 ] || gate_abort "--changed-from requires an argument"
+            CHANGED_FROM=$2
+            shift 2
+            ;;
+        --changed-from=*)
+            CHANGED_FROM=${1#*=}
+            shift
+            ;;
+        --list)
+            LIST_ONLY=1
+            shift
+            ;;
+        -h|--help)
+            miri_usage
+            exit 0
+            ;;
+        *)
+            gate_abort "unknown argument: $1"
+            ;;
+    esac
+done
+
+if [ -n "$CHANGED_FROM" ]; then
+    command -v python3 >/dev/null 2>&1 || gate_abort "python3 not found for --changed-from"
+    sel_out=$(python3 "$SCRIPT_DIR/verif-select.py" --tool miri --changed-from "$CHANGED_FROM" --format csv) || gate_abort "verif-select.py failed"
+    case "$sel_out" in
+        NONE)
+            if [ -z "$ONLY_LIST" ]; then
+                echo "miri: 0 suites affected by changes since $CHANGED_FROM"
+                exit 0
+            fi
+            ;;
+        ALL)
+            ;;
+        *)
+            append_only_list "$sel_out"
+            ;;
+    esac
+fi
+
+if [ -n "$ONLY_LIST" ] || [ "$SHARD_TOTAL" -gt 0 ]; then
+    FILTERED=1
+fi
+
+MATCH_IDX=0
+SELECTED_COUNT=0
+SEEN_LIST=""
+
 if [ -z "${MIRI_SYSROOT:-}" ]; then
     case "$(uname -s)" in
         Darwin) MIRI_SYSROOT="$HOME/Library/Caches/org.rust-lang.miri" ;;
@@ -33,29 +148,56 @@ if [ -z "${MIRI_SYSROOT:-}" ]; then
 fi
 export MIRI_SYSROOT
 
-WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
-trap 'rm -rf "$WORK_TMP"' EXIT
-mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
+WORK_TMP=""
+cleanup_miri_tmp() {
+    if [ -n "$WORK_TMP" ]; then
+        rm -rf "$WORK_TMP"
+    fi
+}
+trap cleanup_miri_tmp EXIT
 
 gate_begin miri 190
 
-if ! command -v cargo >/dev/null 2>&1; then
-    gate_abort "cargo not found in PATH"
-fi
-if ! command -v rustup >/dev/null 2>&1; then
-    gate_abort "rustup not found in PATH"
-fi
-if ! rustup +nightly component list --installed 2>/dev/null | grep -q '^miri'; then
-    gate_abort "miri component missing on nightly toolchain (run: rustup component add miri --toolchain nightly)"
-fi
+if [ "$LIST_ONLY" -eq 0 ]; then
+    WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
+    mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-if [ ! -d "$MIRI_SYSROOT" ]; then
-    echo "== Building Miri sysroot at $MIRI_SYSROOT =="
-    if ! (cd /tmp && cargo +nightly miri setup) >"$WORK_TMP/miri-setup.log" 2>&1; then
-        tail -n 30 "$WORK_TMP/miri-setup.log" || true
-        gate_abort "cargo +nightly miri setup failed"
+    if ! command -v cargo >/dev/null 2>&1; then
+        gate_abort "cargo not found in PATH"
+    fi
+    if ! command -v rustup >/dev/null 2>&1; then
+        gate_abort "rustup not found in PATH"
+    fi
+    if ! rustup +nightly component list --installed 2>/dev/null | grep -q '^miri'; then
+        gate_abort "miri component missing on nightly toolchain (run: rustup component add miri --toolchain nightly)"
+    fi
+
+    if [ ! -d "$MIRI_SYSROOT" ]; then
+        echo "== Building Miri sysroot at $MIRI_SYSROOT =="
+        if ! (cd /tmp && cargo +nightly miri setup) >"$WORK_TMP/miri-setup.log" 2>&1; then
+            tail -n 30 "$WORK_TMP/miri-setup.log" || true
+            gate_abort "cargo +nightly miri setup failed"
+        fi
     fi
 fi
+
+validate_only_seen() {
+    [ -n "$ONLY_LIST" ] || return 0
+    rem="$ONLY_LIST,"
+    missing=""
+    while [ -n "$rem" ]; do
+        tok=${rem%%,*}
+        rem=${rem#*,}
+        [ -n "$tok" ] || continue
+        case ",$SEEN_LIST," in
+            *",$tok,"*) ;;
+            *) missing="${missing:+$missing, }$tok" ;;
+        esac
+    done
+    if [ -n "$missing" ]; then
+        gate_abort "unknown suite(s) in --only: $missing"
+    fi
+}
 
 # run_miri_crate NAME WORKDIR MIRIFLAGS_VAL [CARGO_MIRI_TEST_ARGS...]
 run_miri_crate() {
@@ -63,6 +205,26 @@ run_miri_crate() {
     workdir=$2
     miriflags_val=$3
     shift 3
+
+    if [ -n "$ONLY_LIST" ]; then
+        case ",$ONLY_LIST," in
+            *",$name,"*) SEEN_LIST="${SEEN_LIST:+$SEEN_LIST,}$name" ;;
+            *) return 0 ;;
+        esac
+    fi
+
+    MATCH_IDX=$((MATCH_IDX + 1))
+    if [ "$SHARD_TOTAL" -gt 0 ]; then
+        if [ "$(((MATCH_IDX - 1) % SHARD_TOTAL + 1))" -ne "$SHARD_IDX" ]; then
+            return 0
+        fi
+    fi
+
+    SELECTED_COUNT=$((SELECTED_COUNT + 1))
+    if [ "$LIST_ONLY" -eq 1 ]; then
+        printf '%s\n' "$name"
+        return 0
+    fi
 
     slug=$(printf '%s' "$name" | tr -cs 'A-Za-z0-9._-' '_')
     log_file="$WORK_TMP/$slug.log"
@@ -1044,5 +1206,17 @@ run_miri_crate "fresco-split" "$REPO_ROOT/fresco-split" "" \
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
 # crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`
 # currently blocks Miri compilation on the pre-1.97 `nightly` toolchain.
+
+validate_only_seen
+if [ "$LIST_ONLY" -eq 1 ]; then
+    exit 0
+fi
+if [ "$FILTERED" -eq 1 ]; then
+    if [ "$SELECTED_COUNT" -eq 0 ]; then
+        echo "miri: 0 suites matched filters"
+        exit 0
+    fi
+    GATE_EXPECT=$SELECTED_COUNT
+fi
 
 gate_end

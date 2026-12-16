@@ -217,13 +217,21 @@ pub fn extract_cdm(deb: &[u8]) -> Result<Extracted, Error> {
     })
 }
 
+/// Validates a dotted numeric version (`1..=32` bytes, non-empty ASCII digit segments; never `.` or `..`).
+pub(crate) fn is_valid_manifest_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 32
+        && v.split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The `"version"` of a CDM manifest (`manifest.json`), if it has a sane one.
 pub fn manifest_version(manifest: &[u8]) -> Option<String> {
     let s = std::str::from_utf8(manifest).ok()?;
     let at = s.find("\"version\"")? + 9;
     let rest = s[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
     let v = &rest[..rest.find('"')?];
-    (!v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_digit() || c == '.')).then(|| v.to_string())
+    is_valid_manifest_version(v).then(|| v.to_string())
 }
 
 /// Compare dotted versions numerically.

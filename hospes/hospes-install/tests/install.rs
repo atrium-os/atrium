@@ -120,7 +120,20 @@ fn a_real_chrome_package_if_given() {
 #[test]
 fn manifest_versions() {
     assert_eq!(manifest_version(br#"{"version": "4.10.3112.0"}"#).as_deref(), Some("4.10.3112.0"));
-    assert_eq!(manifest_version(br#"{"version":"../x"}"#), None);
+    assert_eq!(manifest_version(br#"{"version": "1"}"#).as_deref(), Some("1"));
+    for bad in [
+        br#"{"version":""}"#.as_slice(),
+        br#"{"version":"."}"#.as_slice(),
+        br#"{"version":".."}"#.as_slice(),
+        br#"{"version":"..."}"#.as_slice(),
+        br#"{"version":".1"}"#.as_slice(),
+        br#"{"version":"1."}"#.as_slice(),
+        br#"{"version":"1..2"}"#.as_slice(),
+        br#"{"version":"../x"}"#.as_slice(),
+        br#"{"version":"012345678901234567890123456789012"}"#.as_slice(),
+    ] {
+        assert_eq!(manifest_version(bad), None, "{}", String::from_utf8_lossy(bad));
+    }
     assert!(version_cmp("4.10.3112.0", "4.10.999.9").is_gt());
 }
 
