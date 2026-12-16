@@ -12,10 +12,10 @@ VAAHANA_ROOT="${VAAHANA_ROOT:-$(cd "$ROOT/../vaahana" 2>/dev/null && pwd || true
 . "$ROOT/scripts/lib/gate.sh"
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 330
+    gate_begin kani 332
 else
     RUN_VAAHANA=1
-    gate_begin kani 332
+    gate_begin kani 334
 fi
 
 if ! command -v cargo-kani >/dev/null 2>&1; then
@@ -976,5 +976,11 @@ run_kani_crate \
     "$ROOT/portcullis/Cargo.toml" \
     3 \
     -p fabrica --lib
+
+run_kani_crate \
+    "peregrinus-launch" \
+    "$ROOT/peregrinus/peregrinus-launch/Cargo.toml" \
+    3 \
+    --lib
 
 gate_end

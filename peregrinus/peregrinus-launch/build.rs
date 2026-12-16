@@ -4,6 +4,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PEREGRINUS_LIB_DIR");
     println!("cargo:rerun-if-changed=build.rs");
 
+    if std::env::var_os("CARGO_CFG_KANI").is_some()
+        || std::env::var_os("CARGO_CFG_MIRI").is_some()
+    {
+        return;
+    }
+
     let target = std::env::var("TARGET").unwrap_or_default();
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_owned());
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

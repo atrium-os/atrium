@@ -37,7 +37,7 @@ WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
 trap 'rm -rf "$WORK_TMP"' EXIT
 mkdir -p "$WORK_TMP" /tmp/atrium-build-miri
 
-gate_begin miri 173
+gate_begin miri 174
 
 if ! command -v cargo >/dev/null 2>&1; then
     gate_abort "cargo not found in PATH"
@@ -939,6 +939,10 @@ run_miri_crate "fabrica" "$REPO_ROOT/portcullis" "" \
     --skip fleet::tests::stage_file_excl \
     --skip fleet::tests::deterministic_tar_gz \
     --skip rebuild::tests::
+
+# 174. peregrinus-launch (--lib): fail-closed FFI exit-code mapping and bounded CArgv validation.
+run_miri_crate "peregrinus-launch" "$REPO_ROOT/peregrinus/peregrinus-launch" "" \
+    --lib
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
 # crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`
