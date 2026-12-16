@@ -156,7 +156,7 @@ cleanup_miri_tmp() {
 }
 trap cleanup_miri_tmp EXIT
 
-gate_begin miri 190
+gate_begin miri 206
 
 if [ "$LIST_ONLY" -eq 0 ]; then
     WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
@@ -1201,6 +1201,88 @@ run_miri_crate "atrium-gpu-rs" "$REPO_ROOT/atrium-gpu-rs" "" \
 
 # 190. fresco-split (--lib): overflow-safe frame/pixel slot byte sizes and OUTPUT_IMPORT stride/cap validation.
 run_miri_crate "fresco-split" "$REPO_ROOT/fresco-split" "" \
+    --lib
+
+# 191. officina-pict (--lib): checked WMF/EMF u16/u32 reads, DIB stride/byte bounds, and render dim guards.
+run_miri_crate "officina-pict" "$REPO_ROOT/officina-pict" "" \
+    --lib
+
+# 192. officina-draw (--lib): finite chart box bounds, safe series palette indexing, and bounded legend/bin counts (skips 1M-point benchmark).
+run_miri_crate "officina-draw" "$REPO_ROOT/officina-draw" "" \
+    --lib -- \
+    --skip a_million_points_stay_a_few_hundred_shapes
+
+# 193. officina-shapes (--lib): i128 adjust scaling without overflow and finite preset coordinate clamping (skips full 187-preset table build).
+run_miri_crate "officina-shapes" "$REPO_ROOT/officina-shapes" "" \
+    --lib -- \
+    --skip presets::tests::
+
+# 194. officina-spell (--lib): bounded COMPOUNDMIN, checked compound slicing range, and u32 token spans (skips SCOWL en_US.dic / exhaustive edit-2 suggest tests).
+run_miri_crate "officina-spell" "$REPO_ROOT/officina-spell" "" \
+    --lib -- \
+    --skip english_words_check \
+    --skip suggestions \
+    --skip words_in_text \
+    --skip hostile_files_load_or_fail_cleanly
+
+# 195. officina-grid (--lib): underflow-safe Rect spans, saturating cell counts, and bounded byte A1 col/row parsing (fast subset).
+run_miri_crate "officina-grid" "$REPO_ROOT/officina-grid" "" \
+    --lib -- \
+    addr::w18_tests \
+    axis_ids:: \
+    column::tests::sizes
+
+# 196. folium-render (--lib): checked RGBA buffer sizes, alpha-mask compatibility, and div-zero-safe downsample dims.
+run_miri_crate "folium-render" "$REPO_ROOT/folium-render" "" \
+    --lib
+
+# 197. atrium-pdf (--lib): finite zoom scale quantization, bounded viewport tile grid, and total-order tile sorting (skips simd-adler32 compressed export tests).
+run_miri_crate "atrium-pdf" "$REPO_ROOT/atrium-pdf" "" \
+    --lib -- \
+    tile_cache_keeps_budget \
+    layout_fits_and_finds_pages \
+    w18_tests
+
+# 198. atrium-rdna4-cmd (--lib): validated PM4 type-3 headers, div-zero/oversize-safe NOP padding, and VA-overflow-safe DMA chunking.
+run_miri_crate "atrium-rdna4-cmd" "$REPO_ROOT/atrium-rdna4-cmd" "" \
+    --lib
+
+# 199. atrium-spv-frontend (--lib): aligned SPIR-V header/step walking and checked inlining budgets.
+run_miri_crate "atrium-spv-frontend" "$REPO_ROOT/atrium-spv-frontend" "" \
+    --lib
+
+# 200. atrium-rdna4-compiler (--lib): bounded branch patch sites/offsets and overflow-safe DS address offsets (fast asm + coalesce subset).
+run_miri_crate "atrium-rdna4-compiler" "$REPO_ROOT/atrium-rdna4-compiler" "" \
+    --lib -- \
+    asm::w18_tests \
+    coalesce::tests::
+
+# 201. atrium-spv-runtime (--lib): unaligned texel load/store safety, i64 wrap math for n<=0/MAX, and checked table/texel bounds (skips Miri fn-ptr-int & powi jitter tests).
+run_miri_crate "atrium-spv-runtime" "$REPO_ROOT/atrium-spv-runtime" "" \
+    --lib -- \
+    --skip descriptor_table_layout_round_trips \
+    --skip image_table_builder_round_trips \
+    --skip ssbo_table_header_populates_sink_and_num_workgroups_helper \
+    --skip f32_to_f16_special_cases
+
+# 202. atrium-rdna4-rt (--lib): 1024-bit BVH node bit-span guards and power-of-two SBT alignment without overflow.
+run_miri_crate "atrium-rdna4-rt" "$REPO_ROOT/atrium-rdna4-rt" "" \
+    --lib
+
+# 203. fresco-text (--lib): positive finite font scale, checked shelf packing, and u16 glyph-quad index bounds.
+run_miri_crate "fresco-text" "$REPO_ROOT/fresco-text" "" \
+    --lib
+
+# 204. pergola-gamepad (--lib): nonfinite and dz>=1.0 deadzone guards plus clamped axis normalization.
+run_miri_crate "pergola-gamepad" "$REPO_ROOT/pergola-gamepad" "" \
+    --lib
+
+# 205. fresco-client (--lib): bounded UI scale sanitization and clamped MonoAtlas subrects.
+run_miri_crate "fresco-client" "$REPO_ROOT/fresco-client" "" \
+    --lib
+
+# 206. atrium-workspaces (--lib): workspace name & RFC-1123 host byte validation plus finite row layout coordinates.
+run_miri_crate "atrium-workspaces" "$REPO_ROOT/atrium-workspaces" "" \
     --lib
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful

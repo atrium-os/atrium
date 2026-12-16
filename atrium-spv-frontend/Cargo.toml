@@ -16,3 +16,6 @@ rspirv        = "0.13"
 [dev-dependencies]
 # Differential testing via the interpreter oracle.
 atrium-spv-tests = { path = "../atrium-spv-tests" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

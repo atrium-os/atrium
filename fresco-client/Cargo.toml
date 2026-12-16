@@ -16,3 +16,6 @@ fresco-protocol = { path = "../fresco-protocol" }
 fresco-text     = { path = "../fresco-text" }
 serde           = { version = "1", features = ["derive"] }
 log             = "0.4"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

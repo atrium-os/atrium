@@ -17,3 +17,6 @@ atrium-rdna4-isa = { path = "../atrium-rdna4-isa" }
 atrium-spv-ir = { path = "../atrium-spv-ir" }
 atrium-spv-frontend = { path = "../atrium-spv-frontend" }
 rspirv = "0.13"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

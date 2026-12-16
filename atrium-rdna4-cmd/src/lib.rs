@@ -87,6 +87,32 @@ pub struct Blob {
     compute: bool,
 }
 
+#[inline]
+pub(crate) fn checked_type3_header(compute: bool, opcode: u32, body: usize) -> Option<u32> {
+    if !(1..=0x3fff).contains(&body) || opcode > 0xff {
+        return None;
+    }
+    Some((3 << 30) | (((body as u32) - 1) << 16) | (opcode << 8) | if compute { 1 << 1 } else { 0 })
+}
+
+#[inline]
+pub(crate) fn checked_pad_chunk(len: usize, align: usize) -> usize {
+    if align <= 1 {
+        return 0;
+    }
+    let rem = len % align;
+    if rem == 0 {
+        0
+    } else {
+        (align - rem).min(0x4000)
+    }
+}
+
+#[inline]
+pub(crate) fn checked_dma_advance(va: u64, chunk: u64) -> Option<u64> {
+    va.checked_add(chunk)
+}
+
 impl Blob {
     /// A blob for a compute queue (sets the PM4 shader-type bit).
     pub fn compute() -> Self {
@@ -100,8 +126,7 @@ impl Blob {
 
     /// Type-3 header for `opcode` with `body` dwords following.
     pub fn header(&self, opcode: u32, body: usize) -> u32 {
-        assert!((1..=0x3fff).contains(&body));
-        (3 << 30) | (((body as u32) - 1) << 16) | (opcode << 8) | if self.compute { 1 << 1 } else { 0 }
+        checked_type3_header(self.compute, opcode, body).expect("valid PM4 type-3 header")
     }
 
     /// Append a packet.
@@ -123,8 +148,11 @@ impl Blob {
 
     /// Pad with NOPs to a multiple of `align` dwords (IBs are padded to 8).
     pub fn pad(&mut self, align: usize) -> &mut Self {
-        while self.dw.len() % align != 0 {
-            let left = align - self.dw.len() % align;
+        loop {
+            let left = checked_pad_chunk(self.dw.len(), align);
+            if left == 0 {
+                break;
+            }
             if left == 1 {
                 self.dw.push(0xffff_1000); // type-2 style filler the CP skips
             } else {
@@ -297,8 +325,11 @@ impl Blob {
                     chunk as u32,
                 ],
             );
-            src += chunk;
-            dst += chunk;
+            let (Some(next_src), Some(next_dst)) = (checked_dma_advance(src, chunk), checked_dma_advance(dst, chunk)) else {
+                break;
+            };
+            src = next_src;
+            dst = next_dst;
             bytes -= chunk;
         }
         self
@@ -325,7 +356,10 @@ impl Blob {
                     chunk as u32,
                 ],
             );
-            dst += chunk;
+            let Some(next_dst) = checked_dma_advance(dst, chunk) else {
+                break;
+            };
+            dst = next_dst;
             bytes -= chunk;
         }
         self
@@ -624,4 +658,73 @@ pub fn dispatch_indirect(b: &mut Blob, d: &IndirectDispatch) -> Result<(), &'sta
         b.packet(op::DISPATCH_INDIRECT, &[0, initiator]);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn pad_and_dma_and_header_reject_degenerate_inputs_without_panic() {
+        assert_eq!(checked_type3_header(false, 0x100, 1), None);
+        assert_eq!(checked_type3_header(false, op::NOP, 0), None);
+        assert_eq!(checked_type3_header(true, op::NOP, 0x4000), None);
+        assert!(checked_type3_header(true, op::NOP, 1).is_some());
+
+        let mut b = Blob::compute();
+        b.pad(0);
+        assert_eq!(b.dw.len(), 0);
+        b.dw.push(1);
+        b.pad(8);
+        assert_eq!(b.dw.len(), 8);
+
+        let mut dma = Blob::compute();
+        dma.dma_copy(u64::MAX - 4, u64::MAX - 4, 16);
+        assert!(!dma.dw.is_empty());
+        assert_eq!(checked_dma_advance(u64::MAX, 1), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn checked_type3_header_respects_pm4_bounds() {
+        let compute: bool = kani::any();
+        let opcode: u32 = kani::any();
+        let body: usize = kani::any();
+        if let Some(h) = checked_type3_header(compute, opcode, body) {
+            assert!((1..=0x3fff).contains(&body));
+            assert!(opcode <= 0xff);
+            assert_eq!(h >> 30, 3);
+        } else {
+            assert!(body == 0 || body > 0x3fff || opcode > 0xff);
+        }
+    }
+
+    #[kani::proof]
+    fn checked_pad_chunk_bounded_and_div_safe() {
+        let len: usize = kani::any();
+        assert_eq!(checked_pad_chunk(len, 0), 0);
+        assert_eq!(checked_pad_chunk(len, 1), 0);
+        let c8 = checked_pad_chunk(len, 8);
+        assert!(c8 < 8);
+        assert!((c8 == 0) == (len % 8 == 0));
+        let cbig = checked_pad_chunk(len, 0x8000);
+        assert!(cbig <= 0x4000);
+        assert!((cbig == 0) == (len % 0x8000 == 0));
+    }
+
+    #[kani::proof]
+    fn checked_dma_advance_no_wrap() {
+        let va: u64 = kani::any();
+        let chunk: u64 = kani::any();
+        if let Some(next) = checked_dma_advance(va, chunk) {
+            assert!(next >= va);
+            assert_eq!(next - va, chunk);
+        } else {
+            assert!(va > u64::MAX - chunk);
+        }
+    }
 }

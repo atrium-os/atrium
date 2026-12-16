@@ -18,6 +18,27 @@ pub const MAX_WORD: usize = 100;
 /// Most suggestions.
 pub const MAX_SUGGESTIONS: usize = 8;
 
+#[inline]
+pub(crate) fn clamp_compound_min(parsed: usize) -> usize {
+    parsed.clamp(1, MAX_WORD)
+}
+
+#[inline]
+pub(crate) fn checked_compound_range(at: usize, min_len: usize, bounds_len: usize) -> std::ops::Range<usize> {
+    match at.checked_add(min_len) {
+        Some(start) if start < bounds_len && at < bounds_len => start..bounds_len,
+        _ => bounds_len..bounds_len,
+    }
+}
+
+#[inline]
+pub(crate) fn checked_span_u32(s: usize, e: usize, max_len: usize) -> Option<(u32, u32)> {
+    if s >= e || e > max_len {
+        return None;
+    }
+    Some((u32::try_from(s).ok()?, u32::try_from(e).ok()?))
+}
+
 type Flag = u32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,7 +230,7 @@ impl Dictionary {
                 "NEEDAFFIX" => d.needaffix = one(mode),
                 "ONLYINCOMPOUND" => d.onlyincompound = one(mode),
                 "KEEPCASE" => d.keepcase = one(mode),
-                "COMPOUNDMIN" => d.compound_min = args.first().and_then(|a| a.parse().ok()).unwrap_or(3).max(1),
+                "COMPOUNDMIN" => d.compound_min = clamp_compound_min(args.first().and_then(|a| a.parse().ok()).unwrap_or(3)),
                 // Count lines ("REP 91").
                 "REP" | "ICONV" | "COMPOUNDRULE" if args.len() == 1 && args[0].parse::<usize>().is_ok() => {}
                 "REP" if args.len() >= 2 => d.rep.push((args[0].replace('_', " "), args[1].replace('_', " "))),
@@ -409,7 +430,7 @@ impl Dictionary {
         if (q == '*' || q == '?') && self.rule_at(w, bounds, at, &rule[1..], parts, depth + 1) {
             return true;
         }
-        for end in at + self.compound_min..bounds.len() {
+        for end in checked_compound_range(at, self.compound_min, bounds.len()) {
             let piece = &w[bounds[at]..bounds[end]];
             let fits = self.words.get(piece).is_some_and(|v| v.iter().any(|fl| fl.contains(&flag)));
             if !fits {
@@ -772,7 +793,9 @@ pub fn words(text: &str) -> Vec<(u32, u32)> {
                 if !has_alpha || (has_digit && !p.chars().next().is_some_and(|c| c.is_ascii_digit())) {
                     continue;
                 }
-                out.push((s as u32, e as u32));
+                if let Some(span) = checked_span_u32(s, e, n) {
+                    out.push(span);
+                }
             }
         }
         i = j;
@@ -867,5 +890,71 @@ mod tests {
         assert!(d.check("cats"));
         let d = Dictionary::load("FLAG num\nSFX 7 Y 1\nSFX 7 0 s .", "1\ncat/7,9").unwrap();
         assert!(d.check("cats"));
+    }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn huge_compound_min_does_not_overflow_or_panic() {
+        let aff = "COMPOUNDMIN 18446744073709551615\nCOMPOUNDRULE 1\nCOMPOUNDRULE AB\n";
+        let dic = "2\nfoo/A\nbar/B\n";
+        let d = Dictionary::load(aff, dic).unwrap();
+        assert!(d.compound_min <= MAX_WORD);
+        assert!(!d.check("foobar"));
+        assert!(checked_compound_range(1, usize::MAX, 5).is_empty());
+        assert_eq!(checked_span_u32(1, 1, 5), None);
+        assert_eq!(checked_span_u32(1, 6, 5), None);
+        assert_eq!(checked_span_u32(1, 4, 5), Some((1, 4)));
+
+        let small = Dictionary::load("SET UTF-8\nTRY esianrtolcdu\nSFX S Y 1\nSFX S 0 s .\n", "2\ncat/S\ndog/S\n").unwrap();
+        let sp = Speller::new(small);
+        assert!(sp.check("cats"));
+        let bad = sp.misspelled("The cats and dgo run.");
+        assert_eq!(bad.len(), 4);
+        assert!(!words("See https://example.com or cats!").is_empty());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn clamp_compound_min_always_within_bounds() {
+        let raw: usize = kani::any();
+        let clamped = clamp_compound_min(raw);
+        assert!((1..=MAX_WORD).contains(&clamped));
+    }
+
+    #[kani::proof]
+    fn checked_compound_range_never_overflows_or_exceeds_bounds() {
+        let at: usize = kani::any();
+        let min_len: usize = kani::any();
+        let bounds_len: usize = kani::any();
+        let r = checked_compound_range(at, min_len, bounds_len);
+        assert!(r.start <= r.end);
+        assert!(r.end <= bounds_len);
+        if !r.is_empty() {
+            assert!(at <= r.start);
+            if min_len > 0 {
+                assert!(at < r.start);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn checked_span_u32_valid_ordering_and_bounds() {
+        let s: usize = kani::any();
+        let e: usize = kani::any();
+        let max_len: usize = kani::any();
+        if let Some((su, eu)) = checked_span_u32(s, e, max_len) {
+            assert!((su as usize) < (eu as usize));
+            assert!((eu as usize) <= max_len);
+        } else {
+            assert!(s >= e || e > max_len || s > u32::MAX as usize || e > u32::MAX as usize);
+        }
     }
 }

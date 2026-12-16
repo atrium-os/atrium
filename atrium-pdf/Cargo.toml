@@ -27,3 +27,6 @@ folium-render = { path = "../folium-render" }
 
 [profile.release]
 debug = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

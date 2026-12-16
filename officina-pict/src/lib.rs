@@ -61,16 +61,28 @@ impl Kind {
 }
 
 pub(crate) fn u16_at(b: &[u8], i: usize) -> u16 {
-    b.get(i..i + 2).map_or(0, |s| u16::from_le_bytes([s[0], s[1]]))
+    let Some(end) = i.checked_add(2) else { return 0 };
+    b.get(i..end).map_or(0, |s| u16::from_le_bytes([s[0], s[1]]))
 }
 pub(crate) fn i16_at(b: &[u8], i: usize) -> i16 {
     u16_at(b, i) as i16
 }
 pub(crate) fn u32_at(b: &[u8], i: usize) -> u32 {
-    b.get(i..i + 4).map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    let Some(end) = i.checked_add(4) else { return 0 };
+    b.get(i..end).map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 pub(crate) fn i32_at(b: &[u8], i: usize) -> i32 {
     u32_at(b, i) as i32
+}
+
+/// Checks requested raster dimensions against non-zero, [`MAX_SIDE`], and [`MAX_PIXELS`] caps.
+#[allow(dead_code)]
+pub(crate) fn valid_render_dims(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_SIDE
+        && height <= MAX_SIDE
+        && u64::from(width) * u64::from(height) <= MAX_PIXELS
 }
 
 /// The WMF placeable header's key.
@@ -276,7 +288,7 @@ pub fn render(b: &[u8], width: u32, height: u32) -> Option<Rgba> {
             Some(Rgba { width: d.width, height: d.height, data: d.rgba })
         }
         k => {
-            if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || width as u64 * height as u64 > MAX_PIXELS {
+            if !valid_render_dims(width, height) {
                 return None;
             }
             let pix = match k {
@@ -285,5 +297,73 @@ pub fn render(b: &[u8], width: u32, height: u32) -> Option<Rgba> {
             };
             Some(gdi::to_rgba(pix))
         }
+    }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn dib_stride_rgba_and_render_dim_bounds() {
+        assert_eq!(u16_at(&[1, 2], usize::MAX), 0);
+        assert_eq!(u32_at(&[1, 2, 3, 4], usize::MAX), 0);
+
+        assert_eq!(dib::checked_dib_stride_and_bytes(0, 1, 24), None);
+        assert_eq!(dib::checked_dib_stride_and_bytes(1, 1, 3), None);
+        assert_eq!(dib::checked_dib_stride_and_bytes(i32::MAX as u32, i32::MAX as u32, 32), None);
+        assert_eq!(dib::checked_dib_stride_and_bytes(3, 2, 1), Some((4, 8)));
+
+        assert_eq!(dib::checked_rgba_bytes(0, 10), None);
+        assert_eq!(dib::checked_rgba_bytes(65535, 65535), None);
+        assert_eq!(dib::checked_rgba_bytes(4, 3), Some(48));
+
+        assert!(valid_render_dims(1, 1));
+        assert!(!valid_render_dims(0, 1));
+        assert!(!valid_render_dims(MAX_SIDE, MAX_SIDE)); // 8192*8192 = 64M > 32M
+        assert!(valid_render_dims(MAX_SIDE, 4096));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_checked_dib_stride_and_bytes_overflow_safe() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let bpp: u16 = kani::any();
+        kani::assume((w <= 16_384 || w == u32::MAX) && (h <= 16_384 || h == u32::MAX));
+        kani::assume(bpp == 0 || bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32);
+        if let Some((stride, total)) = dib::checked_dib_stride_and_bytes(w, h, bpp) {
+            assert!(w > 0 && h > 0);
+            assert!(u64::from(w) * u64::from(h) <= dib::MAX_DIB_PIXELS);
+            assert_eq!(stride % 4, 0);
+            assert_eq!(total, stride * (h as usize));
+        }
+    }
+
+    #[kani::proof]
+    fn prove_checked_rgba_bytes_exact_within_cap() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        kani::assume((w <= 16_384 || w == u32::MAX) && (h <= 16_384 || h == u32::MAX));
+        if let Some(bytes) = dib::checked_rgba_bytes(w, h) {
+            assert!(w > 0 && h > 0);
+            assert!(u64::from(w) * u64::from(h) <= dib::MAX_DIB_PIXELS);
+            assert_eq!(bytes, (w as usize) * (h as usize) * 4);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_valid_render_dims_enforces_side_and_pixel_cap() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let ok = valid_render_dims(w, h);
+        assert_eq!(
+            ok,
+            w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && u64::from(w) * u64::from(h) <= MAX_PIXELS
+        );
     }
 }

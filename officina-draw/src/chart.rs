@@ -63,6 +63,42 @@ const PAD: f32 = 8.0;
 const TITLE: f32 = 14.0;
 const LABEL: f32 = 10.0;
 
+#[inline]
+pub(crate) fn valid_chart_box(w: f32, h: f32) -> bool {
+    w.is_finite() && h.is_finite() && w >= 2.0 * PAD && h >= 2.0 * PAD
+}
+
+#[inline]
+pub(crate) fn series_color(series: &[Rgba], idx: usize, fallback: Rgba) -> Rgba {
+    if series.is_empty() {
+        fallback
+    } else {
+        series[idx % series.len()]
+    }
+}
+
+#[inline]
+pub(crate) fn legend_row_cap(avail_h: f32, line_h: f32, entries_len: usize) -> usize {
+    if !avail_h.is_finite() || avail_h <= 0.0 || !line_h.is_finite() || line_h <= 0.0 {
+        return 0;
+    }
+    ((avail_h / line_h) as usize).min(entries_len)
+}
+
+#[inline]
+pub(crate) fn checked_bin_count(span: f64, width: f64) -> usize {
+    if span.is_finite() && span > 0.0 && width.is_finite() && width > 0.0 {
+        let ratio = (span / width).ceil();
+        if ratio.is_finite() {
+            (ratio as usize).clamp(1, 10_000)
+        } else {
+            10_000
+        }
+    } else {
+        1
+    }
+}
+
 /// Measures text: (text, size px) → width px.
 pub type Measure<'a> = &'a dyn Fn(&str, f32) -> f32;
 
@@ -70,10 +106,10 @@ pub type Measure<'a> = &'a dyn Fn(&str, f32) -> f32;
 /// `h` px with its origin at (0, 0).
 pub fn layout(ch: &Chart, data: &[SeriesData], title: Option<&str>, w: f32, h: f32, st: &Style, measure: Measure) -> Vec<Prim> {
     let mut out = vec![Prim::Rect { x: 0.0, y: 0.0, w, h, color: st.background }];
-    if w < 2.0 * PAD || h < 2.0 * PAD {
+    if !valid_chart_box(w, h) {
         return out;
     }
-    let color = |i: usize| st.series[i % st.series.len()];
+    let color = |i: usize| series_color(&st.series, i, st.axis);
     let mut area = (PAD, PAD, w - 2.0 * PAD, h - 2.0 * PAD);
     if let Some(t) = title.filter(|t| !t.is_empty()) {
         let t = fit(t, area.2, TITLE, measure);
@@ -137,7 +173,7 @@ fn legend(out: &mut Vec<Prim>, entries: &[(String, Rgba)], pos: LegendPos, a: (f
         LegendPos::Right | LegendPos::Left => {
             let tw = entries.iter().map(|(t, _)| measure(t, LABEL)).fold(0.0, f32::max).min(a.2 * 0.35);
             let lw = sw + 6.0 + tw;
-            let n = ((a.3 / line) as usize).min(entries.len());
+            let n = legend_row_cap(a.3, line, entries.len());
             let y0 = a.1 + (a.3 - n as f32 * line) / 2.0;
             let x0 = if pos == LegendPos::Right { a.0 + a.2 - lw } else { a.0 };
             for (i, (t, c)) in entries.iter().take(n).enumerate() {
@@ -198,7 +234,7 @@ fn pie(out: &mut Vec<Prim>, ch: &Chart, d: Option<&SeriesData>, a: (f32, f32, f3
         }
         pending = 0.0;
         if sweep > 0.0 {
-            out.push(Prim::Wedge { cx, cy, r_in, r_out: r, a0, a1: a0 + sweep, color: st.series[i % st.series.len()] });
+            out.push(Prim::Wedge { cx, cy, r_in, r_out: r, a0, a1: a0 + sweep, color: series_color(&st.series, i, st.axis) });
         }
         a0 += sweep;
     }
@@ -495,14 +531,14 @@ pub fn histogram_bins(d: &SeriesData) -> Vec<(String, f64)> {
     let n = v.len() as f64;
     let width = match d.look.bins {
         Some(Bins::Width(w)) => w,
-        Some(Bins::Count(k)) => (hi - lo) / k as f64,
+        Some(Bins::Count(k)) => if k == 0 { 0.0 } else { (hi - lo) / k as f64 },
         None => {
             let mean = v.iter().sum::<f64>() / n;
             let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0)).sqrt();
             3.5 * sd / n.cbrt()
         }
     };
-    let k = if hi > lo && width > 0.0 && width.is_finite() { (((hi - lo) / width).ceil() as usize).clamp(1, 10_000) } else { 1 };
+    let k = checked_bin_count(hi - lo, width);
     let width = if k == 1 && !(hi > lo) { 1.0 } else { width };
     let mut counts = vec![0.0; k];
     for &x in &v {
@@ -554,7 +590,7 @@ fn radar(out: &mut Vec<Prim>, data: &[SeriesData], a: (f32, f32, f32, f32), st: 
         out.push(Prim::Text { x, y, text: fit(cat, cw, LABEL, measure), size: LABEL, color: st.muted, align, bold: false });
     }
     for (si, d) in data.iter().enumerate() {
-        let col = st.series[si % st.series.len()];
+        let col = series_color(&st.series, si, st.axis);
         let mut ring: Vec<(f32, f32)> = d.vals.iter().take(n).enumerate().filter_map(|(i, v)| v.map(|v| at(i, v))).collect();
         if ring.len() >= 2 {
             ring.push(ring[0]);
@@ -770,7 +806,11 @@ fn axes(out: &mut Vec<Prim>, ch: &Chart, data: &[SeriesData], a: (f32, f32, f32,
     let line = |out: &mut Vec<Prim>, pts: Vec<(f32, f32)>, width: f32, color: Rgba| out.push(Prim::Line { pts, width, color });
     let mut equations: Vec<(String, Rgba)> = Vec::new();
     if water {
-        let colors = [st.series[0], st.series[1 % st.series.len()], st.series[2 % st.series.len()]];
+        let colors = [
+            series_color(&st.series, 0, st.axis),
+            series_color(&st.series, 1, st.axis),
+            series_color(&st.series, 2, st.axis),
+        ];
         let w = slot * 0.6;
         for (i, b) in water_bars.iter().enumerate().step_by(stride) {
             let Some((f, t)) = *b else { continue };
@@ -820,7 +860,7 @@ fn axes(out: &mut Vec<Prim>, ch: &Chart, data: &[SeriesData], a: (f32, f32, f32,
         return;
     }
     for (si, d) in data.iter().enumerate() {
-        let col = st.series[si % st.series.len()];
+        let col = series_color(&st.series, si, st.axis);
         let s2 = sec(d);
         let vp = |v: f64| vpos(s2, v);
         // Each drawn point: (category or x px, the value it shows, where on the value axis it sits).
@@ -1232,5 +1272,113 @@ mod tests {
         let vals = [Some(2.0), Some(4.0), Some(6.0)];
         assert_eq!(error_span(ErrorBars::Percent(50.0), 4.0, &vals), (2.0, 6.0));
         assert_eq!(error_span(ErrorBars::StdDev(1.0), 6.0, &vals), (2.0, 6.0));
+    }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+    use officina_grid::addr::Rect;
+    use officina_grid::charts::{Anchor, Series};
+
+    fn dummy_chart(kind: ChartKind) -> Chart {
+        let r = Rect { sheet: 0, r0: 0, c0: 0, r1: 0, c1: 0 };
+        Chart {
+            kind,
+            grouping: Grouping::Standard,
+            title: None,
+            series: vec![Series { name: None, cats: None, vals: r, kind: None, look: Default::default() }],
+            legend: Some(LegendPos::Right),
+            x_title: None,
+            y_title: None,
+            anchor: Anchor { sheet: 0, from: (0, 0, 0.0, 0.0), to: (1, 1, 0.0, 0.0) },
+            alt: None,
+        }
+    }
+
+    fn dummy_sd(kind: ChartKind, vals: Vec<Option<f64>>) -> SeriesData {
+        SeriesData {
+            name: "S1".into(),
+            kind,
+            cats: vec!["A".into()],
+            vals,
+            xs: Vec::new(),
+            sizes: Vec::new(),
+            look: Default::default(),
+        }
+    }
+
+    #[test]
+    fn empty_palette_and_nan_dimensions_do_not_panic() {
+        let st = Style { series: Vec::new(), ..Style::default() };
+        let ch = dummy_chart(ChartKind::Column);
+        let data = vec![dummy_sd(ChartKind::Column, vec![Some(1.0)])];
+        let out_nan = layout(&ch, &data, Some("T"), f32::NAN, 100.0, &st, &|t, s| t.len() as f32 * s * 0.5);
+        assert_eq!(out_nan.len(), 1);
+        let out_empty_pal = layout(&ch, &data, Some("T"), 300.0, 200.0, &st, &|t, s| t.len() as f32 * s * 0.5);
+        assert!(out_empty_pal.len() > 1);
+    }
+
+    #[test]
+    fn legend_and_bin_bounds_handle_degenerate_inputs() {
+        assert_eq!(legend_row_cap(-10.0, 16.0, 5), 0);
+        assert_eq!(legend_row_cap(f32::NAN, 16.0, 5), 0);
+        assert_eq!(legend_row_cap(40.0, 16.0, 5), 2);
+        assert_eq!(checked_bin_count(10.0, 0.0), 1);
+        assert_eq!(checked_bin_count(10.0, f64::NAN), 1);
+        assert_eq!(checked_bin_count(1e9, 0.001), 10_000);
+        let mut d = dummy_sd(ChartKind::Histogram, vec![Some(1.0), Some(5.0)]);
+        d.look.bins = Some(Bins::Count(0));
+        assert_eq!(histogram_bins(&d).len(), 1);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn valid_chart_box_rejects_nonfinite_and_small() {
+        let w: f32 = kani::any();
+        let h: f32 = kani::any();
+        let ok = valid_chart_box(w, h);
+        if ok {
+            assert!(w.is_finite() && h.is_finite() && w >= 2.0 * PAD && h >= 2.0 * PAD);
+        } else {
+            assert!(!w.is_finite() || !h.is_finite() || w < 2.0 * PAD || h < 2.0 * PAD);
+        }
+    }
+
+    #[kani::proof]
+    fn series_color_never_panics_for_any_slice_or_index() {
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let buf = [[0.1f32, 0.2, 0.3, 1.0]; 4];
+        let fallback = [0.0f32, 0.0, 0.0, 1.0];
+        let idx: usize = kani::any();
+        let c = series_color(&buf[..len], idx, fallback);
+        if len == 0 {
+            assert_eq!(c, fallback);
+        } else {
+            assert_eq!(c, buf[idx % len]);
+        }
+    }
+
+    #[kani::proof]
+    fn legend_and_bins_stay_bounded() {
+        let avail_h: f32 = kani::any();
+        let line_h: f32 = kani::any();
+        let max_len: usize = kani::any();
+        kani::assume(!line_h.is_finite() || line_h <= 0.0 || line_h >= 1.0);
+        kani::assume(!avail_h.is_finite() || avail_h <= 1.0e6);
+        let cap = legend_row_cap(avail_h, line_h, max_len);
+        assert!(cap <= max_len);
+
+        let span: f64 = kani::any();
+        let width: f64 = kani::any();
+        kani::assume(!width.is_finite() || width <= 0.0 || width >= 1.0e-3);
+        kani::assume(!span.is_finite() || span <= 1.0e6);
+        let bins = checked_bin_count(span, width);
+        assert!((1..=10_000).contains(&bins));
     }
 }

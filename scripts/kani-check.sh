@@ -131,10 +131,10 @@ SEEN_LIST=""
 
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 364
+    gate_begin kani 396
 else
     RUN_VAAHANA=1
-    gate_begin kani 366
+    gate_begin kani 398
 fi
 
 WORK=""
@@ -1244,6 +1244,102 @@ run_kani_crate \
 run_kani_crate \
     "fresco-split" \
     "$ROOT/fresco-split/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "officina-pict" \
+    "$ROOT/officina-pict/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "officina-draw" \
+    "$ROOT/officina-draw/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "officina-shapes" \
+    "$ROOT/officina-shapes/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "officina-spell" \
+    "$ROOT/officina-spell/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "officina-grid" \
+    "$ROOT/officina-grid/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "folium-render" \
+    "$ROOT/folium-render/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-pdf" \
+    "$ROOT/atrium-pdf/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-rdna4-cmd" \
+    "$ROOT/atrium-rdna4-cmd/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-spv-frontend" \
+    "$ROOT/atrium-spv-frontend/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-rdna4-compiler" \
+    "$ROOT/atrium-rdna4-compiler/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-spv-runtime" \
+    "$ROOT/atrium-spv-runtime/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-rdna4-rt" \
+    "$ROOT/atrium-rdna4-rt/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "fresco-text" \
+    "$ROOT/fresco-text/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "pergola-gamepad" \
+    "$ROOT/pergola-gamepad/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "fresco-client" \
+    "$ROOT/fresco-client/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-workspaces" \
+    "$ROOT/atrium-workspaces/Cargo.toml" \
     3 \
     --lib
 

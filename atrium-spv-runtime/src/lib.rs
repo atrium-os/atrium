@@ -406,13 +406,37 @@ pub const UNIFORMS_DESC_BASE: usize = 80;
 /// `samp_desc*`.
 pub const DESC_SLOT_BYTES: usize = 16;
 
+#[inline]
+pub(crate) fn checked_table_bytes(base: usize, count: usize, slot_bytes: usize) -> Option<usize> {
+    base.checked_add(count.checked_mul(slot_bytes)?)
+}
+
+#[inline]
+pub(crate) fn checked_texel_coords(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+) -> Option<(u32, u32, usize)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let xc = x.min(width - 1);
+    let yc = y.min(height - 1);
+    let row_off = (yc as usize).checked_mul(stride_bytes as usize)?;
+    Some((xc, yc, row_off))
+}
+
 /// Build a uniforms-buffer prefix sized for `count`
 /// descriptor slots, including the 16-byte runtime-helper
 /// header. Caller fills helper pointers with
 /// [`write_helper_pointers`] and descriptor slots with
 /// [`write_descriptor_slot`].
 pub fn descriptor_table_buffer(count: usize) -> Vec<u8> {
-    vec![0u8; UNIFORMS_DESC_BASE + count * DESC_SLOT_BYTES]
+    let total = checked_table_bytes(UNIFORMS_DESC_BASE, count, DESC_SLOT_BYTES)
+        .expect("descriptor table size overflow");
+    vec![0u8; total]
 }
 
 // ── Compute storage-image descriptor table ────────────────
@@ -465,7 +489,9 @@ pub const IMG_DESC_SLOT_BYTES: usize = 8;
 /// header.  Fill helpers with [`write_image_helper_pointers`]
 /// and slots with [`write_image_descriptor_slot`].
 pub fn image_table_buffer(count: usize) -> Vec<u8> {
-    vec![0u8; IMG_TABLE_DESC_BASE + count * IMG_DESC_SLOT_BYTES]
+    let total = checked_table_bytes(IMG_TABLE_DESC_BASE, count, IMG_DESC_SLOT_BYTES)
+        .expect("image table size overflow");
+    vec![0u8; total]
 }
 
 /// Write the eight storage-image helper pointers
@@ -1252,11 +1278,12 @@ fn image_read_impl(img: &ImageDesc, x: u32, y: u32) -> [f32; 4] {
             }
             StorageFormat::Rgba16Float => {
                 let p16 = p as *const u16;
+                // SAFETY: `p` may point to a 1-byte aligned byte buffer (e.g., Vec<u8>); read unaligned u16 lanes.
                 [
-                    f16_to_f32(*p16.add(0)),
-                    f16_to_f32(*p16.add(1)),
-                    f16_to_f32(*p16.add(2)),
-                    f16_to_f32(*p16.add(3)),
+                    f16_to_f32(p16.add(0).read_unaligned()),
+                    f16_to_f32(p16.add(1).read_unaligned()),
+                    f16_to_f32(p16.add(2).read_unaligned()),
+                    f16_to_f32(p16.add(3).read_unaligned()),
                 ]
             }
         }
@@ -1298,7 +1325,8 @@ fn image_write_impl(img: &ImageDesc, x: u32, y: u32, rgba: [f32; 4]) {
             StorageFormat::Rgba16Float => {
                 let p16 = p as *mut u16;
                 for c in 0..4 {
-                    *p16.add(c) = f32_to_f16(rgba[c]);
+                    // SAFETY: `p` may have byte alignment 1; write each f16 lane unaligned.
+                    p16.add(c).write_unaligned(f32_to_f16(rgba[c]));
                 }
             }
         }
@@ -1718,12 +1746,12 @@ pub unsafe extern "C" fn atrium_tex_sample_2d_dref(
 }
 
 fn fetch_texel_impl(t: &TexDesc, x: u32, y: u32) -> [f32; 4] {
-    // Caller-clamped: `apply_wrap` already brought (x, y)
-    // into [0, w) × [0, h). We treat any out-of-range
-    // remnant as edge (defensive — better than UB).
-    let xc = x.min(t.width.saturating_sub(1));
-    let yc = y.min(t.height.saturating_sub(1));
-    let row_off = yc as usize * t.stride_bytes as usize;
+    if t.data.is_null() {
+        return [0.0; 4];
+    }
+    let Some((xc, _yc, row_off)) = checked_texel_coords(x, y, t.width, t.height, t.stride_bytes) else {
+        return [0.0; 4];
+    };
     let fmt = format_from_u32(t.format);
     unsafe {
         let row_ptr = t.data.add(row_off);
@@ -1752,15 +1780,15 @@ fn fetch_texel_impl(t: &TexDesc, x: u32, y: u32) -> [f32; 4] {
             }
             TexFormat::R32Float => {
                 let px_ptr = row_ptr.add(xc as usize * 4) as *const f32;
-                [*px_ptr, 0.0, 0.0, 1.0]
+                [px_ptr.read_unaligned(), 0.0, 0.0, 1.0]
             }
             TexFormat::Rgba32Float => {
                 let px_ptr = row_ptr.add(xc as usize * 16) as *const f32;
                 [
-                    *px_ptr.add(0),
-                    *px_ptr.add(1),
-                    *px_ptr.add(2),
-                    *px_ptr.add(3),
+                    px_ptr.add(0).read_unaligned(),
+                    px_ptr.add(1).read_unaligned(),
+                    px_ptr.add(2).read_unaligned(),
+                    px_ptr.add(3).read_unaligned(),
                 ]
             }
             TexFormat::Rg8Unorm => {
@@ -1774,10 +1802,10 @@ fn fetch_texel_impl(t: &TexDesc, x: u32, y: u32) -> [f32; 4] {
             TexFormat::Rgba16Float => {
                 let px_ptr = row_ptr.add(xc as usize * 8) as *const u16;
                 [
-                    f16_to_f32(*px_ptr.add(0)),
-                    f16_to_f32(*px_ptr.add(1)),
-                    f16_to_f32(*px_ptr.add(2)),
-                    f16_to_f32(*px_ptr.add(3)),
+                    f16_to_f32(px_ptr.add(0).read_unaligned()),
+                    f16_to_f32(px_ptr.add(1).read_unaligned()),
+                    f16_to_f32(px_ptr.add(2).read_unaligned()),
+                    f16_to_f32(px_ptr.add(3).read_unaligned()),
                 ]
             }
             TexFormat::Rgba8Srgb => {
@@ -1800,19 +1828,19 @@ fn fetch_texel_impl(t: &TexDesc, x: u32, y: u32) -> [f32; 4] {
             }
             TexFormat::R16Float => {
                 let px_ptr = row_ptr.add(xc as usize * 2) as *const u16;
-                [f16_to_f32(*px_ptr), 0.0, 0.0, 1.0]
+                [f16_to_f32(px_ptr.read_unaligned()), 0.0, 0.0, 1.0]
             }
             TexFormat::Rg16Float => {
                 let px_ptr = row_ptr.add(xc as usize * 4) as *const u16;
                 [
-                    f16_to_f32(*px_ptr.add(0)),
-                    f16_to_f32(*px_ptr.add(1)),
+                    f16_to_f32(px_ptr.add(0).read_unaligned()),
+                    f16_to_f32(px_ptr.add(1).read_unaligned()),
                     0.0, 1.0,
                 ]
             }
             TexFormat::R16Unorm => {
                 let px_ptr = row_ptr.add(xc as usize * 2) as *const u16;
-                [(*px_ptr as f32) / 65535.0, 0.0, 0.0, 1.0]
+                [(px_ptr.read_unaligned() as f32) / 65535.0, 0.0, 0.0, 1.0]
             }
         }
     }
@@ -1865,18 +1893,21 @@ fn f16_to_f32(h: u16) -> f32 {
 
 #[inline]
 fn apply_wrap(c: i32, n: i32, mode: WrapMode) -> i32 {
+    if n <= 0 {
+        return 0;
+    }
     match mode {
         WrapMode::ClampToEdge => c.clamp(0, n - 1),
-        WrapMode::Repeat => {
-            // Rust's `%` follows the dividend's sign; we
-            // want Euclidean mod so negatives wrap forward.
-            ((c % n) + n) % n
-        }
+        WrapMode::Repeat => (c as i64).rem_euclid(n as i64) as i32,
         WrapMode::Mirror => {
-            // Triangle wave with period 2n.
-            let period = 2 * n;
-            let m = ((c % period) + period) % period;
-            if m < n { m } else { period - 1 - m }
+            // Triangle wave with period 2n, evaluated in i64 so 2*n never overflows i32.
+            let period = 2i64 * (n as i64);
+            let m = (c as i64).rem_euclid(period);
+            if m < n as i64 {
+                m as i32
+            } else {
+                (period - 1 - m) as i32
+            }
         }
     }
 }
@@ -3090,5 +3121,85 @@ compare_enable: 0, compare_op: 0,
         assert_eq!(dy3, 5.0);
         assert_eq!(fw3, 9.0);
         quad_end();
+    }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn wrap_and_table_and_texel_bounds_resist_degenerate_inputs() {
+        for mode in [WrapMode::ClampToEdge, WrapMode::Repeat, WrapMode::Mirror] {
+            assert_eq!(apply_wrap(-5, 0, mode), 0);
+            assert_eq!(apply_wrap(5, -3, mode), 0);
+            let w_max = apply_wrap(i32::MIN, i32::MAX, mode);
+            assert!((0..i32::MAX).contains(&w_max));
+        }
+        assert_eq!(checked_table_bytes(UNIFORMS_DESC_BASE, usize::MAX, DESC_SLOT_BYTES), None);
+        assert_eq!(
+            checked_table_bytes(UNIFORMS_DESC_BASE, 2, DESC_SLOT_BYTES),
+            Some(UNIFORMS_DESC_BASE + 2 * DESC_SLOT_BYTES)
+        );
+        assert_eq!(checked_texel_coords(0, 0, 0, 4, 16), None);
+        assert_eq!(checked_texel_coords(0, 0, 4, 0, 16), None);
+        assert_eq!(checked_texel_coords(99, 99, 4, 4, 16), Some((3, 3, 48)));
+        let empty_tex = TexDesc {
+            data: std::ptr::null(),
+            width: 4,
+            height: 4,
+            stride_bytes: 16,
+            format: 0,
+            mip_count: 1,
+            mip_descs: std::ptr::null(),
+            depth: 1,
+            slice_bytes: 0,
+        };
+        assert_eq!(fetch_texel_impl(&empty_tex, 0, 0), [0.0; 4]);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn checked_table_bytes_no_overflow() {
+        let base: usize = kani::any();
+        let count: usize = kani::any();
+        let slot: usize = kani::any();
+        if let Some(total) = checked_table_bytes(base, count, slot) {
+            assert!(total >= base);
+        }
+    }
+
+    #[kani::proof]
+    fn checked_texel_coords_in_bounds() {
+        let x: u32 = kani::any();
+        let y: u32 = kani::any();
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let stride: u32 = kani::any();
+        if let Some((xc, yc, off)) = checked_texel_coords(x, y, w, h, stride) {
+            assert!(w > 0 && h > 0);
+            assert!(xc < w && yc < h);
+            assert_eq!(off as u64, (yc as u64) * (stride as u64));
+        } else {
+            assert!(w == 0 || h == 0 || ((y.min(h.saturating_sub(1)) as u128) * (stride as u128) > usize::MAX as u128));
+        }
+    }
+
+    #[kani::proof]
+    fn apply_wrap_always_within_extent_or_zero() {
+        let c: i32 = kani::any();
+        let n_neg: i32 = kani::any();
+        kani::assume(n_neg <= 0);
+        for mode in [WrapMode::ClampToEdge, WrapMode::Repeat, WrapMode::Mirror] {
+            assert_eq!(apply_wrap(c, n_neg, mode), 0);
+            let r4 = apply_wrap(c, 4, mode);
+            assert!((0..4).contains(&r4));
+            let rmax = apply_wrap(c, i32::MAX, mode);
+            assert!((0..i32::MAX).contains(&rmax));
+        }
     }
 }

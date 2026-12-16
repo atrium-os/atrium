@@ -10,3 +10,6 @@ description = "GFX12 command-blob builder (PM4 packets, compute dispatch state) 
 path = "src/lib.rs"
 
 [dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

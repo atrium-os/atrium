@@ -405,11 +405,8 @@ impl Pad {
             return;
         }
         let Some(&a) = self.mapping.axes.get(&usage) else { return };
-        let v = value.clamp(-32768, 32767) as f32;
-        let raw = match a {
-            Axis::LeftTrigger | Axis::RightTrigger => (v + 32768.0) / 65535.0,
-            _ => (v / 32767.0).max(-1.0),
-        };
+        let is_trigger = matches!(a, Axis::LeftTrigger | Axis::RightTrigger);
+        let raw = norm_axis_i32(value, is_trigger);
         self.raw.insert(a, raw);
         let pair = match a {
             Axis::LeftX | Axis::LeftY => Some((Axis::LeftX, Axis::LeftY)),
@@ -449,23 +446,45 @@ impl Pad {
     }
 }
 
+#[inline]
+pub(crate) fn norm_axis_i32(value: i32, is_trigger: bool) -> f32 {
+    let v = value.clamp(-32768, 32767) as f32;
+    if is_trigger {
+        ((v + 32768.0) / 65535.0).clamp(0.0, 1.0)
+    } else {
+        (v / 32767.0).clamp(-1.0, 1.0)
+    }
+}
+
 /// `v` (0..=1) with the bottom `dz` cut and the rest stretched to 0..=1.
-fn rescale(v: f32, dz: f32) -> f32 {
-    if v <= dz {
+#[inline]
+pub(crate) fn rescale(v: f32, dz: f32) -> f32 {
+    if !v.is_finite() || !dz.is_finite() {
+        return 0.0;
+    }
+    let dz = dz.clamp(0.0, 1.0);
+    if dz >= 1.0 || v <= dz {
         0.0
     } else {
-        ((v - dz) / (1.0 - dz)).min(1.0)
+        ((v - dz) / (1.0 - dz)).clamp(0.0, 1.0)
     }
 }
 
 /// A stick's (x, y) with a radial dead zone of radius `dz`, the rest of
 /// the travel stretched so full deflection stays 1.
-fn radial(x: f32, y: f32, dz: f32) -> (f32, f32) {
+#[inline]
+pub(crate) fn radial(x: f32, y: f32, dz: f32) -> (f32, f32) {
+    if !x.is_finite() || !y.is_finite() || !dz.is_finite() {
+        return (0.0, 0.0);
+    }
     let m = (x * x + y * y).sqrt();
-    if m <= dz || m == 0.0 {
+    if !m.is_finite() || m <= dz || m == 0.0 {
         return (0.0, 0.0);
     }
     let k = rescale(m.min(1.0), dz) / m;
+    if !k.is_finite() {
+        return (0.0, 0.0);
+    }
     ((x * k).clamp(-1.0, 1.0), (y * k).clamp(-1.0, 1.0))
 }
 
@@ -527,5 +546,68 @@ impl Pads {
 
     pub fn iter(&self) -> impl Iterator<Item = &Pad> {
         self.pads.values()
+    }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn deadzones_and_axis_norm_resist_nan_and_unit_deadzone() {
+        assert_eq!(rescale(f32::NAN, 0.1), 0.0);
+        assert_eq!(rescale(0.8, 1.0), 0.0);
+        assert_eq!(rescale(0.8, f32::INFINITY), 0.0);
+        assert_eq!(rescale(-0.5, -0.5), 0.0);
+        assert!(rescale(1.0, 0.25) == 1.0);
+
+        assert_eq!(radial(f32::NAN, 0.5, 0.1), (0.0, 0.0));
+        assert_eq!(radial(0.5, 0.5, 1.0), (0.0, 0.0));
+        let (x, y) = radial(1.0, 0.0, 0.2);
+        assert!(x > 0.99 && x <= 1.0 && y == 0.0);
+
+        assert_eq!(norm_axis_i32(i32::MIN, true), 0.0);
+        assert_eq!(norm_axis_i32(i32::MAX, true), 1.0);
+        assert_eq!(norm_axis_i32(i32::MIN, false), -1.0);
+        assert_eq!(norm_axis_i32(i32::MAX, false), 1.0);
+
+        let mut pads = Pads::new();
+        assert!(!pads.connect(1, 0x045e, 0x028e, 10, 6, "pad").is_empty());
+        assert_eq!(pads.axis(1, usage::HAT, 9), vec![]);
+        assert!(!pads.disconnect(1).is_empty());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn rescale_always_in_unit_interval() {
+        let v: f32 = kani::any();
+        let dz: f32 = kani::any();
+        kani::assume(!dz.is_finite() || dz >= 1.0 || (1.0 - dz) >= 1.0e-3);
+        let r = rescale(v, dz);
+        assert!(r.is_finite() && r >= 0.0 && r <= 1.0);
+    }
+
+    #[kani::proof]
+    fn norm_axis_i32_always_in_valid_range() {
+        let value: i32 = kani::any();
+        let trig: bool = kani::any();
+        let n = norm_axis_i32(value, trig);
+        if trig {
+            assert!(n.is_finite() && n >= 0.0 && n <= 1.0);
+        } else {
+            assert!(n.is_finite() && n >= -1.0 && n <= 1.0);
+        }
+    }
+
+    #[kani::proof]
+    fn hat_dirs_never_asserts_contradictory_cardinals() {
+        let v: i32 = kani::any();
+        let [u, d, l, r] = hat_dirs(v);
+        assert!(!(u && d));
+        assert!(!(l && r));
     }
 }

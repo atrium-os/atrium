@@ -15,6 +15,23 @@ pub fn v(n: u8) -> u16 {
     256 + n as u16
 }
 
+#[inline]
+pub(crate) fn checked_branch_simm16(at: usize, target: usize, len: usize) -> Result<u16, &'static str> {
+    if at >= len {
+        return Err("branch site out of bounds");
+    }
+    let off = (target as i128) - (at as i128 + 1);
+    if !(-32768..32768).contains(&off) {
+        return Err("branch out of range");
+    }
+    Ok((off as i16) as u16)
+}
+
+#[inline]
+pub(crate) fn checked_ds_offset(base_off: u16, delta: u32) -> Option<u16> {
+    u32::from(base_off).checked_add(delta).and_then(|s| u16::try_from(s).ok())
+}
+
 /// The inline-constant operand code for `bits`, if one exists.
 pub fn inline_const(bits: u32) -> Option<u16> {
     let i = bits as i32;
@@ -118,11 +135,69 @@ impl Asm {
 
     /// Point the branch at `at` to dword position `target`.
     pub fn patch_branch(&mut self, at: usize, target: usize) -> Result<(), &'static str> {
-        let off = target as i64 - (at as i64 + 1);
-        if !(-32768..32768).contains(&off) {
-            return Err("branch out of range");
-        }
-        self.words[at] = (self.words[at] & 0xffff_0000) | (off as u16 as u32);
+        let simm = checked_branch_simm16(at, target, self.words.len())?;
+        self.words[at] = (self.words[at] & 0xffff_0000) | (simm as u32);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn branch_and_ds_offset_reject_oob_and_overflow() {
+        let mut a = Asm::default();
+        assert!(a.patch_branch(0, 0).is_err());
+        a.words.push(0);
+        assert!(a.patch_branch(0, usize::MAX).is_err());
+        assert_eq!(a.patch_branch(0, 1), Ok(()));
+        assert_eq!(checked_ds_offset(1, u32::MAX), None);
+        assert_eq!(checked_ds_offset(65535, 1), None);
+        assert_eq!(checked_ds_offset(16, 32), Some(48));
+        assert_eq!(inline_const(0x8000_0000), None);
+        assert_eq!(inline_const(1.0f32.to_bits()), Some(242));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn checked_branch_simm16_bounds_at_and_offset() {
+        let at: usize = kani::any();
+        let target: usize = kani::any();
+        let len: usize = kani::any();
+        match checked_branch_simm16(at, target, len) {
+            Ok(simm) => {
+                assert!(at < len);
+                let decoded = (simm as i16) as i128;
+                assert!((-32768..32768).contains(&decoded));
+                assert_eq!(at as i128 + 1 + decoded, target as i128);
+            }
+            Err(_) => {
+                assert!(at >= len || !(-32768..32768).contains(&((target as i128) - (at as i128 + 1))));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn checked_ds_offset_never_overflows_u16() {
+        let base: u16 = kani::any();
+        let delta: u32 = kani::any();
+        if let Some(sum) = checked_ds_offset(base, delta) {
+            assert_eq!(u32::from(sum), u32::from(base) + delta);
+        } else {
+            assert!(u64::from(base) + u64::from(delta) > u16::MAX as u64);
+        }
+    }
+
+    #[kani::proof]
+    fn inline_const_returns_valid_encoding_range() {
+        let bits: u32 = kani::any();
+        if let Some(c) = inline_const(bits) {
+            assert!((128..=208).contains(&c) || (240..=247).contains(&c));
+        }
     }
 }

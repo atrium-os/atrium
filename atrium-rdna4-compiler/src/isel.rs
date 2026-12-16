@@ -7995,9 +7995,8 @@ impl<'a> Isel<'a> {
         if delta == 0 {
             return (addr, base_off);
         }
-        let sum = u32::from(base_off) + delta;
-        if sum < (1 << 16) {
-            return (addr, sum as u16);
+        if let Some(sum) = crate::asm::checked_ds_offset(base_off, delta) {
+            return (addr, sum);
         }
         let t = O::R(self.vreg(Class::V, 1), 0);
         self.valu("V_ADD_NC_U32", t, vec![addr, O::Imm(delta)], 0);

@@ -78,6 +78,51 @@ impl fmt::Display for TextError {
 }
 impl Error for TextError {}
 
+#[inline]
+pub(crate) fn checked_font_scale(pixel_size: f32, units_per_em: i32) -> Option<f32> {
+    if !pixel_size.is_finite() || pixel_size <= 0.0 || units_per_em <= 0 {
+        return None;
+    }
+    Some(pixel_size / (units_per_em as f32))
+}
+
+#[inline]
+pub(crate) fn checked_shelf_place(
+    shelf_x: u32,
+    shelf_y: u32,
+    shelf_h: u32,
+    gw: u32,
+    gh: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+) -> Option<(u32, u32, u32, u32, u32)> {
+    let mut sx = shelf_x;
+    let mut sy = shelf_y;
+    let mut sh = shelf_h;
+    let need_x = sx.checked_add(gw)?.checked_add(1)?;
+    if need_x > atlas_w {
+        sx = 1;
+        sy = sy.checked_add(sh)?.checked_add(1)?;
+        sh = 0;
+        let wrap_x = sx.checked_add(gw)?.checked_add(1)?;
+        if wrap_x > atlas_w {
+            return None;
+        }
+    }
+    let need_y = sy.checked_add(gh)?.checked_add(1)?;
+    if need_y > atlas_h {
+        return None;
+    }
+    let next_x = sx.checked_add(gw)?.checked_add(1)?;
+    let next_h = sh.max(gh);
+    Some((sx, sy, next_x, sy, next_h))
+}
+
+#[inline]
+pub(crate) fn checked_quad_vertex_base(i: usize) -> Option<u16> {
+    u16::try_from(i).ok()?.checked_mul(4)
+}
+
 /// Shape `text` with `font_data` at `pixel_size`, rasterize each glyph
 /// into a packed atlas, and return the [GlyphAtlas].
 pub fn shape_and_rasterize(
@@ -99,8 +144,9 @@ pub fn shape_and_rasterize(
         tag: rustybuzz::ttf_parser::Tag::from_bytes(b"wght"),
         value: weight,
     }]);
-    let units_per_em = face.units_per_em() as f32;
-    let scale = pixel_size / units_per_em;
+    let Some(scale) = checked_font_scale(pixel_size, face.units_per_em()) else {
+        return Err(TextError::FontParse("invalid font pixel size or units_per_em".into()));
+    };
 
     let ascent  = face.ascender()  as f32 * scale;
     let descent = (-face.descender()) as f32 * scale;
@@ -153,15 +199,14 @@ pub fn shape_and_rasterize(
 
         // Place in atlas (shelf-pack).
         if gw > 0 && gh > 0 {
-            if shelf_x + gw + 1 > atlas_w {
-                shelf_x = 1;
-                shelf_y += shelf_h + 1;
-                shelf_h = 0;
-            }
-            if shelf_y + gh + 1 > atlas_h {
+            let Some((gx, gy, next_x, next_y, next_h)) =
+                checked_shelf_place(shelf_x, shelf_y, shelf_h, gw, gh, atlas_w, atlas_h)
+            else {
                 return Err(TextError::AtlasOverflow);
-            }
-            shelf_h = shelf_h.max(gh);
+            };
+            shelf_x = gx;
+            shelf_y = gy;
+            shelf_h = next_h;
 
             let img = img.unwrap();
             // Copy alpha bitmap rows into atlas as RGBA (R=G=B=255).
@@ -189,7 +234,8 @@ pub fn shape_and_rasterize(
             let v1 = (shelf_y + gh) as f32 / atlas_h as f32;
 
             quads.push(GlyphQuad { dx0, dy0, dx1, dy1, u0, v0, u1, v1 });
-            shelf_x += gw + 1;
+            shelf_x = next_x;
+            shelf_y = next_y;
         }
 
         // Advance the pen using rustybuzz's shaped advance.
@@ -224,7 +270,9 @@ pub fn build_text_mesh(
     let mut idx   = Vec::with_capacity(atlas.glyphs.len() * 6);
     let s = pixel_to_unit;
     for (i, g) in atlas.glyphs.iter().enumerate() {
-        let base = i as u16 * 4;
+        let Some(base) = checked_quad_vertex_base(i) else {
+            break;
+        };
         let x0 = origin_x + g.dx0 * s;
         let x1 = origin_x + g.dx1 * s;
         // Flip y because text-pixel-space has y down, scene has y up.
@@ -289,6 +337,91 @@ impl GlyphAtlas {
             atlas_height: self.height,
             r: color[0], g: color[1], b: color[2], a: color[3],
             glyphs,
+        }
+    }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn scale_shelf_and_mesh_helpers_reject_overflow_and_zero_units() {
+        assert_eq!(checked_font_scale(16.0, 0), None);
+        assert_eq!(checked_font_scale(16.0, -1), None);
+        assert_eq!(checked_font_scale(f32::NAN, 1000), None);
+        assert_eq!(checked_font_scale(0.0, 1000), None);
+        assert!(checked_font_scale(16.0, 1000).is_some());
+
+        assert_eq!(checked_shelf_place(u32::MAX, 1, 10, 8, 8, 512, 512), None);
+        assert_eq!(checked_shelf_place(1, 1, 10, 600, 8, 512, 512), None);
+        assert_eq!(checked_shelf_place(1, 1, 0, 10, 12, 512, 512), Some((1, 1, 12, 1, 12)));
+        assert_eq!(checked_shelf_place(505, 1, 10, 10, 12, 512, 512), Some((1, 12, 12, 12, 12)));
+
+        assert_eq!(checked_quad_vertex_base(16384), None);
+        assert_eq!(checked_quad_vertex_base(16383), Some(65532));
+
+        let big_atlas = GlyphAtlas {
+            width: 512,
+            height: 512,
+            pixels: Vec::new(),
+            glyphs: vec![
+                GlyphQuad { dx0: 0.0, dy0: 0.0, dx1: 1.0, dy1: 1.0, u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0 };
+                16385
+            ],
+            advance: 0.0,
+            ascent: 0.0,
+            descent: 0.0,
+        };
+        let (verts, idx) = build_text_mesh(&big_atlas, 1.0, 0.0, 0.0);
+        assert_eq!(verts.len(), 16384 * 20);
+        assert_eq!(idx.len(), 16384 * 6);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn checked_font_scale_rejects_invalid_and_div_zero() {
+        let px: f32 = kani::any();
+        let upem: i32 = kani::any();
+        if let Some(s) = checked_font_scale(px, upem) {
+            assert!(px.is_finite() && px > 0.0 && upem > 0);
+            assert!(s >= 0.0);
+        } else {
+            assert!(!px.is_finite() || px <= 0.0 || upem <= 0);
+        }
+    }
+
+    #[kani::proof]
+    fn checked_shelf_place_stays_within_atlas() {
+        let sx: u32 = kani::any();
+        let sy: u32 = kani::any();
+        let sh: u32 = kani::any();
+        let gw: u32 = kani::any();
+        let gh: u32 = kani::any();
+        let aw: u32 = kani::any();
+        let ah: u32 = kani::any();
+        if let Some((gx, gy, nx, ny, nh)) = checked_shelf_place(sx, sy, sh, gw, gh, aw, ah) {
+            assert_eq!(nx, gx + gw + 1);
+            assert_eq!(ny, gy);
+            assert!(nx <= aw);
+            assert!(gy + gh + 1 <= ah);
+            assert!(nh >= gh);
+        }
+    }
+
+    #[kani::proof]
+    fn checked_quad_vertex_base_never_overflows_u16() {
+        let i: usize = kani::any();
+        if let Some(base) = checked_quad_vertex_base(i) {
+            assert!(i <= 16383);
+            assert_eq!(base as usize, i * 4);
+            assert!(base.checked_add(3).is_some());
+        } else {
+            assert!(i > 16383);
         }
     }
 }

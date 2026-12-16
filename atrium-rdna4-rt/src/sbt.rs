@@ -406,6 +406,20 @@ fn write_record(dst: &mut [u8], rec: &SbtRecord) {
     }
 }
 
+#[inline]
+pub(crate) const fn checked_align_up(val: u64, align: u64) -> Option<u64> {
+    if !align.is_power_of_two() {
+        return None;
+    }
+    match val.checked_add(align - 1) {
+        Some(v) => Some(v & !(align - 1)),
+        None => None,
+    }
+}
+
 const fn align_up(val: u64, align: u64) -> u64 {
-    (val + (align - 1)) & !(align - 1)
+    match checked_align_up(val, align) {
+        Some(v) => v,
+        None => val,
+    }
 }

@@ -235,6 +235,15 @@ fn rad(a: f64) -> f64 {
     (a / 60_000.0).to_radians()
 }
 
+#[inline]
+pub(crate) fn clamp_coord(x: f64) -> i64 {
+    if x.is_finite() {
+        x.round().clamp(-1e12, 1e12) as i64
+    } else {
+        0
+    }
+}
+
 fn eval(f: &Formula, v: &[f64]) -> f64 {
     let a = |i: usize| match f.args[i] {
         Arg::Num(x) => x,
@@ -298,7 +307,7 @@ impl Def {
             Arg::Num(x) => x,
             Arg::Var(k) => v.get(k as usize).copied().unwrap_or(0.0),
         };
-        let c = |x: f64| x.round().clamp(-1e12, 1e12) as i64;
+        let c = clamp_coord;
         let [l, t, rr, b] = r.map(|a| c(get(a)));
         if rr > l && b > t { [l, t, rr, b] } else { [0, 0, w, h] }
     }
@@ -310,7 +319,7 @@ impl Def {
             Arg::Num(x) => x,
             Arg::Var(k) => v.get(k as usize).copied().unwrap_or(0.0),
         };
-        self.handles.iter().map(|hd| (get(hd.pos[0]).round() as i64, get(hd.pos[1]).round() as i64)).collect()
+        self.handles.iter().map(|hd| (clamp_coord(get(hd.pos[0])), clamp_coord(get(hd.pos[1])))).collect()
     }
 
     /// The adjust values after handle `i` is dragged to (`tx`, `ty`) in a
@@ -406,7 +415,7 @@ impl Def {
         for p in &self.paths {
             // A path of its own size is scaled to the shape's.
             let (sx, sy) = (if p.w > 0.0 { wf / p.w } else { 1.0 }, if p.h > 0.0 { hf / p.h } else { 1.0 });
-            let q = |x: f64, y: f64| ((x * sx).round().clamp(-1e12, 1e12) as i64, (y * sy).round().clamp(-1e12, 1e12) as i64);
+            let q = |x: f64, y: f64| (clamp_coord(x * sx), clamp_coord(y * sy));
             let mut cmds = Vec::with_capacity(p.cmds.len() + 4);
             let (mut cur, mut start) = ((0.0, 0.0), (0.0, 0.0));
             for c in &p.cmds {
@@ -456,7 +465,7 @@ impl Def {
 /// are turned into the ellipse's own parameter first. Returns the end.
 fn arc(cmds: &mut Vec<PathCmd>, cur: (f64, f64), wr: f64, hr: f64, st: f64, sw: f64, q: &dyn Fn(f64, f64) -> (i64, i64)) -> (f64, f64) {
     let (wr, hr) = (wr.abs(), hr.abs());
-    if wr == 0.0 || hr == 0.0 || sw == 0.0 {
+    if !wr.is_finite() || !hr.is_finite() || !st.is_finite() || !sw.is_finite() || wr == 0.0 || hr == 0.0 || sw == 0.0 {
         return cur;
     }
     let param = |a: f64| {

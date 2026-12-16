@@ -11,3 +11,6 @@ path = "src/lib.rs"
 
 [dependencies]
 rspirv = "0.13"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

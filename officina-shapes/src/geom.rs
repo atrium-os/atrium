@@ -8,6 +8,21 @@ use crate::{Geom, Path, PathCmd};
 /// Bézier handle length for a quarter circle, as a fraction of the radius.
 const K: f64 = 0.552_284_75;
 
+#[inline]
+pub(crate) fn scaled_adj(base: i64, val: i64, lo: i64, hi: i64, denom: i64) -> i64 {
+    if denom == 0 || lo > hi {
+        return 0;
+    }
+    let scaled = (base as i128 * val.clamp(lo, hi) as i128) / denom as i128;
+    scaled.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+#[inline]
+pub(crate) fn clamped_adj_hi(num: i64, w: i64, ss: i64) -> i64 {
+    let hi = (num as i128 * w.max(0) as i128) / ss.max(1) as i128;
+    hi.clamp(0, i64::MAX as i128) as i64
+}
+
 fn adj(geom_adj: &[(std::sync::Arc<str>, i64)], name: &str, default: i64) -> i64 {
     geom_adj.iter().find(|(n, _)| &**n == name).map_or(default, |(_, v)| *v)
 }
@@ -58,7 +73,7 @@ pub fn paths(g: &Geom, w: i64, h: i64) -> (Vec<Path>, bool) {
     let p = match name {
         "rect" => poly(w, h, &[(0, 0), (w, 0), (w, h), (0, h)]),
         "roundRect" => {
-            let r = ss * adj(a, "adj", 16_667).clamp(0, 50_000) / 100_000;
+            let r = scaled_adj(ss, adj(a, "adj", 16_667), 0, 50_000, 100_000);
             Path { w, h, cmds: round_rect(w, h, r), filled: true, stroked: true }
         }
         "ellipse" => {
@@ -71,31 +86,34 @@ pub fn paths(g: &Geom, w: i64, h: i64) -> (Vec<Path>, bool) {
             Path { w, h, cmds: c, filled: true, stroked: true }
         }
         "triangle" => {
-            let x = w * adj(a, "adj", 50_000).clamp(0, 100_000) / 100_000;
+            let x = scaled_adj(w, adj(a, "adj", 50_000), 0, 100_000, 100_000);
             poly(w, h, &[(x, 0), (w, h), (0, h)])
         }
         "rtTriangle" => poly(w, h, &[(0, 0), (w, h), (0, h)]),
         "diamond" => poly(w, h, &[(w / 2, 0), (w, h / 2), (w / 2, h), (0, h / 2)]),
         "parallelogram" => {
-            let x = ss * adj(a, "adj", 25_000).clamp(0, 100_000 * w / ss.max(1)) / 100_000;
+            let hi = clamped_adj_hi(100_000, w, ss);
+            let x = scaled_adj(ss, adj(a, "adj", 25_000), 0, hi, 100_000);
             poly(w, h, &[(x, 0), (w, 0), (w - x, h), (0, h)])
         }
         "trapezoid" => {
-            let x = ss * adj(a, "adj", 25_000).clamp(0, 50_000 * w / ss.max(1)) / 100_000;
+            let hi = clamped_adj_hi(50_000, w, ss);
+            let x = scaled_adj(ss, adj(a, "adj", 25_000), 0, hi, 100_000);
             poly(w, h, &[(x, 0), (w - x, 0), (w, h), (0, h)])
         }
         "pentagon" => regular(w, h, 5),
         "hexagon" => {
-            let x = ss * adj(a, "adj", 25_000).clamp(0, 50_000 * w / ss.max(1)) / 100_000;
+            let hi = clamped_adj_hi(50_000, w, ss);
+            let x = scaled_adj(ss, adj(a, "adj", 25_000), 0, hi, 100_000);
             poly(w, h, &[(x, 0), (w - x, 0), (w, h / 2), (w - x, h), (x, h), (0, h / 2)])
         }
         "octagon" => {
-            let x = ss * adj(a, "adj", 29_289).clamp(0, 50_000) / 100_000;
+            let x = scaled_adj(ss, adj(a, "adj", 29_289), 0, 50_000, 100_000);
             poly(w, h, &[(x, 0), (w - x, 0), (w, x), (w, h - x), (w - x, h), (x, h), (0, h - x), (0, x)])
         }
         "star5" => star(w, h, 5, 0.381_966),
         "plus" => {
-            let x = ss * adj(a, "adj", 25_000).clamp(0, 50_000) / 100_000;
+            let x = scaled_adj(ss, adj(a, "adj", 25_000), 0, 50_000, 100_000);
             poly(w, h, &[(x, 0), (w - x, 0), (w - x, x), (w, x), (w, h - x), (w - x, h - x), (w - x, h), (x, h), (x, h - x), (0, h - x), (0, x), (x, x)])
         }
         "rightArrow" | "leftArrow" | "upArrow" | "downArrow" => {
@@ -103,8 +121,8 @@ pub fn paths(g: &Geom, w: i64, h: i64) -> (Vec<Path>, bool) {
             let head = adj(a, "adj2", 50_000).clamp(0, 100_000);
             // Drawn pointing right in a (len × thick) box, then turned.
             let (len, thick) = if matches!(name, "rightArrow" | "leftArrow") { (w, h) } else { (h, w) };
-            let hl = (ss * head / 100_000).min(len);
-            let t0 = thick * (100_000 - body) / 200_000;
+            let hl = scaled_adj(ss, head, 0, 100_000, 100_000).min(len);
+            let t0 = scaled_adj(thick, 100_000 - body, 0, 100_000, 200_000);
             let t1 = thick - t0;
             let pts = [(0, t0), (len - hl, t0), (len - hl, 0), (len, thick / 2), (len - hl, thick), (len - hl, t1), (0, t1)];
             let pts: Vec<(i64, i64)> = match name {
@@ -116,7 +134,8 @@ pub fn paths(g: &Geom, w: i64, h: i64) -> (Vec<Path>, bool) {
             poly(w, h, &pts)
         }
         "chevron" | "homePlate" => {
-            let x = ss * adj(a, "adj", 50_000).clamp(0, 100_000 * w / ss.max(1)) / 100_000;
+            let hi = clamped_adj_hi(100_000, w, ss);
+            let x = scaled_adj(ss, adj(a, "adj", 50_000), 0, hi, 100_000);
             if name == "chevron" {
                 poly(w, h, &[(0, 0), (w - x, 0), (w, h / 2), (w - x, h), (0, h), (x, h / 2)])
             } else {
@@ -185,4 +204,90 @@ pub fn drag_handle(g: &Geom, i: usize, w: i64, h: i64, tx: i64, ty: i64) -> Opti
         return None;
     }
     Some(Geom::Preset { name: name.clone(), adj: d.drag_handle(i, w, h, adj, tx, ty) })
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn large_dimensions_scale_without_overflow() {
+        let s = scaled_adj(i64::MAX, 50_000, 0, 100_000, 100_000);
+        assert_eq!(s, i64::MAX / 2);
+        assert_eq!(scaled_adj(100, 50, 0, 100, 0), 0);
+        assert_eq!(scaled_adj(100, 50, 100, 0, 100), 0);
+        assert_eq!(clamped_adj_hi(100_000, i64::MAX, 10), i64::MAX);
+        assert_eq!(clamped_adj_hi(50_000, -100, 0), 0);
+    }
+
+    #[test]
+    fn nonfinite_preset_coords_clamp_to_zero() {
+        assert_eq!(crate::presets::clamp_coord(f64::NAN), 0);
+        assert_eq!(crate::presets::clamp_coord(f64::INFINITY), 0);
+        assert_eq!(crate::presets::clamp_coord(f64::NEG_INFINITY), 0);
+        assert_eq!(crate::presets::clamp_coord(1e20), 1_000_000_000_000);
+        assert_eq!(crate::presets::clamp_coord(-1e20), -1_000_000_000_000);
+    }
+
+    #[test]
+    fn builder_and_custom_paths_exercise_eval_and_arc_under_miri() {
+        let g = Geom::Custom(vec![poly(100, 50, &[(0, 0), (100, 0), (100, 50)])]);
+        let (p, known) = paths(&g, 100, 50);
+        assert!(known && p.len() == 1);
+        assert_eq!(text_rect(&g, 100, 50), [0, 0, 100, 50]);
+
+        let mut b = crate::presets::Builder::new();
+        b.path(100.0, 100.0, true, true);
+        let x = b.arg("50");
+        let y = b.arg("0");
+        b.cmd(crate::presets::Cmd::Move(x, y));
+        let r = b.arg("50");
+        let nan_expr = b.formula("*/ 1 0 0").unwrap();
+        let _ = nan_expr;
+        b.cmd(crate::presets::Cmd::Arc(r, r, x, x));
+        b.rect("0", "0", "100", "100");
+        let def = b.finish();
+        assert_eq!(def.text_rect(100, 100, &[]), [0, 0, 100, 100]);
+        let ps = def.paths(100, 100, &[]);
+        assert_eq!(ps.len(), 1);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn scaled_adj_bounded_no_overflow() {
+        let base: i64 = kani::any();
+        let val: i64 = kani::any();
+        let lo: i64 = kani::any();
+        let hi: i64 = kani::any();
+        let denom: i64 = kani::any();
+        let res = scaled_adj(base, val, lo, hi, denom);
+        if denom == 0 || lo > hi {
+            assert_eq!(res, 0);
+        }
+    }
+
+    #[kani::proof]
+    fn clamped_adj_hi_non_negative_no_overflow() {
+        let num: i64 = kani::any();
+        let w: i64 = kani::any();
+        let ss: i64 = kani::any();
+        kani::assume(num >= 0 && num <= 200_000);
+        let hi = clamped_adj_hi(num, w, ss);
+        assert!(hi >= 0);
+    }
+
+    #[kani::proof]
+    fn clamp_coord_bounded_for_all_f64() {
+        let x: f64 = kani::any();
+        let c = crate::presets::clamp_coord(x);
+        if !x.is_finite() {
+            assert_eq!(c, 0);
+        } else {
+            assert!((-1_000_000_000_000..=1_000_000_000_000).contains(&c));
+        }
+    }
 }

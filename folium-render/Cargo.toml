@@ -18,5 +18,8 @@ zune-core = { version = "0.5", default-features = false, features = ["std"] }
 [profile.release]
 debug = 1
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [dev-dependencies]
 folium-doc = { path = "../folium-doc" }

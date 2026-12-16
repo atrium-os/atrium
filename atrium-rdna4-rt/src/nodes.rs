@@ -680,6 +680,11 @@ struct Bits1024 {
     dw: [u32; NODE_DWORDS],
 }
 
+#[inline]
+pub(crate) fn bit_span_ok(bit_offset: usize, width: usize) -> bool {
+    width > 0 && width <= 64 && bit_offset.checked_add(width).is_some_and(|end| end <= 1024)
+}
+
 impl Bits1024 {
     fn new() -> Self {
         Self { dw: [0u32; NODE_DWORDS] }
@@ -687,9 +692,7 @@ impl Bits1024 {
 
     #[inline]
     fn write_bits(&mut self, bit_offset: usize, width: usize, value: u64) {
-        debug_assert!(bit_offset + width <= 1024);
-        debug_assert!(width <= 64);
-        if width == 0 {
+        if !bit_span_ok(bit_offset, width) {
             return;
         }
         let val = if width == 64 {
@@ -710,9 +713,7 @@ impl Bits1024 {
 
     #[inline]
     fn read_bits(&self, bit_offset: usize, width: usize) -> u64 {
-        debug_assert!(bit_offset + width <= 1024);
-        debug_assert!(width <= 64);
-        if width == 0 {
+        if !bit_span_ok(bit_offset, width) {
             return 0;
         }
         let word = bit_offset >> 5;
@@ -1790,5 +1791,72 @@ mod tests {
                 assert_eq!(b.read_bits(off + width, 1), 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn bits1024_node_ptr_and_align_reject_oob_and_overflow() {
+        let mut b = Bits1024::new();
+        b.write_bits(1020, 8, 0xff);
+        b.write_bits(usize::MAX, 4, 1);
+        b.write_bits(0, 65, 1);
+        assert_eq!(b.read_bits(1020, 8), 0);
+        assert_eq!(b.read_bits(0, 65), 0);
+
+        assert!(pack_node_ptr(127, NodeType::BoxFp16).is_err());
+        assert!(matches!(
+            pack_node_ptr(u64::MAX - 127, NodeType::BoxFp16),
+            Err(RtError::OutOfBounds { .. })
+        ));
+        let p = pack_node_ptr(256, NodeType::BoxQuantizedBvh8).unwrap();
+        assert_eq!(node_ptr_byte_offset(p), 256);
+
+        assert_eq!(crate::sbt::checked_align_up(100, 0), None);
+        assert_eq!(crate::sbt::checked_align_up(100, 3), None);
+        assert_eq!(crate::sbt::checked_align_up(u64::MAX, 64), None);
+        assert_eq!(crate::sbt::checked_align_up(65, 64), Some(128));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn bit_span_ok_prevents_oob_access() {
+        let off: usize = kani::any();
+        let w: usize = kani::any();
+        if bit_span_ok(off, w) {
+            assert!((1..=64).contains(&w));
+            assert!(off + w <= 1024);
+            let mut b = Bits1024::new();
+            b.write_bits(off, w, 0xaaaa_5555);
+            let _ = b.read_bits(off, w);
+        }
+    }
+
+    #[kani::proof]
+    fn checked_align_up_never_overflows_and_is_aligned() {
+        let val: u64 = kani::any();
+        let align: u64 = kani::any();
+        if let Some(aligned) = crate::sbt::checked_align_up(val, align) {
+            assert!(align.is_power_of_two());
+            assert!(aligned >= val);
+            assert_eq!(aligned & (align - 1), 0);
+        }
+    }
+
+    #[kani::proof]
+    fn pack_node_ptr_roundtrips_offset_and_tag() {
+        let off: u64 = kani::any();
+        kani::assume((off & (NODE_ALIGN_BYTES as u64 - 1)) == 0);
+        kani::assume(off <= ((u32::MAX & !0xf) as u64) << 3);
+        let p = pack_node_ptr(off, NodeType::BoxQuantizedBvh8).unwrap();
+        assert_eq!(node_ptr_byte_offset(p), off);
+        assert_eq!(node_ptr_type(p), Some(NodeType::BoxQuantizedBvh8));
     }
 }

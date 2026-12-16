@@ -73,16 +73,20 @@ struct InlineBudget {
 
 impl InlineBudget {
     fn consume(&mut self, add_insts: usize, add_blocks: usize) -> Result<(), FrontendError> {
-        self.insts = self.insts.checked_add(add_insts)
-            .filter(|&n| n <= MAX_INLINE_INSTRUCTIONS)
-            .ok_or_else(|| FrontendError::Unsupported(format!(
-                "inlining exceeded instruction budget ({MAX_INLINE_INSTRUCTIONS})"
-            )))?;
-        self.blocks = self.blocks.checked_add(add_blocks)
-            .filter(|&n| n <= MAX_INLINE_BLOCKS)
-            .ok_or_else(|| FrontendError::Unsupported(format!(
-                "inlining exceeded block budget ({MAX_INLINE_BLOCKS})"
-            )))?;
+        let Some((insts, blocks)) = crate::offsets::checked_inline_budget(
+            self.insts,
+            add_insts,
+            self.blocks,
+            add_blocks,
+            MAX_INLINE_INSTRUCTIONS,
+            MAX_INLINE_BLOCKS,
+        ) else {
+            return Err(FrontendError::Unsupported(format!(
+                "inlining exceeded budget ({MAX_INLINE_INSTRUCTIONS} insts / {MAX_INLINE_BLOCKS} blocks)"
+            )));
+        };
+        self.insts = insts;
+        self.blocks = blocks;
         Ok(())
     }
 }

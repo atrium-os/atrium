@@ -131,13 +131,52 @@ pub enum Colors<'a> {
 /// A packed DIB drawn with `usage` (0 RGB, 1 palette indices) against the
 /// device's palette `pal`; one with no room for its colour table takes
 /// the palette's colours.
+/// Overflow-safe `(row_stride_bytes, total_packed_bytes)` for uncompressed DIBs within `MAX_DIB_PIXELS`.
+pub(crate) fn checked_dib_stride_and_bytes(width: u32, height: u32, bpp: u16) -> Option<(usize, usize)> {
+    if width == 0 || height == 0 || !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32) {
+        return None;
+    }
+    if u64::from(width) * u64::from(height) > MAX_DIB_PIXELS {
+        return None;
+    }
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let row_bits = w.checked_mul(usize::from(bpp))?;
+    let stride_words = row_bits.checked_add(31)? / 32;
+    let stride = stride_words.checked_mul(4)?;
+    let total = stride.checked_mul(h)?;
+    Some((stride, total))
+}
+
+/// Overflow-safe RGBA8 output buffer byte count for decoded DIBs within `MAX_DIB_PIXELS`.
+pub(crate) fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_DIB_PIXELS {
+        return None;
+    }
+    usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)
+}
+
 pub fn decode_packed_in(b: &[u8], alpha: bool, usage: u32, pal: &[[u8; 4]]) -> Option<Dib> {
     let h = header(b)?;
     if usage == 1 {
-        return decode_in(b, b.get(h.size + h.colors * 2..)?, alpha, Colors::Indices(pal));
+        let off = h.size.checked_add(h.colors.checked_mul(2)?)?;
+        return decode_in(b, b.get(off..)?, alpha, Colors::Indices(pal));
     }
-    let needed = if matches!(h.compression, 0 | 3 | 6) { (h.width as usize * h.bpp as usize).div_ceil(32) * 4 * h.height as usize } else { 0 };
-    if h.bpp <= 8 && !pal.is_empty() && needed > 0 && b.len() < h.size + h.colors * h.entry + needed && b.len() >= h.size + needed {
+    let needed = if matches!(h.compression, 0 | 3 | 6) {
+        checked_dib_stride_and_bytes(h.width, h.height, h.bpp)?.1
+    } else {
+        0
+    };
+    let table_end = h.size.checked_add(h.colors.checked_mul(h.entry)?)?;
+    if h.bpp <= 8
+        && !pal.is_empty()
+        && needed > 0
+        && b.len() < table_end.saturating_add(needed)
+        && b.len() >= h.size.saturating_add(needed)
+    {
         return decode_in(b, &b[h.size..], alpha, Colors::Logical(pal));
     }
     decode_packed(b, alpha)
@@ -145,10 +184,11 @@ pub fn decode_packed_in(b: &[u8], alpha: bool, usage: u32, pal: &[[u8; 4]]) -> O
 
 pub fn decode_in(bmi: &[u8], bits: &[u8], alpha: bool, colors: Colors) -> Option<Dib> {
     let h = header(bmi)?;
-    let (w, ht) = (h.width as usize, h.height as usize);
-    if w == 0 || ht == 0 || w as u64 * ht as u64 > MAX_DIB_PIXELS || !matches!(h.bpp, 1 | 4 | 8 | 16 | 24 | 32) {
+    let out_bytes = checked_rgba_bytes(h.width, h.height)?;
+    if !matches!(h.bpp, 1 | 4 | 8 | 16 | 24 | 32) {
         return None;
     }
+    let (w, ht) = (h.width as usize, h.height as usize);
     let pal: Vec<[u8; 4]> = match colors {
         Colors::Own => (0..h.colors)
             .map(|i| {
@@ -160,7 +200,7 @@ pub fn decode_in(bmi: &[u8], bits: &[u8], alpha: bool, colors: Colors) -> Option
         Colors::Logical(p) => p.to_vec(),
     };
     let color = |i: usize| pal.get(i).copied().unwrap_or(if i == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] });
-    let mut out = vec![0u8; w * ht * 4];
+    let mut out = vec![0u8; out_bytes];
     let row_of = |y: usize| if h.top_down { y } else { ht - 1 - y };
     match h.compression {
         1 | 2 if h.bpp == 8 || h.bpp == 4 => {
@@ -214,7 +254,7 @@ pub fn decode_in(bmi: &[u8], bits: &[u8], alpha: bool, colors: Colors) -> Option
             }
         }
         0 | 3 | 6 => {
-            let stride = (w * h.bpp as usize).div_ceil(32) * 4;
+            let (stride, _) = checked_dib_stride_and_bytes(h.width, h.height, h.bpp)?;
             // A short last row is drawn as far as it goes; no rows at all is damage.
             if bits.is_empty() {
                 return None;

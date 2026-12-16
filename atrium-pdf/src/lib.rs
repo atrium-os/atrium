@@ -33,6 +33,8 @@ use folium_render::{Renderer, View};
 
 /// Tile edge in device pixels.
 pub const TILE: u32 = 512;
+/// Maximum tiles returned by one [`tiles_for`] viewport query.
+pub(crate) const MAX_TILE_SPAN: u32 = 64;
 /// Drawn tiles kept, in bytes of RGBA.
 pub const TILE_CACHE_BYTES: usize = 192 << 20;
 /// Display lists kept.
@@ -116,28 +118,60 @@ impl Key {
     pub fn scale(&self) -> f64 { self.scale_256 as f64 / 256.0 }
 }
 
+#[inline]
+pub(crate) fn checked_scale_key(scale: f64) -> u32 {
+    if !scale.is_finite() {
+        return 256;
+    }
+    (scale.clamp(1.0 / 64.0, SCALE_MAX) * 256.0).round().max(1.0) as u32
+}
+
+#[inline]
+pub(crate) fn bounded_tile_range(pw: f64, ph: f64, area: [f64; 4], tile: u32) -> Option<(u32, u32, u32, u32)> {
+    if tile == 0 || !pw.is_finite() || !ph.is_finite() || area.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    let t = tile as f64;
+    let (x0, y0) = (area[0].max(0.0), area[1].max(0.0));
+    let (x1, y1) = ((area[0] + area[2]).min(pw), (area[1] + area[3]).min(ph));
+    if !x1.is_finite() || !y1.is_finite() || x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let to_u32 = |v: f64| if v.is_finite() && v >= 0.0 { v.min(u32::MAX as f64) as u32 } else { 0 };
+    let c0 = to_u32((x0 / t).floor());
+    let c1 = to_u32((x1 / t).ceil()).max(c0.saturating_add(1)).min(c0.saturating_add(MAX_TILE_SPAN));
+    let r0 = to_u32((y0 / t).floor());
+    let r1 = to_u32((y1 / t).ceil()).max(r0.saturating_add(1)).min(r0.saturating_add(MAX_TILE_SPAN));
+    Some((c0, c1, r0, r1))
+}
+
 /// Quantize a device scale (px per PDF point) for tile keys.
-pub fn scale_key(scale: f64) -> u32 { (scale.clamp(1.0 / 64.0, SCALE_MAX) * 256.0).round().max(1.0) as u32 }
+pub fn scale_key(scale: f64) -> u32 {
+    checked_scale_key(scale)
+}
 
 /// The tiles of page `page` at device `scale` that meet `area` (device
 /// px from the page's top left), nearest the middle of the area first.
 pub fn tiles_for(sizes: &[(f64, f64)], page: usize, scale: f64, area: [f64; 4]) -> Vec<Key> {
     let Some(&(w, h)) = sizes.get(page) else { return vec![] };
+    let Ok(page_u32) = u32::try_from(page) else { return vec![] };
     let sk = scale_key(scale);
     let s = sk as f64 / 256.0;
     let (pw, ph) = ((w * s).ceil(), (h * s).ceil());
+    let Some((c0, c1, r0, r1)) = bounded_tile_range(pw, ph, area, TILE) else {
+        return vec![];
+    };
     let t = TILE as f64;
     let (x0, y0) = (area[0].max(0.0), area[1].max(0.0));
     let (x1, y1) = ((area[0] + area[2]).min(pw), (area[1] + area[3]).min(ph));
-    if x1 <= x0 || y1 <= y0 {
-        return vec![];
-    }
-    let (c0, c1) = ((x0 / t) as u32, ((x1 / t).ceil() as u32).max(1));
-    let (r0, r1) = ((y0 / t) as u32, ((y1 / t).ceil() as u32).max(1));
     let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-    let mut v: Vec<Key> = (r0..r1).flat_map(|row| (c0..c1).map(move |col| Key { page: page as u32, scale_256: sk, col, row })).collect();
+    let mut v: Vec<Key> = (r0..r1).flat_map(|row| (c0..c1).map(move |col| Key { page: page_u32, scale_256: sk, col, row })).collect();
     v.sort_by(|a, b| {
-        let d = |k: &Key| ((k.col as f64 + 0.5) * t - mx).powi(2) + ((k.row as f64 + 0.5) * t - my).powi(2);
+        let d = |k: &Key| {
+            let dx = (k.col as f64 + 0.5) * t - mx;
+            let dy = (k.row as f64 + 0.5) * t - my;
+            dx * dx + dy * dy
+        };
         d(a).total_cmp(&d(b))
     });
     v
@@ -621,6 +655,61 @@ mod tests {
 
         let rotated_270 = e.set_rotation(270);
         assert_eq!(rotated_270[1], (400.0, 800.0));
+    }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn nonfinite_scale_and_huge_area_tiles_stay_bounded() {
+        assert_eq!(checked_scale_key(f64::NAN), 256);
+        assert_eq!(checked_scale_key(f64::INFINITY), 256);
+        assert!(checked_scale_key(1000.0) <= (SCALE_MAX as u32) * 256);
+
+        assert!(tiles_for(&[(1e30, 1e30)], 0, 1.0, [0.0, 0.0, f64::INFINITY, 100.0]).is_empty());
+        assert!(tiles_for(&[(1000.0, 1000.0)], 0, 1.0, [f64::NAN, 0.0, 100.0, 100.0]).is_empty());
+        assert_eq!(bounded_tile_range(1e30, 1e30, [0.0, 0.0, 1e30, 1e30], TILE), Some((0, MAX_TILE_SPAN, 0, MAX_TILE_SPAN)));
+        let huge_tiles = tiles_for(&[(1e30, 1e30)], 0, 1.0, [0.0, 0.0, 4096.0, 4096.0]);
+        assert!(huge_tiles.len() <= (MAX_TILE_SPAN as usize) * (MAX_TILE_SPAN as usize));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn checked_scale_key_always_in_valid_band() {
+        let s: f64 = kani::any();
+        let sk = checked_scale_key(s);
+        assert!(sk >= 1 && sk <= (SCALE_MAX as u32) * 256);
+    }
+
+    #[kani::proof]
+    fn normalize_rotation_always_quarter_turn() {
+        let deg: u16 = kani::any();
+        let rot = normalize_rotation(deg);
+        assert!(matches!(rot, 0 | 90 | 180 | 270));
+    }
+
+    #[kani::proof]
+    fn bounded_tile_range_always_bounded() {
+        let pw: f64 = kani::any();
+        let ph: f64 = kani::any();
+        let a0: f64 = kani::any();
+        let a1: f64 = kani::any();
+        let a2: f64 = kani::any();
+        let a3: f64 = kani::any();
+        let tile: u32 = kani::any();
+        kani::assume(!pw.is_finite() || (pw >= 0.0 && pw <= 1e7));
+        kani::assume(!ph.is_finite() || (ph >= 0.0 && ph <= 1e7));
+        kani::assume(tile == 0 || tile >= 64);
+        if let Some((c0, c1, r0, r1)) = bounded_tile_range(pw, ph, [a0, a1, a2, a3], tile) {
+            assert!(c1 >= c0 && c1 - c0 <= MAX_TILE_SPAN);
+            assert!(r1 >= r0 && r1 - r0 <= MAX_TILE_SPAN);
+        }
     }
 }
 pub mod sanitized;

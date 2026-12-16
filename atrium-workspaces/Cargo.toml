@@ -20,3 +20,6 @@ fresco-client = { path = "../fresco-client" }
 pergola = { path = "../pergola" }
 fresco-protocol = { path = "../fresco-protocol" }
 portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

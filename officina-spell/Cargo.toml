@@ -10,3 +10,6 @@ description = "Spell checking for Officina (docs/spec/officina.md §13, O3f): a 
 
 [profile.release]
 debug = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

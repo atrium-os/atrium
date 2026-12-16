@@ -46,6 +46,30 @@ pub struct MonoAtlas {
 const ATLAS_W: u32 = 512;
 const ATLAS_H: u32 = 512;
 
+#[inline]
+pub(crate) fn checked_glyph_subrect(
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    w: u32,
+    h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if !u0.is_finite() || !v0.is_finite() || !u1.is_finite() || !v1.is_finite() || w == 0 || h == 0 {
+        return None;
+    }
+    let su0 = ((u0.clamp(0.0, 1.0) * w as f32).round() as u32).min(w);
+    let sv0 = ((v0.clamp(0.0, 1.0) * h as f32).round() as u32).min(h);
+    let su1 = ((u1.clamp(0.0, 1.0) * w as f32).round() as u32).min(w);
+    let sv1 = ((v1.clamp(0.0, 1.0) * h as f32).round() as u32).min(h);
+    let gw = su1.saturating_sub(su0);
+    let gh = sv1.saturating_sub(sv0);
+    if gw == 0 || gh == 0 {
+        return None;
+    }
+    Some((su0, sv0, gw, gh))
+}
+
 impl MonoAtlas {
     /// Build an atlas containing every printable-ASCII glyph from
     /// `font_data` at `size_px`, upload it to the connection's CAS,
@@ -81,20 +105,15 @@ impl MonoAtlas {
                 Some(q) => *q,
                 None    => continue,
             };
-            let su0 = (q.u0 * a.width  as f32).round() as u32;
-            let sv0 = (q.v0 * a.height as f32).round() as u32;
-            let su1 = (q.u1 * a.width  as f32).round() as u32;
-            let sv1 = (q.v1 * a.height as f32).round() as u32;
-            let gw = su1.saturating_sub(su0);
-            let gh = sv1.saturating_sub(sv0);
-            if gw == 0 || gh == 0 { continue; }
-
-            if shelf_x + gw + 1 > ATLAS_W {
+            let Some((su0, sv0, gw, gh)) = checked_glyph_subrect(q.u0, q.v0, q.u1, q.v1, a.width, a.height) else {
+                continue;
+            };
+            if shelf_x.saturating_add(gw).saturating_add(1) > ATLAS_W {
                 shelf_x = 1;
-                shelf_y += shelf_h + 1;
+                shelf_y = shelf_y.saturating_add(shelf_h).saturating_add(1);
                 shelf_h = 0;
             }
-            if shelf_y + gh + 1 > ATLAS_H {
+            if shelf_x.saturating_add(gw).saturating_add(1) > ATLAS_W || shelf_y.saturating_add(gh).saturating_add(1) > ATLAS_H {
                 return Err(io::Error::new(io::ErrorKind::Other, format!(
                     "glyph atlas overflow at U+{:04X}; bump ATLAS_H or shrink font",
                     byte as u32)));

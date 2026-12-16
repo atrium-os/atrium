@@ -13,3 +13,6 @@ path = "src/lib.rs"
 # Deliberately none. Runtime helpers are pure compute over
 # raw byte buffers; pulling in dependencies here would
 # bloat the shader runtime footprint.
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

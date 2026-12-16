@@ -11,6 +11,38 @@ use folium_syntax::{Document, Object, Stream};
 /// of §6 for formats that can't decode small).
 pub const FRAME_MAX: u64 = 100 << 20;
 
+#[inline]
+pub(crate) fn checked_rgba_len(w: u32, h: u32) -> Option<usize> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let px = u64::from(w).checked_mul(u64::from(h))?;
+    if px > FRAME_MAX {
+        return None;
+    }
+    usize::try_from(px.checked_mul(4)?).ok()
+}
+
+#[inline]
+pub(crate) fn checked_alpha_compat(img_w: u32, img_h: u32, img_len: usize, a_w: u32, a_h: u32, a_len: usize) -> bool {
+    let Some(need_img) = checked_rgba_len(img_w, img_h) else { return false };
+    let Some(need_a) = checked_rgba_len(a_w, a_h) else { return false };
+    img_len >= need_img && a_len >= need_a
+}
+
+#[inline]
+pub(crate) fn downsample_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> Option<(u32, u32, u32, u32)> {
+    let mw = max_w.max(1);
+    let mh = max_h.max(1);
+    let fx = w.div_ceil(mw).max(1);
+    let fy = h.div_ceil(mh).max(1);
+    let nw = w.div_ceil(fx);
+    let nh = h.div_ceil(fy);
+    checked_rgba_len(w, h)?;
+    checked_rgba_len(nw, nh)?;
+    Some((fx, fy, nw, nh))
+}
+
 pub struct Rgba {
     pub w: u32,
     pub h: u32,
@@ -122,8 +154,9 @@ fn raw(doc: &Document, st: &Stream, data: &[u8], w: u32, h: u32) -> Option<Rgba>
         Some(a) if a.len() >= 2 * n => a.iter().map(|o| o.as_f64().unwrap_or(0.0) as f32).collect(),
         _ => (0..n).flat_map(|_| if indexed { [0.0, max] } else { [0.0, 1.0] }).collect(),
     };
-    let stride = (w as usize * n * bpc as usize).div_ceil(8);
-    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    let stride = (w as usize).checked_mul(n)?.checked_mul(bpc as usize)?.div_ceil(8);
+    let cap = checked_rgba_len(w, h)?;
+    let mut px = Vec::with_capacity(cap);
     let mut row = Vec::new();
     let mut comps = vec![0f32; n];
     // Fast paths for the common 8-bit device spaces.
@@ -179,7 +212,7 @@ fn jpeg(data: &[u8], w: u32, h: u32, st: &Stream, doc: &Document) -> Option<Rgba
     } else {
         dec.decode().ok()?
     };
-    if px.len() != (jw * jh * 4) as usize {
+    if checked_rgba_len(jw, jh) != Some(px.len()) {
         return None;
     }
     let _ = (w, h);
@@ -187,6 +220,9 @@ fn jpeg(data: &[u8], w: u32, h: u32, st: &Stream, doc: &Document) -> Option<Rgba
 }
 
 fn apply_alpha(img: &mut Rgba, a: &Rgba, matte: Option<[f32; 3]>) {
+    if !checked_alpha_compat(img.w, img.h, img.px.len(), a.w, a.h, a.px.len()) {
+        return;
+    }
     for y in 0..img.h {
         let ay = (y as u64 * a.h as u64 / img.h as u64) as u32;
         for x in 0..img.w {
@@ -215,20 +251,29 @@ fn apply_alpha(img: &mut Rgba, a: &Rgba, matte: Option<[f32; 3]>) {
 
 /// Box-filter down so neither side exceeds the target (never up).
 fn downsample(img: Rgba, max_w: u32, max_h: u32) -> Rgba {
-    let fx = img.w.div_ceil(max_w).max(1);
-    let fy = img.h.div_ceil(max_h).max(1);
+    let Some((fx, fy, nw, nh)) = downsample_dims(img.w, img.h, max_w, max_h) else {
+        return img;
+    };
     if fx == 1 && fy == 1 {
         return img;
     }
-    let (nw, nh) = (img.w.div_ceil(fx), img.h.div_ceil(fy));
-    let mut px = vec![0u8; (nw * nh * 4) as usize];
+    let Some(need_in) = checked_rgba_len(img.w, img.h) else {
+        return img;
+    };
+    let Some(out_len) = checked_rgba_len(nw, nh) else {
+        return img;
+    };
+    if img.px.len() < need_in {
+        return img;
+    }
+    let mut px = vec![0u8; out_len];
     for y in 0..nh {
         for x in 0..nw {
             let mut acc = [0u32; 4];
             let mut n = 0;
-            for sy in y * fy..((y + 1) * fy).min(img.h) {
-                let row = (sy * img.w) as usize * 4;
-                for sx in x * fx..((x + 1) * fx).min(img.w) {
+            for sy in y * fy..y.saturating_add(1).saturating_mul(fy).min(img.h) {
+                let row = (sy as usize * img.w as usize) * 4;
+                for sx in x * fx..x.saturating_add(1).saturating_mul(fx).min(img.w) {
                     let i = row + sx as usize * 4;
                     for k in 0..4 {
                         acc[k] += img.px[i + k] as u32;
@@ -236,11 +281,86 @@ fn downsample(img: Rgba, max_w: u32, max_h: u32) -> Rgba {
                     n += 1;
                 }
             }
-            let o = ((y * nw + x) * 4) as usize;
+            let o = ((y as usize * nw as usize) + x as usize) * 4;
             for k in 0..4 {
                 px[o + k] = (acc[k] / n.max(1)) as u8;
             }
         }
     }
     Rgba { w: nw, h: nh, px }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn degenerate_image_dims_and_zero_targets_never_panic() {
+        assert_eq!(checked_rgba_len(0, 10), None);
+        assert_eq!(checked_rgba_len(1 << 16, 1 << 16), None);
+        assert_eq!(checked_rgba_len(4, 3), Some(48));
+
+        let mut img = Rgba { w: 4, h: 4, px: vec![200u8; 4 * 4 * 4] };
+        let empty_alpha = Rgba { w: 2, h: 2, px: vec![1u8; 4] };
+        apply_alpha(&mut img, &empty_alpha, None);
+        assert_eq!(img.px[0], 200);
+
+        let alpha = Rgba { w: 2, h: 2, px: vec![128u8; 2 * 2 * 4] };
+        apply_alpha(&mut img, &alpha, None);
+        assert!(img.px[0] < 200);
+
+        let down = downsample(img, 0, 0);
+        assert_eq!((down.w, down.h, down.px.len()), (1, 1, 4));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn checked_rgba_len_enforces_frame_max() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        kani::assume(w <= 1024 && h <= 1024);
+        if let Some(bytes) = checked_rgba_len(w, h) {
+            assert!(w > 0 && h > 0);
+            assert!(u64::from(w) * u64::from(h) <= FRAME_MAX);
+            assert_eq!(bytes as u64, u64::from(w) * u64::from(h) * 4);
+        } else {
+            assert!(w == 0 || h == 0);
+        }
+    }
+
+    #[kani::proof]
+    fn checked_alpha_compat_requires_valid_buffers() {
+        let iw: u32 = kani::any();
+        let ih: u32 = kani::any();
+        let aw: u32 = kani::any();
+        let ah: u32 = kani::any();
+        kani::assume(iw <= 64 && ih <= 64 && aw <= 64 && ah <= 64);
+        let il: usize = kani::any();
+        let al: usize = kani::any();
+        if checked_alpha_compat(iw, ih, il, aw, ah, al) {
+            assert!(iw > 0 && ih > 0 && aw > 0 && ah > 0);
+            assert!(il >= (iw as usize) * (ih as usize) * 4);
+            assert!(al >= (aw as usize) * (ah as usize) * 4);
+        }
+    }
+
+    #[kani::proof]
+    fn downsample_dims_respects_max_bounds() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let mw: u32 = kani::any();
+        let mh: u32 = kani::any();
+        kani::assume(w <= 1024 && h <= 1024);
+        if let Some((fx, fy, nw, nh)) = downsample_dims(w, h, mw, mh) {
+            assert!(fx >= 1 && fy >= 1);
+            assert!(nw >= 1 && nw <= mw.max(1));
+            assert!(nh >= 1 && nh <= mh.max(1));
+        } else {
+            assert!(w == 0 || h == 0);
+        }
+    }
 }

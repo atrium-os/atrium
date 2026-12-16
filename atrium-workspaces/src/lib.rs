@@ -137,9 +137,9 @@ pub struct State {
     pub note: Option<(String, bool)>,
 }
 
-/// portcullisd's rule for a name.
-pub fn valid_name(n: &str) -> bool {
-    let b = n.as_bytes();
+/// Zero-allocation byte check for portcullisd workspace naming rules.
+#[inline]
+pub(crate) fn valid_name_bytes(b: &[u8]) -> bool {
     !b.is_empty()
         && b.len() <= 32
         && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
@@ -147,16 +147,44 @@ pub fn valid_name(n: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
+/// portcullisd's rule for a name.
+pub fn valid_name(n: &str) -> bool {
+    valid_name_bytes(n.as_bytes())
+}
+
+/// Zero-allocation byte check for portcullisd registry hostname rules.
+#[inline]
+pub(crate) fn valid_host_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > 253 {
+        return false;
+    }
+    if matches!(b[0], b'.' | b'-') || matches!(b[b.len() - 1], b'.' | b'-') {
+        return false;
+    }
+    let mut has_alpha = false;
+    let mut prev = b'\0';
+    for &c in b {
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-') {
+            return false;
+        }
+        if c == b'.' && prev == b'.' {
+            return false;
+        }
+        if (c == b'-' && prev == b'.') || (c == b'.' && prev == b'-') {
+            return false;
+        }
+        if c.is_ascii_lowercase() {
+            has_alpha = true;
+        }
+        prev = c;
+    }
+    has_alpha
+}
+
 /// portcullisd's rule for a host on the list: a plain name, no wildcard, no
 /// address.
 pub fn valid_host(h: &str) -> bool {
-    !h.is_empty()
-        && h.len() <= 253
-        && !h.starts_with(['.', '-'])
-        && !h.ends_with('.')
-        && h.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-        && h.bytes().any(|b| b.is_ascii_lowercase())
+    valid_host_bytes(h.as_bytes())
 }
 
 pub fn title(name: &str) -> String {
@@ -748,11 +776,19 @@ pub fn rows_top() -> f32 {
     HEADER_BAR_H + em(36.0)
 }
 
+#[inline]
+pub(crate) fn checked_row_y(i: usize, top: f32, rh: f32) -> f32 {
+    if !top.is_finite() || !rh.is_finite() || rh <= 0.0 {
+        return 0.0;
+    }
+    top + (i.min(100_000) as f32) * rh
+}
+
 /// Where row `i` of the list is (for checks that click it).
 pub fn row_rect(i: usize) -> Rect {
     Rect::new(
         em(8.0),
-        rows_top() + i as f32 * row_h(),
+        checked_row_y(i, rows_top(), row_h()),
         list_w() - em(16.0),
         row_h() - em(4.0),
     )
@@ -2293,5 +2329,71 @@ mod tests {
                 hosts: None
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn name_host_and_row_y_reject_degenerate_inputs() {
+        assert!(!valid_name(""));
+        assert!(!valid_name("-bad"));
+        assert!(!valid_name(&"a".repeat(33)));
+        assert!(valid_name("work-1"));
+
+        assert!(!valid_host(""));
+        assert!(!valid_host("a..b"));
+        assert!(!valid_host("a.-b"));
+        assert!(!valid_host("a.b-"));
+        assert!(valid_host("crates.io"));
+
+        let y = checked_row_y(usize::MAX, 100.0, 52.0);
+        assert!(y.is_finite() && y >= 100.0);
+        assert_eq!(checked_row_y(5, f32::NAN, 52.0), 0.0);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn valid_name_bytes_enforces_charset_and_len() {
+        let buf: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 6);
+        if valid_name_bytes(&buf[..len]) {
+            assert!(len >= 1);
+            assert!(buf[0].is_ascii_lowercase() || buf[0].is_ascii_digit());
+        }
+        assert!(!valid_name_bytes(&[b'a'; 33]));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn valid_host_bytes_rejects_empty_dots_and_oversize() {
+        let buf: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 6);
+        if valid_host_bytes(&buf[..len]) {
+            assert!(len >= 1);
+            assert!(!matches!(buf[0], b'.' | b'-'));
+            assert!(!matches!(buf[len - 1], b'.' | b'-'));
+        }
+        assert!(!valid_host_bytes(&[b'a'; 254]));
+    }
+
+    #[kani::proof]
+    fn checked_row_y_always_finite_and_bounded() {
+        let i: usize = kani::any();
+        let top: f32 = kani::any();
+        let rh: f32 = kani::any();
+        kani::assume(!top.is_finite() || (top >= -1e5 && top <= 1e5));
+        kani::assume(!rh.is_finite() || (rh >= -1e3 && rh <= 1e3));
+        let y = checked_row_y(i, top, rh);
+        assert!(y.is_finite());
     }
 }

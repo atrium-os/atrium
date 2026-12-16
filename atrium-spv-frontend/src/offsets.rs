@@ -46,6 +46,39 @@ pub struct OffsetTable {
     pub offsets: Vec<u32>,
 }
 
+#[inline]
+pub(crate) fn spirv_header_ok(len: usize) -> bool {
+    len >= 20 && (len & 3) == 0 && len <= u32::MAX as usize
+}
+
+#[inline]
+pub(crate) fn spirv_step(byte_off: usize, word_count: u16, total_len: usize) -> Option<(u32, usize)> {
+    if word_count == 0 {
+        return None;
+    }
+    let off_u32 = u32::try_from(byte_off).ok()?;
+    let instr_bytes = (word_count as usize).checked_mul(4)?;
+    let next = byte_off.checked_add(instr_bytes)?;
+    if next > total_len {
+        return None;
+    }
+    Some((off_u32, next))
+}
+
+#[inline]
+pub(crate) fn checked_inline_budget(
+    cur_insts: usize,
+    add_insts: usize,
+    cur_blocks: usize,
+    add_blocks: usize,
+    max_insts: usize,
+    max_blocks: usize,
+) -> Option<(usize, usize)> {
+    let insts = cur_insts.checked_add(add_insts).filter(|&n| n <= max_insts)?;
+    let blocks = cur_blocks.checked_add(add_blocks).filter(|&n| n <= max_blocks)?;
+    Some((insts, blocks))
+}
+
 impl OffsetTable {
     /// Walk the SPIR-V byte stream and record offsets.
     pub fn build(spirv: &[u8]) -> Result<Self, FrontendError> {
@@ -54,9 +87,9 @@ impl OffsetTable {
                 "SPIR-V shorter than 5-word header".to_string(),
             ));
         }
-        if spirv.len() % 4 != 0 {
+        if !spirv_header_ok(spirv.len()) {
             return Err(FrontendError::Malformed(format!(
-                "SPIR-V byte length {} is not a multiple of 4",
+                "SPIR-V byte length {} is invalid (must be a 4-byte multiple fitting in u32)",
                 spirv.len(),
             )));
         }
@@ -70,21 +103,21 @@ impl OffsetTable {
             let header = u32::from_le_bytes(
                 spirv[byte_off..byte_off + 4].try_into().unwrap(),
             );
-            let word_count = (header >> 16) as usize;
-            if word_count == 0 {
+            let word_count_u16 = (header >> 16) as u16;
+            if word_count_u16 == 0 {
                 return Err(FrontendError::Malformed(format!(
                     "instruction at byte offset {byte_off} has word_count=0",
                 )));
             }
-            offsets.push(byte_off as u32);
-            byte_off += word_count * 4;
-            if byte_off > spirv.len() {
+            let Some((off_u32, next)) = spirv_step(byte_off, word_count_u16, spirv.len()) else {
                 return Err(FrontendError::Malformed(format!(
-                    "instruction at byte offset {} claims word_count {} \
+                    "instruction at byte offset {byte_off} claims word_count {} \
                      which overruns the {}-byte module",
-                    offsets.last().copied().unwrap_or(0), word_count, spirv.len(),
+                    word_count_u16, spirv.len(),
                 )));
-            }
+            };
+            offsets.push(off_u32);
+            byte_off = next;
         }
         Ok(OffsetTable { offsets })
     }
@@ -179,5 +212,69 @@ mod tests {
         assert_eq!(table.get(0), 20);
         assert_eq!(table.get(2), 28);
         assert_eq!(table.get(99), 0);
+    }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn spirv_header_step_and_budget_reject_overflow_and_zero_words() {
+        assert!(!spirv_header_ok(19));
+        assert!(!spirv_header_ok(21));
+        assert!(spirv_header_ok(20));
+
+        assert_eq!(spirv_step(20, 0, 100), None);
+        assert_eq!(spirv_step(20, u16::MAX, 100), None);
+        assert_eq!(spirv_step(usize::MAX - 2, 1, usize::MAX), None);
+        assert_eq!(spirv_step(20, 2, 28), Some((20, 28)));
+
+        assert_eq!(checked_inline_budget(usize::MAX, 1, 0, 1, 100, 100), None);
+        assert_eq!(checked_inline_budget(50, 51, 0, 1, 100, 100), None);
+        assert_eq!(checked_inline_budget(50, 50, 10, 5, 100, 100), Some((100, 15)));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn spirv_header_ok_requires_header_and_alignment() {
+        let len: usize = kani::any();
+        let ok = spirv_header_ok(len);
+        if ok {
+            assert!(len >= 20 && len % 4 == 0 && len <= u32::MAX as usize);
+        } else {
+            assert!(len < 20 || len % 4 != 0 || len > u32::MAX as usize);
+        }
+    }
+
+    #[kani::proof]
+    fn spirv_step_no_overflow_and_bounded() {
+        let off: usize = kani::any();
+        let wc: u16 = kani::any();
+        let total: usize = kani::any();
+        if let Some((u, next)) = spirv_step(off, wc, total) {
+            assert!(wc >= 1);
+            assert_eq!(u as usize, off);
+            assert!(next > off);
+            assert!(next <= total);
+        }
+    }
+
+    #[kani::proof]
+    fn checked_inline_budget_never_exceeds_caps() {
+        let ci: usize = kani::any();
+        let ai: usize = kani::any();
+        let cb: usize = kani::any();
+        let ab: usize = kani::any();
+        let mi: usize = kani::any();
+        let mb: usize = kani::any();
+        if let Some((ni, nb)) = checked_inline_budget(ci, ai, cb, ab, mi, mb) {
+            assert!(ni >= ci && ni >= ai && ni <= mi);
+            assert!(nb >= cb && nb >= ab && nb <= mb);
+        }
     }
 }

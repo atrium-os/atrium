@@ -338,14 +338,14 @@ impl Connection {
     fn created(&mut self, op: &str, payload: &[u8]) -> io::Result<u32> {
         let r: fresco_protocol::WindowCreateReply = decode(payload)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("decode {op} reply: {e}")))?;
-        self.scales.insert(r.window_id, r.scale_milli as f32 / 1000.0);
+        self.scales.insert(r.window_id, scale_from_milli(r.scale_milli));
         Ok(r.window_id)
     }
 
     /// An event on its way to the app: note a scale it carries.
     fn note(&mut self, ev: Event) -> Event {
         if let Event::Resized { window_id, scale, .. } = ev {
-            self.scales.insert(window_id, scale);
+            self.scales.insert(window_id, sanitize_scale(scale));
         }
         ev
     }
@@ -1392,6 +1392,20 @@ impl<'a> Drop for FrameBuilder<'a> {
     }
 }
 
+#[inline]
+pub(crate) fn sanitize_scale(scale: f32) -> f32 {
+    if !scale.is_finite() || scale <= 0.0 {
+        1.0
+    } else {
+        scale.clamp(0.125, 16.0)
+    }
+}
+
+#[inline]
+pub(crate) fn scale_from_milli(scale_milli: u32) -> f32 {
+    sanitize_scale(scale_milli as f32 / 1000.0)
+}
+
 impl Event {
     /// This event with its geometry in the window's device pixels rather
     /// than points: for a client that draws and lays out in device pixels
@@ -1399,7 +1413,7 @@ impl Event {
     /// §3). `scale` is the window's (`Connection::window_scale`); a
     /// `Resized` takes its own and reports the buffer size.
     pub fn in_device_px(self, scale: f32) -> Event {
-        let k = scale;
+        let k = sanitize_scale(scale);
         match self {
             Event::Resized { window_id, scale, buffer_width, buffer_height, .. } => Event::Resized {
                 window_id, width: buffer_width as f32, height: buffer_height as f32, scale, buffer_width, buffer_height,
@@ -1433,7 +1447,7 @@ fn decode_event(op: u16, payload: &[u8]) -> Event {
         EV_WINDOW_RESIZED => match decode::<WindowResizedEvent>(payload) {
             Ok(p) => Event::Resized {
                 window_id: p.window_id, width: p.width, height: p.height,
-                scale: p.scale_milli as f32 / 1000.0,
+                scale: scale_from_milli(p.scale_milli),
                 buffer_width: p.buffer_width, buffer_height: p.buffer_height,
             },
             Err(_) => Event::Unknown { op, payload: payload.to_vec() },
@@ -1695,6 +1709,67 @@ mod tests {
                 assert_eq!(payload, vec![1, 2]);
             }
             other => panic!("expected Unknown, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod w18_tests {
+    use super::*;
+
+    #[test]
+    fn scale_sanitization_and_mono_subrect_reject_degenerate_inputs() {
+        assert_eq!(sanitize_scale(f32::NAN), 1.0);
+        assert_eq!(sanitize_scale(0.0), 1.0);
+        assert_eq!(sanitize_scale(-2.0), 1.0);
+        assert_eq!(sanitize_scale(100.0), 16.0);
+        assert_eq!(scale_from_milli(0), 1.0);
+        assert_eq!(scale_from_milli(2000), 2.0);
+
+        let ev = Event::PointerMotion { window_id: 1, x: 10.0, y: 20.0 }.in_device_px(f32::NAN);
+        match ev {
+            Event::PointerMotion { x, y, .. } => assert_eq!((x, y), (10.0, 20.0)),
+            _ => panic!("expected PointerMotion"),
+        }
+
+        assert_eq!(crate::mono_atlas::checked_glyph_subrect(f32::NAN, 0.0, 1.0, 1.0, 64, 64), None);
+        assert_eq!(crate::mono_atlas::checked_glyph_subrect(0.0, 0.0, 1.0, 1.0, 0, 64), None);
+        assert_eq!(crate::mono_atlas::checked_glyph_subrect(0.75, 0.5, 0.25, 0.75, 64, 64), None);
+        assert_eq!(crate::mono_atlas::checked_glyph_subrect(0.25, 0.25, 0.75, 0.5, 64, 64), Some((16, 16, 32, 16)));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn sanitize_scale_always_finite_positive_and_clamped() {
+        let s: f32 = kani::any();
+        let out = sanitize_scale(s);
+        assert!(out.is_finite() && out >= 0.125 && out <= 16.0);
+    }
+
+    #[kani::proof]
+    fn scale_from_milli_always_in_valid_band() {
+        let m: u32 = kani::any();
+        let out = scale_from_milli(m);
+        assert!(out.is_finite() && out >= 0.125 && out <= 16.0);
+    }
+
+    #[kani::proof]
+    fn checked_glyph_subrect_always_within_atlas_bounds() {
+        let u0: f32 = kani::any();
+        let v0: f32 = kani::any();
+        let u1: f32 = kani::any();
+        let v1: f32 = kani::any();
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        kani::assume(w <= 4096 && h <= 4096);
+        if let Some((su0, sv0, gw, gh)) = crate::mono_atlas::checked_glyph_subrect(u0, v0, u1, v1, w, h) {
+            assert!(gw > 0 && gh > 0);
+            assert!(su0 + gw <= w);
+            assert!(sv0 + gh <= h);
         }
     }
 }
