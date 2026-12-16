@@ -25,7 +25,7 @@ pub struct Corrupt;
 
 impl PcmRing {
     fn bytes_for(cap: u32, ch: u16) -> usize {
-        DATA + cap as usize * ch as usize * 4
+        checked_ring_bytes(cap as u64, ch).expect("ring size overflow")
     }
 
     /// Supervisor: a new ring of `capacity` frames. Returns the descriptor
@@ -90,11 +90,7 @@ impl PcmRing {
     /// Supervisor: frames ready to read, or `Corrupt` if the worker's
     /// counter is out of range.
     pub fn readable(&self) -> Result<u64, Corrupt> {
-        let (w, r) = (self.w(), self.r());
-        if w < r || w - r > self.cap {
-            return Err(Corrupt);
-        }
-        Ok(w - r)
+        checked_ring_readable(self.w(), self.r(), self.cap)
     }
 
     pub fn read_pos(&self) -> u64 {
@@ -109,12 +105,7 @@ impl PcmRing {
         let b = &self.map.bytes()[DATA..];
         for (i, o) in out.iter_mut().take(frames * ch).enumerate() {
             let pos = ((r as usize % cap) * ch + i) % (cap * ch);
-            *o = f32::from_le_bytes(b[pos * 4..pos * 4 + 4].try_into().unwrap());
-            // Hostile samples: a NaN or huge value must not reach the mixer.
-            if !o.is_finite() {
-                *o = 0.0;
-            }
-            *o = o.clamp(-1.0, 1.0);
+            *o = sanitize_pcm_sample(f32::from_le_bytes(b[pos * 4..pos * 4 + 4].try_into().unwrap()));
         }
         self.map.atomic_u64(8).store(r + frames as u64, Ordering::Release);
         Ok(frames)
@@ -122,8 +113,7 @@ impl PcmRing {
 
     /// Supervisor: drop everything before ring position `pos` (a seek).
     pub fn skip_to(&mut self, pos: u64) -> Result<(), Corrupt> {
-        let (w, r) = (self.w(), self.r());
-        if pos < r || pos > w {
+        if !is_valid_skip_target(self.w(), self.r(), pos) {
             return Err(Corrupt);
         }
         self.map.atomic_u64(8).store(pos, Ordering::Release);
@@ -151,5 +141,92 @@ mod tests {
         // A worker that lies about its counter is caught.
         wr.map.atomic_u64(0).store(1000, Ordering::Release);
         assert_eq!(rd.readable(), Err(Corrupt));
+    }
+}
+
+/// Computes total ring-buffer shared memory size in bytes, rejecting overflow.
+#[inline]
+pub(crate) fn checked_ring_bytes(cap_frames: u64, channels: u16) -> Option<usize> {
+    let frames = usize::try_from(cap_frames).ok()?;
+    let samples = frames.checked_mul(usize::from(channels))?;
+    let payload = samples.checked_mul(std::mem::size_of::<f32>())?;
+    DATA.checked_add(payload)
+}
+
+/// Validates ring write/read cursors against capacity and returns readable frame count.
+#[inline]
+pub(crate) fn checked_ring_readable(w: u64, r: u64, cap: u64) -> Result<u64, Corrupt> {
+    w.checked_sub(r).filter(|&d| d <= cap).ok_or(Corrupt)
+}
+
+/// Whether `pos` lies within `[r, w]` for a ring skip.
+#[inline]
+pub(crate) const fn is_valid_skip_target(w: u64, r: u64, pos: u64) -> bool {
+    pos >= r && pos <= w
+}
+
+/// Replaces non-finite PCM samples with `0.0` and clamps to `[-1.0, 1.0]`.
+#[inline]
+pub(crate) fn sanitize_pcm_sample(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn ring_bytes_cursor_and_sample_sanitization() {
+        assert_eq!(checked_ring_bytes(u64::MAX, 2), None);
+        assert_eq!(checked_ring_bytes(4, 2), Some(DATA + 32));
+        assert_eq!(checked_ring_readable(10, 4, 8), Ok(6));
+        assert_eq!(checked_ring_readable(3, 4, 8), Err(Corrupt));
+        assert_eq!(checked_ring_readable(20, 4, 8), Err(Corrupt));
+        assert!(is_valid_skip_target(10, 4, 7));
+        assert!(!is_valid_skip_target(10, 4, 11));
+        assert_eq!(sanitize_pcm_sample(f32::NAN), 0.0);
+        assert_eq!(sanitize_pcm_sample(5.0), 1.0);
+        assert_eq!(sanitize_pcm_sample(-3.5), -1.0);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_checked_ring_bytes() {
+        let cap: u32 = kani::any();
+        let ch: u16 = kani::any();
+        match checked_ring_bytes(cap as u64, ch) {
+            None => {}
+            Some(total) => {
+                assert!(total >= DATA);
+                assert_eq!((total - DATA) % 4, 0);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_ring_readable_and_skip() {
+        let w: u64 = kani::any();
+        let r: u64 = kani::any();
+        let cap: u64 = kani::any();
+        let pos: u64 = kani::any();
+        match checked_ring_readable(w, r, cap) {
+            Ok(avail) => {
+                assert!(w >= r && avail <= cap);
+                assert_eq!(is_valid_skip_target(w, r, pos), r <= pos && pos <= w);
+            }
+            Err(_) => { assert!(w < r || w - r > cap); }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_sanitize_pcm_sample() {
+        let v: f32 = kani::any();
+        let out = sanitize_pcm_sample(v);
+        assert!(out.is_finite());
+        assert!(out >= -1.0 && out <= 1.0);
     }
 }

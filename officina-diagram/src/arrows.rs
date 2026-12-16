@@ -122,9 +122,7 @@ pub fn build_arrow(
     let nx = -uy;
     let ny = ux;
     let sw = stroke_w_in.max(1.0 / 72.0);
-    let base = (sw * 6.5).max(0.08);
-    let scale = arrow_size_scale(size_id);
-    let l = base * scale;
+    let l = arrow_head_length(size_id, stroke_w_in)?;
     let hw = l * 0.45;
     let pt = |back: f64, side: f64| (tip.0 - ux * back + nx * side, tip.1 - uy * back + ny * side);
 
@@ -1124,5 +1122,76 @@ pub fn visio_dash_pattern(pattern_id: u8, width_pt: f64) -> DashPattern {
             None => DashPattern::Solid,
         },
         _ => DashPattern::Solid,
+    }
+}
+
+/// Computes arrowhead length in inches from Visio `size_id` and `stroke_w_in`, rejecting non-finite widths/lengths.
+#[inline]
+pub fn arrow_head_length(size_id: u8, stroke_w_in: f64) -> Option<f64> {
+    if !stroke_w_in.is_finite() {
+        return None;
+    }
+    let sw = stroke_w_in.max(1.0 / 72.0);
+    let base = (sw * 6.5).max(0.08);
+    let l = base * arrow_size_scale(size_id);
+    if l.is_finite() { Some(l) } else { None }
+}
+
+/// Whether `style_id` is an explicit Visio arrowhead style (`1..=MAX_ARROW_STYLE`).
+#[inline]
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+pub(crate) const fn is_valid_arrow_style(style_id: u8) -> bool {
+    style_id >= 1 && style_id <= MAX_ARROW_STYLE
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn arrow_length_and_style_bounds() {
+        assert_eq!(arrow_head_length(2, f64::NAN), None);
+        assert_eq!(arrow_head_length(2, f64::MAX), None);
+        assert!(arrow_head_length(0, 0.0).unwrap() >= 0.08 * 0.65);
+        assert!(build_arrow(4, 2, (0.0, 0.0), (1.0, 0.0), f64::MAX).is_none());
+        assert!(is_valid_arrow_style(1));
+        assert!(is_valid_arrow_style(MAX_ARROW_STYLE));
+        assert!(!is_valid_arrow_style(0));
+        assert!(!is_valid_arrow_style(MAX_ARROW_STYLE + 1));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_arrow_size_scale_bounds() {
+        let size_id: u8 = kani::any();
+        let s = arrow_size_scale(size_id);
+        assert!(s.is_finite());
+        assert!(s >= 0.65 && s <= 2.75);
+    }
+
+    #[kani::proof]
+    fn verify_arrow_head_length_finite() {
+        let size_id: u8 = kani::any();
+        let stroke_w_in: f64 = kani::any();
+        match arrow_head_length(size_id, stroke_w_in) {
+            None => {}
+            Some(l) => {
+                assert!(stroke_w_in.is_finite());
+                assert!(l.is_finite());
+                assert!(l >= 0.05);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_is_valid_arrow_style_and_line_none() {
+        let style_id: u8 = kani::any();
+        let pattern_id: u8 = kani::any();
+        assert_eq!(is_valid_arrow_style(style_id), style_id >= 1 && style_id <= MAX_ARROW_STYLE);
+        assert_eq!(is_visio_line_none(pattern_id), pattern_id == 0);
     }
 }

@@ -52,7 +52,7 @@ impl Default for AutoCorrectTable {
 
 fn clean_token(s: &str) -> Option<String> {
     let t = s.trim();
-    if t.is_empty() || t.len() > MAX_ENTRY_LEN || t.chars().any(|c| c.is_control()) {
+    if !is_valid_token_bytes(t.as_bytes()) || t.chars().any(|c| c.is_control()) {
         return None;
     }
     Some(t.to_string())
@@ -147,7 +147,7 @@ impl AutoCorrectTable {
             slot.1 = b;
             return true;
         }
-        if self.entries.len() >= MAX_AUTOCORRECT_ENTRIES {
+        if !can_insert_autocorrect_entry(self.entries.len(), false) {
             return false;
         }
         self.entries.push((a, b));
@@ -252,5 +252,101 @@ pub fn typed_delimiter(hid_usage: u16, modifiers: u8) -> Option<char> {
         (0x27, true) => Some(')'),
         (0x30, false) => Some(']'),
         _ => None,
+    }
+}
+
+/// Validates a non-empty autocorrect token within [`MAX_ENTRY_LEN`] with no ASCII control bytes.
+#[inline]
+pub(crate) const fn is_valid_token_bytes(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > MAX_ENTRY_LEN {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        let byte = b[i];
+        if byte < 0x20 || byte == 0x7f {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether setting an autocorrect mapping stays within [`MAX_AUTOCORRECT_ENTRIES`].
+#[inline]
+pub(crate) const fn can_insert_autocorrect_entry(current: usize, exists: bool) -> bool {
+    exists || current < MAX_AUTOCORRECT_ENTRIES
+}
+
+/// Whether an autocorrect table file size fits within [`MAX_AUTOCORRECT_BYTES`].
+#[inline]
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+pub(crate) const fn is_within_autocorrect_file_cap(len: u64) -> bool {
+    len <= MAX_AUTOCORRECT_BYTES
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn token_capacity_and_delimiter_invariants() {
+        assert!(is_valid_token_bytes(b"teh"));
+        assert!(!is_valid_token_bytes(b""));
+        assert!(!is_valid_token_bytes(&[b'a'; MAX_ENTRY_LEN + 1]));
+        assert!(!is_valid_token_bytes(b"a\x00b"));
+        assert!(!is_valid_token_bytes(b"a\x7fb"));
+        assert!(can_insert_autocorrect_entry(MAX_AUTOCORRECT_ENTRIES, true));
+        assert!(!can_insert_autocorrect_entry(MAX_AUTOCORRECT_ENTRIES, false));
+        assert!(is_within_autocorrect_file_cap(MAX_AUTOCORRECT_BYTES));
+        assert!(!is_within_autocorrect_file_cap(MAX_AUTOCORRECT_BYTES + 1));
+        let usage_max = if cfg!(miri) { 0x40u16 } else { 0xffu16 };
+        for usage in 0..=usage_max {
+            for mods in 0..=0xffu8 {
+                if let Some(ch) = typed_delimiter(usage, mods) {
+                    assert!(is_delimiter(ch));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_is_valid_token_bytes() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        let ok = is_valid_token_bytes(&buf[..len]);
+        if len == 0 {
+            assert!(!ok);
+        }
+        if ok {
+            let idx: usize = kani::any();
+            kani::assume(idx < len);
+            assert!(buf[idx] >= 0x20 && buf[idx] != 0x7f);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_autocorrect_capacity_and_file_cap() {
+        let current: usize = kani::any();
+        let exists: bool = kani::any();
+        assert_eq!(can_insert_autocorrect_entry(current, exists), exists || current < MAX_AUTOCORRECT_ENTRIES);
+        let file_len: u64 = kani::any();
+        assert_eq!(is_within_autocorrect_file_cap(file_len), file_len <= MAX_AUTOCORRECT_BYTES);
+    }
+
+    #[kani::proof]
+    fn verify_typed_delimiter_implies_is_delimiter() {
+        let usage: u16 = kani::any();
+        let mods: u8 = kani::any();
+        if let Some(ch) = typed_delimiter(usage, mods) {
+            assert!(is_delimiter(ch));
+        }
     }
 }

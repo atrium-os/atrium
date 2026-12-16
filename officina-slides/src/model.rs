@@ -36,7 +36,18 @@ impl Rect {
         Rect { x, y, w, h }
     }
     pub fn contains(&self, x: Emu, y: Emu) -> bool {
-        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+        if self.w <= 0 || self.h <= 0 || x < self.x || y < self.y {
+            return false;
+        }
+        let in_x = match self.x.checked_add(self.w) {
+            Some(x_end) => x < x_end,
+            None => true,
+        };
+        let in_y = match self.y.checked_add(self.h) {
+            Some(y_end) => y < y_end,
+            None => true,
+        };
+        in_x && in_y
     }
 }
 
@@ -1192,5 +1203,75 @@ impl Deck {
 impl Default for Deck {
     fn default() -> Self {
         Deck::new()
+    }
+}
+
+/// Whether another slide can be added below [`MAX_SLIDES`].
+#[inline]
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+pub(crate) const fn can_add_slide(current: usize) -> bool {
+    current < MAX_SLIDES
+}
+
+/// Whether another shape can be added below [`MAX_SHAPES`].
+#[inline]
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+pub(crate) const fn can_add_shape(current: usize) -> bool {
+    current < MAX_SHAPES
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn rect_contains_overflow_and_limits() {
+        let r = Rect::new(i64::MAX - 10, 0, 100, 10);
+        assert!(r.contains(i64::MAX, 5));
+        assert!(!r.contains(i64::MAX - 11, 5));
+        let empty = Rect::new(0, 0, -5, 10);
+        assert!(!empty.contains(0, 0));
+        assert!(can_add_slide(MAX_SLIDES - 1));
+        assert!(!can_add_slide(MAX_SLIDES));
+        assert!(can_add_shape(MAX_SHAPES - 1));
+        assert!(!can_add_shape(MAX_SHAPES));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_rect_contains_no_overflow() {
+        let r = Rect::new(kani::any(), kani::any(), kani::any(), kani::any());
+        let x: Emu = kani::any();
+        let y: Emu = kani::any();
+        let hit = r.contains(x, y);
+        if r.w <= 0 || r.h <= 0 || x < r.x || y < r.y {
+            assert!(!hit);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_can_add_slide_and_shape() {
+        let s: usize = kani::any();
+        let sh: usize = kani::any();
+        assert_eq!(can_add_slide(s), s < MAX_SLIDES);
+        assert_eq!(can_add_shape(sh), sh < MAX_SHAPES);
+    }
+
+    #[kani::proof]
+    fn verify_slot_roundtrip() {
+        let v: u8 = kani::any();
+        match Slot::from_u8(v) {
+            Some(slot) => {
+                assert!((v as usize) < Slot::ALL.len());
+                assert_eq!(slot as u8, v);
+            }
+            None => {
+                assert!((v as usize) >= Slot::ALL.len());
+            }
+        }
     }
 }

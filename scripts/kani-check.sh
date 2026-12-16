@@ -131,10 +131,10 @@ SEEN_LIST=""
 
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 456
+    gate_begin kani 482
 else
     RUN_VAAHANA=1
-    gate_begin kani 458
+    gate_begin kani 484
 fi
 
 WORK=""
@@ -1520,6 +1520,84 @@ run_kani_crate \
 run_kani_crate \
     "atrium-spv-tests" \
     "$ROOT/atrium-spv-tests/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "navigator-fontset" \
+    "$ROOT/navigator-fontset/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "navigator-page" \
+    "$ROOT/navigator-page/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "pergola-richtext" \
+    "$ROOT/pergola-richtext/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "officina-pdf" \
+    "$ROOT/officina-pdf/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "officina-slides" \
+    "$ROOT/officina-slides/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "officina-diagram" \
+    "$ROOT/officina-diagram/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-mail" \
+    "$ROOT/mail/atrium-mail/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-media-decode" \
+    "$ROOT/atrium-player/decode/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-player" \
+    "$ROOT/atrium-player/player/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-write" \
+    "$ROOT/atrium-write/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-slides" \
+    "$ROOT/atrium-slides/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-diagram" \
+    "$ROOT/atrium-diagram/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-sheets" \
+    "$ROOT/atrium-sheets/Cargo.toml" \
     3 \
     --lib
 

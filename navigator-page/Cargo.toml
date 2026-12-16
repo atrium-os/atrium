@@ -45,3 +45,6 @@ url = "2"
 # vendor/README.md); a dependent crate must repeat the patch.
 [patch.crates-io]
 pathfinder_simd = { path = "../navigator-fonts/vendor/pathfinder_simd" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -156,7 +156,7 @@ cleanup_miri_tmp() {
 }
 trap cleanup_miri_tmp EXIT
 
-gate_begin miri 236
+gate_begin miri 249
 
 if [ "$LIST_ONLY" -eq 0 ]; then
     WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
@@ -1430,6 +1430,70 @@ run_miri_crate "atrium-gpu-amd-rs-host-tests" "$REPO_ROOT/atrium-gpu-amd/rs-host
 run_miri_crate "atrium-spv-tests" "$REPO_ROOT/atrium-spv-tests" "" \
     --lib -- \
     pixels::
+
+# 237. navigator-fontset (--lib): weight_for_bold mapping, 71-byte blake3 pinned address validation, and SOURCES count.
+run_miri_crate "navigator-fontset" "$REPO_ROOT/navigator-fontset" "" \
+    --lib
+
+# 238. navigator-page (--lib): finite fit_picture guards, UTF-8 char-boundary prefix clamp, and scaled_axis_target bounds (w21_tests).
+run_miri_crate "navigator-page" "$REPO_ROOT/navigator-page" "" \
+    --lib -- \
+    w21_tests
+
+# 239. pergola-richtext (--lib): document-ordered selection, UTF-8 caret clamping, and bounded review_at indexing (editor::w21_tests).
+run_miri_crate "pergola-richtext" "$REPO_ROOT/pergola-richtext" "" \
+    --lib -- \
+    editor::w21_tests
+
+# 240. officina-pdf (--lib): MAX_SELECTED_PAGES span DoS cap, channel extraction bounds, and finite pt conversion (w21_tests).
+run_miri_crate "officina-pdf" "$REPO_ROOT/officina-pdf" "" \
+    --lib -- \
+    w21_tests
+
+# 241. officina-slides (--lib): overflow-safe Rect::contains, MAX_SLIDES/MAX_SHAPES admission checks, and Slot roundtrip (model::w21_tests).
+run_miri_crate "officina-slides" "$REPO_ROOT/officina-slides" "" \
+    --lib -- \
+    model::w21_tests
+
+# 242. officina-diagram (--lib): finite arrowhead length/style bounds and Visio dash none predicate (arrows::w21_tests).
+run_miri_crate "officina-diagram" "$REPO_ROOT/officina-diagram" "" \
+    --lib -- \
+    arrows::w21_tests
+
+# 243. atrium-mail (--lib): ASCII hex decode, allocation-free scanner subdomain match, and PEEL_MAX depth check (links::w21_tests).
+run_miri_crate "atrium-mail" "$REPO_ROOT/mail/atrium-mail" "" \
+    --lib -- \
+    links::w21_tests
+
+# 244. atrium-media-decode (-p atrium-media-decode --lib): checked strided plane lengths, bit-depth shift bounds, and saturating 8-bit quantization (convert::w21_tests).
+run_miri_crate "atrium-media-decode" "$REPO_ROOT/atrium-player" "" \
+    -p atrium-media-decode --lib -- \
+    convert::w21_tests
+
+# 245. atrium-player (-p atrium-player --lib): overflow-safe PCM ring byte capacity, cursor validation, and finite clamped sample sanitization (ring::w21_tests).
+run_miri_crate "atrium-player" "$REPO_ROOT/atrium-player" "" \
+    -p atrium-player --lib -- \
+    ring::w21_tests
+
+# 246. atrium-write (--lib): autocorrect token ASCII-control/length bounds, entry capacity, and delimiter mapping invariant (autocorrect::w21_tests).
+run_miri_crate "atrium-write" "$REPO_ROOT/atrium-write" "" \
+    --lib -- \
+    autocorrect::w21_tests
+
+# 247. atrium-slides (--lib): MAX_MEDIA length bound, journal Record tag 1..=6 validation, and UNDO_LIMIT clamp (doc::w21_tests).
+run_miri_crate "atrium-slides" "$REPO_ROOT/atrium-slides" "" \
+    --lib -- \
+    doc::w21_tests
+
+# 248. atrium-diagram (--lib): overflow-safe cyclic find-match stepping and checked shape-text byte budget (find::w21_tests).
+run_miri_crate "atrium-diagram" "$REPO_ROOT/atrium-diagram" "" \
+    --lib -- \
+    find::w21_tests
+
+# 249. atrium-sheets (--lib): overflow-safe mention slot indexing, MAX_TEXT comment validation, and slot resolution (comment::w21_tests).
+run_miri_crate "atrium-sheets" "$REPO_ROOT/atrium-sheets" "" \
+    --lib -- \
+    comment::w21_tests
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
 # crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`

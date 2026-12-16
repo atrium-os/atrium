@@ -127,25 +127,21 @@ impl FindState {
 
     /// Advances to the next match (wrapping around) and returns it.
     pub fn step_next(&mut self) -> Option<FindMatch> {
-        if self.matches.is_empty() {
+        let Some(next) = step_match_next(self.active_idx, self.matches.len()) else {
             self.active_idx = 0;
             return None;
-        }
-        self.active_idx = (self.active_idx + 1) % self.matches.len();
+        };
+        self.active_idx = next;
         self.matches.get(self.active_idx).copied()
     }
 
     /// Steps to the previous match (wrapping around) and returns it.
     pub fn step_prev(&mut self) -> Option<FindMatch> {
-        if self.matches.is_empty() {
+        let Some(prev) = step_match_prev(self.active_idx, self.matches.len()) else {
             self.active_idx = 0;
             return None;
-        }
-        self.active_idx = if self.active_idx == 0 {
-            self.matches.len() - 1
-        } else {
-            self.active_idx - 1
         };
+        self.active_idx = prev;
         self.matches.get(self.active_idx).copied()
     }
 
@@ -627,5 +623,94 @@ mod tests {
             res.is_err(),
             "trailing field run pushing total bytes over MAX_TEXT_PER_SHAPE must be rejected"
         );
+    }
+}
+
+/// Advances match cursor cyclically without overflowing at `usize::MAX`.
+#[inline]
+pub(crate) const fn step_match_next(active: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let cur = active % len;
+    Some(if cur == len - 1 { 0 } else { cur + 1 })
+}
+
+/// Moves match cursor backward cyclically across `0..len`.
+#[inline]
+pub(crate) const fn step_match_prev(active: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let cur = active % len;
+    Some(if cur == 0 { len - 1 } else { cur - 1 })
+}
+
+/// Checked total byte count for shape text runs within [`MAX_TEXT_PER_SHAPE`].
+#[inline]
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+pub(crate) fn checked_shape_text_budget(used: usize, add: usize) -> Option<usize> {
+    used.checked_add(add).filter(|&total| total <= MAX_TEXT_PER_SHAPE)
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn match_stepping_overflow_and_text_budget() {
+        assert_eq!(step_match_next(usize::MAX, 0), None);
+        assert_eq!(step_match_next(usize::MAX, 3), Some((usize::MAX % 3 + 1) % 3));
+        assert_eq!(step_match_next(2, 3), Some(0));
+        assert_eq!(step_match_prev(0, 3), Some(2));
+        assert_eq!(step_match_prev(5, 3), Some(1));
+        assert_eq!(step_match_prev(0, 0), None);
+        assert_eq!(checked_shape_text_budget(MAX_TEXT_PER_SHAPE, 0), Some(MAX_TEXT_PER_SHAPE));
+        assert_eq!(checked_shape_text_budget(MAX_TEXT_PER_SHAPE, 1), None);
+        assert_eq!(checked_shape_text_budget(usize::MAX, 1), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_step_match_next() {
+        let active: usize = kani::any();
+        let len: usize = kani::any();
+        match step_match_next(active, len) {
+            None => { assert_eq!(len, 0); }
+            Some(idx) => {
+                assert!(len > 0);
+                assert!(idx < len);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_step_match_prev() {
+        let active: usize = kani::any();
+        let len: usize = kani::any();
+        match step_match_prev(active, len) {
+            None => { assert_eq!(len, 0); }
+            Some(idx) => {
+                assert!(len > 0);
+                assert!(idx < len);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_shape_text_budget() {
+        let used: usize = kani::any();
+        let add: usize = kani::any();
+        match checked_shape_text_budget(used, add) {
+            None => {}
+            Some(total) => {
+                assert!(total >= used && total >= add);
+                assert!(total <= MAX_TEXT_PER_SHAPE);
+            }
+        }
     }
 }

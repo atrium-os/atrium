@@ -42,3 +42,6 @@ png = "0.17"
 # Tests read the PDFs back and draw them, as Prelum's render jail does.
 folium-doc = { path = "../folium-doc" }
 folium-render = { path = "../folium-render" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -49,7 +49,10 @@ fn chroma420(p: &Picture, plane: usize, x: usize, y: usize) -> u16 {
 }
 
 fn check(dst: &PlaneMut, row_bytes: usize, rows: usize) -> Result<()> {
-    if dst.stride < row_bytes || rows > 0 && dst.data.len() < dst.stride * (rows - 1) + row_bytes {
+    let Some(need) = checked_plane_len(dst.stride, row_bytes, rows) else {
+        return Err(Error::TooBig);
+    };
+    if dst.data.len() < need {
         return Err(Error::TooBig);
     }
     Ok(())
@@ -61,9 +64,8 @@ pub fn to_nv12(p: &Picture, y: &mut PlaneMut, uv: &mut PlaneMut) -> Result<()> {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     check(y, w, h)?;
     check(uv, cw * 2, ch)?;
-    let shift = p.bit_depth - 8;
-    let round = if shift > 0 { 1u16 << (shift - 1) } else { 0 };
-    let to8 = |v: u16| ((v + round) >> shift).min(255) as u8;
+    let (shift, round) = checked_bit_depth_shift(p.bit_depth).ok_or(Error::Unsupported)?;
+    let to8 = |v: u16| quantize_sample_to8(v, shift, round);
     for r in 0..h {
         let dst = &mut y.data[r * y.stride..r * y.stride + w];
         if shift == 0 {
@@ -101,6 +103,7 @@ pub fn to_p010(p: &Picture, y: &mut PlaneMut, uv: &mut PlaneMut) -> Result<()> {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     check(y, 2 * w, h)?;
     check(uv, 4 * cw, ch)?;
+    let _ = checked_bit_depth_shift(p.bit_depth).ok_or(Error::Unsupported)?;
     let shift = 16 - p.bit_depth as u32;
     let put = |d: &mut [u8], v: u16| d.copy_from_slice(&(v << shift).to_le_bytes());
     for r in 0..h {
@@ -134,4 +137,108 @@ pub fn packed_planar(p: &Picture) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Computes the minimum buffer bytes for a strided plane without integer overflow.
+#[inline]
+pub(crate) fn checked_plane_len(stride: usize, row_bytes: usize, rows: usize) -> Option<usize> {
+    if stride < row_bytes {
+        return None;
+    }
+    if rows == 0 {
+        return Some(0);
+    }
+    stride.checked_mul(rows - 1)?.checked_add(row_bytes)
+}
+
+/// Validates `bit_depth` in `8..=16` and returns `(shift_to_8bit, rounding_bias)`.
+#[inline]
+pub(crate) const fn checked_bit_depth_shift(bit_depth: u8) -> Option<(u8, u16)> {
+    if bit_depth < 8 || bit_depth > 16 {
+        return None;
+    }
+    let shift = bit_depth - 8;
+    let round = if shift > 0 { 1u16 << (shift - 1) } else { 0 };
+    Some((shift, round))
+}
+
+/// Rounds and clamps a sample to 8-bit without overflowing `u16`.
+#[inline]
+pub(crate) const fn quantize_sample_to8(v: u16, shift: u8, round: u16) -> u8 {
+    if shift >= 16 {
+        return 0;
+    }
+    let scaled = v.saturating_add(round) >> shift;
+    if scaled > 255 { 255 } else { scaled as u8 }
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn plane_len_and_bit_depth_guards() {
+        assert_eq!(checked_plane_len(usize::MAX, 4, 3), None);
+        assert_eq!(checked_plane_len(2, 4, 2), None);
+        assert_eq!(checked_plane_len(8, 4, 0), Some(0));
+        assert_eq!(checked_plane_len(8, 4, 2), Some(12));
+        assert_eq!(checked_bit_depth_shift(7), None);
+        assert_eq!(checked_bit_depth_shift(17), None);
+        assert_eq!(checked_bit_depth_shift(10), Some((2, 2)));
+        assert_eq!(quantize_sample_to8(u16::MAX, 8, 128), 255);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::Layout;
+
+    #[kani::proof]
+    fn verify_checked_plane_len() {
+        let stride: usize = kani::any();
+        let row_bytes: usize = kani::any();
+        let rows: usize = kani::any();
+        match checked_plane_len(stride, row_bytes, rows) {
+            None => { assert!(stride < row_bytes || rows > 0); }
+            Some(need) => {
+                assert!(stride >= row_bytes);
+                if rows == 0 {
+                    assert_eq!(need, 0);
+                } else {
+                    assert!(need >= row_bytes);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_bit_depth_shift_and_to8() {
+        let bd: u8 = kani::any();
+        let v: u16 = kani::any();
+        match checked_bit_depth_shift(bd) {
+            None => { assert!(bd < 8 || bd > 16); }
+            Some((shift, round)) => {
+                assert!((8..=16).contains(&bd));
+                assert!(shift <= 8);
+                let q = quantize_sample_to8(v, shift, round);
+                assert!(q <= 255);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_layout_chroma_size_bounds() {
+        let tag: u8 = kani::any();
+        let layout = match tag & 3 {
+            0 => Layout::I400,
+            1 => Layout::I420,
+            2 => Layout::I422,
+            _ => Layout::I444,
+        };
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let (cw, ch) = layout.chroma_size(w, h);
+        assert!(cw <= w && ch <= h);
+    }
 }

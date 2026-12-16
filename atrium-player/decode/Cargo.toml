@@ -23,3 +23,6 @@ pkg-config = "0.3"
 
 [dev-dependencies]
 md-5 = "0.10"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

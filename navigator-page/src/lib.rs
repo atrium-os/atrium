@@ -58,11 +58,7 @@ pub fn picture(bytes: &[u8]) -> Result<navigator_image::image::Pixels, u16> {
     let px = if format == Format::Svg {
         // Vectors have no natural pixel size to reduce from: draw at its
         // own size, then again larger or smaller to fit the range.
-        let scaled = |w: u32, h: u32, to: u32| {
-            let (w, h) = (w as u64, h as u64);
-            let m = w.max(h).max(1);
-            (((w * to as u64) / m).max(1) as u32, ((h * to as u64) / m).max(1) as u32)
-        };
+        let scaled = scaled_axis_target;
         match at(None) {
             Ok(px) if px.width.max(px.height) < SVG_PX_MIN => at(Some(scaled(px.width, px.height, SVG_PX_MIN))),
             Ok(px) if px.width.max(px.height) > PICTURE_PX_MAX => at(Some(scaled(px.width, px.height, PICTURE_PX_MAX))),
@@ -107,8 +103,11 @@ pub fn thumbnail(input: impl Read) -> Result<navigator_image::image::Pixels, u16
 /// Where a `iw` x `ih` picture goes in a `w` x `h` window: whole, centred,
 /// never drawn larger than its own pixels (an SVG was drawn large already).
 pub fn fit_picture(iw: u32, ih: u32, w: f32, h: f32) -> [f32; 4] {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
     let (iw, ih) = (iw.max(1) as f32, ih.max(1) as f32);
-    let s = (w / iw).min(h / ih).min(1.0).max(0.0);
+    let s = (w / iw).min(h / ih).clamp(0.0, 1.0);
     let (pw, ph) = ((iw * s).round(), (ih * s).round());
     [((w - pw) / 2.0).floor(), ((h - ph) / 2.0).floor(), pw, ph]
 }
@@ -180,7 +179,8 @@ pub use navigator_forms::forms;
 /// The first `<title>`'s text, whitespace folded, the common entities
 /// decoded, cut to `TITLE_MAX`.
 pub fn title(doc: &str) -> String {
-    let lower = doc.get(..doc.len().min(1 << 20)).unwrap_or(doc).to_ascii_lowercase();
+    let end = clamp_utf8_prefix_len(doc, 1 << 20);
+    let lower = doc[..end].to_ascii_lowercase();
     let Some(a) = lower.find("<title") else { return String::new() };
     let Some(open_end) = lower[a..].find('>').map(|i| a + i + 1) else { return String::new() };
     let Some(close) = lower[open_end..].find("</title").map(|i| open_end + i) else { return String::new() };
@@ -573,5 +573,97 @@ mod print_tests {
         assert_eq!(k, vec![(Fixed, "t", "", "9f"), (Text, "room", "Room number", ""), (Checkbox, "terms", "I accept the terms", "yes"),
                            (Fixed, "plan", "", "day"), (Submit, "", "Connect", "")]);
         assert!(forms("<p>no forms</p>").is_empty());
+    }
+}
+
+/// Scales `(w, h)` proportionally so its longer axis equals `to.max(1)` (clamped `1..=to.max(1)`).
+#[inline]
+pub(crate) fn scaled_axis_target(w: u32, h: u32, to: u32) -> (u32, u32) {
+    let (w, h) = (w as u64, h as u64);
+    let m = w.max(h).max(1);
+    let to = to.max(1) as u64;
+    (
+        ((w * to) / m).clamp(1, to) as u32,
+        ((h * to) / m).clamp(1, to) as u32,
+    )
+}
+
+/// Clamps `max_bytes` down to a valid UTF-8 character boundary within `s`.
+#[inline]
+pub(crate) fn clamp_utf8_prefix_len(s: &str, max_bytes: usize) -> usize {
+    s.floor_char_boundary(s.len().min(max_bytes))
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn fit_picture_guards_non_finite_and_negative_windows() {
+        assert_eq!(fit_picture(100, 100, f32::NAN, 300.0), [0.0; 4]);
+        assert_eq!(fit_picture(100, 100, 400.0, f32::INFINITY), [0.0; 4]);
+        assert_eq!(fit_picture(100, 100, -10.0, 300.0), [0.0; 4]);
+        assert_eq!(fit_picture(100, 100, 0.0, 300.0), [0.0; 4]);
+        assert_eq!(scaled_axis_target(0, 0, 0), (1, 1));
+        assert_eq!(scaled_axis_target(200, 100, 50), (50, 25));
+    }
+
+    #[test]
+    fn title_prefix_clamps_inside_multibyte_utf8() {
+        let s = "a😀b";
+        assert_eq!(clamp_utf8_prefix_len(s, 3), 1);
+        assert_eq!(clamp_utf8_prefix_len(s, 5), 5);
+        assert_eq!(clamp_utf8_prefix_len(s, 99), 6);
+        #[cfg(not(miri))]
+        {
+            let pad = "😀".repeat((1 << 18) + 32);
+            let big = format!("<title>Ok</title>{pad}");
+            assert_eq!(title(&big), "Ok");
+        }
+        #[cfg(miri)]
+        assert_eq!(title("<title>Ok</title>"), "Ok");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_scaled_axis_target_bounds() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let to: u32 = kani::any();
+        kani::assume(w <= 4096 && h <= 4096 && to <= 4096);
+        let (sw, sh) = scaled_axis_target(w, h, to);
+        let cap = to.max(1);
+        assert!(sw >= 1 && sh >= 1);
+        assert!(sw <= cap && sh <= cap);
+    }
+
+    #[kani::proof]
+    fn verify_fit_picture_non_finite_and_bounds() {
+        let iw: u32 = kani::any();
+        let ih: u32 = kani::any();
+        let w: f32 = kani::any();
+        let h: f32 = kani::any();
+        kani::assume(!w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 || (w <= 8192.0 && h <= 8192.0));
+        let out = fit_picture(iw, ih, w, h);
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            assert!(out == [0.0, 0.0, 0.0, 0.0]);
+        } else {
+            assert!(out[2] >= 0.0 && out[3] >= 0.0);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_clamp_utf8_prefix_len() {
+        let s = "aé😀b";
+        let max_bytes: usize = kani::any();
+        let end = clamp_utf8_prefix_len(s, max_bytes);
+        assert!(end <= s.len());
+        assert!(end <= max_bytes);
+        assert!(s.is_char_boundary(end));
     }
 }

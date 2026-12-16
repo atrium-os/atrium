@@ -92,16 +92,21 @@ pub fn parse_page_range(spec: &str, total_pages: usize) -> Result<Vec<usize>, &'
         if let Some((a, b)) = p.split_once('-') {
             let start = a.trim().parse::<usize>().map_err(|_| "invalid page range start")?;
             let end = b.trim().parse::<usize>().map_err(|_| "invalid page range end")?;
-            if start == 0 || end == 0 || start > end || end > total_pages {
-                return Err("page range out of bounds");
+            let span = checked_page_span(start, end, total_pages)?;
+            let add = *span.end() - *span.start() + 1;
+            if selected.len().saturating_add(add) > MAX_SELECTED_PAGES {
+                return Err("page range too large");
             }
-            for n in start..=end {
+            for n in span {
                 selected.insert(n);
             }
         } else {
             let n = p.parse::<usize>().map_err(|_| "invalid page number")?;
             if n == 0 || n > total_pages {
                 return Err("page number out of bounds");
+            }
+            if !selected.contains(&n) && selected.len() >= MAX_SELECTED_PAGES {
+                return Err("page range too large");
             }
             selected.insert(n);
         }
@@ -125,7 +130,7 @@ pub struct Stats {
 
 /// Layout units to points.
 fn pt(v: i64) -> f64 {
-    v as f64 / LU as f64
+    checked_pt_finite(v)
 }
 
 /// Fractional layout units to points.
@@ -134,8 +139,7 @@ fn pt_f(v: f64) -> f64 {
 }
 
 fn rgb(c: u32) -> [f64; 3] {
-    let f = |s: u32| ((c >> s) & 0xff) as f64 / 255.0;
-    [f(16), f(8), f(0)]
+    [rgb_channel_unit(c, 16), rgb_channel_unit(c, 8), rgb_channel_unit(c, 0)]
 }
 
 fn uri_ok(u: &str) -> bool {
@@ -973,5 +977,90 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fdoc.page_count(), 1);
+    }
+}
+
+/// Maximum number of distinct 1-based pages `parse_page_range` will materialize.
+pub const MAX_SELECTED_PAGES: usize = 100_000;
+
+/// Validates an inclusive 1-based page span within `1..=total_pages` and [`MAX_SELECTED_PAGES`].
+#[inline]
+pub(crate) fn checked_page_span(
+    start: usize,
+    end: usize,
+    total_pages: usize,
+) -> Result<std::ops::RangeInclusive<usize>, &'static str> {
+    if start == 0 || end == 0 || start > end || end > total_pages {
+        return Err("page range out of bounds");
+    }
+    let count = (end - start).saturating_add(1);
+    if count > MAX_SELECTED_PAGES {
+        return Err("page range too large");
+    }
+    Ok(start..=end)
+}
+
+/// Extracts an 8-bit RGB channel at bit offset `shift` in `[0.0, 1.0]`.
+#[inline]
+pub(crate) fn rgb_channel_unit(c: u32, shift: u32) -> f64 {
+    if shift >= 32 {
+        return 0.0;
+    }
+    ((c >> shift) & 0xff) as f64 / 255.0
+}
+
+/// Converts layout units to finite PDF points.
+#[inline]
+pub(crate) fn checked_pt_finite(v: i64) -> f64 {
+    let out = v as f64 / LU as f64;
+    if out.is_finite() { out } else { 0.0 }
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn page_range_span_rgb_and_pt_guards() {
+        assert!(parse_page_range("1-200000", usize::MAX).is_err());
+        assert_eq!(checked_page_span(2, 5, 10).unwrap(), 2..=5);
+        assert!(checked_page_span(0, 5, 10).is_err());
+        assert_eq!(rgb_channel_unit(0x00ff8000, 16), 1.0);
+        assert_eq!(rgb_channel_unit(0x00ff8000, 32), 0.0);
+        assert!(checked_pt_finite(i64::MAX).is_finite());
+        assert!(checked_pt_finite(i64::MIN).is_finite());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_checked_page_span() {
+        let start: usize = kani::any();
+        let end: usize = kani::any();
+        let total_pages: usize = kani::any();
+        if let Ok(span) = checked_page_span(start, end, total_pages) {
+            assert!(*span.start() >= 1);
+            assert!(*span.start() <= *span.end());
+            assert!(*span.end() <= total_pages);
+            assert!(*span.end() - *span.start() + 1 <= MAX_SELECTED_PAGES);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_rgb_channel_unit() {
+        let c: u32 = kani::any();
+        let shift: u32 = kani::any();
+        let u = rgb_channel_unit(c, shift);
+        assert!(u.is_finite());
+        assert!(u >= 0.0 && u <= 1.0);
+    }
+
+    #[kani::proof]
+    fn verify_checked_pt_finite() {
+        let v: i64 = kani::any();
+        assert!(checked_pt_finite(v).is_finite());
     }
 }

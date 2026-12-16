@@ -53,7 +53,10 @@ pub const OWN_SCANNER: &str = "the company's scanner";
 /// that `link` goes through, if any.
 pub fn own_scanner(link: &str, own: &[String]) -> bool {
     let Some(h) = web(link).and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase())) else { return false };
-    own.iter().any(|o| h == *o || h.ends_with(&format!(".{o}")))
+    own.iter().any(|o| {
+        let o = o.trim_end_matches('.');
+        host_matches_scanner_bytes(h.as_bytes(), o.as_bytes())
+    })
 }
 
 /// [`bar`], with company scanning kept when `keep` (a named persona's
@@ -102,10 +105,9 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        let hex = |c: u8| (c as char).to_digit(16);
         if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push((h * 16 + l) as u8);
+            if let Some(byte) = decode_hex_pair(b[i + 1], b[i + 2]) {
+                out.push(byte);
                 i += 3;
                 continue;
             }
@@ -171,7 +173,10 @@ fn mimecast(u: &Url) -> bool {
 pub fn peel(link: &str) -> (String, Option<&'static str>) {
     let Some(mut u) = web(link) else { return (link.to_string(), None) };
     let mut via = None;
-    for _ in 0..PEEL_MAX {
+    for depth in 0..PEEL_MAX {
+        if !can_peel_further(depth) {
+            break;
+        }
         match unwrap_once(&u) {
             Some((t, who)) => {
                 u = t;
@@ -381,5 +386,106 @@ mod tests {
         // Never opened in an app.
         assert!(bar("javascript:alert(1)", None).is_err());
         assert!(bar("file:///etc/passwd", None).is_err());
+    }
+}
+
+/// Decodes a pair of ASCII hexadecimal digits into a byte.
+#[inline]
+pub(crate) const fn decode_hex_pair(hi: u8, lo: u8) -> Option<u8> {
+    #[inline]
+    const fn nibble(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    match (nibble(hi), nibble(lo)) {
+        (Some(h), Some(l)) => Some((h << 4) | l),
+        _ => None,
+    }
+}
+
+/// Matches a normalized hostname against `scanner` or any `.<scanner>` subdomain
+/// with a non-empty label prefix.
+#[inline]
+pub(crate) fn host_matches_scanner_bytes(host: &[u8], scanner: &[u8]) -> bool {
+    if host.is_empty() || scanner.is_empty() {
+        return false;
+    }
+    if host.len() == scanner.len() {
+        return host.eq_ignore_ascii_case(scanner);
+    }
+    let Some(dot_idx) = host.len().checked_sub(scanner.len() + 1).filter(|&i| i > 0) else {
+        return false;
+    };
+    host[dot_idx] == b'.' && host[dot_idx + 1..].eq_ignore_ascii_case(scanner)
+}
+
+/// Whether link unwrapping may continue for `depth` (`depth < PEEL_MAX`).
+#[inline]
+pub(crate) const fn can_peel_further(depth: usize) -> bool {
+    depth < PEEL_MAX
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn hex_scanner_and_peel_depth_helpers() {
+        assert_eq!(decode_hex_pair(b'2', b'F'), Some(0x2f));
+        assert_eq!(decode_hex_pair(b'a', b'5'), Some(0xa5));
+        assert_eq!(decode_hex_pair(b'g', b'0'), None);
+        assert!(host_matches_scanner_bytes(b"scan.acme.example", b"scan.acme.example"));
+        assert!(host_matches_scanner_bytes(b"eu.SCAN.acme.example", b"scan.acme.example"));
+        assert!(!host_matches_scanner_bytes(b"notscan.acme.example", b"scan.acme.example"));
+        assert!(!host_matches_scanner_bytes(b".scan.acme.example", b"scan.acme.example"));
+        assert!(!host_matches_scanner_bytes(b"a.", b""));
+        assert!(can_peel_further(PEEL_MAX - 1));
+        assert!(!can_peel_further(PEEL_MAX));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_decode_hex_pair() {
+        let hi: u8 = kani::any();
+        let lo: u8 = kani::any();
+        let is_hex = |b: u8| b.is_ascii_hexdigit();
+        match decode_hex_pair(hi, lo) {
+            Some(_) => { assert!(is_hex(hi) && is_hex(lo)); }
+            None => { assert!(!is_hex(hi) || !is_hex(lo)); }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_host_matches_scanner_bytes() {
+        let host: [u8; 16] = kani::any();
+        let scanner: [u8; 16] = kani::any();
+        let hlen: usize = kani::any();
+        let slen: usize = kani::any();
+        kani::assume(hlen <= 16 && slen <= 16);
+        let hs = &host[..hlen];
+        let ss = &scanner[..slen];
+        let matched = host_matches_scanner_bytes(hs, ss);
+        if hlen == 0 || slen == 0 || hlen < slen {
+            assert!(!matched);
+        }
+        if matched && hlen > slen {
+            assert!(hlen > slen + 1);
+            assert_eq!(hs[hlen - slen - 1], b'.');
+        }
+    }
+
+    #[kani::proof]
+    fn verify_can_peel_further() {
+        let depth: usize = kani::any();
+        assert_eq!(can_peel_further(depth), depth < PEEL_MAX);
     }
 }

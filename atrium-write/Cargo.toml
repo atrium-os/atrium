@@ -56,3 +56,6 @@ strip = false
 # Tests make foreign sample files with the readers' crate.
 officina-convert = { path = "../officina-convert", features = ["read"] }
 png = "0.17"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

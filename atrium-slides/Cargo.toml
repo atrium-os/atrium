@@ -67,3 +67,6 @@ officina-convert = { path = "../officina-convert", features = ["read"] }
 [[example]]
 name = "big_deck"
 required-features = ["local-decode"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

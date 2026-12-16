@@ -67,3 +67,6 @@ path = "examples/media_probe.rs"
 [[example]]
 name = "atrium-player-bundle-launch"
 path = "examples/bundle_launch.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

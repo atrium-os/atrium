@@ -555,7 +555,7 @@ impl Doc {
     /// Adds media to the deck (journaled, so a crash keeps it) and returns its
     /// id; the same bytes again give the same id.
     pub fn add_media(&mut self, mime: &str, bytes: &[u8]) -> Result<MediaId, String> {
-        if bytes.len() > MAX_MEDIA {
+        if !is_valid_media_len(bytes.len()) {
             return Err(format!("It is over {} MB, more than a slide takes.", MAX_MEDIA >> 20));
         }
         let before = self.deck.media_count();
@@ -803,5 +803,74 @@ mod tests {
         assert_eq!((rec.actions, back.deck.slide_count()), (1, 8));
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_file(&src_path);
+    }
+}
+
+/// Whether slide media payload size stays within [`MAX_MEDIA`].
+#[inline]
+pub(crate) const fn is_valid_media_len(len: usize) -> bool {
+    len <= MAX_MEDIA
+}
+
+/// Whether `tag` identifies a valid slides autosave journal [`Record`] variant (`1..=6`).
+#[inline]
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+pub(crate) const fn is_valid_record_tag(tag: u8) -> bool {
+    matches!(tag, 1..=6)
+}
+
+/// Clamps undo history depth to [`UNDO_LIMIT`].
+#[inline]
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+pub(crate) const fn clamp_undo_depth(depth: usize) -> usize {
+    if depth <= UNDO_LIMIT { depth } else { UNDO_LIMIT }
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn media_record_tag_and_undo_depth_checks() {
+        assert!(is_valid_media_len(MAX_MEDIA));
+        assert!(!is_valid_media_len(MAX_MEDIA + 1));
+        assert!(!is_valid_record_tag(0));
+        for tag in 1..=6 {
+            assert!(is_valid_record_tag(tag));
+        }
+        assert!(!is_valid_record_tag(7));
+        assert_eq!(clamp_undo_depth(UNDO_LIMIT + 50), UNDO_LIMIT);
+        for rec in [Record::Undo, Record::Redo, Record::Saved] {
+            let enc = rec.encode();
+            assert!(is_valid_record_tag(enc[0]));
+            assert!(Record::decode(&enc).is_ok());
+        }
+        assert!(Record::decode(&[0]).is_err());
+        assert!(Record::decode(&[7]).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_is_valid_media_len() {
+        let len: usize = kani::any();
+        assert_eq!(is_valid_media_len(len), len <= MAX_MEDIA);
+    }
+
+    #[kani::proof]
+    fn verify_is_valid_record_tag() {
+        let tag: u8 = kani::any();
+        assert_eq!(is_valid_record_tag(tag), (1..=6).contains(&tag));
+    }
+
+    #[kani::proof]
+    fn verify_clamp_undo_depth() {
+        let depth: usize = kani::any();
+        let clamped = clamp_undo_depth(depth);
+        assert!(clamped <= UNDO_LIMIT);
+        assert!(clamped <= depth);
     }
 }

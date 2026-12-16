@@ -349,11 +349,7 @@ impl Editor {
 
     /// The selection in document order.
     pub fn selection(&self) -> (Pos, Pos) {
-        if self.anchor <= self.caret {
-            (self.anchor, self.caret)
-        } else {
-            (self.caret, self.anchor)
-        }
+        ordered_selection(self.anchor, self.caret)
     }
     pub fn has_selection(&self) -> bool {
         self.anchor != self.caret
@@ -374,17 +370,12 @@ impl Editor {
 
     fn clamp(&self, p: Pos) -> Pos {
         let b = p.block.min(self.blocks().saturating_sub(1));
-        let t = self.text(b);
-        let mut at = (p.at as usize).min(t.len());
-        while !t.is_char_boundary(at) {
-            at -= 1;
-        }
-        Pos::new(b, at as u32)
+        clamp_pos_in_doc(p, self.blocks(), self.text(b))
     }
 
     pub fn select_all(&mut self) {
         self.anchor = Pos::default();
-        let last = self.blocks() - 1;
+        let last = self.blocks().saturating_sub(1);
         self.caret = Pos::new(last, self.len(last));
         self.last = Kind::Other;
     }
@@ -807,21 +798,17 @@ impl Editor {
     /// The selected edit in review, if there are any.
     pub fn review_edit(&mut self) -> Option<Edit> {
         let e = self.edits();
-        if e.is_empty() {
-            return None;
-        }
-        self.review_at = self.review_at.min(e.len() - 1);
-        Some(e[self.review_at].clone())
+        let idx = clamp_review_index(self.review_at, e.len())?;
+        self.review_at = idx;
+        Some(e[idx].clone())
     }
 
     /// Selects edit `i` and puts the caret at its start.
     pub fn review_select(&mut self, i: usize) {
         let e = self.edits();
-        if e.is_empty() {
-            return;
-        }
-        self.review_at = i.min(e.len() - 1);
-        let (b, at) = e[self.review_at].ranges[0].0;
+        let Some(idx) = clamp_review_index(i, e.len()) else { return };
+        self.review_at = idx;
+        let (b, at) = e[idx].ranges[0].0;
         self.set_caret(Pos::new(b, at), false);
     }
 
@@ -7202,4 +7189,91 @@ fn merge_chars(dst: &mut CharAttrs, src: &CharAttrs) {
 fn shed_chars(a: &mut CharAttrs) {
     (a.bold, a.italic, a.underline, a.strike, a.size, a.color, a.highlight, a.family) = (None, None, None, None, None, None, None, None);
     (a.caps, a.hidden, a.dstrike, a.spacing, a.scale, a.effects) = (None, None, None, None, None, None);
+}
+
+/// Orders two positions into `(start, end)`.
+#[inline]
+pub(crate) fn ordered_selection(anchor: Pos, caret: Pos) -> (Pos, Pos) {
+    if anchor <= caret { (anchor, caret) } else { (caret, anchor) }
+}
+
+/// Clamps `p` into a block count and UTF-8 char boundary of `block_text`.
+#[inline]
+pub(crate) fn clamp_pos_in_doc(p: Pos, block_count: usize, block_text: &str) -> Pos {
+    let b = p.block.min(block_count.saturating_sub(1));
+    let raw = (p.at as usize).min(block_text.len()).min(u32::MAX as usize);
+    let at = block_text.floor_char_boundary(raw);
+    Pos::new(b, at as u32)
+}
+
+/// Clamps a review edit index into `0..len`, returning `None` when empty.
+#[inline]
+pub(crate) const fn clamp_review_index(i: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        None
+    } else if i < len {
+        Some(i)
+    } else {
+        Some(len - 1)
+    }
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn selection_clamp_and_review_helpers() {
+        let p1 = Pos::new(0, 2);
+        let p2 = Pos::new(1, 0);
+        assert_eq!(ordered_selection(p2, p1), (p1, p2));
+        let clamped = clamp_pos_in_doc(Pos::new(99, 3), 2, "a😀b");
+        assert_eq!(clamped, Pos::new(1, 1));
+        assert_eq!(clamp_review_index(0, 0), None);
+        assert_eq!(clamp_review_index(10, 3), Some(2));
+        assert_eq!(clamp_review_index(1, 3), Some(1));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_ordered_selection() {
+        let a = Pos::new(kani::any(), kani::any());
+        let c = Pos::new(kani::any(), kani::any());
+        let (lo, hi) = ordered_selection(a, c);
+        assert!(lo <= hi);
+        assert!((lo == a && hi == c) || (lo == c && hi == a));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_clamp_pos_in_doc() {
+        let text = "aé😀b";
+        let block_count: usize = kani::any();
+        let p = Pos::new(kani::any(), kani::any());
+        let res = clamp_pos_in_doc(p, block_count, text);
+        if block_count > 0 {
+            assert!(res.block < block_count);
+        } else {
+            assert_eq!(res.block, 0);
+        }
+        assert!(text.is_char_boundary(res.at as usize));
+        assert!((res.at as usize) <= text.len());
+    }
+
+    #[kani::proof]
+    fn verify_clamp_review_index() {
+        let i: usize = kani::any();
+        let len: usize = kani::any();
+        match clamp_review_index(i, len) {
+            None => assert_eq!(len, 0),
+            Some(idx) => {
+                assert!(idx < len);
+                assert!(idx <= i);
+            }
+        }
+    }
 }

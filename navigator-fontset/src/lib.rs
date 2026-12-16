@@ -103,7 +103,7 @@ impl FontSet {
     /// (DejaVu, which ships no italic) still follows it upright, so a glyph
     /// Plex lacks is drawn rather than lost. What was substituted is counted.
     pub fn stack_of(&self, family: Family, bold: bool, italic: bool) -> Vec<usize> {
-        let w = if bold { 700 } else { 400 };
+        let w = weight_for_bold(bold);
         let (primary, fallback) = match family {
             Family::Sans => ("IBM Plex Sans", "DejaVu Sans"),
             Family::Mono => ("IBM Plex Mono", "DejaVu Sans Mono"),
@@ -117,5 +117,106 @@ impl FontSet {
         }
         v.extend(self.faces.iter().enumerate().filter(|(_, f)| f.name == fallback).map(|(i, _)| i));
         v
+    }
+}
+
+/// Font weight (`700` bold, `400` regular) for a style flag.
+#[inline]
+pub(crate) const fn weight_for_bold(bold: bool) -> u16 {
+    if bold { 700 } else { 400 }
+}
+
+/// Whether `addr` is a `"blake3:<64 lowercase hex>"` pinned address (71 bytes).
+#[inline]
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+pub(crate) const fn is_valid_pinned_address_bytes(addr: &[u8]) -> bool {
+    if addr.len() != 71 {
+        return false;
+    }
+    let prefix = b"blake3:";
+    let mut p = 0;
+    while p < 7 {
+        if addr[p] != prefix[p] {
+            return false;
+        }
+        p += 1;
+    }
+    let mut i = 7;
+    while i < 71 {
+        let b = addr[i];
+        if !(b.is_ascii_digit() || (b >= b'a' && b <= b'f')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Number of pinned font faces in the built-in set.
+#[inline]
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+pub(crate) const fn pinned_source_count() -> usize {
+    SOURCES.len()
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn weight_and_pinned_address_checks() {
+        assert_eq!(weight_for_bold(false), 400);
+        assert_eq!(weight_for_bold(true), 700);
+        assert_eq!(pinned_source_count(), SOURCES.len());
+        assert_eq!(SOURCES.len(), 10);
+        for s in SOURCES {
+            assert!(is_valid_pinned_address_bytes(s.pinned.as_bytes()), "{}", s.name);
+        }
+        let mut valid = *b"blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(is_valid_pinned_address_bytes(&valid));
+        valid[7] = b'A';
+        assert!(!is_valid_pinned_address_bytes(&valid));
+        valid[7] = b'g';
+        assert!(!is_valid_pinned_address_bytes(&valid));
+        assert!(!is_valid_pinned_address_bytes(&[b'0'; 64]));
+        assert!(!is_valid_pinned_address_bytes(&valid[..70]));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_weight_for_bold() {
+        let bold: bool = kani::any();
+        let w = weight_for_bold(bold);
+        assert!(w == 400 || w == 700);
+        assert_eq!(w == 700, bold);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(73)]
+    fn verify_is_valid_pinned_address_bytes() {
+        let buf: [u8; 71] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 71);
+        let ok = is_valid_pinned_address_bytes(&buf[..len]);
+        if len < 71 {
+            assert!(!ok);
+        }
+        if ok {
+            let idx: usize = kani::any();
+            kani::assume(idx >= 7 && idx < 71);
+            let b = buf[idx];
+            assert!((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f'));
+        }
+    }
+
+    #[kani::proof]
+    fn verify_pinned_source_count() {
+        let count = pinned_source_count();
+        assert_eq!(count, 10);
+        assert!(count > 0);
     }
 }

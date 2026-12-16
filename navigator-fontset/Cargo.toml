@@ -15,3 +15,6 @@ ttf-parser = "0.25"
 # [patch] only applies at the root of the build.
 [patch.crates-io]
 pathfinder_simd = { path = "../navigator-fonts/vendor/pathfinder_simd" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

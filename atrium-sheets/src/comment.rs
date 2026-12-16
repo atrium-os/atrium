@@ -67,8 +67,10 @@ impl ThreadEdit {
     pub fn mention(&mut self, edit: &mut TextEdit, person: Arc<ThreadPerson>) -> bool {
         let name = if person.name.trim().is_empty() { &person.user_id } else { &person.name };
         let label = name.split_whitespace().collect::<Vec<_>>().join(" ");
-        let index = self.original_mentions().len() + self.added_mentions.len();
-        if label.is_empty() || self.added_mentions.len() >= MAX_MENTIONS * 4
+        let Some(index) = can_add_pending_mention(self.original_mentions().len(), self.added_mentions.len()) else {
+            return false;
+        };
+        if label.is_empty()
             || !edit.insert_tracked(index, &format!("@{label}"), " ")
             || edit.text().len() > MAX_TEXT || edit.tracked_ranges().len() > MAX_MENTIONS
         {
@@ -82,14 +84,15 @@ impl ThreadEdit {
         use officina_grid::comments::ThreadMessage;
 
         let text = edit.text();
-        if text.trim().is_empty() || text.len() > MAX_TEXT { return None; }
+        if text.trim().is_empty() || !is_valid_comment_text_len(text.len()) { return None; }
         let original = self.original_mentions();
         let mentions: Arc<[ThreadMention]> = edit.tracked_ranges().iter().filter_map(|(i, range)| {
-            let (id, person) = if *i < original.len() {
-                let mention = &original[*i];
+            let (is_orig, slot) = resolve_mention_slot(*i, original.len(), self.added_mentions.len())?;
+            let (id, person) = if is_orig {
+                let mention = &original[slot];
                 (mention.id, &mention.person)
             } else {
-                let mention = self.added_mentions.get(*i - original.len())?;
+                let mention = self.added_mentions.get(slot)?;
                 (mention.id, &mention.person)
             };
             Some(ThreadMention { id, person: person.clone(), start: range.start, end: range.end })
@@ -362,5 +365,93 @@ mod convert_tests {
         assert!(d.undo());
         assert!(d.wb.comment(0, 1, 1).unwrap().thread().is_empty());
         assert!(d.wb.comment(1, 0, 0).unwrap().thread().is_empty());
+    }
+}
+
+/// Checks per-edit mention limit and returns the next mention slot index without overflow.
+#[inline]
+pub(crate) fn can_add_pending_mention(orig_len: usize, added_len: usize) -> Option<usize> {
+    if added_len >= MAX_MENTIONS * 4 {
+        return None;
+    }
+    orig_len.checked_add(added_len)
+}
+
+/// Whether `len` is a non-empty comment length within [`MAX_TEXT`].
+#[inline]
+pub(crate) const fn is_valid_comment_text_len(len: usize) -> bool {
+    len > 0 && len <= MAX_TEXT
+}
+
+/// Maps tracked mention index `idx` into either `(true, orig_idx)` or `(false, added_idx)`.
+#[inline]
+pub(crate) const fn resolve_mention_slot(
+    idx: usize,
+    orig_len: usize,
+    added_len: usize,
+) -> Option<(bool, usize)> {
+    if idx < orig_len {
+        Some((true, idx))
+    } else {
+        let add_idx = idx - orig_len;
+        if add_idx < added_len {
+            Some((false, add_idx))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod w21_tests {
+    use super::*;
+
+    #[test]
+    fn mention_slot_capacity_and_text_len_checks() {
+        assert_eq!(can_add_pending_mention(2, MAX_MENTIONS * 4), None);
+        assert_eq!(can_add_pending_mention(usize::MAX, 1), None);
+        assert_eq!(can_add_pending_mention(3, 2), Some(5));
+        assert!(!is_valid_comment_text_len(0));
+        assert!(is_valid_comment_text_len(MAX_TEXT));
+        assert!(!is_valid_comment_text_len(MAX_TEXT + 1));
+        assert_eq!(resolve_mention_slot(1, 3, 2), Some((true, 1)));
+        assert_eq!(resolve_mention_slot(4, 3, 2), Some((false, 1)));
+        assert_eq!(resolve_mention_slot(5, 3, 2), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_can_add_pending_mention() {
+        let orig_len: usize = kani::any();
+        let added_len: usize = kani::any();
+        match can_add_pending_mention(orig_len, added_len) {
+            None => { assert!(added_len >= MAX_MENTIONS * 4 || orig_len.checked_add(added_len).is_none()); }
+            Some(idx) => {
+                assert!(added_len < MAX_MENTIONS * 4);
+                assert_eq!(idx, orig_len + added_len);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_is_valid_comment_text_len() {
+        let len: usize = kani::any();
+        assert_eq!(is_valid_comment_text_len(len), len > 0 && len <= MAX_TEXT);
+    }
+
+    #[kani::proof]
+    fn verify_resolve_mention_slot() {
+        let idx: usize = kani::any();
+        let orig_len: usize = kani::any();
+        let added_len: usize = kani::any();
+        match resolve_mention_slot(idx, orig_len, added_len) {
+            None => { assert!(idx >= orig_len && idx - orig_len >= added_len); }
+            Some((true, slot)) => { assert!(slot == idx && slot < orig_len); }
+            Some((false, slot)) => { assert!(idx >= orig_len && slot == idx - orig_len && slot < added_len); }
+        }
     }
 }
