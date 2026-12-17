@@ -256,6 +256,67 @@ pub fn resolve_keystore_path() -> PathBuf {
     PathBuf::from("/tmp/vestibulum-macos/keys")
 }
 
+fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn contains_dot_dot(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'.' && bytes[i + 1] == b'.' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Validate a service name received from a client before mapping it to
+/// a keystore entry and `.key` filename. Rejects empty names, over-long
+/// names, traversal sequences, `master`, control bytes, and backslashes.
+pub(crate) fn validate_service_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.len() > 255 {
+        return Err("invalid service name length");
+    }
+    let bytes = name.as_bytes();
+    if bytes_equal(bytes, b"master") || contains_dot_dot(bytes) {
+        return Err("reserved or traversal service name");
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == 0x7f || b == b'\\' {
+            return Err("invalid control or separator byte in service name");
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Decode an `OP_SIGN_REQUEST` payload (`u16 LE name_len | name | challenge`)
+/// without out-of-bounds slicing or arithmetic overflow.
+pub(crate) fn parse_sign_request(payload: &[u8]) -> Result<(&str, &[u8]), &'static str> {
+    if payload.len() < 2 {
+        return Err("sign request too short");
+    }
+    let name_len = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+    let end = 2usize.checked_add(name_len).ok_or("name length overflow")?;
+    let name_bytes = payload.get(2..end).ok_or("truncated service name")?;
+    let service = std::str::from_utf8(name_bytes).map_err(|_| "non-utf8 service name")?;
+    validate_service_name(service)?;
+    Ok((service, &payload[end..]))
+}
+
 /// Path roundtrip safety check.
 #[cfg(test)]
 mod tests {
@@ -377,5 +438,107 @@ mod tests {
         let loaded_pk = ks.get_or_mint("com.example.legacy").verifying_key();
         assert_eq!(loaded_pk, legacy_pk,
                    "loaded key should match the legacy file contents");
+    }
+
+    mod w24_tests {
+        use super::*;
+
+        #[test]
+        fn validate_service_name_rejects_reserved_traversal_and_control() {
+            assert!(validate_service_name("").is_err());
+            assert!(validate_service_name("master").is_err());
+            assert!(validate_service_name("../master").is_err());
+            assert!(validate_service_name("com.example\\foo").is_err());
+            assert!(validate_service_name("com.example\0foo").is_err());
+            assert!(validate_service_name(&"a".repeat(256)).is_err());
+            assert!(validate_service_name("com.example.weather").is_ok());
+            assert!(validate_service_name("com.example/sub").is_ok());
+        }
+
+        #[test]
+        fn parse_sign_request_bounds_length_and_slices_challenge() {
+            assert!(parse_sign_request(&[]).is_err());
+            assert!(parse_sign_request(&[5, 0, b'a', b'b']).is_err());
+            assert!(parse_sign_request(&[6, 0, b'm', b'a', b's', b't', b'e', b'r']).is_err());
+
+            let mut msg = Vec::new();
+            msg.extend_from_slice(&3u16.to_le_bytes());
+            msg.extend_from_slice(b"app");
+            msg.extend_from_slice(b"chal");
+            assert_eq!(parse_sign_request(&msg), Ok(("app", &b"chal"[..])));
+        }
+
+        #[test]
+        fn key_file_len_constants_match_format() {
+            assert_eq!(ENCRYPTED_KEY_FILE_LEN, NONCE_LEN + 32 + TAG_LEN);
+            assert_eq!(LEGACY_KEY_FILE_LEN, 32);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn vestibulum_validate_service_name_rejects_master_and_ctrl() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let mut idx = 0usize;
+        while idx < len {
+            kani::assume(raw[idx] < 0x80);
+            idx += 1;
+        }
+        if let Ok(s) = std::str::from_utf8(&raw[..len]) {
+            if validate_service_name(s).is_ok() {
+                assert!(!s.is_empty());
+                assert!(!bytes_eq(s.as_bytes(), b"master"));
+                let mut i = 0usize;
+                while i < s.as_bytes().len() {
+                    let b = s.as_bytes()[i];
+                    assert!(b >= 0x20 && b != 0x7f && b != b'\\');
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn vestibulum_parse_sign_request_never_panics() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let mut idx = 2usize;
+        while idx < len {
+            kani::assume(raw[idx] < 0x80);
+            idx += 1;
+        }
+        if let Ok((name, chal)) = parse_sign_request(&raw[..len]) {
+            assert!(!name.is_empty());
+            assert!(2 + name.len() + chal.len() == len);
+        }
+    }
+
+    #[kani::proof]
+    fn vestibulum_encrypted_key_file_len_sound() {
+        assert!(ENCRYPTED_KEY_FILE_LEN == NONCE_LEN + 32 + TAG_LEN);
+        assert!(ENCRYPTED_KEY_FILE_LEN > LEGACY_KEY_FILE_LEN);
     }
 }

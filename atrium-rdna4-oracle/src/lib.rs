@@ -97,13 +97,8 @@ impl Case {
             let Some(e) = &b.expect else { continue };
             let got = fs::read(dir.join(format!("{}.out", b.name))).map_err(|x| format!("{}.out: {x}", b.name))?;
             if let Some(r) = b.unordered {
-                let recs = |v: &[u8]| {
-                    let mut c: Vec<Vec<u8>> = v.chunks(r as usize).map(|x| x.to_vec()).collect();
-                    c.sort();
-                    c
-                };
                 let n = e.len().min(got.len());
-                if recs(&got[..n]) != recs(&e[..n]) {
+                if sorted_record_chunks(&got[..n], r)? != sorted_record_chunks(&e[..n], r)? {
                     return Err(format!("{}: records differ (unordered compare)", b.name));
                 }
                 continue;
@@ -113,5 +108,83 @@ impl Case {
             }
         }
         Ok(())
+    }
+}
+
+fn checked_record_chunk_count(byte_len: usize, rec_size: u32) -> Option<usize> {
+    let r = usize::try_from(rec_size).ok()?;
+    if r == 0 {
+        return None;
+    }
+    Some(byte_len.div_ceil(r))
+}
+
+fn sorted_record_chunks(v: &[u8], rec_size: u32) -> Result<Vec<&[u8]>, &'static str> {
+    let r = usize::try_from(rec_size).map_err(|_| "record size overflows usize")?;
+    if r == 0 {
+        return Err("unordered record size must be non-zero");
+    }
+    let mut c: Vec<&[u8]> = v.chunks(r).collect();
+    c.sort();
+    Ok(c)
+}
+
+#[cfg(test)]
+mod w24_tests {
+    use super::*;
+
+    #[test]
+    fn sorted_record_chunks_rejects_zero_and_sorts_records() {
+        assert!(sorted_record_chunks(&[1, 2, 3, 4], 0).is_err());
+        let sorted = sorted_record_chunks(&[3, 4, 1, 2], 2).unwrap();
+        assert_eq!(sorted, vec![&[1u8, 2][..], &[3u8, 4][..]]);
+        assert_eq!(checked_record_chunk_count(0, 0), None);
+        assert_eq!(checked_record_chunk_count(5, 2), Some(3));
+    }
+
+    #[test]
+    fn sorted_record_chunks_is_order_independent_for_permutations() {
+        let a = sorted_record_chunks(&[9, 8, 1, 2, 5, 6], 2).unwrap();
+        let b = sorted_record_chunks(&[5, 6, 9, 8, 1, 2], 2).unwrap();
+        assert_eq!(a, b);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn oracle_sorted_chunks_rejects_zero_record_size() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        assert!(sorted_record_chunks(&buf[..len], 0).is_err());
+        assert!(checked_record_chunk_count(len, 0).is_none());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn oracle_sorted_chunks_two_records_bounded() {
+        let buf: [u8; 4] = kani::any();
+        let chunks = sorted_record_chunks(&buf, 2).unwrap();
+        assert!(chunks.len() == 2);
+        assert!(chunks[0].len() == 2 && chunks[1].len() == 2);
+    }
+
+    #[kani::proof]
+    fn oracle_checked_chunk_count_covers_input() {
+        let len: u16 = kani::any();
+        let rec: u8 = kani::any();
+        kani::assume(len <= 2048 && rec <= 32);
+        let len_usize = len as usize;
+        let rec_u32 = rec as u32;
+        if let Some(cnt) = checked_record_chunk_count(len_usize, rec_u32) {
+            assert!(rec > 0);
+            assert!(cnt * (rec as usize) >= len_usize);
+        } else {
+            assert!(rec == 0);
+        }
     }
 }

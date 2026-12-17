@@ -208,15 +208,65 @@ impl View for ReferenceScreen {
     }
 }
 
+const DEFAULT_FRESCO_SOCKET: &str = "/tmp/frescod.sock";
+const MAX_SOCKET_PATH_LEN: usize = 104;
+const MAX_WINDOW_DIM: f32 = 16_384.0;
+
+fn is_dark_mode_bytes(b: &[u8]) -> bool {
+    b.len() == 4 && b[0] == b'd' && b[1] == b'a' && b[2] == b'r' && b[3] == b'k'
+}
+
+fn is_dark_mode_arg(arg: Option<&str>) -> bool {
+    arg.is_some_and(|s| is_dark_mode_bytes(s.as_bytes()))
+}
+
+fn is_valid_socket_path_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_SOCKET_PATH_LEN {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == 0x7f {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn resolve_fresco_socket(env_val: Option<&str>) -> &str {
+    if let Some(s) = env_val {
+        if is_valid_socket_path_bytes(s.as_bytes()) {
+            return s;
+        }
+    }
+    DEFAULT_FRESCO_SOCKET
+}
+
+fn window_dimensions_u32(w: f32, h: f32) -> Option<(u32, u32)> {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 || w > MAX_WINDOW_DIM || h > MAX_WINDOW_DIM {
+        return None;
+    }
+    let wi = w as u32;
+    let hi = h as u32;
+    if wi == 0 || hi == 0 {
+        return None;
+    }
+    Some((wi, hi))
+}
+
 fn main() -> std::io::Result<()> {
-    let mode = match std::env::args().nth(1).as_deref() {
-        Some("dark") => Semantic::DARK,
-        _ => Semantic::LIGHT,
+    let mode = match is_dark_mode_arg(std::env::args().nth(1).as_deref()) {
+        true => Semantic::DARK,
+        false => Semantic::LIGHT,
     };
-    let sock = std::env::var("FRESCO_SOCKET").unwrap_or_else(|_| "/tmp/frescod.sock".into());
+    let env_sock = std::env::var("FRESCO_SOCKET").ok();
+    let sock = resolve_fresco_socket(env_sock.as_deref());
+    let (win_w, win_h) = window_dimensions_u32(W, H).unwrap_or((1, 1));
     eprintln!("forum-demo: connecting to {sock} ({:?})", mode);
-    let mut conn = Connection::connect(&sock)?;
-    let win = conn.window_create(W as u32, H as u32, "Atrium", WindowHints::default())?;
+    let mut conn = Connection::connect(sock)?;
+    let win = conn.window_create(win_w, win_h, "Atrium", WindowHints::default())?;
 
     let mut surface = FrescoSurface::new(conn, win);
     let mut app = App::new(ReferenceScreen).with_theme(mode);
@@ -228,4 +278,90 @@ fn main() -> std::io::Result<()> {
 
     std::thread::sleep(std::time::Duration::from_secs(30));
     Ok(())
+}
+
+#[cfg(test)]
+mod w24_tests {
+    use super::*;
+
+    #[test]
+    fn is_dark_mode_arg_matches_dark_only() {
+        assert!(is_dark_mode_arg(Some("dark")));
+        assert!(!is_dark_mode_arg(Some("light")));
+        assert!(!is_dark_mode_arg(Some("DARK")));
+        assert!(!is_dark_mode_arg(Some("")));
+        assert!(!is_dark_mode_arg(None));
+    }
+
+    #[test]
+    fn resolve_fresco_socket_rejects_empty_overlong_and_control_bytes() {
+        assert_eq!(resolve_fresco_socket(None), DEFAULT_FRESCO_SOCKET);
+        assert_eq!(resolve_fresco_socket(Some("")), DEFAULT_FRESCO_SOCKET);
+        assert_eq!(
+            resolve_fresco_socket(Some("bad\0path")),
+            DEFAULT_FRESCO_SOCKET
+        );
+        assert_eq!(
+            resolve_fresco_socket(Some(&"a".repeat(MAX_SOCKET_PATH_LEN + 1))),
+            DEFAULT_FRESCO_SOCKET
+        );
+        assert_eq!(resolve_fresco_socket(Some("/run/fresco.sock")), "/run/fresco.sock");
+    }
+
+    #[test]
+    fn window_dimensions_u32_validates_bounds() {
+        assert_eq!(window_dimensions_u32(W, H), Some((W as u32, H as u32)));
+        assert_eq!(window_dimensions_u32(0.0, 100.0), None);
+        assert_eq!(window_dimensions_u32(-5.0, 100.0), None);
+        assert_eq!(window_dimensions_u32(0.5, 100.0), None);
+        assert_eq!(window_dimensions_u32(f32::NAN, 100.0), None);
+        assert_eq!(window_dimensions_u32(16_385.0, 100.0), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn forum_demo_is_dark_mode_arg_exact() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let slice = &raw[..len];
+        if is_dark_mode_bytes(slice) {
+            assert!(len == 4 && slice[0] == b'd' && slice[1] == b'a' && slice[2] == b'r' && slice[3] == b'k');
+        }
+        assert!(!is_dark_mode_arg(None));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn forum_demo_resolve_fresco_socket_bounded() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let slice = &raw[..len];
+        if is_valid_socket_path_bytes(slice) {
+            assert!(!slice.is_empty() && slice.len() <= MAX_SOCKET_PATH_LEN);
+            let mut j = 0usize;
+            while j < len {
+                assert!(slice[j] >= 0x20 && slice[j] != 0x7f);
+                j += 1;
+            }
+        }
+        assert!(is_valid_socket_path_bytes(DEFAULT_FRESCO_SOCKET.as_bytes()));
+        assert!(resolve_fresco_socket(None).as_bytes() == DEFAULT_FRESCO_SOCKET.as_bytes());
+    }
+
+    #[kani::proof]
+    fn forum_demo_window_dimensions_bounded() {
+        let w: f32 = kani::any();
+        let h: f32 = kani::any();
+        if let Some((wi, hi)) = window_dimensions_u32(w, h) {
+            assert!(wi >= 1 && wi <= 16_384);
+            assert!(hi >= 1 && hi <= 16_384);
+        }
+    }
 }

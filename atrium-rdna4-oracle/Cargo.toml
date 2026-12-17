@@ -15,3 +15,6 @@ atrium-rdna4-cmd = { path = "../atrium-rdna4-cmd" }
 atrium-rdna4 = { path = "../atrium-rdna4" }
 # The Fresco compute kernels and their Rust reference renderer.
 fresco-compute = { path = "../fresco-compute", default-features = false, features = ["rdna4"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

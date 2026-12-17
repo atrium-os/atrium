@@ -131,10 +131,10 @@ SEEN_LIST=""
 
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 536
+    gate_begin kani 554
 else
     RUN_VAAHANA=1
-    gate_begin kani 538
+    gate_begin kani 556
 fi
 
 WORK=""
@@ -1762,6 +1762,60 @@ run_kani_crate \
     "$ROOT/scripts/sysfil/sysfil-probe/Cargo.toml" \
     3 \
     --bin sysfil-probe
+
+run_kani_crate \
+    "officina-convert" \
+    "$ROOT/officina-convert/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "officina-text" \
+    "$ROOT/officina-text/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-rdna4-oracle" \
+    "$ROOT/atrium-rdna4-oracle/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "vestibulum-macos" \
+    "$ROOT/vestibulum-macos/Cargo.toml" \
+    3 \
+    --bin vestibulum-macos
+
+run_kani_crate \
+    "atrium-tier2-fresco-bridge" \
+    "$ROOT/atrium-tier2-fresco-bridge/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "fresco-aqueduct-bridge" \
+    "$ROOT/fresco-aqueduct-bridge/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "praeco-macos" \
+    "$ROOT/praeco-macos/Cargo.toml" \
+    3 \
+    --bin praeco-macos
+
+run_kani_crate \
+    "forum-demo" \
+    "$ROOT/forum-demo/Cargo.toml" \
+    3 \
+    --bin forum-demo
+
+run_kani_crate \
+    "atrium-trace" \
+    "$ROOT/atrium-trace/rust/Cargo.toml" \
+    3 \
+    --lib
 
 validate_only_seen
 if [ "$LIST_ONLY" -eq 1 ]; then

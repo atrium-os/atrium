@@ -207,15 +207,24 @@ fn decode_post(payload: &[u8]) -> Option<(&'static str, String, String)> {
     Some((urgency_str, title, body))
 }
 
+const MAX_ENVELOPE_PAYLOAD: usize = 64 * 1024;
+
+fn validate_envelope_len(len: u32) -> Result<usize, &'static str> {
+    let n = len as usize;
+    if n > MAX_ENVELOPE_PAYLOAD {
+        return Err("envelope payload exceeds 64 KiB cap");
+    }
+    Ok(n)
+}
+
 fn read_lp_string(buf: &[u8]) -> Option<(&[u8], &[u8])> {
     if buf.len() < 2 {
         return None;
     }
     let len = u16::from_le_bytes([buf[0], buf[1]]) as usize;
-    if buf.len() < 2 + len {
-        return None;
-    }
-    Some((&buf[2..2 + len], &buf[2 + len..]))
+    let end = 2usize.checked_add(len)?;
+    let s = buf.get(2..end)?;
+    Some((s, &buf[end..]))
 }
 
 fn read_envelope(s: &mut UnixStream) -> std::io::Result<aqueduct::Message> {
@@ -223,7 +232,9 @@ fn read_envelope(s: &mut UnixStream) -> std::io::Result<aqueduct::Message> {
     let mut hdr = [0u8; envelope::HEADER_LEN];
     s.read_exact(&mut hdr)?;
     let header = Header::decode(&hdr)?;
-    let mut payload = vec![0u8; header.length as usize];
+    let payload_len = validate_envelope_len(header.length)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut payload = vec![0u8; payload_len];
     s.read_exact(&mut payload)?;
     Ok(aqueduct::Message {
         opcode_class: header.opcode_class,
@@ -275,7 +286,8 @@ fn timestamp_iso8601() -> String {
 }
 
 fn civil_from_days(days: i64) -> (i32, u32, u32) {
-    let z = days + 719_468;
+    let clamped = days.clamp(-3_652_425, 3_652_425);
+    let z = clamped + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -322,4 +334,80 @@ Environment:
                             to macOS NotificationCenter via osascript)
   INSULA_PRAECOD_OSASCRIPT_BIN override path to osascript (tests)"
     );
+}
+
+#[cfg(test)]
+mod w24_tests {
+    use super::*;
+
+    #[test]
+    fn read_lp_string_bounds_length_safely() {
+        assert_eq!(read_lp_string(&[]), None);
+        assert_eq!(read_lp_string(&[1]), None);
+        assert_eq!(read_lp_string(&[5, 0, b'a', b'b']), None);
+        assert_eq!(
+            read_lp_string(&[2, 0, b'h', b'i', b'!']),
+            Some((&b"hi"[..], &b"!"[..]))
+        );
+    }
+
+    #[test]
+    fn validate_envelope_len_enforces_cap() {
+        assert_eq!(validate_envelope_len(0), Ok(0));
+        assert_eq!(
+            validate_envelope_len(MAX_ENVELOPE_PAYLOAD as u32),
+            Ok(MAX_ENVELOPE_PAYLOAD)
+        );
+        assert!(validate_envelope_len((MAX_ENVELOPE_PAYLOAD as u32) + 1).is_err());
+        assert!(validate_envelope_len(u32::MAX).is_err());
+    }
+
+    #[test]
+    fn civil_from_days_handles_epoch_and_extremes() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        let (_, m_min, d_min) = civil_from_days(i64::MIN);
+        assert!((1..=12).contains(&m_min) && (1..=31).contains(&d_min));
+        let (_, m_max, d_max) = civil_from_days(i64::MAX);
+        assert!((1..=12).contains(&m_max) && (1..=31).contains(&d_max));
+    }
+
+    #[test]
+    fn sanitize_for_osa_strips_control_and_escapes_quotes() {
+        assert_eq!(sanitize_for_osa("a\"b\\c\n\x00d"), "a'b/cd");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn praeco_read_lp_string_never_panics() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        if let Some((s, rest)) = read_lp_string(&buf[..len]) {
+            assert!(2 + s.len() + rest.len() == len);
+        }
+    }
+
+    #[kani::proof]
+    fn praeco_validate_envelope_len_bounded() {
+        let len: u32 = kani::any();
+        if let Ok(n) = validate_envelope_len(len) {
+            assert!(n <= MAX_ENVELOPE_PAYLOAD);
+            assert!(n == len as usize);
+        } else {
+            assert!((len as usize) > MAX_ENVELOPE_PAYLOAD);
+        }
+    }
+
+    #[kani::proof]
+    fn praeco_civil_from_days_valid_month_day() {
+        let days: i64 = kani::any();
+        let (_y, m, d) = civil_from_days(days);
+        assert!((1..=12).contains(&m));
+        assert!((1..=31).contains(&d));
+    }
 }

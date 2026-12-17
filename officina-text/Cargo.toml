@@ -23,3 +23,6 @@ hyphenation = { version = "0.8", features = ["embed_en-us"] }
 
 [profile.release]
 debug = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

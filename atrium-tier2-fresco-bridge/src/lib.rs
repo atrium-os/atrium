@@ -160,18 +160,23 @@ impl Tier2FrescoBridge {
             // does that); the scene-server drops region updates to
             // unbound slots, so a damaged first frame falls back safely.
             if let Some([dx, dy, dw, dh]) = frame.damage {
-                let in_bounds = dw > 0 && dh > 0
-                    && dx.saturating_add(dw) <= frame.width
-                    && dy.saturating_add(dh) <= frame.height
-                    && frame.pixels.len() >= (frame.width * frame.height * 4) as usize;
+                let in_bounds = damage_rect_in_bounds(
+                    frame.width,
+                    frame.height,
+                    frame.pixels.len(),
+                    [dx, dy, dw, dh],
+                );
                 if in_bounds {
                     // Gather the w×h sub-rect (RGBA8) row by row from the
                     // width-strided surface.
-                    let mut sub = Vec::with_capacity((dw * dh * 4) as usize);
+                    let w_usize = frame.width as usize;
+                    let dw_usize = dw as usize;
+                    let sub_cap = checked_rgba_len(dw, dh).unwrap_or(0);
+                    let mut sub = Vec::with_capacity(sub_cap);
                     for row in 0..dh {
-                        let src_y = dy + row;
-                        let start = ((src_y * frame.width + dx) * 4) as usize;
-                        let end = start + (dw * 4) as usize;
+                        let src_y = (dy + row) as usize;
+                        let start = (src_y * w_usize + dx as usize) * 4;
+                        let end = start + dw_usize * 4;
                         sub.extend_from_slice(&frame.pixels[start..end]);
                     }
                     if let Err(e) = c.slot_update_region(
@@ -551,5 +556,108 @@ mod tests {
         assert!(bridge.route_for(7).is_none());
         // Unregistering again is a no-op (returns None).
         assert!(bridge.unregister_surface(7).is_none());
+    }
+
+    mod w24_tests {
+        use super::*;
+
+        #[test]
+        fn checked_rgba_len_rejects_overflow() {
+            assert_eq!(checked_rgba_len(0, 100), Some(0));
+            assert_eq!(checked_rgba_len(4, 4), Some(64));
+            assert_eq!(checked_rgba_len(u32::MAX, u32::MAX), None);
+            assert_eq!(checked_rgba_len(1 << 31, 1 << 31), None);
+        }
+
+        #[test]
+        fn damage_rect_in_bounds_rejects_wrap_and_short_buffers() {
+            // u32 wraparound: 65536 * 65536 * 4 would wrap to 0 in u32.
+            assert!(!damage_rect_in_bounds(65_536, 65_536, 0, [0, 0, 1, 1]));
+            // Coordinate addition overflow even when width == u32::MAX.
+            assert!(!damage_rect_in_bounds(u32::MAX, 1, 16, [1, 0, u32::MAX, 1]));
+            // Zero dimension damage is ignored.
+            assert!(!damage_rect_in_bounds(4, 4, 64, [0, 0, 0, 2]));
+            assert!(damage_rect_in_bounds(4, 4, 64, [1, 1, 2, 2]));
+        }
+    }
+}
+
+fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    w.checked_mul(h)?.checked_mul(4)
+}
+
+fn damage_rect_in_bounds(width: u32, height: u32, pixels_len: usize, damage: [u32; 4]) -> bool {
+    let [dx, dy, dw, dh] = damage;
+    if dw == 0 || dh == 0 {
+        return false;
+    }
+    let Some(x_end) = dx.checked_add(dw) else {
+        return false;
+    };
+    let Some(y_end) = dy.checked_add(dh) else {
+        return false;
+    };
+    let Some(needed) = checked_rgba_len(width, height) else {
+        return false;
+    };
+    x_end <= width && y_end <= height && pixels_len >= needed
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn tier2_checked_rgba_len_overflow_safe() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        if let Some(bytes) = checked_rgba_len(w, h) {
+            assert!((bytes & 3) == 0);
+            assert!(bytes == (w as usize) * (h as usize) * 4);
+            if w > 0 && h > 0 {
+                assert!(bytes >= 4 && bytes >= (w as usize) && bytes >= (h as usize));
+            }
+        } else {
+            assert!(
+                (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|n| n.checked_mul(4))
+                    .is_none()
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn tier2_damage_rect_prevents_oob_and_wrap() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let len: usize = kani::any();
+        let dx: u32 = kani::any();
+        let dy: u32 = kani::any();
+        let dw: u32 = kani::any();
+        let dh: u32 = kani::any();
+
+        if damage_rect_in_bounds(w, h, len, [dx, dy, dw, dh]) {
+            assert!(dw > 0 && dh > 0);
+            assert!(dx <= w && dw <= w - dx);
+            assert!(dy <= h && dh <= h - dy);
+            let total = (w as usize) * (h as usize) * 4;
+            assert!(len >= total);
+        }
+    }
+
+    #[kani::proof]
+    fn tier2_zero_damage_always_rejected() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let len: usize = kani::any();
+        let dx: u32 = kani::any();
+        let dy: u32 = kani::any();
+        let dw: u32 = kani::any();
+        let dh: u32 = kani::any();
+        kani::assume(dw == 0 || dh == 0);
+        assert!(!damage_rect_in_bounds(w, h, len, [dx, dy, dw, dh]));
     }
 }

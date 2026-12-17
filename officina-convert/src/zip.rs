@@ -69,13 +69,50 @@ pub struct Archive<'a> {
 }
 
 fn u16_at(d: &[u8], at: usize) -> Option<u16> {
-    d.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    let end = at.checked_add(2)?;
+    d.get(at..end).map(|b| u16::from_le_bytes([b[0], b[1]]))
 }
 fn u32_at(d: &[u8], at: usize) -> Option<u32> {
-    d.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    let end = at.checked_add(4)?;
+    d.get(at..end).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 fn u64_at(d: &[u8], at: usize) -> Option<u64> {
-    d.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    let end = at.checked_add(8)?;
+    d.get(at..end)
+        .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+}
+
+fn check_entry_limits(size: u64, compressed: u64, total: u64) -> Result<u64, ZipError> {
+    if size > MAX_ENTRY {
+        return Err(ZipError::TooBig("an entry over 4 GiB"));
+    }
+    if size > compressed.max(1).saturating_mul(MAX_RATIO) {
+        return Err(ZipError::TooBig("an entry compressed past any real ratio"));
+    }
+    let next = total.saturating_add(size);
+    if next > MAX_TOTAL {
+        return Err(ZipError::TooBig("over 16 GiB inflated"));
+    }
+    Ok(next)
+}
+
+fn raw_slice<'a>(data: &'a [u8], local: u64, compressed: u64) -> Result<&'a [u8], ZipError> {
+    let l = usize::try_from(local).map_err(|_| ZipError::Bad("offset"))?;
+    if u32_at(data, l) != Some(LOC) {
+        return Err(ZipError::Bad("local header"));
+    }
+    let l26 = l.checked_add(26).ok_or(ZipError::Bad("local header"))?;
+    let l28 = l.checked_add(28).ok_or(ZipError::Bad("local header"))?;
+    let nlen = u16_at(data, l26).ok_or(ZipError::Bad("local header"))? as usize;
+    let xlen = u16_at(data, l28).ok_or(ZipError::Bad("local header"))? as usize;
+    let start = l
+        .checked_add(30)
+        .and_then(|x| x.checked_add(nlen))
+        .and_then(|x| x.checked_add(xlen))
+        .ok_or(ZipError::Bad("local header"))?;
+    let len = usize::try_from(compressed).map_err(|_| ZipError::Bad("size"))?;
+    let end = start.checked_add(len).ok_or(ZipError::Bad("size"))?;
+    data.get(start..end).ok_or(ZipError::Bad("entry past the end"))
 }
 
 const EOCD: u32 = 0x0605_4b50;
@@ -158,16 +195,7 @@ impl<'a> Archive<'a> {
                 }
                 x += 4 + len;
             }
-            if size > MAX_ENTRY {
-                return Err(ZipError::TooBig("an entry over 4 GiB"));
-            }
-            if size > compressed.max(1).saturating_mul(MAX_RATIO) {
-                return Err(ZipError::TooBig("an entry compressed past any real ratio"));
-            }
-            total = total.saturating_add(size);
-            if total > MAX_TOTAL {
-                return Err(ZipError::TooBig("over 16 GiB inflated"));
-            }
+            total = check_entry_limits(size, compressed, total)?;
             entries.push(Entry { name, method, crc, compressed, size, local });
             p = p.checked_add(46 + nlen + xlen + clen).ok_or(ZipError::Bad("directory"))?;
             if p as u64 > end {
@@ -184,15 +212,7 @@ impl<'a> Archive<'a> {
 
     /// The entry's compressed bytes.
     fn raw(&self, e: &Entry) -> Result<&'a [u8], ZipError> {
-        let l = usize::try_from(e.local).map_err(|_| ZipError::Bad("offset"))?;
-        if u32_at(self.data, l) != Some(LOC) {
-            return Err(ZipError::Bad("local header"));
-        }
-        let nlen = u16_at(self.data, l + 26).ok_or(ZipError::Bad("local header"))? as usize;
-        let xlen = u16_at(self.data, l + 28).ok_or(ZipError::Bad("local header"))? as usize;
-        let start = l + 30 + nlen + xlen;
-        let len = usize::try_from(e.compressed).map_err(|_| ZipError::Bad("size"))?;
-        self.data.get(start..start.checked_add(len).ok_or(ZipError::Bad("size"))?).ok_or(ZipError::Bad("entry past the end"))
+        raw_slice(self.data, e.local, e.compressed)
     }
 
     /// A reader over the entry's content, checked against its size and CRC at the end.
@@ -565,5 +585,100 @@ mod tests {
         let a = Archive::open(&z).unwrap();
         let e = a.entries[0].clone();
         assert!(a.read(&e).is_err());
+    }
+
+    mod w24_tests {
+        use super::*;
+
+        #[test]
+        fn le_readers_handle_max_offsets_and_short_slices() {
+            let buf = [1, 2, 3, 4, 5, 6, 7, 8];
+            assert_eq!(u16_at(&buf, usize::MAX), None);
+            assert_eq!(u16_at(&buf, usize::MAX - 1), None);
+            assert_eq!(u32_at(&buf, usize::MAX - 2), None);
+            assert_eq!(u64_at(&buf, usize::MAX - 6), None);
+            assert_eq!(u16_at(&buf, 7), None);
+            assert_eq!(u64_at(&buf, 0), Some(0x0807_0605_0403_0201));
+        }
+
+        #[test]
+        fn check_entry_limits_enforces_caps_and_saturates() {
+            assert_eq!(check_entry_limits(1024, 64, 100).ok(), Some(1124));
+            assert!(check_entry_limits(MAX_ENTRY + 1, 1, 0).is_err());
+            assert!(check_entry_limits(MAX_RATIO + 1, 0, 0).is_err());
+            assert!(check_entry_limits(1, 1, MAX_TOTAL).is_err());
+            assert!(check_entry_limits(10, 10, u64::MAX).is_err());
+        }
+
+        #[test]
+        fn raw_slice_rejects_overflow_and_truncated_headers() {
+            let mut hdr = vec![0u8; 36];
+            hdr[0..4].copy_from_slice(&LOC.to_le_bytes());
+            hdr[26..28].copy_from_slice(&u16::MAX.to_le_bytes());
+            hdr[28..30].copy_from_slice(&u16::MAX.to_le_bytes());
+            assert!(raw_slice(&hdr, u64::MAX, 1).is_err());
+            assert!(raw_slice(&hdr, 0, 1).is_err());
+
+            hdr[26..28].copy_from_slice(&2u16.to_le_bytes());
+            hdr[28..30].copy_from_slice(&1u16.to_le_bytes());
+            assert_eq!(raw_slice(&hdr, 0, 3).ok(), Some(&hdr[33..36]));
+            assert!(raw_slice(&hdr, 0, u64::MAX).is_err());
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn zip_le_readers_never_panic() {
+        let data: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= data.len());
+        let slice = &data[..len];
+        let at: usize = kani::any();
+
+        if let Some(v) = u16_at(slice, at) {
+            assert!(at <= len && len - at >= 2);
+            let _ = v;
+        }
+        if let Some(v) = u32_at(slice, at) {
+            assert!(at <= len && len - at >= 4);
+            let _ = v;
+        }
+        if let Some(v) = u64_at(slice, at) {
+            assert!(at <= len && len - at >= 8);
+            let _ = v;
+        }
+    }
+
+    #[kani::proof]
+    fn zip_raw_slice_bounded_and_overflow_safe() {
+        let data: [u8; 36] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= data.len());
+        let slice = &data[..len];
+        let local: u64 = kani::any();
+        let compressed: u64 = kani::any();
+
+        if let Ok(out) = raw_slice(slice, local, compressed) {
+            assert!(out.len() as u64 == compressed);
+            assert!(out.len() <= slice.len());
+        }
+    }
+
+    #[kani::proof]
+    fn zip_check_entry_limits_sound() {
+        let size: u64 = kani::any();
+        let compressed: u64 = kani::any();
+        let total: u64 = kani::any();
+
+        if let Ok(next) = check_entry_limits(size, compressed, total) {
+            assert!(size <= MAX_ENTRY);
+            assert!(size <= compressed.max(1).saturating_mul(MAX_RATIO));
+            assert!(next <= MAX_TOTAL);
+            assert!(next >= total);
+        }
     }
 }

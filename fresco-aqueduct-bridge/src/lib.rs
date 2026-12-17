@@ -243,9 +243,15 @@ pub fn translate_glyph_run(
 ) -> Result<(), BridgeError> {
     push_bind_builtin_pipeline(fb, BUILTIN_PIPELINE_GLYPH_RUN)?;
 
-    let header_sz = 32usize;
-    let instance_sz = 24usize;
-    let mut body = Vec::with_capacity(header_sz + p.glyphs.len() * instance_sz);
+    let body_cap = glyph_run_payload_len(p.glyphs.len()).ok_or(BridgeError::BuilderFull(
+        aqueduct_gpu::frame::FrameDecodeError::InvalidBody("glyph count overflow"),
+    ))?;
+    let glyph_count = u32::try_from(p.glyphs.len()).map_err(|_| {
+        BridgeError::BuilderFull(aqueduct_gpu::frame::FrameDecodeError::InvalidBody(
+            "glyph count exceeds u32",
+        ))
+    })?;
+    let mut body = Vec::with_capacity(body_cap);
 
     // Header: color (16) + atlas_image_id (4) + glyph_count (4) +
     // origin (8).
@@ -253,7 +259,7 @@ pub fn translate_glyph_run(
         body.extend_from_slice(&v.to_le_bytes());
     }
     body.extend_from_slice(&atlas_image_id.raw().to_le_bytes());
-    body.extend_from_slice(&(p.glyphs.len() as u32).to_le_bytes());
+    body.extend_from_slice(&glyph_count.to_le_bytes());
     body.extend_from_slice(&p.x.to_le_bytes());
     body.extend_from_slice(&p.y.to_le_bytes());
 
@@ -261,8 +267,7 @@ pub fn translate_glyph_run(
     // the drawn rect relative to that. tier-1 just wants the final
     // (dx, dy) of the destination rect, so fold them here.
     for g in &p.glyphs {
-        let dx = g.dx + g.bearing_x;
-        let dy = g.dy - g.bearing_y;
+        let (dx, dy) = fold_glyph_offset(g.dx, g.dy, g.bearing_x, g.bearing_y);
         body.extend_from_slice(&dx.to_le_bytes());
         body.extend_from_slice(&dy.to_le_bytes());
         body.extend_from_slice(&g.atlas_u.to_le_bytes());
@@ -459,5 +464,103 @@ mod tests {
         // First x = cx - length/2 = 40.0.
         let x0 = f32::from_le_bytes([pc[33], pc[34], pc[35], pc[36]]);
         assert_eq!(x0, 40.0);
+    }
+
+    mod w24_tests {
+        use super::*;
+
+        #[test]
+        fn glyph_run_payload_len_bounds_count_and_avoids_overflow() {
+            assert_eq!(glyph_run_payload_len(0), Some(32));
+            assert_eq!(glyph_run_payload_len(1), Some(56));
+            assert_eq!(glyph_run_payload_len(65_536), Some(32 + 65_536 * 24));
+            assert_eq!(glyph_run_payload_len(65_537), None);
+            assert_eq!(glyph_run_payload_len(usize::MAX), None);
+        }
+
+        #[test]
+        fn fold_glyph_offset_matches_pen_and_bearing_convention() {
+            let (dx, dy) = fold_glyph_offset(10.0, 20.0, 1.5, 14.0);
+            assert_eq!(dx, 11.5);
+            assert_eq!(dy, 6.0);
+        }
+    }
+}
+
+const MAX_GLYPHS_PER_RUN: usize = 65_536;
+
+fn glyph_run_payload_len(glyph_count: usize) -> Option<usize> {
+    if glyph_count > MAX_GLYPHS_PER_RUN {
+        return None;
+    }
+    glyph_count.checked_mul(24)?.checked_add(32)
+}
+
+fn fold_glyph_offset(dx: f32, dy: f32, bearing_x: f32, bearing_y: f32) -> (f32, f32) {
+    let fx = if dx.is_finite() && bearing_x.is_finite() {
+        let s = dx + bearing_x;
+        if s.is_finite() { s } else { 0.0 }
+    } else {
+        0.0
+    };
+    let fy = if dy.is_finite() && bearing_y.is_finite() {
+        let s = dy - bearing_y;
+        if s.is_finite() { s } else { 0.0 }
+    } else {
+        0.0
+    };
+    (fx, fy)
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn bridge_glyph_run_payload_len_overflow_safe() {
+        let count: usize = kani::any();
+        if let Some(len) = glyph_run_payload_len(count) {
+            assert!(count <= MAX_GLYPHS_PER_RUN);
+            assert!(len >= 32);
+            assert!((len - 32) / 24 == count);
+            assert!(u32::try_from(count).is_ok());
+        } else {
+            assert!(count > MAX_GLYPHS_PER_RUN || count.checked_mul(24).and_then(|n| n.checked_add(32)).is_none());
+        }
+    }
+
+    #[kani::proof]
+    fn bridge_fold_glyph_offset_finite_preserved() {
+        let dx: f32 = kani::any();
+        let dy: f32 = kani::any();
+        let bx: f32 = kani::any();
+        let by: f32 = kani::any();
+        let (ox, oy) = fold_glyph_offset(dx, dy, bx, by);
+        assert!(ox.is_finite() && oy.is_finite());
+        if dx == 0.0 && bx == 0.0 {
+            assert!(ox == 0.0);
+        }
+        if dy == 0.0 && by == 0.0 {
+            assert!(oy == 0.0);
+        }
+    }
+
+    #[kani::proof]
+    fn bridge_builtin_pipeline_ids_distinct() {
+        let ids = [
+            BUILTIN_PIPELINE_RECT,
+            BUILTIN_PIPELINE_TEXTURED_RECT,
+            BUILTIN_PIPELINE_PATH,
+            BUILTIN_PIPELINE_GLYPH_RUN,
+        ];
+        let mut i = 0usize;
+        while i < ids.len() {
+            let mut j = i + 1;
+            while j < ids.len() {
+                assert!(ids[i] != ids[j]);
+                j += 1;
+            }
+            i += 1;
+        }
     }
 }

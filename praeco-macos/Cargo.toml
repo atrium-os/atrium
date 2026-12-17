@@ -16,3 +16,6 @@ aqueduct = { path = "../aqueduct" }
 [dev-dependencies]
 libatrium = { path = "../libatrium" }
 tempfile  = "3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -156,7 +156,7 @@ cleanup_miri_tmp() {
 }
 trap cleanup_miri_tmp EXIT
 
-gate_begin miri 276
+gate_begin miri 283
 
 if [ "$LIST_ONLY" -eq 0 ]; then
     WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
@@ -1630,9 +1630,44 @@ run_miri_crate "sysfil-probe" "$REPO_ROOT/scripts/sysfil/sysfil-probe" "" \
     --bin sysfil-probe -- \
     w23_tests
 
-# Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
-# crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`
-# currently blocks Miri compilation on the pre-1.97 `nightly` toolchain.
+# 277. atrium-rdna4-oracle (--lib): zero-record-size rejection and permutation-independent record sorting (w24_tests).
+run_miri_crate "atrium-rdna4-oracle" "$REPO_ROOT/atrium-rdna4-oracle" "" \
+    --lib -- \
+    w24_tests
+
+# 278. vestibulum-macos (--bin vestibulum-macos): service-name validation, bounded sign-request framing, and keyfile format constants (w24_tests).
+run_miri_crate "vestibulum-macos" "$REPO_ROOT/vestibulum-macos" "" \
+    --bin vestibulum-macos -- \
+    w24_tests
+
+# 279. atrium-tier2-fresco-bridge (--lib): overflow-safe RGBA sizing and bounded damage-rect checks (w24_tests).
+run_miri_crate "atrium-tier2-fresco-bridge" "$REPO_ROOT/atrium-tier2-fresco-bridge" "" \
+    --lib -- \
+    w24_tests
+
+# 280. fresco-aqueduct-bridge (--lib): bounded glyph-run payload allocation and finite bearing offset folding (w24_tests).
+run_miri_crate "fresco-aqueduct-bridge" "$REPO_ROOT/fresco-aqueduct-bridge" "" \
+    --lib -- \
+    w24_tests
+
+# 281. praeco-macos (--bin praeco-macos): bounded LP-strings/envelopes, overflow-safe civil dates, and AppleScript sanitization (w24_tests).
+run_miri_crate "praeco-macos" "$REPO_ROOT/praeco-macos" "" \
+    --bin praeco-macos -- \
+    w24_tests
+
+# 282. forum-demo (--bin forum-demo): strict dark-mode CLI match, bounded socket paths, and validated window dimensions (w24_tests).
+run_miri_crate "forum-demo" "$REPO_ROOT/forum-demo" "" \
+    --bin forum-demo -- \
+    w24_tests
+
+# 283. atrium-trace (--lib): JSON-safe trace name/phase sanitization and checked ThreadId parsing (w24_tests).
+run_miri_crate "atrium-trace" "$REPO_ROOT/atrium-trace/rust" "" \
+    --lib -- \
+    w24_tests
+
+# Note: `scrinium`, `officina-convert`, and `officina-text` are verified under Kani
+# (`scripts/kani-check.sh`); transitive `pathfinder_simd` currently blocks Miri
+# compilation on the pre-1.97 `nightly` toolchain.
 
 validate_only_seen
 if [ "$LIST_ONLY" -eq 1 ]; then

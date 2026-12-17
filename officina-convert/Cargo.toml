@@ -72,3 +72,6 @@ strip = true
 inherits = "release"
 debug = 1
 strip = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

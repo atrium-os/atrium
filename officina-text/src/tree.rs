@@ -65,20 +65,22 @@ impl Fenwick {
         Fenwick { t }
     }
     fn add(&mut self, leaf: usize, blocks: i64, chars: i64) {
-        let mut k = leaf + 1;
+        let Some(mut k) = leaf.checked_add(1) else {
+            return;
+        };
         while k < self.t.len() {
-            self.t[k].blocks = (self.t[k].blocks as i64 + blocks) as u64;
-            self.t[k].chars = (self.t[k].chars as i64 + chars) as u64;
+            self.t[k].blocks = self.t[k].blocks.saturating_add_signed(blocks);
+            self.t[k].chars = self.t[k].chars.saturating_add_signed(chars);
             k += k & k.wrapping_neg();
         }
     }
     /// Sum of leaves before `leaf`.
     fn prefix(&self, leaf: usize) -> Counts {
         let mut c = Counts::default();
-        let mut k = leaf;
+        let mut k = leaf.min(self.t.len().saturating_sub(1));
         while k > 0 {
-            c.blocks += self.t[k].blocks;
-            c.chars += self.t[k].chars;
+            c.blocks = c.blocks.saturating_add(self.t[k].blocks);
+            c.chars = c.chars.saturating_add(self.t[k].chars);
             k &= k - 1;
         }
         c
@@ -225,14 +227,19 @@ impl BlockTree {
         let before = count(&self.leaves[l].blocks[k]);
         let r = f(&mut self.leaves[l].blocks[k]);
         let after = count(&self.leaves[l].blocks[k]);
-        let (db, dc) = (after.blocks as i64 - before.blocks as i64, after.chars as i64 - before.chars as i64);
-        if db != 0 || dc != 0 {
+        if after.blocks != before.blocks || after.chars != before.chars {
+            let db = i64::try_from(after.blocks)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(i64::try_from(before.blocks).unwrap_or(i64::MAX));
+            let dc = i64::try_from(after.chars)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(i64::try_from(before.chars).unwrap_or(i64::MAX));
             let leaf = &mut self.leaves[l];
-            leaf.counts.blocks = (leaf.counts.blocks as i64 + db) as u64;
-            leaf.counts.chars = (leaf.counts.chars as i64 + dc) as u64;
+            leaf.counts.blocks = leaf.counts.blocks.saturating_add_signed(db);
+            leaf.counts.chars = leaf.counts.chars.saturating_add_signed(dc);
             self.index.add(l, db, dc);
-            self.total.blocks = (self.total.blocks as i64 + db) as u64;
-            self.total.chars = (self.total.chars as i64 + dc) as u64;
+            self.total.blocks = self.total.blocks.saturating_add_signed(db);
+            self.total.chars = self.total.chars.saturating_add_signed(dc);
         }
         Some(r)
     }
@@ -377,5 +384,104 @@ mod tests {
         let _ = at;
         assert_eq!(t.block_at_char(chars), None);
         assert_eq!(t.iter_from(10).next(), v.get(10));
+    }
+
+    mod w24_tests {
+        use super::*;
+
+        #[test]
+        fn fenwick_prefix_clamps_oob_and_tracks_updates() {
+            let mut leaves = vec![
+                Leaf { blocks: Vec::new(), counts: Counts { blocks: 1, chars: 5 } },
+                Leaf { blocks: Vec::new(), counts: Counts { blocks: 2, chars: 10 } },
+                Leaf { blocks: Vec::new(), counts: Counts { blocks: 3, chars: 15 } },
+            ];
+            let mut f = Fenwick::build(&leaves);
+            assert_eq!(f.prefix(0).blocks, 0);
+            assert_eq!(f.prefix(2).chars, 15);
+            assert_eq!(f.prefix(usize::MAX).blocks, 6);
+            assert_eq!(f.prefix(usize::MAX).chars, 30);
+
+            f.add(1, 4, 20);
+            leaves[1].counts.blocks += 4;
+            assert_eq!(f.prefix(3).blocks, 10);
+            assert_eq!(f.prefix(3).chars, 50);
+
+            // Out-of-bounds leaf indices must not panic or mutate totals.
+            f.add(usize::MAX, 99, 99);
+            assert_eq!(f.prefix(usize::MAX).blocks, 10);
+        }
+
+        #[test]
+        fn empty_block_tree_oob_lookups_are_safe() {
+            let mut tree = BlockTree::default();
+            assert!(tree.get(usize::MAX).is_none());
+            assert!(tree.remove(usize::MAX).is_none());
+            assert!(tree.block_at_char(0).is_none());
+            assert_eq!(tree.char_of_block(usize::MAX), 0);
+            assert_eq!(tree.counts().blocks, 0);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn fenwick_add_and_prefix_never_panic_on_oob() {
+        let mut f = Fenwick { t: vec![Counts::default(); 4] };
+        let b0: u16 = kani::any();
+        let c0: u16 = kani::any();
+        f.add(0, b0 as i64, c0 as i64);
+
+        let leaf: usize = kani::any();
+        let db: i16 = kani::any();
+        let dc: i16 = kani::any();
+        f.add(leaf, db as i64, dc as i64);
+
+        let q: usize = kani::any();
+        let _ = f.prefix(q);
+        assert_eq!(f.prefix(0).blocks, 0);
+        assert_eq!(f.prefix(0).chars, 0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn fenwick_prefix_monotonic_for_nonneg_counts() {
+        let mut f = Fenwick { t: vec![Counts::default(); 5] };
+        let b0: u16 = kani::any();
+        let b1: u16 = kani::any();
+        let b2: u16 = kani::any();
+        let b3: u16 = kani::any();
+        f.add(0, b0 as i64, 0);
+        f.add(1, b1 as i64, 0);
+        f.add(2, b2 as i64, 0);
+        f.add(3, b3 as i64, 0);
+
+        let p1 = f.prefix(1).blocks;
+        let p2 = f.prefix(2).blocks;
+        let p3 = f.prefix(3).blocks;
+        let p4 = f.prefix(4).blocks;
+        assert!(p1 <= p2 && p2 <= p3 && p3 <= p4);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn fenwick_add_zero_preserves_prefix() {
+        let mut f = Fenwick { t: vec![Counts::default(); 4] };
+        let b0: u16 = kani::any();
+        let b1: u16 = kani::any();
+        f.add(0, b0 as i64, 0);
+        f.add(1, b1 as i64, 0);
+
+        let q: usize = kani::any();
+        let before = f.prefix(q);
+        let leaf: usize = kani::any();
+        f.add(leaf, 0, 0);
+        let after = f.prefix(q);
+        assert_eq!(before.blocks, after.blocks);
+        assert_eq!(before.chars, after.chars);
     }
 }

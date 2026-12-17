@@ -120,8 +120,8 @@ fn handle_connection(stream: UnixStream, store: SharedKeystore) {
         match msg.op {
             OP_PUBKEY_REQUEST => {
                 let service = match std::str::from_utf8(&msg.payload) {
-                    Ok(s) => s.to_string(),
-                    Err(_) => continue,
+                    Ok(s) if keystore::validate_service_name(s).is_ok() => s.to_string(),
+                    _ => continue,
                 };
                 let pk: VerifyingKey = {
                     let mut s = store.lock().unwrap();
@@ -136,22 +136,10 @@ fn handle_connection(stream: UnixStream, store: SharedKeystore) {
             }
             OP_SIGN_REQUEST => {
                 // Payload: u16 LE name_len | name | challenge
-                if msg.payload.len() < 2 {
-                    continue;
-                }
-                let name_len = u16::from_le_bytes([
-                    msg.payload[0],
-                    msg.payload[1],
-                ]) as usize;
-                if msg.payload.len() < 2 + name_len {
-                    continue;
-                }
-                let service =
-                    match std::str::from_utf8(&msg.payload[2..2 + name_len]) {
-                        Ok(s) => s.to_string(),
-                        Err(_) => continue,
-                    };
-                let challenge = &msg.payload[2 + name_len..];
+                let (service, challenge) = match keystore::parse_sign_request(&msg.payload) {
+                    Ok((s, c)) => (s.to_string(), c),
+                    Err(_) => continue,
+                };
 
                 let sig: Signature = {
                     let mut s = store.lock().unwrap();
