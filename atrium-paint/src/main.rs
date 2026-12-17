@@ -30,11 +30,31 @@ use atrium::{
 use std::ffi::CString;
 use std::time::{Duration, Instant};
 
+const MAX_POLL_MS: u64 = 3_600_000;
+
+fn clamp_poll_ms(ms: u64) -> u64 {
+    ms.min(MAX_POLL_MS)
+}
+
+fn sanitize_cstr_bytes(input: &[u8], out: &mut [u8]) -> usize {
+    let n = input.len().min(out.len());
+    for i in 0..n {
+        out[i] = if input[i] == 0 { b'?' } else { input[i] };
+    }
+    n
+}
+
+fn is_close_event_for_window(kind: u16, ev_window_id: u32, target_window_id: u32) -> bool {
+    kind == ATRIUM_EV_WINDOW_CLOSE_REQUESTED && ev_window_id == target_window_id
+}
+
 fn to_cstring_lossy(msg: &str) -> CString {
     if let Ok(c) = CString::new(msg) {
         return c;
     }
-    let sanitized: Vec<u8> = msg.bytes().map(|b| if b == 0 { b'?' } else { b }).collect();
+    let mut sanitized = vec![0u8; msg.len()];
+    let n = sanitize_cstr_bytes(msg.as_bytes(), &mut sanitized);
+    sanitized.truncate(n);
     CString::new(sanitized).expect("all interior NUL bytes were replaced")
 }
 
@@ -60,8 +80,12 @@ fn main() {
     // Test harnesses set ATRIUM_PAINT_MAX_MS to cap
     // how long we poll for events. Real use lets the
     // user click the X.
-    let max_ms: u64 = std::env::var("ATRIUM_PAINT_MAX_MS")
-        .ok().and_then(|s| s.parse().ok()).unwrap_or(60_000);
+    let max_ms: u64 = clamp_poll_ms(
+        std::env::var("ATRIUM_PAINT_MAX_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(60_000),
+    );
 
     let title = to_cstring_lossy("atrium-paint");
     // SAFETY: `title` is a valid NUL-terminated CString live for `atrium_window_open`.
@@ -110,9 +134,7 @@ fn main() {
                     "atrium-paint: event kind=0x{:04x} window={} arg1={} arg2={}",
                     ev.kind, ev.window_id, ev.arg1, ev.arg2,
                 ));
-                if ev.kind == ATRIUM_EV_WINDOW_CLOSE_REQUESTED
-                    && ev.window_id == window_id
-                {
+                if is_close_event_for_window(ev.kind, ev.window_id, window_id) {
                     closed = true;
                     break;
                 }
@@ -147,5 +169,67 @@ mod tests {
     fn to_cstring_lossy_handles_interior_nul() {
         let c = to_cstring_lossy("bad\0msg");
         assert_eq!(c.to_str().unwrap(), "bad?msg");
+    }
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn poll_clamp_cstr_sanitize_and_close_match() {
+        assert_eq!(clamp_poll_ms(0), 0);
+        assert_eq!(clamp_poll_ms(500), 500);
+        assert_eq!(clamp_poll_ms(u64::MAX), MAX_POLL_MS);
+
+        let mut out = [0u8; 8];
+        let n = sanitize_cstr_bytes(b"a\0b\0c", &mut out);
+        assert_eq!(n, 5);
+        assert_eq!(&out[..n], b"a?b?c");
+
+        assert!(is_close_event_for_window(ATRIUM_EV_WINDOW_CLOSE_REQUESTED, 7, 7));
+        assert!(!is_close_event_for_window(ATRIUM_EV_WINDOW_CLOSE_REQUESTED, 8, 7));
+        assert!(!is_close_event_for_window(ATRIUM_EV_WINDOW_CLOSE_REQUESTED ^ 1, 7, 7));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_clamp_poll_ms() {
+        let ms: u64 = kani::any();
+        let c = clamp_poll_ms(ms);
+        assert!(c <= MAX_POLL_MS);
+        assert_eq!(c, if ms > MAX_POLL_MS { MAX_POLL_MS } else { ms });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn verify_sanitize_cstr_bytes_no_nul() {
+        let input: [u8; 16] = kani::any();
+        let in_len: usize = kani::any();
+        let out_len: usize = kani::any();
+        kani::assume(in_len <= 16 && out_len <= 16);
+        let mut out = [0u8; 16];
+        let written = sanitize_cstr_bytes(&input[..in_len], &mut out[..out_len]);
+        assert!(written <= in_len && written <= out_len);
+        if written > 0 {
+            let idx: usize = kani::any();
+            kani::assume(idx < written);
+            assert_ne!(out[idx], 0);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_is_close_event_for_window() {
+        let kind: u16 = kani::any();
+        let ev_wid: u32 = kani::any();
+        let target: u32 = kani::any();
+        assert_eq!(
+            is_close_event_for_window(kind, ev_wid, target),
+            kind == ATRIUM_EV_WINDOW_CLOSE_REQUESTED && ev_wid == target
+        );
     }
 }

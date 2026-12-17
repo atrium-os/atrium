@@ -6,9 +6,17 @@ use std::collections::BTreeMap;
 /// a line, an image button is a button) is left out; so is one with no
 /// button. A `<select>` is sent as its chosen option, as a page would send it
 /// untouched.
+fn bounded_prefix(s: &str, max_bytes: usize) -> &str {
+    let mut c = s.len().min(max_bytes);
+    while c > 0 && !s.is_char_boundary(c) {
+        c -= 1;
+    }
+    &s[..c]
+}
+
 pub fn forms(doc: &str) -> Vec<limen::doc_viewer::Form> {
     use limen::doc_viewer::{cut, Field, FieldKind, Form, FIELDS_MAX, FIELD_LABEL_MAX, FIELD_NAME_MAX, FIELD_VALUE_MAX, FIXED_VALUE_MAX, FORMS_MAX, URL_MAX};
-    if !doc.get(..doc.len().min(8 << 20)).unwrap_or(doc).to_ascii_lowercase().contains("<form") {
+    if !bounded_prefix(doc, 8 << 20).to_ascii_lowercase().contains("<form") {
         return Vec::new();
     }
     let dom = navigator_dom::parse(doc);
@@ -134,11 +142,40 @@ pub fn forms(doc: &str) -> Vec<limen::doc_viewer::Form> {
     out
 }
 
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    Some((decode_hex_nibble(hi)? << 4) | decode_hex_nibble(lo)?)
+}
+
+fn origin_len_bytes(url: &[u8]) -> Option<usize> {
+    if url.len() <= 8 || !matches!(&url[..8], b"https://") {
+        return None;
+    }
+    let mut end = 8usize;
+    while end < url.len() {
+        let b = url[end];
+        if matches!(b, b'/' | b'?' | b'#') {
+            break;
+        }
+        if b == b'@' || b <= 0x20 || b == 0x7f {
+            return None;
+        }
+        end += 1;
+    }
+    (end > 8).then_some(end)
+}
+
 /// `scheme://host[:port]` of an absolute address.
 fn origin_of(url: &str) -> Option<&str> {
-    let rest = url.strip_prefix("https://")?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    (end > 0).then(|| &url[..8 + end])
+    origin_len_bytes(url.as_bytes()).map(|end| &url[..end])
 }
 
 /// `application/x-www-form-urlencoded`, decoded. `None` for anything
@@ -151,8 +188,8 @@ fn form_decode(body: &[u8]) -> Option<Vec<(String, String)>> {
             match b[i] {
                 b'+' => out.push(b' '),
                 b'%' => {
-                    let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
-                    out.push(u8::from_str_radix(hex, 16).ok()?);
+                    let pair = b.get(i + 1..i + 3)?;
+                    out.push(decode_hex_byte(pair[0], pair[1])?);
                     i += 2;
                 }
                 c => out.push(c),
@@ -214,5 +251,72 @@ mod scripted_tests {
         assert_eq!(origin_of("https://a.example?y"), Some("https://a.example"));
         assert_eq!(origin_of("https://a.example"), Some("https://a.example"));
         assert_eq!(origin_of("http://a.example/"), None);
+    }
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn strict_hex_utf8_prefix_and_origin_authority() {
+        assert_eq!(decode_hex_byte(b'2', b'B'), Some(0x2b));
+        assert_eq!(decode_hex_byte(b'+', b'5'), None);
+        assert!(form_decode(b"a=%+5").is_none(), "must reject leading '+' in %XX escape");
+        assert!(origin_of("https://evil@idp.example/x").is_none(), "must reject userinfo in origin");
+        assert!(origin_of("https://").is_none());
+        assert!(origin_of("https://bad host/x").is_none());
+        assert_eq!(bounded_prefix("\u{00e9}x", 1), "");
+        assert_eq!(bounded_prefix("\u{00e9}x", 2), "\u{00e9}");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_decode_hex_byte_strict() {
+        let hi: u8 = kani::any();
+        let lo: u8 = kani::any();
+        let decoded = decode_hex_byte(hi, lo);
+        let valid_hi = hi.is_ascii_hexdigit();
+        let valid_lo = lo.is_ascii_hexdigit();
+        assert_eq!(decoded.is_some(), valid_hi && valid_lo);
+        if valid_hi && valid_lo {
+            assert!(decoded.is_some());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn verify_origin_len_bytes_https_no_userinfo() {
+        let buf: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 24);
+        if let Some(end) = origin_len_bytes(&buf[..len]) {
+            assert!(end > 8 && end <= len);
+            assert!(matches!(&buf[..8], b"https://"));
+            let idx: usize = kani::any();
+            kani::assume(idx >= 8 && idx < end);
+            let c = buf[idx];
+            assert!(c != b'@' && c > 0x20 && c != 0x7f && c != b'/' && c != b'?' && c != b'#');
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_bounded_prefix_char_boundary() {
+        let pick: u8 = kani::any();
+        let s = match pick & 3 {
+            0 => "a",
+            1 => "\u{00e9}x",
+            2 => "\u{20ac}a",
+            _ => "\u{1f600}",
+        };
+        let cap: usize = kani::any();
+        let p = bounded_prefix(s, cap);
+        assert!(p.len() <= cap && p.len() <= s.len());
+        assert!(s.is_char_boundary(p.len()));
     }
 }

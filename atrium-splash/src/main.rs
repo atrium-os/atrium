@@ -26,6 +26,40 @@ use tiny_skia::{
 const TARGET_FPS: u64 = 30;
 const FRAME_NS: u64 = 1_000_000_000 / TARGET_FPS;
 const HANDOFF_PATH: &str = "/dev/atrium-display0";
+const MAX_SPLASH_DIM: u32 = 16384;
+
+fn is_valid_splash_dims(w: u32, h: u32) -> bool {
+    (1..=MAX_SPLASH_DIM).contains(&w) && (1..=MAX_SPLASH_DIM).contains(&h)
+}
+
+fn parse_dimensions(s: &str) -> Option<(u32, u32)> {
+    let (a, b) = s.split_once('x')?;
+    let (w, h) = (a.parse().ok()?, b.parse().ok()?);
+    is_valid_splash_dims(w, h).then_some((w, h))
+}
+
+fn checked_row_slice_bounds(
+    y: usize,
+    w: usize,
+    stride: usize,
+    src_len: usize,
+    dst_len: usize,
+) -> Option<(usize, usize, usize)> {
+    let row_bytes = w.checked_mul(4)?;
+    if stride < row_bytes {
+        return None;
+    }
+    let s = y.checked_mul(row_bytes)?;
+    let d = y.checked_mul(stride)?;
+    if s.checked_add(row_bytes)? > src_len || d.checked_add(row_bytes)? > dst_len {
+        return None;
+    }
+    Some((s, d, row_bytes))
+}
+
+fn swizzle_rgba_to_bgra(pixel: [u8; 4]) -> [u8; 4] {
+    [pixel[2], pixel[1], pixel[0], pixel[3]]
+}
 
 fn main() -> std::io::Result<()> {
     // Offline mode: render the splash artwork to an RGBA PNG for the
@@ -46,8 +80,7 @@ fn main() -> std::io::Result<()> {
             .unwrap_or_else(|| "atrium-splash.png".into());
         let (w, h) = args
             .get(i + 2)
-            .and_then(|s| s.split_once('x'))
-            .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+            .and_then(|s| parse_dimensions(s))
             .unwrap_or((800u32, 600u32));
         return gen_png(&path, w, h);
     }
@@ -282,24 +315,83 @@ fn present(fb: &mut BootFb, pixmap: &Pixmap, format: PixelFormat) {
     let src = pixmap.data();
     let dst = fb.pixels_mut();
     for y in 0..h {
-        let s = y * w * 4;
-        let d = y * stride;
-        let row = &src[s..s + w * 4];
-        let out = &mut dst[d..d + w * 4];
+        let Some((s, d, row_bytes)) = checked_row_slice_bounds(y, w, stride, src.len(), dst.len()) else {
+            break;
+        };
+        let row = &src[s..s + row_bytes];
+        let out = &mut dst[d..d + row_bytes];
         match format {
             // Memory order B,G,R,A (most EFI firmware on x86_64/aarch64).
             PixelFormat::Bgra8 | PixelFormat::Unknown => {
                 for i in 0..w {
                     let o = i * 4;
-                    out[o]     = row[o + 2];
-                    out[o + 1] = row[o + 1];
-                    out[o + 2] = row[o];
-                    out[o + 3] = row[o + 3];
+                    let bgra = swizzle_rgba_to_bgra([row[o], row[o + 1], row[o + 2], row[o + 3]]);
+                    out[o..o + 4].copy_from_slice(&bgra);
                 }
             }
             PixelFormat::Rgba8 => {
                 out.copy_from_slice(row);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn splash_dims_stride_bounds_and_swizzle() {
+        assert!(!is_valid_splash_dims(0, 600));
+        assert!(!is_valid_splash_dims(800, 0));
+        assert!(!is_valid_splash_dims(MAX_SPLASH_DIM + 1, 600));
+        assert!(is_valid_splash_dims(800, 600));
+        assert_eq!(parse_dimensions("1280x720"), Some((1280, 720)));
+        assert_eq!(parse_dimensions("0x720"), None);
+        assert_eq!(parse_dimensions("99999x720"), None);
+
+        assert_eq!(checked_row_slice_bounds(1, 2, 12, 16, 24), Some((8, 12, 8)));
+        assert_eq!(checked_row_slice_bounds(0, 4, 12, 64, 64), None);
+        assert_eq!(checked_row_slice_bounds(usize::MAX, 2, 8, 64, 64), None);
+        assert_eq!(swizzle_rgba_to_bgra([10, 20, 30, 40]), [30, 20, 10, 40]);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_checked_row_slice_bounds() {
+        let y: usize = kani::any();
+        let w: usize = kani::any();
+        let stride: usize = kani::any();
+        let src_len: usize = kani::any();
+        let dst_len: usize = kani::any();
+        if let Some((s, d, row_bytes)) = checked_row_slice_bounds(y, w, stride, src_len, dst_len) {
+            assert_eq!(row_bytes, w * 4);
+            assert!(stride >= row_bytes);
+            assert!(s.checked_add(row_bytes).is_some_and(|e| e <= src_len));
+            assert!(d.checked_add(row_bytes).is_some_and(|e| e <= dst_len));
+        }
+    }
+
+    #[kani::proof]
+    fn verify_swizzle_rgba_to_bgra_involution() {
+        let px: [u8; 4] = kani::any();
+        let swapped = swizzle_rgba_to_bgra(px);
+        assert_eq!(swapped[0], px[2]);
+        assert_eq!(swapped[1], px[1]);
+        assert_eq!(swapped[2], px[0]);
+        assert_eq!(swapped[3], px[3]);
+        assert_eq!(swizzle_rgba_to_bgra(swapped), px);
+    }
+
+    #[kani::proof]
+    fn verify_valid_splash_dims() {
+        let w: u32 = kani::any();
+        let h: u32 = kani::any();
+        let ok = is_valid_splash_dims(w, h);
+        assert_eq!(ok, w >= 1 && w <= MAX_SPLASH_DIM && h >= 1 && h <= MAX_SPLASH_DIM);
     }
 }

@@ -25,6 +25,20 @@ fn em(pt: f32) -> f32 {
     pergola::theme::size::em(pt)
 }
 
+const MAX_OVERVIEW_CARDS: usize = 64;
+
+fn card_count_clamped(len: usize) -> usize {
+    len.clamp(1, MAX_OVERVIEW_CARDS)
+}
+
+fn focused_surface_index(surface_ids: &[u32], focus_id: u32) -> Option<usize> {
+    surface_ids.iter().position(|&id| id == focus_id)
+}
+
+fn card_widget_key(idx: usize) -> u64 {
+    100u64.saturating_add(idx as u64)
+}
+
 /// Verified Phosphor glyph and semantic accent tint for each Atrium app key.
 fn app_glyph(key: &str, t: Semantic) -> (char, Color) {
     let s = key.to_ascii_lowercase();
@@ -111,7 +125,7 @@ impl View for OverviewView {
             style: title_style,
         });
 
-        let count = self.windows.len().max(1);
+        let count = card_count_clamped(self.windows.len());
         let gap = space::XL;
         let max_row_w = (w - em(96.0)).max(em(240.0));
         let cw = ((max_row_w - gap * (count - 1) as f32) / count as f32).clamp(em(160.0), em(280.0));
@@ -120,9 +134,9 @@ impl View for OverviewView {
         let x0 = (w - total) * 0.5;
         let y0 = (h - ch) * 0.5 + em(12.0);
 
-        for (i, win) in self.windows.iter().enumerate() {
+        for (i, win) in self.windows.iter().take(MAX_OVERVIEW_CARDS).enumerate() {
             let cx = x0 + i as f32 * (cw + gap);
-            ctx.key(100 + i as u64);
+            ctx.key(card_widget_key(i));
 
             // Crisp 2 px focus ring around the currently focused window card.
             if win.focused {
@@ -334,5 +348,58 @@ mod tests {
             assert_eq!(app_glyph("org.atrium.calendar", theme).0, phosphor::CALENDAR);
             assert_eq!(app_glyph("org.atrium.curia", theme).0, phosphor::GEAR);
         }
+    }
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn card_bounds_keys_and_focus_lookup() {
+        assert_eq!(card_count_clamped(0), 1);
+        assert_eq!(card_count_clamped(5), 5);
+        assert_eq!(card_count_clamped(10_000), MAX_OVERVIEW_CARDS);
+        assert_eq!(focused_surface_index(&[10, 20, 30], 20), Some(1));
+        assert_eq!(focused_surface_index(&[10, 20, 30], 99), None);
+        assert_ne!(card_widget_key(0), card_widget_key(1));
+        assert!(card_widget_key(0) >= 100);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_card_count_clamped() {
+        let n: usize = kani::any();
+        let c = card_count_clamped(n);
+        assert!(c >= 1 && c <= MAX_OVERVIEW_CARDS);
+    }
+
+    #[kani::proof]
+    fn verify_focused_surface_index() {
+        let ids: [u32; 4] = kani::any();
+        let focus: u32 = kani::any();
+        match focused_surface_index(&ids, focus) {
+            Some(i) => {
+                assert!(i < ids.len());
+                assert_eq!(ids[i], focus);
+            }
+            None => {
+                assert!(ids[0] != focus && ids[1] != focus && ids[2] != focus && ids[3] != focus);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_card_widget_key_distinct() {
+        let a: usize = kani::any();
+        let b: usize = kani::any();
+        kani::assume(a < MAX_OVERVIEW_CARDS && b < MAX_OVERVIEW_CARDS && a != b);
+        let ka = card_widget_key(a);
+        let kb = card_widget_key(b);
+        assert!(ka != kb && ka >= 100 && kb >= 100);
     }
 }

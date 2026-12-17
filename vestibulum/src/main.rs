@@ -43,6 +43,16 @@ use pergola::{
 /// framebuffer. The smoke harness fixes 1280×720 (D2 lavapipe lane);
 /// real frescod scanout will hand us the display dimensions through
 /// the wire (WINDOW_CREATE response with 0×0 → fullscreen) — TODO.
+const MAX_OSTIARIUS_REPLY_BYTES: usize = 8192;
+
+fn is_valid_reply_len(len: usize) -> bool {
+    len > 0 && len <= MAX_OSTIARIUS_REPLY_BYTES
+}
+
+fn credentials_non_empty(user_len: usize, pass_len: usize, locked: bool) -> bool {
+    pass_len > 0 && (locked || user_len > 0)
+}
+
 const WIN_W: u32 = 1280;
 const WIN_H: u32 = 720;
 
@@ -154,7 +164,7 @@ impl View for LoginView {
                 .width(FORM_W)
                 .on_click(move || {
                     let p = password.get_cloned().text().to_string();
-                    if p.is_empty() {
+                    if !credentials_non_empty(0, p.len(), true) {
                         status.set("enter your password".into());
                         return;
                     }
@@ -188,7 +198,7 @@ impl View for LoginView {
             .on_click(move || {
                 let u = username.get_cloned().text().to_string();
                 let p = password.get_cloned().text().to_string();
-                if u.is_empty() || p.is_empty() {
+                if !credentials_non_empty(u.len(), p.len(), false) {
                     status.set("enter both fields".into());
                     return;
                 }
@@ -240,7 +250,11 @@ fn ostiarius(req: serde_json::Value) -> Result<Option<String>, String> {
     writer.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
 
     let mut resp = String::new();
-    BufReader::new(stream).read_line(&mut resp).map_err(|e| e.to_string())?;
+    let limited = std::io::Read::take(stream, (MAX_OSTIARIUS_REPLY_BYTES + 1) as u64);
+    BufReader::new(limited).read_line(&mut resp).map_err(|e| e.to_string())?;
+    if !is_valid_reply_len(resp.len()) {
+        return Err("reply exceeds bound or is empty".into());
+    }
     let v: serde_json::Value =
         serde_json::from_str(resp.trim()).map_err(|e| format!("bad reply: {e}"))?;
     match v.get("status").and_then(|s| s.as_str()) {
@@ -584,5 +598,84 @@ mod tests {
         assert!(should_exit_on_event(&close, false));
         assert!(should_exit_on_event(&esc_down, false));
         assert!(!should_exit_on_event(&esc_up, false));
+    }
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn credential_and_reply_bounds_and_lock_guard() {
+        assert!(!credentials_non_empty(0, 0, false));
+        assert!(!credentials_non_empty(5, 0, false));
+        assert!(!credentials_non_empty(0, 4, false));
+        assert!(credentials_non_empty(5, 4, false));
+        assert!(credentials_non_empty(0, 4, true));
+        assert!(!credentials_non_empty(5, 0, true));
+
+        assert!(!is_valid_reply_len(0));
+        assert!(is_valid_reply_len(1));
+        assert!(is_valid_reply_len(MAX_OSTIARIUS_REPLY_BYTES));
+        assert!(!is_valid_reply_len(MAX_OSTIARIUS_REPLY_BYTES + 1));
+
+        let esc = fresco_client::Event::Key {
+            window_id: 1,
+            hid_usage: 0x29,
+            pressed: true,
+            modifiers: 0,
+            activation: [0; 16],
+            repeat: false,
+        };
+        assert!(!should_exit_on_event(&esc, true));
+        assert!(should_exit_on_event(&esc, false));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_locked_mode_never_exits_on_event() {
+        let wid: u32 = kani::any();
+        let pressed: bool = kani::any();
+        let hid_usage: u16 = kani::any();
+        let close = fresco_client::Event::CloseRequested { window_id: wid };
+        let key = fresco_client::Event::Key {
+            window_id: wid,
+            hid_usage,
+            pressed,
+            modifiers: 0,
+            activation: [0; 16],
+            repeat: false,
+        };
+        assert!(!should_exit_on_event(&close, true));
+        assert!(!should_exit_on_event(&key, true));
+        assert_eq!(should_exit_on_event(&key, false), pressed && hid_usage == 0x29);
+    }
+
+    #[kani::proof]
+    fn verify_credentials_non_empty() {
+        let u: usize = kani::any();
+        let p: usize = kani::any();
+        let locked: bool = kani::any();
+        let ok = credentials_non_empty(u, p, locked);
+        if p == 0 {
+            assert!(!ok);
+        } else if locked {
+            assert!(ok);
+        } else {
+            assert_eq!(ok, u > 0);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_is_valid_reply_len() {
+        let len: usize = kani::any();
+        assert_eq!(
+            is_valid_reply_len(len),
+            len > 0 && len <= MAX_OSTIARIUS_REPLY_BYTES
+        );
     }
 }

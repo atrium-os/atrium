@@ -71,13 +71,41 @@ impl Peer {
     }
 }
 
+fn is_printable_ascii_ssid(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    for &c in bytes {
+        if !(c.is_ascii_graphic() || c == b' ') {
+            return false;
+        }
+    }
+    true
+}
+
+fn select_security_mode(open: bool, wpa3: bool, eap: bool) -> &'static str {
+    if open {
+        "open"
+    } else if wpa3 {
+        "sae"
+    } else if eap {
+        "eap"
+    } else {
+        "psk"
+    }
+}
+
+fn is_valid_country_code(bytes: &[u8]) -> bool {
+    bytes.len() == 2
+        && (bytes == b"00" || (bytes[0].is_ascii_uppercase() && bytes[1].is_ascii_uppercase()))
+}
+
 fn show(l: &Line) -> String {
     let mut s = l.verb.clone();
     for (k, v) in &l.fields {
         if k == "ssid" {
             let b = aura_ipc::unhex(v).unwrap_or_default();
-            let printable = b.iter().all(|c| c.is_ascii_graphic() || *c == b' ');
-            if printable {
+            if is_printable_ascii_ssid(&b) {
                 s.push_str(&format!(" ssid=\"{}\"", String::from_utf8_lossy(&b)));
             } else {
                 s.push_str(&format!(" ssid=0x{v}"));
@@ -215,7 +243,7 @@ fn main() {
                 }
             }
             let mut p = Peer::connect(&mlme);
-            let sec = if open { "open" } else if wpa3 { "sae" } else if eap { "eap" } else { "psk" };
+            let sec = select_security_mode(open, wpa3, eap);
             p.send(&Line::new("join").with_hex("ssid", &ssid).with("security", sec).with("mac", &mac));
             let start = Instant::now();
             let end = start + Duration::from_secs(wait);
@@ -279,6 +307,83 @@ fn main() {
         _ => {
             eprintln!("usage: aura-ctl [--mlme PATH] [--keys PATH] scan|remember SSID|forget SSID|join SSID [--open|--wpa3] [--mac P] [--wait S] [--dhcp IF]|watch S|country CC|leave|status");
             exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn ssid_security_mode_and_country_code() {
+        assert!(!is_printable_ascii_ssid(b""));
+        assert!(is_printable_ascii_ssid(b"Atrium WiFi"));
+        assert!(!is_printable_ascii_ssid(b"bad\nss"));
+        assert!(!is_printable_ascii_ssid(&[b'a'; 33]));
+        assert_eq!(select_security_mode(true, true, true), "open");
+        assert_eq!(select_security_mode(false, true, true), "sae");
+        assert_eq!(select_security_mode(false, false, true), "eap");
+        assert_eq!(select_security_mode(false, false, false), "psk");
+        assert!(is_valid_country_code(b"00"));
+        assert!(is_valid_country_code(b"US"));
+        assert!(!is_valid_country_code(b"us"));
+        assert!(!is_valid_country_code(b"USA"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(35)]
+    fn verify_is_printable_ascii_ssid() {
+        let buf: [u8; 33] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 33);
+        let ok = is_printable_ascii_ssid(&buf[..len]);
+        if len == 0 || len > 32 {
+            assert!(!ok);
+        }
+        if ok {
+            let idx: usize = kani::any();
+            kani::assume(idx < len);
+            let c = buf[idx];
+            assert!(c >= 0x20 && c <= 0x7e);
+        }
+    }
+
+    #[kani::proof]
+    fn verify_select_security_mode() {
+        let open: bool = kani::any();
+        let wpa3: bool = kani::any();
+        let eap: bool = kani::any();
+        let mode = select_security_mode(open, wpa3, eap).as_bytes();
+        if open {
+            assert!(matches!(mode, b"open"));
+        } else if wpa3 {
+            assert!(matches!(mode, b"sae"));
+        } else if eap {
+            assert!(matches!(mode, b"eap"));
+        } else {
+            assert!(matches!(mode, b"psk"));
+        }
+    }
+
+    #[kani::proof]
+    fn verify_is_valid_country_code() {
+        let buf: [u8; 3] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 3);
+        let ok = is_valid_country_code(&buf[..len]);
+        if len != 2 {
+            assert!(!ok);
+        } else if ok {
+            assert!(
+                (buf[0] == b'0' && buf[1] == b'0')
+                    || (buf[0].is_ascii_uppercase() && buf[1].is_ascii_uppercase())
+            );
         }
     }
 }

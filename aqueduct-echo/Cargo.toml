@@ -16,3 +16,6 @@ path = "src/bin/client.rs"
 
 [dependencies]
 aqueduct = { path = "../aqueduct" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

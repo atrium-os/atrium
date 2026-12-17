@@ -26,6 +26,19 @@ use std::time::{Duration, Instant};
 use vinculum_control::{encode, Addr, Event, Prompt, Reader, Request};
 
 const DEFAULT_SOCKET: &str = "/var/run/vinculum/control.sock";
+const MAX_TIMEOUT_SECS: u64 = 3600;
+
+fn clamp_timeout_secs(secs: u64) -> u64 {
+    secs.clamp(1, MAX_TIMEOUT_SECS)
+}
+
+fn validate_passkey(v: u32) -> Option<u32> {
+    (v <= 999_999).then_some(v)
+}
+
+fn confirm_accepted(yes_flag: bool, reply: &str) -> bool {
+    yes_flag || reply.eq_ignore_ascii_case("y")
+}
 
 struct Conn {
     sock: UnixStream,
@@ -125,21 +138,24 @@ fn ask(q: &str) -> String {
 fn answer(c: &mut Conn, address: Addr, p: Prompt, yes: bool) {
     match p {
         Prompt::Confirm { number } => {
-            let ok = match number {
-                Some(n) => {
-                    println!("{address}: does the device show {n:06}?");
-                    yes || ask("[y/N]").eq_ignore_ascii_case("y")
-                }
-                None => {
-                    println!("{address}: pair (no number to compare: Just Works)?");
-                    yes || ask("[y/N]").eq_ignore_ascii_case("y")
-                }
-            };
+            match number {
+                Some(n) => println!("{address}: does the device show {n:06}?"),
+                None => println!("{address}: pair (no number to compare: Just Works)?"),
+            }
+            let reply = if yes { String::new() } else { ask("[y/N]") };
+            let ok = confirm_accepted(yes, &reply);
             c.send(&Request::Confirm { address, yes: ok });
         }
         Prompt::Display { passkey } => println!("{address}: type {passkey:06} on the device"),
         Prompt::EnterPasskey => {
-            let p = if yes { None } else { ask("passkey shown on the device:").parse().ok() };
+            let p = if yes {
+                None
+            } else {
+                ask("passkey shown on the device:")
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(validate_passkey)
+            };
             c.send(&Request::Passkey { address, passkey: p });
         }
     }
@@ -157,9 +173,9 @@ fn main() {
     let classic = flag(&mut args, "--classic");
     let timeout = match args.iter().position(|x| x == "--timeout") {
         Some(i) if i + 1 < args.len() => {
-            let v = args[i + 1].parse().unwrap_or_else(|_| die("--timeout SECS"));
+            let v: u64 = args[i + 1].parse().unwrap_or_else(|_| die("--timeout SECS"));
             args.drain(i..i + 2);
-            v
+            clamp_timeout_secs(v)
         }
         _ => 30u64,
     };
@@ -196,7 +212,7 @@ fn main() {
             }
         }
         Some("scan") => {
-            let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
+            let secs: u64 = clamp_timeout_secs(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10));
             let mut c = Conn::open(&socket, false);
             c.ok(Request::Scan { on: true });
             let end = Instant::now() + Duration::from_secs(secs);
@@ -281,7 +297,10 @@ fn main() {
             // Events as they come (connections, battery levels), without
             // being the pairing agent; for SECS seconds, or until it ends.
             let mut c = Conn::open(&socket, false);
-            let end = args.get(1).map(|s| Instant::now() + Duration::from_secs(s.parse().unwrap_or_else(|_| die("watch [SECS]"))));
+            let end = args.get(1).map(|s| {
+                let secs: u64 = s.parse().unwrap_or_else(|_| die("watch [SECS]"));
+                Instant::now() + Duration::from_secs(clamp_timeout_secs(secs))
+            });
             while let Some(e) = c.next(end) {
                 print_event(&e);
             }
@@ -298,5 +317,64 @@ fn main() {
             }
         }
         _ => die("usage: vinculum-ctl [-s SOCKET] status|power on|off|devices|scan [SECS]|pair NAME|ADDR [--classic] [--yes]|connect|disconnect|remove ADDR|audio ADDR on|off|watch [SECS]|agent [--yes]"),
+    }
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn timeout_passkey_and_confirmation_policy() {
+        assert_eq!(clamp_timeout_secs(0), 1);
+        assert_eq!(clamp_timeout_secs(45), 45);
+        assert_eq!(clamp_timeout_secs(u64::MAX), MAX_TIMEOUT_SECS);
+        assert_eq!(validate_passkey(0), Some(0));
+        assert_eq!(validate_passkey(999_999), Some(999_999));
+        assert_eq!(validate_passkey(1_000_000), None);
+        assert!(confirm_accepted(true, ""));
+        assert!(confirm_accepted(false, "y"));
+        assert!(confirm_accepted(false, "Y"));
+        assert!(!confirm_accepted(false, "yes"));
+        assert!(!confirm_accepted(false, "n"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_clamp_timeout_secs() {
+        let s: u64 = kani::any();
+        let c = clamp_timeout_secs(s);
+        assert!(c >= 1 && c <= MAX_TIMEOUT_SECS);
+    }
+
+    #[kani::proof]
+    fn verify_validate_passkey_range() {
+        let v: u32 = kani::any();
+        match validate_passkey(v) {
+            Some(p) => assert!(p == v && p <= 999_999),
+            None => assert!(v > 999_999),
+        }
+    }
+
+    #[kani::proof]
+    fn verify_confirm_accepted_policy() {
+        let yes_flag: bool = kani::any();
+        let choice: u8 = kani::any();
+        let reply = match choice & 3 {
+            0 => "",
+            1 => "y",
+            2 => "Y",
+            _ => "n",
+        };
+        let accepted = confirm_accepted(yes_flag, reply);
+        if yes_flag {
+            assert!(accepted);
+        } else {
+            assert_eq!(accepted, (choice & 3) == 1 || (choice & 3) == 2);
+        }
     }
 }

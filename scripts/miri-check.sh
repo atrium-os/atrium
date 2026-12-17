@@ -156,7 +156,7 @@ cleanup_miri_tmp() {
 }
 trap cleanup_miri_tmp EXIT
 
-gate_begin miri 262
+gate_begin miri 276
 
 if [ "$LIST_ONLY" -eq 0 ]; then
     WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
@@ -1559,6 +1559,76 @@ run_miri_crate "carillon-guest" "$REPO_ROOT/carillon-guest" "" \
 run_miri_crate "navigator-settings" "$REPO_ROOT/navigator-settings" "" \
     --bin navigator-settings -- \
     w22_tests
+
+# 263. atrium-vk-icd (--lib): pipeline cache header validation, overflow-safe entry bounds, and bounded resource tracking (residency::w23_tests).
+run_miri_crate "atrium-vk-icd" "$REPO_ROOT/atrium-vk-icd" "" \
+    --lib -- \
+    residency::w23_tests
+
+# 264. vestibulum (--bin vestibulum): lock-mode exit guard, credential checks, and bounded ostiarius reply lengths (w23_tests).
+run_miri_crate "vestibulum" "$REPO_ROOT/vestibulum" "" \
+    --bin vestibulum -- \
+    w23_tests
+
+# 265. atrium-edit-socket (--bin atrium-edit-socket): UTF-8 char-boundary clamping and overflow-safe scroll offsets (buffer::w23_tests).
+run_miri_crate "atrium-edit-socket" "$REPO_ROOT/atrium-edit-socket" "" \
+    --bin atrium-edit-socket -- \
+    buffer::w23_tests
+
+# 266. atrium-find-socket (--bin atrium-find-socket): zero-visible/overflow-safe selection stepping and NUL preview detection (w23_tests).
+run_miri_crate "atrium-find-socket" "$REPO_ROOT/atrium-find-socket" "" \
+    --bin atrium-find-socket -- \
+    w23_tests
+
+# 267. forum-overview (--bin forum-overview): bounded overview card count, focus index lookup, and widget key separation (w23_tests).
+run_miri_crate "forum-overview" "$REPO_ROOT/forum-overview" "" \
+    --bin forum-overview -- \
+    w23_tests
+
+# 268. atrium-splash (--bin atrium-splash): bounded splash dimensions, stride/row slice bounds, and RGBA->BGRA swizzle (w23_tests).
+run_miri_crate "atrium-splash" "$REPO_ROOT/atrium-splash" "" \
+    --bin atrium-splash -- \
+    w23_tests
+
+# 269. vinculum-ctl (-p vinculum-ctl --bin vinculum-ctl): clamped scan/wait timeouts, 6-digit passkey range, and confirmation policy (w23_tests).
+run_miri_crate "vinculum-ctl" "$REPO_ROOT/vinculum" "" \
+    -p vinculum-ctl --bin vinculum-ctl -- \
+    w23_tests
+
+# 270. aura-sim-check (-p aura-sim-check --bin aura-sim-check): short-frame-safe sim header decode, checked body len, and checksum (w23_tests).
+run_miri_crate "aura-sim-check" "$REPO_ROOT/aura" "" \
+    -p aura-sim-check --bin aura-sim-check -- \
+    w23_tests
+
+# 271. vinculum-probe (-p vinculum-probe --bin vinculum-probe): clamped scan seconds, MSB-first BT addr bytes, and RSSI sign cast (w23_tests).
+run_miri_crate "vinculum-probe" "$REPO_ROOT/vinculum" "" \
+    -p vinculum-probe --bin vinculum-probe -- \
+    w23_tests
+
+# 272. aura-ctl (-p aura-ctl --bin aura-ctl): printable ASCII SSID check, security mode selection, and ISO country code check (w23_tests).
+run_miri_crate "aura-ctl" "$REPO_ROOT/aura" "" \
+    -p aura-ctl --bin aura-ctl -- \
+    w23_tests
+
+# 273. aqueduct-echo (--bin aqueduct-echo-server): class filtering, exact CAS hash payload check, and BYE dispatch (w23_tests).
+run_miri_crate "aqueduct-echo" "$REPO_ROOT/aqueduct-echo" "" \
+    --bin aqueduct-echo-server -- \
+    w23_tests
+
+# 274. navigator-forms (-p navigator-forms --lib): strict hex decoding (no %+X), UTF-8 prefix bound, and HTTPS origin authority guard (w23_tests).
+run_miri_crate "navigator-forms" "$REPO_ROOT/navigator-page" "" \
+    -p navigator-forms --lib -- \
+    w23_tests
+
+# 275. atrium-paint (--bin atrium-paint): clamped poll duration, NUL-free CString byte sanitization, and window close filter (w23_tests).
+run_miri_crate "atrium-paint" "$REPO_ROOT/atrium-paint" "" \
+    --bin atrium-paint -- \
+    w23_tests
+
+# 276. sysfil-probe (--bin sysfil-probe): temp dir name validation, 4-byte ping check, and worker token invariant (w23_tests).
+run_miri_crate "sysfil-probe" "$REPO_ROOT/scripts/sysfil/sysfil-probe" "" \
+    --bin sysfil-probe -- \
+    w23_tests
 
 # Note: `scrinium` is verified under Kani (`scripts/kani-check.sh`) and host stateful
 # crash-recovery tests (`scrinium/tests/state_machine.rs`); transitive `pathfinder_simd`

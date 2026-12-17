@@ -26,6 +26,21 @@ use vinculum_hci_proto::h4::{Decoder, Frame, Kind};
 use vinculum_hci_proto::hci::{self, Command, Event, EventChild, LeMetaEventChild};
 use vinculum_hci_proto::{gap, Packet};
 
+const MAX_SCAN_SECS: u64 = 3600;
+
+fn clamp_scan_secs(secs: u64) -> u64 {
+    secs.min(MAX_SCAN_SECS)
+}
+
+fn addr_bytes_from_u64(v: u64) -> [u8; 6] {
+    let b = v.to_le_bytes();
+    [b[5], b[4], b[3], b[2], b[1], b[0]]
+}
+
+fn rssi_from_raw(raw: u8) -> i8 {
+    raw as i8
+}
+
 struct Opts {
     tcp: String,
     scan_secs: u64,
@@ -45,7 +60,7 @@ fn opts() -> Opts {
         let mut v = || a.next().unwrap_or_else(|| usage());
         match k.as_str() {
             "--tcp" => o.tcp = v(),
-            "--scan" => o.scan_secs = v().parse().unwrap_or_else(|_| usage()),
+            "--scan" => o.scan_secs = clamp_scan_secs(v().parse().unwrap_or_else(|_| usage())),
             "--expect" => o.expect = Some(v()),
             "--record" => o.record = Some(v()),
             _ => usage(),
@@ -63,8 +78,8 @@ fn now_us() -> i64 {
 
 fn fmt_addr(a: hci::Address) -> String {
     let v: u64 = a.into();
-    let b = v.to_le_bytes();
-    format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", b[5], b[4], b[3], b[2], b[1], b[0])
+    let b = addr_bytes_from_u64(v);
+    format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", b[0], b[1], b[2], b[3], b[4], b[5])
 }
 
 struct Link {
@@ -205,11 +220,12 @@ fn note_device(seen: &mut Seen, addr: hci::Address, data: &[u8], rssi: u8) {
             None
         }
     };
-    let e = seen.devices.entry(fmt_addr(addr)).or_insert((None, rssi as i8));
+    let rssi_i8 = rssi_from_raw(rssi);
+    let e = seen.devices.entry(fmt_addr(addr)).or_insert((None, rssi_i8));
     if name.is_some() {
         e.0 = name;
     }
-    e.1 = rssi as i8;
+    e.1 = rssi_i8;
 }
 
 fn run(link: &mut Link, seen: &mut Seen, cmd: Command) -> bool {
@@ -289,4 +305,51 @@ fn main() {
         }
     }
     std::process::exit(if ok { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn scan_clamp_addr_order_and_rssi_sign() {
+        assert_eq!(clamp_scan_secs(0), 0);
+        assert_eq!(clamp_scan_secs(12), 12);
+        assert_eq!(clamp_scan_secs(u64::MAX), MAX_SCAN_SECS);
+        assert_eq!(
+            addr_bytes_from_u64(0x0011_2233_4455_6677),
+            [0x22, 0x33, 0x44, 0x55, 0x66, 0x77]
+        );
+        assert_eq!(rssi_from_raw(0xff), -1);
+        assert_eq!(rssi_from_raw(0x80), -128);
+        assert_eq!(rssi_from_raw(127), 127);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_clamp_scan_secs() {
+        let s: u64 = kani::any();
+        let c = clamp_scan_secs(s);
+        assert!(c <= MAX_SCAN_SECS);
+        assert_eq!(c, if s > MAX_SCAN_SECS { MAX_SCAN_SECS } else { s });
+    }
+
+    #[kani::proof]
+    fn verify_addr_bytes_roundtrip() {
+        let v: u64 = kani::any();
+        let b = addr_bytes_from_u64(v);
+        let reconstructed = u64::from_be_bytes([0, 0, b[0], b[1], b[2], b[3], b[4], b[5]]);
+        assert_eq!(reconstructed, v & 0x0000_FFFF_FFFF_FFFF);
+    }
+
+    #[kani::proof]
+    fn verify_rssi_from_raw() {
+        let raw: u8 = kani::any();
+        let r = rssi_from_raw(raw);
+        assert_eq!(r as u8, raw);
+    }
 }

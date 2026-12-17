@@ -52,3 +52,6 @@ path = "examples/loader_rdna4_vulkan13_rt_gate.rs"
 [[example]]
 name = "rdna4_perf_parity_bench"
 path = "examples/rdna4_perf_parity_bench.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

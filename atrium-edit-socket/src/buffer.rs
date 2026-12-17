@@ -9,6 +9,39 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Clamp `col` to `s.len()` and walk back to a valid UTF-8 char boundary.
+pub(crate) fn clamp_char_boundary(s: &str, col: usize) -> usize {
+    let mut c = col.min(s.len());
+    while c > 0 && !s.is_char_boundary(c) {
+        c -= 1;
+    }
+    c
+}
+
+/// Overflow-safe horizontal scroll offset keeping `cursor_cell` visible within `visible_cols`.
+pub(crate) fn next_scroll_left(cursor_cell: usize, scroll_left: usize, visible_cols: usize) -> usize {
+    let cols = visible_cols.max(1);
+    if cursor_cell < scroll_left {
+        cursor_cell
+    } else if cursor_cell >= scroll_left.saturating_add(cols) {
+        cursor_cell.saturating_sub(cols - 1)
+    } else {
+        scroll_left
+    }
+}
+
+/// Overflow-safe vertical scroll offset keeping `cursor_line` visible within `visible_rows`.
+pub(crate) fn next_scroll_top(cursor_line: usize, scroll_top: usize, visible_rows: usize) -> usize {
+    let rows = visible_rows.max(1);
+    if cursor_line < scroll_top {
+        cursor_line
+    } else if cursor_line >= scroll_top.saturating_add(rows.saturating_sub(1)) {
+        cursor_line.saturating_sub(rows - 1)
+    } else {
+        scroll_top
+    }
+}
+
 pub struct Buffer {
     pub lines: Vec<String>,
     pub cursor_line: usize,
@@ -72,7 +105,7 @@ impl Buffer {
 
     pub fn insert_char(&mut self, c: char) {
         let line = &mut self.lines[self.cursor_line];
-        if self.cursor_col > line.len() { self.cursor_col = line.len(); }
+        self.cursor_col = clamp_char_boundary(line, self.cursor_col);
         line.insert(self.cursor_col, c);
         self.cursor_col += c.len_utf8();
         self.modified = true;
@@ -80,6 +113,7 @@ impl Buffer {
 
     pub fn newline(&mut self) {
         let line = &mut self.lines[self.cursor_line];
+        self.cursor_col = clamp_char_boundary(line, self.cursor_col);
         let rest = line.split_off(self.cursor_col);
         self.lines.insert(self.cursor_line + 1, rest);
         self.cursor_line += 1;
@@ -90,10 +124,15 @@ impl Buffer {
     pub fn backspace(&mut self) {
         if self.cursor_col > 0 {
             let line = &mut self.lines[self.cursor_line];
+            let col = clamp_char_boundary(line, self.cursor_col);
+            if col == 0 {
+                self.cursor_col = 0;
+                return;
+            }
             // Drop the previous char, byte-correct.
-            let mut new_col = self.cursor_col - 1;
+            let mut new_col = col - 1;
             while new_col > 0 && !line.is_char_boundary(new_col) { new_col -= 1; }
-            line.drain(new_col..self.cursor_col);
+            line.drain(new_col..col);
             self.cursor_col = new_col;
             self.modified = true;
         } else if self.cursor_line > 0 {
@@ -110,7 +149,12 @@ impl Buffer {
     pub fn move_left(&mut self) {
         if self.cursor_col > 0 {
             let line = &self.lines[self.cursor_line];
-            let mut c = self.cursor_col - 1;
+            let col = clamp_char_boundary(line, self.cursor_col);
+            if col == 0 {
+                self.cursor_col = 0;
+                return;
+            }
+            let mut c = col - 1;
             while c > 0 && !line.is_char_boundary(c) { c -= 1; }
             self.cursor_col = c;
         } else if self.cursor_line > 0 {
@@ -120,8 +164,9 @@ impl Buffer {
     }
     pub fn move_right(&mut self) {
         let line = &self.lines[self.cursor_line];
-        if self.cursor_col < line.len() {
-            let mut c = self.cursor_col + 1;
+        let col = clamp_char_boundary(line, self.cursor_col);
+        if col < line.len() {
+            let mut c = col + 1;
             while c < line.len() && !line.is_char_boundary(c) { c += 1; }
             self.cursor_col = c;
         } else if self.cursor_line + 1 < self.lines.len() {
@@ -140,40 +185,32 @@ impl Buffer {
     pub fn move_up(&mut self) {
         if self.cursor_line > 0 {
             self.cursor_line -= 1;
-            self.cursor_col = self.cursor_col.min(self.lines[self.cursor_line].len());
+            self.cursor_col = clamp_char_boundary(&self.lines[self.cursor_line], self.cursor_col);
         }
     }
     pub fn move_down(&mut self) {
         if self.cursor_line + 1 < self.lines.len() {
             self.cursor_line += 1;
-            self.cursor_col = self.cursor_col.min(self.lines[self.cursor_line].len());
+            self.cursor_col = clamp_char_boundary(&self.lines[self.cursor_line], self.cursor_col);
         }
     }
 
     /// The cursor's column in chars (`cursor_col` is a byte offset).
     pub fn cursor_cell(&self) -> usize {
         let line = &self.lines[self.cursor_line];
-        line[..self.cursor_col.min(line.len())].chars().count()
+        let col = clamp_char_boundary(line, self.cursor_col);
+        line[..col].chars().count()
     }
 
     /// Scroll sideways so the cursor's cell shows inside `visible_cols`.
     pub fn scroll_into_view_x(&mut self, visible_cols: usize) {
         let c = self.cursor_cell();
-        let cols = visible_cols.max(1);
-        if c < self.scroll_left {
-            self.scroll_left = c;
-        } else if c >= self.scroll_left + cols {
-            self.scroll_left = c + 1 - cols;
-        }
+        self.scroll_left = next_scroll_left(c, self.scroll_left, visible_cols);
     }
 
     /// Adjust scroll so cursor is visible inside `visible_rows`.
     pub fn scroll_into_view(&mut self, visible_rows: usize) {
-        if self.cursor_line < self.scroll_top {
-            self.scroll_top = self.cursor_line;
-        } else if self.cursor_line >= self.scroll_top + visible_rows.saturating_sub(1) {
-            self.scroll_top = self.cursor_line + 1 - visible_rows.max(1);
-        }
+        self.scroll_top = next_scroll_top(self.cursor_line, self.scroll_top, visible_rows);
     }
 }
 
@@ -218,5 +255,73 @@ mod tests {
         b.move_home();
         b.scroll_into_view_x(40);
         assert_eq!((b.cursor_cell(), b.scroll_left), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn move_across_multibyte_utf8_and_overflow_safe_scroll() {
+        let mut b = Buffer::empty();
+        // Line 0: "éx" (3 bytes); Line 1: "abc" (3 bytes), cursor at byte col 1 then move_up.
+        b.insert_char('é');
+        b.insert_char('x');
+        b.newline();
+        b.insert_char('a');
+        b.insert_char('b');
+        b.move_home();
+        b.move_right(); // byte offset 1 on ASCII line -> middle of 'é' on line 0!
+        b.move_up();
+        assert!(b.lines[0].is_char_boundary(b.cursor_col));
+        assert_eq!(b.cursor_cell(), 0);
+        b.insert_char('z');
+        assert_eq!(b.lines[0], "zéx");
+
+        assert_eq!(next_scroll_left(5, usize::MAX, 10), 5);
+        assert_eq!(next_scroll_left(usize::MAX, 0, 0), usize::MAX);
+        assert_eq!(next_scroll_top(3, usize::MAX, 0), 3);
+        assert_eq!(next_scroll_top(usize::MAX, 0, 0), usize::MAX);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_next_scroll_left_bounds() {
+        let c: usize = kani::any();
+        let left: usize = kani::any();
+        let vis: usize = kani::any();
+        let next = next_scroll_left(c, left, vis);
+        assert!(next <= c || (c >= left && left.saturating_add(vis.max(1)) > c));
+    }
+
+    #[kani::proof]
+    fn verify_next_scroll_top_bounds() {
+        let line: usize = kani::any();
+        let top: usize = kani::any();
+        let vis: usize = kani::any();
+        let next = next_scroll_top(line, top, vis);
+        let rows = vis.max(1);
+        assert!(next <= line || (line >= top && top.saturating_add(rows.saturating_sub(1)) > line));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_clamp_char_boundary_utf8() {
+        let pick: u8 = kani::any();
+        let s = match pick & 3 {
+            0 => "a",
+            1 => "\u{00e9}x",
+            2 => "\u{20ac}a",
+            _ => "\u{1f600}",
+        };
+        let col: usize = kani::any();
+        let c = clamp_char_boundary(s, col);
+        assert!(c <= s.len());
+        assert!(s.is_char_boundary(c));
     }
 }

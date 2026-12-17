@@ -72,6 +72,50 @@ pub const MAX_BUFFER_VIEWS: usize = 65_536;
 const PCACHE_MAGIC: &[u8; 8] = b"ATRPC001";
 const PCACHE_HEADER_SIZE: u32 = 32;
 const PCACHE_HEADER_VERSION_ONE: u32 = 1;
+const PCACHE_PREFIX_LEN: usize = 44;
+
+/// Validate a serialized `VkPipelineCache` header + entry count before allocation/iteration.
+pub(crate) fn validate_pipeline_cache_header(
+    vendor_id: u32,
+    device_id: u32,
+    uuid: &[u8; 16],
+    hdr: &[u8],
+) -> Option<usize> {
+    if hdr.len() < PCACHE_PREFIX_LEN {
+        return None;
+    }
+    let header_size = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let header_ver = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let blob_vendor = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let blob_device = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    if header_size != PCACHE_HEADER_SIZE
+        || header_ver != PCACHE_HEADER_VERSION_ONE
+        || blob_vendor != vendor_id
+        || blob_device != device_id
+        || hdr[16..32] != *uuid
+        || hdr[32..40] != *PCACHE_MAGIC
+    {
+        return None;
+    }
+    let count = u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]) as usize;
+    if count > MAX_PIPELINE_CACHE_ENTRIES {
+        return None;
+    }
+    Some(count)
+}
+
+/// Checked end offset for one serialized pipeline cache entry within `body_len`.
+pub(crate) fn checked_cache_entry_end(
+    cursor: usize,
+    blob_len: usize,
+    body_len: usize,
+) -> Option<usize> {
+    if blob_len > MAX_PIPELINE_CACHE_BYTES {
+        return None;
+    }
+    let end = cursor.checked_add(blob_len)?;
+    (end <= body_len).then_some(end)
+}
 
 /// Observable counters for cross-submit resource reuse and cache hits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -474,32 +518,10 @@ impl AtriumPipelineCache {
         if bytes[body_len..] != expected_digest {
             return empty;
         }
-        let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let header_ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        let blob_vendor = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        let blob_device = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-        if header_size != PCACHE_HEADER_SIZE
-            || header_ver != PCACHE_HEADER_VERSION_ONE
-            || blob_vendor != vendor_id
-            || blob_device != device_id
-            || bytes[16..32] != uuid
-        {
-            return empty;
-        }
-        let mut cursor = 32usize;
-        if bytes.get(cursor..cursor + 8) != Some(PCACHE_MAGIC.as_slice()) {
-            return empty;
-        }
-        cursor += 8;
-        let Some(count_bytes) = bytes.get(cursor..cursor + 4) else {
+        let Some(count) = validate_pipeline_cache_header(vendor_id, device_id, &uuid, bytes) else {
             return empty;
         };
-        let count = u32::from_le_bytes([count_bytes[0], count_bytes[1], count_bytes[2], count_bytes[3]])
-            as usize;
-        cursor += 4;
-        if count > MAX_PIPELINE_CACHE_ENTRIES {
-            return empty;
-        }
+        let mut cursor = PCACHE_PREFIX_LEN;
         let mut parsed = Self::new(vendor_id, device_id, uuid);
         for _ in 0..count {
             let Some(&kind_raw) = bytes.get(cursor) else {
@@ -525,15 +547,9 @@ impl AtriumPipelineCache {
                 len_slice[3],
             ]) as usize;
             cursor += 4;
-            if blob_len > MAX_PIPELINE_CACHE_BYTES {
-                return empty;
-            }
-            let Some(end) = cursor.checked_add(blob_len) else {
+            let Some(end) = checked_cache_entry_end(cursor, blob_len, body_len) else {
                 return empty;
             };
-            if end > body_len {
-                return empty;
-            }
             let Some(blob) = bytes.get(cursor..end) else {
                 return empty;
             };
@@ -641,5 +657,92 @@ mod tests {
             compute_pipeline_key_hash(&[7; 32], b"main", &a),
             compute_pipeline_key_hash(&[7; 32], b"main", &b),
         );
+    }
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn header_and_entry_bounds_reject_malformed_and_overflow() {
+        assert_eq!(CachedPipelineKind::from_u8(0), Some(CachedPipelineKind::Graphics));
+        assert_eq!(CachedPipelineKind::from_u8(1), Some(CachedPipelineKind::Compute));
+        assert_eq!(CachedPipelineKind::from_u8(2), Some(CachedPipelineKind::RayTracing));
+        assert_eq!(CachedPipelineKind::from_u8(3), None);
+
+        let uuid = [0x42u8; 16];
+        let mut cache = AtriumPipelineCache::new(7, 9, uuid);
+        cache.insert(CachedPipelineKind::Graphics, [1u8; 32], vec![5, 6]);
+        let mut bytes = cache.serialize();
+        assert_eq!(validate_pipeline_cache_header(7, 9, &uuid, &bytes), Some(1));
+        assert_eq!(validate_pipeline_cache_header(7, 9, &uuid, &bytes[..43]), None);
+        assert_eq!(validate_pipeline_cache_header(8, 9, &uuid, &bytes), None);
+        // Set entry count beyond MAX_PIPELINE_CACHE_ENTRIES.
+        bytes[40..44].copy_from_slice(&((MAX_PIPELINE_CACHE_ENTRIES as u32) + 1).to_le_bytes());
+        assert_eq!(validate_pipeline_cache_header(7, 9, &uuid, &bytes), None);
+
+        assert_eq!(checked_cache_entry_end(44, 16, 60), Some(60));
+        assert_eq!(checked_cache_entry_end(44, 17, 60), None);
+        assert_eq!(checked_cache_entry_end(usize::MAX - 2, 10, usize::MAX), None);
+        assert_eq!(checked_cache_entry_end(0, MAX_PIPELINE_CACHE_BYTES + 1, usize::MAX), None);
+
+        let mut small = Vec::new();
+        push_unique_bounded(&mut small, 10usize);
+        push_unique_bounded(&mut small, 10usize);
+        push_unique_bounded(&mut small, 20usize);
+        assert_eq!(small, vec![10, 20]);
+
+        let mut capped: Vec<usize> = (0..MAX_CB_TRACKED_RESOURCES).collect();
+        push_unique_bounded(&mut capped, MAX_CB_TRACKED_RESOURCES + 1);
+        assert_eq!(capped.len(), MAX_CB_TRACKED_RESOURCES);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_cached_pipeline_kind_from_u8() {
+        let v: u8 = kani::any();
+        match CachedPipelineKind::from_u8(v) {
+            Some(k) => {
+                assert!(v <= 2);
+                assert_eq!(k as u8, v);
+            }
+            None => assert!(v > 2),
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_cache_entry_end() {
+        let cursor: usize = kani::any();
+        let blob_len: usize = kani::any();
+        let body_len: usize = kani::any();
+        match checked_cache_entry_end(cursor, blob_len, body_len) {
+            None => assert!(
+                blob_len > MAX_PIPELINE_CACHE_BYTES
+                    || cursor.checked_add(blob_len).is_none_or(|end| end > body_len)
+            ),
+            Some(end) => {
+                assert!(blob_len <= MAX_PIPELINE_CACHE_BYTES);
+                assert!(end >= cursor && end <= body_len);
+                assert_eq!(end - cursor, blob_len);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_validate_pipeline_cache_header() {
+        let hdr: [u8; 44] = kani::any();
+        let vendor: u32 = kani::any();
+        let device: u32 = kani::any();
+        let uuid: [u8; 16] = kani::any();
+        if let Some(count) = validate_pipeline_cache_header(vendor, device, &uuid, &hdr) {
+            assert!(count <= MAX_PIPELINE_CACHE_ENTRIES);
+            assert_eq!(&hdr[32..40], PCACHE_MAGIC);
+            assert_eq!(&hdr[16..32], &uuid);
+        }
     }
 }

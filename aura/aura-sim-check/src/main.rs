@@ -87,10 +87,24 @@ fn request(f: &mut File, m: &Msg<'_>, seq: u32, dir: Direction) -> i32 {
     }
 }
 
+fn checked_sim_body_len(meta_len: usize, body_len: usize) -> Option<u32> {
+    meta_len.checked_add(body_len).and_then(|n| u32::try_from(n).ok())
+}
+
+fn parse_sim_frame(raw: &[u8]) -> Option<(u32, &[u8])> {
+    if raw.len() < 8 {
+        return None;
+    }
+    let ty = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    Some((ty, &raw[8..]))
+}
+
 fn sim_write(f: &mut File, ty: u32, meta: &[u8], body: &[u8]) {
+    let total = checked_sim_body_len(meta.len(), body.len())
+        .unwrap_or_else(|| fail("sim frame length overflow"));
     let mut b = Vec::new();
     b.extend_from_slice(&ty.to_le_bytes());
-    b.extend_from_slice(&((meta.len() + body.len()) as u32).to_le_bytes());
+    b.extend_from_slice(&total.to_le_bytes());
     b.extend_from_slice(meta);
     b.extend_from_slice(body);
     f.write_all(&b).unwrap_or_else(|e| fail(&format!("sim write: {e}")));
@@ -101,9 +115,10 @@ fn sim_expect(f: &mut File, ty: u32, ms: u64) -> Option<Vec<u8>> {
     let end = Instant::now() + Duration::from_millis(ms);
     while Instant::now() < end {
         let m = read_msg(f, 100)?;
-        let t = u32::from_le_bytes(m[0..4].try_into().unwrap());
-        if t == ty {
-            return Some(m[8..].to_vec());
+        if let Some((t, body)) = parse_sim_frame(&m) {
+            if t == ty {
+                return Some(body.to_vec());
+            }
         }
     }
     None
@@ -294,4 +309,67 @@ fn main() {
 
     // SAFETY: `aura-sim-check` is single-threaded; `PASSED` is only accessed on the main thread.
     println!("aura-sim-check: {} checks passed", unsafe { PASSED });
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn sim_frame_parsing_and_length_checks() {
+        assert!(parse_sim_frame(&[]).is_none());
+        assert!(parse_sim_frame(&[1; 7]).is_none());
+        let frame = [0x03, 0, 0, 0, 0x02, 0, 0, 0, 0xaa, 0xbb];
+        assert_eq!(parse_sim_frame(&frame), Some((SIM_RX_MGMT, &[0xaa, 0xbb][..])));
+        assert_eq!(checked_sim_body_len(16, 100), Some(116));
+        assert_eq!(checked_sim_body_len(usize::MAX, 1), None);
+        assert_eq!(checked_sim_body_len(u32::MAX as usize, 1), None);
+        let _ = csum(&[0x45, 0x00, 0x00]);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_parse_sim_frame_bounds() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 16);
+        match parse_sim_frame(&buf[..len]) {
+            None => assert!(len < 8),
+            Some((ty, body)) => {
+                assert!(len >= 8);
+                assert_eq!(body.len(), len - 8);
+                assert_eq!(ty, u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]));
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_sim_body_len() {
+        let meta: usize = kani::any();
+        let body: usize = kani::any();
+        match checked_sim_body_len(meta, body) {
+            None => assert!(
+                meta.checked_add(body)
+                    .and_then(|s| u32::try_from(s).ok())
+                    .is_none()
+            ),
+            Some(total) => assert_eq!(total as usize, meta + body),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_csum_no_panic() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let c = csum(&buf[..len]);
+        if len == 0 {
+            assert_eq!(c, 0xffff);
+        }
+    }
 }

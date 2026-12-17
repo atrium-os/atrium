@@ -20,6 +20,44 @@ const PREVIEW_BYTES: usize = 8192;
 const WIN_W: u32 = 1000;
 const WIN_H: u32 = 600;
 
+fn preview_slice_len(file_len: usize) -> usize {
+    file_len.min(PREVIEW_BYTES)
+}
+
+fn is_binary_preview(head: &[u8]) -> bool {
+    for &b in head {
+        if b == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn step_selection(
+    len: usize,
+    selected: usize,
+    scroll_top: usize,
+    delta: isize,
+    visible: usize,
+) -> (usize, usize) {
+    if len == 0 {
+        return (0, 0);
+    }
+    let max_idx = len - 1;
+    let base = selected.min(max_idx);
+    let next_sel = if delta >= 0 {
+        base.saturating_add(delta.unsigned_abs()).min(max_idx)
+    } else {
+        base.saturating_sub(delta.unsigned_abs())
+    };
+    let vis = visible.max(1);
+    let mut top = scroll_top.min(next_sel);
+    if next_sel >= top.saturating_add(vis) {
+        top = next_sel.saturating_sub(vis - 1);
+    }
+    (next_sel, top)
+}
+
 struct State {
     cwd:        PathBuf,
     entries:    Vec<dir::Entry>,
@@ -47,9 +85,9 @@ impl State {
             Ok(b) => b,
             Err(e) => { self.preview = vec![format!("(error: {e})")]; return; }
         };
-        let take = bytes.len().min(PREVIEW_BYTES);
+        let take = preview_slice_len(bytes.len());
         let head = &bytes[..take];
-        if head.iter().any(|&b| b == 0) {
+        if is_binary_preview(head) {
             self.preview = vec![format!("(binary, {} bytes)", bytes.len())];
             return;
         }
@@ -59,14 +97,18 @@ impl State {
     }
 
     fn move_sel(&mut self, delta: isize, visible: usize) {
-        if self.entries.is_empty() { return; }
-        let n = self.entries.len() as isize;
-        let s = (self.selected as isize + delta).clamp(0, n - 1) as usize;
-        self.selected = s;
-        let top = self.scroll_top;
-        if s < top { self.scroll_top = s; }
-        else if s >= top + visible { self.scroll_top = s + 1 - visible; }
-        self.refresh_preview();
+        let (sel, top) = step_selection(
+            self.entries.len(),
+            self.selected,
+            self.scroll_top,
+            delta,
+            visible,
+        );
+        self.selected = sel;
+        self.scroll_top = top;
+        if !self.entries.is_empty() {
+            self.refresh_preview();
+        }
     }
 
     fn enter(&mut self) {
@@ -190,4 +232,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("atrium-find-socket: exiting");
     Ok(())
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn selection_zero_visible_and_preview_bounds() {
+        assert_eq!(step_selection(0, 5, 2, 1, 10), (0, 0));
+        assert_eq!(step_selection(10, 0, 0, 5, 0), (5, 5));
+        assert_eq!(step_selection(10, 9, 0, isize::MIN, 4), (0, 0));
+        assert_eq!(step_selection(10, 0, 0, isize::MAX, 4), (9, 6));
+        assert_eq!(preview_slice_len(usize::MAX), PREVIEW_BYTES);
+        assert_eq!(preview_slice_len(128), 128);
+        assert!(is_binary_preview(b"abc\x00def"));
+        assert!(!is_binary_preview(b"abcdef"));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_step_selection_bounds() {
+        let len: usize = kani::any();
+        let selected: usize = kani::any();
+        let scroll_top: usize = kani::any();
+        let delta: isize = kani::any();
+        let visible: usize = kani::any();
+        let (sel, top) = step_selection(len, selected, scroll_top, delta, visible);
+        if len == 0 {
+            assert_eq!(sel, 0);
+            assert_eq!(top, 0);
+        } else {
+            assert!(sel < len);
+            assert!(top <= sel);
+            assert!(sel - top < visible.max(1));
+        }
+    }
+
+    #[kani::proof]
+    fn verify_preview_slice_len_capped() {
+        let n: usize = kani::any();
+        let capped = preview_slice_len(n);
+        assert!(capped <= PREVIEW_BYTES);
+        assert!(capped <= n);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn verify_is_binary_preview_detects_nul() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 8);
+        let idx: usize = kani::any();
+        kani::assume(idx < len);
+        if buf[idx] == 0 {
+            assert!(is_binary_preview(&buf[..len]));
+        }
+    }
 }

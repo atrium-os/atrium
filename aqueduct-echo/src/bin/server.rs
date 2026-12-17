@@ -32,6 +32,33 @@ const OP_ECHO_RESP: u16   = 0x02;
 const OP_ECHO_NOTIFY: u16 = 0x10;
 const OP_BYE: u16         = 0x03;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EchoAction {
+    HandleReq([u8; cas::HASH_LEN]),
+    Bye,
+    IgnoreClass,
+    BadReqLen,
+    UnknownOp,
+}
+
+fn classify_echo_message(opcode_class: u8, op: u16, payload: &[u8]) -> EchoAction {
+    if opcode_class != classes::CLASS_ECHO {
+        return EchoAction::IgnoreClass;
+    }
+    match op {
+        OP_ECHO_REQ => {
+            if payload.len() != cas::HASH_LEN {
+                return EchoAction::BadReqLen;
+            }
+            let mut hash = [0u8; cas::HASH_LEN];
+            hash.copy_from_slice(payload);
+            EchoAction::HandleReq(hash)
+        }
+        OP_BYE => EchoAction::Bye,
+        _ => EchoAction::UnknownOp,
+    }
+}
+
 fn main() -> io::Result<()> {
     /* Cleanup stale socket if previous run was killed. */
     let _ = std::fs::remove_file(ECHO_SOCK);
@@ -60,19 +87,16 @@ fn handle_client(s: std::os::unix::net::UnixStream) -> io::Result<()> {
     eprintln!("server: client connected");
     loop {
         let m = conn.recv_message()?;
-        if m.opcode_class != classes::CLASS_ECHO {
-            eprintln!("server: ignoring non-echo class {}", m.opcode_class);
-            continue;
-        }
-        match m.op {
-            OP_ECHO_REQ => {
-                if m.payload.len() != cas::HASH_LEN {
-                    eprintln!("server: ECHO_REQ wrong payload len {}", m.payload.len());
-                    continue;
-                }
-                let mut hash = [0u8; cas::HASH_LEN];
-                hash.copy_from_slice(&m.payload);
-
+        match classify_echo_message(m.opcode_class, m.op, &m.payload) {
+            EchoAction::IgnoreClass => {
+                eprintln!("server: ignoring non-echo class {}", m.opcode_class);
+                continue;
+            }
+            EchoAction::BadReqLen => {
+                eprintln!("server: ECHO_REQ wrong payload len {}", m.payload.len());
+                continue;
+            }
+            EchoAction::HandleReq(hash) => {
                 /* Look up bytes in our cache. The client uploaded
                  * the blob via UPLOAD_BEGIN/DATA/FINISH before
                  * sending ECHO_REQ, so it should be present. */
@@ -108,11 +132,11 @@ fn handle_client(s: std::os::unix::net::UnixStream) -> io::Result<()> {
                     &bytes,
                 )?;
             }
-            OP_BYE => {
+            EchoAction::Bye => {
                 eprintln!("server: BYE");
                 return Ok(());
             }
-            other => eprintln!("server: unknown op 0x{:02x}", other),
+            EchoAction::UnknownOp => eprintln!("server: unknown op 0x{:02x}", m.op),
         }
         let _ = m.kind; /* unused but documents the semantic */
     }
@@ -125,3 +149,62 @@ fn ctrlc_install<F: FnMut() + Send + 'static>(_f: F) {
 }
 #[cfg(not(target_os = "freebsd"))]
 fn ctrlc_install<F: FnMut() + Send + 'static>(_f: F) {}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn echo_dispatch_classifies_class_op_and_hash_len() {
+        assert_eq!(classify_echo_message(classes::CLASS_ECHO + 1, OP_ECHO_REQ, &[0; 32]), EchoAction::IgnoreClass);
+        assert_eq!(classify_echo_message(classes::CLASS_ECHO, OP_ECHO_REQ, &[0; 31]), EchoAction::BadReqLen);
+        assert_eq!(classify_echo_message(classes::CLASS_ECHO, OP_ECHO_REQ, &[0; 33]), EchoAction::BadReqLen);
+        let h = [0x5au8; cas::HASH_LEN];
+        assert_eq!(classify_echo_message(classes::CLASS_ECHO, OP_ECHO_REQ, &h), EchoAction::HandleReq(h));
+        assert_eq!(classify_echo_message(classes::CLASS_ECHO, OP_BYE, &[]), EchoAction::Bye);
+        assert_eq!(classify_echo_message(classes::CLASS_ECHO, 0xff, &[]), EchoAction::UnknownOp);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn verify_non_echo_class_ignored() {
+        let cls: u8 = kani::any();
+        let op: u16 = kani::any();
+        kani::assume(cls != classes::CLASS_ECHO);
+        let payload: [u8; 32] = kani::any();
+        assert!(matches!(classify_echo_message(cls, op, &payload), EchoAction::IgnoreClass));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(36)]
+    fn verify_echo_req_requires_exact_hash_len() {
+        let buf: [u8; 34] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 34);
+        match classify_echo_message(classes::CLASS_ECHO, OP_ECHO_REQ, &buf[..len]) {
+            EchoAction::HandleReq(h) => {
+                assert_eq!(len, cas::HASH_LEN);
+                assert_eq!(h[0], buf[0]);
+                assert_eq!(h[31], buf[31]);
+            }
+            EchoAction::BadReqLen => assert_ne!(len, cas::HASH_LEN),
+            _ => panic!("unexpected action for OP_ECHO_REQ"),
+        }
+    }
+
+    #[kani::proof]
+    fn verify_bye_and_unknown_ops() {
+        let op: u16 = kani::any();
+        kani::assume(op != OP_ECHO_REQ);
+        let act = classify_echo_message(classes::CLASS_ECHO, op, &[]);
+        if op == OP_BYE {
+            assert!(matches!(act, EchoAction::Bye));
+        } else {
+            assert!(matches!(act, EchoAction::UnknownOp));
+        }
+    }
+}

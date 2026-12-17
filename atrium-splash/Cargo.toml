@@ -14,3 +14,6 @@ path = "src/main.rs"
 atrium-bootfb-rs = { path = "../atrium-bootfb-rs" }
 tiny-skia = "0.11"
 libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

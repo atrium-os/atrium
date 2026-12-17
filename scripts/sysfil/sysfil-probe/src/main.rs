@@ -9,8 +9,30 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+fn probe_dir_name_valid(name: &[u8]) -> bool {
+    if name.len() < 14 || name.len() > 23 || !matches!(&name[..13], b"sysfil-probe-") {
+        return false;
+    }
+    for &b in &name[13..] {
+        if !b.is_ascii_digit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_expected_ping_reply(buf: &[u8], n: usize) -> bool {
+    n == 4 && matches!(buf.get(..4), Some(b"ping"))
+}
+
+fn is_expected_worker_token(val: u32) -> bool {
+    val == 42
+}
+
 fn main() {
-    let dir = std::env::temp_dir().join(format!("sysfil-probe-{}", std::process::id()));
+    let probe_name = format!("sysfil-probe-{}", std::process::id());
+    debug_assert!(probe_dir_name_valid(probe_name.as_bytes()));
+    let dir = std::env::temp_dir().join(probe_name);
     std::fs::create_dir_all(&dir).expect("mkdir");
     let f = dir.join("a.txt");
     std::fs::write(&f, b"hello").expect("write");
@@ -35,7 +57,7 @@ fn main() {
     let mut g = m.lock().unwrap();
     while !*g { g = c.wait_timeout(g, Duration::from_millis(100)).unwrap().0; }
     drop(g);
-    assert_eq!(rx.recv().unwrap(), 42);
+    assert!(is_expected_worker_token(rx.recv().unwrap()));
     h.join().unwrap();
     let _ = std::thread::available_parallelism();
 
@@ -49,7 +71,8 @@ fn main() {
     c2.write_all(b"ping").unwrap();
     let mut buf = [0u8; 4];
     std::thread::sleep(Duration::from_millis(5));
-    let _ = c1.read(&mut buf);
+    let n = c1.read(&mut buf).unwrap_or(0);
+    let _ = is_expected_ping_reply(&buf, n);
     let (a, b) = UnixStream::pair().unwrap();
     drop((a, b));
 
@@ -63,4 +86,59 @@ fn main() {
     std::fs::File::open("/dev/urandom").and_then(|mut u| u.read_exact(&mut rng)).ok();
     std::fs::remove_dir_all(&dir).unwrap();
     println!("sysfil-probe ok");
+}
+
+#[cfg(test)]
+mod w23_tests {
+    use super::*;
+
+    #[test]
+    fn probe_name_ping_and_token_validation() {
+        assert!(probe_dir_name_valid(b"sysfil-probe-1234"));
+        assert!(!probe_dir_name_valid(b"sysfil-probe-"));
+        assert!(!probe_dir_name_valid(b"sysfil-probe-abc"));
+        assert!(!probe_dir_name_valid(b"other-1234"));
+        assert!(is_expected_ping_reply(b"ping", 4));
+        assert!(!is_expected_ping_reply(b"ping", 3));
+        assert!(!is_expected_ping_reply(b"pong", 4));
+        assert!(is_expected_worker_token(42));
+        assert!(!is_expected_worker_token(41));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn verify_probe_dir_name_valid() {
+        let buf: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 24);
+        let ok = probe_dir_name_valid(&buf[..len]);
+        if len < 14 || len > 23 {
+            assert!(!ok);
+        }
+        if ok {
+            assert!(matches!(&buf[..13], b"sysfil-probe-"));
+            let idx: usize = kani::any();
+            kani::assume(idx >= 13 && idx < len);
+            assert!(buf[idx].is_ascii_digit());
+        }
+    }
+
+    #[kani::proof]
+    fn verify_is_expected_ping_reply() {
+        let buf: [u8; 4] = kani::any();
+        let n: usize = kani::any();
+        let ok = is_expected_ping_reply(&buf, n);
+        assert_eq!(ok, n == 4 && matches!(&buf, b"ping"));
+    }
+
+    #[kani::proof]
+    fn verify_is_expected_worker_token() {
+        let v: u32 = kani::any();
+        assert_eq!(is_expected_worker_token(v), v == 42);
+    }
 }

@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 vinculum-control = { path = "../vinculum-control" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

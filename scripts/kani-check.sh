@@ -131,10 +131,10 @@ SEEN_LIST=""
 
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 508
+    gate_begin kani 536
 else
     RUN_VAAHANA=1
-    gate_begin kani 510
+    gate_begin kani 538
 fi
 
 WORK=""
@@ -1678,6 +1678,90 @@ run_kani_crate \
     "$ROOT/navigator-settings/Cargo.toml" \
     3 \
     --bin navigator-settings
+
+run_kani_crate \
+    "atrium-vk-icd" \
+    "$ROOT/atrium-vk-icd/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "vestibulum" \
+    "$ROOT/vestibulum/Cargo.toml" \
+    3 \
+    --bin vestibulum
+
+run_kani_crate \
+    "atrium-edit-socket" \
+    "$ROOT/atrium-edit-socket/Cargo.toml" \
+    3 \
+    --bin atrium-edit-socket
+
+run_kani_crate \
+    "atrium-find-socket" \
+    "$ROOT/atrium-find-socket/Cargo.toml" \
+    3 \
+    --bin atrium-find-socket
+
+run_kani_crate \
+    "forum-overview" \
+    "$ROOT/forum-overview/Cargo.toml" \
+    3 \
+    --bin forum-overview
+
+run_kani_crate \
+    "atrium-splash" \
+    "$ROOT/atrium-splash/Cargo.toml" \
+    3 \
+    --bin atrium-splash
+
+run_kani_crate \
+    "vinculum-ctl" \
+    "$ROOT/vinculum/vinculum-ctl/Cargo.toml" \
+    3 \
+    --bin vinculum-ctl
+
+run_kani_crate \
+    "aura-sim-check" \
+    "$ROOT/aura/aura-sim-check/Cargo.toml" \
+    3 \
+    --bin aura-sim-check
+
+run_kani_crate \
+    "vinculum-probe" \
+    "$ROOT/vinculum/vinculum-probe/Cargo.toml" \
+    3 \
+    --bin vinculum-probe
+
+run_kani_crate \
+    "aura-ctl" \
+    "$ROOT/aura/aura-ctl/Cargo.toml" \
+    3 \
+    --bin aura-ctl
+
+run_kani_crate \
+    "aqueduct-echo" \
+    "$ROOT/aqueduct-echo/Cargo.toml" \
+    3 \
+    --bin aqueduct-echo-server
+
+run_kani_crate \
+    "navigator-forms" \
+    "$ROOT/navigator-page/forms/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "atrium-paint" \
+    "$ROOT/atrium-paint/Cargo.toml" \
+    3 \
+    --bin atrium-paint
+
+run_kani_crate \
+    "sysfil-probe" \
+    "$ROOT/scripts/sysfil/sysfil-probe/Cargo.toml" \
+    3 \
+    --bin sysfil-probe
 
 validate_only_seen
 if [ "$LIST_ONLY" -eq 1 ]; then
