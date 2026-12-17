@@ -85,3 +85,6 @@ libc = "0.2"
 # must repeat the patch, because [patch] only applies at the build root.
 [patch.crates-io]
 pathfinder_simd = { path = "../navigator-fonts/vendor/pathfinder_simd" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

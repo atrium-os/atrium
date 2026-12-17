@@ -131,10 +131,10 @@ SEEN_LIST=""
 
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 554
+    gate_begin kani 566
 else
     RUN_VAAHANA=1
-    gate_begin kani 556
+    gate_begin kani 568
 fi
 
 WORK=""
@@ -1814,6 +1814,42 @@ run_kani_crate \
 run_kani_crate \
     "atrium-trace" \
     "$ROOT/atrium-trace/rust/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "hospes-cdm-check" \
+    "$ROOT/hospes/Cargo.toml" \
+    3 \
+    -p hospes-cdm-check --bin hospes-cdm-check
+
+run_kani_crate \
+    "atrium-test-client" \
+    "$ROOT/atrium-test-client/Cargo.toml" \
+    3 \
+    --bin atrium-test-client
+
+run_kani_crate \
+    "tabellarius-macos" \
+    "$ROOT/tabellarius-macos/Cargo.toml" \
+    3 \
+    --bin tabellarius-macos
+
+run_kani_crate \
+    "navigator-backend" \
+    "$ROOT/navigator-backend/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "navigator-media" \
+    "$ROOT/navigator-media/Cargo.toml" \
+    3 \
+    --lib
+
+run_kani_crate \
+    "pergola-document" \
+    "$ROOT/pergola-document/Cargo.toml" \
     3 \
     --lib
 

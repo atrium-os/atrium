@@ -127,3 +127,6 @@ png             = "0.17"
 [[bin]]
 name = "atrium-noisy"
 path = "src/noisy.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

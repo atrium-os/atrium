@@ -31,6 +31,9 @@ fn field_attrs(attrs: &[syn::Attribute]) -> syn::Result<FieldAttrs> {
     for a in attrs.iter().filter(|a| a.path().is_ident("message")) {
         a.parse_nested_meta(|m| {
             if m.path.is_ident("no_control") {
+                if f.no_control {
+                    return Err(m.error("duplicate no_control attribute"));
+                }
                 f.no_control = true;
                 return Ok(());
             }
@@ -45,6 +48,9 @@ fn field_attrs(attrs: &[syn::Attribute]) -> syn::Result<FieldAttrs> {
             } else {
                 return Err(m.error("expected max_len, item_max_len, min, max or no_control"));
             };
+            if slot.is_some() {
+                return Err(m.error("duplicate message field attribute"));
+            }
             *slot = Some(m.value()?.parse()?);
             Ok(())
         })?;
@@ -57,6 +63,9 @@ fn version(attrs: &[syn::Attribute]) -> syn::Result<Ts> {
     for a in attrs.iter().filter(|a| a.path().is_ident("message")) {
         a.parse_nested_meta(|m| {
             if m.path.is_ident("version") {
+                if v.is_some() {
+                    return Err(m.error("duplicate version attribute"));
+                }
                 v = Some(m.value()?.parse()?);
                 Ok(())
             } else {
@@ -90,7 +99,7 @@ fn fields(owner: &str, f: &Fields) -> syn::Result<Vec<(syn::Ident, String, syn::
     let mut v = Vec::new();
     for (i, field) in f.iter().enumerate() {
         let name = field.ident.as_ref().map(|i| i.to_string()).unwrap_or_else(|| format!("_{i}"));
-        let bind = format_ident!("f_{}", name.trim_start_matches('_'));
+        let bind = format_ident!("f_{i}");
         let a = field_attrs(&field.attrs)?;
         v.push((bind, name.clone(), field.ty.clone(), bounds(&format!("{owner}.{name}"), &a)));
     }
@@ -188,4 +197,45 @@ fn expand(input: &DeriveInput) -> syn::Result<Ts> {
             const VERSION: u32 = #ver;
         }
     })
+}
+
+#[cfg(test)]
+mod w25_tests {
+    use super::*;
+
+    #[test]
+    fn expands_struct_and_enum_with_unique_field_bindings() {
+        let s: DeriveInput = syn::parse_str(
+            "#[message(version = 2)] struct Ping { #[message(max_len = 64)] x: String, _x: u32 }",
+        )
+        .unwrap();
+        let ts = expand(&s).unwrap().to_string();
+        assert!(ts.contains("VERSION : u32 = 2"));
+        assert!(ts.contains("f_0"));
+        assert!(ts.contains("f_1"));
+
+        let e: DeriveInput = syn::parse_str("enum Ev { Empty, Val(u32) }").unwrap();
+        let ets = expand(&e).unwrap().to_string();
+        assert!(ets.contains("BadVariant"));
+    }
+
+    #[test]
+    fn rejects_generics_unions_discriminants_and_duplicate_attrs() {
+        let g: DeriveInput = syn::parse_str("struct Gen<T> { v: T }").unwrap();
+        assert!(expand(&g).is_err());
+
+        let u: DeriveInput = syn::parse_str("union Bad { a: u32, b: f32 }").unwrap();
+        assert!(expand(&u).is_err());
+
+        let d: DeriveInput = syn::parse_str("enum Disc { A = 7 }").unwrap();
+        assert!(expand(&d).is_err());
+
+        let dup_field: DeriveInput =
+            syn::parse_str("struct Dup { #[message(max_len = 4, max_len = 8)] s: String }").unwrap();
+        assert!(expand(&dup_field).is_err());
+
+        let dup_ver: DeriveInput =
+            syn::parse_str("#[message(version = 1, version = 2)] struct Dv { a: u8 }").unwrap();
+        assert!(expand(&dup_ver).is_err());
+    }
 }

@@ -31,10 +31,10 @@ pub struct Skipped {
 
 impl std::ops::AddAssign for Skipped {
     fn add_assign(&mut self, o: Self) {
-        self.shadows += o.shadows;
-        self.images += o.images;
-        self.transformed += o.transformed;
-        self.clipped_runs += o.clipped_runs;
+        self.shadows = self.shadows.saturating_add(o.shadows);
+        self.images = self.images.saturating_add(o.images);
+        self.transformed = self.transformed.saturating_add(o.transformed);
+        self.clipped_runs = self.clipped_runs.saturating_add(o.clipped_runs);
     }
 }
 
@@ -53,6 +53,15 @@ fn color(rgba: u32, alpha: f32) -> Color {
     Color::rgba(srgb((rgba >> 24) as u8), srgb((rgba >> 16) as u8), srgb((rgba >> 8) as u8), (rgba & 0xff) as f32 / 255.0 * alpha)
 }
 
+fn clip_bounds(x: U, y: U, w: U, h: U) -> [f32; 4] {
+    [
+        px(x),
+        px(y),
+        px(x.saturating_add(w)),
+        px(y.saturating_add(h)),
+    ]
+}
+
 /// The window-pixel clip `[x0, y0, x1, y1)` and alpha a node's attrs give,
 /// and its translation if its transform is one.
 struct Ctx<'a> {
@@ -62,7 +71,7 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     fn clip(&self, a: Attrs) -> Option<[f32; 4]> {
         let &(x, y, w, h) = self.scene.clips.get(a.0? as usize)?;
-        Some([px(x), px(y), px(x + w), px(y + h)])
+        Some(clip_bounds(x, y, w, h))
     }
     fn alpha(&self, a: Attrs) -> f32 {
         let mut k = 1.0;
@@ -367,5 +376,99 @@ mod island_geometry_tests {
             assert_eq!(part[0].bounds, Rect::new(8., 10., 100., 245.));
         }
         assert!(island_regions(&scene, Some((300*64, 400*64))).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod w25_tests {
+    use super::*;
+    use crate::faces::{classify_face_index, FaceSlot};
+
+    #[test]
+    fn classify_face_index_partitions_pinned_and_library() {
+        assert_eq!(classify_face_index(0, 3, 2), Some(FaceSlot::Pinned(0)));
+        assert_eq!(classify_face_index(2, 3, 2), Some(FaceSlot::Pinned(2)));
+        assert_eq!(classify_face_index(3, 3, 2), Some(FaceSlot::Library(0)));
+        assert_eq!(classify_face_index(4, 3, 2), Some(FaceSlot::Library(1)));
+        assert_eq!(classify_face_index(5, 3, 2), None);
+        assert_eq!(classify_face_index(usize::MAX, 3, 2), None);
+    }
+
+    #[test]
+    fn skipped_add_assign_saturates_instead_of_overflowing() {
+        let mut s = Skipped {
+            shadows: usize::MAX,
+            images: usize::MAX - 1,
+            transformed: 1,
+            clipped_runs: usize::MAX,
+        };
+        s += Skipped {
+            shadows: 10,
+            images: 10,
+            transformed: 2,
+            clipped_runs: 1,
+        };
+        assert_eq!(s.shadows, usize::MAX);
+        assert_eq!(s.images, usize::MAX);
+        assert_eq!(s.transformed, 3);
+        assert_eq!(s.clipped_runs, usize::MAX);
+    }
+
+    #[test]
+    fn clip_bounds_handles_extreme_coords_without_overflow() {
+        let hi = clip_bounds(U::MAX, U::MAX, 64, 64);
+        assert!(hi.iter().all(|v| v.is_finite()));
+        let lo = clip_bounds(U::MIN, U::MIN, U::MIN, U::MIN);
+        assert!(lo.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::faces::{classify_face_index, FaceSlot};
+
+    #[kani::proof]
+    fn doc_classify_face_index_partition_sound() {
+        let i: usize = kani::any();
+        let pinned: usize = kani::any();
+        let lib: usize = kani::any();
+        match classify_face_index(i, pinned, lib) {
+            Some(FaceSlot::Pinned(p)) => { assert!(i < pinned && p == i); }
+            Some(FaceSlot::Library(l)) => { assert!(i >= pinned && l == i - pinned && l < lib); }
+            None => { assert!(i >= pinned && (i - pinned) >= lib); }
+        }
+    }
+
+    #[kani::proof]
+    fn doc_skipped_add_assign_saturates_no_overflow() {
+        let mut a = Skipped {
+            shadows: kani::any(),
+            images: kani::any(),
+            transformed: kani::any(),
+            clipped_runs: kani::any(),
+        };
+        let b = Skipped {
+            shadows: kani::any(),
+            images: kani::any(),
+            transformed: kani::any(),
+            clipped_runs: kani::any(),
+        };
+        let orig = a;
+        a += b;
+        assert!(a.shadows >= orig.shadows && a.shadows >= b.shadows);
+        assert!(a.images >= orig.images && a.images >= b.images);
+        assert!(a.transformed >= orig.transformed && a.transformed >= b.transformed);
+        assert!(a.clipped_runs >= orig.clipped_runs && a.clipped_runs >= b.clipped_runs);
+    }
+
+    #[kani::proof]
+    fn doc_clip_bounds_never_panics_on_extreme_coords() {
+        let x: U = kani::any();
+        let y: U = kani::any();
+        let w: U = kani::any();
+        let h: U = kani::any();
+        let b = clip_bounds(x, y, w, h);
+        assert!(b[0].is_finite() && b[1].is_finite() && b[2].is_finite() && b[3].is_finite());
     }
 }

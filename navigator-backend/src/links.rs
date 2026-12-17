@@ -72,6 +72,44 @@ pub const MAX_HREF: usize = 8 * 1024;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SchemeAllowlist(Vec<String>);
 
+pub const MAX_SCHEME_LEN: usize = 64;
+pub const MAX_ALLOWLIST_ENTRIES: usize = 64;
+
+fn validate_scheme_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_SCHEME_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_blocked_script_scheme_bytes(bytes: &[u8]) -> bool {
+    let matches_lower = |target: &[u8]| {
+        if bytes.len() != target.len() {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].to_ascii_lowercase() != target[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    };
+    matches_lower(b"javascript") || matches_lower(b"vbscript")
+}
+
 impl SchemeAllowlist {
     /// Allow a scheme, given without its colon.
     ///
@@ -81,15 +119,21 @@ impl SchemeAllowlist {
     /// claims the scheme". `https` and `http` need no entry, and a name that
     /// is not a scheme at all is refused rather than stored unmatched.
     pub fn allow(&mut self, scheme: &str) -> Result<(), String> {
-        let s = scheme.trim_end_matches(':').to_ascii_lowercase();
-        let valid = s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-        if !valid { return Err(format!("{scheme:?} is not a URL scheme")) }
-        if matches!(s.as_str(), "javascript" | "vbscript") {
+        let trimmed = scheme.trim_end_matches(':');
+        if !validate_scheme_bytes(trimmed.as_bytes()) {
+            return Err(format!("{scheme:?} is not a URL scheme"));
+        }
+        let s = trimmed.to_ascii_lowercase();
+        if is_blocked_script_scheme_bytes(s.as_bytes()) {
             return Err(format!("{s}: cannot be allowlisted: the document lane runs no script"));
         }
         if matches!(s.as_str(), "https" | "http") { return Ok(()) }
-        if !self.0.contains(&s) { self.0.push(s) }
+        if !self.0.contains(&s) {
+            if self.0.len() >= MAX_ALLOWLIST_ENTRIES {
+                return Err(format!("allowlist exceeds {MAX_ALLOWLIST_ENTRIES} schemes"));
+            }
+            self.0.push(s);
+        }
         Ok(())
     }
 
@@ -182,4 +226,89 @@ fn json_body(v: &str) -> String {
 /// a link a transition removed is no longer on the page.
 pub fn document_carries(dom: &navigator_dom::Dom, href: &str) -> bool {
     ["a", "area"].iter().any(|t| dom.by_tag(t).into_iter().any(|h| dom.attr(h, "href") == Some(href)))
+}
+
+#[cfg(test)]
+mod w25_tests {
+    use super::*;
+
+    #[test]
+    fn scheme_validation_and_script_block_enforce_rules() {
+        assert!(!validate_scheme_bytes(b""));
+        assert!(!validate_scheme_bytes(b"1http"));
+        assert!(!validate_scheme_bytes(b"http!"));
+        assert!(!validate_scheme_bytes(&[b'a'; MAX_SCHEME_LEN + 1]));
+        assert!(validate_scheme_bytes(b"mailto"));
+
+        assert!(is_blocked_script_scheme_bytes(b"javascript"));
+        assert!(is_blocked_script_scheme_bytes(b"JavaScript"));
+        assert!(is_blocked_script_scheme_bytes(b"VBScript"));
+        assert!(!is_blocked_script_scheme_bytes(b"https"));
+    }
+
+    #[test]
+    fn allowlist_caps_entries_and_blocks_script_schemes() {
+        let mut allow = SchemeAllowlist::default();
+        assert!(allow.allow("JavaScript:").is_err());
+        assert!(allow.allow("vbscript").is_err());
+        assert!(allow.allow("https").is_ok());
+        assert!(!allow.allows("https"));
+        for i in 0..MAX_ALLOWLIST_ENTRIES {
+            assert!(allow.allow(&format!("custom-{i}")).is_ok());
+        }
+        assert!(allow.allow("custom-overflow").is_err());
+        assert!(crate::Limits::default().max_total_bytes >= crate::Limits::default().max_document_bytes);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn backend_validate_scheme_bytes_sound() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let slice = &raw[..len];
+        if validate_scheme_bytes(slice) {
+            assert!(!slice.is_empty() && slice.len() <= MAX_SCHEME_LEN);
+            assert!(slice[0].is_ascii_alphabetic());
+            let mut i = 1usize;
+            while i < len {
+                let b = slice[i];
+                assert!(b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.');
+                i += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn backend_blocked_script_schemes_rejected_case_insensitively() {
+        assert!(is_blocked_script_scheme_bytes(b"javascript"));
+        assert!(is_blocked_script_scheme_bytes(b"JavaScript"));
+        assert!(is_blocked_script_scheme_bytes(b"vbscript"));
+        assert!(is_blocked_script_scheme_bytes(b"VBScript"));
+        let raw: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let slice = &raw[..len];
+        if is_blocked_script_scheme_bytes(slice) {
+            assert!(len == 10 || len == 8);
+        }
+    }
+
+    #[kani::proof]
+    fn backend_limits_default_invariants_hold() {
+        let lim = crate::Limits::default();
+        assert!(lim.max_total_bytes >= lim.max_document_bytes);
+        assert!(lim.max_document_bytes > 0);
+        assert!(lim.max_transitions > 0);
+        assert!(lim.max_effects_per_transition > 0);
+        assert!(lim.max_string_bytes > 0);
+        assert!(lim.max_insert_bytes > 0);
+        assert!(lim.max_templates > 0);
+    }
 }

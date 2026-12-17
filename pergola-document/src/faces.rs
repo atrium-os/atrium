@@ -15,6 +15,25 @@ pub struct Faces {
     library: Vec<std::sync::OnceLock<Option<Face>>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FaceSlot {
+    Pinned(usize),
+    Library(usize),
+}
+
+pub(crate) fn classify_face_index(
+    i: usize,
+    pinned_len: usize,
+    library_len: usize,
+) -> Option<FaceSlot> {
+    if i < pinned_len {
+        Some(FaceSlot::Pinned(i))
+    } else {
+        let id = i - pinned_len;
+        (id < library_len).then_some(FaceSlot::Library(id))
+    }
+}
+
 impl Faces {
     pub fn new(fonts: &FontSet) -> Self {
         Faces {
@@ -26,9 +45,9 @@ impl Faces {
     /// The face registered for `FontSet` index `i`, or past the set, for
     /// library face `i - set length`.
     pub fn get(&self, i: usize) -> Option<&Face> {
-        match i.checked_sub(self.pinned.len()) {
-            None => self.pinned.get(i),
-            Some(id) => self.library.get(id)?
+        match classify_face_index(i, self.pinned.len(), self.library.len())? {
+            FaceSlot::Pinned(p) => self.pinned.get(p),
+            FaceSlot::Library(id) => self.library.get(id)?
                 .get_or_init(|| atrium_fonts::Library::system().bytes(id).ok().map(|b| Face::from_static(b, 0)))
                 .as_ref(),
         }

@@ -9,3 +9,6 @@ description = "Runs the test CDM's scenario through hospes-cdm and prints the re
 hospes-proto = { path = "../hospes-proto", features = ["std"] }
 libc = "0.2"
 portcullis-ipc = { path = "../../portcullis/portcullis-ipc" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

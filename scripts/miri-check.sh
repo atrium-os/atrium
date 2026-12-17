@@ -156,7 +156,7 @@ cleanup_miri_tmp() {
 }
 trap cleanup_miri_tmp EXIT
 
-gate_begin miri 283
+gate_begin miri 289
 
 if [ "$LIST_ONLY" -eq 0 ]; then
     WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
@@ -1665,9 +1665,40 @@ run_miri_crate "atrium-trace" "$REPO_ROOT/atrium-trace/rust" "" \
     --lib -- \
     w24_tests
 
+# 284. hospes-cdm-check (-p hospes-cdm-check --bin hospes-cdm-check): overflow-safe take_slice, subsample/blob caps, and checked vector parsing (w25_tests).
+run_miri_crate "hospes-cdm-check" "$REPO_ROOT/hospes" "" \
+    -p hospes-cdm-check --bin hospes-cdm-check -- \
+    w25_tests
+
+# 285. atrium-test-client (--bin atrium-test-client): bounded socket path validation and finite positive rect/path param checks (w25_tests).
+run_miri_crate "atrium-test-client" "$REPO_ROOT/atrium-test-client" "" \
+    --bin atrium-test-client -- \
+    w25_tests
+
+# 286. tabellarius-macos (--bin tabellarius-macos): token validation, checked subscribe payload slicing, and checked wire caps (w25_tests).
+run_miri_crate "tabellarius-macos" "$REPO_ROOT/tabellarius-macos" "" \
+    --bin tabellarius-macos -- \
+    w25_tests
+
+# 287. navigator-backend (--lib): URL scheme length/allowlist cap and case-insensitive javascript/vbscript scheme blocking (w25_tests).
+run_miri_crate "navigator-backend" "$REPO_ROOT/navigator-backend" "" \
+    --lib -- \
+    w25_tests
+
+# 288. navigator-media (--lib): control-byte rejection, empty/slash net authority rejection, and http(s)-only scheme checks (w25_tests).
+run_miri_crate "navigator-media" "$REPO_ROOT/navigator-media" "" \
+    --lib -- \
+    w25_tests
+
+# 289. pergola-document (--lib): face index partitioning, saturating Skipped counters, and overflow-safe clip bounds (w25_tests).
+run_miri_crate "pergola-document" "$REPO_ROOT/pergola-document" "" \
+    --lib -- \
+    w25_tests
+
 # Note: `scrinium`, `officina-convert`, and `officina-text` are verified under Kani
 # (`scripts/kani-check.sh`); transitive `pathfinder_simd` currently blocks Miri
-# compilation on the pre-1.97 `nightly` toolchain.
+# compilation on the pre-1.97 `nightly` toolchain. `atrium-message-derive` (`proc-macro = true`)
+# is host-tested (`w25_tests`) since Miri and Kani do not execute proc-macro crate targets directly.
 
 validate_only_seen
 if [ "$LIST_ONLY" -eq 1 ]; then

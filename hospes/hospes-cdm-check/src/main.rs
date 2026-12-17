@@ -48,47 +48,103 @@ struct Vector {
     clear: Vec<u8>,
 }
 
+const MAX_VECTORS: usize = 1024;
+const MAX_SUBSAMPLES: usize = 1024;
+const MAX_VECTOR_BLOB: usize = 16 * 1024 * 1024;
+
+fn take_slice<'a>(v: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(n)?;
+    let s = v.get(*pos..end)?;
+    *pos = end;
+    Some(s)
+}
+
+fn checked_subsample_count(raw: u32) -> Option<usize> {
+    let n = usize::try_from(raw).ok()?;
+    (n <= MAX_SUBSAMPLES).then_some(n)
+}
+
+fn checked_blob_len(raw: u32) -> Option<usize> {
+    let n = usize::try_from(raw).ok()?;
+    (n <= MAX_VECTOR_BLOB).then_some(n)
+}
+
+fn read_u32_le(b: &[u8]) -> Option<u32> {
+    if b.len() < 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_i64_le(b: &[u8]) -> Option<i64> {
+    if b.len() < 8 {
+        return None;
+    }
+    Some(i64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
+
+fn parse_vectors_bytes(v: &[u8]) -> io::Result<Vec<Vector>> {
+    let bad = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let mut p = 0usize;
+    let mut out = Vec::new();
+    while p < v.len() {
+        if out.len() >= MAX_VECTORS {
+            return Err(bad("too many vectors"));
+        }
+        let Some(h) = take_slice(v, &mut p, 24) else {
+            break;
+        };
+        let (op, sch, ivn, expect) = (h[0], h[1] as u32, h[2] as usize, h[3] as u32);
+        let crypt = read_u32_le(&h[4..8]).ok_or_else(|| bad("vectors.bin header"))?;
+        let skip = read_u32_le(&h[8..12]).ok_or_else(|| bad("vectors.bin header"))?;
+        let ts = read_i64_le(&h[12..20]).ok_or_else(|| bad("vectors.bin header"))?;
+        let mut kid = h[20..24].to_vec();
+        kid.extend_from_slice(take_slice(v, &mut p, 12).ok_or_else(|| bad("vectors.bin truncated"))?);
+        let iv = take_slice(v, &mut p, ivn).ok_or_else(|| bad("vectors.bin truncated"))?.to_vec();
+        let ns_raw = read_u32_le(take_slice(v, &mut p, 4).ok_or_else(|| bad("vectors.bin truncated"))?)
+            .ok_or_else(|| bad("vectors.bin truncated"))?;
+        let ns = checked_subsample_count(ns_raw).ok_or_else(|| bad("subsample count exceeds cap"))?;
+        let mut subs = Vec::with_capacity(ns);
+        for _ in 0..ns {
+            let b = take_slice(v, &mut p, 8).ok_or_else(|| bad("vectors.bin truncated"))?;
+            let clear_bytes = read_u32_le(&b[..4]).ok_or_else(|| bad("vectors.bin subsample"))?;
+            let enc_bytes = read_u32_le(&b[4..8]).ok_or_else(|| bad("vectors.bin subsample"))?;
+            subs.push((clear_bytes, enc_bytes));
+        }
+        let data_raw = read_u32_le(take_slice(v, &mut p, 4).ok_or_else(|| bad("vectors.bin truncated"))?)
+            .ok_or_else(|| bad("vectors.bin truncated"))?;
+        let data_len = checked_blob_len(data_raw).ok_or_else(|| bad("vector data exceeds cap"))?;
+        let data = take_slice(v, &mut p, data_len).ok_or_else(|| bad("vectors.bin truncated"))?.to_vec();
+        let clear_raw = read_u32_le(take_slice(v, &mut p, 4).ok_or_else(|| bad("vectors.bin truncated"))?)
+            .ok_or_else(|| bad("vectors.bin truncated"))?;
+        let clear_len = checked_blob_len(clear_raw).ok_or_else(|| bad("vector clear exceeds cap"))?;
+        let clear = take_slice(v, &mut p, clear_len).ok_or_else(|| bad("vectors.bin truncated"))?.to_vec();
+        out.push(Vector {
+            op,
+            expect,
+            sample: Sample {
+                scheme: sch,
+                key_id: kid,
+                iv,
+                subsamples: subs,
+                crypt_byte_block: crypt,
+                skip_byte_block: skip,
+                timestamp: ts,
+                data,
+            },
+            clear,
+        });
+    }
+    Ok(out)
+}
+
 fn load_vectors(dir: &str) -> io::Result<(Vec<Vector>, Vec<u8>, Vec<u8>)> {
     let v = std::fs::read(format!("{dir}/vectors.bin"))?;
     let lic = std::fs::read(format!("{dir}/licence.json"))?;
     let lic1 = std::fs::read(format!("{dir}/licence-kid1.json"))?;
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "vectors.bin truncated");
-    let mut p = 0usize;
-    let mut take = |n: usize| -> io::Result<&[u8]> {
-        let s = v.get(p..p + n).ok_or_else(bad)?;
-        p += n;
-        Ok(s)
-    };
-    let mut out = Vec::new();
-    loop {
-        let h = match take(24) {
-            Ok(h) => h.to_vec(),
-            Err(_) => break,
-        };
-        let (op, sch, ivn, expect) = (h[0], h[1] as u32, h[2] as usize, h[3] as u32);
-        let crypt = u32::from_le_bytes(h[4..8].try_into().unwrap());
-        let skip = u32::from_le_bytes(h[8..12].try_into().unwrap());
-        let ts = i64::from_le_bytes(h[12..20].try_into().unwrap());
-        let mut kid = h[20..24].to_vec();
-        kid.extend_from_slice(take(12)?);
-        let iv = take(ivn)?.to_vec();
-        let ns = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
-        let mut subs = Vec::new();
-        for _ in 0..ns {
-            let b = take(8)?;
-            subs.push((u32::from_le_bytes(b[..4].try_into().unwrap()), u32::from_le_bytes(b[4..].try_into().unwrap())));
-        }
-        let n = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
-        let data = take(n)?.to_vec();
-        let n = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
-        let clear = take(n)?.to_vec();
-        out.push(Vector {
-            op,
-            expect,
-            sample: Sample { scheme: sch, key_id: kid, iv, subsamples: subs, crypt_byte_block: crypt, skip_byte_block: skip, timestamp: ts, data },
-            clear,
-        });
-    }
+    let out = parse_vectors_bytes(&v)?;
     Ok((out, lic, lic1))
 }
 
@@ -408,4 +464,108 @@ fn run(host: &str, lib: &str, vecdir: &str, store: Option<&str>, broker: bool) -
         let _ = std::fs::remove_dir_all(&store_dir);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod w25_tests {
+    use super::*;
+
+    #[test]
+    fn take_slice_guards_overflow_and_bounds() {
+        let buf = [10u8, 20, 30, 40];
+        let mut pos = usize::MAX;
+        assert_eq!(take_slice(&buf, &mut pos, 1), None);
+        assert_eq!(pos, usize::MAX);
+
+        pos = 1;
+        assert_eq!(take_slice(&buf, &mut pos, 2), Some(&[20u8, 30][..]));
+        assert_eq!(pos, 3);
+        assert_eq!(take_slice(&buf, &mut pos, 2), None);
+        assert_eq!(pos, 3);
+    }
+
+    #[test]
+    fn checked_counts_enforce_caps() {
+        assert_eq!(checked_subsample_count(MAX_SUBSAMPLES as u32), Some(MAX_SUBSAMPLES));
+        assert_eq!(checked_subsample_count((MAX_SUBSAMPLES as u32) + 1), None);
+        assert_eq!(checked_blob_len(MAX_VECTOR_BLOB as u32), Some(MAX_VECTOR_BLOB));
+        assert_eq!(checked_blob_len((MAX_VECTOR_BLOB as u32) + 1), None);
+    }
+
+    #[test]
+    fn parse_vectors_bytes_validates_and_rejects_oversized_counts() {
+        assert!(parse_vectors_bytes(&[]).unwrap().is_empty());
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[1, 1, 2, 0]);
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&42i64.to_le_bytes());
+        raw.extend_from_slice(&[0xaa; 16]);
+        raw.extend_from_slice(&[1, 2]);
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&4u32.to_le_bytes());
+        raw.extend_from_slice(&8u32.to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(&[9, 8]);
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(&[7, 6]);
+
+        let vecs = parse_vectors_bytes(&raw).unwrap();
+        assert_eq!(vecs.len(), 1);
+        assert_eq!(vecs[0].sample.subsamples, vec![(4, 8)]);
+        assert_eq!(vecs[0].clear, vec![7, 6]);
+
+        let mut bad = vec![0u8; 24 + 12];
+        bad.extend_from_slice(&((MAX_SUBSAMPLES as u32) + 1).to_le_bytes());
+        assert!(parse_vectors_bytes(&bad).is_err());
+
+        let pssh = clearkey_pssh();
+        assert_eq!(pssh[3] as usize, pssh.len());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn cdm_take_slice_never_panics_or_overflows() {
+        let buf: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let mut pos: usize = kani::any();
+        let n: usize = kani::any();
+        let start = pos;
+        if let Some(s) = take_slice(&buf[..len], &mut pos, n) {
+            assert!(s.len() == n);
+            assert!(start <= pos && pos <= len);
+            assert!(pos - start == n);
+        } else {
+            assert!(pos == start);
+        }
+    }
+
+    #[kani::proof]
+    fn cdm_checked_counts_enforce_caps() {
+        let raw: u32 = kani::any();
+        if let Some(n) = checked_subsample_count(raw) {
+            assert!(n <= MAX_SUBSAMPLES);
+        }
+        if let Some(n) = checked_blob_len(raw) {
+            assert!(n <= MAX_VECTOR_BLOB);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn cdm_fnv_deterministic_and_non_panicking() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let h1 = fnv(&buf[..len]);
+        let h2 = fnv(&buf[..len]);
+        assert!(h1 == h2);
+        assert!(fnv(&[]) == 0xcbf29ce484222325);
+    }
 }

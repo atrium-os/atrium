@@ -187,19 +187,17 @@ fn handle_connection(stream: UnixStream, ctx: Ctx) {
                 // Payload: [u8 app_id_len | app_id | purpose].
                 // app_id_len = 0 when the caller isn't a
                 // sandboxed app (e.g. the `insula` CLI).
-                if msg.payload.is_empty() {
+                let Some((app_bytes, purpose_bytes)) = parse_subscribe_payload(&msg.payload) else {
                     continue;
-                }
-                let alen = msg.payload[0] as usize;
-                if msg.payload.len() < 1 + alen {
-                    continue;
-                }
-                let reported_app_id: Option<String> =
-                    std::str::from_utf8(&msg.payload[1..1 + alen])
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string());
-                let purpose = match std::str::from_utf8(&msg.payload[1 + alen..]) {
+                };
+                let reported_app_id: Option<String> = match app_bytes {
+                    Some(b) => match std::str::from_utf8(b) {
+                        Ok(s) => Some(s.to_string()),
+                        Err(_) => continue,
+                    },
+                    None => None,
+                };
+                let purpose = match std::str::from_utf8(purpose_bytes) {
                     Ok(s) => s.to_string(),
                     Err(_) => continue,
                 };
@@ -247,8 +245,11 @@ fn handle_connection(stream: UnixStream, ctx: Ctx) {
                 }
 
                 // Wire: [u8 key_id_len | key_id UTF-8 | 32B pubkey]
+                let Ok(key_id_len) = u8::try_from(key_id.len()) else {
+                    continue;
+                };
                 let mut out = Vec::with_capacity(1 + key_id.len() + 32);
-                out.push(key_id.len() as u8);
+                out.push(key_id_len);
                 out.extend_from_slice(key_id.as_bytes());
                 out.extend_from_slice(&pubkey);
                 let _ = conn.send_message(
@@ -259,6 +260,9 @@ fn handle_connection(stream: UnixStream, ctx: Ctx) {
                 );
             }
             OP_UNSUBSCRIBE_REQUEST => {
+                if !validate_token_bytes(&msg.payload) {
+                    continue;
+                }
                 let key_id = match std::str::from_utf8(&msg.payload) {
                     Ok(s) => s.to_string(),
                     Err(_) => continue,
@@ -297,11 +301,18 @@ fn handle_connection(stream: UnixStream, ctx: Ctx) {
                         .collect()
                 };
                 // Wire: [u16 n LE | for each: u8 id_len | id | 32B pk]
-                let mut out = Vec::with_capacity(2 + entries.len() * (1 + 16 + 32));
-                let n: u16 = entries.len().try_into().unwrap_or(u16::MAX);
+                let count = entries.len().min(u16::MAX as usize);
+                let Some(cap) = checked_list_wire_cap(count) else {
+                    continue;
+                };
+                let mut out = Vec::with_capacity(cap);
+                let n: u16 = count as u16;
                 out.extend_from_slice(&n.to_le_bytes());
-                for (id, pk) in entries.iter().take(n as usize) {
-                    out.push(id.len() as u8);
+                for (id, pk) in entries.iter().take(count) {
+                    let Ok(id_len) = u8::try_from(id.len()) else {
+                        continue;
+                    };
+                    out.push(id_len);
                     out.extend_from_slice(id.as_bytes());
                     out.extend_from_slice(pk);
                 }
@@ -317,12 +328,16 @@ fn handle_connection(stream: UnixStream, ctx: Ctx) {
                 let next = ctx.queue.lock().unwrap().pop_front();
                 let out: Vec<u8> = match next {
                     Some(push) => {
+                        let Ok(id_len) = u8::try_from(push.key_id.len()) else {
+                            continue;
+                        };
+                        let Some(cap) = checked_push_wire_cap(push.key_id.len(), push.blob.len()) else {
+                            continue;
+                        };
                         // [0 | u8 id_len | key_id | u64 ts LE | blob]
-                        let mut v = Vec::with_capacity(
-                            1 + 1 + push.key_id.len() + 8 + push.blob.len(),
-                        );
+                        let mut v = Vec::with_capacity(cap);
                         v.push(0u8); // status: a push follows
-                        v.push(push.key_id.len() as u8);
+                        v.push(id_len);
                         v.extend_from_slice(push.key_id.as_bytes());
                         v.extend_from_slice(&push.ts.to_le_bytes());
                         v.extend_from_slice(&push.blob);
@@ -385,4 +400,177 @@ Environment:
 Substore is XChaCha20-Poly1305-encrypted at rest under a per-
 installation master key; subscriptions survive daemon restart."
     );
+}
+
+fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn contains_dot_dot(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'.' && bytes[i + 1] == b'.' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn validate_token_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 255 {
+        return false;
+    }
+    if bytes_equal(bytes, b"master") || contains_dot_dot(bytes) {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == 0x7f || b == b'\\' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_subscribe_payload(payload: &[u8]) -> Option<(Option<&[u8]>, &[u8])> {
+    if payload.is_empty() {
+        return None;
+    }
+    let alen = payload[0] as usize;
+    let end = 1usize.checked_add(alen)?;
+    let app_bytes = payload.get(1..end)?;
+    let purpose = &payload[end..];
+    if alen > 0 && !validate_token_bytes(app_bytes) {
+        return None;
+    }
+    if !validate_token_bytes(purpose) {
+        return None;
+    }
+    let app = if alen > 0 { Some(app_bytes) } else { None };
+    Some((app, purpose))
+}
+
+fn checked_list_wire_cap(count: usize) -> Option<usize> {
+    if count > u16::MAX as usize {
+        return None;
+    }
+    count.checked_mul(49)?.checked_add(2)
+}
+
+fn checked_push_wire_cap(id_len: usize, blob_len: usize) -> Option<usize> {
+    if id_len > 255 {
+        return None;
+    }
+    10usize.checked_add(id_len)?.checked_add(blob_len)
+}
+
+#[cfg(test)]
+mod w25_tests {
+    use super::*;
+
+    #[test]
+    fn validate_token_bytes_rejects_reserved_traversal_and_control() {
+        assert!(!validate_token_bytes(b""));
+        assert!(!validate_token_bytes(b"master"));
+        assert!(!validate_token_bytes(b"a..b"));
+        assert!(!validate_token_bytes(b"bad\0id"));
+        assert!(!validate_token_bytes(b"a\\b"));
+        assert!(!validate_token_bytes(&[b'a'; 256]));
+        assert!(validate_token_bytes(b"com.example.mail"));
+    }
+
+    #[test]
+    fn parse_subscribe_payload_validates_bounds_and_tokens() {
+        assert_eq!(parse_subscribe_payload(&[]), None);
+        assert_eq!(parse_subscribe_payload(&[5, b'a', b'b']), None);
+        assert_eq!(parse_subscribe_payload(&[0]), None);
+        assert_eq!(
+            parse_subscribe_payload(&[0, b'p', b'u', b's', b'h']),
+            Some((None, &b"push"[..]))
+        );
+        assert_eq!(
+            parse_subscribe_payload(&[3, b'a', b'p', b'p', b'm', b'a', b'i', b'l']),
+            Some((Some(&b"app"[..]), &b"mail"[..]))
+        );
+        assert_eq!(
+            parse_subscribe_payload(&[6, b'm', b'a', b's', b't', b'e', b'r', b'x']),
+            None
+        );
+    }
+
+    #[test]
+    fn checked_wire_caps_guard_overflow() {
+        assert_eq!(checked_list_wire_cap(0), Some(2));
+        assert_eq!(checked_list_wire_cap(u16::MAX as usize), Some(2 + 49 * (u16::MAX as usize)));
+        assert_eq!(checked_list_wire_cap((u16::MAX as usize) + 1), None);
+        assert_eq!(checked_push_wire_cap(16, 100), Some(126));
+        assert_eq!(checked_push_wire_cap(256, 0), None);
+        assert_eq!(checked_push_wire_cap(10, usize::MAX), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn tabellarius_validate_token_bytes_rejects_reserved_and_ctrl() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        let slice = &raw[..len];
+        if validate_token_bytes(slice) {
+            assert!(!slice.is_empty() && slice.len() <= 255);
+            assert!(!bytes_equal(slice, b"master"));
+            let mut i = 0usize;
+            while i < len {
+                assert!(slice[i] >= 0x20 && slice[i] != 0x7f && slice[i] != b'\\');
+                i += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn tabellarius_parse_subscribe_payload_never_panics() {
+        let raw: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Some((app, purpose)) = parse_subscribe_payload(&raw[..len]) {
+            assert!(!purpose.is_empty());
+            match app {
+                Some(a) => assert!(1 + a.len() + purpose.len() == len),
+                None => assert!(1 + purpose.len() == len),
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn tabellarius_checked_wire_caps_overflow_safe() {
+        let count: usize = kani::any();
+        if let Some(cap) = checked_list_wire_cap(count) {
+            assert!(count <= u16::MAX as usize);
+            assert!(cap >= 2);
+        }
+        let id_len: usize = kani::any();
+        let blob_len: usize = kani::any();
+        if let Some(cap) = checked_push_wire_cap(id_len, blob_len) {
+            assert!(id_len <= 255);
+            assert!(cap >= 10 && cap >= blob_len);
+        }
+    }
 }
