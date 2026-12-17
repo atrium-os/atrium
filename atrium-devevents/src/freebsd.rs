@@ -129,6 +129,9 @@ fn parse(bytes: &[u8]) -> Event {
                 };
             }
         }
+        if let Some(ev) = crate::acpi::AcpiEvent::parse_devd_line(&s) {
+            return Event::Acpi(ev);
+        }
     }
     Event::Other { raw: s }
 }
@@ -136,6 +139,7 @@ fn parse(bytes: &[u8]) -> Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AcpiEvent;
 
     #[test]
     fn parse_create() {
@@ -162,5 +166,11 @@ mod tests {
             Event::Other { raw } => assert!(raw.starts_with('+')),
             _ => panic!("expected Other, got {m:?}"),
         }
+    }
+
+    #[test]
+    fn parse_acpi() {
+        let m = parse(b"!system=ACPI subsystem=Lid type=\\_SB_.LID_ notify=0x00\0");
+        assert_eq!(m, Event::Acpi(AcpiEvent::Lid { open: false }));
     }
 }

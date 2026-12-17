@@ -37,7 +37,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Level for a stream held silent (seat switch), in dB.
@@ -1482,7 +1482,7 @@ fn try_acquire_gamemode_slot(counter: &Arc<AtomicUsize>) -> Option<GameModeConnS
 /// Serve `_moderamen` on `audio-gamemode/` (`docs/spec/game-mode.md` §5, §11).
 /// Strictly peer-UID gated; every lease is scoped to both socket `EOF` and a
 /// `5–10 s` TTL. Never touches `/dev/dsp` or OSS fragments.
-fn serve_gamemode(mut c: UnixStream, state: Shared, cfg: Arc<Config>) {
+fn serve_gamemode(mut c: UnixStream, state: Shared, gm_cv: Arc<Condvar>, cfg: Arc<Config>) {
     let uid = match lyra_protocol::peer::peer_uid(c.as_raw_fd()) {
         Ok(u) => u,
         Err(_) => return,
@@ -1512,6 +1512,9 @@ fn serve_gamemode(mut c: UnixStream, state: Shared, cfg: Arc<Config>) {
             .lock()
             .unwrap()
             .handle_gamemode_req(conn_id, req, Instant::now());
+        if matches!(reply, Reply::LeaseOk { .. }) {
+            gm_cv.notify_one();
+        }
         if send_msg(&mut c, &reply).is_err() {
             break;
         }
@@ -1694,22 +1697,57 @@ pub fn run(cfg: Config) -> io::Error {
         gamemode_leases: HashMap::new(),
     }));
     let cfg = Arc::new(cfg);
+    let gm_cv = Arc::new(Condvar::new());
     {
         let sweep_state = state.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(500));
+        let sweep_cv = gm_cv.clone();
+        std::thread::spawn(move || {
             let mut st = sweep_state.lock().unwrap();
-            let now = Instant::now();
-            if st.prune_expired_gamemode(now) {
-                st.apply_gamemode_streams(now);
+            loop {
+                let now = Instant::now();
+                if st.prune_expired_gamemode(now) {
+                    st.apply_gamemode_streams(now);
+                }
+                let next_expiry = st.gamemode_leases.values().map(|h| h.expires_at).min();
+                st = match next_expiry {
+                    None => sweep_cv.wait(st).unwrap(),
+                    Some(exp) => {
+                        let wait = exp.saturating_duration_since(Instant::now());
+                        if wait.is_zero() {
+                            st
+                        } else {
+                            sweep_cv.wait_timeout(st, wait).unwrap().0
+                        }
+                    }
+                };
             }
         });
     }
     if cfg.seat {
         let (state, path) = (state.clone(), cfg.seat_path.clone());
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(200));
-            apply_seat(&state, &path);
+        std::thread::spawn(move || {
+            #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+            let mut watcher: Option<portcullis_peer::seat::SeatWatch> = None;
+            loop {
+                #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                match watcher.as_mut() {
+                    Some(w) => w.refresh(),
+                    None => watcher = portcullis_peer::seat::SeatWatch::new(&path).ok(),
+                }
+                apply_seat(&state, &path);
+                #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+                {
+                    if let Some(ref mut w) = watcher {
+                        if w.wait(None).is_err() {
+                            watcher = None;
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+                #[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
+                std::thread::sleep(Duration::from_millis(200));
+            }
         });
     }
     for (path, caps) in &cfg.listeners {
@@ -1725,12 +1763,12 @@ pub fn run(cfg: Config) -> io::Error {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
         }
         eprintln!("choragusd: apps at {path} (allows {:?})", crate::app::cap_names(*caps));
-        let (state, cfg, caps) = (state.clone(), cfg.clone(), *caps);
+        let (state, cfg, gm_cv, caps) = (state.clone(), cfg.clone(), gm_cv.clone(), *caps);
         let gm_conns = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             for app in listener.incoming() {
                 let Ok(mut app) = app else { continue };
-                let (state, cfg) = (state.clone(), cfg.clone());
+                let (state, cfg, gm_cv) = (state.clone(), cfg.clone(), gm_cv.clone());
                 if caps == CAP_ATTRIBUTION {
                     std::thread::spawn(move || serve_attribution(app, state, cfg));
                 } else if caps == CAP_GAMEMODE {
@@ -1746,7 +1784,7 @@ pub fn run(cfg: Config) -> io::Error {
                     };
                     std::thread::spawn(move || {
                         let _slot = slot;
-                        serve_gamemode(app, state, cfg);
+                        serve_gamemode(app, state, gm_cv, cfg);
                     });
                 } else if caps == CAP_CONTROL {
                     std::thread::spawn(move || serve_control(app, state, cfg, caps));

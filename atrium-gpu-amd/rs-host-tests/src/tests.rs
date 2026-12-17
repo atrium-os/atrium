@@ -975,3 +975,36 @@ fn game_mode_vram_evict_atomicity_and_cdevpriv_lease_drop() {
     });
     assert_eq!((dropped.workload_mask, dropped.soft_min_mhz, dropped.allow_gfxoff), (0x01, 400, 1));
 }
+
+#[test]
+fn silicon_power_plan_clamps_downward_and_debounces_caps() {
+    use crate::power::{cap_change, plan, Idle, Limits, Profile};
+
+    let lim = Limits { cap_min_w: 120, cap_default_w: 300, gfx_max_mhz: 3000 };
+
+    // Powersave: 70% soft-max ceiling, PowerSaving profile, Idle::Allowed.
+    let ps = plan(0, 0, &lim);
+    assert_eq!(ps.cap_w, 300);
+    assert_eq!(ps.gfx_soft_max_mhz, 2100);
+    assert_eq!(ps.idle, Idle::Allowed);
+    assert_eq!(ps.profile, Profile::PowerSaving);
+
+    // Balanced with tight grant: clamped to [cap_min_w, cap_default_w].
+    let bal_tight = plan(5, 80, &lim);
+    assert_eq!(bal_tight.cap_w, 120);
+    assert_eq!(bal_tight.gfx_soft_max_mhz, 3000);
+    assert_eq!(bal_tight.profile, Profile::Default);
+
+    // Never raises above firmware default even on huge grant or performance posture.
+    let perf_over = plan(10, 500, &lim);
+    assert_eq!(perf_over.cap_w, 300);
+    assert_eq!(perf_over.gfx_soft_max_mhz, 3000);
+    assert_eq!(perf_over.idle, Idle::HeldWhileQueued);
+    assert_eq!(perf_over.profile, Profile::Active3dCompute);
+
+    // Hysteresis: < 5 W or < 1000 ms is debounced, except restoring cap_default_w.
+    assert!(!cap_change(250, 247, 5_000, &lim));
+    assert!(!cap_change(250, 200, 500, &lim));
+    assert!(cap_change(250, 200, 1_000, &lim));
+    assert!(cap_change(250, 300, 10, &lim));
+}

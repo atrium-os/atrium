@@ -63,6 +63,8 @@ mod tests {
         assert!(allowed(0x0C03, None), "Reset");
         assert!(allowed(0x200B, rtk), "LE Set Scan Parameters");
         assert!(allowed(0x2027, rtk), "LE Add Device To Resolving List");
+        assert!(allowed(0x0803, rtk), "Sniff Mode");
+        assert!(allowed(0x0804, rtk), "Exit Sniff Mode");
         assert!(!allowed(0xFC01, rtk), "vendor");
         assert!(!allowed(0xFC4F, rtk), "vendor");
         assert!(!allowed(0x1804, rtk), "SSP debug mode");

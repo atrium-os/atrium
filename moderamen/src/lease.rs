@@ -104,6 +104,19 @@ impl LeaseCoordinator {
         self.active.as_ref()
     }
 
+    /// Earliest instant at which an active lease timer (heartbeat timeout,
+    /// focus-loss debounce, or downstream TTL refresh) is next due.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let a = self.active.as_ref()?;
+        let hb = a.last_heartbeat + self.config.heartbeat_timeout;
+        let rf = a.last_downstream_refresh + self.config.downstream_refresh;
+        let mut min_dl = hb.min(rf);
+        if let Some(lost) = a.focus_lost_since {
+            min_dl = min_dl.min(lost + self.config.focus_debounce);
+        }
+        Some(min_dl)
+    }
+
     /// Update the active lease's Curia notification & shaping settings so
     /// periodic `tick()` refreshes carry the same policy.
     pub fn set_active_user_config(
@@ -376,6 +389,60 @@ mod tests {
         assert_eq!(dropped.lease_id, 42);
         assert!(coord.active().is_none(), "active lease must be cleared");
         assert!(!coord.status_snapshot().active);
+    }
+
+    #[test]
+    fn next_deadline_tracks_heartbeat_refresh_and_focus_debounce() {
+        let reg = AppRegistry::parse("50010 alice org.atrium.game\n");
+        let snap = SystemSnapshot {
+            instances: vec![JailInstanceInfo {
+                uid: 50_010,
+                owner: "alice".into(),
+                app_id: "org.atrium.game".into(),
+                persona: None,
+                jail_name: "app-org-atrium-game".into(),
+                jail_gen: 101,
+                worker_jails: vec![],
+                tier_s1: false,
+                batch_worker: false,
+                interactive_realtime: true,
+            }],
+        };
+        let peer = WmPeer {
+            uid: 50_001,
+            owner: "alice".into(),
+            app_id: FORUM_WM_APP_ID.into(),
+        };
+        let req = WmLeaseRequest {
+            lease_id: 7,
+            focused_uid: 50_010,
+            surface_id: 3,
+            output_id: 1,
+            profile: LeaseProfile::InteractiveRealtime,
+            target_period_us: 8_333,
+            activated_by: ActivationSource::Auto,
+        };
+        let mut coord = LeaseCoordinator::new(LeaseConfig::default());
+        assert_eq!(coord.next_deadline(), None);
+        let t0 = Instant::now();
+        coord
+            .acquire(t0, 1, &peer, &req, &snap, &[], &[], &reg, SeatState::ActiveUnlocked)
+            .unwrap();
+        let expected_refresh = t0 + LeaseConfig::default().downstream_refresh;
+        let expected_hb = t0 + LeaseConfig::default().heartbeat_timeout;
+        assert_eq!(coord.next_deadline(), Some(expected_refresh.min(expected_hb)));
+
+        coord
+            .focus_lost(t0 + Duration::from_millis(100), 1, 7, SeatState::ActiveUnlocked)
+            .unwrap();
+        let expected_focus = t0 + Duration::from_millis(100) + LeaseConfig::default().focus_debounce;
+        assert_eq!(
+            coord.next_deadline(),
+            Some(expected_refresh.min(expected_hb).min(expected_focus))
+        );
+
+        assert!(coord.revoke(1, 7).is_some());
+        assert_eq!(coord.next_deadline(), None);
     }
 }
 

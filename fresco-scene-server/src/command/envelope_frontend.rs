@@ -2131,8 +2131,7 @@ impl EnvelopeFrontend {
         let p: WmSetRenderingPayload = decode(&msg.payload)
             .map_err(|_| DispatchError::BadPayload)?;
         let mut comp = self.compositor.lock().unwrap();
-        if let Some(w) = comp.windows.get_mut(&(p.surface_id as u16)) {
-            w.rendering = p.rendering;
+        if comp.set_rendering(p.surface_id as u16, p.rendering) {
             Ok(Vec::new())
         } else {
             Err(DispatchError::UnknownWindow)

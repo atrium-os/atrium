@@ -2285,6 +2285,8 @@ amd_display_energy_demand_mw(void *arg, int posture __unused)
 {
 	struct atrium_amd_softc *sc = arg;
 
+	if (amd_is_si(sc))
+		return (0);
 	return (amd_mmio_read32(sc, regDISP_POWER_DEMAND_MW));
 }
 
@@ -2293,6 +2295,8 @@ amd_display_energy_actuate(void *arg, uint64_t mw, int posture)
 {
 	struct atrium_amd_softc *sc = arg;
 
+	if (amd_is_si(sc))
+		return;
 	/*
 	 * Posture set-point (the display maps it to the PSR idle-frame
 	 * threshold), then the granted power budget — which still forces PSR
@@ -2756,10 +2760,40 @@ atrium_display_detach(device_t dev)
 	return (0);
 }
 
+static int
+atrium_display_suspend(device_t dev)
+{
+	struct atrium_amd_softc *sc = device_get_softc(device_get_parent(dev));
+	struct display_output *o;
+	uint32_t n;
+
+	amd_display_reset_prepare(sc);
+	mtx_lock(&sc->lock);
+	for (n = 0; n < DISPLAY_NOUT; n++) {
+		o = display_out(sc, n);
+		o_wr(o, HPD(o, regHPD0_DC_HPD_INT_CONTROL), DCN_HPD_INT_ACK);
+	}
+	mtx_unlock(&sc->lock);
+	for (n = 0; n < DISPLAY_NOUT; n++)
+		taskqueue_drain(taskqueue_thread, &display_out(sc, n)->fence_task);
+	return (0);
+}
+
+static int
+atrium_display_resume(device_t dev)
+{
+	struct atrium_amd_softc *sc = device_get_softc(device_get_parent(dev));
+
+	amd_display_reset_restore(sc);
+	return (0);
+}
+
 static device_method_t atrium_display_methods[] = {
 	DEVMETHOD(device_probe,		atrium_display_probe),
 	DEVMETHOD(device_attach,	atrium_display_attach),
 	DEVMETHOD(device_detach,	atrium_display_detach),
+	DEVMETHOD(device_suspend,	atrium_display_suspend),
+	DEVMETHOD(device_resume,	atrium_display_resume),
 	DEVMETHOD_END
 };
 

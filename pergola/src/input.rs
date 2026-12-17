@@ -65,6 +65,7 @@ pub fn translate(ev: &fresco_client::Event) -> Option<Event> {
         // input system — the embedder handles them at the loop level.
         fresco_client::Event::Resized { .. }
         | fresco_client::Event::FocusChanged { .. }
+        | fresco_client::Event::VisibilityChanged { .. }
         | fresco_client::Event::CloseRequested { .. }
         // Window lifecycle (create/destroy) is a WM concern, not app input.
         | fresco_client::Event::WindowCreated { .. }

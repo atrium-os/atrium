@@ -106,9 +106,8 @@ fn main() -> ExitCode {
     reminders.attach_shared(&shared);
     {
         let shared_sweep = shared.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            shared_sweep.sweep_expired(std::time::Instant::now());
+        std::thread::spawn(move || {
+            shared_sweep.run_expiry_sweeper();
         });
     }
     for stream in listener.incoming() {

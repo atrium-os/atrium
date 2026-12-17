@@ -550,7 +550,7 @@ fn e2e_live_moderamend_all_subsystems_eof_and_heartbeat_hang_recovery() {
                                 fre_st.lock().unwrap().frescod_vram_evictions += 1;
                                 let _ = write_frame(&mut s, &FrescodReply::VramEvicted { freed_bytes: 0, evicted_bos: 0, suspended_queues: 0 });
                             }
-                            Ok(Some(FrescodRequest::QueryActivity)) => {}
+                            Ok(Some(FrescodRequest::QueryActivity | FrescodRequest::SetDisplayBlank { .. } | FrescodRequest::QueryIdleMs)) => {}
                             Ok(None) => {
                                 let mut g = fre_st.lock().unwrap();
                                 g.frescod_keep_screen_on.clear();
@@ -1214,7 +1214,7 @@ keep_responsive = true
                             fre_st.lock().unwrap().frescod_vram_evictions += 1;
                             let _ = write_frame(&mut s, &FrescodReply::VramEvicted { freed_bytes: 1024, evicted_bos: 1, suspended_queues: 0 });
                         }
-                        Ok(Some(FrescodRequest::QueryActivity)) => {}
+                        Ok(Some(FrescodRequest::QueryActivity | FrescodRequest::SetDisplayBlank { .. } | FrescodRequest::QueryIdleMs)) => {}
                         Ok(None) | Err(_) => break,
                     }
                 }

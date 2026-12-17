@@ -327,6 +327,10 @@ pub enum FrescodRequest {
         max_priority: u32,
         target_bytes: u64,
     },
+    SetDisplayBlank {
+        blank: bool,
+    },
+    QueryIdleMs,
 }
 
 /// Read-only per-window activity entry in `FrescodReply::Activity`.
@@ -363,6 +367,13 @@ pub enum FrescodReply {
         freed_bytes: u64,
         evicted_bos: u32,
         suspended_queues: u32,
+    },
+    DisplayBlankOk {
+        blank: bool,
+    },
+    IdleMs {
+        idle_ms: u64,
+        blanked: bool,
     },
     Denied {
         reason: String,

@@ -273,6 +273,11 @@ pub mod control {
     /// on a press in another app (opening-links.md §5,
     /// `activation::op::RAISE`).
     pub const EV_WINDOW_ACTIVATE:        u16 = 0x0590;
+    /// `WindowVisibilityChangedEvent`, to the window's owner: whether the
+    /// window is currently visible on screen (`false` when fully occluded via
+    /// `OP_WM_SET_RENDERING` or hidden behind the lock screen; `true` when
+    /// exposed again).
+    pub const EV_WINDOW_VISIBILITY_CHANGED: u16 = 0x0591;
     /// `AppearancePayload`, to every client: the system appearance
     /// changed (light/dark). Redraw in it.
     pub const EV_APPEARANCE_CHANGED:     u16 = 0x058a;
@@ -1585,6 +1590,15 @@ pub struct WindowFocusChangedEvent {
     pub gained:    bool,
     /// What moved it (`focus_cause::*`).
     pub cause:     u8,
+}
+
+/// `EV_WINDOW_VISIBILITY_CHANGED` — whether `window_id` is currently
+/// visible on screen (`false` when occluded by the WM or hidden behind
+/// the lock screen; `true` when exposed again).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowVisibilityChangedEvent {
+    pub window_id: u32,
+    pub visible:   bool,
 }
 
 /// `EV_WINDOW_CLOSE_REQUESTED` — user clicked the X (or equivalent
@@ -3214,6 +3228,16 @@ mod tests {
     }
 
     #[test]
+    fn window_visibility_changed_roundtrip() {
+        for visible in [false, true] {
+            let e = WindowVisibilityChangedEvent { window_id: 7, visible };
+            let bytes = encode(&e).expect("encode");
+            let back: WindowVisibilityChangedEvent = decode(&bytes).expect("decode");
+            assert_eq!(back, e);
+        }
+    }
+
+    #[test]
     fn roundtrip_window_close_requested_event() {
         let e = WindowCloseRequestedEvent { window_id: 7 };
         let (n, _, _) = roundtrip!(WindowCloseRequestedEvent, e);
@@ -3402,6 +3426,7 @@ mod tests {
             control::EV_WINDOW_DESTROYED,
             control::EV_WINDOW_MIN_SIZE,
             control::EV_WINDOW_ACTIVATE,
+            control::EV_WINDOW_VISIBILITY_CHANGED,
             control::EV_WINDOW_FILLS_DROPPED,
             control::EV_BUDGET_REFUSED,
             control::EV_WINDOW_EMBED_TOKEN,

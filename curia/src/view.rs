@@ -24,6 +24,11 @@ use vinculum_control::Prompt;
 use crate::devices::{self, DevPage, Group, Row};
 use crate::display::{self as disp, DispPage, Place};
 use crate::game_mode::{with_game_mode, AppGameModePolicy, GameModePage};
+use crate::power::{
+    with_power, PostureChoice, PowerAction, PowerPage, DIM_PCT_PRESETS, DIM_PRESETS,
+    DISPLAY_OFF_PRESETS, LOCK_PRESETS, NORMAL_PCT_PRESETS, SUSPEND_PRESETS, u64_preset_options,
+    u8_preset_options,
+};
 use crate::sound::{self as snd, SoundPage};
 use crate::network::{headline, manual_fields, name, security_label, Check, NetPage, EAP_METHODS, MAC_POLICIES};
 use atrium_netconf::Target;
@@ -44,6 +49,7 @@ pub enum Which {
     Network,
     Bluetooth,
     Display,
+    Power,
     Sound,
     GameMode,
     Devices,
@@ -57,10 +63,11 @@ pub enum Which {
 
 impl Which {
     /// Every settings category in sidebar order.
-    pub const ALL: [Which; 12] = [
+    pub const ALL: [Which; 13] = [
         Which::Network,
         Which::Bluetooth,
         Which::Display,
+        Which::Power,
         Which::Sound,
         Which::GameMode,
         Which::Devices,
@@ -78,6 +85,7 @@ impl Which {
             Which::Network => "Network",
             Which::Bluetooth => "Bluetooth",
             Which::Display => "Display",
+            Which::Power => "Power",
             Which::Sound => "Sound",
             Which::GameMode => "Game Mode",
             Which::Devices => "Devices",
@@ -96,6 +104,7 @@ impl Which {
             Which::Network => ph::WIFI_HIGH,
             Which::Bluetooth => ph::BLUETOOTH,
             Which::Display => ph::MONITOR,
+            Which::Power => ph::LIGHTNING,
             Which::Sound => ph::SPEAKER_HIGH,
             Which::GameMode => ph::GAME_CONTROLLER,
             Which::Devices => ph::DEVICES,
@@ -124,6 +133,7 @@ pub fn palette_entries() -> Vec<PaletteEntry<CuriaCmd>> {
         PaletteEntry::new("Network — Wi-Fi, Ethernet, IP & DNS", CuriaCmd::Page(Which::Network)).category("Settings"),
         PaletteEntry::new("Bluetooth — Devices & Pairing", CuriaCmd::Page(Which::Bluetooth)).category("Settings"),
         PaletteEntry::new("Display — Appearance, Text Size & Monitors", CuriaCmd::Page(Which::Display)).category("Settings"),
+        PaletteEntry::new("Power — Battery, Posture, Idle & Sleep", CuriaCmd::Page(Which::Power)).category("Settings"),
         PaletteEntry::new("Sound — Volume, Outputs & App Levels", CuriaCmd::Page(Which::Sound)).category("Settings"),
         PaletteEntry::new("Game Mode — Fullscreen Priority, Notifications & HUD", CuriaCmd::Page(Which::GameMode)).category("Settings"),
         PaletteEntry::new("Devices — Hardware & Secure Boot", CuriaCmd::Page(Which::Devices)).category("Settings"),
@@ -164,6 +174,8 @@ pub struct CuriaView {
     pub fde_pin: Mutable<TextEdit>,
     pub disp: Mutable<DispPage>,
     pub disp_scroll: Mutable<ScrollState>,
+    pub power: Mutable<PowerPage>,
+    pub power_scroll: Mutable<ScrollState>,
     pub sound: Mutable<SoundPage>,
     pub sound_scroll: Mutable<ScrollState>,
     pub game_mode: Mutable<GameModePage>,
@@ -273,6 +285,7 @@ impl CuriaView {
             }),
             Which::Bluetooth => with_bt(&self.bt, BtPage::refresh),
             Which::Display => with_disp(&self.disp, |d| d.wants.push(crate::display::Want::Refresh)),
+            Which::Power => with_power(&self.power, PowerPage::refresh),
             Which::Sound => {}
             Which::GameMode => with_game_mode(&self.game_mode, GameModePage::refresh),
             Which::Devices => {
@@ -366,6 +379,14 @@ impl CuriaView {
                     (msg.clone(), *err)
                 } else {
                     (format!("moderamen · {}", gm.summary()), false)
+                }
+            }
+            Which::Power => {
+                let pw = self.power.get_cloned();
+                if let Some((err, msg)) = &pw.status_note {
+                    (msg.clone(), *err)
+                } else {
+                    (format!("moderamen · {}", pw.summary()), false)
                 }
             }
             Which::Devices => {
@@ -708,6 +729,7 @@ impl View for CuriaView {
             Which::Network => self.network(ctx, x0, pw, body_y, y_end),
             Which::Bluetooth => self.bluetooth(ctx, x0, pw, body_y, y_end),
             Which::Display => self.display(ctx, x0, pw, body_y, y_end),
+            Which::Power => self.power(ctx, x0, pw, body_y, y_end),
             Which::Sound => self.sound(ctx, x0, pw, body_y, y_end),
             Which::GameMode => self.game_mode(ctx, x0, pw, body_y, y_end),
             Which::Devices => self.devices(ctx, x0, pw, body_y, y_end),
@@ -2082,6 +2104,246 @@ impl CuriaView {
             .backdrop(t.bg_canvas())
             .emit(ctx);
     }
+
+    /// Power, battery, posture, idle timeout, and sleep page (`moderamend-power.sock`).
+    fn power(&self, ctx: &mut Ctx, x0: f32, pw: f32, y0: f32, y_end: f32) {
+        let p = self.power.get_cloned();
+        let snap = p.snapshot.clone();
+        let to = snap.timeouts;
+        let t = ctx.theme;
+        let mut y = y0 + em(18.0);
+        text(ctx, x0, y + em(12.0), "Power", type_size::MD, Weight::Semibold, t.text_primary());
+        y += em(28.0);
+        text(
+            ctx,
+            x0,
+            y + em(10.0),
+            "Manage performance posture, idle dim/lock timers, D3 lock display-off grace, and sleep.",
+            type_size::SM,
+            Weight::Regular,
+            t.text_secondary(),
+        );
+        y += em(28.0);
+
+        let top = y;
+        let pg = self.power.clone();
+        let content = pergola::view::Draw(move |ctx: &mut Ctx| {
+            let t = ctx.theme;
+            let g = ctx.push(Node::stack(pergola::geom::Axis::Vertical, Rect::new(0.0, 0.0, pw, 0.0), 0.0));
+            ctx.set_flex(g, FlexStyle { free: true, ..FlexStyle::default() });
+            let pad = em(16.0);
+            let mut y = em(2.0);
+
+            // Live power & thermal status card.
+            let status_h = em(68.0);
+            card(ctx, 0.0, y, pw, status_h);
+            let glyph = if snap.battery_charging {
+                ph::BATTERY_CHARGING
+            } else if snap.on_ac && snap.battery_percent.is_none() {
+                ph::PLUGS_CONNECTED
+            } else {
+                ph::LIGHTNING
+            };
+            let glyph_col = if snap.thermal_critical {
+                t.warning_fg()
+            } else if p.available {
+                t.accent_fg()
+            } else {
+                t.text_secondary()
+            };
+            icon(ctx, pad, y + (status_h - 20.0) / 2.0, glyph, 20.0, glyph_col);
+            let title = if !p.available {
+                "Power daemon standing by".to_string()
+            } else {
+                p.summary()
+            };
+            let mut sub_parts = Vec::new();
+            if p.available {
+                sub_parts.push(if snap.lid_open { "Lid open" } else { "Lid closed" }.to_string());
+                if snap.external_displays > 0 {
+                    sub_parts.push(format!("{} external display(s)", snap.external_displays));
+                }
+                if snap.thermal_critical {
+                    sub_parts.push("Thermal limit active".to_string());
+                }
+                if snap.active_inhibitors > 0 {
+                    let kind = if snap.blank_inhibited {
+                        "blanking & sleep inhibited"
+                    } else if snap.sleep_inhibited {
+                        "sleep inhibited"
+                    } else {
+                        "active"
+                    };
+                    sub_parts.push(format!("{} inhibitor(s): {kind}", snap.active_inhibitors));
+                }
+            } else {
+                sub_parts.push("Waiting for moderamend-power.sock inside session jail".to_string());
+            }
+            text(ctx, pad + em(36.0), y + em(24.0), &title, type_size::MD, Weight::Medium, t.text_primary());
+            text(ctx, pad + em(36.0), y + em(44.0), &sub_parts.join(" · "), type_size::SM, Weight::Regular, t.text_secondary());
+            let ref_lab = if p.busy { "Working…" } else { "Refresh" };
+            let ref_w = width(ref_lab, type_size::SM, Weight::Medium) + em(24.0);
+            let pg_ref = pg.clone();
+            button(
+                ctx,
+                pw - pad - ref_w,
+                y + (status_h - em(30.0)) / 2.0,
+                ref_lab,
+                Look::Secondary,
+                !p.busy,
+                move || with_power(&pg_ref, PowerPage::refresh),
+            );
+            y += status_h + em(14.0);
+
+            // Performance Posture card.
+            let pos_h = em(82.0);
+            card(ctx, 0.0, y, pw, pos_h);
+            text(ctx, pad, y + em(20.0), "Performance posture", type_size::SM, Weight::Medium, t.text_primary());
+            text(
+                ctx,
+                pad,
+                y + em(36.0),
+                "Auto adapts between battery and AC; manual locks scheduler energy posture.",
+                type_size::XS,
+                Weight::Regular,
+                t.text_secondary(),
+            );
+            let posture_labels: Vec<String> = PostureChoice::ALL
+                .iter()
+                .map(|c| c.label().to_string())
+                .collect();
+            let pg_pos = pg.clone();
+            segmented_row(
+                ctx,
+                pad,
+                y + em(44.0),
+                pw - 2.0 * pad,
+                posture_labels,
+                snap.posture.index(),
+                move |idx| {
+                    if let Some(&choice) = PostureChoice::ALL.get(idx) {
+                        with_power(&pg_pos, |m| m.set_posture(choice));
+                    }
+                },
+            );
+            y += pos_h + em(14.0);
+
+            // Helper for a timeout card row.
+            let row_h = em(42.0);
+            let draw_timeout_section = |ctx: &mut Ctx, start_y: f32, header: &str, rows: [(&str, (&'static str, &[(&'static str, u64)], u64, Box<dyn Fn(u64) + 'static>)); 4]| -> f32 {
+                let mut cur_y = start_y;
+                text(ctx, 0.0, cur_y + em(10.0), header, type_size::SM, Weight::Semibold, t.text_secondary());
+                cur_y += em(24.0);
+                let ch = em(12.0) + row_h * 4.0;
+                card(ctx, 0.0, cur_y, pw, ch);
+                let mut ry = cur_y + em(8.0);
+                for (i, (label, (_, presets, val, on_pick))) in rows.into_iter().enumerate() {
+                    if i > 0 {
+                        rect(ctx, pad, ry - em(2.0), pw - 2.0 * pad, stroke::DEFAULT, t.border_default(), 0.0);
+                    }
+                    text(ctx, pad, ry + em(20.0), label, type_size::SM, Weight::Regular, t.text_primary());
+                    let (opts, vals, idx) = u64_preset_options(presets, val);
+                    let seg_w = (pw * 0.56).min(em(360.0));
+                    segmented_row(ctx, pw - pad - seg_w, ry + em(4.0), seg_w, opts, idx, move |sel| {
+                        if let Some(&chosen) = vals.get(sel) {
+                            on_pick(chosen);
+                        }
+                    });
+                    ry += row_h;
+                }
+                cur_y + ch + em(14.0)
+            };
+
+            let pg_b1 = pg.clone();
+            let pg_b2 = pg.clone();
+            let pg_b3 = pg.clone();
+            let pg_b4 = pg.clone();
+            y = draw_timeout_section(
+                ctx,
+                y,
+                "On Battery",
+                [
+                    ("Dim display after", ("bat_dim", &DIM_PRESETS, to.bat_dim_secs, Box::new(move |v| with_power(&pg_b1, |m| { let mut nt = m.snapshot.timeouts; nt.bat_dim_secs = v; m.update_timeouts(nt); })))),
+                    ("Lock screen after", ("bat_lock", &LOCK_PRESETS, to.bat_lock_secs, Box::new(move |v| with_power(&pg_b2, |m| { let mut nt = m.snapshot.timeouts; nt.bat_lock_secs = v; m.update_timeouts(nt); })))),
+                    ("Display off while locked", ("bat_off", &DISPLAY_OFF_PRESETS, to.bat_lock_display_off_secs, Box::new(move |v| with_power(&pg_b3, |m| { let mut nt = m.snapshot.timeouts; nt.bat_lock_display_off_secs = v; m.update_timeouts(nt); })))),
+                    ("Sleep when idle", ("bat_sus", &SUSPEND_PRESETS, to.bat_suspend_secs, Box::new(move |v| with_power(&pg_b4, |m| { let mut nt = m.snapshot.timeouts; nt.bat_suspend_secs = v; m.update_timeouts(nt); })))),
+                ],
+            );
+
+            let pg_a1 = pg.clone();
+            let pg_a2 = pg.clone();
+            let pg_a3 = pg.clone();
+            let pg_a4 = pg.clone();
+            y = draw_timeout_section(
+                ctx,
+                y,
+                "On AC Power",
+                [
+                    ("Dim display after", ("ac_dim", &DIM_PRESETS, to.ac_dim_secs, Box::new(move |v| with_power(&pg_a1, |m| { let mut nt = m.snapshot.timeouts; nt.ac_dim_secs = v; m.update_timeouts(nt); })))),
+                    ("Lock screen after", ("ac_lock", &LOCK_PRESETS, to.ac_lock_secs, Box::new(move |v| with_power(&pg_a2, |m| { let mut nt = m.snapshot.timeouts; nt.ac_lock_secs = v; m.update_timeouts(nt); })))),
+                    ("Display off while locked", ("ac_off", &DISPLAY_OFF_PRESETS, to.ac_lock_display_off_secs, Box::new(move |v| with_power(&pg_a3, |m| { let mut nt = m.snapshot.timeouts; nt.ac_lock_display_off_secs = v; m.update_timeouts(nt); })))),
+                    ("Sleep when idle", ("ac_sus", &SUSPEND_PRESETS, to.ac_suspend_secs, Box::new(move |v| with_power(&pg_a4, |m| { let mut nt = m.snapshot.timeouts; nt.ac_suspend_secs = v; m.update_timeouts(nt); })))),
+                ],
+            );
+
+            // Brightness targets & immediate power actions card.
+            let act_h = em(148.0);
+            card(ctx, 0.0, y, pw, act_h);
+            let mut cy = y + em(10.0);
+            let seg_w = (pw * 0.45).min(em(280.0));
+            text(ctx, pad, cy + em(20.0), "Dimmed brightness", type_size::SM, Weight::Regular, t.text_primary());
+            let (d_opts, d_vals, d_idx) = u8_preset_options(&DIM_PCT_PRESETS, to.dim_backlight_percent);
+            let pg_dim = pg.clone();
+            segmented_row(ctx, pw - pad - seg_w, cy + em(4.0), seg_w, d_opts, d_idx, move |sel| {
+                if let Some(&chosen) = d_vals.get(sel) {
+                    with_power(&pg_dim, |m| {
+                        let mut nt = m.snapshot.timeouts;
+                        nt.dim_backlight_percent = chosen;
+                        m.update_timeouts(nt);
+                    });
+                }
+            });
+            cy += row_h;
+            rect(ctx, pad, cy - em(2.0), pw - 2.0 * pad, stroke::DEFAULT, t.border_default(), 0.0);
+            text(ctx, pad, cy + em(20.0), "Normal brightness", type_size::SM, Weight::Regular, t.text_primary());
+            let (n_opts, n_vals, n_idx) = u8_preset_options(&NORMAL_PCT_PRESETS, to.normal_backlight_percent);
+            let pg_norm = pg.clone();
+            segmented_row(ctx, pw - pad - seg_w, cy + em(4.0), seg_w, n_opts, n_idx, move |sel| {
+                if let Some(&chosen) = n_vals.get(sel) {
+                    with_power(&pg_norm, |m| {
+                        let mut nt = m.snapshot.timeouts;
+                        nt.normal_backlight_percent = chosen;
+                        m.update_timeouts(nt);
+                    });
+                }
+            });
+            cy += row_h + em(4.0);
+            rect(ctx, pad, cy - em(2.0), pw - 2.0 * pad, stroke::DEFAULT, t.border_default(), 0.0);
+            text(ctx, pad, cy + em(22.0), "Session power actions", type_size::SM, Weight::Regular, t.text_primary());
+            let sleep_lab = "Sleep";
+            let lock_lab = "Lock screen";
+            let sw = width(sleep_lab, type_size::SM, Weight::Medium) + em(22.0);
+            let lw = width(lock_lab, type_size::SM, Weight::Medium) + em(22.0);
+            let pg_lock = pg.clone();
+            let pg_slp = pg.clone();
+            button(ctx, pw - pad - sw - lw - em(8.0), cy + em(6.0), lock_lab, Look::Secondary, !p.busy, move || {
+                with_power(&pg_lock, |m| m.request_action(PowerAction::Lock));
+            });
+            button(ctx, pw - pad - sw, cy + em(6.0), sleep_lab, Look::Secondary, !p.busy, move || {
+                with_power(&pg_slp, |m| m.request_action(PowerAction::Suspend));
+            });
+            y += act_h + em(12.0);
+
+            if let Some(Node::Stack { rect, .. }) = ctx.tree.get_mut(g) {
+                rect.size.h = y;
+            }
+            ctx.pop();
+        });
+        ScrollView::new(self.power_scroll.clone(), Rect::new(x0, top, pw, (y_end - top - em(8.0)).max(em(60.0))), content)
+            .key(97)
+            .backdrop(t.bg_canvas())
+            .emit(ctx);
+    }
 }
 
 pub fn with_apps(page: &Mutable<AppsPage>, f: impl FnOnce(&mut AppsPage)) {
@@ -2946,6 +3208,8 @@ mod tests {
             fde_pin: Mutable::new(TextEdit::new("").secret(true)),
             disp: Mutable::new(DispPage::default()),
             disp_scroll: Mutable::new(Default::default()),
+            power: Mutable::new(Default::default()),
+            power_scroll: Mutable::new(Default::default()),
             sound: Mutable::new(SoundPage::default()),
             sound_scroll: Mutable::new(Default::default()),
             game_mode: Mutable::new(GameModePage::new()),
@@ -3038,7 +3302,7 @@ mod tests {
         p.apply(Got::Status(Some(Status { link: Link::Wifi, online: Online::Unknown, metered: false, bars: Some(3), ssid: Some(b"home".to_vec()), portal: None })));
         let page = m!(p.clone());
         let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: m!(Default::default()), updates_scroll: m!(Default::default()), workspaces: m!(Default::default()), workspace_scroll: m!(Default::default()), which: m!(Which::Network), page: page.clone(), devs: m!(DevPage::default()), dev_scroll: m!(Default::default()), secure_boot: m!(Default::default()), sb_confirm: m!(Default::default()), gpu_trial: m!(Default::default()), security_keys: m!(Default::default()), sk_name: m!(Default::default()), fde: m!(Default::default()), fde_pin: m!(TextEdit::new("").secret(true)), disp: m!(DispPage::default()), disp_scroll: m!(Default::default()), sound: m!(SoundPage::default()), sound_scroll: m!(Default::default()), game_mode: m!(GameModePage::new()), game_mode_scroll: m!(Default::default()), apps: m!(AppsPage::default()), apps_scroll: m!(Default::default()), bt: m!(BtPage::default()), bt_scroll: m!(Default::default()), bt_code: m!(Default::default()), persona_field: m!(Default::default()), persona_scroll: m!(Default::default()), net_fields: std::array::from_fn(|_| m!(Default::default())), net_scroll: m!(Default::default()), cred, size: m!((960.0, 720.0)), printers: m!(Default::default()), printers_scroll: m!(Default::default()), printer_fields: std::array::from_fn(|_| m!(Default::default())), vpn: m!(Default::default()), vpn_scroll: m!(Default::default()), vpn_fields: std::array::from_fn(|_| m!(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())), palette: CommandPaletteState::with_dirty(dirty.clone()) };
+        let v = CuriaView { updates: m!(Default::default()), updates_scroll: m!(Default::default()), workspaces: m!(Default::default()), workspace_scroll: m!(Default::default()), which: m!(Which::Network), page: page.clone(), devs: m!(DevPage::default()), dev_scroll: m!(Default::default()), secure_boot: m!(Default::default()), sb_confirm: m!(Default::default()), gpu_trial: m!(Default::default()), security_keys: m!(Default::default()), sk_name: m!(Default::default()), fde: m!(Default::default()), fde_pin: m!(TextEdit::new("").secret(true)), disp: m!(DispPage::default()), disp_scroll: m!(Default::default()), power: m!(Default::default()), power_scroll: m!(Default::default()), sound: m!(SoundPage::default()), sound_scroll: m!(Default::default()), game_mode: m!(GameModePage::new()), game_mode_scroll: m!(Default::default()), apps: m!(AppsPage::default()), apps_scroll: m!(Default::default()), bt: m!(BtPage::default()), bt_scroll: m!(Default::default()), bt_code: m!(Default::default()), persona_field: m!(Default::default()), persona_scroll: m!(Default::default()), net_fields: std::array::from_fn(|_| m!(Default::default())), net_scroll: m!(Default::default()), cred, size: m!((960.0, 720.0)), printers: m!(Default::default()), printers_scroll: m!(Default::default()), printer_fields: std::array::from_fn(|_| m!(Default::default())), vpn: m!(Default::default()), vpn_scroll: m!(Default::default()), vpn_fields: std::array::from_fn(|_| m!(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())), palette: CommandPaletteState::with_dirty(dirty.clone()) };
         let mut app = pergola::App::new_with_flag(v, dirty.clone());
         let mut s = Model::default();
         let labels = |s: &Model| s.0.values().filter_map(|v| v.0.clone()).filter(|t| t.ends_with(" details")).collect::<Vec<_>>();
@@ -3295,6 +3559,8 @@ mod tests {
             fde_pin: m!(TextEdit::new("").secret(true)),
             disp: m!(DispPage::default()),
             disp_scroll: m!(Default::default()),
+            power: m!(Default::default()),
+            power_scroll: m!(Default::default()),
             sound: m!(SoundPage::default()),
             sound_scroll: m!(Default::default()),
             game_mode: m!(GameModePage::new()),
@@ -3615,5 +3881,47 @@ mod tests {
                 }]
             );
         });
+    }
+
+    #[test]
+    fn power_page_renders_distinct_icons_d3_presets_and_single_cta_budget() {
+        let mut seen_icons = std::collections::BTreeSet::new();
+        for &w in &Which::ALL {
+            assert!(seen_icons.insert(w.icon()), "duplicate sidebar icon on {:?}", w);
+        }
+        assert_eq!(seen_icons.len(), Which::ALL.len());
+
+        let v = make_view(Which::Power);
+        with_power(&v.power, |p| {
+            p.apply(crate::power::PowerGot::Status(Ok(crate::power::PowerSnapshot {
+                on_ac: false,
+                battery_percent: Some(68),
+                battery_charging: false,
+                ..Default::default()
+            })));
+        });
+        let all = texts(&v);
+        assert!(all.iter().any(|s| s == "Power"));
+        assert!(all.iter().any(|s| s == "Performance posture"));
+        assert!(all.iter().any(|s| s == "Display off while locked"));
+        assert!(all.iter().any(|s| s == "15 s"));
+        assert!(all.iter().any(|s| s == "30 s"));
+
+        for theme in [Semantic::LIGHT, Semantic::DARK] {
+            let (tree, _) = pergola::view::render(&v, theme);
+            let af = theme.accent_fill();
+            let ctas = tree
+                .iter()
+                .filter(|(_, n)| {
+                    matches!(
+                        n,
+                        Node::Rect { rect, fill, .. }
+                            if *fill == af && rect.w() >= 20.0 && rect.h() >= 16.0
+                    )
+                })
+                .count();
+            assert!(ctas <= 1, "at most 1 accent_fill CTA allowed (got {ctas})");
+            assert!(tree.len() < 600, "Power scene ops {} >= 600", tree.len());
+        }
     }
 }

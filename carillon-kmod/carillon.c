@@ -79,6 +79,7 @@ struct carillon_softc {
 	struct mtx	lock;
 	uint32_t	db_seq;	   /* doorbell arrivals (monotonic) */
 	uint64_t	irq_count; /* diagnostics */
+	int		suspended;
 
 	struct cdev	*cdev;
 };
@@ -384,14 +385,44 @@ carillon_detach(device_t dev)
 	return (0);
 }
 
+static int
+carillon_suspend(device_t dev)
+{
+	struct carillon_softc *sc = device_get_softc(dev);
+
+	mtx_lock(&sc->lock);
+	sc->suspended = 1;
+	mtx_unlock(&sc->lock);
+	carillon_reg_write(sc, CARILLON_REG_INTMASK, 0);
+	(void)carillon_reg_read(sc, CARILLON_REG_INTSTATUS);
+	pci_disable_busmaster(dev);
+	return (0);
+}
+
+static int
+carillon_resume(device_t dev)
+{
+	struct carillon_softc *sc = device_get_softc(dev);
+
+	pci_enable_busmaster(dev);
+	mtx_lock(&sc->lock);
+	sc->suspended = 0;
+	wakeup(&sc->db_seq);
+	mtx_unlock(&sc->lock);
+	carillon_reg_write(sc, CARILLON_REG_INTMASK, 0xffffffffu);
+	return (0);
+}
+
 /* ----------------------------------------------------------------------- */
 /* Driver glue                                                              */
 /* ----------------------------------------------------------------------- */
 
 static device_method_t carillon_methods[] = {
-	DEVMETHOD(device_probe,  carillon_probe),
-	DEVMETHOD(device_attach, carillon_attach),
-	DEVMETHOD(device_detach, carillon_detach),
+	DEVMETHOD(device_probe,   carillon_probe),
+	DEVMETHOD(device_attach,  carillon_attach),
+	DEVMETHOD(device_detach,  carillon_detach),
+	DEVMETHOD(device_suspend, carillon_suspend),
+	DEVMETHOD(device_resume,  carillon_resume),
 	DEVMETHOD_END
 };
 

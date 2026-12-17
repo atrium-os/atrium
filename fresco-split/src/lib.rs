@@ -184,6 +184,9 @@ pub enum Msg {
     /// Focus gained or lost.
     /// `cause`: what moved it (`fresco_protocol::focus_cause`, 0..=4).
     Focus { window: u32, gained: bool, cause: u8 },
+    /// Whether `window` is currently visible on screen (not occluded by the WM
+    /// and not hidden behind the lock screen).
+    Visibility { window: u32, visible: bool },
     /// The user asked to close the window.
     CloseRequested { window: u32 },
     /// The window's latest frame was not drawn: its raster cost estimate,
@@ -332,6 +335,7 @@ mod kind {
     pub const CLOSE: u32 = 0x105;
     pub const SCALE: u32 = 0x106;
     pub const RASTER_REFUSED: u32 = 0x107;
+    pub const VISIBILITY: u32 = 0x108;
     pub const KEY: u32 = 0x110;
     pub const MOTION: u32 = 0x111;
     pub const BUTTON: u32 = 0x112;
@@ -454,6 +458,7 @@ impl Msg {
             | Msg::FrameDone { window, .. }
             | Msg::Geometry { window, .. }
             | Msg::Focus { window, .. }
+            | Msg::Visibility { window, .. }
             | Msg::CloseRequested { window }
             | Msg::RasterRefused { window, .. }
             | Msg::Scale { window, .. }
@@ -578,6 +583,11 @@ impl Msg {
                 let mut r = Rec::new(FOCUS, *window);
                 r.put(2, *gained as u32);
                 r.put(3, *cause as u32);
+                r
+            }
+            Msg::Visibility { window, visible } => {
+                let mut r = Rec::new(VISIBILITY, *window);
+                r.put(2, *visible as u32);
                 r
             }
             Msg::CloseRequested { window } => Rec::new(CLOSE, *window),
@@ -937,7 +947,7 @@ impl Msg {
             GEOMETRY | MOTION => (2, false),
             SCROLL => (3, false),
             MAGNIFY => (4, false),
-            SLOTS | FRAME_DONE => (1, false),
+            SLOTS | FRAME_DONE | VISIBILITY => (1, false),
             FOCUS | RASTER_REFUSED => (2, false),
             SCALE => (3, false), // scale, width, height
             KEY => (4, false), // usage, pressed, modifiers, repeat
@@ -1066,6 +1076,10 @@ impl Msg {
                 window,
                 gained: flag(r.get(2))?,
                 cause: if r.get(3) <= FOCUS_CAUSE_MAX { r.get(3) as u8 } else { return Err(Refused("focus cause")) },
+            },
+            VISIBILITY => Msg::Visibility {
+                window,
+                visible: flag(r.get(2))?,
             },
             CLOSE => Msg::CloseRequested { window },
             RASTER_REFUSED => Msg::RasterRefused { window, cost_mops: r.get(2), limit_mops: r.get(3) },

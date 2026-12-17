@@ -205,6 +205,48 @@ pub unsafe extern "C" fn atrium_gpu_power_adaptive_step(
     unsafe { *out = res };
 }
 
+/// Map `posture` (0..=10) and federation `grant_w` (0 = uncapped) into
+/// clamped controller levers inside `limits`. Returns 0 on success, -1 on null.
+///
+/// # Safety
+/// `limits` must point to a readable `power::Limits` and `out` to a writable
+/// `power::Levers`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atrium_gpu_power_plan(
+    posture: u32,
+    grant_w: u32,
+    limits: *const power::Limits,
+    out: *mut power::Levers,
+) -> i32 {
+    if limits.is_null() || out.is_null() {
+        return -1;
+    }
+    // SAFETY: caller guarantees `limits` is valid for reads and `out` for writes.
+    let lev = power::plan(posture, grant_w, unsafe { &*limits });
+    // SAFETY: `out` is valid and non-null per the guard above.
+    unsafe { *out = lev };
+    0
+}
+
+/// Return 1 if the power cap should change from `cur` to `want` given
+/// `since_last_ms` and `limits`, or 0 otherwise (including null `limits`).
+///
+/// # Safety
+/// `limits` must point to a readable `power::Limits`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atrium_gpu_power_cap_change(
+    cur: u32,
+    want: u32,
+    since_last_ms: u64,
+    limits: *const power::Limits,
+) -> i32 {
+    if limits.is_null() {
+        return 0;
+    }
+    // SAFETY: caller guarantees `limits` is valid for reads.
+    power::cap_change(cur, want, since_last_ms, unsafe { &*limits }) as i32
+}
+
 /// The RS64 program start address (`ucode_start_addr`, 64-bit) of a PFP, ME
 /// or MEC image (`gfx_firmware_header_v2_0`). 0 ok, -1 refused.
 ///

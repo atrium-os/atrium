@@ -70,6 +70,8 @@
 #include <vm/vnode_pager.h>
 #include <sys/sf_buf.h>
 #include <sys/kdb.h>
+#include <sys/eventhandler.h>
+#include <sys/power.h>
 
 #include "tessera/btree.h"
 #include "tessera/codec.h"
@@ -1552,6 +1554,15 @@ static unsigned long tessera_stat_flush_retry_armed = 0;
 SYSCTL_ULONG(_kern_tessera, OID_AUTO, flush_retry_armed, CTLFLAG_RD,
     &tessera_stat_flush_retry_armed, 0,
     "retries armed for a flush that could not drain everything");
+static uint64_t tessera_stat_suspend_count = 0;
+SYSCTL_U64(_kern_tessera, OID_AUTO, suspend_count, CTLFLAG_RD,
+    &tessera_stat_suspend_count, 0,
+    "number of VFS suspend quiesce transitions");
+static uint64_t tessera_stat_suspend_cas_purges = 0;
+SYSCTL_U64(_kern_tessera, OID_AUTO, suspend_cas_purges, CTLFLAG_RD,
+    &tessera_stat_suspend_cas_purges, 0,
+    "decrypted CAS read-cache purges triggered by system suspend");
+static eventhandler_tag tessera_power_suspend_tag;
 static int tessera_legacy_orphan_sweep = 2;
 SYSCTL_INT(_kern_tessera, OID_AUTO, legacy_orphan_sweep, CTLFLAG_RWTUN,
     &tessera_legacy_orphan_sweep, 0,
@@ -2551,6 +2562,7 @@ static void tessera_fs_dirty_content_drop(struct tessera_mount *tmp_,
     uint32_t inode_no);
 struct tessera_cas_cache;
 static void tessera_cas_cache_init (struct tessera_cas_cache *c);
+static void tessera_cas_cache_purge(struct tessera_cas_cache *c);
 static void tessera_cas_cache_drain(struct tessera_cas_cache *c);
 static void tessera_cas_loc_insert (struct tessera_cas_cache *c,
     const tessera_hash_t hash, const uint8_t pack_id[16],
@@ -3980,6 +3992,7 @@ static void tessera_fs_flush_gate_enter(struct tessera_mount *tmp_);
 static void tessera_fs_flush_gate_exit(struct tessera_mount *tmp_);
 static void tessera_fs_journal_log_callout(void *ctx);
 static void tessera_fs_journal_log_task(void *ctx, int pending);
+static void tessera_fs_journal_log_arm_locked(struct tessera_mount *tmp_);
 static int tessera_replay_dirent_record(struct tessera_mount *tmp_,
     const tessera_record_header_t *hdr, const uint8_t *body);
 static struct tessera_dirent_log_entry *tessera_dirent_log_entry_clone(
@@ -4343,6 +4356,7 @@ struct tessera_mount {
 	int                       sb_dirty;
 	int                       flush_co_init;     /* callout initialised */
 	int                       flush_unmounting;  /* don't rearm callout */
+	int                       suspending;        /* MNT_SUSPEND quiesce active */
 	struct callout            flush_co;
 	struct task               flush_task;
 	/* Dedicated single-thread flush queue. The async pressure flushes
@@ -9226,21 +9240,16 @@ tessera_mountfs(struct vnode *devvp, struct mount *mp, uint64_t requested_gen,
 	 * via vfs_busyfs. */
 	tessera_singleton_mount = tmp_;
 
-	/* v2.6 Phase B.2: arm the journal-log group-commit callout once
-	 * mount is ready. Replay above may have populated the in-memory
-	 * log + journal_pending; the first callout drains them so even
-	 * if the user never fsyncs, those records become durable on the
-	 * journal again (idempotent). */
-	{
-		int t_ms = tessera_journal_log_interval_ms;
-		if (t_ms < 10) t_ms = 10;
-		/* Don't arm on a read-only mount: the callout drains the dirent
-		 * log to the on-disk journal (writes), and a ro mount holds no
-		 * write access. The ro->rw upgrade arms it. */
-		if (tmp_->journal_log_co_init && tmp_->journal != NULL && !ronly)
-			callout_reset(&tmp_->journal_log_co,
-			    (hz * t_ms) / 1000,
-			    tessera_fs_journal_log_callout, tmp_);
+	/* v2.6 Phase B.2: arm the journal-log group-commit callout only when
+	 * replay populated pending records or jname_backlog (otherwise stay
+	 * idle until the first mutation). */
+	if (tmp_->flush_mtx_init && !ronly) {
+		mtx_lock(&tmp_->flush_mtx);
+		if (tmp_->journal_pending_count > 0 ||
+		    tmp_->journal_pending_inode_count > 0 ||
+		    !LIST_EMPTY(&tmp_->jname_backlog))
+			tessera_fs_journal_log_arm_locked(tmp_);
+		mtx_unlock(&tmp_->flush_mtx);
 	}
 
 	/* C2/C3 — seed multi_extent_pack_count from the registry, then
@@ -9486,16 +9495,16 @@ tessera_mount_impl(struct mount *mp)
 				mp->mnt_flag &= ~MNT_RDONLY;
 				MNT_IUNLOCK(mp);
 				tessera_fs_legacy_sweep_kick(tmp_);
-				/* Arm the journal-log group-commit callout the ro
-				 * mount left unarmed, so dirent-op durability now
-				 * matches a from-the-start rw mount. */
-				if (tmp_->journal_log_co_init &&
-				    tmp_->journal != NULL) {
-					int t_ms = tessera_journal_log_interval_ms;
-					if (t_ms < 10) t_ms = 10;
-					callout_reset(&tmp_->journal_log_co,
-					    (hz * t_ms) / 1000,
-					    tessera_fs_journal_log_callout, tmp_);
+				/* Arm the journal-log group-commit callout if replay
+				 * left pending records or jname_backlog. */
+				if (tmp_->flush_mtx_init) {
+					mtx_lock(&tmp_->flush_mtx);
+					if (tmp_->journal_pending_count > 0 ||
+					    tmp_->journal_pending_inode_count > 0 ||
+					    !LIST_EMPTY(&tmp_->jname_backlog))
+						tessera_fs_journal_log_arm_locked(
+						    tmp_);
+					mtx_unlock(&tmp_->flush_mtx);
 				}
 			} else if (!tmp_->ronly && going_ro) {
 				/* rw -> ro (shutdown): flush and flip to read-only,
@@ -10521,6 +10530,66 @@ tessera_sync_impl(struct mount *mp, int waitfor)
 	 * and still get the synchronous flush. */
 	if (waitfor == MNT_LAZY)
 		return (0);
+	if (waitfor == MNT_SUSPEND) {
+		if (tmp_->flush_mtx_init) {
+			mtx_lock(&tmp_->flush_mtx);
+			tmp_->suspending = 1;
+			mtx_unlock(&tmp_->flush_mtx);
+		} else {
+			tmp_->suspending = 1;
+		}
+		if (tmp_->flush_co_init) {
+			callout_drain(&tmp_->flush_co);
+			if (tmp_->flush_tq != NULL)
+				taskqueue_drain(tmp_->flush_tq,
+				    &tmp_->flush_task);
+		}
+		if (tmp_->journal_log_co_init) {
+			callout_drain(&tmp_->journal_log_co);
+			if (tmp_->journal_tq != NULL)
+				taskqueue_drain(tmp_->journal_tq,
+				    &tmp_->journal_log_task);
+		}
+		if (tmp_->gc_tq_init && tmp_->gc_tq != NULL) {
+			tmp_->gc_abort = 1;
+			taskqueue_drain(tmp_->gc_tq, &tmp_->gc_task);
+		}
+		if (tmp_->repack_task_init && tmp_->repack_tq != NULL)
+			taskqueue_drain(tmp_->repack_tq, &tmp_->repack_task);
+		if (tmp_->dev_writable) {
+			tmp_->sb_dirty = 1;
+			int r = tessera_fs_flush(tmp_);
+			if (r != 0 || tmp_->commit_failed) {
+				if (tmp_->flush_mtx_init) {
+					mtx_lock(&tmp_->flush_mtx);
+					tmp_->suspending = 0;
+					mtx_unlock(&tmp_->flush_mtx);
+				} else {
+					tmp_->suspending = 0;
+				}
+				tmp_->gc_abort = 0;
+				return (EIO);
+			}
+			if (tmp_->journal != NULL) {
+				if (tmp_->seal != NULL)
+					tessera_fs_journal_rotate_sealed(tmp_);
+				else
+					(void)tessera_journal_checkpoint(
+					    tmp_->journal);
+			}
+			if (tmp_->devvp != NULL) {
+				vn_lock(tmp_->devvp, LK_EXCLUSIVE | LK_RETRY);
+				(void)VOP_FSYNC(tmp_->devvp, MNT_WAIT,
+				    curthread);
+				VOP_UNLOCK(tmp_->devvp);
+			}
+		}
+		/* Purge decrypted CAS cache entries before system sleep. */
+		tessera_cas_cache_purge(&tmp_->cas_cache);
+		atomic_add_64(&tessera_stat_suspend_count, 1);
+		atomic_add_64(&tessera_stat_suspend_cas_purges, 1);
+		return (0);
+	}
 	/* flush drains all coalesced content inside its gate; doing it here
 	 * too would publish outside the gate and race the commit. */
 	int r = tessera_fs_flush(tmp_);
@@ -10538,6 +10607,52 @@ tessera_sync_impl(struct mount *mp, int waitfor)
 	return (0);
 }
 
+static void
+tessera_susp_clean_impl(struct mount *mp)
+{
+	struct tessera_mount *tmp_ = VFSTOTESSERA(mp);
+	if (tmp_ == NULL)
+		return;
+	if (tmp_->flush_mtx_init) {
+		mtx_lock(&tmp_->flush_mtx);
+		tmp_->suspending = 0;
+		mtx_unlock(&tmp_->flush_mtx);
+	} else {
+		tmp_->suspending = 0;
+	}
+	tmp_->gc_abort = 0;
+}
+
+static struct vfsops tessera_vfsops;
+
+/* Purge decrypted CAS read caches on MNT_RDONLY mounts that suspend_all_fs skips. */
+static void
+tessera_power_suspend_cb(void *arg __unused, enum power_stype stype __unused)
+{
+	struct mount *mp, *nmp;
+
+	mtx_lock(&mountlist_mtx);
+	for (mp = TAILQ_FIRST(&mountlist); mp != NULL; mp = nmp) {
+		if (mp->mnt_op != &tessera_vfsops ||
+		    vfs_busy(mp, MBF_NOWAIT | MBF_MNTLSTLOCK) != 0) {
+			nmp = TAILQ_NEXT(mp, mnt_list);
+			continue;
+		}
+		if ((mp->mnt_flag & MNT_RDONLY) != 0) {
+			struct tessera_mount *tmp_ = VFSTOTESSERA(mp);
+			if (tmp_ != NULL) {
+				tessera_cas_cache_purge(&tmp_->cas_cache);
+				atomic_add_64(&tessera_stat_suspend_cas_purges,
+				    1);
+			}
+		}
+		mtx_lock(&mountlist_mtx);
+		nmp = TAILQ_NEXT(mp, mnt_list);
+		vfs_unbusy(mp);
+	}
+	mtx_unlock(&mountlist_mtx);
+}
+
 /* ── vfs_init / uninit ───────────────────────────────────────── */
 
 static int
@@ -10548,6 +10663,8 @@ tessera_init_impl(struct vfsconf *vfsp)
 	/* Sealed volumes need both; plain ones mount either way. */
 	(void)tessera_crypt_ocf_install();
 	(void)tessera_keyring_init();
+	tessera_power_suspend_tag = EVENTHANDLER_REGISTER(power_suspend,
+	    tessera_power_suspend_cb, NULL, EVENTHANDLER_PRI_ANY);
 	return (0);
 }
 
@@ -10555,6 +10672,11 @@ static int
 tessera_uninit_impl(struct vfsconf *vfsp)
 {
 	(void)vfsp;
+	if (tessera_power_suspend_tag != NULL) {
+		EVENTHANDLER_DEREGISTER(power_suspend,
+		    tessera_power_suspend_tag);
+		tessera_power_suspend_tag = NULL;
+	}
 	tessera_keyring_fini();
 	tessera_crypt_ocf_remove();
 	printf("tessera_fs: VFS unregistered\n");
@@ -10653,9 +10775,10 @@ static struct vfsops tessera_vfsops = {
 	.vfs_root    = tessera_root_impl,
 	.vfs_fhtovp  = tessera_fhtovp,
 	.vfs_statfs  = tessera_statfs_impl,
-	.vfs_init    = tessera_init_impl,
-	.vfs_uninit  = tessera_uninit_impl,
-	.vfs_sync    = tessera_sync_impl,
+	.vfs_init       = tessera_init_impl,
+	.vfs_uninit     = tessera_uninit_impl,
+	.vfs_sync       = tessera_sync_impl,
+	.vfs_susp_clean = tessera_susp_clean_impl,
 };
 
 /* ── vop ops on the synthesized root ─────────────────────────── */
@@ -14359,7 +14482,7 @@ static void
 tessera_fs_flush_callout(void *arg)
 {
 	struct tessera_mount *tmp_ = arg;
-	if (tmp_->flush_unmounting) return;
+	if (tmp_->flush_unmounting || tmp_->suspending) return;
 	(void)taskqueue_enqueue(tmp_->flush_tq, &tmp_->flush_task);
 }
 
@@ -14380,7 +14503,8 @@ tessera_fs_flush_sync_or_defer(struct tessera_mount *tmp_)
 		return;
 	}
 	tessera_stat_flush_stack_deferred++;
-	if (tmp_->flush_co_init && !tmp_->flush_unmounting)
+	if (tmp_->flush_co_init && !tmp_->flush_unmounting &&
+	    !tmp_->suspending)
 		(void)taskqueue_enqueue(tmp_->flush_tq, &tmp_->flush_task);
 }
 
@@ -14397,7 +14521,7 @@ tessera_fs_mark_dirty(struct tessera_mount *tmp_)
 	 * gives a throttle: the flush fires interval_sec after the FIRST
 	 * unflushed mutation. */
 	if (tmp_->flush_co_init && !tmp_->flush_unmounting &&
-	    !callout_pending(&tmp_->flush_co)) {
+	    !tmp_->suspending && !callout_pending(&tmp_->flush_co)) {
 		int t = tessera_flush_interval_sec;
 		if (t < 1) t = 1;
 		callout_reset(&tmp_->flush_co, hz * t,
@@ -14461,7 +14585,8 @@ tessera_fs_mark_dirty(struct tessera_mount *tmp_)
 	         (uint32_t)tessera_dirent_log_threshold ||
 	     tmp_->pending_manifest_bytes >=
 	         TESSERA_PENDING_MANIFEST_BYTES_MAX)) {
-		if (tmp_->flush_co_init && !tmp_->flush_unmounting)
+		if (tmp_->flush_co_init && !tmp_->flush_unmounting &&
+		    !tmp_->suspending)
 			(void)taskqueue_enqueue(tmp_->flush_tq,
 			    &tmp_->flush_task);
 		return;
@@ -14894,6 +15019,7 @@ tessera_fs_inode_put_impl(struct tessera_mount *tmp_, uint32_t inode_no,
 			LIST_INSERT_HEAD(&tmp_->journal_pending_inodes, jc,
 			    link);
 			tmp_->journal_pending_inode_count++;
+			tessera_fs_journal_log_arm_locked(tmp_);
 		}
 	}
 	mtx_unlock(&tmp_->flush_mtx);
@@ -14994,6 +15120,7 @@ tessera_fs_inode_delete(struct tessera_mount *tmp_, uint32_t inode_no)
 			LIST_INSERT_HEAD(&tmp_->journal_pending_inodes, jc,
 			    link);
 			tmp_->journal_pending_inode_count++;
+			tessera_fs_journal_log_arm_locked(tmp_);
 		}
 	}
 	mtx_unlock(&tmp_->flush_mtx);
@@ -16234,7 +16361,7 @@ tessera_cas_pack_drain_evicted(struct tessera_cas_pack_lru *evict_q)
 }
 
 static void
-tessera_cas_cache_drain(struct tessera_cas_cache *c)
+tessera_cas_cache_purge(struct tessera_cas_cache *c)
 {
 	struct tessera_cas_pack_lru evict_q = TAILQ_HEAD_INITIALIZER(evict_q);
 
@@ -16269,6 +16396,13 @@ tessera_cas_cache_drain(struct tessera_cas_cache *c)
 	c->pack_bytes = 0;
 	mtx_unlock(&c->mtx);
 	tessera_cas_pack_drain_evicted(&evict_q);
+}
+
+static void
+tessera_cas_cache_drain(struct tessera_cas_cache *c)
+{
+	if (!c->mtx_init) return;
+	tessera_cas_cache_purge(c);
 	mtx_destroy(&c->mtx);
 	c->mtx_init = 0;
 }
@@ -17865,23 +17999,31 @@ tessera_fs_dirty_content_drain_all_locked(struct tessera_mount *tmp_)
 	 * read-only-intent pattern the Tier-2/3 router and display use):
 	 * under a powersave posture the drain must not wake parked cores
 	 * for a deferrable batch job, so the pool derates toward the
-	 * serial floor. kern.sched.power_policy is Laminar's unified
-	 * 0..10 knob (0 = performance, 10 = max powersave); absence of
-	 * the sysctl (non-Laminar kernel) means no derating. Our own
+	 * serial floor. kern.sched.effective_power_policy (falling back to
+	 * kern.sched.power_policy) is Laminar's unified 0..10 knob
+	 * (0 = powersave, 5 = balanced, 10 = performance); absence of the
+	 * sysctl (non-Laminar kernel) means no derating. Our own
 	 * dc_prep_workers sysctl remains the ceiling. */
 	if (workers > 0) {
-		int posture = 0;
+		int posture = 5;
 		size_t plen = sizeof(posture);
-		if (kernel_sysctlbyname(curthread,
-		    "kern.sched.power_policy", &posture, &plen,
-		    NULL, 0, NULL, 0) == 0) {
-			/* 0-5 (performance..balanced): full pool — flush
-			 * bursts are short and race-to-idle wins there.
-			 * 6-7: halve. 8-10 (powersave): serial floor so
-			 * parked cores stay dark. */
-			if (posture >= 8)
+		int rc_pol = kernel_sysctlbyname(curthread,
+		    "kern.sched.effective_power_policy", &posture, &plen,
+		    NULL, 0, NULL, 0);
+		if (rc_pol != 0) {
+			plen = sizeof(posture);
+			rc_pol = kernel_sysctlbyname(curthread,
+			    "kern.sched.power_policy", &posture, &plen,
+			    NULL, 0, NULL, 0);
+		}
+		if (rc_pol == 0) {
+			/* 0-2 (powersave / Battery Saver): serial floor so
+			 * parked cores stay dark. 3-4: halve. 5-10
+			 * (balanced..performance / Game Mode): full pool
+			 * — flush bursts are short and race-to-idle wins. */
+			if (posture <= 2)
 				workers = 0;
-			else if (posture >= 6 && workers > 2)
+			else if (posture <= 4 && workers > 2)
 				workers = 2;
 		}
 	}
@@ -19047,7 +19189,8 @@ tessera_fs_flush(struct tessera_mount *tmp_)
 	 * what lets a stalled volume recover once reclaim frees space.
 	 */
 	if (tessera_flush_retry_sec > 0 && tmp_->flush_co_init &&
-	    !tmp_->flush_unmounting && !callout_pending(&tmp_->flush_co) &&
+	    !tmp_->flush_unmounting && !tmp_->suspending &&
+	    !callout_pending(&tmp_->flush_co) &&
 	    (tmp_->sb_dirty || tmp_->dirty_count > 0 ||
 	     tmp_->dirent_log_count > 0 || tmp_->pending_manifest_count > 0)) {
 		tessera_stat_flush_retry_armed++;
@@ -26531,7 +26674,7 @@ tessera_fs_repack_task(void *ctx, int pending)
 {
 	(void)pending;
 	struct tessera_mount *tmp_ = ctx;
-	if (tmp_ == NULL || tmp_->flush_unmounting) return;
+	if (tmp_ == NULL || tmp_->flush_unmounting || tmp_->suspending) return;
 	if (tmp_->pack_registry_tree == NULL) return;
 
 	uint32_t budget_packs = (uint32_t)tessera_repack_bg_max_packs;
@@ -32039,6 +32182,7 @@ tessera_fs_dirent_log_append(struct tessera_mount *tmp_,
 		jc->seq = e->seq;
 		LIST_INSERT_HEAD(&tmp_->journal_pending, jc, link);
 		tmp_->journal_pending_count++;
+		tessera_fs_journal_log_arm_locked(tmp_);
 	}
 	mtx_unlock(&tmp_->flush_mtx);
 
@@ -33183,6 +33327,7 @@ tessera_fs_journal_log_drain(struct tessera_mount *tmp_)
 			LIST_INSERT_HEAD(&tmp_->journal_pending_inodes, p, link);
 			tmp_->journal_pending_inode_count++;
 		}
+		tessera_fs_journal_log_arm_locked(tmp_);
 		mtx_unlock(&tmp_->flush_mtx);
 		return (EIO);
 	}
@@ -33315,7 +33460,32 @@ tessera_fs_journal_log_drain(struct tessera_mount *tmp_)
 		tessera_stat_journal_head = (unsigned long)h;
 		tessera_stat_journal_tail = (unsigned long)t;
 	}
+	if (tmp_->flush_mtx_init) {
+		mtx_lock(&tmp_->flush_mtx);
+		if (tmp_->journal_pending_count > 0 ||
+		    tmp_->journal_pending_inode_count > 0)
+			tessera_fs_journal_log_arm_locked(tmp_);
+		mtx_unlock(&tmp_->flush_mtx);
+	}
 	return (rc);
+}
+
+static void
+tessera_fs_journal_log_arm_locked(struct tessera_mount *tmp_)
+{
+	mtx_assert(&tmp_->flush_mtx, MA_OWNED);
+	if (!tmp_->journal_log_co_init || tmp_->journal == NULL ||
+	    tmp_->ronly || tmp_->flush_unmounting || tmp_->suspending ||
+	    tmp_->commit_failed)
+		return;
+	if (!callout_pending(&tmp_->journal_log_co)) {
+		int t_ms = tessera_journal_log_interval_ms;
+		if (t_ms < 10)
+			t_ms = 10;
+		callout_reset(&tmp_->journal_log_co,
+		    MAX(1, (hz * t_ms) / 1000),
+		    tessera_fs_journal_log_callout, tmp_);
+	}
 }
 
 /* Taskqueue handler — runs the actual drain in a sleep-able
@@ -33325,7 +33495,7 @@ tessera_fs_journal_log_task(void *ctx, int pending)
 {
 	(void)pending;
 	struct tessera_mount *tmp_ = ctx;
-	if (tmp_ == NULL || tmp_->flush_unmounting) return;
+	if (tmp_ == NULL || tmp_->flush_unmounting || tmp_->suspending) return;
 	/* Claim the flush gate so this taskqueue-thread drain can't run
 	 * concurrently with a flush's commit_sb — they share tmp_->journal
 	 * (head_block, and the deferred-write toggle) and must serialise. */
@@ -33340,24 +33510,15 @@ tessera_fs_journal_log_task(void *ctx, int pending)
 	tessera_fs_flush_gate_exit(tmp_);
 }
 
-/* Callout handler — fires every journal_log_interval_ms. Callout
- * runs in interrupt context where sleeping is prohibited, so we
- * just enqueue the actual drain on the kernel taskqueue and re-arm
- * ourselves. The drain does malloc(M_WAITOK) + journal IO which
- * both sleep. */
+/* Callout handler — enqueues the actual drain on the kernel taskqueue when
+ * armed by a mutation or backlog wake. Idle mounts do not re-arm. */
 static void
 tessera_fs_journal_log_callout(void *ctx)
 {
 	struct tessera_mount *tmp_ = ctx;
-	if (tmp_ == NULL || tmp_->flush_unmounting) return;
+	if (tmp_ == NULL || tmp_->flush_unmounting || tmp_->suspending) return;
 	if (tmp_->journal_tq_init)
 		(void)taskqueue_enqueue(tmp_->journal_tq, &tmp_->journal_log_task);
-	int t_ms = tessera_journal_log_interval_ms;
-	if (t_ms < 10) t_ms = 10;
-	if (tmp_->journal_log_co_init && !tmp_->flush_unmounting)
-		callout_reset(&tmp_->journal_log_co,
-		    (hz * t_ms) / 1000,
-		    tessera_fs_journal_log_callout, tmp_);
 }
 
 /*
@@ -37508,6 +37669,42 @@ tessera_fs_group_closing(const uint8_t uuid[16], uint64_t group,
 			continue;
 		}
 		tessera_fs_group_closing_mount(mp, uuid, group, closing);
+		mtx_lock(&mountlist_mtx);
+		nmp = TAILQ_NEXT(mp, mnt_list);
+		vfs_unbusy(mp);
+	}
+	mtx_unlock(&mountlist_mtx);
+}
+
+static void
+tessera_fs_group_loaded_mount(struct mount *mp, const uint8_t uuid[16],
+    uint64_t group __unused)
+{
+	struct tessera_mount *tmp_ = VFSTOTESSERA(mp);
+
+	if (tmp_ == NULL || !tmp_->flush_mtx_init || tmp_->ronly ||
+	    tmp_->flush_unmounting ||
+	    memcmp(tmp_->sb.volume_uuid, uuid, 16) != 0)
+		return;
+	mtx_lock(&tmp_->flush_mtx);
+	if (!LIST_EMPTY(&tmp_->jname_backlog))
+		tessera_fs_journal_log_arm_locked(tmp_);
+	mtx_unlock(&tmp_->flush_mtx);
+}
+
+void
+tessera_fs_group_loaded(const uint8_t uuid[16], uint64_t group)
+{
+	struct mount *mp, *nmp;
+
+	mtx_lock(&mountlist_mtx);
+	for (mp = TAILQ_FIRST(&mountlist); mp != NULL; mp = nmp) {
+		if (mp->mnt_op != &tessera_vfsops ||
+		    vfs_busy(mp, MBF_NOWAIT | MBF_MNTLSTLOCK) != 0) {
+			nmp = TAILQ_NEXT(mp, mnt_list);
+			continue;
+		}
+		tessera_fs_group_loaded_mount(mp, uuid, group);
 		mtx_lock(&mountlist_mtx);
 		nmp = TAILQ_NEXT(mp, mnt_list);
 		vfs_unbusy(mp);

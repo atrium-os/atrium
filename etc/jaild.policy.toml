@@ -102,6 +102,7 @@ ro_paths = [
     "/atrium/sockets/ostiarius",     # moderamend reads seat ACTIVE_SESSION state
     "/var/run/atrium/moderamen-wm",  # forum-wm exclusively connects to moderamend-wm.sock
     "/var/run/atrium/moderamen-status", # memoryd / opifexd / forum-bar read-only Game Mode status subscriber
+    "/var/run/atrium/moderamen-power",  # session components / curia read-only nullfs reach to moderamend-power.sock
     "/var/run/atrium/fresco-stats",     # forum-wm / atrium-stutter read-only frame stutter telemetry
 ]
 rw_paths = [
@@ -159,6 +160,7 @@ rw_paths = [
     "/var/run/atrium/memfed",         # memfed / moderamend tier-weight lease socket
     "/var/run/atrium/moderamen-wm",   # moderamend binds moderamend-wm.sock
     "/var/run/atrium/moderamen-status", # moderamend binds moderamend-status.sock
+    "/var/run/atrium/moderamen-power",  # moderamend binds moderamend-power.sock
 
     # vinculumd's sockets (bluetooth.md §5, §10, §13): the controller
     # transport, the trusted UI's control socket and HID devices for tactusd,
@@ -272,6 +274,7 @@ allowed = [
     "atrium-driver",     # baseline (+ one device per jail); catalog drivers
     "atrium-bluetooth",  # baseline (+ one USB controller per jail); pinned to vinculum-hci
     "atrium-moderamen",  # baseline (+ optional laminar-ctl); pinned to atrium-moderamend
+    "atrium-ostiarius",  # baseline + /dev/backlight/*; pinned to atrium-ostiarius
 ]
 # Numeric ruleset ids jaild may mount a jail's devfs with. The rulesets
 # themselves live in etc/atrium.devfs.rules (installed and loaded at boot by
@@ -308,7 +311,8 @@ allowed = [
 # 33 = atrium_driver   — basics only: the catalog's drivers, one jail per
 #      device, each shown its own device through devfs_grant (pinned below).
 # 34 = atrium_moderamen — basics (+ optional laminar-ctl, group 65059): moderamend's alone (pinned below).
-allowed_ids = [4, 20, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34]
+# 35 = atrium_ostiarius — basics + /dev/backlight/*: atrium-ostiarius's alone (pinned below).
+allowed_ids = [4, 20, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35]
 
 # The display belongs to frescod. Only the frescod service may mount the
 # ruleset that shows /dev/atrium-display0, and before it starts jaild writes
@@ -424,6 +428,14 @@ id        = 34
 jail_name = "atrium-moderamend"
 exec_path = "/usr/local/bin/atrium-moderamend"
 uid       = 65059
+
+# Ostiarius (atrium-ostiarius, power-and-sleep.md §9): jail baseline +
+# /dev/backlight/*; runs non-root as _ostiarius (50093).
+[[devfs_rulesets.pinned]]
+id        = 35
+jail_name = "atrium-ostiarius"
+exec_path = "/usr/local/bin/atrium-ostiarius"
+uid       = 50093
 
 
 # ---------------------------------------------------------------

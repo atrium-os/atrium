@@ -26,6 +26,8 @@ fn samples() -> Vec<Msg> {
         Msg::Focus { window: 2, gained: true, cause: 2 },
         // A remote viewer moved the focus (fresco_protocol::focus_cause::REMOTE).
         Msg::Focus { window: 2, gained: true, cause: 4 },
+        Msg::Visibility { window: 2, visible: false },
+        Msg::Visibility { window: 2, visible: true },
         Msg::CloseRequested { window: 2 },
         Msg::RasterRefused { window: 2, cost_mops: 975_000, limit_mops: 2147 },
         Msg::Scale { window: 2, scale_milli: 1500, width: 1920, height: 57 },

@@ -22,6 +22,7 @@
 #include <sys/bitstring.h>
 #include <sys/callout.h>
 #include <sys/counter.h>
+#include <sys/eventhandler.h>
 #include <sys/kernel.h>
 #include <sys/libkern.h>
 #include <sys/lock.h>
@@ -29,6 +30,7 @@
 #include <sys/module.h>
 #include <sys/mutex.h>
 #include <sys/pcpu.h>
+#include <sys/power.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/jail.h>
@@ -231,6 +233,10 @@ static volatile int	 zram_wb_idle_due;
 static int		 zram_idle_secs = 300;
 static int		 zram_wb_ticks;
 static uma_zone_t	 zram_io_zone;
+static volatile int	 zram_suspending;
+static uint64_t		 zram_stat_suspends;
+static eventhandler_tag	 zram_suspend_tag;
+static eventhandler_tag	 zram_resume_tag;
 
 static void	zram_bk_free(uint64_t blk);
 
@@ -243,7 +249,7 @@ zram_bk_usable(void)
 static inline void
 zram_wb_kick(void)
 {
-	if (zram_bk_usable())
+	if (!atomic_load_int(&zram_suspending) && zram_bk_usable())
 		taskqueue_enqueue(zram_wb_tq, &zram_wb_task);
 }
 
@@ -915,6 +921,14 @@ zram_wb_run(void *arg __unused, int pending __unused)
 static void
 zram_wb_tick(void *arg __unused)
 {
+	if (atomic_load_int(&zram_suspending) || !zram_bk_usable())
+		return;
+	if (atomic_load_64(&zram_pages_comp) == 0 &&
+	    atomic_load_64(&zram_pages_raw) == 0) {
+		zram_wb_ticks = 0;
+		callout_schedule(&zram_wb_callout, 30 * hz);
+		return;
+	}
 	zram_wb_ticks += ZRAM_WB_TICK;
 	if (zram_wb_ticks >= zram_idle_secs) {
 		zram_wb_ticks = 0;
@@ -1550,6 +1564,8 @@ SYSCTL_U64(_kern_zram, OID_AUTO, spans, CTLFLAG_RD, &zram_pool.nspans, 0,
     "Live pool spans");
 SYSCTL_INT(_kern_zram, OID_AUTO, reserve_avail, CTLFLAG_RD, &zram_pool.reserve_n, 0,
     "Reserve chunks (4 pages each) on hand");
+SYSCTL_U64(_kern_zram, OID_AUTO, suspends, CTLFLAG_RD, &zram_stat_suspends, 0,
+    "System sleep transitions quiesced by atrium_zram");
 SYSCTL_U64(_kern_zram, OID_AUTO, reserve_used, CTLFLAG_RD, &zram_pool.reserve_used, 0,
     "Spans built from the reserve because the page allocator refused, since load");
 /* Backing store and writeback (increment 5). */
@@ -1646,6 +1662,26 @@ zram_ctx_free(void)
 	zram_nctx = 0;
 }
 
+static void
+zram_power_suspend(void *arg __unused, enum power_stype stype __unused)
+{
+	atomic_store_int(&zram_suspending, 1);
+	callout_drain(&zram_wb_callout);
+	if (zram_wb_tq != NULL)
+		taskqueue_drain(zram_wb_tq, &zram_wb_task);
+	taskqueue_drain(taskqueue_thread, &zram_refill_task);
+	atomic_add_64(&zram_stat_suspends, 1);
+}
+
+static void
+zram_power_resume(void *arg __unused, enum power_stype stype __unused)
+{
+	atomic_store_int(&zram_suspending, 0);
+	if (zram_bk_usable())
+		callout_reset(&zram_wb_callout, ZRAM_WB_TICK * hz,
+		    zram_wb_tick, NULL);
+}
+
 static int
 zram_modevent(module_t mod __unused, int type, void *data __unused)
 {
@@ -1738,8 +1774,22 @@ zram_modevent(module_t mod __unused, int type, void *data __unused)
 		    "limit %juMB, reserve %dKB)\n",
 		    zram_nslots, (uintmax_t)((off_t)zram_nslots * ZRAM_PAGE >> 20),
 		    (uintmax_t)(zram_pool.limit >> 20), zram_pool.reserve_n * ZP_CHUNK / 1024);
+		zram_suspend_tag = EVENTHANDLER_REGISTER(power_suspend,
+		    zram_power_suspend, NULL, EVENTHANDLER_PRI_ANY);
+		zram_resume_tag = EVENTHANDLER_REGISTER(power_resume,
+		    zram_power_resume, NULL, EVENTHANDLER_PRI_ANY);
 		return (0);
 	case MOD_UNLOAD:
+		if (zram_suspend_tag != NULL) {
+			EVENTHANDLER_DEREGISTER(power_suspend,
+			    zram_suspend_tag);
+			zram_suspend_tag = NULL;
+		}
+		if (zram_resume_tag != NULL) {
+			EVENTHANDLER_DEREGISTER(power_resume,
+			    zram_resume_tag);
+			zram_resume_tag = NULL;
+		}
 		zram_fast_unregister();
 		disk_destroy(zram_disk);
 		callout_drain(&zram_wb_callout);

@@ -12,8 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// How often the lock files are read again.
+/// How often `current()` caches lock state, and fallback poll interval on
+/// platforms without `kqueue`.
 const POLL: Duration = Duration::from_millis(100);
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
+const MISSING_DIR_RETRY: Duration = Duration::from_secs(1);
 
 /// The lock screen's app (ostiarius launches it owned by `_login`).
 const LOCK_APP: (&str, &str) = ("_login", "org.atrium.vestibulum");
@@ -31,12 +34,20 @@ pub fn seat_path() -> String {
 
 /// Follow the lock files on a thread: on a change, apply it to the
 /// compositor and the input routing at once and redraw, so a lock takes
-/// effect within [`POLL`] even on a screen that is not otherwise redrawn.
+/// effect immediately even on a screen that is not otherwise redrawn.
 pub fn watch(comp: std::sync::Arc<Mutex<fresco_scene_server::window::Compositor>>, redraw: crate::redraw::Redraw) {
     let _ = std::thread::Builder::new().name("frescod-lock".into()).spawn(move || {
         let mut last: Option<Vec<u32>> = None;
+        #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+        let mut watcher: Option<portcullis_peer::seat::SeatWatch> = None;
         loop {
-            let v = read(&seat_path(), crate::activation::sheet_uids());
+            let seat = seat_path();
+            #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+            match watcher.as_mut() {
+                Some(w) => w.refresh(),
+                None => watcher = portcullis_peer::seat::SeatWatch::new(&seat).ok(),
+            }
+            let v = read(&seat, crate::activation::sheet_uids());
             if v != last {
                 // Routing first: from here no input reaches a session window or the WM.
                 LOCKED.store(v.is_some(), Ordering::Relaxed);
@@ -45,6 +56,17 @@ pub fn watch(comp: std::sync::Arc<Mutex<fresco_scene_server::window::Compositor>
                 last = v;
                 redraw.wake();
             }
+            #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+            {
+                if let Some(ref mut w) = watcher {
+                    if w.wait(None).is_err() {
+                        watcher = None;
+                    }
+                } else {
+                    std::thread::sleep(MISSING_DIR_RETRY);
+                }
+            }
+            #[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
             std::thread::sleep(POLL);
         }
     });

@@ -239,6 +239,8 @@ amd_energy_demand_mw(void *arg, int posture __unused)
 {
 	struct atrium_amd_softc *sc = arg;
 
+	if (amd_is_si(sc))
+		return (amd_si_energy_demand_mw(sc));
 	return (amd_mmio_read32(sc, regSCHED_POWER_DEMAND_MW));
 }
 
@@ -247,6 +249,10 @@ amd_energy_actuate(void *arg, uint64_t mw, int posture)
 {
 	struct atrium_amd_softc *sc = arg;
 
+	if (amd_is_si(sc)) {
+		amd_si_energy_actuate(sc, mw, posture);
+		return;
+	}
 	/*
 	 * Posture set-point first (the GPU maps it to gating depth + DVFS
 	 * headroom in the model), then the granted budget ceiling — one
@@ -256,8 +262,6 @@ amd_energy_actuate(void *arg, uint64_t mw, int posture)
 	    posture < 0 ? 0 : (posture > 10 ? 10 : (uint32_t)posture));
 	amd_mmio_write32(sc, regSCHED_POWER_BUDGET_MW,
 	    mw > UINT32_MAX ? UINT32_MAX : (uint32_t)mw);
-	if (amd_is_si(sc))
-		amd_si_power_set_energy_limited(sc, mw > 0 && posture < 9);
 }
 
 static int atrium_amd_publish(device_t dev, struct atrium_amd_softc *sc);
@@ -295,7 +299,11 @@ atrium_amd_attach_si(device_t dev, struct atrium_amd_softc *sc)
 		amd_teardown(sc);
 		return (err);
 	}
-	return (atrium_amd_publish(dev, sc));
+	err = atrium_amd_publish(dev, sc);
+	if (err == 0)
+		sc->energy_member = energy_member_register("gpu0",
+		    amd_energy_demand_mw, amd_energy_actuate, sc, 1);
+	return (err);
 }
 
 static int
@@ -506,10 +514,36 @@ atrium_amd_detach(device_t dev)
 	return (0);
 }
 
+static int
+atrium_amd_suspend(device_t dev)
+{
+	struct atrium_amd_softc *sc = device_get_softc(device_get_parent(dev));
+
+	if (amd_is_si(sc))
+		amd_si_client_suspend(sc);
+	else
+		amd_gpu_reset_prepare(sc);
+	return (0);
+}
+
+static int
+atrium_amd_resume(device_t dev)
+{
+	struct atrium_amd_softc *sc = device_get_softc(device_get_parent(dev));
+
+	if (amd_is_si(sc))
+		amd_si_client_resume(sc);
+	else
+		amd_gpu_reset_restore(sc);
+	return (0);
+}
+
 static device_method_t atrium_amd_methods[] = {
 	DEVMETHOD(device_probe,		atrium_amd_probe),
 	DEVMETHOD(device_attach,	atrium_amd_attach),
 	DEVMETHOD(device_detach,	atrium_amd_detach),
+	DEVMETHOD(device_suspend,	atrium_amd_suspend),
+	DEVMETHOD(device_resume,	atrium_amd_resume),
 	DEVMETHOD_END
 };
 

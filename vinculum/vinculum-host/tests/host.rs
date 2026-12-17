@@ -281,3 +281,112 @@ fn bring_up_sets_the_classic_local_name() {
     assert_eq!(n.len(), 248);
     assert_eq!(&n[..7], b"Atrium\0");
 }
+
+#[test]
+fn bredr_link_enters_sniff_when_idle_and_exits_on_tx() {
+    let mut h = ready_host(3);
+    let bd_addr = hci::Address::try_from(0x0000_AA11_BB22_CC33u64).unwrap();
+    let handle = 0x0042u16;
+
+    h.on_frame(
+        event(hci::ConnectionComplete {
+            status: ErrorCode::Success,
+            connection_handle: handle,
+            bd_addr,
+            link_type: hci::LinkType::Acl,
+            encryption_enabled: hci::Enable::Disabled,
+        }),
+        100,
+    );
+    // Sniff stays unarmed while unencrypted.
+    assert_eq!(h.deadline(), None);
+    assert_eq!(h.connection_mode(handle), Some(hci::Mode::Active));
+
+    // Encrypt the Classic link -> Sniff idle timer arms from encryption time.
+    h.encrypt(handle, [0x11; 16], 200).unwrap();
+    assert!(sent_ops(&mut h).contains(&OpCode::AuthenticationRequested));
+    h.on_frame(
+        status(OpCode::AuthenticationRequested, ErrorCode::Success),
+        200,
+    );
+    h.on_frame(
+        event(hci::AuthenticationComplete {
+            status: ErrorCode::Success,
+            connection_handle: handle,
+        }),
+        200,
+    );
+    assert!(sent_ops(&mut h).contains(&OpCode::SetConnectionEncryption));
+    h.on_frame(
+        status(OpCode::SetConnectionEncryption, ErrorCode::Success),
+        200,
+    );
+    h.on_frame(
+        event(hci::EncryptionChange {
+            status: ErrorCode::Success,
+            connection_handle: handle,
+            encryption_enabled: hci::EncryptionEnabled::BrEdrAesCcm,
+        }),
+        200,
+    );
+    assert!(sent_ops(&mut h).contains(&OpCode::ReadEncryptionKeySize));
+    h.on_frame(
+        complete(hci::ReadEncryptionKeySizeComplete {
+            status: ErrorCode::Success,
+            connection_handle: handle,
+            key_size: 16,
+            num_hci_command_packets: 1,
+        }),
+        300,
+    );
+    assert!(matches!(
+        h.poll_event(),
+        Some(HostEvent::Connected { handle: 0x0042, .. })
+    ));
+    assert!(matches!(
+        h.poll_event(),
+        Some(HostEvent::Encrypted { handle: 0x0042, key_size: 16 })
+    ));
+
+    let dl = h.deadline().expect("sniff idle deadline armed");
+    assert_eq!(dl, 300 + vinculum_host::SNIFF_IDLE_MS);
+
+    // Trigger idle deadline -> SniffMode sent to controller.
+    h.tick(dl);
+    assert_eq!(sent_ops(&mut h), vec![OpCode::SniffMode]);
+    h.on_frame(status(OpCode::SniffMode, ErrorCode::Success), dl);
+    h.on_frame(
+        event(hci::ModeChange {
+            status: ErrorCode::Success,
+            connection_handle: handle,
+            current_mode: hci::Mode::Sniff,
+            interval: vinculum_host::SNIFF_MIN_INTERVAL,
+        }),
+        dl + 10,
+    );
+    assert_eq!(h.connection_mode(handle), Some(hci::Mode::Sniff));
+    assert_eq!(h.deadline(), None);
+
+    // Sending L2CAP traffic exits Sniff Mode and restores Active timer.
+    h.send_l2cap(handle, 0x0041, b"hid-report", dl + 20).unwrap();
+    assert_eq!(sent_ops(&mut h), vec![OpCode::ExitSniffMode]);
+    h.on_frame(status(OpCode::ExitSniffMode, ErrorCode::Success), dl + 20);
+    h.on_frame(
+        event(hci::ModeChange {
+            status: ErrorCode::Success,
+            connection_handle: handle,
+            current_mode: hci::Mode::Active,
+            interval: 0,
+        }),
+        dl + 30,
+    );
+    assert_eq!(h.connection_mode(handle), Some(hci::Mode::Active));
+    assert_eq!(h.deadline(), Some(dl + 20 + vinculum_host::SNIFF_IDLE_MS));
+
+    // If a controller rejects SniffMode, stop retrying.
+    let dl2 = h.deadline().unwrap();
+    h.tick(dl2);
+    assert_eq!(sent_ops(&mut h), vec![OpCode::SniffMode]);
+    h.on_frame(status(OpCode::SniffMode, ErrorCode::UnsupportedRemoteOrLmpFeature), dl2);
+    assert_eq!(h.deadline(), None);
+}

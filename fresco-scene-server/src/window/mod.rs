@@ -50,6 +50,10 @@ pub enum DisplayEvent {
     WindowResized        { window_id: u32, width: u32, height: u32, scale_milli: u32 },
     /// Focus gained or lost. Toolkits redraw active-state visuals.
     WindowFocusChanged   { window_id: u32, gained: bool, cause: u8 },
+    /// Whether `window_id` is currently visible on screen (`false` when
+    /// occluded by the WM or hidden behind the lock screen; `true` when
+    /// exposed again).
+    WindowVisibilityChanged { window_id: u32, visible: bool },
     /// User clicked X (or equivalent gesture). Toolkit decides
     /// whether to confirm; not the same as a server-initiated
     /// close (which destroys directly).
@@ -283,6 +287,12 @@ pub fn encode_event_with(ev: &DisplayEvent, scale_of: &ScaleOf<'_>)
                 window_id: *window_id, gained: *gained, cause: *cause,
             };
             Ok((control::EV_WINDOW_FOCUS_CHANGED, encode(&p)?))
+        }
+        DisplayEvent::WindowVisibilityChanged { window_id, visible } => {
+            let p = WindowVisibilityChangedEvent {
+                window_id: *window_id, visible: *visible,
+            };
+            Ok((control::EV_WINDOW_VISIBILITY_CHANGED, encode(&p)?))
         }
         DisplayEvent::WindowCloseRequested { window_id } => {
             let p = WindowCloseRequestedEvent { window_id: *window_id };
@@ -604,6 +614,11 @@ impl Window {
             scale_milli: 1000,
             popup: None,
         }
+    }
+
+    /// Whether this window is effectively visible to its client (`rendering && !hidden`).
+    pub fn effectively_visible(&self) -> bool {
+        self.rendering && !self.hidden
     }
 }
 
@@ -1192,6 +1207,25 @@ impl Compositor {
             return false;
         }
         self.emit(DisplayEvent::WindowCloseRequested { window_id: id as u32 });
+        true
+    }
+
+    /// Record the WM's occlusion decision (`OP_WM_SET_RENDERING`) and emit
+    /// `WindowVisibilityChanged` when effective visibility (`rendering && !hidden`)
+    /// actually transitions. Returns `false` if `id` is unknown.
+    pub fn set_rendering(&mut self, id: WindowId, rendering: bool) -> bool {
+        let Some(w) = self.windows.get_mut(&id) else {
+            return false;
+        };
+        let before = w.effectively_visible();
+        w.rendering = rendering;
+        let after = w.effectively_visible();
+        if before != after {
+            self.emit(DisplayEvent::WindowVisibilityChanged {
+                window_id: id as u32,
+                visible: after,
+            });
+        }
         true
     }
 
@@ -2472,6 +2506,17 @@ mod event_tests {
         let ev = DisplayEvent::InputPointerButton { window_id: 0, x: 300.0, y: 150.0, button: 1, pressed: true, modifiers: 0, activation: [0; 16] };
         let b: InputPointerButtonEvent = decode(&encode_event_with(&ev, &scale_of).unwrap().1).unwrap();
         assert_eq!((b.x, b.y), (300.0, 150.0));
+    }
+
+    #[test]
+    fn encodes_window_visibility_changed() {
+        use fresco_protocol::{control, decode, WindowVisibilityChangedEvent};
+        for visible in [false, true] {
+            let (op, payload) = encode_event(&DisplayEvent::WindowVisibilityChanged { window_id: 9, visible }).unwrap();
+            assert_eq!(op, control::EV_WINDOW_VISIBILITY_CHANGED);
+            let p: WindowVisibilityChangedEvent = decode(&payload).unwrap();
+            assert_eq!((p.window_id, p.visible), (9, visible));
+        }
     }
 
     /// Each resize or scale change tells its client the window as it was

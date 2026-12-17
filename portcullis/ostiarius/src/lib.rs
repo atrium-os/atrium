@@ -158,6 +158,8 @@ pub struct Ostiarius<L: Launcher> {
     /// Path to the measured-boot-compliant rc-stage GPU trial latch
     /// (`docs/spec/conditor.md` §4.3; default `gpu_trial::DEFAULT_STATE_PATH`).
     gpu_trial_path: PathBuf,
+    /// Privileged power/sleep/backlight/sysctl actuator (`docs/spec/power-and-sleep.md`).
+    power: Box<dyn power::PowerActuator>,
 }
 
 impl<L: Launcher> Ostiarius<L> {
@@ -169,7 +171,14 @@ impl<L: Launcher> Ostiarius<L> {
             arca: None,
             sigillum: None,
             gpu_trial_path: PathBuf::from(gpu_trial::DEFAULT_STATE_PATH),
+            power: Box::new(power::SystemPowerActuator::from_env()),
         }
+    }
+
+    /// Inject a custom power actuator (tests).
+    pub fn with_power_actuator(mut self, power: Box<dyn power::PowerActuator>) -> Self {
+        self.power = power;
+        self
     }
 
     /// Use a non-default GPU trial latch file path (tests).
@@ -446,6 +455,48 @@ impl<L: Launcher> Ostiarius<L> {
     pub fn active_human(&self) -> Option<String> {
         seat::active_at(&self.seat_path)
     }
+
+    /// Suspend the system (S3 / S0ix / PSCI).
+    ///
+    /// Enforces D2: when an unlocked human session is active, locks the screen
+    /// first (`lock_screen()`, which unmounts removable Capsa media via
+    /// `dispensatord` and hides unlocked surfaces) and refuses suspend if
+    /// locking fails.
+    pub fn suspend(&mut self) -> Result<(), String> {
+        if self.active_human().is_some() && !seat::is_locked_at(&self.seat_path) {
+            self.lock_screen()
+                .map_err(|e| format!("refusing suspend without lock: {e}"))?;
+        }
+        self.power.suspend()
+    }
+
+    /// Reboot the host cleanly.
+    pub fn reboot(&mut self) -> Result<(), String> {
+        self.power.reboot()
+    }
+
+    /// Power off the host cleanly.
+    pub fn shutdown(&mut self) -> Result<(), String> {
+        self.power.shutdown()
+    }
+
+    /// Set the baseline scheduler power policy (`kern.sched.power_policy`, `0..=10`).
+    pub fn set_power_policy(&mut self, policy: u8) -> Result<(), String> {
+        power::validate_power_policy(policy)?;
+        self.power.set_power_policy(policy)
+    }
+
+    /// Set the system-wide Laminar energy cap (`kern.sched.energy_cap_mw`).
+    pub fn set_energy_cap_mw(&mut self, cap_mw: u64) -> Result<(), String> {
+        power::validate_energy_cap_mw(cap_mw)?;
+        self.power.set_energy_cap_mw(cap_mw)
+    }
+
+    /// Set panel backlight brightness percentage (`0..=100`).
+    pub fn set_backlight(&mut self, percent: u8) -> Result<(), String> {
+        power::validate_backlight_percent(percent)?;
+        self.power.set_backlight(percent)
+    }
 }
 
 /// The control wire: vestibulum hands an authenticated login to ostiarius, and
@@ -455,6 +506,7 @@ pub mod verify;
 pub mod sigillum;
 pub mod recovery;
 pub mod gpu_trial;
+pub mod power;
 
 pub mod control {
     use super::{Frontend, Launcher, Ostiarius};
@@ -478,6 +530,18 @@ pub mod control {
         UnlockWithKey,
         /// Settings' "Add a security key" for the active, unlocked session.
         EnrolKey { name: String },
+        /// Lock active session (if any) and enter system sleep (S3 / S0ix).
+        Suspend,
+        /// Clean system reboot.
+        Reboot,
+        /// Clean system power-off.
+        Shutdown,
+        /// Set `kern.sched.power_policy` (`0..=10`).
+        SetPowerPolicy { policy: u8 },
+        /// Set `kern.sched.energy_cap_mw` (`0` = uncapped).
+        SetEnergyCapMw { cap_mw: u64 },
+        /// Set `/dev/backlight/*` brightness percentage (`0..=100`).
+        SetBacklight { percent: u8 },
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -492,6 +556,10 @@ pub mod control {
     pub enum Access {
         /// The trusted login UI (vestibulum): everything.
         Full,
+        /// Unprivileged power policy authority (`_moderamen` / root): screen
+        /// lock and host power/sleep/backlight/sysctl actuation, never login or
+        /// credential verification.
+        Power,
         /// An app of the active session (Forum's Lock button): only `lock`,
         /// whose worst case is a locked screen.
         LockOnly,
@@ -499,10 +567,34 @@ pub mod control {
 
     /// [`handle`] for a peer with `access`.
     pub fn handle_as<L: Launcher>(ost: &mut Ostiarius<L>, access: Access, req: Request) -> Response {
-        if access == Access::LockOnly && !matches!(req, Request::Lock) {
-            return Response::Err { message: "only lock is allowed here".into() };
+        match access {
+            Access::Full => handle(ost, req),
+            Access::Power => {
+                if !matches!(
+                    req,
+                    Request::Lock
+                        | Request::Suspend
+                        | Request::Reboot
+                        | Request::Shutdown
+                        | Request::SetPowerPolicy { .. }
+                        | Request::SetEnergyCapMw { .. }
+                        | Request::SetBacklight { .. }
+                ) {
+                    return Response::Err {
+                        message: "request not permitted for power peer".into(),
+                    };
+                }
+                handle(ost, req)
+            }
+            Access::LockOnly => {
+                if !matches!(req, Request::Lock) {
+                    return Response::Err {
+                        message: "only lock is allowed here".into(),
+                    };
+                }
+                handle(ost, req)
+            }
         }
-        handle(ost, req)
     }
 
     /// Handle one request against the orchestrator. Pure of the socket — the unit
@@ -526,6 +618,12 @@ pub mod control {
             },
             Request::UnlockWithKey => ost.unlock_with_sigillum(),
             Request::EnrolKey { name } => ost.enrol_key(&name),
+            Request::Suspend => ost.suspend(),
+            Request::Reboot => ost.reboot(),
+            Request::Shutdown => ost.shutdown(),
+            Request::SetPowerPolicy { policy } => ost.set_power_policy(policy),
+            Request::SetEnergyCapMw { cap_mw } => ost.set_energy_cap_mw(cap_mw),
+            Request::SetBacklight { percent } => ost.set_backlight(percent),
         };
         match r {
             Ok(()) => Response::Ok { active: ost.active_human() },
@@ -535,17 +633,21 @@ pub mod control {
 
     /// The connecting peer, via `getpeereid` → the launch registry: the
     /// trusted login UI (`org.atrium.vestibulum`, owned by `_login`) gets
-    /// everything; ostiarius's own uid (its lock socket, below, passing on a
-    /// `lock`) only `lock`; anyone else nothing.
+    /// everything; `_moderamen` (or root) gets `Power`; ostiarius's own uid
+    /// (its lock socket passing on a `lock`) gets `LockOnly`; anyone else nothing.
     fn peer_access(stream: &UnixStream) -> Option<Access> {
         use std::os::fd::AsRawFd;
+        let (uid, _) = portcullis_peer::uid_gid(stream.as_raw_fd()).ok()?;
+        // SAFETY: geteuid has no preconditions.
+        if uid == unsafe { libc::geteuid() } {
+            return Some(Access::LockOnly);
+        }
+        if uid == 0 || uid == crate::power::configured_moderamen_uid() {
+            return Some(Access::Power);
+        }
         // An unreadable registry grants nothing.
         let reg = portcullis_peer::AppRegistry::load(portcullis_peer::DEFAULT_REGISTRY).ok()?;
         let p = portcullis_peer::resolve(stream.as_raw_fd(), &reg).ok()?;
-        // SAFETY: geteuid has no preconditions.
-        if p.uid == unsafe { libc::geteuid() } {
-            return Some(Access::LockOnly);
-        }
         (p.app_id.as_deref() == Some("org.atrium.vestibulum") && p.user == "_login").then_some(Access::Full)
     }
 
@@ -600,10 +702,58 @@ pub mod control {
         go().unwrap_or_else(|e| Response::Err { message: format!("lock: {e}") })
     }
 
+    /// Maximum inbound line length on `ostiarius.sock` (4 KiB).
+    const MAX_CONTROL_LINE: usize = 4096;
+
+    fn read_bounded_line<R: BufRead>(
+        reader: &mut R,
+        max_len: usize,
+    ) -> std::io::Result<Option<String>> {
+        let mut out = Vec::new();
+        loop {
+            let avail = match reader.fill_buf() {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if avail.is_empty() {
+                if out.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                if out.len().saturating_add(pos) > max_len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "request line too long",
+                    ));
+                }
+                if let Some(head) = avail.get(..pos) {
+                    out.extend_from_slice(head);
+                }
+                reader.consume(pos + 1);
+                break;
+            }
+            if out.len().saturating_add(avail.len()) > max_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "request line too long",
+                ));
+            }
+            out.extend_from_slice(avail);
+            let n = avail.len();
+            reader.consume(n);
+        }
+        String::from_utf8(out).map(Some).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "request line not UTF-8")
+        })
+    }
+
     /// The daemon service loop: listen on `sock_path`, and for each connection from
     /// the trusted login UI, handle newline-delimited JSON requests. `gate` lets a
     /// test bypass the `getpeereid` peer check; production passes
-    /// `peer_is_vestibulum`.
+    /// `vestibulum_gate`.
     pub fn serve<L: Launcher>(
         ost: &mut Ostiarius<L>,
         sock_path: &str,
@@ -628,13 +778,26 @@ pub mod control {
                 eprintln!("ostiarius: refused a peer that is neither vestibulum nor the session's");
                 continue;
             };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             let mut writer = stream.try_clone()?;
-            let reader = BufReader::new(stream);
-            for line in reader.lines() {
-                let line = match line {
-                    Ok(l) if !l.trim().is_empty() => l,
-                    _ => continue,
+            let mut reader = BufReader::new(stream);
+            loop {
+                let line = match read_bounded_line(&mut reader, MAX_CONTROL_LINE) {
+                    Ok(Some(l)) => l,
+                    Ok(None) => break,
+                    Err(e) => {
+                        let resp = Response::Err {
+                            message: e.to_string(),
+                        };
+                        let mut body = serde_json::to_vec(&resp).unwrap_or_default();
+                        body.push(b'\n');
+                        let _ = writer.write_all(&body);
+                        break;
+                    }
                 };
+                if line.trim().is_empty() {
+                    continue;
+                }
                 let resp = match serde_json::from_str::<Request>(&line) {
                     Ok(req) => handle_as(ost, access, req),
                     Err(e) => Response::Err { message: format!("bad request: {e}") },
@@ -1271,6 +1434,193 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Default)]
+    struct MockPowerActuator {
+        events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        backlight: u8,
+        fail_suspend: bool,
+    }
+
+    impl crate::power::PowerActuator for MockPowerActuator {
+        fn set_power_policy(&mut self, policy: u8) -> Result<(), String> {
+            self.events.lock().unwrap().push(format!("policy:{policy}"));
+            Ok(())
+        }
+        fn set_energy_cap_mw(&mut self, cap_mw: u64) -> Result<(), String> {
+            self.events.lock().unwrap().push(format!("cap:{cap_mw}"));
+            Ok(())
+        }
+        fn set_backlight(&mut self, percent: u8) -> Result<(), String> {
+            self.backlight = percent;
+            self.events.lock().unwrap().push(format!("backlight:{percent}"));
+            Ok(())
+        }
+        fn get_backlight(&self) -> Result<u8, String> {
+            Ok(self.backlight)
+        }
+        fn suspend(&mut self) -> Result<(), String> {
+            if self.fail_suspend {
+                return Err("suspend failed".into());
+            }
+            self.events.lock().unwrap().push("suspend".into());
+            Ok(())
+        }
+        fn reboot(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("reboot".into());
+            Ok(())
+        }
+        fn shutdown(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("shutdown".into());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn suspend_locks_active_session_before_suspending() {
+        use crate::control::{handle_as, Access, Request, Response};
+        let path = seat_file("suspend-d2");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut o = Ostiarius::new(MockLauncher::default())
+            .with_seat_path(path.clone())
+            .with_power_actuator(Box::new(MockPowerActuator {
+                events: events.clone(),
+                backlight: 80,
+                fail_suspend: false,
+            }));
+
+        handle_as(
+            &mut o,
+            Access::Full,
+            Request::Login {
+                user: "alice".into(),
+                password: "pw".into(),
+                frontend: Frontend::Gui,
+            },
+        );
+        assert!(!seat::is_locked_at(&path));
+
+        let resp = handle_as(&mut o, Access::Power, Request::Suspend);
+        assert_eq!(resp, Response::Ok { active: Some("alice".into()) });
+        assert!(seat::is_locked_at(&path), "D2: active session must be locked before suspend");
+        assert!(
+            o.launcher
+                .launched
+                .iter()
+                .any(|s| s.app_id == "org.atrium.vestibulum" && s.argv == vec!["--lock", "alice"]),
+            "D2: lock screen launched before suspend"
+        );
+        assert_eq!(*events.lock().unwrap(), vec!["suspend".to_string()]);
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
+    #[test]
+    fn suspend_refuses_when_lock_screen_fails() {
+        use crate::control::{handle_as, Access, Request, Response};
+        let path = seat_file("suspend-lockfail");
+        seat::set_active_at(&path, "alice").unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut o = Ostiarius::new(FailLauncher)
+            .with_seat_path(path.clone())
+            .with_power_actuator(Box::new(MockPowerActuator {
+                events: events.clone(),
+                backlight: 80,
+                fail_suspend: false,
+            }));
+
+        let resp = handle_as(&mut o, Access::Power, Request::Suspend);
+        assert!(matches!(resp, Response::Err { .. }), "expected Err, got {resp:?}");
+        assert!(events.lock().unwrap().is_empty(), "must refuse suspend if locking fails");
+        assert!(!seat::is_locked_at(&path));
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
+    #[test]
+    fn suspend_without_active_session_proceeds_without_locking() {
+        use crate::control::{handle_as, Access, Request, Response};
+        let path = seat_file("suspend-nosess");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut o = Ostiarius::new(MockLauncher::default())
+            .with_seat_path(path.clone())
+            .with_power_actuator(Box::new(MockPowerActuator {
+                events: events.clone(),
+                backlight: 80,
+                fail_suspend: false,
+            }));
+
+        let resp = handle_as(&mut o, Access::Power, Request::Suspend);
+        assert_eq!(resp, Response::Ok { active: None });
+        assert!(!seat::is_locked_at(&path));
+        assert_eq!(*events.lock().unwrap(), vec!["suspend".to_string()]);
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
+    #[test]
+    fn power_access_allows_power_and_lock_but_denies_auth_and_session() {
+        use crate::control::{handle_as, Access, Request, Response};
+        let path = seat_file("power-access");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut o = Ostiarius::new(MockLauncher::default())
+            .with_seat_path(path.clone())
+            .with_power_actuator(Box::new(MockPowerActuator {
+                events: events.clone(),
+                backlight: 80,
+                fail_suspend: false,
+            }));
+
+        for denied in [
+            Request::Login {
+                user: "alice".into(),
+                password: "pw".into(),
+                frontend: Frontend::Gui,
+            },
+            Request::Logout,
+            Request::Unlock { password: "pw".into() },
+            Request::UnlockWithKey,
+            Request::EnrolKey { name: "k".into() },
+        ] {
+            assert!(
+                matches!(handle_as(&mut o, Access::Power, denied), Response::Err { .. }),
+                "Access::Power must deny session/auth requests"
+            );
+        }
+
+        assert_eq!(handle_as(&mut o, Access::Power, Request::SetPowerPolicy { policy: 3 }), Response::Ok { active: None });
+        assert_eq!(handle_as(&mut o, Access::Power, Request::SetEnergyCapMw { cap_mw: 15_000 }), Response::Ok { active: None });
+        assert_eq!(handle_as(&mut o, Access::Power, Request::SetBacklight { percent: 45 }), Response::Ok { active: None });
+        assert_eq!(handle_as(&mut o, Access::Power, Request::Reboot), Response::Ok { active: None });
+        assert_eq!(handle_as(&mut o, Access::Power, Request::Shutdown), Response::Ok { active: None });
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["policy:3", "cap:15000", "backlight:45", "reboot", "shutdown"]
+        );
+
+        // LockOnly must still deny all power ops.
+        for r in [
+            Request::Suspend,
+            Request::Reboot,
+            Request::Shutdown,
+            Request::SetPowerPolicy { policy: 0 },
+            Request::SetEnergyCapMw { cap_mw: 0 },
+            Request::SetBacklight { percent: 50 },
+        ] {
+            assert!(matches!(handle_as(&mut o, Access::LockOnly, r), Response::Err { .. }));
+        }
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
+    #[test]
+    fn power_actuation_rejects_out_of_range_values() {
+        use crate::control::{handle_as, Access, Request, Response};
+        let path = seat_file("power-bounds");
+        let mut o = Ostiarius::new(MockLauncher::default())
+            .with_seat_path(path.clone())
+            .with_power_actuator(Box::new(MockPowerActuator::default()));
+        assert!(matches!(handle_as(&mut o, Access::Power, Request::SetPowerPolicy { policy: 11 }), Response::Err { .. }));
+        assert!(matches!(handle_as(&mut o, Access::Power, Request::SetBacklight { percent: 101 }), Response::Err { .. }));
+        assert!(matches!(handle_as(&mut o, Access::Power, Request::SetEnergyCapMw { cap_mw: crate::power::MAX_ENERGY_CAP_MW + 1 }), Response::Err { .. }));
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
     }
 }
 

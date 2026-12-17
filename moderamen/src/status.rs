@@ -160,6 +160,7 @@ mod tests {
                 game_jail: Some((big_jail.clone(), i)),
                 worker_jails: Vec::new(),
                 profile: Some(LeaseProfile::InteractiveRealtime),
+                power: None,
             });
             assert!(
                 t0.elapsed() < Duration::from_millis(200),
@@ -191,6 +192,7 @@ mod tests {
             game_jail: Some(("app-final".into(), 999)),
             worker_jails: Vec::new(),
             profile: Some(LeaseProfile::InteractiveRealtime),
+            power: None,
         };
         let t_final = Instant::now();
         hub.publish(final_snap.clone());

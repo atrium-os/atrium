@@ -153,6 +153,11 @@ impl Conn {
 /// vinculumd restarts. A quiet connection is asked for its status after
 /// 30 s and dropped as hung 10 s later.
 pub fn follow() -> (Receiver<BtMsg>, Sender<BtMsg>) {
+    follow_with_waker(None)
+}
+
+/// Like [`follow`], waking `waker` whenever Bluetooth updates arrive.
+pub fn follow_with_waker(waker: Option<pergola::window::Waker>) -> (Receiver<BtMsg>, Sender<BtMsg>) {
     let (tx, rx) = channel();
     let t = tx.clone();
     let mut backoff = atrium_listen::Backoff::new(Duration::from_secs(3));
@@ -173,21 +178,30 @@ pub fn follow() -> (Receiver<BtMsg>, Sender<BtMsg>) {
                 };
                 probing = false;
                 let sent = match m {
-                    Event::Devices { devices } => t.send(BtMsg::Devices(Some(devices))),
-                    Event::Battery { address, percent } => t.send(BtMsg::Battery { address, percent }),
+                    Event::Devices { devices } => t.send(BtMsg::Devices(Some(devices))).map(|()| true),
+                    Event::Battery { address, percent } => t.send(BtMsg::Battery { address, percent }).map(|()| true),
                     Event::Connected { .. } | Event::Disconnected { .. } | Event::Paired { .. } => {
                         ok = c.send(&Request::Devices).is_ok();
-                        Ok(())
+                        Ok(false)
                     }
-                    _ => Ok(()),
+                    _ => Ok(false),
                 };
-                if sent.is_err() {
-                    return;
+                match sent {
+                    Ok(true) => {
+                        if let Some(w) = &waker {
+                            w.wake();
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(_) => return,
                 }
             }
         }
         if t.send(BtMsg::Devices(None)).is_err() {
             return;
+        }
+        if let Some(w) = &waker {
+            w.wake();
         }
         backoff.after(path(), began.elapsed());
     });

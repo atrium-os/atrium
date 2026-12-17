@@ -169,6 +169,7 @@ pub fn idle_suspicious(t: &Telemetry) -> bool {
 }
 
 /// What the controller reported as the envelope, read once at start.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub cap_min_w: u32,
@@ -239,6 +240,7 @@ pub const fn workload_mask_smu14(profile: Profile) -> u32 {
 
 /// The requests a backend carries out. Every value is inside `Limits`, and
 /// never above the controller's default (rule 3).
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Levers {
     pub cap_w: u32,

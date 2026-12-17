@@ -19,6 +19,9 @@ pub const DEFAULT_WM_SOCKET: &str = "/var/run/atrium/moderamen-wm/moderamend-wm.
 /// Default read-only status socket path for cooperative batch daemons.
 pub const DEFAULT_STATUS_SOCKET: &str = "/var/run/atrium/moderamen-status/moderamend-status.sock";
 
+/// Default power policy & inhibitor control socket path (mounted into shell/session/apps).
+pub const DEFAULT_POWER_SOCKET: &str = "/var/run/atrium/moderamen-power/moderamend-power.sock";
+
 /// Expected `app_id` in the Portcullis launch registry for `forum-wm`.
 pub const FORUM_WM_APP_ID: &str = "org.atrium.forum-wm";
 
@@ -200,6 +203,8 @@ pub struct StatusSnapshot {
     pub worker_jails: Vec<JailRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<LeaseProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<PowerStatusSnapshot>,
 }
 
 impl StatusSnapshot {
@@ -211,6 +216,7 @@ impl StatusSnapshot {
             game_jail: None,
             worker_jails: Vec::new(),
             profile: None,
+            power: None,
         }
     }
 
@@ -222,8 +228,208 @@ impl StatusSnapshot {
             game_jail: Some(lease.game_jail.clone()),
             worker_jails: lease.worker_jails.clone(),
             profile: Some(lease.profile),
+            power: None,
         }
     }
+
+    /// Attach an updated power status snapshot.
+    pub fn with_power(mut self, power: PowerStatusSnapshot) -> Self {
+        self.power = Some(power);
+        self
+    }
+}
+
+/// Posture selection mode (`docs/spec/power-and-sleep.md` D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum PostureMode {
+    #[default]
+    Auto,
+    Manual { level: u8 },
+}
+
+/// Current idle pipeline stage (`moderamend` idle state machine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleStage {
+    #[default]
+    Active,
+    Dimmed,
+    Locked,
+    DisplayOff,
+    Suspended,
+}
+
+/// Type of power inhibitor lease held by a client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InhibitKind {
+    /// Prevent display dim/lock/blank (also implies `SystemSleep` inhibition).
+    DisplayBlank,
+    /// Prevent automatic idle suspend while allowing display dim/off.
+    SystemSleep,
+}
+
+/// ACPI AC/battery/lid/thermal supply state tracked by `moderamend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpiSupplyState {
+    pub on_ac: bool,
+    pub battery_percent: Option<u8>,
+    pub battery_charging: bool,
+    pub lid_open: bool,
+    pub external_displays: u32,
+    pub thermal_critical: bool,
+}
+
+impl Default for AcpiSupplyState {
+    fn default() -> Self {
+        Self {
+            on_ac: true,
+            battery_percent: None,
+            battery_charging: false,
+            lid_open: true,
+            external_displays: 0,
+            thermal_critical: false,
+        }
+    }
+}
+
+/// Configurable AC/battery idle and display timeouts (`0` disables that stage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleTimeouts {
+    pub ac_dim_secs: u64,
+    pub ac_lock_secs: u64,
+    /// D3 lock-to-display-off grace on AC (default `30` s).
+    pub ac_lock_display_off_secs: u64,
+    pub ac_suspend_secs: u64,
+    pub bat_dim_secs: u64,
+    pub bat_lock_secs: u64,
+    /// D3 lock-to-display-off grace on battery (default `15` s).
+    pub bat_lock_display_off_secs: u64,
+    pub bat_suspend_secs: u64,
+    pub dim_backlight_percent: u8,
+    pub normal_backlight_percent: u8,
+    pub low_battery_threshold: u8,
+}
+
+impl Default for IdleTimeouts {
+    fn default() -> Self {
+        Self {
+            ac_dim_secs: 300,
+            ac_lock_secs: 600,
+            ac_lock_display_off_secs: 30,
+            ac_suspend_secs: 0,
+            bat_dim_secs: 120,
+            bat_lock_secs: 180,
+            bat_lock_display_off_secs: 15,
+            bat_suspend_secs: 600,
+            dim_backlight_percent: 20,
+            normal_backlight_percent: 80,
+            low_battery_threshold: 20,
+        }
+    }
+}
+
+impl IdleTimeouts {
+    pub const MAX_TIMEOUT_SECS: u64 = 86_400;
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        for &t in &[
+            self.ac_dim_secs,
+            self.ac_lock_secs,
+            self.ac_lock_display_off_secs,
+            self.ac_suspend_secs,
+            self.bat_dim_secs,
+            self.bat_lock_secs,
+            self.bat_lock_display_off_secs,
+            self.bat_suspend_secs,
+        ] {
+            if t > Self::MAX_TIMEOUT_SECS {
+                return Err("timeout exceeds 86400s");
+            }
+        }
+        if self.dim_backlight_percent > 100 || self.normal_backlight_percent > 100 {
+            return Err("backlight percentage exceeds 100");
+        }
+        if self.low_battery_threshold > 100 {
+            return Err("low_battery_threshold exceeds 100");
+        }
+        Ok(())
+    }
+}
+
+/// Power status snapshot returned on `moderamend-power.sock` and mirrored in `StatusSnapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerStatusSnapshot {
+    pub posture_mode: PostureMode,
+    pub baseline_posture: u8,
+    pub stage: IdleStage,
+    pub on_ac: bool,
+    pub battery_percent: Option<u8>,
+    pub battery_charging: bool,
+    pub lid_open: bool,
+    pub external_displays: u32,
+    pub thermal_critical: bool,
+    pub blank_inhibited: bool,
+    pub sleep_inhibited: bool,
+    pub active_inhibitors: usize,
+    pub timeouts: IdleTimeouts,
+}
+
+/// Explicit user-requested power transition from session chrome (`forum-bar`, `vestibulum`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserPowerAction {
+    Lock,
+    Suspend,
+    Reboot,
+    Shutdown,
+}
+
+/// Inbound frames accepted on `moderamend-power.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PowerFrame {
+    QueryPower,
+    AcquireInhibit {
+        kind: InhibitKind,
+        ttl_ms: u64,
+        reason: String,
+    },
+    ReleaseInhibit {
+        inhibit_id: u64,
+    },
+    SetPosture {
+        mode: PostureMode,
+    },
+    SetTimeouts {
+        timeouts: IdleTimeouts,
+    },
+    RequestAction {
+        action: UserPowerAction,
+    },
+    NoteActivity,
+    SetExternalDisplays {
+        count: u32,
+    },
+}
+
+/// Outbound replies emitted on `moderamend-power.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PowerReply {
+    Status(PowerStatusSnapshot),
+    InhibitOk {
+        inhibit_id: u64,
+        expires_in_ms: u64,
+    },
+    Released {
+        inhibit_id: u64,
+    },
+    Ok,
+    Denied {
+        reason: String,
+    },
 }
 
 fn has_dotdot(bytes: &[u8]) -> bool {

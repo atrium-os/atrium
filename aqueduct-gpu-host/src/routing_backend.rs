@@ -18,13 +18,15 @@
 //! pixel).
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use aqueduct_gpu::ids::ResourceId;
 use aqueduct_gpu::backends::BackendId;
 
 use crate::backend::Backend;
+use crate::energy_surface::{EnergySnapshot, EnergySurface};
 pub use crate::hotswap::{HotswapError, HotswapState, HotswapStatus};
 
 /// State-slot ids for latest-wins pipeline/image properties in the residency
@@ -47,6 +49,9 @@ const SETTLE_THRESHOLD: u32 = 16;
 /// Once settled on Tier-2, re-score only every Nth frame (between ticks,
 /// dispatch to the held assignment without paying the verdict).
 const DECIMATE_EVERY: u64 = 8;
+/// Slow polling interval for the read-only system energy surface
+/// (`energy-policy.md`: slow unidirectional read, never per-frame syscalls).
+const ENERGY_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 /// Per-channel tolerance (0..=255) for auto-certification's runtime
 /// differential — a couple of LSBs to absorb sRGB / float→unorm rounding
 /// between the CPU rasteriser and the GPU. Gross divergence still fails.
@@ -207,6 +212,16 @@ pub struct RoutingBackend {
     /// frame dispatched there needs them. So a CPU-routed surface never
     /// uploads its resources to the GPU.
     residency: Mutex<ResidencyState>,
+    /// Optional slow read-only system energy surface driving live mode + GPU
+    /// residency updates (`docs/spec/power-and-sleep.md` Decision D4).
+    energy_surface: Option<Arc<dyn EnergySurface>>,
+    /// Timestamp and last snapshot observed by `maybe_refresh_energy_surface`.
+    energy_state: Mutex<(Option<Instant>, Option<EnergySnapshot>)>,
+    /// Set whenever a mode/residency update happens so settled Tier-2 surfaces
+    /// bypass decimation on the next frame.
+    energy_dirty: AtomicBool,
+    /// Number of energy-surface samples applied.
+    energy_refreshes: AtomicU64,
 }
 
 impl RoutingBackend {
@@ -246,6 +261,79 @@ impl RoutingBackend {
             trust_all: false,
             auto_certify: false,
             residency: Mutex::new(ResidencyState::new()),
+            energy_surface: None,
+            energy_state: Mutex::new((None, None)),
+            energy_dirty: AtomicBool::new(false),
+            energy_refreshes: AtomicU64::new(0),
+        }
+    }
+
+    /// Attach a slow-polled read-only [`EnergySurface`] that dynamically updates
+    /// routing mode (`Perf` / `Balanced` / `Battery`) and live GPU residency.
+    pub fn with_energy_surface(mut self, surface: Arc<dyn EnergySurface>) -> Self {
+        self.energy_surface = Some(surface);
+        self
+    }
+
+    /// Current routing mode inside the frame router.
+    pub fn route_mode(&self) -> RouteMode {
+        self.router.lock().unwrap().mode()
+    }
+
+    /// Explicitly update the routing mode and trigger an immediate re-score on
+    /// settled Tier-2 surfaces.
+    pub fn set_route_mode(&self, mode: RouteMode) {
+        let mut r = self.router.lock().unwrap();
+        if r.mode() != mode {
+            r.set_mode(mode);
+            self.energy_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// Number of read-only energy surface refreshes completed.
+    pub fn energy_refreshes(&self) -> u64 {
+        self.energy_refreshes.load(Ordering::Acquire)
+    }
+
+    /// Sample the attached [`EnergySurface`] immediately and synchronize the
+    /// live router mode and GPU residency model.
+    pub fn refresh_energy_surface(&self, now_s: f64) -> Option<EnergySnapshot> {
+        let surface = self.energy_surface.as_ref()?;
+        let snap = surface.sample()?;
+        {
+            let mut r = self.router.lock().unwrap();
+            r.set_mode(snap.mode);
+            if let Some(gpu_state) = snap.live_gpu_state {
+                r.sync_gpu_state(gpu_state, now_s);
+            }
+        }
+        let changed = {
+            let mut st = self.energy_state.lock().unwrap();
+            let prev = st.1;
+            st.0 = Some(Instant::now());
+            st.1 = Some(snap);
+            prev != Some(snap)
+        };
+        if changed {
+            self.energy_dirty.store(true, Ordering::Release);
+        }
+        self.energy_refreshes.fetch_add(1, Ordering::AcqRel);
+        Some(snap)
+    }
+
+    fn maybe_refresh_energy_surface(&self, now_s: f64) {
+        if self.energy_surface.is_none() {
+            return;
+        }
+        let due = {
+            let st = self.energy_state.lock().unwrap();
+            match st.0 {
+                None => true,
+                Some(ts) => ts.elapsed() >= ENERGY_REFRESH_INTERVAL,
+            }
+        };
+        if due {
+            let _ = self.refresh_energy_surface(now_s);
         }
     }
 
@@ -865,6 +953,9 @@ impl Backend for RoutingBackend {
         // one is never re-run); needs a readback buffer + known target dims.
         // Skipped when drained or detached so no Tier-3 probe is issued.
         let drained_or_detached = self.is_drained_or_detached();
+        let now_s = n as f64 / 60.0;
+        self.maybe_refresh_energy_surface(now_s);
+        let energy_changed = self.energy_dirty.swap(false, Ordering::AcqRel);
         if self.auto_certify && !drained_or_detached && !dst_buffers.is_empty() {
             let uncertified: Vec<u32> = {
                 let policy = self.policy.lock().unwrap();
@@ -904,7 +995,7 @@ impl Backend for RoutingBackend {
             let effective = if drained_or_detached || !eligible {
                 self.skipped.fetch_add(1, Ordering::Relaxed);
                 policy.home()
-            } else if settled_on_cpu && n % DECIMATE_EVERY != 0 {
+            } else if settled_on_cpu && !energy_changed && n % DECIMATE_EVERY != 0 {
                 self.skipped.fetch_add(1, Ordering::Relaxed);
                 policy.surface_assignment(surf).unwrap_or_else(|| policy.home())
             } else {
@@ -918,7 +1009,7 @@ impl Backend for RoutingBackend {
                         t3 = t3.plus(tier3_exec_cost(&self.profile, fs, *px));
                     }
                 }
-                let verdict = self.router.lock().unwrap().route_costs(t2, t3, n as f64 / 60.0).tier;
+                let verdict = self.router.lock().unwrap().route_costs(t2, t3, now_s).tier;
                 self.scored.fetch_add(1, Ordering::Relaxed);
                 policy.record_frame(surf, verdict)
             };
@@ -1242,5 +1333,109 @@ mod tests {
         // After migration, readback comes from Tier-3 (marker 3).
         assert_eq!(rb.buffer_read_bytes(dst, 0, 2).unwrap(), vec![3, 3]);
         assert_eq!(rb.assignment_counts(), (0, 1));
+    }
+
+    struct MockEnergySurface {
+        state: Mutex<Option<EnergySnapshot>>,
+    }
+
+    impl MockEnergySurface {
+        fn new(mode: RouteMode, gpu: Option<crate::router::GpuPowerState>) -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(Some(EnergySnapshot {
+                    mode,
+                    live_gpu_state: gpu,
+                })),
+            })
+        }
+
+        fn set(&self, mode: RouteMode, gpu: Option<crate::router::GpuPowerState>) {
+            *self.state.lock().unwrap() = Some(EnergySnapshot {
+                mode,
+                live_gpu_state: gpu,
+            });
+        }
+    }
+
+    impl EnergySurface for MockEnergySurface {
+        fn sample(&self) -> Option<EnergySnapshot> {
+            *self.state.lock().unwrap()
+        }
+    }
+
+    #[test]
+    fn dynamic_energy_surface_migrates_between_tier2_and_tier3() {
+        use crate::router::GpuPowerState;
+
+        let t2 = Counting::new(2);
+        let t3 = Counting::new(3);
+        let surface = MockEnergySurface::new(RouteMode::Battery, Some(GpuPowerState::Asleep));
+        let rb = RoutingBackend::new(
+            t2.clone(),
+            t3.clone(),
+            DeviceProfile::discrete_rdna3_pcie4x16(),
+            CpuProfile::apple_m4_max(),
+            crate::router::GpuPowerModel::discrete_rdna3(),
+            RouteMode::Battery,
+        )
+        .with_energy_surface(surface.clone())
+        .with_trusted_tiers();
+
+        let (img, pipe, dst) = (ResourceId(1), ResourceId(2), ResourceId(3));
+        // On Battery with an asleep discrete GPU, the 50 mJ wake penalty keeps
+        // even a 1080p heavy frame on Tier-2; once Perf + Active arrives on the
+        // energy surface, the exact same frame migrates to Tier-3.
+        rb.image_created(img, 1920, 1080);
+        rb.pipeline_created(pipe, &spirv_alu(40), &spirv_alu(200));
+        let f = frame(img, pipe, dst);
+
+        for t in 1..=25 {
+            let _ = rb.refresh_energy_surface(t as f64 / 60.0);
+            assert!(rb.submit_frame(ResourceId(9), t, &f));
+        }
+        assert_eq!(t2.submits.load(Ordering::Relaxed), 25);
+        assert_eq!(t3.submits.load(Ordering::Relaxed), 0);
+        assert!(rb.energy_refreshes() >= 1);
+
+        // Switch kernel energy surface to Perf + Active GPU -> settles onto Tier-3.
+        surface.set(RouteMode::Perf, Some(GpuPowerState::Active));
+        let _ = rb.refresh_energy_surface(0.5);
+        assert_eq!(rb.route_mode(), RouteMode::Perf);
+
+        let before_t3 = t3.submits.load(Ordering::Relaxed);
+        for t in 26..=110 {
+            let _ = rb.refresh_energy_surface(t as f64 / 60.0);
+            assert!(rb.submit_frame(ResourceId(9), t, &f));
+        }
+        assert!(
+            t3.submits.load(Ordering::Relaxed) > before_t3,
+            "expected Perf + Active GPU to migrate to Tier-3"
+        );
+        assert_eq!(rb.assignment_counts(), (0, 1));
+
+        // Switch back to Battery + Asleep GPU -> reverts the same surface to Tier-2.
+        surface.set(RouteMode::Battery, Some(GpuPowerState::Asleep));
+        let _ = rb.refresh_energy_surface(2.0);
+        assert_eq!(rb.route_mode(), RouteMode::Battery);
+        for t in 111..=160 {
+            let _ = rb.refresh_energy_surface(t as f64 / 60.0);
+            assert!(rb.submit_frame(ResourceId(9), t, &f));
+        }
+        assert_eq!(rb.assignment_counts(), (1, 0), "expected Battery + Asleep to revert to Tier-2");
+
+        // Protocol A drain_to_home() always wins over Perf energy surface.
+        surface.set(RouteMode::Perf, Some(GpuPowerState::Active));
+        let _ = rb.refresh_energy_surface(3.0);
+        let state = rb.drain_to_home();
+        assert!(matches!(state, HotswapState::Quiesced | HotswapState::Detached));
+        let t3_frozen = t3.submits.load(Ordering::Relaxed);
+        for t in 161..=170 {
+            assert!(rb.submit_frame(ResourceId(9), t, &f));
+        }
+        assert_eq!(
+            t3.submits.load(Ordering::Relaxed),
+            t3_frozen,
+            "drain_to_home must override Perf surface"
+        );
     }
 }

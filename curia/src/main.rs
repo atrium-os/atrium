@@ -624,6 +624,10 @@ fn main() {
         });
     }
     let mut next_gm = Instant::now();
+    let power = Mutable::with_dirty(curia::power::PowerPage::default(), dirty.clone());
+    let power_scroll = Mutable::with_dirty(Default::default(), dirty.clone());
+    let (power_tx, power_rx) = channel::<curia::power::PowerGot>();
+    let mut next_power = Instant::now();
     let apps = Mutable::with_dirty(curia::apps::AppsPage::default(), dirty.clone());
     let (atx, arx) = channel();
     let apps_refreshing = Arc::new(AtomicBool::new(false));
@@ -662,7 +666,7 @@ fn main() {
     let (fde_tx, fde_rx) = channel::<Result<Result<curia::fde::FdeStatus, String>, Result<String, String>>>();
     let mut next_fde = Instant::now();
     let palette = CommandPaletteState::with_dirty(dirty.clone());
-    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), gpu_trial: gpu_trial.clone(), security_keys: security_keys.clone(), sk_name: Mutable::with_dirty(Default::default(), dirty.clone()), fde: fde.clone(), fde_pin: Mutable::with_dirty(pergola::text_edit::TextEdit::new("").secret(true), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), game_mode: game_mode.clone(), game_mode_scroll, apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
+    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), gpu_trial: gpu_trial.clone(), security_keys: security_keys.clone(), sk_name: Mutable::with_dirty(Default::default(), dirty.clone()), fde: fde.clone(), fde_pin: Mutable::with_dirty(pergola::text_edit::TextEdit::new("").secret(true), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), power: power.clone(), power_scroll, sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), game_mode: game_mode.clone(), game_mode_scroll, apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
     let view_keys = view.clone();
     let (ptx, prx) = channel();
     let refreshing = Arc::new(AtomicBool::new(false));
@@ -1095,6 +1099,41 @@ fn main() {
                         let _ = gm_save_tx.send(gm.clone());
                     }
                 }
+            }
+        }
+        // Power & Battery page: poll and apply changes via moderamend-power.sock.
+        {
+            let mut pwr = power.get_cloned();
+            let mut pwr_changed = false;
+            while let Ok(g) = power_rx.try_recv() {
+                pwr.apply(g);
+                pwr_changed = true;
+            }
+            if which.get() == curia::view::Which::Power {
+                if Instant::now() >= next_power {
+                    next_power = Instant::now() + Duration::from_secs(3);
+                    pwr.refresh();
+                }
+            } else {
+                next_power = Instant::now();
+            }
+            let pwr_wants = pwr.take_wants();
+            if pwr_changed || !pwr_wants.is_empty() {
+                power.set(pwr);
+            }
+            for w in pwr_wants {
+                let tx = power_tx.clone();
+                std::thread::spawn(move || {
+                    let msg = match w {
+                        curia::power::PowerWant::Refresh => {
+                            curia::power::PowerGot::Status(curia::power::query_power_default())
+                        }
+                        ref other => {
+                            curia::power::PowerGot::Updated(curia::power::send_want_default(other))
+                        }
+                    };
+                    let _ = tx.send(msg);
+                });
             }
         }
         // The Printers page: asked again every 5 s while it shows, and

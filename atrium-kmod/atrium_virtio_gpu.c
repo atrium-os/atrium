@@ -301,6 +301,8 @@ struct atrium_gpu_softc {
 	struct mtx                     vblank_mtx; /* guards seq + co_active */
 	sbintime_t                     vblank_period_sbt[ATRIUM_GPU_MAX_SCANOUTS];
 	bool                           vblank_active[ATRIUM_GPU_MAX_SCANOUTS];
+	bool                           vblank_was_active[ATRIUM_GPU_MAX_SCANOUTS];
+	bool                           suspended;
 	/* Per-connector callout cookie: { softc*, connector_id }. The
 	 * cookie's address is the callout's `arg`; we can't pack the
 	 * softc pointer + conn into a single void* on 64-bit kernels
@@ -1851,7 +1853,7 @@ atrium_display_vblank_tick(void *arg)
 	if (sc->queued_flip[conn].resource_id != 0 && sc->vblank_tq != NULL) {
 		taskqueue_enqueue(sc->vblank_tq, &sc->vblank_task[conn]);
 	}
-	if (sc->vblank_active[conn]) {
+	if (sc->vblank_active[conn] && !sc->suspended) {
 		/* Sub-tick precision via _sbt variant: `kern.hz=100` would
 		 * otherwise floor us to 10ms = 100Hz scheduling regardless
 		 * of the actual panel refresh. */
@@ -1945,9 +1947,14 @@ atrium_display_vblank_start(struct atrium_gpu_softc *sc, uint32_t conn,
 
 	mtx_lock(&sc->vblank_mtx);
 	sc->vblank_period_sbt[conn] = period;
-	sc->vblank_active[conn] = true;
 	sc->vblank_cookie[conn].sc = sc;
 	sc->vblank_cookie[conn].conn = conn;
+	if (sc->suspended) {
+		sc->vblank_was_active[conn] = true;
+		mtx_unlock(&sc->vblank_mtx);
+		return;
+	}
+	sc->vblank_active[conn] = true;
 	/* callout_reset_sbt on a callout_init_mtx-bound callout requires
 	 * the bound mtx held. Re-arm under lock. */
 	callout_reset_sbt(&sc->vblank_co[conn], period, 0,
@@ -3281,14 +3288,68 @@ atrium_virtio_gpu_detach(device_t dev)
 	return (0);
 }
 
+static int
+atrium_virtio_gpu_suspend(device_t dev)
+{
+	struct atrium_gpu_softc *sc = device_get_softc(dev);
+
+	mtx_lock(&sc->vblank_mtx);
+	sc->suspended = true;
+	for (uint32_t i = 0; i < ATRIUM_GPU_MAX_SCANOUTS; i++) {
+		sc->vblank_was_active[i] = sc->vblank_active[i];
+		sc->vblank_active[i] = false;
+	}
+	mtx_unlock(&sc->vblank_mtx);
+
+	for (uint32_t i = 0; i < ATRIUM_GPU_MAX_SCANOUTS; i++)
+		callout_drain(&sc->vblank_co[i]);
+	if (sc->vblank_tq != NULL) {
+		for (uint32_t i = 0; i < ATRIUM_GPU_MAX_SCANOUTS; i++)
+			taskqueue_drain(sc->vblank_tq, &sc->vblank_task[i]);
+	}
+	if (sc->ctrl_vq != NULL)
+		virtqueue_disable_intr(sc->ctrl_vq);
+	return (0);
+}
+
+static int
+atrium_virtio_gpu_resume(device_t dev)
+{
+	struct atrium_gpu_softc *sc = device_get_softc(dev);
+
+	if (sc->ctrl_vq != NULL)
+		(void)virtqueue_enable_intr(sc->ctrl_vq);
+
+	mtx_lock(&sc->vblank_mtx);
+	sc->suspended = false;
+	for (uint32_t i = 0; i < ATRIUM_GPU_MAX_SCANOUTS; i++) {
+		if (sc->vblank_was_active[i]) {
+			sbintime_t period = sc->vblank_period_sbt[i];
+			if (period <= 0)
+				period = SBT_1S / 60;
+			sc->vblank_was_active[i] = false;
+			sc->vblank_active[i] = true;
+			sc->vblank_cookie[i].sc = sc;
+			sc->vblank_cookie[i].conn = i;
+			callout_reset_sbt(&sc->vblank_co[i], period, 0,
+			    atrium_display_vblank_tick, &sc->vblank_cookie[i], 0);
+		}
+		cv_broadcast(&sc->vblank_cv[i]);
+	}
+	mtx_unlock(&sc->vblank_mtx);
+	return (0);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Driver glue                                                                */
 /* ------------------------------------------------------------------------- */
 
 static device_method_t atrium_virtio_gpu_methods[] = {
-	DEVMETHOD(device_probe,  atrium_virtio_gpu_probe),
-	DEVMETHOD(device_attach, atrium_virtio_gpu_attach),
-	DEVMETHOD(device_detach, atrium_virtio_gpu_detach),
+	DEVMETHOD(device_probe,   atrium_virtio_gpu_probe),
+	DEVMETHOD(device_attach,  atrium_virtio_gpu_attach),
+	DEVMETHOD(device_detach,  atrium_virtio_gpu_detach),
+	DEVMETHOD(device_suspend, atrium_virtio_gpu_suspend),
+	DEVMETHOD(device_resume,  atrium_virtio_gpu_resume),
 	DEVMETHOD_END
 };
 

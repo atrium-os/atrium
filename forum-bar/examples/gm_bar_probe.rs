@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 #[allow(dead_code)]
 mod game_mode;
 
+#[path = "../src/power.rs"]
+#[allow(dead_code)]
+mod power;
+
 use game_mode::{follow, query_status_fail_open, GameModeShown};
 
 fn wait_for<F>(

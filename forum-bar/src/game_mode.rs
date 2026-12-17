@@ -22,7 +22,6 @@ pub const MAX_STATUS_FRAME_BYTES: usize = 16 * 1024;
 const MAX_JSON_DEPTH: usize = 8;
 const MAX_JSON_STR_BYTES: usize = 4096;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(80);
-const SUBSCRIBER_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Resolve `moderamend-status.sock` (`$MODERAMEN_STATUS_SOCK` if non-empty, else default).
@@ -256,6 +255,98 @@ impl<'a> JsonCursor<'a> {
         Ok(())
     }
 
+    fn parse_u64(&mut self) -> Result<u64, &'static str> {
+        self.skip_ws();
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err("expected unsigned integer");
+        }
+        let s = std::str::from_utf8(self.bytes.get(start..self.pos).ok_or("bad range")?)
+            .map_err(|_| "bad utf8")?;
+        s.parse::<u64>().map_err(|_| "u64 overflow")
+    }
+
+    fn parse_posture_mode(&mut self) -> Result<crate::power::PowerPosture, &'static str> {
+        self.expect_byte(b'{')?;
+        let mut mode = String::new();
+        let mut level: Option<u64> = None;
+        if self.peek() != Some(b'}') {
+            loop {
+                let k = self.parse_string()?;
+                self.expect_byte(b':')?;
+                match k.as_str() {
+                    "mode" => mode = self.parse_string()?,
+                    "level" => level = Some(self.parse_u64()?),
+                    _ => self.skip_value(0)?,
+                }
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        break;
+                    }
+                    _ => return Err("expected , or } in posture_mode"),
+                }
+            }
+        } else {
+            self.pos += 1;
+        }
+        Ok(crate::power::PowerPosture::from_wire(&mode, level))
+    }
+
+    fn parse_power_object(&mut self) -> Result<crate::power::PowerShown, &'static str> {
+        self.expect_byte(b'{')?;
+        let mut out = crate::power::PowerShown {
+            available: true,
+            ..crate::power::PowerShown::default()
+        };
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(out);
+        }
+        loop {
+            let key = self.parse_string()?;
+            self.expect_byte(b':')?;
+            match key.as_str() {
+                "posture_mode" => out.posture = self.parse_posture_mode()?,
+                "baseline_posture" => out.baseline_posture = self.parse_u64()?.min(10) as u8,
+                "stage" => out.stage = sanitize_token(&self.parse_string()?),
+                "on_ac" => out.on_ac = self.parse_bool()?,
+                "battery_percent" => {
+                    if self.peek() == Some(b'n') {
+                        self.take_literal(b"null")?;
+                        out.battery_percent = None;
+                    } else {
+                        out.battery_percent = Some(self.parse_u64()?.min(100) as u8);
+                    }
+                }
+                "battery_charging" => out.battery_charging = self.parse_bool()?,
+                "lid_open" => out.lid_open = self.parse_bool()?,
+                "thermal_critical" => out.thermal_critical = self.parse_bool()?,
+                "blank_inhibited" => out.blank_inhibited = self.parse_bool()?,
+                "sleep_inhibited" => out.sleep_inhibited = self.parse_bool()?,
+                "active_inhibitors" => out.active_inhibitors = self.parse_u64()? as usize,
+                _ => self.skip_value(0)?,
+            }
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("expected , or } in power object"),
+            }
+        }
+        Ok(out)
+    }
+
     fn skip_value(&mut self, depth: usize) -> Result<(), &'static str> {
         if depth > MAX_JSON_DEPTH {
             return Err("json nesting too deep");
@@ -375,8 +466,16 @@ fn sanitize_token(s: &str) -> String {
         .collect()
 }
 
-/// Strictly parse one `moderamend::proto::StatusSnapshot` JSON payload.
+/// Strictly parse one `moderamend::proto::StatusSnapshot` JSON payload for Game Mode.
+#[allow(dead_code)]
 pub fn parse_status_json(bytes: &[u8]) -> Result<GameModeShown, &'static str> {
+    parse_status_and_power_json(bytes).map(|(gm, _)| gm)
+}
+
+/// Strictly parse one `moderamend::proto::StatusSnapshot` JSON payload (Game Mode + Power).
+pub fn parse_status_and_power_json(
+    bytes: &[u8],
+) -> Result<(GameModeShown, crate::power::PowerShown), &'static str> {
     if bytes.len() > MAX_STATUS_FRAME_BYTES {
         return Err("oversized status json");
     }
@@ -386,6 +485,7 @@ pub fn parse_status_json(bytes: &[u8]) -> Result<GameModeShown, &'static str> {
     let mut active: Option<bool> = None;
     let mut owner: Option<String> = None;
     let mut jail_name: Option<String> = None;
+    let mut power = crate::power::PowerShown::default();
     if cur.peek() != Some(b'}') {
         loop {
             let key = cur.parse_string()?;
@@ -409,6 +509,13 @@ pub fn parse_status_json(bytes: &[u8]) -> Result<GameModeShown, &'static str> {
                 "game_jail" => {
                     jail_name = cur.parse_jail_name()?;
                 }
+                "power" => {
+                    if cur.peek() == Some(b'n') {
+                        cur.take_literal(b"null")?;
+                    } else {
+                        power = cur.parse_power_object()?;
+                    }
+                }
                 _ => cur.skip_value(1)?,
             }
             match cur.peek() {
@@ -423,87 +530,143 @@ pub fn parse_status_json(bytes: &[u8]) -> Result<GameModeShown, &'static str> {
     if cur.pos != bytes.len() {
         return Err("trailing json bytes");
     }
-    Ok(GameModeShown {
-        available: true,
-        active: active.ok_or("missing active field")?,
-        owner,
-        jail_name,
-    })
+    Ok((
+        GameModeShown {
+            available: true,
+            active: active.ok_or("missing active field")?,
+            owner,
+            jail_name,
+        },
+        power,
+    ))
 }
 
 /// Read one bounded status snapshot frame from a connected stream (fail-open).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn read_status_from_stream<R: Read>(reader: &mut R) -> GameModeShown {
+    read_status_and_power_from_stream(reader).0
+}
+
+/// Read one bounded Game Mode + Power status snapshot frame (fail-open).
+pub fn read_status_and_power_from_stream<R: Read>(
+    reader: &mut R,
+) -> (GameModeShown, crate::power::PowerShown) {
     let Ok(Some(bytes)) = read_status_frame_bounded(reader, MAX_STATUS_FRAME_BYTES) else {
-        return GameModeShown::default();
+        return (GameModeShown::default(), crate::power::PowerShown::default());
     };
-    parse_status_json(&bytes).unwrap_or_default()
+    parse_status_and_power_json(&bytes).unwrap_or_default()
 }
 
 /// Fail-open single-shot query to `sock` (`EOF` / `ECONNREFUSED` / timeout / bad data -> inactive).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn query_status_at(sock: &Path, timeout: Duration) -> GameModeShown {
+    query_status_and_power_at(sock, timeout).0
+}
+
+/// Fail-open single-shot query returning Game Mode + Power state.
+pub fn query_status_and_power_at(
+    sock: &Path,
+    timeout: Duration,
+) -> (GameModeShown, crate::power::PowerShown) {
     let Ok(mut stream) = UnixStream::connect(sock) else {
-        return GameModeShown::default();
+        return (GameModeShown::default(), crate::power::PowerShown::default());
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    read_status_from_stream(&mut stream)
+    read_status_and_power_from_stream(&mut stream)
 }
 
 /// Fail-open single-shot query using `status_socket_path()`.
+#[allow(dead_code)]
 pub fn query_status_fail_open() -> GameModeShown {
     query_status_at(&status_socket_path(), QUERY_TIMEOUT)
+}
+
+/// Fail-open single-shot Game Mode + Power query using `status_socket_path()`.
+pub fn query_status_and_power_fail_open() -> (GameModeShown, crate::power::PowerShown) {
+    query_status_and_power_at(&status_socket_path(), QUERY_TIMEOUT)
 }
 
 /// Background non-blocking subscriber for `moderamend-status.sock`.
 ///
 /// Emits `GameModeShown` on connect and on each pushed snapshot, falling back to
 /// `GameModeShown::default()` on disconnect/EOF so `BarView` never blocks.
+#[allow(dead_code)]
 pub fn follow() -> Receiver<GameModeShown> {
-    follow_at(status_socket_path())
+    follow_with_waker(None)
 }
 
-fn follow_at(path: PathBuf) -> Receiver<GameModeShown> {
+/// Like [`follow`], waking `waker` whenever Game Mode status transitions.
+#[allow(dead_code)]
+pub fn follow_with_waker(waker: Option<pergola::window::Waker>) -> Receiver<GameModeShown> {
+    let (tx, rx) = mpsc::channel();
+    let combined = follow_status_and_power_with_waker(waker);
+    let _ = std::thread::Builder::new()
+        .name("forum-bar-gm-map".into())
+        .spawn(move || {
+            while let Ok((gm, _)) = combined.recv() {
+                if tx.send(gm).is_err() {
+                    break;
+                }
+            }
+        });
+    rx
+}
+
+/// Subscribe to both Game Mode and Power snapshots on a single `moderamend-status.sock` connection.
+pub fn follow_status_and_power_with_waker(
+    waker: Option<pergola::window::Waker>,
+) -> Receiver<(GameModeShown, crate::power::PowerShown)> {
+    follow_at(status_socket_path(), waker)
+}
+
+fn follow_at(
+    path: PathBuf,
+    waker: Option<pergola::window::Waker>,
+) -> Receiver<(GameModeShown, crate::power::PowerShown)> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("forum-bar-gm".into())
         .spawn(move || {
-            let mut last_sent = GameModeShown::default();
+            let mut last_sent = (GameModeShown::default(), crate::power::PowerShown::default());
             loop {
                 match UnixStream::connect(&path) {
                     Ok(mut stream) => {
-                        let _ = stream.set_read_timeout(Some(SUBSCRIBER_READ_TIMEOUT));
+                        let _ = stream.set_read_timeout(None);
                         let _ = stream.set_write_timeout(Some(QUERY_TIMEOUT));
                         loop {
                             match read_status_frame_bounded(&mut stream, MAX_STATUS_FRAME_BYTES) {
                                 Ok(Some(bytes)) => {
-                                    let parsed = parse_status_json(&bytes).unwrap_or_default();
-                                    let stop = !parsed.available;
+                                    let parsed =
+                                        parse_status_and_power_json(&bytes).unwrap_or_default();
+                                    let stop = !parsed.0.available;
                                     if parsed != last_sent {
                                         last_sent = parsed.clone();
                                         if tx.send(parsed).is_err() {
                                             return;
+                                        }
+                                        if let Some(w) = &waker {
+                                            w.wake();
                                         }
                                     }
                                     if stop {
                                         break;
                                     }
                                 }
-                                Ok(None) => break,
-                                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                                    // Keep waiting cleanly on idle connection while checking receiver health?
-                                    // `tx.send` is only on transition so poll once every 1 s read timeout.
-                                    continue;
-                                }
-                                Err(_) => break,
+                                Ok(None) | Err(_) => break,
                             }
                         }
                     }
                     Err(_) => {}
                 }
-                if last_sent != GameModeShown::default() {
-                    last_sent = GameModeShown::default();
-                    if tx.send(GameModeShown::default()).is_err() {
+                let fallback = (GameModeShown::default(), crate::power::PowerShown::default());
+                if last_sent != fallback {
+                    last_sent = fallback.clone();
+                    if tx.send(fallback).is_err() {
                         return;
+                    }
+                    if let Some(w) = &waker {
+                        w.wake();
                     }
                 }
                 std::thread::sleep(RECONNECT_BACKOFF);
@@ -636,5 +799,28 @@ mod tests {
 
         assert_eq!(toggle_over_stream(&mut cli), Ok((true, true)));
         h.join().unwrap();
+    }
+
+    #[test]
+    fn parses_status_snapshot_with_power_telemetry() {
+        let json = br#"{"active":false,"owner":null,"game_jail":null,"power":{"posture_mode":{"mode":"manual","level":2},"baseline_posture":2,"stage":"dimmed","on_ac":false,"battery_percent":64,"battery_charging":false,"lid_open":true,"external_displays":0,"thermal_critical":false,"blank_inhibited":false,"sleep_inhibited":true,"active_inhibitors":1,"timeouts":{"ac_dim_secs":300,"ac_lock_secs":600,"ac_lock_display_off_secs":30,"ac_suspend_secs":0,"bat_dim_secs":120,"bat_lock_secs":180,"bat_lock_display_off_secs":15,"bat_suspend_secs":600,"dim_backlight_percent":20,"normal_backlight_percent":80,"low_battery_threshold":20}}}"#;
+        let (gm, pwr) = parse_status_and_power_json(json).unwrap();
+        assert!(!gm.active);
+        assert!(pwr.available);
+        assert_eq!(pwr.posture, crate::power::PowerPosture::LowPower);
+        assert_eq!(pwr.baseline_posture, 2);
+        assert_eq!(pwr.stage, "dimmed");
+        assert!(!pwr.on_ac);
+        assert_eq!(pwr.battery_percent, Some(64));
+        assert!(!pwr.battery_charging);
+        assert!(pwr.sleep_inhibited);
+        assert_eq!(pwr.active_inhibitors, 1);
+
+        let desktop_json = br#"{"active":true,"owner":"bob","game_jail":["g",1],"power":{"posture_mode":{"mode":"auto"},"baseline_posture":5,"stage":"active","on_ac":true,"battery_percent":null,"battery_charging":false,"lid_open":true,"thermal_critical":false,"blank_inhibited":false,"sleep_inhibited":false,"active_inhibitors":0}}"#;
+        let (gm2, pwr2) = parse_status_and_power_json(desktop_json).unwrap();
+        assert!(gm2.active);
+        assert_eq!(pwr2.posture, crate::power::PowerPosture::Auto);
+        assert!(pwr2.on_ac);
+        assert_eq!(pwr2.battery_percent, None);
     }
 }

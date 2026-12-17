@@ -186,3 +186,14 @@ add include $devfsrules_hide_all
 add include $devfsrules_unhide_basic
 add path 'laminar-ctl' unhide
 add path 'laminar-ctl' mode 0660 user 0 group 65059
+
+# Ostiarius (atrium-ostiarius, power-and-sleep.md §9): jail baseline + backlight
+# nodes for D3 display dim / DPMS off & restore; pinned to uid 50093.
+[atrium_ostiarius=35]
+add include $devfsrules_hide_all
+add include $devfsrules_unhide_basic
+add path 'backlight' unhide
+add path 'backlight*' unhide
+add path 'backlight/*' unhide
+add path 'power' unhide
+add path 'power' mode 0660 user 0 group 50093

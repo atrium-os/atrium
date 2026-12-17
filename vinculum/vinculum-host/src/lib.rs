@@ -36,6 +36,16 @@ pub const MAX_CONNECTIONS: usize = 16;
 pub const DISCONNECT_DRAIN_MS: u64 = 1000;
 /// Protocol violations from one connection before it is dropped.
 pub const MAX_LINK_VIOLATIONS: u32 = 8;
+/// Idle timeout before placing an encrypted BR/EDR link into HCI Sniff Mode (5 s).
+pub const SNIFF_IDLE_MS: u64 = 5_000;
+/// Sniff max interval (0x0320 * 0.625 ms = 500 ms).
+pub const SNIFF_MAX_INTERVAL: u16 = 0x0320;
+/// Sniff min interval (0x00A0 * 0.625 ms = 100 ms).
+pub const SNIFF_MIN_INTERVAL: u16 = 0x00A0;
+/// Sniff attempt count (4 * 1.25 ms = 5 ms).
+pub const SNIFF_ATTEMPT: u16 = 0x0004;
+/// Sniff timeout (2 * 1.25 ms = 2.5 ms).
+pub const SNIFF_TIMEOUT: u16 = 0x0002;
 
 /// A Bluetooth device address with its type, as the controller reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -209,6 +219,8 @@ enum Tag {
     Encrypt(u16),
     /// Read Encryption Key Size on a Classic connection.
     KeySize(u16),
+    /// HCI Sniff / Exit Sniff mode request on a BR/EDR connection.
+    Sniff(u16),
 }
 
 #[derive(Debug)]
@@ -224,6 +236,10 @@ struct Connection {
     encrypted: bool,
     classic: Option<classic::ClassicSec>,
     sig: l2cap::Signaling,
+    mode: hci::Mode,
+    sniff_enabled: bool,
+    sniff_pending: bool,
+    last_acl_ms: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -364,6 +380,39 @@ impl Host {
         !self.out_events.is_empty()
     }
 
+    /// Current link power mode (`Active`, `Hold`, or `Sniff`) for `handle`.
+    pub fn connection_mode(&self, handle: u16) -> Option<hci::Mode> {
+        self.conns.get(&handle).map(|c| c.mode)
+    }
+
+    /// Enable or disable automatic BR/EDR Sniff Mode on `handle` (exiting Sniff immediately if disabled).
+    pub fn set_sniff_enabled(&mut self, handle: u16, enabled: bool, now_ms: u64) {
+        let exit = {
+            let Some(c) = self.conns.get_mut(&handle) else { return };
+            c.sniff_enabled = enabled;
+            if !enabled && c.mode == hci::Mode::Sniff && !c.sniff_pending {
+                c.sniff_pending = true;
+                true
+            } else {
+                false
+            }
+        };
+        if exit {
+            self.issue(to_cmd(hci::ExitSniffMode { connection_handle: handle }), Tag::Sniff(handle));
+            self.pump(now_ms);
+        }
+    }
+
+    fn sniff_eligible(&self, handle: u16, c: &Connection) -> bool {
+        !self.le_only()
+            && c.transport == Transport::BrEdr
+            && c.encrypted
+            && c.sniff_enabled
+            && c.mode == hci::Mode::Active
+            && !c.sniff_pending
+            && !self.closing.iter().any(|x| x.0 == handle)
+    }
+
     /// When [`Host::tick`] must next be called, if ever.
     pub fn deadline(&self) -> Option<u64> {
         let smp = self
@@ -371,6 +420,12 @@ impl Host {
             .values()
             .filter_map(|c| c.smp.as_ref()?.deadline())
             .chain(self.conns.values().filter_map(|c| c.sig.deadline()))
+            .chain(
+                self.conns
+                    .iter()
+                    .filter(|(h, c)| self.sniff_eligible(**h, c))
+                    .map(|(_, c)| c.last_acl_ms.saturating_add(SNIFF_IDLE_MS)),
+            )
             .chain(self.closing.iter().map(|c| c.1))
             .min();
         match (self.cmds.deadline(), smp) {
@@ -385,7 +440,34 @@ impl Host {
         }
         self.smp_tick(now_ms);
         self.l2cap_tick(now_ms);
+        self.sniff_tick(now_ms);
         self.pump(now_ms);
+    }
+
+    fn sniff_tick(&mut self, now_ms: u64) {
+        let due: Vec<u16> = self
+            .conns
+            .iter()
+            .filter(|(h, c)| {
+                self.sniff_eligible(**h, c) && now_ms >= c.last_acl_ms.saturating_add(SNIFF_IDLE_MS)
+            })
+            .map(|(h, _)| *h)
+            .collect();
+        for handle in due {
+            if let Some(c) = self.conns.get_mut(&handle) {
+                c.sniff_pending = true;
+            }
+            self.issue(
+                to_cmd(hci::SniffMode {
+                    connection_handle: handle,
+                    sniff_max_interval: SNIFF_MAX_INTERVAL,
+                    sniff_min_interval: SNIFF_MIN_INTERVAL,
+                    sniff_attempt: SNIFF_ATTEMPT,
+                    sniff_timeout: SNIFF_TIMEOUT,
+                }),
+                Tag::Sniff(handle),
+            );
+        }
     }
 
     // ---- requests from the caller -------------------------------------
@@ -496,6 +578,20 @@ impl Host {
     /// buffer size. Fails if the handle is unknown or the host is not ready.
     pub fn send_l2cap(&mut self, handle: u16, cid: u16, payload: &[u8], now_ms: u64) -> Result<(), &'static str> {
         self.queue_l2cap(handle, cid, payload)?;
+        let exit_sniff = if let Some(c) = self.conns.get_mut(&handle) {
+            c.last_acl_ms = now_ms;
+            if c.transport == Transport::BrEdr && c.mode == hci::Mode::Sniff && !c.sniff_pending {
+                c.sniff_pending = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if exit_sniff {
+            self.issue(to_cmd(hci::ExitSniffMode { connection_handle: handle }), Tag::Sniff(handle));
+        }
         self.pump(now_ms);
         Ok(())
     }
@@ -542,7 +638,7 @@ impl Host {
             return;
         }
         match f.kind {
-            Kind::Event => self.on_event(&f.packet),
+            Kind::Event => self.on_event(&f.packet, now_ms),
             Kind::Acl => self.on_acl(&f.packet, now_ms),
             // SCO and ISO have no consumer before B5/B7; commands never come
             // from a controller.
@@ -552,7 +648,7 @@ impl Host {
         self.pump(now_ms);
     }
 
-    fn on_event(&mut self, bytes: &[u8]) {
+    fn on_event(&mut self, bytes: &[u8], now_ms: u64) {
         let Ok(ev) = Event::decode_full(bytes) else {
             self.stats.unparsed_events += 1;
             return;
@@ -565,12 +661,12 @@ impl Host {
             EventChild::CommandComplete(cc) => {
                 let status = cc.payload.first().copied().and_then(|s| hci::ErrorCode::try_from(s).ok());
                 if let Some(tag) = self.cmds.complete(cc.command_op_code, cc.num_hci_command_packets) {
-                    self.on_complete(tag, cc.command_op_code, status.unwrap_or(hci::ErrorCode::StatusUnknown), Some(&cc));
+                    self.on_complete(tag, cc.command_op_code, status.unwrap_or(hci::ErrorCode::StatusUnknown), Some(&cc), now_ms);
                 }
             }
             EventChild::CommandStatus(cs) => {
                 if let Some(tag) = self.cmds.complete(cs.command_op_code, cs.num_hci_command_packets) {
-                    self.on_complete(tag, cs.command_op_code, cs.status, None);
+                    self.on_complete(tag, cs.command_op_code, cs.status, None, now_ms);
                 }
             }
             EventChild::NumberOfCompletedPackets(n) => {
@@ -605,9 +701,17 @@ impl Host {
             EventChild::ConnectionComplete(c) => {
                 let peer = Peer::from_hci(c.bd_addr, hci::AddressType::PublicDeviceAddress);
                 if c.status == hci::ErrorCode::Success {
-                    self.add_connection(c.connection_handle, peer, Transport::BrEdr, true);
+                    self.add_connection(c.connection_handle, peer, Transport::BrEdr, true, now_ms);
                 } else {
                     self.out_events.push_back(HostEvent::ConnectFailed { peer: Some(peer), status: format!("{:?}", c.status) });
+                }
+            }
+            EventChild::ModeChange(m) => {
+                if let Some(c) = self.conns.get_mut(&m.connection_handle) {
+                    c.sniff_pending = false;
+                    if m.status == hci::ErrorCode::Success {
+                        c.mode = m.current_mode;
+                    }
                 }
             }
             EventChild::EncryptionChange(e) => {
@@ -626,13 +730,13 @@ impl Host {
                     self.on_encryption_change(e.connection_handle, e.status, on, Some(e.key_size))
                 }
             }
-            EventChild::LeMetaEvent(m) => self.on_le_meta(m),
+            EventChild::LeMetaEvent(m) => self.on_le_meta(m, now_ms),
             EventChild::HardwareError(h) => self.fatal(format!("controller hardware error 0x{:02x}", h.hardware_code)),
             other => self.on_classic_event(other),
         }
     }
 
-    fn on_le_meta(&mut self, m: hci::LeMetaEvent) {
+    fn on_le_meta(&mut self, m: hci::LeMetaEvent, now_ms: u64) {
         let Ok(child) = m.specialize() else {
             self.stats.unparsed_events += 1;
             return;
@@ -654,13 +758,13 @@ impl Host {
                 }
             }
             LeMetaEventChild::LeConnectionComplete(c) => {
-                self.le_connected(c.status, c.connection_handle, Peer::from_hci(c.peer_address, c.peer_address_type), c.role)
+                self.le_connected(c.status, c.connection_handle, Peer::from_hci(c.peer_address, c.peer_address_type), c.role, now_ms)
             }
             LeMetaEventChild::LeEnhancedConnectionCompleteV1(c) => {
-                self.le_connected(c.status, c.connection_handle, Peer::from_hci(c.peer_address, c.peer_address_type), c.role)
+                self.le_connected(c.status, c.connection_handle, Peer::from_hci(c.peer_address, c.peer_address_type), c.role, now_ms)
             }
             LeMetaEventChild::LeEnhancedConnectionCompleteV2(c) => {
-                self.le_connected(c.status, c.connection_handle, Peer::from_hci(c.peer_address, c.peer_address_type), c.role)
+                self.le_connected(c.status, c.connection_handle, Peer::from_hci(c.peer_address, c.peer_address_type), c.role, now_ms)
             }
             LeMetaEventChild::LeLongTermKeyRequest(r) => {
                 // Vinculum is never the LE peripheral, so it holds no key a
@@ -676,15 +780,15 @@ impl Host {
         self.out_events.push_back(HostEvent::Advertisement { peer, rssi: rssi as i8, name });
     }
 
-    fn le_connected(&mut self, status: hci::ErrorCode, handle: u16, peer: Peer, role: hci::Role) {
+    fn le_connected(&mut self, status: hci::ErrorCode, handle: u16, peer: Peer, role: hci::Role, now_ms: u64) {
         if status == hci::ErrorCode::Success {
-            self.add_connection(handle, peer, Transport::Le, role == hci::Role::Central);
+            self.add_connection(handle, peer, Transport::Le, role == hci::Role::Central, now_ms);
         } else {
             self.out_events.push_back(HostEvent::ConnectFailed { peer: Some(peer), status: format!("{status:?}") });
         }
     }
 
-    fn add_connection(&mut self, handle: u16, peer: Peer, transport: Transport, central: bool) {
+    fn add_connection(&mut self, handle: u16, peer: Peer, transport: Transport, central: bool, now_ms: u64) {
         if self.conns.contains_key(&handle) {
             // A controller reusing a live handle is broken; drop both.
             self.stats.link_violations += 1;
@@ -715,6 +819,10 @@ impl Host {
                 encrypted: false,
                 classic: None,
                 sig: l2cap::Signaling::default(),
+                mode: hci::Mode::Active,
+                sniff_enabled: transport == Transport::BrEdr,
+                sniff_pending: false,
+                last_acl_ms: now_ms,
             },
         );
         self.out_events.push_back(HostEvent::Connected { handle, peer, transport, central });
@@ -747,6 +855,7 @@ impl Host {
             // a broken controller): drop.
             return;
         };
+        conn.last_acl_ms = now_ms;
         let first = acl.packet_boundary_flag != hci::PacketBoundaryFlag::ContinuingFragment;
         let mut bad = false;
         let mut fatal = false;
@@ -845,7 +954,7 @@ impl Host {
         self.acl_out = held;
     }
 
-    fn on_complete(&mut self, tag: Tag, op: OpCode, status: hci::ErrorCode, cc: Option<&hci::CommandComplete>) {
+    fn on_complete(&mut self, tag: Tag, op: OpCode, status: hci::ErrorCode, cc: Option<&hci::CommandComplete>, now_ms: u64) {
         match tag {
             Tag::User => {
                 if status != hci::ErrorCode::Success {
@@ -864,7 +973,17 @@ impl Host {
             }
             Tag::KeySize(handle) => {
                 let size = cc.and_then(|cc| hci::ReadEncryptionKeySizeComplete::try_from(cc).ok()).map_or(0, |r| r.key_size);
-                self.on_key_size(handle, status, size);
+                self.on_key_size(handle, status, size, now_ms);
+            }
+            Tag::Sniff(handle) => {
+                if status != hci::ErrorCode::Success {
+                    if let Some(c) = self.conns.get_mut(&handle) {
+                        c.sniff_pending = false;
+                        if op == OpCode::SniffMode {
+                            c.sniff_enabled = false;
+                        }
+                    }
+                }
             }
             Tag::Init(step) => self.init_step(step, status, cc),
         }

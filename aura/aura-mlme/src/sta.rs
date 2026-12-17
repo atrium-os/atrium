@@ -5,7 +5,7 @@
 use crate::ie::{self, BssInfo, Pmf, Security};
 use crate::mgmt::{self, Mac};
 use aura_ipc::{fmt_mac, Line};
-use aura_proto::{bss_flags, rx_flags, Bss, Width};
+use aura_proto::{bss_flags, rx_flags, Bss, PowerSave, Width};
 use aura_rsn::crypto::Akm;
 use aura_rsn::rsne::{self, Rsne};
 use std::collections::HashSet;
@@ -20,6 +20,7 @@ pub enum Req {
     SetBss(Bss),
     ClearBss,
     Disconnect { reason: u16 },
+    SetPowerSave(PowerSave),
 }
 
 #[derive(Debug)]
@@ -148,6 +149,8 @@ pub struct Station {
     results: Vec<BssInfo>,
     seq: u16,
     sa_query: Option<([u8; 2], u64)>,
+    power_save_enabled: bool,
+    power_save_active: bool,
     rand: Box<dyn FnMut(&mut [u8])>,
 }
 
@@ -157,7 +160,24 @@ fn state_line(name: &str) -> Line {
 
 impl Station {
     pub fn new(own: Mac, rand: Box<dyn FnMut(&mut [u8])>) -> Self {
-        Station { device: own, own, mac_key: None, wpa3_only: HashSet::new(), joined: None, rssi16: None, roam_scan: false, list_scan: false, last_roam_scan: None, roam_candidate: None, roam_hold_until: 0, last_beacon: 0, country: *b"00", narrowed: false, st: State::Idle, results: Vec::new(), seq: 0, sa_query: None, rand }
+        Station { device: own, own, mac_key: None, wpa3_only: HashSet::new(), joined: None, rssi16: None, roam_scan: false, list_scan: false, last_roam_scan: None, roam_candidate: None, roam_hold_until: 0, last_beacon: 0, country: *b"00", narrowed: false, st: State::Idle, results: Vec::new(), seq: 0, sa_query: None, power_save_enabled: true, power_save_active: false, rand }
+    }
+
+    fn sync_power_save(&mut self, desired: bool, out: &mut Vec<Out>) {
+        if self.power_save_active != desired {
+            self.power_save_active = desired;
+            let ps = if desired { PowerSave::On } else { PowerSave::Off };
+            out.push(Out::Kernel(Req::SetPowerSave(ps)));
+        }
+    }
+
+    fn begin_roam_scan(&mut self, out: &mut Vec<Out>) {
+        self.sync_power_save(false, out);
+        self.roam_scan = true;
+        self.results.clear();
+        // Same address as the association: scans while connected
+        // must not reveal a second identity next to it.
+        out.push(Out::Kernel(Req::Scan { mac: self.own }));
     }
 
     pub fn state_name(&self) -> &'static str {
@@ -211,6 +231,7 @@ impl Station {
     }
 
     fn start_scan(&mut self, join: Option<JoinReq>, out: &mut Vec<Out>) {
+        self.sync_power_save(false, out);
         self.results.clear();
         let mac = self.random_mac();
         self.st = State::Scanning { join };
@@ -220,6 +241,7 @@ impl Station {
     /// Leaves whatever BSS we are in or joining. `tell_ap` sends a
     /// deauthentication first (protected once PMF is up).
     fn leave(&mut self, reason: u16, tell_ap: bool, why: &str, out: &mut Vec<Out>) {
+        self.sync_power_save(false, out);
         let Some(t) = self.target().cloned() else {
             self.st = State::Idle;
             return;
@@ -302,9 +324,7 @@ impl Station {
                 } else if matches!(self.st, State::Up { .. }) {
                     self.list_scan = true;
                     if !self.roam_scan {
-                        self.roam_scan = true;
-                        self.results.clear();
-                        out.push(Out::Kernel(Req::Scan { mac: self.own }));
+                        self.begin_roam_scan(&mut out);
                     }
                 } else {
                     out.push(Out::Ctl(Line::new("error").with("why", "busy")));
@@ -369,8 +389,20 @@ impl Station {
                 self.joined = None;
                 self.leave(REASON_LEAVING, true, "asked", &mut out)
             }
+            "power-save" => match l.num::<u8>("on") {
+                Some(v @ (0 | 1)) => {
+                    self.power_save_enabled = v == 1;
+                    if matches!(self.st, State::Up { .. }) && !self.roam_scan {
+                        self.sync_power_save(self.power_save_enabled, &mut out);
+                    }
+                    out.push(Out::Ctl(Line::new("ok").with("power_save", self.power_save_enabled as u8)));
+                }
+                _ => out.push(Out::Ctl(Line::new("error").with("why", "bad-power-save"))),
+            },
             "status" => {
-                let mut s = Line::new("status").with("state", self.state_name());
+                let mut s = Line::new("status")
+                    .with("state", self.state_name())
+                    .with("power_save", self.power_save_active as u8);
                 if let Some(t) = self.target() {
                     let used = match t.akm {
                         Some(Akm::Sae) => if t.h2e { "sae-h2e" } else { "sae" },
@@ -526,28 +558,36 @@ impl Station {
             }
             out.push(Out::Ctl(Line::new("scan-done").with("status", 0).with("count", self.results.len())));
         }
-        let (Some(j), State::Up { t }) = (self.joined.clone(), &self.st) else {
-            return out;
+        let roam_target = if let (Some(j), State::Up { t }) = (self.joined.clone(), &self.st) {
+            let cur = self.rssi16.map(|r| r / 16).unwrap_or(t.bss.rssi as i32);
+            let from = t.bss.bssid;
+            match self.select_from(&j, Some(&from)) {
+                Ok(c) if (c.bss.rssi as i32) >= cur + ROAM_GAIN => {
+                    if self.roam_candidate != Some(c.bss.bssid) {
+                        self.roam_candidate = Some(c.bss.bssid);
+                        out.push(Out::Ctl(Line::new("event").with("what", "roam-candidate").with("bssid", fmt_mac(&c.bss.bssid)).with("rssi", cur).with("new_rssi", c.bss.rssi)));
+                        None
+                    } else {
+                        Some((from, cur, c))
+                    }
+                }
+                _ => {
+                    self.roam_candidate = None;
+                    None
+                }
+            }
+        } else {
+            None
         };
-        let cur = self.rssi16.map(|r| r / 16).unwrap_or(t.bss.rssi as i32);
-        let from = t.bss.bssid;
-        let Ok(c) = self.select_from(&j, Some(&from)) else {
-            return out;
-        };
-        if (c.bss.rssi as i32) < cur + ROAM_GAIN {
+        if let Some((from, cur, c)) = roam_target {
             self.roam_candidate = None;
-            return out;
+            self.roam_hold_until = now + ROAM_HOLD_MS;
+            out.push(Out::Ctl(Line::new("event").with("what", "roam").with("from", fmt_mac(&from)).with("to", fmt_mac(&c.bss.bssid)).with("rssi", cur).with("new_rssi", c.bss.rssi)));
+            self.leave(REASON_LEAVING, true, "roam", &mut out);
+            self.begin(c, now, &mut out);
+        } else if matches!(self.st, State::Up { .. }) && self.power_save_enabled {
+            self.sync_power_save(true, &mut out);
         }
-        if self.roam_candidate != Some(c.bss.bssid) {
-            self.roam_candidate = Some(c.bss.bssid);
-            out.push(Out::Ctl(Line::new("event").with("what", "roam-candidate").with("bssid", fmt_mac(&c.bss.bssid)).with("rssi", cur).with("new_rssi", c.bss.rssi)));
-            return out;
-        }
-        self.roam_candidate = None;
-        self.roam_hold_until = now + ROAM_HOLD_MS;
-        out.push(Out::Ctl(Line::new("event").with("what", "roam").with("from", fmt_mac(&from)).with("to", fmt_mac(&c.bss.bssid)).with("rssi", cur).with("new_rssi", c.bss.rssi)));
-        self.leave(REASON_LEAVING, true, "roam", &mut out);
-        self.begin(c, now, &mut out);
         out
     }
 
@@ -835,6 +875,9 @@ impl Station {
                 self.st = State::Up { t };
                 self.last_beacon = now;
                 self.narrow_for(ap, &mut out);
+                if self.power_save_enabled {
+                    self.sync_power_save(true, &mut out);
+                }
             }
             ("failed", State::Sae { .. }) => {
                 self.st = State::Idle;
@@ -862,6 +905,7 @@ impl Station {
     pub fn kernel_disassociated(&mut self, reason: u16) -> Vec<Out> {
         let mut out = Vec::new();
         if matches!(self.st, State::Keys { .. } | State::Up { .. }) {
+            self.sync_power_save(false, &mut out);
             self.sa_query = None;
             self.st = State::Idle;
             out.push(Out::Keys(Line::new("disassoc")));
@@ -899,11 +943,7 @@ impl Station {
             }
             if r / 16 < ROAM_RSSI && due && now >= self.roam_hold_until && self.joined.is_some() {
                 self.last_roam_scan = Some(now);
-                self.roam_scan = true;
-                self.results.clear();
-                // Same address as the association: scans while connected
-                // must not reveal a second identity next to it.
-                out.push(Out::Kernel(Req::Scan { mac: self.own }));
+                self.begin_roam_scan(&mut out);
                 out.push(Out::Ctl(Line::new("event").with("what", "roam-scan").with("rssi", r / 16)));
             }
         }
@@ -956,5 +996,113 @@ impl Station {
             _ => {}
         }
         out
+    }
+
+    /// Milliseconds until the next station timer or beacon/roam check is due,
+    /// or `None` when idle with no active timers.
+    pub fn next_tick_ms(&self, now: u64) -> Option<i32> {
+        let mut earliest: Option<u64> = None;
+        let mut consider = |d: u64| {
+            earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+        };
+
+        if matches!(self.st, State::Up { .. }) && !self.roam_scan {
+            consider(self.last_beacon + BEACON_LOSS_MS);
+            if let Some(r) = self.rssi16 {
+                if r / 16 < ROAM_RSSI && self.joined.is_some() {
+                    let due = self.last_roam_scan.map_or(now, |l| l + ROAM_SCAN_EVERY_MS);
+                    consider(due.max(self.roam_hold_until));
+                }
+            }
+        }
+        if let Some((_, d)) = self.sa_query {
+            consider(d);
+        }
+        match &self.st {
+            State::Auth { deadline, .. }
+            | State::Assoc { deadline, .. }
+            | State::Sae { deadline, .. }
+            | State::Keys { deadline, .. } => consider(*deadline),
+            _ => {}
+        }
+
+        earliest.map(|d| d.saturating_sub(now).clamp(1, 60_000) as i32)
+    }
+}
+
+#[cfg(test)]
+mod tick_tests {
+    use super::*;
+
+    fn test_target() -> Target {
+        Target {
+            bss: BssInfo {
+                bssid: [1; 6],
+                ssid: b"test".to_vec(),
+                freq: 2412,
+                rssi: -50,
+                cap: 0,
+                beacon_int: 100,
+                dtim: 1,
+                rates: vec![],
+                rsne: None,
+                rsnxe: None,
+                h2e: false,
+                h2e_only: false,
+                country: None,
+                security: Security::Open,
+                wmm: false,
+                ht: false,
+                vht: false,
+                he: false,
+            },
+            own_rsne: None,
+            own_rsnxe: None,
+            akm: None,
+            pmf: false,
+            h2e: false,
+        }
+    }
+
+    #[test]
+    fn next_tick_ms_is_none_when_idle_and_tracks_deadlines() {
+        let mut sta = Station::new([2; 6], Box::new(|_| {}));
+        assert_eq!(sta.next_tick_ms(1_000), None);
+
+        sta.st = State::Auth { t: test_target(), tries: 1, deadline: 2_500 };
+        assert_eq!(sta.next_tick_ms(1_000), Some(1_500));
+
+        sta.st = State::Up { t: test_target() };
+        sta.last_beacon = 1_000;
+        sta.roam_scan = false;
+        assert_eq!(sta.next_tick_ms(1_200), Some((1_000 + BEACON_LOSS_MS - 1_200) as i32));
+    }
+
+    #[test]
+    fn power_save_enables_when_up_and_toggles_via_ctl() {
+        let mut sta = Station::new([2; 6], Box::new(|_| {}));
+        sta.st = State::Keys {
+            t: test_target(),
+            deadline: 10_000,
+            m2: false,
+        };
+        let outs = sta.keys_msg(&Line::new("authorized"), 1_000);
+        assert!(outs.iter().any(|o| matches!(o, Out::Kernel(Req::SetPowerSave(PowerSave::On)))));
+        assert!(sta.power_save_active);
+
+        let outs = sta.cmd(&Line::new("power-save").with("on", 0), 1_050);
+        assert!(outs.iter().any(|o| matches!(o, Out::Kernel(Req::SetPowerSave(PowerSave::Off)))));
+        assert!(!sta.power_save_active);
+
+        let outs = sta.cmd(&Line::new("power-save").with("on", 1), 1_100);
+        assert!(outs.iter().any(|o| matches!(o, Out::Kernel(Req::SetPowerSave(PowerSave::On)))));
+        assert!(sta.power_save_active);
+
+        let outs = sta.cmd(&Line::new("leave"), 1_200);
+        assert!(outs.iter().any(|o| matches!(o, Out::Kernel(Req::SetPowerSave(PowerSave::Off)))));
+        assert!(!sta.power_save_active);
+
+        let err = sta.cmd(&Line::new("power-save").with("on", 7), 1_300);
+        assert!(err.iter().any(|o| matches!(o, Out::Ctl(l) if l.verb == "error")));
     }
 }

@@ -93,21 +93,36 @@ pub fn menu(n: &VpnShown) -> (Vec<MenuItem>, Vec<Option<VpnAction>>) {
 
 /// Follow the tunnels on a thread of its own; reconnect when the front
 /// restarts. None while it is unreachable.
+#[allow(dead_code)]
 pub fn follow() -> (Receiver<VpnMsg>, Sender<VpnMsg>) {
+    follow_with_waker(None)
+}
+
+/// Like [`follow`], waking `waker` whenever tunnel updates arrive.
+pub fn follow_with_waker(waker: Option<pergola::window::Waker>) -> (Receiver<VpnMsg>, Sender<VpnMsg>) {
     let (tx, rx) = channel();
     let t = tx.clone();
+    let send = move |msg: VpnMsg| -> bool {
+        let ok = t.send(msg).is_ok();
+        if ok {
+            if let Some(w) = &waker {
+                w.wake();
+            }
+        }
+        ok
+    };
     let mut backoff = atrium_listen::Backoff::new(Duration::from_secs(3));
     std::thread::spawn(move || loop {
         let began = std::time::Instant::now();
         let sub = connect(Grant::Read).and_then(|c| c.subscribe().map_err(|f| f.1));
         if let Ok(mut ch) = sub {
             while let Ok(v) = ch.next() {
-                if t.send(VpnMsg::Tunnels(Some(v))).is_err() {
+                if !send(VpnMsg::Tunnels(Some(v))) {
                     return;
                 }
             }
         }
-        if t.send(VpnMsg::Tunnels(None)).is_err() {
+        if !send(VpnMsg::Tunnels(None)) {
             return;
         }
         backoff.after(Client::path(&dir(), Grant::Read), began.elapsed());

@@ -15,6 +15,7 @@ fn main() -> std::io::Result<()> {
         match w.recv()? {
             Event::Added   { devnode } => println!("+ {devnode}"),
             Event::Removed { devnode } => println!("- {devnode}"),
+            Event::Acpi(ev)            => println!("! acpi {ev:?}"),
             Event::Other   { raw }     => println!("? {raw}"),
         }
     }

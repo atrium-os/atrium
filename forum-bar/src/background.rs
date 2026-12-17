@@ -13,7 +13,7 @@ use portcullis_ipc::{round_trip, BackgroundApp, Request, Response, PROTO_VERSION
 use pergola::widgets::popup::MenuItem;
 
 /// How often the list is asked for while the bar runs.
-const EVERY: Duration = Duration::from_secs(3);
+const EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BgShown {
@@ -102,18 +102,33 @@ fn ask(req: &Request) -> Result<Response, String> {
 
 /// Ask for the list on a thread of its own, every few seconds. An empty
 /// list while portcullisd is away: the item hides.
+#[allow(dead_code)]
 pub fn follow() -> (Receiver<BgMsg>, Sender<BgMsg>) {
+    follow_with_waker(None)
+}
+
+/// Like [`follow`], waking `waker` whenever the running background list changes.
+pub fn follow_with_waker(waker: Option<pergola::window::Waker>) -> (Receiver<BgMsg>, Sender<BgMsg>) {
     let (tx, rx) = channel();
     let t = tx.clone();
-    std::thread::spawn(move || loop {
-        let apps = match ask(&Request::BackgroundApps) {
-            Ok(Response::BackgroundApps { apps }) => apps,
-            _ => Vec::new(),
-        };
-        if t.send(BgMsg::Apps(apps)).is_err() {
-            return;
+    std::thread::spawn(move || {
+        let mut last_sent: Option<Vec<BackgroundApp>> = None;
+        loop {
+            let apps = match ask(&Request::BackgroundApps) {
+                Ok(Response::BackgroundApps { apps }) => apps,
+                _ => Vec::new(),
+            };
+            if last_sent.as_ref() != Some(&apps) {
+                last_sent = Some(apps.clone());
+                if t.send(BgMsg::Apps(apps)).is_err() {
+                    return;
+                }
+                if let Some(w) = &waker {
+                    w.wake();
+                }
+            }
+            std::thread::sleep(EVERY);
         }
-        std::thread::sleep(EVERY);
     });
     (rx, tx)
 }

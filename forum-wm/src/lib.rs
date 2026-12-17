@@ -2694,6 +2694,30 @@ pub mod daemon {
             self.declare(conn, &surfaces)
         }
 
+        /// Maximum time the WM input loop may sleep before re-checking
+        /// dock-preview expiry or Game Mode sync when unlocked and focused.
+        pub fn next_poll_timeout(
+            &self,
+            now: std::time::Instant,
+            last_gm_sync: std::time::Instant,
+        ) -> std::time::Duration {
+            let mut timeout = std::time::Duration::from_secs(5);
+            if let Some(until) = self.dock_preview_until.get() {
+                let left = until
+                    .saturating_duration_since(now)
+                    .max(std::time::Duration::from_millis(5));
+                timeout = timeout.min(left);
+            }
+            if self.is_seat_unlocked()
+                && (self.declared_focus() != 0 || self.game_mode.status().active)
+            {
+                let gm_left = std::time::Duration::from_millis(250)
+                    .saturating_sub(now.saturating_duration_since(last_gm_sync));
+                timeout = timeout.min(gm_left.max(std::time::Duration::from_millis(5)));
+            }
+            timeout
+        }
+
         /// Whether the active seat exists, is valid, and is unlocked (`portcullis_peer::seat`).
         ///
         /// Fails closed (`false`) if `active-session` is missing/empty/oversized/malformed,
@@ -2968,6 +2992,50 @@ pub mod daemon {
         match docs.iter().position(|&d| d == current) {
             Some(i) => Some(docs[(i + 1) % docs.len()]),
             None => Some(docs[0]),
+        }
+    }
+
+    #[cfg(test)]
+    mod poll_timeout_tests {
+        use super::*;
+
+        #[test]
+        fn next_poll_timeout_backs_off_when_locked_or_unfocused() {
+            let dir = std::env::temp_dir().join(format!("forum-wm-poll-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let seat = dir.join("active-session");
+            let seat_s = seat.to_str().unwrap();
+
+            let screen = Screen {
+                rect: WmRect { x: 0, y: 0, w: 1920, h: 1080 },
+                bar_h: 24,
+                dock_h: 48,
+                scale_milli: 1000,
+            };
+            let mut wm = Wm::new(screen);
+            wm.seat_path = Some(seat_s.to_string());
+            let now = std::time::Instant::now();
+
+            assert_eq!(wm.next_poll_timeout(now, now), std::time::Duration::from_secs(5));
+
+            portcullis_peer::seat::set_active_at(seat_s, "alice").unwrap();
+            assert_eq!(wm.next_poll_timeout(now, now), std::time::Duration::from_secs(5));
+
+            wm.declared_focus.set(42);
+            assert_eq!(wm.next_poll_timeout(now, now), std::time::Duration::from_millis(250));
+
+            portcullis_peer::seat::set_locked_at(
+                &portcullis_peer::seat::locked_path(seat_s),
+                Some("alice"),
+            )
+            .unwrap();
+            assert_eq!(wm.next_poll_timeout(now, now), std::time::Duration::from_secs(5));
+
+            wm.dock_preview_until.set(Some(now + std::time::Duration::from_millis(80)));
+            assert_eq!(wm.next_poll_timeout(now, now), std::time::Duration::from_millis(80));
+
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

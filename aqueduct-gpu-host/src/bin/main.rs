@@ -51,9 +51,10 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 
 use aqueduct_gpu_host::{
-    Backend, CalibrationProfile, CostModelBackend, CpuProfile, DeviceProfile, GpuPowerModel,
-    Listener, MoltenVkBackend, MoltenVkError, RouteMode, RoutingBackend, SoftwareBackend,
-    StubBackend, Tier2Backend, Tier2Registry, Topology,
+    detect_cpu_profile, detect_device_profile, gpu_power_model_from_probe, Backend,
+    CalibrationProfile, CostModelBackend, DeviceProfile, EnergySurface, GpuPowerModel,
+    GpuTelemetryCaps, Listener, MoltenVkBackend, MoltenVkError, RouteMode, RoutingBackend,
+    SoftwareBackend, StubBackend, SysctlEnergySurface, Tier2Backend, Tier2Registry,
 };
 use atrium_spv_loader::LoaderConfig;
 
@@ -263,19 +264,24 @@ fn parse_args() -> Result<Args> {
             "--device-profile" => {
                 let v = iter.next()
                     .ok_or_else(|| anyhow!("--device-profile needs an argument"))?;
-                device_profile = Some(DeviceProfile::from_name(&v).ok_or_else(|| anyhow!(
-                    "unknown --device-profile {v:?}; valid: passthrough | \
-                     uma-apple-m4-max | discrete-rdna3-pcie4x16"))?);
+                if v == "auto" {
+                    device_profile = None;
+                } else {
+                    device_profile = Some(DeviceProfile::from_name(&v).ok_or_else(|| anyhow!(
+                        "unknown --device-profile {v:?}; valid: auto | passthrough | \
+                         uma-apple-m4-max | discrete-rdna3-pcie4x16"))?);
+                }
             }
             "--route" => {
                 let v = iter.next().ok_or_else(|| anyhow!("--route needs an argument"))?;
-                route = Some(match v.as_str() {
-                    "perf"     => RouteMode::Perf,
-                    "balanced" => RouteMode::Balanced,
-                    "battery"  => RouteMode::Battery,
+                route = match v.as_str() {
+                    "auto"     => None,
+                    "perf"     => Some(RouteMode::Perf),
+                    "balanced" => Some(RouteMode::Balanced),
+                    "battery"  => Some(RouteMode::Battery),
                     other => return Err(anyhow!(
-                        "unknown --route {other:?}; valid: perf | balanced | battery")),
-                });
+                        "unknown --route {other:?}; valid: auto | perf | balanced | battery")),
+                };
             }
             "--calibrate" => {
                 calibrate = true;
@@ -293,8 +299,8 @@ fn parse_args() -> Result<Args> {
                     [--backend stub|software|moltenvk|tier2|routing|rdna4|rdna4-direct] \
                     [--tier2] [--cache-root PATH] [--compile-binary PATH] \
                     [--spirv-opt-binary PATH] \
-                    [--device-profile passthrough|uma-apple-m4-max|discrete-rdna3-pcie4x16] \
-                    [--route perf|balanced|battery] [--calibrate] \
+                    [--device-profile auto|passthrough|uma-apple-m4-max|discrete-rdna3-pcie4x16] \
+                    [--route auto|perf|balanced|battery] [--calibrate] \
                     [--trust-tiers | --auto-certify]");
                 std::process::exit(0);
             }
@@ -306,7 +312,7 @@ fn parse_args() -> Result<Args> {
             "--cache-root / --compile-binary require --tier2"
         ));
     }
-    if route.is_some() && device_profile.is_none() {
+    if route.is_some() && device_profile.is_none() && backend != BackendKind::Routing {
         return Err(anyhow!(
             "--route requires --device-profile (routing scores against the \
              device model's Tier-3 cost)"
@@ -460,7 +466,7 @@ fn make_backend(
                 if let Some(mode) = route {
                     log::info!("live routing enabled (mode {mode:?})");
                     cm = cm.with_routing(
-                        CpuProfile::apple_m4_max(), GpuPowerModel::apple_m4_max(), mode);
+                        detect_cpu_profile(), GpuPowerModel::discrete_rdna3(), mode);
                 }
                 if calibrate {
                     log::info!("online calibration enabled (fitting vs measured GPU time)");
@@ -513,39 +519,94 @@ fn make_backend(
             Ok(finish(Tier2Backend::new(reg), &device_profile, route, calibrate))
         }
         BackendKind::Routing => {
-            // The energy router acting: Tier-2 = Tier2Backend, Tier-3 =
-            // MoltenVk (Software fallback off-Metal). The device model lives
-            // *inside* RoutingBackend (its FrameRouter), so we do NOT wrap it
-            // in CostModelBackend — that would double-count.
+            // The energy router acting: Tier-2 = Tier2Backend, Tier-3 = native
+            // RDNA4 on FreeBSD (when present) or MoltenVK on macOS (Software
+            // fallback when neither hardware GPU backend is available). The
+            // device model lives *inside* RoutingBackend (its FrameRouter).
             let reg = tier2_registry
                 .ok_or_else(|| anyhow!("internal: Routing reached make_backend without a registry"))?
                 .clone();
             let t2: Arc<dyn Backend> = Arc::new(Tier2Backend::new(reg));
-            let t3: Arc<dyn Backend> = match MoltenVkBackend::new() {
-                Ok(b) => { log::info!("routing Tier-3: MoltenVK ({})", b.device_summary()); Arc::new(b) }
-                Err(MoltenVkError::LoaderUnavailable(e)) => {
-                    log::warn!("routing Tier-3: MoltenVK unavailable ({e}); using SoftwareBackend");
-                    Arc::new(SoftwareBackend::new())
+            let t3: Arc<dyn Backend> = {
+                #[cfg(target_os = "freebsd")]
+                {
+                    if std::env::var_os("ATRIUM_RDNA4_DIRECT").is_some()
+                        || std::env::var_os("ATRIUM_GPU_DEVICE_FD").is_some()
+                    {
+                        match aqueduct_gpu_host::tier3_rdna4::Rdna4DirectBackend::open_from_env() {
+                            Ok(b) => {
+                                log::info!("routing Tier-3: native Rdna4DirectBackend");
+                                Arc::new(b)
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "routing Tier-3: Rdna4DirectBackend unavailable ({e}); using SoftwareBackend"
+                                );
+                                Arc::new(SoftwareBackend::new())
+                            }
+                        }
+                    } else {
+                        match aqueduct_gpu_host::tier3_rdna4::Rdna4Backend::open() {
+                            Ok(b) => {
+                                log::info!("routing Tier-3: native Rdna4Backend");
+                                Arc::new(b)
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "routing Tier-3: Rdna4Backend unavailable ({e}); using SoftwareBackend"
+                                );
+                                Arc::new(SoftwareBackend::new())
+                            }
+                        }
+                    }
                 }
-                Err(e) => return Err(anyhow!("MoltenVK init failed: {e}")),
+                #[cfg(not(target_os = "freebsd"))]
+                {
+                    match MoltenVkBackend::new() {
+                        Ok(b) => {
+                            log::info!("routing Tier-3: MoltenVK ({})", b.device_summary());
+                            Arc::new(b)
+                        }
+                        Err(MoltenVkError::LoaderUnavailable(e)) => {
+                            log::warn!(
+                                "routing Tier-3: MoltenVK unavailable ({e}); using SoftwareBackend"
+                            );
+                            Arc::new(SoftwareBackend::new())
+                        }
+                        Err(e) => return Err(anyhow!("MoltenVK init failed: {e}")),
+                    }
+                }
             };
-            let profile = device_profile.unwrap_or_else(DeviceProfile::uma_apple_m4_max);
-            let power = if profile.topology == Topology::Discrete {
-                GpuPowerModel::discrete_rdna3()
+            let cpu = detect_cpu_profile();
+            let (auto_profile, auto_power) = detect_device_profile(t3.identity());
+            let has_explicit_profile = device_profile.is_some();
+            let profile = device_profile.unwrap_or(auto_profile);
+            let power = if has_explicit_profile {
+                gpu_power_model_from_probe(&profile, GpuTelemetryCaps::default())
             } else {
-                GpuPowerModel::apple_m4_max()
+                auto_power
             };
-            let mode = route.unwrap_or(RouteMode::Perf);
+            let surface = Arc::new(SysctlEnergySurface::system());
+            let (mode, dynamic_surface) = match route {
+                Some(explicit) => (explicit, None),
+                None => (
+                    surface
+                        .sample()
+                        .map(|s| s.mode)
+                        .unwrap_or(RouteMode::Balanced),
+                    Some(surface),
+                ),
+            };
             let gate = if trust_tiers { "trust-tiers (bring-up)" }
                 else if auto_certify { "auto-certify (real differential)" }
                 else { "none (pipelines stay pinned until certified)" };
             log::info!(
-                "routing backend: profile '{}', mode {mode:?}, gate={gate} — \
-                 surfaces dispatch per RoutingPolicy (gated on tier-equivalence \
-                 certification)",
-                profile.name);
-            let rb = RoutingBackend::new(
-                t2, t3, profile, CpuProfile::apple_m4_max(), power, mode);
+                "routing backend: cpu='{}' profile='{}', mode={mode:?} (dynamic_surface={}), gate={gate}",
+                cpu.name, profile.name, dynamic_surface.is_some());
+            let mut rb = RoutingBackend::new(t2, t3, profile, cpu, power, mode);
+            if let Some(surf) = dynamic_surface {
+                rb = rb.with_energy_surface(surf);
+            }
             let rb = if trust_tiers { rb.with_trusted_tiers() }
                 else if auto_certify { rb.with_auto_certify() }
                 else { rb };

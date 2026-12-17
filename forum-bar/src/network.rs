@@ -135,21 +135,36 @@ pub fn menu(n: &NetShown) -> (Vec<MenuItem>, Vec<Option<NetAction>>) {
 
 /// Follow the status on a thread of its own; reconnect when the front
 /// restarts. None while it is unreachable.
+#[allow(dead_code)]
 pub fn follow() -> (Receiver<NetMsg>, Sender<NetMsg>) {
+    follow_with_waker(None)
+}
+
+/// Like [`follow`], waking `waker` whenever status updates arrive.
+pub fn follow_with_waker(waker: Option<pergola::window::Waker>) -> (Receiver<NetMsg>, Sender<NetMsg>) {
     let (tx, rx) = channel();
     let t = tx.clone();
+    let send = move |msg: NetMsg| -> bool {
+        let ok = t.send(msg).is_ok();
+        if ok {
+            if let Some(w) = &waker {
+                w.wake();
+            }
+        }
+        ok
+    };
     let mut backoff = atrium_listen::Backoff::new(Duration::from_secs(3));
     std::thread::spawn(move || loop {
         let began = std::time::Instant::now();
         let sub = connect(Grant::Wifi).or_else(|_| connect(Grant::Read)).and_then(|c| c.subscribe().map_err(|f| f.1));
         if let Ok(mut ch) = sub {
             while let Ok(s) = ch.next() {
-                if t.send(NetMsg::Status(Some(s))).is_err() {
+                if !send(NetMsg::Status(Some(s))) {
                     return;
                 }
             }
         }
-        if t.send(NetMsg::Status(None)).is_err() {
+        if !send(NetMsg::Status(None)) {
             return;
         }
         // Back as soon as atrium-netconf is (fast-boot.md §7), paced.

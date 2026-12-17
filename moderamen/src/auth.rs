@@ -118,3 +118,95 @@ pub fn authenticate_wm_uid_in_registry(
         SeatState::Unavailable => Err(AuthError::SeatUnavailable),
     }
 }
+
+/// Access level granted on `moderamend-power.sock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAccess {
+    /// Any registered app owned by the active unlocked seat user: may query
+    /// status and manage its own `DisplayBlank` / `SystemSleep` inhibitor leases.
+    InhibitOnly,
+    /// Trusted shell / settings / lock UI (`forum-bar`, `forum-wm`, `curia`,
+    /// `vestibulum`, or `root`): may also adjust posture, timeouts, and trigger
+    /// lock/suspend/reboot/shutdown.
+    Control,
+}
+
+/// Authenticated peer on `moderamend-power.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerPeer {
+    pub uid: u32,
+    pub owner: String,
+    pub app_id: String,
+    pub access: PowerAccess,
+}
+
+const TRUSTED_POWER_CONTROL_APPS: &[&str] = &[
+    "org.atrium.forum-bar",
+    "org.atrium.forum-wm",
+    "org.atrium.curia",
+];
+
+/// Authenticate a connected Unix socket peer on `moderamend-power.sock`.
+pub fn authenticate_power_connection(
+    fd: RawFd,
+    registry_path: &Path,
+    seat_path: &Path,
+) -> Result<PowerPeer, AuthError> {
+    let (uid, _gid) =
+        portcullis_peer::uid_gid(fd).map_err(|e| AuthError::PeerCredFailed(e.to_string()))?;
+    let reg_str = registry_path
+        .to_str()
+        .ok_or_else(|| AuthError::RegistryUnavailable("non-utf8 registry path".into()))?;
+    let registry =
+        AppRegistry::load(reg_str).map_err(|e| AuthError::RegistryUnavailable(e.to_string()))?;
+    authenticate_power_uid_in_registry(uid, &registry, seat_path)
+}
+
+/// Authenticate `uid` on `moderamend-power.sock` against `registry` and `seat_path`.
+pub fn authenticate_power_uid_in_registry(
+    uid: u32,
+    registry: &AppRegistry,
+    seat_path: &Path,
+) -> Result<PowerPeer, AuthError> {
+    if uid == 0 {
+        return Ok(PowerPeer {
+            uid,
+            owner: "root".into(),
+            app_id: "root".into(),
+            access: PowerAccess::Control,
+        });
+    }
+    let Some((owner, app_id)) = registry.resolve(uid) else {
+        return Err(AuthError::UnknownPeerUid(uid));
+    };
+    if !valid_owner(owner) {
+        return Err(AuthError::InvalidOwnerToken);
+    }
+
+    // `vestibulum` (`_login`) acts on the lock/login screen while the seat is locked or empty.
+    if app_id == "org.atrium.vestibulum" && owner == "_login" && registry.is_session(uid) {
+        return Ok(PowerPeer {
+            uid,
+            owner: owner.to_string(),
+            app_id: app_id.to_string(),
+            access: PowerAccess::Control,
+        });
+    }
+
+    let is_control_app = registry.is_session(uid) && TRUSTED_POWER_CONTROL_APPS.contains(&app_id);
+    match seat::state_for(seat_path, owner) {
+        SeatState::ActiveUnlocked => Ok(PowerPeer {
+            uid,
+            owner: owner.to_string(),
+            app_id: app_id.to_string(),
+            access: if is_control_app {
+                PowerAccess::Control
+            } else {
+                PowerAccess::InhibitOnly
+            },
+        }),
+        SeatState::ActiveLocked => Err(AuthError::SeatLocked),
+        SeatState::OtherUser => Err(AuthError::InactiveSeatOwner),
+        SeatState::Unavailable => Err(AuthError::SeatUnavailable),
+    }
+}

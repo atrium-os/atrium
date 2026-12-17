@@ -394,6 +394,42 @@ impl Tunnel {
         out
     }
 
+    /// Earliest duration from `now` until any WireGuard timer fires, or `None`
+    /// when no handshake/rekey/keepalive/key-expiry timer is pending.
+    pub fn next_tick(&self, now: Duration) -> Option<Duration> {
+        let mut earliest: Option<Duration> = None;
+        let mut consider = |at: Duration| {
+            earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
+        };
+
+        if let Some(h) = &self.handshake {
+            consider(h.sent_at + h.retry_after);
+            consider(h.first_at + REKEY_ATTEMPT_TIME);
+        }
+        if let Some(at) = self.data_sent_unanswered {
+            if self.handshake.is_none() {
+                consider(at + KEEPALIVE_TIMEOUT + REKEY_TIMEOUT);
+            }
+        }
+        if let Some(at) = self.keepalive_owed {
+            consider(at + KEEPALIVE_TIMEOUT);
+        }
+        if let Some(every) = self.peer.persistent_keepalive {
+            consider(self.last_sent.map_or(now, |t| t + every));
+        }
+        let expiry = REJECT_AFTER_TIME * 3;
+        for x in [&self.current, &self.previous, &self.next].into_iter().flatten() {
+            consider(x.created + expiry);
+        }
+        if let Some(at) = self.last_keys_at {
+            if self.handshake.is_none() {
+                consider(at + expiry);
+            }
+        }
+
+        earliest.map(|at| at.saturating_sub(now))
+    }
+
     /// The timers. Call at least every few hundred milliseconds.
     pub fn tick(&mut self, now: Duration) -> Vec<Action> {
         let mut out = Vec::new();
@@ -471,5 +507,24 @@ mod tests {
         v6[5] = 8;
         assert_eq!(ip_len(&v6), Some(48));
         assert_eq!(ip_len(&[0x50; 40]), None);
+    }
+
+    struct DummyKey;
+    impl StaticKey for DummyKey {
+        fn public(&self) -> [u8; 32] { [1; 32] }
+        fn dh(&self, _their_public: &[u8; 32]) -> Result<zeroize::Zeroizing<[u8; 32]>, crate::KeyError> {
+            Ok(zeroize::Zeroizing::new([2; 32]))
+        }
+    }
+
+    #[test]
+    fn next_tick_is_none_when_idle_and_tracks_keepalive() {
+        let peer = Peer { public: [3; 32], psk: None, persistent_keepalive: None };
+        let mut t = Tunnel::new(Arc::new(DummyKey), peer);
+        assert_eq!(t.next_tick(Duration::from_secs(10)), None);
+
+        t.keepalive_owed = Some(Duration::from_secs(10));
+        assert_eq!(t.next_tick(Duration::from_secs(12)), Some(KEEPALIVE_TIMEOUT - Duration::from_secs(2)));
+        assert_eq!(t.next_tick(Duration::from_secs(25)), Some(Duration::ZERO));
     }
 }

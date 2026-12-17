@@ -5,11 +5,14 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod acpi_probe;
 pub mod auth;
 pub mod downstream;
 pub mod identity;
 pub mod laminar_ctl;
 pub mod lease;
+pub mod power;
+pub mod power_actuator;
 pub mod proto;
 pub mod seat;
 pub mod server;

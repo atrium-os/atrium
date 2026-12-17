@@ -56,6 +56,7 @@ struct Shared {
     screen_size: (f32, f32),
     overlay_active: bool,
     version: u64,
+    wakers: Vec<pergola::window::Waker>,
 }
 
 impl Default for Shared {
@@ -69,6 +70,7 @@ impl Default for Shared {
             screen_size: (1280.0, 720.0),
             overlay_active: false,
             version: 0,
+            wakers: Vec::new(),
         }
     }
 }
@@ -78,6 +80,9 @@ type SharedRef = Arc<Mutex<Shared>>;
 impl Shared {
     fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
+        for w in &self.wakers {
+            w.wake();
+        }
     }
 
     fn dock_state(&self) -> DockState {
@@ -613,11 +618,8 @@ fn key_thread(to_apps: Sender<ToApps>) {
 
 // ── the dock ─────────────────────────────────────────────────────────────────
 
-/// How often the dock looks for a change it shows (the Applications view
-/// opened or closed, a pin): a cheap version check, no drawing unless it moved.
-const DOCK_CHECK: Duration = Duration::from_millis(100);
 /// How often the dock checks for updates from forum-wm.
-const RUNNING_POLL: Duration = Duration::from_secs(1);
+const RUNNING_POLL: Duration = Duration::from_secs(3);
 
 struct BackgroundRoot {
     overlay_active: Mutable<bool>,
@@ -698,6 +700,9 @@ fn overlay_thread(shared: SharedRef, to_apps: Sender<ToApps>) {
     }
     {
         let mut s = shared.lock().unwrap();
+        if let Ok(w) = win.waker() {
+            s.wakers.push(w);
+        }
         s.overlay_active = true;
         s.bump();
     }
@@ -706,7 +711,7 @@ fn overlay_thread(shared: SharedRef, to_apps: Sender<ToApps>) {
     let _ = win.paint(&mut app);
 
     loop {
-        match win.step(&mut app, Some(DOCK_CHECK)) {
+        match win.step(&mut app, None) {
             Ok(StepResult::Closed) | Err(_) => return,
             Ok(StepResult::Event(_)) | Ok(StepResult::Timeout) => {}
         }
@@ -807,6 +812,9 @@ fn render_dock() -> io::Result<()> {
     let mut win = Window::open(&desc)?;
     {
         let mut s = shared.lock().unwrap();
+        if let Ok(w) = win.waker() {
+            s.wakers.push(w);
+        }
         s.screen_size = (win.width, win.height);
     }
 
@@ -847,7 +855,10 @@ fn render_dock() -> io::Result<()> {
     // ★ Stay up: the dock IS the desktop background, so exiting takes the
     // desktop with it.
     loop {
-        if let StepResult::Closed = win.step(&mut app, Some(DOCK_CHECK))? {
+        let wait = RUNNING_POLL
+            .saturating_sub(last_poll.elapsed())
+            .max(Duration::from_millis(50));
+        if let StepResult::Closed = win.step(&mut app, Some(wait))? {
             return Ok(());
         }
         if size.get() != (win.width, win.height) {

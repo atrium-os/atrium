@@ -1042,6 +1042,8 @@ void	amd_mes12_uq_ints(struct mes *m, bool on, uint32_t *saved);
 int	amd_smu_init(struct atrium_amd_softc *sc);	/* smu.c, silicon test */
 int	amd_si_attach(struct atrium_amd_softc *sc);	/* smu.c, stage 5a */
 void	amd_si_detach(struct atrium_amd_softc *sc);
+void	amd_si_suspend(struct atrium_amd_softc *sc);
+void	amd_si_resume(struct atrium_amd_softc *sc);
 /* 5c-2: what the client node (si_client.c, gpu module) needs of smu.c. */
 struct amd_gart *amd_si_gart(struct atrium_amd_softc *sc);
 struct mes *amd_si_mes(struct atrium_amd_softc *sc);
@@ -1062,6 +1064,11 @@ void	amd_si_power_note_submit(struct atrium_amd_softc *sc, uint32_t depth,
 	    bool progress);
 void	amd_si_power_set_energy_limited(struct atrium_amd_softc *sc,
 	    bool limited);
+uint64_t amd_si_energy_demand_mw(struct atrium_amd_softc *sc);
+void	amd_si_energy_actuate(struct atrium_amd_softc *sc, uint64_t mw,
+	    int posture);
+void	amd_si_power_thermal_alert(struct atrium_amd_softc *sc, uint32_t iv0,
+	    uint32_t iv4);
 int	amd_si_set_reset_budget(struct atrium_amd_softc *sc, uint32_t count,
 	    uint32_t window_s);
 
@@ -1109,9 +1116,28 @@ struct atrium_gpu_adaptive_output {
 	uint32_t demanding;
 };
 
+struct atrium_gpu_power_limits {
+	uint32_t cap_min_w;
+	uint32_t cap_default_w;
+	uint32_t gfx_max_mhz;
+};
+
+struct atrium_gpu_power_levers {
+	uint32_t cap_w;
+	uint32_t gfx_soft_max_mhz;
+	uint32_t idle;		/* 0 = Allowed, 1 = HeldWhileQueued */
+	uint32_t profile;	/* 0 = PowerSaving, 1 = Default, 2 = Active3dCompute */
+};
+
 void	atrium_gpu_power_adaptive_step(
 	    const struct atrium_gpu_adaptive_input *in,
 	    struct atrium_gpu_adaptive_output *out);	/* Rust */
+int	atrium_gpu_power_plan(uint32_t posture, uint32_t grant_w,
+	    const struct atrium_gpu_power_limits *limits,
+	    struct atrium_gpu_power_levers *out);	/* Rust */
+int	atrium_gpu_power_cap_change(uint32_t cur, uint32_t want,
+	    uint64_t since_last_ms,
+	    const struct atrium_gpu_power_limits *limits);	/* Rust */
 int	atrium_gpu_power_idle_suspicious(
 	    const struct atrium_gpu_power_telemetry *t);	/* Rust */
 
@@ -1232,6 +1258,7 @@ struct atrium_amd_softc {
 					   * forced a GPU reset; 0 = off */
 	int		 syncobj_spin_us; /* bounded adaptive wait spin window */
 	int		 watchdog_armed; /* watchdog_task scheduled (sc->lock) */
+	int		 suspended;	 /* non-zero while PCI device suspended */
 	struct atrium_amd_vram vram;	/* device VRAM allocator (base, vram.c) */
 	struct amd_clear_engine clear;	/* VRAM clear engine (gpu, clear.c) */
 };
@@ -1491,6 +1518,8 @@ struct amd_si_client;
 extern const struct atrium_gpu_backend_ops amd_si_backend;
 int	amd_si_client_up(struct atrium_amd_softc *sc);
 void	amd_si_client_down(struct atrium_amd_softc *sc);
+void	amd_si_client_suspend(struct atrium_amd_softc *sc);
+void	amd_si_client_resume(struct atrium_amd_softc *sc);
 int	amd_si_q_program(struct atrium_amd_softc *sc, uint64_t ring_va,
 	    uint32_t engine, uint16_t vmid, uint32_t *doorbell_off);
 void	amd_si_q_stop(struct atrium_amd_softc *sc, uint32_t qid);

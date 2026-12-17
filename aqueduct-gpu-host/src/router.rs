@@ -206,6 +206,16 @@ impl Router {
         self.current
     }
 
+    /// Active routing policy mode.
+    pub fn mode(&self) -> RouteMode {
+        self.mode
+    }
+
+    /// Update the active routing policy mode without resetting tier hysteresis.
+    pub fn set_mode(&mut self, mode: RouteMode) {
+        self.mode = mode;
+    }
+
     /// Decide where this frame runs, applying the hysteresis band. Switch
     /// only if the alternative's score is below `current · (1 - margin)`;
     /// otherwise hold. `gpu_wake` (Some when the GPU is asleep) is folded
@@ -296,9 +306,32 @@ impl GpuPowerModel {
         Self::new(0.1, 3e-3, 50e-3)
     }
 
+    /// Return a copy with a custom idle-down timeout (`idle_timeout_s >= 0.001`).
+    pub fn with_idle_timeout_s(mut self, idle_timeout_s: f64) -> Self {
+        self.idle_timeout_s = if idle_timeout_s.is_finite() {
+            idle_timeout_s.max(0.001)
+        } else {
+            0.05
+        };
+        self
+    }
+
+    /// Configured quiet timeout before transitioning `Active` → `Asleep`.
+    pub fn idle_timeout_s(&self) -> f64 {
+        self.idle_timeout_s
+    }
+
     /// Current power state.
     pub fn state(&self) -> GpuPowerState {
         self.state
+    }
+
+    /// Override the modeled residency state with a live telemetry observation.
+    pub fn sync_observed_state(&mut self, observed: GpuPowerState, now_s: f64) {
+        self.state = observed;
+        if observed == GpuPowerState::Active {
+            self.last_use_s = now_s;
+        }
     }
 
     /// Advance the clock to `now_s`, applying idle-down: an `Active` GPU
@@ -402,6 +435,21 @@ impl FrameRouter {
     /// The tier currently committed to (carries the hysteresis state).
     pub fn current_tier(&self) -> Tier {
         self.router.current()
+    }
+
+    /// Current routing mode driving cost verdicts.
+    pub fn mode(&self) -> RouteMode {
+        self.router.mode()
+    }
+
+    /// Update the active routing mode on the live frame router.
+    pub fn set_mode(&mut self, mode: RouteMode) {
+        self.router.set_mode(mode);
+    }
+
+    /// Synchronize the internal GPU residency model from live telemetry.
+    pub fn sync_gpu_state(&mut self, observed: GpuPowerState, now_s: f64) {
+        self.power.sync_observed_state(observed, now_s);
     }
 
     /// Score `work` at time `now_s` and route it. Folds in the GPU wake
@@ -518,10 +566,10 @@ impl SurfaceRouter {
             Tier::Tier3 if s.vote < lo => s.tier = Tier::Tier2,
             _ => {}
         }
-        if s.tier == before {
+        if s.tier == before && verdict == s.tier {
             s.stable_streak = s.stable_streak.saturating_add(1);
         } else {
-            s.stable_streak = 0; // migrated → no longer settled
+            s.stable_streak = 0; // migrated or dissenting verdict → keep scoring
         }
         s.tier
     }
@@ -1067,5 +1115,28 @@ mod tests {
         let t3 = Cost { time_s: 0.99e-3, energy_j: 1e-3 };
         assert_eq!(r.decide(t2, t3, None), route(t2, t3, RouteMode::Perf, None));
         assert_eq!(r.current(), Tier::Tier3);
+    }
+
+    #[test]
+    fn frame_router_dynamic_mode_and_live_gpu_state_shift_verdict() {
+        let mut fr = FrameRouter::new(
+            CpuProfile::apple_m4_max(),
+            DeviceProfile::discrete_rdna3_pcie4x16(),
+            GpuPowerModel::discrete_rdna3(),
+            RouteMode::Battery,
+        );
+        // Medium draw that is slower on CPU, yet wakes a cold dGPU under Battery.
+        let t2 = Cost { time_s: 4.0e-3, energy_j: 5.0e-3 };
+        let t3 = Cost { time_s: 0.5e-3, energy_j: 6.0e-3 };
+        fr.sync_gpu_state(GpuPowerState::Asleep, 0.0);
+        let r_bat = fr.route_costs(t2, t3, 0.01);
+        assert_eq!(r_bat.tier, Tier::Tier2);
+
+        // Switching to Perf + Active GPU flips the verdict to Tier-3 immediately.
+        fr.set_mode(RouteMode::Perf);
+        fr.sync_gpu_state(GpuPowerState::Active, 0.02);
+        assert_eq!(fr.mode(), RouteMode::Perf);
+        let r_perf = fr.route_costs(t2, t3, 0.02);
+        assert_eq!(r_perf.tier, Tier::Tier3);
     }
 }

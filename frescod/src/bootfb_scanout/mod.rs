@@ -191,17 +191,17 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
         injector_reader::spawn(ev_tx.clone(), comp.clone(), dw, dh, sock);
     }
 
-    const IDLE_HEARTBEAT: Duration = Duration::from_secs(1);
+    let base_heartbeat = crate::idle_heartbeat_from_env();
     const HEARTBEAT_COST_FACTOR: u32 = 8;
-    let mut heartbeat = IDLE_HEARTBEAT;
+    let mut heartbeat = base_heartbeat;
     let mut last_gen: u64 = 0;
     let mut next_compose_seq: u64 = 1;
     let mut presented_first = false;
+    let mut was_blanked = false;
+    let mut handled_resume_gen = crate::game_mode::resume_generation();
     let mut viewed_buf: Vec<u8> = Vec::new();
     let mut viewed_u32: Vec<u32> = Vec::new();
-    let mut last_render = Instant::now()
-        .checked_sub(IDLE_HEARTBEAT)
-        .unwrap_or_else(Instant::now);
+    let mut last_render = Instant::now();
     let mut last_present = Instant::now()
         .checked_sub(frame_period)
         .unwrap_or_else(Instant::now);
@@ -267,26 +267,51 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
             });
         }
 
-        let cur = redraw.current();
-        let heartbeat_due = last_render.elapsed() >= heartbeat;
+        let mut cur = redraw.current();
+        let blanked_now = crate::game_mode::should_blank();
+        let blank_toggled = blanked_now != was_blanked;
+        let cur_resume_gen = crate::game_mode::resume_generation();
+        let resume_due = cur_resume_gen != handled_resume_gen;
+        if resume_due {
+            handled_resume_gen = cur_resume_gen;
+        }
+        if blank_toggled {
+            was_blanked = blanked_now;
+            presented_first = false;
+        } else if resume_due && !blanked_now {
+            presented_first = false;
+        }
+        if blanked_now && !blank_toggled {
+            last_gen = cur;
+        } else if blank_toggled || resume_due {
+            cur = redraw.current();
+        }
+        let heartbeat_due = heartbeat.is_some_and(|hb| last_render.elapsed() >= hb);
         let now_ns = video::monotonic_ns();
         let video_at = video::VIDEOS.next_due();
         let video_due = video_at.is_some_and(|t| t <= now_ns);
         let warming = renderer.sprites_warming();
         let warm_due = warming && last_render.elapsed() >= sprites::WARM_POLL;
 
-        if cur == last_gen && !heartbeat_due && !video_due && !warm_due {
-            let mut until_beat = heartbeat.saturating_sub(last_render.elapsed());
+        if cur == last_gen && !blank_toggled && !resume_due && !heartbeat_due && !video_due && !warm_due {
+            let mut until_beat: Option<Duration> =
+                heartbeat.map(|hb| hb.saturating_sub(last_render.elapsed()));
+            let clamp_wait = |cur_wait: &mut Option<Duration>, cand: Duration| {
+                *cur_wait = Some(match *cur_wait {
+                    Some(prev) => prev.min(cand),
+                    None => cand,
+                });
+            };
             if let Some(t) = video_at {
-                until_beat = until_beat.min(Duration::from_nanos(t.saturating_sub(now_ns)));
+                clamp_wait(&mut until_beat, Duration::from_nanos(t.saturating_sub(now_ns)));
             }
             if warming {
-                until_beat = until_beat.min(sprites::WARM_POLL.saturating_sub(last_render.elapsed()));
+                clamp_wait(&mut until_beat, sprites::WARM_POLL.saturating_sub(last_render.elapsed()));
             }
             if let Some(left) = next_island {
-                until_beat = until_beat.min(left);
+                clamp_wait(&mut until_beat, left);
             }
-            redraw.wait_past(last_gen, until_beat);
+            redraw.wait_past_opt(last_gen, until_beat);
             continue;
         }
 
@@ -360,7 +385,9 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
         if animating() {
             redraw.wake();
         }
-        heartbeat = IDLE_HEARTBEAT.max(t_render.elapsed() * HEARTBEAT_COST_FACTOR);
+        if let Some(base) = base_heartbeat {
+            heartbeat = Some(base.max(t_render.elapsed() * HEARTBEAT_COST_FACTOR));
+        }
         last_render = Instant::now();
     }
 }

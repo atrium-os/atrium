@@ -484,6 +484,7 @@ fn route(ev: &DisplayEvent, comp: &Arc<Mutex<Compositor>>) -> Route {
         E::WindowActivate { .. } => return Route::WmOnly,
         E::AnimationFinished(a) => return Route::Owner(owner_of(a.window_id)),
         E::WindowFillsDropped { window_id, .. }
+        | E::WindowVisibilityChanged { window_id, .. }
         | E::BudgetRefused { window_id, .. }
         | E::Drag { window_id, .. }
         | E::Drop { window_id, .. }

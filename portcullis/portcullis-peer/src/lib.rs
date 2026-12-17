@@ -750,6 +750,251 @@ pub mod seat {
             _ => false,
         }
     }
+
+    /// Event-driven watcher for a seat file pair (`active-session` and its
+    /// sibling `session-locked`) using `kqueue` `EVFILT_VNODE` on both the
+    /// containing directory and the opened files themselves.
+    ///
+    /// Watching the files in addition to the directory is required because
+    /// `set_active_at` and `set_locked_at` overwrite existing files in place
+    /// (`O_TRUNC`), which emits `NOTE_WRITE` / `NOTE_EXTEND` / `NOTE_ATTRIB`
+    /// on the file vnode rather than the parent directory.
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    pub struct SeatWatch {
+        seat_path: std::path::PathBuf,
+        lock_path: std::path::PathBuf,
+        dir_path: std::path::PathBuf,
+        kq: libc::c_int,
+        dir_fd: Option<WatchedVnode>,
+        seat_fd: Option<WatchedVnode>,
+        lock_fd: Option<WatchedVnode>,
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    #[derive(Clone, Copy)]
+    struct WatchedVnode {
+        fd: libc::c_int,
+        dev: u64,
+        ino: u64,
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    impl SeatWatch {
+        /// Create a new watcher for `seat_path` and its sibling `session-locked`.
+        pub fn new(seat_path: impl AsRef<std::path::Path>) -> io::Result<Self> {
+            // SAFETY: `kqueue()` takes no arguments; returned fd is checked `< 0` and closed in `Drop`.
+            let kq = unsafe { libc::kqueue() };
+            if kq < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `kq` is an open file descriptor owned by this function.
+            if unsafe { libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                let err = io::Error::last_os_error();
+                // SAFETY: `kq` is an open file descriptor owned exclusively here.
+                unsafe { libc::close(kq) };
+                return Err(err);
+            }
+            let seat_pb = seat_path.as_ref().to_path_buf();
+            let lock_pb = locked_path(&seat_pb.to_string_lossy());
+            let dir_pb = match seat_pb.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => std::path::PathBuf::from("."),
+            };
+            let mut watch = Self {
+                seat_path: seat_pb,
+                lock_path: lock_pb,
+                dir_path: dir_pb,
+                kq,
+                dir_fd: None,
+                seat_fd: None,
+                lock_fd: None,
+            };
+            watch.refresh();
+            Ok(watch)
+        }
+
+        /// Synchronize vnode watches with the current directory and files.
+        ///
+        /// Call this before reading seat/lock state so watches are registered on
+        /// the exact inodes being read.
+        pub fn refresh(&mut self) {
+            Self::sync_slot(self.kq, &self.dir_path, &mut self.dir_fd, true);
+            Self::sync_slot(self.kq, &self.seat_path, &mut self.seat_fd, false);
+            Self::sync_slot(self.kq, &self.lock_path, &mut self.lock_fd, false);
+        }
+
+        fn sync_slot(
+            kq: libc::c_int,
+            path: &std::path::Path,
+            slot: &mut Option<WatchedVnode>,
+            is_dir: bool,
+        ) {
+            use std::os::unix::fs::MetadataExt;
+            let meta = match std::fs::metadata(path) {
+                Ok(m) => m,
+                Err(_) => {
+                    if let Some(old) = slot.take() {
+                        // SAFETY: `old.fd` is an open fd owned exclusively by `SeatWatch`.
+                        unsafe { libc::close(old.fd) };
+                    }
+                    return;
+                }
+            };
+            if let Some(cur) = *slot {
+                if cur.dev == meta.dev() && cur.ino == meta.ino() {
+                    return;
+                }
+            }
+            if let Some(old) = slot.take() {
+                // SAFETY: `old.fd` is an open fd owned exclusively by `SeatWatch`.
+                unsafe { libc::close(old.fd) };
+            }
+            let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+                return;
+            };
+            let flags = if is_dir {
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC
+            } else {
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            };
+            // SAFETY: `c_path` is a valid NUL-terminated path; returned fd is checked `< 0`.
+            let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+            if fd < 0 {
+                return;
+            }
+            // SAFETY: `st` is a POD struct zeroed before `fstat` populates it for open `fd`.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `fd` is open and `&mut st` points to writable `libc::stat`.
+            if unsafe { libc::fstat(fd, &mut st) } < 0 {
+                // SAFETY: `fd` is an open fd owned exclusively by this function.
+                unsafe { libc::close(fd) };
+                return;
+            }
+            // SAFETY: `libc::kevent` is a POD C struct; zeroing initializes all fields (including FreeBSD `ext`).
+            let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+            ev.ident = fd as usize;
+            ev.filter = libc::EVFILT_VNODE;
+            ev.flags = libc::EV_ADD | libc::EV_CLEAR;
+            ev.fflags = libc::NOTE_WRITE
+                | libc::NOTE_EXTEND
+                | libc::NOTE_ATTRIB
+                | libc::NOTE_DELETE
+                | libc::NOTE_RENAME
+                | libc::NOTE_REVOKE;
+            // SAFETY: `kq` is a valid kqueue fd and `&mut ev` points to 1 initialized `kevent`.
+            if unsafe { libc::kevent(kq, &mut ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0
+            {
+                // SAFETY: `fd` is an open fd owned exclusively by this function.
+                unsafe { libc::close(fd) };
+                return;
+            }
+            *slot = Some(WatchedVnode {
+                fd,
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
+            });
+        }
+
+        fn clear_if_unlinked(slot: &mut Option<WatchedVnode>, ident: usize) {
+            if let Some(cur) = *slot {
+                if cur.fd as usize == ident {
+                    *slot = None;
+                    // SAFETY: `cur.fd` is an open fd owned exclusively by `SeatWatch`.
+                    unsafe { libc::close(cur.fd) };
+                }
+            }
+        }
+
+        /// Expose the underlying `kqueue` file descriptor for multiplexing inside
+        /// `poll(2)` loops (`POLLIN` becomes readable when any watched vnode changes).
+        pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            self.kq
+        }
+
+        /// Whether the parent directory vnode watch is currently active.
+        pub fn has_dir_watch(&self) -> bool {
+            self.dir_fd.is_some()
+        }
+
+        /// Non-blockingly drain any pending kqueue events and clear unlinked slots.
+        /// Call `refresh()` afterwards before reading seat state.
+        pub fn drain_ready(&mut self) -> io::Result<bool> {
+            self.wait(Some(std::time::Duration::ZERO))
+        }
+
+        /// Block until the seat directory or either seat file changes (or
+        /// `timeout` elapses). Returns `Ok(true)` if an event fired and
+        /// `Ok(false)` on timeout or `EINTR`.
+        pub fn wait(&mut self, timeout: Option<std::time::Duration>) -> io::Result<bool> {
+            if self.dir_fd.is_none() {
+                if timeout == Some(std::time::Duration::ZERO) {
+                    return Ok(false);
+                }
+                let d = timeout
+                    .unwrap_or(std::time::Duration::from_secs(1))
+                    .min(std::time::Duration::from_secs(1));
+                std::thread::sleep(d);
+                return Ok(false);
+            }
+            // SAFETY: `[libc::kevent; 4]` is a POD C array; zeroing before `kevent()` is valid.
+            let mut events: [libc::kevent; 4] = unsafe { std::mem::zeroed() };
+            let ts = timeout.map(|d| libc::timespec {
+                tv_sec: d.as_secs().min(i64::MAX as u64) as libc::time_t,
+                tv_nsec: d.subsec_nanos() as libc::c_long,
+            });
+            let ts_ptr = ts.as_ref().map_or(std::ptr::null(), |t| t as *const libc::timespec);
+            // SAFETY: `self.kq` is a valid kqueue fd, `events` holds 4 entries, and `ts_ptr` is null or valid for this call.
+            let n = unsafe {
+                libc::kevent(
+                    self.kq,
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as _,
+                    ts_ptr,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    return Ok(false);
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Ok(false);
+            }
+            let gone = libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE;
+            for ev in &events[..n as usize] {
+                if (ev.fflags & gone) != 0 {
+                    Self::clear_if_unlinked(&mut self.dir_fd, ev.ident);
+                    Self::clear_if_unlinked(&mut self.seat_fd, ev.ident);
+                    Self::clear_if_unlinked(&mut self.lock_fd, ev.ident);
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    impl Drop for SeatWatch {
+        fn drop(&mut self) {
+            if let Some(s) = self.lock_fd.take() {
+                // SAFETY: `s.fd` is an open fd owned exclusively by `SeatWatch`.
+                unsafe { libc::close(s.fd) };
+            }
+            if let Some(s) = self.seat_fd.take() {
+                // SAFETY: `s.fd` is an open fd owned exclusively by `SeatWatch`.
+                unsafe { libc::close(s.fd) };
+            }
+            if let Some(s) = self.dir_fd.take() {
+                // SAFETY: `s.fd` is an open fd owned exclusively by `SeatWatch`.
+                unsafe { libc::close(s.fd) };
+            }
+            // SAFETY: `self.kq` is a valid kqueue fd owned exclusively by `SeatWatch`.
+            unsafe { libc::close(self.kq) };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -773,6 +1018,111 @@ mod tests {
         assert!(!seat::is_locked_at(seat_s), "alice's lock is not bob's");
         seat::set_locked_at(&lock, None).unwrap();
         assert!(!seat::is_locked_at(seat_s));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    #[test]
+    fn seat_watch_wakes_on_create_overwrite_rename_and_delete() {
+        use std::time::Duration;
+        let d = std::env::temp_dir().join(format!("peer-seat-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let seat_path = d.join("active-session");
+        let seat_s = seat_path.to_str().unwrap().to_string();
+        let lock = seat::locked_path(&seat_s);
+
+        let mut w = seat::SeatWatch::new(&seat_path).unwrap();
+
+        // 1. Create active-session.
+        let s1 = seat_s.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            seat::set_active_at(&s1, "alice").unwrap();
+        });
+        assert!(w.wait(Some(Duration::from_secs(2))).unwrap(), "wake on seat create");
+        t.join().unwrap();
+        w.refresh();
+
+        // 2. Create session-locked.
+        let l1 = lock.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            seat::set_locked_at(&l1, Some("alice")).unwrap();
+        });
+        assert!(w.wait(Some(Duration::from_secs(2))).unwrap(), "wake on lock create");
+        t.join().unwrap();
+        w.refresh();
+
+        // 3. In-place overwrite (unlock via O_TRUNC write to existing lock file).
+        let l2 = lock.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            seat::set_locked_at(&l2, None).unwrap();
+        });
+        assert!(w.wait(Some(Duration::from_secs(2))).unwrap(), "wake on in-place overwrite");
+        t.join().unwrap();
+        w.refresh();
+
+        // 4. Atomic rename replacement of active-session.
+        let tmp = d.join("active-session.tmp");
+        let sp = seat_path.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            std::fs::write(&tmp, "bob\n").unwrap();
+            std::fs::rename(&tmp, &sp).unwrap();
+        });
+        assert!(w.wait(Some(Duration::from_secs(2))).unwrap(), "wake on atomic rename");
+        t.join().unwrap();
+        w.refresh();
+
+        // 5. Delete session-locked.
+        let l3 = lock.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            std::fs::remove_file(&l3).unwrap();
+        });
+        assert!(w.wait(Some(Duration::from_secs(2))).unwrap(), "wake on lock delete");
+        t.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    #[test]
+    fn seat_watch_kq_is_pollable_and_drain_ready_clears_it() {
+        let d = std::env::temp_dir().join(format!("peer-seat-poll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let seat_path = d.join("active-session");
+        let seat_s = seat_path.to_str().unwrap();
+        let lock = seat::locked_path(seat_s);
+        seat::set_active_at(seat_s, "alice").unwrap();
+        seat::set_locked_at(&lock, Some("alice")).unwrap();
+
+        let mut w = seat::SeatWatch::new(&seat_path).unwrap();
+        assert!(w.has_dir_watch());
+
+        let mut pfd = libc::pollfd {
+            fd: w.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `&mut pfd` points to 1 initialized `pollfd`.
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+
+        // In-place O_TRUNC write triggers POLLIN on kq.
+        seat::set_locked_at(&lock, None).unwrap();
+        // SAFETY: `&mut pfd` points to 1 initialized `pollfd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
+        assert!(rc > 0 && (pfd.revents & libc::POLLIN) != 0);
+        assert!(w.drain_ready().unwrap());
+        w.refresh();
+
+        pfd.revents = 0;
+        // SAFETY: `&mut pfd` points to 1 initialized `pollfd`.
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+
         let _ = std::fs::remove_dir_all(&d);
     }
 

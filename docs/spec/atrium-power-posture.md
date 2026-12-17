@@ -209,4 +209,8 @@ Per-device calibration later is **constant-tuning behind this interface** — sw
   performance while the system sits at balanced; the per-jail manifest could carry a
   posture, federated under the same cap.
 - **Auto-posture** (battery state, AC/DC, thermal trend) driving `power_policy`
-  automatically — a policy daemon, not kernel mechanism.
+  automatically — tracked in [power-and-sleep.md](power-and-sleep.md) (Phase 3, via `moderamend` + `ostiarius`).
+
+## 10. Downstream consumers (note on polarity)
+
+`0` = powersave, `5` = balanced, `10` = performance (`kern.sched.effective_power_policy`, falling back to `kern.sched.power_policy`). `atrium-tessera/kmod/tessera_fs.c` (`dc_prep_workers` derating) follows this polarity (`0–2` serial floor, `3–4` halved, `5–10` full pool).

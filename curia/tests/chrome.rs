@@ -59,6 +59,8 @@ fn build_app(which: Which, size: (f32, f32)) -> (App<CuriaView>, CuriaView, Arc<
         fde_pin: m!(Default::default()),
         disp: m!(DispPage::new()),
         disp_scroll: m!(Default::default()),
+        power: m!(Default::default()),
+        power_scroll: m!(Default::default()),
         sound: m!(SoundPage::default()),
         sound_scroll: m!(Default::default()),
         game_mode: m!(curia::game_mode::GameModePage::new()),

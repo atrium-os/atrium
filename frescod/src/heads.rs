@@ -45,6 +45,8 @@ pub struct Head<'a> {
     pub stale: bool,
     /// Its monitor is attached (false while it is gone within the grace).
     pub present: bool,
+    /// Powered off via `ATRIUM_DISPLAY_COMMIT_OFF` during idle blanking / lock.
+    pub powered_off: bool,
     /// The monitor (identity) this head mirrors: it shows that head's part
     /// of the desktop (its `vp` is the source's) instead of a part of its own.
     pub mirror_of: Option<u64>,
@@ -343,6 +345,7 @@ pub fn reconfigure<'a>(
                 h.guard_frames.clear();
                 h.hdr_on = hdr_on;
                 h.present = true;
+                h.powered_off = false;
             }
             None => {
                 let Buf::Fresh(scan) = buf else { continue };
@@ -372,6 +375,7 @@ pub fn reconfigure<'a>(
                     vp: Viewport { output: p.output, identity: p.identity, x: 0, y: 0, width: m.width, height: m.height, refresh_mhz: m.refresh_mhz },
                     stale: true,
                     present: true,
+                    powered_off: false,
                     mirror_of: None,
                     dirty: Dirty::default(),
                     direct: Vec::new(),
@@ -477,6 +481,63 @@ pub fn direct_flip_commit_no_modeset<'a>(
     bo: &'a atrium_gpu::amd::Bo<'a>,
 ) -> OutputCommit<'a, 'a> {
     OutputCommit::flip(head.output, Some(bo), true)
+}
+
+/// Power off every currently active present output via `ATRIUM_DISPLAY_COMMIT_OFF`.
+/// Returns `Ok(true)` if all active present heads are now powered off, or `Ok(false)`
+/// if the display rejected the off commit (leaving heads active for black-frame fallback).
+pub fn power_off(dpy: &Display, heads: &mut [Head<'_>]) -> io::Result<bool> {
+    let offs: Vec<OutputCommit<'_, '_>> = heads
+        .iter()
+        .filter(|h| h.present && !h.powered_off)
+        .map(|h| OutputCommit::off(h.output))
+        .collect();
+    if offs.is_empty() {
+        return Ok(true);
+    }
+    let r = dpy.commit_multi(&offs, false)?;
+    if let Some(i) = r.failed {
+        eprintln!("frescod: COMMIT_OFF refused at output index {i} (fault {}); falling back to blank frame", r.reason);
+        return Ok(false);
+    }
+    for h in heads.iter_mut().filter(|h| h.present && !h.powered_off) {
+        h.powered_off = true;
+    }
+    Ok(true)
+}
+
+/// Re-light outputs previously powered off by [`power_off`] using their saved
+/// mode, scanout buffer, VRR, and HDR state. Returns `Ok(false)` if any commit
+/// is rejected so the caller can trigger a full `reconfigure`.
+pub fn power_on(dpy: &Display, heads: &mut [Head<'_>], can_hdr: bool) -> io::Result<bool> {
+    let ons: Vec<OutputCommit<'_, '_>> = heads
+        .iter()
+        .filter(|h| h.present && h.powered_off)
+        .map(|h| {
+            let mut c = OutputCommit::modeset(h.output, h.scan.buffer(h.on_screen), h.mode_index as u32, h.conn.generation);
+            if h.vrr {
+                c.flags |= COMMIT_VRR;
+            }
+            c
+        })
+        .collect();
+    if ons.is_empty() {
+        return Ok(true);
+    }
+    let r = dpy.commit_multi(&ons, false)?;
+    if let Some(i) = r.failed {
+        eprintln!("frescod: wake re-modeset refused at part {i} (fault {}); scheduling reconfigure", r.reason);
+        for h in heads.iter_mut() {
+            h.powered_off = false;
+        }
+        return Ok(false);
+    }
+    for h in heads.iter_mut().filter(|h| h.present && h.powered_off) {
+        h.powered_off = false;
+        h.dirty.forget();
+        h.hdr_on = crate::apply_hdr(dpy, h.output, &h.conn, can_hdr, Some(h.hdr_on));
+    }
+    Ok(true)
 }
 
 /// Verify that a Game Mode transition keeps VRR state unchanged without forcing

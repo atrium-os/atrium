@@ -316,7 +316,7 @@ impl Host {
     }
 
     /// Read Encryption Key Size completed: the last check before trust.
-    pub(crate) fn on_key_size(&mut self, handle: u16, status: hci::ErrorCode, size: u8) {
+    pub(crate) fn on_key_size(&mut self, handle: u16, status: hci::ErrorCode, size: u8, now_ms: u64) {
         if !self.conns.contains_key(&handle) {
             return;
         }
@@ -326,6 +326,7 @@ impl Host {
         }
         let c = self.conns.get_mut(&handle).expect("present");
         c.encrypted = true;
+        c.last_acl_ms = now_ms;
         let s = c.classic.take();
         self.out_events.push_back(HostEvent::Encrypted { handle, key_size: size });
         if let Some(mut s) = s {

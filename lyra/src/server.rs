@@ -380,6 +380,11 @@ impl Engine {
         self.sounding
     }
 
+    /// Whether any stream is currently playing or draining.
+    pub fn has_active_streams(&self) -> bool {
+        self.slots.iter().any(|s| s.playing || s.drain.is_some())
+    }
+
     pub fn rate(&self) -> u32 {
         self.rate
     }
@@ -1181,6 +1186,16 @@ fn run_external(engine: &mut Engine, rx: &mpsc::Receiver<Cmd>, ev_tx: &mpsc::Sen
         }
         if feeding {
             next = now + period_ns;
+        } else if !engine.has_active_streams() && io.dump.is_none() && io.poslog.is_none() {
+            if let Ok(c) = rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                engine.apply(c);
+            }
+            let gen = engine.session();
+            for ev in engine.take_events() {
+                let _ = ev_tx.send((gen, ev));
+            }
+            next = monotonic_ns() + period_ns;
+            continue;
         } else {
             sleep_ns(next - now);
             next = next.max(now) + period_ns;
@@ -1291,7 +1306,7 @@ pub fn run(cfg: Config) -> ! {
     }
     eprintln!("lyrad: serving on {} (trusted peers: {:?})", cfg.socket.display(), cfg.peers);
     let period_us = cfg.period_frames as u64 * 1_000_000 / cfg.rate as u64;
-    let _lane = match crate::lane::self_sponsor(1000, period_us) {
+    let mut lane = match crate::lane::self_sponsor(1000, period_us) {
         Ok(fd) => { eprintln!("lyrad: mix thread on the deadline lane"); Some(fd) }
         Err(e) => { eprintln!("lyrad: no deadline lane ({e}); mixing on timeshare"); None }
     };
@@ -1381,6 +1396,10 @@ pub fn run(cfg: Config) -> ! {
         out.resize(mix.len(), 0);
         let _ = ev_tx.send((engine.session(), FromEngine::Layout { channels: channels as u8 }));
         let mut clock = DeviceClock::new(dev_rate);
+        let can_idle_suspend = dump.is_none() && poslog.is_none();
+        let idle_limit = (dev_rate as u64 * 2 / period.max(1) as u64).max(1);
+        let mut idle_periods: u64 = 0;
+        let mut enter_idle = false;
         loop {
             while let Ok(c) = rx.try_recv() {
                 engine.apply(c);
@@ -1412,6 +1431,20 @@ pub fn run(cfg: Config) -> ! {
                 }
                 // Already so: still answer, so choragusd knows.
                 let _ = ev_tx.send((engine.session(), FromEngine::Layout { channels: w }));
+            }
+            if can_idle_suspend && !engine.has_active_streams() && engine.sounding() == 0 {
+                idle_periods += 1;
+                if idle_periods >= idle_limit {
+                    let gen = engine.session();
+                    for ev in engine.take_events() {
+                        let _ = ev_tx.send((gen, ev));
+                    }
+                    eprintln!("lyrad: OSS device idle; suspending until audio resumes");
+                    enter_idle = true;
+                    break;
+                }
+            } else {
+                idle_periods = 0;
             }
             let delay = sink.delay_frames().unwrap_or(0);
             let now = monotonic_ns();
@@ -1468,6 +1501,27 @@ pub fn run(cfg: Config) -> ! {
                 eprintln!("lyrad: device write failed ({e}); reopening");
                 break;
             }
+        }
+        if enter_idle {
+            drop(hw);
+            drop(sink);
+            drop(lane.take());
+            while let Ok(c) = rx.recv() {
+                engine.apply(c);
+                let gen = engine.session();
+                for ev in engine.take_events() {
+                    let _ = ev_tx.send((gen, ev));
+                }
+                if engine.has_active_streams()
+                    || engine.want_output.is_some_and(|o| o != 0)
+                    || engine.hw_volume_changed
+                    || engine.want_channels.is_some()
+                {
+                    break;
+                }
+            }
+            lane = crate::lane::self_sponsor(1000, period_us).ok();
+            let _ = &lane;
         }
     }
 }
@@ -2170,5 +2224,23 @@ mod tests {
         drop(c);
         assert!(matches!(rx.recv_timeout(t).unwrap(), Cmd::End(1)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_has_active_streams_tracks_play_pause_drain_close() {
+        let (_p, c) = ring_pair("active", 8, 2);
+        let mut e = Engine::new(48_000, 2, 4);
+        assert!(!e.has_active_streams());
+        e.apply(Cmd::Begin(1));
+        open_paused(&mut e, 1, 1, 48_000, 2, c);
+        assert!(!e.has_active_streams());
+        e.apply(Cmd::Msg(1, ToEngine::Start { stream: 1 }));
+        assert!(e.has_active_streams());
+        e.apply(Cmd::Msg(1, ToEngine::Pause { stream: 1 }));
+        assert!(!e.has_active_streams());
+        e.apply(Cmd::Msg(1, ToEngine::Drain { stream: 1 }));
+        assert!(e.has_active_streams());
+        e.apply(Cmd::Msg(1, ToEngine::Close { stream: 1 }));
+        assert!(!e.has_active_streams());
     }
 }

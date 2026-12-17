@@ -193,6 +193,9 @@ uint64_t tessera_keyring_epoch(void);
  * sleep; called without the keyring lock. */
 void tessera_fs_group_closing(const uint8_t uuid[16], uint64_t group,
          int closing);
+/* In tessera_fs.c: TKEY_LOAD of a group's key wakes any RW mount whose
+ * jname_backlog holds sealed replayed dirent names waiting for that key. */
+void tessera_fs_group_loaded(const uint8_t uuid[16], uint64_t group);
 /* Record a committed generation under key_id (TKEY_GEN reports the max). */
 void tessera_keyring_note_gen(const uint8_t key_id[16], uint64_t gen);
 struct thread;

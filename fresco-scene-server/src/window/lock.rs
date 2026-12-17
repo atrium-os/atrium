@@ -25,6 +25,7 @@ impl Compositor {
                 if self.lock.take().is_none() {
                     return;
                 }
+                let mut restored = Vec::new();
                 for id in std::mem::take(&mut self.lock_hidden) {
                     let Some(w) = self.windows.get_mut(&id) else { continue };
                     if !w.hidden {
@@ -35,6 +36,12 @@ impl Compositor {
                     if w.slot.is_none() && !self.z_order.contains(&id) {
                         self.z_order.push(id);
                     }
+                    if w.effectively_visible() {
+                        restored.push(id as u32);
+                    }
+                }
+                for window_id in restored {
+                    self.emit(DisplayEvent::WindowVisibilityChanged { window_id, visible: true });
                 }
                 self.layer_notifications();
                 self.place_slots();
@@ -65,9 +72,11 @@ impl Compositor {
             return;
         }
         let out: Vec<WindowId> = self.z_order.iter().copied().filter(|&id| self.locked_out(id)).collect();
+        let mut hidden_now = Vec::new();
         for id in out {
             self.z_order.retain(|&z| z != id);
             let w = self.windows.get_mut(&id).expect("in z_order");
+            let was_visible = w.effectively_visible();
             w.hidden = true;
             if w.focus {
                 w.focus = false;
@@ -75,19 +84,32 @@ impl Compositor {
             if !self.lock_hidden.contains(&id) {
                 self.lock_hidden.push(id);
             }
+            if was_visible {
+                hidden_now.push(id as u32);
+            }
             if self.focus == Some(id) {
                 self.focus = None;
                 self.emit(DisplayEvent::WindowFocusChanged { window_id: id as u32, gained: false, cause: fresco_protocol::focus_cause::UNKNOWN });
             }
         }
+        for window_id in hidden_now {
+            self.emit(DisplayEvent::WindowVisibilityChanged { window_id, visible: false });
+        }
         let back: Vec<WindowId> = self.lock_hidden.iter().copied().filter(|&id| self.windows.contains_key(&id) && !self.locked_out(id)).collect();
+        let mut shown_now = Vec::new();
         for id in back {
             self.lock_hidden.retain(|&h| h != id);
             let w = self.windows.get_mut(&id).expect("checked");
             if w.hidden && w.slot.is_none() {
                 w.hidden = false;
                 self.z_order.push(id);
+                if w.effectively_visible() {
+                    shown_now.push(id as u32);
+                }
             }
+        }
+        for window_id in shown_now {
+            self.emit(DisplayEvent::WindowVisibilityChanged { window_id, visible: true });
         }
         self.lock_hidden.retain(|id| self.windows.contains_key(id));
     }
@@ -178,5 +200,42 @@ mod tests {
         c.destroy(a, 1);
         c.set_lock(None);
         assert!(!c.windows.contains_key(&a) && !c.z_order.contains(&a));
+    }
+
+    fn vis_events(rx: &std::sync::mpsc::Receiver<DisplayEvent>) -> Vec<(u32, bool)> {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                DisplayEvent::WindowVisibilityChanged { window_id, visible } => Some((window_id, visible)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn visibility_events_track_occlusion_and_lock_transitions() {
+        let (mut c, a, b, l) = setup();
+        let (tx, rx) = std::sync::mpsc::channel();
+        c.set_event_sink(tx);
+
+        // Occlusion: idempotent calls emit nothing.
+        assert!(c.set_rendering(a, true));
+        assert!(vis_events(&rx).is_empty());
+        assert!(c.set_rendering(a, false));
+        assert_eq!(vis_events(&rx), vec![(a as u32, false)]);
+        assert!(c.set_rendering(a, false));
+        assert!(vis_events(&rx).is_empty());
+
+        // Locking emits visible=false for visible b, NOT for already-occluded a or allowed l.
+        c.set_lock(Some(vec![500]));
+        assert_eq!(vis_events(&rx), vec![(b as u32, false)]);
+        assert!(vis_events(&rx).is_empty(), "locked window l must not hide");
+
+        // Unlocking emits visible=true ONLY for b (since a is still occluded via rendering=false).
+        c.set_lock(None);
+        assert_eq!(vis_events(&rx), vec![(b as u32, true)]);
+
+        // Un-occluding a now exposes it and emits visible=true.
+        assert!(c.set_rendering(a, true));
+        assert_eq!(vis_events(&rx), vec![(a as u32, true)]);
     }
 }

@@ -25,7 +25,16 @@ mod desktop {
     }
 
     /// Subscribe and forward events until the connection ends; then retry.
-    fn listen(path: String, tx: mpsc::Sender<ShelfInput>) {
+    fn listen(path: String, tx: mpsc::Sender<ShelfInput>, waker: Option<pergola::window::Waker>) {
+        let send = |msg: ShelfInput| -> bool {
+            let ok = tx.send(msg).is_ok();
+            if ok {
+                if let Some(w) = &waker {
+                    w.wake();
+                }
+            }
+            ok
+        };
         loop {
             if let Ok(mut c) = Connection::connect(&path) {
                 if c.send_message(proto::CLASS, op::SUBSCRIBE, flag::RESPONSE_EXPECTED, &[])
@@ -35,14 +44,14 @@ mod desktop {
                         if m.flags & flag::IS_RESPONSE != 0 {
                             if m.payload.first() != Some(&status::OK) {
                                 eprintln!("forum-shelf: praecod refused the subscription");
-                                let _ = tx.send(ShelfInput::Disconnected);
+                                let _ = send(ShelfInput::Disconnected);
                                 return;
                             }
                             continue;
                         }
                         if m.op == op::EV {
                             if let Ok(ev) = postcard::from_bytes::<Event>(&m.payload) {
-                                if tx.send(ShelfInput::Event(ev)).is_err() {
+                                if !send(ShelfInput::Event(ev)) {
                                     return;
                                 }
                             }
@@ -50,7 +59,7 @@ mod desktop {
                     }
                 }
             }
-            if tx.send(ShelfInput::Disconnected).is_err() {
+            if !send(ShelfInput::Disconnected) {
                 return;
             }
             std::thread::sleep(Duration::from_secs(2));
@@ -59,13 +68,16 @@ mod desktop {
 
     /// Watch live transient reminders from praecod; reconnect on empty timeout
     /// and back off on refusal or disconnect.
-    fn watch_reminders(path: String, tx: mpsc::Sender<ShelfInput>) {
+    fn watch_reminders(path: String, tx: mpsc::Sender<ShelfInput>, waker: Option<pergola::window::Waker>) {
         let sock = Path::new(&path);
         loop {
             match praeco::reminders::watch(sock, || {}) {
                 Ok(Some(n)) => {
                     if tx.send(ShelfInput::Reminder(n)).is_err() {
                         return;
+                    }
+                    if let Some(w) = &waker {
+                        w.wake();
                     }
                 }
                 Ok(None) => continue,
@@ -156,10 +168,6 @@ mod desktop {
             _ => None,
         };
         let (tx, rx) = mpsc::channel();
-        let listen_path = path.clone();
-        let listen_tx = tx.clone();
-        std::thread::spawn(move || listen(listen_path, listen_tx));
-        std::thread::spawn(move || watch_reminders(path, tx));
 
         // A notification-layer window (tabula.md §5.2): frescod keeps it above
         // the rest, clamps it into the top-right band and never gives it keys.
@@ -170,6 +178,35 @@ mod desktop {
             ..Default::default()
         };
         let mut window = Window::open(&desc)?;
+        let waker = window.waker().ok();
+        let listen_path = path.clone();
+        let listen_tx = tx.clone();
+        let listen_waker = waker.clone();
+        std::thread::spawn(move || listen(listen_path, listen_tx, listen_waker));
+        let watch_waker = waker.clone();
+        std::thread::spawn(move || watch_reminders(path, tx, watch_waker));
+        #[cfg(target_os = "freebsd")]
+        if let Some(seat_waker) = waker.clone() {
+            let watch_seat = seat_path.clone();
+            std::thread::spawn(move || {
+                let mut sw: Option<portcullis_peer::seat::SeatWatch> = None;
+                loop {
+                    match sw.as_mut() {
+                        Some(w) => w.refresh(),
+                        None => sw = portcullis_peer::seat::SeatWatch::new(&watch_seat).ok(),
+                    }
+                    if let Some(ref mut w) = sw {
+                        match w.wait(None) {
+                            Ok(true) => seat_waker.wake(),
+                            Ok(false) => {}
+                            Err(_) => sw = None,
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            });
+        }
         let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let mut initial = match persona_filter {
             Some(p) => Shelf::for_persona(user, p),
@@ -194,7 +231,23 @@ mod desktop {
         let now = || t0.elapsed().as_secs_f64() * 1e3;
         window.paint(&mut app)?;
         loop {
-            match window.step(&mut app, Some(Duration::from_millis(250)))? {
+            let wait = {
+                let cur = shelf.get_cloned();
+                let mut d = cur
+                    .next_wake_ms(now())
+                    .map(|ms| Duration::from_secs_f64((ms / 1e3).max(0.01)));
+                if quiet_path.is_some() || !cur.quiet_policy.is_empty() {
+                    let q_cap = Duration::from_secs(60);
+                    d = Some(d.map_or(q_cap, |x| x.min(q_cap)));
+                }
+                #[cfg(not(target_os = "freebsd"))]
+                if seat_override || seat_path.exists() {
+                    let l_cap = Duration::from_millis(250);
+                    d = Some(d.map_or(l_cap, |x| x.min(l_cap)));
+                }
+                d
+            };
+            match window.step(&mut app, wait)? {
                 StepResult::Closed => return Ok(()),
                 StepResult::Event(fresco_client::Event::Resized { width: w, .. }) => {
                     width.set(w as f32)

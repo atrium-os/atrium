@@ -42,6 +42,7 @@ use fresco_protocol::{
     WindowSetHintsPayload, WindowRequestClosePayload, WindowPresentPayload,
     WindowPresentDamagePayload, WindowHints,
     WindowResizedEvent, WindowFocusChangedEvent,
+    WindowVisibilityChangedEvent,
     WindowCloseRequestedEvent, WindowFillsDroppedEvent,
     WindowCreatedEvent, WindowDestroyedEvent,
     InputKeyEvent, InputPointerMotionEvent,
@@ -76,6 +77,10 @@ pub enum Event {
     /// `cause`: what moved it (`fresco_protocol::focus_cause`): show a
     /// focus ring only for `KEYBOARD`.
     FocusChanged   { window_id: u32, gained: bool, cause: u8 },
+    /// Whether `window_id` is currently visible on screen (`false` when
+    /// occluded by the WM or hidden behind the lock screen; `true` when
+    /// exposed again).
+    VisibilityChanged { window_id: u32, visible: bool },
     CloseRequested { window_id: u32 },
     /// The nodes of this window that are not drawn (each with a
     /// `fresco_protocol::fill_drop` reason): fills Fresco cannot tile, and
@@ -1177,6 +1182,11 @@ impl Connection {
 
     // ── Async events ───────────────────────────────────────────────
 
+    /// Whether any server-pushed event was buffered while waiting for a reply.
+    pub fn has_pending_events(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Non-blocking poll for the next server-pushed event.
     /// Returns `Ok(None)` if no event is currently available.
     ///
@@ -1458,6 +1468,12 @@ fn decode_event(op: u16, payload: &[u8]) -> Event {
             },
             Err(_) => Event::Unknown { op, payload: payload.to_vec() },
         },
+        EV_WINDOW_VISIBILITY_CHANGED => match decode::<WindowVisibilityChangedEvent>(payload) {
+            Ok(p) => Event::VisibilityChanged {
+                window_id: p.window_id, visible: p.visible,
+            },
+            Err(_) => Event::Unknown { op, payload: payload.to_vec() },
+        },
         EV_WINDOW_CLOSE_REQUESTED => match decode::<WindowCloseRequestedEvent>(payload) {
             Ok(p) => Event::CloseRequested { window_id: p.window_id },
             Err(_) => Event::Unknown { op, payload: payload.to_vec() },
@@ -1635,6 +1651,15 @@ mod tests {
         match decode_event(EV_WINDOW_FOCUS_CHANGED, &bytes) {
             Event::FocusChanged { window_id: 3, gained: true, cause: 2 } => {}
             other => panic!("expected FocusChanged, got {other:?}"),
+        }
+
+        for visible in [false, true] {
+            let p = WindowVisibilityChangedEvent { window_id: 3, visible };
+            let bytes = encode(&p).unwrap();
+            match decode_event(EV_WINDOW_VISIBILITY_CHANGED, &bytes) {
+                Event::VisibilityChanged { window_id: 3, visible: v } if v == visible => {}
+                other => panic!("expected VisibilityChanged({visible}), got {other:?}"),
+            }
         }
 
         let p = WindowFillsDroppedEvent {

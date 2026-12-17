@@ -13,6 +13,8 @@
 //! disagreement that motivated OP_DISPLAY_INFO).
 
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
 use std::time::Duration;
 
 use fresco_client::Connection;
@@ -107,6 +109,78 @@ pub struct Window {
     /// The release of a press the inspector took.
     #[cfg(debug_assertions)]
     swallow_release: bool,
+    /// Optional cross-thread self-pipe so worker threads can wake `step`/`run`.
+    wake_pipe: Option<Arc<WakePipe>>,
+    /// Whether the main window is currently visible on screen (not occluded
+    /// by the WM or hidden behind the lock screen).
+    visible: bool,
+}
+
+#[derive(Debug)]
+struct WakePipe {
+    read_fd: OwnedFd,
+    write_fd: OwnedFd,
+}
+
+impl WakePipe {
+    fn new() -> io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element `c_int` array for `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for fd in fds {
+            // SAFETY: `fd` is an open pipe fd returned by `pipe(2)`.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+                let sflags = libc::fcntl(fd, libc::F_GETFL);
+                if sflags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, sflags | libc::O_NONBLOCK);
+                }
+            }
+        }
+        // SAFETY: `fds[0]` and `fds[1]` are distinct open pipe descriptors owned by `WakePipe`.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: `fds[1]` is a valid open pipe descriptor owned exclusively by `WakePipe`.
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        Ok(Self { read_fd, write_fd })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read_fd.as_raw_fd()
+    }
+
+    fn notify(&self) {
+        let b = [1u8; 1];
+        // SAFETY: `self.write_fd` is a valid non-blocking pipe write fd and `b` points to 1 byte.
+        let _ = unsafe { libc::write(self.write_fd.as_raw_fd(), b.as_ptr().cast(), 1) };
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `self.read_fd` is a valid non-blocking pipe read fd and `buf` holds 64 bytes.
+            let n = unsafe { libc::read(self.read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Thread-safe handle to wake a blocked [`Window::step`] or [`Window::run`]
+/// loop from a background worker thread without polling.
+#[derive(Clone, Debug)]
+pub struct Waker(Arc<WakePipe>);
+
+impl Waker {
+    /// Wake the window's event loop immediately.
+    pub fn wake(&self) {
+        self.0.notify();
+    }
 }
 
 /// The parts of one [`Window::paint`], in milliseconds: rendering and diffing the
@@ -278,7 +352,24 @@ impl Window {
             inspect: if desc.hosted.is_none() { crate::inspect::Link::from_env() } else { None },
             #[cfg(debug_assertions)]
             swallow_release: false,
+            wake_pipe: None,
+            visible: true,
         })
+    }
+
+    /// Whether the main window is currently visible (not occluded or locked out).
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Obtain a cross-thread [`Waker`] that interrupts `step`/`run` waits.
+    pub fn waker(&mut self) -> io::Result<Waker> {
+        if let Some(p) = &self.wake_pipe {
+            return Ok(Waker(Arc::clone(p)));
+        }
+        let p = Arc::new(WakePipe::new()?);
+        self.wake_pipe = Some(Arc::clone(&p));
+        Ok(Waker(p))
     }
 
     /// Keep the app's own theme instead of the system appearance (a
@@ -462,6 +553,13 @@ impl Window {
                     _ => {}
                 }
             }
+            fresco_client::Event::VisibilityChanged { window_id, visible } if window_id == main => {
+                let was = self.visible;
+                self.visible = visible;
+                if visible && !was {
+                    app.invalidate();
+                }
+            }
             // One of ours, shrunk to fit the screen: its list scrolls.
             fresco_client::Event::PopupPlaced { window_id, height, .. } if self.popups.is_popup(window_id) => {
                 if let Some((root, asked)) = self.popups.root_of(window_id) {
@@ -535,16 +633,7 @@ impl Window {
     }
 
     fn wait_raw<V: View>(&self, app: &App<V>, cap: Option<Duration>) -> Option<Duration> {
-        if !app.wants_frame() {
-            // A timer (a tooltip's delay) bounds the wait.
-            let Some(at) = app.wake_at() else { return cap };
-            let d = Duration::from_secs_f64((at - self.now_ms()).max(0.0) / 1e3);
-            return Some(cap.map_or(d, |c| c.min(d)));
-        }
-        const FRAME: Duration = Duration::from_micros(8_333);
-        let since = Duration::from_secs_f64((self.now_ms() - app.time()).max(0.0) / 1e3);
-        let next = FRAME.saturating_sub(since);
-        Some(cap.map_or(next, |c| c.min(next)))
+        wait_duration(self.visible, app.wants_frame(), app.wake_at(), self.now_ms(), app.time(), cap)
     }
 
     /// One loop iteration: wait up to `timeout` for an event, default-
@@ -566,14 +655,57 @@ impl Window {
     /// and the app's default dispatch never sees it (an arrow that moved
     /// the caller's cursor must not also scroll the list under it). The
     /// event is still returned, and the window repainted.
+    fn next_event<V: View>(&mut self, app: &App<V>, timeout: Option<Duration>) -> io::Result<Option<fresco_client::Event>> {
+        let wait = self.wait_for(app, timeout);
+        let Some(wake_fd) = self.wake_pipe.as_ref().map(|p| p.read_fd()) else {
+            return self.surface.connection().wait_event(wait);
+        };
+        if let Some(ev) = self.surface.connection().poll_event()? {
+            return Ok(Some(ev));
+        }
+        let mut pollfds = [
+            libc::pollfd {
+                fd: self.surface.connection().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let timeout_ms: libc::c_int = match wait {
+            None => -1,
+            Some(d) => d.as_millis().clamp(1, i32::MAX as u128) as libc::c_int,
+        };
+        // SAFETY: `pollfds` holds 2 valid open descriptors for the duration of `poll`.
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), 2, timeout_ms) };
+        if rc > 0 && pollfds[1].revents != 0 {
+            if let Some(p) = &self.wake_pipe {
+                p.drain();
+            }
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        if rc > 0 && pollfds[0].revents != 0 {
+            return self.surface.connection().wait_event(Some(Duration::from_millis(200)));
+        }
+        Ok(None)
+    }
+
     pub fn step_with<V: View>(
         &mut self,
         app: &mut App<V>,
         timeout: Option<Duration>,
         mut first: impl FnMut(&fresco_client::Event) -> bool,
     ) -> io::Result<StepResult> {
-        let wait = self.wait_for(app, timeout);
-        let ev = self.surface.connection().wait_event(wait)?;
+        let ev = self.next_event(app, timeout)?;
         app.set_time(self.now_ms());
         let result = match ev {
             Some(ev) => {
@@ -608,8 +740,7 @@ impl Window {
         self.paint(app)?;
 
         loop {
-            let wait = self.wait_for(app, None);
-            let ev = match self.surface.connection().wait_event(wait)? {
+            let ev = match self.next_event(app, None)? {
                 Some(ev) => ev,
                 None => {
                     // A frame tick with no input.
@@ -802,4 +933,71 @@ mod tests {
         assert_eq!(k, 2.0);
         assert!(!app.tick().is_empty());
     }
+
+    #[test]
+    fn wake_pipe_signals_poll_and_drain_clears_it() {
+        let p = super::WakePipe::new().unwrap();
+        let mut pfd = libc::pollfd {
+            fd: p.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is 1 initialized `pollfd` over open `read_fd`.
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+        p.notify();
+        // SAFETY: `pfd` is 1 initialized `pollfd` over open `read_fd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
+        assert!(rc > 0 && (pfd.revents & libc::POLLIN) != 0);
+        p.drain();
+        pfd.revents = 0;
+        // SAFETY: `pfd` is 1 initialized `pollfd` over open `read_fd`.
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+    }
+
+    #[test]
+    fn wait_duration_pauses_animations_and_timers_when_hidden() {
+        use std::time::Duration;
+        // Visible + animating -> 120 Hz frame pace (<= 8333 us).
+        let vis_anim = super::wait_duration(true, true, None, 100.0, 100.0, None).unwrap();
+        assert!(vis_anim <= Duration::from_micros(8_333));
+
+        // Hidden + animating + no caller cap -> None (no 120 Hz ticks).
+        assert_eq!(super::wait_duration(false, true, None, 100.0, 100.0, None), None);
+
+        // Hidden + animating + caller cap -> respects caller cap.
+        let five_s = Duration::from_secs(5);
+        assert_eq!(super::wait_duration(false, true, None, 100.0, 100.0, Some(five_s)), Some(five_s));
+
+        // Hidden + UI timer -> paused (None) while invisible.
+        assert_eq!(super::wait_duration(false, false, Some(150.0), 100.0, 100.0, None), None);
+
+        // Visible + UI timer -> fires at ~50 ms.
+        let d = super::wait_duration(true, false, Some(150.0), 100.0, 100.0, None).unwrap();
+        assert!(d >= Duration::from_millis(49) && d <= Duration::from_millis(51));
+    }
+}
+
+/// Compute wait duration for `Window::wait_raw`. When `!visible`, both 120 Hz
+/// client-driven animation ticks and UI timers are paused, leaving only `cap`.
+fn wait_duration(
+    visible: bool,
+    wants_frame: bool,
+    wake_at: Option<f64>,
+    now_ms: f64,
+    app_time_ms: f64,
+    cap: Option<Duration>,
+) -> Option<Duration> {
+    if !visible {
+        return cap;
+    }
+    if !wants_frame {
+        // A timer (a tooltip's delay) bounds the wait.
+        let Some(at) = wake_at else { return cap };
+        let d = Duration::from_secs_f64((at - now_ms).max(0.0) / 1e3);
+        return Some(cap.map_or(d, |c| c.min(d)));
+    }
+    const FRAME: Duration = Duration::from_micros(8_333);
+    let since = Duration::from_secs_f64((now_ms - app_time_ms).max(0.0) / 1e3);
+    let next = FRAME.saturating_sub(since);
+    Some(cap.map_or(next, |c| c.min(next)))
 }

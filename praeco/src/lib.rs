@@ -396,7 +396,7 @@ pub mod server {
     use std::collections::{HashMap, VecDeque};
     use std::io;
     use std::path::PathBuf;
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use aqueduct::{flag, Connection};
@@ -466,6 +466,7 @@ pub mod server {
         quiet_override: Mutex<Option<QuietPolicy>>,
         clock_override: Mutex<Option<LocalClock>>,
         state: Mutex<State>,
+        lease_cv: Condvar,
     }
 
     #[derive(Default)]
@@ -502,6 +503,7 @@ pub mod server {
                 quiet_override: Mutex::new(None),
                 clock_override: Mutex::new(None),
                 state: Mutex::new(State::default()),
+                lease_cv: Condvar::new(),
             })
         }
 
@@ -519,6 +521,7 @@ pub mod server {
                 quiet_override: Mutex::new(None),
                 clock_override: Mutex::new(None),
                 state: Mutex::new(State::default()),
+                lease_cv: Condvar::new(),
             })
         }
 
@@ -672,6 +675,33 @@ pub mod server {
             }
         }
 
+        /// Earliest instant at which a currently active Game Mode hold expires.
+        pub fn next_lease_expiry(&self) -> Option<Instant> {
+            let st = self.state.lock().ok()?;
+            st.game_mode_leases.values().map(|h| h.expires_at).min()
+        }
+
+        /// Event-driven expiry sweeper loop: sleeps until the earliest active
+        /// Game Mode hold expires (or indefinitely when none are active).
+        pub fn run_expiry_sweeper(&self) {
+            let mut st = self.state.lock().unwrap();
+            loop {
+                Self::prune_expired(&mut st, Instant::now());
+                let next_expiry = st.game_mode_leases.values().map(|h| h.expires_at).min();
+                st = match next_expiry {
+                    None => self.lease_cv.wait(st).unwrap(),
+                    Some(exp) => {
+                        let wait = exp.saturating_duration_since(Instant::now());
+                        if wait.is_zero() {
+                            st
+                        } else {
+                            self.lease_cv.wait_timeout(st, wait).unwrap().0
+                        }
+                    }
+                };
+            }
+        }
+
         /// Release any Game Mode holds owned by `conn_id` (socket `EOF` cleanup).
         pub fn release_leases_for_conn(&self, conn_id: u64, now: Instant) {
             let Ok(mut st) = self.state.lock() else {
@@ -687,6 +717,7 @@ pub mod server {
             for owner in owners {
                 Self::release_owner_hold(&mut st, &owner);
             }
+            self.lease_cv.notify_one();
         }
 
         /// Acquire or refresh a per-`owner` Game Mode hold (`_moderamen` only).
@@ -730,6 +761,7 @@ pub mod server {
                     tier2_allow: req.tier2_allow,
                 },
             );
+            self.lease_cv.notify_one();
             (status::OK, req.lease_id)
         }
 
@@ -756,6 +788,7 @@ pub mod server {
             {
                 Self::release_owner_hold(&mut st, &req.owner);
             }
+            self.lease_cv.notify_one();
             (status::OK, req.lease_id)
         }
 
@@ -1522,6 +1555,30 @@ mod tests {
         );
         assert!(!sh.has_active_game_mode("alice", now));
         assert!(!sh.blocks_reminder("alice", "org.atrium.calendar", now));
+    }
+
+    #[test]
+    fn next_lease_expiry_is_none_when_idle_and_tracks_earliest_hold() {
+        let sh = super::server::Shared::new(Box::new(|_| None), vec![]);
+        sh.set_moderamen_uid(Some(65_059));
+        assert_eq!(sh.next_lease_expiry(), None);
+
+        let now = Instant::now();
+        let req1 = super::proto::GameModeLeaseReq {
+            lease_id: 1,
+            owner: "alice".into(),
+            ttl_ms: 9_000,
+            tier2_allow: vec![],
+        };
+        let req2 = super::proto::GameModeLeaseReq {
+            lease_id: 2,
+            owner: "bob".into(),
+            ttl_ms: 5_000,
+            tier2_allow: vec![],
+        };
+        assert_eq!(sh.game_mode_lease(65_059, 1, req1, now).0, super::proto::status::OK);
+        assert_eq!(sh.game_mode_lease(65_059, 2, req2, now).0, super::proto::status::OK);
+        assert_eq!(sh.next_lease_expiry(), Some(now + Duration::from_millis(5_000)));
     }
 
     #[test]

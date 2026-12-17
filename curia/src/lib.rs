@@ -12,6 +12,7 @@ pub mod fde;
 pub mod game_mode;
 pub mod gpu_trial;
 pub mod network;
+pub mod power;
 pub mod printers;
 pub mod secure_boot;
 pub mod security_keys;

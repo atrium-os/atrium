@@ -48,6 +48,10 @@ source = "/var/run/atrium/moderamen-wm"
 dest   = "var/run/atrium/moderamen-wm"
 kind   = "ro_nullfs"
 [[mounts]]
+source = "/var/run/atrium/moderamen-power"
+dest   = "var/run/atrium/moderamen-power"
+kind   = "ro_nullfs"
+[[mounts]]
 source = "/var/run/atrium/fresco-stats"
 dest   = "var/run/atrium/fresco-stats"
 kind   = "ro_nullfs"

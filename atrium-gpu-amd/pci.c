@@ -316,11 +316,41 @@ atrium_amd_pci_shutdown(device_t dev)
 	return (0);
 }
 
+static int
+atrium_amd_pci_suspend(device_t dev)
+{
+	struct atrium_amd_softc *sc = device_get_softc(dev);
+	int err;
+
+	err = bus_generic_suspend(dev);
+	if (err != 0)
+		return (err);
+	if (sc->si != NULL)
+		amd_si_suspend(sc);
+	sc->suspended = 1;
+	pci_disable_busmaster(dev);
+	return (0);
+}
+
+static int
+atrium_amd_pci_resume(device_t dev)
+{
+	struct atrium_amd_softc *sc = device_get_softc(dev);
+
+	pci_enable_busmaster(dev);
+	if (sc->si != NULL)
+		amd_si_resume(sc);
+	sc->suspended = 0;
+	return (bus_generic_resume(dev));
+}
+
 static device_method_t atrium_amd_pci_methods[] = {
 	DEVMETHOD(device_probe,		atrium_amd_pci_probe),
 	DEVMETHOD(device_attach,	atrium_amd_pci_attach),
 	DEVMETHOD(device_detach,	atrium_amd_pci_detach),
 	DEVMETHOD(device_shutdown,	atrium_amd_pci_shutdown),
+	DEVMETHOD(device_suspend,	atrium_amd_pci_suspend),
+	DEVMETHOD(device_resume,	atrium_amd_pci_resume),
 
 	/* Bus passthrough so children can route resource/interrupt requests
 	 * (e.g. the GPU child's MSI-X) up to the real PCI bus. */

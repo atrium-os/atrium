@@ -1195,6 +1195,26 @@ impl D {
         self.publish_state();
     }
 
+    fn next_poll_ms(&self, now: Instant) -> i32 {
+        #[cfg(target_os = "freebsd")]
+        if !self.janitor.is_empty() {
+            return 500;
+        }
+        if self.runs.iter().any(|r| r.ac.sso.is_some() && r.p.ac.is_some()) {
+            return 500;
+        }
+        let earliest = self
+            .runs
+            .iter()
+            .filter(|r| r.engine.is_none())
+            .filter_map(|r| r.restart_at)
+            .min();
+        match earliest {
+            Some(t) => t.saturating_duration_since(now).as_millis().clamp(1, 60_000) as i32,
+            None => -1,
+        }
+    }
+
     /// `vpn-state` (vpn.md §7.4), for frescod's chip only: one
     /// `<profile> up|connecting machine|persona` line per running tunnel; a
     /// profile with no line is down. Written only when it changes.
@@ -1331,7 +1351,7 @@ fn daemon(o: Opts) {
             fds.push(pfd(e.sock.as_raw_fd()));
             fds.push(libc::pollfd { fd: e.pd.as_raw_fd(), events: libc::POLLHUP, revents: 0 });
         }
-        poll(&mut fds, 500);
+        poll(&mut fds, d.next_poll_ms(Instant::now()));
         if fds[0].revents != 0 {
             if let Ok((s, _)) = listener.accept() {
                 if peer_is_root(&s) {

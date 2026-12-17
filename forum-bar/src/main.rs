@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 mod background;
 mod game_mode;
+mod power;
 mod network;
 mod vpn;
 mod bluetooth;
@@ -170,6 +171,10 @@ struct BarView {
     game_mode: Mutable<game_mode::GameModeShown>,
     /// Clicking the Game Mode chip sends `Intent::GameMode { Toggle }`.
     want_game_mode: Mutable<bool>,
+    /// Live power, battery, thermal, and posture telemetry from `moderamend-status.sock`.
+    power: Mutable<power::PowerShown>,
+    power_open: Mutable<MenuState>,
+    want_power: Mutable<Option<power::PowerMenuAction>>,
 }
 
 /// Focused app's top-bar menu sections plus persistent `MenuState`s.
@@ -552,9 +557,15 @@ impl BarView {
         } else {
             0.0
         };
+        let pwr = self.power.get_cloned();
+        let (pwr_glyph, pwr_label) = power::battery_glyph_and_label(&pwr);
+        let pwr_w = one(pwr_glyph)
+            + pwr_label
+                .as_ref()
+                .map_or(0.0, |l| 4.0 + text_w(l, font::SANS, type_size::XS, Weight::Regular));
         let opt_r = [
             (Shed::NowLine, now_line),
-            (Shed::Idle, one(phosphor::BATTERY_CHARGING) + one(phosphor::PULSE) + one(phosphor::BELL)),
+            (Shed::Idle, pwr_w + one(phosphor::PULSE) + one(phosphor::BELL)),
             (Shed::Actions, one(phosphor::MOON) + one(phosphor::LOCK_SIMPLE)),
             (Shed::GameMode, gm_w),
             (Shed::Space, space_w),
@@ -1179,7 +1190,33 @@ impl View for BarView {
             ctx.place(panel);
         }
         if !gone(Shed::Idle) {
-            icon_glyph(ctx, phosphor::BATTERY_CHARGING, None);
+            let pwr = self.power.get_cloned();
+            let (pwr_glyph, pwr_label) = power::battery_glyph_and_label(&pwr);
+            let (pwr_items, pwr_acts) = power::power_menu_items(&pwr);
+            let want_pwr = self.want_power.clone();
+            let pwr_col = if pwr.thermal_critical
+                || pwr.battery_percent.is_some_and(|pct| !pwr.battery_charging && pct <= 20)
+            {
+                t.warning_fg()
+            } else {
+                t.text_secondary()
+            };
+            let button = MenuButton::new("Power", self.power_open.clone(), pwr_items, move |i| {
+                if let Some(Some(act)) = pwr_acts.get(i) {
+                    want_pwr.set(Some(*act));
+                }
+            })
+            .icon(pwr_glyph, 15.0, Some(pwr_col))
+            .attached();
+            if let Some(lbl) = pwr_label {
+                let row = ctx.push(Node::hstack(Rect::ZERO_SIZED, 4.0));
+                ctx.set_flex(row, FlexStyle { align: pergola::Align::Center, ..FlexStyle::default() });
+                Label::new(lbl).size(type_size::XS).color(pwr_col).emit(ctx);
+                ctx.place(button);
+                ctx.pop();
+            } else {
+                ctx.place(button);
+            }
             icon_glyph(ctx, phosphor::PULSE, None);
         }
         let now_dark = t.mode == Mode::Dark;
@@ -1199,14 +1236,16 @@ impl View for BarView {
         } else {
             // No room (resolution-independence.md §6.3): the actions move
             // into an overflow menu at the end of the row.
-            let (dark, lock) = (self.want_dark.clone(), self.want_lock.clone());
+            let (dark, lock, want_pwr) = (self.want_dark.clone(), self.want_lock.clone(), self.want_power.clone());
             let items = vec![
                 MenuItem::new(if now_dark { "Light appearance" } else { "Dark appearance" }),
                 MenuItem::new("Lock screen"),
+                MenuItem::new("Sleep"),
             ];
             let button = MenuButton::new("More", self.more_open.clone(), items, move |i| match i {
                 0 => dark.set(Some(!now_dark)),
                 1 => lock.set(true),
+                2 => want_pwr.set(Some(power::PowerMenuAction::Action(power::PowerAction::Suspend))),
                 _ => {}
             })
             .icon(phosphor::DOTS_THREE, 15.0, Some(t.text_secondary()))
@@ -1320,14 +1359,42 @@ fn clock_now() -> (String, String) {
     (time, format!("{weekday} {d} {month}"))
 }
 
+fn next_minute_delay_at(secs: u64, subsec_millis: u32) -> Duration {
+    let rem_secs = 60 - (secs % 60);
+    let ms = rem_secs
+        .saturating_mul(1000)
+        .saturating_sub(u64::from(subsec_millis))
+        .saturating_add(50);
+    Duration::from_millis(ms.max(50))
+}
+
+fn next_minute_delay() -> Duration {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    next_minute_delay_at(dur.as_secs(), dur.subsec_millis())
+}
+
+/// How often the bar refreshes passive forum-wm / pad / app-menu status while idle.
+const STATUS_POLL: Duration = Duration::from_secs(5);
+
 /// choragusd's media-control socket, in the bar's jail (`media-control` grant).
 const MEDIA_SOCKET: &str = "/atrium/sockets/media-control/media-control.sock";
 
 /// Follow choragusd's now-playing on a thread of its own (it pushes every
 /// change), reconnecting when it restarts; `None` while nothing plays or
 /// choragusd is away.
-fn follow_now_playing() -> std::sync::mpsc::Receiver<Option<NowPlaying>> {
+fn follow_now_playing(waker: Option<pergola::window::Waker>) -> std::sync::mpsc::Receiver<Option<NowPlaying>> {
     let (tx, rx) = std::sync::mpsc::channel();
+    let send = move |msg: Option<NowPlaying>| -> bool {
+        let ok = tx.send(msg).is_ok();
+        if ok {
+            if let Some(w) = &waker {
+                w.wake();
+            }
+        }
+        ok
+    };
     let mut backoff = atrium_listen::Backoff::new(Duration::from_secs(5));
     std::thread::spawn(move || loop {
         let began = std::time::Instant::now();
@@ -1335,13 +1402,13 @@ fn follow_now_playing() -> std::sync::mpsc::Receiver<Option<NowPlaying>> {
             if m.send(&ToMedia::NowPlaying).is_ok() {
                 while let Ok(ev) = m.recv() {
                     if let FromMedia::NowPlaying(np) = ev {
-                        if tx.send(np).is_err() {
+                        if !send(np) {
                             return;
                         }
                     }
                 }
             }
-            if tx.send(None).is_err() {
+            if !send(None) {
                 return;
             }
         }
@@ -1418,8 +1485,20 @@ impl AudioAction {
 /// Follow choragusd's volume state on a thread of its own, reconnecting
 /// when it restarts (`None`: it went away). The connection's other handle
 /// goes into `send` for the bar's own requests, whose answers come back here.
-fn follow_audio(send: Arc<std::sync::Mutex<Option<lyra_protocol::client::Control>>>) -> std::sync::mpsc::Receiver<Option<FromControl>> {
+fn follow_audio(
+    send: Arc<std::sync::Mutex<Option<lyra_protocol::client::Control>>>,
+    waker: Option<pergola::window::Waker>,
+) -> std::sync::mpsc::Receiver<Option<FromControl>> {
     let (tx, rx) = std::sync::mpsc::channel();
+    let wake_send = move |msg: Option<FromControl>| -> bool {
+        let ok = tx.send(msg).is_ok();
+        if ok {
+            if let Some(w) = &waker {
+                w.wake();
+            }
+        }
+        ok
+    };
     let mut backoff = atrium_listen::Backoff::new(Duration::from_secs(5));
     std::thread::spawn(move || loop {
         let began = std::time::Instant::now();
@@ -1427,13 +1506,13 @@ fn follow_audio(send: Arc<std::sync::Mutex<Option<lyra_protocol::client::Control
             *send.lock().unwrap() = c.try_clone().ok();
             if c.send(&ToControl::List).is_ok() && c.send(&ToControl::ListOutputs).is_ok() {
                 while let Ok(m) = c.recv() {
-                    if tx.send(Some(m)).is_err() {
+                    if !wake_send(Some(m)) {
                         return;
                     }
                 }
             }
             *send.lock().unwrap() = None;
-            if tx.send(None).is_err() {
+            if !wake_send(None) {
                 return;
             }
         }
@@ -1458,22 +1537,31 @@ enum StickMsg {
 /// Follow dispensatord's sticks on a thread of its own. The stream ends
 /// when the session changes (or dispensatord restarts): subscribe again,
 /// starting from an empty list; refused (not this session), try later.
-fn follow_sticks() -> (std::sync::mpsc::Receiver<StickMsg>, std::sync::mpsc::Sender<StickMsg>) {
+fn follow_sticks(waker: Option<pergola::window::Waker>) -> (std::sync::mpsc::Receiver<StickMsg>, std::sync::mpsc::Sender<StickMsg>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let t = tx.clone();
+    let send = move |msg: StickMsg| -> bool {
+        let ok = t.send(msg).is_ok();
+        if ok {
+            if let Some(w) = &waker {
+                w.wake();
+            }
+        }
+        ok
+    };
     let mut backoff = atrium_listen::Backoff::new(Duration::from_secs(2));
     std::thread::spawn(move || loop {
         let began = std::time::Instant::now();
         if let Ok(mut ev) = atrium_media::client::Events::open(std::path::Path::new(STICKS_SOCKET)) {
-            if t.send(StickMsg::Reset).is_err() {
+            if !send(StickMsg::Reset) {
                 return;
             }
             while let Ok(e) = ev.next() {
-                if t.send(StickMsg::Event(e)).is_err() {
+                if !send(StickMsg::Event(e)) {
                     return;
                 }
             }
-            if t.send(StickMsg::Reset).is_err() {
+            if !send(StickMsg::Reset) {
                 return;
             }
         }
@@ -1575,6 +1663,7 @@ fn main() -> std::io::Result<()> {
     let mut desc = WindowDesc::new("forum-bar", SizeSpec::FullScreen);
     desc.hints = hints;
     let mut window = Window::open(&desc)?;
+    let waker = window.waker().ok();
     // Chrome claims the top strip only.
     let w = Rc::new(std::cell::Cell::new(window.width));
     let h = Rc::new(std::cell::Cell::new(window.height));
@@ -1592,11 +1681,11 @@ fn main() -> std::io::Result<()> {
     let pads = Mutable::with_dirty(poll_pads(), dirty.clone());
     let pads_open = Mutable::with_dirty(MenuState::default(), dirty.clone());
     let pads_stale = Arc::new(AtomicBool::new(false));
-    let playing = follow_now_playing();
+    let playing = follow_now_playing(waker.clone());
     let audio = Mutable::with_dirty(AudioShown::default(), dirty.clone());
     let want_audio = Mutable::with_dirty(None, dirty.clone());
     let audio_send = Arc::new(std::sync::Mutex::new(None));
-    let audio_events = follow_audio(audio_send.clone());
+    let audio_events = follow_audio(audio_send.clone(), waker.clone());
     let audio_open = Mutable::with_dirty(MenuState::default(), dirty.clone());
     let vol_level = Mutable::with_dirty(0.0f64, dirty.clone());
     let vol_muted = Mutable::with_dirty(false, dirty.clone());
@@ -1614,32 +1703,36 @@ fn main() -> std::io::Result<()> {
     let stick_note = Mutable::with_dirty(None, dirty.clone());
     let want_eject = Mutable::with_dirty(None, dirty.clone());
     let want_lock = Mutable::with_dirty(false, dirty.clone());
-    let (stick_events, stick_tx) = follow_sticks();
+    let (stick_events, stick_tx) = follow_sticks(waker.clone());
     let net = Mutable::with_dirty(network::NetShown::default(), dirty.clone());
     let net_open = Mutable::with_dirty(MenuState::default(), dirty.clone());
     let want_net = Mutable::with_dirty(None, dirty.clone());
-    let (net_events, net_tx) = network::follow();
+    let (net_events, net_tx) = network::follow_with_waker(waker.clone());
     let mut net_was_open = false;
     let vpn_shown = Mutable::with_dirty(vpn::VpnShown::default(), dirty.clone());
     let vpn_open = Mutable::with_dirty(MenuState::default(), dirty.clone());
     let want_vpn = Mutable::with_dirty(None, dirty.clone());
-    let (vpn_events, vpn_tx) = vpn::follow();
+    let (vpn_events, vpn_tx) = vpn::follow_with_waker(waker.clone());
     let mut vpn_was_open = false;
     let bt_shown = Mutable::with_dirty(bluetooth::BtShown::default(), dirty.clone());
     let bt_open = Mutable::with_dirty(MenuState::default(), dirty.clone());
     let want_bt = Mutable::with_dirty(None, dirty.clone());
-    let (bt_events, bt_tx) = bluetooth::follow();
+    let (bt_events, bt_tx) = bluetooth::follow_with_waker(waker.clone());
     let mut bt_was_open = false;
     let bg_shown = Mutable::with_dirty(background::BgShown::default(), dirty.clone());
     let bg_open = Mutable::with_dirty(MenuState::default(), dirty.clone());
     let want_bg = Mutable::with_dirty(None, dirty.clone());
-    let (bg_events, bg_tx) = background::follow();
+    let (bg_events, bg_tx) = background::follow_with_waker(waker.clone());
     let mut bg_was_open = false;
     let app_menu = Mutable::with_dirty(None, dirty.clone());
     let app_menu_stale = Arc::new(AtomicBool::new(true));
-    let gm_state = Mutable::with_dirty(game_mode::query_status_fail_open(), dirty.clone());
+    let (init_gm, init_power) = game_mode::query_status_and_power_fail_open();
+    let gm_state = Mutable::with_dirty(init_gm, dirty.clone());
     let want_game_mode = Mutable::with_dirty(false, dirty.clone());
-    let gm_events = game_mode::follow();
+    let power_state = Mutable::with_dirty(init_power, dirty.clone());
+    let power_open = Mutable::with_dirty(MenuState::default(), dirty.clone());
+    let want_power = Mutable::with_dirty(None, dirty.clone());
+    let gm_events = game_mode::follow_status_and_power_with_waker(waker);
     // The grants handed to apps for their own panels: token, app.
     let mut drawn: Vec<([u8; 16], String)> = Vec::new();
     let dirty_flag = dirty.clone();
@@ -1689,14 +1782,22 @@ fn main() -> std::io::Result<()> {
         app_menu_stale: app_menu_stale.clone(),
         game_mode: gm_state.clone(),
         want_game_mode: want_game_mode.clone(),
+        power: power_state.clone(),
+        power_open: power_open.clone(),
+        want_power: want_power.clone(),
     };
     let mut app = App::new_with_flag(view, dirty).with_theme(mode);
 
-    // Session chrome: stays up. Step with a 1s timeout — events repaint
-    // immediately; the timeout refreshes clock + surface status.
+    // Session chrome: stays up. Step until the next minute boundary or
+    // passive STATUS_POLL deadline; Waker wakes immediately on background updates.
     let mut bar_sent = 0.0f32;
+    let mut last_status_poll = std::time::Instant::now();
     loop {
-        let stepped = window.step(&mut app, Some(Duration::from_secs(1)))?;
+        let status_left = STATUS_POLL
+            .saturating_sub(last_status_poll.elapsed())
+            .max(Duration::from_millis(50));
+        let wait = next_minute_delay().min(status_left);
+        let stepped = window.step(&mut app, Some(wait))?;
         // A new width in points (the monitor's scale changed live, or its
         // mode): lay the bar out across it now, not one frame late. Without
         // this the bar kept its first width, and at 1.5 on a 1920 px screen
@@ -1717,6 +1818,7 @@ fn main() -> std::io::Result<()> {
             }
             app.invalidate();
         }
+        let mut refresh_status_now = last_status_poll.elapsed() >= STATUS_POLL;
         match stepped {
             StepResult::Closed => return Ok(()),
             // An app's own panel opened or went (frescod's word): its icon
@@ -1730,6 +1832,10 @@ fn main() -> std::io::Result<()> {
                         drawn.remove(i);
                     }
                 }
+                refresh_status_now = true;
+            }
+            StepResult::Event(fresco_client::Event::FocusChanged { .. }) => {
+                refresh_status_now = true;
             }
             StepResult::Event(_) => {}
             StepResult::Timeout => {
@@ -1740,17 +1846,20 @@ fn main() -> std::io::Result<()> {
                 if d_now != date.get_cloned() {
                     date.set(d_now);
                 }
-                let (c_now, w_now) = poll_status();
-                if c_now != chips.get_cloned() {
-                    chips.set(c_now);
-                }
-                if w_now != space.get_cloned() {
-                    space.set(w_now);
-                }
-                pads_stale.store(true, Ordering::Relaxed);
-                status_stale.store(true, Ordering::Relaxed);
-                app_menu_stale.store(true, Ordering::Relaxed);
             }
+        }
+        if refresh_status_now {
+            last_status_poll = std::time::Instant::now();
+            let (c_now, w_now) = poll_status();
+            if c_now != chips.get_cloned() {
+                chips.set(c_now);
+            }
+            if w_now != space.get_cloned() {
+                space.set(w_now);
+            }
+            pads_stale.store(true, Ordering::Relaxed);
+            status_stale.store(true, Ordering::Relaxed);
+            app_menu_stale.store(true, Ordering::Relaxed);
         }
         // Focused app's bar menus: refreshed on 1s poll or pick.
         if app_menu_stale.swap(false, Ordering::Relaxed) {
@@ -1989,10 +2098,13 @@ fn main() -> std::io::Result<()> {
                 control = None;
             }
         }
-        // Game Mode status snapshots (moderamend-status.sock, fail-open).
-        while let Ok(st) = gm_events.try_recv() {
+        // Game Mode and Power status snapshots (moderamend-status.sock, fail-open).
+        while let Ok((st, pwr)) = gm_events.try_recv() {
             if st != gm_state.get_cloned() {
                 gm_state.set(st);
+            }
+            if pwr != power_state.get_cloned() {
+                power_state.set(pwr);
             }
         }
         // The Game Mode chip click: ask forum-wm to toggle Game Mode.
@@ -2000,6 +2112,17 @@ fn main() -> std::io::Result<()> {
             want_game_mode.set(false);
             if let Err(e) = game_mode::toggle_via_sock(&forum_ctl::default_socket_path()) {
                 eprintln!("forum-bar: toggle game mode: {e}");
+            }
+        }
+        // Power dropdown pick: update posture or dispatch power action via moderamend.
+        if let Some(act) = want_power.get_cloned() {
+            want_power.set(None);
+            let res = match act {
+                power::PowerMenuAction::SetPosture(p) => power::send_power_posture(p),
+                power::PowerMenuAction::Action(a) => power::send_power_action(a),
+            };
+            if let Err(e) = res {
+                eprintln!("forum-bar: power request failed: {e}");
             }
         }
         // The moon/sun click: ask the WM to switch the whole system. The
@@ -2074,6 +2197,9 @@ mod tests {
             app_menu_stale: Arc::new(AtomicBool::new(false)),
             game_mode: Mutable::new(game_mode::GameModeShown::default()),
             want_game_mode: Mutable::new(false),
+            power: Mutable::new(power::PowerShown::default()),
+            power_open: Mutable::new(MenuState::default()),
+            want_power: Mutable::new(None),
         }
     }
 
@@ -2644,12 +2770,69 @@ mod tests {
         for (_, n) in narrow_tree.iter() {
             if let Node::Text { content, rect, .. } = n {
                 let overlaps = rect.x() + rect.w() > slot_l + 0.5 && rect.x() < slot_r - 0.5;
+            assert!(
+                !overlaps,
+                "active Game Mode bar text {content:?} at {:?} overlaps trusted capsule [{slot_l}..{slot_r}]",
+                rect
+            );
+            }
+        }
+    }
+
+    #[test]
+    fn bar_renders_live_battery_percentage_with_zero_accent_fill_and_no_capsule_overlap() {
+        let view = sample_view();
+        view.power.set(power::PowerShown {
+            available: true,
+            on_ac: false,
+            battery_percent: Some(64),
+            battery_charging: false,
+            posture: power::PowerPosture::Auto,
+            baseline_posture: 5,
+            ..power::PowerShown::default()
+        });
+
+        let theme = Semantic::LIGHT;
+        let (mut tree, _) = render(&view, theme);
+        let roots: Vec<_> = tree.roots().collect();
+        for r in roots {
+            pergola::layout::layout(&mut tree, r);
+        }
+        let found_pct = tree
+            .iter()
+            .any(|(_, n)| matches!(n, Node::Text { content, .. } if content == "64%"));
+        assert!(found_pct, "expected live battery percentage '64%' in bar tree");
+
+        let has_accent_fill = tree
+            .iter()
+            .any(|(_, n)| matches!(n, Node::Rect { fill, .. } if *fill == theme.accent_fill()));
+        assert!(!has_accent_fill, "forum-bar power indicator must not add an accent_fill CTA");
+
+        view.w.set(960.0);
+        let (mut narrow_tree, _) = render(&view, theme);
+        let roots: Vec<_> = narrow_tree.roots().collect();
+        for r in roots {
+            pergola::layout::layout(&mut narrow_tree, r);
+        }
+        let slot_w = trusted_slot_w(960.0);
+        let slot_l = (960.0 - slot_w) / 2.0;
+        let slot_r = (960.0 + slot_w) / 2.0;
+        for (_, n) in narrow_tree.iter() {
+            if let Node::Text { content, rect, .. } = n {
+                let overlaps = rect.x() + rect.w() > slot_l + 0.5 && rect.x() < slot_r - 0.5;
                 assert!(
                     !overlaps,
-                    "active Game Mode bar text {content:?} at {:?} overlaps trusted capsule [{slot_l}..{slot_r}]",
+                    "narrow bar text {content:?} at {:?} overlaps trusted capsule [{slot_l}..{slot_r}]",
                     rect
                 );
             }
         }
+    }
+
+    #[test]
+    fn next_minute_delay_aligns_to_whole_minute_boundaries() {
+        assert_eq!(super::next_minute_delay_at(120, 0), Duration::from_millis(60_050));
+        assert_eq!(super::next_minute_delay_at(179, 250), Duration::from_millis(800));
+        assert_eq!(super::next_minute_delay_at(179, 999), Duration::from_millis(51));
     }
 }

@@ -110,6 +110,7 @@ struct fresco_softc {
 
         /* Polling state. */
         struct callout          poll_co;
+        int                     suspended;
 
         /* Slot allocator: bit i set ⇒ slot i in use. Updated under
          * mtx on open/close. The same mutex covers wake-count and
@@ -204,7 +205,8 @@ fresco_poll_cb(void *arg)
                 KNOTE_LOCKED(&sc->knl, 0);
                 selwakeuppri(&sc->sel, PRIBIO);
         }
-        callout_schedule(&sc->poll_co, hz / FRESCO_POLL_HZ);
+        if (!sc->suspended && sc->slot_in_use != 0)
+                callout_schedule(&sc->poll_co, MAX(1, hz / FRESCO_POLL_HZ));
 }
 
 /* ------------------------------------------------------------------ */
@@ -269,6 +271,8 @@ fresco_open_dtor(void *arg)
         mtx_lock(&st->sc->mtx);
         st->sc->slot_in_use &= ~(uint16_t)(1u << st->slot);
         fresco_alive_clear(st->sc, st->slot);
+        if (st->sc->slot_in_use == 0)
+                callout_stop(&st->sc->poll_co);
         mtx_unlock(&st->sc->mtx);
         /* Ring the doorbell so the server wakes and notices the
          * disconnect immediately. Without this, the server only
@@ -287,6 +291,7 @@ fresco_open(struct cdev *cdev, int oflags, int devtype, struct thread *td)
         int slot, error;
 
         mtx_lock(&sc->mtx);
+        bool was_empty = (sc->slot_in_use == 0);
         for (slot = 0; slot < FRESCO_NUM_CLIENT_SLOTS; slot++) {
                 if ((sc->slot_in_use & (1u << slot)) == 0) {
                         sc->slot_in_use |= (1u << slot);
@@ -294,6 +299,9 @@ fresco_open(struct cdev *cdev, int oflags, int devtype, struct thread *td)
                         break;
                 }
         }
+        if (slot < FRESCO_NUM_CLIENT_SLOTS && was_empty && !sc->suspended)
+                callout_reset(&sc->poll_co, MAX(1, hz / FRESCO_POLL_HZ),
+                    fresco_poll_cb, sc);
         mtx_unlock(&sc->mtx);
         if (slot == FRESCO_NUM_CLIENT_SLOTS)
                 return (ENOSPC);
@@ -307,6 +315,8 @@ fresco_open(struct cdev *cdev, int oflags, int devtype, struct thread *td)
                 mtx_lock(&sc->mtx);
                 sc->slot_in_use &= ~(uint16_t)(1u << slot);
                 fresco_alive_clear(sc, slot);
+                if (sc->slot_in_use == 0)
+                        callout_stop(&sc->poll_co);
                 mtx_unlock(&sc->mtx);
                 free(st, M_DEVBUF);
                 return (error);
@@ -453,11 +463,9 @@ fresco_attach(device_t dev)
                 goto fail;
 
         /* Unmask interrupts on the device for completeness — we don't use
-         * them, but a future MSI-X path would. */
+         * them, but a future MSI-X path would. The 1 kHz poll callout arms
+         * only while at least one client has /dev/frescoN open. */
         bus_write_4(sc->regs_res, IVSHMEM_REG_INTRMASK, 0xffffffff);
-
-        callout_reset(&sc->poll_co, hz / FRESCO_POLL_HZ,
-            fresco_poll_cb, sc);
 
         sc->cdev = make_dev(&fresco_cdevsw, device_get_unit(dev),
             UID_ROOT, GID_WHEEL, 0660, "fresco%d", device_get_unit(dev));
@@ -503,14 +511,49 @@ fresco_detach(device_t dev)
         return (0);
 }
 
+static int
+fresco_suspend(device_t dev)
+{
+        struct fresco_softc *sc = device_get_softc(dev);
+
+        mtx_lock(&sc->mtx);
+        sc->suspended = 1;
+        mtx_unlock(&sc->mtx);
+        callout_drain(&sc->poll_co);
+        bus_write_4(sc->regs_res, IVSHMEM_REG_INTRMASK, 0);
+        pci_disable_busmaster(dev);
+        return (0);
+}
+
+static int
+fresco_resume(device_t dev)
+{
+        struct fresco_softc *sc = device_get_softc(dev);
+
+        pci_enable_busmaster(dev);
+        bus_write_4(sc->regs_res, IVSHMEM_REG_INTRMASK, 0xffffffff);
+        mtx_lock(&sc->mtx);
+        sc->suspended = 0;
+        if (sc->slot_in_use != 0) {
+                callout_reset(&sc->poll_co, MAX(1, hz / FRESCO_POLL_HZ),
+                    fresco_poll_cb, sc);
+                KNOTE_LOCKED(&sc->knl, 0);
+                selwakeuppri(&sc->sel, PRIBIO);
+        }
+        mtx_unlock(&sc->mtx);
+        return (0);
+}
+
 /* ------------------------------------------------------------------ */
 /* Module glue                                                         */
 /* ------------------------------------------------------------------ */
 
 static device_method_t fresco_methods[] = {
-        DEVMETHOD(device_probe,  fresco_probe),
-        DEVMETHOD(device_attach, fresco_attach),
-        DEVMETHOD(device_detach, fresco_detach),
+        DEVMETHOD(device_probe,   fresco_probe),
+        DEVMETHOD(device_attach,  fresco_attach),
+        DEVMETHOD(device_detach,  fresco_detach),
+        DEVMETHOD(device_suspend, fresco_suspend),
+        DEVMETHOD(device_resume,  fresco_resume),
         DEVMETHOD_END
 };
 

@@ -82,7 +82,6 @@ const CLIENT: u8 = 1;
 const BROKER_FD: i32 = 0;
 
 /// One of the client's windows, as the broker knows it.
-#[derive(Default)]
 struct Win {
     slots: Option<[Shm; 2]>,
     /// Slots the broker has not given back yet.
@@ -119,6 +118,34 @@ struct Win {
     key: Option<u64>,
     /// Pixel mode, while the window has sprites: their drawing.
     sprites: Option<sprites::Sprites>,
+    /// Whether the window is currently visible on screen (not occluded or locked out).
+    visible: bool,
+}
+
+impl Default for Win {
+    fn default() -> Self {
+        Self {
+            slots: None,
+            busy: [false; 2],
+            size: None,
+            sig: None,
+            seq: 0,
+            receipt: 0,
+            title: String::new(),
+            min_size: (0, 0),
+            px: Vec::new(),
+            tiles: None,
+            slot_seq: [0; 2],
+            history: std::collections::VecDeque::new(),
+            scrolls: Vec::new(),
+            popup: None,
+            too_big: false,
+            full_screen: None,
+            key: None,
+            sprites: None,
+            visible: true,
+        }
+    }
 }
 
 impl Win {
@@ -507,26 +534,31 @@ fn main() {
     let mut animating = false;
     let mut ticked = 0u64;
     let mut warming = false;
+    let mut prev_visible = true;
     loop {
-        // While a declarative animation runs (pergola.md §4.2) a frame
-        // goes every display refresh, whatever the client does; and no
-        // more often: a wake for anything else (a slot given back, a
-        // client's op) inside the same refresh draws the same animation
-        // time, so the window is not drawn again for nothing.
+        // While a declarative animation runs (pergola.md §4.2) and at least one
+        // window is visible, a frame goes every display refresh; when all
+        // windows are occluded or behind the lock screen, pause ticks cleanly.
         let period = 1_000_000_000_000 / refresh.max(24_000) as u64;
-        let beat = if animating {
+        let any_visible = state.lock().unwrap().wins.values().any(|w| w.visible);
+        let beat = if animating && any_visible {
             Duration::from_nanos((ticked + period).saturating_sub(monotonic_ns()).max(1_000_000))
-        } else if warming {
+        } else if warming && any_visible {
             sprites::WARM_POLL
         } else {
             Duration::from_secs(3600)
         };
         last = redraw.wait_past(last, beat);
         let now = monotonic_ns();
-        if !animating || now >= ticked + period * 9 / 10 || frontend.lock().unwrap().animations_waiting() {
-            animating = frontend.lock().unwrap().tick_animations(now);
-            ticked = now;
+        let any_visible = state.lock().unwrap().wins.values().any(|w| w.visible);
+        if any_visible {
+            let became_visible = !prev_visible;
+            if !animating || became_visible || now >= ticked + period * 9 / 10 || frontend.lock().unwrap().animations_waiting() {
+                animating = frontend.lock().unwrap().tick_animations(now);
+                ticked = now;
+            }
         }
+        prev_visible = any_visible;
         let (uploads, clears) = frontend.lock().unwrap().take_pending_uploads();
         if !uploads.is_empty() || !clears.is_empty() {
             scene_state.apply(uploads, clears);
@@ -671,6 +703,9 @@ fn draw(broker: &Chan, state: &Mutex<State>, fe: &Mutex<EnvelopeFrontend>, scene
     let mut s = state.lock().unwrap();
     let mut warming = false;
     for (&id, w) in s.wins.iter_mut() {
+        if !w.visible {
+            continue;
+        }
         let (true, Some((width, height))) = (w.slots.is_some(), w.size) else { continue };
         // Pixel mode draws animated groups as sprites (sprites.rs).
         let (commit, receipt);
@@ -937,6 +972,21 @@ fn from_broker(
             }
             Msg::Focus { gained, cause, .. } => {
                 let _ = events.send(DisplayEvent::WindowFocusChanged { window_id: local, gained, cause });
+            }
+            Msg::Visibility { visible, .. } => {
+                let mut wake = false;
+                if let Some(w) = state.lock().unwrap().wins.get_mut(&local) {
+                    let was = w.visible;
+                    w.visible = visible;
+                    if visible && !was {
+                        w.forget();
+                        wake = true;
+                    }
+                }
+                let _ = events.send(DisplayEvent::WindowVisibilityChanged { window_id: local, visible });
+                if wake {
+                    redraw.wake();
+                }
             }
             Msg::RasterRefused { cost_mops, limit_mops, .. } => {
                 let _ = events.send(DisplayEvent::BudgetRefused {

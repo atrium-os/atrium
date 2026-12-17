@@ -486,6 +486,14 @@ Full upstream FreeBSD updates that change kernel/userland interfaces or DWARF-gu
    - `rootfs.manifest` may optionally pin `cas_index_sha256` + `cas_index_size` referencing a canonical `atrium-cas-index/1` FastCDC chunk index (`atrium-liveupd stage-ab --rootfs-cas-index ... --rootfs-cas-store ...`, `opifex stage-os --rootfs-cas-url ...`), reusing unchanged verified chunks from active Slot A with `Ask::GetBatch` pipelined fetching, bounded `CAS_SEED_CHUNK_MISSING` live-mutation retries, and CAS delta byte savings recorded in `liveupd/status.json` (displayed in Curia).
    - Boot-key-signed `kind = "os"` entries in Atrium's catalog (`opifex catalog os-add`, `opifex os-list`, `opifex os-apply`, periodic `Tick` notice / `OPIFEX_AUTO_STAGE_OS=1`) drive verified OS discovery and staging cleanly through the same `opifexd` + `atrium-liveupd` pipeline.
 
+---
+
+## §8. Long-Uptime Retired Patch & Veneer Reaper (`kern_klp.c`)
+
+To support reboot-free uptimes across repeated KLP apply/supersede/revert cycles ([power-and-sleep.md](power-and-sleep.md) Phase 0):
+- When a drain timeout places a patch on `klp_retired_patches` (or leaves revert-path conditional veneers unfreed on `klp_do_revert()` timeout, tracked via `klp_retired_veneers`), `kern_klp.c` arms an on-demand `klp_reap_task` every `KLP_REAP_INTERVAL_SEC = 5` s (self-disarming once both retired lists are empty).
+- Each reap pass re-runs a zero-wait `klp_drain_ranges()` pass, frees any drained retired patches and `.klp_stub_pool` veneers, and clears stale `kld_unload_try` `EBUSY` vetoes, exposed via read-only `kern.klp.retired_count` and `kern.klp.retired_reaped` sysctls.
+
 
 
 

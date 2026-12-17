@@ -309,7 +309,7 @@ fn roams_to_a_better_bss() {
         s.mgmt_rx(2437, -85, 0, &beacon(b"aura-test", Some(wpa2_pmf()), true, 6), 300 + i);
     }
     let o = s.tick(400);
-    assert!(matches!(kernel(&o)[..], [Req::Scan { mac }] if *mac == OWN), "{o:?}");
+    assert!(matches!(kernel(&o)[..], [Req::SetPowerSave(aura_proto::PowerSave::Off), Req::Scan { mac }] if *mac == OWN), "{o:?}");
     assert!(kernel(&s.tick(500)).is_empty(), "one scan at a time");
     // A second AP of the network on channel 1, much stronger.
     let mut b2 = beacon(b"aura-test", Some(wpa2_pmf()), true, 1);
@@ -324,13 +324,13 @@ fn roams_to_a_better_bss() {
     assert_eq!((c[0].hex("ssid").as_deref(), c[0].get("rssi"), c[0].get("bssid")), (Some(&b"aura-test"[..]), Some("-40"), None));
     assert_eq!(c[1].get("what"), Some("roam-scan-done"));
     assert_eq!(c[2].get("what"), Some("roam-candidate"));
-    assert!(kernel(&o).is_empty());
+    assert!(matches!(kernel(&o)[..], [Req::SetPowerSave(aura_proto::PowerSave::On)]), "{o:?}");
     assert!(kernel(&s.tick(5_000)).is_empty(), "scans stay 10 s apart");
     for t in [5_100, 10_300] {
         s.mgmt_rx(2437, -85, 0, &beacon(b"aura-test", Some(wpa2_pmf()), true, 6), t);
     }
     let o = s.tick(10_400);
-    assert!(matches!(kernel(&o)[..], [Req::Scan { .. }]), "{o:?}");
+    assert!(matches!(kernel(&o)[..], [Req::SetPowerSave(aura_proto::PowerSave::Off), Req::Scan { .. }]), "{o:?}");
     s.mgmt_rx(2412, -40, rx_flags::SCAN, &b2, 10_500);
     let o = s.scan_done(0, 10_600);
     let ev = ctl(&o);
@@ -411,7 +411,7 @@ fn scan_while_connected_lists() {
     s.keys_msg(&Line::new("authorized"), 5);
     let o = s.cmd(&Line::new("scan"), 10);
     // mac=device: the association's address is the device's.
-    assert!(matches!(kernel(&o)[..], [Req::Scan { mac }] if *mac == OWN), "{o:?}");
+    assert!(matches!(kernel(&o)[..], [Req::SetPowerSave(aura_proto::PowerSave::Off), Req::Scan { mac }] if *mac == OWN), "{o:?}");
     let o = s.cmd(&Line::new("scan"), 10);
     assert!(kernel(&o).is_empty(), "a second scan uses the first");
     s.mgmt_rx(2412, -50, rx_flags::SCAN, &beacon(b"cafe", None, false, 1), 11);

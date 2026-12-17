@@ -96,13 +96,34 @@ fn main() -> io::Result<()> {
                 eprintln!("fastid: cannot record due reminders: {error}");
             }
         }
+        let poll_ms = if clock_error {
+            1000
+        } else {
+            let now_utc = chrono::Utc::now();
+            match store.next_reminder_wait(now_utc) {
+                Some(wait) if wait.is_zero() => {
+                    if last_clock == Some(now_utc.timestamp()) {
+                        500
+                    } else {
+                        0
+                    }
+                }
+                Some(wait) => {
+                    let ms = wait.as_millis().clamp(500, 60_000) as i32;
+                    if installed { ms.max(1000) } else { ms }
+                }
+                None => {
+                    if installed { 60_000 } else { -1 }
+                }
+            }
+        };
         let mut fd = libc::pollfd {
             fd: listener.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
         // SAFETY: fd names one initialized descriptor and the listener outlives the wait.
-        let ready = unsafe { libc::poll(&mut fd, 1, 1000) };
+        let ready = unsafe { libc::poll(&mut fd, 1, poll_ms) };
         if ready == 0 {
             continue;
         }

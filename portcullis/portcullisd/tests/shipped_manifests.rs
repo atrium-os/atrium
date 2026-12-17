@@ -214,4 +214,48 @@ fn moderamend_manifest_passes_the_shipped_policy_and_isolates_wm_socket() {
             && matches!(mnt.kind, jaild::protocol::MountKind::RoNullfs)),
         "memoryd must ro-mount /var/run/atrium/moderamen-status"
     );
+
+    // Phase 3B: moderamend binds moderamen-power (rw_nullfs) and mounts ostiarius sockets (ro_nullfs),
+    // session components mount moderamen-power (ro_nullfs), and ostiarius pins ruleset 35 (/dev/backlight/*).
+    assert!(
+        req.mounts.iter().any(|mnt| mnt.source == "/var/run/atrium/moderamen-power"
+            && matches!(mnt.kind, jaild::protocol::MountKind::RwNullfs)),
+        "moderamend must rw-mount /var/run/atrium/moderamen-power"
+    );
+    assert!(
+        req.mounts.iter().any(|mnt| mnt.source == "/atrium/sockets/ostiarius"
+            && matches!(mnt.kind, jaild::protocol::MountKind::RoNullfs)),
+        "moderamend must ro-mount /atrium/sockets/ostiarius"
+    );
+    for id in ["org.atrium.forum-bar", "org.atrium.forum-wm", "org.atrium.vestibulum"] {
+        let sess_m = session_out
+            .manifests
+            .iter()
+            .find(|s| s.app_id.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("missing session manifest {id}"));
+        let sess_req = sess_m.to_create_request().unwrap();
+        if let Err(e) = validate_create(&sess_req, &p) {
+            panic!("{id}: jaild would refuse it: {e:?}");
+        }
+        assert!(
+            sess_req.mounts.iter().any(|mnt| mnt.source == "/var/run/atrium/moderamen-power"
+                && matches!(mnt.kind, jaild::protocol::MountKind::RoNullfs)),
+            "{id} must ro-mount /var/run/atrium/moderamen-power"
+        );
+    }
+    let ostiarius_out = load_dir(&repo().join("portcullis/ostiarius/etc/services.d"))
+        .expect("read portcullis/ostiarius/etc/services.d");
+    assert!(ostiarius_out.errors.is_empty(), "ostiarius errors: {:?}", ostiarius_out.errors);
+    let ostiarius_m = ostiarius_out
+        .manifests
+        .iter()
+        .find(|s| s.name == "atrium-ostiarius")
+        .expect("atrium-ostiarius manifest");
+    let ostiarius_req = ostiarius_m.to_create_request().unwrap();
+    if let Err(e) = validate_create(&ostiarius_req, &p) {
+        panic!("atrium-ostiarius: jaild would refuse it: {e:?}");
+    }
+    assert_eq!(ostiarius_req.devfs_ruleset, 35);
+    let ost_pin = p.devfs_rulesets.pin(35).expect("ruleset 35 is pinned");
+    assert_eq!((ost_pin.jail_name.as_str(), ost_pin.uid), ("atrium-ostiarius", 50093));
 }

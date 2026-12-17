@@ -967,7 +967,11 @@ fn main() {
         fds.push(helper_fd.unwrap_or(-1));
         let wired_fd = k.wired.as_ref().and_then(|w| w.run.as_ref()).map(|r| r.fd());
         fds.push(wired_fd.unwrap_or(-1));
-        let ready = sock::poll_read(&fds, 500);
+        while conns.last().is_some_and(|c| c.is_none()) && k.join.as_ref().is_none_or(|j| j.mlme + 1 < conns.len()) {
+            conns.pop();
+        }
+        let gc_ms = if conns.last().is_some_and(|c| c.is_none()) { 5000 } else { -1 };
+        let ready = sock::poll_read(&fds, gc_ms);
         let mut to_mlme: Vec<(usize, Line)> = Vec::new();
         if wired_fd.is_some() && ready[fds.len() - 1] {
             let conn = k.wired.as_ref().map(|w| w.conn);
@@ -1102,7 +1106,7 @@ fn main() {
                 }
             }
         }
-        if last_gc.elapsed() > Duration::from_secs(5) {
+        if conns.last().is_some_and(|c| c.is_none()) && last_gc.elapsed() > Duration::from_secs(5) {
             last_gc = Instant::now();
             while conns.last().is_some_and(|c| c.is_none()) && k.join.as_ref().is_none_or(|j| j.mlme + 1 < conns.len()) {
                 conns.pop();

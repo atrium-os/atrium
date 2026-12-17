@@ -108,6 +108,7 @@ impl Kernel {
             Req::SetBss(b) => self.send(&Msg::SetBss(*b), "set-bss"),
             Req::ClearBss => self.send(&Msg::ClearBss, "clear-bss"),
             Req::Disconnect { reason } => self.send(&Msg::Disconnect { reason: *reason }, "disconnect"),
+            Req::SetPowerSave(p) => self.send(&Msg::SetPowerSave(*p), "set-power-save"),
         }
     }
 }
@@ -184,7 +185,17 @@ fn main() {
         }
         let base = fds.len();
         fds.extend(clients.iter().map(|c| c.fd()));
-        let ready = sock::poll_read(&fds, 100);
+        let t_now = Instant::now();
+        let keys_ms = (keys.is_none() && !o.capsicum).then(|| {
+            keys_retry.saturating_duration_since(t_now).as_millis().clamp(1, 60_000) as i32
+        });
+        let sta_ms = sta.next_tick_ms(now());
+        let timeout_ms = match (sta_ms, keys_ms) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => -1,
+        };
+        let ready = sock::poll_read(&fds, timeout_ms);
         let mut outs: Vec<Out> = Vec::new();
 
         if ready[0] {
@@ -298,6 +309,7 @@ fn main() {
                             Req::SetBss(b) => format!("set-bss aid {}", b.aid),
                             Req::ClearBss => "clear-bss".into(),
                             Req::Disconnect { reason } => format!("disconnect {reason}"),
+                            Req::SetPowerSave(p) => format!("set-power-save {p:?}"),
                         });
                     }
                     k.req(&r);

@@ -276,6 +276,9 @@ ring_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int fflag,
 			    l->scope_group, l->key, l->high_water, l->flags,
 			    l->owner_uid, l->owner_label);
 			mtx_unlock(&ring_mtx);
+			if (error == 0 && l->scope_group != 0)
+				tessera_fs_group_loaded(l->scope_uuid,
+				    l->scope_group);
 		}
 		/* the ioctl buffer is a kernel copy: don't leave the key in it */
 		explicit_bzero(l->key, sizeof(l->key));

@@ -33,7 +33,6 @@ use crypta_wg::{Action, Device, KeyError, Peer, StaticKey};
 use zeroize::Zeroizing;
 
 const AF_INET_HDR: [u8; 4] = 2u32.to_be_bytes();
-const TICK: Duration = Duration::from_millis(100);
 const STATS_EVERY: Duration = Duration::from_secs(10);
 const DH_WAIT_MS: i32 = 5000;
 const MAX_PACKET: usize = 65535 + 4;
@@ -163,7 +162,7 @@ fn v4_addrs(p: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
     Some((Ipv4Addr::new(p[12], p[13], p[14], p[15]), Ipv4Addr::new(p[16], p[17], p[18], p[19])))
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct Counts {
     rx: u64,
     tx: u64,
@@ -234,19 +233,30 @@ fn main() {
     };
     log(&format!("tunnel to {} ({} allowed prefixes)", start.endpoint, start.allowed.len()));
     let t0 = Instant::now();
-    let (mut last_tick, mut last_stats) = (t0, t0);
+    let mut last_stats = t0;
     let mut up = false;
     let mut n = Counts::default();
+    let mut last_sent_counts = Counts::default();
     let mut buf = vec![0u8; MAX_PACKET];
     let ctl_fd = ctl.lock().unwrap().s.as_raw_fd();
     loop {
+        let now_elapsed = t0.elapsed();
+        let wg_wait = dev.peer(0).next_tick(now_elapsed);
+        let stats_wait = (n != last_sent_counts)
+            .then(|| STATS_EVERY.saturating_sub(last_stats.elapsed()));
+        let poll_wait = match (wg_wait, stats_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let timeout_ms = poll_wait
+            .map_or(-1, |d| d.as_millis().min(i32::MAX as u128) as libc::c_int);
         let mut fds = [
             libc::pollfd { fd: ctl_fd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: udp.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: tun.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
         // SAFETY: three valid pollfds.
-        unsafe { libc::poll(fds.as_mut_ptr(), 3, TICK.as_millis() as i32) };
+        unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout_ms) };
         let mut acts: Vec<Action> = Vec::new();
         {
             let mut c = ctl.lock().unwrap();
@@ -297,8 +307,7 @@ fn main() {
                 }
             }
         }
-        if last_tick.elapsed() >= TICK {
-            last_tick = Instant::now();
+        if dev.peer(0).next_tick(now).is_some_and(|d| d.is_zero()) {
             acts.extend(dev.peer(0).tick(now));
         }
         for a in acts {
@@ -345,8 +354,9 @@ fn main() {
                 }
             }
         }
-        if last_stats.elapsed() >= STATS_EVERY {
+        if n != last_sent_counts && last_stats.elapsed() >= STATS_EVERY {
             last_stats = Instant::now();
+            last_sent_counts = n;
             ctl.lock().unwrap().send(&FromEngine::Stats { rx: n.rx, tx: n.tx, dropped: n.dropped });
         }
     }

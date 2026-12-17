@@ -24,21 +24,25 @@
 #[cfg(target_os = "freebsd")]
 mod freebsd;
 
+pub mod acpi;
 pub mod devctl;
 pub mod hidclass;
 pub mod hidowner;
 
+pub use acpi::AcpiEvent;
 #[cfg(target_os = "freebsd")]
 pub use freebsd::DeviceWatcher;
 
 /// One device-state change. `devnode` is the absolute path the
-/// consumer should `open(2)` (e.g. `"/dev/hidraw0"`). `Other`
-/// surfaces unparsed messages for diagnostics — production
-/// consumers can ignore it.
-#[derive(Debug, Clone)]
+/// consumer should `open(2)` (e.g. `"/dev/hidraw0"`). `Acpi` carries
+/// structured ACPI notifications (`ACAD`, `CMBAT`, `Lid`, `Button`,
+/// `Thermal`, `Suspend`, `Resume`). `Other` surfaces unparsed messages
+/// for diagnostics — production consumers can ignore it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Added   { devnode: String },
     Removed { devnode: String },
+    Acpi    (AcpiEvent),
     Other   { raw: String },
 }
 

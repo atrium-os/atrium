@@ -82,6 +82,10 @@ kind   = "rw_nullfs"
 source = "/var/run/atrium/moderamen-status"
 dest   = "var/run/atrium/moderamen-status"
 kind   = "rw_nullfs"
+[[mounts]]
+source = "/var/run/atrium/moderamen-power"
+dest   = "var/run/atrium/moderamen-power"
+kind   = "rw_nullfs"
 
 [[sockets]]
 path  = "/var/run/atrium/moderamen-wm/moderamend-wm.sock"
@@ -91,6 +95,12 @@ mode  = "0666"
 
 [[sockets]]
 path  = "/var/run/atrium/moderamen-status/moderamend-status.sock"
+owner = 65059   # _moderamen
+group = 65059
+mode  = "0666"
+
+[[sockets]]
+path  = "/var/run/atrium/moderamen-power/moderamend-power.sock"
 owner = 65059   # _moderamen
 group = 65059
 mode  = "0666"

@@ -67,7 +67,10 @@
 #define SI_VM_BIT(id)		(1ull << ((id) % 64))
 #define SI_STOP_WAIT_US		200000	/* fence after a wave kill (5b: ms) */
 #define IH_CLIENT_GFX		0x0au	/* SOC21: GFX (UTCL2 faults, SQ) */
+#define IH_CLIENT_THM		0x0bu	/* Thermal / power throttler alerts */
 #define IH_CLIENT_GRBM_CP	0x14u
+#define IH_CLIENT_MP1		0x1fu	/* SMU / MP1 interrupt client */
+#define IH_SRC_MP1_SWINT	0xffu
 #define IH_SRC_UTCL2_FAULT	0x00u
 #define IH_SRC_SQ_INTERRUPT	0xefu	/* 239: SQ interrupt message */
 #define IH_SRC_CP_EOP		0xb5u
@@ -175,6 +178,7 @@ struct amd_si_client {
 	} blame[SI_BLAME_SLOTS];
 	uint32_t uq_int_saved[4];	/* MEC1 pipes' INT_CNTL before */
 	struct callout uq_poll;
+	bool	 suspending;		/* true during PCI suspend */
 	struct task uq_task;		/* evicts lost queues (taskqueue_thread) */
 	struct task uq_power_task;	/* updates SMU submission activity */
 	struct task uq_deadline_task;	/* deadline-window NORMAL->HIGH boost */
@@ -187,9 +191,10 @@ struct amd_si_client {
 		 uq_retired_poll;
 
 	/* The IV consumer's batch (interrupt thread only). */
-	u_int	 b_eop, b_fault, b_sq, b_other, b_cperr;
+	u_int	 b_eop, b_fault, b_sq, b_thermal, b_other, b_cperr;
 	uint32_t b_cperr_hqd;		/* me1 pipe * 8 + queue that erred */
 	uint32_t b_cperr_iv0;		/* the first CP error's dword 0 */
+	uint32_t b_thermal_iv0, b_thermal_iv4;
 	uint32_t b_other_iv0, b_other_iv4;	/* the first unknown IV */
 	uint64_t b_uq;			/* user queues named by an EOP */
 	uint32_t b_fault_vmids;		/* every VMID that faulted */
@@ -311,6 +316,8 @@ si_uq_faulted(struct amd_si_client *c, uint32_t vmids, bool log)
 	u_int i, vmid;
 
 	mtx_assert(&c->sc->lock, MA_OWNED);
+	if (c->suspending)
+		return;
 	for (i = 0; i < AMD_UQ_SLOTS; i++) {
 		u = &c->uq[i];
 		if (u->hw == NULL || u->dead)
@@ -395,6 +402,8 @@ si_uq_lost_all(struct amd_si_client *c)
 	u_int i;
 
 	mtx_assert(&c->sc->lock, MA_OWNED);
+	if (c->suspending)
+		return;
 	for (i = 0; i < AMD_UQ_SLOTS; i++) {
 		u = &c->uq[i];
 		while (u->n > 0) {
@@ -427,14 +436,19 @@ si_uq_hang_check(struct amd_si_client *c, u_int slot)
 		/* Gap 3: long-running compute exempt from 5s hang clock, while
 		 * still refreshing progress telemetry if fence/rptr moves. */
 		if (u->user) {
-			if (!amd_mes12_uq_user_busy(u->hw, &rptr, &fence) ||
-			    rptr != u->prog_rptr || fence != u->prog_fence) {
+			bool busy = amd_mes12_uq_user_busy(u->hw, &rptr,
+			    &fence);
+			bool moved = (rptr != u->prog_rptr ||
+			    fence != u->prog_fence);
+			if (moved) {
 				u->prog_rptr = rptr;
 				u->prog_fence = fence;
 				u->prog_tick = ticks;
 				c->power_progress = true;
 				taskqueue_enqueue(taskqueue_thread,
 				    &c->uq_power_task);
+			} else if (!busy) {
+				u->prog_tick = ticks;
 			}
 		} else if ((fence = amd_mes12_uq_fence(u->hw)) != u->prog_fence) {
 			u->prog_fence = fence;
@@ -448,13 +462,19 @@ si_uq_hang_check(struct amd_si_client *c, u_int slot)
 	if (u->user) {
 		/* Behind (wptr not fetched, fence short of what the client
 		 * emitted), and neither rptr nor fence moving. */
-		if (!amd_mes12_uq_user_busy(u->hw, &rptr, &fence) ||
-		    rptr != u->prog_rptr || fence != u->prog_fence) {
+		bool busy = amd_mes12_uq_user_busy(u->hw, &rptr, &fence);
+		bool moved = (rptr != u->prog_rptr ||
+		    fence != u->prog_fence);
+		if (moved) {
 			u->prog_rptr = rptr;
 			u->prog_fence = fence;
 			u->prog_tick = ticks;
 			c->power_progress = true;
 			taskqueue_enqueue(taskqueue_thread, &c->uq_power_task);
+			return;
+		}
+		if (!busy) {
+			u->prog_tick = ticks;
 			return;
 		}
 	} else if (u->n == 0)
@@ -799,10 +819,30 @@ si_dummy_scrub(struct amd_si_client *c)
 	mtx_unlock(&c->sc->lock);
 }
 
+static bool
+si_uq_any_busy(struct amd_si_client *c)
+{
+	uint32_t rptr, fence;
+	u_int i;
+
+	for (i = 0; i < AMD_UQ_SLOTS; i++) {
+		struct si_uq *u = &c->uq[i];
+		if (u->hw == NULL)
+			continue;
+		if (u->n > 0 || u->deadline_boosted)
+			return (true);
+		if (u->user && !u->dead &&
+		    amd_mes12_uq_user_busy(u->hw, &rptr, &fence))
+			return (true);
+	}
+	return (false);
+}
+
 /*
  * The fallback: while a user queue owes completions, look at the fences
- * every 50 ms, so a missing EOP interrupt costs latency, not a hang. The
- * counts tell the box log which path retired them.
+ * every 50 ms (or 500 ms when only idle user-mode queues remain), so a
+ * missing EOP interrupt costs latency, not a hang. The counts tell the
+ * box log which path retired them.
  */
 static void
 si_uq_poll(void *arg)
@@ -811,12 +851,16 @@ si_uq_poll(void *arg)
 	u_int i;
 
 	mtx_assert(&c->sc->lock, MA_OWNED);
+	if (c->suspending)
+		return;
 	for (i = 0; i < AMD_UQ_SLOTS; i++) {
 		c->uq_retired_poll += si_uq_retire(c, i);
 		si_uq_hang_check(c, i);
 	}
-	if (si_uq_owes(c))
-		callout_reset(&c->uq_poll, hz / 20, si_uq_poll, c);
+	if (si_uq_owes(c)) {
+		int period = si_uq_any_busy(c) ? (hz / 20) : (hz / 2);
+		callout_reset(&c->uq_poll, MAX(1, period), si_uq_poll, c);
+	}
 }
 
 
@@ -910,6 +954,15 @@ si_iv_batch_end(struct amd_si_client *c)
 	if (c->b_sq != 0 && log)
 		device_printf(sc->dev, "si: %u SQ interrupt message(s)\n",
 		    c->b_sq);
+	if (c->b_thermal != 0) {
+		if (log)
+			device_printf(sc->dev, "si: %u thermal/MP1 IV(s); "
+			    "first: client %#x, src %#x, data0 %#x\n",
+			    c->b_thermal, c->b_thermal_iv0 & 0xff,
+			    (c->b_thermal_iv0 >> 8) & 0xff, c->b_thermal_iv4);
+		amd_si_power_thermal_alert(sc, c->b_thermal_iv0,
+		    c->b_thermal_iv4);
+	}
 	if (c->b_other != 0 && log)
 		device_printf(sc->dev, "si: %u other IV(s); first: client "
 		    "%#x, src %#x (%u), ring %#x, vmid %u, src_data[0] %#x\n",
@@ -917,7 +970,8 @@ si_iv_batch_end(struct amd_si_client *c)
 		    (c->b_other_iv0 >> 8) & 0xff, (c->b_other_iv0 >> 8) & 0xff,
 		    (c->b_other_iv0 >> 16) & 0xff, (c->b_other_iv0 >> 24) & 0xf,
 		    c->b_other_iv4);
-	if (c->b_eop + c->b_fault + c->b_sq + c->b_other + c->b_cperr != 0)
+	if (c->b_eop + c->b_fault + c->b_sq + c->b_thermal + c->b_other +
+	    c->b_cperr != 0)
 		atomic_add_int(&sc->irq_count, 1);
 	if (c->b_uq_scan && log)
 		device_printf(sc->dev, "si: EOP IV with src_data[0] %#x: no "
@@ -927,7 +981,8 @@ si_iv_batch_end(struct amd_si_client *c)
 		device_printf(sc->dev, "si: MES queue notice (type 1) for "
 		    "doorbell %#x\n", c->b_mes_q_db);
 	c->b_mes_q_db = 0;
-	c->b_eop = c->b_fault = c->b_sq = c->b_other = c->b_cperr = 0;
+	c->b_eop = c->b_fault = c->b_sq = c->b_thermal = c->b_other = c->b_cperr = 0;
+	c->b_thermal_iv0 = c->b_thermal_iv4 = 0;
 	c->b_cperr_hqd = 0;
 	c->b_fault_vmid = 0;
 	c->b_uq = 0;
@@ -1069,6 +1124,12 @@ si_iv(void *arg, const uint32_t *iv)
 		if (((ring & 0x0c) >> 2) == 1)		/* MEC1: user queues */
 			c->b_cperr_hqd |= 1u << ((ring & 3) * 8 +
 			    ((ring & 0x70) >> 4));
+	} else if (client == IH_CLIENT_THM ||
+	    (client == IH_CLIENT_MP1 && src != IH_SRC_MP1_SWINT)) {
+		if (c->b_thermal++ == 0) {
+			c->b_thermal_iv0 = iv[0];
+			c->b_thermal_iv4 = iv[4];
+		}
 	} else if (c->b_other++ == 0) {
 		c->b_other_iv0 = iv[0];
 		c->b_other_iv4 = iv[4];
@@ -1729,6 +1790,34 @@ amd_si_uq_submit_multi(struct atrium_amd_softc *sc, int slot, uint64_t ib,
 	if (submitted)
 		amd_si_power_note_submit(sc, total_depth, true);
 	return (err);
+}
+
+void
+amd_si_client_suspend(struct atrium_amd_softc *sc)
+{
+	struct amd_si_client *c = sc->si_client;
+
+	if (c == NULL)
+		return;
+	mtx_lock(&sc->lock);
+	c->suspending = true;
+	mtx_unlock(&sc->lock);
+	callout_drain(&c->uq_poll);
+}
+
+void
+amd_si_client_resume(struct atrium_amd_softc *sc)
+{
+	struct amd_si_client *c = sc->si_client;
+
+	if (c == NULL)
+		return;
+	mtx_lock(&sc->lock);
+	c->suspending = false;
+	c->ih = amd_si_ih(sc);
+	if (si_uq_owes(c) && !callout_pending(&c->uq_poll))
+		callout_reset(&c->uq_poll, hz / 2, si_uq_poll, c);
+	mtx_unlock(&sc->lock);
 }
 
 int

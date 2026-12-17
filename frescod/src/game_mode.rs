@@ -145,6 +145,10 @@ pub enum FrescodRequest {
     },
     ClearGpuPriority { lease_id: u64 },
     EvictBackgroundVram { max_priority: u32, target_bytes: u64 },
+    /// Explicitly blank/power-off or wake displays (D3: lock-grace / lid close).
+    SetDisplayBlank { blank: bool },
+    /// Query compositor user-input idle duration and blanked state.
+    QueryIdleMs,
 }
 
 /// Read-only per-window/UID activity entry reported by `QueryActivity`.
@@ -166,6 +170,8 @@ pub enum FrescodReply {
     Activity { entries: Vec<WindowActivity> },
     GpuPriorityOk { lease_id: u64, expires_in_ms: u64, updated_queues: u32 },
     VramEvicted { freed_bytes: u64, evicted_bos: u32, suspended_queues: u32 },
+    DisplayBlankOk { blank: bool },
+    IdleMs { idle_ms: u64, blanked: bool },
     Denied { reason: String },
 }
 
@@ -356,6 +362,10 @@ impl FrescodRequest {
                 r#"{{"op":"evict_background_vram","max_priority":{max_priority},"target_bytes":{target_bytes}}}"#
             )
             .into_bytes(),
+            Self::SetDisplayBlank { blank } => {
+                format!(r#"{{"op":"set_display_blank","blank":{blank}}}"#).into_bytes()
+            }
+            Self::QueryIdleMs => br#"{"op":"query_idle_ms"}"#.to_vec(),
         }
     }
 
@@ -374,6 +384,7 @@ impl FrescodRequest {
         let mut worker_uids: Option<Vec<u32>> = None;
         let mut max_priority: Option<u32> = None;
         let mut target_bytes: Option<u64> = None;
+        let mut blank: Option<bool> = None;
         let mut first = true;
         loop {
             skip_ws(bytes, &mut i);
@@ -447,6 +458,12 @@ impl FrescodRequest {
                     }
                     target_bytes = Some(parse_json_u64(bytes, &mut i)?);
                 }
+                "blank" => {
+                    if blank.is_some() {
+                        return Err("duplicate blank");
+                    }
+                    blank = Some(parse_json_bool(bytes, &mut i)?);
+                }
                 _ => return Err("unknown field"),
             }
         }
@@ -456,7 +473,7 @@ impl FrescodRequest {
         }
         match op.as_deref() {
             Some("keep_screen_on") => {
-                if u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() {
+                if u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() || blank.is_some() {
                     return Err("unexpected field");
                 }
                 Ok(Self::KeepScreenOn {
@@ -465,7 +482,7 @@ impl FrescodRequest {
                 })
             }
             Some("release_keep_screen_on") => {
-                if ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() {
+                if ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() || blank.is_some() {
                     return Err("unexpected field");
                 }
                 Ok(Self::ReleaseKeepScreenOn {
@@ -473,13 +490,13 @@ impl FrescodRequest {
                 })
             }
             Some("query_activity") => {
-                if lease_id.is_some() || ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() {
+                if lease_id.is_some() || ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() || blank.is_some() {
                     return Err("unexpected field for query_activity");
                 }
                 Ok(Self::QueryActivity)
             }
             Some("set_gpu_priority") => {
-                if max_priority.is_some() || target_bytes.is_some() {
+                if max_priority.is_some() || target_bytes.is_some() || blank.is_some() {
                     return Err("unexpected field");
                 }
                 Ok(Self::SetGpuPriority {
@@ -491,7 +508,7 @@ impl FrescodRequest {
                 })
             }
             Some("clear_gpu_priority") => {
-                if ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() {
+                if ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() || blank.is_some() {
                     return Err("unexpected field");
                 }
                 Ok(Self::ClearGpuPriority {
@@ -499,13 +516,27 @@ impl FrescodRequest {
                 })
             }
             Some("evict_background_vram") => {
-                if lease_id.is_some() || ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() {
+                if lease_id.is_some() || ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || blank.is_some() {
                     return Err("unexpected field");
                 }
                 Ok(Self::EvictBackgroundVram {
                     max_priority: max_priority.ok_or("missing max_priority")?,
                     target_bytes: target_bytes.ok_or("missing target_bytes")?,
                 })
+            }
+            Some("set_display_blank") => {
+                if lease_id.is_some() || ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() {
+                    return Err("unexpected field");
+                }
+                Ok(Self::SetDisplayBlank {
+                    blank: blank.ok_or("missing blank")?,
+                })
+            }
+            Some("query_idle_ms") => {
+                if lease_id.is_some() || ttl_ms.is_some() || u0_uid.is_some() || u1_uids.is_some() || worker_uids.is_some() || max_priority.is_some() || target_bytes.is_some() || blank.is_some() {
+                    return Err("unexpected field");
+                }
+                Ok(Self::QueryIdleMs)
             }
             _ => Err("unknown or missing op"),
         }
@@ -552,6 +583,12 @@ impl FrescodReply {
                 r#"{{"kind":"vram_evicted","freed_bytes":{freed_bytes},"evicted_bos":{evicted_bos},"suspended_queues":{suspended_queues}}}"#
             )
             .into_bytes(),
+            Self::DisplayBlankOk { blank } => {
+                format!(r#"{{"kind":"display_blank_ok","blank":{blank}}}"#).into_bytes()
+            }
+            Self::IdleMs { idle_ms, blanked } => {
+                format!(r#"{{"kind":"idle_ms","idle_ms":{idle_ms},"blanked":{blanked}}}"#).into_bytes()
+            }
             Self::Denied { reason } => {
                 let escaped = json_escape(reason);
                 format!(r#"{{"kind":"denied","reason":{escaped}}}"#).into_bytes()
@@ -573,6 +610,9 @@ impl FrescodReply {
         let mut freed_bytes: Option<u64> = None;
         let mut evicted_bos: Option<u32> = None;
         let mut suspended_queues: Option<u32> = None;
+        let mut blank: Option<bool> = None;
+        let mut idle_ms: Option<u64> = None;
+        let mut blanked: Option<bool> = None;
         let mut reason: Option<String> = None;
         let mut entries: Option<Vec<WindowActivity>> = None;
         let mut first = true;
@@ -615,6 +655,9 @@ impl FrescodReply {
                     suspended_queues =
                         Some(u32::try_from(v).map_err(|_| "suspended_queues overflow")?);
                 }
+                "blank" => blank = Some(parse_json_bool(bytes, &mut i)?),
+                "idle_ms" => idle_ms = Some(parse_json_u64(bytes, &mut i)?),
+                "blanked" => blanked = Some(parse_json_bool(bytes, &mut i)?),
                 "reason" => reason = Some(parse_json_string(bytes, &mut i)?),
                 "entries" => entries = Some(parse_entries_array(bytes, &mut i)?),
                 _ => return Err("unknown reply field"),
@@ -644,6 +687,13 @@ impl FrescodReply {
                 freed_bytes: freed_bytes.ok_or("missing freed_bytes")?,
                 evicted_bos: evicted_bos.ok_or("missing evicted_bos")?,
                 suspended_queues: suspended_queues.ok_or("missing suspended_queues")?,
+            }),
+            Some("display_blank_ok") => Ok(Self::DisplayBlankOk {
+                blank: blank.ok_or("missing blank")?,
+            }),
+            Some("idle_ms") => Ok(Self::IdleMs {
+                idle_ms: idle_ms.ok_or("missing idle_ms")?,
+                blanked: blanked.ok_or("missing blanked")?,
             }),
             Some("denied") => Ok(Self::Denied {
                 reason: reason.ok_or("missing reason")?,
@@ -816,6 +866,8 @@ pub struct KeepScreenOnState {
     idle_timeout: Option<Duration>,
     last_activity: Instant,
     blanked: bool,
+    forced_blank: bool,
+    resume_gen: u64,
 }
 
 impl KeepScreenOnState {
@@ -825,6 +877,8 @@ impl KeepScreenOnState {
             idle_timeout: idle_timeout.filter(|d| !d.is_zero()),
             last_activity: now,
             blanked: false,
+            forced_blank: false,
+            resume_gen: 0,
         }
     }
 
@@ -885,14 +939,41 @@ impl KeepScreenOnState {
     /// Record real user input activity (unblanks and resets idle timer).
     pub fn note_user_activity(&mut self, now: Instant) {
         self.last_activity = now;
+        self.forced_blank = false;
         self.blanked = false;
+    }
+
+    /// Explicitly force display blanking (`COMMIT_OFF`) or wake (`moderamend` D3).
+    pub fn set_forced_blank(&mut self, blank: bool, now: Instant) {
+        self.forced_blank = blank;
+        self.blanked = blank;
+        if !blank {
+            self.last_activity = now;
+            self.resume_gen = self.resume_gen.wrapping_add(1);
+        }
+    }
+
+    /// Monotonic counter bumped on explicit `SetDisplayBlank { blank: false }` wake/resume.
+    pub fn resume_generation(&self) -> u64 {
+        self.resume_gen
+    }
+
+    /// Elapsed milliseconds since last real user input activity.
+    pub fn idle_ms(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.last_activity).as_millis())
+            .unwrap_or(u64::MAX)
     }
 
     /// Evaluate whether the display should currently be idle-blanked.
     ///
-    /// Returns `true` when `idle_timeout` is configured and elapsed AND no valid
-    /// `KEEP_SCREEN_ON` lease is held.
+    /// Returns `true` when explicitly blanked (`forced_blank`), OR when
+    /// `idle_timeout` is configured and elapsed AND no valid `KEEP_SCREEN_ON`
+    /// lease is held.
     pub fn should_blank(&mut self, now: Instant) -> bool {
+        if self.forced_blank {
+            self.blanked = true;
+            return true;
+        }
         if self.is_inhibited(now) {
             self.blanked = false;
             return false;
@@ -1813,6 +1894,10 @@ pub fn should_blank() -> bool {
     keep_screen_state().lock().unwrap().should_blank(Instant::now())
 }
 
+pub fn resume_generation() -> u64 {
+    keep_screen_state().lock().unwrap().resume_generation()
+}
+
 pub fn next_wake() -> Option<Duration> {
     keep_screen_state().lock().unwrap().next_wake(Instant::now())
 }
@@ -1880,6 +1965,20 @@ fn handle_request(
                 },
             };
             (reply, false)
+        }
+        FrescodRequest::SetDisplayBlank { blank } => {
+            keep.lock().unwrap().set_forced_blank(blank, now);
+            (FrescodReply::DisplayBlankOk { blank }, true)
+        }
+        FrescodRequest::QueryIdleMs => {
+            let g = keep.lock().unwrap();
+            (
+                FrescodReply::IdleMs {
+                    idle_ms: g.idle_ms(now),
+                    blanked: g.blanked,
+                },
+                false,
+            )
         }
     }
 }
@@ -3427,5 +3526,63 @@ mod tests {
 
         guards.clear();
         assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn set_display_blank_json_roundtrip_and_query_idle_ms() {
+        for req in [
+            FrescodRequest::SetDisplayBlank { blank: true },
+            FrescodRequest::SetDisplayBlank { blank: false },
+            FrescodRequest::QueryIdleMs,
+        ] {
+            let enc = req.to_json_bytes();
+            assert_eq!(FrescodRequest::from_json_bytes(&enc), Ok(req));
+        }
+        for rep in [
+            FrescodReply::DisplayBlankOk { blank: true },
+            FrescodReply::DisplayBlankOk { blank: false },
+            FrescodReply::IdleMs {
+                idle_ms: 42_500,
+                blanked: true,
+            },
+        ] {
+            let enc = rep.to_json_bytes();
+            assert_eq!(FrescodReply::from_json_bytes(&enc), Ok(rep));
+        }
+    }
+
+    #[test]
+    fn forced_blank_overrides_inhibit_and_clears_on_user_activity() {
+        let t0 = Instant::now();
+        let mut st = KeepScreenOnState::new(Some(Duration::from_secs(60)), t0);
+        assert!(matches!(
+            st.acquire_or_refresh(1, 1, 10_000, t0),
+            FrescodReply::LeaseOk { .. }
+        ));
+        assert!(!st.should_blank(t0));
+
+        st.set_forced_blank(true, t0);
+        assert!(st.should_blank(t0), "forced blank must apply even while inhibited");
+
+        let t1 = t0 + Duration::from_millis(250);
+        assert_eq!(st.idle_ms(t1), 250);
+        st.note_user_activity(t1);
+        assert!(!st.should_blank(t1), "user activity clears forced blank");
+        assert_eq!(st.idle_ms(t1), 0);
+    }
+
+    #[test]
+    fn set_forced_blank_false_bumps_resume_generation_even_when_unblanked() {
+        let t0 = Instant::now();
+        let mut st = KeepScreenOnState::new(Some(Duration::from_secs(60)), t0);
+        let g0 = st.resume_generation();
+        st.set_forced_blank(true, t0);
+        assert_eq!(st.resume_generation(), g0, "blanking must not bump resume_gen");
+        st.set_forced_blank(false, t0);
+        let g1 = st.resume_generation();
+        assert_eq!(g1, g0 + 1);
+        // Repeated wake after suspend when already unblanked still forces a repaint.
+        st.set_forced_blank(false, t0);
+        assert_eq!(st.resume_generation(), g1 + 1);
     }
 }

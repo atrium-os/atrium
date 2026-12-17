@@ -214,7 +214,7 @@ fn spawn_mock_frescod(
                                 g.released_keep_on.push(lease_id);
                                 let _ = write_frame(&mut s, &FrescodReply::Released { lease_id });
                             }
-                            Ok(Some(FrescodRequest::QueryActivity)) => {}
+                            Ok(Some(FrescodRequest::QueryActivity | FrescodRequest::SetDisplayBlank { .. } | FrescodRequest::QueryIdleMs)) => {}
                             Ok(None) => {
                                 st.lock()
                                     .unwrap_or_else(|e| e.into_inner())

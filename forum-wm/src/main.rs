@@ -447,19 +447,86 @@ fn main() -> io::Result<()> {
     // socket the jailed chrome apps reach through their shared
     // /atrium/sockets/forum-ctl/ mount.
     let core: Core = Arc::new(Mutex::new((wm, io_conn)));
+    let wake_pipe = WakePipe::new().ok().map(Arc::new);
 
-    spawn_input_poller(Arc::clone(&core), Arc::clone(&cfg_watcher));
+    spawn_input_poller(
+        Arc::clone(&core),
+        Arc::clone(&cfg_watcher),
+        wake_pipe.as_ref().map(Arc::clone),
+    );
 
     spawn_status_server();
 
-    spawn_settings_server(Arc::clone(&core));
+    spawn_settings_server(
+        Arc::clone(&core),
+        wake_pipe.as_ref().map(Arc::clone),
+    );
 
     let ctl = forum_ctl::default_socket_path();
     let ctl = ctl.to_string_lossy();
     eprintln!("forum-wm: serving forum-ctl at {ctl}");
-    let r = serve_forum_ctl(&ctl, &core, &cfg_watcher);
+    let r = serve_forum_ctl(&ctl, &core, &cfg_watcher, wake_pipe.as_deref());
     remove_ctl_socket(); // also covers serve_forum_ctl failing after the bind
     r
+}
+
+struct WakePipe {
+    read_fd: libc::c_int,
+    write_fd: libc::c_int,
+}
+
+impl WakePipe {
+    fn new() -> io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element `c_int` array for `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for fd in fds {
+            // SAFETY: `fd` is a valid pipe descriptor owned by `WakePipe`.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+                let sflags = libc::fcntl(fd, libc::F_GETFL);
+                if sflags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, sflags | libc::O_NONBLOCK);
+                }
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        })
+    }
+
+    fn notify(&self) {
+        let b = [1u8; 1];
+        // SAFETY: `self.write_fd` is a valid non-blocking pipe write fd and `b` points to 1 byte.
+        let _ = unsafe { libc::write(self.write_fd, b.as_ptr().cast(), 1) };
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `self.read_fd` is a valid non-blocking pipe read fd and `buf` holds 64 bytes.
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for WakePipe {
+    fn drop(&mut self) {
+        // SAFETY: `read_fd` and `write_fd` are open fds owned exclusively by `WakePipe`.
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
 }
 
 /// The input poller — focus-follows-click. frescod broadcasts every input event
@@ -517,7 +584,11 @@ fn maybe_apply_reloaded_config(
     }
 }
 
-fn spawn_input_poller(core: Core, cfg_watcher: Arc<Mutex<config::ForumConfigWatcher>>) {
+fn spawn_input_poller(
+    core: Core,
+    cfg_watcher: Arc<Mutex<config::ForumConfigWatcher>>,
+    wake_pipe: Option<Arc<WakePipe>>,
+) {
     std::thread::Builder::new()
         .name("forum-wm-input".into())
         .spawn(move || {
@@ -915,7 +986,32 @@ fn spawn_input_poller(core: Core, cfg_watcher: Arc<Mutex<config::ForumConfigWatc
                 Err(_) => {}
             }
 
-            std::thread::sleep(Duration::from_millis(16)); // ~60 Hz, lock released
+            let (raw_fd, wait, has_pending) = {
+                let g = core.lock().unwrap();
+                let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&g.1.conn);
+                let wait = g.0.next_poll_timeout(std::time::Instant::now(), last_gm_sync);
+                let has_pending = g.1.conn.has_pending_events();
+                (raw_fd, wait, has_pending)
+            };
+            if has_pending {
+                continue;
+            }
+            let wait_ms = wait.as_millis().clamp(1, 5000) as libc::c_int;
+            if let Some(ref wp) = wake_pipe {
+                let mut fds = [
+                    libc::pollfd { fd: raw_fd, events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: wp.read_fd, events: libc::POLLIN, revents: 0 },
+                ];
+                // SAFETY: `fds` is a valid 2-element `pollfd` array with open descriptors `raw_fd` and `wp.read_fd`.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait_ms) };
+                if rc > 0 && (fds[1].revents & libc::POLLIN) != 0 {
+                    wp.drain();
+                }
+            } else {
+                let mut pfd = libc::pollfd { fd: raw_fd, events: libc::POLLIN, revents: 0 };
+                // SAFETY: `pfd` points to 1 valid `pollfd` struct with open descriptor `raw_fd`.
+                let _ = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            }
           }
         })
         .expect("spawn forum-wm input poller");
@@ -978,6 +1074,7 @@ fn serve_forum_ctl(
     path: &str,
     core: &Core,
     cfg_watcher: &Mutex<config::ForumConfigWatcher>,
+    wake_pipe: Option<&WakePipe>,
 ) -> io::Result<()> {
     use std::os::unix::net::UnixListener;
     let _ = std::fs::remove_file(path);
@@ -1039,7 +1136,13 @@ fn serve_forum_ctl(
         let reply = {
             let mut g = core.lock().unwrap();
             let (wm, conn) = { let c = &mut *g; (&mut c.0, &mut c.1) };
-            forum_wm::control::handle_intent(wm, conn, intent)
+            let reply = forum_wm::control::handle_intent(wm, conn, intent);
+            if conn.conn.has_pending_events() {
+                if let Some(wp) = wake_pipe {
+                    wp.notify();
+                }
+            }
+            reply
         };
         if let Ok(bytes) = forum_ctl::encode(&reply) {
             let _ = forum_ctl::write_frame(&mut s, &bytes);
@@ -1059,7 +1162,7 @@ fn serve_forum_ctl(
 /// Reaching it is the capability (Portcullis mounts the directory only into a
 /// jail holding `display-settings`). Each request has 5 s to arrive, so a stuck
 /// client cannot hold the core.
-fn spawn_settings_server(core: Core) {
+fn spawn_settings_server(core: Core, wake_pipe: Option<Arc<WakePipe>>) {
     use std::os::unix::net::UnixListener;
     let path = forum_ctl::display_settings_socket_path();
     let _ = std::fs::remove_file(&path);
@@ -1087,7 +1190,13 @@ fn spawn_settings_server(core: Core) {
             let reply = if forum_ctl::settings_intent(&intent) {
                 let mut g = core.lock().unwrap_or_else(|p| p.into_inner());
                 let (wm, conn) = { let c = &mut *g; (&mut c.0, &mut c.1) };
-                forum_wm::control::handle_intent(wm, conn, intent)
+                let reply = forum_wm::control::handle_intent(wm, conn, intent);
+                if conn.conn.has_pending_events() {
+                    if let Some(ref wp) = wake_pipe {
+                        wp.notify();
+                    }
+                }
+                reply
             } else {
                 forum_ctl::Reply::Err { message: "not a settings request".into() }
             };

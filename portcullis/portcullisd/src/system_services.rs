@@ -1376,6 +1376,47 @@ mod tests {
     }
 
     #[test]
+    fn shipped_power_manifests_pass_the_shipped_policy() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let policy: jaild_policy::Policy =
+            toml::from_str(&fs::read_to_string(root.join("etc/jaild.policy.toml")).unwrap()).unwrap();
+        let devfs = fs::read_to_string(root.join("etc/atrium.devfs.rules")).unwrap();
+        assert!(devfs.contains("[atrium_ostiarius=35]"));
+        assert!(devfs.contains("backlight*"));
+
+        let pin35 = policy.devfs_rulesets.pin(35).expect("ruleset 35 pinned in jaild.policy.toml");
+        assert_eq!((pin35.jail_name.as_str(), pin35.uid), ("atrium-ostiarius", 50093));
+
+        let ostiarius = ServiceManifest::load(&root.join("portcullis/ostiarius/etc/services.d/45-atrium-ostiarius.toml")).unwrap();
+        let ost_req = ostiarius.to_create_request().unwrap();
+        jaild::validator::validate_create(&ost_req, &policy).unwrap();
+        assert_eq!(ost_req.devfs_ruleset, 35);
+
+        let mod_out = load_dir(&root.join("moderamen/etc/services.d")).unwrap();
+        let mod_m = mod_out.manifests.iter().find(|m| m.name == "atrium-moderamend").unwrap();
+        let mod_req = mod_m.to_create_request().unwrap();
+        jaild::validator::validate_create(&mod_req, &policy).unwrap();
+        assert!(mod_req.mounts.iter().any(|mnt| mnt.source == "/var/run/atrium/moderamen-power"
+            && matches!(mnt.kind, jaild::protocol::MountKind::RwNullfs)));
+        assert!(mod_req.mounts.iter().any(|mnt| mnt.source == "/atrium/sockets/ostiarius"
+            && matches!(mnt.kind, jaild::protocol::MountKind::RoNullfs)));
+        assert!(mod_m.sockets.iter().any(|s| s.path == "/var/run/atrium/moderamen-power/moderamend-power.sock"
+            && s.owner == 65059 && s.group == 65059 && s.mode_bits() == Some(0o666)));
+
+        let session_out = load_dir(&root.join("portcullis/ostiarius/etc/session.d")).unwrap();
+        for id in ["org.atrium.forum-bar", "org.atrium.forum-wm", "org.atrium.vestibulum"] {
+            let sm = session_out.manifests.iter().find(|m| m.app_id.as_deref() == Some(id)).unwrap();
+            let req = sm.to_create_request().unwrap();
+            jaild::validator::validate_create(&req, &policy).unwrap();
+            assert!(
+                req.mounts.iter().any(|mnt| mnt.source == "/var/run/atrium/moderamen-power"
+                    && matches!(mnt.kind, jaild::protocol::MountKind::RoNullfs)),
+                "{id} must ro-mount /var/run/atrium/moderamen-power"
+            );
+        }
+    }
+
+    #[test]
     fn load_dir_missing_is_ok() {
         let dir = tempdir().unwrap();
         let nonexistent = dir.path().join("not-here");

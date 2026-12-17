@@ -35,6 +35,8 @@
 #include <sys/sockio.h>
 #include <sys/sysctl.h>
 #include <sys/counter.h>
+#include <sys/eventhandler.h>
+#include <sys/power.h>
 
 #include <net/if.h>
 #include <net/if_var.h>
@@ -131,6 +133,7 @@ struct aura_wlan {
 	struct ifmedia	media;
 	struct aura_node node[AURA_NCHAN];
 	bool		dying;
+	bool		suspended;
 	counter_u64_t	drops[AURA_NDROP];
 	counter_u64_t	rx_ok, tx_ok;
 	struct sysctl_ctx_list sctx;
@@ -141,6 +144,8 @@ static LIST_HEAD(, aura_wlan) aura_radios = LIST_HEAD_INITIALIZER(aura_radios);
 static struct mtx aura_list_mtx;
 MTX_SYSINIT(aura_list, &aura_list_mtx, "aura radios", MTX_DEF);
 static struct unrhdr *aura_units;
+static eventhandler_tag aura_suspend_tag;
+static eventhandler_tag aura_resume_tag;
 
 SYSCTL_NODE(_net, OID_AUTO, aura, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
     "Aura Wi-Fi");
@@ -464,6 +469,12 @@ aura_transmit(if_t ifp, struct mbuf *m)
 	}
 	m_copydata(m, 0, ETHER_HDR_LEN, (caddr_t)&eh);
 	AURA_LOCK(w);
+	if (w->dying || w->suspended) {
+		AURA_UNLOCK(w);
+		m_freem(m);
+		if_inc_counter(ifp, IFCOUNTER_OQDROPS, 1);
+		return (ENETDOWN);
+	}
 	code = aura_rs_tx_hdr(w->rs, eh.ether_dhost, eh.ether_shost,
 	    ntohs(eh.ether_type), 0, &tx);
 	AURA_UNLOCK(w);
@@ -830,12 +841,50 @@ aura_wlan_detach(struct aura_wlan *w)
 	free(w, M_AURA);
 }
 
+static void
+aura_power_suspend(void *arg __unused, enum power_stype stype __unused)
+{
+	struct aura_wlan *w;
+
+	mtx_lock(&aura_list_mtx);
+	LIST_FOREACH(w, &aura_radios, link) {
+		AURA_LOCK(w);
+		w->suspended = true;
+		AURA_UNLOCK(w);
+	}
+	mtx_unlock(&aura_list_mtx);
+}
+
+static void
+aura_power_resume(void *arg __unused, enum power_stype stype __unused)
+{
+	struct aura_wlan *w;
+	int i;
+
+	mtx_lock(&aura_list_mtx);
+	LIST_FOREACH(w, &aura_radios, link) {
+		AURA_LOCK(w);
+		w->suspended = false;
+		for (i = 0; i < AURA_NCHAN; i++) {
+			wakeup(&w->node[i]);
+			selwakeuppri(&w->node[i].sel, PZERO);
+			KNOTE_LOCKED(&w->node[i].sel.si_note, 0);
+		}
+		AURA_UNLOCK(w);
+	}
+	mtx_unlock(&aura_list_mtx);
+}
+
 static int
 aura_wlan_modevent(module_t mod, int type, void *data)
 {
 	switch (type) {
 	case MOD_LOAD:
 		aura_units = new_unrhdr(0, 255, NULL);
+		aura_suspend_tag = EVENTHANDLER_REGISTER(power_suspend,
+		    aura_power_suspend, NULL, EVENTHANDLER_PRI_ANY);
+		aura_resume_tag = EVENTHANDLER_REGISTER(power_resume,
+		    aura_power_resume, NULL, EVENTHANDLER_PRI_ANY);
 		return (0);
 	case MOD_UNLOAD:
 		mtx_lock(&aura_list_mtx);
@@ -844,6 +893,14 @@ aura_wlan_modevent(module_t mod, int type, void *data)
 			return (EBUSY);
 		}
 		mtx_unlock(&aura_list_mtx);
+		if (aura_suspend_tag != NULL) {
+			EVENTHANDLER_DEREGISTER(power_suspend, aura_suspend_tag);
+			aura_suspend_tag = NULL;
+		}
+		if (aura_resume_tag != NULL) {
+			EVENTHANDLER_DEREGISTER(power_resume, aura_resume_tag);
+			aura_resume_tag = NULL;
+		}
 		delete_unrhdr(aura_units);
 		return (0);
 	default:

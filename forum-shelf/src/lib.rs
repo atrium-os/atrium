@@ -523,6 +523,31 @@ impl Shelf {
             .filter(move |t| active && t.shown_at.is_some())
     }
 
+    /// Milliseconds until the earliest visible toast expires or a snoozed
+    /// reminder is due to re-appear, or `None` when nothing timed is pending.
+    pub fn next_wake_ms(&self, now_ms: f64) -> Option<f64> {
+        if !now_ms.is_finite() {
+            return None;
+        }
+        let mut earliest: Option<f64> = None;
+        let mut consider = |due_ms: f64| {
+            let left = (due_ms - now_ms).max(0.0);
+            earliest = Some(earliest.map_or(left, |cur| cur.min(left)));
+        };
+        for t in &self.toasts {
+            let Some(at) = t.shown_at else { continue };
+            match t.n.urgency {
+                urgency::LOW => consider(at + LOW_MS),
+                urgency::HIGH => {}
+                _ => consider(at + NORMAL_MS),
+            }
+        }
+        for sr in &self.snoozed_queue {
+            consider(sr.wake_at_ms);
+        }
+        earliest
+    }
+
     /// Presentation-ready toasts applying authoritative seat visibility and
     /// lock-screen redaction:
     /// - `Unavailable` / `OtherUser`: empty (nothing shown).
@@ -1285,6 +1310,40 @@ mod w19_tests {
         assert_eq!(s.toasts.len(), 1, "refused NaN snooze keeps active reminder intact");
         assert!(!s.tick(f64::NAN));
         assert!(s.tick_snoozed(f64::NAN).is_empty());
+    }
+
+    #[test]
+    fn next_wake_ms_tracks_toasts_and_snoozed() {
+        let make_notif = |id: u64, app: &str, urg: u8| Notification {
+            id,
+            uid: 1000,
+            at_ms: 0,
+            app: app.into(),
+            user: "alice".into(),
+            persona: None,
+            urgency: urg,
+            title: format!("t{id}"),
+            body: String::new(),
+            actions: vec![],
+        };
+        let mut s = Shelf::new("alice");
+        s.set_seat_state(SeatState::ActiveUnlocked);
+        assert_eq!(s.next_wake_ms(1000.0), None);
+
+        s.posted(make_notif(1, "org.atrium.mail", urgency::HIGH), 1000.0);
+        assert_eq!(s.next_wake_ms(1000.0), None, "high urgency stays until dismissed");
+
+        s.posted(make_notif(2, "org.atrium.mail", urgency::LOW), 1000.0);
+        assert_eq!(s.next_wake_ms(1500.0), Some(LOW_MS - 500.0));
+
+        let rem = make_notif(99, CALENDAR_APP_ID, urgency::NORMAL);
+        s.posted_reminder(rem, 1000.0);
+        let outcome = s.snooze_reminder(99, 60, 1000.0);
+        assert!(matches!(outcome, SnoozeOutcome::Snoozed { .. }));
+        assert_eq!(s.next_wake_ms(1500.0), Some(LOW_MS - 500.0));
+
+        s.dismiss(2, 1600.0);
+        assert_eq!(s.next_wake_ms(1600.0), Some(59_400.0));
     }
 }
 

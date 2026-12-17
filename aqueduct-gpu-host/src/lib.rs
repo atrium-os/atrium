@@ -74,6 +74,7 @@ pub mod broker;
 pub use carillon_transport as carillon;
 pub mod certify;
 pub mod cost_model;
+pub mod energy_surface;
 pub mod frame_resources;
 pub mod hotswap;
 pub mod router;
@@ -103,6 +104,11 @@ pub use cost_model::{
     exec_cost, ir_instruction_mix, shader_cost, spirv_instruction_mix, CalibrationProfile,
     CostMode, CostModelBackend, DeviceProfile, FrameLedger, OpKind, ScanoutDomain, ShaderCost,
     Topology,
+};
+pub use energy_surface::{
+    cpu_profile_from_probe, detect_cpu_profile, detect_device_profile, device_profile_from_probe,
+    gpu_power_model_from_probe, gpu_state_from_telemetry, route_mode_from_power_policy,
+    EnergySnapshot, EnergySurface, GpuTelemetryCaps, SysctlEnergySurface,
 };
 pub use router::{
     route, Cost, CpuProfile, FrameRouter, FrameWork, GpuPowerModel, GpuPowerState,

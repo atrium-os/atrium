@@ -961,6 +961,83 @@ impl Store {
         }
     }
 
+    /// Time until the next reminder trigger, snooze expiry, settlement
+    /// graduation, or series occurrence check; `None` if no reminders or
+    /// series rules are active.
+    pub fn next_reminder_wait(&self, now: DateTime<Utc>) -> Option<std::time::Duration> {
+        if self.state.reminders.is_empty() && self.state.series_reminders.is_empty() {
+            return None;
+        }
+        let stamp = now.timestamp();
+        let blocked = self.uncertain_reminders();
+        let can_evaluate = self.device_available || self.has_pinned_zone();
+        let mut earliest: Option<i64> = None;
+        let mut consider = |ts: i64| {
+            earliest = Some(earliest.map_or(ts, |cur| cur.min(ts)));
+        };
+
+        for alarm in &self.state.reminders {
+            if is_settled_alarm(alarm, stamp) {
+                return Some(std::time::Duration::ZERO);
+            }
+            let Some(t) = alarm.trigger else { continue };
+            if blocked.contains(&alarm.slot.event) || !can_evaluate {
+                continue;
+            }
+            if alarm.received.is_none() {
+                consider(t.due);
+            } else if let Some(wake_at) = alarm.snooze_until {
+                consider(wake_at);
+            } else {
+                consider(t.end);
+            }
+        }
+
+        if !self.state.series_reminders.is_empty() && can_evaluate {
+            let zone = Some(self.viewing_zone());
+            for rule in &self.state.series_reminders {
+                if blocked.contains(&rule.series) {
+                    continue;
+                }
+                let Some(master) = self
+                    .state
+                    .entries
+                    .iter()
+                    .find(|e| e.id == rule.series && e.kind == Kind::Weekly)
+                else {
+                    continue;
+                };
+                for orig in candidate_series_slots(rule, master, &self.state.entries, now) {
+                    let slot = Slot {
+                        event: master.id,
+                        original: Some(orig),
+                    };
+                    let Some(row) = slot.row(&self.state.entries) else {
+                        continue;
+                    };
+                    if blocked.contains(&row.id) || (row.zone.is_none() && zone.is_none()) {
+                        continue;
+                    }
+                    let Some(t) = trigger(&row, zone) else {
+                        continue;
+                    };
+                    if rule.fired_through_due.is_some_and(|ft| t.due <= ft) {
+                        continue;
+                    }
+                    let already_present = self.state.reminders.iter().any(|a| a.slot == slot)
+                        || self.state.receipts.iter().any(|r| r.slot == slot);
+                    if !already_present {
+                        consider(t.due);
+                    }
+                }
+                // Re-scan series rules periodically even when the next occurrence is > 1 day away.
+                consider(stamp.saturating_add(12 * 3600));
+            }
+        }
+
+        earliest.map(|ts| std::time::Duration::from_secs(ts.saturating_sub(stamp).max(0) as u64))
+    }
+
     pub(super) fn muted_series_slots(&self) -> Vec<Slot> {
         self.state
             .series_reminders
@@ -1035,6 +1112,38 @@ mod w19_tests {
         );
         assert_eq!(next_reminder_revision(u64::MAX), None);
         assert_eq!(next_reminder_revision(41), Some(42));
+    }
+
+    #[test]
+    fn next_reminder_wait_tracks_idle_future_and_due() {
+        let dir = std::env::temp_dir().join(format!("fastid-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t0 = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mut store = Store::open(&dir).unwrap();
+        store.device_available = true;
+        assert_eq!(store.next_reminder_wait(t0), None);
+
+        store.state.reminders.push(Alarm {
+            slot: Slot { event: Uuid::new_v4(), original: None },
+            revision: 1,
+            trigger: Some(Trigger {
+                due: t0.timestamp() + 45,
+                end: t0.timestamp() + 300,
+                organizer_revision: None,
+            }),
+            received: None,
+            snooze_until: None,
+            snooze_count: 0,
+            last_fired_due: None,
+            from_series: false,
+        });
+        assert_eq!(store.next_reminder_wait(t0), Some(std::time::Duration::from_secs(45)));
+        assert_eq!(
+            store.next_reminder_wait(DateTime::from_timestamp(t0.timestamp() + 50, 0).unwrap()),
+            Some(std::time::Duration::ZERO)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -371,31 +371,28 @@ fn main() -> std::io::Result<()> {
 
     /* ── Damage-driven present (task #25) ────────────────────────────
      * Recompose + flip only when a producer signalled `redraw`; otherwise
-     * block. The display engine scans out the VRAM BOs on its own, so a
-     * static screen needs no frescod work. Bursts of damage between frame
-     * boundaries coalesce into one render (last_gen jumps ahead), capping
-     * present rate at the fastest monitor's refresh. IDLE_HEARTBEAT
-     * re-renders as a safety net against any damage source not wired to
-     * `redraw`.
+     * block indefinitely. The display engine scans out the VRAM BOs on its
+     * own, and unconditional periodic flips keep the GPU's submit-inactivity
+     * timer (`SI_SUBMIT_INACTIVITY_MS`) from reaching GfxOff. Bursts of
+     * damage between frame boundaries coalesce into one render (last_gen
+     * jumps ahead), capping present rate at the fastest monitor's refresh.
+     * `FRESCOD_IDLE_HEARTBEAT_MS` can optionally re-enable a diagnostic
+     * periodic heartbeat.
      *
      * Each head is paced on its own: a frame goes to every head whose last
      * flip has landed; a head still showing its previous flip (a slower
      * monitor) is marked stale and gets the newest desktop frame as soon
      * as it lands, without a re-render. */
-    const IDLE_HEARTBEAT: Duration = Duration::from_secs(1);
+    let base_heartbeat = idle_heartbeat_from_env();
     /* How often to look whether a window's GPU raster has landed. */
     const RASTER_POLL: Duration = Duration::from_millis(2);
     /* How often to look at stale heads while idle. */
     const STALE_POLL: Duration = Duration::from_millis(2);
-    /* The heartbeat is a SAFETY NET, and it must never become the
-     * workload: on a slow renderer (lavapipe in a VM renders a frame
-     * in whole seconds) a fixed 1 s heartbeat re-renders back-to-back
-     * forever — a treadmill that pegged every vCPU and starved sshd.
-     * Scale the interval to the measured render cost so idle overhead
-     * is bounded (~1/8 of one core worst-case); fast hardware keeps
-     * the 1 s beat. */
+    /* When diagnostic `FRESCOD_IDLE_HEARTBEAT_MS` is enabled on a slow
+     * renderer, scale the interval to measured render cost so idle
+     * overhead stays bounded (~1/8 of one core worst-case). */
     const HEARTBEAT_COST_FACTOR: u32 = 8;
-    let mut heartbeat = IDLE_HEARTBEAT;
+    let mut heartbeat = base_heartbeat;
     let mut slow_render_warned = false;
     let mut last_gen: u64 = 0;
     let mut next_compose_seq: u64 = 1;
@@ -406,12 +403,12 @@ fn main() -> std::io::Result<()> {
     let mut viewer_output: Option<(u32, u32, u32)> = None;
     let mut desk_remote: Option<(u32, u32, u32)> = None;
     let mut desk_reapply = false;
-    /* Force the first present immediately (heartbeat treated as already due). */
-    let mut last_render = Instant::now()
-        .checked_sub(IDLE_HEARTBEAT)
-        .unwrap_or_else(Instant::now);
+    /* Frame 0 renders immediately because `RedrawSignal::new()` starts at 1
+     * while `last_gen = 0`. */
+    let mut last_render = Instant::now();
     let mut last_present_ns = 0u64;
     let mut was_blanked = false;
+    let mut handled_resume_gen = game_mode::resume_generation();
     let island_idle = island_idle_timeout();
     loop {
         let next_island = socket_server::retire_idle_islands(&comp, island_idle);
@@ -737,7 +734,7 @@ fn main() -> std::io::Result<()> {
         let strip_end_due = strip_until.is_some_and(|t| t <= Instant::now());
         for h in &mut heads { h.observe_guard_flip(&comp); }
         let cur = redraw.current();
-        let heartbeat_due = last_render.elapsed() >= heartbeat;
+        let heartbeat_due = heartbeat.is_some_and(|hb| last_render.elapsed() >= hb);
         /* Video (fresco-video.md §4): the next queued frame's time, and with
          * variable refresh, when slow content must go up again so each
          * frame lasts a whole number of refreshes. */
@@ -762,16 +759,58 @@ fn main() -> std::io::Result<()> {
         }
         let blanked_now = game_mode::should_blank();
         let blank_toggled = blanked_now != was_blanked;
+        let cur_resume_gen = game_mode::resume_generation();
+        let resume_due = cur_resume_gen != handled_resume_gen;
+        if resume_due {
+            handled_resume_gen = cur_resume_gen;
+        }
+        let mut sleep_on_off = false;
         if blank_toggled {
             was_blanked = blanked_now;
             eprintln!("frescod: display idle blanking {}", if blanked_now { "ACTIVE" } else { "cleared" });
+            if blanked_now && multi && !heads.is_empty() {
+                match heads::power_off(&dpy, &mut heads) {
+                    Ok(true) => {
+                        eprintln!("frescod: display outputs powered off (COMMIT_OFF)");
+                        last_gen = cur;
+                        sleep_on_off = true;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("frescod: COMMIT_OFF failed ({e}); falling back to blank frame");
+                    }
+                }
+            }
         }
-        if cur == last_gen && !blank_toggled && !heartbeat_due && !reset_due && !video_due && !strip_end_due && !raster_due && !warm_due {
+        if (blank_toggled || resume_due) && !blanked_now && multi && heads.iter().any(|h| h.powered_off) {
+            match heads::power_on(&dpy, &mut heads, renderer.can_hdr()) {
+                Ok(true) => {
+                    eprintln!("frescod: display outputs re-lit after wake");
+                }
+                Ok(false) => {
+                    hotplug_pending = true;
+                }
+                Err(e) => {
+                    eprintln!("frescod: wake re-modeset error ({e}); scheduling reconfigure");
+                    for h in &mut heads {
+                        h.powered_off = false;
+                    }
+                    hotplug_pending = true;
+                }
+            }
+        }
+        if blanked_now && (!blank_toggled || sleep_on_off) && !reset_due {
+            /* Already blanked or powered off via COMMIT_OFF: absorb
+             * background client damage so we do not upload black frames or
+             * wake scanout while off. */
+            last_gen = cur;
+        }
+        if cur == last_gen && (!blank_toggled || sleep_on_off) && !resume_due && !heartbeat_due && !reset_due && !video_due && !strip_end_due && !raster_due && !warm_due {
             /* Heads that missed the newest frame get it once they land. */
             let mut stale = false;
             if multi {
                 let spanned = |h: &heads::Head<'_>| span.as_ref().is_some_and(|s| s.is_member(h.identity));
-                for h in heads.iter_mut().filter(|h| h.present && h.stale && !spanned(h)) {
+                for h in heads.iter_mut().filter(|h| h.present && !h.powered_off && h.stale && !spanned(h)) {
                     if h.landed() {
                         present_head(&dpy, h, None, &mut framebuffer, dw, frame_deadline_ns, &hdr_enc)?;
                     } else {
@@ -779,9 +818,15 @@ fn main() -> std::io::Result<()> {
                     }
                 }
                 /* The span's members catch up together, once all landed. */
-                let group = span.as_ref().map(|s| s.active_heads(&heads)).unwrap_or_default();
-                if group.iter().any(|&k| heads[k].stale) {
-                    if group.iter().all(|&k| heads[k].landed()) {
+                let group: Vec<usize> = span
+            .as_ref()
+            .map(|s| s.active_heads(&heads))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&k| !heads[k].powered_off)
+            .collect();
+                if group.iter().any(|&k| heads[k].stale && !heads[k].powered_off) {
+                    if group.iter().all(|&k| heads[k].landed() || heads[k].powered_off) {
                         present_span(&dpy, &mut heads, &group, last_direct.as_ref(), &mut framebuffer, dw, frame_deadline_ns, &hdr_enc)?;
                     } else {
                         stale = true;
@@ -789,42 +834,46 @@ fn main() -> std::io::Result<()> {
                 }
             }
             /* Nothing changed since the last present — sleep until the
-             * next damage signal, or until the heartbeat comes due,
-             * consuming no CPU meanwhile. The bounded wait is the safety
-             * net: even a damage source not wired to `redraw` refreshes
-             * within `heartbeat`. */
-            let mut until_beat =
-                heartbeat.saturating_sub(last_render.elapsed());
+             * next damage signal or explicit deadline, consuming no CPU
+             * or GPU work meanwhile. */
+            let mut until_beat: Option<Duration> =
+                heartbeat.map(|hb| hb.saturating_sub(last_render.elapsed()));
+            let clamp_wait = |cur_wait: &mut Option<Duration>, cand: Duration| {
+                *cur_wait = Some(match *cur_wait {
+                    Some(prev) => prev.min(cand),
+                    None => cand,
+                });
+            };
             let now = Instant::now();
             for t in [gpu_back_at, recheck_at, span_recheck, strip_until, hotplug_pending.then(|| tracker.settles_at()).flatten()]
                 .into_iter()
                 .flatten()
             {
-                until_beat = until_beat.min(t.saturating_duration_since(now));
+                clamp_wait(&mut until_beat, t.saturating_duration_since(now));
             }
             if stale {
-                until_beat = until_beat.min(STALE_POLL);
+                clamp_wait(&mut until_beat, STALE_POLL);
             }
             if let Some(t) = video_at {
-                until_beat = until_beat.min(Duration::from_nanos(t.saturating_sub(now_ns)));
+                clamp_wait(&mut until_beat, Duration::from_nanos(t.saturating_sub(now_ns)));
             }
             if renderer.rasters_pending() {
-                until_beat = until_beat.min(RASTER_POLL);
+                clamp_wait(&mut until_beat, RASTER_POLL);
             }
             if warming {
-                until_beat = until_beat.min(sprites::WARM_POLL.saturating_sub(last_render.elapsed()));
+                clamp_wait(&mut until_beat, sprites::WARM_POLL.saturating_sub(last_render.elapsed()));
             }
             /* Video frames on screen once the flip carrying them lands. */
             if video::VIDEOS.awaiting() {
-                match heads.iter().filter(|h| h.present).max_by_key(|h| h.mode.refresh_mhz) {
-                    Some(lead) if !lead.landed() => until_beat = until_beat.min(STALE_POLL),
+                match heads.iter().filter(|h| h.present && !h.powered_off).max_by_key(|h| h.mode.refresh_mhz) {
+                    Some(lead) if !lead.landed() => clamp_wait(&mut until_beat, STALE_POLL),
                     _ => video::VIDEOS.landed(video::monotonic_ns(), &comp),
                 }
             }
-            if heads.iter().any(|h| !h.guard_frames.is_empty()) { until_beat = until_beat.min(STALE_POLL); }
-            if let Some(left) = next_island { until_beat = until_beat.min(left); }
-            if let Some(left) = game_mode::next_wake() { until_beat = until_beat.min(left); }
-            redraw.wait_past(last_gen, until_beat);
+            if heads.iter().any(|h| !h.powered_off && !h.guard_frames.is_empty()) { clamp_wait(&mut until_beat, STALE_POLL); }
+            if let Some(left) = next_island { clamp_wait(&mut until_beat, left); }
+            if let Some(left) = game_mode::next_wake() { clamp_wait(&mut until_beat, left); }
+            redraw.wait_past_opt(last_gen, until_beat);
             continue;
         }
 
@@ -832,7 +881,7 @@ fn main() -> std::io::Result<()> {
          * before this one starts, both because its flip released the buffer
          * we are about to fill and because nothing presents faster than its
          * refresh. Damage that lands meanwhile coalesces into this frame. */
-        let flips = |h: &heads::Head<'_>| h.present && span.as_ref().is_none_or(|s| !s.is_member(h.identity) || s.active(h.identity));
+        let flips = |h: &heads::Head<'_>| h.present && !h.powered_off && span.as_ref().is_none_or(|s| !s.is_member(h.identity) || s.active(h.identity));
         if let Some(lead) = heads.iter().filter(|h| flips(h)).max_by_key(|h| h.mode.refresh_mhz) {
             if let Err(e) = lead.flip_done.wait(lead.frame, flip_timeout_ms()) {
                 /* The reset may have taken the last flip's copy with it; the
@@ -884,7 +933,7 @@ fn main() -> std::io::Result<()> {
         if reset_due {
             heads.iter_mut().for_each(|h| h.direct.clear());
         }
-        let compose = last_direct.is_none() || heads.iter().any(|h| h.present && !spanned(h));
+        let compose = last_direct.is_none() || heads.iter().any(|h| h.present && !h.powered_off && !spanned(h));
         let mut guards_in_frame = Vec::new();
         let mut this_compose_seq = None;
         if compose {
@@ -921,7 +970,7 @@ fn main() -> std::io::Result<()> {
         // is busy. Keep receipts only for heads that accepted this drawing.
         let previous: Vec<_> = heads.iter().map(|h| h.frame).collect();
         last_present_ns = video::monotonic_ns();
-        for h in heads.iter_mut().filter(|h| h.present && !spanned(h)) {
+        for h in heads.iter_mut().filter(|h| h.present && !h.powered_off && !spanned(h)) {
             if !h.landed() {
                 if !reset_due {
                     h.stale = true;
@@ -935,7 +984,13 @@ fn main() -> std::io::Result<()> {
         /* A span's members flip together: one commit, once every one of
          * them has landed its last frame (they share one clock, so they
          * land together). Members out of the span's flips are left be. */
-        let group = span.as_ref().map(|s| s.active_heads(&heads)).unwrap_or_default();
+        let group: Vec<usize> = span
+            .as_ref()
+            .map(|s| s.active_heads(&heads))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&k| !heads[k].powered_off)
+            .collect();
         if !group.is_empty() {
             if group.iter().all(|&k| heads[k].landed()) || reset_due {
                 for &k in &group {
@@ -984,13 +1039,16 @@ fn main() -> std::io::Result<()> {
                 last_direct.is_some(),
             );
         }
-        heartbeat = IDLE_HEARTBEAT.max(cost * HEARTBEAT_COST_FACTOR);
-        if heartbeat > IDLE_HEARTBEAT && !slow_render_warned {
-            slow_render_warned = true;
-            eprintln!(
-                "frescod: slow renderer (frame took {cost:?}); \
-                 idle heartbeat backed off to {heartbeat:?}"
-            );
+        if let Some(base) = base_heartbeat {
+            let next = base.max(cost * HEARTBEAT_COST_FACTOR);
+            heartbeat = Some(next);
+            if next > base && !slow_render_warned {
+                slow_render_warned = true;
+                eprintln!(
+                    "frescod: slow renderer (frame took {cost:?}); \
+                     idle heartbeat backed off to {next:?}"
+                );
+            }
         }
 
         last_render = Instant::now();
@@ -1042,7 +1100,7 @@ fn reconfigure_heads<'a>(
         heads.iter().map(|h| outputs::Seen { output: h.output, identity: h.identity }).collect();
     let target = tracker.target(Instant::now(), &seen, &layout);
     /* The last flips must be on screen before a mode set. */
-    for h in heads.iter() {
+    for h in heads.iter().filter(|h| !h.powered_off) {
         let _ = h.flip_done.wait(h.frame, flip_timeout_ms());
     }
     let changed = heads::reconfigure(cx, heads, &target.keep, requests, wanted_mode(), remembered, can_hdr)?;
@@ -2440,6 +2498,32 @@ fn load_bundles(r: &mut HeadlessRenderer) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+pub(crate) fn parse_idle_heartbeat_ms(val: Option<&str>) -> Option<Duration> {
+    val.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+}
+
+pub(crate) fn idle_heartbeat_from_env() -> Option<Duration> {
+    parse_idle_heartbeat_ms(std::env::var("FRESCOD_IDLE_HEARTBEAT_MS").ok().as_deref())
+}
+
 pub(crate) fn io_other<E: std::fmt::Display>(e: E) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+}
+
+#[cfg(test)]
+mod idle_heartbeat_tests {
+    use super::parse_idle_heartbeat_ms;
+    use std::time::Duration;
+
+    #[test]
+    fn parse_idle_heartbeat_ms_handles_disabled_and_valid_values() {
+        assert_eq!(parse_idle_heartbeat_ms(None), None);
+        assert_eq!(parse_idle_heartbeat_ms(Some("")), None);
+        assert_eq!(parse_idle_heartbeat_ms(Some("0")), None);
+        assert_eq!(parse_idle_heartbeat_ms(Some("abc")), None);
+        assert_eq!(parse_idle_heartbeat_ms(Some("1000")), Some(Duration::from_secs(1)));
+        assert_eq!(parse_idle_heartbeat_ms(Some(" 2500 ")), Some(Duration::from_millis(2500)));
+    }
 }

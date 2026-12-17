@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -147,8 +147,146 @@ pub struct Broker {
     output_imports: Mutex<OutputImportTable<ImportedBoFd, OutputLeaseToken>>,
     subs: Mutex<Option<EventSubs>>,
     next_handle: std::sync::atomic::AtomicU32,
+    /// Shared client hang-up watcher (one event-driven `poll(2)` thread instead of one 1 Hz thread per client).
+    hup: Arc<HupWatcher>,
     /// The link to fenestrad (split_fenestra.rs).
     fen: Mutex<fenestra::Link>,
+}
+
+enum HupCmd {
+    Add {
+        client_id: u8,
+        hangup: UnixStream,
+        renderer: Arc<Renderer>,
+    },
+    Remove {
+        client_id: u8,
+    },
+}
+
+struct HupWatcher {
+    tx: mpsc::Sender<HupCmd>,
+    wake_w: OwnedFd,
+}
+
+impl HupWatcher {
+    fn spawn() -> io::Result<Arc<Self>> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for fd in fds {
+            // SAFETY: `fd` is a newly created pipe descriptor owned by this function.
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+                let sflags = libc::fcntl(fd, libc::F_GETFL);
+                if sflags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, sflags | libc::O_NONBLOCK);
+                }
+            }
+        }
+        // SAFETY: `fds[0]` and `fds[1]` are valid open pipe descriptors from `pipe(2)`.
+        let wake_r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: `fds[1]` is a valid open pipe descriptor distinct from `fds[0]`.
+        let wake_w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("frescod-split-hup".into())
+            .spawn(move || Self::run(wake_r, rx))?;
+        Ok(Arc::new(Self { tx, wake_w }))
+    }
+
+    fn notify(&self) {
+        let b = [1u8; 1];
+        // SAFETY: `self.wake_w` is a valid non-blocking pipe write fd and `b` points to 1 byte.
+        let _ = unsafe { libc::write(self.wake_w.as_raw_fd(), b.as_ptr().cast(), 1) };
+    }
+
+    fn watch(&self, client_id: u8, hangup: UnixStream, renderer: Arc<Renderer>) {
+        if self.tx.send(HupCmd::Add { client_id, hangup, renderer }).is_ok() {
+            self.notify();
+        }
+    }
+
+    fn remove(&self, client_id: u8) {
+        if self.tx.send(HupCmd::Remove { client_id }).is_ok() {
+            self.notify();
+        }
+    }
+
+    fn drain_wake(wake_r: &OwnedFd) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `wake_r` is a valid non-blocking pipe read fd and `buf` holds 64 bytes.
+            let n = unsafe { libc::read(wake_r.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    fn run(wake_r: OwnedFd, rx: mpsc::Receiver<HupCmd>) {
+        let mut entries: Vec<(u8, UnixStream, Arc<Renderer>)> = Vec::new();
+        loop {
+            Self::drain_wake(&wake_r);
+            loop {
+                match rx.try_recv() {
+                    Ok(HupCmd::Add { client_id, hangup, renderer }) => {
+                        entries.retain(|(id, _, _)| *id != client_id);
+                        entries.push((client_id, hangup, renderer));
+                    }
+                    Ok(HupCmd::Remove { client_id }) => {
+                        entries.retain(|(id, _, _)| *id != client_id);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+            entries.retain(|(_, _, r)| !r.gone.load(Ordering::Relaxed));
+
+            let mut pollfds = Vec::with_capacity(1 + entries.len());
+            pollfds.push(libc::pollfd {
+                fd: wake_r.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for (_, stream, _) in &entries {
+                pollfds.push(libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: 0,
+                    revents: 0,
+                });
+            }
+            let nfds = libc::nfds_t::try_from(pollfds.len()).unwrap_or(libc::nfds_t::MAX);
+            // SAFETY: `pollfds` points to `nfds` valid open `pollfd` entries owned exclusively by this thread.
+            let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+
+            for i in (0..entries.len()).rev() {
+                if (pollfds[1 + i].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    let (client_id, _, renderer) = entries.swap_remove(i);
+                    log::info!("frescod: client {client_id}: hung up; retiring its renderer");
+                    renderer.chan.shutdown();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HupWatcher {
+    fn drop(&mut self) {
+        self.notify();
+    }
 }
 
 /// Most connections one chrome peer may open at once.
@@ -214,6 +352,10 @@ impl Broker {
                 Launch::Portcullisd { app }
             }
         };
+        let Ok(hup) = HupWatcher::spawn() else {
+            eprintln!("frescod: WARNING: split mode disabled: failed to spawn hang-up watcher");
+            return None;
+        };
         Some(Arc::new(Broker {
             comp,
             redraw,
@@ -229,6 +371,7 @@ impl Broker {
             output_imports: Mutex::new(OutputImportTable::with_deferred_unbind()),
             subs: Mutex::new(None),
             next_handle: std::sync::atomic::AtomicU32::new(1),
+            hup,
             fen: Mutex::new(fenestra::Link::default()),
         }))
     }
@@ -661,23 +804,8 @@ impl Broker {
             })?;
         }
 
-        // Its client's hang-up.
-        {
-            let r = r.clone();
-            std::thread::Builder::new().name(format!("frescod-split-hup-{client_id}")).spawn(move || {
-                let mut p = libc::pollfd { fd: hangup.as_raw_fd(), events: 0, revents: 0 };
-                while !r.gone.load(std::sync::atomic::Ordering::Relaxed) {
-                    // SAFETY: one pollfd, ours, for the duration of the call.
-                    let n = unsafe { libc::poll(&mut p, 1, 1000) };
-                    if n > 0 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-                        log::info!("frescod: client {client_id}: hung up; retiring its renderer");
-                        r.chan.shutdown();
-                        break;
-                    }
-                }
-                drop(hangup);
-            })?;
-        }
+        // Watch the client's hang-up on the shared event-driven HupWatcher thread.
+        self.hup.watch(client_id, hangup, r.clone());
 
         // Its records.
         std::thread::Builder::new().name(format!("frescod-split-{client_id}")).spawn(move || {
@@ -770,9 +898,19 @@ impl Broker {
                 wins.insert(local, Win { global, slots: [a, b], told: (width, height) });
                 drop(wins);
                 // Its embed token, for the client alone (limen.md §5).
-                let token = self.comp.lock().unwrap().windows.get(&global).map(|w| w.embed_token);
+                let (token, visible) = {
+                    let c = self.comp.lock().unwrap();
+                    let w = c.windows.get(&global);
+                    (
+                        w.map(|w| w.embed_token),
+                        w.is_some_and(|w| w.effectively_visible()),
+                    )
+                };
                 if let Some(token) = token.filter(|t| *t != [0; 16]) {
                     r.tell(&Msg::EmbedToken { window: local, token }, &[])?;
+                }
+                if !visible {
+                    r.tell(&Msg::Visibility { window: local, visible: false }, &[])?;
                 }
             }
             Msg::WindowDestroy { .. } => {
@@ -1149,6 +1287,7 @@ impl Broker {
     /// The renderer is gone or misbehaved: end it and everything it had.
     fn reap(&self, r: &Arc<Renderer>, subs: &EventSubs) {
         r.gone.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.hup.remove(r.client_id);
         self.cancel_wants(r, None);
         {
             // End the channel first: the renderer exits on end-of-file and
@@ -1376,6 +1515,7 @@ fn event_record(r: &Renderer, ev: &DisplayEvent) -> Option<Msg> {
     use DisplayEvent as E;
     let (global, input) = match *ev {
         E::WindowFocusChanged { window_id, gained, cause } => return Some(Msg::Focus { window: r.local_of(window_id)?, gained, cause }),
+        E::WindowVisibilityChanged { window_id, visible } => return Some(Msg::Visibility { window: r.local_of(window_id)?, visible }),
         E::WindowCloseRequested { window_id } => return Some(Msg::CloseRequested { window: r.local_of(window_id)? }),
         E::BudgetRefused { window_id, resource: fresco_protocol::budget::RASTER_TIME, used, limit, .. } => {
             let mops = |v: u64| u32::try_from(v / 1_000_000).unwrap_or(u32::MAX);
