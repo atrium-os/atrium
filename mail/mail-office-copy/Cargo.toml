@@ -31,3 +31,6 @@ roxmltree = { version = "0.20", optional = true }
 
 [patch.crates-io]
 pathfinder_simd = { path = "../../navigator-fonts/vendor/pathfinder_simd" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

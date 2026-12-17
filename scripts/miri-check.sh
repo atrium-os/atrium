@@ -156,7 +156,7 @@ cleanup_miri_tmp() {
 }
 trap cleanup_miri_tmp EXIT
 
-gate_begin miri 289
+gate_begin miri 293
 
 if [ "$LIST_ONLY" -eq 0 ]; then
     WORK_TMP="${TMPDIR:-/tmp}/atrium-miri-check.$$"
@@ -1695,10 +1695,28 @@ run_miri_crate "pergola-document" "$REPO_ROOT/pergola-document" "" \
     --lib -- \
     w25_tests
 
-# Note: `scrinium`, `officina-convert`, and `officina-text` are verified under Kani
-# (`scripts/kani-check.sh`); transitive `pathfinder_simd` currently blocks Miri
-# compilation on the pre-1.97 `nightly` toolchain. `atrium-message-derive` (`proc-macro = true`)
-# is host-tested (`w25_tests`) since Miri and Kani do not execute proc-macro crate targets directly.
+# 290. scrinium (--test state_machine -- miri_smoke): valid_name/natural invariants, Proto/address checks, shares::parse_list bounds, and workbook grant-ring invariants.
+run_miri_crate "scrinium" "$REPO_ROOT/scrinium" "" \
+    --test state_machine -- \
+    miri_smoke
+
+# 291. officina-convert (--lib -- zip::tests::w24_tests): overflow-safe LE readers, entry compression caps, and raw_slice header bounds.
+run_miri_crate "officina-convert" "$REPO_ROOT/officina-convert" "" \
+    --lib -- \
+    zip::tests::w24_tests
+
+# 292. officina-text (--lib -- tree::tests::w24_tests): bounds-clamped Fenwick prefix, saturating Fenwick updates, and empty-tree OOB lookup safety.
+run_miri_crate "officina-text" "$REPO_ROOT/officina-text" "" \
+    --lib -- \
+    tree::tests::w24_tests
+
+# 293. mail-office-copy (--no-default-features --lib -- w26_tests): bounded page count and checked twips/pixel/RGB sizing.
+run_miri_crate "mail-office-copy" "$REPO_ROOT/mail/mail-office-copy" "" \
+    --no-default-features --lib -- \
+    w26_tests
+
+# Note: `atrium-message-derive` (`proc-macro = true`) is host-tested (`w25_tests`) since
+# Miri and Kani do not execute proc-macro crate targets directly.
 
 validate_only_seen
 if [ "$LIST_ONLY" -eq 1 ]; then

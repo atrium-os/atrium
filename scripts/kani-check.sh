@@ -131,10 +131,10 @@ SEEN_LIST=""
 
 if [ "${SKIP_VAAHANA:-0}" = "1" ] || [ -z "$VAAHANA_ROOT" ] || [ ! -f "$VAAHANA_ROOT/crates/vaahana-x86-sys/Cargo.toml" ]; then
     RUN_VAAHANA=0
-    gate_begin kani 566
+    gate_begin kani 568
 else
     RUN_VAAHANA=1
-    gate_begin kani 568
+    gate_begin kani 570
 fi
 
 WORK=""
@@ -1852,6 +1852,12 @@ run_kani_crate \
     "$ROOT/pergola-document/Cargo.toml" \
     3 \
     --lib
+
+run_kani_crate \
+    "mail-office-copy" \
+    "$ROOT/mail/mail-office-copy/Cargo.toml" \
+    3 \
+    --no-default-features --lib
 
 validate_only_seen
 if [ "$LIST_ONLY" -eq 1 ]; then
