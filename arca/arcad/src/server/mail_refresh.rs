@@ -108,4 +108,7 @@ impl State {
 impl Lease {
     pub(super) fn uses(&self, user: &str, id: ItemId) -> bool { self.owner.user == user && self.incoming == id }
     pub(super) fn belongs_to(&self, user: &str) -> bool { self.owner.user == user }
+    pub(super) fn belongs_to_persona(&self, user: &str, persona: &str) -> bool {
+        self.owner.user == user && self.owner.persona == persona
+    }
 }

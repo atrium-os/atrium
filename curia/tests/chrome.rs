@@ -1325,3 +1325,57 @@ fn app_updates_live_patch_states_comply_with_chrome_and_light_dark() {
         assert_eq!(page.status, expected_action.status_message());
     }
 }
+
+#[test]
+fn power_page_renders_persona_sleep_security_within_single_cta_budget() {
+    use curia::power::{with_power, PowerGot, PowerSnapshot};
+
+    for (w, h) in [(1280.0, 720.0), (1920.0, 1080.0)] {
+        for theme in [Semantic::LIGHT, Semantic::DARK] {
+            let label = format!("power-d2 {w}x{h} {theme:?}");
+            let (mut app, view, _) = build_app(Which::Power, (w, h));
+            with_apps(&view.apps, |a| {
+                a.crossings = Some(Ok((
+                    vec![
+                        ("work".into(), "blue".into()),
+                        ("school".into(), "green".into()),
+                    ],
+                    Vec::new(),
+                )));
+            });
+            with_power(&view.power, |p| {
+                p.apply(PowerGot::Status(Ok(PowerSnapshot {
+                    on_ac: false,
+                    battery_percent: Some(64),
+                    lock_personas_on_sleep: vec!["work".into()],
+                    ..Default::default()
+                })));
+            });
+            app.tick();
+            let tree = app.tree();
+            assert_header_zero_overlap(tree, theme, w, "Power", &label);
+            assert_atlas_budget(tree, &label);
+            assert_no_missing_unicode_ui_glyphs(tree, &label);
+            assert_no_accent_fg_fill_misuse(tree, theme, &label);
+            assert_eq!(
+                count_accent_fill_ctas(tree, theme),
+                0,
+                "{label}: Power page uses 0 accent_fill CTAs"
+            );
+
+            let all_texts = texts(tree);
+            for expected in [
+                "Persona sleep security",
+                "Work",
+                "School",
+                "Lock on sleep",
+                "Keep open",
+            ] {
+                assert!(
+                    all_texts.iter().any(|s| s == expected),
+                    "{label}: missing {expected:?} in {all_texts:?}"
+                );
+            }
+        }
+    }
+}

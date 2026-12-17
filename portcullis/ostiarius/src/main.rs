@@ -206,7 +206,7 @@ fn main() {
     if let Ok(b) = std::env::var("BROKER_SOCK") { launcher.broker_sock = b; }
     spawn_verify(launcher.broker_sock.clone());
     spawn_lock(SOCK);
-    let mut o = with_sigillum(Ostiarius::new(launcher));
+    let mut o = with_sigillum(with_arca(Ostiarius::new(launcher)));
     match o.boot() {
         Err(e) => eprintln!("ostiarius: boot (launch vestibulum): {e}"),
         // The login screen is up: idle-class services may start (fast-boot.md §6.3).
@@ -216,6 +216,15 @@ fn main() {
     if let Err(e) = ostiarius::control::serve(&mut o, SOCK, ostiarius::control::vestibulum_gate) {
         eprintln!("ostiarius: serve {SOCK}: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Arca control socket (`$ARCA_SOCKET`, default `/atrium/sockets/arca/arcad.sock`);
+/// `none` turns it off.
+fn with_arca<L: ostiarius::Launcher>(o: Ostiarius<L>) -> Ostiarius<L> {
+    match std::env::var("ARCA_SOCKET") {
+        Ok(v) if v == "none" => o,
+        v => o.with_arca(v.unwrap_or_else(|_| "/atrium/sockets/arca/arcad.sock".into())),
     }
 }
 

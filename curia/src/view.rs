@@ -285,7 +285,12 @@ impl CuriaView {
             }),
             Which::Bluetooth => with_bt(&self.bt, BtPage::refresh),
             Which::Display => with_disp(&self.disp, |d| d.wants.push(crate::display::Want::Refresh)),
-            Which::Power => with_power(&self.power, PowerPage::refresh),
+            Which::Power => {
+                with_power(&self.power, PowerPage::refresh);
+                if self.apps.get_cloned().crossings.is_none() {
+                    with_apps(&self.apps, AppsPage::refresh);
+                }
+            }
             Which::Sound => {}
             Which::GameMode => with_game_mode(&self.game_mode, GameModePage::refresh),
             Which::Devices => {
@@ -2108,8 +2113,18 @@ impl CuriaView {
     /// Power, battery, posture, idle timeout, and sleep page (`moderamend-power.sock`).
     fn power(&self, ctx: &mut Ctx, x0: f32, pw: f32, y0: f32, y_end: f32) {
         let p = self.power.get_cloned();
+        let apps_state = self.apps.get_cloned();
         let snap = p.snapshot.clone();
         let to = snap.timeouts;
+        let mut persona_rows = std::collections::BTreeMap::<String, Option<String>>::new();
+        for (name, colour) in apps_state.named() {
+            persona_rows.insert(name.clone(), Some(colour.clone()));
+        }
+        for name in &snap.lock_personas_on_sleep {
+            persona_rows.entry(name.clone()).or_insert(None);
+        }
+        let persona_list: Vec<(String, Option<String>)> =
+            persona_rows.into_iter().take(crate::power::MAX_LOCK_PERSONAS).collect();
         let t = ctx.theme;
         let mut y = y0 + em(18.0);
         text(ctx, x0, y + em(12.0), "Power", type_size::MD, Weight::Semibold, t.text_primary());
@@ -2285,6 +2300,80 @@ impl CuriaView {
                     ("Sleep when idle", ("ac_sus", &SUSPEND_PRESETS, to.ac_suspend_secs, Box::new(move |v| with_power(&pg_a4, |m| { let mut nt = m.snapshot.timeouts; nt.ac_suspend_secs = v; m.update_timeouts(nt); })))),
                 ],
             );
+
+            // Persona sleep security (Decision D2 follow-up).
+            text(ctx, 0.0, y + em(10.0), "Persona sleep security", type_size::SM, Weight::Semibold, t.text_secondary());
+            y += em(24.0);
+            let p_rows_count = persona_list.len().max(1);
+            let p_card_h = em(34.0) + row_h * p_rows_count as f32;
+            card(ctx, 0.0, y, pw, p_card_h);
+            text(
+                ctx,
+                pad,
+                y + em(18.0),
+                "Screen lock & media unmount always run. Enable a persona to close its apps and lock keys before sleep.",
+                type_size::XS,
+                Weight::Regular,
+                t.text_secondary(),
+            );
+            let mut py = y + em(30.0);
+            if persona_list.is_empty() {
+                icon(ctx, pad, py + (row_h - 16.0) / 2.0, ph::LOCK_SIMPLE, 16.0, t.text_secondary());
+                text(
+                    ctx,
+                    pad + em(26.0),
+                    py + em(20.0),
+                    "No named personas configured — add one under Personas to lock it on sleep.",
+                    type_size::SM,
+                    Weight::Regular,
+                    t.text_secondary(),
+                );
+            } else {
+                for (i, (pname, colour)) in persona_list.iter().enumerate() {
+                    if i > 0 {
+                        rect(ctx, pad, py - em(2.0), pw - 2.0 * pad, stroke::DEFAULT, t.border_default(), 0.0);
+                    }
+                    let locked = snap.lock_personas_on_sleep.iter().any(|x| x == pname);
+                    let dot_x = pad;
+                    let dot_y = py + (row_h - em(12.0)) / 2.0;
+                    if let Some([r, g, b]) = colour.as_deref().and_then(fresco_protocol::persona::rgb) {
+                        rect(
+                            ctx,
+                            dot_x,
+                            dot_y,
+                            em(12.0),
+                            em(12.0),
+                            Color::from_hex(&format!("#{r:02x}{g:02x}{b:02x}")),
+                            em(6.0),
+                        );
+                    } else {
+                        icon(ctx, dot_x, py + (row_h - 14.0) / 2.0, ph::LOCK_SIMPLE, 14.0, t.text_secondary());
+                    }
+                    let label_txt = crate::apps::persona_name(pname);
+                    let sub_txt = if locked {
+                        "Closes apps & locks Tessera/Arca keys on sleep"
+                    } else {
+                        "Apps stay open behind the lock screen"
+                    };
+                    text(ctx, pad + em(22.0), py + em(15.0), &label_txt, type_size::SM, Weight::Medium, t.text_primary());
+                    text(ctx, pad + em(22.0), py + em(31.0), sub_txt, type_size::XS, Weight::Regular, t.text_secondary());
+                    let btn_lab = if locked { "Lock on sleep" } else { "Keep open" };
+                    let bw = width(btn_lab, type_size::SM, Weight::Medium) + em(22.0);
+                    let pg_p = pg.clone();
+                    let pname_owned = pname.clone();
+                    button(
+                        ctx,
+                        pw - pad - bw,
+                        py + (row_h - em(28.0)) / 2.0,
+                        btn_lab,
+                        if locked { Look::Active } else { Look::Secondary },
+                        !p.busy,
+                        move || with_power(&pg_p, |m| m.set_persona_lock_on_sleep(&pname_owned, !locked)),
+                    );
+                    py += row_h;
+                }
+            }
+            y += p_card_h + em(14.0);
 
             // Brightness targets & immediate power actions card.
             let act_h = em(148.0);

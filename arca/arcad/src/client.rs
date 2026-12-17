@@ -194,6 +194,29 @@ impl VestibulumLink {
         }
     }
 
+    /// Lock one named persona for `user` (`V_LOCK_PERSONA`): drops its Tessera
+    /// key-group keys and evicts its Arca groups and TPM persona secret.
+    pub fn lock_persona(&self, user: &str, persona: &str) -> Result<(), ClientError> {
+        let mut w = Writer::new();
+        w.str(user);
+        w.str(persona);
+        match self.call(op::V_LOCK_PERSONA, &w.buf)?.0 {
+            status::OK => Ok(()),
+            st => Err(ClientError::Refused(st)),
+        }
+    }
+
+    /// Unlock one previously locked named persona for `user` (`V_UNLOCK_PERSONA`).
+    pub fn unlock_persona(&self, user: &str, persona: &str) -> Result<(), ClientError> {
+        let mut w = Writer::new();
+        w.str(user);
+        w.str(persona);
+        match self.call(op::V_UNLOCK_PERSONA, &w.buf)?.0 {
+            status::OK => Ok(()),
+            st => Err(ClientError::Refused(st)),
+        }
+    }
+
     /// 0 none, 1 sealed, 2 locked, 3 unlocked.
     pub fn state(&self, user: &str) -> Result<u8, ClientError> {
         let (st, b) = self.call(op::V_STATE, &Self::user_body(user))?;

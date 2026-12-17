@@ -4805,9 +4805,39 @@ fn handle_session(uid: u32, req: Request, shared: &Mutex<Tenants>) -> Response {
             launch_session_component(&component_id, &owner_name, shared),
         Request::TeardownSessionComponent { jail_name } =>
             teardown_session_component(&jail_name, shared),
-        Request::SessionEnded { user } => session_ended(&user),
+        Request::SessionEnded { user, persona } => match persona {
+            None => session_ended(&user),
+            Some(p) => persona_ended(&user, &p),
+        },
         _ => Response::Error { message: "not a session request".into() },
     }
+}
+
+fn unmount_with_retries(
+    label: &str,
+    uids: &[u32],
+    normal: impl Fn() -> Vec<String>,
+    forced: impl Fn() -> Vec<String>,
+) -> Vec<String> {
+    let mut busy = Vec::new();
+    for i in 0..20 {
+        busy = normal();
+        if busy.is_empty() {
+            break;
+        }
+        if i == 10 {
+            launch::end_processes(uids);
+        }
+        thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if !busy.is_empty() {
+        eprintln!("portcullisd: {label}: forcing unmount of: {}", busy.join("; "));
+        busy = forced();
+        if !busy.is_empty() {
+            eprintln!("portcullisd: ★ {label}: still attached after forced unmount: {}", busy.join("; "));
+        }
+    }
+    busy
 }
 
 /// `user` is logging out (E6): their app overlays are in key groups that
@@ -4837,36 +4867,52 @@ fn session_ended(user: &str) -> Response {
             }
         }
     }
-    let mut busy = Vec::new();
-    for i in 0..20 {
-        busy = portcullis_overlay::teardown_person(user);
-        if busy.is_empty() {
-            break;
-        }
-        if i == 10 {
-            launch::end_processes(&uids);
-        }
-        thread::sleep(std::time::Duration::from_millis(250));
-    }
+    let busy = unmount_with_retries(
+        &format!("{user} logging out"),
+        &uids,
+        || portcullis_overlay::teardown_person(user),
+        || portcullis_overlay::teardown_person_forced(user),
+    );
     background_run::ended(user);
-    // Something outside the person's uids still holds an overlay (a root
-    // shell's cwd, a stuck reader). Arca locks next whatever this answers,
-    // and a mounted overlay's writes are dropped once its key goes, so force
-    // the unmount now, while its flush can still land.
-    if !busy.is_empty() {
-        eprintln!("portcullisd: {user} logging out: forcing unmount of: {}", busy.join("; "));
-        busy = portcullis_overlay::teardown_person_forced(user);
-        if !busy.is_empty() {
-            eprintln!("portcullisd: ★ {user} logging out: still attached after the forced unmount, \
-                       its key goes anyway: {}", busy.join("; "));
-        }
-    }
     if busy.is_empty() {
         eprintln!("portcullisd: {user} logging out: {} app uid(s) stopped, overlays unmounted", uids.len());
         Response::Ok
     } else {
         eprintln!("portcullisd: {user} logging out: still in use: {}", busy.join("; "));
         Response::Error { message: format!("still in use: {}", busy.join("; ")) }
+    }
+}
+
+/// Quiesce one named persona of `user` (stop its apps/consoles/background supervision
+/// and unmount its overlays) before its key group locks.
+fn persona_ended(user: &str, persona: &str) -> Response {
+    if !portcullis_overlay::plain_segment(user) || portcullis_overlay::home_of(user).is_none() {
+        return Response::Error { message: format!("unknown user {user}") };
+    }
+    if !portcullis_peer::valid_person_persona(persona) {
+        return Response::Error { message: format!("invalid named persona {persona:?}") };
+    }
+    background_run::stop_persona(user, persona);
+    console::stoad_drop(user, Some(persona), false);
+    calendar::stop(user, Some(persona));
+    let uids: Vec<u32> = load_registry()
+        .persona_uids(user, persona)
+        .into_iter()
+        .map(|(u, _)| u)
+        .collect();
+    launch::end_processes(&uids);
+    let busy = unmount_with_retries(
+        &format!("{user} quiescing persona {persona}"),
+        &uids,
+        || portcullis_overlay::teardown_persona(user, persona),
+        || portcullis_overlay::teardown_persona_forced(user, persona),
+    );
+    if busy.is_empty() {
+        eprintln!("portcullisd: {user}'s {persona}: {} app uid(s) stopped, overlays unmounted", uids.len());
+        Response::Ok
+    } else {
+        eprintln!("portcullisd: {user}'s {persona}: still in use: {}", busy.join("; "));
+        Response::Error { message: format!("persona {persona} still in use: {}", busy.join("; ")) }
     }
 }
 

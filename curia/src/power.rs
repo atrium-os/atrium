@@ -16,6 +16,25 @@ pub const MAX_POWER_FRAME_BYTES: usize = 16 * 1024;
 const MAX_STR_BYTES: usize = 4096;
 const MAX_JSON_DEPTH: usize = 8;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const SUSPEND_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum named personas per user configured to lock on sleep (`moderamen::proto::MAX_LOCK_PERSONAS`).
+pub const MAX_LOCK_PERSONAS: usize = 8;
+/// Maximum persona token length (`portcullis_peer::valid_person_persona`).
+pub const MAX_PERSONA_LEN: usize = 32;
+
+/// Validate a named persona token (`1..=32` of `[a-z0-9-]`, starting with `[a-z]`,
+/// never `"personal"` or `"portal"`).
+pub fn valid_persona_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_PERSONA_LEN
+        && name != "personal"
+        && name != "portal"
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
 
 /// Override socket path for tests, defaulting to [`DEFAULT_POWER_SOCK`].
 pub fn power_socket_path() -> PathBuf {
@@ -228,6 +247,7 @@ pub struct PowerSnapshot {
     pub sleep_inhibited: bool,
     pub active_inhibitors: usize,
     pub timeouts: PowerTimeouts,
+    pub lock_personas_on_sleep: Vec<String>,
 }
 
 impl Default for PowerSnapshot {
@@ -246,6 +266,7 @@ impl Default for PowerSnapshot {
             sleep_inhibited: false,
             active_inhibitors: 0,
             timeouts: PowerTimeouts::default(),
+            lock_personas_on_sleep: Vec::new(),
         }
     }
 }
@@ -279,6 +300,7 @@ pub enum PowerWant {
     Refresh,
     SetPosture(PostureChoice),
     SetTimeouts(PowerTimeouts),
+    SetPersonaLockOnSleep { persona: String, lock: bool },
     Action(PowerAction),
 }
 
@@ -318,6 +340,38 @@ impl PowerPage {
         self.busy = true;
         self.status_note = None;
         self.wants.push(PowerWant::SetTimeouts(timeouts));
+    }
+
+    pub fn is_persona_locked_on_sleep(&self, persona: &str) -> bool {
+        self.snapshot.lock_personas_on_sleep.iter().any(|p| p == persona)
+    }
+
+    pub fn set_persona_lock_on_sleep(&mut self, persona: &str, lock: bool) {
+        if !valid_persona_name(persona) {
+            self.status_note = Some((true, format!("invalid persona name {persona:?}")));
+            return;
+        }
+        if lock {
+            if !self.is_persona_locked_on_sleep(persona) {
+                if self.snapshot.lock_personas_on_sleep.len() >= MAX_LOCK_PERSONAS {
+                    self.status_note = Some((
+                        true,
+                        format!("at most {MAX_LOCK_PERSONAS} personas may lock on sleep"),
+                    ));
+                    return;
+                }
+                self.snapshot.lock_personas_on_sleep.push(persona.to_string());
+                self.snapshot.lock_personas_on_sleep.sort();
+            }
+        } else {
+            self.snapshot.lock_personas_on_sleep.retain(|p| p != persona);
+        }
+        self.busy = true;
+        self.status_note = None;
+        self.wants.push(PowerWant::SetPersonaLockOnSleep {
+            persona: persona.to_string(),
+            lock,
+        });
     }
 
     pub fn request_action(&mut self, action: PowerAction) {
@@ -432,6 +486,24 @@ pub fn send_want_over_stream<S: Read + Write>(stream: &mut S, want: &PowerWant) 
             format!(r#"{{"op":"set_timeouts","timeouts":{}}}"#, t.to_json()),
             "Idle and display timeouts updated".into(),
         ),
+        PowerWant::SetPersonaLockOnSleep { persona, lock } => {
+            if !valid_persona_name(persona) {
+                return Err(format!("invalid named persona {persona:?}"));
+            }
+            let display = crate::apps::persona_name(persona);
+            let msg = if *lock {
+                format!("{display} will lock on sleep")
+            } else {
+                format!("{display} will stay open across sleep")
+            };
+            (
+                format!(
+                    r#"{{"op":"set_persona_lock_on_sleep","persona":"{}","lock":{}}}"#,
+                    persona, lock
+                ),
+                msg,
+            )
+        }
         PowerWant::Action(a) => (
             format!(r#"{{"op":"request_action","action":"{}"}}"#, a.wire_name()),
             a.done_note().into(),
@@ -458,7 +530,12 @@ pub fn query_power_at(sock: &Path) -> Result<PowerSnapshot, String> {
 pub fn send_want_at(sock: &Path, want: &PowerWant) -> Result<String, String> {
     let mut stream =
         UnixStream::connect(sock).map_err(|e| format!("moderamend-power unavailable: {e}"))?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let read_timeout = if matches!(want, PowerWant::Action(PowerAction::Suspend)) {
+        SUSPEND_IO_TIMEOUT
+    } else {
+        IO_TIMEOUT
+    };
+    let _ = stream.set_read_timeout(Some(read_timeout));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     send_want_over_stream(&mut stream, want)
 }
@@ -706,6 +783,33 @@ impl<'a> JsonCursor<'a> {
         self.expect_byte(b'}')?;
         Ok(t)
     }
+
+    fn parse_persona_array(&mut self) -> Result<Vec<String>, &'static str> {
+        self.expect_byte(b'[')?;
+        let mut out = Vec::new();
+        if self.peek() != Some(b']') {
+            loop {
+                if out.len() >= MAX_LOCK_PERSONAS {
+                    return Err("lock_personas_on_sleep exceeds limit");
+                }
+                let p = self.parse_string()?;
+                if !valid_persona_name(&p) {
+                    return Err("invalid persona in lock_personas_on_sleep");
+                }
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => break,
+                    _ => return Err("expected , or ]"),
+                }
+            }
+        }
+        self.expect_byte(b']')?;
+        out.sort();
+        Ok(out)
+    }
 }
 
 fn sanitize_token(raw: &str) -> String {
@@ -758,6 +862,7 @@ fn parse_power_reply(bytes: &[u8]) -> Result<ParsedReply, &'static str> {
                 "sleep_inhibited" => snap.sleep_inhibited = cur.parse_bool()?,
                 "active_inhibitors" => snap.active_inhibitors = cur.parse_u64()? as usize,
                 "timeouts" => snap.timeouts = cur.parse_timeouts()?,
+                "lock_personas_on_sleep" => snap.lock_personas_on_sleep = cur.parse_persona_array()?,
                 _ => cur.skip_value(1)?,
             }
             match cur.peek() {
@@ -846,5 +951,68 @@ mod tests {
         let (srv, mut cli) = UnixStream::pair().unwrap();
         drop(srv);
         assert!(query_power_over_stream(&mut cli).is_err());
+    }
+
+    #[test]
+    fn round_trips_and_validates_persona_sleep_locks() {
+        let (mut srv, mut cli) = UnixStream::pair().unwrap();
+        let h = std::thread::spawn(move || {
+            let q = read_bounded_frame(&mut srv).unwrap();
+            assert_eq!(std::str::from_utf8(&q).unwrap(), r#"{"op":"query_power"}"#);
+            let status_json = br#"{"kind":"status","posture_mode":{"mode":"auto"},"baseline_posture":5,"stage":"active","on_ac":true,"battery_percent":null,"battery_charging":false,"lid_open":true,"external_displays":0,"thermal_critical":false,"blank_inhibited":false,"sleep_inhibited":false,"active_inhibitors":0,"timeouts":{"ac_dim_secs":300,"ac_lock_secs":600,"ac_lock_display_off_secs":30,"ac_suspend_secs":0,"bat_dim_secs":120,"bat_lock_secs":180,"bat_lock_display_off_secs":15,"bat_suspend_secs":600,"dim_backlight_percent":20,"normal_backlight_percent":80,"low_battery_threshold":20},"lock_personas_on_sleep":["work","finance"]}"#;
+            srv.write_all(&frame_bytes(status_json)).unwrap();
+
+            let p = read_bounded_frame(&mut srv).unwrap();
+            assert_eq!(
+                std::str::from_utf8(&p).unwrap(),
+                r#"{"op":"set_persona_lock_on_sleep","persona":"work","lock":false}"#
+            );
+            srv.write_all(&frame_bytes(br#"{"kind":"ok"}"#)).unwrap();
+        });
+
+        let snap = query_power_over_stream(&mut cli).unwrap();
+        assert_eq!(
+            snap.lock_personas_on_sleep,
+            vec!["finance".to_string(), "work".to_string()]
+        );
+
+        let note = send_want_over_stream(
+            &mut cli,
+            &PowerWant::SetPersonaLockOnSleep {
+                persona: "work".into(),
+                lock: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(note, "Work will stay open across sleep");
+        h.join().unwrap();
+
+        let (_srv2, mut cli2) = UnixStream::pair().unwrap();
+        for bad in ["personal", "portal", "Work", "../x", ""] {
+            assert!(
+                send_want_over_stream(
+                    &mut cli2,
+                    &PowerWant::SetPersonaLockOnSleep {
+                        persona: bad.into(),
+                        lock: true,
+                    },
+                )
+                .is_err()
+            );
+        }
+
+        let mut page = PowerPage::default();
+        page.set_persona_lock_on_sleep("work", true);
+        assert!(page.is_persona_locked_on_sleep("work"));
+        assert_eq!(
+            page.take_wants(),
+            vec![PowerWant::SetPersonaLockOnSleep {
+                persona: "work".into(),
+                lock: true,
+            }]
+        );
+        page.set_persona_lock_on_sleep("personal", true);
+        assert!(matches!(page.status_note, Some((true, _))));
+        assert!(page.take_wants().is_empty());
     }
 }

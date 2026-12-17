@@ -58,10 +58,11 @@ pub struct State {
     /// the volume ops answer `UNSUPPORTED`.
     pub keyring: Option<Box<dyn crate::volume::Keyring>>,
     /// Key-group keys (tessera-encryption.md §5.4, E4.6) loaded for each
-    /// user's personas: dropped when the user's store locks at logout, so
-    /// their folders lock with them. Sticks' keys aren't here: sticks are
-    /// unmounted at the lock screen already (device-assignment.md §4.6).
-    group_keys: HashMap<String, Vec<[u8; 16]>>,
+    /// user's personas: `(persona, key_id)` pairs dropped when that persona or
+    /// the user's whole store locks, so their folders lock with them. Sticks'
+    /// keys aren't here: sticks are unmounted at the lock screen already
+    /// (device-assignment.md §4.6).
+    group_keys: HashMap<String, Vec<(String, [u8; 16])>>,
     /// TPM 2.0 configuration (`tpm-boot.md` §4, §8 P2).
     tpm_config: crate::tpm::TpmConfig,
     /// Optional external signed boot PCR policy (`PolicyAuthorize`).
@@ -1066,6 +1067,9 @@ impl State {
             return Err(malformed());
         }
         let store = self.stores.get_mut(user).ok_or_else(|| reply(status::LOCKED))?;
+        if store.is_persona_locked(persona) {
+            return Err(reply(status::LOCKED));
+        }
         match store.state() {
             LockState::Unlocked => Ok(store),
             LockState::Locked if while_locked => Ok(store),
@@ -1082,10 +1086,10 @@ impl State {
         }))
     }
 
-    fn note_group_key(&mut self, user: &str, key_id: [u8; 16]) {
+    fn note_group_key(&mut self, user: &str, persona: &str, key_id: [u8; 16]) {
         let ids = self.group_keys.entry(user.to_string()).or_default();
-        if !ids.contains(&key_id) {
-            ids.push(key_id);
+        if !ids.iter().any(|(p, k)| p == persona && k == &key_id) {
+            ids.push((persona.to_string(), key_id));
         }
     }
 
@@ -1202,7 +1206,7 @@ impl State {
                     return reply(status::INTERNAL);
                 }
                 if group != 0 {
-                    self.note_group_key(&user, key_id);
+                    self.note_group_key(&user, &persona, key_id);
                 }
                 ok(key_id.to_vec())
             }
@@ -1235,7 +1239,7 @@ impl State {
                     Err(_) => return reply(status::INTERNAL),
                 }
                 if group != 0 {
-                    self.note_group_key(&user, key_id);
+                    self.note_group_key(&user, &persona, key_id);
                 }
                 ok(Vec::new())
             }
@@ -1313,7 +1317,7 @@ impl State {
                     tri!(self.bump_rollback_counter());
                 }
                 if let Some(ids) = self.group_keys.get_mut(&user) {
-                    ids.retain(|k| k != &key_id);
+                    ids.retain(|(_, k)| k != &key_id);
                 }
                 match self.keyring.as_mut().unwrap().drop_key(&key_id) {
                     Ok(()) => ok(Vec::new()),
@@ -1349,7 +1353,7 @@ impl State {
                     }
                 }
                 if let Some(ids) = self.group_keys.get_mut(&user) {
-                    ids.retain(|k| !keys.contains(k));
+                    ids.retain(|(_, k)| !keys.contains(k));
                 }
                 // Synthetic JMAP accounts are fenced before their sealed
                 // rows go with the persona's groups (arca.md, sealed
@@ -2719,7 +2723,7 @@ impl State {
                 // kernel writes back and forgets the group's plaintext
                 // before each key goes (TKEY_DROP, E4.4).
                 if let (Some(ids), Some(ring)) = (self.group_keys.remove(&user), self.keyring.as_mut()) {
-                    for id in ids {
+                    for (_, id) in ids {
                         let _ = ring.drop_key(&id);
                     }
                 }
@@ -2872,6 +2876,145 @@ impl State {
                     return reply(status::UNSUPPORTED);
                 }
                 tri!(self.rotate_persona_wrapping_secret(&user, &persona));
+                ok(Vec::new())
+            }
+            op::V_LOCK_PERSONA => {
+                let Ok(persona) = r.str(caps::PERSONA) else { return malformed() };
+                if r.end().is_err() || !arca_store::model::valid_persona(persona) {
+                    return malformed();
+                }
+                let persona = persona.to_string();
+                if persona == PERSONA || persona.eq_ignore_ascii_case("personal") {
+                    return reply(status::DENIED);
+                }
+                let Some(state) = self.stores.get(&user).map(Store::state) else {
+                    return reply(status::LOCKED);
+                };
+                if state != LockState::Unlocked {
+                    return reply(status::LOCKED);
+                }
+                if self.stores.get(&user).is_some_and(|s| s.is_persona_locked(&persona)) {
+                    return ok(Vec::new());
+                }
+                let vol_recipient = tri!(Recipient::service(crate::volume::RECIPIENT));
+                let mut key_ids: Vec<[u8; 16]> = self
+                    .group_keys
+                    .get(&user)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(p, _)| p == &persona)
+                    .map(|(_, id)| *id)
+                    .collect();
+                {
+                    let store = self.stores.get(&user).unwrap();
+                    let metas = tri!(store.list(&Access { persona: &persona, recipient: &vol_recipient }));
+                    for m in metas {
+                        if m.kind == Kind::VolumeKey {
+                            if let Some((k, _, group)) = crate::volume::decode_scope(&m.scope) {
+                                if group != 0 && !key_ids.contains(&k) {
+                                    key_ids.push(k);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ring) = self.keyring.as_mut() {
+                    for id in &key_ids {
+                        match ring.drop_key(id) {
+                            Ok(()) => {}
+                            Err(e) if e == libc::ENOENT => {}
+                            Err(_) => return reply(status::INTERNAL),
+                        }
+                    }
+                }
+                if let Some(ids) = self.group_keys.get_mut(&user) {
+                    ids.retain(|(p, _)| p != &persona);
+                }
+                tri!(self.stores.get_mut(&user).unwrap().lock_persona(&persona));
+                self.handles.lock_persona(&user, &persona);
+                self.mail_leases.retain(|_, l| !l.belongs_to_persona(&user, &persona));
+                ok(Vec::new())
+            }
+            op::V_UNLOCK_PERSONA => {
+                let Ok(persona) = r.str(caps::PERSONA) else { return malformed() };
+                if r.end().is_err() || !arca_store::model::valid_persona(persona) {
+                    return malformed();
+                }
+                let persona = persona.to_string();
+                if persona == PERSONA || persona.eq_ignore_ascii_case("personal") {
+                    return reply(status::DENIED);
+                }
+                let Some(state) = self.stores.get(&user).map(Store::state) else {
+                    return reply(status::LOCKED);
+                };
+                if state != LockState::Unlocked {
+                    return reply(status::LOCKED);
+                }
+                if !self.stores.get(&user).is_some_and(|s| s.is_persona_locked(&persona)) {
+                    return ok(Vec::new());
+                }
+                let user_dir = self.user_dir(&user);
+                let persona_secret = if self.is_user_tpm_enrolled(&user) {
+                    if !tri!(self.ensure_tpm()) {
+                        return reply(status::INTERNAL);
+                    }
+                    let rt = self.tpm.as_mut().unwrap();
+                    tri!(rt.unseal_persona_secret(&user_dir, &persona))
+                } else {
+                    None
+                };
+                tri!(self.stores.get_mut(&user).unwrap().unlock_persona(&persona, persona_secret));
+                let vol_recipient = tri!(Recipient::service(crate::volume::RECIPIENT));
+                let who = Access { persona: &persona, recipient: &vol_recipient };
+                let label = crate::volume::owner_label(&user, &persona);
+                let mut loaded_keys = Vec::new();
+                if self.keyring.is_some() {
+                    let metas = {
+                        let store = self.stores.get(&user).unwrap();
+                        tri!(store.list(&who))
+                    };
+                    for m in metas {
+                        if m.kind != Kind::VolumeKey {
+                            continue;
+                        }
+                        let Some((key_id, uuid, group)) = crate::volume::decode_scope(&m.scope) else {
+                            continue;
+                        };
+                        if group == 0 {
+                            continue;
+                        }
+                        let (_, v) = {
+                            let store = self.stores.get(&user).unwrap();
+                            tri!(store.release(&m.id, &who, None))
+                        };
+                        if v.len() != crate::volume::VALUE_LEN {
+                            return reply(status::INTERNAL);
+                        }
+                        let high_water = u64::from_le_bytes(v.as_ref()[32..].try_into().unwrap());
+                        let info = crate::volume::LoadInfo {
+                            key_id,
+                            uuid,
+                            group,
+                            high_water,
+                            owner_uid: 0,
+                            owner_label: label.clone(),
+                            older_read_only: false,
+                        };
+                        let key: &[u8; 32] = v.as_ref()[..32].try_into().unwrap();
+                        match self.keyring.as_mut().unwrap().load(&info, key) {
+                            Ok(()) => {}
+                            Err(e) if e == libc::EEXIST => {}
+                            Err(_) => {
+                                let _ = self.stores.get_mut(&user).unwrap().lock_persona(&persona);
+                                return reply(status::INTERNAL);
+                            }
+                        }
+                        loaded_keys.push(key_id);
+                    }
+                    for key_id in loaded_keys {
+                        self.note_group_key(&user, &persona, key_id);
+                    }
+                }
                 ok(Vec::new())
             }
             op::V_STATE => {

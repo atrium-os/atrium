@@ -5,13 +5,14 @@
 //! unprivileged). Emits high-level [`PowerAction`] values that are dispatched
 //! through [`crate::power_actuator::PowerActuatorSink`] (`ostiarius` + `frescod`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use atrium_devevents::AcpiEvent;
 
 use crate::proto::{
-    AcpiSupplyState, IdleStage, IdleTimeouts, InhibitKind, PostureMode, PowerStatusSnapshot,
+    valid_owner, valid_persona_name, AcpiSupplyState, IdleStage, IdleTimeouts, InhibitKind,
+    PostureMode, PowerStatusSnapshot, MAX_LOCK_PERSONAS,
 };
 
 pub const MAX_POWER_POLICY: u8 = 10;
@@ -34,6 +35,7 @@ pub enum PowerAction {
     SetDisplayBlank(bool),
     LockSession,
     SuspendSystem,
+    SetLockPersonasOnSleep { owner: String, personas: Vec<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +72,7 @@ pub struct PowerCoordinator {
     game_mode_active: bool,
     next_inhibit_id: u64,
     inhibitors: BTreeMap<u64, InhibitorEntry>,
+    lock_personas_on_sleep: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl PowerCoordinator {
@@ -87,6 +90,7 @@ impl PowerCoordinator {
             game_mode_active: false,
             next_inhibit_id: 1,
             inhibitors: BTreeMap::new(),
+            lock_personas_on_sleep: BTreeMap::new(),
         }
     }
 
@@ -214,6 +218,44 @@ impl PowerCoordinator {
         timeouts.validate()?;
         self.timeouts = timeouts;
         Ok(())
+    }
+
+    pub fn set_persona_lock_on_sleep(
+        &mut self,
+        owner: &str,
+        persona: &str,
+        lock: bool,
+    ) -> Result<Vec<PowerAction>, &'static str> {
+        if !valid_owner(owner) {
+            return Err("invalid session owner");
+        }
+        if !valid_persona_name(persona) {
+            return Err("invalid named persona");
+        }
+        if lock {
+            let set = self.lock_personas_on_sleep.entry(owner.to_string()).or_default();
+            if !set.contains(persona) && set.len() >= MAX_LOCK_PERSONAS {
+                return Err("too many sleep-locked personas");
+            }
+            set.insert(persona.to_string());
+        } else if let Some(set) = self.lock_personas_on_sleep.get_mut(owner) {
+            set.remove(persona);
+            if set.is_empty() {
+                self.lock_personas_on_sleep.remove(owner);
+            }
+        }
+        let personas = self.lock_personas_for(Some(owner));
+        Ok(vec![PowerAction::SetLockPersonasOnSleep {
+            owner: owner.to_string(),
+            personas,
+        }])
+    }
+
+    pub fn lock_personas_for(&self, owner: Option<&str>) -> Vec<String> {
+        owner
+            .and_then(|o| self.lock_personas_on_sleep.get(o))
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn set_external_displays(
@@ -522,6 +564,10 @@ impl PowerCoordinator {
     }
 
     pub fn status_snapshot(&self, now: Instant) -> PowerStatusSnapshot {
+        self.status_snapshot_for(now, None)
+    }
+
+    pub fn status_snapshot_for(&self, now: Instant, owner: Option<&str>) -> PowerStatusSnapshot {
         PowerStatusSnapshot {
             posture_mode: self.posture_mode,
             baseline_posture: self.compute_baseline_posture(),
@@ -540,6 +586,7 @@ impl PowerCoordinator {
                 .filter(|e| e.expires_at > now)
                 .count(),
             timeouts: self.timeouts,
+            lock_personas_on_sleep: self.lock_personas_for(owner),
         }
     }
 }
@@ -755,5 +802,45 @@ mod tests {
             c.tick(t0 + Duration::from_secs(600), false),
             vec![PowerAction::LockSession]
         );
+    }
+
+    #[test]
+    fn per_persona_sleep_lock_validates_bounds_and_isolates_owners() {
+        let t0 = Instant::now();
+        let mut c = coord(t0);
+        for bad in ["personal", "portal", "Work", "1work", "../x", ""] {
+            assert!(c.set_persona_lock_on_sleep("alice", bad, true).is_err());
+        }
+        assert!(c.set_persona_lock_on_sleep("../bad", "work", true).is_err());
+
+        let acts = c.set_persona_lock_on_sleep("alice", "work", true).unwrap();
+        assert_eq!(
+            acts,
+            vec![PowerAction::SetLockPersonasOnSleep {
+                owner: "alice".into(),
+                personas: vec!["work".into()],
+            }]
+        );
+        c.set_persona_lock_on_sleep("alice", "finance", true).unwrap();
+        c.set_persona_lock_on_sleep("bob", "school", true).unwrap();
+        assert_eq!(
+            c.status_snapshot_for(t0, Some("alice")).lock_personas_on_sleep,
+            vec!["finance".to_string(), "work".to_string()]
+        );
+        assert_eq!(
+            c.status_snapshot_for(t0, Some("bob")).lock_personas_on_sleep,
+            vec!["school".to_string()]
+        );
+
+        for i in 0..6 {
+            c.set_persona_lock_on_sleep("alice", &format!("p{i}"), true).unwrap();
+        }
+        assert_eq!(c.lock_personas_for(Some("alice")).len(), MAX_LOCK_PERSONAS);
+        assert!(c.set_persona_lock_on_sleep("alice", "ninth", true).is_err());
+
+        let acts = c.set_persona_lock_on_sleep("alice", "work", false).unwrap();
+        assert_eq!(acts.len(), 1);
+        assert!(!c.lock_personas_for(Some("alice")).contains(&"work".to_string()));
+        assert_eq!(c.lock_personas_for(Some("bob")), vec!["school".to_string()]);
     }
 }

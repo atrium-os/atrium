@@ -35,7 +35,7 @@
 //! blocks it is only as final as the medium, until the class keys are
 //! sealed under a TPM-held key that is rotated on forget (A4).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -207,6 +207,7 @@ fn hex16(b: &[u8; 16]) -> String {
 
 // ── in-memory index ──────────────────────────────────────────────────────────
 
+#[derive(Clone)]
 struct ItemRec {
     id: ItemId,
     version: u64,
@@ -214,6 +215,7 @@ struct ItemRec {
     value: Vec<u8>,
 }
 
+#[derive(Clone)]
 struct Group {
     class: Class,
     persona: String,
@@ -272,6 +274,8 @@ pub struct Store {
     rec_pub: Option<[u8; 32]>,
     /// Per-persona wrapping secrets (`tpm-boot.md` §4.5, `tessera-encryption.md` §9).
     persona_secrets: HashMap<String, LockedBuf>,
+    /// Named personas temporarily locked (e.g. before sleep): persona -> group ids evicted.
+    locked_personas: HashMap<String, Vec<[u8; 16]>>,
     master: Option<LockedBuf>,
     afu: Option<LockedBuf>,
     wu: Option<LockedBuf>,
@@ -336,6 +340,7 @@ impl Store {
             hdr_recovery,
             rec_pub,
             persona_secrets: HashMap::new(),
+            locked_personas: HashMap::new(),
             master: None,
             afu: None,
             wu: None,
@@ -420,6 +425,7 @@ impl Store {
             hdr_recovery,
             rec_pub,
             persona_secrets: HashMap::new(),
+            locked_personas: HashMap::new(),
             master: None,
             afu: None,
             wu: None,
@@ -587,6 +593,7 @@ impl Store {
         let prev_afu = self.afu.take();
         let prev_wu = self.wu.take();
         let prev_secrets = std::mem::take(&mut self.persona_secrets);
+        let prev_locked = std::mem::take(&mut self.locked_personas);
         let prev_groups = std::mem::take(&mut self.groups);
         let prev_by_item = std::mem::take(&mut self.by_item);
 
@@ -599,6 +606,7 @@ impl Store {
             self.afu = prev_afu;
             self.wu = prev_wu;
             self.persona_secrets = prev_secrets;
+            self.locked_personas = prev_locked;
             self.groups = prev_groups;
             self.by_item = prev_by_item;
             return Err(e);
@@ -682,6 +690,7 @@ impl Store {
         self.by_item.retain(|_, gid| groups.contains_key(gid));
         self.persona_secrets
             .retain(|p, _| self.groups.values().any(|g| &g.persona == p));
+        self.locked_personas.clear();
     }
 
     pub fn state(&self) -> LockState {
@@ -705,6 +714,79 @@ impl Store {
         self.persona_secrets.contains_key(persona)
     }
 
+    /// Whether `persona` is currently locked independently of the user store.
+    pub fn is_persona_locked(&self, persona: &str) -> bool {
+        self.locked_personas.contains_key(persona)
+    }
+
+    /// Lock a single persona while keeping the rest of the user store unlocked:
+    /// evicts all in-memory groups/items and TPM wrapping secret for `persona`.
+    pub fn lock_persona(&mut self, persona: &str) -> Result<(), Error> {
+        if !valid_persona(persona) {
+            return Err(Error::BadInput("persona"));
+        }
+        if self.master.is_none() || self.afu.is_none() {
+            return Err(Error::Locked);
+        }
+        if self.locked_personas.contains_key(persona) {
+            return Ok(());
+        }
+        let mut gids: Vec<[u8; 16]> = self
+            .groups
+            .iter()
+            .filter(|(_, g)| g.persona == persona)
+            .map(|(k, _)| *k)
+            .collect();
+        gids.sort();
+        self.groups.retain(|_, g| g.persona != persona);
+        let groups = &self.groups;
+        self.by_item.retain(|_, gid| groups.contains_key(gid));
+        self.persona_secrets.remove(persona);
+        self.locked_personas.insert(persona.to_string(), gids);
+        Ok(())
+    }
+
+    /// Unlock a single persona previously locked by [`Self::lock_persona`],
+    /// installing `persona_secret` (when TPM-wrapped) and reloading its groups
+    /// from disk. Rolls back completely on error.
+    pub fn unlock_persona(
+        &mut self,
+        persona: &str,
+        persona_secret: Option<LockedBuf>,
+    ) -> Result<(), Error> {
+        if !valid_persona(persona) {
+            return Err(Error::BadInput("persona"));
+        }
+        if self.master.is_none() || self.afu.is_none() {
+            return Err(Error::Locked);
+        }
+        if let Some(ref sec) = persona_secret {
+            if sec.len() != KEY_LEN {
+                return Err(Error::BadInput("persona secret length"));
+            }
+        }
+        let Some(expected_gids) = self.locked_personas.remove(persona) else {
+            return Ok(());
+        };
+        let prev_secret = self.persona_secrets.remove(persona);
+        if let Some(sec) = persona_secret {
+            self.persona_secrets.insert(persona.to_string(), sec);
+        }
+        let prev_groups = self.groups.clone();
+        let prev_by_item = self.by_item.clone();
+        if let Err(e) = self.load_persona_groups(persona, &expected_gids) {
+            self.groups = prev_groups;
+            self.by_item = prev_by_item;
+            self.persona_secrets.remove(persona);
+            if let Some(s) = prev_secret {
+                self.persona_secrets.insert(persona.to_string(), s);
+            }
+            self.locked_personas.insert(persona.to_string(), expected_gids);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Install or replace `persona`'s wrapping secret (re-wrapping any existing
     /// groups of `persona` in memory and on disk).
     pub fn rotate_persona_secret(&mut self, persona: &str, new_secret: LockedBuf) -> Result<(), Error> {
@@ -714,7 +796,7 @@ impl Store {
         if new_secret.len() != KEY_LEN {
             return Err(Error::BadInput("persona secret length"));
         }
-        if self.master.is_none() {
+        if self.master.is_none() || self.locked_personas.contains_key(persona) {
             return Err(Error::Locked);
         }
         let gids: Vec<[u8; 16]> = self
@@ -789,6 +871,19 @@ impl Store {
 
     // ── groups on disk ───────────────────────────────────────────────────
 
+    fn insert_loaded_group(&mut self, gid: [u8; 16], g: Group) -> Result<(), Error> {
+        if self.groups.values().any(|o| o.persona == g.persona && o.recipient == g.recipient && o.class == g.class) {
+            return Err(Error::Corrupt("duplicate group"));
+        }
+        for it in &g.items {
+            if self.by_item.insert(it.id, gid).is_some() {
+                return Err(Error::Corrupt("duplicate item id"));
+            }
+        }
+        self.groups.insert(gid, g);
+        Ok(())
+    }
+
     fn load_groups(&mut self) -> Result<(), Error> {
         self.groups.clear();
         self.by_item.clear();
@@ -805,15 +900,52 @@ impl Store {
                 return Err(Error::Corrupt("group file name"));
             }
             let Some(g) = g else { continue }; // a class not unlocked
-            if self.groups.values().any(|o| o.persona == g.persona && o.recipient == g.recipient && o.class == g.class) {
-                return Err(Error::Corrupt("duplicate group"));
+            self.insert_loaded_group(gid, g)?;
+        }
+        Ok(())
+    }
+
+    fn load_persona_groups(&mut self, target_persona: &str, expected_gids: &[[u8; 16]]) -> Result<(), Error> {
+        let mut expected_set: HashSet<[u8; 16]> = expected_gids.iter().copied().collect();
+        for gid in expected_gids {
+            let path = self.dir.join("groups").join(hex16(gid));
+            let bytes = read_capped(&path, GROUP_FILE_CAP)?;
+            let (decoded_gid, g) = self.decode_group(&bytes)?;
+            if decoded_gid != *gid {
+                return Err(Error::Corrupt("group file name"));
             }
-            for it in &g.items {
-                if self.by_item.insert(it.id, gid).is_some() {
-                    return Err(Error::Corrupt("duplicate item id"));
-                }
+            let Some(g) = g else {
+                return Err(Error::Locked);
+            };
+            if g.persona != target_persona {
+                return Err(Error::Corrupt("persona group mismatch"));
             }
-            self.groups.insert(gid, g);
+            self.insert_loaded_group(*gid, g)?;
+        }
+        for entry in fs::read_dir(self.dir.join("groups"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.len() != 32 || !name.bytes().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let bytes = read_capped(&entry.path(), GROUP_FILE_CAP)?;
+            let (gid, g) = match self.decode_group(&bytes) {
+                Ok(v) => v,
+                Err(Error::Unsealed) if !self.locked_personas.is_empty() => continue,
+                Err(e) => return Err(e),
+            };
+            if hex16(&gid) != name {
+                return Err(Error::Corrupt("group file name"));
+            }
+            if expected_set.remove(&gid) || self.groups.contains_key(&gid) {
+                continue;
+            }
+            let Some(g) = g else { continue };
+            if g.persona != target_persona {
+                continue;
+            }
+            self.insert_loaded_group(gid, g)?;
         }
         Ok(())
     }
@@ -978,7 +1110,7 @@ impl Store {
         if n.class != Class::AfterFirstUnlock && self.master.is_none() {
             return Err(Error::Locked);
         }
-        if self.afu.is_none() {
+        if self.afu.is_none() || self.locked_personas.contains_key(n.persona) {
             return Err(Error::Locked);
         }
         let gid = match self.find_group(n.persona, &n.recipient, n.class) {
@@ -1033,6 +1165,9 @@ impl Store {
     /// recipient are all `Denied`: an asker learns nothing about items that
     /// aren't its own.
     fn locate(&self, id: &ItemId, who: &Access<'_>) -> Result<([u8; 16], usize), Error> {
+        if self.locked_personas.contains_key(who.persona) {
+            return Err(Error::Locked);
+        }
         let gid = *self.by_item.get(id).ok_or(Error::Denied)?;
         let g = &self.groups[&gid];
         if g.persona != who.persona || &g.recipient != who.recipient {
@@ -1112,6 +1247,9 @@ impl Store {
 
     /// Items for one recipient, metadata only.
     pub fn list(&self, who: &Access<'_>) -> Result<Vec<ItemMeta>, Error> {
+        if self.locked_personas.contains_key(who.persona) {
+            return Err(Error::Locked);
+        }
         let mut out = Vec::new();
         for (gid, g) in &self.groups {
             if g.persona != who.persona || &g.recipient != who.recipient {
@@ -1233,7 +1371,7 @@ impl Store {
     /// data keys, in every class (arca.md §6.1, §8.6). Needs the store
     /// unlocked, so that groups of every class are known.
     pub fn forget(&mut self, who: &Access<'_>) -> Result<usize, Error> {
-        if self.master.is_none() {
+        if self.master.is_none() || self.locked_personas.contains_key(who.persona) {
             return Err(Error::Locked);
         }
         let gids: Vec<[u8; 16]> = self
@@ -1260,7 +1398,7 @@ impl Store {
     /// with them their data keys. Needs the store unlocked, so that groups
     /// of every class are known. The number of items destroyed.
     pub fn forget_persona(&mut self, persona: &str) -> Result<usize, Error> {
-        if self.master.is_none() {
+        if self.master.is_none() || self.locked_personas.contains_key(persona) {
             return Err(Error::Locked);
         }
         let gids: Vec<[u8; 16]> =

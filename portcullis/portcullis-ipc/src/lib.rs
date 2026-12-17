@@ -445,13 +445,15 @@ pub enum Request {
         jail_name: String,
     },
 
-    /// `_ostiarius` says `user` is logging out, before it locks their Arca
-    /// (tessera-encryption.md E6): portcullisd stops their apps and
-    /// workspaces and unmounts their app overlays, whose images are in the
-    /// key groups that lock with Arca. Same `session_launch` gate. `Ok`, or
-    /// an error naming what stayed in use (the logout goes on regardless).
+    /// `_ostiarius` tears down a session (`persona: None`) or quiesces one named
+    /// persona (`persona: Some(p)`) before its Arca/Tessera keys are locked:
+    /// portcullisd stops matching apps/consoles/background supervision and unmounts
+    /// the corresponding app overlays while the keys are still open. Same
+    /// `session_launch` gate. `Ok`, or an error naming what stayed in use.
     SessionEnded {
         user: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        persona: Option<String>,
     },
 
     /// stoad (a `session_state` service) asks where `uid`'s sessions in

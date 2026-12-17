@@ -298,43 +298,69 @@ pub fn relocate_persona_overlays(person: &str, only: Option<&str>) -> usize {
     moved
 }
 
+fn scan_overlay_places(person: &str, dir: &Path) -> Vec<Place> {
+    let mut keys = std::collections::BTreeSet::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let key = name.strip_suffix(".img").unwrap_or(&name).to_string();
+            if plain_segment(&key) && !key.starts_with('.') {
+                keys.insert(key);
+            }
+        }
+    }
+    keys.into_iter()
+        .map(|k| Place { dir: dir.join(&k), img: dir.join(format!("{k}.img")), person: Some(person.to_string()) })
+        .collect()
+}
+
 /// Every overlay place in `person`'s home: Personal's in `apps/` and each
 /// persona's in `persona-apps/<persona>/` (and any pre-E6 one).
 pub fn person_places(person: &str) -> Vec<Place> {
     let Some(home) = home_of(person) else { return Vec::new() };
-    let mut v = Vec::new();
-    let mut scan = |dir: PathBuf| {
-        let mut keys = std::collections::BTreeSet::new();
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                let key = name.strip_suffix(".img").unwrap_or(&name).to_string();
-                if plain_segment(&key) && !key.starts_with('.') {
-                    keys.insert(key);
-                }
-            }
-        }
-        for k in keys {
-            v.push(Place { dir: dir.join(&k), img: dir.join(format!("{k}.img")), person: Some(person.to_string()) });
-        }
-    };
-    scan(home.join(".atrium").join("apps"));
+    let mut v = scan_overlay_places(person, &home.join(".atrium").join("apps"));
     if let Ok(rd) = fs::read_dir(home.join(".atrium").join(PERSONA_APPS)) {
         for e in rd.flatten() {
             let p = e.file_name().to_string_lossy().into_owned();
             if persona_ok(&p) {
-                scan(persona_apps_dir(&home, &p));
+                v.extend(scan_overlay_places(person, &persona_apps_dir(&home, &p)));
             }
         }
     }
     v
 }
 
+/// Every overlay place of `person`'s named `persona`
+/// (`persona-apps/<persona>/*`, plus any pre-E6 `apps/<id>@<persona>`).
+pub fn persona_places(person: &str, persona: &str) -> Vec<Place> {
+    if !plain_segment(person) || !persona_ok(persona) {
+        return Vec::new();
+    }
+    let Some(home) = home_of(person) else { return Vec::new() };
+    let mut v: Vec<Place> = old_persona_overlays(&home)
+        .into_iter()
+        .filter(|(_, p)| p == persona)
+        .map(|(id, p)| old_persona_place(&home, person, &id, &p))
+        .collect();
+    v.extend(scan_overlay_places(person, &persona_apps_dir(&home, persona)));
+    v
+}
+
+fn teardown_places_with(places: Vec<Place>, force: bool) -> Vec<String> {
+    let mut busy = Vec::new();
+    for pl in places {
+        if let Err(e) = teardown_with(&pl, force) {
+            busy.push(format!("{}: {e}", pl.dir.display()));
+        }
+    }
+    busy
+}
+
 /// Unmount every overlay of `person` (at logout, before their keys go:
 /// the images are in their key groups, E6). The ones that stay mounted
 /// (busy), by place.
 pub fn teardown_person(person: &str) -> Vec<String> {
-    teardown_person_with(person, false)
+    teardown_places_with(person_places(person), false)
 }
 
 /// [`teardown_person`] with `umount -f`: the last pass at logout, for an
@@ -342,17 +368,17 @@ pub fn teardown_person(person: &str) -> Vec<String> {
 /// the person's keys are still loaded, so the volume's unmount flush can
 /// still write; once the keys go, a write into a mounted overlay is dropped.
 pub fn teardown_person_forced(person: &str) -> Vec<String> {
-    teardown_person_with(person, true)
+    teardown_places_with(person_places(person), true)
 }
 
-fn teardown_person_with(person: &str, force: bool) -> Vec<String> {
-    let mut busy = Vec::new();
-    for pl in person_places(person) {
-        if let Err(e) = teardown_with(&pl, force) {
-            busy.push(format!("{}: {e}", pl.dir.display()));
-        }
-    }
-    busy
+/// Unmount every overlay of `person`'s named `persona` before locking its key group.
+pub fn teardown_persona(person: &str, persona: &str) -> Vec<String> {
+    teardown_places_with(persona_places(person, persona), false)
+}
+
+/// [`teardown_persona`] with `umount -f`.
+pub fn teardown_persona_forced(person: &str, persona: &str) -> Vec<String> {
+    teardown_places_with(persona_places(person, persona), true)
 }
 
 /// [`place`] for an instance: Personal falls back as `place` does; a named

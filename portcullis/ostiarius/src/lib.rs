@@ -64,6 +64,11 @@ pub trait Launcher {
     fn session_ended(&mut self, _user: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Quiesce one named persona of `user` (close its apps and unmount its
+    /// overlays) before locking its Arca/Tessera keys across sleep.
+    fn persona_ended(&mut self, _user: &str, _persona: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// `user`'s session components are up: start the background apps they
     /// allowed to open at sign-in (background-apps.md §3.3). The default
     /// (demo launchers) has none.
@@ -138,6 +143,61 @@ fn session_layer(human: &str, frontend: Frontend) -> Vec<LaunchSpec> {
     }
 }
 
+/// Seam over `arcad::client::VestibulumLink` so tests can verify Arca
+/// lock/unlock ordering without requiring an external socket daemon.
+pub trait SecretVault {
+    fn unlock(&self, user: &str, passcode: &[u8]) -> Result<arcad::client::Unlocked, arcad::client::ClientError>;
+    fn create_with_recovery(
+        &self,
+        user: &str,
+        passcode: &[u8],
+        recovery_key: &[u8; 32],
+    ) -> Result<(), arcad::client::ClientError>;
+    fn recover(
+        &self,
+        user: &str,
+        recovery_key: &[u8; 32],
+        new_passcode: &[u8],
+    ) -> Result<(), arcad::client::ClientError>;
+    fn lock(&self, user: &str) -> Result<(), arcad::client::ClientError>;
+    fn lock_persona(&self, user: &str, persona: &str) -> Result<(), arcad::client::ClientError>;
+    fn unlock_persona(&self, user: &str, persona: &str) -> Result<(), arcad::client::ClientError>;
+}
+
+impl SecretVault for arcad::client::VestibulumLink {
+    fn unlock(&self, user: &str, passcode: &[u8]) -> Result<arcad::client::Unlocked, arcad::client::ClientError> {
+        self.unlock(user, passcode)
+    }
+    fn create_with_recovery(
+        &self,
+        user: &str,
+        passcode: &[u8],
+        recovery_key: &[u8; 32],
+    ) -> Result<(), arcad::client::ClientError> {
+        self.create_with_recovery(user, passcode, recovery_key)
+    }
+    fn recover(
+        &self,
+        user: &str,
+        recovery_key: &[u8; 32],
+        new_passcode: &[u8],
+    ) -> Result<(), arcad::client::ClientError> {
+        self.recover(user, recovery_key, new_passcode)
+    }
+    fn lock(&self, user: &str) -> Result<(), arcad::client::ClientError> {
+        self.lock(user)
+    }
+    fn lock_persona(&self, user: &str, persona: &str) -> Result<(), arcad::client::ClientError> {
+        self.lock_persona(user, persona)
+    }
+    fn unlock_persona(&self, user: &str, persona: &str) -> Result<(), arcad::client::ClientError> {
+        self.unlock_persona(user, persona)
+    }
+}
+
+/// Maximum named personas allowed per user for sleep-locking (`portcullis_policy::MAX_PERSONAS`).
+pub const MAX_LOCK_PERSONAS: usize = 8;
+
 /// The doorkeeper.
 pub struct Ostiarius<L: Launcher> {
     launcher: L,
@@ -151,7 +211,11 @@ pub struct Ostiarius<L: Launcher> {
     /// Arca, the secret store (docs/spec/arca.md): unlocked with the root key
     /// derived from the passcode at login, locked at sign-out. `None` = not
     /// configured (tests, CLI fallback).
-    arca: Option<arcad::client::VestibulumLink>,
+    arca: Option<Box<dyn SecretVault>>,
+    /// Per-user named personas configured to close & lock before sleep (D2).
+    lock_personas_on_sleep: HashMap<String, Vec<String>>,
+    /// Named personas locked during sleep and due to unlock on re-auth.
+    sleep_locked_personas: HashMap<String, Vec<String>>,
     /// Sigillum (docs/spec/sigillum.md §12): the lock screen's security-key
     /// unlock and adding a key. `None` = not configured.
     sigillum: Option<Box<dyn sigillum::KeyCheck>>,
@@ -169,6 +233,8 @@ impl<L: Launcher> Ostiarius<L> {
             seat_path: seat::ACTIVE_SESSION.to_string(),
             sessions: HashMap::new(),
             arca: None,
+            lock_personas_on_sleep: HashMap::new(),
+            sleep_locked_personas: HashMap::new(),
             sigillum: None,
             gpu_trial_path: PathBuf::from(gpu_trial::DEFAULT_STATE_PATH),
             power: Box::new(power::SystemPowerActuator::from_env()),
@@ -213,14 +279,16 @@ impl<L: Launcher> Ostiarius<L> {
 
     /// The lock screen, unlocked through Sigillum: sigillumd shows its sheet
     /// for the active user and answers verified or not.
-    pub fn unlock_with_sigillum(&self) -> Result<(), String> {
+    pub fn unlock_with_sigillum(&mut self) -> Result<(), String> {
         let check = self.sigillum.as_ref().ok_or("security keys are not set up")?;
         let active = self.active_human().ok_or("no active session")?;
         if !seat::is_locked_at(&self.seat_path) {
             return Err("the session is not locked".into());
         }
         check.verify(&active)?;
-        self.set_locked(false)
+        self.set_locked(false)?;
+        self.unlock_sleep_personas(&active);
+        Ok(())
     }
 
     /// Add a security key for the active user, from their unlocked session
@@ -236,7 +304,13 @@ impl<L: Launcher> Ostiarius<L> {
 
     /// Unlock and lock the user's Arca store at login and sign-out.
     pub fn with_arca(mut self, socket: impl Into<std::path::PathBuf>) -> Self {
-        self.arca = Some(arcad::client::VestibulumLink::new(socket));
+        self.arca = Some(Box::new(arcad::client::VestibulumLink::new(socket)));
+        self
+    }
+
+    /// Inject a custom Arca secret vault (tests).
+    pub fn with_secret_vault(mut self, vault: Box<dyn SecretVault>) -> Self {
+        self.arca = Some(vault);
         self
     }
 
@@ -318,6 +392,16 @@ impl<L: Launcher> Ostiarius<L> {
         let Some(arca) = &self.arca else { return };
         if let Err(e) = arca.lock(human) {
             eprintln!("ostiarius: arca lock for {human} failed: {e:?}");
+        }
+    }
+
+    fn unlock_sleep_personas(&mut self, human: &str) {
+        let Some(personas) = self.sleep_locked_personas.remove(human) else { return };
+        let Some(arca) = &self.arca else { return };
+        for persona in personas {
+            if let Err(e) = arca.unlock_persona(human, &persona) {
+                eprintln!("ostiarius: arca unlock_persona {human}/{persona} after wake failed: {e:?}");
+            }
         }
     }
 
@@ -406,6 +490,8 @@ impl<L: Launcher> Ostiarius<L> {
             if let Err(e) = self.launcher.session_ended(&active) {
                 eprintln!("ostiarius: logout of {active}: {e}");
             }
+            self.sleep_locked_personas.remove(&active);
+            self.lock_personas_on_sleep.remove(&active);
             self.lock_secrets(&active);
         }
         seat::set_active_at(&self.seat_path, "").map_err(|e| format!("unbind seat: {e}"))?;
@@ -456,16 +542,82 @@ impl<L: Launcher> Ostiarius<L> {
         seat::active_at(&self.seat_path)
     }
 
+    /// Configure the set of named personas for `user` (default: active session user)
+    /// that must close their apps, unmount overlays, drop Tessera keys, and lock in
+    /// Arca before system suspend (Decision D2).
+    pub fn set_lock_personas_on_sleep(
+        &mut self,
+        user: Option<&str>,
+        personas: Vec<String>,
+    ) -> Result<(), String> {
+        let target = match user {
+            Some(u) if !u.is_empty() => u.to_string(),
+            Some(_) => return Err("user must be non-empty".into()),
+            None => self.active_human().ok_or("no active session")?,
+        };
+        if !target.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            || target == ".."
+            || target.len() > 64
+        {
+            return Err("invalid user token".into());
+        }
+        if personas.len() > MAX_LOCK_PERSONAS {
+            return Err(format!("at most {MAX_LOCK_PERSONAS} personas may lock on sleep"));
+        }
+        for p in &personas {
+            if !portcullis_peer::valid_person_persona(p) {
+                return Err(format!("invalid named persona {p:?}"));
+            }
+        }
+        let mut normalized = personas;
+        normalized.sort();
+        normalized.dedup();
+        if normalized.is_empty() {
+            self.lock_personas_on_sleep.remove(&target);
+        } else {
+            self.lock_personas_on_sleep.insert(target, normalized);
+        }
+        Ok(())
+    }
+
     /// Suspend the system (S3 / S0ix / PSCI).
     ///
     /// Enforces D2: when an unlocked human session is active, locks the screen
     /// first (`lock_screen()`, which unmounts removable Capsa media via
     /// `dispensatord` and hides unlocked surfaces) and refuses suspend if
-    /// locking fails.
+    /// locking fails. When optional named personas are configured with
+    /// lock-on-sleep, closes their apps, drops their Tessera keys (`TKEY_DROP`),
+    /// and locks them in Arca before suspending (failing closed on error).
     pub fn suspend(&mut self) -> Result<(), String> {
         if self.active_human().is_some() && !seat::is_locked_at(&self.seat_path) {
             self.lock_screen()
                 .map_err(|e| format!("refusing suspend without lock: {e}"))?;
+        }
+        if let Some(active) = self.active_human() {
+            let personas = self
+                .lock_personas_on_sleep
+                .get(&active)
+                .cloned()
+                .unwrap_or_default();
+            if !personas.is_empty() {
+                if self.arca.is_none() {
+                    return Err("refusing suspend: arca is not configured to lock configured personas".into());
+                }
+                for persona in personas {
+                    self.launcher
+                        .persona_ended(&active, &persona)
+                        .map_err(|e| format!("refusing suspend: close persona {persona}: {e}"))?;
+                    self.arca
+                        .as_ref()
+                        .unwrap()
+                        .lock_persona(&active, &persona)
+                        .map_err(|e| format!("refusing suspend: lock persona {persona} in arca: {e:?}"))?;
+                    let locked_list = self.sleep_locked_personas.entry(active.clone()).or_default();
+                    if !locked_list.contains(&persona) {
+                        locked_list.push(persona);
+                    }
+                }
+            }
         }
         self.power.suspend()
     }
@@ -542,6 +694,12 @@ pub mod control {
         SetEnergyCapMw { cap_mw: u64 },
         /// Set `/dev/backlight/*` brightness percentage (`0..=100`).
         SetBacklight { percent: u8 },
+        /// Configure named personas that close and lock in Arca/Tessera before sleep.
+        SetLockPersonasOnSleep {
+            #[serde(default)]
+            user: Option<String>,
+            personas: Vec<String>,
+        },
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -579,6 +737,7 @@ pub mod control {
                         | Request::SetPowerPolicy { .. }
                         | Request::SetEnergyCapMw { .. }
                         | Request::SetBacklight { .. }
+                        | Request::SetLockPersonasOnSleep { .. }
                 ) {
                     return Response::Err {
                         message: "request not permitted for power peer".into(),
@@ -613,7 +772,13 @@ pub mod control {
             Request::Unlock { password } => match ost.active_human() {
                 None => Err("no active session".into()),
                 Some(active) => ost.authenticate(&active, &password).and_then(|human| {
-                    if human == active { ost.set_locked(false) } else { Err("not the session's user".into()) }
+                    if human == active {
+                        ost.set_locked(false)?;
+                        ost.unlock_sleep_personas(&active);
+                        Ok(())
+                    } else {
+                        Err("not the session's user".into())
+                    }
                 }),
             },
             Request::UnlockWithKey => ost.unlock_with_sigillum(),
@@ -624,6 +789,9 @@ pub mod control {
             Request::SetPowerPolicy { policy } => ost.set_power_policy(policy),
             Request::SetEnergyCapMw { cap_mw } => ost.set_energy_cap_mw(cap_mw),
             Request::SetBacklight { percent } => ost.set_backlight(percent),
+            Request::SetLockPersonasOnSleep { user, personas } => {
+                ost.set_lock_personas_on_sleep(user.as_deref(), personas)
+            }
         };
         match r {
             Ok(()) => Response::Ok { active: ost.active_human() },
@@ -867,10 +1035,21 @@ impl Launcher for JaildLauncher {
     }
 
     fn session_ended(&mut self, user: &str) -> Result<(), String> {
-        match self.broker(Request::SessionEnded { user: user.to_string() })? {
+        match self.broker(Request::SessionEnded { user: user.to_string(), persona: None })? {
             Response::Ok => Ok(()),
             Response::Error { message } => Err(format!("broker session end: {message}")),
             other => Err(format!("broker session end: {other:?}")),
+        }
+    }
+
+    fn persona_ended(&mut self, user: &str, persona: &str) -> Result<(), String> {
+        match self.broker(Request::SessionEnded {
+            user: user.to_string(),
+            persona: Some(persona.to_string()),
+        })? {
+            Response::Ok => Ok(()),
+            Response::Error { message } => Err(format!("broker persona end: {message}")),
+            other => Err(format!("broker persona end: {other:?}")),
         }
     }
 
@@ -944,6 +1123,8 @@ mod tests {
         /// Users whose session end was told, and how many teardowns came
         /// before it.
         ended: Vec<(String, usize)>,
+        /// Personas quiesced before sleep.
+        persona_ended: Vec<(String, String)>,
         /// Users whose background apps were asked for, and how many
         /// launches came before it.
         background: Vec<(String, usize)>,
@@ -959,6 +1140,10 @@ mod tests {
         }
         fn session_ended(&mut self, user: &str) -> Result<(), String> {
             self.ended.push((user.to_string(), self.torn_down.len()));
+            Ok(())
+        }
+        fn persona_ended(&mut self, user: &str, persona: &str) -> Result<(), String> {
+            self.persona_ended.push((user.to_string(), persona.to_string()));
             Ok(())
         }
         fn start_background(&mut self, user: &str) -> Result<(), String> {
@@ -1620,6 +1805,254 @@ mod tests {
         assert!(matches!(handle_as(&mut o, Access::Power, Request::SetPowerPolicy { policy: 11 }), Response::Err { .. }));
         assert!(matches!(handle_as(&mut o, Access::Power, Request::SetBacklight { percent: 101 }), Response::Err { .. }));
         assert!(matches!(handle_as(&mut o, Access::Power, Request::SetEnergyCapMw { cap_mw: crate::power::MAX_ENERGY_CAP_MW + 1 }), Response::Err { .. }));
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
+    #[derive(Default)]
+    struct MockVault {
+        events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        fail_lock_persona: bool,
+    }
+
+    impl crate::SecretVault for MockVault {
+        fn unlock(&self, _user: &str, _passcode: &[u8]) -> Result<arcad::client::Unlocked, arcad::client::ClientError> {
+            Ok(arcad::client::Unlocked::Existing)
+        }
+        fn create_with_recovery(&self, _user: &str, _passcode: &[u8], _recovery_key: &[u8; 32]) -> Result<(), arcad::client::ClientError> {
+            Ok(())
+        }
+        fn recover(&self, _user: &str, _recovery_key: &[u8; 32], _new_passcode: &[u8]) -> Result<(), arcad::client::ClientError> {
+            Ok(())
+        }
+        fn lock(&self, user: &str) -> Result<(), arcad::client::ClientError> {
+            self.events.lock().unwrap().push(format!("arca.lock:{user}"));
+            Ok(())
+        }
+        fn lock_persona(&self, user: &str, persona: &str) -> Result<(), arcad::client::ClientError> {
+            self.events.lock().unwrap().push(format!("arca.lock_persona:{user}/{persona}"));
+            if self.fail_lock_persona {
+                Err(arcad::client::ClientError::Refused(arcad::proto::status::INTERNAL))
+            } else {
+                Ok(())
+            }
+        }
+        fn unlock_persona(&self, user: &str, persona: &str) -> Result<(), arcad::client::ClientError> {
+            self.events.lock().unwrap().push(format!("arca.unlock_persona:{user}/{persona}"));
+            Ok(())
+        }
+    }
+
+    struct SeqLauncher {
+        events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        fail_persona_end: bool,
+    }
+    impl Launcher for SeqLauncher {
+        fn launch(&mut self, s: &LaunchSpec) -> Result<i32, String> {
+            self.events.lock().unwrap().push(format!("launch:{}", s.app_id));
+            Ok(50_000)
+        }
+        fn teardown(&mut self, app: &str) -> Result<(), String> {
+            self.events.lock().unwrap().push(format!("teardown:{app}"));
+            Ok(())
+        }
+        fn session_ended(&mut self, user: &str) -> Result<(), String> {
+            self.events.lock().unwrap().push(format!("session_ended:{user}"));
+            Ok(())
+        }
+        fn persona_ended(&mut self, user: &str, persona: &str) -> Result<(), String> {
+            self.events.lock().unwrap().push(format!("persona_ended:{user}/{persona}"));
+            if self.fail_persona_end {
+                Err("busy overlay".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn suspend_closes_and_locks_configured_personas_in_order_and_unlocks_on_reauth() {
+        use crate::control::{handle_as, Access, Request, Response};
+        let path = seat_file("suspend-persona-order");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sig_asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut o = Ostiarius::new(SeqLauncher { events: events.clone(), fail_persona_end: false })
+            .with_seat_path(path.clone())
+            .with_secret_vault(Box::new(MockVault { events: events.clone(), fail_lock_persona: false }))
+            .with_sigillum(Box::new(FakeSigillum { ok: true, asked: sig_asked }))
+            .with_power_actuator(Box::new(MockPowerActuator {
+                events: events.clone(),
+                backlight: 80,
+                fail_suspend: false,
+            }));
+
+        assert_eq!(
+            handle_as(&mut o, Access::Full, Request::Login {
+                user: "alice".into(),
+                password: "pw".into(),
+                frontend: Frontend::Gui,
+            }),
+            Response::Ok { active: Some("alice".into()) }
+        );
+        assert_eq!(
+            handle_as(&mut o, Access::Power, Request::SetLockPersonasOnSleep {
+                user: Some("alice".into()),
+                personas: vec!["work".into(), "work".into(), "finance".into()],
+            }),
+            Response::Ok { active: Some("alice".into()) }
+        );
+        events.lock().unwrap().clear();
+
+        assert_eq!(
+            handle_as(&mut o, Access::Power, Request::Suspend),
+            Response::Ok { active: Some("alice".into()) }
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "teardown:org.atrium.vestibulum",
+                "launch:org.atrium.vestibulum",
+                "persona_ended:alice/finance",
+                "arca.lock_persona:alice/finance",
+                "persona_ended:alice/work",
+                "arca.lock_persona:alice/work",
+                "suspend",
+            ]
+        );
+
+        // Unlock with password restores both sleep-locked personas.
+        events.lock().unwrap().clear();
+        assert_eq!(
+            handle_as(&mut o, Access::Full, Request::Unlock { password: "pw".into() }),
+            Response::Ok { active: Some("alice".into()) }
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "arca.unlock_persona:alice/finance",
+                "arca.unlock_persona:alice/work",
+            ]
+        );
+
+        // Second cycle unlocked via Sigillum also unlocks sleep-locked personas.
+        events.lock().unwrap().clear();
+        assert_eq!(
+            handle_as(&mut o, Access::Power, Request::Suspend),
+            Response::Ok { active: Some("alice".into()) }
+        );
+        events.lock().unwrap().clear();
+        assert_eq!(
+            handle_as(&mut o, Access::Full, Request::UnlockWithKey),
+            Response::Ok { active: Some("alice".into()) }
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "arca.unlock_persona:alice/finance",
+                "arca.unlock_persona:alice/work",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
+    }
+
+    #[test]
+    fn suspend_fails_closed_when_persona_close_or_lock_or_arca_missing() {
+        use crate::control::{handle_as, Access, Request, Response};
+
+        // 1. Arca not configured -> refuses before closing any persona apps or suspending.
+        let path1 = seat_file("suspend-noarca");
+        let events1 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut o1 = Ostiarius::new(SeqLauncher { events: events1.clone(), fail_persona_end: false })
+            .with_seat_path(path1.clone())
+            .with_power_actuator(Box::new(MockPowerActuator { events: events1.clone(), ..Default::default() }));
+        handle_as(&mut o1, Access::Full, Request::Login { user: "alice".into(), password: "pw".into(), frontend: Frontend::Gui });
+        handle_as(&mut o1, Access::Power, Request::SetLockPersonasOnSleep { user: None, personas: vec!["work".into()] });
+        events1.lock().unwrap().clear();
+        assert!(matches!(handle_as(&mut o1, Access::Power, Request::Suspend), Response::Err { .. }));
+        assert!(!events1.lock().unwrap().iter().any(|e| e.starts_with("persona_ended:") || e == "suspend"));
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path1).parent().unwrap());
+
+        // 2. persona_ended fails -> does NOT lock in Arca or suspend.
+        let path2 = seat_file("suspend-endfail");
+        let events2 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut o2 = Ostiarius::new(SeqLauncher { events: events2.clone(), fail_persona_end: true })
+            .with_seat_path(path2.clone())
+            .with_secret_vault(Box::new(MockVault { events: events2.clone(), fail_lock_persona: false }))
+            .with_power_actuator(Box::new(MockPowerActuator { events: events2.clone(), ..Default::default() }));
+        handle_as(&mut o2, Access::Full, Request::Login { user: "alice".into(), password: "pw".into(), frontend: Frontend::Gui });
+        handle_as(&mut o2, Access::Power, Request::SetLockPersonasOnSleep { user: None, personas: vec!["work".into()] });
+        events2.lock().unwrap().clear();
+        assert!(matches!(handle_as(&mut o2, Access::Power, Request::Suspend), Response::Err { .. }));
+        assert!(!events2.lock().unwrap().iter().any(|e| e.starts_with("arca.lock_persona") || e == "suspend"));
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path2).parent().unwrap());
+
+        // 3. arca.lock_persona fails -> does NOT suspend.
+        let path3 = seat_file("suspend-arcafail");
+        let events3 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut o3 = Ostiarius::new(SeqLauncher { events: events3.clone(), fail_persona_end: false })
+            .with_seat_path(path3.clone())
+            .with_secret_vault(Box::new(MockVault { events: events3.clone(), fail_lock_persona: true }))
+            .with_power_actuator(Box::new(MockPowerActuator { events: events3.clone(), ..Default::default() }));
+        handle_as(&mut o3, Access::Full, Request::Login { user: "alice".into(), password: "pw".into(), frontend: Frontend::Gui });
+        handle_as(&mut o3, Access::Power, Request::SetLockPersonasOnSleep { user: None, personas: vec!["work".into()] });
+        events3.lock().unwrap().clear();
+        assert!(matches!(handle_as(&mut o3, Access::Power, Request::Suspend), Response::Err { .. }));
+        assert!(!events3.lock().unwrap().iter().any(|e| e == "suspend"));
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&path3).parent().unwrap());
+    }
+
+    #[test]
+    fn set_lock_personas_on_sleep_validates_access_and_cleans_up_on_logout() {
+        use crate::control::{handle_as, Access, Request, Response};
+        let path = seat_file("lock-personas-val");
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut o = Ostiarius::new(SeqLauncher { events: events.clone(), fail_persona_end: false })
+            .with_seat_path(path.clone())
+            .with_secret_vault(Box::new(MockVault { events: events.clone(), fail_lock_persona: false }))
+            .with_power_actuator(Box::new(MockPowerActuator { events: events.clone(), ..Default::default() }));
+
+        handle_as(&mut o, Access::Full, Request::Login { user: "alice".into(), password: "pw".into(), frontend: Frontend::Gui });
+        handle_as(&mut o, Access::Full, Request::Login { user: "bob".into(), password: "pw".into(), frontend: Frontend::Gui });
+
+        // LockOnly peer is denied.
+        assert!(matches!(
+            handle_as(&mut o, Access::LockOnly, Request::SetLockPersonasOnSleep { user: None, personas: vec!["work".into()] }),
+            Response::Err { .. }
+        ));
+
+        // Invalid persona tokens or >8 personas are rejected.
+        for bad in ["personal", "portal", "Work", "../x", "1work", ""] {
+            assert!(matches!(
+                handle_as(&mut o, Access::Power, Request::SetLockPersonasOnSleep { user: None, personas: vec![bad.into()] }),
+                Response::Err { .. }
+            ));
+        }
+        let nine: Vec<String> = (1..=9).map(|i| format!("p{i}")).collect();
+        assert!(matches!(
+            handle_as(&mut o, Access::Power, Request::SetLockPersonasOnSleep { user: None, personas: nine }),
+            Response::Err { .. }
+        ));
+
+        // Configure Alice while Bob is active (FUS), then log Bob out: Alice's config stays intact.
+        assert_eq!(
+            handle_as(&mut o, Access::Power, Request::SetLockPersonasOnSleep { user: Some("alice".into()), personas: vec!["work".into()] }),
+            Response::Ok { active: Some("bob".into()) }
+        );
+        assert_eq!(
+            handle_as(&mut o, Access::Power, Request::SetLockPersonasOnSleep { user: Some("bob".into()), personas: vec!["school".into()] }),
+            Response::Ok { active: Some("bob".into()) }
+        );
+        assert_eq!(handle_as(&mut o, Access::Full, Request::Logout), Response::Ok { active: None });
+        assert_eq!(o.lock_personas_on_sleep.get("bob"), None);
+        assert_eq!(o.lock_personas_on_sleep.get("alice"), Some(&vec!["work".into()]));
+
+        // Log Bob back in without any personas remaining locked from his previous session.
+        assert_eq!(
+            handle_as(&mut o, Access::Full, Request::Login { user: "bob".into(), password: "pw".into(), frontend: Frontend::Gui }),
+            Response::Ok { active: Some("bob".into()) }
+        );
+        events.lock().unwrap().clear();
+        assert_eq!(handle_as(&mut o, Access::Power, Request::Suspend), Response::Ok { active: Some("bob".into()) });
+        assert_eq!(*events.lock().unwrap(), vec!["teardown:org.atrium.vestibulum", "launch:org.atrium.vestibulum", "suspend"]);
         let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
     }
 }

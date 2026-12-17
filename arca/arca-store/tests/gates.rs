@@ -513,3 +513,170 @@ fn failed_load_groups_restores_lock_state_and_secrets() {
         b"while-unlocked-secret"
     );
 }
+
+#[test]
+fn lock_persona_evicts_only_target_persona_and_rejects_access_until_unlocked() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Store::create(d.path(), "alice", &root(7)).unwrap();
+    let vol = Recipient::service("atrium-volumes").unwrap();
+    let work_vk = s
+        .add(NewItem {
+            persona: "work",
+            recipient: vol.clone(),
+            class: Class::AfterFirstUnlock,
+            kind: Kind::VolumeKey,
+            provenance: Provenance::ArcaGenerated,
+            account: "work-vol",
+            scope: b"vk-scope-work",
+            value: b"work-volume-key-material-32bytes",
+        })
+        .unwrap();
+    let work_pw = s
+        .add(NewItem {
+            persona: "work",
+            recipient: mail(),
+            class: Class::WhileUnlocked,
+            kind: Kind::Password,
+            provenance: Provenance::UserTyped,
+            account: "alice@work",
+            scope: b"",
+            value: b"work-pw",
+        })
+        .unwrap();
+    let school_pw = s
+        .add(NewItem {
+            persona: "school",
+            recipient: mail(),
+            class: Class::WhileUnlocked,
+            kind: Kind::Password,
+            provenance: Provenance::UserTyped,
+            account: "alice@school",
+            scope: b"",
+            value: b"school-pw",
+        })
+        .unwrap();
+
+    s.lock_persona("work").unwrap();
+    assert!(s.is_persona_locked("work"));
+    assert!(!s.is_persona_locked("school"));
+
+    let work_vol = Access { persona: "work", recipient: &vol };
+    let work_mail = Access { persona: "work", recipient: &mail() };
+    let school_mail = Access { persona: "school", recipient: &mail() };
+    assert!(matches!(s.release(&work_vk.id, &work_vol, None), Err(Error::Locked)));
+    assert!(matches!(s.release(&work_pw.id, &work_mail, None), Err(Error::Locked)));
+    assert!(matches!(s.list(&work_mail), Err(Error::Locked)));
+    assert!(matches!(
+        s.add(NewItem {
+            persona: "work",
+            recipient: mail(),
+            class: Class::WhileUnlocked,
+            kind: Kind::Password,
+            provenance: Provenance::UserTyped,
+            account: "blocked",
+            scope: b"",
+            value: b"x",
+        }),
+        Err(Error::Locked)
+    ));
+
+    // Another persona remains unaffected.
+    assert_eq!(s.release(&school_pw.id, &school_mail, None).unwrap().1.as_ref(), b"school-pw");
+
+    s.unlock_persona("work", None).unwrap();
+    assert!(!s.is_persona_locked("work"));
+    assert_eq!(s.release(&work_vk.id, &work_vol, None).unwrap().1.as_ref(), b"work-volume-key-material-32bytes");
+    assert_eq!(s.release(&work_pw.id, &work_mail, None).unwrap().1.as_ref(), b"work-pw");
+}
+
+#[test]
+fn lock_persona_evicts_tpm_persona_secret_and_unlock_requires_it() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Store::create(d.path(), "alice", &root(8)).unwrap();
+    let sec_work = arca_store::secret::LockedBuf::from_slice(&[0x42u8; 32]).unwrap();
+    let sec_fin = arca_store::secret::LockedBuf::from_slice(&[0x43u8; 32]).unwrap();
+    let wrong = arca_store::secret::LockedBuf::from_slice(&[0x99u8; 32]).unwrap();
+    s.rotate_persona_secret("work", sec_work).unwrap();
+    s.rotate_persona_secret("finance", sec_fin).unwrap();
+
+    let work_item = s
+        .add(NewItem {
+            persona: "work",
+            recipient: mail(),
+            class: Class::AfterFirstUnlock,
+            kind: Kind::Password,
+            provenance: Provenance::UserTyped,
+            account: "w",
+            scope: b"",
+            value: b"w-sec",
+        })
+        .unwrap();
+    let fin_item = s
+        .add(NewItem {
+            persona: "finance",
+            recipient: mail(),
+            class: Class::AfterFirstUnlock,
+            kind: Kind::Password,
+            provenance: Provenance::UserTyped,
+            account: "f",
+            scope: b"",
+            value: b"f-sec",
+        })
+        .unwrap();
+
+    s.lock_persona("work").unwrap();
+    s.lock_persona("finance").unwrap();
+    assert!(!s.has_persona_secret("work"));
+    assert!(!s.has_persona_secret("finance"));
+
+    // Wrong or missing secret fails closed even while another persona is still locked.
+    assert!(matches!(s.unlock_persona("work", None), Err(Error::Unsealed)));
+    assert!(s.is_persona_locked("work"));
+    assert!(matches!(s.unlock_persona("work", Some(wrong)), Err(Error::Unsealed)));
+    assert!(s.is_persona_locked("work"));
+
+    let right_work = arca_store::secret::LockedBuf::from_slice(&[0x42u8; 32]).unwrap();
+    s.unlock_persona("work", Some(right_work)).unwrap();
+    assert!(!s.is_persona_locked("work"));
+    assert!(s.has_persona_secret("work"));
+    assert!(s.is_persona_locked("finance"));
+    assert_eq!(
+        s.release(&work_item.id, &Access { persona: "work", recipient: &mail() }, None).unwrap().1.as_ref(),
+        b"w-sec"
+    );
+
+    let right_fin = arca_store::secret::LockedBuf::from_slice(&[0x43u8; 32]).unwrap();
+    s.unlock_persona("finance", Some(right_fin)).unwrap();
+    assert_eq!(
+        s.release(&fin_item.id, &Access { persona: "finance", recipient: &mail() }, None).unwrap().1.as_ref(),
+        b"f-sec"
+    );
+}
+
+#[test]
+fn lock_and_unlock_whole_store_clears_locked_personas() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Store::create(d.path(), "alice", &root(9)).unwrap();
+    let item = s
+        .add(NewItem {
+            persona: "work",
+            recipient: mail(),
+            class: Class::WhileUnlocked,
+            kind: Kind::Password,
+            provenance: Provenance::UserTyped,
+            account: "a",
+            scope: b"",
+            value: b"v",
+        })
+        .unwrap();
+    s.lock_persona("work").unwrap();
+    assert!(s.is_persona_locked("work"));
+    s.lock();
+    assert!(!s.is_persona_locked("work"));
+    s.unlock(&root(9)).unwrap();
+    assert!(!s.is_persona_locked("work"));
+    assert_eq!(
+        s.release(&item.id, &Access { persona: "work", recipient: &mail() }, None).unwrap().1.as_ref(),
+        b"v"
+    );
+}

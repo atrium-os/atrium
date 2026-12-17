@@ -577,3 +577,138 @@ fn a_removed_persona_is_destroyed_whole_and_its_sticks_lock() {
     let r = destroy(&mut s, &vols, "work");
     assert_eq!((r.status, r.body.bytes()), (status::OK, &0u32.to_le_bytes()[..]));
 }
+
+#[test]
+fn v_lock_persona_drops_only_target_persona_key_and_unlock_reloads_it() {
+    let (_d, mut s, k) = setup();
+    let vols = Label::Service("atrium-volumes".into());
+    let mint_group = |s: &mut State, persona: &str, group: u64| {
+        let r = s.handle(&vols, volume_op::VK_MINT, &body(|w| {
+            w.str("alice");
+            w.str(persona);
+            w.raw(&UUID);
+            w.u64(group);
+            w.str("Persona folders");
+        }));
+        assert_eq!(r.status, status::OK);
+        r.body.bytes().to_vec()
+    };
+    let personal_k = mint_group(&mut s, "personal", 1);
+    let work_k = mint_group(&mut s, "work", 2);
+    let school_k = mint_group(&mut s, "school", 3);
+
+    // Store an app secret in "work" too so we verify Vestibulum persona lock evicts both keys & items.
+    let work_app = Label::App {
+        user: "alice".into(),
+        publisher: [7; 32],
+        app_id: "org.example.notes".into(),
+        persona: Some("work".into()),
+    };
+    // Mint/store under main isn't persona-scoped; verify directly on VK_LOAD + VK_RECORD and V_LOCK_PERSONA gates.
+    assert_eq!(
+        s.handle(&work_app, op::V_LOCK_PERSONA, &body(|w| { w.str("alice"); w.str("work"); })).status,
+        status::DENIED,
+        "only Vestibulum may call V_LOCK_PERSONA"
+    );
+    assert_eq!(
+        s.handle(&Label::Vestibulum, op::V_LOCK_PERSONA, &body(|w| { w.str("alice"); w.str("personal"); })).status,
+        status::DENIED,
+        "Personal cannot be sleep-locked separately"
+    );
+    assert_eq!(
+        s.handle(&Label::Vestibulum, op::V_LOCK_PERSONA, &body(|w| { w.str("alice"); w.str("main"); })).status,
+        status::DENIED,
+        "main cannot be sleep-locked separately"
+    );
+
+    let r = s.handle(&Label::Vestibulum, op::V_LOCK_PERSONA, &body(|w| {
+        w.str("alice");
+        w.str("work");
+    }));
+    assert_eq!(r.status, status::OK);
+
+    let ids: Vec<Vec<u8>> = k.lock().unwrap().loaded.iter().map(|(i, _)| i.key_id.to_vec()).collect();
+    assert!(!ids.contains(&work_k), "work's Tessera group key must drop on V_LOCK_PERSONA");
+    assert!(ids.contains(&personal_k), "personal's key must remain loaded");
+    assert!(ids.contains(&school_k), "school's key must remain loaded");
+
+    // Locked persona rejects VK_LOAD and VK_MINT while unlocked personas still work.
+    assert_eq!(load(&mut s, &vols, "alice", "work", &work_k, UUID, 2), status::LOCKED);
+    assert_eq!(load(&mut s, &vols, "alice", "school", &school_k, UUID, 3), status::OK);
+
+    // Idempotent second lock succeeds cleanly.
+    assert_eq!(
+        s.handle(&Label::Vestibulum, op::V_LOCK_PERSONA, &body(|w| { w.str("alice"); w.str("work"); })).status,
+        status::OK
+    );
+
+    // Unlock restores access and reloads work's Tessera group key into the keyring.
+    assert_eq!(
+        s.handle(&work_app, op::V_UNLOCK_PERSONA, &body(|w| { w.str("alice"); w.str("work"); })).status,
+        status::DENIED,
+        "only Vestibulum may call V_UNLOCK_PERSONA"
+    );
+    assert_eq!(
+        s.handle(&Label::Vestibulum, op::V_UNLOCK_PERSONA, &body(|w| { w.str("alice"); w.str("work"); })).status,
+        status::OK
+    );
+    let ids_after: Vec<Vec<u8>> = k.lock().unwrap().loaded.iter().map(|(i, _)| i.key_id.to_vec()).collect();
+    assert!(ids_after.contains(&work_k), "V_UNLOCK_PERSONA must reload work's group key");
+    assert_eq!(load(&mut s, &vols, "alice", "work", &work_k, UUID, 2), status::OK);
+}
+
+#[test]
+fn v_lock_persona_fails_closed_if_tkey_drop_errors() {
+    use arcad::volume::{FdeBind, FdeExport, FdeKernelStatus, Keyring, LoadInfo};
+
+    struct FailDropKeyring {
+        inner: Arc<Mutex<MemKeyring>>,
+    }
+    impl Keyring for FailDropKeyring {
+        fn load(&mut self, info: &LoadInfo, key: &[u8; 32]) -> Result<(), i32> {
+            self.inner.lock().unwrap().load(info, key)
+        }
+        fn drop_key(&mut self, _key_id: &[u8; 16]) -> Result<(), i32> {
+            Err(libc::EIO)
+        }
+        fn generation(&mut self, key_id: &[u8; 16]) -> Result<u64, i32> {
+            self.inner.lock().unwrap().generation(key_id)
+        }
+        fn fde_get_arca_bind(&mut self) -> Result<FdeBind, i32> {
+            self.inner.lock().unwrap().fde_get_arca_bind()
+        }
+        fn fde_export_once(&mut self) -> Result<FdeExport, i32> {
+            self.inner.lock().unwrap().fde_export_once()
+        }
+        fn fde_status(&mut self) -> Result<FdeKernelStatus, i32> {
+            self.inner.lock().unwrap().fde_status()
+        }
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    let mut s = State::new(d.path().into()).unwrap();
+    assert_eq!(
+        s.handle(&Label::Vestibulum, op::V_CREATE, &body(|w| { w.str("alice"); w.raw(&[1u8; 32]); })).status,
+        status::OK
+    );
+    let inner = Arc::new(Mutex::new(MemKeyring::default()));
+    s.keyring = Some(Box::new(FailDropKeyring { inner: inner.clone() }));
+    let vols = Label::Service("atrium-volumes".into());
+    let mint_r = s.handle(&vols, volume_op::VK_MINT, &body(|w| {
+        w.str("alice");
+        w.str("work");
+        w.raw(&UUID);
+        w.u64(9);
+        w.str("Work");
+    }));
+    assert_eq!(mint_r.status, status::OK);
+    let work_k = mint_r.body.bytes().to_vec();
+
+    // TKEY_DROP EIO must abort V_LOCK_PERSONA without marking the persona locked.
+    let lock_r = s.handle(&Label::Vestibulum, op::V_LOCK_PERSONA, &body(|w| {
+        w.str("alice");
+        w.str("work");
+    }));
+    assert_eq!(lock_r.status, status::INTERNAL);
+    assert_eq!(load(&mut s, &vols, "alice", "work", &work_k, UUID, 9), status::OK);
+}

@@ -1775,53 +1775,84 @@ impl TpmRuntime {
         let srk = self.create_verified_srk()?;
         let res = (|| -> Result<(), Error> {
             for blob in blobs {
-                let (item_handle, item_name) = self
-                    .client
-                    .load(
-                        srk.handle,
-                        &srk.name,
-                        &blob.out_private,
-                        &blob.out_public,
-                        Auth::empty_password(),
-                    )
-                    .map_err(map_tpm_err)?;
-                let item_res = (|| -> Result<(), Error> {
-                    let mut sess = self
-                        .client
-                        .start_auth_session(
-                            Some((srk.handle, &self.pin.public)),
-                            None,
-                            TPM_SE_HMAC,
-                            true,
-                        )
-                        .map_err(map_tpm_err)?;
-                    let sensitive = self.client.unseal(
-                        item_handle,
-                        &item_name,
-                        Auth::Session {
-                            session: &mut sess,
-                            auth_value: &[],
-                            decrypt_cmd: false,
-                            encrypt_resp: true,
-                        },
-                    );
-                    let _ = self.client.flush_context(sess.handle());
-                    let sensitive = sensitive.map_err(map_tpm_err)?;
-                    if sensitive.as_slice().len() != 32 {
-                        return Err(Error::Corrupt("persona secret length"));
-                    }
-                    let buf = LockedBuf::from_slice(sensitive.as_slice())?;
-                    out.insert(blob.persona, buf);
-                    Ok(())
-                })();
-                let _ = self.client.flush_context(item_handle);
-                item_res?;
+                let buf = self.unseal_persona_blob(&srk, &blob)?;
+                out.insert(blob.persona, buf);
             }
             Ok(())
         })();
         let _ = self.client.flush_context(srk.handle);
         res?;
         Ok(out)
+    }
+
+    fn unseal_persona_blob(
+        &mut self,
+        srk: &CreatedPrimary,
+        blob: &SealedPersonaBlob,
+    ) -> Result<LockedBuf, Error> {
+        let (item_handle, item_name) = self
+            .client
+            .load(
+                srk.handle,
+                &srk.name,
+                &blob.out_private,
+                &blob.out_public,
+                Auth::empty_password(),
+            )
+            .map_err(map_tpm_err)?;
+        let item_res = (|| -> Result<LockedBuf, Error> {
+            let mut sess = self
+                .client
+                .start_auth_session(
+                    Some((srk.handle, &self.pin.public)),
+                    None,
+                    TPM_SE_HMAC,
+                    true,
+                )
+                .map_err(map_tpm_err)?;
+            let sensitive = self.client.unseal(
+                item_handle,
+                &item_name,
+                Auth::Session {
+                    session: &mut sess,
+                    auth_value: &[],
+                    decrypt_cmd: false,
+                    encrypt_resp: true,
+                },
+            );
+            let _ = self.client.flush_context(sess.handle());
+            let sensitive = sensitive.map_err(map_tpm_err)?;
+            if sensitive.as_slice().len() != 32 {
+                return Err(Error::Corrupt("persona secret length"));
+            }
+            Ok(LockedBuf::from_slice(sensitive.as_slice())?)
+        })();
+        let _ = self.client.flush_context(item_handle);
+        item_res
+    }
+
+    /// Unseal a single persona's TPM wrapping secret from `<user_dir>/personas/<stem>.tpm`.
+    pub fn unseal_persona_secret(
+        &mut self,
+        user_dir: &Path,
+        persona: &str,
+    ) -> Result<Option<LockedBuf>, Error> {
+        if !valid_persona(persona) {
+            return Err(Error::BadInput("persona"));
+        }
+        let stem = persona_file_stem(persona);
+        let path = user_dir.join("personas").join(format!("{stem}.tpm"));
+        if !path.exists() {
+            return Ok(None);
+        }
+        let blob = SealedPersonaBlob::read_from(&path)?;
+        if blob.persona != persona || persona_file_stem(&blob.persona) != stem {
+            return Err(Error::Corrupt("persona.tpm stem mismatch"));
+        }
+        let srk = self.create_verified_srk()?;
+        let res = self.unseal_persona_blob(&srk, &blob);
+        let _ = self.client.flush_context(srk.handle);
+        res.map(Some)
     }
 
     /// Recover all persona wrapping secrets from `<user_dir>/personas/*.rec` using `recovery`

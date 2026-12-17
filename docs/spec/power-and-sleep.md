@@ -1,6 +1,6 @@
 # Power Management, Idle Behavior, and System Sleep
 
-**Status:** Phases 0–5 + Decision D4 implemented & verified (2026-12-17)
+**Status:** Phases 0–5 + Decisions D2 (persona lock) & D4 implemented & verified (2026-12-17)
 **Target:** FreeBSD 16.0-CURRENT (`arm64` / `amd64`), `atrium_gpu_amd*`, `tessera_fs.ko`, `frescod`, `lyrad`, `moderamend`, `ostiarius`, `forum-*`
 
 ---
@@ -24,7 +24,7 @@ With bootless kernel live patching (KLP) and lockstep A/B updates, an Atrium mac
 - **D1 — Power authority placement:** Extend `moderamend` (`_moderamen`, unprivileged) to own auto-posture calculation, the idle state machine, and blank/sleep inhibitor leases. Delegate privileged host actions (`Suspend`/`Reboot`/`Shutdown`, baseline `kern.sched.power_policy`/`energy_cap_mw` writes, `/dev/backlight/*`) to `ostiarius` (`portcullis/ostiarius`). Zero new code in `portcullisd`.
 - **D2 — Sealed keys across sleep:**
   - **Baseline:** Enforce pre-sleep screen lock via `ostiarius::lock_screen` (which unmounts removable Capsa media via `dispensatord` and clears biometric state in `sigillumd`), flush and quiesce Tessera via `MNT_SUSPEND`, and purge decrypted CAS read caches (`cas_pack`/`cas_byte`) during `MNT_SUSPEND` so instant wake works for running persona apps while minimizing plaintext in RAM.
-  - **Follow-up:** Optional per-persona *"Lock persona on sleep"* setting in Curia (closing that persona's apps and calling `TKEY_DROP` + `arcad` lock before sleep).
+  - **Follow-up (implemented):** Optional per-persona *"Lock persona on sleep"* setting in Curia (closing that persona's apps and unmounting its overlays via `portcullisd`, dropping its Tessera key-group keys via `TKEY_DROP`, and locking its Arca partition/TPM wrapping secret before sleep, then unlocking it on re-authentication).
 - **D3 — Display off on lock:** After locking, issue real `COMMIT_OFF` + backlight off following a short grace period (**15 s on battery / 30 s on AC**, immediate on lid close with no external monitor). On any `tactus` wake event, `frescod` re-modesets and paints **only** the `vestibulum --lock` surface before exposing unlocked content.
 - **D4 — Tier-2/3 `RoutingBackend` dynamic energy surface:** Implemented in `aqueduct-gpu-host` using a read-only kernel energy surface (`kern.sched.effective_power_policy`, `dev.atrium_gpu_amd_pci.0.power.*`) and host CPU/GPU capability auto-probing, avoiding hardcoded Apple M4 Max or static `Perf` assumptions.
 
@@ -294,3 +294,25 @@ Eliminate the high-rate periodic polling floor:
 - `cargo test --locked --lib -- --skip moltenvk::tests`: **255 passed, 0 failed** (2 ignored, 11 `moltenvk::tests` filtered; includes 4 `energy_surface::tests`, `frame_router_dynamic_mode_and_live_gpu_state_shift_verdict`, and `dynamic_energy_surface_migrates_between_tier2_and_tier3`).
 - `cargo test --locked --test gpu_hotswap --test routing_live`: **7 passed, 0 failed** (`gpu_hotswap`) + **3 passed, 0 failed** (`routing_live`).
 - `cargo check --locked --target aarch64-unknown-freebsd --lib --bins` and `cargo check --locked --lib --bins`: clean (`0` errors).
+
+---
+
+## 16. D2 Per-Persona "Lock persona on sleep" Toggle As-Built (2026-12-17)
+
+### Modified Files
+- **`arca/arca-store/src/store.rs` & `arca/arca-store/tests/gates.rs`:** Added per-persona lock/unlock state (`locked_personas: HashMap<String, Vec<[u8; 16]>>`), `Store::{is_persona_locked, lock_persona, unlock_persona}`, shared `insert_loaded_group` helper, and `Error::Locked` guards across `add`, `locate` (`meta`/`release`/`update`/`set_flags`/`set_scope`/`delete`), `list`, `forget`, `forget_persona`, and `rotate_persona_secret`; cleared `locked_personas` on full `Store::lock` / `install_unlocked_keys`. Added 3 gates verifying isolated persona eviction, TPM wrapping-secret eviction/verification on unlock even while another persona remains locked, and full-store lock clearing (`27/27`).
+- **`arca/arcad/src/{proto.rs,tpm.rs,handles.rs,server/mail_refresh.rs,client.rs,server.rs}` & `arca/arcad/tests/volume.rs`:** Added Vestibulum ops `op::V_LOCK_PERSONA` (`0x48`) and `op::V_UNLOCK_PERSONA` (`0x49`), `TpmRuntime::unseal_persona_secret` (sharing `unseal_persona_blob`), `Handles::lock_persona`, `Lease::belongs_to_persona`, per-persona `group_keys: HashMap<String, Vec<(String, [u8; 16])>>`, `volume_store` locked check, `VestibulumLink::{lock_persona, unlock_persona}`, fail-closed `TKEY_DROP` before locking, and `TKEY_LOAD` reload on unlock (`19/19` lib + `17/17` `volume`).
+- **`portcullis/{portcullis-overlay/src/lib.rs,portcullis-ipc/src/lib.rs,portcullisd/src/{background.rs,background_run.rs,main.rs}}`:** Added generic per-persona overlay teardown (`persona_places`, `teardown_persona`, `teardown_persona_forced`), optional `persona: Option<String>` on `Request::SessionEnded`, `background::Registry::stop_persona` (+ `State::Stopped` handling in `on_exit`), and `persona_ended` sharing `unmount_with_retries` in `portcullisd` with zero sleep/power/Curia logic (`portcullis-ipc` `10/10`, `portcullis-overlay` `8/8`, `portcullisd` `--lib` `123/123`).
+- **`portcullis/ostiarius/src/{lib.rs,main.rs}`:** Added `Launcher::persona_ended`, `SecretVault` seam + `with_secret_vault`, in-memory `lock_personas_on_sleep` / `sleep_locked_personas` maps, `set_lock_personas_on_sleep` (`MAX_LOCK_PERSONAS = 8`, `valid_person_persona`), `Request::SetLockPersonasOnSleep` (`Access::Full` and `Access::Power`, denied on `Access::LockOnly`), fail-closed `suspend()` sequence (`lock_screen` -> `persona_ended` -> `arca.lock_persona` -> `power.suspend`), post-unlock `unlock_sleep_personas` on `Request::Unlock` and `unlock_with_sigillum(&mut self)`, `logout()` cleanup, and daemon `.with_arca(...)` wiring via `$ARCA_SOCKET` (`47/47`).
+- **`moderamen/src/{proto.rs,power.rs,power_actuator.rs,server.rs}` & `moderamen/tests/power_policy.rs`:** Added `MAX_LOCK_PERSONAS = 8`, `valid_persona_name`, `PowerStatusSnapshot::lock_personas_on_sleep`, `PowerFrame::SetPersonaLockOnSleep`, per-owner `lock_personas_on_sleep` policy in `PowerCoordinator`, `OstiariusPowerReq::SetLockPersonasOnSleep` with `15 s` suspend timeout in `HostPowerActuator`, and fail-closed pre-suspend sync on both `UserPowerAction::Suspend` and idle/lid `SuspendSystem` (`46/46`).
+- **`curia/src/{power.rs,view.rs}` & `curia/tests/chrome.rs`:** Added `lock_personas_on_sleep` parsing, `PowerWant::SetPersonaLockOnSleep`, `15 s` suspend timeout, validated JSON framing, and **"Persona sleep security"** section card on `Which::Power` (`Look::Active` `"Lock on sleep"` / `Look::Secondary` `"Keep open"`, `0` `accent_fill` CTAs) (`98/98`).
+
+### Verification
+- `arca-store`: **27/27** (`3` lib + `23` `gates` + `1` `state_machine`).
+- `arcad`: **19/19** lib + **17/17** `tests/volume.rs`.
+- `portcullis`: `ostiarius` **47/47**, `portcullis-ipc` **10/10**, `portcullis-overlay` **8/8**, `portcullisd --lib` **123/123**.
+- `moderamen`: **46/46** (`23` lib + `6` `e2e_phase1` + `4` `power_policy` + `10` `security_and_lease` + `3` `state_machine`).
+- `curia`: **98/98** (`90` lib + `7` `chrome` + `1` `details_label_wire`).
+- `python3 scripts/licence-audit.py --offline arca/arca-store arca/arcad portcullis moderamen curia`: **7 lockfiles, 365 crate versions, 0 failing, 0 not checked**.
+- `aarch64-unknown-freebsd` release cross-builds: `arcad`, `portcullisd`, `ostiarius`, `moderamend`, and `curia` all clean (**0 errors**).
+- `sh scripts/power-sleep-soak-gate.sh --host-only`: **10 ok, 0 failed**.

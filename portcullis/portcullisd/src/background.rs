@@ -149,6 +149,9 @@ impl Registry {
         if i.state == State::Quit {
             return Next::Stop("quit");
         }
+        if i.state == State::Stopped {
+            return Next::Stop("stopped");
+        }
         let stop = match exit {
             Exit::Code(0) => Some("exited cleanly"),
             Exit::LaunchFailed => Some("could not start"),
@@ -220,6 +223,20 @@ impl Registry {
     /// afresh.
     pub fn ended(&mut self, user: &str) {
         self.people.remove(user);
+    }
+
+    /// Stop background supervision for every app of `user` running in `persona`
+    /// so quiescing that persona does not immediately respawn them.
+    pub fn stop_persona(&mut self, user: &str, persona: &str) -> usize {
+        let Some(p) = self.people.get_mut(user) else { return 0 };
+        let mut stopped = 0;
+        for (k, inst) in p.apps.iter_mut() {
+            if k.persona.as_deref() == Some(persona) && !matches!(inst.state, State::Stopped | State::Quit) {
+                inst.state = State::Stopped;
+                stopped += 1;
+            }
+        }
+        stopped
     }
 
     /// `user`'s instances and their states, by app then persona.
@@ -336,5 +353,21 @@ mod tests {
         assert_eq!(r.sign_in("bob", many).len(), MAX_PER_PERSON);
         assert!(r.opened("bob", &k("org.x.more", None)).is_none());
         assert!(r.opened("carol", &bar).is_none(), "no session: not supervised");
+    }
+
+    #[test]
+    fn stop_persona_stops_only_that_personas_background_apps() {
+        let mut r = Registry::default();
+        let personal = k("org.x.bar", None);
+        let work = k("org.x.bar", Some("work"));
+        let school = k("org.x.bar", Some("school"));
+        assert_eq!(r.sign_in("alice", [personal.clone(), work.clone(), school.clone()]).len(), 3);
+        let work_run = run(&r, "alice", &work);
+        let personal_run = run(&r, "alice", &personal);
+        assert_eq!(r.stop_persona("alice", "work"), 1);
+        assert_eq!(r.stop_persona("alice", "work"), 0, "idempotent");
+        assert_eq!(r.on_exit("alice", &work, work_run, Exit::Signal, Instant::now(), OK), Next::Stop("stopped"));
+        assert_eq!(r.on_exit("alice", &personal, personal_run, Exit::Signal, Instant::now(), OK), Next::Restart);
+        assert!(r.live("alice"));
     }
 }

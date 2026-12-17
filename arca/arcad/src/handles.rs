@@ -164,6 +164,11 @@ impl Handles {
         self.map.retain(|_, e| e.user != user);
     }
 
+    /// Lock a single persona: evict pending/bound handles for `(user, persona)`.
+    pub fn lock_persona(&mut self, user: &str, persona: &str) {
+        self.map.retain(|_, e| !(e.user == user && e.persona == persona));
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }

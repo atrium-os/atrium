@@ -255,6 +255,7 @@ pub fn run_server_on_listeners(
 }
 
 fn current_snapshot(
+    cfg: &ServerConfig,
     coordinator: &LeaseCoordinator,
     power_coord: &PowerCoordinator,
     power_enabled: bool,
@@ -262,10 +263,15 @@ fn current_snapshot(
 ) -> StatusSnapshot {
     let base = coordinator.status_snapshot();
     if power_enabled {
-        base.with_power(power_coord.status_snapshot(now))
+        let owner = active_seat_owner(&cfg.seat_path);
+        base.with_power(power_coord.status_snapshot_for(now, owner.as_deref()))
     } else {
         base
     }
+}
+
+fn active_seat_owner(seat_path: &std::path::Path) -> Option<String> {
+    seat_path.to_str().and_then(portcullis_peer::seat::active_at)
 }
 
 fn is_seat_locked(seat_path: &std::path::Path) -> bool {
@@ -274,12 +280,45 @@ fn is_seat_locked(seat_path: &std::path::Path) -> bool {
         .is_some_and(portcullis_peer::seat::is_locked_at)
 }
 
+fn execute_suspend_with_persona_sync(
+    seat_path: &std::path::Path,
+    power_coord: &PowerCoordinator,
+    power_actuator: &mut dyn PowerActuatorSink,
+) -> io::Result<()> {
+    if let Some(owner) = active_seat_owner(seat_path) {
+        let personas = power_coord.lock_personas_for(Some(&owner));
+        if !personas.is_empty() {
+            power_actuator.execute(&PowerAction::SetLockPersonasOnSleep { owner, personas })?;
+        }
+    }
+    power_actuator.execute(&PowerAction::SuspendSystem)
+}
+
 fn dispatch_power_actions(
     actions: &[PowerAction],
     power_actuator: &mut dyn PowerActuatorSink,
 ) {
     for action in actions {
         if let Err(e) = power_actuator.execute(action) {
+            eprintln!("moderamend: power action {action:?} failed: {e}");
+        }
+    }
+}
+
+fn dispatch_power_actions_for_seat(
+    seat_path: &std::path::Path,
+    power_coord: &PowerCoordinator,
+    actions: &[PowerAction],
+    power_actuator: &mut dyn PowerActuatorSink,
+) {
+    for action in actions {
+        let res = match action {
+            PowerAction::SuspendSystem => {
+                execute_suspend_with_persona_sync(seat_path, power_coord, power_actuator)
+            }
+            other => power_actuator.execute(other),
+        };
+        if let Err(e) = res {
             eprintln!("moderamend: power action {action:?} failed: {e}");
         }
     }
@@ -327,7 +366,7 @@ pub fn run_server_with_power(
         let locked = is_seat_locked(&cfg.seat_path);
         let init_actions = power_coord.tick(start_now, locked);
         dispatch_power_actions(&init_actions, power_actuator);
-        status_hub.publish(current_snapshot(&coordinator, &power_coord, true, start_now));
+        status_hub.publish(current_snapshot(&cfg, &coordinator, &power_coord, true, start_now));
     }
 
     while !stop.load(Ordering::Relaxed) {
@@ -483,7 +522,7 @@ pub fn run_server_with_power(
                                 } else {
                                     power_coord.on_acpi_event(&acpi_ev, ev_now, ev_locked)
                                 };
-                                dispatch_power_actions(&acts, power_actuator);
+                                dispatch_power_actions_for_seat(&cfg.seat_path, &power_coord, &acts, power_actuator);
                             }
                             Ok(Some(_)) => {}
                             Ok(None) => break,
@@ -652,6 +691,7 @@ pub fn run_server_with_power(
                             conn.id,
                             &conn.peer,
                             frame,
+                            &cfg.seat_path,
                             frame_locked,
                             &mut power_coord,
                             power_actuator,
@@ -680,6 +720,7 @@ pub fn run_server_with_power(
                     downstream.revoke(&dropped);
                     power_coord.set_game_mode_active(coordinator.active().is_some());
                     status_hub.publish(current_snapshot(
+                        &cfg,
                         &coordinator,
                         &power_coord,
                         power_enabled,
@@ -702,6 +743,7 @@ pub fn run_server_with_power(
             downstream.revoke(&revoked);
             power_coord.set_game_mode_active(coordinator.active().is_some());
             status_hub.publish(current_snapshot(
+                &cfg,
                 &coordinator,
                 &power_coord,
                 power_enabled,
@@ -722,8 +764,8 @@ pub fn run_server_with_power(
                 }
             }
             let power_acts = power_coord.tick(tick_now, tick_locked);
-            dispatch_power_actions(&power_acts, power_actuator);
-            status_hub.publish(current_snapshot(&coordinator, &power_coord, true, tick_now));
+            dispatch_power_actions_for_seat(&cfg.seat_path, &power_coord, &power_acts, power_actuator);
+            status_hub.publish(current_snapshot(&cfg, &coordinator, &power_coord, true, tick_now));
         }
     }
 
@@ -736,12 +778,21 @@ pub fn run_server_with_power(
     Ok(())
 }
 
+fn resolve_power_owner(peer: &PowerPeer, seat_path: &std::path::Path) -> Option<String> {
+    if peer.owner != "root" && peer.owner != "_login" {
+        Some(peer.owner.clone())
+    } else {
+        active_seat_owner(seat_path)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_power_frame(
     now: Instant,
     peer_id: u64,
     peer: &PowerPeer,
     frame: PowerFrame,
+    seat_path: &std::path::Path,
     seat_locked: bool,
     power_coord: &mut PowerCoordinator,
     power_actuator: &mut dyn PowerActuatorSink,
@@ -749,7 +800,8 @@ fn handle_power_frame(
     match frame {
         PowerFrame::QueryPower => {
             power_coord.prune_expired(now);
-            PowerReply::Status(power_coord.status_snapshot(now))
+            let owner = resolve_power_owner(peer, seat_path);
+            PowerReply::Status(power_coord.status_snapshot_for(now, owner.as_deref()))
         }
         PowerFrame::AcquireInhibit {
             kind,
@@ -814,6 +866,31 @@ fn handle_power_frame(
             dispatch_power_actions(&acts, power_actuator);
             PowerReply::Ok
         }
+        PowerFrame::SetPersonaLockOnSleep { persona, lock } => {
+            if peer.access != PowerAccess::Control {
+                return PowerReply::Denied {
+                    reason: "set_persona_lock_on_sleep requires control privilege".into(),
+                };
+            }
+            let Some(owner) = resolve_power_owner(peer, seat_path) else {
+                return PowerReply::Denied {
+                    reason: "no active session owner for persona sleep lock".into(),
+                };
+            };
+            match power_coord.set_persona_lock_on_sleep(&owner, &persona, lock) {
+                Ok(acts) => {
+                    for action in &acts {
+                        if let Err(e) = power_actuator.execute(action) {
+                            return PowerReply::Denied {
+                                reason: bound_reason(&e.to_string()),
+                            };
+                        }
+                    }
+                    PowerReply::Ok
+                }
+                Err(msg) => PowerReply::Denied { reason: msg.into() },
+            }
+        }
         PowerFrame::RequestAction { action } => {
             if peer.access != PowerAccess::Control {
                 return PowerReply::Denied {
@@ -822,7 +899,9 @@ fn handle_power_frame(
             }
             let res = match action {
                 UserPowerAction::Lock => power_actuator.execute(&PowerAction::LockSession),
-                UserPowerAction::Suspend => power_actuator.execute(&PowerAction::SuspendSystem),
+                UserPowerAction::Suspend => {
+                    execute_suspend_with_persona_sync(seat_path, power_coord, power_actuator)
+                }
                 UserPowerAction::Reboot => power_actuator.request_reboot(),
                 UserPowerAction::Shutdown => power_actuator.request_shutdown(),
             };

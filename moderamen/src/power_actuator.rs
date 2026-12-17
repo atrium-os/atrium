@@ -16,6 +16,7 @@ use crate::proto::{read_frame, write_frame};
 pub const DEFAULT_OSTIARIUS_SOCKET: &str = "/atrium/sockets/ostiarius/ostiarius.sock";
 
 const IO_TIMEOUT: Duration = Duration::from_millis(250);
+const SUSPEND_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_OSTIARIUS_REPLY_BYTES: usize = 4096;
 
 /// Sink executing [`PowerAction`] and user power commands against downstream actuators.
@@ -54,6 +55,10 @@ enum OstiariusPowerReq {
     SetPowerPolicy { policy: u8 },
     SetEnergyCapMw { cap_mw: u64 },
     SetBacklight { percent: u8 },
+    SetLockPersonasOnSleep {
+        user: Option<String>,
+        personas: Vec<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -99,7 +104,12 @@ impl HostPowerActuator {
 
 fn call_ostiarius_at(sock: &Path, req: &OstiariusPowerReq) -> io::Result<()> {
     let mut s = UnixStream::connect(sock)?;
-    let _ = s.set_read_timeout(Some(IO_TIMEOUT));
+    let read_timeout = if matches!(req, OstiariusPowerReq::Suspend) {
+        SUSPEND_IO_TIMEOUT
+    } else {
+        IO_TIMEOUT
+    };
+    let _ = s.set_read_timeout(Some(read_timeout));
     let _ = s.set_write_timeout(Some(IO_TIMEOUT));
     let mut line = serde_json::to_vec(req)
         .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e.to_string()))?;
@@ -160,6 +170,12 @@ impl PowerActuatorSink for HostPowerActuator {
             }
             PowerAction::LockSession => self.call_ostiarius(&OstiariusPowerReq::Lock),
             PowerAction::SuspendSystem => self.call_ostiarius(&OstiariusPowerReq::Suspend),
+            PowerAction::SetLockPersonasOnSleep { owner, personas } => {
+                self.call_ostiarius(&OstiariusPowerReq::SetLockPersonasOnSleep {
+                    user: Some(owner.clone()),
+                    personas: personas.clone(),
+                })
+            }
             PowerAction::SetDisplayBlank(blank) => {
                 match self.call_frescod(&FrescodRequest::SetDisplayBlank { blank: *blank })? {
                     FrescodReply::DisplayBlankOk { .. } => Ok(()),

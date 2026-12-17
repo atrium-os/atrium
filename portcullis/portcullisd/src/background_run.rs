@@ -171,6 +171,11 @@ pub fn list(shared: &Mutex<Tenants>, user: &str) -> Vec<portcullis_ipc::Backgrou
     }).collect()
 }
 
+/// Stop background supervision for `user`'s `persona` without ending the rest of their session.
+pub fn stop_persona(user: &str, persona: &str) {
+    reg().stop_persona(user, persona);
+}
+
 /// The person quit `k` from the bar: it is not started again this session,
 /// and its processes are ended (its launch thread then tears the jail down).
 pub fn quit(user: &str, k: &Key) -> Result<(), String> {

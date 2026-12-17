@@ -52,6 +52,9 @@ pub const MAX_BACKGROUND_JAILS: usize = 256;
 /// Maximum `[[notifications]]` / `[[apps]]` entries accepted from `game-mode.toml`.
 pub const MAX_CONFIG_ENTRIES: usize = 256;
 
+/// Maximum number of named personas per user configured to lock on sleep.
+pub const MAX_LOCK_PERSONAS: usize = 8;
+
 /// Recommended `forum-wm -> moderamend` heartbeat cadence (2 s).
 pub const DEFAULT_WM_HEARTBEAT_INTERVAL_MS: u64 = 2_000;
 
@@ -374,6 +377,8 @@ pub struct PowerStatusSnapshot {
     pub sleep_inhibited: bool,
     pub active_inhibitors: usize,
     pub timeouts: IdleTimeouts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock_personas_on_sleep: Vec<String>,
 }
 
 /// Explicit user-requested power transition from session chrome (`forum-bar`, `vestibulum`).
@@ -411,6 +416,10 @@ pub enum PowerFrame {
     NoteActivity,
     SetExternalDisplays {
         count: u32,
+    },
+    SetPersonaLockOnSleep {
+        persona: String,
+        lock: bool,
     },
 }
 
@@ -466,6 +475,19 @@ pub fn valid_jail_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Validate a named persona token (`1..=32` of `[a-z0-9-]`, starting with `[a-z]`,
+/// never `"personal"` or `"portal"` — matching `portcullis_peer::valid_person_persona`).
+pub fn valid_persona_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_PERSONA_LEN
+        && name != "personal"
+        && name != "portal"
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Validate a `JailRef` (`jail_name` token valid and `jail_gen != 0`).

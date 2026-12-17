@@ -145,6 +145,12 @@ pub mod op {
     /// `str user | str persona` → nothing. Rotate a persona's TPM wrapping
     /// secret (`tpm-boot.md` §4.5).
     pub const V_ROTATE_PERSONA: u16 = 0x47;
+    /// `str user | str persona` → nothing. Lock one named persona in RAM
+    /// (evicting its secrets, TPM persona secret, and Tessera key-group keys).
+    pub const V_LOCK_PERSONA: u16 = 0x48;
+    /// `str user | str persona` → nothing. Unlock one named persona (unsealing
+    /// its TPM persona secret if enrolled and reloading its Tessera key-group keys).
+    pub const V_UNLOCK_PERSONA: u16 = 0x49;
 
     /// The user, in Arca's trusted UI, grants an app-held item to its app:
     /// `str user | publisher[32] | str app_id | id[16]` → nothing.
