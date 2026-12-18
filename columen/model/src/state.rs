@@ -196,6 +196,10 @@ pub struct Mapping {
     pub access: Access,
     /// Whether `space` is a DMA domain.
     pub dma: bool,
+    /// Executable mappings only: the slot of the ticket or bound grant
+    /// that allowed it. That capability records this slot in turn, so
+    /// that removing it removes the mapping (review finding C7-1).
+    pub via: Option<SlotRef>,
 }
 
 /// Why an operation was refused. A refused operation changes nothing.
@@ -394,6 +398,10 @@ pub(crate) struct Slot {
     pub(crate) prev_is_parent: bool,
     /// Frame capability: the mapping made through it, if any.
     pub(crate) mapping: Option<Mapping>,
+    /// ExecGrant capabilities only: the slot of the frame capability whose
+    /// executable mapping this capability allowed. One mapping at a time
+    /// per ticket or bound grant; copy it to map more.
+    pub(crate) runs: Option<SlotRef>,
     /// An upper bound on the number of capabilities above this one in the
     /// tree: one more than its source's when it was made. It is not lowered
     /// when capabilities in between are deleted, which keeps every step
@@ -422,6 +430,7 @@ impl Slot {
         prev: None,
         prev_is_parent: false,
         mapping: None,
+        runs: None,
         depth: 0,
         revoking: false,
         zombie: false,

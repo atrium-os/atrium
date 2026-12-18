@@ -608,3 +608,68 @@ fn a_reader_cannot_lock_the_writer_out_by_running_the_frame() {
     ok(s.map(root(8), root(OTHER_SPACE), Access::Exec, Some(root(9))));
     s.check().unwrap();
 }
+
+/// Review finding C7-1. An executable mapping lasts only as long as the
+/// ticket or bound grant that allowed it: taking the grant back unloads
+/// the code, it does not just stop it being loaded again.
+#[test]
+fn withdrawing_a_ticket_unmaps_what_it_allowed() {
+    let mut s = world();
+    let u = S::BOOT_UNTYPED_SLOT;
+    ok(s.retype(u, Kind::Frame, 0, &[root(7)]));
+    ok(s.seal(root(7)));
+    ok(s.endorse(root(7), root(GRANT), root(8)));
+    ok(s.map(root(7), root(SPACE), Access::Exec, Some(root(8))));
+    // One mapping per ticket; a second mapping takes a copy of it.
+    ok(s.copy(root(7), root(9), Rights::READ));
+    assert_eq!(
+        s.map(root(9), root(OTHER_SPACE), Access::Exec, Some(root(8))),
+        Err(Error::AlreadyMapped)
+    );
+    ok(s.copy(root(8), root(11), Rights::ALL));
+    ok(s.map(root(9), root(OTHER_SPACE), Access::Exec, Some(root(11))));
+    s.check().unwrap();
+    // Unmapping frees the ticket for another mapping.
+    ok(s.unmap(root(9)));
+    ok(s.map(root(9), root(OTHER_SPACE), Access::Exec, Some(root(11))));
+    // Deleting one ticket removes its mapping and no other.
+    ok(s.delete(root(11), BIG).map(|_| ()));
+    assert_eq!(s.mapping(root(9)), Ok(None));
+    assert!(s.mapping(root(7)).unwrap().is_some());
+    s.check().unwrap();
+    // Moving either end keeps them tied.
+    ok(s.move_cap(root(8), root(11)));
+    ok(s.move_cap(root(7), root(8)));
+    s.check().unwrap();
+    // The root task takes the grant back: the code is unloaded.
+    assert_eq!(s.revoke(root(GRANT), BIG), Ok(Progress::Done));
+    assert!(!s.holds(root(11)));
+    assert_eq!(s.mapping(root(8)), Ok(None));
+    s.check().unwrap();
+}
+
+/// The same for generated code: when a cell's bound grant goes, so does
+/// what it had mapped executable, and the frame can be written again.
+#[test]
+fn withdrawing_a_bound_grant_unmaps_generated_code() {
+    let mut s = world();
+    ok(s.bind_grant(root(GRANT), root(SPACE), root(9)));
+    ok(s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(9))));
+    ok(s.copy(root(FRAME), root(7), Rights::ALL));
+    assert_eq!(
+        s.map(root(7), root(SPACE), Access::Write, None),
+        Err(Error::MappingConflict)
+    );
+    assert_eq!(s.revoke(root(GRANT), BIG), Ok(Progress::Done));
+    assert_eq!(s.mapping(root(FRAME)), Ok(None));
+    ok(s.map(root(7), root(SPACE), Access::Write, None));
+    s.check().unwrap();
+    // And the other way round: deleting the frame capability frees the
+    // grant for another mapping.
+    ok(s.bind_grant(root(GRANT), root(OTHER_SPACE), root(9)));
+    ok(s.unmap(root(7)));
+    ok(s.map(root(7), root(OTHER_SPACE), Access::Exec, Some(root(9))));
+    ok(s.delete(root(7), BIG).map(|_| ()));
+    ok(s.map(root(FRAME), root(OTHER_SPACE), Access::Exec, Some(root(9))));
+    s.check().unwrap();
+}

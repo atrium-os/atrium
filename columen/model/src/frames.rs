@@ -31,6 +31,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Ok(());
         };
         let frame = s.cap.ok_or(Error::Internal)?.obj;
+        if let Some(g) = m.via {
+            self.slot_mut(g)?.runs = None;
+        }
         let o = self.obj_mut(frame)?;
         let counter = match (m.access, m.dma) {
             (Access::Read, _) => return Ok(()),
@@ -115,6 +118,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 if fo.cpu_writers != 0 || fo.dma_writers != 0 {
                     return Err(Error::MappingConflict);
                 }
+                // One executable mapping per ticket or bound grant, so
+                // that taking it away takes the mapping away in one step.
+                let g = grant.ok_or(Error::Internal)?;
+                if self.slot(g)?.runs.is_some() {
+                    return Err(Error::AlreadyMapped);
+                }
+                self.slot_mut(g)?.runs = Some(frame);
                 let o = self.obj_mut(fcap.obj)?;
                 if o.executors == 0 {
                     o.exec_version = o.version;
@@ -127,6 +137,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             space_born,
             access,
             dma,
+            via: if access == Access::Exec { grant } else { None },
         });
         Ok(())
     }

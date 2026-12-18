@@ -463,6 +463,9 @@ struct Ghost {
     /// The test's own record of mappings: the capability each was made
     /// through, the frame, and how it was mapped.
     maps: HashMap<SlotRef, (ObjId, Access)>,
+    /// For each executable mapping, the number of the ticket or bound
+    /// grant that allowed it: the mapping goes when that goes.
+    via: HashMap<SlotRef, u64>,
     /// Frames the test saw sealed, with the number of stores each had
     /// received by then.
     sealed: HashMap<ObjId, u64>,
@@ -511,6 +514,7 @@ impl Ghost {
             refused: 0,
             given_up: 0,
             maps: HashMap::new(),
+            via: HashMap::new(),
             sealed: HashMap::new(),
             bound: HashMap::new(),
             tickets: HashMap::new(),
@@ -624,6 +628,7 @@ impl Ghost {
                             // or it is bound to this address space.
                             // Nothing else runs (C4-1, C4-2, C5-1, C6-1).
                             let grant = grant.and_then(|g| self.id(g));
+                            self.via.insert(f, grant.unwrap());
                             let fits = grant
                                 .and_then(|g| self.bound.get(&g))
                                 .is_some_and(|space| *space == s.cap(sp).unwrap().unwrap().obj);
@@ -653,6 +658,7 @@ impl Ghost {
                 let r = s.unmap(f);
                 if r.is_ok() {
                     assert!(self.maps.remove(&f).is_some());
+                    self.via.remove(&f);
                 }
                 done(r)
             }
@@ -744,6 +750,9 @@ impl Ghost {
                     // The mapping goes with the capability.
                     if let Some(m) = self.maps.remove(&a) {
                         self.maps.insert(b, m);
+                    }
+                    if let Some(g) = self.via.remove(&a) {
+                        self.via.insert(b, g);
                     }
                 }
                 done(r)
@@ -870,7 +879,19 @@ impl Ghost {
         }
         // A mapping lasts exactly as long as the capability it was made
         // through.
-        self.maps.retain(|r, _| s.holds(*r));
+        // An executable one also only as long as the ticket or grant that
+        // allowed it (finding C7-1).
+        let alive: HashSet<u64> = self.at.values().map(|l| l.id).collect();
+        let via = &self.via;
+        self.maps
+            .retain(|r, _| s.holds(*r) && via.get(r).is_none_or(|g| alive.contains(g)));
+        let maps = &self.maps;
+        self.via.retain(|r, _| maps.contains_key(r));
+        // One executable mapping per ticket or grant.
+        let mut used = HashSet::new();
+        for g in self.via.values() {
+            assert!(used.insert(*g), "two executable mappings through one grant");
+        }
         for r in all_slots() {
             if let Ok(m) = s.mapping(r) {
                 assert_eq!(

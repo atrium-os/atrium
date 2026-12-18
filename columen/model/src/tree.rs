@@ -165,7 +165,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::Internal);
         }
         self.end_revoke(node)?;
-        // A mapping goes with the capability it was made through.
+        // A mapping goes with the capability it was made through, and an
+        // executable one also with the ticket or grant that allowed it.
+        if let Some(frame) = self.slot(node)?.runs {
+            self.drop_mapping(frame)?;
+        }
         self.drop_mapping(node)?;
         self.unlink(node)?;
         let s = self.slot_mut(node)?;

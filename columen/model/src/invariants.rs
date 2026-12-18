@@ -576,7 +576,25 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     && (m.access != Access::Write || c.rights.contains(Rights::WRITE))
             }) && !(m.dma && m.access == Access::Exec)
                 && !s.zombie;
-            if !ok {
+            // An executable mapping and the ticket or grant that allowed
+            // it name each other; nothing else has such a link.
+            let linked = match (m.access, m.via) {
+                (Access::Exec, Some(g)) => self.slot(g).is_ok_and(|g| {
+                    g.runs == Some(r) && g.cap.is_some_and(|c| c.kind == Kind::ExecGrant)
+                }),
+                (Access::Exec, None) => false,
+                (_, via) => via.is_none(),
+            };
+            if !ok || !linked {
+                return Err(Violation::BadMapping(r));
+            }
+        }
+        for (r, s) in self.slot_refs() {
+            let Some(f) = s.runs else { continue };
+            let back = self
+                .slot(f)
+                .is_ok_and(|f| f.mapping.is_some_and(|m| m.via == Some(r)));
+            if !back {
                 return Err(Violation::BadMapping(r));
             }
         }

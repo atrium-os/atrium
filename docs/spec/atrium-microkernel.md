@@ -271,21 +271,28 @@ allowance for their own kernel objects (threads, page tables, reply objects).
     anything when the frame object is gone. The memory manager maps program images
     and serves faults on code pages with the tickets it was given, so the verifier is
     not in the fault path and needs no right on any address space.
-  - **Endorsements can be withdrawn.** A ticket hangs under the grant it was made
-    with. Revoking the verifier's grant removes every ticket it made, and no frame it
-    vouched for can be mapped executable again: the answer to a compromised signing
-    key or a release found to be vulnerable. (Review finding C6-1: for one change set
-    the endorsement was a right on the frame capability, which followed every copy of
-    the frame and could not be taken back.) Mappings that already exist are not
-    removed by this; the memory manager, which holds the frames, ends those.
-    Withdrawal is coarse in this version: the verifier holds a plain copy and cannot
-    revoke, so it is the root task that revokes, and revoking its grant takes every
-    ticket and every bound grant with it. Withdrawing one manifest's tickets and
-    leaving the rest is not designed yet (open, with finding C6-1).
+  - **Endorsements can be withdrawn, and the code goes with them.** A ticket hangs
+    under the grant it was made with, and an executable mapping is tied to the ticket
+    that allowed it: one mapping per ticket capability (copy the ticket to map the
+    frame again), each recorded in the other. Removing a ticket, by deleting it or by
+    a revoke above it, removes its mapping in the same step. So revoking a grant
+    unloads everything it vouched for, which is the answer to a compromised signing
+    key or a release found to be vulnerable. (Review findings C6-1 and C7-1: first the
+    endorsement was a right on the frame capability, which followed every copy and
+    could not be taken back; then the tickets went but what was already mapped
+    stayed.) The same holds for a JIT's bound grant and what it mapped.
+  - **Withdrawal per signing key.** The root task keeps, in its own CSpace, one
+    owner's copy of the grant (`CopyOwner`) per key or publisher, and gives the
+    verifier a plain copy of each. The verifier makes each ticket with the copy for
+    the key that signed the frame. Revoking one intermediate removes that key's
+    tickets and mappings and leaves the others. **Withdraw by `Revoke`, never by
+    `Delete`**: deleting a capability passes what hangs beneath it to its parent
+    (§3.3), so deleting the verifier's handle would leave its tickets alive.
+    These intermediates never leave the root task; that is what "the root task
+    makes no second owner" means.
   - **The unbound grant does not spread.** Only its owner (the root task, holding
     the Revoke right) can copy it; the verifier, which was handed a plain copy, can
-    make tickets with it and cannot pass it on. The root task never makes a second
-    owner. (Review finding C5-1: before, an unbound grant mapped any sealed frame
+    make tickets with it and cannot pass it on. (Review finding C5-1: before, an unbound grant mapped any sealed frame
     executable, any cell can seal its own frame, and any holder could copy the grant
     on, so every copy was a verifier.)
 - **Binding makes a new capability.** `ExecGrant.Bind` makes a child capability bound
@@ -319,6 +326,8 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
   a capability removes its mapping with no search, and "who has this frame mapped" is
   the set of capabilities to it. (Review finding H2: a reverse map from frames to
   mappings was needed and missing.)
+- **An executable mapping also names the ticket or bound grant that allowed it**
+  (§3.5), and that capability names the mapping; moving either keeps the two tied.
 - **Three counts per frame**: writable CPU mappings, writable DMA mappings, executable
   mappings. They change only where a mapping is made or removed, and the invariants
   recount them from the capabilities at every step.

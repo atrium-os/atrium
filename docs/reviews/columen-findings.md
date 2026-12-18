@@ -214,3 +214,22 @@ with a ticket; a ticket lost on copy; the unbound grant mapping sealed frames by
 the grant passed on by a non-owner). The case tests caught all seven; the random tests
 alone caught the three they were tried against.
 
+## From the review of change set 7 (abf70e7..82af235), 2026-12-18
+
+Reviewer's full text and probes: project files `reviews/columen/2026-12-18-cs7-review.md`
+and `cs7-probe.rs`. No High finding; C6-1 and C6-2 confirmed fixed; the owner-check
+bypass for tickets and stale tickets were attacked and held.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C7-1 | med | after the grant was revoked the ticket was gone but the executable mapping made with it stayed, and the loaded code is what matters | **fixed**: an executable mapping records the ticket or bound grant that allowed it and that capability records the mapping (one mapping per ticket capability). Removing the capability removes the mapping in the same step; `move` keeps the two tied. Invariant in `check_frames` (both directions). Tests `withdrawing_a_ticket_unmaps_what_it_allowed`, `withdrawing_a_bound_grant_unmaps_generated_code`; the random test expects a mapping exactly as long as both its capabilities live |
+| C7-2 | med | per-key withdrawal already works with owner's copies kept by the root task, but the spec said it did not; and deleting the verifier's handle leaves its tickets alive | **documented** (§3.5): the per-key layout, and withdraw by revoke, never delete. My statement in the last change set was wrong |
+| C7-3 | low | say who holds tickets | **documented** (system spec §2 table): the memory manager and the loaders |
+| C7-4 | low | Kani precondition | **open**, as C6-4 |
+
+Mutation check of this change set: five faults planted one at a time (a ticket removed
+and its mapping left; many mappings through one ticket; a moved frame, or a moved ticket,
+losing the link; unmap leaving the ticket taken). The case tests caught all five. The
+random tests caught the first and missed the third when tried alone: they rarely move a
+capability that is mapped executable.
+

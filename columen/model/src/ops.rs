@@ -187,6 +187,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if let Some(c) = s.last_child {
             self.slot_mut(c)?.next = Some(dst);
         }
+        // And the two ends of an executable mapping name each other.
+        if let Some(g) = s.mapping.and_then(|m| m.via) {
+            self.slot_mut(g)?.runs = Some(dst);
+        }
+        if let Some(f) = s.runs {
+            if let Some(m) = self.slot_mut(f)?.mapping.as_mut() {
+                m.via = Some(dst);
+            }
+        }
         *self.slot_mut(dst)? = s;
         *self.slot_mut(src)? = Slot::EMPTY;
         Ok(())
