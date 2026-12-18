@@ -195,7 +195,7 @@ not used in v1 (§15.3).
   instruction anywhere else is not a kernel call: it becomes a fault message (§4.3). This
   is OpenBSD's pinned-system-call idea. It stops injected or reused code from making
   kernel calls of its own.
-- **Trap dispatch (proposed, MK-D13).** An address space may also register a dispatch
+- **Trap dispatch (MK-D13).** An address space may also register a dispatch
   entry in its trap page. A trap from elsewhere then resumes the same thread at that
   entry with the trapping registers saved, instead of raising a fault. This is how a
   Linux or static FreeBSD binary's own system calls reach the personality library in
@@ -634,7 +634,7 @@ and answers the questions the rest depends on.
 | **MK-D9** | **changed:** no hypervisor beneath the kernel (as before); hosting VMs moves to v2 | accepted 2026-12-18 |
 | **MK-D10** | v1 scope cuts: no timing-domain flushing, no fast-path recording in shipped kernels (§2) | accepted 2026-12-18 |
 | **MK-D11** | hardware target: x86-64 with an IOMMU first; arm64 in VMs only (§15) | accepted 2026-12-18 |
-| **MK-D13** | trap dispatch for personalities (§5.2; system spec §5.9) | proposed 2026-12-18, needs Shankar's word |
+| **MK-D13** | trap dispatch for personalities (§5.2; system spec §5.9) | accepted 2026-12-18 |
 | **MK-D12** | all MK decisions are provisional until M1's measurements | accepted 2026-12-18 |
 
 System-level decisions (personality as a library, the memory manager, native ports of FreeBSD's

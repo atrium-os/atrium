@@ -56,6 +56,55 @@ ambient super-user that any process can become, or a global namespace. It does h
 of authority: the root task, then the supervisor that distributes capabilities. A bug in
 either is as serious as a kernel bug. The first-principles note is amended to say so.
 
+### 2.1 Jails, natively
+
+Shankar asked (2026-12-18) what the native answer to jails is. **The cell is the jail.**
+It is not a feature of the FreeBSD personality: the isolation is made of kernel objects,
+and a cell can run native code, the FreeBSD personality or a foreign one inside the same
+walls. The FreeBSD personality is the default inside cells today (Shankar's choice)
+because Atrium's code is written for it, not because jails need it.
+
+A FreeBSD jail starts from a process that can see the whole system and takes things away.
+A cell starts with nothing and is given things. Each jail feature has a direct
+counterpart:
+
+| a jail has | a cell has |
+|---|---|
+| its own root filesystem (the bundle) and overlay | directory capabilities to the sealed bundle and its overlay volume. There is no global namespace behind them to escape into |
+| its own network stack (vnet) and pf rules | a network identity in its persona's stack instance and rules in the filter cell (§7) |
+| its own process tree; other jails' processes invisible | a jail server holding only its own processes (§5.3). No system-wide process table exists |
+| `allow.*` parameters and privilege restrictions on root | nothing to restrict: there is no root inside. Authority is exactly the capabilities granted from the manifest |
+| a devfs ruleset | capabilities to specific devices or services, or none |
+| resource limits (rctl) | a memory reservation and limit (§4.4), CPU budgets (SchedContexts), a kernel-object allowance, device-lease budgets (drivers spec §3.5) |
+| a syscall filter (sysfil) | not needed as a separate mechanism: the kernel has about 50 operations and each acts only on a capability the cell holds |
+| nested jails | sub-cells: a cell with the spawn right can create children holding a subset of what it holds. Revoking the parent removes the whole subtree |
+| removal, with "dying" jails that linger while something holds a reference | one `Revoke` on the cell's root capability. Everything derived from it is gone when the call returns, and the memory is back |
+| `jail_set` called only by `jaild`; manifests enforced by `portcullisd` | cells made only by the supervisor, from the same signed `atrium.toml`. Manifest capabilities become kernel capabilities one for one, so app authors see no change |
+| `jls`, `jexec` | `cell` commands on the supervisor (list, inspect what a cell holds, run a shell inside with the cell's own capabilities), on the command line as well as in Curia |
+
+**For FreeBSD programs that use the jail API**, the personality presents the cell as a
+jail: `jail_get` reports its parameters, and `jail_set` from inside creates a sub-cell if
+the cell holds the spawn right.
+
+**What is better than a jail**
+
+- A jail's wall is the whole FreeBSD kernel behaving correctly; jail and Capsicum escapes
+  were among the logic bugs in the 2026-11-07 advisory review. A cell's wall is the
+  microkernel's capability check and the page tables.
+- "What can this app reach?" has a complete answer: list its capabilities.
+- The persona boundary and the jail boundary are the same mechanism at two levels.
+- Teardown is complete and immediate.
+
+**What costs more, and the gate for it**
+
+- Jails are nearly free because they share one kernel. Each cell with processes has a
+  jail server, its own page tables and its own copy of writable library data (code pages
+  are shared sealed objects).
+- **Gate:** starting a cell for an app is no slower than starting its jail is today, and
+  the idle memory cost per cell is measured and published at M6. If cells turn out
+  markedly heavier than jails, the jail server is the first thing to slim or share
+  within a persona.
+
 ## 3. The principal table
 
 A capability's badge is an opaque 64-bit number (kernel §3.1). The supervisor allocates
@@ -649,4 +698,5 @@ for isolation, and a named list for everything else", not "a 10k-line trusted ba
 | **SY-D5** | Critical set of three (kernel, root task, memory manager); everything else restarts with the effects in §9.2; endpoints and rings outlive servers | **Accepted** (Shankar 2026-12-18) |
 | **SY-D7** | The native API is the destination; the libc API is a temporary bridge for Atrium's own code and permanent only for software we do not write. `libsys` is built on the native runtime, migration is per crate and measured by remaining `libsys` imports. Chosen by Shankar 2026-12-18 (§5.8) | **Decided** |
 | **SY-D8** | Personalities as a designed feature: one native surface, with FreeBSD, Linux and Windows APIs as libraries in the cell, and no hypervisor layer. Shankar's direction 2026-12-18 (§5.9) | **Decided** |
+| **SY-D9** | The cell is the native jail (§2.1); the FreeBSD personality is the default inside cells. Shankar 2026-12-18 | **Decided** |
 | **SY-D6** | Two narrow exceptions to "only verified code runs": `jit` and `build` grants (§4.6); and Atrium's daemons run as FreeBSD programs on the library first (§5.6) | **Accepted** (Shankar 2026-12-18) |
