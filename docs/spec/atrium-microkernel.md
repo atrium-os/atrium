@@ -1,6 +1,6 @@
 # The Atrium microkernel
 
-**Status: draft spec, 2026-12-18.** Nothing is built. Working name until Shankar picks one
+**Status: draft spec, 2026-12-18; MK-D1 to MK-D7 accepted by Shankar the same day ("agreed with the decisions"); the name (MK-D8) is open.** Nothing is built. Working name until Shankar picks one
 (NAMING.md; "Cardo" was suggested). Asked by Shankar the same day: "what is our
 device-driver model? what is our method to transition from os level protected mode to
 userspace? ipcs? syscalls? do we do formal verification of the kernel to harden it? the
@@ -530,15 +530,83 @@ intel-iommu until Vaahana has them (its Solum gap list had SMMUv3 and virtual VT
 | **M7 Atrium on top** | jaild, portcullisd, Tessera, Arca, frescod | a jailed Atrium app draws a window |
 | **M8 amd64 and hardware** | x86-64 port (FRED), NVMe, xHCI, the AMD GPU | the R9700 box boots it |
 
-## 13. Decisions for Shankar
+## 13. Performance: will it be comparable?
+
+Asked 2026-12-18 after the decisions: "what about perf? will this be comparable to other
+OSes?" Short answer: **comparable or better for what a desktop does most (compute,
+graphics, audio, interaction), comparable for bulk I/O once the rings are in place, and
+slower at first for workloads made of many small POSIX calls** (builds, `git`, shell
+scripts), until the personality caches well.
+
+### 13.1 The numbers that decide it
+
+| operation | cost | source |
+|---|---|---|
+| seL4 IPC call + reply, same core, Armv8 A57 @1.9 GHz | 419 + 431 cycles ≈ 0.45 µs | sel4.systems/performance, sel4bench, 2026-12-17 |
+| seL4 IPC call + reply, x86-64 Skylake @3.4 GHz, no Meltdown mitigation | 741 + 598 cycles ≈ 0.4 µs | same |
+| seL4 notify to a higher-priority thread, Skylake / A57 | 754 / 1068 cycles | same |
+| seL4 with budgets (MCS), A57 | 433 + 448 cycles: budgets cost almost nothing | same |
+| Linux or FreeBSD null system call, recent CPU with mitigations | about 0.1–0.2 µs | widely measured (lmbench `lat_syscall`) |
+| Linux or FreeBSD round trip between two processes (pipe, unix socket, futex wake) | several µs | widely measured (lmbench `lat_pipe`, `lat_unix`) |
+
+So a microkernel call between two programs is **faster than any IPC a Unix kernel offers
+between processes**, but **slower than a Unix system call that stays inside the kernel**.
+Performance comes down to how many of those in-kernel calls become calls to another cell,
+and how many we avoid altogether.
+
+### 13.2 Where it is the same or better
+
+- **Compute** (apps, games, compilers' inner loops): runs natively; the kernel is not
+  involved. Desktop apps spend a few percent of their time in the kernel.
+- **Graphics**: GPU submission is already a user-space ring to the hardware with a
+  doorbell, as on FreeBSD today; the GPU's own work is unchanged.
+- **Audio and frame pacing**: budgets give guarantees a general-purpose kernel does not,
+  so latency under load should be better, not just comparable.
+- **NVMe storage and networking at high rates**: user-space drivers on rings are what
+  SPDK and DPDK use to beat in-kernel stacks; the same structure is the default here.
+- **Reading files**: Tessera content is immutable, so a file's blocks can be mapped
+  straight into the reader as sealed objects. A large read becomes memory loads with no
+  call at all, which beats `read()`.
+
+### 13.3 Where it will be slower, and the fix
+
+| workload | why | fix |
+|---|---|---|
+| many small file operations (`stat`, `open`, small `read`): builds, `git`, package installs | each is a call to the store cell instead of a call into the kernel | the personality caches directory entries and metadata; immutable content makes the cache safe; batch over rings |
+| `fork` + `exec` heavy scripts | copy-on-write fork is done by the personality, not the kernel | `posix_spawn` and `pdfork` paths optimised first (Atrium's own code already prefers them) |
+| TCP throughput and latency | a new network stack takes years to tune | a ring-based stack from the start; measure against FreeBSD every milestone |
+| many short calls between chatty services | each hop is ~0.4 µs plus work | co-locate pairs on one core, batch, or merge the services |
+| switching between timing domains (persona, vault) | flushing micro-architectural state costs thousands of cycles | flush only at domain boundaries, never on ordinary calls (§4.3) |
+| many cores | one kernel lock (MK-D7) | calls are short; measure at 8–16 cores; the fallback is per-core-group kernels |
+
+Published results for older microkernel systems (SawMill's file-system split about 18%
+slower, the OSKit network stack about 13%) came from wrapping monolithic code in servers;
+they are what to avoid, not what to expect from a design built on rings.
+
+### 13.4 Gates
+
+Each milestone measures against FreeBSD on the same machine, at least 3 runs per arm
+(AGENTS.md), and reports any arm more than 10% worse with its cause:
+
+| gate | target |
+|---|---|
+| `Call` + reply, same core, arm64 | under 1000 cycles |
+| ring doorbell to wake-up, same core / across cores | measured, idle states on and off (M1) |
+| lmbench-style table (syscall, pipe, unix socket, page fault, fork/exec, mmap) through the personality | within 10%, or a written reason |
+| Tessera sequential and random read, metadata walk | within 10% of the FreeBSD kmod |
+| Fresco frame time, audio round-trip latency under load | equal or better |
+| build of a large Rust crate (Fabrica), `git status` on a large tree | within 20% at M7, within 10% by M8 |
+| iperf TCP and UDP | within 10% by M8 |
+
+## 14. Decisions for Shankar
 
 | # | decision | recommendation |
 |---|---|---|
-| **MK-D1** | Event-driven kernel with one stack per core (no blocking inside the kernel) | **Yes**: it is what makes the proofs, the no-hang guarantee and §9 possible |
-| **MK-D2** | 8 async-first traps plus typed methods on capabilities (§3, §5.5): no blocking system calls; `Call` kept as the fused send-and-await fast path | **Yes** |
-| **MK-D3** | Passive servers on borrowed budgets (§5.1) | **Yes** |
-| **MK-D4** | Drivers as cells; only interrupt controller, timer, IOMMU and CPU power states in the kernel; AML outside (§6) | **Yes** |
-| **MK-D5** | Verification scope: Verus refinement of the core plus whole-kernel panic freedom now; arch layer tested; grow later (§7) | **Yes** |
-| **MK-D6** | Live update as whole-kernel replacement with proved migrations, not function patching (§9) | **Yes** |
-| **MK-D7** | One kernel lock on multicore in v1, measured before anything finer (§4.4) | **Yes** |
+| **MK-D1** (accepted) | Event-driven kernel with one stack per core (no blocking inside the kernel) | **Yes**: it is what makes the proofs, the no-hang guarantee and §9 possible |
+| **MK-D2** (accepted) | 8 async-first traps plus typed methods on capabilities (§3, §5.5): no blocking system calls; `Call` kept as the fused send-and-await fast path | **Yes** |
+| **MK-D3** (accepted) | Passive servers on borrowed budgets (§5.1) | **Yes** |
+| **MK-D4** (accepted) | Drivers as cells; only interrupt controller, timer, IOMMU and CPU power states in the kernel; AML outside (§6) | **Yes** |
+| **MK-D5** (accepted) | Verification scope: Verus refinement of the core plus whole-kernel panic freedom now; arch layer tested; grow later (§7) | **Yes** |
+| **MK-D6** (accepted) | Live update as whole-kernel replacement with proved migrations, not function patching (§9) | **Yes** |
+| **MK-D7** (accepted) | One kernel lock on multicore in v1, measured before anything finer (§4.4) | **Yes** |
 | **MK-D8** | The kernel's name | Shankar's choice |
