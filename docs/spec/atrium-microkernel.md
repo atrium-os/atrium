@@ -1,4 +1,7 @@
-# The Atrium microkernel
+# Columen: the Atrium microkernel
+
+**Name:** Columen, the ridge beam of a Roman roof and, figuratively, the mainstay: the
+one small beam the rest of the house rests on. Chosen by Shankar 2026-12-18 (MK-D8).
 
 **Status: draft spec, revision 2, 2026-12-18.** Nothing is built. Revision 1 was written
 the same day and then reviewed critically
@@ -630,7 +633,7 @@ and answers the questions the rest depends on.
 | MK-D5 | verification scope: Verus core proofs and panic-freedom as goals; arch layer tested; **time measured, not proved** | accepted; wording corrected |
 | MK-D6 | live update by whole-kernel replacement; **rollback only inside a confirmation window; pause target 10 ms** | accepted; claims corrected |
 | MK-D7 | one kernel lock in v1 | accepted; unchanged |
-| MK-D8 | the kernel's name | open |
+| MK-D8 | the kernel's name: **Columen** | decided 2026-12-18 |
 | **MK-D9** | **changed:** no hypervisor beneath the kernel (as before); hosting VMs moves to v2 | accepted 2026-12-18 |
 | **MK-D10** | v1 scope cuts: no timing-domain flushing, no fast-path recording in shipped kernels (§2) | accepted 2026-12-18 |
 | **MK-D11** | hardware target: x86-64 with an IOMMU first; arm64 in VMs only (§15) | accepted 2026-12-18 |

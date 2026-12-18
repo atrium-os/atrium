@@ -1,4 +1,4 @@
-# Drivers on the Atrium microkernel: low power by default, full speed on demand
+# Drivers on Columen, the Atrium microkernel: low power by default, full speed on demand
 
 **Status: draft spec, revised 2026-12-18 after the
 [critical review](../reviews/2026-12-18-microkernel-design-review.md).** Nothing is built

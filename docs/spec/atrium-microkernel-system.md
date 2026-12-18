@@ -1,4 +1,4 @@
-# The system above the Atrium microkernel
+# The system above Columen, the Atrium microkernel
 
 **Status: draft spec, 2026-12-18.** Nothing is built. Written as part of the rework Shankar
 asked for after the [critical review](../reviews/2026-12-18-microkernel-design-review.md).
