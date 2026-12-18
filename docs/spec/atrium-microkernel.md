@@ -7,6 +7,9 @@ userspace? ipcs? syscalls? do we do formal verification of the kernel to harden 
 ultimate objective is a system that can stay up for years without hanging/crashing and
 requiring a shutdown.. live kernel patching should be designed in from scratch".
 
+**Read with the [critical review](../reviews/2026-12-18-microkernel-design-review.md) (2026-12-18): it lists
+gaps, contradictions and overclaims in this draft that are not yet fixed here.**
+
 **Decided so far (Shankar, 2026-12-18):** a true microkernel with a very small trusted
 surface; content addressing in the kernel only as guaranteed immutability (sealed objects).
 
