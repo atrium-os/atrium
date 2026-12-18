@@ -259,14 +259,27 @@ fn executable_mappings_need_a_grant_that_fits() {
         "sealed is not yet vouched for"
     );
     ok(s.endorse(root(7), root(GRANT), root(11)));
+    let ticket = s.cap(root(11)).unwrap().unwrap();
     assert_eq!(
-        s.cap(root(11)).unwrap().unwrap().rights,
-        Rights::READ.union(Rights::EXEC)
+        (ticket.kind, ticket.rights),
+        (Kind::ExecGrant, Rights::READ)
     );
-    ok(s.map(root(11), root(SPACE), Access::Exec, None));
-    ok(s.unmap(root(11)));
-    ok(s.map(root(11), root(OTHER_SPACE), Access::Exec, None));
-    ok(s.unmap(root(11)));
+    assert_eq!(ticket.ticket.map(|t| t.0), Some(obj_of(&s, root(7))));
+    ok(s.map(root(7), root(SPACE), Access::Exec, Some(root(11))));
+    ok(s.unmap(root(7)));
+    ok(s.map(root(7), root(OTHER_SPACE), Access::Exec, Some(root(11))));
+    ok(s.unmap(root(7)));
+    // A ticket is for its frame only, and is not a grant to bind or to
+    // endorse with.
+    assert_eq!(
+        s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(11))),
+        Err(Error::NoRights)
+    );
+    assert_eq!(s.endorse(root(7), root(11), root(8)), Err(Error::NoRights));
+    assert_eq!(
+        s.bind_grant(root(11), root(SPACE), root(8)),
+        Err(Error::NoRights)
+    );
     ok(s.delete(root(11), BIG).map(|_| ()));
 
     // A bound grant (a JIT's) works in its own address space only, there
@@ -440,8 +453,8 @@ fn binding_a_grant_changes_nobody_elses_grant() {
     ok(s.retype(u, Kind::Frame, 0, &[root(9)]));
     ok(s.seal(root(9)));
     ok(s.endorse(root(9), root(7), root(11)));
-    ok(s.map(root(11), root(SPACE), Access::Exec, None));
-    ok(s.unmap(root(11)));
+    ok(s.map(root(9), root(SPACE), Access::Exec, Some(root(11))));
+    ok(s.unmap(root(9)));
     assert_eq!(s.cap(root(7)).unwrap().unwrap().bound, None);
     assert_eq!(s.cap(root(GRANT)).unwrap().unwrap().bound, None);
     // And still refuses code nobody checked, where the bound one allows it
@@ -479,10 +492,11 @@ fn only_the_owner_can_seal() {
     s.check().unwrap();
 }
 
-/// Review finding C5-1. The right to vouch for code does not spread: the
-/// verifier cannot pass its grant on, and a cell that seals its own frame
-/// has nothing to run it with. What does spread is the endorsed
-/// capability, which runs that one frame.
+/// Review findings C5-1 and C6-1. The right to vouch for code does not
+/// spread: the verifier cannot pass its grant on, and a cell that seals its
+/// own frame has nothing to run it with. What the verifier hands out is a
+/// ticket for one frame. A capability to the frame alone stays data, and
+/// taking the grant back takes every ticket back.
 #[test]
 fn only_what_the_verifier_endorsed_runs() {
     let mut s = world();
@@ -496,36 +510,82 @@ fn only_what_the_verifier_endorsed_runs() {
         Err(Error::NoRights)
     );
     // A cell seals its own frame. It is the owner, so it can; it still
-    // cannot run it, with no grant or with a frame capability alone.
+    // cannot run it: not with nothing, not with the frame as its own
+    // grant, not with a grant bound elsewhere.
     ok(s.retype(u, Kind::Frame, 0, &[root(8)]));
     ok(s.seal(root(8)));
     assert_eq!(
         s.map(root(8), root(SPACE), Access::Exec, None),
         Err(Error::NoRights)
     );
+    assert_eq!(
+        s.map(root(8), root(SPACE), Access::Exec, Some(root(8))),
+        Err(Error::WrongKind)
+    );
     // A bound grant cannot vouch for anything.
-    ok(s.bind_grant(root(GRANT), root(SPACE), root(9)));
+    ok(s.bind_grant(root(GRANT), root(OTHER_SPACE), root(9)));
     assert_eq!(s.endorse(root(8), root(9), root(11)), Err(Error::NoRights));
+    assert_eq!(
+        s.map(root(8), root(SPACE), Access::Exec, Some(root(9))),
+        Err(Error::NoRights)
+    );
     ok(s.delete(root(9), BIG).map(|_| ()));
     // Nor can a grant capability that lacks the read right.
     ok(s.copy(root(GRANT), root(9), Rights::WRITE));
     assert_eq!(s.endorse(root(8), root(9), root(11)), Err(Error::NoRights));
     ok(s.delete(root(9), BIG).map(|_| ()));
-    // The verifier endorses it. The endorsed capability can be copied by
-    // anyone, with any mask, and every copy runs that frame and only it.
+    // The verifier endorses it. The ticket can be copied by anyone.
     ok(s.endorse(root(8), root(7), root(9)));
-    ok(s.copy(root(9), root(11), Rights::NONE));
-    assert_eq!(s.cap(root(11)).unwrap().unwrap().rights, Rights::EXEC);
-    ok(s.delete(root(11), BIG).map(|_| ()));
     ok(s.copy(root(9), root(11), Rights::ALL));
-    ok(s.map(root(11), root(OTHER_SPACE), Access::Exec, None));
     assert_eq!(
-        s.map(root(FRAME), root(SPACE), Access::Exec, None),
+        s.cap(root(11)).unwrap().unwrap().ticket,
+        s.cap(root(9)).unwrap().unwrap().ticket
+    );
+    ok(s.delete(root(9), BIG).map(|_| ()));
+    // A read-only share of the frame is data: it runs only with a ticket.
+    ok(s.copy(root(8), root(9), Rights::READ));
+    assert_eq!(
+        s.map(root(9), root(OTHER_SPACE), Access::Exec, None),
         Err(Error::NoRights)
     );
-    // The frame's owner takes every endorsed capability back by revoking.
-    assert_eq!(s.revoke(root(8), BIG), Ok(Progress::Done));
-    assert!(!s.holds(root(9)) && !s.holds(root(11)));
+    ok(s.map(root(9), root(OTHER_SPACE), Access::Exec, Some(root(11))));
+    ok(s.unmap(root(9)));
+    // The root task takes the grant back: the verifier's copy and every
+    // ticket go, and the frame no longer loads anywhere.
+    assert_eq!(s.revoke(root(GRANT), BIG), Ok(Progress::Done));
+    assert!(!s.holds(root(7)) && !s.holds(root(11)));
+    assert!(s.holds(root(9)));
+    assert_eq!(
+        s.map(root(9), root(OTHER_SPACE), Access::Exec, None),
+        Err(Error::NoRights)
+    );
+    s.check().unwrap();
+}
+
+/// A ticket names one frame object. When that frame is gone and its
+/// memory is a frame again, the ticket is for nothing.
+#[test]
+fn a_ticket_does_not_outlive_its_frame() {
+    let mut s = world();
+    let u = S::BOOT_UNTYPED_SLOT;
+    ok(s.retype(u, Kind::Untyped, 14, &[root(7)]));
+    ok(s.retype(root(7), Kind::Frame, 0, &[root(8)]));
+    ok(s.seal(root(8)));
+    ok(s.endorse(root(8), root(GRANT), root(9)));
+    let old = obj_of(&s, root(8));
+    ok(s.delete(root(8), BIG).map(|_| ()));
+    s.check().unwrap();
+    ok(s.retype(root(7), Kind::Frame, 0, &[root(8)]));
+    assert_eq!(
+        obj_of(&s, root(8)),
+        old,
+        "the test needs the same object number"
+    );
+    ok(s.seal(root(8)));
+    assert_eq!(
+        s.map(root(8), root(SPACE), Access::Exec, Some(root(9))),
+        Err(Error::NoRights)
+    );
     s.check().unwrap();
 }
 

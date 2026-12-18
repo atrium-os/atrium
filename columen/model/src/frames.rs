@@ -106,18 +106,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 if dma {
                     return Err(Error::BadArgument);
                 }
-                // Two ways to be allowed. An endorsed capability: the
-                // frame is sealed and was vouched for, and runs anywhere.
-                // Or a grant bound to this address space: generated code,
-                // which the caller must itself be able to write unless it
-                // is sealed, so that a reader cannot keep the frame's
-                // writer out by running it (review finding C5-2).
-                if !fcap.rights.contains(Rights::EXEC) {
-                    self.check_grant(grant, (scap.obj, space_born))?;
-                    if !fo.sealed && !fcap.rights.contains(Rights::WRITE) {
-                        return Err(Error::NoRights);
-                    }
-                }
+                self.check_grant(
+                    grant,
+                    (scap.obj, space_born),
+                    (fcap.obj, fo.born),
+                    fo.sealed || fcap.rights.contains(Rights::WRITE),
+                )?;
                 if fo.cpu_writers != 0 || fo.dma_writers != 0 {
                     return Err(Error::MappingConflict);
                 }
@@ -137,33 +131,52 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
-    /// Whether `grant` is bound to `space`.
-    fn check_grant(&self, grant: Option<SlotRef>, space: (ObjId, u64)) -> Result<(), Error> {
+    /// Whether `grant` allows mapping `frame` executable into `space`.
+    /// Two ways. A ticket for this very frame: the frame is sealed and a
+    /// holder of the unbound grant vouched for it, and it runs anywhere.
+    /// Or a grant bound to this address space: generated code, which the
+    /// caller must itself be able to write unless it is sealed
+    /// (`may_generate`), so that a reader cannot keep the frame's writer
+    /// out by running it (review finding C5-2). An unbound grant allows
+    /// nothing by itself.
+    fn check_grant(
+        &self,
+        grant: Option<SlotRef>,
+        space: (ObjId, u64),
+        frame: (ObjId, u64),
+        may_generate: bool,
+    ) -> Result<(), Error> {
         let gcap = self
             .cap(grant.ok_or(Error::NoRights)?)?
             .ok_or(Error::EmptySlot)?;
         if gcap.kind != Kind::ExecGrant {
             return Err(Error::WrongKind);
         }
-        if !gcap.rights.contains(Rights::READ) || gcap.bound != Some(space) {
-            return Err(Error::NoRights);
+        let allowed = gcap.rights.contains(Rights::READ)
+            && (gcap.ticket == Some(frame) || (gcap.bound == Some(space) && may_generate));
+        if allowed {
+            Ok(())
+        } else {
+            Err(Error::NoRights)
         }
-        Ok(())
     }
 
-    /// Vouch for a sealed frame: make, in the empty slot `dst`, a child of
-    /// the frame capability in `frame` that has the read right and
-    /// [`Rights::EXEC`], and so can be mapped executable in any address
-    /// space. `grant` must be an unbound ExecGrant capability with the
-    /// read right: the verifier's.
+    /// Vouch for a sealed frame: make, in the empty slot `dst`, an *exec
+    /// ticket* for the frame named by the capability in `frame`. The
+    /// ticket is a child of `grant`, which must be an unbound ExecGrant
+    /// capability with the read right (the verifier's). With the ticket,
+    /// any read capability to that frame maps executable in any address
+    /// space.
     ///
-    /// The frame is sealed, so what was checked is what will run, and the
-    /// new capability and its copies run that one frame and nothing else.
-    /// That is why they may be copied freely while the grant may not.
+    /// The frame is sealed, so what was checked is what will run. A
+    /// ticket and its copies vouch for that one frame and nothing else,
+    /// which is why they may be copied freely while the grant may not.
+    /// Revoking the grant removes every ticket made with it; a capability
+    /// to the frame alone runs nothing, so a read share stays data.
     ///
     /// # Errors
-    /// As `copy`, plus `WrongKind`, `NoRights` (also for a bound grant),
-    /// `NotSealed`.
+    /// As `copy`, plus `WrongKind`, `NoRights` (also for a bound grant or
+    /// a ticket), `NotSealed`.
     pub fn endorse(&mut self, frame: SlotRef, grant: SlotRef, dst: SlotRef) -> Result<(), Error> {
         let fcap = self.cap(frame)?.ok_or(Error::EmptySlot)?;
         let gcap = self.cap(grant)?.ok_or(Error::EmptySlot)?;
@@ -173,13 +186,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !fcap.rights.contains(Rights::READ)
             || !gcap.rights.contains(Rights::READ)
             || gcap.bound.is_some()
+            || gcap.ticket.is_some()
         {
             return Err(Error::NoRights);
         }
-        if !self.obj(fcap.obj)?.sealed {
+        let fo = self.obj(fcap.obj)?;
+        if !fo.sealed {
             return Err(Error::NotSealed);
         }
-        self.derive(frame, dst, Rights::READ, None, None, Rights::EXEC)
+        let ticket = (fcap.obj, fo.born);
+        self.derive(grant, dst, Rights::READ, None, None, Some(ticket))
     }
 
     /// Remove the mapping made through the capability in `frame`.
@@ -259,7 +275,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         {
             return Err(Error::NoRights);
         }
-        if gcap.bound.is_some() {
+        if gcap.bound.is_some() || gcap.ticket.is_some() {
             return Err(Error::BadArgument);
         }
         let space_born = self.obj(scap.obj)?.born;
@@ -269,7 +285,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             Rights::READ,
             None,
             Some((scap.obj, space_born)),
-            Rights::NONE,
+            None,
         )
     }
 

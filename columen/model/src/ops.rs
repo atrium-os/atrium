@@ -36,14 +36,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// a revoke is running on any capability to the object or to an untyped
     /// object it was made from.
     pub fn copy(&mut self, src: SlotRef, dst: SlotRef, mask: Rights) -> Result<(), Error> {
-        self.derive(
-            src,
-            dst,
-            mask.without(Rights::REVOKE),
-            None,
-            None,
-            Rights::NONE,
-        )
+        self.derive(src, dst, mask.without(Rights::REVOKE), None, None, None)
     }
 
     /// Like [`State::copy`], but the copy may keep [`Rights::REVOKE`] if the
@@ -57,7 +50,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// # Errors
     /// As `copy`.
     pub fn copy_owner(&mut self, src: SlotRef, dst: SlotRef, mask: Rights) -> Result<(), Error> {
-        self.derive(src, dst, mask, None, None, Rights::NONE)
+        self.derive(src, dst, mask, None, None, None)
     }
 
     /// Like [`State::copy`], and also set the badge. Only unbadged endpoint
@@ -72,7 +65,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         mask: Rights,
         badge: u64,
     ) -> Result<(), Error> {
-        self.derive(src, dst, mask, Some(badge), None, Rights::NONE)
+        self.derive(src, dst, mask, Some(badge), None, None)
     }
 
     pub(crate) fn derive(
@@ -82,7 +75,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         mask: Rights,
         badge: Option<u64>,
         bind: Option<(ObjId, u64)>,
-        add: Rights,
+        ticket: Option<(ObjId, u64)>,
     ) -> Result<(), Error> {
         self.validate(src)?;
         self.validate(dst)?;
@@ -98,9 +91,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         // The unbound ExecGrant is the authority to vouch for code. Only
         // its owner passes it on; whoever was handed it to use cannot
-        // (review finding C5-1).
+        // (review finding C5-1). Making a ticket is using it, not passing
+        // it on.
         if cap.kind == Kind::ExecGrant
+            && ticket.is_none()
             && cap.bound.is_none()
+            && cap.ticket.is_none()
             && !cap.rights.contains(Rights::REVOKE)
         {
             return Err(Error::NoRights);
@@ -121,9 +117,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let o = self.obj_mut(cap.obj)?;
         o.caps = o.caps.checked_add(1).ok_or(Error::Internal)?;
         let d = self.slot_mut(dst)?;
-        // An endorsement stays with every copy, whatever the mask.
-        let keep = cap.rights.intersect(Rights::EXEC);
-        let mut rights = cap.rights.intersect(mask).union(keep).union(add);
+        let mut rights = cap.rights.intersect(mask);
         if minting {
             // A badged capability is one handed to someone else.
             rights = rights.without(Rights::REVOKE);
@@ -133,6 +127,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             badge,
             // A copy of a bound capability is bound the same way.
             bound: bind.or(cap.bound),
+            // And a copy of a ticket vouches for the same frame.
+            ticket: ticket.or(cap.ticket),
             ..cap
         });
         d.born = born;
@@ -431,6 +427,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 rights: Rights::ALL,
                 badge: 0,
                 bound: None,
+                ticket: None,
             });
             slot.born = born;
             slot.depth = depth;

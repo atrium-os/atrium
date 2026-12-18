@@ -150,7 +150,8 @@ normative statement of them; the kernel is checked against it
     constant-time. `Move` does not add to it. So a capability handed on by copying and
     deleting the original, 64 times over, has to be fetched fresh from its origin; hand
     such things on with `Move`. **A capability sent in a message that the sender gives
-    away is moved, not copied**, so passing something along a chain of services costs
+    away is moved, not copied** (a frame capability with a mapping is unmapped first,
+    or the receiver would control a mapping in the sender's address space), so passing something along a chain of services costs
     no depth; only a sender that keeps its own makes a copy, one level down. As a
     budget: the memory manager's master is at depth 2 or 3, each layer that delegates
     and wants to revoke later uses one level, and nothing in the system design has
@@ -259,23 +260,34 @@ allowance for their own kernel objects (threads, page tables, reply objects).
   C4-1: in the first model it could, which gave every cell `jit`).
 - **Signed code is endorsed, frame by frame.** The verifier cell holds an unbound
   ExecGrant capability. It checks a sealed frame's hash against a signed manifest and
-  calls `ExecGrant.Endorse`, which makes a capability to that frame with the **Exec
-  right**. A frame capability with the Exec right maps executable in any address
-  space, with no grant; nothing else does, outside the JIT rule below. Because the
-  frame is sealed (§3.6), what was checked is what runs.
-  - The Exec right exists only on capabilities to sealed frames, comes only from
-    `Endorse`, and stays on every copy whatever the mask. Endorsed capabilities may be
-    copied freely: each runs that one verified frame. So the memory manager maps
-    program images and serves faults on code pages with the endorsed capabilities it
-    was given, and the verifier is not in the fault path and needs no right on any
-    address space.
+  calls `ExecGrant.Endorse`, which makes an **exec ticket**: a capability derived from
+  the verifier's grant that names that one frame object. A read capability to the
+  frame plus a ticket for it maps executable in any address space; nothing else does,
+  outside the JIT rule below. Because the frame is sealed (§3.6), what was checked is
+  what runs.
+  - **A capability to the frame alone runs nothing.** A read share of a store block
+    stays data unless its holder was also given the ticket. Tickets may be copied
+    freely: each vouches for that one verified frame, and stops being good for
+    anything when the frame object is gone. The memory manager maps program images
+    and serves faults on code pages with the tickets it was given, so the verifier is
+    not in the fault path and needs no right on any address space.
+  - **Endorsements can be withdrawn.** A ticket hangs under the grant it was made
+    with. Revoking the verifier's grant removes every ticket it made, and no frame it
+    vouched for can be mapped executable again: the answer to a compromised signing
+    key or a release found to be vulnerable. (Review finding C6-1: for one change set
+    the endorsement was a right on the frame capability, which followed every copy of
+    the frame and could not be taken back.) Mappings that already exist are not
+    removed by this; the memory manager, which holds the frames, ends those.
+    Withdrawal is coarse in this version: the verifier holds a plain copy and cannot
+    revoke, so it is the root task that revokes, and revoking its grant takes every
+    ticket and every bound grant with it. Withdrawing one manifest's tickets and
+    leaving the rest is not designed yet (open, with finding C6-1).
   - **The unbound grant does not spread.** Only its owner (the root task, holding
-    the Revoke right) can copy it; the verifier, which was handed a plain copy,
-    cannot pass it on. (Review finding C5-1: before, an unbound grant mapped any
-    sealed frame executable, any cell can seal its own frame, and any holder could
-    copy the grant on, so every copy was a verifier.)
-  - An endorsement is a child of the frame capability it was made from. The frame's
-    owner takes it back by revoking; the verifier cannot withdraw one by itself.
+    the Revoke right) can copy it; the verifier, which was handed a plain copy, can
+    make tickets with it and cannot pass it on. The root task never makes a second
+    owner. (Review finding C5-1: before, an unbound grant mapped any sealed frame
+    executable, any cell can seal its own frame, and any holder could copy the grant
+    on, so every copy was a verifier.)
 - **Binding makes a new capability.** `ExecGrant.Bind` makes a child capability bound
   to one address space; the capability it was made from, and everyone else's, stay as
   they were. Every copy of a bound capability is bound the same way and none can be
@@ -364,9 +376,9 @@ Every blocking trap takes a timeout.
 | Untyped | `Retype` |
 | CNode | `Copy`, `CopyOwner`, `Mint`, `Move`, `Delete`, `Revoke` |
 | Frame | `Map`, `Unmap`, `Seal` |
-| ExecGrant | `Bind` (makes a capability bound to one address space), `Endorse` (makes an executable capability to one sealed frame) |
+| ExecGrant | `Bind` (makes a capability bound to one address space), `Endorse` (makes an exec ticket for one sealed frame) |
 | IommuControl | `MakeDomain` (a DMADomain from untyped memory) |
-| AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable`, `MapBatch` (many frames in one call, for the pager), `MapExec`/`UnmapExec` (an endorsed frame capability, or a frame with a bound `ExecGrant`), `Flush` |
+| AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable`, `MapBatch` (many frames in one call, for the pager), `MapExec`/`UnmapExec` (a frame with a ticket for it, or with an `ExecGrant` bound to this address space), `Flush` |
 | Thread | `Configure`, `SetSpace`, `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (debug right) |
 | SchedContext | `Configure`, `Consumed`, `YieldTo` |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |

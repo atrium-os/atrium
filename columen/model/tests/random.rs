@@ -141,13 +141,21 @@ fn frame_op(s: &S, rng: &mut Rng) -> Op {
                 None
             };
             // Some executable attempts go the way signed code is loaded:
-            // an endorsed capability and no grant.
+            // a ticket, and a capability to the frame it is for.
             if access == Access::Exec && rng.below(3) == 0 {
-                let endorsed: Vec<SlotRef> = all_slots()
-                    .filter(|r| matches!(s.cap(*r), Ok(Some(c)) if c.rights.contains(Rights::EXEC)))
+                let signed: Vec<(SlotRef, SlotRef)> = all_slots()
+                    .filter_map(|g| {
+                        let (obj, _) = s.cap(g).ok()??.ticket?;
+                        let f = all_slots().find(|r| {
+                            matches!(s.cap(*r), Ok(Some(c)) if c.obj == obj)
+                                && s.mapping(*r) == Ok(None)
+                        })?;
+                        Some((f, g))
+                    })
                     .collect();
-                if !endorsed.is_empty() {
-                    return Op::Map(rng.pick(&endorsed), space, access, None);
+                if !signed.is_empty() {
+                    let (f, g) = rng.pick(&signed);
+                    return Op::Map(f, space, access, Some(g));
                 }
             }
             // Half of the rest go the way a JIT's would: a bound grant, and
@@ -197,7 +205,7 @@ fn frame_op(s: &S, rng: &mut Rng) -> Op {
             let unbound: Vec<SlotRef> = all_slots()
                 .filter(|r| {
                     matches!(s.cap(*r), Ok(Some(c))
-                    if c.kind == Kind::ExecGrant && c.bound.is_none())
+                    if c.kind == Kind::ExecGrant && c.bound.is_none() && c.ticket.is_none())
                 })
                 .collect();
             let g = if unbound.is_empty() || rng.below(5) == 0 {
@@ -461,8 +469,11 @@ struct Ghost {
     /// ExecGrant capabilities the test saw bound, by their number, with
     /// the address space each was bound to. Copies inherit it.
     bound: HashMap<u64, ObjId>,
-    /// Frame capabilities made by an endorsement, and their copies.
-    endorsed: HashSet<u64>,
+    /// Exec tickets and their copies, by number: the frame object each
+    /// vouches for, and which of the objects that have had that number.
+    tickets: HashMap<u64, (ObjId, u64)>,
+    /// How many objects have been made with each object number.
+    made: HashMap<ObjId, u64>,
     /// Coverage of the frame rules.
     cover: Cover,
 }
@@ -502,7 +513,8 @@ impl Ghost {
             maps: HashMap::new(),
             sealed: HashMap::new(),
             bound: HashMap::new(),
-            endorsed: HashSet::new(),
+            tickets: HashMap::new(),
+            made: HashMap::new(),
             cover: Cover::default(),
         };
         g.create(S::ROOT_CNODE_SLOT, None);
@@ -530,8 +542,8 @@ impl Ghost {
         if let Some(space) = from.and_then(|p| self.bound.get(&p.id)).copied() {
             self.bound.insert(id, space);
         }
-        if from.is_some_and(|p| self.endorsed.contains(&p.id)) {
-            self.endorsed.insert(id);
+        if let Some(frame) = from.and_then(|p| self.tickets.get(&p.id)).copied() {
+            self.tickets.insert(id, frame);
         }
         assert!(self.at.insert(at, Line { id, ancestors }).is_none());
     }
@@ -566,6 +578,7 @@ impl Ghost {
                         self.create(*d, Some(&from));
                         // A new object, whatever had this number before.
                         let obj = s.cap(*d).unwrap().unwrap().obj;
+                        *self.made.entry(obj).or_default() += 1;
                         assert!(
                             !self.sealed.contains_key(&obj),
                             "{obj:?} was made anew while a sealed frame"
@@ -578,7 +591,7 @@ impl Ghost {
             Op::Copy(a, b, rights) => {
                 // The unbound grant is passed on by its owner only.
                 let handed = matches!(s.cap(a), Ok(Some(c)) if c.kind == Kind::ExecGrant
-                    && c.bound.is_none() && !c.rights.contains(Rights::REVOKE));
+                    && c.bound.is_none() && c.ticket.is_none() && !c.rights.contains(Rights::REVOKE));
                 let r = s.copy(a, b, rights);
                 assert!(!(handed && r.is_ok()), "a grant handed over was passed on");
                 if r.is_ok() {
@@ -590,7 +603,7 @@ impl Ghost {
             Op::CopyOwner(a, b, rights) => {
                 // The unbound grant is passed on by its owner only.
                 let handed = matches!(s.cap(a), Ok(Some(c)) if c.kind == Kind::ExecGrant
-                    && c.bound.is_none() && !c.rights.contains(Rights::REVOKE));
+                    && c.bound.is_none() && c.ticket.is_none() && !c.rights.contains(Rights::REVOKE));
                 let r = s.copy_owner(a, b, rights);
                 assert!(!(handed && r.is_ok()), "a grant handed over was passed on");
                 if r.is_ok() {
@@ -607,19 +620,20 @@ impl Ghost {
                         assert!(self.maps.insert(f, (obj, access)).is_none());
                         if access == Access::Exec {
                             // Why it was allowed, by the test's record:
-                            // the capability was endorsed, or the grant is
-                            // bound to this address space. Nothing else
-                            // runs (findings C4-1, C4-2, C5-1).
-                            let frame = self.id(f).unwrap();
+                            // the grant is a ticket for this very frame,
+                            // or it is bound to this address space.
+                            // Nothing else runs (C4-1, C4-2, C5-1, C6-1).
+                            let grant = grant.and_then(|g| self.id(g));
                             let fits = grant
-                                .and_then(|g| self.id(g))
                                 .and_then(|g| self.bound.get(&g))
                                 .is_some_and(|space| *space == s.cap(sp).unwrap().unwrap().obj);
-                            if self.endorsed.contains(&frame) {
+                            let this = (obj, self.made.get(&obj).copied().unwrap_or(0));
+                            let vouched = grant.and_then(|g| self.tickets.get(&g)) == Some(&this);
+                            if vouched {
                                 assert!(self.sealed.contains_key(&obj));
                                 self.cover.exec_endorsed += 1;
                             } else {
-                                assert!(fits, "{f:?} run with no endorsement and no fitting grant");
+                                assert!(fits, "{f:?} run with no ticket and no fitting grant");
                             }
                         }
                         if access == Access::Exec {
@@ -674,16 +688,18 @@ impl Ghost {
             Op::Endorse(f, g, d) => {
                 let r = s.endorse(f, g, d);
                 if r.is_ok() {
-                    let from = self.at.get(&f).cloned().unwrap();
+                    // A ticket hangs under the grant it was made with, so
+                    // that taking the grant back takes the ticket back.
+                    let from = self.at.get(&g).cloned().unwrap();
                     let obj = s.cap(f).unwrap().unwrap().obj;
                     assert!(self.sealed.contains_key(&obj), "an unsealed frame endorsed");
-                    let grant = self.id(g).unwrap();
                     assert!(
-                        !self.bound.contains_key(&grant),
-                        "endorsed with a bound grant"
+                        !self.bound.contains_key(&from.id) && !self.tickets.contains_key(&from.id),
+                        "endorsed with something that is not the unbound grant"
                     );
                     self.create(d, Some(&from));
-                    self.endorsed.insert(self.id(d).unwrap());
+                    let this = (obj, self.made.get(&obj).copied().unwrap_or(0));
+                    self.tickets.insert(self.id(d).unwrap(), this);
                 }
                 done(r)
             }
@@ -692,6 +708,8 @@ impl Ghost {
                 if r.is_ok() {
                     let from = self.at.get(&u).cloned().unwrap();
                     self.create(d, Some(&from));
+                    let obj = s.cap(d).unwrap().unwrap().obj;
+                    *self.made.entry(obj).or_default() += 1;
                 }
                 done(r)
             }
@@ -845,9 +863,9 @@ impl Ghost {
                 "the binding of {r:?}"
             );
             assert_eq!(
-                c.rights.contains(Rights::EXEC),
-                self.endorsed.contains(&line.id),
-                "the endorsement of {r:?}"
+                c.ticket.map(|t| t.0),
+                self.tickets.get(&line.id).map(|t| t.0),
+                "the ticket in {r:?}"
             );
         }
         // A mapping lasts exactly as long as the capability it was made
@@ -949,7 +967,7 @@ fn run_random(first_seed: u64, heavy: bool) -> ([u64; 15], Cover) {
                 || (heavy
                     && !all_slots().any(|r| {
                         matches!(s.cap(r), Ok(Some(c)) if c.kind == Kind::ExecGrant
-                            && c.bound.is_none() && c.rights.contains(Rights::REVOKE))
+                            && c.bound.is_none() && c.ticket.is_none() && c.rights.contains(Rights::REVOKE))
                     }));
             if barren && rng.below(10) == 0 {
                 refused += ghost.refused;

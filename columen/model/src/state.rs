@@ -111,18 +111,12 @@ impl Rights {
     /// derivation from the object while it runs, so this is also the right
     /// to do that to the other holders. `mint` never passes it on.
     pub const REVOKE: Rights = Rights(8);
-    /// Frames only: this capability may be mapped executable anywhere,
-    /// because the frame is sealed and a holder of the ExecGrant vouched
-    /// for it (`endorse`). No mask gives it and no mask takes it away:
-    /// every copy of an endorsed capability is endorsed.
-    pub const EXEC: Rights = Rights(16);
-    /// Every right a mask can name.
+    /// Every right.
     pub const ALL: Rights = Rights(15);
     /// Every right except [`Rights::REVOKE`]: what to hand to another party.
     pub const SHARED: Rights = Rights(7);
 
-    /// Rights from raw bits; bits outside [`Rights::ALL`] are dropped (so
-    /// no mask names [`Rights::EXEC`]).
+    /// Rights from raw bits; bits outside [`Rights::ALL`] are dropped.
     pub const fn from_bits(bits: u8) -> Rights {
         Rights(bits & Rights::ALL.0)
     }
@@ -169,6 +163,12 @@ pub struct Cap {
     /// is a property of the capability, so binding one never changes what
     /// another holder's capability allows (review finding C4-2).
     pub bound: Option<(ObjId, u64)>,
+    /// ExecGrant capabilities only: the one sealed frame this capability
+    /// vouches for, with that object's birth stamp. Such a capability is
+    /// an *exec ticket*: made by `endorse` as a child of the verifier's
+    /// grant, inherited by every copy, and gone when the grant is revoked
+    /// (review finding C6-1). Never together with `bound`.
+    pub ticket: Option<(ObjId, u64)>,
 }
 
 /// How a frame is mapped.
@@ -498,6 +498,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             rights: Rights::ALL,
             badge: 0,
             bound: None,
+            ticket: None,
         });
         s.slot_mut(Self::BOOT_UNTYPED_SLOT)?.cap = Some(Cap {
             obj: Self::BOOT_UNTYPED,
@@ -505,6 +506,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             rights: Rights::ALL,
             badge: 0,
             bound: None,
+            ticket: None,
         });
         Ok(s)
     }
@@ -568,6 +570,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 rights: Rights::ALL,
                 badge: 0,
                 bound: None,
+                ticket: None,
             });
         }
         Ok(s)

@@ -83,7 +83,7 @@ pub enum Violation {
     /// A binding on something other than an ExecGrant capability, or a
     /// capability derived from a bound one that is not bound the same way.
     Binding(SlotRef),
-    /// The executable right on something that is not a sealed frame.
+    /// An exec ticket for a frame that exists and is not sealed.
     Endorsement(SlotRef),
 }
 
@@ -313,9 +313,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 // untyped would miss it. Only a zombie, on its way out, may
                 // sit further up.
                 let narrowed = cap.obj == pc.obj
-                    // (The endorsed right is the one right a child can have that
-                    // its parent lacks; `check_frames` says where it may be.)
-                    && cap.rights.without(Rights::EXEC).subset_of(pc.rights)
+                    && cap.rights.subset_of(pc.rights)
                     && (pc.badge == 0 || pc.badge == cap.badge);
                 let direct = target.parent == Some(pc.obj);
                 let doomed = s.zombie && self.made_from(cap.obj, pc.obj);
@@ -586,12 +584,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // derived from a bound capability is bound the same way.
         for (r, s) in self.slot_refs() {
             let Some(c) = s.cap else { continue };
-            // Only a sealed frame is ever endorsed.
-            if c.rights.contains(Rights::EXEC) && !(c.kind == Kind::Frame && self.is_sealed(c.obj))
-            {
-                return Err(Violation::Endorsement(r));
-            }
-            if c.bound.is_some() && c.kind != Kind::ExecGrant {
+            if (c.bound.is_some() || c.ticket.is_some()) && c.kind != Kind::ExecGrant {
                 return Err(Violation::Binding(r));
             }
             if c.kind != Kind::ExecGrant {
@@ -601,8 +594,22 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 .parent_of(r)?
                 .and_then(|p| self.slot(p).ok())
                 .and_then(|p| p.cap);
-            if above.is_some_and(|p| p.bound.is_some() && p.bound != c.bound) {
+            // A bound grant or a ticket passes on exactly what it is, and
+            // nothing is both.
+            let inherited = above.is_none_or(|p| {
+                (p.bound.is_none() || p.bound == c.bound)
+                    && (p.ticket.is_none() || p.ticket == c.ticket)
+            });
+            if !inherited || (c.bound.is_some() && c.ticket.is_some()) {
                 return Err(Violation::Binding(r));
+            }
+            // A ticket is for a sealed frame, or for one that is gone.
+            if let Some((frame, born)) = c.ticket {
+                let o = self.objs.get(usize::from(frame.0));
+                let stale = o.is_none_or(|o| o.kind != Some(Kind::Frame) || o.born != born);
+                if !stale && !self.is_sealed(frame) {
+                    return Err(Violation::Endorsement(r));
+                }
             }
         }
         for (i, o) in self.objs.iter().enumerate() {
@@ -995,11 +1002,16 @@ mod tests {
     }
 
     #[test]
-    fn the_executable_right_on_an_unsealed_frame_is_caught() {
-        let mut s = sample();
-        let c = s.slots[0][4].cap.as_mut().unwrap();
-        c.rights = c.rights.union(Rights::EXEC);
-        assert_eq!(s.check(), Err(Violation::Endorsement(root(4))));
+    fn a_ticket_for_an_unsealed_frame_is_caught() {
+        let mut s = S::boot_full(16).unwrap();
+        let u = S::BOOT_UNTYPED_SLOT;
+        s.retype(u, Kind::Frame, 0, &[root(2)]).unwrap();
+        s.seal(root(2)).unwrap();
+        s.endorse(root(2), S::exec_grant_slot(), root(3)).unwrap();
+        s.check().unwrap();
+        let frame = s.slots[0][2].cap.unwrap().obj;
+        s.objs[usize::from(frame.0)].sealed = false;
+        assert_eq!(s.check(), Err(Violation::Endorsement(root(3))));
     }
 
     #[test]

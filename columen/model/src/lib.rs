@@ -56,8 +56,8 @@
 //!   IommuControl are made at boot ([`State::boot_full`]) and `retype`
 //!   refuses them. Binding a grant to an address space makes a new, bound
 //!   capability and changes no other; sealing and binding are the owner's
-//!   operations. Code runs only from a sealed frame that a holder of the
-//!   unbound grant endorsed, or, with a bound grant, in the one address
+//!   operations. Code runs only from a sealed frame for which a holder of the
+//!   unbound grant made a ticket (gone when the grant is revoked), or, with a bound grant, in the one address
 //!   space of a cell allowed to generate code.
 //!
 //! What the model leaves out on purpose: threads, IPC, page tables, the

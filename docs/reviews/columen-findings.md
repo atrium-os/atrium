@@ -195,3 +195,22 @@ frame; an executable mapping needing nothing). The case tests caught six at firs
 all seven after one assertion was added. The random tests alone caught all four they
 were tried against.
 
+## From the review of change set 6 (fb11339..abf70e7), 2026-12-18
+
+Reviewer's full text and probe: project files `reviews/columen/2026-12-18-cs6-review.md`
+and `cs6-probe.rs`. No High finding; C5-1 and C5-2 confirmed fixed.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C6-1 | med | the Exec right followed every copy of an endorsed frame, including read-only data shares, and survived the revoke of the grant: a compromised key or a vulnerable release kept running wherever the block had been shared | **fixed**, design changed again (kernel spec §3.5). The endorsement is on the grant side: `endorse` makes an *exec ticket*, a child of the verifier's grant naming one frame object by number and birth stamp. An executable mapping needs a read capability to the frame and a ticket for it (or a bound grant). `Rights::EXEC` is gone. Revoking the grant removes every ticket. Tests `only_what_the_verifier_endorsed_runs`, `a_ticket_does_not_outlive_its_frame`. **Limits, stated:** existing mappings are not removed by revoking the grant; withdrawal is all or nothing (the root task revokes its grant, which also removes the bound grants); withdrawing one manifest's tickets is **open** |
+| C6-2 | med | the invariants did not check where the Exec right came from; only the random test's own record caught a planted fault | **moot**: the right no longer exists. The lesson stands for tickets: invariants `Binding` and `Endorsement` check that a ticket is only on a grant capability, is inherited unchanged, and names a sealed frame or one that is gone; provenance is still only in the random test's record |
+| C6-3 | low | moving a mapped capability to another cell hands over a mapping in the sender's address space | **spec** (§3.3): a transfer over IPC unmaps first. **Open** until IPC is modelled |
+| C6-4 | low | Kani has never been compiled, six change sets on | **open**. No Kani in the cloud session; the harness must at least be built with `cargo kani --only-codegen` on the Mac before the next model module |
+| C6-5 | low | record that the root task never makes a second owner of the grant | **documented** (§3.5) |
+
+Mutation check of this change set: seven faults planted one at a time (a ticket good for
+any frame; a ticket outliving its frame object; an unsealed frame endorsed; endorsing
+with a ticket; a ticket lost on copy; the unbound grant mapping sealed frames by itself;
+the grant passed on by a non-owner). The case tests caught all seven; the random tests
+alone caught the three they were tried against.
+
