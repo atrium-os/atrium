@@ -194,8 +194,7 @@ the census, §5.6.) So:
 - **The dynamic linker is rebuilt** against it (it is BSD-licensed and carries its own
   system-call stubs).
 - **Programs that issue system calls directly** (static binaries, runtimes such as Go's)
-  are not supported: a trap from outside the trap page is a fault (§5.7). Programs we
-  care about are linked dynamically.
+  enter the library through trap dispatch (§5.9).
 
 **What this buys.** The library holds only its own cell's capabilities. A memory bug or a
 logic bug in the emulation of `ioctl` or `sysctl` gives an attacker nothing the cell did
@@ -276,17 +275,14 @@ levels apart:
 
 | level | what it means | needed? |
 |---|---|---|
-| **kernel trap ABI** | a program that issues FreeBSD system calls itself (static binaries, Go's runtime) runs unmodified | **No.** Nothing Atrium ships depends on it. Drop the trap reflection of §5.1; a trap from outside the trap page is simply a fault |
-| **unmodified FreeBSD packages** | prebuilt binaries from FreeBSD's package repository run as they are, with every `ioctl`, `sysctl` and structure layout they expect | **No, not as a promise.** Opifex already rebuilds from source (opifex.md §10.5). Chasing exact fidelity is an open-ended cost |
+| **kernel trap ABI** | a program that issues FreeBSD system calls itself (static binaries, Go's runtime) runs unmodified | Not needed by anything Atrium ships, but it comes with the trap dispatch that the Linux personality needs anyway (§5.9) |
+| **unmodified FreeBSD packages** | prebuilt binaries from FreeBSD's package repository run as they are, with every `ioctl`, `sysctl` and structure layout they expect | A goal of the FreeBSD personality (§5.9), reached progressively; Opifex can always rebuild from source (opifex.md §10.5) |
 | **FreeBSD libc API, at source level** | code written against FreeBSD's libc and headers compiles and runs: Rust's `std`, the `libc` crate, `mio`, `tokio`, `rustix`, and C software from ports | **Yes.** About 355 Atrium crates and every third-party crate under them are written for `target_os = "freebsd"`. A new target name would mean forking and maintaining patches to that whole ecosystem |
 | **native Atrium API** | capabilities, rings and notifications used directly, async, no descriptors or paths | **Yes, for new code**, growing over time. Apps already reach the system through the SDK (Aqueduct, Pergola), so most can move under them without changing |
 
-So the requirement is the **API**, not the ABI. In practice the cheapest way to provide
-the API is still to keep FreeBSD's `libc` and replace `libsys` beneath it (§5.1), and that
-happens to make dynamically linked FreeBSD binaries run. That is a convenience (the same
-test binary can run on both kernels, which the performance gates want) and not a
-commitment: where matching FreeBSD exactly is expensive and nothing we build needs it, we
-do not match it.
+The first answer here was "the API, not the ABI". After Shankar's direction in §5.9 the
+position is: the FreeBSD personality is a designed, permanent part of the system and aims
+at full C API compatibility. It is still built in census order, most-used first.
 
 ### 5.8 Direction: the native API is the destination, libc is the bridge
 
@@ -340,6 +336,59 @@ system. Native services either avoid `std`-bound crates, or use them through a R
 `std` implemented on `atrium-rt` for an Atrium target, which is real work to write and to
 keep current. That port is planned after M7, when the native API has settled; until
 then native code uses `atrium-rt` directly and `core`/`alloc`.
+
+### 5.9 Personalities: one surface, several APIs
+
+**Shankar's direction, 2026-12-18:** this is what Solum was reaching for. Put one uniform
+surface underneath, and let a FreeBSD API, a Linux API or something else sit on top of
+it, without paying for a hypervisor layer. Given that intent, full C API compatibility is
+by design and not a compromise.
+
+That is the structure here, stated as a principle:
+
+- **The uniform surface is the native API**: capabilities, rings, notifications, memory
+  objects, and the services reached through them (store, network, compositor, audio).
+  Every program on the machine, whatever API it was written for, ends up as a cell
+  holding capabilities to those same objects. The supervisor, the power cell, Curia and
+  the debugger see one kind of thing.
+- **A personality is a library in the cell** that presents some other system's API and
+  implements it on the native surface. It runs with the cell's own authority and nothing
+  more. There is no layer beneath the kernel, no second kernel and no guest.
+- **Cost:** a call into a personality is a function call. When it needs a service it uses
+  the same ring or IPC a native program would. A hypervisor would add world switches and
+  a second scheduler and memory manager; this adds none.
+
+| personality | for | how programs enter it | depth |
+|---|---|---|---|
+| **native** | Atrium's own code, over time (§5.8) | direct | all of it |
+| **FreeBSD** | everything written for FreeBSD's libc: today's Atrium code, ports, developer tools | FreeBSD's `libc` over our `libsys` (§5.1); programs that trap directly use trap dispatch below | **full C API compatibility is the aim**, built outward from the census (§5.6) |
+| **Linux** | foreign Linux programs under Peregrinus | Linux programs issue system calls directly, so they enter through trap dispatch | what Peregrinus's supported apps need; Peregrinus already handles their system calls in user space today |
+| **Windows** | foreign Windows programs under Peregrinus | as today, through Peregrinus's loader and runtime | as Peregrinus defines |
+
+**Trap dispatch (one small kernel mechanism, proposed as MK-D13).** Linux binaries, and
+static FreeBSD ones, execute the system-call instruction themselves. The trap-page rule
+already says such a trap is not a kernel call. Instead of only turning it into a fault
+message, an address space may register a **dispatch entry** in its trap page: a foreign
+trap then resumes the same thread at that entry with the trapping registers saved. The
+personality library handles the call and returns. That is one kernel entry and exit per
+foreign call with no IPC, the same idea as Linux's syscall user dispatch, which exists
+for the same purpose. With it, the kernel trap ABI of §5.7 is supported after all, for
+FreeBSD and Linux alike, at no cost to programs that do not use it.
+
+**What a personality cannot do**, by construction: give a program authority its cell
+does not hold; share state with another cell except through that jail's server; add
+anything to the kernel. Features that assume a monolithic kernel (Linux namespaces,
+`/proc` in full, kernel modules, eBPF, device `ioctl`s for hardware we drive differently)
+are provided only as far as real programs need, as an emulation inside the cell.
+
+**What needs a virtual machine instead:** a whole unmodified operating system. That
+remains the v2 option of kernel §15.3, as a cell hosted by the kernel, never as a layer
+beneath it.
+
+**How this sits with §5.8.** Both hold. Atrium's own code moves to the native API because
+it is the better API. The personalities stay, permanently and on purpose, as the way
+foreign software runs. The FreeBSD personality is therefore a maintained part of the
+system and not a stopgap.
 
 ## 6. Storage
 
@@ -593,10 +642,11 @@ for isolation, and a named list for everything else", not "a 10k-line trusted ba
 
 | # | decision | recommendation |
 |---|---|---|
-| **SY-D1** | FreeBSD compatibility as a library in each cell (our own `libsys.so.7` under FreeBSD's libc, rebuilt dynamic linker) plus one small jail server per jail (§5). The commitment is the libc API at source level, not the binary ABI; no kernel-trap emulation, no promise for unmodified FreeBSD packages (§5.7) | **Accepted** (Shankar 2026-12-18) |
+| **SY-D1** | FreeBSD compatibility as a library in each cell (our own `libsys.so.7` under FreeBSD's libc, rebuilt dynamic linker) plus one small jail server per jail (§5). Full C API compatibility is the aim, by design (§5.7, §5.9) | **Accepted** (Shankar 2026-12-18) |
 | **SY-D2** | A memory manager that owns all data memory, with limits, overcommit, encrypted swap and revocation by substitution; it joins the critical set (§4, §9.3) | **Accepted** (Shankar 2026-12-18) |
 | **SY-D3** | A native Rust network stack and filter ported from FreeBSD's TCP/IP and pf, one instance per persona plus a small filter cell, checked by differential testing against FreeBSD. Chosen by Shankar 2026-12-18 (§7) | **Decided** |
 | **SY-D4** | Drivers are native Rust ports of FreeBSD's drivers on the driver kit, checked by trace comparison, with upstream changes tracked per driver; no BSD shim for drivers, so K-D2 stands. Chosen by Shankar 2026-12-18 (§8) | **Decided** |
 | **SY-D5** | Critical set of three (kernel, root task, memory manager); everything else restarts with the effects in §9.2; endpoints and rings outlive servers | **Accepted** (Shankar 2026-12-18) |
 | **SY-D7** | The native API is the destination; the libc API is a temporary bridge for Atrium's own code and permanent only for software we do not write. `libsys` is built on the native runtime, migration is per crate and measured by remaining `libsys` imports. Chosen by Shankar 2026-12-18 (§5.8) | **Decided** |
+| **SY-D8** | Personalities as a designed feature: one native surface, with FreeBSD, Linux and Windows APIs as libraries in the cell, and no hypervisor layer. Shankar's direction 2026-12-18 (§5.9) | **Decided** |
 | **SY-D6** | Two narrow exceptions to "only verified code runs": `jit` and `build` grants (§4.6); and Atrium's daemons run as FreeBSD programs on the library first (§5.6) | **Accepted** (Shankar 2026-12-18) |
