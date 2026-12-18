@@ -271,6 +271,25 @@ measure exactly this.
   runtime with no FreeBSD layer is written only for the root task, memory manager,
   supervisor, verifier and Rust drivers. Moving services to it is later, case by case.
 
+### 5.7 How much FreeBSD compatibility is actually needed
+
+Shankar asked (2026-12-18) whether the FreeBSD binary ABI is needed at all. Taking the
+levels apart:
+
+| level | what it means | needed? |
+|---|---|---|
+| **kernel trap ABI** | a program that issues FreeBSD system calls itself (static binaries, Go's runtime) runs unmodified | **No.** Nothing Atrium ships depends on it. Drop the trap reflection of §5.1; a trap from outside the trap page is simply a fault |
+| **unmodified FreeBSD packages** | prebuilt binaries from FreeBSD's package repository run as they are, with every `ioctl`, `sysctl` and structure layout they expect | **No, not as a promise.** Opifex already rebuilds from source (opifex.md §10.5). Chasing exact fidelity is an open-ended cost |
+| **FreeBSD libc API, at source level** | code written against FreeBSD's libc and headers compiles and runs: Rust's `std`, the `libc` crate, `mio`, `tokio`, `rustix`, and C software from ports | **Yes.** About 355 Atrium crates and every third-party crate under them are written for `target_os = "freebsd"`. A new target name would mean forking and maintaining patches to that whole ecosystem |
+| **native Atrium API** | capabilities, rings and notifications used directly, async, no descriptors or paths | **Yes, for new code**, growing over time. Apps already reach the system through the SDK (Aqueduct, Pergola), so most can move under them without changing |
+
+So the requirement is the **API**, not the ABI. In practice the cheapest way to provide
+the API is still to keep FreeBSD's `libc` and replace `libsys` beneath it (§5.1), and that
+happens to make dynamically linked FreeBSD binaries run. That is a convenience (the same
+test binary can run on both kernels, which the performance gates want) and not a
+commitment: where matching FreeBSD exactly is expensive and nothing we build needs it, we
+do not match it.
+
 ## 6. Storage
 
 - **The store is Tessera in a cell.** The Tessera core already builds and is tested on the
@@ -523,7 +542,7 @@ for isolation, and a named list for everything else", not "a 10k-line trusted ba
 
 | # | decision | recommendation |
 |---|---|---|
-| **SY-D1** | FreeBSD compatibility as a library in each cell (our own `libsys.so.7`, rebuilt dynamic linker, direct traps reflected) plus one small jail server per jail (§5) | **Yes** |
+| **SY-D1** | FreeBSD compatibility as a library in each cell (our own `libsys.so.7` under FreeBSD's libc, rebuilt dynamic linker) plus one small jail server per jail (§5). The commitment is the libc API at source level, not the binary ABI; no kernel-trap emulation, no promise for unmodified FreeBSD packages (§5.7) | **Yes** |
 | **SY-D2** | A memory manager that owns all data memory, with limits, overcommit, encrypted swap and revocation by substitution; it joins the critical set (§4, §9.3) | **Yes** |
 | **SY-D3** | A native Rust network stack and filter ported from FreeBSD's TCP/IP and pf, one instance per persona plus a small filter cell, checked by differential testing against FreeBSD. Chosen by Shankar 2026-12-18 (§7) | **Decided** |
 | **SY-D4** | Drivers are native Rust ports of FreeBSD's drivers on the driver kit, checked by trace comparison, with upstream changes tracked per driver; no BSD shim for drivers, so K-D2 stands. Chosen by Shankar 2026-12-18 (§8) | **Decided** |
