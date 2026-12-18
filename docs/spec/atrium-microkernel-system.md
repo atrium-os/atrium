@@ -24,9 +24,9 @@ memory and was not rechecked today, it says so.
 - **FreeBSD compatibility is a library inside each cell**, not a shared server. We ship
   our own `libsys.so.7`; a bug in it can only hurt the cell it runs in. A small
   **per-jail server** holds what processes of one jail share (§5).
-- **The network stack and most drivers are FreeBSD's own code, run in cells** through a
-  shim (§7, §8). Writing a TCP/IP stack, pf and a driver for every device from nothing
-  was the largest hidden cost in revision 1.
+- **The network stack is FreeBSD's own code run in a cell (§7); drivers are native Rust
+  ports of FreeBSD's drivers (§8).** Writing a TCP/IP stack, pf and a driver for every
+  device from nothing was the largest hidden cost in revision 1.
 - **Every service states what its restart costs the person** (§9). Some restarts are
   invisible; some lose connections or restart an app; three failures still mean a reboot.
 
@@ -42,11 +42,11 @@ was given. Nothing else. A jail becomes a cell with one sub-cell per process.
 | **supervisor** | starts, stops and restarts cells; reads manifests; mints capabilities; publishes the principal table (§3). The roles of `jaild` and `portcullisd` today | yes | Rust |
 | **verifier** | holds the `ExecGrant`; checks a sealed object's hash against a signed manifest before code is mapped executable | yes (stateless) | Rust |
 | **store** | Tessera: blocks, content-addressed objects, names, encryption (§6) | yes | Tessera core + Rust |
-| **network** | FreeBSD's TCP/IP stack and pf (§7) | yes | FreeBSD C + shim |
+| **network** | FreeBSD's TCP/IP stack and pf (§7) | yes | FreeBSD C on a compatibility layer |
 | **device manager** | bus enumeration, hands devices to driver cells, receives storm and IOMMU faults | yes | Rust |
 | **platform** | ACPI and AML, or the device tree; clocks, regulators | yes | ACPICA + Rust |
 | **power** | Moderamen and Laminar's controller; holds `Core` and `Platform` capabilities | yes | Rust |
-| **driver cells** | one device or controller each (drivers spec) | yes | Rust, or FreeBSD C + shim (§8) |
+| **driver cells** | one device or controller each (drivers spec) | yes | Rust, ported from FreeBSD's drivers (§8) |
 | **jail server** | one per jail: process tree, signals between processes, ptys, local sockets (§5.3) | with its jail | Rust |
 | **services** | Arca, frescod, Lyra, Scrinium, Stoa and the rest, as today | yes | Rust |
 | **apps** | as today | yes | anything |
@@ -307,10 +307,10 @@ so this is porting, not research. Atrium keeps the stack it already tunes and th
   shared memory. Readiness for `kqueue` arrives as notifications.
 - **NIC drivers** are separate cells; packets cross on rings. Aura (Wi-Fi) keeps net80211
   with the stack and its driver in a driver cell.
-- **The shim** supplies what the stack expects from a kernel: `malloc` and UMA zones,
+- **A compatibility layer, for the stack only,** supplies what the stack expects from a kernel: `malloc` and UMA zones,
   mbufs, mutexes and read-write locks (on `atrium-sync`), callouts, taskqueues, epoch
   sections, kernel threads, `ifnet` glue and `sysctl`. Estimate 15–25k lines. Tracking
-  upstream is a rebase of the stack plus fixes to the shim.
+  upstream is a rebase of the stack plus fixes to that layer.
 - **Restart:** TCP connections are lost; applications see a reset, as if the network had
   dropped. Listening and UDP sockets are re-created by each library from its own record,
   so servers do not need to restart. No attempt is made to carry TCP state across.
@@ -320,24 +320,72 @@ so this is porting, not research. Atrium keeps the stack it already tunes and th
   nothing else: no files, no keys, no other cell's memory. One instance per persona is the
   later narrowing step.
 
-## 8. Drivers from FreeBSD
+## 8. Drivers: native ports of FreeBSD's drivers
 
-**This reopens K-D2**, which said "no kernel KPI". The kernel still has none. The proposal
-is a **BSD driver shim, in driver cells only**:
+**Changed 2026-12-18 at Shankar's request:** drivers are not run through a BSD shim. Each
+driver we need is **ported to a native Atrium driver in Rust on the driver kit**, with
+FreeBSD's driver as the reference. K-D2 ("no kernel KPI") therefore stands for drivers.
 
-- newbus attach and detach, `bus_space` on mapped device frames, `bus_dma` on a
-  `DMADomain`, interrupts as notifications feeding an interrupt thread, taskqueues,
-  callouts, locks, `malloc`, PCI configuration access through the device manager.
-- **First users:** virtio, `nvme(4)`, the xHCI and USB stack, one wired NIC, and Atrium's
-  own native GPU and display drivers (which are FreeBSD-native C already). "No linuxkpi,
-  no DRM" stands.
-- A shimmed driver presents the driver kit's `Device` interface through a wrapper. It
-  gets coarse power control (its suspend and resume methods, plus whatever runtime power
-  management it does itself, such as NVMe APST); the fine-grained lease policy of the
-  drivers spec applies fully only to drivers written on the kit.
-- **New drivers are Rust on the driver kit.** Ported C drivers are memory-unsafe, but a
-  compromised one has one device, its IOMMU domain and its rings.
-- ACPI uses ACPICA (BSD-style licence option, as FreeBSD uses it) in the platform cell.
+### 8.1 What is kept and what is dropped
+
+| kept from the FreeBSD driver | dropped |
+|---|---|
+| the hardware knowledge: register sequences, initialisation order, timing, quirk tables, device-id lists, firmware handling, error recovery | newbus, `bus_space`/`bus_dma` idioms, mbufs, taskqueues, callouts, sleepable locks, `sysctl` knobs, `ioctl` interfaces, the kernel's power callbacks |
+
+What takes years to learn about a device is in the left column. The right column is
+FreeBSD's way of fitting a driver into FreeBSD, and a shim would have had to imitate all
+of it for ever.
+
+### 8.2 Why this is better than a shim
+
+- **Drivers get the whole design**, not a coarse wrapper: leases, the power table, warm
+  state, restart by epoch, rings. A shimmed driver would have had only suspend and resume.
+- **Memory-safe.** A port is Rust; a shimmed driver stays C. Device input (descriptors,
+  completion entries, firmware replies) is parsed by code that cannot overrun.
+- **No shim to write, test and keep in step with FreeBSD's internals.**
+- **Smaller.** Much of a FreeBSD driver is glue to the right-hand column above.
+
+### 8.3 What it costs, and how the cost is controlled
+
+- **Upstream fixes no longer arrive by rebase.** Each port records the FreeBSD commit it
+  was made from. A scheduled job lists upstream changes to that driver since then, and
+  each is read and either applied to the port or marked not applicable. Quirk and
+  device-id tables are generated from the FreeBSD source, so those update mechanically.
+- **Translation can lose a quirk** that the C code encoded in an ordering or a delay.
+  Three checks guard against that:
+  1. **Trace comparison.** Run the FreeBSD driver and the port against the same device
+     model in Vaahana (and against real hardware through a recording layer) and compare
+     the sequence of register reads and writes for the same workload. Differences are
+     either explained or fixed.
+  2. **The driver's existing tests and workloads**, run against the port.
+  3. **Fault injection** from the device side (kernel §7), which the C drivers were never
+     subjected to.
+- **Effort per driver** is weeks to months with AI help, more for the USB stack, which is
+  a stack and not one driver. Sizes are counted when each port starts; no figure is
+  claimed here.
+- **Licence:** FreeBSD's drivers are BSD-licensed; a port is a derived work and keeps the
+  original copyright notices. Vendor-supplied files inside some drivers are checked one
+  by one.
+
+### 8.4 Order of work
+
+1. virtio block and network (small, and needed for M4 in VMs).
+2. NVMe.
+3. xHCI and the USB core, then HID and storage classes.
+4. One wired NIC (the R9700 box's).
+5. Atrium's own GPU and display drivers, which are already ours and FreeBSD-native C:
+   ported the same way, hardware knowledge kept, glue replaced.
+6. Wi-Fi (Aura) and Bluetooth (Vinculum's host stack is already Rust in user space).
+
+### 8.5 What still uses FreeBSD code as it is
+
+- **The network stack and pf** (§7). A TCP/IP stack is not a driver: it is several
+  hundred thousand lines whose value is its tuned behaviour, and translating it is a
+  project of its own. It runs unchanged on a compatibility layer inside the network cell
+  only, and that layer now serves one tenant. Replacing it with a native stack is a
+  separate, later question.
+- **net80211** stays with the stack for the same reason.
+- **ACPICA** in the platform cell (BSD-style licence option, as FreeBSD uses it).
 
 ## 9. Restart, and what still forces a reboot
 
@@ -362,7 +410,7 @@ is a **BSD driver shim, in driver cells only**:
 
 | what fails | effect |
 |---|---|
-| a Rust or shimmed driver | drivers spec §6: a pause for storage and network; a re-enumeration for USB; lost GPU contexts for apps using the GPU directly |
+| a driver | drivers spec §6: a pause for storage and network; a re-enumeration for USB; lost GPU contexts for apps using the GPU directly |
 | store | a pause, target under 1 s; nothing lost that was acknowledged |
 | network | TCP connections reset; servers keep listening |
 | verifier, device manager, power | nothing visible; new work waits for the restart. The power cell's absence means a safe default posture |
@@ -427,6 +475,6 @@ for isolation, and a named list for everything else", not "a 10k-line trusted ba
 | **SY-D1** | FreeBSD compatibility as a library in each cell (our own `libsys.so.7`, rebuilt dynamic linker, direct traps reflected) plus one small jail server per jail (§5) | **Yes** |
 | **SY-D2** | A memory manager that owns all data memory, with limits, overcommit, encrypted swap and revocation by substitution; it joins the critical set (§4, §9.3) | **Yes** |
 | **SY-D3** | FreeBSD's TCP/IP stack and pf in one network cell in v1; one per persona later (§7) | **Yes** |
-| **SY-D4** | A BSD driver shim in driver cells, reopening K-D2; new drivers in Rust on the kit (§8) | **Yes** |
+| **SY-D4** | Drivers are native Rust ports of FreeBSD's drivers on the driver kit, checked by trace comparison, with upstream changes tracked per driver; no BSD shim for drivers, so K-D2 stands. Chosen by Shankar 2026-12-18 (§8) | **Decided** |
 | **SY-D5** | Critical set of three (kernel, root task, memory manager); everything else restarts with the effects in §9.2; endpoints and rings outlive servers | **Yes** |
 | **SY-D6** | Two narrow exceptions to "only verified code runs": `jit` and `build` grants (§4.6); and Atrium's daemons run as FreeBSD programs on the library first (§5.6) | **Yes** |

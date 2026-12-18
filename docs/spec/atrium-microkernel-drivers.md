@@ -10,7 +10,7 @@ ported from FreeBSD (§9.1), and corrects the claim about energy attribution (§
 **Builds on:** [atrium-microkernel.md](atrium-microkernel.md) revision 2: §7 (interrupts,
 DMA, hardware faults), §6.4 and §6.6 (rings, async first, wait hints), §9 (power cell,
 Core and Platform objects); [atrium-microkernel-system.md](atrium-microkernel-system.md)
-§8 (FreeBSD drivers through a shim), §9 (restart); [power-and-sleep.md](power-and-sleep.md) (Moderamen owns policy,
+§8 (drivers as native ports of FreeBSD's), §9 (restart); [power-and-sleep.md](power-and-sleep.md) (Moderamen owns policy,
 inhibitor leases, under 5 wakeups a second); [atrium-power-posture.md](atrium-power-posture.md)
 (one posture knob, energy cap split by `water_fill`, "generic above the line, per-device
 below"); [energy-policy.md](energy-policy.md) ("coordinated, not coupled").
@@ -308,13 +308,11 @@ margin resets the device).
 
 ### 9.1 Drivers ported from FreeBSD
 
-Most drivers at first will be FreeBSD's, running in a driver cell through the BSD shim
-(system spec §8), wrapped to present this interface. Such a driver gets coarse control
-only: the kit can ask it to suspend and resume, and it keeps whatever runtime power
-management it does itself (NVMe APST, USB selective suspend). Leases still decide *when*
-it may suspend. The finer moves of §4 and §5 apply fully only to drivers written on the
-kit, so the gates in §11 are judged per driver, and a ported driver that misses its
-power gate is the signal to rewrite that one.
+Drivers are native Rust drivers on this kit. Where FreeBSD has a driver for the device,
+ours is a port of it: the hardware knowledge (register sequences, quirks, device ids,
+recovery) is kept and FreeBSD's kernel conventions are dropped (system spec §8, decided
+by Shankar 2026-12-18 in place of a BSD shim). Every driver therefore implements the
+full interface above, and the gates in §11 apply to all of them alike.
 
 ## 10. Accounting and visibility
 

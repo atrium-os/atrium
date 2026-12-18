@@ -607,8 +607,8 @@ kernel/user split is reconsidered; that is what the gates are for.
 | **M7** | the FreeBSD network stack in a cell; Atrium's services; frescod | a jailed Atrium app draws a window and fetches a page | 6–12 months |
 | **M8** | real hardware: NVMe, xHCI, a NIC, the AMD GPU on the R9700 box | the box boots to the desktop; all gates | 12 months or more |
 
-**Total: about four to six years to M8**, assuming FreeBSD's network stack and drivers
-are ported rather than rewritten (system spec §7–8); longer without. This replaces the
+**Total: about four to six years to M8**, assuming FreeBSD's network stack is reused and drivers
+are native ports of FreeBSD's rather than written from nothing (system spec §7–8); longer without. This replaces the
 "3–5 years" of the investigation note, which assumed in-kernel services. M1 costs little
 and answers the questions the rest depends on.
 
@@ -638,7 +638,7 @@ network stack and drivers, the critical set) are SY-D1 to SY-D6 in the system sp
 |---|---|
 | G1 personality is the real trusted base | personality is a library in each cell plus a small per-jail server (system §5); honest trusted-base table (system §10) |
 | G2 no memory design | memory manager, paging, quotas, overcommit, shared-memory ownership (§3.4; system §4) |
-| G3 hardware and Solum's reasons | §15; VMs deferred and judged honestly (§15.3); FreeBSD network stack and drivers ported into cells (system §7–8) |
+| G3 hardware and Solum's reasons | §15; VMs deferred and judged honestly (§15.3); FreeBSD network stack in a cell, drivers as native Rust ports of FreeBSD's (system §7–8) |
 | G4 restarting stateful services | critical set and per-service restart table (system §9) |
 | X1 reply objects | server-supplied, as in seL4 MCS (§3.2, §6.1) |
 | X2 `Send` returning `Full` | `Send` delivers only to a waiting receiver; queues are rings (§4.1, §6.4) |
