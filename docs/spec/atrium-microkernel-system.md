@@ -290,6 +290,59 @@ test binary can run on both kernels, which the performance gates want) and not a
 commitment: where matching FreeBSD exactly is expensive and nothing we build needs it, we
 do not match it.
 
+### 5.8 Direction: the native API is the destination, libc is the bridge
+
+**Decided by Shankar 2026-12-18:** long term, Atrium's code uses the native API
+(capabilities, rings and notifications directly). The libc API is adopted as a temporary
+bridge and code migrates off it steadily.
+
+There is no technical reason to keep libc for Atrium's own code. It brings ambient
+paths, integer descriptors, blocking calls, signals and `fork`, each of which this design
+has to emulate and none of which it wants. What it offers is compatibility and saved
+effort, nothing else.
+
+**Rules that make the migration possible**
+
+1. **One runtime, two faces.** The native runtime (`atrium-rt`) is the only thing that
+   talks to the kernel and to other cells. Our `libsys` is written *on top of it*. So the
+   two APIs never disagree, and a process can use both at once.
+2. **Migration is per crate, inside a running program.** A daemon can move its hot path
+   to rings and capabilities while the rest of it still calls libc. Nothing needs a
+   flag day.
+3. **Progress is measured.** For every binary, count the `libsys` symbols it still
+   imports. When the count reaches zero the binary links without libc and is native. The
+   counts are a table in CI, per service, falling over time.
+4. **The native API has a host backend**, so crates written against it still run
+   `cargo test` on the Mac and on Linux as they do today. Without this, migrating would
+   cost us host testing.
+5. **New code is native from the day the runtime exists.** The libc face is for code
+   that already exists.
+
+**Order**
+
+1. The critical set and drivers: native from the start (they never had libc).
+2. System services with the most to gain and the least POSIX in them: Arca, the store's
+   clients, frescod, Lyra, the supervisor's helpers.
+3. The SDK's internals (Aqueduct, Pergola, `atrium-chrome`). Apps sit on the SDK, so
+   most apps become native without their own code changing.
+4. The remaining services and apps.
+
+**What stays on libc for good**
+
+Software we do not write: compilers and build tools (`rustc`, `cargo`, clang), `git`,
+shells, language runtimes, third-party C libraries, and anything a developer builds on
+the machine. For these the libc face is permanent, and that is acceptable because it is
+a library inside the cell that uses it. A cell that does not link it carries none of it,
+and a cell that does can reach only its own capabilities through it. It becomes a
+compatibility environment for foreign software, in the way Peregrinus is for Linux and
+Windows programs, and stops being part of the system proper.
+
+**The ongoing cost of native, stated once.** Third-party Rust crates assume an operating
+system. Native services either avoid `std`-bound crates, or use them through a Rust
+`std` implemented on `atrium-rt` for an Atrium target, which is real work to write and to
+keep current. That port is planned after M7, when the native API has settled; until
+then native code uses `atrium-rt` directly and `core`/`alloc`.
+
 ## 6. Storage
 
 - **The store is Tessera in a cell.** The Tessera core already builds and is tested on the
@@ -547,4 +600,5 @@ for isolation, and a named list for everything else", not "a 10k-line trusted ba
 | **SY-D3** | A native Rust network stack and filter ported from FreeBSD's TCP/IP and pf, one instance per persona plus a small filter cell, checked by differential testing against FreeBSD. Chosen by Shankar 2026-12-18 (§7) | **Decided** |
 | **SY-D4** | Drivers are native Rust ports of FreeBSD's drivers on the driver kit, checked by trace comparison, with upstream changes tracked per driver; no BSD shim for drivers, so K-D2 stands. Chosen by Shankar 2026-12-18 (§8) | **Decided** |
 | **SY-D5** | Critical set of three (kernel, root task, memory manager); everything else restarts with the effects in §9.2; endpoints and rings outlive servers | **Yes** |
+| **SY-D7** | The native API is the destination; the libc API is a temporary bridge for Atrium's own code and permanent only for software we do not write. `libsys` is built on the native runtime, migration is per crate and measured by remaining `libsys` imports. Chosen by Shankar 2026-12-18 (§5.8) | **Decided** |
 | **SY-D6** | Two narrow exceptions to "only verified code runs": `jit` and `build` grants (§4.6); and Atrium's daemons run as FreeBSD programs on the library first (§5.6) | **Yes** |
