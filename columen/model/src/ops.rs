@@ -257,24 +257,31 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             None => return Err(Error::BadArgument.into()),
         };
 
-        // Where the new objects go: after everything already handed out,
-        // aligned to their own size.
+        // Where the new objects go: the first position at or after
+        // everything already handed out that is a multiple of their size.
+        // This arithmetic is proved in `columen/proofs/untyped.rs` (Verus);
+        // keep the two in step (see `columen/TRUSTED.md`).
         let size = 1u64.checked_shl(u32::from(bits)).ok_or(Error::Internal)?;
-        let mask = size.checked_sub(1).ok_or(Error::Internal)?;
         let limit = 1u64
             .checked_shl(u32::from(uo.bits))
             .and_then(|len| uo.base.checked_add(len))
             .ok_or(Error::Internal)?;
         let used_end = uo.base.checked_add(uo.watermark).ok_or(Error::Internal)?;
-        let start = used_end.checked_add(mask).ok_or(Error::NoMemory)? & !mask;
+        let rem = used_end.checked_rem(size).ok_or(Error::Internal)?;
+        let start = if rem == 0 {
+            used_end
+        } else {
+            used_end
+                .checked_sub(rem)
+                .and_then(|down| down.checked_add(size))
+                .ok_or(Error::NoMemory)?
+        };
         let count_u64 = u64::try_from(count).map_err(|_| Error::Internal)?;
-        let end = size
-            .checked_mul(count_u64)
-            .and_then(|total| start.checked_add(total))
-            .ok_or(Error::NoMemory)?;
-        if end > limit {
+        let total = size.checked_mul(count_u64).ok_or(Error::NoMemory)?;
+        if start > limit || total > limit.checked_sub(start).ok_or(Error::Internal)? {
             return Err(Error::NoMemory.into());
         }
+        let end = start.checked_add(total).ok_or(Error::Internal)?;
 
         // Destinations: valid, empty and distinct.
         for (i, d) in dsts.iter().enumerate() {

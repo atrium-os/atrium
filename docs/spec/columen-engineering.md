@@ -104,11 +104,20 @@ A passing test proves nothing unless it fails on wrong code. For each crate:
 
 ### 4.4 The trusted base of the proofs
 
-A proof is only as good as what it assumes. `columen/TRUSTED.md` (created with the
-first proof that needs it) lists every `assume`, every Kani stub or unwind bound, every
+A proof is only as good as what it assumes. `columen/TRUSTED.md` lists every `assume`, every Kani stub or unwind bound, every
 Verus `external_body` and trusted specification, with the reason. The check script
 counts them in the code and fails on a mismatch with the ledger, the same way as for
 `unsafe`.
+
+### 4.5 Tools
+
+- **Verus** is built from source at a pinned commit by `scripts/columen-verus-setup.sh`
+  (Shankar's OK, 2026-12-18). `sh scripts/columen-check.sh --verus` runs every file in
+  `columen/proofs/` and requires each to report verified items and no errors.
+- **Kani** is the tree's existing install on the Mac; `--kani` runs Columen's harnesses.
+- Proof files are mutated by hand like tests (§4.2): a proof that still passes after the
+  code under it is broken proves nothing. The mutations tried are listed in
+  `columen/TRUSTED.md`.
 
 ## 5. Testing on Vaahana
 
@@ -177,7 +186,7 @@ sweeps list their crates explicitly and do not include Columen.
 
 | piece | spec | model | V1 | V2 | V3 | V4 | code | Vaahana | reviewed |
 |---|---|---|---|---|---|---|---|---|---|
-| capability space (objects, derivation tree, retype, copy, mint, move, delete, revoke) | kernel §3.3 | `columen-model` | done | done | harnesses written, **not yet run** (no Kani in the cloud session) | not started | not started | n/a | sent 2026-12-18 |
+| capability space (objects, derivation tree, retype, copy, mint, move, delete, revoke) | kernel §3.3 | `columen-model` | done | done | harnesses written, **not yet run** (no Kani in the cloud session) | started: `proofs/untyped.rs` proves retype's placement arithmetic for all inputs (18 verified, 0 errors) | not started | n/a | reviewed 2026-12-18: two High findings open (C1-1, C1-2) |
 | frames, mappings, sealing | needs H1, H2 answered | not started | | | | | | | |
 | IPC, reply objects, budgets | kernel §6 | not started | | | | | | | |
 | scheduling, locking, shootdown | kernel §5.4, §8; needs H4 | not started | | | | | | | |

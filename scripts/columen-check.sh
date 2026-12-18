@@ -2,9 +2,11 @@
 # Check the Columen workspace (the microkernel research track): format,
 # lints as errors, unit and random tests, and optionally the Kani proofs.
 #
-# Usage: sh scripts/columen-check.sh [--long] [--kani]
+# Usage: sh scripts/columen-check.sh [--long] [--kani] [--verus]
 #   --long   run the random tests for many more steps
 #   --kani   also run the bounded proofs (needs cargo-kani)
+#   --verus  also run the Verus proofs (needs Verus: scripts/columen-verus-setup.sh;
+#            set VERUS to the binary if it is not in ~/verus-lang/verus)
 #
 # Not part of the regular Atrium build or gates. Runs Cargo from a clean
 # directory with --manifest-path so the tree's cross-compile settings
@@ -16,11 +18,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 LONG=0
 KANI=0
+VERUS_ON=0
 for arg in "$@"; do
     case "$arg" in
         --long) LONG=1 ;;
         --kani) KANI=1 ;;
-        *) echo "usage: sh scripts/columen-check.sh [--long] [--kani]" >&2; exit 2 ;;
+        --verus) VERUS_ON=1 ;;
+        *) echo "usage: sh scripts/columen-check.sh [--long] [--kani] [--verus]" >&2; exit 2 ;;
     esac
 done
 
@@ -31,8 +35,9 @@ trap 'rm -rf "$WORK"' EXIT INT TERM
 export CARGO_TARGET_DIR="${COLUMEN_TARGET_DIR:-${TMPDIR:-/tmp}/columen-target}"
 cd "$WORK"
 
-EXPECT=6
-[ "$KANI" = 1 ] && EXPECT=7
+EXPECT=7
+[ "$KANI" = 1 ] && EXPECT=$((EXPECT + 1))
+[ "$VERUS_ON" = 1 ] && EXPECT=$((EXPECT + 1))
 gate_begin columen-check "$EXPECT"
 
 run() {
@@ -69,6 +74,29 @@ if grep -rn --include=Cargo.toml -E 'unsafe_code|workspace *= *false' "$ROOT/col
     bad "a crate overrides the workspace safety lints (allowed only for arch crates, with review)"
 else
     ok "no crate overrides the safety lints"
+fi
+
+# Proof assumptions are counted against the ledger, so one cannot slip in.
+ledger=$(sed -n 's/^\*\*Count: \([0-9][0-9]*\)\*\*.*/\1/p' "$ROOT/columen/TRUSTED.md" | head -1)
+found=$(grep -rhoE --include='*.rs' '\b(assume|admit)\(|external_body' "$ROOT/columen/proofs" 2>/dev/null | wc -l | tr -d ' ')
+check "proof assumptions match columen/TRUSTED.md" "${ledger:-missing}" "$found"
+
+if [ "$VERUS_ON" = 1 ]; then
+    VERUS=${VERUS:-"$HOME/verus-lang/verus/source/target-verus/release/verus"}
+    if [ -x "$VERUS" ]; then
+        fail=0
+        proofs=0
+        for f in "$ROOT"/columen/proofs/*.rs; do
+            proofs=$((proofs + 1))
+            "$VERUS" "$f" >"$WORK/verus.log" 2>&1 || fail=1
+            # Verus must say it verified something and found no errors.
+            grep -Eq 'verification results:: [1-9][0-9]* verified, 0 errors' "$WORK/verus.log" || fail=1
+            [ "$fail" = 0 ] || tail -20 "$WORK/verus.log"
+        done
+        if [ "$fail" = 0 ] && [ "$proofs" -gt 0 ]; then ok "verus proofs ($proofs files)"; else bad "verus proofs"; fi
+    else
+        bad "verus proofs: no Verus at $VERUS (run scripts/columen-verus-setup.sh)"
+    fi
 fi
 
 if [ "$KANI" = 1 ]; then

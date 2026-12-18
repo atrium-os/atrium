@@ -16,6 +16,8 @@ and the regular build and gates do not touch it.
 | path | what |
 |---|---|
 | `model/` | `columen-model`: the executable specification of the capability space, with its invariants as a runnable check |
+| `proofs/` | Verus proofs, one file per subject |
+| `TRUSTED.md` | everything the proofs and tests take on trust |
 
 The planned crates (`abi`, `core`, `hal`, the arch crates, `kernel`, `lockstep`) are
 described in the engineering plan §2.
@@ -26,6 +28,7 @@ described in the engineering plan §2.
 sh scripts/columen-check.sh            # format, lints as errors, all tests
 sh scripts/columen-check.sh --long     # the same with a long random run
 sh scripts/columen-check.sh --kani     # also the bounded proofs (needs Kani)
+sh scripts/columen-check.sh --verus    # also the Verus proofs (scripts/columen-verus-setup.sh)
 ```
 
 The script runs Cargo from a clean directory so the tree's cross-compile settings in
