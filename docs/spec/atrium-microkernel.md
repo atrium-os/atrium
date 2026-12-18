@@ -443,6 +443,81 @@ this stays possible.
 For those, a reboot should cost seconds and lose nothing: Stoa already keeps sessions
 across restarts, and boot is about 5 s today.
 
+## 8a. Abnormal hardware: storms, faults and failing devices
+
+Asked 2026-12-18: "hw interrupt storms etc - is the os able to handle abnormal stuff like
+this". The rule: **every hardware event source is masked until handled, rate-limited and
+charged to a cell; every hardware failure becomes a fault message; the kernel never
+loops waiting on hardware.** (Solum's P0 stopped at exactly this kind of failure: about
+500k vGIC maintenance interrupts a second starved the guest's disk.)
+
+### 8a.1 Interrupt storms
+
+- **Masked until acknowledged.** When an interrupt arrives, the kernel masks its source
+  (the GIC or IOAPIC line, or the MSI-X vector's mask bit), sets the bit in the bound
+  notification and returns. The source stays masked until the driver calls
+  `IRQHandler.Ack`. A stuck line or a flooding device therefore delivers **at most one
+  interrupt per acknowledgement**, and the driver's acknowledgements run on the driver's
+  own budget. A storm costs its driver's CPU share, not the system's.
+- **Rate meter in the kernel.** Each IRQ handler counts arrivals per period and how often
+  the line re-asserts immediately after an `Ack`. Over a threshold, the kernel leaves the
+  source masked and sends a **storm fault** to the device manager. The device manager
+  resets the device and restarts its driver (§6.4); if it storms again, the driver runs in
+  **polling mode at a low rate** and the person is told the device is misbehaving.
+- **MSI without a mask bit** is disabled at the interrupt-remapping table instead, which
+  also stops a device from forging interrupts it was not given.
+- **Shared legacy lines** (INTx) are avoided; where unavoidable, a storm masks the line
+  and every sharer falls back to slow polling until the culprit is reset.
+- **Spurious interrupts** are counted and handled in constant time.
+- **The kernel's own sources** (timer, IPIs) are generated only by the kernel and are
+  bounded by construction.
+- **Firmware events:** ACPI GPE storms, a frequent laptop bug, are ordinary interrupts to
+  the platform cell, so the same masking and rate limits apply; the platform cell keeps
+  a per-model list of GPEs to leave disabled. An AML method that loops forever exhausts the
+  platform cell's budget and is killed by its supervisor, not the machine.
+
+### 8a.2 Devices that misbehave or die
+
+| failure | what happens |
+|---|---|
+| DMA outside its mappings | the IOMMU blocks it and records a fault; the kernel turns it into a fault message; the device is reset and its driver restarted. Repeated faults put the device's DMA domain into block-all |
+| IOMMU fault queue flood | handled like an interrupt storm: masked, rate-limited, device isolated |
+| device stops answering | the driver kit's per-request and per-transition watchdogs fire; function-level reset, then secondary bus reset, then power-cycling the slot (D3cold); if nothing works the device is marked failed and removed, and the system carries on |
+| PCIe errors (AER) | correctable: counted; uncorrectable non-fatal: device reset; fatal: the port is contained (DPC) so the error cannot spread, then reset |
+| surprise removal (a dock, a USB4 device) | reads return all ones; the driver kit checks every read for it, and the driver cell ends cleanly |
+| a malicious external device | no DMA without an IOMMU domain, ATS off, interrupt remapping on, and new PCIe tunnels (Thunderbolt/USB4) authorised only by the device manager under Dispensator's rules, never while locked |
+
+### 8a.3 CPU, memory and platform faults
+
+| failure | what happens |
+|---|---|
+| corrected memory errors | counted per page; a page that keeps correcting is retired before it fails |
+| uncorrected error in a cell's memory (arm64 synchronous external abort, x86 machine check) | the page is retired and the cell faults and restarts (§8.2). Copies between cells use machine-check-safe routines, so a bad page in one cell cannot take down the cell copying from it |
+| uncorrected error in kernel memory | one of the few reboot cases (§8.3); kernel memory is small, so the odds are low, and Stoa restores the session |
+| a core stops making progress | the progress watchdog (§8.1) sends it a non-maskable interrupt (SDEI on arm64, NMI on x86), records its state, takes it offline and moves its cells to other cores |
+| thermal emergency | the thermal interrupt goes to the power cell, which throttles; hardware throttling (PROCHOT) as the backstop; at the critical temperature an orderly shutdown protects the hardware |
+| unstable clock (a time source that jumps or stops) | detected against a second source; the kernel switches to the other |
+| firmware stealing time (SMIs) | cannot be prevented; counted where the CPU reports it, and shown with power data |
+| battery critical | the power cell saves the session and hibernates or shuts down |
+
+### 8a.4 Storms from software
+
+A cell signalling in a loop, flooding an endpoint or waking a device constantly is bounded
+by its budget (§11), by back-pressure from the Reply objects it has to pay for (§5.5) and
+by its activity leases (drivers spec §3). It slows itself down and nobody else.
+
+### 8a.5 Proof and tests
+
+- The interrupt entry path is part of the bounded-time proof (§7): masking, setting a bit
+  and returning takes constant time, whatever the device does.
+- **Fault injection** at every milestone from M4: interrupt storms (stuck level line,
+  1M MSI/s), DMA outside mappings, a device that never completes, AER errors, surprise
+  removal, and corrupted memory in a cell. QEMU covers most of these today; the rest go
+  on Vaahana's request list.
+- **Gate:** under a 1M interrupts-a-second storm on one device, budgeted cells keep their
+  deadlines (audio has no underruns, frames are not missed), the storm is detected and the
+  device reset within 100 ms, and nothing outside that device's driver restarts.
+
 ## 9. Live kernel update, designed in
 
 ### 9.1 Why whole-kernel replacement
