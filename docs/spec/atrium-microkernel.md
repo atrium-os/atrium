@@ -450,6 +450,92 @@ core's refinement proof and whole-kernel panic freedom, which are smaller, and g
 proof as the kernel stabilises. The kernel is kept to roughly 10–15k lines precisely so
 this stays possible.
 
+## 7a. Debugging
+
+Asked 2026-12-18: "debugging features? kernel bugs are usually hard to find". They are
+hard in monolithic kernels for three reasons: the state is huge and unstructured, the
+failing run cannot be reproduced, and the crash destroys the evidence. Each is answered
+by a property this kernel already has.
+
+### 7a.1 Every kernel run can be replayed
+
+- The kernel is event-driven and its state between calls is only its objects (§4.4).
+  Its behaviour is therefore a pure function of its inputs: the traps and their
+  arguments, interrupts, timer reads, IPIs and the hardware values it reads.
+- A **flight recorder** logs those inputs in a per-core binary ring, always on (a few
+  nanoseconds per event; target under 2% overhead), together with every scheduling
+  decision, IPC transfer, fault and update step.
+- **Replay** feeds a recorded trace into the executable model (§7.1) or into the kernel
+  itself under Vaahana, and reproduces the run exactly, as many times as needed.
+- **Divergence finds the bug**: replaying the same trace through the model and the kernel
+  in lockstep stops at the first call where they disagree, which is where the bug is.
+  The model-based fuzzer (§7.2) uses the same machinery, so every fuzzer finding arrives
+  with a replayable trace.
+
+### 7a.2 Bugs are caught at the call that causes them
+
+A **checking build** of the kernel runs the model's invariants after every call (the
+capability tree is consistent, untyped regions do not overlap, every queue is well-formed,
+no sealed object is writable). Corruption is reported at the call that caused it, not
+millions of instructions later where it crashes. On arm64 hardware with memory tagging the
+checking build also tags kernel objects, so a stray access in the arch layer faults at
+once.
+
+### 7a.3 Kernel state is structured and inspectable
+
+- Every kernel object has a typed, versioned layout (needed for live update, §9.4). The
+  same schema makes any snapshot of kernel memory **self-describing**: a tool can walk it
+  offline and print every object, capability and queue by name.
+- A **debugger cell** holding the Debug capability can read a consistent, read-only
+  snapshot of kernel objects on a running system ("show every capability this app holds,
+  and where it came from", "why is this thread blocked"). Kernel addresses are never shown
+  to anything without that capability.
+- **If the kernel ever stops unexpectedly** (in the arch layer or because hardware fails),
+  a minimal handler writes the registers, the flight-recorder rings and a snapshot marker
+  to a reserved region that survives a warm reset, then reboots. The next boot collects
+  them as a crash bundle. On hardware that cannot keep memory over reset, the bundle goes
+  to the disk's reserved area before the reset. This replaces "capture the hung guest
+  with dump-guest-memory" (AGENTS.md) for this kernel.
+
+### 7a.4 Debugging cells (drivers, services, apps)
+
+- A debugger cell attaches to a thread with the debug right: read and write registers,
+  hardware breakpoints and watchpoints (the kernel switches debug registers per thread),
+  single step, and faults delivered to the debugger's endpoint. A GDB remote stub runs in
+  the debugger cell, so Artifex's debugger and plain `gdb`/`lldb` both work.
+- **Record and replay a cell**: everything a cell receives comes through messages,
+  notifications and ring doorbells, which the kernel can log for that cell alone. A
+  crashing driver or service can then be replayed deterministically, offline, with the
+  debugger attached. Races inside shared memory between the cell's own threads are the
+  one thing this does not capture.
+- A cell that crashes leaves a **core bundle** (registers, its recent trace, its memory if
+  its manifest allows) for its supervisor; personal data stays in the persona's key group
+  (AGENTS.md at-rest rule), so cores of persona apps are encrypted to that persona or not
+  kept.
+
+### 7a.5 Tracing and profiling
+
+- The flight recorder, per-cell CPU and energy accounting, IPC latency histograms and
+  hardware counters (PMU, read through the Core capability) are exported in atrium-trace's
+  format, so kernel, driver and app events appear on one timeline.
+- A sampling profiler cell uses the PMU with the Debug capability; it sees only the
+  cells it was given.
+- Hardware instruction trace (Arm ETE/CoreSight, Intel PT) can be enabled for the kernel
+  in checking builds, for a full control-flow record leading up to a failure.
+
+### 7a.6 Below the kernel
+
+During bring-up, Vaahana and QEMU gdbstubs debug the kernel itself (Vaahana's EL2 gdbstub
+is on its request list); on hardware, JTAG/CoreSight. These are for the arch layer; the
+rest of the kernel is debugged by replay.
+
+### 7a.7 Before a live update
+
+`Update.Check` (§9.2) replays the last seconds of the flight recorder through the new
+kernel in its sandboxed mode and compares the results with what the running kernel did.
+A new kernel that behaves differently on real recent traffic is rejected before it is
+committed.
+
 ## 8. Years of uptime
 
 ### 8.1 Why the kernel will not crash or hang
