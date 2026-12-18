@@ -113,35 +113,72 @@ normative statement of them; the kernel is checked against it
   source; an object made by `Retype` is a child of the untyped capability used. A child
   is always either a copy of its parent with the same or fewer rights, or an object made
   from the untyped memory its parent names.
-- **Links without a parent pointer.** A slot stores its first child, its next sibling,
-  and one `prev` link that is the previous sibling or, for a first child, the parent,
-  with a bit saying which. Moving a capability, and passing a deleted capability's
-  children to its parent, then touch a constant number of slots.
-- **`Delete`** removes one capability. Its children pass to its parent. If it was the
-  last capability to its object, the object is destroyed; destroying a CNode deletes
-  every capability in it.
-- **`Revoke`** deletes every descendant of a capability. The slot is **marked while the
-  revoke runs**: nothing can be copied, minted or retyped from it, and if the slot is
-  itself removed before the revoke finishes (for instance because the revoke destroys
-  the CNode that holds it), its remaining descendants are deleted with it. Without the
-  mark those descendants would be handed to the parent and survive, which the model's
-  tests show.
+- **Links without a parent pointer.** A slot stores its first and last child, its next
+  and previous sibling, and two bits: the first child's `prev` and the last child's
+  `next` point at the parent instead. No other slot knows its parent. Moving a
+  capability, and passing *all* of a deleted capability's children to its parent, then
+  touch a constant number of slots however many children there are. (With only one end
+  of the list, passing children up was one step per child, and a cell could make someone
+  else's delete as slow as it liked by making copies. Review finding C1-1, second half.)
+- **`Copy`, `Mint`, `Move` and `Retype` are constant-time** and never do work left over
+  by anyone else.
+- **`Delete`** removes one capability. Copies made from it pass to its parent, in one
+  step. If it was the last capability to its object, the object is destroyed.
+- **An untyped capability takes with it what was made through it.** Deleting an untyped
+  capability deletes its descendants, as a revoke does. So an object always hangs under
+  a capability to the untyped object it was made from, and revoking that capability
+  finds it. (Before, the objects passed to the capability above, where a revoke of
+  their own untyped missed them. Review finding C1-3b.)
+- **`Revoke`** deletes every descendant of a capability and needs the **Revoke right**.
+  From the moment it begins until it ends, **nothing can be derived, by anyone, from the
+  object or from anything made from that object's memory**: `Copy`, `Mint` and `Retype`
+  return `RevokeInProgress`. The kernel keeps a count of revokes in progress on each
+  object and checks the object and the untyped objects it was made from, at most 36 of
+  them. So what a revoke has to remove can only shrink, and it finishes in a number of
+  steps bounded by what existed when it began, whatever other threads do. (Review
+  finding C1-1: a cell being reclaimed could keep its own reclaim from finishing.)
+  The slot stays marked while the revoke runs; if the slot is itself removed before the
+  end, its remaining descendants are deleted with it. Revokes may run above and below
+  each other, and one left unfinished lower down never stops one from above.
+- **Why revoke is a right.** A revoke stops every holder of the object deriving from it
+  while it runs. A server that hands a client an endpoint capability leaves the Revoke
+  right out, and the client can then delete its own capability but cannot freeze the
+  server's. Untyped capabilities are different: any holder that deletes one with objects
+  beneath it stops the others for as long as it takes. **Do not share one untyped
+  object between parties that do not trust each other; retype a child untyped for each.**
 - **One count per object.** Each object records how many capabilities name it, so the
   kernel knows when the last one goes. Revision 2 said "no reference counts"; that is
   corrected. The count is bounded by the number of slots and is checked by the
   invariants. Memory still returns only through the untyped object it came from, which
   starts again from empty when the last object made from it is gone.
-- **Every step is constant-time.** `Delete`, `Revoke` and CNode destruction are sequences
-  of O(1) steps with a preemption point between any two, and the invariants hold at
-  every one. A preempted call is simply made again.
-- **Pending destruction comes first.** Objects waiting to be destroyed are finished
-  before any new capability operation starts.
+- **Whoever destroys pays (zombies).** Destroying a CNode means removing every
+  capability in it. When the last capability to a CNode is deleted it stays in its slot
+  as a **zombie**: it cannot be used, copied or moved, the CNode's slots can no longer
+  be named, and the slot stays occupied. The work is done only by whoever deletes that
+  slot again or revokes above it, in preemptible steps charged to that caller. A CNode
+  found dying inside another dying CNode joins that destruction. (Before, pending
+  destruction sat in one kernel-wide queue that every caller had to drain first, so one
+  cell could make every other cell pay for its deletes. Review finding C1-2.)
+- **Every step is constant-time.** `Delete` and `Revoke` are sequences of O(1) steps
+  with a preemption point between any two, and the invariants hold at every one. A
+  preempted call is simply made again.
 
-Two limits, stated so nobody assumes otherwise. A revoke that is preempted and never
-resumed leaves its slot marked, which blocks derivation from that one capability until
-someone revokes or deletes it. And a revoke can be kept from finishing by another
-thread that keeps deriving from the *descendants* while it runs; the revoker's holder
-controls who has those, and the time is charged to the revoker's budget.
+Limits, stated so nobody assumes otherwise:
+
+- A revoke reclaims what was made through the revoked capability and its descendants,
+  not what was made through a *sibling* copy of it. To be sure of reclaiming an untyped
+  object, revoke the capability the copies were made from. The memory manager keeps that
+  one (review finding C1-4).
+- A revoke that is preempted and never resumed keeps derivation from its object stopped.
+  The kernel restarts a preempted call by itself, so this needs a thread that is
+  stopped for good in the middle; **destroying a thread must finish its revoke** (to
+  be modelled with threads). Anyone holding a capability above can always revoke or
+  delete from there.
+- A cell that revokes or deletes the capabilities it reaches its own CSpace through can
+  leave a destruction unfinished that it can no longer name. It stays in the tree, and
+  the holder of any capability above finishes it by revoking.
+- CNodes that hold each other's only capabilities and are reachable from nowhere are
+  not collected; they go when the untyped they were made from is revoked.
 
 ### 3.4 Who owns shared memory
 
@@ -239,8 +276,11 @@ not used in v1 (§15.3).
 - **Traps are accepted only from the trap page.** Each address space registers one
   sealed, executable page of trap stubs (`AddressSpace.SetTrapPage`, once). A trap
   instruction anywhere else is not a kernel call: it becomes a fault message (§4.3). This
-  is OpenBSD's pinned-system-call idea. It stops injected or reused code from making
-  kernel calls of its own.
+  is OpenBSD's pinned-system-call idea. It stops *injected* code from making kernel
+  calls of its own. It is hardening, not a defence against code reuse: the stubs take
+  the trap number in a register, so an attacker who can already jump to chosen addresses
+  with chosen registers can jump to a stub (review finding C1-6). What limits such an
+  attacker is the capabilities the cell holds, as for any other code in the cell.
 - **Trap dispatch (MK-D13).** An address space may also register a dispatch
   entry in its trap page. A trap from elsewhere then resumes the same thread at that
   entry with the trapping registers saved, instead of raising a fault. This is how a

@@ -1,10 +1,27 @@
 //! The derivation tree and the constant-time steps that change it.
 //!
-//! Every function here touches a bounded number of slots, whatever the
-//! shape of the tree. Operations that have more to do call these in a loop
-//! and spend one unit of budget per call.
+//! Every function here touches a bounded number of slots and objects,
+//! whatever the shape of the tree. That needs two things of the links: a
+//! slot never stores its parent (or moving a slot would have to visit all
+//! its children), and a slot knows both ends of its list of children (or
+//! handing them to its parent would have to walk the list). So the first
+//! child's `prev` and the last child's `next` both point at the parent,
+//! each with a bit that says so. Operations that have more to do call
+//! these in a loop and spend one unit of budget per call.
+//!
+//! **Destruction.** When the last capability to a CNode is removed, the
+//! CNode cannot simply vanish: it may hold capabilities, each of which has
+//! to be removed first. The slot keeps the capability as a *zombie* and the
+//! CNode becomes the *root* of a destruction. The work is done only by
+//! whoever acts on that slot: its deleter, or a revoke higher up the tree.
+//! Nobody else is ever made to pay for it. A dying CNode found inside
+//! another dying CNode gives up its slot and joins that destruction as a
+//! *member*, on a list threaded through the objects, so that resuming is
+//! O(1) however deeply CNodes were nested.
 
-use crate::state::{Budget, Error, Halt, Kind, ObjId, SlotRef, State};
+use crate::state::{
+    Budget, Cap, Error, Halt, Kind, Obj, ObjId, Slot, SlotRef, State, MAX_UNTYPED_BITS,
+};
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Make `child` the first child of `parent`. `child` must be unlinked.
@@ -18,12 +35,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let c = self.slot_mut(child)?;
             c.prev = Some(parent);
             c.prev_is_parent = true;
-            c.next = old_first;
+            // An only child is also the last one, and points back up.
+            c.next = Some(old_first.unwrap_or(parent));
+            c.next_is_parent = old_first.is_none();
         }
         if let Some(f) = old_first {
             let f = self.slot_mut(f)?;
             f.prev = Some(child);
             f.prev_is_parent = false;
+        } else {
+            self.slot_mut(parent)?.last_child = Some(child);
         }
         self.slot_mut(parent)?.first_child = Some(child);
         Ok(())
@@ -32,132 +53,389 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Make `node` the next sibling of `after`. `node` must be unlinked.
     /// If `after` has no parent, neither has `node` afterwards.
     pub(crate) fn link_after(&mut self, after: SlotRef, node: SlotRef) -> Result<(), Error> {
-        let old_next = self.slot(after)?.next;
+        let (old_next, to_parent) = {
+            let a = self.slot(after)?;
+            (a.next, a.next_is_parent)
+        };
         {
             let n = self.slot_mut(node)?;
             n.prev = Some(after);
             n.prev_is_parent = false;
             n.next = old_next;
+            n.next_is_parent = to_parent;
         }
         if let Some(x) = old_next {
-            self.slot_mut(x)?.prev = Some(node);
+            let x = self.slot_mut(x)?;
+            if to_parent {
+                x.last_child = Some(node);
+            } else {
+                x.prev = Some(node);
+            }
         }
-        self.slot_mut(after)?.next = Some(node);
+        let a = self.slot_mut(after)?;
+        a.next = Some(node);
+        a.next_is_parent = false;
         Ok(())
     }
 
     /// Take `node` out of its sibling list. Its own children stay attached
     /// to it.
     pub(crate) fn unlink(&mut self, node: SlotRef) -> Result<(), Error> {
-        let (prev, prev_is_parent, next) = {
-            let n = self.slot(node)?;
-            (n.prev, n.prev_is_parent, n.next)
-        };
-        if let Some(p) = prev {
+        let n = *self.slot(node)?;
+        if let Some(p) = n.prev {
             let p = self.slot_mut(p)?;
-            if prev_is_parent {
-                p.first_child = next;
+            if n.prev_is_parent {
+                p.first_child = if n.next_is_parent { None } else { n.next };
             } else {
-                p.next = next;
+                p.next = n.next;
+                p.next_is_parent = n.next_is_parent;
             }
         }
-        if let Some(x) = next {
+        if let Some(x) = n.next {
             let x = self.slot_mut(x)?;
-            x.prev = prev;
-            x.prev_is_parent = prev_is_parent;
+            if n.next_is_parent {
+                x.last_child = if n.prev_is_parent { None } else { n.prev };
+            } else {
+                x.prev = n.prev;
+                x.prev_is_parent = n.prev_is_parent;
+            }
         }
         let n = self.slot_mut(node)?;
         n.prev = None;
         n.prev_is_parent = false;
         n.next = None;
+        n.next_is_parent = false;
         Ok(())
     }
 
-    /// Queue an object whose last capability has just gone.
-    fn push_dying(&mut self, id: ObjId) -> Result<(), Error> {
-        let o = self.obj_mut(id)?;
-        if o.dying {
+    /// Hand all of `node`'s children to its parent at once: the whole list
+    /// of children is put right after `node` among its siblings. Constant
+    /// time whatever the number of children, because a slot knows both ends
+    /// of its list of children.
+    fn hoist_children(&mut self, node: SlotRef) -> Result<(), Error> {
+        let n = *self.slot(node)?;
+        let (Some(first), Some(last)) = (n.first_child, n.last_child) else {
             return Err(Error::Internal);
+        };
+        {
+            let f = self.slot_mut(first)?;
+            f.prev = Some(node);
+            f.prev_is_parent = false;
         }
-        o.dying = true;
-        o.scan = 0;
-        let at = self.dying_len;
-        *self.dying.get_mut(at).ok_or(Error::Internal)? = id;
-        self.dying_len = at.checked_add(1).ok_or(Error::Internal)?;
+        {
+            let l = self.slot_mut(last)?;
+            l.next = n.next;
+            l.next_is_parent = n.next_is_parent;
+        }
+        if let Some(x) = n.next {
+            let x = self.slot_mut(x)?;
+            if n.next_is_parent {
+                x.last_child = Some(last);
+            } else {
+                x.prev = Some(last);
+            }
+        }
+        let n = self.slot_mut(node)?;
+        n.next = Some(first);
+        n.next_is_parent = false;
+        n.first_child = None;
+        n.last_child = None;
         Ok(())
     }
 
-    fn pop_dying(&mut self, expect: ObjId) -> Result<(), Error> {
-        let top = self.dying_len.checked_sub(1).ok_or(Error::Internal)?;
-        if self.dying.get(top) != Some(&expect) {
-            return Err(Error::Internal);
+    /// End the revoke in progress on `node`, if there is one.
+    pub(crate) fn end_revoke(&mut self, node: SlotRef) -> Result<(), Error> {
+        let s = self.slot_mut(node)?;
+        if !s.revoking {
+            return Ok(());
         }
-        self.dying_len = top;
+        s.revoking = false;
+        s.mark = 0;
+        let cap = s.cap.ok_or(Error::Internal)?;
+        let o = self.obj_mut(cap.obj)?;
+        o.revokes = o.revokes.checked_sub(1).ok_or(Error::Internal)?;
         Ok(())
     }
 
-    /// Empty a slot that has no children: unlink it, drop its capability,
-    /// and queue the object if that was its last capability.
-    fn clear_leaf(&mut self, node: SlotRef) -> Result<(), Error> {
+    /// Unlink a childless slot and take its capability out. The object's
+    /// capability count is the caller's business.
+    fn vacate(&mut self, node: SlotRef) -> Result<Cap, Error> {
         if self.slot(node)?.first_child.is_some() {
             return Err(Error::Internal);
         }
+        self.end_revoke(node)?;
         self.unlink(node)?;
         let s = self.slot_mut(node)?;
-        let cap = s.cap.take().ok_or(Error::Internal)?;
-        s.revoking = false;
+        let cap = s.cap.ok_or(Error::Internal)?;
+        *s = Slot::EMPTY;
+        Ok(cap)
+    }
+
+    /// Release an object nothing names any more, and give its memory back.
+    /// An untyped object that was kept only because objects made from it
+    /// were alive is released with the last of them, so this walks up the
+    /// chain of untyped parents, which is bounded.
+    fn release(&mut self, id: ObjId) -> Result<(), Error> {
+        let mut at = id;
+        for _ in 0..=usize::from(MAX_UNTYPED_BITS) {
+            let o = *self.obj(at)?;
+            if o.kind.is_none() || o.caps != 0 || o.children != 0 || o.revokes != 0 || o.dying {
+                return Err(Error::Internal);
+            }
+            *self.obj_mut(at)? = Obj::FREE;
+            let Some(parent) = o.parent else {
+                return Ok(());
+            };
+            let p = self.obj_mut(parent)?;
+            p.children = p.children.checked_sub(1).ok_or(Error::Internal)?;
+            if p.children != 0 {
+                return Ok(());
+            }
+            p.watermark = 0;
+            if p.caps != 0 {
+                return Ok(());
+            }
+            at = parent;
+        }
+        Err(Error::Internal)
+    }
+
+    /// The object with its destruction state cleared.
+    fn settled(o: &Obj) -> Obj {
+        Obj {
+            dying: false,
+            parked: false,
+            scan: 0,
+            zombie_slot: None,
+            head: None,
+            tail: None,
+            next: None,
+            husk: None,
+            ..*o
+        }
+    }
+
+    /// Release an emptied member of a destruction.
+    fn release_member(&mut self, id: ObjId) -> Result<(), Error> {
+        *self.obj_mut(id)? = Self::settled(self.obj(id)?);
+        self.release(id)
+    }
+
+    /// Start a revoke on `node`: from now on nothing can be derived from
+    /// its object or from anything made from that object's memory.
+    pub(crate) fn begin_revoke(&mut self, node: SlotRef) -> Result<(), Error> {
+        let mark = self.stamp()?;
+        let s = self.slot_mut(node)?;
+        let cap = s.cap.ok_or(Error::Internal)?;
+        if s.revoking || s.zombie {
+            return Err(Error::Internal);
+        }
+        s.revoking = true;
+        s.mark = mark;
+        let o = self.obj_mut(cap.obj)?;
+        o.revokes = o.revokes.checked_add(1).ok_or(Error::Internal)?;
+        Ok(())
+    }
+
+    /// Empty a slot that has no children and is not a zombie. If it held
+    /// the last capability to its object, the object goes: at once, or, for
+    /// a CNode, by turning the slot into a zombie.
+    fn clear_leaf(&mut self, node: SlotRef) -> Result<(), Error> {
+        let s = *self.slot(node)?;
+        let cap = s.cap.ok_or(Error::Internal)?;
+        if s.first_child.is_some() || s.zombie {
+            return Err(Error::Internal);
+        }
+        let o = *self.obj(cap.obj)?;
+        if o.caps == 1 && o.kind == Some(Kind::CNode) {
+            // Stay in the slot and in the tree until the CNode is emptied.
+            self.end_revoke(node)?;
+            self.slot_mut(node)?.zombie = true;
+            let o = self.obj_mut(cap.obj)?;
+            o.dying = true;
+            o.zombie_slot = Some(node);
+            return Ok(());
+        }
+        self.vacate(node)?;
         let o = self.obj_mut(cap.obj)?;
         o.caps = o.caps.checked_sub(1).ok_or(Error::Internal)?;
-        if o.caps == 0 {
-            self.push_dying(cap.obj)?;
+        // An untyped object with live objects in it stays until they go.
+        if o.caps == 0 && o.children == 0 {
+            self.release(cap.obj)?;
         }
         Ok(())
     }
 
-    /// One step of emptying the subtree under `node`, which must have a
-    /// child: either pull a grandchild up to be a child of `node`, or delete
-    /// a childless child. Everything stays a descendant of `node` until it
-    /// is deleted.
-    fn revoke_step(&mut self, node: SlotRef) -> Result<(), Error> {
-        let child = self.slot(node)?.first_child.ok_or(Error::Internal)?;
-        match self.slot(child)?.first_child {
-            Some(grandchild) => {
-                self.unlink(grandchild)?;
-                self.link_first_child(node, grandchild)
+    /// Fold the destruction rooted at the zombie in `slot` into the one
+    /// rooted at `root`: the slot is emptied and the other root, with its
+    /// members, joins `root`'s list.
+    fn adopt(&mut self, root: ObjId, slot: SlotRef) -> Result<(), Error> {
+        let cap = self.vacate(slot)?;
+        let other = cap.obj;
+        let o = *self.obj(other)?;
+        if other == root || !o.dying || o.zombie_slot != Some(slot) {
+            return Err(Error::Internal);
+        }
+        // The other root's husk held only the slot just emptied. If it is
+        // already off the list it can go; otherwise it is still a member
+        // and is released when its turn comes.
+        if let Some(h) = o.husk {
+            if self.obj(h)?.parked {
+                self.release_member(h)?;
             }
-            None => self.clear_leaf(child),
+        }
+        let old_head = self.obj(root)?.head;
+        if let Some(last) = o.tail {
+            self.obj_mut(last)?.next = old_head;
+        }
+        {
+            let m = self.obj_mut(other)?;
+            m.caps = 0;
+            m.zombie_slot = None;
+            m.next = if o.tail.is_some() { o.head } else { old_head };
+            m.head = None;
+            m.tail = None;
+            m.husk = None;
+        }
+        let r = self.obj_mut(root)?;
+        r.head = Some(other);
+        if r.tail.is_none() {
+            r.tail = Some(o.tail.unwrap_or(other));
+        }
+        Ok(())
+    }
+
+    /// One step of the destruction rooted at `root`. Returns whether the
+    /// destruction is finished, in which case the root's slot is empty.
+    fn destroy_step(&mut self, root: ObjId) -> Result<bool, Error> {
+        let r = *self.obj(root)?;
+        let root_slot = r.zombie_slot.ok_or(Error::Internal)?;
+        if !r.dying {
+            return Err(Error::Internal);
+        }
+        // Members first, the root itself last.
+        let cur = r.head.unwrap_or(root);
+        let c = *self.obj(cur)?;
+        if usize::from(c.scan) < CN {
+            let slot = SlotRef {
+                cnode: cur,
+                index: c.scan,
+            };
+            let s = *self.slot(slot)?;
+            match s.cap {
+                None => self.obj_mut(cur)?.scan = c.scan.checked_add(1).ok_or(Error::Internal)?,
+                Some(_) if slot == root_slot => {
+                    // The root's own zombie has to stay until the very end.
+                    // If it sits in a member, that member is kept as a husk.
+                    if cur != root {
+                        self.obj_mut(root)?.husk = Some(cur);
+                    }
+                    self.obj_mut(cur)?.scan = c.scan.checked_add(1).ok_or(Error::Internal)?;
+                }
+                Some(_) if s.zombie => self.adopt(root, slot)?,
+                Some(_) => self.slot_step(slot, Some(root))?,
+            }
+            return Ok(false);
+        }
+        if cur != root {
+            // A member is empty: take it off the list and release it.
+            let rm = self.obj_mut(root)?;
+            rm.head = c.next;
+            if c.next.is_none() {
+                rm.tail = None;
+            }
+            self.obj_mut(cur)?.next = None;
+            if r.husk == Some(cur) {
+                self.obj_mut(cur)?.parked = true;
+            } else {
+                self.release_member(cur)?;
+            }
+            return Ok(false);
+        }
+        // Everything is empty: drop the zombie, the husk and the root.
+        self.vacate(root_slot)?;
+        if let Some(h) = r.husk {
+            self.release_member(h)?;
+        }
+        *self.obj_mut(root)? = Obj {
+            caps: 0,
+            ..Self::settled(self.obj(root)?)
+        };
+        self.release(root)?;
+        Ok(true)
+    }
+
+    /// One step of deleting the descendants of `node`, which must have a
+    /// child: pull that child's own children up to be children of `node`,
+    /// or remove the child if it has none. Everything stays a descendant of
+    /// `node` until it is removed. `chain` is the destruction this step is
+    /// part of, if any.
+    fn revoke_step(&mut self, node: SlotRef, chain: Option<ObjId>) -> Result<(), Error> {
+        let child = self.slot(node)?.first_child.ok_or(Error::Internal)?;
+        let c = *self.slot(child)?;
+        if c.first_child.is_some() {
+            return self.hoist_children(child);
+        }
+        if !c.zombie {
+            return self.clear_leaf(child);
+        }
+        // The child is the root of a destruction.
+        let other = c.cap.ok_or(Error::Internal)?.obj;
+        match chain {
+            // Ours: it must stay to the end. It moves up beside `node`, so
+            // that it stays below everything above `node` and a revoke
+            // there can still find and finish this destruction.
+            Some(root) if root == other => {
+                self.unlink(child)?;
+                self.link_after(node, child)
+            }
+            // Someone else's, met while destroying: make it part of ours.
+            Some(root) => self.adopt(root, child),
+            // Met by a revoke: the revoker finishes it.
+            None => self.destroy_step(other).map(|_| ()),
         }
     }
 
-    /// One step of handing `node`'s children to its parent: the first child
-    /// becomes `node`'s next sibling.
-    fn hoist_step(&mut self, node: SlotRef) -> Result<(), Error> {
-        let child = self.slot(node)?.first_child.ok_or(Error::Internal)?;
-        self.unlink(child)?;
-        self.link_after(node, child)
+    /// One step towards emptying an occupied slot that is not a zombie.
+    ///
+    /// Copies of the capability go to its parent. Two cases delete what is
+    /// beneath instead: a slot being revoked, because a revoke that has
+    /// started always completes; and an untyped capability, because the
+    /// objects made through it must never outlive it under some other
+    /// capability, where a revoke of their own untyped would miss them.
+    fn slot_step(&mut self, node: SlotRef, chain: Option<ObjId>) -> Result<(), Error> {
+        let s = *self.slot(node)?;
+        let cap = s.cap.ok_or(Error::Internal)?;
+        if s.zombie {
+            return Err(Error::Internal);
+        }
+        if s.first_child.is_none() {
+            self.clear_leaf(node)
+        } else if s.revoking {
+            self.revoke_step(node, chain)
+        } else if cap.kind == Kind::Untyped {
+            self.begin_revoke(node)
+        } else {
+            // Both in one step, so that no capability is ever seen beside
+            // one it was copied from while that one still exists.
+            self.hoist_children(node)?;
+            self.clear_leaf(node)
+        }
     }
 
-    /// Empty one slot, one step per unit of budget. Children go to the
-    /// parent, unless the slot is being revoked, in which case they are
-    /// deleted: a revoke that has started always completes.
+    /// Empty one slot, one step per unit of budget, finishing the
+    /// destruction of its CNode if it held the last capability to one.
     pub(crate) fn remove_slot(&mut self, node: SlotRef, budget: &mut Budget) -> Result<(), Halt> {
         loop {
-            let (occupied, has_child, revoking) = {
-                let s = self.slot(node)?;
-                (s.cap.is_some(), s.first_child.is_some(), s.revoking)
+            let s = *self.slot(node)?;
+            let Some(cap) = s.cap else {
+                return Ok(());
             };
-            if !occupied {
-                return Ok(());
-            }
             budget.tick()?;
-            if !has_child {
-                self.clear_leaf(node)?;
-                return Ok(());
-            }
-            if revoking {
-                self.revoke_step(node)?;
+            if s.zombie {
+                self.destroy_step(cap.obj)?;
             } else {
-                self.hoist_step(node)?;
+                self.slot_step(node, None)?;
             }
         }
     }
@@ -170,73 +448,30 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ) -> Result<(), Halt> {
         loop {
             let s = self.slot(node)?;
-            if s.cap.is_none() || s.first_child.is_none() {
+            if s.cap.is_none() || s.zombie || s.first_child.is_none() {
                 return Ok(());
             }
             budget.tick()?;
-            self.revoke_step(node)?;
+            self.revoke_step(node, None)?;
         }
     }
 
-    /// Release an object that has no capabilities and no children, and give
-    /// its memory back to the untyped object it came from.
-    fn free_object(&mut self, id: ObjId) -> Result<(), Error> {
-        let o = *self.obj(id)?;
-        if o.caps != 0 || o.children != 0 || o.kind.is_none() {
-            return Err(Error::Internal);
-        }
-        *self.obj_mut(id)? = crate::state::Obj::FREE;
-        if let Some(parent) = o.parent {
-            let p = self.obj_mut(parent)?;
-            p.children = p.children.checked_sub(1).ok_or(Error::Internal)?;
-            if p.children == 0 {
-                p.watermark = 0;
-                // An untyped object nobody can name any more was being kept
-                // only because objects made from it were alive.
-                if p.caps == 0 && !p.dying {
-                    self.push_dying(parent)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Finish destroying queued objects, one step per unit of budget.
-    pub(crate) fn drain(&mut self, budget: &mut Budget) -> Result<(), Halt> {
+    /// Finish every destruction in progress, wherever it is. Not a kernel
+    /// operation: it stands for the holders of the zombies, or of anything
+    /// above them, coming back to finish. Tests use it to reach a state with
+    /// nothing pending.
+    pub(crate) fn finish_all(&mut self, budget: &mut Budget) -> Result<(), Halt> {
         loop {
-            let Some(top_at) = self.dying_len.checked_sub(1) else {
+            let root = self
+                .objs
+                .iter()
+                .position(|o| o.dying && o.zombie_slot.is_some());
+            let Some(root) = root else {
                 return Ok(());
             };
-            let top = *self.dying.get(top_at).ok_or(Error::Internal)?;
-            let o = *self.obj(top)?;
-            match o.kind {
-                Some(Kind::CNode) if usize::from(o.scan) < CN => {
-                    let slot = SlotRef {
-                        cnode: top,
-                        index: o.scan,
-                    };
-                    if self.slot(slot)?.cap.is_some() {
-                        // May queue further objects; they are handled first.
-                        self.remove_slot(slot, budget)?;
-                    } else {
-                        budget.tick()?;
-                        self.obj_mut(top)?.scan = o.scan.checked_add(1).ok_or(Error::Internal)?;
-                    }
-                }
-                Some(Kind::Untyped) if o.children > 0 => {
-                    // Still holds live objects: set it aside. `free_object`
-                    // queues it again when the last of them goes.
-                    budget.tick()?;
-                    self.pop_dying(top)?;
-                    self.obj_mut(top)?.dying = false;
-                }
-                Some(_) => {
-                    budget.tick()?;
-                    self.pop_dying(top)?;
-                    self.free_object(top)?;
-                }
-                None => return Err(Halt::Fault(Error::Internal)),
-            }
+            let root = ObjId(u16::try_from(root).map_err(|_| Error::Internal)?);
+            budget.tick()?;
+            self.destroy_step(root)?;
         }
     }
 }

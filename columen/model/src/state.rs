@@ -16,11 +16,11 @@ pub const MAX_UNTYPED_BITS: u8 = 40;
 pub const MAX_RETYPE: usize = 8;
 
 /// Index of an object in the model's object table.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ObjId(pub u16);
 
 /// A capability slot: a CNode and an index into it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct SlotRef {
     /// The CNode object that holds the slot.
     pub cnode: ObjId,
@@ -75,8 +75,12 @@ impl Rights {
     pub const WRITE: Rights = Rights(2);
     /// May pass capabilities through the object.
     pub const GRANT: Rights = Rights(4);
+    /// May start a revoke of what was derived from the capability. A revoke
+    /// stops all derivation from the object while it runs, so this is the
+    /// right to do that to the other holders.
+    pub const REVOKE: Rights = Rights(8);
     /// Every right.
-    pub const ALL: Rights = Rights(7);
+    pub const ALL: Rights = Rights(15);
 
     /// Rights from raw bits; bits outside [`Rights::ALL`] are dropped.
     pub const fn from_bits(bits: u8) -> Rights {
@@ -117,8 +121,7 @@ pub struct Cap {
     pub badge: u64,
 }
 
-/// Why an operation was refused. A refused operation changes nothing except
-/// that pending destruction may have advanced.
+/// Why an operation was refused. A refused operation changes nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
     /// The slot reference does not name a slot of a live CNode.
@@ -139,7 +142,8 @@ pub enum Error {
     BadArgument,
     /// The capability is already badged, or its kind cannot be badged.
     NotBadgeable,
-    /// The source capability is being revoked.
+    /// A revoke is in progress on a capability to the object, or to an
+    /// untyped object it was made from; nothing can be derived until it ends.
     RevokeInProgress,
     /// The model found its own state inconsistent. Never returned when the
     /// invariants hold; the proofs exist to show this cannot be reached.
@@ -205,10 +209,30 @@ pub(crate) struct Obj {
     pub(crate) children: u32,
     /// Untyped only: bytes handed out, measured from `base`.
     pub(crate) watermark: u64,
-    /// CNode only: next slot to clear while the CNode is being destroyed.
-    pub(crate) scan: u16,
-    /// Whether the object is in the destruction queue.
+    /// Number of slots naming this object whose revoke is in progress.
+    /// While it is non-zero nothing can be derived from the object or from
+    /// anything made from its memory.
+    pub(crate) revokes: u32,
+    /// CNode only: being destroyed. Its slots can no longer be named.
     pub(crate) dying: bool,
+    /// Dying CNode: next slot to clear.
+    pub(crate) scan: u16,
+    /// Dying CNode that still has a capability: the slot holding it (a
+    /// zombie). Such an object is the *root* of one destruction; whoever
+    /// deletes or revokes through that slot does the work. `None` for a
+    /// dying CNode that was found inside another dying CNode and joined
+    /// that destruction as a *member*.
+    pub(crate) zombie_slot: Option<SlotRef>,
+    /// Root: first and last member still to be destroyed.
+    pub(crate) head: Option<ObjId>,
+    pub(crate) tail: Option<ObjId>,
+    /// Member: the next member.
+    pub(crate) next: Option<ObjId>,
+    /// Root: the member CNode that holds the root's own zombie slot. It is
+    /// emptied like any member but released only together with the root.
+    pub(crate) husk: Option<ObjId>,
+    /// Husk: emptied and taken off its root's list, waiting for the root.
+    pub(crate) parked: bool,
 }
 
 impl Obj {
@@ -220,36 +244,62 @@ impl Obj {
         caps: 0,
         children: 0,
         watermark: 0,
-        scan: 0,
+        revokes: 0,
         dying: false,
+        scan: 0,
+        zombie_slot: None,
+        head: None,
+        tail: None,
+        next: None,
+        husk: None,
+        parked: false,
     };
 }
 
 /// One capability slot with its links in the derivation tree.
 ///
 /// `prev` is the previous sibling, or the parent when `prev_is_parent` is
-/// set (the slot is then its parent's first child). A slot with no `prev`
-/// has no parent. No slot stores its parent otherwise, so moving a slot or
-/// splicing its children touches a constant number of slots.
+/// set (the slot is then its parent's first child). `next` is the next
+/// sibling, or the parent when `next_is_parent` is set (the slot is then
+/// its parent's last child). A slot whose sibling list ends without
+/// reaching a parent has none. Only the two ends of a list of children
+/// know the parent, so moving a slot, and handing all of a slot's children
+/// to its parent, each touch a constant number of slots.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Slot {
     pub(crate) cap: Option<Cap>,
     pub(crate) first_child: Option<SlotRef>,
+    pub(crate) last_child: Option<SlotRef>,
     pub(crate) next: Option<SlotRef>,
+    pub(crate) next_is_parent: bool,
     pub(crate) prev: Option<SlotRef>,
     pub(crate) prev_is_parent: bool,
     /// A revoke of this slot has started and not finished.
     pub(crate) revoking: bool,
+    /// The capability was the last one to a CNode, which is now being
+    /// destroyed. The slot stays occupied, as a leaf of the tree, until the
+    /// destruction is finished; the capability can no longer be used.
+    pub(crate) zombie: bool,
+    /// Ghost state for the completeness invariant: when the capability was
+    /// put here by `retype`, `copy` or `mint` (a `move` keeps it), and when
+    /// the revoke in progress began. The kernel does not need these.
+    pub(crate) born: u64,
+    pub(crate) mark: u64,
 }
 
 impl Slot {
     pub(crate) const EMPTY: Slot = Slot {
         cap: None,
         first_child: None,
+        last_child: None,
         next: None,
+        next_is_parent: false,
         prev: None,
         prev_is_parent: false,
         revoking: false,
+        zombie: false,
+        born: 0,
+        mark: 0,
     };
 }
 
@@ -259,9 +309,8 @@ impl Slot {
 pub struct State<const OBJS: usize, const CN: usize> {
     pub(crate) objs: [Obj; OBJS],
     pub(crate) slots: [[Slot; CN]; OBJS],
-    /// Objects whose last capability is gone, most recent last.
-    pub(crate) dying: [ObjId; OBJS],
-    pub(crate) dying_len: usize,
+    /// Ghost clock for `Slot::born` and `Slot::mark`.
+    pub(crate) clock: u64,
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -299,8 +348,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let mut s = State {
             objs: [Obj::FREE; OBJS],
             slots: [[Slot::EMPTY; CN]; OBJS],
-            dying: [ObjId(0); OBJS],
-            dying_len: 0,
+            clock: 1,
         };
         *s.obj_mut(Self::ROOT_CNODE)? = Obj {
             kind: Some(Kind::CNode),
@@ -367,13 +415,87 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
-    /// The capability in a slot, if any.
+    /// Like [`State::validate`], but also accepts a zombie slot inside a
+    /// dying CNode, so that an interrupted `delete` can be called again.
+    /// (In the kernel the caller of a restarted call still holds its way to
+    /// the slot; the model names slots directly, so it has to allow this.)
+    pub(crate) fn validate_resume(&self, r: SlotRef) -> Result<(), Error> {
+        let o = self
+            .objs
+            .get(usize::from(r.cnode.0))
+            .ok_or(Error::InvalidSlot)?;
+        if o.kind != Some(Kind::CNode) || usize::from(r.index) >= CN {
+            return Err(Error::InvalidSlot);
+        }
+        if o.dying && !self.slot(r)?.zombie {
+            return Err(Error::InvalidSlot);
+        }
+        Ok(())
+    }
+
+    /// Advance the ghost clock and return its previous value.
+    pub(crate) fn stamp(&mut self) -> Result<u64, Error> {
+        let now = self.clock;
+        self.clock = now.checked_add(1).ok_or(Error::Internal)?;
+        Ok(now)
+    }
+
+    /// Whether derivation from `id` is stopped: a revoke is in progress on a
+    /// capability to it, or to an untyped object it was made from. The walk
+    /// follows the chain of untyped parents, whose length is bounded because
+    /// each is strictly larger than the last.
+    pub(crate) fn blocked(&self, id: ObjId) -> Result<bool, Error> {
+        let mut at = id;
+        for _ in 0..=usize::from(MAX_UNTYPED_BITS) {
+            let o = self.obj(at)?;
+            if o.revokes > 0 {
+                return Ok(true);
+            }
+            match o.parent {
+                Some(p) => at = p,
+                None => return Ok(false),
+            }
+        }
+        Err(Error::Internal)
+    }
+
+    /// Whether the slot holds a capability to an object from which nothing
+    /// can be derived at the moment, because a revoke is in progress on it
+    /// or on an untyped object it was made from.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`.
+    pub fn is_blocked(&self, r: SlotRef) -> Result<bool, Error> {
+        let cap = self.cap(r)?.ok_or(Error::EmptySlot)?;
+        self.blocked(cap.obj)
+    }
+
+    /// The usable capability in a slot, if any. A zombie (a capability to a
+    /// CNode that is being destroyed) is reported as absent.
     ///
     /// # Errors
     /// `InvalidSlot` if `r` does not name a slot of a live CNode.
     pub fn cap(&self, r: SlotRef) -> Result<Option<Cap>, Error> {
         self.validate(r)?;
-        Ok(self.slot(r)?.cap)
+        let s = self.slot(r)?;
+        Ok(if s.zombie { None } else { s.cap })
+    }
+
+    /// Whether the slot holds a zombie: the last capability to a CNode whose
+    /// destruction has started and not finished.
+    ///
+    /// # Errors
+    /// `InvalidSlot` if `r` does not name a slot of a CNode.
+    pub fn is_zombie(&self, r: SlotRef) -> Result<bool, Error> {
+        self.validate_resume(r)?;
+        Ok(self.slot(r)?.zombie)
+    }
+
+    /// Whether the slot physically holds a capability, usable or not: also
+    /// true for a zombie and for a slot of a CNode that is being destroyed.
+    /// For checkers; no caller of the kernel can ask this.
+    pub fn holds(&self, r: SlotRef) -> bool {
+        self.slot(r).is_ok_and(|s| s.cap.is_some())
     }
 
     /// The kind of a live object, or `None` if the table entry is free or
@@ -382,10 +504,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.objs.get(usize::from(id.0)).and_then(|o| o.kind)
     }
 
-    /// Whether no destruction is pending. Every operation that returns
-    /// [`Progress::Done`] leaves the state quiescent.
+    /// Whether no object is being destroyed anywhere.
     pub fn is_quiescent(&self) -> bool {
-        self.dying_len == 0
+        self.objs.iter().all(|o| !o.dying)
     }
 
     /// Whether the slot holds a capability whose revoke has started and not

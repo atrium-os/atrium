@@ -4,14 +4,14 @@
 //! when an operation was preempted. Tests run it after each call; checking
 //! builds of the kernel will run the same predicates on the real state.
 
-use crate::state::{Cap, Kind, Obj, ObjId, Slot, SlotRef, State};
+use crate::state::{Kind, Obj, ObjId, Rights, Slot, SlotRef, State};
 
 /// The first invariant found broken.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Violation {
-    /// An empty slot has links or a revoke mark.
+    /// An empty slot has links, marks or stamps.
     EmptySlotNotClean(SlotRef),
-    /// A slot outside a live CNode holds a capability.
+    /// A slot outside a CNode holds a capability.
     CapOutsideCNode(SlotRef),
     /// A link names a slot that does not exist or is empty.
     DanglingLink(SlotRef),
@@ -21,16 +21,35 @@ pub enum Violation {
     Cycle(SlotRef),
     /// A capability names a free object or one of another kind.
     BadCap(SlotRef),
-    /// A capability is neither a narrowed copy of its parent nor made from
-    /// its parent's memory.
+    /// A capability is neither a narrowed copy of its parent nor an object
+    /// made from the untyped object its parent names.
     BadDerivation(SlotRef),
+    /// A capability to an object made from untyped memory has no parent
+    /// in the tree, so no revoke could reach it.
+    Orphan(SlotRef),
+    /// A capability is not younger than its parent, or a stamp is not in
+    /// the past.
+    Stamp(SlotRef),
+    /// A revoke mark is wrong: on a zombie, without the right to revoke, or
+    /// the mark and its stamp disagree.
+    RevokeMark(SlotRef),
+    /// A capability to an object under revoke, or to something made from
+    /// that object's memory, was created after the revoke began.
+    DerivedDuringRevoke(SlotRef),
+    /// A zombie and the CNode it names disagree, or a zombie has children.
+    Zombie(SlotRef),
     /// An object's capability count differs from the slots that name it.
     CapCount(ObjId),
-    /// A live object has no capability and is neither queued for
-    /// destruction nor an untyped object kept alive by its children.
+    /// An object's count of revokes in progress differs from the marked
+    /// slots that name it.
+    RevokeCount(ObjId),
+    /// A live object has no capability and is neither part of a destruction
+    /// nor an untyped object kept alive by what was made from it.
     Unreachable(ObjId),
-    /// The destruction queue and the objects' `dying` marks disagree.
-    DyingQueue(ObjId),
+    /// The destruction state is inconsistent: a dying object that is not a
+    /// CNode, or is not exactly one of root, member or parked husk; a broken
+    /// member list; destruction fields on an object that is not dying.
+    Destruction(ObjId),
     /// A free table entry is not in its reset state.
     FreeNotClean(ObjId),
     /// An object's parent is not a live untyped object.
@@ -39,7 +58,7 @@ pub enum Violation {
     UntypedAccounting(ObjId),
     /// An object lies outside the handed-out part of its parent.
     OutOfBounds(ObjId),
-    /// Two objects made from the same untyped object overlap.
+    /// Two objects that should be apart overlap in memory.
     Overlap(ObjId, ObjId),
     /// A CNode's destruction cursor is wrong.
     Scan(ObjId),
@@ -61,10 +80,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.slots
             .get(usize::from(r.cnode.0))
             .and_then(|row| row.get(usize::from(r.index)))
-    }
-
-    fn cap_at(&self, r: SlotRef) -> Option<Cap> {
-        self.slot_at(r).and_then(|s| s.cap)
     }
 
     fn slot_refs(&self) -> impl Iterator<Item = (SlotRef, &Slot)> {
@@ -96,6 +111,21 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 None => return Ok(None),
                 Some(p) if s.prev_is_parent => return Ok(Some(p)),
                 Some(p) => at = p,
+            }
+        }
+        Err(Violation::Cycle(slot))
+    }
+
+    /// The parent again, found the other way: forward along the sibling
+    /// list to the link marked as a parent link.
+    fn parent_by_next(&self, slot: SlotRef) -> Result<Option<SlotRef>, Violation> {
+        let mut at = slot;
+        for _ in 0..=OBJS.saturating_mul(CN) {
+            let s = self.slot_at(at).ok_or(Violation::DanglingLink(slot))?;
+            match s.next {
+                None => return Ok(None),
+                Some(p) if s.next_is_parent => return Ok(Some(p)),
+                Some(n) => at = n,
             }
         }
         Err(Violation::Cycle(slot))
@@ -140,8 +170,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     pub fn check(&self) -> Check {
         self.check_slots()?;
         self.check_objects()?;
-        self.check_untyped()?;
-        self.check_dying()
+        self.check_memory()?;
+        self.check_destruction()?;
+        self.check_revokes()
     }
 
     fn check_slots(&self) -> Check {
@@ -156,15 +187,37 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if holder.and_then(|o| o.kind) != Some(Kind::CNode) {
                 return Err(Violation::CapOutsideCNode(r));
             }
-            let target = self.objs.get(usize::from(cap.obj.0));
-            if target.and_then(|o| o.kind) != Some(cap.kind) {
+            let target = self
+                .objs
+                .get(usize::from(cap.obj.0))
+                .ok_or(Violation::BadCap(r))?;
+            if target.kind != Some(cap.kind) {
                 return Err(Violation::BadCap(r));
             }
             if !cap.kind.badgeable() && cap.badge != 0 {
                 return Err(Violation::BadCap(r));
             }
-            if s.prev.is_none() && s.prev_is_parent {
+            if (s.prev.is_none() && s.prev_is_parent)
+                || (s.next.is_none() && s.next_is_parent)
+                || s.first_child.is_some() != s.last_child.is_some()
+            {
                 return Err(Violation::LinkMismatch(r));
+            }
+            if s.born >= self.clock || s.mark >= self.clock {
+                return Err(Violation::Stamp(r));
+            }
+            // A zombie is the one capability of a CNode being destroyed, and
+            // a leaf; and such a CNode's capability is a zombie.
+            let is_root_cap = target.dying && target.zombie_slot == Some(r);
+            if s.zombie != is_root_cap || (s.zombie && s.first_child.is_some()) {
+                return Err(Violation::Zombie(r));
+            }
+            if s.revoking != (s.mark != 0)
+                || (s.revoking
+                    && (s.zombie
+                        || !(cap.rights.contains(Rights::REVOKE) || cap.kind == Kind::Untyped)))
+            {
+                return Err(Violation::RevokeMark(r));
             }
 
             // Each link must be answered by the slot it names.
@@ -173,7 +226,21 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 if ns.cap.is_none() {
                     return Err(Violation::DanglingLink(r));
                 }
-                if ns.prev != Some(r) || ns.prev_is_parent {
+                let answered = if s.next_is_parent {
+                    ns.last_child == Some(r)
+                } else {
+                    ns.prev == Some(r) && !ns.prev_is_parent
+                };
+                if !answered {
+                    return Err(Violation::LinkMismatch(r));
+                }
+            }
+            if let Some(c) = s.last_child {
+                let cs = self.slot_at(c).ok_or(Violation::DanglingLink(r))?;
+                if cs.cap.is_none() {
+                    return Err(Violation::DanglingLink(r));
+                }
+                if cs.next != Some(r) || !cs.next_is_parent {
                     return Err(Violation::LinkMismatch(r));
                 }
             }
@@ -194,35 +261,50 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 let answered = if s.prev_is_parent {
                     ps.first_child == Some(r)
                 } else {
-                    ps.next == Some(r)
+                    ps.next == Some(r) && !ps.next_is_parent
                 };
                 if !answered {
                     return Err(Violation::LinkMismatch(r));
                 }
             }
 
-            // A child is a narrowed copy of its parent, or an object made
-            // from the untyped memory its parent names.
+            // Whatever was made from untyped memory hangs under some
+            // capability, so that a revoke can reach it. (A zombie may be
+            // set aside while the capability above it is itself going.)
+            if target.parent.is_some() && !s.zombie && self.parent_of(r)?.is_none() {
+                return Err(Violation::Orphan(r));
+            }
+            // Both ends of a sibling list agree about the parent.
+            if self.parent_of(r)? != self.parent_by_next(r)? {
+                return Err(Violation::LinkMismatch(r));
+            }
             if let Some(p) = self.parent_of(r)? {
-                let pc = self.cap_at(p).ok_or(Violation::DanglingLink(r))?;
+                let ps = self.slot_at(p).ok_or(Violation::DanglingLink(r))?;
+                let pc = ps.cap.ok_or(Violation::DanglingLink(r))?;
+                // No authority is created: a child is a narrowed copy of
+                // its parent, or an object made from the untyped object its
+                // parent names. Made directly from it: an object must sit
+                // under a capability to its own untyped, or revoking that
+                // untyped would miss it. Two things on their way out may sit
+                // further up: a zombie, and what a revoke in progress has
+                // pulled up beneath the capability it is revoking.
                 let narrowed = cap.obj == pc.obj
                     && cap.rights.subset_of(pc.rights)
                     && (pc.badge == 0 || pc.badge == cap.badge);
-                let carved = cap.obj != pc.obj
-                    && pc.kind == Kind::Untyped
-                    && self.made_from(cap.obj, pc.obj);
+                let direct = target.parent == Some(pc.obj);
+                let doomed = (s.zombie || ps.revoking) && self.made_from(cap.obj, pc.obj);
+                let carved = cap.obj != pc.obj && pc.kind == Kind::Untyped && (direct || doomed);
                 if !narrowed && !carved {
                     return Err(Violation::BadDerivation(r));
                 }
+                if s.born <= ps.born {
+                    return Err(Violation::Stamp(r));
+                }
             }
             // The whole chain of ancestors must end.
-            self.is_descendant(r, r).and_then(|looped| {
-                if looped {
-                    Err(Violation::Cycle(r))
-                } else {
-                    Ok(())
-                }
-            })?;
+            if self.is_descendant(r, r)? {
+                return Err(Violation::Cycle(r));
+            }
         }
         Ok(())
     }
@@ -230,12 +312,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     fn check_objects(&self) -> Check {
         for (i, o) in self.objs.iter().enumerate() {
             let id = obj_id(i);
-            let named = self
-                .slot_refs()
-                .filter(|(_, s)| s.cap.is_some_and(|c| c.obj == id))
-                .count();
-            if u32::try_from(named).ok() != Some(o.caps) {
+            let naming = || {
+                self.slot_refs()
+                    .filter(move |(_, s)| s.cap.is_some_and(|c| c.obj == id))
+            };
+            if u32::try_from(naming().count()).ok() != Some(o.caps) {
                 return Err(Violation::CapCount(id));
+            }
+            let marked = naming().filter(|(_, s)| s.revoking).count();
+            if u32::try_from(marked).ok() != Some(o.revokes) {
+                return Err(Violation::RevokeCount(id));
             }
             let Some(kind) = o.kind else {
                 if *o != Obj::FREE {
@@ -245,9 +331,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             };
             if o.caps == 0 && !o.dying && !(kind == Kind::Untyped && o.children > 0) {
                 return Err(Violation::Unreachable(id));
-            }
-            if o.dying && o.caps != 0 {
-                return Err(Violation::DyingQueue(id));
             }
             if kind != Kind::Untyped && (o.children != 0 || o.watermark != 0) {
                 return Err(Violation::UntypedAccounting(id));
@@ -261,27 +344,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     return Err(Violation::BadParent(id));
                 }
             }
-            // While a CNode is destroyed, slots behind the cursor are empty.
-            if kind == Kind::CNode {
-                if usize::from(o.scan) > CN || (!o.dying && o.scan != 0) {
-                    return Err(Violation::Scan(id));
-                }
-                let row = self.slots.get(i).ok_or(Violation::Scan(id))?;
-                if row
-                    .iter()
-                    .take(usize::from(o.scan))
-                    .any(|s| s.cap.is_some())
-                {
-                    return Err(Violation::Scan(id));
-                }
-            } else if o.scan != 0 {
-                return Err(Violation::Scan(id));
-            }
         }
         Ok(())
     }
 
-    fn check_untyped(&self) -> Check {
+    /// Objects made from one untyped object lie inside its handed-out part,
+    /// aligned and apart; objects made at boot lie apart.
+    fn check_memory(&self) -> Check {
         for (i, u) in self.objs.iter().enumerate() {
             if u.kind != Some(Kind::Untyped) {
                 continue;
@@ -317,39 +386,168 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 if c.base < u.base || cend > used_end || !aligned || c.bits > u.bits {
                     return Err(Violation::OutOfBounds(cid));
                 }
-                for (k, d) in self.objs.iter().enumerate().skip(j.saturating_add(1)) {
-                    if d.kind.is_none() || d.parent != Some(id) {
-                        continue;
-                    }
-                    let dend = size_of(d).and_then(|s| d.base.checked_add(s));
-                    let apart = dend.is_some_and(|dend| cend <= d.base || dend <= c.base);
-                    if !apart {
-                        return Err(Violation::Overlap(cid, obj_id(k)));
-                    }
+            }
+            self.check_apart(Some(id))?;
+        }
+        self.check_apart(None)
+    }
+
+    /// Objects with the same parent do not overlap.
+    fn check_apart(&self, parent: Option<ObjId>) -> Check {
+        let group = || {
+            self.objs
+                .iter()
+                .enumerate()
+                .filter(move |(_, o)| o.kind.is_some() && o.parent == parent)
+        };
+        for (j, c) in group() {
+            let cid = obj_id(j);
+            let cend = size_of(c)
+                .and_then(|s| c.base.checked_add(s))
+                .ok_or(Violation::OutOfBounds(cid))?;
+            for (k, d) in group().filter(|(k, _)| *k > j) {
+                let dend = size_of(d).and_then(|s| d.base.checked_add(s));
+                if !dend.is_some_and(|dend| cend <= d.base || dend <= c.base) {
+                    return Err(Violation::Overlap(cid, obj_id(k)));
                 }
             }
         }
         Ok(())
     }
 
-    fn check_dying(&self) -> Check {
-        let queue = self
-            .dying
-            .get(..self.dying_len)
-            .ok_or(Violation::DyingQueue(ObjId(0)))?;
-        for (n, id) in queue.iter().enumerate() {
-            let o = self
-                .objs
-                .get(usize::from(id.0))
-                .ok_or(Violation::DyingQueue(*id))?;
-            if o.kind.is_none() || !o.dying || queue.iter().take(n).any(|e| e == id) {
-                return Err(Violation::DyingQueue(*id));
+    /// Every dying object is a CNode and exactly one of: the root of a
+    /// destruction (its one capability is a zombie), a member on one root's
+    /// list, or a root's parked husk.
+    fn check_destruction(&self) -> Check {
+        // How often each object appears as a member or a parked husk.
+        let mut seen = [0u8; OBJS];
+        for (i, o) in self.objs.iter().enumerate() {
+            let id = obj_id(i);
+            let bad = Err(Violation::Destruction(id));
+            let is_root = o.dying && o.zombie_slot.is_some();
+            if o.dying && o.kind != Some(Kind::CNode) {
+                return bad;
+            }
+            if !is_root && (o.head.is_some() || o.tail.is_some() || o.husk.is_some()) {
+                return bad;
+            }
+            if !o.dying && (o.zombie_slot.is_some() || o.next.is_some() || o.parked) {
+                return bad;
+            }
+            if o.kind == Some(Kind::CNode) {
+                self.check_scan(id, o)?;
+            } else if o.scan != 0 {
+                return Err(Violation::Scan(id));
+            }
+            if !is_root {
+                continue;
+            }
+            let z = o.zombie_slot.ok_or(Violation::Destruction(id))?;
+            let names_it = self
+                .slot_at(z)
+                .is_some_and(|s| s.zombie && s.cap.is_some_and(|c| c.obj == id));
+            if !names_it || o.caps != 1 || o.next.is_some() || o.parked {
+                return bad;
+            }
+            if o.head.is_some() != o.tail.is_some() {
+                return bad;
+            }
+            // Walk the member list.
+            let mut at = o.head;
+            let mut last = None;
+            let mut steps = 0usize;
+            while let Some(m) = at {
+                let mo = self
+                    .objs
+                    .get(usize::from(m.0))
+                    .ok_or(Violation::Destruction(id))?;
+                steps = steps.saturating_add(1);
+                if steps > OBJS
+                    || !mo.dying
+                    || mo.zombie_slot.is_some()
+                    || mo.parked
+                    || mo.caps != 0
+                    || m == id
+                {
+                    return bad;
+                }
+                let n = seen
+                    .get_mut(usize::from(m.0))
+                    .ok_or(Violation::Destruction(id))?;
+                *n = n.saturating_add(1);
+                last = Some(m);
+                at = mo.next;
+            }
+            if last != o.tail {
+                return bad;
+            }
+            // The husk holds the root's zombie slot; it is on the list
+            // until it has been emptied and parked.
+            if let Some(h) = o.husk {
+                let ho = self
+                    .objs
+                    .get(usize::from(h.0))
+                    .ok_or(Violation::Destruction(id))?;
+                if h == id || z.cnode != h || !ho.dying || ho.zombie_slot.is_some() {
+                    return bad;
+                }
+                if ho.parked {
+                    if ho.caps != 0 || ho.next.is_some() || usize::from(ho.scan) != CN {
+                        return bad;
+                    }
+                    let n = seen
+                        .get_mut(usize::from(h.0))
+                        .ok_or(Violation::Destruction(id))?;
+                    *n = n.saturating_add(1);
+                }
             }
         }
         for (i, o) in self.objs.iter().enumerate() {
-            let id = obj_id(i);
-            if o.dying && !queue.contains(&id) {
-                return Err(Violation::DyingQueue(id));
+            let expected = u8::from(o.dying && o.zombie_slot.is_none());
+            if seen.get(i).copied() != Some(expected) {
+                return Err(Violation::Destruction(obj_id(i)));
+            }
+        }
+        Ok(())
+    }
+
+    /// While a CNode is destroyed, the slots behind its cursor are empty,
+    /// except for the zombie of the destruction it is part of, which stays
+    /// to the end.
+    fn check_scan(&self, id: ObjId, o: &Obj) -> Check {
+        if usize::from(o.scan) > CN || (!o.dying && o.scan != 0) {
+            return Err(Violation::Scan(id));
+        }
+        let row = self
+            .slots
+            .get(usize::from(id.0))
+            .ok_or(Violation::Scan(id))?;
+        for s in row.iter().take(usize::from(o.scan)) {
+            let Some(cap) = s.cap else { continue };
+            let root = self.objs.get(usize::from(cap.obj.0));
+            let stays = s.zombie && (cap.obj == id || root.is_some_and(|r| r.husk == Some(id)));
+            if !stays {
+                return Err(Violation::Scan(id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Revocation is complete. From the moment a revoke begins on a
+    /// capability to an object, no capability to that object, or to anything
+    /// made from its memory, is created anywhere. So what the revoke has to
+    /// remove can only shrink, and when it ends nothing derived from the
+    /// revoked capability is left.
+    fn check_revokes(&self) -> Check {
+        for (_, s) in self.slot_refs().filter(|(_, s)| s.revoking) {
+            let Some(cap) = s.cap else { continue };
+            for (r, other) in self.slot_refs() {
+                let young = other
+                    .cap
+                    .is_some_and(|c| other.born >= s.mark && self.made_from(c.obj, cap.obj));
+                if young {
+                    return Err(Violation::DerivedDuringRevoke(r));
+                }
             }
         }
         Ok(())
@@ -367,9 +565,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
 mod tests {
     use super::Violation;
     use crate::state::{Kind, ObjId, Progress, Rights, SlotRef, State};
+    use crate::state::{Obj, CNODE_BITS};
 
     type S = State<8, 6>;
-    const BIG: u32 = 1_000_000;
 
     fn root(index: u16) -> SlotRef {
         SlotRef {
@@ -383,18 +581,9 @@ mod tests {
     fn sample() -> S {
         let mut s = S::boot(16).unwrap();
         let u = S::BOOT_UNTYPED_SLOT;
-        assert_eq!(
-            s.retype(u, Kind::Endpoint, 0, &[root(2)], BIG),
-            Ok(Progress::Done)
-        );
-        assert_eq!(
-            s.copy(root(2), root(3), Rights::READ, BIG),
-            Ok(Progress::Done)
-        );
-        assert_eq!(
-            s.retype(u, Kind::Frame, 0, &[root(4)], BIG),
-            Ok(Progress::Done)
-        );
+        s.retype(u, Kind::Endpoint, 0, &[root(2)]).unwrap();
+        s.copy(root(2), root(3), Rights::READ).unwrap();
+        s.retype(u, Kind::Frame, 0, &[root(4)]).unwrap();
         s.check().unwrap();
         s
     }
@@ -432,7 +621,7 @@ mod tests {
     fn a_one_sided_link_is_caught() {
         let mut s = sample();
         s.slots[0][2].first_child = None;
-        assert_eq!(s.check(), Err(Violation::LinkMismatch(root(3))));
+        assert!(matches!(s.check(), Err(Violation::LinkMismatch(_))));
     }
 
     #[test]
@@ -440,9 +629,11 @@ mod tests {
         let mut s = sample();
         // Slots 4 and 2 are siblings under the untyped; tie them in a ring.
         s.slots[0][1].first_child = None;
+        s.slots[0][1].last_child = None;
         s.slots[0][4].prev = Some(root(2));
         s.slots[0][4].prev_is_parent = false;
         s.slots[0][2].next = Some(root(4));
+        s.slots[0][2].next_is_parent = false;
         s.slots[0][2].prev = Some(root(4));
         s.slots[0][4].next = Some(root(2));
         assert!(
@@ -502,10 +693,142 @@ mod tests {
     }
 
     #[test]
-    fn a_dying_mark_without_a_queue_entry_is_caught() {
+    fn a_dying_object_outside_any_destruction_is_caught() {
         let mut s = sample();
         s.objs[3].dying = true;
-        assert_eq!(s.check(), Err(Violation::DyingQueue(ObjId(3))));
+        assert_eq!(s.check(), Err(Violation::Destruction(ObjId(3))));
+    }
+
+    /// A CNode in slot 5 whose delete was preempted at once: a zombie.
+    fn with_zombie() -> S {
+        let mut s = sample();
+        s.retype(S::BOOT_UNTYPED_SLOT, Kind::CNode, 0, &[root(5)])
+            .unwrap();
+        assert_eq!(s.delete(root(5), 1), Ok(Progress::Preempted));
+        assert_eq!(s.is_zombie(root(5)), Ok(true));
+        s.check().unwrap();
+        s
+    }
+
+    #[test]
+    fn a_zombie_that_is_not_marked_is_caught() {
+        let mut s = with_zombie();
+        s.slots[0][5].zombie = false;
+        assert_eq!(s.check(), Err(Violation::Zombie(root(5))));
+        let mut s = sample();
+        s.slots[0][4].zombie = true;
+        assert_eq!(s.check(), Err(Violation::Zombie(root(4))));
+    }
+
+    #[test]
+    fn a_member_on_no_list_and_a_member_on_two_are_caught() {
+        // A dying CNode with no capability must be on exactly one list.
+        let mut s = with_zombie();
+        s.objs[5] = Obj {
+            kind: Some(Kind::CNode),
+            base: 1 << 40,
+            bits: CNODE_BITS,
+            dying: true,
+            ..Obj::FREE
+        };
+        assert_eq!(s.check(), Err(Violation::Destruction(ObjId(5))));
+        s.objs[4].head = Some(ObjId(5));
+        s.objs[4].tail = Some(ObjId(5));
+        s.check().unwrap();
+        s.objs[4].tail = None;
+        assert_eq!(s.check(), Err(Violation::Destruction(ObjId(4))));
+    }
+
+    #[test]
+    fn a_capability_behind_the_destruction_cursor_is_caught() {
+        let mut s = with_zombie();
+        s.objs[4].scan = 3;
+        s.check().unwrap();
+        // A second capability to the root CNode, behind the cursor.
+        s.slots[4][1] = s.slots[0][0];
+        s.objs[0].caps += 1;
+        assert_eq!(s.check(), Err(Violation::Scan(ObjId(4))));
+    }
+
+    #[test]
+    fn a_capability_no_revoke_can_reach_is_caught() {
+        // The frame in slot 4 is the untyped capability's first child.
+        let mut s = sample();
+        s.slots[0][1].first_child = Some(root(2));
+        s.slots[0][2].prev = Some(S::BOOT_UNTYPED_SLOT);
+        s.slots[0][2].prev_is_parent = true;
+        s.slots[0][4].prev = None;
+        s.slots[0][4].prev_is_parent = false;
+        s.slots[0][4].next = None;
+        assert_eq!(s.check(), Err(Violation::Orphan(root(4))));
+    }
+
+    #[test]
+    fn a_wrong_revoke_count_is_caught() {
+        let mut s = sample();
+        s.objs[2].revokes = 1;
+        assert_eq!(s.check(), Err(Violation::RevokeCount(ObjId(2))));
+    }
+
+    #[test]
+    fn a_capability_made_during_a_revoke_is_caught() {
+        let mut s = sample();
+        assert_eq!(s.revoke(root(2), 0), Ok(Progress::Preempted));
+        s.check().unwrap();
+        // Pretend the copy in slot 3 was made after the revoke began.
+        s.slots[0][3].born = s.clock;
+        s.clock += 1;
+        assert_eq!(s.check(), Err(Violation::DerivedDuringRevoke(root(3))));
+    }
+
+    #[test]
+    fn a_revoke_mark_without_the_right_is_caught() {
+        let mut s = sample();
+        // Slot 3 is a read-only copy: it may not revoke.
+        s.slots[0][3].revoking = true;
+        s.slots[0][3].mark = s.clock;
+        s.clock += 1;
+        s.objs[2].revokes = 1;
+        assert_eq!(s.check(), Err(Violation::RevokeMark(root(3))));
+    }
+
+    #[test]
+    fn a_child_older_than_its_parent_is_caught() {
+        let mut s = sample();
+        s.slots[0][3].born = s.slots[0][2].born;
+        assert_eq!(s.check(), Err(Violation::Stamp(root(3))));
+    }
+
+    #[test]
+    fn an_object_under_the_wrong_untyped_is_caught() {
+        // An endpoint made from an inner untyped, hung under the outer one:
+        // revoking the inner untyped would miss it.
+        let mut s = S::boot(16).unwrap();
+        let u = S::BOOT_UNTYPED_SLOT;
+        s.retype(u, Kind::Untyped, 10, &[root(2)]).unwrap();
+        s.retype(root(2), Kind::Endpoint, 0, &[root(3)]).unwrap();
+        s.check().unwrap();
+        s.slots[0][2].first_child = None;
+        s.slots[0][2].last_child = None;
+        s.slots[0][2].next = Some(root(3));
+        s.slots[0][2].next_is_parent = false;
+        s.slots[0][3].prev = Some(root(2));
+        s.slots[0][3].prev_is_parent = false;
+        s.slots[0][3].next = Some(u);
+        s.slots[0][3].next_is_parent = true;
+        s.slots[0][1].last_child = Some(root(3));
+        assert_eq!(s.check(), Err(Violation::BadDerivation(root(3))));
+    }
+
+    #[test]
+    fn overlapping_boot_objects_are_caught() {
+        let mut s = S::boot(16).unwrap();
+        s.objs[1].base = 0;
+        assert!(
+            matches!(s.check(), Err(Violation::Overlap(..))),
+            "{:?}",
+            s.check()
+        );
     }
 
     #[test]

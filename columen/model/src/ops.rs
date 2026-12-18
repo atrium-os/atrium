@@ -1,7 +1,7 @@
 //! The capability operations of kernel spec §4.2, as far as this model goes.
 
 use crate::state::{
-    Budget, Cap, Error, Halt, Kind, Obj, ObjId, Progress, Rights, SlotRef, State, MAX_RETYPE,
+    Budget, Cap, Error, Halt, Kind, Obj, ObjId, Progress, Rights, Slot, SlotRef, State, MAX_RETYPE,
     MIN_UNTYPED_BITS,
 };
 
@@ -15,29 +15,28 @@ fn finish(r: Result<(), Halt>) -> Result<Progress, Error> {
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
-    /// Finish any pending destruction.
+    /// Finish every destruction in progress, wherever it is. Not a kernel
+    /// operation: it stands for the holders of the zombies, or of anything
+    /// above them in the tree, coming back to finish their work.
     ///
     /// # Errors
     /// Only `Internal`.
     pub fn settle(&mut self, budget: u32) -> Result<Progress, Error> {
         let mut b = Budget::new(budget);
-        finish(self.drain(&mut b))
+        finish(self.finish_all(&mut b))
     }
 
     /// Copy the capability in `src` to the empty slot `dst`, keeping only the
     /// rights also in `mask`. The copy becomes a child of `src`.
     ///
+    /// Constant-time: it never does anyone else's pending work.
+    ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `RevokeInProgress`.
-    pub fn copy(
-        &mut self,
-        src: SlotRef,
-        dst: SlotRef,
-        mask: Rights,
-        budget: u32,
-    ) -> Result<Progress, Error> {
-        let mut b = Budget::new(budget);
-        finish(self.derive(src, dst, mask, None, &mut b))
+    /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, and `RevokeInProgress` if
+    /// a revoke is running on any capability to the object or to an untyped
+    /// object it was made from.
+    pub fn copy(&mut self, src: SlotRef, dst: SlotRef, mask: Rights) -> Result<(), Error> {
+        self.derive(src, dst, mask, None)
     }
 
     /// Like [`State::copy`], and also set the badge. Only unbadged endpoint
@@ -51,10 +50,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         dst: SlotRef,
         mask: Rights,
         badge: u64,
-        budget: u32,
-    ) -> Result<Progress, Error> {
-        let mut b = Budget::new(budget);
-        finish(self.derive(src, dst, mask, Some(badge), &mut b))
+    ) -> Result<(), Error> {
+        self.derive(src, dst, mask, Some(badge))
     }
 
     fn derive(
@@ -63,61 +60,55 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         dst: SlotRef,
         mask: Rights,
         badge: Option<u64>,
-        budget: &mut Budget,
-    ) -> Result<(), Halt> {
-        self.drain(budget)?;
+    ) -> Result<(), Error> {
         self.validate(src)?;
         self.validate(dst)?;
         let s = *self.slot(src)?;
-        let cap = s.cap.ok_or(Error::EmptySlot)?;
-        if s.revoking {
-            return Err(Error::RevokeInProgress.into());
-        }
+        let cap = s.cap.filter(|_| !s.zombie).ok_or(Error::EmptySlot)?;
         if self.slot(dst)?.cap.is_some() {
-            return Err(Error::OccupiedSlot.into());
+            return Err(Error::OccupiedSlot);
+        }
+        if self.blocked(cap.obj)? {
+            return Err(Error::RevokeInProgress);
         }
         let badge = match badge {
             None => cap.badge,
-            Some(0) => return Err(Error::BadArgument.into()),
-            Some(_) if !cap.kind.badgeable() || cap.badge != 0 => {
-                return Err(Error::NotBadgeable.into())
-            }
+            Some(0) => return Err(Error::BadArgument),
+            Some(_) if !cap.kind.badgeable() || cap.badge != 0 => return Err(Error::NotBadgeable),
             Some(b) => b,
         };
+        let born = self.stamp()?;
         let o = self.obj_mut(cap.obj)?;
         o.caps = o.caps.checked_add(1).ok_or(Error::Internal)?;
-        self.slot_mut(dst)?.cap = Some(Cap {
+        let d = self.slot_mut(dst)?;
+        d.cap = Some(Cap {
             rights: cap.rights.intersect(mask),
             badge,
             ..cap
         });
-        self.link_first_child(src, dst)?;
-        Ok(())
+        d.born = born;
+        self.link_first_child(src, dst)
     }
 
     /// Move the capability in `src` to the empty slot `dst`. Its place in the
     /// derivation tree, and a revoke in progress on it, move with it.
     ///
+    /// Constant-time.
+    ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`.
-    pub fn move_cap(&mut self, src: SlotRef, dst: SlotRef, budget: u32) -> Result<Progress, Error> {
-        let mut b = Budget::new(budget);
-        finish(self.move_inner(src, dst, &mut b))
-    }
-
-    fn move_inner(&mut self, src: SlotRef, dst: SlotRef, budget: &mut Budget) -> Result<(), Halt> {
-        self.drain(budget)?;
+    pub fn move_cap(&mut self, src: SlotRef, dst: SlotRef) -> Result<(), Error> {
         self.validate(src)?;
         self.validate(dst)?;
         let s = *self.slot(src)?;
-        if s.cap.is_none() {
-            return Err(Error::EmptySlot.into());
+        if s.cap.is_none() || s.zombie {
+            return Err(Error::EmptySlot);
         }
         if self.slot(dst)?.cap.is_some() {
-            return Err(Error::OccupiedSlot.into());
+            return Err(Error::OccupiedSlot);
         }
-        // Exactly three neighbours point at `src`: whatever is before it,
-        // its next sibling, and its first child.
+        // At most four links point at `src`: from whatever is before it,
+        // from whatever is after it, and from its first and last child.
         if let Some(p) = s.prev {
             let p = self.slot_mut(p)?;
             if s.prev_is_parent {
@@ -127,20 +118,33 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
         }
         if let Some(n) = s.next {
-            self.slot_mut(n)?.prev = Some(dst);
+            let n = self.slot_mut(n)?;
+            if s.next_is_parent {
+                n.last_child = Some(dst);
+            } else {
+                n.prev = Some(dst);
+            }
         }
         if let Some(c) = s.first_child {
             self.slot_mut(c)?.prev = Some(dst);
         }
+        if let Some(c) = s.last_child {
+            self.slot_mut(c)?.next = Some(dst);
+        }
         *self.slot_mut(dst)? = s;
-        *self.slot_mut(src)? = crate::state::Slot::EMPTY;
+        *self.slot_mut(src)? = Slot::EMPTY;
         Ok(())
     }
 
-    /// Remove the capability in `slot`. Its children pass to its parent,
-    /// unless a revoke of `slot` is in progress, in which case they are
-    /// deleted. If it was the last capability to its object, the object is
-    /// destroyed; destroying a CNode removes every capability in it.
+    /// Remove the capability in `slot`. Copies made from it pass to its
+    /// parent. Two cases delete what is beneath it instead: a revoke of
+    /// `slot` is in progress, or the capability names an untyped object
+    /// (what was made through an untyped capability goes with it; until the
+    /// delete is finished nothing can be derived from that untyped object).
+    /// If it was the last capability to its object, the object is
+    /// destroyed. Destroying a CNode removes every capability in it; that
+    /// work is done by this call and charged to this caller, and until it
+    /// is finished the slot stays occupied by a zombie.
     ///
     /// Deleting an empty slot succeeds, so a preempted delete can simply be
     /// called again.
@@ -153,52 +157,51 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     fn delete_inner(&mut self, slot: SlotRef, budget: &mut Budget) -> Result<(), Halt> {
-        self.drain(budget)?;
-        self.validate(slot)?;
-        self.remove_slot(slot, budget)?;
-        self.drain(budget)
+        self.validate_resume(slot)?;
+        self.remove_slot(slot, budget)
     }
 
     /// Delete every capability derived from the one in `slot`, and destroy
     /// every object left without a capability. `slot` itself keeps its
     /// capability, unless the revoke destroys the CNode that holds it.
     ///
-    /// When this returns `Done`, every slot that was a descendant of `slot`
-    /// when the revoke began has been emptied. If it returns `Preempted`,
-    /// `slot` stays marked: nothing can be derived from it, and removing it
-    /// by any path deletes what is left beneath it.
+    /// From the first call until the revoke is finished, nothing can be
+    /// derived from the object, or from anything made from its memory, by
+    /// anyone. So no descendant is ever added, and the revoke finishes in a
+    /// number of steps bounded by what was there when it began, whatever
+    /// other threads do in between. If the slot is removed by any path
+    /// before then, what is left beneath it is deleted with it.
+    ///
+    /// Revokes may run above and below each other. One that is running
+    /// higher up pulls capabilities up beneath itself as it goes, so a lower
+    /// one can end while the higher one still holds some of what it was
+    /// asked to remove; nothing can be derived from those, and the higher
+    /// revoke removes them. A revoke left unfinished by a holder lower down
+    /// never stops one from above.
     ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`.
+    /// `InvalidSlot`, `EmptySlot`, and `NoRights` without [`Rights::REVOKE`].
     pub fn revoke(&mut self, slot: SlotRef, budget: u32) -> Result<Progress, Error> {
         let mut b = Budget::new(budget);
         finish(self.revoke_inner(slot, &mut b))
     }
 
     fn revoke_inner(&mut self, slot: SlotRef, budget: &mut Budget) -> Result<(), Halt> {
-        self.drain(budget)?;
         self.validate(slot)?;
-        {
-            let s = self.slot_mut(slot)?;
-            if s.cap.is_none() {
-                return Err(Error::EmptySlot.into());
-            }
-            s.revoking = true;
+        let s = *self.slot(slot)?;
+        let cap = s.cap.filter(|_| !s.zombie).ok_or(Error::EmptySlot)?;
+        if !cap.rights.contains(Rights::REVOKE) {
+            return Err(Error::NoRights.into());
         }
-        loop {
-            self.remove_descendants(slot, budget)?;
-            // Destroying what just lost its last capability can remove more
-            // capabilities, including `slot` itself if its CNode dies.
-            self.drain(budget)?;
-            let s = self.slot(slot)?;
-            if s.cap.is_none() {
-                return Ok(());
-            }
-            if s.first_child.is_none() {
-                break;
-            }
+        if !s.revoking {
+            self.begin_revoke(slot)?;
         }
-        self.slot_mut(slot)?.revoking = false;
+        self.remove_descendants(slot, budget)?;
+        // The slot is gone if the revoke destroyed the CNode holding it.
+        let s = self.slot(slot)?;
+        if s.cap.is_some() && !s.zombie {
+            self.end_revoke(slot)?;
+        }
         Ok(())
     }
 
@@ -207,7 +210,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// each in the empty slots `dsts`. `size_bits` is the size of each new
     /// object for `Kind::Untyped` and must be 0 for the fixed-size kinds.
     ///
-    /// Either every object is made or none is.
+    /// Either every object is made or none is. Bounded by [`MAX_RETYPE`]; it
+    /// never does anyone else's pending work.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `WrongKind`, `NoRights`,
@@ -218,43 +222,29 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         kind: Kind,
         size_bits: u8,
         dsts: &[SlotRef],
-        budget: u32,
-    ) -> Result<Progress, Error> {
-        let mut b = Budget::new(budget);
-        finish(self.retype_inner(untyped, kind, size_bits, dsts, &mut b))
-    }
-
-    fn retype_inner(
-        &mut self,
-        untyped: SlotRef,
-        kind: Kind,
-        size_bits: u8,
-        dsts: &[SlotRef],
-        budget: &mut Budget,
-    ) -> Result<(), Halt> {
-        self.drain(budget)?;
+    ) -> Result<(), Error> {
         self.validate(untyped)?;
         let us = *self.slot(untyped)?;
-        let ucap = us.cap.ok_or(Error::EmptySlot)?;
+        let ucap = us.cap.filter(|_| !us.zombie).ok_or(Error::EmptySlot)?;
         if ucap.kind != Kind::Untyped {
-            return Err(Error::WrongKind.into());
+            return Err(Error::WrongKind);
         }
         if !ucap.rights.contains(Rights::WRITE) {
-            return Err(Error::NoRights.into());
+            return Err(Error::NoRights);
         }
-        if us.revoking {
-            return Err(Error::RevokeInProgress.into());
+        if self.blocked(ucap.obj)? {
+            return Err(Error::RevokeInProgress);
         }
         let count = dsts.len();
         if count == 0 || count > MAX_RETYPE {
-            return Err(Error::BadArgument.into());
+            return Err(Error::BadArgument);
         }
         let uo = *self.obj(ucap.obj)?;
         let bits = match kind.fixed_bits() {
             Some(fixed) if size_bits == 0 => fixed,
-            Some(_) => return Err(Error::BadArgument.into()),
+            Some(_) => return Err(Error::BadArgument),
             None if size_bits >= MIN_UNTYPED_BITS && size_bits < uo.bits => size_bits,
-            None => return Err(Error::BadArgument.into()),
+            None => return Err(Error::BadArgument),
         };
 
         // Where the new objects go: the first position at or after
@@ -279,7 +269,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let count_u64 = u64::try_from(count).map_err(|_| Error::Internal)?;
         let total = size.checked_mul(count_u64).ok_or(Error::NoMemory)?;
         if start > limit || total > limit.checked_sub(start).ok_or(Error::Internal)? {
-            return Err(Error::NoMemory.into());
+            return Err(Error::NoMemory);
         }
         let end = start.checked_add(total).ok_or(Error::Internal)?;
 
@@ -287,10 +277,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         for (i, d) in dsts.iter().enumerate() {
             self.validate(*d)?;
             if self.slot(*d)?.cap.is_some() {
-                return Err(Error::OccupiedSlot.into());
+                return Err(Error::OccupiedSlot);
             }
             if dsts.iter().take(i).any(|earlier| earlier == d) {
-                return Err(Error::BadArgument.into());
+                return Err(Error::BadArgument);
             }
         }
 
@@ -308,10 +298,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
         }
         if found < count {
-            return Err(Error::NoObjects.into());
+            return Err(Error::NoObjects);
         }
 
         // Commit. Nothing below can fail while the invariants hold.
+        let born = self.stamp()?;
         let mut base = start;
         for (d, id) in dsts.iter().zip(ids.iter()) {
             *self.obj_mut(*id)? = Obj {
@@ -322,12 +313,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 caps: 1,
                 ..Obj::FREE
             };
-            self.slot_mut(*d)?.cap = Some(Cap {
+            let slot = self.slot_mut(*d)?;
+            slot.cap = Some(Cap {
                 obj: *id,
                 kind,
                 rights: Rights::ALL,
                 badge: 0,
             });
+            slot.born = born;
             self.link_first_child(untyped, *d)?;
             base = base.checked_add(size).ok_or(Error::Internal)?;
         }

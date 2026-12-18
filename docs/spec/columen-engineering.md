@@ -157,7 +157,7 @@ counts them in the code and fails on a mismatch with the ledger, the same way as
 | what | where | rule |
 |---|---|---|
 | design and decisions | the three specs | normative; changed in the same commit as the behaviour |
-| the precise rules of the capability space | `columen-model` | the model is the authority where prose and model differ; the prose is then fixed |
+| the precise rules of the capability space | `columen-model` | the model is what the kernel is checked against. A difference between prose and model is a finding in the register, decided on its merits; neither wins by default (review C1-12) |
 | how the code is organised | `columen/README.md`, each crate's top-level doc comment | kept current; `missing_docs` enforces item docs |
 | process | this file | |
 | findings | `docs/reviews/columen-findings.md` | |
@@ -186,7 +186,7 @@ sweeps list their crates explicitly and do not include Columen.
 
 | piece | spec | model | V1 | V2 | V3 | V4 | code | Vaahana | reviewed |
 |---|---|---|---|---|---|---|---|---|---|
-| capability space (objects, derivation tree, retype, copy, mint, move, delete, revoke) | kernel §3.3 | `columen-model` | done | done | harnesses written, **not yet run** (no Kani in the cloud session) | started: `proofs/untyped.rs` proves retype's placement arithmetic for all inputs (18 verified, 0 errors) | not started | n/a | reviewed 2026-12-18: two High findings open (C1-1, C1-2) |
+| capability space (objects, derivation tree, retype, copy, mint, move, delete, revoke) | kernel §3.3 | `columen-model` | done | done | harnesses written, **not yet run** (no Kani in the cloud session) | started: `proofs/untyped.rs` proves retype's placement arithmetic for all inputs (18 verified, 0 errors) | not started | n/a | reviewed 2026-12-18 (change set 1); its two High findings C1-1 and C1-2 fixed in model v2, which awaits review |
 | frames, mappings, sealing | needs H1, H2 answered | not started | | | | | | | |
 | IPC, reply objects, budgets | kernel §6 | not started | | | | | | | |
 | scheduling, locking, shootdown | kernel §5.4, §8; needs H4 | not started | | | | | | | |

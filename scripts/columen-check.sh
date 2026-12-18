@@ -62,9 +62,18 @@ if [ "$LONG" = 1 ]; then
 fi
 run "tests" cargo test --manifest-path "$MANIFEST" --workspace
 
-# A green run can hide tests that never ran: count them.
-passed=$(grep -E '^test result: ok\.' "$WORK/out.log" | awk '{s += $4} END {print s + 0}')
-if [ "$passed" -ge 34 ]; then ok "$passed tests ran"; else bad "only $passed tests ran, expected at least 34"; fi
+# A green run can hide tests that never ran. Every function marked #[test]
+# in the sources must show up by name as passed.
+grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
+    | sed -n 's/^ *fn \([a-z0-9_]*\)().*/\1/p' | sort -u >"$WORK/expected.txt"
+sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/out.log" | sort -u >"$WORK/passed.txt"
+missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
+expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
+if [ "$expected" -ge 56 ] && [ -z "$missing" ]; then
+    ok "all $expected tests in the sources ran and passed"
+else
+    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 56 exist}"
+fi
 
 # The safety rules are lints in the workspace manifest; make sure nobody
 # has switched them off for a crate.

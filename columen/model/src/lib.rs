@@ -9,22 +9,32 @@
 //!
 //! What the model fixes, and the kernel must match:
 //!
-//! - **Every step is O(1).** Operations that can touch many capabilities
-//!   (`delete` of a capability with children, `revoke`, destroying a CNode)
-//!   are sequences of constant-time steps. Each takes a step budget and
-//!   returns [`Progress::Preempted`] when it runs out; calling the same
-//!   operation again continues. The state satisfies every invariant between
-//!   any two steps.
-//! - **The tree needs no parent pointer.** A slot links to its first child,
-//!   its next sibling, and a `prev` that is either the previous sibling or,
-//!   for a first child, the parent. That is what makes `move` and the
-//!   reparenting in `delete` constant-time.
-//! - **Revocation is complete.** A slot being revoked is marked; if it is
-//!   removed for any reason before the revoke finishes, its descendants are
-//!   deleted with it and are never handed to its parent.
-//! - **Destruction is never left pending behind new work.** Objects whose
-//!   last capability is gone are queued; every operation finishes that queue
-//!   before doing anything else.
+//! - **Every step is O(1), and every operation is bounded by what its
+//!   caller asked for.** `copy`, `mint`, `move` and `retype` are
+//!   constant-time and never do anyone else's work. `delete` and `revoke`
+//!   are sequences of constant-time steps; each takes a step budget and
+//!   returns [`Progress::Preempted`] when it runs out, and calling it again
+//!   continues. The state satisfies every invariant between any two steps.
+//! - **The tree needs no parent pointer.** A slot links to its first and
+//!   last child and to its neighbours; only the two ends of a list of
+//!   children point at the parent. That makes `move`, and handing all of a
+//!   slot's children to its parent, constant-time whatever the number of
+//!   children.
+//! - **Revocation is complete and cannot be outrun.** From the moment a
+//!   revoke begins on a capability, nothing can be derived from its object,
+//!   or from anything made from that object's memory, until the revoke
+//!   ends. So what there is to remove only shrinks. If the slot is removed
+//!   for any reason first, its descendants are deleted with it. Starting a
+//!   revoke needs [`Rights::REVOKE`], because it stops the other holders of
+//!   the object deriving from it while it runs.
+//! - **What is made from untyped memory goes with the capability it was
+//!   made through.** Deleting an untyped capability deletes what was
+//!   derived from it, like a revoke. An object therefore always hangs under
+//!   a capability to its own untyped object, where a revoke finds it.
+//! - **Whoever destroys pays.** The last capability to a CNode, once
+//!   deleted, stays in its slot as a *zombie* until the CNode has been
+//!   emptied. That work is done by whoever deletes that slot or revokes
+//!   above it, and by nobody else.
 //!
 //! What the model leaves out on purpose: threads, IPC, address spaces and
 //! scheduling (later models), authority checks on the *invoking* capability

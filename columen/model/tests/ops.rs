@@ -29,8 +29,23 @@ fn boot() -> S {
     s.check().unwrap();
     s
 }
-fn done(r: Result<Progress, Error>) {
-    assert_eq!(r, Ok(Progress::Done));
+/// The result of an operation that is expected to have completed.
+trait Outcome: std::fmt::Debug {
+    fn completed(&self) -> bool;
+}
+impl Outcome for Result<Progress, Error> {
+    fn completed(&self) -> bool {
+        *self == Ok(Progress::Done)
+    }
+}
+impl Outcome for Result<(), Error> {
+    fn completed(&self) -> bool {
+        self.is_ok()
+    }
+}
+#[track_caller]
+fn done(r: impl Outcome) {
+    assert!(r.completed(), "{r:?}");
 }
 fn obj_of(s: &S, r: SlotRef) -> ObjId {
     s.cap(r).unwrap().unwrap().obj
@@ -70,13 +85,7 @@ fn boot_state_is_consistent() {
 #[test]
 fn retype_makes_objects_with_full_rights_as_children_of_the_untyped() {
     let mut s = boot();
-    done(s.retype(
-        S::BOOT_UNTYPED_SLOT,
-        Kind::Endpoint,
-        0,
-        &[root(2), root(3)],
-        BIG,
-    ));
+    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[root(2), root(3)]));
     s.check().unwrap();
     let a = s.cap(root(2)).unwrap().unwrap();
     let b = s.cap(root(3)).unwrap().unwrap();
@@ -92,43 +101,40 @@ fn retype_makes_objects_with_full_rights_as_children_of_the_untyped() {
 #[test]
 fn retype_refuses_bad_requests_and_changes_nothing() {
     let mut s = boot();
-    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[root(2)], BIG));
+    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[root(2)]));
     let before = s.clone();
     let u = S::BOOT_UNTYPED_SLOT;
     assert_eq!(
-        s.retype(root(2), Kind::Endpoint, 0, &[root(3)], BIG),
+        s.retype(root(2), Kind::Endpoint, 0, &[root(3)]),
         Err(Error::WrongKind)
     );
     assert_eq!(
-        s.retype(root(4), Kind::Endpoint, 0, &[root(3)], BIG),
+        s.retype(root(4), Kind::Endpoint, 0, &[root(3)]),
         Err(Error::EmptySlot)
     );
     assert_eq!(
-        s.retype(u, Kind::Endpoint, 0, &[root(2)], BIG),
+        s.retype(u, Kind::Endpoint, 0, &[root(2)]),
         Err(Error::OccupiedSlot)
     );
     assert_eq!(
-        s.retype(u, Kind::Endpoint, 0, &[root(3), root(3)], BIG),
+        s.retype(u, Kind::Endpoint, 0, &[root(3), root(3)]),
+        Err(Error::BadArgument)
+    );
+    assert_eq!(s.retype(u, Kind::Endpoint, 0, &[]), Err(Error::BadArgument));
+    assert_eq!(
+        s.retype(u, Kind::Endpoint, 5, &[root(3)]),
         Err(Error::BadArgument)
     );
     assert_eq!(
-        s.retype(u, Kind::Endpoint, 0, &[], BIG),
+        s.retype(u, Kind::Untyped, 20, &[root(3)]),
         Err(Error::BadArgument)
     );
     assert_eq!(
-        s.retype(u, Kind::Endpoint, 5, &[root(3)], BIG),
+        s.retype(u, Kind::Untyped, 3, &[root(3)]),
         Err(Error::BadArgument)
     );
     assert_eq!(
-        s.retype(u, Kind::Untyped, 20, &[root(3)], BIG),
-        Err(Error::BadArgument)
-    );
-    assert_eq!(
-        s.retype(u, Kind::Untyped, 3, &[root(3)], BIG),
-        Err(Error::BadArgument)
-    );
-    assert_eq!(
-        s.retype(u, Kind::Endpoint, 0, &[root(9)], BIG),
+        s.retype(u, Kind::Endpoint, 0, &[root(9)]),
         Err(Error::InvalidSlot)
     );
     assert_eq!(s, before);
@@ -139,18 +145,18 @@ fn retype_runs_out_of_memory_exactly_at_the_end_of_the_untyped() {
     // 2^13 units hold two frames of 2^12 and nothing more.
     let mut s = S::boot(FRAME_BITS + 1).unwrap();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::Frame, 0, &[root(2), root(3)], BIG));
+    done(s.retype(u, Kind::Frame, 0, &[root(2), root(3)]));
     assert_eq!(
-        s.retype(u, Kind::Endpoint, 0, &[root(4)], BIG),
+        s.retype(u, Kind::Endpoint, 0, &[root(4)]),
         Err(Error::NoMemory)
     );
     s.check().unwrap();
     // An endpoint first leaves room for only one aligned frame.
     let mut s = S::boot(FRAME_BITS + 1).unwrap();
-    done(s.retype(u, Kind::Endpoint, 0, &[root(2)], BIG));
-    done(s.retype(u, Kind::Frame, 0, &[root(3)], BIG));
+    done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
+    done(s.retype(u, Kind::Frame, 0, &[root(3)]));
     assert_eq!(
-        s.retype(u, Kind::Frame, 0, &[root(4)], BIG),
+        s.retype(u, Kind::Frame, 0, &[root(4)]),
         Err(Error::NoMemory)
     );
     s.check().unwrap();
@@ -161,11 +167,11 @@ fn an_object_may_fill_its_untyped_exactly() {
     // Found by the random tests: the invariant check once rejected this.
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::Untyped, FRAME_BITS, &[root(2)], BIG));
-    done(s.retype(root(2), Kind::Frame, 0, &[root(3)], BIG));
+    done(s.retype(u, Kind::Untyped, FRAME_BITS, &[root(2)]));
+    done(s.retype(root(2), Kind::Frame, 0, &[root(3)]));
     s.check().unwrap();
     assert_eq!(
-        s.retype(root(2), Kind::Endpoint, 0, &[root(4)], BIG),
+        s.retype(root(2), Kind::Endpoint, 0, &[root(4)]),
         Err(Error::NoMemory)
     );
 }
@@ -173,9 +179,9 @@ fn an_object_may_fill_its_untyped_exactly() {
 #[test]
 fn retype_needs_the_write_right() {
     let mut s = boot();
-    done(s.copy(S::BOOT_UNTYPED_SLOT, root(2), Rights::READ, BIG));
+    done(s.copy(S::BOOT_UNTYPED_SLOT, root(2), Rights::READ));
     assert_eq!(
-        s.retype(root(2), Kind::Endpoint, 0, &[root(3)], BIG),
+        s.retype(root(2), Kind::Endpoint, 0, &[root(3)]),
         Err(Error::NoRights)
     );
     s.check().unwrap();
@@ -184,11 +190,11 @@ fn retype_needs_the_write_right() {
 #[test]
 fn copy_only_removes_rights() {
     let mut s = boot();
-    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Frame, 0, &[root(2)], BIG));
-    done(s.copy(root(2), root(3), Rights::READ.union(Rights::WRITE), BIG));
+    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Frame, 0, &[root(2)]));
+    done(s.copy(root(2), root(3), Rights::READ.union(Rights::WRITE)));
     // Asking for more than the source has does not add anything.
-    done(s.copy(root(3), root(4), Rights::ALL, BIG));
-    done(s.copy(root(4), root(5), Rights::READ, BIG));
+    done(s.copy(root(3), root(4), Rights::ALL));
+    done(s.copy(root(4), root(5), Rights::READ));
     s.check().unwrap();
     assert_eq!(
         s.cap(root(3)).unwrap().unwrap().rights,
@@ -201,12 +207,9 @@ fn copy_only_removes_rights() {
     assert_eq!(s.cap(root(5)).unwrap().unwrap().rights, Rights::READ);
     assert_eq!(obj_of(&s, root(5)), obj_of(&s, root(2)));
     assert_eq!(s.parent_of(root(5)), Ok(Some(root(4))));
+    assert_eq!(s.copy(root(6), root(7), Rights::ALL), Err(Error::EmptySlot));
     assert_eq!(
-        s.copy(root(6), root(7), Rights::ALL, BIG),
-        Err(Error::EmptySlot)
-    );
-    assert_eq!(
-        s.copy(root(2), root(3), Rights::ALL, BIG),
+        s.copy(root(2), root(3), Rights::ALL),
         Err(Error::OccupiedSlot)
     );
 }
@@ -215,23 +218,23 @@ fn copy_only_removes_rights() {
 fn mint_badges_once_and_only_endpoints_and_notifications() {
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::Endpoint, 0, &[root(2)], BIG));
-    done(s.retype(u, Kind::Frame, 0, &[root(3)], BIG));
-    done(s.mint(root(2), root(4), Rights::ALL, 7, BIG));
+    done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
+    done(s.retype(u, Kind::Frame, 0, &[root(3)]));
+    done(s.mint(root(2), root(4), Rights::ALL, 7));
     assert_eq!(s.cap(root(4)).unwrap().unwrap().badge, 7);
     // A copy of a badged capability keeps the badge; it cannot be changed.
-    done(s.copy(root(4), root(5), Rights::READ, BIG));
+    done(s.copy(root(4), root(5), Rights::READ));
     assert_eq!(s.cap(root(5)).unwrap().unwrap().badge, 7);
     assert_eq!(
-        s.mint(root(4), root(6), Rights::ALL, 9, BIG),
+        s.mint(root(4), root(6), Rights::ALL, 9),
         Err(Error::NotBadgeable)
     );
     assert_eq!(
-        s.mint(root(3), root(6), Rights::ALL, 9, BIG),
+        s.mint(root(3), root(6), Rights::ALL, 9),
         Err(Error::NotBadgeable)
     );
     assert_eq!(
-        s.mint(root(2), root(6), Rights::ALL, 0, BIG),
+        s.mint(root(2), root(6), Rights::ALL, 0),
         Err(Error::BadArgument)
     );
     s.check().unwrap();
@@ -240,11 +243,11 @@ fn mint_badges_once_and_only_endpoints_and_notifications() {
 #[test]
 fn move_keeps_the_place_in_the_tree() {
     let mut s = boot();
-    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[root(2)], BIG));
-    done(s.copy(root(2), root(3), Rights::ALL, BIG));
-    done(s.copy(root(3), root(4), Rights::ALL, BIG));
-    done(s.copy(root(3), root(5), Rights::ALL, BIG));
-    done(s.move_cap(root(3), root(6), BIG));
+    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[root(2)]));
+    done(s.copy(root(2), root(3), Rights::ALL));
+    done(s.copy(root(3), root(4), Rights::ALL));
+    done(s.copy(root(3), root(5), Rights::ALL));
+    done(s.move_cap(root(3), root(6)));
     s.check().unwrap();
     assert_eq!(s.cap(root(3)), Ok(None));
     assert_eq!(s.parent_of(root(6)), Ok(Some(root(2))));
@@ -261,10 +264,10 @@ fn move_keeps_the_place_in_the_tree() {
 #[test]
 fn delete_hands_children_to_the_parent() {
     let mut s = boot();
-    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[root(2)], BIG));
-    done(s.copy(root(2), root(3), Rights::ALL, BIG));
-    done(s.copy(root(3), root(4), Rights::READ, BIG));
-    done(s.copy(root(3), root(5), Rights::READ, BIG));
+    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[root(2)]));
+    done(s.copy(root(2), root(3), Rights::ALL));
+    done(s.copy(root(3), root(4), Rights::READ));
+    done(s.copy(root(3), root(5), Rights::READ));
     done(s.delete(root(3), BIG));
     s.check().unwrap();
     assert_eq!(s.parent_of(root(4)), Ok(Some(root(2))));
@@ -281,8 +284,8 @@ fn delete_hands_children_to_the_parent() {
 fn deleting_the_last_capability_destroys_the_object_and_returns_memory() {
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::Frame, 0, &[root(2)], BIG));
-    done(s.copy(root(2), root(3), Rights::READ, BIG));
+    done(s.retype(u, Kind::Frame, 0, &[root(2)]));
+    done(s.copy(root(2), root(3), Rights::READ));
     let frame = obj_of(&s, root(2));
     done(s.delete(root(2), BIG));
     assert_eq!(
@@ -296,9 +299,9 @@ fn deleting_the_last_capability_destroys_the_object_and_returns_memory() {
     // With nothing left in it the untyped starts again from the beginning:
     // a 2^20 untyped holds 256 frames; make 8 at a time, twice from empty.
     let all: [SlotRef; 6] = [root(2), root(3), root(4), root(5), root(6), root(7)];
-    done(s.retype(u, Kind::Frame, 0, &all, BIG));
+    done(s.retype(u, Kind::Frame, 0, &all));
     done(s.revoke(u, BIG));
-    done(s.retype(u, Kind::Frame, 0, &all, BIG));
+    done(s.retype(u, Kind::Frame, 0, &all));
     s.check().unwrap();
 }
 
@@ -306,15 +309,15 @@ fn deleting_the_last_capability_destroys_the_object_and_returns_memory() {
 fn destroying_a_cnode_removes_what_it_holds() {
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::CNode, 0, &[root(2)], BIG));
+    done(s.retype(u, Kind::CNode, 0, &[root(2)]));
     let n = obj_of(&s, root(2));
     // The only capability to an endpoint lives inside the new CNode.
-    done(s.retype(u, Kind::Endpoint, 0, &[slot(n, 0)], BIG));
+    done(s.retype(u, Kind::Endpoint, 0, &[slot(n, 0)]));
     let ep = obj_of(&s, slot(n, 0));
     // A second CNode is reachable only from inside the first.
-    done(s.retype(u, Kind::CNode, 0, &[slot(n, 1)], BIG));
+    done(s.retype(u, Kind::CNode, 0, &[slot(n, 1)]));
     let inner = obj_of(&s, slot(n, 1));
-    done(s.retype(u, Kind::Frame, 0, &[slot(inner, 3)], BIG));
+    done(s.retype(u, Kind::Frame, 0, &[slot(inner, 3)]));
     let frame = obj_of(&s, slot(inner, 3));
     s.check().unwrap();
 
@@ -325,17 +328,17 @@ fn destroying_a_cnode_removes_what_it_holds() {
     }
     assert_eq!(s.cap(slot(n, 0)), Err(Error::InvalidSlot));
     // Everything made from the untyped is gone, so it is empty again.
-    done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)], BIG));
+    done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
 }
 
 #[test]
 fn revoking_an_untyped_destroys_everything_made_from_it() {
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::Untyped, 16, &[root(2)], BIG));
-    done(s.retype(root(2), Kind::Endpoint, 0, &[root(3), root(4)], BIG));
-    done(s.mint(root(3), root(5), Rights::ALL, 1, BIG));
-    done(s.copy(root(5), root(6), Rights::READ, BIG));
+    done(s.retype(u, Kind::Untyped, 16, &[root(2)]));
+    done(s.retype(root(2), Kind::Endpoint, 0, &[root(3), root(4)]));
+    done(s.mint(root(3), root(5), Rights::ALL, 1));
+    done(s.copy(root(5), root(6), Rights::READ));
     let objs = [
         obj_of(&s, root(2)),
         obj_of(&s, root(3)),
@@ -358,39 +361,274 @@ fn revoking_an_untyped_destroys_everything_made_from_it() {
 }
 
 #[test]
-fn an_untyped_nobody_can_name_lives_until_its_objects_are_gone() {
+fn deleting_an_untyped_capability_deletes_what_was_made_through_it() {
+    // Otherwise the endpoint would pass to the outer untyped capability,
+    // where a revoke of the inner untyped object would miss it.
+    for budget in [1, BIG] {
+        let mut s = boot();
+        let u = S::BOOT_UNTYPED_SLOT;
+        done(s.retype(u, Kind::Untyped, 16, &[root(2)]));
+        done(s.retype(root(2), Kind::Endpoint, 0, &[root(3)]));
+        done(s.copy(root(3), root(4), Rights::READ));
+        let (inner, ep) = (obj_of(&s, root(2)), obj_of(&s, root(3)));
+        stepwise(&mut s, |s| s.delete(root(2), budget)).unwrap();
+        assert_eq!(s.cap(root(3)), Ok(None));
+        assert_eq!(s.cap(root(4)), Ok(None));
+        assert_eq!(s.object_kind(ep), None);
+        assert_eq!(s.object_kind(inner), None);
+        // The outer untyped is empty again.
+        done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+    }
+}
+
+#[test]
+fn deleting_a_copy_of_an_untyped_capability_takes_only_what_went_through_it() {
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::Untyped, 16, &[root(2)], BIG));
-    done(s.retype(root(2), Kind::Endpoint, 0, &[root(3)], BIG));
-    let (inner, ep) = (obj_of(&s, root(2)), obj_of(&s, root(3)));
-    done(s.delete(root(2), BIG));
-    s.check().unwrap();
-    assert_eq!(
-        s.object_kind(inner),
-        Some(Kind::Untyped),
-        "its endpoint is still alive"
-    );
-    assert_eq!(
-        s.parent_of(root(3)),
-        Ok(Some(u)),
-        "and still under the outer untyped"
-    );
+    done(s.retype(u, Kind::Untyped, 16, &[root(2)]));
+    done(s.copy(root(2), root(3), Rights::ALL));
+    done(s.retype(root(2), Kind::Endpoint, 0, &[root(4)]));
+    done(s.retype(root(3), Kind::Endpoint, 0, &[root(5)]));
     done(s.delete(root(3), BIG));
     s.check().unwrap();
-    assert_eq!(s.object_kind(ep), None);
+    assert!(
+        s.cap(root(4)).unwrap().is_some(),
+        "made through the original"
+    );
+    assert_eq!(s.cap(root(5)), Ok(None), "made through the copy");
+    assert!(s.cap(root(2)).unwrap().is_some());
+}
+
+/// Review finding C1-4, kept as a test so the rule stays visible: a revoke
+/// reclaims what was made through the revoked capability and its copies,
+/// not what was made through a sibling copy. To reclaim an untyped object
+/// for certain, revoke the capability the copies were made from.
+#[test]
+fn revoking_one_copy_of_an_untyped_capability_leaves_its_siblings_objects() {
+    let mut s = boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    done(s.retype(u, Kind::Untyped, 16, &[root(2)]));
+    done(s.copy(root(2), root(3), Rights::ALL));
+    done(s.copy(root(2), root(4), Rights::ALL));
+    done(s.retype(root(3), Kind::Endpoint, 0, &[root(5)]));
+    done(s.revoke(root(4), BIG));
+    assert!(s.cap(root(5)).unwrap().is_some());
+    done(s.revoke(root(2), BIG));
+    assert_eq!(s.cap(root(5)), Ok(None));
+    assert_eq!(s.cap(root(3)), Ok(None));
+    s.check().unwrap();
+}
+
+#[test]
+fn revoke_needs_the_revoke_right() {
+    // A revoke stops every holder deriving from the object while it runs,
+    // so a client handed a capability without the right cannot do that to
+    // the server.
+    let mut s = boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
+    let most = Rights::READ.union(Rights::WRITE).union(Rights::GRANT);
+    done(s.mint(root(2), root(3), most, 7));
+    done(s.copy(root(3), root(4), Rights::READ));
+    let before = s.clone();
+    assert_eq!(s.revoke(root(3), BIG), Err(Error::NoRights));
+    assert_eq!(s, before);
+    // The holder can still delete its own capability; its copy passes up.
+    done(s.delete(root(3), BIG));
+    assert_eq!(s.parent_of(root(4)), Ok(Some(root(2))));
+    done(s.mint(root(2), root(5), Rights::ALL, 8));
+    s.check().unwrap();
+}
+
+/// Review finding C1-1. A revoke used to be outrun by a cell that kept
+/// making objects from a descendant untyped. Now nothing can be derived
+/// from the object under revoke, or from anything made from its memory,
+/// until the revoke ends, so the work only shrinks.
+#[test]
+fn a_revoke_cannot_be_outrun_by_the_cell_being_reclaimed() {
+    let mut s = boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    done(s.retype(u, Kind::CNode, 0, &[root(2)]));
+    let cell = obj_of(&s, root(2));
+    // The cell's allowance, and things it made from it.
+    done(s.retype(u, Kind::Untyped, 16, &[slot(cell, 0)]));
+    done(s.retype(
+        slot(cell, 0),
+        Kind::Endpoint,
+        0,
+        &[slot(cell, 1), slot(cell, 2)],
+    ));
+    done(s.copy(slot(cell, 1), slot(cell, 3), Rights::ALL));
+
+    let mut rounds = 0;
+    let mut refused = 0;
+    loop {
+        rounds += 1;
+        assert!(rounds < 50, "the revoke is being outrun");
+        let r = s.revoke(u, 1);
+        s.check().unwrap();
+        if r == Ok(Progress::Done) {
+            break;
+        }
+        assert_eq!(r, Ok(Progress::Preempted));
+        // The cell tries everything that would add work for the revoker.
+        for attempt in [
+            s.retype(slot(cell, 0), Kind::Endpoint, 0, &[slot(cell, 4)]),
+            s.copy(slot(cell, 0), slot(cell, 4), Rights::ALL),
+            s.copy(slot(cell, 1), slot(cell, 4), Rights::ALL),
+            s.mint(slot(cell, 2), slot(cell, 4), Rights::ALL, 3),
+            s.copy(slot(cell, 3), slot(cell, 4), Rights::READ),
+            s.retype(u, Kind::Frame, 0, &[slot(cell, 4)]),
+        ] {
+            match attempt {
+                Err(Error::RevokeInProgress) => refused += 1,
+                // What it tried to use was already gone.
+                Err(Error::EmptySlot | Error::InvalidSlot) => {}
+                other => panic!("the cell derived during a revoke: {other:?}"),
+            }
+        }
+        // Moving is allowed: it adds nothing.
+        let _ = s.move_cap(slot(cell, 3), slot(cell, 5));
+        let _ = s.move_cap(slot(cell, 5), slot(cell, 3));
+        s.check().unwrap();
+    }
+    assert!(refused > 0);
+    // Everything made from the boot untyped is gone, the cell's CNode too.
+    assert_eq!(s.object_kind(cell), None);
+    assert!(s.is_quiescent());
+    done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+}
+
+/// Review finding C1-2. Destroying a CNode used to be queued for whoever
+/// called the kernel next. Now the capability stays in the deleter's slot
+/// as a zombie, the deleter does the work, and nobody else pays anything:
+/// the other operations take no budget at all.
+#[test]
+fn an_unfinished_delete_costs_nobody_else() {
+    let mut s = boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
+    done(s.retype(u, Kind::CNode, 0, &[root(3)]));
+    let n = obj_of(&s, root(3));
+    done(s.copy(root(2), slot(n, 5), Rights::READ));
+    // The deleter does one step and walks away.
+    assert_eq!(s.delete(root(3), 1), Ok(Progress::Preempted));
+    s.check().unwrap();
+    assert!(!s.is_quiescent());
+    assert_eq!(s.is_zombie(root(3)), Ok(true));
+    // The dying CNode can no longer be used through the zombie or directly.
+    assert_eq!(s.cap(root(3)), Ok(None));
+    assert_eq!(s.copy(root(3), root(4), Rights::ALL), Err(Error::EmptySlot));
+    assert_eq!(s.move_cap(root(3), root(4)), Err(Error::EmptySlot));
+    assert_eq!(s.revoke(root(3), BIG), Err(Error::EmptySlot));
+    assert_eq!(s.cap(slot(n, 5)), Err(Error::InvalidSlot));
+    assert_eq!(
+        s.copy(root(2), slot(n, 0), Rights::ALL),
+        Err(Error::InvalidSlot)
+    );
+    // The slot is still occupied: the deleter cannot reuse it for free.
+    assert_eq!(
+        s.copy(root(2), root(3), Rights::ALL),
+        Err(Error::OccupiedSlot)
+    );
+    // Everyone else carries on, each call complete in itself.
+    done(s.copy(root(2), root(4), Rights::ALL));
+    done(s.retype(u, Kind::Frame, 0, &[root(5)]));
+    done(s.move_cap(root(4), root(6)));
+    done(s.delete(root(6), 1));
+    done(s.delete(root(5), 1));
+    // None of that advanced the destruction.
+    assert_eq!(s.is_zombie(root(3)), Ok(true));
+    assert!(s.holds(slot(n, 5)));
+    s.check().unwrap();
+    // The deleter finishes its own work.
+    stepwise(&mut s, |s| s.delete(root(3), 1)).unwrap();
+    assert_eq!(s.object_kind(n), None);
+    assert_eq!(s.cap(root(3)), Ok(None));
+    assert!(s.is_quiescent());
+}
+
+#[test]
+fn whoever_revokes_above_an_unfinished_delete_finishes_it() {
+    let mut s = boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    done(s.retype(u, Kind::CNode, 0, &[root(3)]));
+    let n = obj_of(&s, root(3));
+    done(s.retype(u, Kind::Endpoint, 0, &[slot(n, 2)]));
+    assert_eq!(s.delete(root(3), 1), Ok(Progress::Preempted));
+    stepwise(&mut s, |s| s.revoke(u, 1)).unwrap();
+    assert!(s.is_quiescent());
+    assert_eq!(s.object_kind(n), None);
+    done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+}
+
+/// CNodes that hold each other's last capability. Destroying one destroys
+/// the other, and the first one's own zombie sits inside the second, which
+/// therefore has to stay until the very end.
+#[test]
+fn cnodes_that_hold_each_other_are_destroyed_together() {
+    for budget in [1, 2, 5, BIG] {
+        let mut s = boot();
+        let u = S::BOOT_UNTYPED_SLOT;
+        done(s.retype(u, Kind::CNode, 0, &[root(2), root(3)]));
+        let (a, b) = (obj_of(&s, root(2)), obj_of(&s, root(3)));
+        done(s.retype(u, Kind::Endpoint, 0, &[slot(a, 4), slot(b, 6)]));
+        // B's only capability goes into A, A's only one into B.
+        done(s.move_cap(root(3), slot(a, 1)));
+        done(s.move_cap(root(2), slot(b, 3)));
+        s.check().unwrap();
+        stepwise(&mut s, |s| s.delete(slot(b, 3), budget)).unwrap();
+        assert_eq!(s.object_kind(a), None, "budget {budget}");
+        assert_eq!(s.object_kind(b), None, "budget {budget}");
+        assert!(s.is_quiescent());
+        done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+    }
+}
+
+/// Two unfinished destructions, one found inside the other: the outer one
+/// takes the inner one over.
+#[test]
+fn a_destruction_takes_over_one_it_finds_inside() {
+    let mut s = boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    done(s.retype(u, Kind::CNode, 0, &[root(2)]));
+    let outer = obj_of(&s, root(2));
+    done(s.retype(u, Kind::CNode, 0, &[slot(outer, 6)]));
+    let inner = obj_of(&s, slot(outer, 6));
+    done(s.retype(u, Kind::Frame, 0, &[slot(inner, 7)]));
+    assert_eq!(s.delete(slot(outer, 6), 2), Ok(Progress::Preempted));
+    assert_eq!(s.is_zombie(slot(outer, 6)), Ok(true));
+    stepwise(&mut s, |s| s.delete(root(2), 1)).unwrap();
+    assert_eq!(s.object_kind(outer), None);
     assert_eq!(s.object_kind(inner), None);
-    // The outer untyped is empty again.
-    done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)], BIG));
+    assert!(s.is_quiescent());
+    done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+}
+
+/// Handing children to the parent is one step however many there are, so
+/// a cell cannot make someone else's delete slow by making copies.
+#[test]
+fn deleting_a_capability_with_many_copies_takes_one_step() {
+    let mut s = boot();
+    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[root(2)]));
+    done(s.copy(root(2), root(3), Rights::ALL));
+    for i in 4..8 {
+        done(s.copy(root(3), root(i), Rights::READ));
+    }
+    done(s.delete(root(3), 1));
+    s.check().unwrap();
+    for i in 4..8 {
+        assert_eq!(s.parent_of(root(i)), Ok(Some(root(2))));
+    }
 }
 
 #[test]
 fn every_operation_finishes_one_step_at_a_time() {
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::Endpoint, 0, &[root(2)], BIG));
+    done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
     for i in 3..8 {
-        done(s.copy(root(2), root(i), Rights::ALL, BIG));
+        done(s.copy(root(2), root(i), Rights::ALL));
     }
     // A delete with five children, preempted after every step.
     stepwise(&mut s, |s| s.delete(root(2), 1)).unwrap();
@@ -409,8 +647,8 @@ fn every_operation_finishes_one_step_at_a_time() {
     // With nothing pending, no budget is needed to settle.
     assert_eq!(s.settle(0), Ok(Progress::Done));
     // With no budget, an operation that has work to do reports it and does nothing.
-    done(s.retype(u, Kind::Endpoint, 0, &[root(2)], BIG));
-    done(s.copy(root(2), root(3), Rights::ALL, BIG));
+    done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
+    done(s.copy(root(2), root(3), Rights::ALL));
     let before = s.clone();
     assert_eq!(s.revoke(root(2), 0), Ok(Progress::Preempted));
     assert!(s.cap(root(3)).unwrap().is_some());
@@ -423,21 +661,21 @@ fn every_operation_finishes_one_step_at_a_time() {
 fn nothing_can_be_derived_from_a_capability_being_revoked() {
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::Endpoint, 0, &[root(2), root(3), root(4)], BIG));
+    done(s.retype(u, Kind::Endpoint, 0, &[root(2), root(3), root(4)]));
     assert_eq!(s.revoke(u, 1), Ok(Progress::Preempted));
     s.check().unwrap();
     assert!(s.is_revoking(u).unwrap());
     assert_eq!(
-        s.copy(u, root(5), Rights::ALL, BIG),
+        s.copy(u, root(5), Rights::ALL),
         Err(Error::RevokeInProgress)
     );
     assert_eq!(
-        s.retype(u, Kind::Frame, 0, &[root(5)], BIG),
+        s.retype(u, Kind::Frame, 0, &[root(5)]),
         Err(Error::RevokeInProgress)
     );
     done(s.revoke(u, BIG));
     assert!(!s.is_revoking(u).unwrap());
-    done(s.retype(u, Kind::Frame, 0, &[root(5)], BIG));
+    done(s.retype(u, Kind::Frame, 0, &[root(5)]));
 }
 
 /// The case that decides how revoke must work. The capability being revoked
@@ -449,18 +687,18 @@ fn a_revoke_completes_even_if_it_destroys_its_own_slot() {
     for budget in [1, 2, 3, BIG] {
         let mut s = boot();
         let u = S::BOOT_UNTYPED_SLOT;
-        done(s.retype(u, Kind::CNode, 0, &[root(2)], BIG));
+        done(s.retype(u, Kind::CNode, 0, &[root(2)]));
         let a = obj_of(&s, root(2));
         // X: a copy of the untyped capability, first placed in CNode A.
-        done(s.copy(u, slot(a, 0), Rights::ALL, BIG));
+        done(s.copy(u, slot(a, 0), Rights::ALL));
         // Through X: an endpoint with a copy, then CNode B.
-        done(s.retype(slot(a, 0), Kind::Endpoint, 0, &[root(4)], BIG));
-        done(s.copy(root(4), root(5), Rights::READ, BIG));
-        done(s.retype(slot(a, 0), Kind::CNode, 0, &[root(3)], BIG));
+        done(s.retype(slot(a, 0), Kind::Endpoint, 0, &[root(4)]));
+        done(s.copy(root(4), root(5), Rights::READ));
+        done(s.retype(slot(a, 0), Kind::CNode, 0, &[root(3)]));
         let b = obj_of(&s, root(3));
         let ep = obj_of(&s, root(4));
         // Move X into B. B's only capability, root(3), is X's first child.
-        done(s.move_cap(slot(a, 0), slot(b, 0), BIG));
+        done(s.move_cap(slot(a, 0), slot(b, 0)));
         s.check().unwrap();
         let x = slot(b, 0);
 
@@ -497,9 +735,9 @@ fn a_revoke_completes_even_if_it_destroys_its_own_slot() {
 fn deleting_a_capability_under_revoke_deletes_what_is_left_beneath_it() {
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::Endpoint, 0, &[root(2)], BIG));
+    done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
     for i in 3..7 {
-        done(s.copy(root(2), root(i), Rights::ALL, BIG));
+        done(s.copy(root(2), root(i), Rights::ALL));
     }
     assert_eq!(s.revoke(root(2), 2), Ok(Progress::Preempted));
     assert!(s.is_revoking(root(2)).unwrap());
@@ -516,13 +754,116 @@ fn deleting_a_capability_under_revoke_deletes_what_is_left_beneath_it() {
 fn deleting_the_root_cnodes_own_capability_destroys_everything() {
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::CNode, 0, &[root(2)], BIG));
+    done(s.retype(u, Kind::CNode, 0, &[root(2)]));
     let n = obj_of(&s, root(2));
-    done(s.retype(u, Kind::Endpoint, 0, &[slot(n, 0), root(3)], BIG));
+    done(s.retype(u, Kind::Endpoint, 0, &[slot(n, 0), root(3)]));
     stepwise(&mut s, |s| s.delete(S::ROOT_CNODE_SLOT, 1)).unwrap_or(());
     done(s.settle(BIG));
     s.check().unwrap();
     for i in 0..16 {
         assert_eq!(s.object_kind(ObjId(i)), None);
     }
+}
+
+#[test]
+fn an_unfinished_revoke_lower_down_does_not_stop_one_from_above() {
+    let mut s = boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    done(s.retype(u, Kind::Untyped, 16, &[root(2)]));
+    done(s.copy(root(2), root(3), Rights::ALL));
+    done(s.retype(root(3), Kind::Endpoint, 0, &[root(4)]));
+    done(s.copy(root(4), root(5), Rights::ALL));
+    done(s.copy(root(5), root(6), Rights::ALL));
+    // The holder of the copy starts a revoke and never comes back.
+    assert_eq!(s.revoke(root(3), 0), Ok(Progress::Preempted));
+    assert_eq!(s.is_blocked(root(2)), Ok(true));
+    // A revoke further down still runs, and so does the owner's.
+    done(s.revoke(root(5), BIG));
+    assert_eq!(s.cap(root(6)), Ok(None));
+    stepwise(&mut s, |s| s.revoke(root(2), 1)).unwrap();
+    for i in 3..7 {
+        assert_eq!(s.cap(root(i)), Ok(None));
+    }
+    assert_eq!(s.is_blocked(root(2)), Ok(false));
+    done(s.retype(root(2), Kind::Endpoint, 0, &[root(4)]));
+    s.check().unwrap();
+}
+
+/// The destruction of a CNode is abandoned at every possible point, after
+/// the revoke that began it has lost its own slot. A revoke higher up must
+/// still find the zombie and finish the work: an unfinished destruction
+/// never drops out of the tree.
+#[test]
+fn an_abandoned_destruction_is_still_reclaimed_from_above() {
+    let mut pending_seen = 0;
+    for steps in 0..40 {
+        let mut s = boot();
+        let u = S::BOOT_UNTYPED_SLOT;
+        done(s.retype(u, Kind::Untyped, 18, &[root(2)]));
+        let allowance = root(2);
+        done(s.retype(allowance, Kind::CNode, 0, &[root(6)]));
+        let a = obj_of(&s, root(6));
+        done(s.copy(allowance, slot(a, 0), Rights::ALL));
+        done(s.retype(slot(a, 0), Kind::Endpoint, 0, &[root(4)]));
+        done(s.copy(root(4), root(5), Rights::READ));
+        done(s.retype(slot(a, 0), Kind::CNode, 0, &[root(3)]));
+        let b = obj_of(&s, root(3));
+        done(s.move_cap(slot(a, 0), slot(b, 0)));
+        let x = slot(b, 0);
+        // The revoke of X destroys B, the CNode X lives in.
+        assert_eq!(s.revoke(x, 2), Ok(Progress::Preempted));
+        assert_eq!(s.revoke(x, 1), Err(Error::InvalidSlot));
+        // B's deleter does some of the work and gives up.
+        let r = s.delete(root(3), steps);
+        s.check().unwrap();
+        if r == Ok(Progress::Preempted) {
+            pending_seen += 1;
+        }
+        // The owner of the allowance reclaims it.
+        stepwise(&mut s, |s| s.revoke(allowance, 3)).unwrap();
+        assert!(s.is_quiescent(), "abandoned after {steps} steps");
+        assert_eq!(s.object_kind(b), None, "abandoned after {steps} steps");
+        assert_eq!(s.object_kind(a), None);
+        assert_eq!(s.cap(root(4)), Ok(None));
+        // The allowance is whole again.
+        done(s.retype(allowance, Kind::Untyped, 17, &[root(3), root(4)]));
+    }
+    assert!(pending_seen > 5);
+}
+
+/// One destruction takes over another whose own zombie sits in a CNode that
+/// has already been emptied and set aside. That CNode must go too.
+#[test]
+fn taking_over_a_destruction_releases_what_it_had_set_aside() {
+    let mut set_aside_seen = false;
+    for steps in 1..30 {
+        let mut s = boot();
+        let u = S::BOOT_UNTYPED_SLOT;
+        done(s.retype(u, Kind::CNode, 0, &[root(4), root(5)]));
+        let (m, r2) = (obj_of(&s, root(4)), obj_of(&s, root(5)));
+        // Y: an untyped capability inside R2. R is made through it, and
+        // R's only capability is put in M.
+        done(s.copy(u, slot(r2, 0), Rights::ALL));
+        done(s.retype(slot(r2, 0), Kind::CNode, 0, &[slot(m, 0)]));
+        let r = obj_of(&s, slot(m, 0));
+        // M's only capability goes into R: the two hold each other.
+        done(s.move_cap(root(4), slot(r, 0)));
+        s.check().unwrap();
+        // Start destroying R and stop part of the way.
+        let first = s.delete(slot(m, 0), steps);
+        s.check().unwrap();
+        if first == Ok(Progress::Done) {
+            continue;
+        }
+        set_aside_seen = true;
+        // Destroying R2 deletes Y and so everything made through it: it
+        // meets R's zombie and takes that destruction over.
+        stepwise(&mut s, |s| s.delete(root(5), 1)).unwrap();
+        assert!(s.is_quiescent(), "stopped after {steps} steps");
+        for gone in [m, r, r2] {
+            assert_eq!(s.object_kind(gone), None, "stopped after {steps} steps");
+        }
+        done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+    }
+    assert!(set_aside_seen);
 }
