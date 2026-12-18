@@ -1,8 +1,8 @@
 //! The capability operations of kernel spec §4.2, as far as this model goes.
 
 use crate::state::{
-    Budget, Cap, Error, Halt, Kind, Obj, ObjId, Progress, Rights, Slot, SlotRef, State, MAX_RETYPE,
-    MIN_UNTYPED_BITS,
+    Budget, Cap, Error, Halt, Kind, Obj, ObjId, Progress, Rights, Slot, SlotRef, State, MAX_DEPTH,
+    MAX_RETYPE, MIN_UNTYPED_BITS,
 };
 
 /// Turn an internal stop into the public result.
@@ -68,9 +68,17 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if self.slot(dst)?.cap.is_some() {
             return Err(Error::OccupiedSlot);
         }
-        if self.blocked(cap.obj)? {
+        // Nothing is derived from an object under revoke, and nothing is
+        // put into a CNode that a revoke is about to destroy.
+        if self.blocked(cap.obj)? || self.blocked(dst.cnode)? {
             return Err(Error::RevokeInProgress);
         }
+        let depth = s
+            .depth
+            .checked_add(1)
+            .filter(|d| *d <= MAX_DEPTH)
+            .ok_or(Error::TooDeep)?;
+        let minting = badge.is_some();
         let badge = match badge {
             None => cap.badge,
             Some(0) => return Err(Error::BadArgument),
@@ -81,12 +89,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let o = self.obj_mut(cap.obj)?;
         o.caps = o.caps.checked_add(1).ok_or(Error::Internal)?;
         let d = self.slot_mut(dst)?;
+        let mut rights = cap.rights.intersect(mask);
+        if minting {
+            // A badged capability is one handed to someone else.
+            rights = rights.without(Rights::REVOKE);
+        }
         d.cap = Some(Cap {
-            rights: cap.rights.intersect(mask),
+            rights,
             badge,
             ..cap
         });
         d.born = born;
+        d.depth = depth;
         self.link_first_child(src, dst)
     }
 
@@ -106,6 +120,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         if self.slot(dst)?.cap.is_some() {
             return Err(Error::OccupiedSlot);
+        }
+        // Nothing is put into a CNode that a revoke is about to destroy.
+        if self.blocked(dst.cnode)? {
+            return Err(Error::RevokeInProgress);
         }
         // At most four links point at `src`: from whatever is before it,
         // from whatever is after it, and from its first and last child.
@@ -193,9 +211,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !cap.rights.contains(Rights::REVOKE) {
             return Err(Error::NoRights.into());
         }
-        if !s.revoking {
-            self.begin_revoke(slot)?;
-        }
         self.remove_descendants(slot, budget)?;
         // The slot is gone if the revoke destroyed the CNode holding it.
         let s = self.slot(slot)?;
@@ -203,6 +218,28 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.end_revoke(slot)?;
         }
         Ok(())
+    }
+
+    /// Give up a revoke that was begun on `slot` and not finished. What it
+    /// already deleted stays deleted; what is left stays exactly where it
+    /// was, because a revoke removes leaves first and moves nothing.
+    ///
+    /// Not a call a cell makes. The kernel does this when the thread that
+    /// was in the middle of the revoke is suspended or destroyed, so that a
+    /// thread that stops cannot keep the object's other holders from
+    /// deriving. A thread that is merely preempted, or waiting for its
+    /// budget, keeps its revoke: otherwise the cell being reclaimed could
+    /// undo the work between the revoker's steps.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`.
+    pub fn abort_revoke(&mut self, slot: SlotRef) -> Result<(), Error> {
+        self.validate(slot)?;
+        let s = self.slot(slot)?;
+        if s.cap.is_none() || s.zombie {
+            return Err(Error::EmptySlot);
+        }
+        self.end_revoke(slot)
     }
 
     /// Make `dsts.len()` new objects of `kind` from the untyped object named
@@ -229,12 +266,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if ucap.kind != Kind::Untyped {
             return Err(Error::WrongKind);
         }
-        if !ucap.rights.contains(Rights::WRITE) {
+        // Making objects is the owner's business: whoever can make them
+        // can also take them back, and stops the other holders meanwhile.
+        if !ucap.rights.contains(Rights::WRITE.union(Rights::REVOKE)) {
             return Err(Error::NoRights);
         }
         if self.blocked(ucap.obj)? {
             return Err(Error::RevokeInProgress);
         }
+        let depth = us
+            .depth
+            .checked_add(1)
+            .filter(|d| *d <= MAX_DEPTH)
+            .ok_or(Error::TooDeep)?;
         let count = dsts.len();
         if count == 0 || count > MAX_RETYPE {
             return Err(Error::BadArgument);
@@ -246,6 +290,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             None if size_bits >= MIN_UNTYPED_BITS && size_bits < uo.bits => size_bits,
             None => return Err(Error::BadArgument),
         };
+        // The placement arithmetic below is proved for objects no larger
+        // than the untyped object; larger ones are refused here.
+        if bits > uo.bits {
+            return Err(Error::NoMemory);
+        }
 
         // Where the new objects go: the first position at or after
         // everything already handed out that is a multiple of their size.
@@ -278,6 +327,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.validate(*d)?;
             if self.slot(*d)?.cap.is_some() {
                 return Err(Error::OccupiedSlot);
+            }
+            if self.blocked(d.cnode)? {
+                return Err(Error::RevokeInProgress);
             }
             if dsts.iter().take(i).any(|earlier| earlier == d) {
                 return Err(Error::BadArgument);
@@ -321,6 +373,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 badge: 0,
             });
             slot.born = born;
+            slot.depth = depth;
             self.link_first_child(untyped, *d)?;
             base = base.checked_add(size).ok_or(Error::Internal)?;
         }

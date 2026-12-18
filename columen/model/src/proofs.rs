@@ -81,6 +81,60 @@ fn three_operations_keep_the_invariants() {
     kani::cover!(third == Err(Error::RevokeInProgress));
 }
 
+/// Two revokes, one beneath the other, with their steps in any order and
+/// either of them given up at any point (review finding C2-1). Whatever
+/// happens: the invariants hold, nothing changes place, and when the lower
+/// revoke reports completion nothing derived from its capability is left.
+/// Not yet run.
+#[kani::proof]
+#[kani::unwind(14)]
+fn nested_revokes_in_any_order() {
+    type T = State<3, 7>;
+    let Ok(mut s) = T::boot(13) else {
+        panic!("boot failed");
+    };
+    let at = |index: u16| SlotRef {
+        cnode: T::ROOT_CNODE,
+        index,
+    };
+    // A in slot 2; T copied from A; D and E copied from T.
+    let built = s
+        .retype(T::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[at(2)])
+        .and_then(|()| s.copy(at(2), at(3), Rights::ALL))
+        .and_then(|()| s.copy(at(3), at(4), Rights::ALL))
+        .and_then(|()| s.copy(at(3), at(5), Rights::ALL));
+    assert!(built.is_ok());
+    let mut lower_done = false;
+    for _ in 0..6 {
+        match kani::any::<u8>() % 4 {
+            0 => {
+                let _ = s.revoke(at(2), 1);
+            }
+            1 => lower_done = s.revoke(at(3), 1) == Ok(Progress::Done),
+            2 => {
+                let _ = s.abort_revoke(at(2));
+            }
+            _ => {
+                let _ = s.abort_revoke(at(3));
+            }
+        }
+        assert!(s.check().is_ok());
+        // What is left hangs where it did.
+        for d in [at(4), at(5)] {
+            if let Ok(Some(_)) = s.cap(d) {
+                assert!(s.parent_of(d) == Ok(Some(at(3))));
+                assert!(s.cap(at(3)) != Ok(None));
+            }
+        }
+        if lower_done {
+            assert!(s.cap(at(4)) == Ok(None) && s.cap(at(5)) == Ok(None));
+        }
+    }
+    kani::cover!(lower_done);
+    kani::cover!(s.cap(at(3)) == Ok(None));
+    kani::cover!(s.is_revoking(at(2)) == Ok(true) && s.is_revoking(at(3)) == Ok(true));
+}
+
 /// The rights type itself: masks only narrow. This says nothing about the
 /// model's operations; the harness above does.
 #[kani::proof]

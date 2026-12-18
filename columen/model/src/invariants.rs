@@ -4,7 +4,7 @@
 //! when an operation was preempted. Tests run it after each call; checking
 //! builds of the kernel will run the same predicates on the real state.
 
-use crate::state::{Kind, Obj, ObjId, Rights, Slot, SlotRef, State};
+use crate::state::{Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH};
 
 /// The first invariant found broken.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,6 +30,9 @@ pub enum Violation {
     /// A capability is not younger than its parent, or a stamp is not in
     /// the past.
     Stamp(SlotRef),
+    /// A capability's depth bound is not greater than its parent's, or is
+    /// past the limit.
+    Depth(SlotRef),
     /// A revoke mark is wrong: on a zombie, without the right to revoke, or
     /// the mark and its stamp disagree.
     RevokeMark(SlotRef),
@@ -206,6 +209,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if s.born >= self.clock || s.mark >= self.clock {
                 return Err(Violation::Stamp(r));
             }
+            if s.depth > MAX_DEPTH {
+                return Err(Violation::Depth(r));
+            }
             // A zombie is the one capability of a CNode being destroyed, and
             // a leaf; and such a CNode's capability is a zombie.
             let is_root_cap = target.dying && target.zombie_slot == Some(r);
@@ -213,9 +219,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 return Err(Violation::Zombie(r));
             }
             if s.revoking != (s.mark != 0)
-                || (s.revoking
-                    && (s.zombie
-                        || !(cap.rights.contains(Rights::REVOKE) || cap.kind == Kind::Untyped)))
+                || (s.revoking && (s.zombie || !cap.rights.contains(Rights::REVOKE)))
             {
                 return Err(Violation::RevokeMark(r));
             }
@@ -285,20 +289,24 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 // its parent, or an object made from the untyped object its
                 // parent names. Made directly from it: an object must sit
                 // under a capability to its own untyped, or revoking that
-                // untyped would miss it. Two things on their way out may sit
-                // further up: a zombie, and what a revoke in progress has
-                // pulled up beneath the capability it is revoking.
+                // untyped would miss it. Only a zombie, on its way out, may
+                // sit further up.
                 let narrowed = cap.obj == pc.obj
                     && cap.rights.subset_of(pc.rights)
                     && (pc.badge == 0 || pc.badge == cap.badge);
                 let direct = target.parent == Some(pc.obj);
-                let doomed = (s.zombie || ps.revoking) && self.made_from(cap.obj, pc.obj);
+                let doomed = s.zombie && self.made_from(cap.obj, pc.obj);
                 let carved = cap.obj != pc.obj && pc.kind == Kind::Untyped && (direct || doomed);
                 if !narrowed && !carved {
                     return Err(Violation::BadDerivation(r));
                 }
                 if s.born <= ps.born {
                     return Err(Violation::Stamp(r));
+                }
+                // The depth bound really bounds: it grows down the tree and
+                // never passes the limit, so no walk down is longer.
+                if s.depth <= ps.depth {
+                    return Err(Violation::Depth(r));
                 }
             }
             // The whole chain of ancestors must end.
@@ -383,7 +391,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     .checked_add(csize)
                     .ok_or(Violation::OutOfBounds(cid))?;
                 let aligned = csize.checked_sub(1).is_some_and(|m| c.base & m == 0);
-                if c.base < u.base || cend > used_end || !aligned || c.bits > u.bits {
+                // A child untyped is strictly smaller, which is what bounds
+                // the walk up the untyped parents in `blocked`.
+                let nested_ok = c.kind != Some(Kind::Untyped) || c.bits < u.bits;
+                if c.base < u.base || cend > used_end || !aligned || c.bits > u.bits || !nested_ok {
                     return Err(Violation::OutOfBounds(cid));
                 }
             }
@@ -773,7 +784,9 @@ mod tests {
     #[test]
     fn a_capability_made_during_a_revoke_is_caught() {
         let mut s = sample();
-        assert_eq!(s.revoke(root(2), 0), Ok(Progress::Preempted));
+        s.copy(root(2), root(5), Rights::READ).unwrap();
+        // One step: the newer copy goes, the mark stays up.
+        assert_eq!(s.revoke(root(2), 1), Ok(Progress::Preempted));
         s.check().unwrap();
         // Pretend the copy in slot 3 was made after the revoke began.
         s.slots[0][3].born = s.clock;
@@ -790,6 +803,13 @@ mod tests {
         s.clock += 1;
         s.objs[2].revokes = 1;
         assert_eq!(s.check(), Err(Violation::RevokeMark(root(3))));
+    }
+
+    #[test]
+    fn a_depth_bound_that_does_not_grow_is_caught() {
+        let mut s = sample();
+        s.slots[0][3].depth = s.slots[0][2].depth;
+        assert_eq!(s.check(), Err(Violation::Depth(root(3))));
     }
 
     #[test]

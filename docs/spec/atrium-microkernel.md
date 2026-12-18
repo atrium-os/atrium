@@ -125,27 +125,57 @@ normative statement of them; the kernel is checked against it
 - **`Delete`** removes one capability. Copies made from it pass to its parent, in one
   step. If it was the last capability to its object, the object is destroyed.
 - **An untyped capability takes with it what was made through it.** Deleting an untyped
-  capability deletes its descendants, as a revoke does. So an object always hangs under
-  a capability to the untyped object it was made from, and revoking that capability
-  finds it. (Before, the objects passed to the capability above, where a revoke of
-  their own untyped missed them. Review finding C1-3b.)
-- **`Revoke`** deletes every descendant of a capability and needs the **Revoke right**.
-  From the moment it begins until it ends, **nothing can be derived, by anyone, from the
-  object or from anything made from that object's memory**: `Copy`, `Mint` and `Retype`
-  return `RevokeInProgress`. The kernel keeps a count of revokes in progress on each
-  object and checks the object and the untyped objects it was made from, at most 36 of
-  them. So what a revoke has to remove can only shrink, and it finishes in a number of
-  steps bounded by what existed when it began, whatever other threads do. (Review
-  finding C1-1: a cell being reclaimed could keep its own reclaim from finishing.)
-  The slot stays marked while the revoke runs; if the slot is itself removed before the
-  end, its remaining descendants are deleted with it. Revokes may run above and below
-  each other, and one left unfinished lower down never stops one from above.
-- **Why revoke is a right.** A revoke stops every holder of the object deriving from it
-  while it runs. A server that hands a client an endpoint capability leaves the Revoke
-  right out, and the client can then delete its own capability but cannot freeze the
-  server's. Untyped capabilities are different: any holder that deletes one with objects
-  beneath it stops the others for as long as it takes. **Do not share one untyped
-  object between parties that do not trust each other; retype a child untyped for each.**
+  capability that could make objects deletes its descendants, as a revoke does. So an
+  object always hangs under a capability to the untyped object it was made from, and
+  revoking that capability finds it. (Before, the objects passed to the capability
+  above, where a revoke of their own untyped missed them. Review finding C1-3b.)
+- **`Revoke`** deletes every descendant of a capability. Three rules make it safe:
+  - *Leaves first, and nothing moves.* A step removes one descendant that has nothing
+    beneath it. A capability never goes before what was derived from it, and whatever
+    is left if the revoke stops early hangs exactly where it did. So a holder further
+    down can always revoke exactly what it delegated, whatever happens above it.
+    (Review finding C2-1: the first fix pulled capabilities up as it went, and a revoke
+    lower down could then report completion while one of its capabilities lived on.)
+  - *The work only shrinks.* From the moment a revoke begins until it ends, nothing can
+    be derived, by anyone, from the object or from anything made from that object's
+    memory, and nothing can be put into a CNode made from that memory: `Copy`, `Mint`,
+    `Retype` and `Move` return `RevokeInProgress`. The kernel keeps a count of revokes
+    in progress on each object and checks the object and the untyped objects it was
+    made from, at most 36 of them. (Review findings C1-1 and C2-3: a cell being
+    reclaimed could keep its own reclaim from finishing.)
+  - *Bounded depth.* To find the next leaf the kernel walks down from the revoked
+    capability. A capability can therefore be at most **64 derivations** from the top
+    of its tree; a deeper `Copy`, `Mint` or `Retype` returns `TooDeep`. The count is an
+    upper bound kept in the capability: it is one more than the source's, and it is not
+    lowered when capabilities in between are deleted, which is what keeps `Delete`
+    constant-time. `Move` does not add to it. So a capability handed on by copying and
+    deleting the original, 64 times over, has to be fetched fresh from its origin; hand
+    such things on with `Move`.
+- **Stopping the other holders is the owner's right.** A revoke stops every holder of
+  the object deriving from it while it runs. So:
+  - `Revoke` needs the **Revoke right**, and so does `Retype` (whoever can make objects
+    from memory can take them back). An untyped capability without the right can only
+    be copied and deleted, and nothing ever hangs beneath it that a delete would have
+    to take along.
+  - `Mint` never passes the Revoke right on: a badged capability is one handed to
+    someone else. `Copy` passes it only if the mask asks; the ABI's default mask does
+    not.
+  - The mark costs a step before it goes up, so there is no free way to raise it.
+  - **A revoke is given up when its thread is suspended or destroyed.** What it deleted
+    stays deleted, the rest is untouched, and the other holders carry on. A thread that
+    is only preempted or waiting for its budget keeps its revoke; otherwise the cell
+    being reclaimed could undo the work between the revoker's steps.
+  - Deleting a capability that is being revoked ends that revoke and passes what is
+    left to its parent. (If it finished the revoke instead, a cell could mark a
+    capability with a million copies beneath it, hand it to a victim, and make the
+    victim's delete pay for them.)
+  (Review finding C2-2: with the first fix, a client could stop a server minting, and a
+  holder of an untyped copy could stop the owner, both for nothing.)
+  What is left: holders who were each given the Revoke right on the same object are
+  co-owners and can hold each other up for as long as their revoking thread is neither
+  finished nor stopped. **Do not give two parties that do not trust each other the
+  Revoke right on one object; retype a child untyped for each.** Whoever holds a
+  capability above can always end it by revoking or deleting from there.
 - **One count per object.** Each object records how many capabilities name it, so the
   kernel knows when the last one goes. Revision 2 said "no reference counts"; that is
   corrected. The count is bounded by the number of slots and is checked by the
@@ -165,18 +195,25 @@ normative statement of them; the kernel is checked against it
 
 Limits, stated so nobody assumes otherwise:
 
+- **How long a revoke takes.** Its steps are bounded by what is tied to the revoked
+  capability: its descendants, the CNodes made from the revoked memory with everything
+  in them, and every object whose only capabilities are stored there. Nothing derived
+  from the revoked object can be added, and nothing can be put into those CNodes. But a
+  holder can still add to an object of its *own* that it had already tied to them (a
+  CNode made from other memory whose only capability sits in a doomed CNode), up to the
+  memory it owns. That work destroys the holder's own objects and is finite. A manager
+  that wants a hard bound stops the cell's threads before it revokes (review finding
+  C2-3).
 - A revoke reclaims what was made through the revoked capability and its descendants,
   not what was made through a *sibling* copy of it. To be sure of reclaiming an untyped
   object, revoke the capability the copies were made from. The memory manager keeps that
   one (review finding C1-4).
-- A revoke that is preempted and never resumed keeps derivation from its object stopped.
-  The kernel restarts a preempted call by itself, so this needs a thread that is
-  stopped for good in the middle; **destroying a thread must finish its revoke** (to
-  be modelled with threads). Anyone holding a capability above can always revoke or
-  delete from there.
+- A destruction whose deleter stops stays unfinished: the zombie keeps its slot and
+  the objects named from inside the CNode stay alive. It cannot be given up the way a
+  revoke can. Whoever holds a capability above finishes it by revoking (review finding
+  C2-8).
 - A cell that revokes or deletes the capabilities it reaches its own CSpace through can
-  leave a destruction unfinished that it can no longer name. It stays in the tree, and
-  the holder of any capability above finishes it by revoking.
+  leave a destruction unfinished that it can no longer name. Same remedy.
 - CNodes that hold each other's only capabilities and are reachable from nowhere are
   not collected; they go when the untyped they were made from is revoked.
 

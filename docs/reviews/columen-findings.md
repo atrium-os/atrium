@@ -38,7 +38,7 @@ Reviewer's full text: project files `reviews/columen/2026-12-18-baseline-spec-re
 | F3 | med | the spec said "no reference counts" but the kernel must know when the last capability to an object goes | **fixed** as a per-object capability count, checked by the invariants; spec corrected |
 | F4 | low | the invariant check wrongly rejected an object that fills its untyped exactly | **fixed** (found by the random tests; test `an_object_may_fill_its_untyped_exactly`) |
 | F5 | med, raised to high by C1-1 | a revoke can be kept from finishing by another thread deriving from the descendants while it runs | **fixed**, see C1-1 |
-| F6 | low | a preempted revoke that is never resumed leaves its slot marked, and since C1-1's fix that stops all derivation from the object | **open**: destroying a thread must finish its revoke; to be modelled with threads. A holder above can always revoke or delete (test `an_unfinished_revoke_lower_down_does_not_stop_one_from_above`) |
+| F6 | low, raised to high by C2-2 | a preempted revoke that is never resumed leaves its slot marked, and since C1-1's fix that stops all derivation from the object | **fixed**, see C2-2: the kernel gives a revoke up when its thread is suspended or destroyed (`abort_revoke`) |
 | F7 | low | the model's `retype` searches the object table, which is not constant-time | **not a kernel issue**: the table is a model abstraction; the kernel creates objects in place |
 
 ## From the review of change set 1 (3c5430a..fb7563b), 2026-12-18
@@ -48,7 +48,7 @@ and `cs1-probe.rs`.
 
 | id | sev | finding | status |
 |---|---|---|---|
-| C1-1 | high | a cell being reclaimed can keep the revoke from finishing by retyping from its own untyped between the revoker's steps | **fixed** in the model. A count of revokes in progress on each object; `copy`, `mint` and `retype` refuse while the object, or an untyped object it was made from, has one. Starting a revoke needs the new Revoke right, because it stops the other holders. Tests `a_revoke_cannot_be_outrun_by_the_cell_being_reclaimed`, `a_revoke_finishes_whatever_others_do` (a step bound under random interference), invariant `DerivedDuringRevoke`. Kernel spec §3.3 |
+| C1-1 | high | a cell being reclaimed can keep the revoke from finishing by retyping from its own untyped between the revoker's steps | **fixed** in the model, reworked after C2-1 and C2-2. A count of revokes in progress on each object; `copy`, `mint` and `retype` refuse while the object, or an untyped object it was made from, has one, and nothing can be put into a CNode made from it. Tests `a_revoke_cannot_be_outrun_by_the_cell_being_reclaimed`, `nothing_is_put_into_a_cnode_under_revoke`, `a_revoke_finishes_whatever_others_do`, invariant `DerivedDuringRevoke`. Kernel spec §3.3 |
 | C1-2 | high | one kernel-wide destruction queue: whoever calls next pays for another cell's delete | **fixed** in the model. No queue. The last capability to a CNode stays in its slot as a zombie; only its deleter, or a revoke above, does the work. `copy`, `mint`, `move` and `retype` take no budget at all. Tests `an_unfinished_delete_costs_nobody_else`, `whoever_revokes_above_an_unfinished_delete_finishes_it`, `cnodes_that_hold_each_other_are_destroyed_together`, `a_destruction_takes_over_one_it_finds_inside`, `taking_over_a_destruction_releases_what_it_had_set_aside`, `an_abandoned_destruction_is_still_reclaimed_from_above`. Not done: a per-CNode occupancy count to skip empty slots (the cost is the deleter's own) |
 | C1-3a | med | revocation completeness was not an invariant | **fixed**: ghost creation stamps and a stamp on the revoke mark; invariant "no capability to the object, or to anything made from its memory, is younger than the mark" |
 | C1-3b | med | the carve rule accepted an object hanging under a capability to an outer untyped, where revoking its own untyped misses it | **fixed** by changing the rule, not only the check: deleting an untyped capability now deletes what was made through it. Invariant requires the immediate untyped, except for capabilities already on their way out (zombies, and what a running revoke has pulled up). Tests `deleting_an_untyped_capability_deletes_what_was_made_through_it`, `an_object_under_the_wrong_untyped_is_caught` |
@@ -75,4 +75,30 @@ parents; an own zombie dropped from the tree; an untyped delete passing children
 revoke without the right; a wrong link when passing children up; a set-aside CNode
 leaked; a zombie left usable; `move` forgetting the last child). The tests caught all
 ten. Two were missed at first and got tests.
+
+## From the review of change set 2 (fb7563b..ffd80af), 2026-12-18
+
+Reviewer's full text and probes: project files `reviews/columen/2026-12-18-cs2-review.md`
+and `cs2-probe.rs`. The reviewer found no fault in the destruction code (zombies,
+adoption, husk) and confirmed the CS1 attacks no longer work. The fix for C1-1 had two
+new faults of its own.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C2-1 | high | a revoke higher up pulled capabilities up beneath itself; a revoke lower down then returned Done while a capability it had delegated survived and still worked. The test oracle had an exemption that hid it | **fixed** by taking the cause away. A revoke removes leaves first and moves nothing; it finds the next leaf by walking down, which is bounded because a capability can be at most 64 derivations deep (`MAX_DEPTH`, new error `TooDeep`). The oracle's exemption is gone, and it now checks that every capability hangs under the nearest surviving capability it came from, exactly. Tests `a_revoke_that_stops_early_leaves_the_rest_where_it_was`, `a_chain_of_derivations_has_a_limit`, Kani harness `nested_revokes_in_any_order` (not run). Cost: the depth limit, see kernel spec §3.3 |
+| C2-2 | high | an unfinished revoke stopped derivation for every holder at no cost: (a) deleting an untyped copy raised the mark without the right; (b) clients' capabilities kept the right by default and the mark went up before the first step was paid; (c) a cell can stop its own thread in mid-revoke | **fixed**. (a) `Retype` needs the Revoke right, so nothing can hang beneath an untyped capability that lacks it, and deleting such a capability raises no mark. (b) `Mint` never passes the right on, and a step is paid before the mark goes up. (c) `abort_revoke`: the kernel gives a revoke up when its thread is suspended or destroyed; safe because nothing was moved. Deleting a marked capability ends its revoke and passes the rest up. Tests `a_client_cannot_stop_the_server_minting`, `an_untyped_capability_without_the_owners_right_cannot_stop_anyone`, `a_stopped_revoke_is_given_up_and_the_others_carry_on`, `deleting_a_capability_ends_its_revoke_and_passes_the_rest_up`. **Not taken:** giving a revoke up when the thread runs out of budget, because then the cell being reclaimed gets its turn between the revoker's steps and C1-1 is back. **Left, stated in the spec:** parties who were each given the Revoke right on one object can hold each other up while their thread is alive; a holder above can always end it. The thread side of `abort_revoke` is modelled with threads: **open** |
+| C2-3 | med | the work of a revoke could grow after it began: a holder moved an outside untyped capability into a CNode that was going to be destroyed | **fixed** for what the reviewer showed: `copy`, `mint`, `move` and `retype` refuse a destination in a CNode made from memory under revoke. The claim is corrected in the spec: a holder can still add to its *own* objects that it had tied to the doomed CNodes beforehand, up to the memory it owns. A test that asserts the bound in terms of the revoked memory needs a closure oracle: **open**; the existing test only shows termination |
+| C2-4 | med | the Verus proof covers `place` only, and the ledger said a little more | **fixed in part**: `retype` now refuses objects larger than the untyped before the arithmetic, so the model only uses it inside the proof's precondition; the ledger says what the overlap claim leans on and that the watermark reset is not proved; the assumption counter also counts `assume_specification` and `verifier::external*` and `trusted`. A side-by-side test of `place` and the model's copy: **open** until `columen-core` is in Verus |
+| C2-5 | med | copies kept the Revoke right by default | **fixed**: see C2-2 (b); `Rights::SHARED` is the default mask for the ABI |
+| C2-6 | low | Kani still unrun; the harness is too small to reach adoption with a husk | **open**. A harness for nested revokes is written; one for nested destruction is still to write. None run |
+| C2-7 | low | `blocked` relies on a child untyped being strictly smaller than its parent, which was not an invariant | **fixed**: now checked in `check_memory` |
+| C2-8 | low | a zombie stays for ever if its deleter stops | **documented** (kernel spec §3.3 limits); a revoke from above finishes it. No abort is possible for a destruction |
+
+Mutation check of this change set: sixteen faults planted one at a time (derivation
+ignoring a revoke on the source, or a doomed destination, in `copy`, `move` and `retype`;
+`retype` without the owner's right; `mint` keeping the right; the mark raised before it
+is paid for; the depth not counted, or not limited; an abort that does nothing; an
+untyped delete passing children up; revoke without the right; the block not following
+untyped parents; an own zombie dropped from the tree; a set-aside CNode leaked). The case
+tests caught all sixteen.
 

@@ -20,17 +20,25 @@
 //!   children point at the parent. That makes `move`, and handing all of a
 //!   slot's children to its parent, constant-time whatever the number of
 //!   children.
-//! - **Revocation is complete and cannot be outrun.** From the moment a
-//!   revoke begins on a capability, nothing can be derived from its object,
-//!   or from anything made from that object's memory, until the revoke
-//!   ends. So what there is to remove only shrinks. If the slot is removed
-//!   for any reason first, its descendants are deleted with it. Starting a
-//!   revoke needs [`Rights::REVOKE`], because it stops the other holders of
-//!   the object deriving from it while it runs.
+//! - **Revocation is complete, cannot be outrun, and moves nothing.** A
+//!   revoke removes leaves first. So a capability never goes before what
+//!   was derived from it, and whatever is left when a revoke stops early
+//!   hangs exactly where it did. While a revoke runs, nothing can be
+//!   derived from its object, or from anything made from that object's
+//!   memory, and nothing can be put into a CNode made from it; so the work
+//!   only shrinks. To find the next leaf in bounded time, a capability can
+//!   be at most [`MAX_DEPTH`] derivations from the top of its tree.
+//! - **Stopping the other holders is the owner's right.** A revoke needs
+//!   [`Rights::REVOKE`], and so does making objects from untyped memory.
+//!   `mint` never passes the right on. The mark costs a step before it goes
+//!   up, and the kernel gives a revoke up ([`State::abort_revoke`]) when its
+//!   thread is suspended or destroyed.
 //! - **What is made from untyped memory goes with the capability it was
-//!   made through.** Deleting an untyped capability deletes what was
-//!   derived from it, like a revoke. An object therefore always hangs under
-//!   a capability to its own untyped object, where a revoke finds it.
+//!   made through.** Deleting an untyped capability that could make objects
+//!   deletes what was derived from it, like a revoke. An object therefore
+//!   always hangs under a capability to its own untyped object, where a
+//!   revoke finds it. Deleting any other capability passes its copies to
+//!   its parent, in one step.
 //! - **Whoever destroys pays.** The last capability to a CNode, once
 //!   deleted, stays in its slot as a *zombie* until the CNode has been
 //!   emptied. That work is done by whoever deletes that slot or revokes
@@ -50,7 +58,7 @@ mod tree;
 pub use invariants::Violation;
 pub use state::{
     Cap, Error, Kind, ObjId, Progress, Rights, SlotRef, State, CNODE_BITS, ENDPOINT_BITS,
-    FRAME_BITS, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, NOTIFICATION_BITS,
+    FRAME_BITS, MAX_DEPTH, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, NOTIFICATION_BITS,
 };
 
 #[cfg(kani)]

@@ -102,6 +102,8 @@ enum Op {
     Move(SlotRef, SlotRef),
     Delete(SlotRef),
     Revoke(SlotRef),
+    /// The kernel gives up a revoke whose thread was stopped.
+    Abort(SlotRef),
 }
 
 fn random_op(s: &S, rng: &mut Rng) -> Op {
@@ -157,8 +159,18 @@ fn random_op(s: &S, rng: &mut Rng) -> Op {
             Op::Mint(from, any_slot(s, rng), rights, badge)
         }
         74..=83 => Op::Move(source(s, rng), any_slot(s, rng)),
-        84..=94 => Op::Delete(source(s, rng)),
-        _ => Op::Revoke(source(s, rng)),
+        84..=93 => Op::Delete(source(s, rng)),
+        94..=98 => Op::Revoke(source(s, rng)),
+        _ => {
+            let marked: Vec<SlotRef> = all_slots()
+                .filter(|r| s.is_revoking(*r) == Ok(true))
+                .collect();
+            if marked.is_empty() {
+                Op::Abort(source(s, rng))
+            } else {
+                Op::Abort(rng.pick(&marked))
+            }
+        }
     }
 }
 
@@ -170,6 +182,7 @@ fn label(op: Op) -> usize {
         Op::Move(..) => 3,
         Op::Delete(..) => 4,
         Op::Revoke(..) => 5,
+        Op::Abort(..) => 6,
     }
 }
 
@@ -190,6 +203,8 @@ struct Ghost {
     revoking: HashSet<u64>,
     /// How many derivations the model refused because of a revoke.
     refused: u64,
+    /// How many revokes in progress were given up.
+    given_up: u64,
 }
 
 impl Ghost {
@@ -199,6 +214,7 @@ impl Ghost {
             at: HashMap::new(),
             revoking: HashSet::new(),
             refused: 0,
+            given_up: 0,
         };
         g.create(S::ROOT_CNODE_SLOT, None);
         g.create(S::BOOT_UNTYPED_SLOT, None);
@@ -227,14 +243,12 @@ impl Ghost {
         self.at.get(&r).map(|l| l.id)
     }
 
-    /// Usable capabilities derived from `id` that no revoke in progress is
-    /// about to take away.
+    /// Usable capabilities derived from `id`. No exemptions: after a
+    /// revoke there are none, whatever else is going on (finding C2-1).
     fn survivors(&self, s: &S, id: u64) -> Vec<SlotRef> {
         self.at
             .iter()
-            .filter(|(r, line)| {
-                line.ancestors.contains(&id) && usable(s, **r) && s.is_blocked(**r) == Ok(false)
-            })
+            .filter(|(r, line)| line.ancestors.contains(&id) && usable(s, **r))
             .map(|(r, _)| *r)
             .collect()
     }
@@ -277,14 +291,29 @@ impl Ghost {
                 }
                 done(r)
             }
+            Op::Abort(a) => {
+                if s.is_revoking(a) == Ok(true) {
+                    self.given_up += 1;
+                }
+                let r = s.abort_revoke(a);
+                if r.is_ok() {
+                    if let Some(id) = self.id(a) {
+                        self.revoking.remove(&id);
+                    }
+                }
+                done(r)
+            }
             Op::Delete(a) => {
                 let before = self.id(a);
-                let takes_descendants = matches!(s.cap(a), Ok(Some(c)) if c.kind == Kind::Untyped)
-                    || s.is_revoking(a) == Ok(true);
+                // An untyped capability that could make objects takes what
+                // was made through it along.
+                let takes_descendants = matches!(s.cap(a), Ok(Some(c))
+                    if c.kind == Kind::Untyped && c.rights.contains(Rights::REVOKE));
                 let r = s.delete(a, budget);
                 if r == Ok(Progress::Done) {
                     assert!(!s.holds(a), "{a:?} deleted but still there");
                     if let (Some(id), true) = (before, takes_descendants) {
+                        self.revoking.remove(&id);
                         let left = self.survivors(s, id);
                         assert!(left.is_empty(), "{left:?} survived the delete of {a:?}");
                     }
@@ -329,38 +358,31 @@ impl Ghost {
                 self.revoking.insert(line.id);
             }
         }
-        // A capability under revoke that is gone took its descendants along.
-        let gone: Vec<u64> = self
-            .revoking
-            .iter()
-            .filter(|id| !ids.contains_key(id))
-            .copied()
-            .collect();
-        for id in gone {
-            let left = self.survivors(s, id);
-            assert!(left.is_empty(), "{left:?} outlived a revoked capability");
-            self.revoking.remove(&id);
-        }
-        // The model's tree against the record: a capability's parent is one
-        // of the capabilities it was derived from, and it has a parent as
-        // long as one of them is left. (A zombie may have been set aside.)
+        // A revoke that is no longer marked is over: finished, given up, or
+        // its capability is gone.
+        self.revoking.retain(|id| {
+            ids.get(id)
+                .is_some_and(|r| s.is_revoking(*r) != Ok(false) && s.holds(*r))
+        });
+        // The model's tree against the record, exactly: a capability hangs
+        // under the nearest capability it was derived from that still
+        // exists. Nothing ever changes place. (Only a zombie, which no
+        // longer is a capability anyone can use, may have been set aside.)
         for (r, line) in &self.at {
-            match s.parent_of(*r).unwrap() {
-                Some(p) => {
-                    let pid = self.at.get(&p).map(|l| l.id).unwrap();
-                    assert!(
-                        line.ancestors.contains(&pid),
-                        "{r:?} hangs under {p:?}, which it was not derived from"
-                    );
-                }
-                None => {
-                    let orphaned = line.ancestors.iter().any(|a| ids.contains_key(a));
-                    assert!(
-                        !orphaned || s.is_zombie(*r) == Ok(true),
-                        "{r:?} lost its place under a capability that still exists"
-                    );
-                }
+            if s.is_zombie(*r) == Ok(true) {
+                continue;
             }
+            let nearest = line
+                .ancestors
+                .iter()
+                .rev()
+                .find_map(|a| ids.get(a))
+                .copied();
+            assert_eq!(
+                s.parent_of(*r).unwrap(),
+                nearest,
+                "{r:?} does not hang under the nearest capability it came from"
+            );
         }
     }
 }
@@ -384,10 +406,11 @@ fn live_objects(s: &S) -> usize {
 /// be driven to completion.
 #[test]
 fn random_sequences_keep_every_invariant() {
-    let mut done = [0u64; 6];
+    let mut done = [0u64; 7];
     let mut preempted = 0u64;
     let mut reboots = 0u64;
     let mut refused = 0u64;
+    let mut given_up = 0u64;
     let mut zombies_seen = 0u64;
     let mut barren_restarts = 0u64;
     for seed in 1..=8u64 {
@@ -405,6 +428,7 @@ fn random_sequences_keep_every_invariant() {
                 }
                 if s.is_quiescent() && (live_objects(&s) == 0 || rng.below(50) == 0) {
                     refused += ghost.refused;
+                    given_up += ghost.given_up;
                     s = S::boot(20).unwrap();
                     ghost = Ghost::boot();
                     reboots += 1;
@@ -416,6 +440,7 @@ fn random_sequences_keep_every_invariant() {
                 !all_slots().any(|r| matches!(s.cap(r), Ok(Some(c)) if c.kind == Kind::Untyped));
             if barren && rng.below(10) == 0 {
                 refused += ghost.refused;
+                given_up += ghost.given_up;
                 s = S::boot(20).unwrap();
                 ghost = Ghost::boot();
                 barren_restarts += 1;
@@ -438,7 +463,7 @@ fn random_sequences_keep_every_invariant() {
                     // a time; otherwise let other operations cut in. A
                     // revoke is rarely abandoned: while one is left hanging
                     // on the boot untyped nothing at all can be derived.
-                    let abandon = if matches!(op, Op::Revoke(_)) { 8 } else { 2 };
+                    let abandon = if matches!(op, Op::Revoke(_)) { 4 } else { 2 };
                     if rng.below(abandon) != 0 {
                         let mut finished = false;
                         for _ in 0..100_000 {
@@ -457,6 +482,7 @@ fn random_sequences_keep_every_invariant() {
             }
         }
         refused += ghost.refused;
+        given_up += ghost.given_up;
     }
     // The run means nothing unless every operation actually happened.
     for (i, n) in done.iter().enumerate() {
@@ -466,6 +492,7 @@ fn random_sequences_keep_every_invariant() {
     assert!(reboots > 0, "the root CNode was never destroyed");
     assert!(barren_restarts > 0, "the last untyped was never deleted");
     assert!(refused > 50, "only {refused} derivations met a revoke");
+    assert!(given_up > 20, "only {given_up} revokes were given up");
     assert!(
         zombies_seen > 200,
         "only {zombies_seen} steps with a zombie"
@@ -526,7 +553,12 @@ fn a_revoke_finishes_whatever_others_do() {
                 );
                 // The others: anything at all, with any budget.
                 for _ in 0..rng.below(4) {
-                    let hostile = random_op(&s, &mut rng);
+                    // (Not giving up the revoke: only the kernel does that,
+                    // when the revoker's own thread is stopped.)
+                    let hostile = match random_op(&s, &mut rng) {
+                        Op::Abort(a) => Op::Delete(a),
+                        other => other,
+                    };
                     let budget = rng.pick(&[0, 1, 2, 5, BIG]);
                     let r = ghost.apply(&mut s, hostile, budget);
                     assert_ne!(r, Err(Error::Internal));

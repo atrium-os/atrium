@@ -69,10 +69,10 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/out.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 56 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 63 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
-    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 56 exist}"
+    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 63 exist}"
 fi
 
 # The safety rules are lints in the workspace manifest; make sure nobody
@@ -87,7 +87,7 @@ fi
 
 # Proof assumptions are counted against the ledger, so one cannot slip in.
 ledger=$(sed -n 's/^\*\*Count: \([0-9][0-9]*\)\*\*.*/\1/p' "$ROOT/columen/TRUSTED.md" | head -1)
-found=$(grep -rhoE --include='*.rs' '\b(assume|admit)\(|external_body' "$ROOT/columen/proofs" 2>/dev/null | wc -l | tr -d ' ')
+found=$(grep -rhoE --include='*.rs' '\b(assume|admit)\(|assume_specification|external_body|verifier::(external|trusted)' "$ROOT/columen/proofs" 2>/dev/null | wc -l | tr -d ' ')
 check "proof assumptions match columen/TRUSTED.md" "${ledger:-missing}" "$found"
 
 if [ "$VERUS_ON" = 1 ]; then

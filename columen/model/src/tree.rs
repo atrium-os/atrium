@@ -20,7 +20,8 @@
 //! O(1) however deeply CNodes were nested.
 
 use crate::state::{
-    Budget, Cap, Error, Halt, Kind, Obj, ObjId, Slot, SlotRef, State, MAX_UNTYPED_BITS,
+    Budget, Cap, Error, Halt, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH,
+    MAX_UNTYPED_BITS,
 };
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -366,25 +367,34 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// One step of deleting the descendants of `node`, which must have a
-    /// child: pull that child's own children up to be children of `node`,
-    /// or remove the child if it has none. Everything stays a descendant of
-    /// `node` until it is removed. `chain` is the destruction this step is
-    /// part of, if any.
+    /// child: remove one descendant that has no children of its own.
+    ///
+    /// Leaves go first, so a capability is never removed before what was
+    /// derived from it, and nothing ever changes place: whatever is left if
+    /// the revoke stops early still hangs exactly where it did. The leaf is
+    /// found by walking down first children, at most [`MAX_DEPTH`] links.
+    /// `chain` is the destruction this step is part of, if any.
     fn revoke_step(&mut self, node: SlotRef, chain: Option<ObjId>) -> Result<(), Error> {
-        let child = self.slot(node)?.first_child.ok_or(Error::Internal)?;
-        let c = *self.slot(child)?;
-        if c.first_child.is_some() {
-            return self.hoist_children(child);
+        let mut child = self.slot(node)?.first_child.ok_or(Error::Internal)?;
+        let mut links = 0u16;
+        while let Some(deeper) = self.slot(child)?.first_child {
+            links = links.checked_add(1).ok_or(Error::Internal)?;
+            if links > MAX_DEPTH {
+                return Err(Error::Internal);
+            }
+            child = deeper;
         }
+        let c = *self.slot(child)?;
         if !c.zombie {
             return self.clear_leaf(child);
         }
         // The child is the root of a destruction.
         let other = c.cap.ok_or(Error::Internal)?.obj;
         match chain {
-            // Ours: it must stay to the end. It moves up beside `node`, so
-            // that it stays below everything above `node` and a revoke
-            // there can still find and finish this destruction.
+            // Ours: it must stay to the end, but `node` has to go. It moves
+            // out beside `node`, so that it stays below everything above
+            // `node` and a revoke there can still find and finish this
+            // destruction.
             Some(root) if root == other => {
                 self.unlink(child)?;
                 self.link_after(node, child)
@@ -398,11 +408,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
 
     /// One step towards emptying an occupied slot that is not a zombie.
     ///
-    /// Copies of the capability go to its parent. Two cases delete what is
-    /// beneath instead: a slot being revoked, because a revoke that has
-    /// started always completes; and an untyped capability, because the
-    /// objects made through it must never outlive it under some other
-    /// capability, where a revoke of their own untyped would miss them.
+    /// Copies of the capability go to its parent; a revoke in progress on
+    /// it is simply over. An untyped capability that could make objects
+    /// (it has the owner's right) is different: what is beneath it is
+    /// deleted, because objects made through it must never outlive it under
+    /// some other capability, where a revoke of their own untyped would
+    /// miss them. While that runs, the slot is marked as for a revoke.
     fn slot_step(&mut self, node: SlotRef, chain: Option<ObjId>) -> Result<(), Error> {
         let s = *self.slot(node)?;
         let cap = s.cap.ok_or(Error::Internal)?;
@@ -411,13 +422,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         if s.first_child.is_none() {
             self.clear_leaf(node)
-        } else if s.revoking {
+        } else if cap.kind == Kind::Untyped && cap.rights.contains(Rights::REVOKE) {
+            if !s.revoking {
+                self.begin_revoke(node)?;
+            }
             self.revoke_step(node, chain)
-        } else if cap.kind == Kind::Untyped {
-            self.begin_revoke(node)
         } else {
             // Both in one step, so that no capability is ever seen beside
-            // one it was copied from while that one still exists.
+            // one it was copied from while that one still exists. Clearing
+            // the slot ends any revoke on it.
             self.hoist_children(node)?;
             self.clear_leaf(node)
         }
@@ -447,11 +460,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         budget: &mut Budget,
     ) -> Result<(), Halt> {
         loop {
-            let s = self.slot(node)?;
+            let s = *self.slot(node)?;
             if s.cap.is_none() || s.zombie || s.first_child.is_none() {
                 return Ok(());
             }
+            // Pay for a step before the mark goes up: stopping everyone
+            // else's derivation is never free.
             budget.tick()?;
+            if !s.revoking {
+                self.begin_revoke(node)?;
+            }
             self.revoke_step(node, None)?;
         }
     }

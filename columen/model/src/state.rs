@@ -12,6 +12,11 @@ pub const FRAME_BITS: u8 = 12;
 pub const MIN_UNTYPED_BITS: u8 = 4;
 /// Largest untyped object the model represents.
 pub const MAX_UNTYPED_BITS: u8 = 40;
+/// Most derivation steps between a capability and the one at the top of
+/// its tree. A revoke deletes leaves first and finds the next leaf by
+/// walking down from the revoked capability, so this bounds the length of
+/// that walk, and with it the time of one step.
+pub const MAX_DEPTH: u16 = 64;
 /// Most objects one `retype` may create.
 pub const MAX_RETYPE: usize = 8;
 
@@ -75,12 +80,15 @@ impl Rights {
     pub const WRITE: Rights = Rights(2);
     /// May pass capabilities through the object.
     pub const GRANT: Rights = Rights(4);
-    /// May start a revoke of what was derived from the capability. A revoke
-    /// stops all derivation from the object while it runs, so this is the
-    /// right to do that to the other holders.
+    /// The owner's right. May revoke what was derived from the capability,
+    /// and, for untyped memory, make objects from it. A revoke stops all
+    /// derivation from the object while it runs, so this is also the right
+    /// to do that to the other holders. `mint` never passes it on.
     pub const REVOKE: Rights = Rights(8);
     /// Every right.
     pub const ALL: Rights = Rights(15);
+    /// Every right except [`Rights::REVOKE`]: what to hand to another party.
+    pub const SHARED: Rights = Rights(7);
 
     /// Rights from raw bits; bits outside [`Rights::ALL`] are dropped.
     pub const fn from_bits(bits: u8) -> Rights {
@@ -97,6 +105,10 @@ impl Rights {
     /// The rights present in either set.
     pub const fn union(self, other: Rights) -> Rights {
         Rights(self.0 | other.0)
+    }
+    /// The rights in `self` that are not in `other`.
+    pub const fn without(self, other: Rights) -> Rights {
+        Rights(self.0 & !other.0)
     }
     /// Whether every right in `self` is also in `other`.
     pub const fn subset_of(self, other: Rights) -> bool {
@@ -145,6 +157,10 @@ pub enum Error {
     /// A revoke is in progress on a capability to the object, or to an
     /// untyped object it was made from; nothing can be derived until it ends.
     RevokeInProgress,
+    /// The new capability would be more than [`MAX_DEPTH`] derivations
+    /// from the top of its tree. Derivations whose capabilities have since
+    /// been deleted still count; `move` does not add one.
+    TooDeep,
     /// The model found its own state inconsistent. Never returned when the
     /// invariants hold; the proofs exist to show this cannot be reached.
     Internal,
@@ -274,6 +290,11 @@ pub(crate) struct Slot {
     pub(crate) next_is_parent: bool,
     pub(crate) prev: Option<SlotRef>,
     pub(crate) prev_is_parent: bool,
+    /// An upper bound on the number of capabilities above this one in the
+    /// tree: one more than its source's when it was made. It is not lowered
+    /// when capabilities in between are deleted, which keeps every step
+    /// constant-time; a child's is always greater than its parent's.
+    pub(crate) depth: u16,
     /// A revoke of this slot has started and not finished.
     pub(crate) revoking: bool,
     /// The capability was the last one to a CNode, which is now being
@@ -296,6 +317,7 @@ impl Slot {
         next_is_parent: false,
         prev: None,
         prev_is_parent: false,
+        depth: 0,
         revoking: false,
         zombie: false,
         born: 0,

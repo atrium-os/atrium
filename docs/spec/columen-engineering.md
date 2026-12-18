@@ -186,7 +186,7 @@ sweeps list their crates explicitly and do not include Columen.
 
 | piece | spec | model | V1 | V2 | V3 | V4 | code | Vaahana | reviewed |
 |---|---|---|---|---|---|---|---|---|---|
-| capability space (objects, derivation tree, retype, copy, mint, move, delete, revoke) | kernel §3.3 | `columen-model` | done | done | harnesses written, **not yet run** (no Kani in the cloud session) | started: `proofs/untyped.rs` proves retype's placement arithmetic for all inputs (18 verified, 0 errors) | not started | n/a | reviewed 2026-12-18 (change set 1); its two High findings C1-1 and C1-2 fixed in model v2, which awaits review |
+| capability space (objects, derivation tree, retype, copy, mint, move, delete, revoke) | kernel §3.3 | `columen-model` | done | done | harnesses written, **not yet run** (no Kani in the cloud session) | started: `proofs/untyped.rs` proves retype's placement arithmetic for all inputs (18 verified, 0 errors) | not started | n/a | reviewed twice on 2026-12-18. Change set 2's two High findings (C2-1, C2-2) are fixed in model v3, which awaits review |
 | frames, mappings, sealing | needs H1, H2 answered | not started | | | | | | | |
 | IPC, reply objects, budgets | kernel §6 | not started | | | | | | | |
 | scheduling, locking, shootdown | kernel §5.4, §8; needs H4 | not started | | | | | | | |

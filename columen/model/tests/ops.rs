@@ -7,7 +7,7 @@
 )]
 
 use columen_model::{
-    Error, Kind, ObjId, Progress, Rights, SlotRef, State, ENDPOINT_BITS, FRAME_BITS,
+    Error, Kind, ObjId, Progress, Rights, SlotRef, State, ENDPOINT_BITS, FRAME_BITS, MAX_DEPTH,
 };
 
 type S = State<16, 8>;
@@ -177,13 +177,25 @@ fn an_object_may_fill_its_untyped_exactly() {
 }
 
 #[test]
-fn retype_needs_the_write_right() {
+fn retype_needs_the_write_right_and_the_owners_right() {
     let mut s = boot();
     done(s.copy(S::BOOT_UNTYPED_SLOT, root(2), Rights::READ));
     assert_eq!(
         s.retype(root(2), Kind::Endpoint, 0, &[root(3)]),
         Err(Error::NoRights)
     );
+    // And the owner's right: whoever makes objects can take them back.
+    done(s.copy(S::BOOT_UNTYPED_SLOT, root(4), Rights::SHARED));
+    assert_eq!(
+        s.retype(root(4), Kind::Endpoint, 0, &[root(3)]),
+        Err(Error::NoRights)
+    );
+    done(s.copy(
+        S::BOOT_UNTYPED_SLOT,
+        root(5),
+        Rights::WRITE.union(Rights::REVOKE),
+    ));
+    done(s.retype(root(5), Kind::Endpoint, 0, &[root(3)]));
     s.check().unwrap();
 }
 
@@ -487,9 +499,15 @@ fn a_revoke_cannot_be_outrun_by_the_cell_being_reclaimed() {
                 other => panic!("the cell derived during a revoke: {other:?}"),
             }
         }
-        // Moving is allowed: it adds nothing.
-        let _ = s.move_cap(slot(cell, 3), slot(cell, 5));
-        let _ = s.move_cap(slot(cell, 5), slot(cell, 3));
+        // Nor can it shuffle things inside a CNode that is going.
+        let moved = s.move_cap(slot(cell, 3), slot(cell, 5));
+        assert!(
+            matches!(
+                moved,
+                Err(Error::RevokeInProgress | Error::EmptySlot | Error::InvalidSlot)
+            ),
+            "{moved:?}"
+        );
         s.check().unwrap();
     }
     assert!(refused > 0);
@@ -649,12 +667,19 @@ fn every_operation_finishes_one_step_at_a_time() {
     // With no budget, an operation that has work to do reports it and does nothing.
     done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
     done(s.copy(root(2), root(3), Rights::ALL));
+    done(s.copy(root(2), root(4), Rights::ALL));
     let before = s.clone();
     assert_eq!(s.revoke(root(2), 0), Ok(Progress::Preempted));
-    assert!(s.cap(root(3)).unwrap().is_some());
+    assert_eq!(s, before, "not even a mark: stopping others is never free");
+    // One step removes one copy; the mark is up until the revoke ends.
+    assert_eq!(s.revoke(root(2), 1), Ok(Progress::Preempted));
     assert!(s.is_revoking(root(2)).unwrap());
+    assert!(s.cap(root(3)).unwrap().is_some());
+    assert_eq!(s.cap(root(4)), Ok(None));
     done(s.revoke(root(2), BIG));
-    assert_ne!(s, before);
+    assert!(!s.is_revoking(root(2)).unwrap());
+    // Revoking where there is nothing to revoke is done at once, unmarked.
+    done(s.revoke(root(2), 0));
 }
 
 #[test]
@@ -732,7 +757,11 @@ fn a_revoke_completes_even_if_it_destroys_its_own_slot() {
 }
 
 #[test]
-fn deleting_a_capability_under_revoke_deletes_what_is_left_beneath_it() {
+fn deleting_a_capability_ends_its_revoke_and_passes_the_rest_up() {
+    // Only untyped capabilities take their descendants with them. If
+    // removing a marked capability finished its revoke instead, a cell
+    // could mark a capability with a million copies beneath it, hand it to
+    // a victim, and make the victim's delete pay for all of them.
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
     done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
@@ -741,13 +770,16 @@ fn deleting_a_capability_under_revoke_deletes_what_is_left_beneath_it() {
     }
     assert_eq!(s.revoke(root(2), 2), Ok(Progress::Preempted));
     assert!(s.is_revoking(root(2)).unwrap());
-    let ep = obj_of(&s, root(2));
-    done(s.delete(root(2), BIG));
+    done(s.delete(root(2), 1));
     s.check().unwrap();
-    for i in 2..7 {
-        assert_eq!(s.cap(root(i)), Ok(None));
+    let left: Vec<u16> = (3..7)
+        .filter(|i| s.cap(root(*i)).unwrap().is_some())
+        .collect();
+    assert_eq!(left.len(), 2, "the revoke had removed two");
+    for i in left {
+        assert_eq!(s.parent_of(root(i)), Ok(Some(u)));
+        assert_eq!(s.is_blocked(root(i)), Ok(false));
     }
-    assert_eq!(s.object_kind(ep), None);
 }
 
 #[test]
@@ -774,18 +806,211 @@ fn an_unfinished_revoke_lower_down_does_not_stop_one_from_above() {
     done(s.retype(root(3), Kind::Endpoint, 0, &[root(4)]));
     done(s.copy(root(4), root(5), Rights::ALL));
     done(s.copy(root(5), root(6), Rights::ALL));
-    // The holder of the copy starts a revoke and never comes back.
-    assert_eq!(s.revoke(root(3), 0), Ok(Progress::Preempted));
+    done(s.copy(root(4), root(7), Rights::ALL));
+    // The holder of the copy starts a revoke and does not come back.
+    assert_eq!(s.revoke(root(3), 1), Ok(Progress::Preempted));
+    assert_eq!(s.cap(root(7)), Ok(None), "one leaf went");
     assert_eq!(s.is_blocked(root(2)), Ok(true));
     // A revoke further down still runs, and so does the owner's.
     done(s.revoke(root(5), BIG));
     assert_eq!(s.cap(root(6)), Ok(None));
     stepwise(&mut s, |s| s.revoke(root(2), 1)).unwrap();
-    for i in 3..7 {
+    for i in 3..8 {
         assert_eq!(s.cap(root(i)), Ok(None));
     }
     assert_eq!(s.is_blocked(root(2)), Ok(false));
     done(s.retype(root(2), Kind::Endpoint, 0, &[root(4)]));
+    s.check().unwrap();
+}
+
+/// Review finding C2-1. A revoke removes leaves first and moves nothing. So
+/// at every point where it may stop, each capability that is left hangs
+/// under the same capability as before, and a holder further down can
+/// still revoke exactly what it delegated.
+#[test]
+fn a_revoke_that_stops_early_leaves_the_rest_where_it_was() {
+    for steps in 0..8 {
+        let mut s = boot();
+        let u = S::BOOT_UNTYPED_SLOT;
+        done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
+        // A in slot 2; T copied from A; D and E copied from T; F from D.
+        done(s.copy(root(2), root(3), Rights::ALL));
+        done(s.copy(root(3), root(4), Rights::ALL));
+        done(s.copy(root(3), root(5), Rights::ALL));
+        done(s.copy(root(4), root(6), Rights::ALL));
+        done(s.copy(root(2), root(7), Rights::ALL));
+        let parents: Vec<_> = (3..8).map(|i| s.parent_of(root(i)).unwrap()).collect();
+        // A's holder revokes, gets so far, and its thread is suspended.
+        let r = s.revoke(root(2), steps);
+        s.check().unwrap();
+        if r == Ok(Progress::Preempted) && s.is_revoking(root(2)) == Ok(true) {
+            assert_eq!(s.is_blocked(root(3)), Ok(true));
+            done(s.abort_revoke(root(2)));
+        }
+        s.check().unwrap();
+        assert_eq!(s.is_blocked(root(2)), Ok(false), "after {steps} steps");
+        for (i, before) in (3..8).zip(&parents) {
+            if s.cap(root(i)).unwrap().is_some() {
+                assert_eq!(
+                    s.parent_of(root(i)),
+                    Ok(*before),
+                    "slot {i} after {steps} steps"
+                );
+                let above = before.unwrap();
+                assert!(
+                    s.cap(above).unwrap().is_some(),
+                    "slot {i} outlived {above:?}"
+                );
+            }
+        }
+        // T's holder revokes: nothing derived from T is left anywhere.
+        if s.cap(root(3)).unwrap().is_some() {
+            done(s.revoke(root(3), BIG));
+            for i in 4..7 {
+                assert_eq!(s.cap(root(i)), Ok(None), "slot {i} after {steps} steps");
+            }
+        } else {
+            for i in 4..7 {
+                assert_eq!(s.cap(root(i)), Ok(None), "T went before what it lent");
+            }
+        }
+    }
+}
+
+/// Review finding C2-2. Stopping the other holders of an object takes the
+/// owner's right, costs at least one step, and ends when the revoking
+/// thread is stopped.
+#[test]
+fn a_client_cannot_stop_the_server_minting() {
+    let mut s = boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
+    // The server asks for every right; a minted capability still comes
+    // without the owner's.
+    done(s.mint(root(2), root(3), Rights::ALL, 7));
+    assert_eq!(s.cap(root(3)).unwrap().unwrap().rights, Rights::SHARED);
+    done(s.copy(root(3), root(4), Rights::ALL));
+    assert_eq!(s.revoke(root(3), BIG), Err(Error::NoRights));
+    assert_eq!(s.delete(root(3), 0), Ok(Progress::Preempted));
+    done(s.mint(root(2), root(5), Rights::ALL, 8));
+    done(s.delete(root(3), 1));
+    done(s.mint(root(2), root(6), Rights::ALL, 9));
+    s.check().unwrap();
+}
+
+#[test]
+fn an_untyped_capability_without_the_owners_right_cannot_stop_anyone() {
+    let mut s = boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    done(s.retype(u, Kind::Untyped, 16, &[root(2)]));
+    // Two parties get copies with everything but the owner's right.
+    done(s.copy(root(2), root(3), Rights::SHARED));
+    done(s.copy(root(2), root(4), Rights::SHARED));
+    // They cannot make objects, so nothing can ever hang beneath them
+    // that a delete would have to take along.
+    assert_eq!(
+        s.retype(root(3), Kind::Endpoint, 0, &[root(5)]),
+        Err(Error::NoRights)
+    );
+    assert_eq!(s.revoke(root(3), BIG), Err(Error::NoRights));
+    done(s.copy(root(3), root(5), Rights::ALL));
+    done(s.delete(root(3), 1));
+    assert_eq!(s.parent_of(root(5)), Ok(Some(root(2))));
+    assert_eq!(s.is_blocked(root(4)), Ok(false));
+    done(s.retype(root(2), Kind::Endpoint, 0, &[root(3)]));
+    done(s.copy(root(4), root(6), Rights::ALL));
+    s.check().unwrap();
+}
+
+#[test]
+fn a_stopped_revoke_is_given_up_and_the_others_carry_on() {
+    let mut s = boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
+    // Two owners of one endpoint, and some copies under the second.
+    done(s.copy(root(2), root(3), Rights::ALL));
+    done(s.copy(root(3), root(4), Rights::READ));
+    done(s.copy(root(3), root(5), Rights::READ));
+    assert_eq!(s.revoke(root(3), 1), Ok(Progress::Preempted));
+    assert_eq!(
+        s.copy(root(2), root(6), Rights::ALL),
+        Err(Error::RevokeInProgress)
+    );
+    // Its thread is suspended: the kernel gives the revoke up.
+    done(s.abort_revoke(root(3)));
+    done(s.copy(root(2), root(6), Rights::ALL));
+    assert!(s.cap(root(4)).unwrap().is_some());
+    assert_eq!(s.parent_of(root(4)), Ok(Some(root(3))));
+    // Giving up where nothing is in progress is harmless.
+    done(s.abort_revoke(root(3)));
+    assert_eq!(s.abort_revoke(root(7)), Err(Error::EmptySlot));
+    s.check().unwrap();
+}
+
+/// Review finding C2-3. While a revoke runs, nothing can be put into a
+/// CNode it is going to destroy.
+#[test]
+fn nothing_is_put_into_a_cnode_under_revoke() {
+    let mut s = boot();
+    let u = S::BOOT_UNTYPED_SLOT;
+    // Two allowances; a CNode and two endpoints made from the first.
+    done(s.retype(u, Kind::Untyped, 16, &[root(2), root(3)]));
+    done(s.retype(root(2), Kind::CNode, 0, &[root(4)]));
+    let n = obj_of(&s, root(4));
+    done(s.retype(root(2), Kind::Endpoint, 0, &[root(5), root(6)]));
+    assert_eq!(s.revoke(root(2), 1), Ok(Progress::Preempted));
+    assert!(
+        s.cap(root(4)).unwrap().is_some(),
+        "the CNode is not gone yet"
+    );
+    // The cell tries to tie its other allowance to the doomed CNode.
+    assert_eq!(
+        s.move_cap(root(3), slot(n, 0)),
+        Err(Error::RevokeInProgress)
+    );
+    assert_eq!(
+        s.copy(root(3), slot(n, 0), Rights::ALL),
+        Err(Error::RevokeInProgress)
+    );
+    assert_eq!(
+        s.retype(root(3), Kind::Frame, 0, &[slot(n, 0)]),
+        Err(Error::RevokeInProgress)
+    );
+    // Its other allowance is its own business and still works elsewhere.
+    done(s.retype(root(3), Kind::Frame, 0, &[root(7)]));
+    done(s.revoke(root(2), BIG));
+    assert!(s.cap(root(3)).unwrap().is_some());
+    assert!(s.cap(root(7)).unwrap().is_some());
+    s.check().unwrap();
+}
+
+#[test]
+fn a_chain_of_derivations_has_a_limit() {
+    let mut s = boot();
+    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[root(2)]));
+    // Copy, delete the source, copy again: the tree never gets deeper,
+    // but every derivation counts, so that the bound is cheap to keep.
+    let (mut from, mut to) = (root(2), root(3));
+    let mut made = 0u16;
+    loop {
+        match s.copy(from, to, Rights::ALL) {
+            Ok(()) => made += 1,
+            Err(e) => {
+                assert_eq!(e, Error::TooDeep);
+                break;
+            }
+        }
+        done(s.delete(from, 1));
+        s.check().unwrap();
+        std::mem::swap(&mut from, &mut to);
+        assert!(made <= MAX_DEPTH, "no limit");
+    }
+    // The endpoint capability itself is one step below the untyped.
+    assert_eq!(made, MAX_DEPTH - 1);
+    // Moving does not count, and the capability is as good as ever.
+    done(s.move_cap(from, to));
+    done(s.move_cap(to, from));
+    assert_eq!(s.mint(from, to, Rights::ALL, 3), Err(Error::TooDeep));
     s.check().unwrap();
 }
 
