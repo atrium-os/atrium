@@ -240,18 +240,34 @@ fn executable_mappings_need_a_grant_that_fits() {
         s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(SPACE))),
         Err(Error::WrongKind)
     );
-    // An unbound grant (the verifier's) is for sealed code only.
+    // The unbound grant (the verifier's) maps nothing by itself: it
+    // vouches for sealed frames, and the endorsed capability is what runs.
     assert_eq!(
         s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(GRANT))),
-        Err(Error::NoRights),
+        Err(Error::NoRights)
+    );
+    assert_eq!(
+        s.endorse(root(FRAME), root(GRANT), root(11)),
+        Err(Error::NotSealed),
         "not sealed, so nobody could have checked it"
     );
     ok(s.retype(u, Kind::Frame, 0, &[root(7)]));
     ok(s.seal(root(7)));
-    ok(s.map(root(7), root(SPACE), Access::Exec, Some(root(GRANT))));
-    ok(s.unmap(root(7)));
-    ok(s.map(root(7), root(OTHER_SPACE), Access::Exec, Some(root(GRANT))));
-    ok(s.unmap(root(7)));
+    assert_eq!(
+        s.map(root(7), root(SPACE), Access::Exec, Some(root(GRANT))),
+        Err(Error::NoRights),
+        "sealed is not yet vouched for"
+    );
+    ok(s.endorse(root(7), root(GRANT), root(11)));
+    assert_eq!(
+        s.cap(root(11)).unwrap().unwrap().rights,
+        Rights::READ.union(Rights::EXEC)
+    );
+    ok(s.map(root(11), root(SPACE), Access::Exec, None));
+    ok(s.unmap(root(11)));
+    ok(s.map(root(11), root(OTHER_SPACE), Access::Exec, None));
+    ok(s.unmap(root(11)));
+    ok(s.delete(root(11), BIG).map(|_| ()));
 
     // A bound grant (a JIT's) works in its own address space only, there
     // also for frames that are not sealed.
@@ -420,11 +436,12 @@ fn binding_a_grant_changes_nobody_elses_grant() {
     );
     // The root task binds one for a JIT cell.
     ok(s.bind_grant(root(GRANT), root(OTHER_SPACE), root(8)));
-    // The verifier's grant still loads signed code anywhere.
+    // The verifier's grant still vouches for signed code, to run anywhere.
     ok(s.retype(u, Kind::Frame, 0, &[root(9)]));
     ok(s.seal(root(9)));
-    ok(s.map(root(9), root(SPACE), Access::Exec, Some(root(7))));
-    ok(s.unmap(root(9)));
+    ok(s.endorse(root(9), root(7), root(11)));
+    ok(s.map(root(11), root(SPACE), Access::Exec, None));
+    ok(s.unmap(root(11)));
     assert_eq!(s.cap(root(7)).unwrap().unwrap().bound, None);
     assert_eq!(s.cap(root(GRANT)).unwrap().unwrap().bound, None);
     // And still refuses code nobody checked, where the bound one allows it
@@ -459,5 +476,75 @@ fn only_the_owner_can_seal() {
     // A co-owner, made on purpose, can.
     ok(s.copy_owner(root(FRAME), root(8), Rights::ALL));
     ok(s.seal(root(8)));
+    s.check().unwrap();
+}
+
+/// Review finding C5-1. The right to vouch for code does not spread: the
+/// verifier cannot pass its grant on, and a cell that seals its own frame
+/// has nothing to run it with. What does spread is the endorsed
+/// capability, which runs that one frame.
+#[test]
+fn only_what_the_verifier_endorsed_runs() {
+    let mut s = world();
+    let u = S::BOOT_UNTYPED_SLOT;
+    // The root task hands the verifier the grant: a plain copy.
+    ok(s.copy(root(GRANT), root(7), Rights::ALL));
+    // The verifier cannot hand it on, in any way.
+    assert_eq!(s.copy(root(7), root(8), Rights::READ), Err(Error::NoRights));
+    assert_eq!(
+        s.copy_owner(root(7), root(8), Rights::ALL),
+        Err(Error::NoRights)
+    );
+    // A cell seals its own frame. It is the owner, so it can; it still
+    // cannot run it, with no grant or with a frame capability alone.
+    ok(s.retype(u, Kind::Frame, 0, &[root(8)]));
+    ok(s.seal(root(8)));
+    assert_eq!(
+        s.map(root(8), root(SPACE), Access::Exec, None),
+        Err(Error::NoRights)
+    );
+    // A bound grant cannot vouch for anything.
+    ok(s.bind_grant(root(GRANT), root(SPACE), root(9)));
+    assert_eq!(s.endorse(root(8), root(9), root(11)), Err(Error::NoRights));
+    ok(s.delete(root(9), BIG).map(|_| ()));
+    // Nor can a grant capability that lacks the read right.
+    ok(s.copy(root(GRANT), root(9), Rights::WRITE));
+    assert_eq!(s.endorse(root(8), root(9), root(11)), Err(Error::NoRights));
+    ok(s.delete(root(9), BIG).map(|_| ()));
+    // The verifier endorses it. The endorsed capability can be copied by
+    // anyone, with any mask, and every copy runs that frame and only it.
+    ok(s.endorse(root(8), root(7), root(9)));
+    ok(s.copy(root(9), root(11), Rights::NONE));
+    assert_eq!(s.cap(root(11)).unwrap().unwrap().rights, Rights::EXEC);
+    ok(s.delete(root(11), BIG).map(|_| ()));
+    ok(s.copy(root(9), root(11), Rights::ALL));
+    ok(s.map(root(11), root(OTHER_SPACE), Access::Exec, None));
+    assert_eq!(
+        s.map(root(FRAME), root(SPACE), Access::Exec, None),
+        Err(Error::NoRights)
+    );
+    // The frame's owner takes every endorsed capability back by revoking.
+    assert_eq!(s.revoke(root(8), BIG), Ok(Progress::Done));
+    assert!(!s.holds(root(9)) && !s.holds(root(11)));
+    s.check().unwrap();
+}
+
+/// Review finding C5-2. Generated code is run by whoever can write it. A
+/// cell that only has a read share of someone's frame cannot map it
+/// executable and so keep the writer out of its own frame.
+#[test]
+fn a_reader_cannot_lock_the_writer_out_by_running_the_frame() {
+    let mut s = world();
+    ok(s.bind_grant(root(GRANT), root(OTHER_SPACE), root(9)));
+    ok(s.copy(root(FRAME), root(7), Rights::READ));
+    assert_eq!(
+        s.map(root(7), root(OTHER_SPACE), Access::Exec, Some(root(9))),
+        Err(Error::NoRights)
+    );
+    ok(s.map(root(FRAME), root(SPACE), Access::Write, None));
+    ok(s.unmap(root(FRAME)));
+    // With the write right it can, as a JIT does with its own code.
+    ok(s.copy(root(FRAME), root(8), Rights::ALL));
+    ok(s.map(root(8), root(OTHER_SPACE), Access::Exec, Some(root(9))));
     s.check().unwrap();
 }

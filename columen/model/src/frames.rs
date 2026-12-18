@@ -106,7 +106,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 if dma {
                     return Err(Error::BadArgument);
                 }
-                self.check_grant(grant, (scap.obj, space_born), fo.sealed)?;
+                // Two ways to be allowed. An endorsed capability: the
+                // frame is sealed and was vouched for, and runs anywhere.
+                // Or a grant bound to this address space: generated code,
+                // which the caller must itself be able to write unless it
+                // is sealed, so that a reader cannot keep the frame's
+                // writer out by running it (review finding C5-2).
+                if !fcap.rights.contains(Rights::EXEC) {
+                    self.check_grant(grant, (scap.obj, space_born))?;
+                    if !fo.sealed && !fcap.rights.contains(Rights::WRITE) {
+                        return Err(Error::NoRights);
+                    }
+                }
                 if fo.cpu_writers != 0 || fo.dma_writers != 0 {
                     return Err(Error::MappingConflict);
                 }
@@ -126,29 +137,49 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
-    /// Whether `grant` allows an executable mapping into `space`.
-    fn check_grant(
-        &self,
-        grant: Option<SlotRef>,
-        space: (ObjId, u64),
-        sealed: bool,
-    ) -> Result<(), Error> {
+    /// Whether `grant` is bound to `space`.
+    fn check_grant(&self, grant: Option<SlotRef>, space: (ObjId, u64)) -> Result<(), Error> {
         let gcap = self
             .cap(grant.ok_or(Error::NoRights)?)?
             .ok_or(Error::EmptySlot)?;
         if gcap.kind != Kind::ExecGrant {
             return Err(Error::WrongKind);
         }
-        if !gcap.rights.contains(Rights::READ) {
+        if !gcap.rights.contains(Rights::READ) || gcap.bound != Some(space) {
             return Err(Error::NoRights);
         }
-        match gcap.bound {
-            Some(bound) if bound == space => Ok(()),
-            // Unbound: only for code that was sealed, and so could be
-            // checked, before it runs.
-            None if sealed => Ok(()),
-            _ => Err(Error::NoRights),
+        Ok(())
+    }
+
+    /// Vouch for a sealed frame: make, in the empty slot `dst`, a child of
+    /// the frame capability in `frame` that has the read right and
+    /// [`Rights::EXEC`], and so can be mapped executable in any address
+    /// space. `grant` must be an unbound ExecGrant capability with the
+    /// read right: the verifier's.
+    ///
+    /// The frame is sealed, so what was checked is what will run, and the
+    /// new capability and its copies run that one frame and nothing else.
+    /// That is why they may be copied freely while the grant may not.
+    ///
+    /// # Errors
+    /// As `copy`, plus `WrongKind`, `NoRights` (also for a bound grant),
+    /// `NotSealed`.
+    pub fn endorse(&mut self, frame: SlotRef, grant: SlotRef, dst: SlotRef) -> Result<(), Error> {
+        let fcap = self.cap(frame)?.ok_or(Error::EmptySlot)?;
+        let gcap = self.cap(grant)?.ok_or(Error::EmptySlot)?;
+        if fcap.kind != Kind::Frame || gcap.kind != Kind::ExecGrant {
+            return Err(Error::WrongKind);
         }
+        if !fcap.rights.contains(Rights::READ)
+            || !gcap.rights.contains(Rights::READ)
+            || gcap.bound.is_some()
+        {
+            return Err(Error::NoRights);
+        }
+        if !self.obj(fcap.obj)?.sealed {
+            return Err(Error::NotSealed);
+        }
+        self.derive(frame, dst, Rights::READ, None, None, Rights::EXEC)
     }
 
     /// Remove the mapping made through the capability in `frame`.
@@ -232,7 +263,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::BadArgument);
         }
         let space_born = self.obj(scap.obj)?.born;
-        self.derive(grant, dst, Rights::READ, None, Some((scap.obj, space_born)))
+        self.derive(
+            grant,
+            dst,
+            Rights::READ,
+            None,
+            Some((scap.obj, space_born)),
+            Rights::NONE,
+        )
     }
 
     /// Make a DMA domain from untyped memory. Needs the IommuControl

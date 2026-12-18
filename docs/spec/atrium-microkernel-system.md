@@ -45,7 +45,7 @@ was given. Nothing else. A jail becomes a cell with one sub-cell per process.
 | **root task** | receives all memory and control capabilities at boot; starts the memory manager and the supervisor; gives each its share; then waits. It is the **root of authority**: everything derives from what it handed out | no (§9) | Rust, no runtime, 2–3k lines |
 | **memory manager** | pager and owner of all data memory (§4) | no (§9) | Rust, no runtime |
 | **supervisor** | starts, stops and restarts cells; reads manifests; mints capabilities; publishes the principal table (§3). The roles of `jaild` and `portcullisd` today | yes | Rust |
-| **verifier** | holds the `ExecGrant`; checks a sealed object's hash against a signed manifest before code is mapped executable | yes (stateless) | Rust |
+| **verifier** | holds the unbound `ExecGrant`; checks a sealed frame's hash against a signed manifest and endorses it (kernel spec §3.5). Only an endorsed frame capability maps executable, so the verifier is not in the fault path | yes (stateless) | Rust |
 | **store** | Tessera: blocks, content-addressed objects, names, encryption (§6) | yes | Tessera core + Rust |
 | **network** | one TCP/IP stack instance per persona, plus a small switch-and-filter cell (§7) | yes | Rust, ported from FreeBSD's stack |
 | **device manager** | bus enumeration, hands devices to driver cells, receives storm and IOMMU faults | yes | Rust |

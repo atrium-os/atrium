@@ -40,7 +40,7 @@ fn done(r: Result<(), Error>) -> Result<Progress, Error> {
 fn any_op(s: &mut S) -> Result<Progress, Error> {
     let budget: u32 = kani::any();
     kani::assume(budget <= 4);
-    let r = match kani::any::<u8>() % 12 {
+    let r = match kani::any::<u8>() % 13 {
         0 => {
             let bits: u8 = kani::any();
             kani::assume(bits <= 12);
@@ -69,6 +69,7 @@ fn any_op(s: &mut S) -> Result<Progress, Error> {
         8 => done(s.seal(any_slot())),
         9 => done(s.bind_grant(any_slot(), any_slot(), any_slot())),
         10 => done(s.store(any_slot())),
+        11 => done(s.endorse(any_slot(), any_slot(), any_slot())),
         _ => s.revoke(any_slot(), budget),
     };
     assert!(r != Err(Error::Internal));

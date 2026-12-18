@@ -105,6 +105,7 @@ enum Op {
     Seal(SlotRef),
     Bind(SlotRef, SlotRef, SlotRef),
     MakeDomain(SlotRef, SlotRef, SlotRef),
+    Endorse(SlotRef, SlotRef, SlotRef),
     /// Not a kernel call: a thread or device writes through a mapping.
     Store(SlotRef),
     Mint(SlotRef, SlotRef, Rights, u64),
@@ -139,8 +140,18 @@ fn frame_op(s: &S, rng: &mut Rng) -> Op {
             } else {
                 None
             };
-            // Half the executable attempts go the way a JIT's would: a
-            // bound grant, and the address space it is bound to.
+            // Some executable attempts go the way signed code is loaded:
+            // an endorsed capability and no grant.
+            if access == Access::Exec && rng.below(3) == 0 {
+                let endorsed: Vec<SlotRef> = all_slots()
+                    .filter(|r| matches!(s.cap(*r), Ok(Some(c)) if c.rights.contains(Rights::EXEC)))
+                    .collect();
+                if !endorsed.is_empty() {
+                    return Op::Map(rng.pick(&endorsed), space, access, None);
+                }
+            }
+            // Half of the rest go the way a JIT's would: a bound grant, and
+            // the address space it is bound to.
             if access == Access::Exec && rng.below(2) == 0 {
                 let jit: Vec<(SlotRef, SlotRef)> = all_slots()
                     .filter_map(|g| {
@@ -173,6 +184,29 @@ fn frame_op(s: &S, rng: &mut Rng) -> Op {
             of_kind(s, rng, &[Kind::AddressSpace]),
             empty_slot(s, rng),
         ),
+        15..=16 => {
+            // Mostly as the verifier would: a sealed frame, an unbound grant.
+            let sealed: Vec<SlotRef> = all_slots()
+                .filter(|r| matches!(s.cap(*r), Ok(Some(c)) if s.is_sealed(c.obj)))
+                .collect();
+            let f = if sealed.is_empty() || rng.below(5) == 0 {
+                frame
+            } else {
+                rng.pick(&sealed)
+            };
+            let unbound: Vec<SlotRef> = all_slots()
+                .filter(|r| {
+                    matches!(s.cap(*r), Ok(Some(c))
+                    if c.kind == Kind::ExecGrant && c.bound.is_none())
+                })
+                .collect();
+            let g = if unbound.is_empty() || rng.below(5) == 0 {
+                of_kind(s, rng, &[Kind::ExecGrant])
+            } else {
+                rng.pick(&unbound)
+            };
+            Op::Endorse(f, g, empty_slot(s, rng))
+        }
         14 => Op::MakeDomain(
             of_kind(s, rng, &[Kind::Untyped]),
             of_kind(s, rng, &[Kind::IommuControl]),
@@ -212,6 +246,26 @@ fn empty_slot(s: &S, rng: &mut Rng) -> SlotRef {
 /// is missing and aims at slots that can take it.
 fn frame_heavy_op(s: &S, rng: &mut Rng) -> Op {
     let has = |k: Kind| all_slots().any(|r| matches!(s.cap(r), Ok(Some(c)) if c.kind == k));
+    // This mix fills the slots. When there is hardly room left, make
+    // more: another CNode, or failing that one frame capability fewer.
+    let room = all_slots()
+        .filter(|r| s.object_kind(r.cnode) == Some(Kind::CNode) && !s.holds(*r))
+        .count();
+    if room < 3 && rng.below(3) == 0 {
+        if room > 0 {
+            let dst = empty_slot(s, rng);
+            return Op::Retype(
+                of_kind(s, rng, &[Kind::Untyped]),
+                Kind::CNode,
+                0,
+                [dst, dst, dst],
+                1,
+            );
+        }
+        if has(Kind::Frame) {
+            return Op::Delete(of_kind(s, rng, &[Kind::Frame]));
+        }
+    }
     match rng.below(20) {
         0..=2 => {
             let mut kind = rng.pick(&[Kind::Frame, Kind::AddressSpace]);
@@ -375,6 +429,7 @@ fn label(op: Op) -> usize {
         Op::Bind(..) => 11,
         Op::Store(..) => 12,
         Op::MakeDomain(..) => 13,
+        Op::Endorse(..) => 14,
     }
 }
 
@@ -406,6 +461,8 @@ struct Ghost {
     /// ExecGrant capabilities the test saw bound, by their number, with
     /// the address space each was bound to. Copies inherit it.
     bound: HashMap<u64, ObjId>,
+    /// Frame capabilities made by an endorsement, and their copies.
+    endorsed: HashSet<u64>,
     /// Coverage of the frame rules.
     cover: Cover,
 }
@@ -414,6 +471,7 @@ struct Ghost {
 struct Cover {
     exec_maps: u64,
     exec_unsealed: u64,
+    exec_endorsed: u64,
     stores_refused: u64,
     seals_refused: u64,
     writes_refused_sealed: u64,
@@ -424,6 +482,7 @@ impl Cover {
     fn add(&mut self, o: Cover) {
         self.exec_maps += o.exec_maps;
         self.exec_unsealed += o.exec_unsealed;
+        self.exec_endorsed += o.exec_endorsed;
         self.stores_refused += o.stores_refused;
         self.seals_refused += o.seals_refused;
         self.writes_refused_sealed += o.writes_refused_sealed;
@@ -443,6 +502,7 @@ impl Ghost {
             maps: HashMap::new(),
             sealed: HashMap::new(),
             bound: HashMap::new(),
+            endorsed: HashSet::new(),
             cover: Cover::default(),
         };
         g.create(S::ROOT_CNODE_SLOT, None);
@@ -469,6 +529,9 @@ impl Ghost {
         self.next += 1;
         if let Some(space) = from.and_then(|p| self.bound.get(&p.id)).copied() {
             self.bound.insert(id, space);
+        }
+        if from.is_some_and(|p| self.endorsed.contains(&p.id)) {
+            self.endorsed.insert(id);
         }
         assert!(self.at.insert(at, Line { id, ancestors }).is_none());
     }
@@ -513,7 +576,11 @@ impl Ghost {
                 done(r)
             }
             Op::Copy(a, b, rights) => {
+                // The unbound grant is passed on by its owner only.
+                let handed = matches!(s.cap(a), Ok(Some(c)) if c.kind == Kind::ExecGrant
+                    && c.bound.is_none() && !c.rights.contains(Rights::REVOKE));
                 let r = s.copy(a, b, rights);
+                assert!(!(handed && r.is_ok()), "a grant handed over was passed on");
                 if r.is_ok() {
                     let from = self.at.get(&a).cloned().unwrap();
                     self.create(b, Some(&from));
@@ -521,7 +588,11 @@ impl Ghost {
                 done(r)
             }
             Op::CopyOwner(a, b, rights) => {
+                // The unbound grant is passed on by its owner only.
+                let handed = matches!(s.cap(a), Ok(Some(c)) if c.kind == Kind::ExecGrant
+                    && c.bound.is_none() && !c.rights.contains(Rights::REVOKE));
                 let r = s.copy_owner(a, b, rights);
+                assert!(!(handed && r.is_ok()), "a grant handed over was passed on");
                 if r.is_ok() {
                     let from = self.at.get(&a).cloned().unwrap();
                     self.create(b, Some(&from));
@@ -535,18 +606,20 @@ impl Ghost {
                         let obj = s.cap(f).unwrap().unwrap().obj;
                         assert!(self.maps.insert(f, (obj, access)).is_none());
                         if access == Access::Exec {
-                            // What the grant allowed, by the test's record:
-                            // a bound one only its own address space, an
-                            // unbound one only sealed frames.
-                            let grant = self.id(grant.unwrap()).unwrap();
-                            match self.bound.get(&grant) {
-                                Some(space) => {
-                                    assert_eq!(*space, s.cap(sp).unwrap().unwrap().obj);
-                                }
-                                None => assert!(
-                                    self.sealed.contains_key(&obj),
-                                    "unchecked code run with an unbound grant"
-                                ),
+                            // Why it was allowed, by the test's record:
+                            // the capability was endorsed, or the grant is
+                            // bound to this address space. Nothing else
+                            // runs (findings C4-1, C4-2, C5-1).
+                            let frame = self.id(f).unwrap();
+                            let fits = grant
+                                .and_then(|g| self.id(g))
+                                .and_then(|g| self.bound.get(&g))
+                                .is_some_and(|space| *space == s.cap(sp).unwrap().unwrap().obj);
+                            if self.endorsed.contains(&frame) {
+                                assert!(self.sealed.contains_key(&obj));
+                                self.cover.exec_endorsed += 1;
+                            } else {
+                                assert!(fits, "{f:?} run with no endorsement and no fitting grant");
                             }
                         }
                         if access == Access::Exec {
@@ -595,6 +668,22 @@ impl Ghost {
                     self.create(d, Some(&from));
                     let space = s.cap(sp).unwrap().unwrap().obj;
                     self.bound.insert(self.id(d).unwrap(), space);
+                }
+                done(r)
+            }
+            Op::Endorse(f, g, d) => {
+                let r = s.endorse(f, g, d);
+                if r.is_ok() {
+                    let from = self.at.get(&f).cloned().unwrap();
+                    let obj = s.cap(f).unwrap().unwrap().obj;
+                    assert!(self.sealed.contains_key(&obj), "an unsealed frame endorsed");
+                    let grant = self.id(g).unwrap();
+                    assert!(
+                        !self.bound.contains_key(&grant),
+                        "endorsed with a bound grant"
+                    );
+                    self.create(d, Some(&from));
+                    self.endorsed.insert(self.id(d).unwrap());
                 }
                 done(r)
             }
@@ -755,6 +844,11 @@ impl Ghost {
                 self.bound.get(&line.id).copied(),
                 "the binding of {r:?}"
             );
+            assert_eq!(
+                c.rights.contains(Rights::EXEC),
+                self.endorsed.contains(&line.id),
+                "the endorsement of {r:?}"
+            );
         }
         // A mapping lasts exactly as long as the capability it was made
         // through.
@@ -815,8 +909,8 @@ fn live_objects(s: &S) -> usize {
         .count()
 }
 
-fn run_random(first_seed: u64, heavy: bool) -> ([u64; 14], Cover) {
-    let mut done = [0u64; 14];
+fn run_random(first_seed: u64, heavy: bool) -> ([u64; 15], Cover) {
+    let mut done = [0u64; 15];
     let mut cover = Cover::default();
     let mut preempted = 0u64;
     let mut reboots = 0u64;
@@ -853,8 +947,10 @@ fn run_random(first_seed: u64, heavy: bool) -> ([u64; 14], Cover) {
             // The frame-heavy run needs the boot grant to do anything.
             let barren = barren
                 || (heavy
-                    && !all_slots()
-                        .any(|r| matches!(s.cap(r), Ok(Some(c)) if c.kind == Kind::ExecGrant)));
+                    && !all_slots().any(|r| {
+                        matches!(s.cap(r), Ok(Some(c)) if c.kind == Kind::ExecGrant
+                            && c.bound.is_none() && c.rights.contains(Rights::REVOKE))
+                    }));
             if barren && rng.below(10) == 0 {
                 refused += ghost.refused;
                 given_up += ghost.given_up;
@@ -945,7 +1041,7 @@ fn random_frame_sequences_keep_every_invariant() {
     for (i, n) in done.iter().enumerate().skip(7) {
         // Binding a grant and making a DMA domain each need the one
         // control capability, so they are rarer.
-        let least = if i == 11 || i == 13 { 50 } else { 100 };
+        let least = if i == 11 || i >= 13 { 50 } else { 100 };
         assert!(
             *n > least,
             "operation {i} completed only {n} times: {done:?}"
@@ -954,6 +1050,7 @@ fn random_frame_sequences_keep_every_invariant() {
     // Nor do the frame rules mean anything unless each one was met.
     assert!(cover.exec_maps > 50, "{cover:?}");
     assert!(cover.exec_unsealed > 10, "{cover:?}");
+    assert!(cover.exec_endorsed > 50, "{cover:?}");
     assert!(cover.stores_refused > 50, "{cover:?}");
     assert!(cover.seals_refused > 20, "{cover:?}");
     assert!(cover.writes_refused_sealed > 20, "{cover:?}");

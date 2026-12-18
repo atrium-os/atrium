@@ -83,6 +83,8 @@ pub enum Violation {
     /// A binding on something other than an ExecGrant capability, or a
     /// capability derived from a bound one that is not bound the same way.
     Binding(SlotRef),
+    /// The executable right on something that is not a sealed frame.
+    Endorsement(SlotRef),
 }
 
 type Check = Result<(), Violation>;
@@ -311,7 +313,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 // untyped would miss it. Only a zombie, on its way out, may
                 // sit further up.
                 let narrowed = cap.obj == pc.obj
-                    && cap.rights.subset_of(pc.rights)
+                    // (The endorsed right is the one right a child can have that
+                    // its parent lacks; `check_frames` says where it may be.)
+                    && cap.rights.without(Rights::EXEC).subset_of(pc.rights)
                     && (pc.badge == 0 || pc.badge == cap.badge);
                 let direct = target.parent == Some(pc.obj);
                 let doomed = s.zombie && self.made_from(cap.obj, pc.obj);
@@ -582,6 +586,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // derived from a bound capability is bound the same way.
         for (r, s) in self.slot_refs() {
             let Some(c) = s.cap else { continue };
+            // Only a sealed frame is ever endorsed.
+            if c.rights.contains(Rights::EXEC) && !(c.kind == Kind::Frame && self.is_sealed(c.obj))
+            {
+                return Err(Violation::Endorsement(r));
+            }
             if c.bound.is_some() && c.kind != Kind::ExecGrant {
                 return Err(Violation::Binding(r));
             }
@@ -983,6 +992,14 @@ mod tests {
         s.check().unwrap();
         s.slots[0][2].cap.as_mut().unwrap().bound = binding;
         assert_eq!(s.check(), Err(Violation::Binding(root(2))));
+    }
+
+    #[test]
+    fn the_executable_right_on_an_unsealed_frame_is_caught() {
+        let mut s = sample();
+        let c = s.slots[0][4].cap.as_mut().unwrap();
+        c.rights = c.rights.union(Rights::EXEC);
+        assert_eq!(s.check(), Err(Violation::Endorsement(root(4))));
     }
 
     #[test]

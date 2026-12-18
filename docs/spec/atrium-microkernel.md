@@ -257,10 +257,25 @@ allowance for their own kernel objects (threads, page tables, reply objects).
   executable is a capability derived from the root task's capability to it, and can be
   revoked from there. A cell cannot make one from its own memory (review finding
   C4-1: in the first model it could, which gave every cell `jit`).
-- **Signed code:** a sealed frame (§3.6) is mapped executable with an ExecGrant
-  capability that is not bound to any address space. The verifier cell holds one; it
-  checks the frame's hash against a signed manifest first, and because the frame is
-  sealed what it checked is what runs.
+- **Signed code is endorsed, frame by frame.** The verifier cell holds an unbound
+  ExecGrant capability. It checks a sealed frame's hash against a signed manifest and
+  calls `ExecGrant.Endorse`, which makes a capability to that frame with the **Exec
+  right**. A frame capability with the Exec right maps executable in any address
+  space, with no grant; nothing else does, outside the JIT rule below. Because the
+  frame is sealed (§3.6), what was checked is what runs.
+  - The Exec right exists only on capabilities to sealed frames, comes only from
+    `Endorse`, and stays on every copy whatever the mask. Endorsed capabilities may be
+    copied freely: each runs that one verified frame. So the memory manager maps
+    program images and serves faults on code pages with the endorsed capabilities it
+    was given, and the verifier is not in the fault path and needs no right on any
+    address space.
+  - **The unbound grant does not spread.** Only its owner (the root task, holding
+    the Revoke right) can copy it; the verifier, which was handed a plain copy,
+    cannot pass it on. (Review finding C5-1: before, an unbound grant mapped any
+    sealed frame executable, any cell can seal its own frame, and any holder could
+    copy the grant on, so every copy was a verifier.)
+  - An endorsement is a child of the frame capability it was made from. The frame's
+    owner takes it back by revoking; the verifier cannot withdraw one by itself.
 - **Binding makes a new capability.** `ExecGrant.Bind` makes a child capability bound
   to one address space; the capability it was made from, and everyone else's, stay as
   they were. Every copy of a bound capability is bound the same way and none can be
@@ -271,7 +286,10 @@ allowance for their own kernel objects (threads, page tables, reply objects).
 - **Generated code (JIT):** a cell whose manifest grants `jit` (Navigator's live-code
   engine, Peregrinus with Vaahana's translator) receives from the root task an ExecGrant capability **bound to
   its address space**. A bound grant works only there, and there it also allows frames
-  that are not sealed. The kernel enforces one rule on every frame: **a frame mapped
+  that are not sealed, **if the caller's frame capability has the write right**: a
+  JIT runs what it could write. (Review finding C5-2: with the read right alone, a
+  cell with a read share of someone's frame could map it executable and keep the
+  writer out of its own frame.) The kernel enforces one rule on every frame: **a frame mapped
   executable anywhere is mapped writable nowhere**, by a CPU or by a device. A JIT
   writes, unmaps, then maps executable; patching code means flipping back. JIT cells
   are jailed and hold no secrets (system spec §4.6).
@@ -346,9 +364,9 @@ Every blocking trap takes a timeout.
 | Untyped | `Retype` |
 | CNode | `Copy`, `CopyOwner`, `Mint`, `Move`, `Delete`, `Revoke` |
 | Frame | `Map`, `Unmap`, `Seal` |
-| ExecGrant | `Bind` (makes a capability bound to one address space) |
+| ExecGrant | `Bind` (makes a capability bound to one address space), `Endorse` (makes an executable capability to one sealed frame) |
 | IommuControl | `MakeDomain` (a DMADomain from untyped memory) |
-| AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable`, `MapBatch` (many frames in one call, for the pager), `MapExec`/`UnmapExec` (with an `ExecGrant`), `Flush` |
+| AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable`, `MapBatch` (many frames in one call, for the pager), `MapExec`/`UnmapExec` (an endorsed frame capability, or a frame with a bound `ExecGrant`), `Flush` |
 | Thread | `Configure`, `SetSpace`, `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (debug right) |
 | SchedContext | `Configure`, `Consumed`, `YieldTo` |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
@@ -511,6 +529,9 @@ them, and a notification each way. The kernel is not involved except for doorbel
   memory is validated, and read once.
 - **Cancellation:** abandoning a request does not stop the server's work. Protocols are
   idempotent and carry an epoch; a late completion is discarded.
+- **A ring's owner can end it by sealing the frames.** The other side then gets `Sealed`
+  when it next maps the ring writable, and treats that as the connection closed (§3.6:
+  sealing is the owner's operation).
 
 ### 6.5 Sealed objects
 

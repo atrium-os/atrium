@@ -176,3 +176,22 @@ removes is a second guard, and stays. The random tests alone caught six of the s
 they were tried against (not: binding without the owner's right), including the two the
 last round's random tests had missed.
 
+## From the review of change set 5 (c8a831d..fb11339), 2026-12-18
+
+Reviewer's full text and probes: project files `reviews/columen/2026-12-18-cs5-review.md`
+and `cs5-probe.rs`. C4-1, C4-2 and C4-3 confirmed fixed.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C5-1 | high | an unbound grant mapped any sealed frame executable; any cell can seal its own frame, and any holder of the grant could copy it on, so every copy was a verifier. Also undecided: who maps program images | **fixed**, with a change of design (kernel spec §3.5). The grant no longer maps anything. `endorse(frame, grant, dst)` makes a frame capability with the new Exec right, only for a sealed frame and only with an unbound grant; an executable mapping needs that right, or a bound grant that fits. The Exec right stays on every copy and exists only on sealed frames (invariant `Endorsement`). An unbound grant is copied only by its owner. The memory manager maps images with endorsed capabilities, so the verifier is out of the fault path. Tests `only_what_the_verifier_endorsed_runs`, `executable_mappings_need_a_grant_that_fits`; the random test records which capabilities were endorsed and checks every executable mapping and every Exec right against that. **Limit, stated:** an endorsement hangs under the frame capability, so the verifier cannot withdraw one |
+| C5-2 | med | an executable mapping needed only the read right: a JIT cell with a read share could run someone's frame and keep its writer out | **fixed**: running an unsealed frame needs the write right on it. Test `a_reader_cannot_lock_the_writer_out_by_running_the_frame` |
+| C5-3 | med | `make_dma_domain` is a placeholder: nothing ties a domain to a device | **open**, for the DMA model: `Attach` needs a device-function capability, one domain per function, interrupt remapping modelled with it |
+| C5-4 | low | say what a ring's server does when the owner seals it | **documented** (§6.4) |
+
+Mutation check of this change set: seven faults planted one at a time (the grant passed
+on by a non-owner; an unsealed frame endorsed; endorsing with a bound grant, or with a
+grant lacking the read right; the endorsement lost on copy; a reader running an unsealed
+frame; an executable mapping needing nothing). The case tests caught six at first and
+all seven after one assertion was added. The random tests alone caught all four they
+were tried against.
+

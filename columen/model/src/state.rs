@@ -111,12 +111,18 @@ impl Rights {
     /// derivation from the object while it runs, so this is also the right
     /// to do that to the other holders. `mint` never passes it on.
     pub const REVOKE: Rights = Rights(8);
-    /// Every right.
+    /// Frames only: this capability may be mapped executable anywhere,
+    /// because the frame is sealed and a holder of the ExecGrant vouched
+    /// for it (`endorse`). No mask gives it and no mask takes it away:
+    /// every copy of an endorsed capability is endorsed.
+    pub const EXEC: Rights = Rights(16);
+    /// Every right a mask can name.
     pub const ALL: Rights = Rights(15);
     /// Every right except [`Rights::REVOKE`]: what to hand to another party.
     pub const SHARED: Rights = Rights(7);
 
-    /// Rights from raw bits; bits outside [`Rights::ALL`] are dropped.
+    /// Rights from raw bits; bits outside [`Rights::ALL`] are dropped (so
+    /// no mask names [`Rights::EXEC`]).
     pub const fn from_bits(bits: u8) -> Rights {
         Rights(bits & Rights::ALL.0)
     }
@@ -222,6 +228,8 @@ pub enum Error {
     NotMapped,
     /// The frame is sealed: it can never be mapped writable again.
     Sealed,
+    /// The frame is not sealed, and the operation needs it to be.
+    NotSealed,
     /// The frame is mapped in a way that rules the request out: writable
     /// somewhere when asked to seal it or map it executable, or executable
     /// somewhere when asked to map it writable.
