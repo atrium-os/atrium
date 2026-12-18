@@ -90,7 +90,7 @@ without a uid lookup.
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode | no kernel stack: the kernel's stack is per core |
 | **SchedContext** | a CPU budget, period, and core | a thread runs only with one; passive servers borrow the caller's (§5.1) |
 | **Endpoint** | a rendezvous for synchronous messages | queues of waiting senders and receivers |
-| **Notification** | a 64-bit word of event bits | asynchronous; IRQs and ring doorbells land here |
+| **Notification** | a 64-bit word of event bits, with a fixed maximum of waiters set when it is made | asynchronous; IRQs, ring doorbells and contended user-space locks land here (§5.7) |
 | **Reply** | a one-shot right to answer one call | made by `Call`, consumed by the reply |
 | **CNode** | a table of 2^n capability slots | the kernel's only naming structure |
 | **IRQHandler** | the right to receive and acknowledge one interrupt line or MSI vector | bound to a notification |
@@ -123,7 +123,7 @@ are preemptible (§4.4) and resumable.
 | `Send(ep, msg)` | one-way message; **never blocks**: if the receiver's queue is full it returns `Full` to the sender, never drops silently | no |
 | `Recv(ep, timeout)` | wait for a message or a notification bound to the thread; timeout 0 polls | yes |
 | `Signal(ntfn)` | OR bits into a notification | no |
-| `Wait(ntfn, timeout, hint)` | wait for bits, return and clear them; timeout 0 polls; `hint` is the expected wait (§5.5) | yes |
+| `Wait(ntfn, mask, timeout, hint)` | wait for any bit in `mask`, return and clear those bits; timeout 0 polls; `hint` is the expected wait (§5.5); several threads may wait on different bits of one notification (§5.7) | yes |
 | `Yield` | give up the rest of the current budget slice | no |
 
 Every blocking trap takes an optional **timeout**, so every wait in the system is bounded
@@ -322,6 +322,52 @@ mailbox write. An ordinary CPU has no such unit, so the costs change:
 
 Atrium's daemons are already event loops on kqueue (over 400 uses in the tree), so moving
 them to one executor waiting on one notification is a change of transport, not of style.
+
+### 5.7 Synchronisation
+
+Asked 2026-12-18: "synchronisation primitives?"
+
+**Inside the kernel** there is almost nothing to synchronise, by design:
+
+- The kernel runs with interrupts masked and never sleeps (§4.4), so there are no sleeping
+  locks, no RCU, no reference counts (objects die only by revocation, §2.3) and no
+  deferred work.
+- Multicore v1 uses **one fair lock** (a ticket or MCS lock; MK-D7). Every hold is short
+  and bounded by preemption points, so the worst wait is the number of cores times the
+  longest hold, which goes into the bounded-time proof.
+- Cross-core actions (waking a thread on another core, TLB shootdowns, live-update
+  rendezvous) are IPIs with bounded handlers; ASID/PCID generations avoid most shootdowns.
+- Atomics follow the Rust (C++11) memory model with explicit orderings; arm64 requires
+  LSE atomics (ARMv8.1, which every target has), so there are no LL/SC retry loops.
+
+**In user space**, the kernel offers only two blocking primitives, the notification and
+the endpoint, and everything else is a library (`atrium-sync`) built on atomics:
+
+| primitive | how |
+|---|---|
+| `Mutex`, `RwLock`, `Condvar`, `Semaphore`, `Barrier`, `Once`, thread parking | an atomic word per lock; uncontended operations never enter the kernel. A contended waiter marks the word, then `Wait`s on **one bit of a notification**; the releaser sees the mark and `Signal`s that bit. Each lock hashes to (notification, bit), so a cell needs a handful of notifications, not one per lock. Spurious wakeups are allowed and rechecked, as with futexes |
+| futexes for the POSIX personality and Rust `std` | FreeBSD `_umtx_op` wait/wake implemented the same way in the personality; no requeue and no kernel priority-inheritance futexes, the two features behind the worst Linux futex exploits |
+| short spins | a bounded spin (about a microsecond) before waiting, using `WFE` (arm64) or `UMWAIT` (x86) so spinning costs little power |
+| read-mostly data | publish an immutable snapshot (a sealed object, §2.12 of the first-principles study) and swap one pointer; readers never lock. Content addressing makes this the natural pattern for configuration, policy and catalogues |
+| async code | the executor's own primitives (async mutex, channels) sit on the same notification bits |
+
+**Rules across trust boundaries:**
+
+- **Never share a lock with a less-trusted cell.** A holder that never releases is a
+  denial of service, and a lock word in shared memory can be forged. Between cells, use
+  only lock-free single-producer/single-consumer rings with a doorbell (§5.3), and the
+  consumer validates every index and length it reads (AGENTS.md: bound everything a peer
+  controls).
+- **Priority inversion:** within a cell, threads trust each other; realtime threads
+  (audio, the compositor's frame thread) stay lock-free and talk to other threads over
+  rings, as Lyra does today. Across cells, inversion cannot arise because servers run on
+  their callers' budgets (§5.1).
+
+**Every wait has a timeout** (§3.1), so a lost wakeup is a bounded delay, never a hang.
+
+**Verification:** the kernel lock is inside the Verus proof (§7); `atrium-sync` is
+model-checked with `loom` (MIT), which explores thread interleavings exhaustively for
+small cases, plus Kani harnesses; debug builds check lock ordering to catch deadlocks.
 
 ## 6. The device-driver model
 
