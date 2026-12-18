@@ -233,3 +233,17 @@ losing the link; unmap leaving the ticket taken). The case tests caught all five
 random tests caught the first and missed the third when tried alone: they rarely move a
 capability that is mapped executable.
 
+## From the review of change set 8 (82af235..31fb3b2), 2026-12-18
+
+Reviewer's full text and probes: project files `reviews/columen/2026-12-18-cs8-review.md`
+and `cs8-probe.rs`. No High finding; C7-1 confirmed fixed. Tickets in dying CNodes,
+the revoke budget, cross-cell moves and deletes during a revoke, pinning and zombies
+were attacked and held. **The frame model is frozen here** until the Kani harness has
+been built and run (C6-4); the reviewer agrees.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C8-1 | med | one executable mapping per ticket means one ticket capability per code page per address space (about 2,500 for a 10 MB program), and one bound-grant capability per JIT page | **accepted, open**: recorded as a known cost in kernel spec §3.5 and §16.2. To design before `columen-core`: tickets for large sealed frames and sealed frame sets, one ticket per `MapBatch`; measured at M3 |
+| C8-2 | low | the random generator rarely moves a capability that is mapped executable | **fixed**: the frame-heavy mix now does so on purpose; the planted fault it had missed (a moved frame losing its ticket link) is caught by the random tests alone |
+| C8-3 | low | say that an abandoned destruction keeps executable mappings until a revoke from above | **documented** (§3.6) |
+

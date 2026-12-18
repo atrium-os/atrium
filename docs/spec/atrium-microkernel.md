@@ -281,6 +281,13 @@ allowance for their own kernel objects (threads, page tables, reply objects).
     endorsement was a right on the frame capability, which followed every copy and
     could not be taken back; then the tickets went but what was already mapped
     stayed.) The same holds for a JIT's bound grant and what it mapped.
+  - **Known cost, to be designed before `columen-core`:** one ticket capability per
+    executable mapping means one per code page per address space, about 2,500 for a
+    10 MB program in each process, and a JIT needs one bound-grant capability per
+    code page. The plan is tickets for large sealed frames and for sealed frame sets,
+    so that one ticket covers an image, and `MapBatch` taking one ticket for many
+    pages; it is counted in the paging measurements at M3 (§16.2, review finding
+    C8-1).
   - **Withdrawal per signing key.** The root task keeps, in its own CSpace, one
     owner's copy of the grant (`CopyOwner`) per key or publisher, and gives the
     verifier a plain copy of each. The verifier makes each ticket with the copy for
@@ -352,6 +359,10 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
   holder who keeps such a capability keeps `Seal` and executable mappings of that
   frame refused; the remedy is the usual one, a revoke from above (review finding
   C4-5).
+- **An abandoned destruction keeps its mappings.** A frame capability or a ticket in a
+  CNode whose destruction was started and not finished keeps its mapping until that
+  slot is cleared. Withdrawing the key, or any revoke from above, still reaches it
+  through the derivation tree and removes it (review finding C8-3).
 - **The kernel's own writes count.** A frame set as a thread's IPC buffer is written
   by the kernel, so `SetIPCBuffer` counts as a writable CPU mapping for as long as it
   is set: it is refused on a sealed or executable frame, and `Seal` is refused while
@@ -826,6 +837,8 @@ hardware reasons that would need to have changed.
 - **Page faults:** a fault goes to the memory manager and comes back as a mapping: about
   two IPCs plus the work, likely **3–5 times** a FreeBSD minor fault. Mitigated by mapping
   many pages per fault, mapping program images eagerly with large pages, and `MapBatch`.
+  Executable pages cost one ticket capability per mapping on top (§3.5) until tickets
+  cover frame sets; measure that with the rest at M3.
   Fault-heavy work (process start, `fork`, big allocations) is the main performance risk.
 - **`fork`:** slow by construction (copy-on-write through the memory manager). Atrium's
   own code mostly uses `posix_spawn` and `pdfork`+`exec`, which avoid most of it.

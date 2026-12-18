@@ -338,7 +338,22 @@ fn frame_heavy_op(s: &S, rng: &mut Rng) -> Op {
                 (access == Access::Exec).then(|| of_kind(s, rng, &[Kind::ExecGrant])),
             )
         }
-        7..=16 => frame_op(s, rng),
+        // Move one end of an executable mapping: the frame capability or
+        // the ticket or grant it was mapped with (review finding C8-2).
+        7 => {
+            let ends: Vec<SlotRef> = all_slots()
+                .filter(|r| matches!(s.mapping(*r), Ok(Some(m)) if m.access == Access::Exec))
+                .flat_map(|r| {
+                    let via = s.mapping(r).ok().flatten().and_then(|m| m.via);
+                    [Some(r), via].into_iter().flatten()
+                })
+                .collect();
+            if ends.is_empty() {
+                return frame_op(s, rng);
+            }
+            Op::Move(rng.pick(&ends), empty_slot(s, rng))
+        }
+        8..=16 => frame_op(s, rng),
         _ => random_op(s, rng),
     }
 }
