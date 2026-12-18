@@ -189,8 +189,10 @@ What the rework did not make go away:
 - The memory manager and root task join the kernel as code whose failure or update means
   a reboot. "Years of uptime" is restated as a goal that needs live hand-over of the
   memory manager, which is not designed yet.
-- The network stack and most drivers remain FreeBSD's C, confined rather than made safe.
-- Effort is four to six years to real hardware, and F-D2 (whether the FreeBSD-side
+- The review proposed running FreeBSD's network stack and drivers in cells through a
+  shim. Shankar chose native Rust ports of both instead (system spec §7–8): safer and
+  cleaner, and about a year more work.
+- Effort is five to seven years to real hardware, and F-D2 (whether the FreeBSD-side
   improvements should come first) is now milestone M0 rather than an open question, which
   still needs Shankar's agreement.
 

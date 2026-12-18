@@ -570,8 +570,8 @@ hardware reasons that would need to have changed.
   Fault-heavy work (process start, `fork`, big allocations) is the main performance risk.
 - **`fork`:** slow by construction (copy-on-write through the memory manager). Atrium's
   own code mostly uses `posix_spawn` and `pdfork`+`exec`, which avoid most of it.
-- **Network:** FreeBSD's own stack runs in a cell (system spec §7), so its tuning is
-  kept; the added cost is the ring hop on each side.
+- **Network:** a native Rust stack ported from FreeBSD's (system spec §7). The
+  algorithms are the same, but its tuning has to be re-earned by measurement.
 
 ### 16.3 Gates
 
@@ -604,12 +604,14 @@ kernel/user split is reconsidered; that is what the gates are for.
 | **M4** | IRQs, DMA domains, virtio block and network driver cells, fault injection | storm and DMA-fault gates pass | 3–4 months |
 | **M5** | live update | 1000 replacements under load, pause measured | 2–3 months |
 | **M6** | the FreeBSD personality library and jail server; the store | `sh`, a Rust daemon and a small build run unmodified; file gates | 6–12 months |
-| **M7** | the FreeBSD network stack in a cell; Atrium's services; frescod | a jailed Atrium app draws a window and fetches a page | 6–12 months |
+| **M7** | the native network stack and filter (started earlier, alongside M4, with IPv4, UDP and basic TCP); Atrium's services; frescod | a jailed Atrium app draws a window and fetches a page; the stack's differential and pf tests pass | 12–24 months |
 | **M8** | real hardware: NVMe, xHCI, a NIC, the AMD GPU on the R9700 box | the box boots to the desktop; all gates | 12 months or more |
 
-**Total: about four to six years to M8**, assuming FreeBSD's network stack is reused and drivers
-are native ports of FreeBSD's rather than written from nothing (system spec §7–8); longer without. This replaces the
-"3–5 years" of the investigation note, which assumed in-kernel services. M1 costs little
+**Total: about five to seven years to M8.** Drivers and the network stack are native
+Rust ports of FreeBSD's (system spec §7–8), chosen by Shankar over running FreeBSD's C on
+a shim; that costs roughly a year more than the shim would have and leaves no FreeBSD
+kernel code or compatibility layer in the system. This replaces the "3–5 years" of the
+investigation note, which assumed in-kernel services. M1 costs little
 and answers the questions the rest depends on.
 
 ## 18. Decisions
@@ -629,7 +631,7 @@ and answers the questions the rest depends on.
 | **MK-D11** | hardware target: x86-64 with an IOMMU first; arm64 in VMs only (§15) | new |
 | **MK-D12** | all MK decisions are provisional until M1's measurements | new |
 
-System-level decisions (personality as a library, the memory manager, porting FreeBSD's
+System-level decisions (personality as a library, the memory manager, native ports of FreeBSD's
 network stack and drivers, the critical set) are SY-D1 to SY-D6 in the system spec.
 
 ## 19. Changes from revision 1
@@ -638,7 +640,7 @@ network stack and drivers, the critical set) are SY-D1 to SY-D6 in the system sp
 |---|---|
 | G1 personality is the real trusted base | personality is a library in each cell plus a small per-jail server (system §5); honest trusted-base table (system §10) |
 | G2 no memory design | memory manager, paging, quotas, overcommit, shared-memory ownership (§3.4; system §4) |
-| G3 hardware and Solum's reasons | §15; VMs deferred and judged honestly (§15.3); FreeBSD network stack in a cell, drivers as native Rust ports of FreeBSD's (system §7–8) |
+| G3 hardware and Solum's reasons | §15; VMs deferred and judged honestly (§15.3); network stack and drivers as native Rust ports of FreeBSD's (system §7–8) |
 | G4 restarting stateful services | critical set and per-service restart table (system §9) |
 | X1 reply objects | server-supplied, as in seL4 MCS (§3.2, §6.1) |
 | X2 `Send` returning `Full` | `Send` delivers only to a waiting receiver; queues are rings (§4.1, §6.4) |

@@ -24,9 +24,9 @@ memory and was not rechecked today, it says so.
 - **FreeBSD compatibility is a library inside each cell**, not a shared server. We ship
   our own `libsys.so.7`; a bug in it can only hurt the cell it runs in. A small
   **per-jail server** holds what processes of one jail share (§5).
-- **The network stack is FreeBSD's own code run in a cell (§7); drivers are native Rust
-  ports of FreeBSD's drivers (§8).** Writing a TCP/IP stack, pf and a driver for every
-  device from nothing was the largest hidden cost in revision 1.
+- **The network stack and the drivers are native Rust, ported from FreeBSD's** (§7, §8):
+  the protocol and hardware knowledge is kept, FreeBSD's kernel conventions are not, and
+  each port is checked against the original. No FreeBSD kernel code runs in the system.
 - **Every service states what its restart costs the person** (§9). Some restarts are
   invisible; some lose connections or restart an app; three failures still mean a reboot.
 
@@ -42,7 +42,7 @@ was given. Nothing else. A jail becomes a cell with one sub-cell per process.
 | **supervisor** | starts, stops and restarts cells; reads manifests; mints capabilities; publishes the principal table (§3). The roles of `jaild` and `portcullisd` today | yes | Rust |
 | **verifier** | holds the `ExecGrant`; checks a sealed object's hash against a signed manifest before code is mapped executable | yes (stateless) | Rust |
 | **store** | Tessera: blocks, content-addressed objects, names, encryption (§6) | yes | Tessera core + Rust |
-| **network** | FreeBSD's TCP/IP stack and pf (§7) | yes | FreeBSD C on a compatibility layer |
+| **network** | one TCP/IP stack instance per persona, plus a small switch-and-filter cell (§7) | yes | Rust, ported from FreeBSD's stack |
 | **device manager** | bus enumeration, hands devices to driver cells, receives storm and IOMMU faults | yes | Rust |
 | **platform** | ACPI and AML, or the device tree; clocks, regulators | yes | ACPICA + Rust |
 | **power** | Moderamen and Laminar's controller; holds `Core` and `Platform` capabilities | yes | Rust |
@@ -294,31 +294,85 @@ measure exactly this.
   over a shared block allocator would narrow that; it is the recommended second step
   once a single store works, not part of v1.
 
-## 7. Network
+## 7. Network: a native stack ported from FreeBSD's
 
-**FreeBSD's TCP/IP stack and pf run in a network cell.** FreeBSD's stack has been run in
-user space before (libuinet, and F-Stack on DPDK; known from before, not rechecked today),
-so this is porting, not research. Atrium keeps the stack it already tunes and the pf rules
-`portcullisd` already writes.
+**Changed 2026-12-18 at Shankar's request:** the network stack is native too. It is a Rust
+stack written for this system, **ported from FreeBSD's stack the way drivers are** (§8):
+the protocol behaviour is kept, FreeBSD's kernel conventions are dropped. No FreeBSD
+kernel code runs anywhere in the system, and no compatibility layer exists.
 
-- **VNET stays.** Each jail has its own network stack instance as today, all inside the
-  one network cell in v1.
-- **Sockets** are rings between the library and the network cell, with socket buffers in
-  shared memory. Readiness for `kqueue` arrives as notifications.
-- **NIC drivers** are separate cells; packets cross on rings. Aura (Wi-Fi) keeps net80211
-  with the stack and its driver in a driver cell.
-- **A compatibility layer, for the stack only,** supplies what the stack expects from a kernel: `malloc` and UMA zones,
-  mbufs, mutexes and read-write locks (on `atrium-sync`), callouts, taskqueues, epoch
-  sections, kernel threads, `ifnet` glue and `sysctl`. Estimate 15–25k lines. Tracking
-  upstream is a rebase of the stack plus fixes to that layer.
-- **Restart:** TCP connections are lost; applications see a reset, as if the network had
-  dropped. Listening and UDP sockets are re-created by each library from its own record,
-  so servers do not need to restart. No attempt is made to carry TCP state across.
-- **Trust, stated plainly:** this is several hundred thousand lines of C, where much of
-  FreeBSD's memory-safety history lies. In a cell, a compromise yields a network
-  position across all jails (it can read and alter whatever TLS does not protect) and
-  nothing else: no files, no keys, no other cell's memory. One instance per persona is the
-  later narrowing step.
+### 7.1 What is kept and what is dropped
+
+| kept from FreeBSD | dropped |
+|---|---|
+| the TCP state machine and its corner cases, loss recovery (RACK, SACK), congestion control (CUBIC, NewReno), timers, path MTU handling, IPv4 and IPv6 with neighbour discovery and ARP, ICMP, UDP, fragment handling, routing lookup; pf's rule and state model, tables, NAT and scrub behaviour | mbufs, socket buffers and the socket layer, VNET, `ifnet`, netisr, epoch sections and the lock order, `sysctl` and `ioctl` configuration, pf's text and `ioctl` interface, and protocols Atrium does not use (SCTP, netgraph, ipfw, legacy tunnels) |
+
+The scope is what Atrium uses, taken from a census of today's system the same way the
+system-call scope is (§5.6).
+
+### 7.2 Shape
+
+Being native lets the stack follow this design instead of a monolithic kernel's:
+
+- **One stack instance per persona**, as separate cells, from the start. With FreeBSD's
+  code this was a later step because VNET shares one address space. A compromised stack
+  instance now reaches one persona's traffic, not everyone's.
+- **A small switch-and-filter cell** sits between the instances and the NIC drivers. It
+  holds the pf-equivalent filter and nothing else. It takes its rules from `portcullisd`
+  as a typed, validated rule set, not as text for another parser.
+- **A jail's network identity** (its address, its routes, its filter rules) is a
+  capability-scoped view inside its persona's instance, replacing VNET.
+- **Sockets** are rings between the personality library and the stack instance, with
+  buffers in shared memory, so data is not copied between cells. `kqueue` readiness
+  arrives as notifications.
+- **Packets are owned buffers** passed by reference through rings from driver to filter
+  to stack, with every length checked at each boundary.
+- **Async Rust throughout**: one task per connection's timers and one per ring, on the
+  executor of kernel §6.6, with no shared locks between connections' fast paths.
+- **Wi-Fi:** Aura's MLME, EAP and key handling are already Rust in user space
+  (`aura/aura-mlme` and its siblings); the 802.11 parts still taken from net80211 are
+  ported with the Wi-Fi driver.
+
+### 7.3 How correctness is checked
+
+A network stack's value is decades of interoperability fixes, so the port is judged
+against the original, not against the RFCs alone:
+
+1. **Differential testing against FreeBSD.** The same scripted packet exchanges are run
+   against FreeBSD's stack in a VM and against the port; the packets each emits are
+   compared, including timing classes (retransmit, delayed ACK, window updates).
+2. **FreeBSD's own regression tests** for TCP, IP and pf, re-targeted at the port. pf has
+   a large test suite; passing the part that matches our scope is a gate.
+3. **Fuzzing** of every packet parser and the TCP state machine, and model checking of
+   the state machine's invariants with Kani, as the rest of Atrium's Rust already is.
+4. **Interoperability runs** against real peers: Linux, Windows, macOS, common routers,
+   lossy and reordering links.
+5. **Performance against FreeBSD** on the same hardware (kernel §16.3).
+
+### 7.4 What it costs
+
+- **This is the largest single piece of new code in the system** after the personality
+  library. A rough estimate is 40–70k lines of Rust and one to two years of work, which
+  moves the whole plan from "four to six" to about **five to seven years** (kernel §17).
+- **Tuning has to be re-earned.** FreeBSD's throughput and latency under odd conditions
+  come from years of production use. The port starts from the same algorithms, but the
+  gate of "within 15% of FreeBSD" may take several rounds.
+- **Upstream fixes are tracked by hand**, as for drivers: the port records its FreeBSD
+  base commit, and changes to the files it came from are reviewed on a schedule.
+  Security advisories against FreeBSD's stack are checked against the port one by one;
+  memory-safety ones mostly will not apply, logic ones may.
+- **Until it is ready** there is no fallback stack. Early milestones need only virtio
+  networking with IPv4, UDP and basic TCP, so the stack is built in that order and each
+  milestone uses what exists.
+
+### 7.5 Restart and trust
+
+- **Restart:** TCP connections of that persona are lost; applications see a reset, as if
+  the network had dropped. Listening and UDP sockets are re-created by each library from
+  its own record, so servers do not need to restart. Other personas are unaffected.
+- **Trust:** a stack instance sees its persona's traffic that TLS does not protect. The
+  filter cell sees all packets and must be correct for isolation between jails on the
+  network; it is small and is the part to model first.
 
 ## 8. Drivers: native ports of FreeBSD's drivers
 
@@ -377,15 +431,12 @@ of it for ever.
    ported the same way, hardware knowledge kept, glue replaced.
 6. Wi-Fi (Aura) and Bluetooth (Vinculum's host stack is already Rust in user space).
 
-### 8.5 What still uses FreeBSD code as it is
+### 8.5 What is not ported
 
-- **The network stack and pf** (§7). A TCP/IP stack is not a driver: it is several
-  hundred thousand lines whose value is its tuned behaviour, and translating it is a
-  project of its own. It runs unchanged on a compatibility layer inside the network cell
-  only, and that layer now serves one tenant. Replacing it with a native stack is a
-  separate, later question.
-- **net80211** stays with the stack for the same reason.
-- **ACPICA** in the platform cell (BSD-style licence option, as FreeBSD uses it).
+**ACPICA** in the platform cell is used as it is. It is Intel's OS-independent ACPI
+interpreter (BSD-style licence option, as FreeBSD uses it), not FreeBSD code, and an AML
+interpreter is not something to rewrite without cause. It is confined to the platform
+cell.
 
 ## 9. Restart, and what still forces a reboot
 
@@ -412,7 +463,7 @@ of it for ever.
 |---|---|
 | a driver | drivers spec §6: a pause for storage and network; a re-enumeration for USB; lost GPU contexts for apps using the GPU directly |
 | store | a pause, target under 1 s; nothing lost that was acknowledged |
-| network | TCP connections reset; servers keep listening |
+| a network stack instance | that persona's TCP connections reset; servers keep listening; other personas unaffected |
 | verifier, device manager, power | nothing visible; new work waits for the restart. The power cell's absence means a safe default posture |
 | platform (ACPI) | usually nothing; AML state is re-read. Firmware that keeps hidden state across calls can misbehave after this, and that is a known risk |
 | supervisor | running cells keep running; nothing can start or stop until it is back. It rebuilds its tables from its own memory object and from what the kernel reports |
@@ -459,7 +510,7 @@ and firmware.
 | a cell holds only the authority it was granted | the above + supervisor | + 10–20k |
 | only verified code runs (outside `jit` and `build` cells) | the above + verifier and its signature code | + 3–5k and the crypto |
 | a persona's files stay private and intact | the above + store, key holder | + Tessera (48.5k lines of C today, moving to Rust) |
-| traffic not protected by TLS stays private | the above + network cell, NIC driver | + FreeBSD's stack, several hundred thousand lines of C |
+| traffic not protected by TLS stays private | the above + that persona's stack instance, the filter cell, NIC driver | + an estimated 40–70k lines of Rust |
 | what is on screen and typed stays private | the above + frescod, Tactus, GPU and display drivers | as today |
 | an app behaves as its code says | the above + its own copy of the personality library, its jail server | + 30–50k (library), 10–15k (jail server) |
 | the machine stays up | kernel, root task, memory manager; plus each driver's device not hanging the bus | |
@@ -474,7 +525,7 @@ for isolation, and a named list for everything else", not "a 10k-line trusted ba
 |---|---|---|
 | **SY-D1** | FreeBSD compatibility as a library in each cell (our own `libsys.so.7`, rebuilt dynamic linker, direct traps reflected) plus one small jail server per jail (§5) | **Yes** |
 | **SY-D2** | A memory manager that owns all data memory, with limits, overcommit, encrypted swap and revocation by substitution; it joins the critical set (§4, §9.3) | **Yes** |
-| **SY-D3** | FreeBSD's TCP/IP stack and pf in one network cell in v1; one per persona later (§7) | **Yes** |
+| **SY-D3** | A native Rust network stack and filter ported from FreeBSD's TCP/IP and pf, one instance per persona plus a small filter cell, checked by differential testing against FreeBSD. Chosen by Shankar 2026-12-18 (§7) | **Decided** |
 | **SY-D4** | Drivers are native Rust ports of FreeBSD's drivers on the driver kit, checked by trace comparison, with upstream changes tracked per driver; no BSD shim for drivers, so K-D2 stands. Chosen by Shankar 2026-12-18 (§8) | **Decided** |
 | **SY-D5** | Critical set of three (kernel, root task, memory manager); everything else restarts with the effects in §9.2; endpoints and rings outlive servers | **Yes** |
 | **SY-D6** | Two narrow exceptions to "only verified code runs": `jit` and `build` grants (§4.6); and Atrium's daemons run as FreeBSD programs on the library first (§5.6) | **Yes** |
