@@ -97,6 +97,8 @@ without a uid lookup.
 | **DMADomain** | an IOMMU context for one device function (or PASID) | maps only frames the holder owns (§6.3) |
 | **Domain** | a timing-isolation domain (a persona, the vault) | the scheduler flushes micro-architectural state between domains (R8) |
 | **Update** | the right to replace the kernel (§9) | held only by the supervisor |
+| **Core** | one CPU core's power controls: online/offline, idle-state table, performance hints, energy counters | held by the power cell (§11a) |
+| **Platform** | system sleep entry and wake sources | held by the power cell (§11a) |
 
 Virtual CPUs for running VMs inside cells (Vaahana, Peregrinus) are a later object type,
 not in v1.
@@ -142,8 +144,11 @@ Every blocking trap takes an optional **timeout**, so every wait in the system i
 | DMADomain | `Attach(device)`, `Map(frame, iova, rights)`, `Unmap` (returns only after IOTLB invalidation completes), `Detach` |
 | Domain | `Configure(flush policy, core set)` |
 | Update | `Stage(image)`, `Check`, `Commit`, `Abandon` (§9) |
+| Core | `SetOnline(bool)`, `SetIdleTable(states)`, `SetPerf(min, max, preference)`, `ReadCounters` (§11a) |
+| Platform | `Suspend(state, params)`, `SetWakeSource(irq, on)` (§11a) |
+| IRQHandler (addition) | `SetAffinity(core)`, `SetWake(on)` |
 
-That is 8 traps and about 45 methods. Adding either is a charter change (R2).
+That is 8 traps and about 50 methods. Adding either is a charter change (R2).
 
 ### 3.3 Faults are messages
 
@@ -512,6 +517,92 @@ state, get explicit state-export methods. Firmware and microcode follow their ow
 - Performance and efficiency cores are a SchedContext property; Laminar's classes and
   Moderamen's game mode become budget policies in user space.
 - Idle: the kernel parks idle cores in the deepest state the power cell allows.
+
+## 11a. Power and low-power states
+
+Asked 2026-12-18. This keeps the decisions of [power-and-sleep.md](power-and-sleep.md)
+(accepted 2026-12-17: Moderamen owns power policy, fewer than 5 wakeups a second on an
+idle desktop, deep idle states, S0ix/S3/PSCI with lock before sleep) and of
+[atrium-power-posture.md](atrium-power-posture.md) and [energy-policy.md](energy-policy.md)
+(one posture knob, a hard energy cap split by `water_fill`, "coordinated, not coupled").
+What changes is where each piece lives.
+
+### 11a.1 Mechanism in the kernel, policy in the power cell
+
+The **power cell** is Moderamen plus Laminar's controller, running in user space. It
+holds the Core and Platform capabilities. The kernel does only what must happen on the
+idle path or at ring 0:
+
+| in the kernel | in the power cell |
+|---|---|
+| pick an idle state when a core has nothing to run: the deepest state in the core's table whose exit latency fits both the next timer deadline and the tightest wait hint (§5.5); a bounded table lookup | the idle tables themselves, from ACPI `_LPI`/`_CST` or device-tree PSCI states via the platform cell |
+| enter the state: PSCI `CPU_SUSPEND`, `WFI`/`WFE`; `MWAIT` with C-state hints | posture, energy cap, `water_fill` across CPU, GPU and display |
+| write performance hints that need ring 0 (x86 HWP `IA32_HWP_REQUEST`); on arm64, CPPC or SCMI frequency control is a device the power cell drives itself | DVFS and core-parking decisions (Laminar's RLC loop) |
+| read energy counters (x86 RAPL, arm64 Activity Monitors) | turning counters into per-cell energy and the "what is using power" view |
+| take a core offline and back (PSCI `CPU_OFF`/`CPU_ON`, x86 INIT/SIPI) | which cores to park |
+| the last steps of system sleep (§11a.4) | everything before and after them |
+
+### 11a.2 Why this kernel idles well
+
+- **Tickless, always.** There is no periodic tick. A core's timer is programmed for its
+  next real deadline: a budget refill or a timeout a cell asked for.
+- **No kernel housekeeping.** The kernel has no threads, no deferred work, no timers of
+  its own. Every wakeup on the machine belongs to a cell and is counted against it, so
+  "who is waking the CPU" has an exact answer, and the 5-wakeups-a-second budget is
+  checkable per cell.
+- **Timer slack.** Every timeout carries a slack window (the wait hint sets it); the
+  kernel merges timers whose windows overlap into one wakeup.
+- **Async first helps.** Nothing spins in the kernel, rings batch work into fewer
+  doorbells, and long waits go straight to deep idle (§5.5).
+- **Interrupt steering.** Device interrupts can be routed to one housekeeping core
+  (`IRQHandler.SetAffinity`), so the others stay in their deepest state.
+- **Budgets are an energy lever.** Atrium's energy cap already splits power across CPU,
+  GPU and display with `water_fill`; on this kernel the CPU share becomes SchedContext
+  budgets, so a capped background app *cannot* spend more than its share.
+- **Polling is budgeted.** User-space polling of a ring (§5.6) is allowed only within a
+  cell's budget and only under the performance posture or for deadline-critical classes
+  (audio, games); the x86 `UMWAIT` maximum is set by the kernel. Otherwise cells wait.
+
+### 11a.3 Devices
+
+Device power (GPU GfxOff, display panel self-refresh and backlight, NVMe APST, PCIe
+ASPM, USB autosuspend, Wi-Fi power save) is each driver cell's job, as in
+power-and-sleep.md. Every class protocol gains `Suspend`, `Resume` and an idle hint, next
+to the epoch rules of §6.4. On laptops these decide battery life far more than the
+kernel does: a kernel can only let a machine sleep well, the drivers make it happen.
+
+### 11a.4 System sleep
+
+- **Primary: suspend-to-idle (S0ix / "modern standby", and arm64's equivalent).** Every
+  core in its deepest idle state, every device in its lowest state, wake on any wake
+  source. This needs no special kernel path: it is idle with devices off.
+- **S3 / PSCI `SYSTEM_SUSPEND`** where the platform has it: the power cell runs the
+  sequence (lock the screen and drop persona keys per power-and-sleep D2, suspend
+  drivers, have the platform cell evaluate ACPI `_PTS`/`_S3`), then calls
+  `Platform.Suspend`, and the kernel does the last steps: save per-core state, write back
+  caches, enter the state. Resume runs the same in reverse.
+- **The kernel's part is tiny** because nothing lives inside it between calls (§4.4):
+  per-core registers, the interrupt controller, the IOMMU and the timer. A driver that
+  fails to resume is restarted like any crashed driver (§6.4), rather than hanging the
+  machine, which is the most common way sleep goes wrong on other systems.
+- **Wake sources** are IRQHandlers marked with `SetWake` (lid, keyboard, RTC alarm,
+  wake-on-LAN). A **dark wake** (fetch mail, then sleep) runs with a small budget and the
+  screen off, so it cannot drain the battery.
+- Hibernation (S4) is later; it writes state only to encrypted storage, with the
+  persona keys handled as for sleep.
+
+### 11a.5 Gates
+
+Measured against FreeBSD on the same machine, as in §13:
+
+| gate | target |
+|---|---|
+| wakeups on an idle, locked desktop | under 5 a second, every one attributed to a cell |
+| idle package power | equal or lower |
+| deepest idle-state residency on an idle desktop | equal or higher |
+| suspend-to-idle drain | measured per hour; equal or lower |
+| resume to unlocked screen | under 1 s after the firmware hands over |
+| suspend/resume soak | 1000 cycles with no lost device and no restart needed beyond driver cells |
 
 ## 12. Milestones
 
