@@ -1,5 +1,13 @@
 # A secure OS from first principles, then constrained
 
+> **Amended 2026-12-18** after the [critical review](2026-12-18-microkernel-design-review.md).
+> "No root" below means no ambient super-user and no global namespace. The design does
+> have a root of authority (the root task, then the supervisor), and its trusted base is
+> listed honestly in [atrium-microkernel-system.md](../spec/atrium-microkernel-system.md)
+> §10. The parts of this note that can be done on FreeBSD today are milestone M0 of the
+> [kernel spec](../spec/atrium-microkernel.md) §17.
+
+
 **Status: design study, 2026-12-18.** Shankar: "since you know the Atrium philosophy, how
 would a secure OS built from ground-up look like? maybe we start there and then constrain
 it." Companion to [the kernel investigation](2026-12-18-atrium-kernel-investigation.md),

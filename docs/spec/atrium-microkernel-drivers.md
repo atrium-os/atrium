@@ -1,11 +1,16 @@
 # Drivers on the Atrium microkernel: low power by default, full speed on demand
 
-**Status: draft spec, 2026-12-18.** Nothing is built. Shankar: "can you design the driver
-architecture to save power and yet be performant when necessary?"
+**Status: draft spec, revised 2026-12-18 after the
+[critical review](../reviews/2026-12-18-microkernel-design-review.md).** Nothing is built
+or measured. Shankar: "can you design the driver architecture to save power and yet be
+performant when necessary?" The revision adds limits on leases (§3.5), an honest account
+of what a driver restart costs (§6.1), handling of misbehaving devices (§7.1), drivers
+ported from FreeBSD (§9.1), and corrects the claim about energy attribution (§10).
 
-**Builds on:** [atrium-microkernel.md](atrium-microkernel.md) §6 (drivers as cells,
-restart by epoch), §5.5–5.6 (async first, rings, wait hints), §11a (power cell, Core and
-Platform objects); [power-and-sleep.md](power-and-sleep.md) (Moderamen owns policy,
+**Builds on:** [atrium-microkernel.md](atrium-microkernel.md) revision 2: §7 (interrupts,
+DMA, hardware faults), §6.4 and §6.6 (rings, async first, wait hints), §9 (power cell,
+Core and Platform objects); [atrium-microkernel-system.md](atrium-microkernel-system.md)
+§8 (FreeBSD drivers through a shim), §9 (restart); [power-and-sleep.md](power-and-sleep.md) (Moderamen owns policy,
 inhibitor leases, under 5 wakeups a second); [atrium-power-posture.md](atrium-power-posture.md)
 (one posture knob, energy cap split by `water_fill`, "generic above the line, per-device
 below"); [energy-policy.md](energy-policy.md) ("coordinated, not coupled").
@@ -31,8 +36,10 @@ below"); [energy-policy.md](energy-policy.md) ("coordinated, not coupled").
   state; each driver acts on them with its own mechanism. No global controller reaches
   into drivers.
 - **Everything is attributable**: every lease has a holder, so "what is keeping the GPU
-  awake" and "which app used this much battery" have exact answers, in Curia and on the
-  command line.
+  awake" has an exact answer, and "which app used this much battery" has a reasoned
+  estimate (§10), in Curia and on the command line.
+- **Leases are limited** (§3.5), so they cannot become the wakelocks that drained early
+  Android phones.
 
 ## 2. Device power states
 
@@ -108,6 +115,26 @@ quiet times shrink under powersave and on battery, and grow under performance.
 - A lease is revocable like any capability: closing an app, locking a persona or entering
   sleep revokes its leases, and the device can drop.
 
+### 3.5 Limits on leases
+
+A lease that keeps hardware awake is the same thing as an Android wakelock, and those are
+remembered for apps that held them forever. Four rules prevent that:
+
+- **The manifest decides the class.** An app may ask only for the lease classes its
+  signed manifest grants. Realtime is for audio and the compositor; ordinary apps get
+  interactive while they are in front and background otherwise.
+- **Use it or lose it.** A lease with no request under it for a short time (a few of the
+  device's wake latencies) lapses on its own and must be asked for again. Holding a lease
+  costs nothing only while it is doing work.
+- **Foreground rule.** An interactive lease is honoured at interactive class only while
+  its holder has a visible window or an audible stream; otherwise it is treated as
+  background, whatever it says.
+- **Background has a budget.** Each app has a daily allowance of device-awake time for
+  background leases, set by the power cell and shown in Curia. When it is spent, the
+  app's background work only piggybacks on wakes that happen anyway.
+
+The power cell can revoke any lease, and every lease is listed with its holder.
+
 ## 4. Full speed when it matters
 
 ### 4.1 Boost
@@ -144,7 +171,7 @@ interactive lease that expires if no request follows. This is Karythra's TSU pre
 
 This is the hybrid Linux NAPI uses for networking, applied to NVMe, network and
 high-rate USB. Polling is allowed only within the cell's budget and, outside realtime
-classes, only under balanced or performance posture (microkernel §11a.2). Where the CPU
+classes, only under balanced or performance posture (kernel §9). Where the CPU
 offers low-power waits on memory (arm64 `WFE`/`WFET`, x86 `UMWAIT`), a polling driver
 waits that way between bursts.
 
@@ -162,7 +189,7 @@ Background requests carry a deadline. The driver kit holds them until either the
 wakes for another reason (piggyback on the next wake) or the deadline arrives. Mail sync,
 index updates, maintenance and backups therefore wake storage and radio
 together, once, instead of each on its own schedule. This is the device-level form of the
-timer slack in microkernel §11a.2.
+timer slack in kernel §9.
 
 ### 5.2 Coalescing
 
@@ -194,10 +221,27 @@ nothing is connected). This is safe to do often only because waking is cheap (§
 - A driver keeps everything needed to resume as a **sealed object**: loaded firmware,
   device configuration, calibration, the last link-training result, queue layouts. Resume
   from Sleep or Off restores from it instead of re-discovering the device.
-- **Resume and restart are one path.** A driver restarted after a crash (microkernel
-  §6.4) and a driver resuming from Off both start from the warm state and the current
+- **Resume and restart are one path.** A driver restarted after a crash (system spec
+  §9.1) and a driver resuming from Off both start from the warm state and the current
   epoch. One code path, tested on every resume, so the crash path is never untested.
 - IOMMU mappings stay in place across Sleep and Off; there is nothing to remap.
+
+### 6.1 What a restart costs
+
+Restarting a driver is not invisible for every class, and revision 1 implied it was.
+
+| class | what the person or app sees |
+|---|---|
+| NVMe, wired network | a pause while the device is reset and queues are rebuilt (target well under a second); requests not acknowledged are sent again under the new epoch |
+| Wi-Fi | a re-association; connections usually survive if it is quick |
+| USB controller | every device on it is enumerated again; open device handles see a disconnect and reconnect |
+| audio | an audible gap |
+| display | a flicker or a mode set |
+| GPU | **contexts are lost.** Apps that use the GPU directly get the device-lost error their API defines (Vulkan's `VK_ERROR_DEVICE_LOST`) and must rebuild; frescod rebuilds from its retained scene, so ordinary windows come back by themselves. A game mid-frame does not |
+| input, Bluetooth | a brief loss of input; Bluetooth links reconnect |
+
+A driver that restarts repeatedly is stopped and its device marked failed, with a notice
+to the person, rather than looping.
 
 ## 7. Coordination with the power cell
 
@@ -210,6 +254,19 @@ nothing is connected). This is safe to do often only because waking is cheap (§
 - **System sleep**: the power cell asks every driver to suspend, in tree order. Each has
   a bounded time; a driver that does not answer is reset and its cell restarted in the
   suspended state, so one bad driver can never stop the machine from sleeping or waking.
+
+### 7.1 Devices that misbehave
+
+- **Interrupt storms.** Level-triggered lines are masked until the driver acknowledges, so
+  a stuck line costs one interrupt per acknowledgement. MSI sources are rate-metered by
+  the kernel and disabled when over their limit (kernel §7.1); until the meter trips, a
+  storm costs CPU on one core for the detection period. The device manager then resets
+  the device, restarts its driver, and if the storm returns runs the device in low-rate
+  polling or marks it failed.
+- **Stuck transitions.** A power transition that overruns its table's latency by a margin
+  resets the device (§9).
+- **DMA faults** are reported to the device manager, which treats repeated faults like a
+  storm.
 
 ## 8. Per-class policy
 
@@ -249,13 +306,26 @@ device-tree dependencies, suspend and resume ordering, epochs, energy accounting
 watchdog on stuck transitions (a transition that overruns its table's latency by a
 margin resets the device).
 
+### 9.1 Drivers ported from FreeBSD
+
+Most drivers at first will be FreeBSD's, running in a driver cell through the BSD shim
+(system spec §8), wrapped to present this interface. Such a driver gets coarse control
+only: the kit can ask it to suspend and resume, and it keeps whatever runtime power
+management it does itself (NVMe APST, USB selective suspend). Leases still decide *when*
+it may suspend. The finer moves of §4 and §5 apply fully only to drivers written on the
+kit, so the gates in §11 are judged per driver, and a ported driver that misses its
+power gate is the signal to rewrite that one.
+
 ## 10. Accounting and visibility
 
 - The kit records state residency and transitions; energy is residency times the table's
   power, or real counters where the device has them (GPU SMU, battery fuel gauge,
   RAPL for the package).
-- Energy is attributed to lease holders in proportion to their leases, so per-app and
-  per-persona energy is exact enough to show.
+- Energy is attributed to lease holders in proportion to their leases. This is an
+  **estimate**: table values are typical figures, shared devices have no true per-client
+  split, and platform power outside any device is spread by rule. It is good for ranking
+  apps and spotting a drain, not for billing. Where real counters exist the totals are
+  reconciled against them, and the display says "about".
 - Curia shows "what is using power" and "what is keeping the machine awake"; the same
   lists are on the command line (cli-parity).
 
@@ -265,13 +335,16 @@ Measured against FreeBSD on the same machine (at least 3 runs per arm):
 
 | gate | target |
 |---|---|
-| idle locked desktop: device-caused wakeups | each attributed to a lease; total within the microkernel §11a.5 budget |
+| idle locked desktop: device-caused wakeups | each attributed to a lease; total under 5 a second, the budget of power-and-sleep.md |
 | idle device power (NVMe, NIC, Wi-Fi, GPU, display) | each at its table's deepest allowed state within its hysteresis time |
 | first frame after a touch on an idle machine | no slower than FreeBSD with the same drivers |
 | NVMe 4K random read latency and sequential throughput | within 10%; polling engaged only under load |
 | network throughput and latency under load / when idle | within 10% / no added latency beyond the lease's tolerance |
 | audio | no underruns under a realtime lease with everything else at powersave |
 | suspend/resume soak | 1000 cycles; a driver that fails is restarted, never hangs the machine |
+| idle power of the whole machine, screen on and screen off | no worse than FreeBSD on the same hardware; better is the aim, not a promise |
+| interrupt storm injected at 1M a second on one MSI source | source disabled within 10 ms; audio and compositor budgets unaffected on other cores |
+| a lease left idle | lapses by itself; no device is held awake by a holder doing no work |
 
 ## 12. Decisions for Shankar
 
@@ -283,3 +356,4 @@ Measured against FreeBSD on the same machine (at least 3 runs per arm):
 | **DR-D4** | Background requests batched to a deadline, piggybacking on other wakes (§5.1) | **Yes** |
 | **DR-D5** | Warm state as a sealed object; resume and restart share one path (§6) | **Yes** |
 | **DR-D6** | One shared driver kit owns the policy; drivers implement only state entry, warm state and serving (§9) | **Yes** |
+| **DR-D7** | Limits on leases: class from the manifest, use-it-or-lose-it, the foreground rule, a background budget (§3.5) | **Yes** |

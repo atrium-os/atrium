@@ -173,6 +173,27 @@ design yet.
 6. **F-D2**: start the FreeBSD-side improvements regardless.
 7. Treat MK-D1 to MK-D7 as provisional until M1 measures them.
 
+## 7. Resolution (2026-12-18)
+
+Shankar asked for the design to be reworked to fix these findings. The fixes are in
+revision 2 of [atrium-microkernel.md](../spec/atrium-microkernel.md) (its §19 maps every
+finding to a section), the new
+[atrium-microkernel-system.md](../spec/atrium-microkernel-system.md) (G1 to G4), and the
+revised [atrium-microkernel-drivers.md](../spec/atrium-microkernel-drivers.md) (X5, X12,
+C9, C10).
+
+What the rework did not make go away:
+
+- Nothing is measured. Page-fault cost through a user-space pager is now the named main
+  risk, checked at M3.
+- The memory manager and root task join the kernel as code whose failure or update means
+  a reboot. "Years of uptime" is restated as a goal that needs live hand-over of the
+  memory manager, which is not designed yet.
+- The network stack and most drivers remain FreeBSD's C, confined rather than made safe.
+- Effort is four to six years to real hardware, and F-D2 (whether the FreeBSD-side
+  improvements should come first) is now milestone M0 rather than an open question, which
+  still needs Shankar's agreement.
+
 ## Sources
 
 - Atmosphere: [SOSP 2025 paper](https://mars-research.github.io/doc/2025-sosp-atmo.pdf),
