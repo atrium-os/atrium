@@ -325,6 +325,9 @@ them to one executor waiting on one notification is a change of transport, not o
 
 ## 6. The device-driver model
 
+Power-aware driving (leases, boost, predictive wake, batching, warm resume) is specified in
+[atrium-microkernel-drivers.md](atrium-microkernel-drivers.md).
+
 ### 6.1 A driver is a cell
 
 A driver cell is given exactly:
