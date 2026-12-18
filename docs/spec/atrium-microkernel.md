@@ -1,0 +1,465 @@
+# The Atrium microkernel
+
+**Status: draft spec, 2026-12-18.** Nothing is built. Working name until Shankar picks one
+(NAMING.md; "Cardo" was suggested). Asked by Shankar the same day: "what is our
+device-driver model? what is our method to transition from os level protected mode to
+userspace? ipcs? syscalls? do we do formal verification of the kernel to harden it? the
+ultimate objective is a system that can stay up for years without hanging/crashing and
+requiring a shutdown.. live kernel patching should be designed in from scratch".
+
+**Decided so far (Shankar, 2026-12-18):** a true microkernel with a very small trusted
+surface; content addressing in the kernel only as guaranteed immutability (sealed objects).
+
+**Background, in order:**
+[kernel investigation](../reviews/2026-12-18-atrium-kernel-investigation.md) (why not a
+FreeBSD port), [secure OS from first principles](../reviews/2026-12-18-secure-os-first-principles.md)
+(the principles P1–P12 and the constraints), [kernel design for 2026](../reviews/2026-12-18-kernel-design-2026.md)
+(the charter R1–R13 this spec implements). FreeBSD stays the shipped kernel while this
+is built.
+
+## 1. Short answer
+
+- **Objects and capabilities.** The kernel manages a dozen object types (§2): untyped
+  memory, frames, sealed objects, address spaces, threads, scheduling contexts, endpoints,
+  notifications, reply objects, capability tables, IRQ handlers, DMA domains, and one
+  update object. Every operation is an invocation of a capability. There are no paths,
+  users, files, sockets or devices in the kernel.
+- **System calls (§3).** Nine traps: `Call`, `ReplyRecv`, `Send`, `NBSend`, `Recv`,
+  `NBRecv`, `Signal`, `Wait`, `Yield`. Everything else (map a page, start a thread, revoke
+  a grant) is a typed method invoked on an object's capability through `Call`. About 45
+  methods in all, each with its rights and a worst-case time.
+- **Entering and leaving the kernel (§4).** arm64: user at EL0, kernel at EL1, `SVC` for
+  calls; x86-64: ring 3 to ring 0 through FRED where the CPU has it, `SYSCALL` otherwise.
+  The kernel is **event-driven with one stack per core**: it never blocks inside itself,
+  so between two calls its whole state is the objects in memory. That one choice is what
+  makes proofs tractable, hangs impossible inside the kernel, and live replacement simple.
+- **IPC (§5).** Synchronous call/reply for requests, with the caller's CPU budget lent to
+  the server; notifications for events and interrupts; shared-memory rings plus doorbells
+  for bulk data; sealed objects for immutable payloads. Aqueduct runs on top.
+- **Drivers (§6)** are ordinary cells: a device's registers, an IRQ bound to a
+  notification, and a DMA domain (IOMMU context). Every driver protocol is restartable, so
+  a driver crash is a device reset and a reconnect, not a system crash. The only device
+  code in the kernel is the interrupt controller, timer, IOMMU and CPU power states.
+- **Verification (§7).** An executable model of the kernel in Rust; Verus proofs that the
+  implementation refines it for the core (capabilities, revocation, memory, IPC,
+  budgets); proofs that the kernel cannot panic; Kani on the arch layer's pure logic;
+  model-based fuzzing for the rest. Honest scope: core proved, assembly and hardware
+  interfaces tested.
+- **Uptime (§8).** The kernel cannot leak (no heap), cannot hang (bounded calls, no
+  blocking inside), and is proved panic-free. Everything above it is restartable under a
+  supervisor tree. What can still force a reboot is listed, and is short.
+- **Live kernel update (§9)** is whole-kernel replacement, not function patching: a new
+  signed kernel image is loaded, every core meets at the kernel boundary, the new kernel
+  adopts the old one's objects through a proved migration, and the system carries on.
+  DMA and devices keep running through it. Target pause under 1 ms when no object layout
+  changes.
+
+## 2. Objects and capabilities
+
+### 2.1 Capabilities
+
+A capability is a 32-byte slot in a capability table (CNode):
+
+| field | bits | meaning |
+|---|---|---|
+| object | 64 | physical address of the object, never exposed to user space |
+| type | 8 | object type |
+| rights | 16 | read, write, grant, grant-reply, exec-mint, map, revoke, debug, … per type |
+| badge | 64 | set when a capability is minted; delivered to the receiver on every message (§5.1) |
+| generation | 32 | detects stale capabilities after an object is recycled |
+| derivation links | rest | position in the derivation tree, for complete revocation (§2.3) |
+
+The layout keeps CHERI's shape (bounds, rights, sealing), so a future CHERI port maps
+kernel capabilities onto hardware ones. User space names capabilities by slot index in its
+own CNode; it never sees the slot's contents.
+
+**Rights only narrow.** `Mint` and `Copy` produce a child with equal or fewer rights.
+**Badges are set once**, by whoever mints; Atrium's supervisor puts the principal there
+(person, persona, app, publisher, instance), so every server knows exactly who is calling
+without a uid lookup.
+
+### 2.2 Object types
+
+| object | what it is | notes |
+|---|---|---|
+| **Untyped** | a power-of-two range of physical memory | the only source of kernel objects (`Retype`); holding it is holding memory (R5) |
+| **Frame** | a page or large page of memory | mappable; device frames are uncached and cannot be retyped |
+| **Sealed** | a frame set made permanently read-only | content addressing's kernel half; mappable read-only or, through `ExecMint`, executable (R10) |
+| **AddressSpace** | a page-table root with an ASID/PCID | page-table pages come from the owner's untyped |
+| **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode | no kernel stack: the kernel's stack is per core |
+| **SchedContext** | a CPU budget, period, and core | a thread runs only with one; passive servers borrow the caller's (§5.1) |
+| **Endpoint** | a rendezvous for synchronous messages | queues of waiting senders and receivers |
+| **Notification** | a 64-bit word of event bits | asynchronous; IRQs and ring doorbells land here |
+| **Reply** | a one-shot right to answer one call | made by `Call`, consumed by the reply |
+| **CNode** | a table of 2^n capability slots | the kernel's only naming structure |
+| **IRQHandler** | the right to receive and acknowledge one interrupt line or MSI vector | bound to a notification |
+| **DMADomain** | an IOMMU context for one device function (or PASID) | maps only frames the holder owns (§6.3) |
+| **Domain** | a timing-isolation domain (a persona, the vault) | the scheduler flushes micro-architectural state between domains (R8) |
+| **Update** | the right to replace the kernel (§9) | held only by the supervisor |
+
+Virtual CPUs for running VMs inside cells (Vaahana, Peregrinus) are a later object type,
+not in v1.
+
+### 2.3 Revocation
+
+Every capability is a node in a derivation tree. `Revoke` on a capability deletes all its
+descendants; `Revoke` on an untyped deletes every object made from it, and the memory
+returns to the untyped's holder. Revocation is the only way objects die, so there is no
+reference counting in the kernel and no use-after-free of kernel objects. Long revocations
+are preemptible (§4.4) and resumable.
+
+## 3. The call set
+
+### 3.1 Traps
+
+| trap | effect | blocks? |
+|---|---|---|
+| `Call(cap, msg)` | send to an endpoint and wait for the reply; or invoke a method on any other object | yes (endpoint) / no (methods) |
+| `ReplyRecv(reply, ep, msg)` | answer one call and wait for the next, in one trap (the server fast path) | yes |
+| `Send(ep, msg)` / `NBSend` | one-way message; `NBSend` drops if no receiver | `Send` yes |
+| `Recv(ep)` / `NBRecv` | wait for (or poll) a message or notification bound to the thread | `Recv` yes |
+| `Signal(ntfn)` | OR bits into a notification | no |
+| `Wait(ntfn)` | wait for bits, return and clear them | yes |
+| `Yield` | give up the rest of the current budget slice | no |
+
+Every blocking trap takes an optional **timeout**, so every wait in the system is bounded
+(the project rule "bound every wait loop" holds at the lowest level).
+
+### 3.2 Methods (invoked through `Call`)
+
+| object | methods |
+|---|---|
+| Untyped | `Retype(type, size, count, dest slots)` |
+| CNode | `Copy`, `Mint(rights, badge)`, `Move`, `Delete`, `Revoke`, `Rotate` |
+| Frame | `Map(as, vaddr, rights, cache)`, `Unmap`, `Seal` → Sealed |
+| Sealed | `Map(as, vaddr, read)`, `ExecMint(as, vaddr)` (needs exec-mint right) |
+| AddressSpace | `AssignASID`, `MapTable`, `Flush` |
+| Thread | `Configure`, `SetSpace`, `SetIPCBuffer`, `SetFaultEndpoint`, `SetPriority`, `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (debug right only) |
+| SchedContext | `Configure(budget, period, core, domain)`, `Consumed` |
+| IRQHandler | `SetNotification`, `Ack`, `Clear` |
+| DMADomain | `Attach(device)`, `Map(frame, iova, rights)`, `Unmap` (returns only after IOTLB invalidation completes), `Detach` |
+| Domain | `Configure(flush policy, core set)` |
+| Update | `Stage(image)`, `Check`, `Commit`, `Abandon` (§9) |
+
+That is 9 traps and about 45 methods. Adding either is a charter change (R2).
+
+### 3.3 Faults are messages
+
+A thread's page fault, undefined instruction, alignment fault, CFI violation (PAC, BTI,
+GCS, CET), tag mismatch (MTE) or timeout is turned into a message on its **fault
+endpoint**, normally held by the supervisor. The kernel never kills anything by policy;
+the supervisor decides to restart, debug or drop. This is how crashes become restarts (§8).
+
+## 4. Entering and leaving the kernel
+
+### 4.1 Privilege levels
+
+| | user | kernel | not used in v1 |
+|---|---|---|---|
+| **arm64** | EL0 | EL1 | EL2 (VHE only later, for VCPUs), EL3 (firmware; PSCI calls only) |
+| **x86-64** | ring 3 | ring 0 | VMX root/non-root later, for VCPUs |
+
+### 4.2 How a call enters
+
+- **arm64:** `SVC #0` with the trap number in `x7`, the capability index in `x0` and up to
+  six message words in `x1`–`x6`; longer messages use the thread's IPC buffer (up to 120
+  words and 4 capabilities), which the kernel reads **once** (R4). Interrupts and faults
+  enter through the vector table at `VBAR_EL1`.
+- **x86-64:** **FRED** (Flexible Return and Event Delivery) where the CPU has it: one
+  hardware-defined entry for syscalls, interrupts and exceptions, with no `swapgs` and no
+  stack switching tricks, which removes a long list of historic entry bugs. Without FRED:
+  `SYSCALL`/`SYSRET`, with the return path checking for a canonical user RIP (the
+  `SYSRET` privilege bug) and using `IRET` when in doubt. Same register convention in
+  spirit: trap in `rax`, capability in `rdi`, message words in `rsi`, `rdx`, `r10`, `r8`,
+  `r9`, `r12`.
+- **Fast path:** `Call` and `ReplyRecv` between two threads on the same core with
+  register-sized messages and no capability transfer take a short, separately verified
+  path (target: a few hundred cycles, as in seL4).
+
+### 4.3 Address spaces and the kernel's own mapping
+
+- The kernel is **not mapped in user address spaces** (R8). On arm64 the user's `TTBR1`
+  maps only a small entry trampoline, switched to the full kernel tables on entry; `E0PD`
+  is set where present; ASIDs make both switches free of TLB flushes. On x86-64 the same
+  with PCIDs (a KPTI-style split, always on).
+- Hardware user-memory guards are always on: PAN and PXN/UXN on arm64; SMAP and SMEP on
+  x86-64. The kernel reads user memory only through one copy routine.
+- CFI is on in the kernel: PAC on return addresses and BTI landing pads (arm64), CET
+  shadow stack and IBT (x86-64). User cells get the same (GCS on arm64 where present).
+- Switching between timing domains (§2.2 Domain) flushes branch predictors, L1D and
+  other per-core state the CPU allows flushing.
+
+### 4.4 Event-driven kernel, one stack per core
+
+- The kernel runs with interrupts masked and never sleeps. A call either finishes or
+  leaves the thread blocked *as data in an object* (a queue on an endpoint) and returns to
+  another thread. There is no kernel thread and no saved kernel stack.
+- Long operations (revoking a large tree, clearing a large retyped region) have
+  **preemption points**: they check for a pending interrupt every bounded step, record
+  progress in the object, and restart the call later. So every entry has a proved
+  worst-case time (R7).
+- **Multicore v1:** one kernel lock, held for the few microseconds a call takes. seL4
+  shows this scales well for short calls; we measure on 8–16 cores before any finer
+  locking, and keep the per-core fast path lock-free where the proof allows. A clustered
+  design (a kernel instance per core group) is the fallback if the lock shows up.
+
+## 5. IPC
+
+### 5.1 Synchronous calls
+
+- `Call` on an endpoint transfers the message and, optionally, up to 4 capabilities, and
+  gives the server a **Reply** object. The server's `ReplyRecv` answers and waits.
+- The receiver gets the **badge** of the capability the caller used. Atrium identity
+  (person, persona, app, publisher, instance) arrives with every request, unforgeably.
+- **Budget lending:** servers are *passive* (they have no SchedContext of their own); the
+  caller's budget runs the server for the length of the call. A hostile client cannot make
+  a server work on someone else's time, and priority inversion through servers cannot
+  happen.
+- A call can time out; a server that dies mid-call makes the caller's call return an
+  error (the Reply object is revoked), never a hang.
+
+### 5.2 Notifications
+
+Async event bits. Interrupts, ring doorbells, timers and "data ready" all land here. A
+thread can wait on one notification and one endpoint at once.
+
+### 5.3 Rings and sealed objects for bulk data
+
+- **Rings:** two cells share frames (granted by capability), lay out a ring buffer, and
+  ring each other's notification. No kernel copy, no kernel parsing. This is how block I/O,
+  network frames, audio, input events and GPU submission move. It is io_uring's speed
+  without io_uring's in-kernel engine.
+- **Sealed objects:** immutable payloads (a Fresco scene, a file block, an update chunk)
+  pass as a capability to a sealed object: zero-copy, and the receiver reads exactly what
+  the sender produced.
+
+### 5.4 Aqueduct on top
+
+Aqueduct's envelope and class registry map directly: a connection is an endpoint
+capability; the envelope is the message; CAS payloads are sealed objects; Aqueduct's
+"who is calling" is the badge. The service layer above Aqueduct changes little.
+
+## 6. The device-driver model
+
+### 6.1 A driver is a cell
+
+A driver cell is given exactly:
+
+- **MMIO:** device frames for its function's registers (uncached, not executable).
+- **Interrupts:** an IRQHandler bound to a notification (MSI/MSI-X vectors through the
+  interrupt remapper; legacy lines only where nothing else exists).
+- **DMA:** a DMADomain for its function, and frames it may map into it.
+- **Budget:** a SchedContext.
+- **Upstream:** an endpoint to the device manager and the class protocol it serves.
+
+It holds no secrets, no files and no network unless its job is the network. Drivers that
+parse hostile input (USB class drivers, Bluetooth, Wi-Fi frames) are split as Atrium
+already does: the controller driver moves bytes, a separate cell parses them.
+
+### 6.2 Who owns what
+
+| piece | where |
+|---|---|
+| interrupt controller (GICv3/v4, APIC/x2APIC), timers, IOMMU programming, CPU idle and power states (PSCI, MWAIT/ACPI C-states via the power cell's hints) | **kernel** arch layer: the only device code in the kernel |
+| ACPI tables and the AML interpreter; device tree | **platform cell** (AML is firmware-supplied bytecode: interpreted outside the kernel) |
+| PCI enumeration, config space, resets, power | **device manager cell** (Dispensator's successor): hands each function's capabilities to its driver cell |
+| NVMe, virtio, xHCI, NICs, AMD GPU and display, audio controllers, Wi-Fi | one **driver cell** per device |
+| USB class drivers (HID, storage, audio, Bluetooth HCI), filesystems on removable media | separate **parser cells**, as Tactus, Vinculum and Capsa are today |
+
+### 6.3 DMA safety
+
+- No device runs before its IOMMU domain exists; default deny. Interrupt remapping on.
+- A DMADomain maps only frames whose capability the driver holds, and the kernel records
+  each mapping in the frame's derivation tree: revoking the frame unmaps it from the IOMMU
+  **and waits for the IOTLB invalidation to complete** before the memory can be reused
+  (a classic driver use-after-free).
+- ATS (device-side translation caching) is off for any device that is not soldered down.
+
+### 6.4 Restartable by contract
+
+Every class protocol (block, network, input, audio, display, USB transfer) carries an
+**epoch** and uses idempotent requests. When a driver faults: the supervisor revokes its
+cell, the device manager resets the function (FLR or controller reset), the IOMMU domain
+is cleared, a fresh driver cell starts, and clients see "epoch changed", resubmit what was
+in flight and carry on. Fresco clients already survive a renderer restart this way
+(fresco-recovery.md); every driver protocol must do the same before it ships.
+
+### 6.5 Performance
+
+The data path never enters the kernel except for doorbells: the driver maps its queues,
+the client maps its ring, interrupts arrive as notification bits. A driver may poll with
+its own budget when latency matters more than power (NVMe, audio).
+
+## 7. Formal verification
+
+### 7.1 What is proved, and how
+
+| layer | method | properties |
+|---|---|---|
+| **Abstract model** | an executable specification in Rust: kernel state as plain data, each trap and method as a pure function | the reference everything else is checked against |
+| **Core** (capabilities, derivation tree, retype, revoke, IPC transfer, scheduler and budgets, sealed objects, update migration) | **Verus**: the implementation refines the model | rights never grow; revocation is complete; objects never overlap; untyped memory is never handed out twice; a sealed object never becomes writable; one cell cannot read or write another's memory without a capability; budgets are enforced |
+| **Whole kernel** | Verus and the compiler: **no panics**, no arithmetic overflow, no out-of-bounds index, no `unwrap` | the kernel cannot crash on any input (§8) |
+| **Bounded time** | static WCET analysis per call on the compiled binary, plus a proof that every loop has a preemption point | the kernel cannot hang (R7) |
+| **Arch layer** (entry assembly, context switch, page-table formats, cache and TLB maintenance) | **Kani** for the pure logic (page-table encoders, register packing); review and model-based tests for assembly; later, ISA semantics (Sail models for Arm and x86) | the small part no prover covers yet, kept to a few thousand lines |
+| **Above the kernel** | Kani and Miri as today (1178 harnesses); fuzzing | the supervisor, vault and verifier proved for their key invariants first |
+
+### 7.2 Testing that backs the proofs
+
+- **Model-based fuzzing:** random sequences of traps run against the kernel and the
+  executable model in lockstep; any divergence is a bug in one of them.
+- **syzkaller** descriptions for the 9 traps and 45 methods.
+- **AI audit** of every kernel change, and the standing adversarial reviewer.
+
+### 7.3 Honest scope
+
+seL4's full proof took about 20 person-years with a specialist team. We aim for the
+core's refinement proof and whole-kernel panic freedom, which are smaller, and grow the
+proof as the kernel stabilises. The kernel is kept to roughly 10–15k lines precisely so
+this stays possible.
+
+## 8. Years of uptime
+
+### 8.1 Why the kernel will not crash or hang
+
+- **No panics:** proved (§7). There is no `panic!`, `unwrap` or unchecked index in the
+  kernel; every error is a return value to the caller.
+- **No hangs inside the kernel:** event-driven, no blocking, bounded calls (§4.4).
+- **No leaks or fragmentation:** no heap. Kernel memory belongs to whoever donated it
+  and comes back on revoke.
+- **No wrap-around:** time is a 64-bit nanosecond counter (584 years); object generations,
+  badges and ASIDs have generation counters, so reuse is safe forever.
+- **A hardware watchdog** is fed by the kernel only while the scheduler makes progress on
+  every core, so a hardware fault that freezes a core is caught.
+
+### 8.2 Why the rest keeps running
+
+- **Supervisor tree:** every cell has a supervisor with a restart budget (Portcullis's
+  failure-budget supervisor, generalised). A crash is a fault message, then a restart.
+- **State outside the process:** services keep durable state in Tessera and hand over
+  live state on restart; clients reconnect by epoch.
+- **Leaks are contained** by each cell's memory budget, and a leaking service can be
+  restarted on a schedule without anyone noticing ("rejuvenation").
+- **Everything updates live:** cells by restart with hand-over (atrium-liveupd already
+  does this on FreeBSD), the kernel by §9.
+- **Memory errors:** a corrected ECC error is logged; an uncorrectable one in a cell's
+  memory faults that cell (the page is retired and the cell restarts); a failing core can
+  be taken offline.
+
+### 8.3 What can still force a reboot
+
+1. An uncorrectable memory error in the kernel's own memory (kept small, so rare).
+2. A firmware (UEFI) update, or CPU microcode that cannot be loaded late.
+3. A hardware change the platform cannot hot-plug.
+4. A kernel update that changes an object layout no migration can express (designed to be
+   rare; §9.4).
+
+For those, a reboot should cost seconds and lose nothing: Stoa already keeps sessions
+across restarts, and boot is about 5 s today.
+
+## 9. Live kernel update, designed in
+
+### 9.1 Why whole-kernel replacement
+
+Function-level live patching (kpatch, FreeBSD KLP, which Atrium already runs) is fragile:
+it needs a consistency model for threads inside patched functions, cannot change data
+layouts, and accumulates patches. This kernel can do better because of two properties
+it has from the start:
+
+- **No thread is ever inside the kernel between calls** (§4.4). At a call boundary the
+  whole kernel state is the objects in memory plus a small per-core block.
+- **No heap.** Every object lives at a known address in typed, versioned layout.
+
+So an update replaces the **entire kernel image** and lets the new kernel adopt the old
+one's objects.
+
+### 9.2 Steps
+
+1. **Deliver.** The new kernel arrives as a sealed object, signed with the hybrid boot key
+   (classical plus ML-DSA, R13). The verifier cell checks it.
+2. **Stage** (`Update.Stage`). The kernel loads the image into reserved memory. The new
+   kernel's own `Check` entry, running in a sandboxed mode, reads the old kernel's state
+   schema version and confirms it can adopt it.
+3. **Quiesce** (`Update.Commit`). The kernel sends an IPI to every core; each finishes
+   its current call (bounded time) and parks at the kernel boundary with interrupts masked.
+   Devices are **not** stopped: DMA continues because IOMMU tables are ordinary objects
+   that do not move; pending interrupts stay pending and are delivered after.
+4. **Migrate.** The new kernel runs the migration for each object type whose layout
+   changed (none, for most updates), switches the exception vectors and syscall entry,
+   reloads per-core state, and releases the cores.
+5. **Confirm.** The supervisor runs health checks. The old image stays staged until it
+   passes.
+
+Target pause: under 1 ms when no layout changes; bounded by the number of objects of a
+changed type otherwise.
+
+### 9.3 Rollback
+
+Each migration comes as a pair (forward and back), both proved against the model to
+preserve the abstract state. A failed health check runs the backward migration through
+the same steps. A kernel that fails its own `Check` never commits.
+
+### 9.4 Keeping updates migratable
+
+- Every object layout has a version and reserved space, so most changes are additions.
+- The user-visible ABI (traps, methods, capability semantics) is versioned and only
+  extended; a new kernel must accept every old capability.
+- A change that cannot be migrated is a charter-level decision and implies a reboot (§8.3).
+
+### 9.5 The rest of the system
+
+Cells update by restart with hand-over; the supervisor and vault, which hold the most
+state, get explicit state-export methods. Firmware and microcode follow their own paths.
+
+## 10. Boot
+
+1. The UEFI loader (Atrium's P5B loader, measured into the TPM) loads the kernel and the
+   initial cell images, all sealed and signed.
+2. The kernel sets up the arch layer and IOMMU (all devices blocked), turns all free memory
+   into untyped capabilities and creates the **root cell** (the supervisor) with them,
+   the device capabilities and the Update capability.
+3. The supervisor starts, in order: the verifier, the platform cell (ACPI or device tree),
+   the device manager, storage drivers and the store (Tessera), the vault (Arca, unsealing
+   its keys against the TPM measurements), the compositor and input, the network, and the
+   POSIX/FreeBSD personality that runs Atrium's existing services.
+
+## 11. Scheduling
+
+- Fixed priorities plus budgets (SchedContexts): a thread runs only while its budget
+  lasts in each period. The compositor and audio get guaranteed budgets; apps share
+  the rest.
+- Passive servers run on their callers' budgets (§5.1).
+- Timing domains (persona, vault) get core sets and flush rules; the vault never shares
+  an SMT core with anything.
+- Performance and efficiency cores are a SchedContext property; Laminar's classes and
+  Moderamen's game mode become budget policies in user space.
+- Idle: the kernel parks idle cores in the deepest state the power cell allows.
+
+## 12. Milestones
+
+These replace K1–K7 of the investigation note, which assumed a framekernel. All under
+Vaahana first (arm64 HVF on the Mac, `x86-sys` for amd64); IOMMU work on QEMU's SMMUv3 and
+intel-iommu until Vaahana has them (its Solum gap list had SMMUv3 and virtual VT-d missing).
+
+| step | what | exit gate |
+|---|---|---|
+| **M1 boot and IPC** | arm64 boot, untyped/retype, CNodes, address spaces, threads, endpoints, the fast path | two cells exchange a million calls; fast-path cycles measured |
+| **M2 model and first proofs** | the executable model; Verus proofs for capabilities, derivation, retype, revoke; panic-freedom of the core | proofs pass in CI; model-based fuzzing finds no divergence in 24 h |
+| **M3 scheduling and faults** | SchedContexts, budget lending, timeouts, fault messages, the supervisor restarting a crashing cell | a cell that crashes in a loop never disturbs a budgeted cell's deadlines |
+| **M4 devices** | IRQ handlers, DMA domains, virtio-blk and virtio-net driver cells, restart by epoch | killing the block driver mid-write loses nothing |
+| **M5 live update** | `Update` object, quiesce, migrate, rollback | the kernel is replaced 1000 times while a ring streams data, no loss, pause measured |
+| **M6 personality** | the POSIX/FreeBSD personality running static, then dynamic FreeBSD binaries | `sh` and one Atrium Rust daemon run unmodified |
+| **M7 Atrium on top** | jaild, portcullisd, Tessera, Arca, frescod | a jailed Atrium app draws a window |
+| **M8 amd64 and hardware** | x86-64 port (FRED), NVMe, xHCI, the AMD GPU | the R9700 box boots it |
+
+## 13. Decisions for Shankar
+
+| # | decision | recommendation |
+|---|---|---|
+| **MK-D1** | Event-driven kernel with one stack per core (no blocking inside the kernel) | **Yes**: it is what makes the proofs, the no-hang guarantee and §9 possible |
+| **MK-D2** | 9 traps plus typed methods on capabilities (§3) | **Yes** |
+| **MK-D3** | Passive servers on borrowed budgets (§5.1) | **Yes** |
+| **MK-D4** | Drivers as cells; only interrupt controller, timer, IOMMU and CPU power states in the kernel; AML outside (§6) | **Yes** |
+| **MK-D5** | Verification scope: Verus refinement of the core plus whole-kernel panic freedom now; arch layer tested; grow later (§7) | **Yes** |
+| **MK-D6** | Live update as whole-kernel replacement with proved migrations, not function patching (§9) | **Yes** |
+| **MK-D7** | One kernel lock on multicore in v1, measured before anything finer (§4.4) | **Yes** |
+| **MK-D8** | The kernel's name | Shankar's choice |
