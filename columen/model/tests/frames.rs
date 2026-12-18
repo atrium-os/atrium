@@ -33,12 +33,13 @@ const GRANT: u16 = 6;
 
 /// A frame, two address spaces, a DMA domain and an unbound exec grant.
 fn world() -> S {
-    let mut s = S::boot(20).unwrap();
+    let mut s = S::boot_full(20).unwrap();
     let u = S::BOOT_UNTYPED_SLOT;
     ok(s.retype(u, Kind::Frame, 0, &[root(FRAME)]));
     ok(s.retype(u, Kind::AddressSpace, 0, &[root(SPACE), root(OTHER_SPACE)]));
-    ok(s.retype(u, Kind::DmaDomain, 0, &[root(DEVICE)]));
-    ok(s.retype(u, Kind::ExecGrant, 0, &[root(GRANT)]));
+    ok(s.make_dma_domain(u, S::iommu_control_slot(), root(DEVICE)));
+    // The root task's grant, as the kernel handed it over at boot.
+    ok(s.move_cap(S::exec_grant_slot(), root(GRANT)));
     s.check().unwrap();
     s
 }
@@ -101,7 +102,7 @@ fn mapping_needs_the_rights_and_the_right_kinds() {
         Err(Error::WrongKind)
     );
     assert_eq!(
-        s.map(root(FRAME), root(10), Access::Read, None),
+        s.map(root(FRAME), root(11), Access::Read, None),
         Err(Error::EmptySlot)
     );
     assert_eq!(s.seal(root(SPACE)), Err(Error::WrongKind));
@@ -186,27 +187,27 @@ fn sealing_lasts_exactly_as_long_as_the_frame_object() {
 #[test]
 fn a_frame_is_never_writable_and_executable_at_once() {
     let mut s = world();
-    ok(s.bind_grant(root(GRANT), root(SPACE)));
+    ok(s.bind_grant(root(GRANT), root(SPACE), root(9)));
     ok(s.copy(root(FRAME), root(7), Rights::ALL));
     ok(s.copy(root(FRAME), root(8), Rights::ALL));
 
     // Writable first: no executable mapping anywhere, not even elsewhere.
     ok(s.map(root(7), root(OTHER_SPACE), Access::Write, None));
     assert_eq!(
-        s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(GRANT))),
+        s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(9))),
         Err(Error::MappingConflict)
     );
     ok(s.unmap(root(7)));
     ok(s.map(root(7), root(DEVICE), Access::Write, None));
     assert_eq!(
-        s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(GRANT))),
+        s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(9))),
         Err(Error::MappingConflict),
         "a device could rewrite the code"
     );
     ok(s.unmap(root(7)));
 
     // Executable first: no writable mapping anywhere.
-    ok(s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(GRANT))));
+    ok(s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(9))));
     for space in [SPACE, OTHER_SPACE, DEVICE] {
         assert_eq!(
             s.map(root(7), root(space), Access::Write, None),
@@ -220,7 +221,7 @@ fn a_frame_is_never_writable_and_executable_at_once() {
     ok(s.map(root(8), root(SPACE), Access::Write, None));
     ok(s.store(root(8)));
     assert_eq!(
-        s.map(root(FRAME), root(DEVICE), Access::Exec, Some(root(GRANT))),
+        s.map(root(FRAME), root(DEVICE), Access::Exec, Some(root(9))),
         Err(Error::BadArgument),
         "devices do not execute"
     );
@@ -254,19 +255,20 @@ fn executable_mappings_need_a_grant_that_fits() {
 
     // A bound grant (a JIT's) works in its own address space only, there
     // also for frames that are not sealed.
-    ok(s.retype(u, Kind::ExecGrant, 0, &[root(8)]));
-    ok(s.copy(root(8), root(9), Rights::READ));
+    ok(s.bind_grant(root(GRANT), root(SPACE), root(9)));
     assert_eq!(
-        s.bind_grant(root(9), root(SPACE)),
+        s.bind_grant(root(9), root(OTHER_SPACE), root(8)),
         Err(Error::NoRights),
-        "a read-only copy cannot bind it"
-    );
-    ok(s.bind_grant(root(8), root(SPACE)));
-    assert_eq!(
-        s.bind_grant(root(8), root(OTHER_SPACE)),
-        Err(Error::BadArgument),
         "bound once"
     );
+    // A copy of a bound grant is bound the same way.
+    ok(s.copy(root(9), root(8), Rights::ALL));
+    assert_eq!(
+        s.cap(root(8)).unwrap().unwrap().bound,
+        s.cap(root(9)).unwrap().unwrap().bound
+    );
+    assert!(s.cap(root(8)).unwrap().unwrap().bound.is_some());
+    ok(s.delete(root(8), BIG).map(|_| ()));
     ok(s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(9))));
     ok(s.unmap(root(FRAME)));
     for frame in [FRAME, 7] {
@@ -357,12 +359,105 @@ fn a_mapping_into_a_destroyed_address_space_is_dead_but_still_counted() {
 #[test]
 fn a_grant_bound_to_a_destroyed_address_space_is_no_use() {
     let mut s = world();
-    ok(s.bind_grant(root(GRANT), root(SPACE)));
+    ok(s.bind_grant(root(GRANT), root(SPACE), root(9)));
     assert_eq!(s.delete(root(SPACE), BIG), Ok(Progress::Done));
     ok(s.retype(S::BOOT_UNTYPED_SLOT, Kind::AddressSpace, 0, &[root(SPACE)]));
     assert_eq!(
-        s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(GRANT))),
+        s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(9))),
         Err(Error::NoRights)
     );
+    s.check().unwrap();
+}
+
+/// Review finding C4-1. A cell that has nothing but untyped memory of its
+/// own cannot make itself the right to run code, nor a DMA domain.
+#[test]
+fn control_objects_cannot_be_made_from_untyped_memory() {
+    let mut s = world();
+    let u = S::BOOT_UNTYPED_SLOT;
+    for kind in [Kind::ExecGrant, Kind::IommuControl, Kind::DmaDomain] {
+        assert_eq!(s.retype(u, kind, 0, &[root(7)]), Err(Error::WrongKind));
+    }
+    // The reviewer's path: own frame, sealed, and no grant to run it with.
+    ok(s.retype(u, Kind::Frame, 0, &[root(7)]));
+    ok(s.seal(root(7)));
+    assert_eq!(
+        s.map(root(7), root(SPACE), Access::Exec, None),
+        Err(Error::NoRights)
+    );
+    // A DMA domain needs the control capability, with the write right.
+    ok(s.copy(S::iommu_control_slot(), root(8), Rights::READ));
+    assert_eq!(s.make_dma_domain(u, root(8), root(9)), Err(Error::NoRights));
+    assert_eq!(
+        s.make_dma_domain(u, root(GRANT), root(9)),
+        Err(Error::WrongKind)
+    );
+    ok(s.make_dma_domain(u, S::iommu_control_slot(), root(9)));
+    s.check().unwrap();
+    // The plain boot state has no control capabilities at all.
+    let mut bare = S::boot(20).unwrap();
+    assert!(!bare.holds(S::exec_grant_slot()));
+    assert_eq!(
+        bare.make_dma_domain(u, S::iommu_control_slot(), root(2)),
+        Err(Error::EmptySlot)
+    );
+}
+
+/// Review finding C4-2. Binding makes a new capability; it does not change
+/// the grant that others hold, and whoever was only handed a grant cannot
+/// bind it.
+#[test]
+fn binding_a_grant_changes_nobody_elses_grant() {
+    let mut s = world();
+    let u = S::BOOT_UNTYPED_SLOT;
+    // The verifier is handed the grant, with every right a plain copy can
+    // carry. An attacker holds a copy of that.
+    ok(s.copy(root(GRANT), root(7), Rights::ALL));
+    assert_eq!(
+        s.bind_grant(root(7), root(OTHER_SPACE), root(8)),
+        Err(Error::NoRights),
+        "a grant handed over for use cannot be bound"
+    );
+    // The root task binds one for a JIT cell.
+    ok(s.bind_grant(root(GRANT), root(OTHER_SPACE), root(8)));
+    // The verifier's grant still loads signed code anywhere.
+    ok(s.retype(u, Kind::Frame, 0, &[root(9)]));
+    ok(s.seal(root(9)));
+    ok(s.map(root(9), root(SPACE), Access::Exec, Some(root(7))));
+    ok(s.unmap(root(9)));
+    assert_eq!(s.cap(root(7)).unwrap().unwrap().bound, None);
+    assert_eq!(s.cap(root(GRANT)).unwrap().unwrap().bound, None);
+    // And still refuses code nobody checked, where the bound one allows it
+    // only in its own address space.
+    assert_eq!(
+        s.map(root(FRAME), root(OTHER_SPACE), Access::Exec, Some(root(7))),
+        Err(Error::NoRights)
+    );
+    assert_eq!(
+        s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(8))),
+        Err(Error::NoRights)
+    );
+    ok(s.map(root(FRAME), root(OTHER_SPACE), Access::Exec, Some(root(8))));
+    // The bound grant is a child of the root task's: revoking takes it back.
+    assert_eq!(s.revoke(root(GRANT), BIG), Ok(Progress::Done));
+    assert!(!s.holds(root(8)));
+    assert!(!s.holds(root(7)));
+    s.check().unwrap();
+}
+
+/// Review finding C4-3. Sealing is for good and for everyone, so it is the
+/// owner's to do: a peer the frame was shared with for writing cannot.
+#[test]
+fn only_the_owner_can_seal() {
+    let mut s = world();
+    ok(s.copy(root(FRAME), root(7), Rights::ALL));
+    assert_eq!(s.seal(root(7)), Err(Error::NoRights));
+    ok(s.map(root(FRAME), root(SPACE), Access::Write, None));
+    ok(s.unmap(root(FRAME)));
+    ok(s.map(root(FRAME), root(SPACE), Access::Write, None));
+    ok(s.unmap(root(FRAME)));
+    // A co-owner, made on purpose, can.
+    ok(s.copy_owner(root(FRAME), root(8), Rights::ALL));
+    ok(s.seal(root(8)));
     s.check().unwrap();
 }

@@ -57,8 +57,11 @@ pub enum Kind {
     AddressSpace,
     /// What one device's memory accesses go through (an IOMMU context).
     DmaDomain,
-    /// The right to map frames executable.
+    /// The right to map frames executable. A control object: made by the
+    /// kernel at boot, never from untyped memory.
     ExecGrant,
+    /// The right to make DMA domains. A control object, like `ExecGrant`.
+    IommuControl,
 }
 
 impl Kind {
@@ -73,8 +76,15 @@ impl Kind {
             Kind::Frame => Some(FRAME_BITS),
             Kind::AddressSpace => Some(ADDRESS_SPACE_BITS),
             Kind::DmaDomain => Some(DMA_DOMAIN_BITS),
-            Kind::ExecGrant => Some(EXEC_GRANT_BITS),
+            Kind::ExecGrant | Kind::IommuControl => Some(EXEC_GRANT_BITS),
         }
+    }
+
+    /// Whether the kernel makes objects of this kind only at boot. If any
+    /// holder of untyped memory could make one, the authority it stands
+    /// for would be everyone's (review finding C4-1).
+    pub const fn is_control(self) -> bool {
+        matches!(self, Kind::ExecGrant | Kind::IommuControl)
     }
 
     /// Whether capabilities to this kind may carry a badge.
@@ -147,6 +157,12 @@ pub struct Cap {
     pub rights: Rights,
     /// 0 for an unbadged capability; set once by `mint`.
     pub badge: u64,
+    /// ExecGrant capabilities only: the one address space this capability
+    /// is good for, with that object's birth stamp. Set when the
+    /// capability is made by `bind_grant` and inherited by every copy; it
+    /// is a property of the capability, so binding one never changes what
+    /// another holder's capability allows (review finding C4-2).
+    pub bound: Option<(ObjId, u64)>,
 }
 
 /// How a frame is mapped.
@@ -319,8 +335,6 @@ pub(crate) struct Obj {
     pub(crate) version: u64,
     pub(crate) sealed_version: u64,
     pub(crate) exec_version: u64,
-    /// ExecGrant: the one address space it is good for, if it was bound.
-    pub(crate) bound: Option<(ObjId, u64)>,
 }
 
 impl Obj {
@@ -349,7 +363,6 @@ impl Obj {
         version: 0,
         sealed_version: 0,
         exec_version: 0,
-        bound: None,
     };
 }
 
@@ -476,13 +489,79 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             kind: Kind::CNode,
             rights: Rights::ALL,
             badge: 0,
+            bound: None,
         });
         s.slot_mut(Self::BOOT_UNTYPED_SLOT)?.cap = Some(Cap {
             obj: Self::BOOT_UNTYPED,
             kind: Kind::Untyped,
             rights: Rights::ALL,
             badge: 0,
+            bound: None,
         });
+        Ok(s)
+    }
+
+    /// The slot of the root CNode where [`State::boot_full`] puts the
+    /// ExecGrant capability: its last slot.
+    pub fn exec_grant_slot() -> SlotRef {
+        SlotRef {
+            cnode: Self::ROOT_CNODE,
+            index: u16::try_from(CN.saturating_sub(1)).unwrap_or(u16::MAX),
+        }
+    }
+
+    /// The slot of the root CNode where [`State::boot_full`] puts the
+    /// IommuControl capability: its last slot but one.
+    pub fn iommu_control_slot() -> SlotRef {
+        SlotRef {
+            cnode: Self::ROOT_CNODE,
+            index: u16::try_from(CN.saturating_sub(2)).unwrap_or(u16::MAX),
+        }
+    }
+
+    /// Like [`State::boot`], and the root task also receives the control
+    /// capabilities: the ExecGrant and the IommuControl. These objects are
+    /// made here and nowhere else.
+    ///
+    /// # Errors
+    /// `BadArgument` as for `boot`, or if the tables have fewer than four
+    /// objects or slots.
+    pub fn boot_full(untyped_bits: u8) -> Result<Self, Error> {
+        if OBJS < 4 || CN < 4 {
+            return Err(Error::BadArgument);
+        }
+        let mut s = Self::boot(untyped_bits)?;
+        let last = u16::try_from(OBJS.saturating_sub(1)).map_err(|_| Error::BadArgument)?;
+        let controls = [
+            (
+                ObjId(last),
+                Kind::ExecGrant,
+                1u64 << 49,
+                Self::exec_grant_slot(),
+            ),
+            (
+                ObjId(last.saturating_sub(1)),
+                Kind::IommuControl,
+                1u64 << 50,
+                Self::iommu_control_slot(),
+            ),
+        ];
+        for (id, kind, base, slot) in controls {
+            *s.obj_mut(id)? = Obj {
+                kind: Some(kind),
+                base,
+                bits: EXEC_GRANT_BITS,
+                caps: 1,
+                ..Obj::FREE
+            };
+            s.slot_mut(slot)?.cap = Some(Cap {
+                obj: id,
+                kind,
+                rights: Rights::ALL,
+                badge: 0,
+                bound: None,
+            });
+        }
         Ok(s)
     }
 

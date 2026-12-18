@@ -52,6 +52,11 @@
 //!   capability; three counts per frame. `seal` is refused while anything,
 //!   a CPU mapping or a device, can write the frame, and afterwards nothing
 //!   can for as long as the frame exists (kernel spec §3.6).
+//! - **Authority is not made from memory.** The ExecGrant and the
+//!   IommuControl are made at boot ([`State::boot_full`]) and `retype`
+//!   refuses them. Binding a grant to an address space makes a new, bound
+//!   capability and changes no other; sealing and binding are the owner's
+//!   operations.
 //!
 //! What the model leaves out on purpose: threads, IPC, page tables, the
 //! time a removed mapping lingers in a TLB, and scheduling (later models), authority checks on the *invoking* capability

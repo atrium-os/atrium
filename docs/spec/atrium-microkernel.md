@@ -34,7 +34,7 @@ Figures from other systems are named as such.
 
 ## 1. Short answer
 
-- **A small capability kernel**: 11 object types plus 4 single-purpose control objects,
+- **A small capability kernel**: 11 object types plus 5 single-purpose control objects,
   7 traps, about 50 methods (§3, §4).
   No files, sockets, users, paths, drivers, parsers or policy.
 - **Smaller v1 than revision 1** (§2): no hypervisor mode, no timing-domain flushing, no
@@ -99,8 +99,8 @@ later port.
 | **Reply** | the right to answer one call | **made by the server** from its own memory and passed to `Recv`; holds the caller while the call is in progress |
 | **CNode** | a table of capability slots | the kernel's only naming structure |
 | **IRQHandler** | one interrupt line or MSI vector | bound to a notification |
-| **DMADomain** | an IOMMU context for one device function | maps only frames the holder has |
-| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5) | each a single-purpose capability handed out by the root task |
+| **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
+| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
 
 ### 3.3 Deletion and revocation
 
@@ -253,12 +253,23 @@ allowance for their own kernel objects (threads, page tables, reply objects).
 
 ### 3.5 Executable memory
 
-- **Signed code:** a sealed frame (§3.6) is mapped executable with an `ExecGrant` that
-  is not bound to any address space. The verifier cell holds that grant; it checks
-  the frame's hash against a signed manifest first, and because the frame is sealed
-  what it checked is what runs.
+- **There is one ExecGrant object**, made at boot. Every right to make memory
+  executable is a capability derived from the root task's capability to it, and can be
+  revoked from there. A cell cannot make one from its own memory (review finding
+  C4-1: in the first model it could, which gave every cell `jit`).
+- **Signed code:** a sealed frame (§3.6) is mapped executable with an ExecGrant
+  capability that is not bound to any address space. The verifier cell holds one; it
+  checks the frame's hash against a signed manifest first, and because the frame is
+  sealed what it checked is what runs.
+- **Binding makes a new capability.** `ExecGrant.Bind` makes a child capability bound
+  to one address space; the capability it was made from, and everyone else's, stay as
+  they were. Every copy of a bound capability is bound the same way and none can be
+  bound again. `Bind` is the owner's operation (write right and Revoke right), so a
+  cell that was handed a grant to use cannot bind one for itself. (Review finding
+  C4-2: the first model stored the binding in the shared object, and a holder of a
+  copy could take the verifier's grant away and run unchecked code with it.)
 - **Generated code (JIT):** a cell whose manifest grants `jit` (Navigator's live-code
-  engine, Peregrinus with Vaahana's translator) receives its own `ExecGrant` **bound to
+  engine, Peregrinus with Vaahana's translator) receives from the root task an ExecGrant capability **bound to
   its address space**. A bound grant works only there, and there it also allows frames
   that are not sealed. The kernel enforces one rule on every frame: **a frame mapped
   executable anywhere is mapped writable nowhere**, by a CPU or by a device. A JIT
@@ -267,22 +278,6 @@ allowance for their own kernel objects (threads, page tables, reply objects).
 - **Code built on the machine:** a development cell whose manifest grants `build` may run
   what it has just compiled, under the same rule and only inside that cell (system spec
   §4.6). Without this exception no compiler or build script could work.
-
-## 4. The call set
-
-### 4.1 Traps
-
-| trap | effect | blocks? |
-|---|---|---|
-| `Call(cap, msg)` | on an endpoint: send and wait for the reply, switching directly to the server; on any other object: invoke a method | until the reply, or the timeout |
-| `ReplyRecv(reply, ep, msg)` | answer one call and wait for the next (the server's loop) | yes |
-| `Recv(ep, reply, timeout)` | wait for a message, or for the notification bound to the thread; timeout 0 polls | yes |
-| `Send(ep, msg)` | deliver a one-way message **only if a receiver is already waiting**; otherwise return `NotReady`. Used for fault replies and hand-offs. Anything that must queue uses a ring (§6.4) | no |
-| `Signal(ntfn)` | OR bits into a notification and wake a waiter | no |
-| `Wait(ntfn, timeout, hint)` | wait for bits, return and clear them; timeout 0 polls; `hint` is the expected wait, for idle-state choice (§9) | yes |
-| `Yield` | give up the rest of the current budget slice | no |
-
-Every blocking trap takes a timeout.
 
 ### 3.6 Frames, mappings and sealing
 
@@ -300,8 +295,12 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
 - **Writable and executable never together.** A writable mapping is refused while the
   frame is executable anywhere, and the reverse, counting DMA: a device that can
   write a frame is a writer.
-- **`Seal` makes a frame read-only for the rest of its life.** It needs the write right
-  and is refused (`MappingConflict`) while any writable mapping exists, CPU or DMA,
+- **`Seal` makes a frame read-only for the rest of its life.** It changes the frame
+  for every holder, so it is the owner's operation: it needs the write right and the
+  Revoke right, which a capability shared by plain `Copy` never has. The memory
+  manager hands a cell its own frames with `CopyOwner`; a peer the cell shares a ring
+  or buffer with gets a plain copy and cannot seal it under the cell (review finding
+  C4-3). It is refused (`MappingConflict`) while any writable mapping exists, CPU or DMA,
   through any capability. After it, no capability to that frame can make a writable
   mapping, whatever its rights; the frame stays sealed until the last capability is
   gone and the memory returns to its untyped. Sealing is a state of the frame, set
@@ -310,11 +309,35 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
   H1: `Seal` had no stated preconditions, and a writable mapping or a DMA mapping
   made earlier would have gone on writing "immutable" content.)
 - **A mapping whose address space has been destroyed still counts** until its
-  capability is unmapped or deleted. The count can only err towards refusing.
+  capability is unmapped or deleted. The count can only err towards refusing. So a
+  holder who keeps such a capability keeps `Seal` and executable mappings of that
+  frame refused; the remedy is the usual one, a revoke from above (review finding
+  C4-5).
+- **The kernel's own writes count.** A frame set as a thread's IPC buffer is written
+  by the kernel, so `SetIPCBuffer` counts as a writable CPU mapping for as long as it
+  is set: it is refused on a sealed or executable frame, and `Seal` is refused while
+  it stands. The kernel writes fault and IPC messages nowhere else. (Review finding
+  C4-4. Not in the model until it has threads.)
 - **What the model does not cover yet:** the time between removing a mapping and the
   last core or IOMMU forgetting it. Until the model of locking and shootdown exists
   (findings H4, C1-9), read each count as counting a mapping until its invalidation
   has completed; `Seal` and an executable `Map` wait for that.
+
+## 4. The call set
+
+### 4.1 Traps
+
+| trap | effect | blocks? |
+|---|---|---|
+| `Call(cap, msg)` | on an endpoint: send and wait for the reply, switching directly to the server; on any other object: invoke a method | until the reply, or the timeout |
+| `ReplyRecv(reply, ep, msg)` | answer one call and wait for the next (the server's loop) | yes |
+| `Recv(ep, reply, timeout)` | wait for a message, or for the notification bound to the thread; timeout 0 polls | yes |
+| `Send(ep, msg)` | deliver a one-way message **only if a receiver is already waiting**; otherwise return `NotReady`. Used for fault replies and hand-offs. Anything that must queue uses a ring (§6.4) | no |
+| `Signal(ntfn)` | OR bits into a notification and wake a waiter | no |
+| `Wait(ntfn, timeout, hint)` | wait for bits, return and clear them; timeout 0 polls; `hint` is the expected wait, for idle-state choice (§9) | yes |
+| `Yield` | give up the rest of the current budget slice | no |
+
+Every blocking trap takes a timeout.
 
 ### 4.2 Methods (invoked through `Call`)
 
@@ -323,6 +346,8 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
 | Untyped | `Retype` |
 | CNode | `Copy`, `CopyOwner`, `Mint`, `Move`, `Delete`, `Revoke` |
 | Frame | `Map`, `Unmap`, `Seal` |
+| ExecGrant | `Bind` (makes a capability bound to one address space) |
+| IommuControl | `MakeDomain` (a DMADomain from untyped memory) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable`, `MapBatch` (many frames in one call, for the pager), `MapExec`/`UnmapExec` (with an `ExecGrant`), `Flush` |
 | Thread | `Configure`, `SetSpace`, `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (debug right) |
 | SchedContext | `Configure`, `Consumed`, `YieldTo` |

@@ -36,7 +36,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// a revoke is running on any capability to the object or to an untyped
     /// object it was made from.
     pub fn copy(&mut self, src: SlotRef, dst: SlotRef, mask: Rights) -> Result<(), Error> {
-        self.derive(src, dst, mask.without(Rights::REVOKE), None)
+        self.derive(src, dst, mask.without(Rights::REVOKE), None, None)
     }
 
     /// Like [`State::copy`], but the copy may keep [`Rights::REVOKE`] if the
@@ -50,7 +50,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// # Errors
     /// As `copy`.
     pub fn copy_owner(&mut self, src: SlotRef, dst: SlotRef, mask: Rights) -> Result<(), Error> {
-        self.derive(src, dst, mask, None)
+        self.derive(src, dst, mask, None, None)
     }
 
     /// Like [`State::copy`], and also set the badge. Only unbadged endpoint
@@ -65,15 +65,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         mask: Rights,
         badge: u64,
     ) -> Result<(), Error> {
-        self.derive(src, dst, mask, Some(badge))
+        self.derive(src, dst, mask, Some(badge), None)
     }
 
-    fn derive(
+    pub(crate) fn derive(
         &mut self,
         src: SlotRef,
         dst: SlotRef,
         mask: Rights,
         badge: Option<u64>,
+        bind: Option<(ObjId, u64)>,
     ) -> Result<(), Error> {
         self.validate(src)?;
         self.validate(dst)?;
@@ -111,6 +112,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         d.cap = Some(Cap {
             rights,
             badge,
+            // A copy of a bound capability is bound the same way.
+            bound: bind.or(cap.bound),
             ..cap
         });
         d.born = born;
@@ -280,6 +283,22 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         size_bits: u8,
         dsts: &[SlotRef],
     ) -> Result<(), Error> {
+        // Control objects are made at boot only, and a DMA domain needs
+        // the IommuControl capability (`make_dma_domain`). Otherwise any
+        // holder of untyped memory would have the authority they stand for.
+        if kind.is_control() || kind == Kind::DmaDomain {
+            return Err(Error::WrongKind);
+        }
+        self.retype_inner(untyped, kind, size_bits, dsts)
+    }
+
+    pub(crate) fn retype_inner(
+        &mut self,
+        untyped: SlotRef,
+        kind: Kind,
+        size_bits: u8,
+        dsts: &[SlotRef],
+    ) -> Result<(), Error> {
         self.validate(untyped)?;
         let us = *self.slot(untyped)?;
         let ucap = us.cap.filter(|_| !us.zombie).ok_or(Error::EmptySlot)?;
@@ -392,6 +411,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 kind,
                 rights: Rights::ALL,
                 badge: 0,
+                bound: None,
             });
             slot.born = born;
             slot.depth = depth;

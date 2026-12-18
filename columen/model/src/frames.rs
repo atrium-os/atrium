@@ -142,7 +142,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !gcap.rights.contains(Rights::READ) {
             return Err(Error::NoRights);
         }
-        match self.obj(gcap.obj)?.bound {
+        match gcap.bound {
             Some(bound) if bound == space => Ok(()),
             // Unbound: only for code that was sealed, and so could be
             // checked, before it runs.
@@ -179,7 +179,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if cap.kind != Kind::Frame {
             return Err(Error::WrongKind);
         }
-        if !cap.rights.contains(Rights::WRITE) {
+        // Sealing changes the frame for every holder, for good: it is the
+        // owner's decision, not that of anyone the frame was shared with
+        // for writing (review finding C4-3).
+        if !cap.rights.contains(Rights::WRITE.union(Rights::REVOKE)) {
             return Err(Error::NoRights);
         }
         let o = self.obj_mut(cap.obj)?;
@@ -194,29 +197,64 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
-    /// Bind an ExecGrant to one address space, once. Afterwards it allows
-    /// executable mappings only there, and there also of frames that are
-    /// not sealed.
+    /// Make, in the empty slot `dst`, an ExecGrant capability bound to the
+    /// address space in `space`. It is a child of `grant`, allows
+    /// executable mappings only into that address space, and there also of
+    /// frames that are not sealed. `grant` itself is unchanged, and so is
+    /// every other capability to the grant. Every copy of the new
+    /// capability is bound the same way, and none can be bound again.
+    ///
+    /// This is the owner's operation: it needs the write right and the
+    /// owner's right on `grant`, which a plain copy never has. So a party
+    /// that was handed a grant to use cannot turn it into the right to run
+    /// code of its own making.
     ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` (needs the write
-    /// right on both), `BadArgument` (already bound).
-    pub fn bind_grant(&mut self, grant: SlotRef, space: SlotRef) -> Result<(), Error> {
+    /// As `copy`, plus `WrongKind`, `NoRights`, and `BadArgument` (`grant`
+    /// is already bound).
+    pub fn bind_grant(
+        &mut self,
+        grant: SlotRef,
+        space: SlotRef,
+        dst: SlotRef,
+    ) -> Result<(), Error> {
         let gcap = self.cap(grant)?.ok_or(Error::EmptySlot)?;
         let scap = self.cap(space)?.ok_or(Error::EmptySlot)?;
         if gcap.kind != Kind::ExecGrant || scap.kind != Kind::AddressSpace {
             return Err(Error::WrongKind);
         }
-        if !gcap.rights.contains(Rights::WRITE) || !scap.rights.contains(Rights::WRITE) {
+        if !gcap.rights.contains(Rights::WRITE.union(Rights::REVOKE))
+            || !scap.rights.contains(Rights::WRITE)
+        {
             return Err(Error::NoRights);
         }
-        let space_born = self.obj(scap.obj)?.born;
-        let g = self.obj_mut(gcap.obj)?;
-        if g.bound.is_some() {
+        if gcap.bound.is_some() {
             return Err(Error::BadArgument);
         }
-        g.bound = Some((scap.obj, space_born));
-        Ok(())
+        let space_born = self.obj(scap.obj)?.born;
+        self.derive(grant, dst, Rights::READ, None, Some((scap.obj, space_born)))
+    }
+
+    /// Make a DMA domain from untyped memory. Needs the IommuControl
+    /// capability with the write right: which device a domain stands in
+    /// front of is the root task's to decide.
+    ///
+    /// # Errors
+    /// As `retype`, plus `WrongKind` and `NoRights` for `control`.
+    pub fn make_dma_domain(
+        &mut self,
+        untyped: SlotRef,
+        control: SlotRef,
+        dst: SlotRef,
+    ) -> Result<(), Error> {
+        let ccap = self.cap(control)?.ok_or(Error::EmptySlot)?;
+        if ccap.kind != Kind::IommuControl {
+            return Err(Error::WrongKind);
+        }
+        if !ccap.rights.contains(Rights::WRITE) {
+            return Err(Error::NoRights);
+        }
+        self.retype_inner(untyped, Kind::DmaDomain, 0, &[dst])
     }
 
     /// Not a kernel operation: a thread or a device stores to the frame

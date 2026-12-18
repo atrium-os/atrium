@@ -144,3 +144,35 @@ twenty. Of ten of them tried against the random tests alone, eight were caught; 
 missed (an executable mapping ignoring DMA writers, an unbound grant allowing unsealed
 frames) need a state the random mix reaches too rarely, so for those two the case tests
 are the only guard.
+
+## From the review of change set 4 (a352fac..c8a831d), 2026-12-18
+
+Reviewer's full text and probes: project files `reviews/columen/2026-12-18-cs4-review.md`
+and `cs4-probe.rs`. The frame rules themselves held (counts, the `Seal` precondition,
+one mapping per capability; no state inherited when sealed memory is reused). The faults
+were in who can get an ExecGrant and in what binding one did.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C4-1 | high | any cell could `Retype` an ExecGrant from its own memory, seal its own frame and run it, or bind a second grant and run unsealed code: `jit` for everyone, no verifier | **fixed**. Control objects (ExecGrant, new IommuControl) are made at boot only (`boot_full`) and `retype` refuses them; a DMA domain needs the IommuControl capability (`make_dma_domain`). Invariant `ControlObject`: no control object has an untyped parent. The random test asserts that retyping one never succeeds and that every ExecGrant capability names the boot object. Test `control_objects_cannot_be_made_from_untyped_memory` |
+| C4-2 | high | `bind_grant` wrote the binding into the shared object: a holder of a copy of the verifier's grant bound it to its own address space, stopping signed code loading and running unchecked code | **fixed**. The binding is in the capability. `bind_grant` makes a bound child and leaves every other capability as it was; copies inherit the binding (invariant `Binding`); binding needs the write right and the Revoke right, which a plain copy never has; the bound capability carries the read right only. Tests `binding_a_grant_changes_nobody_elses_grant`, `executable_mappings_need_a_grant_that_fits`; the random test keeps its own record of which capability was bound to what and checks every executable mapping against it |
+| C4-3 | med | `Seal` needed only the write right and is permanent for every holder: a peer with a shared writable copy could seal the owner's frame | **fixed**: `seal` needs the Revoke right too. Test `only_the_owner_can_seal`. Consequence for the system design, in §3.6: the memory manager hands a cell its own frames with `CopyOwner` |
+| C4-4 | med | kernel writes (IPC buffer, fault messages) are not counted | **spec** (§3.6): `SetIPCBuffer` counts as a writer. **Open** in the model until it has threads |
+| C4-5 | med | a stale mapping into a destroyed address space blocks `Seal` and executable maps while its holder keeps the capability | **documented** (§3.6); a revoke from above is the remedy |
+| C4-6 | low | §3.6 was placed inside §4 | **fixed** |
+
+Why the tests missed C4-1 and C4-2: the generator and the fixtures made grants by
+`retype`, as an attacker would, and no test asked who was *allowed* to. The oracle
+checked what a grant did, not where it came from. It now checks both.
+
+Mutation check of this change set: eleven faults planted one at a time (`retype` making
+control objects, or DMA domains; binding without the owner's right; a bound capability
+keeping all rights; a copy of a bound grant coming out unbound; sealing without the
+owner's right; a DMA domain made without the control capability's right, or with a
+capability of the wrong kind; a bound grant working anywhere; an unbound grant allowing
+unsealed frames; binding a bound grant). The case tests caught ten. The eleventh cannot
+be observed: a bound capability never has the rights binding needs, so the check it
+removes is a second guard, and stays. The random tests alone caught six of the seven
+they were tried against (not: binding without the owner's right), including the two the
+last round's random tests had missed.
+

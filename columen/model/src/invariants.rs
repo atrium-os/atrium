@@ -78,6 +78,11 @@ pub enum Violation {
     SealBroken(ObjId),
     /// A frame was written while it was mapped executable.
     ExecutableChanged(ObjId),
+    /// A control object that was not made at boot.
+    ControlObject(ObjId),
+    /// A binding on something other than an ExecGrant capability, or a
+    /// capability derived from a bound one that is not bound the same way.
+    Binding(SlotRef),
 }
 
 type Check = Result<(), Violation>;
@@ -573,13 +578,32 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 return Err(Violation::BadMapping(r));
             }
         }
+        // A binding is on ExecGrant capabilities only, and whatever was
+        // derived from a bound capability is bound the same way.
+        for (r, s) in self.slot_refs() {
+            let Some(c) = s.cap else { continue };
+            if c.bound.is_some() && c.kind != Kind::ExecGrant {
+                return Err(Violation::Binding(r));
+            }
+            if c.kind != Kind::ExecGrant {
+                continue;
+            }
+            let above = self
+                .parent_of(r)?
+                .and_then(|p| self.slot(p).ok())
+                .and_then(|p| p.cap);
+            if above.is_some_and(|p| p.bound.is_some() && p.bound != c.bound) {
+                return Err(Violation::Binding(r));
+            }
+        }
         for (i, o) in self.objs.iter().enumerate() {
             let id = obj_id(i);
             if o.born >= self.clock {
                 return Err(Violation::FrameAccounting(id));
             }
-            if o.kind != Some(Kind::ExecGrant) && o.bound.is_some() {
-                return Err(Violation::FrameAccounting(id));
+            // Control objects come from boot and from nowhere else.
+            if o.kind.is_some_and(Kind::is_control) && o.parent.is_some() {
+                return Err(Violation::ControlObject(id));
             }
             let count = |access: Access, dma: bool| {
                 let n = self
@@ -930,6 +954,35 @@ mod tests {
             "{:?}",
             s.check()
         );
+    }
+
+    #[test]
+    fn a_control_object_made_from_untyped_memory_is_caught() {
+        let mut s = sample();
+        // The frame in slot 4, turned into a grant where it lies.
+        let frame = s.slots[0][4].cap.unwrap().obj;
+        s.objs[usize::from(frame.0)].kind = Some(Kind::ExecGrant);
+        s.slots[0][4].cap.as_mut().unwrap().kind = Kind::ExecGrant;
+        assert_eq!(s.check(), Err(Violation::ControlObject(frame)));
+    }
+
+    #[test]
+    fn a_binding_that_is_lost_or_misplaced_is_caught() {
+        let mut s = S::boot_full(16).unwrap();
+        let u = S::BOOT_UNTYPED_SLOT;
+        s.retype(u, Kind::AddressSpace, 0, &[root(2)]).unwrap();
+        s.bind_grant(S::exec_grant_slot(), root(2), root(3))
+            .unwrap();
+        s.delete(S::iommu_control_slot(), 100).unwrap();
+        s.copy(root(3), root(4), Rights::ALL).unwrap();
+        s.check().unwrap();
+        let binding = s.slots[0][3].cap.unwrap().bound;
+        s.slots[0][4].cap.as_mut().unwrap().bound = None;
+        assert_eq!(s.check(), Err(Violation::Binding(root(4))));
+        s.slots[0][4].cap.as_mut().unwrap().bound = binding;
+        s.check().unwrap();
+        s.slots[0][2].cap.as_mut().unwrap().bound = binding;
+        assert_eq!(s.check(), Err(Violation::Binding(root(2))));
     }
 
     #[test]

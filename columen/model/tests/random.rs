@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use columen_model::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 
 const OBJS: usize = 24;
-const CN: usize = 6;
+const CN: usize = 8;
 type S = State<OBJS, CN>;
 const BIG: u32 = 1_000_000;
 
@@ -103,7 +103,8 @@ enum Op {
     Map(SlotRef, SlotRef, Access, Option<SlotRef>),
     Unmap(SlotRef),
     Seal(SlotRef),
-    Bind(SlotRef, SlotRef),
+    Bind(SlotRef, SlotRef, SlotRef),
+    MakeDomain(SlotRef, SlotRef, SlotRef),
     /// Not a kernel call: a thread or device writes through a mapping.
     Store(SlotRef),
     Mint(SlotRef, SlotRef, Rights, u64),
@@ -138,6 +139,22 @@ fn frame_op(s: &S, rng: &mut Rng) -> Op {
             } else {
                 None
             };
+            // Half the executable attempts go the way a JIT's would: a
+            // bound grant, and the address space it is bound to.
+            if access == Access::Exec && rng.below(2) == 0 {
+                let jit: Vec<(SlotRef, SlotRef)> = all_slots()
+                    .filter_map(|g| {
+                        let (space, _) = s.cap(g).ok()??.bound?;
+                        let sp = all_slots()
+                            .find(|r| matches!(s.cap(*r), Ok(Some(c)) if c.obj == space))?;
+                        Some((g, sp))
+                    })
+                    .collect();
+                if !jit.is_empty() {
+                    let (g, sp) = rng.pick(&jit);
+                    return Op::Map(frame, sp, access, Some(g));
+                }
+            }
             Op::Map(frame, space, access, grant)
         }
         9..=10 => {
@@ -154,6 +171,12 @@ fn frame_op(s: &S, rng: &mut Rng) -> Op {
         12..=13 => Op::Bind(
             of_kind(s, rng, &[Kind::ExecGrant]),
             of_kind(s, rng, &[Kind::AddressSpace]),
+            empty_slot(s, rng),
+        ),
+        14 => Op::MakeDomain(
+            of_kind(s, rng, &[Kind::Untyped]),
+            of_kind(s, rng, &[Kind::IommuControl]),
+            empty_slot(s, rng),
         ),
         // Stores are aimed at any slot: hardware does not ask whether the
         // capability can still be named.
@@ -191,13 +214,8 @@ fn frame_heavy_op(s: &S, rng: &mut Rng) -> Op {
     let has = |k: Kind| all_slots().any(|r| matches!(s.cap(r), Ok(Some(c)) if c.kind == k));
     match rng.below(20) {
         0..=2 => {
-            let mut kind = rng.pick(&[
-                Kind::Frame,
-                Kind::AddressSpace,
-                Kind::DmaDomain,
-                Kind::ExecGrant,
-            ]);
-            for k in [Kind::Frame, Kind::AddressSpace, Kind::ExecGrant] {
+            let mut kind = rng.pick(&[Kind::Frame, Kind::AddressSpace]);
+            for k in [Kind::Frame, Kind::AddressSpace] {
                 if !has(k) {
                     kind = k;
                 }
@@ -240,6 +258,17 @@ fn frame_heavy_op(s: &S, rng: &mut Rng) -> Op {
                 return frame_op(s, rng);
             }
             let (other, access) = rng.pick(&rivals);
+            // An executable rival needs a grant that would otherwise do:
+            // a bound one, in its own address space.
+            let jit = all_slots().find_map(|g| {
+                let (space, _) = s.cap(g).ok()??.bound?;
+                let sp =
+                    all_slots().find(|r| matches!(s.cap(*r), Ok(Some(c)) if c.obj == space))?;
+                Some((g, sp))
+            });
+            if let (Access::Exec, Some((g, sp))) = (access, jit) {
+                return Op::Map(other, sp, access, Some(g));
+            }
             Op::Map(
                 other,
                 of_kind(s, rng, &[Kind::AddressSpace, Kind::DmaDomain]),
@@ -345,6 +374,7 @@ fn label(op: Op) -> usize {
         Op::Seal(..) => 10,
         Op::Bind(..) => 11,
         Op::Store(..) => 12,
+        Op::MakeDomain(..) => 13,
     }
 }
 
@@ -373,6 +403,9 @@ struct Ghost {
     /// Frames the test saw sealed, with the number of stores each had
     /// received by then.
     sealed: HashMap<ObjId, u64>,
+    /// ExecGrant capabilities the test saw bound, by their number, with
+    /// the address space each was bound to. Copies inherit it.
+    bound: HashMap<u64, ObjId>,
     /// Coverage of the frame rules.
     cover: Cover,
 }
@@ -409,10 +442,13 @@ impl Ghost {
             given_up: 0,
             maps: HashMap::new(),
             sealed: HashMap::new(),
+            bound: HashMap::new(),
             cover: Cover::default(),
         };
         g.create(S::ROOT_CNODE_SLOT, None);
         g.create(S::BOOT_UNTYPED_SLOT, None);
+        g.create(S::exec_grant_slot(), None);
+        g.create(S::iommu_control_slot(), None);
         g
     }
 
@@ -431,6 +467,9 @@ impl Ghost {
         }
         let id = self.next;
         self.next += 1;
+        if let Some(space) = from.and_then(|p| self.bound.get(&p.id)).copied() {
+            self.bound.insert(id, space);
+        }
         assert!(self.at.insert(at, Line { id, ancestors }).is_none());
     }
 
@@ -454,6 +493,10 @@ impl Ghost {
         let result = match op {
             Op::Retype(u, kind, bits, dsts, n) => {
                 let r = s.retype(u, kind, bits, &dsts[..n]);
+                // Finding C4-1: authority is not made from memory.
+                if kind.is_control() || kind == Kind::DmaDomain {
+                    assert!(r.is_err(), "{kind:?} made from untyped memory");
+                }
                 if r.is_ok() {
                     let from = self.at.get(&u).cloned().unwrap();
                     for d in &dsts[..n] {
@@ -492,6 +535,21 @@ impl Ghost {
                         let obj = s.cap(f).unwrap().unwrap().obj;
                         assert!(self.maps.insert(f, (obj, access)).is_none());
                         if access == Access::Exec {
+                            // What the grant allowed, by the test's record:
+                            // a bound one only its own address space, an
+                            // unbound one only sealed frames.
+                            let grant = self.id(grant.unwrap()).unwrap();
+                            match self.bound.get(&grant) {
+                                Some(space) => {
+                                    assert_eq!(*space, s.cap(sp).unwrap().unwrap().obj);
+                                }
+                                None => assert!(
+                                    self.sealed.contains_key(&obj),
+                                    "unchecked code run with an unbound grant"
+                                ),
+                            }
+                        }
+                        if access == Access::Exec {
                             self.cover.exec_maps += 1;
                             if !self.sealed.contains_key(&obj) {
                                 self.cover.exec_unsealed += 1;
@@ -512,9 +570,11 @@ impl Ghost {
                 done(r)
             }
             Op::Seal(f) => {
+                let owner = matches!(s.cap(f), Ok(Some(c)) if c.rights.contains(Rights::REVOKE));
                 let r = s.seal(f);
                 match r {
                     Ok(()) => {
+                        assert!(owner, "sealed by someone who is not an owner");
                         let obj = s.cap(f).unwrap().unwrap().obj;
                         let v = s.frame_version(obj).unwrap();
                         self.sealed.entry(obj).or_insert(v);
@@ -524,7 +584,28 @@ impl Ghost {
                 }
                 done(r)
             }
-            Op::Bind(g, sp) => done(s.bind_grant(g, sp)),
+            Op::Bind(g, sp, d) => {
+                let r = s.bind_grant(g, sp, d);
+                if r.is_ok() {
+                    let from = self.at.get(&g).cloned().unwrap();
+                    assert!(
+                        !self.bound.contains_key(&from.id),
+                        "a bound grant was bound again"
+                    );
+                    self.create(d, Some(&from));
+                    let space = s.cap(sp).unwrap().unwrap().obj;
+                    self.bound.insert(self.id(d).unwrap(), space);
+                }
+                done(r)
+            }
+            Op::MakeDomain(u, c, d) => {
+                let r = s.make_dma_domain(u, c, d);
+                if r.is_ok() {
+                    let from = self.at.get(&u).cloned().unwrap();
+                    self.create(d, Some(&from));
+                }
+                done(r)
+            }
             Op::Store(f) => {
                 let r = s.store(f);
                 match (r, self.maps.get(&f)) {
@@ -661,6 +742,20 @@ impl Ghost {
     /// The frame rules, from the test's own record of what was mapped and
     /// sealed: findings H1 and H2.
     fn check_frames(&mut self, s: &S) {
+        // Authority over execution comes from the one grant made at boot,
+        // and a capability's binding is what it was made with: binding one
+        // never changes another (findings C4-1, C4-2).
+        for (r, line) in &self.at {
+            let Ok(Some(c)) = s.cap(*r) else { continue };
+            if c.kind == Kind::ExecGrant {
+                assert_eq!(c.obj, ObjId(OBJS as u16 - 1), "a second ExecGrant object");
+            }
+            assert_eq!(
+                c.bound.map(|b| b.0),
+                self.bound.get(&line.id).copied(),
+                "the binding of {r:?}"
+            );
+        }
         // A mapping lasts exactly as long as the capability it was made
         // through.
         self.maps.retain(|r, _| s.holds(*r));
@@ -720,8 +815,8 @@ fn live_objects(s: &S) -> usize {
         .count()
 }
 
-fn run_random(first_seed: u64, heavy: bool) -> ([u64; 13], Cover) {
-    let mut done = [0u64; 13];
+fn run_random(first_seed: u64, heavy: bool) -> ([u64; 14], Cover) {
+    let mut done = [0u64; 14];
     let mut cover = Cover::default();
     let mut preempted = 0u64;
     let mut reboots = 0u64;
@@ -731,7 +826,7 @@ fn run_random(first_seed: u64, heavy: bool) -> ([u64; 13], Cover) {
     let mut barren_restarts = 0u64;
     for seed in first_seed..first_seed + 8 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let mut s = S::boot(20).unwrap();
+        let mut s = S::boot_full(20).unwrap();
         let mut ghost = Ghost::boot();
         for step in 0..steps_per_seed() {
             // If the root CNode is gone or going, nothing is reachable.
@@ -746,7 +841,7 @@ fn run_random(first_seed: u64, heavy: bool) -> ([u64; 13], Cover) {
                     refused += ghost.refused;
                     given_up += ghost.given_up;
                     cover.add(ghost.cover);
-                    s = S::boot(20).unwrap();
+                    s = S::boot_full(20).unwrap();
                     ghost = Ghost::boot();
                     reboots += 1;
                 }
@@ -755,11 +850,16 @@ fn run_random(first_seed: u64, heavy: bool) -> ([u64; 13], Cover) {
             // is gone; do not linger in such a state.
             let barren =
                 !all_slots().any(|r| matches!(s.cap(r), Ok(Some(c)) if c.kind == Kind::Untyped));
+            // The frame-heavy run needs the boot grant to do anything.
+            let barren = barren
+                || (heavy
+                    && !all_slots()
+                        .any(|r| matches!(s.cap(r), Ok(Some(c)) if c.kind == Kind::ExecGrant)));
             if barren && rng.below(10) == 0 {
                 refused += ghost.refused;
                 given_up += ghost.given_up;
                 cover.add(ghost.cover);
-                s = S::boot(20).unwrap();
+                s = S::boot_full(20).unwrap();
                 ghost = Ghost::boot();
                 barren_restarts += 1;
             }
@@ -843,7 +943,13 @@ fn random_sequences_keep_every_invariant() {
 fn random_frame_sequences_keep_every_invariant() {
     let (done, cover) = run_random(100, true);
     for (i, n) in done.iter().enumerate().skip(7) {
-        assert!(*n > 100, "operation {i} completed only {n} times: {done:?}");
+        // Binding a grant and making a DMA domain each need the one
+        // control capability, so they are rarer.
+        let least = if i == 11 || i == 13 { 50 } else { 100 };
+        assert!(
+            *n > least,
+            "operation {i} completed only {n} times: {done:?}"
+        );
     }
     // Nor do the frame rules mean anything unless each one was met.
     assert!(cover.exec_maps > 50, "{cover:?}");
@@ -867,11 +973,11 @@ fn a_revoke_finishes_whatever_others_do() {
     let mut longest = 0usize;
     for seed in 200..=207u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let mut s = S::boot(20).unwrap();
+        let mut s = S::boot_full(20).unwrap();
         let mut ghost = Ghost::boot();
         for step in 0..steps_per_seed() / 2 {
             if s.cap(S::ROOT_CNODE_SLOT).is_err() {
-                s = S::boot(20).unwrap();
+                s = S::boot_full(20).unwrap();
                 ghost = Ghost::boot();
             }
             // Build with everything but revoke, never preempted.

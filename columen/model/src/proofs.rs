@@ -20,7 +20,7 @@ fn any_slot() -> SlotRef {
 }
 
 fn any_kind() -> Kind {
-    match kani::any::<u8>() % 8 {
+    match kani::any::<u8>() % 9 {
         0 => Kind::Untyped,
         1 => Kind::CNode,
         2 => Kind::Endpoint,
@@ -28,6 +28,7 @@ fn any_kind() -> Kind {
         4 => Kind::Frame,
         5 => Kind::AddressSpace,
         6 => Kind::DmaDomain,
+        7 => Kind::IommuControl,
         _ => Kind::ExecGrant,
     }
 }
@@ -66,7 +67,7 @@ fn any_op(s: &mut S) -> Result<Progress, Error> {
         }
         7 => done(s.unmap(any_slot())),
         8 => done(s.seal(any_slot())),
-        9 => done(s.bind_grant(any_slot(), any_slot())),
+        9 => done(s.bind_grant(any_slot(), any_slot(), any_slot())),
         10 => done(s.store(any_slot())),
         _ => s.revoke(any_slot(), budget),
     };
