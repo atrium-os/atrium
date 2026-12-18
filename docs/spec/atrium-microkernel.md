@@ -607,6 +607,69 @@ Measured against FreeBSD on the same machine, as in §13:
 | resume to unlocked screen | under 1 s after the firmware hands over |
 | suspend/resume soak | 1000 cycles with no lost device and no restart needed beyond driver cells |
 
+## 11b. No hypervisor underneath: the kernel hosts VMs itself
+
+Asked 2026-12-18: "do we need a solum like thin hypervisor layer? ... some kind of unified
+VM view outside it (perhaps even POSIX, if needed), but ... only if it helps and doesn't
+hurt performance." Solum was dropped on 2026-12-01 for FreeBSD ([solum.md §0](solum.md)).
+
+**Answer: no separate layer. This kernel already is the thin hypervisor Solum was
+meant to be, and it should host VMs directly, so every workload is a cell.**
+
+- **Solum's goals are already met here.** Solum was to own CPU, memory, the IOMMU and
+  interrupts, keep drivers in crash-isolated domains, and guard passthrough, because the
+  FreeBSD kernel could not. This kernel owns exactly those things (§2, §6) and nothing
+  else, and it is the part we prove (§7). A layer beneath it would be a second small
+  kernel doing the same job, with a second trusted base to verify.
+- **A layer beneath costs performance.** Every native program would run under two-stage
+  address translation (a TLB miss walks up to 24 page-table entries instead of 4, costing
+  a few percent and more on memory-heavy work), interrupts would be routed twice, and
+  two schedulers would disagree about time. None of it would buy isolation the kernel
+  does not already give.
+- **The reasons hypervisors guard other kernels do not apply.** Windows VBS/HVCI and
+  Android's pKVM exist to protect a large, unverified kernel from itself. A 10–15k-line
+  kernel with a proved core is what those systems are trying to approximate.
+
+### 11b.1 VMs as cells: the unified view
+
+The kernel gains the later **VCPU** object (§2.2) and uses the hardware virtualisation
+extensions directly:
+
+- **arm64:** the kernel runs at EL2 with VHE, so native cells run at EL0 under it with
+  **no stage-2 translation and no cost**; only VM cells get stage-2 tables. **x86-64:**
+  the kernel runs in VMX root (or SVM host) mode; native cells are ordinary ring 3.
+- A **VM cell** is a cell whose threads are VCPUs. It has the same budgets (SchedContexts),
+  the same activity leases, the same capabilities and the same fault-to-supervisor path
+  as any other cell. Its devices are virtio queues served by ordinary driver cells, or a
+  device passed through with its DMA domain (§6.3).
+- The **unified view** is therefore the cell: a native Atrium service, a POSIX/FreeBSD
+  program in the personality, a Linux or Windows VM (Peregrinus, Vaahana as a VMM in a
+  cell), and a whole FreeBSD guest are all cells, listed, budgeted, leased and revoked the
+  same way, in Curia and on the command line.
+
+### 11b.2 A FreeBSD guest as the compatibility long tail
+
+The POSIX/FreeBSD personality (M6) runs FreeBSD programs natively. For whatever it
+does not cover yet (a driver we have not written, a kernel feature no one ported), an
+unmodified FreeBSD kernel can run as a **VM cell** with virtio devices served by our
+driver cells. That gives full FreeBSD compatibility from early on, at VM cost only for
+the things that need it, and it shrinks as the personality grows. This is the opposite of
+Solum: FreeBSD runs *inside* a cell, not Atrium on top of a layer.
+
+### 11b.3 Hardware isolation we use instead of building
+
+Where the platform offers it, the vault cell can run in a confidential-computing realm
+(Arm CCA, AMD SEV-SNP, Intel TDX) so its keys are protected even from a compromised
+kernel. That is the one property a layer below the kernel could add; the hardware
+provides it without us writing that layer (kernel-design-2026 §3).
+
+### 11b.4 Milestones
+
+Native cells first: M1–M5 run at EL1 under Vaahana, whose arm64 EL2 support was still
+missing on 2026-11-27. The kernel's arch layer is written so moving to EL2/VHE changes no
+other code. VCPU objects and VM cells come after M7; the FreeBSD guest cell is the first
+user.
+
 ## 12. Milestones
 
 These replace K1–K7 of the investigation note, which assumed a framekernel. All under
@@ -704,3 +767,4 @@ Each milestone measures against FreeBSD on the same machine, at least 3 runs per
 | **MK-D6** (accepted) | Live update as whole-kernel replacement with proved migrations, not function patching (§9) | **Yes** |
 | **MK-D7** (accepted) | One kernel lock on multicore in v1, measured before anything finer (§4.4) | **Yes** |
 | **MK-D8** | The kernel's name | Shankar's choice |
+| **MK-D9** | No hypervisor beneath the kernel; the kernel runs at EL2/VMX root and hosts VMs as cells, with a FreeBSD guest cell for the compatibility long tail (§11b) | **Yes** |
