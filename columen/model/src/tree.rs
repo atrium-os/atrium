@@ -165,6 +165,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::Internal);
         }
         self.end_revoke(node)?;
+        // A mapping goes with the capability it was made through.
+        self.drop_mapping(node)?;
         self.unlink(node)?;
         let s = self.slot_mut(node)?;
         let cap = s.cap.ok_or(Error::Internal)?;

@@ -190,12 +190,69 @@ fn retype_needs_the_write_right_and_the_owners_right() {
         s.retype(root(4), Kind::Endpoint, 0, &[root(3)]),
         Err(Error::NoRights)
     );
-    done(s.copy(
+    done(s.copy_owner(
         S::BOOT_UNTYPED_SLOT,
         root(5),
         Rights::WRITE.union(Rights::REVOKE),
     ));
     done(s.retype(root(5), Kind::Endpoint, 0, &[root(3)]));
+    s.check().unwrap();
+}
+
+/// Review finding C3-1: handing someone a copy never hands them the
+/// owner's right by accident, whatever mask the caller wrote.
+#[test]
+fn a_plain_copy_never_passes_on_the_owners_right() {
+    let mut s = boot();
+    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[root(2)]));
+    done(s.copy(root(2), root(3), Rights::ALL));
+    assert_eq!(s.cap(root(3)).unwrap().unwrap().rights, Rights::SHARED);
+    done(s.copy(root(3), root(4), Rights::ALL));
+    // The holder of the plain copy cannot revoke, so it cannot stop the
+    // other holders deriving either.
+    assert_eq!(s.revoke(root(3), 100), Err(Error::NoRights));
+    assert!(s.holds(root(4)));
+    // Nor can it make itself an owner: the explicit copy only keeps what
+    // the source has.
+    done(s.copy_owner(root(3), root(5), Rights::ALL));
+    assert_eq!(s.cap(root(5)).unwrap().unwrap().rights, Rights::SHARED);
+    done(s.delete(root(4), BIG));
+    done(s.delete(root(5), BIG));
+    // Untyped memory: a plain copy cannot make objects.
+    done(s.copy(S::BOOT_UNTYPED_SLOT, root(4), Rights::ALL));
+    assert_eq!(
+        s.retype(root(4), Kind::Endpoint, 0, &[root(5)]),
+        Err(Error::NoRights)
+    );
+    // The explicit form does keep it.
+    done(s.copy_owner(root(2), root(6), Rights::ALL));
+    assert_eq!(s.cap(root(6)).unwrap().unwrap().rights, Rights::ALL);
+    s.check().unwrap();
+}
+
+/// Review finding C3-2: a revoke is tied to the slot it was started
+/// through, so that slot's capability stays where it is until the revoke
+/// is over or given up.
+#[test]
+fn a_capability_in_the_middle_of_a_revoke_cannot_be_moved() {
+    let mut s = boot();
+    done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[root(2)]));
+    for i in 3..7 {
+        done(s.copy(root(2), root(i), Rights::ALL));
+    }
+    assert_eq!(s.revoke(root(2), 2), Ok(Progress::Preempted));
+    assert_eq!(s.is_revoking(root(2)), Ok(true));
+    assert_eq!(s.move_cap(root(2), root(7)), Err(Error::RevokeInProgress));
+    assert!(s.holds(root(2)));
+    assert!(!s.holds(root(7)));
+    s.check().unwrap();
+    // Given up, it can move again; finished, too.
+    done(s.abort_revoke(root(2)));
+    done(s.move_cap(root(2), root(7)));
+    assert_eq!(s.revoke(root(7), 1), Ok(Progress::Preempted));
+    assert_eq!(s.move_cap(root(7), root(2)), Err(Error::RevokeInProgress));
+    assert_eq!(s.revoke(root(7), 1000), Ok(Progress::Done));
+    done(s.move_cap(root(7), root(2)));
     s.check().unwrap();
 }
 
@@ -256,9 +313,9 @@ fn mint_badges_once_and_only_endpoints_and_notifications() {
 fn move_keeps_the_place_in_the_tree() {
     let mut s = boot();
     done(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[root(2)]));
-    done(s.copy(root(2), root(3), Rights::ALL));
-    done(s.copy(root(3), root(4), Rights::ALL));
-    done(s.copy(root(3), root(5), Rights::ALL));
+    done(s.copy_owner(root(2), root(3), Rights::ALL));
+    done(s.copy_owner(root(3), root(4), Rights::ALL));
+    done(s.copy_owner(root(3), root(5), Rights::ALL));
     done(s.move_cap(root(3), root(6)));
     s.check().unwrap();
     assert_eq!(s.cap(root(3)), Ok(None));
@@ -398,7 +455,7 @@ fn deleting_a_copy_of_an_untyped_capability_takes_only_what_went_through_it() {
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
     done(s.retype(u, Kind::Untyped, 16, &[root(2)]));
-    done(s.copy(root(2), root(3), Rights::ALL));
+    done(s.copy_owner(root(2), root(3), Rights::ALL));
     done(s.retype(root(2), Kind::Endpoint, 0, &[root(4)]));
     done(s.retype(root(3), Kind::Endpoint, 0, &[root(5)]));
     done(s.delete(root(3), BIG));
@@ -420,8 +477,8 @@ fn revoking_one_copy_of_an_untyped_capability_leaves_its_siblings_objects() {
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
     done(s.retype(u, Kind::Untyped, 16, &[root(2)]));
-    done(s.copy(root(2), root(3), Rights::ALL));
-    done(s.copy(root(2), root(4), Rights::ALL));
+    done(s.copy_owner(root(2), root(3), Rights::ALL));
+    done(s.copy_owner(root(2), root(4), Rights::ALL));
     done(s.retype(root(3), Kind::Endpoint, 0, &[root(5)]));
     done(s.revoke(root(4), BIG));
     assert!(s.cap(root(5)).unwrap().is_some());
@@ -715,10 +772,10 @@ fn a_revoke_completes_even_if_it_destroys_its_own_slot() {
         done(s.retype(u, Kind::CNode, 0, &[root(2)]));
         let a = obj_of(&s, root(2));
         // X: a copy of the untyped capability, first placed in CNode A.
-        done(s.copy(u, slot(a, 0), Rights::ALL));
+        done(s.copy_owner(u, slot(a, 0), Rights::ALL));
         // Through X: an endpoint with a copy, then CNode B.
         done(s.retype(slot(a, 0), Kind::Endpoint, 0, &[root(4)]));
-        done(s.copy(root(4), root(5), Rights::READ));
+        done(s.copy_owner(root(4), root(5), Rights::READ));
         done(s.retype(slot(a, 0), Kind::CNode, 0, &[root(3)]));
         let b = obj_of(&s, root(3));
         let ep = obj_of(&s, root(4));
@@ -802,11 +859,11 @@ fn an_unfinished_revoke_lower_down_does_not_stop_one_from_above() {
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
     done(s.retype(u, Kind::Untyped, 16, &[root(2)]));
-    done(s.copy(root(2), root(3), Rights::ALL));
+    done(s.copy_owner(root(2), root(3), Rights::ALL));
     done(s.retype(root(3), Kind::Endpoint, 0, &[root(4)]));
-    done(s.copy(root(4), root(5), Rights::ALL));
-    done(s.copy(root(5), root(6), Rights::ALL));
-    done(s.copy(root(4), root(7), Rights::ALL));
+    done(s.copy_owner(root(4), root(5), Rights::ALL));
+    done(s.copy_owner(root(5), root(6), Rights::ALL));
+    done(s.copy_owner(root(4), root(7), Rights::ALL));
     // The holder of the copy starts a revoke and does not come back.
     assert_eq!(s.revoke(root(3), 1), Ok(Progress::Preempted));
     assert_eq!(s.cap(root(7)), Ok(None), "one leaf went");
@@ -834,11 +891,11 @@ fn a_revoke_that_stops_early_leaves_the_rest_where_it_was() {
         let u = S::BOOT_UNTYPED_SLOT;
         done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
         // A in slot 2; T copied from A; D and E copied from T; F from D.
-        done(s.copy(root(2), root(3), Rights::ALL));
-        done(s.copy(root(3), root(4), Rights::ALL));
-        done(s.copy(root(3), root(5), Rights::ALL));
-        done(s.copy(root(4), root(6), Rights::ALL));
-        done(s.copy(root(2), root(7), Rights::ALL));
+        done(s.copy_owner(root(2), root(3), Rights::ALL));
+        done(s.copy_owner(root(3), root(4), Rights::ALL));
+        done(s.copy_owner(root(3), root(5), Rights::ALL));
+        done(s.copy_owner(root(4), root(6), Rights::ALL));
+        done(s.copy_owner(root(2), root(7), Rights::ALL));
         let parents: Vec<_> = (3..8).map(|i| s.parent_of(root(i)).unwrap()).collect();
         // A's holder revokes, gets so far, and its thread is suspended.
         let r = s.revoke(root(2), steps);
@@ -928,17 +985,17 @@ fn a_stopped_revoke_is_given_up_and_the_others_carry_on() {
     let u = S::BOOT_UNTYPED_SLOT;
     done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
     // Two owners of one endpoint, and some copies under the second.
-    done(s.copy(root(2), root(3), Rights::ALL));
-    done(s.copy(root(3), root(4), Rights::READ));
-    done(s.copy(root(3), root(5), Rights::READ));
+    done(s.copy_owner(root(2), root(3), Rights::ALL));
+    done(s.copy_owner(root(3), root(4), Rights::READ));
+    done(s.copy_owner(root(3), root(5), Rights::READ));
     assert_eq!(s.revoke(root(3), 1), Ok(Progress::Preempted));
     assert_eq!(
-        s.copy(root(2), root(6), Rights::ALL),
+        s.copy_owner(root(2), root(6), Rights::ALL),
         Err(Error::RevokeInProgress)
     );
     // Its thread is suspended: the kernel gives the revoke up.
     done(s.abort_revoke(root(3)));
-    done(s.copy(root(2), root(6), Rights::ALL));
+    done(s.copy_owner(root(2), root(6), Rights::ALL));
     assert!(s.cap(root(4)).unwrap().is_some());
     assert_eq!(s.parent_of(root(4)), Ok(Some(root(3))));
     // Giving up where nothing is in progress is harmless.
@@ -1028,9 +1085,9 @@ fn an_abandoned_destruction_is_still_reclaimed_from_above() {
         let allowance = root(2);
         done(s.retype(allowance, Kind::CNode, 0, &[root(6)]));
         let a = obj_of(&s, root(6));
-        done(s.copy(allowance, slot(a, 0), Rights::ALL));
+        done(s.copy_owner(allowance, slot(a, 0), Rights::ALL));
         done(s.retype(slot(a, 0), Kind::Endpoint, 0, &[root(4)]));
-        done(s.copy(root(4), root(5), Rights::READ));
+        done(s.copy_owner(root(4), root(5), Rights::READ));
         done(s.retype(slot(a, 0), Kind::CNode, 0, &[root(3)]));
         let b = obj_of(&s, root(3));
         done(s.move_cap(slot(a, 0), slot(b, 0)));
@@ -1068,7 +1125,7 @@ fn taking_over_a_destruction_releases_what_it_had_set_aside() {
         let (m, r2) = (obj_of(&s, root(4)), obj_of(&s, root(5)));
         // Y: an untyped capability inside R2. R is made through it, and
         // R's only capability is put in M.
-        done(s.copy(u, slot(r2, 0), Rights::ALL));
+        done(s.copy_owner(u, slot(r2, 0), Rights::ALL));
         done(s.retype(slot(r2, 0), Kind::CNode, 0, &[slot(m, 0)]));
         let r = obj_of(&s, slot(m, 0));
         // M's only capability goes into R: the two hold each other.

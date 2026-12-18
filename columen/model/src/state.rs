@@ -8,6 +8,12 @@ pub const ENDPOINT_BITS: u8 = 4;
 pub const NOTIFICATION_BITS: u8 = 4;
 /// Size of a Frame object, as a power of two.
 pub const FRAME_BITS: u8 = 12;
+/// Size of an AddressSpace object (its root table), as a power of two.
+pub const ADDRESS_SPACE_BITS: u8 = 12;
+/// Size of a DmaDomain object (its root table), as a power of two.
+pub const DMA_DOMAIN_BITS: u8 = 12;
+/// Size of an ExecGrant object, as a power of two.
+pub const EXEC_GRANT_BITS: u8 = 4;
 /// Smallest untyped object that can be made by `retype`.
 pub const MIN_UNTYPED_BITS: u8 = 4;
 /// Largest untyped object the model represents.
@@ -44,8 +50,15 @@ pub enum Kind {
     Endpoint,
     /// A word of event bits (a leaf here).
     Notification,
-    /// A page of memory (a leaf here).
+    /// A page of memory.
     Frame,
+    /// What a thread's memory accesses go through: frames are mapped into
+    /// it. Page tables themselves are not modelled.
+    AddressSpace,
+    /// What one device's memory accesses go through (an IOMMU context).
+    DmaDomain,
+    /// The right to map frames executable.
+    ExecGrant,
 }
 
 impl Kind {
@@ -58,6 +71,9 @@ impl Kind {
             Kind::Endpoint => Some(ENDPOINT_BITS),
             Kind::Notification => Some(NOTIFICATION_BITS),
             Kind::Frame => Some(FRAME_BITS),
+            Kind::AddressSpace => Some(ADDRESS_SPACE_BITS),
+            Kind::DmaDomain => Some(DMA_DOMAIN_BITS),
+            Kind::ExecGrant => Some(EXEC_GRANT_BITS),
         }
     }
 
@@ -133,6 +149,33 @@ pub struct Cap {
     pub badge: u64,
 }
 
+/// How a frame is mapped.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Access {
+    /// Readable only.
+    Read,
+    /// Readable and writable.
+    Write,
+    /// Readable and executable.
+    Exec,
+}
+
+/// A mapping of a frame, recorded in the capability it was made through.
+/// One capability makes at most one mapping, so removing the capability
+/// removes the mapping without any search.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mapping {
+    /// The address space or DMA domain mapped into.
+    pub space: ObjId,
+    /// That object's birth stamp. The mapping is live only while the table
+    /// entry still holds the object with this stamp.
+    pub(crate) space_born: u64,
+    /// The access given.
+    pub access: Access,
+    /// Whether `space` is a DMA domain.
+    pub dma: bool,
+}
+
 /// Why an operation was refused. A refused operation changes nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -157,6 +200,16 @@ pub enum Error {
     /// A revoke is in progress on a capability to the object, or to an
     /// untyped object it was made from; nothing can be derived until it ends.
     RevokeInProgress,
+    /// The capability already records a mapping; unmap it first.
+    AlreadyMapped,
+    /// The capability records no mapping.
+    NotMapped,
+    /// The frame is sealed: it can never be mapped writable again.
+    Sealed,
+    /// The frame is mapped in a way that rules the request out: writable
+    /// somewhere when asked to seal it or map it executable, or executable
+    /// somewhere when asked to map it writable.
+    MappingConflict,
     /// The new capability would be more than [`MAX_DEPTH`] derivations
     /// from the top of its tree. Derivations whose capabilities have since
     /// been deleted still count; `move` does not add one.
@@ -249,6 +302,25 @@ pub(crate) struct Obj {
     pub(crate) husk: Option<ObjId>,
     /// Husk: emptied and taken off its root's list, waiting for the root.
     pub(crate) parked: bool,
+    /// When the object was made (ghost clock). Tells a mapping record that
+    /// its address space is gone even if the table entry was reused.
+    pub(crate) born: u64,
+    /// Frame: sealed. Permanent for the life of the object.
+    pub(crate) sealed: bool,
+    /// Frame: capabilities recording a writable mapping into an address
+    /// space, a writable mapping into a DMA domain, and an executable
+    /// mapping. These three counters are what the rules are checked
+    /// against, in constant time; no walk over the capabilities is needed.
+    pub(crate) cpu_writers: u32,
+    pub(crate) dma_writers: u32,
+    pub(crate) executors: u32,
+    /// Frame, ghost: counts the stores made to it, and the count when it
+    /// was sealed and when it was last made executable.
+    pub(crate) version: u64,
+    pub(crate) sealed_version: u64,
+    pub(crate) exec_version: u64,
+    /// ExecGrant: the one address space it is good for, if it was bound.
+    pub(crate) bound: Option<(ObjId, u64)>,
 }
 
 impl Obj {
@@ -269,6 +341,15 @@ impl Obj {
         next: None,
         husk: None,
         parked: false,
+        born: 0,
+        sealed: false,
+        cpu_writers: 0,
+        dma_writers: 0,
+        executors: 0,
+        version: 0,
+        sealed_version: 0,
+        exec_version: 0,
+        bound: None,
     };
 }
 
@@ -290,6 +371,8 @@ pub(crate) struct Slot {
     pub(crate) next_is_parent: bool,
     pub(crate) prev: Option<SlotRef>,
     pub(crate) prev_is_parent: bool,
+    /// Frame capability: the mapping made through it, if any.
+    pub(crate) mapping: Option<Mapping>,
     /// An upper bound on the number of capabilities above this one in the
     /// tree: one more than its source's when it was made. It is not lowered
     /// when capabilities in between are deleted, which keeps every step
@@ -317,6 +400,7 @@ impl Slot {
         next_is_parent: false,
         prev: None,
         prev_is_parent: false,
+        mapping: None,
         depth: 0,
         revoking: false,
         zombie: false,
@@ -518,6 +602,39 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// For checkers; no caller of the kernel can ask this.
     pub fn holds(&self, r: SlotRef) -> bool {
         self.slot(r).is_ok_and(|s| s.cap.is_some())
+    }
+
+    /// The mapping recorded in a frame capability, if any.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`.
+    pub fn mapping(&self, r: SlotRef) -> Result<Option<Mapping>, Error> {
+        self.cap(r)?.ok_or(Error::EmptySlot)?;
+        Ok(self.slot(r)?.mapping)
+    }
+
+    /// Whether the object is a sealed frame.
+    pub fn is_sealed(&self, id: ObjId) -> bool {
+        self.objs
+            .get(usize::from(id.0))
+            .is_some_and(|o| o.kind == Some(Kind::Frame) && o.sealed)
+    }
+
+    /// Ghost: how many stores have been made to a frame. `None` if the
+    /// object is not a frame.
+    pub fn frame_version(&self, id: ObjId) -> Option<u64> {
+        self.objs
+            .get(usize::from(id.0))
+            .filter(|o| o.kind == Some(Kind::Frame))
+            .map(|o| o.version)
+    }
+
+    /// Whether a mapping record still leads anywhere: the address space or
+    /// DMA domain it names still exists.
+    pub(crate) fn mapping_live(&self, m: &Mapping) -> bool {
+        self.objs
+            .get(usize::from(m.space.0))
+            .is_some_and(|o| o.kind.is_some() && o.born == m.space_born)
     }
 
     /// The kind of a live object, or `None` if the table entry is free or

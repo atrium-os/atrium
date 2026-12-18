@@ -36,6 +36,20 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// a revoke is running on any capability to the object or to an untyped
     /// object it was made from.
     pub fn copy(&mut self, src: SlotRef, dst: SlotRef, mask: Rights) -> Result<(), Error> {
+        self.derive(src, dst, mask.without(Rights::REVOKE), None)
+    }
+
+    /// Like [`State::copy`], but the copy may keep [`Rights::REVOKE`] if the
+    /// source has it and `mask` asks for it. The holder of the copy becomes
+    /// a co-owner: it can revoke, make objects from untyped memory, and
+    /// while it revokes, stop the other holders deriving. A plain `copy`
+    /// never passes that on, whatever the mask, so that handing a
+    /// capability to someone is not by accident handing them that
+    /// (review finding C3-1).
+    ///
+    /// # Errors
+    /// As `copy`.
+    pub fn copy_owner(&mut self, src: SlotRef, dst: SlotRef, mask: Rights) -> Result<(), Error> {
         self.derive(src, dst, mask, None)
     }
 
@@ -105,12 +119,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// Move the capability in `src` to the empty slot `dst`. Its place in the
-    /// derivation tree, and a revoke in progress on it, move with it.
+    /// derivation tree and its mapping move with it. A capability with a
+    /// revoke in progress on it cannot be moved.
     ///
     /// Constant-time.
     ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`.
+    /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `RevokeInProgress`.
     pub fn move_cap(&mut self, src: SlotRef, dst: SlotRef) -> Result<(), Error> {
         self.validate(src)?;
         self.validate(dst)?;
@@ -120,6 +135,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         if self.slot(dst)?.cap.is_some() {
             return Err(Error::OccupiedSlot);
+        }
+        // A revoke belongs to the thread that is in the middle of it, by
+        // the slot it named; the capability stays put until it is over.
+        if s.revoking {
+            return Err(Error::RevokeInProgress);
         }
         // Nothing is put into a CNode that a revoke is about to destroy.
         if self.blocked(dst.cnode)? {
@@ -363,6 +383,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 bits,
                 parent: Some(ucap.obj),
                 caps: 1,
+                born,
                 ..Obj::FREE
             };
             let slot = self.slot_mut(*d)?;

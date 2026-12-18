@@ -15,8 +15,8 @@ Reviewer's full text: project files `reviews/columen/2026-12-18-baseline-spec-re
 
 | id | sev | finding | status |
 |---|---|---|---|
-| H1 | high | `Seal` has no stated precondition: a surviving writable capability, CPU mapping or DMA mapping lets sealed content change after it was hashed | **open.** Next change set: `Seal` succeeds only on a frame with no writable mapping (CPU or IOMMU) and no other writable capability; modelled before any code |
-| H2 | high | the executable-or-writable rule and "revoke unmaps DMA" need to find a frame's mappings, but the spec had no reverse map | **open.** Proposed: a mapping is recorded in the capability that made it (one mapping per frame capability, as seL4 does), so mappings are found by walking the frame's capabilities in the derivation tree. Next change set, in the model first |
+| H1 | high | `Seal` has no stated precondition: a surviving writable capability, CPU mapping or DMA mapping lets sealed content change after it was hashed | **fixed in the model** (kernel spec §3.6). Sealed is a state of the frame, set once, for the life of the object, not a separate object type. `Seal` is refused while any writable mapping exists, CPU or DMA, through any capability; afterwards no capability can map the frame writable, whatever its rights. Tests `a_sealed_frame_cannot_be_written_again_by_anyone`, `sealing_lasts_exactly_as_long_as_the_frame_object`, `a_mapping_in_a_cnode_being_destroyed_still_counts`; the random test keeps its own count of stores and checks no sealed frame ever changes. **Open part:** the window between removing a mapping and the last TLB or IOMMU forgetting it (C1-9, with H4) |
+| H2 | high | the executable-or-writable rule and "revoke unmaps DMA" need to find a frame's mappings, but the spec had no reverse map | **fixed in the model** (kernel spec §3.6). One mapping per frame capability, recorded in the capability, so removing the capability removes the mapping without a search; three counts per frame (CPU writers, DMA writers, executors) answer "is it writable or executable anywhere" in one read (C1-8). Tests `a_frame_is_never_writable_and_executable_at_once`, `deleting_or_revoking_a_capability_removes_its_mapping`, `a_mapping_moves_with_its_capability`; the random test rebuilds the answer from its own record of mappings |
 | H3 | high | trap dispatch removes the trap-page defence from every cell that uses it | **designed.** Off unless the manifest asks; the default FreeBSD personality does not use it (kernel spec §5.2) |
 | H4 | high | one kernel lock, interrupts masked, and TLB-shootdown IPIs can deadlock; same for the live-update rendezvous | **open.** Proposed: the lock holder never waits for acknowledgements while holding the lock; cores waiting for the lock poll and service shootdown requests. To be modelled with the scheduler |
 | H5 | high | revoking a lent SchedContext must not wait on the server | **designed.** Completes in the kernel; the fault is a notice (kernel spec §6.2) |
@@ -59,7 +59,7 @@ and `cs1-probe.rs`.
 | C1-5 | med | H5's fix lets a client drain a server's emergency budget by revoking its own SchedContext in mid-call | **open**, for the IPC model: per-call abort budget charged to the client, Reply objects with a generation |
 | C1-6 | med | §5.2 claimed the trap page stops reused code | **fixed** in the text: hardening against injected code only |
 | C1-7 | med | one cell's fault flood can starve everyone's page faults at the memory manager | **open**, for the system spec: a fault endpoint per cell or round-robin by badge |
-| C1-8 | med | the H2 proposal (find mappings by walking caps) is unbounded and races `Seal` | **accepted, open**: per-frame counters instead; decide what happens to the memory manager's writable master on `Seal`. Next model |
+| C1-8 | med | the H2 proposal (find mappings by walking caps) is unbounded and races `Seal` | **fixed in the model**: per-frame counts, nothing is walked. The memory manager's writable master stays a capability with the write right, but a sealed frame refuses every writable mapping, so the right is dead for that frame. The race with another core is C1-9: **open** |
 | C1-9 | med | the H4 proposal needs a pending-shootdown state that `Seal`, `MapExec` and memory reuse wait on | **accepted, open**. Next model |
 | C1-10 | low | the Kani harnesses could pass while proving nothing | **partly fixed**: `kani::cover!` for the states that matter, boot failure is now a failure, the ledger lists the bounds. Still **not run** |
 | C1-11 | low | no interleaving in the revoke test; the gate counted results, not names | **fixed**: see C1-1; `columen-check.sh` now requires every `#[test]` in the sources to appear by name as passed (positive control done) |
@@ -102,3 +102,45 @@ untyped delete passing children up; revoke without the right; the block not foll
 untyped parents; an own zombie dropped from the tree; a set-aside CNode leaked). The case
 tests caught all sixteen.
 
+## From the review of change set 3 (ffd80af..a352fac), 2026-12-18
+
+Reviewer's full text and probe: project files `reviews/columen/2026-12-18-cs3-review.md`
+and `cs3-probe.rs`. No High finding: C2-1 is confirmed fixed, and the leaf-first revoke
+and the depth limit held against the reviewer's probes.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C3-1 | med | a plain `Copy` with a full mask still passed the Revoke right, so a careless server gave every client the means to stop it | **fixed**: `copy` never passes the right, whatever the mask; `copy_owner` is the separate, explicit operation that can. Test `a_plain_copy_never_passes_on_the_owners_right` |
+| C3-2 | med | a thread can stop for good without being suspended or destroyed (SchedContext unbound, no refill, outranked), and keeps its revoke; and a marked slot could be moved, leaving the kernel's record of it stale | **fixed in part**. `move` refuses a slot with a revoke in progress (test `a_capability_in_the_middle_of_a_revoke_cannot_be_moved`). The spec (§3.3) now defines when a revoke is given up in terms the kernel can check: thread suspended or destroyed, SchedContext unbound or destroyed, the thread starts another revoke, the slot goes. A thread that has a budget and is merely outranked keeps it; that can only happen between co-owners, and a holder above ends it. **Open:** the thread side is prose until the model has threads |
+| C3-3 | med | destroying the CNode that holds the revoker's slot cancels the revoke; the revoker only sees `InvalidSlot` | **documented** as the rule (§3.3): that error on a revoke means "not finished". A manager keeps the capability it revokes through where nobody else can destroy it. Covered by `a_revoke_completes_even_if_it_destroys_its_own_slot` for the revoker's own doing |
+| C3-4 | med | the depth limit of 64 depends on how IPC passes capabilities on | **decided** (§3.3): a capability the sender gives away is moved, which costs no depth; only a sender that keeps its own copies. Budget written down. To be enforced when IPC is modelled: **open** |
+| C3-5 | low | the tight bound test for C2-3 is still missing | **open** |
+| C3-6 | low | Kani still not run | **open**; needs the Mac |
+
+Model of frames, mappings and sealing (same change set as these fixes). Design changes
+against revision 2 of the spec, each a finding of its own:
+
+- **Sealed is not an object type.** It is a permanent state of a frame. Revision 2 had
+  `Frame.Seal` produce a Sealed object and never said what became of the frame
+  capabilities that already existed. The object count goes from 12 to 11.
+- **`ExecGrant` has two forms.** Unbound: only sealed frames, in any address space
+  (the verifier's). Bound once to an address space: only there, and there also frames
+  that are not sealed (a JIT's, a build cell's). Revision 2 said "limited to its
+  address space" without a mechanism.
+- **A device that can write a frame is a writer** for the executable-or-writable rule
+  and for `Seal`.
+- **A mapping into a destroyed address space still counts** until its capability is
+  unmapped or deleted, so the counts never need a walk when an address space goes.
+
+Mutation check of this change set: twenty faults planted one at a time (`Seal` ignoring
+CPU writers, or DMA writers, or the write right; a writable mapping ignoring the seal, or
+executable mappings, or the write right; an executable mapping ignoring CPU writers, or
+DMA writers, or allowed in a DMA domain, or with no grant check; an unbound grant
+allowing unsealed frames; a bound grant working anywhere; a grant bound twice; a mapping
+outliving its capability; a second mapping through one capability; a store through a
+read-only mapping, or into a destroyed address space; unmap not lowering the count; a
+plain copy keeping the Revoke right; a marked slot moved). The case tests caught all
+twenty. Of ten of them tried against the random tests alone, eight were caught; the two
+missed (an executable mapping ignoring DMA writers, an unbound grant allowing unsealed
+frames) need a state the random mix reaches too rarely, so for those two the case tests
+are the only guard.

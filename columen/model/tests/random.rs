@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use columen_model::{Error, Kind, ObjId, Progress, Rights, SlotRef, State};
+use columen_model::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 
 const OBJS: usize = 24;
 const CN: usize = 6;
@@ -98,6 +98,14 @@ fn source(s: &S, rng: &mut Rng) -> SlotRef {
 enum Op {
     Retype(SlotRef, Kind, u8, [SlotRef; 3], usize),
     Copy(SlotRef, SlotRef, Rights),
+    /// A copy that may keep the owner's right.
+    CopyOwner(SlotRef, SlotRef, Rights),
+    Map(SlotRef, SlotRef, Access, Option<SlotRef>),
+    Unmap(SlotRef),
+    Seal(SlotRef),
+    Bind(SlotRef, SlotRef),
+    /// Not a kernel call: a thread or device writes through a mapping.
+    Store(SlotRef),
     Mint(SlotRef, SlotRef, Rights, u64),
     Move(SlotRef, SlotRef),
     Delete(SlotRef),
@@ -106,7 +114,148 @@ enum Op {
     Abort(SlotRef),
 }
 
+/// A slot holding a usable capability of one of `kinds`; failing that, or
+/// now and then, any source at all.
+fn of_kind(s: &S, rng: &mut Rng, kinds: &[Kind]) -> SlotRef {
+    let found: Vec<SlotRef> = all_slots()
+        .filter(|r| matches!(s.cap(*r), Ok(Some(c)) if kinds.contains(&c.kind)))
+        .collect();
+    if found.is_empty() || rng.below(12) == 0 {
+        source(s, rng)
+    } else {
+        rng.pick(&found)
+    }
+}
+
+fn frame_op(s: &S, rng: &mut Rng) -> Op {
+    let frame = of_kind(s, rng, &[Kind::Frame]);
+    match rng.below(20) {
+        0..=8 => {
+            let space = of_kind(s, rng, &[Kind::AddressSpace, Kind::DmaDomain]);
+            let access = rng.pick(&[Access::Read, Access::Write, Access::Write, Access::Exec]);
+            let grant = if access == Access::Exec || rng.below(8) == 0 {
+                (rng.below(8) != 0).then(|| of_kind(s, rng, &[Kind::ExecGrant]))
+            } else {
+                None
+            };
+            Op::Map(frame, space, access, grant)
+        }
+        9..=10 => {
+            let mapped: Vec<SlotRef> = all_slots()
+                .filter(|r| matches!(s.mapping(*r), Ok(Some(_))))
+                .collect();
+            if mapped.is_empty() || rng.below(6) == 0 {
+                Op::Unmap(frame)
+            } else {
+                Op::Unmap(rng.pick(&mapped))
+            }
+        }
+        11 => Op::Seal(frame),
+        12..=13 => Op::Bind(
+            of_kind(s, rng, &[Kind::ExecGrant]),
+            of_kind(s, rng, &[Kind::AddressSpace]),
+        ),
+        // Stores are aimed at any slot: hardware does not ask whether the
+        // capability can still be named.
+        _ => {
+            let mapped: Vec<SlotRef> = all_slots()
+                .filter(|r| matches!(s.mapping(*r), Ok(Some(_))))
+                .collect();
+            match rng.below(6) {
+                0 => Op::Store(any_slot(s, rng)),
+                1 => Op::Store(frame),
+                _ if mapped.is_empty() => Op::Store(frame),
+                _ => Op::Store(rng.pick(&mapped)),
+            }
+        }
+    }
+}
+
+/// An empty slot of a CNode that can be reached; failing that, any slot.
+fn empty_slot(s: &S, rng: &mut Rng) -> SlotRef {
+    let empty: Vec<SlotRef> = all_slots()
+        .filter(|r| s.object_kind(r.cnode) == Some(Kind::CNode) && !s.holds(*r))
+        .collect();
+    if empty.is_empty() {
+        any_slot(s, rng)
+    } else {
+        rng.pick(&empty)
+    }
+}
+
+/// A mix that keeps frames, address spaces and grants around for long
+/// enough to meet every frame rule: the world is small and the general mix
+/// deletes things almost as fast as it makes them, so this one makes what
+/// is missing and aims at slots that can take it.
+fn frame_heavy_op(s: &S, rng: &mut Rng) -> Op {
+    let has = |k: Kind| all_slots().any(|r| matches!(s.cap(r), Ok(Some(c)) if c.kind == k));
+    match rng.below(20) {
+        0..=2 => {
+            let mut kind = rng.pick(&[
+                Kind::Frame,
+                Kind::AddressSpace,
+                Kind::DmaDomain,
+                Kind::ExecGrant,
+            ]);
+            for k in [Kind::Frame, Kind::AddressSpace, Kind::ExecGrant] {
+                if !has(k) {
+                    kind = k;
+                }
+            }
+            let dst = empty_slot(s, rng);
+            Op::Retype(
+                of_kind(s, rng, &[Kind::Untyped]),
+                kind,
+                0,
+                [dst, dst, dst],
+                1,
+            )
+        }
+        // More than one capability to a frame, so that what one holder
+        // maps meets what another does.
+        3..=4 => Op::CopyOwner(
+            of_kind(s, rng, &[Kind::Frame]),
+            empty_slot(s, rng),
+            Rights::ALL,
+        ),
+        // One holder has the frame mapped; another, through its own
+        // capability, asks for the access that must not go with it.
+        5..=6 => {
+            let rivals: Vec<(SlotRef, Access)> = all_slots()
+                .filter_map(|r| {
+                    let m = s.mapping(r).ok()??;
+                    let obj = s.cap(r).ok()??.obj;
+                    let other = all_slots().find(|o| {
+                        matches!(s.cap(*o), Ok(Some(c)) if c.obj == obj)
+                            && s.mapping(*o) == Ok(None)
+                    })?;
+                    match m.access {
+                        Access::Write => Some((other, Access::Exec)),
+                        Access::Exec => Some((other, Access::Write)),
+                        Access::Read => None,
+                    }
+                })
+                .collect();
+            if rivals.is_empty() {
+                return frame_op(s, rng);
+            }
+            let (other, access) = rng.pick(&rivals);
+            Op::Map(
+                other,
+                of_kind(s, rng, &[Kind::AddressSpace, Kind::DmaDomain]),
+                access,
+                (access == Access::Exec).then(|| of_kind(s, rng, &[Kind::ExecGrant])),
+            )
+        }
+        7..=16 => frame_op(s, rng),
+        _ => random_op(s, rng),
+    }
+}
+
 fn random_op(s: &S, rng: &mut Rng) -> Op {
+    if rng.below(8) == 0 {
+        return frame_op(s, rng);
+    }
     // Mostly keep the right to revoke, or revokes would rarely be allowed.
     let rights = if rng.below(3) == 0 {
         Rights::from_bits(rng.below(16) as u8)
@@ -129,7 +278,13 @@ fn random_op(s: &S, rng: &mut Rng) -> Op {
                 Kind::CNode,
                 Kind::Endpoint,
                 Kind::Notification,
+                Kind::Endpoint,
+                Kind::Notification,
                 Kind::Frame,
+                Kind::Frame,
+                Kind::AddressSpace,
+                Kind::DmaDomain,
+                Kind::ExecGrant,
             ]);
             let bits = if kind == Kind::Untyped {
                 6 + rng.below(12) as u8
@@ -139,7 +294,8 @@ fn random_op(s: &S, rng: &mut Rng) -> Op {
             let dsts = [any_slot(s, rng), any_slot(s, rng), any_slot(s, rng)];
             Op::Retype(from, kind, bits, dsts, 1 + rng.below(3) as usize)
         }
-        35..=57 => Op::Copy(source(s, rng), any_slot(s, rng), rights),
+        35..=44 => Op::Copy(source(s, rng), any_slot(s, rng), rights),
+        45..=57 => Op::CopyOwner(source(s, rng), any_slot(s, rng), rights),
         58..=73 => {
             // Mostly aim at capabilities that can be badged, or mint would
             // almost always be refused and never really be exercised.
@@ -159,8 +315,8 @@ fn random_op(s: &S, rng: &mut Rng) -> Op {
             Op::Mint(from, any_slot(s, rng), rights, badge)
         }
         74..=83 => Op::Move(source(s, rng), any_slot(s, rng)),
-        84..=93 => Op::Delete(source(s, rng)),
-        94..=98 => Op::Revoke(source(s, rng)),
+        84..=92 => Op::Delete(source(s, rng)),
+        93..=97 => Op::Revoke(source(s, rng)),
         _ => {
             let marked: Vec<SlotRef> = all_slots()
                 .filter(|r| s.is_revoking(*r) == Ok(true))
@@ -183,6 +339,12 @@ fn label(op: Op) -> usize {
         Op::Delete(..) => 4,
         Op::Revoke(..) => 5,
         Op::Abort(..) => 6,
+        Op::CopyOwner(..) => 7,
+        Op::Map(..) => 8,
+        Op::Unmap(..) => 9,
+        Op::Seal(..) => 10,
+        Op::Bind(..) => 11,
+        Op::Store(..) => 12,
     }
 }
 
@@ -205,6 +367,36 @@ struct Ghost {
     refused: u64,
     /// How many revokes in progress were given up.
     given_up: u64,
+    /// The test's own record of mappings: the capability each was made
+    /// through, the frame, and how it was mapped.
+    maps: HashMap<SlotRef, (ObjId, Access)>,
+    /// Frames the test saw sealed, with the number of stores each had
+    /// received by then.
+    sealed: HashMap<ObjId, u64>,
+    /// Coverage of the frame rules.
+    cover: Cover,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+struct Cover {
+    exec_maps: u64,
+    exec_unsealed: u64,
+    stores_refused: u64,
+    seals_refused: u64,
+    writes_refused_sealed: u64,
+    conflicts: u64,
+    sealed_then_checked: u64,
+}
+impl Cover {
+    fn add(&mut self, o: Cover) {
+        self.exec_maps += o.exec_maps;
+        self.exec_unsealed += o.exec_unsealed;
+        self.stores_refused += o.stores_refused;
+        self.seals_refused += o.seals_refused;
+        self.writes_refused_sealed += o.writes_refused_sealed;
+        self.conflicts += o.conflicts;
+        self.sealed_then_checked += o.sealed_then_checked;
+    }
 }
 
 impl Ghost {
@@ -215,6 +407,9 @@ impl Ghost {
             revoking: HashSet::new(),
             refused: 0,
             given_up: 0,
+            maps: HashMap::new(),
+            sealed: HashMap::new(),
+            cover: Cover::default(),
         };
         g.create(S::ROOT_CNODE_SLOT, None);
         g.create(S::BOOT_UNTYPED_SLOT, None);
@@ -263,6 +458,13 @@ impl Ghost {
                     let from = self.at.get(&u).cloned().unwrap();
                     for d in &dsts[..n] {
                         self.create(*d, Some(&from));
+                        // A new object, whatever had this number before.
+                        let obj = s.cap(*d).unwrap().unwrap().obj;
+                        assert!(
+                            !self.sealed.contains_key(&obj),
+                            "{obj:?} was made anew while a sealed frame"
+                        );
+                        assert!(!s.is_sealed(obj));
                     }
                 }
                 done(r)
@@ -272,6 +474,69 @@ impl Ghost {
                 if r.is_ok() {
                     let from = self.at.get(&a).cloned().unwrap();
                     self.create(b, Some(&from));
+                }
+                done(r)
+            }
+            Op::CopyOwner(a, b, rights) => {
+                let r = s.copy_owner(a, b, rights);
+                if r.is_ok() {
+                    let from = self.at.get(&a).cloned().unwrap();
+                    self.create(b, Some(&from));
+                }
+                done(r)
+            }
+            Op::Map(f, sp, access, grant) => {
+                let r = s.map(f, sp, access, grant);
+                match r {
+                    Ok(()) => {
+                        let obj = s.cap(f).unwrap().unwrap().obj;
+                        assert!(self.maps.insert(f, (obj, access)).is_none());
+                        if access == Access::Exec {
+                            self.cover.exec_maps += 1;
+                            if !self.sealed.contains_key(&obj) {
+                                self.cover.exec_unsealed += 1;
+                            }
+                        }
+                    }
+                    Err(Error::Sealed) => self.cover.writes_refused_sealed += 1,
+                    Err(Error::MappingConflict) => self.cover.conflicts += 1,
+                    Err(_) => {}
+                }
+                done(r)
+            }
+            Op::Unmap(f) => {
+                let r = s.unmap(f);
+                if r.is_ok() {
+                    assert!(self.maps.remove(&f).is_some());
+                }
+                done(r)
+            }
+            Op::Seal(f) => {
+                let r = s.seal(f);
+                match r {
+                    Ok(()) => {
+                        let obj = s.cap(f).unwrap().unwrap().obj;
+                        let v = s.frame_version(obj).unwrap();
+                        self.sealed.entry(obj).or_insert(v);
+                    }
+                    Err(Error::MappingConflict) => self.cover.seals_refused += 1,
+                    Err(_) => {}
+                }
+                done(r)
+            }
+            Op::Bind(g, sp) => done(s.bind_grant(g, sp)),
+            Op::Store(f) => {
+                let r = s.store(f);
+                match (r, self.maps.get(&f)) {
+                    (Ok(()), Some((obj, access))) => {
+                        assert_eq!(*access, Access::Write, "a store through {f:?}");
+                        assert!(
+                            !self.sealed.contains_key(obj),
+                            "a store to sealed frame {obj:?}"
+                        );
+                    }
+                    (Ok(()), None) => panic!("a store through {f:?}, which maps nothing"),
+                    (Err(_), _) => self.cover.stores_refused += 1,
                 }
                 done(r)
             }
@@ -288,6 +553,10 @@ impl Ghost {
                 if r.is_ok() {
                     let line = self.at.remove(&a).unwrap();
                     assert!(self.at.insert(b, line).is_none());
+                    // The mapping goes with the capability.
+                    if let Some(m) = self.maps.remove(&a) {
+                        self.maps.insert(b, m);
+                    }
                 }
                 done(r)
             }
@@ -351,6 +620,7 @@ impl Ghost {
         for r in all_slots() {
             assert_eq!(s.holds(r), self.at.contains_key(&r), "{r:?}");
         }
+        self.check_frames(s);
         // A revoke in progress shows as a mark on the slot. One that the
         // model started on its own (deleting an untyped capability) counts.
         for (r, line) in &self.at {
@@ -387,6 +657,56 @@ impl Ghost {
     }
 }
 
+impl Ghost {
+    /// The frame rules, from the test's own record of what was mapped and
+    /// sealed: findings H1 and H2.
+    fn check_frames(&mut self, s: &S) {
+        // A mapping lasts exactly as long as the capability it was made
+        // through.
+        self.maps.retain(|r, _| s.holds(*r));
+        for r in all_slots() {
+            if let Ok(m) = s.mapping(r) {
+                assert_eq!(
+                    m.map(|m| m.access),
+                    self.maps.get(&r).map(|(_, a)| *a),
+                    "the mapping through {r:?}"
+                );
+            }
+        }
+        // A sealed frame stays sealed, with the content it had, until the
+        // object is gone.
+        self.sealed.retain(|obj, _| s.frame_version(*obj).is_some());
+        for (obj, v) in &self.sealed {
+            assert!(s.is_sealed(*obj), "{obj:?} is no longer sealed");
+            assert_eq!(
+                s.frame_version(*obj),
+                Some(*v),
+                "sealed frame {obj:?} changed"
+            );
+            self.cover.sealed_then_checked += 1;
+        }
+        // Per frame: never writable and executable at once, and never
+        // writable once sealed. Mappings into an address space that is
+        // gone are counted too; that only makes the check stricter.
+        let mut writable = HashSet::new();
+        let mut executable = HashSet::new();
+        for (obj, access) in self.maps.values() {
+            match access {
+                Access::Write => writable.insert(*obj),
+                Access::Exec => executable.insert(*obj),
+                Access::Read => false,
+            };
+        }
+        for obj in &writable {
+            assert!(
+                !executable.contains(obj),
+                "{obj:?} is writable and executable"
+            );
+            assert!(!self.sealed.contains_key(obj), "sealed {obj:?} is writable");
+        }
+    }
+}
+
 fn steps_per_seed() -> u64 {
     std::env::var("COLUMEN_FUZZ_STEPS")
         .ok()
@@ -400,20 +720,16 @@ fn live_objects(s: &S) -> usize {
         .count()
 }
 
-/// Any sequence of operations, with any budgets and any interleaving of
-/// preempted operations, keeps every invariant, agrees with the test's own
-/// record of derivations, never reports an internal error, and can always
-/// be driven to completion.
-#[test]
-fn random_sequences_keep_every_invariant() {
-    let mut done = [0u64; 7];
+fn run_random(first_seed: u64, heavy: bool) -> ([u64; 13], Cover) {
+    let mut done = [0u64; 13];
+    let mut cover = Cover::default();
     let mut preempted = 0u64;
     let mut reboots = 0u64;
     let mut refused = 0u64;
     let mut given_up = 0u64;
     let mut zombies_seen = 0u64;
     let mut barren_restarts = 0u64;
-    for seed in 1..=8u64 {
+    for seed in first_seed..first_seed + 8 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut s = S::boot(20).unwrap();
         let mut ghost = Ghost::boot();
@@ -429,6 +745,7 @@ fn random_sequences_keep_every_invariant() {
                 if s.is_quiescent() && (live_objects(&s) == 0 || rng.below(50) == 0) {
                     refused += ghost.refused;
                     given_up += ghost.given_up;
+                    cover.add(ghost.cover);
                     s = S::boot(20).unwrap();
                     ghost = Ghost::boot();
                     reboots += 1;
@@ -441,11 +758,16 @@ fn random_sequences_keep_every_invariant() {
             if barren && rng.below(10) == 0 {
                 refused += ghost.refused;
                 given_up += ghost.given_up;
+                cover.add(ghost.cover);
                 s = S::boot(20).unwrap();
                 ghost = Ghost::boot();
                 barren_restarts += 1;
             }
-            let op = random_op(&s, &mut rng);
+            let op = if heavy {
+                frame_heavy_op(&s, &mut rng)
+            } else {
+                random_op(&s, &mut rng)
+            };
             let budget = rng.pick(&[0, 1, 1, 2, 3, 7, BIG, BIG]);
             let r = ghost.apply(&mut s, op, budget);
             if let Err(v) = s.check() {
@@ -483,20 +805,54 @@ fn random_sequences_keep_every_invariant() {
         }
         refused += ghost.refused;
         given_up += ghost.given_up;
+        cover.add(ghost.cover);
     }
+    // The frame-heavy mix deletes and revokes less; what it must cover is
+    // checked by its caller.
+    if !heavy {
+        assert!(preempted > 200, "only {preempted} preemptions");
+        assert!(reboots > 0, "the root CNode was never destroyed");
+        assert!(barren_restarts > 0, "the last untyped was never deleted");
+        assert!(refused > 50, "only {refused} derivations met a revoke");
+        assert!(given_up > 20, "only {given_up} revokes were given up");
+        assert!(
+            zombies_seen > 200,
+            "only {zombies_seen} steps with a zombie"
+        );
+    }
+    (done, cover)
+}
+
+/// Any sequence of operations, with any budgets and any interleaving of
+/// preempted operations, keeps every invariant, agrees with the test's own
+/// record of derivations, never reports an internal error, and can always
+/// be driven to completion.
+#[test]
+fn random_sequences_keep_every_invariant() {
+    let (done, _) = run_random(1, false);
     // The run means nothing unless every operation actually happened.
-    for (i, n) in done.iter().enumerate() {
+    // (The frame operations get their own run below.)
+    for (i, n) in done.iter().enumerate().take(8) {
         assert!(*n > 200, "operation {i} completed only {n} times: {done:?}");
     }
-    assert!(preempted > 200, "only {preempted} preemptions");
-    assert!(reboots > 0, "the root CNode was never destroyed");
-    assert!(barren_restarts > 0, "the last untyped was never deleted");
-    assert!(refused > 50, "only {refused} derivations met a revoke");
-    assert!(given_up > 20, "only {given_up} revokes were given up");
-    assert!(
-        zombies_seen > 200,
-        "only {zombies_seen} steps with a zombie"
-    );
+}
+
+/// The same, with a mix of operations that keeps frames, address spaces
+/// and grants alive long enough to meet every frame rule (findings H1, H2).
+#[test]
+fn random_frame_sequences_keep_every_invariant() {
+    let (done, cover) = run_random(100, true);
+    for (i, n) in done.iter().enumerate().skip(7) {
+        assert!(*n > 100, "operation {i} completed only {n} times: {done:?}");
+    }
+    // Nor do the frame rules mean anything unless each one was met.
+    assert!(cover.exec_maps > 50, "{cover:?}");
+    assert!(cover.exec_unsealed > 10, "{cover:?}");
+    assert!(cover.stores_refused > 50, "{cover:?}");
+    assert!(cover.seals_refused > 20, "{cover:?}");
+    assert!(cover.writes_refused_sealed > 20, "{cover:?}");
+    assert!(cover.conflicts > 20, "{cover:?}");
+    assert!(cover.sealed_then_checked > 200, "{cover:?}");
 }
 
 /// A revoke finishes within a number of steps fixed by the size of the

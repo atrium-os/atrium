@@ -5,7 +5,7 @@
 //!
 //! Run with `sh scripts/columen-check.sh --kani` on a machine with Kani.
 
-use crate::state::{Error, Kind, ObjId, Progress, Rights, SlotRef, State};
+use crate::state::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 
 type S = State<4, 3>;
 
@@ -20,12 +20,15 @@ fn any_slot() -> SlotRef {
 }
 
 fn any_kind() -> Kind {
-    match kani::any::<u8>() % 5 {
+    match kani::any::<u8>() % 8 {
         0 => Kind::Untyped,
         1 => Kind::CNode,
         2 => Kind::Endpoint,
         3 => Kind::Notification,
-        _ => Kind::Frame,
+        4 => Kind::Frame,
+        5 => Kind::AddressSpace,
+        6 => Kind::DmaDomain,
+        _ => Kind::ExecGrant,
     }
 }
 
@@ -36,7 +39,7 @@ fn done(r: Result<(), Error>) -> Result<Progress, Error> {
 fn any_op(s: &mut S) -> Result<Progress, Error> {
     let budget: u32 = kani::any();
     kani::assume(budget <= 4);
-    let r = match kani::any::<u8>() % 6 {
+    let r = match kani::any::<u8>() % 12 {
         0 => {
             let bits: u8 = kani::any();
             kani::assume(bits <= 12);
@@ -51,6 +54,20 @@ fn any_op(s: &mut S) -> Result<Progress, Error> {
         )),
         3 => done(s.move_cap(any_slot(), any_slot())),
         4 => s.delete(any_slot(), budget),
+        5 => done(s.copy_owner(any_slot(), any_slot(), Rights::from_bits(kani::any()))),
+        6 => {
+            let access = match kani::any::<u8>() % 3 {
+                0 => Access::Read,
+                1 => Access::Write,
+                _ => Access::Exec,
+            };
+            let grant = kani::any::<bool>().then(any_slot);
+            done(s.map(any_slot(), any_slot(), access, grant))
+        }
+        7 => done(s.unmap(any_slot())),
+        8 => done(s.seal(any_slot())),
+        9 => done(s.bind_grant(any_slot(), any_slot())),
+        10 => done(s.store(any_slot())),
         _ => s.revoke(any_slot(), budget),
     };
     assert!(r != Err(Error::Internal));
@@ -100,9 +117,9 @@ fn nested_revokes_in_any_order() {
     // A in slot 2; T copied from A; D and E copied from T.
     let built = s
         .retype(T::BOOT_UNTYPED_SLOT, Kind::Endpoint, 0, &[at(2)])
-        .and_then(|()| s.copy(at(2), at(3), Rights::ALL))
-        .and_then(|()| s.copy(at(3), at(4), Rights::ALL))
-        .and_then(|()| s.copy(at(3), at(5), Rights::ALL));
+        .and_then(|()| s.copy_owner(at(2), at(3), Rights::ALL))
+        .and_then(|()| s.copy_owner(at(3), at(4), Rights::ALL))
+        .and_then(|()| s.copy_owner(at(3), at(5), Rights::ALL));
     assert!(built.is_ok());
     let mut lower_done = false;
     for _ in 0..6 {

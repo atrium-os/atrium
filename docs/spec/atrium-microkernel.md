@@ -34,7 +34,7 @@ Figures from other systems are named as such.
 
 ## 1. Short answer
 
-- **A small capability kernel**: 12 object types plus 4 single-purpose control objects,
+- **A small capability kernel**: 11 object types plus 4 single-purpose control objects,
   7 traps, about 50 methods (§3, §4).
   No files, sockets, users, paths, drivers, parsers or policy.
 - **Smaller v1 than revision 1** (§2): no hypervisor mode, no timing-domain flushing, no
@@ -90,8 +90,7 @@ later port.
 | object | what it is | notes |
 |---|---|---|
 | **Untyped** | a power-of-two range of physical memory | the only source of kernel objects (`Retype`) |
-| **Frame** | a page or large page | mappable; device frames are uncached and cannot be retyped |
-| **Sealed** | a frame set made permanently read-only | mappable read-only, or executable through `ExecMint` |
+| **Frame** | a page or large page | mappable; device frames are uncached and cannot be retyped. **Sealed** is a state of a frame, not a type of its own (§3.6) |
 | **AddressSpace** | a page-table root with an ASID/PCID | page-table pages come from the owner's untyped |
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode, priority | no kernel stack |
 | **SchedContext** | a CPU budget, period and core | a thread runs only while it has one |
@@ -150,21 +149,44 @@ normative statement of them; the kernel is checked against it
     lowered when capabilities in between are deleted, which is what keeps `Delete`
     constant-time. `Move` does not add to it. So a capability handed on by copying and
     deleting the original, 64 times over, has to be fetched fresh from its origin; hand
-    such things on with `Move`.
+    such things on with `Move`. **A capability sent in a message that the sender gives
+    away is moved, not copied**, so passing something along a chain of services costs
+    no depth; only a sender that keeps its own makes a copy, one level down. As a
+    budget: the memory manager's master is at depth 2 or 3, each layer that delegates
+    and wants to revoke later uses one level, and nothing in the system design has
+    more than about ten such layers (review finding C3-4).
 - **Stopping the other holders is the owner's right.** A revoke stops every holder of
   the object deriving from it while it runs. So:
   - `Revoke` needs the **Revoke right**, and so does `Retype` (whoever can make objects
     from memory can take them back). An untyped capability without the right can only
     be copied and deleted, and nothing ever hangs beneath it that a delete would have
     to take along.
-  - `Mint` never passes the Revoke right on: a badged capability is one handed to
-    someone else. `Copy` passes it only if the mask asks; the ABI's default mask does
-    not.
+  - `Mint` and `Copy` never pass the Revoke right on, whatever mask the caller wrote:
+    a capability handed to someone else is not, by a slip in a mask, the right to stop
+    everyone using the object. Keeping it takes a method of its own, `CopyOwner`,
+    which exists to make a co-owner on purpose. (Review finding C3-1: with a mask that
+    could ask for it, one careless `Copy` with "all rights" gave it away.)
   - The mark costs a step before it goes up, so there is no free way to raise it.
-  - **A revoke is given up when its thread is suspended or destroyed.** What it deleted
-    stays deleted, the rest is untouched, and the other holders carry on. A thread that
-    is only preempted or waiting for its budget keeps its revoke; otherwise the cell
-    being reclaimed could undo the work between the revoker's steps.
+  - **A revoke belongs to one thread and one slot, and is given up when that thread
+    can no longer be relied on to finish it.** The kernel records, in the thread, the
+    slot of its revoke in progress. The revoke is given up when the thread is
+    suspended or destroyed, when it loses its SchedContext (unbound, or the
+    SchedContext destroyed), when it starts a revoke through another slot (a thread
+    has at most one), and when the slot itself goes (below). What it deleted stays
+    deleted, the rest is untouched, and the other holders carry on. A thread that is
+    only preempted or waiting for its next refill keeps its revoke; otherwise the cell
+    being reclaimed could undo the work between the revoker's steps. A thread that has
+    a budget but is never chosen because others outrank it also keeps it: that is the
+    co-owner case below, and the remedy is the same. (Review finding C3-2. The model
+    has no threads yet; it has the operation the kernel calls, and the rule that
+    follows.)
+  - **The capability being revoked through cannot be moved** until the revoke is over
+    or given up: `Move` returns `RevokeInProgress`. The kernel's record names the slot.
+  - **Destroying the CNode that holds that slot ends the revoke.** The revoker's next
+    call fails with `InvalidSlot`, and that is how it learns: the revoke did not
+    finish, and what was left is where it was. A manager that must know its revoke
+    finished keeps the capability it revokes through in a CNode nobody else can
+    destroy (review finding C3-3).
   - Deleting a capability that is being revoked ends that revoke and passes what is
     left to its parent. (If it finished the revoke instead, a cell could mark a
     capability with a million copies beneath it, hand it to a victim, and make the
@@ -231,15 +253,17 @@ allowance for their own kernel objects (threads, page tables, reply objects).
 
 ### 3.5 Executable memory
 
-- **Signed code:** `Sealed.ExecMint` maps a sealed object executable. It needs an
-  `ExecGrant`, which the verifier cell holds; the verifier checks the object's hash
-  against a signed manifest first.
+- **Signed code:** a sealed frame (§3.6) is mapped executable with an `ExecGrant` that
+  is not bound to any address space. The verifier cell holds that grant; it checks
+  the frame's hash against a signed manifest first, and because the frame is sealed
+  what it checked is what runs.
 - **Generated code (JIT):** a cell whose manifest grants `jit` (Navigator's live-code
-  engine, Peregrinus with Vaahana's translator) receives its own `ExecGrant` limited to
-  its address space. The kernel enforces one rule on every frame: **a frame mapped
-  executable anywhere is mapped writable nowhere.** A JIT writes, unmaps, then maps
-  executable; patching code means flipping back. JIT cells are jailed and hold no secrets
-  (system spec §4.6).
+  engine, Peregrinus with Vaahana's translator) receives its own `ExecGrant` **bound to
+  its address space**. A bound grant works only there, and there it also allows frames
+  that are not sealed. The kernel enforces one rule on every frame: **a frame mapped
+  executable anywhere is mapped writable nowhere**, by a CPU or by a device. A JIT
+  writes, unmaps, then maps executable; patching code means flipping back. JIT cells
+  are jailed and hold no secrets (system spec §4.6).
 - **Code built on the machine:** a development cell whose manifest grants `build` may run
   what it has just compiled, under the same rule and only inside that cell (system spec
   §4.6). Without this exception no compiler or build script could work.
@@ -260,14 +284,45 @@ allowance for their own kernel objects (threads, page tables, reply objects).
 
 Every blocking trap takes a timeout.
 
+### 3.6 Frames, mappings and sealing
+
+Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
+
+- **One mapping per capability.** A mapping is made through a frame capability and
+  recorded in it: which address space or DMA domain, and with what access (read,
+  write, execute). To map a frame twice, copy the capability. So deleting or revoking
+  a capability removes its mapping with no search, and "who has this frame mapped" is
+  the set of capabilities to it. (Review finding H2: a reverse map from frames to
+  mappings was needed and missing.)
+- **Three counts per frame**: writable CPU mappings, writable DMA mappings, executable
+  mappings. They change only where a mapping is made or removed, and the invariants
+  recount them from the capabilities at every step.
+- **Writable and executable never together.** A writable mapping is refused while the
+  frame is executable anywhere, and the reverse, counting DMA: a device that can
+  write a frame is a writer.
+- **`Seal` makes a frame read-only for the rest of its life.** It needs the write right
+  and is refused (`MappingConflict`) while any writable mapping exists, CPU or DMA,
+  through any capability. After it, no capability to that frame can make a writable
+  mapping, whatever its rights; the frame stays sealed until the last capability is
+  gone and the memory returns to its untyped. Sealing is a state of the frame, set
+  once, not a new object: revision 2 had a separate Sealed object type, which left
+  open what happened to the frame capabilities that existed before. (Review finding
+  H1: `Seal` had no stated preconditions, and a writable mapping or a DMA mapping
+  made earlier would have gone on writing "immutable" content.)
+- **A mapping whose address space has been destroyed still counts** until its
+  capability is unmapped or deleted. The count can only err towards refusing.
+- **What the model does not cover yet:** the time between removing a mapping and the
+  last core or IOMMU forgetting it. Until the model of locking and shootdown exists
+  (findings H4, C1-9), read each count as counting a mapping until its invalidation
+  has completed; `Seal` and an executable `Map` wait for that.
+
 ### 4.2 Methods (invoked through `Call`)
 
 | object | methods |
 |---|---|
 | Untyped | `Retype` |
-| CNode | `Copy`, `Mint`, `Move`, `Delete`, `Revoke` |
+| CNode | `Copy`, `CopyOwner`, `Mint`, `Move`, `Delete`, `Revoke` |
 | Frame | `Map`, `Unmap`, `Seal` |
-| Sealed | `Map`, `ExecMint` |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable`, `MapBatch` (many frames in one call, for the pager), `MapExec`/`UnmapExec` (with an `ExecGrant`), `Flush` |
 | Thread | `Configure`, `SetSpace`, `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (debug right) |
 | SchedContext | `Configure`, `Consumed`, `YieldTo` |
@@ -435,7 +490,7 @@ them, and a notification each way. The kernel is not involved except for doorbel
 ### 6.5 Sealed objects
 
 Immutable payloads (a Fresco scene, a file block, an update chunk) travel as a capability
-to a sealed object, minted by the memory manager or the store (§3.4). The receiver reads
+to a sealed frame (§3.6), minted by the memory manager or the store (§3.4). The receiver reads
 exactly what the sender produced, with no copy.
 
 ### 6.6 Async first, on an ordinary CPU

@@ -1,4 +1,5 @@
-//! Executable model of Columen's capability space.
+//! Executable model of Columen's capability space, and of frames, mappings
+//! and sealing.
 //!
 //! This crate is the specification, written as code, of the part of the
 //! kernel that decides who may reach what: objects, capabilities, the
@@ -30,9 +31,11 @@
 //!   be at most [`MAX_DEPTH`] derivations from the top of its tree.
 //! - **Stopping the other holders is the owner's right.** A revoke needs
 //!   [`Rights::REVOKE`], and so does making objects from untyped memory.
-//!   `mint` never passes the right on. The mark costs a step before it goes
-//!   up, and the kernel gives a revoke up ([`State::abort_revoke`]) when its
-//!   thread is suspended or destroyed.
+//!   `mint` and `copy` never pass the right on; [`State::copy_owner`] is the
+//!   explicit way to make a co-owner. The mark costs a step before it goes
+//!   up, the capability being revoked through cannot be moved, and the
+//!   kernel gives a revoke up ([`State::abort_revoke`]) when its thread can
+//!   no longer be relied on to finish it.
 //! - **What is made from untyped memory goes with the capability it was
 //!   made through.** Deleting an untyped capability that could make objects
 //!   deletes what was derived from it, like a revoke. An object therefore
@@ -44,12 +47,19 @@
 //!   emptied. That work is done by whoever deletes that slot or revokes
 //!   above it, and by nobody else.
 //!
-//! What the model leaves out on purpose: threads, IPC, address spaces and
-//! scheduling (later models), authority checks on the *invoking* capability
+//! - **A frame is never writable and executable at once, and a sealed
+//!   frame never changes.** One mapping per capability, recorded in the
+//!   capability; three counts per frame. `seal` is refused while anything,
+//!   a CPU mapping or a device, can write the frame, and afterwards nothing
+//!   can for as long as the frame exists (kernel spec §3.6).
+//!
+//! What the model leaves out on purpose: threads, IPC, page tables, the
+//! time a removed mapping lingers in a TLB, and scheduling (later models), authority checks on the *invoking* capability
 //! (the invocation layer), and physical layout. The object table is an
 //! abstraction: the kernel finds an object in the memory it was made from.
 #![no_std]
 
+mod frames;
 mod invariants;
 mod ops;
 mod state;
@@ -57,8 +67,9 @@ mod tree;
 
 pub use invariants::Violation;
 pub use state::{
-    Cap, Error, Kind, ObjId, Progress, Rights, SlotRef, State, CNODE_BITS, ENDPOINT_BITS,
-    FRAME_BITS, MAX_DEPTH, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, NOTIFICATION_BITS,
+    Access, Cap, Error, Kind, Mapping, ObjId, Progress, Rights, SlotRef, State, ADDRESS_SPACE_BITS,
+    CNODE_BITS, DMA_DOMAIN_BITS, ENDPOINT_BITS, EXEC_GRANT_BITS, FRAME_BITS, MAX_DEPTH, MAX_RETYPE,
+    MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, NOTIFICATION_BITS,
 };
 
 #[cfg(kani)]

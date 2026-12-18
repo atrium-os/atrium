@@ -4,7 +4,7 @@
 //! when an operation was preempted. Tests run it after each call; checking
 //! builds of the kernel will run the same predicates on the real state.
 
-use crate::state::{Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH};
+use crate::state::{Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH};
 
 /// The first invariant found broken.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,6 +65,19 @@ pub enum Violation {
     Overlap(ObjId, ObjId),
     /// A CNode's destruction cursor is wrong.
     Scan(ObjId),
+    /// A mapping is recorded where none can be: not in a frame capability,
+    /// writable without the write right, or executable in a DMA domain.
+    BadMapping(SlotRef),
+    /// A frame's counters differ from the mappings recorded in the
+    /// capabilities that name it, or something that is not a frame has
+    /// frame state.
+    FrameAccounting(ObjId),
+    /// A frame is mapped executable and writable at once.
+    WritableAndExecutable(ObjId),
+    /// A sealed frame can be written, or was written after it was sealed.
+    SealBroken(ObjId),
+    /// A frame was written while it was mapped executable.
+    ExecutableChanged(ObjId),
 }
 
 type Check = Result<(), Violation>;
@@ -175,7 +188,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.check_objects()?;
         self.check_memory()?;
         self.check_destruction()?;
-        self.check_revokes()
+        self.check_revokes()?;
+        self.check_frames()
     }
 
     fn check_slots(&self) -> Check {
@@ -539,6 +553,73 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let stays = s.zombie && (cap.obj == id || root.is_some_and(|r| r.husk == Some(id)));
             if !stays {
                 return Err(Violation::Scan(id));
+            }
+        }
+        Ok(())
+    }
+
+    /// The rules of frames: executable or writable, never both; sealed
+    /// means never written again; every mapping belongs to a capability.
+    fn check_frames(&self) -> Check {
+        for (r, s) in self.slot_refs() {
+            let Some(m) = s.mapping else { continue };
+            let ok = s.cap.is_some_and(|c| {
+                c.kind == Kind::Frame
+                    && c.rights.contains(Rights::READ)
+                    && (m.access != Access::Write || c.rights.contains(Rights::WRITE))
+            }) && !(m.dma && m.access == Access::Exec)
+                && !s.zombie;
+            if !ok {
+                return Err(Violation::BadMapping(r));
+            }
+        }
+        for (i, o) in self.objs.iter().enumerate() {
+            let id = obj_id(i);
+            if o.born >= self.clock {
+                return Err(Violation::FrameAccounting(id));
+            }
+            if o.kind != Some(Kind::ExecGrant) && o.bound.is_some() {
+                return Err(Violation::FrameAccounting(id));
+            }
+            let count = |access: Access, dma: bool| {
+                let n = self
+                    .slot_refs()
+                    .filter(|(_, s)| {
+                        s.cap.is_some_and(|c| c.obj == id)
+                            && s.mapping
+                                .is_some_and(|m| m.access == access && m.dma == dma)
+                    })
+                    .count();
+                u32::try_from(n).ok()
+            };
+            if o.kind != Some(Kind::Frame) {
+                let clean = !o.sealed
+                    && o.cpu_writers == 0
+                    && o.dma_writers == 0
+                    && o.executors == 0
+                    && o.version == 0
+                    && o.sealed_version == 0
+                    && o.exec_version == 0;
+                if !clean {
+                    return Err(Violation::FrameAccounting(id));
+                }
+                continue;
+            }
+            if count(Access::Write, false) != Some(o.cpu_writers)
+                || count(Access::Write, true) != Some(o.dma_writers)
+                || count(Access::Exec, false) != Some(o.executors)
+            {
+                return Err(Violation::FrameAccounting(id));
+            }
+            let writable = o.cpu_writers != 0 || o.dma_writers != 0;
+            if o.executors != 0 && writable {
+                return Err(Violation::WritableAndExecutable(id));
+            }
+            if o.executors != 0 && o.version != o.exec_version {
+                return Err(Violation::ExecutableChanged(id));
+            }
+            if o.sealed && (writable || o.version != o.sealed_version) {
+                return Err(Violation::SealBroken(id));
             }
         }
         Ok(())
