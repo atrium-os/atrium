@@ -24,8 +24,9 @@ is built.
   notifications, reply objects, capability tables, IRQ handlers, DMA domains, and one
   update object. Every operation is an invocation of a capability. There are no paths,
   users, files, sockets or devices in the kernel.
-- **System calls (§3).** Nine traps: `Call`, `ReplyRecv`, `Send`, `NBSend`, `Recv`,
-  `NBRecv`, `Signal`, `Wait`, `Yield`. Everything else (map a page, start a thread, revoke
+- **System calls (§3).** Eight traps, async-first (§5.5): `Call`, `CallAsync`,
+  `ReplyRecv`, `Send` (never blocks), `Recv`, `Signal`, `Wait`, `Yield`; every wait takes a
+  timeout, and timeout 0 is a poll. Everything else (map a page, start a thread, revoke
   a grant) is a typed method invoked on an object's capability through `Call`. About 45
   methods in all, each with its rights and a worst-case time.
 - **Entering and leaving the kernel (§4).** arm64: user at EL0, kernel at EL1, `SVC` for
@@ -114,12 +115,13 @@ are preemptible (§4.4) and resumable.
 
 | trap | effect | blocks? |
 |---|---|---|
-| `Call(cap, msg)` | send to an endpoint and wait for the reply; or invoke a method on any other object | yes (endpoint) / no (methods) |
+| `Call(cap, msg)` | send to an endpoint and await the reply in one trap, with a direct switch to the server; or invoke a method on any other object | until the reply (endpoint) / no (methods) |
+| `CallAsync(ep, msg, reply)` | send a request and return at once; the reply lands later as a completion on the notification the caller bound to its Reply object (§5.5) | no |
 | `ReplyRecv(reply, ep, msg)` | answer one call and wait for the next, in one trap (the server fast path) | yes |
-| `Send(ep, msg)` / `NBSend` | one-way message; `NBSend` drops if no receiver | `Send` yes |
-| `Recv(ep)` / `NBRecv` | wait for (or poll) a message or notification bound to the thread | `Recv` yes |
+| `Send(ep, msg)` | one-way message; **never blocks**: if the receiver's queue is full it returns `Full` to the sender, never drops silently | no |
+| `Recv(ep, timeout)` | wait for a message or a notification bound to the thread; timeout 0 polls | yes |
 | `Signal(ntfn)` | OR bits into a notification | no |
-| `Wait(ntfn)` | wait for bits, return and clear them | yes |
+| `Wait(ntfn, timeout, hint)` | wait for bits, return and clear them; timeout 0 polls; `hint` is the expected wait (§5.5) | yes |
 | `Yield` | give up the rest of the current budget slice | no |
 
 Every blocking trap takes an optional **timeout**, so every wait in the system is bounded
@@ -141,7 +143,7 @@ Every blocking trap takes an optional **timeout**, so every wait in the system i
 | Domain | `Configure(flush policy, core set)` |
 | Update | `Stage(image)`, `Check`, `Commit`, `Abandon` (§9) |
 
-That is 9 traps and about 45 methods. Adding either is a charter change (R2).
+That is 8 traps and about 45 methods. Adding either is a charter change (R2).
 
 ### 3.3 Faults are messages
 
@@ -239,6 +241,58 @@ Aqueduct's envelope and class registry map directly: a connection is an endpoint
 capability; the envelope is the message; CAS payloads are sealed objects; Aqueduct's
 "who is calling" is the badge. The service layer above Aqueduct changes little.
 
+### 5.5 Async first, with sync as a fused fast path
+
+Asked 2026-12-18: "should the os be fully async or also support sync syscalls? i refer
+you to our hardware OS in Karythra." Karythra (`~/src/hw/karythra`, Shankar's
+content-addressed processor) has no system calls at all: tasks talk through hardware
+mailboxes (`MBSEND` never blocks; `MBWAIT` yields the core and the TSU wakes the task the
+moment a message arrives), `SPAWN` returns a future, `AWAIT` yields with a latency hint
+(`AWAIT.L1` … `AWAIT.USER`), and messages carry content hashes, not data. The Laminar
+scheduler started there too.
+
+**Answer: async first, no blocking system calls, and one fused synchronous call kept
+for speed.**
+
+- **Nothing in the kernel blocks except waiting for a message or an event**, which is
+  exactly Karythra's `MBWAIT`. There is no blocking `read` or `write` in the kernel because
+  the kernel has no I/O: every I/O request is a message to a cell, so it is asynchronous by
+  construction.
+- **`Send` never blocks** (Karythra's `MBSEND`). A full queue returns `Full` to the sender.
+  Karythra drops on a full mailbox; we refuse loudly instead, per the project rule that
+  silent drops hide bugs.
+- **`CallAsync` is a request with a future.** The Reply object is the future: it is made
+  from the caller's own memory, bound to a notification, and completes exactly once. A
+  cell can have only as many requests in flight as Reply objects it has made, so
+  **back-pressure comes from memory the caller holds**, not from a server-side queue a
+  hostile client can fill.
+- **`Call` stays, as the fused form of "send, then await the reply".** It is not a
+  different model, it is `CallAsync` plus `Wait` in one trap, and it is kept because a
+  fused call does three things the split form cannot:
+  1. **Direct switch:** the kernel moves straight from the caller to the waiting server
+     on the same core, with no trip through the scheduler (the IPC fast path, a few
+     hundred cycles).
+  2. **Budget lending:** while the caller waits, its CPU budget runs the server (§5.1).
+     With split async calls the server works on its own time, so accounting needs the
+     explicit rule below.
+  3. **Simple proofs and simple servers** for small control requests.
+- **Who pays for async work:** a `CallAsync` request carries a budget reference from the
+  caller's SchedContext, and the server runs that request on it. A server never spends its
+  own time on a client's work, sync or async.
+- **Wait hints, from Karythra's `AWAIT.*`:** `Wait` and `Recv` take the expected wait
+  (cache-short, device-short, network, human). The kernel spins briefly for short waits,
+  and for long ones parks the core in a deeper idle state. This is how the latency hint
+  turns into power saving on hardware that has no TSU.
+- **Bulk data** stays on shared rings with completion queues (§5.3), the async form for
+  throughput; payloads are sealed objects, Karythra's "messages carry hashes".
+- **In user space,** each cell runs one Rust async executor that waits on one
+  notification. Blocking APIs are library code: the POSIX personality's `read()` is an
+  await inside the personality, so FreeBSD programs still see blocking calls.
+
+What we do not copy from Karythra: futures as kernel objects with `FCHAIN`/`FJOIN`
+(composition belongs in the user-space executor, keeping the kernel small), and global
+mailbox numbers (ours are capabilities, so a cell can only reach mailboxes it was given).
+
 ## 6. The device-driver model
 
 ### 6.1 A driver is a cell
@@ -307,7 +361,7 @@ its own budget when latency matters more than power (NVMe, audio).
 
 - **Model-based fuzzing:** random sequences of traps run against the kernel and the
   executable model in lockstep; any divergence is a bug in one of them.
-- **syzkaller** descriptions for the 9 traps and 45 methods.
+- **syzkaller** descriptions for the 8 traps and 45 methods.
 - **AI audit** of every kernel change, and the standing adversarial reviewer.
 
 ### 7.3 Honest scope
@@ -456,7 +510,7 @@ intel-iommu until Vaahana has them (its Solum gap list had SMMUv3 and virtual VT
 | # | decision | recommendation |
 |---|---|---|
 | **MK-D1** | Event-driven kernel with one stack per core (no blocking inside the kernel) | **Yes**: it is what makes the proofs, the no-hang guarantee and §9 possible |
-| **MK-D2** | 9 traps plus typed methods on capabilities (§3) | **Yes** |
+| **MK-D2** | 8 async-first traps plus typed methods on capabilities (§3, §5.5): no blocking system calls; `Call` kept as the fused send-and-await fast path | **Yes** |
 | **MK-D3** | Passive servers on borrowed budgets (§5.1) | **Yes** |
 | **MK-D4** | Drivers as cells; only interrupt controller, timer, IOMMU and CPU power states in the kernel; AML outside (§6) | **Yes** |
 | **MK-D5** | Verification scope: Verus refinement of the core plus whole-kernel panic freedom now; arch layer tested; grow later (§7) | **Yes** |
