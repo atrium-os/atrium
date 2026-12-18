@@ -293,6 +293,31 @@ What we do not copy from Karythra: futures as kernel objects with `FCHAIN`/`FJOI
 (composition belongs in the user-space executor, keeping the kernel small), and global
 mailbox numbers (ours are capabilities, so a cell can only reach mailboxes it was given).
 
+### 5.6 Async first on a general-purpose CPU
+
+Karythra makes waiting nearly free in hardware: the TSU parks a task and wakes it on the
+mailbox write. An ordinary CPU has no such unit, so the costs change:
+
+- **A wake is a scheduler pass**, and across cores an IPI; a core in a deep idle state can
+  take tens of microseconds to come back. A small request done as `CallAsync` + `Wait`
+  therefore costs several times a fused `Call`, which switches directly to the server on
+  the same core. This is why `Call` stays (§5.5); M1 measures both.
+- **Rings amortise the cost**: many requests per doorbell, so storage, network, audio and
+  scene uploads gain from async exactly as io_uring and NVMe queues do.
+- **Hot pairs share a core or poll**: a chatty client and server are placed on one core,
+  or the receiver waits on the ring's cache line in user space where the CPU allows it
+  (arm64 `WFE`/`WFET`, x86 `UMONITOR`/`UMWAIT`), the closest a general CPU gets to
+  `MBWAIT`, with no kernel entry. Intel user interrupts (UINTR) are a later option for
+  cross-core doorbells without the kernel.
+- **Service cores** (the compositor, audio, the network stack) can be pinned, which is
+  Karythra's spatial multiplexing approximated on a CPU.
+- **Cancellation**: dropping a Rust future does not stop the server's work, so every
+  protocol is idempotent and epoch-based (§6.4); a cancelled request may still complete,
+  and its Reply is simply discarded.
+
+Atrium's daemons are already event loops on kqueue (over 400 uses in the tree), so moving
+them to one executor waiting on one notification is a change of transport, not of style.
+
 ## 6. The device-driver model
 
 ### 6.1 A driver is a cell
@@ -496,7 +521,7 @@ intel-iommu until Vaahana has them (its Solum gap list had SMMUv3 and virtual VT
 
 | step | what | exit gate |
 |---|---|---|
-| **M1 boot and IPC** | arm64 boot, untyped/retype, CNodes, address spaces, threads, endpoints, the fast path | two cells exchange a million calls; fast-path cycles measured |
+| **M1 boot and IPC** | arm64 boot, untyped/retype, CNodes, address spaces, threads, endpoints, the fast path | two cells exchange a million calls; cycles measured for `Call`, `CallAsync`+`Wait` and a ring, same core and across cores, with idle states on and off |
 | **M2 model and first proofs** | the executable model; Verus proofs for capabilities, derivation, retype, revoke; panic-freedom of the core | proofs pass in CI; model-based fuzzing finds no divergence in 24 h |
 | **M3 scheduling and faults** | SchedContexts, budget lending, timeouts, fault messages, the supervisor restarting a crashing cell | a cell that crashes in a loop never disturbs a budgeted cell's deadlines |
 | **M4 devices** | IRQ handlers, DMA domains, virtio-blk and virtio-net driver cells, restart by epoch | killing the block driver mid-write loses nothing |
