@@ -152,6 +152,45 @@ world (paths, fds, fork) out of the capabilities a cell was given. A POSIX progr
 filesystem, but it is only its own directory and its granted files. This is Fuchsia's
 Starnix model. Native programs skip it.
 
+### 2.12 Content addressing and the kernel
+
+Asked 2026-12-18 ("we also use content addressing a lot. does it have a place in the
+kernel?"). **The kernel guarantees immutability; user space does the naming.**
+
+What content addressing gives Atrium is one promise: *a name always means the same bytes*.
+Hashing makes the name; something has to make sure the bytes cannot change underneath it.
+Only the second part needs the kernel.
+
+**In the kernel (a few hundred lines, no crypto):**
+
+- **Sealed memory objects.** A memory object can be sealed once, after which no one,
+  including its creator, can write it again. A sealed object can be mapped read-only by any
+  cell holding a capability to it, shared without copying, and passed over IPC with no
+  time-of-check-to-time-of-use gap: the receiver reads exactly what the sender hashed.
+- **Executable mappings only from sealed objects, and only through one minter.** Pages
+  become executable only if they come from a sealed object *and* the mapping is made with an
+  exec capability that only the code verifier cell holds. The verifier checks the hash
+  against a signed manifest; the kernel only enforces "sealed, and minted by the holder".
+  W^X becomes structural.
+- **Sealed objects in IPC.** An Aqueduct message carries a capability to a sealed object
+  instead of bytes. Fresco scene uploads, Tessera blocks and update chunks travel
+  zero-copy and cannot be changed in flight.
+
+**Out of the kernel, in cells:**
+
+- **Hashing, manifests, signatures, the CAS index**: the store (Tessera), the verifier and
+  Aqueduct's payload store. Hashing large objects is unbounded work, and a SHA-256 or
+  signature implementation in the verified core would grow what has to be proved.
+- **Deduplication** is the store handing out *the same* sealed object for the same hash.
+  The kernel never scans memory for identical pages: kernel-wide dedup (Linux KSM) is a
+  known cross-tenant timing side channel. The store dedups only public or signed content
+  (code, bundles, fonts), and **never across personas** for private data.
+- **A hash is never a capability.** Knowing a hash must not grant the bytes, or anyone
+  could test whether a machine holds a known file. The store looks a hash up only inside
+  what the caller's capability already covers.
+- **Boot measurement** happens before the kernel, in the loader (tpm-boot already does
+  this); the kernel and the first cells are themselves sealed, hashed objects.
+
 ## Part 3. Adding the constraints
 
 Each constraint below is real for Atrium. They are ordered from least to most damaging to
@@ -263,7 +302,7 @@ escapes), which Rust alone does not.
 |---|---|---|
 | **F-D1** | Adopt Part 1 (P1–P12) as Atrium's written security principles, in AGENTS.md or a short `docs/PRINCIPLES.md` | **Yes**; they are already practice |
 | **F-D2** | Do the left column now on FreeBSD: badge identity in Aqueduct, versioned saves on Tessera, parsers-with-nothing-to-steal everywhere, destination capabilities for every networked app | **Yes**, as small separate specs |
-| **F-D3** | For a new kernel: the Part 2 microkernel (a: hardware isolation between services, more design risk on the store and network paths) or the framekernel (b: one address space, Rust isolation, faster to build) | **(a) as the target, measured early**: the middle column only pays off fully with hardware isolation between services. Build K1–K3 of the companion plan on (a) and measure the store and IPC paths before K4; fall back to (b) if they miss by more than ~10% |
+| **F-D3** | For a new kernel: the Part 2 microkernel (a: hardware isolation between services, more design risk on the store and network paths) or the framekernel (b: one address space, Rust isolation, faster to build) **Decided 2026-12-18 by Shankar: (a)**, "the true microkernel with a very small trusted surface". As recommended: **(a) as the target, measured early**: the middle column only pays off fully with hardware isolation between services. Build K1–K3 of the companion plan on (a) and measure the store and IPC paths before K4; fall back to (b) if they miss by more than ~10% |
 | **F-D4** | POSIX/FreeBSD as a personality built from capabilities (2.11, C6–C8) rather than the kernel's native API | **Yes** |
 | **F-D5** | Hardware memory safety: design for CHERI/MTE as optional, don't depend on it | **Yes** |
 
