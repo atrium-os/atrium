@@ -1,0 +1,12 @@
+[package]
+name = "columen-model"
+description = "Executable model of Columen's capability space: objects, capabilities, the derivation tree, retype, copy, mint, move, delete and revoke. The specification the kernel is checked against."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

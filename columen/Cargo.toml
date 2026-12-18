@@ -1,0 +1,30 @@
+# Columen, the Atrium microkernel (research track). See README.md.
+# This workspace is separate from the rest of the tree on purpose: nothing
+# outside columen/ depends on it, and the regular build does not build it.
+[workspace]
+resolver = "2"
+members = ["model"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[workspace.lints.clippy]
+# The kernel's rule is "no panic paths". The lints make every one of them a
+# visible decision in review instead of an accident.
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"

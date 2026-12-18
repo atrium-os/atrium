@@ -1,0 +1,40 @@
+# Columen
+
+The Atrium microkernel: a small capability kernel in Rust. **Research track.** Atrium
+ships on the FreeBSD kernel; nothing outside this directory depends on anything in it,
+and the regular build and gates do not touch it.
+
+- Design: [kernel](../docs/spec/atrium-microkernel.md),
+  [system above it](../docs/spec/atrium-microkernel-system.md),
+  [drivers](../docs/spec/atrium-microkernel-drivers.md).
+- How it is built, verified, tested and reviewed:
+  [columen-engineering.md](../docs/spec/columen-engineering.md).
+- Findings: [columen-findings.md](../docs/reviews/columen-findings.md).
+
+## Layout
+
+| path | what |
+|---|---|
+| `model/` | `columen-model`: the executable specification of the capability space, with its invariants as a runnable check |
+
+The planned crates (`abi`, `core`, `hal`, the arch crates, `kernel`, `lockstep`) are
+described in the engineering plan §2.
+
+## Checking
+
+```sh
+sh scripts/columen-check.sh            # format, lints as errors, all tests
+sh scripts/columen-check.sh --long     # the same with a long random run
+sh scripts/columen-check.sh --kani     # also the bounded proofs (needs Kani)
+```
+
+The script runs Cargo from a clean directory so the tree's cross-compile settings in
+`.cargo/config.toml` do not apply.
+
+## Rules in one screen
+
+- No `unsafe` outside the arch crates. No panics, no unchecked arithmetic, no `as`, no
+  heap in the kernel, no third-party crates in the kernel. The workspace lints enforce
+  most of this as build errors.
+- Spec, then model, then proof, then code, then Vaahana, then adversarial review.
+- A test that cannot fail is not a test: break the code and watch it fail.

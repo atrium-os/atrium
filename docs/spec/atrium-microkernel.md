@@ -34,7 +34,8 @@ Figures from other systems are named as such.
 
 ## 1. Short answer
 
-- **A small capability kernel**: 13 object types, 7 traps, about 45 methods (§3, §4).
+- **A small capability kernel**: 12 object types plus 4 single-purpose control objects,
+  7 traps, about 50 methods (§3, §4).
   No files, sockets, users, paths, drivers, parsers or policy.
 - **Smaller v1 than revision 1** (§2): no hypervisor mode, no timing-domain flushing, no
   always-on recording on the fast path. The honest size estimate is 20–30k lines of Rust,
@@ -102,15 +103,45 @@ later port.
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has |
 | **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5) | each a single-purpose capability handed out by the root task |
 
-### 3.3 Revocation
+### 3.3 Deletion and revocation
 
-Every capability is a node in a derivation tree. `Revoke` deletes a capability's
-descendants; revoking an untyped destroys every object made from it and returns the
-memory. Objects die only this way, so the kernel has no reference counts. Long
-revocations stop at preemption points and resume (§5.4).
+The rules below are fixed by the executable model in `columen/model`, which is the
+normative statement of them; the kernel is checked against it
+([columen-engineering.md](columen-engineering.md) §4).
 
-The derivation tree is the hardest part of seL4 to get right and to prove. It is the
-first thing M2 proves, and the reason capabilities grew to 64 bytes.
+- **The derivation tree.** Every capability is a node. A copy or mint is a child of its
+  source; an object made by `Retype` is a child of the untyped capability used. A child
+  is always either a copy of its parent with the same or fewer rights, or an object made
+  from the untyped memory its parent names.
+- **Links without a parent pointer.** A slot stores its first child, its next sibling,
+  and one `prev` link that is the previous sibling or, for a first child, the parent,
+  with a bit saying which. Moving a capability, and passing a deleted capability's
+  children to its parent, then touch a constant number of slots.
+- **`Delete`** removes one capability. Its children pass to its parent. If it was the
+  last capability to its object, the object is destroyed; destroying a CNode deletes
+  every capability in it.
+- **`Revoke`** deletes every descendant of a capability. The slot is **marked while the
+  revoke runs**: nothing can be copied, minted or retyped from it, and if the slot is
+  itself removed before the revoke finishes (for instance because the revoke destroys
+  the CNode that holds it), its remaining descendants are deleted with it. Without the
+  mark those descendants would be handed to the parent and survive, which the model's
+  tests show.
+- **One count per object.** Each object records how many capabilities name it, so the
+  kernel knows when the last one goes. Revision 2 said "no reference counts"; that is
+  corrected. The count is bounded by the number of slots and is checked by the
+  invariants. Memory still returns only through the untyped object it came from, which
+  starts again from empty when the last object made from it is gone.
+- **Every step is constant-time.** `Delete`, `Revoke` and CNode destruction are sequences
+  of O(1) steps with a preemption point between any two, and the invariants hold at
+  every one. A preempted call is simply made again.
+- **Pending destruction comes first.** Objects waiting to be destroyed are finished
+  before any new capability operation starts.
+
+Two limits, stated so nobody assumes otherwise. A revoke that is preempted and never
+resumed leaves its slot marked, which blocks derivation from that one capability until
+someone revokes or deletes it. And a revoke can be kept from finishing by another
+thread that keeps deriving from the *descendants* while it runs; the revoker's holder
+controls who has those, and the time is charged to the revoker's budget.
 
 ### 3.4 Who owns shared memory
 
@@ -172,12 +203,19 @@ Every blocking trap takes a timeout.
 | Platform | `Suspend`, `SetWakeSource` |
 | Update | `Stage`, `Commit`, `Confirm`, `Abandon` |
 
-7 traps and about 45 methods: roughly 50 operations in all. Charter R2's "about 16 system
+7 traps and about 50 methods (the exact list is the `columen-abi` crate once it exists;
+the table above is its draft): under 60 operations in all. Charter R2's "about 16 system
 calls" was wrong by a factor of three and is amended (§19): the rule is a **fixed,
 enumerated ABI in which every operation has a model, a proof obligation and a fuzzer
 description, and additions need a written case**.
 
 ### 4.3 Faults are messages
+
+A fault makes the faulting thread wait on its fault endpoint exactly as a `Call` would:
+it queues there until a handler receives, so no handler need be waiting. A thread with
+no fault endpoint is suspended and stays so until whoever holds its Thread capability
+acts. A fault inside the handler of last resort (the root task) stops the system with a
+crash record, since nothing is left to decide.
 
 A page fault, undefined instruction, alignment fault, CFI violation, tag mismatch or
 unknown trap number or a trap from outside the trap page becomes a message on the thread's **fault endpoint**. A budget that
@@ -209,6 +247,12 @@ not used in v1 (§15.3).
   Linux or static FreeBSD binary's own system calls reach the personality library in
   its cell (system spec §5.9): one kernel entry and exit, no IPC. It grants nothing; the
   handler has only the cell's capabilities.
+  **It is off unless the cell's manifest asks for it**, because with it on, a trap from
+  injected code reaches the personality library instead of faulting, and the trap-page
+  defence is reduced to whatever that library checks. Cells that run dynamically linked
+  FreeBSD programs do not need it (their calls go through `libsys` and the trap page),
+  so the default FreeBSD personality keeps the full defence. Only cells declared to run
+  Linux or static binaries turn it on.
 - **Fast path:** `Call` and `ReplyRecv` on the same core with a register-sized message.
   Target: within 1.5 times seL4's published figure on the same class of CPU. Measured at
   M1 on the target hardware (§16).
@@ -271,8 +315,11 @@ rules taken from seL4 MCS practice:
   server's timeout endpoint. Policy lives there: every passive server is started with a
   small emergency budget used only to abort the request cleanly and reply with an error.
   A server that cannot abort cleanly must not be passive.
-- **A lent SchedContext cannot be taken away mid-call.** Unbinding or revoking it while
-  lent is delivered to the server as the same timeout fault first.
+- **Revoking a lent SchedContext completes in the kernel.** `Revoke` or `Unbind` on a
+  SchedContext that is lent takes it from the server at once: the server stops running
+  on it, the caller's `Call` fails, and the server receives a timeout fault as a notice
+  to clean up on its emergency budget. The revoke never waits for the server, so a
+  server cannot hold a client's budget.
 - **Priority inversion is bounded, not impossible.** A single-threaded server busy with a
   low-priority client makes a high-priority client wait for that one request. Endpoints
   queue by priority, the server runs at a ceiling priority set by the supervisor (at
