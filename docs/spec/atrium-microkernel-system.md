@@ -1,5 +1,10 @@
 # The system above Columen, the Atrium microkernel
 
+> **Research track. This does not change Atrium as it is built today.** Atrium ships on
+> the FreeBSD kernel, and every rule in AGENTS.md about the kernel, kmods, jails and the
+> VM gates still describes the real system. Do not apply anything in this document to
+> the main tree's code. See §20 of [atrium-microkernel.md](atrium-microkernel.md).
+
 **Status: draft spec, 2026-12-18.** Nothing is built. Written as part of the rework Shankar
 asked for after the [critical review](../reviews/2026-12-18-microkernel-design-review.md).
 It answers the review's four largest gaps: what is really trusted (G1), memory (G2), where

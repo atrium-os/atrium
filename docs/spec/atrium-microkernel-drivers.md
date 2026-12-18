@@ -1,5 +1,10 @@
 # Drivers on Columen, the Atrium microkernel: low power by default, full speed on demand
 
+> **Research track. This does not change Atrium as it is built today.** Atrium ships on
+> the FreeBSD kernel, and every rule in AGENTS.md about the kernel, kmods, jails and the
+> VM gates still describes the real system. Do not apply anything in this document to
+> the main tree's code. See §20 of [atrium-microkernel.md](atrium-microkernel.md).
+
 **Status: draft spec, revised 2026-12-18 after the
 [critical review](../reviews/2026-12-18-microkernel-design-review.md).** Nothing is built
 or measured. Shankar: "can you design the driver architecture to save power and yet be

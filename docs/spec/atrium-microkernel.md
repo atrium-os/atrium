@@ -3,6 +3,11 @@
 **Name:** Columen, the ridge beam of a Roman roof and, figuratively, the mainstay: the
 one small beam the rest of the house rests on. Chosen by Shankar 2026-12-18 (MK-D8).
 
+> **Research track. This does not change Atrium as it is built today.** Atrium ships on
+> the FreeBSD kernel, and every rule in AGENTS.md about the kernel, kmods, jails and the
+> VM gates still describes the real system. Do not apply anything in this document to
+> the main tree's code. See §20.
+
 **Status: draft spec, revision 2, 2026-12-18.** Nothing is built. Revision 1 was written
 the same day and then reviewed critically
 ([review](../reviews/2026-12-18-microkernel-design-review.md)); Shankar asked for a rework
@@ -683,3 +688,43 @@ R7 becomes "bounded steps between preemption points, proved; worst-case time mea
 R8 becomes "the kernel is inaccessible from user space, and unmapped on CPUs that need
 it; no SMT sharing across personas; timing-channel flushing is research". R10 gains the
 JIT and build exceptions of §3.5.
+
+## 20. Living beside the shipped system
+
+Shankar, 2026-12-18: Atrium continues on the FreeBSD kernel for now and Columen replaces
+it gradually; while it is in `main` it must not interfere with the regular flow.
+
+**Rules**
+
+1. **Its own directory.** All Columen code lives under a top-level `columen/` (kernel,
+   root task, memory manager, native runtime, ported drivers and stack). Nothing outside
+   that directory depends on it.
+2. **Not in the regular build or gates.** `scripts/bootstrap-atrium.sh`, the image build,
+   the existing VM gates and CI jobs do not build, run or wait for anything in
+   `columen/`. Columen has its own scripts and its own gates, named `columen-*`.
+3. **No edits to shared code for Columen's sake** unless the change is also correct and
+   tested for FreeBSD. Where a shared crate needs a second backend (the native API's
+   host and Columen backends), it is behind a Cargo feature that is off by default.
+4. **The FreeBSD fork is untouched** by this work. M0 items are ordinary Atrium
+   improvements on FreeBSD with their own specs and go through the normal flow.
+5. **Shared documents stay truthful about today.** AGENTS.md, RUNBOOK.md and README.md
+   keep describing the FreeBSD-based system. Columen has one HANDOFF row and one NAMING
+   row, both marked as a research track.
+6. **VM use.** Columen boots in its own disposable Vaahana VMs and never uses or blocks
+   the shared Mac VM queue.
+7. **Its unsafe code and dependencies follow the same review, licence and verification
+   rules** as the rest of the tree.
+
+**How replacement happens**
+
+- **Nothing switches until a gate says so.** Each milestone in §17 has an exit gate
+  against FreeBSD on the same machine.
+- **Service by service, not all at once.** A service is ready for Columen when it runs
+  there under the FreeBSD personality and passes the same checks it passes on FreeBSD.
+  The same source builds for both; that is what the personality is for.
+- **Two images for a long time.** After M7 there is an Atrium-on-Columen image beside the
+  regular one, for testing. The regular image stays the default until M8's gates pass on
+  real hardware and Shankar decides to switch.
+- **The way back stays open.** Until that switch, anything built for Columen that does
+  not also work on FreeBSD stays out of the regular image.
+
