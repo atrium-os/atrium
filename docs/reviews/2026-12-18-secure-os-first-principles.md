@@ -308,11 +308,11 @@ escapes), which Rust alone does not.
 
 | # | decision | recommendation |
 |---|---|---|
-| **F-D1** | Adopt Part 1 (P1–P12) as Atrium's written security principles, in AGENTS.md or a short `docs/PRINCIPLES.md` | **Yes**; they are already practice |
-| **F-D2** | Do the left column now on FreeBSD: badge identity in Aqueduct, versioned saves on Tessera, parsers-with-nothing-to-steal everywhere, destination capabilities for every networked app | **Yes**, as small separate specs |
+| **F-D1** | Adopt Part 1 (P1–P12) as Atrium's written security principles, in AGENTS.md or a short `docs/PRINCIPLES.md` | **Yes**; they are already practice. **Accepted** (Shankar 2026-12-18) |
+| **F-D2** | Do the left column now on FreeBSD: badge identity in Aqueduct, versioned saves on Tessera, parsers-with-nothing-to-steal everywhere, destination capabilities for every networked app | **Yes**, as small separate specs. **Accepted** (Shankar 2026-12-18) |
 | **F-D3** | For a new kernel: the Part 2 microkernel (a: hardware isolation between services, more design risk on the store and network paths) or the framekernel (b: one address space, Rust isolation, faster to build) **Decided 2026-12-18 by Shankar: (a)**, "the true microkernel with a very small trusted surface". As recommended: **(a) as the target, measured early**: the middle column only pays off fully with hardware isolation between services. Build K1–K3 of the companion plan on (a) and measure the store and IPC paths before K4; fall back to (b) if they miss by more than ~10% |
-| **F-D4** | POSIX/FreeBSD as a personality built from capabilities (2.11, C6–C8) rather than the kernel's native API | **Yes** |
-| **F-D5** | Hardware memory safety: design for CHERI/MTE as optional, don't depend on it | **Yes** |
+| **F-D4** | POSIX/FreeBSD as a personality built from capabilities (2.11, C6–C8) rather than the kernel's native API | **Yes**. **Accepted** (Shankar 2026-12-18) |
+| **F-D5** | Hardware memory safety: design for CHERI/MTE as optional, don't depend on it | **Yes**. **Accepted** (Shankar 2026-12-18) |
 
 If F-D3 is (a), the companion note's plan keeps its gates but K1 builds a capability
 microkernel instead of a framekernel core, and K2's personality runs as a user-space

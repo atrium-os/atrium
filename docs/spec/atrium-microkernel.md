@@ -8,8 +8,8 @@ that fixes the findings. §19 maps every finding to its fix. Revision 1 is in gi
 
 **Decisions:** Shankar chose a true microkernel with a very small trusted surface, and
 content addressing in the kernel only as guaranteed immutability. He accepted MK-D1 to
-MK-D7 on revision 1; this revision changes MK-D2 and MK-D3 and adds new ones (§18), so
-those need his word again. All of them stay **provisional until milestone M1 has measured
+MK-D7 on revision 1; this revision changes MK-D2 and MK-D3 and adds new ones (§18), and
+he accepted all of them on 2026-12-18 ("I will go with all your recommendations"). All of them stay **provisional until milestone M1 has measured
 numbers**.
 
 **Companions:** [atrium-microkernel-system.md](atrium-microkernel-system.md) (everything
@@ -619,17 +619,17 @@ and answers the questions the rest depends on.
 | # | decision | state |
 |---|---|---|
 | MK-D1 | event-driven kernel, one stack per core | accepted on rev 1; unchanged; provisional until M1 |
-| **MK-D2** | **changed:** 7 traps; no kernel async call; everything asynchronous is rings plus notifications; `Send` delivers only to a waiting receiver | needs Shankar's word again |
-| **MK-D3** | **changed:** passive servers only for `Call`, with timeout faults, an emergency budget and a priority ceiling; active servers are the default | needs Shankar's word again |
+| **MK-D2** | **changed:** 7 traps; no kernel async call; everything asynchronous is rings plus notifications; `Send` delivers only to a waiting receiver | accepted 2026-12-18 |
+| **MK-D3** | **changed:** passive servers only for `Call`, with timeout faults, an emergency budget and a priority ceiling; active servers are the default | accepted 2026-12-18 |
 | MK-D4 | drivers as cells; AML outside the kernel | accepted; unchanged |
 | MK-D5 | verification scope: Verus core proofs and panic-freedom as goals; arch layer tested; **time measured, not proved** | accepted; wording corrected |
 | MK-D6 | live update by whole-kernel replacement; **rollback only inside a confirmation window; pause target 10 ms** | accepted; claims corrected |
 | MK-D7 | one kernel lock in v1 | accepted; unchanged |
 | MK-D8 | the kernel's name | open |
-| **MK-D9** | **changed:** no hypervisor beneath the kernel (as before); hosting VMs moves to v2 | open |
-| **MK-D10** | v1 scope cuts: no timing-domain flushing, no fast-path recording in shipped kernels (§2) | new |
-| **MK-D11** | hardware target: x86-64 with an IOMMU first; arm64 in VMs only (§15) | new |
-| **MK-D12** | all MK decisions are provisional until M1's measurements | new |
+| **MK-D9** | **changed:** no hypervisor beneath the kernel (as before); hosting VMs moves to v2 | accepted 2026-12-18 |
+| **MK-D10** | v1 scope cuts: no timing-domain flushing, no fast-path recording in shipped kernels (§2) | accepted 2026-12-18 |
+| **MK-D11** | hardware target: x86-64 with an IOMMU first; arm64 in VMs only (§15) | accepted 2026-12-18 |
+| **MK-D12** | all MK decisions are provisional until M1's measurements | accepted 2026-12-18 |
 
 System-level decisions (personality as a library, the memory manager, native ports of FreeBSD's
 network stack and drivers, the critical set) are SY-D1 to SY-D6 in the system spec.

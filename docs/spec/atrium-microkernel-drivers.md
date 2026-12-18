@@ -348,10 +348,10 @@ Measured against FreeBSD on the same machine (at least 3 runs per arm):
 
 | # | decision | recommendation |
 |---|---|---|
-| **DR-D1** | Activity leases with latency and throughput as the only way to keep a device awake (§3) | **Yes** |
-| **DR-D2** | Common five-level model plus per-device power tables and calibration files (§2) | **Yes** |
-| **DR-D3** | Boost, predictive wake from Tactus and the power cell, adaptive interrupt/polling (§4) | **Yes** |
-| **DR-D4** | Background requests batched to a deadline, piggybacking on other wakes (§5.1) | **Yes** |
-| **DR-D5** | Warm state as a sealed object; resume and restart share one path (§6) | **Yes** |
-| **DR-D6** | One shared driver kit owns the policy; drivers implement only state entry, warm state and serving (§9) | **Yes** |
-| **DR-D7** | Limits on leases: class from the manifest, use-it-or-lose-it, the foreground rule, a background budget (§3.5) | **Yes** |
+| **DR-D1** | Activity leases with latency and throughput as the only way to keep a device awake (§3) | **Accepted** (Shankar 2026-12-18) |
+| **DR-D2** | Common five-level model plus per-device power tables and calibration files (§2) | **Accepted** (Shankar 2026-12-18) |
+| **DR-D3** | Boost, predictive wake from Tactus and the power cell, adaptive interrupt/polling (§4) | **Accepted** (Shankar 2026-12-18) |
+| **DR-D4** | Background requests batched to a deadline, piggybacking on other wakes (§5.1) | **Accepted** (Shankar 2026-12-18) |
+| **DR-D5** | Warm state as a sealed object; resume and restart share one path (§6) | **Accepted** (Shankar 2026-12-18) |
+| **DR-D6** | One shared driver kit owns the policy; drivers implement only state entry, warm state and serving (§9) | **Accepted** (Shankar 2026-12-18) |
+| **DR-D7** | Limits on leases: class from the manifest, use-it-or-lose-it, the foreground rule, a background budget (§3.5) | **Accepted** (Shankar 2026-12-18) |

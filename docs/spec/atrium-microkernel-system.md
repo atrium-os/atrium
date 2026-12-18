@@ -194,10 +194,8 @@ the census, §5.6.) So:
 - **The dynamic linker is rebuilt** against it (it is BSD-licensed and carries its own
   system-call stubs).
 - **Programs that issue system calls directly** (static binaries, runtimes such as Go's)
-  hit the trap-page rule: the trap is not from the registered page, so the kernel turns it
-  into a fault message, a handler thread of the library in the same cell performs the
-  call, and the program resumes. Correct, and about two IPCs slower per call. Programs we
-  care about are relinked instead.
+  are not supported: a trap from outside the trap page is a fault (§5.7). Programs we
+  care about are linked dynamically.
 
 **What this buys.** The library holds only its own cell's capabilities. A memory bug or a
 logic bug in the emulation of `ioctl` or `sysctl` gives an attacker nothing the cell did
@@ -595,10 +593,10 @@ for isolation, and a named list for everything else", not "a 10k-line trusted ba
 
 | # | decision | recommendation |
 |---|---|---|
-| **SY-D1** | FreeBSD compatibility as a library in each cell (our own `libsys.so.7` under FreeBSD's libc, rebuilt dynamic linker) plus one small jail server per jail (§5). The commitment is the libc API at source level, not the binary ABI; no kernel-trap emulation, no promise for unmodified FreeBSD packages (§5.7) | **Yes** |
-| **SY-D2** | A memory manager that owns all data memory, with limits, overcommit, encrypted swap and revocation by substitution; it joins the critical set (§4, §9.3) | **Yes** |
+| **SY-D1** | FreeBSD compatibility as a library in each cell (our own `libsys.so.7` under FreeBSD's libc, rebuilt dynamic linker) plus one small jail server per jail (§5). The commitment is the libc API at source level, not the binary ABI; no kernel-trap emulation, no promise for unmodified FreeBSD packages (§5.7) | **Accepted** (Shankar 2026-12-18) |
+| **SY-D2** | A memory manager that owns all data memory, with limits, overcommit, encrypted swap and revocation by substitution; it joins the critical set (§4, §9.3) | **Accepted** (Shankar 2026-12-18) |
 | **SY-D3** | A native Rust network stack and filter ported from FreeBSD's TCP/IP and pf, one instance per persona plus a small filter cell, checked by differential testing against FreeBSD. Chosen by Shankar 2026-12-18 (§7) | **Decided** |
 | **SY-D4** | Drivers are native Rust ports of FreeBSD's drivers on the driver kit, checked by trace comparison, with upstream changes tracked per driver; no BSD shim for drivers, so K-D2 stands. Chosen by Shankar 2026-12-18 (§8) | **Decided** |
-| **SY-D5** | Critical set of three (kernel, root task, memory manager); everything else restarts with the effects in §9.2; endpoints and rings outlive servers | **Yes** |
+| **SY-D5** | Critical set of three (kernel, root task, memory manager); everything else restarts with the effects in §9.2; endpoints and rings outlive servers | **Accepted** (Shankar 2026-12-18) |
 | **SY-D7** | The native API is the destination; the libc API is a temporary bridge for Atrium's own code and permanent only for software we do not write. `libsys` is built on the native runtime, migration is per crate and measured by remaining `libsys` imports. Chosen by Shankar 2026-12-18 (§5.8) | **Decided** |
-| **SY-D6** | Two narrow exceptions to "only verified code runs": `jit` and `build` grants (§4.6); and Atrium's daemons run as FreeBSD programs on the library first (§5.6) | **Yes** |
+| **SY-D6** | Two narrow exceptions to "only verified code runs": `jit` and `build` grants (§4.6); and Atrium's daemons run as FreeBSD programs on the library first (§5.6) | **Accepted** (Shankar 2026-12-18) |
