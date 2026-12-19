@@ -396,3 +396,26 @@ bypasses it), and C17-3, C17-5, C17-6 closed. Fixed in change set 19.
 | C18-3 | med | 2^24 CNode slots is a 1 GiB object, which the 2 MiB bound cannot make; zeroing 2 MiB holds the lock for 50 to 200 µs | **fixed**: at most 2^15 slots (`MAX_CNODE_SLOTS`, tied to the bound at compile time), larger name spaces in two levels; the alternative of zeroing outside the lock is written down in §3.3 and not built until M1's measurement asks for it |
 | C18-4 | low | "the kernel's only memory source after boot is `Retype`" should be a rule | **stated** (§3.2). No new invariant: the model's accounting invariants (no overlap, inside the parent, below the watermark) already say it for the objects the model has |
 | C18-5 | low | boot-made objects | **stated** (§3.2): zeroed by the kernel at boot; the initial untyped memory is not and need not be |
+
+## From the review of change set 19 (b68a98b..e635bb8), 2026-12-19
+
+Report in project files `reviews/columen/2026-12-19-cs19-review.md`. One High, in
+rules that exist only as spec text. C18-2, C18-3 and C18-5 closed; the shape of
+page tables as objects was found sound. Answered in change set 20, in the spec.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C19-1 | **high** | removing a table stated no invalidation; CPUs and IOMMUs cache pointers to intermediate tables (x86 also speculatively), so a table's memory made into a frame would be walked as a page table | **fixed in the spec** (§3.6, §5.5 rule 8): removing any table pointer is an unmap under rules 3 and 5, its invalidation covers the walk caches, and the memory is not reused until every core and the IOMMU answered. **Open until modelled**: the reviewer asked for it as a modelled rule at the join (a table entry in the invalidation record, and "no core holds a pointer to memory that is no longer a table" in every reachable state). It is the first item of the join |
+| C19-2 | med | a record named (space, address, level); after the address space's memory is reused, an old capability's unmap could clear another's mapping | **fixed in the spec** (§3.6): a record names the table object that holds the entry, its generation number and the index; no walk from the root. An ASID or PCID is reused only after a flush by it was answered everywhere |
+| C19-3 | med | nothing kept `Map`, `MapTable` and `Unmap` to the user range; can the trap page be unmapped | **fixed in the spec** (§3.6): user range only, kernel entries are named by no record; nothing else is ever mapped at the registered trap address, and losing the trap page harms only its address space |
+| C19-4 | low | a large page and a table at one place | **fixed in the spec** (§3.6): `AlreadyMapped` both ways |
+| C19-5 | low | two tables at one place over time | **fixed** with C19-2, by the same record |
+
+C18-4 stays a stated rule; the reviewer asks for it as an invariant at the join
+(the objects' memory covers everything that is not free untyped memory).
+
+The join of the two models now has a written list: tables and where they are
+installed, their counts, records by table and generation, rule 8, the batching of
+rule 7 inside `Revoke` and CNode deletion, the wait at a watermark reset, the
+rights on a CNode capability (C16-1), device untyped memory (C15-1), and C18-4 as
+an invariant.

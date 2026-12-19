@@ -464,8 +464,23 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
     its entries and records where it is installed. `MapTable` needs the write right
     on the address space and on the table, and refuses a table that is installed
     (`AlreadyMapped`) or holds entries (`NotEmpty`).
+  - **A pointer to a table is a translation, and removing one is an unmap.** CPUs
+    remember where intermediate tables are (the paging-structure caches of x86,
+    which are also filled speculatively; the walk caches of arm64), and IOMMUs do
+    the same. If the memory of a removed table were made into a frame while one core
+    still held such a pointer, that core would walk bytes its attacker chose as a
+    page table. So every removal of a table pointer, by `PageTable.Unmap`, by the
+    detach below, or of an entry in a root, follows rules 3 and 5 of §5.5 like the
+    removal of a mapping: the entry is cleared under the lock, an invalidation that
+    covers the walk caches goes to every core (and to the IOMMU for a DMA domain),
+    the caller waits for the answers, and **the table's memory is not reused, by
+    `Retype` or as a table elsewhere, until all have answered**. That the table was
+    empty changes nothing: the pointer to it was cached, not its entries (review
+    finding C19-1). This is rule 8 of §5.5 and is not in the lock model yet; it is
+    the first thing the join has to model.
   - **`PageTable.Unmap` takes out an empty table** and returns `NotEmpty` for one
-    that still holds entries: unmap what is under it first.
+    that still holds entries: unmap what is under it first. Afterwards the table
+    can be installed again.
   - **Deleting or revoking the last capability to a table cannot be refused**
     (§3.3), so it detaches the table as it is: one entry cleared in its parent, one
     invalidation of the whole address space (§5.5 rule 7), and the memory is free
@@ -473,19 +488,52 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
     The frame capabilities that made those mappings still record them and the
     frames' counts still include them, which errs on the safe side (a frame counted
     as writable cannot be sealed); `Frame.Unmap` clears the record.
-  - **Every removal checks before it clears.** `Frame.Unmap`, `PageTable.Unmap`
-    and the removal that comes with a delete walk from the root to the recorded
-    place and clear the entry only if it still points at this frame or table. If a
-    table above was detached, or another table has since been installed there, they
-    find something else and change only their own record. A detached table that
-    still has entries keeps its count and so can never be installed again; it can
-    only be deleted, and what is made from its memory is zeroed.
+  - **A record names the table it wrote into, not a path.** The record of a mapping
+    (in the frame capability) or of an installation (in the table object) is the
+    table object that holds the entry, that object's generation number, and the
+    index of the entry; for an entry in a root the object is the address space or
+    DMA domain itself. Every object gets a new generation number when it is made,
+    as the model already does for the frames that tickets name. A removal looks at
+    that object: if it is gone, or its generation is another (its memory was made
+    into something new), the removal clears only its own record. Otherwise the
+    entry at that index is the one this capability wrote, because an entry is only
+    ever written into an empty place and cleared through its own record; the
+    removal clears it, lowers the table's count, and invalidates. No walk from the
+    root is involved, so nothing installed later at the same address can be
+    mistaken for it: not another table at the same place, and not a new address
+    space that happens to reuse the old one's memory (review findings C19-2 and
+    C19-5, which broke an earlier rule here that walked from the root and compared
+    only the last entry). A table detached from its parent but still alive is
+    emptied in the same way, entry by entry, and can then be installed again; until
+    then its count keeps it out.
+  - **An address-space identifier (ASID, PCID) is given to another address space
+    only after a flush by that identifier has been answered by every core.**
+  - **Only the user's part of an address space can be changed.** `Map`, `MapTable`
+    and `MapBatch` refuse (`BadArgument`) any address outside the user range of the
+    architecture. The kernel's own mappings are not reachable through any object:
+    on arm64 they hang from a separate root, and on x86-64 the root entries for the
+    kernel half are written by the kernel when the address space is made and no
+    record ever names them. Otherwise a cell could put its frames at kernel
+    addresses, or clear an entry every address space shares (review finding C19-3).
+  - **The trap page keeps its address.** For the life of an address space nothing
+    else is mapped at the address registered with `SetTrapPage`: `Map` and
+    `MapTable` that would cover it with something other than the registered frame
+    are refused. Its mapping can be lost like any other, by deleting the frame's
+    capability or a table above it; the address space then has no place to trap
+    from and every trap from it is a fault, which harms only itself.
+  - **A large page and a table cannot share a place.** `Map` of a 2 MiB frame where
+    a table is installed, and `MapTable` where a 2 MiB mapping is, return
+    `AlreadyMapped` (review finding C19-4). A table's level is fixed when it is
+    installed, and only the kernel writes its entries, which is why one type serves
+    every level.
   - A table for a DMA domain follows the same rules with the IOMMU's invalidation
     in place of the TLB's.
 
   The model has the type and the rule that it is never a frame (`Kind::PageTable`);
-  where tables are installed, their counts and the walk are not modelled yet. They
-  belong to the join with the lock model in `columen-core`, and are open until then.
+  where tables are installed, their counts, the records and the invalidation of
+  table pointers are not modelled yet. They belong to the join with the lock model
+  in `columen-core`, as modelled rules with their own enumeration, and are open
+  until then.
 - **Three counts per frame**: writable CPU mappings, writable DMA mappings, executable
   mappings. They change only where a mapping is made or removed, and the invariants
   recount them from the capabilities at every step.
@@ -767,7 +815,18 @@ interleaving of two and three cores:
    whole address space (by its ASID or PCID), which the model's record already
    covers (review finding C17-8).
 
-What the model shows. With all seven rules, in every reachable state: every translation
+8. **A pointer to a table is covered like a mapping.** Clearing an entry that points
+   to a translation table (§3.6) makes a record as rule 3 does, naming the table.
+   The request it sends must also empty each core's cache of intermediate tables
+   for that address space, and the IOMMU's for a DMA domain. The table's memory
+   counts as in use until every party has answered, so `Retype` cannot hand it out
+   and it cannot be installed elsewhere before that. **Not in the model yet**: its
+   records name frames only. It is modelled at the join with the capability model,
+   as a second kind of entry in a record, with the property "no core holds a
+   pointer to memory that is no longer a table" checked in every reachable state
+   (review finding C19-1).
+
+What the model shows. With the first seven rules, in every reachable state: every translation
 any core holds is in the page table or is covered by a pending invalidation naming
 that core; no sealed frame is writable in any table or TLB; no frame is writable in
 one place and executable in another; and a state with nothing in progress can always
@@ -784,7 +843,7 @@ while spinning for the lock is not needed against deadlock, but without it the w
 no longer bounded by the answers (an `Unmap` would wait for each spinner to get the
 lock and finish its call); both rules stay.
 
-Not covered yet, and open: telling only the cores that can hold the translation
+Not covered yet, and open: rule 8; telling only the cores that can hold the translation
 instead of all of them (an optimisation with its own argument, by address-space
 activity masks, which must also count translations loaded while a core is in the
 kernel and speculatively); the batching of rule 7 inside `Revoke` and CNode deletion, which belongs to the join

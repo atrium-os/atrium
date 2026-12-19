@@ -197,5 +197,5 @@ sweeps list their crates explicitly and do not include Columen.
 | scheduling | kernel §8 | not started | | | | | | | |
 | boot on Vaahana (M1) | kernel §14 | n/a | | | | | not started | not started | |
 
-**Next, in order:** the review of page tables as objects (change set 19, which answers the review of change set 18); `columen-core`'s capability
+**Next, in order:** the review of the table removal rules (change set 20, which answers the review of change set 19); the join of the capability model and the lock model, with translation tables in it (the list is at the end of the findings register); `columen-core`'s capability
 space with the lockstep fuzzer; then the first boot on Vaahana.
