@@ -9,31 +9,35 @@
 //! capability model is a kernel call made by a core, and each core has a
 //! TLB. The rules are the ones of §5.5, applied to the real operations:
 //!
-//! - **A call that would remove mappings removes them first, and nothing
-//!   else.** They come out under the lock, a record naming them goes to
-//!   the other cores, and the caller waits for the answers. The rest of
-//!   the call (deleting the capability, destroying the object, freeing
-//!   its memory) has not happened: `Unmap` is then complete, and every
-//!   other call returns "preempted" and is made again. It is done a
-//!   record's worth at a time, so a revoke that removes many mappings
-//!   costs one round of requests for each batch.
-//! - **A frame object is not destroyed while a record names it.** The
-//!   call that would destroy it returns "preempted". So memory is never
-//!   handed out again while a core can still reach it.
+//! - **A call that removes mappings does its work on the capabilities in
+//!   the same locked section**, takes the mappings out of the tables,
+//!   leaves a record naming them for the other cores, and waits for the
+//!   answers. The capabilities are gone at once, so nobody can map
+//!   through them again while the caller waits: a revoke cannot be made
+//!   to go round for ever by a cell that maps again each time (review
+//!   finding C23-1).
+//! - **A frame named by a record is held.** Its object, and so its
+//!   memory, stays until the record is retired, even when no capability
+//!   names it any more. So memory is never handed out again while a core
+//!   or a device can still reach it.
+//! - **A record names a bounded number of mappings.** A call that would
+//!   remove more does as many steps of its work as fit, returns
+//!   "preempted" after the wait, and is made again.
 //! - **`Seal` and a writable or executable `Map` return "busy" while a
 //!   record names a mapping of the frame that would have ruled them
 //!   out.**
-//! - **Destroying an address space is one record for the whole space**,
-//!   and a mapping into a destroyed address space is not let go of while
-//!   that record is unanswered.
+//! - **Destroying an address space or a DMA domain is one record for the
+//!   whole of it**, and a mapping into a destroyed one is not let go of
+//!   while that record is unanswered.
+//! - **The IOMMU is a party.** A record that names a device mapping, or
+//!   a destroyed DMA domain, also waits for the IOMMU to answer.
 //!
 //! One locked section is one step here. How the lock is taken and how a
 //! core waits is [`Machine`](crate::Machine)'s subject and is not
-//! repeated. Also left out: addresses (a mapping is a frame in an address
-//! space, so two mappings of one frame in one space with the same access
-//! look alike), translation tables as installed objects, the IOMMU as a
-//! party (device mappings are instant here), and which address space a
-//! core runs in (a core may load any live mapping).
+//! repeated. Also left out: addresses (each mapping is told from the
+//! others by the capability it was made through), translation tables as
+//! installed objects, and which address space a core runs in (a core may
+//! load any live mapping).
 
 use crate::state::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 
@@ -41,6 +45,9 @@ use crate::state::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State}
 const TLB: usize = 2;
 /// Mappings one invalidation record can name.
 const BATCH: usize = 2;
+/// The most steps of a `Delete` or `Revoke` tried one by one when the
+/// whole call would remove more mappings than a record names.
+const MAX_SEARCH: u32 = 64;
 
 /// A translation: a frame reachable in an address space with an access.
 /// The birth stamps tell an object from a later one in the same place.
@@ -54,6 +61,12 @@ pub struct Translation {
     space_born: u64,
     /// The access.
     pub access: Access,
+    /// Whether this is a device's translation, in a DMA domain.
+    pub dma: bool,
+    /// The birth stamp of the capability the mapping was made through.
+    /// It stands for the address: two mappings of one frame in one
+    /// address space are two translations (review finding C23-2).
+    made: u64,
 }
 
 /// A kernel call: an operation of the capability model.
@@ -75,10 +88,10 @@ pub enum KernelCall {
     },
     /// `Move`.
     Move { src: SlotRef, dst: SlotRef },
-    /// `Delete`, with a budget large enough to finish.
-    Delete { slot: SlotRef },
-    /// `Revoke`, with a budget large enough to finish.
-    Revoke { slot: SlotRef },
+    /// `Delete`, with a step budget.
+    Delete { slot: SlotRef, budget: u32 },
+    /// `Revoke`, with a step budget.
+    Revoke { slot: SlotRef, budget: u32 },
     /// `Frame.Map`.
     Map {
         frame: SlotRef,
@@ -117,13 +130,22 @@ pub enum JoinStep {
         /// The frame capability whose mapping is loaded.
         slot: SlotRef,
     },
+    /// A device reaches a frame through the device mapping made through
+    /// the capability in `slot`, and the IOMMU caches the translation.
+    DeviceTouch {
+        /// The frame capability whose device mapping is loaded.
+        slot: SlotRef,
+    },
     /// A core serves the invalidation requests it has.
     Serve {
         /// The core.
         core: usize,
     },
+    /// The IOMMU completes the invalidations asked of it.
+    IommuServe,
     /// A core that was waiting for answers has them all, retires its
-    /// record and returns to user mode.
+    /// record and returns to user mode: with the call complete, or with
+    /// "preempted" if there is more of it to do.
     Resume {
         /// The core.
         core: usize,
@@ -163,11 +185,14 @@ pub struct JoinRules {
     /// `Seal` and conflicting `Map` are held back by a record that names
     /// the frame.
     pub linger_blocks: bool,
-    /// A frame object named by a record is not destroyed.
-    pub destroy_waits: bool,
+    /// A frame object named by a record is held until the record is
+    /// retired.
+    pub hold_frames: bool,
     /// A mapping into a destroyed address space is not let go of while
     /// that address space's record is unanswered.
     pub dead_waits: bool,
+    /// A record that names a device mapping waits for the IOMMU.
+    pub iommu_answers: bool,
 }
 
 impl JoinRules {
@@ -175,8 +200,9 @@ impl JoinRules {
     pub const SPEC: JoinRules = JoinRules {
         shoot_down: true,
         linger_blocks: true,
-        destroy_waits: true,
+        hold_frames: true,
         dead_waits: true,
+        iommu_answers: true,
     };
 }
 
@@ -217,11 +243,15 @@ struct Record<const O: usize, const K: usize> {
     spaces: [Option<u64>; O],
     /// The cores that have not answered yet.
     waiting: [bool; K],
+    /// Whether the IOMMU has yet to answer.
+    iommu: bool,
+    /// What the call returns when the wait is over.
+    then: Progress,
 }
 
 impl<const O: usize, const K: usize> Record<O, K> {
     fn active(&self) -> bool {
-        self.waiting.iter().any(|w| *w)
+        self.iommu || self.waiting.iter().any(|w| *w)
     }
 
     fn names_space(&self, space: ObjId, born: u64) -> bool {
@@ -239,6 +269,8 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     caps: State<O, CN>,
     rules: JoinRules,
     tlbs: [[Option<Translation>; TLB]; K],
+    /// The translations the IOMMU caches for devices.
+    iotlb: [Option<Translation>; TLB],
     /// Each core's record; a core with a record is waiting in the kernel.
     records: [Option<Record<O, K>>; K],
 }
@@ -255,6 +287,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             caps,
             rules,
             tlbs: [[None; TLB]; K],
+            iotlb: [None; TLB],
             records: [None; K],
         }
     }
@@ -276,6 +309,16 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         })
     }
 
+    /// Whether a device can reach the frame with an access that allows
+    /// `wanted`, through a translation the IOMMU caches.
+    #[must_use]
+    pub fn device_holds(&self, frame: ObjId, wanted: Access) -> bool {
+        self.iotlb
+            .iter()
+            .flatten()
+            .any(|t| t.frame == frame && permits(t.access, wanted))
+    }
+
     /// Whether a core is waiting in the kernel for answers.
     #[must_use]
     pub fn is_waiting(&self, core: usize) -> bool {
@@ -289,14 +332,16 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     }
 
     /// The translation a mapping record stands for, and whether the
-    /// address space it names still exists. `None` for an empty slot, a
-    /// capability without a mapping, and device mappings.
+    /// address space or DMA domain it names still exists. `None` for an
+    /// empty slot and a capability without a mapping.
     fn translation(caps: &State<O, CN>, slot: SlotRef) -> Option<(Translation, bool)> {
         let (m, frame) = caps.recorded_mapping(slot)?;
-        if m.dma {
-            return None;
-        }
         let frame_born = caps.objs.get(usize::from(frame.0))?.born;
+        let made = caps
+            .slots
+            .get(usize::from(slot.cnode.0))?
+            .get(usize::from(slot.index))?
+            .born;
         Some((
             Translation {
                 frame,
@@ -304,6 +349,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 space: m.space,
                 space_born: m.space_born,
                 access: m.access,
+                dma: m.dma,
+                made,
             },
             caps.mapping_live(&m),
         ))
@@ -363,8 +410,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             } => done(caps.retype(untyped, kind, size_bits, &[dst])),
             KernelCall::Copy { src, dst, mask } => done(caps.copy(src, dst, mask)),
             KernelCall::Move { src, dst } => done(caps.move_cap(src, dst)),
-            KernelCall::Delete { slot } => caps.delete(slot, u32::MAX),
-            KernelCall::Revoke { slot } => caps.revoke(slot, u32::MAX),
+            KernelCall::Delete { slot, budget } => caps.delete(slot, budget),
+            KernelCall::Revoke { slot, budget } => caps.revoke(slot, budget),
             KernelCall::Map {
                 frame,
                 space,
@@ -397,14 +444,39 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let Some((t, true)) = Self::translation(&self.caps, slot) else {
                     return Ok(JoinOutcome::Fault);
                 };
-                let tlb = self.tlbs.get_mut(core).ok_or(JoinError::Internal)?;
-                if tlb.iter().flatten().any(|held| *held == t) {
-                    return Ok(JoinOutcome::Loaded);
+                if t.dma {
+                    return Ok(JoinOutcome::Fault);
                 }
-                // Into a free place, or over the oldest.
-                tlb.rotate_left(1);
-                *tlb.last_mut().ok_or(JoinError::Internal)? = Some(t);
-                Ok(JoinOutcome::Loaded)
+                Self::load(self.tlbs.get_mut(core).ok_or(JoinError::Internal)?, t)
+            }
+            JoinStep::DeviceTouch { slot } => {
+                let Some((t, true)) = Self::translation(&self.caps, slot) else {
+                    return Ok(JoinOutcome::Fault);
+                };
+                if !t.dma {
+                    return Ok(JoinOutcome::Fault);
+                }
+                Self::load(&mut self.iotlb, t)
+            }
+            JoinStep::IommuServe => {
+                let mut any = false;
+                for record in self.records.iter_mut().flatten() {
+                    if !record.iommu {
+                        continue;
+                    }
+                    record.iommu = false;
+                    any = true;
+                    for held in &mut self.iotlb {
+                        if held.is_some_and(|t| record.covers(&t)) {
+                            *held = None;
+                        }
+                    }
+                }
+                if any {
+                    Ok(JoinOutcome::Stepped)
+                } else {
+                    Err(JoinError::NotEnabled)
+                }
             }
             JoinStep::Serve { core } => {
                 let tlb = self.tlbs.get_mut(core).ok_or(JoinError::NotEnabled)?;
@@ -431,16 +503,84 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
             }
             JoinStep::Resume { core } => {
-                let record = self.records.get_mut(core).ok_or(JoinError::NotEnabled)?;
-                match record {
-                    Some(r) if !r.active() => {
-                        *record = None;
-                        Ok(JoinOutcome::Stepped)
+                let place = self.records.get_mut(core).ok_or(JoinError::NotEnabled)?;
+                let Some(record) = place.filter(|r| !r.active()) else {
+                    return Err(JoinError::NotEnabled);
+                };
+                *place = None;
+                if self.rules.hold_frames {
+                    for m in record.mappings.iter().flatten() {
+                        self.caps.let_go(m.frame).map_err(|_| JoinError::Internal)?;
                     }
-                    _ => Err(JoinError::NotEnabled),
                 }
+                Ok(match record.then {
+                    Progress::Done => JoinOutcome::Done,
+                    Progress::Preempted => JoinOutcome::Preempted,
+                })
             }
         }
+    }
+
+    fn load(
+        tlb: &mut [Option<Translation>; TLB],
+        t: Translation,
+    ) -> Result<JoinOutcome, JoinError> {
+        if tlb.iter().flatten().any(|held| *held == t) {
+            return Ok(JoinOutcome::Loaded);
+        }
+        // Into a free place, or over the oldest.
+        tlb.rotate_left(1);
+        *tlb.last_mut().ok_or(JoinError::Internal)? = Some(t);
+        Ok(JoinOutcome::Loaded)
+    }
+
+    /// The live mappings a state has that another has not, up to a
+    /// record's worth, and how many there are in all.
+    fn removed(
+        before: &State<O, CN>,
+        after: &State<O, CN>,
+    ) -> ([Option<Translation>; BATCH], usize) {
+        let mut out = [None; BATCH];
+        let mut count: usize = 0;
+        for (_, t, live) in Self::recorded(before) {
+            if !live || Self::recorded(after).any(|(_, other, _)| other == t) {
+                continue;
+            }
+            if let Some(free) = out.iter_mut().find(|r| r.is_none()) {
+                *free = Some(t);
+            }
+            count = count.saturating_add(1);
+        }
+        (out, count)
+    }
+
+    /// Run the call on a copy. A `Delete` or `Revoke` that would remove
+    /// more mappings than a record names is cut down to as many of its
+    /// steps as fit.
+    fn attempt(&self, call: KernelCall) -> Result<(KernelCall, State<O, CN>, Progress), Error> {
+        let mut after = self.caps.clone();
+        let progress = Self::apply(&mut after, call)?;
+        if Self::removed(&self.caps, &after).1 <= BATCH {
+            return Ok((call, after, progress));
+        }
+        let (KernelCall::Delete { budget, .. } | KernelCall::Revoke { budget, .. }) = call else {
+            return Err(Error::Internal);
+        };
+        let with = |b: u32| match call {
+            KernelCall::Delete { slot, .. } => KernelCall::Delete { slot, budget: b },
+            KernelCall::Revoke { slot, .. } => KernelCall::Revoke { slot, budget: b },
+            other => other,
+        };
+        let mut best = None;
+        for b in 1..budget.min(MAX_SEARCH) {
+            let mut cut = self.caps.clone();
+            let progress = Self::apply(&mut cut, with(b))?;
+            if Self::removed(&self.caps, &cut).1 > BATCH {
+                break;
+            }
+            best = Some((with(b), cut, progress));
+        }
+        best.ok_or(Error::Internal)
     }
 
     fn call(&mut self, core: usize, call: KernelCall) -> Result<JoinOutcome, JoinError> {
@@ -470,91 +610,76 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 return Ok(JoinOutcome::Busy);
             }
         }
-        let mut after = self.caps.clone();
-        let progress = match Self::apply(&mut after, call) {
-            Ok(p) => p,
+        let (call, after, progress) = match self.attempt(call) {
+            Ok(found) => found,
+            Err(Error::Internal) => return Err(JoinError::Internal),
             Err(e) => return Ok(JoinOutcome::Refused(e)),
         };
-        let held_back = if matches!(call, KernelCall::Unmap { .. }) {
-            JoinOutcome::Busy
-        } else {
-            JoinOutcome::Preempted
+        let outcome = match progress {
+            Progress::Done => JoinOutcome::Done,
+            Progress::Preempted => JoinOutcome::Preempted,
         };
-        // What the call would take away.
-        let mut removed: [Option<(SlotRef, Translation)>; BATCH] = [None; BATCH];
-        let mut more = false;
-        let mut dead_in_the_way = false;
-        for (slot, t, live) in Self::recorded(&self.caps) {
-            let stays = Self::recorded(&after).any(|(_, other, _)| other == t);
-            if stays {
-                continue;
-            }
-            if live {
-                match removed.iter_mut().find(|r| r.is_none()) {
-                    Some(free) => *free = Some((slot, t)),
-                    None => more = true,
-                }
-            } else if self.active().any(|r| r.names_space(t.space, t.space_born)) {
-                dead_in_the_way = true;
+        // A mapping into a destroyed address space or DMA domain is not
+        // let go of while that one's record is unanswered.
+        if self.rules.dead_waits {
+            let in_the_way = Self::recorded(&self.caps).any(|(_, t, live)| {
+                !live
+                    && !Self::recorded(&after).any(|(_, other, _)| other == t)
+                    && self.active().any(|r| r.names_space(t.space, t.space_born))
+            });
+            if in_the_way {
+                return Ok(if matches!(call, KernelCall::Unmap { .. }) {
+                    JoinOutcome::Busy
+                } else {
+                    JoinOutcome::Preempted
+                });
             }
         }
-        if self.rules.shoot_down && removed.iter().any(Option::is_some) {
-            // Only the mappings go, a record's worth of them; the call
-            // itself has not happened.
-            let _ = more;
-            let mut mappings = [None; BATCH];
-            for ((slot, t), out) in removed.iter().flatten().zip(mappings.iter_mut()) {
-                self.caps.unmap(*slot).map_err(|_| JoinError::Internal)?;
-                *out = Some(*t);
-            }
-            return self.post(core, mappings, [None; O]);
+        if !self.rules.shoot_down {
+            self.caps = after;
+            return Ok(outcome);
         }
-        if self.rules.dead_waits && dead_in_the_way {
-            return Ok(held_back);
-        }
-        // Objects the call would destroy.
+        let (mappings, _) = Self::removed(&self.caps, &after);
+        // Address spaces and DMA domains the call destroys.
         let mut spaces = [None; O];
-        let mut any_space = false;
-        for (id, ((before, now), gone)) in self
+        let mut device = mappings.iter().flatten().any(|m| m.dma);
+        for ((before, now), gone) in self
             .caps
             .objs
             .iter()
             .zip(after.objs.iter())
             .zip(spaces.iter_mut())
-            .enumerate()
         {
-            let destroyed =
-                before.kind.is_some() && (now.kind.is_none() || now.born != before.born);
-            if !destroyed {
-                continue;
-            }
+            let destroyed = now.kind.is_none() || now.born != before.born;
             match before.kind {
-                Some(Kind::Frame) if self.rules.destroy_waits => {
-                    let named = self.active().any(|r| {
-                        r.mappings
-                            .iter()
-                            .flatten()
-                            .any(|m| usize::from(m.frame.0) == id && m.frame_born == before.born)
-                    });
-                    if named {
-                        return Ok(held_back);
-                    }
-                }
-                Some(Kind::AddressSpace) => {
+                Some(Kind::AddressSpace) if destroyed => *gone = Some(before.born),
+                Some(Kind::DmaDomain) if destroyed => {
                     *gone = Some(before.born);
-                    any_space = true;
+                    device = true;
                 }
                 _ => {}
             }
         }
-        self.caps = after;
-        if self.rules.shoot_down && any_space {
-            return self.post(core, [None; BATCH], spaces);
+        if mappings.iter().all(Option::is_none) && spaces.iter().all(Option::is_none) {
+            self.caps = after;
+            return Ok(outcome);
         }
-        Ok(match progress {
-            Progress::Done => JoinOutcome::Done,
-            Progress::Preempted => JoinOutcome::Preempted,
-        })
+        // The frames stay until every party has answered, whatever
+        // happens to their capabilities in this call or later.
+        if self.rules.hold_frames {
+            for m in mappings.iter().flatten() {
+                self.caps.hold(m.frame).map_err(|_| JoinError::Internal)?;
+            }
+            // The same call again, on the real state, now that the frames
+            // are held.
+            let again = Self::apply(&mut self.caps, call).map_err(|_| JoinError::Internal)?;
+            if again != progress {
+                return Err(JoinError::Internal);
+            }
+        } else {
+            self.caps = after;
+        }
+        self.post(core, mappings, spaces, device, progress)
     }
 
     /// Leave a record for the other cores, forget what it names on this
@@ -564,6 +689,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         core: usize,
         mappings: [Option<Translation>; BATCH],
         spaces: [Option<u64>; O],
+        device: bool,
+        then: Progress,
     ) -> Result<JoinOutcome, JoinError> {
         let mut waiting = [true; K];
         *waiting.get_mut(core).ok_or(JoinError::Internal)? = false;
@@ -571,6 +698,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             mappings,
             spaces,
             waiting,
+            iommu: device && self.rules.iommu_answers,
+            then,
         };
         for held in self.tlbs.get_mut(core).ok_or(JoinError::Internal)? {
             if held.is_some_and(|t| record.covers(&t)) {
@@ -600,7 +729,28 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 return Err(JoinBroken::Requests);
             }
         }
-        for (core, tlb) in self.tlbs.iter().enumerate() {
+        // Each frame is held once for every record entry that names it.
+        for (id, o) in self.caps.objs.iter().enumerate() {
+            let named = self
+                .records
+                .iter()
+                .flatten()
+                .flat_map(|r| r.mappings.iter().flatten())
+                .filter(|m| usize::from(m.frame.0) == id)
+                .count();
+            let expected = if self.rules.hold_frames { named } else { 0 };
+            if usize::try_from(o.held).ok() != Some(expected) {
+                return Err(JoinBroken::Requests);
+            }
+        }
+        // The cores, and the IOMMU as one more holder of translations.
+        let parties = self
+            .tlbs
+            .iter()
+            .enumerate()
+            .map(|(core, tlb)| (Some(core), tlb))
+            .chain(core::iter::once((None, &self.iotlb)));
+        for (party, tlb) in parties {
             for t in tlb.iter().flatten() {
                 let frame = self.caps.objs.get(usize::from(t.frame.0));
                 let alive =
@@ -608,11 +758,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if !alive {
                     return Err(JoinBroken::FreedFrame);
                 }
-                let known = self
-                    .records
-                    .iter()
-                    .flatten()
-                    .any(|r| r.covers(t) && r.waiting.get(core).copied() == Some(true));
+                let known = self.records.iter().flatten().any(|r| {
+                    r.covers(t)
+                        && match party {
+                            Some(core) => r.waiting.get(core).copied() == Some(true),
+                            None => r.iommu,
+                        }
+                });
                 if !Self::is_mapped(&self.caps, t) && !known {
                     return Err(JoinBroken::StaleEntry);
                 }
@@ -625,12 +777,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     Access::Exec => Access::Write,
                     Access::Read => continue,
                 };
-                let in_a_tlb = self.tlbs.iter().flatten().flatten().any(|o| {
+                let same = |o: &Translation| {
                     o.frame == t.frame && o.frame_born == t.frame_born && o.access == other
-                });
-                let in_a_table = Self::recorded(&self.caps).any(|(_, o, _)| {
-                    o.frame == t.frame && o.frame_born == t.frame_born && o.access == other
-                });
+                };
+                let in_a_tlb = self.tlbs.iter().flatten().flatten().any(same)
+                    || self.iotlb.iter().flatten().any(same);
+                let in_a_table = Self::recorded(&self.caps).any(|(_, o, _)| same(&o));
                 if in_a_tlb || in_a_table {
                     return Err(JoinBroken::WritableAndExecutable);
                 }

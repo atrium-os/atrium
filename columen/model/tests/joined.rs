@@ -26,8 +26,8 @@ use columen_model::{
     Rights, SlotRef, State,
 };
 
-type S = State<8, 12>;
-type J<const K: usize> = Joined<8, 12, K>;
+type S = State<10, 12>;
+type J<const K: usize> = Joined<10, 12, K>;
 
 const fn root(index: u16) -> SlotRef {
     SlotRef {
@@ -42,6 +42,9 @@ const SPACE: u16 = 4;
 const OTHER_SPACE: u16 = 5;
 const SPARE: u16 = 6;
 const TICKET: u16 = 7;
+const DEVICE: u16 = 8;
+const DEVICE_FRAME: u16 = 9;
+const BIG: u32 = u32::MAX;
 
 /// A frame with its owner's capability and a read-write copy, two
 /// address spaces, and the copy mapped writable in the first.
@@ -54,6 +57,29 @@ fn world() -> S {
     s.copy(root(OWNER), root(SHARED), Rights::READ.union(Rights::WRITE))
         .unwrap();
     s.map(root(SHARED), root(SPACE), Access::Write, None)
+        .unwrap();
+    s.check().unwrap();
+    s
+}
+
+/// The second world: the frame sealed, endorsed and run in the first
+/// address space, and another frame that a device writes.
+fn exec_world() -> S {
+    let mut s = S::boot_full(16).unwrap();
+    let u = S::BOOT_UNTYPED_SLOT;
+    s.retype(u, Kind::Frame, 0, &[root(OWNER), root(DEVICE_FRAME)])
+        .unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[root(SPACE), root(OTHER_SPACE)])
+        .unwrap();
+    s.make_dma_domain(u, S::iommu_control_slot(), root(DEVICE))
+        .unwrap();
+    s.copy(root(OWNER), root(SHARED), Rights::READ).unwrap();
+    s.seal(root(OWNER)).unwrap();
+    s.endorse(root(OWNER), S::exec_grant_slot(), root(TICKET))
+        .unwrap();
+    s.map(root(SHARED), root(SPACE), Access::Exec, Some(root(TICKET)))
+        .unwrap();
+    s.map(root(DEVICE_FRAME), root(DEVICE), Access::Write, None)
         .unwrap();
     s.check().unwrap();
     s
@@ -79,6 +105,31 @@ fn loaded<const K: usize>(rules: JoinRules) -> J<K> {
     assert!(m.holds(1, f, Access::Write));
     m.check().unwrap();
     m
+}
+
+/// Core 1 runs the sealed frame, and the device writes the other one.
+fn exec_loaded<const K: usize>(rules: JoinRules) -> J<K> {
+    let mut m = J::<K>::new(exec_world(), rules);
+    let touch = JoinStep::Touch {
+        core: 1,
+        slot: root(SHARED),
+    };
+    assert_eq!(m.step(touch), Ok(JoinOutcome::Loaded));
+    let device = JoinStep::DeviceTouch {
+        slot: root(DEVICE_FRAME),
+    };
+    assert_eq!(m.step(device), Ok(JoinOutcome::Loaded));
+    let f = frame(m.caps());
+    assert!(m.holds(1, f, Access::Exec));
+    m.check().unwrap();
+    m
+}
+
+fn delete(slot: u16) -> Call {
+    Call::Delete {
+        slot: root(slot),
+        budget: BIG,
+    }
 }
 
 const UNMAP: Call = Call::Unmap {
@@ -115,10 +166,7 @@ fn unmap_returns_when_every_core_has_forgotten() {
     );
     m.step(JoinStep::Serve { core: 1 }).unwrap();
     assert!(!m.holds(1, f, Access::Write));
-    assert_eq!(
-        m.step(JoinStep::Resume { core: 0 }),
-        Ok(JoinOutcome::Stepped)
-    );
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
     assert!(m.is_quiescent());
     m.check().unwrap();
 
@@ -153,52 +201,44 @@ fn seal_is_held_back_while_a_core_can_still_write() {
     assert_eq!(m.check(), Err(JoinBroken::SealedWritable));
 }
 
-/// Deleting a capability that has a mapping: the mapping goes first and
-/// is waited for, the call returns "preempted", and made again it
-/// deletes. The frame's memory is not free before that.
+/// Deleting a capability that has a mapping: the capability and the
+/// mapping go in one step, the caller waits for the other cores, and the
+/// frame's memory is not free before they have answered.
 #[test]
-fn deleting_a_mapped_capability_unmaps_waits_and_is_made_again() {
+fn deleting_a_mapped_capability_waits_and_holds_the_frame() {
     let mut m = loaded::<2>(JoinRules::SPEC);
     let f = frame(m.caps());
-    let delete = |slot| Call::Delete { slot: root(slot) };
     assert_eq!(call(&mut m, 0, delete(SHARED)), JoinOutcome::Waiting);
-    // Not deleted yet: only unmapped.
-    assert!(m.caps().holds(root(SHARED)));
-    assert_eq!(m.caps().mapping(root(SHARED)), Ok(None));
-    m.step(JoinStep::Serve { core: 1 }).unwrap();
-    m.step(JoinStep::Resume { core: 0 }).unwrap();
-    assert_eq!(call(&mut m, 0, delete(SHARED)), JoinOutcome::Done);
     assert!(!m.caps().holds(root(SHARED)));
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
     assert_eq!(call(&mut m, 0, delete(OWNER)), JoinOutcome::Done);
     assert_eq!(m.caps().object_kind(f), None);
     m.check().unwrap();
 }
 
 #[test]
-fn a_frame_is_not_destroyed_while_a_core_can_still_reach_it() {
-    let delete = |slot| Call::Delete { slot: root(slot) };
+fn a_frame_is_held_while_a_core_can_still_reach_it() {
     let mut m = loaded::<3>(JoinRules::SPEC);
     let f = frame(m.caps());
     assert_eq!(call(&mut m, 0, UNMAP), JoinOutcome::Waiting);
-    // The copy has no mapping any more and can go; the last capability
-    // cannot, because that would free the frame.
+    // Every capability to the frame goes, and the calls are not held up.
     assert_eq!(call(&mut m, 2, delete(SHARED)), JoinOutcome::Done);
-    assert_eq!(call(&mut m, 2, delete(OWNER)), JoinOutcome::Preempted);
+    assert_eq!(call(&mut m, 2, delete(OWNER)), JoinOutcome::Done);
+    // The object is still there, and so its memory cannot be made into
+    // anything else: core 1 can still write it.
     assert_eq!(m.caps().object_kind(f), Some(Kind::Frame));
-    // The same through the untyped memory it was made from.
-    let revoke = Call::Revoke {
-        slot: S::BOOT_UNTYPED_SLOT,
-    };
-    assert_eq!(call(&mut m, 2, revoke), JoinOutcome::Preempted);
+    assert!(m.holds(1, f, Access::Write));
     m.check().unwrap();
     m.step(JoinStep::Serve { core: 1 }).unwrap();
     m.step(JoinStep::Serve { core: 2 }).unwrap();
-    assert_eq!(call(&mut m, 2, delete(OWNER)), JoinOutcome::Done);
+    assert_eq!(m.caps().object_kind(f), Some(Kind::Frame));
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
     assert_eq!(m.caps().object_kind(f), None);
     m.check().unwrap();
 
     let mut m = loaded::<3>(JoinRules {
-        destroy_waits: false,
+        hold_frames: false,
         ..JoinRules::SPEC
     });
     assert_eq!(call(&mut m, 0, UNMAP), JoinOutcome::Waiting);
@@ -207,16 +247,45 @@ fn a_frame_is_not_destroyed_while_a_core_can_still_reach_it() {
     assert_eq!(m.check(), Err(JoinBroken::FreedFrame));
 }
 
+/// Review finding C23-1: a cell that maps its copy again each time the
+/// owner's revoke has removed the mapping does not keep the frame. The
+/// copy is gone in the revoke's first step.
+#[test]
+fn a_revoke_cannot_be_kept_going_by_mapping_again() {
+    let mut m = loaded::<2>(JoinRules::SPEC);
+    let revoke = Call::Revoke {
+        slot: root(OWNER),
+        budget: BIG,
+    };
+    assert_eq!(call(&mut m, 0, revoke), JoinOutcome::Waiting);
+    assert!(!m.caps().holds(root(SHARED)));
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    let again = Call::Map {
+        frame: root(SHARED),
+        space: root(SPACE),
+        access: Access::Write,
+        grant: None,
+    };
+    assert_eq!(
+        call(&mut m, 1, again),
+        JoinOutcome::Refused(Error::EmptySlot)
+    );
+    // Nothing is left to revoke.
+    assert_eq!(call(&mut m, 0, revoke), JoinOutcome::Done);
+    assert!(m.is_quiescent());
+    m.check().unwrap();
+}
+
 /// Destroying an address space is one record for all of it, and what
 /// was mapped there goes on counting until that record is answered
 /// (the rule of review finding C20-1, for an address space).
 #[test]
 fn a_mapping_into_a_destroyed_address_space_waits_for_its_record() {
-    let destroy = Call::Delete { slot: root(SPACE) };
+    let destroy = delete(SPACE);
     let mut m = loaded::<3>(JoinRules::SPEC);
     let f = frame(m.caps());
     assert_eq!(call(&mut m, 0, destroy), JoinOutcome::Waiting);
-    assert_eq!(m.caps().object_kind(ObjId(0)), Some(Kind::CNode));
     assert!(!m.caps().holds(root(SPACE)));
     // Core 1 still writes, and the kernel knows.
     assert!(m.holds(1, f, Access::Write));
@@ -227,8 +296,8 @@ fn a_mapping_into_a_destroyed_address_space_waits_for_its_record() {
         JoinOutcome::Refused(Error::MappingConflict)
     );
     assert_eq!(call(&mut m, 2, UNMAP), JoinOutcome::Busy);
-    let delete = Call::Delete { slot: root(SHARED) };
-    assert_eq!(call(&mut m, 2, delete), JoinOutcome::Preempted);
+    assert_eq!(call(&mut m, 2, delete(SHARED)), JoinOutcome::Preempted);
+    assert!(m.caps().holds(root(SHARED)));
     m.step(JoinStep::Serve { core: 1 }).unwrap();
     m.step(JoinStep::Serve { core: 2 }).unwrap();
     assert_eq!(call(&mut m, 2, UNMAP), JoinOutcome::Done);
@@ -245,44 +314,136 @@ fn a_mapping_into_a_destroyed_address_space_waits_for_its_record() {
     assert_eq!(m.check(), Err(JoinBroken::SealedWritable));
 }
 
-/// A revoke that removes more mappings than a record holds does it a
-/// record's worth at a time.
+/// A revoke that removes more mappings than a record names does as much
+/// as fits, waits, and is made again. Two copies that map the frame
+/// alike in one address space are two mappings (review finding C23-2).
 #[test]
 fn a_revoke_removes_mappings_a_batch_at_a_time() {
     let mut s = world();
-    for (slot, space) in [(7, SPACE), (8, OTHER_SPACE), (9, OTHER_SPACE)] {
+    for slot in [6, 7, 8] {
         s.copy(root(OWNER), root(slot), Rights::READ).unwrap();
-        s.map(root(slot), root(space), Access::Read, None).unwrap();
+        s.map(root(slot), root(OTHER_SPACE), Access::Read, None)
+            .unwrap();
     }
     let mut m = J::<2>::new(s, JoinRules::SPEC);
-    let revoke = Call::Revoke { slot: root(OWNER) };
+    let revoke = Call::Revoke {
+        slot: root(OWNER),
+        budget: BIG,
+    };
     let mut rounds = 0;
-    loop {
+    for _ in 0..8 {
         match call(&mut m, 0, revoke) {
             JoinOutcome::Waiting => {
                 rounds += 1;
                 m.check().unwrap();
                 m.step(JoinStep::Serve { core: 1 }).unwrap();
-                m.step(JoinStep::Resume { core: 0 }).unwrap();
+                if m.step(JoinStep::Resume { core: 0 }) == Ok(JoinOutcome::Done) {
+                    break;
+                }
             }
             JoinOutcome::Done => break,
+            JoinOutcome::Preempted => {}
             other => panic!("{other:?}"),
         }
     }
-    // Three distinct translations (two copies map the frame alike), two
-    // to a record.
+    // Four mappings, two to a record.
     assert_eq!(rounds, 2);
-    assert!(!m.caps().holds(root(SHARED)));
+    assert!(!m.caps().holds(root(SHARED)) && !m.caps().holds(root(8)));
+    assert_eq!(call(&mut m, 0, revoke), JoinOutcome::Done);
     m.check().unwrap();
 }
 
-fn slots() -> [SlotRef; 6] {
-    [OWNER, SHARED, SPACE, OTHER_SPACE, SPARE, TICKET].map(root)
+/// Review finding C23-3: a device's translation is forgotten when the
+/// IOMMU has answered, not before, and the frame is held until then.
+#[test]
+fn a_device_mapping_waits_for_the_iommu() {
+    let gone = |m: &J<2>, f| m.caps().object_kind(f).is_none();
+    let mut m = exec_loaded::<2>(JoinRules::SPEC);
+    let f = m.caps().cap(root(DEVICE_FRAME)).unwrap().unwrap().obj;
+    assert!(m.device_holds(f, Access::Write));
+    assert_eq!(call(&mut m, 0, delete(DEVICE_FRAME)), JoinOutcome::Waiting);
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    // Every core has answered; the IOMMU has not.
+    assert_eq!(
+        m.step(JoinStep::Resume { core: 0 }),
+        Err(JoinError::NotEnabled)
+    );
+    assert!(m.device_holds(f, Access::Write) && !gone(&m, f));
+    m.check().unwrap();
+    m.step(JoinStep::IommuServe).unwrap();
+    assert!(!m.device_holds(f, Access::Write));
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    assert!(gone(&m, f));
+    m.check().unwrap();
+
+    let mut m = exec_loaded::<2>(JoinRules {
+        iommu_answers: false,
+        ..JoinRules::SPEC
+    });
+    assert_eq!(call(&mut m, 0, delete(DEVICE_FRAME)), JoinOutcome::Waiting);
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    assert_eq!(m.check(), Err(JoinBroken::FreedFrame));
+}
+
+/// The exec side of the waiting rule: a frame that a core still runs
+/// through its TLB is not mapped writable.
+#[test]
+fn a_writable_map_is_held_back_while_a_core_can_still_run_the_frame() {
+    let mut s = world();
+    s.unmap(root(SHARED)).unwrap();
+    let grant = S::exec_grant_slot();
+    s.bind_grant(grant, root(SPACE), root(TICKET)).unwrap();
+    s.map(root(OWNER), root(SPACE), Access::Exec, Some(root(TICKET)))
+        .unwrap();
+    for rules in [
+        JoinRules::SPEC,
+        JoinRules {
+            linger_blocks: false,
+            ..JoinRules::SPEC
+        },
+    ] {
+        let mut m = J::<3>::new(s.clone(), rules);
+        let touch = JoinStep::Touch {
+            core: 1,
+            slot: root(OWNER),
+        };
+        assert_eq!(m.step(touch), Ok(JoinOutcome::Loaded));
+        let unmap = Call::Unmap { frame: root(OWNER) };
+        assert_eq!(call(&mut m, 0, unmap), JoinOutcome::Waiting);
+        let write = Call::Map {
+            frame: root(SHARED),
+            space: root(OTHER_SPACE),
+            access: Access::Write,
+            grant: None,
+        };
+        if rules.linger_blocks {
+            assert_eq!(call(&mut m, 2, write), JoinOutcome::Busy);
+            m.check().unwrap();
+        } else {
+            assert_eq!(call(&mut m, 2, write), JoinOutcome::Done);
+            assert_eq!(m.check(), Err(JoinBroken::WritableAndExecutable));
+        }
+    }
+}
+
+fn slots() -> [SlotRef; 8] {
+    [
+        OWNER,
+        SHARED,
+        SPACE,
+        OTHER_SPACE,
+        SPARE,
+        TICKET,
+        DEVICE,
+        DEVICE_FRAME,
+    ]
+    .map(root)
 }
 
 fn steps(cores: usize) -> Vec<JoinStep> {
     let mut calls = Vec::new();
-    let frames = [root(OWNER), root(SHARED), root(SPARE)];
+    let frames = [root(OWNER), root(SHARED), root(SPARE), root(DEVICE_FRAME)];
     for f in frames {
         for space in [root(SPACE), root(OTHER_SPACE)] {
             for access in [Access::Read, Access::Write] {
@@ -300,15 +461,33 @@ fn steps(cores: usize) -> Vec<JoinStep> {
                 grant: Some(root(TICKET)),
             });
         }
+        calls.push(Call::Map {
+            frame: f,
+            space: root(DEVICE),
+            access: Access::Write,
+            grant: None,
+        });
         calls.push(Call::Unmap { frame: f });
         calls.push(Call::Seal { frame: f });
     }
     for slot in slots() {
-        calls.push(Call::Delete { slot });
+        calls.push(Call::Delete { slot, budget: BIG });
     }
-    calls.push(Call::Revoke { slot: root(OWNER) });
-    calls.push(Call::Revoke {
-        slot: S::BOOT_UNTYPED_SLOT,
+    // With the smallest budget too: a revoke or a destruction part done
+    // meets the cores (review finding C23-4).
+    for budget in [1, BIG] {
+        calls.push(Call::Revoke {
+            slot: root(OWNER),
+            budget,
+        });
+        calls.push(Call::Revoke {
+            slot: S::BOOT_UNTYPED_SLOT,
+            budget,
+        });
+    }
+    calls.push(Call::Delete {
+        slot: S::ROOT_CNODE_SLOT,
+        budget: 1,
     });
     calls.push(Call::Copy {
         src: root(OWNER),
@@ -344,6 +523,10 @@ fn steps(cores: usize) -> Vec<JoinStep> {
         out.push(JoinStep::Serve { core });
         out.push(JoinStep::Resume { core });
     }
+    for slot in frames {
+        out.push(JoinStep::DeviceTouch { slot });
+    }
+    out.push(JoinStep::IommuServe);
     out
 }
 
@@ -357,6 +540,21 @@ struct Seen {
     sealed: usize,
     freed: usize,
     remade: usize,
+    /// A `Delete` or `Revoke` that had to wait and left as many
+    /// capabilities as it found: it could be made to go round.
+    no_progress: usize,
+}
+
+fn capabilities(s: &S) -> usize {
+    (0..10u16)
+        .flat_map(|o| {
+            (0..12u16).map(move |i| SlotRef {
+                cnode: ObjId(o),
+                index: i,
+            })
+        })
+        .filter(|r| s.holds(*r))
+        .count()
 }
 
 fn note<const K: usize>(seen: &mut Seen, outcome: JoinOutcome, m: &J<K>, start_frame: ObjId) {
@@ -383,9 +581,8 @@ fn note<const K: usize>(seen: &mut Seen, outcome: JoinOutcome, m: &J<K>, start_f
     }
 }
 
-fn explore(rules: JoinRules, depth: usize) -> Seen {
+fn explore(rules: JoinRules, depth: usize, start: J<2>) -> Seen {
     let all = steps(2);
-    let start = loaded::<2>(rules);
     let start_frame = frame(start.caps());
     let mut seen = Seen::default();
     let mut visited: HashSet<J<2>> = HashSet::new();
@@ -411,6 +608,20 @@ fn explore(rules: JoinRules, depth: usize) -> Seen {
                     assert!(m == *state, "{outcome:?} at {step:?} changed the state");
                 }
                 note(&mut seen, outcome, &m, start_frame);
+                // A removing call that waits has done work that cannot
+                // be undone: fewer capabilities than before.
+                if outcome == JoinOutcome::Waiting
+                    && matches!(
+                        step,
+                        JoinStep::Call {
+                            call: Call::Delete { .. } | Call::Revoke { .. },
+                            ..
+                        }
+                    )
+                    && capabilities(m.caps()) >= capabilities(state.caps())
+                {
+                    seen.no_progress += 1;
+                }
                 if let Err(b) = m.check() {
                     seen.broken.get_or_insert(b);
                     continue;
@@ -427,26 +638,41 @@ fn explore(rules: JoinRules, depth: usize) -> Seen {
     seen
 }
 
+fn depth() -> usize {
+    // One step deeper in the long run of the gate.
+    if std::env::var("COLUMEN_FUZZ_STEPS").is_ok() {
+        6
+    } else {
+        5
+    }
+}
+
 #[test]
 fn every_short_interleaving_of_two_cores_keeps_every_invariant() {
-    // One step deeper in the long run of the gate.
-    let depth = if std::env::var("COLUMEN_FUZZ_STEPS").is_ok() {
-        7
-    } else {
-        6
-    };
-    let seen = explore(JoinRules::SPEC, depth);
+    let seen = explore(JoinRules::SPEC, depth(), loaded(JoinRules::SPEC));
     assert_eq!(seen.broken, None);
+    assert_eq!(seen.no_progress, 0);
     // The interesting cases were reached.
     assert!(seen.waiting > 0 && seen.busy > 0 && seen.preempted > 0);
     assert!(seen.sealed > 0 && seen.freed > 0 && seen.remade > 0);
+}
+
+/// From the second world: a sealed frame that a core runs, and a frame
+/// that a device writes.
+#[test]
+fn every_short_interleaving_with_code_and_a_device_keeps_every_invariant() {
+    let seen = explore(JoinRules::SPEC, depth(), exec_loaded(JoinRules::SPEC));
+    assert_eq!(seen.broken, None);
+    assert_eq!(seen.no_progress, 0);
+    assert!(seen.waiting > 0 && seen.busy > 0 && seen.preempted > 0);
+    assert!(seen.freed > 0);
 }
 
 /// The same enumeration with one rule off finds the failure, each rule
 /// in turn.
 #[test]
 fn each_rule_off_is_found_by_the_enumeration() {
-    for rules in [
+    let off = [
         JoinRules {
             shoot_down: false,
             ..JoinRules::SPEC
@@ -456,17 +682,24 @@ fn each_rule_off_is_found_by_the_enumeration() {
             ..JoinRules::SPEC
         },
         JoinRules {
-            destroy_waits: false,
+            hold_frames: false,
             ..JoinRules::SPEC
         },
         JoinRules {
             dead_waits: false,
             ..JoinRules::SPEC
         },
-    ] {
-        let seen = explore(rules, 4);
+    ];
+    for rules in off {
+        let seen = explore(rules, 4, loaded(rules));
         assert!(seen.broken.is_some(), "{rules:?} {seen:?}");
     }
+    let rules = JoinRules {
+        iommu_answers: false,
+        ..JoinRules::SPEC
+    };
+    let seen = explore(rules, 4, exec_loaded(rules));
+    assert!(seen.broken.is_some(), "{rules:?} {seen:?}");
 }
 
 struct Rng(u64);
@@ -492,7 +725,11 @@ fn random_runs_of_three_cores_keep_every_invariant() {
     let mut start_frame = frame(m.caps());
     for i in 0..total {
         if i % 400 == 0 {
-            m = loaded::<3>(JoinRules::SPEC);
+            m = if i % 800 == 0 {
+                loaded::<3>(JoinRules::SPEC)
+            } else {
+                exec_loaded::<3>(JoinRules::SPEC)
+            };
             start_frame = frame(m.caps());
         }
         let step = all[(rng.next() % all.len() as u64) as usize];

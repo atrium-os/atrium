@@ -176,7 +176,9 @@ normative statement of them; the kernel is checked against it
   memory before it is reused, and with large frames it could no longer be assumed
   to be a 4 KiB step).
 - **`Delete`** removes one capability. Copies made from it pass to its parent, in one
-  step. If it was the last capability to its object, the object is destroyed.
+  step. If it was the last capability to its object, the object is destroyed. One
+  exception: a frame that an unanswered invalidation still names (§5.5) stays, with
+  no capability, until that invalidation has been answered, and is destroyed then.
 - **An untyped capability takes with it what was made through it.** Deleting an untyped
   capability that could make objects deletes its descendants, as a revoke does. So an
   object always hangs under a capability to the untyped object it was made from, and
@@ -900,28 +902,44 @@ capability model's own operations (`Retype`, `Copy`, `Move`, `Delete`, `Revoke`,
 TLB. One locked section is one step; how the lock is taken is the lock model's
 subject. The rules above become rules about real operations:
 
-- A call that would remove mappings removes them first and nothing else, a record's
-  worth at a time, and waits for the other cores. `Unmap` is then complete; every
-  other call returns `Preempted` and is made again. So a `Delete` or `Revoke` never
-  destroys an object in the same step in which its mapping leaves the tables.
-- A frame object is not destroyed while a record names it: the call returns
-  `Preempted`. Memory is therefore never handed out again while a core can reach it.
+- **A call that removes mappings does its work on the capabilities in the same
+  locked section**, takes the mappings out of the tables, leaves a record naming
+  them, and waits for the answers. The capabilities are gone at once. A first
+  version only unmapped and had the call made again after the wait; a cell that
+  mapped its copy again each time could keep an owner's `Revoke` going for ever
+  (review finding C23-1, the same failure as C1-1).
+- **A frame named by a record is held.** The frame object, and so its memory,
+  stays until the record is retired, even when its last capability has been deleted
+  meanwhile; it is released when the record goes. No call is refused or delayed for
+  it. Memory is therefore never handed out again while a core or a device can
+  reach it, and an untyped object's memory is not reused while a frame made from it
+  is held, since the frame still counts as its child.
+- **A record names a bounded number of mappings.** A `Delete` or `Revoke` that
+  would remove more does as many of its steps as fit, waits, returns `Preempted`,
+  and is made again; what it has done stays done.
 - `Seal` and a writable or executable `Map` return `Busy` while a record names a
   removed mapping of the frame that would have ruled them out.
-- Destroying an address space is one record for the whole of it, and a mapping into
-  a destroyed address space is not let go of (`Busy` from `Unmap`, `Preempted` from
-  a deletion) while that record is unanswered.
+- Destroying an address space or a DMA domain is one record for the whole of it,
+  and a mapping into a destroyed one is not let go of (`Busy` from `Unmap`,
+  `Preempted` from a deletion) while that record is unanswered.
+- **The IOMMU is a party.** A record that names a device mapping or a destroyed
+  DMA domain also waits for the IOMMU to complete its invalidation.
 
 Checked in every state: the capability model's invariants; every translation a core
-holds is a live mapping or named by a record still waiting for that core; no core
-holds a translation to a frame object that no longer exists; no sealed frame is
-writable through a TLB; no frame is writable in one place and executable in another.
-Every sequence of six steps of two cores from a prepared world is enumerated (seven
-in the long run, about 430,000 states), and three cores run long random sequences.
-With any one of the four rules off, both the step-by-step test of that rule and the
-enumeration find the failure. Not in the join yet: addresses, translation tables as
-installed objects (the lock model has them abstractly), the IOMMU as a party,
-preemption inside a revoke, and the remaining points of the list at the end of the
+or the IOMMU holds is a live mapping or named by a record still waiting for that
+party; nobody holds a translation to a frame object that no longer exists; no
+sealed frame is writable through a translation; no frame is writable in one place
+and executable in another; each frame is held exactly once for each record entry
+that names it. A mapping is told from another by the capability it was made
+through, which stands for its address. Every sequence of five steps of two cores
+and the IOMMU is enumerated from two prepared worlds (a shared writable frame; a
+sealed frame that is run, with a frame a device writes), six in the long run, with
+`Delete` and `Revoke` at the smallest budget as well as a full one; three cores run
+long random sequences. A removing call that waits always leaves fewer capabilities
+than it found, so it cannot be made to go round. With any one of the five rules off,
+a step-by-step test of that rule and the enumeration find the failure. Not in the
+join yet: addresses as such, translation tables as installed objects (the lock model
+has them abstractly), and the remaining points of the list at the end of the
 findings register.
 
 Not covered yet, and open: telling only the cores that can hold the translation

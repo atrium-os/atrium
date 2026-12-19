@@ -478,3 +478,16 @@ address space counts until that record is answered); item 4 (a revoke removes
 mappings a record's worth at a time). Open: items 1, 5 to 9, the DMA side of item
 2, and preemption inside a revoke (the join gives `Delete` and `Revoke` a budget
 that always finishes).
+
+## From the review of change set 23 (fae557a..3476a55, the first part of the join), 2026-12-19
+
+Report in project files `reviews/columen/2026-12-19-cs23-review.md`, with the probe
+`cs23-probe-revoke-starve.rs`. One High. Fixed in change set 24.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C23-1 | **high** | "a call that would remove mappings removes them first, and nothing else" left no trace of a revoke: the capabilities stayed usable, so a cell that mapped again after each round kept the owner's `Revoke` from ever completing (C1-1 again) | **fixed** (spec §5.5, §3.3; `joined.rs`): the call does its work on the capabilities in the same locked section; the frame object is held (`Obj.held`, `hold`/`let_go` in the capability model) until the record is retired and released then. Tests `a_revoke_cannot_be_kept_going_by_mapping_again`, `a_frame_is_held_while_a_core_can_still_reach_it`; in the enumeration a `Delete` or `Revoke` that waits always leaves fewer capabilities (`no_progress` is 0) |
+| C23-2 | med | two capabilities mapping one frame alike in one address space looked like one mapping, so removing one sent no request | **fixed**: a translation carries the birth stamp of the capability it was made through |
+| C23-3 | med | device mappings were instant | **fixed**: the IOMMU is a party with its own cache; a record naming a device mapping or a destroyed DMA domain waits for it (`a_device_mapping_waits_for_the_iommu`; the rule off is caught) |
+| C23-4 | low | only full budgets | **fixed**: `Delete` and `Revoke` carry a budget, enumerated at 1 and full; a call that would remove more mappings than a record names is cut to the steps that fit |
+| C23-5 | low | one prepared world | **fixed**: a second world with a sealed, endorsed frame that is run and a frame a device writes |

@@ -324,6 +324,13 @@ pub(crate) struct Obj {
     pub(crate) children: u32,
     /// Untyped only: bytes handed out, measured from `base`.
     pub(crate) watermark: u64,
+    /// Frame only: invalidation records that name the frame and have not
+    /// been answered by every core (and the IOMMU). While it is not zero
+    /// some party may still reach the frame through a translation the
+    /// kernel has taken out of the tables, so the object stays, and its
+    /// memory with it, even when no capability names it any more. Always
+    /// zero in the capability model on its own; the joined model counts.
+    pub(crate) held: u32,
     /// Number of slots naming this object whose revoke is in progress.
     /// While it is non-zero nothing can be derived from the object or from
     /// anything made from its memory.
@@ -381,6 +388,7 @@ impl Obj {
         caps: 0,
         children: 0,
         watermark: 0,
+        held: 0,
         revokes: 0,
         dying: false,
         scan: 0,

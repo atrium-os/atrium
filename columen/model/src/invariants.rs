@@ -361,7 +361,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 }
                 continue;
             };
-            if o.caps == 0 && !o.dying && !(kind == Kind::Untyped && o.children > 0) {
+            let held = kind == Kind::Frame && o.held > 0;
+            if o.caps == 0 && !o.dying && !held && !(kind == Kind::Untyped && o.children > 0) {
+                return Err(Violation::Unreachable(id));
+            }
+            if kind != Kind::Frame && o.held != 0 {
                 return Err(Violation::Unreachable(id));
             }
             if kind != Kind::Untyped && (o.children != 0 || o.watermark != 0) {

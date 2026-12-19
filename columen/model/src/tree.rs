@@ -267,9 +267,32 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.vacate(node)?;
         let o = self.obj_mut(cap.obj)?;
         o.caps = o.caps.checked_sub(1).ok_or(Error::Internal)?;
-        // An untyped object with live objects in it stays until they go.
-        if o.caps == 0 && o.children == 0 {
+        // An untyped object with live objects in it stays until they go,
+        // and a frame some core may still reach until it has been told.
+        if o.caps == 0 && o.children == 0 && o.held == 0 {
             self.release(cap.obj)?;
+        }
+        Ok(())
+    }
+
+    /// An invalidation record now names the frame: keep the object, and
+    /// its memory, until the record is retired.
+    pub(crate) fn hold(&mut self, frame: ObjId) -> Result<(), Error> {
+        let o = self.obj_mut(frame)?;
+        if o.kind != Some(Kind::Frame) {
+            return Err(Error::Internal);
+        }
+        o.held = o.held.checked_add(1).ok_or(Error::Internal)?;
+        Ok(())
+    }
+
+    /// A record that named the frame has been retired. If it was the last
+    /// and no capability names the frame, the object goes now.
+    pub(crate) fn let_go(&mut self, frame: ObjId) -> Result<(), Error> {
+        let o = self.obj_mut(frame)?;
+        o.held = o.held.checked_sub(1).ok_or(Error::Internal)?;
+        if o.held == 0 && o.caps == 0 {
+            self.release(frame)?;
         }
         Ok(())
     }

@@ -197,5 +197,5 @@ sweeps list their crates explicitly and do not include Columen.
 | scheduling | kernel §8 | not started | | | | | | | |
 | boot on Vaahana (M1) | kernel §14 | n/a | | | | | not started | not started | |
 
-**Next, in order:** the review of the first part of the join (change set 23, `joined.rs`); the rest of the join (the list is at the end of the findings register: tables as installed objects, the IOMMU, preemption inside a revoke); `columen-core`'s capability
+**Next, in order:** the review of the reworked join (change set 24, `joined.rs`); the rest of the join (the list is at the end of the findings register: tables as installed objects, the IOMMU, preemption inside a revoke); `columen-core`'s capability
 space with the lockstep fuzzer; then the first boot on Vaahana.
