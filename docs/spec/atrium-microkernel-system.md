@@ -315,8 +315,8 @@ measure exactly this.
   is useful to sysfil either way.
 - **Not provided:** kernel modules, `mount` from inside a jail, `jail_set` from apps
   (only the supervisor makes jails, as only `jaild` does today), procfs, arbitrary
-  `/dev` nodes, the Linux ABI. `ptrace` is limited to a debugger cell that was given the
-  debug right on the target.
+  `/dev` nodes, the Linux ABI. `ptrace` is limited to a debugger cell that was given an
+  owner's capability to the target's threads.
 - **Atrium's own daemons run this way first.** About 355 crates target FreeBSD today.
   At M6 and M7 they run as FreeBSD programs on the library, unchanged. A native Rust
   runtime with no FreeBSD layer is written only for the root task, memory manager,

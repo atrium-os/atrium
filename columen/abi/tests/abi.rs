@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use columen_abi::{
-    status, Access, Error, Fault, MessageInfo, Method, ObjectType, Rights, Trap, MAX_MESSAGE_CAPS,
-    MAX_MESSAGE_WORDS, REGISTER_WORDS,
+    status, Access, Error, Fault, MessageInfo, Method, ObjectType, Rights, Trap, MAX_MESSAGE_WORDS,
+    MAX_TRANSFER_CAPS, REGISTER_WORDS,
 };
 
 /// Every value has its own number, decodes back to itself, and every
@@ -94,13 +94,42 @@ fn a_method_number_holds_its_object_type() {
 #[test]
 fn object_types_split_into_made_and_control() {
     let control: Vec<_> = ObjectType::ALL.iter().filter(|t| t.is_control()).collect();
-    assert_eq!(control.len(), 5);
-    assert_eq!(ObjectType::ALL.len(), 16);
+    assert_eq!(control.len(), 6);
+    assert_eq!(ObjectType::ALL.len(), 17);
+    // Nothing that stands for hardware or for authority is made from
+    // memory alone (review findings C4-1, C14-1). The match has no
+    // wildcard: a new object type must be put on one side here.
     for t in ObjectType::ALL {
+        let memory_only = match t {
+            ObjectType::Untyped
+            | ObjectType::Frame
+            | ObjectType::AddressSpace
+            | ObjectType::Thread
+            | ObjectType::SchedContext
+            | ObjectType::Endpoint
+            | ObjectType::Notification
+            | ObjectType::Reply
+            | ObjectType::CNode => true,
+            // An interrupt line, an IOMMU context.
+            ObjectType::IrqHandler | ObjectType::DmaDomain => false,
+            ObjectType::Core
+            | ObjectType::Platform
+            | ObjectType::Update
+            | ObjectType::ExecGrant
+            | ObjectType::IommuControl
+            | ObjectType::IrqControl => false,
+        };
+        assert_eq!(t.retypable(), memory_only, "{t:?}");
         assert!(!(t.is_control() && t.retypable()));
     }
-    assert!(!ObjectType::DmaDomain.retypable());
-    assert!(ObjectType::Frame.retypable());
+    // Each hardware object has exactly one maker, on a control object.
+    for (made, maker) in [
+        (ObjectType::DmaDomain, Method::IommuControlMakeDomain),
+        (ObjectType::IrqHandler, Method::IrqControlIssueHandler),
+    ] {
+        assert!(!made.retypable() && !made.is_control());
+        assert!(maker.object().is_control());
+    }
 }
 
 #[test]
@@ -132,7 +161,7 @@ fn a_message_header_decodes_strictly() {
                 let made = MessageInfo::new(label, words, caps);
                 assert_eq!(
                     made.is_some(),
-                    words <= MAX_MESSAGE_WORDS && caps <= MAX_MESSAGE_CAPS
+                    words <= MAX_MESSAGE_WORDS && caps <= MAX_TRANSFER_CAPS
                 );
                 if let Some(info) = made {
                     assert_eq!(MessageInfo::from_raw(info.raw()), Some(info));
@@ -165,7 +194,7 @@ fn a_status_word_is_success_or_one_error() {
     for e in Error::ALL {
         assert_eq!(status(u64::from(e.raw())), Some(Err(*e)));
     }
-    assert_eq!(status(22), None);
+    assert_eq!(status(32), None);
     assert_eq!(status(0x1_0001), None);
     assert_eq!(status(u64::MAX), None);
     let retryable: Vec<_> = Error::ALL.iter().filter(|e| e.retryable()).collect();
@@ -355,7 +384,7 @@ fn the_object_types_are_the_specs_object_types() {
     for row in &table {
         let name = row[0].trim_matches('*').to_string();
         if name == "Control objects" {
-            listed.extend(ticked(&row[1]).into_iter().take(5));
+            listed.extend(ticked(&row[1]));
         } else {
             listed.push(name);
         }
@@ -374,11 +403,70 @@ fn the_object_types_are_the_specs_object_types() {
 
 #[test]
 fn the_faults_are_the_specs_faults() {
-    let text = section(&spec(), "### 4.3 Faults are messages").replace('\n', " ");
-    for f in Fault::ALL {
-        match f {
-            Fault::Timeout => assert!(text.contains("timeout endpoint")),
-            other => assert!(text.contains(other.name()), "{other:?}"),
+    let spec = spec();
+    let listed: Vec<String> = rows(section(&spec, "### 4.3 Faults are messages"))
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect();
+    let ours: Vec<String> = Fault::ALL.iter().map(|f| f.name().to_string()).collect();
+    let (a, b): (BTreeSet<_>, BTreeSet<_>) = (
+        listed.iter().cloned().collect(),
+        ours.iter().cloned().collect(),
+    );
+    assert_eq!(a, b);
+    assert_eq!(listed.len(), ours.len());
+}
+
+/// The prose, not only the tables: in the sections that define objects,
+/// calls, kernel entry and IPC, every capitalised word in backticks is
+/// something this crate defines, or is on the short list of other things
+/// the text mentions. A method named in a sentence but missing from the
+/// table (review finding C14-2) fails here.
+#[test]
+fn the_specs_prose_names_only_what_exists() {
+    let spec = spec();
+    let start = spec.find("## 3. Objects and capabilities").unwrap();
+    let end = spec.find("## 7. Devices").unwrap();
+    let mut known: HashSet<String> = HashSet::new();
+    for t in Trap::ALL {
+        known.insert(t.name().into());
+    }
+    for t in ObjectType::ALL {
+        known.insert(t.name().into());
+    }
+    for e in Error::ALL {
+        known.insert(e.name().into());
+    }
+    for m in Method::ALL {
+        known.insert(m.name().into());
+        known.insert(format!("{}.{}", m.object().name(), m.name()));
+    }
+    // Not ABI items: CPU instructions, a state of a frame, and names of
+    // things the text says do not exist.
+    for other in [
+        "SVC",
+        "SYSCALL",
+        "IRET",
+        "UMWAIT",
+        "WFE",
+        "WFET",
+        "AWAIT.USER",
+        "AWAIT.L1",
+        "E0PD",
+        "Sealed",
+        "CallAsync",
+    ] {
+        known.insert(other.into());
+    }
+    let mut unknown = BTreeSet::new();
+    for word in ticked(&spec[start..end]) {
+        let shaped = word.split('.').all(|part| {
+            part.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && part.chars().all(|c| c.is_ascii_alphanumeric())
+        });
+        if shaped && !known.contains(&word) {
+            unknown.insert(word);
         }
     }
+    assert!(unknown.is_empty(), "the spec names {unknown:?}");
 }

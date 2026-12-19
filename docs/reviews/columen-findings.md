@@ -327,3 +327,17 @@ the sequence-number abstraction and the drain argument were attacked and held.
 | C12-2 | low | a record names one page; range unmap, CNode delete, address-space destroy and revoke need records for sets | **open**, in §5.5's list, to decide before `columen-core` |
 | C12-3 | low | waiters read the sequence number and flags without the lock | **documented** (rule 6): one word, or a sequence lock |
 | C12-4 | low | `reusable()` has no caller; the watermark reset is not modelled | **open**, in §5.5's list, for the join |
+
+## From the review of change set 14 (b5ae87c..1721ca4, `columen-abi`), 2026-12-19
+
+Reviewer's full text: project files `reviews/columen/2026-12-19-cs14-review.md`. One
+High, three Medium. (Change set 13 was reviewed by message: C12-1 confirmed fixed, no
+findings; its note on `Busy` is in the ABI's text.)
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C14-1 | high | an IRQHandler was an ordinary object type, so any cell holding untyped memory could `Retype` a handler for any interrupt line or vector and take or starve another driver's interrupts: C4-1 again, for interrupts | **fixed in the ABI and spec** (§3.2, §4.2): a sixth control object `IrqControl`, made at boot, with `IssueHandler`; `Retype` refuses IRQHandler. `ObjectType::retypable` is now a written-out list of the nine types that are nothing but memory, and a test with no wildcard puts every type on one side. Device memory reaches the root task as device untyped from which only frames can be made. **Still open:** C5-3 (`Attach` needs a device-function capability). Lesson, a second time: the question "who can make one of these" was asked of the two objects the model has and not of the list |
+| C14-2 | med | the spec check read only tables: §6.2 named an `Unbind` no table had; `ReadRegisters` cited a debug right that does not exist; the fault check ran one way and the object-type check stopped at five | **fixed**: `SchedContext.Unbind` added; the register methods need the owner's right on the Thread (there is no debug right; this is my decision and open to challenge); the fault list is a table in §4.3 compared both ways; and a new test requires every capitalised word in backticks in §3 to §6 to be a crate item or on a short written list |
+| C14-3 | med | one limit mixed capabilities transferred over IPC with capability arguments; the word limit had no basis | **fixed** (§4.2 "Arguments"): capability arguments are slot indices in message words; the header's count is for transfer only (`MAX_TRANSFER_CAPS` 3); 240 words, sized by `MapBatch`, provisional until M3 |
+| C14-4 | med | two ways to map executable (`Frame.Map` with exec access, `AddressSpace.MapExec`) and an unmap by address that contradicts "a mapping is recorded in its capability" | **fixed**: `MapExec` and `UnmapExec` removed; one `Frame.Map` and one `Frame.Unmap`, as in the model |
+| C14-5 | low | missing error codes and fault kinds | **fixed**: ten errors added (`PeerGone`, `ReplyUsed`, `PartialTransfer`, `NotConfigured`, `AlreadyBound`, `AboveCeiling`, `Cancelled`, `Unsupported`, `TooLate`, `BadImage`) and five faults (breakpoint, arithmetic, protection, floating point, other); the kernel's own inconsistency has no code, it stops the kernel. These have no model behind them yet and will move when threads, IPC and update are modelled |

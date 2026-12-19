@@ -90,7 +90,7 @@ later port.
 | object | what it is | notes |
 |---|---|---|
 | **Untyped** | a power-of-two range of physical memory | the only source of kernel objects (`Retype`) |
-| **Frame** | a page or large page | mappable; device frames are uncached and cannot be retyped. **Sealed** is a state of a frame, not a type of its own (§3.6) |
+| **Frame** | a page or large page | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as device untyped memory, from which `Retype` makes frames and nothing else. **Sealed** is a state of a frame, not a type of its own (§3.6) |
 | **AddressSpace** | a page-table root with an ASID/PCID | page-table pages come from the owner's untyped |
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode, priority | no kernel stack |
 | **SchedContext** | a CPU budget, period and core | a thread runs only while it has one |
@@ -98,9 +98,9 @@ later port.
 | **Notification** | a 64-bit word of event bits with a queue of waiting threads | IRQs, doorbells, thread parking |
 | **Reply** | the right to answer one call | **made by the server** from its own memory and passed to `Recv`; holds the caller while the call is in progress |
 | **CNode** | a table of capability slots | the kernel's only naming structure |
-| **IRQHandler** | one interrupt line or MSI vector | bound to a notification |
+| **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, for a line or vector its caller names, from the caller's untyped memory. Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
-| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
+| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
 
 ### 3.3 Deletion and revocation
 
@@ -397,12 +397,13 @@ Every blocking trap takes a timeout.
 |---|---|
 | Untyped | `Retype` |
 | CNode | `Copy`, `CopyOwner`, `Mint`, `Move`, `Delete`, `Revoke` |
-| Frame | `Map`, `Unmap`, `Seal` |
+| Frame | `Map` (into an address space: readable, writable, or executable with a ticket for the frame or an `ExecGrant` bound to that address space), `Unmap` (the mapping made through this capability, whatever its access), `Seal` |
 | ExecGrant | `Bind` (makes a capability bound to one address space), `Endorse` (makes an exec ticket for one sealed frame) |
 | IommuControl | `MakeDomain` (a DMADomain from untyped memory) |
-| AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable`, `MapBatch` (many frames in one call, for the pager), `MapExec`/`UnmapExec` (a frame with a ticket for it, or with an `ExecGrant` bound to this address space), `Flush` |
-| Thread | `Configure`, `SetSpace`, `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (debug right) |
-| SchedContext | `Configure`, `Consumed`, `YieldTo` |
+| IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
+| AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable`, `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
+| Thread | `Configure`, `SetSpace`, `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability; there is no separate debug right) |
+| SchedContext | `Configure`, `Consumed`, `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
 | DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach` |
 | Core | `SetOnline`, `SetIdleLimit`, `SetPerf`, `ReadCounters` |
@@ -415,7 +416,19 @@ message header; its tests compare this table, the traps of §4.1, the object typ
 §3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.
 The ABI is a draft (version 0) until the first boot milestone. Two errors are
 retryable: `Preempted` (a long operation's step budget ran out; the same call
-continues it) and `Busy` (§5.5). Charter R2's "about 16 system
+continues it) and `Busy` (§5.5).
+
+**Arguments.** A method's capability arguments are slot indices in the caller's CNode,
+carried in message words, as in seL4; the kernel looks each one up. The message
+header's capability count is only for capabilities *transferred* through an endpoint
+(at most 3 per message). A message has at most 240 words after the header: the first
+six in registers, the rest in the thread's IPC buffer, one 4 KiB frame. The limit is
+sized by `MapBatch`, 120 entries of two words, and is provisional until the pager is
+measured at M3. **There is one way to map a frame and one to unmap it**
+(`Frame.Map`, `Frame.Unmap`), because a mapping is recorded in the capability it was
+made through (§3.6); an unmap by address would have nothing to find it by (review
+finding C14-4). The kernel's own inconsistency is never an error code: it stops the
+kernel (§11). Charter R2's "about 16 system
 calls" was wrong by a factor of three and is amended (§19): the rule is a **fixed,
 enumerated ABI in which every operation has a model, a proof obligation and a fuzzer
 description, and additions need a written case**.
@@ -428,10 +441,25 @@ no fault endpoint is suspended and stays so until whoever holds its Thread capab
 acts. A fault inside the handler of last resort (the root task) stops the system with a
 crash record, since nothing is left to decide.
 
-A page fault, undefined instruction, alignment fault, CFI violation, tag mismatch or
-unknown trap number or a trap from outside the trap page becomes a message on the thread's **fault endpoint**. A budget that
-runs out while a thread is serving someone else's call becomes a message on its **timeout
-endpoint** (§6.2). The kernel never kills anything by policy.
+Each of these becomes a message, on the thread's **fault endpoint** unless noted:
+
+| fault | when |
+|---|---|
+| page fault | an access the address space does not allow |
+| undefined instruction | an instruction the CPU does not know |
+| alignment fault | a misaligned access |
+| CFI violation | a control-flow integrity check failed |
+| tag mismatch | a memory tag did not match |
+| unknown trap number | a trap number that names no trap |
+| trap from outside the trap page | a trap instruction elsewhere (§5.2), unless trap dispatch is on |
+| breakpoint | a breakpoint, watchpoint or single step |
+| arithmetic fault | a division by zero or overflow trap |
+| protection fault | a privileged or malformed instruction, or a bad segment or system-register access |
+| floating-point fault | an unmasked floating-point or SIMD exception |
+| other architecture fault | anything else the CPU raises; the message carries the raw cause |
+| timeout | the budget ran out while the thread was serving someone else's call; sent to its **timeout endpoint** (§6.2) |
+
+The kernel never kills anything by policy.
 
 ## 5. Entering and leaving the kernel
 
@@ -813,7 +841,7 @@ fault injection (§7); AI audit and the adversarial reviewer on every change.
   read a consistent read-only snapshot of a running system.
 - **If the kernel stops**, a minimal handler saves registers and the event rings to
   memory that survives a warm reset; the next boot collects a crash bundle.
-- **Debugging cells:** attach with the debug right (registers, hardware breakpoints and
+- **Debugging cells:** attach with an owner's capability to the cell's threads (registers, hardware breakpoints and
   watchpoints, single step); a GDB remote stub runs in the debugger cell.
 - **Replaying a cell** works only for what arrives through the kernel. Ring contents
   change without the kernel seeing them, so a cell is replayable only when run in a debug

@@ -27,13 +27,16 @@ pub const ABI_VERSION: u32 = 0;
 /// never touches the IPC buffer.
 pub const REGISTER_WORDS: u8 = 6;
 
-/// The most message words a message can have; the rest of a message
-/// longer than [`REGISTER_WORDS`] is in the thread's IPC buffer.
-/// Provisional until the IPC model exists.
-pub const MAX_MESSAGE_WORDS: u8 = 64;
+/// The most message words a message can have after the header; those
+/// past [`REGISTER_WORDS`] are in the thread's IPC buffer, one 4 KiB
+/// frame. Sized by `MapBatch` (120 entries of two words); provisional
+/// until the pager is measured.
+pub const MAX_MESSAGE_WORDS: u8 = 240;
 
-/// The most capabilities a message can carry besides the one invoked.
-pub const MAX_MESSAGE_CAPS: u8 = 3;
+/// The most capabilities one message can *transfer* through an endpoint.
+/// A method's capability arguments are not counted here: they are slot
+/// indices in message words, which the kernel looks up (spec §4.2).
+pub const MAX_TRANSFER_CAPS: u8 = 3;
 
 const _: () = assert!(REGISTER_WORDS <= MAX_MESSAGE_WORDS);
 
@@ -117,7 +120,7 @@ impl Trap {
 
 numbered! {
     /// The kinds of object (spec §3.2): eleven made from untyped memory,
-    /// and five control objects that the kernel makes at boot and `Retype`
+    /// and six control objects that the kernel makes at boot and `Retype`
     /// never does.
     pub enum ObjectType: u8 {
         /// A power-of-two range of physical memory.
@@ -152,6 +155,8 @@ numbered! {
         ExecGrant = 35, "ExecGrant";
         /// Control object: the right to make DMA domains.
         IommuControl = 36, "IommuControl";
+        /// Control object: the right to issue interrupt handlers.
+        IrqControl = 37, "IrqControl";
     }
 }
 
@@ -163,12 +168,29 @@ impl ObjectType {
         self.raw() >= 32
     }
 
-    /// Whether `Retype` can make one directly from untyped memory. A
-    /// DMA domain is made from untyped memory too, but only through
-    /// `IommuControl.MakeDomain`.
+    /// Whether `Retype` can make one from untyped memory with no other
+    /// authority. Only objects that give their holder nothing but the
+    /// memory they are made of qualify. Whatever stands for hardware or
+    /// for authority is made another way: a DMA domain by
+    /// `IommuControl.MakeDomain`, an interrupt handler by
+    /// `IrqControl.IssueHandler`, control objects by the kernel at boot.
+    /// The list is written out, so that a new object type is not
+    /// retypable until someone decides that it is (review findings C4-1
+    /// and C14-1).
     #[must_use]
     pub const fn retypable(self) -> bool {
-        !self.is_control() && !matches!(self, ObjectType::DmaDomain)
+        matches!(
+            self,
+            ObjectType::Untyped
+                | ObjectType::Frame
+                | ObjectType::AddressSpace
+                | ObjectType::Thread
+                | ObjectType::SchedContext
+                | ObjectType::Endpoint
+                | ObjectType::Notification
+                | ObjectType::Reply
+                | ObjectType::CNode
+        )
     }
 }
 
@@ -180,9 +202,11 @@ numbered! {
         /// Make objects from untyped memory.
         UntypedRetype = 0x0100, "Retype";
 
-        /// Map the frame in an address space, readable or writable.
+        /// Map the frame in an address space: readable, writable, or
+        /// executable with a ticket or a bound grant.
         FrameMap = 0x0200, "Map";
-        /// Remove the mapping made through this capability.
+        /// Remove the mapping made through this capability, whatever its
+        /// access. There is no unmap by address.
         FrameUnmap = 0x0201, "Unmap";
         /// Seal the frame for the rest of its life.
         FrameSeal = 0x0202, "Seal";
@@ -195,12 +219,8 @@ numbered! {
         AddressSpaceMapTable = 0x0302, "MapTable";
         /// Map many frames in one call.
         AddressSpaceMapBatch = 0x0303, "MapBatch";
-        /// Map a frame executable, with a ticket or a bound grant.
-        AddressSpaceMapExec = 0x0304, "MapExec";
-        /// Remove an executable mapping.
-        AddressSpaceUnmapExec = 0x0305, "UnmapExec";
         /// Flush the address space's translations.
-        AddressSpaceFlush = 0x0306, "Flush";
+        AddressSpaceFlush = 0x0304, "Flush";
 
         /// Set a thread's CNode, address space and entry state.
         ThreadConfigure = 0x0400, "Configure";
@@ -233,6 +253,8 @@ numbered! {
         SchedContextConsumed = 0x0501, "Consumed";
         /// Run the bound thread on the caller's time.
         SchedContextYieldTo = 0x0502, "YieldTo";
+        /// Take the context from the thread it is bound or lent to.
+        SchedContextUnbind = 0x0503, "Unbind";
 
         /// Copy a capability, never with the owner's right.
         CNodeCopy = 0x0900, "Copy";
@@ -295,6 +317,9 @@ numbered! {
 
         /// Make a DMA domain from untyped memory.
         IommuControlMakeDomain = 0x2400, "MakeDomain";
+
+        /// Make a handler for one interrupt line or vector.
+        IrqControlIssueHandler = 0x2500, "IssueHandler";
     }
 }
 
@@ -311,8 +336,6 @@ impl Method {
             | Method::AddressSpaceSetTrapPage
             | Method::AddressSpaceMapTable
             | Method::AddressSpaceMapBatch
-            | Method::AddressSpaceMapExec
-            | Method::AddressSpaceUnmapExec
             | Method::AddressSpaceFlush => ObjectType::AddressSpace,
             Method::ThreadConfigure
             | Method::ThreadSetSpace
@@ -328,7 +351,8 @@ impl Method {
             | Method::ThreadWriteRegisters => ObjectType::Thread,
             Method::SchedContextConfigure
             | Method::SchedContextConsumed
-            | Method::SchedContextYieldTo => ObjectType::SchedContext,
+            | Method::SchedContextYieldTo
+            | Method::SchedContextUnbind => ObjectType::SchedContext,
             Method::CNodeCopy
             | Method::CNodeCopyOwner
             | Method::CNodeMint
@@ -354,6 +378,7 @@ impl Method {
             | Method::UpdateAbandon => ObjectType::Update,
             Method::ExecGrantBind | Method::ExecGrantEndorse => ObjectType::ExecGrant,
             Method::IommuControlMakeDomain => ObjectType::IommuControl,
+            Method::IrqControlIssueHandler => ObjectType::IrqControl,
         }
     }
 }
@@ -425,6 +450,8 @@ numbered! {
     /// Why a call was refused. A reply's status word is 0 for success or
     /// one of these. The kernel never changes anything in a call it
     /// refuses, except where a variant says the call is to be continued.
+/// There is no code for the kernel finding its own state inconsistent:
+/// it stops instead (spec §11).
     pub enum Error: u16 {
         /// The slot index names no slot of a live CNode.
         InvalidSlot = 1, "InvalidSlot";
@@ -477,6 +504,30 @@ numbered! {
         /// The message header is malformed, or the message is shorter
         /// than the method needs.
         BadMessage = 21, "BadMessage";
+        /// The other side of the call is gone: its endpoint, reply or
+        /// thread was destroyed, or its scheduling context taken away.
+        PeerGone = 22, "PeerGone";
+        /// The reply object is already holding a caller, or holds none.
+        ReplyUsed = 23, "ReplyUsed";
+        /// The message arrived, but not every capability it carried could
+        /// be placed; the header says how many were.
+        PartialTransfer = 24, "PartialTransfer";
+        /// The object lacks something it must be given first (a thread
+        /// without an address space, an interrupt without a notification).
+        NotConfigured = 25, "NotConfigured";
+        /// The object is already bound to another.
+        AlreadyBound = 26, "AlreadyBound";
+        /// The priority or budget asked for is above the caller's ceiling.
+        AboveCeiling = 27, "AboveCeiling";
+        /// The blocked thread was suspended, or its wait was ended by
+        /// whoever controls it.
+        Cancelled = 28, "Cancelled";
+        /// The hardware cannot do what was asked.
+        Unsupported = 29, "Unsupported";
+        /// The confirmation window of an update has passed.
+        TooLate = 30, "TooLate";
+        /// The staged kernel image was refused.
+        BadImage = 31, "BadImage";
     }
 }
 
@@ -527,6 +578,18 @@ numbered! {
         /// The budget ran out while serving someone else's call (sent to
         /// the timeout endpoint).
         Timeout = 8, "timeout";
+        /// A breakpoint, watchpoint or single step.
+        Breakpoint = 9, "breakpoint";
+        /// A division by zero or overflow trap.
+        Arithmetic = 10, "arithmetic fault";
+        /// A privileged or malformed instruction, or a bad segment or
+        /// system-register access.
+        Protection = 11, "protection fault";
+        /// An unmasked floating-point or SIMD exception.
+        FloatingPoint = 12, "floating-point fault";
+        /// Anything else the CPU raises; the message carries the raw
+        /// cause.
+        Other = 13, "other architecture fault";
     }
 }
 
@@ -535,7 +598,7 @@ numbered! {
 /// Bits 0 to 15 are the label (a [`Method`] number when a method is
 /// invoked; the application's own otherwise), bits 16 to 23 the number of
 /// message words that follow, bits 24 and 25 the number of capabilities
-/// carried. Every other bit is zero, and a header with any of them set is
+/// transferred through an endpoint. Every other bit is zero, and a header with any of them set is
 /// refused rather than read leniently.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct MessageInfo {
@@ -548,7 +611,7 @@ impl MessageInfo {
     /// A header, or `None` if the counts are over the limits.
     #[must_use]
     pub const fn new(label: u16, words: u8, caps: u8) -> Option<MessageInfo> {
-        if words > MAX_MESSAGE_WORDS || caps > MAX_MESSAGE_CAPS {
+        if words > MAX_MESSAGE_WORDS || caps > MAX_TRANSFER_CAPS {
             return None;
         }
         Some(MessageInfo { label, words, caps })
