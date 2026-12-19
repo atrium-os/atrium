@@ -409,8 +409,13 @@ Every blocking trap takes a timeout.
 | Platform | `Suspend`, `SetWakeSource` |
 | Update | `Stage`, `Commit`, `Confirm`, `Abandon` |
 
-7 traps and about 50 methods (the exact list is the `columen-abi` crate once it exists;
-the table above is its draft): under 60 operations in all. Charter R2's "about 16 system
+7 traps and 53 methods: 60 operations in all. The list is the `columen-abi` crate
+(`columen/abi`), which also holds the object types, the rights, the error codes and the
+message header; its tests compare this table, the traps of §4.1, the object types of
+§3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.
+The ABI is a draft (version 0) until the first boot milestone. Two errors are
+retryable: `Preempted` (a long operation's step budget ran out; the same call
+continues it) and `Busy` (§5.5). Charter R2's "about 16 system
 calls" was wrong by a factor of three and is amended (§19): the rule is a **fixed,
 enumerated ABI in which every operation has a model, a proof obligation and a fuzzer
 description, and additions need a written case**.

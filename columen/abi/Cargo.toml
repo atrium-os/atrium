@@ -1,0 +1,15 @@
+[package]
+name = "columen-abi"
+description = "What Columen's user space and kernel share: trap numbers, object types, method ids, rights, error codes and the message header. The single list of operations."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+columen-model = { path = "../model" }

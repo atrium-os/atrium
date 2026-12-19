@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "columen-abi"
+version = "0.0.1"
+dependencies = [
+ "columen-model",
+]
+
+[[package]]
 name = "columen-model"
 version = "0.0.1"

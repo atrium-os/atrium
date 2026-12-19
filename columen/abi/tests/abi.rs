@@ -1,0 +1,384 @@
+//! The ABI's numbers are unique and decode back, and its lists are the
+//! spec's lists.
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic
+)]
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use columen_abi::{
+    status, Access, Error, Fault, MessageInfo, Method, ObjectType, Rights, Trap, MAX_MESSAGE_CAPS,
+    MAX_MESSAGE_WORDS, REGISTER_WORDS,
+};
+
+/// Every value has its own number, decodes back to itself, and every
+/// other number in the whole range decodes to nothing.
+macro_rules! bijective {
+    ($ty:ty, $range:expr) => {{
+        let mut seen = HashSet::new();
+        for v in <$ty>::ALL {
+            assert!(seen.insert(v.raw()), "{v:?} shares its number");
+            assert_eq!(<$ty>::from_raw(v.raw()), Some(*v));
+            assert!(!v.name().is_empty());
+        }
+        let mut decoded = 0;
+        for raw in $range {
+            if let Some(v) = <$ty>::from_raw(raw) {
+                assert_eq!(v.raw(), raw);
+                decoded += 1;
+            }
+        }
+        assert_eq!(decoded, <$ty>::ALL.len());
+        let numbers: Vec<_> = <$ty>::ALL.iter().map(|v| v.raw()).collect();
+        assert!(
+            numbers.windows(2).all(|w| w[0] < w[1]),
+            "ALL is not in order"
+        );
+    }};
+}
+
+#[test]
+fn every_number_names_one_thing_and_decodes_back() {
+    bijective!(Trap, 0..=0xffff_u64);
+    bijective!(ObjectType, 0..=u8::MAX);
+    bijective!(Method, 0..=u16::MAX);
+    bijective!(Access, 0..=u8::MAX);
+    bijective!(Error, 0..=u16::MAX);
+    bijective!(Fault, 0..=u16::MAX);
+    // Beyond the range tried above, nothing is a trap.
+    for raw in [0x1_0000, u64::MAX, 1 << 32, (1 << 63) | 3] {
+        assert_eq!(Trap::from_raw(raw), None);
+    }
+    // 0 is success, so it is never an error.
+    assert_eq!(Error::from_raw(0), None);
+    assert_eq!(ObjectType::from_raw(0), None);
+}
+
+#[test]
+fn a_method_number_holds_its_object_type() {
+    for m in Method::ALL {
+        let [low, high] = m.raw().to_le_bytes();
+        assert_eq!(high, m.object().raw(), "{m:?}");
+        assert!(low < 32);
+    }
+    // Within an object the numbers run from 0 without a gap.
+    let mut by_object: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
+    for m in Method::ALL {
+        let [low, high] = m.raw().to_le_bytes();
+        by_object.entry(high).or_default().push(low);
+    }
+    for (object, lows) in by_object {
+        let expected: Vec<u8> = (0..u8::try_from(lows.len()).unwrap()).collect();
+        assert_eq!(lows, expected, "object {object}");
+    }
+    // Endpoints, notifications and replies have no methods: a Call on an
+    // endpoint is a message, and the others are used by their own traps.
+    let with_methods: HashSet<_> = Method::ALL.iter().map(|m| m.object()).collect();
+    let without: Vec<_> = ObjectType::ALL
+        .iter()
+        .filter(|t| !with_methods.contains(*t))
+        .collect();
+    assert_eq!(
+        without,
+        [
+            &ObjectType::Endpoint,
+            &ObjectType::Notification,
+            &ObjectType::Reply
+        ]
+    );
+}
+
+#[test]
+fn object_types_split_into_made_and_control() {
+    let control: Vec<_> = ObjectType::ALL.iter().filter(|t| t.is_control()).collect();
+    assert_eq!(control.len(), 5);
+    assert_eq!(ObjectType::ALL.len(), 16);
+    for t in ObjectType::ALL {
+        assert!(!(t.is_control() && t.retypable()));
+    }
+    assert!(!ObjectType::DmaDomain.retypable());
+    assert!(ObjectType::Frame.retypable());
+}
+
+#[test]
+fn rights_decode_strictly() {
+    for raw in 0..=u8::MAX {
+        match Rights::from_raw(raw) {
+            Some(r) => {
+                assert_eq!(r.raw(), raw);
+                assert!(Rights::ALL.contains(r));
+            }
+            None => assert!(raw > 15),
+        }
+    }
+    let all = Rights::READ
+        .union(Rights::WRITE)
+        .union(Rights::GRANT)
+        .union(Rights::REVOKE);
+    assert_eq!(all, Rights::ALL);
+    assert_eq!(Rights::ALL.intersect(Rights::READ), Rights::READ);
+    assert!(!Rights::READ.contains(Rights::WRITE));
+    assert!(Rights::NONE.raw() == 0);
+}
+
+#[test]
+fn a_message_header_decodes_strictly() {
+    for label in [0, 1, 0x0100, 0x2400, u16::MAX] {
+        for words in 0..=u8::MAX {
+            for caps in 0..=u8::MAX {
+                let made = MessageInfo::new(label, words, caps);
+                assert_eq!(
+                    made.is_some(),
+                    words <= MAX_MESSAGE_WORDS && caps <= MAX_MESSAGE_CAPS
+                );
+                if let Some(info) = made {
+                    assert_eq!(MessageInfo::from_raw(info.raw()), Some(info));
+                    assert_eq!(
+                        (info.label(), info.words(), info.caps()),
+                        (label, words, caps)
+                    );
+                    assert_eq!(info.in_registers(), words <= REGISTER_WORDS);
+                }
+            }
+        }
+    }
+    // Any bit outside the three fields, and any count over its limit,
+    // is refused.
+    let good = MessageInfo::new(0x0902, 4, 1).unwrap().raw();
+    for bit in 0..64 {
+        let raw = good ^ (1 << bit);
+        if let Some(info) = MessageInfo::from_raw(raw) {
+            assert!(bit < 26, "bit {bit} was ignored");
+            assert_eq!(info.raw(), raw);
+        } else {
+            assert!(bit >= 16);
+        }
+    }
+}
+
+#[test]
+fn a_status_word_is_success_or_one_error() {
+    assert_eq!(status(0), Some(Ok(())));
+    for e in Error::ALL {
+        assert_eq!(status(u64::from(e.raw())), Some(Err(*e)));
+    }
+    assert_eq!(status(22), None);
+    assert_eq!(status(0x1_0001), None);
+    assert_eq!(status(u64::MAX), None);
+    let retryable: Vec<_> = Error::ALL.iter().filter(|e| e.retryable()).collect();
+    assert_eq!(retryable, [&Error::Busy, &Error::Preempted]);
+}
+
+#[test]
+fn only_these_traps_block() {
+    let blocking: Vec<_> = Trap::ALL.iter().filter(|t| t.blocks()).collect();
+    assert_eq!(
+        blocking,
+        [&Trap::Call, &Trap::ReplyRecv, &Trap::Recv, &Trap::Wait]
+    );
+}
+
+/// The model and the ABI agree on what can go wrong, by name. The match
+/// has no wildcard, so a new error in the model does not compile here
+/// until it has an ABI code or a reason not to.
+#[test]
+fn the_models_errors_have_abi_codes() {
+    use columen_model::Error as M;
+    let code = |e: M| match e {
+        M::InvalidSlot => Some(Error::InvalidSlot),
+        M::EmptySlot => Some(Error::EmptySlot),
+        M::OccupiedSlot => Some(Error::OccupiedSlot),
+        M::WrongKind => Some(Error::WrongKind),
+        M::NoRights => Some(Error::NoRights),
+        M::NoMemory => Some(Error::NoMemory),
+        M::BadArgument => Some(Error::BadArgument),
+        M::NotBadgeable => Some(Error::NotBadgeable),
+        M::RevokeInProgress => Some(Error::RevokeInProgress),
+        M::AlreadyMapped => Some(Error::AlreadyMapped),
+        M::NotMapped => Some(Error::NotMapped),
+        M::Sealed => Some(Error::Sealed),
+        M::NotSealed => Some(Error::NotSealed),
+        M::MappingConflict => Some(Error::MappingConflict),
+        M::TooDeep => Some(Error::TooDeep),
+        // A limit of the model's object table, not of the kernel.
+        M::NoObjects => None,
+        // Never returned to anyone: the kernel stops instead.
+        M::Internal => None,
+    };
+    for e in [
+        M::InvalidSlot,
+        M::EmptySlot,
+        M::OccupiedSlot,
+        M::WrongKind,
+        M::NoRights,
+        M::NoMemory,
+        M::NoObjects,
+        M::BadArgument,
+        M::NotBadgeable,
+        M::RevokeInProgress,
+        M::AlreadyMapped,
+        M::NotMapped,
+        M::Sealed,
+        M::NotSealed,
+        M::MappingConflict,
+        M::TooDeep,
+        M::Internal,
+    ] {
+        if let Some(abi) = code(e) {
+            assert_eq!(format!("{e:?}"), abi.name());
+        }
+    }
+    // The model's rights and access have the ABI's numbers.
+    use columen_model::Rights as R;
+    assert_eq!(
+        [R::READ, R::WRITE, R::GRANT, R::REVOKE, R::ALL].map(R::bits),
+        [
+            Rights::READ,
+            Rights::WRITE,
+            Rights::GRANT,
+            Rights::REVOKE,
+            Rights::ALL
+        ]
+        .map(Rights::raw)
+    );
+    for (model, abi) in [
+        (columen_model::Access::Read, Access::Read),
+        (columen_model::Access::Write, Access::Write),
+        (columen_model::Access::Exec, Access::Exec),
+    ] {
+        assert_eq!(format!("{model:?}"), abi.name());
+    }
+}
+
+// --- The spec's tables --------------------------------------------------
+
+fn spec() -> String {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/spec/atrium-microkernel.md"
+    );
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// The text of a section, from its heading to the next heading.
+fn section<'a>(spec: &'a str, heading: &str) -> &'a str {
+    let start = spec.find(heading).unwrap_or_else(|| panic!("no {heading}"));
+    let rest = &spec[start + heading.len()..];
+    let end = rest.find("\n#").unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The rows of the first table in a section, without header and rule.
+fn rows(section: &str) -> Vec<Vec<String>> {
+    section
+        .lines()
+        .filter(|l| l.starts_with('|'))
+        .skip(2)
+        .map(|l| {
+            l.trim_matches('|')
+                .split('|')
+                .map(|c| c.trim().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+/// The words in backticks.
+fn ticked(cell: &str) -> Vec<String> {
+    cell.split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn the_traps_are_the_specs_traps() {
+    let spec = spec();
+    let table = rows(section(&spec, "### 4.1 Traps"));
+    let listed: Vec<String> = table
+        .iter()
+        .map(|row| {
+            let call = &ticked(&row[0])[0];
+            call.split('(').next().unwrap().to_string()
+        })
+        .collect();
+    let ours: Vec<String> = Trap::ALL.iter().map(|t| t.name().to_string()).collect();
+    assert_eq!(listed, ours);
+    for (row, trap) in table.iter().zip(Trap::ALL) {
+        assert_eq!(row[2] != "no", trap.blocks(), "{trap:?}");
+    }
+}
+
+#[test]
+fn the_methods_are_the_specs_methods() {
+    let spec = spec();
+    let table = rows(section(&spec, "### 4.2 Methods"));
+    let mut listed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in &table {
+        // A method is a capitalised word in backticks; arguments and
+        // other objects' names appear in backticks inside parentheses
+        // only, which are dropped first.
+        let mut cell = String::new();
+        let mut depth = 0;
+        for ch in row[1].chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ if depth == 0 => cell.push(ch),
+                _ => {}
+            }
+        }
+        assert!(listed.insert(row[0].clone(), ticked(&cell)).is_none());
+    }
+    let mut ours: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for m in Method::ALL {
+        ours.entry(m.object().name().to_string())
+            .or_default()
+            .push(m.name().to_string());
+    }
+    assert_eq!(listed, ours);
+    // And the count the spec states.
+    let total: usize = ours.values().map(Vec::len).sum();
+    assert_eq!(total, Method::ALL.len());
+    assert!(spec.contains(&format!("7 traps and {total} methods")));
+}
+
+#[test]
+fn the_object_types_are_the_specs_object_types() {
+    let spec = spec();
+    let table = rows(section(&spec, "### 3.2 Object types"));
+    let mut listed = Vec::new();
+    for row in &table {
+        let name = row[0].trim_matches('*').to_string();
+        if name == "Control objects" {
+            listed.extend(ticked(&row[1]).into_iter().take(5));
+        } else {
+            listed.push(name);
+        }
+    }
+    let ours: Vec<String> = ObjectType::ALL
+        .iter()
+        .map(|t| t.name().to_string())
+        .collect();
+    let (a, b): (BTreeSet<_>, BTreeSet<_>) = (
+        listed.iter().cloned().collect(),
+        ours.iter().cloned().collect(),
+    );
+    assert_eq!(a, b);
+    assert_eq!(listed.len(), ours.len());
+}
+
+#[test]
+fn the_faults_are_the_specs_faults() {
+    let text = section(&spec(), "### 4.3 Faults are messages").replace('\n', " ");
+    for f in Fault::ALL {
+        match f {
+            Fault::Timeout => assert!(text.contains("timeout endpoint")),
+            other => assert!(text.contains(other.name()), "{other:?}"),
+        }
+    }
+}

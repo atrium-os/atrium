@@ -15,11 +15,12 @@ and the regular build and gates do not touch it.
 
 | path | what |
 |---|---|
+| `abi/` | `columen-abi`: the single list of what user space and kernel share (traps, object types, methods, rights, error codes, message header); its tests hold the spec's tables to it |
 | `model/` | `columen-model`: the executable specification of the capability space, with its invariants as a runnable check |
 | `proofs/` | Verus proofs, one file per subject |
 | `TRUSTED.md` | everything the proofs and tests take on trust |
 
-The planned crates (`abi`, `core`, `hal`, the arch crates, `kernel`, `lockstep`) are
+The planned crates (`core`, `hal`, the arch crates, `kernel`, `lockstep`) are
 described in the engineering plan §2.
 
 ## Checking

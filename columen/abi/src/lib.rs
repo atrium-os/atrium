@@ -1,0 +1,595 @@
+//! What Columen's user space and kernel share (kernel spec §4): the trap
+//! numbers, the object types, the methods of each object, the rights, the
+//! error codes and the header of a message.
+//!
+//! This crate is **the** list of operations. The tables in the kernel spec
+//! (§3.2, §4.1, §4.2) are checked against it word for word by this crate's
+//! tests, so neither can change alone. An operation that is not here does
+//! not exist; adding one needs a written case (spec §4.2).
+//!
+//! Everything here is a number with a name. Each number is written out and
+//! never derived from the order of a list, so reordering the source changes
+//! nothing; decoding is total (an unknown number is `None`, never a
+//! panic), since every number arrives from the other side of the trust
+//! boundary.
+//!
+//! **The ABI is a draft**: [`ABI_VERSION`] is 0 and numbers may still
+//! change, until the first boot milestone fixes them. Not here yet: the
+//! arguments of each method (they come with each method's model), the
+//! register assignment of each architecture (the arch crates), and the
+//! layout of the IPC buffer beyond its size.
+#![no_std]
+
+/// The version of this ABI. 0 means draft: no compatibility is promised.
+pub const ABI_VERSION: u32 = 0;
+
+/// Message words carried in registers (spec §5.2). A message this short
+/// never touches the IPC buffer.
+pub const REGISTER_WORDS: u8 = 6;
+
+/// The most message words a message can have; the rest of a message
+/// longer than [`REGISTER_WORDS`] is in the thread's IPC buffer.
+/// Provisional until the IPC model exists.
+pub const MAX_MESSAGE_WORDS: u8 = 64;
+
+/// The most capabilities a message can carry besides the one invoked.
+pub const MAX_MESSAGE_CAPS: u8 = 3;
+
+const _: () = assert!(REGISTER_WORDS <= MAX_MESSAGE_WORDS);
+
+/// Declares an enum whose variants each have a written-out number and a
+/// name as the spec spells it, with total decoding and a list of all.
+macro_rules! numbered {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident: $raw:ty {
+            $( $(#[$vmeta:meta])* $variant:ident = $value:literal, $text:literal; )+
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        $vis enum $name {
+            $( $(#[$vmeta])* $variant, )+
+        }
+
+        impl $name {
+            /// Every value, in the order of its numbers.
+            pub const ALL: &'static [$name] = &[ $( $name::$variant, )+ ];
+
+            /// The number that crosses the kernel boundary.
+            #[must_use]
+            pub const fn raw(self) -> $raw {
+                match self {
+                    $( $name::$variant => $value, )+
+                }
+            }
+
+            /// The value for a number, or `None` for a number that names
+            /// nothing.
+            #[must_use]
+            pub const fn from_raw(raw: $raw) -> Option<$name> {
+                match raw {
+                    $( $value => Some($name::$variant), )+
+                    _ => None,
+                }
+            }
+
+            /// The name, as the kernel spec spells it.
+            #[must_use]
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $( $name::$variant => $text, )+
+                }
+            }
+        }
+    };
+}
+
+numbered! {
+    /// The traps (spec §4.1). Every kernel entry by a thread's own doing
+    /// is one of these; any other trap number is a fault message.
+    pub enum Trap: u64 {
+        /// On an endpoint: send and wait for the reply. On any other
+        /// object: invoke a [`Method`].
+        Call = 0, "Call";
+        /// Answer one call and wait for the next.
+        ReplyRecv = 1, "ReplyRecv";
+        /// Wait for a message or for the thread's bound notification.
+        Recv = 2, "Recv";
+        /// Deliver a one-way message only if a receiver is waiting.
+        Send = 3, "Send";
+        /// OR bits into a notification and wake a waiter.
+        Signal = 4, "Signal";
+        /// Wait for notification bits, return and clear them.
+        Wait = 5, "Wait";
+        /// Give up the rest of the current budget slice.
+        Yield = 6, "Yield";
+    }
+}
+
+impl Trap {
+    /// Whether the trap can block, and so takes a timeout.
+    #[must_use]
+    pub const fn blocks(self) -> bool {
+        matches!(self, Trap::Call | Trap::ReplyRecv | Trap::Recv | Trap::Wait)
+    }
+}
+
+numbered! {
+    /// The kinds of object (spec §3.2): eleven made from untyped memory,
+    /// and five control objects that the kernel makes at boot and `Retype`
+    /// never does.
+    pub enum ObjectType: u8 {
+        /// A power-of-two range of physical memory.
+        Untyped = 1, "Untyped";
+        /// A page or large page.
+        Frame = 2, "Frame";
+        /// A page-table root.
+        AddressSpace = 3, "AddressSpace";
+        /// A thread of execution.
+        Thread = 4, "Thread";
+        /// A CPU budget, period and core.
+        SchedContext = 5, "SchedContext";
+        /// A rendezvous point for synchronous messages.
+        Endpoint = 6, "Endpoint";
+        /// A word of event bits with a queue of waiters.
+        Notification = 7, "Notification";
+        /// The right to answer one call.
+        Reply = 8, "Reply";
+        /// A table of capability slots.
+        CNode = 9, "CNode";
+        /// One interrupt line or MSI vector.
+        IrqHandler = 10, "IRQHandler";
+        /// An IOMMU context for one device function.
+        DmaDomain = 11, "DMADomain";
+        /// Control object: one CPU's power controls.
+        Core = 32, "Core";
+        /// Control object: sleep entry and wake sources.
+        Platform = 33, "Platform";
+        /// Control object: replace the kernel.
+        Update = 34, "Update";
+        /// Control object: the right to make memory executable.
+        ExecGrant = 35, "ExecGrant";
+        /// Control object: the right to make DMA domains.
+        IommuControl = 36, "IommuControl";
+    }
+}
+
+impl ObjectType {
+    /// Whether this is a control object: made by the kernel at boot,
+    /// never by `Retype`.
+    #[must_use]
+    pub const fn is_control(self) -> bool {
+        self.raw() >= 32
+    }
+
+    /// Whether `Retype` can make one directly from untyped memory. A
+    /// DMA domain is made from untyped memory too, but only through
+    /// `IommuControl.MakeDomain`.
+    #[must_use]
+    pub const fn retypable(self) -> bool {
+        !self.is_control() && !matches!(self, ObjectType::DmaDomain)
+    }
+}
+
+numbered! {
+    /// The methods (spec §4.2), invoked with [`Trap::Call`] on a
+    /// capability to an object that is not an endpoint. The number is the
+    /// object type in the high byte and a count within it in the low byte.
+    pub enum Method: u16 {
+        /// Make objects from untyped memory.
+        UntypedRetype = 0x0100, "Retype";
+
+        /// Map the frame in an address space, readable or writable.
+        FrameMap = 0x0200, "Map";
+        /// Remove the mapping made through this capability.
+        FrameUnmap = 0x0201, "Unmap";
+        /// Seal the frame for the rest of its life.
+        FrameSeal = 0x0202, "Seal";
+
+        /// Give the address space its ASID or PCID.
+        AddressSpaceAssignAsid = 0x0300, "AssignASID";
+        /// Register the page of trap stubs, once.
+        AddressSpaceSetTrapPage = 0x0301, "SetTrapPage";
+        /// Install a page-table page.
+        AddressSpaceMapTable = 0x0302, "MapTable";
+        /// Map many frames in one call.
+        AddressSpaceMapBatch = 0x0303, "MapBatch";
+        /// Map a frame executable, with a ticket or a bound grant.
+        AddressSpaceMapExec = 0x0304, "MapExec";
+        /// Remove an executable mapping.
+        AddressSpaceUnmapExec = 0x0305, "UnmapExec";
+        /// Flush the address space's translations.
+        AddressSpaceFlush = 0x0306, "Flush";
+
+        /// Set a thread's CNode, address space and entry state.
+        ThreadConfigure = 0x0400, "Configure";
+        /// Set the thread's address space.
+        ThreadSetSpace = 0x0401, "SetSpace";
+        /// Set the thread's IPC buffer frame.
+        ThreadSetIpcBuffer = 0x0402, "SetIPCBuffer";
+        /// Set where the thread's faults are sent.
+        ThreadSetFaultEndpoint = 0x0403, "SetFaultEndpoint";
+        /// Set where the thread's budget overruns are sent.
+        ThreadSetTimeoutEndpoint = 0x0404, "SetTimeoutEndpoint";
+        /// Set the priority, up to the caller's ceiling.
+        ThreadSetPriority = 0x0405, "SetPriority";
+        /// Give the thread a scheduling context.
+        ThreadBindSchedContext = 0x0406, "BindSchedContext";
+        /// Bind a notification to the thread.
+        ThreadBindNotification = 0x0407, "BindNotification";
+        /// Let the thread run.
+        ThreadResume = 0x0408, "Resume";
+        /// Stop the thread.
+        ThreadSuspend = 0x0409, "Suspend";
+        /// Read the thread's registers (debug right).
+        ThreadReadRegisters = 0x040a, "ReadRegisters";
+        /// Write the thread's registers (debug right).
+        ThreadWriteRegisters = 0x040b, "WriteRegisters";
+
+        /// Set budget, period and core.
+        SchedContextConfigure = 0x0500, "Configure";
+        /// Read the time consumed.
+        SchedContextConsumed = 0x0501, "Consumed";
+        /// Run the bound thread on the caller's time.
+        SchedContextYieldTo = 0x0502, "YieldTo";
+
+        /// Copy a capability, never with the owner's right.
+        CNodeCopy = 0x0900, "Copy";
+        /// Copy a capability and keep the owner's right.
+        CNodeCopyOwner = 0x0901, "CopyOwner";
+        /// Copy a capability and set its badge.
+        CNodeMint = 0x0902, "Mint";
+        /// Move a capability to another slot.
+        CNodeMove = 0x0903, "Move";
+        /// Delete a capability.
+        CNodeDelete = 0x0904, "Delete";
+        /// Remove everything derived from a capability.
+        CNodeRevoke = 0x0905, "Revoke";
+
+        /// Set the notification the interrupt signals.
+        IrqHandlerSetNotification = 0x0a00, "SetNotification";
+        /// Acknowledge the interrupt.
+        IrqHandlerAck = 0x0a01, "Ack";
+        /// Set the cores the interrupt may be delivered to.
+        IrqHandlerSetAffinity = 0x0a02, "SetAffinity";
+        /// Let the interrupt wake the machine.
+        IrqHandlerSetWake = 0x0a03, "SetWake";
+
+        /// Attach a device function to the domain.
+        DmaDomainAttach = 0x0b00, "Attach";
+        /// Map a frame for the device.
+        DmaDomainMap = 0x0b01, "Map";
+        /// Remove a device mapping; returns after the invalidation.
+        DmaDomainUnmap = 0x0b02, "Unmap";
+        /// Detach the device function.
+        DmaDomainDetach = 0x0b03, "Detach";
+
+        /// Bring a core online or take it offline.
+        CoreSetOnline = 0x2000, "SetOnline";
+        /// Limit how deeply the core may idle.
+        CoreSetIdleLimit = 0x2001, "SetIdleLimit";
+        /// Set the core's performance level.
+        CoreSetPerf = 0x2002, "SetPerf";
+        /// Read the core's counters.
+        CoreReadCounters = 0x2003, "ReadCounters";
+
+        /// Enter a sleep state.
+        PlatformSuspend = 0x2100, "Suspend";
+        /// Choose what may wake the machine.
+        PlatformSetWakeSource = 0x2101, "SetWakeSource";
+
+        /// Stage a new kernel.
+        UpdateStage = 0x2200, "Stage";
+        /// Switch to the staged kernel.
+        UpdateCommit = 0x2201, "Commit";
+        /// Confirm the new kernel within the window.
+        UpdateConfirm = 0x2202, "Confirm";
+        /// Give the staged kernel up.
+        UpdateAbandon = 0x2203, "Abandon";
+
+        /// Make a capability bound to one address space.
+        ExecGrantBind = 0x2300, "Bind";
+        /// Make an exec ticket for one sealed frame.
+        ExecGrantEndorse = 0x2301, "Endorse";
+
+        /// Make a DMA domain from untyped memory.
+        IommuControlMakeDomain = 0x2400, "MakeDomain";
+    }
+}
+
+impl Method {
+    /// The kind of object the method belongs to. A method invoked on a
+    /// capability of any other kind is refused with
+    /// [`Error::BadMethod`].
+    #[must_use]
+    pub const fn object(self) -> ObjectType {
+        match self {
+            Method::UntypedRetype => ObjectType::Untyped,
+            Method::FrameMap | Method::FrameUnmap | Method::FrameSeal => ObjectType::Frame,
+            Method::AddressSpaceAssignAsid
+            | Method::AddressSpaceSetTrapPage
+            | Method::AddressSpaceMapTable
+            | Method::AddressSpaceMapBatch
+            | Method::AddressSpaceMapExec
+            | Method::AddressSpaceUnmapExec
+            | Method::AddressSpaceFlush => ObjectType::AddressSpace,
+            Method::ThreadConfigure
+            | Method::ThreadSetSpace
+            | Method::ThreadSetIpcBuffer
+            | Method::ThreadSetFaultEndpoint
+            | Method::ThreadSetTimeoutEndpoint
+            | Method::ThreadSetPriority
+            | Method::ThreadBindSchedContext
+            | Method::ThreadBindNotification
+            | Method::ThreadResume
+            | Method::ThreadSuspend
+            | Method::ThreadReadRegisters
+            | Method::ThreadWriteRegisters => ObjectType::Thread,
+            Method::SchedContextConfigure
+            | Method::SchedContextConsumed
+            | Method::SchedContextYieldTo => ObjectType::SchedContext,
+            Method::CNodeCopy
+            | Method::CNodeCopyOwner
+            | Method::CNodeMint
+            | Method::CNodeMove
+            | Method::CNodeDelete
+            | Method::CNodeRevoke => ObjectType::CNode,
+            Method::IrqHandlerSetNotification
+            | Method::IrqHandlerAck
+            | Method::IrqHandlerSetAffinity
+            | Method::IrqHandlerSetWake => ObjectType::IrqHandler,
+            Method::DmaDomainAttach
+            | Method::DmaDomainMap
+            | Method::DmaDomainUnmap
+            | Method::DmaDomainDetach => ObjectType::DmaDomain,
+            Method::CoreSetOnline
+            | Method::CoreSetIdleLimit
+            | Method::CoreSetPerf
+            | Method::CoreReadCounters => ObjectType::Core,
+            Method::PlatformSuspend | Method::PlatformSetWakeSource => ObjectType::Platform,
+            Method::UpdateStage
+            | Method::UpdateCommit
+            | Method::UpdateConfirm
+            | Method::UpdateAbandon => ObjectType::Update,
+            Method::ExecGrantBind | Method::ExecGrantEndorse => ObjectType::ExecGrant,
+            Method::IommuControlMakeDomain => ObjectType::IommuControl,
+        }
+    }
+}
+
+numbered! {
+    /// How a frame is mapped.
+    pub enum Access: u8 {
+        /// Readable only.
+        Read = 0, "Read";
+        /// Readable and writable.
+        Write = 1, "Write";
+        /// Readable and executable.
+        Exec = 2, "Exec";
+    }
+}
+
+/// A set of rights. Copies can only remove rights.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Rights(u8);
+
+impl Rights {
+    /// No rights.
+    pub const NONE: Rights = Rights(0);
+    /// May read or receive.
+    pub const READ: Rights = Rights(1);
+    /// May write, send or retype.
+    pub const WRITE: Rights = Rights(2);
+    /// May pass capabilities through the object.
+    pub const GRANT: Rights = Rights(4);
+    /// The owner's right: may revoke, make objects from untyped memory,
+    /// seal, and bind a grant. A plain copy never carries it.
+    pub const REVOKE: Rights = Rights(8);
+    /// Every right.
+    pub const ALL: Rights = Rights(15);
+
+    /// Rights from the number that crosses the boundary, or `None` if it
+    /// has a bit that names no right.
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Option<Rights> {
+        if raw & !Rights::ALL.0 == 0 {
+            Some(Rights(raw))
+        } else {
+            None
+        }
+    }
+    /// The number that crosses the boundary.
+    #[must_use]
+    pub const fn raw(self) -> u8 {
+        self.0
+    }
+    /// The rights present in both sets.
+    #[must_use]
+    pub const fn intersect(self, other: Rights) -> Rights {
+        Rights(self.0 & other.0)
+    }
+    /// The rights present in either set.
+    #[must_use]
+    pub const fn union(self, other: Rights) -> Rights {
+        Rights(self.0 | other.0)
+    }
+    /// Whether every right in `other` is in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Rights) -> bool {
+        other.0 & !self.0 == 0
+    }
+}
+
+numbered! {
+    /// Why a call was refused. A reply's status word is 0 for success or
+    /// one of these. The kernel never changes anything in a call it
+    /// refuses, except where a variant says the call is to be continued.
+    pub enum Error: u16 {
+        /// The slot index names no slot of a live CNode.
+        InvalidSlot = 1, "InvalidSlot";
+        /// The source slot holds no capability.
+        EmptySlot = 2, "EmptySlot";
+        /// The destination slot already holds a capability.
+        OccupiedSlot = 3, "OccupiedSlot";
+        /// The capability is of the wrong kind for an argument.
+        WrongKind = 4, "WrongKind";
+        /// The capability lacks a right the operation needs.
+        NoRights = 5, "NoRights";
+        /// The untyped object has too little room left.
+        NoMemory = 6, "NoMemory";
+        /// A size, count, badge or other argument is out of range.
+        BadArgument = 7, "BadArgument";
+        /// The capability is already badged, or cannot be.
+        NotBadgeable = 8, "NotBadgeable";
+        /// A revoke is in progress above; nothing can be derived until
+        /// it ends.
+        RevokeInProgress = 9, "RevokeInProgress";
+        /// The capability already records a mapping.
+        AlreadyMapped = 10, "AlreadyMapped";
+        /// The capability records no mapping.
+        NotMapped = 11, "NotMapped";
+        /// The frame is sealed.
+        Sealed = 12, "Sealed";
+        /// The frame is not sealed, and the operation needs it to be.
+        NotSealed = 13, "NotSealed";
+        /// The frame is mapped in a way that rules the request out.
+        MappingConflict = 14, "MappingConflict";
+        /// The new capability would be too many derivations deep.
+        TooDeep = 15, "TooDeep";
+        /// A mapping that was in the way has been removed but some core
+        /// has yet to forget it, and the kernel has already waited once
+        /// (spec §5.5). Nothing was done. The caller may make the call
+        /// again at once: it is back in user mode, where it can be
+        /// preempted. Getting this repeatedly means some party that is
+        /// allowed to write (or run) the frame keeps doing so; the
+        /// owner's remedy is to revoke it.
+        Busy = 16, "Busy";
+        /// The step budget of a long operation ran out. Progress is
+        /// recorded; make the same call again to continue.
+        Preempted = 17, "Preempted";
+        /// `Send` found no receiver waiting.
+        NotReady = 18, "NotReady";
+        /// The timeout of a blocking trap passed.
+        TimedOut = 19, "TimedOut";
+        /// The object invoked has no such method.
+        BadMethod = 20, "BadMethod";
+        /// The message header is malformed, or the message is shorter
+        /// than the method needs.
+        BadMessage = 21, "BadMessage";
+    }
+}
+
+impl Error {
+    /// Whether making the same call again can succeed without anything
+    /// else changing first.
+    #[must_use]
+    pub const fn retryable(self) -> bool {
+        matches!(self, Error::Busy | Error::Preempted)
+    }
+}
+
+/// The status word of a reply: 0 for success, or an [`Error`]. `None`
+/// for a number that is neither.
+#[must_use]
+pub const fn status(raw: u64) -> Option<Result<(), Error>> {
+    if raw == 0 {
+        return Some(Ok(()));
+    }
+    let b = raw.to_le_bytes();
+    if b[2] != 0 || b[3] != 0 || b[4] != 0 || b[5] != 0 || b[6] != 0 || b[7] != 0 {
+        return None;
+    }
+    match Error::from_raw(u16::from_le_bytes([b[0], b[1]])) {
+        Some(e) => Some(Err(e)),
+        None => None,
+    }
+}
+
+numbered! {
+    /// What the kernel reports on a thread's fault endpoint (spec §4.3),
+    /// and on its timeout endpoint.
+    pub enum Fault: u16 {
+        /// An access the address space does not allow.
+        Page = 1, "page fault";
+        /// An instruction the CPU does not know.
+        UndefinedInstruction = 2, "undefined instruction";
+        /// A misaligned access.
+        Alignment = 3, "alignment fault";
+        /// A control-flow integrity check failed.
+        Cfi = 4, "CFI violation";
+        /// A memory tag did not match.
+        TagMismatch = 5, "tag mismatch";
+        /// A trap number that names no trap.
+        UnknownTrap = 6, "unknown trap number";
+        /// A trap instruction outside the registered trap page.
+        TrapOutsideTrapPage = 7, "trap from outside the trap page";
+        /// The budget ran out while serving someone else's call (sent to
+        /// the timeout endpoint).
+        Timeout = 8, "timeout";
+    }
+}
+
+/// The header of a message: its first word.
+///
+/// Bits 0 to 15 are the label (a [`Method`] number when a method is
+/// invoked; the application's own otherwise), bits 16 to 23 the number of
+/// message words that follow, bits 24 and 25 the number of capabilities
+/// carried. Every other bit is zero, and a header with any of them set is
+/// refused rather than read leniently.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct MessageInfo {
+    label: u16,
+    words: u8,
+    caps: u8,
+}
+
+impl MessageInfo {
+    /// A header, or `None` if the counts are over the limits.
+    #[must_use]
+    pub const fn new(label: u16, words: u8, caps: u8) -> Option<MessageInfo> {
+        if words > MAX_MESSAGE_WORDS || caps > MAX_MESSAGE_CAPS {
+            return None;
+        }
+        Some(MessageInfo { label, words, caps })
+    }
+
+    /// The label.
+    #[must_use]
+    pub const fn label(self) -> u16 {
+        self.label
+    }
+    /// The number of message words after the header.
+    #[must_use]
+    pub const fn words(self) -> u8 {
+        self.words
+    }
+    /// The number of capabilities carried.
+    #[must_use]
+    pub const fn caps(self) -> u8 {
+        self.caps
+    }
+    /// Whether the whole message is in registers.
+    #[must_use]
+    pub const fn in_registers(self) -> bool {
+        self.words <= REGISTER_WORDS
+    }
+
+    /// The word that crosses the boundary.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        let label = self.label.to_le_bytes();
+        u64::from_le_bytes([label[0], label[1], self.words, self.caps, 0, 0, 0, 0])
+    }
+
+    /// The header for a word, or `None` if a reserved bit is set or a
+    /// count is over its limit.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Option<MessageInfo> {
+        let b = raw.to_le_bytes();
+        if b[4] != 0 || b[5] != 0 || b[6] != 0 || b[7] != 0 {
+            return None;
+        }
+        MessageInfo::new(u16::from_le_bytes([b[0], b[1]]), b[2], b[3])
+    }
+}
