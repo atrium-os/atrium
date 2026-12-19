@@ -419,3 +419,13 @@ installed, their counts, records by table and generation, rule 8, the batching o
 rule 7 inside `Revoke` and CNode deletion, the wait at a watermark reset, the
 rights on a CNode capability (C16-1), device untyped memory (C15-1), and C18-4 as
 an invariant.
+
+## From the review of change set 20 (e635bb8..7aaf0f3), 2026-12-19
+
+Report by message. C19-1 to C19-5 closed in the text; the records by table,
+generation and index withstood `Move`, delete against detach, and a detached live
+table. One High.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C20-1 | **high** | after a table is detached and before every core answered, `Frame.Unmap` of a frame beneath it lowers the frame's counts and records nothing, and the detach record names no frame, so `Seal` succeeds while a core still writes the frame through its old translation | **fixed in the spec** (§5.5 rule 8, second part): a record that names no frame covers every frame, and the calls of rule 4 wait for it whatever their frame. **Open until modelled**, with the check the reviewer gave: after `Frame.Unmap` returns no core holds the frame at the old access unless a record naming or covering it is unanswered. Added to the list for the join |

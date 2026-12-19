@@ -826,6 +826,23 @@ interleaving of two and three cores:
    pointer to memory that is no longer a table" checked in every reachable state
    (review finding C19-1).
 
+   **A record that names no frame covers every frame.** A record for a whole address
+   space (rule 7) or for a table (this rule) removes translations of frames it does
+   not list. A later `Frame.Unmap` of such a frame finds its entry already out of
+   reach (the table detached, or gone), has nothing of its own to invalidate, and
+   lowers the frame's counts while some core may still hold the old translation.
+   So while any such record is unanswered, the calls of rule 4 wait for it,
+   **whatever frame they are about and whatever address space the record names**,
+   exactly as they wait for a record that names their frame. Without this a core
+   could go on writing a frame after `Seal` succeeded, through a translation the
+   detach had not yet reached (review finding C20-1). The rule is deliberately
+   coarse: such records are made only when a table or an address space is removed
+   and live for one round of requests. Tracking which frames a table covered would
+   narrow it and is left until a measurement asks. The join checks it as: after
+   `Frame.Unmap` returns, no core holds the frame at the old access unless a record
+   that names the frame, or covers it, is still unanswered; and `Seal` never
+   succeeds while one is.
+
 What the model shows. With the first seven rules, in every reachable state: every translation
 any core holds is in the page table or is covered by a pending invalidation naming
 that core; no sealed frame is writable in any table or TLB; no frame is writable in
