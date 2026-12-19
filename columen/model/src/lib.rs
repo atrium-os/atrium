@@ -64,6 +64,10 @@
 //! capability model treats as instant: several cores, the one kernel lock,
 //! and the time a removed mapping lingers in a TLB (kernel spec §5.5).
 //!
+//! A third model ([`Joined`]) puts the two together: the capability
+//! model's operations as kernel calls made by several cores, each with a
+//! TLB, under the waiting rules of §5.5.
+//!
 //! What the capability model leaves out on purpose: threads, IPC, page
 //! tables and scheduling (later models), authority checks on the *invoking* capability
 //! (the invocation layer), and physical layout. The object table is an
@@ -73,12 +77,16 @@
 mod cores;
 mod frames;
 mod invariants;
+mod joined;
 mod ops;
 mod state;
 mod tree;
 
 pub use cores::{Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step, StepError, Table};
 pub use invariants::Violation;
+pub use joined::{
+    JoinBroken, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall, Translation,
+};
 pub use state::{
     Access, Cap, Error, Kind, Mapping, ObjId, Progress, Rights, SlotRef, State, ADDRESS_SPACE_BITS,
     CNODE_BITS, DMA_DOMAIN_BITS, ENDPOINT_BITS, EXEC_GRANT_BITS, FRAME_BITS, MAX_DEPTH,

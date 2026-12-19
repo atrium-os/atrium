@@ -469,3 +469,12 @@ Collected from the sections above, for `columen-core`:
 8. "The objects' memory covers everything that is not free untyped memory" as an
    invariant (C18-4).
 9. The IOMMU as a party that answers (C19-1).
+
+Status after change set 23 (`columen/model/src/joined.rs`, the first part of the
+join): item 2 is modelled for `Unmap`, capability deletion, `Revoke` and
+address-space destruction, with `Busy` and `Preempted` as the spec says; item 3 for
+frames (no frame destroyed while a record names it; a mapping into a destroyed
+address space counts until that record is answered); item 4 (a revoke removes
+mappings a record's worth at a time). Open: items 1, 5 to 9, the DMA side of item
+2, and preemption inside a revoke (the join gives `Delete` and `Revoke` a budget
+that always finishes).

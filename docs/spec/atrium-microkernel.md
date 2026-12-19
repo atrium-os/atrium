@@ -894,6 +894,36 @@ while spinning for the lock is not needed against deadlock, but without it the w
 no longer bounded by the answers (an `Unmap` would wait for each spinner to get the
 lock and finish its call); both rules stay.
 
+**The two models joined** (`columen/model/src/joined.rs`, first part). The
+capability model's own operations (`Retype`, `Copy`, `Move`, `Delete`, `Revoke`,
+`Map`, `Unmap`, `Seal`, `Endorse`) are kernel calls made by cores that each have a
+TLB. One locked section is one step; how the lock is taken is the lock model's
+subject. The rules above become rules about real operations:
+
+- A call that would remove mappings removes them first and nothing else, a record's
+  worth at a time, and waits for the other cores. `Unmap` is then complete; every
+  other call returns `Preempted` and is made again. So a `Delete` or `Revoke` never
+  destroys an object in the same step in which its mapping leaves the tables.
+- A frame object is not destroyed while a record names it: the call returns
+  `Preempted`. Memory is therefore never handed out again while a core can reach it.
+- `Seal` and a writable or executable `Map` return `Busy` while a record names a
+  removed mapping of the frame that would have ruled them out.
+- Destroying an address space is one record for the whole of it, and a mapping into
+  a destroyed address space is not let go of (`Busy` from `Unmap`, `Preempted` from
+  a deletion) while that record is unanswered.
+
+Checked in every state: the capability model's invariants; every translation a core
+holds is a live mapping or named by a record still waiting for that core; no core
+holds a translation to a frame object that no longer exists; no sealed frame is
+writable through a TLB; no frame is writable in one place and executable in another.
+Every sequence of six steps of two cores from a prepared world is enumerated (seven
+in the long run, about 430,000 states), and three cores run long random sequences.
+With any one of the four rules off, both the step-by-step test of that rule and the
+enumeration find the failure. Not in the join yet: addresses, translation tables as
+installed objects (the lock model has them abstractly), the IOMMU as a party,
+preemption inside a revoke, and the remaining points of the list at the end of the
+findings register.
+
 Not covered yet, and open: telling only the cores that can hold the translation
 instead of all of them (an optimisation with its own argument, by address-space
 activity masks, which must also count translations loaded while a core is in the
