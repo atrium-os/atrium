@@ -526,7 +526,13 @@ interleaving of two and three cores:
    removed mapping of the same page. So the wait only shrinks, and ends when the cores
    named have served their requests; no stream of new calls by others can prolong it
    (review finding C11-2). When the call is tried again a mapping made meanwhile can
-   refuse it, as it could have before.
+   refuse it, as it could have before. **A call waits in the kernel once.** If the
+   second try meets another pending invalidation, the call returns the retryable error
+   `Busy` with nothing done, and the caller decides whether to call again. Otherwise
+   two cells taking turns at mapping and unmapping could keep the caller's core going
+   round in the kernel, interrupts masked, away from its timer and its other threads
+   (review finding C12-1). A call thus costs its core at most seven steps of its own.
+   An owner who keeps losing to writers ends the conflict by revoking them.
 5. **`Unmap` returns when the mapping is gone everywhere.** The caller waits, without
    the lock, until every core has answered. After it returns nothing can reach the
    frame through that mapping; revocation by the memory manager relies on this.
@@ -540,13 +546,16 @@ interleaving of two and three cores:
    reusable while a core could still write it: review finding C11-1.) The record
    carries a sequence number, raised at each new invalidation, so that a core waiting
    under rule 4 can tell the invalidation it waits for from the same core's next one.
+   Waiters read the sequence number and the flags without the lock, so the two must
+   be read consistently: one machine word, or a sequence lock on the record.
 
 What the model shows. With all six rules, in every reachable state: every translation
 any core holds is in the page table or is covered by a pending invalidation naming
 that core; no sealed frame is writable in any table or TLB; no frame is writable in
 one place and executable in another; and a state with nothing in progress can always
-be reached (no deadlock, no call that can never finish). Waiting is bounded in this
-sense: no step of another core ever makes a waiting core wait for more answers, and
+be reached (no deadlock, no call that can never finish). Every step a core takes in
+the kernel brings it nearer to user mode by a fixed measure, so no call goes round.
+Waiting is bounded in this sense: no step of another core ever makes a waiting core wait for more answers, and
 once every core has served its requests (the lock holder first finishing its call) no
 core waits for anything. Switch a rule off and the
 same check fails as expected: a holder that waits with the lock deadlocks against a
@@ -560,7 +569,11 @@ lock and finish its call); both rules stay.
 Not covered yet, and open: telling only the cores that can hold the translation
 instead of all of them (an optimisation with its own argument, by address-space
 activity masks, which must also count translations loaded while a core is in the
-kernel and speculatively); a frame mapped twice in one address space (records must
+kernel and speculatively); records for many pages at once (a range unmap, deleting a CNode, destroying an
+address space and a revoke must not cost one round of interrupts per mapping: the
+record must name a set, to be decided before `columen-core`); the reset of an untyped
+object's watermark, which must wait like `Seal` and is not in either model yet; a
+frame mapped twice in one address space (records must
 then be told apart by mapping, not by page, when this is joined with the capability
 model); address-space switches and tagged TLBs; IOMMU invalidation, which
 has the same shape with the IOMMU as one more party that must answer, and which

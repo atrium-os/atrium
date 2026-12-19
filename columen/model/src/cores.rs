@@ -21,7 +21,8 @@
 //!   to answer. Until the last one has, the frame is still written (or
 //!   run) for the purposes of `seal`, of a writable or executable `map`,
 //!   and of reusing the memory. A call that meets a pending invalidation
-//!   waits for it, without the lock, and tries again.
+//!   waits for it, without the lock, and tries again, once; if another is
+//!   in the way then, it returns "busy" and its caller decides.
 //! - **Each core has its own invalidation record**, which it alone makes
 //!   (under the lock) and retires. The others only clear their flag in it.
 //!   So seeing that everyone has answered and retiring the record can be
@@ -83,6 +84,15 @@ pub enum Mode<const C: usize> {
     Spin(Call),
     /// In the kernel with the lock, about to do the call.
     Holding(Call),
+    /// In the kernel, waiting for the lock to try the call a second and
+    /// last time.
+    Respin(Call),
+    /// In the kernel with the lock, about to try the call the second
+    /// time. If a pending invalidation is in the way again, the call
+    /// returns [`Outcome::Busy`] instead of waiting again: a core never
+    /// goes round in the kernel at the pace of other cores' calls
+    /// (review finding C12-1).
+    Reholding(Call),
     /// In the kernel after `unmap` took the mapping out of the table,
     /// waiting for the other cores to forget it.
     WaitAcks,
@@ -207,6 +217,9 @@ pub enum Outcome {
     /// The call met a pending invalidation; the core waits for it without
     /// the lock and will try again.
     Again,
+    /// The call met a pending invalidation for the second time and is
+    /// back in user mode, nothing done; the caller may make it again.
+    Busy,
     /// `unmap` took the mapping out of the table; the core now waits for
     /// the other cores.
     Waiting,
@@ -459,18 +472,20 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
                 access,
             } => self.touch(core, frame, access),
             Step::Acquire { core } => {
-                let Mode::Spin(call) = self.core(core)?.mode else {
-                    return Err(StepError::NotEnabled);
+                let next = match self.core(core)?.mode {
+                    Mode::Spin(call) => Mode::Holding(call),
+                    Mode::Respin(call) => Mode::Reholding(call),
+                    _ => return Err(StepError::NotEnabled),
                 };
                 if self.lock.is_some() {
                     return Err(StepError::NotEnabled);
                 }
                 self.lock = Some(core);
-                self.core_mut(core)?.mode = Mode::Holding(call);
+                self.core_mut(core)?.mode = next;
                 Ok(Outcome::Stepped)
             }
             Step::Run { core } => {
-                let Mode::Holding(call) = self.core(core)?.mode else {
+                let (Mode::Holding(call) | Mode::Reholding(call)) = self.core(core)?.mode else {
                     return Err(StepError::NotEnabled);
                 };
                 if self.lock != Some(core) {
@@ -486,13 +501,13 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
             }
             Step::Poll { core } => {
                 let allowed = match self.core(core)?.mode {
-                    Mode::Spin(_) => self.policy.poll_while_spinning,
+                    Mode::Spin(_) | Mode::Respin(_) => self.policy.poll_while_spinning,
                     Mode::WaitAcks | Mode::Finishing | Mode::WaitFrame { .. } => {
                         self.policy.poll_while_waiting
                     }
                     // The lock holder runs to the end of its call, and
                     // user mode takes the interrupt instead.
-                    Mode::Holding(_) | Mode::User => false,
+                    Mode::Holding(_) | Mode::Reholding(_) | Mode::User => false,
                 };
                 if !allowed {
                     return Err(StepError::NotEnabled);
@@ -584,10 +599,14 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
                 {
                     return Err(StepError::NotEnabled);
                 }
-                self.core_mut(core)?.mode = Mode::Spin(call);
+                self.core_mut(core)?.mode = Mode::Respin(call);
                 Ok(Outcome::Stepped)
             }
-            Mode::User | Mode::Spin(_) | Mode::Holding(_) => Err(StepError::NotEnabled),
+            Mode::User
+            | Mode::Spin(_)
+            | Mode::Holding(_)
+            | Mode::Respin(_)
+            | Mode::Reholding(_) => Err(StepError::NotEnabled),
         }
     }
 
@@ -610,6 +629,11 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         let on = self.blockers(in_the_way);
         if !on.iter().any(|b| *b) {
             return Err(StepError::Internal);
+        }
+        // Wait in the kernel once. The second time, hand the decision
+        // back to the caller.
+        if matches!(self.core(core)?.mode, Mode::Reholding(_)) {
+            return self.leave(core, Outcome::Busy);
         }
         self.lock = None;
         self.core_mut(core)?.mode = Mode::WaitFrame { call, on };
@@ -743,9 +767,11 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         for (i, c) in self.cores.iter().enumerate() {
             let holds = self.lock == Some(i);
             let may = match c.mode {
-                Mode::Holding(_) => Some(true),
+                Mode::Holding(_) | Mode::Reholding(_) => Some(true),
                 Mode::WaitAcks | Mode::Finishing => Some(self.policy.holder_waits),
-                Mode::User | Mode::Spin(_) | Mode::WaitFrame { .. } => Some(false),
+                Mode::User | Mode::Spin(_) | Mode::Respin(_) | Mode::WaitFrame { .. } => {
+                    Some(false)
+                }
             };
             if may != Some(holds) {
                 return Err(Broken::Lock);

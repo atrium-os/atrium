@@ -62,6 +62,23 @@ fn steps(cores: usize, frames: usize) -> Vec<Step> {
     out
 }
 
+/// An upper bound on the steps of its own a core in the kernel still has
+/// to take before it is back in user mode. Every such step must lower it:
+/// then a call costs its core at most seven steps of its own, whatever
+/// the other cores do, and never goes round (review finding C12-1).
+fn distance<const C: usize>(mode: Option<Mode<C>>) -> u8 {
+    match mode.unwrap() {
+        Mode::User => 0,
+        Mode::Finishing => 1,
+        Mode::WaitAcks => 2,
+        Mode::Reholding(_) => 3,
+        Mode::Respin(_) => 4,
+        Mode::WaitFrame { .. } => 5,
+        Mode::Holding(_) => 6,
+        Mode::Spin(_) => 7,
+    }
+}
+
 #[derive(Default, Debug)]
 struct Report {
     states: usize,
@@ -77,6 +94,13 @@ struct Report {
     unbounded_waits: usize,
     /// Steps of one core that made another core wait for more.
     waits_grown: usize,
+    /// States in which, after every core has served its requests, some
+    /// core in the kernel has no step of its own to take.
+    stalled: usize,
+    /// Steps of a core in the kernel that did not bring it nearer to user
+    /// mode (see `distance`).
+    not_nearer: usize,
+    busy: usize,
     again: usize,
     waiting: usize,
     sealed: usize,
@@ -130,6 +154,15 @@ fn explore<const C: usize, const S: usize, const F: usize>(policy: Policy) -> Re
         if (0..C).any(|c| drained.awaited(c) != 0) {
             report.unbounded_waits += 1;
         }
+        // And then every core in the kernel can take a step of its own.
+        if (0..C).any(|core| {
+            drained.mode(core) != Some(Mode::User)
+                && [Step::Acquire { core }, Step::Resume { core }]
+                    .into_iter()
+                    .all(|step| drained.clone().step(step).is_err())
+        }) {
+            report.stalled += 1;
+        }
         let mut moved = false;
         for step in &all {
             let mut s = state.clone();
@@ -140,6 +173,7 @@ fn explore<const C: usize, const S: usize, const F: usize>(policy: Policy) -> Re
                 }
                 Err(e) => panic!("{e:?} at {step:?} in {state:?}"),
                 Ok(Outcome::Again) => report.again += 1,
+                Ok(Outcome::Busy) => report.busy += 1,
                 Ok(Outcome::Waiting) => report.waiting += 1,
                 Ok(Outcome::Refused(Refusal::Conflict)) => report.refused_conflict += 1,
                 Ok(_) => {}
@@ -159,6 +193,13 @@ fn explore<const C: usize, const S: usize, const F: usize>(policy: Policy) -> Re
             };
             if (0..C).any(|w| w != by && s.awaited(w) > state.awaited(w)) {
                 report.waits_grown += 1;
+            }
+            if matches!(
+                step,
+                Step::Acquire { .. } | Step::Run { .. } | Step::Resume { .. }
+            ) && distance(s.mode(by)) >= distance(state.mode(by))
+            {
+                report.not_nearer += 1;
             }
             moved = true;
             report.edges += 1;
@@ -201,37 +242,41 @@ fn explore<const C: usize, const S: usize, const F: usize>(policy: Policy) -> Re
     report
 }
 
-fn sound(r: &Report) {
+fn sound<const C: usize>(r: &Report) {
     assert_eq!(r.broken, None);
     assert_eq!(r.stuck, 0);
     assert_eq!(r.dead, 0);
     assert_eq!(r.unbounded_waits, 0);
     assert_eq!(r.waits_grown, 0);
+    assert_eq!((r.stalled, r.not_nearer), (0, 0));
     // The interesting cases were reached.
     assert!(r.waiting > 0 && r.again > 0 && r.sealed > 0 && r.refused_conflict > 0);
     assert!(r.max_waiters >= 2, "never two cores waiting at once");
+    if C >= 3 {
+        assert!(r.busy > 0, "no call was ever sent back as busy");
+    }
 }
 
 #[test]
 fn two_cores_two_frames_every_interleaving() {
-    sound(&explore::<2, 1, 2>(Policy::SPEC));
+    sound::<2>(&explore::<2, 1, 2>(Policy::SPEC));
 }
 
 #[test]
 fn two_address_spaces_every_interleaving() {
-    sound(&explore::<2, 2, 1>(Policy::SPEC));
+    sound::<2>(&explore::<2, 2, 1>(Policy::SPEC));
 }
 
 #[test]
 fn three_cores_every_interleaving() {
     let r = explore::<3, 1, 1>(Policy::SPEC);
-    sound(&r);
+    sound::<3>(&r);
     assert!(r.max_waiters == 3);
 }
 
 #[test]
 fn three_cores_two_address_spaces_every_interleaving() {
-    sound(&explore::<3, 2, 1>(Policy::SPEC));
+    sound::<3>(&explore::<3, 2, 1>(Policy::SPEC));
 }
 
 /// One core per address space: the owner and two holders of the same
@@ -239,7 +284,7 @@ fn three_cores_two_address_spaces_every_interleaving() {
 /// kept a waiting `seal` waiting for ever).
 #[test]
 fn three_cores_three_address_spaces_every_interleaving() {
-    sound(&explore::<3, 3, 1>(Policy::SPEC));
+    sound::<3>(&explore::<3, 3, 1>(Policy::SPEC));
 }
 
 /// Review finding H4: a core that keeps the lock while it waits for the
@@ -331,6 +376,7 @@ fn seal_waits_for_the_last_core_to_forget() {
     assert_eq!(m.step(Step::Resume { core: 0 }), Ok(Outcome::Stepped));
     assert_eq!(m.step(Step::Resume { core: 0 }), Ok(Outcome::Done));
     m.step(Step::Resume { core: 2 }).unwrap();
+    assert_eq!(m.mode(2), Some(Mode::Respin(Call::Seal { frame: 0 })));
     m.step(Step::Acquire { core: 2 }).unwrap();
     assert_eq!(m.step(Step::Run { core: 2 }), Ok(Outcome::Done));
     assert!(m.is_sealed(0));

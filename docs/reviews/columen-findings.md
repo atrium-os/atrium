@@ -314,3 +314,16 @@ and `cs11-probe-*`. One High, one Medium, in the lock and shootdown model.
 | C11-3 | low | records keyed by (space, frame) collide when a frame is mapped twice in one space | **moot for the record** (now per core); the "same page" wait in `map` still compares space and frame, noted in §5.5 for the join |
 | C11-4 | low | translations loaded in kernel mode or speculatively matter for targeted shootdown | **noted** in §5.5's open list |
 | C11-5 | low | IOMMU: ATS caches and in-flight DMA need a drain; live update: parked cores must poll | **noted** in §5.5's open list |
+
+## From the review of change set 12 (fb8740d..3a8d7eb), 2026-12-19
+
+Reviewer's full text and probe: project files `reviews/columen/2026-12-19-cs12-review.md`,
+`cs12-probe-retry.rs`. No High; C11-1 and C11-2 confirmed fixed; the per-core record,
+the sequence-number abstraction and the drain argument were attacked and held.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C12-1 | med | a call that waited and tried again could wait again, for ever, without leaving the kernel: two writers taking turns kept the caller's core going round with interrupts masked | **fixed** (§5.5 rule 4): a call waits in the kernel once; the second time it returns the retryable `Busy` (`Mode::Respin`, `Mode::Reholding`, `Outcome::Busy`). Checked on every edge of every graph: each step a core takes in the kernel lowers a fixed distance to user mode (at most seven), and after the others have served their requests every core in the kernel has a step of its own to take. `Busy` goes into the ABI for `Seal` and `Map` |
+| C12-2 | low | a record names one page; range unmap, CNode delete, address-space destroy and revoke need records for sets | **open**, in §5.5's list, to decide before `columen-core` |
+| C12-3 | low | waiters read the sequence number and flags without the lock | **documented** (rule 6): one word, or a sequence lock |
+| C12-4 | low | `reusable()` has no caller; the watermark reset is not modelled | **open**, in §5.5's list, for the join |
