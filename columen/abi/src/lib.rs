@@ -29,7 +29,7 @@ pub const REGISTER_WORDS: u8 = 6;
 
 /// The most message words a message can have after the header; those
 /// past [`REGISTER_WORDS`] are in the thread's IPC buffer, one 4 KiB
-/// frame. Sized by `MapBatch` (120 entries of two words); provisional
+/// frame. Sized by `MapBatch` ([`MAX_BATCH_ENTRIES`] of two words); provisional
 /// until the pager is measured.
 pub const MAX_MESSAGE_WORDS: u8 = 240;
 
@@ -166,6 +166,15 @@ impl ObjectType {
     #[must_use]
     pub const fn is_control(self) -> bool {
         self.raw() >= 32
+    }
+
+    /// Whether `Retype` makes one from *device* untyped memory: frames,
+    /// and smaller pieces of device untyped memory, and nothing else. A
+    /// thread or a CNode placed on a device's registers would let the
+    /// kernel's own writes drive the device.
+    #[must_use]
+    pub const fn from_device_memory(self) -> bool {
+        matches!(self, ObjectType::Untyped | ObjectType::Frame)
     }
 
     /// Whether `Retype` can make one from untyped memory with no other
@@ -656,3 +665,186 @@ impl MessageInfo {
         MessageInfo::new(u16::from_le_bytes([b[0], b[1]]), b[2], b[3])
     }
 }
+
+/// The high half of a slot word that means "in the thread's own root
+/// CNode", and of a batch entry's first word that means "no grant".
+pub const NO_INDEX: u32 = u32::MAX;
+
+/// How a call names a capability slot: one word (spec §4.2). At most two
+/// lookups, never a walk.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SlotAddr {
+    /// The index, in the thread's root CNode, of a capability to the
+    /// CNode that holds the slot; `None` for the root CNode itself.
+    /// [`NO_INDEX`] cannot be such an index.
+    cnode: Option<u32>,
+    /// The index of the slot in that CNode.
+    index: u32,
+}
+
+const fn halves(word: u64) -> (u32, u32) {
+    let b = word.to_le_bytes();
+    (
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+    )
+}
+
+const fn join(low: u32, high: u32) -> u64 {
+    let (l, h) = (low.to_le_bytes(), high.to_le_bytes());
+    u64::from_le_bytes([l[0], l[1], l[2], l[3], h[0], h[1], h[2], h[3]])
+}
+
+impl SlotAddr {
+    /// A slot of the thread's root CNode.
+    #[must_use]
+    pub const fn root(index: u32) -> SlotAddr {
+        SlotAddr { cnode: None, index }
+    }
+
+    /// A slot of the CNode whose capability is at `cnode` in the root
+    /// CNode, or `None` if `cnode` is [`NO_INDEX`].
+    #[must_use]
+    pub const fn within(cnode: u32, index: u32) -> Option<SlotAddr> {
+        if cnode == NO_INDEX {
+            return None;
+        }
+        Some(SlotAddr {
+            cnode: Some(cnode),
+            index,
+        })
+    }
+
+    /// Where the CNode's own capability is, or `None` for the root CNode.
+    #[must_use]
+    pub const fn cnode(self) -> Option<u32> {
+        self.cnode
+    }
+    /// The index within the CNode.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+
+    /// The word that crosses the boundary.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        match self.cnode {
+            None => join(self.index, NO_INDEX),
+            Some(cnode) => join(self.index, cnode),
+        }
+    }
+
+    /// The slot address for a word. Every word is one.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> SlotAddr {
+        let (index, cnode) = halves(raw);
+        SlotAddr {
+            cnode: if cnode == NO_INDEX { None } else { Some(cnode) },
+            index,
+        }
+    }
+}
+
+/// The size of the smallest page; a mapping's address is a multiple.
+pub const PAGE_SIZE: u64 = 4096;
+
+/// One entry of a `MapBatch` call: two words (spec §4.2). The frame and
+/// its grant are indices in the one CNode the call names.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct BatchEntry {
+    frame: u32,
+    grant: Option<u32>,
+    address: u64,
+    access: Access,
+}
+
+impl BatchEntry {
+    /// An entry, or `None` if the address is not page-aligned, the grant
+    /// index is [`NO_INDEX`], or a grant is given without executable
+    /// access or executable access without a grant.
+    #[must_use]
+    pub const fn new(
+        frame: u32,
+        grant: Option<u32>,
+        address: u64,
+        access: Access,
+    ) -> Option<BatchEntry> {
+        if address & (PAGE_SIZE - 1) != 0 {
+            return None;
+        }
+        let executable = matches!(access, Access::Exec);
+        match grant {
+            Some(NO_INDEX) => return None,
+            Some(_) if !executable => return None,
+            None if executable => return None,
+            _ => {}
+        }
+        Some(BatchEntry {
+            frame,
+            grant,
+            address,
+            access,
+        })
+    }
+
+    /// The frame's index.
+    #[must_use]
+    pub const fn frame(self) -> u32 {
+        self.frame
+    }
+    /// The index of the ticket or bound grant, for executable access.
+    #[must_use]
+    pub const fn grant(self) -> Option<u32> {
+        self.grant
+    }
+    /// The address to map at.
+    #[must_use]
+    pub const fn address(self) -> u64 {
+        self.address
+    }
+    /// The access.
+    #[must_use]
+    pub const fn access(self) -> Access {
+        self.access
+    }
+
+    /// The two words that cross the boundary.
+    #[must_use]
+    pub const fn raw(self) -> [u64; 2] {
+        let grant = match self.grant {
+            Some(g) => g,
+            None => NO_INDEX,
+        };
+        let access = self.access.raw();
+        [
+            join(self.frame, grant),
+            self.address | u64::from_le_bytes([access, 0, 0, 0, 0, 0, 0, 0]),
+        ]
+    }
+
+    /// The entry for two words, or `None` if any bit between the access
+    /// and the page boundary is set, the access names nothing, or the
+    /// grant does not go with the access.
+    #[must_use]
+    pub const fn from_raw(raw: [u64; 2]) -> Option<BatchEntry> {
+        let (frame, grant) = halves(raw[0]);
+        let low = raw[1] & (PAGE_SIZE - 1);
+        if low > 3 {
+            return None;
+        }
+        let Some(access) = Access::from_raw(low.to_le_bytes()[0]) else {
+            return None;
+        };
+        BatchEntry::new(
+            frame,
+            if grant == NO_INDEX { None } else { Some(grant) },
+            raw[1] & !(PAGE_SIZE - 1),
+            access,
+        )
+    }
+}
+
+/// How many entries one `MapBatch` call can carry: one word names the
+/// CNode, the rest are entries.
+pub const MAX_BATCH_ENTRIES: u8 = (MAX_MESSAGE_WORDS - 1) / 2;

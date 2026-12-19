@@ -90,7 +90,7 @@ later port.
 | object | what it is | notes |
 |---|---|---|
 | **Untyped** | a power-of-two range of physical memory | the only source of kernel objects (`Retype`) |
-| **Frame** | a page or large page | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as device untyped memory, from which `Retype` makes frames and nothing else. **Sealed** is a state of a frame, not a type of its own (§3.6) |
+| **Frame** | a page or large page | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark every untyped object retyped out of it inherits. `Retype` makes frames and smaller device untyped objects from it and refuses every other kind, and the frames are device frames. **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). Not in the model yet. **Sealed** is a state of a frame, not a type of its own (§3.6) |
 | **AddressSpace** | a page-table root with an ASID/PCID | page-table pages come from the owner's untyped |
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode, priority | no kernel stack |
 | **SchedContext** | a CPU budget, period and core | a thread runs only while it has one |
@@ -98,7 +98,7 @@ later port.
 | **Notification** | a 64-bit word of event bits with a queue of waiting threads | IRQs, doorbells, thread parking |
 | **Reply** | the right to answer one call | **made by the server** from its own memory and passed to `Recv`; holds the caller while the call is in progress |
 | **CNode** | a table of capability slots | the kernel's only naming structure |
-| **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, for a line or vector its caller names, from the caller's untyped memory. Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
+| **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the kernel picks a free vector and returns it; nobody names a vector. Tying the vector to one device function in the interrupt-remapping table needs the device-function capability that `Attach` also lacks (finding C5-3, open). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
 | **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
 
@@ -423,8 +423,19 @@ carried in message words, as in seL4; the kernel looks each one up. The message
 header's capability count is only for capabilities *transferred* through an endpoint
 (at most 3 per message). A message has at most 240 words after the header: the first
 six in registers, the rest in the thread's IPC buffer, one 4 KiB frame. The limit is
-sized by `MapBatch`, 120 entries of two words, and is provisional until the pager is
-measured at M3. **There is one way to map a frame and one to unmap it**
+sized by `MapBatch`, 119 entries of two words after the word naming the CNode, and is provisional until the pager is
+measured at M3. A slot is named by one word: the low half is an index, and the high half
+either is all ones, meaning the index is in the thread's own root CNode, or is the
+index in the root CNode of a capability to another CNode, in which the low half is
+then looked up. That is at most two lookups, never a walk; a CNode deeper than that
+is reached by first copying a capability to it into the root CNode. A `MapBatch` call
+names one CNode in its first word and then has two words per entry: the frame's index
+in that CNode in the low half of the first and the index of its ticket or bound grant
+in the high half (all ones for none), then the page-aligned address with the access in
+its two lowest bits. Reading a thread's registers needs the owner's right like writing
+them; a read-only inspector (a crash reporter, a profiler) therefore gets more than it
+needs, which is accepted for now (review finding C15-2: `ReadRegisters` could later
+ask only for the read right on an owner's copy). **There is one way to map a frame and one to unmap it**
 (`Frame.Map`, `Frame.Unmap`), because a mapping is recorded in the capability it was
 made through (§3.6); an unmap by address would have nothing to find it by (review
 finding C14-4). The kernel's own inconsistency is never an error code: it stops the

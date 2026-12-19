@@ -341,3 +341,14 @@ findings; its note on `Busy` is in the ABI's text.)
 | C14-3 | med | one limit mixed capabilities transferred over IPC with capability arguments; the word limit had no basis | **fixed** (§4.2 "Arguments"): capability arguments are slot indices in message words; the header's count is for transfer only (`MAX_TRANSFER_CAPS` 3); 240 words, sized by `MapBatch`, provisional until M3 |
 | C14-4 | med | two ways to map executable (`Frame.Map` with exec access, `AddressSpace.MapExec`) and an unmap by address that contradicts "a mapping is recorded in its capability" | **fixed**: `MapExec` and `UnmapExec` removed; one `Frame.Map` and one `Frame.Unmap`, as in the model |
 | C14-5 | low | missing error codes and fault kinds | **fixed**: ten errors added (`PeerGone`, `ReplyUsed`, `PartialTransfer`, `NotConfigured`, `AlreadyBound`, `AboveCeiling`, `Cancelled`, `Unsupported`, `TooLate`, `BadImage`) and five faults (breakpoint, arithmetic, protection, floating point, other); the kernel's own inconsistency has no code, it stops the kernel. These have no model behind them yet and will move when threads, IPC and update are modelled |
+
+## From the review of change set 15 (1721ca4..d26dc7b), 2026-12-19
+
+Reviewer's report by message. No High; C14-1 to C14-5 closed.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C15-1 | med | device untyped memory must not cover registers the kernel drives itself (IOMMU, interrupt controllers, timers), or a cell mapping them undoes `IrqControl` and DMA remapping; and "device" must be a recorded property | **fixed in the spec** (§3.2): the kernel keeps those ranges back; "device" is a mark on the untyped object set at boot and inherited; `Retype` makes only frames and smaller device untyped from it (`ObjectType::from_device_memory`, with a test). **Not in the model**: to add with `columen-core`'s boot |
+| C15-2 | low | tying register access to the owner's right gives a read-only inspector too much | **accepted and recorded** (§4.2), left as is |
+| C15-3 | low | `IssueHandler` on a line that has a handler; who picks an MSI vector | **documented** (§3.2): `AlreadyBound`; the kernel picks the vector and returns it |
+| C15-4 | low | the two-word `MapBatch` entry needs a stated packing; how an argument names a slot in another CNode | **fixed**: `SlotAddr` (one word, at most two lookups) and `BatchEntry` (two words, strict decoding) in the crate with tests; 119 entries per call |

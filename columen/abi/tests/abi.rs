@@ -10,8 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use columen_abi::{
-    status, Access, Error, Fault, MessageInfo, Method, ObjectType, Rights, Trap, MAX_MESSAGE_WORDS,
-    MAX_TRANSFER_CAPS, REGISTER_WORDS,
+    status, Access, BatchEntry, Error, Fault, MessageInfo, Method, ObjectType, Rights, SlotAddr,
+    Trap, MAX_BATCH_ENTRIES, MAX_MESSAGE_WORDS, MAX_TRANSFER_CAPS, NO_INDEX, PAGE_SIZE,
+    REGISTER_WORDS,
 };
 
 /// Every value has its own number, decodes back to itself, and every
@@ -122,6 +123,14 @@ fn object_types_split_into_made_and_control() {
         assert_eq!(t.retypable(), memory_only, "{t:?}");
         assert!(!(t.is_control() && t.retypable()));
     }
+    // From device memory: frames and smaller device untyped, nothing the
+    // kernel would write its own state into (review finding C15-1).
+    let device: Vec<_> = ObjectType::ALL
+        .iter()
+        .filter(|t| t.from_device_memory())
+        .collect();
+    assert_eq!(device, [&ObjectType::Untyped, &ObjectType::Frame]);
+    assert!(device.iter().all(|t| t.retypable()));
     // Each hardware object has exactly one maker, on a control object.
     for (made, maker) in [
         (ObjectType::DmaDomain, Method::IommuControlMakeDomain),
@@ -469,4 +478,81 @@ fn the_specs_prose_names_only_what_exists() {
         }
     }
     assert!(unknown.is_empty(), "the spec names {unknown:?}");
+}
+
+#[test]
+fn a_slot_address_is_one_word_and_every_word_is_one() {
+    let samples = [0, 1, 7, 0x1234_5678, NO_INDEX - 1, NO_INDEX];
+    for index in samples {
+        let root = SlotAddr::root(index);
+        assert_eq!((root.cnode(), root.index()), (None, index));
+        assert_eq!(SlotAddr::from_raw(root.raw()), root);
+        for cnode in samples {
+            match SlotAddr::within(cnode, index) {
+                Some(a) => {
+                    assert_eq!((a.cnode(), a.index()), (Some(cnode), index));
+                    assert_eq!(SlotAddr::from_raw(a.raw()), a);
+                    assert_ne!(a.raw(), root.raw());
+                }
+                None => assert_eq!(cnode, NO_INDEX),
+            }
+        }
+    }
+    for raw in [0, 1, u64::MAX, 0xffff_ffff_0000_0003, 0x0000_0002_0000_0003] {
+        assert_eq!(SlotAddr::from_raw(raw).raw(), raw);
+    }
+    assert_eq!(SlotAddr::from_raw(0xffff_ffff_0000_0003), SlotAddr::root(3));
+    assert_eq!(
+        Some(SlotAddr::from_raw(0x0000_0002_0000_0003)),
+        SlotAddr::within(2, 3)
+    );
+}
+
+#[test]
+fn a_batch_entry_is_two_words_and_decodes_strictly() {
+    let addresses = [0, PAGE_SIZE, 0x7fff_ffff_f000, !(PAGE_SIZE - 1)];
+    let mut made = 0;
+    for frame in [0, 5, NO_INDEX] {
+        for grant in [None, Some(0), Some(9), Some(NO_INDEX)] {
+            for address in addresses.into_iter().chain([1, PAGE_SIZE + 8, 4095]) {
+                for access in Access::ALL {
+                    let entry = BatchEntry::new(frame, grant, address, *access);
+                    let fits = address % PAGE_SIZE == 0
+                        && grant != Some(NO_INDEX)
+                        && grant.is_some() == (*access == Access::Exec);
+                    assert_eq!(entry.is_some(), fits);
+                    if let Some(e) = entry {
+                        made += 1;
+                        assert_eq!(BatchEntry::from_raw(e.raw()), Some(e));
+                        assert_eq!(
+                            (e.frame(), e.grant(), e.address(), e.access()),
+                            (frame, grant, address, *access)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(made, 48);
+    // Every bit of the two words is either used or must be zero.
+    let good = BatchEntry::new(5, Some(9), 0x4000, Access::Exec)
+        .unwrap()
+        .raw();
+    for word in 0..2 {
+        for bit in 0..64 {
+            let mut raw = good;
+            raw[word] ^= 1 << bit;
+            match BatchEntry::from_raw(raw) {
+                Some(e) => assert_eq!(e.raw(), raw, "word {word} bit {bit} was ignored"),
+                None => assert!(word == 1 && bit < 12 || word == 0, "word {word} bit {bit}"),
+            }
+        }
+    }
+    // Access 3 names nothing; a grant without exec, and exec without one.
+    assert_eq!(BatchEntry::from_raw([good[0], 0x4000 | 3]), None);
+    assert_eq!(BatchEntry::from_raw([good[0], 0x4000]), None);
+    let no_grant = (u64::from(NO_INDEX) << 32) | 5;
+    assert_eq!(BatchEntry::from_raw([no_grant, 0x4000 | 2]), None);
+    assert!(BatchEntry::from_raw([no_grant, 0x4000 | 1]).is_some());
+    assert_eq!(MAX_BATCH_ENTRIES, 119);
 }
