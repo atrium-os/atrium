@@ -782,7 +782,7 @@ interleaving of two and three cores:
    two cells taking turns at mapping and unmapping could keep the caller's core going
    round in the kernel, interrupts masked, away from its timer and its other threads
    (review finding C12-1). A call thus costs its core at most seven steps of its own.
-   An owner who keeps losing to writers ends the conflict by revoking them.
+   An owner who keeps losing to writers ends the conflict by revoking them. `Unmap` can return `Busy` too, in one case: the mapping was beneath a table that has just been deleted (rule 8).
 5. **`Unmap` returns when the mapping is gone everywhere.** The caller waits, without
    the lock, until every core has answered. After it returns nothing can reach the
    frame through that mapping; revocation by the memory manager relies on this.
@@ -821,19 +821,29 @@ interleaving of two and three cores:
    counts as in use until every party has answered, so `Retype` cannot hand it out
    and it cannot be installed elsewhere before that (review finding C19-1).
 
-   **A record that names no frame covers every frame.** A record for a whole address
-   space (rule 7) or for a table (this rule) removes translations of frames it does
-   not list. A later `Frame.Unmap` of such a frame finds its entry already out of
-   reach (the table detached, or gone), has nothing of its own to invalidate, and
-   lowers the frame's counts while some core may still hold the old translation.
-   So while any such record is unanswered, the calls of rule 4 wait for it,
-   **whatever frame they are about and whatever address space the record names**,
-   exactly as they wait for a record that names their frame. Without this a core
-   could go on writing a frame after `Seal` succeeded, through a translation the
-   detach had not yet reached (review finding C20-1). The rule is deliberately
-   coarse: such records are made only when a table or an address space is removed
-   and live for one round of requests. Tracking which frames a table covered would
-   narrow it and is left until a measurement asks.
+   The request must also end walks that are under way: a core in the middle of a
+   walk through the table when the entry is cleared must not finish it afterwards.
+   On x86 the invalidation instruction (`INVLPG`, `INVPCID` or a reload of CR3) on
+   each core does this; on arm64 the broadcast `TLBI` must be followed by `DSB ISH`
+   on the core that sent it before it counts the answer. Leaving the barrier out
+   breaks this rule without any test on one core noticing.
+
+   **What was beneath a removed table goes on counting until the table is
+   forgotten.** A record for a table, or for a whole address space that is destroyed
+   (rule 7), removes translations of frames it does not list. A later `Frame.Unmap`
+   of such a frame, or the deletion of its capability, finds the entry already out
+   of reach and has nothing of its own to invalidate; if it let go of the frame's
+   count at once, `Seal` could succeed while a core still writes the frame through
+   a translation the request has not reached (review finding C20-1). So **such a
+   removal waits for the record of its table or address space**, as the calls of
+   rule 4 wait (once in the kernel, then `Busy`), and only then clears its own
+   record and lowers the count. Nothing else waits for these records. A first
+   version of this rule made `Seal` and `Map` of every frame in every address space
+   wait for them, which let one cell delay all others by deleting and remaking its
+   tables in a loop (review finding C21-1). Now the only calls that can meet such a
+   record are removals of mappings in the address space whose table went, made by
+   parties that chose to map there, and each record costs the cell that caused it a
+   full round of requests that it waits for itself.
 
    In the model (`cores.rs`) each address space has one table below its root, each
    core remembers whether it has walked it, and four calls delete the table as it
@@ -844,8 +854,9 @@ interleaving of two and three cores:
    forget, never memory that has stopped being a table; every translation a core
    holds is in an installed table or covered by a record; no sealed frame is
    writable anywhere. With any one of the three parts switched off (no request when
-   a table goes, reuse without waiting, `Seal` not waiting for a record that names
-   no frame) the enumeration finds the failure. Not modelled: more than one table
+   a table goes, reuse without waiting, a removal beneath a deleted table not
+   waiting) the enumeration finds the failure. A core in another address space
+   never meets a table's record (`another_address_space_never_waits_for_a_table`). Not modelled: more than one table
    in an address space and levels of tables, the entry counts, records by
    generation, the IOMMU as a party.
 

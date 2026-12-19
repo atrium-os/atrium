@@ -508,9 +508,13 @@ numbered! {
         /// has yet to forget it, and the kernel has already waited once
         /// (spec §5.5). Nothing was done. The caller may make the call
         /// again at once: it is back in user mode, where it can be
-        /// preempted. Getting this repeatedly means some party that is
-        /// allowed to write (or run) the frame keeps doing so; the
-        /// owner's remedy is to revoke it.
+        /// preempted. From `Seal` or `Map`, getting this repeatedly means
+        /// some party that is allowed to write (or run) the frame keeps
+        /// doing so; the owner's remedy is to revoke it. From `Unmap` it
+        /// means the mapping was beneath a page table that was just
+        /// deleted and some core has yet to forget that table; it ends
+        /// by itself, and whoever keeps deleting tables there is the
+        /// holder of that address space.
         Busy = 16, "Busy";
         /// The step budget of a long operation ran out. Progress is
         /// recorded; make the same call again to continue.

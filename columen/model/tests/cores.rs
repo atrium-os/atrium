@@ -601,10 +601,11 @@ fn what_each_table_rule_is_needed_for() {
         true,
     );
     assert_eq!(early.broken, Some(Broken::TablePointer), "{early:?}");
-    // Sealing while an invalidation that names no frame is pending.
+    // Letting go of a mapping beneath a deleted table before every core
+    // has answered.
     let narrow = explore_with::<2, 1, 1>(
         Policy {
-            covering_blocks: false,
+            stale_unmap_waits: false,
             ..Policy::SPEC
         },
         true,
@@ -620,10 +621,11 @@ fn what_each_table_rule_is_needed_for() {
 
 /// Review finding C20-1, step by step. Core 1 holds a writable
 /// translation under the table. Core 0 deletes the table. Core 2 unmaps
-/// the frame, which has nothing left to invalidate, and then seals it:
-/// the seal must wait for core 1 to answer the table's invalidation.
+/// the frame, which has nothing left of its own to invalidate: the unmap
+/// waits for core 1 to answer the table's invalidation, and until it is
+/// done the frame cannot be sealed.
 #[test]
-fn seal_waits_for_a_deleted_table_to_be_forgotten() {
+fn unmap_waits_for_a_deleted_table_to_be_forgotten() {
     type M = Machine<3, 1, 1>;
     let mut m = M::new(Policy::SPEC);
     let call = |m: &mut M, core, call| {
@@ -648,22 +650,22 @@ fn seal_waits_for_a_deleted_table_to_be_forgotten() {
     assert_eq!(m.table_of(0), Some(Table::Deleted));
     // The record of the mapping is still there and still counts.
     assert_eq!(m.mapped(0, 0), Some(write));
-    assert_eq!(call(&mut m, 2, Call::Unmap { frame: 0 }), Outcome::Done);
-    assert_eq!(m.mapped(0, 0), None);
+    assert_eq!(call(&mut m, 2, Call::Unmap { frame: 0 }), Outcome::Again);
+    assert_eq!(m.mapped(0, 0), Some(write));
     // Core 1 still writes, and the kernel knows.
     assert_eq!(m.step(touch), Ok(Outcome::Allowed));
     assert!(!m.reusable(0));
     m.check().unwrap();
-    assert_eq!(call(&mut m, 2, Call::Seal { frame: 0 }), Outcome::Again);
-    assert!(!m.is_sealed(0));
-    // Nor is the table's memory reused yet.
     m.step(Step::Poll { core: 2 }).unwrap();
+    assert!(m.step(Step::Resume { core: 2 }).is_err());
     m.step(Step::Interrupt { core: 1 }).unwrap();
     assert!(!m.walks(1));
     assert_eq!(m.step(touch), Ok(Outcome::Fault));
     m.step(Step::Resume { core: 2 }).unwrap();
     m.step(Step::Acquire { core: 2 }).unwrap();
     assert_eq!(m.step(Step::Run { core: 2 }), Ok(Outcome::Done));
+    assert_eq!(m.mapped(0, 0), None);
+    assert_eq!(call(&mut m, 2, Call::Seal { frame: 0 }), Outcome::Done);
     assert!(m.is_sealed(0));
     m.step(Step::Resume { core: 0 }).unwrap();
     assert_eq!(m.step(Step::Resume { core: 0 }), Ok(Outcome::Done));
@@ -683,4 +685,37 @@ fn seal_waits_for_a_deleted_table_to_be_forgotten() {
     );
     assert!(m.is_quiescent());
     m.check().unwrap();
+}
+
+/// Review finding C21-1: a cell that deletes its tables holds up nobody
+/// else. Cores 0 and 2 share address space 0, and core 1 has its own.
+/// While the invalidation of the shared space's table is unanswered,
+/// the calls that depend on a frame's counts go through for core 1 at
+/// the first try.
+#[test]
+fn another_address_space_never_waits_for_a_table() {
+    type M = Machine<3, 2, 2>;
+    let mut m = M::new(Policy::SPEC);
+    let call = |m: &mut M, core, call| {
+        m.step(Step::Enter { core, call }).unwrap();
+        m.step(Step::Acquire { core }).unwrap();
+        m.step(Step::Run { core }).unwrap()
+    };
+    let map = |frame, access| Call::Map { frame, access };
+    assert_eq!(call(&mut m, 0, map(0, Access::Read)), Outcome::Done);
+    assert_eq!(call(&mut m, 0, Call::DeleteTable), Outcome::Waiting);
+    // Nobody has answered, and nobody does for the rest of the test.
+    assert_eq!(m.awaited(0), 2);
+    assert_eq!(call(&mut m, 1, map(0, Access::Write)), Outcome::Done);
+    assert_eq!(call(&mut m, 1, map(1, Access::Exec)), Outcome::Done);
+    assert_eq!(call(&mut m, 1, Call::Seal { frame: 1 }), Outcome::Done);
+    assert_eq!(m.awaited(0), 2);
+    m.check().unwrap();
+    // The frame beneath the deleted table is another matter: its mapping
+    // counts until it is unmapped, and that waits for the table.
+    assert_eq!(
+        call(&mut m, 1, Call::Seal { frame: 0 }),
+        Outcome::Refused(Refusal::Conflict)
+    );
+    assert_eq!(call(&mut m, 2, Call::Unmap { frame: 0 }), Outcome::Again);
 }

@@ -429,3 +429,13 @@ table. One High.
 | id | sev | finding | status |
 |---|---|---|---|
 | C20-1 | **high** | after a table is detached and before every core answered, `Frame.Unmap` of a frame beneath it lowers the frame's counts and records nothing, and the detach record names no frame, so `Seal` succeeds while a core still writes the frame through its old translation | **fixed in the spec and modelled** (§5.5 rule 8, second part; change set 21): a record that names no frame covers every frame, and the calls of rule 4 wait for it whatever their frame. In `cores.rs` the reviewer's sequence is the test `seal_waits_for_a_deleted_table_to_be_forgotten`, and the enumeration with the rule off reaches a sealed frame that a core still writes. The check "every translation a core holds is in an installed table or covered by an unanswered record" holds in every reachable state |
+
+## From the review of change set 21 (7aaf0f3..40eded0), 2026-12-19
+
+Report by message. No High. The table model was found to be the right shape (walk
+bit, table flag, `TablePointer` invariant, the atoms). Fixed in change set 22.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C21-1 | med | the rule "a record that names no frame holds back `Seal` and `Map` of every frame in every address space" let any cell delay all others by deleting and remaking its tables in a loop; the ABI's text on `Busy` was then wrong | **fixed in the model and spec** (§5.5 rule 8): the covering rule is gone. Instead the removal of a mapping beneath a deleted table waits for that table's record before the mapping stops counting, and nothing else waits. Re-enumerated (the rule off is caught); `another_address_space_never_waits_for_a_table` shows calls in another address space go through with the record unanswered; the checks for waits that grow or never end hold with three cores. `Busy` from `Unmap` documented in the ABI |
+| C21-2 | note | real walks have several steps and rely on the invalidation ending walks under way (the barrier after a broadcast invalidation on arm64) | **stated** in rule 8 |

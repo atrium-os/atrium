@@ -69,10 +69,10 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/out.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 125 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 126 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
-    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 125 exist}"
+    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 126 exist}"
 fi
 
 # The safety rules are lints in the workspace manifest; make sure nobody

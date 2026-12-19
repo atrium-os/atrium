@@ -44,9 +44,12 @@
 //!   out, empty or not, leaves a pending invalidation like `unmap` does,
 //!   one that names the table and so covers everything beneath it; the
 //!   table's memory is not reused until every core has answered; and
-//!   while such an invalidation is pending, `seal` and a writable or
-//!   executable `map` wait whatever frame they are about, because the
-//!   record names no frame (review findings C19-1 and C20-1).
+//!   `unmap` of a mapping that was beneath a deleted table waits for
+//!   that table's invalidation before it lets go of the frame's count,
+//!   so that `seal` cannot succeed while a core still writes the frame
+//!   (review findings C19-1 and C20-1). Only that `unmap` waits: calls
+//!   about other address spaces never meet the record (review finding
+//!   C21-1).
 //!
 //! What is left out: which cores actually need to be told (every other
 //! core is told, always; telling fewer is an optimisation with its own
@@ -184,9 +187,9 @@ pub struct Policy {
     /// A deleted table's memory is reused only when every core has
     /// answered.
     pub reuse_waits: bool,
-    /// An invalidation that names a table, and so no frame, holds back
-    /// `seal` and writable or executable `map` of every frame.
-    pub covering_blocks: bool,
+    /// `unmap` of a mapping whose table was deleted waits for that
+    /// table's invalidation before the mapping stops counting.
+    pub stale_unmap_waits: bool,
 }
 
 impl Policy {
@@ -198,7 +201,7 @@ impl Policy {
         shoot_down: true,
         table_shoot_down: true,
         reuse_waits: true,
-        covering_blocks: true,
+        stale_unmap_waits: true,
     };
 }
 
@@ -503,12 +506,8 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
     /// no TLB holds it.
     #[must_use]
     pub fn reusable(&self, frame: usize) -> bool {
-        let covering = self.policy.covering_blocks;
         self.in_table(frame, |_| true) == Some(false)
-            && !self
-                .blockers(|p| p.of(frame).is_some() || (covering && p.table))
-                .iter()
-                .any(|b| *b)
+            && !self.blockers(|p| p.of(frame).is_some()).iter().any(|b| *b)
     }
 
     /// How many answers from other cores a waiting core still waits for;
@@ -796,10 +795,6 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         let old_writes = |p: &Pending<C, F>| p.of(frame) == Some(Access::Write);
         let old_runs = |p: &Pending<C, F>| p.of(frame) == Some(Access::Exec);
         let same_page = |p: &Pending<C, F>| p.of(frame).is_some() && p.space == space;
-        // A record for a table names no frame and covers every frame.
-        let covering = self.policy.covering_blocks;
-        let old_writes = move |p: &Pending<C, F>| old_writes(p) || (covering && p.table);
-        let old_runs = move |p: &Pending<C, F>| old_runs(p) || (covering && p.table);
         let pending =
             |m: &Self, f: &dyn Fn(&Pending<C, F>) -> bool| m.blockers(f).iter().any(|b| *b);
         match call {
@@ -858,8 +853,15 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
             }
             Call::Unmap { .. } if self.is_stale(space, frame) => {
                 // The table the record names is gone: there is no entry
-                // to clear and nothing of its own to invalidate. Only the
-                // record goes, and with it the frame's count.
+                // to clear and nothing of its own to invalidate. But a
+                // core may still hold the translation until it has
+                // answered the table's invalidation, and until then the
+                // mapping has to count.
+                let of_table = move |p: &Pending<C, F>| p.table && p.space == space;
+                if self.policy.stale_unmap_waits && pending(self, &of_table) {
+                    return self.again(core, call, of_table);
+                }
+                // Only the record goes, and with it the frame's count.
                 let cleared = (|| {
                     *self.table.get_mut(space)?.get_mut(frame)? = None;
                     *self.stale.get_mut(space)?.get_mut(frame)? = false;
