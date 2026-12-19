@@ -491,3 +491,14 @@ Report in project files `reviews/columen/2026-12-19-cs23-review.md`, with the pr
 | C23-3 | med | device mappings were instant | **fixed**: the IOMMU is a party with its own cache; a record naming a device mapping or a destroyed DMA domain waits for it (`a_device_mapping_waits_for_the_iommu`; the rule off is caught) |
 | C23-4 | low | only full budgets | **fixed**: `Delete` and `Revoke` carry a budget, enumerated at 1 and full; a call that would remove more mappings than a record names is cut to the steps that fit |
 | C23-5 | low | one prepared world | **fixed**: a second world with a sealed, endorsed frame that is run and a frame a device writes |
+
+## From the review of change set 24 (3476a55..1f16cb1), 2026-12-19
+
+Report by message. No High; C23-1 to C23-5 closed. The reviewer checked the held
+frame with no capability (tickets, the parent's child count and watermark, a revoke
+of the untyped object, the budget search, the bound on `dead_waits`) and found it
+sound.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C24-1 | low | while a revoker waits, a `Retype` from the same untyped memory got `NoMemory`, which the memory manager cannot tell from full | **fixed** (§5.5, `joined.rs`): `Busy` when a held frame lies in that memory; test `memory_about_to_be_free_reads_as_busy` |

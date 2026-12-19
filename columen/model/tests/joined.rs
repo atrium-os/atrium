@@ -427,6 +427,55 @@ fn a_writable_map_is_held_back_while_a_core_can_still_run_the_frame() {
     }
 }
 
+/// Review finding C24-1: while a revoker waits, the memory its frames
+/// lay in is not free yet. A `Retype` from it is told "busy", not that
+/// the memory is full, and goes through once the revoker is done.
+#[test]
+fn memory_about_to_be_free_reads_as_busy() {
+    const CHILD: u16 = 6;
+    const FRAME: u16 = 7;
+    const NEW: u16 = 8;
+    let mut s = S::boot_full(16).unwrap();
+    let u = S::BOOT_UNTYPED_SLOT;
+    s.retype(u, Kind::Untyped, 12, &[root(CHILD)]).unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
+    s.retype(root(CHILD), Kind::Frame, 0, &[root(FRAME)])
+        .unwrap();
+    s.map(root(FRAME), root(SPACE), Access::Write, None)
+        .unwrap();
+    let mut m = J::<2>::new(s, JoinRules::SPEC);
+    let touch = JoinStep::Touch {
+        core: 1,
+        slot: root(FRAME),
+    };
+    assert_eq!(m.step(touch), Ok(JoinOutcome::Loaded));
+    let revoke = Call::Revoke {
+        slot: root(CHILD),
+        budget: BIG,
+    };
+    assert_eq!(call(&mut m, 0, revoke), JoinOutcome::Waiting);
+    let retype = Call::Retype {
+        untyped: root(CHILD),
+        kind: Kind::Frame,
+        size_bits: 0,
+        dst: root(NEW),
+    };
+    assert_eq!(call(&mut m, 1, retype), JoinOutcome::Busy);
+    m.check().unwrap();
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    assert_eq!(call(&mut m, 1, retype), JoinOutcome::Done);
+    // And really full is still "no memory".
+    let more = Call::Retype {
+        untyped: root(CHILD),
+        kind: Kind::Frame,
+        size_bits: 0,
+        dst: root(9),
+    };
+    assert_eq!(call(&mut m, 1, more), JoinOutcome::Refused(Error::NoMemory));
+    m.check().unwrap();
+}
+
 fn slots() -> [SlotRef; 8] {
     [
         OWNER,

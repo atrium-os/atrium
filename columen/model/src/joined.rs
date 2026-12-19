@@ -613,6 +613,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         let (call, after, progress) = match self.attempt(call) {
             Ok(found) => found,
             Err(Error::Internal) => return Err(JoinError::Internal),
+            // Memory that only held frames take up is about to be free:
+            // "busy", not "full" (review finding C24-1).
+            Err(Error::NoMemory) if self.held_in(call) => return Ok(JoinOutcome::Busy),
             Err(e) => return Ok(JoinOutcome::Refused(e)),
         };
         let outcome = match progress {
@@ -680,6 +683,29 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             self.caps = after;
         }
         self.post(core, mappings, spaces, device, progress)
+    }
+
+    /// Whether the call is a `Retype` from untyped memory in which a held
+    /// frame lies, directly or in an untyped object made from it.
+    fn held_in(&self, call: KernelCall) -> bool {
+        let KernelCall::Retype { untyped, .. } = call else {
+            return false;
+        };
+        let Some(source) = self.caps.cap(untyped).ok().flatten().map(|c| c.obj) else {
+            return false;
+        };
+        self.caps.objs.iter().filter(|o| o.held > 0).any(|o| {
+            let mut at = o.parent;
+            // The chain of untyped parents is bounded by the object count.
+            for _ in 0..O {
+                match at {
+                    Some(p) if p == source => return true,
+                    Some(p) => at = self.caps.objs.get(usize::from(p.0)).and_then(|o| o.parent),
+                    None => return false,
+                }
+            }
+            false
+        })
     }
 
     /// Leave a record for the other cores, forget what it names on this

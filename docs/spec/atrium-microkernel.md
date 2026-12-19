@@ -913,7 +913,10 @@ subject. The rules above become rules about real operations:
   meanwhile; it is released when the record goes. No call is refused or delayed for
   it. Memory is therefore never handed out again while a core or a device can
   reach it, and an untyped object's memory is not reused while a frame made from it
-  is held, since the frame still counts as its child.
+  is held, since the frame still counts as its child. A `Retype` that finds no room
+  only because of held frames returns `Busy`, not `NoMemory`: the memory is about to
+  be free, and the memory manager must be able to tell that from full (review
+  finding C24-1).
 - **A record names a bounded number of mappings.** A `Delete` or `Revoke` that
   would remove more does as many of its steps as fit, waits, returns `Preempted`,
   and is made again; what it has done stays done.
