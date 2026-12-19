@@ -77,7 +77,7 @@ mod ops;
 mod state;
 mod tree;
 
-pub use cores::{Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step, StepError};
+pub use cores::{Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step, StepError, Table};
 pub use invariants::Violation;
 pub use state::{
     Access, Cap, Error, Kind, Mapping, ObjId, Progress, Rights, SlotRef, State, ADDRESS_SPACE_BITS,

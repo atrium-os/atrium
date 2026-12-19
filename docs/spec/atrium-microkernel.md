@@ -476,8 +476,7 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
     the caller waits for the answers, and **the table's memory is not reused, by
     `Retype` or as a table elsewhere, until all have answered**. That the table was
     empty changes nothing: the pointer to it was cached, not its entries (review
-    finding C19-1). This is rule 8 of §5.5 and is not in the lock model yet; it is
-    the first thing the join has to model.
+    finding C19-1). This is rule 8 of §5.5, and the lock model enumerates it.
   - **`PageTable.Unmap` takes out an empty table** and returns `NotEmpty` for one
     that still holds entries: unmap what is under it first. Afterwards the table
     can be installed again.
@@ -820,11 +819,7 @@ interleaving of two and three cores:
    The request it sends must also empty each core's cache of intermediate tables
    for that address space, and the IOMMU's for a DMA domain. The table's memory
    counts as in use until every party has answered, so `Retype` cannot hand it out
-   and it cannot be installed elsewhere before that. **Not in the model yet**: its
-   records name frames only. It is modelled at the join with the capability model,
-   as a second kind of entry in a record, with the property "no core holds a
-   pointer to memory that is no longer a table" checked in every reachable state
-   (review finding C19-1).
+   and it cannot be installed elsewhere before that (review finding C19-1).
 
    **A record that names no frame covers every frame.** A record for a whole address
    space (rule 7) or for a table (this rule) removes translations of frames it does
@@ -838,12 +833,23 @@ interleaving of two and three cores:
    detach had not yet reached (review finding C20-1). The rule is deliberately
    coarse: such records are made only when a table or an address space is removed
    and live for one round of requests. Tracking which frames a table covered would
-   narrow it and is left until a measurement asks. The join checks it as: after
-   `Frame.Unmap` returns, no core holds the frame at the old access unless a record
-   that names the frame, or covers it, is still unanswered; and `Seal` never
-   succeeds while one is.
+   narrow it and is left until a measurement asks.
 
-What the model shows. With the first seven rules, in every reachable state: every translation
+   In the model (`cores.rs`) each address space has one table below its root, each
+   core remembers whether it has walked it, and four calls delete the table as it
+   is, take it out empty, install one, and reuse a deleted table's memory. Every
+   interleaving of two and three cores is enumerated with these calls
+   (`tests/cores.rs`, about 13 million states more). In every reachable state: a
+   core remembers only a table that is installed or one it has been asked to
+   forget, never memory that has stopped being a table; every translation a core
+   holds is in an installed table or covered by a record; no sealed frame is
+   writable anywhere. With any one of the three parts switched off (no request when
+   a table goes, reuse without waiting, `Seal` not waiting for a record that names
+   no frame) the enumeration finds the failure. Not modelled: more than one table
+   in an address space and levels of tables, the entry counts, records by
+   generation, the IOMMU as a party.
+
+What the model shows. With these rules, in every reachable state: every translation
 any core holds is in the page table or is covered by a pending invalidation naming
 that core; no sealed frame is writable in any table or TLB; no frame is writable in
 one place and executable in another; and a state with nothing in progress can always
@@ -860,7 +866,7 @@ while spinning for the lock is not needed against deadlock, but without it the w
 no longer bounded by the answers (an `Unmap` would wait for each spinner to get the
 lock and finish its call); both rules stay.
 
-Not covered yet, and open: rule 8; telling only the cores that can hold the translation
+Not covered yet, and open: telling only the cores that can hold the translation
 instead of all of them (an optimisation with its own argument, by address-space
 activity masks, which must also count translations loaded while a core is in the
 kernel and speculatively); the batching of rule 7 inside `Revoke` and CNode deletion, which belongs to the join

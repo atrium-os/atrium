@@ -37,6 +37,17 @@
 //! that the model without a rule deadlocks or lets a sealed frame be
 //! written: a model that could not fail would show nothing.
 //!
+//! - **Translation tables are memory too.** Each address space has one
+//!   table below its root here. A core that has walked it remembers where
+//!   it is (the paging-structure or walk cache), and can go on loading
+//!   what it holds after the kernel has taken it out. So taking a table
+//!   out, empty or not, leaves a pending invalidation like `unmap` does,
+//!   one that names the table and so covers everything beneath it; the
+//!   table's memory is not reused until every core has answered; and
+//!   while such an invalidation is pending, `seal` and a writable or
+//!   executable `map` wait whatever frame they are about, because the
+//!   record names no frame (review findings C19-1 and C20-1).
+//!
 //! What is left out: which cores actually need to be told (every other
 //! core is told, always; telling fewer is an optimisation with its own
 //! proof to do), address-space switches (a core stays in one address
@@ -69,14 +80,47 @@ pub enum Call {
     /// the deletion of a CNode or a batched unmap does. One invalidation
     /// covers them all (review finding C12-2).
     UnmapAll,
+    /// Delete the address space's table as it is: what deleting or
+    /// revoking the last capability to a `PageTable` does. It cannot be
+    /// refused for holding entries, so what was mapped beneath it stays
+    /// recorded (and counted) until each is unmapped, and can no longer
+    /// be reached.
+    DeleteTable,
+    /// Take the table out, alive, to be installed again later. Only an
+    /// empty table.
+    UnmapTable,
+    /// Install a table: the one taken out, or a new one once the old
+    /// one's memory is gone.
+    MapTable,
+    /// Make the deleted table's memory into something else (a frame the
+    /// caller fills, say).
+    ReuseTable,
+}
+
+/// Where the table of an address space is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Table {
+    /// In the address space's tree: the hardware walks it.
+    Installed,
+    /// Taken out empty, alive, not reachable.
+    Out,
+    /// Deleted. Its memory is still what it was.
+    Deleted,
+    /// Deleted and its memory made into something else. The address
+    /// space has no table.
+    Reused,
 }
 
 impl Call {
     const fn frame(self) -> usize {
         match self {
             Call::Map { frame, .. } | Call::Unmap { frame } | Call::Seal { frame } => frame,
-            // Names no single frame; `run` never asks.
-            Call::UnmapAll => usize::MAX,
+            // Name no single frame; `run` never asks.
+            Call::UnmapAll
+            | Call::DeleteTable
+            | Call::UnmapTable
+            | Call::MapTable
+            | Call::ReuseTable => usize::MAX,
         }
     }
 }
@@ -135,6 +179,14 @@ pub struct Policy {
     /// `unmap` tells the other cores at all, and the mapping counts until
     /// they have answered.
     pub shoot_down: bool,
+    /// Taking a table out tells the other cores, like `unmap`.
+    pub table_shoot_down: bool,
+    /// A deleted table's memory is reused only when every core has
+    /// answered.
+    pub reuse_waits: bool,
+    /// An invalidation that names a table, and so no frame, holds back
+    /// `seal` and writable or executable `map` of every frame.
+    pub covering_blocks: bool,
 }
 
 impl Policy {
@@ -144,6 +196,9 @@ impl Policy {
         poll_while_spinning: true,
         poll_while_waiting: true,
         shoot_down: true,
+        table_shoot_down: true,
+        reuse_waits: true,
+        covering_blocks: true,
     };
 }
 
@@ -209,6 +264,11 @@ pub enum Refusal {
     /// A mapping in the table rules this out: the frame is written, or
     /// run, somewhere.
     Conflict,
+    /// The address space has no table installed (or, for the calls that
+    /// take one out, none to take).
+    NoTable,
+    /// The table still holds entries.
+    NotEmpty,
 }
 
 /// What a step did.
@@ -262,6 +322,10 @@ pub enum Broken {
     Lock,
     /// The tables themselves are malformed.
     Malformed,
+    /// A core remembers where a table was, and the kernel does not know
+    /// it does, or the memory is no longer a table: the hardware would
+    /// walk whatever is there now.
+    TablePointer,
 }
 
 /// A mapping removed from the table that some cores may still hold. Each
@@ -277,6 +341,9 @@ struct Pending<const C: usize, const F: usize> {
     /// number of entries, and a batch that is full is sent before the
     /// next mapping is removed.
     removed: [Option<Access>; F],
+    /// The record is for the address space's table itself: the pointer to
+    /// it, and with it everything beneath, whatever `removed` lists.
+    table: bool,
     /// The cores that have not answered yet.
     waiting: [bool; C],
 }
@@ -300,6 +367,8 @@ struct Core<const C: usize, const F: usize> {
     mode: Mode<C>,
     /// The translations this core holds, for its own address space.
     tlb: [Option<Access>; F],
+    /// Whether the core remembers where its address space's table is.
+    walk: bool,
     /// Invalidation requests not yet served, by the core that asked.
     inbox: [bool; C],
 }
@@ -311,8 +380,15 @@ pub struct Machine<const C: usize, const S: usize, const F: usize> {
     policy: Policy,
     lock: Option<usize>,
     cores: [Core<C, F>; C],
-    /// The page tables: what each address space maps.
+    /// What each address space maps: the record of each mapping, as its
+    /// frame capability holds it.
     table: [[Option<Access>; F]; S],
+    /// Whether a mapping's record names a table that has been deleted.
+    /// Such a mapping is in no table the address space has now; it still
+    /// counts, and only unmapping it clears it.
+    stale: [[bool; F]; S],
+    /// Each address space's table.
+    tables: [Table; S],
     /// Each core's record.
     pending: [Option<Pending<C, F>>; C],
     sealed: [bool; F],
@@ -337,9 +413,12 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
             cores: [Core {
                 mode: Mode::User,
                 tlb: [None; F],
+                walk: false,
                 inbox: [false; C],
             }; C],
             table: [[None; F]; S],
+            stale: [[false; F]; S],
+            tables: [Table::Installed; S],
             pending: [None; C],
             sealed: [false; F],
         }
@@ -377,6 +456,26 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
             .flatten()
     }
 
+    /// Where an address space's table is.
+    #[must_use]
+    pub fn table_of(&self, space: usize) -> Option<Table> {
+        self.tables.get(space).copied()
+    }
+
+    /// Whether a core remembers where its address space's table is.
+    #[must_use]
+    pub fn walks(&self, core: usize) -> bool {
+        self.cores.get(core).is_some_and(|c| c.walk)
+    }
+
+    fn is_stale(&self, space: usize, frame: usize) -> bool {
+        self.stale
+            .get(space)
+            .and_then(|row| row.get(frame))
+            .copied()
+            .unwrap_or(false)
+    }
+
     /// What a core's TLB holds for a frame.
     #[must_use]
     pub fn cached(&self, core: usize, frame: usize) -> Option<Access> {
@@ -404,8 +503,12 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
     /// no TLB holds it.
     #[must_use]
     pub fn reusable(&self, frame: usize) -> bool {
+        let covering = self.policy.covering_blocks;
         self.in_table(frame, |_| true) == Some(false)
-            && !self.blockers(|p| p.of(frame).is_some()).iter().any(|b| *b)
+            && !self
+                .blockers(|p| p.of(frame).is_some() || (covering && p.table))
+                .iter()
+                .any(|b| *b)
     }
 
     /// How many answers from other cores a waiting core still waits for;
@@ -545,16 +648,26 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         if permits(held, access) {
             return Ok(Outcome::Allowed);
         }
-        // A miss: the hardware reads the table, asking no one.
+        // A miss: the hardware reads the table, asking no one. It finds
+        // the table through the address space's root, or where it
+        // remembers the table to be.
+        let stale = self.is_stale(space, frame);
+        let remembers = self.core(core)?.walk;
+        let readable = match self.table_of(space).ok_or(StepError::Internal)? {
+            Table::Installed => !stale,
+            // What the deleted table held is still in its memory.
+            Table::Deleted => remembers && stale,
+            // Empty when it was taken out; or no longer a table at all,
+            // which the invariants report.
+            Table::Out | Table::Reused => false,
+        };
         let entry = self.mapped(space, frame);
-        if !permits(entry, access) {
+        if !readable || !permits(entry, access) {
             return Ok(Outcome::Fault);
         }
-        *self
-            .core_mut(core)?
-            .tlb
-            .get_mut(frame)
-            .ok_or(StepError::Internal)? = entry;
+        let c = self.core_mut(core)?;
+        c.walk = true;
+        *c.tlb.get_mut(frame).ok_or(StepError::Internal)? = entry;
         Ok(Outcome::Allowed)
     }
 
@@ -574,9 +687,12 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
             let p = record.as_mut().ok_or(StepError::Internal)?;
             if p.space == own {
                 for (held, removed) in c.tlb.iter_mut().zip(p.removed.iter()) {
-                    if removed.is_some() {
+                    if removed.is_some() || p.table {
                         *held = None;
                     }
+                }
+                if p.table {
+                    c.walk = false;
                 }
             }
             *p.waiting.get_mut(core).ok_or(StepError::Internal)? = false;
@@ -662,8 +778,12 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         let space = Self::space_of(core).ok_or(StepError::Internal)?;
         let frame = call.frame();
         let refuse = |r| Outcome::Refused(r);
-        if call == Call::UnmapAll {
-            return self.unmap(core, space, [true; F]);
+        match call {
+            Call::UnmapAll => return self.unmap(core, space, [true; F]),
+            Call::DeleteTable | Call::UnmapTable | Call::MapTable | Call::ReuseTable => {
+                return self.table_call(core, space, call);
+            }
+            Call::Map { .. } | Call::Unmap { .. } | Call::Seal { .. } => {}
         }
         if frame >= F {
             return self.leave(core, refuse(Refusal::BadFrame));
@@ -676,12 +796,19 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         let old_writes = |p: &Pending<C, F>| p.of(frame) == Some(Access::Write);
         let old_runs = |p: &Pending<C, F>| p.of(frame) == Some(Access::Exec);
         let same_page = |p: &Pending<C, F>| p.of(frame).is_some() && p.space == space;
+        // A record for a table names no frame and covers every frame.
+        let covering = self.policy.covering_blocks;
+        let old_writes = move |p: &Pending<C, F>| old_writes(p) || (covering && p.table);
+        let old_runs = move |p: &Pending<C, F>| old_runs(p) || (covering && p.table);
         let pending =
             |m: &Self, f: &dyn Fn(&Pending<C, F>) -> bool| m.blockers(f).iter().any(|b| *b);
         match call {
             Call::Map { access, .. } => {
                 if self.mapped(space, frame).is_some() {
                     return self.leave(core, refuse(Refusal::AlreadyMapped));
+                }
+                if self.table_of(space) != Some(Table::Installed) {
+                    return self.leave(core, refuse(Refusal::NoTable));
                 }
                 // The old translation of this very page is still about.
                 if pending(self, &same_page) {
@@ -729,13 +856,109 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
                 *self.sealed.get_mut(frame).ok_or(StepError::Internal)? = true;
                 self.leave(core, Outcome::Done)
             }
+            Call::Unmap { .. } if self.is_stale(space, frame) => {
+                // The table the record names is gone: there is no entry
+                // to clear and nothing of its own to invalidate. Only the
+                // record goes, and with it the frame's count.
+                let cleared = (|| {
+                    *self.table.get_mut(space)?.get_mut(frame)? = None;
+                    *self.stale.get_mut(space)?.get_mut(frame)? = false;
+                    Some(())
+                })();
+                cleared.ok_or(StepError::Internal)?;
+                self.leave(core, Outcome::Done)
+            }
             Call::Unmap { .. } => {
                 let mut which = [false; F];
                 *which.get_mut(frame).ok_or(StepError::Internal)? = true;
                 self.unmap(core, space, which)
             }
             // Handled above.
-            Call::UnmapAll => Err(StepError::Internal),
+            Call::UnmapAll
+            | Call::DeleteTable
+            | Call::UnmapTable
+            | Call::MapTable
+            | Call::ReuseTable => Err(StepError::Internal),
+        }
+    }
+
+    fn table_call(&mut self, core: usize, space: usize, call: Call) -> Result<Outcome, StepError> {
+        let refuse = |r| Outcome::Refused(r);
+        let state = self.table_of(space).ok_or(StepError::Internal)?;
+        // The invalidation of this address space's table, while some core
+        // has yet to answer it.
+        let of_table = move |p: &Pending<C, F>| p.table && p.space == space;
+        let pending = self.blockers(of_table).iter().any(|b| *b);
+        let live = |m: &Self| {
+            m.table
+                .get(space)
+                .zip(m.stale.get(space))
+                .is_some_and(|(row, stale)| {
+                    row.iter()
+                        .zip(stale.iter())
+                        .any(|(e, s)| e.is_some() && !*s)
+                })
+        };
+        match call {
+            Call::DeleteTable | Call::UnmapTable => {
+                if state != Table::Installed {
+                    return self.leave(core, refuse(Refusal::NoTable));
+                }
+                let next = if call == Call::UnmapTable {
+                    if live(self) {
+                        return self.leave(core, refuse(Refusal::NotEmpty));
+                    }
+                    Table::Out
+                } else {
+                    // What it held is out of reach from here on, and the
+                    // records of it name a table that is gone.
+                    let rows = self.table.get(space).zip(self.stale.get_mut(space));
+                    let (row, stale) = rows.ok_or(StepError::Internal)?;
+                    for (entry, s) in row.iter().zip(stale.iter_mut()) {
+                        *s = entry.is_some();
+                    }
+                    Table::Deleted
+                };
+                *self.tables.get_mut(space).ok_or(StepError::Internal)? = next;
+                // The kernel flushes its own core before it goes on.
+                let own = self.core_mut(core)?;
+                own.tlb = [None; F];
+                own.walk = false;
+                if !self.policy.table_shoot_down {
+                    return self.leave(core, Outcome::Done);
+                }
+                self.post(core, space, [None; F], true)
+            }
+            Call::MapTable => {
+                match state {
+                    Table::Installed => return self.leave(core, refuse(Refusal::AlreadyMapped)),
+                    // The model has one table's worth of memory for each
+                    // address space: a new table comes when the deleted
+                    // one's memory is gone.
+                    Table::Deleted => return self.leave(core, refuse(Refusal::NoTable)),
+                    Table::Out | Table::Reused => {}
+                }
+                // Not installed again while a core may still be told to
+                // forget it.
+                if pending {
+                    return self.again(core, call, of_table);
+                }
+                *self.tables.get_mut(space).ok_or(StepError::Internal)? = Table::Installed;
+                self.leave(core, Outcome::Done)
+            }
+            Call::ReuseTable => {
+                if state != Table::Deleted {
+                    return self.leave(core, refuse(Refusal::NoTable));
+                }
+                if self.policy.reuse_waits && pending {
+                    return self.again(core, call, of_table);
+                }
+                *self.tables.get_mut(space).ok_or(StepError::Internal)? = Table::Reused;
+                self.leave(core, Outcome::Done)
+            }
+            Call::Map { .. } | Call::Unmap { .. } | Call::Seal { .. } | Call::UnmapAll => {
+                Err(StepError::Internal)
+            }
         }
     }
 
@@ -744,14 +967,18 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
     fn unmap(&mut self, core: usize, space: usize, which: [bool; F]) -> Result<Outcome, StepError> {
         let mut removed = [None; F];
         let row = self.table.get_mut(space).ok_or(StepError::Internal)?;
+        let stale = self.stale.get(space).ok_or(StepError::Internal)?;
         let own = self.cores.get_mut(core).ok_or(StepError::Internal)?;
-        for (((entry, chosen), gone), held) in row
+        for ((((entry, chosen), gone), held), stale) in row
             .iter_mut()
             .zip(which.iter())
             .zip(removed.iter_mut())
             .zip(own.tlb.iter_mut())
+            .zip(stale.iter())
         {
-            if *chosen && entry.is_some() {
+            // A record that names a deleted table is not an entry of the
+            // table there is now.
+            if *chosen && entry.is_some() && !*stale {
                 // Out of the table first: from here on no TLB can load it.
                 *gone = entry.take();
                 *held = None;
@@ -763,6 +990,17 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         if !self.policy.shoot_down {
             return self.leave(core, Outcome::Done);
         }
+        self.post(core, space, removed, false)
+    }
+
+    /// Leave an invalidation for the other cores and wait for them.
+    fn post(
+        &mut self,
+        core: usize,
+        space: usize,
+        removed: [Option<Access>; F],
+        table: bool,
+    ) -> Result<Outcome, StepError> {
         let mut waiting = [false; C];
         for (other, (c, w)) in self.cores.iter_mut().zip(waiting.iter_mut()).enumerate() {
             // Whoever waits for this core's previous invalidation does not
@@ -783,6 +1021,7 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         *record = Some(Pending {
             space,
             removed,
+            table,
             waiting,
         });
         if !self.policy.holder_waits {
@@ -833,15 +1072,35 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
                 let Some(held) = *held else { continue };
                 // Every translation a core holds is in the table, or the
                 // kernel knows this core has yet to forget it.
-                let in_table = self.mapped(own, frame) == Some(held);
+                let in_table = self.mapped(own, frame) == Some(held)
+                    && self.table_of(own) == Some(Table::Installed)
+                    && !self.is_stale(own, frame);
                 let known = self.pending.iter().flatten().any(|p| {
                     p.space == own
-                        && p.of(frame) == Some(held)
+                        && (p.of(frame) == Some(held) || p.table)
                         && p.waiting.get(i).copied().unwrap_or(false)
                 });
                 if !in_table && !known {
                     return Err(Broken::StaleEntry);
                 }
+            }
+            // A core remembers only a table that is where it was, or one
+            // the kernel has asked it to forget; and never memory that
+            // has stopped being a table.
+            if c.walk {
+                let told = self.pending.iter().flatten().any(|p| {
+                    p.space == own && p.table && p.waiting.get(i).copied().unwrap_or(false)
+                });
+                match self.table_of(own) {
+                    Some(Table::Installed) => {}
+                    Some(Table::Out | Table::Deleted) if told => {}
+                    _ => return Err(Broken::TablePointer),
+                }
+            }
+        }
+        for (row, stale) in self.table.iter().zip(self.stale.iter()) {
+            if row.iter().zip(stale.iter()).any(|(e, s)| *s && e.is_none()) {
+                return Err(Broken::Malformed);
             }
         }
         // A core has a record exactly while it is finishing an unmap, and
@@ -849,7 +1108,9 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         for (c, record) in self.cores.iter().zip(self.pending.iter()) {
             let unmapping = matches!(c.mode, Mode::WaitAcks | Mode::Finishing);
             if record.is_some() != unmapping
-                || record.is_some_and(|p| p.space >= S || p.removed.iter().all(Option::is_none))
+                || record.is_some_and(|p| {
+                    p.space >= S || (!p.table && p.removed.iter().all(Option::is_none))
+                })
                 || (c.mode == Mode::Finishing && record.is_some_and(|p| p.active()))
             {
                 return Err(Broken::Requests);

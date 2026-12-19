@@ -28,3 +28,10 @@ todo = "deny"
 unimplemented = "deny"
 arithmetic_side_effects = "deny"
 as_conversions = "deny"
+
+# The tests enumerate tens of millions of states. Optimise them, and keep
+# the checks a debug build has.
+[profile.test]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true

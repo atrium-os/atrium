@@ -25,11 +25,11 @@
 
 use std::collections::HashMap;
 
-use columen_model::{Access, Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step};
+use columen_model::{Access, Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step, Table};
 
 const ACCESSES: [Access; 3] = [Access::Read, Access::Write, Access::Exec];
 
-fn steps(cores: usize, frames: usize) -> Vec<Step> {
+fn steps(cores: usize, frames: usize, tables: bool) -> Vec<Step> {
     let mut out = Vec::new();
     for core in 0..cores {
         for frame in 0..frames {
@@ -57,6 +57,16 @@ fn steps(cores: usize, frames: usize) -> Vec<Step> {
             core,
             call: Call::UnmapAll,
         });
+        if tables {
+            for call in [
+                Call::DeleteTable,
+                Call::UnmapTable,
+                Call::MapTable,
+                Call::ReuseTable,
+            ] {
+                out.push(Step::Enter { core, call });
+            }
+        }
         out.push(Step::Acquire { core });
         out.push(Step::Run { core });
         out.push(Step::Interrupt { core });
@@ -110,10 +120,27 @@ struct Report {
     sealed: usize,
     refused_conflict: usize,
     max_waiters: usize,
+    /// States by where some address space's table is: taken out,
+    /// deleted, its memory reused.
+    table_out: usize,
+    table_deleted: usize,
+    table_reused: usize,
+    /// States in which a core remembers a table that is not installed.
+    remembered: usize,
+    not_empty: usize,
 }
 
 fn explore<const C: usize, const S: usize, const F: usize>(policy: Policy) -> Report {
-    let all = steps(C, F);
+    explore_with::<C, S, F>(policy, false)
+}
+
+/// `tables` adds the calls that delete, take out, install and reuse the
+/// address spaces' translation tables.
+fn explore_with<const C: usize, const S: usize, const F: usize>(
+    policy: Policy,
+    tables: bool,
+) -> Report {
+    let all = steps(C, F, tables);
     let start = Machine::<C, S, F>::new(policy);
     let mut index: HashMap<Machine<C, S, F>, usize> = HashMap::new();
     let mut states = vec![start.clone()];
@@ -180,6 +207,7 @@ fn explore<const C: usize, const S: usize, const F: usize>(policy: Policy) -> Re
                 Ok(Outcome::Busy) => report.busy += 1,
                 Ok(Outcome::Waiting) => report.waiting += 1,
                 Ok(Outcome::Refused(Refusal::Conflict)) => report.refused_conflict += 1,
+                Ok(Outcome::Refused(Refusal::NotEmpty)) => report.not_empty += 1,
                 Ok(_) => {}
             }
             if s == state {
@@ -220,6 +248,13 @@ fn explore<const C: usize, const S: usize, const F: usize>(policy: Policy) -> Re
         if (0..F).any(|f| state.is_sealed(f)) {
             report.sealed += 1;
         }
+        let any_table = |t| (0..S).any(|s| state.table_of(s) == Some(t));
+        report.table_out += usize::from(any_table(Table::Out));
+        report.table_deleted += usize::from(any_table(Table::Deleted));
+        report.table_reused += usize::from(any_table(Table::Reused));
+        if (0..C).any(|c| state.walks(c) && state.table_of(c % S) != Some(Table::Installed)) {
+            report.remembered += 1;
+        }
         next += 1;
     }
     // Backwards from the states with nothing in progress.
@@ -242,7 +277,7 @@ fn explore<const C: usize, const S: usize, const F: usize>(policy: Policy) -> Re
     }
     report.states = states.len();
     report.stuck = reaches.iter().filter(|r| !**r).count();
-    eprintln!("cores {C}, spaces {S}, frames {F}, {policy:?}: {report:?}");
+    eprintln!("cores {C}, spaces {S}, frames {F}, tables {tables}, {policy:?}: {report:?}");
     report
 }
 
@@ -503,4 +538,149 @@ fn one_invalidation_covers_a_batch_of_mappings() {
         Outcome::Refused(Refusal::NotMapped)
     );
     assert!(m.is_quiescent());
+}
+
+/// With the calls on translation tables: everything `sound` asks, and
+/// the table was deleted, taken out, reinstalled and its memory reused,
+/// with a core still remembering it along the way.
+fn sound_with_tables<const C: usize>(r: &Report) {
+    sound::<C>(r);
+    assert!(r.table_out > 0 && r.table_deleted > 0 && r.table_reused > 0);
+    assert!(r.remembered > 0 && r.not_empty > 0);
+}
+
+/// Review findings C19-1 and C20-1, enumerated: no core ever remembers a
+/// table the kernel has not asked it to forget, or memory that has
+/// stopped being a table; and no sealed frame is written through a
+/// translation that a deleted table left behind.
+#[test]
+fn tables_two_cores_every_interleaving() {
+    sound_with_tables::<2>(&explore_with::<2, 1, 1>(Policy::SPEC, true));
+}
+
+#[test]
+fn tables_two_address_spaces_every_interleaving() {
+    // One core in each address space: whoever takes a table out is the
+    // only core that could remember it, so nobody ever does.
+    let r = explore_with::<2, 2, 1>(Policy::SPEC, true);
+    sound::<2>(&r);
+    assert!(r.table_out > 0 && r.table_deleted > 0 && r.table_reused > 0);
+    assert_eq!(r.remembered, 0);
+}
+
+#[test]
+fn tables_three_cores_every_interleaving() {
+    sound_with_tables::<3>(&explore_with::<3, 1, 1>(Policy::SPEC, true));
+}
+
+/// Each of the three table rules is needed: without it the enumeration
+/// finds the failure the rule is there to prevent.
+#[test]
+fn what_each_table_rule_is_needed_for() {
+    // Taking a table out without telling the other cores.
+    let quiet = explore_with::<2, 1, 1>(
+        Policy {
+            table_shoot_down: false,
+            ..Policy::SPEC
+        },
+        true,
+    );
+    assert!(
+        matches!(
+            quiet.broken,
+            Some(Broken::TablePointer | Broken::StaleEntry)
+        ),
+        "{quiet:?}"
+    );
+    // Reusing a deleted table's memory before every core has answered.
+    let early = explore_with::<2, 1, 1>(
+        Policy {
+            reuse_waits: false,
+            ..Policy::SPEC
+        },
+        true,
+    );
+    assert_eq!(early.broken, Some(Broken::TablePointer), "{early:?}");
+    // Sealing while an invalidation that names no frame is pending.
+    let narrow = explore_with::<2, 1, 1>(
+        Policy {
+            covering_blocks: false,
+            ..Policy::SPEC
+        },
+        true,
+    );
+    assert!(
+        matches!(
+            narrow.broken,
+            Some(Broken::SealedWritable | Broken::WritableAndExecutable)
+        ),
+        "{narrow:?}"
+    );
+}
+
+/// Review finding C20-1, step by step. Core 1 holds a writable
+/// translation under the table. Core 0 deletes the table. Core 2 unmaps
+/// the frame, which has nothing left to invalidate, and then seals it:
+/// the seal must wait for core 1 to answer the table's invalidation.
+#[test]
+fn seal_waits_for_a_deleted_table_to_be_forgotten() {
+    type M = Machine<3, 1, 1>;
+    let mut m = M::new(Policy::SPEC);
+    let call = |m: &mut M, core, call| {
+        m.step(Step::Enter { core, call }).unwrap();
+        m.step(Step::Acquire { core }).unwrap();
+        m.step(Step::Run { core }).unwrap()
+    };
+    let write = Access::Write;
+    let map = Call::Map {
+        frame: 0,
+        access: write,
+    };
+    let touch = Step::Touch {
+        core: 1,
+        frame: 0,
+        access: write,
+    };
+    assert_eq!(call(&mut m, 0, map), Outcome::Done);
+    assert_eq!(m.step(touch), Ok(Outcome::Allowed));
+    assert!(m.walks(1));
+    assert_eq!(call(&mut m, 0, Call::DeleteTable), Outcome::Waiting);
+    assert_eq!(m.table_of(0), Some(Table::Deleted));
+    // The record of the mapping is still there and still counts.
+    assert_eq!(m.mapped(0, 0), Some(write));
+    assert_eq!(call(&mut m, 2, Call::Unmap { frame: 0 }), Outcome::Done);
+    assert_eq!(m.mapped(0, 0), None);
+    // Core 1 still writes, and the kernel knows.
+    assert_eq!(m.step(touch), Ok(Outcome::Allowed));
+    assert!(!m.reusable(0));
+    m.check().unwrap();
+    assert_eq!(call(&mut m, 2, Call::Seal { frame: 0 }), Outcome::Again);
+    assert!(!m.is_sealed(0));
+    // Nor is the table's memory reused yet.
+    m.step(Step::Poll { core: 2 }).unwrap();
+    m.step(Step::Interrupt { core: 1 }).unwrap();
+    assert!(!m.walks(1));
+    assert_eq!(m.step(touch), Ok(Outcome::Fault));
+    m.step(Step::Resume { core: 2 }).unwrap();
+    m.step(Step::Acquire { core: 2 }).unwrap();
+    assert_eq!(m.step(Step::Run { core: 2 }), Ok(Outcome::Done));
+    assert!(m.is_sealed(0));
+    m.step(Step::Resume { core: 0 }).unwrap();
+    assert_eq!(m.step(Step::Resume { core: 0 }), Ok(Outcome::Done));
+    assert_eq!(call(&mut m, 0, Call::ReuseTable), Outcome::Done);
+    assert_eq!(m.table_of(0), Some(Table::Reused));
+    // No table: nothing can be mapped until a new one is installed.
+    let read = Call::Map {
+        frame: 0,
+        access: Access::Read,
+    };
+    assert_eq!(call(&mut m, 1, read), Outcome::Refused(Refusal::NoTable));
+    assert_eq!(call(&mut m, 1, Call::MapTable), Outcome::Done);
+    assert_eq!(call(&mut m, 1, read), Outcome::Done);
+    assert_eq!(
+        call(&mut m, 1, Call::UnmapTable),
+        Outcome::Refused(Refusal::NotEmpty)
+    );
+    assert!(m.is_quiescent());
+    m.check().unwrap();
 }
