@@ -518,32 +518,56 @@ interleaving of two and three cores:
 4. **Calls that depend on the counts wait for pending invalidations.** `Seal`, a
    writable or executable `Map`, and anything that would reuse the frame's memory
    (the reset of an untyped object's watermark, §3.3) give the lock back when the only
-   thing in their way is a pending invalidation, wait for it, and try again. If a
-   mapping still in a table is in the way they are refused as before. The wait is
-   bounded by the other cores' interrupt latency, not by any other party's goodwill.
+   thing in their way is a pending invalidation, wait, and try again. If a mapping
+   still in a table is in the way they are refused as before. **They wait for exactly
+   the invalidations that were in the way when they looked, and for no later ones**:
+   `Seal` for removed writable mappings of the frame, a writable `Map` for removed
+   executable ones, an executable `Map` for removed writable ones, any `Map` for a
+   removed mapping of the same page. So the wait only shrinks, and ends when the cores
+   named have served their requests; no stream of new calls by others can prolong it
+   (review finding C11-2). When the call is tried again a mapping made meanwhile can
+   refuse it, as it could have before.
 5. **`Unmap` returns when the mapping is gone everywhere.** The caller waits, without
    the lock, until every core has answered. After it returns nothing can reach the
    frame through that mapping; revocation by the memory manager relies on this.
+6. **Each core has one invalidation record, which only it makes and retires.** A core
+   does one `Unmap` at a time, so one record per core is enough. The core fills it in
+   under the lock and retires it, without the lock, after it has seen every answer;
+   other cores only clear their own flag in it. Because nobody else ever makes a
+   record in that place, "see that all have answered" and "retire" need not be one
+   atomic operation, and are not in the model. (With one shared record per page, a
+   late retiring erased a newer invalidation of the same page, and the frame looked
+   reusable while a core could still write it: review finding C11-1.) The record
+   carries a sequence number, raised at each new invalidation, so that a core waiting
+   under rule 4 can tell the invalidation it waits for from the same core's next one.
 
-What the model shows. With all five rules, in every reachable state: every translation
+What the model shows. With all six rules, in every reachable state: every translation
 any core holds is in the page table or is covered by a pending invalidation naming
 that core; no sealed frame is writable in any table or TLB; no frame is writable in
 one place and executable in another; and a state with nothing in progress can always
-be reached (no deadlock, no call that can never finish). Switch a rule off and the
+be reached (no deadlock, no call that can never finish). Waiting is bounded in this
+sense: no step of another core ever makes a waiting core wait for more answers, and
+once every core has served its requests (the lock holder first finishing its call) no
+core waits for anything. Switch a rule off and the
 same check fails as expected: a holder that waits with the lock deadlocks against a
 core that spins without polling (H4 as found); two cores waiting for each other
 without polling never finish; without rule 3 a core writes through a translation the
 kernel has forgotten. It also shows which rule is for what: once rule 1 holds, polling
-while spinning for the lock is not needed against deadlock, only for latency (an
-`Unmap` would otherwise wait for each spinner to get the lock and finish its call);
-both rules stay, so that neither depends on the other.
+while spinning for the lock is not needed against deadlock, but without it the wait is
+no longer bounded by the answers (an `Unmap` would wait for each spinner to get the
+lock and finish its call); both rules stay.
 
 Not covered yet, and open: telling only the cores that can hold the translation
 instead of all of them (an optimisation with its own argument, by address-space
-activity masks); address-space switches and tagged TLBs; IOMMU invalidation, which
+activity masks, which must also count translations loaded while a core is in the
+kernel and speculatively); a frame mapped twice in one address space (records must
+then be told apart by mapping, not by page, when this is joined with the capability
+model); address-space switches and tagged TLBs; IOMMU invalidation, which
 has the same shape with the IOMMU as one more party that must answer, and which
-`Seal` must wait for in the same way; the fairness of the lock; the live-update
-rendezvous of §13, which must follow rules 1 and 2 and is the remaining part of H4;
+`Seal` must wait for in the same way, including device-side translation caches (ATS)
+and DMA already in flight, which need a drain; the fairness of the lock; the live-update
+rendezvous of §13, which must follow rules 1 and 2 (a parked core keeps serving
+requests) and is the remaining part of H4;
 and the join with the capability model, whose counts still drop at `unmap`.
 
 ## 6. IPC

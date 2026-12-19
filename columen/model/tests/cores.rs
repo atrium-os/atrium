@@ -72,6 +72,11 @@ struct Report {
     /// States in which no core can take a step that changes anything,
     /// although something is in progress.
     dead: usize,
+    /// States in which a waiting core would still be waiting after every
+    /// other core had served its requests.
+    unbounded_waits: usize,
+    /// Steps of one core that made another core wait for more.
+    waits_grown: usize,
     again: usize,
     waiting: usize,
     sealed: usize,
@@ -98,11 +103,33 @@ fn explore<const C: usize, const S: usize, const F: usize>(policy: Policy) -> Re
             .filter(|c| {
                 matches!(
                     state.mode(*c),
-                    Some(Mode::WaitAcks { .. } | Mode::WaitFrame(_))
+                    Some(Mode::WaitAcks | Mode::Finishing | Mode::WaitFrame { .. })
                 )
             })
             .count();
         report.max_waiters = report.max_waiters.max(waiters);
+        // A waiting core waits for answers and for nothing else: once every
+        // core has served its requests (the lock holder first finishing
+        // its call), no core waits for anything.
+        let mut drained = state.clone();
+        for _ in 0..C * C + C {
+            let mut any = false;
+            for core in 0..C {
+                for step in [
+                    Step::Run { core },
+                    Step::Interrupt { core },
+                    Step::Poll { core },
+                ] {
+                    any |= drained.step(step).is_ok();
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        if (0..C).any(|c| drained.awaited(c) != 0) {
+            report.unbounded_waits += 1;
+        }
         let mut moved = false;
         for step in &all {
             let mut s = state.clone();
@@ -119,6 +146,19 @@ fn explore<const C: usize, const S: usize, const F: usize>(policy: Policy) -> Re
             }
             if s == state {
                 continue;
+            }
+            // Nothing another core does makes a waiting core wait for more.
+            let by = match *step {
+                Step::Enter { core, .. }
+                | Step::Touch { core, .. }
+                | Step::Acquire { core }
+                | Step::Run { core }
+                | Step::Interrupt { core }
+                | Step::Poll { core }
+                | Step::Resume { core } => core,
+            };
+            if (0..C).any(|w| w != by && s.awaited(w) > state.awaited(w)) {
+                report.waits_grown += 1;
             }
             moved = true;
             report.edges += 1;
@@ -165,6 +205,8 @@ fn sound(r: &Report) {
     assert_eq!(r.broken, None);
     assert_eq!(r.stuck, 0);
     assert_eq!(r.dead, 0);
+    assert_eq!(r.unbounded_waits, 0);
+    assert_eq!(r.waits_grown, 0);
     // The interesting cases were reached.
     assert!(r.waiting > 0 && r.again > 0 && r.sealed > 0 && r.refused_conflict > 0);
     assert!(r.max_waiters >= 2, "never two cores waiting at once");
@@ -190,6 +232,14 @@ fn three_cores_every_interleaving() {
 #[test]
 fn three_cores_two_address_spaces_every_interleaving() {
     sound(&explore::<3, 2, 1>(Policy::SPEC));
+}
+
+/// One core per address space: the owner and two holders of the same
+/// frame elsewhere (the case of review finding C11-2, in which readers
+/// kept a waiting `seal` waiting for ever).
+#[test]
+fn three_cores_three_address_spaces_every_interleaving() {
+    sound(&explore::<3, 3, 1>(Policy::SPEC));
 }
 
 /// Review finding H4: a core that keeps the lock while it waits for the
@@ -262,7 +312,14 @@ fn seal_waits_for_the_last_core_to_forget() {
     // Core 2 tries to seal: it must wait, and it gave the lock back.
     assert_eq!(call(&mut m, 2, Call::Seal { frame: 0 }), Outcome::Again);
     assert!(!m.is_sealed(0));
-    assert_eq!(m.mode(2), Some(Mode::WaitFrame(Call::Seal { frame: 0 })));
+    assert!(matches!(
+        m.mode(2),
+        Some(Mode::WaitFrame {
+            call: Call::Seal { frame: 0 },
+            ..
+        })
+    ));
+    assert_eq!((m.awaited(0), m.awaited(2)), (2, 2));
     // Neither waiting core can go on before core 1 has answered, although
     // core 2 has (it polls while it waits).
     m.step(Step::Poll { core: 2 }).unwrap();
@@ -271,6 +328,7 @@ fn seal_waits_for_the_last_core_to_forget() {
     m.step(Step::Interrupt { core: 1 }).unwrap();
     assert_eq!(touch(&mut m, 1), Outcome::Fault);
     assert!(m.reusable(0));
+    assert_eq!(m.step(Step::Resume { core: 0 }), Ok(Outcome::Stepped));
     assert_eq!(m.step(Step::Resume { core: 0 }), Ok(Outcome::Done));
     m.step(Step::Resume { core: 2 }).unwrap();
     m.step(Step::Acquire { core: 2 }).unwrap();
@@ -284,11 +342,11 @@ fn seal_waits_for_the_last_core_to_forget() {
 
 /// Which rules are needed for what. With the holder never waiting, a core
 /// that spins for the lock without serving requests cannot deadlock
-/// anyone: the lock always comes free. Polling there is for latency (an
-/// `unmap` otherwise waits for every spinner to get the lock, finish its
-/// call and return to user mode). And a holder that does wait is safe
-/// only as long as every spinner polls. The spec requires both rules, so
-/// that neither depends on the other.
+/// anyone: the lock always comes free. But the wait is then no longer
+/// bounded by the other cores answering: an `unmap` waits for every
+/// spinner to get the lock, finish its call and return to user mode. And
+/// a holder that does wait is safe only as long as every spinner polls.
+/// The spec requires both rules, so that neither depends on the other.
 #[test]
 fn what_each_rule_is_needed_for() {
     let no_spin_poll = explore::<3, 1, 1>(Policy {
@@ -297,10 +355,58 @@ fn what_each_rule_is_needed_for() {
     });
     assert_eq!(no_spin_poll.broken, None);
     assert_eq!((no_spin_poll.stuck, no_spin_poll.dead), (0, 0));
+    assert!(no_spin_poll.unbounded_waits > 0);
     let holder_waits = explore::<3, 1, 1>(Policy {
         holder_waits: true,
         ..Policy::SPEC
     });
     assert_eq!(holder_waits.broken, None);
     assert_eq!((holder_waits.stuck, holder_waits.dead), (0, 0));
+}
+
+/// Review finding C11-1: between seeing that every core has answered and
+/// retiring the record, another core maps the page again, a third loads
+/// it, and the mapping is unmapped again. The first core's late retiring
+/// must not take the second invalidation with it.
+#[test]
+fn a_late_retiring_does_not_erase_a_later_invalidation() {
+    type M = Machine<3, 1, 1>;
+    let mut m = M::new(Policy::SPEC);
+    let call = |m: &mut M, core, call| {
+        m.step(Step::Enter { core, call }).unwrap();
+        m.step(Step::Acquire { core }).unwrap();
+        m.step(Step::Run { core }).unwrap()
+    };
+    let map = Call::Map {
+        frame: 0,
+        access: Access::Write,
+    };
+    let unmap = Call::Unmap { frame: 0 };
+    assert_eq!(call(&mut m, 0, map), Outcome::Done);
+    assert_eq!(call(&mut m, 0, unmap), Outcome::Waiting);
+    m.step(Step::Interrupt { core: 1 }).unwrap();
+    m.step(Step::Interrupt { core: 2 }).unwrap();
+    // Core 0 has seen that everyone answered, and stops there.
+    assert_eq!(m.step(Step::Resume { core: 0 }), Ok(Outcome::Stepped));
+    assert_eq!(m.mode(0), Some(Mode::Finishing));
+    assert_eq!(call(&mut m, 1, map), Outcome::Done);
+    let touch = Step::Touch {
+        core: 2,
+        frame: 0,
+        access: Access::Write,
+    };
+    assert_eq!(m.step(touch), Ok(Outcome::Allowed));
+    assert_eq!(call(&mut m, 1, unmap), Outcome::Waiting);
+    // Now core 0 retires its record.
+    assert_eq!(m.step(Step::Resume { core: 0 }), Ok(Outcome::Done));
+    m.check().unwrap();
+    // Core 2 can still write, and the kernel knows: the frame is not
+    // reusable and core 1's unmap has not returned.
+    assert_eq!(m.cached(2, 0), Some(Access::Write));
+    assert!(!m.reusable(0));
+    assert!(m.step(Step::Resume { core: 1 }).is_err());
+    m.step(Step::Interrupt { core: 0 }).unwrap();
+    m.step(Step::Interrupt { core: 2 }).unwrap();
+    assert_eq!(m.step(touch), Ok(Outcome::Fault));
+    assert!(m.reusable(0));
 }

@@ -301,3 +301,16 @@ reviewer's faults caught by the exhaustive tests alone.
 |---|---|---|---|
 | C10-1 | low | `store` should have a step rule that looks only at the mapping | **fixed**: a successful store needs a writable mapping recorded in the slot, on a frame that is not sealed, and changes that frame's version by exactly one (`State::recorded_mapping`, for checkers) |
 | C10-2 | low | the step rules restate the model's own preconditions, so they cannot catch a rule that is wrong in both places; the spec's text is the cross-check | **accepted**: keep §3.5, §3.6 and the rules in step |
+
+## From the review of change set 11 (c04edae..fb8740d), 2026-12-19
+
+Reviewer's full text and probes: project files `reviews/columen/2026-12-19-cs11-review.md`
+and `cs11-probe-*`. One High, one Medium, in the lock and shootdown model.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C11-1 | high | the end of `unmap` (see that every core answered, then clear the record) was one step in the model and is two operations in a kernel; in between, the page can be mapped again, loaded by a third core and unmapped again, and the late clear erased the newer record: the frame looked reusable while a core could still write it | **fixed** (spec §5.5 rule 6): one record per core, made and retired only by that core, so no one else's record can be in its place; the model takes the two steps separately (`Mode::Finishing`). Test `a_late_retiring_does_not_erase_a_later_invalidation` replays the probe; the enumeration covers every interleaving through the gap. Lesson: I listed "the record is touched without the lock" as an assumption to attack and had still modelled the unlocked check-and-clear as atomic; anything done without the lock gets one step per memory operation |
+| C11-2 | med | a waiting call waited for every pending invalidation of the frame, of any access and in any address space, so holders of read capabilities mapping and unmapping in turn kept the owner's `seal` waiting for ever, and "bounded by interrupt latency" was false | **fixed** (rule 4): a call waits for exactly the invalidations that were in its way when it looked (a set of cores; a sequence number in the kernel). Checked in every state of every machine size: no step of another core increases what a waiting core waits for, and once all cores have served their requests nobody waits. A machine with three address spaces is added. Without polling while spinning the second property fails, which corrects my earlier "latency only" |
+| C11-3 | low | records keyed by (space, frame) collide when a frame is mapped twice in one space | **moot for the record** (now per core); the "same page" wait in `map` still compares space and frame, noted in §5.5 for the join |
+| C11-4 | low | translations loaded in kernel mode or speculatively matter for targeted shootdown | **noted** in §5.5's open list |
+| C11-5 | low | IOMMU: ATS caches and in-flight DMA need a drain; live update: parked cores must poll | **noted** in §5.5's open list |
