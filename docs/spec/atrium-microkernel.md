@@ -845,6 +845,23 @@ interleaving of two and three cores:
    parties that chose to map there, and each record costs the cell that caused it a
    full round of requests that it waits for itself.
 
+   Every way of letting go of such a mapping waits like this, not only `Frame.Unmap`:
+   - deleting the frame's capability, also as a step of destroying a CNode and when
+     an untyped capability takes with it what was made through it (§3.3);
+   - a `Revoke` above the frame's capability;
+   - destroying the address space, which puts every mapping in it in this state;
+   - on the device side, `DMADomain.Unmap` and the removal of a DMA domain or one of
+     its tables, which wait for the IOMMU's answer, since writable device mappings
+     are a count too.
+
+   `Frame.Unmap` and `DMADomain.Unmap` return `Busy` when they have waited once.
+   **Deletion and revocation never do, because they cannot be refused**: they
+   return `Preempted` with their progress kept, and the same call made again goes
+   on from there (§3.3). And a frame's memory is given back only when its counts are
+   zero, counting mappings in this state, and no record names it or the table it
+   was under. The model has the rule for `Unmap`; the others are checks of the join
+   (review of change set 22).
+
    In the model (`cores.rs`) each address space has one table below its root, each
    core remembers whether it has walked it, and four calls delete the table as it
    is, take it out empty, install one, and reuse a deleted table's memory. Every

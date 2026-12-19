@@ -439,3 +439,33 @@ bit, table flag, `TablePointer` invariant, the atoms). Fixed in change set 22.
 |---|---|---|---|
 | C21-1 | med | the rule "a record that names no frame holds back `Seal` and `Map` of every frame in every address space" let any cell delay all others by deleting and remaking its tables in a loop; the ABI's text on `Busy` was then wrong | **fixed in the model and spec** (§5.5 rule 8): the covering rule is gone. Instead the removal of a mapping beneath a deleted table waits for that table's record before the mapping stops counting, and nothing else waits. Re-enumerated (the rule off is caught); `another_address_space_never_waits_for_a_table` shows calls in another address space go through with the record unanswered; the checks for waits that grow or never end hold with three cores. `Busy` from `Unmap` documented in the ABI |
 | C21-2 | note | real walks have several steps and rely on the invalidation ending walks under way (the barrier after a broadcast invalidation on arm64) | **stated** in rule 8 |
+
+## From the review of change set 22 (40eded0..fae557a), 2026-12-19
+
+Report by message. No High; C21-1 closed. The reviewer listed the other paths that
+let go of a mapping beneath a removed table (capability deletion in all its forms,
+revoke, address-space destruction, the DMA side), which must wait the same way and
+return `Preempted`, never `Busy`; and that memory is released only when stale
+mappings and table records are both gone. All are in §5.5 rule 8 now and on the list
+for the join, each to get a test there.
+
+## What the join of the two models must cover
+
+Collected from the sections above, for `columen-core`:
+
+1. Tables as objects in the capability model: where each is installed, entry counts,
+   records by table object, generation and index (C18-1, C19-2, C19-5).
+2. Rule 8 for every removal path: `Unmap`, capability deletion (also from a zombie
+   CNode and through an untyped capability), `Revoke`, address-space destruction,
+   DMA unmap and DMA table removal; `Preempted` for the ones that cannot be refused
+   (C20-1, review of change set 22).
+3. Release of memory only when counts are zero, stale mappings counted, and no
+   record names the frame or its table.
+4. Batching of rule 7 inside `Revoke` and CNode deletion (C12-2).
+5. The wait at a reset of an untyped object's watermark (rule 4).
+6. Rights on the CNode capability of a two-step slot address, with a step rule
+   (C16-1).
+7. Device untyped memory (C15-1).
+8. "The objects' memory covers everything that is not free untyped memory" as an
+   invariant (C18-4).
+9. The IOMMU as a party that answers (C19-1).
