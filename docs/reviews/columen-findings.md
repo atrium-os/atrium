@@ -247,3 +247,26 @@ been built and run (C6-4); the reviewer agrees.
 | C8-2 | low | the random generator rarely moves a capability that is mapped executable | **fixed**: the frame-heavy mix now does so on purpose; the planted fault it had missed (a moved frame losing its ticket link) is caught by the random tests alone |
 | C8-3 | low | say that an abandoned destruction keeps executable mappings until a revoke from above | **documented** (§3.6) |
 
+## From the first Kani run (review of C6-4 and C7-4), 2026-12-19
+
+Reviewer's full text: project files `reviews/columen/2026-12-19-kani-run.md`. The
+reviewer installed Kani in a cloud session and ran the harnesses on main 753c265; the
+Mac was not needed.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| K-1 | high (process) | the two Kani harnesses that carried the bounded claims cannot finish: CBMC runs out of memory (14 GB) in symbolic execution, even for one operation | **method changed**. Confirmed here: a one-operation harness with a concrete slot list and five concrete worlds also ran out of memory after 9 minutes. The claim "every short sequence with every argument keeps every invariant" is now checked by exhaustive enumeration in plain Rust (`model/tests/exhaustive.rs`, in the gate): about 37,000 distinct states by default and 270,000 with `--long`, no violation. It also checks what the Kani harnesses did not: a refused operation changes nothing, and step rules about who may do what (part of C1-3c). Kani keeps the two proofs it finishes: boot keeps the invariants (3053 checks) and rights only narrow. The non-finishing harnesses are removed. It is a test, complete within its bounds, not a proof; the ledger says so. Proofs of the operations stay with Verus on `columen-core` |
+| K-2 | med | Kani reports two unsupported constructs in the build | **answered**: `caller_location` and the foreign function `rust_begin_unwind`, both in `core`'s panic path. Both checks pass (unreachable) in each harness; recorded in the ledger |
+| K-3 | low | `release()` looped up to 41 times, more than the unwind bound, and stayed within it only because the state was tiny | **fixed**: the walk is bounded by the number of objects |
+| K-4 | low | the ledger and notes said Kani needs the Mac | **fixed**: cloud recipe in the ledger; `columen-check.sh --kani` runs outside the tree with a memory cap and a time limit and requires "0 failures" |
+
+C6-4 and C7-4 (build the Kani harness before the next model module) are closed by this:
+the harness is built and run, and the gate with `--kani` passes.
+
+Mutation check of the exhaustive tests: nine faults planted one at a time (plain copy
+passing the owner's right; seal with a CPU writer; seal, retype, or bind without the
+owner's right; a ticket for an unsealed frame; a ticket removed and its mapping left).
+Before the step rules were added the tests caught only the two that break a state
+invariant, which is why the rules were added; with them, all are caught except "bind
+without the owner's right", which is equivalent (deriving from an unbound grant already
+needs that right).

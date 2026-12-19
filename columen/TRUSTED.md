@@ -21,13 +21,29 @@ placement that fits.
 
 | file | proves | trusted |
 |---|---|---|
-| `model/src/proofs.rs` | for a 4-object, 3-slot capability space, three arbitrary operations keep every invariant and never return `Internal`; and two revokes, one beneath the other, stepped and given up in any order, leave everything where it was and complete exactly (`nested_revokes_in_any_order`) | **Not yet run** (no Kani in cloud sessions), so today it proves nothing. Bounds: `unwind(14)`, probably too small for the loops in `check` and to be tuned on the first run; arguments limited by `kani::assume` to slot references just past the table, sizes up to 12 bits, budgets up to 4. `kani::cover!` lines report whether a preempted operation, an unfinished destruction, a new object and a refused derivation are reached |
+| `model/src/proofs.rs` | `boot_keeps_the_invariants`: on a 4-object, 4-slot space, boot leaves every invariant in place, and the invariant check itself has no overflow, no index out of range and no loop past `unwind(18)` on that state (3053 checks, about 2 minutes). `rights_only_narrow`: rights masks only narrow | Kani 0.68.0 and CBMC 6.11.0. Both run from a concrete or two-byte input: they say nothing about the operations. Kani reports two unsupported constructs in the build (`caller_location` and the foreign function `rust_begin_unwind`); both are in the panic path of `core`, and both checks pass as unreachable in each harness, which is also what the no-panic lints promise |
+
+**What Kani does not prove here** (first Kani run, finding K-1): that sequences of
+operations keep the invariants. The two harnesses written for that
+(`three_operations_keep_the_invariants`, `nested_revokes_in_any_order`) and a
+one-operation harness with a concrete slot list all exhausted 13 to 14 GB in CBMC's
+symbolic execution, before the solver started: the whole-state check has 22 loops over
+a state that is symbolic after any operation. They are removed. That claim is carried
+by the exhaustive tests below, which are complete within their bounds but are tests of
+the model, not proofs; proofs of the operations are left to Verus on `columen-core`.
+
+Recipe (cloud sessions too; the Mac is not needed):
+`cargo install --locked kani-verifier && cargo kani setup`, then
+`sh scripts/columen-check.sh --kani`, which runs Kani from outside the tree with a
+memory cap (`COLUMEN_KANI_MEM_KB`, default 12 GB) and a time limit for each harness
+(`COLUMEN_KANI_TIMEOUT`, default 20 minutes).
 
 ## Tests
 
 | what | trusted |
 |---|---|
 | `State::check` | that the listed invariants are the right ones. They now include revocation completeness (ghost stamps) and the derivation rules, but "no operation creates authority" is stated only as properties of states, not of steps; that is left for the Verus refinement (finding C1-3c) |
+| exhaustive tests (`model/tests/exhaustive.rs`) | complete only within their bounds: every sequence of up to 3 operations from boot on a 6-object, 6-slot space, and every sequence of up to 2 (3 with `--long`) from each of five prepared worlds on an 8-object, 8-slot space (a written frame; a sealed frame running through a ticket; a frame running through a bound grant; a revoke in progress; a DMA domain), each operation with every argument from a fixed set of 11 slot references (7227 operations). For every distinct state: `State::check`, no internal error, a refused operation changed nothing, the step rules (who may copy the owner's right, make objects, seal, bind, revoke, endorse, map writable or executable), and everything half done can be finished. About 37,000 states by default, about 270,000 with `--long`. Trusted: the fixed argument sets and the five worlds, chosen by hand; the step rules, hand-written; nothing beyond the depth. Coverage is asserted (every operation succeeds, preemptions occur, executable mappings exist) |
 | random tests | a hand-written generator. Coverage is asserted: each operation completed many times, preemptions, zombies, refused derivations, restarts. The tests keep their own record of derivations, built only from operation results, and compare the model against it exactly (every capability under the nearest surviving one it came from; nothing derived from a revoked capability left), with no exemptions; the record's own rules are hand-written too. The step bound they assert for a revoke is the size of the whole capability space, so it shows termination, not the bound the spec states (finding C2-3) |
 | mutation checks | done by hand per change set and listed in the findings register; not yet automated |
 | Miri | the case tests passed under Miri for model v1. Not rerun for v2 (too slow for the session); the crate forbids `unsafe`, so Miri can only find problems in `core` itself |

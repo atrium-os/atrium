@@ -3,7 +3,8 @@
 # lints as errors, unit and random tests, and optionally the Kani proofs.
 #
 # Usage: sh scripts/columen-check.sh [--long] [--kani] [--verus]
-#   --long   run the random tests for many more steps
+#   --long   run the random tests for many more steps and the exhaustive
+#            enumeration one step deeper
 #   --kani   also run the bounded proofs (needs cargo-kani)
 #   --verus  also run the Verus proofs (needs Verus: scripts/columen-verus-setup.sh;
 #            set VERUS to the binary if it is not in ~/verus-lang/verus)
@@ -58,7 +59,8 @@ run "docs build without warnings" env RUSTDOCFLAGS="-D warnings" \
 
 if [ "$LONG" = 1 ]; then
     COLUMEN_FUZZ_STEPS=${COLUMEN_FUZZ_STEPS:-100000}
-    export COLUMEN_FUZZ_STEPS
+    COLUMEN_EXHAUSTIVE_WORLD_DEPTH=${COLUMEN_EXHAUSTIVE_WORLD_DEPTH:-3}
+    export COLUMEN_FUZZ_STEPS COLUMEN_EXHAUSTIVE_WORLD_DEPTH
 fi
 run "tests" cargo test --manifest-path "$MANIFEST" --workspace
 
@@ -69,10 +71,10 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/out.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 88 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 90 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
-    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 88 exist}"
+    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 90 exist}"
 fi
 
 # The safety rules are lints in the workspace manifest; make sure nobody
@@ -110,9 +112,24 @@ fi
 
 if [ "$KANI" = 1 ]; then
     if cargo kani --version >/dev/null 2>&1; then
-        run "kani proofs" cargo kani --manifest-path "$MANIFEST" -p columen-model
+        # Run from outside the tree (its toolchain file and build-std break
+        # cargo kani inside it), with a cap on memory and on time for each
+        # harness, so a proof that blows up fails the gate and does not take
+        # the machine down with it.
+        if (
+            ulimit -v "${COLUMEN_KANI_MEM_KB:-12000000}"
+            CARGO_TARGET_DIR="$CARGO_TARGET_DIR/kani" cargo kani \
+                --manifest-path "$MANIFEST" -p columen-model \
+                -Z unstable-options --harness-timeout "${COLUMEN_KANI_TIMEOUT:-20m}"
+        ) >"$WORK/kani.log" 2>&1 \
+            && grep -Eq 'Complete - [1-9][0-9]* successfully verified harnesses, 0 failures' "$WORK/kani.log"; then
+            ok "kani proofs ($(sed -n 's/^Complete - \([0-9]*\) successfully.*/\1/p' "$WORK/kani.log") harnesses)"
+        else
+            tail -40 "$WORK/kani.log"
+            bad "kani proofs"
+        fi
     else
-        bad "kani proofs: cargo-kani is not installed"
+        bad "kani proofs: cargo-kani is not installed (cargo install --locked kani-verifier && cargo kani setup)"
     fi
 fi
 

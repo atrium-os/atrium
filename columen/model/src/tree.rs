@@ -21,7 +21,6 @@
 
 use crate::state::{
     Budget, Cap, Error, Halt, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH,
-    MAX_UNTYPED_BITS,
 };
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -184,7 +183,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// chain of untyped parents, which is bounded.
     fn release(&mut self, id: ObjId) -> Result<(), Error> {
         let mut at = id;
-        for _ in 0..=usize::from(MAX_UNTYPED_BITS) {
+        // Each step goes to a different object, the parent, so the number of
+        // objects bounds the walk.
+        for _ in 0..OBJS {
             let o = *self.obj(at)?;
             if o.kind.is_none() || o.caps != 0 || o.children != 0 || o.revokes != 0 || o.dying {
                 return Err(Error::Internal);

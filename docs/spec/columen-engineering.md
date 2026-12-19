@@ -16,8 +16,9 @@ process. The design is in [atrium-microkernel.md](atrium-microkernel.md) (kernel
    recorded.
 2. **Model.** It is written as an executable model in safe Rust: small, obviously
    correct where possible, with its invariants as a runnable check.
-3. **Proof.** The model's invariants are proved for small bounds (Kani) and, for the
-   core, without bounds (Verus). Proving regularly changes the spec; that is the point.
+3. **Proof.** The model's invariants are checked for every case within small bounds
+   (exhaustive enumeration, and Kani where it can finish) and proved, for the core,
+   without bounds (Verus). Proving regularly changes the spec; that is the point.
 4. **Code.** The kernel code is written to match the model, and shown to match by
    lockstep testing and refinement proofs.
 5. **Test on Vaahana**, both architectures, including injected faults.
@@ -79,7 +80,7 @@ Tests may use `unwrap` and indexing, with an explicit `allow` at the top of the 
 | V0 | no undefined behaviour by construction, no panic paths | the lints of §3 |
 | V1 | each operation does what its spec says, case by case; the invariant check catches broken states | unit tests; hand-broken states in `invariants.rs` |
 | V2 | invariants hold over long random sequences, with preemption and interleaving | `tests/random.rs`, later the lockstep fuzzer |
-| V3 | invariants hold for **every** sequence and argument within small bounds | Kani |
+| V3 | invariants and step rules hold for **every** sequence and argument within small bounds | `tests/exhaustive.rs` (enumeration in plain Rust, a test); Kani for what it can finish. Kani could not finish whole-state checks of the model (finding K-1) |
 | V4 | invariants hold without bounds, and the kernel code refines the model | Verus |
 | V5 | the binary has no panic machinery and no unexpected symbols | inspection of the linked kernel, in CI |
 
@@ -114,7 +115,9 @@ counts them in the code and fails on a mismatch with the ledger, the same way as
 - **Verus** is built from source at a pinned commit by `scripts/columen-verus-setup.sh`
   (Shankar's OK, 2026-12-18). `sh scripts/columen-check.sh --verus` runs every file in
   `columen/proofs/` and requires each to report verified items and no errors.
-- **Kani** is the tree's existing install on the Mac; `--kani` runs Columen's harnesses.
+- **Kani** (0.68.0) installs in a cloud session or on the Mac with `cargo install --locked
+  kani-verifier && cargo kani setup`; `--kani` runs Columen's harnesses from outside the
+  tree, with a memory cap and a time limit for each harness.
 - Proof files are mutated by hand like tests (§4.2): a proof that still passes after the
   code under it is broken proves nothing. The mutations tried are listed in
   `columen/TRUSTED.md`.
@@ -169,8 +172,8 @@ counts them in the code and fails on a mismatch with the ledger, the same way as
 - [ ] The spec section exists and matches.
 - [ ] `sh scripts/columen-check.sh` passes: format, lints as errors, all tests.
 - [ ] New invariants have a broken-state test; mutations tried are named in the commit.
-- [ ] Kani harnesses for the change exist and have been run (say where), or the commit
-      says plainly that they were not.
+- [ ] The exhaustive tests reach the change (their coverage asserts say so), and
+      `--kani` has been run, or the commit says plainly that it was not.
 - [ ] No new `unsafe` or proof assumption without its ledger line.
 - [ ] Docs updated; findings register updated.
 - [ ] Sent to the review thread; High findings answered.
@@ -186,12 +189,12 @@ sweeps list their crates explicitly and do not include Columen.
 
 | piece | spec | model | V1 | V2 | V3 | V4 | code | Vaahana | reviewed |
 |---|---|---|---|---|---|---|---|---|---|
-| capability space (objects, derivation tree, retype, copy, mint, move, delete, revoke) | kernel §3.3 | `columen-model` | done | done | harnesses written, **not yet run** (no Kani in the cloud session) | started: `proofs/untyped.rs` proves retype's placement arithmetic for all inputs (18 verified, 0 errors) | not started | n/a | reviewed three times on 2026-12-18. The third review found no High; its Medium findings C3-1 and C3-2 (plain copy passed the Revoke right; a marked slot could be moved) are fixed, the rest are spec text or open (register) |
-| frames, mappings, sealing (map, unmap, seal, ExecGrant binding) | kernel §3.5, §3.6 | `columen-model` (`frames.rs`) | done | done (own frame-heavy run with a content oracle) | harness extended, **not run** | not started | not started | n/a | reviewed twice (change sets 4 and 5: three High on ExecGrant, C4-1, C4-2 and C5-1, fixed; change sets 6, 7 and 8 had no High; frozen until the Kani harness has been built and run). The shootdown window and kernel writes to the IPC buffer are not modelled (C1-9, C4-4) |
+| capability space (objects, derivation tree, retype, copy, mint, move, delete, revoke) | kernel §3.3 | `columen-model` | done | done | exhaustive enumeration in the gate (37,000 states, 270,000 with `--long`, no violation); Kani: boot and rights proofs pass, whole-state harnesses could not finish and were removed (K-1) | started: `proofs/untyped.rs` proves retype's placement arithmetic for all inputs (18 verified, 0 errors) | not started | n/a | reviewed three times on 2026-12-18. The third review found no High; its Medium findings C3-1 and C3-2 (plain copy passed the Revoke right; a marked slot could be moved) are fixed, the rest are spec text or open (register) |
+| frames, mappings, sealing (map, unmap, seal, ExecGrant binding) | kernel §3.5, §3.6 | `columen-model` (`frames.rs`) | done | done (own frame-heavy run with a content oracle) | as the row above: five prepared frame worlds enumerated | not started | not started | n/a | reviewed twice (change sets 4 and 5: three High on ExecGrant, C4-1, C4-2 and C5-1, fixed; change sets 6, 7 and 8 had no High; frozen until the Kani harness had been built and run, which it now has: the freeze has ended). The shootdown window and kernel writes to the IPC buffer are not modelled (C1-9, C4-4) |
 | IPC, reply objects, budgets | kernel §6 | not started | | | | | | | |
 | scheduling, locking, shootdown | kernel §5.4, §8; needs H4 | not started | | | | | | | |
 | boot on Vaahana (M1) | kernel §14 | n/a | | | | | not started | not started | |
 
 **Next, in order:** the model of locking and shootdown with a pending-invalidation
-state (H4, C1-9), which is the last open High; run the Kani harnesses on the Mac; `columen-abi`; `columen-core`'s capability
+state (H4, C1-9), which is the last open High; `columen-abi`; `columen-core`'s capability
 space with the lockstep fuzzer; then the first boot on Vaahana.

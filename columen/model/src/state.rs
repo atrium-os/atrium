@@ -40,7 +40,7 @@ pub struct SlotRef {
 }
 
 /// Kinds of object in this model.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     /// A range of memory objects can be made from.
     Untyped,
@@ -94,7 +94,7 @@ impl Kind {
 }
 
 /// A set of rights. Copies can only remove rights.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Rights(u8);
 
 impl Rights {
@@ -147,7 +147,7 @@ impl Rights {
 }
 
 /// A capability: which object, what may be done with it, and its badge.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Cap {
     /// The object named.
     pub obj: ObjId,
@@ -185,7 +185,7 @@ pub enum Access {
 /// A mapping of a frame, recorded in the capability it was made through.
 /// One capability makes at most one mapping, so removing the capability
 /// removes the mapping without any search.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Mapping {
     /// The address space or DMA domain mapped into.
     pub space: ObjId,
@@ -203,7 +203,7 @@ pub struct Mapping {
 }
 
 /// Why an operation was refused. A refused operation changes nothing.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Error {
     /// The slot reference does not name a slot of a live CNode.
     InvalidSlot,
@@ -248,7 +248,7 @@ pub enum Error {
 }
 
 /// Outcome of an operation that did not fail.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Progress {
     /// The operation completed.
     Done,
@@ -258,7 +258,7 @@ pub enum Progress {
 }
 
 /// Why an internal step sequence stopped early.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Halt {
     Preempted,
     Fault(Error),
@@ -290,7 +290,7 @@ impl Budget {
 }
 
 /// One entry of the object table.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Obj {
     /// `None` when the entry is free.
     pub(crate) kind: Option<Kind>,
@@ -387,7 +387,7 @@ impl Obj {
 /// reaching a parent has none. Only the two ends of a list of children
 /// know the parent, so moving a slot, and handing all of a slot's children
 /// to its parent, each touch a constant number of slots.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Slot {
     pub(crate) cap: Option<Cap>,
     pub(crate) first_child: Option<SlotRef>,
@@ -441,7 +441,7 @@ impl Slot {
 
 /// The whole capability space: `OBJS` object-table entries, each of which
 /// has room for a CNode of `CN` slots.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct State<const OBJS: usize, const CN: usize> {
     pub(crate) objs: [Obj; OBJS],
     pub(crate) slots: [[Slot; CN]; OBJS],

@@ -1,0 +1,430 @@
+//! Every sequence of a few operations, with every argument from a small
+//! fixed set, on a small capability space: each reachable state is checked
+//! against every invariant.
+//!
+//! This is the bounded, exhaustive check that the Kani harnesses were meant
+//! to give. Kani could not finish them: with any symbolic argument the
+//! whole-state invariant check exhausts 14 GB before the solver starts
+//! (first Kani run, finding K-1). Enumerating the same space in plain Rust
+//! takes seconds, and reaches further. It is a test and not a proof, but it
+//! is complete within its bounds, which are stated here and asserted below.
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::panic
+)]
+
+use std::collections::HashSet;
+
+use columen_model::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
+
+const BIG: u32 = 1_000_000;
+
+const fn at(cnode: u16, index: u16) -> SlotRef {
+    SlotRef {
+        cnode: ObjId(cnode),
+        index,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Retype(SlotRef, Kind, u8, SlotRef),
+    Copy(SlotRef, SlotRef, Rights),
+    CopyOwner(SlotRef, SlotRef),
+    Mint(SlotRef, SlotRef),
+    Move(SlotRef, SlotRef),
+    Delete(SlotRef, u32),
+    Revoke(SlotRef, u32),
+    Abort(SlotRef),
+    Map(SlotRef, SlotRef, Access, Option<SlotRef>),
+    Unmap(SlotRef),
+    Seal(SlotRef),
+    Store(SlotRef),
+    Bind(SlotRef, SlotRef, SlotRef),
+    Endorse(SlotRef, SlotRef, SlotRef),
+    MakeDomain(SlotRef, SlotRef, SlotRef),
+}
+
+const KINDS: usize = 15;
+
+fn label(op: Op) -> usize {
+    match op {
+        Op::Retype(..) => 0,
+        Op::Copy(..) => 1,
+        Op::CopyOwner(..) => 2,
+        Op::Mint(..) => 3,
+        Op::Move(..) => 4,
+        Op::Delete(..) => 5,
+        Op::Revoke(..) => 6,
+        Op::Abort(..) => 7,
+        Op::Map(..) => 8,
+        Op::Unmap(..) => 9,
+        Op::Seal(..) => 10,
+        Op::Store(..) => 11,
+        Op::Bind(..) => 12,
+        Op::Endorse(..) => 13,
+        Op::MakeDomain(..) => 14,
+    }
+}
+
+/// Every operation with every argument from the fixed sets.
+fn universe(slots: &[SlotRef]) -> Vec<Op> {
+    let mut ops = Vec::new();
+    let made = [
+        (Kind::Untyped, 10),
+        (Kind::CNode, 0),
+        (Kind::Endpoint, 0),
+        (Kind::Frame, 0),
+        (Kind::AddressSpace, 0),
+        // Refused, always: authority is not made from memory.
+        (Kind::ExecGrant, 0),
+        (Kind::DmaDomain, 0),
+    ];
+    for &a in slots {
+        for budget in [1, BIG] {
+            ops.push(Op::Delete(a, budget));
+            ops.push(Op::Revoke(a, budget));
+        }
+        ops.push(Op::Abort(a));
+        ops.push(Op::Unmap(a));
+        ops.push(Op::Seal(a));
+        ops.push(Op::Store(a));
+        for &b in slots {
+            for (kind, bits) in made {
+                ops.push(Op::Retype(a, kind, bits, b));
+            }
+            ops.push(Op::Copy(a, b, Rights::ALL));
+            ops.push(Op::Copy(a, b, Rights::READ));
+            ops.push(Op::CopyOwner(a, b));
+            ops.push(Op::Mint(a, b));
+            ops.push(Op::Move(a, b));
+            for access in [Access::Read, Access::Write] {
+                ops.push(Op::Map(a, b, access, None));
+            }
+            ops.push(Op::Map(a, b, Access::Exec, None));
+            for &c in slots {
+                ops.push(Op::Map(a, b, Access::Exec, Some(c)));
+                ops.push(Op::Bind(a, b, c));
+                ops.push(Op::Endorse(a, b, c));
+                ops.push(Op::MakeDomain(a, b, c));
+            }
+        }
+    }
+    ops
+}
+
+fn apply<const O: usize, const C: usize>(s: &mut State<O, C>, op: Op) -> Result<Progress, Error> {
+    let done = |r: Result<(), Error>| r.map(|()| Progress::Done);
+    match op {
+        Op::Retype(u, kind, bits, d) => done(s.retype(u, kind, bits, &[d])),
+        Op::Copy(a, b, rights) => done(s.copy(a, b, rights)),
+        Op::CopyOwner(a, b) => done(s.copy_owner(a, b, Rights::ALL)),
+        Op::Mint(a, b) => done(s.mint(a, b, Rights::ALL, 1)),
+        Op::Move(a, b) => done(s.move_cap(a, b)),
+        Op::Delete(a, budget) => s.delete(a, budget),
+        Op::Revoke(a, budget) => s.revoke(a, budget),
+        Op::Abort(a) => done(s.abort_revoke(a)),
+        Op::Map(f, sp, access, grant) => done(s.map(f, sp, access, grant)),
+        Op::Unmap(f) => done(s.unmap(f)),
+        Op::Seal(f) => done(s.seal(f)),
+        Op::Store(f) => done(s.store(f)),
+        Op::Bind(g, sp, d) => done(s.bind_grant(g, sp, d)),
+        Op::Endorse(f, g, d) => done(s.endorse(f, g, d)),
+        Op::MakeDomain(u, c, d) => done(s.make_dma_domain(u, c, d)),
+    }
+}
+
+/// Rules about who may do what, which no invariant of a single state can
+/// express: they are properties of a step. `before` is the state the
+/// operation succeeded on.
+fn step_rules<const O: usize, const C: usize>(
+    before: &State<O, C>,
+    op: Op,
+    after: &State<O, C>,
+) -> Result<(), &'static str> {
+    let held = |s: &State<O, C>, r: SlotRef| s.cap(r).ok().flatten();
+    let owner = Rights::WRITE.union(Rights::REVOKE);
+    let owns = |r: SlotRef| held(before, r).is_some_and(|c| c.rights.contains(owner));
+    match op {
+        Op::Copy(_, dst, _) | Op::Mint(_, dst) => {
+            if held(after, dst).is_none_or(|c| c.rights.contains(Rights::REVOKE)) {
+                return Err("a plain copy carries the owner's right");
+            }
+        }
+        Op::CopyOwner(src, dst) => {
+            let (Some(a), Some(b)) = (held(before, src), held(after, dst)) else {
+                return Err("an owner's copy that is not there");
+            };
+            if !b.rights.subset_of(a.rights) {
+                return Err("a copy with more rights than its source");
+            }
+        }
+        Op::Retype(u, ..) | Op::MakeDomain(u, ..) if !owns(u) => {
+            return Err("an object made by someone who does not own the memory");
+        }
+        Op::Seal(f) if !owns(f) => return Err("a frame sealed by someone who does not own it"),
+        Op::Bind(g, ..) if !owns(g) => {
+            return Err("a grant bound by someone who does not own it");
+        }
+        Op::Revoke(r, _) if !held(before, r).is_some_and(|c| c.rights.contains(Rights::REVOKE)) => {
+            return Err("a revoke without the owner's right");
+        }
+        Op::Endorse(f, ..) if !held(before, f).is_some_and(|c| before.is_sealed(c.obj)) => {
+            return Err("a ticket for a frame that is not sealed");
+        }
+        Op::Map(f, _, Access::Write, _)
+            if held(before, f)
+                .is_none_or(|c| before.is_sealed(c.obj) || !c.rights.contains(Rights::WRITE)) =>
+        {
+            return Err("a writable mapping of a sealed frame, or without the write right");
+        }
+        Op::Map(_, _, Access::Exec, None) => return Err("an executable mapping with no grant"),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn env(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+#[derive(Default, Debug)]
+struct Tally {
+    states: usize,
+    succeeded: [u64; KINDS],
+    preempted: u64,
+    refused: u64,
+    /// States with an executable mapping, a writable one, a sealed frame
+    /// that is mapped: the frame rules were exercised, not only reached.
+    exec_mapped: u64,
+}
+
+impl Tally {
+    fn add(&mut self, other: &Tally) {
+        self.states += other.states;
+        self.preempted += other.preempted;
+        self.refused += other.refused;
+        self.exec_mapped += other.exec_mapped;
+        for (a, b) in self.succeeded.iter_mut().zip(other.succeeded) {
+            *a += b;
+        }
+    }
+}
+
+/// From `start`, every sequence of up to `depth` operations from
+/// `universe(slots)`. For every state reached:
+/// - every invariant holds, and no operation reports an internal error;
+/// - a refused operation changed nothing at all;
+/// - an operation that went through was one its caller was allowed
+///   (`step_rules`);
+/// - everything left half done can be finished.
+fn explore<const O: usize, const C: usize>(
+    name: &str,
+    start: State<O, C>,
+    slots: &[SlotRef],
+    depth: usize,
+) -> Tally {
+    let ops = universe(slots);
+    start.check().unwrap();
+    let mut seen: HashSet<State<O, C>> = HashSet::new();
+    seen.insert(start.clone());
+    let mut frontier = vec![(start, Vec::<Op>::new())];
+    let mut tally = Tally::default();
+    let mut sizes = Vec::new();
+    for _ in 0..depth {
+        let mut next = Vec::new();
+        for (state, path) in &frontier {
+            for op in &ops {
+                let mut s = state.clone();
+                let r = apply(&mut s, *op);
+                let trail = || format!("{name}: {path:?} then {op:?} -> {r:?}");
+                assert_ne!(r, Err(Error::Internal), "{}", trail());
+                match r {
+                    Err(_) => {
+                        tally.refused += 1;
+                        assert!(
+                            s == *state,
+                            "a refused operation changed the state: {}",
+                            trail()
+                        );
+                        continue;
+                    }
+                    Ok(Progress::Preempted) => tally.preempted += 1,
+                    Ok(Progress::Done) => tally.succeeded[label(*op)] += 1,
+                }
+                if let Err(rule) = step_rules(state, *op, &s) {
+                    panic!("{rule}: {}", trail());
+                }
+                if !seen.insert(s.clone()) {
+                    continue;
+                }
+                if let Err(v) = s.check() {
+                    panic!("{v:?} after {}", trail());
+                }
+                if slots
+                    .iter()
+                    .any(|r| matches!(s.mapping(*r), Ok(Some(m)) if m.access == Access::Exec))
+                {
+                    tally.exec_mapped += 1;
+                }
+                // Whatever is half done can be finished from here.
+                let mut t = s.clone();
+                assert_eq!(t.settle(BIG), Ok(Progress::Done), "{}", trail());
+                if let Err(v) = t.check() {
+                    panic!("{v:?} after settling {}", trail());
+                }
+                let mut longer = path.clone();
+                longer.push(*op);
+                next.push((s, longer));
+            }
+        }
+        sizes.push(next.len());
+        frontier = next;
+    }
+    tally.states = seen.len();
+    eprintln!(
+        "exhaustive {name}: {} operations, new states per step {sizes:?}, {} states, \
+         {} refusals, {} preemptions, {} states with an executable mapping, \
+         successes by kind {:?}",
+        ops.len(),
+        tally.states,
+        tally.refused,
+        tally.preempted,
+        tally.exec_mapped,
+        tally.succeeded
+    );
+    tally
+}
+
+/// From boot: six objects (root CNode, boot untyped, the two control
+/// objects, two that operations make), six slots per CNode.
+#[test]
+fn every_short_sequence_from_boot_keeps_every_invariant() {
+    type S = State<6, 6>;
+    // Every slot of the root CNode, two slots of a CNode made as object 2
+    // or 3, and a reference that names no slot.
+    let slots = [
+        at(0, 0),
+        at(0, 1),
+        at(0, 2),
+        at(0, 3),
+        at(0, 4),
+        at(0, 5),
+        at(2, 0),
+        at(2, 1),
+        at(3, 0),
+        at(3, 1),
+        at(5, 9),
+    ];
+    let depth = env("COLUMEN_EXHAUSTIVE_DEPTH", 3);
+    let tally = explore("boot", S::boot_full(13).unwrap(), &slots, depth);
+    // The bounds mean nothing unless the enumeration got somewhere.
+    if depth >= 3 {
+        assert!(tally.preempted > 0);
+        assert!(tally.states > 10_000, "only {} states", tally.states);
+        for kind in [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 13, 14] {
+            assert!(tally.succeeded[kind] > 0, "operation {kind}: {tally:?}");
+        }
+    }
+}
+
+type W = State<8, 8>;
+
+/// The slots aimed at in the prepared worlds: every slot of the root
+/// CNode, two slots of a CNode made as object 2, and a reference that
+/// names no slot.
+const WORLD_SLOTS: [SlotRef; 11] = [
+    at(0, 0),
+    at(0, 1),
+    at(0, 2),
+    at(0, 3),
+    at(0, 4),
+    at(0, 5),
+    at(0, 6),
+    at(0, 7),
+    at(2, 0),
+    at(2, 1),
+    at(7, 9),
+];
+
+/// Worlds that three steps from boot cannot reach: each is built by a
+/// fixed sequence of operations that must all succeed, and is then the
+/// start of its own exhaustive enumeration.
+fn worlds() -> Vec<(&'static str, W)> {
+    let u = W::BOOT_UNTYPED_SLOT;
+    let grant = W::exec_grant_slot();
+    let control = W::iommu_control_slot();
+    let fresh = || W::boot_full(15).unwrap();
+    let mut out = Vec::new();
+
+    // A frame mapped writable in an address space.
+    let mut s = fresh();
+    s.retype(u, Kind::Frame, 0, &[at(0, 2)]).unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[at(0, 3)]).unwrap();
+    s.map(at(0, 2), at(0, 3), Access::Write, None).unwrap();
+    out.push(("written frame", s));
+
+    // A sealed frame with a ticket, running in an address space, and a
+    // reader's copy of the frame.
+    let mut s = fresh();
+    s.retype(u, Kind::Frame, 0, &[at(0, 2)]).unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[at(0, 3)]).unwrap();
+    s.seal(at(0, 2)).unwrap();
+    s.endorse(at(0, 2), grant, at(0, 4)).unwrap();
+    s.map(at(0, 2), at(0, 3), Access::Exec, Some(at(0, 4)))
+        .unwrap();
+    s.copy(at(0, 2), at(0, 5), Rights::READ).unwrap();
+    out.push(("ticketed image", s));
+
+    // A grant bound to an address space, and an unsealed frame running
+    // there through it: the JIT case.
+    let mut s = fresh();
+    s.retype(u, Kind::Frame, 0, &[at(0, 2)]).unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[at(0, 3)]).unwrap();
+    s.bind_grant(grant, at(0, 3), at(0, 4)).unwrap();
+    s.map(at(0, 2), at(0, 3), Access::Exec, Some(at(0, 4)))
+        .unwrap();
+    out.push(("bound grant", s));
+
+    // A second CNode with capabilities in it, and a revoke of the boot
+    // untyped stopped after one step.
+    let mut s = fresh();
+    s.retype(u, Kind::CNode, 0, &[at(0, 2)]).unwrap();
+    s.retype(u, Kind::Frame, 0, &[at(2, 0)]).unwrap();
+    s.copy(at(2, 0), at(2, 1), Rights::READ).unwrap();
+    s.retype(u, Kind::Endpoint, 0, &[at(0, 3)]).unwrap();
+    assert_eq!(s.revoke(u, 1), Ok(Progress::Preempted));
+    out.push(("revoke in progress", s));
+
+    // A DMA domain and a frame.
+    let mut s = fresh();
+    s.make_dma_domain(u, control, at(0, 2)).unwrap();
+    s.retype(u, Kind::Frame, 0, &[at(0, 3)]).unwrap();
+    out.push(("dma domain", s));
+
+    out
+}
+
+/// The same enumeration from each prepared world, so that every frame
+/// operation is exercised in depth and not only reached.
+#[test]
+fn every_short_sequence_from_prepared_worlds_keeps_every_invariant() {
+    let depth = env("COLUMEN_EXHAUSTIVE_WORLD_DEPTH", 2);
+    let mut total = Tally::default();
+    for (name, world) in worlds() {
+        total.add(&explore(name, world, &WORLD_SLOTS, depth));
+    }
+    if depth >= 2 {
+        for (kind, n) in total.succeeded.iter().enumerate() {
+            assert!(*n > 0, "operation {kind} never succeeded: {total:?}");
+        }
+        assert!(total.preempted > 0);
+        assert!(total.exec_mapped > 100, "{total:?}");
+    }
+}
