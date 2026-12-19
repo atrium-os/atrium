@@ -762,6 +762,16 @@ impl SlotAddr {
 /// The size of the smallest page; a mapping's address is a multiple.
 pub const PAGE_SIZE: u64 = 4096;
 
+/// The smallest frame, as a power of two: one page.
+pub const MIN_FRAME_BITS: u8 = 12;
+
+/// The largest frame, as a power of two: one large page, 2 MiB on x86-64
+/// and on arm64 with the 4 KiB granule (spec §3.6). A constant of the
+/// architecture port. It is also the most memory one `Retype` call may
+/// turn into objects other than untyped ones, since all of it is zeroed
+/// in that call (spec §3.3).
+pub const MAX_FRAME_BITS: u8 = 21;
+
 /// One entry of a `MapBatch` call: two words (spec §4.2). The frame and
 /// its grant are indices in the one CNode the call names.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

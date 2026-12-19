@@ -90,7 +90,7 @@ later port.
 | object | what it is | notes |
 |---|---|---|
 | **Untyped** | a power-of-two range of physical memory | the only source of kernel objects (`Retype`) |
-| **Frame** | a power-of-two range of memory, from one 4 KiB page to 2^38 bytes (§3.6) | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark every untyped object retyped out of it inherits. `Retype` makes frames and smaller device untyped objects from it and refuses every other kind, and the frames are device frames. **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). Not in the model yet. **Sealed** is a state of a frame, not a type of its own (§3.6) |
+| **Frame** | a power-of-two range of memory, from one 4 KiB page to one large page, 2 MiB (§3.6) | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark every untyped object retyped out of it inherits. `Retype` makes frames and smaller device untyped objects from it and refuses every other kind, and the frames are device frames. **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). Not in the model yet. **Sealed** is a state of a frame, not a type of its own (§3.6) |
 | **AddressSpace** | a page-table root with an ASID/PCID | page-table pages come from the owner's untyped |
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode, priority | no kernel stack |
 | **SchedContext** | a CPU budget, period and core | a thread runs only while it has one |
@@ -119,8 +119,22 @@ normative statement of them; the kernel is checked against it
   touch a constant number of slots however many children there are. (With only one end
   of the list, passing children up was one step per child, and a cell could make someone
   else's delete as slow as it liked by making copies. Review finding C1-1, second half.)
-- **`Copy`, `Mint`, `Move` and `Retype` are constant-time** and never do work left over
-  by anyone else.
+- **`Copy`, `Mint` and `Move` are constant-time, and `Retype` is bounded** (by the
+  zeroing rule below). None of them does work left over by anyone else.
+- **Everything `Retype` makes is zeroed in that call.** Kernel objects and frames
+  start as zeros; what the memory held before, another cell's data or the remains of
+  a CNode or a thread's registers, is never readable through a new object. The two
+  exceptions carry no contents: a smaller untyped object is not zeroed (it cannot be
+  read or mapped, and what is later made from it is zeroed then), and a device frame
+  is device memory, which the kernel does not write. So that the zeroing is a
+  bounded step, **one `Retype` call makes at most one large page (2 MiB) of objects
+  other than untyped ones** and returns `BadArgument` for more; whoever wants more
+  calls again. The cost of zeroing 2 MiB with the kernel lock held is measured at M1
+  and the bound lowered if it is too long. In the model every object carries a
+  "was zeroed" mark, set only by `Retype`, and an invariant says every live object
+  other than an untyped one has it (review finding C17-1: nothing said who clears
+  memory before it is reused, and with large frames it could no longer be assumed
+  to be a 4 KiB step).
 - **`Delete`** removes one capability. Copies made from it pass to its parent, in one
   step. If it was the last capability to its object, the object is destroyed.
 - **An untyped capability takes with it what was made through it.** Deleting an untyped
@@ -284,14 +298,37 @@ allowance for their own kernel objects (threads, page tables, reply objects).
   - **Cost.** One ticket capability per executable mapping would mean one per 4 KiB
     code page per address space, about 2,500 for a 10 MB program (review finding
     C8-1). So a frame can be any power of two (§3.6): a program segment is cut into a
-    few power-of-two frames, at most one per set bit of its size, each sealed,
-    endorsed and mapped as one. A 10 MB program then needs on the order of ten
-    tickets per address space, and a JIT one bound-grant capability for its whole
-    code region. No new kind of ticket is needed. The price is that the memory
-    manager must find contiguous memory for a segment (and falls back to more,
-    smaller frames when it cannot), and that code is loaded whole before it is
-    sealed, which the verifier needs anyway since it hashes all of it. Measured with
-    the paging numbers at M3 (§16.2).
+    few power-of-two frames of up to 2 MiB, each sealed, endorsed and mapped as one.
+    Segments are aligned to 4 KiB or 64 KiB, not to their size, so a 10 MB text
+    segment is about five 2 MiB frames in the middle and up to nine smaller ones at
+    each end: **about 20 to 25 tickets per address space**, and a little more for a
+    whole program since writable and executable parts never share a frame (review
+    finding C17-2 corrected the first estimate of ten). No new kind of ticket is
+    needed. The prices:
+    - The memory manager must find contiguous, aligned memory for each frame.
+      Frames are pinned and the kernel never moves them, so over a long uptime
+      fragmentation pushes it back to smaller frames and the ticket count up, in the
+      worst case to one per page again. The fallback is always legal; how far it
+      goes is measured at M3 with the paging numbers (§16.2).
+    - Code is loaded whole before it is sealed, which the verifier needs anyway
+      since it hashes all of it.
+    - **Address-space layout randomisation loses bits.** A frame is mapped at a
+      multiple of its size, in every process that maps it, so an image cut into
+      2 MiB frames can be placed only at 2 MiB steps: 9 bits fewer than page
+      granularity. That is the limit a large page sets on any system; the cap on
+      frame size (§3.6) keeps it there. A loader that wants the full entropy for an
+      image uses smaller frames and pays in tickets (review finding C17-3).
+    - **A JIT needs one frame and one copy of its bound grant per piece of code it
+      switches on its own.** One capability allows one executable mapping, and a
+      frame is writable or executable as a whole. So a JIT does not get its whole
+      region for one capability, as an earlier text here said: it cuts its code
+      cache into chunks (64 KiB to 2 MiB each is typical), each a frame; it fills a
+      chunk while that chunk is writable and not executable, then maps it executable,
+      and to patch code it either writes a new chunk or takes one chunk out of
+      execution for the moment. Threads running code in other chunks are not
+      disturbed. The count is the number of chunks, tens to a few hundred for a
+      large browser engine, each one slot in the JIT's own CNode (review finding
+      C17-4).
   - **Withdrawal per signing key.** The root task keeps, in its own CSpace, one
     owner's copy of the grant (`CopyOwner`) per key or publisher, and gives the
     verifier a plain copy of each. The verifier makes each ticket with the copy for
@@ -331,13 +368,37 @@ allowance for their own kernel objects (threads, page tables, reply objects).
 
 Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
 
-- **A frame is a power of two bytes, from 4 KiB to 2^38**, chosen at `Retype`. It is
-  mapped whole, at an address that is a multiple of its size, with the largest page
-  size that fits: a frame of 2^b bytes takes 2^((b-12) mod 9) entries of one
-  page-table page, at most 256 whatever its size, so mapping or unmapping any frame
-  is one bounded step and its invalidation one range. Sealing, the counts, tickets
-  and the one-mapping rule apply to the frame as a whole. There is no mapping of
-  part of a frame; whoever wants page granularity makes page-sized frames.
+- **A frame is a power of two bytes, from one page to one large page**, chosen at
+  `Retype`: 4 KiB to 2 MiB on both first architectures (x86-64, and arm64 with the
+  4 KiB granule, the only granule Columen uses). It is mapped whole, at an address
+  that is a multiple of its size: a 2 MiB frame is one large-page entry, a smaller
+  frame of 2^b bytes is 2^(b-12) entries of one page-table page, at most 256. So
+  mapping or unmapping any frame is one bounded step and its invalidation one range.
+  Sealing, the counts, tickets and the one-mapping rule apply to the frame as a
+  whole. There is no mapping of part of a frame; whoever wants page granularity
+  makes page-sized frames.
+  - **Why the cap is one large page.** Everything the kernel does to a whole frame
+    in one step has to stay bounded: zeroing it at `Retype` (§3.3), writing its
+    page-table entries, and on arm64 the cache maintenance below. 2 MiB pages exist
+    on every CPU we target, while 1 GiB pages need a CPU feature (`pdpe1gb`) that
+    many virtual CPU models hide, and other arm64 granules have other sizes. The
+    page size, the smallest and the largest frame are therefore constants of the
+    architecture port, in the ABI's per-architecture part, and a `Retype` above the
+    largest is refused. An earlier text allowed frames up to 2^38 bytes; review
+    findings C17-1, C17-5 and C17-6 showed that none of the three steps is bounded
+    at that size. Larger frames (for a GPU heap or a VM's memory) can come back
+    later with a preemptible `Retype`; nothing here depends on them.
+  - **Instruction caches.** On arm64 the kernel cleans the data cache and
+    invalidates the instruction cache over the frame's range each time it makes an
+    executable mapping, before the mapping is visible. At most 2 MiB, so bounded;
+    measured at M1. Memory can become executable in no other way, so instructions
+    left in a cache from what the memory held before are never run.
+  - **What large frames are for.** Sealed program images and buffers of a known
+    size (rings, DMA buffers, framebuffers). Not anonymous memory: a capability
+    names the whole frame, so there is no sharing, protection change, page-out or
+    zero-page substitution for part of one. The memory manager backs heaps, stacks
+    and the FreeBSD personality's page-granular `mmap` with page-sized frames
+    (review finding C17-7).
 - **One mapping per capability.** A mapping is made through a frame capability and
   recorded in it: which address space or DMA domain, and with what access (read,
   write, execute). To map a frame twice, copy the capability. So deleting or revoking
@@ -622,6 +683,9 @@ interleaving of two and three cores:
    sends nothing. A frame in a record counts as in rule 3 until the round is
    answered. In the model one record holds every mapping of an address space
    (`Call::UnmapAll`); the record size is chosen when `columen-core` is written.
+   A record that would name more pages than a threshold becomes a flush of the
+   whole address space (by its ASID or PCID), which the model's record already
+   covers (review finding C17-8).
 
 What the model shows. With all seven rules, in every reachable state: every translation
 any core holds is in the page table or is covered by a pending invalidation naming

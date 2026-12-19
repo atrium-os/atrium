@@ -289,6 +289,9 @@ fn the_models_errors_have_abi_codes() {
     ] {
         assert_eq!(format!("{model:?}"), abi.name());
     }
+    assert_eq!(columen_model::FRAME_BITS, columen_abi::MIN_FRAME_BITS);
+    assert_eq!(columen_model::MAX_FRAME_BITS, columen_abi::MAX_FRAME_BITS);
+    assert_eq!(1u64 << columen_abi::MIN_FRAME_BITS, PAGE_SIZE);
 }
 
 // --- The spec's tables --------------------------------------------------

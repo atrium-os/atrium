@@ -677,40 +677,46 @@ fn withdrawing_a_bound_grant_unmaps_generated_code() {
 }
 
 /// Review finding C8-1: a frame can be any power of two from one page
-/// up, so a program segment is one frame with one seal, one ticket and
-/// one executable mapping, not one of each per page.
+/// up to one large page, so a program segment is a few frames, each with
+/// one seal, one ticket and one executable mapping, not one of each per
+/// page. Review finding C17-1: everything `retype` makes is zeroed in
+/// that call, so one call makes at most one large page's worth.
 #[test]
 fn a_large_frame_is_one_frame_with_one_seal_and_one_ticket() {
     let mut s = S::boot_full(24).unwrap();
     let u = S::BOOT_UNTYPED_SLOT;
-    // A 4 MiB segment.
-    ok(s.retype(u, Kind::Frame, 22, &[root(FRAME)]));
+    // One large page of program text.
+    ok(s.retype(u, Kind::Frame, MAX_FRAME_BITS, &[root(FRAME)]));
     ok(s.retype(u, Kind::AddressSpace, 0, &[root(SPACE)]));
     ok(s.seal(root(FRAME)));
     ok(s.endorse(root(FRAME), S::exec_grant_slot(), root(GRANT)));
     ok(s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(GRANT))));
     s.check().unwrap();
-    // The smallest frame by default, and no size outside the range, nor
-    // one that does not fit the untyped object.
+    // The smallest frame by default, and no size outside the range.
     ok(s.retype(u, Kind::Frame, 0, &[root(7)]));
     ok(s.retype(u, Kind::Frame, FRAME_BITS, &[root(8)]));
-    for bad in [1, FRAME_BITS - 1, MAX_FRAME_BITS + 1, u8::MAX] {
+    for bad in [1, FRAME_BITS - 1, MAX_FRAME_BITS + 1, 38, u8::MAX] {
         assert_eq!(
             s.retype(u, Kind::Frame, bad, &[root(9)]),
             Err(Error::BadArgument)
         );
     }
-    assert_eq!(
-        s.retype(u, Kind::Frame, 25, &[root(9)]),
-        Err(Error::NoMemory)
-    );
     // No other fixed-size kind takes a size.
     assert_eq!(
         s.retype(u, Kind::Endpoint, FRAME_BITS, &[root(9)]),
         Err(Error::BadArgument)
     );
-    // Two large frames from one call do not overlap (the invariants
-    // check placement).
-    ok(s.retype(u, Kind::Frame, 21, &[root(OTHER_SPACE), root(DEVICE)]));
+    // One call zeroes at most one large page: two halves fit, two large
+    // pages do not, and nothing was made by the refused call.
+    let both = [root(OTHER_SPACE), root(DEVICE)];
+    let before = s.clone();
+    assert_eq!(
+        s.retype(u, Kind::Frame, MAX_FRAME_BITS, &both),
+        Err(Error::BadArgument)
+    );
+    assert!(s == before);
+    ok(s.retype(u, Kind::Frame, MAX_FRAME_BITS - 1, &both));
+    // Untyped memory is not zeroed, so cutting it up has no such bound.
+    ok(s.retype(u, Kind::Untyped, 22, &[root(9)]));
     s.check().unwrap();
 }

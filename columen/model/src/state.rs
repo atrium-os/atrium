@@ -8,10 +8,13 @@ pub const ENDPOINT_BITS: u8 = 4;
 pub const NOTIFICATION_BITS: u8 = 4;
 /// Size of a Frame object, as a power of two.
 pub const FRAME_BITS: u8 = 12;
-/// The largest frame: 2^38 bytes. A frame of 2^b bytes is mapped with
-/// 2^((b - 12) % 9) entries of one page table, at most 256, whatever its
-/// size, so mapping it is one bounded step.
-pub const MAX_FRAME_BITS: u8 = 38;
+/// The largest frame, and the most memory one `retype` call may turn
+/// into objects: one large page, 2 MiB. Everything `retype` makes is
+/// zeroed in that call, an exec mapping needs the instruction cache
+/// cleaned over the frame, and a mapping writes one page-table entry per
+/// 4 KiB or one for the whole large page; this bound keeps each of them
+/// one bounded step (review findings C17-1, C17-5, C17-6).
+pub const MAX_FRAME_BITS: u8 = 21;
 /// Size of an AddressSpace object (its root table), as a power of two.
 pub const ADDRESS_SPACE_BITS: u8 = 12;
 /// Size of a DmaDomain object (its root table), as a power of two.
@@ -352,6 +355,11 @@ pub(crate) struct Obj {
     pub(crate) version: u64,
     pub(crate) sealed_version: u64,
     pub(crate) exec_version: u64,
+    /// Ghost: the object's memory was zeroed when the object was made.
+    /// Untyped memory is not zeroed, what is made from it is; so nothing
+    /// a previous user of the memory left can be read through a new
+    /// object (review finding C17-1).
+    pub(crate) zeroed: bool,
 }
 
 impl Obj {
@@ -380,6 +388,7 @@ impl Obj {
         version: 0,
         sealed_version: 0,
         exec_version: 0,
+        zeroed: false,
     };
 }
 
@@ -496,6 +505,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             base: 0,
             bits: CNODE_BITS,
             caps: 1,
+            zeroed: true,
             ..Obj::FREE
         };
         *s.obj_mut(Self::BOOT_UNTYPED)? = Obj {
@@ -576,6 +586,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 base,
                 bits: EXEC_GRANT_BITS,
                 caps: 1,
+                zeroed: true,
                 ..Obj::FREE
             };
             s.slot_mut(slot)?.cap = Some(Cap {

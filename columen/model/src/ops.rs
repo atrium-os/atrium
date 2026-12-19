@@ -393,6 +393,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::NoMemory);
         }
         let end = start.checked_add(total).ok_or(Error::Internal)?;
+        // All of it is zeroed in this call, so one call makes at most one
+        // large page's worth of objects.
+        if kind != Kind::Untyped && total > 1u64 << MAX_FRAME_BITS {
+            return Err(Error::BadArgument);
+        }
 
         // Destinations: valid, empty and distinct.
         for (i, d) in dsts.iter().enumerate() {
@@ -436,6 +441,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 parent: Some(ucap.obj),
                 caps: 1,
                 born,
+                // The kernel zeroes every object it makes, here. An
+                // untyped object is only a range to make objects from.
+                zeroed: kind != Kind::Untyped,
                 ..Obj::FREE
             };
             let slot = self.slot_mut(*d)?;

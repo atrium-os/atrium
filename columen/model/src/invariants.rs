@@ -80,6 +80,9 @@ pub enum Violation {
     ExecutableChanged(ObjId),
     /// A control object that was not made at boot.
     ControlObject(ObjId),
+    /// A live object that is not untyped memory was not zeroed when it
+    /// was made: it may show what the memory held before.
+    NotZeroed(ObjId),
     /// A binding on something other than an ExecGrant capability, or a
     /// capability derived from a bound one that is not bound the same way.
     Binding(SlotRef),
@@ -639,6 +642,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if o.kind.is_some_and(Kind::is_control) && o.parent.is_some() {
                 return Err(Violation::ControlObject(id));
             }
+            if o.kind.is_some_and(|k| k != Kind::Untyped) && !o.zeroed {
+                return Err(Violation::NotZeroed(id));
+            }
             let count = |access: Access, dma: bool| {
                 let n = self
                     .slot_refs()
@@ -876,6 +882,7 @@ mod tests {
         let mut s = with_zombie();
         s.objs[5] = Obj {
             kind: Some(Kind::CNode),
+            zeroed: true,
             base: 1 << 40,
             bits: CNODE_BITS,
             dying: true,
@@ -988,6 +995,14 @@ mod tests {
             "{:?}",
             s.check()
         );
+    }
+
+    #[test]
+    fn an_object_that_was_not_zeroed_is_caught() {
+        let mut s = sample();
+        let frame = s.slots[0][4].cap.unwrap().obj;
+        s.objs[usize::from(frame.0)].zeroed = false;
+        assert_eq!(s.check(), Err(Violation::NotZeroed(frame)));
     }
 
     #[test]

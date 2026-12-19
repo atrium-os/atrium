@@ -243,7 +243,7 @@ been built and run (C6-4); the reviewer agrees.
 
 | id | sev | finding | status |
 |---|---|---|---|
-| C8-1 | med | one executable mapping per ticket means one ticket capability per code page per address space (about 2,500 for a 10 MB program), and one bound-grant capability per JIT page | **fixed by design** (2026-12-19, kernel spec §3.5, §3.6): a frame is any power of two from 4 KiB to 2^38 bytes, mapped whole in at most 256 page-table entries; a program segment is a few such frames, so a program needs on the order of ten tickets. In the model (`retype` of a frame takes a size; test `a_large_frame_is_one_frame_with_one_seal_and_one_ticket`). Cost moved to the memory manager, which needs contiguous memory; measured at M3 |
+| C8-1 | med | one executable mapping per ticket means one ticket capability per code page per address space (about 2,500 for a 10 MB program), and one bound-grant capability per JIT page | **fixed by design** (2026-12-19, kernel spec §3.5, §3.6; corrected after the review of change set 17, below): a frame is any power of two from 4 KiB to one large page (2 MiB), mapped whole in at most 256 page-table entries; a program segment is a few such frames, so a 10 MB program needs about 20 to 25 tickets instead of 2,500. In the model (`retype` of a frame takes a size; test `a_large_frame_is_one_frame_with_one_seal_and_one_ticket`). Cost moved to the memory manager, which needs contiguous memory; measured at M3 |
 | C8-2 | low | the random generator rarely moves a capability that is mapped executable | **fixed**: the frame-heavy mix now does so on purpose; the planted fault it had missed (a moved frame losing its ticket link) is caught by the random tests alone |
 | C8-3 | low | say that an abandoned destruction keeps executable mappings until a revoke from above | **documented** (§3.6) |
 
@@ -361,3 +361,24 @@ Reviewer's report by message. No High; C15-1 to C15-4 closed.
 |---|---|---|---|
 | C16-1 | med | nothing said which rights the CNode capability of the second lookup needs, so a holder of a read-only capability to a shared CNode could put capabilities into it or delete them | **fixed in the spec and ABI text** (§4.2): read to use or copy, write to place or remove. **Not in the model**, which names a CNode by object; it is on the list for the join in `columen-core`, with a step rule "a placement went through a CNode capability with the write right" |
 | C16-2 | low | the reserved index must never be a real one | **fixed**: a CNode has at most 2^24 slots (§3.2, `MAX_CNODE_SLOTS`, checked at compile time) |
+
+## From the review of change set 17 (7e6ae48..cfec847), 2026-12-19
+
+Report in project files `reviews/columen/2026-12-19-cs17-review.md`. One High. The
+batch record of the lock model was found sound, and C16-1 and C16-2 closed. Fixed in
+change set 18.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C17-1 | **high** | nothing said who clears memory before it is reused, so a cell given revoked memory could read the last owner's data or the remains of kernel objects; with frames up to 2^38 bytes zeroing could not be a bounded step | **fixed** (§3.3): everything `Retype` makes is zeroed in that call (untyped children and device frames excepted, neither readable as old contents), and one call makes at most 2 MiB of such objects. Model: mark `zeroed` on every object, set only by `retype`, invariant `NotZeroed`, the per-call bound in `retype` (tests `an_object_that_was_not_zeroed_is_caught`, `a_large_frame_is_one_frame_with_one_seal_and_one_ticket`; both rules mutation-checked). The model has no contents, so "zeroed" is a mark the code must honour, not a proof about bytes; that proof belongs to `columen-core` |
+| C17-2 | med | about ten tickets was optimistic (segments are not aligned to their size); fragmentation over a long uptime pushes back to small frames | **corrected** (§3.5): about 20 to 25 per 10 MB segment; the fallback is stated and measured at M3 |
+| C17-3 | med | large frames cut ASLR entropy | **bounded and recorded** (§3.5): with the 2 MiB cap the loss is at most 9 bits, and a loader can use smaller frames |
+| C17-4 | med | "one bound grant for a JIT's whole region" does not hold | **corrected** (§3.5): one frame and one bound-grant copy per chunk the JIT switches on its own; the chunked code cache is the stated pattern |
+| C17-5 | med | the 256-entry bound depends on 1 GiB pages (`pdpe1gb`) and on the arm64 granule | **fixed** (§3.6): frames are capped at one large page, 2 MiB, which every target CPU has; sizes are constants of the architecture port (`MIN_FRAME_BITS`, `MAX_FRAME_BITS` in `columen-abi`, compared with the model) |
+| C17-6 | med | cache maintenance for executable frames on arm64 was unbounded | **fixed** (§3.6): done by the kernel at each executable mapping, bounded by the cap; cost measured at M1 |
+| C17-7 | low | large frames do not suit anonymous memory | **documented** (§3.6) |
+| C17-8 | low | a huge invalidation should become an address-space flush | **documented** (§5.5 rule 7) |
+
+Open from this round: the time to zero 2 MiB and to do the cache maintenance with
+the kernel lock held (measure at M1, lower the bound if needed); frames larger than
+2 MiB, if a GPU heap or a VM ever needs them, want a preemptible `Retype`.
