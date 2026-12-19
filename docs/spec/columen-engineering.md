@@ -192,9 +192,9 @@ sweeps list their crates explicitly and do not include Columen.
 | capability space (objects, derivation tree, retype, copy, mint, move, delete, revoke) | kernel §3.3 | `columen-model` | done | done | exhaustive enumeration in the gate (about 363,000 distinct states, no violation); Kani: boot and rights proofs pass, whole-state harnesses could not finish and were removed (K-1) | started: `proofs/untyped.rs` proves retype's placement arithmetic for all inputs (18 verified, 0 errors) | not started | n/a | reviewed three times on 2026-12-18. The third review found no High; its Medium findings C3-1 and C3-2 (plain copy passed the Revoke right; a marked slot could be moved) are fixed, the rest are spec text or open (register) |
 | frames, mappings, sealing (map, unmap, seal, ExecGrant binding) | kernel §3.5, §3.6 | `columen-model` (`frames.rs`) | done | done (own frame-heavy run with a content oracle) | as the row above: five prepared frame worlds enumerated | not started | not started | n/a | reviewed twice (change sets 4 and 5: three High on ExecGrant, C4-1, C4-2 and C5-1, fixed; change sets 6, 7 and 8 had no High; frozen until the Kani harness had been built and run, which it now has: the freeze has ended). The shootdown window and kernel writes to the IPC buffer are not modelled (C1-9, C4-4) |
 | IPC, reply objects, budgets | kernel §6 | not started | | | | | | | |
-| scheduling, locking, shootdown | kernel §5.4, §8; needs H4 | not started | | | | | | | |
+| locking and shootdown | kernel §5.5 | `columen-model` (`cores.rs`) | done | n/a: every interleaving is enumerated | whole reachable graph for four machine sizes (about 830,000 states): invariants, and no deadlock | not started | not started | n/a | sent for review as change set 11. Open: live-update rendezvous, targeted shootdown, IOMMU, joining with the capability model |
+| scheduling | kernel §8 | not started | | | | | | | |
 | boot on Vaahana (M1) | kernel §14 | n/a | | | | | not started | not started | |
 
-**Next, in order:** the model of locking and shootdown with a pending-invalidation
-state (H4, C1-9), which is the last open High; `columen-abi`; `columen-core`'s capability
+**Next, in order:** the review of the lock and shootdown model; `columen-abi`; `columen-core`'s capability
 space with the lockstep fuzzer; then the first boot on Vaahana.

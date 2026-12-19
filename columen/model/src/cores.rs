@@ -1,0 +1,744 @@
+//! Several cores, one kernel lock, and the time a removed mapping lingers
+//! in a TLB (kernel spec §5.5; review findings H4 and C1-9).
+//!
+//! The capability model treats `unmap` as instant. On a machine with more
+//! than one core it is not: another core may hold the translation in its
+//! TLB and go on using it until it has been told to forget it. This model
+//! is about exactly that window and about the lock, and about nothing
+//! else. It has no capabilities and no rights; a mapping is an entry in a
+//! table. Its rules are the ones the kernel must follow:
+//!
+//! - **Nobody waits while holding the lock.** A call takes the lock, does
+//!   a bounded amount of work, and gives the lock back. If it has to wait
+//!   for other cores, it waits without the lock.
+//! - **A core that waits in the kernel serves invalidation requests.**
+//!   Interrupts are masked in the kernel, so a core that spins for the
+//!   lock, or waits for other cores, would never see the request that some
+//!   other waiting core needs it to answer. It polls instead.
+//! - **A mapping counts until every core has forgotten it.** `unmap`
+//!   takes the mapping out of the table at once, so no TLB can load it
+//!   again, and leaves a *pending invalidation* that names the cores still
+//!   to answer. Until the last one has, the frame is still written (or
+//!   run) for the purposes of `seal`, of a writable or executable `map`,
+//!   and of reusing the memory. A call that meets a pending invalidation
+//!   waits for it, without the lock, and tries again.
+//! - **`unmap` returns when the mapping is gone everywhere.** The caller
+//!   waits, without the lock, for every core to answer. So after `unmap`
+//!   returns, nothing can reach the frame through that mapping; the
+//!   memory manager relies on this to take memory back from a cell.
+//!
+//! [`Policy`] can switch each rule off. That is for the tests, which show
+//! that the model without a rule deadlocks or lets a sealed frame be
+//! written: a model that could not fail would show nothing.
+//!
+//! What is left out: which cores actually need to be told (every other
+//! core is told, always; telling fewer is an optimisation with its own
+//! proof to do), address-space switches (a core stays in one address
+//! space), IOMMU invalidation (same shape, one more party that must
+//! answer), fairness of the lock, and the live-update rendezvous.
+
+use crate::state::Access;
+
+/// A kernel call, made by a core on the address space it runs in.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Call {
+    /// Map a frame with the access given.
+    Map {
+        /// The frame.
+        frame: usize,
+        /// The access.
+        access: Access,
+    },
+    /// Remove the mapping of a frame.
+    Unmap {
+        /// The frame.
+        frame: usize,
+    },
+    /// Seal a frame.
+    Seal {
+        /// The frame.
+        frame: usize,
+    },
+}
+
+impl Call {
+    const fn frame(self) -> usize {
+        match self {
+            Call::Map { frame, .. } | Call::Unmap { frame } | Call::Seal { frame } => frame,
+        }
+    }
+}
+
+/// What a core is doing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Mode {
+    /// Running user code, interrupts on.
+    User,
+    /// In the kernel, waiting for the lock.
+    Spin(Call),
+    /// In the kernel with the lock, about to do the call.
+    Holding(Call),
+    /// In the kernel after `unmap` took the mapping out of the table,
+    /// waiting for the other cores to forget it.
+    WaitAcks {
+        /// The frame unmapped.
+        frame: usize,
+    },
+    /// In the kernel without the lock, waiting for a pending invalidation
+    /// that the call ran into; the call is tried again afterwards.
+    WaitFrame(Call),
+}
+
+/// The rules, each of which can be switched off to show what it is for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Policy {
+    /// `unmap` keeps the lock while it waits for the other cores.
+    pub holder_waits: bool,
+    /// A core waiting for the lock serves invalidation requests.
+    pub poll_while_spinning: bool,
+    /// A core waiting for other cores, or for a pending invalidation,
+    /// serves invalidation requests.
+    pub poll_while_waiting: bool,
+    /// `unmap` tells the other cores at all, and the mapping counts until
+    /// they have answered.
+    pub shoot_down: bool,
+}
+
+impl Policy {
+    /// The rules of the kernel spec.
+    pub const SPEC: Policy = Policy {
+        holder_waits: false,
+        poll_while_spinning: true,
+        poll_while_waiting: true,
+        shoot_down: true,
+    };
+}
+
+/// One thing that happens. Steps of different cores interleave freely.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Step {
+    /// A core in user mode makes a kernel call.
+    Enter {
+        /// The core.
+        core: usize,
+        /// The call.
+        call: Call,
+    },
+    /// A core in user mode touches a frame. On a TLB miss the hardware
+    /// reads the table, without any lock.
+    Touch {
+        /// The core.
+        core: usize,
+        /// The frame.
+        frame: usize,
+        /// Read, write or execute.
+        access: Access,
+    },
+    /// A core waiting for the lock gets it.
+    Acquire {
+        /// The core.
+        core: usize,
+    },
+    /// The core holding the lock does its call.
+    Run {
+        /// The core.
+        core: usize,
+    },
+    /// A core in user mode takes the invalidation interrupt.
+    Interrupt {
+        /// The core.
+        core: usize,
+    },
+    /// A core waiting in the kernel serves its invalidation requests.
+    Poll {
+        /// The core.
+        core: usize,
+    },
+    /// A core that was waiting for other cores goes on: back to user mode
+    /// after `unmap`, or back to the lock to try its call again.
+    Resume {
+        /// The core.
+        core: usize,
+    },
+}
+
+/// Why a call was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Refusal {
+    /// No such frame.
+    BadFrame,
+    /// The frame is already mapped in this address space.
+    AlreadyMapped,
+    /// The frame is not mapped in this address space.
+    NotMapped,
+    /// The frame is sealed.
+    Sealed,
+    /// A mapping in the table rules this out: the frame is written, or
+    /// run, somewhere.
+    Conflict,
+}
+
+/// What a step did.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Outcome {
+    /// The step happened; nothing more to say.
+    Stepped,
+    /// The call is complete and the core is back in user mode.
+    Done,
+    /// The call was refused and the core is back in user mode.
+    Refused(Refusal),
+    /// The call met a pending invalidation; the core waits for it without
+    /// the lock and will try again.
+    Again,
+    /// `unmap` took the mapping out of the table; the core now waits for
+    /// the other cores.
+    Waiting,
+    /// The access is allowed (by the TLB, or loaded from the table).
+    Allowed,
+    /// The access faults.
+    Fault,
+}
+
+/// Why a step could not happen.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum StepError {
+    /// The step is not possible in this state.
+    NotEnabled,
+    /// The model itself is broken.
+    Internal,
+}
+
+/// A broken invariant.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Broken {
+    /// A TLB holds a translation that is neither in the table nor covered
+    /// by a pending invalidation naming that core: memory can be reached
+    /// that the kernel believes unreachable.
+    StaleEntry,
+    /// A sealed frame is writable somewhere, in the table or in a TLB.
+    SealedWritable,
+    /// A frame is writable in one place and executable in another, at
+    /// least one of them a TLB.
+    WritableAndExecutable,
+    /// A core's requests and the pending invalidations disagree.
+    Requests,
+    /// The lock and the cores' modes disagree.
+    Lock,
+    /// The tables themselves are malformed.
+    Malformed,
+}
+
+/// A mapping removed from the table that some cores may still hold.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Pending<const C: usize> {
+    access: Access,
+    /// The cores that have not answered yet.
+    waiting: [bool; C],
+}
+
+impl<const C: usize> Pending<C> {
+    fn active(&self) -> bool {
+        self.waiting.iter().any(|w| *w)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Core<const S: usize, const F: usize> {
+    mode: Mode,
+    /// The translations this core holds, for its own address space.
+    tlb: [Option<Access>; F],
+    /// Invalidation requests not yet served, by address space and frame.
+    inbox: [[bool; F]; S],
+}
+
+/// `C` cores, `S` address spaces, `F` frames. Core `c` runs in address
+/// space `c % S`, for good.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Machine<const C: usize, const S: usize, const F: usize> {
+    policy: Policy,
+    lock: Option<usize>,
+    cores: [Core<S, F>; C],
+    /// The page tables: what each address space maps.
+    table: [[Option<Access>; F]; S],
+    pending: [[Option<Pending<C>>; F]; S],
+    sealed: [bool; F],
+}
+
+fn permits(held: Option<Access>, wanted: Access) -> bool {
+    match (held, wanted) {
+        (Some(Access::Read | Access::Write | Access::Exec), Access::Read)
+        | (Some(Access::Write), Access::Write)
+        | (Some(Access::Exec), Access::Exec) => true,
+        (_, _) => false,
+    }
+}
+
+impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
+    /// Every core in user mode, nothing mapped.
+    #[must_use]
+    pub const fn new(policy: Policy) -> Self {
+        Self {
+            policy,
+            lock: None,
+            cores: [Core {
+                mode: Mode::User,
+                tlb: [None; F],
+                inbox: [[false; F]; S],
+            }; C],
+            table: [[None; F]; S],
+            pending: [[None; F]; S],
+            sealed: [false; F],
+        }
+    }
+
+    /// The address space a core runs in.
+    #[must_use]
+    pub fn space_of(core: usize) -> Option<usize> {
+        if core < C {
+            core.checked_rem(S)
+        } else {
+            None
+        }
+    }
+
+    /// What a core is doing.
+    #[must_use]
+    pub fn mode(&self, core: usize) -> Option<Mode> {
+        self.cores.get(core).map(|c| c.mode)
+    }
+
+    /// Whether the frame is sealed.
+    #[must_use]
+    pub fn is_sealed(&self, frame: usize) -> bool {
+        self.sealed.get(frame).copied().unwrap_or(false)
+    }
+
+    /// What the table maps for a frame in an address space.
+    #[must_use]
+    pub fn mapped(&self, space: usize, frame: usize) -> Option<Access> {
+        self.table
+            .get(space)
+            .and_then(|row| row.get(frame))
+            .copied()
+            .flatten()
+    }
+
+    /// What a core's TLB holds for a frame.
+    #[must_use]
+    pub fn cached(&self, core: usize, frame: usize) -> Option<Access> {
+        self.cores
+            .get(core)
+            .and_then(|c| c.tlb.get(frame))
+            .copied()
+            .flatten()
+    }
+
+    /// Whether nothing is in progress: every core in user mode, the lock
+    /// free, no request unserved, no invalidation pending.
+    #[must_use]
+    pub fn is_quiescent(&self) -> bool {
+        self.lock.is_none()
+            && self
+                .cores
+                .iter()
+                .all(|c| c.mode == Mode::User && c.inbox.iter().all(|row| row.iter().all(|b| !*b)))
+            && self
+                .pending
+                .iter()
+                .all(|row| row.iter().all(Option::is_none))
+    }
+
+    /// Whether the frame could be given back as free memory now: mapped
+    /// nowhere and no invalidation of it pending. The invariants then say
+    /// no TLB holds it.
+    #[must_use]
+    pub fn reusable(&self, frame: usize) -> bool {
+        self.in_table(frame, |_| true) == Some(false)
+            && self.in_pending(frame, |_| true) == Some(false)
+    }
+
+    fn core(&self, core: usize) -> Result<&Core<S, F>, StepError> {
+        self.cores.get(core).ok_or(StepError::NotEnabled)
+    }
+
+    fn core_mut(&mut self, core: usize) -> Result<&mut Core<S, F>, StepError> {
+        self.cores.get_mut(core).ok_or(StepError::NotEnabled)
+    }
+
+    /// Whether any address space maps `frame` with an access `f` accepts.
+    /// `None` for a frame that does not exist.
+    fn in_table(&self, frame: usize, f: impl Fn(Access) -> bool) -> Option<bool> {
+        let mut any = false;
+        for row in &self.table {
+            if let Some(a) = row.get(frame)? {
+                any |= f(*a);
+            }
+        }
+        Some(any)
+    }
+
+    /// Whether an invalidation of `frame`, of a mapping with an access `f`
+    /// accepts, is still waiting for some core.
+    fn in_pending(&self, frame: usize, f: impl Fn(Access) -> bool) -> Option<bool> {
+        let mut any = false;
+        for row in &self.pending {
+            if let Some(p) = row.get(frame)? {
+                any |= p.active() && f(p.access);
+            }
+        }
+        Some(any)
+    }
+
+    fn pending_at(&self, space: usize, frame: usize) -> Option<&Pending<C>> {
+        self.pending
+            .get(space)
+            .and_then(|row| row.get(frame))
+            .and_then(Option::as_ref)
+    }
+
+    fn has_requests(&self, core: usize) -> bool {
+        self.cores
+            .get(core)
+            .is_some_and(|c| c.inbox.iter().any(|row| row.iter().any(|b| *b)))
+    }
+
+    /// Take one step.
+    ///
+    /// # Errors
+    /// `NotEnabled` if the step cannot happen in this state (nothing has
+    /// changed then), `Internal` if the model is broken.
+    pub fn step(&mut self, step: Step) -> Result<Outcome, StepError> {
+        match step {
+            Step::Enter { core, call } => {
+                let c = self.core_mut(core)?;
+                if c.mode != Mode::User {
+                    return Err(StepError::NotEnabled);
+                }
+                c.mode = Mode::Spin(call);
+                Ok(Outcome::Stepped)
+            }
+            Step::Touch {
+                core,
+                frame,
+                access,
+            } => self.touch(core, frame, access),
+            Step::Acquire { core } => {
+                let Mode::Spin(call) = self.core(core)?.mode else {
+                    return Err(StepError::NotEnabled);
+                };
+                if self.lock.is_some() {
+                    return Err(StepError::NotEnabled);
+                }
+                self.lock = Some(core);
+                self.core_mut(core)?.mode = Mode::Holding(call);
+                Ok(Outcome::Stepped)
+            }
+            Step::Run { core } => {
+                let Mode::Holding(call) = self.core(core)?.mode else {
+                    return Err(StepError::NotEnabled);
+                };
+                if self.lock != Some(core) {
+                    return Err(StepError::Internal);
+                }
+                self.run(core, call)
+            }
+            Step::Interrupt { core } => {
+                if self.core(core)?.mode != Mode::User {
+                    return Err(StepError::NotEnabled);
+                }
+                self.serve(core)
+            }
+            Step::Poll { core } => {
+                let allowed = match self.core(core)?.mode {
+                    Mode::Spin(_) => self.policy.poll_while_spinning,
+                    Mode::WaitAcks { .. } | Mode::WaitFrame(_) => self.policy.poll_while_waiting,
+                    // The lock holder runs to the end of its call, and
+                    // user mode takes the interrupt instead.
+                    Mode::Holding(_) | Mode::User => false,
+                };
+                if !allowed {
+                    return Err(StepError::NotEnabled);
+                }
+                self.serve(core)
+            }
+            Step::Resume { core } => self.resume(core),
+        }
+    }
+
+    fn touch(&mut self, core: usize, frame: usize, access: Access) -> Result<Outcome, StepError> {
+        let space = Self::space_of(core).ok_or(StepError::NotEnabled)?;
+        if self.core(core)?.mode != Mode::User {
+            return Err(StepError::NotEnabled);
+        }
+        let held = *self
+            .core(core)?
+            .tlb
+            .get(frame)
+            .ok_or(StepError::NotEnabled)?;
+        if permits(held, access) {
+            return Ok(Outcome::Allowed);
+        }
+        // A miss: the hardware reads the table, asking no one.
+        let entry = self.mapped(space, frame);
+        if !permits(entry, access) {
+            return Ok(Outcome::Fault);
+        }
+        *self
+            .core_mut(core)?
+            .tlb
+            .get_mut(frame)
+            .ok_or(StepError::Internal)? = entry;
+        Ok(Outcome::Allowed)
+    }
+
+    /// Serve every invalidation request the core has: forget the
+    /// translation and say so.
+    fn serve(&mut self, core: usize) -> Result<Outcome, StepError> {
+        if !self.has_requests(core) {
+            return Err(StepError::NotEnabled);
+        }
+        let own = Self::space_of(core).ok_or(StepError::Internal)?;
+        let c = self.cores.get_mut(core).ok_or(StepError::Internal)?;
+        for (space, (requests, pendings)) in
+            c.inbox.iter_mut().zip(self.pending.iter_mut()).enumerate()
+        {
+            for (frame, (request, pending)) in
+                requests.iter_mut().zip(pendings.iter_mut()).enumerate()
+            {
+                if !*request {
+                    continue;
+                }
+                *request = false;
+                if space == own {
+                    *c.tlb.get_mut(frame).ok_or(StepError::Internal)? = None;
+                }
+                let p = pending.as_mut().ok_or(StepError::Internal)?;
+                *p.waiting.get_mut(core).ok_or(StepError::Internal)? = false;
+            }
+        }
+        Ok(Outcome::Stepped)
+    }
+
+    fn resume(&mut self, core: usize) -> Result<Outcome, StepError> {
+        let space = Self::space_of(core).ok_or(StepError::NotEnabled)?;
+        match self.core(core)?.mode {
+            Mode::WaitAcks { frame } => {
+                if self.pending_at(space, frame).is_some_and(Pending::active) {
+                    return Err(StepError::NotEnabled);
+                }
+                *self
+                    .pending
+                    .get_mut(space)
+                    .and_then(|row| row.get_mut(frame))
+                    .ok_or(StepError::Internal)? = None;
+                if self.lock == Some(core) {
+                    self.lock = None;
+                }
+                self.core_mut(core)?.mode = Mode::User;
+                Ok(Outcome::Done)
+            }
+            Mode::WaitFrame(call) => {
+                // Wait for every pending invalidation of the frame, in any
+                // address space: that is what the call ran into.
+                if self.in_pending(call.frame(), |_| true) != Some(false) {
+                    return Err(StepError::NotEnabled);
+                }
+                self.core_mut(core)?.mode = Mode::Spin(call);
+                Ok(Outcome::Stepped)
+            }
+            Mode::User | Mode::Spin(_) | Mode::Holding(_) => Err(StepError::NotEnabled),
+        }
+    }
+
+    /// Leave the kernel: give the lock back and return to user mode.
+    fn leave(&mut self, core: usize, outcome: Outcome) -> Result<Outcome, StepError> {
+        self.lock = None;
+        self.core_mut(core)?.mode = Mode::User;
+        Ok(outcome)
+    }
+
+    /// Give the lock back and wait, outside it, for a pending
+    /// invalidation; the call is tried again afterwards.
+    fn again(&mut self, core: usize, call: Call) -> Result<Outcome, StepError> {
+        self.lock = None;
+        self.core_mut(core)?.mode = Mode::WaitFrame(call);
+        Ok(Outcome::Again)
+    }
+
+    fn run(&mut self, core: usize, call: Call) -> Result<Outcome, StepError> {
+        let space = Self::space_of(core).ok_or(StepError::Internal)?;
+        let frame = call.frame();
+        let refuse = |r| Outcome::Refused(r);
+        if frame >= F {
+            return self.leave(core, refuse(Refusal::BadFrame));
+        }
+        let writes = |a| a == Access::Write;
+        let runs = |a| a == Access::Exec;
+        // `None` cannot happen below: the frame exists.
+        let table_writes = self.in_table(frame, writes).ok_or(StepError::Internal)?;
+        let table_runs = self.in_table(frame, runs).ok_or(StepError::Internal)?;
+        let pending_writes = self.in_pending(frame, writes).ok_or(StepError::Internal)?;
+        let pending_runs = self.in_pending(frame, runs).ok_or(StepError::Internal)?;
+        match call {
+            Call::Map { access, .. } => {
+                if self.mapped(space, frame).is_some() {
+                    return self.leave(core, refuse(Refusal::AlreadyMapped));
+                }
+                // The old translation of this very page is still about.
+                if self.pending_at(space, frame).is_some_and(Pending::active) {
+                    return self.again(core, call);
+                }
+                match access {
+                    Access::Read => {}
+                    Access::Write => {
+                        if self.is_sealed(frame) {
+                            return self.leave(core, refuse(Refusal::Sealed));
+                        }
+                        if table_runs {
+                            return self.leave(core, refuse(Refusal::Conflict));
+                        }
+                        if pending_runs {
+                            return self.again(core, call);
+                        }
+                    }
+                    Access::Exec => {
+                        if table_writes {
+                            return self.leave(core, refuse(Refusal::Conflict));
+                        }
+                        if pending_writes {
+                            return self.again(core, call);
+                        }
+                    }
+                }
+                *self
+                    .table
+                    .get_mut(space)
+                    .and_then(|row| row.get_mut(frame))
+                    .ok_or(StepError::Internal)? = Some(access);
+                self.leave(core, Outcome::Done)
+            }
+            Call::Seal { .. } => {
+                if self.is_sealed(frame) {
+                    return self.leave(core, Outcome::Done);
+                }
+                if table_writes {
+                    return self.leave(core, refuse(Refusal::Conflict));
+                }
+                if pending_writes {
+                    return self.again(core, call);
+                }
+                *self.sealed.get_mut(frame).ok_or(StepError::Internal)? = true;
+                self.leave(core, Outcome::Done)
+            }
+            Call::Unmap { .. } => {
+                let Some(access) = self.mapped(space, frame) else {
+                    return self.leave(core, refuse(Refusal::NotMapped));
+                };
+                // Out of the table first: from here on no TLB can load it.
+                *self
+                    .table
+                    .get_mut(space)
+                    .and_then(|row| row.get_mut(frame))
+                    .ok_or(StepError::Internal)? = None;
+                *self
+                    .core_mut(core)?
+                    .tlb
+                    .get_mut(frame)
+                    .ok_or(StepError::Internal)? = None;
+                if !self.policy.shoot_down {
+                    return self.leave(core, Outcome::Done);
+                }
+                let mut waiting = [false; C];
+                for (other, (c, w)) in self.cores.iter_mut().zip(waiting.iter_mut()).enumerate() {
+                    if other == core {
+                        continue;
+                    }
+                    *w = true;
+                    *c.inbox
+                        .get_mut(space)
+                        .and_then(|row| row.get_mut(frame))
+                        .ok_or(StepError::Internal)? = true;
+                }
+                *self
+                    .pending
+                    .get_mut(space)
+                    .and_then(|row| row.get_mut(frame))
+                    .ok_or(StepError::Internal)? = Some(Pending { access, waiting });
+                if !self.policy.holder_waits {
+                    self.lock = None;
+                }
+                self.core_mut(core)?.mode = Mode::WaitAcks { frame };
+                Ok(Outcome::Waiting)
+            }
+        }
+    }
+
+    /// Check every invariant.
+    ///
+    /// # Errors
+    /// The first broken invariant found.
+    pub fn check(&self) -> Result<(), Broken> {
+        // The lock is held exactly by a core that is doing a call (or, if
+        // the policy says so, waiting with it).
+        for (i, c) in self.cores.iter().enumerate() {
+            let holds = self.lock == Some(i);
+            let may = match c.mode {
+                Mode::Holding(_) => Some(true),
+                Mode::WaitAcks { .. } => self.policy.holder_waits.then_some(true),
+                Mode::User | Mode::Spin(_) | Mode::WaitFrame(_) => Some(false),
+            };
+            if may.is_some_and(|m| m != holds) || (holds && may.is_none()) {
+                return Err(Broken::Lock);
+            }
+        }
+        if self.lock.is_some_and(|l| l >= C) {
+            return Err(Broken::Lock);
+        }
+        for (i, c) in self.cores.iter().enumerate() {
+            let own = Self::space_of(i).ok_or(Broken::Malformed)?;
+            // A request is unserved exactly when the pending invalidation
+            // still waits for this core.
+            for (space, requests) in c.inbox.iter().enumerate() {
+                for (frame, request) in requests.iter().enumerate() {
+                    let waits = self
+                        .pending_at(space, frame)
+                        .and_then(|p| p.waiting.get(i))
+                        .copied()
+                        .unwrap_or(false);
+                    if waits != *request {
+                        return Err(Broken::Requests);
+                    }
+                }
+            }
+            for (frame, held) in c.tlb.iter().enumerate() {
+                let Some(held) = *held else { continue };
+                // Every translation a core holds is in the table, or the
+                // kernel knows this core has yet to forget it.
+                let in_table = self.mapped(own, frame) == Some(held);
+                let known = self.pending_at(own, frame).is_some_and(|p| {
+                    p.access == held && p.waiting.get(i).copied().unwrap_or(false)
+                });
+                if !in_table && !known {
+                    return Err(Broken::StaleEntry);
+                }
+            }
+        }
+        for frame in 0..F {
+            let cached = |wanted: Access| {
+                self.cores
+                    .iter()
+                    .any(|c| c.tlb.get(frame).copied().flatten() == Some(wanted))
+            };
+            let table = |wanted: Access| self.in_table(frame, |a| a == wanted).unwrap_or(false);
+            let writable = cached(Access::Write) || table(Access::Write);
+            let runnable = cached(Access::Exec) || table(Access::Exec);
+            if self.is_sealed(frame) && writable {
+                return Err(Broken::SealedWritable);
+            }
+            if writable && runnable {
+                return Err(Broken::WritableAndExecutable);
+            }
+        }
+        Ok(())
+    }
+}

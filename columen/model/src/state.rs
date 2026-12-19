@@ -712,6 +712,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(self.slot(r)?.mapping)
     }
 
+    /// The mapping recorded in a slot and the frame it maps, whether or
+    /// not the capability can still be named (it cannot in a CNode that is
+    /// being destroyed, and the mapping is there all the same). For
+    /// checkers; no caller of the kernel can ask this.
+    pub fn recorded_mapping(&self, r: SlotRef) -> Option<(Mapping, ObjId)> {
+        let s = self.slot(r).ok()?;
+        Some((s.mapping?, s.cap?.obj))
+    }
+
     /// Whether the object is a sealed frame.
     pub fn is_sealed(&self, id: ObjId) -> bool {
         self.objs

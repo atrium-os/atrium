@@ -18,7 +18,7 @@ Reviewer's full text: project files `reviews/columen/2026-12-18-baseline-spec-re
 | H1 | high | `Seal` has no stated precondition: a surviving writable capability, CPU mapping or DMA mapping lets sealed content change after it was hashed | **fixed in the model** (kernel spec §3.6). Sealed is a state of the frame, set once, for the life of the object, not a separate object type. `Seal` is refused while any writable mapping exists, CPU or DMA, through any capability; afterwards no capability can map the frame writable, whatever its rights. Tests `a_sealed_frame_cannot_be_written_again_by_anyone`, `sealing_lasts_exactly_as_long_as_the_frame_object`, `a_mapping_in_a_cnode_being_destroyed_still_counts`; the random test keeps its own count of stores and checks no sealed frame ever changes. **Open part:** the window between removing a mapping and the last TLB or IOMMU forgetting it (C1-9, with H4) |
 | H2 | high | the executable-or-writable rule and "revoke unmaps DMA" need to find a frame's mappings, but the spec had no reverse map | **fixed in the model** (kernel spec §3.6). One mapping per frame capability, recorded in the capability, so removing the capability removes the mapping without a search; three counts per frame (CPU writers, DMA writers, executors) answer "is it writable or executable anywhere" in one read (C1-8). Tests `a_frame_is_never_writable_and_executable_at_once`, `deleting_or_revoking_a_capability_removes_its_mapping`, `a_mapping_moves_with_its_capability`; the random test rebuilds the answer from its own record of mappings |
 | H3 | high | trap dispatch removes the trap-page defence from every cell that uses it | **designed.** Off unless the manifest asks; the default FreeBSD personality does not use it (kernel spec §5.2) |
-| H4 | high | one kernel lock, interrupts masked, and TLB-shootdown IPIs can deadlock; same for the live-update rendezvous | **open.** Proposed: the lock holder never waits for acknowledgements while holding the lock; cores waiting for the lock poll and service shootdown requests. To be modelled with the scheduler |
+| H4 | high | one kernel lock, interrupts masked, and TLB-shootdown IPIs can deadlock; same for the live-update rendezvous | **fixed in the model for shootdown** (kernel spec §5.5; `columen-model` `cores.rs`): nobody waits holding the lock, a core waiting in the kernel serves invalidation requests, `unmap` waits without the lock. Every interleaving of two and three cores enumerated (`tests/cores.rs`): no deadlock, and the design as first written (holder waits, spinners do not poll) does deadlock in the same check. **Open part:** the live-update rendezvous, which must follow the same two rules and is not modelled |
 | H5 | high | revoking a lent SchedContext must not wait on the server | **designed.** Completes in the kernel; the fault is a notice (kernel spec §6.2) |
 | M1 | med | the "no SMT sharing across personas" rule needs a domain label in the kernel | **open** |
 | M2 | med | "a passing proof is sound" ignores `assume`, `external_body` and trusted specs | **designed.** Trusted-base ledger counted in CI (engineering §4.4) |
@@ -60,7 +60,7 @@ and `cs1-probe.rs`.
 | C1-6 | med | §5.2 claimed the trap page stops reused code | **fixed** in the text: hardening against injected code only |
 | C1-7 | med | one cell's fault flood can starve everyone's page faults at the memory manager | **open**, for the system spec: a fault endpoint per cell or round-robin by badge |
 | C1-8 | med | the H2 proposal (find mappings by walking caps) is unbounded and races `Seal` | **fixed in the model**: per-frame counts, nothing is walked. The memory manager's writable master stays a capability with the write right, but a sealed frame refuses every writable mapping, so the right is dead for that frame. The race with another core is C1-9: **open** |
-| C1-9 | med | the H4 proposal needs a pending-shootdown state that `Seal`, `MapExec` and memory reuse wait on | **accepted, open**. Next model |
+| C1-9 | med | the H4 proposal needs a pending-shootdown state that `Seal`, `MapExec` and memory reuse wait on | **fixed in the lock and shootdown model** (kernel spec §5.5 rules 3 and 4): a removed mapping counts until every core has answered; `seal` and writable or executable `map` wait for it without the lock. In every reachable state no TLB holds a translation the kernel does not know of, and no sealed frame is writable in any TLB. **Open part:** the capability model's counts still drop at `unmap` (the two models are not joined), and the IOMMU is not modelled |
 | C1-10 | low | the Kani harnesses could pass while proving nothing | **partly fixed**: `kani::cover!` for the states that matter, boot failure is now a failure, the ledger lists the bounds. Still **not run** |
 | C1-11 | low | no interleaving in the revoke test; the gate counted results, not names | **fixed**: see C1-1; `columen-check.sh` now requires every `#[test]` in the sources to appear by name as passed (positive control done) |
 | C1-12 | low | u32 counts; uncollected CNode cycles; "the model is the authority" makes model bugs normative | counts: **open** (u64 in the kernel). Cycles: **documented** (§3.3 limits). Authority: **accepted**, engineering §7 now says a difference between prose and model is a finding |
@@ -291,3 +291,13 @@ runs any frame; endorse without READ on the frame; an executable mapping through
 grant capability without READ) and two more (bind needing only REVOKE; a DMA domain
 without WRITE on the control capability), planted one at a time: the exhaustive tests
 catch all seven.
+
+## From the review of change set 10 (0f3793b..c04edae), 2026-12-19
+
+Reviewer's report by message; nothing above Low, C9-1 to C9-5 closed, all six of the
+reviewer's faults caught by the exhaustive tests alone.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C10-1 | low | `store` should have a step rule that looks only at the mapping | **fixed**: a successful store needs a writable mapping recorded in the slot, on a frame that is not sealed, and changes that frame's version by exactly one (`State::recorded_mapping`, for checkers) |
+| C10-2 | low | the step rules restate the model's own preconditions, so they cannot catch a rule that is wrong in both places; the spec's text is the cross-check | **accepted**: keep §3.5, §3.6 and the rules in step |

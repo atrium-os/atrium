@@ -60,18 +60,24 @@
 //!   unbound grant made a ticket (gone when the grant is revoked), or, with a bound grant, in the one address
 //!   space of a cell allowed to generate code.
 //!
-//! What the model leaves out on purpose: threads, IPC, page tables, the
-//! time a removed mapping lingers in a TLB, and scheduling (later models), authority checks on the *invoking* capability
+//! A second, separate model in this crate ([`Machine`]) covers what the
+//! capability model treats as instant: several cores, the one kernel lock,
+//! and the time a removed mapping lingers in a TLB (kernel spec §5.5).
+//!
+//! What the capability model leaves out on purpose: threads, IPC, page
+//! tables and scheduling (later models), authority checks on the *invoking* capability
 //! (the invocation layer), and physical layout. The object table is an
 //! abstraction: the kernel finds an object in the memory it was made from.
 #![no_std]
 
+mod cores;
 mod frames;
 mod invariants;
 mod ops;
 mod state;
 mod tree;
 
+pub use cores::{Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step, StepError};
 pub use invariants::Violation;
 pub use state::{
     Access, Cap, Error, Kind, Mapping, ObjId, Progress, Rights, SlotRef, State, ADDRESS_SPACE_BITS,

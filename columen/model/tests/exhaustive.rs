@@ -258,8 +258,20 @@ fn step_rules<const O: usize, const C: usize>(
                 }
             }
         }
-        // No rule for `store`: it stands for hardware, which looks only at
-        // the mapping and not at whether the capability can still be named.
+        // `store` stands for hardware: its rule looks only at the mapping,
+        // not at whether the capability can still be named.
+        Op::Store(f) => {
+            let Some((m, frame)) = before.recorded_mapping(f) else {
+                return Err("a store with no mapping");
+            };
+            if m.access != Access::Write || before.is_sealed(frame) {
+                return Err("a store through a mapping that is not writable, or to a sealed frame");
+            }
+            let version = |s: &State<O, C>| s.frame_version(frame);
+            if version(after) != version(before).and_then(|v| v.checked_add(1)) {
+                return Err("a store that did not change exactly its frame");
+            }
+        }
         _ => {}
     }
     Ok(())

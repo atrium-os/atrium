@@ -368,10 +368,12 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
   is set: it is refused on a sealed or executable frame, and `Seal` is refused while
   it stands. The kernel writes fault and IPC messages nowhere else. (Review finding
   C4-4. Not in the model until it has threads.)
-- **What the model does not cover yet:** the time between removing a mapping and the
-  last core or IOMMU forgetting it. Until the model of locking and shootdown exists
-  (findings H4, C1-9), read each count as counting a mapping until its invalidation
-  has completed; `Seal` and an executable `Map` wait for that.
+- **A mapping counts until every core has forgotten it** (§5.5): each count includes
+  mappings that were removed from the table and whose invalidation is still pending,
+  and `Seal`, a writable `Map` and an executable `Map` wait for those. The capability
+  model itself still treats `unmap` as instant; the lock and shootdown model covers
+  the window separately, and the two are not joined yet. The IOMMU side of the window
+  is not modelled.
 
 ## 4. The call set
 
@@ -495,6 +497,55 @@ not used in v1 (§15.3).
 - **Multicore v1:** one fair kernel lock (ticket or MCS). Measured at 8–16 cores before
   any finer locking. No lock-free paths in v1; they would complicate the proof.
 
+### 5.5 The lock, other cores, and removed mappings
+
+With more than one core, removing a mapping is not instant: another core may hold the
+translation in its TLB and use it until told to forget it. With one lock and interrupts
+masked in the kernel, telling it is also where a deadlock hides (review findings H4 and
+C1-9). The rules, modelled in `columen-model` (`cores.rs`) and checked over every
+interleaving of two and three cores:
+
+1. **Nobody waits while holding the lock.** A call takes the lock, does a bounded amount
+   of work and gives it back. A call that must wait for other cores waits without it.
+2. **A core that waits in the kernel serves invalidation requests**, whether it waits
+   for the lock or for other cores. Interrupts are masked there, so it polls. A core in
+   user mode or idle takes the interrupt.
+3. **A mapping counts until every core has forgotten it.** `Unmap` (and every removal
+   of a mapping: delete, revoke, destroying an address space) takes the entry out of
+   the page table at once, under the lock, so no TLB can load it again, and records a
+   *pending invalidation* naming the cores that have yet to answer. Until the last has
+   answered, the frame still counts as written, or as run, in the counts of §3.6.
+4. **Calls that depend on the counts wait for pending invalidations.** `Seal`, a
+   writable or executable `Map`, and anything that would reuse the frame's memory
+   (the reset of an untyped object's watermark, §3.3) give the lock back when the only
+   thing in their way is a pending invalidation, wait for it, and try again. If a
+   mapping still in a table is in the way they are refused as before. The wait is
+   bounded by the other cores' interrupt latency, not by any other party's goodwill.
+5. **`Unmap` returns when the mapping is gone everywhere.** The caller waits, without
+   the lock, until every core has answered. After it returns nothing can reach the
+   frame through that mapping; revocation by the memory manager relies on this.
+
+What the model shows. With all five rules, in every reachable state: every translation
+any core holds is in the page table or is covered by a pending invalidation naming
+that core; no sealed frame is writable in any table or TLB; no frame is writable in
+one place and executable in another; and a state with nothing in progress can always
+be reached (no deadlock, no call that can never finish). Switch a rule off and the
+same check fails as expected: a holder that waits with the lock deadlocks against a
+core that spins without polling (H4 as found); two cores waiting for each other
+without polling never finish; without rule 3 a core writes through a translation the
+kernel has forgotten. It also shows which rule is for what: once rule 1 holds, polling
+while spinning for the lock is not needed against deadlock, only for latency (an
+`Unmap` would otherwise wait for each spinner to get the lock and finish its call);
+both rules stay, so that neither depends on the other.
+
+Not covered yet, and open: telling only the cores that can hold the translation
+instead of all of them (an optimisation with its own argument, by address-space
+activity masks); address-space switches and tagged TLBs; IOMMU invalidation, which
+has the same shape with the IOMMU as one more party that must answer, and which
+`Seal` must wait for in the same way; the fairness of the lock; the live-update
+rendezvous of §13, which must follow rules 1 and 2 and is the remaining part of H4;
+and the join with the capability model, whose counts still drop at `unmap`.
+
 ## 6. IPC
 
 The kernel offers three things: a synchronous call, an event bit, and shared memory.
@@ -592,7 +643,7 @@ the numbers say otherwise.
 
 ### 6.7 Synchronisation
 
-**In the kernel:** the one lock of §5.4; IPIs with bounded handlers; no sleeping locks,
+**In the kernel:** the one lock of §5.4, used by the rules of §5.5; IPIs with bounded handlers; no sleeping locks,
 RCU or reference counts. arm64 requires LSE atomics.
 
 **In user space**, a library (`atrium-sync`) in the style of Rust's `parking_lot`:
