@@ -3,8 +3,7 @@
 # lints as errors, unit and random tests, and optionally the Kani proofs.
 #
 # Usage: sh scripts/columen-check.sh [--long] [--kani] [--verus]
-#   --long   run the random tests for many more steps and the exhaustive
-#            enumeration one step deeper
+#   --long   run the random tests for many more steps
 #   --kani   also run the bounded proofs (needs cargo-kani)
 #   --verus  also run the Verus proofs (needs Verus: scripts/columen-verus-setup.sh;
 #            set VERUS to the binary if it is not in ~/verus-lang/verus)
@@ -59,8 +58,7 @@ run "docs build without warnings" env RUSTDOCFLAGS="-D warnings" \
 
 if [ "$LONG" = 1 ]; then
     COLUMEN_FUZZ_STEPS=${COLUMEN_FUZZ_STEPS:-100000}
-    COLUMEN_EXHAUSTIVE_WORLD_DEPTH=${COLUMEN_EXHAUSTIVE_WORLD_DEPTH:-3}
-    export COLUMEN_FUZZ_STEPS COLUMEN_EXHAUSTIVE_WORLD_DEPTH
+    export COLUMEN_FUZZ_STEPS
 fi
 run "tests" cargo test --manifest-path "$MANIFEST" --workspace
 

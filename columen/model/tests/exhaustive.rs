@@ -32,8 +32,9 @@ const fn at(cnode: u16, index: u16) -> SlotRef {
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Retype(SlotRef, Kind, u8, SlotRef),
+    RetypeTwo(SlotRef, SlotRef, SlotRef),
     Copy(SlotRef, SlotRef, Rights),
-    CopyOwner(SlotRef, SlotRef),
+    CopyOwner(SlotRef, SlotRef, Rights),
     Mint(SlotRef, SlotRef),
     Move(SlotRef, SlotRef),
     Delete(SlotRef, u32),
@@ -52,7 +53,7 @@ const KINDS: usize = 15;
 
 fn label(op: Op) -> usize {
     match op {
-        Op::Retype(..) => 0,
+        Op::Retype(..) | Op::RetypeTwo(..) => 0,
         Op::Copy(..) => 1,
         Op::CopyOwner(..) => 2,
         Op::Mint(..) => 3,
@@ -70,6 +71,21 @@ fn label(op: Op) -> usize {
     }
 }
 
+const READ_WRITE: Rights = Rights::READ.union(Rights::WRITE);
+const MASKS: [Rights; 5] = [
+    Rights::ALL,
+    Rights::READ,
+    Rights::WRITE,
+    READ_WRITE,
+    Rights::NONE,
+];
+const OWNER_MASKS: [Rights; 4] = [
+    Rights::ALL,
+    Rights::READ.union(Rights::REVOKE),
+    Rights::WRITE.union(Rights::REVOKE),
+    Rights::REVOKE,
+];
+
 /// Every operation with every argument from the fixed sets.
 fn universe(slots: &[SlotRef]) -> Vec<Op> {
     let mut ops = Vec::new();
@@ -84,7 +100,7 @@ fn universe(slots: &[SlotRef]) -> Vec<Op> {
         (Kind::DmaDomain, 0),
     ];
     for &a in slots {
-        for budget in [1, BIG] {
+        for budget in [1, 2, BIG] {
             ops.push(Op::Delete(a, budget));
             ops.push(Op::Revoke(a, budget));
         }
@@ -96,9 +112,15 @@ fn universe(slots: &[SlotRef]) -> Vec<Op> {
             for (kind, bits) in made {
                 ops.push(Op::Retype(a, kind, bits, b));
             }
-            ops.push(Op::Copy(a, b, Rights::ALL));
-            ops.push(Op::Copy(a, b, Rights::READ));
-            ops.push(Op::CopyOwner(a, b));
+            // Every mask that matters to a rule: an owner's rule needs
+            // WRITE and REVOKE, so there must be capabilities with only
+            // one of the two (review finding C9-1).
+            for mask in MASKS {
+                ops.push(Op::Copy(a, b, mask));
+            }
+            for mask in OWNER_MASKS {
+                ops.push(Op::CopyOwner(a, b, mask));
+            }
             ops.push(Op::Mint(a, b));
             ops.push(Op::Move(a, b));
             for access in [Access::Read, Access::Write] {
@@ -106,6 +128,7 @@ fn universe(slots: &[SlotRef]) -> Vec<Op> {
             }
             ops.push(Op::Map(a, b, Access::Exec, None));
             for &c in slots {
+                ops.push(Op::RetypeTwo(a, b, c));
                 ops.push(Op::Map(a, b, Access::Exec, Some(c)));
                 ops.push(Op::Bind(a, b, c));
                 ops.push(Op::Endorse(a, b, c));
@@ -120,8 +143,9 @@ fn apply<const O: usize, const C: usize>(s: &mut State<O, C>, op: Op) -> Result<
     let done = |r: Result<(), Error>| r.map(|()| Progress::Done);
     match op {
         Op::Retype(u, kind, bits, d) => done(s.retype(u, kind, bits, &[d])),
+        Op::RetypeTwo(u, d, e) => done(s.retype(u, Kind::Endpoint, 0, &[d, e])),
         Op::Copy(a, b, rights) => done(s.copy(a, b, rights)),
-        Op::CopyOwner(a, b) => done(s.copy_owner(a, b, Rights::ALL)),
+        Op::CopyOwner(a, b, mask) => done(s.copy_owner(a, b, mask)),
         Op::Mint(a, b) => done(s.mint(a, b, Rights::ALL, 1)),
         Op::Move(a, b) => done(s.move_cap(a, b)),
         Op::Delete(a, budget) => s.delete(a, budget),
@@ -148,40 +172,94 @@ fn step_rules<const O: usize, const C: usize>(
     let held = |s: &State<O, C>, r: SlotRef| s.cap(r).ok().flatten();
     let owner = Rights::WRITE.union(Rights::REVOKE);
     let owns = |r: SlotRef| held(before, r).is_some_and(|c| c.rights.contains(owner));
+    let has =
+        |r: SlotRef, rights: Rights| held(before, r).is_some_and(|c| c.rights.contains(rights));
     match op {
-        Op::Copy(_, dst, _) | Op::Mint(_, dst) => {
-            if held(after, dst).is_none_or(|c| c.rights.contains(Rights::REVOKE)) {
-                return Err("a plain copy carries the owner's right");
-            }
-        }
-        Op::CopyOwner(src, dst) => {
+        Op::Copy(src, dst, _) | Op::Mint(src, dst) | Op::CopyOwner(src, dst, _) => {
             let (Some(a), Some(b)) = (held(before, src), held(after, dst)) else {
-                return Err("an owner's copy that is not there");
+                return Err("a copy that is not there");
             };
             if !b.rights.subset_of(a.rights) {
                 return Err("a copy with more rights than its source");
             }
+            if !matches!(op, Op::CopyOwner(..)) && b.rights.contains(Rights::REVOKE) {
+                return Err("a plain copy carries the owner's right");
+            }
+            if (b.obj, b.kind, b.bound, b.ticket) != (a.obj, a.kind, a.bound, a.ticket) {
+                return Err("a copy that names something else than its source");
+            }
         }
-        Op::Retype(u, ..) | Op::MakeDomain(u, ..) if !owns(u) => {
+        Op::Retype(u, ..) | Op::RetypeTwo(u, ..) | Op::MakeDomain(u, ..) if !owns(u) => {
             return Err("an object made by someone who does not own the memory");
         }
-        Op::Seal(f) if !owns(f) => return Err("a frame sealed by someone who does not own it"),
-        Op::Bind(g, ..) if !owns(g) => {
-            return Err("a grant bound by someone who does not own it");
+        Op::MakeDomain(_, c, _)
+            if !held(before, c).is_some_and(|c| {
+                c.kind == Kind::IommuControl && c.rights.contains(Rights::WRITE)
+            }) =>
+        {
+            return Err("a DMA domain made without the IOMMU control capability");
         }
-        Op::Revoke(r, _) if !held(before, r).is_some_and(|c| c.rights.contains(Rights::REVOKE)) => {
+        Op::Seal(f) if !owns(f) => return Err("a frame sealed by someone who does not own it"),
+        Op::Bind(g, sp, _) if !owns(g) || !has(sp, Rights::WRITE) => {
+            return Err("a grant bound by someone who does not own it or cannot write the space");
+        }
+        Op::Revoke(r, _) if !has(r, Rights::REVOKE) => {
             return Err("a revoke without the owner's right");
         }
-        Op::Endorse(f, ..) if !held(before, f).is_some_and(|c| before.is_sealed(c.obj)) => {
-            return Err("a ticket for a frame that is not sealed");
+        Op::Endorse(f, g, dst) => {
+            let (Some(fc), Some(gc), Some(t)) =
+                (held(before, f), held(before, g), held(after, dst))
+            else {
+                return Err("an endorsement that is not there");
+            };
+            if !before.is_sealed(fc.obj) {
+                return Err("a ticket for a frame that is not sealed");
+            }
+            if !fc.rights.contains(Rights::READ) || !gc.rights.contains(Rights::READ) {
+                return Err("an endorsement without the read right on the frame and the grant");
+            }
+            if gc.kind != Kind::ExecGrant || gc.bound.is_some() || gc.ticket.is_some() {
+                return Err("an endorsement through something that is not an unbound grant");
+            }
+            if t.ticket.map(|(obj, _)| obj) != Some(fc.obj) || t.rights != Rights::READ {
+                return Err("a ticket that does not name the endorsed frame, read only");
+            }
         }
-        Op::Map(f, _, Access::Write, _)
-            if held(before, f)
-                .is_none_or(|c| before.is_sealed(c.obj) || !c.rights.contains(Rights::WRITE)) =>
-        {
-            return Err("a writable mapping of a sealed frame, or without the write right");
+        Op::Map(f, sp, access, grant) => {
+            let (Some(fc), Some(sc)) = (held(before, f), held(before, sp)) else {
+                return Err("a mapping of nothing");
+            };
+            if !fc.rights.contains(Rights::READ) || !sc.rights.contains(Rights::WRITE) {
+                return Err("a mapping without read on the frame and write on the space");
+            }
+            let sealed = before.is_sealed(fc.obj);
+            let writes = fc.rights.contains(Rights::WRITE);
+            match access {
+                Access::Read => {}
+                Access::Write if sealed || !writes => {
+                    return Err("a writable mapping of a sealed frame, or without the write right");
+                }
+                Access::Write => {}
+                Access::Exec => {
+                    let Some(gc) = grant.and_then(|g| held(before, g)) else {
+                        return Err("an executable mapping with no grant");
+                    };
+                    let ticket = gc.ticket.map(|(obj, _)| obj) == Some(fc.obj);
+                    let bound = gc.bound.map(|(obj, _)| obj) == Some(sc.obj) && (sealed || writes);
+                    if gc.kind != Kind::ExecGrant
+                        || !gc.rights.contains(Rights::READ)
+                        || !(ticket || bound)
+                    {
+                        return Err(
+                            "an executable mapping without a readable ticket for this frame \
+                             or a grant bound to this space",
+                        );
+                    }
+                }
+            }
         }
-        Op::Map(_, _, Access::Exec, None) => return Err("an executable mapping with no grant"),
+        // No rule for `store`: it stands for hardware, which looks only at
+        // the mapping and not at whether the capability can still be named.
         _ => {}
     }
     Ok(())
@@ -334,12 +412,13 @@ fn every_short_sequence_from_boot_keeps_every_invariant() {
     }
 }
 
-type W = State<8, 8>;
+type W = State<8, 10>;
 
-/// The slots aimed at in the prepared worlds: every slot of the root
-/// CNode, two slots of a CNode made as object 2, and a reference that
+/// The slots aimed at in the prepared worlds (the root CNode has ten
+/// slots there, the last two holding the control objects): every slot of
+/// the root CNode, two slots of a CNode made as object 2, and a reference that
 /// names no slot.
-const WORLD_SLOTS: [SlotRef; 11] = [
+const WORLD_SLOTS: [SlotRef; 13] = [
     at(0, 0),
     at(0, 1),
     at(0, 2),
@@ -348,6 +427,8 @@ const WORLD_SLOTS: [SlotRef; 11] = [
     at(0, 5),
     at(0, 6),
     at(0, 7),
+    at(0, 8),
+    at(0, 9),
     at(2, 0),
     at(2, 1),
     at(7, 9),
@@ -381,6 +462,27 @@ fn worlds() -> Vec<(&'static str, W)> {
         .unwrap();
     s.copy(at(0, 2), at(0, 5), Rights::READ).unwrap();
     out.push(("ticketed image", s));
+
+    // Two frames, one sealed with a ticket and one not, and an address
+    // space: the ticket must be good for its own frame only (review
+    // finding C9-2).
+    let mut s = fresh();
+    s.retype(u, Kind::Frame, 0, &[at(0, 2)]).unwrap();
+    s.retype(u, Kind::Frame, 0, &[at(0, 3)]).unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[at(0, 4)]).unwrap();
+    s.seal(at(0, 2)).unwrap();
+    s.endorse(at(0, 2), grant, at(0, 5)).unwrap();
+    out.push(("two frames, one ticket", s));
+
+    // Two sealed frames and a ticket for the first.
+    let mut s = fresh();
+    s.retype(u, Kind::Frame, 0, &[at(0, 2)]).unwrap();
+    s.retype(u, Kind::Frame, 0, &[at(0, 3)]).unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[at(0, 4)]).unwrap();
+    s.seal(at(0, 2)).unwrap();
+    s.seal(at(0, 3)).unwrap();
+    s.endorse(at(0, 2), grant, at(0, 5)).unwrap();
+    out.push(("two sealed frames, one ticket", s));
 
     // A grant bound to an address space, and an unsealed frame running
     // there through it: the JIT case.
