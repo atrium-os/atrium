@@ -53,6 +53,10 @@ fn steps(cores: usize, frames: usize) -> Vec<Step> {
                 call: Call::Seal { frame },
             });
         }
+        out.push(Step::Enter {
+            core,
+            call: Call::UnmapAll,
+        });
         out.push(Step::Acquire { core });
         out.push(Step::Run { core });
         out.push(Step::Interrupt { core });
@@ -455,4 +459,48 @@ fn a_late_retiring_does_not_erase_a_later_invalidation() {
     m.step(Step::Interrupt { core: 2 }).unwrap();
     assert_eq!(m.step(touch), Ok(Outcome::Fault));
     assert!(m.reusable(0));
+}
+
+/// Review finding C12-2: removing many mappings costs one round of
+/// requests. Core 0 maps two frames, core 1 loads both, core 0 removes
+/// both at once: one request to core 1 covers both, and neither frame is
+/// reusable until it has answered.
+#[test]
+fn one_invalidation_covers_a_batch_of_mappings() {
+    type M = Machine<2, 1, 2>;
+    let mut m = M::new(Policy::SPEC);
+    let call = |m: &mut M, core, call| {
+        m.step(Step::Enter { core, call }).unwrap();
+        m.step(Step::Acquire { core }).unwrap();
+        m.step(Step::Run { core }).unwrap()
+    };
+    for (frame, access) in [(0, Access::Write), (1, Access::Read)] {
+        assert_eq!(call(&mut m, 0, Call::Map { frame, access }), Outcome::Done);
+        let touch = Step::Touch {
+            core: 1,
+            frame,
+            access,
+        };
+        assert_eq!(m.step(touch), Ok(Outcome::Allowed));
+    }
+    assert_eq!(call(&mut m, 0, Call::UnmapAll), Outcome::Waiting);
+    assert_eq!((m.mapped(0, 0), m.mapped(0, 1)), (None, None));
+    assert_eq!(m.awaited(0), 1);
+    assert_eq!(m.cached(1, 0), Some(Access::Write));
+    assert!(!m.reusable(0) && !m.reusable(1));
+    m.check().unwrap();
+    // One interrupt, both translations gone.
+    m.step(Step::Interrupt { core: 1 }).unwrap();
+    assert_eq!((m.cached(1, 0), m.cached(1, 1)), (None, None));
+    assert!(m.step(Step::Interrupt { core: 1 }).is_err());
+    assert!(m.reusable(0) && m.reusable(1));
+    m.step(Step::Resume { core: 0 }).unwrap();
+    assert_eq!(m.step(Step::Resume { core: 0 }), Ok(Outcome::Done));
+    assert!(m.is_quiescent());
+    // Nothing mapped: refused, nothing sent.
+    assert_eq!(
+        call(&mut m, 0, Call::UnmapAll),
+        Outcome::Refused(Refusal::NotMapped)
+    );
+    assert!(m.is_quiescent());
 }

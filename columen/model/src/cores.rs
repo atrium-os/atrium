@@ -65,12 +65,18 @@ pub enum Call {
         /// The frame.
         frame: usize,
     },
+    /// Remove every mapping of the address space at once: what a revoke,
+    /// the deletion of a CNode or a batched unmap does. One invalidation
+    /// covers them all (review finding C12-2).
+    UnmapAll,
 }
 
 impl Call {
     const fn frame(self) -> usize {
         match self {
             Call::Map { frame, .. } | Call::Unmap { frame } | Call::Seal { frame } => frame,
+            // Names no single frame; `run` never asks.
+            Call::UnmapAll => usize::MAX,
         }
     }
 }
@@ -263,15 +269,23 @@ pub enum Broken {
 /// makes it (under the lock) and retires it, and the other cores only
 /// clear their own flag in it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct Pending<const C: usize> {
+struct Pending<const C: usize, const F: usize> {
     space: usize,
-    frame: usize,
-    access: Access,
+    /// The mappings removed, by frame: one record covers a whole batch,
+    /// so that removing many mappings costs one round of requests and not
+    /// one each. The kernel's record is bounded the same way: a fixed
+    /// number of entries, and a batch that is full is sent before the
+    /// next mapping is removed.
+    removed: [Option<Access>; F],
     /// The cores that have not answered yet.
     waiting: [bool; C],
 }
 
-impl<const C: usize> Pending<C> {
+impl<const C: usize, const F: usize> Pending<C, F> {
+    fn of(&self, frame: usize) -> Option<Access> {
+        self.removed.get(frame).copied().flatten()
+    }
+
     fn active(&self) -> bool {
         self.waiting.iter().any(|w| *w)
     }
@@ -300,7 +314,7 @@ pub struct Machine<const C: usize, const S: usize, const F: usize> {
     /// The page tables: what each address space maps.
     table: [[Option<Access>; F]; S],
     /// Each core's record.
-    pending: [Option<Pending<C>>; C],
+    pending: [Option<Pending<C, F>>; C],
     sealed: [bool; F],
 }
 
@@ -391,7 +405,7 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
     #[must_use]
     pub fn reusable(&self, frame: usize) -> bool {
         self.in_table(frame, |_| true) == Some(false)
-            && !self.blockers(|p| p.frame == frame).iter().any(|b| *b)
+            && !self.blockers(|p| p.of(frame).is_some()).iter().any(|b| *b)
     }
 
     /// How many answers from other cores a waiting core still waits for;
@@ -437,7 +451,7 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
     }
 
     /// The cores whose record is still waiting for some core and matches.
-    fn blockers(&self, matches: impl Fn(&Pending<C>) -> bool) -> [bool; C] {
+    fn blockers(&self, matches: impl Fn(&Pending<C, F>) -> bool) -> [bool; C] {
         let mut on = [false; C];
         for (flag, record) in on.iter_mut().zip(self.pending.iter()) {
             *flag = record.as_ref().is_some_and(|p| p.active() && matches(p));
@@ -559,7 +573,11 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
             *request = false;
             let p = record.as_mut().ok_or(StepError::Internal)?;
             if p.space == own {
-                *c.tlb.get_mut(p.frame).ok_or(StepError::Internal)? = None;
+                for (held, removed) in c.tlb.iter_mut().zip(p.removed.iter()) {
+                    if removed.is_some() {
+                        *held = None;
+                    }
+                }
             }
             *p.waiting.get_mut(core).ok_or(StepError::Internal)? = false;
         }
@@ -624,7 +642,7 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         &mut self,
         core: usize,
         call: Call,
-        in_the_way: impl Fn(&Pending<C>) -> bool,
+        in_the_way: impl Fn(&Pending<C, F>) -> bool,
     ) -> Result<Outcome, StepError> {
         let on = self.blockers(in_the_way);
         if !on.iter().any(|b| *b) {
@@ -644,6 +662,9 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         let space = Self::space_of(core).ok_or(StepError::Internal)?;
         let frame = call.frame();
         let refuse = |r| Outcome::Refused(r);
+        if call == Call::UnmapAll {
+            return self.unmap(core, space, [true; F]);
+        }
         if frame >= F {
             return self.leave(core, refuse(Refusal::BadFrame));
         }
@@ -652,10 +673,11 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         // `None` cannot happen below: the frame exists.
         let table_writes = self.in_table(frame, writes).ok_or(StepError::Internal)?;
         let table_runs = self.in_table(frame, runs).ok_or(StepError::Internal)?;
-        let old_writes = |p: &Pending<C>| p.frame == frame && p.access == Access::Write;
-        let old_runs = |p: &Pending<C>| p.frame == frame && p.access == Access::Exec;
-        let same_page = |p: &Pending<C>| p.frame == frame && p.space == space;
-        let pending = |m: &Self, f: &dyn Fn(&Pending<C>) -> bool| m.blockers(f).iter().any(|b| *b);
+        let old_writes = |p: &Pending<C, F>| p.of(frame) == Some(Access::Write);
+        let old_runs = |p: &Pending<C, F>| p.of(frame) == Some(Access::Exec);
+        let same_page = |p: &Pending<C, F>| p.of(frame).is_some() && p.space == space;
+        let pending =
+            |m: &Self, f: &dyn Fn(&Pending<C, F>) -> bool| m.blockers(f).iter().any(|b| *b);
         match call {
             Call::Map { access, .. } => {
                 if self.mapped(space, frame).is_some() {
@@ -708,53 +730,66 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
                 self.leave(core, Outcome::Done)
             }
             Call::Unmap { .. } => {
-                let Some(access) = self.mapped(space, frame) else {
-                    return self.leave(core, refuse(Refusal::NotMapped));
-                };
+                let mut which = [false; F];
+                *which.get_mut(frame).ok_or(StepError::Internal)? = true;
+                self.unmap(core, space, which)
+            }
+            // Handled above.
+            Call::UnmapAll => Err(StepError::Internal),
+        }
+    }
+
+    /// Remove the mappings of the frames chosen from the address space's
+    /// table, under the lock, and leave one invalidation for all of them.
+    fn unmap(&mut self, core: usize, space: usize, which: [bool; F]) -> Result<Outcome, StepError> {
+        let mut removed = [None; F];
+        let row = self.table.get_mut(space).ok_or(StepError::Internal)?;
+        let own = self.cores.get_mut(core).ok_or(StepError::Internal)?;
+        for (((entry, chosen), gone), held) in row
+            .iter_mut()
+            .zip(which.iter())
+            .zip(removed.iter_mut())
+            .zip(own.tlb.iter_mut())
+        {
+            if *chosen && entry.is_some() {
                 // Out of the table first: from here on no TLB can load it.
-                *self
-                    .table
-                    .get_mut(space)
-                    .and_then(|row| row.get_mut(frame))
-                    .ok_or(StepError::Internal)? = None;
-                *self
-                    .core_mut(core)?
-                    .tlb
-                    .get_mut(frame)
-                    .ok_or(StepError::Internal)? = None;
-                if !self.policy.shoot_down {
-                    return self.leave(core, Outcome::Done);
-                }
-                let mut waiting = [false; C];
-                for (other, (c, w)) in self.cores.iter_mut().zip(waiting.iter_mut()).enumerate() {
-                    // Whoever waits for this core's previous invalidation
-                    // does not wait for this one.
-                    if let Mode::WaitFrame { on, .. } = &mut c.mode {
-                        *on.get_mut(core).ok_or(StepError::Internal)? = false;
-                    }
-                    if other == core {
-                        continue;
-                    }
-                    *w = true;
-                    *c.inbox.get_mut(core).ok_or(StepError::Internal)? = true;
-                }
-                let record = self.pending.get_mut(core).ok_or(StepError::Internal)?;
-                if record.is_some() {
-                    return Err(StepError::Internal);
-                }
-                *record = Some(Pending {
-                    space,
-                    frame,
-                    access,
-                    waiting,
-                });
-                if !self.policy.holder_waits {
-                    self.lock = None;
-                }
-                self.core_mut(core)?.mode = Mode::WaitAcks;
-                Ok(Outcome::Waiting)
+                *gone = entry.take();
+                *held = None;
             }
         }
+        if removed.iter().all(Option::is_none) {
+            return self.leave(core, Outcome::Refused(Refusal::NotMapped));
+        }
+        if !self.policy.shoot_down {
+            return self.leave(core, Outcome::Done);
+        }
+        let mut waiting = [false; C];
+        for (other, (c, w)) in self.cores.iter_mut().zip(waiting.iter_mut()).enumerate() {
+            // Whoever waits for this core's previous invalidation does not
+            // wait for this one.
+            if let Mode::WaitFrame { on, .. } = &mut c.mode {
+                *on.get_mut(core).ok_or(StepError::Internal)? = false;
+            }
+            if other == core {
+                continue;
+            }
+            *w = true;
+            *c.inbox.get_mut(core).ok_or(StepError::Internal)? = true;
+        }
+        let record = self.pending.get_mut(core).ok_or(StepError::Internal)?;
+        if record.is_some() {
+            return Err(StepError::Internal);
+        }
+        *record = Some(Pending {
+            space,
+            removed,
+            waiting,
+        });
+        if !self.policy.holder_waits {
+            self.lock = None;
+        }
+        self.core_mut(core)?.mode = Mode::WaitAcks;
+        Ok(Outcome::Waiting)
     }
 
     /// Check every invariant.
@@ -801,8 +836,7 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
                 let in_table = self.mapped(own, frame) == Some(held);
                 let known = self.pending.iter().flatten().any(|p| {
                     p.space == own
-                        && p.frame == frame
-                        && p.access == held
+                        && p.of(frame) == Some(held)
                         && p.waiting.get(i).copied().unwrap_or(false)
                 });
                 if !in_table && !known {
@@ -815,7 +849,7 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
         for (c, record) in self.cores.iter().zip(self.pending.iter()) {
             let unmapping = matches!(c.mode, Mode::WaitAcks | Mode::Finishing);
             if record.is_some() != unmapping
-                || record.is_some_and(|p| p.space >= S || p.frame >= F)
+                || record.is_some_and(|p| p.space >= S || p.removed.iter().all(Option::is_none))
                 || (c.mode == Mode::Finishing && record.is_some_and(|p| p.active()))
             {
                 return Err(Broken::Requests);

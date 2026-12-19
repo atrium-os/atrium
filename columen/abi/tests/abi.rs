@@ -450,6 +450,10 @@ fn the_specs_prose_names_only_what_exists() {
         known.insert(m.name().into());
         known.insert(format!("{}.{}", m.object().name(), m.name()));
     }
+    // The crate's own types.
+    for item in ["SlotAddr", "BatchEntry", "MessageInfo"] {
+        known.insert(item.into());
+    }
     // Not ABI items: CPU instructions, a state of a frame, and names of
     // things the text says do not exist.
     for other in [

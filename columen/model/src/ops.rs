@@ -4,6 +4,7 @@ use crate::state::{
     Budget, Cap, Error, Halt, Kind, Obj, ObjId, Progress, Rights, Slot, SlotRef, State, MAX_DEPTH,
     MAX_RETYPE, MIN_UNTYPED_BITS,
 };
+use crate::state::{FRAME_BITS, MAX_FRAME_BITS};
 
 /// Turn an internal stop into the public result.
 fn finish(r: Result<(), Halt>) -> Result<Progress, Error> {
@@ -348,6 +349,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let uo = *self.obj(ucap.obj)?;
         let bits = match kind.fixed_bits() {
+            // A frame is any power of two from one page up: one frame, one
+            // seal and one ticket for a whole program segment (review
+            // finding C8-1). 0 asks for the smallest.
+            Some(_)
+                if kind == Kind::Frame && (FRAME_BITS..=MAX_FRAME_BITS).contains(&size_bits) =>
+            {
+                size_bits
+            }
             Some(fixed) if size_bits == 0 => fixed,
             Some(_) => return Err(Error::BadArgument),
             None if size_bits >= MIN_UNTYPED_BITS && size_bits < uo.bits => size_bits,

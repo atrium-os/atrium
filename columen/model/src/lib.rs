@@ -81,8 +81,8 @@ pub use cores::{Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step, Ste
 pub use invariants::Violation;
 pub use state::{
     Access, Cap, Error, Kind, Mapping, ObjId, Progress, Rights, SlotRef, State, ADDRESS_SPACE_BITS,
-    CNODE_BITS, DMA_DOMAIN_BITS, ENDPOINT_BITS, EXEC_GRANT_BITS, FRAME_BITS, MAX_DEPTH, MAX_RETYPE,
-    MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, NOTIFICATION_BITS,
+    CNODE_BITS, DMA_DOMAIN_BITS, ENDPOINT_BITS, EXEC_GRANT_BITS, FRAME_BITS, MAX_DEPTH,
+    MAX_FRAME_BITS, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, NOTIFICATION_BITS,
 };
 
 #[cfg(kani)]

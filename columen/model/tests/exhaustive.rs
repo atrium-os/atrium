@@ -94,6 +94,8 @@ fn universe(slots: &[SlotRef]) -> Vec<Op> {
         (Kind::CNode, 0),
         (Kind::Endpoint, 0),
         (Kind::Frame, 0),
+        // A frame of two pages: frames come in every power of two.
+        (Kind::Frame, 13),
         (Kind::AddressSpace, 0),
         // Refused, always: authority is not made from memory.
         (Kind::ExecGrant, 0),

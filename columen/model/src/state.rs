@@ -8,6 +8,10 @@ pub const ENDPOINT_BITS: u8 = 4;
 pub const NOTIFICATION_BITS: u8 = 4;
 /// Size of a Frame object, as a power of two.
 pub const FRAME_BITS: u8 = 12;
+/// The largest frame: 2^38 bytes. A frame of 2^b bytes is mapped with
+/// 2^((b - 12) % 9) entries of one page table, at most 256, whatever its
+/// size, so mapping it is one bounded step.
+pub const MAX_FRAME_BITS: u8 = 38;
 /// Size of an AddressSpace object (its root table), as a power of two.
 pub const ADDRESS_SPACE_BITS: u8 = 12;
 /// Size of a DmaDomain object (its root table), as a power of two.
@@ -66,7 +70,8 @@ pub enum Kind {
 
 impl Kind {
     /// Size of a fixed-size object, or `None` for `Untyped`, whose size is
-    /// chosen at `retype`.
+    /// chosen at `retype`. For a frame this is the smallest size; `retype`
+    /// also makes larger ones, up to [`MAX_FRAME_BITS`].
     pub const fn fixed_bits(self) -> Option<u8> {
         match self {
             Kind::Untyped => None,

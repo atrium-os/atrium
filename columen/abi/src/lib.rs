@@ -666,12 +666,25 @@ impl MessageInfo {
     }
 }
 
+/// The most slots a CNode can have.
+pub const MAX_CNODE_SLOTS: u32 = 1 << 24;
+
+const _: () = assert!(MAX_CNODE_SLOTS < NO_INDEX);
+
 /// The high half of a slot word that means "in the thread's own root
 /// CNode", and of a batch entry's first word that means "no grant".
 pub const NO_INDEX: u32 = u32::MAX;
 
 /// How a call names a capability slot: one word (spec §4.2). At most two
 /// lookups, never a walk.
+///
+/// When the slot is in another CNode, the capability to that CNode found
+/// by the first lookup must carry the right for what the call does
+/// through it: read to use or copy what is in the slot, write to put a
+/// capability there or take one away.
+///
+/// A CNode has at most [`MAX_CNODE_SLOTS`] slots, so [`NO_INDEX`] is
+/// never a real index.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct SlotAddr {
     /// The index, in the thread's root CNode, of a capability to the

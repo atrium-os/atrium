@@ -6,7 +6,9 @@
     clippy::panic
 )]
 
-use columen_model::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
+use columen_model::{
+    Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State, FRAME_BITS, MAX_FRAME_BITS,
+};
 
 type S = State<16, 12>;
 const BIG: u32 = 1_000_000;
@@ -671,5 +673,44 @@ fn withdrawing_a_bound_grant_unmaps_generated_code() {
     ok(s.map(root(7), root(OTHER_SPACE), Access::Exec, Some(root(9))));
     ok(s.delete(root(7), BIG).map(|_| ()));
     ok(s.map(root(FRAME), root(OTHER_SPACE), Access::Exec, Some(root(9))));
+    s.check().unwrap();
+}
+
+/// Review finding C8-1: a frame can be any power of two from one page
+/// up, so a program segment is one frame with one seal, one ticket and
+/// one executable mapping, not one of each per page.
+#[test]
+fn a_large_frame_is_one_frame_with_one_seal_and_one_ticket() {
+    let mut s = S::boot_full(24).unwrap();
+    let u = S::BOOT_UNTYPED_SLOT;
+    // A 4 MiB segment.
+    ok(s.retype(u, Kind::Frame, 22, &[root(FRAME)]));
+    ok(s.retype(u, Kind::AddressSpace, 0, &[root(SPACE)]));
+    ok(s.seal(root(FRAME)));
+    ok(s.endorse(root(FRAME), S::exec_grant_slot(), root(GRANT)));
+    ok(s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(GRANT))));
+    s.check().unwrap();
+    // The smallest frame by default, and no size outside the range, nor
+    // one that does not fit the untyped object.
+    ok(s.retype(u, Kind::Frame, 0, &[root(7)]));
+    ok(s.retype(u, Kind::Frame, FRAME_BITS, &[root(8)]));
+    for bad in [1, FRAME_BITS - 1, MAX_FRAME_BITS + 1, u8::MAX] {
+        assert_eq!(
+            s.retype(u, Kind::Frame, bad, &[root(9)]),
+            Err(Error::BadArgument)
+        );
+    }
+    assert_eq!(
+        s.retype(u, Kind::Frame, 25, &[root(9)]),
+        Err(Error::NoMemory)
+    );
+    // No other fixed-size kind takes a size.
+    assert_eq!(
+        s.retype(u, Kind::Endpoint, FRAME_BITS, &[root(9)]),
+        Err(Error::BadArgument)
+    );
+    // Two large frames from one call do not overlap (the invariants
+    // check placement).
+    ok(s.retype(u, Kind::Frame, 21, &[root(OTHER_SPACE), root(DEVICE)]));
     s.check().unwrap();
 }

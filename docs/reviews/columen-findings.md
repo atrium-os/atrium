@@ -243,7 +243,7 @@ been built and run (C6-4); the reviewer agrees.
 
 | id | sev | finding | status |
 |---|---|---|---|
-| C8-1 | med | one executable mapping per ticket means one ticket capability per code page per address space (about 2,500 for a 10 MB program), and one bound-grant capability per JIT page | **accepted, open**: recorded as a known cost in kernel spec §3.5 and §16.2. To design before `columen-core`: tickets for large sealed frames and sealed frame sets, one ticket per `MapBatch`; measured at M3 |
+| C8-1 | med | one executable mapping per ticket means one ticket capability per code page per address space (about 2,500 for a 10 MB program), and one bound-grant capability per JIT page | **fixed by design** (2026-12-19, kernel spec §3.5, §3.6): a frame is any power of two from 4 KiB to 2^38 bytes, mapped whole in at most 256 page-table entries; a program segment is a few such frames, so a program needs on the order of ten tickets. In the model (`retype` of a frame takes a size; test `a_large_frame_is_one_frame_with_one_seal_and_one_ticket`). Cost moved to the memory manager, which needs contiguous memory; measured at M3 |
 | C8-2 | low | the random generator rarely moves a capability that is mapped executable | **fixed**: the frame-heavy mix now does so on purpose; the planted fault it had missed (a moved frame losing its ticket link) is caught by the random tests alone |
 | C8-3 | low | say that an abandoned destruction keeps executable mappings until a revoke from above | **documented** (§3.6) |
 
@@ -324,7 +324,7 @@ the sequence-number abstraction and the drain argument were attacked and held.
 | id | sev | finding | status |
 |---|---|---|---|
 | C12-1 | med | a call that waited and tried again could wait again, for ever, without leaving the kernel: two writers taking turns kept the caller's core going round with interrupts masked | **fixed** (§5.5 rule 4): a call waits in the kernel once; the second time it returns the retryable `Busy` (`Mode::Respin`, `Mode::Reholding`, `Outcome::Busy`). Checked on every edge of every graph: each step a core takes in the kernel lowers a fixed distance to user mode (at most seven), and after the others have served their requests every core in the kernel has a step of its own to take. `Busy` goes into the ABI for `Seal` and `Map` |
-| C12-2 | low | a record names one page; range unmap, CNode delete, address-space destroy and revoke need records for sets | **open**, in §5.5's list, to decide before `columen-core` |
+| C12-2 | low | a record names one page; range unmap, CNode delete, address-space destroy and revoke need records for sets | **fixed in the model and spec** (§5.5 rule 7): one record covers a batch of mappings of an address space (`Call::UnmapAll`, test `one_invalidation_covers_a_batch_of_mappings`; every interleaving re-enumerated). The batching inside `Revoke` and CNode deletion belongs to the join |
 | C12-3 | low | waiters read the sequence number and flags without the lock | **documented** (rule 6): one word, or a sequence lock |
 | C12-4 | low | `reusable()` has no caller; the watermark reset is not modelled | **open**, in §5.5's list, for the join |
 
@@ -352,3 +352,12 @@ Reviewer's report by message. No High; C14-1 to C14-5 closed.
 | C15-2 | low | tying register access to the owner's right gives a read-only inspector too much | **accepted and recorded** (§4.2), left as is |
 | C15-3 | low | `IssueHandler` on a line that has a handler; who picks an MSI vector | **documented** (§3.2): `AlreadyBound`; the kernel picks the vector and returns it |
 | C15-4 | low | the two-word `MapBatch` entry needs a stated packing; how an argument names a slot in another CNode | **fixed**: `SlotAddr` (one word, at most two lookups) and `BatchEntry` (two words, strict decoding) in the crate with tests; 119 entries per call |
+
+## From the review of change set 16 (d26dc7b..7e6ae48), 2026-12-19
+
+Reviewer's report by message. No High; C15-1 to C15-4 closed.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C16-1 | med | nothing said which rights the CNode capability of the second lookup needs, so a holder of a read-only capability to a shared CNode could put capabilities into it or delete them | **fixed in the spec and ABI text** (§4.2): read to use or copy, write to place or remove. **Not in the model**, which names a CNode by object; it is on the list for the join in `columen-core`, with a step rule "a placement went through a CNode capability with the write right" |
+| C16-2 | low | the reserved index must never be a real one | **fixed**: a CNode has at most 2^24 slots (§3.2, `MAX_CNODE_SLOTS`, checked at compile time) |

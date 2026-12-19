@@ -90,14 +90,14 @@ later port.
 | object | what it is | notes |
 |---|---|---|
 | **Untyped** | a power-of-two range of physical memory | the only source of kernel objects (`Retype`) |
-| **Frame** | a page or large page | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark every untyped object retyped out of it inherits. `Retype` makes frames and smaller device untyped objects from it and refuses every other kind, and the frames are device frames. **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). Not in the model yet. **Sealed** is a state of a frame, not a type of its own (§3.6) |
+| **Frame** | a power-of-two range of memory, from one 4 KiB page to 2^38 bytes (§3.6) | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark every untyped object retyped out of it inherits. `Retype` makes frames and smaller device untyped objects from it and refuses every other kind, and the frames are device frames. **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). Not in the model yet. **Sealed** is a state of a frame, not a type of its own (§3.6) |
 | **AddressSpace** | a page-table root with an ASID/PCID | page-table pages come from the owner's untyped |
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode, priority | no kernel stack |
 | **SchedContext** | a CPU budget, period and core | a thread runs only while it has one |
 | **Endpoint** | a rendezvous point for synchronous messages | holds no messages, only queues of waiting threads |
 | **Notification** | a 64-bit word of event bits with a queue of waiting threads | IRQs, doorbells, thread parking |
 | **Reply** | the right to answer one call | **made by the server** from its own memory and passed to `Recv`; holds the caller while the call is in progress |
-| **CNode** | a table of capability slots | the kernel's only naming structure |
+| **CNode** | a table of capability slots | the kernel's only naming structure. At most 2^24 slots, so an index always fits half a word with room for the reserved value that means "none" (§4.2) |
 | **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the kernel picks a free vector and returns it; nobody names a vector. Tying the vector to one device function in the interrupt-remapping table needs the device-function capability that `Attach` also lacks (finding C5-3, open). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
 | **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
@@ -281,13 +281,17 @@ allowance for their own kernel objects (threads, page tables, reply objects).
     endorsement was a right on the frame capability, which followed every copy and
     could not be taken back; then the tickets went but what was already mapped
     stayed.) The same holds for a JIT's bound grant and what it mapped.
-  - **Known cost, to be designed before `columen-core`:** one ticket capability per
-    executable mapping means one per code page per address space, about 2,500 for a
-    10 MB program in each process, and a JIT needs one bound-grant capability per
-    code page. The plan is tickets for large sealed frames and for sealed frame sets,
-    so that one ticket covers an image, and `MapBatch` taking one ticket for many
-    pages; it is counted in the paging measurements at M3 (§16.2, review finding
-    C8-1).
+  - **Cost.** One ticket capability per executable mapping would mean one per 4 KiB
+    code page per address space, about 2,500 for a 10 MB program (review finding
+    C8-1). So a frame can be any power of two (§3.6): a program segment is cut into a
+    few power-of-two frames, at most one per set bit of its size, each sealed,
+    endorsed and mapped as one. A 10 MB program then needs on the order of ten
+    tickets per address space, and a JIT one bound-grant capability for its whole
+    code region. No new kind of ticket is needed. The price is that the memory
+    manager must find contiguous memory for a segment (and falls back to more,
+    smaller frames when it cannot), and that code is loaded whole before it is
+    sealed, which the verifier needs anyway since it hashes all of it. Measured with
+    the paging numbers at M3 (§16.2).
   - **Withdrawal per signing key.** The root task keeps, in its own CSpace, one
     owner's copy of the grant (`CopyOwner`) per key or publisher, and gives the
     verifier a plain copy of each. The verifier makes each ticket with the copy for
@@ -327,6 +331,13 @@ allowance for their own kernel objects (threads, page tables, reply objects).
 
 Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
 
+- **A frame is a power of two bytes, from 4 KiB to 2^38**, chosen at `Retype`. It is
+  mapped whole, at an address that is a multiple of its size, with the largest page
+  size that fits: a frame of 2^b bytes takes 2^((b-12) mod 9) entries of one
+  page-table page, at most 256 whatever its size, so mapping or unmapping any frame
+  is one bounded step and its invalidation one range. Sealing, the counts, tickets
+  and the one-mapping rule apply to the frame as a whole. There is no mapping of
+  part of a frame; whoever wants page granularity makes page-sized frames.
 - **One mapping per capability.** A mapping is made through a frame capability and
   recorded in it: which address space or DMA domain, and with what access (read,
   write, execute). To map a frame twice, copy the capability. So deleting or revoking
@@ -424,11 +435,18 @@ header's capability count is only for capabilities *transferred* through an endp
 (at most 3 per message). A message has at most 240 words after the header: the first
 six in registers, the rest in the thread's IPC buffer, one 4 KiB frame. The limit is
 sized by `MapBatch`, 119 entries of two words after the word naming the CNode, and is provisional until the pager is
-measured at M3. A slot is named by one word: the low half is an index, and the high half
+measured at M3. A slot is named by one word (`SlotAddr`): the low half is an index, and the high half
 either is all ones, meaning the index is in the thread's own root CNode, or is the
 index in the root CNode of a capability to another CNode, in which the low half is
 then looked up. That is at most two lookups, never a walk; a CNode deeper than that
-is reached by first copying a capability to it into the root CNode. A `MapBatch` call
+is reached by first copying a capability to it into the root CNode. **The capability
+used for the second lookup must carry the right for what is done through it**: the
+read right to use or copy a capability found there, the write right to put one there
+(the destination of `Copy`, `Mint`, `Move` and `Retype`) or take one away (`Delete`,
+the source of `Move`, `Revoke`). Otherwise a holder of a read-only capability to a
+shared CNode could fill or empty it (review finding C16-1). The model names a CNode
+by object and does not see these rights; the rule is checked where the two are
+joined, in `columen-core`. A `MapBatch` call
 names one CNode in its first word and then has two words per entry: the frame's index
 in that CNode in the low half of the first and the index of its ticket or bound grant
 in the high half (all ones for none), then the page-aligned address with the access in
@@ -593,7 +611,19 @@ interleaving of two and three cores:
    Waiters read the sequence number and the flags without the lock, so the two must
    be read consistently: one machine word, or a sequence lock on the record.
 
-What the model shows. With all six rules, in every reachable state: every translation
+7. **One record covers a batch of mappings.** A record names an address space and up
+   to a fixed number of mappings removed from it (frame and access each), or the
+   whole address space. `MapBatch`'s counterpart, a revoke, and the deletion of a
+   CNode remove mappings a batch at a time: take up to a record's worth out of the
+   tables under the lock, send one round of requests, wait as in rule 5 (a preemption
+   point), then go on. So removing n mappings costs about n divided by the record
+   size rounds, not n (review finding C12-2). Destroying an address space is one
+   record for the whole space; its mappings then lead nowhere and their later removal
+   sends nothing. A frame in a record counts as in rule 3 until the round is
+   answered. In the model one record holds every mapping of an address space
+   (`Call::UnmapAll`); the record size is chosen when `columen-core` is written.
+
+What the model shows. With all seven rules, in every reachable state: every translation
 any core holds is in the page table or is covered by a pending invalidation naming
 that core; no sealed frame is writable in any table or TLB; no frame is writable in
 one place and executable in another; and a state with nothing in progress can always
@@ -613,9 +643,8 @@ lock and finish its call); both rules stay.
 Not covered yet, and open: telling only the cores that can hold the translation
 instead of all of them (an optimisation with its own argument, by address-space
 activity masks, which must also count translations loaded while a core is in the
-kernel and speculatively); records for many pages at once (a range unmap, deleting a CNode, destroying an
-address space and a revoke must not cost one round of interrupts per mapping: the
-record must name a set, to be decided before `columen-core`); the reset of an untyped
+kernel and speculatively); the batching of rule 7 inside `Revoke` and CNode deletion, which belongs to the join
+with the capability model; the reset of an untyped
 object's watermark, which must wait like `Seal` and is not in either model yet; a
 frame mapped twice in one address space (records must
 then be told apart by mapping, not by page, when this is joined with the capability
@@ -969,8 +998,8 @@ hardware reasons that would need to have changed.
 - **Page faults:** a fault goes to the memory manager and comes back as a mapping: about
   two IPCs plus the work, likely **3–5 times** a FreeBSD minor fault. Mitigated by mapping
   many pages per fault, mapping program images eagerly with large pages, and `MapBatch`.
-  Executable pages cost one ticket capability per mapping on top (§3.5) until tickets
-  cover frame sets; measure that with the rest at M3.
+  Executable memory costs one ticket capability per frame on top (§3.5), a handful for
+  a program since frames can be large; measure that with the rest at M3.
   Fault-heavy work (process start, `fork`, big allocations) is the main performance risk.
 - **`fork`:** slow by construction (copy-on-write through the memory manager). Atrium's
   own code mostly uses `posix_spawn` and `pdfork`+`exec`, which avoid most of it.
