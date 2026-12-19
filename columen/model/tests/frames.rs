@@ -720,3 +720,42 @@ fn a_large_frame_is_one_frame_with_one_seal_and_one_ticket() {
     ok(s.retype(u, Kind::Untyped, 22, &[root(9)]));
     s.check().unwrap();
 }
+
+#[test]
+fn a_page_table_is_made_zeroed_and_is_never_a_frame() {
+    // Review finding C18-1: translation tables are objects that `retype`
+    // makes, and their holder can never reach their contents.
+    const TABLE: u16 = 7;
+    let mut s = world();
+    let u = S::BOOT_UNTYPED_SLOT;
+    ok(s.retype(u, Kind::PageTable, 0, &[root(TABLE)]));
+    s.check().unwrap();
+    let before = s.clone();
+    for access in [Access::Read, Access::Write, Access::Exec] {
+        for space in [SPACE, DEVICE] {
+            assert_eq!(
+                s.map(root(TABLE), root(space), access, Some(root(GRANT))),
+                Err(Error::WrongKind)
+            );
+        }
+        // Nor does it stand for an address space.
+        assert_eq!(
+            s.map(root(FRAME), root(TABLE), access, None),
+            Err(Error::WrongKind)
+        );
+    }
+    assert_eq!(s.seal(root(TABLE)), Err(Error::WrongKind));
+    assert_eq!(
+        s.endorse(root(TABLE), root(GRANT), root(8)),
+        Err(Error::WrongKind)
+    );
+    assert_eq!(
+        s.bind_grant(root(GRANT), root(TABLE), root(8)),
+        Err(Error::WrongKind)
+    );
+    assert_eq!(s.store(root(TABLE)), Err(Error::NotMapped));
+    assert!(s == before);
+    // It is an ordinary object otherwise: deleting its capability frees it.
+    ok(s.delete(root(TABLE), BIG).map(|_| ()));
+    s.check().unwrap();
+}

@@ -83,6 +83,7 @@ pub use state::{
     Access, Cap, Error, Kind, Mapping, ObjId, Progress, Rights, SlotRef, State, ADDRESS_SPACE_BITS,
     CNODE_BITS, DMA_DOMAIN_BITS, ENDPOINT_BITS, EXEC_GRANT_BITS, FRAME_BITS, MAX_DEPTH,
     MAX_FRAME_BITS, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, NOTIFICATION_BITS,
+    PAGE_TABLE_BITS,
 };
 
 #[cfg(kani)]

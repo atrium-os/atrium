@@ -17,6 +17,8 @@ pub const FRAME_BITS: u8 = 12;
 pub const MAX_FRAME_BITS: u8 = 21;
 /// Size of an AddressSpace object (its root table), as a power of two.
 pub const ADDRESS_SPACE_BITS: u8 = 12;
+/// Size of a PageTable object, as a power of two: one page.
+pub const PAGE_TABLE_BITS: u8 = 12;
 /// Size of a DmaDomain object (its root table), as a power of two.
 pub const DMA_DOMAIN_BITS: u8 = 12;
 /// Size of an ExecGrant object, as a power of two.
@@ -64,6 +66,13 @@ pub enum Kind {
     AddressSpace,
     /// What one device's memory accesses go through (an IOMMU context).
     DmaDomain,
+    /// One page of translation tables below the root of an address space
+    /// or a DMA domain. The kernel has no memory of its own for these:
+    /// each is made by `retype`, so it is zeroed and paid for by its
+    /// owner. It is never a frame: nothing maps it, seals it or endorses
+    /// it, or its holder could write its own translations (review finding
+    /// C18-1). Where a table is installed is not modelled.
+    PageTable,
     /// The right to map frames executable. A control object: made by the
     /// kernel at boot, never from untyped memory.
     ExecGrant,
@@ -84,6 +93,7 @@ impl Kind {
             Kind::Frame => Some(FRAME_BITS),
             Kind::AddressSpace => Some(ADDRESS_SPACE_BITS),
             Kind::DmaDomain => Some(DMA_DOMAIN_BITS),
+            Kind::PageTable => Some(PAGE_TABLE_BITS),
             Kind::ExecGrant | Kind::IommuControl => Some(EXEC_GRANT_BITS),
         }
     }

@@ -389,6 +389,7 @@ fn random_op(s: &S, rng: &mut Rng) -> Op {
                 Kind::Frame,
                 Kind::Frame,
                 Kind::AddressSpace,
+                Kind::PageTable,
                 Kind::DmaDomain,
                 Kind::ExecGrant,
             ]);

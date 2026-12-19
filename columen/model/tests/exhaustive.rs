@@ -97,6 +97,8 @@ fn universe(slots: &[SlotRef]) -> Vec<Op> {
         // A frame of two pages: frames come in every power of two.
         (Kind::Frame, 13),
         (Kind::AddressSpace, 0),
+        // Translation tables are objects too, and never frames.
+        (Kind::PageTable, 0),
         // Refused, always: authority is not made from memory.
         (Kind::ExecGrant, 0),
         (Kind::DmaDomain, 0),
@@ -202,6 +204,9 @@ fn step_rules<const O: usize, const C: usize>(
             return Err("a DMA domain made without the IOMMU control capability");
         }
         Op::Seal(f) if !owns(f) => return Err("a frame sealed by someone who does not own it"),
+        Op::Seal(f) if held(before, f).is_some_and(|c| c.kind != Kind::Frame) => {
+            return Err("something sealed that is not a frame");
+        }
         Op::Bind(g, sp, _) if !owns(g) || !has(sp, Rights::WRITE) => {
             return Err("a grant bound by someone who does not own it or cannot write the space");
         }
@@ -233,6 +238,9 @@ fn step_rules<const O: usize, const C: usize>(
             };
             if !fc.rights.contains(Rights::READ) || !sc.rights.contains(Rights::WRITE) {
                 return Err("a mapping without read on the frame and write on the space");
+            }
+            if fc.kind != Kind::Frame || !matches!(sc.kind, Kind::AddressSpace | Kind::DmaDomain) {
+                return Err("a mapping of something that is not a frame, or into no space");
             }
             let sealed = before.is_sealed(fc.obj);
             let writes = fc.rights.contains(Rights::WRITE);

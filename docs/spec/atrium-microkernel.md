@@ -34,7 +34,7 @@ Figures from other systems are named as such.
 
 ## 1. Short answer
 
-- **A small capability kernel**: 11 object types plus 5 single-purpose control objects,
+- **A small capability kernel**: 12 object types plus 6 single-purpose control objects,
   7 traps, about 50 methods (§3, §4).
   No files, sockets, users, paths, drivers, parsers or policy.
 - **Smaller v1 than revision 1** (§2): no hypervisor mode, no timing-domain flushing, no
@@ -91,16 +91,48 @@ later port.
 |---|---|---|
 | **Untyped** | a power-of-two range of physical memory | the only source of kernel objects (`Retype`) |
 | **Frame** | a power-of-two range of memory, from one 4 KiB page to one large page, 2 MiB (§3.6) | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark every untyped object retyped out of it inherits. `Retype` makes frames and smaller device untyped objects from it and refuses every other kind, and the frames are device frames. **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). Not in the model yet. **Sealed** is a state of a frame, not a type of its own (§3.6) |
-| **AddressSpace** | a page-table root with an ASID/PCID | page-table pages come from the owner's untyped |
+| **AddressSpace** | a page-table root with an ASID/PCID | the tables below the root are `PageTable` objects its owner makes and installs (§3.6); the kernel adds none of its own |
+| **PageTable** | one page of translation tables, for an address space or a DMA domain | made by `Retype`, so zeroed, and paid for by whoever makes it. **Never a frame**: it cannot be mapped, sealed or endorsed, so its holder cannot read or write the translations in it (§3.6; review finding C18-1) |
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode, priority | no kernel stack |
 | **SchedContext** | a CPU budget, period and core | a thread runs only while it has one |
 | **Endpoint** | a rendezvous point for synchronous messages | holds no messages, only queues of waiting threads |
 | **Notification** | a 64-bit word of event bits with a queue of waiting threads | IRQs, doorbells, thread parking |
 | **Reply** | the right to answer one call | **made by the server** from its own memory and passed to `Recv`; holds the caller while the call is in progress |
-| **CNode** | a table of capability slots | the kernel's only naming structure. At most 2^24 slots, so an index always fits half a word with room for the reserved value that means "none" (§4.2) |
+| **CNode** | a table of capability slots | the kernel's only naming structure. At most 2^15 slots (32,768), which is what one `Retype` can make and zero: 2 MiB of 64-byte capabilities (§3.3; review finding C18-3). A larger name space is two levels of CNodes, which a slot address reaches in two lookups (§4.2). An index always fits half a word with room for the reserved value that means "none" |
 | **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the kernel picks a free vector and returns it; nobody names a vector. Tying the vector to one device function in the interrupt-remapping table needs the device-function capability that `Attach` also lacks (finding C5-3, open). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
 | **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
+
+**The kernel has no memory of its own after boot.** Everything it keeps lives in an
+object that `Retype` made from someone's untyped memory, or in static data whose size
+is fixed at boot (per-core state, the invalidation records of §5.5, the table of
+address-space identifiers). There is no kernel heap and no pool it draws on later:
+no translation table, IOMMU table, reply state or queue comes from anywhere else. So
+every byte in use is either paid for by a holder of untyped memory and zeroed by
+`Retype` (§3.3), or was set up by the kernel at boot. The model's accounting
+invariants are this rule for the objects it has: objects never overlap, each lies
+inside the untyped object it was made from, below that object's watermark (review
+finding C18-4).
+
+**Boot.** The memory the kernel starts in was last written by firmware, by a
+previous system (a warm reboot) or, in a live update, by the old kernel. The kernel
+zeroes its static data and every object it makes at boot (the root CNode, the
+control objects, the root task's first objects) before use. The untyped memory it
+hands to the root task is not zeroed and need not be, for the reason a child untyped
+object is not: nothing can read it until `Retype` has zeroed the object made from it
+(review finding C18-5).
+
+**Device memory that holds data.** A device frame is not zeroed, because the kernel
+must not write to device registers. But some device memory is plain storage: video
+memory and framebuffers, a controller's memory buffer. What one driver cell left
+there is readable by the next holder. The rule is the root task's, since only it
+hands out device untyped memory: **device memory goes to a new holder only after the
+device has been reset**, and where a reset does not clear the memory (video memory
+on most GPUs) the driver cell that takes it over clears it before it serves any
+client. The same holds inside a driver that serves several personas: the GPU driver
+clears a buffer before it gives it to another client, as it would on any system
+(drivers spec). The kernel cannot check this; it is in the trusted-base table of the
+system spec against the root task and each such driver (review finding C18-2).
 
 ### 3.3 Deletion and revocation
 
@@ -129,8 +161,16 @@ normative statement of them; the kernel is checked against it
   is device memory, which the kernel does not write. So that the zeroing is a
   bounded step, **one `Retype` call makes at most one large page (2 MiB) of objects
   other than untyped ones** and returns `BadArgument` for more; whoever wants more
-  calls again. The cost of zeroing 2 MiB with the kernel lock held is measured at M1
-  and the bound lowered if it is too long. In the model every object carries a
+  calls again. Zeroing 2 MiB takes on the order of 50 to 200 microseconds, and with
+  one lock every other core entering the kernel waits that long. It is measured at
+  M1. If it is too long there are two answers, in this order: lower the bound, or
+  take the zeroing out of the lock (reserve the memory under the lock by moving the
+  watermark, zero it without the lock while no capability names the new objects,
+  then place the capabilities in a second short locked step; the reserved range is
+  tied to the calling thread so that a revoke of the untyped object meanwhile waits
+  for it or cancels it). The second is more machinery and one more thing the lock
+  model has to cover, so it is not built until the measurement asks for it (review
+  finding C18-3). In the model every object carries a
   "was zeroed" mark, set only by `Retype`, and an invariant says every live object
   other than an untyped one has it (review finding C17-1: nothing said who clears
   memory before it is reused, and with large frames it could no longer be assumed
@@ -407,6 +447,45 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
   mappings was needed and missing.)
 - **An executable mapping also names the ticket or bound grant that allowed it**
   (§3.5), and that capability names the mapping; moving either keeps the two tied.
+- **Translation tables are objects, and the kernel never makes one on its own.**
+  The root table is part of the `AddressSpace` or `DMADomain` object. Every table
+  below it is a `PageTable` object, one page, that the owner of the address space
+  makes with `Retype` (so it starts as zeros, which is an empty table in every
+  format we use) and installs with `AddressSpace.MapTable` or `DMADomain.MapTable`
+  at an address and a level. `Map` never allocates: where the table for an address
+  is missing it returns `NotConfigured`, and the caller installs one and calls
+  again. The rules:
+  - **A table is not memory to its holder.** No operation maps a `PageTable`, and a
+    frame is never accepted as a table. Otherwise a cell would keep a writable
+    mapping of its own page table and map anything; or the kernel would take a page
+    from untyped memory without `Retype`, and whatever bytes were there would be
+    live translations, for a device as well as for a CPU (review finding C18-1).
+  - **Only an empty table is installed, and in one place.** The table object counts
+    its entries and records where it is installed. `MapTable` needs the write right
+    on the address space and on the table, and refuses a table that is installed
+    (`AlreadyMapped`) or holds entries (`NotEmpty`).
+  - **`PageTable.Unmap` takes out an empty table** and returns `NotEmpty` for one
+    that still holds entries: unmap what is under it first.
+  - **Deleting or revoking the last capability to a table cannot be refused**
+    (§3.3), so it detaches the table as it is: one entry cleared in its parent, one
+    invalidation of the whole address space (§5.5 rule 7), and the memory is free
+    when every core has answered. What was mapped beneath it is no longer reachable.
+    The frame capabilities that made those mappings still record them and the
+    frames' counts still include them, which errs on the safe side (a frame counted
+    as writable cannot be sealed); `Frame.Unmap` clears the record.
+  - **Every removal checks before it clears.** `Frame.Unmap`, `PageTable.Unmap`
+    and the removal that comes with a delete walk from the root to the recorded
+    place and clear the entry only if it still points at this frame or table. If a
+    table above was detached, or another table has since been installed there, they
+    find something else and change only their own record. A detached table that
+    still has entries keeps its count and so can never be installed again; it can
+    only be deleted, and what is made from its memory is zeroed.
+  - A table for a DMA domain follows the same rules with the IOMMU's invalidation
+    in place of the TLB's.
+
+  The model has the type and the rule that it is never a frame (`Kind::PageTable`);
+  where tables are installed, their counts and the walk are not modelled yet. They
+  belong to the join with the lock model in `columen-core`, and are open until then.
 - **Three counts per frame**: writable CPU mappings, writable DMA mappings, executable
   mappings. They change only where a mapping is made or removed, and the invariants
   recount them from the capabilities at every step.
@@ -473,16 +552,17 @@ Every blocking trap takes a timeout.
 | ExecGrant | `Bind` (makes a capability bound to one address space), `Endorse` (makes an exec ticket for one sealed frame) |
 | IommuControl | `MakeDomain` (a DMADomain from untyped memory) |
 | IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
-| AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable`, `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
+| AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
 | Thread | `Configure`, `SetSpace`, `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability; there is no separate debug right) |
 | SchedContext | `Configure`, `Consumed`, `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
-| DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach` |
+| DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach`, `MapTable` |
+| PageTable | `Unmap` (only when empty) |
 | Core | `SetOnline`, `SetIdleLimit`, `SetPerf`, `ReadCounters` |
 | Platform | `Suspend`, `SetWakeSource` |
 | Update | `Stage`, `Commit`, `Confirm`, `Abandon` |
 
-7 traps and 53 methods: 60 operations in all. The list is the `columen-abi` crate
+7 traps and 55 methods: 62 operations in all. The list is the `columen-abi` crate
 (`columen/abi`), which also holds the object types, the rights, the error codes and the
 message header; its tests compare this table, the traps of §4.1, the object types of
 §3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.

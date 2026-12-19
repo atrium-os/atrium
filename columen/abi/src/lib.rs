@@ -119,7 +119,7 @@ impl Trap {
 }
 
 numbered! {
-    /// The kinds of object (spec §3.2): eleven made from untyped memory,
+    /// The kinds of object (spec §3.2): twelve made from untyped memory,
     /// and six control objects that the kernel makes at boot and `Retype`
     /// never does.
     pub enum ObjectType: u8 {
@@ -145,6 +145,9 @@ numbered! {
         IrqHandler = 10, "IRQHandler";
         /// An IOMMU context for one device function.
         DmaDomain = 11, "DMADomain";
+        /// One page of translation tables for an address space or a DMA
+        /// domain. Never mappable as memory.
+        PageTable = 12, "PageTable";
         /// Control object: one CPU's power controls.
         Core = 32, "Core";
         /// Control object: sleep entry and wake sources.
@@ -199,6 +202,7 @@ impl ObjectType {
                 | ObjectType::Notification
                 | ObjectType::Reply
                 | ObjectType::CNode
+                | ObjectType::PageTable
         )
     }
 }
@@ -224,7 +228,7 @@ numbered! {
         AddressSpaceAssignAsid = 0x0300, "AssignASID";
         /// Register the page of trap stubs, once.
         AddressSpaceSetTrapPage = 0x0301, "SetTrapPage";
-        /// Install a page-table page.
+        /// Install an empty page table in the address space's tree.
         AddressSpaceMapTable = 0x0302, "MapTable";
         /// Map many frames in one call.
         AddressSpaceMapBatch = 0x0303, "MapBatch";
@@ -295,6 +299,11 @@ numbered! {
         DmaDomainUnmap = 0x0b02, "Unmap";
         /// Detach the device function.
         DmaDomainDetach = 0x0b03, "Detach";
+        /// Install an empty page table in the domain's translation tree.
+        DmaDomainMapTable = 0x0b04, "MapTable";
+
+        /// Take an empty page table out of where it is installed.
+        PageTableUnmap = 0x0c00, "Unmap";
 
         /// Bring a core online or take it offline.
         CoreSetOnline = 0x2000, "SetOnline";
@@ -375,7 +384,9 @@ impl Method {
             Method::DmaDomainAttach
             | Method::DmaDomainMap
             | Method::DmaDomainUnmap
-            | Method::DmaDomainDetach => ObjectType::DmaDomain,
+            | Method::DmaDomainDetach
+            | Method::DmaDomainMapTable => ObjectType::DmaDomain,
+            Method::PageTableUnmap => ObjectType::PageTable,
             Method::CoreSetOnline
             | Method::CoreSetIdleLimit
             | Method::CoreSetPerf
@@ -537,6 +548,8 @@ numbered! {
         TooLate = 30, "TooLate";
         /// The staged kernel image was refused.
         BadImage = 31, "BadImage";
+        /// The page table still holds entries.
+        NotEmpty = 32, "NotEmpty";
     }
 }
 
@@ -666,8 +679,14 @@ impl MessageInfo {
     }
 }
 
-/// The most slots a CNode can have.
-pub const MAX_CNODE_SLOTS: u32 = 1 << 24;
+/// The most slots a CNode can have: what one `Retype` call can zero,
+/// 2 MiB of 64-byte capabilities (spec §3.3; review finding C18-3).
+/// Larger name spaces are two levels of CNodes ([`SlotAddr`]).
+pub const MAX_CNODE_SLOTS: u32 = 1 << 15;
+
+// 2^15 capabilities of 64 bytes are 2^21 bytes, the largest `Retype`.
+const _: () = assert!(matches!(MAX_CNODE_SLOTS.checked_mul(64), Some(0x20_0000)));
+const _: () = assert!(MAX_FRAME_BITS == 21);
 
 const _: () = assert!(MAX_CNODE_SLOTS < NO_INDEX);
 

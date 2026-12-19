@@ -382,3 +382,17 @@ change set 18.
 Open from this round: the time to zero 2 MiB and to do the cache maintenance with
 the kernel lock held (measure at M1, lower the bound if needed); frames larger than
 2 MiB, if a GPU heap or a VM ever needs them, want a preemptible `Retype`.
+
+## From the review of change set 18 (cfec847..b68a98b), 2026-12-19
+
+Report in project files `reviews/columen/2026-12-19-cs18-review.md`. One High.
+Zeroing at `Retype` was confirmed as the right choice (no reuse path in the model
+bypasses it), and C17-3, C17-5, C17-6 closed. Fixed in change set 19.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C18-1 | **high** | page-table pages had no type, no maker and no zeroing rule: either a frame served as a table (its holder writes its own translations) or the kernel took memory without `Retype` (stale bytes become translations); the same for IOMMU tables | **fixed in the spec, the ABI and, for the type, the model**: `PageTable` is an object type made only by `Retype`, never mappable, sealable or endorsable (`Kind::PageTable`; test `a_page_table_is_made_zeroed_and_is_never_a_frame`; step rules in the exhaustive tests; a planted "map accepts a page table" is caught). `AddressSpace.MapTable`, the new `DMADomain.MapTable` and `PageTable.Unmap` install and remove it; `Map` never allocates (§3.6). **Open:** where a table is installed, its entry count, and the check-before-clear walk are spec text only; they go into the join with the lock model in `columen-core` and need their own review |
+| C18-2 | med | device memory that holds data (video memory, controller buffers) carries one holder's data to the next | **documented** (§3.2): reissued only after a device reset, and cleared by the driver where a reset does not; a duty of the root task and the driver, which the kernel cannot check |
+| C18-3 | med | 2^24 CNode slots is a 1 GiB object, which the 2 MiB bound cannot make; zeroing 2 MiB holds the lock for 50 to 200 µs | **fixed**: at most 2^15 slots (`MAX_CNODE_SLOTS`, tied to the bound at compile time), larger name spaces in two levels; the alternative of zeroing outside the lock is written down in §3.3 and not built until M1's measurement asks for it |
+| C18-4 | low | "the kernel's only memory source after boot is `Retype`" should be a rule | **stated** (§3.2). No new invariant: the model's accounting invariants (no overlap, inside the parent, below the watermark) already say it for the objects the model has |
+| C18-5 | low | boot-made objects | **stated** (§3.2): zeroed by the kernel at boot; the initial untyped memory is not and need not be |
