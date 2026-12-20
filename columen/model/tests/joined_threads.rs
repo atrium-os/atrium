@@ -36,6 +36,9 @@ const FRAME: u16 = 6;
 const TABLE: u16 = 7;
 const OTHER_SPACE: u16 = 8;
 const FREE: u16 = 9;
+/// A second thread in the same address space, with time of its own.
+const SECOND: u16 = 10;
+const SECOND_TIME: u16 = 11;
 const BIG: u32 = u32::MAX;
 
 fn control() -> SlotRef {
@@ -61,6 +64,14 @@ fn world() -> S {
     s.bind_sched(root(THREAD), root(TIME)).unwrap();
     s.configure_sched(control(), root(TIME), true).unwrap();
     s.resume(root(THREAD)).unwrap();
+    s.retype(u, Kind::Thread, 0, &[root(SECOND)]).unwrap();
+    s.retype(u, Kind::SchedContext, 0, &[root(SECOND_TIME)])
+        .unwrap();
+    s.set_space(root(SECOND), root(HANDED)).unwrap();
+    s.bind_sched(root(SECOND), root(SECOND_TIME)).unwrap();
+    s.configure_sched(control(), root(SECOND_TIME), true)
+        .unwrap();
+    s.resume(root(SECOND)).unwrap();
     s.check().unwrap();
     s
 }
@@ -192,6 +203,90 @@ fn a_thread_running_on_another_core_is_stopped_before_the_call_returns() {
     }
 }
 
+/// Review finding C41-1: a thread that a committed call has stopped makes
+/// no call of its own in the time its core takes to answer. Otherwise a
+/// suspended thread resumes itself and the suspender is told "done" of a
+/// thread that runs.
+#[test]
+fn a_stopped_thread_makes_no_call_before_its_core_has_answered() {
+    let undo = [
+        Call::ResumeThread {
+            thread: root(THREAD),
+        },
+        Call::SetSpace {
+            thread: root(THREAD),
+            space: root(SPACE),
+        },
+        Call::Copy {
+            src: root(FRAME),
+            dst: root(FREE),
+            mask: Rights::READ,
+        },
+    ];
+    for again in undo {
+        let mut m = run::<2>(JoinRules::SPEC);
+        let t = thread(m.caps());
+        let suspend = Call::Suspend {
+            thread: root(THREAD),
+        };
+        assert_eq!(call(&mut m, 0, suspend), JoinOutcome::Waiting);
+        let before = m.caps().clone();
+        assert_eq!(call(&mut m, 1, again), JoinOutcome::Fault);
+        assert_eq!(m.caps(), &before);
+        assert_eq!(m.running(1), None);
+        m.check().unwrap();
+        m.step(JoinStep::Serve { core: 1 }).unwrap();
+        assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+        assert!(!m.caps().can_run(t));
+        m.check().unwrap();
+    }
+}
+
+/// A core keeps the floating-point registers of the last thread it ran.
+/// The thread is not started elsewhere until they are saved, and is not
+/// destroyed under them.
+#[test]
+fn a_thread_is_not_freed_or_moved_while_a_core_holds_its_registers() {
+    let mut m = run::<3>(JoinRules::SPEC);
+    let t = thread(m.caps());
+    assert_eq!(
+        m.step(JoinStep::Yield { core: 1 }),
+        Ok(JoinOutcome::Stepped)
+    );
+    let elsewhere = JoinStep::Dispatch {
+        core: 2,
+        thread: root(THREAD),
+    };
+    assert_eq!(m.step(elsewhere), Err(JoinError::NotEnabled));
+    let mut moved = m.clone();
+    assert_eq!(
+        moved.step(JoinStep::SaveFpu { core: 1 }),
+        Ok(JoinOutcome::Stepped)
+    );
+    assert_eq!(moved.step(elsewhere), Ok(JoinOutcome::Stepped));
+    moved.check().unwrap();
+    // Nobody runs it, and its memory still waits for core 1.
+    assert_eq!(call(&mut m, 0, delete(THREAD)), JoinOutcome::Waiting);
+    assert_eq!(m.caps().object_kind(t), Some(Kind::Thread));
+    m.check().unwrap();
+    m.step(JoinStep::Serve { core: 2 }).unwrap();
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    assert_eq!(m.caps().object_kind(t), None);
+    m.check().unwrap();
+    // With the registers saved first, deleting it waits for nobody.
+    assert_eq!(
+        moved.step(JoinStep::Yield { core: 2 }),
+        Ok(JoinOutcome::Stepped)
+    );
+    assert_eq!(
+        moved.step(JoinStep::SaveFpu { core: 2 }),
+        Ok(JoinOutcome::Stepped)
+    );
+    assert_eq!(call(&mut moved, 0, delete(THREAD)), JoinOutcome::Done);
+    moved.check().unwrap();
+}
+
 #[test]
 fn a_call_that_stops_the_callers_own_thread_does_not_wait() {
     for (name, stop) in stops() {
@@ -219,6 +314,7 @@ fn a_thread_and_the_space_only_it_holds_go_together_and_wait_together() {
     let mut m = run::<2>(JoinRules::SPEC);
     let t = thread(m.caps());
     let space = m.caps().cap(root(SPACE)).unwrap().unwrap().obj;
+    assert_eq!(call(&mut m, 0, delete(SECOND)), JoinOutcome::Done);
     assert_eq!(call(&mut m, 0, delete(HANDED)), JoinOutcome::Done);
     assert_eq!(call(&mut m, 0, delete(SPACE)), JoinOutcome::Done);
     assert_eq!(m.caps().thread_space(t), Some(space));
@@ -318,7 +414,12 @@ fn steps() -> Vec<JoinStep> {
                 core,
                 thread: root(THREAD),
             },
+            JoinStep::Dispatch {
+                core,
+                thread: root(SECOND),
+            },
             JoinStep::Yield { core },
+            JoinStep::SaveFpu { core },
             JoinStep::Touch {
                 core,
                 slot: root(FRAME),
@@ -369,10 +470,16 @@ fn explore(rules: JoinRules, depth: usize) -> Seen {
                     Err(e) => panic!("{step:?}: {e:?}"),
                 };
                 if let Err(b) = m.check() {
+                    if seen.broken.is_none() && rules == JoinRules::SPEC {
+                        eprintln!("{b:?} after {step:?} -> {outcome:?}");
+                    }
                     seen.broken.get_or_insert(b);
                     continue;
                 }
                 if !settled(&m) {
+                    if seen.broken.is_none() {
+                        eprintln!("not settled after {step:?} -> {outcome:?}");
+                    }
                     seen.broken.get_or_insert(JoinBroken::RunsStopped);
                     continue;
                 }

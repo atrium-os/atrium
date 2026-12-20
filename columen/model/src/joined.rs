@@ -61,15 +61,21 @@
 //!   destroyed, without time, out of its address space) names it in the
 //!   caller's record and returns when that core has stopped running it.
 //!   The thread object is held meanwhile: the core saves the registers
-//!   there (reviews of change sets 29 and 40).
+//!   there. A thread so stopped makes no call of its own before its core
+//!   has answered. A core also keeps the floating-point registers of the
+//!   last thread it ran: a thread destroyed under them is named and held
+//!   the same way, and is not started elsewhere until they are saved
+//!   (reviews of change sets 29, 40 and 41).
 //!
 //! One locked section is one step here. How the lock is taken and how a
 //! core waits is [`Machine`](crate::Machine)'s subject and is not
 //! repeated. Also left out: addresses (each mapping is told from the
 //! others by the capability it was made through; an address is the table
-//! an entry falls in, at two levels), and which address space a core runs in (a core
-//! may load any live mapping).
+//! an entry falls in, at two levels). A core of which the model does not
+//! say what it runs may load any live mapping; one that runs a thread
+//! reaches that thread's address space only.
 
+use crate::ipc::Give;
 use crate::state::{Access, Error, Kind, Obj, ObjId, Progress, Rights, SlotRef, State};
 
 /// Translations a core can hold.
@@ -181,6 +187,15 @@ pub enum KernelCall {
         space: SlotRef,
         under: SlotRef,
     },
+    /// A send through an endpoint to a waiting receiver, with one
+    /// capability: moved, or copied with all the rights a copy may have.
+    Send {
+        via: SlotRef,
+        src: SlotRef,
+        moved: bool,
+        at: SlotRef,
+        dst: SlotRef,
+    },
     /// `Thread.Suspend`.
     Suspend { thread: SlotRef },
     /// `Thread.Resume`.
@@ -276,8 +291,15 @@ pub enum JoinStep {
         thread: SlotRef,
     },
     /// A core stops running its thread of its own accord: preempted, or
-    /// nothing more to do.
+    /// nothing more to do. The thread's floating-point registers stay
+    /// loaded on the core.
     Yield {
+        /// The core.
+        core: usize,
+    },
+    /// A core saves the floating-point registers it has loaded into the
+    /// thread they belong to.
+    SaveFpu {
         /// The core.
         core: usize,
     },
@@ -482,6 +504,10 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// What each core is running, if the model says (a core of which it
     /// says nothing stands for one running some thread or other).
     running: [Option<Run>; K],
+    /// The thread whose floating-point registers each core has loaded:
+    /// the one it runs, or the last one it ran. Read and written without
+    /// the lock, like the TLB.
+    fpu: [Option<(ObjId, u64)>; K],
     /// Each core's record; a core with a record is waiting in the kernel.
     records: [Option<Record<O, K>>; K],
     /// Records posted so far.
@@ -504,6 +530,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             walks: [None; K],
             iowalk: None,
             running: [None; K],
+            fpu: [None; K],
             records: [None; K],
             posted: 0,
         }
@@ -650,7 +677,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         })
     }
 
-    fn apply(caps: &mut State<O, CN>, call: KernelCall) -> Result<Progress, Error> {
+    fn apply(
+        caps: &mut State<O, CN>,
+        call: KernelCall,
+        by: Option<ObjId>,
+    ) -> Result<Progress, Error> {
         let done = |r: Result<(), Error>| r.map(|()| Progress::Done);
         match call {
             KernelCall::Retype {
@@ -662,7 +693,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::Copy { src, dst, mask } => done(caps.copy(src, dst, mask)),
             KernelCall::Move { src, dst } => done(caps.move_cap(src, dst)),
             KernelCall::Delete { slot, budget } => caps.delete(slot, budget),
-            KernelCall::Revoke { slot, budget } => caps.revoke(slot, budget),
+            // A revoke belongs to the thread that makes the call, where
+            // the model says which thread that is.
+            KernelCall::Revoke { slot, budget } => match by {
+                Some(thread) => caps.revoke_as(thread, slot, budget),
+                None => caps.revoke(slot, budget),
+            },
             KernelCall::Map {
                 frame,
                 space,
@@ -682,6 +718,20 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             } => {
                 let under = caps.cap(under)?.ok_or(Error::EmptySlot)?.obj;
                 done(caps.map_at(frame, space, Some(under), Access::Write, None))
+            }
+            KernelCall::Send {
+                via,
+                src,
+                moved,
+                at,
+                dst,
+            } => {
+                let give = if moved {
+                    Give::Move
+                } else {
+                    Give::Copy(Rights::ALL)
+                };
+                done(caps.send(via, &[(src, give)], at, &[dst]).map(|_| ()))
             }
             KernelCall::Suspend { thread } => done(caps.suspend(thread)),
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
@@ -706,14 +756,42 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if core >= K || self.is_waiting(core) {
                     return Err(JoinError::NotEnabled);
                 }
+                // At kernel entry, under the lock: a thread that a call
+                // already made has stopped makes no call of its own. The
+                // core stops running it, which is what it was asked to do
+                // (review finding C41-1: otherwise a suspended thread
+                // could resume itself before its core answered).
+                let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
+                if run.is_some_and(|r| !Self::runs(&self.caps, r)) {
+                    *run = None;
+                    return Ok(JoinOutcome::Fault);
+                }
                 let outcome = self.call(core, call);
                 // The caller is in the kernel: if its own thread can no
-                // longer run, it stops running it there and then.
+                // longer run, it stops running it there and then, and
+                // drops the floating-point state of a thread that is gone.
                 let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
                 if run.is_some_and(|r| !Self::runs(&self.caps, r)) {
                     *run = None;
                 }
+                let fpu = self.fpu.get_mut(core).ok_or(JoinError::Internal)?;
+                if fpu.is_some_and(|(t, born)| !Self::named(&self.caps, t, born)) {
+                    *fpu = None;
+                }
                 outcome
+            }
+            JoinStep::SaveFpu { core } => {
+                if core >= K || self.is_waiting(core) {
+                    return Err(JoinError::NotEnabled);
+                }
+                // Not those of the thread it is running: they are in use.
+                if self.running.get(core).is_some_and(Option::is_some) {
+                    return Err(JoinError::NotEnabled);
+                }
+                match self.fpu.get_mut(core).and_then(Option::take) {
+                    Some(_) => Ok(JoinOutcome::Stepped),
+                    None => Err(JoinError::NotEnabled),
+                }
             }
             JoinStep::Dispatch { core, thread } => {
                 if core >= K || self.is_waiting(core) {
@@ -724,7 +802,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     return Err(JoinError::NotEnabled);
                 };
                 let space = self.caps.thread_space(t).ok_or(JoinError::NotEnabled)?;
-                let busy = self.running.iter().flatten().any(|r| r.thread == t);
+                // Not while another core still has its floating-point
+                // registers loaded, which a core that runs it has.
+                let elsewhere = self.fpu.iter().enumerate();
+                let loaded = elsewhere
+                    .filter(|(k, _)| *k != core)
+                    .any(|(_, f)| f.is_some_and(|(owner, _)| owner == t));
+                let busy = loaded;
                 let idle = self.running.get(core).is_some_and(Option::is_none);
                 if !self.caps.can_run(t) || busy || !idle {
                     return Err(JoinError::NotEnabled);
@@ -737,6 +821,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     space_born: born(space).ok_or(JoinError::Internal)?,
                 };
                 *self.running.get_mut(core).ok_or(JoinError::Internal)? = Some(run);
+                // The registers of whatever ran here before are saved to
+                // its thread, and this thread's are loaded.
+                *self.fpu.get_mut(core).ok_or(JoinError::Internal)? = Some((t, run.thread_born));
                 Ok(JoinOutcome::Stepped)
             }
             JoinStep::Yield { core } => {
@@ -835,6 +922,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let tlb = self.tlbs.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let walk = self.walks.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let run = self.running.get_mut(core).ok_or(JoinError::NotEnabled)?;
+                let fpu = self.fpu.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let mut any = false;
                 for record in self.records.iter_mut().flatten() {
                     let Some(flag) = record.waiting.get_mut(core) else {
@@ -860,6 +948,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                             || record.names_space(r.space, r.space_born)
                     }) {
                         *run = None;
+                    }
+                    // And saves or drops the registers of a named thread.
+                    if fpu.is_some_and(|(t, born)| record.names_thread(t, born)) {
+                        *fpu = None;
                     }
                 }
                 if any {
@@ -965,9 +1057,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// Run the call on a copy. A `Delete` or `Revoke` that would remove
     /// more mappings than a record names is cut down to as many of its
     /// steps as fit.
-    fn attempt(&self, call: KernelCall) -> Result<(KernelCall, State<O, CN>, Progress), Error> {
+    fn attempt(
+        &self,
+        call: KernelCall,
+        by: Option<ObjId>,
+    ) -> Result<(KernelCall, State<O, CN>, Progress), Error> {
         let mut after = self.caps.clone();
-        let progress = Self::apply(&mut after, call)?;
+        let progress = Self::apply(&mut after, call, by)?;
         if self.removed(&after).1 <= BATCH {
             return Ok((call, after, progress));
         }
@@ -982,7 +1078,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         let mut best = None;
         for b in 1..budget.min(MAX_SEARCH) {
             let mut cut = self.caps.clone();
-            let progress = Self::apply(&mut cut, with(b))?;
+            let progress = Self::apply(&mut cut, with(b), by)?;
             if self.removed(&cut).1 > BATCH {
                 break;
             }
@@ -1030,7 +1126,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 return Ok(JoinOutcome::Busy);
             }
         }
-        let (call, after, progress) = match self.attempt(call) {
+        let by = self.running(core);
+        let (call, after, progress) = match self.attempt(call, by) {
             Ok(found) => found,
             Err(Error::Internal) => return Err(JoinError::Internal),
             // Memory that only held frames take up is about to be free:
@@ -1148,6 +1245,17 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     .get_mut(usize::from(r.thread.0))
                     .ok_or(JoinError::Internal)? = Some(r.thread_born);
             }
+            // A thread that is destroyed while another core still has its
+            // floating-point registers loaded: that core would save them
+            // into the thread's memory later.
+            let loaded = self.fpu.iter().enumerate().filter(|(k, _)| *k != core);
+            for (t, born) in loaded.filter_map(|(_, f)| *f) {
+                if !Self::named(&after, t, born) {
+                    *threads
+                        .get_mut(usize::from(t.0))
+                        .ok_or(JoinError::Internal)? = Some(born);
+                }
+            }
         }
         let own = mappings.iter().any(Option::is_some)
             || spaces.iter().any(Option::is_some)
@@ -1170,7 +1278,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             *r.tables.get_mut(id).ok_or(JoinError::Internal)? = Some(born);
         }
         if !own {
-            let again = Self::apply(&mut self.caps, call).map_err(|_| JoinError::Internal)?;
+            let again = Self::apply(&mut self.caps, call, by).map_err(|_| JoinError::Internal)?;
             if again != progress {
                 return Err(JoinError::Internal);
             }
@@ -1199,11 +1307,18 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             self.caps.hold(ObjId(id)).map_err(|_| JoinError::Internal)?;
         }
         // The same call again, on the real state, now that they are held.
-        let again = Self::apply(&mut self.caps, call).map_err(|_| JoinError::Internal)?;
+        let again = Self::apply(&mut self.caps, call, by).map_err(|_| JoinError::Internal)?;
         if again != progress {
             return Err(JoinError::Internal);
         }
         self.post(core, mappings, [spaces, tables, threads], device, progress)
+    }
+
+    /// Whether this thread object still has a capability.
+    fn named(caps: &State<O, CN>, thread: ObjId, born: u64) -> bool {
+        caps.objs
+            .get(usize::from(thread.0))
+            .is_some_and(|o| o.kind == Some(Kind::Thread) && o.born == born && o.caps != 0)
     }
 
     /// Whether the thread can still run where the core runs it: the same
@@ -1431,6 +1546,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     && (rec.names_thread(r.thread, r.thread_born)
                         || rec.names_space(r.space, r.space_born))
             });
+            // Its registers are loaded here and nowhere else.
+            let here = (r.thread, r.thread_born);
+            let others = self.fpu.iter().enumerate().filter(|(k, _)| *k != core);
+            if self.fpu.get(core).copied().flatten() != Some(here)
+                || others.filter_map(|(_, f)| *f).any(|(t, _)| t == r.thread)
+            {
+                return Err(JoinBroken::RunsStopped);
+            }
             let twice = self
                 .running
                 .iter()
@@ -1438,6 +1561,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .filter(|x| x.thread == r.thread);
             if (!Self::runs(&self.caps, *r) && !told) || twice.count() != 1 {
                 return Err(JoinBroken::RunsStopped);
+            }
+        }
+        // Floating-point registers are those of a thread that exists.
+        for (t, born) in self.fpu.iter().filter_map(|f| *f) {
+            let thread = self.caps.objs.get(usize::from(t.0));
+            if !thread.is_some_and(|o| o.kind == Some(Kind::Thread) && o.born == born) {
+                return Err(JoinBroken::FreedThread);
             }
         }
         // The table pointers the cores and the IOMMU remember.

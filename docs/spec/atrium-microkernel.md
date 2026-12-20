@@ -1045,9 +1045,20 @@ subject. The rules above become rules about real operations:
   address space it has loaded stops running there too and forgets the root. If
   the caller's own core runs the thread, nothing waits: the caller is in the
   kernel and simply does not return to it. Nobody dispatches a thread that a
-  core is still running. (Reviews of change sets 29 and 40. Not modelled: address
-  space identifiers, which are freed when the space is let go; floating-point
-  state left on another core; the scheduler's queues.)
+  core is still running. **A thread that a committed call has stopped makes no
+  call of its own**: at kernel entry, under the lock, a core whose thread can no
+  longer run there does not execute the call; it stops running the thread, which
+  is what it was asked to do. Otherwise a suspended thread could resume itself
+  in the time its core takes to answer, and the suspender be told "done" of a
+  thread that runs (review finding C41-1). **What needs a record is per-core
+  state read without the lock**: the loaded root and its identifier, the TLB,
+  the current thread, and the owner of the floating-point registers. Run queues
+  change only under the lock and need none. A core keeps the registers of the
+  last thread it ran; that thread is not started on another core until they are
+  saved, and a thread destroyed meanwhile is named in the record and held until
+  that core has dropped them. (Reviews of change sets 29, 40 and 41. Not
+  modelled: address space identifiers, which are freed when the space is let
+  go.)
 - **A lower table cut loose is held by the record that cut it loose, and only
   when someone asks.** When a top table leaves its place, its record names that
   table and the address space, not the tables below, which are not visited. A
@@ -1128,13 +1139,50 @@ Everything asynchronous is built from the last two in user space.
 
 1. A server makes Reply objects from its own memory (one per call it can have in
    progress) and waits with `Recv(ep, reply)`.
-2. A client's `Call` transfers the message and up to 4 capabilities, blocks the client
+2. A client's `Call` transfers the message and up to 3 capabilities (§6.1.1), blocks the client
    *on the server's Reply object*, and switches to the server. The server receives the
    badge of the capability the client used.
 3. The server answers with `ReplyRecv`, which wakes the client and waits again.
 
 If the server dies or the Reply object is revoked, the client's call returns an error.
 The client's timeout bounds its wait in every case.
+
+#### 6.1.1 Capabilities in a message
+
+Modelled in `columen/model/src/ipc.rs` (the transfer only: no queues, no Reply
+objects yet).
+
+- **Sending capabilities needs the grant right** on the sender's capability to the
+  endpoint, besides the write right every send needs; receiving needs the read
+  right. That is all the grant right means: it says nothing about what may be
+  sent, only that this holder may pass capabilities to whoever receives there. A
+  server hands clients endpoint capabilities without it unless they are to pass
+  it capabilities. The receiver chooses how many it takes by naming empty slots
+  with its `Recv`; it names none and gets none.
+- **All or nothing.** If any capability cannot be delivered (more than the
+  receiver named slots for, a slot that is not empty, a revoke in the way, a copy
+  too deep, more than three), the send is refused with an error, the message is
+  not delivered and nothing has changed on either side. Nothing is dropped
+  silently: a sender that believed it had handed something over and had not is a
+  bug that hides.
+- **A capability given away is moved.** It keeps its place in the derivation tree
+  and all its rights, the owner's right included, and costs no depth (§3.3). It
+  arrives with no mapping: a frame capability is unmapped first, and what ran
+  through a ticket or bound grant is unmapped too, or the receiver would control
+  a mapping in the sender's address space (review finding C6-3). Among several
+  cores that unmapping is a removal like any other (§5.5): the receiver has the
+  capability at once and the sender's call returns when every core has answered.
+  A capability with a revoke in progress on it is not moved.
+- **A capability the sender keeps is copied**: the receiver gets a child, one
+  level down, with the rights the sender chose and never the owner's right. The
+  sender can revoke it later if it holds the owner's right itself.
+- **The unbound ExecGrant passes only from its owner**, moved or copied. A move
+  through an endpoint would otherwise get round the rule that whoever was handed
+  the grant to use cannot hand it on (§3.5, review finding C5-1).
+- **Slots are slot addresses (§4.2).** Sending out of a CNode reached through a
+  capability needs on that capability what `Move` or `Copy` needs; a slot to
+  receive into needs what placing a capability needs, write (review finding
+  C31-4).
 
 ### 6.2 Passive servers, and their limits
 

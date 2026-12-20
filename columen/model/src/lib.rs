@@ -79,6 +79,7 @@ mod addr;
 mod cores;
 mod frames;
 mod invariants;
+mod ipc;
 mod joined;
 mod ops;
 mod state;
@@ -88,6 +89,7 @@ mod tree;
 pub use addr::{Reach, SlotAddr};
 pub use cores::{Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step, StepError, Table};
 pub use invariants::Violation;
+pub use ipc::{Give, MAX_MESSAGE_CAPS};
 pub use joined::{
     JoinBroken, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall, Translation,
 };

@@ -120,7 +120,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// the slot: if that capability carries the owner's right and is
     /// reached through a CNode capability, the CNode capability must
     /// carry `owner` as well.
-    fn resolve_removal(
+    pub(crate) fn resolve_removal(
         &self,
         root: ObjId,
         addr: SlotAddr,

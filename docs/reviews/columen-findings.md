@@ -113,7 +113,7 @@ and the depth limit held against the reviewer's probes.
 | C3-1 | med | a plain `Copy` with a full mask still passed the Revoke right, so a careless server gave every client the means to stop it | **fixed**: `copy` never passes the right, whatever the mask; `copy_owner` is the separate, explicit operation that can. Test `a_plain_copy_never_passes_on_the_owners_right` |
 | C3-2 | med | a thread can stop for good without being suspended or destroyed (SchedContext unbound, no refill, outranked), and keeps its revoke; and a marked slot could be moved, leaving the kernel's record of it stale | **fixed in part**. `move` refuses a slot with a revoke in progress (test `a_capability_in_the_middle_of_a_revoke_cannot_be_moved`). The spec (§3.3) now defines when a revoke is given up in terms the kernel can check: thread suspended or destroyed, SchedContext unbound or destroyed, the thread starts another revoke, the slot goes. A thread that has a budget and is merely outranked keeps it; that can only happen between co-owners, and a holder above ends it. **Open:** the thread side is prose until the model has threads |
 | C3-3 | med | destroying the CNode that holds the revoker's slot cancels the revoke; the revoker only sees `InvalidSlot` | **documented** as the rule (§3.3): that error on a revoke means "not finished". A manager keeps the capability it revokes through where nobody else can destroy it. Covered by `a_revoke_completes_even_if_it_destroys_its_own_slot` for the revoker's own doing |
-| C3-4 | med | the depth limit of 64 depends on how IPC passes capabilities on | **decided** (§3.3): a capability the sender gives away is moved, which costs no depth; only a sender that keeps its own copies. Budget written down. To be enforced when IPC is modelled: **open** |
+| C3-4 | med | the depth limit of 64 depends on how IPC passes capabilities on | **decided** (§3.3): a capability the sender gives away is moved, which costs no depth; only a sender that keeps its own copies. Budget written down. **Modelled** in change set 42 (`ipc.rs`: a move costs no depth, a copy one level; test `moving_along_a_chain_costs_no_depth_and_copying_does`) |
 | C3-5 | low | the tight bound test for C2-3 is still missing | **open** |
 | C3-6 | low | Kani still not run | **open**; needs the Mac |
 
@@ -204,7 +204,7 @@ and `cs6-probe.rs`. No High finding; C5-1 and C5-2 confirmed fixed.
 |---|---|---|---|
 | C6-1 | med | the Exec right followed every copy of an endorsed frame, including read-only data shares, and survived the revoke of the grant: a compromised key or a vulnerable release kept running wherever the block had been shared | **fixed**, design changed again (kernel spec §3.5). The endorsement is on the grant side: `endorse` makes an *exec ticket*, a child of the verifier's grant naming one frame object by number and birth stamp. An executable mapping needs a read capability to the frame and a ticket for it (or a bound grant). `Rights::EXEC` is gone. Revoking the grant removes every ticket. Tests `only_what_the_verifier_endorsed_runs`, `a_ticket_does_not_outlive_its_frame`. **Limits, stated:** existing mappings are not removed by revoking the grant; withdrawal is all or nothing (the root task revokes its grant, which also removes the bound grants); withdrawing one manifest's tickets is **open** |
 | C6-2 | med | the invariants did not check where the Exec right came from; only the random test's own record caught a planted fault | **moot**: the right no longer exists. The lesson stands for tickets: invariants `Binding` and `Endorsement` check that a ticket is only on a grant capability, is inherited unchanged, and names a sealed frame or one that is gone; provenance is still only in the random test's record |
-| C6-3 | low | moving a mapped capability to another cell hands over a mapping in the sender's address space | **spec** (§3.3): a transfer over IPC unmaps first. **Open** until IPC is modelled |
+| C6-3 | low | moving a mapped capability to another cell hands over a mapping in the sender's address space | **spec** (§3.3): a transfer over IPC unmaps first. **Modelled** in change set 42, also for a ticket or bound grant that a mapping runs through |
 | C6-4 | low | Kani has never been compiled, six change sets on | **open**. No Kani in the cloud session; the harness must at least be built with `cargo kani --only-codegen` on the Mac before the next model module |
 | C6-5 | low | record that the root task never makes a second owner of the grant | **documented** (§3.5) |
 
@@ -689,7 +689,7 @@ Report by message. No High. C30-1 and C30-2 closed; read and write to move out a
 | C31-1 | med | `Revoke` through a CNode capability with the write right alone: the writer of a drop box could revoke the whole tree of an owner's copy someone put there | **fixed** in change set 32: `Reach::Revoke` needs read and write |
 | C31-2 | med | an owner's copy could be taken out with the read right alone: a reader of a directory of services could then revoke them for everyone | **fixed** in change set 32: `Reach::Own` needs read and the owner's right on the CNode capability |
 | C31-3 | med | nesting: a CNode capability stored in a readable CNode comes out with its own rights, so "read-only" does not hold all the way down | **accepted** for version 1 and written into §4.2: plain capability semantics, no weak read. Whoever fills a shared CNode decides what the capabilities in it allow |
-| C31-4 | low | when IPC transfer is modelled: receiving into a slot is `Place` on the receiver's CNode capability; say what the grant right on an endpoint means beside these | **open**, IPC model |
+| C31-4 | low | when IPC transfer is modelled: receiving into a slot is `Place` on the receiver's CNode capability; say what the grant right on an endpoint means beside these | **fixed** in change set 42 (spec §6.1.1, `send_at`) |
 | C31-5 | med (found by the author while writing the step rule) | `Delete` of a capability to untyped memory deletes what was made through it (change set 2), so a writer without the read right still takes back, by deleting, what `Revoke` is now refused for. And `Move` out with read and write carries the owner's right out without the owner's right on the CNode capability | **open, sent to the reviewer**. Candidates: deleting or moving out a capability that carries the owner's right needs what `Revoke` and `Own` need |
 
 Step rules added for C31-1 and C31-2; thirteen planted faults found, twelve by the
@@ -1013,3 +1013,42 @@ model goes).
   threads in the worlds of `tests/joined.rs`, so the measure of a revoke's
   steps does not count thread slots yet; the fault step for a thread with no
   space is the capability model's `fault` and is not a step of a core here.
+
+## From the review of change set 41 (417698d..7a4cb11), 2026-12-20
+
+No High.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C41-1 | med | a thread stopped by a committed call could still make a call before its core answered: suspended from core 0, it resumed itself on core 1, and the suspender was told "done" of a thread that could run | **fixed** (change set 42): at kernel entry a core whose thread can no longer run there does not execute the call and stops running it. Test with three such calls; planted fault seen |
+| C41-2 | advice | what needs a record is per-core state read without the lock: root and identifier, TLB, current thread, floating-point owner. Run queues need none | **taken** (spec §5.5). Floating-point owner per core modelled: set at dispatch, kept after a yield, saved by a step of its own; a thread is not dispatched elsewhere before that; a thread destroyed under it is named in the record and held |
+| C41-3 | advice | a second thread before IPC | **done**: two threads in one space in `tests/joined_threads.rs`; a `Revoke` made by a core that runs a thread is that thread's (`revoke_as`), so takeovers and give-ups across cores are in the enumeration (the boot memory revoked in rounds of two) |
+
+Planted faults: thirteen seen. A fourteenth ("two cores run one thread") turned
+out to remove a check that the floating-point rule makes redundant, and the
+check was removed instead.
+
+## Change set 42 (7a4cb11..), 2026-12-20: capabilities in a message
+
+Item 4 of "Before `columen-core`" (C3-4, C6-3, C31-4), the transfer only.
+
+- **Rules** (spec §6.1.1, new): the grant right on the sender's endpoint
+  capability to send capabilities at all; all or nothing, loudly; a capability
+  given away is moved and arrives unmapped; one kept is copied a level down
+  without the owner's right; the unbound ExecGrant passes only from its owner;
+  slots are slot addresses. The spec said "up to 4" in one place and 3 in
+  another: 3.
+- **Decisions to review**: (1) a send that cannot deliver every capability is
+  refused whole, where seL4 delivers what fits and tells the receiver the
+  count; (2) the receiver needs no grant right, it opts in by naming slots;
+  (3) the moved-ExecGrant rule, which is new and closes a way round C5-1;
+  (4) moving a ticket or bound grant unmaps what ran through it.
+- **Model**: `ipc.rs` (`State::send`, `send_at`, `Give`, `MAX_MESSAGE_CAPS`);
+  `KernelCall::Send` in the joined model, where a moved mapped frame capability
+  makes the sender wait for the other cores.
+- **Tests**: `tests/ipc.rs`, 11. Fourteen planted faults, all seen. Gate
+  threshold 187.
+- **Not covered**: endpoint queues, blocking, Reply objects, capabilities in
+  flight while a thread waits (the transfer here is one step with both sides
+  present); badges beyond the one returned; the measure of a revoke's steps
+  with messages in it (item 8); transfer in the exhaustive and random runs.
