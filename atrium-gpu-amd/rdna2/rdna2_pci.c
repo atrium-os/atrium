@@ -34,9 +34,6 @@
 #define MP0_C2PMSG_64		0x80	/* ring mailbox, bit 31 = ready */
 #define MP0_C2PMSG_81		0x91	/* sOS sign of life, non-zero = up */
 /* MP1 13.0.5, the APU SMU (smu_v13_0_5_ppt.c), dwords from segment 0. */
-#define MP1_1305_C2PMSG_2	(0xbee142 + 0xb00000 / 4)	/* message */
-#define MP1_1305_C2PMSG_33	(0xbee261 + 0xb00000 / 4)	/* response */
-#define MP1_1305_C2PMSG_34	(0xbee262 + 0xb00000 / 4)	/* argument */
 /* MMHUB 2.3/2.4 (mmhub_2_3_0_offset.h), segment 1. */
 #define MMHUB23_FB_LOCATION_BASE	0x08ec
 #define MMHUB23_FB_LOCATION_TOP		0x08ed
@@ -44,9 +41,6 @@
 #define GC103_GB_ADDR_CONFIG	0x13de	/* segment 0 */
 #define GC103_CP_ME_CNTL	0x0f56	/* segment 0 */
 #define GC103_CP_MEC_CNTL	0x0f55	/* segment 0 */
-#define GC103_RLC_CNTL		0x4c00	/* segment 1 */
-#define GC103_CP_STAT		0x0f40	/* segment 0 */
-#define GC103_RLC_BOOTLOAD_STATUS 0x4e8d /* segment 1; bit 31 complete */
 
 static MALLOC_DEFINE(M_RDNA2, "atrium_rdna2", "atrium RDNA2 driver");
 
@@ -124,7 +118,7 @@ rdna2_probe(device_t dev)
 }
 
 /* Byte offset in BAR5 of register `reg` (dwords) in segment `seg` of `v`. */
-static bool
+bool
 rdna2_reg(const struct rdna2_ip_ver *v, u_int seg, uint32_t reg,
     uint64_t *byte)
 {
@@ -152,7 +146,7 @@ rdna2_rreg_indirect(struct rdna2_softc *sc, uint64_t byte)
  * Any register by byte address: direct inside BAR5, else indirect when the
  * pair is trusted. Returns false (and logs) when it cannot be reached.
  */
-static bool
+bool
 rdna2_read_any(struct rdna2_softc *sc, uint64_t byte, uint32_t *v)
 {
 	if (byte + 4 <= rman_get_size(sc->regs)) {
@@ -172,6 +166,28 @@ rdna2_read_any(struct rdna2_softc *sc, uint64_t byte, uint32_t *v)
  * NBIO's indirect pair, checked: RCC_CONFIG_MEMSIZE read both ways must
  * agree before any register past BAR5 is read through it.
  */
+/* Write counterpart of rdna2_read_any. */
+bool
+rdna2_write_any(struct rdna2_softc *sc, uint64_t byte, uint32_t v)
+{
+	if (byte + 4 <= rman_get_size(sc->regs)) {
+		rdna2_wreg(sc, (bus_size_t)byte, v);
+		return (true);
+	}
+	if (!sc->indirect_ok || byte > UINT32_MAX - 4) {
+		device_printf(sc->dev, "register %#jx unreachable\n",
+		    (uintmax_t)byte);
+		return (false);
+	}
+	mtx_lock(&sc->ind_mtx);
+	rdna2_wreg(sc, sc->pcie_index, (uint32_t)byte);
+	(void)rdna2_rreg(sc, sc->pcie_index);
+	rdna2_wreg(sc, sc->pcie_data, v);
+	(void)rdna2_rreg(sc, sc->pcie_data);	/* post the data write */
+	mtx_unlock(&sc->ind_mtx);
+	return (true);
+}
+
 static void
 rdna2_indirect_init(struct rdna2_softc *sc)
 {
@@ -268,6 +284,9 @@ rdna2_detach(device_t dev)
 
 	if (sc->regs != NULL)
 		rdna2_psp_stop(sc);
+	/* Leave GFX as the platform had it, so bring-up can run again. */
+	if (sc->regs != NULL && sc->gfx_loaded)
+		(void)rdna2_gfx_reset(sc, "detach");
 	if (sc->regs != NULL)
 		bus_release_resource(dev, SYS_RES_MEMORY, sc->regs_rid,
 		    sc->regs);
@@ -324,6 +343,9 @@ rdna2_attach(device_t dev)
 
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.psp", &psp);
 		if (psp) {
+			/* GFX already up (an earlier driver run): reset first. */
+			if (psp >= 3 && rdna2_rlc_running(sc))
+				(void)rdna2_gfx_reset(sc, "attach");
 			err = rdna2_psp_start(sc, psp);
 			device_printf(dev, "stage 1 PSP level %d: %s (%d)\n",
 			    psp, err == 0 ? "done" : "failed", err);

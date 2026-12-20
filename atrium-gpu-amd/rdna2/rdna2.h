@@ -65,7 +65,26 @@ struct rdna2_softc {
 	uint32_t		psp_fence;
 	uint32_t		tmr_size;	/* from LOAD_TOC */
 	bool			tmr_set;	/* SETUP_TMR accepted */
+	bool			gfx_loaded;	/* LOAD_IP_FW reached GFX */
 };
+
+/* SMU 13.0.5 mailbox (MP1 segment 0, dwords; past BAR5, so indirect). */
+#define MP1_1305_C2PMSG_2	(0xbee142 + 0xb00000 / 4)	/* message */
+#define MP1_1305_C2PMSG_33	(0xbee261 + 0xb00000 / 4)	/* response */
+#define MP1_1305_C2PMSG_34	(0xbee262 + 0xb00000 / 4)	/* argument */
+/* GC 10.3 registers this module reads (dwords). */
+#define GC103_RLC_CNTL		0x4c00	/* segment 1 */
+#define GC103_CP_STAT		0x0f40	/* segment 0 */
+#define GC103_RLC_BOOTLOAD_STATUS 0x4e8d /* segment 1; bit 31 complete */
+
+bool	rdna2_reg(const struct rdna2_ip_ver *v, u_int seg, uint32_t reg,
+	    uint64_t *byte);				/* rdna2_pci.c */
+bool	rdna2_read_any(struct rdna2_softc *sc, uint64_t byte, uint32_t *v);
+bool	rdna2_write_any(struct rdna2_softc *sc, uint64_t byte, uint32_t v);
+int	rdna2_smu_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
+	    uint32_t *resp);				/* rdna2_smu.c */
+bool	rdna2_rlc_running(struct rdna2_softc *sc);
+int	rdna2_gfx_reset(struct rdna2_softc *sc, const char *why);
 
 int	rdna2_psp_start(struct rdna2_softc *sc, int level);	/* rdna2_psp.c */
 void	rdna2_psp_stop(struct rdna2_softc *sc);

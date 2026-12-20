@@ -204,5 +204,24 @@ Log: [psp-toc.txt](../igpu-runs/igpu-20261220T181715Z/psp-toc.txt).
 
 Log: [psp-load-fw.txt](../igpu-runs/igpu-20261220T184015Z/psp-load-fw.txt).
 
-Next: SMU mode-2 reset on detach (and before bring-up when RLC is already
-running), so the cycle repeats; then stage 2, GMC (GART, VMID 0) and IH.
+### Mode-2 reset: bring-up repeats (2026-12-20)
+
+`rdna2/rdna2_smu.c` speaks the SMU 13.0.5 mailbox through NBIO's indirect
+pair (`C2PMSG_2` message, `_34` argument, `_33` response; wait for the last
+answer, clear, argument, message, wait; each wait bounded at 3 s) and sends
+`GfxDeviceDriverReset` (10) with `MODE2_RESET` (2). The reset runs on
+detach after the TMR and ring are gone, whenever `LOAD_IP_FW` reached GFX,
+and on attach at level ≥ 3 if `RLC_CNTL` is already set. It succeeds only
+if `RLC_CNTL` reads 0 afterwards.
+
+On the iGPU: the fresh guest found `RLC_CNTL` = 1 left over from the
+previous guest (**VFIO's handover between guests does not reset GFX**), so
+the attach-time reset fired (positive control: response 1, then
+`RLC_CNTL` 0 and bootload status 0). Then three full level-4 cycles in one
+guest: each loaded all 12 images, `AUTOLOAD_RLC` status 0, RLC running,
+and the detach reset returned it to 0. The PSP takes a fresh ring and TMR
+after each reset.
+Log: [mode2-reset.txt](../igpu-runs/igpu-20261220T184616Z/mode2-reset.txt).
+
+Next: stage 2, GMC (GART for VMID 0 in the carve-out, the GC hub) and IH,
+then un-halting the MEC for a first compute queue.

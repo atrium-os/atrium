@@ -473,8 +473,10 @@ rdna2_psp_start(struct rdna2_softc *sc, int level)
 	err = psp_load_toc(sc);
 	if (err == 0 && level >= 2)
 		err = psp_setup_tmr(sc);
-	if (err == 0 && level >= 3)
+	if (err == 0 && level >= 3) {
+		sc->gfx_loaded = true;	/* even a partial load needs a reset */
 		err = psp_load_gfx10(sc);
+	}
 	if (err == 0 && level >= 4)
 		err = psp_autoload_rlc(sc);
 	if (err != 0)
