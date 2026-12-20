@@ -572,3 +572,12 @@ Consequences to weigh in review: `Unmap` no longer returns `Busy` in the joined 
 mapping costs one more round of invalidations; the rule switch `dead_waits` now means
 "stale mappings are named like live ones".
 
+## From the review of change set 27 (7dfbaf1..8d12698), 2026-12-20
+
+Report by message. No High; C26-1 closed.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C27-1 | med | the new rule was only in the middle of §5.5: rule 4, rule 8, the ABI text on `Busy` and the lock model still described a removal that waits and returns `Busy` or `Preempted` | **fixed** in change set 28: rule 4 and rule 8 rewritten; `Error::Busy` text; `cores.rs` does a stale unmap like a live one (own invalidation, never `Again`), enumerated over the whole graph as before; ABI test `the_spec_never_has_a_removing_call_return_busy` pins the wording |
+| C27-2 | low | a cell can make a manager pay one invalidation round per few stale mappings | **accepted**, linear in what the cell holds; noted in §5.5 to size the batch and measure at M3 |
+

@@ -187,8 +187,12 @@ pub struct Policy {
     /// A deleted table's memory is reused only when every core has
     /// answered.
     pub reuse_waits: bool,
-    /// `unmap` of a mapping whose table was deleted waits for that
-    /// table's invalidation before the mapping stops counting.
+    /// `unmap` of a mapping whose table was deleted, while that table's
+    /// invalidation is unanswered, is done like the unmap of a live
+    /// mapping: its own invalidation, and the mapping counts until that
+    /// is answered. The call is never told to come back later (an earlier
+    /// rule did that, and let the owner of the address space decide when
+    /// the unmap finished: review findings C25-1 and C26-1).
     pub stale_unmap_waits: bool,
 }
 
@@ -853,22 +857,26 @@ impl<const C: usize, const S: usize, const F: usize> Machine<C, S, F> {
             }
             Call::Unmap { .. } if self.is_stale(space, frame) => {
                 // The table the record names is gone: there is no entry
-                // to clear and nothing of its own to invalidate. But a
-                // core may still hold the translation until it has
-                // answered the table's invalidation, and until then the
-                // mapping has to count.
+                // to clear. But a core may still hold the translation
+                // until it has answered the table's invalidation. The
+                // record goes now all the same, and this call leaves an
+                // invalidation of its own for the mapping, which counts
+                // until every core has answered that one.
                 let of_table = move |p: &Pending<C, F>| p.table && p.space == space;
-                if self.policy.stale_unmap_waits && pending(self, &of_table) {
-                    return self.again(core, call, of_table);
-                }
-                // Only the record goes, and with it the frame's count.
+                let reachable = self.policy.stale_unmap_waits && pending(self, &of_table);
                 let cleared = (|| {
-                    *self.table.get_mut(space)?.get_mut(frame)? = None;
                     *self.stale.get_mut(space)?.get_mut(frame)? = false;
-                    Some(())
+                    self.table.get_mut(space)?.get_mut(frame)?.take()
                 })();
-                cleared.ok_or(StepError::Internal)?;
-                self.leave(core, Outcome::Done)
+                let access = cleared.ok_or(StepError::Internal)?;
+                if !reachable {
+                    return self.leave(core, Outcome::Done);
+                }
+                let own = self.cores.get_mut(core).ok_or(StepError::Internal)?;
+                *own.tlb.get_mut(frame).ok_or(StepError::Internal)? = None;
+                let mut removed = [None; F];
+                *removed.get_mut(frame).ok_or(StepError::Internal)? = Some(access);
+                self.post(core, space, removed, false)
             }
             Call::Unmap { .. } => {
                 let mut which = [false; F];

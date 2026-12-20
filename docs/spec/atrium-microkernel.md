@@ -789,7 +789,7 @@ interleaving of two and three cores:
    two cells taking turns at mapping and unmapping could keep the caller's core going
    round in the kernel, interrupts masked, away from its timer and its other threads
    (review finding C12-1). A call thus costs its core at most seven steps of its own.
-   An owner who keeps losing to writers ends the conflict by revoking them. `Unmap` can return `Busy` too, in one case: the mapping was beneath a table that has just been deleted (rule 8).
+   An owner who keeps losing to writers ends the conflict by revoking them. Only `Seal`, `Map` and `MapTable` are ever answered `Busy` because of a record; a call that takes something away never is (rule 8).
 5. **`Unmap` returns when the mapping is gone everywhere.** The caller waits, without
    the lock, until every core has answered. After it returns nothing can reach the
    frame through that mapping; revocation by the memory manager relies on this.
@@ -839,20 +839,24 @@ interleaving of two and three cores:
    forgotten.** A record for a table, or for a whole address space that is destroyed
    (rule 7), removes translations of frames it does not list. A later `Frame.Unmap`
    of such a frame, or the deletion of its capability, finds the entry already out
-   of reach and has nothing of its own to invalidate; if it let go of the frame's
-   count at once, `Seal` could succeed while a core still writes the frame through
-   a translation the request has not reached (review finding C20-1). So **such a
-   removal waits for the record of its table or address space**, as the calls of
-   rule 4 wait (once in the kernel, then `Busy`), and only then clears its own
-   record and lowers the count. Nothing else waits for these records. A first
-   version of this rule made `Seal` and `Map` of every frame in every address space
-   wait for them, which let one cell delay all others by deleting and remaking its
-   tables in a loop (review finding C21-1). Now the only calls that can meet such a
-   record are removals of mappings in the address space whose table went, made by
-   parties that chose to map there, and each record costs the cell that caused it a
-   full round of requests that it waits for itself.
+   of reach; if it let go of the frame's count at once and did nothing else, `Seal`
+   could succeed while a core still writes the frame through a translation the
+   request has not reached (review finding C20-1). So **such a removal is done like
+   the removal of a live mapping**: while the record of its table or address space
+   is unanswered, the remover clears its own record at once, leaves an invalidation
+   of its own that names the mapping, and waits for that; the mapping counts, and
+   the frame's memory stays, until every core has answered it. It is not told to
+   come back when the table's record has been answered. Two earlier versions of
+   this rule were wrong in ways worth keeping in mind. The first made `Seal` and
+   `Map` of every frame in every address space wait for table records, which let
+   one cell delay all others by deleting and remaking its tables in a loop (review
+   finding C21-1). The second made the removal itself wait and return a retryable
+   error, which let the owner of the address space decide whether the removal ever
+   finished (review findings C25-1 and C26-1). Now nothing waits for a table's
+   record except `MapTable` of that same table, and each record costs the cell that
+   caused it a full round of requests that it waits for itself.
 
-   Every way of letting go of such a mapping waits like this, not only `Frame.Unmap`:
+   Every way of letting go of such a mapping follows this, not only `Frame.Unmap`:
    - deleting the frame's capability, also as a step of destroying a CNode and when
      an untyped capability takes with it what was made through it (§3.3);
    - a `Revoke` above the frame's capability;
@@ -861,13 +865,16 @@ interleaving of two and three cores:
      its tables, which wait for the IOMMU's answer, since writable device mappings
      are a count too.
 
-   `Frame.Unmap` and `DMADomain.Unmap` return `Busy` when they have waited once.
-   **Deletion and revocation never do, because they cannot be refused**: they
-   return `Preempted` with their progress kept, and the same call made again goes
-   on from there (§3.3). And a frame's memory is given back only when its counts are
-   zero, counting mappings in this state, and no record names it or the table it
-   was under. The model has the rule for `Unmap`; the others are checks of the join
-   (review of change set 22).
+   **None of these is ever refused or put off because of a record.** Removing the
+   mappings is work done at once; what a long deletion or revocation reports with
+   `Preempted` is that its step budget, or the number of mappings one record can
+   name, ran out with its progress kept (§3.3). And a frame's memory is given back
+   only when its counts are zero, counting mappings in this state, and no record
+   names it or the table it was under. A cell can make a manager pay one round of
+   invalidations for every few mappings it left in this state; that is linear in
+   what the cell already holds, the batch a record names should be sized with it in
+   mind, and it is to be measured at M3. Both models have the rule (`cores.rs` for
+   `Unmap`, `joined.rs` for every removing call).
 
    In the model (`cores.rs`) each address space has one table below its root, each
    core remembers whether it has walked it, and four calls delete the table as it

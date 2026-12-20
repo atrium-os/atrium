@@ -571,3 +571,38 @@ fn a_batch_entry_is_two_words_and_decodes_strictly() {
     assert!(BatchEntry::from_raw([no_grant, 0x4000 | 1]).is_some());
     assert_eq!(MAX_BATCH_ENTRIES, 119);
 }
+
+/// Kernel spec §5.5, review findings C25-1 and C26-1: a call that takes
+/// something away is never answered "busy". Three versions of the rule
+/// said otherwise, so the wording is pinned: no sentence of §5.5 has a
+/// removing call returning `Busy`, and the rule itself is there.
+#[test]
+fn the_spec_never_has_a_removing_call_return_busy() {
+    let spec = spec();
+    let text = section(&spec, "### 5.5 ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(text.contains("Only `Seal`, `Map` and `MapTable` are ever"));
+    assert!(text.contains("None of these is ever refused or put off because of a record."));
+    let removing = [
+        "Unmap`",
+        "`Delete`",
+        "`Revoke`",
+        "Deletion",
+        "deletion",
+        "revocation",
+    ];
+    for sentence in text.split(". ") {
+        let Some(at) = removing.iter().filter_map(|r| sentence.find(r)).min() else {
+            continue;
+        };
+        let rest = &sentence[at..];
+        for verb in ["return `Busy`", "returns `Busy`", "returned `Busy`"] {
+            assert!(
+                !rest.contains(verb),
+                "§5.5 has a removing call return Busy: {sentence}"
+            );
+        }
+    }
+}

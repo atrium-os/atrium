@@ -621,9 +621,10 @@ fn what_each_table_rule_is_needed_for() {
 
 /// Review finding C20-1, step by step. Core 1 holds a writable
 /// translation under the table. Core 0 deletes the table. Core 2 unmaps
-/// the frame, which has nothing left of its own to invalidate: the unmap
-/// waits for core 1 to answer the table's invalidation, and until it is
-/// done the frame cannot be sealed.
+/// the frame. The unmap is done at once and waits for its own
+/// invalidation like the unmap of a live mapping, and until core 1 has
+/// answered the frame cannot be sealed. It is never told to come back
+/// later (review findings C25-1 and C26-1).
 #[test]
 fn unmap_waits_for_a_deleted_table_to_be_forgotten() {
     type M = Machine<3, 1, 1>;
@@ -650,21 +651,25 @@ fn unmap_waits_for_a_deleted_table_to_be_forgotten() {
     assert_eq!(m.table_of(0), Some(Table::Deleted));
     // The record of the mapping is still there and still counts.
     assert_eq!(m.mapped(0, 0), Some(write));
-    assert_eq!(call(&mut m, 2, Call::Unmap { frame: 0 }), Outcome::Again);
-    assert_eq!(m.mapped(0, 0), Some(write));
+    // The unmap is not put off: the record goes now, and the call
+    // leaves an invalidation of its own and waits for that.
+    assert_eq!(call(&mut m, 2, Call::Unmap { frame: 0 }), Outcome::Waiting);
+    assert_eq!(m.mapped(0, 0), None);
     // Core 1 still writes, and the kernel knows.
     assert_eq!(m.step(touch), Ok(Outcome::Allowed));
     assert!(!m.reusable(0));
     m.check().unwrap();
+    // The waiting cores answer each other, and core 2 still waits for
+    // core 1.
     m.step(Step::Poll { core: 2 }).unwrap();
+    m.step(Step::Poll { core: 0 }).unwrap();
     assert!(m.step(Step::Resume { core: 2 }).is_err());
+    m.check().unwrap();
     m.step(Step::Interrupt { core: 1 }).unwrap();
     assert!(!m.walks(1));
     assert_eq!(m.step(touch), Ok(Outcome::Fault));
     m.step(Step::Resume { core: 2 }).unwrap();
-    m.step(Step::Acquire { core: 2 }).unwrap();
-    assert_eq!(m.step(Step::Run { core: 2 }), Ok(Outcome::Done));
-    assert_eq!(m.mapped(0, 0), None);
+    assert_eq!(m.step(Step::Resume { core: 2 }), Ok(Outcome::Done));
     assert_eq!(call(&mut m, 2, Call::Seal { frame: 0 }), Outcome::Done);
     assert!(m.is_sealed(0));
     m.step(Step::Resume { core: 0 }).unwrap();
@@ -712,10 +717,10 @@ fn another_address_space_never_waits_for_a_table() {
     assert_eq!(m.awaited(0), 2);
     m.check().unwrap();
     // The frame beneath the deleted table is another matter: its mapping
-    // counts until it is unmapped, and that waits for the table.
+    // counts until it is unmapped, and the unmap waits like any other.
     assert_eq!(
         call(&mut m, 1, Call::Seal { frame: 0 }),
         Outcome::Refused(Refusal::Conflict)
     );
-    assert_eq!(call(&mut m, 2, Call::Unmap { frame: 0 }), Outcome::Again);
+    assert_eq!(call(&mut m, 2, Call::Unmap { frame: 0 }), Outcome::Waiting);
 }

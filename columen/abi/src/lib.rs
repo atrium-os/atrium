@@ -510,11 +510,12 @@ numbered! {
         /// again at once: it is back in user mode, where it can be
         /// preempted. From `Seal` or `Map`, getting this repeatedly means
         /// some party that is allowed to write (or run) the frame keeps
-        /// doing so; the owner's remedy is to revoke it. From `Unmap` it
-        /// means the mapping was beneath a page table that was just
-        /// deleted and some core has yet to forget that table; it ends
-        /// by itself, and whoever keeps deleting tables there is the
-        /// holder of that address space.
+        /// doing so; the owner's remedy is to revoke it. From `MapTable`
+        /// it means the table was just taken out somewhere and some core
+        /// has yet to forget it. From `Retype` it means the memory is
+        /// held by frames or tables that are about to be free. A call
+        /// that takes something away (`Unmap`, `Delete`, `Revoke`) never
+        /// returns this: it does its work and waits.
         Busy = 16, "Busy";
         /// The step budget of a long operation ran out. Progress is
         /// recorded; make the same call again to continue.
