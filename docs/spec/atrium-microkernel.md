@@ -940,6 +940,17 @@ subject. The rules above become rules about real operations:
   its frame held.
 - **The IOMMU is a party.** A record that names a device mapping or a destroyed
   DMA domain also waits for the IOMMU to complete its invalidation.
+- **A destroyed address space or DMA domain is held as well.** Its root table is
+  part of the object, and a core that has not answered may still be walking from
+  it (the IOMMU, for a domain). The object stays, with no capability and its table
+  taken out, until the record is retired. Without this the root's memory could be
+  made into a frame while a core's translation register still points at it.
+- **Memory comes back only through objects that are let go of.** An untyped
+  object's watermark is reset when its last object is released, and a held frame,
+  table, address space or domain is not released. So the reset of rule 4 needs no
+  wait of its own: there is nothing to reset to while a record names anything made
+  from that memory, and a `Retype` that finds the memory taken only by held
+  objects is told `Busy`.
 - **Rule 8 on the real operations.** A table that leaves its place, by
   `PageTable.Unmap`, with its last capability, or with its address space, is one
   record for the whole address space, empty or not. The table object is held like a
@@ -968,7 +979,9 @@ or the IOMMU holds is a live mapping or named by a record still waiting for that
 party; nobody holds a translation to a frame object that no longer exists; no
 sealed frame is writable through a translation; no frame is writable in one place
 and executable in another; each frame is held exactly once for each record entry
-that names it, and each table once for each record that took it out; a table
+that names it, each table once for each record that took it out, and each address
+space or DMA domain once for each record that names it; no party holds a
+translation or a table pointer of an address space whose object is gone; a table
 pointer a core or the IOMMU remembers leads to a table object that still exists,
 and that table is installed where the pointer says, or is installed nowhere and a
 record still waiting for that party says so. A mapping is told from another by the capability it was made
@@ -977,7 +990,7 @@ and the IOMMU is enumerated from two prepared worlds (a shared writable frame; a
 sealed frame that is run, with a frame a device writes), six in the long run, with
 `Delete` and `Revoke` at the smallest budget as well as a full one; three cores run
 long random sequences. A removing call that waits always leaves fewer capabilities
-than it found, so it cannot be made to go round. With any one of the seven rules off,
+than it found, so it cannot be made to go round. With any one of the eight rules off,
 a step-by-step test of that rule and the enumeration find the failure. Not in the
 join yet: addresses as such (so one table per address space, and no levels), and
 the remaining points of the list at the end of the findings register.
@@ -986,8 +999,7 @@ Not covered yet, and open: telling only the cores that can hold the translation
 instead of all of them (an optimisation with its own argument, by address-space
 activity masks, which must also count translations loaded while a core is in the
 kernel and speculatively); the batching of rule 7 inside `Revoke` and CNode deletion, which belongs to the join
-with the capability model; the reset of an untyped
-object's watermark, which must wait like `Seal` and is not in either model yet; a
+with the capability model; a
 frame mapped twice in one address space (records must
 then be told apart by mapping, not by page, when this is joined with the capability
 model); address-space switches and tagged TLBs; IOMMU invalidation, which

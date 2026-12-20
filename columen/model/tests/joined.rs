@@ -572,6 +572,38 @@ fn a_deleted_table_keeps_its_memory_until_every_core_has_forgotten_it() {
     assert!(m.holds(1, f, Access::Write));
 }
 
+/// The root table of an address space is part of its object. A core
+/// that has not answered the destruction may still be walking from it,
+/// so the object stays, with no capability, until every core has: its
+/// memory is not made into something a cell could fill with entries of
+/// its own choosing.
+#[test]
+fn a_destroyed_address_space_keeps_its_memory_until_every_core_has_answered() {
+    let mut m = loaded::<3>(JoinRules::SPEC);
+    let space = m.caps().cap(root(SPACE)).unwrap().unwrap().obj;
+    assert_eq!(call(&mut m, 0, delete(SPACE)), JoinOutcome::Waiting);
+    assert!(!m.caps().holds(root(SPACE)));
+    assert_eq!(m.caps().object_kind(space), Some(Kind::AddressSpace));
+    m.check().unwrap();
+    // Nothing can be done with it: no capability names it, and its table
+    // is out.
+    assert_eq!(m.caps().table_of(space), None);
+    m.step(JoinStep::Serve { core: 2 }).unwrap();
+    assert_eq!(m.caps().object_kind(space), Some(Kind::AddressSpace));
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    assert_eq!(m.caps().object_kind(space), None);
+    m.check().unwrap();
+
+    let mut m = loaded::<3>(JoinRules {
+        hold_spaces: false,
+        ..JoinRules::SPEC
+    });
+    assert_eq!(call(&mut m, 0, delete(SPACE)), JoinOutcome::Waiting);
+    assert_eq!(m.caps().object_kind(space), None);
+    assert_eq!(m.check(), Err(JoinBroken::FreedSpace));
+}
+
 /// Review finding C25-1 (probe p20) and what followed from it. A call
 /// that takes a frame back is never told to come back later: not while
 /// the record of the table its mapping was under is unanswered, and not
@@ -1215,6 +1247,10 @@ fn each_rule_off_is_found_by_the_enumeration() {
         },
         JoinRules {
             hold_tables: false,
+            ..JoinRules::SPEC
+        },
+        JoinRules {
+            hold_spaces: false,
             ..JoinRules::SPEC
         },
     ];

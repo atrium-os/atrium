@@ -282,11 +282,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
-    /// An invalidation record now names the frame or page table: keep the
-    /// object, and its memory, until the record is retired.
+    /// An invalidation record now names the frame, the page table, or
+    /// the address space or DMA domain (whose root table is part of the
+    /// object): keep the object, and its memory, until the record is
+    /// retired.
     pub(crate) fn hold(&mut self, frame: ObjId) -> Result<(), Error> {
         let o = self.obj_mut(frame)?;
-        if !matches!(o.kind, Some(Kind::Frame | Kind::PageTable)) {
+        if !matches!(
+            o.kind,
+            Some(Kind::Frame | Kind::PageTable | Kind::AddressSpace | Kind::DmaDomain)
+        ) {
             return Err(Error::Internal);
         }
         o.held = o.held.checked_add(1).ok_or(Error::Internal)?;

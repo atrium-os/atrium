@@ -33,6 +33,11 @@
 //!   never told to come back later.
 //! - **The IOMMU is a party.** A record that names a device mapping, or
 //!   a destroyed DMA domain, also waits for the IOMMU to answer.
+//! - **A destroyed address space is held too.** Its root table is part
+//!   of the object, and a core that has not answered may still be
+//!   walking from it; a DMA domain likewise for the IOMMU. The object,
+//!   with no capability left, stays until the record is retired, so its
+//!   memory is not made into something a cell can write.
 //! - **A pointer to a page table is a translation too** (§5.5 rule 8).
 //!   Each core, and the IOMMU, remembers the table it last walked
 //!   through. Taking a table out of its address space, by
@@ -241,6 +246,9 @@ pub struct JoinRules {
     /// A page table that was taken out is held, and installed nowhere,
     /// until the record is retired.
     pub hold_tables: bool,
+    /// An address space or DMA domain named by a record is held until
+    /// the record is retired: its root table is part of the object.
+    pub hold_spaces: bool,
 }
 
 impl JoinRules {
@@ -253,6 +261,7 @@ impl JoinRules {
         iommu_answers: true,
         table_shoot_down: true,
         hold_tables: true,
+        hold_spaces: true,
     };
 }
 
@@ -267,6 +276,10 @@ pub enum JoinBroken {
     /// A core holds a translation to a frame object that no longer
     /// exists: its memory may be anything now.
     FreedFrame,
+    /// A core or the IOMMU holds a translation, or remembers a table
+    /// pointer, of an address space or DMA domain whose object no longer
+    /// exists: the root it walks from may be anything now.
+    FreedSpace,
     /// A core remembers a pointer to a page table that no longer exists:
     /// it would walk whatever the memory holds now.
     FreedTable,
@@ -668,6 +681,17 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                         .let_go(ObjId(id))
                         .map_err(|_| JoinError::Internal)?;
                 }
+                let named = record
+                    .spaces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.is_some());
+                for (id, _) in named.filter(|_| self.rules.hold_spaces) {
+                    let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
+                    self.caps
+                        .let_go(ObjId(id))
+                        .map_err(|_| JoinError::Internal)?;
+                }
                 Ok(match record.then {
                     Progress::Done => JoinOutcome::Done,
                     Progress::Preempted => JoinOutcome::Preempted,
@@ -871,6 +895,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
             self.caps.hold(ObjId(id)).map_err(|_| JoinError::Internal)?;
         }
+        let named = spaces.iter().enumerate().filter(|(_, s)| s.is_some());
+        for (id, _) in named.filter(|_| self.rules.hold_spaces) {
+            let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
+            self.caps.hold(ObjId(id)).map_err(|_| JoinError::Internal)?;
+        }
         // The same call again, on the real state, now that they are held.
         let again = Self::apply(&mut self.caps, call).map_err(|_| JoinError::Internal)?;
         if again != progress {
@@ -932,12 +961,21 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         out
     }
 
+    /// Whether the translation's address space has been destroyed: no
+    /// capability names it, though the object may still be held.
     fn space_gone(&self, t: &Translation) -> bool {
         !self
             .caps
             .objs
             .get(usize::from(t.space.0))
-            .is_some_and(|o| o.kind.is_some() && o.born == t.space_born)
+            .is_some_and(|o| o.kind.is_some() && o.born == t.space_born && o.caps != 0)
+    }
+
+    /// Whether the object of an address space or DMA domain still exists.
+    fn space_there(&self, space: ObjId, born: u64) -> bool {
+        self.caps.objs.get(usize::from(space.0)).is_some_and(|o| {
+            matches!(o.kind, Some(Kind::AddressSpace | Kind::DmaDomain)) && o.born == born
+        })
     }
 
     /// Whether the call is a `Retype` from untyped memory in which a held
@@ -1035,7 +1073,16 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .flatten()
                 .filter(|r| self.rules.hold_tables && r.tables.get(id).is_some_and(Option::is_some))
                 .count();
-            if usize::try_from(o.held).ok() != frames.checked_add(tables) {
+            let spaces = self
+                .records
+                .iter()
+                .flatten()
+                .filter(|r| self.rules.hold_spaces && r.spaces.get(id).is_some_and(Option::is_some))
+                .count();
+            let expected = frames
+                .checked_add(tables)
+                .and_then(|n| n.checked_add(spaces));
+            if usize::try_from(o.held).ok() != expected {
                 return Err(JoinBroken::Requests);
             }
         }
@@ -1048,6 +1095,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             .chain(core::iter::once((None, &self.iowalk)));
         for (party, walk) in pointers {
             let Some(w) = walk else { continue };
+            if !self.space_there(w.space, w.space_born) {
+                return Err(JoinBroken::FreedSpace);
+            }
             let table = self
                 .caps
                 .objs
@@ -1082,6 +1132,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     frame.is_some_and(|o| o.kind == Some(Kind::Frame) && o.born == t.frame_born);
                 if !alive {
                     return Err(JoinBroken::FreedFrame);
+                }
+                if !self.space_there(t.space, t.space_born) {
+                    return Err(JoinBroken::FreedSpace);
                 }
                 let known = self.records.iter().flatten().any(|r| {
                     r.tells_of(t, self.space_gone(t))

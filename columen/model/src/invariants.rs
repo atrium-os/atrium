@@ -365,7 +365,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 }
                 continue;
             };
-            let holdable = matches!(kind, Kind::Frame | Kind::PageTable);
+            let holdable = matches!(
+                kind,
+                Kind::Frame | Kind::PageTable | Kind::AddressSpace | Kind::DmaDomain
+            );
             let held = holdable && o.held > 0;
             if o.caps == 0 && !o.dying && !held && !(kind == Kind::Untyped && o.children > 0) {
                 return Err(Violation::Unreachable(id));

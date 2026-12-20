@@ -340,7 +340,8 @@ pub(crate) struct Obj {
     pub(crate) children: u32,
     /// Untyped only: bytes handed out, measured from `base`.
     pub(crate) watermark: u64,
-    /// Frame only: invalidation records that name the frame and have not
+    /// Frame, page table, address space and DMA domain: invalidation
+    /// records that name the object and have not
     /// been answered by every core (and the IOMMU). While it is not zero
     /// some party may still reach the frame through a translation the
     /// kernel has taken out of the tables, so the object stays, and its

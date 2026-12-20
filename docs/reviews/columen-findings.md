@@ -581,3 +581,24 @@ Report by message. No High; C26-1 closed.
 | C27-1 | med | the new rule was only in the middle of §5.5: rule 4, rule 8, the ABI text on `Busy` and the lock model still described a removal that waits and returns `Busy` or `Preempted` | **fixed** in change set 28: rule 4 and rule 8 rewritten; `Error::Busy` text; `cores.rs` does a stale unmap like a live one (own invalidation, never `Again`), enumerated over the whole graph as before; ABI test `the_spec_never_has_a_removing_call_return_busy` pins the wording |
 | C27-2 | low | a cell can make a manager pay one invalidation round per few stale mappings | **accepted**, linear in what the cell holds; noted in §5.5 to size the batch and measure at M3 |
 
+## Change set 29 (45af018..), 2026-12-20: destroyed address spaces are held; item 5 of the join list
+
+Not from a review. Reading item 5 (the wait at a reset of an untyped object's
+watermark) against the joined model:
+
+- The reset happens only in `release`, when an untyped object's last object goes,
+  and a held object is not released. So for frames and tables the wait is already
+  there, and `Retype` reads `Busy` meanwhile (C24-1). Nothing to add.
+- But an address space was released the moment its last capability went, with a
+  record still unanswered, and its root table is part of that object. Its memory
+  could then be made into a frame while a core still walked from it. The same for a
+  DMA domain and the IOMMU. **This was a hole of High weight in the joined model**
+  (the invariants looked at frames and tables only). Fixed: a record holds every
+  address space and DMA domain it names (`JoinRules::hold_spaces`); new invariant
+  `FreedSpace`; test `a_destroyed_address_space_keeps_its_memory_until_every_core_has_answered`;
+  the rule off is found by that test and by the enumeration.
+
+Join list now: items 1 to 5 and 9 done within the stated simplifications. Open: 6
+(C16-1, rights on the CNode capability of a two-step slot address), 7 (C15-1, device
+untyped memory), 8 (C18-4), preemption inside a revoke, addresses and table levels.
+
