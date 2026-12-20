@@ -8,8 +8,8 @@
 )]
 
 use columen_model::{
-    Access, Cap, Error, Give, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall, Kind, ObjId,
-    Progress, Reach, Rights, SlotAddr, SlotRef, State, MAX_DEPTH, MAX_MESSAGE_CAPS,
+    Accept, Access, Cap, Error, Give, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall, Kind,
+    Kinds, ObjId, Progress, Reach, Rights, SlotAddr, SlotRef, State, MAX_DEPTH, MAX_MESSAGE_CAPS,
 };
 
 const CN: usize = 16;
@@ -46,6 +46,7 @@ struct World {
     s: S,
     sender: ObjId,
     receiver: ObjId,
+    accept: Accept,
 }
 
 impl World {
@@ -58,7 +59,8 @@ impl World {
     fn send(&mut self, items: &[(u16, Give)], into: &[u16]) -> Result<u64, Error> {
         let items: Vec<_> = items.iter().map(|(i, g)| (self.from(*i), *g)).collect();
         let into: Vec<_> = into.iter().map(|i| self.to(*i)).collect();
-        self.s.send(self.from(VIA), &items, self.to(AT), &into)
+        self.s
+            .send(self.from(VIA), &items, self.to(AT), &into, self.accept)
     }
 }
 
@@ -97,6 +99,7 @@ fn world(via: Rights, at: Rights) -> World {
         s,
         sender,
         receiver,
+        accept: Accept::ANY,
     }
 }
 
@@ -126,18 +129,21 @@ fn sending_needs_write_passing_capabilities_needs_grant_and_receiving_needs_read
     let mut w = granting();
     let (via, at) = (w.from(VIA), w.to(AT));
     assert_eq!(
-        w.s.send(via, &[], w.to(TAKEN), &[]),
+        w.s.send(via, &[], w.to(TAKEN), &[], Accept::ANY),
         Err(Error::BadArgument)
     );
     assert_eq!(
-        w.s.send(w.from(MAPPED), &[], at, &[]),
+        w.s.send(w.from(MAPPED), &[], at, &[], Accept::ANY),
         Err(Error::WrongKind)
     );
     assert_eq!(
-        w.s.send(via, &[], w.from(MAPPED), &[]),
+        w.s.send(via, &[], w.from(MAPPED), &[], Accept::ANY),
         Err(Error::WrongKind)
     );
-    assert_eq!(w.s.send(via, &[], w.to(1), &[]), Err(Error::EmptySlot));
+    assert_eq!(
+        w.s.send(via, &[], w.to(1), &[], Accept::ANY),
+        Err(Error::EmptySlot)
+    );
     assert_eq!(w.send(&[(WEAK, Give::Move)], &[1]), Ok(BADGE));
     w.s.check().unwrap();
 }
@@ -271,6 +277,7 @@ fn a_revoke_in_the_way_refuses_the_send() {
             s: w.s.clone(),
             sender: w.sender,
             receiver: w.receiver,
+            accept: w.accept,
         };
         if x.s.revoke(S::BOOT_UNTYPED_SLOT, budget) != Ok(Progress::Preempted) {
             continue;
@@ -320,7 +327,10 @@ fn moving_along_a_chain_costs_no_depth_and_copying_does() {
         assert_eq!(w.send(&[(WEAK, Give::Move)], &[1]), Ok(BADGE));
         let (back, at) = (w.to(5), w.from(5));
         let item = [(w.to(1), Give::Move)];
-        assert_eq!(w.s.send(back, &item, at, &[w.from(WEAK)]), Ok(9));
+        assert_eq!(
+            w.s.send(back, &item, at, &[w.from(WEAK)], Accept::ANY),
+            Ok(9)
+        );
     }
     w.s.check().unwrap();
     // A copy of a copy of a copy.
@@ -334,7 +344,8 @@ fn moving_along_a_chain_costs_no_depth_and_copying_does() {
         let (back, at) = (w.to(5), w.from(5));
         w.s.delete(w.from(WEAK), BIG).unwrap();
         let item = [(w.to(1), Give::Move)];
-        w.s.send(back, &item, at, &[w.from(WEAK)]).unwrap();
+        w.s.send(back, &item, at, &[w.from(WEAK)], Accept::ANY)
+            .unwrap();
         sent += 1;
         assert!(sent <= usize::from(MAX_DEPTH));
     }
@@ -410,7 +421,13 @@ fn through_a_cnode_capability_a_transfer_needs_what_move_copy_and_place_need() {
         let (sender, receiver) = (w.sender, w.receiver);
         let send = |s: &mut S, item: (SlotAddr, Give), into: SlotAddr| {
             let mut next = s.clone();
-            let r = next.send_at(sender, own(VIA), &[item], receiver, own(AT), &[into]);
+            let r = next.send_at(
+                (sender, own(VIA)),
+                &[item],
+                (receiver, own(AT)),
+                &[into],
+                Accept::ANY,
+            );
             if r.is_ok() {
                 next.check().unwrap();
             } else {
@@ -576,4 +593,151 @@ fn giving_away_a_mapped_capability_waits_for_the_other_cores() {
     m.step(JoinStep::Serve { core: 1 }).unwrap();
     assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
     m.check().unwrap();
+}
+
+/// Review finding C42-1: the receiver says what it accepts, and a send
+/// with anything else in it is refused whole.
+#[test]
+fn the_receiver_says_what_it_accepts() {
+    let mut w = granting();
+    let before = w.s.clone();
+    let endpoints = Kinds::NONE.with(Kind::Endpoint);
+    let unowned = Accept {
+        owner: false,
+        ..Accept::ANY
+    };
+    let only = |kinds| Accept {
+        kinds,
+        ..Accept::ANY
+    };
+    // (what the receiver accepts, the item, whether it arrives)
+    let cases = [
+        (Accept::COPIES, (WEAK, Give::Move), false),
+        (Accept::COPIES, (OWNED, Give::Move), false),
+        (Accept::COPIES, (OWNED, Give::Copy(Rights::READ)), true),
+        (Accept::COPIES, (MAPPED, Give::Copy(Rights::READ)), true),
+        // Given away, but not with the owner's right.
+        (unowned, (WEAK, Give::Move), true),
+        (unowned, (OWNED, Give::Move), false),
+        (unowned, (OWNED, Give::Copy(Rights::ALL)), true),
+        // By kind.
+        (only(endpoints), (OWNED, Give::Move), true),
+        (only(endpoints), (MAPPED, Give::Move), false),
+        (only(endpoints), (MAPPED, Give::Copy(Rights::READ)), false),
+        (only(Kinds::NONE), (WEAK, Give::Copy(Rights::READ)), false),
+        (
+            only(Kinds::NONE.with(Kind::Frame)),
+            (MAPPED, Give::Move),
+            true,
+        ),
+        (Accept::ANY, (OWNED, Give::Move), true),
+    ];
+    let mut refused = 0;
+    for (accept, item, arrives) in cases {
+        w.accept = accept;
+        // Something acceptable beside it does not get through alone.
+        w.s = before.clone();
+        let beside = (5, Give::Copy(Rights::READ));
+        w.s.copy(
+            root(if item.0 == MAPPED { FRAME } else { OTHER }),
+            w.from(5),
+            Rights::READ,
+        )
+        .unwrap();
+        let both = w.s.clone();
+        let r = w.send(&[beside, item], &[1, 2]);
+        if arrives {
+            assert_eq!(r, Ok(BADGE), "{accept:?} {item:?}");
+        } else {
+            assert_eq!(r, Err(Error::NotAccepted), "{accept:?} {item:?}");
+            assert_eq!(w.s, both);
+            refused += 1;
+        }
+        w.s = before.clone();
+        let r = w.send(&[item], &[1]);
+        if arrives {
+            assert_eq!(r, Ok(BADGE), "{accept:?} {item:?}");
+            let got = w.s.cap(w.to(1)).unwrap().unwrap();
+            assert!(accept.kinds.contains(got.kind));
+            assert!(accept.owner || !got.rights.contains(Rights::REVOKE));
+            w.s.check().unwrap();
+        } else {
+            assert_eq!(r, Err(Error::NotAccepted), "{accept:?} {item:?}");
+            assert_eq!(w.s, before);
+        }
+    }
+    assert_eq!(refused, 6);
+    // What is accepted is no business of a message without capabilities.
+    w.s = before.clone();
+    w.accept = Accept {
+        kinds: Kinds::NONE,
+        ..Accept::COPIES
+    };
+    assert_eq!(w.send(&[], &[]), Ok(BADGE));
+}
+
+/// Review finding C42-2: with a CNode both sides reach, no slot is named
+/// by both, and every slot received into was empty when the send began.
+#[test]
+fn a_slot_is_named_once_in_a_send() {
+    let mut w = granting();
+    // The receiver has its endpoint capability in the sender's CNode too.
+    let at = w.from(6);
+    w.s.copy(root(ENDPOINT), at, Rights::READ).unwrap();
+    let via = w.from(VIA);
+    let before = w.s.clone();
+    let sender = w.sender;
+    let mv = |i: u16| (slot(sender, i), Give::Move);
+    let any = Accept::ANY;
+    // The slot the first item leaves is not received into, though it is
+    // empty by the time the second item goes.
+    let into = [w.from(7), w.from(WEAK)];
+    assert_eq!(
+        w.s.send(via, &[mv(WEAK), mv(OWNED)], at, &into, any),
+        Err(Error::BadArgument)
+    );
+    assert_eq!(w.s, before);
+    // Named by the receiver beyond what arrives: still named twice.
+    assert_eq!(
+        w.s.send(via, &[mv(WEAK)], at, &into, any),
+        Err(Error::BadArgument)
+    );
+    assert_eq!(w.s, before);
+    // What the first item delivers is not sent on by the second.
+    let into = [w.from(7), w.from(8)];
+    assert_eq!(
+        w.s.send(via, &[mv(WEAK), mv(7)], at, &into, any),
+        Err(Error::BadArgument)
+    );
+    assert_eq!(w.s, before);
+    // A slot that holds something is not received into.
+    assert_eq!(
+        w.s.send(via, &[mv(WEAK)], at, &[w.from(OWNED)], any),
+        Err(Error::OccupiedSlot)
+    );
+    assert_eq!(w.s, before);
+    assert_eq!(
+        w.s.send(via, &[mv(WEAK), mv(OWNED)], at, &into, any),
+        Ok(BADGE)
+    );
+    w.s.check().unwrap();
+}
+
+/// Review finding C42-3: a page table that is installed is not given
+/// away, or the receiver could take the sender's top table out.
+#[test]
+fn an_installed_page_table_is_not_given_away() {
+    let mut w = granting();
+    w.s.copy(root(TABLE), w.from(5), rw()).unwrap();
+    let before = w.s.clone();
+    assert_eq!(w.send(&[(5, Give::Move)], &[1]), Err(Error::AlreadyMapped));
+    assert_eq!(w.s, before);
+    // A copy is the sender's choice: it keeps its own and can revoke.
+    assert_eq!(w.send(&[(5, Give::Copy(rw()))], &[1]), Ok(BADGE));
+    // Taken out, it goes.
+    w.s = before;
+    w.s.unmap(w.from(MAPPED)).unwrap();
+    w.s.unmap_table(w.from(5)).unwrap();
+    assert_eq!(w.send(&[(5, Give::Move)], &[1]), Ok(BADGE));
+    w.s.check().unwrap();
 }

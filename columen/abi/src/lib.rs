@@ -539,9 +539,10 @@ numbered! {
         PeerGone = 22, "PeerGone";
         /// The reply object is already holding a caller, or holds none.
         ReplyUsed = 23, "ReplyUsed";
-        /// The message arrived, but not every capability it carried could
-        /// be placed; the header says how many were.
-        PartialTransfer = 24, "PartialTransfer";
+        /// The receiver does not accept a capability the message carries
+        /// (what it said with its receive, spec §6.1.1). Nothing was
+        /// delivered.
+        NotAccepted = 24, "NotAccepted";
         /// The object lacks something it must be given first (a thread
         /// without an address space, an interrupt without a notification).
         NotConfigured = 25, "NotConfigured";

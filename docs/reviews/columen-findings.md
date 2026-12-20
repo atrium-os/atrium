@@ -1052,3 +1052,26 @@ Item 4 of "Before `columen-core`" (C3-4, C6-3, C31-4), the transfer only.
   flight while a thread waits (the transfer here is one step with both sides
   present); badges beyond the one returned; the measure of a revoke's steps
   with messages in it (item 8); transfer in the exhaustive and random runs.
+
+## From the review of change set 42 (7a4cb11..34fe8e5), 2026-12-20
+
+No High. The reviewer agreed with all-or-nothing, with the receiver needing
+only the read right and its named slots, with the ExecGrant rule and with
+copies never carrying the owner's right, and confirmed every path into a CNode
+under revoke is refused. Fixed in change set 43:
+
+| Id | Severity | Finding | State |
+|---|---|---|---|
+| C42-1 | medium | a receiver had no say in what it was given; a moved untyped capability with the owner's right, or the last capability to a full CNode, leaves the receiver to pay for the sender's teardown when it deletes it | **fixed**: `Accept` (moved or copies only, owner's right, set of kinds) is part of the receive; anything else refuses the whole send with `NotAccepted` (model error, ABI code 24, which replaces the unused `PartialTransfer`). Spec §6.1.1. The encoding in `Recv`'s arguments is open until `Recv` has a layout in `columen-abi` |
+| C42-2 | low | slots were checked for being named twice on each side, not across sides; with a shared CNode a send could fill a slot it had just emptied, or send on what it had just delivered | **fixed**: no slot named by both sides, and every destination is checked empty against the state the send found |
+| C42-3 | low | a moved page table capability stayed installed in the sender's space, so the receiver could take the sender's table out | **fixed**: an installed table is not given away (`AlreadyMapped`); a copy is allowed, as with `copy` |
+
+Also from the review: the kernel must do a send in two passes (check all, then
+commit with steps that cannot fail); now in spec §6.1.1. Tests: three new in
+`tests/ipc.rs` (14), five planted faults seen (`/tmp/cs43/mut.py`). The sixth
+check, "destination empty at the start", is implied by the other rules in the
+model (a planted fault there cannot show); it is kept because the kernel's
+first pass needs it. Gate threshold 190.
+
+For the next change set (queues, Reply objects, capabilities in flight): the
+revoke measure must count capabilities in flight and queued senders.

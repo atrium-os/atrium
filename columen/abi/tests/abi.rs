@@ -253,6 +253,7 @@ fn the_models_errors_have_abi_codes() {
         M::TooDeep => Some(Error::TooDeep),
         M::NotConfigured => Some(Error::NotConfigured),
         M::NotEmpty => Some(Error::NotEmpty),
+        M::NotAccepted => Some(Error::NotAccepted),
         // A limit of the model's object table, not of the kernel.
         M::NoObjects => None,
         // Never returned to anyone: the kernel stops instead.

@@ -1164,7 +1164,24 @@ objects yet).
   too deep, more than three), the send is refused with an error, the message is
   not delivered and nothing has changed on either side. Nothing is dropped
   silently: a sender that believed it had handed something over and had not is a
-  bug that hides.
+  bug that hides. The kernel does this in two passes under the lock: first every
+  item and every destination is checked against the state as the send found it,
+  then the transfer is made by steps that cannot fail. The model gets the same
+  effect by working on a copy.
+- **The receiver says what it accepts**, with its `Recv`, beside the slots:
+  whether it takes capabilities given away at all (otherwise only copies),
+  whether it takes one that carries the owner's right, and which object types. A
+  send carrying anything else is refused whole with `NotAccepted`. The reason is
+  cost, not authority: whoever deletes a capability pays for what goes with it
+  (§3.3), so a server that took whatever its clients chose to give it could be
+  handed a client's teardown to pay for, an untyped capability with everything
+  made from it, or the last capability to a full CNode (review finding C42-1). A
+  server facing clients it does not trust accepts copies only. The encoding of
+  this argument is fixed with the rest of `Recv` (not in `columen-abi` yet).
+- **A slot is named once in a send**, by either side. Where both sides reach one
+  CNode, a slot the sender empties is not one the receiver fills, and nothing
+  delivered by one item is sent on by a later one; every slot received into was
+  empty when the send began (review finding C42-2).
 - **A capability given away is moved.** It keeps its place in the derivation tree
   and all its rights, the owner's right included, and costs no depth (§3.3). It
   arrives with no mapping: a frame capability is unmapped first, and what ran
@@ -1172,7 +1189,11 @@ objects yet).
   a mapping in the sender's address space (review finding C6-3). Among several
   cores that unmapping is a removal like any other (§5.5): the receiver has the
   capability at once and the sender's call returns when every core has answered.
-  A capability with a revoke in progress on it is not moved.
+  A capability with a revoke in progress on it is not moved. A page table that
+  is installed is not moved either (`AlreadyMapped`): its holder takes it out
+  first. Moved as it is, the receiver could unmap or delete it and take the
+  sender's translations apart; a copy is the sender's choice, since it keeps its
+  own capability (review finding C42-3).
 - **A capability the sender keeps is copied**: the receiver gets a child, one
   level down, with the rights the sender chose and never the owner's right. The
   sender can revoke it later if it holds the owner's right itself.

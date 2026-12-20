@@ -297,6 +297,8 @@ pub enum Error {
     /// from the top of its tree. Derivations whose capabilities have since
     /// been deleted still count; `move` does not add one.
     TooDeep,
+    /// The receiver of a message does not accept a capability in it.
+    NotAccepted,
     /// The model found its own state inconsistent. Never returned when the
     /// invariants hold; the proofs exist to show this cannot be reached.
     Internal,

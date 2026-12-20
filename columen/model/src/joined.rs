@@ -75,7 +75,7 @@
 //! say what it runs may load any live mapping; one that runs a thread
 //! reaches that thread's address space only.
 
-use crate::ipc::Give;
+use crate::ipc::{Accept, Give};
 use crate::state::{Access, Error, Kind, Obj, ObjId, Progress, Rights, SlotRef, State};
 
 /// Translations a core can hold.
@@ -731,7 +731,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 } else {
                     Give::Copy(Rights::ALL)
                 };
-                done(caps.send(via, &[(src, give)], at, &[dst]).map(|_| ()))
+                done(
+                    caps.send(via, &[(src, give)], at, &[dst], Accept::ANY)
+                        .map(|_| ()),
+                )
             }
             KernelCall::Suspend { thread } => done(caps.suspend(thread)),
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
