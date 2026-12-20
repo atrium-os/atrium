@@ -74,10 +74,10 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/out.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 248 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 255 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
-    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 248 exist}"
+    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 255 exist}"
 fi
 
 # The safety rules are lints in the workspace manifest; make sure nobody
@@ -88,6 +88,25 @@ if grep -rn --include=Cargo.toml -E 'unsafe_code|workspace *= *false' "$ROOT/col
     bad "a crate overrides the workspace safety lints (allowed only for arch crates, with review)"
 else
     ok "no crate overrides the safety lints"
+fi
+
+# columen-core: the kernel has no memory of its own after boot (kernel
+# spec §3.2; gate list items 5 and 8 in the findings register). No
+# allocator, no static that can be written or that grows, no standard
+# library, no dependency but the ABI crate, and no unsafe code.
+CORE="$ROOT/columen/core"
+BANNED='extern crate (alloc|std)|alloc::|std::|static mut|\bBox<|\bVec<|\bString\b|lazy_static|OnceCell|thread_local|UnsafeCell|\bunsafe\b'
+# The pattern must be able to fire: three lines it has to find.
+planted=$(printf 'static mut POOL: u8 = 0;\nuse alloc::vec::Vec;\nunsafe { x }\n' | grep -cE "$BANNED")
+found=$(grep -rnE --include='*.rs' "$BANNED" "$CORE/src" | grep -vE '^[^:]*:[0-9]+: *//' || true)
+deps=$(sed -n '/^\[dependencies\]/,/^\[/p' "$CORE/Cargo.toml" | grep -cE '^[a-z]' || true)
+if [ "$planted" = 3 ] && [ -z "$found" ] && [ "$deps" = 1 ] \
+    && grep -q '^#!\[no_std\]' "$CORE/src/lib.rs" \
+    && grep -q '^columen-abi' "$CORE/Cargo.toml"; then
+    ok "columen-core: no allocation, no writable statics, no std, no unsafe, one dependency"
+else
+    [ -z "$found" ] || echo "$found"
+    bad "columen-core breaks a rule of the kernel's memory (planted $planted of 3, dependencies $deps)"
 fi
 
 # Proof assumptions are counted against the ledger, so one cannot slip in.

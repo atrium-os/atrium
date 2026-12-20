@@ -174,12 +174,13 @@ impl ObjectType {
     }
 
     /// Whether `Retype` makes one from *device* untyped memory: frames,
-    /// and smaller pieces of device untyped memory, and nothing else. A
-    /// thread or a CNode placed on a device's registers would let the
-    /// kernel's own writes drive the device.
+    /// and nothing else. A thread or a CNode placed on a device's
+    /// registers would let the kernel's own writes drive the device, and
+    /// so would the header of a smaller piece of device untyped memory
+    /// (spec §3.2).
     #[must_use]
     pub const fn from_device_memory(self) -> bool {
-        matches!(self, ObjectType::Untyped | ObjectType::Frame)
+        matches!(self, ObjectType::Frame)
     }
 
     /// Whether `Retype` can make one from untyped memory with no other

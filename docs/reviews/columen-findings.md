@@ -1561,3 +1561,28 @@ exhaustion is the same rule as body space.
 | | spec | the headers a `Retype` writes belong to its zeroing bound | **stated** in §3.3 |
 | | lockstep | the abstraction must check every header's address against its untyped object's header range, bodies and nested ranges | **in the design** (columen-core.md §6), for K1 |
 
+## Step K1, first part (7dafea1..), 2026-12-21: `columen-core` begins
+
+New crate `columen/core`, `no_std`, no `unsafe`, one dependency (`columen-abi`).
+No operations yet; this part is sent early because everything later stands on it.
+
+- `mem.rs`: `Phys` (an aligned address below 2^52), `Fault`, the `Mem` trait
+  (`load`, `store`, `zero`, by word), `ArrayMem` for tests.
+- `layout.rs`: every field position of the 8-word header and the 16-word slot,
+  with compile-time assertions; `Field::set` refuses a value that does not fit.
+- `handle.rs`: `Header` and `SlotAt`. Their inner address is private to the
+  module, so the language itself keeps other modules from making one. Made by
+  `create` (a new header), `from_link` (verified by the self-check word: address,
+  birth stamp, boot key; never 0) and `SlotAt::in_cnode` (a user's index,
+  bounded by the CNode's size, index 0 refused). An emptied slot and a destroyed
+  header are zeroed, so old links stop verifying.
+- Gate: a new check that the crate has no allocator, no writable or growing
+  static, no `std`, no `unsafe` and one dependency, with a positive control for
+  its pattern. 255 tests, 7 of them here.
+- Decided here, for the review: the check word is keyed with boot entropy, since
+  a frame's contents are the user's and an unkeyed check could be forged there;
+  the capability's kind is kept in the slot as well as in the header (as the
+  model does); `allow(dead_code)` for the crate until the operations exist.
+- Also: `ObjectType::from_device_memory` is frames only (K0 left the ABI
+  helper behind).
+

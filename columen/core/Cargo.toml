@@ -1,0 +1,13 @@
+[package]
+name = "columen-core"
+description = "Columen's kernel logic: objects, capabilities and their memory layout, written against a memory trait and with no knowledge of any CPU. Runs on the host under test. No unsafe code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+columen-abi = { path = "../abi" }

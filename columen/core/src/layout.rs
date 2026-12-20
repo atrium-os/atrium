@@ -1,0 +1,166 @@
+//! Where each field of an object's header and of a capability slot is
+//! (design decisions C-D1 and C-D2). Every position is written out here
+//! and nowhere else, with the assertions that the fields fit.
+
+/// Physical addresses have at most this many bits (x86-64 and arm64).
+pub const MAX_PHYS_BITS: u32 = 52;
+
+/// Words in an object's header.
+pub const HEADER_WORDS: u64 = 8;
+/// Bytes in an object's header.
+pub const HEADER_BYTES: u64 = 64;
+/// Words in a capability slot.
+pub const SLOT_WORDS: u64 = 16;
+/// Bytes in a capability slot.
+pub const SLOT_BYTES: u64 = 128;
+/// A slot's size as a power of two.
+pub const SLOT_BITS: u8 = 7;
+
+const _: () = assert!(HEADER_BYTES == 1 << columen_abi::OBJECT_HEADER_BITS);
+const _: () = assert!(HEADER_BYTES == HEADER_WORDS * 8 && SLOT_BYTES == SLOT_WORDS * 8);
+const _: () = assert!(SLOT_BYTES == 1 << SLOT_BITS);
+
+/// A field of a word: `width` bits from bit `lo`.
+#[derive(Clone, Copy)]
+pub(crate) struct Field {
+    lo: u32,
+    width: u32,
+}
+
+impl Field {
+    pub(crate) const fn new(lo: u32, width: u32) -> Field {
+        assert!(width >= 1 && lo.saturating_add(width) <= 64);
+        Field { lo, width }
+    }
+
+    const fn mask(self) -> u64 {
+        match 1u64.checked_shl(self.width) {
+            Some(top) => top.wrapping_sub(1),
+            None => u64::MAX,
+        }
+    }
+
+    /// The field's value in `word`.
+    pub(crate) const fn get(self, word: u64) -> u64 {
+        match word.checked_shr(self.lo) {
+            Some(v) => v & self.mask(),
+            None => 0,
+        }
+    }
+
+    /// `word` with the field set to `value`, or `None` if the value does
+    /// not fit: nothing is ever cut to size.
+    pub(crate) const fn set(self, word: u64, value: u64) -> Option<u64> {
+        if value & !self.mask() != 0 {
+            return None;
+        }
+        match (self.mask().checked_shl(self.lo), value.checked_shl(self.lo)) {
+            (Some(mask), Some(v)) => Some((word & !mask) | v),
+            _ => None,
+        }
+    }
+
+    const fn end(self) -> u32 {
+        self.lo.saturating_add(self.width)
+    }
+}
+
+/// One-bit field.
+pub(crate) const fn flag(bit: u32) -> Field {
+    Field::new(bit, 1)
+}
+
+/// An address in the low bits of a word.
+pub(crate) const ADDRESS: Field = Field::new(0, MAX_PHYS_BITS);
+
+/// The words of a header.
+pub(crate) mod header {
+    use super::{flag, Field, ADDRESS};
+
+    /// Word 0: where the body is, its size as a power of two, the kind.
+    pub(crate) const BODY: u64 = 0;
+    pub(crate) const BODY_BITS: Field = Field::new(52, 6);
+    pub(crate) const KIND: Field = Field::new(58, 6);
+    /// Word 1: the header of the untyped object this one was made from,
+    /// and the flags.
+    pub(crate) const PARENT: u64 = 1;
+    pub(crate) const DEVICE: Field = flag(52);
+    pub(crate) const ZEROED: Field = flag(53);
+    pub(crate) const DYING: Field = flag(54);
+    pub(crate) const PARKED: Field = flag(55);
+    pub(crate) const SEALED: Field = flag(56);
+    /// Word 2: the birth stamp.
+    pub(crate) const BORN: u64 = 2;
+    /// Word 3: capabilities to the object, and holds by records.
+    pub(crate) const COUNTS: u64 = 3;
+    pub(crate) const CAPS: Field = Field::new(0, 32);
+    pub(crate) const HELD: Field = Field::new(32, 32);
+    /// Words 4 to 6: what the kind needs.
+    pub(crate) const KIND_A: u64 = 4;
+    pub(crate) const KIND_B: u64 = 5;
+    pub(crate) const KIND_C: u64 = 6;
+    /// Word 7: the self-check.
+    pub(crate) const CHECK: u64 = 7;
+
+    const _: () = assert!(ADDRESS.end() <= 52 && KIND.end() == 64 && SEALED.end() <= 64);
+    const _: () = assert!(CHECK < super::HEADER_WORDS && HELD.end() == 64);
+}
+
+/// The words of a slot.
+pub(crate) mod slot {
+    use super::{flag, Field, ADDRESS};
+
+    /// Word 0: the object's header, the kind, the rights, two states.
+    /// Zero means the slot is empty: no kind has the number 0.
+    pub(crate) const CAP: u64 = 0;
+    pub(crate) const KIND: Field = Field::new(52, 6);
+    pub(crate) const RIGHTS: Field = Field::new(58, 4);
+    pub(crate) const ZOMBIE: Field = flag(62);
+    pub(crate) const REVOKING: Field = flag(63);
+    /// Word 1: the badge.
+    pub(crate) const BADGE: u64 = 1;
+    /// Words 2 to 5: the derivation tree. `prev` and `next` end at the
+    /// parent, and say so with a flag.
+    pub(crate) const PREV: u64 = 2;
+    pub(crate) const NEXT: u64 = 3;
+    pub(crate) const FIRST_CHILD: u64 = 4;
+    pub(crate) const LAST_CHILD: u64 = 5;
+    pub(crate) const IS_PARENT: Field = flag(63);
+    /// Word 6: how many derivations lie between this capability and a
+    /// boot capability.
+    pub(crate) const DEPTH: u64 = 6;
+    /// Word 7: the capability's own birth stamp.
+    pub(crate) const BORN: u64 = 7;
+    /// Word 8: the mark of a revoke in progress here.
+    pub(crate) const MARK: u64 = 8;
+    /// Words 9 to 12: what the kind needs (a mapping, a ticket, a
+    /// binding). Words 13 and 14 are spare.
+    pub(crate) const KIND_A: u64 = 9;
+    /// Word 15: the self-check.
+    pub(crate) const CHECK: u64 = 15;
+
+    const _: () = assert!(ADDRESS.end() <= 52 && REVOKING.end() == 64 && RIGHTS.end() == 62);
+    const _: () = assert!(CHECK < super::SLOT_WORDS && KIND_A + 4 <= 13);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Field;
+
+    #[test]
+    fn a_field_never_cuts_a_value_and_never_touches_its_neighbours() {
+        let f = Field::new(52, 6);
+        let word = 0xffff_ffff_ffff_ffff;
+        assert_eq!(f.get(word), 63);
+        assert_eq!(f.set(word, 64), None);
+        let w = f.set(word, 5).unwrap_or(0);
+        assert_eq!(f.get(w), 5);
+        assert_eq!(w | (63 << 52), word);
+        let whole = Field::new(0, 64);
+        assert_eq!(whole.set(7, u64::MAX), Some(u64::MAX));
+        assert_eq!(whole.get(9), 9);
+        let top = Field::new(63, 1);
+        assert_eq!(top.set(0, 1), Some(1 << 63));
+        assert_eq!(top.set(0, 2), None);
+    }
+}

@@ -10,5 +10,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-core"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+]
+
+[[package]]
 name = "columen-model"
 version = "0.0.1"

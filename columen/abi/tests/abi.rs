@@ -125,13 +125,13 @@ fn object_types_split_into_made_and_control() {
         assert_eq!(t.retypable(), memory_only, "{t:?}");
         assert!(!(t.is_control() && t.retypable()));
     }
-    // From device memory: frames and smaller device untyped, nothing the
+    // From device memory: frames only (design review D-1), nothing the
     // kernel would write its own state into (review finding C15-1).
     let device: Vec<_> = ObjectType::ALL
         .iter()
         .filter(|t| t.from_device_memory())
         .collect();
-    assert_eq!(device, [&ObjectType::Untyped, &ObjectType::Frame]);
+    assert_eq!(device, [&ObjectType::Frame]);
     assert!(device.iter().all(|t| t.retypable()));
     // Each hardware object has exactly one maker, on a control object.
     // Processor time is not made from memory either: a SchedContext is,
