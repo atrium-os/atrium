@@ -29,6 +29,17 @@
 #define PACKET3(op, n)		((3u << 30) | (((op) & 0xff) << 8) | \
 				    (((n) & 0x3fff) << 16))
 #define PACKET3_WRITE_DATA	0x37
+#define PACKET3_RELEASE_MEM	0x49
+/* gfx_v10_0_ring_emit_fence's cache actions (nvd.h). */
+#define RELEASE_MEM_GCR		((1u << 22) | (1u << 21) | (1u << 13) | \
+				    (1u << 12) | (3u << 25))
+#define CACHE_FLUSH_AND_INV_TS_EVENT 0x14	/* navi10_enum.h */
+#define RELEASE_MEM_DATA32	(1u << 29)
+#define RELEASE_MEM_INT_CONFIRM	(2u << 24)	/* after the write lands */
+#define CP_ME1_PIPE0_INT_CNTL	0x1e25
+#define TIME_STAMP_INT_ENABLE	0x04000000
+#define CP_FENCE		0x100		/* in the data page */
+#define CP_FENCE_SEQ		0x00001234
 #define WRITE_DATA_DST_MEM	(5u << 8)
 #define WR_CONFIRM		(1u << 20)
 
@@ -136,14 +147,15 @@ alloc_page(struct rdna2_softc *sc, u_int i, uint64_t gart)
  * MEC polls the write pointer from memory (CP_PQ_WPTR_POLL_CNTL.EN).
  */
 int
-rdna2_cp_test(struct rdna2_softc *sc)
+rdna2_cp_test(struct rdna2_softc *sc, int level)
 {
 	volatile uint32_t *data;
 	uint32_t *ring, v;
 	bus_size_t g1;
 	uint64_t page;
 	uint32_t st;
-	u_int w = 0;
+	u_int w = 0, irqs0, eops0, ents0;
+	bool fence_ok = true;
 	int i, n, err;
 
 	if (!sc->gmc_on || sc->ip.gc.nbase < 2)
@@ -173,6 +185,21 @@ rdna2_cp_test(struct rdna2_softc *sc)
 			emit_write(ring, &w, CP_HOLE_GART + 0x40, 0xdead0001);
 		emit_write(ring, &w, CP_DATA_GART + 4, 0x600d0003);
 		emit_write(ring, &w, CP_DATA_GART + 8, 0x600d0004);
+	}
+	/*
+	 * Stage 4 (level 3, control run only): a fence, as
+	 * gfx_v10_0_ring_emit_fence writes it, that also raises CP_EOP.
+	 */
+	if (level >= 3 && !fault) {
+		ring[w++] = PACKET3(PACKET3_RELEASE_MEM, 6);
+		ring[w++] = RELEASE_MEM_GCR | CACHE_FLUSH_AND_INV_TS_EVENT |
+		    (5u << 8);
+		ring[w++] = RELEASE_MEM_DATA32 | RELEASE_MEM_INT_CONFIRM;
+		ring[w++] = (uint32_t)(CP_DATA_GART + CP_FENCE);
+		ring[w++] = (uint32_t)((CP_DATA_GART + CP_FENCE) >> 32);
+		ring[w++] = CP_FENCE_SEQ;
+		ring[w++] = 0;
+		ring[w++] = 0;
 	}
 	wmb();
 
@@ -225,6 +252,11 @@ rdna2_cp_test(struct rdna2_softc *sc)
 	gc_w(sc, CP_HQD_ACTIVE, 1);
 	grbm_select(sc, 0, 0, 0);
 
+	/* gfx_v10_0_set_compute_eop_interrupt_state(1, 0, enable). */
+	if (level >= 3)
+		gc_w(sc, CP_ME1_PIPE0_INT_CNTL, gc_r(sc, CP_ME1_PIPE0_INT_CNTL) |
+		    TIME_STAMP_INT_ENABLE);
+
 	/* gfx_v10_0_cp_compute_enable(true). */
 	gc_w(sc, CP_MEC_CNTL, 0);
 	sc->cp_on = true;
@@ -232,6 +264,13 @@ rdna2_cp_test(struct rdna2_softc *sc)
 	mec_report(sc, "MEC un-halted, queue active");
 
 	/* Submit: write pointer (dwords) to the poll address, then poll on. */
+	mtx_lock(&sc->ih_mtx);
+	irqs0 = sc->ih_irqs;
+	eops0 = sc->ih_eops;
+	ents0 = sc->ih_entries;
+	sc->ih_last_client = sc->ih_last_vmid = 0;
+	sc->ih_last_page = 0;
+	mtx_unlock(&sc->ih_mtx);
 	data[CP_WPTR_POLL / 4] = w;
 	wmb();
 	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE);
@@ -244,17 +283,35 @@ rdna2_cp_test(struct rdna2_softc *sc)
 			break;
 		pause("rdna2cp", MAX(1, hz / 1000));
 	}
+	if (level >= 3 && !fault) {
+		/* The fence: by MSI if there is one, else poll the ring. */
+		for (i = 0; i < 100 && sc->ih_eops == eops0; i++) {
+			if (sc->msi)
+				tsleep(__DEVOLATILE(void *, &sc->ih_irqs), 0,
+				    "rdna2fn", MAX(1, hz / 100));
+			else {
+				pause("rdna2fn", MAX(1, hz / 100));
+				(void)rdna2_ih_drain(sc, "fence poll");
+			}
+		}
+		device_printf(sc->dev, "mec: fence %#x (want %#x); CP_EOP "
+		    "entries %u, MSIs %u, %s\n", data[CP_FENCE / 4],
+		    CP_FENCE_SEQ, sc->ih_eops - eops0, sc->ih_irqs - irqs0,
+		    sc->msi ? "MSI" : "polled");
+		fence_ok = data[CP_FENCE / 4] == CP_FENCE_SEQ &&
+		    sc->ih_eops != eops0 && (!sc->msi || sc->ih_irqs != irqs0);
+	}
 	mec_report(sc, "after submit");
 	device_printf(sc->dev, "mec: WRITE_DATA results: %#x %#x %#x (want "
 	    "0xcafe0042 0x600d0003 0x600d0004); rptr report %#x (want %#x)\n",
 	    data[0], data[1], data[2], data[CP_RPTR_WB / 4], w);
 	rdna2_gmc_report(sc, "after the CP test");
-	sc->ih_last_page = 0;
-	n = rdna2_ih_drain(sc, "after the CP test");
+	(void)rdna2_ih_drain(sc, "after the CP test");
+	n = (int)(sc->ih_entries - ents0);	/* by the handler or the poll */
 	st = rdna2_gfxhub_fault(sc, &page);
 	if (!fault)	/* control: every write lands, nothing faults */
 		return (data[0] == 0xcafe0042 && data[1] == 0x600d0003 &&
-		    data[2] == 0x600d0004 && st == 0 && n == 0 ? 0 : EIO);
+		    data[2] == 0x600d0004 && st == 0 && fence_ok ? 0 : EIO);
 	/*
 	 * The fault: the write before it lands; GCVM records a write fault for
 	 * VMID 0 at the hole's page and IH carries it from UTCL2 (client
@@ -290,6 +347,8 @@ rdna2_cp_stop(struct rdna2_softc *sc)
 		gc_w(sc, CP_HQD_DEQUEUE_REQUEST, 0);
 	}
 	grbm_select(sc, 0, 0, 0);
+	gc_w(sc, CP_ME1_PIPE0_INT_CNTL, gc_r(sc, CP_ME1_PIPE0_INT_CNTL) &
+	    ~TIME_STAMP_INT_ENABLE);
 	gc_w(sc, CP_MEC_CNTL, CP_MEC_HALTS);
 	sc->cp_on = false;
 }

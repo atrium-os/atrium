@@ -261,6 +261,25 @@ Log: [mode2-reset.txt](../igpu-runs/igpu-20261220T184616Z/mode2-reset.txt).
   Log: [gmc-ih-fault.txt](../igpu-runs/igpu-20261220T190230Z/gmc-ih-fault.txt).
 
 Stage 3's "done when" holds for VMID 0. Per-process VMIDs (contexts 1-15
-with four-level tables) come with stage 5. Next is stage 4: interrupt-driven
-fences (RELEASE_MEM to the IH, an MSI handler) and the first dispatch of a
-hand-assembled gfx1036 shader on this queue.
+with four-level tables) come with stage 5.
+
+### Stage 4, first half: an interrupt-driven fence (2026-12-20)
+
+`gmc=3` adds a fence to the control run. The iGPU has **MSI-X only** (4
+vectors, table in BAR 5, no MSI capability). The module takes one vector
+(MSI-X, else MSI, else it polls) and sets `IH_RB_CNTL.RPTR_REARM`. Its
+handler drains IH ring 0 under `ih_mtx` and wakes the waiter. The fence
+is `RELEASE_MEM`, written as `gfx_v10_0_ring_emit_fence` writes it
+(`CACHE_FLUSH_AND_INV_TS_EVENT`, GCR GL2/GLM write-back, `DATA_SEL` 32-bit,
+`INT_SEL` 2), with `CP_ME1_PIPE0_INT_CNTL.TIME_STAMP_INT_ENABLE` set while
+the queue runs. On the iGPU, the fence value lands, and one IH entry
+arrives: client `0x14` (GRBM_CP), source `0xb5` (CP_EOP), ring id 4 (ME 1,
+pipe 0, queue 0). The MSI-X handler delivers it, and the waiter sleeps on
+it rather than polling. Six runs in one guest alternated control and fault,
+each followed by a mode-2 reset, and all six passed. In the fault runs the
+UTCL2 entry is now taken by the handler.
+Log: [fence-msi.txt](../igpu-runs/igpu-20261220T192552Z/fence-msi.txt).
+
+Next: the first dispatch of a hand-assembled gfx1036 compute shader on
+this queue (`SET_SH_REG` for `COMPUTE_PGM_*`/`COMPUTE_NUM_THREAD_*`, then
+`DISPATCH_DIRECT`), which completes stage 4.

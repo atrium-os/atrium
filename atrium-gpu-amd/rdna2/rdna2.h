@@ -77,8 +77,17 @@ struct rdna2_softc {
 	uint32_t		ih_rptr;	/* bytes */
 	bool			ih_on;
 	/* The last IH entry rdna2_ih_drain saw. */
-	uint32_t		ih_last_client, ih_last_vmid;
+	uint32_t		ih_last_client, ih_last_vmid, ih_last_src;
 	uint64_t		ih_last_page;
+	struct mtx		ih_mtx;		/* the IH read side */
+	u_int			ih_eops;	/* CP end-of-pipe entries seen */
+	u_int			ih_entries;	/* all entries seen */
+	/* MSI for IH ring 0 (stage 4), if the platform gives one. */
+	struct resource		*irq;
+	int			irq_rid;
+	void			*irq_cookie;
+	bool			msi;
+	volatile u_int		ih_irqs;
 	bool			busmaster;
 	/* The stage 3 CP check (rdna2_cp.c). */
 	void			*cp_page[4];	/* ring, data, EOP, MQD */
@@ -110,7 +119,7 @@ int	rdna2_gart_flush(struct rdna2_softc *sc);
 uint32_t rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page);
 void	rdna2_gmc_report(struct rdna2_softc *sc, const char *when);
 int	rdna2_ih_drain(struct rdna2_softc *sc, const char *when);
-int	rdna2_cp_test(struct rdna2_softc *sc);		/* rdna2_cp.c */
+int	rdna2_cp_test(struct rdna2_softc *sc, int level);		/* rdna2_cp.c */
 void	rdna2_cp_stop(struct rdna2_softc *sc);
 void	rdna2_cp_free(struct rdna2_softc *sc);
 #define RDNA2_GART_SIZE		(512ull << 20)

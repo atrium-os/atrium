@@ -298,6 +298,8 @@ rdna2_detach(device_t dev)
 	sc->regs = NULL;
 	if (mtx_initialized(&sc->ind_mtx))
 		mtx_destroy(&sc->ind_mtx);
+	if (mtx_initialized(&sc->ih_mtx))
+		mtx_destroy(&sc->ih_mtx);
 	return (0);
 }
 
@@ -308,6 +310,7 @@ rdna2_attach(device_t dev)
 
 	sc->dev = dev;
 	mtx_init(&sc->ind_mtx, "rdna2 indirect", NULL, MTX_DEF);
+	mtx_init(&sc->ih_mtx, "rdna2 ih", NULL, MTX_DEF);
 	sc->regs_rid = PCIR_BAR(5);
 	sc->regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &sc->regs_rid,
 	    RF_ACTIVE);
@@ -368,7 +371,7 @@ rdna2_attach(device_t dev)
 					    "%s (%d)\n", err == 0 ? "done" :
 					    "failed", err);
 					if (err == 0 && gmc >= 2) {
-						err = rdna2_cp_test(sc);
+						err = rdna2_cp_test(sc, gmc);
 						device_printf(dev, "stage 3 CP "
 						    "check: %s (%d)\n", err ==
 						    0 ? "passed" : "FAILED",

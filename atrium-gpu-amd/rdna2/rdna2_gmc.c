@@ -22,8 +22,8 @@
  *
  * The IH ring is in system memory by bus address (amdgpu's use_bus_addr
  * for IH 5.x, MC_SPACE 1), so the driver enables bus mastering while the
- * ring is up. Interrupts are not wired to a handler yet: rdna2_ih_drain
- * polls the ring and prints each entry.
+ * ring is up. With an MSI (stage 4) the handler drains the ring; without
+ * one, rdna2_ih_drain is called to poll it. Either way it prints each entry.
  */
 #include "rdna2.h"
 
@@ -409,6 +409,7 @@ rdna2_gart_map(struct rdna2_softc *sc, uint64_t gart, vm_paddr_t pa)
 #define IH_WPTR_OVERFLOW_ENABLE	0x00010000
 #define IH_ENABLE_INTR		0x00020000
 #define IH_MC_SNOOP		0x00100000
+#define IH_RPTR_REARM		0x00200000
 #define IH_MC_SPACE_BUS		(1u << 28)
 #define IH_WPTR_OVERFLOW_CLEAR	0x80000000
 #define IH_WPTR_OFFSET_MASK	0x0003fffc
@@ -463,7 +464,7 @@ ih_start(struct rdna2_softc *sc)
 	cntl = IH_MC_SPACE_BUS | IH_WPTR_OVERFLOW_CLEAR |
 	    IH_WPTR_OVERFLOW_ENABLE |
 	    ((uint32_t)(ffs(RDNA2_IH_SIZE / 4) - 1) << IH_RB_SIZE_SHIFT) |
-	    IH_WPTR_WRITEBACK | IH_MC_SNOOP;
+	    IH_WPTR_WRITEBACK | IH_MC_SNOOP | (sc->msi ? IH_RPTR_REARM : 0);
 	rdna2_wreg(sc, b + IH_RB_CNTL * 4, cntl);
 	rdna2_wreg(sc, b + IH_RB_WPTR_ADDR_LO * 4, (uint32_t)wptr_pa);
 	rdna2_wreg(sc, b + IH_RB_WPTR_ADDR_HI * 4,
@@ -516,6 +517,7 @@ rdna2_ih_drain(struct rdna2_softc *sc, const char *when)
 
 	if (!sc->ih_on || !ih_base(sc, &b))
 		return (0);
+	mtx_lock(&sc->ih_mtx);
 	wb = (uint32_t *)((char *)sc->ih_ring + RDNA2_IH_SIZE);
 	reg_wptr = rdna2_rreg(sc, b + IH_RB_WPTR * 4);
 	wptr = atomic_load_acq_32(wb);
@@ -534,14 +536,84 @@ rdna2_ih_drain(struct rdna2_softc *sc, const char *when)
 		    "%#jx)\n", n, e[0] & 0xff, (e[0] >> 8) & 0xff,
 		    (e[0] >> 16) & 0xff, (e[0] >> 24) & 0xf, e[3] & 0xffff,
 		    e[4], e[5], e[6], e[7], (uintmax_t)page);
+		sc->ih_entries++;
 		sc->ih_last_client = e[0] & 0xff;
+		sc->ih_last_src = (e[0] >> 8) & 0xff;
+		if (sc->ih_last_client == 0x14 && sc->ih_last_src == 0xb5)
+			sc->ih_eops++;	/* GRBM_CP, CP_EOP_INTERRUPT */
 		sc->ih_last_vmid = (e[0] >> 24) & 0xf;
 		sc->ih_last_page = page;
 		sc->ih_rptr = (sc->ih_rptr + IH_ENTRY) % RDNA2_IH_SIZE;
 		n++;
 	}
 	rdna2_wreg(sc, b + IH_RB_RPTR * 4, sc->ih_rptr);
+	mtx_unlock(&sc->ih_mtx);
 	return (n);
+}
+
+/* IH ring 0's MSI: drain the ring, then wake whoever waits on a fence. */
+static void
+rdna2_intr(void *arg)
+{
+	struct rdna2_softc *sc = arg;
+
+	atomic_add_int(&sc->ih_irqs, 1);
+	(void)rdna2_ih_drain(sc, "msi");
+	wakeup(__DEVOLATILE(void *, &sc->ih_irqs));
+}
+
+/* One MSI-X (or MSI) vector if the platform has it; polling otherwise. */
+static void
+irq_setup(struct rdna2_softc *sc)
+{
+	int count = 1, err;
+
+	/* The iGPU offers MSI-X only (4 vectors, table in BAR5). */
+	if (!(pci_msix_count(sc->dev) >= 1 &&
+	    pci_alloc_msix(sc->dev, &count) == 0) &&
+	    !(pci_msi_count(sc->dev) >= 1 &&
+	    pci_alloc_msi(sc->dev, &count) == 0)) {
+		device_printf(sc->dev, "ih: no MSI-X or MSI; the ring is "
+		    "polled\n");
+		return;
+	}
+	sc->irq_rid = 1;
+	sc->irq = bus_alloc_resource_any(sc->dev, SYS_RES_IRQ, &sc->irq_rid,
+	    RF_ACTIVE);
+	if (sc->irq == NULL) {
+		pci_release_msi(sc->dev);
+		device_printf(sc->dev, "ih: MSI resource refused; polled\n");
+		return;
+	}
+	err = bus_setup_intr(sc->dev, sc->irq, INTR_TYPE_MISC | INTR_MPSAFE,
+	    NULL, rdna2_intr, sc, &sc->irq_cookie);
+	if (err != 0) {
+		bus_release_resource(sc->dev, SYS_RES_IRQ, sc->irq_rid,
+		    sc->irq);
+		sc->irq = NULL;
+		pci_release_msi(sc->dev);
+		device_printf(sc->dev, "ih: MSI handler refused (%d); polled\n",
+		    err);
+		return;
+	}
+	sc->msi = true;
+	device_printf(sc->dev, "ih: interrupt %ju (MSI-X or MSI)\n",
+	    (uintmax_t)rman_get_start(sc->irq));
+}
+
+static void
+irq_teardown(struct rdna2_softc *sc)
+{
+	if (sc->irq_cookie != NULL)
+		bus_teardown_intr(sc->dev, sc->irq, sc->irq_cookie);
+	sc->irq_cookie = NULL;
+	if (sc->irq != NULL) {
+		bus_release_resource(sc->dev, SYS_RES_IRQ, sc->irq_rid,
+		    sc->irq);
+		pci_release_msi(sc->dev);
+	}
+	sc->irq = NULL;
+	sc->msi = false;
 }
 
 /*
@@ -608,6 +680,7 @@ rdna2_gmc_start(struct rdna2_softc *sc)
 
 	pci_enable_busmaster(sc->dev);
 	sc->busmaster = true;
+	irq_setup(sc);
 	err = ih_start(sc);
 	if (err == 0)
 		(void)rdna2_ih_drain(sc, "after enable");
@@ -620,6 +693,7 @@ rdna2_gmc_stop(struct rdna2_softc *sc)
 	struct hub h;
 
 	ih_stop(sc);
+	irq_teardown(sc);
 	if (sc->gmc_on) {
 		if (hub_open(sc, true, &h))
 			hub_disable(&h);
