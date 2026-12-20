@@ -927,25 +927,32 @@ subject. The rules above become rules about real operations:
   and is made again; what it has done stays done.
 - `Seal` and a writable or executable `Map` return `Busy` while a record names a
   removed mapping of the frame that would have ruled them out.
-- Destroying an address space or a DMA domain is one record for the whole of it,
-  and a mapping into a destroyed one is not let go of (`Busy` from `Unmap`,
-  `Preempted` from a deletion) while that record is unanswered.
+- Destroying an address space or a DMA domain is one record for the whole of it.
+  A mapping into a destroyed one that is removed while that record is unanswered
+  is removed like a live mapping (see rule 8 below): named in the remover's record,
+  its frame held.
 - **The IOMMU is a party.** A record that names a device mapping or a destroyed
   DMA domain also waits for the IOMMU to complete its invalidation.
 - **Rule 8 on the real operations.** A table that leaves its place, by
   `PageTable.Unmap`, with its last capability, or with its address space, is one
   record for the whole address space, empty or not. The table object is held like a
   frame until the record is retired: its memory is made into nothing else, and
-  `MapTable` returns `Busy` for it. What was mapped beneath a deleted table is let
-  go of only after that record (`Busy` from `Unmap`, `Preempted` from a deletion),
-  and its frame cannot be sealed before, because the count still includes it.
-  **The wait is for that one record**, found by the table object and generation the
-  mapping recorded, or for the record of its address space's destruction; a later
-  record that names the same address space because another table left it holds
-  nothing back. Otherwise the owner of an address space, taking empty tables in and
-  out on two cores in turn, would keep some record unanswered at every moment and
-  decide whether a memory manager's `Revoke` of a frame mapped there ever finishes
-  (review finding C25-1, the failure of C23-1 and C1-1 once more). A
+  `MapTable` returns `Busy` for it. What was mapped beneath a deleted table leads
+  nowhere, and its frame cannot be sealed, because the count still includes it.
+  **But removing such a mapping is never put off.** While that record is
+  unanswered, an `Unmap`, `Delete` or `Revoke` treats the mapping as a live one:
+  the capability work is done in the same locked section, the translation is named
+  in the remover's own record, and the frame is held until that record is retired.
+  An earlier rule answered `Busy` or `Preempted` until the table's record had been
+  answered. Then the owner of the address space decided whether a memory manager's
+  `Revoke` ever finished: by keeping some record about the space unanswered with
+  empty tables taken in and out on two cores (review finding C25-1), and, once the
+  wait was narrowed to the one record, by unmapping, mapping again under a new
+  table and deleting that table between the manager's attempts (C26-1). It is the
+  failure of C23-1 and C1-1 again, and the answer is the same: **a call that takes
+  memory back makes progress that cannot be undone in its first locked section, and
+  is held back by nothing another party can do.** Only `Seal`, `Map` and `MapTable`
+  are ever told `Busy` for a record. A
   core can load a translation through the pointer it remembers without a walk from
   the root, whatever has become of the table; the model has that step.
 

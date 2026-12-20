@@ -555,3 +555,20 @@ search over the joined model's graph is not possible as it stands, because the
 capability model's clock makes every state new; it is open, with the other points of
 the join list.
 
+## From the review of change set 26 (3b5e588..7dfbaf1), 2026-12-20
+
+Report by message. C25-1 to C25-3 closed. The reviewer proposed a check on every
+step: the records that hold a `Delete`, `Revoke` or `Unmap` back never gain a member.
+Building it (`Joined::held_back_by`) showed a second form of C25-1 that the reviewer's
+probe and my fix both missed:
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C26-1 | **high** (found by the author with the reviewer's check) | with the wait narrowed to one record, the removal of a stale mapping still returned `Busy` or `Preempted` without doing anything. Between two attempts of a `Revoke` the cell could unmap, map again under a new table and delete that table, and so hold the revoke back for ever. A `Revoke` of an untyped object was also held back anew by each further table the cell deleted | **fixed** in change set 27 (spec §5.5, `joined.rs` `removed`): a stale mapping removed while its record is unanswered is treated as a live one: the capability work is done at once, the translation is named in the remover's record and the frame is held. No removing call is ever put off. Checked in every state of the enumeration and the random runs (`put_off`), and `only_seal_map_and_map_table_are_held_back_and_each_time_by_a_record` |
+
+Consequences to weigh in review: `Unmap` no longer returns `Busy` in the joined model
+(the ABI still lists it; the lock model `cores.rs` still has the older rule
+`stale_unmap_waits`, which is safe and now stricter than needed); a removal of a stale
+mapping costs one more round of invalidations; the rule switch `dead_waits` now means
+"stale mappings are named like live ones".
+

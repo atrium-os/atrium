@@ -311,12 +311,29 @@ fn a_mapping_into_a_destroyed_address_space_waits_for_its_record() {
         call(&mut m, 2, SEAL),
         JoinOutcome::Refused(Error::MappingConflict)
     );
-    assert_eq!(call(&mut m, 2, UNMAP), JoinOutcome::Busy);
-    assert_eq!(call(&mut m, 2, delete(SHARED)), JoinOutcome::Preempted);
-    assert!(m.caps().holds(root(SHARED)));
-    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    // Removing it is not put off: it is removed like a live mapping,
+    // with a record of the remover's own, and the frame is held.
+    let mut gone = m.clone();
+    assert_eq!(call(&mut gone, 2, delete(SHARED)), JoinOutcome::Waiting);
+    assert!(!gone.caps().holds(root(SHARED)));
+    gone.check().unwrap();
+    assert_eq!(call(&mut m, 2, UNMAP), JoinOutcome::Waiting);
+    assert_eq!(m.caps().mapping(root(SHARED)), Ok(None));
+    m.check().unwrap();
+    // No writer is recorded now, and core 1 still writes: "busy".
     m.step(JoinStep::Serve { core: 2 }).unwrap();
-    assert_eq!(call(&mut m, 2, UNMAP), JoinOutcome::Done);
+    m.step(JoinStep::Serve { core: 0 }).unwrap();
+    assert_eq!(
+        m.step(JoinStep::Call {
+            core: 0,
+            call: SEAL
+        }),
+        Err(JoinError::NotEnabled)
+    );
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    assert!(!m.holds(1, f, Access::Write));
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    assert_eq!(m.step(JoinStep::Resume { core: 2 }), Ok(JoinOutcome::Done));
     assert_eq!(call(&mut m, 2, SEAL), JoinOutcome::Done);
     m.check().unwrap();
 
@@ -507,21 +524,31 @@ fn a_deleted_table_keeps_its_memory_until_every_core_has_forgotten_it() {
     assert_eq!(m.step(through_the_pointer), Ok(JoinOutcome::Loaded));
     assert!(m.holds(1, f, Access::Write));
     m.check().unwrap();
-    // So the frame is neither sealed nor let go of.
+    // So the frame is not sealed: the mapping still counts.
     assert_eq!(
         call(&mut m, 2, SEAL),
         JoinOutcome::Refused(Error::MappingConflict)
     );
-    assert_eq!(call(&mut m, 2, UNMAP), JoinOutcome::Busy);
-    assert_eq!(call(&mut m, 2, delete(SHARED)), JoinOutcome::Preempted);
+    // Its capability can be deleted at once, all the same. The frame
+    // object stays, held by the deleter's own record.
+    let mut gone = m.clone();
+    assert_eq!(call(&mut gone, 2, delete(SHARED)), JoinOutcome::Waiting);
+    assert_eq!(call(&mut gone, 1, delete(OWNER)), JoinOutcome::Done);
+    assert_eq!(gone.caps().object_kind(f), Some(Kind::Frame));
+    gone.check().unwrap();
+    // Unmapped while core 1 can still write: the unmap waits for core 1
+    // like any other, and a seal is told "busy" meanwhile.
+    assert_eq!(call(&mut m, 2, UNMAP), JoinOutcome::Waiting);
+    assert_eq!(call(&mut m, 1, SEAL), JoinOutcome::Busy);
     m.check().unwrap();
     m.step(JoinStep::Serve { core: 1 }).unwrap();
     m.step(JoinStep::Serve { core: 2 }).unwrap();
+    m.step(JoinStep::Serve { core: 0 }).unwrap();
     assert!(!m.holds(1, f, Access::Write));
     assert_eq!(m.step(through_the_pointer), Ok(JoinOutcome::Fault));
     assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
     assert_eq!(m.caps().object_kind(table), None);
-    assert_eq!(call(&mut m, 2, UNMAP), JoinOutcome::Done);
+    assert_eq!(m.step(JoinStep::Resume { core: 2 }), Ok(JoinOutcome::Done));
     assert_eq!(call(&mut m, 2, SEAL), JoinOutcome::Done);
     m.check().unwrap();
 
@@ -545,82 +572,63 @@ fn a_deleted_table_keeps_its_memory_until_every_core_has_forgotten_it() {
     assert!(m.holds(1, f, Access::Write));
 }
 
-/// Review finding C25-1 (probe p20). What was mapped beneath a table
-/// that left waits for the record of that table and for no other. The
-/// owner of the address space can keep some record naming the space
-/// unanswered for ever, by putting empty tables in and taking them out
-/// on two cores in turn; that must not keep a memory manager's `Revoke`
-/// of its frame, or an `Unmap`, from going through.
+/// Review finding C25-1 (probe p20) and what followed from it. A call
+/// that takes a frame back is never told to come back later: not while
+/// the record of the table its mapping was under is unanswered, and not
+/// while the owner of the address space keeps other records going by
+/// putting empty tables in and taking them out. If it were, the cell
+/// being reclaimed would decide whether the reclaim ever finishes, by
+/// mapping again between the rounds.
 #[test]
-fn table_churn_in_an_address_space_does_not_hold_back_a_revoke() {
+fn nothing_a_cell_does_with_its_tables_holds_back_a_revoke() {
     const TA: u16 = 13;
     let mut s = world();
     s.retype(S::BOOT_UNTYPED_SLOT, Kind::PageTable, 0, &[root(TA)])
         .unwrap();
     let mut m = J::<3>::new(s, JoinRules::SPEC);
+    let touch = JoinStep::Touch {
+        core: 2,
+        slot: root(SHARED),
+    };
+    assert_eq!(m.step(touch), Ok(JoinOutcome::Loaded));
+    let f = frame(m.caps());
     let revoke = Call::Revoke {
         slot: root(OWNER),
         budget: BIG,
     };
-    let churn = |m: &mut J<3>, core: usize, table: u16| {
-        let table = root(table);
-        let space = root(SPACE);
-        assert_eq!(
-            call(m, core, Call::MapTable { table, space }),
-            JoinOutcome::Done
-        );
-        assert_eq!(
-            call(m, core, Call::UnmapTable { table }),
-            JoinOutcome::Waiting
-        );
-        m.check().unwrap();
-    };
-    // The cell deletes its table: the shared mapping leads nowhere.
+    // The cell deletes its table: the shared mapping leads nowhere, and
+    // core 2 has not been told yet.
     assert_eq!(call(&mut m, 1, delete(TABLE)), JoinOutcome::Waiting);
-    // Until that record is answered the frame is not let go of.
-    assert_eq!(call(&mut m, 0, revoke), JoinOutcome::Preempted);
-    assert_eq!(call(&mut m, 0, UNMAP), JoinOutcome::Busy);
-    // A second record naming the same address space, begun before the
-    // first is answered.
-    churn(&mut m, 2, TA);
-    m.step(JoinStep::Serve { core: 0 }).unwrap();
+    // The memory manager revokes at once. The copy is gone in this very
+    // step, so there is nothing left for the cell to map again.
+    assert_eq!(call(&mut m, 0, revoke), JoinOutcome::Waiting);
+    assert!(!m.caps().holds(root(SHARED)));
+    m.check().unwrap();
+    // The cell goes on with its tables on the core it has left.
+    let table = root(TA);
+    let space = root(SPACE);
     m.step(JoinStep::Serve { core: 2 }).unwrap();
-    assert_eq!(m.step(JoinStep::Resume { core: 1 }), Ok(JoinOutcome::Done));
-    // The first record is gone and the second is not. Keep it so for a
-    // few rounds, as the cell would: there is always one unanswered.
-    let (mut idle, mut busy, mut next) = (1, 2, TABLE);
-    let mut unmapped = m.clone();
-    for round in 0..4 {
-        assert!(m.is_waiting(busy));
-        if round == 0 {
-            assert_eq!(call(&mut unmapped, 0, UNMAP), JoinOutcome::Done);
-            unmapped.check().unwrap();
-        }
-        if round == 2 {
-            assert_eq!(call(&mut m, 0, revoke), JoinOutcome::Done);
-            assert!(!m.caps().holds(root(SHARED)));
-            m.check().unwrap();
-        }
-        if round == 0 {
-            // The deleted table's slot is free: a new table for the churn.
-            let table = Call::Retype {
-                untyped: S::BOOT_UNTYPED_SLOT,
-                kind: Kind::PageTable,
-                size_bits: 0,
-                dst: root(TABLE),
-            };
-            assert_eq!(call(&mut m, idle, table), JoinOutcome::Done);
-        }
-        churn(&mut m, idle, next);
-        m.step(JoinStep::Serve { core: 0 }).unwrap();
-        m.step(JoinStep::Serve { core: idle }).unwrap();
-        assert_eq!(
-            m.step(JoinStep::Resume { core: busy }),
-            Ok(JoinOutcome::Done)
-        );
-        core::mem::swap(&mut idle, &mut busy);
-        next = if next == TABLE { TA } else { TABLE };
-    }
+    assert!(!m.holds(2, f, Access::Write));
+    assert_eq!(
+        call(&mut m, 2, Call::MapTable { table, space }),
+        JoinOutcome::Done
+    );
+    assert_eq!(
+        call(&mut m, 2, Call::UnmapTable { table }),
+        JoinOutcome::Waiting
+    );
+    m.check().unwrap();
+    // The revoke ends when its own record is answered, whatever else is
+    // unanswered. A waiting core answers too.
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    assert!(m.is_waiting(2));
+    // The owner's capability is all that is left, and the frame is its
+    // owner's to seal or free.
+    assert_eq!(call(&mut m, 0, SEAL), JoinOutcome::Done);
+    assert_eq!(call(&mut m, 0, delete(OWNER)), JoinOutcome::Done);
+    assert_eq!(m.caps().object_kind(f), None);
+    m.check().unwrap();
 }
 
 /// The exec side of the waiting rule: a frame that a core still runs
@@ -857,6 +865,13 @@ struct Seen {
     /// A `Delete`, `Revoke` or `Unmap` that was held back and is still
     /// held back when every record there was has been answered.
     stuck: usize,
+    /// A step after which a call is held back by a record that did not
+    /// hold it back before, and how often a watched call was held back.
+    new_blocker: usize,
+    held_back: usize,
+    /// A `Delete`, `Revoke` or `Unmap` told "busy", or "preempted" with
+    /// nothing done.
+    put_off: usize,
 }
 
 fn capabilities(s: &S) -> usize {
@@ -940,7 +955,46 @@ fn print(m: &J<2>) -> (u64, u64) {
 /// The deepest enumerations keep a layer of some gigabytes: one at a time.
 static DEEP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The calls whose waits are watched: the ones that take a frame back
+/// or change what may be done with it.
+fn watched() -> Vec<Call> {
+    let mut calls = vec![
+        UNMAP,
+        SEAL,
+        delete(SHARED),
+        delete(OWNER),
+        Call::Revoke {
+            slot: root(OWNER),
+            budget: BIG,
+        },
+        Call::Revoke {
+            slot: S::BOOT_UNTYPED_SLOT,
+            budget: BIG,
+        },
+    ];
+    for table in [TABLE, OTHER_TABLE].map(root) {
+        calls.push(Call::MapTable {
+            table,
+            space: root(OTHER_SPACE),
+        });
+    }
+    calls
+}
+
 fn explore(rules: JoinRules, depth: usize, start: J<2>) -> Seen {
+    explore_with(rules, depth, start, false)
+}
+
+/// With `watch`, also the reviewer's check for C25-1, on every edge: a
+/// `Delete`, `Revoke` or `Unmap` that is held back is never held back,
+/// one step later, by a record that was not already holding it back.
+/// Its waits only shrink, so no party can keep it waiting by posting new
+/// records while it waits. (A call that is not held back may of course
+/// come to be; and the check does not see a rule under which the
+/// blockers come one after the other with a gap between them.) It costs several runs of each
+/// watched call per edge, so it has its own, shallower enumeration.
+fn explore_with(rules: JoinRules, depth: usize, start: J<2>, watch: bool) -> Seen {
+    let watched = if watch { watched() } else { Vec::new() };
     let _one_at_a_time = (depth > 5).then(|| DEEP.lock().unwrap_or_else(|e| e.into_inner()));
     let all = steps(2);
     let start_frame = frame(start.caps());
@@ -956,6 +1010,33 @@ fn explore(rules: JoinRules, depth: usize, start: J<2>) -> Seen {
     for level in 0..depth {
         let mut next = Vec::new();
         for state in &layer {
+            let before: Vec<[Option<u64>; 2]> =
+                watched.iter().map(|c| state.held_back_by(*c)).collect();
+            for (call, by) in watched.iter().zip(&before) {
+                // What the model says holds a call back is what does.
+                let blocked = by.iter().any(Option::is_some);
+                seen.held_back += usize::from(blocked);
+                assert!(
+                    !blocked
+                        || matches!(
+                            call,
+                            Call::Seal { .. } | Call::Map { .. } | Call::MapTable { .. }
+                        ),
+                    "{call:?} is held back by {by:?}"
+                );
+                for core in 0..2 {
+                    let mut m = state.clone();
+                    let Ok(outcome) = m.step(JoinStep::Call { core, call: *call }) else {
+                        continue;
+                    };
+                    let waits = matches!(outcome, JoinOutcome::Busy | JoinOutcome::Preempted)
+                        && m == *state;
+                    assert!(
+                        !blocked || waits,
+                        "{call:?} is held back by {by:?} and returned {outcome:?}"
+                    );
+                }
+            }
             for step in &all {
                 let mut m = state.clone();
                 let outcome = match m.step(*step) {
@@ -973,6 +1054,17 @@ fn explore(rules: JoinRules, depth: usize, start: J<2>) -> Seen {
                     assert!(m == *state, "{outcome:?} at {step:?} changed the state");
                 }
                 note(&mut seen, *step, outcome, &m, start_frame);
+                if matches!(
+                    step,
+                    JoinStep::Call {
+                        call: Call::Delete { .. } | Call::Revoke { .. } | Call::Unmap { .. },
+                        ..
+                    }
+                ) && matches!(outcome, JoinOutcome::Busy | JoinOutcome::Preempted)
+                    && m == *state
+                {
+                    seen.put_off += 1;
+                }
                 // A removing call that waits has done work that cannot
                 // be undone: fewer capabilities than before.
                 if outcome == JoinOutcome::Waiting
@@ -1014,6 +1106,22 @@ fn explore(rules: JoinRules, depth: usize, start: J<2>) -> Seen {
                         seen.stuck += 1;
                     }
                 }
+                for (call, by) in watched.iter().zip(&before) {
+                    // `Seal`, `Map` and `MapTable` may be told "busy"
+                    // again for a new reason; what takes memory back
+                    // may not.
+                    let must_end = matches!(
+                        call,
+                        Call::Delete { .. } | Call::Revoke { .. } | Call::Unmap { .. }
+                    );
+                    if !must_end || by.iter().all(Option::is_none) {
+                        continue;
+                    }
+                    let now = m.held_back_by(*call);
+                    if now.iter().flatten().any(|r| !by.contains(&Some(*r))) {
+                        seen.new_blocker += 1;
+                    }
+                }
                 if let Err(b) = m.check() {
                     seen.broken.get_or_insert(b);
                     continue;
@@ -1045,10 +1153,25 @@ fn every_short_interleaving_of_two_cores_keeps_every_invariant() {
     assert_eq!(seen.broken, None);
     assert_eq!(seen.no_progress, 0);
     assert_eq!(seen.stuck, 0);
+    assert_eq!(seen.put_off, 0);
     // The interesting cases were reached.
     assert!(seen.waiting > 0 && seen.busy > 0 && seen.preempted > 0);
     assert!(seen.sealed > 0 && seen.freed > 0 && seen.remade > 0);
     assert!(seen.tables_out > 0 && seen.table_busy > 0 && seen.cached > 0);
+}
+
+/// What the model says holds a call back (`held_back_by`) is what does,
+/// in every state; and a call that takes something away is held back by
+/// nothing (review finding C25-1).
+#[test]
+fn only_seal_map_and_map_table_are_held_back_and_each_time_by_a_record() {
+    let depth = depth() - 1;
+    for start in [loaded(JoinRules::SPEC), exec_loaded(JoinRules::SPEC)] {
+        let seen = explore_with(JoinRules::SPEC, depth, start, true);
+        assert_eq!(seen.broken, None);
+        assert_eq!(seen.new_blocker, 0);
+        assert!(seen.held_back > 100, "{seen:?}");
+    }
 }
 
 /// From the second world: a sealed frame that a core runs, and a frame
@@ -1059,6 +1182,7 @@ fn every_short_interleaving_with_code_and_a_device_keeps_every_invariant() {
     assert_eq!(seen.broken, None);
     assert_eq!(seen.no_progress, 0);
     assert_eq!(seen.stuck, 0);
+    assert_eq!(seen.put_off, 0);
     assert!(seen.waiting > 0 && seen.busy > 0 && seen.preempted > 0);
     assert!(seen.freed > 0);
     assert!(seen.tables_out > 0 && seen.table_busy > 0 && seen.cached > 0);
@@ -1142,6 +1266,18 @@ fn random_runs_of_three_cores_keep_every_invariant() {
             Err(JoinError::NotEnabled) => assert!(m == before),
             Err(e) => panic!("{e:?} at {step:?} in {before:?}"),
             Ok(outcome) => {
+                let takes_away = matches!(
+                    step,
+                    JoinStep::Call {
+                        call: Call::Delete { .. } | Call::Revoke { .. } | Call::Unmap { .. },
+                        ..
+                    }
+                );
+                let put_off = matches!(outcome, JoinOutcome::Busy | JoinOutcome::Preempted);
+                assert!(
+                    !(takes_away && put_off && m == before),
+                    "{step:?} was put off in {before:?}"
+                );
                 note(&mut seen, step, outcome, &m, start_frame);
                 if let Err(b) = m.check() {
                     panic!("{b:?} after {step:?} in {before:?}");

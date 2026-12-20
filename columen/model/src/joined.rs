@@ -27,8 +27,10 @@
 //!   record names a mapping of the frame that would have ruled them
 //!   out.**
 //! - **Destroying an address space or a DMA domain is one record for the
-//!   whole of it**, and a mapping into a destroyed one is not let go of
-//!   while that record is unanswered.
+//!   whole of it.** A mapping into a destroyed one that is removed while
+//!   that record is unanswered is named again in the remover's own
+//!   record, like a live mapping, and its frame is held. The remover is
+//!   never told to come back later.
 //! - **The IOMMU is a party.** A record that names a device mapping, or
 //!   a destroyed DMA domain, also waits for the IOMMU to answer.
 //! - **A pointer to a page table is a translation too** (§5.5 rule 8).
@@ -39,8 +41,9 @@
 //!   The table object is held until the record is retired: its memory is
 //!   not made into anything else, and it is not installed anywhere
 //!   (`MapTable` returns "busy"), while a core may still walk through
-//!   it. What was mapped beneath a deleted table is let go of only when
-//!   that record has been answered (review findings C19-1 and C20-1).
+//!   it. What was mapped beneath a deleted table is removed like a live
+//!   mapping while that record is unanswered (review findings C19-1,
+//!   C20-1 and C25-1).
 //!
 //! One locked section is one step here. How the lock is taken and how a
 //! core waits is [`Machine`](crate::Machine)'s subject and is not
@@ -225,8 +228,10 @@ pub struct JoinRules {
     /// A frame object named by a record is held until the record is
     /// retired.
     pub hold_frames: bool,
-    /// A mapping into a destroyed address space is not let go of while
-    /// that address space's record is unanswered.
+    /// A mapping that leads nowhere any more (its address space was
+    /// destroyed or its page table taken out) is treated as a live one
+    /// when it is removed while that record is unanswered: named in the
+    /// remover's record, its frame held.
     pub dead_waits: bool,
     /// A record that names a device mapping waits for the IOMMU.
     pub iommu_answers: bool,
@@ -303,6 +308,8 @@ struct Record<const O: usize, const K: usize> {
     iommu: bool,
     /// What the call returns when the wait is over.
     then: Progress,
+    /// Which record this is, of all that were ever posted.
+    serial: u64,
 }
 
 impl<const O: usize, const K: usize> Record<O, K> {
@@ -350,6 +357,8 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     iowalk: Option<Walk>,
     /// Each core's record; a core with a record is waiting in the kernel.
     records: [Option<Record<O, K>>; K],
+    /// Records posted so far.
+    posted: u64,
 }
 
 fn permits(held: Access, wanted: Access) -> bool {
@@ -368,6 +377,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             walks: [None; K],
             iowalk: None,
             records: [None; K],
+            posted: 0,
         }
     }
 
@@ -679,16 +689,25 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         Ok(JoinOutcome::Loaded)
     }
 
-    /// The live mappings a state has that another has not, up to a
-    /// record's worth, and how many there are in all.
-    fn removed(
-        before: &State<O, CN>,
-        after: &State<O, CN>,
-    ) -> ([Option<Translation>; BATCH], usize) {
+    /// The mappings the call takes away that some party may still hold a
+    /// translation of, up to a record's worth, and how many there are in
+    /// all: the live ones, and those that already lead nowhere (their
+    /// table or address space is gone) while the record that says so is
+    /// unanswered. The second kind is named again by this call's own
+    /// record, so the call does its work now and the frame is held, and
+    /// nothing the other side does afterwards can hold the call back
+    /// (review finding C25-1 and its follow-up).
+    fn removed(&self, after: &State<O, CN>) -> ([Option<Translation>; BATCH], usize) {
         let mut out = [None; BATCH];
         let mut count: usize = 0;
-        for (_, t, live) in Self::recorded(before) {
-            if !live || Self::recorded(after).any(|(_, other, _)| other == t) {
+        for (_, t, live) in Self::recorded(&self.caps) {
+            if Self::recorded(after).any(|(_, other, _)| other == t) {
+                continue;
+            }
+            let reachable = live
+                || (self.rules.dead_waits
+                    && self.active().any(|r| r.tells_of(&t, self.space_gone(&t))));
+            if !reachable {
                 continue;
             }
             if let Some(free) = out.iter_mut().find(|r| r.is_none()) {
@@ -705,7 +724,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     fn attempt(&self, call: KernelCall) -> Result<(KernelCall, State<O, CN>, Progress), Error> {
         let mut after = self.caps.clone();
         let progress = Self::apply(&mut after, call)?;
-        if Self::removed(&self.caps, &after).1 <= BATCH {
+        if self.removed(&after).1 <= BATCH {
             return Ok((call, after, progress));
         }
         let (KernelCall::Delete { budget, .. } | KernelCall::Revoke { budget, .. }) = call else {
@@ -720,7 +739,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         for b in 1..budget.min(MAX_SEARCH) {
             let mut cut = self.caps.clone();
             let progress = Self::apply(&mut cut, with(b))?;
-            if Self::removed(&self.caps, &cut).1 > BATCH {
+            if self.removed(&cut).1 > BATCH {
                 break;
             }
             best = Some((with(b), cut, progress));
@@ -781,30 +800,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             Progress::Done => JoinOutcome::Done,
             Progress::Preempted => JoinOutcome::Preempted,
         };
-        // A mapping into a destroyed address space or DMA domain, or
-        // beneath a table that was taken out, is not let go of while the
-        // record of that destruction or of that table is unanswered. No
-        // other record holds it back: the wait is for one record, which
-        // nobody can renew.
-        if self.rules.dead_waits {
-            let in_the_way = Self::recorded(&self.caps).any(|(_, t, live)| {
-                !live
-                    && !Self::recorded(&after).any(|(_, other, _)| other == t)
-                    && self.active().any(|r| r.tells_of(&t, self.space_gone(&t)))
-            });
-            if in_the_way {
-                return Ok(if matches!(call, KernelCall::Unmap { .. }) {
-                    JoinOutcome::Busy
-                } else {
-                    JoinOutcome::Preempted
-                });
-            }
-        }
         if !self.rules.shoot_down {
             self.caps = after;
             return Ok(outcome);
         }
-        let (mappings, _) = Self::removed(&self.caps, &after);
+        let (mappings, _) = self.removed(&after);
         // Address spaces and DMA domains the call destroys.
         let mut spaces = [None; O];
         let mut device = mappings.iter().flatten().any(|m| m.dma);
@@ -879,6 +879,59 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         self.post(core, mappings, spaces, tables, device, progress)
     }
 
+    /// The records that hold the call back, were it made now: for each
+    /// core, the serial number of its record if that record is a reason
+    /// for the call to return "busy" or "preempted" without doing
+    /// anything. Only `Seal`, `Map` and `MapTable` are ever held back; a
+    /// call that takes something away never is. For checkers.
+    #[must_use]
+    pub fn held_back_by(&self, call: KernelCall) -> [Option<u64>; K] {
+        let mut out = [None; K];
+        for (record, slot) in self.records.iter().zip(out.iter_mut()) {
+            let Some(r) = record.as_ref().filter(|r| r.active()) else {
+                continue;
+            };
+            let names = |frame: Option<(ObjId, u64)>, access: Access| {
+                frame.is_some_and(|f| {
+                    r.mappings
+                        .iter()
+                        .flatten()
+                        .any(|m| m.frame == f.0 && m.frame_born == f.1 && m.access == access)
+                })
+            };
+            let lingers = self.rules.linger_blocks
+                && match call {
+                    KernelCall::Seal { frame } => names(self.frame_of(frame), Access::Write),
+                    KernelCall::Map {
+                        frame,
+                        access: Access::Write,
+                        ..
+                    } => names(self.frame_of(frame), Access::Exec),
+                    KernelCall::Map {
+                        frame,
+                        access: Access::Exec,
+                        ..
+                    } => names(self.frame_of(frame), Access::Write),
+                    _ => false,
+                };
+            let table = match call {
+                KernelCall::MapTable { table, .. } if self.rules.hold_tables => self
+                    .caps
+                    .cap(table)
+                    .ok()
+                    .flatten()
+                    .filter(|c| c.kind == Kind::PageTable)
+                    .and_then(|c| Some((c.obj, self.caps.objs.get(usize::from(c.obj.0))?.born)))
+                    .is_some_and(|(t, born)| r.names_table(t, born)),
+                _ => false,
+            };
+            if lingers || table {
+                *slot = Some(r.serial);
+            }
+        }
+        out
+    }
+
     fn space_gone(&self, t: &Translation) -> bool {
         !self
             .caps
@@ -923,6 +976,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     ) -> Result<JoinOutcome, JoinError> {
         let mut waiting = [true; K];
         *waiting.get_mut(core).ok_or(JoinError::Internal)? = false;
+        self.posted = self.posted.checked_add(1).ok_or(JoinError::Internal)?;
         let record = Record {
             mappings,
             spaces,
@@ -930,6 +984,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             waiting,
             iommu: device && self.rules.iommu_answers,
             then,
+            serial: self.posted,
         };
         for held in self.tlbs.get_mut(core).ok_or(JoinError::Internal)? {
             if held.is_some_and(|t| record.covers(&t)) {
