@@ -71,10 +71,12 @@ pub enum Kind {
     /// each is made by `retype`, so it is zeroed and paid for by its
     /// owner. It is never a frame: nothing maps it, seals it or endorses
     /// it, or its holder could write its own translations (review finding
-    /// C18-1). It is installed in one address space or DMA domain at a
-    /// time (`map_table`), and mappings are entries in it. The model has
-    /// one table per space and no addresses: "the table for this address
-    /// is missing" is "this space has no table".
+    /// C18-1). It is installed in one place at a time (`map_table`): in
+    /// an address space or DMA domain, as its top table, or in such a top
+    /// table, one level down. Its entries are mappings and, in a top
+    /// table, lower tables. The model has two levels and no addresses: an
+    /// address is the table its entry falls in, and "the table for this
+    /// address is missing" is "nothing is installed there".
     PageTable,
     /// The right to map frames executable. A control object: made by the
     /// kernel at boot, never from untyped memory.
@@ -355,6 +357,8 @@ pub(crate) struct Obj {
     /// table that is not installed can still hold entries (its space was
     /// destroyed); it is installed again only when they are gone.
     pub(crate) entries: u32,
+    /// Page table only: the tables installed in this one, a level down.
+    pub(crate) tables: u32,
     /// Address space or DMA domain only: the page table installed in it,
     /// with that object's birth stamp.
     pub(crate) table: Option<(ObjId, u64)>,
@@ -423,6 +427,7 @@ impl Obj {
         held: 0,
         installed: None,
         entries: 0,
+        tables: 0,
         table: None,
         revokes: 0,
         dying: false,
@@ -866,12 +871,37 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .objs
             .get(usize::from(m.space.0))
             .is_some_and(|o| o.kind.is_some() && o.born == m.space_born);
+        let table = |id: ObjId, born: u64| {
+            self.objs
+                .get(usize::from(id.0))
+                .filter(|o| o.kind == Some(Kind::PageTable) && o.born == born)
+        };
+        let top = Some((m.space, m.space_born));
         space
-            && self.objs.get(usize::from(m.table.0)).is_some_and(|o| {
-                o.kind == Some(Kind::PageTable)
-                    && o.born == m.table_born
-                    && o.installed == Some((m.space, m.space_born))
+            && table(m.table, m.table_born).is_some_and(|o| {
+                // Directly in the space's top table, or in a table
+                // installed in that one.
+                o.installed == top
+                    || o.installed
+                        .and_then(|(up, born)| table(up, born))
+                        .is_some_and(|up| up.installed == top)
             })
+    }
+
+    /// Where a page table is installed: an address space, a DMA domain or
+    /// another page table. `None` if it is not a table or is installed
+    /// nowhere. For checkers.
+    #[must_use]
+    pub fn table_parent(&self, table: ObjId) -> Option<ObjId> {
+        let o = self.objs.get(usize::from(table.0))?;
+        o.installed.map(|(p, _)| p)
+    }
+
+    /// How many tables are installed in a page table. For checkers.
+    #[must_use]
+    pub fn table_children(&self, table: ObjId) -> Option<u32> {
+        let o = self.objs.get(usize::from(table.0))?;
+        (o.kind == Some(Kind::PageTable)).then_some(o.tables)
     }
 
     /// The page table installed in an address space or DMA domain, if the

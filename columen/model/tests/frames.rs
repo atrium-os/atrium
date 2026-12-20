@@ -877,6 +877,134 @@ fn deleting_a_table_cuts_off_what_was_mapped_through_it() {
     s.check().unwrap();
 }
 
+/// Two levels of tables (kernel spec §3.6): a table goes into the top
+/// table of a space, never deeper; an address one level down is the
+/// lower table its entry falls in; and whatever cuts the upper level off
+/// leaves the lower one out, with what it holds.
+#[test]
+fn a_table_goes_one_level_down_and_comes_out_with_the_level_above() {
+    let mut s = world();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let space = obj_of(&s, root(SPACE));
+    let top = obj_of(&s, root(TABLES[0]));
+    ok(s.retype(u, Kind::PageTable, 0, &[root(8), root(9)]));
+    let (lower, spare) = (obj_of(&s, root(8)), obj_of(&s, root(9)));
+    ok(s.copy(root(FRAME), root(10), Rights::READ.union(Rights::WRITE)));
+
+    // One level down in a space that has a top table, with the rights
+    // a top table needs, and in one place.
+    ok(s.retype(u, Kind::AddressSpace, 0, &[root(7)]));
+    assert_eq!(
+        s.map_lower_table(root(8), root(7)),
+        Err(Error::NotConfigured)
+    );
+    ok(s.copy(root(SPACE), root(11), Rights::READ));
+    assert_eq!(s.map_lower_table(root(8), root(11)), Err(Error::NoRights));
+    ok(s.delete(root(11), BIG).map(|_| ()));
+    assert_eq!(
+        s.map_lower_table(root(8), root(TABLES[0])),
+        Err(Error::WrongKind)
+    );
+    ok(s.map_lower_table(root(8), root(SPACE)));
+    assert_eq!(s.table_parent(lower), Some(top));
+    assert_eq!(s.table_children(top), Some(1));
+    assert_eq!(
+        s.map_lower_table(root(8), root(OTHER_SPACE)),
+        Err(Error::AlreadyMapped)
+    );
+    assert_eq!(s.map_table(root(8), root(7)), Err(Error::AlreadyMapped));
+    // A top table is not also a lower one.
+    assert_eq!(
+        s.map_lower_table(root(TABLES[1]), root(SPACE)),
+        Err(Error::AlreadyMapped)
+    );
+    s.check().unwrap();
+
+    // An address one level down needs its table, in this space.
+    let before = s.clone();
+    assert_eq!(
+        s.map_at(root(FRAME), root(SPACE), Some(spare), Access::Write, None),
+        Err(Error::NotConfigured)
+    );
+    assert_eq!(
+        s.map_at(
+            root(FRAME),
+            root(OTHER_SPACE),
+            Some(lower),
+            Access::Write,
+            None
+        ),
+        Err(Error::NotConfigured)
+    );
+    assert_eq!(
+        s.map_at(root(FRAME), root(SPACE), Some(space), Access::Write, None),
+        Err(Error::NotConfigured)
+    );
+    assert!(s == before);
+    ok(s.map_at(root(FRAME), root(SPACE), Some(lower), Access::Write, None));
+    assert_eq!(s.mapping(root(FRAME)).unwrap().unwrap().table, lower);
+    assert_eq!(
+        (s.table_entries(lower), s.table_entries(top)),
+        (Some(1), Some(0))
+    );
+    ok(s.store(root(FRAME)));
+    // The top table holds entries of its own beside the lower table.
+    ok(s.map(root(10), root(SPACE), Access::Write, None));
+    assert_eq!(s.table_entries(top), Some(1));
+    ok(s.unmap(root(10)));
+    s.check().unwrap();
+
+    // Neither comes out while something is in it.
+    assert_eq!(s.unmap_table(root(TABLES[0])), Err(Error::NotEmpty));
+    assert_eq!(s.unmap_table(root(8)), Err(Error::NotEmpty));
+
+    // Deleting the top table cannot be refused. The lower one is then
+    // installed nowhere, and what was mapped through it leads nowhere
+    // but still counts.
+    ok(s.delete(root(TABLES[0]), BIG).map(|_| ()));
+    s.check().unwrap();
+    assert_eq!(s.table_of(space), None);
+    assert_eq!(s.table_parent(lower), None);
+    assert_eq!(s.table_entries(lower), Some(1));
+    assert_eq!(s.store(root(FRAME)), Err(Error::NotMapped));
+    assert_eq!(s.seal(root(FRAME)), Err(Error::MappingConflict));
+    assert_eq!(s.unmap_table(root(8)), Err(Error::NotMapped));
+    // It goes in again only empty, as a top table or a lower one.
+    assert_eq!(s.map_table(root(8), root(SPACE)), Err(Error::NotEmpty));
+    assert_eq!(
+        s.map_lower_table(root(8), root(OTHER_SPACE)),
+        Err(Error::NotEmpty)
+    );
+    ok(s.unmap(root(FRAME)));
+    ok(s.map_table(root(8), root(SPACE)));
+    ok(s.map_lower_table(root(9), root(SPACE)));
+    s.check().unwrap();
+
+    // Destroying the space leaves its top table out with the lower one
+    // still in it; that top table goes in nowhere until it is empty.
+    ok(s.map_at(root(FRAME), root(SPACE), Some(spare), Access::Read, None));
+    ok(s.delete(root(SPACE), BIG).map(|_| ()));
+    s.check().unwrap();
+    assert_eq!(s.table_parent(lower), None);
+    assert_eq!(s.table_parent(spare), Some(lower));
+    assert_eq!(
+        s.map_table(root(8), root(OTHER_SPACE)),
+        Err(Error::AlreadyMapped)
+    );
+    ok(s.unmap_table(root(TABLES[1])));
+    assert_eq!(
+        s.map_table(root(8), root(OTHER_SPACE)),
+        Err(Error::NotEmpty)
+    );
+    assert_eq!(s.unmap_table(root(9)), Err(Error::NotEmpty));
+    ok(s.unmap(root(FRAME)));
+    ok(s.unmap_table(root(9)));
+    ok(s.map_table(root(8), root(OTHER_SPACE)));
+    ok(s.map(root(FRAME), root(OTHER_SPACE), Access::Write, None));
+    ok(s.store(root(FRAME)));
+    s.check().unwrap();
+}
+
 /// A table whose address space was destroyed is out, with its entries:
 /// it is installed again only when each has been removed.
 #[test]

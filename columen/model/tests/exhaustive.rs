@@ -49,9 +49,15 @@ enum Op {
     MakeDomain(SlotRef, SlotRef, SlotRef),
     MapTable(SlotRef, SlotRef),
     UnmapTable(SlotRef),
+    /// A writable mapping one level down: the third slot holds a
+    /// capability to the table that stands for the address. (The kernel
+    /// call takes an address and needs no such capability.)
+    MapUnder(SlotRef, SlotRef, SlotRef),
+    /// A table installed one level down in a space.
+    MapLower(SlotRef, SlotRef),
 }
 
-const KINDS: usize = 17;
+const KINDS: usize = 19;
 
 fn label(op: Op) -> usize {
     match op {
@@ -72,6 +78,8 @@ fn label(op: Op) -> usize {
         Op::MakeDomain(..) => 14,
         Op::MapTable(..) => 15,
         Op::UnmapTable(..) => 16,
+        Op::MapUnder(..) => 17,
+        Op::MapLower(..) => 18,
     }
 }
 
@@ -133,6 +141,7 @@ fn universe(slots: &[SlotRef]) -> Vec<Op> {
             ops.push(Op::Mint(a, b));
             ops.push(Op::Move(a, b));
             ops.push(Op::MapTable(a, b));
+            ops.push(Op::MapLower(a, b));
             for access in [Access::Read, Access::Write] {
                 ops.push(Op::Map(a, b, access, None));
             }
@@ -143,6 +152,7 @@ fn universe(slots: &[SlotRef]) -> Vec<Op> {
                 ops.push(Op::Bind(a, b, c));
                 ops.push(Op::Endorse(a, b, c));
                 ops.push(Op::MakeDomain(a, b, c));
+                ops.push(Op::MapUnder(a, b, c));
             }
         }
     }
@@ -169,7 +179,12 @@ fn apply<const O: usize, const C: usize>(s: &mut State<O, C>, op: Op) -> Result<
         Op::Endorse(f, g, d) => done(s.endorse(f, g, d)),
         Op::MakeDomain(u, c, d) => done(s.make_dma_domain(u, c, d)),
         Op::MapTable(t, sp) => done(s.map_table(t, sp)),
+        Op::MapLower(t, sp) => done(s.map_lower_table(t, sp)),
         Op::UnmapTable(t) => done(s.unmap_table(t)),
+        Op::MapUnder(f, sp, t) => {
+            let under = s.cap(t)?.ok_or(Error::EmptySlot)?.obj;
+            done(s.map_at(f, sp, Some(under), Access::Write, None))
+        }
     }
 }
 
@@ -259,7 +274,12 @@ fn step_rules<const O: usize, const C: usize>(
                 return Err("a ticket that does not name the endorsed frame, read only");
             }
         }
-        Op::Map(f, sp, access, grant) => {
+        Op::Map(..) | Op::MapUnder(..) => {
+            let (f, sp, access, grant, under) = match op {
+                Op::Map(f, sp, access, grant) => (f, sp, access, grant, None),
+                Op::MapUnder(f, sp, t) => (f, sp, Access::Write, None, Some(t)),
+                _ => return Err("unreachable"),
+            };
             let (Some(fc), Some(sc)) = (held(before, f), held(before, sp)) else {
                 return Err("a mapping of nothing");
             };
@@ -271,8 +291,22 @@ fn step_rules<const O: usize, const C: usize>(
             }
             // The kernel makes no table: the entry goes into the one that
             // was installed, and that table counts it.
-            let Some(table) = before.table_of(sc.obj) else {
+            let Some(top) = before.table_of(sc.obj) else {
                 return Err("a mapping into a space with no page table");
+            };
+            // One level down, the table is one installed in the top
+            // table of this space.
+            let table = match under {
+                None => top,
+                Some(t) => {
+                    let Some(tc) = held(before, t) else {
+                        return Err("a mapping at an address named by nothing");
+                    };
+                    if tc.kind != Kind::PageTable || before.table_parent(tc.obj) != Some(top) {
+                        return Err("a mapping under a table that is not in this space");
+                    }
+                    tc.obj
+                }
             };
             let entries = |s: &State<O, C>| s.table_entries(table);
             if after.mapping(f).ok().flatten().map(|m| m.table) != Some(table)
@@ -306,7 +340,7 @@ fn step_rules<const O: usize, const C: usize>(
                 }
             }
         }
-        Op::MapTable(t, sp) => {
+        Op::MapTable(t, sp) | Op::MapLower(t, sp) => {
             let (Some(tc), Some(sc)) = (held(before, t), held(before, sp)) else {
                 return Err("a table installed from nothing, or into nothing");
             };
@@ -318,15 +352,30 @@ fn step_rules<const O: usize, const C: usize>(
             if !tc.rights.contains(Rights::WRITE) || !sc.rights.contains(Rights::WRITE) {
                 return Err("a table installed without write on the table and the space");
             }
-            if before.table_entries(tc.obj) != Some(0) {
+            if before.table_entries(tc.obj) != Some(0) || before.table_children(tc.obj) != Some(0) {
                 return Err("a table installed with entries in it");
             }
-            let installed = |s: &State<O, C>| slots_of(s).any(|sp| s.table_of(sp) == Some(tc.obj));
-            if installed(before) || before.table_of(sc.obj).is_some() {
-                return Err("a table installed in a second place, or over another");
+            if before.table_parent(tc.obj).is_some() {
+                return Err("a table installed in a second place");
             }
-            if after.table_of(sc.obj) != Some(tc.obj) {
-                return Err("a table that is not where it was installed");
+            let top = before.table_of(sc.obj);
+            if matches!(op, Op::MapLower(..)) {
+                // A level down: in the top table of this space, which
+                // counts it.
+                let Some(top) = top else {
+                    return Err("a lower table in a space with no top table");
+                };
+                let lower = |s: &State<O, C>| s.table_children(top);
+                if after.table_parent(tc.obj) != Some(top)
+                    || lower(after) != lower(before).and_then(|n| n.checked_add(1))
+                {
+                    return Err("a lower table that is not in the top table, or not counted");
+                }
+            } else if top.is_some()
+                || after.table_of(sc.obj) != Some(tc.obj)
+                || after.table_parent(tc.obj) != Some(sc.obj)
+            {
+                return Err("a top table installed over another, or not where it was installed");
             }
         }
         Op::UnmapTable(t) => {
@@ -336,8 +385,11 @@ fn step_rules<const O: usize, const C: usize>(
             if tc.kind != Kind::PageTable || !tc.rights.contains(Rights::WRITE) {
                 return Err("a table taken out without the write right on it");
             }
-            if before.table_entries(tc.obj) != Some(0) {
+            if before.table_entries(tc.obj) != Some(0) || before.table_children(tc.obj) != Some(0) {
                 return Err("a table taken out with entries in it");
+            }
+            if before.table_parent(tc.obj).is_none() || after.table_parent(tc.obj).is_some() {
+                return Err("a table taken out that was not in, or is still in");
             }
         }
         // `store` stands for hardware: its rule looks only at the mapping,
@@ -349,7 +401,10 @@ fn step_rules<const O: usize, const C: usize>(
             if m.access != Access::Write || before.is_sealed(frame) {
                 return Err("a store through a mapping that is not writable, or to a sealed frame");
             }
-            if before.table_of(m.space) != Some(m.table) {
+            // The walk from the space reaches the table that holds the
+            // entry: its top table, or one installed in that.
+            let top = before.table_of(m.space);
+            if top.is_none() || (top != Some(m.table) && before.table_parent(m.table) != top) {
                 return Err("a store through a table that is not installed in the space");
             }
             let version = |s: &State<O, C>| s.frame_version(frame);
@@ -360,11 +415,6 @@ fn step_rules<const O: usize, const C: usize>(
         _ => {}
     }
     Ok(())
-}
-
-/// Every object identifier the model could use.
-fn slots_of<const O: usize, const C: usize>(_: &State<O, C>) -> impl Iterator<Item = ObjId> {
-    (0..O as u16).map(ObjId)
 }
 
 fn env(name: &str, default: usize) -> usize {
@@ -624,6 +674,20 @@ fn worlds() -> Vec<(&'static str, W)> {
     s.retype(u, Kind::AddressSpace, 0, &[at(0, 3)]).unwrap();
     s.retype(u, Kind::PageTable, 0, &[TABLE]).unwrap();
     out.push(("a table that is out", s));
+
+    // Two levels: a top table with a lower one in it, a frame mapped
+    // through the lower one, and a third table that is out.
+    let mut s = fresh();
+    s.retype(u, Kind::Frame, 0, &[at(0, 2)]).unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[at(0, 3)]).unwrap();
+    table(&mut s, at(0, 3));
+    s.retype(u, Kind::PageTable, 0, &[at(0, 4), at(0, 5)])
+        .unwrap();
+    s.map_lower_table(at(0, 4), at(0, 3)).unwrap();
+    let lower = s.cap(at(0, 4)).unwrap().unwrap().obj;
+    s.map_at(at(0, 2), at(0, 3), Some(lower), Access::Write, None)
+        .unwrap();
+    out.push(("two levels of tables", s));
 
     // Device memory with a frame made from it, an address space and a
     // grant bound to that space: what a driver cell holds.

@@ -822,3 +822,42 @@ Accepted by the reviewer: growth measured on steps only (rounds stay within twic
 the capabilities); the scan of empty slots, which is of the order of the memory
 being revoked. For `columen-core`: keep a count of occupied slots in each CNode so
 the scan of a destruction stops when it reaches zero.
+
+## Change set 37 (b2d1fe1..), 2026-12-20: two levels of tables in the capability model
+
+First half of "addresses and table levels"; the joined model follows after review.
+
+- `map_lower_table(table, space)`: a table one level down, in the space's top
+  table. **Authority as in the ABI**: write on the table and on the space; no
+  capability to the top table. (A first draft named the upper table by a capability
+  to it; that asked for a different authority than `AddressSpace.MapTable` and was
+  dropped before review.)
+- `map_at(frame, space, under, ..)`: `under` is the lower table the address falls
+  in, named by object as the address would name it, with no capability.
+- `Obj.tables` counts the lower tables of a top table. `unmap_table` and both
+  installs refuse a table that holds mappings or tables (`NotEmpty`).
+- `detach`: when a top table dies, every table in it is installed nowhere and keeps
+  its entries; when a space dies its top table is out and keeps its lower tables.
+  A mapping is live only if its table is the top table of its space or in it.
+- Invariant `TableAccounting` also recounts lower tables and refuses a third level.
+- Tests: `a_table_goes_one_level_down_and_comes_out_with_the_level_above`; the
+  exhaustive test has operations `MapLower` and `MapUnder`, a two-level world and
+  step rules for both (19 kinds of operation, about 50 s).
+
+Planted faults: 7 of 8 found (installed with entries or tables in it; taken out
+with tables in it; lower tables keep their place when the upper dies; any table
+stands for an address; the parent does not count; a lower table already installed
+elsewhere; no right on the space needed). Not found, and I believe not findable: a
+mapping counted live whatever its top table is installed in. Under the other rules
+a top table with a table in it is never installed anywhere else, so the extra check
+is a second lock on the same door.
+
+Stated simplifications: two levels; no index within a table, so "this address is
+taken" exists only as one mapping per frame capability; a 2 MiB frame and a 4 KiB
+frame map alike; cost in the model of cutting lower tables loose is a scan of the
+object table (in the kernel: the 512 entries of the dying table). Not in
+`tests/random.rs`. Not in the joined model.
+
+For the joined model (next): a core remembers a pointer per level; a record that
+takes a top table out names every table below it, each held until answered; a
+lower table cut loose goes in nowhere (`MapTable` reads `Busy`) until then.

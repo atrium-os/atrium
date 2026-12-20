@@ -16,9 +16,11 @@
 //! A mapping is "this capability maps its frame into that address space
 //! with this access", and it is an entry in the page table installed in
 //! that address space. The kernel never makes a table: `map` refuses
-//! where none is installed. One table per space and no addresses; the
-//! rules that matter here are who may install a table, that only an empty
-//! one is installed, in one place, and that a mapping is removed by
+//! where none is installed. Two levels of tables and no addresses (an
+//! address is the table its entry falls in); the rules that matter here
+//! are who may install a table, that only an empty one is installed, in
+//! one place, that a table comes out with everything below it when what
+//! is above it goes, and that a mapping is removed by
 //! looking at the table object that holds it and never by a walk from the
 //! root (kernel spec §3.6).
 //!
@@ -80,6 +82,27 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         access: Access,
         grant: Option<SlotRef>,
     ) -> Result<(), Error> {
+        self.map_at(frame, space, None, access, grant)
+    }
+
+    /// [`State::map`] at an address one level down: the entry goes into
+    /// the table `under`, which stands for the address and must be
+    /// installed in the space's top table. `None` is an address whose
+    /// entry is in the top table itself. The caller needs no capability
+    /// to `under`: the kernel finds the table by walking from the space,
+    /// as it does for any address.
+    ///
+    /// # Errors
+    /// As `map`; `NotConfigured` also if `under` is not a table installed
+    /// in the top table of this space.
+    pub fn map_at(
+        &mut self,
+        frame: SlotRef,
+        space: SlotRef,
+        under: Option<ObjId>,
+        access: Access,
+        grant: Option<SlotRef>,
+    ) -> Result<(), Error> {
         let fcap = self.cap(frame)?.ok_or(Error::EmptySlot)?;
         let scap = self.cap(space)?.ok_or(Error::EmptySlot)?;
         let dma = match scap.kind {
@@ -102,7 +125,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let so = *self.obj(scap.obj)?;
         let space_born = so.born;
-        let (table, table_born) = so.table.ok_or(Error::NotConfigured)?;
+        let top = so.table.ok_or(Error::NotConfigured)?;
+        let (table, table_born) = match under {
+            None => top,
+            Some(t) => {
+                let lower = self
+                    .objs
+                    .get(usize::from(t.0))
+                    .filter(|o| o.kind == Some(Kind::PageTable) && o.installed == Some(top))
+                    .ok_or(Error::NotConfigured)?;
+                (t, lower.born)
+            }
+        };
         let fo = *self.obj(fcap.obj)?;
         // One device does not reach another's registers: that would go
         // round the second device's driver, and without access control
@@ -173,17 +207,37 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
-    /// Install the page table named by the capability in `table` in the
-    /// address space or DMA domain named by the capability in `space`.
-    /// Only an empty table is installed, and in one place: otherwise the
-    /// entries it holds would become translations of the new space
-    /// without any `map`, or one table would serve two spaces.
+    /// Install the page table named by the capability in `table` as the
+    /// top table of the address space or DMA domain named by the
+    /// capability in `space`. Only an empty table is installed, and in
+    /// one place: otherwise the entries it holds would become
+    /// translations of the new space without any `map`, or one table
+    /// would serve two spaces.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` (needs the
     /// write right on both), `AlreadyMapped` (the table is installed
-    /// somewhere, or the space already has one), `NotEmpty`.
+    /// somewhere, or the space already has a top table), `NotEmpty`.
     pub fn map_table(&mut self, table: SlotRef, space: SlotRef) -> Result<(), Error> {
+        self.install(table, space, false)
+    }
+
+    /// Install the page table named by the capability in `table` one
+    /// level down in the space named by the capability in `space`: in
+    /// its top table. The authority is the same as for the top table,
+    /// write on the table and on the space; the kernel reaches the top
+    /// table by walking from the space, and no capability to it is
+    /// needed. Two levels and no more: nothing is installed in a lower
+    /// table but mappings.
+    ///
+    /// # Errors
+    /// As `map_table`, without the second case of `AlreadyMapped`;
+    /// `NotConfigured` if the space has no top table.
+    pub fn map_lower_table(&mut self, table: SlotRef, space: SlotRef) -> Result<(), Error> {
+        self.install(table, space, true)
+    }
+
+    fn install(&mut self, table: SlotRef, space: SlotRef, lower: bool) -> Result<(), Error> {
         let tcap = self.cap(table)?.ok_or(Error::EmptySlot)?;
         let scap = self.cap(space)?.ok_or(Error::EmptySlot)?;
         if tcap.kind != Kind::PageTable
@@ -196,20 +250,27 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let to = *self.obj(tcap.obj)?;
         let so = *self.obj(scap.obj)?;
-        if to.installed.is_some() || so.table.is_some() {
+        if to.installed.is_some() || (!lower && so.table.is_some()) {
             return Err(Error::AlreadyMapped);
         }
-        if to.entries != 0 {
+        if to.entries != 0 || to.tables != 0 {
             return Err(Error::NotEmpty);
         }
-        self.obj_mut(tcap.obj)?.installed = Some((scap.obj, so.born));
-        self.obj_mut(scap.obj)?.table = Some((tcap.obj, to.born));
+        if lower {
+            let (top, top_born) = so.table.ok_or(Error::NotConfigured)?;
+            self.obj_mut(tcap.obj)?.installed = Some((top, top_born));
+            let p = self.obj_mut(top)?;
+            p.tables = p.tables.checked_add(1).ok_or(Error::Internal)?;
+        } else {
+            self.obj_mut(tcap.obj)?.installed = Some((scap.obj, so.born));
+            self.obj_mut(scap.obj)?.table = Some((tcap.obj, to.born));
+        }
         Ok(())
     }
 
     /// Take the page table named by the capability in `table` out of
-    /// where it is installed. It must be empty; afterwards it can be
-    /// installed again.
+    /// where it is installed. It must be empty, of mappings and of lower
+    /// tables; afterwards it can be installed again.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` (needs the
@@ -226,20 +287,37 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if to.installed.is_none() {
             return Err(Error::NotMapped);
         }
-        if to.entries != 0 {
+        if to.entries != 0 || to.tables != 0 {
             return Err(Error::NotEmpty);
         }
         self.detach(tcap.obj)
     }
 
-    /// Cut the link between a page table and the space it is installed
-    /// in, from either end. What is mapped through the table stays
-    /// recorded in the frame capabilities, and counted, until each is
-    /// unmapped.
+    /// Cut a page table, or an address space, loose from what it is
+    /// linked to, from either end: a table from where it is installed and
+    /// from the tables installed in it, a space from its top table. What
+    /// is mapped through a table stays recorded in the frame
+    /// capabilities, and counted, until each is unmapped; a table that
+    /// was installed in this one is installed nowhere afterwards, with
+    /// whatever it holds.
     pub(crate) fn detach(&mut self, id: ObjId) -> Result<(), Error> {
         let o = self.obj_mut(id)?;
+        let born = o.born;
         let other = match o.kind {
-            Some(Kind::PageTable) => o.installed.take(),
+            Some(Kind::PageTable) => {
+                // The tables below lose their place with it.
+                if o.tables != 0 {
+                    o.tables = 0;
+                    for lower in &mut self.objs {
+                        if lower.kind == Some(Kind::PageTable)
+                            && lower.installed == Some((id, born))
+                        {
+                            lower.installed = None;
+                        }
+                    }
+                }
+                self.obj_mut(id)?.installed.take()
+            }
             Some(Kind::AddressSpace | Kind::DmaDomain) => o.table.take(),
             _ => None,
         };
@@ -248,7 +326,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         let p = self.obj_mut(other)?;
         match p.kind {
-            Some(Kind::PageTable) => p.installed = None,
+            Some(Kind::PageTable) if p.installed == Some((id, born)) => p.installed = None,
+            Some(Kind::PageTable) => {
+                p.tables = p.tables.checked_sub(1).ok_or(Error::Internal)?;
+            }
             Some(Kind::AddressSpace | Kind::DmaDomain) => p.table = None,
             _ => return Err(Error::Internal),
         }

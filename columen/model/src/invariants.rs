@@ -591,7 +591,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let bad = Err(Violation::TableAccounting(id));
         let is_table = o.kind == Some(Kind::PageTable);
         let is_space = matches!(o.kind, Some(Kind::AddressSpace | Kind::DmaDomain));
-        if !is_table && (o.installed.is_some() || o.entries != 0) {
+        if !is_table && (o.installed.is_some() || o.entries != 0 || o.tables != 0) {
             return bad;
         }
         if !is_space && o.table.is_some() {
@@ -609,6 +609,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         match other(o.installed) {
             None => {}
             Some(Some(p)) if p.table == Some((id, o.born)) && o.caps != 0 => {}
+            // One level down: in a table that is not itself a level down.
+            Some(Some(p))
+                if p.kind == Some(Kind::PageTable)
+                    && o.caps != 0
+                    && o.tables == 0
+                    && !matches!(other(p.installed), Some(Some(q)) if q.kind == Some(Kind::PageTable)) =>
+                {}
             Some(_) => return bad,
         }
         match other(o.table) {
@@ -627,6 +634,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 })
                 .count();
             if u32::try_from(n).ok() != Some(o.entries) {
+                return bad;
+            }
+            let lower = self
+                .objs
+                .iter()
+                .filter(|t| t.kind == Some(Kind::PageTable) && t.installed == Some((id, o.born)))
+                .count();
+            if u32::try_from(lower).ok() != Some(o.tables) {
                 return bad;
             }
         }

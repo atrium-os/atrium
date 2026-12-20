@@ -536,10 +536,19 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
   the table object and its generation, and its removal looks only there; the last
   capability to a table, or to its address space, takes the table out as it is. The
   invariants recount every table's entries from the mapping records in every state.
-  The model has one table per address space or DMA domain and no addresses, so the
-  level of a table, the trap page's address, the user range and the large-page rule
-  are spec text only. The invalidation of table pointers is in the joined model
-  (§5.5).
+  Since change set 37 the capability model has two levels: a top table per address
+  space or DMA domain and tables installed in it (`map_lower_table`, with the same
+  rights as the top table: write on the table and on the space, no capability to
+  the table above, since the kernel reaches that by its own walk). An address is
+  the table its entry falls in (`map_at`); a mapping there is live only while its
+  table is in the top table and the top table in the space. A table comes out
+  only when it holds neither mappings nor tables; the last capability to a top
+  table, or to its space, cannot be refused, and then every table below is
+  installed nowhere, with what it holds, until it has been emptied. Two levels
+  stand for any number: the rules do not look at how deep a table is, only at what
+  is above and below it. The trap page's address, the user range and the
+  large-page rule remain spec text only. The invalidation of table pointers is in
+  the joined model (§5.5), which still has one level.
 - **Three counts per frame**: writable CPU mappings, writable DMA mappings, executable
   mappings. They change only where a mapping is made or removed, and the invariants
   recount them from the capabilities at every step.
@@ -1015,7 +1024,8 @@ sealed frame that is run, with a frame a device writes), six in the long run, wi
 long random sequences. A removing call that waits always leaves fewer capabilities
 than it found, so it cannot be made to go round. With any one of the eight rules off,
 a step-by-step test of that rule and the enumeration find the failure. Not in the
-join yet: addresses as such (so one table per address space, and no levels), and
+join yet: the second level of tables that the capability model has since change set
+37 (so one table per address space there), and
 the remaining points of the list at the end of the findings register.
 
 Not covered yet, and open: telling only the cores that can hold the translation
