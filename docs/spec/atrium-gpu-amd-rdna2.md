@@ -159,3 +159,25 @@ succeeded. Log: [kmod-attach.txt](../igpu-runs/igpu-20261220T181316Z/kmod-attach
 Next: the PSP ring on the platform PSP (KM ring create through
 `C2PMSG_64`, TMR in the carve-out), then `LOAD_IP_FW` for the TOC, TA and
 the CP/SDMA/RLC images `fw.rs` now parses.
+
+### The PSP answers (2026-12-20)
+
+`rdna2/rdna2_psp.c`, behind `kenv hw.atrium_rdna2.psp=1`: map BAR0, take
+the carve-out's MC base from MMHUB 2.4 `FB_LOCATION_BASE` (`0xf400` →
+MC `0xF4_0000_0000`), destroy any stale ring, create a 4 KiB KM ring at
+carve-out +65 MiB through `C2PMSG_69/70/71/64`, and submit `LOAD_TOC`
+with the image from `psp_13_0_5_toc.bin` (`PspTocV1`, 1536 bytes). CPU
+writes reach the PSP after an HDP flush through NBIF 7.3 segment 2
+(`BIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL`). Detach destroys the ring.
+
+On the iGPU: ring created (`C2PMSG_64` `0x80020000`), `LOAD_TOC` status 0,
+fence returned, **TMR size `0xa00000` (10 MiB)**, the same size Linux
+reserves for this part ("reserve 0xa00000 ... for PSP TMR"). Attach,
+detach, attach, detach in one guest gave the same result both times, so the
+PSP takes a fresh ring after ours is destroyed.
+Log: [psp-toc.txt](../igpu-runs/igpu-20261220T181715Z/psp-toc.txt).
+
+Next: `SETUP_TMR` (10 MiB in the carve-out, 1 MiB aligned, kept clear of
+the discovery table at the top), then `LOAD_TA`/ASD if the APU needs it, then
+`LOAD_IP_FW` for RLC, CP (CE/PFP/ME/MEC with MEC jump table) and SDMA, and
+RLC autoload.

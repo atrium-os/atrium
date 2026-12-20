@@ -30,3 +30,37 @@ pub unsafe extern "C" fn atrium_rdna2_discovery_parse(
     let (b, o) = unsafe { (core::slice::from_raw_parts(bin, len), &mut *out) };
     ipinfo::fill(b, o)
 }
+
+#[allow(dead_code)]
+#[path = "../rs/fw.rs"]
+pub mod fw;
+
+/// The PSP table of contents image inside a v1.x TOC file: writes its byte
+/// offset and size and returns 0, or a negative code if the file is refused.
+///
+/// # Safety
+/// `bin` points to `len` readable bytes; `off` and `size` are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atrium_rdna2_psp_toc(
+    bin: *const u8,
+    len: usize,
+    off: *mut u32,
+    size: *mut u32,
+) -> i32 {
+    if bin.is_null() || off.is_null() || size.is_null() {
+        return -1;
+    }
+    // SAFETY: per the contract above.
+    let b = unsafe { core::slice::from_raw_parts(bin, len) };
+    match fw::PspTocV1::parse(b) {
+        Ok(t) => {
+            // SAFETY: per the contract above.
+            unsafe {
+                *off = t.image.offset;
+                *size = t.image.size;
+            }
+            0
+        }
+        Err(_) => -2,
+    }
+}

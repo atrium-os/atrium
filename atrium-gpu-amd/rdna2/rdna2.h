@@ -35,6 +35,8 @@ struct rdna2_ip_info {
 };
 int	atrium_rdna2_discovery_parse(const uint8_t *bin, size_t len,
 	    struct rdna2_ip_info *out);			/* Rust, rdna2_rs.rs */
+int	atrium_rdna2_psp_toc(const uint8_t *bin, size_t len, uint32_t *off,
+	    uint32_t *size);				/* Rust, rdna2_rs.rs */
 
 struct rdna2_softc {
 	device_t		dev;
@@ -46,7 +48,16 @@ struct rdna2_softc {
 	bus_size_t		pcie_index, pcie_data;
 	bool			indirect_ok;	/* pair passed its self-check */
 	struct mtx		ind_mtx;	/* serialises the indirect pair */
+	struct resource		*vram;		/* BAR0, the carve-out window */
+	int			vram_rid;
+	uint64_t		fb_mc;		/* MC address of carve-out byte 0 */
+	bool			psp_ring;	/* our KM ring exists on the PSP */
+	uint32_t		psp_fence;
+	uint32_t		tmr_size;	/* from LOAD_TOC */
 };
+
+int	rdna2_psp_start(struct rdna2_softc *sc);	/* rdna2_psp.c */
+void	rdna2_psp_stop(struct rdna2_softc *sc);
 
 static inline uint32_t
 rdna2_rreg(struct rdna2_softc *sc, bus_size_t off)

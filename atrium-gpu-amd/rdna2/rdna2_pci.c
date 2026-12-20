@@ -11,9 +11,10 @@
  *
  * Attach maps BAR5, reads the discovery table again into the softc, checks
  * NBIO's indirect register pair against a register BAR5 also reaches, and
- * reports the pre-driver state of the PSP, SMU, MMHUB and GC. It writes
- * nothing but the MM_INDEX window and the PCIE_INDEX2 pointer; it does not
- * enable bus mastering. Later stages add the PSP ring and microcode load.
+ * reports the pre-driver state of the PSP, SMU, MMHUB and GC. By default it
+ * writes nothing but the MM_INDEX window and the PCIE_INDEX2 pointer, and it
+ * never enables bus mastering; hw.atrium_rdna2.psp=1 adds the PSP's KM ring
+ * and LOAD_TOC (rdna2_psp.c).
  */
 #include "rdna2.h"
 
@@ -261,6 +262,8 @@ rdna2_detach(device_t dev)
 	struct rdna2_softc *sc = device_get_softc(dev);
 
 	if (sc->regs != NULL)
+		rdna2_psp_stop(sc);
+	if (sc->regs != NULL)
 		bus_release_resource(dev, SYS_RES_MEMORY, sc->regs_rid,
 		    sc->regs);
 	sc->regs = NULL;
@@ -305,7 +308,24 @@ rdna2_attach(device_t dev)
 	device_printf(dev, "indirect pair %s\n",
 	    sc->indirect_ok ? "self-checked" : "not available");
 	rdna2_report_state(sc);
-	device_printf(dev, "stage 1 skeleton attached; no engine started\n");
+
+	/*
+	 * Stage 1 (kenv hw.atrium_rdna2.psp=1): KM ring on the platform PSP
+	 * and LOAD_TOC. Off by default; detach destroys the ring again.
+	 */
+	{
+		int psp = 0, err;
+
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.psp", &psp);
+		if (psp) {
+			err = rdna2_psp_start(sc);
+			device_printf(dev, "stage 1 PSP: %s (%d)\n",
+			    err == 0 ? "ring up, TOC loaded" : "failed", err);
+		} else {
+			device_printf(dev, "stage 1 skeleton attached; no "
+			    "engine started\n");
+		}
+	}
 	return (0);
 }
 
