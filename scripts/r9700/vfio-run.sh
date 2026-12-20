@@ -1,14 +1,19 @@
 #!/bin/bash
 # vfio-run.sh — lock-guarded Vaahana KVM + VFIO runner for the Hostkey R9700 box.
 #
-# Enforces exclusive access to the R9700 IOMMU group, binds BOTH 0000:03:00.0
+# Enforces exclusive access to the R9700's IOMMU group(s), binds BOTH 0000:03:00.0
 # (R9700) and 0000:03:00.1 (HDMI audio) to vfio-pci, boots a disposable clone
 # of the FreeBSD guest under Vaahana KVM with --vfio 0000:03:00.0, stages the
 # latest host-built kmods/tests with SHA-256 verification, runs the requested
 # command inside the guest, pulls back /root/runs/* evidence, powers off
 # cleanly, and restores original host PCI drivers + bridge bindings.
 #
-# Usage (on Hostkey Ubuntu as root):
+# Works on the Hostkey box (GPU + audio share one IOMMU group) and on
+# girivs-ubuntu (each function has its own group). The upstream PCIe bridges
+# are read from sysfs. It refuses to take the card while one of its display
+# connectors is connected, so it never pulls the card out from under a desktop.
+#
+# Usage (on the R9700 box's Ubuntu as root):
 #   vfio-run.sh --identify
 #   vfio-run.sh render
 #   vfio-run.sh 5f
@@ -32,7 +37,10 @@ SMP="${SMP:-4}"
 GPU_BDF="${GPU_BDF:-0000:03:00.0}"
 AUDIO_BDF="${AUDIO_BDF:-0000:03:00.1}"
 KEEP_VFIO="${KEEP_VFIO:-0}"
-BRIDGES=(0000:00:01.0 0000:00:01.2 0000:01:00.0 0000:02:00.0)
+# The PCIe bridges above the GPU, from the root port down: the device's sysfs
+# path, minus the root complex and the device itself.
+mapfile -t BRIDGES < <(readlink -f "/sys/bus/pci/devices/$GPU_BDF" | tr '/' '\n' \
+    | grep -E '^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$' | grep -vx "$GPU_BDF")
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 EVIDENCE_DIR="${EVIDENCE_DIR:-/root/evidence/$STAMP}"
@@ -147,18 +155,34 @@ flock -x 9
 
 ulimit -l unlimited || die "cannot raise RLIMIT_MEMLOCK"
 
-GRP=$(iommu_group "$GPU_BDF")
-[ "$GRP" = "$(iommu_group "$AUDIO_BDF")" ] || die "GPU and HDMI audio in different IOMMU groups"
-for d in "/sys/kernel/iommu_groups/$GRP/devices"/*; do
-    n=$(basename "$d")
-    case "$n" in
-        "$GPU_BDF"|"$AUDIO_BDF"|0000:00:01.0|0000:00:01.2|0000:01:00.0|0000:02:00.0) ;;
-        *) die "unexpected device $n in IOMMU group $GRP" ;;
-    esac
+[ "${#BRIDGES[@]}" -ge 1 ] || die "no PCIe bridges found above $GPU_BDF"
+GROUPS_SEEN=""
+for f in "$GPU_BDF" "$AUDIO_BDF"; do
+    GRP=$(iommu_group "$f")
+    case " $GROUPS_SEEN " in *" $GRP "*) continue ;; esac
+    GROUPS_SEEN="$GROUPS_SEEN $GRP"
+    for d in "/sys/kernel/iommu_groups/$GRP/devices"/*; do
+        n=$(basename "$d")
+        ok=0
+        for allowed in "$GPU_BDF" "$AUDIO_BDF" "${BRIDGES[@]}"; do
+            [ "$n" = "$allowed" ] && ok=1
+        done
+        [ "$ok" = 1 ] || die "unexpected device $n in IOMMU group $GRP"
+    done
+    if [ -e "/dev/vfio/$GRP" ] && lsof "/dev/vfio/$GRP" >/dev/null 2>&1; then
+        die "/dev/vfio/$GRP already open by another process"
+    fi
 done
-if [ -e "/dev/vfio/$GRP" ] && lsof "/dev/vfio/$GRP" >/dev/null 2>&1; then
-    die "/dev/vfio/$GRP already open by another process"
-fi
+log "IOMMU groups:$GROUPS_SEEN; bridges: ${BRIDGES[*]}"
+
+# Never take the card while it drives a monitor: unbinding amdgpu would kill
+# the host's desktop session.
+for st in "/sys/bus/pci/devices/$GPU_BDF"/drm/card*/card*-*/status; do
+    [ -e "$st" ] || continue
+    if [ "$(cat "$st")" = "connected" ]; then
+        die "$GPU_BDF drives a connected display ($(basename "$(dirname "$st")")); move the monitor to another GPU first"
+    fi
+done
 
 ORIG_GPU_DRV=$(pci_drv "$GPU_BDF")
 ORIG_AUDIO_DRV=$(pci_drv "$AUDIO_BDF")
