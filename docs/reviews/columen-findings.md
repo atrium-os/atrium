@@ -800,3 +800,19 @@ As model or spec items, none of them started:
 6. Addresses and table levels: one record covers all levels freed by one detach.
 7. Device memory, the memory type of a mapping (C30-3) and slot addresses in the
    joined model.
+
+## From the review of change set 35 (3fcaf09..5e65364), 2026-12-20
+
+Probe `reviews/columen/cs35-probe-zombie-jump.rs`. No High; the model stands, the
+check was wrong.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C35-1 | med | the measure added a CNode's contents and scan only once a zombie existed, so it jumped up on the revoker's own round that began the destruction; the world started after the jump and never saw it | **fixed** in change set 36: counted from the start for every CNode all of whose capabilities are to be removed, nested ones and what is below an owner's untyped capability inside one included; one more step for a destruction not yet begun (the round that finds the last capability only marks it, which the first run of the new world showed). Two start states, one round before a destruction begins and just after; a CNode inside the CNode; a second capability to the outer one |
+| C35-2 | low | the scan count and the sweep of dying CNodes were global | **fixed**: `State::slots_to_scan(cnode)`, and only CNodes reached from the revoked slot |
+| C35-3 | low | the fault "a zombie met by a revoke is left alone" was caught only by a time limit | **fixed**: the world asserts that a revoke with a budget of 10,000 steps is done |
+
+Accepted by the reviewer: growth measured on steps only (rounds stay within twice
+the capabilities); the scan of empty slots, which is of the order of the memory
+being revoked. For `columen-core`: keep a count of occupied slots in each CNode so
+the scan of a destruction stops when it reaches zero.

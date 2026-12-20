@@ -909,17 +909,26 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(self.slot(r)?.revoking)
     }
 
-    /// The slots that the destructions of CNodes now under way have still
-    /// to look at: for each CNode being destroyed, those from its scan
-    /// position to its end. For checkers: with the capabilities left to
-    /// remove it bounds the steps a revoke or a delete still needs.
+    /// The capability physically in a slot, usable or not: also a zombie
+    /// and a capability in a CNode that is being destroyed. For checkers;
+    /// no caller of the kernel can ask this.
     #[must_use]
-    pub fn slots_to_scan(&self) -> usize {
-        self.objs
-            .iter()
-            .filter(|o| o.dying)
-            .map(|o| CN.saturating_sub(usize::from(o.scan)))
-            .fold(0usize, usize::saturating_add)
+    pub fn held_cap(&self, r: SlotRef) -> Option<Cap> {
+        self.slot(r).ok().and_then(|s| s.cap)
+    }
+
+    /// How many capabilities name the object. For checkers.
+    #[must_use]
+    pub fn caps_to(&self, id: ObjId) -> u32 {
+        self.obj(id).map_or(0, |o| o.caps)
+    }
+
+    /// The slots of a CNode that its destruction, begun or not, has still
+    /// to look at: those from its scan position to its end. For checkers.
+    #[must_use]
+    pub fn slots_to_scan(&self, cnode: ObjId) -> usize {
+        self.obj(cnode)
+            .map_or(0, |o| CN.saturating_sub(usize::from(o.scan)))
     }
 
     /// Whether the slot holds a capability that has at least one child in

@@ -928,41 +928,76 @@ fn every_slot() -> impl Iterator<Item = SlotRef> {
 
 /// What a revoke of `slot` has still to do, as a pair compared in order:
 /// the steps to take, then the mappings to remove. A step removes a
-/// capability or looks at a slot of a CNode being destroyed. The
-/// capabilities are everything below `slot` in the derivation tree and,
-/// if a capability below it is the last one to a CNode being destroyed,
-/// what is left inside a CNode being destroyed: those are not below
-/// `slot`, yet the revoke has to empty them out (review finding C34-1).
-/// (All such CNodes are counted, not only that one; the worlds here have
-/// one at a time.)
+/// capability or looks at one slot of a CNode being destroyed.
+///
+/// The capabilities to remove are everything below `slot` in the
+/// derivation tree; for every CNode all of whose capabilities are among
+/// those, what is inside it, since removing the last one destroys it;
+/// and what is below an owner's capability to untyped memory inside such
+/// a CNode, since deleting that deletes what was made through it. A
+/// CNode to destroy also costs a look at each of its slots not yet looked
+/// at, and one step to begin. All of this is counted from the start, whether the destruction
+/// has begun or not, so that its beginning changes nothing (review
+/// findings C34-1, C35-1).
 fn work(s: &S, slot: SlotRef) -> (usize, usize) {
-    let is_below = |r: &SlotRef| {
+    let below = |top: SlotRef, r: &SlotRef| {
         let mut at = *r;
         for _ in 0..=14 * 16 {
             match s.parent_of(at) {
-                Ok(Some(p)) if p == slot => return true,
+                Ok(Some(p)) if p == top => return true,
                 Ok(Some(p)) => at = p,
                 _ => return false,
             }
         }
         false
     };
-    let mut mine: Vec<SlotRef> = every_slot()
-        .filter(|r| s.holds(*r))
-        .filter(is_below)
-        .collect();
-    let mut steps = mine.len();
-    if mine.iter().any(|r| s.is_zombie(*r) == Ok(true)) {
-        mine.extend(every_slot().filter(|r| s.holds(*r) && s.cap(*r).is_err()));
-        // A destruction looks at every slot of the CNode, the empty ones
-        // too, one a step.
-        steps = mine.len() + s.slots_to_scan();
+    let held: Vec<SlotRef> = every_slot().filter(|r| s.holds(*r)).collect();
+    let mut mine: Vec<SlotRef> = held.iter().copied().filter(|r| below(slot, r)).collect();
+    let mut doomed: Vec<ObjId> = Vec::new();
+    loop {
+        let mut more: Vec<SlotRef> = Vec::new();
+        for r in &mine {
+            let Some(cap) = s.held_cap(*r) else { continue };
+            if cap.kind == Kind::CNode && !doomed.contains(&cap.obj) {
+                let ours = mine
+                    .iter()
+                    .filter(|m| s.held_cap(**m).is_some_and(|c| c.obj == cap.obj))
+                    .count();
+                if u32::try_from(ours).ok() == Some(s.caps_to(cap.obj)) {
+                    doomed.push(cap.obj);
+                    more.extend(held.iter().copied().filter(|h| h.cnode == cap.obj));
+                }
+            }
+            if doomed.contains(&r.cnode)
+                && cap.kind == Kind::Untyped
+                && cap.rights.contains(Rights::REVOKE)
+            {
+                more.extend(held.iter().copied().filter(|h| below(*r, h)));
+            }
+        }
+        more.retain(|r| !mine.contains(r));
+        more.sort_by_key(|r| (r.cnode.0, r.index));
+        more.dedup();
+        if more.is_empty() {
+            break;
+        }
+        mine.extend(more);
     }
+    // Beginning a destruction is a step of its own: the round that finds
+    // the last capability to a CNode only marks it.
+    let begun = |c: &ObjId| {
+        mine.iter()
+            .any(|r| s.is_zombie(*r) == Ok(true) && s.held_cap(*r).is_some_and(|k| k.obj == *c))
+    };
+    let scans: usize = doomed
+        .iter()
+        .map(|c| s.slots_to_scan(*c) + usize::from(!begun(c)))
+        .sum();
     let mappings = mine
         .iter()
         .filter(|r| s.recorded_mapping(**r).is_some())
         .count();
-    (steps, mappings)
+    (mine.len() + scans, mappings)
 }
 
 fn capabilities(s: &S) -> usize {
@@ -1284,53 +1319,84 @@ fn every_short_interleaving_of_two_cores_keeps_every_invariant() {
     assert!(seen.tables_out > 0 && seen.table_busy > 0 && seen.cached > 0);
 }
 
-/// A CNode made from the boot untyped memory, holding capabilities to
-/// objects that were not; its only capability is in the root CNode.
+/// A CNode made from the boot untyped memory; its only capability is in
+/// the root CNode. It holds capabilities to objects that were not made
+/// from that memory, and the only capability to a second such CNode.
 const BOX: u16 = DEVICE_FRAME;
 
-/// A revoke of the boot untyped memory stopped where the CNode's
-/// destruction has begun and not ended.
-fn zombie_world() -> S {
+/// A revoke of the boot untyped memory, part done: stopped one round
+/// before the destruction of the CNode begins, and stopped where it has
+/// begun and not ended.
+fn zombie_worlds() -> [S; 2] {
     let mut s = world();
     let u = S::BOOT_UNTYPED_SLOT;
     s.retype(u, Kind::CNode, 0, &[root(BOX)]).unwrap();
     let cnode = s.cap(root(BOX)).unwrap().unwrap().obj;
     let inside = |index| SlotRef { cnode, index };
-    // Capabilities to objects that were not made from that memory: the
-    // revoke does not find them below the untyped capability, only
-    // inside the CNode once it has begun to destroy it.
+    // The revoke does not find these below the untyped capability, only
+    // inside the CNodes it has to destroy.
     s.copy(S::exec_grant_slot(), inside(0), Rights::ALL)
         .unwrap();
     s.copy(S::iommu_control_slot(), inside(1), Rights::ALL)
         .unwrap();
-    s.copy(S::exec_grant_slot(), inside(2), Rights::ALL)
+    s.retype(u, Kind::CNode, 0, &[inside(2)]).unwrap();
+    let inner = s.cap(inside(2)).unwrap().unwrap().obj;
+    s.copy(
+        S::exec_grant_slot(),
+        SlotRef {
+            cnode: inner,
+            index: 5,
+        },
+        Rights::ALL,
+    )
+    .unwrap();
+    // A second capability to the first CNode: it is destroyed when the
+    // later of the two goes.
+    s.copy(root(BOX), root(TICKET), Rights::ALL).unwrap();
+    // Made last, so removed first: the revoke is under way a round
+    // before it comes to the CNodes.
+    s.retype(u, Kind::Endpoint, 0, &[root(DEVICE_TABLE)])
         .unwrap();
     s.check().unwrap();
+    // A revoke with all the budget it wants ends.
+    let mut whole = s.clone();
+    assert_eq!(whole.revoke(u, 10_000), Ok(Progress::Done));
+    whole.check().unwrap();
+    assert_eq!(whole.cap(root(BOX)), Ok(None));
+
+    assert_eq!(s.revoke(u, 1), Ok(Progress::Preempted));
+    let mut before = s.clone();
     for _ in 0..64 {
-        if s.is_zombie(root(BOX)) == Ok(true) {
+        if every_slot().any(|r| s.is_zombie(r) == Ok(true)) {
             break;
         }
+        before = s.clone();
         assert_eq!(s.revoke(u, 1), Ok(Progress::Preempted));
         s.check().unwrap();
     }
-    assert_eq!(s.is_zombie(root(BOX)), Ok(true));
+    assert!(every_slot().any(|r| s.is_zombie(r) == Ok(true)));
+    assert!(!every_slot().any(|r| before.is_zombie(r) == Ok(true)));
     assert_eq!(s.is_revoking(u), Ok(true));
-    assert!(s.holds(inside(1)) && s.holds(inside(2)));
-    s
+    assert_eq!(before.is_revoking(u), Ok(true));
+    assert!(s.holds(inside(0)) && s.holds(inside(1)));
+    [before, s]
 }
 
-/// A revoke that meets a CNode in the middle of its destruction finishes
-/// that destruction, a step a round, among the other core's calls
-/// (review finding C34-1).
+/// A revoke that has to destroy CNodes, one inside the other, does so a
+/// step a round among the other core's calls, and the beginning of a
+/// destruction adds nothing to what it has left to do (review findings
+/// C34-1, C35-1).
 #[test]
 fn a_revoke_that_meets_a_cnode_being_destroyed_finishes_it() {
-    let start = J::<2>::new(zombie_world(), JoinRules::SPEC);
-    start.check().unwrap();
-    let seen = explore(JoinRules::SPEC, 4, start);
-    assert_eq!(seen.broken, None);
-    assert_eq!((seen.no_progress, seen.stuck, seen.put_off), (0, 0, 0));
-    assert_eq!((seen.revoke_grew, seen.revoke_idle), (0, 0));
-    assert!(seen.met_zombie > 10, "{}", seen.met_zombie);
+    for world in zombie_worlds() {
+        let start = J::<2>::new(world, JoinRules::SPEC);
+        start.check().unwrap();
+        let seen = explore(JoinRules::SPEC, 4, start);
+        assert_eq!(seen.broken, None);
+        assert_eq!((seen.no_progress, seen.stuck, seen.put_off), (0, 0, 0));
+        assert_eq!((seen.revoke_grew, seen.revoke_idle), (0, 0));
+        assert!(seen.met_zombie > 10, "{}", seen.met_zombie);
+    }
 }
 
 /// What the model says holds a call back (`held_back_by`) is what does,
