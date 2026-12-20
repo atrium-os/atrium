@@ -27,9 +27,9 @@ Yes, this is feasible—and **Windows PE32+ apps are the cleanest Day-1 target**
 
 ### Explicit Non-Goals
 
-- **No FreeBSD kernel Linuxulator / `linuxkpi` / `COMPAT_FREEBSD32` / Wine / XWayland:** `sys/conf/std.atrium` intentionally strips `linux`, `linuxkpi`, `COMPAT_FREEBSD32`, `SYSV*`, `vmm`, `evdev/uinput` ([kernel-hardening.md](kernel-hardening.md), [2026-11-07-linux-compat-scoping.md](../reviews/2026-11-07-linux-compat-scoping.md)). All foreign syscall/API emulation stays inside the untrusted app jail.
+- **No FreeBSD kernel Linuxulator / `linuxkpi` / `COMPAT_FREEBSD32` / Wine / XWayland:** `sys/conf/std.atrium` intentionally strips `linux`, `linuxkpi`, `COMPAT_FREEBSD32`, `SYSV*`, `evdev/uinput` ([kernel-hardening.md](kernel-hardening.md), [2026-11-07-linux-compat-scoping.md](../reviews/2026-11-07-linux-compat-scoping.md)). All foreign syscall/API emulation stays inside the untrusted app jail.
 - **No Pergola translation of foreign UIs:** Foreign apps keep their own rasterized pixel buffers framed by Atrium window chrome/bar/dock rules; we do not attempt Win32-to-Pergola or GTK/Qt-to-Pergola widget synthesis.
-- **No kernel hypervisor (`vmm.ko` / `Solum`):** Solum was dropped (2026-12-01). When strict Linux syscall isolation or `fork`/`execve` beyond process-emulator limits is needed later, user-space emulation (`vaahana-x86-sys::soft` / `Capsicum`) is preferred over kernel hypervisors unless explicitly revisited.
+- **No Solum:** Solum was dropped (2026-12-01). Revisited 2026-12-20: `vmm.ko` is loadable again (kernel-hardening.md §2) so Vaahana's `vaahana user` micro-VM lane can run full Linux GUI apps (Electron, e.g. Claude desktop) that exceed the process emulator; only jails in jaild's `[vmm]` policy get `allow.vmm`, never `allow.vmm_ppt`.
 - **No GPL/LGPL/OFL runtime components:** Zero Wine, zero LGPL Qt/GTK bundles shipped in the Atrium runtime, zero OFL/non-permissive fonts embedded in binaries (`vaahana-x86-user/fonts/` must be stripped/disabled—see §5.3 and [LICENSING-POLICY.md](../LICENSING-POLICY.md)).
 
 ### Relationship to Hospes

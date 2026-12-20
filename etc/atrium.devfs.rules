@@ -197,3 +197,18 @@ add path 'backlight*' unhide
 add path 'backlight/*' unhide
 add path 'power' unhide
 add path 'power' mode 0660 user 0 group 50093
+
+# The Vaahana runtime (micro-VMs for Linux apps, kernel-hardening.md §2): the
+# basics plus /dev/vmmctl (vmm.ko makes it root:vmm 0660; the runtime's uid
+# is in group vmm). An unprivileged uid may only create VMs that are
+# destroyed when its descriptor closes, and each VM's /dev/vmm/<name> node is
+# made 0600 for its creator. vmm.io (guest memory segments) follows the VM's
+# owner. The kernel also refuses a jail without allow.vmm.
+[atrium_vmm=36]
+add include $devfsrules_hide_all
+add include $devfsrules_unhide_basic
+add path 'vmmctl' unhide
+add path 'vmm' unhide
+add path 'vmm/*' unhide
+add path 'vmm.io' unhide
+add path 'vmm.io/*' unhide

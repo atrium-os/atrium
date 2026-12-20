@@ -47,6 +47,7 @@ pub fn validate_create(
     validate_tag(req, policy)?;
     validate_mlock(req, policy)?;
     validate_tessera_keys(req, policy)?;
+    validate_vmm(req, policy)?;
     for m in &req.mounts {
         if is_owned_mount(m, policy) {
             validate_owned_mount(m, req.exec.as_ref())?;
@@ -196,7 +197,7 @@ fn service_instance<'a>(
         .then_some((uid, exec))
 }
 
-/// No device, FUSE mount, child jail, or Tessera keys: what every service
+/// No device, FUSE mount, child jail, Tessera keys or VMs: what every service
 /// class that is not a filesystem server goes without. Locked memory is
 /// each class's own call.
 fn without_devices_or_children(req: &CreateJailRequest) -> bool {
@@ -205,6 +206,7 @@ fn without_devices_or_children(req: &CreateJailRequest) -> bool {
         && req.devfs_grants.is_empty()
         && req.children_max == 0
         && !req.allow_tessera_keys
+        && !req.allow_vmm
 }
 
 /// Whether `req` is one of Arca's courier jails (`[couriers]`, arca.md §5):
@@ -243,6 +245,7 @@ pub fn is_share_server(req: &CreateJailRequest, policy: &Policy) -> bool {
         && req.devfs_grants.is_empty()
         && req.children_max == 0
         && !req.allow_tessera_keys
+        && !req.allow_vmm
 }
 
 /// What a trusted stick's server may have mounted (read-only, at the same
@@ -287,6 +290,7 @@ pub fn is_stick_server(req: &CreateJailRequest, policy: &Policy) -> bool {
         && req.children_max == 0
         && !req.allow_mlock
         && !req.allow_tessera_keys
+        && !req.allow_vmm
         && std::path::Path::new(&req.path) == std::path::Path::new(dir).join(&req.name)
 }
 
@@ -452,6 +456,7 @@ pub fn validate_build_jail(
         network_isolated: matches!(req.network, NetworkConfig::Isolated),
         allow_mlock: req.allow_mlock,
         allow_tessera_keys: req.allow_tessera_keys,
+        allow_vmm: req.allow_vmm,
         has_fuse: req.fuse.is_some(),
         has_devfs_grants: req.devfs_grant.is_some() || !req.devfs_grants.is_empty(),
         has_devices: !req.devices.is_empty(),
@@ -548,6 +553,18 @@ fn validate_tessera_keys(req: &CreateJailRequest, policy: &Policy) -> Result<(),
     Err(JaildError::PolicyViolation {
         rule:   "tessera_keys.not_allowed",
         detail: format!("jail {:?} not in policy.tessera_keys.allow_jails", req.name),
+    })
+}
+
+/// `allow.vmm` lets a jail create virtual machines, which reaches vmm.ko's
+/// ioctls. Only the jails `policy.vmm.allow_jails` names; empty means none.
+fn validate_vmm(req: &CreateJailRequest, policy: &Policy) -> Result<(), JaildError> {
+    if !req.allow_vmm || policy.vmm.allow_jails.iter().any(|n| n == &req.name) {
+        return Ok(());
+    }
+    Err(JaildError::PolicyViolation {
+        rule:   "vmm.not_allowed",
+        detail: format!("jail {:?} not in policy.vmm.allow_jails", req.name),
     })
 }
 
@@ -1592,6 +1609,7 @@ mod tests {
             hostuuid: None,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,
             devfs_grants: vec![],
@@ -1649,6 +1667,7 @@ mod tests {
             hostuuid: None,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,
             devfs_grants: vec![],
@@ -1781,7 +1800,9 @@ mod tests {
         kids.children_max = 1;
         let mut keys = ok.clone();
         keys.allow_tessera_keys = true;
-        for (r, why) in [(kids, "child jails"), (keys, "Tessera keys")] {
+        let mut vms = ok.clone();
+        vms.allow_vmm = true;
+        for (r, why) in [(kids, "child jails"), (keys, "Tessera keys"), (vms, "VMs")] {
             assert!(!is_courier(&r, &p), "{why}");
         }
     }
@@ -2265,6 +2286,7 @@ mod tests {
             hostuuid: None,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,
             devfs_grants: vec![],
@@ -2294,6 +2316,7 @@ mod tests {
             hostuuid: None,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,
             devfs_grants: vec![],
@@ -2631,6 +2654,25 @@ mod tests {
         req.allow_tessera_keys = false;
         p.tessera_keys.allow_jails.clear();
         assert!(validate_tessera_keys(&req, &p).is_ok());
+    }
+
+    #[test]
+    fn vmm_requires_allowlist_and_ships_empty() {
+        let mut p = load_sample_policy();
+        assert!(p.vmm.allow_jails.is_empty(), "no jail runs VMs until one is named");
+        let mut req = req_default();
+        req.allow_vmm = true;
+        assert!(matches!(validate_create(&req, &p),
+            Err(JaildError::PolicyViolation { rule: "vmm.not_allowed", .. })));
+        // Other grants do not stand in for it.
+        p.mlock.allow_jails.push(req.name.clone());
+        p.tessera_keys.allow_jails.push(req.name.clone());
+        assert!(validate_vmm(&req, &p).is_err());
+        p.vmm.allow_jails.push(req.name.clone());
+        assert!(validate_vmm(&req, &p).is_ok());
+        req.allow_vmm = false;
+        p.vmm.allow_jails.clear();
+        assert!(validate_vmm(&req, &p).is_ok());
     }
 
     #[test]
@@ -3551,6 +3593,7 @@ mod kani_proofs {
             hostuuid: None,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,
             devfs_grants: Vec::new(),

@@ -547,6 +547,12 @@ pub struct CreateJailRequest {
     #[serde(default)]
     pub allow_tessera_keys: bool,
 
+    /// `allow.vmm` for the jail: its processes may create virtual machines
+    /// through /dev/vmmctl. Only for jails named in `policy.vmm.allow_jails`
+    /// (the Vaahana runtime). jaild loads vmm.ko for the first such jail.
+    #[serde(default)]
+    pub allow_vmm: bool,
+
     /// The jail's system call filter class (jail-sysfil.md §5): a profile
     /// name from the policy's `[sysfil.profiles]`. The kernel gets the
     /// resolved lists as `sysfil.*` parameters at jail creation, and they
@@ -1041,6 +1047,7 @@ mod tests {
             hostuuid: None,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,
             devfs_grants: vec![],

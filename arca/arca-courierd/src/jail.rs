@@ -142,6 +142,7 @@ fn start(cfg: &Config, uid: u32, root: &Path, port: u16, addrs: &[Ipv4Addr]) -> 
         hostuuid: Some(id.hostuuid.clone()),
         allow_mlock: true,
         allow_tessera_keys: false,
+        allow_vmm: false,
         syscall_profile: None,
         devfs_grant: None,
         devfs_grants: vec![],

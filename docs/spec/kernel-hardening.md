@@ -33,13 +33,23 @@ short:
 | GEOM_RAID | parses on-disk metadata from any attached disk |
 | evdev, uinput, EVDEV_SUPPORT | input is Tactus in user space (atrium-input.md) |
 | netmap | raw NIC access, unused |
-| linux, linuxkpi modules, smbfs, ipfw, netgraph, ctl, cryptodev, vmm, hyperv, mlx | not loadable at all (`WITHOUT_MODULES`), so `kldload` cannot bring them back |
+| linux, linuxkpi modules, smbfs, ipfw, netgraph, ctl, cryptodev, hyperv, mlx | not loadable at all (`WITHOUT_MODULES`), so `kldload` cannot bring them back |
 
 `fusefs` stays loadable (Shankar, 2026-11-18): removable sticks, network shares and grants
 of trusted sticks' folders are all served by jailed, Capsicum-bound FUSE servers
 (device-assignment.md §4.6, network-shares.md, tessera-encryption.md §7.2a), and jaild loads
 the module when the first one starts. No jail is ever given `allow.mount.fusefs`: jaild
 mounts from outside.
+
+`vmm` (bhyve's kernel half) is a loadable module again, never compiled in (Shankar,
+2026-12-20). It was cut "until the micro-VM lane needs it"; Vaahana now runs Linux apps
+(Claude desktop among them) in micro-VMs on `/dev/vmmctl`. Only the kernel module is used:
+Vaahana brings its own Rust device models in a Capsicum sandbox, so the bhyve user-space
+device models, where 9 of the 11 bhyve advisories since 2020 were, never run. jaild loads
+`vmm.ko` for the first jail granted `allow.vmm`, and only jails named in the policy's `[vmm]`
+table get that grant, plus devfs ruleset 36 (`atrium_vmm`) that shows `/dev/vmmctl`. The
+table ships empty until the Vaahana runtime's jail exists. An unprivileged uid can only make
+VMs that die with its descriptor. `allow.vmm_ppt` (PCI passthrough) is never granted.
 
 ZFS stays: the dev VM's root is ZFS. amd64 also drops COMPAT_FREEBSD4–10, Xen, legacy ISA and
 parallel-port devices, old HBAs, NICs and sound cards (see the file for the list kept).

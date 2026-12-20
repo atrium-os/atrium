@@ -102,6 +102,7 @@ pub fn launch(jaild: &str, uid: u32, gw: SocketAddrV4, tun: BorrowedFd<'_>, secr
         hostuuid: Some(id.hostuuid.clone()),
         allow_mlock: false,
         allow_tessera_keys: false,
+        allow_vmm: false,
         syscall_profile: None,
         devfs_grant: None,
         devfs_grants: vec![],

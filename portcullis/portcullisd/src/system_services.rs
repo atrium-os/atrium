@@ -636,6 +636,7 @@ impl ServiceManifest {
             hostuuid: None,
             allow_mlock: self.allow_mlock,
             allow_tessera_keys: self.allow_tessera_keys,
+            allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,
             devfs_grants: vec![],

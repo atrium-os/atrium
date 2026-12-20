@@ -64,13 +64,20 @@ check() {
     kdir=$("$VSSH" 'sysctl -n kern.bootfile' | tr -d '\r'); kdir=${kdir%/*}
     for m in linux linux64 linux_common linuxkpi sctp tcp_rack tcp_bbr ipfw \
              ipdivert libalias netgraph ng_ubt ng_hci nfscl nfsd krpc kgssapi \
-             netmap ctl cryptodev vmm sysvshm sysvmsg sysvsem ipsec mlx5; do
+             netmap ctl cryptodev sysvshm sysvmsg sysvsem ipsec mlx5; do
         if "$VSSH" "test -e $kdir/$m.ko"; then
             echo "FAIL  $kdir/$m.ko is installed"; fail=1
         else
             echo "ok    no $m.ko"
         fi
     done
+
+    # vmm is a module, never compiled in: jaild loads it for allow.vmm jails.
+    if printf '%s\n' "$conf" | grep -qE "^device[[:space:]]+vmm\$"; then
+        echo "FAIL  device vmm is compiled in"; fail=1
+    else
+        echo "ok    no device vmm (vmm.ko loads on demand)"
+    fi
 
     # 4. INIT_ALL and branch protection are compile-time: report what the
     # build recorded (kern.conftxt has the makeoptions line).

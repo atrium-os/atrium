@@ -134,6 +134,10 @@ pub struct JailCreateSpec<'a> {
     /// (/dev/tesserakeys, tessera-encryption.md §4.3). Validator-gated to
     /// `policy.tessera_keys.allow_jails`: arcad's jail alone.
     pub allow_tessera_keys: bool,
+    /// `allow.vmm`: the jail may create virtual machines (/dev/vmmctl).
+    /// Validator-gated to `policy.vmm.allow_jails`: the Vaahana runtime.
+    /// `allow.vmm_ppt` (PCI passthrough) is never set.
+    pub allow_vmm: bool,
     /// A jail with a class (app, develop, terminal) gets its `allow.*` set
     /// explicitly rather than from the kernel's defaults, which allow
     /// `set_hostname` and `unprivileged_proc_debug`: no mount, raw sockets,
@@ -222,6 +226,12 @@ pub fn create_persistent_jail(spec: &JailCreateSpec) -> io::Result<CreatedJail> 
         // jail (arcad's) is made without it rather than not at all.
         iob.add_i32("allow.tessera_keys", 1);
     }
+    if spec.allow_vmm {
+        // Registered by vmm.ko. Unlike the keyring above, a jail asked to
+        // run VMs is refused rather than made without the grant.
+        ensure_vmm_loaded()?;
+        iob.add_i32("allow.vmm", 1);
+    }
     iob.add_allow_class(spec);
     let mut errmsg = vec![0u8; 256];
     iob.add_buf("errmsg", &mut errmsg);
@@ -285,6 +295,46 @@ pub fn tessera_keys_supported() -> bool {
 
 #[cfg(not(target_os = "freebsd"))]
 pub fn tessera_keys_supported() -> bool { false }
+
+/// Is vmm.ko loaded, with its `allow.vmm` jail parameter?
+#[cfg(target_os = "freebsd")]
+pub fn vmm_supported() -> bool {
+    let name = c"security.jail.param.allow.vmm";
+    let mut len: libc::size_t = 0;
+    // SAFETY: a size query; no output buffer is written.
+    unsafe {
+        libc::sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut len,
+                           std::ptr::null(), 0) == 0
+    }
+}
+
+#[cfg(not(target_os = "freebsd"))]
+pub fn vmm_supported() -> bool { false }
+
+/// Load vmm.ko unless it is loaded, then require its `allow.vmm` parameter.
+/// The module is not in the kernel (std.atrium); the first jail granted
+/// `allow.vmm` brings it in.
+#[cfg(target_os = "freebsd")]
+pub fn ensure_vmm_loaded() -> io::Result<()> {
+    extern "C" { fn kldload(file: *const libc::c_char) -> libc::c_int; }
+    if vmm_supported() {
+        return Ok(());
+    }
+    // SAFETY: kldload reads one NUL-terminated string that outlives the call.
+    let rc = unsafe { kldload(c"vmm".as_ptr()) };
+    let load_err = (rc == -1).then(io::Error::last_os_error);
+    if vmm_supported() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "allow.vmm requested but vmm.ko is not loaded{}",
+        load_err.map(|e| format!(" (kldload vmm: {e})")).unwrap_or_default())))
+}
+
+#[cfg(not(target_os = "freebsd"))]
+pub fn ensure_vmm_loaded() -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "allow.vmm needs FreeBSD's vmm.ko"))
+}
 
 /// `RLIMIT_CORE` = 0, soft and hard, for the calling (child) process.
 pub fn disable_core_dumps() -> io::Result<()> {
@@ -426,6 +476,12 @@ pub fn jail_create_and_attach(spec: &JailCreateSpec) -> io::Result<i32> {
         // to allow, and jail_set would refuse the unknown parameter, so the
         // jail (arcad's) is made without it rather than not at all.
         iob.add_i32("allow.tessera_keys", 1);
+    }
+    if spec.allow_vmm {
+        // Registered by vmm.ko. Unlike the keyring above, a jail asked to
+        // run VMs is refused rather than made without the grant.
+        ensure_vmm_loaded()?;
+        iob.add_i32("allow.vmm", 1);
     }
     iob.add_allow_class(spec);
     let mut errmsg = vec![0u8; 256];
@@ -2149,7 +2205,7 @@ jail:system-fabrica-1:readbps:throttle=2000000\n";
         let spec = JailCreateSpec {
             name: &name, path: "/", persist: 1, children_max: 0, devfs_ruleset: 0,
             ip4_addr: None, ip4_inherit: false, isolated: false, hostname: "sysfil-test",
-            hostid: None, hostuuid: None, allow_mlock: false, allow_tessera_keys: false, classed: false, allow_proc_debug: false,
+            hostid: None, hostuuid: None, allow_mlock: false, allow_tessera_keys: false, allow_vmm: false, classed: false, allow_proc_debug: false,
             sysfil: Some(&f),
         };
         let jid = create_persistent_jail(&spec).expect("jail_set with sysfil").jid;

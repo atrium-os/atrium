@@ -61,6 +61,9 @@ pub struct Policy {
     /// Absent = none.
     #[serde(default)]
     pub tessera_keys: TesseraKeysPolicy,
+    /// Which jails may run virtual machines (`allow.vmm`). Absent = none.
+    #[serde(default)]
+    pub vmm: VmmPolicy,
     /// Arca's couriers (arca.md §5). Absent = none.
     #[serde(default)]
     pub couriers: Option<CourierPolicy>,
@@ -467,6 +470,7 @@ pub struct BuildJailRequest<'a> {
     pub network_isolated:   bool,
     pub allow_mlock:        bool,
     pub allow_tessera_keys: bool,
+    pub allow_vmm:          bool,
     pub has_fuse:           bool,
     pub has_devfs_grants:   bool,
     pub has_devices:        bool,
@@ -796,6 +800,9 @@ impl BuildJailPolicy {
         if req.allow_tessera_keys {
             return Err(build_deny("build_jail.tessera_keys", "build jails may not access the Tessera keyring"));
         }
+        if req.allow_vmm {
+            return Err(build_deny("build_jail.vmm", "build jails may not run virtual machines"));
+        }
         if req.syscall_profile != Some(self.syscall_profile.as_str()) {
             return Err(build_deny("build_jail.syscall_profile",
                 format!("build jail syscall_profile {:?} must be {:?}", req.syscall_profile, self.syscall_profile)));
@@ -1030,6 +1037,15 @@ pub struct MlockPolicy {
 /// keys into the kernel (tessera-encryption.md §4.3). arcad only.
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct TesseraKeysPolicy {
+    #[serde(default)]
+    pub allow_jails: Vec<String>,
+}
+
+/// `[vmm]`: jails that may create virtual machines through /dev/vmmctl
+/// (`allow.vmm`, registered by vmm.ko): the Vaahana runtime that runs Linux
+/// apps in micro-VMs. Never `allow.vmm_ppt`: no jail gets PCI passthrough.
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct VmmPolicy {
     #[serde(default)]
     pub allow_jails: Vec<String>,
 }
@@ -1876,6 +1892,7 @@ max_simultaneous_per_user = 1
             network_isolated: true,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_vmm: false,
             has_fuse: false,
             has_devfs_grants: false,
             has_devices: false,
@@ -1936,6 +1953,7 @@ max_simultaneous_per_user = 1
                 network_isolated: true,
                 allow_mlock: false,
                 allow_tessera_keys: false,
+                allow_vmm: false,
                 has_fuse: false,
                 has_devfs_grants: false,
                 has_devices: false,
@@ -2042,6 +2060,8 @@ max_simultaneous_per_user = 1
         assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.mlock");
         let mut r = make_req(&base_mounts, &argv, &env); r.allow_tessera_keys = true;
         assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.tessera_keys");
+        let mut r = make_req(&base_mounts, &argv, &env); r.allow_vmm = true;
+        assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.vmm");
         let mut r = make_req(&base_mounts, &argv, &env); r.has_fuse = true;
         assert_eq!(bj.validate_request(&r, &p).unwrap_err().rule, "build_jail.devices");
         let mut r = make_req(&base_mounts, &argv, &env); r.has_class = true;
@@ -2510,6 +2530,7 @@ mod kani_proofs {
             resource_control: ResourceControl::default(),
             mlock: MlockPolicy::default(),
             tessera_keys: TesseraKeysPolicy::default(),
+            vmm: VmmPolicy::default(),
             couriers: None,
             share_servers: None,
             stick_servers: None,

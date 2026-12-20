@@ -1278,6 +1278,7 @@ mod run {
             // The WebDAV server locks the password it holds for the session.
             allow_mlock: true,
             allow_tessera_keys: false,
+            allow_vmm: false,
             syscall_profile: Some("share-server".into()),
             devfs_grant: None,
             devfs_grants: vec![],
@@ -2359,6 +2360,7 @@ mod run {
                 hostuuid: None,
                 allow_mlock: false,
                 allow_tessera_keys: false,
+                allow_vmm: false,
                 syscall_profile: Some(p.sysfil.clone()),
                 devfs_grant: p.devfs_grants.first().cloned(),
                 devfs_grants: p.devfs_grants.iter().skip(1).cloned().collect(),
@@ -2586,6 +2588,7 @@ mod run {
                 hostuuid: None,
                 allow_mlock: false,
                 allow_tessera_keys: false,
+                allow_vmm: false,
                 syscall_profile: Some("fuse-server".into()),
                 devfs_grant: None,
                 devfs_grants: vec![],
