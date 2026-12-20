@@ -4,7 +4,7 @@ use crate::state::{
     Budget, Cap, Error, Halt, Kind, Obj, ObjId, Progress, Rights, Slot, SlotRef, State, MAX_DEPTH,
     MAX_RETYPE, MIN_UNTYPED_BITS,
 };
-use crate::state::{FRAME_BITS, MAX_FRAME_BITS};
+use crate::state::{FRAME_BITS, HEADER_BITS, MAX_FRAME_BITS};
 
 /// Turn an internal stop into the public result.
 fn finish(r: Result<(), Halt>) -> Result<Progress, Error> {
@@ -363,10 +363,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::BadArgument);
         }
         let uo = *self.obj(ucap.obj)?;
-        // Device memory becomes frames and smaller pieces of device
-        // memory. Anything else would have the kernel keep its own state
-        // in a device's registers.
-        if uo.device && !matches!(kind, Kind::Untyped | Kind::Frame) {
+        // Device memory becomes frames and nothing else. Anything else
+        // would have the kernel keep its own state in a device's
+        // registers: an object's content, or, for a smaller piece of
+        // device memory, that piece's header (design review D-1).
+        if uo.device && kind != Kind::Frame {
             return Err(Error::WrongKind);
         }
         let bits = match kind.fixed_bits() {
@@ -410,7 +411,24 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         let count_u64 = u64::try_from(count).map_err(|_| Error::Internal)?;
         let total = size.checked_mul(count_u64).ok_or(Error::NoMemory)?;
-        if start > limit || total > limit.checked_sub(start).ok_or(Error::Internal)? {
+        // Each new object's header comes from the far end of the same
+        // untyped object, below the headers already there; a device
+        // frame has none. The objects must end where the headers begin,
+        // or before.
+        let header = if uo.device {
+            0
+        } else {
+            1u64.checked_shl(u32::from(HEADER_BITS))
+                .ok_or(Error::Internal)?
+        };
+        let headers = uo
+            .headers
+            .checked_add(header.checked_mul(count_u64).ok_or(Error::Internal)?)
+            .ok_or(Error::Internal)?;
+        let Some(room) = limit.checked_sub(headers).filter(|r| *r >= uo.base) else {
+            return Err(Error::NoMemory);
+        };
+        if start > room || total > room.checked_sub(start).ok_or(Error::Internal)? {
             return Err(Error::NoMemory);
         }
         let end = start.checked_add(total).ok_or(Error::Internal)?;
@@ -488,6 +506,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let u = self.obj_mut(ucap.obj)?;
         u.children = u.children.checked_add(made).ok_or(Error::Internal)?;
         u.watermark = end.checked_sub(uo.base).ok_or(Error::Internal)?;
+        u.headers = headers;
         Ok(())
     }
 }

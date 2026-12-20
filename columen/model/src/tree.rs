@@ -230,6 +230,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 return Ok(());
             }
             p.watermark = 0;
+            p.headers = 0;
             if p.caps != 0 {
                 return Ok(());
             }

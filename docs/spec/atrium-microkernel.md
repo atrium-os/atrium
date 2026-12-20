@@ -90,7 +90,7 @@ later port.
 | object | what it is | notes |
 |---|---|---|
 | **Untyped** | a power-of-two range of physical memory | the only source of kernel objects (`Retype`) |
-| **Frame** | a power-of-two range of memory, from one 4 KiB page to one large page, 2 MiB (§3.6) | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark every untyped object retyped out of it inherits. `Retype` makes frames and smaller device untyped objects from it and refuses every other kind, and the frames are device frames. **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). **A device frame is never sealed and never mapped executable**: its content is whatever the device puts there, so the promise a sealed frame makes (the bytes never change again) cannot be kept for it, and code never runs from it. **Nor is a device frame ever mapped into a DMA domain**, for reading or writing: one device reaching another's registers goes round the second device's driver, and on a bus without access control between the two not even through the IOMMU. Device-to-device transfers, if ever wanted, get a capability of their own. `Seal`, an executable `Map` and a `Map` into a DMA domain of a device frame return `WrongKind` (review of change set 30). In the model: the mark, its inheritance, the two kinds `Retype` allows, no zeroing, no seal, no execution, no DMA (`Violation::Device`), and that every mapping of a device frame, and no other, is uncached (§3.6); which ranges the kernel keeps back is a matter of the boot code and is checked there. **Sealed** is a state of a frame, not a type of its own (§3.6) |
+| **Frame** | a power-of-two range of memory, from one 4 KiB page to one large page, 2 MiB (§3.6) | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark that is the kernel's alone to set. `Retype` makes frames from it and refuses every other kind, a smaller piece of device memory included, and the frames are device frames: any other object, and the header of any object (§3.3), would be kernel state written into a device's registers. The kernel makes one device untyped object per device region, so nothing needs splitting (design review D-1). **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). **A device frame is never sealed and never mapped executable**: its content is whatever the device puts there, so the promise a sealed frame makes (the bytes never change again) cannot be kept for it, and code never runs from it. **Nor is a device frame ever mapped into a DMA domain**, for reading or writing: one device reaching another's registers goes round the second device's driver, and on a bus without access control between the two not even through the IOMMU. Device-to-device transfers, if ever wanted, get a capability of their own. `Seal`, an executable `Map` and a `Map` into a DMA domain of a device frame return `WrongKind` (review of change set 30). In the model: the mark, its inheritance, the one kind `Retype` allows, no zeroing, no seal, no execution, no DMA (`Violation::Device`), and that every mapping of a device frame, and no other, is uncached (§3.6); which ranges the kernel keeps back is a matter of the boot code and is checked there. **Sealed** is a state of a frame, not a type of its own (§3.6) |
 | **AddressSpace** | a page-table root with an ASID/PCID | the tables below the root are `PageTable` objects its owner makes and installs (§3.6); the kernel adds none of its own |
 | **PageTable** | one page of translation tables, for an address space or a DMA domain | made by `Retype`, so zeroed, and paid for by whoever makes it. **Never a frame**: it cannot be mapped, sealed or endorsed, so its holder cannot read or write the translations in it (§3.6; review finding C18-1) |
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode, priority | no kernel stack |
@@ -112,7 +112,9 @@ every byte in use is either paid for by a holder of untyped memory and zeroed by
 `Retype` (§3.3), or was set up by the kernel at boot. The model's accounting
 invariants are this rule for the objects it has: objects never overlap, each lies
 inside the untyped object it was made from, below that object's watermark (review
-finding C18-4).
+finding C18-4). **What the kernel knows about an object is paid for in the same
+way**: `Retype` takes a 64-byte header for each object from the far end of the same
+untyped object (§3.3; `columen-core.md`, decision C-D1).
 
 **Boot.** The memory the kernel starts in was last written by firmware, by a
 previous system (a warm reboot) or, in a live update, by the old kernel. The kernel
@@ -156,6 +158,18 @@ normative statement of them; the kernel is checked against it
   else's delete as slow as it liked by making copies. Review finding C1-1, second half.)
 - **`Copy`, `Mint` and `Move` are constant-time, and `Retype` is bounded** (by the
   zeroing rule below). None of them does work left over by anyone else.
+- **Every object has a header, taken from the same untyped object.** What the kernel
+  keeps about an object (kind, size, counts, birth stamp) cannot be in the object:
+  a frame's memory is the user's and a page table's is the processor's. `Retype`
+  places objects upward from the untyped object's start, each aligned to its size,
+  and their headers, 64 bytes each, downward from its end; it returns `NoMemory`
+  when the two would meet. So an untyped object of `2^n` bytes never yields one
+  object of `2^n` bytes: a 2 MiB frame needs at least 4 MiB of untyped memory, the
+  rest serving smaller objects. Headers come back with everything else, when the
+  untyped object's last child is gone. Device frames have no header (§3.2). In the
+  model: `Obj.headers`, charged by `retype`, with the invariant that objects and
+  headers stay apart; the placement arithmetic with headers is proved for all
+  inputs (`columen/proofs/untyped.rs`).
 - **Everything `Retype` makes is zeroed in that call.** Kernel objects and frames
   start as zeros; what the memory held before, another cell's data or the remains of
   a CNode or a thread's registers, is never readable through a new object. The two

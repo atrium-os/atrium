@@ -718,7 +718,8 @@ fn memory_about_to_be_free_reads_as_busy() {
     const NEW: u16 = 8;
     let mut s = S::boot_full(16).unwrap();
     let u = S::BOOT_UNTYPED_SLOT;
-    s.retype(u, Kind::Untyped, 12, &[root(CHILD)]).unwrap();
+    // Room for one frame and its header, and no second frame.
+    s.retype(u, Kind::Untyped, 13, &[root(CHILD)]).unwrap();
     s.retype(u, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
     s.retype(root(CHILD), Kind::Frame, 0, &[root(FRAME)])
         .unwrap();

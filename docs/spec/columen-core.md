@@ -3,7 +3,8 @@
 Status: **design reviewed 2026-12-20, not built**. Written before any code and attacked
 by the adversarial reviewer first (lesson of change set 51); the review found one High
 (D-1, device memory, §2.1) and its answers to the open questions are in §7. Step K0 is
-next. Part of [the engineering plan](columen-engineering.md);
+done in the model (headers and the device rule; the slot size waits for Shankar's word on
+decision X7). K1 is next. Part of [the engineering plan](columen-engineering.md);
 the behaviour is fixed by [the kernel spec](atrium-microkernel.md) and by `columen-model`.
 This document decides only what the model leaves open: where the kernel's state lives in
 memory, how safe Rust reaches it, and in what order the crate is built and checked.

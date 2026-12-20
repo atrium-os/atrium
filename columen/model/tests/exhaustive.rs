@@ -553,7 +553,7 @@ fn every_short_sequence_from_boot_keeps_every_invariant() {
         at(5, 9),
     ];
     let depth = env("COLUMEN_EXHAUSTIVE_DEPTH", 3);
-    let tally = explore("boot", S::boot_full(13).unwrap(), &slots, depth);
+    let tally = explore("boot", S::boot_full(14).unwrap(), &slots, depth);
     // The bounds mean nothing unless the enumeration got somewhere.
     if depth >= 3 {
         assert!(tally.preempted > 0);

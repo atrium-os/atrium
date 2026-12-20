@@ -1078,16 +1078,33 @@ fn device_memory_becomes_frames_and_nothing_else() {
     );
     assert!(s == before);
 
-    // A frame straight from it, and one from a smaller piece of it.
+    // Frames straight from it, and no smaller piece of device memory:
+    // that piece would need a header, and a header there would be a
+    // write to the device (design review D-1).
     ok(s.retype(dev, Kind::Frame, 0, &[root(DEV_FRAME)]));
-    ok(s.retype(dev, Kind::Untyped, 13, &[root(DEV_CHILD)]));
-    ok(s.retype(root(DEV_CHILD), Kind::Frame, 0, &[root(9)]));
     assert_eq!(
-        s.retype(root(DEV_CHILD), Kind::Endpoint, 0, &[root(10)]),
+        s.retype(dev, Kind::Untyped, 13, &[root(DEV_CHILD)]),
         Err(Error::WrongKind)
     );
-    for slot in [DEV_FRAME, DEV_CHILD, 9] {
+    ok(s.retype(dev, Kind::Frame, 0, &[root(9)]));
+    for slot in [DEV_FRAME, 9] {
         assert!(s.is_device(obj_of(&s, root(slot))), "slot {slot}");
+    }
+    // Device frames have no headers: sixteen pages of device memory
+    // are sixteen frames, to the last unit.
+    {
+        let mut full = s.clone();
+        for slot in [DEV_CHILD, 10] {
+            ok(full.retype(dev, Kind::Frame, 0, &[root(slot)]));
+        }
+        ok(full.retype(dev, Kind::Frame, 14, &[root(FRAME)]));
+        ok(full.retype(dev, Kind::Frame, 15, &[root(OTHER_SPACE)]));
+        full.check().unwrap();
+        // (Memory is looked at before the slot, which is taken.)
+        assert_eq!(
+            full.retype(dev, Kind::Frame, 0, &[root(FRAME)]),
+            Err(Error::NoMemory)
+        );
     }
     // Ordinary memory stays ordinary.
     ok(s.retype(u, Kind::Frame, 0, &[root(FRAME)]));

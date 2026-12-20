@@ -64,7 +64,12 @@ fn world(nested: usize) -> (S, ObjId, Vec<ObjId>) {
 
 /// Whether the whole of a range of memory can be handed out again.
 fn whole(s: &mut S, memory: u16, into: [u16; 2]) -> bool {
-    s.retype(root(memory), Kind::Untyped, 15, &into.map(root)) == Ok(())
+    // Half of it from the start, and half of the rest: only memory
+    // with nothing handed out gives both (a header each is in the way
+    // of two halves).
+    let [a, b] = into.map(root);
+    s.retype(root(memory), Kind::Untyped, 15, &[a]) == Ok(())
+        && s.retype(root(memory), Kind::Untyped, 14, &[b]) == Ok(())
 }
 
 fn rounds(s: &mut S, mut step: impl FnMut(&mut S) -> Result<Progress, Error>) -> usize {

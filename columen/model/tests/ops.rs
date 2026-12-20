@@ -141,39 +141,71 @@ fn retype_refuses_bad_requests_and_changes_nothing() {
 }
 
 #[test]
-fn retype_runs_out_of_memory_exactly_at_the_end_of_the_untyped() {
-    // 2^13 units hold two frames of 2^12 and nothing more.
+fn retype_runs_out_of_memory_exactly_where_the_headers_begin() {
+    // Every object takes a header of 2^6 units from the far end of the
+    // same untyped object. 2^13 units hold one frame of 2^12, not two.
     let mut s = S::boot(FRAME_BITS + 1).unwrap();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::Frame, 0, &[root(2), root(3)]));
     assert_eq!(
-        s.retype(u, Kind::Endpoint, 0, &[root(4)]),
+        s.retype(u, Kind::Frame, 0, &[root(2), root(3)]),
+        Err(Error::NoMemory)
+    );
+    done(s.retype(u, Kind::Frame, 0, &[root(2)]));
+    assert_eq!(
+        s.retype(u, Kind::Frame, 0, &[root(3)]),
+        Err(Error::NoMemory)
+    );
+    // The rest serves smaller objects.
+    done(s.retype(u, Kind::Endpoint, 0, &[root(3)]));
+    s.check().unwrap();
+    // 2^8 units: three endpoints of 2^4 with their headers are 240, a
+    // fourth would be 320.
+    let mut s = S::boot(FRAME_BITS + 1).unwrap();
+    done(s.retype(u, Kind::Untyped, 8, &[root(2)]));
+    assert_eq!(
+        s.retype(
+            root(2),
+            Kind::Endpoint,
+            0,
+            &[root(3), root(4), root(5), root(6)]
+        ),
+        Err(Error::NoMemory)
+    );
+    done(s.retype(root(2), Kind::Endpoint, 0, &[root(3), root(4), root(5)]));
+    assert_eq!(
+        s.retype(root(2), Kind::Endpoint, 0, &[root(6)]),
         Err(Error::NoMemory)
     );
     s.check().unwrap();
-    // An endpoint first leaves room for only one aligned frame.
-    let mut s = S::boot(FRAME_BITS + 1).unwrap();
-    done(s.retype(u, Kind::Endpoint, 0, &[root(2)]));
-    done(s.retype(u, Kind::Frame, 0, &[root(3)]));
-    assert_eq!(
-        s.retype(u, Kind::Frame, 0, &[root(4)]),
-        Err(Error::NoMemory)
-    );
+    // The headers come back with the rest, when the last child is gone.
+    for slot in [3, 4, 5] {
+        s.delete(root(slot), BIG).unwrap();
+    }
+    done(s.retype(root(2), Kind::Endpoint, 0, &[root(3), root(4), root(5)]));
     s.check().unwrap();
 }
 
 #[test]
-fn an_object_may_fill_its_untyped_exactly() {
-    // Found by the random tests: the invariant check once rejected this.
+fn an_object_and_its_header_may_fill_an_untyped_exactly() {
+    // Found by the random tests: the invariant check once rejected an
+    // object that ended where its untyped object ended. With headers,
+    // 2^7 units hold an object of 2^6 and its header and nothing more;
+    // an object the size of the untyped object never fits.
     let mut s = boot();
     let u = S::BOOT_UNTYPED_SLOT;
-    done(s.retype(u, Kind::Untyped, FRAME_BITS, &[root(2)]));
-    done(s.retype(root(2), Kind::Frame, 0, &[root(3)]));
+    done(s.retype(u, Kind::Untyped, 7, &[root(2)]));
+    done(s.retype(root(2), Kind::Untyped, 6, &[root(3)]));
     s.check().unwrap();
     assert_eq!(
         s.retype(root(2), Kind::Endpoint, 0, &[root(4)]),
         Err(Error::NoMemory)
     );
+    done(s.retype(u, Kind::Untyped, FRAME_BITS, &[root(5)]));
+    assert_eq!(
+        s.retype(root(5), Kind::Frame, 0, &[root(6)]),
+        Err(Error::NoMemory)
+    );
+    s.check().unwrap();
 }
 
 #[test]
@@ -397,7 +429,8 @@ fn destroying_a_cnode_removes_what_it_holds() {
     }
     assert_eq!(s.cap(slot(n, 0)), Err(Error::InvalidSlot));
     // Everything made from the untyped is gone, so it is empty again.
-    done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+    done(s.retype(u, Kind::Untyped, 19, &[root(2)]));
+    done(s.retype(u, Kind::Untyped, 18, &[root(3)]));
 }
 
 #[test]
@@ -446,7 +479,8 @@ fn deleting_an_untyped_capability_deletes_what_was_made_through_it() {
         assert_eq!(s.object_kind(ep), None);
         assert_eq!(s.object_kind(inner), None);
         // The outer untyped is empty again.
-        done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+        done(s.retype(u, Kind::Untyped, 19, &[root(2)]));
+        done(s.retype(u, Kind::Untyped, 18, &[root(3)]));
     }
 }
 
@@ -571,7 +605,8 @@ fn a_revoke_cannot_be_outrun_by_the_cell_being_reclaimed() {
     // Everything made from the boot untyped is gone, the cell's CNode too.
     assert_eq!(s.object_kind(cell), None);
     assert!(s.is_quiescent());
-    done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+    done(s.retype(u, Kind::Untyped, 19, &[root(2)]));
+    done(s.retype(u, Kind::Untyped, 18, &[root(3)]));
 }
 
 /// Review finding C1-2. Destroying a CNode used to be queued for whoever
@@ -634,7 +669,8 @@ fn whoever_revokes_above_an_unfinished_delete_finishes_it() {
     stepwise(&mut s, |s| s.revoke(u, 1)).unwrap();
     assert!(s.is_quiescent());
     assert_eq!(s.object_kind(n), None);
-    done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+    done(s.retype(u, Kind::Untyped, 19, &[root(2)]));
+    done(s.retype(u, Kind::Untyped, 18, &[root(3)]));
 }
 
 /// CNodes that hold each other's last capability. Destroying one destroys
@@ -656,7 +692,8 @@ fn cnodes_that_hold_each_other_are_destroyed_together() {
         assert_eq!(s.object_kind(a), None, "budget {budget}");
         assert_eq!(s.object_kind(b), None, "budget {budget}");
         assert!(s.is_quiescent());
-        done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+        done(s.retype(u, Kind::Untyped, 19, &[root(2)]));
+        done(s.retype(u, Kind::Untyped, 18, &[root(3)]));
     }
 }
 
@@ -677,7 +714,8 @@ fn a_destruction_takes_over_one_it_finds_inside() {
     assert_eq!(s.object_kind(outer), None);
     assert_eq!(s.object_kind(inner), None);
     assert!(s.is_quiescent());
-    done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+    done(s.retype(u, Kind::Untyped, 19, &[root(2)]));
+    done(s.retype(u, Kind::Untyped, 18, &[root(3)]));
 }
 
 /// Handing children to the parent is one step however many there are, so
@@ -1108,7 +1146,8 @@ fn an_abandoned_destruction_is_still_reclaimed_from_above() {
         assert_eq!(s.object_kind(a), None);
         assert_eq!(s.cap(root(4)), Ok(None));
         // The allowance is whole again.
-        done(s.retype(allowance, Kind::Untyped, 17, &[root(3), root(4)]));
+        done(s.retype(allowance, Kind::Untyped, 17, &[root(3)]));
+        done(s.retype(allowance, Kind::Untyped, 16, &[root(4)]));
     }
     assert!(pending_seen > 5);
 }
@@ -1145,7 +1184,8 @@ fn taking_over_a_destruction_releases_what_it_had_set_aside() {
         for gone in [m, r, r2] {
             assert_eq!(s.object_kind(gone), None, "stopped after {steps} steps");
         }
-        done(s.retype(u, Kind::Untyped, 19, &[root(2), root(3)]));
+        done(s.retype(u, Kind::Untyped, 19, &[root(2)]));
+        done(s.retype(u, Kind::Untyped, 18, &[root(3)]));
     }
     assert!(set_aside_seen);
 }

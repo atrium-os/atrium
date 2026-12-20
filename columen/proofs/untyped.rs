@@ -12,6 +12,9 @@
 //!     overlap an existing object;
 //!   - each is aligned to its own size, and they do not overlap each other;
 //!   - the new watermark covers them and never decreases;
+//!   - the headers of the new objects, taken from the far end of the same
+//!     untyped object below the headers already there, do not reach down
+//!     into the objects (`docs/spec/columen-core.md`, decision C-D1);
 //!   - it refuses only when the objects really do not fit.
 //!
 //! Check with:  verus columen/proofs/untyped.rs
@@ -110,15 +113,17 @@ pub struct Untyped {
     pub base: u64,
     pub bits: u8,
     pub watermark: u64,
+    /// Units taken from the far end for headers.
+    pub headers: u64,
 }
 
 impl Untyped {
     /// The object is well-formed: at most 2^40 units, placed below 2^62, and
-    /// the handed-out part is inside it.
+    /// the handed-out part and the headers are inside it and apart.
     pub open spec fn wf(self) -> bool {
         &&& self.bits <= 40
         &&& self.base as nat + pow2(self.bits as nat) <= 0x4000_0000_0000_0000
-        &&& self.watermark as nat <= pow2(self.bits as nat)
+        &&& self.watermark as nat + self.headers as nat <= pow2(self.bits as nat)
     }
 
     pub open spec fn limit(self) -> nat {
@@ -134,14 +139,16 @@ impl Untyped {
 pub struct Placement {
     pub start: u64,
     pub new_watermark: u64,
+    pub new_headers: u64,
 }
 
-/// Whether `count` objects of `size` units, the first at `start`, are a
-/// correct placement in `u`.
-pub open spec fn placement_ok(u: Untyped, size: nat, count: nat, start: nat) -> bool {
-    // Above everything handed out before, inside the untyped object.
+/// Whether `count` objects of `size` units, the first at `start`, each with
+/// a header of `header` units, are a correct placement in `u`.
+pub open spec fn placement_ok(u: Untyped, size: nat, count: nat, start: nat, header: nat) -> bool {
+    // Above everything handed out before, and ending at or before the
+    // place where the headers, old and new, begin.
     &&& u.used_end() <= start
-    &&& start + count * size <= u.limit()
+    &&& start + count * size + u.headers as nat + count * header <= u.limit()
     // Aligned.
     &&& start % size == 0
     // The first aligned position: no room is wasted.
@@ -182,24 +189,34 @@ fn shl1(bits: u8) -> (r: u64)
 }
 
 /// Place `count` objects of `2^obj_bits` units in `u`.
-pub fn place(u: &Untyped, obj_bits: u8, count: u64) -> (r: Option<Placement>)
+pub fn place(u: &Untyped, obj_bits: u8, count: u64, header: u64) -> (r: Option<Placement>)
     requires
         u.wf(),
         obj_bits <= u.bits,
         1 <= count <= 8,
+        // 64 units, or none for a frame of device memory.
+        header <= 64,
     ensures
         match r {
             Some(p) => {
-                &&& placement_ok(*u, pow2(obj_bits as nat), count as nat, p.start as nat)
+                &&& placement_ok(
+                    *u,
+                    pow2(obj_bits as nat),
+                    count as nat,
+                    p.start as nat,
+                    header as nat,
+                )
                 &&& p.new_watermark as nat == p.start as nat + count as nat * pow2(obj_bits as nat)
                     - u.base as nat
                 &&& p.new_watermark >= u.watermark
-                &&& p.new_watermark as nat <= pow2(u.bits as nat)
+                &&& p.new_headers as nat == u.headers as nat + count as nat * header as nat
+                // The untyped object is well-formed afterwards.
+                &&& p.new_watermark as nat + p.new_headers as nat <= pow2(u.bits as nat)
             },
-            // Refused only when the objects do not fit at the first aligned
-            // position above what is already handed out.
+            // Refused only when the objects and their headers do not fit at
+            // the first aligned position above what is already handed out.
             None => forall|start: nat|
-                !placement_ok(*u, pow2(obj_bits as nat), count as nat, start),
+                !placement_ok(*u, pow2(obj_bits as nat), count as nat, start, header as nat),
         },
 {
     let size = shl1(obj_bits);
@@ -242,13 +259,26 @@ pub fn place(u: &Untyped, obj_bits: u8, count: u64) -> (r: Option<Placement>)
             size <= 0x100_0000_0000,
     ;
     let total = count * size;
-    if start > limit || total > limit - start {
+    assert(count * header <= 8 * 64) by (nonlinear_arith)
+        requires
+            count <= 8,
+            header <= 64,
+    ;
+    let headers = u.headers + count * header;
+    if headers > whole {
+        // The headers alone are more than the untyped object.
+        return None;
+    }
+    // Where the headers begin.
+    let room = limit - headers;
+    if start > room || total > room - start {
         proof {
             // Any correct placement starts at the first aligned position,
-            // which is `start`; and from there the objects do not fit.
+            // which is `start`; and from there the objects do not fit
+            // below the headers.
             assert forall|s: nat|
-                !placement_ok(*u, size as nat, count as nat, s) by {
-                if placement_ok(*u, size as nat, count as nat, s) {
+                !placement_ok(*u, size as nat, count as nat, s, header as nat) by {
+                if placement_ok(*u, size as nat, count as nat, s, header as nat) {
                     aligned_unique(size as int, used_end as int, s as int, start as int);
                 }
             }
@@ -256,7 +286,7 @@ pub fn place(u: &Untyped, obj_bits: u8, count: u64) -> (r: Option<Placement>)
         return None;
     }
     let end = start + total;
-    Some(Placement { start, new_watermark: end - u.base })
+    Some(Placement { start, new_watermark: end - u.base, new_headers: headers })
 }
 
 /// The new objects do not overlap each other, and each is aligned.
@@ -280,13 +310,21 @@ pub proof fn objects_are_disjoint_and_aligned(start: nat, size: nat, i: nat, j: 
 
 /// Every new object lies above all earlier ones and inside the untyped
 /// object, so it cannot overlap anything made before.
-pub proof fn objects_are_inside_and_above(u: Untyped, size: nat, count: nat, start: nat, i: nat)
+pub proof fn objects_are_inside_and_above(
+    u: Untyped,
+    size: nat,
+    count: nat,
+    start: nat,
+    header: nat,
+    i: nat,
+)
     requires
-        placement_ok(u, size, count, start),
+        placement_ok(u, size, count, start, header),
         i < count,
     ensures
         u.used_end() <= object_start(start, size, i),
-        object_start(start, size, i) + size <= u.limit(),
+        // Below every header, the old ones and the new.
+        object_start(start, size, i) + size + u.headers as nat + count * header <= u.limit(),
 {
     assert(i * size + size <= count * size) by (nonlinear_arith)
         requires

@@ -821,6 +821,12 @@ pub const MIN_FRAME_BITS: u8 = 12;
 /// in that call (spec §3.3).
 pub const MAX_FRAME_BITS: u8 = 21;
 
+/// The size of an object's header, as a power of two: 64 bytes, taken by
+/// `Retype` from the same untyped object as the object itself (spec
+/// §3.3). User space needs it to size untyped memory: an untyped object
+/// of `2^n` bytes holds less than `2^n` bytes of objects.
+pub const OBJECT_HEADER_BITS: u8 = 6;
+
 /// The levels of page tables below an address space, the top table
 /// counted: four, for 48-bit addresses on x86-64 and on arm64 with the
 /// 4 KiB granule (spec §3.6). A constant of the architecture port.

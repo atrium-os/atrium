@@ -1514,3 +1514,39 @@ the crate does not pass review without it.
 9. Each CNode keeps a count of occupied slots (review of change set 35); an
    address space identifier is freed only when its space is let go (C29).
 
+## Design review of `columen-core` (docs/spec/columen-core.md, a336c7c), 2026-12-20
+
+Before any kernel code. Report in project files
+`reviews/columen/2026-12-20-core-design-review.md`.
+
+| Id | Severity | Finding | State |
+|---|---|---|---|
+| D-1 | **high**, design | object headers come from the parent untyped object's memory, and a device untyped object's memory is a device's registers: a header there is a write to the device | **fixed in the design and in the model** (step K0 below): a device frame has no header, a device untyped object makes frames only; its own header is static, made at boot, and carries the counts for all its frames |
+| | design | the table of address-space identifiers and the IOMMU's root and context tables must be static, sized at boot | **stated** in columen-core.md §2.1 |
+| | design | handles made from links need more than module privacy | **taken**: a self-check word in every header and slot, verified in release builds; the gate restricts the raw constructors to one module (columen-core.md §4) |
+| | design | two watermarks, 128-byte slots (the slot keeps only a revoke mark), the model changed first | **agreed**; whether decision X7 (64-byte slots) changes is Shankar's to say, asked 2026-12-20 |
+
+## Step K0 (26b8bf8..), 2026-12-20: the model charges a header for every object
+
+- `HEADER_BITS` = 6 (model and ABI, `OBJECT_HEADER_BITS`). `retype` places objects
+  upward as before and counts 64 units per object from the untyped object's far
+  end (`Obj.headers`); `NoMemory` when objects and headers would meet; headers
+  return when the last child goes. A device frame costs none, and device memory
+  makes frames only (`WrongKind` for a smaller piece of device memory, which
+  change set 30 allowed).
+- `check()`: headers are whole, at least one per child, apart from what is
+  handed out, none on device memory or on anything that is not untyped.
+- Proof: `proofs/untyped.rs` redone with headers, 19 verified; four planted
+  faults in the proved function rejected (`columen/TRUSTED.md`).
+- Tests: the two tests that counted memory to the last unit rewritten
+  (`retype_runs_out_of_memory_exactly_where_the_headers_begin`,
+  `an_object_and_its_header_may_fill_an_untyped_exactly`); "the memory is whole
+  again" is now a half and a quarter, since two halves no longer fit; device
+  frames fill sixteen pages of device memory exactly; one invariant test. The
+  boot enumeration starts from 2^14 units instead of 2^13. 248 tests.
+- Planted faults: 8 of 8 seen (no charge; a charge for device frames; old
+  headers forgotten; the count not stored; not reset; a device untyped child
+  allowed; one header for several objects; the fit tested against the end).
+- Not done here: slot size and `MAX_CNODE_SLOTS` (wait for Shankar on X7); the
+  kernel's real object sizes, which replace the model's small ones in K1.
+

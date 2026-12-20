@@ -5,7 +5,8 @@
 //! builds of the kernel will run the same predicates on the real state.
 
 use crate::state::{
-    Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH, MAX_TABLE_LEVELS, PARK,
+    Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, HEADER_BITS, MAX_DEPTH,
+    MAX_TABLE_LEVELS, PARK,
 };
 use crate::threads::THREAD_SLOTS;
 use crate::wait::Wait;
@@ -431,7 +432,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if !holdable && o.held != 0 {
                 return Err(Violation::Unreachable(id));
             }
-            if kind != Kind::Untyped && (o.children != 0 || o.watermark != 0) {
+            if kind != Kind::Untyped && (o.children != 0 || o.watermark != 0 || o.headers != 0) {
                 return Err(Violation::UntypedAccounting(id));
             }
             if let Some(p) = o.parent {
@@ -445,6 +446,24 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
         }
         Ok(())
+    }
+
+    /// The headers of what an untyped object made: at least one for each
+    /// object still there (a header comes back only with all the rest),
+    /// whole headers, below the object's end and above everything handed
+    /// out from the front; none in device memory.
+    fn headers_fit(&self, u: &Obj, size: u64) -> bool {
+        let header = 1u64 << HEADER_BITS;
+        let least = u64::from(u.children).checked_mul(header);
+        if u.device {
+            return u.headers == 0;
+        }
+        u.headers.checked_rem(header) == Some(0)
+            && least.is_some_and(|least| u.headers >= least)
+            && u.watermark
+                .checked_add(u.headers)
+                .is_some_and(|used| used <= size)
+            && (u.children != 0 || u.headers == 0)
     }
 
     /// Objects made from one untyped object lie inside its handed-out part,
@@ -464,6 +483,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if u32::try_from(made).ok() != Some(u.children)
                 || u.watermark > size
                 || (u.children == 0 && u.watermark != 0)
+                || !self.headers_fit(u, size)
             {
                 return Err(Violation::UntypedAccounting(id));
             }
@@ -1389,6 +1409,25 @@ mod tests {
         s.check().unwrap();
         s.slots[0][7].mapping.as_mut().unwrap().uncached = true;
         assert_eq!(s.check(), Err(Violation::BadMapping(at(7))));
+    }
+
+    #[test]
+    fn headers_that_do_not_cover_the_objects_are_caught() {
+        // Two objects from the boot untyped: two headers of 64 units.
+        let mut s = sample();
+        assert_eq!(s.objs[1].headers, 128);
+        s.objs[1].headers = 64;
+        assert_eq!(s.check(), Err(Violation::UntypedAccounting(ObjId(1))));
+        // Half a header.
+        s.objs[1].headers = 160;
+        assert_eq!(s.check(), Err(Violation::UntypedAccounting(ObjId(1))));
+        // Headers reaching down into what was handed out.
+        s.objs[1].headers = (1 << 16) - s.objs[1].watermark + 64;
+        assert_eq!(s.check(), Err(Violation::UntypedAccounting(ObjId(1))));
+        // Headers on something that is not untyped memory.
+        let mut s = sample();
+        s.objs[2].headers = 64;
+        assert_eq!(s.check(), Err(Violation::UntypedAccounting(ObjId(2))));
     }
 
     #[test]

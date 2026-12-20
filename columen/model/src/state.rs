@@ -39,6 +39,13 @@ pub const SCHED_CONTEXT_BITS: u8 = 7;
 pub const REPLY_BITS: u8 = 6;
 /// Smallest untyped object that can be made by `retype`.
 pub const MIN_UNTYPED_BITS: u8 = 4;
+/// Size of an object's header, as a power of two: 64 bytes. The kernel
+/// keeps what it knows of an object (kind, size, counts, birth stamp) in
+/// a header beside the object, since a frame's memory is all the user's
+/// and a page table's all the processor's. `Retype` takes the header
+/// from the same untyped object as the object itself, from its far end
+/// (`docs/spec/columen-core.md`, decision C-D1).
+pub const HEADER_BITS: u8 = 6;
 /// Largest untyped object the model represents.
 pub const MAX_UNTYPED_BITS: u8 = 40;
 /// Most derivation steps between a capability and the one at the top of
@@ -397,6 +404,11 @@ pub(crate) struct Obj {
     pub(crate) children: u32,
     /// Untyped only: bytes handed out, measured from `base`.
     pub(crate) watermark: u64,
+    /// Untyped only: the units taken from the object's far end for the
+    /// headers of what was made from it. They come back with the rest,
+    /// when the last child is gone. Always 0 for device memory, where a
+    /// header would be a write to the device.
+    pub(crate) headers: u64,
     /// Frame, page table, address space and DMA domain: invalidation
     /// records that name the object and have not
     /// been answered by every core (and the IOMMU). While it is not zero
@@ -495,6 +507,7 @@ impl Obj {
         caps: 0,
         children: 0,
         watermark: 0,
+        headers: 0,
         held: 0,
         installed: None,
         entries: 0,
