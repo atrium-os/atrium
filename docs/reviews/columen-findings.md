@@ -1410,3 +1410,17 @@ Design agreed with the reviewer before building (its points P1 to P3).
   invariant spoke of that slot. `check()` now requires a dying thread's root
   slot to hold the last capability to its CNode, its zombie, or nothing.
   Roots 19 of 19, joined waiting 11 of 11.
+
+## From the review of change set 51 (33ef6eb..a25464b), 2026-12-20
+
+C50-4 and C50-5 closed, no High. Keeping `Preempted` (C50-3) and the narrower
+C50-4 were agreed. A parked object is always under some owner capability,
+the boot untyped at the last, so some revoke finishes it; none is reachable
+in the model.
+
+| Id | Severity | Finding | State |
+|---|---|---|---|
+| C51-1 | low, lockstep | the model's index 0 is the root CNode's capability to itself, the ABI's index 0 is the park slot | **written down**: kernel index = model index + 1 (`columen_abi::PARK_INDEX` docs, spec §3.3), boot's capabilities start at index 1 (spec §3.2); **for `columen-core`**: the lockstep fuzzer translates by it |
+| | spec | every kernel path that takes an index must refuse 0 | **listed** in spec §3.3 and pinned by an ABI test, for the kernel's tests to follow |
+| | spec | the memory manager learns of stranded memory only by revoking; control objects cannot be made again | **written** in §3.3 and §3.2 |
+

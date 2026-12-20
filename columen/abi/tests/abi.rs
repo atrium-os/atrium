@@ -636,3 +636,40 @@ fn the_spec_never_has_a_removing_call_return_busy() {
         }
     }
 }
+
+/// Index 0 of every CNode is the kernel's park slot (review findings
+/// C50-5 and C51-1). The model cannot check that the kernel refuses it,
+/// since the model keeps that slot elsewhere, so the paths that must
+/// refuse it are listed in the spec, and the list is pinned here for
+/// the kernel's own tests to follow.
+#[test]
+fn the_spec_lists_every_path_that_refuses_the_park_slot() {
+    assert_eq!(columen_abi::PARK_INDEX, 0);
+    let spec = spec();
+    let text = section(&spec, "### 3.3 ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let at = text
+        .find("Every path that takes a slot index refuses index 0")
+        .unwrap();
+    let rule = &text[at..];
+    let rule = &rule[..rule.find("Modelled in").unwrap()];
+    for path in [
+        "the first lookup",
+        "the second lookup",
+        "the restart of a preempted `Delete` or `Revoke`",
+        "the slots named to receive capabilities",
+        "the destinations of `Retype`",
+        "the CNode given to `SetRoot`",
+    ] {
+        assert!(rule.contains(path), "not listed: {path}");
+    }
+    assert!(rule.contains("`InvalidSlot`"));
+    // And both sides say how the model's indices map.
+    assert!(text.contains("a model index is the kernel's index minus one"));
+    let abi = include_str!("../src/lib.rs");
+    assert!(abi.contains("kernel index = model index + 1"));
+    let boot = section(&spec, "### 3.2 ");
+    assert!(boot.contains("start at index 1"));
+}

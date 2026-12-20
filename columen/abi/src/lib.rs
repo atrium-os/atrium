@@ -712,8 +712,12 @@ pub const NO_INDEX: u32 = u32::MAX;
 /// CNode is the kernel's: no call can name it (`InvalidSlot`), and a
 /// CNode of 2^n slots has 2^n - 1 for its holders. The kernel moves an
 /// unfinished destruction of the CNode there when the slot that held it
-/// is being reclaimed with other memory. (The model keeps the park slot
-/// beside a CNode's slots, so its own indices start at 0.)
+/// is being reclaimed with other memory.
+///
+/// The model keeps the park slot beside a CNode's slots, so its indices
+/// start at 0: kernel index = model index + 1. The lockstep fuzzer
+/// translates by that, and the kernel's boot puts the root CNode's
+/// capability to itself at index 1, which is the model's slot 0.
 pub const PARK_INDEX: u32 = 0;
 
 /// How a call names a capability slot: one word (spec §4.2). At most two

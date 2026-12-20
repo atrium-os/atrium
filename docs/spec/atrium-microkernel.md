@@ -120,7 +120,10 @@ zeroes its static data and every object it makes at boot (the root CNode, the
 control objects, the root task's first objects) before use. The untyped memory it
 hands to the root task is not zeroed and need not be, for the reason a child untyped
 object is not: nothing can read it until `Retype` has zeroed the object made from it
-(review finding C18-5).
+(review finding C18-5). The capabilities the kernel puts in the root task's CNode
+start at index 1: index 0 is the park slot (§3.3). A control object exists once.
+Nothing makes another, so a root task that deletes its last capability to one has
+lost that authority for good.
 
 **Device memory that holds data.** A device frame is not zeroed, because the kernel
 must not write to device registers. But some device memory is plain storage: video
@@ -395,8 +398,16 @@ Limits, stated so nobody assumes otherwise:
   range found it.) What this costs: a cell that deletes a tree built from
   several untyped objects leaves the foreign parts dead and unreachable until
   it revokes those; threads waiting at an endpoint that is set aside go on
-  waiting until its memory is revoked or their own wait is ended. Modelled in
-  `tree.rs` (`park`), tests in `tests/park.rs`.
+  waiting until its memory is revoked or their own wait is ended. The kernel
+  tells nobody that something was set aside: the memory manager gets stranded
+  memory back only by revoking the untyped capability it lent. **Every path
+  that takes a slot index refuses index 0** with `InvalidSlot`: the first
+  lookup and the second lookup of a slot address, the restart of a preempted
+  `Delete` or `Revoke`, the slots named to receive capabilities, the
+  destinations of `Retype`, and the CNode given to `SetRoot` when its
+  capability is looked up. Modelled in `tree.rs` (`park`), tests in
+  `tests/park.rs`; the model keeps the park slot beside a CNode's slots, so a
+  model index is the kernel's index minus one.
 - CNodes that hold each other's only capabilities and are reachable from nowhere are
   not collected; they go when the untyped they were made from is revoked.
 
