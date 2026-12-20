@@ -1153,3 +1153,20 @@ C44-1 to C44-4 closed. Two more of the same family, fixed in change set 46:
 The reviewer confirmed that after `receiver_fit` every error of the transfer is
 the caller's. Tests: two new in `tests/wait.rs` (19); 32 planted faults, all
 seen. Gate threshold 209.
+
+## From the review of change set 46 (246bbed..8912b8d), 2026-12-20
+
+C45-1 and C45-2 closed. One High, in what change set 46 added. Probe
+`cs46-probe-root-reuse.rs` (p25).
+
+| Id | Severity | Finding | State |
+|---|---|---|---|
+| C46-1 | **high** | a kept name held its root CNode as a bare object number; with that CNode destroyed and a new one made in its place, a queued call ran in the new CNode: sent under another cell's badge, giving away a capability that cell holds | **fixed in change set 47, the lesser way**: `Named` carries when its root CNode was made, and `rooted` refuses a mismatch with `InvalidSlot`, at every use. **Open, next change set**: the reviewer's preferred fix, and the general answer to "a thread has no capability to its root CNode": the thread holds its root as a child copy in a second slot of its own (the C39-2 pattern), and every address a thread gives is followed from there. That needs thread destruction to cope with a thread slot holding the last capability to a CNode, so it is a change to the destruction code and gets a change set of its own |
+
+Note on the model's `*_at` calls (CS31): they take the caller's root CNode as
+an argument, which stands for "who is calling" and is not checked; with the
+thread's own root slot that argument goes away.
+Tests: one new in `tests/wait.rs` (20), the reviewer's scenario for a caller, a
+receiver and an answer; one more planted fault, seen. Gate threshold 210.
+Lesson: an object number kept across any step in which the object can die
+needs its birth stamp; everywhere else in the model already had one.

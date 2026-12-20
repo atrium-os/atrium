@@ -1244,7 +1244,14 @@ several cores, and without timeouts or priorities).
   from a thread while it waited takes with it what the thread reached through
   it: nothing is moved out of, or placed into, a CNode the thread can no longer
   reach (review finding C45-2). The cost is bounded: at most three capabilities
-  and three slots a side, two lookups each.
+  and three slots a side, two lookups each. The root CNode the addresses start
+  from is remembered by identity, not by place: if it is destroyed while the
+  thread waits, the addresses lead nowhere, even when a new CNode has been made
+  in the same memory (review finding C46-1; otherwise a queued call would be
+  sent under another cell's badge, with another cell's capabilities). Still to
+  come: a thread will hold its root CNode as a capability in a slot of its own,
+  as it holds its address space (§3.3), so that taking the capability away ends
+  what the thread can name.
 - **The Reply object holds the caller** from the meeting until the answer.
   `ReplyRecv`'s answer may carry capabilities, into slots the caller named with
   its `Call` and under what the caller said it accepts; an answer the caller

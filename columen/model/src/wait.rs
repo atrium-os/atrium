@@ -60,20 +60,12 @@ use crate::{Reach, SlotAddr};
 pub struct Named {
     /// The root CNode the address starts from.
     pub root: ObjId,
+    /// When that CNode was made. An object's place is used again once
+    /// it is gone, and an address kept across a wait must not lead into
+    /// whatever CNode sits there by then (review finding C46-1).
+    pub born: u64,
     /// The address.
     pub addr: SlotAddr,
-}
-
-impl From<SlotRef> for Named {
-    fn from(slot: SlotRef) -> Named {
-        Named {
-            root: slot.cnode,
-            addr: SlotAddr {
-                via: None,
-                index: slot.index,
-            },
-        }
-    }
 }
 
 pub(crate) type NamedItems = [Option<(Named, Give)>; MAX_MESSAGE_CAPS];
@@ -143,6 +135,10 @@ pub(crate) fn pack_slots(into: &[SlotRef]) -> Slots {
         *place = Some(*slot);
     }
     slots
+}
+
+const fn own(index: u16) -> SlotAddr {
+    SlotAddr { via: None, index }
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -268,7 +264,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let mut slots: Slots = [None; MAX_MESSAGE_CAPS];
         for (place, named) in slots.iter_mut().zip(into) {
             let Some(named) = named else { continue };
-            let slot = self.resolve(named.root, named.addr, Reach::Place)?;
+            let slot = self.resolve(self.rooted(named)?, named.addr, Reach::Place)?;
             self.validate(slot)?;
             *place = Some(slot);
         }
@@ -297,7 +293,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         endpoint: ObjId,
         items: &NamedItems,
     ) -> Result<(u64, Items), Error> {
-        let via = self.resolve(via.root, via.addr, Reach::Use)?;
+        let via = self.resolve(self.rooted(&via)?, via.addr, Reach::Use)?;
         let carries = items.iter().any(Option::is_some);
         let badge = self.sender(via, endpoint, carries)?;
         let mut given: Items = [None; MAX_MESSAGE_CAPS];
@@ -305,12 +301,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let Some((named, give)) = item else { continue };
             let slot = match give {
                 Give::Move => self.resolve_removal(
-                    named.root,
+                    self.rooted(named)?,
                     named.addr,
                     Reach::Take,
                     Reach::Take.needs().union(Reach::Own.needs()),
                 )?,
-                Give::Copy(_) => self.resolve(named.root, named.addr, Reach::Use)?,
+                Give::Copy(_) => self.resolve(self.rooted(named)?, named.addr, Reach::Use)?,
             };
             *place = Some((slot, *give));
         }
@@ -330,7 +326,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         endpoint: ObjId,
         into: &NamedSlots,
     ) -> Result<Slots, Error> {
-        let at = self.resolve(at.root, at.addr, Reach::Use)?;
+        let at = self.resolve(self.rooted(&at)?, at.addr, Reach::Use)?;
         let cap = self.cap(at)?.ok_or(Error::EmptySlot)?;
         if cap.kind != Kind::Endpoint {
             return Err(Error::WrongKind);
@@ -341,7 +337,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !cap.rights.contains(Rights::READ) {
             return Err(Error::NoRights);
         }
-        let by = self.resolve(by.root, by.addr, Reach::Use)?;
+        let by = self.resolve(self.rooted(&by)?, by.addr, Reach::Use)?;
         if self.written(by, Kind::Reply)?.obj != reply {
             return Err(Error::BadArgument);
         }
@@ -384,6 +380,25 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Err(Some(Error::Internal))
     }
 
+    /// A name for the slot at `addr` from the CNode `root` as it is now.
+    fn name(&self, root: ObjId, addr: SlotAddr) -> Named {
+        let born = self.objs.get(usize::from(root.0)).map_or(0, |o| o.born);
+        Named { root, born, addr }
+    }
+
+    /// The root CNode of a name, if it is still the CNode the name was
+    /// made for.
+    fn rooted(&self, named: &Named) -> Result<ObjId, Error> {
+        let o = self
+            .objs
+            .get(usize::from(named.root.0))
+            .ok_or(Error::InvalidSlot)?;
+        if o.kind != Some(Kind::CNode) || o.born != named.born {
+            return Err(Error::InvalidSlot);
+        }
+        Ok(named.root)
+    }
+
     fn may_block(&self, thread: ObjId) -> Result<u64, Error> {
         if !self.can_run(thread) || self.thread_space(thread).is_none() {
             return Err(Error::NotConfigured);
@@ -420,10 +435,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ) -> Result<Progress, Error> {
         let mut named: NamedItems = [None; MAX_MESSAGE_CAPS];
         for (place, (slot, give)) in named.iter_mut().zip(pack_items(items)?.iter().flatten()) {
-            *place = Some((Named::from(*slot), *give));
+            *place = Some((self.name(slot.cnode, own(slot.index)), *give));
         }
-        let into = pack_slots(into).map(|s| s.map(Named::from));
-        self.call_named(caller, Named::from(via), named, (into, accept), budget)
+        let into = pack_slots(into).map(|s| s.map(|s| self.name(s.cnode, own(s.index))));
+        let via = self.name(via.cnode, own(via.index));
+        self.call_named(caller, via, named, (into, accept), budget)
     }
 
     /// [`State::call`] as a cell makes it: every slot is an address
@@ -450,13 +466,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let mut named: NamedItems = [None; MAX_MESSAGE_CAPS];
         for (place, (addr, give)) in named.iter_mut().zip(items) {
-            *place = Some((Named { root, addr: *addr }, *give));
+            *place = Some((self.name(root, *addr), *give));
         }
         let mut slots: NamedSlots = [None; MAX_MESSAGE_CAPS];
         for (place, addr) in slots.iter_mut().zip(into) {
-            *place = Some(Named { root, addr: *addr });
+            *place = Some(self.name(root, *addr));
         }
-        let via = Named { root, addr: via };
+        let via = self.name(root, via);
         self.call_named(caller, via, named, (slots, accept), budget)
     }
 
@@ -470,7 +486,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ) -> Result<Progress, Error> {
         let born = self.may_block(caller)?;
         let (into, accept) = taking;
-        let own = self.resolve(via.root, via.addr, Reach::Use)?;
+        let own = self.resolve(self.rooted(&via)?, via.addr, Reach::Use)?;
         let endpoint = self.cap(own)?.ok_or(Error::EmptySlot)?.obj;
         let (badge, given) = self.caller_fit(via, endpoint, &items)?;
         self.receiving_slots(&into)?;
@@ -543,8 +559,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         accept: Accept,
         budget: u32,
     ) -> Result<Progress, Error> {
-        let into = pack_slots(into).map(|s| s.map(Named::from));
-        let caps = (Named::from(at), Named::from(reply));
+        let into = pack_slots(into).map(|s| s.map(|s| self.name(s.cnode, own(s.index))));
+        let caps = (
+            self.name(at.cnode, own(at.index)),
+            self.name(reply.cnode, own(reply.index)),
+        );
         self.recv_named(receiver, caps, (into, accept), budget)
     }
 
@@ -566,9 +585,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let (root, at) = at;
         let mut slots: NamedSlots = [None; MAX_MESSAGE_CAPS];
         for (place, addr) in slots.iter_mut().zip(into) {
-            *place = Some(Named { root, addr: *addr });
+            *place = Some(self.name(root, *addr));
         }
-        let caps = (Named { root, addr: at }, Named { root, addr: reply });
+        let caps = (self.name(root, at), self.name(root, reply));
         self.recv_named(receiver, caps, (slots, accept), budget)
     }
 
@@ -581,7 +600,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ) -> Result<Progress, Error> {
         let born = self.may_block(receiver)?;
         let ((at, by), (into, accept)) = (caps, taking);
-        let own = self.resolve(at.root, at.addr, Reach::Use)?;
+        let own = self.resolve(self.rooted(&at)?, at.addr, Reach::Use)?;
         let rcap = self.cap(own)?.ok_or(Error::EmptySlot)?;
         if rcap.kind != Kind::Endpoint {
             return Err(Error::WrongKind);
@@ -589,7 +608,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !rcap.rights.contains(Rights::READ) {
             return Err(Error::NoRights);
         }
-        let pcap = self.written(self.resolve(by.root, by.addr, Reach::Use)?, Kind::Reply)?;
+        let pcap = self.written(
+            self.resolve(self.rooted(&by)?, by.addr, Reach::Use)?,
+            Kind::Reply,
+        )?;
         let robj = *self.obj(pcap.obj)?;
         if robj.holds.is_some() {
             return Err(Error::ReplyUsed);

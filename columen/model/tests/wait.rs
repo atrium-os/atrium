@@ -1125,3 +1125,73 @@ fn what_a_waiting_thread_can_no_longer_reach_is_not_transferred() {
         w.s.check().unwrap();
     }
 }
+
+/// Review finding C46-1: an address kept across a wait leads into the
+/// CNode it was made for, or nowhere. A new CNode in the place of one
+/// that is gone is not taken for it.
+#[test]
+fn a_name_does_not_lead_into_a_new_cnode_in_the_old_ones_place() {
+    // A CNode of the waiting thread's own, with its endpoint capability
+    // at 0 and something at 1; then the same place made again with
+    // another cell's things in it.
+    let home = root(FREE[0]);
+    let begin = || {
+        let mut w = world();
+        w.s.retype(U, Kind::CNode, 0, &[home]).unwrap();
+        let x = w.s.cap(home).unwrap().unwrap().obj;
+        (w, x)
+    };
+    let replace = |w: &mut W, x: ObjId| {
+        assert_eq!(w.s.delete(home, BIG), Ok(Progress::Done));
+        w.s.retype(U, Kind::CNode, 0, &[home]).unwrap();
+        // The new CNode sits where the old one did.
+        assert_eq!(w.s.cap(home).unwrap().unwrap().obj, x);
+        // Another cell's: its own badge, and a capability it holds.
+        w.s.mint(root(EP), slot(x, 0), Rights::ALL, 3).unwrap();
+        w.s.copy(root(MEMORY), slot(x, 1), Rights::READ).unwrap();
+        w.s.check().unwrap();
+    };
+
+    // A queued caller.
+    let (mut w, x) = begin();
+    w.s.mint(root(EP), slot(x, 0), Rights::ALL, 1).unwrap();
+    w.s.copy(root(SPACE), slot(x, 1), Rights::READ).unwrap();
+    let a = w.a;
+    let item = [(slot(x, 1), Give::Move)];
+    assert_eq!(
+        w.s.call(a, slot(x, 0), &item, &[slot(x, 2)], Accept::ANY, BIG),
+        Ok(Progress::Done)
+    );
+    replace(&mut w, x);
+    assert_eq!(w.recv(w.b), Ok(()));
+    w.s.check().unwrap();
+    // Not sent under the other cell's badge, and nothing of its given.
+    assert_eq!(w.s.answer(w.a), Some(Err(Error::InvalidSlot)));
+    assert!(matches!(w.s.wait_of(w.b), Some(Wait::Receiving { .. })));
+    assert!(w.s.cap(slot(x, 1)).unwrap().is_some() && !w.has(OUT[0]));
+
+    // A waiting receiver, receiving into its CNode.
+    let (mut w, x) = begin();
+    let b = w.b;
+    w.s.recv(b, root(EP), root(REPLY), &[slot(x, 2)], Accept::ANY, BIG)
+        .unwrap();
+    replace(&mut w, x);
+    assert_eq!(w.call(w.a, VIA_A, &[(GIFT, COPY)]), Ok(()));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(w.b), Some(Err(Error::InvalidSlot)));
+    assert!(w.s.cap(slot(x, 2)).unwrap().is_none());
+    assert!(matches!(w.s.wait_of(w.a), Some(Wait::Calling { .. })));
+
+    // A caller's slot for the answer.
+    let (mut w, x) = begin();
+    let (a, via) = (w.a, w.at(VIA_A));
+    w.s.call(a, via, &[], &[slot(x, 2)], Accept::ANY, BIG)
+        .unwrap();
+    w.recv(w.b).unwrap();
+    replace(&mut w, x);
+    let gift = [(w.at(GIFT), COPY)];
+    assert_eq!(w.s.reply(root(REPLY), &gift), Err(Error::InvalidSlot));
+    assert!(w.s.cap(slot(x, 2)).unwrap().is_none());
+    assert_eq!(w.s.reply(root(REPLY), &[]), Ok(()));
+    w.s.check().unwrap();
+}
