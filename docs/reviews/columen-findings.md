@@ -1517,6 +1517,11 @@ the crate does not pass review without it.
     step K1 (review of K1, first part). **Done** in K1's second part; three
     functions carry their own until their callers exist (`Header::lookup`,
     `SlotAt::lookup`: K3; `Header::seal`: K2) and must lose it then.
+11. At K4 the planted fault "mint keeps the owner's right" must be found by
+    the lockstep run (it cannot be before endpoints exist).
+12. Before K4 the model must be able to give header-only objects (endpoint,
+    notification, reply) no body, as the kernel does, or the two disagree on
+    `NoMemory`.
 
 ## Design review of `columen-core` (docs/spec/columen-core.md, a336c7c), 2026-12-20
 
@@ -1673,3 +1678,31 @@ owner's right on a minted capability; mint succeeds only on endpoints and
 notifications, which the kernel cannot make before K4, so that path is not
 reached at all yet (in the ledger). Gate threshold 266 tests.
 
+## From the review of step K1, second part (c1171d8..aed68d7), 2026-12-21
+
+No High in the kernel code.
+
+| Id | Rank | Finding | Answer |
+|---|---|---|---|
+| C-L1 | med | L-1's boot case is a leak: hoisting the children of a capability with nothing above it leaves them out of any revoke's reach for good | **fixed** in model and kernel: `Move` of a capability to untyped memory with nothing above it (one the kernel made at boot) into a CNode made from memory is refused with `WrongKind` (the error is my choice); the holder hands on an owner's copy, whose children a hoist puts below the boot capability. The `Orphan` invariant is strict again, and the hoist step treats a capability with nothing above it as a broken kernel (`Internal`, `Fault`). Spec §3.3 |
+| | | is `adrift` tight? (a) the untyped object's header stays while its objects do | yes: it is released only with no capability and no child, in the bounded walk up from the last child's release, paid by whoever removes that child; the lockstep run follows every object's parent link after every call, and now counts such objects (`capless_memory`, must be seen) |
+| | | (b) no `Retype` from adrift memory | **not so, and left so**: when a copy with the owner's right survived the hoist, its holder still makes objects from the memory, and they hang below that copy as usual. With no capability left nothing can. Tested both ways in the invariant test. Told the reviewer |
+| | | (c) the memory above does not reset its watermark meanwhile | the adrift object is itself a child of the memory above for as long as it lives, so that count is not zero; the lockstep run checks every body against its parent's watermark after every call |
+| | | husk in slot 0 against a zombie set aside there | never both: a root has a husk only when its zombie sits in one of its own members, and a member has no capability, so no other destruction scans it or can adopt it; a zombie is set aside only by a destruction that finds it while scanning. A revoke that meets it as a leaf adopts or finishes it and never sets it aside. The model refuses the combination as `Internal` and no run has produced it. Written at `Header::husk` |
+| | | caps and revokes in one word | compile-time assertion on both fields; and a count that would pass 32 bits is now a refusal (`NoMemory`, before anything is changed) where it was a `Fault`: capabilities to one object, and objects from one untyped object (my finding; needs 512 GiB of CNodes or a 1 TiB untyped object of 16-byte pieces) |
+| | | planted fault "mint keeps the owner's right" | kept in `/tmp/k1m/lock.py` as k23; on the gate list: must be found at K4 |
+
+Also in this change set: the lookup of slot addresses in the kernel
+(`core/src/addr.rs`: `Reach`, `resolve`, the `_at` calls; the rules of the
+model's `addr.rs`), in the lockstep run as 40 % of the calls, from the root
+CNode or another; and decision X7 as Shankar changed it on 2026-12-20:
+128-byte slots, CNodes of at most 2^14 slots (spec §3.1, §3.2; ABI).
+
+
+Checks: the lockstep run now makes about 26,000 calls by address (6,000 of
+them refused for rights, 3,000 through a second CNode), all agreeing.
+Thirteen planted faults in the lookup and in the Move rule
+(`/tmp/k1m/addr.py`: a right swapped or dropped for each reach, the
+owner's-right test on removal and on moving out, the kind and zombie tests
+on the CNode capability, the Move rule off, widened and inverted): all
+thirteen seen by the lockstep run.

@@ -543,6 +543,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                         && s.first_child.is_some()
                         && !self.within(cap.obj, r.parent)? =>
                 {
+                    // Never the capability the kernel made at boot,
+                    // which has nothing above it to hand them to
+                    // (`move_cap` keeps it out of such a CNode).
+                    if s.prev.is_none() {
+                        return Err(Error::Internal);
+                    }
                     self.obj_mut(cap.obj)?.adrift = true;
                     self.hoist_children(slot)?;
                     self.clear_leaf(slot)?;

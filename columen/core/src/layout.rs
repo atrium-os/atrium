@@ -124,7 +124,11 @@ pub(crate) mod header {
 
     const _: () = assert!(ADDRESS.end() <= 52 && KIND.end() == 64 && SEALED.end() <= 64);
     const _: () = assert!(
-        CHECK < super::HEADER_WORDS && REVOKES.end() == 64 && HEAD.end() == 64 && SCAN.end() == 18
+        CHECK < super::HEADER_WORDS
+            && CAPS.end() == 32
+            && REVOKES.end() == 64
+            && HEAD.end() == 64
+            && SCAN.end() == 18
     );
 }
 

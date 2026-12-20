@@ -72,7 +72,7 @@ Estimate: **20–30k lines including both arch layers**, of which the provable c
 
 ### 3.1 Capabilities
 
-A capability is a **64-byte** slot in a capability table (CNode): object pointer, type,
+A capability is a **128-byte** slot (decision X7, changed from 64 bytes by Shankar 2026-12-20: the fields the reviews added do not fit in 64, see `columen-core.md` §3) in a capability table (CNode): object pointer, type,
 rights, a 64-bit badge, a generation number, and the links of the derivation tree (parent,
 first child, siblings). User space names a capability by slot index in its own CNode and
 never sees its contents. The fields keep CHERI's shape (bounds, rights, sealing) for a
@@ -98,7 +98,7 @@ later port.
 | **Endpoint** | a rendezvous point for synchronous messages | holds no messages, only queues of waiting threads |
 | **Notification** | a 64-bit word of event bits with a queue of waiting threads | IRQs, doorbells, thread parking |
 | **Reply** | the right to answer one call | **made by the server** from its own memory and passed to `Recv`; holds the caller while the call is in progress |
-| **CNode** | a table of capability slots | the kernel's only naming structure. At most 2^15 slots (32,768), which is what one `Retype` can make and zero: 2 MiB of 64-byte capabilities (§3.3; review finding C18-3). The first slot is the kernel's (the park slot, §3.3): index 0 names no slot, so a CNode of 2^n slots has 2^n - 1 for its holders. A larger name space is two levels of CNodes, which a slot address reaches in two lookups (§4.2). An index always fits half a word with room for the reserved value that means "none" |
+| **CNode** | a table of capability slots | the kernel's only naming structure. At most 2^14 slots (16,384), which is what one `Retype` can make and zero: 2 MiB of 128-byte capabilities. The first slot of every CNode is the kernel's own (§3.3; review finding C18-3). The first slot is the kernel's (the park slot, §3.3): index 0 names no slot, so a CNode of 2^n slots has 2^n - 1 for its holders. A larger name space is two levels of CNodes, which a slot address reaches in two lookups (§4.2). An index always fits half a word with room for the reserved value that means "none" |
 | **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the kernel picks a free vector and returns it; nobody names a vector. Tying the vector to one device function in the interrupt-remapping table needs the device-function capability that `Attach` also lacks (finding C5-3, open). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
 | **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers), `SchedControl` (the right to hand out processor time) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
@@ -407,7 +407,11 @@ Limits, stated so nobody assumes otherwise:
   the only capability to its untyped object, that object stays, with no
   capability, for as long as anything made from it does, and goes with the
   last of it; until then its objects hang below the capability the untyped
-  object itself was made through. The rule
+  object itself was made through. A capability to untyped memory that the
+  kernel made at boot has nothing above it to hand them to, so it never gets
+  into such a CNode: `Move` of it into a CNode that was made from memory is
+  refused (`WrongKind`), and its holder hands on an owner's copy instead
+  (review finding C-L1). The rule
   is the same for `Delete` and `Revoke`. "Same untyped object" and not "same
   range above" so that every object a destruction has taken in lies under
   every untyped object its root lies under: a revoke of memory then always
@@ -1869,7 +1873,7 @@ network stack and drivers, the critical set) are SY-D1 to SY-D6 in the system sp
 | X4 passive-server failure modes | timeout faults, emergency budget, priority ceiling; inversion stated as bounded (§6.2) |
 | X5 MSI masking | coalescing, rate meter, disable on storm, cost stated (§7.1) |
 | X6 update replay check | check runs outside the kernel on a snapshot; trace replay moved to CI (§13.3) |
-| X7 capability size | 64 bytes (§3.1) |
+| X7 capability size | 128 bytes (§3.1; was 64, changed 2026-12-20) |
 | X8 badge contents | opaque number plus the principal table (§3.1; system §3) |
 | X9 JIT | `ExecGrant` and the executable-or-writable rule (§3.5) |
 | X10 replaying cells | limited to debug mode with ring logging (§11) |

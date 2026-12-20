@@ -159,7 +159,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Constant-time.
     ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `RevokeInProgress`.
+    /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `RevokeInProgress`;
+    /// `WrongKind` for a capability to untyped memory made at boot and a
+    /// destination in a CNode that was not.
     pub fn move_cap(&mut self, src: SlotRef, dst: SlotRef) -> Result<(), Error> {
         self.validate(src)?;
         self.validate(dst)?;
@@ -169,6 +171,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         if self.slot(dst)?.cap.is_some() {
             return Err(Error::OccupiedSlot);
+        }
+        // A capability to untyped memory with nothing above it in the
+        // tree is one the kernel made at boot. It stays in a CNode the
+        // kernel made at boot: in a CNode made from memory it could be
+        // dropped by a destruction from other memory, and what was made
+        // through it would be left with nothing above it, out of any
+        // revoke's reach for good (review finding C-L1). Its holder
+        // hands on an owner's copy instead.
+        if s.prev.is_none()
+            && s.cap.is_some_and(|c| c.kind == Kind::Untyped)
+            && self.obj(dst.cnode)?.parent.is_some()
+        {
+            return Err(Error::WrongKind);
         }
         // A revoke belongs to the thread that is in the middle of it, by
         // the slot it named; the capability stays put until it is over.

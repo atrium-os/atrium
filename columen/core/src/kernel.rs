@@ -30,6 +30,7 @@ pub const MAX_UNTYPED_BITS: u8 = 40;
 pub const MAX_CNODE_SLOT_BITS: u8 = 14;
 
 const _: () = assert!(MAX_CNODE_SLOT_BITS + SLOT_BITS == MAX_FRAME_BITS);
+const _: () = assert!(1u32 << MAX_CNODE_SLOT_BITS == columen_abi::MAX_CNODE_SLOTS);
 
 /// The most memory one `Retype` zeroes.
 const MAX_RETYPE_BYTES: u64 = 1 << MAX_FRAME_BITS;
@@ -166,7 +167,7 @@ pub struct SlotLinks {
 
 type Link = Option<(SlotAt, bool)>;
 
-fn has(rights: Rights, wanted: Rights) -> bool {
+pub(crate) fn has(rights: Rights, wanted: Rights) -> bool {
     rights.intersect(wanted) == wanted
 }
 
@@ -742,6 +743,11 @@ impl<M: Mem> Kernel<M> {
                         && self.first(at)?.is_some()
                         && !self.within(cap.object, root_memory)? =>
                 {
+                    // Never the capability made at boot, which has
+                    // nothing above it to hand them to.
+                    if self.link(at, slot::PREV)?.is_none() {
+                        return Err(Fault::Corrupt(at.at()));
+                    }
                     self.hoist_children(at)?;
                     self.clear_leaf(at)?;
                 }
@@ -867,7 +873,7 @@ impl<M: Mem> Kernel<M> {
     // ---- the calls (model: ops.rs) ----
 
     /// The slot a name leads to, if it is a slot of a live CNode.
-    fn validate(&self, name: SlotName) -> Result<SlotAt, Stop> {
+    pub(crate) fn validate(&self, name: SlotName) -> Result<SlotAt, Stop> {
         let cnode = Header::from_link(&self.mem, self.keys, name.cnode.at().raw())?;
         if cnode.kind(&self.mem)? != ObjectType::CNode || cnode.is_dying(&self.mem)? {
             return Err(Error::InvalidSlot.into());
@@ -963,13 +969,15 @@ impl<M: Mem> Kernel<M> {
             }
             Some(b) => b,
         };
-        // Commit. Nothing below is refused.
-        let born = self.stamp()?;
+        // The count of capabilities to one object is 32 bits. A machine
+        // with room for more slots than that is refused the next one.
         let caps = cap
             .object
             .caps(&self.mem)?
             .checked_add(1)
-            .ok_or(Fault::Corrupt(cap.object.at()))?;
+            .ok_or(Error::NoMemory)?;
+        // Commit. Nothing below is refused.
+        let born = self.stamp()?;
         cap.object.set_caps(&mut self.mem, caps)?;
         let mut rights = cap.rights.intersect(mask);
         if minting {
@@ -998,7 +1006,9 @@ impl<M: Mem> Kernel<M> {
     /// progress on it stays where it is.
     ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `RevokeInProgress`.
+    /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `RevokeInProgress`;
+    /// `WrongKind` for a capability to untyped memory made at boot and
+    /// a destination in a CNode that was not.
     pub fn move_cap(&mut self, src: SlotName, dst: SlotName) -> Result<(), Stop> {
         let s = self.validate(src)?;
         let d = self.validate(dst)?;
@@ -1006,13 +1016,24 @@ impl<M: Mem> Kernel<M> {
         if !d.is_empty(&self.mem)? {
             return Err(Error::OccupiedSlot.into());
         }
+        let prev = self.link(s, slot::PREV)?;
+        // A capability to untyped memory with nothing above it in the
+        // tree is one made at boot. It stays in a CNode made at boot
+        // (review finding C-L1): in a CNode made from memory a
+        // destruction from other memory could drop it and leave what
+        // was made through it out of any revoke's reach.
+        if prev.is_none()
+            && cap.kind == ObjectType::Untyped
+            && dst.cnode.parent(&self.mem, self.keys)?.is_some()
+        {
+            return Err(Error::WrongKind.into());
+        }
         if cap.revoking || self.blocked(dst.cnode)? {
             return Err(Error::RevokeInProgress.into());
         }
         // At most four links point at `src`: from whatever is before
         // it, from whatever is after it, and from its first and last
         // child.
-        let prev = self.link(s, slot::PREV)?;
         let next = self.link(s, slot::NEXT)?;
         let first = self.first(s)?;
         let last = self.last(s)?;
@@ -1205,6 +1226,13 @@ impl<M: Mem> Kernel<M> {
             *place = at;
         }
 
+        // The count of objects made from one untyped object is 32 bits.
+        let made = u32::try_from(count).map_err(|_| corrupt)?;
+        let children = u
+            .children(&self.mem)?
+            .checked_add(made)
+            .ok_or(Error::NoMemory)?;
+
         // Commit. Nothing below is refused.
         let born = self.stamp()?;
         let zeroed = kind != ObjectType::Untyped;
@@ -1252,8 +1280,6 @@ impl<M: Mem> Kernel<M> {
             body = body.checked_add(size).ok_or(corrupt)?;
             header_end = header_at;
         }
-        let made = u32::try_from(count).map_err(|_| corrupt)?;
-        let children = u.children(&self.mem)?.checked_add(made).ok_or(corrupt)?;
         u.set_children(&mut self.mem, children)?;
         u.set_watermark(&mut self.mem, end.checked_sub(base).ok_or(corrupt)?)?;
         u.set_header_bytes(&mut self.mem, headers)?;

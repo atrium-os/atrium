@@ -101,6 +101,9 @@ code.
 
 ## 3. Decision C-D2: a capability slot is 128 bytes
 
+**Decided** by Shankar 2026-12-20 ("128 is ok"); kernel spec §3.1, §3.2 and X7 and the
+ABI's `MAX_CNODE_SLOTS` (2^14) say so now.
+
 The inventory of one slot for a frame capability under revoke with an executable mapping,
 which the model allows:
 

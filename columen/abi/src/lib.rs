@@ -695,12 +695,12 @@ impl MessageInfo {
 }
 
 /// The most slots a CNode can have: what one `Retype` call can zero,
-/// 2 MiB of 64-byte capabilities (spec §3.3; review finding C18-3).
+/// 2 MiB of 128-byte capabilities (spec §3.3; review finding C18-3).
 /// Larger name spaces are two levels of CNodes ([`SlotAddr`]).
-pub const MAX_CNODE_SLOTS: u32 = 1 << 15;
+pub const MAX_CNODE_SLOTS: u32 = 1 << 14;
 
-// 2^15 capabilities of 64 bytes are 2^21 bytes, the largest `Retype`.
-const _: () = assert!(matches!(MAX_CNODE_SLOTS.checked_mul(64), Some(0x20_0000)));
+// 2^14 capabilities of 128 bytes are 2^21 bytes, the largest `Retype`.
+const _: () = assert!(matches!(MAX_CNODE_SLOTS.checked_mul(128), Some(0x20_0000)));
 const _: () = assert!(MAX_FRAME_BITS == 21);
 
 const _: () = assert!(MAX_CNODE_SLOTS < NO_INDEX);

@@ -274,7 +274,10 @@ impl Header {
     /// Root of a destruction: the member that holds the root's zombie,
     /// which is emptied like any member and released only with the
     /// root. Kept in the CNode's own first slot, which is empty
-    /// whenever there is a husk.
+    /// whenever there is a husk: a root has a husk only when its zombie
+    /// sits in one of its own members, and a member has no capability,
+    /// so no other destruction scans it; a zombie is put in the first
+    /// slot only by a destruction that finds it while scanning.
     ///
     /// # Errors
     /// As [`Header::zombie_slot`].

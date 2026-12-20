@@ -226,12 +226,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Whether `outer` is the untyped object `from`, or `from` was made
     /// from it through untyped objects that are all adrift: ones a
     /// destruction from other memory took a capability with children
-    /// from. With no `outer`, whether everything from `from` up to the
-    /// memory made at boot is adrift.
-    fn made_past_adrift(&self, from: Option<ObjId>, outer: Option<ObjId>) -> bool {
+    /// from.
+    fn made_past_adrift(&self, from: Option<ObjId>, outer: ObjId) -> bool {
         let mut at = from;
         for _ in 0..=OBJS {
-            if at == outer {
+            if at == Some(outer) {
                 return true;
             }
             match at.and_then(|a| self.objs.get(usize::from(a.0))) {
@@ -378,14 +377,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             // Whatever was made from untyped memory hangs under some
             // capability, so that a revoke can reach it. (A zombie may be
             // set aside while the capability above it is itself going.)
-            // (And when the capability dropped by a destruction from
-            // other memory had none above it, being one to the memory
-            // made at boot, what was made through it has none either.)
-            if target.parent.is_some()
-                && !s.zombie
-                && self.parent_of(r)?.is_none()
-                && !self.made_past_adrift(target.parent, None)
-            {
+            if target.parent.is_some() && !s.zombie && self.parent_of(r)?.is_none() {
                 return Err(Violation::Orphan(r));
             }
             // Both ends of a sibling list agree about the parent.
@@ -407,7 +399,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 let narrowed = cap.obj == pc.obj
                     && cap.rights.subset_of(pc.rights)
                     && (pc.badge == 0 || pc.badge == cap.badge);
-                let direct = self.made_past_adrift(target.parent, Some(pc.obj));
+                let direct = self.made_past_adrift(target.parent, pc.obj);
                 let doomed = s.zombie && self.made_from(cap.obj, pc.obj);
                 let carved = cap.obj != pc.obj && pc.kind == Kind::Untyped && (direct || doomed);
                 if !narrowed && !carved {
@@ -1476,20 +1468,45 @@ mod tests {
         s.objs[usize::from(piece.0)].adrift = false;
         assert_eq!(s.check(), Err(Violation::BadDerivation(at(5))));
 
-        // The capability to the memory made at boot, the same way: what
-        // was made through it has nothing above it.
+        // The capability to the memory made at boot cannot get there:
+        // it has nothing above it to hand its objects to.
         let (mut s, holder) = world();
         let inside = SlotRef {
             cnode: holder,
             index: 2,
         };
-        s.move_cap(W::BOOT_UNTYPED_SLOT, inside).unwrap();
-        assert_eq!(s.delete(at(4), 1000), Ok(Progress::Done));
+        let before = s.clone();
+        assert_eq!(
+            s.move_cap(W::BOOT_UNTYPED_SLOT, inside),
+            Err(crate::state::Error::WrongKind)
+        );
+        assert!(s == before);
+        // Within the CNode made at boot it moves, and an owner's copy
+        // goes anywhere.
+        s.move_cap(W::BOOT_UNTYPED_SLOT, at(7)).unwrap();
+        s.copy_owner(at(7), inside, Rights::ALL).unwrap();
         s.check().unwrap();
+        // A tree made to look as if it had been dropped there is an
+        // orphan, adrift or not.
+        let (mut s, _) = world();
         let boot = usize::from(W::BOOT_UNTYPED.0);
-        assert!(s.objs[boot].adrift && s.objs[boot].caps == 0);
-        s.objs[boot].adrift = false;
-        assert_eq!(s.check(), Err(Violation::Orphan(at(2))));
+        s.objs[boot].adrift = true;
+        s.slots[0][1].cap = None;
+        s.slots[0][1].first_child = None;
+        s.slots[0][1].last_child = None;
+        s.objs[boot].caps = 0;
+        for index in [2, 3] {
+            let x = &mut s.slots[0][index];
+            if x.prev_is_parent {
+                x.prev = None;
+                x.prev_is_parent = false;
+            }
+            if x.next_is_parent {
+                x.next = None;
+                x.next_is_parent = false;
+            }
+        }
+        assert!(matches!(s.check(), Err(Violation::Orphan(_))));
 
         // The mark goes when the last object made from the memory does,
         // here with a second capability keeping the memory itself.
@@ -1506,6 +1523,11 @@ mod tests {
         assert_eq!(s.delete(at(4), 1000), Ok(Progress::Done));
         s.check().unwrap();
         assert!(s.objs[piece].adrift && s.objs[piece].caps == 1);
+        // The surviving capability still makes objects, below itself.
+        s.retype(at(6), Kind::Endpoint, 0, &[at(7)]).unwrap();
+        s.check().unwrap();
+        assert_eq!(s.delete(at(7), 1000), Ok(Progress::Done));
+        assert!(s.objs[piece].adrift);
         assert_eq!(s.delete(at(5), 1000), Ok(Progress::Done));
         assert!(!s.objs[piece].adrift && s.objs[piece].kind == Some(Kind::Untyped));
         s.check().unwrap();

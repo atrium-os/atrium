@@ -19,7 +19,8 @@
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
     clippy::panic,
-    clippy::as_conversions
+    clippy::as_conversions,
+    clippy::unreachable
 )]
 
 use columen_abi::ObjectType;
@@ -68,6 +69,35 @@ enum Op {
     Move(SlotRef, SlotRef),
     Delete(SlotRef, u32),
     Revoke(SlotRef, u32),
+    /// A call as a caller makes it: by slot addresses, from a root CNode.
+    At(ObjId, AtOp),
+}
+
+type A = columen_model::SlotAddr;
+
+#[derive(Clone, Debug)]
+enum AtOp {
+    Retype {
+        untyped: A,
+        kind: Kind,
+        bits: u8,
+        dsts: Vec<A>,
+    },
+    Copy(A, A, Rights),
+    CopyOwner(A, A, Rights),
+    Mint(A, A, Rights, u64),
+    Move(A, A),
+    Delete(A, u32),
+    Revoke(A, u32),
+}
+
+/// The kernel's address for one of the model's: every index one more.
+fn addr(a: A) -> columen_abi::SlotAddr {
+    let index = u32::from(a.index) + 1;
+    match a.via {
+        None => columen_abi::SlotAddr::root(index),
+        Some(via) => columen_abi::SlotAddr::within(u32::from(via) + 1, index).unwrap(),
+    }
 }
 
 #[derive(Default, Debug)]
@@ -85,6 +115,14 @@ struct Seen {
     reused_headers: u64,
     deepest: u16,
     emptied: u64,
+    /// Untyped objects alive with no capability, kept by what was made
+    /// from them.
+    capless_memory: u64,
+    /// Calls by address: done, and refused for the rights on the
+    /// capability to the second CNode.
+    by_address: u64,
+    by_address_no_rights: u64,
+    through_a_cnode: u64,
 }
 
 struct World {
@@ -307,7 +345,99 @@ impl World {
                     p == columen_core::Progress::Done
                 }),
             ),
+            Op::At(root, at) => {
+                let r = *root;
+                let h = self.headers[&r.0];
+                let done = |p: Progress| p == Progress::Done;
+                let kdone = |p: columen_core::Progress| p == columen_core::Progress::Done;
+                match at {
+                    AtOp::Retype {
+                        untyped,
+                        kind,
+                        bits,
+                        dsts,
+                    } => {
+                        let (model_bits, kernel_bits) = match kind {
+                            Kind::CNode if *bits == 0 => (0, SLOT_COUNT_BITS),
+                            Kind::CNode => (*bits, 0),
+                            _ => (*bits, *bits),
+                        };
+                        let kdsts: Vec<_> = dsts.iter().map(|d| addr(*d)).collect();
+                        let m = self.model.retype_at(r, *untyped, *kind, model_bits, dsts);
+                        let k = self.kernel.retype_at(
+                            h,
+                            addr(*untyped),
+                            kind_of(*kind),
+                            kernel_bits,
+                            &kdsts,
+                        );
+                        if m.is_ok() && k.is_ok() {
+                            for d in dsts {
+                                let d = self
+                                    .model
+                                    .resolve(r, *d, columen_model::Reach::Place)
+                                    .unwrap();
+                                let obj = self.model.slot_view(d).unwrap().cap.unwrap().obj;
+                                let new = self.kernel.cap(self.slot_at(d)).unwrap().unwrap().object;
+                                if self.old_headers.remove(&new.at().raw()) {
+                                    self.seen.reused_headers += 1;
+                                }
+                                assert!(self.headers.insert(obj.0, new).is_none());
+                            }
+                        }
+                        (from_model(m, |()| true), from_kernel(k, |()| true))
+                    }
+                    AtOp::Copy(s, d, mask) => (
+                        from_model(self.model.copy_at(r, *s, *d, *mask), |()| true),
+                        from_kernel(
+                            self.kernel.copy_at(h, addr(*s), addr(*d), rights(*mask)),
+                            |()| true,
+                        ),
+                    ),
+                    AtOp::CopyOwner(s, d, mask) => (
+                        from_model(self.model.copy_owner_at(r, *s, *d, *mask), |()| true),
+                        from_kernel(
+                            self.kernel
+                                .copy_owner_at(h, addr(*s), addr(*d), rights(*mask)),
+                            |()| true,
+                        ),
+                    ),
+                    AtOp::Mint(s, d, mask, badge) => (
+                        from_model(self.model.mint_at(r, *s, *d, *mask, *badge), |()| true),
+                        from_kernel(
+                            self.kernel
+                                .mint_at(h, addr(*s), addr(*d), rights(*mask), *badge),
+                            |()| true,
+                        ),
+                    ),
+                    AtOp::Move(s, d) => (
+                        from_model(self.model.move_at(r, *s, *d), |()| true),
+                        from_kernel(self.kernel.move_at(h, addr(*s), addr(*d)), |()| true),
+                    ),
+                    AtOp::Delete(s, budget) => (
+                        from_model(self.model.delete_at(r, *s, *budget), done),
+                        from_kernel(self.kernel.delete_at(h, addr(*s), *budget), kdone),
+                    ),
+                    AtOp::Revoke(s, budget) => (
+                        from_model(self.model.revoke_at(r, *s, *budget), done),
+                        from_kernel(self.kernel.revoke_at(h, addr(*s), *budget), kdone),
+                    ),
+                }
+            }
         };
+        if let Op::At(_, at) = op {
+            let through = format!("{at:?}").contains("via: Some");
+            match m {
+                Ok(_) => {
+                    self.seen.by_address += 1;
+                    if through {
+                        self.seen.through_a_cnode += 1;
+                    }
+                }
+                Err("NoRights") if through => self.seen.by_address_no_rights += 1,
+                Err(_) => {}
+            }
+        }
         assert_eq!(m, k, "model and kernel answer differently to {op:?}");
         match m {
             Ok(true) => self.seen.done += 1,
@@ -446,6 +576,9 @@ impl World {
                     assert_eq!(h.watermark(mem).unwrap(), o.watermark, "watermark: {ctx}");
                     assert_eq!(h.header_bytes(mem).unwrap(), o.headers, "headers: {ctx}");
                     assert!(o.zombie_slot.is_none() && o.head.is_none() && o.husk.is_none());
+                    if o.caps == 0 && o.children > 0 {
+                        self.seen.capless_memory += 1;
+                    }
                 }
                 Kind::CNode => {
                     assert_eq!(h.slots(mem).unwrap() as usize, CN + 1, "{ctx}");
@@ -658,6 +791,47 @@ fn untyped_slot(w: &World, rng: &mut Rng) -> SlotRef {
     any_slot(w, rng)
 }
 
+/// An address as a caller with root CNode `root` would give it for a
+/// slot like `want`: directly if the slot is in the root CNode, through
+/// a capability to its CNode if the root CNode holds one, and now and
+/// then something else.
+fn address(w: &World, rng: &mut Rng, root: ObjId, want: SlotRef) -> A {
+    if want.cnode == root && rng.chance(90) {
+        return A {
+            via: None,
+            index: want.index,
+        };
+    }
+    let ways: Vec<u16> = (0..CN as u16)
+        .filter(|i| {
+            let s = w
+                .model
+                .slot_view(SlotRef {
+                    cnode: root,
+                    index: *i,
+                })
+                .unwrap();
+            s.cap.is_some_and(|c| {
+                c.kind == Kind::CNode && (c.obj == want.cnode || want.cnode == root)
+            })
+        })
+        .collect();
+    match rng.pick(&ways) {
+        Some(via) if rng.chance(90) => A {
+            via: Some(via),
+            index: want.index,
+        },
+        _ => A {
+            via: if rng.chance(50) {
+                Some(rng.below(CN) as u16)
+            } else {
+                None
+            },
+            index: want.index,
+        },
+    }
+}
+
 fn any_rights(rng: &mut Rng) -> Rights {
     if rng.chance(50) {
         Rights::ALL
@@ -671,6 +845,46 @@ fn any_budget(rng: &mut Rng) -> u32 {
 }
 
 fn any_op(w: &World, rng: &mut Rng) -> Op {
+    let op = plain_op(w, rng);
+    if !rng.chance(40) {
+        return op;
+    }
+    // The same call by addresses, from the root CNode or another.
+    let live: Vec<ObjId> = w
+        .cnodes()
+        .into_iter()
+        .filter(|c| !w.model.obj_view(*c).unwrap().dying)
+        .collect();
+    let root = if live.contains(&S::ROOT_CNODE) && rng.chance(70) {
+        S::ROOT_CNODE
+    } else {
+        rng.pick(&live).unwrap()
+    };
+    let mut a = |r: SlotRef| address(w, rng, root, r);
+    let at = match op {
+        Op::Retype {
+            untyped,
+            kind,
+            bits,
+            dsts,
+        } => AtOp::Retype {
+            untyped: a(untyped),
+            kind,
+            bits,
+            dsts: dsts.into_iter().map(&mut a).collect(),
+        },
+        Op::Copy(s, d, m) => AtOp::Copy(a(s), a(d), m),
+        Op::CopyOwner(s, d, m) => AtOp::CopyOwner(a(s), a(d), m),
+        Op::Mint(s, d, m, b) => AtOp::Mint(a(s), a(d), m, b),
+        Op::Move(s, d) => AtOp::Move(a(s), a(d)),
+        Op::Delete(s, b) => AtOp::Delete(a(s), b),
+        Op::Revoke(s, b) => AtOp::Revoke(a(s), b),
+        Op::At(..) => unreachable!(),
+    };
+    Op::At(root, at)
+}
+
+fn plain_op(w: &World, rng: &mut Rng) -> Op {
     match rng.below(100) {
         0..=27 => {
             let (kind, bits) = match rng.below(20) {
@@ -763,6 +977,10 @@ fn random_calls_leave_the_kernels_memory_saying_what_the_model_says() {
         total.revoking += s.revoking;
         total.freed += s.freed;
         total.reused_headers += s.reused_headers;
+        total.capless_memory += s.capless_memory;
+        total.by_address += s.by_address;
+        total.by_address_no_rights += s.by_address_no_rights;
+        total.through_a_cnode += s.through_a_cnode;
         total.deepest = total.deepest.max(s.deepest);
         for (name, n) in s.refused {
             *total.refused.entry(name).or_default() += n;
@@ -794,6 +1012,10 @@ fn random_calls_leave_the_kernels_memory_saying_what_the_model_says() {
     assert!(total.set_aside > 0, "no zombie was ever set aside");
     assert!(total.revoking > 0, "no revoke was ever seen under way");
     assert!(total.freed > 0 && total.reused_headers > 0);
+    assert!(
+        total.capless_memory > 0,
+        "no memory ever outlived its capabilities"
+    );
     assert!(total.deepest >= 4);
 }
 
@@ -872,6 +1094,17 @@ fn destructions_with_husks_members_and_parked_zombies_step_alike() {
     let b = retype(&mut w, ub, Kind::CNode, 0, root(5));
     let in_a = |index| SlotRef { cnode: a, index };
     let in_b = |index| SlotRef { cnode: b, index };
+    // The capability to the memory made at boot does not go into a
+    // CNode made from memory; an owner's copy does.
+    assert_eq!(
+        w.apply(&Op::Move(S::BOOT_UNTYPED_SLOT, in_a(6))),
+        Err("WrongKind")
+    );
+    assert_eq!(
+        w.apply(&Op::CopyOwner(S::BOOT_UNTYPED_SLOT, in_a(6), Rights::ALL)),
+        Ok(true)
+    );
+    assert_eq!(w.apply(&Op::Delete(in_a(6), 9)), Ok(true));
     // B's only capability goes into A, with a copy of A's memory
     // capability beside it and something in B.
     assert_eq!(

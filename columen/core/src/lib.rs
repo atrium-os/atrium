@@ -17,6 +17,7 @@
 //! address in `handle.rs` and nowhere else.
 #![no_std]
 
+mod addr;
 mod check;
 mod handle;
 mod kernel;
@@ -24,6 +25,7 @@ mod layout;
 mod mem;
 mod object;
 
+pub use addr::Reach;
 pub use check::Keys;
 pub use handle::{CapWord, Header, NewHeader, SlotAt};
 pub use kernel::{
