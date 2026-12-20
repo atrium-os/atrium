@@ -28,6 +28,8 @@ const PAGE_BITS: u32 = 12;
 /// Addresses below `2^USER_BITS` are the user's; the rest of the top
 /// table is the kernel's and no call reaches it (kernel spec §3.6).
 pub const USER_BITS: u32 = 47;
+// The user's part is the first half of the top table: entries 0 to 255.
+const _: () = assert!(USER_BITS + 1 == PAGE_BITS + INDEX_BITS * 4 && TABLE_ENTRIES == 512);
 
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;

@@ -1191,6 +1191,28 @@ subject. The rules above become rules about real operations:
   destruction, the thread's memory stays until the last record naming it is
   retired. Modelled in `joined.rs` with every interleaving of five steps of
   two cores (`tests/joined_waiting.rs`).
+- **The root a core has loaded is a table pointer like any other, and the
+  longest-lived one.** A processor walks from the root register (CR3, TTBR0)
+  until the kernel writes it again; it does not read the address space's top
+  table at each access. So a call that takes the top table out of an address
+  space, or lets it go with its last capability, names the threads that other
+  cores run there, and a core that answers a record naming the address space it
+  runs a thread in, or the table it has loaded as root, **stops running the
+  thread**: it leaves the root register pointing at nothing of the user's, and
+  the next dispatch reads the top table from the address space under the lock.
+  A thread whose address space has no top table is not dispatched. The table is
+  held by the record until every core has answered, like any table taken out
+  (rule 8), so between the removal and the answer the core walks from memory
+  that is still that table. A new top table installed in the meantime changes
+  nothing for that core: it has not answered yet, and when it does it stops.
+  The same check stands at kernel entry: a core whose loaded root is no longer
+  its thread's top table does not execute the thread's call. Without this, a
+  core that only flushed its translations would keep walking from a table whose
+  memory `Retype` can then hand out as a frame, filled with entries of its new
+  owner's choice (review finding C-K2a-1). Modelled in `joined.rs` (each running
+  core has a root, and the checker requires it to be the top table of the
+  address space or about to be told otherwise; the rule switched off is found
+  by the search), `tests/joined_threads.rs`.
 - **A thread that another core is running is stopped like a translation is
   removed.** A core runs a thread in the address space whose root it loaded when
   it picked the thread. A call that leaves the thread unable to run there

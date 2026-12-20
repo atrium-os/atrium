@@ -740,6 +740,7 @@ const REPLIES: [u16; 2] = [12, 13];
 const VIAS: [u16; 2] = [14, 15];
 const ATS: [u16; 2] = [16, 17];
 const INTO: [u16; 2] = [18, 19];
+const CROWD_TABLE: u16 = 21;
 
 fn crowd() -> S {
     let mut s = S::boot_with_sched(18).unwrap();
@@ -750,6 +751,10 @@ fn crowd() -> S {
         .unwrap();
     s.retype(u, Kind::AddressSpace, 0, &[root(CROWD_SPACE)])
         .unwrap();
+    // Nothing runs in an address space with no top table.
+    s.retype(u, Kind::PageTable, 0, &[root(CROWD_TABLE)])
+        .unwrap();
+    s.map_table(root(CROWD_TABLE), root(CROWD_SPACE)).unwrap();
     s.retype(u, Kind::Endpoint, 0, &[root(CROWD_EP)]).unwrap();
     s.retype(u, Kind::Reply, 0, &REPLIES.map(root)).unwrap();
     for (thread, time) in threads.into_iter().zip(TIMES) {

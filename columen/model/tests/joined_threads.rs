@@ -391,6 +391,13 @@ fn steps() -> Vec<JoinStep> {
         delete(SPACE),
         delete(FRAME),
         Call::Unmap { frame: root(FRAME) },
+        // The top table of the thread's address space, out and in.
+        Call::UnmapTable { table: root(TABLE) },
+        Call::MapTable {
+            table: root(TABLE),
+            space: root(SPACE),
+        },
+        delete(TABLE),
         Call::Revoke {
             slot: S::BOOT_UNTYPED_SLOT,
             budget: 2,
@@ -547,6 +554,8 @@ fn each_thread_rule_off_is_found() {
             JoinBroken::FreedThread,
         ),
     ];
+    // (The rule for the root a core has loaded is switched off in a test
+    // of its own below: the scripted case here does not reach it.)
     for (rules, broken) in off {
         // By the scripted case.
         let mut found = None;
@@ -563,4 +572,80 @@ fn each_thread_rule_off_is_found() {
         let seen = explore(rules, 3);
         assert!(seen.broken.is_some(), "{rules:?} {seen:?}");
     }
+}
+
+/// Review finding C-K2a-1. A processor walks from the root it has
+/// loaded until it loads another; it does not read the address space's
+/// top table again at each access. So when the top table of an address
+/// space is taken out, a core running a thread there stops running it
+/// when it answers, and the next dispatch reads the root from the
+/// address space. Otherwise it would go on walking from a table that
+/// is then let go, and whose memory can be made into a frame and
+/// filled with entries of an attacker's choice.
+#[test]
+fn a_core_does_not_keep_walking_from_a_top_table_that_was_taken_out() {
+    let serve = JoinStep::Serve { core: 1 };
+    let resume = JoinStep::Resume { core: 0 };
+    let unmap_table = Call::UnmapTable { table: root(TABLE) };
+    let empty = |m: &mut J<2>| {
+        let unmap = Call::Unmap { frame: root(FRAME) };
+        assert_eq!(call(m, 0, unmap), JoinOutcome::Waiting);
+        m.step(serve).unwrap();
+        assert_eq!(m.step(resume), Ok(JoinOutcome::Done));
+    };
+
+    let mut m = run::<2>(JoinRules::SPEC);
+    let t = thread(m.caps());
+    let table = m.caps().cap(root(TABLE)).unwrap().unwrap().obj;
+    // Removing a mapping does not stop the thread.
+    empty(&mut m);
+    assert_eq!(m.running(1), Some(t));
+    assert_eq!(call(&mut m, 0, unmap_table), JoinOutcome::Waiting);
+    // Until core 1 answers it walks from the table, which is still
+    // there.
+    assert_eq!(m.running(1), Some(t));
+    m.check().unwrap();
+    m.step(serve).unwrap();
+    assert_eq!(m.running(1), None);
+    m.check().unwrap();
+    assert_eq!(m.step(resume), Ok(JoinOutcome::Done));
+    // Nothing runs in an address space with no top table.
+    assert_eq!(m.step(DISPATCH), Err(JoinError::NotEnabled));
+    assert_eq!(call(&mut m, 0, delete(TABLE)), JoinOutcome::Done);
+    assert_eq!(m.caps().object_kind(table), None);
+    m.check().unwrap();
+
+    // A call of the thread's own, made after the table went and before
+    // its core answered, is not made: the core stops running it at
+    // kernel entry.
+    let mut m = run::<2>(JoinRules::SPEC);
+    empty(&mut m);
+    assert_eq!(call(&mut m, 0, unmap_table), JoinOutcome::Waiting);
+    let copy = Call::Copy {
+        src: root(FRAME),
+        dst: root(FREE),
+        mask: Rights::READ,
+    };
+    assert_eq!(call(&mut m, 1, copy), JoinOutcome::Fault);
+    assert_eq!(m.running(1), None);
+    m.check().unwrap();
+
+    // Without the rule the core answers and runs on, and the table goes
+    // from under it.
+    let lax = JoinRules {
+        reload_roots: false,
+        ..JoinRules::SPEC
+    };
+    let mut m = run::<2>(lax);
+    empty(&mut m);
+    assert_eq!(call(&mut m, 0, unmap_table), JoinOutcome::Waiting);
+    m.check().unwrap();
+    m.step(serve).unwrap();
+    assert_eq!(m.running(1), Some(t));
+    assert_eq!(m.step(resume), Ok(JoinOutcome::Done));
+    assert_eq!(m.check(), Err(JoinBroken::StaleRoot));
+    assert_eq!(call(&mut m, 0, delete(TABLE)), JoinOutcome::Done);
+    assert_eq!(m.check(), Err(JoinBroken::FreedTable));
+    // And the search finds it without being told where to look.
+    assert_eq!(explore(lax, 4).broken, Some(JoinBroken::StaleRoot));
 }

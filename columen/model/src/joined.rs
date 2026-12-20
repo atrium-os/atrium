@@ -66,6 +66,13 @@
 //!   last thread it ran: a thread destroyed under them is named and held
 //!   the same way, and is not started elsewhere until they are saved
 //!   (reviews of change sets 29, 40 and 41).
+//! - **A core walks from the root it loaded.** What a core runs has a
+//!   root: the top table of the thread's address space when the core
+//!   picked the thread. Taking that table out names the threads other
+//!   cores run there; a core that answers a record naming the address
+//!   space or the table stops running the thread, and a dispatch needs
+//!   a top table and reads it then. So no core goes on walking from a
+//!   table that has been let go (review finding C-K2a-1).
 //!
 //! - **A thread that blocks leaves its core in the same locked
 //!   section.** `Call` and `Recv` are calls of the thread the core
@@ -149,6 +156,11 @@ struct Run {
     thread_born: u64,
     space: ObjId,
     space_born: u64,
+    /// The top table of that address space when the core loaded it: the
+    /// root the processor walks from until the core loads another. It is
+    /// not read from the address space again at each access (review
+    /// finding C-K2a-1).
+    root: (ObjId, u64),
 }
 
 /// A kernel call: an operation of the capability model.
@@ -424,6 +436,12 @@ pub struct JoinRules {
     /// A thread named by a record is held until the record is retired:
     /// the core that runs it saves its registers there when it stops.
     pub hold_threads: bool,
+    /// A core that answers a record naming the address space it runs a
+    /// thread in stops running it, and so loads no root again without
+    /// reading it from the address space under the lock; and a call
+    /// that changes the top table of an address space names the threads
+    /// other cores run there.
+    pub reload_roots: bool,
 }
 
 impl JoinRules {
@@ -439,6 +457,7 @@ impl JoinRules {
         hold_spaces: true,
         stop_threads: true,
         hold_threads: true,
+        reload_roots: true,
     };
 }
 
@@ -467,6 +486,10 @@ pub enum JoinBroken {
     /// A core remembers a pointer to a page table that no longer exists:
     /// it would walk whatever the memory holds now.
     FreedTable,
+    /// A core runs a thread with a root table loaded that is no longer
+    /// the top table of the thread's address space, and no record that
+    /// still waits for that core says so.
+    StaleRoot,
     /// A core remembers a pointer to a page table that is not where the
     /// core thinks it is, and no record that still waits for that core
     /// says so; or the table is already installed somewhere else.
@@ -880,8 +903,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 // core stops running it, which is what it was asked to do
                 // (review finding C41-1: otherwise a suspended thread
                 // could resume itself before its core answered).
+                let reload = self.rules.reload_roots;
                 let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
-                if run.is_some_and(|r| !Self::runs(&self.caps, r)) {
+                if run.is_some_and(|r| {
+                    !Self::runs(&self.caps, r) || (reload && !Self::rooted(&self.caps, r))
+                }) {
                     *run = None;
                     return Ok(JoinOutcome::Fault);
                 }
@@ -890,7 +916,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 // longer run, it stops running it there and then, and
                 // drops the floating-point state of a thread that is gone.
                 let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
-                if run.is_some_and(|r| !Self::runs(&self.caps, r)) {
+                if run.is_some_and(|r| {
+                    !Self::runs(&self.caps, r) || (reload && !Self::rooted(&self.caps, r))
+                }) {
                     *run = None;
                 }
                 let fpu = self.fpu.get_mut(core).ok_or(JoinError::Internal)?;
@@ -921,6 +949,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     return Err(JoinError::NotEnabled);
                 };
                 let space = self.caps.thread_space(t).ok_or(JoinError::NotEnabled)?;
+                // Nothing runs in an address space with no top table:
+                // there is no root to load.
+                let root = self
+                    .caps
+                    .objs
+                    .get(usize::from(space.0))
+                    .and_then(|o| o.table)
+                    .ok_or(JoinError::NotEnabled)?;
                 // Not while another core still has its floating-point
                 // registers loaded, which a core that runs it has.
                 let elsewhere = self.fpu.iter().enumerate();
@@ -938,6 +974,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     thread_born: born(t).ok_or(JoinError::Internal)?,
                     space,
                     space_born: born(space).ok_or(JoinError::Internal)?,
+                    root,
                 };
                 *self.running.get_mut(core).ok_or(JoinError::Internal)? = Some(run);
                 // The registers of whatever ran here before are saved to
@@ -1062,9 +1099,17 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     }
                     // It stops running a thread the record names, and
                     // any thread in an address space that is gone.
+                    // The root it had loaded is not loaded again: the next
+                    // dispatch reads the top table from the address space.
+                    // (Without the rule, only a thread whose address
+                    // space is gone stops.)
+                    let reload = self.rules.reload_roots;
+                    let caps = &self.caps;
                     if run.is_some_and(|r| {
                         record.names_thread(r.thread, r.thread_born)
-                            || record.names_space(r.space, r.space_born)
+                            || (record.names_space(r.space, r.space_born)
+                                && (reload || caps.caps_to(r.space) == 0))
+                            || (reload && record.names_table(r.root.0, r.root.1))
                     }) {
                         *run = None;
                     }
@@ -1376,7 +1421,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         if self.rules.stop_threads {
             let others = self.running.iter().enumerate().filter(|(k, _)| *k != core);
             for (_, r) in others {
-                let Some(r) = r.filter(|r| !Self::runs(&after, *r)) else {
+                let reload = self.rules.reload_roots;
+                let Some(r) =
+                    r.filter(|r| !Self::runs(&after, *r) || (reload && !Self::rooted(&after, *r)))
+                else {
                     continue;
                 };
                 *threads
@@ -1472,6 +1520,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             && same(r.space, r.space_born)
             && caps.can_run(r.thread)
             && caps.thread_space(r.thread) == Some(r.space)
+    }
+
+    /// Whether the root the core loaded for the thread is still the top
+    /// table of the thread's address space.
+    fn rooted(caps: &State<O, CN>, r: Run) -> bool {
+        caps.objs
+            .get(usize::from(r.space.0))
+            .is_some_and(|o| o.born == r.space_born && o.table == Some(r.root))
     }
 
     /// Whether the table named by the capability in `table` was installed
@@ -1705,6 +1761,21 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .filter(|x| x.thread == r.thread);
             if (!Self::runs(&self.caps, *r) && !told) || twice.count() != 1 {
                 return Err(JoinBroken::RunsStopped);
+            }
+            // The root it has loaded is a table that exists, and is the
+            // top table of the address space unless the core is about
+            // to be told otherwise.
+            let root = self.caps.objs.get(usize::from(r.root.0 .0));
+            if !root.is_some_and(|o| o.kind == Some(Kind::PageTable) && o.born == r.root.1) {
+                return Err(JoinBroken::FreedTable);
+            }
+            let told = told
+                || self.records.iter().flatten().any(|rec| {
+                    rec.waiting.get(core).copied() == Some(true)
+                        && rec.names_table(r.root.0, r.root.1)
+                });
+            if !Self::rooted(&self.caps, *r) && !told {
+                return Err(JoinBroken::StaleRoot);
             }
         }
         // Floating-point registers are those of a thread that exists.

@@ -1773,3 +1773,16 @@ size, each address check): 21 found at first. The one not found left a top
 table's record pointing at its destroyed address space, which reads the same as
 no record; the comparison now requires both ends cut together, and finds it.
 Gate 9/9 with Verus, 270 tests.
+
+## From the review of step K2, first part (4bd4499..7a175b5), 2026-12-21
+
+No High in the kernel code. One High in the design, in the joined model, found
+through my question about what holds the top table.
+
+| Id | Rank | Finding | Answer |
+|---|---|---|---|
+| C-K2a-1 | **high** | The joined model's running core named (thread, space), and every access walked from the address space's current top table, as if the root register were read again each time. Hardware keeps it. A core that answered the removal of its top table by flushing only would walk on from a table that is then let go and can be made into a frame | **fixed in the model and the spec**: what a core runs has a root (table and birth stamp); a call that changes an address space's top table names the threads other cores run there; a core that answers a record naming its address space or its root stops running the thread; dispatch needs a top table and reads it under the lock; the same check at kernel entry. Checker: `StaleRoot`, and `FreedTable` for a root. Rule switch `reload_roots`: off, the written-out case gives `StaleRoot` and then `FreedTable`, and the search finds `StaleRoot` unaided at depth 4. With the rule on, the search (now with the top table taken out, put back and deleted among its calls) keeps every invariant. Spec §5.5. For `columen-core` K5: the IPI handler must not return to user mode on the old root |
+| | | C-D4: assert that the kernel's word is non-zero exactly where the entry is a table pointer, cleared together | the lockstep comparison already requires each (entry, word) pair to be exactly what the model's records give, for all 512 places of every table after every call; the planted faults t9 (word not written) and t10 (not cleared) are found by it |
+| | | are kernel-only refusals compared too | the directed test runs each on a copy and requires the copy to equal the kernel's memory word for word |
+| | | accessed and dirty bits | for the architecture ledger: hardware sets them in present entries, so an entry is read by the kernel only as "zero or not", which they cannot change; the host memory cannot show a processor writing them. Part b keeps to that |
+| | | the user range covers the top index | compile-time assertion in `pte.rs` (47 bits = entries 0 to 255), unit test and directed test at entries 255 and 256 |
