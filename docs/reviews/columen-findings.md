@@ -921,3 +921,38 @@ record. Depth 4 accepted with the scripted test and the planted faults.
 |---|---|---|---|
 | C38-1 | low | the join could pick a record already answered and not yet resumed, holding the lower table for no reason | **fixed**: the join and the `Busy` for an install look only at unanswered records. The check asked for (a lower table linked to a held table implies a record names that table) is already implied: every object's hold count equals the record entries naming it. Building it showed that the enumeration had only ever joined answered records; its counter now counts any deleted cut-loose table that stays, and the scripted test has the case of an empty table deleted under an unanswered record (done at once, memory kept until the answer) |
 | C38-2 | med, before N levels | the walk upward is one hop, in the join (`through`) and in the capability model's `mapping_live`: with three levels a table two below the top would take its parent's parent for a space, and the join looks only at the direct parent's record | **open**, for the join with indexes and levels, together with C37-2 and C19-4: walk up to the root (bounded by the number of levels), join a record naming any ancestor, set a space only for an address space or DMA domain |
+
+## Change set 39 (eb16e27..), 2026-12-20: threads in the capability model
+
+Item 1 of "Before `columen-core`", first part (one processor; several cores next).
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C39-1 | high, spec (found by the author while modelling) | `SchedContext` is made by `Retype` and had a `Configure` method of its own: any cell holding memory could give itself any budget on any core. Nothing said who hands out processor time | **fixed**: seventh control object `SchedControl`, made at boot; `SchedControl.Configure` is the only way time gets into a SchedContext; `Retype` makes it empty; `SchedContext.Configure` removed (ABI: object type 38, method 0x2600, still 55 methods). In the model: `Kind::SchedControl`, `boot_with_sched`, `configure_sched` |
+
+- **Model** (`threads.rs`): `Kind::Thread`, `Kind::SchedContext`; `set_space`,
+  `bind_sched`, `unbind_sched`, `configure_sched`, `resume`, `suspend`, each
+  needing WRITE on what it changes; `revoke_as(thread, slot, budget)`; `fault`
+  (the kernel's step for a thread whose address space is gone).
+- **Decision to review: a thread names its space and does not hold it** (lazy
+  link by object and birth stamp, as for lower tables; spec §3.3). C29-1 asked
+  that a thread hold a capability to its space. Not done, because a capability
+  inside a thread made from other memory would keep a revoked space alive, and
+  a destroyed space would have to visit its threads. The loaded root is
+  protected by the record of the space's destruction, as since change set 29.
+- **A revoke belongs to a thread** (C3-2, open since change set 3): given up on
+  suspend, destruction of the thread, unbind, destruction or emptying of its
+  SchedContext, a revoke begun on another slot, and at the fault step of a
+  thread with no space. A thread and its SchedContext name each other and are
+  cleared together (one hop). Taking over: another thread calling `Revoke` on
+  the same slot becomes its owner.
+- **Tests**: `tests/threads.rs`, 8 tests; every sequence of four calls from four
+  starts (about 20,000 states). Fifteen planted faults, all seen
+  (`/tmp/mut/run_th.py` style); one needed a new case (a revoke whose first
+  round removes its own thread's SchedContext). Gate threshold 166.
+- **Not covered**: several cores (a thread running elsewhere when it, its
+  SchedContext or its space goes; the scheduler's references); priorities and
+  budgets that run out; lent SchedContexts (H5); one `SchedControl` for all
+  cores, where seL4 has one per core; threads in the exhaustive and random runs
+  of the other tests; the measure of a revoke's remaining steps with threads in
+  it (item 8).

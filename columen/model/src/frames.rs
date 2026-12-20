@@ -346,6 +346,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     self.forget_place(id)
                 }
             }
+            Some(Kind::Thread | Kind::SchedContext) => self.detach_thread(id),
             _ => Ok(()),
         }
     }

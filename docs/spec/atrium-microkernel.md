@@ -34,7 +34,7 @@ Figures from other systems are named as such.
 
 ## 1. Short answer
 
-- **A small capability kernel**: 12 object types plus 6 single-purpose control objects,
+- **A small capability kernel**: 12 object types plus 7 single-purpose control objects,
   7 traps, about 50 methods (§3, §4).
   No files, sockets, users, paths, drivers, parsers or policy.
 - **Smaller v1 than revision 1** (§2): no hypervisor mode, no timing-domain flushing, no
@@ -94,14 +94,14 @@ later port.
 | **AddressSpace** | a page-table root with an ASID/PCID | the tables below the root are `PageTable` objects its owner makes and installs (§3.6); the kernel adds none of its own |
 | **PageTable** | one page of translation tables, for an address space or a DMA domain | made by `Retype`, so zeroed, and paid for by whoever makes it. **Never a frame**: it cannot be mapped, sealed or endorsed, so its holder cannot read or write the translations in it (§3.6; review finding C18-1) |
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode, priority | no kernel stack |
-| **SchedContext** | a CPU budget, period and core | a thread runs only while it has one |
+| **SchedContext** | a CPU budget, period and core | a thread runs only while it has one with time in it. `Retype` makes it **empty**: budget zero, no core. Only `SchedControl.Configure` puts time in one. If `Retype` made time, every cell that holds memory could give itself any share of any core, at any period, and starve the cells with guaranteed budgets (found while modelling threads, change set 39; the same question as C4-1 and C14-1, asked of processor time) |
 | **Endpoint** | a rendezvous point for synchronous messages | holds no messages, only queues of waiting threads |
 | **Notification** | a 64-bit word of event bits with a queue of waiting threads | IRQs, doorbells, thread parking |
 | **Reply** | the right to answer one call | **made by the server** from its own memory and passed to `Recv`; holds the caller while the call is in progress |
 | **CNode** | a table of capability slots | the kernel's only naming structure. At most 2^15 slots (32,768), which is what one `Retype` can make and zero: 2 MiB of 64-byte capabilities (§3.3; review finding C18-3). A larger name space is two levels of CNodes, which a slot address reaches in two lookups (§4.2). An index always fits half a word with room for the reserved value that means "none" |
 | **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the kernel picks a free vector and returns it; nobody names a vector. Tying the vector to one device function in the interrupt-remapping table needs the device-function capability that `Attach` also lacks (finding C5-3, open). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
-| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
+| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers), `SchedControl` (the right to hand out processor time) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
 
 **The kernel has no memory of its own after boot.** Everything it keeps lives in an
 object that `Retype` made from someone's untyped memory, or in static data whose size
@@ -234,9 +234,25 @@ normative statement of them; the kernel is checked against it
     only preempted or waiting for its next refill keeps its revoke; otherwise the cell
     being reclaimed could undo the work between the revoker's steps. A thread that has
     a budget but is never chosen because others outrank it also keeps it: that is the
-    co-owner case below, and the remedy is the same. (Review finding C3-2. The model
-    has no threads yet; it has the operation the kernel calls, and the rule that
-    follows.)
+    co-owner case below, and the remedy is the same. (Review finding C3-2.) Since
+    change set 39 the model has threads (`columen/model/src/threads.rs`): a revoke
+    in progress names its thread and the thread its revoke; each way of stopping
+    above gives it up in that same step, one hop away, and a second thread that
+    calls `Revoke` on the same slot takes the revoke over. Emptying the thread's
+    SchedContext through `SchedControl` counts as losing it.
+  - **A thread names its address space; it does not hold it.** `SetSpace` records
+    the space by object and generation. The thread has no capability to it and
+    does not keep it alive: when the last capability to the space goes, the space
+    goes, whoever revoked it, and its threads are not visited (there may be
+    thousands). Such a thread has nowhere to return to; when it is next about to
+    run it is suspended (and so gives up its revoke), and a fault goes to its
+    fault endpoint if it has one. A new address space in the same memory is not
+    the old one. What keeps the root table from being reused under a core that
+    still has it loaded is the record of the space's destruction (§5.5), not the
+    thread. Whoever starts threads in a space keeps a capability to the space for
+    as long as they are to run (review finding C29-1, answered this way and not
+    by a capability inside the thread: that would let a thread made from other
+    memory keep a revoked address space, and its tables, alive).
   - **The capability being revoked through cannot be moved** until the revoke is over
     or given up: `Move` returns `RevokeInProgress`. The kernel's record names the slot.
   - **Destroying the CNode that holds that slot ends the revoke.** The revoker's next
@@ -630,9 +646,10 @@ Every blocking trap takes a timeout.
 | ExecGrant | `Bind` (makes a capability bound to one address space), `Endorse` (makes an exec ticket for one sealed frame) |
 | IommuControl | `MakeDomain` (a DMADomain from untyped memory) |
 | IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
+| SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
 | Thread | `Configure`, `SetSpace`, `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability; there is no separate debug right) |
-| SchedContext | `Configure`, `Consumed`, `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
+| SchedContext | `Consumed`, `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
 | DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach`, `MapTable` |
 | PageTable | `Unmap` (only when empty) |

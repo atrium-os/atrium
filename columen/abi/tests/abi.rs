@@ -95,8 +95,8 @@ fn a_method_number_holds_its_object_type() {
 #[test]
 fn object_types_split_into_made_and_control() {
     let control: Vec<_> = ObjectType::ALL.iter().filter(|t| t.is_control()).collect();
-    assert_eq!(control.len(), 6);
-    assert_eq!(ObjectType::ALL.len(), 18);
+    assert_eq!(control.len(), 7);
+    assert_eq!(ObjectType::ALL.len(), 19);
     // Nothing that stands for hardware or for authority is made from
     // memory alone (review findings C4-1, C14-1). The match has no
     // wildcard: a new object type must be put on one side here.
@@ -119,7 +119,8 @@ fn object_types_split_into_made_and_control() {
             | ObjectType::Update
             | ObjectType::ExecGrant
             | ObjectType::IommuControl
-            | ObjectType::IrqControl => false,
+            | ObjectType::IrqControl
+            | ObjectType::SchedControl => false,
         };
         assert_eq!(t.retypable(), memory_only, "{t:?}");
         assert!(!(t.is_control() && t.retypable()));
@@ -133,6 +134,14 @@ fn object_types_split_into_made_and_control() {
     assert_eq!(device, [&ObjectType::Untyped, &ObjectType::Frame]);
     assert!(device.iter().all(|t| t.retypable()));
     // Each hardware object has exactly one maker, on a control object.
+    // Processor time is not made from memory either: a SchedContext is,
+    // and it is empty until the control object fills it.
+    assert!(ObjectType::SchedContext.retypable());
+    assert!(Method::SchedControlConfigure.object().is_control());
+    assert!(Method::ALL
+        .iter()
+        .filter(|m| m.object() == ObjectType::SchedContext)
+        .all(|m| m.name() != "Configure"));
     for (made, maker) in [
         (ObjectType::DmaDomain, Method::IommuControlMakeDomain),
         (ObjectType::IrqHandler, Method::IrqControlIssueHandler),

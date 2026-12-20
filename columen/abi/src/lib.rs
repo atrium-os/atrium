@@ -160,6 +160,8 @@ numbered! {
         IommuControl = 36, "IommuControl";
         /// Control object: the right to issue interrupt handlers.
         IrqControl = 37, "IrqControl";
+        /// Control object: the right to hand out processor time.
+        SchedControl = 38, "SchedControl";
     }
 }
 
@@ -260,14 +262,12 @@ numbered! {
         /// Write the thread's registers (debug right).
         ThreadWriteRegisters = 0x040b, "WriteRegisters";
 
-        /// Set budget, period and core.
-        SchedContextConfigure = 0x0500, "Configure";
         /// Read the time consumed.
-        SchedContextConsumed = 0x0501, "Consumed";
+        SchedContextConsumed = 0x0500, "Consumed";
         /// Run the bound thread on the caller's time.
-        SchedContextYieldTo = 0x0502, "YieldTo";
+        SchedContextYieldTo = 0x0501, "YieldTo";
         /// Take the context from the thread it is bound or lent to.
-        SchedContextUnbind = 0x0503, "Unbind";
+        SchedContextUnbind = 0x0502, "Unbind";
 
         /// Copy a capability, never with the owner's right.
         CNodeCopy = 0x0900, "Copy";
@@ -338,6 +338,11 @@ numbered! {
 
         /// Make a handler for one interrupt line or vector.
         IrqControlIssueHandler = 0x2500, "IssueHandler";
+
+        /// Set the budget, period and core of a SchedContext. A
+        /// SchedContext made from memory has no time until this is called
+        /// on it: time is not made from memory.
+        SchedControlConfigure = 0x2600, "Configure";
     }
 }
 
@@ -367,8 +372,7 @@ impl Method {
             | Method::ThreadSuspend
             | Method::ThreadReadRegisters
             | Method::ThreadWriteRegisters => ObjectType::Thread,
-            Method::SchedContextConfigure
-            | Method::SchedContextConsumed
+            Method::SchedContextConsumed
             | Method::SchedContextYieldTo
             | Method::SchedContextUnbind => ObjectType::SchedContext,
             Method::CNodeCopy
@@ -399,6 +403,7 @@ impl Method {
             Method::ExecGrantBind | Method::ExecGrantEndorse => ObjectType::ExecGrant,
             Method::IommuControlMakeDomain => ObjectType::IommuControl,
             Method::IrqControlIssueHandler => ObjectType::IrqControl,
+            Method::SchedControlConfigure => ObjectType::SchedControl,
         }
     }
 }

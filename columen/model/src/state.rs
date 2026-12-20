@@ -23,6 +23,10 @@ pub const PAGE_TABLE_BITS: u8 = 12;
 pub const DMA_DOMAIN_BITS: u8 = 12;
 /// Size of an ExecGrant object, as a power of two.
 pub const EXEC_GRANT_BITS: u8 = 4;
+/// log2 of the size of a thread: registers and floating-point state.
+pub const THREAD_BITS: u8 = 11;
+/// log2 of the size of a SchedContext.
+pub const SCHED_CONTEXT_BITS: u8 = 7;
 /// Smallest untyped object that can be made by `retype`.
 pub const MIN_UNTYPED_BITS: u8 = 4;
 /// Largest untyped object the model represents.
@@ -83,6 +87,16 @@ pub enum Kind {
     ExecGrant,
     /// The right to make DMA domains. A control object, like `ExecGrant`.
     IommuControl,
+    /// Something that runs: registers, an address space, at most one
+    /// SchedContext, at most one revoke in progress. Made stopped.
+    Thread,
+    /// The right to run on a processor. Made from untyped memory with no
+    /// time in it: only the holder of the `SchedControl` gives it any.
+    SchedContext,
+    /// The right to hand out processor time. A control object, like
+    /// `ExecGrant`: if memory could be made into time, every cell that
+    /// holds memory could take the processor from every other.
+    SchedControl,
 }
 
 impl Kind {
@@ -99,7 +113,9 @@ impl Kind {
             Kind::AddressSpace => Some(ADDRESS_SPACE_BITS),
             Kind::DmaDomain => Some(DMA_DOMAIN_BITS),
             Kind::PageTable => Some(PAGE_TABLE_BITS),
-            Kind::ExecGrant | Kind::IommuControl => Some(EXEC_GRANT_BITS),
+            Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl => Some(EXEC_GRANT_BITS),
+            Kind::Thread => Some(THREAD_BITS),
+            Kind::SchedContext => Some(SCHED_CONTEXT_BITS),
         }
     }
 
@@ -107,7 +123,10 @@ impl Kind {
     /// holder of untyped memory could make one, the authority it stands
     /// for would be everyone's (review finding C4-1).
     pub const fn is_control(self) -> bool {
-        matches!(self, Kind::ExecGrant | Kind::IommuControl)
+        matches!(
+            self,
+            Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl
+        )
     }
 
     /// Whether capabilities to this kind may carry a badge.
@@ -413,6 +432,19 @@ pub(crate) struct Obj {
     /// a previous user of the memory left can be read through a new
     /// object (review finding C17-1).
     pub(crate) zeroed: bool,
+    /// Thread: the address space it runs in, by object and birth stamp.
+    /// Kept when the space dies and never visited from there: it counts
+    /// only while that object exists with a capability.
+    pub(crate) space: Option<(ObjId, u64)>,
+    /// Thread: its SchedContext. SchedContext: its thread. Each names the
+    /// other, and both ends are cleared together.
+    pub(crate) sched: Option<(ObjId, u64)>,
+    /// Thread: resumed and not suspended since.
+    pub(crate) started: bool,
+    /// SchedContext: the `SchedControl` has put time in it.
+    pub(crate) budget: bool,
+    /// Thread: the slot of its revoke in progress.
+    pub(crate) revoking: Option<SlotRef>,
 }
 
 impl Obj {
@@ -448,6 +480,11 @@ impl Obj {
         exec_version: 0,
         device: false,
         zeroed: false,
+        space: None,
+        sched: None,
+        started: false,
+        budget: false,
+        revoking: None,
     };
 }
 
@@ -491,6 +528,8 @@ pub(crate) struct Slot {
     /// the revoke in progress began. The kernel does not need these.
     pub(crate) born: u64,
     pub(crate) mark: u64,
+    /// The thread whose revoke in progress this is, if a thread began it.
+    pub(crate) revoker: Option<(ObjId, u64)>,
 }
 
 impl Slot {
@@ -509,6 +548,7 @@ impl Slot {
         zombie: false,
         born: 0,
         mark: 0,
+        revoker: None,
     };
 }
 
@@ -619,6 +659,47 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             cnode: Self::ROOT_CNODE,
             index: u16::try_from(CN.saturating_sub(3)).unwrap_or(u16::MAX),
         }
+    }
+
+    /// The slot of the root CNode where [`State::boot_with_sched`] puts the
+    /// SchedControl capability: its last slot but three.
+    pub fn sched_control_slot() -> SlotRef {
+        SlotRef {
+            cnode: Self::ROOT_CNODE,
+            index: u16::try_from(CN.saturating_sub(4)).unwrap_or(u16::MAX),
+        }
+    }
+
+    /// Like [`State::boot_full`], and the root task also receives the
+    /// SchedControl: the one object through which processor time is
+    /// handed out. Made here and nowhere else.
+    ///
+    /// # Errors
+    /// `BadArgument` as for `boot_full`, or if the tables have fewer than
+    /// six objects or slots.
+    pub fn boot_with_sched(untyped_bits: u8) -> Result<Self, Error> {
+        if OBJS < 6 || CN < 6 {
+            return Err(Error::BadArgument);
+        }
+        let mut s = Self::boot_full(untyped_bits)?;
+        let id = u16::try_from(OBJS.saturating_sub(4)).map_err(|_| Error::BadArgument)?;
+        *s.obj_mut(ObjId(id))? = Obj {
+            kind: Some(Kind::SchedControl),
+            base: 1u64 << 52,
+            bits: EXEC_GRANT_BITS,
+            caps: 1,
+            zeroed: true,
+            ..Obj::FREE
+        };
+        s.slot_mut(Self::sched_control_slot())?.cap = Some(Cap {
+            obj: ObjId(id),
+            kind: Kind::SchedControl,
+            rights: Rights::ALL,
+            badge: 0,
+            bound: None,
+            ticket: None,
+        });
+        Ok(s)
     }
 
     /// Like [`State::boot_full`], and the root task also receives one

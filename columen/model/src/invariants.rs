@@ -74,6 +74,10 @@ pub enum Violation {
     /// other, a table's count differs from the mappings recorded as its
     /// entries, or something that is not a table has a count.
     TableAccounting(ObjId),
+    /// A thread and its SchedContext do not name each other; a revoke
+    /// and the thread it belongs to do not, or that thread cannot run;
+    /// or something that is not a thread has a thread's state.
+    Thread(ObjId),
     /// A mapping is recorded where none can be: not in a frame capability,
     /// writable without the write right, or executable in a DMA domain.
     BadMapping(SlotRef),
@@ -585,6 +589,44 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// A thread and its SchedContext name each other; a thread's revoke
+    /// is a revoke in progress that names the thread, and the thread can
+    /// run.
+    fn check_thread(&self, id: ObjId, o: &Obj) -> Check {
+        let bad = Err(Violation::Thread(id));
+        let is_thread = o.kind == Some(Kind::Thread);
+        let is_sched = o.kind == Some(Kind::SchedContext);
+        if !is_thread && (o.space.is_some() || o.started || o.revoking.is_some()) {
+            return bad;
+        }
+        if (!is_sched && o.budget) || (!is_thread && !is_sched && o.sched.is_some()) {
+            return bad;
+        }
+        if let Some((other, born)) = o.sched {
+            let wanted = if is_thread {
+                Kind::SchedContext
+            } else {
+                Kind::Thread
+            };
+            let paired = self.objs.get(usize::from(other.0)).is_some_and(|x| {
+                x.kind == Some(wanted) && x.born == born && x.sched == Some((id, o.born))
+            });
+            // Neither end outlives its last capability.
+            if !paired || o.caps == 0 {
+                return bad;
+            }
+        }
+        if let Some(slot) = o.revoking {
+            let named = self.slot(slot).is_ok_and(|s| {
+                s.revoking && s.cap.is_some() && !s.zombie && s.revoker == Some((id, o.born))
+            });
+            if !named || !self.can_run(id) {
+                return bad;
+            }
+        }
+        Ok(())
+    }
+
     /// A page table and its space name each other, and a table counts
     /// exactly the mappings recorded as its entries.
     fn check_table(&self, id: ObjId, o: &Obj) -> Check {
@@ -738,6 +780,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 }
             }
             self.check_table(id, o)?;
+            self.check_thread(id, o)?;
             let count = |access: Access, dma: bool| {
                 let n = self
                     .slot_refs()
@@ -788,6 +831,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// remove can only shrink, and when it ends nothing derived from the
     /// revoked capability is left.
     fn check_revokes(&self) -> Check {
+        // A revoke that names a thread is that thread's revoke.
+        for (r, s) in self.slot_refs() {
+            let Some((t, born)) = s.revoker else {
+                continue;
+            };
+            let owned = self.objs.get(usize::from(t.0)).is_some_and(|o| {
+                o.kind == Some(Kind::Thread) && o.born == born && o.revoking == Some(r)
+            });
+            if !s.revoking || !owned {
+                return Err(Violation::Thread(t));
+            }
+        }
         for (_, s) in self.slot_refs().filter(|(_, s)| s.revoking) {
             let Some(cap) = s.cap else { continue };
             for (r, other) in self.slot_refs() {

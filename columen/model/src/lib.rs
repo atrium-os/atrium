@@ -53,7 +53,8 @@
 //!   a CPU mapping or a device, can write the frame, and afterwards nothing
 //!   can for as long as the frame exists (kernel spec §3.6).
 //! - **Authority is not made from memory.** The ExecGrant and the
-//!   IommuControl are made at boot ([`State::boot_full`]) and `retype`
+//!   IommuControl (and the SchedControl, [`State::boot_with_sched`], for
+//!   processor time) are made at boot ([`State::boot_full`]) and `retype`
 //!   refuses them. Binding a grant to an address space makes a new, bound
 //!   capability and changes no other; sealing and binding are the owner's
 //!   operations. Code runs only from a sealed frame for which a holder of the
@@ -81,6 +82,7 @@ mod invariants;
 mod joined;
 mod ops;
 mod state;
+mod threads;
 mod tree;
 
 pub use addr::{Reach, SlotAddr};
@@ -93,7 +95,7 @@ pub use state::{
     Access, Cap, Error, Kind, Mapping, ObjId, Progress, Rights, SlotRef, State, ADDRESS_SPACE_BITS,
     CNODE_BITS, DMA_DOMAIN_BITS, ENDPOINT_BITS, EXEC_GRANT_BITS, FRAME_BITS, MAX_DEPTH,
     MAX_FRAME_BITS, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, NOTIFICATION_BITS,
-    PAGE_TABLE_BITS,
+    PAGE_TABLE_BITS, SCHED_CONTEXT_BITS, THREAD_BITS,
 };
 
 #[cfg(kani)]
