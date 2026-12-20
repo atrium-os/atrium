@@ -19,6 +19,7 @@
 # never in the tree.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/vaahana-env.sh"
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
 
@@ -72,33 +73,13 @@ clone_raw() {
     fi
 }
 
-if [ -z "${VAAHANA_BIN:-}" ]; then
-    if [ -x "$HOME/src/vaahana/target/release/vaahana" ]; then
-        VAAHANA_BIN="$HOME/src/vaahana/target/release/vaahana"
-    elif [ -x "$HOME/girivs82/vaahana/target/release/vaahana" ]; then
-        VAAHANA_BIN="$HOME/girivs82/vaahana/target/release/vaahana"
-    elif command -v vaahana >/dev/null 2>&1; then
-        VAAHANA_BIN="$(command -v vaahana)"
-    else
-        VAAHANA_BIN="$HOME/src/vaahana/target/release/vaahana"
-    fi
-fi
-
-if [ -z "${VAAHANA_UEFI_ARM64:-}" ]; then
-    if [ -f "$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd" ]; then
-        VAAHANA_UEFI_ARM64="$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd"
-    else
-        VAAHANA_UEFI_ARM64="$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi.fd"
-    fi
-fi
-
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
+VAAHANA_UEFI_ARM64="${VAAHANA_UEFI_ARM64:-$(vaahana_resolve_uefi vaahana-uefi.fd)}"
 if [ -z "${VAAHANA_UEFI_X86:-}" ]; then
     if [ -n "${VAAHANA_UEFI:-}" ]; then
         VAAHANA_UEFI_X86="$VAAHANA_UEFI"
-    elif [ -f "$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd" ]; then
-        VAAHANA_UEFI_X86="$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd"
     else
-        VAAHANA_UEFI_X86="$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi-x86.fd"
+        VAAHANA_UEFI_X86="$(vaahana_resolve_uefi vaahana-uefi-x86.fd)"
     fi
 fi
 

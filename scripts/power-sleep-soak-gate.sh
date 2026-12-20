@@ -29,6 +29,7 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
+. "$ROOT/scripts/lib/vaahana-env.sh"
 
 HOST_ONLY=0
 SKIP_BUILD=0
@@ -85,9 +86,8 @@ if [ "$HOST_ONLY" -eq 1 ]; then
 fi
 
 RUST_TARGET="aarch64-unknown-freebsd"
-VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
-[ -x "$VAAHANA_BIN" ] || VAAHANA_BIN="$(command -v vaahana 2>/dev/null || true)"
-VAAHANA_UEFI="${VAAHANA_UEFI:-$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd}"
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
+VAAHANA_UEFI="${VAAHANA_UEFI:-$(vaahana_resolve_uefi vaahana-uefi.fd)}"
 BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-arm64/base.raw}"
 VAAHANA_LOCK="${VAAHANA_LOCK:-/private/tmp/vaahana-mac-heavy.lock}"
 POWER_SOAK_OBJ="${POWER_SOAK_OBJ:-$HOME/atrium-vm/power-soak-obj}"

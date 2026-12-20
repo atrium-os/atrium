@@ -9,6 +9,7 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
+. "$ROOT/scripts/lib/vaahana-env.sh"
 
 SKIP_BUILD=0
 while [ "$#" -gt 0 ]; do
@@ -27,11 +28,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 RUST_TARGET="x86_64-unknown-freebsd"
-VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
-if [ ! -x "$VAAHANA_BIN" ]; then
-    VAAHANA_BIN="$(command -v vaahana 2>/dev/null || true)"
-fi
-VAAHANA_UEFI_SB="${VAAHANA_UEFI_SB:-$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86-tpm2-sb.fd}"
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
+VAAHANA_UEFI_SB="${VAAHANA_UEFI_SB:-$(vaahana_resolve_uefi vaahana-uefi-x86-tpm2-sb.fd)}"
 BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-amd64/base.raw}"
 FBSD_SRC="${FBSD_SRC:-$ROOT/freebsd-src/usr/src}"
 KLP_OBJ_ROOT="${KLP_OBJ_ROOT:-$HOME/atrium-vm/klp-obj-amd64}"

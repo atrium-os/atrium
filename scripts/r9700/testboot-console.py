@@ -8,15 +8,27 @@ testboot) under Vaahana, waits for login, logs in as root and prints each
 command's output. For when ssh into the guest fails.
 """
 import os
-import shutil
+from pathlib import Path
 import subprocess
 import sys
 import threading
 import time
 
+ATRIUM_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ATRIUM_ROOT / "scripts/lib"))
+from vaahana_env import resolve_vaahana_bin, resolve_vaahana_uefi
+
 T = os.path.expanduser("~/r9700-testboot")
-VAAHANA = os.environ.get("VAAHANA_BIN") or shutil.which("vaahana") or os.path.expanduser("~/src/vaahana/target/release/vaahana")
-UEFI = os.environ.get("VAAHANA_UEFI_X86") or os.path.expanduser("~/src/vaahana/guest/uefi/vaahana-uefi-x86.fd")
+VAAHANA_PATH = resolve_vaahana_bin(ATRIUM_ROOT)
+VAAHANA = str(VAAHANA_PATH)
+UEFI = str(
+    resolve_vaahana_uefi(
+        "vaahana-uefi-x86.fd",
+        atrium_root=ATRIUM_ROOT,
+        env_vars=("VAAHANA_UEFI_X86", "VAAHANA_UEFI"),
+        vaahana_bin=VAAHANA_PATH,
+    )
+)
 
 pid_file = os.path.join(T, "vaahana.pid")
 if os.path.exists(pid_file):

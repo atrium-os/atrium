@@ -16,14 +16,12 @@
 # that nothing read for three days (it took the previous base, 2026-11-24).
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT/scripts/lib/vaahana-env.sh"
 SRC=$HOME/atrium-vm/navigator-i0-tessera
 DEST=${1:-$HOME/atrium-vm/navigator-signin-base}
 T=aarch64-unknown-freebsd/release
-VAAHANA_BIN=${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}
-[ -x "$VAAHANA_BIN" ] || VAAHANA_BIN=$HOME/girivs82/vaahana/target/release/vaahana
-[ -x "$VAAHANA_BIN" ] || VAAHANA_BIN=$(command -v vaahana 2>/dev/null || true)
-VAAHANA_UEFI=${VAAHANA_UEFI_ARM64:-$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd}
-[ -f "$VAAHANA_UEFI" ] || VAAHANA_UEFI=$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi.fd
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
+VAAHANA_UEFI="${VAAHANA_UEFI_ARM64:-$(vaahana_resolve_uefi vaahana-uefi.fd)}"
 [ -x "$VAAHANA_BIN" ] || { echo "missing vaahana binary: $VAAHANA_BIN" >&2; exit 1; }
 [ -f "$VAAHANA_UEFI" ] || { echo "missing vaahana UEFI: $VAAHANA_UEFI" >&2; exit 1; }
 for f in "$SRC/root.raw" \

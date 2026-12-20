@@ -11,15 +11,13 @@ else
 fi
 scripts=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$scripts" rev-parse --show-toplevel)
+. "$repo/scripts/lib/vaahana-env.sh"
 base=$(cd "$(dirname "$base_arg")" && pwd)/$(basename "$base_arg")
 case "$base" in
     *.qcow2) echo "prelum-r7-vm: pass a raw FreeBSD image (.raw), not QCOW2 ($base)" >&2; exit 2 ;;
 esac
-vaahana_bin=${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}
-[ -x "$vaahana_bin" ] || vaahana_bin=$HOME/girivs82/vaahana/target/release/vaahana
-[ -x "$vaahana_bin" ] || vaahana_bin=$(command -v vaahana 2>/dev/null || true)
-vaahana_uefi=${VAAHANA_UEFI_ARM64:-$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd}
-[ -f "$vaahana_uefi" ] || vaahana_uefi=$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi.fd
+vaahana_bin=${VAAHANA_BIN:-$(vaahana_resolve_bin)}
+vaahana_uefi=${VAAHANA_UEFI_ARM64:-$(vaahana_resolve_uefi vaahana-uefi.fd)}
 ssh_port=${PRELUM_R7_SSH_PORT:-6329}
 ipps_port=${PRELUM_R7_IPPS_PORT:-19329}
 keep_vm=${PRELUM_R7_KEEP_VM:-0}

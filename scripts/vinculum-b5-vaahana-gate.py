@@ -17,9 +17,17 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts/lib"))
+from vaahana_env import resolve_vaahana_bin, resolve_vaahana_uefi
+
 HOME = Path.home()
-VAAHANA = Path(os.environ.get("VAAHANA_BIN", HOME / "src/vaahana/target/release/vaahana"))
-UEFI = Path(os.environ.get("VAAHANA_UEFI", HOME / "src/vaahana/guest/uefi/vaahana-uefi.fd"))
+VAAHANA = resolve_vaahana_bin(ROOT)
+UEFI = resolve_vaahana_uefi(
+    "vaahana-uefi.fd",
+    atrium_root=ROOT,
+    env_vars=("VAAHANA_UEFI", "VAAHANA_UEFI_ARM64"),
+    vaahana_bin=VAAHANA,
+)
 BASE_RAW = Path(os.environ.get("BASE_RAW", HOME / "atrium-vm/vaahana-arm64/base.raw"))
 LOCK_PATH = Path(os.environ.get("VAAHANA_LOCK", "/private/tmp/vaahana-mac-heavy.lock"))
 SSH_KEY = HOME / ".ssh/fresco_bsd_ed25519"

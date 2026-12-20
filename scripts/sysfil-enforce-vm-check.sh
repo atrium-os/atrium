@@ -19,9 +19,10 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
+. "$ROOT/scripts/lib/vaahana-env.sh"
 
-VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
-VAAHANA_UEFI="${VAAHANA_UEFI:-$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd}"
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
+VAAHANA_UEFI="${VAAHANA_UEFI:-$(vaahana_resolve_uefi vaahana-uefi.fd)}"
 BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-arm64/base.raw}"
 ATRIUM_KERNEL="${ATRIUM_KERNEL:-$HOME/atrium-vm/a5-kern/kernel/kernel}"
 SYSROOT="${SYSROOT:-$ROOT/sysroot}"

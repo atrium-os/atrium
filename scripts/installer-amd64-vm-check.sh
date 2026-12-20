@@ -57,6 +57,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
+. "$ROOT/scripts/lib/vaahana-env.sh"
 
 SKIP_BUILD=0
 while [ "$#" -gt 0 ]; do
@@ -78,16 +79,9 @@ ARCH="amd64"
 RUST_TARGET="x86_64-unknown-freebsd"
 SYSROOT="${SYSROOT:-$ROOT/sysroot-amd64}"
 BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-amd64/base.raw}"
-VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
-if [ ! -x "$VAAHANA_BIN" ]; then
-    VAAHANA_BIN="$(command -v vaahana 2>/dev/null || true)"
-fi
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
 if [ -z "${VAAHANA_UEFI_X86:-}" ]; then
-    if [ -f "$HOME/src/vaahana/target/atrium-measured-boot/measured.fd" ]; then
-        VAAHANA_UEFI_X86="$HOME/src/vaahana/target/atrium-measured-boot/measured.fd"
-    else
-        VAAHANA_UEFI_X86="$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd"
-    fi
+    VAAHANA_UEFI_X86="$(vaahana_resolve_checkout_file target/atrium-measured-boot/measured.fd || vaahana_resolve_uefi vaahana-uefi-x86.fd)"
 fi
 TESSERA_KMOD="${TESSERA_KMOD:-$ROOT/scratch/hostkey-tessera-amd64-20261128/matched-mod/tessera_fs.ko}"
 TESSERA_CORE_LIB="${TESSERA_CORE_LIB:-$ROOT/atrium-tessera/core/build-cross-rs-amd64}"

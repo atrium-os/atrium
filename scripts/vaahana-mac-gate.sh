@@ -20,6 +20,7 @@ set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
+. "$ROOT/scripts/lib/vaahana-env.sh"
 
 SKIP_BUILD=0
 while [ "$#" -gt 0 ]; do
@@ -44,14 +45,14 @@ case "$ARCH" in
         RUST_TARGET=aarch64-unknown-freebsd
         SYSROOT="${SYSROOT:-$ROOT/sysroot}"
         BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-arm64/base.raw}"
-        VAAHANA_UEFI="${VAAHANA_UEFI:-$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd}"
+        VAAHANA_UEFI="${VAAHANA_UEFI:-$(vaahana_resolve_uefi vaahana-uefi.fd)}"
         ;;
     amd64|x86_64)
         ARCH=amd64
         RUST_TARGET=x86_64-unknown-freebsd
         SYSROOT="${SYSROOT:-$ROOT/sysroot-amd64}"
         BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-amd64/base.raw}"
-        VAAHANA_UEFI="${VAAHANA_UEFI:-$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd}"
+        VAAHANA_UEFI="${VAAHANA_UEFI:-$(vaahana_resolve_uefi vaahana-uefi-x86.fd)}"
         ;;
     *)
         echo "error: ARCH must be aarch64 or amd64" >&2
@@ -59,7 +60,7 @@ case "$ARCH" in
         ;;
 esac
 
-VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
 VAAHANA_LOCK="${VAAHANA_LOCK:-/private/tmp/vaahana-mac-heavy.lock}"
 EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/vaahana-gate-evidence}"
 LLVM_STRIP="${LLVM_STRIP:-/opt/homebrew/opt/llvm/bin/llvm-strip}"

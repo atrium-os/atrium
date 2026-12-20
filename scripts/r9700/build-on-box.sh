@@ -14,6 +14,7 @@
 # atrium-os) at ~/freebsd-src. Everything else lives under ~ and /root/obj-amd64.
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$ROOT/scripts/lib/vaahana-env.sh"
 export SRC="${SRC:-$HOME/freebsd-src}" OBJ="${OBJ:-$HOME/obj-amd64}"
 KERNCONF="${KERNCONF:-ATRIUM-NODEBUG}"
 L=/usr/lib/llvm-19/bin
@@ -77,8 +78,8 @@ testboot)
     else
         zstd -q -dc "$T/b/root.ufs.zst" | dd of="$T/disk.img" bs=512 seek="$s3" conv=notrunc,sparse status=none
     fi
-    VBIN="${VAAHANA_BIN:-$(command -v vaahana || echo "$HOME/src/vaahana/target/release/vaahana")}"
-    VUEFI="${VAAHANA_UEFI_X86:-$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd}"
+    VBIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
+    VUEFI="${VAAHANA_UEFI_X86:-$(vaahana_resolve_uefi vaahana-uefi-x86.fd)}"
     [ -x "$VBIN" ] || die "vaahana binary not found: $VBIN"
     [ -f "$VUEFI" ] || die "vaahana-uefi-x86.fd not found: $VUEFI"
     "$VBIN" x86-sys --firmware "$VUEFI" --pci --smp 4 --mem 4G \

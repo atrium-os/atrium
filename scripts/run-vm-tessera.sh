@@ -9,14 +9,12 @@
 set -eu
 
 BSD_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
-[ -x "$VAAHANA_BIN" ] || VAAHANA_BIN="$HOME/girivs82/vaahana/target/release/vaahana"
-[ -x "$VAAHANA_BIN" ] || VAAHANA_BIN="$(command -v vaahana 2>/dev/null || true)"
-[ -x "$VAAHANA_BIN" ] || { echo "error: vaahana binary not found (set VAAHANA_BIN)" >&2; exit 1; }
+. "$BSD_DIR/scripts/lib/vaahana-env.sh"
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
+[ -x "$VAAHANA_BIN" ] || { echo "error: vaahana binary not found: $VAAHANA_BIN (set VAAHANA_BIN or VAAHANA_HOME)" >&2; exit 1; }
 
-VAAHANA_UEFI_ARM64="${VAAHANA_UEFI_ARM64:-$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd}"
-[ -f "$VAAHANA_UEFI_ARM64" ] || VAAHANA_UEFI_ARM64="$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi.fd"
-[ -f "$VAAHANA_UEFI_ARM64" ] || { echo "error: vaahana-uefi.fd not found (set VAAHANA_UEFI_ARM64)" >&2; exit 1; }
+VAAHANA_UEFI_ARM64="${VAAHANA_UEFI_ARM64:-$(vaahana_resolve_uefi vaahana-uefi.fd)}"
+[ -f "$VAAHANA_UEFI_ARM64" ] || { echo "error: vaahana-uefi.fd not found: $VAAHANA_UEFI_ARM64 (set VAAHANA_UEFI_ARM64 or VAAHANA_UEFI_DIR)" >&2; exit 1; }
 
 SMP="${SMP:-4}"
 MEM="${MEM:-4G}"

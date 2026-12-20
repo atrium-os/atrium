@@ -26,6 +26,7 @@
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/lib/vaahana-env.sh"
 HOST_OS=$(uname -s)
 D=${AURA_AP_DIR:-$HOME/aura-ap-vm}
 KVER=6.8.0-147
@@ -39,25 +40,8 @@ DEBS="main/l/linux/linux-modules-extra-${KVER}-generic_${KVER}.${KVER#6.8.0-}_ar
 universe/w/wpa/hostapd_2.10-21ubuntu0.4_arm64.deb
 main/i/iw/iw_6.7-1build1_arm64.deb"
 
-if [ -z "${VAAHANA_BIN:-}" ]; then
-    if [ -x "$HOME/src/vaahana/target/release/vaahana" ]; then
-        VAAHANA_BIN="$HOME/src/vaahana/target/release/vaahana"
-    elif [ -x "$HOME/girivs82/vaahana/target/release/vaahana" ]; then
-        VAAHANA_BIN="$HOME/girivs82/vaahana/target/release/vaahana"
-    elif command -v vaahana >/dev/null 2>&1; then
-        VAAHANA_BIN=$(command -v vaahana)
-    else
-        VAAHANA_BIN="$HOME/src/vaahana/target/release/vaahana"
-    fi
-fi
-
-if [ -z "${VAAHANA_UEFI_ARM64:-}" ]; then
-    if [ -f "$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd" ]; then
-        VAAHANA_UEFI_ARM64="$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd"
-    else
-        VAAHANA_UEFI_ARM64="$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi.fd"
-    fi
-fi
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
+VAAHANA_UEFI_ARM64="${VAAHANA_UEFI_ARM64:-$(vaahana_resolve_uefi vaahana-uefi.fd)}"
 
 clone_raw() {
     if [ "$HOST_OS" = Darwin ]; then

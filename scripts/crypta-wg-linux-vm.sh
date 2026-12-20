@@ -13,6 +13,7 @@
 # wireguard-tools (GPL) is only a test tool in the VM, never shipped.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+. "$ROOT/scripts/lib/vaahana-env.sh"
 HOST_OS=$(uname -s)
 HOST_ARCH=$(uname -m)
 D=${CRYPTA_LINUX_DIR:-$HOME/crypta-linux-vm}
@@ -24,25 +25,12 @@ KEY=$HOME/.ssh/fresco_bsd_ed25519
 IMG_URL=https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
 DEB=http://archive.ubuntu.com/ubuntu/pool/main/w/wireguard/wireguard-tools_1.0.20210914-1ubuntu4_amd64.deb
 
-if [ -z "${VAAHANA_BIN:-}" ]; then
-    if [ -x "$HOME/src/vaahana/target/release/vaahana" ]; then
-        VAAHANA_BIN="$HOME/src/vaahana/target/release/vaahana"
-    elif [ -x "$HOME/girivs82/vaahana/target/release/vaahana" ]; then
-        VAAHANA_BIN="$HOME/girivs82/vaahana/target/release/vaahana"
-    elif command -v vaahana >/dev/null 2>&1; then
-        VAAHANA_BIN=$(command -v vaahana)
-    else
-        VAAHANA_BIN="$HOME/src/vaahana/target/release/vaahana"
-    fi
-fi
-
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
 if [ -z "${VAAHANA_UEFI_X86:-}" ]; then
     if [ -n "${VAAHANA_UEFI:-}" ]; then
         VAAHANA_UEFI_X86="$VAAHANA_UEFI"
-    elif [ -f "$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd" ]; then
-        VAAHANA_UEFI_X86="$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd"
     else
-        VAAHANA_UEFI_X86="$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi-x86.fd"
+        VAAHANA_UEFI_X86="$(vaahana_resolve_uefi vaahana-uefi-x86.fd)"
     fi
 fi
 

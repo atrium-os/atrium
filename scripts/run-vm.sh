@@ -42,6 +42,7 @@
 set -eu
 
 BSD_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$BSD_DIR/scripts/lib/vaahana-env.sh"
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
 ARCH="${ARCH:-aarch64}"
@@ -70,15 +71,11 @@ case "$MEM" in
     *) MEM="${MEM}M" ;;
 esac
 
-VAAHANA_BIN="${VAAHANA_BIN:-$HOME/src/vaahana/target/release/vaahana}"
-[ -x "$VAAHANA_BIN" ] || VAAHANA_BIN="$HOME/girivs82/vaahana/target/release/vaahana"
-[ -x "$VAAHANA_BIN" ] || VAAHANA_BIN="$(command -v vaahana 2>/dev/null || true)"
-[ -x "$VAAHANA_BIN" ] || { echo "error: vaahana binary not found (set VAAHANA_BIN)" >&2; exit 1; }
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
+[ -x "$VAAHANA_BIN" ] || { echo "error: vaahana binary not found: $VAAHANA_BIN (set VAAHANA_BIN or VAAHANA_HOME)" >&2; exit 1; }
 
-VAAHANA_UEFI_ARM64="${VAAHANA_UEFI_ARM64:-$HOME/src/vaahana/guest/uefi/vaahana-uefi.fd}"
-[ -f "$VAAHANA_UEFI_ARM64" ] || VAAHANA_UEFI_ARM64="$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi.fd"
-VAAHANA_UEFI_X86="${VAAHANA_UEFI_X86:-$HOME/src/vaahana/guest/uefi/vaahana-uefi-x86.fd}"
-[ -f "$VAAHANA_UEFI_X86" ] || VAAHANA_UEFI_X86="$HOME/girivs82/vaahana/guest/uefi/vaahana-uefi-x86.fd"
+VAAHANA_UEFI_ARM64="${VAAHANA_UEFI_ARM64:-$(vaahana_resolve_uefi vaahana-uefi.fd)}"
+VAAHANA_UEFI_X86="${VAAHANA_UEFI_X86:-$(vaahana_resolve_uefi vaahana-uefi-x86.fd)}"
 
 if [ "$ARCH" = aarch64 ]; then
     [ -f "$VAAHANA_UEFI_ARM64" ] || { echo "error: vaahana-uefi.fd not found (set VAAHANA_UEFI_ARM64)" >&2; exit 1; }

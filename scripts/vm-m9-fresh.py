@@ -206,36 +206,25 @@ def provision(serial, public_key):
 
 
 def resolve_vaahana():
-    env_bin = os.environ.get("VAAHANA_BIN")
-    if env_bin and os.access(env_bin, os.X_OK):
-        vaahana = env_bin
-    else:
-        for cand in [
-            Path.home() / "src/vaahana/target/release/vaahana",
-            Path.home() / "girivs82/vaahana/target/release/vaahana",
-        ]:
-            if cand.is_file() and os.access(cand, os.X_OK):
-                vaahana = str(cand)
-                break
-        else:
-            vaahana = shutil.which("vaahana")
-    if not vaahana:
-        raise RuntimeError("vaahana binary not found (set VAAHANA_BIN)")
+    atrium_root = Path(__file__).resolve().parent.parent
+    lib_dir = str(atrium_root / "scripts/lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    from vaahana_env import resolve_vaahana_bin, resolve_vaahana_uefi
 
-    env_uefi = os.environ.get("VAAHANA_UEFI_X86") or os.environ.get("VAAHANA_UEFI")
-    if env_uefi and Path(env_uefi).is_file():
-        uefi = env_uefi
-    else:
-        for cand in [
-            Path.home() / "src/vaahana/guest/uefi/vaahana-uefi-x86.fd",
-            Path.home() / "girivs82/vaahana/guest/uefi/vaahana-uefi-x86.fd",
-        ]:
-            if cand.is_file():
-                uefi = str(cand)
-                break
-        else:
-            raise RuntimeError("vaahana-uefi-x86.fd not found (set VAAHANA_UEFI_X86)")
-    return vaahana, uefi
+    vaahana_path = resolve_vaahana_bin(atrium_root)
+    if not (vaahana_path.is_file() and os.access(vaahana_path, os.X_OK)):
+        raise RuntimeError(f"vaahana binary not found: {vaahana_path} (set VAAHANA_BIN or VAAHANA_HOME)")
+
+    uefi_path = resolve_vaahana_uefi(
+        "vaahana-uefi-x86.fd",
+        atrium_root=atrium_root,
+        env_vars=("VAAHANA_UEFI_X86", "VAAHANA_UEFI"),
+        vaahana_bin=vaahana_path,
+    )
+    if not uefi_path.is_file():
+        raise RuntimeError(f"vaahana-uefi-x86.fd not found: {uefi_path} (set VAAHANA_UEFI_X86 or VAAHANA_UEFI_DIR)")
+    return str(vaahana_path), str(uefi_path)
 
 
 def boot_and_run(cache, image, digest, out):
