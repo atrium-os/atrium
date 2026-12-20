@@ -190,6 +190,52 @@ pub trait Mem {
   the `Mem` is the lock. What cores read without it (the invalidation records, a core's
   own run state) is not in object memory and is not behind `Mem`.
 
+## 4a. Decision C-D4: a page table object is two pages
+
+Met at step K2, not foreseen in §1. `MapTable` and `Map` walk from the address space to
+the table an address falls in, and need that table's *header*: its count of entries and of
+tables (only an empty table comes out), and its address and birth stamp for the record of
+what is put into it (kernel spec §3.6). An entry of the table above holds the address of
+the table's page. The header is elsewhere, at the far end of the untyped object the table
+was made from (C-D1), and nothing leads from the page to it.
+
+| way | why not, or why |
+|---|---|
+| the caller names the table above by a capability | the authority for `MapTable` and `Map` is the address space, by design: tables in a space may be held by others (C37-1), and a walk needs no capability |
+| the header's address in the spare bits of the entry | x86-64 leaves 14 bits to software in an entry that points to a table; a header address needs 46 |
+| the header next to the page, for this kind only | a page must be 4 KiB aligned, so a header in front of it costs a page anyway, or a second placement rule in `Retype` and its proof |
+| search the headers of the untyped object | not bounded |
+| **a second page in the object: one word per entry, the header of the table installed there** | chosen |
+
+So a `PageTable` object is 8 KiB. The first page is what the processor or the IOMMU
+reads, and only the kernel writes it. The second is the kernel's own. A walk goes by the
+second page alone and reads the first only to ask "is this entry empty", so the kernel
+never has to decode an entry, and nothing a processor does to an entry (accessed and
+dirty bits) can mislead a walk. The word is written with the entry and cleared with it,
+both through the record of the table that was put there.
+
+Cost: a table maps 2 MiB with 4 KiB pages, so tables go from 0.2 % of mapped memory to
+0.4 %. Only tables above the last level need the second page; a 4 KiB kind for the last
+level would take the cost back, at the price of a second kind and a rule about which
+goes where. Not proposed now; to look at with the other memory numbers at M3. The words
+beside leaf entries are free for a use that may be worth more: the slot of the frame
+capability that made the mapping, which would let the checker of §6 verify every entry
+of every table against a capability.
+
+My decision, put to the review with step K2. The model's `PAGE_TABLE_BITS` is 13 for it,
+kernel spec §3.2 says two pages.
+
+Also settled here, because the kernel spec said two things: **the top table is a
+`PageTable` object like the others**, installed with `MapTable` at level 1, as in the
+model. The `AddressSpace` object does not contain a root table. On x86-64 the entries of
+the kernel's half of a top table are written by the kernel when the table is installed
+as one and cleared when it comes out; that is for the architecture step, and until then
+the user half (entries 0 to 255) is all any call reaches.
+
+The entry format is in one file (`core/src/pte.rs`): x86-64 with four levels now. arm64
+with the 4 KiB granule has the same shape and other bits; the IOMMU's format comes with
+DMA domains.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that
@@ -199,7 +245,7 @@ part replayed in lockstep before the next begins.
 |---|---|---|
 | K0 | the model charges a header per object (C-D1), device frames have none and device untyped objects make only frames (§2.1), CNodes have at most 2^14 slots (C-D2); proof redone | model's own gate |
 | K1 | `Mem`, handles, headers, slots; boot state; `Retype` of untyped and CNode; copy, mint, move, delete, revoke with zombies and park slots; lookup with slot addresses and the index-0 rule | `ops.rs`, `tree.rs`, `addr.rs`, `tests/park.rs` |
-| K2 | frames, tables with real indexes and levels, map, unmap, seal, grants and tickets; here the rules that need addresses are first enforced (gate list item 7) | `frames.rs` |
+| K2 | in three parts: (a) frame, address space and page table objects, `MapTable` at an address and a level, `PageTable.Unmap`, tables cut loose with the last capability (done); (b) map, unmap and seal of frames, where the rules that need addresses are enforced (gate list item 7); (c) grants and tickets, DMA domains | `frames.rs` |
 | K3 | threads, scheduling contexts, the thread's two slots | `threads.rs` |
 | K4 | endpoints, replies, messages with capabilities, two-pass send | `ipc.rs`, `wait.rs` |
 | K5 | cores, records, invalidation through the hardware trait, running threads | `joined.rs` |

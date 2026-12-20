@@ -23,10 +23,14 @@ pub const MAX_TABLE_LEVELS: u8 = 4;
 /// are changed together (review finding C52-2).
 pub(crate) const ABOVE: usize = 3;
 const _: () = assert!(ABOVE + 1 == 4 && MAX_TABLE_LEVELS == 4);
-/// Size of an AddressSpace object (its root table), as a power of two.
+/// Size of an AddressSpace object, as a power of two. (Its top table
+/// is a PageTable object, installed like any other.)
 pub const ADDRESS_SPACE_BITS: u8 = 12;
-/// Size of a PageTable object, as a power of two: one page.
-pub const PAGE_TABLE_BITS: u8 = 12;
+/// Size of a PageTable object, as a power of two: two pages. The first
+/// is the table the processor or the IOMMU reads; the second is the
+/// kernel's, one word per entry, and says which table object is
+/// installed there (design decision C-D4, `docs/spec/columen-core.md`).
+pub const PAGE_TABLE_BITS: u8 = 13;
 /// Size of a DmaDomain object (its root table), as a power of two.
 pub const DMA_DOMAIN_BITS: u8 = 12;
 /// Size of an ExecGrant object, as a power of two.

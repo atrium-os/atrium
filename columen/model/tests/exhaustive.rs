@@ -595,7 +595,7 @@ fn worlds() -> Vec<(&'static str, W)> {
     let u = W::BOOT_UNTYPED_SLOT;
     let grant = W::exec_grant_slot();
     let control = W::iommu_control_slot();
-    let fresh = || W::boot_full(15).unwrap();
+    let fresh = || W::boot_full(16).unwrap();
     // The page table of a world's address space or DMA domain.
     const TABLE: SlotRef = at(0, 7);
     let table = |s: &mut W, space: SlotRef| {

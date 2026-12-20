@@ -1,0 +1,251 @@
+//! Translation tables as objects (kernel spec §3.6; the model's
+//! `frames.rs`, with the addresses the model leaves out).
+//!
+//! The kernel never makes a table. A `PageTable` object is installed
+//! empty, in one place, by whoever holds the write right on it and on
+//! the address space: as the top table, or at an address one level
+//! below a table that is already there. It comes out empty, by
+//! `PageTable.Unmap`, or as it is when the last capability to it or to
+//! what is above it goes.
+//!
+//! A table records where it is installed (the object above, that
+//! object's birth stamp, its own level and index), and removal looks
+//! only there, never along a path from the root. The record is kept
+//! when the table above is destroyed: nothing visits the tables below
+//! a table that goes, and a record that leads to nothing counts as no
+//! place at all.
+
+use crate::handle::Header;
+use crate::kernel::{has, Kernel, SlotName, Stop};
+use crate::mem::{Fault, Mem};
+use crate::object::Place;
+use crate::pte;
+use columen_abi::{Error, ObjectType, Rights, MAX_TABLE_LEVELS};
+
+fn is_space(kind: ObjectType) -> bool {
+    matches!(kind, ObjectType::AddressSpace | ObjectType::DmaDomain)
+}
+
+impl<M: Mem> Kernel<M> {
+    /// What a table's record of its place leads to, if that is still
+    /// the object it was written for.
+    fn above(&self, table: Header) -> Result<Option<(Header, Place)>, Fault> {
+        let Some(place) = table.place(&self.mem)? else {
+            return Ok(None);
+        };
+        Ok(
+            Header::lookup(&self.mem, self.keys, place.above, place.above_born)?
+                .map(|h| (h, place)),
+        )
+    }
+
+    /// The table, address space or DMA domain a page table is installed
+    /// in, with its level and index there; `None` for a table that is
+    /// installed nowhere, and for one whose record leads to an object
+    /// that is gone.
+    ///
+    /// # Errors
+    /// `Corrupt`, `NotAnObject` or `NoMemory` if the kernel's memory is
+    /// not what it wrote.
+    pub fn table_place(&self, table: Header) -> Result<Option<(Header, Place)>, Fault> {
+        let Some((above, place)) = self.above(table)? else {
+            return Ok(None);
+        };
+        Ok((above.caps(&self.mem)? != 0).then_some((above, place)))
+    }
+
+    /// Install the page table named by the capability in `table` in
+    /// the address space or DMA domain named by the capability in
+    /// `space`, as a table of `level` for the addresses from `vaddr`:
+    /// level 1 is the top table (`vaddr` 0), and a table of level
+    /// `n + 1` goes into the entry for `vaddr` of the table of level
+    /// `n` that a walk from the space reaches. No capability to any
+    /// table on the way is needed.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`; `NoRights` without the
+    /// write right on both; `AlreadyMapped` if the table is installed
+    /// somewhere, the space has a top table already, or the entry is
+    /// taken; `NotEmpty`; `BadArgument` for a level that does not
+    /// exist and for a `vaddr` that is not a user address or not the
+    /// first of an entry; `NotConfigured` where a table on the way is
+    /// missing.
+    pub fn map_table(
+        &mut self,
+        table: SlotName,
+        space: SlotName,
+        vaddr: u64,
+        level: u8,
+    ) -> Result<(), Stop> {
+        let ts = self.validate(table)?;
+        let tcap = self
+            .cap(ts)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        let ss = self.validate(space)?;
+        let scap = self
+            .cap(ss)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        if tcap.kind != ObjectType::PageTable || !is_space(scap.kind) {
+            return Err(Error::WrongKind.into());
+        }
+        if !has(tcap.rights, Rights::WRITE) || !has(scap.rights, Rights::WRITE) {
+            return Err(Error::NoRights.into());
+        }
+        let (t, s) = (tcap.object, scap.object);
+        let top = s.top(&self.mem, self.keys)?;
+        if self.table_place(t)?.is_some() || (level == 1 && top.is_some()) {
+            return Err(Error::AlreadyMapped.into());
+        }
+        if t.entries(&self.mem)? != 0 || t.tables(&self.mem)? != 0 {
+            return Err(Error::NotEmpty.into());
+        }
+        if level == 0 || level > MAX_TABLE_LEVELS {
+            return Err(Error::BadArgument.into());
+        }
+        let corrupt = Fault::Corrupt(t.at());
+        let born = t.born(&self.mem)?;
+        if level == 1 {
+            if vaddr != 0 {
+                return Err(Error::BadArgument.into());
+            }
+            let above_born = s.born(&self.mem)?;
+            // Commit.
+            self.forget_place(t)?;
+            t.set_place(
+                &mut self.mem,
+                Some(Place {
+                    above: s.at().raw(),
+                    above_born,
+                    level,
+                    index: 0,
+                }),
+            )?;
+            s.set_top(&mut self.mem, Some((t, born)))?;
+            return Ok(());
+        }
+        let upper = level.checked_sub(1).ok_or(corrupt)?;
+        if !pte::starts_entry(vaddr, upper) {
+            return Err(Error::BadArgument.into());
+        }
+        // Walk to the table of the level above, by the kernel's own
+        // record of what is installed where.
+        let mut at = top.ok_or(Error::NotConfigured)?;
+        for l in 1..upper {
+            let i = pte::index(vaddr, l).ok_or(corrupt)?;
+            at = match at.below(&self.mem, i)? {
+                0 => return Err(Error::NotConfigured.into()),
+                raw => Header::from_link(&self.mem, self.keys, raw)?,
+            };
+        }
+        let index = pte::index(vaddr, upper).ok_or(corrupt)?;
+        if at.entry(&self.mem, index)? != 0 {
+            return Err(Error::AlreadyMapped.into());
+        }
+        let tables = at
+            .tables(&self.mem)?
+            .checked_add(1)
+            .ok_or(Fault::Corrupt(at.at()))?;
+        let above_born = at.born(&self.mem)?;
+        let entry = pte::table_entry(t.body(&self.mem)?);
+        // Commit.
+        self.forget_place(t)?;
+        t.set_place(
+            &mut self.mem,
+            Some(Place {
+                above: at.at().raw(),
+                above_born,
+                level,
+                index,
+            }),
+        )?;
+        at.set_tables(&mut self.mem, tables)?;
+        at.set_entry(&mut self.mem, index, entry, t.at().raw())?;
+        Ok(())
+    }
+
+    /// Take the page table named by the capability in `table` out of
+    /// where it is installed. It must hold neither mappings nor
+    /// tables; afterwards it can be installed again.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` (needs the
+    /// write right), `NotMapped`, `NotEmpty`.
+    pub fn unmap_table(&mut self, table: SlotName) -> Result<(), Stop> {
+        let ts = self.validate(table)?;
+        let tcap = self
+            .cap(ts)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        if tcap.kind != ObjectType::PageTable {
+            return Err(Error::WrongKind.into());
+        }
+        if !has(tcap.rights, Rights::WRITE) {
+            return Err(Error::NoRights.into());
+        }
+        let t = tcap.object;
+        if self.table_place(t)?.is_none() {
+            return Err(Error::NotMapped.into());
+        }
+        if t.entries(&self.mem)? != 0 || t.tables(&self.mem)? != 0 {
+            return Err(Error::NotEmpty.into());
+        }
+        Ok(self.detach(t)?)
+    }
+
+    /// Clear a page table's record of where it is installed and, if
+    /// the table above still exists, the entry there and its count.
+    fn forget_place(&mut self, t: Header) -> Result<(), Fault> {
+        let above = self.above(t)?;
+        if t.place(&self.mem)?.is_some() {
+            t.set_place(&mut self.mem, None)?;
+        }
+        let Some((p, place)) = above else {
+            return Ok(());
+        };
+        if p.kind(&self.mem)? != ObjectType::PageTable {
+            return Ok(());
+        }
+        // The entry is the one this table was installed by: an entry is
+        // written only into an empty place and cleared only through the
+        // record of what was put there.
+        if p.below(&self.mem, place.index)? != t.at().raw() {
+            return Err(Fault::Corrupt(p.at()));
+        }
+        let left = p
+            .tables(&self.mem)?
+            .checked_sub(1)
+            .ok_or(Fault::Corrupt(p.at()))?;
+        p.set_tables(&mut self.mem, left)?;
+        p.set_entry(&mut self.mem, place.index, 0, 0)
+    }
+
+    /// Cut a page table loose from where it is installed, or an
+    /// address space or DMA domain from its top table. What a table
+    /// holds stays in it; the tables installed in it are not visited.
+    /// Any other kind of object has nothing to cut.
+    pub(crate) fn detach(&mut self, h: Header) -> Result<(), Fault> {
+        let kind = h.kind(&self.mem)?;
+        if is_space(kind) {
+            if let Some(top) = h.top(&self.mem, self.keys)? {
+                top.set_place(&mut self.mem, None)?;
+                h.set_top(&mut self.mem, None)?;
+            }
+            return Ok(());
+        }
+        if kind != ObjectType::PageTable {
+            return Ok(());
+        }
+        if let Some((p, _)) = self.above(h)? {
+            if is_space(p.kind(&self.mem)?) {
+                if p.top(&self.mem, self.keys)? != Some(h) {
+                    return Err(Fault::Corrupt(p.at()));
+                }
+                p.set_top(&mut self.mem, None)?;
+                return h.set_place(&mut self.mem, None);
+            }
+        }
+        self.forget_place(h)
+    }
+}

@@ -32,6 +32,13 @@ pub const MAX_CNODE_SLOT_BITS: u8 = 14;
 const _: () = assert!(MAX_CNODE_SLOT_BITS + SLOT_BITS == MAX_FRAME_BITS);
 const _: () = assert!(1u32 << MAX_CNODE_SLOT_BITS == columen_abi::MAX_CNODE_SLOTS);
 
+/// One page, as a power of two: the smallest frame, and an address
+/// space object.
+pub const PAGE_BITS: u8 = 12;
+/// A page table object, as a power of two: the table and the kernel's
+/// page beside it (design decision C-D4).
+pub const PAGE_TABLE_BITS: u8 = 13;
+
 /// The most memory one `Retype` zeroes.
 const MAX_RETYPE_BYTES: u64 = 1 << MAX_FRAME_BITS;
 
@@ -183,8 +190,8 @@ fn badgeable(kind: ObjectType) -> bool {
 /// are not in it, the boot key and the clock that stamps births.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Kernel<M: Mem> {
-    mem: M,
-    keys: Keys,
+    pub(crate) mem: M,
+    pub(crate) keys: Keys,
     clock: u64,
 }
 
@@ -576,6 +583,11 @@ impl<M: Mem> Kernel<M> {
             .checked_sub(1)
             .ok_or(Fault::Corrupt(o.at()))?;
         o.set_caps(&mut self.mem, left)?;
+        // The last capability to a page table, an address space or a
+        // DMA domain is gone: the table comes out as it is.
+        if left == 0 {
+            self.detach(o)?;
+        }
         // An untyped object with live objects in it stays until they go.
         if left == 0 && o.children(&self.mem)? == 0 {
             self.release(o)?;
@@ -1121,7 +1133,14 @@ impl<M: Mem> Kernel<M> {
         dsts: &[SlotName],
     ) -> Result<(), Stop> {
         // The other kinds are not built yet (steps K2 to K4).
-        if !matches!(kind, ObjectType::Untyped | ObjectType::CNode) {
+        if !matches!(
+            kind,
+            ObjectType::Untyped
+                | ObjectType::CNode
+                | ObjectType::Frame
+                | ObjectType::AddressSpace
+                | ObjectType::PageTable
+        ) {
             return Err(Error::WrongKind.into());
         }
         let us = self.validate(untyped)?;
@@ -1162,6 +1181,11 @@ impl<M: Mem> Kernel<M> {
                 size_bits.checked_add(SLOT_BITS).ok_or(corrupt)?
             }
             ObjectType::Untyped if size_bits >= MIN_UNTYPED_BITS && size_bits < ubits => size_bits,
+            // A frame is any power of two from one page to one large
+            // page; 0 asks for the smallest.
+            ObjectType::Frame if (PAGE_BITS..=MAX_FRAME_BITS).contains(&size_bits) => size_bits,
+            ObjectType::Frame | ObjectType::AddressSpace if size_bits == 0 => PAGE_BITS,
+            ObjectType::PageTable if size_bits == 0 => PAGE_TABLE_BITS,
             _ => return Err(Error::BadArgument.into()),
         };
         if bits > ubits {

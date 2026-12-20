@@ -296,11 +296,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if to.entries != 0 || to.tables != 0 {
             return Err(Error::NotEmpty);
         }
-        // A record left over from a table above that is gone, or going.
-        self.forget_place(tcap.obj)?;
-        if lower {
+        // Where it goes, before anything is changed: a refused call
+        // changes nothing.
+        let above = if lower {
             let top = so.table.ok_or(Error::NotConfigured)?;
-            let (above, above_born) = match at.flatten() {
+            Some(match at.flatten() {
                 None => top,
                 Some(t) => {
                     let (born, depth) = self
@@ -312,7 +312,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     }
                     (t, born)
                 }
-            };
+            })
+        } else {
+            None
+        };
+        // A record left over from a table above that is gone, or going.
+        self.forget_place(tcap.obj)?;
+        if let Some((above, above_born)) = above {
             self.obj_mut(tcap.obj)?.installed = Some((above, above_born));
             let p = self.obj_mut(above)?;
             p.tables = p.tables.checked_add(1).ok_or(Error::Internal)?;

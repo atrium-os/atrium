@@ -6,7 +6,8 @@
 use crate::check::Keys;
 use crate::handle::{Header, SlotAt};
 use crate::layout::{header, slot, Field, ADDRESS, SLOT_BITS};
-use crate::mem::{Fault, Mem};
+use crate::mem::{Fault, Mem, Phys};
+use crate::pte::TABLE_ENTRIES;
 use columen_abi::{ObjectType, OBJECT_HEADER_BITS};
 
 fn get<M: Mem>(m: &M, h: Header, n: u64) -> Result<u64, Fault> {
@@ -317,4 +318,177 @@ impl Header {
         }
         Ok(())
     }
+
+    fn expect_space<M: Mem>(self, m: &M) -> Result<(), Fault> {
+        match self.kind(m)? {
+            ObjectType::AddressSpace | ObjectType::DmaDomain => Ok(()),
+            _ => Err(Fault::Corrupt(self.at())),
+        }
+    }
+
+    /// Address space or DMA domain: its top table. `None` for any other
+    /// kind.
+    ///
+    /// # Errors
+    /// `Corrupt` if the link does not lead to the table it was written
+    /// for: both ends of this link are cleared together.
+    pub fn top<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        if self.expect_space(m).is_err() {
+            return Ok(None);
+        }
+        match ADDRESS.get(get(m, self, header::TOP)?) {
+            0 => Ok(None),
+            raw => Header::lookup(m, keys, raw, get(m, self, header::TOP_BORN)?)?
+                .ok_or(Fault::Corrupt(self.at()))
+                .map(Some),
+        }
+    }
+
+    pub(crate) fn set_top<M: Mem>(
+        self,
+        m: &mut M,
+        top: Option<(Header, u64)>,
+    ) -> Result<(), Fault> {
+        self.expect_space(m)?;
+        let (raw, born) = top.map_or((0, 0), |(t, born)| (t.at().raw(), born));
+        put(m, self, header::TOP, raw)?;
+        put(m, self, header::TOP_BORN, born)
+    }
+
+    /// Page table: the record of where it is installed, as written.
+    /// What it names may be gone ([`Place`]). `None` for a table that is
+    /// installed nowhere and for any other kind.
+    ///
+    /// # Errors
+    /// `Corrupt` if a field is out of range; `NoMemory`.
+    pub fn place<M: Mem>(self, m: &M) -> Result<Option<Place>, Fault> {
+        if self.kind(m)? != ObjectType::PageTable {
+            return Ok(None);
+        }
+        let w = get(m, self, header::PLACE)?;
+        let corrupt = Fault::Corrupt(self.at());
+        let level = u8::try_from(header::LEVEL.get(w)).map_err(|_| corrupt)?;
+        if level == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Place {
+            above: ADDRESS.get(w),
+            above_born: get(m, self, header::ABOVE_BORN)?,
+            level,
+            index: header::INDEX.get(w),
+        }))
+    }
+
+    pub(crate) fn set_place<M: Mem>(self, m: &mut M, place: Option<Place>) -> Result<(), Fault> {
+        self.expect(m, ObjectType::PageTable)?;
+        let corrupt = Fault::Corrupt(self.at());
+        let (w, born) = match place {
+            None => (0, 0),
+            Some(p) => (
+                ADDRESS
+                    .set(0, p.above)
+                    .and_then(|w| header::LEVEL.set(w, u64::from(p.level)))
+                    .and_then(|w| header::INDEX.set(w, p.index))
+                    .ok_or(corrupt)?,
+                p.above_born,
+            ),
+        };
+        put(m, self, header::PLACE, w)?;
+        put(m, self, header::ABOVE_BORN, born)
+    }
+
+    /// Page table: mappings entered in it. 0 for any other kind.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn entries<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        if self.kind(m)? != ObjectType::PageTable {
+            return Ok(0);
+        }
+        small(
+            self,
+            get_field(m, self, header::TABLE_COUNTS, header::ENTRIES)?,
+        )
+    }
+
+    /// Page table: tables installed in it. 0 for any other kind.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn tables<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        if self.kind(m)? != ObjectType::PageTable {
+            return Ok(0);
+        }
+        small(
+            self,
+            get_field(m, self, header::TABLE_COUNTS, header::TABLES)?,
+        )
+    }
+
+    pub(crate) fn set_tables<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
+        self.expect(m, ObjectType::PageTable)?;
+        put_field(m, self, header::TABLE_COUNTS, header::TABLES, u64::from(n))
+    }
+
+    fn table_word<M: Mem>(self, m: &M, half: u64, index: u64) -> Result<Phys, Fault> {
+        self.expect(m, ObjectType::PageTable)?;
+        let corrupt = Fault::Corrupt(self.at());
+        if index >= TABLE_ENTRIES {
+            return Err(corrupt);
+        }
+        let n = half
+            .checked_mul(TABLE_ENTRIES)
+            .and_then(|w| w.checked_add(index))
+            .ok_or(corrupt)?;
+        self.body(m)?.word(n).ok_or(corrupt)
+    }
+
+    /// Page table: entry `index` as the processor reads it.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a page table or `index` is not in
+    /// it; `NoMemory`.
+    pub fn entry<M: Mem>(self, m: &M, index: u64) -> Result<u64, Fault> {
+        m.load(self.table_word(m, 0, index)?)
+    }
+
+    /// Page table: the header of the table installed at `index`, as the
+    /// kernel's own page records it; 0 if none.
+    ///
+    /// # Errors
+    /// As [`Header::entry`].
+    pub fn below<M: Mem>(self, m: &M, index: u64) -> Result<u64, Fault> {
+        m.load(self.table_word(m, 1, index)?)
+    }
+
+    /// Write entry `index` and the kernel's word beside it.
+    pub(crate) fn set_entry<M: Mem>(
+        self,
+        m: &mut M,
+        index: u64,
+        entry: u64,
+        below: u64,
+    ) -> Result<(), Fault> {
+        let at = self.table_word(m, 0, index)?;
+        let beside = self.table_word(m, 1, index)?;
+        m.store(at, entry)?;
+        m.store(beside, below)
+    }
+}
+
+/// A page table's record of where it is installed. It is kept when
+/// the table above is destroyed, so that destroying a table never
+/// visits what is in it; whoever reads it looks the object up by its
+/// birth stamp first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Place {
+    /// The address of the header of what is above: a table, an address
+    /// space or a DMA domain.
+    pub above: u64,
+    /// That object's birth stamp.
+    pub above_born: u64,
+    /// The table's own level, 1 for a top table.
+    pub level: u8,
+    /// The index of its entry in the table above; 0 for a top table.
+    pub index: u64,
 }

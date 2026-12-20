@@ -7,10 +7,11 @@
 //! so the same code runs on the host (over an array) and in the kernel
 //! (over the direct map, two functions of the architecture crate).
 //!
-//! Built so far (step K1): memory access, the layout of an object's
-//! header and of a capability slot, the handles through which the rest
-//! of the kernel reaches them, and the capability operations on
-//! untyped memory and CNodes ([`Kernel`]).
+//! Built so far (steps K1 and the first part of K2): memory access, the
+//! layout of an object's header and of a capability slot, the handles
+//! through which the rest of the kernel reaches them, the capability
+//! operations on untyped memory and CNodes ([`Kernel`]), and page
+//! tables as objects, installed at an address and a level.
 //!
 //! Rules of this crate, checked by `scripts/columen-check.sh`:
 //! no allocation and no growing static; a handle is made from a raw
@@ -24,6 +25,8 @@ mod kernel;
 mod layout;
 mod mem;
 mod object;
+mod pte;
+mod tables;
 
 pub use addr::Reach;
 pub use check::Keys;
@@ -34,3 +37,5 @@ pub use kernel::{
 };
 pub use layout::{HEADER_BYTES, HEADER_WORDS, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTES, SLOT_WORDS};
 pub use mem::{ArrayMem, Fault, Mem, Phys};
+pub use object::Place;
+pub use pte::{TABLE_ENTRIES, USER_BITS};

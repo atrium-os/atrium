@@ -1,0 +1,95 @@
+//! The form of a translation table (design decision C-D4): what the
+//! processor reads, and what the kernel keeps beside it.
+//!
+//! A `PageTable` object is two pages. The first is the table itself,
+//! 512 entries in the processor's format, and only the kernel writes
+//! it. The second has one word per entry: the header of the table
+//! object installed there, or zero. A walk needs it because an entry
+//! holds the address of the next table's page, and a table's record
+//! (where it is installed, how much it holds) is in its header, which
+//! lies elsewhere (C-D1). With it the kernel walks by its own words
+//! and never has to read an entry back as anything but "empty or not".
+//!
+//! The entry format here is x86-64's, four levels. arm64 with the 4 KiB
+//! granule has the same shape (512 entries, four levels, 48 bits) and
+//! other bits; it gets its own functions when that port is built, chosen
+//! at compile time like the constants in the ABI's per-architecture
+//! part. The IOMMU's format comes with DMA domains.
+
+use crate::mem::Phys;
+use columen_abi::MAX_TABLE_LEVELS;
+
+/// Entries in one table.
+pub const TABLE_ENTRIES: u64 = 512;
+/// Address bits one level translates.
+const INDEX_BITS: u32 = 9;
+/// Address bits below the last level: one page.
+const PAGE_BITS: u32 = 12;
+/// Addresses below `2^USER_BITS` are the user's; the rest of the top
+/// table is the kernel's and no call reaches it (kernel spec §3.6).
+pub const USER_BITS: u32 = 47;
+
+const PRESENT: u64 = 1;
+const WRITABLE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
+
+/// How many address bits lie below one entry of a table at `level`
+/// (1 for the top table): 39, 30, 21, 12.
+pub(crate) fn span_bits(level: u8) -> Option<u32> {
+    if level == 0 || level > MAX_TABLE_LEVELS {
+        return None;
+    }
+    let below = u32::from(MAX_TABLE_LEVELS.checked_sub(level)?);
+    below.checked_mul(INDEX_BITS)?.checked_add(PAGE_BITS)
+}
+
+/// The index of the entry for `vaddr` in a table at `level`.
+pub(crate) fn index(vaddr: u64, level: u8) -> Option<u64> {
+    Some(vaddr.checked_shr(span_bits(level)?)? & TABLE_ENTRIES.checked_sub(1)?)
+}
+
+/// Whether `vaddr` is a user address and the first one an entry of a
+/// table at `level` covers.
+pub(crate) fn starts_entry(vaddr: u64, level: u8) -> bool {
+    let Some(span) = span_bits(level) else {
+        return false;
+    };
+    let low = 1u64.checked_shl(span).map(|s| s.wrapping_sub(1));
+    vaddr.checked_shr(USER_BITS) == Some(0) && low.is_some_and(|low| vaddr & low == 0)
+}
+
+/// The entry that points to the table whose first page is at `page`.
+/// Access is decided at the last level, so every right is open here and
+/// execution is not disabled.
+pub(crate) fn table_entry(page: Phys) -> u64 {
+    page.raw() | PRESENT | WRITABLE | USER
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_splits_into_four_indexes_and_only_user_addresses_start_an_entry() {
+        let v = (5u64 << 39) | (6 << 30) | (7 << 21) | (8 << 12);
+        assert_eq!([1, 2, 3, 4].map(|l| index(v, l).unwrap()), [5, 6, 7, 8]);
+        assert_eq!(index(v, 0), None);
+        assert_eq!(index(v, 5), None);
+        assert_eq!(
+            [1, 2, 3, 4].map(|l| span_bits(l).unwrap()),
+            [39, 30, 21, 12]
+        );
+        assert!(starts_entry(v, 4));
+        assert!(!starts_entry(v, 3));
+        assert!(starts_entry(5 << 39, 1));
+        assert!(!starts_entry(v | 8, 4));
+        // The last user address of the top table, and the first that is
+        // not.
+        assert!(starts_entry(255 << 39, 1));
+        assert!(!starts_entry(256 << 39, 1));
+        assert!(!starts_entry(u64::MAX << 47, 1));
+        let page = Phys::new(0x7000).unwrap();
+        assert_eq!(table_entry(page), 0x7007);
+    }
+}

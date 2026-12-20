@@ -1716,3 +1716,60 @@ Low.
 | Id | Rank | Finding | Answer |
 |---|---|---|---|
 | C-L2 | low | `WrongKind` for the refused `Move` points at the object's type, and the type is fine | **fixed**: `BadArgument`, in model, kernel, spec §3.3 and the ABI's `Move`. Tested: a send that gives the boot-made memory capability away is refused the same way and moves nothing (`tests/ipc.rs`), and an owner's copy of it into a CNode made from memory still works (lockstep). Spec §3.2 says the other boot-made capabilities may be moved anywhere |
+
+## Step K2, first part (0b8551b..), 2026-12-21: page tables on real memory
+
+`columen-core` gets frames, address spaces and page tables from `Retype`, and the
+table calls: `map_table(table, space, vaddr, level)`, `unmap_table`, and the
+cut made when the last capability to a table or a space goes (`core/src/tables.rs`,
+`pte.rs`; records in the header, `object.rs`). The rules are the model's
+(`frames.rs`: `install`, `unmap_table`, `forget_place`, `detach`); the addresses
+are new.
+
+- **Decision C-D4 (mine, for the review): a page table object is two pages**
+  (`docs/spec/columen-core.md` §4a). A walk needs the header of the table an
+  address falls in, and an entry only has the address of its page. The second page
+  has one word per entry: the header of the table installed there. The model's
+  `PAGE_TABLE_BITS` is 13.
+- **The top table is a `PageTable` like the others** (level 1). The kernel spec
+  said in one place that the root table is part of the `AddressSpace` object; the
+  model never had it so. Spec §3.2 and §3.6 now say what the model does. For K5:
+  what a record must hold when a space is destroyed is its top table, since that
+  is the memory the cores' root pointers name; the joined model holds the space.
+  To reconcile there.
+- **What the kernel checks that the model cannot**: the level exists; the address
+  is a user address and the first of an entry of the table above (`BadArgument`);
+  the entry is empty (`AlreadyMapped`). After the model's checks, in the model's
+  order, so that every answer the model gives is the kernel's.
+- **Found in the model while writing the kernel**: `install` forgot a stale
+  record of the table's old place before it had decided that the call succeeds, so
+  a refused `MapTable` (`NotConfigured`, `BadArgument`) could change the state.
+  Harmless (the record led nowhere) and against the rule that an error changes
+  nothing. Reordered; the lockstep run asserts the rule for both sides on every
+  refusal.
+- **Not yet**: the entries of the kernel's half of a top table (architecture
+  step); invalidation and holding of removed tables (K5, as in the joined model);
+  a large page where a table is (part b); DMA domains and the IOMMU's format
+  (part c); the trap page's address (K3, with `SetTrapPage`).
+
+Checks: the lockstep run has worlds of 128 KiB with an address space and six
+tables to begin with, about 20,000 calls done and 60,000 refused, table calls
+mixed with the capability calls. After every call each table's place, level,
+index and counts are compared with the model's, and all 512 entries of every
+table, with the kernel's word beside each, must be exactly the tables the model
+has installed there, at the index they were put, and zero elsewhere. Seen and
+required: top tables, lower ones, the last level, tables holding tables, tables
+whose record leads to a table that is gone (10,000 states), `Unmap`, and every
+refusal (`AlreadyMapped`, `NotMapped`, `NotConfigured`, `NotEmpty`,
+`BadArgument`, `NoRights`, `WrongKind`). A directed test covers what the model
+cannot ask (levels 0 and 5, an address in the middle of an entry, with page
+bits, in the kernel's half, beyond 48 bits, a taken entry; each leaves the
+memory unchanged) and four levels with the second one deleted.
+
+Planted faults in the table code (`/tmp/k1m/tab.py`, 22: a right, each
+precondition, the walk one level off, the count, the entry, the kernel's word,
+the user bit of an entry, the cut at each end, the stored level, the object's
+size, each address check): 21 found at first. The one not found left a top
+table's record pointing at its destroyed address space, which reads the same as
+no record; the comparison now requires both ends cut together, and finds it.
+Gate 9/9 with Verus, 270 tests.

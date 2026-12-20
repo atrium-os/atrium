@@ -37,11 +37,14 @@ const SLOT_COUNT_BITS: u8 = 3;
 const CNODE_BITS: u8 = 10;
 const OBJS: usize = 64;
 const UNTYPED_BITS: u8 = 14;
+/// The memory of a world with page tables in it, which are two pages
+/// each. The array is this large for every world.
+const BIG_BITS: u8 = 17;
 
 /// The array: the untyped object first, then the root CNode's slots,
 /// then the two headers made at boot.
-const BASE: u64 = 0x4000;
-const UNTYPED_BYTES: u64 = 1 << UNTYPED_BITS;
+const BASE: u64 = 0x2_0000;
+const UNTYPED_BYTES: u64 = 1 << BIG_BITS;
 const ROOT_BODY: u64 = BASE + UNTYPED_BYTES;
 const ROOT_HEADER: u64 = ROOT_BODY + (1 << CNODE_BITS);
 const UNTYPED_HEADER: u64 = ROOT_HEADER + HEADER_BYTES;
@@ -71,6 +74,21 @@ enum Op {
     Revoke(SlotRef, u32),
     /// A call as a caller makes it: by slot addresses, from a root CNode.
     At(ObjId, AtOp),
+    /// Install the table in the first slot in the space in the second.
+    /// The model is told which table the address falls in; the kernel
+    /// gets an address and a level that mean the same (`table_address`).
+    MapTable(SlotRef, SlotRef, TableAt),
+    UnmapTable(SlotRef),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TableAt {
+    /// As the top table.
+    Top,
+    /// In the top table.
+    Lower,
+    /// In this table.
+    Under(ObjId),
 }
 
 type A = columen_model::SlotAddr;
@@ -123,6 +141,15 @@ struct Seen {
     by_address: u64,
     by_address_no_rights: u64,
     through_a_cnode: u64,
+    /// Page tables: installed as a top table, below one, at the last
+    /// level; seen with tables in them; seen with a record that leads
+    /// to a table that is gone; taken out with `Unmap`.
+    tops: u64,
+    lowers: u64,
+    last_level: u64,
+    holding_tables: u64,
+    cut_loose: u64,
+    taken_out: u64,
 }
 
 struct World {
@@ -135,6 +162,9 @@ struct World {
     seen: Seen,
     /// The calls made so far, to print when something fails.
     history: Vec<Op>,
+    untyped_bits: u8,
+    /// The index at which each table was last installed below another.
+    index_of: HashMap<u16, u64>,
 }
 
 fn rights(r: Rights) -> columen_abi::Rights {
@@ -145,6 +175,9 @@ fn kind_of(k: Kind) -> ObjectType {
     match k {
         Kind::Untyped => ObjectType::Untyped,
         Kind::CNode => ObjectType::CNode,
+        Kind::Frame => ObjectType::Frame,
+        Kind::AddressSpace => ObjectType::AddressSpace,
+        Kind::PageTable => ObjectType::PageTable,
         other => panic!("kind {other:?} is not built in the kernel yet"),
     }
 }
@@ -162,6 +195,10 @@ fn error_name(e: columen_abi::Error) -> &'static str {
         E::NotBadgeable => "NotBadgeable",
         E::RevokeInProgress => "RevokeInProgress",
         E::TooDeep => "TooDeep",
+        E::AlreadyMapped => "AlreadyMapped",
+        E::NotMapped => "NotMapped",
+        E::NotConfigured => "NotConfigured",
+        E::NotEmpty => "NotEmpty",
         other => panic!("the kernel answered {other:?}, which no call here can"),
     }
 }
@@ -178,6 +215,10 @@ fn model_error_name(e: Error) -> &'static str {
         Error::NotBadgeable => "NotBadgeable",
         Error::RevokeInProgress => "RevokeInProgress",
         Error::TooDeep => "TooDeep",
+        Error::AlreadyMapped => "AlreadyMapped",
+        Error::NotMapped => "NotMapped",
+        Error::NotConfigured => "NotConfigured",
+        Error::NotEmpty => "NotEmpty",
         // The model's table of objects is a thing of the model. The
         // world is sized so that memory runs out first.
         other => panic!("the model answered {other:?}: the world is too small or the model broke"),
@@ -201,7 +242,11 @@ fn from_kernel<T>(r: Result<T, Stop>, done: impl Fn(T) -> bool) -> Answer {
 
 impl World {
     fn boot() -> World {
-        let model = S::boot_sized(UNTYPED_BITS, CNODE_BITS).unwrap();
+        World::boot_with(UNTYPED_BITS)
+    }
+
+    fn boot_with(untyped_bits: u8) -> World {
+        let model = S::boot_sized(untyped_bits, CNODE_BITS).unwrap();
         let mem = Memory::new(Phys::new(BASE).unwrap(), JUNK);
         let (kernel, root) = K::boot(
             mem,
@@ -212,7 +257,7 @@ impl World {
                 root_slot_bits: SLOT_COUNT_BITS,
                 untyped_header: Phys::new(UNTYPED_HEADER).unwrap(),
                 untyped_base: Phys::new(BASE).unwrap(),
-                untyped_bits: UNTYPED_BITS,
+                untyped_bits,
             },
         )
         .unwrap();
@@ -237,6 +282,8 @@ impl World {
             old_headers: HashSet::new(),
             seen: Seen::default(),
             history: Vec::new(),
+            untyped_bits,
+            index_of: HashMap::new(),
         };
         w.compare("boot");
         w
@@ -263,6 +310,81 @@ impl World {
             SlotAt::in_cnode(self.kernel.mem(), cnode, u32::from(r.index) + 1)
                 .unwrap()
                 .unwrap()
+        }
+    }
+
+    /// The first free entry in the user's half of a table.
+    fn free_index(&self, table: ObjId) -> u64 {
+        let h = self.headers[&table.0];
+        (0..256)
+            .find(|i| h.entry(self.kernel.mem(), *i).unwrap() == 0)
+            .unwrap()
+    }
+
+    /// The address space a walk reaches the table from, and the indexes
+    /// on the way down to it, by the model's records.
+    fn path(&self, table: ObjId) -> Option<(ObjId, Vec<u64>)> {
+        let mut indexes = Vec::new();
+        let mut at = table;
+        for _ in 0..5 {
+            if self.model.obj_view(at).ok()?.kind != Some(Kind::PageTable) {
+                return None;
+            }
+            let above = self.model.table_parent(at)?;
+            match self.model.obj_view(above).unwrap().kind {
+                Some(Kind::AddressSpace) => {
+                    indexes.reverse();
+                    return (self.model.table_of(above) == Some(at)).then_some((above, indexes));
+                }
+                Some(Kind::PageTable) => {
+                    indexes.push(self.index_of[&at.0]);
+                    at = above;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// What the kernel is told where the model is told `at`: an
+    /// address, a level, and the index the table will have.
+    fn table_address(&self, space: SlotRef, at: TableAt) -> (u64, u8, u64) {
+        let space = self
+            .model
+            .slot_view(space)
+            .ok()
+            .and_then(|v| v.cap)
+            .filter(|c| c.kind == Kind::AddressSpace)
+            .map(|c| c.obj);
+        let top = space.and_then(|s| self.model.table_of(s));
+        match at {
+            TableAt::Top => (0, 1, 0),
+            TableAt::Lower => match top {
+                Some(t) => {
+                    let i = self.free_index(t);
+                    (i << 39, 2, i)
+                }
+                None => (0, 2, 0),
+            },
+            TableAt::Under(t) => match self.path(t) {
+                Some((s, indexes)) if Some(s) == space => {
+                    let level = indexes.len() as u8 + 1;
+                    if level >= 4 {
+                        // Nothing goes below the last level.
+                        return (0, 5, 0);
+                    }
+                    let i = self.free_index(t);
+                    let vaddr = indexes
+                        .iter()
+                        .chain([&i])
+                        .enumerate()
+                        .fold(0, |v, (n, x)| v | (x << (39 - 9 * n)));
+                    (vaddr, level + 1, i)
+                }
+                // Not a table of this space: an address no table of
+                // the space covers.
+                _ => (top.map_or(0, |t| self.free_index(t) << 39), 3, 0),
+            },
         }
     }
 
@@ -345,6 +467,37 @@ impl World {
                     p == columen_core::Progress::Done
                 }),
             ),
+            Op::MapTable(table, space, at) => {
+                let (vaddr, level, index) = self.table_address(*space, *at);
+                let m = match at {
+                    TableAt::Top => self.model.map_table(*table, *space),
+                    TableAt::Lower => self.model.map_lower_table(*table, *space),
+                    TableAt::Under(t) => self.model.map_table_under(*table, *space, *t),
+                };
+                let k = self
+                    .kernel
+                    .map_table(self.name(*table), self.name(*space), vaddr, level);
+                if m.is_ok() {
+                    let obj = self.model.slot_view(*table).unwrap().cap.unwrap().obj;
+                    self.index_of.insert(obj.0, index);
+                    match level {
+                        1 => self.seen.tops += 1,
+                        4 => self.seen.last_level += 1,
+                        _ => self.seen.lowers += 1,
+                    }
+                }
+                (from_model(m, |()| true), from_kernel(k, |()| true))
+            }
+            Op::UnmapTable(table) => {
+                let m = self.model.unmap_table(*table);
+                if m.is_ok() {
+                    self.seen.taken_out += 1;
+                }
+                (
+                    from_model(m, |()| true),
+                    from_kernel(self.kernel.unmap_table(self.name(*table)), |()| true),
+                )
+            }
             Op::At(root, at) => {
                 let r = *root;
                 let h = self.headers[&r.0];
@@ -614,6 +767,69 @@ impl World {
                         self.seen.set_aside += 1;
                     }
                 }
+                Kind::Frame => {}
+                Kind::AddressSpace => {
+                    assert_eq!(
+                        h.top(mem, KEYS).unwrap(),
+                        self.model.table_of(ObjId(id)).map(|t| self.headers[&t.0]),
+                        "top table: {ctx}"
+                    );
+                }
+                Kind::PageTable => {
+                    let me = ObjId(id);
+                    let place = self.kernel.table_place(h).unwrap();
+                    assert_eq!(
+                        place.map(|(above, _)| above),
+                        self.model.table_parent(me).map(|p| self.headers[&p.0]),
+                        "installed in: {ctx}"
+                    );
+                    assert_eq!(
+                        h.entries(mem).unwrap(),
+                        self.model.table_entries(me).unwrap(),
+                        "entries: {ctx}"
+                    );
+                    let tables = self.model.table_children(me).unwrap();
+                    assert_eq!(h.tables(mem).unwrap(), tables, "tables: {ctx}");
+                    if let Some((above, p)) = place {
+                        if above.kind(mem).unwrap() == ObjectType::PageTable {
+                            assert!((2..=4).contains(&p.level), "level: {ctx}");
+                            assert_eq!(p.index, self.index_of[&id], "index: {ctx}");
+                        } else {
+                            assert_eq!((p.level, p.index), (1, 0), "top: {ctx}");
+                        }
+                    } else if let Some(left) = h.place(mem).unwrap() {
+                        // A record that leads nowhere is a lower
+                        // table's. A top table and its space are cut
+                        // apart at both ends.
+                        assert_ne!(left.level, 1, "a top table's record dangles: {ctx}");
+                        self.seen.cut_loose += 1;
+                    }
+                    if tables > 0 {
+                        self.seen.holding_tables += 1;
+                    }
+                    // The table as the processor reads it, and the
+                    // kernel's page beside it: an entry for each table
+                    // the model has installed here, at the index it
+                    // was put, and zeros everywhere else.
+                    let mut want: HashMap<u64, (u64, u64)> = HashMap::new();
+                    for (other, oh) in &self.headers {
+                        if self.model.obj_view(ObjId(*other)).unwrap().kind == Some(Kind::PageTable)
+                            && self.model.table_parent(ObjId(*other)) == Some(me)
+                        {
+                            let entry = oh.body(mem).unwrap().raw() | 7;
+                            let old = want.insert(self.index_of[other], (entry, oh.at().raw()));
+                            assert!(old.is_none(), "two tables at one index: {ctx}");
+                        }
+                    }
+                    assert_eq!(want.len(), tables as usize, "{ctx}");
+                    for i in 0..columen_core::TABLE_ENTRIES {
+                        assert_eq!(
+                            (h.entry(mem, i).unwrap(), h.below(mem, i).unwrap()),
+                            want.get(&i).copied().unwrap_or((0, 0)),
+                            "entry {i}: {ctx}"
+                        );
+                    }
+                }
                 other => panic!("{other:?} in the world"),
             }
         }
@@ -846,7 +1062,7 @@ fn any_budget(rng: &mut Rng) -> u32 {
 
 fn any_op(w: &World, rng: &mut Rng) -> Op {
     let op = plain_op(w, rng);
-    if !rng.chance(40) {
+    if matches!(op, Op::MapTable(..) | Op::UnmapTable(..)) || !rng.chance(40) {
         return op;
     }
     // The same call by addresses, from the root CNode or another.
@@ -879,12 +1095,83 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         Op::Move(s, d) => AtOp::Move(a(s), a(d)),
         Op::Delete(s, b) => AtOp::Delete(a(s), b),
         Op::Revoke(s, b) => AtOp::Revoke(a(s), b),
-        Op::At(..) => unreachable!(),
+        Op::At(..) | Op::MapTable(..) | Op::UnmapTable(..) => unreachable!(),
     };
     Op::At(root, at)
 }
 
+fn slot_of(w: &World, rng: &mut Rng, kind: Kind) -> SlotRef {
+    if rng.chance(90) {
+        if let Some(r) = rng.pick(&w.slots_where(|c| c.is_some_and(|c| c.kind == kind))) {
+            return r;
+        }
+    }
+    full_slot(w, rng)
+}
+
+/// A call about page tables, for a world that has memory for them.
+fn table_op(w: &World, rng: &mut Rng) -> Op {
+    match rng.below(100) {
+        0..=29 => {
+            let (kind, bits) = match rng.below(12) {
+                0..=5 => (Kind::PageTable, 0),
+                6..=7 => (Kind::AddressSpace, 0),
+                8 => (Kind::Frame, 0),
+                9 => (Kind::Frame, 13),
+                // Sizes these kinds do not have.
+                10 => (Kind::PageTable, 12),
+                _ => (Kind::Frame, 22),
+            };
+            let count = [1, 1, 2, 3][rng.below(4)];
+            Op::Retype {
+                untyped: untyped_slot(w, rng),
+                kind,
+                bits,
+                dsts: (0..count).map(|_| empty_slot(w, rng)).collect(),
+            }
+        }
+        30..=84 => {
+            let at = match rng.below(10) {
+                0..=2 => TableAt::Top,
+                3..=5 => TableAt::Lower,
+                _ => {
+                    let tables: Vec<ObjId> = (0..OBJS as u16)
+                        .map(ObjId)
+                        .filter(|t| w.model.obj_view(*t).unwrap().kind == Some(Kind::PageTable))
+                        .collect();
+                    // Mostly one that is installed, so that tables get
+                    // deep; now and then an object that is no table.
+                    let placed: Vec<ObjId> = tables
+                        .iter()
+                        .copied()
+                        .filter(|t| w.model.table_parent(*t).is_some())
+                        .collect();
+                    let from = if rng.chance(75) && !placed.is_empty() {
+                        &placed
+                    } else {
+                        &tables
+                    };
+                    TableAt::Under(
+                        rng.pick(from)
+                            .filter(|_| !rng.chance(3))
+                            .unwrap_or(S::ROOT_CNODE),
+                    )
+                }
+            };
+            Op::MapTable(
+                slot_of(w, rng, Kind::PageTable),
+                slot_of(w, rng, Kind::AddressSpace),
+                at,
+            )
+        }
+        _ => Op::UnmapTable(slot_of(w, rng, Kind::PageTable)),
+    }
+}
+
 fn plain_op(w: &World, rng: &mut Rng) -> Op {
+    if w.untyped_bits == BIG_BITS && rng.chance(45) {
+        return table_op(w, rng);
+    }
     match rng.below(100) {
         0..=27 => {
             let (kind, bits) = match rng.below(20) {
@@ -896,7 +1183,7 @@ fn plain_op(w: &World, rng: &mut Rng) -> Op {
                 13..=14 => (Kind::Untyped, 12),
                 15..=16 => (Kind::Untyped, 13),
                 17 => (Kind::Untyped, 10),
-                18 => (Kind::Untyped, UNTYPED_BITS),
+                18 => (Kind::Untyped, w.untyped_bits),
                 _ => (Kind::Untyped, 3),
             };
             let count = [1, 1, 1, 2, 2, 3, 0, 9][rng.below(8)];
@@ -1242,4 +1529,194 @@ fn new_cnodes_are_zero_and_a_moved_capability_leaves_zeros() {
     assert_eq!(w.apply(&Op::Move(root(2), root(6))), Ok(true));
     assert!(w.words_are_zero(from.at(), SLOT_WORDS));
     assert!(w.kernel.cap(w.slot_at(root(6))).unwrap().is_some());
+}
+
+/// Page tables, in worlds with memory for them: installed as top
+/// tables and below others down to the last level, taken out, cut
+/// loose by the last capability to them or to what is above them, in
+/// between all the other calls. After every call the table objects'
+/// records agree with the model's, and every entry of every table, with
+/// the kernel's word beside it, is what those records say and nothing
+/// else.
+#[test]
+fn page_tables_go_in_and_come_out_alike_in_both() {
+    const PER_WORLD: u64 = 200;
+    let worlds = steps() / 4 / PER_WORLD;
+    let mut total = Seen::default();
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1);
+        let mut w = World::boot_with(BIG_BITS);
+        for (kind, dsts) in [
+            (Kind::AddressSpace, vec![root(2)]),
+            (Kind::PageTable, vec![root(3), root(4), root(5)]),
+            (Kind::CNode, vec![root(6)]),
+        ] {
+            w.apply(&Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind,
+                bits: 0,
+                dsts,
+            })
+            .unwrap();
+        }
+        let second = w.model.slot_view(root(6)).unwrap().cap.unwrap().obj;
+        w.apply(&Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::PageTable,
+            bits: 0,
+            dsts: (0..3)
+                .map(|index| SlotRef {
+                    cnode: second,
+                    index,
+                })
+                .collect(),
+        })
+        .unwrap();
+        for _ in 0..PER_WORLD {
+            let live = |c: &ObjId| !w.model.obj_view(*c).unwrap().dying;
+            if !w.cnodes().iter().any(live) {
+                break;
+            }
+            let op = any_op(&w, &mut rng);
+            let _ = w.apply(&op);
+        }
+        let s = std::mem::take(&mut w.seen);
+        total.done += s.done;
+        total.tops += s.tops;
+        total.lowers += s.lowers;
+        total.last_level += s.last_level;
+        total.holding_tables += s.holding_tables;
+        total.cut_loose += s.cut_loose;
+        total.taken_out += s.taken_out;
+        total.freed += s.freed;
+        for (name, n) in s.refused {
+            *total.refused.entry(name).or_default() += n;
+        }
+    }
+    println!("{total:?}");
+    assert!(total.tops > 0 && total.lowers > 0, "no table went in");
+    assert!(
+        total.last_level >= 10,
+        "tables rarely reached the last level"
+    );
+    assert!(total.holding_tables > 0 && total.taken_out > 0);
+    assert!(total.cut_loose > 0, "no table outlived the table above it");
+    assert!(total.freed > 0);
+    for name in [
+        "WrongKind",
+        "NoRights",
+        "BadArgument",
+        "AlreadyMapped",
+        "NotMapped",
+        "NotConfigured",
+        "NotEmpty",
+    ] {
+        assert!(
+            total.refused.contains_key(name),
+            "never refused with {name}"
+        );
+    }
+}
+
+/// What the model cannot ask, having no addresses: a table goes in only
+/// at a level that exists, at a user address that is the first of an
+/// entry, and where nothing is. Each refusal leaves the memory as it
+/// was.
+#[test]
+fn a_table_goes_in_only_at_a_free_user_address_that_starts_an_entry() {
+    use columen_abi::Error as E;
+    let mut w = World::boot_with(BIG_BITS);
+    for (kind, dsts) in [
+        (Kind::AddressSpace, vec![root(2)]),
+        (Kind::PageTable, vec![root(3), root(4), root(5)]),
+    ] {
+        w.apply(&Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts,
+        })
+        .unwrap();
+    }
+    let space = w.name(root(2));
+    let refused = |w: &World, table: u16, vaddr: u64, level: u8| {
+        let mut k = w.kernel.clone();
+        let r = k.map_table(w.name(root(table)), space, vaddr, level);
+        assert!(k == w.kernel, "a refused call changed the memory");
+        match r {
+            Err(Stop::Refused(e)) => e,
+            other => panic!("not refused: {other:?}"),
+        }
+    };
+    assert_eq!(refused(&w, 3, 0, 0), E::BadArgument);
+    assert_eq!(refused(&w, 3, 0, 5), E::BadArgument);
+    // The top table has no address.
+    assert_eq!(refused(&w, 3, 1 << 39, 1), E::BadArgument);
+    // Below a top table that is not there.
+    assert_eq!(refused(&w, 3, 0, 2), E::NotConfigured);
+    w.apply(&Op::MapTable(root(3), root(2), TableAt::Top))
+        .unwrap();
+    // In the middle of an entry of the top table; with bits of a page
+    // offset; in the kernel's half; beyond 48 bits.
+    assert_eq!(refused(&w, 4, 1 << 38, 2), E::BadArgument);
+    assert_eq!(refused(&w, 4, (1 << 39) | (1 << 12), 2), E::BadArgument);
+    assert_eq!(refused(&w, 4, 256 << 39, 2), E::BadArgument);
+    assert_eq!(refused(&w, 4, u64::MAX << 47, 2), E::BadArgument);
+    assert_eq!(refused(&w, 4, 1 << 60, 2), E::BadArgument);
+    // Two levels down where there is nothing one level down.
+    assert_eq!(refused(&w, 4, 1 << 39, 3), E::NotConfigured);
+    // The first free entry is entry 0; then it is taken.
+    w.apply(&Op::MapTable(root(4), root(2), TableAt::Lower))
+        .unwrap();
+    assert_eq!(refused(&w, 5, 0, 2), E::AlreadyMapped);
+    // The last entry of the user's half is as good as any.
+    let mut k = w.kernel.clone();
+    k.map_table(w.name(root(5)), space, 255 << 39, 2).unwrap();
+    let top = w.headers[&w.model.slot_view(root(3)).unwrap().cap.unwrap().obj.0];
+    let last = w.headers[&w.model.slot_view(root(5)).unwrap().cap.unwrap().obj.0];
+    assert_eq!(
+        top.entry(k.mem(), 255).unwrap(),
+        last.body(k.mem()).unwrap().raw() | 7
+    );
+    assert_eq!(top.entry(k.mem(), 256).unwrap(), 0);
+
+    // Four levels, in the model and in the kernel; then the table of
+    // the second level goes with its only capability. The two below it
+    // are installed nowhere a walk comes from. The lowest still comes
+    // out of the one above it; that one has nothing to come out of,
+    // and goes in again somewhere else.
+    let obj = |w: &World, index: u16| w.model.slot_view(root(index)).unwrap().cap.unwrap().obj;
+    w.apply(&Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::PageTable,
+        bits: 0,
+        dsts: vec![root(6)],
+    })
+    .unwrap();
+    let (second, third, fourth) = (obj(&w, 4), obj(&w, 5), obj(&w, 6));
+    w.apply(&Op::MapTable(root(5), root(2), TableAt::Under(second)))
+        .unwrap();
+    w.apply(&Op::MapTable(root(6), root(2), TableAt::Under(third)))
+        .unwrap();
+    assert_eq!(w.seen.last_level, 1);
+    let place = |w: &World, t: ObjId| w.kernel.table_place(w.headers[&t.0]).unwrap();
+    assert_eq!(place(&w, fourth).unwrap().1.level, 4);
+    assert_eq!(
+        w.apply(&Op::UnmapTable(root(5))),
+        Err("NotEmpty"),
+        "a table with a table in it came out"
+    );
+    assert_eq!(w.apply(&Op::Delete(root(4), 9)), Ok(true));
+    assert!(place(&w, third).is_none() && place(&w, fourth).is_some());
+    assert_eq!(w.apply(&Op::UnmapTable(root(5))), Err("NotMapped"));
+    assert_eq!(
+        w.apply(&Op::MapTable(root(5), root(2), TableAt::Lower)),
+        Err("NotEmpty")
+    );
+    assert_eq!(w.apply(&Op::UnmapTable(root(6))), Ok(true));
+    assert_eq!(
+        w.apply(&Op::MapTable(root(5), root(2), TableAt::Lower)),
+        Ok(true)
+    );
+    assert_eq!(place(&w, third).unwrap().1.level, 2);
 }

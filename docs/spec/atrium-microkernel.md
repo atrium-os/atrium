@@ -91,8 +91,8 @@ later port.
 |---|---|---|
 | **Untyped** | a power-of-two range of physical memory | the only source of kernel objects (`Retype`) |
 | **Frame** | a power-of-two range of memory, from one 4 KiB page to one large page, 2 MiB (§3.6) | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark that is the kernel's alone to set. `Retype` makes frames from it and refuses every other kind, a smaller piece of device memory included, and the frames are device frames: any other object, and the header of any object (§3.3), would be kernel state written into a device's registers. **The kernel makes one device untyped object per region a device function decodes (per BAR)** at boot, so the root task can hand a driver the owner's capability to exactly its device's memory and the driver makes the frames it wants; nothing needs splitting (design review D-1, review finding K0-1). **Devices that appear after boot are out of version 1**: nothing makes a device untyped object later, so a Thunderbolt or USB4 device whose memory is assigned at run time cannot be driven; a later version gives the bridge window's object a method for it, with headers from a static pool. **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). **A device frame is never sealed and never mapped executable**: its content is whatever the device puts there, so the promise a sealed frame makes (the bytes never change again) cannot be kept for it, and code never runs from it. **Nor is a device frame ever mapped into a DMA domain**, for reading or writing: one device reaching another's registers goes round the second device's driver, and on a bus without access control between the two not even through the IOMMU. Device-to-device transfers, if ever wanted, get a capability of their own. `Seal`, an executable `Map` and a `Map` into a DMA domain of a device frame return `WrongKind` (review of change set 30). In the model: the mark, its inheritance, the one kind `Retype` allows, no zeroing, no seal, no execution, no DMA (`Violation::Device`), and that every mapping of a device frame, and no other, is uncached (§3.6); which ranges the kernel keeps back is a matter of the boot code and is checked there. **Sealed** is a state of a frame, not a type of its own (§3.6) |
-| **AddressSpace** | a page-table root with an ASID/PCID | the tables below the root are `PageTable` objects its owner makes and installs (§3.6); the kernel adds none of its own |
-| **PageTable** | one page of translation tables, for an address space or a DMA domain | made by `Retype`, so zeroed, and paid for by whoever makes it. **Never a frame**: it cannot be mapped, sealed or endorsed, so its holder cannot read or write the translations in it (§3.6; review finding C18-1) |
+| **AddressSpace** | what a thread runs in: a top translation table, when one is installed, and an ASID/PCID | every table, the top one included, is a `PageTable` object its owner makes and installs (§3.6); the kernel adds none of its own |
+| **PageTable** | one translation table, for an address space or a DMA domain: two pages, the table itself and a page of the kernel's that says which table object is installed at each entry (`columen-core` decision C-D4) | made by `Retype`, so zeroed, and paid for by whoever makes it. **Never a frame**: it cannot be mapped, sealed or endorsed, so its holder cannot read or write the translations in it (§3.6; review finding C18-1) |
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode, priority | no kernel stack |
 | **SchedContext** | a CPU budget, period and core | a thread runs only while it has one with time in it. `Retype` makes it **empty**: budget zero, no core. Only `SchedControl.Configure` puts time in one. If `Retype` made time, every cell that holds memory could give itself any share of any core, at any period, and starve the cells with guaranteed budgets (found while modelling threads, change set 39; the same question as C4-1 and C14-1, asked of processor time) |
 | **Endpoint** | a rendezvous point for synchronous messages | holds no messages, only queues of waiting threads |
@@ -592,11 +592,18 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
 - **An executable mapping also names the ticket or bound grant that allowed it**
   (§3.5), and that capability names the mapping; moving either keeps the two tied.
 - **Translation tables are objects, and the kernel never makes one on its own.**
-  The root table is part of the `AddressSpace` or `DMADomain` object. Every table
-  below it is a `PageTable` object, one page, that the owner of the address space
-  makes with `Retype` (so it starts as zeros, which is an empty table in every
+  Every table, the top one included, is a `PageTable` object that the owner of the
+  address space makes with `Retype` (so it starts as zeros, which is an empty table in every
   format we use) and installs with `AddressSpace.MapTable` or `DMADomain.MapTable`
-  at an address and a level. `Map` never allocates: where the table for an address
+  at an address and a level: level 1 is the top table, which has no address, and a
+  table of level n + 1 goes into the entry for the address in the table of level n
+  that a walk from the space reaches. The address must be a user address and the
+  first one that entry covers (`BadArgument` otherwise), and the entry must be
+  empty (`AlreadyMapped`). An address space with no top table has no
+  translations; nothing runs in it. (Earlier text made the root table part of the
+  `AddressSpace` object. The model never did, since change set 25, and
+  `columen-core` follows the model: one kind of table, one set of rules for every
+  level.) `Map` never allocates: where the table for an address
   is missing it returns `NotConfigured`, and the caller installs one and calls
   again. The rules:
   - **A table is not memory to its holder.** No operation maps a `PageTable`, and a

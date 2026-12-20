@@ -120,6 +120,25 @@ pub(crate) mod header {
     /// The last member.
     pub(crate) const TAIL: u64 = KIND_C;
 
+    /// Address space or DMA domain: the header of its top table, and
+    /// that table's birth stamp.
+    pub(crate) const TOP: u64 = KIND_A;
+    pub(crate) const TOP_BORN: u64 = KIND_B;
+
+    /// Page table: where it is installed. The header of what is above
+    /// it (a table, an address space or a DMA domain), its own level
+    /// (1 for a top table; 0 while it is installed nowhere) and the
+    /// index of its entry in the table above.
+    pub(crate) const PLACE: u64 = KIND_A;
+    pub(crate) const LEVEL: Field = Field::new(52, 3);
+    pub(crate) const INDEX: Field = Field::new(55, 9);
+    /// The birth stamp of what is above it.
+    pub(crate) const ABOVE_BORN: u64 = KIND_B;
+    /// Mappings entered in it, and tables installed in it.
+    pub(crate) const TABLE_COUNTS: u64 = KIND_C;
+    pub(crate) const ENTRIES: Field = Field::new(0, 32);
+    pub(crate) const TABLES: Field = Field::new(32, 32);
+
     pub(crate) const CHECK: u64 = 7;
 
     const _: () = assert!(ADDRESS.end() <= 52 && KIND.end() == 64 && SEALED.end() <= 64);
@@ -129,6 +148,8 @@ pub(crate) mod header {
             && REVOKES.end() == 64
             && HEAD.end() == 64
             && SCAN.end() == 18
+            && INDEX.end() == 64
+            && TABLES.end() == 64
     );
 }
 
