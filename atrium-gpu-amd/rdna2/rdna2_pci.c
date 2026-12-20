@@ -13,8 +13,8 @@
  * NBIO's indirect register pair against a register BAR5 also reaches, and
  * reports the pre-driver state of the PSP, SMU, MMHUB and GC. By default it
  * writes nothing but the MM_INDEX window and the PCIE_INDEX2 pointer, and it
- * never enables bus mastering; hw.atrium_rdna2.psp=1 adds the PSP's KM ring
- * and LOAD_TOC (rdna2_psp.c).
+ * never enables bus mastering; hw.atrium_rdna2.psp=1..4 brings up the PSP's
+ * KM ring, TMR, microcode and RLC autoload (rdna2_psp.c).
  */
 #include "rdna2.h"
 
@@ -45,6 +45,8 @@
 #define GC103_CP_ME_CNTL	0x0f56	/* segment 0 */
 #define GC103_CP_MEC_CNTL	0x0f55	/* segment 0 */
 #define GC103_RLC_CNTL		0x4c00	/* segment 1 */
+#define GC103_CP_STAT		0x0f40	/* segment 0 */
+#define GC103_RLC_BOOTLOAD_STATUS 0x4e8d /* segment 1; bit 31 complete */
 
 static MALLOC_DEFINE(M_RDNA2, "atrium_rdna2", "atrium RDNA2 driver");
 
@@ -226,13 +228,13 @@ rdna2_report(struct rdna2_softc *sc, const char *name,
 		    (uintmax_t)byte, v);
 }
 
-/* What the platform left running, before this driver changes anything. */
+/* Engine state: what the platform left running, or what the PSP started. */
 static void
-rdna2_report_state(struct rdna2_softc *sc)
+rdna2_report_state(struct rdna2_softc *sc, const char *when)
 {
 	struct rdna2_ip_info *ip = &sc->ip;
 
-	device_printf(sc->dev, "pre-driver state:\n");
+	device_printf(sc->dev, "%s state:\n", when);
 	rdna2_report(sc, "PSP C2PMSG_64 (ring)", &ip->mp0, 0, MP0_C2PMSG_64);
 	rdna2_report(sc, "PSP C2PMSG_81 (sOS alive)", &ip->mp0, 0,
 	    MP0_C2PMSG_81);
@@ -254,6 +256,9 @@ rdna2_report_state(struct rdna2_softc *sc)
 	rdna2_report(sc, "GC CP_ME_CNTL", &ip->gc, 0, GC103_CP_ME_CNTL);
 	rdna2_report(sc, "GC CP_MEC_CNTL", &ip->gc, 0, GC103_CP_MEC_CNTL);
 	rdna2_report(sc, "GC RLC_CNTL", &ip->gc, 1, GC103_RLC_CNTL);
+	rdna2_report(sc, "GC CP_STAT", &ip->gc, 0, GC103_CP_STAT);
+	rdna2_report(sc, "GC RLC_RLCS_BOOTLOAD_STATUS", &ip->gc, 1,
+	    GC103_RLC_BOOTLOAD_STATUS);
 }
 
 static int
@@ -307,20 +312,26 @@ rdna2_attach(device_t dev)
 	rdna2_indirect_init(sc);
 	device_printf(dev, "indirect pair %s\n",
 	    sc->indirect_ok ? "self-checked" : "not available");
-	rdna2_report_state(sc);
+	rdna2_report_state(sc, "pre-driver");
 
 	/*
-	 * Stage 1 (kenv hw.atrium_rdna2.psp=1): KM ring on the platform PSP
-	 * and LOAD_TOC. Off by default; detach destroys the ring again.
+	 * Stage 1 (kenv hw.atrium_rdna2.psp=N): 1 KM ring on the platform PSP
+	 * and LOAD_TOC, 2 adds SETUP_TMR, 3 every GFX/SDMA image, 4 RLC
+	 * autoload. Off by default; detach destroys the TMR and ring again.
 	 */
 	{
 		int psp = 0, err;
 
 		TUNABLE_INT_FETCH("hw.atrium_rdna2.psp", &psp);
 		if (psp) {
-			err = rdna2_psp_start(sc);
-			device_printf(dev, "stage 1 PSP: %s (%d)\n",
-			    err == 0 ? "ring up, TOC loaded" : "failed", err);
+			err = rdna2_psp_start(sc, psp);
+			device_printf(dev, "stage 1 PSP level %d: %s (%d)\n",
+			    psp, err == 0 ? "done" : "failed", err);
+			if (err == 0 && psp >= 4) {
+				/* RLC autoload runs on its own; give it 100 ms. */
+				pause("rdna2rl", hz / 10);
+				rdna2_report_state(sc, "post-autoload");
+			}
 		} else {
 			device_printf(dev, "stage 1 skeleton attached; no "
 			    "engine started\n");

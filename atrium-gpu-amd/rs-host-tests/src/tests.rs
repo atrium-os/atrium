@@ -1078,3 +1078,20 @@ fn gfx1036_discovery_from_silicon() {
     assert_eq!(psp, Some((13, 0, 5)));
     assert_eq!(dcn, Some((3, 1, 5)));
 }
+
+#[test]
+fn gfx10_plan_types_and_regions() {
+    let mut out = [IpImage::default(); GFX10_MAX_IMAGES];
+    // MEC: the jump table (last 16 of 64 bytes) is not part of the image.
+    let mec = fw_file(1, 0, &[38, 12, 4], 64);
+    assert_eq!(gfx10_plan(Gfx10File::Mec, &mec, &mut out), Ok(1));
+    assert_eq!(out[0], IpImage { fw_type: 4, region: Region { offset: 44, size: 48 } });
+    // CE keeps its whole array, jump table included (amdgpu's default case).
+    assert_eq!(gfx10_plan(Gfx10File::Ce, &mec, &mut out), Ok(1));
+    assert_eq!(out[0], IpImage { fw_type: 3, region: Region { offset: 44, size: 64 } });
+    let sdma = fw_file(1, 0, &[52, 9, 8, 8], 64);
+    assert_eq!(gfx10_plan(Gfx10File::Sdma0, &sdma, &mut out), Ok(1));
+    assert_eq!(out[0].fw_type, 9);
+    // A v2 (RDNA4) CP file is refused for a GC 10.3 plan.
+    assert!(matches!(gfx10_plan(Gfx10File::Pfp, &fw_file(2, 0, &[0; 7], 8), &mut out), Err(FwError::UnknownVersion { .. })));
+}

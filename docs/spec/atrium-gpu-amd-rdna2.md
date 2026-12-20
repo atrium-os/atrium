@@ -177,7 +177,32 @@ detach, attach, detach in one guest gave the same result both times, so the
 PSP takes a fresh ring after ours is destroyed.
 Log: [psp-toc.txt](../igpu-runs/igpu-20261220T181715Z/psp-toc.txt).
 
-Next: `SETUP_TMR` (10 MiB in the carve-out, 1 MiB aligned, kept clear of
-the discovery table at the top), then `LOAD_TA`/ASD if the APU needs it, then
-`LOAD_IP_FW` for RLC, CP (CE/PFP/ME/MEC with MEC jump table) and SDMA, and
-RLC autoload.
+### Microcode loaded, RLC running (2026-12-20)
+
+`hw.atrium_rdna2.psp` is now a level: 1 ring + `LOAD_TOC`, 2 adds
+`SETUP_TMR`, 3 adds every GFX/SDMA image through `LOAD_IP_FW`, 4 adds
+`AUTOLOAD_RLC`. Detach sends `DESTROY_TMR`, then destroys the ring.
+
+- **TMR**: 10 MiB at carve-out +128 MiB (MC `0xF4_0800_0000`), with the
+  system PA beside it (`virt_phy_addr`), PA taken from MMHUB
+  `FB_OFFSET` (carve-out at PA `0xFE000_0000`). Status 0, and
+  `DESTROY_TMR` status 0; level 2 repeats cleanly in one guest.
+- **Images**: `fw::gfx10_plan` (Rust, host-tested) turns each file named
+  by IP version (`sdma_5_2_6`, `gc_10_3_6_{ce,pfp,me,mec,mec2,rlc}`)
+  into `(psp_gfx_fw_type, region)` in amdgpu's order: SDMA0, CE, PFP, ME,
+  MEC (jump table cut off, as with autoload), MEC2, then from the RLC file
+  SRM_CNTL, GPM_MEM, SRM_MEM, IRAM, DRAM_BOOT and RLC_G last. All 12 got
+  status 0.
+- **Autoload**: `AUTOLOAD_RLC` status 0. Before: `RLC_CNTL` 0,
+  `RLC_RLCS_BOOTLOAD_STATUS` 0. 100 ms after: `RLC_CNTL` 1, bootload
+  status `0xc0000001` (bit 31, complete). `CP_ME_CNTL`/`CP_MEC_CNTL` stay
+  halted: un-halting them is the driver's job (stage 3).
+- **Repeat**: a second level-4 attach in the same guest loads all 12 images
+  again, but `AUTOLOAD_RLC` answers `0xffff000d` with RLC already running;
+  the failure path destroys TMR and ring cleanly. So a second bring-up
+  needs a GFX reset (SMU mode-2) first.
+
+Log: [psp-load-fw.txt](../igpu-runs/igpu-20261220T184015Z/psp-load-fw.txt).
+
+Next: SMU mode-2 reset on detach (and before bring-up when RLC is already
+running), so the cycle repeats; then stage 2, GMC (GART, VMID 0) and IH.

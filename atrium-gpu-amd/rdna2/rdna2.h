@@ -37,6 +37,15 @@ int	atrium_rdna2_discovery_parse(const uint8_t *bin, size_t len,
 	    struct rdna2_ip_info *out);			/* Rust, rdna2_rs.rs */
 int	atrium_rdna2_psp_toc(const uint8_t *bin, size_t len, uint32_t *off,
 	    uint32_t *size);				/* Rust, rdna2_rs.rs */
+/* Same layout as rs/fw.rs IpImage. */
+struct rdna2_ip_image {
+	uint32_t	fw_type;	/* psp_gfx_fw_type */
+	uint32_t	offset;		/* in the file */
+	uint32_t	size;
+};
+#define RDNA2_GFX10_MAX_IMAGES	6
+int	atrium_rdna2_gfx10_plan(uint32_t kind, const uint8_t *bin, size_t len,
+	    struct rdna2_ip_image *out, size_t max);	/* Rust, rdna2_rs.rs */
 
 struct rdna2_softc {
 	device_t		dev;
@@ -51,12 +60,14 @@ struct rdna2_softc {
 	struct resource		*vram;		/* BAR0, the carve-out window */
 	int			vram_rid;
 	uint64_t		fb_mc;		/* MC address of carve-out byte 0 */
+	uint64_t		fb_pa;		/* its system physical address */
 	bool			psp_ring;	/* our KM ring exists on the PSP */
 	uint32_t		psp_fence;
 	uint32_t		tmr_size;	/* from LOAD_TOC */
+	bool			tmr_set;	/* SETUP_TMR accepted */
 };
 
-int	rdna2_psp_start(struct rdna2_softc *sc);	/* rdna2_psp.c */
+int	rdna2_psp_start(struct rdna2_softc *sc, int level);	/* rdna2_psp.c */
 void	rdna2_psp_stop(struct rdna2_softc *sc);
 
 static inline uint32_t

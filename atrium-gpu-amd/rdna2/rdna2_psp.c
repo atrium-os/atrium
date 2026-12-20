@@ -43,6 +43,7 @@
 /* MMHUB 2.3/2.4, segment 1: the carve-out's place in the MC space. */
 #define MMHUB23_FB_LOCATION_BASE	0x08ec
 #define MMHUB23_FB_BASE_MASK		0x00ffffffu	/* 16 MiB units */
+#define MMHUB23_FB_OFFSET		0x08d7	/* carve-out system PA >> 24 */
 
 /* Carve-out layout (bytes from its start, inside BAR0). */
 #define PSP_BUF_OFF		(64u << 20)	/* firmware image staging */
@@ -53,6 +54,9 @@
 #define PSP_CMD_SIZE		0x1000u
 #define PSP_FENCE_OFF		(PSP_CMD_OFF + PSP_CMD_SIZE)
 #define PSP_LAYOUT_END		(PSP_FENCE_OFF + 0x1000u)
+/* The TMR: 1 MiB aligned, well below the discovery table at the top. */
+#define PSP_TMR_OFF		(128u << 20)
+#define PSP_TMR_MAX		(64u << 20)
 
 /* struct psp_gfx_cmd_resp (psp_gfx_if.h): 1 KiB, response at 864. */
 #define GFX_CMD_BUF_VERSION	1
@@ -64,7 +68,12 @@
 #define GFX_CMD_OFF_RESP	864
 #define GFX_RESP_OFF_STATUS	0
 #define GFX_RESP_OFF_TMR_SIZE	16
+#define GFX_CMD_ID_SETUP_TMR	0x05
+#define GFX_CMD_ID_LOAD_IP_FW	0x06
+#define GFX_CMD_ID_DESTROY_TMR	0x07
 #define GFX_CMD_ID_LOAD_TOC	0x20
+#define GFX_CMD_ID_AUTOLOAD_RLC	0x21
+#define TMR_VIRT_PHY_ADDR	(1u << 1)	/* setup_tmr bitfield */
 /* struct psp_gfx_rb_frame: 64 bytes. */
 #define RB_FRAME_LEN		64
 #define RB_OFF_CMD_LO		0
@@ -249,12 +258,158 @@ psp_load_toc(struct rdna2_softc *sc)
 	return (status != 0 ? EIO : 0);
 }
 
+/* SETUP_TMR: the PSP's trusted region, at PSP_TMR_OFF in the carve-out. */
+static int
+psp_setup_tmr(struct rdna2_softc *sc)
+{
+	uint32_t size, status, args[6];
+	uint64_t mc, pa;
+	int err;
+
+	size = roundup2(sc->tmr_size, 1u << 20);
+	if (size == 0 || size > PSP_TMR_MAX ||
+	    PSP_TMR_OFF + (uint64_t)size > ((uint64_t)sc->vram_mib << 20) -
+	    (1u << 20)) {
+		device_printf(sc->dev, "psp: TMR size %#x does not fit\n",
+		    sc->tmr_size);
+		return (EINVAL);
+	}
+	mc = sc->fb_mc + PSP_TMR_OFF;
+	pa = sc->fb_pa + PSP_TMR_OFF;
+	args[0] = (uint32_t)mc;
+	args[1] = (uint32_t)(mc >> 32);
+	args[2] = size;
+	args[3] = TMR_VIRT_PHY_ADDR;
+	args[4] = (uint32_t)pa;
+	args[5] = (uint32_t)(pa >> 32);
+	err = psp_cmd(sc, GFX_CMD_ID_SETUP_TMR, args, 6, &status);
+	device_printf(sc->dev, "psp: SETUP_TMR %u MiB at MC %#jx (PA %#jx): "
+	    "%s, status %#x\n", size >> 20, (uintmax_t)mc, (uintmax_t)pa,
+	    err == 0 ? "done" : "failed", status);
+	if (err == 0 && status == 0)
+		sc->tmr_set = true;
+	return (err != 0 ? err : (status != 0 ? EIO : 0));
+}
+
+static int
+psp_destroy_tmr(struct rdna2_softc *sc)
+{
+	uint32_t status;
+	int err;
+
+	err = psp_cmd(sc, GFX_CMD_ID_DESTROY_TMR, NULL, 0, &status);
+	device_printf(sc->dev, "psp: DESTROY_TMR: %s, status %#x\n",
+	    err == 0 ? "done" : "failed", status);
+	sc->tmr_set = false;
+	return (err != 0 ? err : (status != 0 ? EIO : 0));
+}
+
+/* LOAD_IP_FW of one image already copied to PSP_BUF_OFF. */
+static int
+psp_load_ip_fw(struct rdna2_softc *sc, uint32_t fw_type, uint32_t size,
+    uint32_t *status)
+{
+	uint64_t mc = sc->fb_mc + PSP_BUF_OFF;
+	uint32_t args[4];
+
+	args[0] = (uint32_t)mc;
+	args[1] = (uint32_t)(mc >> 32);
+	args[2] = size;
+	args[3] = fw_type;
+	return (psp_cmd(sc, GFX_CMD_ID_LOAD_IP_FW, args, 4, status));
+}
+
 /*
- * Bring the PSP to "KM ring up, TOC loaded". Refuses, before any write, a
- * part whose PSP, MMHUB or NBIF version this file has no layout for.
+ * Every GC 10.3 and SDMA image through LOAD_IP_FW, in amdgpu's order. Files
+ * are named by IP version from discovery, never by chip name.
+ */
+static int
+psp_load_gfx10(struct rdna2_softc *sc)
+{
+	static const struct {
+		uint32_t	kind;	/* atrium_rdna2_gfx10_plan kind */
+		const char	*part;	/* gc_<v>_<part>.bin, or NULL: SDMA */
+	} files[] = {
+		{ 0, NULL }, { 1, "ce" }, { 2, "pfp" }, { 3, "me" },
+		{ 4, "mec" }, { 5, "mec2" }, { 6, "rlc" },
+	};
+	struct rdna2_ip_image img[RDNA2_GFX10_MAX_IMAGES];
+	const struct firmware *fw;
+	char name[64];
+	uint32_t status;
+	u_int f;
+	int n, i, err = 0, loaded = 0;
+
+	for (f = 0; f < nitems(files) && err == 0; f++) {
+		if (files[f].part == NULL)
+			snprintf(name, sizeof(name), "amdgpu/sdma_%u_%u_%u.bin",
+			    sc->ip.sdma0.major, sc->ip.sdma0.minor,
+			    sc->ip.sdma0.rev);
+		else
+			snprintf(name, sizeof(name), "amdgpu/gc_%u_%u_%u_%s.bin",
+			    sc->ip.gc.major, sc->ip.gc.minor, sc->ip.gc.rev,
+			    files[f].part);
+		fw = firmware_get_flags(name, FIRMWARE_GET_NOWARN);
+		if (fw == NULL) {
+			device_printf(sc->dev, "psp: no /boot/firmware/%s\n",
+			    name);
+			return (ENOENT);
+		}
+		n = atrium_rdna2_gfx10_plan(files[f].kind, fw->data,
+		    fw->datasize, img, nitems(img));
+		if (n <= 0) {
+			device_printf(sc->dev, "psp: %s refused (%d)\n", name, n);
+			firmware_put(fw, FIRMWARE_UNLOAD);
+			return (EINVAL);
+		}
+		for (i = 0; i < n; i++) {
+			if (img[i].size > PSP_BUF_SIZE) {
+				err = EFBIG;
+				break;
+			}
+			bus_set_region_4(sc->vram, PSP_BUF_OFF, 0,
+			    PSP_BUF_SIZE / 4);
+			bus_write_region_1(sc->vram, PSP_BUF_OFF,
+			    (const uint8_t *)fw->data + img[i].offset,
+			    img[i].size);
+			psp_hdp_flush(sc);
+			err = psp_load_ip_fw(sc, img[i].fw_type, img[i].size,
+			    &status);
+			device_printf(sc->dev, "psp: LOAD_IP_FW %s type %u, %u "
+			    "bytes: %s, status %#x\n", name, img[i].fw_type,
+			    img[i].size, err == 0 ? "done" : "failed", status);
+			if (err == 0 && status != 0)
+				err = EIO;
+			if (err != 0)
+				break;
+			loaded++;
+		}
+		firmware_put(fw, FIRMWARE_UNLOAD);
+	}
+	device_printf(sc->dev, "psp: %d images loaded%s\n", loaded,
+	    err == 0 ? "" : " before a failure");
+	return (err);
+}
+
+static int
+psp_autoload_rlc(struct rdna2_softc *sc)
+{
+	uint32_t status;
+	int err;
+
+	err = psp_cmd(sc, GFX_CMD_ID_AUTOLOAD_RLC, NULL, 0, &status);
+	device_printf(sc->dev, "psp: AUTOLOAD_RLC: %s, status %#x\n",
+	    err == 0 ? "done" : "failed", status);
+	return (err != 0 ? err : (status != 0 ? EIO : 0));
+}
+
+/*
+ * Bring the PSP to "KM ring up, TOC loaded", then, by `level`: 2 adds
+ * SETUP_TMR, 3 every GFX/SDMA image, 4 RLC autoload. Refuses, before any
+ * write, a part whose PSP, MMHUB or NBIF version this file has no layout for.
  */
 int
-rdna2_psp_start(struct rdna2_softc *sc)
+rdna2_psp_start(struct rdna2_softc *sc, int level)
 {
 	struct rdna2_ip_info *ip = &sc->ip;
 	bus_size_t lim = rman_get_size(sc->regs);
@@ -301,8 +456,11 @@ rdna2_psp_start(struct rdna2_softc *sc)
 		return (ENXIO);
 	}
 	sc->fb_mc = (uint64_t)fb << 24;
-	device_printf(sc->dev, "psp: carve-out at MC %#jx, buffers at +%#x\n",
-	    (uintmax_t)sc->fb_mc, PSP_BUF_OFF);
+	sc->fb_pa = (uint64_t)(rdna2_rreg(sc, ((bus_size_t)ip->mmhub.base[1] +
+	    MMHUB23_FB_OFFSET) * 4) & MMHUB23_FB_BASE_MASK) << 24;
+	device_printf(sc->dev, "psp: carve-out at MC %#jx (PA %#jx), buffers "
+	    "at +%#x\n", (uintmax_t)sc->fb_mc, (uintmax_t)sc->fb_pa,
+	    PSP_BUF_OFF);
 
 	/* A ring a previous driver left behind would refuse ours. */
 	(void)psp_ring_destroy(sc);
@@ -313,6 +471,12 @@ rdna2_psp_start(struct rdna2_softc *sc)
 	}
 	sc->psp_ring = true;
 	err = psp_load_toc(sc);
+	if (err == 0 && level >= 2)
+		err = psp_setup_tmr(sc);
+	if (err == 0 && level >= 3)
+		err = psp_load_gfx10(sc);
+	if (err == 0 && level >= 4)
+		err = psp_autoload_rlc(sc);
 	if (err != 0)
 		rdna2_psp_stop(sc);
 	return (err);
@@ -322,6 +486,8 @@ rdna2_psp_start(struct rdna2_softc *sc)
 void
 rdna2_psp_stop(struct rdna2_softc *sc)
 {
+	if (sc->psp_ring && sc->tmr_set)
+		(void)psp_destroy_tmr(sc);
 	if (sc->psp_ring) {
 		(void)psp_ring_destroy(sc);
 		sc->psp_ring = false;

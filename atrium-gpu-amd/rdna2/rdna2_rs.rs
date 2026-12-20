@@ -64,3 +64,45 @@ pub unsafe extern "C" fn atrium_rdna2_psp_toc(
         Err(_) => -2,
     }
 }
+
+/// The `LOAD_IP_FW` images of one GC 10.3 firmware file (`kind`: 0 SDMA0,
+/// 1 CE, 2 PFP, 3 ME, 4 MEC, 5 MEC2, 6 RLC) into `out[..max]`. Returns the
+/// count, or a negative code if the file or the kind is refused.
+///
+/// # Safety
+/// `bin` points to `len` readable bytes and `out` to `max` writable
+/// `struct rdna2_ip_image`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atrium_rdna2_gfx10_plan(
+    kind: u32,
+    bin: *const u8,
+    len: usize,
+    out: *mut fw::IpImage,
+    max: usize,
+) -> i32 {
+    use fw::Gfx10File as F;
+    if bin.is_null() || out.is_null() || max < fw::GFX10_MAX_IMAGES {
+        return -1;
+    }
+    let k = match kind {
+        0 => F::Sdma0,
+        1 => F::Ce,
+        2 => F::Pfp,
+        3 => F::Me,
+        4 => F::Mec,
+        5 => F::Mec2,
+        6 => F::Rlc,
+        _ => return -3,
+    };
+    // SAFETY: per the contract above (max >= GFX10_MAX_IMAGES checked).
+    let (b, o) = unsafe {
+        (
+            core::slice::from_raw_parts(bin, len),
+            &mut *(out as *mut [fw::IpImage; fw::GFX10_MAX_IMAGES]),
+        )
+    };
+    match fw::gfx10_plan(k, b, o) {
+        Ok(n) => n as i32,
+        Err(_) => -2,
+    }
+}

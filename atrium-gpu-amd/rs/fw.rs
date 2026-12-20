@@ -53,6 +53,7 @@ fn le32(b: &[u8], off: usize) -> Result<u32, FwError> {
 }
 
 /// A byte range inside a firmware file, checked to lie within it.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {
     pub offset: u32,
@@ -522,4 +523,74 @@ fn need_header(common: &CommonHeader, len: usize) -> Result<(), FwError> {
         return Err(FwError::Truncated);
     }
     Ok(())
+}
+
+/// One image the PSP loads with `LOAD_IP_FW`: its `psp_gfx_fw_type` and where
+/// it sits in the file. C layout: `struct rdna2_ip_image` (rdna2/rdna2.h).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IpImage {
+    pub fw_type: u32,
+    pub region: Region,
+}
+
+/// Which RDNA2 (GC 10.3) firmware file a plan is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gfx10File {
+    Sdma0,
+    Ce,
+    Pfp,
+    Me,
+    Mec,
+    Mec2,
+    Rlc,
+}
+
+/// Most images one GC 10.3 file yields (the RLC file: three lists, IRAM,
+/// DRAM, RLC_G).
+pub const GFX10_MAX_IMAGES: usize = 6;
+
+/// The `LOAD_IP_FW` images of one GC 10.3 file, in the order amdgpu loads
+/// them (amdgpu_ucode.h `AMDGPU_UCODE_ID` order), for a PSP with RLC
+/// autoload: the MEC jump tables are not loaded separately and the MEC image
+/// stops where its jump table starts. Empty regions are left out. Returns how
+/// many of `out` were filled.
+pub fn gfx10_plan(kind: Gfx10File, file: &[u8], out: &mut [IpImage; GFX10_MAX_IMAGES]) -> Result<usize, FwError> {
+    // psp_gfx_if.h `enum psp_gfx_fw_type`.
+    const CP_ME: u32 = 1;
+    const CP_PFP: u32 = 2;
+    const CP_CE: u32 = 3;
+    const CP_MEC: u32 = 4;
+    const RLC_G: u32 = 8;
+    const SDMA0: u32 = 9;
+    const RLC_GPM_MEM: u32 = 20;
+    const RLC_SRM_MEM: u32 = 21;
+    const RLC_SRM_CNTL: u32 = 22;
+    const RLC_IRAM: u32 = 26;
+    const RLC_DRAM_BOOT: u32 = 48;
+
+    let mut n = 0;
+    let mut push = |fw_type: u32, region: Region| {
+        if region.size != 0 && n < GFX10_MAX_IMAGES {
+            out[n] = IpImage { fw_type, region };
+            n += 1;
+        }
+    };
+    match kind {
+        Gfx10File::Sdma0 => push(SDMA0, SdmaV1Fw::parse(file)?.ucode),
+        Gfx10File::Ce => push(CP_CE, GfxV1Fw::parse(file)?.ucode),
+        Gfx10File::Pfp => push(CP_PFP, GfxV1Fw::parse(file)?.ucode),
+        Gfx10File::Me => push(CP_ME, GfxV1Fw::parse(file)?.ucode),
+        Gfx10File::Mec | Gfx10File::Mec2 => push(CP_MEC, GfxV1Fw::parse(file)?.ucode_without_jt()?),
+        Gfx10File::Rlc => {
+            let r = RlcFw::parse(file)?;
+            push(RLC_SRM_CNTL, r.srl_cntl);
+            push(RLC_GPM_MEM, r.srl_gpm);
+            push(RLC_SRM_MEM, r.srl_srm);
+            push(RLC_IRAM, r.iram);
+            push(RLC_DRAM_BOOT, r.dram);
+            push(RLC_G, r.rlc_g);
+        }
+    }
+    Ok(n)
 }

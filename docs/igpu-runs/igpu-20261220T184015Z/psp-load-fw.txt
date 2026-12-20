@@ -1,0 +1,104 @@
+atrium_gpu_amd_rdna20: <Atrium AMD RDNA2 GPU (gfx1036)> port 0xc000-0xc0ff mem 0x200000000000-0x20000fffffff,0x200010000000-0x2000101fffff,0xc0000000-0xc007ffff at device 5.0 on pci0
+atrium_gpu_amd_rdna20: 2048 MiB VRAM carve-out, 30 IP instances
+atrium_gpu_amd_rdna20:   GC      10.3.6 (3 segments, base0 0x1260)
+atrium_gpu_amd_rdna20:   PSP     13.0.5 (5 segments, base0 0x16000)
+atrium_gpu_amd_rdna20:   SMU     13.0.5 (5 segments, base0 0x16000)
+atrium_gpu_amd_rdna20:   SDMA    5.2.6 (3 segments, base0 0x1260)
+atrium_gpu_amd_rdna20:   MMHUB   2.4.1 (3 segments, base0 0x13200)
+atrium_gpu_amd_rdna20:   OSSSYS  5.2.1 (2 segments, base0 0x10a0)
+atrium_gpu_amd_rdna20:   NBIF    7.3.0 (6 segments, base0 0)
+atrium_gpu_amd_rdna20:   DCN     3.1.5 (5 segments, base0 0x12)
+atrium_gpu_amd_rdna20: indirect pair self-checked
+atrium_gpu_amd_rdna20: pre-driver state:
+atrium_gpu_amd_rdna20:   PSP C2PMSG_64 (ring)       @ 0x0058200 = 0x80030000
+atrium_gpu_amd_rdna20:   PSP C2PMSG_81 (sOS alive)  @ 0x0058244 = 0x00337490
+atrium_gpu_amd_rdna20:   SMU C2PMSG_33 (resp)       @ 0x3b10984 = 0x00000001
+atrium_gpu_amd_rdna20:   MMHUB FB_LOCATION_BASE     @ 0x006a3b0 = 0x0000f400
+atrium_gpu_amd_rdna20:   MMHUB FB_LOCATION_TOP      @ 0x006a3b4 = 0x0000f47f
+atrium_gpu_amd_rdna20:   GC GB_ADDR_CONFIG          @ 0x00098f8 = 0x00000042
+atrium_gpu_amd_rdna20:   GC CP_ME_CNTL              @ 0x00086d8 = 0x15000000
+atrium_gpu_amd_rdna20:   GC CP_MEC_CNTL             @ 0x00086d4 = 0x50000000
+atrium_gpu_amd_rdna20:   GC RLC_CNTL                @ 0x003b000 = 0000000000
+atrium_gpu_amd_rdna20:   GC CP_STAT                 @ 0x0008680 = 0000000000
+atrium_gpu_amd_rdna20:   GC RLC_RLCS_BOOTLOAD_STATUS @ 0x003ba34 = 0000000000
+atrium_gpu_amd_rdna20: psp: carve-out at MC 0xf400000000 (PA 0xfe0000000), buffers at +0x4000000
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: psp: KM ring at MC 0xf404100000 created (C2PMSG_64 0x80020000)
+atrium_gpu_amd_rdna20: psp: LOAD_TOC (amdgpu/psp_13_0_5_toc.bin, 1536 bytes): done, status 0, TMR size 0xa00000 (10240 KiB)
+atrium_gpu_amd_rdna20: psp: SETUP_TMR 10 MiB at MC 0xf408000000 (PA 0xfe8000000): done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/sdma_5_2_6.bin type 9, 33792 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_ce.bin type 3, 263040 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_pfp.bin type 2, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_me.bin type 1, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 22, 592 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 20, 1536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 21, 17536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 26, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 48, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 8, 25088 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: 12 images loaded
+atrium_gpu_amd_rdna20: psp: AUTOLOAD_RLC: done, status 0
+atrium_gpu_amd_rdna20: stage 1 PSP level 4: done (0)
+atrium_gpu_amd_rdna20: post-autoload state:
+atrium_gpu_amd_rdna20:   PSP C2PMSG_64 (ring)       @ 0x0058200 = 0x80020000
+atrium_gpu_amd_rdna20:   PSP C2PMSG_81 (sOS alive)  @ 0x0058244 = 0x0033edcc
+atrium_gpu_amd_rdna20:   SMU C2PMSG_33 (resp)       @ 0x3b10984 = 0x00000001
+atrium_gpu_amd_rdna20:   MMHUB FB_LOCATION_BASE     @ 0x006a3b0 = 0x0000f400
+atrium_gpu_amd_rdna20:   MMHUB FB_LOCATION_TOP      @ 0x006a3b4 = 0x0000f47f
+atrium_gpu_amd_rdna20:   GC GB_ADDR_CONFIG          @ 0x00098f8 = 0x00000042
+atrium_gpu_amd_rdna20:   GC CP_ME_CNTL              @ 0x00086d8 = 0x15000000
+atrium_gpu_amd_rdna20:   GC CP_MEC_CNTL             @ 0x00086d4 = 0x50000000
+atrium_gpu_amd_rdna20:   GC RLC_CNTL                @ 0x003b000 = 0x00000001
+atrium_gpu_amd_rdna20:   GC CP_STAT                 @ 0x0008680 = 0000000000
+atrium_gpu_amd_rdna20:   GC RLC_RLCS_BOOTLOAD_STATUS @ 0x003ba34 = 0xc0000001
+atrium_gpu_amd_rdna20: psp: DESTROY_TMR: done, status 0
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: detached
+atrium_gpu_amd_rdna20: <Atrium AMD RDNA2 GPU (gfx1036)> port 0xc000-0xc0ff mem 0x200000000000-0x20000fffffff,0x200010000000-0x2000101fffff,0xc0000000-0xc007ffff at device 5.0 on pci0
+atrium_gpu_amd_rdna20: 2048 MiB VRAM carve-out, 30 IP instances
+atrium_gpu_amd_rdna20:   GC      10.3.6 (3 segments, base0 0x1260)
+atrium_gpu_amd_rdna20:   PSP     13.0.5 (5 segments, base0 0x16000)
+atrium_gpu_amd_rdna20:   SMU     13.0.5 (5 segments, base0 0x16000)
+atrium_gpu_amd_rdna20:   SDMA    5.2.6 (3 segments, base0 0x1260)
+atrium_gpu_amd_rdna20:   MMHUB   2.4.1 (3 segments, base0 0x13200)
+atrium_gpu_amd_rdna20:   OSSSYS  5.2.1 (2 segments, base0 0x10a0)
+atrium_gpu_amd_rdna20:   NBIF    7.3.0 (6 segments, base0 0)
+atrium_gpu_amd_rdna20:   DCN     3.1.5 (5 segments, base0 0x12)
+atrium_gpu_amd_rdna20: indirect pair self-checked
+atrium_gpu_amd_rdna20: pre-driver state:
+atrium_gpu_amd_rdna20:   PSP C2PMSG_64 (ring)       @ 0x0058200 = 0x80030000
+atrium_gpu_amd_rdna20:   PSP C2PMSG_81 (sOS alive)  @ 0x0058244 = 0x00340443
+atrium_gpu_amd_rdna20:   SMU C2PMSG_33 (resp)       @ 0x3b10984 = 0x00000001
+atrium_gpu_amd_rdna20:   MMHUB FB_LOCATION_BASE     @ 0x006a3b0 = 0x0000f400
+atrium_gpu_amd_rdna20:   MMHUB FB_LOCATION_TOP      @ 0x006a3b4 = 0x0000f47f
+atrium_gpu_amd_rdna20:   GC GB_ADDR_CONFIG          @ 0x00098f8 = 0x00000042
+atrium_gpu_amd_rdna20:   GC CP_ME_CNTL              @ 0x00086d8 = 0x15000000
+atrium_gpu_amd_rdna20:   GC CP_MEC_CNTL             @ 0x00086d4 = 0x50000000
+atrium_gpu_amd_rdna20:   GC RLC_CNTL                @ 0x003b000 = 0x00000001
+atrium_gpu_amd_rdna20:   GC CP_STAT                 @ 0x0008680 = 0000000000
+atrium_gpu_amd_rdna20:   GC RLC_RLCS_BOOTLOAD_STATUS @ 0x003ba34 = 0xc0000001
+atrium_gpu_amd_rdna20: psp: carve-out at MC 0xf400000000 (PA 0xfe0000000), buffers at +0x4000000
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: psp: KM ring at MC 0xf404100000 created (C2PMSG_64 0x80020000)
+atrium_gpu_amd_rdna20: psp: LOAD_TOC (amdgpu/psp_13_0_5_toc.bin, 1536 bytes): done, status 0, TMR size 0xa00000 (10240 KiB)
+atrium_gpu_amd_rdna20: psp: SETUP_TMR 10 MiB at MC 0xf408000000 (PA 0xfe8000000): done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/sdma_5_2_6.bin type 9, 33792 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_ce.bin type 3, 263040 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_pfp.bin type 2, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_me.bin type 1, 263168 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 22, 592 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 20, 1536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 21, 17536 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 26, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 48, 66048 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_rlc.bin type 8, 25088 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: 12 images loaded
+atrium_gpu_amd_rdna20: psp: AUTOLOAD_RLC: done, status 0xffff000d
+atrium_gpu_amd_rdna20: psp: DESTROY_TMR: done, status 0
+atrium_gpu_amd_rdna20: psp: rings destroyed (C2PMSG_64 0x80030000)
+atrium_gpu_amd_rdna20: stage 1 PSP level 4: failed (5)
+atrium_gpu_amd_rdna20: detached
