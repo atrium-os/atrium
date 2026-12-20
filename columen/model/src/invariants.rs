@@ -65,6 +65,11 @@ pub enum Violation {
     Overlap(ObjId, ObjId),
     /// A CNode's destruction cursor is wrong.
     Scan(ObjId),
+    /// Something other than an untyped object or a frame is marked as
+    /// device memory, the mark differs from that of the untyped object it
+    /// was made from, or a device frame is sealed, run or said to be
+    /// zeroed.
+    Device(ObjId),
     /// A page table and the space it is installed in do not name each
     /// other, a table's count differs from the mappings recorded as its
     /// entries, or something that is not a table has a count.
@@ -702,8 +707,17 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if o.kind.is_some_and(Kind::is_control) && o.parent.is_some() {
                 return Err(Violation::ControlObject(id));
             }
-            if o.kind.is_some_and(|k| k != Kind::Untyped) && !o.zeroed {
+            if o.kind.is_some_and(|k| k != Kind::Untyped) && !o.zeroed && !o.device {
                 return Err(Violation::NotZeroed(id));
+            }
+            if let Some(kind) = o.kind {
+                let from = o.parent.and_then(|p| self.objs.get(usize::from(p.0)));
+                let inherited = from.is_none_or(|p| p.device == o.device);
+                let plain = !o.sealed && o.executors == 0 && !o.zeroed;
+                let fits = matches!(kind, Kind::Untyped) || (kind == Kind::Frame && plain);
+                if !inherited || (o.device && !fits) {
+                    return Err(Violation::Device(id));
+                }
             }
             self.check_table(id, o)?;
             let count = |access: Access, dma: bool| {

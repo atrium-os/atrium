@@ -602,3 +602,42 @@ Join list now: items 1 to 5 and 9 done within the stated simplifications. Open: 
 (C16-1, rights on the CNode capability of a two-step slot address), 7 (C15-1, device
 untyped memory), 8 (C18-4), preemption inside a revoke, addresses and table levels.
 
+
+## From the review of change set 29 (45af018..81a7fff), 2026-12-20
+
+Report by message. No High. Points for `columen-core`, where threads and per-core
+state first exist (none of it is in a model yet):
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C29-1 | med | a core may still have a destroyed space's root loaded (CR3, TTBR0) | **decided** for `columen-core`: a Thread holds a capability to its address space, as in seL4, so the space of a thread that can run is never freed; the record covers the cores that only remember it |
+| C29-2 | med | an address-space identifier (PCID, ASID) reused before every core answered tags old entries as the new space's | **decided**: the identifier returns to the pool only when the space is let go |
+| C29-3 | med | the IOMMU's context entry points at the DMA domain's root | **decided**: the entry is cleared in the locked step, the domain is held until the IOMMU has answered |
+| C29-4 | med | deleting a thread that runs on another core, or whose floating-point state is still loaded there | **open**, `columen-core`: thread deletion waits for that core's answer like an unmap |
+| C29-5 | low | per-core timer and interrupt paths refer to SchedContexts | **open**, `columen-core`: they take the lock before touching one |
+
+## Change set 30 (81a7fff..), 2026-12-20: device memory; item 7 of the join list (C15-1)
+
+The capability model now has device memory as the spec (§3.2) describes it:
+
+- `Obj.device`; `State::boot_with_device` gives the root task a second, device
+  untyped object. `Retype` from device memory makes only smaller device untyped
+  objects and frames (`WrongKind` otherwise); the children carry the mark; a device
+  frame is not zeroed.
+- New, and **my decision, for the reviewer to weigh**: a device frame is never
+  sealed and never mapped executable (`BadArgument`). The device changes its content,
+  so a seal would promise what the kernel cannot keep, and an endorsement of it would
+  let a device choose the code.
+- Invariant `Violation::Device`: the mark is on untyped objects and frames only,
+  equals the parent's mark, and a device frame is unsealed, not zeroed, with no
+  executable mapping. The exhaustive test has a device world and step rules.
+- Test `device_memory_becomes_frames_and_nothing_else`. Four planted faults (any
+  kind from device memory; mark not inherited; seal allowed; execution allowed) are
+  each found by that test and by the enumeration.
+
+Not done: device memory in `tests/random.rs` and in the joined model (a device frame
+there is still an ordinary frame attached for DMA); which ranges the kernel keeps
+back, which only boot code can show.
+
+Join list now: open 6 (C16-1), 8 (C18-4), preemption inside a revoke, addresses and
+table levels.

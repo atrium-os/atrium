@@ -348,6 +348,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::BadArgument);
         }
         let uo = *self.obj(ucap.obj)?;
+        // Device memory becomes frames and smaller pieces of device
+        // memory. Anything else would have the kernel keep its own state
+        // in a device's registers.
+        if uo.device && !matches!(kind, Kind::Untyped | Kind::Frame) {
+            return Err(Error::WrongKind);
+        }
         let bits = match kind.fixed_bits() {
             // A frame is any power of two from one page up: one frame, one
             // seal and one ticket for a whole program segment (review
@@ -394,7 +400,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let end = start.checked_add(total).ok_or(Error::Internal)?;
         // All of it is zeroed in this call, so one call makes at most one
-        // large page's worth of objects.
+        // large page's worth of objects. (Device frames are not zeroed;
+        // the bound is kept for them all the same.)
         if kind != Kind::Untyped && total > 1u64 << MAX_FRAME_BITS {
             return Err(Error::BadArgument);
         }
@@ -442,8 +449,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 caps: 1,
                 born,
                 // The kernel zeroes every object it makes, here. An
-                // untyped object is only a range to make objects from.
-                zeroed: kind != Kind::Untyped,
+                // untyped object is only a range to make objects from,
+                // and the kernel does not write to a device's memory.
+                zeroed: kind != Kind::Untyped && !uo.device,
+                device: uo.device,
                 ..Obj::FREE
             };
             let slot = self.slot_mut(*d)?;

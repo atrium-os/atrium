@@ -122,7 +122,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 *counter = counter.checked_add(1).ok_or(Error::Internal)?;
             }
             Access::Exec => {
-                if dma {
+                // Nor is a device's memory run: what it holds is not
+                // the kernel's or any verifier's to vouch for.
+                if dma || fo.device {
                     return Err(Error::BadArgument);
                 }
                 self.check_grant(
@@ -333,7 +335,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` (needs the write
-    /// right), `MappingConflict`.
+    /// right), `BadArgument` (a device frame), `MappingConflict`.
     pub fn seal(&mut self, frame: SlotRef) -> Result<(), Error> {
         let cap = self.cap(frame)?.ok_or(Error::EmptySlot)?;
         if cap.kind != Kind::Frame {
@@ -346,6 +348,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::NoRights);
         }
         let o = self.obj_mut(cap.obj)?;
+        // A device changes its own memory: "never written again" cannot
+        // be promised for it.
+        if o.device {
+            return Err(Error::BadArgument);
+        }
         if o.sealed {
             return Ok(());
         }

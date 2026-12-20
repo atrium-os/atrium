@@ -903,3 +903,100 @@ fn a_table_of_a_destroyed_space_is_emptied_before_it_is_used_again() {
     ok(s.store(root(FRAME)));
     s.check().unwrap();
 }
+
+/// Review finding C15-1. Device memory is marked at boot and the mark is
+/// inherited. Only frames and smaller pieces of device memory are made
+/// from it: any other object there would be the kernel keeping its own
+/// state in a device's registers. A device frame is mapped for data and
+/// for a device, and is never sealed or run.
+#[test]
+fn device_memory_becomes_frames_and_nothing_else() {
+    const DEV_FRAME: u16 = 7;
+    const DEV_CHILD: u16 = 8;
+    let mut s = S::boot_with_device(20, 16).unwrap();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let dev = S::device_untyped_slot();
+    s.check().unwrap();
+    assert!(s.is_device(obj_of(&s, dev)));
+    assert!(!s.is_device(obj_of(&s, u)));
+    ok(s.retype(u, Kind::AddressSpace, 0, &[root(SPACE)]));
+    ok(s.retype(u, Kind::PageTable, 0, &[root(TABLES[0])]));
+    ok(s.map_table(root(TABLES[0]), root(SPACE)));
+    ok(s.make_dma_domain(u, S::iommu_control_slot(), root(DEVICE)));
+    ok(s.retype(u, Kind::PageTable, 0, &[root(11)]));
+    ok(s.map_table(root(11), root(DEVICE)));
+    ok(s.bind_grant(S::exec_grant_slot(), root(SPACE), root(GRANT)));
+
+    let before = s.clone();
+    for kind in [
+        Kind::CNode,
+        Kind::Endpoint,
+        Kind::Notification,
+        Kind::AddressSpace,
+        Kind::PageTable,
+        Kind::ExecGrant,
+        Kind::IommuControl,
+        Kind::DmaDomain,
+    ] {
+        assert_eq!(
+            s.retype(dev, kind, 0, &[root(DEV_FRAME)]),
+            Err(Error::WrongKind),
+            "{kind:?}"
+        );
+    }
+    assert_eq!(
+        s.make_dma_domain(dev, S::iommu_control_slot(), root(DEV_FRAME)),
+        Err(Error::WrongKind)
+    );
+    assert!(s == before);
+
+    // A frame straight from it, and one from a smaller piece of it.
+    ok(s.retype(dev, Kind::Frame, 0, &[root(DEV_FRAME)]));
+    ok(s.retype(dev, Kind::Untyped, 13, &[root(DEV_CHILD)]));
+    ok(s.retype(root(DEV_CHILD), Kind::Frame, 0, &[root(9)]));
+    assert_eq!(
+        s.retype(root(DEV_CHILD), Kind::Endpoint, 0, &[root(10)]),
+        Err(Error::WrongKind)
+    );
+    for slot in [DEV_FRAME, DEV_CHILD, 9] {
+        assert!(s.is_device(obj_of(&s, root(slot))), "slot {slot}");
+    }
+    // Ordinary memory stays ordinary.
+    ok(s.retype(u, Kind::Frame, 0, &[root(FRAME)]));
+    assert!(!s.is_device(obj_of(&s, root(FRAME))));
+    s.check().unwrap();
+
+    // The driver maps its registers, read and write, and may let a
+    // device reach them.
+    ok(s.map(root(DEV_FRAME), root(SPACE), Access::Write, None));
+    ok(s.store(root(DEV_FRAME)));
+    ok(s.map(root(9), root(DEVICE), Access::Write, None));
+    ok(s.unmap(root(DEV_FRAME)));
+    s.check().unwrap();
+    // Never sealed, so never endorsed; and not run through a bound
+    // grant either, which an unsealed frame of ordinary memory can be.
+    let before = s.clone();
+    assert_eq!(s.seal(root(DEV_FRAME)), Err(Error::BadArgument));
+    assert_eq!(
+        s.endorse(root(DEV_FRAME), S::exec_grant_slot(), root(10)),
+        Err(Error::NotSealed)
+    );
+    assert_eq!(
+        s.map(
+            root(DEV_FRAME),
+            root(SPACE),
+            Access::Exec,
+            Some(root(GRANT))
+        ),
+        Err(Error::BadArgument)
+    );
+    assert!(s == before);
+    ok(s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(GRANT))));
+
+    // Taking the device back takes everything made from it.
+    assert_eq!(s.revoke(dev, BIG), Ok(Progress::Done));
+    for slot in [DEV_FRAME, DEV_CHILD, 9] {
+        assert_eq!(s.cap(root(slot)), Ok(None));
+    }
+    s.check().unwrap();
+}

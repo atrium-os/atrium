@@ -183,6 +183,7 @@ fn step_rules<const O: usize, const C: usize>(
 ) -> Result<(), &'static str> {
     let held = |s: &State<O, C>, r: SlotRef| s.cap(r).ok().flatten();
     let owner = Rights::WRITE.union(Rights::REVOKE);
+    let device = |s: &State<O, C>, r: SlotRef| held(s, r).is_some_and(|c| s.is_device(c.obj));
     let owns = |r: SlotRef| held(before, r).is_some_and(|c| c.rights.contains(owner));
     let has =
         |r: SlotRef, rights: Rights| held(before, r).is_some_and(|c| c.rights.contains(rights));
@@ -203,6 +204,24 @@ fn step_rules<const O: usize, const C: usize>(
         }
         Op::Retype(u, ..) | Op::RetypeTwo(u, ..) | Op::MakeDomain(u, ..) if !owns(u) => {
             return Err("an object made by someone who does not own the memory");
+        }
+        // Device memory becomes device frames and smaller device memory.
+        Op::Retype(u, _, _, dst) | Op::RetypeTwo(u, dst, _) | Op::MakeDomain(u, _, dst)
+            if device(before, u) =>
+        {
+            let made = held(after, dst);
+            if !made.is_some_and(|c| {
+                matches!(c.kind, Kind::Frame | Kind::Untyped) && after.is_device(c.obj)
+            }) {
+                return Err("something made from device memory that is not device memory");
+            }
+        }
+        Op::Retype(_, _, _, dst) if held(after, dst).is_some_and(|c| after.is_device(c.obj)) => {
+            return Err("device memory made from memory that is not a device's");
+        }
+        Op::Seal(f) if device(before, f) => return Err("a device frame sealed"),
+        Op::Map(f, _, Access::Exec, _) if device(before, f) => {
+            return Err("a device frame mapped executable");
         }
         Op::MakeDomain(_, c, _)
             if !held(before, c).is_some_and(|c| {
@@ -605,6 +624,17 @@ fn worlds() -> Vec<(&'static str, W)> {
     s.retype(u, Kind::AddressSpace, 0, &[at(0, 3)]).unwrap();
     s.retype(u, Kind::PageTable, 0, &[TABLE]).unwrap();
     out.push(("a table that is out", s));
+
+    // Device memory with a frame made from it, an address space and a
+    // grant bound to that space: what a driver cell holds.
+    let dev = W::device_untyped_slot();
+    let mut s = W::boot_with_device(15, 14).unwrap();
+    s.retype(dev, Kind::Frame, 0, &[at(0, 2)]).unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[at(0, 3)]).unwrap();
+    s.retype(u, Kind::PageTable, 0, &[at(0, 5)]).unwrap();
+    s.map_table(at(0, 5), at(0, 3)).unwrap();
+    s.bind_grant(grant, at(0, 3), at(0, 4)).unwrap();
+    out.push(("device memory", s));
 
     // A second CNode with capabilities in it, and a revoke of the boot
     // untyped stopped after one step.

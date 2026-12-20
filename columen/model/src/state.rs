@@ -399,6 +399,11 @@ pub(crate) struct Obj {
     pub(crate) version: u64,
     pub(crate) sealed_version: u64,
     pub(crate) exec_version: u64,
+    /// Untyped and frame only: device memory. Set by the kernel at boot
+    /// on the untyped objects that cover devices, and inherited by all
+    /// that is made from them, which is frames and smaller untyped
+    /// objects and nothing else (review finding C15-1).
+    pub(crate) device: bool,
     /// Ghost: the object's memory was zeroed when the object was made.
     /// Untyped memory is not zeroed, what is made from it is; so nothing
     /// a previous user of the memory left can be read through a new
@@ -436,6 +441,7 @@ impl Obj {
         version: 0,
         sealed_version: 0,
         exec_version: 0,
+        device: false,
         zeroed: false,
     };
 }
@@ -599,6 +605,49 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             cnode: Self::ROOT_CNODE,
             index: u16::try_from(CN.saturating_sub(2)).unwrap_or(u16::MAX),
         }
+    }
+
+    /// The slot of the root CNode where [`State::boot_with_device`] puts
+    /// the capability to the device untyped object: its last slot but two.
+    pub fn device_untyped_slot() -> SlotRef {
+        SlotRef {
+            cnode: Self::ROOT_CNODE,
+            index: u16::try_from(CN.saturating_sub(3)).unwrap_or(u16::MAX),
+        }
+    }
+
+    /// Like [`State::boot_full`], and the root task also receives one
+    /// untyped object of `2^device_bits` units that covers device memory.
+    /// Which memory is a device's is decided here, at boot, and nowhere
+    /// else; the ranges the kernel drives itself are in no untyped object
+    /// at all.
+    ///
+    /// # Errors
+    /// `BadArgument` as for `boot_full`, or if the tables have fewer than
+    /// five objects or slots, or `device_bits` is out of range.
+    pub fn boot_with_device(untyped_bits: u8, device_bits: u8) -> Result<Self, Error> {
+        if OBJS < 5 || CN < 5 || !(MIN_UNTYPED_BITS..=MAX_UNTYPED_BITS).contains(&device_bits) {
+            return Err(Error::BadArgument);
+        }
+        let mut s = Self::boot_full(untyped_bits)?;
+        let id = u16::try_from(OBJS.saturating_sub(3)).map_err(|_| Error::BadArgument)?;
+        *s.obj_mut(ObjId(id))? = Obj {
+            kind: Some(Kind::Untyped),
+            base: 1u64 << 51,
+            bits: device_bits,
+            caps: 1,
+            device: true,
+            ..Obj::FREE
+        };
+        s.slot_mut(Self::device_untyped_slot())?.cap = Some(Cap {
+            obj: ObjId(id),
+            kind: Kind::Untyped,
+            rights: Rights::ALL,
+            badge: 0,
+            bound: None,
+            ticket: None,
+        });
+        Ok(s)
     }
 
     /// Like [`State::boot`], and the root task also receives the control
@@ -783,6 +832,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     pub fn recorded_mapping(&self, r: SlotRef) -> Option<(Mapping, ObjId)> {
         let s = self.slot(r).ok()?;
         Some((s.mapping?, s.cap?.obj))
+    }
+
+    /// Whether the object is device memory: an untyped object that covers
+    /// a device, or a frame made from one.
+    pub fn is_device(&self, id: ObjId) -> bool {
+        self.objs
+            .get(usize::from(id.0))
+            .is_some_and(|o| o.kind.is_some() && o.device)
     }
 
     /// Whether the object is a sealed frame.
