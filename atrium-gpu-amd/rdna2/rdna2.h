@@ -90,7 +90,7 @@ struct rdna2_softc {
 	volatile u_int		ih_irqs;
 	bool			busmaster;
 	/* The stage 3 CP check (rdna2_cp.c). */
-	void			*cp_page[4];	/* ring, data, EOP, MQD */
+	void			*cp_page[6];	/* ring, data, EOP, MQD, code, out */
 	bool			cp_on;
 };
 

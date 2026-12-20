@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * rdna2_cp.c — the first work on the RDNA2 iGPU's command processor, as the
- * stage 3 check (docs/spec/atrium-gpu-amd-rdna2.md): one MEC compute queue
+ * stage 3-4 checks (docs/spec/atrium-gpu-amd-rdna2.md): one MEC compute queue
  * set up by registers the way amdgpu sets up its KIQ (gfx_v10_0.c, MIT),
  * in GART pages, running three WRITE_DATA packets:
  *
@@ -13,6 +13,9 @@
  *                                  (hw.atrium_rdna2.cp_fault=0, the
  *                                  control) both land; after a fault the
  *                                  queue drops them.
+ *
+ * In the control run, level 3 adds a RELEASE_MEM fence that raises CP_EOP
+ * through IH, and level 4 a shader dispatch ahead of it (cs_store_ids).
  *
  * The legacy gfx ring (CP_RB0) is not used: with PSP-loaded firmware its
  * PFP idles and never takes a CP_RB0_WPTR write (spec §5, stage 3).
@@ -40,6 +43,47 @@
 #define TIME_STAMP_INT_ENABLE	0x04000000
 #define CP_FENCE		0x100		/* in the data page */
 #define CP_FENCE_SEQ		0x00001234
+
+/*
+ * Stage 4's dispatch: one group of 64 wave32 threads, each storing
+ * 0x600d0000 + its id to out[id]. User SGPRs s[0:1] = out; v0 = thread id.
+ * Hand-assembled for gfx1036, encodings checked with llvm-mc -mcpu=gfx1036:
+ *   v_lshlrev_b32 v1, 2, v0
+ *   v_add_nc_u32 v2, 0x600d0000, v0
+ *   global_store_dword v1, v2, s[0:1]
+ *   s_waitcnt_vscnt null, 0x0
+ *   s_endpgm
+ */
+static const uint32_t cs_store_ids[] = {
+	0x34020082, 0x4a0400ff, 0x600d0000, 0xdc708000, 0x00000201,
+	0xbbfd0000, 0xbf810000,
+};
+#define CS_THREADS		64
+#define CS_OUT_BASE		0x600d0000
+#define CP_CODE_GART		0x00104000ull	/* 256-byte aligned */
+#define CP_OUT_GART		0x00105000ull
+
+#define PACKET3_SET_SH_REG	0x76
+#define SET_SH_REG_START	0x2c00		/* absolute dword offset */
+#define PACKET3_DISPATCH_DIRECT	0x15
+#define PACKET3_SHADER_COMPUTE	(1u << 1)
+/* gc_10_3_0_offset.h, segment 0. */
+#define COMPUTE_START_X		0x1ba4
+#define COMPUTE_NUM_THREAD_X	0x1ba7
+#define COMPUTE_PGM_LO		0x1bac
+#define COMPUTE_PGM_RSRC1	0x1bb2
+#define COMPUTE_PGM_RSRC2	0x1bb3
+#define COMPUTE_RESOURCE_LIMITS	0x1bb5
+#define COMPUTE_STATIC_THREAD_MGMT_SE0 0x1bb6
+#define COMPUTE_TMPRING_SIZE	0x1bb8
+#define COMPUTE_PGM_RSRC3	0x1bc8
+#define COMPUTE_USER_DATA_0	0x1be0
+/* COMPUTE_PGM_RSRC1: VGPRS 0 (8 in wave32), FLOAT_MODE 0xc0, MEM_ORDERED. */
+#define CS_RSRC1		((0xc0u << 12) | 0x40000000u)
+#define CS_RSRC2		(2u << 1)	/* USER_SGPR 2, TIDIG X only */
+/* COMPUTE_DISPATCH_INITIATOR: SHADER_EN, FORCE_START_AT_000, ORDER_MODE,
+ * CS_W32_EN. */
+#define CS_INITIATOR		(0x1u | 0x4u | 0x40u | 0x8000u)
 #define WRITE_DATA_DST_MEM	(5u << 8)
 #define WR_CONFIRM		(1u << 20)
 
@@ -111,6 +155,47 @@ emit_write(uint32_t *ring, u_int *w, uint64_t addr, uint32_t v)
 #define CP_MQD_GART		0x00103000ull
 #define CP_WPTR_POLL		0x900		/* in the data page */
 
+/* SET_SH_REG of n consecutive registers from GC segment-0 offset reg. */
+static void
+emit_sh(struct rdna2_softc *sc, uint32_t *ring, u_int *w, uint32_t reg,
+    const uint32_t *v, u_int n)
+{
+	u_int i;
+
+	ring[(*w)++] = PACKET3(PACKET3_SET_SH_REG, n);
+	ring[(*w)++] = sc->ip.gc.base[0] + reg - SET_SH_REG_START;
+	for (i = 0; i < n; i++)
+		ring[(*w)++] = v[i];
+}
+
+/* The stage 4 dispatch (cs_store_ids over CP_OUT_GART). */
+static void
+emit_dispatch(struct rdna2_softc *sc, uint32_t *ring, u_int *w)
+{
+	const uint32_t pgm[2] = { (uint32_t)(CP_CODE_GART >> 8),
+	    (uint32_t)(CP_CODE_GART >> 40) };
+	const uint32_t rsrc[2] = { CS_RSRC1, CS_RSRC2 };
+	const uint32_t zero1[1] = { 0 }, all2[2] = { ~0u, ~0u };
+	const uint32_t start[6] = { 0, 0, 0, CS_THREADS, 1, 1 };
+	const uint32_t ud[2] = { (uint32_t)CP_OUT_GART,
+	    (uint32_t)(CP_OUT_GART >> 32) };
+
+	emit_sh(sc, ring, w, COMPUTE_PGM_LO, pgm, 2);
+	emit_sh(sc, ring, w, COMPUTE_PGM_RSRC1, rsrc, 2);
+	emit_sh(sc, ring, w, COMPUTE_PGM_RSRC3, zero1, 1);
+	emit_sh(sc, ring, w, COMPUTE_RESOURCE_LIMITS, zero1, 1);
+	emit_sh(sc, ring, w, COMPUTE_STATIC_THREAD_MGMT_SE0, all2, 2);
+	emit_sh(sc, ring, w, COMPUTE_TMPRING_SIZE, zero1, 1);
+	emit_sh(sc, ring, w, COMPUTE_START_X, start, 6);
+	emit_sh(sc, ring, w, COMPUTE_USER_DATA_0, ud, 2);
+	ring[(*w)++] = PACKET3(PACKET3_DISPATCH_DIRECT, 3) |
+	    PACKET3_SHADER_COMPUTE;
+	ring[(*w)++] = 1;
+	ring[(*w)++] = 1;
+	ring[(*w)++] = 1;
+	ring[(*w)++] = CS_INITIATOR;
+}
+
 static void
 grbm_select(struct rdna2_softc *sc, u_int me, u_int pipe, u_int queue)
 {
@@ -149,7 +234,7 @@ alloc_page(struct rdna2_softc *sc, u_int i, uint64_t gart)
 int
 rdna2_cp_test(struct rdna2_softc *sc, int level)
 {
-	volatile uint32_t *data;
+	volatile uint32_t *data, *out;
 	uint32_t *ring, v;
 	bus_size_t g1;
 	uint64_t page;
@@ -164,8 +249,14 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	if ((err = alloc_page(sc, 0, CP_RING_GART)) != 0 ||
 	    (err = alloc_page(sc, 1, CP_DATA_GART)) != 0 ||
 	    (err = alloc_page(sc, 2, CP_EOP_GART)) != 0 ||
-	    (err = alloc_page(sc, 3, CP_MQD_GART)) != 0)
+	    (err = alloc_page(sc, 3, CP_MQD_GART)) != 0 ||
+	    (err = alloc_page(sc, 4, CP_CODE_GART)) != 0 ||
+	    (err = alloc_page(sc, 5, CP_OUT_GART)) != 0)
 		return (err);
+	memcpy(sc->cp_page[4], cs_store_ids, sizeof(cs_store_ids));
+	out = sc->cp_page[5];
+	for (i = 0; i < CS_THREADS; i++)
+		out[i] = 0xffffffff;
 	ring = sc->cp_page[0];
 	data = sc->cp_page[1];
 	data[0] = 0xffffffff;
@@ -190,6 +281,9 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	 * Stage 4 (level 3, control run only): a fence, as
 	 * gfx_v10_0_ring_emit_fence writes it, that also raises CP_EOP.
 	 */
+	/* Stage 4 (level 4, control run only): the dispatch, then the fence. */
+	if (level >= 4 && !fault)
+		emit_dispatch(sc, ring, &w);
 	if (level >= 3 && !fault) {
 		ring[w++] = PACKET3(PACKET3_RELEASE_MEM, 6);
 		ring[w++] = RELEASE_MEM_GCR | CACHE_FLUSH_AND_INV_TS_EVENT |
@@ -300,6 +394,24 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 		    sc->msi ? "MSI" : "polled");
 		fence_ok = data[CP_FENCE / 4] == CP_FENCE_SEQ &&
 		    sc->ih_eops != eops0 && (!sc->msi || sc->ih_irqs != irqs0);
+	}
+	if (level >= 4 && !fault) {
+		u_int good = 0, first_bad = CS_THREADS;
+
+		for (i = 0; i < CS_THREADS; i++) {
+			if (out[i] == CS_OUT_BASE + (uint32_t)i)
+				good++;
+			else if (first_bad == CS_THREADS)
+				first_bad = i;
+		}
+		device_printf(sc->dev, "mec: dispatch: %u of %u threads stored "
+		    "their id; out[0] %#x out[63] %#x", good, CS_THREADS,
+		    out[0], out[CS_THREADS - 1]);
+		if (first_bad != CS_THREADS)
+			printf(", first wrong out[%u] = %#x", first_bad,
+			    out[first_bad]);
+		printf("\n");
+		fence_ok = fence_ok && good == CS_THREADS;
 	}
 	mec_report(sc, "after submit");
 	device_printf(sc->dev, "mec: WRITE_DATA results: %#x %#x %#x (want "

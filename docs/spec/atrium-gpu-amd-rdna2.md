@@ -280,6 +280,27 @@ each followed by a mode-2 reset, and all six passed. In the fault runs the
 UTCL2 entry is now taken by the handler.
 Log: [fence-msi.txt](../igpu-runs/igpu-20261220T192552Z/fence-msi.txt).
 
-Next: the first dispatch of a hand-assembled gfx1036 compute shader on
-this queue (`SET_SH_REG` for `COMPUTE_PGM_*`/`COMPUTE_NUM_THREAD_*`, then
-`DISPATCH_DIRECT`), which completes stage 4.
+### Stage 4: the first shader dispatch (2026-12-20)
+
+`gmc=4` puts a dispatch ahead of the fence in the control run. The shader
+is five instructions, hand-assembled for gfx1036 and checked with
+`llvm-mc -mcpu=gfx1036` (`cs_store_ids` in `rdna2_cp.c`). Each thread
+stores `0x600d0000 + id` at `out[id]`, with `out` passed in user SGPRs
+`s[0:1]` and the thread id in `v0`. The ring sets the program address,
+`PGM_RSRC1` (wave32 VGPR granule, `FLOAT_MODE 0xc0`, `MEM_ORDERED`),
+`PGM_RSRC2` (two user SGPRs), `PGM_RSRC3`, `RESOURCE_LIMITS`,
+`STATIC_THREAD_MGMT_SE0/1` (all CUs), `TMPRING_SIZE`, the start and group
+size (64x1x1) and the user data, all by `SET_SH_REG`. Then
+`DISPATCH_DIRECT` 1x1x1 runs with `COMPUTE_SHADER_EN`, `FORCE_START_AT_000`,
+`ORDER_MODE` and `CS_W32_EN`. The `RELEASE_MEM` fence behind it waits for
+the dispatch to finish and writes back GL2. On the iGPU all 64 threads
+stored the right value (the CPU had filled `out` with `0xffffffff`), and
+the fence arrived by MSI-X. Six runs in one guest alternated control and
+fault, each followed by a mode-2 reset, and all six passed.
+Log: [dispatch.txt](../igpu-runs/igpu-20261220T192552Z/dispatch.txt).
+
+Stage 4's "done when" holds: WRITE_DATA and the dispatch result match, and
+the fence is interrupt-driven. The queue is still set up by registers
+rather than through KIQ `MAP_QUEUES`, and it is the only one. Several
+queues, KIQ mapping, and per-process VMIDs come with stage 5, the client
+ABI.

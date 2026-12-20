@@ -1,0 +1,69 @@
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: ih: interrupt 32 (MSI-X or MSI)
+atrium_gpu_amd_rdna20: mec: before: CP_MEC_CNTL 0x50000000 MEC1 ip 0; CPC status 0 busy 0 stalled 0; HQD active 0 rptr 0 wptr 0 PQ_CONTROL 0x308509
+atrium_gpu_amd_rdna20: mec: MEC un-halted, queue active: CP_MEC_CNTL 0 MEC1 ip 0x453; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0 wptr 0 PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: mec: fence 0x1234 (want 0x1234); CP_EOP entries 1, MSIs 1, MSI
+atrium_gpu_amd_rdna20: mec: dispatch: 64 of 64 threads stored their id; out[0] 0x600d0000 out[63] 0x600d003f
+atrium_gpu_amd_rdna20: mec: after submit: CP_MEC_CNTL 0 MEC1 ip 0x455; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0x3d wptr 0x3d PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: mec: WRITE_DATA results: 0xcafe0042 0x600d0003 0x600d0004 (want 0xcafe0042 0x600d0003 0x600d0004); rptr report 0x3d (want 0x3d)
+atrium_gpu_amd_rdna20: CP check (gmc=4): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: ih: interrupt 32 (MSI-X or MSI)
+atrium_gpu_amd_rdna20: mec: before: CP_MEC_CNTL 0x50000000 MEC1 ip 0; CPC status 0 busy 0 stalled 0; HQD active 0 rptr 0 wptr 0 PQ_CONTROL 0x308509
+atrium_gpu_amd_rdna20: mec: MEC un-halted, queue active: CP_MEC_CNTL 0 MEC1 ip 0x453; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0 wptr 0 PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 0 pasid 0; data 0x10000 0x20 0 0 (page 0x10000000)
+atrium_gpu_amd_rdna20: mec: after submit: CP_MEC_CNTL 0 MEC1 ip 0x4a1; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0x14 wptr 0x14 PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: mec: WRITE_DATA results: 0xcafe0042 0xffffffff 0xffffffff (want 0xcafe0042 0x600d0003 0x600d0004); rptr report 0x14 (want 0x14)
+atrium_gpu_amd_rdna20: mec: fault check: GCVM write at 0x10000000 vmid 0; IH 1 entries, last client 0x1b vmid 0 page 0x10000000 (want 0x10000000)
+atrium_gpu_amd_rdna20: CP check (gmc=4): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: ih: interrupt 32 (MSI-X or MSI)
+atrium_gpu_amd_rdna20: mec: before: CP_MEC_CNTL 0x50000000 MEC1 ip 0; CPC status 0 busy 0 stalled 0; HQD active 0 rptr 0 wptr 0 PQ_CONTROL 0x308509
+atrium_gpu_amd_rdna20: mec: MEC un-halted, queue active: CP_MEC_CNTL 0 MEC1 ip 0x453; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0 wptr 0 PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: mec: fence 0x1234 (want 0x1234); CP_EOP entries 1, MSIs 1, MSI
+atrium_gpu_amd_rdna20: mec: dispatch: 64 of 64 threads stored their id; out[0] 0x600d0000 out[63] 0x600d003f
+atrium_gpu_amd_rdna20: mec: after submit: CP_MEC_CNTL 0 MEC1 ip 0x455; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0x3d wptr 0x3d PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: mec: WRITE_DATA results: 0xcafe0042 0x600d0003 0x600d0004 (want 0xcafe0042 0x600d0003 0x600d0004); rptr report 0x3d (want 0x3d)
+atrium_gpu_amd_rdna20: CP check (gmc=4): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: ih: interrupt 32 (MSI-X or MSI)
+atrium_gpu_amd_rdna20: mec: before: CP_MEC_CNTL 0x50000000 MEC1 ip 0; CPC status 0 busy 0 stalled 0; HQD active 0 rptr 0 wptr 0 PQ_CONTROL 0x308509
+atrium_gpu_amd_rdna20: mec: MEC un-halted, queue active: CP_MEC_CNTL 0 MEC1 ip 0x453; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0 wptr 0 PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 0 pasid 0; data 0x10000 0x20 0 0 (page 0x10000000)
+atrium_gpu_amd_rdna20: mec: after submit: CP_MEC_CNTL 0 MEC1 ip 0x4a1; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0x14 wptr 0x14 PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: mec: WRITE_DATA results: 0xcafe0042 0xffffffff 0xffffffff (want 0xcafe0042 0x600d0003 0x600d0004); rptr report 0x14 (want 0x14)
+atrium_gpu_amd_rdna20: mec: fault check: GCVM write at 0x10000000 vmid 0; IH 1 entries, last client 0x1b vmid 0 page 0x10000000 (want 0x10000000)
+atrium_gpu_amd_rdna20: CP check (gmc=4): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: ih: interrupt 32 (MSI-X or MSI)
+atrium_gpu_amd_rdna20: mec: before: CP_MEC_CNTL 0x50000000 MEC1 ip 0; CPC status 0 busy 0 stalled 0; HQD active 0 rptr 0 wptr 0 PQ_CONTROL 0x308509
+atrium_gpu_amd_rdna20: mec: MEC un-halted, queue active: CP_MEC_CNTL 0 MEC1 ip 0x453; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0 wptr 0 PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: mec: fence 0x1234 (want 0x1234); CP_EOP entries 1, MSIs 1, MSI
+atrium_gpu_amd_rdna20: mec: dispatch: 64 of 64 threads stored their id; out[0] 0x600d0000 out[63] 0x600d003f
+atrium_gpu_amd_rdna20: mec: after submit: CP_MEC_CNTL 0 MEC1 ip 0x455; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0x3d wptr 0x3d PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: mec: WRITE_DATA results: 0xcafe0042 0x600d0003 0x600d0004 (want 0xcafe0042 0x600d0003 0x600d0004); rptr report 0x3d (want 0x3d)
+atrium_gpu_amd_rdna20: CP check (gmc=4): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/gc_10_3_6_mec2.bin type 4, 267440 bytes: done, status 0
+atrium_gpu_amd_rdna20: ih: interrupt 32 (MSI-X or MSI)
+atrium_gpu_amd_rdna20: mec: before: CP_MEC_CNTL 0x50000000 MEC1 ip 0; CPC status 0 busy 0 stalled 0; HQD active 0 rptr 0 wptr 0 PQ_CONTROL 0x308509
+atrium_gpu_amd_rdna20: mec: MEC un-halted, queue active: CP_MEC_CNTL 0 MEC1 ip 0x453; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0 wptr 0 PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 0 pasid 0; data 0x10000 0x20 0 0 (page 0x10000000)
+atrium_gpu_amd_rdna20: mec: after submit: CP_MEC_CNTL 0 MEC1 ip 0x4a1; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0x14 wptr 0x14 PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: mec: WRITE_DATA results: 0xcafe0042 0xffffffff 0xffffffff (want 0xcafe0042 0x600d0003 0x600d0004); rptr report 0x14 (want 0x14)
+atrium_gpu_amd_rdna20: mec: fault check: GCVM write at 0x10000000 vmid 0; IH 1 entries, last client 0x1b vmid 0 page 0x10000000 (want 0x10000000)
+atrium_gpu_amd_rdna20: CP check (gmc=4): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0

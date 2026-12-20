@@ -363,7 +363,11 @@ rdna2_attach(device_t dev)
 				/* RLC autoload runs on its own; give it 100 ms. */
 				pause("rdna2rl", hz / 10);
 				rdna2_report_state(sc, "post-autoload");
-				/* Stage 3 (kenv hw.atrium_rdna2.gmc=1). */
+				/*
+				 * kenv hw.atrium_rdna2.gmc: 1 GART + IH (stage
+				 * 3); 2 the CP check, its fault; 3 a fence by
+				 * interrupt; 4 a shader dispatch (stage 4).
+				 */
 				TUNABLE_INT_FETCH("hw.atrium_rdna2.gmc", &gmc);
 				if (gmc) {
 					err = rdna2_gmc_start(sc);
@@ -372,10 +376,10 @@ rdna2_attach(device_t dev)
 					    "failed", err);
 					if (err == 0 && gmc >= 2) {
 						err = rdna2_cp_test(sc, gmc);
-						device_printf(dev, "stage 3 CP "
-						    "check: %s (%d)\n", err ==
-						    0 ? "passed" : "FAILED",
-						    err);
+						device_printf(dev, "CP check "
+						    "(gmc=%d): %s (%d)\n", gmc,
+						    err == 0 ? "passed" :
+						    "FAILED", err);
 					}
 				}
 			}
