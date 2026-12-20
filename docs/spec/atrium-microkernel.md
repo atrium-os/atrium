@@ -1149,8 +1149,7 @@ The client's timeout bounds its wait in every case.
 
 #### 6.1.1 Capabilities in a message
 
-Modelled in `columen/model/src/ipc.rs` (the transfer only: no queues, no Reply
-objects yet).
+Modelled in `columen/model/src/ipc.rs` (the transfer; waiting is §6.1.2).
 
 - **Sending capabilities needs the grant right** on the sender's capability to the
   endpoint, besides the write right every send needs; receiving needs the read
@@ -1179,9 +1178,10 @@ objects yet).
   server facing clients it does not trust accepts copies only, and no CNode: a
   copy can become the last capability to its object, when the sender deletes its
   own, and the last capability to a CNode is the one whose deletion costs a step
-  per slot, nested CNodes included; every other kind's is bounded (endpoints and
-  notifications will join the CNode when they have queues to cancel). A receiver
-  that wants CNodes from a party it trusts says so. The encoding of
+  per slot, nested CNodes included, and the last capability to an endpoint costs
+  a step per thread waiting there (§6.1.2), so no endpoint either; every other
+  kind's is bounded. A receiver that wants CNodes or endpoints from a party it
+  trusts says so. The encoding of
   this argument is fixed with the rest of `Recv` (not in `columen-abi` yet).
 - **A slot is named once in a send**, by either side. Where both sides reach one
   CNode, a slot the sender empties is not one the receiver fills, and nothing
@@ -1209,6 +1209,55 @@ objects yet).
   capability needs on that capability what `Move` or `Copy` needs; a slot to
   receive into needs what placing a capability needs, write (review finding
   C31-4).
+
+#### 6.1.2 Waiting
+
+Modelled in `columen/model/src/wait.rs` (in the capability model; not yet among
+several cores, and without timeouts or priorities).
+
+- **Nothing is in flight.** A caller that finds no receiver waits in the
+  endpoint's queue with its message still its own: the capabilities it offered
+  stay in its slots. The transfer of §6.1.1 is made when a receiver meets the
+  caller, against the state as it is then. A capability taken from the caller
+  while it waited is not delivered; a caller whose endpoint capability was taken
+  or weakened is not served. Its `Call` returns the error and the receiver goes
+  on to the next caller. So there is never a capability in nobody's slot, and a
+  revoke has nothing to look for in queues or messages.
+- **A receiver is judged when it begins to wait**: its endpoint capability, its
+  Reply capability, and the slots it named, which must be empty. Taking its
+  endpoint capability away afterwards does not take it out of the queue; it can
+  still be handed one message. (To dislodge it, suspend or destroy the thread, or
+  destroy the endpoint or its Reply object.)
+- **The Reply object holds the caller** from the meeting until the answer.
+  `ReplyRecv`'s answer may carry capabilities, into slots the caller named with
+  its `Call` and under what the caller said it accepts; an answer the caller
+  does not accept is refused and can be given again without them. Answering
+  needs only the write right on the Reply capability: no endpoint, no grant
+  right. A Reply object holds one thread at a time, a receiver waiting with it or
+  a caller to be answered; using it for a second receive meanwhile is
+  `ReplyUsed`.
+- **`Send` never waits**: with no receiver waiting it returns `NotReady`, and it
+  leaves the receiver's Reply object unused.
+- **Ending a wait from outside is one step.** Suspending a thread, or destroying
+  it, takes it out of its queue or off the Reply object that holds it (the wait
+  ends with `Cancelled`; a timeout is the same step, made by the thread's own
+  core). Destroying a Reply object lets go of the one thread it holds, which gets
+  `PeerGone`. A server that dies with a call in progress leaves the caller held
+  until the Reply object goes, which it does with the server's memory.
+- **Destroying an endpoint costs its deleter a step per waiting thread.** When
+  the last capability to an endpoint with threads waiting is removed, the
+  endpoint is destroyed like a CNode (§3.3): the capability stays as a zombie,
+  from that step on nobody can wait there or send there, and each further step
+  of the delete or revoke that began it wakes one waiter with `PeerGone`. The
+  number of waiters only falls, so the destruction ends, and it is paid for by
+  whoever removes the capability, never by a later caller (review finding C1-2).
+  A call already delivered is not disturbed: its caller is held by the Reply
+  object, not by the endpoint.
+- **A receive that finds callers it cannot serve** returns each its error, one
+  step each, before it serves one or waits. The kernel may be preempted between
+  them: a caller sent away does not come back by itself.
+- **A thread that waits has no revoke in progress**: blocking gives it up, as
+  suspending does (§3.3).
 
 ### 6.2 Passive servers, and their limits
 

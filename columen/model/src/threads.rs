@@ -34,7 +34,7 @@ use crate::state::{Cap, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The capability in `slot`, which must be of `kind` and carry WRITE.
-    fn written(&self, slot: SlotRef, kind: Kind) -> Result<Cap, Error> {
+    pub(crate) fn written(&self, slot: SlotRef, kind: Kind) -> Result<Cap, Error> {
         let cap = self.cap(slot)?.ok_or(Error::EmptySlot)?;
         if cap.kind != kind {
             return Err(Error::WrongKind);
@@ -46,7 +46,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// Give up the thread's revoke in progress, if it has one.
-    fn give_up(&mut self, thread: ObjId) -> Result<(), Error> {
+    pub(crate) fn give_up(&mut self, thread: ObjId) -> Result<(), Error> {
         match self.obj(thread)?.revoking {
             Some(slot) => self.end_revoke(slot),
             None => Ok(()),
@@ -64,6 +64,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         if let Some(t) = thread {
             self.give_up(t)?;
+        }
+        if o.kind == Some(Kind::Thread) {
+            self.cancel_wait(id, Error::Cancelled)?;
         }
         if o.kind == Some(Kind::Thread) && self.slot(Self::space_slot(id))?.cap.is_some() {
             self.clear_leaf(Self::space_slot(id))?;
@@ -184,6 +187,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     pub fn suspend(&mut self, thread: SlotRef) -> Result<(), Error> {
         let tcap = self.written(thread, Kind::Thread)?;
         self.give_up(tcap.obj)?;
+        self.cancel_wait(tcap.obj, Error::Cancelled)?;
         self.obj_mut(tcap.obj)?.started = false;
         Ok(())
     }
@@ -200,7 +204,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .sched
             .and_then(|(s, _)| self.objs.get(usize::from(s.0)))
             .is_some_and(|s| s.budget);
-        t.kind == Some(Kind::Thread) && t.caps != 0 && t.started && time
+        t.kind == Some(Kind::Thread) && t.caps != 0 && t.started && time && t.wait.is_none()
     }
 
     /// The address space the thread runs in: the one its own capability

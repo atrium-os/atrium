@@ -1,0 +1,672 @@
+//! Waiting at an endpoint: calls, receives, replies and what ends a wait
+//! (kernel spec §6.1, §6.1.2).
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic
+)]
+
+use columen_model::{Accept, Error, Give, Kind, ObjId, Progress, Rights, SlotRef, State, Wait};
+
+const CN: usize = 16;
+type S = State<28, CN>;
+const BIG: u32 = 1_000_000;
+
+fn slot(cnode: ObjId, index: u16) -> SlotRef {
+    SlotRef { cnode, index }
+}
+fn root(index: u16) -> SlotRef {
+    slot(S::ROOT_CNODE, index)
+}
+const U: SlotRef = S::BOOT_UNTYPED_SLOT;
+// Three threads; their address space; untyped memory with the endpoint
+// and the Reply object made from it; a CNode for the rest.
+const A: u16 = 2;
+const B: u16 = 3;
+const C: u16 = 4;
+const SPACE: u16 = 5;
+const MEMORY: u16 = 6;
+const EP: u16 = 7;
+const REPLY: u16 = 8;
+const BOX: u16 = 9;
+const FREE: [u16; 2] = [10, 11];
+// In the box: three SchedContexts, then the callers' endpoint
+// capabilities (badged 1 and 3 for A and C), something to pass along,
+// and free slots.
+const VIA_A: u16 = 3;
+const VIA_C: u16 = 4;
+const GIFT: u16 = 5;
+const OUT: [u16; 3] = [6, 7, 8];
+const BACK: [u16; 2] = [9, 10];
+const SPARE: u16 = 11;
+
+struct W {
+    s: S,
+    bx: ObjId,
+    a: ObjId,
+    b: ObjId,
+    c: ObjId,
+    ep: ObjId,
+    reply: ObjId,
+}
+
+impl W {
+    fn at(&self, index: u16) -> SlotRef {
+        slot(self.bx, index)
+    }
+    fn call(&mut self, who: ObjId, via: u16, items: &[(u16, Give)]) -> Result<(), Error> {
+        let items: Vec<_> = items.iter().map(|(i, g)| (self.at(*i), *g)).collect();
+        let back = BACK.map(|i| self.at(i));
+        self.s.call(who, self.at(via), &items, &back, Accept::ANY)
+    }
+    fn recv(&mut self, who: ObjId) -> Result<(), Error> {
+        let out = OUT.map(|i| self.at(i));
+        self.s.recv(who, root(EP), root(REPLY), &out, Accept::ANY)
+    }
+    fn has(&self, index: u16) -> bool {
+        self.s.cap(self.at(index)).unwrap().is_some()
+    }
+}
+
+fn world() -> W {
+    let mut s = S::boot_with_sched(24).unwrap();
+    let obj = |s: &S, r: SlotRef| s.cap(r).unwrap().unwrap().obj;
+    s.retype(U, Kind::Thread, 0, &[root(A), root(B), root(C)])
+        .unwrap();
+    s.retype(U, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
+    s.retype(U, Kind::CNode, 0, &[root(BOX)]).unwrap();
+    s.retype(U, Kind::Untyped, 12, &[root(MEMORY)]).unwrap();
+    s.retype(root(MEMORY), Kind::Endpoint, 0, &[root(EP)])
+        .unwrap();
+    s.retype(root(MEMORY), Kind::Reply, 0, &[root(REPLY)])
+        .unwrap();
+    let bx = obj(&s, root(BOX));
+    let times = [0, 1, 2].map(|i| slot(bx, i));
+    s.retype(U, Kind::SchedContext, 0, &times).unwrap();
+    for (thread, time) in [A, B, C].into_iter().zip(times) {
+        s.set_space(root(thread), root(SPACE)).unwrap();
+        s.bind_sched(root(thread), time).unwrap();
+        s.configure_sched(S::sched_control_slot(), time, true)
+            .unwrap();
+        s.resume(root(thread)).unwrap();
+    }
+    let send = Rights::WRITE.union(Rights::GRANT);
+    s.mint(root(EP), slot(bx, VIA_A), send, 1).unwrap();
+    s.mint(root(EP), slot(bx, VIA_C), send, 3).unwrap();
+    s.copy(root(SPACE), slot(bx, GIFT), Rights::READ).unwrap();
+    s.check().unwrap();
+    W {
+        a: obj(&s, root(A)),
+        b: obj(&s, root(B)),
+        c: obj(&s, root(C)),
+        ep: obj(&s, root(EP)),
+        reply: obj(&s, root(REPLY)),
+        bx,
+        s,
+    }
+}
+
+const COPY: Give = Give::Copy(Rights::READ);
+
+/// A caller with no receiver waits, its capabilities still its own; the
+/// receive that meets it makes the transfer; the answer lets it go.
+#[test]
+fn a_call_waits_for_a_receiver_and_then_for_the_answer() {
+    let mut w = world();
+    assert_eq!(w.call(w.a, VIA_A, &[(GIFT, Give::Move)]), Ok(()));
+    w.s.check().unwrap();
+    assert!(matches!(w.s.wait_of(w.a), Some(Wait::Calling { .. })));
+    assert!(!w.s.can_run(w.a));
+    assert_eq!(w.s.waiters(w.ep), 1);
+    // Nothing is in flight.
+    assert!(w.has(GIFT) && !w.has(OUT[0]));
+    // A thread that waits makes no other call.
+    assert_eq!(w.call(w.a, VIA_A, &[]), Err(Error::NotConfigured));
+    assert_eq!(w.recv(w.a), Err(Error::NotConfigured));
+
+    assert_eq!(w.recv(w.b), Ok(()));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(w.b), Some(Ok(1)));
+    assert!(w.s.can_run(w.b) && w.s.wait_of(w.b).is_none());
+    assert!(!w.has(GIFT) && w.has(OUT[0]));
+    assert!(matches!(w.s.wait_of(w.a), Some(Wait::Answering { .. })));
+    assert_eq!(w.s.held_by(w.reply), Some(w.a));
+    assert_eq!(w.s.waiters(w.ep), 0);
+    // The Reply is in use: no second receive with it.
+    assert_eq!(w.recv(w.b), Err(Error::ReplyUsed));
+
+    // The answer carries a capability back.
+    assert_eq!(w.s.reply(root(REPLY), &[(w.at(OUT[0]), COPY)]), Ok(()));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(w.a), Some(Ok(0)));
+    assert!(w.s.can_run(w.a) && w.has(BACK[0]));
+    assert_eq!(w.s.held_by(w.reply), None);
+    assert_eq!(w.s.reply(root(REPLY), &[]), Err(Error::ReplyUsed));
+}
+
+/// The other order: the receiver waits, and the call is delivered at
+/// once.
+#[test]
+fn a_receiver_that_waits_is_met_by_the_call() {
+    let mut w = world();
+    assert_eq!(w.recv(w.b), Ok(()));
+    w.s.check().unwrap();
+    assert!(matches!(w.s.wait_of(w.b), Some(Wait::Receiving { .. })));
+    assert_eq!(w.s.held_by(w.reply), Some(w.b));
+    assert!(!w.s.can_run(w.b));
+    // A call that cannot be delivered is refused, and the receiver
+    // still waits: nothing has changed.
+    let before = w.s.clone();
+    assert_eq!(w.call(w.a, VIA_A, &[(SPARE, COPY)]), Err(Error::EmptySlot));
+    assert!(w.s == before);
+    w.s.copy(root(SPACE), w.at(OUT[0]), Rights::READ).unwrap();
+    let before = w.s.clone();
+    assert_eq!(
+        w.call(w.a, VIA_A, &[(GIFT, COPY)]),
+        Err(Error::OccupiedSlot)
+    );
+    assert!(w.s == before);
+    w.s.delete(w.at(OUT[0]), BIG).unwrap();
+
+    assert_eq!(w.call(w.c, VIA_C, &[(GIFT, COPY)]), Ok(()));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(w.b), Some(Ok(3)));
+    assert!(w.s.can_run(w.b) && w.has(OUT[0]) && w.has(GIFT));
+    assert_eq!(w.s.held_by(w.reply), Some(w.c));
+    assert!(matches!(w.s.wait_of(w.c), Some(Wait::Answering { .. })));
+}
+
+/// Callers are served in the order they came.
+#[test]
+fn callers_are_served_in_the_order_they_came() {
+    for first_is_c in [false, true] {
+        let mut w = world();
+        let order = if first_is_c {
+            [(w.c, VIA_C, 3), (w.a, VIA_A, 1)]
+        } else {
+            [(w.a, VIA_A, 1), (w.c, VIA_C, 3)]
+        };
+        for (who, via, _) in order {
+            assert_eq!(w.call(who, via, &[]), Ok(()));
+        }
+        assert_eq!(w.s.waiters(w.ep), 2);
+        for (who, _, badge) in order {
+            assert_eq!(w.recv(w.b), Ok(()));
+            assert_eq!(w.s.answer(w.b), Some(Ok(badge)));
+            assert_eq!(w.s.held_by(w.reply), Some(who));
+            assert_eq!(w.s.reply(root(REPLY), &[]), Ok(()));
+            w.s.check().unwrap();
+        }
+        assert_eq!(w.s.waiters(w.ep), 0);
+    }
+}
+
+/// What is taken from a caller while it waits is not delivered, and a
+/// caller whose endpoint capability is taken is not served. The receive
+/// returns each its error and goes on.
+#[test]
+fn a_queued_call_is_judged_when_it_is_met() {
+    // (what happens while A waits, what A's call returns)
+    type Meanwhile = fn(&mut W);
+    let cases: [(Meanwhile, Error); 4] = [
+        (
+            |w| w.s.delete(w.at(GIFT), BIG).map(|_| ()).unwrap(),
+            Error::EmptySlot,
+        ),
+        (
+            |w| w.s.delete(w.at(VIA_A), BIG).map(|_| ()).unwrap(),
+            Error::EmptySlot,
+        ),
+        (
+            |w| {
+                // Its endpoint capability replaced by one that may not
+                // pass capabilities.
+                w.s.delete(w.at(VIA_A), BIG).unwrap();
+                w.s.mint(root(EP), w.at(VIA_A), Rights::WRITE, 1).unwrap();
+            },
+            Error::NoRights,
+        ),
+        (
+            |w| {
+                let (from, to) = (w.at(GIFT), w.at(SPARE));
+                w.s.move_cap(from, to).unwrap();
+            },
+            Error::EmptySlot,
+        ),
+    ];
+    for (meanwhile, error) in cases {
+        let mut w = world();
+        assert_eq!(w.call(w.a, VIA_A, &[(GIFT, COPY)]), Ok(()));
+        assert_eq!(w.call(w.c, VIA_C, &[]), Ok(()));
+        meanwhile(&mut w);
+        w.s.check().unwrap();
+        assert_eq!(w.recv(w.b), Ok(()));
+        w.s.check().unwrap();
+        // A is out with its error; C, behind it, is served.
+        assert_eq!(w.s.answer(w.a), Some(Err(error)));
+        assert!(w.s.can_run(w.a) && w.s.wait_of(w.a).is_none());
+        assert_eq!(w.s.answer(w.b), Some(Ok(3)));
+        assert_eq!(w.s.held_by(w.reply), Some(w.c));
+        assert!(!w.has(OUT[0]));
+    }
+    // With nobody behind it, the receiver waits.
+    let mut w = world();
+    assert_eq!(w.call(w.a, VIA_A, &[(GIFT, COPY)]), Ok(()));
+    w.s.delete(w.at(GIFT), BIG).unwrap();
+    assert_eq!(w.recv(w.b), Ok(()));
+    assert_eq!(w.s.answer(w.a), Some(Err(Error::EmptySlot)));
+    assert!(matches!(w.s.wait_of(w.b), Some(Wait::Receiving { .. })));
+    w.s.check().unwrap();
+}
+
+/// What a receive and a call check before anybody waits.
+#[test]
+fn a_receive_is_checked_before_it_waits() {
+    let mut w = world();
+    let out = OUT.map(|i| w.at(i));
+    let any = Accept::ANY;
+    let before = w.s.clone();
+    let b = w.b;
+    assert_eq!(
+        w.s.recv(b, w.at(VIA_A), root(REPLY), &out, any),
+        Err(Error::NoRights)
+    );
+    assert_eq!(
+        w.s.recv(b, root(SPACE), root(REPLY), &out, any),
+        Err(Error::WrongKind)
+    );
+    assert_eq!(
+        w.s.recv(b, root(EP), root(EP), &out, any),
+        Err(Error::WrongKind)
+    );
+    assert_eq!(
+        w.s.recv(b, root(EP), root(FREE[0]), &out, any),
+        Err(Error::EmptySlot)
+    );
+    assert_eq!(
+        w.s.recv(b, root(EP), root(REPLY), &[out[0], out[0]], any),
+        Err(Error::BadArgument)
+    );
+    assert_eq!(
+        w.s.recv(b, root(EP), root(REPLY), &[w.at(GIFT)], any),
+        Err(Error::OccupiedSlot)
+    );
+    assert!(w.s == before);
+    w.s.copy(root(REPLY), root(FREE[0]), Rights::READ).unwrap();
+    assert_eq!(
+        w.s.recv(b, root(EP), root(FREE[0]), &out, any),
+        Err(Error::NoRights)
+    );
+    // A call: the sender's side as for a send.
+    assert_eq!(w.call(w.a, GIFT, &[]), Err(Error::WrongKind));
+    assert_eq!(w.call(w.a, OUT[0], &[]), Err(Error::EmptySlot));
+    let four = [(GIFT, COPY); 4];
+    assert_eq!(w.call(w.a, VIA_A, &four), Err(Error::BadArgument));
+    w.s.mint(root(EP), w.at(OUT[2]), Rights::WRITE, 9).unwrap();
+    assert_eq!(w.call(w.a, OUT[2], &[(GIFT, COPY)]), Err(Error::NoRights));
+    assert_eq!(w.call(w.a, OUT[2], &[]), Ok(()));
+    // A thread that is stopped neither calls nor receives.
+    w.s.suspend(root(C)).unwrap();
+    assert_eq!(w.call(w.c, VIA_C, &[]), Err(Error::NotConfigured));
+    assert_eq!(w.recv(w.c), Err(Error::NotConfigured));
+}
+
+/// `Send` delivers to a receiver that waits, or not at all.
+#[test]
+fn a_send_needs_a_receiver_that_is_waiting() {
+    let mut w = world();
+    let before = w.s.clone();
+    let item = [(w.at(GIFT), Give::Move)];
+    assert_eq!(w.s.send_now(w.at(VIA_A), &item), Err(Error::NotReady));
+    assert!(w.s == before);
+    // A queued caller is not a receiver.
+    w.call(w.c, VIA_C, &[]).unwrap();
+    assert_eq!(w.s.send_now(w.at(VIA_A), &item), Err(Error::NotReady));
+    let mut w = world();
+    w.recv(w.b).unwrap();
+    assert_eq!(w.s.send_now(w.at(VIA_A), &item), Ok(()));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(w.b), Some(Ok(1)));
+    assert!(w.s.can_run(w.b) && w.has(OUT[0]) && !w.has(GIFT));
+    // Nobody is owed an answer.
+    assert_eq!(w.s.held_by(w.reply), None);
+    assert_eq!(w.s.reply(root(REPLY), &[]), Err(Error::ReplyUsed));
+}
+
+/// An answer the caller does not accept is refused, and the call can be
+/// answered again.
+#[test]
+fn an_answer_is_under_what_the_caller_accepts() {
+    let mut w = world();
+    let back = [w.at(BACK[0])];
+    let via = w.at(VIA_A);
+    w.s.call(w.a, via, &[], &back, Accept::COPIES).unwrap();
+    w.recv(w.b).unwrap();
+    let before = w.s.clone();
+    let gift = w.at(GIFT);
+    assert_eq!(
+        w.s.reply(root(REPLY), &[(gift, Give::Move)]),
+        Err(Error::NotAccepted)
+    );
+    // More than the caller named slots for.
+    assert_eq!(
+        w.s.reply(root(REPLY), &[(gift, COPY), (root(SPACE), COPY)]),
+        Err(Error::OccupiedSlot)
+    );
+    assert!(w.s == before);
+    assert_eq!(w.s.held_by(w.reply), Some(w.a));
+    assert_eq!(w.s.reply(root(REPLY), &[(gift, COPY)]), Ok(()));
+    assert!(w.has(BACK[0]) && w.s.can_run(w.a));
+    w.s.check().unwrap();
+}
+
+/// Suspending or destroying a thread takes it out of its queue or off
+/// its Reply object, in that call.
+#[test]
+fn a_thread_that_is_stopped_or_destroyed_waits_nowhere() {
+    for destroy in [false, true] {
+        let stop = |w: &mut W, thread: u16| {
+            if destroy {
+                assert_eq!(w.s.delete(root(thread), 1), Ok(Progress::Done));
+            } else {
+                w.s.suspend(root(thread)).unwrap();
+            }
+            w.s.check().unwrap();
+        };
+        // Queued.
+        let mut w = world();
+        w.call(w.a, VIA_A, &[]).unwrap();
+        stop(&mut w, A);
+        assert_eq!(w.s.waiters(w.ep), 0);
+        assert_eq!(w.s.wait_of(w.a), None);
+        if !destroy {
+            assert_eq!(w.s.answer(w.a), Some(Err(Error::Cancelled)));
+            // Resumed, it is not back in the queue.
+            w.s.resume(root(A)).unwrap();
+            assert!(w.s.can_run(w.a));
+        }
+        w.recv(w.b).unwrap();
+        assert!(matches!(w.s.wait_of(w.b), Some(Wait::Receiving { .. })));
+        // Receiving.
+        stop(&mut w, B);
+        assert_eq!(w.s.held_by(w.reply), None);
+        assert_eq!(w.s.waiters(w.ep), 0);
+        // Held by the Reply: the server's answer finds nobody.
+        w.recv(w.c).unwrap();
+        let mut w2 = world();
+        w2.recv(w2.b).unwrap();
+        w2.call(w2.a, VIA_A, &[]).unwrap();
+        stop(&mut w2, A);
+        assert_eq!(w2.s.held_by(w2.reply), None);
+        assert_eq!(w2.s.reply(root(REPLY), &[]), Err(Error::ReplyUsed));
+        // And the Reply can be used again.
+        assert_eq!(w2.recv(w2.b), Ok(()));
+        w2.s.check().unwrap();
+    }
+}
+
+/// A Reply object that is destroyed lets go of the thread it holds.
+#[test]
+fn a_reply_object_that_goes_lets_its_thread_go() {
+    // Holding a caller.
+    let mut w = world();
+    w.recv(w.b).unwrap();
+    w.call(w.a, VIA_A, &[]).unwrap();
+    assert_eq!(w.s.delete(root(REPLY), 1), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(w.a), Some(Err(Error::PeerGone)));
+    assert!(w.s.can_run(w.a));
+    // Holding a receiver that waits.
+    let mut w = world();
+    w.recv(w.b).unwrap();
+    assert_eq!(w.s.delete(root(REPLY), 1), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(w.b), Some(Err(Error::PeerGone)));
+    assert!(w.s.can_run(w.b));
+    assert_eq!(w.s.waiters(w.ep), 0);
+    // A copy keeps it.
+    let mut w = world();
+    w.s.copy(root(REPLY), root(FREE[0]), Rights::ALL).unwrap();
+    w.recv(w.b).unwrap();
+    assert_eq!(w.s.delete(root(REPLY), 1), Ok(Progress::Done));
+    assert_eq!(w.s.held_by(w.reply), Some(w.b));
+    w.s.check().unwrap();
+}
+
+/// An endpoint with threads waiting is destroyed a waiter a step, by
+/// whoever removes its last capability; nobody new waits there
+/// meanwhile, and the count of waiters only falls.
+#[test]
+fn destroying_an_endpoint_costs_a_step_for_each_thread_waiting() {
+    // 0: delete the last capability. 1: revoke the memory it was made
+    // from. 2: delete the CNode that holds the last capability.
+    for way in 0..3 {
+        for receiver in [false, true] {
+            let mut w = world();
+            // The callers' capabilities aside: one capability is left.
+            for via in [VIA_A, VIA_C] {
+                w.s.delete(w.at(via), BIG).unwrap();
+            }
+            let last = if way == 2 {
+                let to = w.at(OUT[2]);
+                w.s.move_cap(root(EP), to).unwrap();
+                w.s.move_cap(root(BOX), root(FREE[1])).unwrap();
+                to
+            } else {
+                root(EP)
+            };
+            // Without waiters it goes in one step, like any leaf.
+            if way == 0 {
+                let mut quiet = w.s.clone();
+                assert_eq!(quiet.delete(last, 1), Ok(Progress::Done));
+            }
+            for who in [w.a, w.c] {
+                // Each waits through the one capability.
+                assert_eq!(w.s.call(who, last, &[], &[], Accept::ANY), Ok(()));
+            }
+            let mut expected = 2;
+            if receiver {
+                // A receiver cannot wait where callers do; one caller
+                // is served instead and leaves the queue.
+                let out = [];
+                assert_eq!(w.s.recv(w.b, last, root(REPLY), &out, Accept::ANY), Ok(()));
+                expected = 1;
+            }
+            assert_eq!(w.s.waiters(w.ep), expected);
+            w.s.check().unwrap();
+            let mut rounds = 0;
+            let mut waiting = expected;
+            loop {
+                let r = match way {
+                    0 => w.s.delete(last, 1),
+                    1 => w.s.revoke(root(MEMORY), 1),
+                    _ => w.s.delete(root(FREE[1]), 1),
+                }
+                .unwrap();
+                w.s.check().unwrap();
+                rounds += 1;
+                let now = w.s.waiters(w.ep);
+                assert!(now <= waiting, "waiters grew");
+                waiting = now;
+                if r == Progress::Done {
+                    break;
+                }
+                // Nobody joins a queue that is being emptied.
+                if way != 1 {
+                    let mut x = w.s.clone();
+                    assert!(x.call(w.b, last, &[], &[], Accept::ANY).is_err());
+                    assert!(x.recv(w.b, last, root(REPLY), &[], Accept::ANY).is_err());
+                    assert!(x.send_now(last, &[]).is_err());
+                }
+                assert!(rounds < 200);
+            }
+            assert_eq!(waiting, 0);
+            // At least a step for each waiter, and one to begin.
+            assert!(rounds > expected, "{way} {receiver}: {rounds}");
+            if way == 0 {
+                assert_eq!(rounds, expected + 2);
+            }
+            for who in [w.a, w.c] {
+                if receiver && who == w.a && way != 1 {
+                    // Served before the endpoint went: its call goes
+                    // on, held by the Reply.
+                    assert_eq!(w.s.held_by(w.reply), Some(who));
+                    continue;
+                }
+                // Woken, by the endpoint going or, for the one that was
+                // served, by the Reply going with the same memory.
+                assert_eq!(w.s.answer(who), Some(Err(Error::PeerGone)), "{way}");
+                assert_eq!(w.s.wait_of(who), None);
+                // (The box held the threads' time.)
+                assert!(way == 2 || w.s.can_run(who));
+            }
+        }
+    }
+}
+
+/// A thread that waits has given up its revoke, as one that is
+/// suspended has.
+#[test]
+fn a_thread_that_waits_gives_up_its_revoke() {
+    for receive in [false, true] {
+        let mut w = world();
+        // Something below the space capability to revoke.
+        let who = if receive { w.b } else { w.a };
+        w.s.copy_owner(root(SPACE), root(FREE[0]), Rights::ALL)
+            .unwrap();
+        w.s.copy(root(FREE[0]), w.at(SPARE), Rights::READ).unwrap();
+        w.s.copy(root(FREE[0]), w.at(12), Rights::READ).unwrap();
+        assert_eq!(
+            w.s.revoke_as(who, root(FREE[0]), 1),
+            Ok(Progress::Preempted)
+        );
+        assert_eq!(w.s.revoker(root(FREE[0])), Some(who));
+        if receive {
+            w.recv(who).unwrap();
+        } else {
+            w.call(who, VIA_A, &[]).unwrap();
+        }
+        w.s.check().unwrap();
+        assert_eq!(w.s.revoker(root(FREE[0])), None);
+        // Derivation is free again.
+        assert_eq!(w.s.copy(root(FREE[0]), root(FREE[1]), Rights::READ), Ok(()));
+    }
+}
+
+/// Every reachable mix: a long random walk over calls, receives,
+/// answers, sends, suspends, resumes and deletes, with the invariants
+/// checked at every step, a refused call changing nothing, and no
+/// thread left waiting at an endpoint or on a Reply that is gone.
+#[test]
+fn a_random_walk_keeps_the_waiting_invariants() {
+    let steps: usize = std::env::var("COLUMEN_FUZZ_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20_000);
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut w = world();
+    let fresh = w.s.clone();
+    let (mut ok, mut refused, mut met, mut woken) = (0, 0, 0, 0);
+    for step in 0..steps {
+        if next(400) == 0 {
+            w.s = fresh.clone();
+        }
+        let who = [w.a, w.b, w.c][usize::try_from(next(3)).unwrap()];
+        let thread = [A, B, C][usize::try_from(next(3)).unwrap()];
+        let via = [VIA_A, VIA_C][usize::try_from(next(2)).unwrap()];
+        let any = [GIFT, OUT[0], OUT[1], BACK[0], VIA_A][usize::try_from(next(5)).unwrap()];
+        let give = [Give::Move, COPY][usize::try_from(next(2)).unwrap()];
+        let items: &[(u16, Give)] = if next(2) == 0 { &[] } else { &[(any, give)] };
+        let before = w.s.clone();
+        let r = match next(12) {
+            0 | 1 => w.call(who, via, items),
+            2 | 3 => w.recv(who),
+            4 | 5 => {
+                let items: Vec<_> = items.iter().map(|(i, g)| (w.at(*i), *g)).collect();
+                w.s.reply(root(REPLY), &items)
+            }
+            6 => {
+                let items: Vec<_> = items.iter().map(|(i, g)| (w.at(*i), *g)).collect();
+                w.s.send_now(w.at(via), &items)
+            }
+            7 => w.s.suspend(root(thread)),
+            8 => w.s.resume(root(thread)),
+            9 => w.s.delete(w.at(any), 1).map(|_| ()),
+            10 => w.s.copy(root(SPACE), w.at(any), Rights::READ),
+            _ => {
+                let target = [root(EP), root(REPLY), root(MEMORY), root(thread)]
+                    [usize::try_from(next(4)).unwrap()];
+                if next(4) == 0 {
+                    w.s.revoke(target, 1).map(|_| ())
+                } else if next(6) == 0 {
+                    w.s.delete(target, 1).map(|_| ())
+                } else {
+                    Err(Error::BadArgument)
+                }
+            }
+        };
+        match r {
+            Ok(()) => ok += 1,
+            Err(Error::Internal) => panic!("step {step}: internal"),
+            Err(_) => {
+                refused += 1;
+                assert!(
+                    w.s == before,
+                    "step {step}: a refused call changed something"
+                );
+            }
+        }
+        if let Err(v) = w.s.check() {
+            panic!("step {step}: {v:?}");
+        }
+        for t in [w.a, w.b, w.c] {
+            if matches!(w.s.wait_of(t), Some(Wait::Answering { .. })) {
+                met += 1;
+            }
+            if matches!(w.s.answer(t), Some(Err(Error::PeerGone))) {
+                woken += 1;
+            }
+        }
+    }
+    // The walk went everywhere it was meant to.
+    assert!(ok > steps / 20 && refused > steps / 20, "{ok} {refused}");
+    assert!(met > 0 && woken > 0, "{met} {woken}");
+}
+
+/// What the receiver accepts holds whichever side waited first.
+#[test]
+fn a_waiting_receivers_filter_is_kept() {
+    // The receiver waits: a call with what it does not take is refused.
+    let mut w = world();
+    let out = OUT.map(|i| w.at(i));
+    let b = w.b;
+    w.s.recv(b, root(EP), root(REPLY), &out, Accept::COPIES)
+        .unwrap();
+    let before = w.s.clone();
+    assert_eq!(
+        w.call(w.a, VIA_A, &[(GIFT, Give::Move)]),
+        Err(Error::NotAccepted)
+    );
+    assert!(w.s == before);
+    let gift = [(w.at(GIFT), Give::Move)];
+    assert_eq!(w.s.send_now(w.at(VIA_A), &gift), Err(Error::NotAccepted));
+    assert!(w.s == before);
+    assert_eq!(w.call(w.a, VIA_A, &[(GIFT, COPY)]), Ok(()));
+    assert_eq!(w.s.answer(w.b), Some(Ok(1)));
+    // The caller waits: the receive that meets it returns it the error.
+    let mut w = world();
+    w.call(w.a, VIA_A, &[(GIFT, Give::Move)]).unwrap();
+    w.s.recv(b, root(EP), root(REPLY), &out, Accept::COPIES)
+        .unwrap();
+    assert_eq!(w.s.answer(w.a), Some(Err(Error::NotAccepted)));
+    assert!(w.has(GIFT) && !w.has(OUT[0]));
+    assert!(matches!(w.s.wait_of(w.b), Some(Wait::Receiving { .. })));
+    w.s.check().unwrap();
+}

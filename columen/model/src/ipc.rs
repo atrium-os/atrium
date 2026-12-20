@@ -80,6 +80,7 @@ impl Kinds {
             Kind::Thread => 1 << 10,
             Kind::SchedContext => 1 << 11,
             Kind::SchedControl => 1 << 12,
+            Kind::Reply => 1 << 13,
         }
     }
 
@@ -129,12 +130,12 @@ impl Accept {
     /// capability to a CNode costs a step for every slot in it and in
     /// the CNodes only it holds. No other kind's last capability costs
     /// its deleter more than a bounded number of steps (review of change
-    /// set 43). Endpoints and notifications join the CNode here when
-    /// they have queues of waiting threads to cancel.
+    /// set 43), except an endpoint's, which costs a step for every
+    /// thread waiting there: no endpoint either.
     pub const COPIES: Accept = Accept {
         moved: false,
         owner: false,
-        kinds: Kinds::ALL.without(Kind::CNode),
+        kinds: Kinds::ALL.without(Kind::CNode).without(Kind::Endpoint),
     };
 
     fn takes(self, rights: Rights, kind: Kind, give: Give) -> bool {
@@ -145,8 +146,8 @@ impl Accept {
     }
 }
 
-type Items = [Option<(SlotRef, Give)>; MAX_MESSAGE_CAPS];
-type Slots = [Option<SlotRef>; MAX_MESSAGE_CAPS];
+pub(crate) type Items = [Option<(SlotRef, Give)>; MAX_MESSAGE_CAPS];
+pub(crate) type Slots = [Option<SlotRef>; MAX_MESSAGE_CAPS];
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Send one message through the endpoint named by the sender's
@@ -260,6 +261,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         {
             return Err(Error::NoRights);
         }
+        self.hand_over(items, into, accept)?;
+        Ok(scap.badge)
+    }
+
+    /// The transfer itself, once the two sides are known to be allowed
+    /// to meet: all of `items` into `into`, or nothing.
+    pub(crate) fn hand_over(
+        &mut self,
+        items: Items,
+        into: Slots,
+        accept: Accept,
+    ) -> Result<(), Error> {
         // No slot twice, on either side.
         let twice = |slots: &mut dyn Iterator<Item = SlotRef>| {
             let mut seen: Slots = [None; MAX_MESSAGE_CAPS];
@@ -308,7 +321,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
         }
         *self = next;
-        Ok(scap.badge)
+        Ok(())
     }
 
     /// Move a capability to another cell's slot: unmapped, and with

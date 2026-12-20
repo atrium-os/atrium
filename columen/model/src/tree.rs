@@ -269,8 +269,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::Internal);
         }
         let o = *self.obj(cap.obj)?;
-        if o.caps == 1 && o.kind == Some(Kind::CNode) {
-            // Stay in the slot and in the tree until the CNode is emptied.
+        let waited_at = o.kind == Some(Kind::Endpoint) && self.any_waiter(cap.obj)?.is_some();
+        if o.caps == 1 && (o.kind == Some(Kind::CNode) || waited_at) {
+            // Stay in the slot and in the tree until the CNode is emptied,
+            // or every thread waiting at the endpoint has been woken.
             self.end_revoke(node)?;
             self.slot_mut(node)?.zombie = true;
             let o = self.obj_mut(cap.obj)?;
@@ -375,7 +377,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // Members first, the root itself last.
         let cur = r.head.unwrap_or(root);
         let c = *self.obj(cur)?;
-        if usize::from(c.scan) < CN {
+        // An endpoint has no slots to empty: it has threads to wake, one
+        // a step.
+        let is_endpoint = c.kind == Some(Kind::Endpoint);
+        if is_endpoint {
+            if let Some(thread) = self.any_waiter(cur)? {
+                self.cancel_wait(thread, Error::PeerGone)?;
+                return Ok(false);
+            }
+        }
+        if !is_endpoint && usize::from(c.scan) < CN {
             let slot = SlotRef {
                 cnode: cur,
                 index: c.scan,

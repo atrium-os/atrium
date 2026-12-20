@@ -254,6 +254,10 @@ fn the_models_errors_have_abi_codes() {
         M::NotConfigured => Some(Error::NotConfigured),
         M::NotEmpty => Some(Error::NotEmpty),
         M::NotAccepted => Some(Error::NotAccepted),
+        M::NotReady => Some(Error::NotReady),
+        M::PeerGone => Some(Error::PeerGone),
+        M::ReplyUsed => Some(Error::ReplyUsed),
+        M::Cancelled => Some(Error::Cancelled),
         // A limit of the model's object table, not of the kernel.
         M::NoObjects => None,
         // Never returned to anyone: the kernel stops instead.
@@ -278,6 +282,11 @@ fn the_models_errors_have_abi_codes() {
         M::TooDeep,
         M::NotConfigured,
         M::NotEmpty,
+        M::NotAccepted,
+        M::NotReady,
+        M::PeerGone,
+        M::ReplyUsed,
+        M::Cancelled,
         M::Internal,
     ] {
         if let Some(abi) = code(e) {

@@ -85,6 +85,7 @@ mod ops;
 mod state;
 mod threads;
 mod tree;
+mod wait;
 
 pub use addr::{Reach, SlotAddr};
 pub use cores::{Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step, StepError, Table};
@@ -97,8 +98,9 @@ pub use state::{
     Access, Cap, Error, Kind, Mapping, ObjId, Progress, Rights, SlotRef, State, ADDRESS_SPACE_BITS,
     CNODE_BITS, DMA_DOMAIN_BITS, ENDPOINT_BITS, EXEC_GRANT_BITS, FRAME_BITS, MAX_DEPTH,
     MAX_FRAME_BITS, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, NOTIFICATION_BITS,
-    PAGE_TABLE_BITS, SCHED_CONTEXT_BITS, THREAD_BITS,
+    PAGE_TABLE_BITS, REPLY_BITS, SCHED_CONTEXT_BITS, THREAD_BITS,
 };
+pub use wait::Wait;
 
 #[cfg(kani)]
 mod proofs;

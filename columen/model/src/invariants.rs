@@ -5,6 +5,7 @@
 //! builds of the kernel will run the same predicates on the real state.
 
 use crate::state::{Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH};
+use crate::wait::Wait;
 
 /// The first invariant found broken.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -491,7 +492,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let id = obj_id(i);
             let bad = Err(Violation::Destruction(id));
             let is_root = o.dying && o.zombie_slot.is_some();
-            if o.dying && o.kind != Some(Kind::CNode) {
+            // Only a CNode, with slots to empty, and an endpoint, with
+            // waiting threads to wake, are destroyed in steps; and an
+            // endpoint has no members.
+            let is_endpoint = o.kind == Some(Kind::Endpoint);
+            if o.dying && o.kind != Some(Kind::CNode) && !is_endpoint {
+                return bad;
+            }
+            if is_endpoint && (o.head.is_some() || o.tail.is_some() || o.husk.is_some()) {
                 return bad;
             }
             if !is_root && (o.head.is_some() || o.tail.is_some() || o.husk.is_some()) {
@@ -623,6 +631,51 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             });
             // Neither end outlives its last capability.
             if !paired || o.caps == 0 {
+                return bad;
+            }
+        }
+        // Waiting: only a started thread with capabilities to it waits,
+        // at an endpoint that still exists, and a Reply object and the
+        // thread it holds name each other.
+        let is_reply = o.kind == Some(Kind::Reply);
+        if (!is_thread && (o.wait.is_some() || o.answer.is_some()))
+            || (!is_reply && o.holds.is_some())
+        {
+            return bad;
+        }
+        let exists = |x: (ObjId, u64), kind: Kind| {
+            self.objs
+                .get(usize::from(x.0 .0))
+                .is_some_and(|e| e.kind == Some(kind) && e.born == x.1)
+        };
+        let held_by = |reply: (ObjId, u64)| {
+            exists(reply, Kind::Reply)
+                && self
+                    .objs
+                    .get(usize::from(reply.0 .0))
+                    .is_some_and(|r| r.holds == Some((id, o.born)))
+        };
+        if let Some(wait) = o.wait {
+            let sound = match wait {
+                Wait::Calling { ep, .. } => exists(ep, Kind::Endpoint),
+                Wait::Receiving { ep, reply, .. } => exists(ep, Kind::Endpoint) && held_by(reply),
+                Wait::Answering { reply, .. } => held_by(reply),
+            };
+            if !sound || !o.started || o.caps == 0 || o.revoking.is_some() {
+                return bad;
+            }
+        }
+        if let Some((thread, born)) = o.holds {
+            let mutual = self.objs.get(usize::from(thread.0)).is_some_and(|t| {
+                t.kind == Some(Kind::Thread)
+                    && t.born == born
+                    && matches!(
+                        t.wait,
+                        Some(Wait::Receiving { reply, .. } | Wait::Answering { reply, .. })
+                            if reply == (id, o.born)
+                    )
+            });
+            if !mutual || o.caps == 0 {
                 return bad;
             }
         }

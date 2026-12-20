@@ -27,6 +27,8 @@ pub const EXEC_GRANT_BITS: u8 = 4;
 pub const THREAD_BITS: u8 = 11;
 /// log2 of the size of a SchedContext.
 pub const SCHED_CONTEXT_BITS: u8 = 7;
+/// Size of a Reply object, as a power of two.
+pub const REPLY_BITS: u8 = 6;
 /// Smallest untyped object that can be made by `retype`.
 pub const MIN_UNTYPED_BITS: u8 = 4;
 /// Largest untyped object the model represents.
@@ -97,6 +99,10 @@ pub enum Kind {
     /// `ExecGrant`: if memory could be made into time, every cell that
     /// holds memory could take the processor from every other.
     SchedControl,
+    /// The right to answer one call. Made by a server from its own
+    /// memory and named in its receive; holds the caller from the
+    /// moment its message is delivered until it is answered.
+    Reply,
 }
 
 impl Kind {
@@ -116,6 +122,7 @@ impl Kind {
             Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl => Some(EXEC_GRANT_BITS),
             Kind::Thread => Some(THREAD_BITS),
             Kind::SchedContext => Some(SCHED_CONTEXT_BITS),
+            Kind::Reply => Some(REPLY_BITS),
         }
     }
 
@@ -299,6 +306,15 @@ pub enum Error {
     TooDeep,
     /// The receiver of a message does not accept a capability in it.
     NotAccepted,
+    /// `Send` found no receiver waiting.
+    NotReady,
+    /// The other side of a call or receive is gone: the endpoint or the
+    /// Reply object was destroyed.
+    PeerGone,
+    /// The Reply object already holds a thread, or holds no caller.
+    ReplyUsed,
+    /// The wait was ended by suspending the thread.
+    Cancelled,
     /// The model found its own state inconsistent. Never returned when the
     /// invariants hold; the proofs exist to show this cannot be reached.
     Internal,
@@ -443,6 +459,13 @@ pub(crate) struct Obj {
     pub(crate) budget: bool,
     /// Thread: the slot of its revoke in progress.
     pub(crate) revoking: Option<SlotRef>,
+    /// Thread: what it is blocked in.
+    pub(crate) wait: Option<crate::wait::Wait>,
+    /// Thread: how its last wait ended.
+    pub(crate) answer: Option<Result<u64, Error>>,
+    /// Reply: the thread it holds and when that was made: a receiver
+    /// waiting with it, or a caller to be answered.
+    pub(crate) holds: Option<(ObjId, u64)>,
 }
 
 impl Obj {
@@ -482,6 +505,9 @@ impl Obj {
         started: false,
         budget: false,
         revoking: None,
+        wait: None,
+        answer: None,
+        holds: None,
     };
 }
 

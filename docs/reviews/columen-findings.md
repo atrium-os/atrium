@@ -1086,3 +1086,38 @@ right, and spaces, tables and threads are cut loose in bounded steps.
 `Accept::COPIES` now leaves CNodes out; endpoints and notifications are to
 join them when queues exist. The `Recv` encoding of the filter goes in the
 ABI change set that lays out `Recv`.
+
+## Change set 44 (599f0c2..), 2026-12-20: waiting at an endpoint
+
+The rest of item 4 of "Before `columen-core`": queues, blocking, Reply objects.
+
+- **Rules** (spec §6.1.2, new): nothing is in flight (a queued caller keeps its
+  capabilities; the transfer is made and judged at the meeting); the Reply
+  object holds the caller; ending a wait from outside is one step; an endpoint
+  with waiters is destroyed a waiter a step by whoever removes its last
+  capability; a waiting thread has no revoke in progress.
+- **Decisions to review**: (1) no capability is ever in flight, so a queued
+  caller can be refused when it is met, long after its `Call` began; (2) a
+  receiver is judged only when it begins to wait, so taking its endpoint
+  capability away does not dislodge it (a caller is judged again when met:
+  the two sides differ); (3) endpoint destruction reuses the zombie machinery
+  of CNodes (`clear_leaf`, `destroy_step`), with the endpoint as a root or as
+  a member of a CNode's destruction; (4) a receive sends away every caller it
+  cannot serve before it serves one, unbounded but one step each;
+  (5) answering needs only the Reply capability; (6) the caller's slots for
+  the answer are not checked empty until the answer comes.
+- **Model**: `wait.rs` (`Wait`, `State::call`, `recv`, `reply`, `send_now`,
+  `wait_of`, `answer`, `held_by`, `waiters`); `Kind::Reply`; errors `NotReady`,
+  `PeerGone`, `ReplyUsed`, `Cancelled` (all with ABI codes already);
+  `can_run` is false while a thread waits; `Accept::COPIES` leaves endpoints
+  out as well as CNodes; `check()` has the waiting rules and allows a dying
+  endpoint.
+- **Tests**: `tests/wait.rs`, 13. Twenty planted faults, all seen
+  (`/tmp/cs44/mut.py`; one escaped at first, the waiting receiver's filter,
+  and has a test now). Gate threshold 203.
+- **Not covered**: timeouts, priorities and the bound notification; waiting
+  among several cores (a thread that blocks leaves its core; a wake is a
+  dispatch); the revoke measure of the joined tests does not count waiters
+  (a waiter of an endpoint whose last capability is below costs one step);
+  slot addresses of a queued caller are kept resolved in the model, where the
+  kernel resolves them again at the meeting; faults delivered as messages.

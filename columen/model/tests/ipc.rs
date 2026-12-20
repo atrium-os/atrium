@@ -614,7 +614,8 @@ fn the_receiver_says_what_it_accepts() {
     let cases = [
         (Accept::COPIES, (WEAK, Give::Move), false),
         (Accept::COPIES, (OWNED, Give::Move), false),
-        (Accept::COPIES, (OWNED, Give::Copy(Rights::READ)), true),
+        // A copy, but of an endpoint: not without being asked for.
+        (Accept::COPIES, (OWNED, Give::Copy(Rights::READ)), false),
         (Accept::COPIES, (MAPPED, Give::Copy(Rights::READ)), true),
         // Given away, but not with the owner's right.
         (unowned, (WEAK, Give::Move), true),
@@ -666,7 +667,7 @@ fn the_receiver_says_what_it_accepts() {
             assert_eq!(w.s, before);
         }
     }
-    assert_eq!(refused, 6);
+    assert_eq!(refused, 7);
     // A copy can become the last capability to its object, and the last
     // one to a CNode is the one that is costly to delete: a receiver of
     // copies does not take it unless it says so.
