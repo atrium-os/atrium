@@ -1176,7 +1176,12 @@ objects yet).
   (§3.3), so a server that took whatever its clients chose to give it could be
   handed a client's teardown to pay for, an untyped capability with everything
   made from it, or the last capability to a full CNode (review finding C42-1). A
-  server facing clients it does not trust accepts copies only. The encoding of
+  server facing clients it does not trust accepts copies only, and no CNode: a
+  copy can become the last capability to its object, when the sender deletes its
+  own, and the last capability to a CNode is the one whose deletion costs a step
+  per slot, nested CNodes included; every other kind's is bounded (endpoints and
+  notifications will join the CNode when they have queues to cancel). A receiver
+  that wants CNodes from a party it trusts says so. The encoding of
   this argument is fixed with the rest of `Recv` (not in `columen-abi` yet).
 - **A slot is named once in a send**, by either side. Where both sides reach one
   CNode, a slot the sender empties is not one the receiver fills, and nothing

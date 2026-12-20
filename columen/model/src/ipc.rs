@@ -89,6 +89,12 @@ impl Kinds {
         Kinds(self.0 | Kinds::bit(kind))
     }
 
+    /// This set without `kind`.
+    #[must_use]
+    pub const fn without(self, kind: Kind) -> Kinds {
+        Kinds(self.0 & !Kinds::bit(kind))
+    }
+
     /// Whether `kind` is in the set.
     #[must_use]
     pub const fn contains(self, kind: Kind) -> bool {
@@ -117,12 +123,18 @@ impl Accept {
         owner: true,
         kinds: Kinds::ALL,
     };
-    /// Copies only, of any kind: nothing the receiver could be left to
-    /// clean up alone at the time it arrives.
+    /// Copies only, and no CNode: what a server takes from clients it
+    /// does not trust. A copy can become the last capability to its
+    /// object, when the sender deletes its own, and deleting the last
+    /// capability to a CNode costs a step for every slot in it and in
+    /// the CNodes only it holds. No other kind's last capability costs
+    /// its deleter more than a bounded number of steps (review of change
+    /// set 43). Endpoints and notifications join the CNode here when
+    /// they have queues of waiting threads to cancel.
     pub const COPIES: Accept = Accept {
         moved: false,
         owner: false,
-        kinds: Kinds::ALL,
+        kinds: Kinds::ALL.without(Kind::CNode),
     };
 
     fn takes(self, rights: Rights, kind: Kind, give: Give) -> bool {

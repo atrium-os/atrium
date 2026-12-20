@@ -667,6 +667,19 @@ fn the_receiver_says_what_it_accepts() {
         }
     }
     assert_eq!(refused, 6);
+    // A copy can become the last capability to its object, and the last
+    // one to a CNode is the one that is costly to delete: a receiver of
+    // copies does not take it unless it says so.
+    w.s = before.clone();
+    w.s.copy(root(3), w.from(5), Rights::READ).unwrap();
+    let with_cnode = w.s.clone();
+    w.accept = Accept::COPIES;
+    let item = (5, Give::Copy(Rights::READ));
+    assert_eq!(w.send(&[item], &[1]), Err(Error::NotAccepted));
+    assert_eq!(w.s, with_cnode);
+    w.accept.kinds = w.accept.kinds.with(Kind::CNode);
+    assert_eq!(w.send(&[item], &[1]), Ok(BADGE));
+    w.s.check().unwrap();
     // What is accepted is no business of a message without capabilities.
     w.s = before.clone();
     w.accept = Accept {

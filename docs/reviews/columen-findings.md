@@ -1075,3 +1075,14 @@ first pass needs it. Gate threshold 190.
 
 For the next change set (queues, Reply objects, capabilities in flight): the
 revoke measure must count capabilities in flight and queued senders.
+
+## From the review of change set 43 (34fe8e5..839b96f), 2026-12-20
+
+C42-1, C42-2, C42-3 closed, nothing new. On the question asked: copies alone
+do not bound what a receiver may have to pay, because a copy becomes the last
+capability when the sender deletes its own. Only a CNode's last capability is
+costly (a step per slot, nested CNodes too); untyped copies carry no owner's
+right, and spaces, tables and threads are cut loose in bounded steps.
+`Accept::COPIES` now leaves CNodes out; endpoints and notifications are to
+join them when queues exist. The `Recv` encoding of the filter goes in the
+ABI change set that lays out `Recv`.
