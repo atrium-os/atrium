@@ -1,0 +1,63 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * rdna2.h — atrium_gpu_amd_rdna2.ko: the RDNA2 iGPU (GC 10.3) driver's softc
+ * and register access. Nothing here is shared with the RDNA4 modules.
+ */
+#ifndef _ATRIUM_GPU_AMD_RDNA2_H_
+#define _ATRIUM_GPU_AMD_RDNA2_H_
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/bus.h>
+#include <sys/kernel.h>
+#include <sys/lock.h>
+#include <sys/malloc.h>
+#include <sys/mutex.h>
+#include <sys/module.h>
+#include <sys/rman.h>
+#include <machine/bus.h>
+#include <machine/resource.h>
+#include <dev/pci/pcireg.h>
+#include <dev/pci/pcivar.h>
+
+#define RDNA2_IP_NBASE	8
+/* Same layout as rs/ipinfo.rs IpVer / IpInfo (filled by rdna2_rs.rs). */
+struct rdna2_ip_ver {
+	uint8_t		present;
+	uint8_t		major, minor, rev;
+	uint8_t		nbase;
+	uint32_t	base[RDNA2_IP_NBASE];	/* dword segment bases */
+};
+struct rdna2_ip_info {
+	struct rdna2_ip_ver gc, mp0, mp1, sdma0, mmhub, osssys, hdp, nbif, dmu, vcn;
+	uint32_t	nips;
+};
+int	atrium_rdna2_discovery_parse(const uint8_t *bin, size_t len,
+	    struct rdna2_ip_info *out);			/* Rust, rdna2_rs.rs */
+
+struct rdna2_softc {
+	device_t		dev;
+	struct resource		*regs;		/* BAR5, the register file */
+	int			regs_rid;
+	struct rdna2_ip_info	ip;
+	uint32_t		vram_mib;	/* RCC_CONFIG_MEMSIZE */
+	/* NBIO's indirect pair (bytes in BAR5) for registers past BAR5. */
+	bus_size_t		pcie_index, pcie_data;
+	bool			indirect_ok;	/* pair passed its self-check */
+	struct mtx		ind_mtx;	/* serialises the indirect pair */
+};
+
+static inline uint32_t
+rdna2_rreg(struct rdna2_softc *sc, bus_size_t off)
+{
+	return (bus_read_4(sc->regs, off));
+}
+
+static inline void
+rdna2_wreg(struct rdna2_softc *sc, bus_size_t off, uint32_t v)
+{
+	bus_write_4(sc->regs, off, v);
+}
+
+#endif

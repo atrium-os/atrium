@@ -1,0 +1,327 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * rdna2_pci.c — atrium_gpu_amd_rdna2.ko, the RDNA2 generation module
+ * (docs/spec/atrium-gpu-amd-rdna2.md). Stage 1 skeleton: the PCI driver.
+ *
+ * Probe claims an AMD display function only when its IP discovery table says
+ * GC 10.3, and then outbids the RDNA4 base module (BUS_PROBE_SPECIFIC over
+ * its BUS_PROBE_DEFAULT); any other part is left alone. The decision is the
+ * device's own description, never its PCI id.
+ *
+ * Attach maps BAR5, reads the discovery table again into the softc, checks
+ * NBIO's indirect register pair against a register BAR5 also reaches, and
+ * reports the pre-driver state of the PSP, SMU, MMHUB and GC. It writes
+ * nothing but the MM_INDEX window and the PCIE_INDEX2 pointer; it does not
+ * enable bus mastering. Later stages add the PSP ring and microcode load.
+ */
+#include "rdna2.h"
+
+/* SOC15 fixed offsets, needed before discovery (bytes in BAR5). */
+#define MM_INDEX		0x0
+#define MM_DATA			0x4
+#define MM_INDEX_HI		0x18
+#define RCC_CONFIG_MEMSIZE	(0xde3 * 4)	/* VRAM size in MiB */
+#define DISCOVERY_OFFSET_FROM_TOP	(64u << 10)
+#define DISCOVERY_SIZE		(10u << 10)
+
+/* NBIO 7.2-7.5 (nbio_7_2_0_offset.h): PCIE_INDEX2 / PCIE_DATA2, segment 0. */
+#define NBIO72_PCIE_INDEX2	0x000e
+#define NBIO72_PCIE_DATA2	0x000f
+
+/* MP0 13.0.x (dwords in segment 0). */
+#define MP0_C2PMSG_64		0x80	/* ring mailbox, bit 31 = ready */
+#define MP0_C2PMSG_81		0x91	/* sOS sign of life, non-zero = up */
+/* MP1 13.0.5, the APU SMU (smu_v13_0_5_ppt.c), dwords from segment 0. */
+#define MP1_1305_C2PMSG_2	(0xbee142 + 0xb00000 / 4)	/* message */
+#define MP1_1305_C2PMSG_33	(0xbee261 + 0xb00000 / 4)	/* response */
+#define MP1_1305_C2PMSG_34	(0xbee262 + 0xb00000 / 4)	/* argument */
+/* MMHUB 2.3/2.4 (mmhub_2_3_0_offset.h), segment 1. */
+#define MMHUB23_FB_LOCATION_BASE	0x08ec
+#define MMHUB23_FB_LOCATION_TOP		0x08ed
+/* GC 10.3 (gc_10_3_0_offset.h). */
+#define GC103_GB_ADDR_CONFIG	0x13de	/* segment 0 */
+#define GC103_CP_ME_CNTL	0x0f56	/* segment 0 */
+#define GC103_CP_MEC_CNTL	0x0f55	/* segment 0 */
+#define GC103_RLC_CNTL		0x4c00	/* segment 1 */
+
+static MALLOC_DEFINE(M_RDNA2, "atrium_rdna2", "atrium RDNA2 driver");
+
+static bool
+rdna2_is_amd_display(device_t dev)
+{
+	return (pci_get_vendor(dev) == 0x1002 &&
+	    pci_get_class(dev) == PCIC_DISPLAY);
+}
+
+/*
+ * Read and parse the discovery table through the MM_INDEX window of `regs`.
+ * 0, or ENXIO when this is not a part the table describes.
+ */
+static int
+rdna2_read_discovery(struct resource *regs, struct rdna2_ip_info *ip,
+    uint32_t *vram_mib)
+{
+	uint32_t memsize, *buf;
+	uint64_t addr;
+	u_int i;
+	int err;
+
+	if (rman_get_size(regs) < RCC_CONFIG_MEMSIZE + 4)
+		return (ENXIO);
+	memsize = bus_read_4(regs, RCC_CONFIG_MEMSIZE);
+	if (memsize == 0 || memsize == 0xffffffff ||
+	    ((uint64_t)memsize << 20) < DISCOVERY_OFFSET_FROM_TOP)
+		return (ENXIO);
+
+	buf = malloc(DISCOVERY_SIZE, M_RDNA2, M_WAITOK | M_ZERO);
+	addr = ((uint64_t)memsize << 20) - DISCOVERY_OFFSET_FROM_TOP;
+	for (i = 0; i < DISCOVERY_SIZE / 4; i++, addr += 4) {
+		bus_write_4(regs, MM_INDEX,
+		    ((uint32_t)addr & 0x7fffffff) | 0x80000000);
+		bus_write_4(regs, MM_INDEX_HI, (uint32_t)(addr >> 31));
+		buf[i] = bus_read_4(regs, MM_DATA);
+	}
+	err = atrium_rdna2_discovery_parse((const uint8_t *)buf,
+	    DISCOVERY_SIZE, ip);
+	free(buf, M_RDNA2);
+	if (err != 0)
+		return (ENXIO);
+	*vram_mib = memsize;
+	return (0);
+}
+
+static bool
+rdna2_gc_is_ours(const struct rdna2_ip_info *ip)
+{
+	return (ip->gc.present && ip->gc.major == 10 && ip->gc.minor == 3);
+}
+
+static int
+rdna2_probe(device_t dev)
+{
+	struct rdna2_ip_info ip;
+	struct resource *regs;
+	uint32_t mib;
+	int rid, err;
+
+	if (!rdna2_is_amd_display(dev))
+		return (ENXIO);
+	rid = PCIR_BAR(5);
+	regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid, RF_ACTIVE);
+	if (regs == NULL)
+		return (ENXIO);
+	err = rdna2_read_discovery(regs, &ip, &mib);
+	bus_release_resource(dev, SYS_RES_MEMORY, rid, regs);
+	if (err != 0 || !rdna2_gc_is_ours(&ip))
+		return (ENXIO);
+	device_set_descf(dev, "Atrium AMD RDNA2 GPU (gfx10%x%x)", ip.gc.minor,
+	    ip.gc.rev);
+	return (BUS_PROBE_SPECIFIC);
+}
+
+/* Byte offset in BAR5 of register `reg` (dwords) in segment `seg` of `v`. */
+static bool
+rdna2_reg(const struct rdna2_ip_ver *v, u_int seg, uint32_t reg,
+    uint64_t *byte)
+{
+	if (!v->present || seg >= v->nbase)
+		return (false);
+	*byte = ((uint64_t)v->base[seg] + reg) * 4;
+	return (true);
+}
+
+/* A register past BAR5, through PCIE_INDEX2/PCIE_DATA2. */
+static uint32_t
+rdna2_rreg_indirect(struct rdna2_softc *sc, uint64_t byte)
+{
+	uint32_t v;
+
+	mtx_lock(&sc->ind_mtx);
+	rdna2_wreg(sc, sc->pcie_index, (uint32_t)byte);
+	(void)rdna2_rreg(sc, sc->pcie_index);	/* post the index write */
+	v = rdna2_rreg(sc, sc->pcie_data);
+	mtx_unlock(&sc->ind_mtx);
+	return (v);
+}
+
+/*
+ * Any register by byte address: direct inside BAR5, else indirect when the
+ * pair is trusted. Returns false (and logs) when it cannot be reached.
+ */
+static bool
+rdna2_read_any(struct rdna2_softc *sc, uint64_t byte, uint32_t *v)
+{
+	if (byte + 4 <= rman_get_size(sc->regs)) {
+		*v = rdna2_rreg(sc, (bus_size_t)byte);
+		return (true);
+	}
+	if (!sc->indirect_ok || byte > UINT32_MAX - 4) {
+		device_printf(sc->dev, "register %#jx unreachable\n",
+		    (uintmax_t)byte);
+		return (false);
+	}
+	*v = rdna2_rreg_indirect(sc, byte);
+	return (true);
+}
+
+/*
+ * NBIO's indirect pair, checked: RCC_CONFIG_MEMSIZE read both ways must
+ * agree before any register past BAR5 is read through it.
+ */
+static void
+rdna2_indirect_init(struct rdna2_softc *sc)
+{
+	const struct rdna2_ip_ver *nb = &sc->ip.nbif;
+	uint32_t direct, ind;
+
+	sc->indirect_ok = false;
+	if (!nb->present || nb->major != 7 || nb->minor < 2 || nb->minor > 5 ||
+	    nb->nbase < 1) {
+		device_printf(sc->dev, "NBIF %u.%u: no indirect pair known\n",
+		    nb->major, nb->minor);
+		return;
+	}
+	sc->pcie_index = ((bus_size_t)nb->base[0] + NBIO72_PCIE_INDEX2) * 4;
+	sc->pcie_data = ((bus_size_t)nb->base[0] + NBIO72_PCIE_DATA2) * 4;
+	if (sc->pcie_data + 4 > rman_get_size(sc->regs))
+		return;
+	direct = rdna2_rreg(sc, RCC_CONFIG_MEMSIZE);
+	ind = rdna2_rreg_indirect(sc, RCC_CONFIG_MEMSIZE);
+	if (ind != direct) {
+		device_printf(sc->dev, "indirect pair self-check failed "
+		    "(%#x != %#x): registers past BAR5 stay unread\n", ind,
+		    direct);
+		return;
+	}
+	sc->indirect_ok = true;
+}
+
+static void
+rdna2_ip_print(struct rdna2_softc *sc, const char *name,
+    const struct rdna2_ip_ver *v)
+{
+	if (v->present)
+		device_printf(sc->dev, "  %-7s %u.%u.%u (%u segments, base0 "
+		    "%#x)\n", name, v->major, v->minor, v->rev, v->nbase,
+		    v->base[0]);
+	else
+		device_printf(sc->dev, "  %-7s absent\n", name);
+}
+
+static void
+rdna2_report(struct rdna2_softc *sc, const char *name,
+    const struct rdna2_ip_ver *ip, u_int seg, uint32_t reg)
+{
+	uint64_t byte;
+	uint32_t v;
+
+	if (!rdna2_reg(ip, seg, reg, &byte)) {
+		device_printf(sc->dev, "  %-26s no segment %u\n", name, seg);
+		return;
+	}
+	if (rdna2_read_any(sc, byte, &v))
+		device_printf(sc->dev, "  %-26s @ %#09jx = %#010x\n", name,
+		    (uintmax_t)byte, v);
+}
+
+/* What the platform left running, before this driver changes anything. */
+static void
+rdna2_report_state(struct rdna2_softc *sc)
+{
+	struct rdna2_ip_info *ip = &sc->ip;
+
+	device_printf(sc->dev, "pre-driver state:\n");
+	rdna2_report(sc, "PSP C2PMSG_64 (ring)", &ip->mp0, 0, MP0_C2PMSG_64);
+	rdna2_report(sc, "PSP C2PMSG_81 (sOS alive)", &ip->mp0, 0,
+	    MP0_C2PMSG_81);
+	if (ip->mp1.major == 13 && ip->mp1.minor == 0 && ip->mp1.rev == 5) {
+		rdna2_report(sc, "SMU C2PMSG_33 (resp)", &ip->mp1, 0,
+		    MP1_1305_C2PMSG_33);
+	} else {
+		device_printf(sc->dev, "  SMU %u.%u.%u: mailbox not known\n",
+		    ip->mp1.major, ip->mp1.minor, ip->mp1.rev);
+	}
+	if (ip->mmhub.major == 2 && (ip->mmhub.minor == 3 ||
+	    ip->mmhub.minor == 4)) {
+		rdna2_report(sc, "MMHUB FB_LOCATION_BASE", &ip->mmhub, 1,
+		    MMHUB23_FB_LOCATION_BASE);
+		rdna2_report(sc, "MMHUB FB_LOCATION_TOP", &ip->mmhub, 1,
+		    MMHUB23_FB_LOCATION_TOP);
+	}
+	rdna2_report(sc, "GC GB_ADDR_CONFIG", &ip->gc, 0, GC103_GB_ADDR_CONFIG);
+	rdna2_report(sc, "GC CP_ME_CNTL", &ip->gc, 0, GC103_CP_ME_CNTL);
+	rdna2_report(sc, "GC CP_MEC_CNTL", &ip->gc, 0, GC103_CP_MEC_CNTL);
+	rdna2_report(sc, "GC RLC_CNTL", &ip->gc, 1, GC103_RLC_CNTL);
+}
+
+static int
+rdna2_detach(device_t dev)
+{
+	struct rdna2_softc *sc = device_get_softc(dev);
+
+	if (sc->regs != NULL)
+		bus_release_resource(dev, SYS_RES_MEMORY, sc->regs_rid,
+		    sc->regs);
+	sc->regs = NULL;
+	if (mtx_initialized(&sc->ind_mtx))
+		mtx_destroy(&sc->ind_mtx);
+	return (0);
+}
+
+static int
+rdna2_attach(device_t dev)
+{
+	struct rdna2_softc *sc = device_get_softc(dev);
+
+	sc->dev = dev;
+	mtx_init(&sc->ind_mtx, "rdna2 indirect", NULL, MTX_DEF);
+	sc->regs_rid = PCIR_BAR(5);
+	sc->regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &sc->regs_rid,
+	    RF_ACTIVE);
+	if (sc->regs == NULL) {
+		device_printf(dev, "failed to map BAR5\n");
+		rdna2_detach(dev);
+		return (ENXIO);
+	}
+	/* Probe saw GC 10.3; the softc gets its own copy of the table. */
+	if (rdna2_read_discovery(sc->regs, &sc->ip, &sc->vram_mib) != 0 ||
+	    !rdna2_gc_is_ours(&sc->ip)) {
+		device_printf(dev, "IP discovery changed since probe\n");
+		rdna2_detach(dev);
+		return (ENXIO);
+	}
+	device_printf(dev, "%u MiB VRAM carve-out, %u IP instances\n",
+	    sc->vram_mib, sc->ip.nips);
+	rdna2_ip_print(sc, "GC", &sc->ip.gc);
+	rdna2_ip_print(sc, "PSP", &sc->ip.mp0);
+	rdna2_ip_print(sc, "SMU", &sc->ip.mp1);
+	rdna2_ip_print(sc, "SDMA", &sc->ip.sdma0);
+	rdna2_ip_print(sc, "MMHUB", &sc->ip.mmhub);
+	rdna2_ip_print(sc, "OSSSYS", &sc->ip.osssys);
+	rdna2_ip_print(sc, "NBIF", &sc->ip.nbif);
+	rdna2_ip_print(sc, "DCN", &sc->ip.dmu);
+	rdna2_indirect_init(sc);
+	device_printf(dev, "indirect pair %s\n",
+	    sc->indirect_ok ? "self-checked" : "not available");
+	rdna2_report_state(sc);
+	device_printf(dev, "stage 1 skeleton attached; no engine started\n");
+	return (0);
+}
+
+static device_method_t rdna2_methods[] = {
+	DEVMETHOD(device_probe,		rdna2_probe),
+	DEVMETHOD(device_attach,	rdna2_attach),
+	DEVMETHOD(device_detach,	rdna2_detach),
+	DEVMETHOD_END
+};
+
+static driver_t rdna2_driver = {
+	"atrium_gpu_amd_rdna2",
+	rdna2_methods,
+	sizeof(struct rdna2_softc),
+};
+
+DRIVER_MODULE(atrium_gpu_amd_rdna2, pci, rdna2_driver, NULL, NULL);
+MODULE_DEPEND(atrium_gpu_amd_rdna2, pci, 1, 1, 1);
+MODULE_VERSION(atrium_gpu_amd_rdna2, 1);

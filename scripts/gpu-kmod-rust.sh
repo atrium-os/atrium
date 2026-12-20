@@ -48,11 +48,11 @@ build() {
     # module's objdir afresh (the Rust objects are the slow part anyway).
     [ -d "$mdir/gpu" ] && rm -rf "$mdir/gpu"
     make_py -j"$(nproc)" buildkernel KERNCONF="$KERNCONF" -DKERNFAST -DWITHOUT_CLEAN \
-        LOCAL_MODULES_DIR="$DRV" LOCAL_MODULES="base gpu display" \
+        LOCAL_MODULES_DIR="$DRV" LOCAL_MODULES="base gpu display rdna2" \
         MODULES_OVERRIDE= WITHOUT_CTF=yes \
         ATRIUM_BUILD_ID="$(sh "$DRV/build-id.sh")"
     mkdir -p "$OUT"
-    for m in base/atrium_gpu_amd_pci gpu/atrium_gpu_amd display/atrium_gpu_amd_display; do
+    for m in base/atrium_gpu_amd_pci gpu/atrium_gpu_amd display/atrium_gpu_amd_display rdna2/atrium_gpu_amd_rdna2; do
         [ -f "$mdir/$m.ko" ] || { echo "no $mdir/$m.ko" >&2; exit 1; }
         cp "$mdir/$m.ko" "$OUT/"
     done
@@ -61,6 +61,11 @@ build() {
     for s in amd_rs_ioctl amd_syncobj_signal amd_rs_reap amd_rs_eop amd_rs_watchdog amd_hwq_reset_prepare amd_hwq_submit amd_vm_setup; do
         "$NM" "$OUT/atrium_gpu_amd.ko" | grep -q " [tT] $s\$" \
             || { echo "atrium_gpu_amd.ko: $s missing" >&2; exit 1; }
+    done
+    # The RDNA2 module: its C driver and its Rust discovery parser.
+    for s in rdna2_attach atrium_rdna2_discovery_parse; do
+        "$NM" "$OUT/atrium_gpu_amd_rdna2.ko" | grep -q " [tT] $s\$" \
+            || { echo "atrium_gpu_amd_rdna2.ko: $s missing" >&2; exit 1; }
     done
     ls -l "$OUT"
 }

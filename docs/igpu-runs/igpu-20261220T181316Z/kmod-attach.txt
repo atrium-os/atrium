@@ -1,0 +1,24 @@
+FreeBSD 16.0-CURRENT #0 atrium-os-n292420-17070648113a-dirty: Sun Dec 20 23:01:35 IST 2026
+atrium_gpu_amd_rdna20: <Atrium AMD RDNA2 GPU (gfx1036)> port 0xc000-0xc0ff mem 0x200000000000-0x20000fffffff,0x200010000000-0x2000101fffff,0xc0000000-0xc007ffff at device 5.0 on pci0
+atrium_gpu_amd_rdna20: 2048 MiB VRAM carve-out, 30 IP instances
+atrium_gpu_amd_rdna20:   GC      10.3.6 (3 segments, base0 0x1260)
+atrium_gpu_amd_rdna20:   PSP     13.0.5 (5 segments, base0 0x16000)
+atrium_gpu_amd_rdna20:   SMU     13.0.5 (5 segments, base0 0x16000)
+atrium_gpu_amd_rdna20:   SDMA    5.2.6 (3 segments, base0 0x1260)
+atrium_gpu_amd_rdna20:   MMHUB   2.4.1 (3 segments, base0 0x13200)
+atrium_gpu_amd_rdna20:   OSSSYS  5.2.1 (2 segments, base0 0x10a0)
+atrium_gpu_amd_rdna20:   NBIF    7.3.0 (6 segments, base0 0)
+atrium_gpu_amd_rdna20:   DCN     3.1.5 (5 segments, base0 0x12)
+atrium_gpu_amd_rdna20: indirect pair self-checked
+atrium_gpu_amd_rdna20: pre-driver state:
+atrium_gpu_amd_rdna20:   PSP C2PMSG_64 (ring)       @ 0x0058200 = 0x80000000
+atrium_gpu_amd_rdna20:   PSP C2PMSG_81 (sOS alive)  @ 0x0058244 = 0x002e6856
+atrium_gpu_amd_rdna20:   SMU C2PMSG_33 (resp)       @ 0x3b10984 = 0x00000001
+atrium_gpu_amd_rdna20:   MMHUB FB_LOCATION_BASE     @ 0x006a3b0 = 0x0000f400
+atrium_gpu_amd_rdna20:   MMHUB FB_LOCATION_TOP      @ 0x006a3b4 = 0x0000f47f
+atrium_gpu_amd_rdna20:   GC GB_ADDR_CONFIG          @ 0x00098f8 = 0x00000042
+atrium_gpu_amd_rdna20:   GC CP_ME_CNTL              @ 0x00086d8 = 0x15000000
+atrium_gpu_amd_rdna20:   GC CP_MEC_CNTL             @ 0x00086d4 = 0x50000000
+atrium_gpu_amd_rdna20:   GC RLC_CNTL                @ 0x003b000 = 0000000000
+atrium_gpu_amd_rdna20: stage 1 skeleton attached; no engine started
+atrium_gpu_amd_rdna20: detached

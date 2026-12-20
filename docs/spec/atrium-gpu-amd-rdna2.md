@@ -130,3 +130,32 @@ aperture `0x3d0000`..`0x3d1fff`. GC 10.3.6 is powered
 (`CP_ME_CNTL` `0x15000000`, `CP_MEC_CNTL` `0x50000000`) and the RLC
 stopped (`RLC_CNTL` 0): nothing ran microcode since power-on, which is the
 state the driver starts from on every boot.
+
+### The module skeleton (2026-12-20)
+
+`atrium-gpu-amd/rdna2/` builds `atrium_gpu_amd_rdna2.ko`
+(`scripts/gpu-kmod-rust.sh build` now builds it beside the RDNA4 modules
+and gates on its C and Rust symbols). It is its own PCI driver with its own
+softc. It shares only the leaf parsers in `rs/` (discovery, ipinfo) through
+its own crate root `rdna2_rs.rs`, which exports
+`atrium_rdna2_discovery_parse` so it never collides with the base module's
+symbol.
+
+Choosing the driver: probe maps BAR5, reads the discovery table through the
+MM_INDEX window and claims the function only for GC 10.3, at
+`BUS_PROBE_SPECIFIC`. That outbids the RDNA4 base module's
+`BUS_PROBE_DEFAULT` on the iGPU and leaves every other part to it, with no
+change to the RDNA4 code. Attach rereads the table into the softc,
+self-checks NBIO's indirect pair (`ind_mtx` serialises it), reports the
+pre-driver PSP/SMU/MMHUB/GC state and starts nothing.
+
+On the iGPU, in a guest running the box-built `ATRIUM-NODEBUG` kernel
+(`atrium-os-n292420-17070648113a`): `kldload`, then
+`devctl set driver -f vgapci0 atrium_gpu_amd_rdna2`, attached as
+`<Atrium AMD RDNA2 GPU (gfx1036)>` with the same versions and register
+values as the probe. Handing it back to `vgapci` and `kldunload` both
+succeeded. Log: [kmod-attach.txt](../igpu-runs/igpu-20261220T181316Z/kmod-attach.txt).
+
+Next: the PSP ring on the platform PSP (KM ring create through
+`C2PMSG_64`, TMR in the carve-out), then `LOAD_IP_FW` for the TOC, TA and
+the CP/SDMA/RLC images `fw.rs` now parses.
