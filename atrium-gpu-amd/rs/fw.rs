@@ -2,8 +2,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * fw.rs — parse the headers of AMD GPU firmware files (gc_12_0_1_*.bin,
- * psp_14_0_3_*.bin, smu_14_0_3.bin, sdma_7_0_1.bin, dcn_4_0_1_dmcub.bin) for
- * real-silicon bring-up.
+ * psp_14_0_3_*.bin, smu_14_0_3.bin, sdma_7_0_1.bin, dcn_4_0_1_dmcub.bin, and
+ * the RDNA2 APU's gc_10_3_6_*.bin, sdma_5_2_6.bin, psp_13_0_5_toc.bin) for
+ * real-silicon bring-up. This is container format only, shared by every
+ * generation module; which header version a block accepts is the caller's
+ * choice of type (an RDNA4 caller never asks for a v1.0 CP header).
  *
  * Only the container format is read: the headers say where the microcode and
  * data regions start and how big they are. The microcode itself is opaque and
@@ -241,6 +244,111 @@ impl SdmaFw {
             common,
             feature_version: le32(file, b)?,
             ucode: Region::checked(file.len(), le32(file, b + 4)?, le32(file, b + 8)?)?,
+        })
+    }
+}
+
+/// A jump table inside a v1.0 microcode array: `jt_offset` and `jt_size`
+/// count dwords from the array's start. It must lie inside the array.
+fn jump_table(ucode: Region, jt_offset_dw: u32, jt_size_dw: u32) -> Result<Region, FwError> {
+    let off = jt_offset_dw.checked_mul(4).ok_or(FwError::RegionOutOfBounds)?;
+    let size = jt_size_dw.checked_mul(4).ok_or(FwError::RegionOutOfBounds)?;
+    let end = off.checked_add(size).ok_or(FwError::RegionOutOfBounds)?;
+    if end > ucode.size {
+        return Err(FwError::RegionOutOfBounds);
+    }
+    Ok(Region { offset: ucode.offset + off, size })
+}
+
+/// CP microcode on GFX9/10 (CE, PFP, ME, MEC, MEC2): `gfx_firmware_header_v1_0`.
+/// The whole array is the microcode; MEC's jump table sits inside it and the
+/// PSP loads it as its own image (`jt`), with the rest as `ucode_without_jt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GfxV1Fw {
+    pub common: CommonHeader,
+    pub feature_version: u32,
+    pub ucode: Region,
+    pub jt: Region,
+}
+
+impl GfxV1Fw {
+    pub fn parse(file: &[u8]) -> Result<GfxV1Fw, FwError> {
+        let common = CommonHeader::parse(file)?;
+        if common.version().0 != 1 {
+            let (major, minor) = common.version();
+            return Err(FwError::UnknownVersion { major, minor });
+        }
+        let b = COMMON_HEADER_LEN;
+        need_header(&common, b + 12)?;
+        let ucode = common.ucode(file)?;
+        let jt = jump_table(ucode, le32(file, b + 4)?, le32(file, b + 8)?)?;
+        Ok(GfxV1Fw { common, feature_version: le32(file, b)?, ucode, jt })
+    }
+
+    /// The array minus its jump table: what the PSP loads as MEC microcode
+    /// when the jump table is loaded separately. Only defined when the jump
+    /// table ends the array (as in every gfx10 file); otherwise refused.
+    pub fn ucode_without_jt(&self) -> Result<Region, FwError> {
+        if self.jt.offset + self.jt.size != self.ucode.offset + self.ucode.size {
+            return Err(FwError::RegionOutOfBounds);
+        }
+        Ok(Region { offset: self.ucode.offset, size: self.ucode.size - self.jt.size })
+    }
+}
+
+/// SDMA firmware on SDMA 4/5: `sdma_firmware_header_v1_0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SdmaV1Fw {
+    pub common: CommonHeader,
+    pub feature_version: u32,
+    pub ucode_change_version: u32,
+    pub ucode: Region,
+    pub jt: Region,
+}
+
+impl SdmaV1Fw {
+    pub fn parse(file: &[u8]) -> Result<SdmaV1Fw, FwError> {
+        let common = CommonHeader::parse(file)?;
+        if common.version().0 != 1 {
+            let (major, minor) = common.version();
+            return Err(FwError::UnknownVersion { major, minor });
+        }
+        let b = COMMON_HEADER_LEN;
+        need_header(&common, b + 16)?;
+        let ucode = common.ucode(file)?;
+        let jt = jump_table(ucode, le32(file, b + 8)?, le32(file, b + 12)?)?;
+        Ok(SdmaV1Fw {
+            common,
+            feature_version: le32(file, b)?,
+            ucode_change_version: le32(file, b + 4)?,
+            ucode,
+            jt,
+        })
+    }
+}
+
+/// The PSP table of contents on APUs (`psp_firmware_header_v1_x`): the image
+/// is the common header's array; the first descriptor's version is the TOC's
+/// feature version. Later v1.x descriptors are not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PspTocV1 {
+    pub common: CommonHeader,
+    pub feature_version: u32,
+    pub image: Region,
+}
+
+impl PspTocV1 {
+    pub fn parse(file: &[u8]) -> Result<PspTocV1, FwError> {
+        let common = CommonHeader::parse(file)?;
+        if common.version().0 != 1 {
+            let (major, minor) = common.version();
+            return Err(FwError::UnknownVersion { major, minor });
+        }
+        need_header(&common, COMMON_HEADER_LEN + 12)?;
+        Ok(PspTocV1 {
+            common,
+            feature_version: le32(file, COMMON_HEADER_LEN)?,
+            image: common.ucode(file)?,
         })
     }
 }

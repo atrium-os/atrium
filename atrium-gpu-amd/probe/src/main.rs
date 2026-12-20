@@ -112,7 +112,14 @@ fn fw_dir(dir: &Path) {
             f.len(), c.header_version_major, c.header_version_minor, c.header_size_bytes,
             c.ip_version_major, c.ip_version_minor, c.ucode_version
         );
-        let detail = match kind_of(&n) {
+        let kind = match (kind_of(&n), c.header_version_major) {
+            ("rs64", 1) => "gfx-v1",
+            ("sdma", 1) => "sdma-v1",
+            ("psp", 1) if n.contains("_toc") => "psp-toc-v1",
+            ("common", 1) if n.ends_with("_ce.bin") || n.contains("_mec2") => "gfx-v1",
+            (k, _) => k,
+        };
+        let detail = match kind {
             "psp" => fw::PspFw::parse(&f).map(|p| {
                 let mut s = format!(" psp bins={}", p.count);
                 if let Some(a) = p.aux_index { s += &format!(" aux={a}"); }
@@ -131,6 +138,14 @@ fn fw_dir(dir: &Path) {
                 " imu iram @{:#x}+{:#x} dram @{:#x}+{:#x}", p.iram.offset, p.iram.size, p.dram.offset, p.dram.size)),
             "sdma" => fw::SdmaFw::parse(&f).map(|p| format!(
                 " sdma feat {} ucode @{:#x}+{:#x}", p.feature_version, p.ucode.offset, p.ucode.size)),
+            "gfx-v1" => fw::GfxV1Fw::parse(&f).map(|p| format!(
+                " cp v1 feat {} ucode @{:#x}+{:#x} jt @{:#x}+{:#x}",
+                p.feature_version, p.ucode.offset, p.ucode.size, p.jt.offset, p.jt.size)),
+            "sdma-v1" => fw::SdmaV1Fw::parse(&f).map(|p| format!(
+                " sdma v1 feat {} ucode @{:#x}+{:#x} jt @{:#x}+{:#x}",
+                p.feature_version, p.ucode.offset, p.ucode.size, p.jt.offset, p.jt.size)),
+            "psp-toc-v1" => fw::PspTocV1::parse(&f).map(|p| format!(
+                " psp toc v1 feat {:#x} image @{:#x}+{:#x}", p.feature_version, p.image.offset, p.image.size)),
             _ => c.ucode(&f).map(|r| format!(" ucode @{:#x}+{:#x}", r.offset, r.size)),
         };
         match detail {

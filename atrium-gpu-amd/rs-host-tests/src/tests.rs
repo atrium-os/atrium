@@ -1008,3 +1008,73 @@ fn silicon_power_plan_clamps_downward_and_debounces_caps() {
     assert!(cap_change(250, 200, 1_000, &lim));
     assert!(cap_change(250, 300, 10, &lim));
 }
+
+#[test]
+fn gfx_v1_jump_table_inside_array() {
+    // feature 38, jt_offset 12 dw, jt_size 4 dw: a 64-byte array whose last 16 bytes are the JT.
+    let f = fw_file(1, 0, &[38, 12, 4], 64);
+    let p = GfxV1Fw::parse(&f).unwrap();
+    assert_eq!(p.feature_version, 38);
+    assert_eq!(p.ucode, Region { offset: 44, size: 64 });
+    assert_eq!(p.jt, Region { offset: 44 + 48, size: 16 });
+    assert_eq!(p.ucode_without_jt(), Ok(Region { offset: 44, size: 48 }));
+    // A jump table in the middle of the array has no "rest" to load.
+    let mid = GfxV1Fw::parse(&fw_file(1, 0, &[38, 4, 4], 64)).unwrap();
+    assert_eq!(mid.ucode_without_jt(), Err(FwError::RegionOutOfBounds));
+    // Past the array, or overflowing when scaled to bytes.
+    assert_eq!(GfxV1Fw::parse(&fw_file(1, 0, &[38, 14, 4], 64)), Err(FwError::RegionOutOfBounds));
+    assert_eq!(GfxV1Fw::parse(&fw_file(1, 0, &[38, 0x4000_0000, 1], 64)), Err(FwError::RegionOutOfBounds));
+    assert_eq!(GfxV1Fw::parse(&fw_file(1, 0, &[38, 0, u32::MAX], 64)), Err(FwError::RegionOutOfBounds));
+    // An RDNA4 (v2) CP file is not a v1 file, and a short v1 header is refused.
+    assert!(matches!(GfxV1Fw::parse(&fw_file(2, 0, &[0; 7], 8)), Err(FwError::UnknownVersion { .. })));
+    assert_eq!(GfxV1Fw::parse(&fw_file(1, 0, &[38], 8)), Err(FwError::Truncated));
+    // ...and the v2 parser still refuses a v1 file.
+    assert!(matches!(Rs64Fw::parse(&f), Err(FwError::UnknownVersion { major: 1, minor: 0 })));
+}
+
+#[test]
+fn sdma_v1_parses_and_bounds() {
+    // feature, change version, jt_offset dw, jt_size dw
+    let f = fw_file(1, 0, &[52, 9, 8, 8], 64);
+    let p = SdmaV1Fw::parse(&f).unwrap();
+    assert_eq!((p.feature_version, p.ucode_change_version), (52, 9));
+    assert_eq!(p.ucode, Region { offset: 48, size: 64 });
+    assert_eq!(p.jt, Region { offset: 48 + 32, size: 32 });
+    assert_eq!(SdmaV1Fw::parse(&fw_file(1, 0, &[52, 9, 9, 8], 64)), Err(FwError::RegionOutOfBounds));
+    assert!(matches!(SdmaV1Fw::parse(&fw_file(3, 0, &[0; 3], 8)), Err(FwError::UnknownVersion { .. })));
+    assert!(matches!(SdmaFw::parse(&f), Err(FwError::UnknownVersion { major: 1, minor: 0 })));
+}
+
+#[test]
+fn psp_toc_v1_image_is_the_array() {
+    // sos-descriptor triple (fw_version, offset, size), then v1.1's toc/kdb descriptors.
+    let f = fw_file(1, 0, &[0x7, 0, 0, 1, 2, 3, 4, 5, 6], 96);
+    let p = PspTocV1::parse(&f).unwrap();
+    assert_eq!(p.feature_version, 7);
+    assert_eq!(p.image, Region { offset: 68, size: 96 });
+    assert_eq!(PspTocV1::parse(&fw_file(1, 0, &[7], 8)), Err(FwError::Truncated));
+    assert!(matches!(PspTocV1::parse(&fw_file(2, 0, &[0; 3], 8)), Err(FwError::UnknownVersion { .. })));
+}
+
+#[test]
+fn gfx1036_discovery_from_silicon() {
+    // Read from the Ryzen 9 9900X iGPU in a Vaahana guest (docs/igpu-runs/igpu-20261220T180318Z).
+    let b = include_bytes!("../data/gfx1036-discovery.bin");
+    let d = Discovery::parse(b).unwrap();
+    assert_eq!(d.num_dies, 1);
+    let mut gc = None;
+    let mut psp = None;
+    let mut dcn = None;
+    d.for_each_ip(|ip| {
+        match ip.hw_id {
+            hwid::GC => gc = Some((ip.major, ip.minor, ip.revision)),
+            hwid::MP0 => psp = Some((ip.major, ip.minor, ip.revision)),
+            hwid::DMU => dcn = Some((ip.major, ip.minor, ip.revision)),
+            _ => {}
+        }
+    })
+    .unwrap();
+    assert_eq!(gc, Some((10, 3, 6)));
+    assert_eq!(psp, Some((13, 0, 5)));
+    assert_eq!(dcn, Some((3, 1, 5)));
+}
