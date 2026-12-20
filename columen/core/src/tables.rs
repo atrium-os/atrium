@@ -126,7 +126,10 @@ impl<M: Mem> Kernel<M> {
             return Ok(());
         }
         let upper = level.checked_sub(1).ok_or(corrupt)?;
-        if !pte::starts_entry(vaddr, upper) {
+        // A DMA domain's tables are the IOMMU's: another range of
+        // addresses and another entry.
+        let format = pte::Format::of(scap.kind == ObjectType::DmaDomain);
+        if !format.starts_entry(vaddr, upper) {
             return Err(Error::BadArgument.into());
         }
         // Walk to the table of the level above, by the kernel's own
@@ -141,7 +144,9 @@ impl<M: Mem> Kernel<M> {
             .checked_add(1)
             .ok_or(Fault::Corrupt(at.at()))?;
         let above_born = at.born(&self.mem)?;
-        let entry = pte::table_entry(t.body(&self.mem)?);
+        let entry = format
+            .table_entry(t.body(&self.mem)?, level)
+            .ok_or(corrupt)?;
         // Commit.
         self.forget_place(t)?;
         t.set_place(

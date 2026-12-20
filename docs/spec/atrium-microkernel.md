@@ -700,7 +700,16 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
     installed, and only the kernel writes its entries, which is why one type serves
     every level.
   - A table for a DMA domain follows the same rules with the IOMMU's invalidation
-    in place of the TLB's.
+    in place of the TLB's. Its entries are in the IOMMU's format, which is decided
+    when the table is installed: a table goes in only while it is empty, so none of
+    its entries is ever read in the other format. A device's addresses are all the
+    bits the IOMMU's tables translate (48 with four levels); there is no kernel
+    half and no empty first 64 KiB. `Map` refuses (`BadArgument`) the ranges an
+    IOMMU does not translate whatever its tables say: on x86-64 the range in which
+    a device's write is an interrupt message (`0xFEE0_0000` to `0xFEEF_FFFF`) and,
+    with AMD's IOMMU, the bus's own range below 1 TiB (`0xFD_0000_0000` to
+    `0xFF_FFFF_FFFF`). A device never executes, so its entries carry a read and a
+    write permission and nothing else.
 
   The capability model has these rules (`map_table`, `unmap_table`, change set 25):
   a table is installed empty, in one place, with the write right on both

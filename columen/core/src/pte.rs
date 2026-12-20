@@ -14,7 +14,15 @@
 //! granule has the same shape (512 entries, four levels, 48 bits) and
 //! other bits; it gets its own functions when that port is built, chosen
 //! at compile time like the constants in the ABI's per-architecture
-//! part. The IOMMU's format comes with DMA domains.
+//! part.
+//!
+//! A table installed in a DMA domain is read by the IOMMU, in its own
+//! format ([`Format::Iommu`]): AMD's (AMD-Vi), four levels, the first
+//! hardware (kernel spec §15). Same shape, other bits: an entry says
+//! how many levels lie below it, and has a read and a write permission
+//! instead of user, writable and no-execute. Which format a table has
+//! is decided by where it is installed, and a table is installed only
+//! while it is empty, so no entry is ever read in the other format.
 
 use crate::mem::Phys;
 use columen_abi::MAX_TABLE_LEVELS;
@@ -73,14 +81,119 @@ pub(crate) fn index(vaddr: u64, level: u8) -> Option<u64> {
     Some(vaddr.checked_shr(span_bits(level)?)? & TABLE_ENTRIES.checked_sub(1)?)
 }
 
-/// Whether `vaddr` is a user address and the first one an entry of a
-/// table at `level` covers.
-pub(crate) fn starts_entry(vaddr: u64, level: u8) -> bool {
-    let Some(span) = span_bits(level) else {
-        return false;
-    };
-    let low = 1u64.checked_shl(span).map(|s| s.wrapping_sub(1));
-    vaddr.checked_shr(USER_BITS) == Some(0) && low.is_some_and(|low| vaddr & low == 0)
+/// Who reads a table: a processor, or the IOMMU on behalf of a device.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Format {
+    /// An address space's table.
+    Cpu,
+    /// A DMA domain's table.
+    Iommu,
+}
+
+/// Address bits a device's address has: the whole of four levels.
+pub const DMA_BITS: u32 = 48;
+const _: () = assert!(DMA_BITS == PAGE_BITS + INDEX_BITS * 4);
+
+const IOMMU_PRESENT: u64 = 1;
+/// Bits 9 to 11: how many levels of table lie below this entry; 0 in
+/// an entry that maps a page of the size of its level.
+const IOMMU_NEXT_LEVEL_SHIFT: u32 = 9;
+const IOMMU_READ: u64 = 1 << 61;
+const IOMMU_WRITE: u64 = 1 << 62;
+
+/// Device addresses the IOMMU does not translate, whatever the tables
+/// say: a write there is an interrupt message, and the range below
+/// 1 TiB is the bus's own (AMD-Vi). Nothing is mapped in either, so
+/// that no driver believes it has memory there.
+const DMA_HOLES: [(u64, u64); 2] = [
+    (0xfee0_0000, 0xfef0_0000),
+    (0xfd_0000_0000, 0x100_0000_0000),
+];
+
+impl Format {
+    /// The format of a DMA domain's tables, or of an address space's.
+    pub(crate) fn of(dma: bool) -> Format {
+        if dma {
+            Format::Iommu
+        } else {
+            Format::Cpu
+        }
+    }
+
+    /// Whether `vaddr` is an address this kind of space has and the
+    /// first one an entry of a table at `level` covers.
+    pub(crate) fn starts_entry(self, vaddr: u64, level: u8) -> bool {
+        let bits = match self {
+            Format::Cpu => USER_BITS,
+            Format::Iommu => DMA_BITS,
+        };
+        let Some(span) = span_bits(level) else {
+            return false;
+        };
+        let low = 1u64.checked_shl(span).map(|s| s.wrapping_sub(1));
+        vaddr.checked_shr(bits) == Some(0) && low.is_some_and(|low| vaddr & low == 0)
+    }
+
+    /// Whether a frame of `size` bytes may be mapped at `vaddr`, as far
+    /// as the address goes: not in the first 64 KiB of an address
+    /// space, not in a range the IOMMU does not translate.
+    pub(crate) fn may_hold(self, vaddr: u64, size: u64) -> bool {
+        match self {
+            Format::Cpu => vaddr >= MIN_USER_ADDRESS,
+            Format::Iommu => {
+                let end = vaddr.saturating_add(size);
+                DMA_HOLES
+                    .iter()
+                    .all(|(from, to)| end <= *from || vaddr >= *to)
+            }
+        }
+    }
+
+    /// The entry that points to a table of `level` (2 to 4) whose
+    /// first page is at `page`. Access is decided at the last level, so
+    /// every right is open here.
+    pub(crate) fn table_entry(self, page: Phys, level: u8) -> Option<u64> {
+        match self {
+            Format::Cpu => Some(table_entry(page)),
+            Format::Iommu => {
+                // Levels at and below the table pointed to.
+                let below = MAX_TABLE_LEVELS.checked_add(1)?.checked_sub(level)?;
+                if !(1..MAX_TABLE_LEVELS).contains(&below) {
+                    return None;
+                }
+                Some(
+                    page.raw()
+                        | IOMMU_PRESENT
+                        | IOMMU_READ
+                        | IOMMU_WRITE
+                        | u64::from(below).checked_shl(IOMMU_NEXT_LEVEL_SHIFT)?,
+                )
+            }
+        }
+    }
+
+    /// The entry that maps the page at `page` in a table at `level`. A
+    /// device reads it, writes it if `write`, and never runs it; a
+    /// page of the level's own size has no level below it.
+    pub(crate) fn leaf_entry(
+        self,
+        page: u64,
+        level: u8,
+        write: bool,
+        exec: bool,
+        uncached: bool,
+    ) -> u64 {
+        match self {
+            Format::Cpu => leaf_entry(page, level, write, exec, uncached),
+            Format::Iommu => {
+                let mut entry = page | IOMMU_PRESENT | IOMMU_READ;
+                if write {
+                    entry |= IOMMU_WRITE;
+                }
+                entry
+            }
+        }
+    }
 }
 
 /// The entry that points to the table whose first page is at `page`.
@@ -125,15 +238,15 @@ mod tests {
             [1, 2, 3, 4].map(|l| span_bits(l).unwrap()),
             [39, 30, 21, 12]
         );
-        assert!(starts_entry(v, 4));
-        assert!(!starts_entry(v, 3));
-        assert!(starts_entry(5 << 39, 1));
-        assert!(!starts_entry(v | 8, 4));
+        assert!(Format::Cpu.starts_entry(v, 4));
+        assert!(!Format::Cpu.starts_entry(v, 3));
+        assert!(Format::Cpu.starts_entry(5 << 39, 1));
+        assert!(!Format::Cpu.starts_entry(v | 8, 4));
         // The last user address of the top table, and the first that is
         // not.
-        assert!(starts_entry(255 << 39, 1));
-        assert!(!starts_entry(256 << 39, 1));
-        assert!(!starts_entry(u64::MAX << 47, 1));
+        assert!(Format::Cpu.starts_entry(255 << 39, 1));
+        assert!(!Format::Cpu.starts_entry(256 << 39, 1));
+        assert!(!Format::Cpu.starts_entry(u64::MAX << 47, 1));
         let page = Phys::new(0x7000).unwrap();
         assert_eq!(table_entry(page), 0x7007);
         // A page: user, present, not executable unless asked; a large
@@ -144,5 +257,50 @@ mod tests {
         assert_eq!(leaf_entry(0x7000, 4, false, true, false), 0x7005);
         assert_eq!(leaf_entry(0x20_0000, 3, true, false, false), nx | 0x20_0087);
         assert_eq!(leaf_entry(0x7000, 4, true, false, true), nx | 0x701f);
+    }
+
+    #[test]
+    fn a_devices_table_has_the_iommus_bits_and_its_whole_range() {
+        let f = Format::Iommu;
+        let (r, w) = (1u64 << 61, 1u64 << 62);
+        let page = Phys::new(0x7000).unwrap();
+        // A pointer says how many levels lie below it: three under the
+        // top table's entry, one above the last level.
+        assert_eq!(f.table_entry(page, 2), Some(r | w | 0x7000 | 3 << 9 | 1));
+        assert_eq!(f.table_entry(page, 3), Some(r | w | 0x7000 | 2 << 9 | 1));
+        assert_eq!(f.table_entry(page, 4), Some(r | w | 0x7000 | 1 << 9 | 1));
+        assert_eq!(f.table_entry(page, 1), None);
+        assert_eq!(f.table_entry(page, 5), None);
+        assert_eq!(f.table_entry(page, 0), None);
+        // A page: present and readable, writable if asked, no levels
+        // below, at the last level and one above alike; nothing of the
+        // processor's format.
+        assert_eq!(f.leaf_entry(0x7000, 4, false, false, false), r | 0x7001);
+        assert_eq!(f.leaf_entry(0x7000, 4, true, false, false), r | w | 0x7001);
+        assert_eq!(
+            f.leaf_entry(0x20_0000, 3, true, false, false),
+            r | w | 0x20_0001
+        );
+        assert_eq!(Format::Cpu.table_entry(page, 3), Some(0x7007));
+        // All 48 bits are a device's.
+        assert!(f.starts_entry(511 << 39, 1));
+        assert!(f.starts_entry(256 << 39, 1));
+        assert!(!f.starts_entry(1 << 48, 1));
+        assert!(!Format::Cpu.starts_entry(256 << 39, 1));
+        // The two ranges nothing is mapped in, to the byte, for a frame
+        // that begins before one too. Address 0 is a device's.
+        assert!(f.may_hold(0, 4096));
+        assert!(!Format::Cpu.may_hold(0, 4096));
+        assert!(Format::Cpu.may_hold(1 << 16, 4096));
+        assert!(f.may_hold(0xfedf_f000, 4096));
+        assert!(!f.may_hold(0xfee0_0000, 4096));
+        assert!(!f.may_hold(0xfeef_f000, 4096));
+        assert!(f.may_hold(0xfef0_0000, 4096));
+        assert!(f.may_hold(0xfec0_0000, 1 << 21));
+        assert!(!f.may_hold(0xfee0_0000, 1 << 21));
+        assert!(f.may_hold(0xfc_ffff_f000, 4096));
+        assert!(!f.may_hold(0xfd_0000_0000, 4096));
+        assert!(!f.may_hold(0xff_ffe0_0000, 1 << 21));
+        assert!(f.may_hold(0x100_0000_0000, 4096));
     }
 }

@@ -713,15 +713,24 @@ impl SlotAt {
 
     /// The other end of an executable mapping: for a frame capability
     /// the ticket or bound grant it runs through, for one of those the
-    /// frame capability. The link is one the kernel keeps true.
+    /// frame capability. The link is one the kernel keeps true, at
+    /// both ends: the slot it leads to must name this one back. An
+    /// occupied slot alone proves nothing, since another capability
+    /// may have been put where the peer was (review finding C-K2c-1).
     ///
     /// # Errors
-    /// `Corrupt`, `BadAddress` or `NoMemory` if the slot named is not an
-    /// occupied slot.
+    /// `NotAnObject`, `BadAddress` or `NoMemory` if the slot named is
+    /// not an occupied slot; `Corrupt` if it does not name this one.
     pub fn peer<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<SlotAt>, Fault> {
         match word(m, self.0, slot::PEER)? {
             0 => Ok(None),
-            raw => SlotAt::from_link(m, keys, raw).map(Some),
+            raw => {
+                let peer = SlotAt::from_link(m, keys, raw)?;
+                if word(m, peer.0, slot::PEER)? != self.0.raw() {
+                    return Err(Fault::Corrupt(self.0));
+                }
+                Ok(Some(peer))
+            }
         }
     }
 
@@ -1311,12 +1320,26 @@ mod tests {
         // A move carries it, and the other end of a mapping too.
         let to = slot_at(&m, 5);
         ticket.set_peer(&mut m, Some(plain)).unwrap();
+        // A link is one only if the other end names this one back.
+        assert_eq!(ticket.peer(&m, KEYS), Err(Fault::Corrupt(ticket.at())));
+        plain.set_peer(&mut m, Some(ticket)).unwrap();
+        assert_eq!(ticket.peer(&m, KEYS), Ok(Some(plain)));
+        assert_eq!(plain.peer(&m, KEYS), Ok(Some(ticket)));
         ticket.move_to(&mut m, KEYS, to).unwrap();
         assert_eq!(to.grant(&m), Ok(Some(frame)));
         assert_eq!(to.cap(&m, KEYS), Ok(Some(cap)));
-        assert_eq!(to.peer(&m, KEYS), Ok(Some(plain)));
         assert_eq!(ticket.cap(&m, KEYS), Ok(None));
-        // The other end must be an occupied slot.
+        // The move carried the word; the other end is the caller's to
+        // rewrite, and until then neither end is followed.
+        assert_eq!(to.peer(&m, KEYS), Err(Fault::Corrupt(to.at())));
+        assert_eq!(plain.peer(&m, KEYS), Err(Fault::NotAnObject(ticket.at())));
+        plain.set_peer(&mut m, Some(to)).unwrap();
+        assert_eq!(to.peer(&m, KEYS), Ok(Some(plain)));
+        // Another capability where the other end was is not the other
+        // end.
+        bound.set_peer(&mut m, Some(to)).unwrap();
+        assert_eq!(bound.peer(&m, KEYS), Err(Fault::Corrupt(bound.at())));
+        // And it must be an occupied slot.
         plain.clear(&mut m).unwrap();
         assert_eq!(to.peer(&m, KEYS), Err(Fault::NotAnObject(plain.at())));
     }

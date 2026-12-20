@@ -73,6 +73,11 @@ const THIRD: u32 = 10;
 const LAST: u32 = 11;
 const SPARE: u32 = 12;
 const SMALL_COPY: u32 = 13;
+const DOMAIN: u32 = 14;
+const DEVICE_TABLES: [u32; 4] = [15, 16, 17, 18];
+/// Where boot puts the IommuControl capability: the slot before the
+/// last of the root CNode's 32.
+const IOMMU_CONTROL: u32 = 30;
 
 /// An address in the second entry of the third level, above the
 /// 64 KiB nothing is mapped in.
@@ -102,7 +107,7 @@ impl World {
     /// then two small ones, an address space and tables, of which the
     /// top three levels are installed.
     fn new() -> World {
-        let words = ((UNTYPED_HEADER + HEADER_BYTES - BASE) / 8) as usize;
+        let words = ((UNTYPED_HEADER + 3 * HEADER_BYTES - BASE) / 8) as usize;
         let mem = VecMem {
             base: BASE,
             words: vec![0xa5a5_a5a5_a5a5_a5a5; words],
@@ -117,7 +122,10 @@ impl World {
                 untyped_header: Phys::new(UNTYPED_HEADER).unwrap(),
                 untyped_base: Phys::new(BASE).unwrap(),
                 untyped_bits: UNTYPED_BITS,
-                controls: None,
+                controls: Some([
+                    Phys::new(UNTYPED_HEADER + HEADER_BYTES).unwrap(),
+                    Phys::new(UNTYPED_HEADER + 2 * HEADER_BYTES).unwrap(),
+                ]),
             },
         )
         .unwrap();
@@ -164,6 +172,11 @@ impl World {
             other => panic!("not refused: {other:?}"),
         }
         assert!(copy.k == self.k, "a refused call changed the memory");
+    }
+
+    fn map_in(&mut self, space: u32, frame: u32, vaddr: u64, access: Access) -> Result<(), Stop> {
+        self.k
+            .map(self.name(frame), self.name(space), vaddr, access, None)
     }
 
     fn entry(&self, table: u32, index: u64) -> u64 {
@@ -294,4 +307,84 @@ fn no_frame_goes_outside_the_users_addresses() {
     assert_eq!(w.object(SPARE).entries(w.k.mem()).unwrap(), 0);
     w.map(SMALL_COPY, 16 << 12, Access::Read).unwrap();
     assert_eq!(w.entry(SPARE, 16), w.body(SMALL) | NX | 5);
+}
+
+/// A DMA domain's tables are the IOMMU's: its entries, all 48 bits of
+/// a device's addresses, and nothing where the IOMMU translates
+/// nothing. The model has neither entries nor addresses.
+#[test]
+fn a_devices_tables_are_in_the_iommus_format_and_range() {
+    let mut w = World::new();
+    let u = w.name(BOOT_UNTYPED_INDEX);
+    // Not from memory alone, and not by any other capability.
+    w.refused(Error::WrongKind, |w| {
+        w.k.retype(u, ObjectType::DmaDomain, 0, &[w.name(DOMAIN)])
+    });
+    w.refused(Error::WrongKind, |w| {
+        w.k.make_dma_domain(u, w.name(SPACE), w.name(DOMAIN))
+    });
+    w.k.make_dma_domain(u, w.name(IOMMU_CONTROL), w.name(DOMAIN))
+        .unwrap();
+    let tables: Vec<SlotName> = DEVICE_TABLES.iter().map(|t| w.name(*t)).collect();
+    w.k.retype(u, ObjectType::PageTable, 0, &tables).unwrap();
+    // The last entry of the top table: a device's address, and no
+    // user's.
+    let high = 511u64 << 39;
+    let [top, second, third, last] = DEVICE_TABLES;
+    w.k.map_table(w.name(top), w.name(DOMAIN), 0, 1).unwrap();
+    w.refused(Error::BadArgument, |w| {
+        w.k.map_table(w.name(second), w.name(SPACE), high, 2)
+    });
+    w.refused(Error::BadArgument, |w| {
+        w.k.map_table(w.name(second), w.name(DOMAIN), 1 << 48, 2)
+    });
+    for (table, level) in [(second, 2), (third, 3), (last, 4)] {
+        w.k.map_table(w.name(table), w.name(DOMAIN), high, level)
+            .unwrap();
+    }
+    // A pointer: present, readable, writable, and how many levels lie
+    // below it. Nothing of the processor's format.
+    let (r, rw) = (1u64 << 61, 3u64 << 61);
+    assert_eq!(w.entry(top, 511), w.body(second) | rw | 3 << 9 | 1);
+    assert_eq!(w.entry(second, 0), w.body(third) | rw | 2 << 9 | 1);
+    assert_eq!(w.entry(third, 0), w.body(last) | rw | 1 << 9 | 1);
+    // A page a device reads, a large one it writes: no level below,
+    // and no bit that says "large".
+    w.map_in(DOMAIN, SMALL, high, Access::Read).unwrap();
+    assert_eq!(w.entry(last, 0), w.body(SMALL) | r | 1);
+    w.map_in(DOMAIN, LARGE, high + (1 << 21), Access::Write)
+        .unwrap();
+    assert_eq!(w.entry(third, 1), w.body(LARGE) | rw | 1);
+    assert_eq!(w.object(LARGE).dma_writers(w.k.mem()).unwrap(), 1);
+    assert_eq!(w.object(LARGE).cpu_writers(w.k.mem()).unwrap(), 0);
+    // What a device can write is not sealed, and a device runs nothing.
+    w.refused(Error::MappingConflict, |w| w.k.seal(w.name(LARGE)));
+    w.refused(Error::BadArgument, |w| {
+        w.map_in(DOMAIN, SMALL_COPY, high + 4096, Access::Exec)
+    });
+    // Beyond 48 bits there is no address.
+    w.refused(Error::BadArgument, |w| {
+        w.map_in(DOMAIN, SMALL_COPY, 1 << 48, Access::Read)
+    });
+    // Where a device's write is an interrupt message, and in the bus's
+    // own range below 1 TiB, nothing is mapped: the address is refused
+    // before any table is looked for. Next to those ranges the answer
+    // is that there is no table.
+    for hole in [0xfee0_0000, 0xfeef_f000, 0xfd_0000_0000, 0xff_ffff_f000] {
+        w.refused(Error::BadArgument, |w| {
+            w.map_in(DOMAIN, SMALL_COPY, hole, Access::Read)
+        });
+    }
+    for beside in [0xfedf_f000, 0xfef0_0000, 0xfc_ffff_f000, 0x100_0000_0000] {
+        w.refused(Error::NotConfigured, |w| {
+            w.map_in(DOMAIN, SMALL_COPY, beside, Access::Read)
+        });
+    }
+    w.refused(Error::BadArgument, |w| {
+        w.map_in(DOMAIN, LARGE_COPY, 0xfee0_0000, Access::Read)
+    });
+    // Unmapping clears the entry and the device's count.
+    w.k.unmap(w.name(LARGE)).unwrap();
+    assert_eq!(w.entry(third, 1), 0);
+    assert_eq!(w.object(LARGE).dma_writers(w.k.mem()).unwrap(), 0);
 }

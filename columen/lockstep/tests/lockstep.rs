@@ -90,6 +90,9 @@ enum Op {
     Endorse(SlotRef, SlotRef, SlotRef),
     /// A capability bound to the space, from the grant, into the third.
     Bind(SlotRef, SlotRef, SlotRef),
+    /// A DMA domain from the memory, by the control capability, into
+    /// the third slot.
+    MakeDomain(SlotRef, SlotRef, SlotRef),
     Unmap(SlotRef),
     Seal(SlotRef),
 }
@@ -185,6 +188,13 @@ struct Seen {
     running: u64,
     withdrawn: u64,
     moved_running: u64,
+    /// Devices: domains made, tables installed in one, frames mapped
+    /// in one, writable; states with a frame a device can write.
+    domains: u64,
+    domain_tables: u64,
+    device_mapped: u64,
+    device_writable: u64,
+    device_writers: u64,
 }
 
 struct World {
@@ -200,12 +210,20 @@ struct World {
     untyped_bits: u8,
     /// The index at which each table was last installed below another.
     index_of: HashMap<u16, u64>,
+    /// For each table last installed below another: whether that was
+    /// in a DMA domain, and at which level. It says what the entry
+    /// that points to the table looks like.
+    form_of: HashMap<u16, (bool, u8)>,
     /// Whether boot made the control objects.
     full: bool,
 }
 
 fn rights(r: Rights) -> columen_abi::Rights {
     columen_abi::Rights::from_raw(r.bits()).unwrap()
+}
+
+fn is_space(k: Kind) -> bool {
+    matches!(k, Kind::AddressSpace | Kind::DmaDomain)
 }
 
 fn kind_of(k: Kind) -> ObjectType {
@@ -217,6 +235,7 @@ fn kind_of(k: Kind) -> ObjectType {
         Kind::PageTable => ObjectType::PageTable,
         Kind::ExecGrant => ObjectType::ExecGrant,
         Kind::IommuControl => ObjectType::IommuControl,
+        Kind::DmaDomain => ObjectType::DmaDomain,
         other => panic!("kind {other:?} is not built in the kernel yet"),
     }
 }
@@ -345,6 +364,7 @@ impl World {
             history: Vec::new(),
             untyped_bits,
             index_of: HashMap::new(),
+            form_of: HashMap::new(),
             full,
         };
         if full {
@@ -408,7 +428,7 @@ impl World {
             }
             let above = self.model.table_parent(at)?;
             match self.model.obj_view(above).unwrap().kind {
-                Some(Kind::AddressSpace) => {
+                Some(Kind::AddressSpace | Kind::DmaDomain) => {
                     indexes.reverse();
                     return (self.model.table_of(above) == Some(at)).then_some((above, indexes));
                 }
@@ -430,7 +450,7 @@ impl World {
             .slot_view(space)
             .ok()
             .and_then(|v| v.cap)
-            .filter(|c| c.kind == Kind::AddressSpace)
+            .filter(|c| is_space(c.kind))
             .map(|c| c.obj);
         let top = space.and_then(|s| self.model.table_of(s));
         match at {
@@ -476,9 +496,14 @@ impl World {
             .map_or(12, |c| self.model.obj_view(c.obj).unwrap().bits);
         let level = if bits == 21 { 3 } else { 4 };
         let pages = if bits == 21 { 1 } else { 1u64 << (bits - 12) };
-        let space = view(space)
-            .filter(|c| c.kind == Kind::AddressSpace)
-            .map(|c| c.obj);
+        let space_cap = view(space).filter(|c| is_space(c.kind));
+        // A device's addresses begin at 0; an address space's first
+        // 64 KiB hold nothing.
+        let lowest = match space_cap {
+            Some(c) if c.kind == Kind::DmaDomain => 0,
+            _ => columen_core::MIN_USER_ADDRESS,
+        };
+        let space = space_cap.map(|c| c.obj);
         let top = space.and_then(|s| self.model.table_of(s));
         if let Some((s, indexes)) = self.path(under) {
             if Some(s) == space && indexes.len() + 1 == level {
@@ -493,7 +518,7 @@ impl World {
                 // The first free run of entries, past the 64 KiB at the
                 // bottom that the kernel maps nothing in.
                 let free = (0..512 / pages).map(|n| n * pages).find(|first| {
-                    address(*first) >= columen_core::MIN_USER_ADDRESS
+                    address(*first) >= lowest
                         && (0..pages).all(|k| h.entry(self.kernel.mem(), first + k).unwrap() == 0)
                 });
                 if let Some(first) = free {
@@ -610,6 +635,12 @@ impl World {
                 if m.is_ok() {
                     let obj = self.model.slot_view(*table).unwrap().cap.unwrap().obj;
                     self.index_of.insert(obj.0, index);
+                    let dma =
+                        self.model.slot_view(*space).unwrap().cap.unwrap().kind == Kind::DmaDomain;
+                    self.form_of.insert(obj.0, (dma, level));
+                    if dma {
+                        self.seen.domain_tables += 1;
+                    }
                     match level {
                         1 => self.seen.tops += 1,
                         4 => self.seen.last_level += 1,
@@ -650,6 +681,12 @@ impl World {
                     if *access == Access::Write {
                         self.seen.mapped_writable += 1;
                     }
+                    if self.model.slot_view(*frame).unwrap().mapping.unwrap().dma {
+                        self.seen.device_mapped += 1;
+                        if *access == Access::Write {
+                            self.seen.device_writable += 1;
+                        }
+                    }
                     if let (Access::Exec, Some(g)) = (access, grant) {
                         let cap = self.model.slot_view(*g).unwrap().cap.unwrap();
                         if cap.ticket.is_some() {
@@ -669,6 +706,24 @@ impl World {
                 let k = self
                     .kernel
                     .endorse(self.name(*frame), self.name(*grant), self.name(*dst));
+                (from_model(m, |()| true), from_kernel(k, |()| true))
+            }
+            Op::MakeDomain(untyped, control, dst) => {
+                let m = self.model.make_dma_domain(*untyped, *control, *dst);
+                let k = self.kernel.make_dma_domain(
+                    self.name(*untyped),
+                    self.name(*control),
+                    self.name(*dst),
+                );
+                if m.is_ok() && k.is_ok() {
+                    let obj = self.model.slot_view(*dst).unwrap().cap.unwrap().obj;
+                    let h = self.kernel.cap(self.slot_at(*dst)).unwrap().unwrap().object;
+                    if self.old_headers.remove(&h.at().raw()) {
+                        self.seen.reused_headers += 1;
+                    }
+                    assert!(self.headers.insert(obj.0, h).is_none());
+                    self.seen.domains += 1;
+                }
                 (from_model(m, |()| true), from_kernel(k, |()| true))
             }
             Op::Bind(grant, space, dst) => {
@@ -915,6 +970,9 @@ impl World {
             if o.sealed {
                 self.seen.sealed += 1;
             }
+            if o.dma_writers > 0 {
+                self.seen.device_writers += 1;
+            }
             let parent = h.parent(mem, KEYS).unwrap();
             assert_eq!(
                 parent,
@@ -987,7 +1045,7 @@ impl World {
                     }
                 }
                 Kind::Frame | Kind::ExecGrant | Kind::IommuControl => {}
-                Kind::AddressSpace => {
+                Kind::AddressSpace | Kind::DmaDomain => {
                     assert_eq!(
                         h.top(mem, KEYS).unwrap(),
                         self.model.table_of(ObjId(id)).map(|t| self.headers[&t.0]),
@@ -1035,7 +1093,14 @@ impl World {
                         if self.model.obj_view(ObjId(*other)).unwrap().kind == Some(Kind::PageTable)
                             && self.model.table_parent(ObjId(*other)) == Some(me)
                         {
-                            let entry = oh.body(mem).unwrap().raw() | 7;
+                            // As a processor reads it, or as the
+                            // IOMMU does: present, readable, writable
+                            // and the number of levels below.
+                            let entry = oh.body(mem).unwrap().raw()
+                                | match self.form_of[other] {
+                                    (false, _) => 7,
+                                    (true, level) => (3 << 61) | (u64::from(5 - level) << 9) | 1,
+                                };
                             let old = want.insert(self.index_of[other], (entry, oh.at().raw()));
                             assert!(old.is_none(), "two tables at one index: {ctx}");
                         }
@@ -1054,13 +1119,18 @@ impl World {
                         let record = self.slot_at(slot).mapping(mem).unwrap().unwrap();
                         let f = self.model.obj_view(frame).unwrap();
                         let body = self.headers[&frame.0].body(mem).unwrap().raw();
-                        let mut flags = match mapping.access {
-                            Access::Read => (1u64 << 63) | 5,
-                            Access::Write => (1u64 << 63) | 7,
-                            Access::Exec => 5,
+                        let mut flags = match (mapping.dma, mapping.access) {
+                            (false, Access::Read) => (1u64 << 63) | 5,
+                            (false, Access::Write) => (1u64 << 63) | 7,
+                            (false, Access::Exec) => 5,
+                            (true, Access::Read) => (1 << 61) | 1,
+                            (true, Access::Write) => (3 << 61) | 1,
+                            (true, Access::Exec) => panic!("a device runs nothing: {ctx}"),
                         };
                         let pages = if f.bits == 21 {
-                            flags |= 0x80;
+                            if !mapping.dma {
+                                flags |= 0x80;
+                            }
                             1
                         } else {
                             1u64 << (f.bits - 12)
@@ -1415,6 +1485,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::Seal(..)
             | Op::Endorse(..)
             | Op::Bind(..)
+            | Op::MakeDomain(..)
     );
     if by_slot_only || !rng.chance(40) {
         return op;
@@ -1456,7 +1527,8 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::Unmap(..)
         | Op::Seal(..)
         | Op::Endorse(..)
-        | Op::Bind(..) => unreachable!(),
+        | Op::Bind(..)
+        | Op::MakeDomain(..) => unreachable!(),
     };
     Op::At(root, at)
 }
@@ -1470,8 +1542,28 @@ fn slot_of(w: &World, rng: &mut Rng, kind: Kind) -> SlotRef {
     full_slot(w, rng)
 }
 
+/// A slot with an address space, or often a DMA domain if there is one.
+fn space_slot(w: &World, rng: &mut Rng) -> SlotRef {
+    let domains = w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::DmaDomain));
+    match rng.pick(&domains) {
+        Some(d) if rng.chance(60) => d,
+        _ => slot_of(w, rng, Kind::AddressSpace),
+    }
+}
+
 /// A call about page tables, for a world that has memory for them.
 fn table_op(w: &World, rng: &mut Rng) -> Op {
+    if w.full && rng.chance(3) {
+        return Op::MakeDomain(
+            untyped_slot(w, rng),
+            if rng.chance(85) {
+                slot_of(w, rng, Kind::IommuControl)
+            } else {
+                full_slot(w, rng)
+            },
+            empty_slot(w, rng),
+        );
+    }
     if w.full && rng.chance(12) {
         return if rng.chance(60) {
             Op::Endorse(
@@ -1482,7 +1574,7 @@ fn table_op(w: &World, rng: &mut Rng) -> Op {
         } else {
             Op::Bind(
                 slot_of(w, rng, Kind::ExecGrant),
-                slot_of(w, rng, Kind::AddressSpace),
+                space_slot(w, rng),
                 empty_slot(w, rng),
             )
         };
@@ -1518,7 +1610,22 @@ fn table_op(w: &World, rng: &mut Rng) -> Op {
                 .copied()
                 .filter(|t| w.path(*t).is_some_and(|(_, indexes)| indexes.len() == 3))
                 .collect();
-            let under = if rng.chance(85) && !last.is_empty() {
+            // Mostly one of the space the frame is to go into.
+            let space = space_slot(w, rng);
+            let space_obj = w
+                .model
+                .slot_view(space)
+                .ok()
+                .and_then(|v| v.cap)
+                .map(|c| c.obj);
+            let own: Vec<ObjId> = last
+                .iter()
+                .copied()
+                .filter(|t| w.path(*t).map(|(s, _)| s) == space_obj)
+                .collect();
+            let under = if rng.chance(70) && !own.is_empty() {
+                rng.pick(&own)
+            } else if rng.chance(85) && !last.is_empty() {
                 rng.pick(&last)
             } else {
                 rng.pick(&tables)
@@ -1539,7 +1646,7 @@ fn table_op(w: &World, rng: &mut Rng) -> Op {
                 if let Some(frame) = rng.pick(&frames) {
                     return Op::Map(
                         frame,
-                        slot_of(w, rng, Kind::AddressSpace),
+                        space,
                         under,
                         if rng.chance(90) { Access::Exec } else { access },
                         Some(g),
@@ -1553,7 +1660,7 @@ fn table_op(w: &World, rng: &mut Rng) -> Op {
             };
             Op::Map(
                 slot_of(w, rng, Kind::Frame),
-                slot_of(w, rng, Kind::AddressSpace),
+                space,
                 under,
                 if rng.chance(8) { Access::Exec } else { access },
                 grant,
@@ -1589,11 +1696,7 @@ fn table_op(w: &World, rng: &mut Rng) -> Op {
                     )
                 }
             };
-            Op::MapTable(
-                slot_of(w, rng, Kind::PageTable),
-                slot_of(w, rng, Kind::AddressSpace),
-                at,
-            )
+            Op::MapTable(slot_of(w, rng, Kind::PageTable), space_slot(w, rng), at)
         }
         _ => Op::UnmapTable(slot_of(w, rng, Kind::PageTable)),
     }
@@ -2097,8 +2200,9 @@ fn page_tables_go_in_and_come_out_alike_in_both() {
 /// A world with the control objects, four levels of tables, three
 /// frames (one sealed, with a ticket) and a capability bound to the
 /// address space, in three CNodes. Returns the second and third CNode.
-fn grant_world() -> (World, ObjId, ObjId) {
-    let mut w = World::boot_full();
+fn grant_world() -> (Box<World>, ObjId, ObjId) {
+    // Boxed: a world is large, and these worlds are built in steps.
+    let mut w = Box::new(World::boot_full());
     let make = |w: &mut World, kind, bits, dsts: Vec<SlotRef>| {
         w.apply(&Op::Retype {
             untyped: S::BOOT_UNTYPED_SLOT,
@@ -2355,6 +2459,223 @@ fn a_ticket_does_not_outlive_its_frame_into_the_next_one() {
     w.apply(&Op::Endorse(frame, S::exec_grant_slot(), new))
         .unwrap();
     assert_eq!(w.apply(&exec(new)), Ok(true));
+}
+
+/// `grant_world` with a DMA domain in the third CNode and a fourth
+/// CNode holding the domain's four levels of tables, installed.
+fn dma_world() -> (Box<World>, ObjId, ObjId, ObjId) {
+    let (mut w, second, third) = grant_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let domain = at(third, 2);
+    w.apply(&Op::MakeDomain(
+        S::BOOT_UNTYPED_SLOT,
+        S::iommu_control_slot(),
+        domain,
+    ))
+    .unwrap();
+    let make = |w: &mut World, kind, dsts: Vec<SlotRef>| {
+        w.apply(&Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts,
+        })
+        .unwrap();
+    };
+    make(&mut w, Kind::CNode, vec![at(third, 3)]);
+    let object = |w: &World, r: SlotRef| w.model.slot_view(r).unwrap().cap.unwrap().obj;
+    let fourth = object(&w, at(third, 3));
+    make(
+        &mut w,
+        Kind::PageTable,
+        (0..3).map(|i| at(fourth, i)).collect(),
+    );
+    make(&mut w, Kind::PageTable, vec![at(fourth, 3)]);
+    let chain = [
+        TableAt::Top,
+        TableAt::Lower,
+        TableAt::Under(object(&w, at(fourth, 1))),
+        TableAt::Under(object(&w, at(fourth, 2))),
+    ];
+    for (i, place) in chain.into_iter().enumerate() {
+        w.apply(&Op::MapTable(at(fourth, i as u16), domain, place))
+            .unwrap();
+    }
+    (w, second, third, fourth)
+}
+
+/// Devices in the random run: domains, their tables, frames a device
+/// reads and writes beside the mappings of processors.
+#[test]
+fn device_mappings_come_and_go_alike_in_both() {
+    const PER_WORLD: u64 = 200;
+    let worlds = steps() / 4 / PER_WORLD;
+    let mut total = Seen::default();
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0xd6e8_feb8_6659_fd93) | 1);
+        let (mut w, _, _, _) = dma_world();
+        for _ in 0..PER_WORLD {
+            let live = |c: &ObjId| !w.model.obj_view(*c).unwrap().dying;
+            if !w.cnodes().iter().any(live) {
+                break;
+            }
+            let op = any_op(&w, &mut rng);
+            let _ = w.apply(&op);
+        }
+        let s = std::mem::take(&mut w.seen);
+        total.done += s.done;
+        total.mapped += s.mapped;
+        total.domains += s.domains;
+        total.domain_tables += s.domain_tables;
+        total.device_mapped += s.device_mapped;
+        total.device_writable += s.device_writable;
+        total.device_writers += s.device_writers;
+        total.orphan_mappings += s.orphan_mappings;
+        total.ran_by_ticket += s.ran_by_ticket;
+        total.ran_by_grant += s.ran_by_grant;
+        total.seals += s.seals;
+        for (name, n) in s.refused {
+            *total.refused.entry(name).or_default() += n;
+        }
+    }
+    println!("{total:?}");
+    assert!(total.domains > worlds, "no domain beyond the first");
+    assert!(
+        total.domain_tables > 4 * worlds,
+        "no table went into a domain beyond the first four"
+    );
+    assert!(
+        total.device_mapped > worlds / 2 && total.device_writable > worlds / 5,
+        "frames were rarely mapped for a device"
+    );
+    assert!(total.device_writers > 0 && total.orphan_mappings > 0);
+    assert!(total.ran_by_ticket + total.ran_by_grant > 0);
+    for name in [
+        "WrongKind",
+        "NoRights",
+        "BadArgument",
+        "AlreadyMapped",
+        "NotConfigured",
+        "Sealed",
+        "MappingConflict",
+    ] {
+        assert!(
+            total.refused.contains_key(name),
+            "never refused with {name}"
+        );
+    }
+}
+
+/// A device's write counts like a processor's: against sealing and
+/// against running. Written out.
+#[test]
+fn a_device_writes_only_what_is_neither_sealed_nor_run() {
+    let (mut w, second, third, fourth) = dma_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let object = |w: &World, r: SlotRef| w.model.slot_view(r).unwrap().cap.unwrap().obj;
+    let (space, domain) = (root(2), at(third, 2));
+    let last = object(&w, at(second, 3));
+    let device_last = object(&w, at(fourth, 3));
+    let (sealed, plain, big) = (at(second, 4), at(second, 5), at(second, 6));
+    let bound = at(third, 1);
+    let to_device = |frame, access| Op::Map(frame, domain, device_last, access, None);
+
+    // Only the IommuControl capability makes a domain, with the write
+    // right; memory alone does not.
+    assert_eq!(
+        w.apply(&Op::MakeDomain(
+            S::BOOT_UNTYPED_SLOT,
+            S::exec_grant_slot(),
+            at(fourth, 4)
+        )),
+        Err("WrongKind")
+    );
+    w.apply(&Op::Copy(
+        S::iommu_control_slot(),
+        at(fourth, 5),
+        Rights::READ,
+    ))
+    .unwrap();
+    assert_eq!(
+        w.apply(&Op::MakeDomain(
+            S::BOOT_UNTYPED_SLOT,
+            at(fourth, 5),
+            at(fourth, 4)
+        )),
+        Err("NoRights")
+    );
+    assert_eq!(
+        w.apply(&Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::DmaDomain,
+            bits: 0,
+            dsts: vec![at(fourth, 4)],
+        }),
+        Err("WrongKind")
+    );
+    w.apply(&Op::Delete(at(fourth, 5), 100)).unwrap();
+
+    // What a device can write is not sealed and does not run.
+    assert_eq!(w.apply(&to_device(plain, Access::Write)), Ok(true));
+    assert_eq!(w.apply(&Op::Seal(plain)), Err("MappingConflict"));
+    w.apply(&Op::Copy(plain, at(fourth, 4), Rights::ALL))
+        .unwrap();
+    assert_eq!(
+        w.apply(&Op::Map(
+            at(fourth, 4),
+            space,
+            last,
+            Access::Exec,
+            Some(bound)
+        )),
+        Err("MappingConflict")
+    );
+    // What is sealed a device reads and does not write.
+    w.apply(&Op::Copy(sealed, at(fourth, 5), Rights::ALL))
+        .unwrap();
+    assert_eq!(
+        w.apply(&to_device(at(fourth, 5), Access::Write)),
+        Err("Sealed")
+    );
+    assert_eq!(w.apply(&to_device(at(fourth, 5), Access::Read)), Ok(true));
+    // A device runs nothing, grant or no grant.
+    assert_eq!(
+        w.apply(&Op::Map(
+            big,
+            domain,
+            device_last,
+            Access::Exec,
+            Some(bound)
+        )),
+        Err("BadArgument")
+    );
+    // What runs, a device does not write.
+    assert_eq!(
+        w.apply(&Op::Map(at(fourth, 4), space, last, Access::Read, None)),
+        Ok(true)
+    );
+    assert_eq!(w.apply(&Op::Unmap(plain)), Ok(true));
+    assert_eq!(
+        w.apply(&Op::Map(plain, space, last, Access::Exec, Some(bound))),
+        Ok(true)
+    );
+    w.apply(&Op::Copy(plain, at(fourth, 6), Rights::ALL))
+        .unwrap();
+    assert_eq!(
+        w.apply(&to_device(at(fourth, 6), Access::Write)),
+        Err("MappingConflict")
+    );
+    assert_eq!(w.apply(&to_device(at(fourth, 6), Access::Read)), Ok(true));
+    // A grant is bound to an address space, never to a domain.
+    w.apply(&Op::Delete(at(fourth, 6), 100)).unwrap();
+    assert_eq!(
+        w.apply(&Op::Bind(S::exec_grant_slot(), domain, at(fourth, 6))),
+        Err("WrongKind")
+    );
+    // The domain goes; what was mapped in it is unmapped by its
+    // capability like any mapping whose table is cut loose.
+    assert_eq!(w.apply(&Op::Delete(domain, 100)), Ok(true));
+    assert_eq!(w.apply(&Op::Unmap(at(fourth, 5))), Ok(true));
 }
 
 /// What the model cannot ask, having no addresses: a table goes in only

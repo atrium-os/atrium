@@ -21,6 +21,7 @@
 
 mod addr;
 mod check;
+mod dma;
 mod frames;
 mod grants;
 mod handle;
@@ -41,4 +42,4 @@ pub use kernel::{
 pub use layout::{HEADER_BYTES, HEADER_WORDS, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTES, SLOT_WORDS};
 pub use mem::{ArrayMem, Fault, Mem, Phys};
 pub use object::Place;
-pub use pte::{MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};
+pub use pte::{DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};

@@ -1230,7 +1230,9 @@ impl<M: Mem> Kernel<M> {
         size_bits: u8,
         dsts: &[SlotName],
     ) -> Result<(), Stop> {
-        // The other kinds are not built yet (steps K2 to K4).
+        // The other kinds are not built yet (steps K3 and K4), or are
+        // made by a call of their own that asks for more than memory
+        // (a DMA domain: `make_dma_domain`).
         if !matches!(
             kind,
             ObjectType::Untyped
@@ -1241,6 +1243,18 @@ impl<M: Mem> Kernel<M> {
         ) {
             return Err(Error::WrongKind.into());
         }
+        self.make(untyped, kind, size_bits, dsts)
+    }
+
+    /// `retype` for any kind the kernel can make, the caller having
+    /// decided that this caller may make this kind.
+    pub(crate) fn make(
+        &mut self,
+        untyped: SlotName,
+        kind: ObjectType,
+        size_bits: u8,
+        dsts: &[SlotName],
+    ) -> Result<(), Stop> {
         let us = self.validate(untyped)?;
         let ucap = self
             .cap(us)?
@@ -1282,7 +1296,11 @@ impl<M: Mem> Kernel<M> {
             // A frame is any power of two from one page to one large
             // page; 0 asks for the smallest.
             ObjectType::Frame if (PAGE_BITS..=MAX_FRAME_BITS).contains(&size_bits) => size_bits,
-            ObjectType::Frame | ObjectType::AddressSpace if size_bits == 0 => PAGE_BITS,
+            ObjectType::Frame | ObjectType::AddressSpace | ObjectType::DmaDomain
+                if size_bits == 0 =>
+            {
+                PAGE_BITS
+            }
             ObjectType::PageTable if size_bits == 0 => PAGE_TABLE_BITS,
             _ => return Err(Error::BadArgument.into()),
         };

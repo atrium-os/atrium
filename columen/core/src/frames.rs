@@ -96,12 +96,15 @@ impl<M: Mem> Kernel<M> {
         let corrupt = Fault::Corrupt(f.at());
         let bits = f.bits(&self.mem)?;
         let (level, pages) = shape(bits).ok_or(corrupt)?;
-        // The address: the user's, a multiple of the frame's size, and
-        // not in the first 64 KiB.
+        // The address: one this kind of space has, a multiple of the
+        // frame's size, and not where nothing is mapped (the first
+        // 64 KiB of an address space, the ranges an IOMMU does not
+        // translate).
         let size = 1u64.checked_shl(u32::from(bits)).ok_or(corrupt)?;
-        if !pte::starts_entry(vaddr, MAX_TABLE_LEVELS)
+        let format = pte::Format::of(dma);
+        if !format.starts_entry(vaddr, MAX_TABLE_LEVELS)
             || vaddr & size.wrapping_sub(1) != 0
-            || vaddr < pte::MIN_USER_ADDRESS
+            || !format.may_hold(vaddr, size)
         {
             return Err(Error::BadArgument.into());
         }
@@ -233,7 +236,7 @@ impl<M: Mem> Kernel<M> {
             table.set_entry(
                 &mut self.mem,
                 i,
-                pte::leaf_entry(page, level, write, exec, device),
+                format.leaf_entry(page, level, write, exec, device),
                 0,
             )?;
         }

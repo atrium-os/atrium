@@ -1925,3 +1925,67 @@ not reach): 27 found at first. Of the three not found:
 Not reached in the kernel yet, and so not tested there: an executable mapping of
 a device frame or in a DMA domain (no device memory and no domains before the
 second half).
+
+## From the review of step K2, third part, first half (b4284eb..86e3288), 2026-12-21
+
+No High. The decisions put to the review stand.
+
+| Id | Rank | Finding | Answer |
+|---|---|---|---|
+| C-K2c-1 | med-low | the link between the two ends of an executable mapping was followed with a check that some occupied slot is there. After a kernel bug that left it stale, another capability in that slot would pass, and removing a grant would drop someone else's mapping | **fixed**: following the link requires the slot it leads to to name this one back, and is a fault otherwise (`SlotAt::peer`). Unit test with a one-sided link, a moved end and another capability in the place; the lockstep comparison already requires both ends after every call. Planted fault d20 |
+| | optional | the mapping record is not under the slot's check | not done: it would mean a hash at every map and unmap; the record leads only to a table found by address and birth stamp, and its entries are cleared only where they are non-zero. To weigh again with the measurements at M1 |
+| | asked | the control capabilities' places in the root CNode as ABI constants, never the kernel's own slot | open, **before any root-task code**: boot refuses a root CNode too small for them today |
+| | asked | is the writable-while-executable check among the planted faults | yes, g13, found |
+
+## Step K2, third part, second half (86e3288..), 2026-12-21: DMA domains
+
+`core/src/dma.rs` (`IommuControl.MakeDomain`), `pte::Format`, and the DMA cases
+of `MapTable` and `Map`. This ends step K2 except for device memory, below.
+
+- **Making a domain** needs the IommuControl capability with the write right and
+  is otherwise a `Retype`; `Retype` itself refuses the kind. A domain is an
+  object of one page like an address space, and like it has a top table
+  installed with `MapTable`.
+- **The IOMMU's format.** A table installed in a domain gets its pointer entries
+  and its page entries in AMD's IOMMU format (the first hardware): present, a
+  read and a write permission, and in a pointer the number of levels below it. A
+  page entry of the level's own size has no level below, at the last level and
+  one above alike; there is no "large" bit. The format is decided by the space the
+  call names, at install and at map; a table is installed only while empty, so
+  no entry is read or cleared in the other format (clearing writes zero in
+  both).
+- **A device's addresses.** All 48 bits, the upper half of the top table
+  included; address 0 is an address. `Map` refuses the interrupt-message range
+  and the bus's own range below 1 TiB before it looks for a table.
+- **A device's write counts** in the frame's second count: against `Seal`,
+  against an executable mapping, and a sealed frame is not mapped writable for a
+  device either. A device runs nothing (`BadArgument`), and a grant is not bound
+  to a domain (`WrongKind`).
+- **Where the bit positions come from**: FreeBSD's AMD IOMMU driver
+  (`sys/x86/iommu/amd_reg.h`, `amd_idpgtbl.c`: the entry's fields and how the
+  driver fills the level field), read for the facts; no code taken. **Not checked
+  against AMD's specification text or against hardware**, and Intel's format is
+  not written. In the trusted-base ledger until Vaahana's IOMMU reads these
+  tables.
+
+Checks. A fourth kind of world in the lockstep run (the grant world plus a
+domain with four levels of tables): 500 worlds, 100,000 calls, about 850
+domains made, 2,500 tables installed in domains, 480 frames mapped for a device
+(245 writable), 17,000 states with a frame a device can write. Every entry of
+every table is compared in the format of the space it was installed in. A
+written-out sequence for the rules about sealing and running; a kernel-only
+test for the exact bits, the upper half and the two ranges; a unit test of the
+format.
+
+Planted faults (`/tmp/k1m/dma.py`, 18: the control capability's kind and right,
+the kind on `Retype`'s list, the format at install and at map, each bit and the
+level field, the 48-bit limit, the ranges, the device's count at map, unmap,
+seal and execute, execution in a domain, the back-pointer check of C-K2c-1, and
+the 64 KiB rule wrongly applied to a device): 18 found.
+
+**Not built: device memory.** Device untyped objects and device frames
+(columen-core.md §2.1: a frame capability without a header of its own) are not
+in the kernel yet, so three refusals written in `Map` and `Seal` are not reached:
+a device frame in a DMA domain, executable, or sealed. They are a step of their
+own before the hardware layer, with the uncached entry type, which only they
+use.
