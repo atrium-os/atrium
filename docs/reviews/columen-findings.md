@@ -1121,3 +1121,22 @@ The rest of item 4 of "Before `columen-core`": queues, blocking, Reply objects.
   (a waiter of an endpoint whose last capability is below costs one step);
   slot addresses of a queued caller are kept resolved in the model, where the
   kernel resolves them again at the meeting; faults delivered as messages.
+
+## From the review of change set 44 (c9d1aa3), 2026-12-20
+
+One High, against the decision that a receiver is judged only when it begins
+to wait. Probes `cs44-probe-receiver.rs` (p23, p24). Fixed in change set 45:
+
+| Id | Severity | Finding | State |
+|---|---|---|---|
+| C44-1 | **high** | a receiver whose endpoint capability was revoked while it waited still got the next caller's message and the capabilities in it (C7-1 and C39-2 a third time: authority that outlives its capability) | **fixed**: `Wait::Receiving` keeps the slot of the receiver's endpoint capability; at every meeting `receiver_fit` checks it again (there, an endpoint capability, the same endpoint, the read right). A receiver that fails leaves the queue with the error and the caller goes on |
+| C44-2 | medium | a receiver whose named slot had been filled stayed first in line, and every caller got `OccupiedSlot` | **fixed**: the receiver's slots are checked at the meeting too (valid, empty, no revoke in the way); the receiver gets the error, not the caller |
+| C44-3 | medium | the loops that send unservable waiters away cost one step per waiter in a single call | **fixed**: `call`, `recv` and `send_now` take a budget and return `Preempted`; each waiter sent away is one unit, and that work stays done |
+| C44-4 | low | the caller's slots for the answer were not checked until the answer | **fixed**: checked empty at the call, and again at the answer |
+
+Consequence: a refused `Call` or `Send` may have sent broken receivers away
+(nothing else changes). Tests: four new in `tests/wait.rs` (17), with the
+reviewer's scenario of p23; eight new planted faults, 27 in all, all seen.
+Gate threshold 207. Lesson, now three times over: whatever a thread may do
+because it holds a capability is checked again at the moment it is done, or
+is itself a child of that capability.

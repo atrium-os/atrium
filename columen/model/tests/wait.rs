@@ -58,11 +58,15 @@ impl W {
     fn call(&mut self, who: ObjId, via: u16, items: &[(u16, Give)]) -> Result<(), Error> {
         let items: Vec<_> = items.iter().map(|(i, g)| (self.at(*i), *g)).collect();
         let back = BACK.map(|i| self.at(i));
-        self.s.call(who, self.at(via), &items, &back, Accept::ANY)
+        self.s
+            .call(who, self.at(via), &items, &back, Accept::ANY, BIG)
+            .whole()
     }
     fn recv(&mut self, who: ObjId) -> Result<(), Error> {
         let out = OUT.map(|i| self.at(i));
-        self.s.recv(who, root(EP), root(REPLY), &out, Accept::ANY)
+        self.s
+            .recv(who, root(EP), root(REPLY), &out, Accept::ANY, BIG)
+            .whole()
     }
     fn has(&self, index: u16) -> bool {
         self.s.cap(self.at(index)).unwrap().is_some()
@@ -108,6 +112,16 @@ fn world() -> W {
 }
 
 const COPY: Give = Give::Copy(Rights::READ);
+
+/// A call made with budget to spare is not preempted.
+trait Whole {
+    fn whole(self) -> Result<(), Error>;
+}
+impl Whole for Result<Progress, Error> {
+    fn whole(self) -> Result<(), Error> {
+        self.map(|p| assert_eq!(p, Progress::Done))
+    }
+}
 
 /// A caller with no receiver waits, its capabilities still its own; the
 /// receive that meets it makes the transfer; the answer lets it go.
@@ -160,14 +174,10 @@ fn a_receiver_that_waits_is_met_by_the_call() {
     let before = w.s.clone();
     assert_eq!(w.call(w.a, VIA_A, &[(SPARE, COPY)]), Err(Error::EmptySlot));
     assert!(w.s == before);
-    w.s.copy(root(SPACE), w.at(OUT[0]), Rights::READ).unwrap();
-    let before = w.s.clone();
-    assert_eq!(
-        w.call(w.a, VIA_A, &[(GIFT, COPY)]),
-        Err(Error::OccupiedSlot)
-    );
+    // More than the receiver named slots for: the caller's doing.
+    let many = [(GIFT, COPY), (VIA_A, COPY), (VIA_C, COPY), (GIFT, COPY)];
+    assert_eq!(w.call(w.a, VIA_A, &many), Err(Error::BadArgument));
     assert!(w.s == before);
-    w.s.delete(w.at(OUT[0]), BIG).unwrap();
 
     assert_eq!(w.call(w.c, VIA_C, &[(GIFT, COPY)]), Ok(()));
     w.s.check().unwrap();
@@ -269,33 +279,37 @@ fn a_receive_is_checked_before_it_waits() {
     let before = w.s.clone();
     let b = w.b;
     assert_eq!(
-        w.s.recv(b, w.at(VIA_A), root(REPLY), &out, any),
+        w.s.recv(b, w.at(VIA_A), root(REPLY), &out, any, BIG)
+            .whole(),
         Err(Error::NoRights)
     );
     assert_eq!(
-        w.s.recv(b, root(SPACE), root(REPLY), &out, any),
+        w.s.recv(b, root(SPACE), root(REPLY), &out, any, BIG)
+            .whole(),
         Err(Error::WrongKind)
     );
     assert_eq!(
-        w.s.recv(b, root(EP), root(EP), &out, any),
+        w.s.recv(b, root(EP), root(EP), &out, any, BIG).whole(),
         Err(Error::WrongKind)
     );
     assert_eq!(
-        w.s.recv(b, root(EP), root(FREE[0]), &out, any),
+        w.s.recv(b, root(EP), root(FREE[0]), &out, any, BIG).whole(),
         Err(Error::EmptySlot)
     );
     assert_eq!(
-        w.s.recv(b, root(EP), root(REPLY), &[out[0], out[0]], any),
+        w.s.recv(b, root(EP), root(REPLY), &[out[0], out[0]], any, BIG)
+            .whole(),
         Err(Error::BadArgument)
     );
     assert_eq!(
-        w.s.recv(b, root(EP), root(REPLY), &[w.at(GIFT)], any),
+        w.s.recv(b, root(EP), root(REPLY), &[w.at(GIFT)], any, BIG)
+            .whole(),
         Err(Error::OccupiedSlot)
     );
     assert!(w.s == before);
     w.s.copy(root(REPLY), root(FREE[0]), Rights::READ).unwrap();
     assert_eq!(
-        w.s.recv(b, root(EP), root(FREE[0]), &out, any),
+        w.s.recv(b, root(EP), root(FREE[0]), &out, any, BIG).whole(),
         Err(Error::NoRights)
     );
     // A call: the sender's side as for a send.
@@ -318,14 +332,20 @@ fn a_send_needs_a_receiver_that_is_waiting() {
     let mut w = world();
     let before = w.s.clone();
     let item = [(w.at(GIFT), Give::Move)];
-    assert_eq!(w.s.send_now(w.at(VIA_A), &item), Err(Error::NotReady));
+    assert_eq!(
+        w.s.send_now(w.at(VIA_A), &item, BIG).whole(),
+        Err(Error::NotReady)
+    );
     assert!(w.s == before);
     // A queued caller is not a receiver.
     w.call(w.c, VIA_C, &[]).unwrap();
-    assert_eq!(w.s.send_now(w.at(VIA_A), &item), Err(Error::NotReady));
+    assert_eq!(
+        w.s.send_now(w.at(VIA_A), &item, BIG).whole(),
+        Err(Error::NotReady)
+    );
     let mut w = world();
     w.recv(w.b).unwrap();
-    assert_eq!(w.s.send_now(w.at(VIA_A), &item), Ok(()));
+    assert_eq!(w.s.send_now(w.at(VIA_A), &item, BIG).whole(), Ok(()));
     w.s.check().unwrap();
     assert_eq!(w.s.answer(w.b), Some(Ok(1)));
     assert!(w.s.can_run(w.b) && w.has(OUT[0]) && !w.has(GIFT));
@@ -341,7 +361,9 @@ fn an_answer_is_under_what_the_caller_accepts() {
     let mut w = world();
     let back = [w.at(BACK[0])];
     let via = w.at(VIA_A);
-    w.s.call(w.a, via, &[], &back, Accept::COPIES).unwrap();
+    w.s.call(w.a, via, &[], &back, Accept::COPIES, BIG)
+        .whole()
+        .unwrap();
     w.recv(w.b).unwrap();
     let before = w.s.clone();
     let gift = w.at(GIFT);
@@ -463,14 +485,21 @@ fn destroying_an_endpoint_costs_a_step_for_each_thread_waiting() {
             }
             for who in [w.a, w.c] {
                 // Each waits through the one capability.
-                assert_eq!(w.s.call(who, last, &[], &[], Accept::ANY), Ok(()));
+                assert_eq!(
+                    w.s.call(who, last, &[], &[], Accept::ANY, BIG).whole(),
+                    Ok(())
+                );
             }
             let mut expected = 2;
             if receiver {
                 // A receiver cannot wait where callers do; one caller
                 // is served instead and leaves the queue.
                 let out = [];
-                assert_eq!(w.s.recv(w.b, last, root(REPLY), &out, Accept::ANY), Ok(()));
+                assert_eq!(
+                    w.s.recv(w.b, last, root(REPLY), &out, Accept::ANY, BIG)
+                        .whole(),
+                    Ok(())
+                );
                 expected = 1;
             }
             assert_eq!(w.s.waiters(w.ep), expected);
@@ -495,9 +524,15 @@ fn destroying_an_endpoint_costs_a_step_for_each_thread_waiting() {
                 // Nobody joins a queue that is being emptied.
                 if way != 1 {
                     let mut x = w.s.clone();
-                    assert!(x.call(w.b, last, &[], &[], Accept::ANY).is_err());
-                    assert!(x.recv(w.b, last, root(REPLY), &[], Accept::ANY).is_err());
-                    assert!(x.send_now(last, &[]).is_err());
+                    assert!(x
+                        .call(w.b, last, &[], &[], Accept::ANY, BIG)
+                        .whole()
+                        .is_err());
+                    assert!(x
+                        .recv(w.b, last, root(REPLY), &[], Accept::ANY, BIG)
+                        .whole()
+                        .is_err());
+                    assert!(x.send_now(last, &[], BIG).whole().is_err());
                 }
                 assert!(rounds < 200);
             }
@@ -594,7 +629,7 @@ fn a_random_walk_keeps_the_waiting_invariants() {
             }
             6 => {
                 let items: Vec<_> = items.iter().map(|(i, g)| (w.at(*i), *g)).collect();
-                w.s.send_now(w.at(via), &items)
+                w.s.send_now(w.at(via), &items, BIG).whole()
             }
             7 => w.s.suspend(root(thread)),
             8 => w.s.resume(root(thread)),
@@ -617,8 +652,11 @@ fn a_random_walk_keeps_the_waiting_invariants() {
             Err(Error::Internal) => panic!("step {step}: internal"),
             Err(_) => {
                 refused += 1;
+                // A refused call or send may have sent away receivers
+                // that could no longer be served.
+                let sent_away = w.s.waiters(w.ep) < before.waiters(w.ep);
                 assert!(
-                    w.s == before,
+                    w.s == before || sent_away,
                     "step {step}: a refused call changed something"
                 );
             }
@@ -647,7 +685,8 @@ fn a_waiting_receivers_filter_is_kept() {
     let mut w = world();
     let out = OUT.map(|i| w.at(i));
     let b = w.b;
-    w.s.recv(b, root(EP), root(REPLY), &out, Accept::COPIES)
+    w.s.recv(b, root(EP), root(REPLY), &out, Accept::COPIES, BIG)
+        .whole()
         .unwrap();
     let before = w.s.clone();
     assert_eq!(
@@ -656,17 +695,241 @@ fn a_waiting_receivers_filter_is_kept() {
     );
     assert!(w.s == before);
     let gift = [(w.at(GIFT), Give::Move)];
-    assert_eq!(w.s.send_now(w.at(VIA_A), &gift), Err(Error::NotAccepted));
+    assert_eq!(
+        w.s.send_now(w.at(VIA_A), &gift, BIG).whole(),
+        Err(Error::NotAccepted)
+    );
     assert!(w.s == before);
     assert_eq!(w.call(w.a, VIA_A, &[(GIFT, COPY)]), Ok(()));
     assert_eq!(w.s.answer(w.b), Some(Ok(1)));
     // The caller waits: the receive that meets it returns it the error.
     let mut w = world();
     w.call(w.a, VIA_A, &[(GIFT, Give::Move)]).unwrap();
-    w.s.recv(b, root(EP), root(REPLY), &out, Accept::COPIES)
+    w.s.recv(b, root(EP), root(REPLY), &out, Accept::COPIES, BIG)
+        .whole()
         .unwrap();
     assert_eq!(w.s.answer(w.a), Some(Err(Error::NotAccepted)));
     assert!(w.has(GIFT) && !w.has(OUT[0]));
     assert!(matches!(w.s.wait_of(w.b), Some(Wait::Receiving { .. })));
     w.s.check().unwrap();
+}
+
+/// Review finding C44-1: the right to receive goes when the capability
+/// goes, for a receiver that already waits too.
+#[test]
+fn a_receiver_whose_capability_is_taken_gets_no_message() {
+    // (what happens to the receiver while it waits, its error)
+    type Meanwhile = fn(&mut W);
+    let cases: [(Meanwhile, Error); 5] = [
+        (
+            |w| {
+                // Replaced by one to another endpoint.
+                w.s.delete(w.at(SPARE), BIG).unwrap();
+                let to = w.at(SPARE);
+                w.s.retype(root(MEMORY), Kind::Endpoint, 0, &[to]).unwrap();
+            },
+            Error::BadArgument,
+        ),
+        // Revoked from above.
+        (
+            |w| assert_eq!(w.s.revoke(root(FREE[0]), BIG), Ok(Progress::Done)),
+            Error::EmptySlot,
+        ),
+        (
+            |w| w.s.delete(w.at(SPARE), BIG).map(|_| ()).unwrap(),
+            Error::EmptySlot,
+        ),
+        (
+            |w| {
+                // Replaced by one that may only send.
+                w.s.delete(w.at(SPARE), BIG).unwrap();
+                w.s.copy(root(FREE[0]), w.at(SPARE), Rights::WRITE).unwrap();
+            },
+            Error::NoRights,
+        ),
+        (
+            |w| {
+                w.s.delete(w.at(SPARE), BIG).unwrap();
+                w.s.copy(root(SPACE), w.at(SPARE), Rights::READ).unwrap();
+            },
+            Error::WrongKind,
+        ),
+    ];
+    for (meanwhile, error) in cases {
+        for send in [false, true] {
+            let mut w = world();
+            // The receiver's only endpoint capability: a read-only copy
+            // of a co-owner's.
+            w.s.copy_owner(root(EP), root(FREE[0]), Rights::ALL)
+                .unwrap();
+            w.s.copy(root(FREE[0]), w.at(SPARE), Rights::READ).unwrap();
+            let out = OUT.map(|i| w.at(i));
+            let (b, at) = (w.b, w.at(SPARE));
+            w.s.recv(b, at, root(REPLY), &out, Accept::ANY, BIG)
+                .unwrap();
+            meanwhile(&mut w);
+            w.s.check().unwrap();
+            if send {
+                let gift = [(w.at(GIFT), Give::Move)];
+                assert_eq!(w.s.send_now(w.at(VIA_A), &gift, BIG), Err(Error::NotReady));
+            } else {
+                assert_eq!(w.call(w.a, VIA_A, &[(GIFT, Give::Move)]), Ok(()));
+                // The caller waits for a receiver that may receive.
+                assert!(matches!(w.s.wait_of(w.a), Some(Wait::Calling { .. })));
+            }
+            w.s.check().unwrap();
+            assert_eq!(w.s.answer(w.b), Some(Err(error)));
+            assert!(w.s.wait_of(w.b).is_none() && w.s.can_run(w.b));
+            assert_eq!(w.s.held_by(w.reply), None);
+            assert!(w.has(GIFT) && !w.has(OUT[0]));
+        }
+    }
+}
+
+/// Review finding C44-2: a receiver that cannot take a message is taken
+/// out of the queue, and the caller goes to the next; the caller is not
+/// blamed.
+#[test]
+fn a_receiver_that_cannot_take_the_message_does_not_stall_the_endpoint() {
+    for revoke in [false, true] {
+        let mut w = world();
+        // A second Reply object, for a second receiver: C, behind B,
+        // receiving into the root task's free slot.
+        w.s.retype(root(MEMORY), Kind::Reply, 0, &[root(FREE[1])])
+            .unwrap();
+        w.recv(w.b).unwrap();
+        let c = w.c;
+        w.s.recv(
+            c,
+            root(EP),
+            root(FREE[1]),
+            &[root(FREE[0])],
+            Accept::ANY,
+            BIG,
+        )
+        .unwrap();
+        let via = w.at(VIA_A);
+        let error = if revoke {
+            // A revoke in progress on the CNode B receives into:
+            // nothing can be placed there.
+            w.s.copy_owner(root(BOX), root(13), Rights::ALL).unwrap();
+            w.s.copy(root(13), w.at(SPARE), Rights::READ).unwrap();
+            w.s.copy(root(13), w.at(12), Rights::READ).unwrap();
+            assert_eq!(w.s.revoke(root(13), 1), Ok(Progress::Preempted));
+            Error::RevokeInProgress
+        } else {
+            w.s.copy(root(SPACE), w.at(OUT[0]), Rights::READ).unwrap();
+            Error::OccupiedSlot
+        };
+        w.s.check().unwrap();
+        let a = w.a;
+        assert_eq!(
+            w.s.call(a, via, &[], &[], Accept::ANY, BIG),
+            Ok(Progress::Done)
+        );
+        w.s.check().unwrap();
+        // B is out with its own error; C, behind it, has the message.
+        assert_eq!(w.s.answer(w.b), Some(Err(error)));
+        assert!(w.s.wait_of(w.b).is_none());
+        assert_eq!(w.s.answer(w.c), Some(Ok(1)));
+        assert!(matches!(w.s.wait_of(w.a), Some(Wait::Answering { .. })));
+        assert_eq!(w.s.held_by(w.reply), None);
+    }
+}
+
+/// Review finding C44-3: sending the unservable away costs budget, a
+/// unit each, and a call or receive that runs out is made again.
+#[test]
+fn sending_waiters_away_is_paid_for_a_step_each() {
+    // Two callers that cannot be served: what they offered is gone.
+    let mut w = world();
+    w.call(w.a, VIA_A, &[(GIFT, COPY)]).unwrap();
+    w.call(w.c, VIA_C, &[(GIFT, COPY)]).unwrap();
+    w.s.delete(w.at(GIFT), BIG).unwrap();
+    let out = OUT.map(|i| w.at(i));
+    let b = w.b;
+    let before = w.s.clone();
+    let recv = |s: &mut S, budget| s.recv(b, root(EP), root(REPLY), &out, Accept::ANY, budget);
+    assert_eq!(recv(&mut w.s, 0), Ok(Progress::Preempted));
+    assert!(w.s == before);
+    // One unit sends one caller away, and the next one needs another.
+    assert_eq!(recv(&mut w.s, 1), Ok(Progress::Preempted));
+    w.s.check().unwrap();
+    assert_eq!(w.s.waiters(w.ep), 1);
+    assert_eq!(w.s.answer(w.a), Some(Err(Error::EmptySlot)));
+    assert!(w.s.can_run(w.b) && w.s.wait_of(w.c).is_some());
+    assert_eq!(recv(&mut w.s, 1), Ok(Progress::Done));
+    assert_eq!(w.s.answer(w.c), Some(Err(Error::EmptySlot)));
+    assert!(matches!(w.s.wait_of(w.b), Some(Wait::Receiving { .. })));
+    // Two receivers that cannot be served: their slots are taken.
+    let mut w = world();
+    w.s.retype(root(MEMORY), Kind::Reply, 0, &[root(FREE[1])])
+        .unwrap();
+    w.recv(w.b).unwrap();
+    let c = w.c;
+    w.s.recv(
+        c,
+        root(EP),
+        root(FREE[1]),
+        &[root(FREE[0])],
+        Accept::ANY,
+        BIG,
+    )
+    .unwrap();
+    w.s.copy(root(SPACE), w.at(OUT[0]), Rights::READ).unwrap();
+    w.s.copy(root(SPACE), root(FREE[0]), Rights::READ).unwrap();
+    let (a, via) = (w.a, w.at(VIA_A));
+    for send in [false, true] {
+        let mut x = w.s.clone();
+        let go = |x: &mut S, budget: u32| {
+            if send {
+                x.send_now(via, &[], budget)
+            } else {
+                x.call(a, via, &[], &[], Accept::ANY, budget)
+            }
+        };
+        let before = x.clone();
+        assert_eq!(go(&mut x, 0), Ok(Progress::Preempted));
+        assert!(x == before);
+        assert_eq!(go(&mut x, 1), Ok(Progress::Preempted));
+        assert_eq!(x.waiters(w.ep), 1);
+        x.check().unwrap();
+        assert!(x.can_run(a));
+        if send {
+            assert_eq!(go(&mut x, 1), Err(Error::NotReady));
+            assert_eq!(x.waiters(w.ep), 0);
+        } else {
+            assert_eq!(go(&mut x, 1), Ok(Progress::Done));
+            assert!(matches!(x.wait_of(a), Some(Wait::Calling { .. })));
+        }
+        x.check().unwrap();
+    }
+}
+
+/// Review finding C44-4: the slots a caller names for the answer are
+/// empty when it calls.
+#[test]
+fn the_slots_for_an_answer_are_empty_when_the_call_is_made() {
+    let mut w = world();
+    let (a, via, gift) = (w.a, w.at(VIA_A), w.at(GIFT));
+    let before = w.s.clone();
+    assert_eq!(
+        w.s.call(a, via, &[], &[gift], Accept::ANY, BIG),
+        Err(Error::OccupiedSlot)
+    );
+    let back = w.at(BACK[0]);
+    assert_eq!(
+        w.s.call(a, via, &[], &[back, back], Accept::ANY, BIG),
+        Err(Error::BadArgument)
+    );
+    assert!(w.s == before);
+    // Filled afterwards: the answer is refused, not the call.
+    w.call(w.a, VIA_A, &[]).unwrap();
+    w.recv(w.b).unwrap();
+    w.s.copy(root(SPACE), back, Rights::READ).unwrap();
+    assert_eq!(
+        w.s.reply(root(REPLY), &[(gift, COPY)]),
+        Err(Error::OccupiedSlot)
+    );
+    assert_eq!(w.s.reply(root(REPLY), &[]), Ok(()));
 }

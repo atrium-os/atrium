@@ -1223,11 +1223,17 @@ several cores, and without timeouts or priorities).
   or weakened is not served. Its `Call` returns the error and the receiver goes
   on to the next caller. So there is never a capability in nobody's slot, and a
   revoke has nothing to look for in queues or messages.
-- **A receiver is judged when it begins to wait**: its endpoint capability, its
-  Reply capability, and the slots it named, which must be empty. Taking its
-  endpoint capability away afterwards does not take it out of the queue; it can
-  still be handed one message. (To dislodge it, suspend or destroy the thread, or
-  destroy the endpoint or its Reply object.)
+- **A receiver is judged at the meeting too**, like the caller. Its endpoint
+  capability must still be in the slot it received through, still name the
+  endpoint and still carry the read right, and the slots it named must still be
+  empty and free to place into. A receiver that fails this is taken out of the
+  queue, its `Recv` returning the error, and the caller goes on to the next
+  receiver. So the right to receive ends when the capability is revoked, also
+  for a thread that already waits: a service that has been uninstalled does not
+  get the next client's request and the capabilities in it (review finding
+  C44-1). And one broken receiver does not stall the endpoint for every caller
+  (C44-2). Only what is wrong on the caller's side, its own capabilities or what
+  the receiver does not accept, fails the call.
 - **The Reply object holds the caller** from the meeting until the answer.
   `ReplyRecv`'s answer may carry capabilities, into slots the caller named with
   its `Call` and under what the caller said it accepts; an answer the caller
@@ -1253,9 +1259,16 @@ several cores, and without timeouts or priorities).
   whoever removes the capability, never by a later caller (review finding C1-2).
   A call already delivered is not disturbed: its caller is held by the Reply
   object, not by the endpoint.
-- **A receive that finds callers it cannot serve** returns each its error, one
-  step each, before it serves one or waits. The kernel may be preempted between
-  them: a caller sent away does not come back by itself.
+- **Sending the unservable away is paid for and preemptible.** A `Recv` that
+  finds callers it cannot serve returns each its error before it serves one or
+  waits; a `Call` or `Send` does the same with receivers. Each waiter sent away
+  is one step of the call's budget. When the budget runs out the call returns
+  `Preempted` with that work done, and is made again; a waiter sent away does
+  not come back by itself. So a party that queues many threads and then takes
+  their capabilities away cannot make one call of its peer long (review finding
+  C44-3).
+- **The slots a caller names for the answer are empty when it calls**, and are
+  checked again when the answer comes.
 - **A thread that waits has no revoke in progress**: blocking gives it up, as
   suspending does (§3.3).
 

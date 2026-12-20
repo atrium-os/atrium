@@ -9,10 +9,19 @@
 //!   delivered, and one whose endpoint capability was taken is not
 //!   served: its call returns the error. There is no place where a
 //!   capability is in nobody's slot, so nothing for a revoke to miss.
-//! - **A receiver is judged when it begins to wait**: its capabilities
-//!   to the endpoint and the Reply object, and that the slots it named
-//!   are empty. Taking its endpoint capability afterwards does not take
-//!   it out of the queue.
+//! - **A receiver is judged at the meeting too.** Its endpoint
+//!   capability must still be there with the read right, and the slots
+//!   it named still empty and free to place into. A receiver that fails
+//!   this is taken out of the queue with the error, and the caller goes
+//!   on to the next: the right to receive goes when the capability goes,
+//!   like every other authority (review finding C44-1, and C7-1 and
+//!   C39-2 before it), and one broken receiver does not stall the
+//!   endpoint for every caller (C44-2). Only what is wrong on the
+//!   caller's side fails the call.
+//! - **Sending the unservable away is paid for and preemptible.** Each
+//!   waiter a call, send or receive takes out of the queue costs one
+//!   unit of its budget; when that runs out the call returns
+//!   `Preempted` with what it did done, to be made again (C44-3).
 //! - **A call is answered through a Reply object** the receiver brought.
 //!   From the meeting until the answer the Reply holds the caller. The
 //!   answer may carry capabilities, into slots the caller named with its
@@ -33,7 +42,7 @@
 //!   up, as suspending does.
 
 use crate::ipc::{Accept, Give, Items, Slots, MAX_MESSAGE_CAPS};
-use crate::state::{Error, Kind, ObjId, Rights, SlotRef, State};
+use crate::state::{Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 
 /// What a thread is blocked in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -59,6 +68,8 @@ pub enum Wait {
         ep: (ObjId, u64),
         /// Its place among the receivers.
         since: u64,
+        /// The receiver's endpoint capability.
+        at: SlotRef,
         /// The Reply object that will hold the caller.
         reply: (ObjId, u64),
         /// Where the receiver takes capabilities.
@@ -213,6 +224,61 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(cap.badge)
     }
 
+    /// Whether a receiver can be handed a message now: its capability
+    /// still names the endpoint with the read right, and each slot it
+    /// named is empty and can be placed into.
+    fn receiver_fit(&self, at: SlotRef, endpoint: ObjId, into: &Slots) -> Result<(), Error> {
+        let cap = self.cap(at)?.ok_or(Error::EmptySlot)?;
+        if cap.kind != Kind::Endpoint {
+            return Err(Error::WrongKind);
+        }
+        if cap.obj != endpoint {
+            return Err(Error::BadArgument);
+        }
+        if !cap.rights.contains(Rights::READ) {
+            return Err(Error::NoRights);
+        }
+        for slot in into.iter().flatten() {
+            self.validate(*slot)?;
+            if self.slot(*slot)?.cap.is_some() {
+                return Err(Error::OccupiedSlot);
+            }
+            if self.blocked(slot.cnode)? {
+                return Err(Error::RevokeInProgress);
+            }
+        }
+        Ok(())
+    }
+
+    /// The receiver that has waited longest at the endpoint and can
+    /// still be served. Those before it that cannot are taken out of
+    /// the queue with their error, a unit of budget each; `Err(None)`
+    /// when the budget ran out first.
+    fn fit_receiver(
+        &mut self,
+        ep: (ObjId, u64),
+        budget: &mut u32,
+    ) -> Result<Option<ObjId>, Option<Error>> {
+        // Each turn takes one receiver out, so the objects bound it.
+        for _ in 0..=OBJS {
+            let Some(receiver) = self.first_waiter(ep, true)? else {
+                return Ok(None);
+            };
+            let Some(Wait::Receiving { at, into, .. }) = self.obj(receiver)?.wait else {
+                return Err(Some(Error::Internal));
+            };
+            match self.receiver_fit(at, ep.0, &into) {
+                Ok(()) => return Ok(Some(receiver)),
+                Err(Error::Internal) => return Err(Some(Error::Internal)),
+                Err(e) => {
+                    *budget = budget.checked_sub(1).ok_or(None)?;
+                    self.cancel_wait(receiver, e)?;
+                }
+            }
+        }
+        Err(Some(Error::Internal))
+    }
+
     fn may_block(&self, thread: ObjId) -> Result<u64, Error> {
         if !self.can_run(thread) || self.thread_space(thread).is_none() {
             return Err(Error::NotConfigured);
@@ -242,13 +308,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// a receiver waits, the message is delivered now (§6.1.1) and the
     /// receiver's Reply object holds the caller; otherwise the caller
     /// queues, its capabilities still in its slots. Either way the
-    /// caller is waiting when this returns `Ok`.
+    /// caller is waiting when this returns `Done`. Receivers that can
+    /// no longer be served are sent away first, a unit of `budget`
+    /// each; `Preempted` means the budget ran out at that and the call
+    /// is to be made again.
     ///
     /// # Errors
     /// `NotConfigured` if the caller cannot run; the sender's errors of
-    /// [`State::send`]; with a receiver waiting, every error of the
-    /// transfer, in which case nothing has changed and the receiver
-    /// still waits.
+    /// [`State::send`]; `OccupiedSlot` for a slot named for the answer
+    /// that is not empty; with a receiver waiting, every error of the
+    /// transfer that is the caller's doing, in which case the receiver
+    /// still waits. A refused call has changed nothing but the queue of
+    /// receivers.
     pub fn call(
         &mut self,
         caller: ObjId,
@@ -256,16 +327,27 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         items: &[(SlotRef, Give)],
         into: &[SlotRef],
         accept: Accept,
-    ) -> Result<(), Error> {
+        mut budget: u32,
+    ) -> Result<Progress, Error> {
         let born = self.may_block(caller)?;
         let items = pack_items(items)?;
         let into = pack_slots(into);
         self.named_once(&into)?;
+        for slot in into.iter().flatten() {
+            if self.slot(*slot)?.cap.is_some() {
+                return Err(Error::OccupiedSlot);
+            }
+        }
         let endpoint = self.cap(via)?.ok_or(Error::EmptySlot)?.obj;
         let carries = items.iter().any(Option::is_some);
         let badge = self.sender(via, endpoint, carries)?;
         let ep = (endpoint, self.obj(endpoint)?.born);
-        let wait = match self.first_waiter(ep, true)? {
+        let found = match self.fit_receiver(ep, &mut budget) {
+            Ok(found) => found,
+            Err(None) => return Ok(Progress::Preempted),
+            Err(Some(e)) => return Err(e),
+        };
+        let wait = match found {
             Some(receiver) => {
                 let Some(Wait::Receiving {
                     reply,
@@ -301,23 +383,25 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let c = self.obj_mut(caller)?;
         c.wait = Some(wait);
         c.answer = None;
-        Ok(())
+        Ok(Progress::Done)
     }
 
     /// `Recv` on an endpoint, by the thread `receiver`, with the Reply
     /// object named by the capability in `reply`: take the message of the
     /// caller that has waited longest, or wait for one. Callers that
     /// cannot be served any more are returned their error on the way.
-    /// When this returns `Ok`, either the receiver has a message
+    /// When this returns `Done`, either the receiver has a message
     /// ([`State::answer`] is the badge, and the Reply holds the caller)
-    /// or it is waiting.
+    /// or it is waiting. Each caller sent away costs a unit of `budget`;
+    /// `Preempted` means it ran out and the receive is to be made again.
     ///
     /// # Errors
     /// `NotConfigured` if the receiver cannot run; `InvalidSlot`,
     /// `EmptySlot`, `WrongKind`; `NoRights` without READ on `at` or WRITE
     /// on `reply`; `ReplyUsed` if the Reply object holds a thread;
     /// `BadArgument` for a slot named twice; `OccupiedSlot` for a slot to
-    /// receive into that is not empty.
+    /// receive into that is not empty; `RevokeInProgress` for one that
+    /// cannot be placed into.
     pub fn recv(
         &mut self,
         receiver: ObjId,
@@ -325,7 +409,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         reply: SlotRef,
         into: &[SlotRef],
         accept: Accept,
-    ) -> Result<(), Error> {
+        mut budget: u32,
+    ) -> Result<Progress, Error> {
         let born = self.may_block(receiver)?;
         let rcap = self.cap(at)?.ok_or(Error::EmptySlot)?;
         if rcap.kind != Kind::Endpoint {
@@ -341,11 +426,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let into = pack_slots(into);
         self.named_once(&into)?;
-        for slot in into.iter().flatten() {
-            if self.slot(*slot)?.cap.is_some() {
-                return Err(Error::OccupiedSlot);
-            }
-        }
+        self.receiver_fit(at, rcap.obj, &into)?;
         let ep = (rcap.obj, self.obj(rcap.obj)?.born);
         let reply = (pcap.obj, robj.born);
         // Each turn takes one caller out of the queue, so the number of
@@ -378,10 +459,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     });
                     self.obj_mut(reply.0)?.holds = Some((caller, c.born));
                     self.obj_mut(receiver)?.answer = Some(Ok(badge));
-                    return Ok(());
+                    return Ok(Progress::Done);
                 }
                 Err(Error::Internal) => return Err(Error::Internal),
                 Err(e) => {
+                    let Some(left) = budget.checked_sub(1) else {
+                        return Ok(Progress::Preempted);
+                    };
+                    budget = left;
                     let t = self.obj_mut(caller)?;
                     t.wait = None;
                     t.answer = Some(Err(e));
@@ -394,13 +479,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         t.wait = Some(Wait::Receiving {
             ep,
             since,
+            at,
             reply,
             into,
             accept,
         });
         t.answer = None;
         self.obj_mut(reply.0)?.holds = Some((receiver, born));
-        Ok(())
+        Ok(Progress::Done)
     }
 
     /// Answer the call a Reply object holds, with the capabilities in
@@ -434,14 +520,25 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ///
     /// # Errors
     /// As the sender's side of [`State::send`]; `NotReady` if no
-    /// receiver waits; every error of the transfer.
-    pub fn send_now(&mut self, via: SlotRef, items: &[(SlotRef, Give)]) -> Result<(), Error> {
+    /// receiver that can be served waits; every error of the transfer
+    /// that is the sender's doing. Budget and `Preempted` as for
+    /// [`State::call`].
+    pub fn send_now(
+        &mut self,
+        via: SlotRef,
+        items: &[(SlotRef, Give)],
+        mut budget: u32,
+    ) -> Result<Progress, Error> {
         let items = pack_items(items)?;
         let endpoint = self.cap(via)?.ok_or(Error::EmptySlot)?.obj;
         let carries = items.iter().any(Option::is_some);
         let badge = self.sender(via, endpoint, carries)?;
         let ep = (endpoint, self.obj(endpoint)?.born);
-        let receiver = self.first_waiter(ep, true)?.ok_or(Error::NotReady)?;
+        let receiver = match self.fit_receiver(ep, &mut budget) {
+            Ok(found) => found.ok_or(Error::NotReady)?,
+            Err(None) => return Ok(Progress::Preempted),
+            Err(Some(e)) => return Err(e),
+        };
         let Some(Wait::Receiving {
             reply,
             into,
@@ -456,6 +553,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let r = self.obj_mut(receiver)?;
         r.wait = None;
         r.answer = Some(Ok(badge));
-        Ok(())
+        Ok(Progress::Done)
     }
 }
