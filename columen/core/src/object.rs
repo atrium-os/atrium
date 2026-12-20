@@ -1,0 +1,317 @@
+//! What a header records beyond the fields every kind has: the counts
+//! of an untyped object, and the state of a CNode that is being
+//! destroyed. Each accessor checks the kind first, because the same
+//! words mean different things for different kinds.
+
+use crate::check::Keys;
+use crate::handle::{Header, SlotAt};
+use crate::layout::{header, slot, Field, ADDRESS, SLOT_BITS};
+use crate::mem::{Fault, Mem};
+use columen_abi::{ObjectType, OBJECT_HEADER_BITS};
+
+fn get<M: Mem>(m: &M, h: Header, n: u64) -> Result<u64, Fault> {
+    m.load(h.at().word(n).ok_or(Fault::BadAddress(h.at().raw()))?)
+}
+
+fn put<M: Mem>(m: &mut M, h: Header, n: u64, value: u64) -> Result<(), Fault> {
+    m.store(
+        h.at().word(n).ok_or(Fault::BadAddress(h.at().raw()))?,
+        value,
+    )
+}
+
+fn get_field<M: Mem>(m: &M, h: Header, n: u64, f: Field) -> Result<u64, Fault> {
+    Ok(f.get(get(m, h, n)?))
+}
+
+fn put_field<M: Mem>(m: &mut M, h: Header, n: u64, f: Field, value: u64) -> Result<(), Fault> {
+    let w = f.set(get(m, h, n)?, value).ok_or(Fault::Corrupt(h.at()))?;
+    put(m, h, n, w)
+}
+
+fn small(h: Header, value: u64) -> Result<u32, Fault> {
+    u32::try_from(value).map_err(|_| Fault::Corrupt(h.at()))
+}
+
+impl Header {
+    fn expect<M: Mem>(self, m: &M, kind: ObjectType) -> Result<(), Fault> {
+        if self.kind(m)? == kind {
+            Ok(())
+        } else {
+            Err(Fault::Corrupt(self.at()))
+        }
+    }
+
+    /// Capabilities to the object with a revoke in progress.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn revokes<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        small(self, get_field(m, self, header::COUNTS, header::REVOKES)?)
+    }
+
+    pub(crate) fn set_revokes<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
+        put_field(m, self, header::COUNTS, header::REVOKES, u64::from(n))
+    }
+
+    /// Whether the object is being destroyed.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn is_dying<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+        Ok(get_field(m, self, header::PARENT, header::DYING)? != 0)
+    }
+
+    pub(crate) fn set_dying<M: Mem>(self, m: &mut M, on: bool) -> Result<(), Fault> {
+        put_field(m, self, header::PARENT, header::DYING, u64::from(on))
+    }
+
+    /// Whether the object, a member of a destruction that holds the
+    /// root's zombie, has been emptied and waits for the root.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn is_parked<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+        Ok(get_field(m, self, header::PARENT, header::PARKED)? != 0)
+    }
+
+    pub(crate) fn set_parked<M: Mem>(self, m: &mut M, on: bool) -> Result<(), Fault> {
+        put_field(m, self, header::PARENT, header::PARKED, u64::from(on))
+    }
+
+    /// Untyped: bytes handed out from its start.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not untyped; `NoMemory`.
+    pub fn watermark<M: Mem>(self, m: &M) -> Result<u64, Fault> {
+        self.expect(m, ObjectType::Untyped)?;
+        get(m, self, header::WATERMARK)
+    }
+
+    pub(crate) fn set_watermark<M: Mem>(self, m: &mut M, bytes: u64) -> Result<(), Fault> {
+        self.expect(m, ObjectType::Untyped)?;
+        put(m, self, header::WATERMARK, bytes)
+    }
+
+    /// Untyped: bytes taken from its end for the headers of what was
+    /// made from it.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not untyped; `NoMemory`.
+    pub fn header_bytes<M: Mem>(self, m: &M) -> Result<u64, Fault> {
+        self.expect(m, ObjectType::Untyped)?;
+        get(m, self, header::HEADERS)
+    }
+
+    pub(crate) fn set_header_bytes<M: Mem>(self, m: &mut M, bytes: u64) -> Result<(), Fault> {
+        self.expect(m, ObjectType::Untyped)?;
+        put(m, self, header::HEADERS, bytes)
+    }
+
+    /// Live objects made from this one; 0 for anything but untyped
+    /// memory, from which alone objects are made.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn children<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        if self.kind(m)? != ObjectType::Untyped {
+            return Ok(0);
+        }
+        small(
+            self,
+            get_field(m, self, header::CHILDREN_WORD, header::CHILDREN)?,
+        )
+    }
+
+    pub(crate) fn set_children<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
+        self.expect(m, ObjectType::Untyped)?;
+        put_field(
+            m,
+            self,
+            header::CHILDREN_WORD,
+            header::CHILDREN,
+            u64::from(n),
+        )
+    }
+
+    /// CNode: how many slots it has, the kernel's own first slot
+    /// included.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a CNode or its size makes no
+    /// sense; `NoMemory`.
+    pub fn slots<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        self.expect(m, ObjectType::CNode)?;
+        self.bits(m)?
+            .checked_sub(SLOT_BITS)
+            .and_then(|b| 1u32.checked_shl(u32::from(b)))
+            .ok_or(Fault::Corrupt(self.at()))
+    }
+
+    /// Dying CNode: how many of its slots, counted from the first a
+    /// user can name, have been looked at.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a CNode; `NoMemory`.
+    pub fn scan<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        self.expect(m, ObjectType::CNode)?;
+        small(self, get_field(m, self, header::SCAN_WORD, header::SCAN)?)
+    }
+
+    pub(crate) fn set_scan<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
+        self.expect(m, ObjectType::CNode)?;
+        put_field(m, self, header::SCAN_WORD, header::SCAN, u64::from(n))
+    }
+
+    /// Root of a destruction: the slot that holds its zombie.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a CNode; `NotAnObject` if the
+    /// link does not lead to an occupied slot; `NoMemory`.
+    pub fn zombie_slot<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<SlotAt>, Fault> {
+        self.expect(m, ObjectType::CNode)?;
+        let w = get(m, self, header::LINK)?;
+        if header::ROOT.get(w) == 0 {
+            return Ok(None);
+        }
+        SlotAt::from_link(m, keys, ADDRESS.get(w)).map(Some)
+    }
+
+    pub(crate) fn set_zombie_slot<M: Mem>(
+        self,
+        m: &mut M,
+        slot: Option<SlotAt>,
+    ) -> Result<(), Fault> {
+        self.expect(m, ObjectType::CNode)?;
+        let w = match slot {
+            None => 0,
+            Some(s) => ADDRESS
+                .set(0, s.at().raw())
+                .and_then(|w| header::ROOT.set(w, 1))
+                .ok_or(Fault::Corrupt(self.at()))?,
+        };
+        put(m, self, header::LINK, w)
+    }
+
+    /// Member of a destruction: the next member.
+    ///
+    /// # Errors
+    /// As [`Header::zombie_slot`].
+    pub fn next_member<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        self.expect(m, ObjectType::CNode)?;
+        let w = get(m, self, header::LINK)?;
+        if header::ROOT.get(w) != 0 || w == 0 {
+            return Ok(None);
+        }
+        Header::from_link(m, keys, ADDRESS.get(w)).map(Some)
+    }
+
+    /// Only for an object that is not a root: the word is the root's
+    /// zombie slot otherwise.
+    pub(crate) fn set_next_member<M: Mem>(
+        self,
+        m: &mut M,
+        next: Option<Header>,
+    ) -> Result<(), Fault> {
+        self.expect(m, ObjectType::CNode)?;
+        if header::ROOT.get(get(m, self, header::LINK)?) != 0 {
+            return Err(Fault::Corrupt(self.at()));
+        }
+        put(m, self, header::LINK, next.map_or(0, |h| h.at().raw()))
+    }
+
+    /// Root of a destruction: the first member still to be destroyed.
+    ///
+    /// # Errors
+    /// As [`Header::zombie_slot`].
+    pub fn head<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        self.expect(m, ObjectType::CNode)?;
+        let short = get_field(m, self, header::SCAN_WORD, header::HEAD)?;
+        if short == 0 {
+            return Ok(None);
+        }
+        let raw = short
+            .checked_shl(u32::from(OBJECT_HEADER_BITS))
+            .ok_or(Fault::Corrupt(self.at()))?;
+        Header::from_link(m, keys, raw).map(Some)
+    }
+
+    pub(crate) fn set_head<M: Mem>(self, m: &mut M, head: Option<Header>) -> Result<(), Fault> {
+        self.expect(m, ObjectType::CNode)?;
+        let short = head
+            .map_or(Some(0), |h| {
+                h.at().raw().checked_shr(u32::from(OBJECT_HEADER_BITS))
+            })
+            .ok_or(Fault::Corrupt(self.at()))?;
+        put_field(m, self, header::SCAN_WORD, header::HEAD, short)
+    }
+
+    /// Root of a destruction: the last member.
+    ///
+    /// # Errors
+    /// As [`Header::zombie_slot`].
+    pub fn tail<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        self.expect(m, ObjectType::CNode)?;
+        let raw = get(m, self, header::TAIL)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        Header::from_link(m, keys, raw).map(Some)
+    }
+
+    pub(crate) fn set_tail<M: Mem>(self, m: &mut M, tail: Option<Header>) -> Result<(), Fault> {
+        self.expect(m, ObjectType::CNode)?;
+        put(m, self, header::TAIL, tail.map_or(0, |h| h.at().raw()))
+    }
+
+    fn husk_word<M: Mem>(self, m: &M) -> Result<crate::mem::Phys, Fault> {
+        SlotAt::park(m, self)?
+            .at()
+            .word(slot::HUSK)
+            .ok_or(Fault::Corrupt(self.at()))
+    }
+
+    /// Root of a destruction: the member that holds the root's zombie,
+    /// which is emptied like any member and released only with the
+    /// root. Kept in the CNode's own first slot, which is empty
+    /// whenever there is a husk.
+    ///
+    /// # Errors
+    /// As [`Header::zombie_slot`].
+    pub fn husk<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        if !SlotAt::park(m, self)?.is_empty(m)? {
+            return Ok(None);
+        }
+        let raw = m.load(self.husk_word(m)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        Header::from_link(m, keys, raw).map(Some)
+    }
+
+    /// # Errors
+    /// `Corrupt` if the CNode's own slot is occupied: the two never
+    /// happen together.
+    pub(crate) fn set_husk<M: Mem>(self, m: &mut M, husk: Option<Header>) -> Result<(), Fault> {
+        if husk.is_some() && !SlotAt::park(m, self)?.is_empty(m)? {
+            return Err(Fault::Corrupt(self.at()));
+        }
+        let at = self.husk_word(m)?;
+        m.store(at, husk.map_or(0, |h| h.at().raw()))
+    }
+
+    /// Clear everything a destruction wrote in the header.
+    pub(crate) fn settle<M: Mem>(self, m: &mut M) -> Result<(), Fault> {
+        self.expect(m, ObjectType::CNode)?;
+        self.set_dying(m, false)?;
+        self.set_parked(m, false)?;
+        put(m, self, header::LINK, 0)?;
+        put(m, self, header::SCAN_WORD, 0)?;
+        put(m, self, header::TAIL, 0)?;
+        if SlotAt::park(m, self)?.is_empty(m)? {
+            let at = self.husk_word(m)?;
+            m.store(at, 0)?;
+        }
+        Ok(())
+    }
+}

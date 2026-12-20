@@ -227,6 +227,65 @@ fn what_was_made_through_a_foreign_untyped_capability_is_not_taken_back() {
     assert!(s.is_quiescent());
 }
 
+/// The same when the capability in the dying CNode is the only one
+/// to its untyped object: the objects made through it pass to the
+/// capability the untyped object itself was made through, the untyped
+/// object stays for as long as they do, with no capability, and goes
+/// with the last of them. (Found by the lockstep run: the invariant
+/// checker used to call this state a bad derivation.)
+#[test]
+fn the_last_capability_to_foreign_memory_leaves_its_objects_to_the_memory_above() {
+    let (mut s, holder, _) = world(0);
+    // A piece of the other memory, its one capability in the lent CNode.
+    s.retype(root(OTHER), Kind::Untyped, 12, &[root(FREE[0])])
+        .unwrap();
+    let piece = obj(&s, root(FREE[0]));
+    s.move_cap(root(FREE[0]), slot(holder, 2)).unwrap();
+    s.retype(
+        slot(holder, 2),
+        Kind::Endpoint,
+        0,
+        &[root(FREE[1]), root(FREE[2])],
+    )
+    .unwrap();
+    let made = obj(&s, root(FREE[1]));
+    rounds(&mut s, |s| s.delete(root(HOLDER), 1));
+    assert_eq!(s.object_kind(holder), None);
+    // The piece has no capability and is still there, under its objects.
+    assert_eq!(s.caps_to(piece), 0);
+    assert_eq!(s.object_kind(piece), Some(Kind::Untyped));
+    assert_eq!(s.object_kind(made), Some(Kind::Endpoint));
+    assert!(s.cap(root(FREE[1])).unwrap().is_some());
+    assert!(s.is_quiescent());
+    // Its objects are below the other memory's capability now, used
+    // and copied as before.
+    s.copy(root(FREE[1]), root(FREE[3]), Rights::READ).unwrap();
+    s.check().unwrap();
+    // Deleting them one by one lets the piece go with the last.
+    s.delete(root(FREE[3]), BIG).unwrap();
+    s.delete(root(FREE[1]), BIG).unwrap();
+    assert_eq!(s.object_kind(piece), Some(Kind::Untyped));
+    s.check().unwrap();
+    s.delete(root(FREE[2]), BIG).unwrap();
+    assert_eq!(s.object_kind(piece), None);
+    s.check().unwrap();
+    assert!(whole(&mut s, OTHER, [FREE[4], FREE[5]]));
+
+    // And a revoke of the other memory finds them all the same.
+    let (mut s, holder, _) = world(0);
+    s.retype(root(OTHER), Kind::Untyped, 12, &[root(FREE[0])])
+        .unwrap();
+    let piece = obj(&s, root(FREE[0]));
+    s.move_cap(root(FREE[0]), slot(holder, 2)).unwrap();
+    s.retype(slot(holder, 2), Kind::Endpoint, 0, &[root(FREE[1])])
+        .unwrap();
+    rounds(&mut s, |s| s.delete(root(HOLDER), 1));
+    rounds(&mut s, |s| s.revoke(root(OTHER), 1));
+    assert_eq!(s.object_kind(piece), None);
+    assert!(s.cap(root(FREE[1])).unwrap().is_none());
+    assert!(whole(&mut s, OTHER, [FREE[4], FREE[5]]));
+}
+
 /// Nothing reaches a park slot: the largest index is no slot of any
 /// CNode, for any operation.
 #[test]

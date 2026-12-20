@@ -85,6 +85,7 @@ mod ops;
 mod state;
 mod threads;
 mod tree;
+mod view;
 mod wait;
 
 pub use addr::{Reach, SlotAddr};
@@ -100,6 +101,7 @@ pub use state::{
     MAX_DEPTH, MAX_FRAME_BITS, MAX_RETYPE, MAX_TABLE_LEVELS, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS,
     NOTIFICATION_BITS, PAGE_TABLE_BITS, REPLY_BITS, SCHED_CONTEXT_BITS, THREAD_BITS,
 };
+pub use view::{ObjView, SlotView};
 pub use wait::{Named, Wait};
 
 #[cfg(kani)]

@@ -223,6 +223,25 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         false
     }
 
+    /// Whether `outer` is the untyped object `from`, or `from` was made
+    /// from it through untyped objects that are all adrift: ones a
+    /// destruction from other memory took a capability with children
+    /// from. With no `outer`, whether everything from `from` up to the
+    /// memory made at boot is adrift.
+    fn made_past_adrift(&self, from: Option<ObjId>, outer: Option<ObjId>) -> bool {
+        let mut at = from;
+        for _ in 0..=OBJS {
+            if at == outer {
+                return true;
+            }
+            match at.and_then(|a| self.objs.get(usize::from(a.0))) {
+                Some(o) if o.adrift => at = o.parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Check every invariant.
     ///
     /// # Errors
@@ -359,7 +378,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             // Whatever was made from untyped memory hangs under some
             // capability, so that a revoke can reach it. (A zombie may be
             // set aside while the capability above it is itself going.)
-            if target.parent.is_some() && !s.zombie && self.parent_of(r)?.is_none() {
+            // (And when the capability dropped by a destruction from
+            // other memory had none above it, being one to the memory
+            // made at boot, what was made through it has none either.)
+            if target.parent.is_some()
+                && !s.zombie
+                && self.parent_of(r)?.is_none()
+                && !self.made_past_adrift(target.parent, None)
+            {
                 return Err(Violation::Orphan(r));
             }
             // Both ends of a sibling list agree about the parent.
@@ -373,12 +399,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 // its parent, or an object made from the untyped object its
                 // parent names. Made directly from it: an object must sit
                 // under a capability to its own untyped, or revoking that
-                // untyped would miss it. Only a zombie, on its way out, may
-                // sit further up.
+                // untyped would miss it. It sits further up in two cases
+                // only: it is a zombie, on its way out; or a destruction
+                // from other memory dropped the capability it was made
+                // through and handed it to the capability above (spec
+                // §3.3), which marks the untyped object adrift.
                 let narrowed = cap.obj == pc.obj
                     && cap.rights.subset_of(pc.rights)
                     && (pc.badge == 0 || pc.badge == cap.badge);
-                let direct = target.parent == Some(pc.obj);
+                let direct = self.made_past_adrift(target.parent, Some(pc.obj));
                 let doomed = s.zombie && self.made_from(cap.obj, pc.obj);
                 let carved = cap.obj != pc.obj && pc.kind == Kind::Untyped && (direct || doomed);
                 if !narrowed && !carved {
@@ -1409,6 +1438,80 @@ mod tests {
         s.check().unwrap();
         s.slots[0][7].mapping.as_mut().unwrap().uncached = true;
         assert_eq!(s.check(), Err(Violation::BadMapping(at(7))));
+    }
+
+    /// An object may hang below a capability to memory further up than
+    /// its own untyped object, or below none, only when that untyped
+    /// object was set adrift by a destruction from other memory. The
+    /// same trees without the mark are a bad derivation and an orphan.
+    #[test]
+    fn an_object_above_its_own_memory_is_caught_unless_that_memory_is_adrift() {
+        type W = State<12, 8>;
+        let at = |index| SlotRef {
+            cnode: W::ROOT_CNODE,
+            index,
+        };
+        let world = || {
+            let mut s = W::boot(20).unwrap();
+            s.retype(W::BOOT_UNTYPED_SLOT, Kind::Untyped, 14, &[at(2), at(3)])
+                .unwrap();
+            s.retype(at(2), Kind::CNode, 0, &[at(4)]).unwrap();
+            let holder = s.cap(at(4)).unwrap().unwrap().obj;
+            (s, holder)
+        };
+        // The only capability to a piece of the second memory, in a
+        // CNode of the first, with an object made through it.
+        let (mut s, holder) = world();
+        s.retype(at(3), Kind::Untyped, 10, &[at(5)]).unwrap();
+        let piece = s.cap(at(5)).unwrap().unwrap().obj;
+        let inside = SlotRef {
+            cnode: holder,
+            index: 2,
+        };
+        s.move_cap(at(5), inside).unwrap();
+        s.retype(inside, Kind::Endpoint, 0, &[at(5)]).unwrap();
+        assert_eq!(s.delete(at(4), 1000), Ok(Progress::Done));
+        s.check().unwrap();
+        assert!(s.objs[usize::from(piece.0)].adrift);
+        s.objs[usize::from(piece.0)].adrift = false;
+        assert_eq!(s.check(), Err(Violation::BadDerivation(at(5))));
+
+        // The capability to the memory made at boot, the same way: what
+        // was made through it has nothing above it.
+        let (mut s, holder) = world();
+        let inside = SlotRef {
+            cnode: holder,
+            index: 2,
+        };
+        s.move_cap(W::BOOT_UNTYPED_SLOT, inside).unwrap();
+        assert_eq!(s.delete(at(4), 1000), Ok(Progress::Done));
+        s.check().unwrap();
+        let boot = usize::from(W::BOOT_UNTYPED.0);
+        assert!(s.objs[boot].adrift && s.objs[boot].caps == 0);
+        s.objs[boot].adrift = false;
+        assert_eq!(s.check(), Err(Violation::Orphan(at(2))));
+
+        // The mark goes when the last object made from the memory does,
+        // here with a second capability keeping the memory itself.
+        let (mut s, holder) = world();
+        s.retype(at(3), Kind::Untyped, 10, &[at(5)]).unwrap();
+        let piece = usize::from(s.cap(at(5)).unwrap().unwrap().obj.0);
+        s.copy_owner(at(5), at(6), Rights::ALL).unwrap();
+        let inside = SlotRef {
+            cnode: holder,
+            index: 2,
+        };
+        s.move_cap(at(5), inside).unwrap();
+        s.retype(inside, Kind::Endpoint, 0, &[at(5)]).unwrap();
+        assert_eq!(s.delete(at(4), 1000), Ok(Progress::Done));
+        s.check().unwrap();
+        assert!(s.objs[piece].adrift && s.objs[piece].caps == 1);
+        assert_eq!(s.delete(at(5), 1000), Ok(Progress::Done));
+        assert!(!s.objs[piece].adrift && s.objs[piece].kind == Some(Kind::Untyped));
+        s.check().unwrap();
+        // What is made from it now sits below its own capability again.
+        s.retype(at(6), Kind::Endpoint, 0, &[at(5)]).unwrap();
+        s.check().unwrap();
     }
 
     #[test]

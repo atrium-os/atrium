@@ -403,7 +403,11 @@ Limits, stated so nobody assumes otherwise:
   in a dying CNode: what was made through it is taken back only when its
   memory is the root's own or lies within it; otherwise the capability is
   dropped as a copy would be, and what was made through it passes to the
-  capability it came from, where a revoke of that memory finds it. The rule
+  capability it came from, where a revoke of that memory finds it. If it was
+  the only capability to its untyped object, that object stays, with no
+  capability, for as long as anything made from it does, and goes with the
+  last of it; until then its objects hang below the capability the untyped
+  object itself was made through. The rule
   is the same for `Delete` and `Revoke`. "Same untyped object" and not "same
   range above" so that every object a destruction has taken in lies under
   every untyped object its root lies under: a revoke of memory then always

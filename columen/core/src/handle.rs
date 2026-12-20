@@ -28,7 +28,7 @@
 //! been born at that address since.
 
 use crate::check::Keys;
-use crate::layout::{header, slot, ADDRESS, HEADER_WORDS, SLOT_BITS, SLOT_WORDS};
+use crate::layout::{header, slot, Field, ADDRESS, HEADER_WORDS, SLOT_BITS, SLOT_WORDS};
 use crate::mem::{Fault, Mem, Phys};
 use columen_abi::{ObjectType, Rights};
 
@@ -136,6 +136,8 @@ impl Header {
     /// # Errors
     /// `BadAddress` if `raw` is not an aligned address: the kernel never
     /// stores such a link, dangling or not. `NoMemory` from the memory.
+    // Not called yet: no link that may dangle is stored before step K3 (a thread and its revoke). Tested here.
+    #[allow(dead_code)]
     pub(crate) fn lookup<M: Mem>(
         m: &M,
         keys: Keys,
@@ -258,6 +260,8 @@ impl Header {
     /// `NotAnObject` if the header does not verify as it stands;
     /// `Corrupt` if the word cannot hold the flag; `NoMemory` from the
     /// memory.
+    // Not called yet: `Seal` is built in step K2. Tested here.
+    #[allow(dead_code)]
     pub(crate) fn seal<M: Mem>(self, m: &mut M, keys: Keys) -> Result<(), Fault> {
         if !Self::verified(m, keys, self.0)? {
             return Err(Fault::NotAnObject(self.0));
@@ -411,6 +415,8 @@ impl SlotAt {
     /// # Errors
     /// `BadAddress` if `raw` is not a slot-aligned address; `NoMemory`
     /// from the memory.
+    // Not called yet: as for `Header::lookup`. Tested here.
+    #[allow(dead_code)]
     pub(crate) fn lookup<M: Mem>(
         m: &M,
         keys: Keys,
@@ -511,6 +517,75 @@ impl SlotAt {
     /// `NoMemory` from the memory.
     pub(crate) fn clear<M: Mem>(self, m: &mut M) -> Result<(), Fault> {
         m.zero(self.0, SLOT_WORDS)
+    }
+
+    /// Whether the slot holds nothing.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn is_empty<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+        Ok(word(m, self.0, slot::CAP)? == 0)
+    }
+
+    /// Set or clear one of the two flags of the capability word that
+    /// change while the capability stays (they are outside the check).
+    fn set_flag<M: Mem>(self, m: &mut M, flag: Field, on: bool) -> Result<(), Fault> {
+        let w = word(m, self.0, slot::CAP)?;
+        if w == 0 {
+            return Err(Fault::Corrupt(self.0));
+        }
+        let w = flag.set(w, u64::from(on)).ok_or(Fault::Corrupt(self.0))?;
+        set_word(m, self.0, slot::CAP, w)
+    }
+
+    /// Mark the capability a zombie, or not.
+    ///
+    /// # Errors
+    /// `Corrupt` if the slot is empty; `NoMemory` from the memory.
+    pub(crate) fn set_zombie<M: Mem>(self, m: &mut M, on: bool) -> Result<(), Fault> {
+        self.set_flag(m, slot::ZOMBIE, on)
+    }
+
+    /// Mark the capability as having a revoke in progress, or not.
+    ///
+    /// # Errors
+    /// `Corrupt` if the slot is empty; `NoMemory` from the memory.
+    pub(crate) fn set_revoking<M: Mem>(self, m: &mut M, on: bool) -> Result<(), Fault> {
+        self.set_flag(m, slot::REVOKING, on)
+    }
+
+    /// Move everything in this slot to the empty slot `to` and leave
+    /// this one all zero. The check word is made again, since the
+    /// address is part of it. The links of other slots to this one are
+    /// the caller's business.
+    ///
+    /// # Errors
+    /// `Corrupt` if this slot does not verify or `to` is not empty;
+    /// `NoMemory` from the memory.
+    pub(crate) fn move_to<M: Mem>(self, m: &mut M, keys: Keys, to: SlotAt) -> Result<(), Fault> {
+        if !Self::occupied(m, keys, self.0)? || !to.is_empty(m)? || to == self {
+            return Err(Fault::Corrupt(self.0));
+        }
+        let mut n = 1;
+        while n < SLOT_WORDS {
+            if n != slot::CHECK {
+                let w = word(m, self.0, n)?;
+                set_word(m, to.0, n, w)?;
+            }
+            n = n.saturating_add(1);
+        }
+        let cap = word(m, self.0, slot::CAP)?;
+        let born = word(m, self.0, slot::BORN)?;
+        let badge = word(m, self.0, slot::BADGE)?;
+        set_word(
+            m,
+            to.0,
+            slot::CHECK,
+            Self::check(keys, to.0, born, cap, badge),
+        )?;
+        // The capability word last: until it is there the slot is empty.
+        set_word(m, to.0, slot::CAP, cap)?;
+        self.clear(m)
     }
 
     /// The badge.

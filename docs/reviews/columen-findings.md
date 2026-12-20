@@ -1514,7 +1514,9 @@ the crate does not pass review without it.
 9. Each CNode keeps a count of occupied slots (review of change set 35); an
    address space identifier is freed only when its space is let go (C29).
 10. The crate-wide `allow(dead_code)` in `columen-core` is gone by the end of
-    step K1 (review of K1, first part).
+    step K1 (review of K1, first part). **Done** in K1's second part; three
+    functions carry their own until their callers exist (`Header::lookup`,
+    `SlotAt::lookup`: K3; `Header::seal`: K2) and must lose it then.
 
 ## Design review of `columen-core` (docs/spec/columen-core.md, a336c7c), 2026-12-20
 
@@ -1616,3 +1618,58 @@ writes the check again (a cleared flag is a header that does not verify); the
 source of the boot key and the cost to measure at M1 are in columen-core.md §4;
 owed with the tree operations: a test that a move leaves the source all zero
 and the destination verifying. Gate threshold 259.
+
+## Step K1, second part (c1171d8..), 2026-12-21: the capability operations on real memory
+
+`columen-core` now has the operations: `core/src/kernel.rs` (`Kernel::boot`,
+`retype` of untyped memory and CNodes, `copy`, `copy_owner`, `mint`,
+`move_cap`, `delete`, `revoke`, with zombies, members, husks and park slots)
+and `core/src/object.rs` (what a header records beyond the common fields).
+The code follows the model's `ops.rs` and `tree.rs` rule for rule and in the
+same order. New crate `columen/lockstep`: every call goes to the kernel (over
+an array filled with junk) and to the model, the answers must be equal, a
+refused call must leave both unchanged, and after every call the kernel's
+memory is read back and compared with the model's state: every header field,
+every slot of every CNode including the kernel's own, every tree link, every
+step of a destruction, where each body and header lies in its untyped object,
+and that a freed header is all zero.
+
+For that the model got two things that change none of its rules:
+`State::boot_sized` (a CNode's memory is as large as the kernel's CNode, so
+that both run out of memory at the same call) and `view.rs` (read-only views
+of an object and a slot).
+
+Decided here, for the review:
+
+- A `SlotName` is a CNode's header and an index: what is left of a slot
+  address once the CNode capability has been looked up. The lookup itself
+  (`addr.rs`, rights on the CNode capability) is not in this change set.
+- Layout: capability count and revokes share word 3 of every header. A dying
+  CNode needs five links and a position; three words hold four of them
+  (the first member is stored without its six zero bits, beside the scan
+  position) and the husk is in word 14 of the CNode's own first slot. The
+  husk and a zombie in that slot never happen together (the model refuses to
+  set a root with a husk aside); the kernel refuses both ways.
+- `Retype` refuses every kind but untyped memory and CNode with `WrongKind`
+  until K2 to K4 build them.
+- A CNode's size is given to `Retype` as a number of slots, 2 to 2^14.
+
+### Found by the lockstep run, in the model
+
+| Id | Rank | Finding | Answer |
+|---|---|---|---|
+| L-1 | med, model | The rule of change set 51 (an untyped capability with children in a CNode destroyed from other memory is dropped like a copy, its children pass to the capability above) was tested only with a copy of another capability to the same untyped object. When it is the capability the objects were made through and the one above names the memory further up, the invariant checker called the result `BadDerivation`; when it is the capability to the memory made at boot, `Orphan`. The kernel and the model agreed on what they did; the checker and the rule did not | **decided** (mine, for the review): the behaviour stays, since taking the objects back would bill the destruction for another memory's trees, which is what C50-5 removed. The untyped object gets a ghost mark `adrift` when that happens, cleared when its last object is gone, and the two invariants allow an object to hang above its own memory, or below nothing, only past memory that is adrift. Spec §3.3 says what happens to the untyped object. Tests: `tests/park.rs` (the state, and that a revoke from above still finds everything) and an invariant test that each of the two trees without the mark is still a violation |
+
+What L-1 leaves open, for the reviewer: a capability to the memory made at
+boot that ends in a foreign dying CNode leaves everything made through it
+with no capability above, for good. Nothing gains authority, but nobody can
+revoke those objects any more. Only the root task holds that capability.
+The alternative is to take everything back at the destroyer's cost.
+
+Checks of this step: lockstep, about 190,000 calls in 1,600 worlds, no
+difference. Planted faults in the kernel code (`/tmp/k1m/lock.py`, each built
+and run against the lockstep tests): 44, 43 found. The one not found keeps the
+owner's right on a minted capability; mint succeeds only on endpoints and
+notifications, which the kernel cannot make before K4, so that path is not
+reached at all yet (in the ledger). Gate threshold 266 tests.
+

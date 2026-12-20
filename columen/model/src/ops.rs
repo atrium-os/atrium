@@ -370,7 +370,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if uo.device && kind != Kind::Frame {
             return Err(Error::WrongKind);
         }
-        let bits = match kind.fixed_bits() {
+        let fixed = if kind == Kind::CNode {
+            Some(self.cnode_bits)
+        } else {
+            kind.fixed_bits()
+        };
+        let bits = match fixed {
             // A frame is any power of two from one page up: one frame, one
             // seal and one ticket for a whole program segment (review
             // finding C8-1). 0 asks for the smallest.

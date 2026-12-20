@@ -17,5 +17,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-lockstep"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-core",
+ "columen-model",
+]
+
+[[package]]
 name = "columen-model"
 version = "0.0.1"

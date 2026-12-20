@@ -480,6 +480,14 @@ pub(crate) struct Obj {
     /// a previous user of the memory left can be read through a new
     /// object (review finding C17-1).
     pub(crate) zeroed: bool,
+    /// Untyped, ghost: a capability to it that had capabilities derived
+    /// from it was dropped by a destruction from other memory, which
+    /// handed them to the capability above (spec §3.3). Objects made
+    /// from this memory may since hang below a capability to memory
+    /// further up instead of one to this object. Cleared when the last
+    /// object made from it is gone. The kernel does not need it; the
+    /// invariant checker does, to tell that case from a broken tree.
+    pub(crate) adrift: bool,
     /// Thread: its SchedContext. SchedContext: its thread. Each names the
     /// other, and both ends are cleared together.
     pub(crate) sched: Option<(ObjId, u64)>,
@@ -532,6 +540,7 @@ impl Obj {
         exec_version: 0,
         device: false,
         zeroed: false,
+        adrift: false,
         sched: None,
         started: false,
         budget: false,
@@ -622,6 +631,10 @@ pub struct State<const OBJS: usize, const CN: usize> {
     pub(crate) parks: [Slot; OBJS],
     /// Ghost clock for `Slot::born` and `Slot::mark`.
     pub(crate) clock: u64,
+    /// The size of a CNode's memory as a power of two: [`CNODE_BITS`]
+    /// unless the state was booted with [`State::boot_sized`], which the
+    /// lockstep run uses to give the model the kernel's sizes.
+    pub(crate) cnode_bits: u8,
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -642,6 +655,24 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         index: 1,
     };
 
+    /// [`State::boot`] with CNodes of `2^cnode_bits` units of memory
+    /// each, the root CNode included. No rule of the model depends on
+    /// the size; it decides only how much memory a CNode takes, so that
+    /// the model can be run beside the kernel, whose CNode is as large
+    /// as its slots.
+    ///
+    /// # Errors
+    /// As `boot`, and `BadArgument` for a size no `retype` could make.
+    pub fn boot_sized(untyped_bits: u8, cnode_bits: u8) -> Result<Self, Error> {
+        if !(MIN_UNTYPED_BITS..=MAX_FRAME_BITS).contains(&cnode_bits) {
+            return Err(Error::BadArgument);
+        }
+        let mut s = Self::boot(untyped_bits)?;
+        s.cnode_bits = cnode_bits;
+        s.obj_mut(Self::ROOT_CNODE)?.bits = cnode_bits;
+        Ok(s)
+    }
+
     /// The state after boot: a root CNode and one untyped object of
     /// `2^untyped_bits` units.
     ///
@@ -661,6 +692,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             slots: [[Slot::EMPTY; CN]; OBJS],
             parks: [Slot::EMPTY; OBJS],
             clock: 1,
+            cnode_bits: CNODE_BITS,
         };
         *s.obj_mut(Self::ROOT_CNODE)? = Obj {
             kind: Some(Kind::CNode),

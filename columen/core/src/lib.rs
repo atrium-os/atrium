@@ -7,24 +7,28 @@
 //! so the same code runs on the host (over an array) and in the kernel
 //! (over the direct map, two functions of the architecture crate).
 //!
-//! Built so far (step K1, first part): memory access, the layout of an
-//! object's header and of a capability slot, and the handles through
-//! which the rest of the kernel reaches them. Operations follow.
+//! Built so far (step K1): memory access, the layout of an object's
+//! header and of a capability slot, the handles through which the rest
+//! of the kernel reaches them, and the capability operations on
+//! untyped memory and CNodes ([`Kernel`]).
 //!
 //! Rules of this crate, checked by `scripts/columen-check.sh`:
 //! no allocation and no growing static; a handle is made from a raw
 //! address in `handle.rs` and nowhere else.
 #![no_std]
-// First part of K1: the layout has fields that only the operations of
-// the second part read and write. This line goes when they exist.
-#![allow(dead_code)]
 
 mod check;
 mod handle;
+mod kernel;
 mod layout;
 mod mem;
+mod object;
 
 pub use check::Keys;
 pub use handle::{CapWord, Header, NewHeader, SlotAt};
+pub use kernel::{
+    Boot, Kernel, Progress, SlotLinks, SlotName, Stop, BOOT_UNTYPED_INDEX, MAX_CNODE_SLOT_BITS,
+    MAX_DEPTH, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, ROOT_CNODE_INDEX,
+};
 pub use layout::{HEADER_BYTES, HEADER_WORDS, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTES, SLOT_WORDS};
 pub use mem::{ArrayMem, Fault, Mem, Phys};

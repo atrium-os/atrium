@@ -94,9 +94,9 @@ code.
 | 0 | body address, size as a power of two, kind, flags (device, zeroed, dying, parked, sealed) | |
 | 1 | parent untyped object's header | |
 | 2 | birth stamp (64-bit, from the kernel's clock under the lock; never reused) | |
-| 3 | capability count, hold count | |
-| 4-5 | | untyped: two watermarks, child count, revokes in progress. Frame: writers by processors, writers by devices, executors. Table: where installed (header and its stamp), entries, tables below. Space: its top table and stamp. Endpoint: queue head and tail. Reply, scheduling context: their one link |
-| 6 | zombie's slot, husk, scan position | thread: continues in its body (registers, wait, the two kernel-held slots) |
+| 3 | capability count, revokes in progress on capabilities to the object | |
+| 4-5 | | untyped: two watermarks (the child count is in word 6). Kinds that are held by invalidation records keep that count here. Frame: writers by processors, writers by devices, executors. Table: where installed (header and its stamp), entries, tables below. Space: its top table and stamp. Endpoint: queue head and tail. Reply, scheduling context: their one link |
+| 4-6 | CNode being destroyed (as built in K1): word 4 the zombie's slot (a root) or the next member (a member); word 5 the scan position and the first member; word 6 the last member. The husk does not fit: it is kept in word 14 of the CNode's own first slot, which is empty whenever there is a husk | thread: continues in its body (registers, wait, the two kernel-held slots) |
 | 7 | **self-check**: a value derived from the header's own address and its birth stamp | |
 
 ## 3. Decision C-D2: a capability slot is 128 bytes

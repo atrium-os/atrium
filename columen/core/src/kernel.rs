@@ -1,0 +1,1262 @@
+//! The capability operations of kernel spec §4.2 on real memory: boot,
+//! `Retype`, copy, mint, move, delete and revoke.
+//!
+//! Every rule here is the model's (`columen-model`, `ops.rs` and
+//! `tree.rs`), in the same order, so that the two can be run side by
+//! side and compared after every call (`columen-lockstep`). What
+//! differs is where things are: an object is its header, a slot is 128
+//! bytes of a CNode's body, and a link is an address that is verified
+//! each time it is followed.
+//!
+//! Built so far: untyped memory and CNodes. The other kinds come with
+//! steps K2 to K4, and `Retype` refuses them until then.
+
+use crate::check::Keys;
+use crate::handle::{CapWord, Header, NewHeader, SlotAt};
+use crate::layout::{slot, ADDRESS, HEADER_BYTES, SLOT_BITS};
+use crate::mem::{Fault, Mem, Phys};
+use columen_abi::{Error, ObjectType, Rights, MAX_FRAME_BITS};
+
+/// The most capabilities above any capability in the derivation tree.
+pub const MAX_DEPTH: u16 = 64;
+/// The most objects one `Retype` makes.
+pub const MAX_RETYPE: usize = 8;
+/// The smallest untyped object, as a power of two.
+pub const MIN_UNTYPED_BITS: u8 = 4;
+/// The largest untyped object, as a power of two.
+pub const MAX_UNTYPED_BITS: u8 = 40;
+/// The largest CNode, as a power of two of slots: with 128-byte slots
+/// that is the 2 MiB one `Retype` may zero.
+pub const MAX_CNODE_SLOT_BITS: u8 = 14;
+
+const _: () = assert!(MAX_CNODE_SLOT_BITS + SLOT_BITS == MAX_FRAME_BITS);
+
+/// The most memory one `Retype` zeroes.
+const MAX_RETYPE_BYTES: u64 = 1 << MAX_FRAME_BITS;
+
+/// Why a call did not do what was asked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stop {
+    /// The answer to the caller. Nothing was changed.
+    Refused(Error),
+    /// The kernel's own memory is not what the kernel wrote. Not an
+    /// answer to anyone: the kernel stops.
+    Fault(Fault),
+}
+
+impl From<Fault> for Stop {
+    fn from(f: Fault) -> Stop {
+        Stop::Fault(f)
+    }
+}
+
+impl From<Error> for Stop {
+    fn from(e: Error) -> Stop {
+        Stop::Refused(e)
+    }
+}
+
+/// How far a call that works in steps got.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Progress {
+    /// Finished.
+    Done,
+    /// The budget ran out. What was done stays done; the same call
+    /// made again goes on.
+    Preempted,
+}
+
+enum Halt {
+    Preempted,
+    Stop(Stop),
+}
+
+impl From<Fault> for Halt {
+    fn from(f: Fault) -> Halt {
+        Halt::Stop(Stop::Fault(f))
+    }
+}
+
+impl From<Error> for Halt {
+    fn from(e: Error) -> Halt {
+        Halt::Stop(Stop::Refused(e))
+    }
+}
+
+impl From<Stop> for Halt {
+    fn from(s: Stop) -> Halt {
+        Halt::Stop(s)
+    }
+}
+
+fn finish(r: Result<(), Halt>) -> Result<Progress, Stop> {
+    match r {
+        Ok(()) => Ok(Progress::Done),
+        Err(Halt::Preempted) => Ok(Progress::Preempted),
+        Err(Halt::Stop(s)) => Err(s),
+    }
+}
+
+struct Budget(u32);
+
+impl Budget {
+    fn tick(&mut self) -> Result<(), Halt> {
+        match self.0.checked_sub(1) {
+            Some(left) => {
+                self.0 = left;
+                Ok(())
+            }
+            None => Err(Halt::Preempted),
+        }
+    }
+}
+
+/// A slot as a call names it once the CNode has been looked up: the
+/// CNode and an index in it. Index 0 is never a user's slot.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SlotName {
+    /// The CNode. It must be a live object: the caller got it from a
+    /// capability in this same call.
+    pub cnode: Header,
+    /// The index in it.
+    pub index: u32,
+}
+
+/// What the loader hands the kernel: where the two objects made at
+/// boot are. None of the ranges may overlap another.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Boot {
+    /// 64 bytes for the root CNode's header.
+    pub root_header: Phys,
+    /// The root CNode's slots.
+    pub root_body: Phys,
+    /// How many slots, as a power of two.
+    pub root_slot_bits: u8,
+    /// 64 bytes for the header of the untyped object.
+    pub untyped_header: Phys,
+    /// The memory the system is made from.
+    pub untyped_base: Phys,
+    /// Its size as a power of two. The base is a multiple of it.
+    pub untyped_bits: u8,
+}
+
+/// The index of the root CNode's capability to itself.
+pub const ROOT_CNODE_INDEX: u32 = 1;
+/// The index, in the root CNode, of the capability to the untyped
+/// object made at boot.
+pub const BOOT_UNTYPED_INDEX: u32 = 2;
+
+/// The links of a slot in the derivation tree, for whoever checks the
+/// kernel's memory from outside.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SlotLinks {
+    /// The previous sibling, or the parent if the flag is set.
+    pub prev: Option<(SlotAt, bool)>,
+    /// The next sibling, or the parent if the flag is set.
+    pub next: Option<(SlotAt, bool)>,
+    /// The first capability derived from this one.
+    pub first_child: Option<SlotAt>,
+    /// The last.
+    pub last_child: Option<SlotAt>,
+    /// A bound on the number of capabilities above this one.
+    pub depth: u16,
+    /// When the revoke in progress on it began; 0 if none.
+    pub mark: u64,
+}
+
+type Link = Option<(SlotAt, bool)>;
+
+fn has(rights: Rights, wanted: Rights) -> bool {
+    rights.intersect(wanted) == wanted
+}
+
+fn without(rights: Rights, taken: Rights) -> Rights {
+    Rights::from_raw(rights.raw() & !taken.raw()).unwrap_or(Rights::NONE)
+}
+
+fn badgeable(kind: ObjectType) -> bool {
+    matches!(kind, ObjectType::Endpoint | ObjectType::Notification)
+}
+
+/// The kernel's capability state: the memory, and the two things that
+/// are not in it, the boot key and the clock that stamps births.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Kernel<M: Mem> {
+    mem: M,
+    keys: Keys,
+    clock: u64,
+}
+
+impl<M: Mem> Kernel<M> {
+    /// Make the root CNode and the first untyped object, and put a
+    /// capability to each in the root CNode. Returns the kernel and the
+    /// root CNode.
+    ///
+    /// # Errors
+    /// `BadAddress` if a size or an alignment is out of range;
+    /// `NoMemory` if a range is not memory.
+    pub fn boot(mut mem: M, keys: Keys, b: Boot) -> Result<(Self, Header), Fault> {
+        let bad = Fault::BadAddress(b.untyped_base.raw());
+        if !(1..=MAX_CNODE_SLOT_BITS).contains(&b.root_slot_bits)
+            || !(MIN_UNTYPED_BITS..=MAX_UNTYPED_BITS).contains(&b.untyped_bits)
+            || !b.untyped_base.aligned(u32::from(b.untyped_bits))
+            || !b.root_body.aligned(u32::from(SLOT_BITS))
+        {
+            return Err(bad);
+        }
+        let root_bits = b.root_slot_bits.checked_add(SLOT_BITS).ok_or(bad)?;
+        let words = 1u64
+            .checked_shl(u32::from(root_bits))
+            .and_then(|bytes| bytes.checked_div(8))
+            .ok_or(bad)?;
+        mem.zero(b.root_body, words)?;
+        let root = Header::create(
+            &mut mem,
+            keys,
+            b.root_header,
+            NewHeader {
+                kind: ObjectType::CNode,
+                body: b.root_body,
+                bits: root_bits,
+                parent: None,
+                born: 0,
+                device: false,
+                zeroed: true,
+            },
+        )?;
+        let untyped = Header::create(
+            &mut mem,
+            keys,
+            b.untyped_header,
+            NewHeader {
+                kind: ObjectType::Untyped,
+                body: b.untyped_base,
+                bits: b.untyped_bits,
+                parent: None,
+                born: 0,
+                device: false,
+                zeroed: false,
+            },
+        )?;
+        for (index, object, kind) in [
+            (ROOT_CNODE_INDEX, root, ObjectType::CNode),
+            (BOOT_UNTYPED_INDEX, untyped, ObjectType::Untyped),
+        ] {
+            let s = SlotAt::in_cnode(&mem, root, index)?.ok_or(bad)?;
+            object.set_caps(&mut mem, 1)?;
+            s.fill(
+                &mut mem,
+                keys,
+                CapWord {
+                    object,
+                    kind,
+                    rights: Rights::ALL,
+                    zombie: false,
+                    revoking: false,
+                },
+                0,
+                0,
+            )?;
+        }
+        Ok((
+            Kernel {
+                mem,
+                keys,
+                clock: 1,
+            },
+            root,
+        ))
+    }
+
+    /// The memory, to read.
+    pub fn mem(&self) -> &M {
+        &self.mem
+    }
+
+    /// The stamp the next capability or object gets.
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    /// The capability in a slot, a zombie included.
+    ///
+    /// # Errors
+    /// A `Fault` if the slot or its object does not verify.
+    pub fn cap(&self, s: SlotAt) -> Result<Option<CapWord>, Fault> {
+        s.cap(&self.mem, self.keys)
+    }
+
+    /// The kernel's own slot of a CNode, index 0, which no call names.
+    ///
+    /// # Errors
+    /// `Corrupt` if `cnode` is not a CNode.
+    pub fn park_slot(&self, cnode: Header) -> Result<SlotAt, Fault> {
+        SlotAt::park(&self.mem, cnode)
+    }
+
+    /// The tree links of an occupied slot.
+    ///
+    /// # Errors
+    /// A `Fault` if a link does not lead to an occupied slot.
+    pub fn links(&self, s: SlotAt) -> Result<SlotLinks, Fault> {
+        Ok(SlotLinks {
+            prev: self.link(s, slot::PREV)?,
+            next: self.link(s, slot::NEXT)?,
+            first_child: self.first(s)?,
+            last_child: self.last(s)?,
+            depth: self.depth(s)?,
+            mark: self.word(s, slot::MARK)?,
+        })
+    }
+
+    // ---- words and links of a slot ----
+
+    fn word(&self, s: SlotAt, n: u64) -> Result<u64, Fault> {
+        self.mem
+            .load(s.at().word(n).ok_or(Fault::BadAddress(s.at().raw()))?)
+    }
+
+    fn set_word(&mut self, s: SlotAt, n: u64, value: u64) -> Result<(), Fault> {
+        self.mem.store(
+            s.at().word(n).ok_or(Fault::BadAddress(s.at().raw()))?,
+            value,
+        )
+    }
+
+    fn link(&self, s: SlotAt, n: u64) -> Result<Link, Fault> {
+        let w = self.word(s, n)?;
+        let raw = ADDRESS.get(w);
+        if raw == 0 {
+            return Ok(None);
+        }
+        let to = SlotAt::from_link(&self.mem, self.keys, raw)?;
+        Ok(Some((to, slot::IS_PARENT.get(w) != 0)))
+    }
+
+    fn set_link(&mut self, s: SlotAt, n: u64, link: Link) -> Result<(), Fault> {
+        let w = match link {
+            None => 0,
+            Some((to, is_parent)) => ADDRESS
+                .set(0, to.at().raw())
+                .and_then(|w| slot::IS_PARENT.set(w, u64::from(is_parent)))
+                .ok_or(Fault::Corrupt(s.at()))?,
+        };
+        self.set_word(s, n, w)
+    }
+
+    /// Point a link at another slot, keeping its flag.
+    fn retarget(&mut self, s: SlotAt, n: u64, to: SlotAt) -> Result<(), Fault> {
+        let w = ADDRESS
+            .set(self.word(s, n)?, to.at().raw())
+            .ok_or(Fault::Corrupt(s.at()))?;
+        self.set_word(s, n, w)
+    }
+
+    fn first(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
+        Ok(self.link(s, slot::FIRST_CHILD)?.map(|(to, _)| to))
+    }
+
+    fn last(&self, s: SlotAt) -> Result<Option<SlotAt>, Fault> {
+        Ok(self.link(s, slot::LAST_CHILD)?.map(|(to, _)| to))
+    }
+
+    fn set_child(&mut self, s: SlotAt, n: u64, to: Option<SlotAt>) -> Result<(), Fault> {
+        self.set_link(s, n, to.map(|t| (t, false)))
+    }
+
+    fn depth(&self, s: SlotAt) -> Result<u16, Fault> {
+        u16::try_from(self.word(s, slot::DEPTH)?).map_err(|_| Fault::Corrupt(s.at()))
+    }
+
+    fn stamp(&mut self) -> Result<u64, Fault> {
+        let now = self.clock;
+        self.clock = now.checked_add(1).ok_or(Fault::BadAddress(now))?;
+        Ok(now)
+    }
+
+    // ---- the derivation tree (model: tree.rs) ----
+
+    /// Make `child` the first child of `parent`. `child` is unlinked.
+    fn link_first_child(&mut self, parent: SlotAt, child: SlotAt) -> Result<(), Fault> {
+        let old_first = self.first(parent)?;
+        self.set_link(child, slot::PREV, Some((parent, true)))?;
+        // An only child is also the last one, and points back up.
+        self.set_link(
+            child,
+            slot::NEXT,
+            Some((old_first.unwrap_or(parent), old_first.is_none())),
+        )?;
+        if let Some(f) = old_first {
+            self.set_link(f, slot::PREV, Some((child, false)))?;
+        } else {
+            self.set_child(parent, slot::LAST_CHILD, Some(child))?;
+        }
+        self.set_child(parent, slot::FIRST_CHILD, Some(child))
+    }
+
+    /// Make `node` the next sibling of `after`. `node` is unlinked.
+    fn link_after(&mut self, after: SlotAt, node: SlotAt) -> Result<(), Fault> {
+        let old = self.link(after, slot::NEXT)?;
+        self.set_link(node, slot::PREV, Some((after, false)))?;
+        self.set_link(node, slot::NEXT, old)?;
+        if let Some((x, to_parent)) = old {
+            if to_parent {
+                self.set_child(x, slot::LAST_CHILD, Some(node))?;
+            } else {
+                self.set_link(x, slot::PREV, Some((node, false)))?;
+            }
+        }
+        self.set_link(after, slot::NEXT, Some((node, false)))
+    }
+
+    /// Take `node` out of its sibling list. Its children stay with it.
+    fn unlink(&mut self, node: SlotAt) -> Result<(), Fault> {
+        let prev = self.link(node, slot::PREV)?;
+        let next = self.link(node, slot::NEXT)?;
+        if let Some((p, prev_is_parent)) = prev {
+            if prev_is_parent {
+                let first = match next {
+                    Some((x, false)) => Some(x),
+                    _ => None,
+                };
+                self.set_child(p, slot::FIRST_CHILD, first)?;
+            } else {
+                self.set_link(p, slot::NEXT, next)?;
+            }
+        }
+        if let Some((x, next_is_parent)) = next {
+            if next_is_parent {
+                let last = match prev {
+                    Some((y, false)) => Some(y),
+                    _ => None,
+                };
+                self.set_child(x, slot::LAST_CHILD, last)?;
+            } else {
+                self.set_link(x, slot::PREV, prev)?;
+            }
+        }
+        self.set_link(node, slot::PREV, None)?;
+        self.set_link(node, slot::NEXT, None)
+    }
+
+    /// Hand all of `node`'s children to its parent at once, right after
+    /// `node` among its siblings.
+    fn hoist_children(&mut self, node: SlotAt) -> Result<(), Fault> {
+        let (Some(first), Some(last)) = (self.first(node)?, self.last(node)?) else {
+            return Err(Fault::Corrupt(node.at()));
+        };
+        let next = self.link(node, slot::NEXT)?;
+        self.set_link(first, slot::PREV, Some((node, false)))?;
+        self.set_link(last, slot::NEXT, next)?;
+        if let Some((x, next_is_parent)) = next {
+            if next_is_parent {
+                self.set_child(x, slot::LAST_CHILD, Some(last))?;
+            } else {
+                self.set_link(x, slot::PREV, Some((last, false)))?;
+            }
+        }
+        self.set_link(node, slot::NEXT, Some((first, false)))?;
+        self.set_child(node, slot::FIRST_CHILD, None)?;
+        self.set_child(node, slot::LAST_CHILD, None)
+    }
+
+    /// End the revoke in progress on `node`, if there is one.
+    fn end_revoke(&mut self, node: SlotAt) -> Result<(), Fault> {
+        let Some(cap) = self.cap(node)? else {
+            return Ok(());
+        };
+        if !cap.revoking {
+            return Ok(());
+        }
+        node.set_revoking(&mut self.mem, false)?;
+        self.set_word(node, slot::MARK, 0)?;
+        let left = cap
+            .object
+            .revokes(&self.mem)?
+            .checked_sub(1)
+            .ok_or(Fault::Corrupt(cap.object.at()))?;
+        cap.object.set_revokes(&mut self.mem, left)
+    }
+
+    /// Start a revoke on `node`: from now on nothing is derived from
+    /// its object or from anything made from that object's memory.
+    fn begin_revoke(&mut self, node: SlotAt) -> Result<(), Fault> {
+        let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
+        if cap.revoking || cap.zombie {
+            return Err(Fault::Corrupt(node.at()));
+        }
+        let mark = self.stamp()?;
+        node.set_revoking(&mut self.mem, true)?;
+        self.set_word(node, slot::MARK, mark)?;
+        let more = cap
+            .object
+            .revokes(&self.mem)?
+            .checked_add(1)
+            .ok_or(Fault::Corrupt(cap.object.at()))?;
+        cap.object.set_revokes(&mut self.mem, more)
+    }
+
+    /// Unlink a childless slot and take its capability out. The
+    /// object's capability count is the caller's business.
+    fn vacate(&mut self, node: SlotAt) -> Result<CapWord, Fault> {
+        if self.first(node)?.is_some() {
+            return Err(Fault::Corrupt(node.at()));
+        }
+        self.end_revoke(node)?;
+        self.unlink(node)?;
+        let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
+        node.clear(&mut self.mem)?;
+        Ok(cap)
+    }
+
+    /// Release an object nothing names any more: its header is zeroed,
+    /// and its memory is its parent's again. An untyped object kept
+    /// only because objects made from it were alive goes with the last
+    /// of them, so this walks up the untyped parents, each smaller
+    /// than the next.
+    fn release(&mut self, h: Header) -> Result<(), Fault> {
+        let mut at = h;
+        for _ in 0..=MAX_UNTYPED_BITS {
+            if at.caps(&self.mem)? != 0
+                || at.children(&self.mem)? != 0
+                || at.revokes(&self.mem)? != 0
+                || at.is_dying(&self.mem)?
+            {
+                return Err(Fault::Corrupt(at.at()));
+            }
+            let parent = at.parent(&self.mem, self.keys)?;
+            at.destroy(&mut self.mem)?;
+            let Some(p) = parent else {
+                return Ok(());
+            };
+            let left = p
+                .children(&self.mem)?
+                .checked_sub(1)
+                .ok_or(Fault::Corrupt(p.at()))?;
+            p.set_children(&mut self.mem, left)?;
+            if left != 0 {
+                return Ok(());
+            }
+            p.set_watermark(&mut self.mem, 0)?;
+            p.set_header_bytes(&mut self.mem, 0)?;
+            if p.caps(&self.mem)? != 0 {
+                return Ok(());
+            }
+            at = p;
+        }
+        Err(Fault::Corrupt(h.at()))
+    }
+
+    /// Release an emptied member of a destruction.
+    fn release_member(&mut self, h: Header) -> Result<(), Fault> {
+        h.settle(&mut self.mem)?;
+        self.release(h)
+    }
+
+    /// Empty a slot that has no children and is not a zombie. If it
+    /// held the last capability to its object the object goes: at
+    /// once, or, for a CNode, by turning the slot into a zombie.
+    fn clear_leaf(&mut self, node: SlotAt) -> Result<(), Fault> {
+        let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
+        if self.first(node)?.is_some() || cap.zombie {
+            return Err(Fault::Corrupt(node.at()));
+        }
+        let o = cap.object;
+        if o.caps(&self.mem)? == 1 && cap.kind == ObjectType::CNode {
+            // Stay in the slot and in the tree until the CNode is empty.
+            self.end_revoke(node)?;
+            node.set_zombie(&mut self.mem, true)?;
+            o.set_dying(&mut self.mem, true)?;
+            return o.set_zombie_slot(&mut self.mem, Some(node));
+        }
+        self.vacate(node)?;
+        let left = o
+            .caps(&self.mem)?
+            .checked_sub(1)
+            .ok_or(Fault::Corrupt(o.at()))?;
+        o.set_caps(&mut self.mem, left)?;
+        // An untyped object with live objects in it stays until they go.
+        if left == 0 && o.children(&self.mem)? == 0 {
+            self.release(o)?;
+        }
+        Ok(())
+    }
+
+    /// Fold the destruction rooted at the zombie in `at` into the one
+    /// rooted at `root`.
+    fn adopt(&mut self, root: Header, at: SlotAt) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(at.at());
+        let other = self.cap(at)?.ok_or(corrupt)?.object;
+        if other == root
+            || !other.is_dying(&self.mem)?
+            || other.zombie_slot(&self.mem, self.keys)? != Some(at)
+        {
+            return Err(corrupt);
+        }
+        let husk = other.husk(&self.mem, self.keys)?;
+        let head = other.head(&self.mem, self.keys)?;
+        let tail = other.tail(&self.mem, self.keys)?;
+        self.vacate(at)?;
+        // The other root's husk held only the slot just emptied. If it
+        // is already off the list it can go; otherwise it is still a
+        // member and is released when its turn comes.
+        if let Some(h) = husk {
+            if h.is_parked(&self.mem)? {
+                self.release_member(h)?;
+            }
+        }
+        let old_head = root.head(&self.mem, self.keys)?;
+        if let Some(last) = tail {
+            last.set_next_member(&mut self.mem, old_head)?;
+        }
+        other.set_caps(&mut self.mem, 0)?;
+        other.set_zombie_slot(&mut self.mem, None)?;
+        other.set_husk(&mut self.mem, None)?;
+        other.set_head(&mut self.mem, None)?;
+        other.set_tail(&mut self.mem, None)?;
+        other.set_next_member(&mut self.mem, if tail.is_some() { head } else { old_head })?;
+        root.set_head(&mut self.mem, Some(other))?;
+        if root.tail(&self.mem, self.keys)?.is_none() {
+            root.set_tail(&mut self.mem, Some(tail.unwrap_or(other)))?;
+        }
+        Ok(())
+    }
+
+    /// Whether the untyped object `h` is the memory `memory` or was
+    /// made from it. With no memory named, everything is.
+    fn within(&self, h: Header, memory: Option<Header>) -> Result<bool, Fault> {
+        let Some(memory) = memory else {
+            return Ok(true);
+        };
+        let mut at = Some(h);
+        for _ in 0..=MAX_UNTYPED_BITS {
+            match at {
+                Some(a) if a == memory => return Ok(true),
+                Some(a) => at = a.parent(&self.mem, self.keys)?,
+                None => return Ok(false),
+            }
+        }
+        Err(Fault::Corrupt(h.at()))
+    }
+
+    /// Whether derivation from `h` is stopped: a revoke is in progress
+    /// on a capability to it or to an untyped object it was made from.
+    fn blocked(&self, h: Header) -> Result<bool, Fault> {
+        let mut at = h;
+        for _ in 0..=MAX_UNTYPED_BITS {
+            if at.revokes(&self.mem)? > 0 {
+                return Ok(true);
+            }
+            match at.parent(&self.mem, self.keys)? {
+                Some(p) => at = p,
+                None => return Ok(false),
+            }
+        }
+        Err(Fault::Corrupt(h.at()))
+    }
+
+    /// Move the zombie in `at` to the first slot of its own CNode. Its
+    /// place in the derivation tree stays, so a revoke above still
+    /// finds it and finishes the destruction; nothing else can.
+    fn park(&mut self, at: SlotAt) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(at.at());
+        let cap = self.cap(at)?.ok_or(corrupt)?;
+        let o = cap.object;
+        let to = SlotAt::park(&self.mem, o)?;
+        if !cap.zombie
+            || cap.revoking
+            || self.first(at)?.is_some()
+            || !o.is_dying(&self.mem)?
+            || o.zombie_slot(&self.mem, self.keys)? != Some(at)
+            || o.husk(&self.mem, self.keys)?.is_some()
+            || !to.is_empty(&self.mem)?
+        {
+            return Err(corrupt);
+        }
+        let prev = self.link(at, slot::PREV)?;
+        let next = self.link(at, slot::NEXT)?;
+        at.move_to(&mut self.mem, self.keys, to)?;
+        if let Some((p, prev_is_parent)) = prev {
+            let n = if prev_is_parent {
+                slot::FIRST_CHILD
+            } else {
+                slot::NEXT
+            };
+            self.retarget(p, n, to)?;
+        }
+        if let Some((x, next_is_parent)) = next {
+            let n = if next_is_parent {
+                slot::LAST_CHILD
+            } else {
+                slot::PREV
+            };
+            self.retarget(x, n, to)?;
+        }
+        o.set_zombie_slot(&mut self.mem, Some(to))
+    }
+
+    /// One step of the destruction rooted at `root`. Returns whether it
+    /// is finished, in which case the root's slot is empty.
+    fn destroy_step(&mut self, root: Header) -> Result<bool, Fault> {
+        let corrupt = Fault::Corrupt(root.at());
+        let root_slot = root.zombie_slot(&self.mem, self.keys)?.ok_or(corrupt)?;
+        if !root.is_dying(&self.mem)? {
+            return Err(corrupt);
+        }
+        let root_memory = root.parent(&self.mem, self.keys)?;
+        // Members first, the root itself last.
+        let cur = root.head(&self.mem, self.keys)?.unwrap_or(root);
+        let scan = cur.scan(&self.mem)?;
+        // The slots a user could name: all but the first.
+        let limit = cur.slots(&self.mem)?.checked_sub(1).ok_or(corrupt)?;
+        let next_scan = scan.checked_add(1).ok_or(corrupt)?;
+        if scan < limit {
+            let at = SlotAt::in_cnode(&self.mem, cur, next_scan)?.ok_or(corrupt)?;
+            match self.cap(at)? {
+                None => cur.set_scan(&mut self.mem, next_scan)?,
+                Some(_) if at == root_slot => {
+                    // The root's own zombie stays until the very end.
+                    // If it sits in a member, that member is kept as a
+                    // husk.
+                    if cur != root {
+                        root.set_husk(&mut self.mem, Some(cur))?;
+                    }
+                    cur.set_scan(&mut self.mem, next_scan)?;
+                }
+                // A destruction finishes only what was made from the
+                // same memory as its root. Another object's unfinished
+                // destruction is set aside in that object's own slot,
+                // for whoever takes its memory back.
+                Some(cap) if cap.zombie => {
+                    if cap.object.parent(&self.mem, self.keys)? == root_memory {
+                        self.adopt(root, at)?;
+                    } else {
+                        self.park(at)?;
+                    }
+                }
+                // And it takes back what was made through an untyped
+                // capability only for memory within its root's. For
+                // other memory the capability is dropped like a copy.
+                Some(cap)
+                    if cap.kind == ObjectType::Untyped
+                        && self.first(at)?.is_some()
+                        && !self.within(cap.object, root_memory)? =>
+                {
+                    self.hoist_children(at)?;
+                    self.clear_leaf(at)?;
+                }
+                Some(_) => self.slot_step(at, Some(root))?,
+            }
+            return Ok(false);
+        }
+        if cur != root {
+            // A member is empty: take it off the list and release it.
+            let next = cur.next_member(&self.mem, self.keys)?;
+            root.set_head(&mut self.mem, next)?;
+            if next.is_none() {
+                root.set_tail(&mut self.mem, None)?;
+            }
+            cur.set_next_member(&mut self.mem, None)?;
+            if root.husk(&self.mem, self.keys)? == Some(cur) {
+                cur.set_parked(&mut self.mem, true)?;
+            } else {
+                self.release_member(cur)?;
+            }
+            return Ok(false);
+        }
+        // Everything is empty: drop the zombie, the husk and the root.
+        let husk = root.husk(&self.mem, self.keys)?;
+        self.vacate(root_slot)?;
+        if let Some(h) = husk {
+            self.release_member(h)?;
+        }
+        root.set_caps(&mut self.mem, 0)?;
+        self.release_member(root)?;
+        Ok(true)
+    }
+
+    /// One step of deleting the descendants of `node`, which has a
+    /// child: remove one descendant that has no children of its own.
+    /// Leaves go first and nothing changes place.
+    fn revoke_step(&mut self, node: SlotAt, chain: Option<Header>) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(node.at());
+        let mut child = self.first(node)?.ok_or(corrupt)?;
+        let mut links = 0u16;
+        while let Some(deeper) = self.first(child)? {
+            links = links.checked_add(1).ok_or(corrupt)?;
+            if links > MAX_DEPTH {
+                return Err(corrupt);
+            }
+            child = deeper;
+        }
+        let cap = self.cap(child)?.ok_or(corrupt)?;
+        if !cap.zombie {
+            return self.clear_leaf(child);
+        }
+        // The child is the root of a destruction.
+        let other = cap.object;
+        match chain {
+            // Ours: it stays to the end, but `node` has to go. It moves
+            // out beside `node`, below everything above `node`.
+            Some(root) if root == other => {
+                self.unlink(child)?;
+                self.link_after(node, child)
+            }
+            // Someone else's, met while destroying: part of ours now.
+            Some(root) => self.adopt(root, child),
+            // Met by a revoke: the revoker finishes it.
+            None => self.destroy_step(other).map(|_| ()),
+        }
+    }
+
+    /// One step towards emptying an occupied slot that is not a zombie.
+    fn slot_step(&mut self, node: SlotAt, chain: Option<Header>) -> Result<(), Fault> {
+        let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
+        if cap.zombie {
+            return Err(Fault::Corrupt(node.at()));
+        }
+        if self.first(node)?.is_none() {
+            self.clear_leaf(node)
+        } else if cap.kind == ObjectType::Untyped && has(cap.rights, Rights::REVOKE) {
+            // What was made through an owner's untyped capability goes
+            // with it.
+            if !cap.revoking {
+                self.begin_revoke(node)?;
+            }
+            self.revoke_step(node, chain)
+        } else {
+            // Both in one step, so that no capability is seen beside
+            // one it was copied from while that one still exists.
+            self.hoist_children(node)?;
+            self.clear_leaf(node)
+        }
+    }
+
+    fn remove_slot(&mut self, node: SlotAt, budget: &mut Budget) -> Result<(), Halt> {
+        loop {
+            let Some(cap) = self.cap(node)? else {
+                return Ok(());
+            };
+            budget.tick()?;
+            if cap.zombie {
+                self.destroy_step(cap.object)?;
+            } else {
+                self.slot_step(node, None)?;
+            }
+        }
+    }
+
+    fn remove_descendants(&mut self, node: SlotAt, budget: &mut Budget) -> Result<(), Halt> {
+        loop {
+            let Some(cap) = self.cap(node)? else {
+                return Ok(());
+            };
+            if cap.zombie || self.first(node)?.is_none() {
+                return Ok(());
+            }
+            // Pay for a step before the mark goes up: stopping everyone
+            // else's derivation is never free.
+            budget.tick()?;
+            if !cap.revoking {
+                self.begin_revoke(node)?;
+            }
+            self.revoke_step(node, None)?;
+        }
+    }
+
+    // ---- the calls (model: ops.rs) ----
+
+    /// The slot a name leads to, if it is a slot of a live CNode.
+    fn validate(&self, name: SlotName) -> Result<SlotAt, Stop> {
+        let cnode = Header::from_link(&self.mem, self.keys, name.cnode.at().raw())?;
+        if cnode.kind(&self.mem)? != ObjectType::CNode || cnode.is_dying(&self.mem)? {
+            return Err(Error::InvalidSlot.into());
+        }
+        SlotAt::in_cnode(&self.mem, cnode, name.index)?.ok_or(Error::InvalidSlot.into())
+    }
+
+    /// Like `validate`, and also the zombie's slot in a dying CNode, so
+    /// that a delete that was preempted can be made again.
+    fn validate_resume(&self, name: SlotName) -> Result<SlotAt, Stop> {
+        let cnode = Header::from_link(&self.mem, self.keys, name.cnode.at().raw())?;
+        if cnode.kind(&self.mem)? != ObjectType::CNode {
+            return Err(Error::InvalidSlot.into());
+        }
+        let at = SlotAt::in_cnode(&self.mem, cnode, name.index)?.ok_or(Error::InvalidSlot)?;
+        if cnode.is_dying(&self.mem)? && !self.cap(at)?.is_some_and(|c| c.zombie) {
+            return Err(Error::InvalidSlot.into());
+        }
+        Ok(at)
+    }
+
+    /// The slot a name leads to, for reading from outside.
+    ///
+    /// # Errors
+    /// `InvalidSlot` if it is not a slot of a live CNode.
+    pub fn slot(&self, name: SlotName) -> Result<SlotAt, Stop> {
+        self.validate(name)
+    }
+
+    /// Copy the capability in `src` to the empty slot `dst`, keeping
+    /// only the rights also in `mask`, and never the owner's right.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `RevokeInProgress`,
+    /// `TooDeep`.
+    pub fn copy(&mut self, src: SlotName, dst: SlotName, mask: Rights) -> Result<(), Stop> {
+        self.derive(src, dst, without(mask, Rights::REVOKE), None)
+    }
+
+    /// Like [`Kernel::copy`], but the copy keeps the owner's right if
+    /// the source has it and `mask` asks for it.
+    ///
+    /// # Errors
+    /// As `copy`.
+    pub fn copy_owner(&mut self, src: SlotName, dst: SlotName, mask: Rights) -> Result<(), Stop> {
+        self.derive(src, dst, mask, None)
+    }
+
+    /// Like [`Kernel::copy`], and also set the badge.
+    ///
+    /// # Errors
+    /// As `copy`, plus `NotBadgeable` and `BadArgument` (a zero badge).
+    pub fn mint(
+        &mut self,
+        src: SlotName,
+        dst: SlotName,
+        mask: Rights,
+        badge: u64,
+    ) -> Result<(), Stop> {
+        self.derive(src, dst, mask, Some(badge))
+    }
+
+    fn derive(
+        &mut self,
+        src: SlotName,
+        dst: SlotName,
+        mask: Rights,
+        badge: Option<u64>,
+    ) -> Result<(), Stop> {
+        let d = self.validate(dst)?;
+        let s = self.validate(src)?;
+        let cap = self.cap(s)?.filter(|c| !c.zombie).ok_or(Error::EmptySlot)?;
+        if !d.is_empty(&self.mem)? {
+            return Err(Error::OccupiedSlot.into());
+        }
+        // Nothing is derived from an object under revoke, and nothing
+        // is put into a CNode that a revoke is about to destroy.
+        if self.blocked(cap.object)? || self.blocked(dst.cnode)? {
+            return Err(Error::RevokeInProgress.into());
+        }
+        let depth = self
+            .depth(s)?
+            .checked_add(1)
+            .filter(|d| *d <= MAX_DEPTH)
+            .ok_or(Error::TooDeep)?;
+        let minting = badge.is_some();
+        let old_badge = s.badge(&self.mem)?;
+        let badge = match badge {
+            None => old_badge,
+            Some(0) => return Err(Error::BadArgument.into()),
+            Some(_) if !badgeable(cap.kind) || old_badge != 0 => {
+                return Err(Error::NotBadgeable.into())
+            }
+            Some(b) => b,
+        };
+        // Commit. Nothing below is refused.
+        let born = self.stamp()?;
+        let caps = cap
+            .object
+            .caps(&self.mem)?
+            .checked_add(1)
+            .ok_or(Fault::Corrupt(cap.object.at()))?;
+        cap.object.set_caps(&mut self.mem, caps)?;
+        let mut rights = cap.rights.intersect(mask);
+        if minting {
+            // A badged capability is one handed to someone else.
+            rights = without(rights, Rights::REVOKE);
+        }
+        d.fill(
+            &mut self.mem,
+            self.keys,
+            CapWord {
+                rights,
+                zombie: false,
+                revoking: false,
+                ..cap
+            },
+            badge,
+            born,
+        )?;
+        self.set_word(d, slot::DEPTH, u64::from(depth))?;
+        self.link_first_child(s, d)?;
+        Ok(())
+    }
+
+    /// Move the capability in `src` to the empty slot `dst`, with its
+    /// place in the derivation tree. A capability with a revoke in
+    /// progress on it stays where it is.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `RevokeInProgress`.
+    pub fn move_cap(&mut self, src: SlotName, dst: SlotName) -> Result<(), Stop> {
+        let s = self.validate(src)?;
+        let d = self.validate(dst)?;
+        let cap = self.cap(s)?.filter(|c| !c.zombie).ok_or(Error::EmptySlot)?;
+        if !d.is_empty(&self.mem)? {
+            return Err(Error::OccupiedSlot.into());
+        }
+        if cap.revoking || self.blocked(dst.cnode)? {
+            return Err(Error::RevokeInProgress.into());
+        }
+        // At most four links point at `src`: from whatever is before
+        // it, from whatever is after it, and from its first and last
+        // child.
+        let prev = self.link(s, slot::PREV)?;
+        let next = self.link(s, slot::NEXT)?;
+        let first = self.first(s)?;
+        let last = self.last(s)?;
+        s.move_to(&mut self.mem, self.keys, d)?;
+        if let Some((p, prev_is_parent)) = prev {
+            let n = if prev_is_parent {
+                slot::FIRST_CHILD
+            } else {
+                slot::NEXT
+            };
+            self.retarget(p, n, d)?;
+        }
+        if let Some((x, next_is_parent)) = next {
+            let n = if next_is_parent {
+                slot::LAST_CHILD
+            } else {
+                slot::PREV
+            };
+            self.retarget(x, n, d)?;
+        }
+        if let Some(c) = first {
+            self.retarget(c, slot::PREV, d)?;
+        }
+        if let Some(c) = last {
+            self.retarget(c, slot::NEXT, d)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the capability in `slot`, and what goes with it (kernel
+    /// spec §3.3): copies made from it pass to its parent; what was
+    /// made through an owner's untyped capability is deleted; the last
+    /// capability to a CNode destroys the CNode, in steps paid by this
+    /// caller. Deleting an empty slot succeeds.
+    ///
+    /// # Errors
+    /// `InvalidSlot`.
+    pub fn delete(&mut self, slot: SlotName, budget: u32) -> Result<Progress, Stop> {
+        let at = self.validate_resume(slot)?;
+        finish(self.remove_slot(at, &mut Budget(budget)))
+    }
+
+    /// Delete every capability derived from the one in `slot`, and
+    /// destroy every object left without one.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, and `NoRights` without the owner's
+    /// right.
+    pub fn revoke(&mut self, slot: SlotName, budget: u32) -> Result<Progress, Stop> {
+        let at = self.validate(slot)?;
+        let cap = self
+            .cap(at)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        if !has(cap.rights, Rights::REVOKE) {
+            return Err(Error::NoRights.into());
+        }
+        let r = self.remove_descendants(at, &mut Budget(budget));
+        if r.is_ok() {
+            // The slot is gone if the revoke destroyed the CNode that
+            // held it.
+            if self.cap(at)?.is_some_and(|c| !c.zombie) {
+                self.end_revoke(at)?;
+            }
+        }
+        finish(r)
+    }
+
+    /// Make `dsts.len()` new objects of `kind` from the untyped object
+    /// named by the capability in `untyped`, and put a full-rights
+    /// capability to each in the empty slots `dsts`. `size_bits` is the
+    /// size of each new untyped object, or the number of slots of each
+    /// new CNode, as a power of two. Either every object is made or
+    /// none is.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `WrongKind`,
+    /// `NoRights`, `RevokeInProgress`, `TooDeep`, `BadArgument`,
+    /// `NoMemory`.
+    pub fn retype(
+        &mut self,
+        untyped: SlotName,
+        kind: ObjectType,
+        size_bits: u8,
+        dsts: &[SlotName],
+    ) -> Result<(), Stop> {
+        // The other kinds are not built yet (steps K2 to K4).
+        if !matches!(kind, ObjectType::Untyped | ObjectType::CNode) {
+            return Err(Error::WrongKind.into());
+        }
+        let us = self.validate(untyped)?;
+        let ucap = self
+            .cap(us)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        if ucap.kind != ObjectType::Untyped {
+            return Err(Error::WrongKind.into());
+        }
+        // Making objects is the owner's business.
+        if !has(ucap.rights, Rights::WRITE.union(Rights::REVOKE)) {
+            return Err(Error::NoRights.into());
+        }
+        let u = ucap.object;
+        if self.blocked(u)? {
+            return Err(Error::RevokeInProgress.into());
+        }
+        let depth = self
+            .depth(us)?
+            .checked_add(1)
+            .filter(|d| *d <= MAX_DEPTH)
+            .ok_or(Error::TooDeep)?;
+        let count = dsts.len();
+        if count == 0 || count > MAX_RETYPE {
+            return Err(Error::BadArgument.into());
+        }
+        let corrupt = Fault::Corrupt(u.at());
+        let ubits = u.bits(&self.mem)?;
+        let device = u.is_device(&self.mem)?;
+        // Device memory becomes frames and nothing else (design review
+        // D-1), and frames are not built yet.
+        if device {
+            return Err(Error::WrongKind.into());
+        }
+        let bits = match kind {
+            ObjectType::CNode if (1..=MAX_CNODE_SLOT_BITS).contains(&size_bits) => {
+                size_bits.checked_add(SLOT_BITS).ok_or(corrupt)?
+            }
+            ObjectType::Untyped if size_bits >= MIN_UNTYPED_BITS && size_bits < ubits => size_bits,
+            _ => return Err(Error::BadArgument.into()),
+        };
+        if bits > ubits {
+            return Err(Error::NoMemory.into());
+        }
+
+        // Where the new objects go: the first position at or after
+        // everything already handed out that is a multiple of their
+        // size. The same arithmetic as the model's, which is proved in
+        // `columen/proofs/untyped.rs`.
+        let base = u.body(&self.mem)?.raw();
+        let size = 1u64.checked_shl(u32::from(bits)).ok_or(corrupt)?;
+        let limit = 1u64
+            .checked_shl(u32::from(ubits))
+            .and_then(|len| base.checked_add(len))
+            .ok_or(corrupt)?;
+        let used_end = base.checked_add(u.watermark(&self.mem)?).ok_or(corrupt)?;
+        let rem = used_end.checked_rem(size).ok_or(corrupt)?;
+        let start = if rem == 0 {
+            used_end
+        } else {
+            used_end
+                .checked_sub(rem)
+                .and_then(|down| down.checked_add(size))
+                .ok_or(Error::NoMemory)?
+        };
+        let count_u64 = u64::try_from(count).map_err(|_| corrupt)?;
+        let total = size.checked_mul(count_u64).ok_or(Error::NoMemory)?;
+        // Each new object's header comes from the far end of the same
+        // untyped object, below the headers already there.
+        let old_headers = u.header_bytes(&self.mem)?;
+        let headers = HEADER_BYTES
+            .checked_mul(count_u64)
+            .and_then(|new| old_headers.checked_add(new))
+            .ok_or(corrupt)?;
+        let Some(room) = limit.checked_sub(headers).filter(|r| *r >= base) else {
+            return Err(Error::NoMemory.into());
+        };
+        if start > room || total > room.checked_sub(start).ok_or(corrupt)? {
+            return Err(Error::NoMemory.into());
+        }
+        let end = start.checked_add(total).ok_or(corrupt)?;
+        // All of it is zeroed in this call, so one call makes at most
+        // one large page's worth of objects.
+        if kind != ObjectType::Untyped && total > MAX_RETYPE_BYTES {
+            return Err(Error::BadArgument.into());
+        }
+
+        // Destinations: valid, empty and distinct.
+        let mut slots = [us; MAX_RETYPE];
+        for (i, (d, place)) in dsts.iter().zip(slots.iter_mut()).enumerate() {
+            let at = self.validate(*d)?;
+            if !at.is_empty(&self.mem)? {
+                return Err(Error::OccupiedSlot.into());
+            }
+            if self.blocked(d.cnode)? {
+                return Err(Error::RevokeInProgress.into());
+            }
+            if dsts.iter().take(i).any(|earlier| earlier == d) {
+                return Err(Error::BadArgument.into());
+            }
+            *place = at;
+        }
+
+        // Commit. Nothing below is refused.
+        let born = self.stamp()?;
+        let zeroed = kind != ObjectType::Untyped;
+        let mut body = start;
+        let mut header_end = limit.checked_sub(old_headers).ok_or(corrupt)?;
+        for at in slots.iter().take(count) {
+            let header_at = header_end.checked_sub(HEADER_BYTES).ok_or(corrupt)?;
+            let body_at = Phys::new(body).ok_or(Fault::BadAddress(body))?;
+            if zeroed {
+                // The kernel zeroes every object it makes, here. An
+                // untyped object is only a range to make objects from.
+                self.mem
+                    .zero(body_at, size.checked_div(8).ok_or(corrupt)?)?;
+            }
+            let h = Header::create(
+                &mut self.mem,
+                self.keys,
+                Phys::new(header_at).ok_or(Fault::BadAddress(header_at))?,
+                NewHeader {
+                    kind,
+                    body: body_at,
+                    bits,
+                    parent: Some(u),
+                    born,
+                    device: false,
+                    zeroed,
+                },
+            )?;
+            h.set_caps(&mut self.mem, 1)?;
+            at.fill(
+                &mut self.mem,
+                self.keys,
+                CapWord {
+                    object: h,
+                    kind,
+                    rights: Rights::ALL,
+                    zombie: false,
+                    revoking: false,
+                },
+                0,
+                born,
+            )?;
+            self.set_word(*at, slot::DEPTH, u64::from(depth))?;
+            self.link_first_child(us, *at)?;
+            body = body.checked_add(size).ok_or(corrupt)?;
+            header_end = header_at;
+        }
+        let made = u32::try_from(count).map_err(|_| corrupt)?;
+        let children = u.children(&self.mem)?.checked_add(made).ok_or(corrupt)?;
+        u.set_children(&mut self.mem, children)?;
+        u.set_watermark(&mut self.mem, end.checked_sub(base).ok_or(corrupt)?)?;
+        u.set_header_bytes(&mut self.mem, headers)?;
+        Ok(())
+    }
+}

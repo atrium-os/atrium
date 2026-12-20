@@ -231,6 +231,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
             p.watermark = 0;
             p.headers = 0;
+            p.adrift = false;
             if p.caps != 0 {
                 return Ok(());
             }
@@ -542,6 +543,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                         && s.first_child.is_some()
                         && !self.within(cap.obj, r.parent)? =>
                 {
+                    self.obj_mut(cap.obj)?.adrift = true;
                     self.hoist_children(slot)?;
                     self.clear_leaf(slot)?;
                 }

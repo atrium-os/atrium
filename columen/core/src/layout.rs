@@ -94,16 +94,38 @@ pub(crate) mod header {
     /// Word 3: capabilities to the object, and holds by records.
     pub(crate) const COUNTS: u64 = 3;
     pub(crate) const CAPS: Field = Field::new(0, 32);
-    pub(crate) const HELD: Field = Field::new(32, 32);
+    /// Capabilities to the object with a revoke in progress.
+    pub(crate) const REVOKES: Field = Field::new(32, 32);
     /// Words 4 to 6: what the kind needs.
     pub(crate) const KIND_A: u64 = 4;
     pub(crate) const KIND_B: u64 = 5;
     pub(crate) const KIND_C: u64 = 6;
     /// Word 7: the self-check.
+    /// Untyped: bytes handed out from the start, bytes taken from the
+    /// end for headers, live objects made from it.
+    pub(crate) const WATERMARK: u64 = KIND_A;
+    pub(crate) const HEADERS: u64 = KIND_B;
+    pub(crate) const CHILDREN_WORD: u64 = KIND_C;
+    pub(crate) const CHILDREN: Field = Field::new(0, 32);
+
+    /// CNode being destroyed. A root has the slot of its zombie here
+    /// (`ROOT` set); a member the next member.
+    pub(crate) const LINK: u64 = KIND_A;
+    pub(crate) const ROOT: Field = flag(63);
+    /// The next slot to look at, and the first member: a header's
+    /// address without its six low bits, which are zero.
+    pub(crate) const SCAN_WORD: u64 = KIND_B;
+    pub(crate) const SCAN: Field = Field::new(0, 18);
+    pub(crate) const HEAD: Field = Field::new(18, 46);
+    /// The last member.
+    pub(crate) const TAIL: u64 = KIND_C;
+
     pub(crate) const CHECK: u64 = 7;
 
     const _: () = assert!(ADDRESS.end() <= 52 && KIND.end() == 64 && SEALED.end() <= 64);
-    const _: () = assert!(CHECK < super::HEADER_WORDS && HELD.end() == 64);
+    const _: () = assert!(
+        CHECK < super::HEADER_WORDS && REVOKES.end() == 64 && HEAD.end() == 64 && SCAN.end() == 18
+    );
 }
 
 /// The words of a slot.
@@ -137,6 +159,10 @@ pub(crate) mod slot {
     /// binding). Words 13 and 14 are spare.
     pub(crate) const KIND_A: u64 = 9;
     /// Word 15: the self-check.
+    /// A CNode's own slot (index 0) only, and only while it is empty:
+    /// the member that holds the zombie of this CNode's destruction.
+    pub(crate) const HUSK: u64 = 14;
+
     pub(crate) const CHECK: u64 = 15;
 
     const _: () = assert!(ADDRESS.end() <= 52 && REVOKING.end() == 64 && RIGHTS.end() == 62);
