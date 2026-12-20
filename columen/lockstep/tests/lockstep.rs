@@ -452,6 +452,10 @@ impl World {
         let cnode = self.headers[&r.cnode.0];
         if r.index == S::PARK_INDEX {
             self.kernel.park_slot(cnode).unwrap()
+        } else if cnode.kind(self.kernel.mem()).unwrap() == ObjectType::Thread {
+            self.kernel
+                .thread_slot(cnode, u32::from(r.index) + 1)
+                .unwrap()
         } else {
             SlotAt::in_cnode(self.kernel.mem(), cnode, u32::from(r.index) + 1)
                 .unwrap()
@@ -3448,4 +3452,66 @@ fn a_thread_whose_root_is_being_destroyed_gives_up_its_revoke() {
         assert!(rounds < 100);
     }
     assert!(w.model.can_run(t));
+}
+
+/// What stops a copy is judged as things will be once the thread's
+/// earlier capability is gone. A thread that is revoking the memory a
+/// CNode was made from may take that CNode as its root: replacing the
+/// root it has gives up the revoke, which was the only thing in the
+/// way. Another thread may not.
+#[test]
+fn a_thread_may_take_a_root_that_only_its_own_revoke_stops() {
+    let (mut w, a, b) = thread_world();
+    let in_a = |index| SlotRef { cnode: a, index };
+    let in_b = |index| SlotRef { cnode: b, index };
+    let retype = |untyped, kind, bits, dst| Op::Retype {
+        untyped,
+        kind,
+        bits,
+        dsts: vec![dst],
+    };
+    assert_eq!(
+        w.apply(&retype(S::BOOT_UNTYPED_SLOT, Kind::Untyped, 11, in_a(6))),
+        Ok(true)
+    );
+    assert_eq!(w.apply(&retype(in_a(6), Kind::CNode, 0, in_b(0))), Ok(true));
+    let (t1, c) = (object(&w, in_a(0)), object(&w, in_b(0)));
+    assert_eq!(w.apply(&Op::Copy(in_b(0), in_b(1), Rights::ALL)), Ok(true));
+    assert_eq!(w.apply(&Op::Copy(in_b(0), in_b(2), Rights::ALL)), Ok(true));
+    assert_eq!(w.apply(&Op::SetSpace(in_a(0), in_a(4))), Ok(true));
+    assert_eq!(w.apply(&Op::BindSched(in_a(0), in_a(2))), Ok(true));
+    let control = S::sched_control_slot();
+    assert_eq!(w.apply(&Op::Configure(control, in_a(2), true)), Ok(true));
+    assert_eq!(w.apply(&Op::Resume(in_a(0))), Ok(true));
+    assert_eq!(w.apply(&Op::SetRoot(in_a(0), root(2), 0)), Ok(true));
+    // The revoke is on the untyped object, two levels above what the
+    // CNode's capability names.
+    assert_eq!(w.apply(&Op::RevokeAs(t1, in_a(6), 1)), Ok(false));
+    assert_eq!(w.model.revoker(in_a(6)), Some(t1));
+    assert!(w.model.slot_view(in_b(0)).unwrap().cap.is_some());
+    assert_eq!(
+        w.apply(&Op::SetRoot(in_a(1), in_b(0), 0)),
+        Err("RevokeInProgress")
+    );
+    assert_eq!(
+        w.apply(&Op::Copy(in_b(0), in_b(3), Rights::ALL)),
+        Err("RevokeInProgress")
+    );
+    assert_eq!(w.apply(&Op::SetRoot(in_a(0), in_b(0), 0)), Ok(true));
+    assert_eq!(w.model.thread_root(t1), Some(c));
+    assert_eq!(w.model.obj_view(t1).unwrap().revoking, None);
+    assert!(!w.model.slot_view(in_a(6)).unwrap().revoking);
+    // With no earlier root to give up, its own revoke stops it like
+    // anyone's.
+    let t2 = object(&w, in_a(1));
+    assert_eq!(w.apply(&Op::SetSpace(in_a(1), in_a(4))), Ok(true));
+    assert_eq!(w.apply(&Op::BindSched(in_a(1), in_a(3))), Ok(true));
+    assert_eq!(w.apply(&Op::Configure(control, in_a(3), true)), Ok(true));
+    assert_eq!(w.apply(&Op::Resume(in_a(1))), Ok(true));
+    assert_eq!(w.apply(&Op::RevokeAs(t2, in_a(6), 1)), Ok(false));
+    assert_eq!(w.model.revoker(in_a(6)), Some(t2));
+    assert_eq!(
+        w.apply(&Op::SetRoot(in_a(1), in_b(0), 0)),
+        Err("RevokeInProgress")
+    );
 }

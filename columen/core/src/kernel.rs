@@ -235,9 +235,11 @@ pub struct Kernel<M: Mem> {
     pub(crate) mem: M,
     pub(crate) keys: Keys,
     clock: u64,
-    /// Slots emptied since boot. Not state: a call reads it before and
-    /// after to learn whether it removed anything.
-    pub(crate) emptied: u64,
+    /// Slots emptied by the call in progress, while a call that has to
+    /// know whether it removed anything is counting; `None` between
+    /// such calls. Not state. One per kernel under the one lock; one
+    /// per core when there are cores.
+    pub(crate) emptied: Option<u64>,
 }
 
 impl<M: Mem> Kernel<M> {
@@ -370,7 +372,7 @@ impl<M: Mem> Kernel<M> {
                 mem,
                 keys,
                 clock: 1,
-                emptied: 0,
+                emptied: None,
             },
             root,
         ))
@@ -633,7 +635,9 @@ impl<M: Mem> Kernel<M> {
         self.unlink(node)?;
         let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
         node.clear(&mut self.mem)?;
-        self.emptied = self.emptied.wrapping_add(1);
+        if let Some(n) = self.emptied.as_mut() {
+            *n = n.wrapping_add(1);
+        }
         Ok(cap)
     }
 
@@ -873,7 +877,7 @@ impl<M: Mem> Kernel<M> {
                 let Some(next) = scan.checked_add(1).filter(|n| *n <= limit) else {
                     break;
                 };
-                let at = SlotAt::in_cnode(&self.mem, cur, next)?.ok_or(corrupt)?;
+                let at = SlotAt::holding(&self.mem, cur, next)?.ok_or(corrupt)?;
                 if !at.is_empty(&self.mem)? {
                     break;
                 }
@@ -883,7 +887,7 @@ impl<M: Mem> Kernel<M> {
         }
         let next_scan = scan.checked_add(1).ok_or(corrupt)?;
         if scan < limit {
-            let at = SlotAt::in_cnode(&self.mem, cur, next_scan)?.ok_or(corrupt)?;
+            let at = SlotAt::holding(&self.mem, cur, next_scan)?.ok_or(corrupt)?;
             match self.cap(at)? {
                 None => cur.set_scan(&mut self.mem, next_scan)?,
                 Some(_) if at == root_slot => {

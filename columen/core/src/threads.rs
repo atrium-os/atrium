@@ -310,6 +310,19 @@ impl<M: Mem> Kernel<M> {
         Ok(self.cap(at)?.map(|c| c.object))
     }
 
+    /// One of a thread's own slots, for whoever checks the kernel's
+    /// memory from outside: 0 the kernel's own, 1 its address space,
+    /// 2 its root CNode. No call takes what this returns.
+    ///
+    /// # Errors
+    /// `Corrupt` if `thread` is not a thread or has no such slot.
+    pub fn thread_slot(&self, thread: Header, index: u32) -> Result<SlotAt, Fault> {
+        if index == columen_abi::PARK_INDEX {
+            return self.park_slot(thread);
+        }
+        SlotAt::in_thread(&self.mem, thread, index)
+    }
+
     /// The root CNode of the thread: the one its own capability names.
     ///
     /// # Errors
@@ -364,9 +377,12 @@ impl<M: Mem> Kernel<M> {
         let (raw, born) = (caller.at().raw(), caller.born(&self.mem)?);
         let at = self.validate(slot)?;
         let begun = self.cap(at)?.is_some_and(|c| c.revoking);
-        let before = self.emptied;
-        let progress = self.revoke(slot, budget)?;
-        let worked = self.emptied != before;
+        // Count what this call empties, and stop counting before
+        // anything else, a refusal included.
+        self.emptied = Some(0);
+        let answer = self.revoke(slot, budget);
+        let worked = self.emptied.take().is_some_and(|n| n != 0);
+        let progress = answer?;
         // The revoke may have removed the caller itself, or its time.
         let me = Header::lookup(&self.mem, self.keys, raw, born)?;
         // A thread has at most one: the earlier one is given up.
@@ -407,10 +423,10 @@ impl<M: Mem> Kernel<M> {
 mod tests {
     use crate::check::Keys;
     use crate::handle::{Header, SlotAt};
-    use crate::kernel::{Boot, Kernel, Progress, SlotName};
+    use crate::kernel::{Boot, Kernel, Progress, SlotName, Stop};
     use crate::layout::thread;
     use crate::mem::{ArrayMem, Fault, Mem, Phys};
-    use columen_abi::{ObjectType, Rights};
+    use columen_abi::{Error, ObjectType, Rights};
 
     const BASE: u64 = 0x10_0000;
     const KEYS: Keys = Keys::new(0x1357_9bdf_0246_8ace, 0x0f1e_2d3c_4b5a_6978);
@@ -562,8 +578,28 @@ mod tests {
         // The slots a thread has are three, and the first is the
         // kernel's own.
         assert_eq!(t1.slots(&w.k.mem), Ok(thread::SLOTS));
-        assert_eq!(SlotAt::in_cnode(&w.k.mem, t1, 0), Ok(None));
-        assert_eq!(SlotAt::in_cnode(&w.k.mem, t1, thread::SLOTS), Ok(None));
+        assert_eq!(SlotAt::holding(&w.k.mem, t1, 0), Ok(None));
+        assert_eq!(SlotAt::holding(&w.k.mem, t1, thread::SLOTS), Ok(None));
+        // A user's index is turned into a slot of a CNode and of
+        // nothing else: a name with a thread where the CNode should be
+        // is refused, and the one way from an index to a slot refuses
+        // a thread by itself.
+        assert_eq!(
+            SlotAt::in_cnode(&w.k.mem, t1, thread::SPACE),
+            Err(Fault::Corrupt(t1.at()))
+        );
+        for index in 0..=thread::SLOTS {
+            let inside = SlotName { cnode: t1, index };
+            assert_eq!(
+                w.k.copy(inside, w.name(9), Rights::ALL),
+                Err(Stop::Refused(Error::InvalidSlot))
+            );
+            assert_eq!(
+                w.k.delete(inside, 9),
+                Err(Stop::Refused(Error::InvalidSlot))
+            );
+        }
+        assert_eq!(w.k.emptied, None, "nothing is counting between calls");
         assert_eq!(w.k.park_slot(t1).map(SlotAt::at), t1.body(&w.k.mem));
     }
 }

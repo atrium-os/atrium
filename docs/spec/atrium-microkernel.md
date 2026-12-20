@@ -841,8 +841,11 @@ Every blocking trap takes a timeout.
 message header; its tests compare this table, the traps of §4.1, the object types of
 §3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.
 The ABI is a draft (version 0) until the first boot milestone. Two errors are
-retryable: `Preempted` (a long operation's step budget ran out; the same call
-continues it) and `Busy` (§5.5).
+retryable: `Preempted` (a long operation stopped part way, usually because its
+step budget ran out; what it did stays done and the same call continues it. It
+means "call again, the state has moved forward", not only "the budget ran out":
+`SetRoot` answers it from the call that finishes destroying an earlier root,
+§3.3) and `Busy` (§5.5).
 
 **Arguments.** A method's capability arguments are slot indices in the caller's CNode,
 carried in message words, as in seL4; the kernel looks each one up. The message

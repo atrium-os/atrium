@@ -529,8 +529,13 @@ numbered! {
         /// that takes something away (`Unmap`, `Delete`, `Revoke`) never
         /// returns this: it does its work and waits.
         Busy = 16, "Busy";
-        /// The step budget of a long operation ran out. Progress is
-        /// recorded; make the same call again to continue.
+        /// A long operation stopped part way: make the same call again
+        /// and it goes on. What was done stays done, so the state has
+        /// moved forward unless the call was given no budget at all.
+        /// Usually the step budget ran out; `Thread.SetRoot` also
+        /// answers this from the call that finishes destroying the
+        /// thread's earlier root CNode, and sets the new root in the
+        /// next.
         Preempted = 17, "Preempted";
         /// `Send` found no receiver waiting.
         NotReady = 18, "NotReady";

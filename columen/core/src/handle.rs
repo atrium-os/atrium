@@ -321,8 +321,7 @@ pub struct CapWord {
 pub struct SlotAt(Phys);
 
 impl SlotAt {
-    /// The slot with index `index` of the CNode whose header is `cnode`
-    /// (or of a thread, whose body begins with three slots):
+    /// The slot with index `index` of the CNode whose header is `cnode`:
     /// `None` if the index is 0 (the kernel's own slot, kernel spec
     /// §3.3) or beyond the CNode. The index is a user's number; the
     /// address it gives lies inside the CNode's body by this check.
@@ -331,10 +330,27 @@ impl SlotAt {
     /// `Corrupt` if `cnode` is not a CNode's header or its fields make
     /// no sense; `NoMemory` from the memory.
     pub fn in_cnode<M: Mem>(m: &M, cnode: Header, index: u32) -> Result<Option<SlotAt>, Fault> {
+        // The one way from a user's index to a slot: a CNode and
+        // nothing else, whatever the caller checked before.
+        if cnode.kind(m)? != ObjectType::CNode {
+            return Err(Fault::Corrupt(cnode.at()));
+        }
+        Self::holding(m, cnode, index)
+    }
+
+    /// The slot with index `index` of an object that has slots, a CNode
+    /// or a thread, for the kernel's own walks over them (a
+    /// destruction): `None` for index 0 and beyond the object's slots.
+    /// Never given a user's index.
+    pub(crate) fn holding<M: Mem>(
+        m: &M,
+        holder: Header,
+        index: u32,
+    ) -> Result<Option<SlotAt>, Fault> {
         if index == columen_abi::PARK_INDEX {
             return Ok(None);
         }
-        Self::any_in_cnode(m, cnode, index)
+        Self::any_in_cnode(m, holder, index)
     }
 
     /// The kernel's own slot of a CNode, index 0.
@@ -372,17 +388,17 @@ impl SlotAt {
             .ok_or(corrupt)
     }
 
-    /// One of a thread's own two slots ([`SlotAt::in_cnode`] with the
-    /// thread in place of the CNode does the same; this one says what
-    /// is meant).
+    /// One of a thread's own two slots: `thread::SPACE` or
+    /// `thread::ROOT`. The index is the kernel's, never a user's.
     ///
     /// # Errors
-    /// `Corrupt` if `thread` is not a thread's header.
+    /// `Corrupt` if `thread` is not a thread's header or has no such
+    /// slot.
     pub(crate) fn in_thread<M: Mem>(m: &M, thread: Header, index: u32) -> Result<SlotAt, Fault> {
         if thread.kind(m)? != ObjectType::Thread {
             return Err(Fault::Corrupt(thread.at()));
         }
-        Self::in_cnode(m, thread, index)?.ok_or(Fault::Corrupt(thread.at()))
+        Self::holding(m, thread, index)?.ok_or(Fault::Corrupt(thread.at()))
     }
 
     /// The occupied slot a stored link leads to, verified.

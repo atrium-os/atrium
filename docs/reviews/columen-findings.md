@@ -2087,3 +2087,36 @@ changes nothing).
 which core runs a thread, and with it the rules that a thread with no top
 table is not dispatched and where the trap page may be (K5); device memory
 is the next step (K3d).
+
+Review of K3 (ecdb03a): no High. Taken from it, in the next commit:
+
+- **C-K3-4 (Medium-low, kernel; fixed).** (The reviewer's "C-K3-2"; the
+  number was taken above.) `SlotAt::in_cnode`, the one way from a user's index
+  to a slot, had been widened to take a thread's header, so a single
+  forgotten kind check in a caller would have let an index reach a thread's
+  own slots. It takes a CNode and nothing else again; the kernel's own walk
+  over the slots of a CNode or a thread (`destroy_step`) uses a
+  crate-private `SlotAt::holding`, and a thread's two slots are reached by
+  `SlotAt::in_thread`. A unit test names slots "in" a thread in `Copy` and
+  `Delete` and wants `InvalidSlot`; three planted faults (the kind check
+  dropped from `validate`, from `validate_resume`, from `in_cnode`), each
+  found.
+- **`Preempted` with budget left** is accepted, with the ABI saying what it
+  means: "call again, the state has moved forward", not only "the budget ran
+  out" (ABI error text and spec §4.2).
+- **The discount in `blocked_but`** follows the walk up the untyped
+  ancestors: asked for and confirmed by a written-out sequence in which a
+  thread is revoking the untyped object its new root CNode was made from
+  (it may take the root, since replacing its old one ends that revoke;
+  another thread may not; nor may it, once it has no earlier root to give
+  up).
+- **`Kernel.emptied`** is `None` between calls: the one call that counts
+  sets it and takes it back before anything else, a refusal included.
+  Two planted faults (the count not taken back, the count never raised),
+  found. To be per core at K5.
+- The back-pointer checks are in the lockstep read-back already: the
+  comparison reads each link through the accessor that checks both ends
+  (`Header::sched`, `Header::revoking`, `SlotAt::holder`), for every thread,
+  SchedContext and slot after every call.
+
+Planted faults after these: 58, 56 found, two equivalent.
