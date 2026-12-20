@@ -121,7 +121,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .and_then(|row| row.get(usize::from(r.index)))
     }
 
-    fn slot_refs(&self) -> impl Iterator<Item = (SlotRef, &Slot)> {
+    pub(crate) fn slot_refs(&self) -> impl Iterator<Item = (SlotRef, &Slot)> {
         self.slots.iter().enumerate().flat_map(|(o, row)| {
             row.iter().enumerate().map(move |(i, s)| {
                 let index = u16::try_from(i).unwrap_or(u16::MAX);
@@ -224,7 +224,17 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 continue;
             };
             let holder = self.objs.get(usize::from(r.cnode.0));
-            if holder.and_then(|o| o.kind) != Some(Kind::CNode) {
+            // A thread holds one capability of its own, to its address
+            // space: a plain leaf that a revoke from above reaches.
+            let in_thread = holder.and_then(|o| o.kind) == Some(Kind::Thread)
+                && r.index == 0
+                && cap.kind == Kind::AddressSpace
+                && !cap.rights.contains(Rights::REVOKE)
+                && s.first_child.is_none()
+                && s.mapping.is_none()
+                && !s.revoking
+                && !s.zombie;
+            if holder.and_then(|o| o.kind) != Some(Kind::CNode) && !in_thread {
                 return Err(Violation::CapOutsideCNode(r));
             }
             let target = self
@@ -596,7 +606,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let bad = Err(Violation::Thread(id));
         let is_thread = o.kind == Some(Kind::Thread);
         let is_sched = o.kind == Some(Kind::SchedContext);
-        if !is_thread && (o.space.is_some() || o.started || o.revoking.is_some()) {
+        if !is_thread && (o.started || o.revoking.is_some()) {
             return bad;
         }
         if (!is_sched && o.budget) || (!is_thread && !is_sched && o.sched.is_some()) {
@@ -620,7 +630,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let named = self.slot(slot).is_ok_and(|s| {
                 s.revoking && s.cap.is_some() && !s.zombie && s.revoker == Some((id, o.born))
             });
-            if !named || !self.can_run(id) {
+            if !named || !self.can_run(id) || self.thread_space(id).is_none() {
                 return bad;
             }
         }

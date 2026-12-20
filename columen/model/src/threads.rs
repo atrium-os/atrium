@@ -9,14 +9,16 @@
 //!   puts time in one. Otherwise every cell that holds memory could take
 //!   the processor from every other (the question of review findings
 //!   C4-1 and C14-1, asked of processor time).
-//! - **Where it runs.** A thread names its address space by object and
-//!   birth stamp. It holds no capability to it and does not keep it
-//!   alive: when the last capability to the space goes, the space goes,
-//!   whoever revoked it, and the thread is not visited. Its link then
-//!   leads nowhere and it stops at its next step ([`State::fault`]). What
-//!   keeps the root table from being reused under a core that still has
-//!   it loaded is the record of the space's destruction (the joined
-//!   model), not the thread.
+//! - **Where it runs.** `SetSpace` puts a copy of the address-space
+//!   capability it was given into a slot inside the thread, as a child
+//!   of that capability. So the right to run in the space goes when the
+//!   capability it came from is revoked, like every other authority got
+//!   through a capability (review finding C39-2; a first version only
+//!   named the space object, and a holder whose copy was revoked went on
+//!   running inside it). The thread keeps the space alive while it holds
+//!   that copy, and a revoke from above, of the space or of the memory
+//!   it was made from, takes the copy away with everything else. A
+//!   thread without it stops at its next step ([`State::fault`]).
 //! - **Its revoke.** A revoke in progress belongs to the thread that
 //!   began it, and a thread has at most one. It is given up when the
 //!   thread can no longer be relied on to finish it: suspended,
@@ -26,7 +28,7 @@
 //!
 //! A thread and its SchedContext name each other, and both ends are
 //! cleared in the same step, whichever goes first: one hop, so bounded.
-//! The address space is the lazy link, because many threads share one.
+//! No slot reference a cell can name reaches the thread's own slot.
 
 use crate::state::{Cap, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 
@@ -63,6 +65,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if let Some(t) = thread {
             self.give_up(t)?;
         }
+        if o.kind == Some(Kind::Thread) && self.slot(Self::space_slot(id))?.cap.is_some() {
+            self.clear_leaf(Self::space_slot(id))?;
+        }
         if let Some((other, _)) = o.sched {
             self.obj_mut(other)?.sched = None;
             self.obj_mut(id)?.sched = None;
@@ -70,17 +75,39 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// The slot inside a thread that holds its address-space capability.
+    fn space_slot(thread: ObjId) -> SlotRef {
+        SlotRef {
+            cnode: thread,
+            index: 0,
+        }
+    }
+
     /// `Thread.SetSpace`: the thread runs in this address space from now
-    /// on. Needs WRITE on both. Replaces any earlier choice.
+    /// on. Needs WRITE on the thread, and READ and WRITE on the address
+    /// space, since what runs there reads and writes it. The thread gets
+    /// a child copy of the capability, without the owner's right, in
+    /// place of any earlier one.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind` (also for a DMA domain),
-    /// `NoRights`.
+    /// `NoRights`; `RevokeInProgress` and `TooDeep` as for a copy. A
+    /// refused call changes nothing.
     pub fn set_space(&mut self, thread: SlotRef, space: SlotRef) -> Result<(), Error> {
         let tcap = self.written(thread, Kind::Thread)?;
         let scap = self.written(space, Kind::AddressSpace)?;
-        let born = self.obj(scap.obj)?.born;
-        self.obj_mut(tcap.obj)?.space = Some((scap.obj, born));
+        if !scap.rights.contains(Rights::READ) {
+            return Err(Error::NoRights);
+        }
+        let own = Self::space_slot(tcap.obj);
+        // Tried on a copy, so that a refusal leaves the earlier choice.
+        let mut next = self.clone();
+        if next.slot(own)?.cap.is_some() {
+            next.clear_leaf(own)?;
+        }
+        let mask = Rights::READ.union(Rights::WRITE);
+        next.derive_into(space, own, mask, None, None, None)?;
+        *self = next;
         Ok(())
     }
 
@@ -176,16 +203,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         t.kind == Some(Kind::Thread) && t.caps != 0 && t.started && time
     }
 
-    /// The address space the thread runs in: the one it names, while that
-    /// object exists with a capability. For checkers.
+    /// The address space the thread runs in: the one its own capability
+    /// names. For checkers.
     #[must_use]
     pub fn thread_space(&self, thread: ObjId) -> Option<ObjId> {
         let t = self.objs.get(usize::from(thread.0))?;
-        let (space, born) = t.space.filter(|_| t.kind == Some(Kind::Thread))?;
-        self.objs
-            .get(usize::from(space.0))
-            .filter(|s| s.kind == Some(Kind::AddressSpace) && s.born == born && s.caps != 0)
-            .map(|_| space)
+        if t.kind != Some(Kind::Thread) {
+            return None;
+        }
+        let cap = self.slot(Self::space_slot(thread)).ok()?.cap?;
+        Some(cap.obj)
     }
 
     /// The thread whose revoke in progress is on `slot`. For checkers.
@@ -196,7 +223,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
 
     /// Not a call: what the kernel does when a thread with no address
     /// space is next about to run. It has nowhere to return to, so it is
-    /// stopped, and its revoke is given up like any stopped thread's.
+    /// stopped.
     ///
     /// # Errors
     /// `WrongKind` if `thread` is not a thread, `BadArgument` if it has
@@ -209,7 +236,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if self.thread_space(thread).is_some() {
             return Err(Error::BadArgument);
         }
-        self.give_up(thread)?;
+        // It has no revoke to give up: that went with its address space.
         self.obj_mut(thread)?.started = false;
         Ok(())
     }
@@ -217,7 +244,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// `Revoke` as the call of a thread. The revoke belongs to `caller`
     /// until it is over; one that `caller` had in progress on another
     /// slot is given up, and one that another thread had in progress on
-    /// this slot becomes the caller's.
+    /// this slot becomes the caller's if this call removed something (a
+    /// call that does no work takes nothing over, or a thread could take
+    /// a revoke only to drop it, review finding C39-4).
     ///
     /// # Errors
     /// `NotConfigured` if `caller` is not a thread that can run in an
@@ -232,7 +261,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !self.can_run(caller) || self.thread_space(caller).is_none() {
             return Err(Error::NotConfigured);
         }
+        let held = |s: &Self| s.slot_refs().filter(|(_, x)| x.cap.is_some()).count();
+        let (caps, begun) = (held(self), self.slot(slot)?.revoking);
         let progress = self.revoke(slot, budget)?;
+        let worked = held(self) != caps;
         // A thread has at most one: the earlier one is given up.
         if let Some(old) = self.obj(caller)?.revoking.filter(|o| *o != slot) {
             self.end_revoke(old)?;
@@ -243,8 +275,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !s.revoking || s.zombie {
             return Ok(progress);
         }
-        if !self.can_run(caller) {
+        if !self.can_run(caller) || self.thread_space(caller).is_none() {
             self.end_revoke(slot)?;
+            return Ok(progress);
+        }
+        if begun && !worked && s.revoker.map(|(t, _)| t) != Some(caller) {
             return Ok(progress);
         }
         if let Some((other, _)) = s.revoker.filter(|(t, _)| *t != caller) {

@@ -173,6 +173,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::Internal);
         }
         self.end_revoke(node)?;
+        // A thread that loses its address space cannot finish a revoke.
+        let holder = *self.obj(node.cnode)?;
+        if let (Some(Kind::Thread), Some(own)) = (holder.kind, holder.revoking) {
+            self.end_revoke(own)?;
+        }
         // A mapping goes with the capability it was made through, and an
         // executable one also with the ticket or grant that allowed it.
         if let Some(frame) = self.slot(node)?.runs {
@@ -257,7 +262,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Empty a slot that has no children and is not a zombie. If it held
     /// the last capability to its object, the object goes: at once, or, for
     /// a CNode, by turning the slot into a zombie.
-    fn clear_leaf(&mut self, node: SlotRef) -> Result<(), Error> {
+    pub(crate) fn clear_leaf(&mut self, node: SlotRef) -> Result<(), Error> {
         let s = *self.slot(node)?;
         let cap = s.cap.ok_or(Error::Internal)?;
         if s.first_child.is_some() || s.zombie {

@@ -238,21 +238,26 @@ normative statement of them; the kernel is checked against it
     change set 39 the model has threads (`columen/model/src/threads.rs`): a revoke
     in progress names its thread and the thread its revoke; each way of stopping
     above gives it up in that same step, one hop away, and a second thread that
-    calls `Revoke` on the same slot takes the revoke over. Emptying the thread's
+    calls `Revoke` on the same slot takes the revoke over if its call removed
+    something (a call that does no work takes nothing over, C39-4). Emptying the thread's
     SchedContext through `SchedControl` counts as losing it.
-  - **A thread names its address space; it does not hold it.** `SetSpace` records
-    the space by object and generation. The thread has no capability to it and
-    does not keep it alive: when the last capability to the space goes, the space
-    goes, whoever revoked it, and its threads are not visited (there may be
-    thousands). Such a thread has nowhere to return to; when it is next about to
-    run it is suspended (and so gives up its revoke), and a fault goes to its
-    fault endpoint if it has one. A new address space in the same memory is not
-    the old one. What keeps the root table from being reused under a core that
-    still has it loaded is the record of the space's destruction (§5.5), not the
-    thread. Whoever starts threads in a space keeps a capability to the space for
-    as long as they are to run (review finding C29-1, answered this way and not
-    by a capability inside the thread: that would let a thread made from other
-    memory keep a revoked address space, and its tables, alive).
+  - **A thread holds a capability to its address space, inside the thread.**
+    `SetSpace` needs write on the thread and read and write on the address space
+    (what runs there reads and writes it), and puts a copy of the capability it
+    was given, without the owner's right, into a slot of the thread that no slot
+    address reaches. The copy is a child of that capability in the derivation
+    tree. So the right to run in a space is withdrawn like any other: revoke the
+    capability it came through, or the space, or the memory beneath, and the
+    thread's copy goes with the rest. The space lives while a thread holds it,
+    whoever else lets go (review finding C29-1). A thread without the capability
+    has nowhere to return to: it gives up its revoke in the step that takes the
+    capability away, and is suspended when it is next about to run, with a fault
+    to its fault endpoint if it has one. (A first version, change set 39, had the
+    thread only name the space object. A holder whose copy was revoked then went
+    on running inside the owner's space: review finding C39-2, the lesson of C7-1
+    again. Authority gained through a capability goes when the capability goes.)
+    Among several cores, taking that capability from a thread that is running
+    elsewhere is a removal with a record (§5.5); not yet in the joined model.
   - **The capability being revoked through cannot be moved** until the revoke is over
     or given up: `Move` returns `RevokeInProgress`. The kernel's record names the slot.
   - **Destroying the CNode that holds that slot ends the revoke.** The revoker's next

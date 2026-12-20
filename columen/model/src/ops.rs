@@ -78,8 +78,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         bind: Option<(ObjId, u64)>,
         ticket: Option<(ObjId, u64)>,
     ) -> Result<(), Error> {
-        self.validate(src)?;
         self.validate(dst)?;
+        self.derive_into(src, dst, mask, badge, bind, ticket)
+    }
+
+    /// [`State::derive`] into a slot the caller of this function vouches
+    /// for: a CNode slot already validated, or a thread's own slot, which
+    /// no slot reference a cell can name reaches.
+    pub(crate) fn derive_into(
+        &mut self,
+        src: SlotRef,
+        dst: SlotRef,
+        mask: Rights,
+        badge: Option<u64>,
+        bind: Option<(ObjId, u64)>,
+        ticket: Option<(ObjId, u64)>,
+    ) -> Result<(), Error> {
+        self.validate(src)?;
         let s = *self.slot(src)?;
         let cap = s.cap.filter(|_| !s.zombie).ok_or(Error::EmptySlot)?;
         if self.slot(dst)?.cap.is_some() {

@@ -432,10 +432,6 @@ pub(crate) struct Obj {
     /// a previous user of the memory left can be read through a new
     /// object (review finding C17-1).
     pub(crate) zeroed: bool,
-    /// Thread: the address space it runs in, by object and birth stamp.
-    /// Kept when the space dies and never visited from there: it counts
-    /// only while that object exists with a capability.
-    pub(crate) space: Option<(ObjId, u64)>,
     /// Thread: its SchedContext. SchedContext: its thread. Each names the
     /// other, and both ends are cleared together.
     pub(crate) sched: Option<(ObjId, u64)>,
@@ -480,7 +476,6 @@ impl Obj {
         exec_version: 0,
         device: false,
         zeroed: false,
-        space: None,
         sched: None,
         started: false,
         budget: false,

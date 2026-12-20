@@ -46,7 +46,7 @@ fn made() -> S {
     s.retype(U, Kind::SchedContext, 0, &[root(TIME_A), root(TIME_B)])
         .unwrap();
     s.retype(U, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
-    s.retype(U, Kind::Untyped, 12, &[root(MEMORY)]).unwrap();
+    s.retype(U, Kind::Untyped, 14, &[root(MEMORY)]).unwrap();
     s.retype(root(MEMORY), Kind::Endpoint, 0, &MADE.map(root))
         .unwrap();
     s.check().unwrap();
@@ -184,12 +184,12 @@ fn a_revoke_is_given_up_when_its_thread_can_no_longer_finish_it() {
         }),
         ("a revoke begun elsewhere", |s| {
             let a = obj(s, A);
-            s.revoke_as(a, root(SPACE), BIG).unwrap();
+            s.revoke_as(a, root(TIME_B), BIG).unwrap();
         }),
-        ("its address space gone", |s| {
-            let a = obj(s, A);
-            s.delete(root(SPACE), BIG).unwrap();
-            s.fault(a).unwrap();
+        // At once, not when the thread is next about to run (review
+        // finding C39-3).
+        ("its address space revoked", |s| {
+            s.revoke(root(SPACE), BIG).unwrap();
         }),
     ];
     for (name, stop) in stops {
@@ -248,32 +248,132 @@ fn another_thread_takes_over_a_revoke_and_the_first_one_stopping_changes_nothing
     s.check().unwrap();
 }
 
-/// A thread names its address space and does not keep it alive (how
-/// review finding C29-1 is answered: the space is held by the record of
-/// its destruction, not by its threads).
+/// Review finding C39-2 (the reviewer's probe p22). The right to run in
+/// an address space comes through a capability and goes with it: the
+/// owner hands a holder a copy, the holder puts its thread in the space,
+/// the owner revokes, and the thread is out.
 #[test]
-fn a_thread_does_not_keep_its_address_space_alive() {
-    let mut s = running();
+fn a_thread_leaves_its_address_space_when_the_capability_it_came_through_is_revoked() {
+    let mut s = made();
     let (a, space) = (obj(&s, A), obj(&s, SPACE));
-    assert_eq!(s.thread_space(a), Some(space));
-    assert_eq!(s.fault(a), Err(Error::BadArgument));
-    assert_eq!(s.delete(root(SPACE), BIG), Ok(Progress::Done));
-    assert_eq!(s.object_kind(space), None);
-    assert_eq!(s.thread_space(a), None);
-    s.check().unwrap();
-    // Still resumed, with time, and of no use: it makes no call.
-    assert!(s.can_run(a));
-    assert_eq!(s.revoke_as(a, root(MEMORY), BIG), Err(Error::NotConfigured));
-    // The memory made into a new address space is not the old one.
-    s.retype(U, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
-    assert_eq!(obj(&s, SPACE), space);
-    assert_eq!(s.thread_space(a), None);
-    s.fault(a).unwrap();
-    assert!(!s.can_run(a));
-    s.set_space(root(A), root(SPACE)).unwrap();
+    // Reading the space, or writing it, alone is not running in it.
+    for part in [Rights::READ, Rights::WRITE] {
+        s.copy(root(SPACE), root(FREE), part).unwrap();
+        assert_eq!(s.set_space(root(A), root(FREE)), Err(Error::NoRights));
+        s.delete(root(FREE), BIG).unwrap();
+    }
+    s.copy(root(SPACE), root(FREE), Rights::READ.union(Rights::WRITE))
+        .unwrap();
+    s.set_space(root(A), root(FREE)).unwrap();
+    s.bind_sched(root(A), root(TIME_A)).unwrap();
+    s.configure_sched(S::sched_control_slot(), root(TIME_A), true)
+        .unwrap();
     s.resume(root(A)).unwrap();
     assert_eq!(s.thread_space(a), Some(space));
+    assert_eq!(s.fault(a), Err(Error::BadArgument));
+    s.check().unwrap();
+    // The holder deleting its own copy changes nothing for its thread:
+    // the thread's capability passes up to the owner's.
+    s.delete(root(FREE), BIG).unwrap();
+    assert_eq!(s.thread_space(a), Some(space));
+    s.check().unwrap();
+    // The owner withdraws what it handed out.
+    assert_eq!(s.revoke(root(SPACE), BIG), Ok(Progress::Done));
+    assert_eq!(s.thread_space(a), None);
+    s.check().unwrap();
+    // Resumed, with time, and nowhere to run: it makes no call, and
+    // stops at its next step.
+    assert!(s.can_run(a));
+    assert_eq!(s.revoke_as(a, root(MEMORY), BIG), Err(Error::NotConfigured));
+    s.fault(a).unwrap();
+    assert!(!s.can_run(a));
     assert_eq!(s.fault(obj(&s, SPACE)), Err(Error::WrongKind));
+    s.check().unwrap();
+}
+
+/// Review finding C29-1: a thread holds its address space. The space
+/// lives while a thread runs in it, whoever else lets go of it, and goes
+/// when the memory it was made from is taken back.
+#[test]
+fn a_thread_keeps_its_address_space_until_it_is_revoked_from_above() {
+    let mut s = running();
+    let (a, space) = (obj(&s, A), obj(&s, SPACE));
+    assert_eq!(s.delete(root(SPACE), BIG), Ok(Progress::Done));
+    assert_eq!(s.object_kind(space), Some(Kind::AddressSpace));
+    assert_eq!(s.thread_space(a), Some(space));
+    s.check().unwrap();
+    // Each thread that leaves lets go of it; the last one frees it.
+    s.delete(root(A), BIG).unwrap();
+    assert_eq!(s.object_kind(space), Some(Kind::AddressSpace));
+    s.delete(root(B), BIG).unwrap();
+    assert_eq!(s.object_kind(space), None);
+    s.check().unwrap();
+
+    // A second choice replaces the first, and a refused one does not.
+    let mut s = running();
+    s.retype(U, Kind::AddressSpace, 0, &[root(FREE)]).unwrap();
+    let other = obj(&s, FREE);
+    s.set_space(root(A), root(FREE)).unwrap();
+    assert_eq!(s.thread_space(a), Some(other));
+    s.check().unwrap();
+    let before = s.clone();
+    assert_eq!(s.set_space(root(A), root(TIME_A)), Err(Error::WrongKind));
+    assert_eq!(s, before);
+    assert_eq!(s.thread_space(a), Some(other));
+
+    // Refused because the new space is being revoked: the thread stays
+    // where it was.
+    let mut refused = 0;
+    for first in [true, false] {
+        let mut s = running();
+        s.revoke(root(MEMORY), BIG).unwrap();
+        let (new, other) = if first {
+            (MADE[0], MADE[1])
+        } else {
+            (MADE[1], MADE[0])
+        };
+        for (slot, kind) in [(MADE[0], first), (MADE[1], !first)] {
+            let kind = if kind {
+                Kind::AddressSpace
+            } else {
+                Kind::Endpoint
+            };
+            s.retype(root(MEMORY), kind, 0, &[root(slot)]).unwrap();
+        }
+        assert_eq!(s.revoke(root(MEMORY), 1), Ok(Progress::Preempted));
+        if s.cap(root(new)).unwrap().is_none() {
+            assert!(s.cap(root(other)).unwrap().is_some());
+            continue;
+        }
+        let before = s.clone();
+        assert_eq!(
+            s.set_space(root(A), root(new)),
+            Err(Error::RevokeInProgress)
+        );
+        assert_eq!(s, before);
+        assert_eq!(s.thread_space(a), Some(space));
+        refused += 1;
+    }
+    assert_eq!(refused, 1);
+
+    // The memory under everything is taken back: threads, spaces, all.
+    let mut s = running();
+    assert_eq!(s.revoke(U, BIG), Ok(Progress::Done));
+    assert_eq!(s.object_kind(space), None);
+    assert_eq!(s.object_kind(a), None);
+    s.check().unwrap();
+}
+
+/// Review finding C39-4: a call that removes nothing takes no revoke
+/// over.
+#[test]
+fn a_call_that_does_no_work_takes_no_revoke_over() {
+    let mut s = revoking();
+    let (a, b) = (obj(&s, A), obj(&s, B));
+    assert_eq!(s.revoke_as(b, root(MEMORY), 0), Ok(Progress::Preempted));
+    assert_eq!(s.revoker(root(MEMORY)), Some(a));
+    s.suspend(root(B)).unwrap();
+    assert_eq!(s.revoker(root(MEMORY)), Some(a));
     s.check().unwrap();
 }
 
@@ -364,6 +464,7 @@ fn calls() -> Vec<Call> {
         Call::Revoke(MEMORY, 1),
         Call::Revoke(MEMORY, BIG),
         Call::Delete(SPACE),
+        Call::Revoke(SPACE, BIG),
         Call::Delete(TIME_A),
         Call::Delete(FREE),
         Call::Delete(MEMORY),
@@ -384,6 +485,7 @@ fn calls() -> Vec<Call> {
             Call::RevokeAs(t, MEMORY, 1),
             Call::RevokeAs(t, MEMORY, BIG),
             Call::RevokeAs(t, SPACE, BIG),
+            Call::RevokeAs(t, TIME_B, BIG),
             Call::Delete(t),
         ]);
     }
@@ -483,14 +585,14 @@ fn every_short_sequence_of_calls_on_threads_keeps_every_invariant() {
                 let (before, after) = (state.revoker(root(MEMORY)), s.revoker(root(MEMORY)));
                 if let Some(t) = after {
                     assert!(
-                        s.can_run(t),
+                        s.can_run(t) && s.thread_space(t).is_some(),
                         "{call:?}: a revoke left with a stopped thread"
                     );
                 }
                 match (before, after) {
                     (Some(_), None) if s.cap(root(MEMORY)).unwrap().is_none() => {}
                     (Some(_), None) => {
-                        if matches!(call, Call::Revoke(..) | Call::RevokeAs(_, MEMORY, _)) {
+                        if matches!(call, Call::Revoke(MEMORY, _) | Call::RevokeAs(_, MEMORY, _)) {
                             seen.finished += 1;
                         } else {
                             seen.given_up += 1;

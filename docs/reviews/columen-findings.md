@@ -956,3 +956,22 @@ Item 1 of "Before `columen-core`", first part (one processor; several cores next
   cores, where seL4 has one per core; threads in the exhaustive and random runs
   of the other tests; the measure of a revoke's remaining steps with threads in
   it (item 8).
+
+## From the review of change set 39 (eb16e27..c09175d), 2026-12-20
+
+Report by message with probe p22 (`reviews/columen/cs39-probe-space-copy.rs`).
+`SchedControl` accepted as it is (one for all cores in v1; emptying a
+SchedContext is the root task's to do; WRITE for bind, suspend, unbind).
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C39-2 | high | the thread only named the space object, so a holder whose copy of the space capability was revoked kept running inside the space (probe p22). The author's objection to a capability in the thread held only for one outside the derivation tree | **fixed** (change set 40): `SetSpace` puts a child copy, without the owner's right, in a slot inside the thread; revoke reaches it; the lazy link (`Obj.space`) is gone. The probe is now a test. This also answers C29-1 as it was asked |
+| C39-3 | med | a revoker with no space kept its mark until its fault step, freezing derivation for others meanwhile | **fixed**, eagerly instead of lazily: the step that takes the thread's space capability away gives up its revoke (one hop). Invariant: a thread with a revoke can run and has a space. A thread that has time but is never chosen still keeps its revoke (the co-owner case of §3.3) |
+| C39-4 | low | a call with no budget took a revoke over and could then drop it | **fixed**: a revoke already in progress changes owner only if the call removed something |
+| C39-5 | low | `SetSpace` with write alone | **fixed**: read and write on the address space |
+
+Tests: 10 in `tests/threads.rs`; nineteen planted faults, all seen; three of
+them needed new cases (two revokes at once, a refused `SetSpace` keeping the
+earlier choice, a revoke whose first round stops its own thread). Gate
+threshold 168. Left for the joined model: taking the space capability from a
+thread that runs on another core is a removal with a record.
