@@ -1,8 +1,9 @@
 # columen-core: design of the kernel's logic crate
 
-Status: **proposal, 2026-12-20, not built**. Written before any code, to be attacked by
-the adversarial reviewer first (lesson of change set 51: a deep change is designed with
-the reviewer before it is built). Part of [the engineering plan](columen-engineering.md);
+Status: **design reviewed 2026-12-20, not built**. Written before any code and attacked
+by the adversarial reviewer first (lesson of change set 51); the review found one High
+(D-1, device memory, §2.1) and its answers to the open questions are in §7. Step K0 is
+next. Part of [the engineering plan](columen-engineering.md);
 the behaviour is fixed by [the kernel spec](atrium-microkernel.md) and by `columen-model`.
 This document decides only what the model leaves open: where the kernel's state lives in
 memory, how safe Rust reaches it, and in what order the crate is built and checked.
@@ -41,7 +42,33 @@ holds the body's address and size.
 - Header memory comes back with the rest when the untyped object has no children left and
   its watermarks are reset. Nothing is freed one header at a time.
 
-Why this and not the alternatives:
+### 2.1 Device memory has no headers (review finding D-1)
+
+A device untyped object's memory is a device's registers. A header written there would be
+a write to the device. So:
+
+- **A device frame has no header.** Its capability names the device untyped object's
+  header, the offset and the size. Nothing a frame's header carries is needed: sealing,
+  executable mappings and DMA mappings of a device frame are all refused already (kernel
+  spec §3.2).
+- **A device untyped object makes frames and nothing else.** The smaller device untyped
+  objects that `Retype` allowed until now would each need a header, and there is no place
+  for one that the derivation tree accounts for. The kernel makes one device untyped
+  object per device region at boot, so nothing is lost; the model and kernel spec §3.2
+  change in K0.
+- The device untyped object's own header is static, made at boot. It counts the
+  capabilities to all its frames together and holds one hold count for them: while a
+  record still names any of its frames, `Retype` from it returns `Busy` (C18-2). A record
+  names the untyped object's birth stamp and the frame's offset.
+- Rejected: a reserve of header memory per device region made at boot (4 MiB for a
+  256 MiB region), and headers from a second, ordinary untyped object (revoking that one
+  would free headers in use).
+
+Also static and sized at boot, and said here so that nobody takes them from an object:
+the table of address-space identifiers, and the IOMMU's root and context tables (one entry
+per device function).
+
+Why headers from the parent and not the alternatives:
 
 | alternative | why not |
 |---|---|
@@ -66,7 +93,8 @@ code.
 | 2 | birth stamp (64-bit, from the kernel's clock under the lock; never reused) | |
 | 3 | capability count, hold count | |
 | 4-5 | | untyped: two watermarks, child count, revokes in progress. Frame: writers by processors, writers by devices, executors. Table: where installed (header and its stamp), entries, tables below. Space: its top table and stamp. Endpoint: queue head and tail. Reply, scheduling context: their one link |
-| 6-7 | zombie's slot, husk, scan position | thread: continues in its body (registers, wait, the two kernel-held slots) |
+| 6 | zombie's slot, husk, scan position | thread: continues in its body (registers, wait, the two kernel-held slots) |
+| 7 | **self-check**: a value derived from the header's own address and its birth stamp | |
 
 ## 3. Decision C-D2: a capability slot is 128 bytes
 
@@ -124,6 +152,11 @@ pub trait Mem {
   from a link read from a header or slot, or from the boot information. No handle is made
   from a number a user supplied: users name slots by index, and the index is bounded
   against the CNode's size in its header.
+- **Every handle made from a link is verified** (review, question 4): a header carries a
+  self-check word derived from its own address and birth stamp, a slot one derived from
+  its address; the constructor loads it and returns `Fault` on a mismatch, in release
+  builds too. The gate checks that the two constructors from a raw address appear in the
+  handle module and nowhere else, and that module is the first to get Verus proofs.
 - What this buys: no aliasing argument anywhere in the logic (there are no references to
   alias), the same code runs on the host bit for bit, and the trusted part of memory
   access is two functions.
@@ -143,7 +176,7 @@ part replayed in lockstep before the next begins.
 
 | step | what | lockstep against |
 |---|---|---|
-| K0 | the model charges a header per object (C-D1) and CNodes have at most 2^14 slots (C-D2); proof redone | model's own gate |
+| K0 | the model charges a header per object (C-D1), device frames have none and device untyped objects make only frames (§2.1), CNodes have at most 2^14 slots (C-D2); proof redone | model's own gate |
 | K1 | `Mem`, handles, headers, slots; boot state; `Retype` of untyped and CNode; copy, mint, move, delete, revoke with zombies and park slots; lookup with slot addresses and the index-0 rule | `ops.rs`, `tree.rs`, `addr.rs`, `tests/park.rs` |
 | K2 | frames, tables with real indexes and levels, map, unmap, seal, grants and tickets; here the rules that need addresses are first enforced (gate list item 7) | `frames.rs` |
 | K3 | threads, scheduling contexts, the thread's two slots | `threads.rs` |
@@ -169,7 +202,14 @@ Verus proofs of single operations begin at K1, on the kernel's code and not the 
   fault, the named tests with addresses, every `unsafe` in the ledger).
 - **Planted faults** against the lockstep run, as for the model.
 
-## 7. Open questions for the review
+## 7. Questions put to the review, and its answers
+
+Answers (report in project files `reviews/columen/2026-12-20-core-design-review.md`):
+(1) device memory, finding D-1, now §2.1; the other paths are fine. (2) Two watermarks.
+(3) 128 bytes for every slot; the slot can keep only a revoke mark, with the thread
+holding the slot and the mark, which saves a word and is taken; whether X7 changes is
+Shankar's to say. (4) Not enough alone: the self-check word and the gate of §4. (5) K0
+first.
 
 1. C-D1: is there a case where an object must exist and its parent has no room for a
    header, other than "the call returns `NoMemory`"? (Zombies and park slots need no new
