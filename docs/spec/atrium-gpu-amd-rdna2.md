@@ -69,7 +69,13 @@ Graphics (gfx10.3 NGG) and Vulkan come after stage 8 and get their own plan.
   to share as leaf code under design §3.3's rule. For now the RDNA2 front-end
   (`rdna2/fe/`) copies the syncobj and the submit checks (stage 5c); a
   shared crate would mean refactoring RDNA4 while it cannot be tested on
-  silicon (the R9700 drives the host's display).
+  silicon (the R9700 drives the host's display). Decided (2026-12-20): the
+  shared crate is the long-term form. Once RDNA4 runs on silicon again,
+  the syncobj, BO/VM fd objects and submit checks move into one crate both
+  modules use, and si_client_test on both checks the move.
+- Queue pages per slot (decided 2026-12-20, with stage 6): allocate each
+  MEC slot's ring, EOP, MQD and writeback pages once and keep them, so the
+  GART window never points at freed pages (the gap noted in stage 5c).
 
 ## 5. As built
 
