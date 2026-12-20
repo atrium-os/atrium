@@ -789,7 +789,7 @@ interleaving of two and three cores:
    two cells taking turns at mapping and unmapping could keep the caller's core going
    round in the kernel, interrupts masked, away from its timer and its other threads
    (review finding C12-1). A call thus costs its core at most seven steps of its own.
-   An owner who keeps losing to writers ends the conflict by revoking them. Only `Seal`, `Map` and `MapTable` are ever answered `Busy` because of a record; a call that takes something away never is (rule 8).
+   An owner who keeps losing to writers ends the conflict by revoking them. Only `Seal`, `Map`, `MapTable` and `Retype` (the last when memory is taken only by what records hold) are ever answered `Busy` because of a record; a call that takes something away never is (rule 8).
 5. **`Unmap` returns when the mapping is gone everywhere.** The caller waits, without
    the lock, until every core has answered. After it returns nothing can reach the
    frame through that mapping; revocation by the memory manager relies on this.
@@ -958,8 +958,8 @@ subject. The rules above become rules about real operations:
   table and deleting that table between the manager's attempts (C26-1). It is the
   failure of C23-1 and C1-1 again, and the answer is the same: **a call that takes
   memory back makes progress that cannot be undone in its first locked section, and
-  is held back by nothing another party can do.** Only `Seal`, `Map` and `MapTable`
-  are ever told `Busy` for a record. A
+  is held back by nothing another party can do.** Only `Seal`, `Map`, `MapTable`
+  and `Retype` are ever told `Busy` for a record. A
   core can load a translation through the pointer it remembers without a walk from
   the root, whatever has become of the table; the model has that step.
 

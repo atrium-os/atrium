@@ -583,7 +583,18 @@ fn the_spec_never_has_a_removing_call_return_busy() {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    assert!(text.contains("Only `Seal`, `Map` and `MapTable` are ever"));
+    // The same four callers as the text of `Error::Busy`.
+    assert_eq!(
+        text.matches("Only `Seal`, `Map`, `MapTable` and `Retype`")
+            .count(),
+        2
+    );
+    let abi = include_str!("../src/lib.rs");
+    let busy = &abi[..abi.find("Busy = 16").unwrap()];
+    let busy = &busy[busy.rfind("TooDeep = 15").unwrap()..];
+    for caller in ["`Seal`", "`Map`", "`MapTable`", "`Retype`"] {
+        assert!(busy.contains(caller), "Error::Busy does not name {caller}");
+    }
     assert!(text.contains("None of these is ever refused or put off because of a record."));
     let removing = [
         "Unmap`",
