@@ -359,6 +359,63 @@ rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page)
 	return (hr(&h, h.g->fault_status));
 }
 
+/*
+ * Context `vmid` (1-15) on both hubs (gfxhub_v2_1_setup_vmid_config): four
+ * levels, block size 9, no retry, faults to the default page and to IH.
+ * pd 0 turns the context off.
+ */
+#define CTX_DEPTH_4LEVEL	(3u << 1)
+#define CTX_FAULT_DEFAULTS	0x00555400	/* *_FAULT_ENABLE_DEFAULT */
+void
+rdna2_hub_ctx_set(struct rdna2_softc *sc, u_int vmid, uint64_t pd,
+    uint64_t last_pfn)
+{
+	struct hub h;
+	int gc;
+
+	if (vmid == 0 || vmid >= NUM_CTX)
+		return;
+	for (gc = 0; gc < 2; gc++) {
+		if (!hub_open(sc, gc, &h))
+			continue;
+		if (pd == 0) {
+			hw(&h, h.g->ctx0_cntl + vmid, 0);
+			continue;
+		}
+		hw(&h, h.g->ctx0_base_lo + vmid * h.g->ctx_addr_distance,
+		    (uint32_t)pd);
+		hw(&h, h.g->ctx0_base_lo + vmid * h.g->ctx_addr_distance + 1,
+		    (uint32_t)(pd >> 32));
+		hw(&h, h.g->ctx0_start_lo + vmid * h.g->ctx_addr_distance, 0);
+		hw(&h, h.g->ctx0_start_lo + vmid * h.g->ctx_addr_distance + 1,
+		    0);
+		hw(&h, h.g->ctx0_end_lo + vmid * h.g->ctx_addr_distance,
+		    (uint32_t)last_pfn);
+		hw(&h, h.g->ctx0_end_lo + vmid * h.g->ctx_addr_distance + 1,
+		    (uint32_t)(last_pfn >> 32));
+		hw(&h, h.g->ctx0_cntl + vmid, CTX_ENABLE | CTX_DEPTH_4LEVEL |
+		    CTX_FAULT_DEFAULTS | CTX_FAULT_INTERRUPTS);
+	}
+}
+
+/* Flush one VMID's TLBs on both hubs (HDP first: the tables were written
+ * through BAR0). */
+int
+rdna2_hub_flush_vmid(struct rdna2_softc *sc, u_int vmid)
+{
+	struct hub h;
+	int err = 0;
+
+	if (vmid >= NUM_CTX)
+		return (EINVAL);
+	rdna2_hdp_flush(sc);
+	if (hub_open(sc, false, &h) && hub_flush(&h, vmid) != 0)
+		err = ETIMEDOUT;
+	if (hub_open(sc, true, &h) && hub_flush(&h, vmid) != 0)
+		err = ETIMEDOUT;
+	return (err);
+}
+
 int
 rdna2_gart_flush(struct rdna2_softc *sc)
 {
@@ -512,7 +569,7 @@ rdna2_ih_drain(struct rdna2_softc *sc, const char *when)
 {
 	const uint32_t *ring = sc->ih_ring;
 	bus_size_t b;
-	uint32_t wptr, reg_wptr, *wb;
+	uint32_t wptr, reg_wptr, *wb, client, src;
 	int n = 0;
 
 	if (!sc->ih_on || !ih_base(sc, &b))
@@ -537,12 +594,15 @@ rdna2_ih_drain(struct rdna2_softc *sc, const char *when)
 		    (e[0] >> 16) & 0xff, (e[0] >> 24) & 0xf, e[3] & 0xffff,
 		    e[4], e[5], e[6], e[7], (uintmax_t)page);
 		sc->ih_entries++;
-		sc->ih_last_client = e[0] & 0xff;
-		sc->ih_last_src = (e[0] >> 8) & 0xff;
-		if (sc->ih_last_client == 0x14 && sc->ih_last_src == 0xb5)
+		client = e[0] & 0xff;
+		src = (e[0] >> 8) & 0xff;
+		if (client == 0x14 && src == 0xb5)
 			sc->ih_eops++;	/* GRBM_CP, CP_EOP_INTERRUPT */
-		sc->ih_last_vmid = (e[0] >> 24) & 0xf;
-		sc->ih_last_page = page;
+		if (client == 0x1b) {	/* UTCL2: a GPUVM page fault */
+			sc->ih_faults++;
+			sc->ih_fault_vmid = (e[0] >> 24) & 0xf;
+			sc->ih_fault_page = page;
+		}
 		sc->ih_rptr = (sc->ih_rptr + IH_ENTRY) % RDNA2_IH_SIZE;
 		n++;
 	}

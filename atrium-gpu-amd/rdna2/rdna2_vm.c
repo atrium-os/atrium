@@ -1,0 +1,223 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * rdna2_vm.c — per-process GPU address spaces on the RDNA2 iGPU (stage 5a,
+ * docs/spec/atrium-gpu-amd-rdna2.md): a VMID from 1-15, a 48-bit VA space
+ * with four levels of tables (PDB2 47:39, PDB1 38:30, PDB0 29:21, PTB
+ * 20:12; amdgpu's 48-bit layout with block size 9), and that VMID's context
+ * on both hubs (gfxhub_v2_1_setup_vmid_config, mmhub_v2_3 alike, MIT).
+ *
+ * The tables live in the carve-out, as amdgpu keeps them in VRAM, in a pool
+ * of 4 KiB pages handed out from a bitmap; a PDE holds the page's physical
+ * address (FB_OFFSET-based, as gmc_v10_0_get_vm_pde makes it) with VALID.
+ * Leaf PTEs map system pages: valid, system, snooped, UC, and the R/W/X
+ * the caller asks for.
+ *
+ * Callers serialise: one VM operation at a time on a softc.
+ */
+#include "rdna2.h"
+
+/* Carve-out pool for page tables: after the TMR (128-138 MiB). */
+#define PT_POOL_OFF		(160u << 20)
+#define PT_POOL_PAGES		8192u		/* 32 MiB */
+#define PT_ENTRIES		512u
+#define VM_LEVELS		4u
+#define VM_MAX_PFN		(1ull << 36)	/* 48-bit VA */
+
+#define PDE_VALID		(1ull << 0)
+#define PTE_VALID		(1ull << 0)
+#define PTE_SYSTEM		(1ull << 1)
+#define PTE_SNOOPED		(1ull << 2)
+#define PTE_MTYPE_NV10_UC	(3ull << 48)
+#define PTE_ADDR_MASK		0x0000fffffffff000ull
+
+static uint64_t
+pt_off(u_int page)
+{
+	return (PT_POOL_OFF + (uint64_t)page * PAGE_SIZE);
+}
+
+static int
+pt_alloc(struct rdna2_softc *sc, u_int *page)
+{
+	int bit;
+
+	bit_ffc(sc->pt_used, PT_POOL_PAGES, &bit);
+	if (bit < 0)
+		return (ENOMEM);
+	bit_set(sc->pt_used, bit);
+	sc->pt_live++;
+	bus_set_region_4(sc->vram, pt_off(bit), 0, PAGE_SIZE / 4);
+	*page = (u_int)bit;
+	return (0);
+}
+
+static void
+pt_free(struct rdna2_softc *sc, u_int page)
+{
+	KASSERT(bit_test(sc->pt_used, page), ("rdna2 vm: PT page %u not "
+	    "used", page));
+	bit_clear(sc->pt_used, page);
+	sc->pt_live--;
+}
+
+static uint64_t
+pt_read(struct rdna2_softc *sc, u_int page, u_int i)
+{
+	return (bus_read_8(sc->vram, pt_off(page) + (uint64_t)i * 8));
+}
+
+static void
+pt_write(struct rdna2_softc *sc, u_int page, u_int i, uint64_t v)
+{
+	bus_write_8(sc->vram, pt_off(page) + (uint64_t)i * 8, v);
+}
+
+/* The pool page a PDE points at. */
+static bool
+pde_page(struct rdna2_softc *sc, uint64_t pde, u_int *page)
+{
+	uint64_t pa = pde & PTE_ADDR_MASK, base = sc->fb_pa + PT_POOL_OFF;
+
+	if ((pde & PDE_VALID) == 0 || pa < base ||
+	    pa >= base + (uint64_t)PT_POOL_PAGES * PAGE_SIZE)
+		return (false);
+	*page = (u_int)((pa - base) >> PAGE_SHIFT);
+	return (true);
+}
+
+static uint64_t
+page_pde(struct rdna2_softc *sc, u_int page)
+{
+	return ((sc->fb_pa + pt_off(page)) | PDE_VALID);
+}
+
+int
+rdna2_vm_init(struct rdna2_softc *sc)
+{
+	if (rman_get_size(sc->vram) < pt_off(PT_POOL_PAGES))
+		return (ENOSPC);
+	if (sc->pt_used == NULL)
+		sc->pt_used = bit_alloc(PT_POOL_PAGES, M_DEVBUF, M_WAITOK);
+	sc->vmids_used = 1;	/* VMID 0 is the kernel's */
+	return (0);
+}
+
+void
+rdna2_vm_fini(struct rdna2_softc *sc)
+{
+	if (sc->pt_used != NULL && sc->pt_live == 0) {
+		free(sc->pt_used, M_DEVBUF);
+		sc->pt_used = NULL;
+	}
+	if (sc->pt_live != 0)
+		device_printf(sc->dev, "vm: %u page-table pages still live\n",
+		    sc->pt_live);
+}
+
+int
+rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm)
+{
+	u_int v;
+	int err;
+
+	if (!sc->gmc_on || sc->pt_used == NULL)
+		return (ENXIO);
+	for (v = 1; v < 16; v++)
+		if ((sc->vmids_used & (1u << v)) == 0)
+			break;
+	if (v == 16)
+		return (EBUSY);
+	if ((err = pt_alloc(sc, &vm->root)) != 0)
+		return (err);
+	vm->vmid = v;
+	vm->pages = 1;
+	sc->vmids_used |= 1u << v;
+	rdna2_hub_ctx_set(sc, v, page_pde(sc, vm->root), VM_MAX_PFN - 1);
+	rdna2_cp_vmid_init(sc, v);
+	return (rdna2_vm_flush(sc, vm));
+}
+
+/* Free every table under `page` at `level` (0 = root), then the page. */
+static void
+free_level(struct rdna2_softc *sc, u_int page, u_int level)
+{
+	u_int i, child;
+
+	if (level + 1 < VM_LEVELS) {
+		for (i = 0; i < PT_ENTRIES; i++)
+			if (pde_page(sc, pt_read(sc, page, i), &child))
+				free_level(sc, child, level + 1);
+	}
+	pt_free(sc, page);
+}
+
+void
+rdna2_vm_destroy(struct rdna2_softc *sc, struct rdna2_vm *vm)
+{
+	if (vm->vmid == 0)
+		return;
+	rdna2_hub_ctx_set(sc, vm->vmid, 0, 0);
+	(void)rdna2_vm_flush(sc, vm);
+	free_level(sc, vm->root, 0);
+	sc->vmids_used &= ~(1u << vm->vmid);
+	vm->vmid = 0;
+	vm->pages = 0;
+}
+
+/*
+ * Map one 4 KiB system page at `va`. Tables on the way are made as needed.
+ * The caller flushes (rdna2_vm_flush) once it has mapped what it wants.
+ */
+int
+rdna2_vm_map(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t va,
+    vm_paddr_t pa, uint64_t prot)
+{
+	u_int level, page = vm->root, idx, child;
+	uint64_t e;
+	int err;
+
+	if (vm->vmid == 0 || (va & PAGE_MASK) != 0 || (pa & PAGE_MASK) != 0 ||
+	    (va >> PAGE_SHIFT) >= VM_MAX_PFN || (pa & ~PTE_ADDR_MASK) != 0 ||
+	    (prot & ~(RDNA2_VM_R | RDNA2_VM_W | RDNA2_VM_X)) != 0)
+		return (EINVAL);
+	for (level = 0; level + 1 < VM_LEVELS; level++) {
+		idx = (u_int)(va >> (39 - 9 * level)) & (PT_ENTRIES - 1);
+		e = pt_read(sc, page, idx);
+		if (!pde_page(sc, e, &child)) {
+			if ((err = pt_alloc(sc, &child)) != 0)
+				return (err);
+			vm->pages++;
+			pt_write(sc, page, idx, page_pde(sc, child));
+		}
+		page = child;
+	}
+	idx = (u_int)(va >> PAGE_SHIFT) & (PT_ENTRIES - 1);
+	pt_write(sc, page, idx, (uint64_t)pa | PTE_VALID | PTE_SYSTEM |
+	    PTE_SNOOPED | PTE_MTYPE_NV10_UC | prot);
+	return (0);
+}
+
+/* Clear the PTE at `va` (tables stay until the VM goes). */
+int
+rdna2_vm_unmap(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t va)
+{
+	u_int level, page = vm->root, idx;
+
+	if (vm->vmid == 0 || (va & PAGE_MASK) != 0 ||
+	    (va >> PAGE_SHIFT) >= VM_MAX_PFN)
+		return (EINVAL);
+	for (level = 0; level + 1 < VM_LEVELS; level++) {
+		idx = (u_int)(va >> (39 - 9 * level)) & (PT_ENTRIES - 1);
+		if (!pde_page(sc, pt_read(sc, page, idx), &page))
+			return (ENOENT);
+	}
+	pt_write(sc, page, (u_int)(va >> PAGE_SHIFT) & (PT_ENTRIES - 1), 0);
+	return (0);
+}
+
+int
+rdna2_vm_flush(struct rdna2_softc *sc, struct rdna2_vm *vm)
+{
+	return (rdna2_hub_flush_vmid(sc, vm->vmid));
+}

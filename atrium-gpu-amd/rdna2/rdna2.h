@@ -13,6 +13,7 @@
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/bitstring.h>
 #include <sys/mutex.h>
 #include <sys/module.h>
 #include <sys/rman.h>
@@ -76,12 +77,17 @@ struct rdna2_softc {
 	vm_paddr_t		ih_pa;
 	uint32_t		ih_rptr;	/* bytes */
 	bool			ih_on;
-	/* The last IH entry rdna2_ih_drain saw. */
-	uint32_t		ih_last_client, ih_last_vmid, ih_last_src;
-	uint64_t		ih_last_page;
+	/* The last UTCL2 page-fault entry rdna2_ih_drain saw. */
+	uint32_t		ih_fault_vmid;
+	uint64_t		ih_fault_page;
+	u_int			ih_faults;	/* UTCL2 entries seen */
 	struct mtx		ih_mtx;		/* the IH read side */
 	u_int			ih_eops;	/* CP end-of-pipe entries seen */
 	u_int			ih_entries;	/* all entries seen */
+	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
+	uint32_t		vmids_used;
+	bitstr_t		*pt_used;
+	u_int			pt_live;
 	/* MSI for IH ring 0 (stage 4), if the platform gives one. */
 	struct resource		*irq;
 	int			irq_rid;
@@ -119,7 +125,30 @@ int	rdna2_gart_flush(struct rdna2_softc *sc);
 uint32_t rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page);
 void	rdna2_gmc_report(struct rdna2_softc *sc, const char *when);
 int	rdna2_ih_drain(struct rdna2_softc *sc, const char *when);
-int	rdna2_cp_test(struct rdna2_softc *sc, int level);		/* rdna2_cp.c */
+int	rdna2_cp_test(struct rdna2_softc *sc, int level);
+void	rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid);
+
+/* A GPU address space (rdna2_vm.c). */
+struct rdna2_vm {
+	u_int		vmid;		/* 0: none */
+	u_int		root;		/* pool page of the PDB2 */
+	u_int		pages;		/* table pages it holds */
+};
+#define RDNA2_VM_X	(1ull << 4)
+#define RDNA2_VM_R	(1ull << 5)
+#define RDNA2_VM_W	(1ull << 6)
+int	rdna2_vm_init(struct rdna2_softc *sc);
+void	rdna2_vm_fini(struct rdna2_softc *sc);
+int	rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm);
+void	rdna2_vm_destroy(struct rdna2_softc *sc, struct rdna2_vm *vm);
+int	rdna2_vm_map(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t va,
+	    vm_paddr_t pa, uint64_t prot);
+int	rdna2_vm_unmap(struct rdna2_softc *sc, struct rdna2_vm *vm,
+	    uint64_t va);
+int	rdna2_vm_flush(struct rdna2_softc *sc, struct rdna2_vm *vm);
+void	rdna2_hub_ctx_set(struct rdna2_softc *sc, u_int vmid, uint64_t pd,
+	    uint64_t last_pfn);
+int	rdna2_hub_flush_vmid(struct rdna2_softc *sc, u_int vmid);		/* rdna2_cp.c */
 void	rdna2_cp_stop(struct rdna2_softc *sc);
 void	rdna2_cp_free(struct rdna2_softc *sc);
 #define RDNA2_GART_SIZE		(512ull << 20)

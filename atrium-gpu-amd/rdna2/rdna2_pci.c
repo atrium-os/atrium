@@ -366,7 +366,8 @@ rdna2_attach(device_t dev)
 				/*
 				 * kenv hw.atrium_rdna2.gmc: 1 GART + IH (stage
 				 * 3); 2 the CP check, its fault; 3 a fence by
-				 * interrupt; 4 a shader dispatch (stage 4).
+				 * interrupt; 4 a shader dispatch (stage 4); 5
+				 * two VMs (stage 5a).
 				 */
 				TUNABLE_INT_FETCH("hw.atrium_rdna2.gmc", &gmc);
 				if (gmc) {

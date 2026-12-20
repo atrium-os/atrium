@@ -1,0 +1,57 @@
+atrium_gpu_amd_rdna20: vm: VM A is VMID 1, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: vm: VM B is VMID 2, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: mec: fence 0x1234 (want 0x1234); CP_EOP entries 1, MSIs 1, MSI
+atrium_gpu_amd_rdna20: vm: VM A (VMID 1): 64 of 64 threads stored 0xa0000000 + id; VM B (VMID 2): 64 stored 0xb0000000 + id, 0 untouched
+atrium_gpu_amd_rdna20: mec: after submit: CP_MEC_CNTL 0 MEC1 ip 0x455; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0x45 wptr 0x45 PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: CP check (gmc=5): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: vm: VM A is VMID 1, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: vm: VM B is VMID 2, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 2 pasid 0; data 0x7000000 0x20 0 0 (page 0x7000000000)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x40100000 0x80 0 0 (page 0x40100000000)
+atrium_gpu_amd_rdna20: ih:  entry 2: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0xc0100000 0x80 0 0 (page 0xc0100000000)
+atrium_gpu_amd_rdna20: mec: fence 0 (want 0x1234); CP_EOP entries 0, MSIs 1, MSI
+atrium_gpu_amd_rdna20: vm: VM A (VMID 1): 64 of 64 threads stored 0xa0000000 + id; VM B (VMID 2): 0 stored 0xb0000000 + id, 64 untouched
+atrium_gpu_amd_rdna20: mec: after submit: CP_MEC_CNTL 0 MEC1 ip 0x4a1; CPC status 0x80000001 busy 0x410 stalled 0; HQD active 0x1 rptr 0x1f wptr 0x1f PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: mec: fault check: GCVM write at 0x7000000000 vmid 2; IH 3 entries, 1 from UTCL2, the last vmid 2 page 0x7000000000 (want vmid 2 page 0x7000000000)
+atrium_gpu_amd_rdna20: CP check (gmc=5): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: vm: VM A is VMID 1, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: vm: VM B is VMID 2, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: mec: fence 0x1234 (want 0x1234); CP_EOP entries 1, MSIs 1, MSI
+atrium_gpu_amd_rdna20: vm: VM A (VMID 1): 64 of 64 threads stored 0xa0000000 + id; VM B (VMID 2): 64 stored 0xb0000000 + id, 0 untouched
+atrium_gpu_amd_rdna20: mec: after submit: CP_MEC_CNTL 0 MEC1 ip 0x455; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0x45 wptr 0x45 PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: CP check (gmc=5): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: vm: VM A is VMID 1, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: vm: VM B is VMID 2, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 2 pasid 0; data 0x7000000 0x20 0 0 (page 0x7000000000)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x40100000 0x80 0 0 (page 0x40100000000)
+atrium_gpu_amd_rdna20: ih:  entry 2: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0xc0100000 0x80 0 0 (page 0xc0100000000)
+atrium_gpu_amd_rdna20: mec: fence 0 (want 0x1234); CP_EOP entries 0, MSIs 1, MSI
+atrium_gpu_amd_rdna20: vm: VM A (VMID 1): 64 of 64 threads stored 0xa0000000 + id; VM B (VMID 2): 0 stored 0xb0000000 + id, 64 untouched
+atrium_gpu_amd_rdna20: mec: after submit: CP_MEC_CNTL 0 MEC1 ip 0x4a1; CPC status 0x80000001 busy 0x410 stalled 0; HQD active 0x1 rptr 0x1f wptr 0x1f PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: mec: fault check: GCVM write at 0x7000000000 vmid 2; IH 3 entries, 1 from UTCL2, the last vmid 2 page 0x7000000000 (want vmid 2 page 0x7000000000)
+atrium_gpu_amd_rdna20: CP check (gmc=5): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: vm: VM A is VMID 1, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: vm: VM B is VMID 2, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: mec: fence 0x1234 (want 0x1234); CP_EOP entries 1, MSIs 1, MSI
+atrium_gpu_amd_rdna20: vm: VM A (VMID 1): 64 of 64 threads stored 0xa0000000 + id; VM B (VMID 2): 64 stored 0xb0000000 + id, 0 untouched
+atrium_gpu_amd_rdna20: mec: after submit: CP_MEC_CNTL 0 MEC1 ip 0x455; CPC status 0 busy 0 stalled 0; HQD active 0x1 rptr 0x45 wptr 0x45 PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: CP check (gmc=5): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: vm: VM A is VMID 1, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: vm: VM B is VMID 2, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 2 pasid 0; data 0x7000000 0x20 0 0 (page 0x7000000000)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x40100000 0x80 0 0 (page 0x40100000000)
+atrium_gpu_amd_rdna20: ih:  entry 2: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0xc0100000 0x80 0 0 (page 0xc0100000000)
+atrium_gpu_amd_rdna20: mec: fence 0 (want 0x1234); CP_EOP entries 0, MSIs 1, MSI
+atrium_gpu_amd_rdna20: vm: VM A (VMID 1): 64 of 64 threads stored 0xa0000000 + id; VM B (VMID 2): 0 stored 0xb0000000 + id, 64 untouched
+atrium_gpu_amd_rdna20: mec: after submit: CP_MEC_CNTL 0 MEC1 ip 0x4a1; CPC status 0x80000001 busy 0x410 stalled 0; HQD active 0x1 rptr 0x1f wptr 0x1f PQ_CONTROL 0xd0308909
+atrium_gpu_amd_rdna20: mec: fault check: GCVM write at 0x7000000000 vmid 2; IH 3 entries, 1 from UTCL2, the last vmid 2 page 0x7000000000 (want vmid 2 page 0x7000000000)
+atrium_gpu_amd_rdna20: CP check (gmc=5): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0

@@ -304,3 +304,51 @@ the fence is interrupt-driven. The queue is still set up by registers
 rather than through KIQ `MAP_QUEUES`, and it is the only one. Several
 queues, KIQ mapping, and per-process VMIDs come with stage 5, the client
 ABI.
+
+### Stage 5 plan
+
+The RDNA4 module's client front-end (`rs/`, about 7,000 lines) is tied to
+the RDNA4 backend: MES user queues, its doorbells, and about 150 glue
+calls. This iGPU has no MES. Per design §3.3 and §5.4, the RDNA2 module
+gets its own front-end on the same ABI header, so the same client tests
+can run against it. Steps:
+
+- **5a, address spaces** (done, below).
+- **5b, queues:** one MEC HQD per client queue (the MEC1 pipes have 8
+  queues each), and a per-queue reset for a queue whose wave faulted or
+  hung, so a fault no longer needs the whole-GPU mode-2 reset.
+- **5c, the client node:** `/dev/atrium-gpu*`, BOs in system memory,
+  VM_CREATE/VM_BIND, QUEUE_CREATE/QUEUE_SUBMIT, and timeline syncobjs. The
+  target is `si_client_test`'s compute cases (1-8).
+
+### Stage 5a: per-process address spaces (2026-12-20)
+
+`rdna2/rdna2_vm.c`. A VM is a VMID from 1 to 15 and a 48-bit VA space
+with four table levels, as amdgpu lays it out with block size 9: PDB2
+covers bits 47:39, PDB1 38:30, PDB0 29:21 and the PTB 20:12. The tables
+are 4 KiB pages from a 32 MiB pool in the carve-out (+160 MiB), as amdgpu
+keeps them in VRAM. A PDE is the table's physical address with VALID; a
+leaf PTE maps a system page as valid, system, snooped and UC, plus the
+R/W/X the caller asks for. The VMID's context on both hubs is set as in
+`gfxhub_v2_1_setup_vmid_config`: depth 3, block size 0, retry off, every
+`*_FAULT_ENABLE_DEFAULT` bit, and the fault interrupts. Its
+`SH_MEM_CONFIG`/`SH_MEM_BASES` follow `gfx_v10_0_init_compute_vmid`. A
+flush is HDP first, then engine 17 for that VMID on both hubs.
+
+`gmc=5` checks it. Two VMs (VMID 1 and 2) each map an IB, a code page
+and an out page at the **same** VAs (`0x400000`, `0x401000`,
+`0x402000`). Each VM's shader has its own base (`0xa000_0000` or
+`0xb000_0000`). The VMID-0 queue runs both IBs by `INDIRECT_BUFFER` with
+the VM's VMID, as `gfx_v10_0_ring_emit_ib_compute` does, then the fence.
+On the iGPU each VM's 64 threads stored their own base + id, so neither
+VM reached the other's pages.
+
+In the fault run VM B's shader stores to `0x70_0000_0000`, which its VM
+does not map. VM A's work lands. GCVM records a write fault for VMID 2 at
+that address, and IH carries it from UTCL2 with VMID 2 and that page. SQ
+then raises source `0xef` twice for VMID 2: the wave stopped on the memory
+violation. The dispatch never ends, so neither does the fence, and the
+queue stays busy until the mode-2 reset at detach. A per-queue reset is
+5b's job. Six runs in one guest alternated clean and fault runs, each
+followed by a reset, and all six passed.
+Log: [two-vms.txt](../igpu-runs/igpu-20261220T193857Z/two-vms.txt).
