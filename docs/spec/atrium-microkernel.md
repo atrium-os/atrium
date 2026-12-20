@@ -200,7 +200,7 @@ normative statement of them; the kernel is checked against it
     reclaimed could keep its own reclaim from finishing.)
   - *Bounded depth.* To find the next leaf the kernel walks down from the revoked
     capability. A capability can therefore be at most **64 derivations** from the top
-    of its tree; a deeper `Copy`, `Mint` or `Retype` returns `TooDeep`. The count is an
+    of its tree; a deeper `Copy`, `Mint`, `Retype` or `Thread.SetSpace` (which makes a copy, below) returns `TooDeep`. The count is an
     upper bound kept in the capability: it is one more than the source's, and it is not
     lowered when capabilities in between are deleted, which is what keeps `Delete`
     constant-time. `Move` does not add to it. So a capability handed on by copying and
@@ -252,7 +252,16 @@ normative statement of them; the kernel is checked against it
     whoever else lets go (review finding C29-1). A thread without the capability
     has nowhere to return to: it gives up its revoke in the step that takes the
     capability away, and is suspended when it is next about to run, with a fault
-    to its fault endpoint if it has one. (A first version, change set 39, had the
+    to its fault endpoint if it has one. **This is the one capability slot outside
+    a CNode.** In the kernel it is a field of the thread and a real entry of the
+    derivation tree, with its links, so that a revoke's walk reaches it; `Retype`
+    zeroes it with the rest of the thread, so a thread made in reused memory never
+    starts with a stale entry. Deleting the thread's last capability removes that
+    copy in the same step, and with it the address space if it was the last
+    capability to it: bounded, since destroying a space only takes its top table
+    out (§3.6). **Deleting every other capability to an address space does not
+    reclaim it while threads run in it; `Revoke` does.** The memory manager
+    reclaims spaces by revoking, never by deleting. (A first version, change set 39, had the
     thread only name the space object. A holder whose copy was revoked then went
     on running inside the owner's space: review finding C39-2, the lesson of C7-1
     again. Authority gained through a capability goes when the capability goes.)
@@ -653,7 +662,7 @@ Every blocking trap takes a timeout.
 | IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
 | SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
-| Thread | `Configure`, `SetSpace`, `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability; there is no separate debug right) |
+| Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability; there is no separate debug right) |
 | SchedContext | `Consumed`, `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
 | DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach`, `MapTable` |
