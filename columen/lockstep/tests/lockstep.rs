@@ -1098,7 +1098,7 @@ fn destructions_with_husks_members_and_parked_zombies_step_alike() {
     // CNode made from memory; an owner's copy does.
     assert_eq!(
         w.apply(&Op::Move(S::BOOT_UNTYPED_SLOT, in_a(6))),
-        Err("WrongKind")
+        Err("BadArgument")
     );
     assert_eq!(
         w.apply(&Op::CopyOwner(S::BOOT_UNTYPED_SLOT, in_a(6), Rights::ALL)),

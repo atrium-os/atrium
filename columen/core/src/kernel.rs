@@ -1007,7 +1007,7 @@ impl<M: Mem> Kernel<M> {
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `RevokeInProgress`;
-    /// `WrongKind` for a capability to untyped memory made at boot and
+    /// `BadArgument` for a capability to untyped memory made at boot and
     /// a destination in a CNode that was not.
     pub fn move_cap(&mut self, src: SlotName, dst: SlotName) -> Result<(), Stop> {
         let s = self.validate(src)?;
@@ -1026,7 +1026,7 @@ impl<M: Mem> Kernel<M> {
             && cap.kind == ObjectType::Untyped
             && dst.cnode.parent(&self.mem, self.keys)?.is_some()
         {
-            return Err(Error::WrongKind.into());
+            return Err(Error::BadArgument.into());
         }
         if cap.revoking || self.blocked(dst.cnode)? {
             return Err(Error::RevokeInProgress.into());

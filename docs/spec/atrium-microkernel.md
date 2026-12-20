@@ -123,7 +123,11 @@ control objects, the root task's first objects) before use. The untyped memory i
 hands to the root task is not zeroed and need not be, for the reason a child untyped
 object is not: nothing can read it until `Retype` has zeroed the object made from it
 (review finding C18-5). The capabilities the kernel puts in the root task's CNode
-start at index 1: index 0 is the park slot (§3.3). A control object exists once.
+start at index 1: index 0 is the park slot (§3.3). A control object exists once. The capabilities the kernel
+makes at boot have nothing above them in the derivation tree. Those to untyped memory
+stay in a boot-made CNode (§3.3); the others (control objects, the root CNode's own
+capability) may be moved anywhere, and losing one, the root CNode's included, is the
+root task's own loss.
 Nothing makes another, so a root task that deletes its last capability to one has
 lost that authority for good.
 
@@ -410,7 +414,7 @@ Limits, stated so nobody assumes otherwise:
   object itself was made through. A capability to untyped memory that the
   kernel made at boot has nothing above it to hand them to, so it never gets
   into such a CNode: `Move` of it into a CNode that was made from memory is
-  refused (`WrongKind`), and its holder hands on an owner's copy instead
+  refused (`BadArgument`), and its holder hands on an owner's copy instead
   (review finding C-L1). The rule
   is the same for `Delete` and `Revoke`. "Same untyped object" and not "same
   range above" so that every object a destruction has taken in lies under

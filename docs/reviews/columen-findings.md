@@ -1706,3 +1706,13 @@ Thirteen planted faults in the lookup and in the Move rule
 owner's-right test on removal and on moving out, the kind and zombie tests
 on the CNode capability, the Move rule off, widened and inverted): all
 thirteen seen by the lockstep run.
+
+## From the review of 4bd4499, 2026-12-21
+
+C-L1, the husk question and the counts are closed; retyping from memory
+whose only capability is a surviving owner's copy is accepted. Nothing above
+Low.
+
+| Id | Rank | Finding | Answer |
+|---|---|---|---|
+| C-L2 | low | `WrongKind` for the refused `Move` points at the object's type, and the type is fine | **fixed**: `BadArgument`, in model, kernel, spec §3.3 and the ABI's `Move`. Tested: a send that gives the boot-made memory capability away is refused the same way and moves nothing (`tests/ipc.rs`), and an owner's copy of it into a CNode made from memory still works (lockstep). Spec §3.2 says the other boot-made capabilities may be moved anywhere |

@@ -278,7 +278,10 @@ numbered! {
         CNodeCopyOwner = 0x0901, "CopyOwner";
         /// Copy a capability and set its badge.
         CNodeMint = 0x0902, "Mint";
-        /// Move a capability to another slot.
+        /// Move a capability to another slot. `BadArgument` for a
+        /// capability to untyped memory that the kernel made at boot when
+        /// the destination is in a CNode made from memory: hand on an
+        /// owner's copy instead (kernel spec §3.3).
         CNodeMove = 0x0903, "Move";
         /// Delete a capability.
         CNodeDelete = 0x0904, "Delete";

@@ -755,3 +755,39 @@ fn an_installed_page_table_is_not_given_away() {
     assert_eq!(w.send(&[(5, Give::Move)], &[1]), Ok(BADGE));
     w.s.check().unwrap();
 }
+
+#[test]
+fn memory_made_at_boot_is_not_given_away_into_a_cnode_made_from_memory() {
+    let mut w = granting();
+    let before = w.s.clone();
+    // Alone, and after an item that could have been delivered.
+    for items in [
+        vec![(S::BOOT_UNTYPED_SLOT, Give::Move)],
+        vec![
+            (root(OTHER), Give::Move),
+            (S::BOOT_UNTYPED_SLOT, Give::Move),
+        ],
+    ] {
+        let into = [w.to(1), w.to(2)];
+        assert_eq!(
+            w.s.send(root(ENDPOINT), &items, w.to(AT), &into, Accept::ANY),
+            Err(Error::BadArgument)
+        );
+        assert!(w.s == before);
+    }
+    // The second item alone is delivered: the refusal was the first's.
+    let into = [w.to(1)];
+    w.s.send(
+        root(ENDPOINT),
+        &[(root(OTHER), Give::Move)],
+        w.to(AT),
+        &into,
+        Accept::ANY,
+    )
+    .unwrap();
+    // An owner's copy of the memory capability goes where the original
+    // does not.
+    w.s.copy_owner(S::BOOT_UNTYPED_SLOT, w.to(2), Rights::ALL)
+        .unwrap();
+    w.s.check().unwrap();
+}

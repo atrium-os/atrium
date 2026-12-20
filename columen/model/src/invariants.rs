@@ -1478,7 +1478,7 @@ mod tests {
         let before = s.clone();
         assert_eq!(
             s.move_cap(W::BOOT_UNTYPED_SLOT, inside),
-            Err(crate::state::Error::WrongKind)
+            Err(crate::state::Error::BadArgument)
         );
         assert!(s == before);
         // Within the CNode made at boot it moves, and an owner's copy
