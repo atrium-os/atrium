@@ -67,6 +67,21 @@
 //!   the same way, and is not started elsewhere until they are saved
 //!   (reviews of change sets 29, 40 and 41).
 //!
+//! - **A thread that blocks leaves its core in the same locked
+//!   section.** `Call` and `Recv` are calls of the thread the core
+//!   runs. A thread that waits cannot run, so the core runs nothing
+//!   when the call returns; no other core has to be told, because no
+//!   other core runs it. Its floating-point registers stay loaded
+//!   there, and the thread, once woken, is started on another core only
+//!   after they are saved. Waking is a change of the thread object
+//!   under the lock and involves no core: the thread runs again when a
+//!   scheduler picks it. A capability moved in a message arrives
+//!   unmapped, so a meeting can be a removal with a record like any
+//!   other: the call that made the meeting waits for the answers. A
+//!   thread destroyed in steps (spec §3.3) that another core still runs
+//!   is named and held like any stopped thread, whichever core finishes
+//!   the destruction; its memory goes when the last record lets go.
+//!
 //! One locked section is one step here. How the lock is taken and how a
 //! core waits is [`Machine`](crate::Machine)'s subject and is not
 //! repeated. Also left out: addresses (each mapping is told from the
@@ -77,6 +92,7 @@
 
 use crate::ipc::{Accept, Give};
 use crate::state::{Access, Error, Kind, Obj, ObjId, Progress, Rights, SlotRef, State};
+use crate::SlotAddr;
 
 /// Translations a core can hold.
 const TLB: usize = 2;
@@ -195,6 +211,39 @@ pub enum KernelCall {
         moved: bool,
         at: SlotRef,
         dst: SlotRef,
+    },
+    /// The `Call` trap, by the thread the core runs: through the
+    /// endpoint capability at `via`, with at most one capability (moved,
+    /// or copied with all the rights a copy may have), the answer's
+    /// capability into `into`. Slots are addresses from the thread's
+    /// root CNode.
+    Call {
+        via: SlotAddr,
+        item: Option<(SlotAddr, bool)>,
+        into: SlotAddr,
+        budget: u32,
+    },
+    /// The `Recv` trap, by the thread the core runs.
+    Recv {
+        at: SlotAddr,
+        reply: SlotAddr,
+        into: SlotAddr,
+        budget: u32,
+    },
+    /// The answer through a Reply object, with at most one capability,
+    /// copied.
+    Reply {
+        reply: SlotRef,
+        item: Option<SlotRef>,
+    },
+    /// The `Send` trap as the kernel has it: to a receiver that waits,
+    /// or not at all.
+    SendNow { via: SlotRef, budget: u32 },
+    /// `Thread.SetRoot`.
+    SetRoot {
+        thread: SlotRef,
+        cnode: SlotRef,
+        budget: u32,
     },
     /// `Thread.Suspend`.
     Suspend { thread: SlotRef },
@@ -736,6 +785,44 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                         .map(|_| ()),
                 )
             }
+            KernelCall::Call {
+                via,
+                item,
+                into,
+                budget,
+            } => {
+                // Only a thread calls: a core of which the model does
+                // not say what it runs makes no such call.
+                let caller = by.ok_or(Error::NotConfigured)?;
+                let give = |moved| {
+                    if moved {
+                        Give::Move
+                    } else {
+                        Give::Copy(Rights::ALL)
+                    }
+                };
+                let item = item.map(|(slot, moved)| (slot, give(moved)));
+                caps.call_at(caller, via, item.as_slice(), &[into], Accept::ANY, budget)
+            }
+            KernelCall::Recv {
+                at,
+                reply,
+                into,
+                budget,
+            } => {
+                let receiver = by.ok_or(Error::NotConfigured)?;
+                caps.recv_at(receiver, at, reply, &[into], Accept::ANY, budget)
+            }
+            KernelCall::Reply { reply, item } => {
+                let item = item.map(|slot| (slot, Give::Copy(Rights::ALL)));
+                done(caps.reply(reply, item.as_slice()))
+            }
+            KernelCall::SendNow { via, budget } => caps.send_now(via, &[], budget),
+            KernelCall::SetRoot {
+                thread,
+                cnode,
+                budget,
+            } => caps.set_root(thread, cnode, budget),
             KernelCall::Suspend { thread } => done(caps.suspend(thread)),
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
             KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
@@ -1070,12 +1157,20 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         if self.removed(&after).1 <= BATCH {
             return Ok((call, after, progress));
         }
-        let (KernelCall::Delete { budget, .. } | KernelCall::Revoke { budget, .. }) = call else {
+        let (KernelCall::Delete { budget, .. }
+        | KernelCall::Revoke { budget, .. }
+        | KernelCall::SetRoot { budget, .. }) = call
+        else {
             return Err(Error::Internal);
         };
         let with = |b: u32| match call {
             KernelCall::Delete { slot, .. } => KernelCall::Delete { slot, budget: b },
             KernelCall::Revoke { slot, .. } => KernelCall::Revoke { slot, budget: b },
+            KernelCall::SetRoot { thread, cnode, .. } => KernelCall::SetRoot {
+                thread,
+                cnode,
+                budget: b,
+            },
             other => other,
         };
         let mut best = None;

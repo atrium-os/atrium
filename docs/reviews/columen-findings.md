@@ -1251,3 +1251,31 @@ seen at optimisation level 1, and the faulting instruction is the use of `r11`
 right after the stack probe loop that overwrote it. Not yet minimised or
 reported; reporting upstream is a post outside the project and waits for
 Shankar's word.
+
+## Change set 49: waiting among several cores, 2026-12-20
+
+- **What is modelled** (`joined.rs`, spec §5.5): `Call`, `Recv`, the answer,
+  `Send` and `SetRoot` are kernel calls of the thread a core runs. Nothing new
+  was needed in the rules: a thread that waits cannot run, so the rule that a
+  core in the kernel stops running a thread that can no longer run takes a
+  blocked thread off its core, and waking touches no core. A meeting that
+  moves a mapped capability is a removal with a record.
+- **Seen while testing, behaviour kept**: destroying a thread that blocked on
+  a core waits for that core until it has saved the thread's floating-point
+  registers (the rule of change set 42 applies to blocked threads as to
+  yielded ones); taking a waiting thread's SchedContext does not end its wait.
+- **Review of change set 48, point 4**: done. A thread destroyed in steps while
+  one core runs it and a third finishes the destruction stays until the last
+  record naming it is retired; the planted fault that frees it at the end of
+  the destruction while held is seen.
+- **Tests**: `tests/joined_waiting.rs`, 7; every interleaving of 5 steps of
+  two cores from three starts, about 58,000 states (6 steps with
+  `COLUMEN_FUZZ_STEPS`). Seven planted faults (`/tmp/cs48/mutj.py`), all
+  seen. Gate threshold 229.
+- **Not done, next change set**: the revoke measure of `tests/joined.rs`
+  with waiters (a step each for an endpoint below), thread roots (two slots
+  and the root CNode's destruction for a thread below) and the two send-away
+  loops. Here only the weaker checks: a refused call changes nothing but the
+  queue, and a preempted `Send` shortened it (not reached in the
+  enumeration, where budgets of 1 always suffice with one receiver).
+- `State::slots_to_scan` counts two slots for a thread.

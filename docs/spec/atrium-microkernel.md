@@ -1065,6 +1065,24 @@ subject. The rules above become rules about real operations:
   wait of its own: there is nothing to reset to while a record names anything made
   from that memory, and a `Retype` that finds the memory taken only by held
   objects is told `Busy`.
+- **A thread that blocks leaves its core in the same locked section, and a
+  thread that is woken runs nowhere until it is picked.** `Call` and `Recv`
+  are calls of the thread the core runs. If the thread waits when the call
+  returns, the core runs nothing; no other core is told, since none runs it.
+  Waking (a meeting, an answer, an endpoint destroyed, a wait cancelled) is a
+  change of the thread object under the lock and involves no core. The woken
+  thread's floating-point registers may still be loaded on the core it blocked
+  on: it starts there, or elsewhere once they are saved, and a call that
+  destroys it meanwhile waits for that core, as below. A capability moved in a
+  message arrives unmapped (§6.1.1), so the call that makes a meeting can be a
+  removal with a record and waits for the answers like any other; the transfer
+  is committed before the wait. Taking a waiting thread's SchedContext away
+  does not end its wait: it is served in its turn and runs when it has time.
+  **A thread destroyed in steps (§3.3) that a core still runs** is named and
+  held from the step that makes it a zombie; whichever core finishes the
+  destruction, the thread's memory stays until the last record naming it is
+  retired. Modelled in `joined.rs` with every interleaving of five steps of
+  two cores (`tests/joined_waiting.rs`).
 - **A thread that another core is running is stopped like a translation is
   removed.** A core runs a thread in the address space whose root it loaded when
   it picked the thread. A call that leaves the thread unable to run there

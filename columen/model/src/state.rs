@@ -1078,8 +1078,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// to look at: those from its scan position to its end. For checkers.
     #[must_use]
     pub fn slots_to_scan(&self, cnode: ObjId) -> usize {
-        self.obj(cnode)
-            .map_or(0, |o| CN.saturating_sub(usize::from(o.scan)))
+        self.obj(cnode).map_or(0, |o| {
+            // A thread is destroyed the same way, with two slots.
+            let all = if o.kind == Some(Kind::Thread) {
+                usize::from(crate::threads::THREAD_SLOTS)
+            } else {
+                CN
+            };
+            all.saturating_sub(usize::from(o.scan))
+        })
     }
 
     /// Whether the slot holds a capability that has at least one child in
