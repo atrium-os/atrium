@@ -1099,6 +1099,9 @@ fn device_memory_becomes_frames_and_nothing_else() {
     // driver. Ordinary memory a device does reach.
     ok(s.map(root(DEV_FRAME), root(SPACE), Access::Write, None));
     ok(s.store(root(DEV_FRAME)));
+    // Its registers are mapped uncached, by the kernel's choice and not
+    // the caller's (review finding C30-3).
+    assert!(s.mapping(root(DEV_FRAME)).unwrap().unwrap().uncached);
     for access in [Access::Read, Access::Write] {
         let before = s.clone();
         assert_eq!(
@@ -1109,6 +1112,7 @@ fn device_memory_becomes_frames_and_nothing_else() {
         assert!(s == before);
     }
     ok(s.map(root(FRAME), root(DEVICE), Access::Write, None));
+    assert!(!s.mapping(root(FRAME)).unwrap().unwrap().uncached);
     ok(s.unmap(root(FRAME)));
     ok(s.unmap(root(DEV_FRAME)));
     s.check().unwrap();
@@ -1138,4 +1142,109 @@ fn device_memory_becomes_frames_and_nothing_else() {
         assert_eq!(s.cap(root(slot)), Ok(None));
     }
     s.check().unwrap();
+}
+
+/// Tables at every level (review finding C38-2): a table goes into any
+/// table of the space but one at the last level; an address is the
+/// table its entry falls in, however deep; and a mapping there is live
+/// only while every table above it, up to the space, is still where it
+/// was. The table two below the top is not taken for a top table.
+#[test]
+fn tables_go_four_levels_down_and_a_mapping_needs_every_level_above() {
+    let mut s = world();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let top = obj_of(&s, root(TABLES[0]));
+    let other_top = obj_of(&s, root(TABLES[1]));
+    ok(s.retype(
+        u,
+        Kind::PageTable,
+        0,
+        &[root(7), root(8), root(9), root(10)],
+    ));
+    let [t2, t3, t4, spare] = [7, 8, 9, 10].map(|i| obj_of(&s, root(i)));
+    ok(s.copy(root(FRAME), root(11), Rights::READ.union(Rights::WRITE)));
+
+    // Not under a table of another space, nor under what is no table.
+    assert_eq!(
+        s.map_table_under(root(7), root(SPACE), other_top),
+        Err(Error::NotConfigured)
+    );
+    assert_eq!(
+        s.map_table_under(root(7), root(SPACE), obj_of(&s, root(FRAME))),
+        Err(Error::NotConfigured)
+    );
+    // Nor under a table that is installed nowhere.
+    assert_eq!(
+        s.map_table_under(root(7), root(SPACE), t3),
+        Err(Error::NotConfigured)
+    );
+    ok(s.map_table_under(root(7), root(SPACE), top));
+    ok(s.map_table_under(root(8), root(SPACE), t2));
+    ok(s.map_table_under(root(9), root(SPACE), t3));
+    s.check().unwrap();
+    assert_eq!(s.table_parent(t4), Some(t3));
+    assert_eq!(s.table_parent(t3), Some(t2));
+    assert_eq!(s.table_parent(t2), Some(top));
+    // The fourth level is the last.
+    assert_eq!(
+        s.map_table_under(root(10), root(SPACE), t4),
+        Err(Error::BadArgument)
+    );
+    // Each table is in one place, and the walk belongs to one space.
+    assert_eq!(
+        s.map_table_under(root(9), root(SPACE), t2),
+        Err(Error::AlreadyMapped)
+    );
+    assert_eq!(
+        s.map_at(root(11), root(OTHER_SPACE), Some(t4), Access::Write, None),
+        Err(Error::NotConfigured)
+    );
+    // The address at the bottom.
+    ok(s.map_at(root(11), root(SPACE), Some(t4), Access::Write, None));
+    ok(s.store(root(11)));
+    assert_eq!(s.table_entries(t4), Some(1));
+    s.check().unwrap();
+    // A table that holds tables comes out of nowhere.
+    for holder in [TABLES[0], 7, 8] {
+        assert_eq!(s.unmap_table(root(holder)), Err(Error::NotEmpty));
+    }
+
+    // Take any level above away, by its last capability: the mapping
+    // leads nowhere, and nothing goes in below the cut.
+    for cut in [TABLES[0], 7, 8] {
+        let mut x = s.clone();
+        ok(x.delete(root(cut), BIG).map(|_| ()));
+        x.check().unwrap();
+        assert_eq!(x.store(root(11)), Err(Error::NotMapped), "cut {cut}");
+        assert_eq!(
+            x.map_table_under(root(10), root(SPACE), t3),
+            Err(Error::NotConfigured),
+            "cut {cut}"
+        );
+        // (The spare table's slot is the only free one left.)
+        ok(x.delete(root(10), BIG).map(|_| ()));
+        ok(x.copy(root(FRAME), root(10), Rights::READ));
+        assert_eq!(
+            x.map_at(root(10), root(SPACE), Some(t4), Access::Read, None),
+            Err(Error::NotConfigured),
+            "cut {cut}"
+        );
+        // The bottom table still holds its entry and is emptied by the
+        // capability the mapping was made through, then taken out and
+        // used again.
+        assert_eq!(x.table_entries(t4), Some(1));
+        ok(x.unmap(root(11)));
+        assert_eq!(x.table_entries(t4), Some(0));
+        if cut == 8 {
+            // Its record leads to a table that is gone: it is nowhere.
+            assert_eq!(x.unmap_table(root(9)), Err(Error::NotMapped));
+        } else {
+            ok(x.unmap_table(root(9)));
+        }
+        ok(x.map_lower_table(root(9), root(OTHER_SPACE)));
+        ok(x.map_at(root(11), root(OTHER_SPACE), Some(t4), Access::Write, None));
+        ok(x.store(root(11)));
+        x.check().unwrap();
+    }
+    let _ = spare;
 }

@@ -821,6 +821,12 @@ pub const MIN_FRAME_BITS: u8 = 12;
 /// in that call (spec §3.3).
 pub const MAX_FRAME_BITS: u8 = 21;
 
+/// The levels of page tables below an address space, the top table
+/// counted: four, for 48-bit addresses on x86-64 and on arm64 with the
+/// 4 KiB granule (spec §3.6). A constant of the architecture port.
+/// `MapTable` at a level beyond it returns `BadArgument`.
+pub const MAX_TABLE_LEVELS: u8 = 4;
+
 /// One entry of a `MapBatch` call: two words (spec §4.2). The frame and
 /// its grant are indices in the one CNode the call names.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

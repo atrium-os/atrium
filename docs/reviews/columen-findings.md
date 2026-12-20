@@ -650,7 +650,7 @@ Report by message. No High; never sealed, never executable agreed.
 |---|---|---|---|
 | C30-1 | low | `BadArgument` hides why a device frame is refused | **fixed** in change set 31: `WrongKind` |
 | C30-2 | med | a device frame could be mapped into a DMA domain: one device writes another's registers, round its driver, and without ACS on the path not through the IOMMU | **fixed** in change set 31: refused (`WrongKind`), read or write; in the `Device` invariant; spec §3.2. Device-to-device transfers wait for a capability of their own |
-| C30-3 | med | "a device frame is mapped uncached" is spec text only; a cached alias of device registers can end in a machine check | **open**: record the memory type in the mapping and check it when device memory enters the joined model |
+| C30-3 | med | "a device frame is mapped uncached" is spec text only; a cached alias of device registers can end in a machine check | **fixed** in change set 52 (`Mapping.uncached`, checked in both models); was: record the memory type in the mapping and check it when device memory enters the joined model |
 | C30-4 | low | ACPI NVS should be kept back by the kernel; tables handed out as device frames need only be read | **open**, boot code |
 
 The reviewer checked that the mark cannot be gained or lost (it is on the object, set
@@ -920,7 +920,7 @@ record. Depth 4 accepted with the scripted test and the planted faults.
 | id | sev | finding | status |
 |---|---|---|---|
 | C38-1 | low | the join could pick a record already answered and not yet resumed, holding the lower table for no reason | **fixed**: the join and the `Busy` for an install look only at unanswered records. The check asked for (a lower table linked to a held table implies a record names that table) is already implied: every object's hold count equals the record entries naming it. Building it showed that the enumeration had only ever joined answered records; its counter now counts any deleted cut-loose table that stays, and the scripted test has the case of an empty table deleted under an unanswered record (done at once, memory kept until the answer) |
-| C38-2 | med, before N levels | the walk upward is one hop, in the join (`through`) and in the capability model's `mapping_live`: with three levels a table two below the top would take its parent's parent for a space, and the join looks only at the direct parent's record | **open**, for the join with indexes and levels, together with C37-2 and C19-4: walk up to the root (bounded by the number of levels), join a record naming any ancestor, set a space only for an address space or DMA domain |
+| C38-2 | med, before N levels | the walk upward is one hop, in the join (`through`) and in the capability model's `mapping_live`: with three levels a table two below the top would take its parent's parent for a space, and the join looks only at the direct parent's record | **fixed** in change set 52 (walk to the root, any table above); was open, for the join with indexes and levels, together with C37-2 and C19-4: walk up to the root (bounded by the number of levels), join a record naming any ancestor, set a space only for an address space or DMA domain |
 
 ## Change set 39 (eb16e27..), 2026-12-20: threads in the capability model
 
@@ -1424,3 +1424,52 @@ in the model.
 | | spec | every kernel path that takes an index must refuse 0 | **listed** in spec §3.3 and pinned by an ABI test, for the kernel's tests to follow |
 | | spec | the memory manager learns of stranded memory only by revoking; control objects cannot be made again | **written** in §3.3 and §3.2 |
 
+## Change set 52 (8b2234b..), 2026-12-20: table levels to the root (C38-2), memory type (C30-3)
+
+**Levels.** A page table goes in at any level down to the fourth
+(`MAX_TABLE_LEVELS`, in the model and the ABI crate; `map_table_under(table,
+space, under)`, a fifth level is `BadArgument`, a table of another space or of
+none is `NotConfigured`). Everything that asked "is this table reachable" with
+one hop now walks the records upward to the address space or DMA domain
+(`State::table_root`, at most four steps; every table on the way has a
+capability and is the object the record below it names). A mapping is live only
+if that walk ends in its space. In the joined model a translation carries every
+table above its entry (`tables_above`), a record tells of a translation if it
+names any of them, a table cut loose joins the unanswered record naming any
+table above it, and installing such a table reads `Busy` for the same record.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C52-1 | med, mine | whether a call took a mapping away was decided by comparing translations whole, the tables above included. Deleting a middle table that was already cut loose changed that list for the mappings below it, so the call was taken for a removal and its caller waited for nothing. With two levels the same comparison was what made the delete of a cut-loose lower table with a mapping inside wait, by accident of the same field | **fixed**: the comparison leaves the tables above out, and says outright that a mapping goes with the lower table it is in. Found by the three-level scripted test |
+| C37-2 | med, spec | a frame is mapped only where an entry is its size | **stays spec text**, for `columen-core`. My decision, for the reviewer to attack: the model has no addresses, so a table has a depth but no index; a level argument on every map would mean rewriting about 200 top-level maps in the tests or cutting what the enumerations cover, to state a rule the kernel checks with one comparison of two numbers it has in hand |
+| C19-4 | low, spec | a large page and a table at one place | **stays spec text** for the same reason (needs indexes) |
+
+**Memory type.** `Mapping.uncached`, set by the kernel from the frame's device
+mark when the mapping is made; no argument for it. `check()` compares every
+mapping with its frame; a translation in the joined model carries the type and
+`Joined::check` compares it again (`JoinBroken::MemoryType`). Device memory is
+in one scripted several-core test (registers mapped, loaded uncached by another
+core, taken back with the wait); it is still not in the enumerated worlds or the
+random run. Write-combining is not in version 0.
+
+- **Tests**: `tables_go_four_levels_down_and_a_mapping_needs_every_level_above`
+  (frames), `a_table_two_levels_below_a_removal_waits_for_it`,
+  `every_short_interleaving_with_three_levels_of_tables_keeps_every_invariant`,
+  `device_registers_are_reached_uncached_and_let_go_like_any_frame` (joined);
+  `a_fifth_level_of_tables_and_a_wrong_memory_type_are_caught` (invariants);
+  the step list of every enumeration gained three calls at the third level. 247
+  tests.
+- **Planted faults**: 14, by `/tmp/cs52/mut.py` style runs over the library tests,
+  frames, joined and exhaustive. Seen, 11: the walk stopped after two steps; a
+  record telling only of the nearest table above; the join looking only at the
+  nearest; the list of tables above cut to one; no limit on depth; a table of
+  another space accepted; a mapping accepted under the top table by name; a
+  mapping never going with its lower table; the depth invariant off; a device
+  mapping cached, in the table and in the translation. Not seen, 3, each a check
+  that another rule already makes true: the walk requiring a capability on every
+  table (a table without one has no record of its place, by `check()`), the
+  walk requiring the space to name the top table back (same), and `Busy` for an
+  install looking past the nearest table above (a table whose nearest is only
+  kept has joined the record, which then names it). Kept as written.
+- **Not covered**: the fourth level among cores (the joined worlds have fourteen
+  objects); indexes and sizes; three levels in the random run.

@@ -91,7 +91,7 @@
 //! reaches that thread's address space only.
 
 use crate::ipc::{Accept, Give};
-use crate::state::{Access, Error, Kind, Obj, ObjId, Progress, Rights, SlotRef, State};
+use crate::state::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State, ABOVE};
 use crate::SlotAddr;
 
 /// Translations a core can hold.
@@ -116,6 +116,8 @@ pub struct Translation {
     pub access: Access,
     /// Whether this is a device's translation, in a DMA domain.
     pub dma: bool,
+    /// The memory type the entry gives: uncached, for device memory.
+    pub uncached: bool,
     /// The birth stamp of the capability the mapping was made through.
     /// It stands for the address: two mappings of one frame in one
     /// address space are two translations (review finding C23-2).
@@ -123,9 +125,10 @@ pub struct Translation {
     /// The page table the entry was read from, with its birth stamp.
     table: ObjId,
     table_born: u64,
-    /// The table that one was installed in when the entry was read, if
-    /// it was a lower table.
-    above: Option<(ObjId, u64)>,
+    /// The tables above that one when the entry was read, nearest
+    /// first, if it was a lower table: a walk to the entry came through
+    /// each (review finding C38-2).
+    above: [Option<(ObjId, u64)>; ABOVE],
 }
 
 /// A table pointer a core or the IOMMU remembers: this table is where
@@ -195,6 +198,13 @@ pub enum KernelCall {
     /// `AddressSpace.MapTable` or `DMADomain.MapTable` at the lower
     /// level: into the top table of the space.
     MapLowerTable { table: SlotRef, space: SlotRef },
+    /// The same at any level below: into the table that the capability
+    /// in `under` names, which stands for the address.
+    MapTableUnder {
+        table: SlotRef,
+        space: SlotRef,
+        under: SlotRef,
+    },
     /// `Frame.Map`, writable, at an address one level down. The
     /// capability in `under` names the lower table the address falls in;
     /// the kernel call takes the address and needs no such capability.
@@ -274,9 +284,9 @@ impl KernelCall {
     /// The table, if the call installs one.
     fn installs(self) -> Option<SlotRef> {
         match self {
-            KernelCall::MapTable { table, .. } | KernelCall::MapLowerTable { table, .. } => {
-                Some(table)
-            }
+            KernelCall::MapTable { table, .. }
+            | KernelCall::MapLowerTable { table, .. }
+            | KernelCall::MapTableUnder { table, .. } => Some(table),
             _ => None,
         }
     }
@@ -466,6 +476,9 @@ pub enum JoinBroken {
     /// A frame can be written by one party and run by another, at least
     /// one of them through a TLB.
     WritableAndExecutable,
+    /// A core reaches device memory through a cached translation, or
+    /// ordinary memory through an uncached one.
+    MemoryType,
     /// Records, requests and the cores' states disagree.
     Requests,
 }
@@ -528,7 +541,10 @@ impl<const O: usize, const K: usize> Record<O, K> {
     fn tells_of(&self, t: &Translation, space_gone: bool) -> bool {
         self.mappings.iter().flatten().any(|m| m == t)
             || self.names_table(t.table, t.table_born)
-            || t.above.is_some_and(|(a, born)| self.names_table(a, born))
+            || t.above
+                .iter()
+                .flatten()
+                .any(|(a, born)| self.names_table(*a, *born))
             || (space_gone && self.names_space(t.space, t.space_born))
     }
 
@@ -602,6 +618,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         })
     }
 
+    /// Whether a core holds a translation of the frame that gives the
+    /// uncached memory type.
+    #[must_use]
+    pub fn holds_uncached(&self, core: usize, frame: ObjId) -> bool {
+        self.tlbs
+            .get(core)
+            .is_some_and(|tlb| tlb.iter().flatten().any(|t| t.frame == frame && t.uncached))
+    }
+
     /// Whether a device can reach the frame with an access that allows
     /// `wanted`, through a translation the IOMMU caches.
     #[must_use]
@@ -661,17 +686,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 space_born: m.space_born,
                 access: m.access,
                 dma: m.dma,
+                uncached: m.uncached,
                 made,
                 table: m.table,
                 table_born: m.table_born,
-                // The record a lower table keeps of the table above it,
-                // whatever has become of that table.
-                above: caps
-                    .objs
-                    .get(usize::from(m.table.0))
-                    .filter(|o| o.kind == Some(Kind::PageTable) && o.born == m.table_born)
-                    .and_then(|o| o.installed)
-                    .filter(|(up, _)| *up != m.space),
+                // The records the tables keep of the tables above them,
+                // whatever has become of those.
+                above: caps.tables_above(m.table, m.table_born),
             },
             caps.mapping_live(&m),
             Walk {
@@ -760,6 +781,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::MapTable { table, space } => done(caps.map_table(table, space)),
             KernelCall::UnmapTable { table } => done(caps.unmap_table(table)),
             KernelCall::MapLowerTable { table, space } => done(caps.map_lower_table(table, space)),
+            KernelCall::MapTableUnder {
+                table,
+                space,
+                under,
+            } => {
+                let under = caps.cap(under)?.ok_or(Error::EmptySlot)?.obj;
+                done(caps.map_table_under(table, space, under))
+            }
             KernelCall::MapUnder {
                 frame,
                 space,
@@ -1127,7 +1156,24 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         let mut out = [None; BATCH];
         let mut count: usize = 0;
         for (_, t, live) in Self::recorded(&self.caps) {
-            if Self::recorded(after).any(|(_, other, _)| other == t) {
+            // A mapping is taken away with its capability, or with the
+            // lower table it is in (a top table's removal is told by
+            // the record that names the table). A table further up
+            // going away takes no mapping out, so the tables above are
+            // left out of the comparison.
+            let entry = |t: Translation| Translation {
+                above: [None; ABOVE],
+                ..t
+            };
+            let in_a_table = |s: &State<O, CN>| {
+                s.objs
+                    .get(usize::from(t.table.0))
+                    .is_some_and(|o| o.kind == Some(Kind::PageTable) && o.born == t.table_born)
+            };
+            let lower = t.above.iter().any(Option::is_some);
+            if (!lower || in_a_table(&self.caps) == in_a_table(after))
+                && Self::recorded(after).any(|(_, other, _)| entry(other) == entry(t))
+            {
                 continue;
             }
             let reachable = live
@@ -1271,52 +1317,46 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // more, while the record that says so is unanswered, joins that
         // record: a core may still remember a pointer to it (C37-3).
         let mut joins: [Option<(usize, u64)>; O] = [None; O];
-        for (((before, now), out), join) in self
+        for (id, (((before, now), out), join)) in self
             .caps
             .objs
             .iter()
             .zip(after.objs.iter())
             .zip(tables.iter_mut())
             .zip(joins.iter_mut())
+            .enumerate()
         {
-            let (Some(Kind::PageTable), Some((above, above_born))) =
-                (before.kind, before.installed)
-            else {
+            if before.kind != Some(Kind::PageTable) || before.installed.is_none() {
                 continue;
-            };
+            }
             if now.kind.is_some() && now.born == before.born && now.installed == before.installed {
                 continue;
             }
-            let found = |id: ObjId, born: u64| {
-                self.caps
-                    .objs
-                    .get(usize::from(id.0))
-                    .filter(|o| o.kind.is_some() && o.born == born)
-            };
-            // The record of the table above may lead to an object long
-            // gone: then nobody can have come through here.
-            let Some(up) = found(above, above_born) else {
-                continue;
-            };
-            let space = if up.kind == Some(Kind::PageTable) {
-                let through = up
-                    .installed
-                    .filter(|(s, born)| up.caps != 0 && found(*s, *born).is_some());
-                let Some(space) = through else {
-                    if self.rules.hold_tables {
-                        *join = self
-                            .records
-                            .iter()
-                            .position(|r| {
-                                r.is_some_and(|r| r.active() && r.names_table(above, above_born))
+            let id = ObjId(u16::try_from(id).map_err(|_| JoinError::Internal)?);
+            // The space a walk came to this table from, through every
+            // table above it. If there is none, a table above was taken
+            // out before: nobody can come through here any more, but a
+            // core that has not answered that removal may remember a
+            // pointer to this table, so it joins that record, whichever
+            // of the tables above it names (review finding C38-2).
+            let Some((space, _)) = self.caps.table_root(id, before.born) else {
+                if self.rules.hold_tables {
+                    let above = self.caps.tables_above(id, before.born);
+                    *join = self
+                        .records
+                        .iter()
+                        .position(|r| {
+                            r.is_some_and(|r| {
+                                r.active()
+                                    && above
+                                        .iter()
+                                        .flatten()
+                                        .any(|(up, born)| r.names_table(*up, *born))
                             })
-                            .map(|r| (r, before.born));
-                    }
-                    continue;
-                };
-                space
-            } else {
-                (above, above_born)
+                        })
+                        .map(|r| (r, before.born));
+                }
+                continue;
             };
             let place = spaces
                 .get_mut(usize::from(space.0 .0))
@@ -1443,8 +1483,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             .ok()
             .flatten()
             .filter(|c| c.kind == Kind::PageTable)
-            .and_then(|c| self.caps.objs.get(usize::from(c.obj.0))?.installed)
-            .is_some_and(|(up, born)| r.names_table(up, born))
+            .and_then(|c| Some((c.obj, self.caps.objs.get(usize::from(c.obj.0))?.born)))
+            .is_some_and(|(t, born)| {
+                self.caps
+                    .tables_above(t, born)
+                    .iter()
+                    .flatten()
+                    .any(|(up, born)| r.names_table(*up, *born))
+            })
     }
 
     /// The records that hold the call back, were it made now: for each
@@ -1696,21 +1742,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     }
             });
             // The space a walk reaches this table from now, if any.
-            let top = |t: &Obj| {
-                t.installed.filter(|(s, born)| {
-                    self.caps.objs.get(usize::from(s.0)).is_some_and(|o| {
-                        matches!(o.kind, Some(Kind::AddressSpace | Kind::DmaDomain))
-                            && o.born == *born
-                    })
-                })
-            };
-            let reached = top(table).or_else(|| {
-                let (up, born) = table.installed?;
-                let up = self.caps.objs.get(usize::from(up.0))?;
-                (up.kind == Some(Kind::PageTable) && up.born == born && up.caps != 0)
-                    .then(|| top(up))
-                    .flatten()
-            });
+            let reached = self
+                .caps
+                .table_root(w.table, table.born)
+                .map(|(space, _)| space);
             let there = reached == Some((w.space, w.space_born));
             if !there && !(told && reached.is_none()) {
                 return Err(JoinBroken::StaleWalk);
@@ -1746,6 +1781,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
                 if t.access == Access::Write && self.caps.is_sealed(t.frame) {
                     return Err(JoinBroken::SealedWritable);
+                }
+                if frame.is_some_and(|o| o.device != t.uncached) {
+                    return Err(JoinBroken::MemoryType);
                 }
                 // Writable here, executable anywhere else; or the reverse.
                 let other = match t.access {

@@ -4,7 +4,9 @@
 //! when an operation was preempted. Tests run it after each call; checking
 //! builds of the kernel will run the same predicates on the real state.
 
-use crate::state::{Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH, PARK};
+use crate::state::{
+    Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH, MAX_TABLE_LEVELS, PARK,
+};
 use crate::threads::THREAD_SLOTS;
 use crate::wait::Wait;
 
@@ -764,6 +766,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// Whether more page tables that exist stand above one another,
+    /// from this one up, than there are levels.
+    fn too_deep(&self, id: ObjId) -> bool {
+        let mut at = self.objs.get(usize::from(id.0));
+        let mut levels = 0u8;
+        while let Some(o) = at.filter(|o| o.kind == Some(Kind::PageTable)) {
+            levels = levels.saturating_add(1);
+            if levels > MAX_TABLE_LEVELS {
+                return true;
+            }
+            at = o
+                .installed
+                .and_then(|(up, born)| self.objs.get(usize::from(up.0)).filter(|p| p.born == born));
+        }
+        false
+    }
+
     /// A page table and its space name each other, and a table counts
     /// exactly the mappings recorded as its entries.
     fn check_table(&self, id: ObjId, o: &Obj) -> Check {
@@ -791,13 +810,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             // installed nowhere (`table_place`).
             Some(None) if is_table => {}
             Some(Some(p)) if p.table == Some((id, o.born)) && o.caps != 0 => {}
-            // One level down: in a table that is not itself a level down.
+            // A level down, in another table: with it, no more tables
+            // above one another than there are levels.
             Some(Some(p))
-                if p.kind == Some(Kind::PageTable)
-                    && o.caps != 0
-                    && o.tables == 0
-                    && !matches!(other(p.installed), Some(Some(q)) if q.kind == Some(Kind::PageTable)) =>
-                {}
+                if p.kind == Some(Kind::PageTable) && o.caps != 0 && !self.too_deep(id) => {}
             Some(_) => return bad,
         }
         match other(o.table) {
@@ -850,7 +866,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 (Access::Exec, None) => false,
                 (_, via) => via.is_none(),
             };
-            if !ok || !linked {
+            // Device memory is mapped uncached and nothing else is.
+            let typed = s
+                .cap
+                .and_then(|c| self.objs.get(usize::from(c.obj.0)))
+                .is_some_and(|f| f.device == m.uncached);
+            if !ok || !linked || !typed {
                 return Err(Violation::BadMapping(r));
             }
         }
@@ -1330,6 +1351,44 @@ mod tests {
         let frame = s.slots[0][2].cap.unwrap().obj;
         s.objs[usize::from(frame.0)].sealed = false;
         assert_eq!(s.check(), Err(Violation::Endorsement(root(3))));
+    }
+
+    #[test]
+    fn a_fifth_level_of_tables_and_a_wrong_memory_type_are_caught() {
+        type W = State<10, 8>;
+        let at = |index: u16| SlotRef {
+            cnode: W::ROOT_CNODE,
+            index,
+        };
+        let mut s = W::boot(16).unwrap();
+        let u = W::BOOT_UNTYPED_SLOT;
+        s.retype(u, Kind::AddressSpace, 0, &[at(2)]).unwrap();
+        s.retype(u, Kind::PageTable, 0, &[at(3), at(4), at(5), at(6)])
+            .unwrap();
+        s.retype(u, Kind::PageTable, 0, &[at(7)]).unwrap();
+        let obj = |s: &W, i: u16| s.slots[0][usize::from(i)].cap.unwrap().obj;
+        s.map_table(at(3), at(2)).unwrap();
+        s.map_lower_table(at(4), at(2)).unwrap();
+        s.map_table_under(at(5), at(2), obj(&s, 4)).unwrap();
+        s.map_table_under(at(6), at(2), obj(&s, 5)).unwrap();
+        s.check().unwrap();
+        let good = s.clone();
+        // A fifth table below the fourth, with the counts made to agree.
+        let (fourth, fifth) = (obj(&s, 6), obj(&s, 7));
+        let born = s.objs[usize::from(fourth.0)].born;
+        s.objs[usize::from(fifth.0)].installed = Some((fourth, born));
+        s.objs[usize::from(fourth.0)].tables = 1;
+        assert_eq!(s.check(), Err(Violation::TableAccounting(fifth)));
+
+        // Ordinary memory mapped uncached.
+        let mut s = good;
+        s.delete(at(7), 100).unwrap();
+        s.retype(u, Kind::Frame, 0, &[at(7)]).unwrap();
+        s.map(at(7), at(2), crate::state::Access::Read, None)
+            .unwrap();
+        s.check().unwrap();
+        s.slots[0][7].mapping.as_mut().unwrap().uncached = true;
+        assert_eq!(s.check(), Err(Violation::BadMapping(at(7))));
     }
 
     #[test]

@@ -15,6 +15,13 @@ pub const FRAME_BITS: u8 = 12;
 /// 4 KiB or one for the whole large page; this bound keeps each of them
 /// one bounded step (review findings C17-1, C17-5, C17-6).
 pub const MAX_FRAME_BITS: u8 = 21;
+/// The most levels of page tables below an address space or DMA domain
+/// (four on x86-64 and arm64 with 48-bit addresses). A per-architecture
+/// constant, like the frame sizes.
+pub const MAX_TABLE_LEVELS: u8 = 4;
+/// The most tables above a table: one fewer than the levels.
+pub(crate) const ABOVE: usize = 3;
+const _: () = assert!(ABOVE == 3 && MAX_TABLE_LEVELS == 4);
 /// Size of an AddressSpace object (its root table), as a power of two.
 pub const ADDRESS_SPACE_BITS: u8 = 12;
 /// Size of a PageTable object, as a power of two: one page.
@@ -256,6 +263,12 @@ pub struct Mapping {
     /// C19-5).
     pub table: ObjId,
     pub(crate) table_born: u64,
+    /// The memory type of the entry: uncached for a device frame, the
+    /// ordinary cached type for everything else. The kernel sets it from
+    /// the frame and takes no argument for it: a cached alias of a
+    /// device's registers can end in a machine check (review finding
+    /// C30-3).
+    pub uncached: bool,
     /// Executable mappings only: the slot of the ticket or bound grant
     /// that allowed it. That capability records this slot in turn, so
     /// that removing it removes the mapping (review finding C7-1).
@@ -996,25 +1009,64 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// DMA domain it names still exists, and the page table that holds the
     /// entry is still the one installed there.
     pub(crate) fn mapping_live(&self, m: &Mapping) -> bool {
-        let space = self
-            .objs
-            .get(usize::from(m.space.0))
-            .is_some_and(|o| o.kind.is_some() && o.born == m.space_born);
-        let table = |id: ObjId, born: u64| {
-            self.objs
-                .get(usize::from(id.0))
-                .filter(|o| o.kind == Some(Kind::PageTable) && o.born == born)
-        };
-        let top = Some((m.space, m.space_born));
-        space
-            && table(m.table, m.table_born).is_some_and(|o| {
-                // Directly in the space's top table, or in a table
-                // installed in that one.
-                o.installed == top
-                    || o.installed
-                        .and_then(|(up, born)| table(up, born))
-                        .is_some_and(|up| up.installed == top)
-            })
+        self.table_root(m.table, m.table_born)
+            .is_some_and(|(space, _)| space == (m.space, m.space_born))
+    }
+
+    /// The tables above a page table, nearest first, as each one's record
+    /// of where it is installed says, whatever has become of them: the
+    /// walk stops at the first record that leads to no table any more,
+    /// and that record is the last one given.
+    pub(crate) fn tables_above(&self, table: ObjId, born: u64) -> [Option<(ObjId, u64)>; ABOVE] {
+        let mut out = [None; ABOVE];
+        let mut at = (table, born);
+        for place in &mut out {
+            let Some(o) = self
+                .objs
+                .get(usize::from(at.0 .0))
+                .filter(|o| o.kind == Some(Kind::PageTable) && o.born == at.1)
+            else {
+                break;
+            };
+            let Some(up) = o.installed else { break };
+            let is_table = self
+                .objs
+                .get(usize::from(up.0 .0))
+                .is_none_or(|p| p.kind == Some(Kind::PageTable) || p.born != up.1);
+            if !is_table {
+                break;
+            }
+            *place = Some(up);
+            at = up;
+        }
+        out
+    }
+
+    /// The address space or DMA domain a walk reaches the page table
+    /// from, and how many levels down the table is (1 for a top table):
+    /// every table on the way up still has a capability and is the
+    /// object the record below it names, and the space names the top
+    /// one back. At most [`MAX_TABLE_LEVELS`] steps.
+    pub(crate) fn table_root(&self, table: ObjId, born: u64) -> Option<((ObjId, u64), u8)> {
+        let mut at = (table, born);
+        let mut depth = 1u8;
+        for _ in 0..MAX_TABLE_LEVELS {
+            let o = self
+                .objs
+                .get(usize::from(at.0 .0))
+                .filter(|o| o.kind == Some(Kind::PageTable) && o.born == at.1 && o.caps != 0)?;
+            let up = o.installed?;
+            let p = self
+                .objs
+                .get(usize::from(up.0 .0))
+                .filter(|p| p.kind.is_some() && p.born == up.1)?;
+            if matches!(p.kind, Some(Kind::AddressSpace | Kind::DmaDomain)) {
+                return (p.table == Some(at)).then_some((up, depth));
+            }
+            at = up;
+            depth = depth.checked_add(1)?;
+        }
+        None
     }
 
     /// What a page table's record of where it is installed leads to, if

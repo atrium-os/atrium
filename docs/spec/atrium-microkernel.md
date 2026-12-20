@@ -90,7 +90,7 @@ later port.
 | object | what it is | notes |
 |---|---|---|
 | **Untyped** | a power-of-two range of physical memory | the only source of kernel objects (`Retype`) |
-| **Frame** | a power-of-two range of memory, from one 4 KiB page to one large page, 2 MiB (§3.6) | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark every untyped object retyped out of it inherits. `Retype` makes frames and smaller device untyped objects from it and refuses every other kind, and the frames are device frames. **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). **A device frame is never sealed and never mapped executable**: its content is whatever the device puts there, so the promise a sealed frame makes (the bytes never change again) cannot be kept for it, and code never runs from it. **Nor is a device frame ever mapped into a DMA domain**, for reading or writing: one device reaching another's registers goes round the second device's driver, and on a bus without access control between the two not even through the IOMMU. Device-to-device transfers, if ever wanted, get a capability of their own. `Seal`, an executable `Map` and a `Map` into a DMA domain of a device frame return `WrongKind` (review of change set 30). In the model: the mark, its inheritance, the two kinds `Retype` allows, no zeroing, no seal, no execution, no DMA (`Violation::Device`); that a device frame is mapped uncached is not yet recorded in a mapping and is on the list for the joined model; which ranges the kernel keeps back is a matter of the boot code and is checked there. **Sealed** is a state of a frame, not a type of its own (§3.6) |
+| **Frame** | a power-of-two range of memory, from one 4 KiB page to one large page, 2 MiB (§3.6) | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark every untyped object retyped out of it inherits. `Retype` makes frames and smaller device untyped objects from it and refuses every other kind, and the frames are device frames. **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). **A device frame is never sealed and never mapped executable**: its content is whatever the device puts there, so the promise a sealed frame makes (the bytes never change again) cannot be kept for it, and code never runs from it. **Nor is a device frame ever mapped into a DMA domain**, for reading or writing: one device reaching another's registers goes round the second device's driver, and on a bus without access control between the two not even through the IOMMU. Device-to-device transfers, if ever wanted, get a capability of their own. `Seal`, an executable `Map` and a `Map` into a DMA domain of a device frame return `WrongKind` (review of change set 30). In the model: the mark, its inheritance, the two kinds `Retype` allows, no zeroing, no seal, no execution, no DMA (`Violation::Device`), and that every mapping of a device frame, and no other, is uncached (§3.6); which ranges the kernel keeps back is a matter of the boot code and is checked there. **Sealed** is a state of a frame, not a type of its own (§3.6) |
 | **AddressSpace** | a page-table root with an ASID/PCID | the tables below the root are `PageTable` objects its owner makes and installs (§3.6); the kernel adds none of its own |
 | **PageTable** | one page of translation tables, for an address space or a DMA domain | made by `Retype`, so zeroed, and paid for by whoever makes it. **Never a frame**: it cannot be mapped, sealed or endorsed, so its holder cannot read or write the translations in it (§3.6; review finding C18-1) |
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode, priority | no kernel stack |
@@ -641,8 +641,10 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
     the lowest level and a 2 MiB frame one level up; `Map` of a frame at a level
     whose entries cover more or less than the frame is refused (`BadArgument`).
     Otherwise a 4 KiB frame entered one level up would be a 2 MiB translation and
-    expose the memory that follows it (review finding C37-2; spec text only, the
-    model has no sizes at levels).
+    expose the memory that follows it (review finding C37-2). This rule is spec
+    text only and is for `columen-core` to enforce and test: the model has no
+    addresses, so a table there has a depth but no index, and a frame's size
+    cannot be compared with a place in it.
   - **A table someone else holds can keep the one above it from coming out.** The
     holder of the upper table then gets `NotEmpty` from `PageTable.Unmap` and has
     no capability to empty it; the remedy is to delete the upper table and make a
@@ -674,11 +676,24 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
   table keeps its record of the table above, by object and generation, and that
   record counts only while the table above still has a capability; once it has
   none, the lower table is installed nowhere by that fact alone (review finding
-  C37-3). Two levels
-  stand for any number: the rules do not look at how deep a table is, only at what
-  is above and below it. The trap page's address, the user range and the
-  large-page rule remain spec text only. The invalidation of table pointers is in
-  the joined model (§5.5), with the same two levels since change set 38.
+  C37-3). Since change set 52 a table goes in at any level down to the fourth
+  (`MAX_TABLE_LEVELS`, the depth of a 48-bit address space; `map_table_under`
+  names the table the address falls in, and one more level is `BadArgument`). The
+  rules look only at what is above and below a table, and where they ask "can a
+  walk reach this table" they follow the records upward to the address space or
+  DMA domain, through every table on the way, each with a capability and each
+  the object the record below it names: a walk bounded by the number of levels
+  (review finding C38-2). A table reached from one space takes no table and no
+  mapping on behalf of another. The trap page's address, the user range, the
+  large-page rule and the frame-size rule remain spec text only. The
+  invalidation of table pointers is in the joined model (§5.5), at every level.
+  **The memory type of an entry is the kernel's choice**: uncached for a device
+  frame, cached for all other memory, set from the frame when the mapping is made
+  and recorded in it; `Map` takes no argument for it. In the model the invariants
+  compare every mapping's type with its frame, and the joined model does the same
+  for every translation a core holds (review finding C30-3). Write-combining for
+  a frame buffer would be a third type asked for by the driver; it is not in
+  version 0.
 - **Three counts per frame**: writable CPU mappings, writable DMA mappings, executable
   mappings. They change only where a mapping is made or removed, and the invariants
   recount them from the capabilities at every step.
@@ -1170,8 +1185,10 @@ subject. The rules above become rules about real operations:
   modelled: address space identifiers, which are freed when the space is let
   go.)
 - **A lower table cut loose is held by the record that cut it loose, and only
-  when someone asks.** When a top table leaves its place, its record names that
-  table and the address space, not the tables below, which are not visited. A
+  when someone asks.** When a table leaves its place, its record names that
+  table and the address space, not the tables below, which are not visited, at
+  whatever depth they are: a table two or three levels down belongs to the
+  record of whichever table above it was taken out (review finding C38-2). A
   core that has not answered may still remember a pointer to a lower table and
   load what is mapped there. So until that one record is retired: installing
   such a lower table anywhere returns `Busy`; removing its last capability
@@ -1220,9 +1237,8 @@ sealed frame that is run, with a frame a device writes), six in the long run, wi
 `Delete` and `Revoke` at the smallest budget as well as a full one; three cores run
 long random sequences. A removing call that waits always leaves fewer capabilities
 than it found, so it cannot be made to go round. With any one of the eight rules off,
-a step-by-step test of that rule and the enumeration find the failure. Not in the
-join yet: the second level of tables that the capability model has since change set
-37 (so one table per address space there), and
+a step-by-step test of that rule and the enumeration find the failure. Tables are at up to
+three levels there (four in the capability model alone). Not in the join yet:
 the remaining points of the list at the end of the findings register.
 
 Not covered yet, and open: telling only the cores that can hold the translation

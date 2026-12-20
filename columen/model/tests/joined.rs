@@ -45,6 +45,8 @@ const TICKET: u16 = 7;
 /// In the worlds with two levels of tables: the lower table.
 const LOWER: u16 = TICKET;
 const DEVICE: u16 = 8;
+/// In the world with three levels of tables, the table at the bottom.
+const BOTTOM: u16 = DEVICE;
 const DEVICE_FRAME: u16 = 9;
 /// The page tables of `SPACE`, `OTHER_SPACE` and `DEVICE`.
 const TABLE: u16 = 10;
@@ -864,6 +866,20 @@ fn steps(cores: usize) -> Vec<JoinStep> {
         space: root(SPACE),
         under: root(LOWER),
     });
+    // Two levels down, in the world that has a table there (C38-2).
+    calls.push(Call::UnmapTable {
+        table: root(BOTTOM),
+    });
+    calls.push(Call::MapTableUnder {
+        table: root(BOTTOM),
+        space: root(SPACE),
+        under: root(LOWER),
+    });
+    calls.push(Call::MapUnder {
+        frame: root(SHARED),
+        space: root(SPACE),
+        under: root(BOTTOM),
+    });
     // Memory comes back as new objects.
     for kind in [Kind::Frame, Kind::AddressSpace, Kind::PageTable] {
         calls.push(Call::Retype {
@@ -1539,6 +1555,265 @@ fn every_short_interleaving_with_two_levels_of_tables_keeps_every_invariant() {
     assert_eq!((seen.no_progress, seen.stuck, seen.put_off), (0, 0, 0));
     assert_eq!((seen.revoke_grew, seen.revoke_idle), (0, 0));
     assert!(seen.lower_kept > 0 && seen.lower_busy > 0, "{seen:?}");
+    assert!(seen.cached > 0 && seen.tables_out > 0);
+}
+
+/// Device memory among cores (review finding C30-3): a driver's mapping
+/// of its registers is uncached in the table and in every core that
+/// loads it, ordinary memory is cached, and the registers are let go of
+/// like any other frame, only when every core has answered.
+#[test]
+fn device_registers_are_reached_uncached_and_let_go_like_any_frame() {
+    let mut s = S::boot_with_device(16, 14).unwrap();
+    let u = S::BOOT_UNTYPED_SLOT;
+    s.retype(u, Kind::Frame, 0, &[root(OWNER)]).unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
+    table(&mut s, TABLE, SPACE);
+    s.retype(
+        S::device_untyped_slot(),
+        Kind::Frame,
+        0,
+        &[root(DEVICE_FRAME)],
+    )
+    .unwrap();
+    s.map(root(DEVICE_FRAME), root(SPACE), Access::Write, None)
+        .unwrap();
+    s.map(root(OWNER), root(SPACE), Access::Write, None)
+        .unwrap();
+    assert!(s.mapping(root(DEVICE_FRAME)).unwrap().unwrap().uncached);
+    assert!(!s.mapping(root(OWNER)).unwrap().unwrap().uncached);
+    let registers = s.cap(root(DEVICE_FRAME)).unwrap().unwrap().obj;
+    let mut m = J::<2>::new(s, JoinRules::SPEC);
+    for slot in [DEVICE_FRAME, OWNER] {
+        let touch = JoinStep::Touch {
+            core: 1,
+            slot: root(slot),
+        };
+        assert_eq!(m.step(touch), Ok(JoinOutcome::Loaded));
+    }
+    m.check().unwrap();
+    assert!(m.holds(1, registers, Access::Write));
+    assert!(m.holds_uncached(1, registers));
+    assert!(!m.holds_uncached(1, frame(m.caps())));
+    // Taking the device back: the frame object stays while core 1 can
+    // still reach the registers.
+    assert_eq!(call(&mut m, 0, delete(DEVICE_FRAME)), JoinOutcome::Waiting);
+    assert_eq!(m.caps().object_kind(registers), Some(Kind::Frame));
+    m.check().unwrap();
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    assert_eq!(m.caps().object_kind(registers), None);
+    m.check().unwrap();
+}
+
+/// The first world with three levels: a table in the top table of the
+/// first address space, a table in that one, and the shared frame mapped
+/// through the last.
+fn deep_world() -> S {
+    let mut s = world();
+    let u = S::BOOT_UNTYPED_SLOT;
+    s.retype(u, Kind::PageTable, 0, &[root(LOWER), root(BOTTOM)])
+        .unwrap();
+    s.map_lower_table(root(LOWER), root(SPACE)).unwrap();
+    let lower = s.cap(root(LOWER)).unwrap().unwrap().obj;
+    let bottom = s.cap(root(BOTTOM)).unwrap().unwrap().obj;
+    s.map_table_under(root(BOTTOM), root(SPACE), lower).unwrap();
+    s.unmap(root(SHARED)).unwrap();
+    s.map_at(root(SHARED), root(SPACE), Some(bottom), Access::Write, None)
+        .unwrap();
+    s.check().unwrap();
+    s
+}
+
+fn deep_loaded<const K: usize>(rules: JoinRules) -> J<K> {
+    let mut m = J::<K>::new(deep_world(), rules);
+    let touch = JoinStep::Touch {
+        core: 1,
+        slot: root(SHARED),
+    };
+    assert_eq!(m.step(touch), Ok(JoinOutcome::Loaded));
+    m.check().unwrap();
+    m
+}
+
+/// Kernel spec §5.5 rule 8 with three levels (review finding C38-2). A
+/// core remembers a pointer to the bottom table. The removal of the top
+/// table, two levels up, is the record that tells of it: the walk from a
+/// table goes all the way to the space, and a table cut loose joins a
+/// record naming any table above it, not only the nearest.
+#[test]
+fn a_table_two_levels_below_a_removal_waits_for_it() {
+    let through_the_pointer = JoinStep::CachedTouch {
+        core: Some(1),
+        slot: root(SHARED),
+    };
+    let mut m = deep_loaded::<3>(JoinRules::SPEC);
+    let f = frame(m.caps());
+    let lower = m.caps().cap(root(LOWER)).unwrap().unwrap().obj;
+    let bottom = m.caps().cap(root(BOTTOM)).unwrap().unwrap().obj;
+    assert_eq!(m.step(through_the_pointer), Ok(JoinOutcome::Loaded));
+
+    assert_eq!(call(&mut m, 0, delete(TABLE)), JoinOutcome::Waiting);
+    m.check().unwrap();
+    // No walk from the root reaches the frame; core 1 still does, and
+    // nobody seals the frame meanwhile.
+    assert_eq!(
+        m.step(JoinStep::Touch {
+            core: 2,
+            slot: root(SHARED)
+        }),
+        Ok(JoinOutcome::Fault)
+    );
+    assert_eq!(m.step(through_the_pointer), Ok(JoinOutcome::Loaded));
+    assert!(m.holds(1, f, Access::Write));
+    assert_eq!(
+        call(&mut m, 2, SEAL),
+        JoinOutcome::Refused(Error::MappingConflict)
+    );
+    // The bottom table is still in the middle one, which leads nowhere.
+    assert_eq!(m.caps().table_parent(bottom), Some(lower));
+    assert_eq!(m.caps().table_parent(lower), None);
+    // Nothing goes in below the cut.
+    assert_eq!(
+        call(
+            &mut m,
+            2,
+            Call::MapUnder {
+                frame: root(OWNER),
+                space: root(SPACE),
+                under: root(BOTTOM)
+            }
+        ),
+        JoinOutcome::Refused(Error::NotConfigured)
+    );
+
+    // The bottom table's capability goes at once with the mapping
+    // inside, the caller waits with its work done, and the table stays
+    // while core 1 may read it: held by the record of the top table.
+    let mut gone = m.clone();
+    assert_eq!(call(&mut gone, 2, delete(BOTTOM)), JoinOutcome::Waiting);
+    assert_eq!(gone.caps().caps_to(bottom), 0);
+    assert_eq!(gone.caps().object_kind(bottom), Some(Kind::PageTable));
+    gone.check().unwrap();
+    assert_eq!(gone.step(through_the_pointer), Ok(JoinOutcome::Loaded));
+    gone.check().unwrap();
+    for core in [0, 1, 2] {
+        gone.step(JoinStep::Serve { core }).unwrap();
+    }
+    assert_eq!(gone.step(through_the_pointer), Ok(JoinOutcome::Fault));
+    for core in [0, 2] {
+        assert_eq!(gone.step(JoinStep::Resume { core }), Ok(JoinOutcome::Done));
+    }
+    assert_eq!(gone.caps().object_kind(bottom), None);
+    gone.check().unwrap();
+
+    // The middle table goes the same way, and takes nothing with it:
+    // the bottom one is then two removals below, and still held.
+    let mut middle = m.clone();
+    assert_eq!(call(&mut middle, 2, delete(LOWER)), JoinOutcome::Done);
+    assert_eq!(middle.caps().object_kind(lower), Some(Kind::PageTable));
+    middle.check().unwrap();
+    // The bottom table is now in a table that is only kept, so it is
+    // nowhere; it still goes in nowhere else while core 1 may remember
+    // it.
+    let elsewhere = Call::MapLowerTable {
+        table: root(BOTTOM),
+        space: root(OTHER_SPACE),
+    };
+    assert_eq!(call(&mut middle, 2, elsewhere), JoinOutcome::Busy);
+    assert_eq!(middle.held_back_by(elsewhere).iter().flatten().count(), 1);
+    assert_eq!(call(&mut middle, 2, delete(BOTTOM)), JoinOutcome::Waiting);
+    assert_eq!(middle.caps().object_kind(bottom), Some(Kind::PageTable));
+    middle.check().unwrap();
+    assert_eq!(middle.step(through_the_pointer), Ok(JoinOutcome::Loaded));
+    for core in [0, 1, 2] {
+        middle.step(JoinStep::Serve { core }).unwrap();
+    }
+    for core in [0, 2] {
+        assert_eq!(
+            middle.step(JoinStep::Resume { core }),
+            Ok(JoinOutcome::Done)
+        );
+    }
+    assert_eq!(middle.caps().object_kind(lower), None);
+    assert_eq!(middle.caps().object_kind(bottom), None);
+    middle.check().unwrap();
+
+    // The cut in the middle instead, with the top table in its place:
+    // the middle table's memory is kept while a core may remember it,
+    // and a table that is only kept is no way down. No walk from the
+    // root reaches the frame, and nothing goes in beneath.
+    let mut cut = deep_loaded::<3>(JoinRules::SPEC);
+    assert_eq!(cut.step(through_the_pointer), Ok(JoinOutcome::Loaded));
+    assert_eq!(call(&mut cut, 0, delete(LOWER)), JoinOutcome::Waiting);
+    assert_eq!(cut.caps().object_kind(lower), Some(Kind::PageTable));
+    cut.check().unwrap();
+    let from_the_root = JoinStep::Touch {
+        core: 2,
+        slot: root(SHARED),
+    };
+    assert_eq!(cut.step(from_the_root), Ok(JoinOutcome::Fault));
+    assert_eq!(
+        cut.caps().clone().store(root(SHARED)),
+        Err(Error::NotMapped)
+    );
+    assert_eq!(
+        call(
+            &mut cut,
+            2,
+            Call::MapUnder {
+                frame: root(OWNER),
+                space: root(SPACE),
+                under: root(BOTTOM)
+            }
+        ),
+        JoinOutcome::Refused(Error::NotConfigured)
+    );
+    assert_eq!(cut.step(through_the_pointer), Ok(JoinOutcome::Loaded));
+    assert_eq!(
+        call(&mut cut, 2, SEAL),
+        JoinOutcome::Refused(Error::MappingConflict)
+    );
+    for core in [1, 2] {
+        cut.step(JoinStep::Serve { core }).unwrap();
+    }
+    assert_eq!(
+        cut.step(JoinStep::Resume { core: 0 }),
+        Ok(JoinOutcome::Done)
+    );
+    assert_eq!(cut.caps().object_kind(lower), None);
+    assert_eq!(cut.step(through_the_pointer), Ok(JoinOutcome::Fault));
+    cut.check().unwrap();
+
+    // Once every core has answered, the frame can be sealed.
+    for core in [1, 2] {
+        m.step(JoinStep::Serve { core }).unwrap();
+    }
+    assert!(!m.holds(1, f, Access::Write));
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    assert_eq!(m.step(through_the_pointer), Ok(JoinOutcome::Fault));
+    assert_eq!(
+        call(
+            &mut m,
+            2,
+            Call::Unmap {
+                frame: root(SHARED)
+            }
+        ),
+        JoinOutcome::Done
+    );
+    assert_eq!(call(&mut m, 2, SEAL), JoinOutcome::Done);
+    m.check().unwrap();
+}
+
+/// The same enumeration from the world with three levels of tables.
+#[test]
+fn every_short_interleaving_with_three_levels_of_tables_keeps_every_invariant() {
+    let seen = explore(JoinRules::SPEC, depth() - 1, deep_loaded(JoinRules::SPEC));
+    assert_eq!(seen.broken, None);
+    assert_eq!((seen.no_progress, seen.stuck, seen.put_off), (0, 0, 0));
+    assert_eq!((seen.revoke_grew, seen.revoke_idle), (0, 0));
+    assert!(seen.lower_kept > 0, "{seen:?}");
     assert!(seen.cached > 0 && seen.tables_out > 0);
 }
 

@@ -29,7 +29,7 @@
 //! (`joined.rs`), and on its own this model must be read as counting a
 //! mapping until its shootdown has completed.
 
-use crate::state::{Access, Error, Kind, Mapping, ObjId, Rights, SlotRef, State};
+use crate::state::{Access, Error, Kind, Mapping, ObjId, Rights, SlotRef, State, MAX_TABLE_LEVELS};
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Forget the mapping recorded in a slot, if any. Called whenever the
@@ -128,16 +128,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let top = so.table.ok_or(Error::NotConfigured)?;
         let (table, table_born) = match under {
             None => top,
-            Some(t) => {
-                let lower = self
-                    .objs
-                    .get(usize::from(t.0))
-                    .filter(|o| {
-                        o.kind == Some(Kind::PageTable) && o.caps != 0 && o.installed == Some(top)
-                    })
-                    .ok_or(Error::NotConfigured)?;
-                (t, lower.born)
-            }
+            // (The top table is `None`; naming it is no address below.)
+            Some(t) => self
+                .table_in(t, (scap.obj, space_born))
+                .filter(|(_, depth)| *depth > 1)
+                .map(|(born, _)| (t, born))
+                .ok_or(Error::NotConfigured)?,
         };
         let fo = *self.obj(fcap.obj)?;
         // One device does not reach another's registers: that would go
@@ -202,6 +198,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             dma,
             table,
             table_born,
+            uncached: fo.device,
             via: if access == Access::Exec { grant } else { None },
         });
         let t = self.obj_mut(table)?;
@@ -221,7 +218,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// write right on both), `AlreadyMapped` (the table is installed
     /// somewhere, or the space already has a top table), `NotEmpty`.
     pub fn map_table(&mut self, table: SlotRef, space: SlotRef) -> Result<(), Error> {
-        self.install(table, space, false)
+        self.install(table, space, None)
     }
 
     /// Install the page table named by the capability in `table` one
@@ -236,10 +233,50 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// As `map_table`, without the second case of `AlreadyMapped`;
     /// `NotConfigured` if the space has no top table.
     pub fn map_lower_table(&mut self, table: SlotRef, space: SlotRef) -> Result<(), Error> {
-        self.install(table, space, true)
+        self.install(table, space, Some(None))
     }
 
-    fn install(&mut self, table: SlotRef, space: SlotRef, lower: bool) -> Result<(), Error> {
+    /// Install the page table named by the capability in `table` in the
+    /// table `under`, which stands for the address and must be reached
+    /// by a walk from the space named by the capability in `space`, at
+    /// any level but the last. The authority is the same again: write
+    /// on the table and on the space, and no capability to any table on
+    /// the way.
+    ///
+    /// # Errors
+    /// As `map_lower_table`; `NotConfigured` also if `under` is not a
+    /// table of this space; `BadArgument` if `under` is at the last
+    /// level ([`MAX_TABLE_LEVELS`]).
+    pub fn map_table_under(
+        &mut self,
+        table: SlotRef,
+        space: SlotRef,
+        under: ObjId,
+    ) -> Result<(), Error> {
+        self.install(table, space, Some(Some(under)))
+    }
+
+    /// The birth stamp and level of the table `t` if a walk from the
+    /// space reaches it.
+    fn table_in(&self, t: ObjId, space: (ObjId, u64)) -> Option<(u64, u8)> {
+        let born = self
+            .objs
+            .get(usize::from(t.0))
+            .filter(|o| o.kind == Some(Kind::PageTable))?
+            .born;
+        let (root, depth) = self.table_root(t, born)?;
+        (root == space).then_some((born, depth))
+    }
+
+    /// `at`: `None` for the top table of the space, `Some(None)` for
+    /// a table in the top table, `Some(Some(t))` for a table in `t`.
+    fn install(
+        &mut self,
+        table: SlotRef,
+        space: SlotRef,
+        at: Option<Option<ObjId>>,
+    ) -> Result<(), Error> {
+        let lower = at.is_some();
         let tcap = self.cap(table)?.ok_or(Error::EmptySlot)?;
         let scap = self.cap(space)?.ok_or(Error::EmptySlot)?;
         if tcap.kind != Kind::PageTable
@@ -262,9 +299,22 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // A record left over from a table above that is gone, or going.
         self.forget_place(tcap.obj)?;
         if lower {
-            let (top, top_born) = so.table.ok_or(Error::NotConfigured)?;
-            self.obj_mut(tcap.obj)?.installed = Some((top, top_born));
-            let p = self.obj_mut(top)?;
+            let top = so.table.ok_or(Error::NotConfigured)?;
+            let (above, above_born) = match at.flatten() {
+                None => top,
+                Some(t) => {
+                    let (born, depth) = self
+                        .table_in(t, (scap.obj, so.born))
+                        .ok_or(Error::NotConfigured)?;
+                    // The last level holds mappings only.
+                    if depth >= MAX_TABLE_LEVELS {
+                        return Err(Error::BadArgument);
+                    }
+                    (t, born)
+                }
+            };
+            self.obj_mut(tcap.obj)?.installed = Some((above, above_born));
+            let p = self.obj_mut(above)?;
             p.tables = p.tables.checked_add(1).ok_or(Error::Internal)?;
         } else {
             self.obj_mut(tcap.obj)?.installed = Some((scap.obj, so.born));
