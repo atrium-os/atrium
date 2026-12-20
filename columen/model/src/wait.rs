@@ -406,6 +406,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(self.obj(thread)?.born)
     }
 
+    /// Nobody begins to wait at an endpoint whose memory is being taken
+    /// back: every thread waiting there when it dies costs the revoker
+    /// a step, and that number may only fall once the revoke has begun
+    /// (review finding C50-4). A revoke of the endpoint capability's
+    /// own copies does not destroy the endpoint and stops nobody.
+    fn may_wait_at(&self, endpoint: ObjId) -> Result<(), Error> {
+        match self.obj(endpoint)?.parent {
+            Some(memory) if self.blocked(memory)? => Err(Error::RevokeInProgress),
+            _ => Ok(()),
+        }
+    }
+
     /// `Call` on an endpoint, by the thread `caller`: send the message
     /// with the capabilities in `items` and wait for the answer, whose
     /// capabilities go into `into` if they are what `accept` allows. If
@@ -492,6 +504,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let endpoint = self.cap(own)?.ok_or(Error::EmptySlot)?.obj;
         let (badge, given) = self.caller_fit(via, endpoint, &items)?;
         self.receiving_slots(&into)?;
+        self.may_wait_at(endpoint)?;
         let ep = (endpoint, self.obj(endpoint)?.born);
         let had = budget;
         let found = match self.fit_receiver(ep, &mut budget) {
@@ -628,6 +641,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::ReplyUsed);
         }
         let slots = self.receiving_slots(&into)?;
+        self.may_wait_at(rcap.obj)?;
         let ep = (rcap.obj, self.obj(rcap.obj)?.born);
         let reply = (pcap.obj, robj.born);
         // Each turn takes one caller out of the queue, so the number of

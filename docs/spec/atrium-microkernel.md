@@ -98,7 +98,7 @@ later port.
 | **Endpoint** | a rendezvous point for synchronous messages | holds no messages, only queues of waiting threads |
 | **Notification** | a 64-bit word of event bits with a queue of waiting threads | IRQs, doorbells, thread parking |
 | **Reply** | the right to answer one call | **made by the server** from its own memory and passed to `Recv`; holds the caller while the call is in progress |
-| **CNode** | a table of capability slots | the kernel's only naming structure. At most 2^15 slots (32,768), which is what one `Retype` can make and zero: 2 MiB of 64-byte capabilities (§3.3; review finding C18-3). A larger name space is two levels of CNodes, which a slot address reaches in two lookups (§4.2). An index always fits half a word with room for the reserved value that means "none" |
+| **CNode** | a table of capability slots | the kernel's only naming structure. At most 2^15 slots (32,768), which is what one `Retype` can make and zero: 2 MiB of 64-byte capabilities (§3.3; review finding C18-3). The first slot is the kernel's (the park slot, §3.3): index 0 names no slot, so a CNode of 2^n slots has 2^n - 1 for its holders. A larger name space is two levels of CNodes, which a slot address reaches in two lookups (§4.2). An index always fits half a word with room for the reserved value that means "none" |
 | **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the kernel picks a free vector and returns it; nobody names a vector. Tying the vector to one device function in the interrupt-remapping table needs the device-function capability that `Attach` also lacks (finding C5-3, open). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
 | **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers), `SchedControl` (the right to hand out processor time) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
@@ -332,7 +332,7 @@ normative statement of them; the kernel is checked against it
   as a **zombie**: it cannot be used, copied or moved, the CNode's slots can no longer
   be named, and the slot stays occupied. The work is done only by whoever deletes that
   slot again or revokes above it, in preemptible steps charged to that caller. A CNode
-  found dying inside another dying CNode joins that destruction. (Before, pending
+  found dying inside another dying CNode joins that destruction if it was made from the same untyped object, and is set aside otherwise (below). (Before, pending
   destruction sat in one kernel-wide queue that every caller had to drain first, so one
   cell could make every other cell pay for its deletes. Review finding C1-2.)
 - **Every step is constant-time.** `Delete` and `Revoke` are sequences of O(1) steps
@@ -360,22 +360,43 @@ Limits, stated so nobody assumes otherwise:
   C2-8).
 - A cell that revokes or deletes the capabilities it reaches its own CSpace through can
   leave a destruction unfinished that it can no longer name. Same remedy.
-- **What others can add to a revoke in progress is bounded, and nobody can add
-  to it for ever.** Measured in rounds of one unit of budget, what a revoke has
-  left never grows by a step of another party, with two exceptions, both
-  bounded by objects that exist when the revoke begins. (1) Until the last
-  capability to an endpoint below is removed, threads may still begin to wait
-  there, and each one waiting when the endpoint dies costs a round (§6.1.2); a
-  thread waits in one place, so this adds at most one round for each thread
-  able to reach the endpoint, and one for each such endpoint. (2) A thread
-  below may hold, as its root, a CNode made from other memory; if the other
-  holders delete their capabilities meanwhile, the thread's copy becomes the
-  last and the CNode is emptied by the revoke, at most one round for each of
-  its slots and what they hold. Once the thread has stopped being a thread
-  nothing can be added. The memory manager, which revokes on behalf of
-  others, should count both when it sets a budget. Checked by simulation on
-  every state of the several-core enumerations (`tests/joined_waiting.rs`)
-  and in `tests/roots.rs`.
+- **Nothing others do adds to a revoke in progress.** Measured in rounds of
+  one unit of budget, what a revoke has left never grows by a step of another
+  party beyond a constant. Two rules make it so (review findings C50-4 and
+  C50-5). (1) Nobody begins to wait at an endpoint whose memory is being taken
+  back: `Call` and `Recv` there return `RevokeInProgress` (§6.1.2), so the
+  number of threads to wake only falls. (2) A destruction finishes only what
+  was made from the same memory as its root, next point.
+- **A destruction finishes only what was made from the same untyped object as
+  its root; the rest is set aside.** Without this a cell could build trees of
+  CNodes from one range of memory, hang them by their last capability in a
+  CNode or a thread made from another range, and have whoever takes the
+  second range back, the memory manager, pay a step for every slot of the
+  first. So when a destruction meets, in a slot it is emptying, the zombie of
+  an object made from other memory (a CNode, an endpoint with waiters, a
+  thread that holds the last capability to its root), it does not take that
+  destruction in. It moves the zombie, in one step, to the object's own
+  **park slot**: a slot nobody can name, the first slot of a CNode (so a CNode
+  of 2^n slots has 2^n - 1 usable ones, and index 0 names no slot) or a slot
+  in the header of an endpoint or a thread. The zombie keeps its place in the
+  derivation tree, so a revoke of the memory the object was made from, or of
+  anything above it, finds it and finishes it, at its own cost. Nothing else
+  can. The same holds for an untyped capability with the owner's right found
+  in a dying CNode: what was made through it is taken back only when its
+  memory is the root's own or lies within it; otherwise the capability is
+  dropped as a copy would be, and what was made through it passes to the
+  capability it came from, where a revoke of that memory finds it. The rule
+  is the same for `Delete` and `Revoke`. "Same untyped object" and not "same
+  range above" so that every object a destruction has taken in lies under
+  every untyped object its root lies under: a revoke of memory then always
+  finds the root of any destruction that holds objects of that memory, and
+  when it returns the memory is whole. (Before, a destruction that one cell
+  began and left could hold another range's CNode where no revoke of that
+  range found it.) What this costs: a cell that deletes a tree built from
+  several untyped objects leaves the foreign parts dead and unreachable until
+  it revokes those; threads waiting at an endpoint that is set aside go on
+  waiting until its memory is revoked or their own wait is ended. Modelled in
+  `tree.rs` (`park`), tests in `tests/park.rs`.
 - CNodes that hold each other's only capabilities and are reachable from nowhere are
   not collected; they go when the untyped they were made from is revoked.
 
@@ -1362,6 +1383,13 @@ several cores, and without timeouts or priorities).
   core). Destroying a Reply object lets go of the one thread it holds, which gets
   `PeerGone`. A server that dies with a call in progress leaves the caller held
   until the Reply object goes, which it does with the server's memory.
+- **Nobody begins to wait at an endpoint whose memory is being taken back.**
+  While a revoke is in progress on the untyped object an endpoint was made
+  from, or on one above it, `Call` and `Recv` on the endpoint return
+  `RevokeInProgress`. Every thread waiting when the endpoint dies costs the
+  revoker a step, and that number may only fall once the revoke has begun
+  (review finding C50-4). A revoke of an endpoint capability's copies does not
+  destroy the endpoint and stops nobody.
 - **Destroying an endpoint costs its deleter a step per waiting thread.** When
   the last capability to an endpoint with threads waiting is removed, the
   endpoint is destroyed like a CNode (§3.3): the capability stays as a zombie,

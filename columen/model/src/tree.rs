@@ -28,6 +28,7 @@
 
 use crate::state::{
     Budget, Cap, Error, Halt, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH,
+    MAX_UNTYPED_BITS, PARK,
 };
 use crate::threads::THREAD_SLOTS;
 
@@ -395,6 +396,69 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// Whether the untyped object `id` is the memory `memory` or was
+    /// made from it, however many steps down. With no memory named (a
+    /// destruction rooted in an object made at boot) everything is.
+    fn within(&self, id: ObjId, memory: Option<ObjId>) -> Result<bool, Error> {
+        let Some(memory) = memory else {
+            return Ok(true);
+        };
+        let mut at = Some(id);
+        for _ in 0..=usize::from(MAX_UNTYPED_BITS) {
+            match at {
+                Some(a) if a == memory => return Ok(true),
+                Some(a) => at = self.obj(a)?.parent,
+                None => return Ok(false),
+            }
+        }
+        Err(Error::Internal)
+    }
+
+    /// Move the zombie in `slot` to the park slot of its own object. Its
+    /// place in the derivation tree stays, so a revoke above still
+    /// finds it and finishes the destruction; nothing else can.
+    fn park(&mut self, slot: SlotRef) -> Result<(), Error> {
+        let s = *self.slot(slot)?;
+        let cap = s.cap.ok_or(Error::Internal)?;
+        let to = SlotRef {
+            cnode: cap.obj,
+            index: PARK,
+        };
+        let o = *self.obj(cap.obj)?;
+        if !s.zombie
+            || s.first_child.is_some()
+            || s.revoking
+            || s.mapping.is_some()
+            || s.runs.is_some()
+            || !o.dying
+            || o.zombie_slot != Some(slot)
+            || o.husk.is_some()
+            || self.slot(to)?.cap.is_some()
+        {
+            return Err(Error::Internal);
+        }
+        if let Some(p) = s.prev {
+            let p = self.slot_mut(p)?;
+            if s.prev_is_parent {
+                p.first_child = Some(to);
+            } else {
+                p.next = Some(to);
+            }
+        }
+        if let Some(n) = s.next {
+            let n = self.slot_mut(n)?;
+            if s.next_is_parent {
+                n.last_child = Some(to);
+            } else {
+                n.prev = Some(to);
+            }
+        }
+        *self.slot_mut(to)? = s;
+        *self.slot_mut(slot)? = Slot::EMPTY;
+        self.obj_mut(cap.obj)?.zombie_slot = Some(to);
+        Ok(())
+    }
+
     /// One step of the destruction rooted at `root`. Returns whether the
     /// destruction is finished, in which case the root's slot is empty.
     fn destroy_step(&mut self, root: ObjId) -> Result<bool, Error> {
@@ -456,7 +520,30 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     }
                     self.obj_mut(cur)?.scan = c.scan.checked_add(1).ok_or(Error::Internal)?;
                 }
-                Some(_) if s.zombie => self.adopt(root, slot)?,
+                // A destruction finishes only what was made from the
+                // same memory as its root. Another object's unfinished
+                // destruction is set aside in that object's own park
+                // slot, for whoever takes its memory back.
+                Some(cap) if s.zombie => {
+                    if self.obj(cap.obj)?.parent == r.parent {
+                        self.adopt(root, slot)?;
+                    } else {
+                        self.park(slot)?;
+                    }
+                }
+                // And it takes back what was made through an untyped
+                // capability only for memory within its root's. For
+                // other memory the capability is dropped like a copy:
+                // what was made through it passes to the capability it
+                // came from, where a revoke of that memory finds it.
+                Some(cap)
+                    if cap.kind == Kind::Untyped
+                        && s.first_child.is_some()
+                        && !self.within(cap.obj, r.parent)? =>
+                {
+                    self.hoist_children(slot)?;
+                    self.clear_leaf(slot)?;
+                }
                 Some(_) => self.slot_step(slot, Some(root))?,
             }
             return Ok(false);

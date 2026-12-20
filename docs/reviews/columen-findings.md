@@ -1349,3 +1349,64 @@ compiler has the fix, besides the rule against large frames (C48-3).
   that used to crash now seen at the normal optimisation level, the wait
   model 33 of 34 (the one missed, w8, has been a redundant check since
   change set 48).
+
+## From the review of change set 50 (91fbca2..33ef6eb), 2026-12-20
+
+No High. C50-1 and C50-2 confirmed. Looping a caller on `Preempted` needs a
+party that does as much work as the caller each round.
+
+| Id | Severity | Finding | State |
+|---|---|---|---|
+| C50-3 | low | `Preempted` hides a definitive error for one round; the reviewer would return the caller's error with the send-aways kept | **kept as it is, my decision**: one rule for every call, "an error means nothing changed", which the random walk and the several-core explorer check for every refused call and the lockstep fuzzer can rely on; the cost is one more trap on a rare path. Reopen if a runtime needs the error at once |
+| C50-4 | medium-low | any thread in the system could join the queue of an endpoint under revoke and add a round | **fixed** in change set 51: `Call` and `Recv` on an endpoint whose memory is under revoke return `RevokeInProgress`. Narrower than the reviewer's wording on purpose: a revoke of the endpoint capability's own copies does not destroy the endpoint, so it stops nobody (a server cutting off one client must not fail the others) |
+| C50-5 | medium | a cell hangs trees of CNodes made from memory V in a CNode or thread made from lent memory U; the memory manager's revoke of U pays for V's trees | **fixed** in change set 51, below |
+| T-1 | note | name the issue in the ledger so the flag goes when it is fixed | **done**: `columen/TRUSTED.md`, "Build flags" |
+
+## Change set 51: a destruction finishes only its own memory's objects, 2026-12-20
+
+Design agreed with the reviewer before building (its points P1 to P3).
+
+- **The rule** (spec §3.3, `tree.rs` `destroy_step`, `park`, `within`): a
+  destruction takes in only objects made from the same untyped object as its
+  root. A zombie of any other object, met in a slot being emptied, is moved in
+  one step to that object's own park slot; it keeps its place in the
+  derivation tree and is finished only by a revoke above it. A foreign
+  untyped capability with the owner's right is dropped like a copy (its
+  children pass to the capability it came from). The same for `Delete` and
+  `Revoke`.
+- **P1** (park slot of a CNode cannot be a header): in the kernel it is slot 0
+  of the CNode, which no call can name; 2^n - 1 usable slots (spec §3.2,
+  §3.3, `columen_abi::PARK_INDEX`). The model keeps a separate row (index
+  `PARK`), refused by `validate`. **For `columen-core`**: refuse index 0 in
+  the lookup, and boot's root CNode must keep slot 0 free.
+- **P2**: no park slot for an untyped object; hoisting is enough, as the
+  reviewer argued (nothing more can be made without the owner's right, and
+  the region stays inside the parent's watermark until the parent's revoke).
+- **P3**: a zombie in its own object's park slot is outside the scan in the
+  model; in the kernel the scan starts at slot 1. Covered by
+  `tests/park.rs` (CNode), `tests/wait.rs` (endpoint), `tests/roots.rs`
+  (thread).
+- **Boot-made objects**: the test applies only to zombies and to untyped
+  capabilities, and a control object is neither, so none is ever foreign;
+  `check()` now says that a park slot holds nothing but the zombie of its
+  own object. Not made immortal: deleting the last capability to one frees
+  the object as before.
+- **The older gap, closed**: a destruction rooted in memory V, begun and left,
+  could take in a CNode made from U, which no revoke of U then found.
+  `memory_is_whole_again_after_its_revoke_whoever_left_a_destruction` stops
+  V's delete at every budget and revokes U.
+- **Behaviour that changed, on purpose**: a thread whose root CNode was made
+  from other memory no longer drags it into its own deletion (three steps,
+  then the CNode waits for its memory's revoke); what is left of a thread
+  whose last capability was in a CNode of other memory waits likewise; an
+  endpoint set aside keeps its waiters waiting. Five older tests rewritten
+  to say so.
+- **Tests and planted faults**: `tests/park.rs` 6, one more in
+  `tests/wait.rs`; 241 tests. Seven planted faults, all seen. Every
+  enumeration and random run passes with the rule in.
+- **Found by rerunning the older planted faults**: with parking, the fault
+  "`SetRoot` does not notice that its thread died with the old root" was no
+  longer seen: it left a root in a dead thread that is set aside, and no
+  invariant spoke of that slot. `check()` now requires a dying thread's root
+  slot to hold the last capability to its CNode, its zombie, or nothing.
+  Roots 19 of 19, joined waiting 11 of 11.

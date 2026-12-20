@@ -538,14 +538,37 @@ fn destroying_an_endpoint_costs_a_step_for_each_thread_waiting() {
                 }
                 assert!(rounds < 200);
             }
+            if way == 2 {
+                // The box was made from other memory than the endpoint.
+                // Its deleter does not pay for the endpoint's waiters:
+                // the endpoint is set aside, dead, with its queue, for
+                // whoever takes its memory back (review finding C50-5).
+                assert_eq!(waiting, expected);
+                assert_eq!(w.s.object_kind(w.ep), Some(Kind::Endpoint));
+                assert!(rounds <= 2 * CN + 4, "{rounds}");
+                let mut more = 0;
+                while w.s.revoke(root(MEMORY), 1).unwrap() == Progress::Preempted {
+                    w.s.check().unwrap();
+                    let now = w.s.waiters(w.ep);
+                    assert!(now <= waiting, "waiters grew");
+                    waiting = now;
+                    more += 1;
+                    assert!(more < 200);
+                }
+                w.s.check().unwrap();
+                assert_eq!(w.s.object_kind(w.ep), None);
+                assert!(more >= expected);
+                waiting = 0;
+            } else {
+                // At least a step for each waiter, and one to begin.
+                assert!(rounds > expected, "{way} {receiver}: {rounds}");
+            }
             assert_eq!(waiting, 0);
-            // At least a step for each waiter, and one to begin.
-            assert!(rounds > expected, "{way} {receiver}: {rounds}");
             if way == 0 {
                 assert_eq!(rounds, expected + 2);
             }
             for who in [w.a, w.c] {
-                if receiver && who == w.a && way != 1 {
+                if receiver && who == w.a && way == 0 {
                     // Served before the endpoint went: its call goes
                     // on, held by the Reply.
                     assert_eq!(w.s.held_by(w.reply), Some(who));
@@ -1256,4 +1279,24 @@ fn a_call_that_cleared_the_queue_and_then_fails_reports_its_work() {
         assert!(w.s == after);
         assert!(matches!(w.s.wait_of(c), Some(Wait::Receiving { .. })));
     }
+}
+
+/// A revoke of an endpoint capability's copies does not destroy the
+/// endpoint, so it stops nobody from waiting there: only a revoke of
+/// the endpoint's memory does (review finding C50-4).
+#[test]
+fn a_revoke_of_an_endpoint_capability_stops_no_wait() {
+    let mut w = world();
+    assert_eq!(w.s.revoke(root(EP), 1), Ok(Progress::Preempted));
+    assert_eq!(w.s.is_revoking(root(EP)), Ok(true));
+    // Whichever caller still has its capability calls and waits, and
+    // the server receives.
+    let called = [(w.a, VIA_A), (w.c, VIA_C)]
+        .into_iter()
+        .filter(|(who, via)| w.call(*who, *via, &[]) == Ok(()))
+        .count();
+    assert_eq!(called, 1);
+    assert_eq!(w.s.waiters(w.ep), 1);
+    assert_eq!(w.recv(w.b), Ok(()));
+    w.s.check().unwrap();
 }

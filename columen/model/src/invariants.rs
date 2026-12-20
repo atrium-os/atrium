@@ -4,7 +4,7 @@
 //! when an operation was preempted. Tests run it after each call; checking
 //! builds of the kernel will run the same predicates on the real state.
 
-use crate::state::{Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH};
+use crate::state::{Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH, PARK};
 use crate::threads::THREAD_SLOTS;
 use crate::wait::Wait;
 
@@ -118,24 +118,40 @@ fn size_of(o: &Obj) -> Option<u64> {
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     fn slot_at(&self, r: SlotRef) -> Option<&Slot> {
+        if r.index == PARK {
+            return self.parks.get(usize::from(r.cnode.0));
+        }
         self.slots
             .get(usize::from(r.cnode.0))
             .and_then(|row| row.get(usize::from(r.index)))
     }
 
     pub(crate) fn slot_refs(&self) -> impl Iterator<Item = (SlotRef, &Slot)> {
-        self.slots.iter().enumerate().flat_map(|(o, row)| {
-            row.iter().enumerate().map(move |(i, s)| {
-                let index = u16::try_from(i).unwrap_or(u16::MAX);
-                (
-                    SlotRef {
-                        cnode: obj_id(o),
-                        index,
-                    },
-                    s,
-                )
+        let parks = self.parks.iter().enumerate().map(|(o, s)| {
+            (
+                SlotRef {
+                    cnode: obj_id(o),
+                    index: PARK,
+                },
+                s,
+            )
+        });
+        self.slots
+            .iter()
+            .enumerate()
+            .flat_map(|(o, row)| {
+                row.iter().enumerate().map(move |(i, s)| {
+                    let index = u16::try_from(i).unwrap_or(u16::MAX);
+                    (
+                        SlotRef {
+                            cnode: obj_id(o),
+                            index,
+                        },
+                        s,
+                    )
+                })
             })
-        })
+            .chain(parks)
     }
 
     /// The parent of a slot in the derivation tree: walk back along the
@@ -241,7 +257,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 && s.first_child.is_none()
                 && s.mapping.is_none()
                 && !s.revoking;
-            if holder.and_then(|o| o.kind) != Some(Kind::CNode) && !in_thread {
+            // An object's park slot holds nothing but the zombie of that
+            // object: an unfinished destruction set aside.
+            let in_park = r.index == PARK
+                && cap.obj == r.cnode
+                && s.zombie
+                && s.first_child.is_none()
+                && s.mapping.is_none()
+                && !s.revoking;
+            if r.index == PARK && !in_park {
+                return Err(Violation::CapOutsideCNode(r));
+            }
+            if holder.and_then(|o| o.kind) != Some(Kind::CNode) && !in_thread && !in_park {
                 return Err(Violation::CapOutsideCNode(r));
             }
             let target = self
@@ -663,6 +690,22 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 .is_some_and(|s| s.cap.is_some());
             if o.sched.is_some() || o.wait.is_some() || o.revoking.is_some() || space {
                 return bad;
+            }
+            // And that slot holds what kept it from going at once: the
+            // last capability to the CNode, or its zombie. Nothing is
+            // ever put there again.
+            let root = self.slot_at(SlotRef {
+                cnode: id,
+                index: 1,
+            });
+            if let Some(cap) = root.filter(|s| !s.zombie).and_then(|s| s.cap) {
+                let last = self
+                    .objs
+                    .get(usize::from(cap.obj.0))
+                    .is_some_and(|c| c.caps == 1);
+                if !last {
+                    return bad;
+                }
             }
         }
         // Waiting: only a started thread with capabilities to it waits,

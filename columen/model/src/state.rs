@@ -45,6 +45,10 @@ pub const MAX_RETYPE: usize = 8;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ObjId(pub u16);
 
+/// The index that names an object's park slot. Larger than any CNode,
+/// so no address a caller can give reaches it.
+pub(crate) const PARK: u16 = u16::MAX;
+
 /// A capability slot: a CNode and an index into it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct SlotRef {
@@ -581,6 +585,14 @@ impl Slot {
 pub struct State<const OBJS: usize, const CN: usize> {
     pub(crate) objs: [Obj; OBJS],
     pub(crate) slots: [[Slot; CN]; OBJS],
+    /// One hidden slot for each object, its park slot, named by the
+    /// index [`PARK`]. No address reaches it. It holds only the zombie
+    /// of its own object, put there when a destruction from other
+    /// memory would otherwise have had to finish this one (review
+    /// finding C50-5). In the kernel it is the first slot of a CNode,
+    /// which nobody can name, and a slot in the header of an endpoint
+    /// or a thread.
+    pub(crate) parks: [Slot; OBJS],
     /// Ghost clock for `Slot::born` and `Slot::mark`.
     pub(crate) clock: u64,
 }
@@ -620,6 +632,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let mut s = State {
             objs: [Obj::FREE; OBJS],
             slots: [[Slot::EMPTY; CN]; OBJS],
+            parks: [Slot::EMPTY; OBJS],
             clock: 1,
         };
         *s.obj_mut(Self::ROOT_CNODE)? = Obj {
@@ -816,6 +829,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     pub(crate) fn slot(&self, r: SlotRef) -> Result<&Slot, Error> {
+        if r.index == PARK {
+            return self
+                .parks
+                .get(usize::from(r.cnode.0))
+                .ok_or(Error::Internal);
+        }
         self.slots
             .get(usize::from(r.cnode.0))
             .and_then(|row| row.get(usize::from(r.index)))
@@ -823,6 +842,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     pub(crate) fn slot_mut(&mut self, r: SlotRef) -> Result<&mut Slot, Error> {
+        if r.index == PARK {
+            return self
+                .parks
+                .get_mut(usize::from(r.cnode.0))
+                .ok_or(Error::Internal);
+        }
         self.slots
             .get_mut(usize::from(r.cnode.0))
             .and_then(|row| row.get_mut(usize::from(r.index)))
@@ -1066,6 +1091,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     #[must_use]
     pub fn held_cap(&self, r: SlotRef) -> Option<Cap> {
         self.slot(r).ok().and_then(|s| s.cap)
+    }
+
+    /// Whether what is left of the object has been set aside in its own
+    /// park slot: its destruction waits for a revoke of the memory it
+    /// was made from. For checkers.
+    #[must_use]
+    pub fn is_set_aside(&self, id: ObjId) -> bool {
+        self.obj(id)
+            .is_ok_and(|o| o.dying && o.zombie_slot.is_some_and(|z| z.index == PARK))
     }
 
     /// How many capabilities name the object. For checkers.

@@ -416,12 +416,19 @@ fn a_thread_that_holds_the_last_capability_to_its_root_is_destroyed_in_steps() {
             Err(Error::EmptySlot)
         );
 
+        // The CNode was made from other memory than the thread, so the
+        // thread's deleter does not empty it: it is set aside for
+        // whoever takes that memory back (review finding C50-5).
         let rounds = until_done(&mut w, |s| s.delete(root(A), 1));
-        // One step for each slot of the CNode and a few around them.
-        assert!(rounds <= 2 * CN + 8, "{rounds}");
+        assert!(rounds <= 4, "{rounds}");
         assert_eq!(w.s.object_kind(w.a), None);
-        assert_eq!(w.s.object_kind(w.x), None);
+        assert_eq!(w.s.object_kind(w.x), Some(Kind::CNode));
         assert_eq!(w.s.cap(root(A)), Ok(None));
+        assert!(!w.s.is_quiescent());
+        let rounds = until_done(&mut w, |s| s.revoke(root(MEMORY), 1));
+        // One step for each slot of the CNode and a few around them.
+        assert!(rounds > CN && rounds <= 2 * CN + 12, "{rounds}");
+        assert_eq!(w.s.object_kind(w.x), None);
         assert!(w.s.is_quiescent());
     }
 
@@ -526,9 +533,15 @@ fn a_thread_whose_last_capability_is_in_the_root_it_gives_up_goes_with_it() {
         Ok(Progress::Done)
     );
     w.s.check().unwrap();
-    assert_eq!(w.s.object_kind(w.a), None);
+    // The CNode is gone. What is left of the thread, which was made
+    // from other memory, is set aside: no thread any more, and nothing
+    // names it until that memory is taken back.
     assert_eq!(w.s.object_kind(w.x), None);
-    assert!(w.s.is_quiescent());
+    assert_eq!(w.s.object_kind(w.a), Some(Kind::Thread));
+    assert!(!w.s.can_run(w.a) && w.s.thread_root(w.a).is_none());
+    assert!(!w.s.is_quiescent());
+    until_done(&mut w, |s| s.revoke(U, 1));
+    assert_eq!(w.s.object_kind(w.a), None);
 
     let mut w = start();
     assert_eq!(
@@ -545,14 +558,18 @@ fn a_thread_whose_last_capability_is_in_the_root_it_gives_up_goes_with_it() {
     );
     until_done(&mut w, |s| s.revoke(root(MEMORY), 1));
     assert_eq!(w.s.object_kind(w.x), None);
-    assert!(w.s.is_quiescent());
+    assert_eq!(w.s.object_kind(w.a), Some(Kind::Thread));
+    assert!(!w.s.can_run(w.a));
+    until_done(&mut w, |s| s.revoke(U, 1));
+    assert_eq!(w.s.object_kind(w.a), None);
 }
 
 /// A CNode that is destroyed with the last capability to such a thread
-/// in it takes the thread, and the thread's root CNode, into its own
-/// destruction: the one deleter pays for all three.
+/// in it takes the thread into its own destruction, both being made
+/// from the same memory. The thread's root CNode, made from other
+/// memory, is set aside for whoever takes that memory back.
 #[test]
-fn a_thread_found_in_a_dying_cnode_joins_its_destruction() {
+fn a_thread_found_in_a_dying_cnode_joins_its_destruction_and_its_root_is_set_aside() {
     let mut w = world();
     w.s.retype(U, Kind::CNode, 0, &[root(FREE[0])]).unwrap();
     let y = obj(&w.s, root(FREE[0]));
@@ -561,12 +578,18 @@ fn a_thread_found_in_a_dying_cnode_joins_its_destruction() {
     w.call().unwrap();
     w.s.check().unwrap();
 
+    // The thread is made from the same memory as the CNode and goes
+    // with it. The thread's root is not, and is set aside.
     let rounds = until_done(&mut w, |s| s.delete(root(FREE[0]), 1));
-    assert!(rounds <= 4 * CN + 16, "{rounds}");
-    for gone in [w.a, w.x, y] {
+    assert!(rounds <= 2 * CN + 8, "{rounds}");
+    for gone in [w.a, y] {
         assert_eq!(w.s.object_kind(gone), None);
     }
+    assert_eq!(w.s.object_kind(w.x), Some(Kind::CNode));
     assert_eq!(w.s.waiters(w.ep), 0);
+    assert!(!w.s.is_quiescent());
+    until_done(&mut w, |s| s.revoke(root(MEMORY), 1));
+    assert_eq!(w.s.object_kind(w.x), None);
     assert!(w.s.is_quiescent());
 
     // The thread's own capability inside its root CNode, the CNode's
@@ -589,8 +612,12 @@ fn a_thread_found_in_a_dying_cnode_joins_its_destruction() {
     let mut w2 = W { s: pair, ..w };
     until_done(&mut w2, |s| s.revoke(root(MEMORY), 1));
     assert_eq!(w2.s.object_kind(w2.x), None);
+    // The thread was made from other memory: what is left of it is set
+    // aside until that is taken back.
+    assert_eq!(w2.s.object_kind(w2.a), Some(Kind::Thread));
+    assert!(!w2.s.can_run(w2.a) && !w2.s.is_quiescent());
+    until_done(&mut w2, |s| s.revoke(U, 1));
     assert_eq!(w2.s.object_kind(w2.a), None);
-    assert!(w2.s.is_quiescent());
 }
 
 /// Every operation here against every other, in a long random order,
@@ -718,60 +745,56 @@ fn left_to_do(s: &S, through: SlotRef) -> usize {
 /// each bounded, and neither possible once the object in question has
 /// begun to be destroyed.
 ///
-/// A thread may begin to wait at an endpoint whose capabilities are
-/// being revoked, until the last of them goes: waking it then is one
-/// step. So the bound of such a revoke is what was below when it began,
-/// one step for each thread that can wait there, and one for each such
-/// endpoint.
+/// Nobody begins to wait at an endpoint whose memory is being taken
+/// back (review finding C50-4): a thread waiting there when it dies
+/// costs the revoke a step, so the number may only fall.
 #[test]
-fn a_thread_that_joins_the_queue_costs_a_revoke_one_step() {
+fn nobody_joins_the_queue_of_an_endpoint_whose_memory_is_revoked() {
     let mut w = world();
     assert_eq!(w.s.revoke(root(MEMORY), 1), Ok(Progress::Preempted));
     w.s.check().unwrap();
-    let before = left_to_do(&w.s, root(MEMORY));
-    // Whichever thread still has its endpoint capability calls.
-    let joined = w.call() == Ok(Progress::Done) || {
-        let b = w.b;
-        w.s.call_at(b, own(EP), &[], &[], Accept::ANY, BIG) == Ok(Progress::Done)
-    };
-    assert!(joined);
-    assert_eq!(w.s.waiters(w.ep), 1);
-    w.s.check().unwrap();
-    // One step to wake it, and one because the endpoint now goes in
-    // steps at all.
-    assert_eq!(left_to_do(&w.s, root(MEMORY)), before + 2);
-    // Round by round it only falls, and the waiter is woken.
-    let mut last = before + 2;
-    while w.s.revoke(root(MEMORY), 1) == Ok(Progress::Preempted) {
+    let mut last = left_to_do(&w.s, root(MEMORY));
+    let mut for_the_revoke = 0;
+    loop {
+        // Whoever still has an endpoint capability is refused, calling
+        // or receiving, and nothing changes.
+        if w.s.object_kind(w.ep) == Some(Kind::Endpoint) {
+            let (a, b) = (w.a, w.b);
+            for (t, via) in [(a, own(VIA)), (b, own(EP))] {
+                let mut x = w.s.clone();
+                let r = x.call_at(t, via, &[], &[], Accept::ANY, BIG);
+                assert!(r.is_err(), "{r:?}");
+                assert!(x == w.s);
+                for_the_revoke += usize::from(r == Err(Error::RevokeInProgress));
+                let r = x.recv_at(t, via, own(REPLY), &[], Accept::ANY, BIG);
+                assert!(r.is_err(), "{r:?}");
+                assert!(x == w.s);
+            }
+        }
+        if w.s.revoke(root(MEMORY), 1) != Ok(Progress::Preempted) {
+            break;
+        }
         w.s.check().unwrap();
         let now = left_to_do(&w.s, root(MEMORY));
         assert!(now < last, "{last} -> {now}");
         last = now;
-        // Once the endpoint is being destroyed nobody joins.
-        if w.s.object_kind(w.ep) == Some(Kind::Endpoint) && w.s.caps_to(w.ep) == 1 {
-            let (a, b) = (w.a, w.b);
-            let late = [(a, own(VIA)), (b, own(EP))].map(|(t, via)| {
-                w.s.clone()
-                    .call_at(t, via, &[], &[], Accept::ANY, BIG)
-                    .is_ok_and(|_| true)
-            });
-            let grew = late.iter().any(|joined| *joined);
-            assert!(!grew || left_to_do(&w.s, root(MEMORY)) <= last + 1);
-        }
     }
-    assert_eq!(w.s.waiters(w.ep), 0);
     assert_eq!(w.s.object_kind(w.ep), None);
     w.s.check().unwrap();
+    // The refusal was the one for a revoke while the caller could
+    // otherwise have called.
+    assert!(for_the_revoke > 0);
 }
 
 /// A thread made from the memory being revoked may hold the last
 /// capability to a root CNode made from other memory, or come to hold
 /// it when the CNode's other holder deletes its own. Destroying that
-/// CNode is then part of the revoke: whoever takes a thread back pays
-/// for the root CNode nobody else kept. The bound is the CNode and what
-/// is in it, and nothing is added once the thread has stopped.
+/// CNode is not part of the revoke (review finding C50-5): a cell could
+/// otherwise have the memory manager pay for trees of CNodes built from
+/// memory it is not taking back. The CNode is set aside in a constant
+/// number of steps.
 #[test]
-fn a_root_cnode_from_other_memory_is_paid_for_by_whoever_revokes_the_thread() {
+fn a_root_cnode_from_other_memory_is_not_paid_for_by_whoever_revokes_the_thread() {
     let mut w = world();
     w.s.retype(root(MEMORY), Kind::Thread, 0, &[root(FREE[0])])
         .unwrap();
@@ -790,10 +813,9 @@ fn a_root_cnode_from_other_memory_is_paid_for_by_whoever_revokes_the_thread() {
     w.s.check().unwrap();
     assert_eq!(w.s.thread_root(t), Some(c));
     let after = left_to_do(&w.s, root(MEMORY));
-    assert!(
-        after > before && after <= before + CN + 6,
-        "{before} -> {after}"
-    );
+    // The CNode is not the revoke's to empty: setting it aside is three
+    // steps, whatever is in it (review finding C50-5).
+    assert!(after > before && after <= before + 3, "{before} -> {after}");
     let mut last = after;
     while w.s.revoke(root(MEMORY), 1) == Ok(Progress::Preempted) {
         w.s.check().unwrap();
@@ -802,6 +824,8 @@ fn a_root_cnode_from_other_memory_is_paid_for_by_whoever_revokes_the_thread() {
         last = now;
     }
     assert_eq!(w.s.object_kind(t), None);
-    assert_eq!(w.s.object_kind(c), None);
-    assert!(w.s.is_quiescent());
+    // It waits, unusable, for a revoke of the memory it was made from.
+    assert_eq!(w.s.object_kind(c), Some(Kind::CNode));
+    assert!(!w.s.is_quiescent());
+    w.s.check().unwrap();
 }
