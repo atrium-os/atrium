@@ -19,9 +19,10 @@ pub const MAX_FRAME_BITS: u8 = 21;
 /// (four on x86-64 and arm64 with 48-bit addresses). A per-architecture
 /// constant, like the frame sizes.
 pub const MAX_TABLE_LEVELS: u8 = 4;
-/// The most tables above a table: one fewer than the levels.
+/// The most tables above a table: one fewer than the levels. The two
+/// are changed together (review finding C52-2).
 pub(crate) const ABOVE: usize = 3;
-const _: () = assert!(ABOVE == 3 && MAX_TABLE_LEVELS == 4);
+const _: () = assert!(ABOVE + 1 == 4 && MAX_TABLE_LEVELS == 4);
 /// Size of an AddressSpace object (its root table), as a power of two.
 pub const ADDRESS_SPACE_BITS: u8 = 12;
 /// Size of a PageTable object, as a power of two: one page.

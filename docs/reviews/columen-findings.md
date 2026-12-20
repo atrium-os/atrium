@@ -1473,3 +1473,44 @@ random run. Write-combining is not in version 0.
   kept has joined the record, which then names it). Kept as written.
 - **Not covered**: the fourth level among cores (the joined worlds have fourteen
   objects); indexes and sizes; three levels in the random run.
+
+## From the review of change set 52 (8b2234b..3f433d3), 2026-12-20
+
+C38-2 and C30-3 closed, no High. C52-1 agreed as a stated rule: the removing
+record names the space through the walk, `tells_of` looks at every table above,
+and a lower table with entries goes in nowhere (`NotEmpty`, or `Busy` while cut
+loose); the frame stays counted until its own capability unmaps it, which is
+the careful side. The three planted faults not seen are implied: `detach`
+clears the record of a table's place at its last capability, and a cut-loose
+table whose nearest table is alive is refused as `AlreadyMapped` before `Busy`
+is asked.
+
+| Id | Severity | Finding | State |
+|---|---|---|---|
+| C52-2 | low | tie the two level constants together; say that four levels means LA57 and 52-bit addresses are off | **done**: one assertion over both constants, §3.6 names the constant as the architecture port's |
+| C37-2, C19-4 | spec | may stay spec text if the kernel's gate has named tests with addresses | **on the gate list** below |
+
+## The gate list for `columen-core`, in one place (2026-12-20)
+
+Collected from the reviews; each is a check of the gate or a named test, and
+the crate does not pass review without it.
+
+1. Stack: no frame larger than a fixed bound and no copy of the kernel state;
+   a kernel stack is about 16 KB a core (C48-3).
+2. No per-core cache of a thread's root CNode; it is read from the thread
+   under the lock (review of change set 49).
+3. Index 0 of every CNode is refused on every path that takes an index, and
+   the lockstep fuzzer maps model index n to kernel index n + 1 (C51-1).
+4. A send validates everything, then commits without a failure path (review
+   of change set 42).
+5. No `alloc`, no `static mut`, no global arena, no pool that grows (C18-4).
+6. x86-64 builds carry `-C llvm-args=-enable-shrink-wrap=false` until
+   rust-lang/rust#165204 is fixed (T-1).
+7. Tests with addresses, by name: a 4 KiB frame at a 2 MiB-level entry is
+   refused; a large page where a table is, and `MapTable` where a large page
+   is, are refused; nothing covers the trap page (C37-2, C19-4, C19-3).
+8. Every `unsafe` block is in the ledger (`columen/TRUSTED.md`); the first
+   change set with any goes to the reviewer before more is built on it.
+9. Each CNode keeps a count of occupied slots (review of change set 35); an
+   address space identifier is freed only when its space is let go (C29).
+

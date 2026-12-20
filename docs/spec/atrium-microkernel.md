@@ -677,7 +677,9 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
   record counts only while the table above still has a capability; once it has
   none, the lower table is installed nowhere by that fact alone (review finding
   C37-3). Since change set 52 a table goes in at any level down to the fourth
-  (`MAX_TABLE_LEVELS`, the depth of a 48-bit address space; `map_table_under`
+  (`MAX_TABLE_LEVELS`, the depth of a 48-bit address space and a constant of the
+  architecture port: version 1 runs with five-level paging (LA57) off on x86-64
+  and with 48-bit virtual addresses on arm64, not 52; `map_table_under`
   names the table the address falls in, and one more level is `BadArgument`). The
   rules look only at what is above and below a table, and where they ask "can a
   walk reach this table" they follow the records upward to the address space or
