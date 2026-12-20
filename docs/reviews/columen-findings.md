@@ -861,3 +861,15 @@ object table (in the kernel: the 512 entries of the dying table). Not in
 For the joined model (next): a core remembers a pointer per level; a record that
 takes a top table out names every table below it, each held until answered; a
 lower table cut loose goes in nowhere (`MapTable` reads `Busy`) until then.
+
+## From the review of change set 37 (b2d1fe1..528f847), 2026-12-20
+
+Report by message, code and §3.6 read, no probe. No High. The eighth planted fault
+is unreachable in the capability model; keep it for the joined model, where a
+destroyed space that is held keeps its identity until it is let go.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C37-1 | low | the holder of a top table gets `NotEmpty` when someone else holds a table in it | **documented** (§3.6): delete and make anew |
+| C37-2 | med, spec | with no index, `map_at(None)` puts a 4 KiB frame in the top table; in hardware that entry would be a 2 MiB leaf. §3.6 never stated the refusal | **stated** (§3.6): frame size must equal the entry size of the level. To model with C19-4 when the model has sizes at levels |
+| C37-3 | med, plan | walk caches keep pointers to lower tables by address, so a lower table cut loose stays reachable until the record of the removal above is answered; holding every table below eagerly costs 512 per level | **taken into the plan**: hold lazily. Removing or deleting a lower table while the removal of a table above it, or of its space, is unanswered joins that one record: the table is held, the call is never `Busy`. Install of such a table reads `Busy` until answered |

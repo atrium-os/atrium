@@ -522,6 +522,16 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
     are refused. Its mapping can be lost like any other, by deleting the frame's
     capability or a table above it; the address space then has no place to trap
     from and every trap from it is a fault, which harms only itself.
+  - **A frame is mapped only where an entry is its size.** A 4 KiB frame goes into
+    the lowest level and a 2 MiB frame one level up; `Map` of a frame at a level
+    whose entries cover more or less than the frame is refused (`BadArgument`).
+    Otherwise a 4 KiB frame entered one level up would be a 2 MiB translation and
+    expose the memory that follows it (review finding C37-2; spec text only, the
+    model has no sizes at levels).
+  - **A table someone else holds can keep the one above it from coming out.** The
+    holder of the upper table then gets `NotEmpty` from `PageTable.Unmap` and has
+    no capability to empty it; the remedy is to delete the upper table and make a
+    new one (review finding C37-1).
   - **A large page and a table cannot share a place.** `Map` of a 2 MiB frame where
     a table is installed, and `MapTable` where a 2 MiB mapping is, return
     `AlreadyMapped` (review finding C19-4). A table's level is fixed when it is
