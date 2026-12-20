@@ -1,0 +1,48 @@
+vgapci0@pci0:0:5:0:	class=0x030000 rev=0xc2 hdr=0x00 vendor=0x1002 device=0x13c0 subvendor=0x1462 subdevice=0x7e86
+    vendor     = 'Advanced Micro Devices, Inc. [AMD/ATI]'
+    device     = 'Granite Ridge [Radeon Graphics]'
+    class      = display
+    subclass   = VGA
+    bar   [10] = type Prefetchable Memory, range 64, base 0x200000000000, size 268435456, enabled
+    bar   [18] = type Prefetchable Memory, range 64, base 0x200010000000, size 2097152, enabled
+    bar   [20] = type I/O Port, range 32, base 0xc000, size 256, enabled
+    bar   [24] = type Memory, range 32, base 0xc0000000, size 524288, enabled
+
+BAR5 mapped 524288 bytes
+RCC_CONFIG_MEMSIZE = 0x800 (2048 MiB VRAM)
+saved 10240 bytes to /root/disc.bin
+discovery binary v1.1, ip table v4, 1 die(s)
+  table 0: offset 0x3c size 0x2e0
+  table 1: offset 0x31c size 0x64
+  table 2: offset 0x380 size 0x88
+  die 0 hw  14 ?           inst 0 v6.0.0 var 0x00 bases [0x480000, 0x2403800]
+  die 0 hw  35 ATHUB       inst 0 v2.4.1 var 0x00 bases [0xc00, 0x13300, 0x2408c00]
+  die 0 hw   6 CLKA        inst 0 v13.0.4 var 0x00 bases [0x16c00, 0x2401800]
+  die 0 hw   6 CLKA        inst 1 v13.0.4 var 0x00 bases [0x16e00, 0x2401c00]
+  die 0 hw   6 CLKA        inst 2 v13.0.4 var 0x00 bases [0x17000, 0x2402000]
+  die 0 hw   6 CLKA        inst 3 v13.0.4 var 0x00 bases [0x17200, 0x2402400]
+  die 0 hw   6 CLKA        inst 4 v13.0.4 var 0x00 bases [0x1b000, 0x242d800]
+  die 0 hw   6 CLKA        inst 5 v13.0.4 var 0x00 bases [0x1b200, 0x242dc00]
+  die 0 hw  45 ?           inst 0 v2.0.1 var 0x00 bases [0x1e0, 0x260, 0x280, 0x240b400, 0x2413c00, 0x2416000]
+  die 0 hw 271 DMU(DCN)    inst 0 v3.1.5 var 0x00 bases [0x12, 0xc0, 0x34c0, 0x9000, 0x2403c00]
+  die 0 hw  46 DF          inst 0 v4.0.1 var 0x00 bases [0x7000, 0xc00000, 0x240b800, 0x7c00000, 0x12400000]
+  die 0 hw  48 ?           inst 0 v7.1.0 var 0x00 bases [0x2c0, 0xb40000, 0x240c000, 0x11000000]
+  die 0 hw   5 FUSE        inst 0 v13.0.4 var 0x00 bases [0x17400, 0x2401400]
+  die 0 hw  11 GC          inst 0 v10.3.6 var 0x00 bases [0x1260, 0xa000, 0x2402c00]
+  die 0 hw  41 HDP         inst 0 v5.2.0 var 0x00 bases [0xf20, 0x240a400]
+  die 0 hw  24 ?           inst 0 v7.0.1 var 0x00 bases [0x10000, 0x2406000, 0x4ec0000]
+  die 0 hw  34 MMHUB       inst 0 v2.4.1 var 0x00 bases [0x13200, 0x1a000, 0x2408800]
+  die 0 hw 255 MP0(PSP)    inst 0 v13.0.5 var 0x00 bases [0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00]
+  die 0 hw   1 MP1(SMU)    inst 0 v13.0.5 var 0x00 bases [0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00]
+  die 0 hw   2 ?           inst 0 v13.0.5 var 0x00 bases [0x16000, 0xdc0000, 0xe00000, 0xe40000, 0x243fc00]
+  die 0 hw 108 NBIF        inst 0 v7.3.0 var 0x00 bases [0x0, 0x14, 0xd20, 0x10400, 0x241b000, 0x4040000]
+  die 0 hw  40 OSSSYS(IH)  inst 0 v5.2.1 var 0x00 bases [0x10a0, 0x240a000]
+  die 0 hw  70 PCIE        inst 0 v6.0.0 var 0x00 bases [0x0, 0x14, 0xd20, 0x10400, 0x241b000, 0x4040000]
+  die 0 hw  70 PCIE        inst 1 v6.0.0 var 0x00 bases [0x0, 0x14, 0xd20, 0x10400, 0x241b000, 0x4040000]
+  die 0 hw  42 SDMA0       inst 0 v5.2.6 var 0x00 bases [0x1260, 0xa000, 0x2402c00]
+  die 0 hw   4 SMUIO       inst 0 v13.0.10 var 0x00 bases [0x16800, 0x16a00, 0x1cc00, 0x440000, 0x2401000, 0x242d400]
+  die 0 hw   3 THM         inst 0 v13.0.4 var 0x00 bases [0x16600, 0x2400c00]
+  die 0 hw 150 UMC         inst 0 v9.5.0 var 0x00 bases [0x14000, 0x2425800]
+  die 0 hw 150 UMC         inst 1 v9.5.0 var 0x00 bases [0x54000, 0x2425c00]
+  die 0 hw  12 VCN         inst 0 v3.1.2 var 0x00 bases [0x7800, 0x7e00, 0x2403000]
+rc=0

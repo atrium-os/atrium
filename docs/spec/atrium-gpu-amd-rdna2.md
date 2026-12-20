@@ -67,3 +67,37 @@ Graphics (gfx10.3 NGG) and Vulkan come after stage 8 and get their own plan.
   beyond the passed-through function (APU PSP is shared with the CPU).
 - Which parts of the RDNA4 module's BO/VM layer are generation-neutral enough
   to share as leaf code under design §3.3's rule.
+
+## 5. As built
+
+### Stage 0 on girivs-ubuntu, 2026-12-20
+
+The iGPU is bound to `vfio-pci` at boot (`vfio-pci.ids=1002:13c0`, vfio
+modules in the initramfs, `softdep amdgpu pre: vfio-pci`). The user owns
+`/dev/vfio/32` through a udev rule and has an unlimited memlock limit, so
+Vaahana runs unprivileged; no sudo per run.
+
+A stock FreeBSD 16.0-CURRENT amd64 guest (snapshot 20261214) under
+`vaahana x86-sys --accel kvm --vfio 0000:7c:00.0` saw the function as
+`vgapci0@pci0:0:5:0`, `1002:13c0` rev `c2`, subsystem `1462:7e86`. BAR0
+(VRAM aperture) is 256 MiB in the guest against 2 GiB on the host (no
+resizable BAR through Vaahana), BAR2 doorbells 2 MiB, BAR5 registers
+512 KiB. `atrium-gpu-probe pci 0:0:5:0 --vram-top` read
+`RCC_CONFIG_MEMSIZE` = 2048 MiB and the IP discovery table (v1.1, ip table
+v4, one die). Every version matched §1: GC 10.3.6, PSP/SMU 13.0.5,
+SDMA0 5.2.6, DCN 3.1.5, IH (OSSSYS) 5.2.1, MMHUB/ATHUB 2.4.1, HDP 5.2.0,
+NBIF 7.3.0, VCN 3.1.2, SMUIO 13.0.10, UMC 9.5.0 ×2, DF 4.0.1.
+Logs: [docs/igpu-runs/igpu-20261220T180318Z](../igpu-runs/igpu-20261220T180318Z/).
+
+Read-only status: the platform PSP's SOS is alive before any driver
+(`C2PMSG_81` = `0x002ce330`, ring mailbox `C2PMSG_64` = `0x80000000`,
+bootloader mailbox `0xffffffff`). The probe's SMU and GC register maps are
+RDNA4's, so its MP1 mailbox offsets fall outside BAR5 and GC/MMHUB 10.x are
+not read: the APU SMU mailbox (13.0.5) and the gfx10 register maps are
+stage 1–2 work.
+
+Firmware headers, parsed on the host by the kmod's own `fw.rs`:
+`gc_10_3_6_{me,pfp,mec}`, `sdma_5_2_6` and `psp_13_0_5_toc` use v1.0
+headers that the RDNA4 parsers refuse; `gc_10_3_6_rlc` is v2.2;
+`psp_13_0_5_ta` is v2.0 with three binaries and no SOS image. Stage 1
+starts with v1.0 header support.
