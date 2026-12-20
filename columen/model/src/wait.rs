@@ -17,7 +17,15 @@
 //!   like every other authority (review finding C44-1, and C7-1 and
 //!   C39-2 before it), and one broken receiver does not stall the
 //!   endpoint for every caller (C44-2). Only what is wrong on the
-//!   caller's side fails the call.
+//!   caller's side fails the call. Its capability to the Reply object
+//!   is judged with the rest: a receiver that can no longer answer is
+//!   handed no call (C45-1).
+//! - **A wait keeps names, not slots.** What a waiting thread named, to
+//!   send or to receive into, is an address from its root CNode, and is
+//!   followed again when the transfer is made, with what moving,
+//!   copying or placing needs on the way. A CNode capability taken from
+//!   the thread while it waited takes with it what the thread could
+//!   reach through it (C45-2).
 //! - **Sending the unservable away is paid for and preemptible.** Each
 //!   waiter a call, send or receive takes out of the queue costs one
 //!   unit of its budget; when that runs out the call returns
@@ -43,6 +51,33 @@
 
 use crate::ipc::{Accept, Give, Items, Slots, MAX_MESSAGE_CAPS};
 use crate::state::{Error, Kind, ObjId, Progress, Rights, SlotRef, State};
+use crate::{Reach, SlotAddr};
+
+/// A slot as a thread names it: an address from its root CNode (kernel
+/// spec §4.2). A wait keeps the names, not the slots they led to, and
+/// follows them again when the wait ends in a transfer.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Named {
+    /// The root CNode the address starts from.
+    pub root: ObjId,
+    /// The address.
+    pub addr: SlotAddr,
+}
+
+impl From<SlotRef> for Named {
+    fn from(slot: SlotRef) -> Named {
+        Named {
+            root: slot.cnode,
+            addr: SlotAddr {
+                via: None,
+                index: slot.index,
+            },
+        }
+    }
+}
+
+pub(crate) type NamedItems = [Option<(Named, Give)>; MAX_MESSAGE_CAPS];
+pub(crate) type NamedSlots = [Option<Named>; MAX_MESSAGE_CAPS];
 
 /// What a thread is blocked in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -54,11 +89,11 @@ pub enum Wait {
         /// Its place in the queue: earlier is served first.
         since: u64,
         /// The caller's endpoint capability.
-        via: SlotRef,
+        via: Named,
         /// The capabilities offered, still in the caller's slots.
-        items: Items,
+        items: NamedItems,
         /// Where the caller takes capabilities that come with the answer.
-        into: Slots,
+        into: NamedSlots,
         /// What it accepts of them.
         accept: Accept,
     },
@@ -69,11 +104,13 @@ pub enum Wait {
         /// Its place among the receivers.
         since: u64,
         /// The receiver's endpoint capability.
-        at: SlotRef,
+        at: Named,
+        /// Its capability to the Reply object.
+        by: Named,
         /// The Reply object that will hold the caller.
         reply: (ObjId, u64),
         /// Where the receiver takes capabilities.
-        into: Slots,
+        into: NamedSlots,
         /// What it accepts.
         accept: Accept,
     },
@@ -82,7 +119,7 @@ pub enum Wait {
         /// The Reply object.
         reply: (ObjId, u64),
         /// As in `Calling`.
-        into: Slots,
+        into: NamedSlots,
         /// As in `Calling`.
         accept: Accept,
     },
@@ -224,10 +261,76 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(cap.badge)
     }
 
-    /// Whether a receiver can be handed a message now: its capability
-    /// still names the endpoint with the read right, and each slot it
-    /// named is empty and can be placed into.
-    fn receiver_fit(&self, at: SlotRef, endpoint: ObjId, into: &Slots) -> Result<(), Error> {
+    /// The slots a thread named to receive into, found again now: each
+    /// reached with what placing a capability needs, empty, free of a
+    /// revoke, and named once.
+    fn receiving_slots(&self, into: &NamedSlots) -> Result<Slots, Error> {
+        let mut slots: Slots = [None; MAX_MESSAGE_CAPS];
+        for (place, named) in slots.iter_mut().zip(into) {
+            let Some(named) = named else { continue };
+            let slot = self.resolve(named.root, named.addr, Reach::Place)?;
+            self.validate(slot)?;
+            *place = Some(slot);
+        }
+        for (i, a) in slots.iter().enumerate() {
+            if a.is_some() && slots.iter().skip(i.saturating_add(1)).any(|b| b == a) {
+                return Err(Error::BadArgument);
+            }
+        }
+        for slot in slots.iter().flatten() {
+            if self.slot(*slot)?.cap.is_some() {
+                return Err(Error::OccupiedSlot);
+            }
+            if self.blocked(slot.cnode)? {
+                return Err(Error::RevokeInProgress);
+            }
+        }
+        Ok(slots)
+    }
+
+    /// The caller's side of a meeting, found again now: its endpoint
+    /// capability, and each capability it offers reached with what
+    /// moving or copying it needs. Returns the badge and the slots.
+    fn caller_fit(
+        &self,
+        via: Named,
+        endpoint: ObjId,
+        items: &NamedItems,
+    ) -> Result<(u64, Items), Error> {
+        let via = self.resolve(via.root, via.addr, Reach::Use)?;
+        let carries = items.iter().any(Option::is_some);
+        let badge = self.sender(via, endpoint, carries)?;
+        let mut given: Items = [None; MAX_MESSAGE_CAPS];
+        for (place, item) in given.iter_mut().zip(items) {
+            let Some((named, give)) = item else { continue };
+            let slot = match give {
+                Give::Move => self.resolve_removal(
+                    named.root,
+                    named.addr,
+                    Reach::Take,
+                    Reach::Take.needs().union(Reach::Own.needs()),
+                )?,
+                Give::Copy(_) => self.resolve(named.root, named.addr, Reach::Use)?,
+            };
+            *place = Some((slot, *give));
+        }
+        Ok((badge, given))
+    }
+
+    /// Whether a receiver can be handed a message now: its endpoint
+    /// capability still names the endpoint with the read right, its
+    /// Reply capability still names its Reply object with the write
+    /// right, and the slots it named can be received into. Returns
+    /// those slots.
+    fn receiver_fit(
+        &self,
+        at: Named,
+        by: Named,
+        reply: ObjId,
+        endpoint: ObjId,
+        into: &NamedSlots,
+    ) -> Result<Slots, Error> {
+        let at = self.resolve(at.root, at.addr, Reach::Use)?;
         let cap = self.cap(at)?.ok_or(Error::EmptySlot)?;
         if cap.kind != Kind::Endpoint {
             return Err(Error::WrongKind);
@@ -238,37 +341,39 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !cap.rights.contains(Rights::READ) {
             return Err(Error::NoRights);
         }
-        for slot in into.iter().flatten() {
-            self.validate(*slot)?;
-            if self.slot(*slot)?.cap.is_some() {
-                return Err(Error::OccupiedSlot);
-            }
-            if self.blocked(slot.cnode)? {
-                return Err(Error::RevokeInProgress);
-            }
+        let by = self.resolve(by.root, by.addr, Reach::Use)?;
+        if self.written(by, Kind::Reply)?.obj != reply {
+            return Err(Error::BadArgument);
         }
-        Ok(())
+        self.receiving_slots(into)
     }
 
     /// The receiver that has waited longest at the endpoint and can
-    /// still be served. Those before it that cannot are taken out of
-    /// the queue with their error, a unit of budget each; `Err(None)`
-    /// when the budget ran out first.
+    /// still be served, with the slots it receives into. Those before
+    /// it that cannot are taken out of the queue with their error, a
+    /// unit of budget each; `Err(None)` when the budget ran out first.
     fn fit_receiver(
         &mut self,
         ep: (ObjId, u64),
         budget: &mut u32,
-    ) -> Result<Option<ObjId>, Option<Error>> {
+    ) -> Result<Option<(ObjId, Slots)>, Option<Error>> {
         // Each turn takes one receiver out, so the objects bound it.
         for _ in 0..=OBJS {
             let Some(receiver) = self.first_waiter(ep, true)? else {
                 return Ok(None);
             };
-            let Some(Wait::Receiving { at, into, .. }) = self.obj(receiver)?.wait else {
+            let Some(Wait::Receiving {
+                at,
+                by,
+                reply,
+                into,
+                ..
+            }) = self.obj(receiver)?.wait
+            else {
                 return Err(Some(Error::Internal));
             };
-            match self.receiver_fit(at, ep.0, &into) {
-                Ok(()) => return Ok(Some(receiver)),
+            match self.receiver_fit(at, by, reply.0, ep.0, &into) {
+                Ok(slots) => return Ok(Some((receiver, slots))),
                 Err(Error::Internal) => return Err(Some(Error::Internal)),
                 Err(e) => {
                     *budget = budget.checked_sub(1).ok_or(None)?;
@@ -284,22 +389,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::NotConfigured);
         }
         Ok(self.obj(thread)?.born)
-    }
-
-    /// The slots a thread names to receive into: each once.
-    fn named_once(&self, into: &Slots) -> Result<(), Error> {
-        for (i, a) in into.iter().enumerate() {
-            let Some(a) = a else { continue };
-            self.validate(*a)?;
-            if into
-                .iter()
-                .skip(i.saturating_add(1))
-                .any(|b| *b == Some(*a))
-            {
-                return Err(Error::BadArgument);
-            }
-        }
-        Ok(())
     }
 
     /// `Call` on an endpoint, by the thread `caller`: send the message
@@ -327,20 +416,64 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         items: &[(SlotRef, Give)],
         into: &[SlotRef],
         accept: Accept,
+        budget: u32,
+    ) -> Result<Progress, Error> {
+        let mut named: NamedItems = [None; MAX_MESSAGE_CAPS];
+        for (place, (slot, give)) in named.iter_mut().zip(pack_items(items)?.iter().flatten()) {
+            *place = Some((Named::from(*slot), *give));
+        }
+        let into = pack_slots(into).map(|s| s.map(Named::from));
+        self.call_named(caller, Named::from(via), named, (into, accept), budget)
+    }
+
+    /// [`State::call`] as a cell makes it: every slot is an address
+    /// from the caller's root CNode, `from.0` (kernel spec §4.2). The
+    /// addresses are kept while the caller waits and followed again
+    /// when a receiver meets it, and for the answer: what the caller
+    /// could reach when it called but cannot reach any more is neither
+    /// sent nor received into (review finding C45-2).
+    ///
+    /// # Errors
+    /// As `call` and [`State::resolve`].
+    pub fn call_at(
+        &mut self,
+        caller: ObjId,
+        from: (ObjId, SlotAddr),
+        items: &[(SlotAddr, Give)],
+        into: &[SlotAddr],
+        accept: Accept,
+        budget: u32,
+    ) -> Result<Progress, Error> {
+        let (root, via) = from;
+        if items.len() > MAX_MESSAGE_CAPS {
+            return Err(Error::BadArgument);
+        }
+        let mut named: NamedItems = [None; MAX_MESSAGE_CAPS];
+        for (place, (addr, give)) in named.iter_mut().zip(items) {
+            *place = Some((Named { root, addr: *addr }, *give));
+        }
+        let mut slots: NamedSlots = [None; MAX_MESSAGE_CAPS];
+        for (place, addr) in slots.iter_mut().zip(into) {
+            *place = Some(Named { root, addr: *addr });
+        }
+        let via = Named { root, addr: via };
+        self.call_named(caller, via, named, (slots, accept), budget)
+    }
+
+    fn call_named(
+        &mut self,
+        caller: ObjId,
+        via: Named,
+        items: NamedItems,
+        taking: (NamedSlots, Accept),
         mut budget: u32,
     ) -> Result<Progress, Error> {
         let born = self.may_block(caller)?;
-        let items = pack_items(items)?;
-        let into = pack_slots(into);
-        self.named_once(&into)?;
-        for slot in into.iter().flatten() {
-            if self.slot(*slot)?.cap.is_some() {
-                return Err(Error::OccupiedSlot);
-            }
-        }
-        let endpoint = self.cap(via)?.ok_or(Error::EmptySlot)?.obj;
-        let carries = items.iter().any(Option::is_some);
-        let badge = self.sender(via, endpoint, carries)?;
+        let (into, accept) = taking;
+        let own = self.resolve(via.root, via.addr, Reach::Use)?;
+        let endpoint = self.cap(own)?.ok_or(Error::EmptySlot)?.obj;
+        let (badge, given) = self.caller_fit(via, endpoint, &items)?;
+        self.receiving_slots(&into)?;
         let ep = (endpoint, self.obj(endpoint)?.born);
         let found = match self.fit_receiver(ep, &mut budget) {
             Ok(found) => found,
@@ -348,17 +481,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             Err(Some(e)) => return Err(e),
         };
         let wait = match found {
-            Some(receiver) => {
+            Some((receiver, theirs)) => {
                 let Some(Wait::Receiving {
                     reply,
-                    into: theirs,
                     accept: they,
                     ..
                 }) = self.obj(receiver)?.wait
                 else {
                     return Err(Error::Internal);
                 };
-                self.hand_over(items, theirs, they)?;
+                self.hand_over(given, theirs, they)?;
                 let r = self.obj_mut(receiver)?;
                 r.wait = None;
                 r.answer = Some(Ok(badge));
@@ -409,24 +541,60 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         reply: SlotRef,
         into: &[SlotRef],
         accept: Accept,
+        budget: u32,
+    ) -> Result<Progress, Error> {
+        let into = pack_slots(into).map(|s| s.map(Named::from));
+        let caps = (Named::from(at), Named::from(reply));
+        self.recv_named(receiver, caps, (into, accept), budget)
+    }
+
+    /// [`State::recv`] as a cell makes it: every slot is an address
+    /// from the receiver's root CNode, `at.0`, kept while it waits and
+    /// followed again at each meeting.
+    ///
+    /// # Errors
+    /// As `recv` and [`State::resolve`].
+    pub fn recv_at(
+        &mut self,
+        receiver: ObjId,
+        at: (ObjId, SlotAddr),
+        reply: SlotAddr,
+        into: &[SlotAddr],
+        accept: Accept,
+        budget: u32,
+    ) -> Result<Progress, Error> {
+        let (root, at) = at;
+        let mut slots: NamedSlots = [None; MAX_MESSAGE_CAPS];
+        for (place, addr) in slots.iter_mut().zip(into) {
+            *place = Some(Named { root, addr: *addr });
+        }
+        let caps = (Named { root, addr: at }, Named { root, addr: reply });
+        self.recv_named(receiver, caps, (slots, accept), budget)
+    }
+
+    fn recv_named(
+        &mut self,
+        receiver: ObjId,
+        caps: (Named, Named),
+        taking: (NamedSlots, Accept),
         mut budget: u32,
     ) -> Result<Progress, Error> {
         let born = self.may_block(receiver)?;
-        let rcap = self.cap(at)?.ok_or(Error::EmptySlot)?;
+        let ((at, by), (into, accept)) = (caps, taking);
+        let own = self.resolve(at.root, at.addr, Reach::Use)?;
+        let rcap = self.cap(own)?.ok_or(Error::EmptySlot)?;
         if rcap.kind != Kind::Endpoint {
             return Err(Error::WrongKind);
         }
         if !rcap.rights.contains(Rights::READ) {
             return Err(Error::NoRights);
         }
-        let pcap = self.written(reply, Kind::Reply)?;
+        let pcap = self.written(self.resolve(by.root, by.addr, Reach::Use)?, Kind::Reply)?;
         let robj = *self.obj(pcap.obj)?;
         if robj.holds.is_some() {
             return Err(Error::ReplyUsed);
         }
-        let into = pack_slots(into);
-        self.named_once(&into)?;
-        self.receiver_fit(at, rcap.obj, &into)?;
+        let slots = self.receiving_slots(&into)?;
         let ep = (rcap.obj, self.obj(rcap.obj)?.born);
         let reply = (pcap.obj, robj.born);
         // Each turn takes one caller out of the queue, so the number of
@@ -446,10 +614,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             else {
                 return Err(Error::Internal);
             };
-            let carries = items.iter().any(Option::is_some);
             let met = self
-                .sender(via, ep.0, carries)
-                .and_then(|badge| self.hand_over(items, into, accept).map(|()| badge));
+                .caller_fit(via, ep.0, &items)
+                .and_then(|(badge, given)| self.hand_over(given, slots, accept).map(|()| badge));
             match met {
                 Ok(badge) => {
                     self.obj_mut(caller)?.wait = Some(Wait::Answering {
@@ -480,6 +647,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             ep,
             since,
             at,
+            by,
             reply,
             into,
             accept,
@@ -490,14 +658,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// Answer the call a Reply object holds, with the capabilities in
-    /// `items`, and let the caller go.
+    /// `items`, and let the caller go. The caller's slots for them are
+    /// found again now, by the addresses it gave.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` (needs WRITE
     /// on the Reply capability); `ReplyUsed` if the Reply holds no
-    /// caller; every error of the transfer, among them `NotAccepted` and
-    /// `OccupiedSlot` from the caller's side, in which case nothing has
-    /// changed and the call can be answered again, without capabilities.
+    /// caller; every error of the transfer, among them `NotAccepted`,
+    /// `OccupiedSlot` and the errors of [`State::resolve`] from the
+    /// caller's side, in which case nothing has changed and the call
+    /// can be answered again, without capabilities.
     pub fn reply(&mut self, reply: SlotRef, items: &[(SlotRef, Give)]) -> Result<(), Error> {
         let pcap = self.written(reply, Kind::Reply)?;
         let items = pack_items(items)?;
@@ -507,7 +677,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let Some(Wait::Answering { into, accept, .. }) = self.obj(caller)?.wait else {
             return Err(Error::ReplyUsed);
         };
-        self.hand_over(items, into, accept)?;
+        if items.iter().any(Option::is_some) {
+            let slots = self.receiving_slots(&into)?;
+            self.hand_over(items, slots, accept)?;
+        }
         self.obj_mut(pcap.obj)?.holds = None;
         let c = self.obj_mut(caller)?;
         c.wait = None;
@@ -534,18 +707,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let carries = items.iter().any(Option::is_some);
         let badge = self.sender(via, endpoint, carries)?;
         let ep = (endpoint, self.obj(endpoint)?.born);
-        let receiver = match self.fit_receiver(ep, &mut budget) {
+        let (receiver, into) = match self.fit_receiver(ep, &mut budget) {
             Ok(found) => found.ok_or(Error::NotReady)?,
             Err(None) => return Ok(Progress::Preempted),
             Err(Some(e)) => return Err(e),
         };
-        let Some(Wait::Receiving {
-            reply,
-            into,
-            accept,
-            ..
-        }) = self.obj(receiver)?.wait
-        else {
+        let Some(Wait::Receiving { reply, accept, .. }) = self.obj(receiver)?.wait else {
             return Err(Error::Internal);
         };
         self.hand_over(items, into, accept)?;

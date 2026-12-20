@@ -100,7 +100,7 @@ pub use state::{
     MAX_FRAME_BITS, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, NOTIFICATION_BITS,
     PAGE_TABLE_BITS, REPLY_BITS, SCHED_CONTEXT_BITS, THREAD_BITS,
 };
-pub use wait::Wait;
+pub use wait::{Named, Wait};
 
 #[cfg(kani)]
 mod proofs;

@@ -7,7 +7,9 @@
     clippy::panic
 )]
 
-use columen_model::{Accept, Error, Give, Kind, ObjId, Progress, Rights, SlotRef, State, Wait};
+use columen_model::{
+    Accept, Error, Give, Kind, ObjId, Progress, Rights, SlotAddr, SlotRef, State, Wait,
+};
 
 const CN: usize = 16;
 type S = State<28, CN>;
@@ -932,4 +934,194 @@ fn the_slots_for_an_answer_are_empty_when_the_call_is_made() {
         Err(Error::OccupiedSlot)
     );
     assert_eq!(w.s.reply(root(REPLY), &[]), Ok(()));
+}
+
+/// Review finding C45-1: a receiver that can no longer answer is handed
+/// no call. Its capability to the Reply object is judged at the meeting
+/// with the rest.
+#[test]
+fn a_receiver_whose_reply_capability_is_taken_gets_no_call() {
+    type Meanwhile = fn(&mut W);
+    let cases: [(Meanwhile, Error); 4] = [
+        // Revoked from above.
+        (
+            |w| assert_eq!(w.s.revoke(root(FREE[0]), BIG), Ok(Progress::Done)),
+            Error::EmptySlot,
+        ),
+        (
+            |w| {
+                // Replaced by one that cannot answer.
+                w.s.delete(w.at(SPARE), BIG).unwrap();
+                w.s.copy(root(FREE[0]), w.at(SPARE), Rights::READ).unwrap();
+            },
+            Error::NoRights,
+        ),
+        (
+            |w| {
+                // Replaced by one to another Reply object.
+                w.s.delete(w.at(SPARE), BIG).unwrap();
+                let to = w.at(SPARE);
+                w.s.retype(root(MEMORY), Kind::Reply, 0, &[to]).unwrap();
+            },
+            Error::BadArgument,
+        ),
+        (
+            |w| {
+                w.s.delete(w.at(SPARE), BIG).unwrap();
+                w.s.copy(root(SPACE), w.at(SPARE), Rights::READ).unwrap();
+            },
+            Error::WrongKind,
+        ),
+    ];
+    for (meanwhile, error) in cases {
+        let mut w = world();
+        // The receiver's only Reply capability: a copy of a co-owner's.
+        w.s.copy_owner(root(REPLY), root(FREE[0]), Rights::ALL)
+            .unwrap();
+        let rw = Rights::READ.union(Rights::WRITE);
+        w.s.copy(root(FREE[0]), w.at(SPARE), rw).unwrap();
+        let out = OUT.map(|i| w.at(i));
+        let (b, by) = (w.b, w.at(SPARE));
+        w.s.recv(b, root(EP), by, &out, Accept::ANY, BIG).unwrap();
+        meanwhile(&mut w);
+        w.s.check().unwrap();
+        assert_eq!(w.call(w.a, VIA_A, &[(GIFT, Give::Move)]), Ok(()));
+        w.s.check().unwrap();
+        // The caller is not held by a Reply nobody can answer through:
+        // it waits for a receiver that can.
+        assert!(matches!(w.s.wait_of(w.a), Some(Wait::Calling { .. })));
+        assert_eq!(w.s.answer(w.b), Some(Err(error)));
+        assert!(w.s.wait_of(w.b).is_none());
+        assert_eq!(w.s.held_by(w.reply), None);
+        assert!(w.has(GIFT) && !w.has(OUT[0]));
+    }
+}
+
+/// Review finding C45-2: a wait keeps addresses and follows them again.
+/// What a thread reached through a CNode capability when it began to
+/// wait, and cannot reach when the transfer is made, is neither sent
+/// nor received into.
+#[test]
+fn what_a_waiting_thread_can_no_longer_reach_is_not_transferred() {
+    // The threads' root is the root task's CNode; the box is reached
+    // through a second capability to it, which is what gets taken.
+    const DOOR: u16 = FREE[0];
+    let door = |index: u16| SlotAddr {
+        via: Some(DOOR),
+        index,
+    };
+    let own = |index: u16| SlotAddr { via: None, index };
+    let start = || {
+        let mut w = world();
+        w.s.copy(root(BOX), root(DOOR), Rights::ALL).unwrap();
+        w
+    };
+    let weaken = |w: &mut W, rights: Rights| {
+        w.s.delete(root(DOOR), BIG).unwrap();
+        w.s.copy(root(BOX), root(DOOR), rights).unwrap();
+    };
+    let from = (S::ROOT_CNODE, door(VIA_A));
+
+    // A queued caller. (what the door becomes, how the item is given,
+    // what the caller's call returns: None if it is served)
+    let cases = [
+        (None, Give::Move, Some(Error::EmptySlot)),
+        (None, COPY, Some(Error::EmptySlot)),
+        // Moving out needs to read and write the CNode; copying, to read.
+        (Some(Rights::READ), Give::Move, Some(Error::NoRights)),
+        (Some(Rights::READ), COPY, None),
+        (Some(Rights::WRITE), COPY, Some(Error::NoRights)),
+        (Some(Rights::READ.union(Rights::WRITE)), Give::Move, None),
+    ];
+    for (becomes, give, error) in cases {
+        let mut w = start();
+        let a = w.a;
+        assert_eq!(
+            w.s.call_at(a, from, &[(door(GIFT), give)], &[], Accept::ANY, BIG),
+            Ok(Progress::Done)
+        );
+        match becomes {
+            Some(rights) => weaken(&mut w, rights),
+            None => {
+                w.s.delete(root(DOOR), BIG).unwrap();
+            }
+        }
+        w.s.check().unwrap();
+        assert_eq!(w.recv(w.b), Ok(()));
+        w.s.check().unwrap();
+        match error {
+            Some(e) => {
+                assert_eq!(w.s.answer(w.a), Some(Err(e)), "{becomes:?} {give:?}");
+                assert!(w.has(GIFT) && !w.has(OUT[0]));
+                assert!(matches!(w.s.wait_of(w.b), Some(Wait::Receiving { .. })));
+            }
+            None => {
+                assert_eq!(w.s.answer(w.b), Some(Ok(1)), "{becomes:?} {give:?}");
+                assert!(w.has(OUT[0]));
+                assert_eq!(w.has(GIFT), give != Give::Move);
+            }
+        }
+    }
+
+    // A waiting receiver: placing into the box needs to write it.
+    for (becomes, served) in [
+        (None, false),
+        (Some(Rights::READ), false),
+        (Some(Rights::WRITE), true),
+    ] {
+        let mut w = start();
+        let b = w.b;
+        let at = (S::ROOT_CNODE, own(EP));
+        assert_eq!(
+            w.s.recv_at(b, at, own(REPLY), &[door(OUT[0])], Accept::ANY, BIG),
+            Ok(Progress::Done)
+        );
+        match becomes {
+            Some(rights) => weaken(&mut w, rights),
+            None => {
+                w.s.delete(root(DOOR), BIG).unwrap();
+            }
+        }
+        assert_eq!(w.call(w.a, VIA_A, &[(GIFT, COPY)]), Ok(()));
+        w.s.check().unwrap();
+        assert_eq!(w.has(OUT[0]), served, "{becomes:?}");
+        if served {
+            assert_eq!(w.s.answer(w.b), Some(Ok(1)));
+        } else {
+            let e = if becomes.is_some() {
+                Error::NoRights
+            } else {
+                Error::EmptySlot
+            };
+            assert_eq!(w.s.answer(w.b), Some(Err(e)));
+            assert!(matches!(w.s.wait_of(w.a), Some(Wait::Calling { .. })));
+        }
+    }
+
+    // The caller's slots for the answer, when the answer comes.
+    for (becomes, arrives) in [(Some(Rights::READ), false), (Some(Rights::WRITE), true)] {
+        let mut w = start();
+        let a = w.a;
+        w.s.call_at(a, from, &[], &[door(BACK[0])], Accept::ANY, BIG)
+            .unwrap();
+        w.recv(w.b).unwrap();
+        if let Some(rights) = becomes {
+            weaken(&mut w, rights);
+        }
+        let gift = [(w.at(GIFT), COPY)];
+        let before = w.s.clone();
+        let r = w.s.reply(root(REPLY), &gift);
+        if arrives {
+            assert_eq!(r, Ok(()));
+            assert!(w.has(BACK[0]));
+        } else {
+            assert_eq!(r, Err(Error::NoRights));
+            assert!(w.s == before);
+            // Without capabilities the answer still gets through.
+            assert_eq!(w.s.reply(root(REPLY), &[]), Ok(()));
+            assert!(!w.has(BACK[0]));
+        }
+        assert_eq!(w.s.answer(w.a), Some(Ok(0)));
+        w.s.check().unwrap();
+    }
 }

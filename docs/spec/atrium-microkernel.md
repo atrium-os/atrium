@@ -1225,8 +1225,10 @@ several cores, and without timeouts or priorities).
   revoke has nothing to look for in queues or messages.
 - **A receiver is judged at the meeting too**, like the caller. Its endpoint
   capability must still be in the slot it received through, still name the
-  endpoint and still carry the read right, and the slots it named must still be
-  empty and free to place into. A receiver that fails this is taken out of the
+  endpoint and still carry the read right; its Reply capability must still name
+  its Reply object with the write right, since a receiver that can no longer
+  answer must not be handed a call (review finding C45-1); and the slots it
+  named must still be empty and free to place into. A receiver that fails this is taken out of the
   queue, its `Recv` returning the error, and the caller goes on to the next
   receiver. So the right to receive ends when the capability is revoked, also
   for a thread that already waits: a service that has been uninstalled does not
@@ -1234,6 +1236,15 @@ several cores, and without timeouts or priorities).
   C44-1). And one broken receiver does not stall the endpoint for every caller
   (C44-2). Only what is wrong on the caller's side, its own capabilities or what
   the receiver does not accept, fails the call.
+- **A wait keeps addresses, not slots.** What a waiting thread named, its
+  endpoint and Reply capabilities, the capabilities it offers and the slots it
+  receives into, are slot addresses (§4.2). They are followed again when the
+  transfer is made, and for the answer, with what using, moving out, copying or
+  placing needs on the CNode capability on the way. A CNode capability taken
+  from a thread while it waited takes with it what the thread reached through
+  it: nothing is moved out of, or placed into, a CNode the thread can no longer
+  reach (review finding C45-2). The cost is bounded: at most three capabilities
+  and three slots a side, two lookups each.
 - **The Reply object holds the caller** from the meeting until the answer.
   `ReplyRecv`'s answer may carry capabilities, into slots the caller named with
   its `Call` and under what the caller said it accepts; an answer the caller

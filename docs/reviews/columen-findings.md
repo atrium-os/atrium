@@ -1140,3 +1140,16 @@ reviewer's scenario of p23; eight new planted faults, 27 in all, all seen.
 Gate threshold 207. Lesson, now three times over: whatever a thread may do
 because it holds a capability is checked again at the moment it is done, or
 is itself a child of that capability.
+
+## From the review of change set 45 (c9d1aa3..246bbed), 2026-12-20
+
+C44-1 to C44-4 closed. Two more of the same family, fixed in change set 46:
+
+| Id | Severity | Finding | State |
+|---|---|---|---|
+| C45-1 | low/medium | a waiting receiver's Reply capability was not judged at the meeting: with it revoked the receiver still took a call, and the caller was held by a Reply the receiver could not answer through | **fixed**: `Wait::Receiving` keeps the address of the Reply capability (`by`); `receiver_fit` needs it there, a Reply capability, the same object, with the write right |
+| C45-2 | medium | a queued caller's slots were kept resolved: with the CNode capability it reached them through revoked, the meeting still moved capabilities out of a CNode the caller could no longer reach; the same for a receiver's slots and for the caller's answer slots | **fixed**: a wait keeps `Named` addresses (root CNode and `SlotAddr`) and follows them again at the meeting and at the answer, with Use, Take and Own, or Place (`caller_fit`, `receiving_slots`); `call_at` and `recv_at` take addresses, and `call` and `recv` are the one-lookup case |
+
+The reviewer confirmed that after `receiver_fit` every error of the transfer is
+the caller's. Tests: two new in `tests/wait.rs` (19); 32 planted faults, all
+seen. Gate threshold 209.
