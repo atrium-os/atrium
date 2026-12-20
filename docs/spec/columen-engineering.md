@@ -37,7 +37,7 @@ exist yet.
 |---|---|---|---|
 | `columen-model` | the executable specification: capability space now; address spaces, IPC and scheduling to follow as modules | forbidden | nothing |
 | `columen-abi` | what user space and kernel share: trap numbers, method ids, message layout, error codes. The single list of operations | forbidden | nothing |
-| `columen-core` (planned) | the kernel's logic: capabilities, objects, IPC, scheduling, written against a hardware trait and with no knowledge of any CPU. Runs on the host under test | forbidden | abi |
+| `columen-core` (planned; design proposal in [columen-core.md](columen-core.md)) | the kernel's logic: capabilities, objects, IPC, scheduling, written against a hardware trait and with no knowledge of any CPU. Runs on the host under test | forbidden | abi |
 | `columen-hal` (planned) | the hardware trait: page tables, context switch, interrupt controller, timer, IOMMU, CPU power | forbidden | abi |
 | `columen-arch-x86_64`, `columen-arch-aarch64` (planned) | the implementations of that trait, entry and exit paths, boot | **the only place it is allowed** | hal |
 | `columen-kernel` (planned) | the binary: core plus one arch | forbidden | core, one arch |
