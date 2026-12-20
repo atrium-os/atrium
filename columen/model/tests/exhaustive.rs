@@ -47,9 +47,11 @@ enum Op {
     Bind(SlotRef, SlotRef, SlotRef),
     Endorse(SlotRef, SlotRef, SlotRef),
     MakeDomain(SlotRef, SlotRef, SlotRef),
+    MapTable(SlotRef, SlotRef),
+    UnmapTable(SlotRef),
 }
 
-const KINDS: usize = 15;
+const KINDS: usize = 17;
 
 fn label(op: Op) -> usize {
     match op {
@@ -68,6 +70,8 @@ fn label(op: Op) -> usize {
         Op::Bind(..) => 12,
         Op::Endorse(..) => 13,
         Op::MakeDomain(..) => 14,
+        Op::MapTable(..) => 15,
+        Op::UnmapTable(..) => 16,
     }
 }
 
@@ -112,6 +116,7 @@ fn universe(slots: &[SlotRef]) -> Vec<Op> {
         ops.push(Op::Unmap(a));
         ops.push(Op::Seal(a));
         ops.push(Op::Store(a));
+        ops.push(Op::UnmapTable(a));
         for &b in slots {
             for (kind, bits) in made {
                 ops.push(Op::Retype(a, kind, bits, b));
@@ -127,6 +132,7 @@ fn universe(slots: &[SlotRef]) -> Vec<Op> {
             }
             ops.push(Op::Mint(a, b));
             ops.push(Op::Move(a, b));
+            ops.push(Op::MapTable(a, b));
             for access in [Access::Read, Access::Write] {
                 ops.push(Op::Map(a, b, access, None));
             }
@@ -162,6 +168,8 @@ fn apply<const O: usize, const C: usize>(s: &mut State<O, C>, op: Op) -> Result<
         Op::Bind(g, sp, d) => done(s.bind_grant(g, sp, d)),
         Op::Endorse(f, g, d) => done(s.endorse(f, g, d)),
         Op::MakeDomain(u, c, d) => done(s.make_dma_domain(u, c, d)),
+        Op::MapTable(t, sp) => done(s.map_table(t, sp)),
+        Op::UnmapTable(t) => done(s.unmap_table(t)),
     }
 }
 
@@ -242,6 +250,17 @@ fn step_rules<const O: usize, const C: usize>(
             if fc.kind != Kind::Frame || !matches!(sc.kind, Kind::AddressSpace | Kind::DmaDomain) {
                 return Err("a mapping of something that is not a frame, or into no space");
             }
+            // The kernel makes no table: the entry goes into the one that
+            // was installed, and that table counts it.
+            let Some(table) = before.table_of(sc.obj) else {
+                return Err("a mapping into a space with no page table");
+            };
+            let entries = |s: &State<O, C>| s.table_entries(table);
+            if after.mapping(f).ok().flatten().map(|m| m.table) != Some(table)
+                || entries(after) != entries(before).and_then(|n| n.checked_add(1))
+            {
+                return Err("a mapping that is not an entry of the space's table");
+            }
             let sealed = before.is_sealed(fc.obj);
             let writes = fc.rights.contains(Rights::WRITE);
             match access {
@@ -268,6 +287,40 @@ fn step_rules<const O: usize, const C: usize>(
                 }
             }
         }
+        Op::MapTable(t, sp) => {
+            let (Some(tc), Some(sc)) = (held(before, t), held(before, sp)) else {
+                return Err("a table installed from nothing, or into nothing");
+            };
+            if tc.kind != Kind::PageTable
+                || !matches!(sc.kind, Kind::AddressSpace | Kind::DmaDomain)
+            {
+                return Err("something installed that is not a table, or into no space");
+            }
+            if !tc.rights.contains(Rights::WRITE) || !sc.rights.contains(Rights::WRITE) {
+                return Err("a table installed without write on the table and the space");
+            }
+            if before.table_entries(tc.obj) != Some(0) {
+                return Err("a table installed with entries in it");
+            }
+            let installed = |s: &State<O, C>| slots_of(s).any(|sp| s.table_of(sp) == Some(tc.obj));
+            if installed(before) || before.table_of(sc.obj).is_some() {
+                return Err("a table installed in a second place, or over another");
+            }
+            if after.table_of(sc.obj) != Some(tc.obj) {
+                return Err("a table that is not where it was installed");
+            }
+        }
+        Op::UnmapTable(t) => {
+            let Some(tc) = held(before, t) else {
+                return Err("a table taken out through nothing");
+            };
+            if tc.kind != Kind::PageTable || !tc.rights.contains(Rights::WRITE) {
+                return Err("a table taken out without the write right on it");
+            }
+            if before.table_entries(tc.obj) != Some(0) {
+                return Err("a table taken out with entries in it");
+            }
+        }
         // `store` stands for hardware: its rule looks only at the mapping,
         // not at whether the capability can still be named.
         Op::Store(f) => {
@@ -277,6 +330,9 @@ fn step_rules<const O: usize, const C: usize>(
             if m.access != Access::Write || before.is_sealed(frame) {
                 return Err("a store through a mapping that is not writable, or to a sealed frame");
             }
+            if before.table_of(m.space) != Some(m.table) {
+                return Err("a store through a table that is not installed in the space");
+            }
             let version = |s: &State<O, C>| s.frame_version(frame);
             if version(after) != version(before).and_then(|v| v.checked_add(1)) {
                 return Err("a store that did not change exactly its frame");
@@ -285,6 +341,11 @@ fn step_rules<const O: usize, const C: usize>(
         _ => {}
     }
     Ok(())
+}
+
+/// Every object identifier the model could use.
+fn slots_of<const O: usize, const C: usize>(_: &State<O, C>) -> impl Iterator<Item = ObjId> {
+    (0..O as u16).map(ObjId)
 }
 
 fn env(name: &str, default: usize) -> usize {
@@ -428,13 +489,15 @@ fn every_short_sequence_from_boot_keeps_every_invariant() {
     if depth >= 3 {
         assert!(tally.preempted > 0);
         assert!(tally.states > 10_000, "only {} states", tally.states);
-        for kind in [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 13, 14] {
+        // A mapping needs a frame, a space and an installed table: five
+        // steps, so the prepared worlds are where mappings happen.
+        for kind in [0, 1, 2, 3, 4, 5, 6, 7, 10, 12, 13, 14, 15] {
             assert!(tally.succeeded[kind] > 0, "operation {kind}: {tally:?}");
         }
     }
 }
 
-type W = State<8, 10>;
+type W = State<9, 10>;
 
 /// The slots aimed at in the prepared worlds (the root CNode has ten
 /// slots there, the last two holding the control objects): every slot of
@@ -464,20 +527,36 @@ fn worlds() -> Vec<(&'static str, W)> {
     let grant = W::exec_grant_slot();
     let control = W::iommu_control_slot();
     let fresh = || W::boot_full(15).unwrap();
+    // The page table of a world's address space or DMA domain.
+    const TABLE: SlotRef = at(0, 7);
+    let table = |s: &mut W, space: SlotRef| {
+        s.retype(u, Kind::PageTable, 0, &[TABLE]).unwrap();
+        s.map_table(TABLE, space).unwrap();
+    };
     let mut out = Vec::new();
 
     // A frame mapped writable in an address space.
     let mut s = fresh();
     s.retype(u, Kind::Frame, 0, &[at(0, 2)]).unwrap();
     s.retype(u, Kind::AddressSpace, 0, &[at(0, 3)]).unwrap();
+    table(&mut s, at(0, 3));
     s.map(at(0, 2), at(0, 3), Access::Write, None).unwrap();
-    out.push(("written frame", s));
+    out.push(("written frame", s.clone()));
+
+    // The same with the table deleted under the mapping, and with the
+    // address space deleted over the table.
+    let mut t = s.clone();
+    assert_eq!(t.delete(TABLE, BIG), Ok(Progress::Done));
+    out.push(("mapping under a deleted table", t));
+    assert_eq!(s.delete(at(0, 3), BIG), Ok(Progress::Done));
+    out.push(("table of a deleted space", s));
 
     // A sealed frame with a ticket, running in an address space, and a
     // reader's copy of the frame.
     let mut s = fresh();
     s.retype(u, Kind::Frame, 0, &[at(0, 2)]).unwrap();
     s.retype(u, Kind::AddressSpace, 0, &[at(0, 3)]).unwrap();
+    table(&mut s, at(0, 3));
     s.seal(at(0, 2)).unwrap();
     s.endorse(at(0, 2), grant, at(0, 4)).unwrap();
     s.map(at(0, 2), at(0, 3), Access::Exec, Some(at(0, 4)))
@@ -492,6 +571,7 @@ fn worlds() -> Vec<(&'static str, W)> {
     s.retype(u, Kind::Frame, 0, &[at(0, 2)]).unwrap();
     s.retype(u, Kind::Frame, 0, &[at(0, 3)]).unwrap();
     s.retype(u, Kind::AddressSpace, 0, &[at(0, 4)]).unwrap();
+    table(&mut s, at(0, 4));
     s.seal(at(0, 2)).unwrap();
     s.endorse(at(0, 2), grant, at(0, 5)).unwrap();
     out.push(("two frames, one ticket", s));
@@ -501,6 +581,7 @@ fn worlds() -> Vec<(&'static str, W)> {
     s.retype(u, Kind::Frame, 0, &[at(0, 2)]).unwrap();
     s.retype(u, Kind::Frame, 0, &[at(0, 3)]).unwrap();
     s.retype(u, Kind::AddressSpace, 0, &[at(0, 4)]).unwrap();
+    table(&mut s, at(0, 4));
     s.seal(at(0, 2)).unwrap();
     s.seal(at(0, 3)).unwrap();
     s.endorse(at(0, 2), grant, at(0, 5)).unwrap();
@@ -511,10 +592,19 @@ fn worlds() -> Vec<(&'static str, W)> {
     let mut s = fresh();
     s.retype(u, Kind::Frame, 0, &[at(0, 2)]).unwrap();
     s.retype(u, Kind::AddressSpace, 0, &[at(0, 3)]).unwrap();
+    table(&mut s, at(0, 3));
     s.bind_grant(grant, at(0, 3), at(0, 4)).unwrap();
     s.map(at(0, 2), at(0, 3), Access::Exec, Some(at(0, 4)))
         .unwrap();
     out.push(("bound grant", s));
+
+    // A table that is out and an address space with none: who may put
+    // it in.
+    let mut s = fresh();
+    s.retype(u, Kind::Frame, 0, &[at(0, 2)]).unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[at(0, 3)]).unwrap();
+    s.retype(u, Kind::PageTable, 0, &[TABLE]).unwrap();
+    out.push(("a table that is out", s));
 
     // A second CNode with capabilities in it, and a revoke of the boot
     // untyped stopped after one step.
@@ -530,6 +620,7 @@ fn worlds() -> Vec<(&'static str, W)> {
     let mut s = fresh();
     s.make_dma_domain(u, control, at(0, 2)).unwrap();
     s.retype(u, Kind::Frame, 0, &[at(0, 3)]).unwrap();
+    table(&mut s, at(0, 2));
     out.push(("dma domain", s));
 
     out

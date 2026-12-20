@@ -26,8 +26,8 @@ use columen_model::{
     Rights, SlotRef, State,
 };
 
-type S = State<10, 12>;
-type J<const K: usize> = Joined<10, 12, K>;
+type S = State<14, 16>;
+type J<const K: usize> = Joined<14, 16, K>;
 
 const fn root(index: u16) -> SlotRef {
     SlotRef {
@@ -44,7 +44,18 @@ const SPARE: u16 = 6;
 const TICKET: u16 = 7;
 const DEVICE: u16 = 8;
 const DEVICE_FRAME: u16 = 9;
+/// The page tables of `SPACE`, `OTHER_SPACE` and `DEVICE`.
+const TABLE: u16 = 10;
+const OTHER_TABLE: u16 = 11;
+const DEVICE_TABLE: u16 = 12;
 const BIG: u32 = u32::MAX;
+
+/// Make a page table and install it.
+fn table(s: &mut S, slot: u16, space: u16) {
+    s.retype(S::BOOT_UNTYPED_SLOT, Kind::PageTable, 0, &[root(slot)])
+        .unwrap();
+    s.map_table(root(slot), root(space)).unwrap();
+}
 
 /// A frame with its owner's capability and a read-write copy, two
 /// address spaces, and the copy mapped writable in the first.
@@ -54,6 +65,8 @@ fn world() -> S {
     s.retype(u, Kind::Frame, 0, &[root(OWNER)]).unwrap();
     s.retype(u, Kind::AddressSpace, 0, &[root(SPACE), root(OTHER_SPACE)])
         .unwrap();
+    table(&mut s, TABLE, SPACE);
+    table(&mut s, OTHER_TABLE, OTHER_SPACE);
     s.copy(root(OWNER), root(SHARED), Rights::READ.union(Rights::WRITE))
         .unwrap();
     s.map(root(SHARED), root(SPACE), Access::Write, None)
@@ -73,6 +86,9 @@ fn exec_world() -> S {
         .unwrap();
     s.make_dma_domain(u, S::iommu_control_slot(), root(DEVICE))
         .unwrap();
+    table(&mut s, TABLE, SPACE);
+    table(&mut s, OTHER_TABLE, OTHER_SPACE);
+    table(&mut s, DEVICE_TABLE, DEVICE);
     s.copy(root(OWNER), root(SHARED), Rights::READ).unwrap();
     s.seal(root(OWNER)).unwrap();
     s.endorse(root(OWNER), S::exec_grant_slot(), root(TICKET))
@@ -386,6 +402,149 @@ fn a_device_mapping_waits_for_the_iommu() {
     assert_eq!(m.check(), Err(JoinBroken::FreedFrame));
 }
 
+/// Kernel spec §5.5 rule 8 (review finding C19-1): a pointer to a page
+/// table is remembered by the cores like a translation. Taking even an
+/// empty table out waits for every core, and until then the table goes
+/// in nowhere else.
+#[test]
+fn a_table_taken_out_goes_in_nowhere_until_every_core_has_forgotten_it() {
+    // The other address space has no table, so the first one's would fit.
+    let mut s = world();
+    s.unmap_table(root(OTHER_TABLE)).unwrap();
+    let start = |rules: JoinRules| {
+        let mut m = J::<3>::new(s.clone(), rules);
+        let touch = JoinStep::Touch {
+            core: 1,
+            slot: root(SHARED),
+        };
+        assert_eq!(m.step(touch), Ok(JoinOutcome::Loaded));
+        // Empty the table; core 1 still remembers where it is.
+        assert_eq!(call(&mut m, 0, UNMAP), JoinOutcome::Waiting);
+        m.step(JoinStep::Serve { core: 1 }).unwrap();
+        m.step(JoinStep::Serve { core: 2 }).unwrap();
+        assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+        m.check().unwrap();
+        m
+    };
+    let out = Call::UnmapTable { table: root(TABLE) };
+    let elsewhere = Call::MapTable {
+        table: root(TABLE),
+        space: root(OTHER_SPACE),
+    };
+    let read = Call::Map {
+        frame: root(OWNER),
+        space: root(OTHER_SPACE),
+        access: Access::Read,
+        grant: None,
+    };
+    let through_the_pointer = JoinStep::CachedTouch {
+        core: Some(1),
+        slot: root(OWNER),
+    };
+
+    let mut m = start(JoinRules::SPEC);
+    assert_eq!(call(&mut m, 0, out), JoinOutcome::Waiting);
+    m.check().unwrap();
+    assert_eq!(call(&mut m, 2, elsewhere), JoinOutcome::Busy);
+    m.step(JoinStep::Serve { core: 2 }).unwrap();
+    assert_eq!(call(&mut m, 2, elsewhere), JoinOutcome::Busy);
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    assert_eq!(call(&mut m, 2, elsewhere), JoinOutcome::Done);
+    assert_eq!(call(&mut m, 2, read), JoinOutcome::Done);
+    // Core 1 forgot the pointer when it answered.
+    assert_eq!(m.step(through_the_pointer), Ok(JoinOutcome::Fault));
+    m.check().unwrap();
+
+    // Without the hold, the table is another address space's while core
+    // 1 still walks through it for the first: what is mapped for the one
+    // is reachable in the other.
+    let mut m = start(JoinRules {
+        hold_tables: false,
+        ..JoinRules::SPEC
+    });
+    assert_eq!(call(&mut m, 0, out), JoinOutcome::Waiting);
+    assert_eq!(call(&mut m, 2, elsewhere), JoinOutcome::Done);
+    assert_eq!(m.check(), Err(JoinBroken::StaleWalk));
+    assert_eq!(call(&mut m, 2, read), JoinOutcome::Done);
+    assert_eq!(m.step(through_the_pointer), Ok(JoinOutcome::Loaded));
+    assert!(m.holds(1, frame(m.caps()), Access::Read));
+
+    // Without the invalidation nobody is told at all.
+    let mut m = start(JoinRules {
+        table_shoot_down: false,
+        ..JoinRules::SPEC
+    });
+    assert_eq!(call(&mut m, 0, out), JoinOutcome::Done);
+    assert_eq!(m.check(), Err(JoinBroken::StaleWalk));
+}
+
+/// Deleting the last capability to a table cannot be refused. The table
+/// comes out at once with what is mapped in it, its memory stays until
+/// every core has answered, and what was mapped beneath it is let go of
+/// only then (review finding C20-1).
+#[test]
+fn a_deleted_table_keeps_its_memory_until_every_core_has_forgotten_it() {
+    let touch = |core| JoinStep::Touch {
+        core,
+        slot: root(SHARED),
+    };
+    let through_the_pointer = JoinStep::CachedTouch {
+        core: Some(1),
+        slot: root(SHARED),
+    };
+    let mut m = loaded::<3>(JoinRules::SPEC);
+    let f = frame(m.caps());
+    let table = m.caps().cap(root(TABLE)).unwrap().unwrap().obj;
+    assert_eq!(call(&mut m, 0, delete(TABLE)), JoinOutcome::Waiting);
+    m.check().unwrap();
+    // No capability, and still a page table: nothing else is made of it.
+    assert!(!m.caps().holds(root(TABLE)));
+    assert_eq!(m.caps().object_kind(table), Some(Kind::PageTable));
+    // A walk from the root finds nothing; core 1 does not walk from the
+    // root, and still writes the frame.
+    assert_eq!(m.step(touch(2)), Ok(JoinOutcome::Fault));
+    assert_eq!(m.step(through_the_pointer), Ok(JoinOutcome::Loaded));
+    assert!(m.holds(1, f, Access::Write));
+    m.check().unwrap();
+    // So the frame is neither sealed nor let go of.
+    assert_eq!(
+        call(&mut m, 2, SEAL),
+        JoinOutcome::Refused(Error::MappingConflict)
+    );
+    assert_eq!(call(&mut m, 2, UNMAP), JoinOutcome::Busy);
+    assert_eq!(call(&mut m, 2, delete(SHARED)), JoinOutcome::Preempted);
+    m.check().unwrap();
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    m.step(JoinStep::Serve { core: 2 }).unwrap();
+    assert!(!m.holds(1, f, Access::Write));
+    assert_eq!(m.step(through_the_pointer), Ok(JoinOutcome::Fault));
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    assert_eq!(m.caps().object_kind(table), None);
+    assert_eq!(call(&mut m, 2, UNMAP), JoinOutcome::Done);
+    assert_eq!(call(&mut m, 2, SEAL), JoinOutcome::Done);
+    m.check().unwrap();
+
+    // Without the hold the table's memory is free while core 1 walks it.
+    let mut m = loaded::<3>(JoinRules {
+        hold_tables: false,
+        ..JoinRules::SPEC
+    });
+    assert_eq!(call(&mut m, 0, delete(TABLE)), JoinOutcome::Waiting);
+    assert_eq!(m.check(), Err(JoinBroken::FreedTable));
+
+    // Without the invalidation the frame can be sealed under core 1.
+    let mut m = loaded::<3>(JoinRules {
+        table_shoot_down: false,
+        ..JoinRules::SPEC
+    });
+    assert_eq!(call(&mut m, 0, delete(TABLE)), JoinOutcome::Done);
+    assert!(m.check().is_err());
+    assert_eq!(call(&mut m, 2, UNMAP), JoinOutcome::Done);
+    assert_eq!(call(&mut m, 2, SEAL), JoinOutcome::Done);
+    assert!(m.holds(1, f, Access::Write));
+}
+
 /// The exec side of the waiting rule: a frame that a core still runs
 /// through its TLB is not mapped writable.
 #[test]
@@ -441,6 +600,7 @@ fn memory_about_to_be_free_reads_as_busy() {
     s.retype(u, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
     s.retype(root(CHILD), Kind::Frame, 0, &[root(FRAME)])
         .unwrap();
+    table(&mut s, TABLE, SPACE);
     s.map(root(FRAME), root(SPACE), Access::Write, None)
         .unwrap();
     let mut m = J::<2>::new(s, JoinRules::SPEC);
@@ -476,7 +636,7 @@ fn memory_about_to_be_free_reads_as_busy() {
     m.check().unwrap();
 }
 
-fn slots() -> [SlotRef; 8] {
+fn slots() -> [SlotRef; 11] {
     [
         OWNER,
         SHARED,
@@ -486,6 +646,9 @@ fn slots() -> [SlotRef; 8] {
         TICKET,
         DEVICE,
         DEVICE_FRAME,
+        TABLE,
+        OTHER_TABLE,
+        DEVICE_TABLE,
     ]
     .map(root)
 }
@@ -552,8 +715,19 @@ fn steps(cores: usize) -> Vec<JoinStep> {
         grant: S::exec_grant_slot(),
         dst: root(TICKET),
     });
+    // Tables are taken out and put in, where they were and elsewhere.
+    for table in [TABLE, OTHER_TABLE].map(root) {
+        calls.push(Call::UnmapTable { table });
+        for space in [SPACE, OTHER_SPACE, DEVICE].map(root) {
+            calls.push(Call::MapTable { table, space });
+        }
+    }
+    calls.push(Call::MapTable {
+        table: root(SPARE),
+        space: root(SPACE),
+    });
     // Memory comes back as new objects.
-    for kind in [Kind::Frame, Kind::AddressSpace] {
+    for kind in [Kind::Frame, Kind::AddressSpace, Kind::PageTable] {
         calls.push(Call::Retype {
             untyped: S::BOOT_UNTYPED_SLOT,
             kind,
@@ -568,12 +742,17 @@ fn steps(cores: usize) -> Vec<JoinStep> {
         }
         for slot in frames {
             out.push(JoinStep::Touch { core, slot });
+            out.push(JoinStep::CachedTouch {
+                core: Some(core),
+                slot,
+            });
         }
         out.push(JoinStep::Serve { core });
         out.push(JoinStep::Resume { core });
     }
     for slot in frames {
         out.push(JoinStep::DeviceTouch { slot });
+        out.push(JoinStep::CachedTouch { core: None, slot });
     }
     out.push(JoinStep::IommuServe);
     out
@@ -592,12 +771,17 @@ struct Seen {
     /// A `Delete` or `Revoke` that had to wait and left as many
     /// capabilities as it found: it could be made to go round.
     no_progress: usize,
+    /// A table taken out with the caller waiting, a `MapTable` told
+    /// "busy", and a translation loaded through a remembered pointer.
+    tables_out: usize,
+    table_busy: usize,
+    cached: usize,
 }
 
 fn capabilities(s: &S) -> usize {
-    (0..10u16)
+    (0..14u16)
         .flat_map(|o| {
-            (0..12u16).map(move |i| SlotRef {
+            (0..16u16).map(move |i| SlotRef {
                 cnode: ObjId(o),
                 index: i,
             })
@@ -606,7 +790,39 @@ fn capabilities(s: &S) -> usize {
         .count()
 }
 
-fn note<const K: usize>(seen: &mut Seen, outcome: JoinOutcome, m: &J<K>, start_frame: ObjId) {
+fn note<const K: usize>(
+    seen: &mut Seen,
+    step: JoinStep,
+    outcome: JoinOutcome,
+    m: &J<K>,
+    start_frame: ObjId,
+) {
+    let a_table = |slot: SlotRef| [TABLE, OTHER_TABLE, DEVICE_TABLE].map(root).contains(&slot);
+    match (step, outcome) {
+        (
+            JoinStep::Call {
+                call: Call::UnmapTable { .. },
+                ..
+            },
+            JoinOutcome::Waiting,
+        ) => seen.tables_out += 1,
+        (
+            JoinStep::Call {
+                call: Call::Delete { slot, .. },
+                ..
+            },
+            JoinOutcome::Waiting,
+        ) if a_table(slot) => seen.tables_out += 1,
+        (
+            JoinStep::Call {
+                call: Call::MapTable { .. },
+                ..
+            },
+            JoinOutcome::Busy,
+        ) => seen.table_busy += 1,
+        (JoinStep::CachedTouch { .. }, JoinOutcome::Loaded) => seen.cached += 1,
+        _ => {}
+    }
     match outcome {
         JoinOutcome::Waiting => seen.waiting += 1,
         JoinOutcome::Busy => seen.busy += 1,
@@ -630,14 +846,30 @@ fn note<const K: usize>(seen: &mut Seen, outcome: JoinOutcome, m: &J<K>, start_f
     }
 }
 
+fn print(m: &J<2>) -> (u64, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut a = std::collections::hash_map::DefaultHasher::new();
+    m.hash(&mut a);
+    let mut b = std::collections::hash_map::DefaultHasher::new();
+    0x9E37_79B9_7F4A_7C15_u64.hash(&mut b);
+    m.hash(&mut b);
+    (a.finish(), b.finish())
+}
+
+/// The deepest enumerations keep a layer of some gigabytes: one at a time.
+static DEEP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn explore(rules: JoinRules, depth: usize, start: J<2>) -> Seen {
+    let _one_at_a_time = (depth > 5).then(|| DEEP.lock().unwrap_or_else(|e| e.into_inner()));
     let all = steps(2);
     let start_frame = frame(start.caps());
     let mut seen = Seen::default();
-    let mut visited: HashSet<J<2>> = HashSet::new();
-    visited.insert(start.clone());
+    // A state is some tens of kilobytes: the set of those seen keeps two
+    // independent hashes of each, and the last layer is not kept at all.
+    let mut visited: HashSet<(u64, u64)> = HashSet::new();
+    visited.insert(print(&start));
     let mut layer = vec![start];
-    for _ in 0..depth {
+    for level in 0..depth {
         let mut next = Vec::new();
         for state in &layer {
             for step in &all {
@@ -656,7 +888,7 @@ fn explore(rules: JoinRules, depth: usize, start: J<2>) -> Seen {
                 ) {
                     assert!(m == *state, "{outcome:?} at {step:?} changed the state");
                 }
-                note(&mut seen, outcome, &m, start_frame);
+                note(&mut seen, *step, outcome, &m, start_frame);
                 // A removing call that waits has done work that cannot
                 // be undone: fewer capabilities than before.
                 if outcome == JoinOutcome::Waiting
@@ -675,7 +907,7 @@ fn explore(rules: JoinRules, depth: usize, start: J<2>) -> Seen {
                     seen.broken.get_or_insert(b);
                     continue;
                 }
-                if visited.insert(m.clone()) {
+                if visited.insert(print(&m)) && level + 1 < depth {
                     next.push(m);
                 }
             }
@@ -704,6 +936,7 @@ fn every_short_interleaving_of_two_cores_keeps_every_invariant() {
     // The interesting cases were reached.
     assert!(seen.waiting > 0 && seen.busy > 0 && seen.preempted > 0);
     assert!(seen.sealed > 0 && seen.freed > 0 && seen.remade > 0);
+    assert!(seen.tables_out > 0 && seen.table_busy > 0 && seen.cached > 0);
 }
 
 /// From the second world: a sealed frame that a core runs, and a frame
@@ -715,6 +948,7 @@ fn every_short_interleaving_with_code_and_a_device_keeps_every_invariant() {
     assert_eq!(seen.no_progress, 0);
     assert!(seen.waiting > 0 && seen.busy > 0 && seen.preempted > 0);
     assert!(seen.freed > 0);
+    assert!(seen.tables_out > 0 && seen.table_busy > 0 && seen.cached > 0);
 }
 
 /// The same enumeration with one rule off finds the failure, each rule
@@ -736,6 +970,14 @@ fn each_rule_off_is_found_by_the_enumeration() {
         },
         JoinRules {
             dead_waits: false,
+            ..JoinRules::SPEC
+        },
+        JoinRules {
+            table_shoot_down: false,
+            ..JoinRules::SPEC
+        },
+        JoinRules {
+            hold_tables: false,
             ..JoinRules::SPEC
         },
     ];
@@ -787,7 +1029,7 @@ fn random_runs_of_three_cores_keep_every_invariant() {
             Err(JoinError::NotEnabled) => assert!(m == before),
             Err(e) => panic!("{e:?} at {step:?} in {before:?}"),
             Ok(outcome) => {
-                note(&mut seen, outcome, &m, start_frame);
+                note(&mut seen, step, outcome, &m, start_frame);
                 if let Err(b) = m.check() {
                     panic!("{b:?} after {step:?} in {before:?}");
                 }
@@ -797,4 +1039,5 @@ fn random_runs_of_three_cores_keep_every_invariant() {
     eprintln!("random, {total} steps: {seen:?}");
     assert!(seen.waiting > 0 && seen.busy > 0 && seen.preempted > 0);
     assert!(seen.sealed > 0 && seen.freed > 0);
+    assert!(seen.tables_out > 0 && seen.table_busy > 0 && seen.cached > 0);
 }

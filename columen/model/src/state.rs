@@ -62,7 +62,7 @@ pub enum Kind {
     /// A page of memory.
     Frame,
     /// What a thread's memory accesses go through: frames are mapped into
-    /// it. Page tables themselves are not modelled.
+    /// it, through the page table installed in it.
     AddressSpace,
     /// What one device's memory accesses go through (an IOMMU context).
     DmaDomain,
@@ -71,7 +71,10 @@ pub enum Kind {
     /// each is made by `retype`, so it is zeroed and paid for by its
     /// owner. It is never a frame: nothing maps it, seals it or endorses
     /// it, or its holder could write its own translations (review finding
-    /// C18-1). Where a table is installed is not modelled.
+    /// C18-1). It is installed in one address space or DMA domain at a
+    /// time (`map_table`), and mappings are entries in it. The model has
+    /// one table per space and no addresses: "the table for this address
+    /// is missing" is "this space has no table".
     PageTable,
     /// The right to map frames executable. A control object: made by the
     /// kernel at boot, never from untyped memory.
@@ -214,6 +217,13 @@ pub struct Mapping {
     pub access: Access,
     /// Whether `space` is a DMA domain.
     pub dma: bool,
+    /// The page table that holds the entry, with that object's birth
+    /// stamp. Removing the mapping looks at this object and at nothing
+    /// else: if it is gone, or was made anew from the same memory, only
+    /// the record is cleared (kernel spec §3.6, review findings C19-2 and
+    /// C19-5).
+    pub table: ObjId,
+    pub(crate) table_born: u64,
     /// Executable mappings only: the slot of the ticket or bound grant
     /// that allowed it. That capability records this slot in turn, so
     /// that removing it removes the mapping (review finding C7-1).
@@ -256,6 +266,12 @@ pub enum Error {
     /// somewhere when asked to seal it or map it executable, or executable
     /// somewhere when asked to map it writable.
     MappingConflict,
+    /// The address space or DMA domain has no page table where the
+    /// mapping would go. `map` never makes one: install one with
+    /// `map_table` and call again.
+    NotConfigured,
+    /// The page table still holds entries: unmap what is in it first.
+    NotEmpty,
     /// The new capability would be more than [`MAX_DEPTH`] derivations
     /// from the top of its tree. Derivations whose capabilities have since
     /// been deleted still count; `move` does not add one.
@@ -331,6 +347,16 @@ pub(crate) struct Obj {
     /// memory with it, even when no capability names it any more. Always
     /// zero in the capability model on its own; the joined model counts.
     pub(crate) held: u32,
+    /// Page table only: the address space or DMA domain it is installed
+    /// in, with that object's birth stamp.
+    pub(crate) installed: Option<(ObjId, u64)>,
+    /// Page table only: mappings recorded as entries of this table. A
+    /// table that is not installed can still hold entries (its space was
+    /// destroyed); it is installed again only when they are gone.
+    pub(crate) entries: u32,
+    /// Address space or DMA domain only: the page table installed in it,
+    /// with that object's birth stamp.
+    pub(crate) table: Option<(ObjId, u64)>,
     /// Number of slots naming this object whose revoke is in progress.
     /// While it is non-zero nothing can be derived from the object or from
     /// anything made from its memory.
@@ -389,6 +415,9 @@ impl Obj {
         children: 0,
         watermark: 0,
         held: 0,
+        installed: None,
+        entries: 0,
+        table: None,
         revokes: 0,
         dying: false,
         scan: 0,
@@ -772,11 +801,33 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// Whether a mapping record still leads anywhere: the address space or
-    /// DMA domain it names still exists.
+    /// DMA domain it names still exists, and the page table that holds the
+    /// entry is still the one installed there.
     pub(crate) fn mapping_live(&self, m: &Mapping) -> bool {
-        self.objs
+        let space = self
+            .objs
             .get(usize::from(m.space.0))
-            .is_some_and(|o| o.kind.is_some() && o.born == m.space_born)
+            .is_some_and(|o| o.kind.is_some() && o.born == m.space_born);
+        space
+            && self.objs.get(usize::from(m.table.0)).is_some_and(|o| {
+                o.kind == Some(Kind::PageTable)
+                    && o.born == m.table_born
+                    && o.installed == Some((m.space, m.space_born))
+            })
+    }
+
+    /// The page table installed in an address space or DMA domain, if the
+    /// object is one and has one.
+    pub fn table_of(&self, space: ObjId) -> Option<ObjId> {
+        let o = self.objs.get(usize::from(space.0))?;
+        o.table.map(|(t, _)| t)
+    }
+
+    /// How many entries a page table holds. `None` if the object is not a
+    /// page table.
+    pub fn table_entries(&self, table: ObjId) -> Option<u32> {
+        let o = self.objs.get(usize::from(table.0))?;
+        (o.kind == Some(Kind::PageTable)).then_some(o.entries)
     }
 
     /// The kind of a live object, or `None` if the table entry is free or

@@ -31,13 +31,23 @@
 //!   while that record is unanswered.
 //! - **The IOMMU is a party.** A record that names a device mapping, or
 //!   a destroyed DMA domain, also waits for the IOMMU to answer.
+//! - **A pointer to a page table is a translation too** (§5.5 rule 8).
+//!   Each core, and the IOMMU, remembers the table it last walked
+//!   through. Taking a table out of its address space, by
+//!   `PageTable.Unmap` or by deleting its last capability, is one record
+//!   for the whole address space, whether or not the table was empty.
+//!   The table object is held until the record is retired: its memory is
+//!   not made into anything else, and it is not installed anywhere
+//!   (`MapTable` returns "busy"), while a core may still walk through
+//!   it. What was mapped beneath a deleted table is let go of only when
+//!   that record has been answered (review findings C19-1 and C20-1).
 //!
 //! One locked section is one step here. How the lock is taken and how a
 //! core waits is [`Machine`](crate::Machine)'s subject and is not
 //! repeated. Also left out: addresses (each mapping is told from the
-//! others by the capability it was made through), translation tables as
-//! installed objects, and which address space a core runs in (a core may
-//! load any live mapping).
+//! others by the capability it was made through, and an address space
+//! has one page table), and which address space a core runs in (a core
+//! may load any live mapping).
 
 use crate::state::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 
@@ -67,6 +77,16 @@ pub struct Translation {
     /// It stands for the address: two mappings of one frame in one
     /// address space are two translations (review finding C23-2).
     made: u64,
+}
+
+/// A table pointer a core or the IOMMU remembers: this table is where
+/// the translations of that address space are.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Walk {
+    space: ObjId,
+    space_born: u64,
+    table: ObjId,
+    table_born: u64,
 }
 
 /// A kernel call: an operation of the capability model.
@@ -109,6 +129,10 @@ pub enum KernelCall {
         grant: SlotRef,
         dst: SlotRef,
     },
+    /// `AddressSpace.MapTable` or `DMADomain.MapTable`.
+    MapTable { table: SlotRef, space: SlotRef },
+    /// `PageTable.Unmap`.
+    UnmapTable { table: SlotRef },
 }
 
 /// One thing that happens. Steps of different cores interleave freely.
@@ -134,6 +158,16 @@ pub enum JoinStep {
     /// the capability in `slot`, and the IOMMU caches the translation.
     DeviceTouch {
         /// The frame capability whose device mapping is loaded.
+        slot: SlotRef,
+    },
+    /// A core (or, with no core named, the IOMMU for a device) does not
+    /// walk from the root: it reads the entry of the mapping made through
+    /// the capability in `slot` through the table pointer it remembers,
+    /// whatever has become of that table since.
+    CachedTouch {
+        /// The core, or `None` for the IOMMU.
+        core: Option<usize>,
+        /// The frame capability whose mapping is an entry of the table.
         slot: SlotRef,
     },
     /// A core serves the invalidation requests it has.
@@ -193,6 +227,12 @@ pub struct JoinRules {
     pub dead_waits: bool,
     /// A record that names a device mapping waits for the IOMMU.
     pub iommu_answers: bool,
+    /// Taking a page table out of an address space that stays is told to
+    /// the other cores and waited for, like the removal of a mapping.
+    pub table_shoot_down: bool,
+    /// A page table that was taken out is held, and installed nowhere,
+    /// until the record is retired.
+    pub hold_tables: bool,
 }
 
 impl JoinRules {
@@ -203,6 +243,8 @@ impl JoinRules {
         hold_frames: true,
         dead_waits: true,
         iommu_answers: true,
+        table_shoot_down: true,
+        hold_tables: true,
     };
 }
 
@@ -217,6 +259,13 @@ pub enum JoinBroken {
     /// A core holds a translation to a frame object that no longer
     /// exists: its memory may be anything now.
     FreedFrame,
+    /// A core remembers a pointer to a page table that no longer exists:
+    /// it would walk whatever the memory holds now.
+    FreedTable,
+    /// A core remembers a pointer to a page table that is not where the
+    /// core thinks it is, and no record that still waits for that core
+    /// says so; or the table is already installed somewhere else.
+    StaleWalk,
     /// A core can write a sealed frame.
     SealedWritable,
     /// A frame can be written by one party and run by another, at least
@@ -239,8 +288,12 @@ pub enum JoinError {
 struct Record<const O: usize, const K: usize> {
     /// The mappings removed.
     mappings: [Option<Translation>; BATCH],
-    /// The address spaces destroyed, by object, with their birth stamps.
+    /// The address spaces destroyed, or that a page table was taken out
+    /// of, by object, with their birth stamps.
     spaces: [Option<u64>; O],
+    /// The page tables taken out, by object: held until the record is
+    /// retired.
+    tables: [bool; O],
     /// The cores that have not answered yet.
     waiting: [bool; K],
     /// Whether the IOMMU has yet to answer.
@@ -271,6 +324,9 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     tlbs: [[Option<Translation>; TLB]; K],
     /// The translations the IOMMU caches for devices.
     iotlb: [Option<Translation>; TLB],
+    /// The table pointer each core remembers, and the IOMMU's.
+    walks: [Option<Walk>; K],
+    iowalk: Option<Walk>,
     /// Each core's record; a core with a record is waiting in the kernel.
     records: [Option<Record<O, K>>; K],
 }
@@ -288,6 +344,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             rules,
             tlbs: [[None; TLB]; K],
             iotlb: [None; TLB],
+            walks: [None; K],
+            iowalk: None,
             records: [None; K],
         }
     }
@@ -335,6 +393,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// address space or DMA domain it names still exists. `None` for an
     /// empty slot and a capability without a mapping.
     fn translation(caps: &State<O, CN>, slot: SlotRef) -> Option<(Translation, bool)> {
+        Self::entry(caps, slot).map(|(t, live, _)| (t, live))
+    }
+
+    /// The same, with the table pointer a walk to the entry goes through.
+    fn entry(caps: &State<O, CN>, slot: SlotRef) -> Option<(Translation, bool, Walk)> {
         let (m, frame) = caps.recorded_mapping(slot)?;
         let frame_born = caps.objs.get(usize::from(frame.0))?.born;
         let made = caps
@@ -353,6 +416,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 made,
             },
             caps.mapping_live(&m),
+            Walk {
+                space: m.space,
+                space_born: m.space_born,
+                table: m.table,
+                table_born: m.table_born,
+            },
         ))
     }
 
@@ -421,6 +490,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::Unmap { frame } => done(caps.unmap(frame)),
             KernelCall::Seal { frame } => done(caps.seal(frame)),
             KernelCall::Endorse { frame, grant, dst } => done(caps.endorse(frame, grant, dst)),
+            KernelCall::MapTable { table, space } => done(caps.map_table(table, space)),
+            KernelCall::UnmapTable { table } => done(caps.unmap_table(table)),
         }
     }
 
@@ -441,22 +512,52 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if core >= K || self.is_waiting(core) {
                     return Err(JoinError::NotEnabled);
                 }
-                let Some((t, true)) = Self::translation(&self.caps, slot) else {
+                let Some((t, true, w)) = Self::entry(&self.caps, slot) else {
                     return Ok(JoinOutcome::Fault);
                 };
                 if t.dma {
                     return Ok(JoinOutcome::Fault);
                 }
+                *self.walks.get_mut(core).ok_or(JoinError::Internal)? = Some(w);
                 Self::load(self.tlbs.get_mut(core).ok_or(JoinError::Internal)?, t)
             }
             JoinStep::DeviceTouch { slot } => {
-                let Some((t, true)) = Self::translation(&self.caps, slot) else {
+                let Some((t, true, w)) = Self::entry(&self.caps, slot) else {
                     return Ok(JoinOutcome::Fault);
                 };
                 if !t.dma {
                     return Ok(JoinOutcome::Fault);
                 }
+                self.iowalk = Some(w);
                 Self::load(&mut self.iotlb, t)
+            }
+            JoinStep::CachedTouch { core, slot } => {
+                if core.is_some_and(|c| c >= K || self.is_waiting(c)) {
+                    return Err(JoinError::NotEnabled);
+                }
+                let cached = match core {
+                    Some(c) => self.walks.get(c).copied().flatten(),
+                    None => self.iowalk,
+                };
+                let (Some(c), Some((t, _, w))) = (cached, Self::entry(&self.caps, slot)) else {
+                    return Ok(JoinOutcome::Fault);
+                };
+                // The entry is read where the pointer leads: in this
+                // table, if the mapping is still written there.
+                if (c.table, c.table_born) != (w.table, w.table_born) || t.dma != core.is_none() {
+                    return Ok(JoinOutcome::Fault);
+                }
+                // It is a translation of the address space the pointer
+                // was remembered for, whatever the kernel thinks now.
+                let t = Translation {
+                    space: c.space,
+                    space_born: c.space_born,
+                    ..t
+                };
+                match core {
+                    Some(c) => Self::load(self.tlbs.get_mut(c).ok_or(JoinError::Internal)?, t),
+                    None => Self::load(&mut self.iotlb, t),
+                }
             }
             JoinStep::IommuServe => {
                 let mut any = false;
@@ -471,6 +572,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                             *held = None;
                         }
                     }
+                    if self
+                        .iowalk
+                        .is_some_and(|w| record.names_space(w.space, w.space_born))
+                    {
+                        self.iowalk = None;
+                    }
                 }
                 if any {
                     Ok(JoinOutcome::Stepped)
@@ -480,6 +587,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
             JoinStep::Serve { core } => {
                 let tlb = self.tlbs.get_mut(core).ok_or(JoinError::NotEnabled)?;
+                let walk = self.walks.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let mut any = false;
                 for record in self.records.iter_mut().flatten() {
                     let Some(flag) = record.waiting.get_mut(core) else {
@@ -494,6 +602,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                         if held.is_some_and(|t| record.covers(&t)) {
                             *held = None;
                         }
+                    }
+                    if walk.is_some_and(|w| record.names_space(w.space, w.space_born)) {
+                        *walk = None;
                     }
                 }
                 if any {
@@ -512,6 +623,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     for m in record.mappings.iter().flatten() {
                         self.caps.let_go(m.frame).map_err(|_| JoinError::Internal)?;
                     }
+                }
+                for (id, _) in record.tables.iter().enumerate().filter(|(_, t)| **t) {
+                    let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
+                    self.caps
+                        .let_go(ObjId(id))
+                        .map_err(|_| JoinError::Internal)?;
                 }
                 Ok(match record.then {
                     Progress::Done => JoinOutcome::Done,
@@ -610,6 +727,20 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 return Ok(JoinOutcome::Busy);
             }
         }
+        // Rule 8: a table that was taken out goes in nowhere while a core
+        // may still walk through it.
+        if let KernelCall::MapTable { table, .. } = call {
+            let held = self
+                .caps
+                .cap(table)
+                .ok()
+                .flatten()
+                .and_then(|c| self.caps.objs.get(usize::from(c.obj.0)))
+                .is_some_and(|o| o.kind == Some(Kind::PageTable) && o.held > 0);
+            if held {
+                return Ok(JoinOutcome::Busy);
+            }
+        }
         let (call, after, progress) = match self.attempt(call) {
             Ok(found) => found,
             Err(Error::Internal) => return Err(JoinError::Internal),
@@ -663,26 +794,55 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 _ => {}
             }
         }
+        // Page tables the call takes out of where they were: by
+        // `PageTable.Unmap`, with their last capability, or with their
+        // address space. Where the address space stays, the removal of
+        // the pointer is an invalidation of the whole of it.
+        let mut tables = [false; O];
+        for ((before, now), out) in self
+            .caps
+            .objs
+            .iter()
+            .zip(after.objs.iter())
+            .zip(tables.iter_mut())
+        {
+            let (Some(Kind::PageTable), Some((space, born))) = (before.kind, before.installed)
+            else {
+                continue;
+            };
+            if now.kind.is_some() && now.born == before.born && now.installed == before.installed {
+                continue;
+            }
+            let place = spaces
+                .get_mut(usize::from(space.0))
+                .ok_or(JoinError::Internal)?;
+            if place.is_none() && self.rules.table_shoot_down {
+                *place = Some(born);
+                device |= self.caps.object_kind(space) == Some(Kind::DmaDomain);
+            }
+            *out = place.is_some() && self.rules.hold_tables;
+        }
         if mappings.iter().all(Option::is_none) && spaces.iter().all(Option::is_none) {
             self.caps = after;
             return Ok(outcome);
         }
-        // The frames stay until every party has answered, whatever
-        // happens to their capabilities in this call or later.
+        // The frames and tables stay until every party has answered,
+        // whatever happens to their capabilities in this call or later.
         if self.rules.hold_frames {
             for m in mappings.iter().flatten() {
                 self.caps.hold(m.frame).map_err(|_| JoinError::Internal)?;
             }
-            // The same call again, on the real state, now that the frames
-            // are held.
-            let again = Self::apply(&mut self.caps, call).map_err(|_| JoinError::Internal)?;
-            if again != progress {
-                return Err(JoinError::Internal);
-            }
-        } else {
-            self.caps = after;
         }
-        self.post(core, mappings, spaces, device, progress)
+        for (id, _) in tables.iter().enumerate().filter(|(_, t)| **t) {
+            let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
+            self.caps.hold(ObjId(id)).map_err(|_| JoinError::Internal)?;
+        }
+        // The same call again, on the real state, now that they are held.
+        let again = Self::apply(&mut self.caps, call).map_err(|_| JoinError::Internal)?;
+        if again != progress {
+            return Err(JoinError::Internal);
+        }
+        self.post(core, mappings, spaces, tables, device, progress)
     }
 
     /// Whether the call is a `Retype` from untyped memory in which a held
@@ -715,6 +875,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         core: usize,
         mappings: [Option<Translation>; BATCH],
         spaces: [Option<u64>; O],
+        tables: [bool; O],
         device: bool,
         then: Progress,
     ) -> Result<JoinOutcome, JoinError> {
@@ -723,6 +884,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         let record = Record {
             mappings,
             spaces,
+            tables,
             waiting,
             iommu: device && self.rules.iommu_answers,
             then,
@@ -731,6 +893,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             if held.is_some_and(|t| record.covers(&t)) {
                 *held = None;
             }
+        }
+        let walk = self.walks.get_mut(core).ok_or(JoinError::Internal)?;
+        if walk.is_some_and(|w| record.names_space(w.space, w.space_born)) {
+            *walk = None;
         }
         let place = self.records.get_mut(core).ok_or(JoinError::Internal)?;
         if place.is_some() {
@@ -755,7 +921,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 return Err(JoinBroken::Requests);
             }
         }
-        // Each frame is held once for every record entry that names it.
+        // Each frame is held once for every record entry that names it,
+        // and each page table once for every record that took it out.
         for (id, o) in self.caps.objs.iter().enumerate() {
             let named = self
                 .records
@@ -764,9 +931,44 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .flat_map(|r| r.mappings.iter().flatten())
                 .filter(|m| usize::from(m.frame.0) == id)
                 .count();
-            let expected = if self.rules.hold_frames { named } else { 0 };
-            if usize::try_from(o.held).ok() != Some(expected) {
+            let frames = if self.rules.hold_frames { named } else { 0 };
+            let tables = self
+                .records
+                .iter()
+                .flatten()
+                .filter(|r| r.tables.get(id).copied() == Some(true))
+                .count();
+            if usize::try_from(o.held).ok() != frames.checked_add(tables) {
                 return Err(JoinBroken::Requests);
+            }
+        }
+        // The table pointers the cores and the IOMMU remember.
+        let pointers = self
+            .walks
+            .iter()
+            .enumerate()
+            .map(|(core, w)| (Some(core), w))
+            .chain(core::iter::once((None, &self.iowalk)));
+        for (party, walk) in pointers {
+            let Some(w) = walk else { continue };
+            let table = self
+                .caps
+                .objs
+                .get(usize::from(w.table.0))
+                .filter(|o| o.kind == Some(Kind::PageTable) && o.born == w.table_born);
+            let Some(table) = table else {
+                return Err(JoinBroken::FreedTable);
+            };
+            let told = self.records.iter().flatten().any(|r| {
+                r.names_space(w.space, w.space_born)
+                    && match party {
+                        Some(core) => r.waiting.get(core).copied() == Some(true),
+                        None => r.iommu,
+                    }
+            });
+            let there = table.installed == Some((w.space, w.space_born));
+            if !there && !(told && table.installed.is_none()) {
+                return Err(JoinBroken::StaleWalk);
             }
         }
         // The cores, and the IOMMU as one more holder of translations.

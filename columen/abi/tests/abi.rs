@@ -242,6 +242,8 @@ fn the_models_errors_have_abi_codes() {
         M::NotSealed => Some(Error::NotSealed),
         M::MappingConflict => Some(Error::MappingConflict),
         M::TooDeep => Some(Error::TooDeep),
+        M::NotConfigured => Some(Error::NotConfigured),
+        M::NotEmpty => Some(Error::NotEmpty),
         // A limit of the model's object table, not of the kernel.
         M::NoObjects => None,
         // Never returned to anyone: the kernel stops instead.
@@ -264,6 +266,8 @@ fn the_models_errors_have_abi_codes() {
         M::NotSealed,
         M::MappingConflict,
         M::TooDeep,
+        M::NotConfigured,
+        M::NotEmpty,
         M::Internal,
     ] {
         if let Some(abi) = code(e) {

@@ -267,6 +267,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.vacate(node)?;
         let o = self.obj_mut(cap.obj)?;
         o.caps = o.caps.checked_sub(1).ok_or(Error::Internal)?;
+        let o = *o;
+        // The last capability to a page table, an address space or a DMA
+        // domain is gone: the table comes out as it is, at once, whether
+        // or not the object itself must wait for an invalidation.
+        if o.caps == 0 {
+            self.detach(cap.obj)?;
+        }
         // An untyped object with live objects in it stays until they go,
         // and a frame some core may still reach until it has been told.
         if o.caps == 0 && o.children == 0 && o.held == 0 {
@@ -275,11 +282,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
-    /// An invalidation record now names the frame: keep the object, and
-    /// its memory, until the record is retired.
+    /// An invalidation record now names the frame or page table: keep the
+    /// object, and its memory, until the record is retired.
     pub(crate) fn hold(&mut self, frame: ObjId) -> Result<(), Error> {
         let o = self.obj_mut(frame)?;
-        if o.kind != Some(Kind::Frame) {
+        if !matches!(o.kind, Some(Kind::Frame | Kind::PageTable)) {
             return Err(Error::Internal);
         }
         o.held = o.held.checked_add(1).ok_or(Error::Internal)?;

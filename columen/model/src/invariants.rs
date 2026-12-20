@@ -65,6 +65,10 @@ pub enum Violation {
     Overlap(ObjId, ObjId),
     /// A CNode's destruction cursor is wrong.
     Scan(ObjId),
+    /// A page table and the space it is installed in do not name each
+    /// other, a table's count differs from the mappings recorded as its
+    /// entries, or something that is not a table has a count.
+    TableAccounting(ObjId),
     /// A mapping is recorded where none can be: not in a frame capability,
     /// writable without the write right, or executable in a DMA domain.
     BadMapping(SlotRef),
@@ -361,11 +365,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 }
                 continue;
             };
-            let held = kind == Kind::Frame && o.held > 0;
+            let holdable = matches!(kind, Kind::Frame | Kind::PageTable);
+            let held = holdable && o.held > 0;
             if o.caps == 0 && !o.dying && !held && !(kind == Kind::Untyped && o.children > 0) {
                 return Err(Violation::Unreachable(id));
             }
-            if kind != Kind::Frame && o.held != 0 {
+            if !holdable && o.held != 0 {
                 return Err(Violation::Unreachable(id));
             }
             if kind != Kind::Untyped && (o.children != 0 || o.watermark != 0) {
@@ -572,6 +577,54 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// A page table and its space name each other, and a table counts
+    /// exactly the mappings recorded as its entries.
+    fn check_table(&self, id: ObjId, o: &Obj) -> Check {
+        let bad = Err(Violation::TableAccounting(id));
+        let is_table = o.kind == Some(Kind::PageTable);
+        let is_space = matches!(o.kind, Some(Kind::AddressSpace | Kind::DmaDomain));
+        if !is_table && (o.installed.is_some() || o.entries != 0) {
+            return bad;
+        }
+        if !is_space && o.table.is_some() {
+            return bad;
+        }
+        let other = |link: Option<(ObjId, u64)>| {
+            link.map(|(x, born)| {
+                self.objs
+                    .get(usize::from(x.0))
+                    .filter(|p| p.kind.is_some() && p.born == born)
+            })
+        };
+        // Installed means reachable by a walk: only a table that still
+        // has a capability is, and its space names it back.
+        match other(o.installed) {
+            None => {}
+            Some(Some(p)) if p.table == Some((id, o.born)) && o.caps != 0 => {}
+            Some(_) => return bad,
+        }
+        match other(o.table) {
+            None => {}
+            Some(Some(p))
+                if p.kind == Some(Kind::PageTable) && p.installed == Some((id, o.born)) => {}
+            Some(_) => return bad,
+        }
+        if is_table {
+            let n = self
+                .slot_refs()
+                .filter(|(_, s)| {
+                    s.cap.is_some()
+                        && s.mapping
+                            .is_some_and(|m| m.table == id && m.table_born == o.born)
+                })
+                .count();
+            if u32::try_from(n).ok() != Some(o.entries) {
+                return bad;
+            }
+        }
+        Ok(())
+    }
+
     /// The rules of frames: executable or writable, never both; sealed
     /// means never written again; every mapping belongs to a capability.
     fn check_frames(&self) -> Check {
@@ -649,6 +702,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if o.kind.is_some_and(|k| k != Kind::Untyped) && !o.zeroed {
                 return Err(Violation::NotZeroed(id));
             }
+            self.check_table(id, o)?;
             let count = |access: Access, dma: bool| {
                 let n = self
                     .slot_refs()

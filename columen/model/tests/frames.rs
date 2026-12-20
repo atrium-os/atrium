@@ -10,7 +10,7 @@ use columen_model::{
     Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State, FRAME_BITS, MAX_FRAME_BITS,
 };
 
-type S = State<16, 12>;
+type S = State<20, 16>;
 const BIG: u32 = 1_000_000;
 
 fn root(index: u16) -> SlotRef {
@@ -32,8 +32,11 @@ const SPACE: u16 = 3;
 const OTHER_SPACE: u16 = 4;
 const DEVICE: u16 = 5;
 const GRANT: u16 = 6;
+/// The page tables of `SPACE`, `OTHER_SPACE` and `DEVICE`.
+const TABLES: [u16; 3] = [12, 13, 15];
 
-/// A frame, two address spaces, a DMA domain and an unbound exec grant.
+/// A frame, two address spaces and a DMA domain, each with a page table,
+/// and an unbound exec grant.
 fn world() -> S {
     let mut s = S::boot_full(20).unwrap();
     let u = S::BOOT_UNTYPED_SLOT;
@@ -42,6 +45,12 @@ fn world() -> S {
     ok(s.make_dma_domain(u, S::iommu_control_slot(), root(DEVICE)));
     // The root task's grant, as the kernel handed it over at boot.
     ok(s.move_cap(S::exec_grant_slot(), root(GRANT)));
+    // Each space gets its page table; the capabilities stay out of the
+    // way in the last slots.
+    ok(s.retype(u, Kind::PageTable, 0, &TABLES.map(root)));
+    for (table, space) in TABLES.into_iter().zip([SPACE, OTHER_SPACE, DEVICE]) {
+        ok(s.map_table(root(table), root(space)));
+    }
     s.check().unwrap();
     s
 }
@@ -393,6 +402,7 @@ fn a_grant_bound_to_a_destroyed_address_space_is_no_use() {
     ok(s.bind_grant(root(GRANT), root(SPACE), root(9)));
     assert_eq!(s.delete(root(SPACE), BIG), Ok(Progress::Done));
     ok(s.retype(S::BOOT_UNTYPED_SLOT, Kind::AddressSpace, 0, &[root(SPACE)]));
+    ok(s.map_table(root(TABLES[0]), root(SPACE)));
     assert_eq!(
         s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(9))),
         Err(Error::NoRights)
@@ -688,6 +698,8 @@ fn a_large_frame_is_one_frame_with_one_seal_and_one_ticket() {
     // One large page of program text.
     ok(s.retype(u, Kind::Frame, MAX_FRAME_BITS, &[root(FRAME)]));
     ok(s.retype(u, Kind::AddressSpace, 0, &[root(SPACE)]));
+    ok(s.retype(u, Kind::PageTable, 0, &[root(TABLES[0])]));
+    ok(s.map_table(root(TABLES[0]), root(SPACE)));
     ok(s.seal(root(FRAME)));
     ok(s.endorse(root(FRAME), S::exec_grant_slot(), root(GRANT)));
     ok(s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(GRANT))));
@@ -757,5 +769,137 @@ fn a_page_table_is_made_zeroed_and_is_never_a_frame() {
     assert!(s == before);
     // It is an ordinary object otherwise: deleting its capability frees it.
     ok(s.delete(root(TABLE), BIG).map(|_| ()));
+    s.check().unwrap();
+}
+
+/// Kernel spec §3.6: `map` never makes a table, only an empty table is
+/// installed, and in one place.
+#[test]
+fn a_mapping_needs_a_table_and_a_table_is_installed_empty_in_one_place() {
+    const NEW: u16 = 7;
+    let mut s = world();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let table = obj_of(&s, root(TABLES[0]));
+    assert_eq!(s.table_of(obj_of(&s, root(SPACE))), Some(table));
+    assert_eq!(s.table_entries(table), Some(0));
+    assert_eq!(s.table_entries(obj_of(&s, root(FRAME))), None);
+
+    // A space with no table maps nothing, whatever the access.
+    ok(s.retype(u, Kind::AddressSpace, 0, &[root(NEW)]));
+    let before = s.clone();
+    for access in [Access::Read, Access::Write] {
+        assert_eq!(
+            s.map(root(FRAME), root(NEW), access, None),
+            Err(Error::NotConfigured)
+        );
+    }
+    assert!(s == before);
+    // Installed tables stay where they are, and a space has one.
+    assert_eq!(
+        s.map_table(root(TABLES[0]), root(NEW)),
+        Err(Error::AlreadyMapped)
+    );
+    ok(s.retype(u, Kind::PageTable, 0, &[root(8)]));
+    assert_eq!(s.map_table(root(8), root(SPACE)), Err(Error::AlreadyMapped));
+    // Both capabilities need the write right, and both must be what
+    // they stand for.
+    ok(s.copy(root(8), root(9), Rights::READ));
+    ok(s.copy(root(NEW), root(10), Rights::READ));
+    assert_eq!(s.map_table(root(9), root(NEW)), Err(Error::NoRights));
+    assert_eq!(s.map_table(root(8), root(10)), Err(Error::NoRights));
+    assert_eq!(s.map_table(root(FRAME), root(NEW)), Err(Error::WrongKind));
+    assert_eq!(s.map_table(root(8), root(FRAME)), Err(Error::WrongKind));
+    assert_eq!(s.map_table(root(8), root(8)), Err(Error::WrongKind));
+    assert_eq!(s.unmap_table(root(8)), Err(Error::NotMapped));
+    assert_eq!(s.unmap_table(root(NEW)), Err(Error::WrongKind));
+    ok(s.delete(root(9), BIG).map(|_| ()));
+    ok(s.delete(root(10), BIG).map(|_| ()));
+    ok(s.delete(root(8), BIG).map(|_| ()));
+    s.check().unwrap();
+
+    // A table that holds an entry stays in: unmap what is in it first.
+    ok(s.map(root(FRAME), root(SPACE), Access::Write, None));
+    assert_eq!(s.table_entries(table), Some(1));
+    assert_eq!(s.mapping(root(FRAME)).unwrap().unwrap().table, table);
+    assert_eq!(s.unmap_table(root(TABLES[0])), Err(Error::NotEmpty));
+    ok(s.copy(root(TABLES[0]), root(9), Rights::READ));
+    assert_eq!(s.unmap_table(root(9)), Err(Error::NoRights));
+    ok(s.unmap(root(FRAME)));
+    assert_eq!(s.unmap_table(root(9)), Err(Error::NoRights));
+    ok(s.unmap_table(root(TABLES[0])));
+    assert_eq!(s.unmap_table(root(TABLES[0])), Err(Error::NotMapped));
+    assert_eq!(
+        s.map(root(FRAME), root(SPACE), Access::Read, None),
+        Err(Error::NotConfigured)
+    );
+    // Taken out empty, it goes in anywhere, a DMA domain included.
+    ok(s.map_table(root(TABLES[0]), root(NEW)));
+    ok(s.map(root(FRAME), root(NEW), Access::Write, None));
+    assert_eq!(s.store(root(FRAME)), Ok(()));
+    s.check().unwrap();
+}
+
+/// Kernel spec §3.6: deleting the last capability to a table cannot be
+/// refused, so the table comes out as it is. What was mapped through it
+/// leads nowhere, is still counted, and never touches a later table.
+#[test]
+fn deleting_a_table_cuts_off_what_was_mapped_through_it() {
+    let mut s = world();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let old = obj_of(&s, root(TABLES[0]));
+    ok(s.map(root(FRAME), root(SPACE), Access::Write, None));
+    ok(s.store(root(FRAME)));
+    ok(s.delete(root(TABLES[0]), BIG).map(|_| ()));
+    s.check().unwrap();
+    assert_eq!(s.table_of(obj_of(&s, root(SPACE))), None);
+    assert_eq!(s.store(root(FRAME)), Err(Error::NotMapped));
+    // The count errs on the side of refusing until the holder unmaps.
+    assert_eq!(s.seal(root(FRAME)), Err(Error::MappingConflict));
+    assert_eq!(
+        s.map(root(FRAME), root(SPACE), Access::Read, None),
+        Err(Error::AlreadyMapped)
+    );
+    // A new table made from the same memory is another table: the old
+    // record is not one of its entries, and removing the old record
+    // takes nothing from it (review findings C19-2 and C19-5).
+    ok(s.retype(u, Kind::PageTable, 0, &[root(TABLES[0])]));
+    let new = obj_of(&s, root(TABLES[0]));
+    assert_eq!(new, old, "the test needs the object entry to be reused");
+    ok(s.map_table(root(TABLES[0]), root(SPACE)));
+    assert_eq!(s.store(root(FRAME)), Err(Error::NotMapped));
+    ok(s.copy(root(FRAME), root(7), Rights::READ));
+    ok(s.map(root(7), root(SPACE), Access::Read, None));
+    assert_eq!(s.table_entries(new), Some(1));
+    s.check().unwrap();
+    ok(s.unmap(root(FRAME)));
+    assert_eq!(s.table_entries(new), Some(1));
+    ok(s.seal(root(FRAME)));
+    s.check().unwrap();
+}
+
+/// A table whose address space was destroyed is out, with its entries:
+/// it is installed again only when each has been removed.
+#[test]
+fn a_table_of_a_destroyed_space_is_emptied_before_it_is_used_again() {
+    let mut s = world();
+    let table = obj_of(&s, root(TABLES[0]));
+    ok(s.map(root(FRAME), root(SPACE), Access::Write, None));
+    ok(s.delete(root(SPACE), BIG).map(|_| ()));
+    s.check().unwrap();
+    assert_eq!(s.table_entries(table), Some(1));
+    assert_eq!(s.unmap_table(root(TABLES[0])), Err(Error::NotMapped));
+    ok(s.retype(S::BOOT_UNTYPED_SLOT, Kind::AddressSpace, 0, &[root(SPACE)]));
+    // Installed as it is, the old entry would be a translation of the
+    // new address space that nobody asked for.
+    assert_eq!(
+        s.map_table(root(TABLES[0]), root(SPACE)),
+        Err(Error::NotEmpty)
+    );
+    assert_eq!(s.store(root(FRAME)), Err(Error::NotMapped));
+    ok(s.unmap(root(FRAME)));
+    assert_eq!(s.table_entries(table), Some(0));
+    ok(s.map_table(root(TABLES[0]), root(SPACE)));
+    ok(s.map(root(FRAME), root(SPACE), Access::Write, None));
+    ok(s.store(root(FRAME)));
     s.check().unwrap();
 }

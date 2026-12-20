@@ -13,11 +13,18 @@
 //!   the capability it was made through, one per capability, so deleting or
 //!   revoking the capability removes the mapping with no search.
 //!
-//! Page tables are not modelled: a mapping is "this capability maps its
-//! frame into that address space with this access". Nor is the window in
-//! which another core's TLB still holds an entry that was just removed;
-//! that belongs to the model of locking and shootdown (review finding
-//! C1-9), and until it exists the counters here must be read as counting a
+//! A mapping is "this capability maps its frame into that address space
+//! with this access", and it is an entry in the page table installed in
+//! that address space. The kernel never makes a table: `map` refuses
+//! where none is installed. One table per space and no addresses; the
+//! rules that matter here are who may install a table, that only an empty
+//! one is installed, in one place, and that a mapping is removed by
+//! looking at the table object that holds it and never by a walk from the
+//! root (kernel spec §3.6).
+//!
+//! The window in which another core's TLB still holds an entry that was
+//! just removed is not here: it belongs to the joined model
+//! (`joined.rs`), and on its own this model must be read as counting a
 //! mapping until its shootdown has completed.
 
 use crate::state::{Access, Error, Kind, Mapping, ObjId, Rights, SlotRef, State};
@@ -33,6 +40,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let frame = s.cap.ok_or(Error::Internal)?.obj;
         if let Some(g) = m.via {
             self.slot_mut(g)?.runs = None;
+        }
+        // The entry is cleared in the table that holds it, if that table
+        // still exists; installed or not makes no difference.
+        let t = self.obj_mut(m.table)?;
+        if t.kind == Some(Kind::PageTable) && t.born == m.table_born {
+            t.entries = t.entries.checked_sub(1).ok_or(Error::Internal)?;
         }
         let o = self.obj_mut(frame)?;
         let counter = match (m.access, m.dma) {
@@ -58,7 +71,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`, `AlreadyMapped`,
     /// `Sealed` (writable mapping of a sealed frame), `MappingConflict`
     /// (writable while executable somewhere, or the reverse), `BadArgument`
-    /// (executable in a DMA domain).
+    /// (executable in a DMA domain), `NotConfigured` (no page table is
+    /// installed in the space).
     pub fn map(
         &mut self,
         frame: SlotRef,
@@ -86,7 +100,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if self.slot(frame)?.mapping.is_some() {
             return Err(Error::AlreadyMapped);
         }
-        let space_born = self.obj(scap.obj)?.born;
+        let so = *self.obj(scap.obj)?;
+        let space_born = so.born;
+        let (table, table_born) = so.table.ok_or(Error::NotConfigured)?;
         let fo = *self.obj(fcap.obj)?;
         match access {
             Access::Read => {}
@@ -137,8 +153,94 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             space_born,
             access,
             dma,
+            table,
+            table_born,
             via: if access == Access::Exec { grant } else { None },
         });
+        let t = self.obj_mut(table)?;
+        t.entries = t.entries.checked_add(1).ok_or(Error::Internal)?;
+        Ok(())
+    }
+
+    /// Install the page table named by the capability in `table` in the
+    /// address space or DMA domain named by the capability in `space`.
+    /// Only an empty table is installed, and in one place: otherwise the
+    /// entries it holds would become translations of the new space
+    /// without any `map`, or one table would serve two spaces.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` (needs the
+    /// write right on both), `AlreadyMapped` (the table is installed
+    /// somewhere, or the space already has one), `NotEmpty`.
+    pub fn map_table(&mut self, table: SlotRef, space: SlotRef) -> Result<(), Error> {
+        let tcap = self.cap(table)?.ok_or(Error::EmptySlot)?;
+        let scap = self.cap(space)?.ok_or(Error::EmptySlot)?;
+        if tcap.kind != Kind::PageTable
+            || !matches!(scap.kind, Kind::AddressSpace | Kind::DmaDomain)
+        {
+            return Err(Error::WrongKind);
+        }
+        if !tcap.rights.contains(Rights::WRITE) || !scap.rights.contains(Rights::WRITE) {
+            return Err(Error::NoRights);
+        }
+        let to = *self.obj(tcap.obj)?;
+        let so = *self.obj(scap.obj)?;
+        if to.installed.is_some() || so.table.is_some() {
+            return Err(Error::AlreadyMapped);
+        }
+        if to.entries != 0 {
+            return Err(Error::NotEmpty);
+        }
+        self.obj_mut(tcap.obj)?.installed = Some((scap.obj, so.born));
+        self.obj_mut(scap.obj)?.table = Some((tcap.obj, to.born));
+        Ok(())
+    }
+
+    /// Take the page table named by the capability in `table` out of
+    /// where it is installed. It must be empty; afterwards it can be
+    /// installed again.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` (needs the
+    /// write right), `NotMapped` (it is not installed), `NotEmpty`.
+    pub fn unmap_table(&mut self, table: SlotRef) -> Result<(), Error> {
+        let tcap = self.cap(table)?.ok_or(Error::EmptySlot)?;
+        if tcap.kind != Kind::PageTable {
+            return Err(Error::WrongKind);
+        }
+        if !tcap.rights.contains(Rights::WRITE) {
+            return Err(Error::NoRights);
+        }
+        let to = *self.obj(tcap.obj)?;
+        if to.installed.is_none() {
+            return Err(Error::NotMapped);
+        }
+        if to.entries != 0 {
+            return Err(Error::NotEmpty);
+        }
+        self.detach(tcap.obj)
+    }
+
+    /// Cut the link between a page table and the space it is installed
+    /// in, from either end. What is mapped through the table stays
+    /// recorded in the frame capabilities, and counted, until each is
+    /// unmapped.
+    pub(crate) fn detach(&mut self, id: ObjId) -> Result<(), Error> {
+        let o = self.obj_mut(id)?;
+        let other = match o.kind {
+            Some(Kind::PageTable) => o.installed.take(),
+            Some(Kind::AddressSpace | Kind::DmaDomain) => o.table.take(),
+            _ => None,
+        };
+        let Some((other, _)) = other else {
+            return Ok(());
+        };
+        let p = self.obj_mut(other)?;
+        match p.kind {
+            Some(Kind::PageTable) => p.installed = None,
+            Some(Kind::AddressSpace | Kind::DmaDomain) => p.table = None,
+            _ => return Err(Error::Internal),
+        }
         Ok(())
     }
 

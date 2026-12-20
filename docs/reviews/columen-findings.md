@@ -502,3 +502,38 @@ sound.
 | id | sev | finding | status |
 |---|---|---|---|
 | C24-1 | low | while a revoker waits, a `Retype` from the same untyped memory got `NoMemory`, which the memory manager cannot tell from full | **fixed** (§5.5, `joined.rs`): `Busy` when a held frame lies in that memory; test `memory_about_to_be_free_reads_as_busy` |
+
+## Change set 25 (7f49e50..), 2026-12-20: tables as installed objects
+
+Item 1 of the join list, and the table side of items 2, 3 and 9. Not from a review;
+nobody has reviewed it yet.
+
+- Capability model (`state.rs`, `frames.rs`, `tree.rs`, `invariants.rs`): a
+  `PageTable` records where it is installed and counts its entries; an address
+  space or DMA domain records its table; a mapping records the table object and its
+  birth stamp. `map_table` (write right on both, `AlreadyMapped` for an installed
+  table or a space that has one, `NotEmpty`), `unmap_table` (`NotMapped`,
+  `NotEmpty`), `map` returns `NotConfigured` with no table. The last capability to
+  a table or to its space detaches the table at once. New invariant
+  `TableAccounting`. Tests: three in `tests/frames.rs`; the exhaustive enumeration
+  has both operations, step rules for them, for `map` and for `store`, and two more
+  worlds (a mapping under a deleted table, a table of a deleted space); the random
+  runs make, install and take out tables.
+- Joined model (`joined.rs`): each core and the IOMMU remember one table pointer;
+  step `CachedTouch` loads a translation through it without a walk from the root.
+  Taking a table out posts a record for its address space and holds the table
+  object; `MapTable` of a held table is `Busy`. Two more rule switches
+  (`table_shoot_down`, `hold_tables`) and two more invariants (`FreedTable`,
+  `StaleWalk`); each switch off is found by a scripted test and by the enumeration.
+- Simplifications to weigh: one table per space and no addresses or levels; the
+  record for a table names the whole address space, so `Serve` also drops
+  translations made there after the table left (harmless, wider than needed); a
+  stale mapping's `Unmap` is `Busy` while any record names its address space, not
+  only the one that removed its table; one remembered pointer per core.
+- Planted faults (each built in its own directory): see the table in the commit
+  message of this change set.
+
+Join list after this change set: item 1 done within the simplifications above; open
+are 5 (watermark reset), 6 (C16-1), 7 (C15-1), 8 (C18-4), preemption inside a
+revoke, and addresses with table levels.
+

@@ -50,6 +50,10 @@ fn all_slots() -> impl Iterator<Item = SlotRef> {
     })
 }
 
+fn all_objects() -> impl Iterator<Item = ObjId> {
+    (0..OBJS as u16).map(ObjId)
+}
+
 fn usable(s: &S, r: SlotRef) -> bool {
     matches!(s.cap(r), Ok(Some(_)))
 }
@@ -114,6 +118,8 @@ enum Op {
     Revoke(SlotRef),
     /// The kernel gives up a revoke whose thread was stopped.
     Abort(SlotRef),
+    MapTable(SlotRef, SlotRef),
+    UnmapTable(SlotRef),
 }
 
 /// A slot holding a usable capability of one of `kinds`; failing that, or
@@ -131,7 +137,27 @@ fn of_kind(s: &S, rng: &mut Rng, kinds: &[Kind]) -> SlotRef {
 
 fn frame_op(s: &S, rng: &mut Rng) -> Op {
     let frame = of_kind(s, rng, &[Kind::Frame]);
-    match rng.below(20) {
+    match rng.below(24) {
+        // Mostly as an owner would: a table that is out, into a space
+        // that has none.
+        20..=22 => {
+            let slot_where = |want: &dyn Fn(&S, ObjId, Kind) -> bool| {
+                let found: Vec<SlotRef> = all_slots()
+                    .filter(|r| matches!(s.cap(*r), Ok(Some(c)) if want(s, c.obj, c.kind)))
+                    .collect();
+                found
+            };
+            let bare = slot_where(&|s, obj, kind| {
+                matches!(kind, Kind::AddressSpace | Kind::DmaDomain) && s.table_of(obj).is_none()
+            });
+            let space = if bare.is_empty() || rng.below(6) == 0 {
+                of_kind(s, rng, &[Kind::AddressSpace, Kind::DmaDomain])
+            } else {
+                rng.pick(&bare)
+            };
+            Op::MapTable(of_kind(s, rng, &[Kind::PageTable]), space)
+        }
+        23 => Op::UnmapTable(of_kind(s, rng, &[Kind::PageTable])),
         0..=8 => {
             let space = of_kind(s, rng, &[Kind::AddressSpace, Kind::DmaDomain]);
             let access = rng.pick(&[Access::Read, Access::Write, Access::Write, Access::Exec]);
@@ -274,10 +300,26 @@ fn frame_heavy_op(s: &S, rng: &mut Rng) -> Op {
             return Op::Delete(of_kind(s, rng, &[Kind::Frame]));
         }
     }
+    // Nothing is mapped without a table: give a space that has none a
+    // table that is out, when there is one of each.
+    if rng.below(4) == 0 {
+        let find = |want: &dyn Fn(ObjId, Kind) -> bool| {
+            all_slots().find(|r| matches!(s.cap(*r), Ok(Some(c)) if want(c.obj, c.kind)))
+        };
+        let bare = find(&|obj, kind| {
+            matches!(kind, Kind::AddressSpace | Kind::DmaDomain) && s.table_of(obj).is_none()
+        });
+        let out = find(&|obj, kind| {
+            kind == Kind::PageTable && all_objects().all(|sp| s.table_of(sp) != Some(obj))
+        });
+        if let (Some(space), Some(table)) = (bare, out) {
+            return Op::MapTable(table, space);
+        }
+    }
     match rng.below(20) {
         0..=2 => {
-            let mut kind = rng.pick(&[Kind::Frame, Kind::AddressSpace]);
-            for k in [Kind::Frame, Kind::AddressSpace] {
+            let mut kind = rng.pick(&[Kind::Frame, Kind::AddressSpace, Kind::PageTable]);
+            for k in [Kind::PageTable, Kind::Frame, Kind::AddressSpace] {
                 if !has(k) {
                     kind = k;
                 }
@@ -454,6 +496,8 @@ fn label(op: Op) -> usize {
         Op::Store(..) => 12,
         Op::MakeDomain(..) => 13,
         Op::Endorse(..) => 14,
+        Op::MapTable(..) => 15,
+        Op::UnmapTable(..) => 16,
     }
 }
 
@@ -735,6 +779,25 @@ impl Ghost {
                 }
                 done(r)
             }
+            Op::MapTable(t, sp) => {
+                let empty = matches!(s.cap(t), Ok(Some(c)) if s.table_entries(c.obj) == Some(0));
+                let r = s.map_table(t, sp);
+                if r.is_ok() {
+                    assert!(empty, "a table installed with entries in it");
+                    let table = s.cap(t).unwrap().unwrap().obj;
+                    let space = s.cap(sp).unwrap().unwrap().obj;
+                    assert_eq!(s.table_of(space), Some(table));
+                }
+                done(r)
+            }
+            Op::UnmapTable(t) => {
+                let r = s.unmap_table(t);
+                if r.is_ok() {
+                    let table = s.cap(t).unwrap().unwrap().obj;
+                    assert_eq!(s.table_entries(table), Some(0));
+                }
+                done(r)
+            }
             Op::Store(f) => {
                 let r = s.store(f);
                 match (r, self.maps.get(&f)) {
@@ -964,8 +1027,8 @@ fn live_objects(s: &S) -> usize {
         .count()
 }
 
-fn run_random(first_seed: u64, heavy: bool) -> ([u64; 15], Cover) {
-    let mut done = [0u64; 15];
+fn run_random(first_seed: u64, heavy: bool) -> ([u64; 17], Cover) {
+    let mut done = [0u64; 17];
     let mut cover = Cover::default();
     let mut preempted = 0u64;
     let mut reboots = 0u64;

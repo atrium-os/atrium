@@ -530,11 +530,16 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
   - A table for a DMA domain follows the same rules with the IOMMU's invalidation
     in place of the TLB's.
 
-  The model has the type and the rule that it is never a frame (`Kind::PageTable`);
-  where tables are installed, their counts, the records and the invalidation of
-  table pointers are not modelled yet. They belong to the join with the lock model
-  in `columen-core`, as modelled rules with their own enumeration, and are open
-  until then.
+  The capability model has these rules (`map_table`, `unmap_table`, change set 25):
+  a table is installed empty, in one place, with the write right on both
+  capabilities; `Map` returns `NotConfigured` where no table is; a mapping records
+  the table object and its generation, and its removal looks only there; the last
+  capability to a table, or to its address space, takes the table out as it is. The
+  invariants recount every table's entries from the mapping records in every state.
+  The model has one table per address space or DMA domain and no addresses, so the
+  level of a table, the trap page's address, the user range and the large-page rule
+  are spec text only. The invalidation of table pointers is in the joined model
+  (§5.5).
 - **Three counts per frame**: writable CPU mappings, writable DMA mappings, executable
   mappings. They change only where a mapping is made or removed, and the invariants
   recount them from the capabilities at every step.
@@ -898,8 +903,8 @@ lock and finish its call); both rules stay.
 
 **The two models joined** (`columen/model/src/joined.rs`, first part). The
 capability model's own operations (`Retype`, `Copy`, `Move`, `Delete`, `Revoke`,
-`Map`, `Unmap`, `Seal`, `Endorse`) are kernel calls made by cores that each have a
-TLB. One locked section is one step; how the lock is taken is the lock model's
+`Map`, `Unmap`, `Seal`, `Endorse`, `MapTable`, `PageTable.Unmap`) are kernel calls
+made by cores that each have a TLB and remember one table pointer. One locked section is one step; how the lock is taken is the lock model's
 subject. The rules above become rules about real operations:
 
 - **A call that removes mappings does its work on the capabilities in the same
@@ -927,23 +932,34 @@ subject. The rules above become rules about real operations:
   `Preempted` from a deletion) while that record is unanswered.
 - **The IOMMU is a party.** A record that names a device mapping or a destroyed
   DMA domain also waits for the IOMMU to complete its invalidation.
+- **Rule 8 on the real operations.** A table that leaves its place, by
+  `PageTable.Unmap`, with its last capability, or with its address space, is one
+  record for the whole address space, empty or not. The table object is held like a
+  frame until the record is retired: its memory is made into nothing else, and
+  `MapTable` returns `Busy` for it. What was mapped beneath a deleted table is let
+  go of only after that record (`Busy` from `Unmap`, `Preempted` from a deletion),
+  and its frame cannot be sealed before, because the count still includes it. A
+  core can load a translation through the pointer it remembers without a walk from
+  the root, whatever has become of the table; the model has that step.
 
 Checked in every state: the capability model's invariants; every translation a core
 or the IOMMU holds is a live mapping or named by a record still waiting for that
 party; nobody holds a translation to a frame object that no longer exists; no
 sealed frame is writable through a translation; no frame is writable in one place
 and executable in another; each frame is held exactly once for each record entry
-that names it. A mapping is told from another by the capability it was made
+that names it, and each table once for each record that took it out; a table
+pointer a core or the IOMMU remembers leads to a table object that still exists,
+and that table is installed where the pointer says, or is installed nowhere and a
+record still waiting for that party says so. A mapping is told from another by the capability it was made
 through, which stands for its address. Every sequence of five steps of two cores
 and the IOMMU is enumerated from two prepared worlds (a shared writable frame; a
 sealed frame that is run, with a frame a device writes), six in the long run, with
 `Delete` and `Revoke` at the smallest budget as well as a full one; three cores run
 long random sequences. A removing call that waits always leaves fewer capabilities
-than it found, so it cannot be made to go round. With any one of the five rules off,
+than it found, so it cannot be made to go round. With any one of the seven rules off,
 a step-by-step test of that rule and the enumeration find the failure. Not in the
-join yet: addresses as such, translation tables as installed objects (the lock model
-has them abstractly), and the remaining points of the list at the end of the
-findings register.
+join yet: addresses as such (so one table per address space, and no levels), and
+the remaining points of the list at the end of the findings register.
 
 Not covered yet, and open: telling only the cores that can hold the translation
 instead of all of them (an optimisation with its own argument, by address-space
