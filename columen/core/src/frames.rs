@@ -15,10 +15,14 @@
 //!
 //! The frame counts what can write it and what can run it. A writable
 //! mapping is refused while it is executable anywhere, and a sealed
-//! frame is never mapped writable again. Executable mappings need a
-//! grant or a ticket and come with those (step K2, part c).
+//! frame is never mapped writable again.
+//!
+//! An executable mapping needs a ticket for the frame or a grant bound
+//! to the address space (`grants.rs`), and each of those runs one
+//! mapping: the two slots name each other, and when either capability
+//! goes the mapping goes in the same step (review finding C7-1).
 
-use crate::handle::{Header, MapRecord, SlotAt};
+use crate::handle::{GrantFor, Header, MapRecord, SlotAt};
 use crate::kernel::{has, Kernel, SlotName, Stop, PAGE_BITS};
 use crate::mem::{Fault, Mem};
 use crate::pte;
@@ -43,17 +47,21 @@ impl<M: Mem> Kernel<M> {
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`; `NoRights` without the
     /// read right on the frame (and the write right, for a writable
     /// mapping) or the write right on the space, and for an executable
-    /// mapping; `AlreadyMapped` if the capability records a mapping, if
-    /// an entry is taken, or if a large page covers the address;
-    /// `NotConfigured` where a table is missing; `BadArgument` for an
-    /// address that is not the user's or not a multiple of the frame's
-    /// size; `Sealed`; `MappingConflict`.
+    /// mapping without a ticket for this frame or a grant bound to
+    /// this space (which also needs the frame sealed or the write right
+    /// on it); `AlreadyMapped` if the capability records a mapping, if
+    /// an entry is taken, if a large page covers the address, or if
+    /// the ticket or grant already runs a mapping; `NotConfigured`
+    /// where a table is missing; `BadArgument` for an address that is
+    /// not the user's, not a multiple of the frame's size or below
+    /// 64 KiB, and for an executable mapping in a DMA domain; `Sealed`; `MappingConflict`.
     pub fn map(
         &mut self,
         frame: SlotName,
         space: SlotName,
         vaddr: u64,
         access: Access,
+        grant: Option<SlotName>,
     ) -> Result<(), Stop> {
         let fs = self.validate(frame)?;
         let fcap = self
@@ -88,9 +96,13 @@ impl<M: Mem> Kernel<M> {
         let corrupt = Fault::Corrupt(f.at());
         let bits = f.bits(&self.mem)?;
         let (level, pages) = shape(bits).ok_or(corrupt)?;
-        // The address: the user's, and a multiple of the frame's size.
+        // The address: the user's, a multiple of the frame's size, and
+        // not in the first 64 KiB.
         let size = 1u64.checked_shl(u32::from(bits)).ok_or(corrupt)?;
-        if !pte::starts_entry(vaddr, MAX_TABLE_LEVELS) || vaddr & size.wrapping_sub(1) != 0 {
+        if !pte::starts_entry(vaddr, MAX_TABLE_LEVELS)
+            || vaddr & size.wrapping_sub(1) != 0
+            || vaddr < pte::MIN_USER_ADDRESS
+        {
             return Err(Error::BadArgument.into());
         }
         let table = self.walk(top, vaddr, level)?;
@@ -106,10 +118,13 @@ impl<M: Mem> Kernel<M> {
         if dma && device {
             return Err(Error::WrongKind.into());
         }
+        let sealed = f.is_sealed(&self.mem)?;
+        let space_born = s.born(&self.mem)?;
+        let mut through = None;
         match access {
             Access::Read => {}
             Access::Write => {
-                if f.is_sealed(&self.mem)? {
+                if sealed {
                     return Err(Error::Sealed.into());
                 }
                 if f.executors(&self.mem)? != 0 {
@@ -117,17 +132,57 @@ impl<M: Mem> Kernel<M> {
                 }
             }
             Access::Exec => {
+                // Nor is a device's memory run, or anything run by a
+                // device.
                 if dma {
                     return Err(Error::BadArgument.into());
                 }
                 if device {
                     return Err(Error::WrongKind.into());
                 }
-                // No grant or ticket can be named yet (part c).
-                return Err(Error::NoRights.into());
+                let gs = self.validate(grant.ok_or(Error::NoRights)?)?;
+                let gcap = self
+                    .cap(gs)?
+                    .filter(|c| !c.zombie)
+                    .ok_or(Error::EmptySlot)?;
+                if gcap.kind != ObjectType::ExecGrant {
+                    return Err(Error::WrongKind.into());
+                }
+                // Two ways. A ticket for this very frame, which is
+                // sealed and was vouched for. Or a grant bound to this
+                // address space: generated code, which the caller must
+                // itself be able to write unless it is sealed, so that
+                // a reader cannot keep the frame's writer out by
+                // running it (review finding C5-2). The unbound grant
+                // allows nothing by itself.
+                let allowed = match gs.grant(&self.mem)? {
+                    Some(GrantFor::Frame { at, born }) => {
+                        at == f.at().raw() && born == f.born(&self.mem)?
+                    }
+                    Some(GrantFor::Space { at, born }) => {
+                        at == s.at().raw()
+                            && born == space_born
+                            && (sealed || has(fcap.rights, Rights::WRITE))
+                    }
+                    None => false,
+                };
+                if !allowed || !has(gcap.rights, Rights::READ) {
+                    return Err(Error::NoRights.into());
+                }
+                if f.cpu_writers(&self.mem)? != 0 || f.dma_writers(&self.mem)? != 0 {
+                    return Err(Error::MappingConflict.into());
+                }
+                // One executable mapping per ticket or bound grant, so
+                // that taking it away takes the mapping away in one
+                // step.
+                if gs.peer(&self.mem, self.keys)?.is_some() {
+                    return Err(Error::AlreadyMapped.into());
+                }
+                through = Some(gs);
             }
         }
         let write = access == Access::Write;
+        let exec = access == Access::Exec;
         let writers = if dma {
             f.dma_writers(&self.mem)?
         } else {
@@ -135,6 +190,10 @@ impl<M: Mem> Kernel<M> {
         };
         let writers = writers
             .checked_add(u32::from(write))
+            .ok_or(Error::NoMemory)?;
+        let executors = f
+            .executors(&self.mem)?
+            .checked_add(u32::from(exec))
             .ok_or(Error::NoMemory)?;
         let entries = table
             .entries(&self.mem)?
@@ -146,7 +205,7 @@ impl<M: Mem> Kernel<M> {
             index,
             access,
             space: s.at().raw(),
-            space_born: s.born(&self.mem)?,
+            space_born,
             dma,
             uncached: device,
         };
@@ -157,6 +216,11 @@ impl<M: Mem> Kernel<M> {
             f.set_dma_writers(&mut self.mem, writers)?;
         } else {
             f.set_cpu_writers(&mut self.mem, writers)?;
+        }
+        f.set_executors(&mut self.mem, executors)?;
+        if let Some(gs) = through {
+            gs.set_peer(&mut self.mem, Some(fs))?;
+            fs.set_peer(&mut self.mem, Some(gs))?;
         }
         fs.set_mapping(&mut self.mem, Some(record))?;
         table.set_entries(&mut self.mem, entries)?;
@@ -169,7 +233,7 @@ impl<M: Mem> Kernel<M> {
             table.set_entry(
                 &mut self.mem,
                 i,
-                pte::leaf_entry(page, level, write, false, device),
+                pte::leaf_entry(page, level, write, exec, device),
                 0,
             )?;
         }
@@ -203,6 +267,10 @@ impl<M: Mem> Kernel<M> {
         let f = self.cap(node)?.ok_or(corrupt)?.object;
         let (_, pages) = shape(f.bits(&self.mem)?).ok_or(corrupt)?;
         node.set_mapping(&mut self.mem, None)?;
+        if let Some(through) = node.peer(&self.mem, self.keys)? {
+            through.set_peer(&mut self.mem, None)?;
+            node.set_peer(&mut self.mem, None)?;
+        }
         // The entries are the ones this capability wrote: an entry is
         // written only into an empty place and cleared only through
         // the record of what was put there.

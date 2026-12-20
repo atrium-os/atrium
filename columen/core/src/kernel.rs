@@ -12,7 +12,7 @@
 //! steps K2 to K4, and `Retype` refuses them until then.
 
 use crate::check::Keys;
-use crate::handle::{CapWord, Header, NewHeader, SlotAt};
+use crate::handle::{CapWord, GrantFor, Header, NewHeader, SlotAt};
 use crate::layout::{slot, ADDRESS, HEADER_BYTES, SLOT_BITS};
 use crate::mem::{Fault, Mem, Phys};
 use columen_abi::{Error, ObjectType, Rights, MAX_FRAME_BITS};
@@ -146,6 +146,29 @@ pub struct Boot {
     pub untyped_base: Phys,
     /// Its size as a power of two. The base is a multiple of it.
     pub untyped_bits: u8,
+    /// 64 bytes for the ExecGrant object and 64 for the IommuControl
+    /// object, in that order: the control objects, which are made here
+    /// and nowhere else (kernel spec §3.2). `None` for a system without
+    /// them, which then can run no code but the root task's and reach
+    /// no device.
+    pub controls: Option<[Phys; 2]>,
+}
+
+impl Boot {
+    /// The index, in the root CNode, of the capability to the ExecGrant
+    /// object: the last slot.
+    #[must_use]
+    pub fn exec_grant_index(&self) -> u32 {
+        1u32.checked_shl(u32::from(self.root_slot_bits))
+            .map_or(0, |n| n.saturating_sub(1))
+    }
+
+    /// The index, in the root CNode, of the capability to the
+    /// IommuControl object: the slot before the last.
+    #[must_use]
+    pub fn iommu_control_index(&self) -> u32 {
+        self.exec_grant_index().saturating_sub(1)
+    }
 }
 
 /// The index of the root CNode's capability to itself.
@@ -246,10 +269,51 @@ impl<M: Mem> Kernel<M> {
                 zeroed: false,
             },
         )?;
-        for (index, object, kind) in [
-            (ROOT_CNODE_INDEX, root, ObjectType::CNode),
-            (BOOT_UNTYPED_INDEX, untyped, ObjectType::Untyped),
-        ] {
+        let mut made = [
+            Some((ROOT_CNODE_INDEX, root, ObjectType::CNode)),
+            Some((BOOT_UNTYPED_INDEX, untyped, ObjectType::Untyped)),
+            None,
+            None,
+        ];
+        if let Some([grant, iommu]) = b.controls {
+            // A control object is its header: there is nothing else to
+            // it, so the header names itself as the body.
+            let mut control = |at: Phys, kind: ObjectType| {
+                Header::create(
+                    &mut mem,
+                    keys,
+                    at,
+                    NewHeader {
+                        kind,
+                        body: at,
+                        bits: columen_abi::OBJECT_HEADER_BITS,
+                        parent: None,
+                        born: 0,
+                        device: false,
+                        zeroed: true,
+                    },
+                )
+            };
+            let (gi, ii) = (b.exec_grant_index(), b.iommu_control_index());
+            if ii <= BOOT_UNTYPED_INDEX || grant == iommu {
+                return Err(bad);
+            }
+            made = [
+                made[0],
+                made[1],
+                Some((
+                    gi,
+                    control(grant, ObjectType::ExecGrant)?,
+                    ObjectType::ExecGrant,
+                )),
+                Some((
+                    ii,
+                    control(iommu, ObjectType::IommuControl)?,
+                    ObjectType::IommuControl,
+                )),
+            ];
+        }
+        for (index, object, kind) in made.into_iter().flatten() {
             let s = SlotAt::in_cnode(&mem, root, index)?.ok_or(bad)?;
             object.set_caps(&mut mem, 1)?;
             s.fill(
@@ -511,7 +575,14 @@ impl<M: Mem> Kernel<M> {
             return Err(Fault::Corrupt(node.at()));
         }
         self.end_revoke(node)?;
-        // A mapping goes with the capability it was made through.
+        // A mapping goes with the capability it was made through, and
+        // an executable one also with the ticket or grant that allowed
+        // it.
+        if node.mapping(&self.mem)?.is_none() {
+            if let Some(frame) = node.peer(&self.mem, self.keys)? {
+                self.drop_mapping(frame)?;
+            }
+        }
         self.drop_mapping(node)?;
         self.unlink(node)?;
         let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
@@ -924,7 +995,7 @@ impl<M: Mem> Kernel<M> {
     /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `RevokeInProgress`,
     /// `TooDeep`.
     pub fn copy(&mut self, src: SlotName, dst: SlotName, mask: Rights) -> Result<(), Stop> {
-        self.derive(src, dst, without(mask, Rights::REVOKE), None)
+        self.derive(src, dst, without(mask, Rights::REVOKE), None, None)
     }
 
     /// Like [`Kernel::copy`], but the copy keeps the owner's right if
@@ -933,7 +1004,7 @@ impl<M: Mem> Kernel<M> {
     /// # Errors
     /// As `copy`.
     pub fn copy_owner(&mut self, src: SlotName, dst: SlotName, mask: Rights) -> Result<(), Stop> {
-        self.derive(src, dst, mask, None)
+        self.derive(src, dst, mask, None, None)
     }
 
     /// Like [`Kernel::copy`], and also set the badge.
@@ -947,15 +1018,20 @@ impl<M: Mem> Kernel<M> {
         mask: Rights,
         badge: u64,
     ) -> Result<(), Stop> {
-        self.derive(src, dst, mask, Some(badge))
+        self.derive(src, dst, mask, Some(badge), None)
     }
 
-    fn derive(
+    /// Make a child of the capability in `src` in the empty slot
+    /// `dst`. `make` turns a child of the unbound ExecGrant into a
+    /// bound capability or a ticket; the caller has checked that the
+    /// source may be used so.
+    pub(crate) fn derive(
         &mut self,
         src: SlotName,
         dst: SlotName,
         mask: Rights,
         badge: Option<u64>,
+        make: Option<GrantFor>,
     ) -> Result<(), Stop> {
         let d = self.validate(dst)?;
         let s = self.validate(src)?;
@@ -967,6 +1043,18 @@ impl<M: Mem> Kernel<M> {
         // is put into a CNode that a revoke is about to destroy.
         if self.blocked(cap.object)? || self.blocked(dst.cnode)? {
             return Err(Error::RevokeInProgress.into());
+        }
+        // The unbound ExecGrant is the authority to vouch for code.
+        // Only its owner passes it on; whoever was handed it to use
+        // cannot (review finding C5-1). Making a ticket or a bound
+        // capability is using it.
+        let is = s.grant(&self.mem)?;
+        if cap.kind == ObjectType::ExecGrant
+            && make.is_none()
+            && is.is_none()
+            && !has(cap.rights, Rights::REVOKE)
+        {
+            return Err(Error::NoRights.into());
         }
         let depth = self
             .depth(s)?
@@ -998,7 +1086,7 @@ impl<M: Mem> Kernel<M> {
             // A badged capability is one handed to someone else.
             rights = without(rights, Rights::REVOKE);
         }
-        d.fill(
+        d.fill_grant(
             &mut self.mem,
             self.keys,
             CapWord {
@@ -1009,6 +1097,9 @@ impl<M: Mem> Kernel<M> {
             },
             badge,
             born,
+            // A copy of a bound capability is bound the same way, and
+            // a copy of a ticket vouches for the same frame.
+            make.or(is),
         )?;
         self.set_word(d, slot::DEPTH, u64::from(depth))?;
         self.link_first_child(s, d)?;
@@ -1051,7 +1142,12 @@ impl<M: Mem> Kernel<M> {
         let next = self.link(s, slot::NEXT)?;
         let first = self.first(s)?;
         let last = self.last(s)?;
+        // And the two ends of an executable mapping name each other.
+        let peer = s.peer(&self.mem, self.keys)?;
         s.move_to(&mut self.mem, self.keys, d)?;
+        if let Some(p) = peer {
+            p.set_peer(&mut self.mem, Some(d))?;
+        }
         if let Some((p, prev_is_parent)) = prev {
             let n = if prev_is_parent {
                 slot::FIRST_CHILD

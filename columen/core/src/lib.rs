@@ -22,6 +22,7 @@
 mod addr;
 mod check;
 mod frames;
+mod grants;
 mod handle;
 mod kernel;
 mod layout;
@@ -32,7 +33,7 @@ mod tables;
 
 pub use addr::Reach;
 pub use check::Keys;
-pub use handle::{CapWord, Header, MapRecord, NewHeader, SlotAt};
+pub use handle::{CapWord, GrantFor, Header, MapRecord, NewHeader, SlotAt};
 pub use kernel::{
     Boot, Kernel, Progress, SlotLinks, SlotName, Stop, BOOT_UNTYPED_INDEX, MAX_CNODE_SLOT_BITS,
     MAX_DEPTH, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, ROOT_CNODE_INDEX,
@@ -40,4 +41,4 @@ pub use kernel::{
 pub use layout::{HEADER_BYTES, HEADER_WORDS, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTES, SLOT_WORDS};
 pub use mem::{ArrayMem, Fault, Mem, Phys};
 pub use object::Place;
-pub use pte::{TABLE_ENTRIES, USER_BITS};
+pub use pte::{MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};

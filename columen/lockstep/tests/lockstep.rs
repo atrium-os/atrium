@@ -48,7 +48,10 @@ const UNTYPED_BYTES: u64 = 1 << BIG_BITS;
 const ROOT_BODY: u64 = BASE + UNTYPED_BYTES;
 const ROOT_HEADER: u64 = ROOT_BODY + (1 << CNODE_BITS);
 const UNTYPED_HEADER: u64 = ROOT_HEADER + HEADER_BYTES;
-const WORDS: usize = ((UNTYPED_HEADER + HEADER_BYTES - BASE) / 8) as usize;
+/// The two control objects of a world that has them: a header each.
+const GRANT_HEADER: u64 = UNTYPED_HEADER + HEADER_BYTES;
+const IOMMU_HEADER: u64 = GRANT_HEADER + HEADER_BYTES;
+const WORDS: usize = ((IOMMU_HEADER + HEADER_BYTES - BASE) / 8) as usize;
 
 type S = State<OBJS, CN>;
 type Memory = ArrayMem<WORDS>;
@@ -80,8 +83,13 @@ enum Op {
     MapTable(SlotRef, SlotRef, TableAt),
     UnmapTable(SlotRef),
     /// Map the frame in the first slot in the space in the second, at
-    /// an address that falls in the table named (`map_address`).
-    Map(SlotRef, SlotRef, ObjId, Access),
+    /// an address that falls in the table named (`map_address`); an
+    /// executable mapping through the ticket or grant in the last slot.
+    Map(SlotRef, SlotRef, ObjId, Access, Option<SlotRef>),
+    /// A ticket for the frame, from the grant, into the third slot.
+    Endorse(SlotRef, SlotRef, SlotRef),
+    /// A capability bound to the space, from the grant, into the third.
+    Bind(SlotRef, SlotRef, SlotRef),
     Unmap(SlotRef),
     Seal(SlotRef),
 }
@@ -165,6 +173,18 @@ struct Seen {
     orphan_mappings: u64,
     sealed: u64,
     seals: u64,
+    /// Executable memory: tickets made, capabilities bound, mappings
+    /// through each; states with a mapping running; a call other than
+    /// `Unmap` that took an executable mapping away (the ticket or
+    /// grant went, or the frame capability did); a capability at
+    /// either end of a running mapping moved.
+    endorsed: u64,
+    bound: u64,
+    ran_by_ticket: u64,
+    ran_by_grant: u64,
+    running: u64,
+    withdrawn: u64,
+    moved_running: u64,
 }
 
 struct World {
@@ -180,6 +200,8 @@ struct World {
     untyped_bits: u8,
     /// The index at which each table was last installed below another.
     index_of: HashMap<u16, u64>,
+    /// Whether boot made the control objects.
+    full: bool,
 }
 
 fn rights(r: Rights) -> columen_abi::Rights {
@@ -193,6 +215,8 @@ fn kind_of(k: Kind) -> ObjectType {
         Kind::Frame => ObjectType::Frame,
         Kind::AddressSpace => ObjectType::AddressSpace,
         Kind::PageTable => ObjectType::PageTable,
+        Kind::ExecGrant => ObjectType::ExecGrant,
+        Kind::IommuControl => ObjectType::IommuControl,
         other => panic!("kind {other:?} is not built in the kernel yet"),
     }
 }
@@ -216,6 +240,7 @@ fn error_name(e: columen_abi::Error) -> &'static str {
         E::NotEmpty => "NotEmpty",
         E::Sealed => "Sealed",
         E::MappingConflict => "MappingConflict",
+        E::NotSealed => "NotSealed",
         other => panic!("the kernel answered {other:?}, which no call here can"),
     }
 }
@@ -238,6 +263,7 @@ fn model_error_name(e: Error) -> &'static str {
         Error::NotEmpty => "NotEmpty",
         Error::Sealed => "Sealed",
         Error::MappingConflict => "MappingConflict",
+        Error::NotSealed => "NotSealed",
         // The model's table of objects is a thing of the model. The
         // world is sized so that memory runs out first.
         other => panic!("the model answered {other:?}: the world is too small or the model broke"),
@@ -265,21 +291,37 @@ impl World {
     }
 
     fn boot_with(untyped_bits: u8) -> World {
-        let model = S::boot_sized(untyped_bits, CNODE_BITS).unwrap();
+        World::boot_as(untyped_bits, false)
+    }
+
+    /// A world of the larger size with the control objects.
+    fn boot_full() -> World {
+        World::boot_as(BIG_BITS, true)
+    }
+
+    fn boot_as(untyped_bits: u8, full: bool) -> World {
+        let model = if full {
+            S::boot_full_sized(untyped_bits, CNODE_BITS).unwrap()
+        } else {
+            S::boot_sized(untyped_bits, CNODE_BITS).unwrap()
+        };
         let mem = Memory::new(Phys::new(BASE).unwrap(), JUNK);
-        let (kernel, root) = K::boot(
-            mem,
-            KEYS,
-            Boot {
-                root_header: Phys::new(ROOT_HEADER).unwrap(),
-                root_body: Phys::new(ROOT_BODY).unwrap(),
-                root_slot_bits: SLOT_COUNT_BITS,
-                untyped_header: Phys::new(UNTYPED_HEADER).unwrap(),
-                untyped_base: Phys::new(BASE).unwrap(),
-                untyped_bits,
-            },
-        )
-        .unwrap();
+        let boot = Boot {
+            root_header: Phys::new(ROOT_HEADER).unwrap(),
+            root_body: Phys::new(ROOT_BODY).unwrap(),
+            root_slot_bits: SLOT_COUNT_BITS,
+            untyped_header: Phys::new(UNTYPED_HEADER).unwrap(),
+            untyped_base: Phys::new(BASE).unwrap(),
+            untyped_bits,
+            controls: full.then(|| {
+                [
+                    Phys::new(GRANT_HEADER).unwrap(),
+                    Phys::new(IOMMU_HEADER).unwrap(),
+                ]
+            }),
+        };
+        let (grant_index, iommu_index) = (boot.exec_grant_index(), boot.iommu_control_index());
+        let (kernel, root) = K::boot(mem, KEYS, boot).unwrap();
         let root_slot = kernel
             .slot(SlotName {
                 cnode: root,
@@ -303,7 +345,22 @@ impl World {
             history: Vec::new(),
             untyped_bits,
             index_of: HashMap::new(),
+            full,
         };
+        if full {
+            // The control capabilities are where the model has them:
+            // the last slot and the one before.
+            for (slot, index) in [
+                (S::exec_grant_slot(), grant_index),
+                (S::iommu_control_slot(), iommu_index),
+            ] {
+                assert_eq!(u32::from(slot.index) + 1, index);
+                let at = w.slot_at(slot);
+                let object = w.kernel.cap(at).unwrap().unwrap().object;
+                let id = w.model.slot_view(slot).unwrap().cap.unwrap().obj;
+                w.headers.insert(id.0, object);
+            }
+        }
         w.compare("boot");
         w
     }
@@ -426,25 +483,44 @@ impl World {
         if let Some((s, indexes)) = self.path(under) {
             if Some(s) == space && indexes.len() + 1 == level {
                 let h = self.headers[&under.0];
-                let free = (0..512 / pages).map(|n| n * pages).find(|first| {
-                    (0..pages).all(|k| h.entry(self.kernel.mem(), first + k).unwrap() == 0)
-                });
-                if let Some(first) = free {
-                    let vaddr = indexes
+                let address = |first: u64| {
+                    indexes
                         .iter()
                         .chain([&first])
                         .enumerate()
-                        .fold(0, |v, (n, x)| v | (x << (39 - 9 * n)));
-                    return (under, vaddr);
+                        .fold(0, |v, (n, x)| v | (x << (39 - 9 * n)))
+                };
+                // The first free run of entries, past the 64 KiB at the
+                // bottom that the kernel maps nothing in.
+                let free = (0..512 / pages).map(|n| n * pages).find(|first| {
+                    address(*first) >= columen_core::MIN_USER_ADDRESS
+                        && (0..pages).all(|k| h.entry(self.kernel.mem(), first + k).unwrap() == 0)
+                });
+                if let Some(first) = free {
+                    return (under, address(first));
                 }
             }
         }
-        (S::ROOT_CNODE, top.map_or(0, |t| self.free_index(t) << 39))
+        // No such table: an address under a free entry of the top table.
+        (
+            S::ROOT_CNODE,
+            top.map_or(1 << 30, |t| self.free_index(t) << 39 | 1 << 30),
+        )
     }
 
     fn apply(&mut self, op: &Op) -> Answer {
         let model_before = self.model.clone();
         let kernel_before = self.kernel.clone();
+        let running_before = self.running();
+        if let Op::Move(src, _) = op {
+            if self
+                .model
+                .slot_view(*src)
+                .is_ok_and(|v| v.runs.is_some() || v.mapping.is_some_and(|m| m.via.is_some()))
+            {
+                self.seen.moved_running += 1;
+            }
+        }
         let (m, k) = match op {
             Op::Retype {
                 untyped,
@@ -552,25 +628,57 @@ impl World {
                     from_kernel(self.kernel.unmap_table(self.name(*table)), |()| true),
                 )
             }
-            Op::Map(frame, space, under, access) => {
+            Op::Map(frame, space, under, access, grant) => {
                 let (table, vaddr) = self.map_address(*frame, *space, *under);
                 let m = self
                     .model
-                    .map_at(*frame, *space, Some(table), *access, None);
+                    .map_at(*frame, *space, Some(table), *access, *grant);
                 let kernel_access = match access {
                     Access::Read => columen_abi::Access::Read,
                     Access::Write => columen_abi::Access::Write,
                     Access::Exec => columen_abi::Access::Exec,
                 };
-                let k = self
-                    .kernel
-                    .map(self.name(*frame), self.name(*space), vaddr, kernel_access);
+                let k = self.kernel.map(
+                    self.name(*frame),
+                    self.name(*space),
+                    vaddr,
+                    kernel_access,
+                    grant.map(|g| self.name(g)),
+                );
                 if m.is_ok() {
                     self.seen.mapped += 1;
                     if *access == Access::Write {
                         self.seen.mapped_writable += 1;
                     }
+                    if let (Access::Exec, Some(g)) = (access, grant) {
+                        let cap = self.model.slot_view(*g).unwrap().cap.unwrap();
+                        if cap.ticket.is_some() {
+                            self.seen.ran_by_ticket += 1;
+                        } else {
+                            self.seen.ran_by_grant += 1;
+                        }
+                    }
                 }
+                (from_model(m, |()| true), from_kernel(k, |()| true))
+            }
+            Op::Endorse(frame, grant, dst) => {
+                let m = self.model.endorse(*frame, *grant, *dst);
+                if m.is_ok() {
+                    self.seen.endorsed += 1;
+                }
+                let k = self
+                    .kernel
+                    .endorse(self.name(*frame), self.name(*grant), self.name(*dst));
+                (from_model(m, |()| true), from_kernel(k, |()| true))
+            }
+            Op::Bind(grant, space, dst) => {
+                let m = self.model.bind_grant(*grant, *space, *dst);
+                if m.is_ok() {
+                    self.seen.bound += 1;
+                }
+                let k =
+                    self.kernel
+                        .bind_grant(self.name(*grant), self.name(*space), self.name(*dst));
                 (from_model(m, |()| true), from_kernel(k, |()| true))
             }
             Op::Unmap(frame) => {
@@ -703,6 +811,9 @@ impl World {
                 );
             }
         }
+        if !matches!(op, Op::Unmap(..)) && self.running() < running_before {
+            self.seen.withdrawn += 1;
+        }
         self.history.push(op.clone());
         if let Err(v) = self.model.check() {
             self.dump();
@@ -781,7 +892,14 @@ impl World {
                 "two objects, one header: {ctx}"
             );
             assert_eq!(h.kind(mem).unwrap(), kind_of(kind), "{ctx}");
-            assert_eq!(h.bits(mem).unwrap(), o.bits, "bits: {ctx}");
+            if matches!(kind, Kind::ExecGrant | Kind::IommuControl) {
+                // A control object is its header and nothing else; the
+                // model gives it a size only to have one.
+                assert_eq!(h.body(mem).unwrap(), h.at(), "{ctx}");
+                assert_eq!(h.bits(mem).unwrap(), 6, "{ctx}");
+            } else {
+                assert_eq!(h.bits(mem).unwrap(), o.bits, "bits: {ctx}");
+            }
             assert_eq!(h.born(mem).unwrap(), o.born, "born: {ctx}");
             assert_eq!(h.caps(mem).unwrap(), o.caps, "caps: {ctx}");
             assert_eq!(h.revokes(mem).unwrap(), o.revokes, "revokes: {ctx}");
@@ -868,7 +986,7 @@ impl World {
                         self.seen.set_aside += 1;
                     }
                 }
-                Kind::Frame => {}
+                Kind::Frame | Kind::ExecGrant | Kind::IommuControl => {}
                 Kind::AddressSpace => {
                     assert_eq!(
                         h.top(mem, KEYS).unwrap(),
@@ -936,10 +1054,11 @@ impl World {
                         let record = self.slot_at(slot).mapping(mem).unwrap().unwrap();
                         let f = self.model.obj_view(frame).unwrap();
                         let body = self.headers[&frame.0].body(mem).unwrap().raw();
-                        let mut flags = (1u64 << 63) | 5;
-                        if mapping.access == Access::Write {
-                            flags |= 2;
-                        }
+                        let mut flags = match mapping.access {
+                            Access::Read => (1u64 << 63) | 5,
+                            Access::Write => (1u64 << 63) | 7,
+                            Access::Exec => 5,
+                        };
                         let pages = if f.bits == 21 {
                             flags |= 0x80;
                             1
@@ -966,6 +1085,7 @@ impl World {
                 other => panic!("{other:?} in the world"),
             }
         }
+        self.seen.running += self.running() as u64;
         for (slot, _, m) in self.mappings() {
             let born = self.model.slot_view(slot).unwrap().mapping_born.unwrap().1;
             let table = self.model.obj_view(m.table).unwrap();
@@ -1043,6 +1163,35 @@ impl World {
                     assert_eq!(r.space, space, "space: {ctx}");
                 }
             }
+            // What an ExecGrant capability is: unbound, bound to a
+            // space, or a ticket for a frame. And the two ends of an
+            // executable mapping name each other.
+            let alive = |(id, born): (ObjId, u64)| {
+                let o = self.model.obj_view(id).unwrap();
+                (o.kind.is_some() && o.born == born).then(|| self.headers[&id.0].at().raw())
+            };
+            match (at.grant(mem).unwrap(), cap.bound, cap.ticket) {
+                (None, None, None) => {}
+                (Some(columen_core::GrantFor::Space { at: a, born }), Some(b), None) => {
+                    assert_eq!(born, b.1, "bound stamp: {ctx}");
+                    if let Some(space) = alive(b) {
+                        assert_eq!(a, space, "bound to: {ctx}");
+                    }
+                }
+                (Some(columen_core::GrantFor::Frame { at: a, born }), None, Some(t)) => {
+                    assert_eq!(born, t.1, "ticket stamp: {ctx}");
+                    if let Some(frame) = alive(t) {
+                        assert_eq!(a, frame, "ticket for: {ctx}");
+                    }
+                }
+                other => panic!("grant: {other:?}: {ctx}"),
+            }
+            let other_end = s.runs.or(s.mapping.and_then(|m| m.via));
+            assert_eq!(
+                at.peer(mem, KEYS).unwrap(),
+                other_end.map(|x| self.slot_at(x)),
+                "other end: {ctx}"
+            );
             assert_eq!(k.revoking, s.revoking, "revoking: {ctx}");
             let l = self.kernel.links(at).unwrap();
             let to = |x: Option<SlotRef>| x.map(|x| self.slot_at(x));
@@ -1101,6 +1250,14 @@ impl World {
             }
         }
         out
+    }
+
+    /// How many executable mappings there are.
+    fn running(&self) -> usize {
+        self.mappings()
+            .iter()
+            .filter(|(_, _, m)| m.access == Access::Exec)
+            .count()
     }
 
     fn note_depths(&mut self) {
@@ -1251,7 +1408,13 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
     let op = plain_op(w, rng);
     let by_slot_only = matches!(
         op,
-        Op::MapTable(..) | Op::UnmapTable(..) | Op::Map(..) | Op::Unmap(..) | Op::Seal(..)
+        Op::MapTable(..)
+            | Op::UnmapTable(..)
+            | Op::Map(..)
+            | Op::Unmap(..)
+            | Op::Seal(..)
+            | Op::Endorse(..)
+            | Op::Bind(..)
     );
     if by_slot_only || !rng.chance(40) {
         return op;
@@ -1291,7 +1454,9 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::UnmapTable(..)
         | Op::Map(..)
         | Op::Unmap(..)
-        | Op::Seal(..) => unreachable!(),
+        | Op::Seal(..)
+        | Op::Endorse(..)
+        | Op::Bind(..) => unreachable!(),
     };
     Op::At(root, at)
 }
@@ -1307,6 +1472,21 @@ fn slot_of(w: &World, rng: &mut Rng, kind: Kind) -> SlotRef {
 
 /// A call about page tables, for a world that has memory for them.
 fn table_op(w: &World, rng: &mut Rng) -> Op {
+    if w.full && rng.chance(12) {
+        return if rng.chance(60) {
+            Op::Endorse(
+                slot_of(w, rng, Kind::Frame),
+                slot_of(w, rng, Kind::ExecGrant),
+                empty_slot(w, rng),
+            )
+        } else {
+            Op::Bind(
+                slot_of(w, rng, Kind::ExecGrant),
+                slot_of(w, rng, Kind::AddressSpace),
+                empty_slot(w, rng),
+            )
+        };
+    }
     match rng.below(100) {
         0..=19 => {
             let (kind, bits) = match rng.below(12) {
@@ -1344,11 +1524,39 @@ fn table_op(w: &World, rng: &mut Rng) -> Op {
                 rng.pick(&tables)
             };
             let access = [Access::Read, Access::Write, Access::Write, Access::Exec][rng.below(4)];
+            let under = under.unwrap_or(S::ROOT_CNODE);
+            let grants = w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::ExecGrant));
+            // In a world with grants, often an executable mapping that
+            // can succeed: a ticket with a capability to its frame, or
+            // any frame with a bound capability.
+            if let (true, Some(g)) = (w.full && rng.chance(60), rng.pick(&grants)) {
+                let cap = w.model.slot_view(g).unwrap().cap.unwrap();
+                let frames = w.slots_where(|c| {
+                    c.is_some_and(|c| {
+                        c.kind == Kind::Frame && cap.ticket.is_none_or(|t| t.0 == c.obj)
+                    })
+                });
+                if let Some(frame) = rng.pick(&frames) {
+                    return Op::Map(
+                        frame,
+                        slot_of(w, rng, Kind::AddressSpace),
+                        under,
+                        if rng.chance(90) { Access::Exec } else { access },
+                        Some(g),
+                    );
+                }
+            }
+            let grant = match rng.below(10) {
+                0..=5 => None,
+                6..=8 => Some(slot_of(w, rng, Kind::ExecGrant)),
+                _ => Some(any_slot(w, rng)),
+            };
             Op::Map(
                 slot_of(w, rng, Kind::Frame),
                 slot_of(w, rng, Kind::AddressSpace),
-                under.unwrap_or(S::ROOT_CNODE),
+                under,
                 if rng.chance(8) { Access::Exec } else { access },
+                grant,
             )
         }
         50..=55 => Op::Unmap(slot_of(w, rng, Kind::Frame)),
@@ -1884,6 +2092,269 @@ fn page_tables_go_in_and_come_out_alike_in_both() {
             "never refused with {name}"
         );
     }
+}
+
+/// A world with the control objects, four levels of tables, three
+/// frames (one sealed, with a ticket) and a capability bound to the
+/// address space, in three CNodes. Returns the second and third CNode.
+fn grant_world() -> (World, ObjId, ObjId) {
+    let mut w = World::boot_full();
+    let make = |w: &mut World, kind, bits, dsts: Vec<SlotRef>| {
+        w.apply(&Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits,
+            dsts,
+        })
+        .unwrap();
+    };
+    make(&mut w, Kind::AddressSpace, 0, vec![root(2)]);
+    make(&mut w, Kind::CNode, 0, vec![root(3), root(4)]);
+    let object = |w: &World, r: SlotRef| w.model.slot_view(r).unwrap().cap.unwrap().obj;
+    let (second, third) = (object(&w, root(3)), object(&w, root(4)));
+    let at = |cnode, index| SlotRef { cnode, index };
+    make(
+        &mut w,
+        Kind::PageTable,
+        0,
+        (0..3).map(|i| at(second, i)).collect(),
+    );
+    make(&mut w, Kind::PageTable, 0, vec![at(second, 3)]);
+    make(&mut w, Kind::Frame, 0, vec![at(second, 4), at(second, 5)]);
+    make(&mut w, Kind::Frame, 13, vec![at(second, 6)]);
+    let chain = [
+        TableAt::Top,
+        TableAt::Lower,
+        TableAt::Under(object(&w, at(second, 1))),
+        TableAt::Under(object(&w, at(second, 2))),
+    ];
+    for (i, place) in chain.into_iter().enumerate() {
+        w.apply(&Op::MapTable(at(second, i as u16), root(2), place))
+            .unwrap();
+    }
+    w.apply(&Op::Seal(at(second, 4))).unwrap();
+    w.apply(&Op::Endorse(
+        at(second, 4),
+        S::exec_grant_slot(),
+        at(third, 0),
+    ))
+    .unwrap();
+    w.apply(&Op::Bind(S::exec_grant_slot(), root(2), at(third, 1)))
+        .unwrap();
+    (w, second, third)
+}
+
+/// Executable memory in the random run: tickets, bound capabilities,
+/// mappings through each, and what takes them away.
+#[test]
+fn executable_mappings_come_and_go_alike_in_both() {
+    const PER_WORLD: u64 = 200;
+    let worlds = steps() / 4 / PER_WORLD;
+    let mut total = Seen::default();
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let (mut w, _, _) = grant_world();
+        for _ in 0..PER_WORLD {
+            let live = |c: &ObjId| !w.model.obj_view(*c).unwrap().dying;
+            if !w.cnodes().iter().any(live) {
+                break;
+            }
+            let op = any_op(&w, &mut rng);
+            let _ = w.apply(&op);
+        }
+        let s = std::mem::take(&mut w.seen);
+        total.done += s.done;
+        total.mapped += s.mapped;
+        total.endorsed += s.endorsed;
+        total.bound += s.bound;
+        total.ran_by_ticket += s.ran_by_ticket;
+        total.ran_by_grant += s.ran_by_grant;
+        total.running += s.running;
+        total.withdrawn += s.withdrawn;
+        total.moved_running += s.moved_running;
+        total.seals += s.seals;
+        for (name, n) in s.refused {
+            *total.refused.entry(name).or_default() += n;
+        }
+    }
+    println!("{total:?}");
+    assert!(
+        total.endorsed > worlds && total.bound > worlds,
+        "tickets and bound capabilities were rarely made beyond the first"
+    );
+    assert!(
+        total.ran_by_ticket > worlds / 4 && total.ran_by_grant > worlds / 4,
+        "executable mappings were rare"
+    );
+    assert!(total.running > 0 && total.withdrawn > worlds / 8);
+    assert!(
+        total.moved_running > 0,
+        "no end of a running mapping was moved"
+    );
+    for name in [
+        "WrongKind",
+        "NoRights",
+        "BadArgument",
+        "AlreadyMapped",
+        "NotSealed",
+        "Sealed",
+        "MappingConflict",
+    ] {
+        assert!(
+            total.refused.contains_key(name),
+            "never refused with {name}"
+        );
+    }
+}
+
+/// One executable mapping per ticket or bound capability, and it goes
+/// with either end: written out, so that each refusal and each way of
+/// taking it away is met whatever the random run does.
+#[test]
+fn an_executable_mapping_goes_with_its_ticket_and_with_its_frame() {
+    let (mut w, second, third) = grant_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let space = root(2);
+    let last = w.model.slot_view(at(second, 3)).unwrap().cap.unwrap().obj;
+    let (sealed, plain, big) = (at(second, 4), at(second, 5), at(second, 6));
+    let (ticket, bound) = (at(third, 0), at(third, 1));
+    let exec = |frame, grant| Op::Map(frame, space, last, Access::Exec, Some(grant));
+    let read = Rights::READ;
+
+    // The ticket runs its frame, once, and no other frame.
+    assert_eq!(w.apply(&exec(plain, ticket)), Err("NoRights"));
+    assert_eq!(w.apply(&exec(sealed, ticket)), Ok(true));
+    w.apply(&Op::Copy(sealed, at(third, 2), read)).unwrap();
+    assert_eq!(w.apply(&exec(at(third, 2), ticket)), Err("AlreadyMapped"));
+    // A copy of the ticket runs it again, through a read share.
+    w.apply(&Op::Copy(ticket, at(third, 3), read)).unwrap();
+    assert_eq!(w.apply(&exec(at(third, 2), at(third, 3))), Ok(true));
+    assert_eq!(w.running(), 2);
+    // The unbound grant runs nothing by itself.
+    assert_eq!(w.apply(&exec(big, S::exec_grant_slot())), Err("NoRights"));
+    // And nothing runs without a grant, or through what is no grant.
+    assert_eq!(
+        w.apply(&Op::Map(big, space, last, Access::Exec, None)),
+        Err("NoRights")
+    );
+    assert_eq!(w.apply(&exec(big, plain)), Err("WrongKind"));
+
+    // The ticket moves and the mapping stays; the ticket goes and the
+    // mapping goes with it, in that call.
+    w.apply(&Op::Move(ticket, at(third, 4))).unwrap();
+    assert_eq!(w.running(), 2);
+    assert_eq!(w.apply(&Op::Delete(at(third, 4), 100)), Ok(true));
+    assert_eq!(w.running(), 1);
+    assert!(w.model.slot_view(sealed).unwrap().mapping.is_none());
+    // The frame capability moves and the mapping stays; unmapped, its
+    // ticket runs again.
+    w.apply(&Op::Move(at(third, 2), at(third, 0))).unwrap();
+    assert_eq!(w.running(), 1);
+    assert_eq!(w.apply(&Op::Unmap(at(third, 0))), Ok(true));
+    assert_eq!(w.apply(&exec(sealed, at(third, 3))), Ok(true));
+
+    // The bound capability runs what its holder could write, sealed or
+    // not, and then nobody writes it.
+    w.apply(&Op::Copy(plain, at(third, 2), read)).unwrap();
+    assert_eq!(w.apply(&exec(at(third, 2), bound)), Err("NoRights"));
+    assert_eq!(w.apply(&exec(plain, bound)), Ok(true));
+    assert_eq!(
+        w.apply(&Op::Map(at(third, 2), space, last, Access::Read, None)),
+        Ok(true)
+    );
+    w.apply(&Op::Copy(plain, at(third, 4), Rights::ALL))
+        .unwrap();
+    assert_eq!(
+        w.apply(&Op::Map(at(third, 4), space, last, Access::Write, None)),
+        Err("MappingConflict")
+    );
+    // Written first, it does not run.
+    assert_eq!(
+        w.apply(&Op::Map(big, space, last, Access::Write, None)),
+        Ok(true)
+    );
+    w.apply(&Op::Copy(bound, at(third, 5), read)).unwrap();
+    w.apply(&Op::Copy(big, at(third, 6), Rights::ALL)).unwrap();
+    assert_eq!(
+        w.apply(&exec(at(third, 6), at(third, 5))),
+        Err("MappingConflict")
+    );
+    // A bound capability is not bound again and vouches for nothing.
+    assert_eq!(
+        w.apply(&Op::Bind(bound, space, at(third, 4))),
+        Err("NoRights")
+    );
+    w.apply(&Op::Delete(at(third, 4), 100)).unwrap();
+    assert_eq!(
+        w.apply(&Op::Endorse(sealed, bound, at(third, 4))),
+        Err("NoRights")
+    );
+    assert_eq!(
+        w.apply(&Op::Endorse(plain, S::exec_grant_slot(), at(third, 4))),
+        Err("NotSealed")
+    );
+
+    // Revoking the grant takes every ticket, every bound capability and
+    // every executable mapping; what was run can be written again.
+    assert_eq!(w.running(), 2);
+    assert_eq!(w.apply(&Op::Revoke(S::exec_grant_slot(), 100)), Ok(true));
+    assert_eq!(w.running(), 0);
+    for index in [1, 3, 5] {
+        assert!(w.model.slot_view(at(third, index)).unwrap().cap.is_none());
+    }
+    assert_eq!(
+        w.apply(&Op::Map(at(third, 4), space, last, Access::Write, None)),
+        Err("EmptySlot")
+    );
+    w.apply(&Op::Copy(plain, at(third, 4), Rights::ALL))
+        .unwrap();
+    assert_eq!(
+        w.apply(&Op::Map(at(third, 4), space, last, Access::Write, None)),
+        Ok(true)
+    );
+}
+
+/// A ticket names a frame by its header and its birth. When that
+/// frame is gone and another is made in the same place, header and
+/// all, the old ticket does not run the new one.
+#[test]
+fn a_ticket_does_not_outlive_its_frame_into_the_next_one() {
+    let (mut w, second, third) = grant_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let last = w.model.slot_view(at(second, 3)).unwrap().cap.unwrap().obj;
+    let (memory, frame, old, new) = (at(third, 2), at(third, 3), at(third, 4), at(third, 5));
+    let make = |w: &mut World, untyped, kind, bits, dst| {
+        w.apply(&Op::Retype {
+            untyped,
+            kind,
+            bits,
+            dsts: vec![dst],
+        })
+        .unwrap();
+    };
+    // Memory for exactly one page and its header, so that the next
+    // frame made from it lies where the first did.
+    make(&mut w, S::BOOT_UNTYPED_SLOT, Kind::Untyped, 13, memory);
+    make(&mut w, memory, Kind::Frame, 0, frame);
+    let header = |w: &World| {
+        let id = w.model.slot_view(frame).unwrap().cap.unwrap().obj;
+        (w.headers[&id.0].at(), w.model.obj_view(id).unwrap().born)
+    };
+    let first = header(&w);
+    w.apply(&Op::Seal(frame)).unwrap();
+    w.apply(&Op::Endorse(frame, S::exec_grant_slot(), old))
+        .unwrap();
+    assert_eq!(w.apply(&Op::Delete(frame, 100)), Ok(true));
+    make(&mut w, memory, Kind::Frame, 0, frame);
+    let second_frame = header(&w);
+    assert_eq!(first.0, second_frame.0, "the header was not used again");
+    assert_ne!(first.1, second_frame.1);
+    w.apply(&Op::Seal(frame)).unwrap();
+    let exec = |grant| Op::Map(frame, root(2), last, Access::Exec, Some(grant));
+    assert_eq!(w.apply(&exec(old)), Err("NoRights"));
+    w.apply(&Op::Endorse(frame, S::exec_grant_slot(), new))
+        .unwrap();
+    assert_eq!(w.apply(&exec(new)), Ok(true));
 }
 
 /// What the model cannot ask, having no addresses: a table goes in only

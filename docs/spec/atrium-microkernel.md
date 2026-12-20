@@ -119,7 +119,10 @@ untyped object (§3.3; `columen-core.md`, decision C-D1).
 **Boot.** The memory the kernel starts in was last written by firmware, by a
 previous system (a warm reboot) or, in a live update, by the old kernel. The kernel
 zeroes its static data and every object it makes at boot (the root CNode, the
-control objects, the root task's first objects) before use. The untyped memory it
+control objects, the root task's first objects) before use. A control object is a
+header and nothing more; the capabilities to the control objects are in the last
+slots of the root CNode, the `ExecGrant` in the very last and the `IommuControl`
+before it, and the boot information tells the root task which. The untyped memory it
 hands to the root task is not zeroed and need not be, for the reason a child untyped
 object is not: nothing can read it until `Retype` has zeroed the object made from it
 (review finding C18-5). The capabilities the kernel puts in the root task's CNode
@@ -665,6 +668,14 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
     kernel half are written by the kernel when the address space is made and no
     record ever names them. Otherwise a cell could put its frames at kernel
     addresses, or clear an entry every address space shares (review finding C19-3).
+  - **Nothing is mapped in the first 64 KiB.** `Map` and `MapBatch` refuse
+    (`BadArgument`) a frame below that address in every address space; a table may
+    be installed there, and stays empty there. A null pointer with a small offset
+    then faults whoever follows it, the kernel included. Boot also requires and
+    checks that the processor refuses kernel access to and execution of user pages
+    (SMEP and SMAP on x86-64, PAN and the equivalent on arm64) and that its
+    no-execute feature is on, without which the "not executable" bit of every
+    entry means nothing (review findings C-K2b-2 and C-K2b-3).
   - **The trap page keeps its address.** For the life of an address space nothing
     else is mapped at the address registered with `SetTrapPage`: `Map` and
     `MapTable` that would cover it with something other than the registered frame

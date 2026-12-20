@@ -30,15 +30,29 @@ const PAGE_BITS: u32 = 12;
 pub const USER_BITS: u32 = 47;
 // The user's part is the first half of the top table: entries 0 to 255.
 const _: () = assert!(USER_BITS + 1 == PAGE_BITS + INDEX_BITS * 4 && TABLE_ENTRIES == 512);
+/// No frame is mapped below this address: the first 64 KiB of every
+/// address space stay empty, so that a null pointer with a small
+/// offset, the kernel's included, never reads what a user put there
+/// (review finding C-K2b-3). Boot also requires the processor to
+/// refuse kernel access to user pages; this holds without it.
+pub const MIN_USER_ADDRESS: u64 = 1 << 16;
 
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
 /// The uncached memory type, by the two bits that select entry 3 of the
-/// page attribute table, which is "uncacheable" from reset on.
+/// page attribute table, which is "uncacheable" from reset on. The
+/// architecture code must leave entry 3 as it is: a memory type added
+/// later (write-combining) takes another entry (review note C-K2b-1;
+/// a large page would also carry its attribute-table bit at bit 12,
+/// which stays 0 here).
 const UNCACHED: u64 = (1 << 3) | (1 << 4);
 /// In an entry above the last level: this is a page, not a table.
 const LARGE: u64 = 1 << 7;
+/// Means "not executable" only while the processor's no-execute
+/// feature is switched on; with it off the bit is reserved and every
+/// entry that has it faults. Boot switches it on and checks that it
+/// is (review note C-K2b-2).
 const NO_EXECUTE: u64 = 1 << 63;
 
 /// The level whose entries are large pages: one above the last.

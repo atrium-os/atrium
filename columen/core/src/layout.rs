@@ -206,16 +206,30 @@ pub(crate) mod slot {
     pub(crate) const MAP_UNCACHED: Field = flag(53);
     /// Word 12: that object's birth stamp.
     pub(crate) const MAP_SPACE_BORN: u64 = 12;
-    /// Word 15: the self-check.
+    /// An ExecGrant capability has no mapping, and uses the same two
+    /// words for what it is: word 9 the header of the address space it
+    /// is bound to, or of the frame it is a ticket for (neither flag:
+    /// the unbound grant), word 10 that object's birth stamp. Both are
+    /// fixed when the slot is filled and are under the self-check.
+    pub(crate) const GRANT: u64 = KIND_A;
+    pub(crate) const GRANT_BOUND: Field = flag(52);
+    pub(crate) const GRANT_TICKET: Field = flag(53);
+    pub(crate) const GRANT_BORN: u64 = 10;
+    /// Word 13: the other end of an executable mapping. In the frame
+    /// capability's slot, the slot of the ticket or bound grant that
+    /// allowed it; in that capability's slot, the frame capability's.
+    /// Both ends exist for as long as either names the other.
+    pub(crate) const PEER: u64 = 13;
     /// A CNode's own slot (index 0) only, and only while it is empty:
     /// the member that holds the zombie of this CNode's destruction.
     pub(crate) const HUSK: u64 = 14;
-
+    /// Word 15: the self-check.
     pub(crate) const CHECK: u64 = 15;
 
     const _: () = assert!(ADDRESS.end() <= 52 && REVOKING.end() == 64 && RIGHTS.end() == 62);
     const _: () = assert!(CHECK < super::SLOT_WORDS && KIND_A + 4 <= 13);
     const _: () = assert!(MAP_SPACE_BORN < 13 && MAP_INDEX.end() == 64 && MAP_ACCESS.end() <= 55);
+    const _: () = assert!(MAP_SPACE_BORN < PEER && PEER < HUSK && GRANT_TICKET.end() <= 64);
 }
 
 #[cfg(test)]

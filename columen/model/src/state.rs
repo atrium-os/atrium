@@ -843,10 +843,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// `BadArgument` as for `boot`, or if the tables have fewer than four
     /// objects or slots.
     pub fn boot_full(untyped_bits: u8) -> Result<Self, Error> {
+        Self::boot(untyped_bits)?.with_controls()
+    }
+
+    /// [`State::boot_full`] with CNodes of `2^cnode_bits` units, as
+    /// [`State::boot_sized`].
+    ///
+    /// # Errors
+    /// As both.
+    pub fn boot_full_sized(untyped_bits: u8, cnode_bits: u8) -> Result<Self, Error> {
+        Self::boot_sized(untyped_bits, cnode_bits)?.with_controls()
+    }
+
+    fn with_controls(self) -> Result<Self, Error> {
         if OBJS < 4 || CN < 4 {
             return Err(Error::BadArgument);
         }
-        let mut s = Self::boot(untyped_bits)?;
+        let mut s = self;
         let last = u16::try_from(OBJS.saturating_sub(1)).map_err(|_| Error::BadArgument)?;
         let controls = [
             (

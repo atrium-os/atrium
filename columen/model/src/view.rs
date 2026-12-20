@@ -92,6 +92,8 @@ pub struct SlotView {
     /// The birth stamps that mapping records: of the address space and
     /// of the table.
     pub mapping_born: Option<(u64, u64)>,
+    /// For a ticket or bound grant: the frame capability it runs.
+    pub runs: Option<SlotRef>,
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -153,6 +155,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             mark: s.mark,
             mapping: s.mapping,
             mapping_born: s.mapping.map(|m| (m.space_born, m.table_born)),
+            runs: s.runs,
         })
     }
 

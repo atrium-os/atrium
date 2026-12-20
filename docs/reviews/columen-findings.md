@@ -1845,3 +1845,83 @@ check): 27 found; the first test to fail was the lockstep comparison for 6,
 the unit test of the entry format for 2 and the three address tests for 19
 (those run first, so this does not say the comparison would have missed them). Not planted because it
 cannot be reached yet: the executors check on a writable map (part c).
+
+## From the review of step K2, second part (0632a82..b4284eb), 2026-12-21
+
+No High. The five decisions put to the review stand.
+
+| Id | Rank | Finding | Answer |
+|---|---|---|---|
+| C-K2b-1 | note, architecture | the uncached type relies on entry 3 of the page attribute table staying "uncacheable"; a large page carries its attribute-table bit elsewhere | **written beside the constant** (`core/src/pte.rs`); for the architecture step: entry 3 is never reprogrammed, write-combining takes another entry |
+| C-K2b-2 | note, boot | "not executable" relies on the processor's no-execute feature being on | **in the spec** (§3.6) as a boot requirement that is checked; written beside the constant |
+| C-K2b-3 | low | address 0 could be mapped; a kernel null dereference would read user memory unless the processor refuses kernel access to user pages | **both**: `Map` refuses any frame below 64 KiB (`BadArgument`, `MIN_USER_ADDRESS`; a table may be installed there and stays empty there), and the spec makes the processor features a boot requirement. Test: `no_frame_goes_outside_the_users_addresses` |
+| | note | removing a mapping costs up to 256 stores inside one step of a revoke | for the per-step cost table at the M1 lock-hold measurement |
+| | asked | the unreachable "writable while executable" check becomes a planted fault at part c | done below (g13) |
+
+## Step K2, third part, first half (b4284eb..), 2026-12-21: grants, tickets, executable mappings
+
+`core/src/grants.rs` (`ExecGrant.Endorse`, `ExecGrant.Bind`), the executable case
+of `Frame.Map`, and the control objects at boot. DMA domains and the IOMMU's
+entry format are the second half.
+
+- **Control objects.** Boot is given 64 bytes for each and makes the ExecGrant and
+  the IommuControl object there. A control object is its header: the header names
+  itself as the body. Their capabilities are in the last two slots of the root
+  CNode. Nothing else makes one: neither kind is on `Retype`'s list.
+- **What a capability to the ExecGrant is** (unbound, bound to a space, a ticket
+  for a frame) is two words of its slot, written when the slot is filled: the
+  object's header address with a flag, and the object's birth stamp. **Both are
+  under the slot's check word**, with the rights and the badge: a slot whose
+  binding or ticket was changed in memory no longer reads as a capability. A copy
+  carries them; nothing changes them. Those two words are the ones a frame
+  capability uses for its mapping record, so a grant slot never reads as mapped
+  and refuses a record.
+- **One executable mapping per ticket or bound capability** (C7-1): the frame
+  capability's slot and the grant's slot name each other in one word each. The
+  link is one the kernel keeps true (followed with `from_link`, a fault if it does
+  not hold): a `Move` of either end rewrites the other's word, and the removal of
+  either capability, by delete, revoke or a CNode's destruction, takes the mapping
+  away in that step, entries and count.
+- **The rules of `Map` for an executable mapping**, in the model's order: not in a
+  DMA domain, not a device frame, a grant named, of the right kind, with the read
+  right, and either a ticket for this very frame (header and birth stamp) or a
+  capability bound to this very space with the frame sealed or the caller's frame
+  capability writable (C5-2); no writer anywhere; the grant not already running a
+  mapping. The entry is written without the no-execute bit, never writable.
+- **Only the owner passes the unbound grant on** (C5-1): `Copy` and `Mint` of it
+  need the owner's right; `Endorse` and `Bind` are uses, not copies.
+- **The model** gained `State::boot_full_sized` and the `runs` link in its
+  read-only view. No rule changed.
+
+Checks. A third kind of world in the lockstep run (control objects, four levels
+of tables, three frames, a ticket and a bound capability to begin with; 500
+worlds, 100,000 calls): after every call each ExecGrant capability's binding or
+ticket, both ends of every executable mapping, the executors count and the entry
+bits are compared with the model's. Seen and required: tickets and bound
+capabilities made by random calls, mappings through each, mappings taken away by
+a call that was not `Unmap`, an end of a running mapping moved, and the refusals
+`NotSealed`, `MappingConflict`, `AlreadyMapped`, `NoRights`, `WrongKind`. Two
+written-out sequences: every refusal of an executable mapping and every way of
+taking one away, ending with a revoke of the grant that takes all of them; and a
+ticket whose frame is deleted and made again at the same header, which the old
+ticket does not run. A unit test changes each grant word in memory and requires
+the slot to stop reading.
+
+Planted faults (`/tmp/k1m/grn.py`, 30: the owner rule, the copy carrying the
+binding, each condition of an executable mapping, the peer link at move, at
+unmap and at removal from either end, the entry bit, the count, each check of
+`Endorse` and `Bind`, the rights of what they make, the check word's coverage,
+the 64 KiB rule, and g13, the writable-while-executable check that part b could
+not reach): 27 found at first. Of the three not found:
+- g5 (a ticket matched by header address alone): **a real gap in the tests**,
+  closed by the second written-out sequence, which finds it.
+- g8 (a bound capability matched by birth stamp alone): equivalent. Birth stamps
+  come from one clock and are never used twice, so the address adds nothing; it
+  stays as a second check.
+- g23 (`Bind` of a bound capability answers `BadArgument`): unreachable, in the
+  model too. A bound capability and a ticket carry the read right only, so the
+  rights check answers first. Kept as a defence.
+
+Not reached in the kernel yet, and so not tested there: an executable mapping of
+a device frame or in a DMA domain (no device memory and no domains before the
+second half).

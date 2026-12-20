@@ -74,10 +74,11 @@ const LAST: u32 = 11;
 const SPARE: u32 = 12;
 const SMALL_COPY: u32 = 13;
 
-/// An address in the first entries of the first three levels.
-const HERE: u64 = 0;
+/// An address in the second entry of the third level, above the
+/// 64 KiB nothing is mapped in.
+const HERE: u64 = 1 << 21;
 /// The next large page.
-const NEXT: u64 = 1 << 21;
+const NEXT: u64 = 2 << 21;
 
 struct World {
     k: Kernel<VecMem>,
@@ -116,6 +117,7 @@ impl World {
                 untyped_header: Phys::new(UNTYPED_HEADER).unwrap(),
                 untyped_base: Phys::new(BASE).unwrap(),
                 untyped_bits: UNTYPED_BITS,
+                controls: None,
             },
         )
         .unwrap();
@@ -139,7 +141,7 @@ impl World {
             w.k.copy(w.name(from), w.name(to), Rights::ALL).unwrap();
         }
         for (table, level) in [(TOP, 1), (SECOND, 2), (THIRD, 3)] {
-            w.k.map_table(w.name(table), w.name(SPACE), HERE, level)
+            w.k.map_table(w.name(table), w.name(SPACE), 0, level)
                 .unwrap();
         }
         assert!(w.object(LARGE).body(w.k.mem()).unwrap().aligned(21));
@@ -148,7 +150,7 @@ impl World {
 
     fn map(&mut self, frame: u32, vaddr: u64, access: Access) -> Result<(), Stop> {
         self.k
-            .map(self.name(frame), self.name(SPACE), vaddr, access)
+            .map(self.name(frame), self.name(SPACE), vaddr, access, None)
     }
 
     /// The call is refused with `error` and changes nothing.
@@ -181,13 +183,13 @@ impl World {
 fn a_small_frame_never_becomes_an_entry_of_a_higher_level() {
     let mut w = World::new();
     w.refused(Error::NotConfigured, |w| w.map(SMALL, HERE, Access::Read));
-    assert_eq!(w.entry(THIRD, 0), 0);
+    assert_eq!(w.entry(THIRD, 1), 0);
     w.k.map_table(w.name(LAST), w.name(SPACE), HERE, 4).unwrap();
     w.map(SMALL, HERE, Access::Read).unwrap();
     // The third level points to the table; the page is in the last
     // level, user, readable, not writable, not executable, not large.
     assert_eq!(
-        w.entry(THIRD, 0),
+        w.entry(THIRD, 1),
         w.body(LAST) | 7,
         "a pointer to the last table"
     );
@@ -196,18 +198,18 @@ fn a_small_frame_never_becomes_an_entry_of_a_higher_level() {
     // A frame of two pages is two entries, in order, at a multiple of
     // its size, and not over what is there.
     w.refused(Error::BadArgument, |w| {
-        w.map(TWO_PAGES, 3 << 12, Access::Write)
+        w.map(TWO_PAGES, HERE + (3 << 12), Access::Write)
     });
     w.refused(Error::AlreadyMapped, |w| {
         w.map(TWO_PAGES, HERE, Access::Write)
     });
-    w.map(TWO_PAGES, 2 << 12, Access::Write).unwrap();
+    w.map(TWO_PAGES, HERE + (2 << 12), Access::Write).unwrap();
     assert_eq!(w.entry(LAST, 2), w.body(TWO_PAGES) | NX | 7);
     assert_eq!(w.entry(LAST, 3), (w.body(TWO_PAGES) + 4096) | NX | 7);
     assert_eq!(w.entry(LAST, 4), 0);
     // Its second page is taken too.
     w.refused(Error::AlreadyMapped, |w| {
-        w.map(SMALL_COPY, 3 << 12, Access::Read)
+        w.map(SMALL_COPY, HERE + (3 << 12), Access::Read)
     });
     assert_eq!(w.object(LAST).entries(w.k.mem()).unwrap(), 2);
     assert_eq!(w.object(TWO_PAGES).cpu_writers(w.k.mem()).unwrap(), 1);
@@ -225,10 +227,12 @@ fn a_small_frame_never_becomes_an_entry_of_a_higher_level() {
 fn a_large_page_and_a_table_never_share_a_place() {
     let mut w = World::new();
     // Not at an address inside a large page.
-    w.refused(Error::BadArgument, |w| w.map(LARGE, 1 << 12, Access::Read));
+    w.refused(Error::BadArgument, |w| {
+        w.map(LARGE, HERE + (1 << 12), Access::Read)
+    });
     w.map(LARGE, HERE, Access::Write).unwrap();
-    assert_eq!(w.entry(THIRD, 0), w.body(LARGE) | NX | 0x87);
-    assert_eq!(w.object(THIRD).below(w.k.mem(), 0).unwrap(), 0);
+    assert_eq!(w.entry(THIRD, 1), w.body(LARGE) | NX | 0x87);
+    assert_eq!(w.object(THIRD).below(w.k.mem(), 1).unwrap(), 0);
     assert_eq!(w.object(THIRD).entries(w.k.mem()).unwrap(), 1);
     // A table where the large page is.
     w.refused(Error::AlreadyMapped, |w| {
@@ -248,14 +252,14 @@ fn a_large_page_and_a_table_never_share_a_place() {
     // writable mapping is made through any capability.
     w.refused(Error::MappingConflict, |w| w.k.seal(w.name(LARGE)));
     w.k.unmap(w.name(LARGE)).unwrap();
-    assert_eq!(w.entry(THIRD, 0), 0);
+    assert_eq!(w.entry(THIRD, 1), 0);
     w.k.seal(w.name(LARGE)).unwrap();
     w.refused(Error::Sealed, |w| w.map(LARGE_COPY, HERE, Access::Write));
     w.map(LARGE_COPY, HERE, Access::Read).unwrap();
-    assert_eq!(w.entry(THIRD, 0), w.body(LARGE) | NX | 0x85);
+    assert_eq!(w.entry(THIRD, 1), w.body(LARGE) | NX | 0x85);
     // And once the page is gone a table goes there.
     w.k.delete(w.name(LARGE_COPY), 9).unwrap();
-    assert_eq!(w.entry(THIRD, 0), 0);
+    assert_eq!(w.entry(THIRD, 1), 0);
     w.k.map_table(w.name(SPARE), w.name(SPACE), HERE, 4)
         .unwrap();
 }
@@ -275,6 +279,19 @@ fn no_frame_goes_outside_the_users_addresses() {
     w.refused(Error::BadArgument, |w| w.map(SMALL, 8, Access::Read));
     w.refused(Error::NoRights, |w| w.map(SMALL, HERE, Access::Exec));
     // The last user page of the table is the user's.
-    w.map(SMALL, 511 << 12, Access::Write).unwrap();
+    w.map(SMALL, HERE + (511 << 12), Access::Write).unwrap();
     assert_eq!(w.entry(LAST, 511), w.body(SMALL) | NX | 7);
+    // Review finding C-K2b-3. Nothing is mapped in the first 64 KiB,
+    // table or no table there, small frame or large page; the page
+    // after is the first that can be.
+    w.refused(Error::BadArgument, |w| w.map(LARGE, 0, Access::Read));
+    w.k.map_table(w.name(SPARE), w.name(SPACE), 0, 4).unwrap();
+    for page in [0, 1, 15] {
+        w.refused(Error::BadArgument, |w| {
+            w.map(SMALL_COPY, page << 12, Access::Read)
+        });
+    }
+    assert_eq!(w.object(SPARE).entries(w.k.mem()).unwrap(), 0);
+    w.map(SMALL_COPY, 16 << 12, Access::Read).unwrap();
+    assert_eq!(w.entry(SPARE, 16), w.body(SMALL) | NX | 5);
 }

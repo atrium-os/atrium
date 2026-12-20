@@ -394,16 +394,35 @@ impl SlotAt {
     /// stamp, its badge, and of the capability word everything that is
     /// fixed when the slot is filled (object, kind, rights; not the two
     /// flags that change later).
-    fn check(keys: Keys, at: Phys, born: u64, cap: u64, badge: u64) -> u64 {
+    fn check(keys: Keys, at: Phys, born: u64, cap: u64, badge: u64, grant: [u64; 2]) -> u64 {
         let flags = slot::ZOMBIE.set(0, 1).unwrap_or(0) | slot::REVOKING.set(0, 1).unwrap_or(0);
-        keys.check([at.raw(), born, cap & !flags, badge])
+        let [a, b] = grant;
+        keys.check([at.raw(), born, cap & !flags, badge, a, b])
+    }
+
+    /// The two words that say what an ExecGrant capability is bound to
+    /// or vouches for. They are under the check; for every other kind
+    /// those words are a mapping's record, which changes, and count as
+    /// zero.
+    fn grant_words<M: Mem>(m: &M, at: Phys, cap: u64) -> Result<[u64; 2], Fault> {
+        if cap != 0 && slot::KIND.get(cap) == u64::from(ObjectType::ExecGrant.raw()) {
+            Ok([word(m, at, slot::GRANT)?, word(m, at, slot::GRANT_BORN)?])
+        } else {
+            Ok([0, 0])
+        }
+    }
+
+    fn is_grant<M: Mem>(m: &M, at: Phys) -> Result<bool, Fault> {
+        let cap = word(m, at, slot::CAP)?;
+        Ok(slot::KIND.get(cap) == u64::from(ObjectType::ExecGrant.raw()))
     }
 
     fn occupied<M: Mem>(m: &M, keys: Keys, at: Phys) -> Result<bool, Fault> {
         let born = word(m, at, slot::BORN)?;
         let cap = word(m, at, slot::CAP)?;
         let badge = word(m, at, slot::BADGE)?;
-        Ok(cap != 0 && word(m, at, slot::CHECK)? == Self::check(keys, at, born, cap, badge))
+        let grant = Self::grant_words(m, at, cap)?;
+        Ok(cap != 0 && word(m, at, slot::CHECK)? == Self::check(keys, at, born, cap, badge, grant))
     }
 
     /// The slot that a link which may dangle leads to, if the capability
@@ -486,10 +505,47 @@ impl SlotAt {
         badge: u64,
         born: u64,
     ) -> Result<(), Fault> {
+        self.fill_grant(m, keys, cap, badge, born, None)
+    }
+
+    /// As `fill`, and if the capability is to the ExecGrant, with what
+    /// it is bound to or a ticket for (`None`: the unbound grant).
+    ///
+    /// # Errors
+    /// As `fill`; `Corrupt` also for a binding on any other kind.
+    pub(crate) fn fill_grant<M: Mem>(
+        self,
+        m: &mut M,
+        keys: Keys,
+        cap: CapWord,
+        badge: u64,
+        born: u64,
+        grant: Option<GrantFor>,
+    ) -> Result<(), Fault> {
         let corrupt = Fault::Corrupt(self.0);
-        if word(m, self.0, slot::CAP)? != 0 || cap.object.kind(m)? != cap.kind {
+        if word(m, self.0, slot::CAP)? != 0
+            || cap.object.kind(m)? != cap.kind
+            || (grant.is_some() && cap.kind != ObjectType::ExecGrant)
+        {
             return Err(corrupt);
         }
+        let words = match grant {
+            None => [0, 0],
+            Some(GrantFor::Space { at, born }) => [
+                ADDRESS
+                    .set(0, at)
+                    .and_then(|w| slot::GRANT_BOUND.set(w, 1))
+                    .ok_or(corrupt)?,
+                born,
+            ],
+            Some(GrantFor::Frame { at, born }) => [
+                ADDRESS
+                    .set(0, at)
+                    .and_then(|w| slot::GRANT_TICKET.set(w, 1))
+                    .ok_or(corrupt)?,
+                born,
+            ],
+        };
         let w = ADDRESS
             .set(0, cap.object.at().raw())
             .and_then(|w| slot::KIND.set(w, u64::from(cap.kind.raw())))
@@ -500,11 +556,14 @@ impl SlotAt {
         m.zero(self.0, SLOT_WORDS)?;
         set_word(m, self.0, slot::BADGE, badge)?;
         set_word(m, self.0, slot::BORN, born)?;
+        let [a, b] = words;
+        set_word(m, self.0, slot::GRANT, a)?;
+        set_word(m, self.0, slot::GRANT_BORN, b)?;
         set_word(
             m,
             self.0,
             slot::CHECK,
-            Self::check(keys, self.0, born, w, badge),
+            Self::check(keys, self.0, born, w, badge, words),
         )?;
         set_word(m, self.0, slot::CAP, w)
     }
@@ -575,11 +634,12 @@ impl SlotAt {
         let cap = word(m, self.0, slot::CAP)?;
         let born = word(m, self.0, slot::BORN)?;
         let badge = word(m, self.0, slot::BADGE)?;
+        let grant = Self::grant_words(m, self.0, cap)?;
         set_word(
             m,
             to.0,
             slot::CHECK,
-            Self::check(keys, to.0, born, cap, badge),
+            Self::check(keys, to.0, born, cap, badge, grant),
         )?;
         // The capability word last: until it is there the slot is empty.
         set_word(m, to.0, slot::CAP, cap)?;
@@ -600,6 +660,77 @@ impl SlotAt {
     /// `NoMemory` from the memory.
     pub fn born<M: Mem>(self, m: &M) -> Result<u64, Fault> {
         word(m, self.0, slot::BORN)
+    }
+}
+
+/// What an ExecGrant capability other than the unbound grant is: bound
+/// to one address space, or a ticket for one frame. The object is
+/// named by header address and birth stamp, and may be gone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GrantFor {
+    /// Bound to this address space: executable mappings only there.
+    Space {
+        /// The address space's header.
+        at: u64,
+        /// Its birth stamp.
+        born: u64,
+    },
+    /// A ticket for this frame: it runs anywhere.
+    Frame {
+        /// The frame's header.
+        at: u64,
+        /// Its birth stamp.
+        born: u64,
+    },
+}
+
+impl SlotAt {
+    /// What the ExecGrant capability in this slot is bound to or a
+    /// ticket for; `None` for the unbound grant and for a capability of
+    /// any other kind.
+    ///
+    /// # Errors
+    /// `Corrupt` if the slot is empty or the words are not ones the
+    /// kernel writes; `NoMemory`.
+    pub fn grant<M: Mem>(self, m: &M) -> Result<Option<GrantFor>, Fault> {
+        let corrupt = Fault::Corrupt(self.0);
+        let cap = word(m, self.0, slot::CAP)?;
+        if cap == 0 {
+            return Err(corrupt);
+        }
+        let [w, born] = Self::grant_words(m, self.0, cap)?;
+        let at = ADDRESS.get(w);
+        match (
+            slot::GRANT_BOUND.get(w) != 0,
+            slot::GRANT_TICKET.get(w) != 0,
+        ) {
+            (false, false) if w == 0 && born == 0 => Ok(None),
+            (true, false) => Ok(Some(GrantFor::Space { at, born })),
+            (false, true) => Ok(Some(GrantFor::Frame { at, born })),
+            _ => Err(corrupt),
+        }
+    }
+
+    /// The other end of an executable mapping: for a frame capability
+    /// the ticket or bound grant it runs through, for one of those the
+    /// frame capability. The link is one the kernel keeps true.
+    ///
+    /// # Errors
+    /// `Corrupt`, `BadAddress` or `NoMemory` if the slot named is not an
+    /// occupied slot.
+    pub fn peer<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<SlotAt>, Fault> {
+        match word(m, self.0, slot::PEER)? {
+            0 => Ok(None),
+            raw => SlotAt::from_link(m, keys, raw).map(Some),
+        }
+    }
+
+    /// Name the other end, or forget it.
+    pub(crate) fn set_peer<M: Mem>(self, m: &mut M, peer: Option<SlotAt>) -> Result<(), Fault> {
+        if self.is_empty(m)? {
+            return Err(Fault::Corrupt(self.0));
+        }
+        set_word(m, self.0, slot::PEER, peer.map_or(0, |p| p.0.raw()))
     }
 }
 
@@ -632,8 +763,12 @@ impl SlotAt {
     /// # Errors
     /// `Corrupt` if the record is not one the kernel writes; `NoMemory`.
     pub fn mapping<M: Mem>(self, m: &M) -> Result<Option<MapRecord>, Fault> {
-        let w = word(m, self.0, slot::MAP_TABLE)?;
         let corrupt = Fault::Corrupt(self.0);
+        // An ExecGrant capability keeps something else in these words.
+        if Self::is_grant(m, self.0)? {
+            return Ok(None);
+        }
+        let w = word(m, self.0, slot::MAP_TABLE)?;
         let Some(code) = slot::MAP_ACCESS.get(w).checked_sub(1) else {
             return Ok(None);
         };
@@ -661,7 +796,7 @@ impl SlotAt {
         record: Option<MapRecord>,
     ) -> Result<(), Fault> {
         let corrupt = Fault::Corrupt(self.0);
-        if self.is_empty(m)? {
+        if self.is_empty(m)? || Self::is_grant(m, self.0)? {
             return Err(corrupt);
         }
         let (table, table_born, space, space_born) = match record {
@@ -693,7 +828,7 @@ impl SlotAt {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
 mod tests {
-    use super::{CapWord, Header, Keys, NewHeader, SlotAt};
+    use super::{CapWord, GrantFor, Header, Keys, NewHeader, SlotAt};
     use crate::layout::{slot, SLOT_WORDS};
     use crate::mem::{ArrayMem, Fault, Mem, Phys};
     use columen_abi::{ObjectType, Rights};
@@ -1079,5 +1214,110 @@ mod tests {
             SlotAt::from_link(&m, KEYS, s.at().raw()),
             Err(Fault::NotAnObject(s.at()))
         );
+    }
+    /// What an ExecGrant capability is bound to or vouches for is part
+    /// of the capability: fixed when the slot is filled, under the
+    /// check, carried by a move, and never read as a mapping.
+    #[test]
+    fn what_a_grant_is_for_is_under_the_check_word() {
+        let (mut m, cnode) = world();
+        let grant = Header::create(
+            &mut m,
+            KEYS,
+            at(0x1f40),
+            NewHeader {
+                kind: ObjectType::ExecGrant,
+                body: at(0x1f40),
+                bits: 6,
+                parent: None,
+                born: 0,
+                device: false,
+                zeroed: true,
+            },
+        )
+        .unwrap();
+        let cap = CapWord {
+            object: grant,
+            kind: ObjectType::ExecGrant,
+            rights: Rights::READ,
+            zombie: false,
+            revoking: false,
+        };
+        let slot_at = |m: &M, i| SlotAt::in_cnode(m, cnode, i).unwrap().unwrap();
+        let (plain, ticket, bound) = (slot_at(&m, 1), slot_at(&m, 2), slot_at(&m, 3));
+        let frame = GrantFor::Frame {
+            at: 0x7000,
+            born: 41,
+        };
+        let space = GrantFor::Space {
+            at: 0x7000,
+            born: 41,
+        };
+        plain.fill(&mut m, KEYS, cap, 0, 20).unwrap();
+        ticket
+            .fill_grant(&mut m, KEYS, cap, 0, 21, Some(frame))
+            .unwrap();
+        bound
+            .fill_grant(&mut m, KEYS, cap, 0, 22, Some(space))
+            .unwrap();
+        assert_eq!(plain.grant(&m), Ok(None));
+        assert_eq!(ticket.grant(&m), Ok(Some(frame)));
+        assert_eq!(bound.grant(&m), Ok(Some(space)));
+        for s in [plain, ticket, bound] {
+            assert_eq!(s.cap(&m, KEYS), Ok(Some(cap)));
+            assert_eq!(s.mapping(&m), Ok(None));
+            assert_eq!(
+                s.set_mapping(&mut m, None),
+                Err(Fault::Corrupt(s.at())),
+                "a grant records no mapping"
+            );
+        }
+        // Only an ExecGrant capability is for anything.
+        let other = slot_at(&m, 4);
+        let cnode_cap = CapWord {
+            object: cnode,
+            kind: ObjectType::CNode,
+            ..cap
+        };
+        assert_eq!(
+            other.fill_grant(&mut m, KEYS, cnode_cap, 0, 23, Some(frame)),
+            Err(Fault::Corrupt(other.at()))
+        );
+        // Each word that says what it is for, changed in any way, and
+        // the slot no longer reads: a ticket for another frame, for
+        // the same address born at another time, a ticket turned into
+        // a binding, the unbound grant turned into either.
+        for (s, n, value) in [
+            (ticket, slot::GRANT, 0x8000 | 1 << 53),
+            (ticket, slot::GRANT_BORN, 42),
+            (ticket, slot::GRANT, 0x7000 | 1 << 52),
+            (ticket, slot::GRANT, 0),
+            (bound, slot::GRANT, 0x7000 | 1 << 53),
+            (plain, slot::GRANT, 0x7000 | 1 << 53),
+            (plain, slot::GRANT, 0x7000 | 1 << 52),
+        ] {
+            let word = s.at().word(n).unwrap();
+            let honest = m.load(word).unwrap();
+            assert_ne!(honest, value);
+            m.store(word, value).unwrap();
+            assert_eq!(s.cap(&m, KEYS), Err(Fault::Corrupt(s.at())));
+            assert_eq!(
+                SlotAt::from_link(&m, KEYS, s.at().raw()),
+                Err(Fault::NotAnObject(s.at()))
+            );
+            m.store(word, honest).unwrap();
+            assert_eq!(s.cap(&m, KEYS), Ok(Some(cap)));
+        }
+        // A move carries it, and the other end of a mapping too.
+        let to = slot_at(&m, 5);
+        ticket.set_peer(&mut m, Some(plain)).unwrap();
+        ticket.move_to(&mut m, KEYS, to).unwrap();
+        assert_eq!(to.grant(&m), Ok(Some(frame)));
+        assert_eq!(to.cap(&m, KEYS), Ok(Some(cap)));
+        assert_eq!(to.peer(&m, KEYS), Ok(Some(plain)));
+        assert_eq!(ticket.cap(&m, KEYS), Ok(None));
+        // The other end must be an occupied slot.
+        plain.clear(&mut m).unwrap();
+        assert_eq!(to.peer(&m, KEYS), Err(Fault::NotAnObject(plain.at())));
     }
 }
