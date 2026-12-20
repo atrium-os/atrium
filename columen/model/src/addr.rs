@@ -1,0 +1,211 @@
+//! Slot addresses: how a caller names a slot, and what the capability it
+//! goes through must allow (kernel spec §4.2, review finding C16-1).
+//!
+//! The operations of the model take a [`SlotRef`], a CNode object and an
+//! index, as if every caller could reach every CNode. A real caller
+//! cannot: it names a slot of its own root CNode, or a slot of a second
+//! CNode through a capability to that CNode held in its root CNode. That
+//! capability's rights limit what may be done to the second CNode:
+//!
+//! | what the call does with the slot | right needed on the CNode capability |
+//! |---|---|
+//! | uses or copies the capability found there | read |
+//! | puts a capability there | write |
+//! | deletes the capability there, or revokes through it | write |
+//! | moves the capability out of there | read and write |
+//!
+//! Moving out is taking away and getting: with the write right alone a
+//! holder could otherwise move out of a CNode what it is not allowed to
+//! copy out of it.
+//!
+//! The caller's own root CNode is named by object here. The model has no
+//! threads; a thread reaches its root CNode without a capability.
+
+use crate::state::{Error, Kind, ObjId, Progress, Rights, SlotRef, State, MAX_RETYPE};
+
+/// A slot as a caller names it: an index in the caller's root CNode, or an
+/// index in the CNode that a capability in the root CNode names.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SlotAddr {
+    /// Index in the root CNode of the capability to the CNode that holds
+    /// the slot; `None` when the slot is in the root CNode itself.
+    pub via: Option<u16>,
+    /// Index of the slot in its CNode.
+    pub index: u16,
+}
+
+/// What a call does with a slot it names.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Reach {
+    /// Use or copy the capability in the slot.
+    Use,
+    /// Put a capability into the slot.
+    Place,
+    /// Delete the capability in the slot, or revoke through it.
+    Remove,
+    /// Move the capability out of the slot.
+    Take,
+}
+
+impl Reach {
+    /// The rights a CNode capability must carry for this to be done to a
+    /// slot reached through it.
+    #[must_use]
+    pub const fn needs(self) -> Rights {
+        match self {
+            Reach::Use => Rights::READ,
+            Reach::Place | Reach::Remove => Rights::WRITE,
+            Reach::Take => Rights::READ.union(Rights::WRITE),
+        }
+    }
+}
+
+impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
+    /// The slot that `addr` names for a caller whose root CNode is `root`,
+    /// if the caller may do `reach` there. At most two lookups, never a
+    /// walk.
+    ///
+    /// # Errors
+    /// `InvalidSlot`; `EmptySlot` and `WrongKind` if the slot named by
+    /// `addr.via` does not hold a CNode capability; `NoRights` if that
+    /// capability lacks a right `reach` needs.
+    pub fn resolve(&self, root: ObjId, addr: SlotAddr, reach: Reach) -> Result<SlotRef, Error> {
+        let Some(via) = addr.via else {
+            return Ok(SlotRef {
+                cnode: root,
+                index: addr.index,
+            });
+        };
+        let cap = self
+            .cap(SlotRef {
+                cnode: root,
+                index: via,
+            })?
+            .ok_or(Error::EmptySlot)?;
+        if cap.kind != Kind::CNode {
+            return Err(Error::WrongKind);
+        }
+        if !cap.rights.contains(reach.needs()) {
+            return Err(Error::NoRights);
+        }
+        Ok(SlotRef {
+            cnode: cap.obj,
+            index: addr.index,
+        })
+    }
+
+    /// [`State::copy`] as a caller with root CNode `root` makes it.
+    ///
+    /// # Errors
+    /// As `copy` and [`State::resolve`].
+    pub fn copy_at(
+        &mut self,
+        root: ObjId,
+        src: SlotAddr,
+        dst: SlotAddr,
+        mask: Rights,
+    ) -> Result<(), Error> {
+        let src = self.resolve(root, src, Reach::Use)?;
+        let dst = self.resolve(root, dst, Reach::Place)?;
+        self.copy(src, dst, mask)
+    }
+
+    /// [`State::copy_owner`] as a caller with root CNode `root` makes it.
+    ///
+    /// # Errors
+    /// As `copy_owner` and [`State::resolve`].
+    pub fn copy_owner_at(
+        &mut self,
+        root: ObjId,
+        src: SlotAddr,
+        dst: SlotAddr,
+        mask: Rights,
+    ) -> Result<(), Error> {
+        let src = self.resolve(root, src, Reach::Use)?;
+        let dst = self.resolve(root, dst, Reach::Place)?;
+        self.copy_owner(src, dst, mask)
+    }
+
+    /// [`State::mint`] as a caller with root CNode `root` makes it.
+    ///
+    /// # Errors
+    /// As `mint` and [`State::resolve`].
+    pub fn mint_at(
+        &mut self,
+        root: ObjId,
+        src: SlotAddr,
+        dst: SlotAddr,
+        mask: Rights,
+        badge: u64,
+    ) -> Result<(), Error> {
+        let src = self.resolve(root, src, Reach::Use)?;
+        let dst = self.resolve(root, dst, Reach::Place)?;
+        self.mint(src, dst, mask, badge)
+    }
+
+    /// [`State::move_cap`] as a caller with root CNode `root` makes it.
+    ///
+    /// # Errors
+    /// As `move_cap` and [`State::resolve`].
+    pub fn move_at(&mut self, root: ObjId, src: SlotAddr, dst: SlotAddr) -> Result<(), Error> {
+        let src = self.resolve(root, src, Reach::Take)?;
+        let dst = self.resolve(root, dst, Reach::Place)?;
+        self.move_cap(src, dst)
+    }
+
+    /// [`State::delete`] as a caller with root CNode `root` makes it.
+    ///
+    /// # Errors
+    /// As `delete` and [`State::resolve`].
+    pub fn delete_at(
+        &mut self,
+        root: ObjId,
+        slot: SlotAddr,
+        budget: u32,
+    ) -> Result<Progress, Error> {
+        let slot = self.resolve(root, slot, Reach::Remove)?;
+        self.delete(slot, budget)
+    }
+
+    /// [`State::revoke`] as a caller with root CNode `root` makes it.
+    ///
+    /// # Errors
+    /// As `revoke` and [`State::resolve`].
+    pub fn revoke_at(
+        &mut self,
+        root: ObjId,
+        slot: SlotAddr,
+        budget: u32,
+    ) -> Result<Progress, Error> {
+        let slot = self.resolve(root, slot, Reach::Remove)?;
+        self.revoke(slot, budget)
+    }
+
+    /// [`State::retype`] as a caller with root CNode `root` makes it.
+    ///
+    /// # Errors
+    /// As `retype` and [`State::resolve`]; `BadArgument` for more than
+    /// [`MAX_RETYPE`] destinations.
+    pub fn retype_at(
+        &mut self,
+        root: ObjId,
+        untyped: SlotAddr,
+        kind: Kind,
+        size_bits: u8,
+        dsts: &[SlotAddr],
+    ) -> Result<(), Error> {
+        let untyped = self.resolve(root, untyped, Reach::Use)?;
+        let mut slots = [SlotRef {
+            cnode: root,
+            index: 0,
+        }; MAX_RETYPE];
+        if dsts.len() > MAX_RETYPE {
+            return Err(Error::BadArgument);
+        }
+        for (to, from) in slots.iter_mut().zip(dsts) {
+            *to = self.resolve(root, *from, Reach::Place)?;
+        }
+        let slots = slots.get(..dsts.len()).ok_or(Error::Internal)?;
+        self.retype(untyped, kind, size_bits, slots)
+    }
+}

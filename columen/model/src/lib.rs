@@ -74,6 +74,7 @@
 //! abstraction: the kernel finds an object in the memory it was made from.
 #![no_std]
 
+mod addr;
 mod cores;
 mod frames;
 mod invariants;
@@ -82,6 +83,7 @@ mod ops;
 mod state;
 mod tree;
 
+pub use addr::{Reach, SlotAddr};
 pub use cores::{Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step, StepError, Table};
 pub use invariants::Violation;
 pub use joined::{

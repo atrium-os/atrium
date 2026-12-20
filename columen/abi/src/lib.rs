@@ -705,7 +705,8 @@ pub const NO_INDEX: u32 = u32::MAX;
 /// When the slot is in another CNode, the capability to that CNode found
 /// by the first lookup must carry the right for what the call does
 /// through it: read to use or copy what is in the slot, write to put a
-/// capability there or take one away.
+/// capability there, to delete the one there or to revoke through it,
+/// and both to move the capability out.
 ///
 /// A CNode has at most [`MAX_CNODE_SLOTS`] slots, so [`NO_INDEX`] is
 /// never a real index.

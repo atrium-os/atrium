@@ -90,7 +90,7 @@ later port.
 | object | what it is | notes |
 |---|---|---|
 | **Untyped** | a power-of-two range of physical memory | the only source of kernel objects (`Retype`) |
-| **Frame** | a power-of-two range of memory, from one 4 KiB page to one large page, 2 MiB (§3.6) | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark every untyped object retyped out of it inherits. `Retype` makes frames and smaller device untyped objects from it and refuses every other kind, and the frames are device frames. **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). **A device frame is never sealed and never mapped executable**: its content is whatever the device puts there, so the promise a sealed frame makes (the bytes never change again) cannot be kept for it, and code never runs from it. `Seal` and an executable `Map` of a device frame return `BadArgument`. In the model: the mark, its inheritance, the two kinds `Retype` allows, no zeroing, no seal, no execution (`Violation::Device`); which ranges the kernel keeps back is a matter of the boot code and is checked there. **Sealed** is a state of a frame, not a type of its own (§3.6) |
+| **Frame** | a power-of-two range of memory, from one 4 KiB page to one large page, 2 MiB (§3.6) | mappable; device frames are uncached and cannot be retyped. Device memory reaches the root task at boot as *device untyped* memory: an Untyped object marked as such when the kernel makes it at boot, a mark every untyped object retyped out of it inherits. `Retype` makes frames and smaller device untyped objects from it and refuses every other kind, and the frames are device frames. **The kernel keeps back every range it drives itself**: the IOMMU's registers, the interrupt controllers (local APIC and IOAPIC, or the GIC), the timers, the kernel's own image and data. No untyped object covers them, so no cell can map them and switch off DMA remapping or raise interrupts behind `IrqControl` (review finding C15-1). **A device frame is never sealed and never mapped executable**: its content is whatever the device puts there, so the promise a sealed frame makes (the bytes never change again) cannot be kept for it, and code never runs from it. **Nor is a device frame ever mapped into a DMA domain**, for reading or writing: one device reaching another's registers goes round the second device's driver, and on a bus without access control between the two not even through the IOMMU. Device-to-device transfers, if ever wanted, get a capability of their own. `Seal`, an executable `Map` and a `Map` into a DMA domain of a device frame return `WrongKind` (review of change set 30). In the model: the mark, its inheritance, the two kinds `Retype` allows, no zeroing, no seal, no execution, no DMA (`Violation::Device`); that a device frame is mapped uncached is not yet recorded in a mapping and is on the list for the joined model; which ranges the kernel keeps back is a matter of the boot code and is checked there. **Sealed** is a state of a frame, not a type of its own (§3.6) |
 | **AddressSpace** | a page-table root with an ASID/PCID | the tables below the root are `PageTable` objects its owner makes and installs (§3.6); the kernel adds none of its own |
 | **PageTable** | one page of translation tables, for an address space or a DMA domain | made by `Retype`, so zeroed, and paid for by whoever makes it. **Never a frame**: it cannot be mapped, sealed or endorsed, so its holder cannot read or write the translations in it (§3.6; review finding C18-1) |
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode, priority | no kernel stack |
@@ -637,11 +637,16 @@ then looked up. That is at most two lookups, never a walk; a CNode deeper than t
 is reached by first copying a capability to it into the root CNode. **The capability
 used for the second lookup must carry the right for what is done through it**: the
 read right to use or copy a capability found there, the write right to put one there
-(the destination of `Copy`, `Mint`, `Move` and `Retype`) or take one away (`Delete`,
-the source of `Move`, `Revoke`). Otherwise a holder of a read-only capability to a
-shared CNode could fill or empty it (review finding C16-1). The model names a CNode
-by object and does not see these rights; the rule is checked where the two are
-joined, in `columen-core`. A `MapBatch` call
+(the destination of `Copy`, `Mint`, `Move` and `Retype`) or remove one (`Delete`,
+`Revoke`), and both rights to move one out (the source of `Move`), since that is
+removing and getting at once. Otherwise a holder of a read-only capability to a
+shared CNode could fill or empty it, and a holder of a write-only one, a drop box,
+could take out what it may not copy out (review finding C16-1). In the model this is
+`State::resolve` and the `_at` forms of the seven capability-space operations
+(`addr.rs`); a test runs every two calls of a cell for every set of rights on its
+CNode capability and checks on the result, not on the model's own decision, that
+without the write right the shared CNode is unchanged and without the read right
+the cell gained no object from it. A `MapBatch` call
 names one CNode in its first word and then has two words per entry: the frame's index
 in that CNode in the low half of the first and the index of its ticket or bound grant
 in the high half (all ones for none), then the page-aligned address with the access in

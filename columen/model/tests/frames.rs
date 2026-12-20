@@ -966,17 +966,28 @@ fn device_memory_becomes_frames_and_nothing_else() {
     assert!(!s.is_device(obj_of(&s, root(FRAME))));
     s.check().unwrap();
 
-    // The driver maps its registers, read and write, and may let a
-    // device reach them.
+    // The driver maps its registers, read and write. No device reaches
+    // them, to read or to write: that is one device behind another's
+    // driver. Ordinary memory a device does reach.
     ok(s.map(root(DEV_FRAME), root(SPACE), Access::Write, None));
     ok(s.store(root(DEV_FRAME)));
-    ok(s.map(root(9), root(DEVICE), Access::Write, None));
+    for access in [Access::Read, Access::Write] {
+        let before = s.clone();
+        assert_eq!(
+            s.map(root(9), root(DEVICE), access, None),
+            Err(Error::WrongKind),
+            "{access:?}"
+        );
+        assert!(s == before);
+    }
+    ok(s.map(root(FRAME), root(DEVICE), Access::Write, None));
+    ok(s.unmap(root(FRAME)));
     ok(s.unmap(root(DEV_FRAME)));
     s.check().unwrap();
     // Never sealed, so never endorsed; and not run through a bound
     // grant either, which an unsealed frame of ordinary memory can be.
     let before = s.clone();
-    assert_eq!(s.seal(root(DEV_FRAME)), Err(Error::BadArgument));
+    assert_eq!(s.seal(root(DEV_FRAME)), Err(Error::WrongKind));
     assert_eq!(
         s.endorse(root(DEV_FRAME), S::exec_grant_slot(), root(10)),
         Err(Error::NotSealed)
@@ -988,7 +999,7 @@ fn device_memory_becomes_frames_and_nothing_else() {
             Access::Exec,
             Some(root(GRANT))
         ),
-        Err(Error::BadArgument)
+        Err(Error::WrongKind)
     );
     assert!(s == before);
     ok(s.map(root(FRAME), root(SPACE), Access::Exec, Some(root(GRANT))));

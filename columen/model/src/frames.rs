@@ -104,6 +104,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let space_born = so.born;
         let (table, table_born) = so.table.ok_or(Error::NotConfigured)?;
         let fo = *self.obj(fcap.obj)?;
+        // One device does not reach another's registers: that would go
+        // round the second device's driver, and without access control
+        // on the bus between them not even through the IOMMU.
+        if dma && fo.device {
+            return Err(Error::WrongKind);
+        }
         match access {
             Access::Read => {}
             Access::Write => {
@@ -124,8 +130,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             Access::Exec => {
                 // Nor is a device's memory run: what it holds is not
                 // the kernel's or any verifier's to vouch for.
-                if dma || fo.device {
+                if dma {
                     return Err(Error::BadArgument);
+                }
+                if fo.device {
+                    return Err(Error::WrongKind);
                 }
                 self.check_grant(
                     grant,
@@ -334,8 +343,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// is unmapped or deleted: the count errs on the side of refusing.
     ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` (needs the write
-    /// right), `BadArgument` (a device frame), `MappingConflict`.
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind` (also a device frame), `NoRights`
+    /// (needs the write right a device frame), `MappingConflict`.
     pub fn seal(&mut self, frame: SlotRef) -> Result<(), Error> {
         let cap = self.cap(frame)?.ok_or(Error::EmptySlot)?;
         if cap.kind != Kind::Frame {
@@ -351,7 +360,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // A device changes its own memory: "never written again" cannot
         // be promised for it.
         if o.device {
-            return Err(Error::BadArgument);
+            return Err(Error::WrongKind);
         }
         if o.sealed {
             return Ok(());

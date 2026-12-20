@@ -641,3 +641,41 @@ back, which only boot code can show.
 
 Join list now: open 6 (C16-1), 8 (C18-4), preemption inside a revoke, addresses and
 table levels.
+
+## From the review of change set 30 (81a7fff..60ac88b), 2026-12-20
+
+Report by message. No High; never sealed, never executable agreed.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C30-1 | low | `BadArgument` hides why a device frame is refused | **fixed** in change set 31: `WrongKind` |
+| C30-2 | med | a device frame could be mapped into a DMA domain: one device writes another's registers, round its driver, and without ACS on the path not through the IOMMU | **fixed** in change set 31: refused (`WrongKind`), read or write; in the `Device` invariant; spec §3.2. Device-to-device transfers wait for a capability of their own |
+| C30-3 | med | "a device frame is mapped uncached" is spec text only; a cached alias of device registers can end in a machine check | **open**: record the memory type in the mapping and check it when device memory enters the joined model |
+| C30-4 | low | ACPI NVS should be kept back by the kernel; tables handed out as device frames need only be read | **open**, boot code |
+
+The reviewer checked that the mark cannot be gained or lost (it is on the object, set
+from the parent at the one place objects are made).
+
+## Change set 31 (60ac88b..), 2026-12-20: slot addresses; item 6 of the join list (C16-1)
+
+New module `addr.rs`: `SlotAddr` (a slot of the caller's root CNode, or of a second
+CNode through a capability in the root CNode), `Reach` (use, place, remove, take),
+`State::resolve`, and `copy_at`, `copy_owner_at`, `mint_at`, `move_at`, `delete_at`,
+`revoke_at`, `retype_at`.
+
+- **Changed from the spec text of change set 16, my decision, for the reviewer to
+  weigh**: moving a capability out of a CNode needs the read right as well as the
+  write right. With write alone a drop box (a CNode others may only put things into)
+  could be emptied into the holder's own CNode.
+- `tests/addr.rs`, four tests: each reach against all 16 sets of rights; a reader; a
+  writer without the read right; and every two calls of a cell with a step rule
+  stated on the result (shared CNode unchanged without write; nothing gained from it
+  without read). Ten planted faults found, nine by the enumeration alone.
+
+Not done: the other operations (map, seal, endorse and the rest) take `SlotRef`
+still; they only use what they name, so `resolve(.., Reach::Use)` in front of each
+is the whole rule, and `columen-core` must put it there. Capabilities transferred by
+IPC name slots too and are not modelled. Not in the joined model.
+
+Join list now: open 8 (C18-4), preemption inside a revoke, addresses and table
+levels, device memory and slot addresses in the joined model.
