@@ -888,13 +888,30 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             })
     }
 
+    /// What a page table's record of where it is installed leads to, if
+    /// that still exists as the object it was: `(object, whether a walk
+    /// can still come through it)`. A lower table keeps its record when
+    /// the table above it is destroyed, so that destroying a table never
+    /// has to visit what is in it; the record then leads to an object
+    /// that is gone, or that is only kept until every core has forgotten
+    /// it, and counts as no place at all.
+    pub(crate) fn table_place(&self, table: ObjId) -> Option<(ObjId, bool)> {
+        let o = self.objs.get(usize::from(table.0))?;
+        let (p, born) = o.installed.filter(|_| o.kind == Some(Kind::PageTable))?;
+        let above = self
+            .objs
+            .get(usize::from(p.0))
+            .filter(|a| a.kind.is_some() && a.born == born)?;
+        Some((p, above.caps != 0))
+    }
+
     /// Where a page table is installed: an address space, a DMA domain or
     /// another page table. `None` if it is not a table or is installed
     /// nowhere. For checkers.
     #[must_use]
     pub fn table_parent(&self, table: ObjId) -> Option<ObjId> {
-        let o = self.objs.get(usize::from(table.0))?;
-        o.installed.map(|(p, _)| p)
+        self.table_place(table)
+            .and_then(|(p, there)| there.then_some(p))
     }
 
     /// How many tables are installed in a page table. For checkers.

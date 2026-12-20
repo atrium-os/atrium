@@ -132,7 +132,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 let lower = self
                     .objs
                     .get(usize::from(t.0))
-                    .filter(|o| o.kind == Some(Kind::PageTable) && o.installed == Some(top))
+                    .filter(|o| {
+                        o.kind == Some(Kind::PageTable) && o.caps != 0 && o.installed == Some(top)
+                    })
                     .ok_or(Error::NotConfigured)?;
                 (t, lower.born)
             }
@@ -250,12 +252,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let to = *self.obj(tcap.obj)?;
         let so = *self.obj(scap.obj)?;
-        if to.installed.is_some() || (!lower && so.table.is_some()) {
+        let place = self.table_place(tcap.obj);
+        if place.is_some_and(|(_, there)| there) || (!lower && so.table.is_some()) {
             return Err(Error::AlreadyMapped);
         }
         if to.entries != 0 || to.tables != 0 {
             return Err(Error::NotEmpty);
         }
+        // A record left over from a table above that is gone, or going.
+        self.forget_place(tcap.obj)?;
         if lower {
             let (top, top_born) = so.table.ok_or(Error::NotConfigured)?;
             self.obj_mut(tcap.obj)?.installed = Some((top, top_born));
@@ -284,7 +289,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::NoRights);
         }
         let to = *self.obj(tcap.obj)?;
-        if to.installed.is_none() {
+        if !self.table_place(tcap.obj).is_some_and(|(_, there)| there) {
             return Err(Error::NotMapped);
         }
         if to.entries != 0 || to.tables != 0 {
@@ -293,47 +298,56 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.detach(tcap.obj)
     }
 
-    /// Cut a page table, or an address space, loose from what it is
-    /// linked to, from either end: a table from where it is installed and
-    /// from the tables installed in it, a space from its top table. What
-    /// is mapped through a table stays recorded in the frame
-    /// capabilities, and counted, until each is unmapped; a table that
-    /// was installed in this one is installed nowhere afterwards, with
-    /// whatever it holds.
+    /// Clear a page table's record of where it is installed, and the
+    /// count of the table above it if that still exists.
+    fn forget_place(&mut self, id: ObjId) -> Result<(), Error> {
+        let Some((above, born)) = self.obj_mut(id)?.installed.take() else {
+            return Ok(());
+        };
+        let p = self.obj_mut(above)?;
+        if p.kind == Some(Kind::PageTable) && p.born == born {
+            p.tables = p.tables.checked_sub(1).ok_or(Error::Internal)?;
+        }
+        Ok(())
+    }
+
+    /// Cut a page table loose from where it is installed, or an address
+    /// space from its top table, from either end. What is mapped through
+    /// a table stays recorded in the frame capabilities, and counted,
+    /// until each is unmapped. The tables installed in a table are not
+    /// visited: each keeps its record of the table above, which from
+    /// then on leads nowhere a walk can come from (`table_place`).
     pub(crate) fn detach(&mut self, id: ObjId) -> Result<(), Error> {
         let o = self.obj_mut(id)?;
         let born = o.born;
-        let other = match o.kind {
-            Some(Kind::PageTable) => {
-                // The tables below lose their place with it.
-                if o.tables != 0 {
-                    o.tables = 0;
-                    for lower in &mut self.objs {
-                        if lower.kind == Some(Kind::PageTable)
-                            && lower.installed == Some((id, born))
-                        {
-                            lower.installed = None;
-                        }
+        match o.kind {
+            Some(Kind::AddressSpace | Kind::DmaDomain) => {
+                if let Some((top, top_born)) = o.table.take() {
+                    let t = self.obj_mut(top)?;
+                    if t.kind != Some(Kind::PageTable) || t.born != top_born {
+                        return Err(Error::Internal);
                     }
+                    t.installed = None;
                 }
-                self.obj_mut(id)?.installed.take()
+                Ok(())
             }
-            Some(Kind::AddressSpace | Kind::DmaDomain) => o.table.take(),
-            _ => None,
-        };
-        let Some((other, _)) = other else {
-            return Ok(());
-        };
-        let p = self.obj_mut(other)?;
-        match p.kind {
-            Some(Kind::PageTable) if p.installed == Some((id, born)) => p.installed = None,
             Some(Kind::PageTable) => {
-                p.tables = p.tables.checked_sub(1).ok_or(Error::Internal)?;
+                let Some((above, _)) = o.installed else {
+                    return Ok(());
+                };
+                let p = self.obj_mut(above)?;
+                if matches!(p.kind, Some(Kind::AddressSpace | Kind::DmaDomain))
+                    && p.table == Some((id, born))
+                {
+                    p.table = None;
+                    self.obj_mut(id)?.installed = None;
+                    Ok(())
+                } else {
+                    self.forget_place(id)
+                }
             }
-            Some(Kind::AddressSpace | Kind::DmaDomain) => p.table = None,
-            _ => return Err(Error::Internal),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Whether `grant` allows mapping `frame` executable into `space`.

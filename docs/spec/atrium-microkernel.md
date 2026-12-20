@@ -554,11 +554,16 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
   table is in the top table and the top table in the space. A table comes out
   only when it holds neither mappings nor tables; the last capability to a top
   table, or to its space, cannot be refused, and then every table below is
-  installed nowhere, with what it holds, until it has been emptied. Two levels
+  installed nowhere, with what it holds, until it has been emptied. The kernel
+  does not visit the tables below to say so (512 of them per level): each lower
+  table keeps its record of the table above, by object and generation, and that
+  record counts only while the table above still has a capability; once it has
+  none, the lower table is installed nowhere by that fact alone (review finding
+  C37-3). Two levels
   stand for any number: the rules do not look at how deep a table is, only at what
   is above and below it. The trap page's address, the user range and the
   large-page rule remain spec text only. The invalidation of table pointers is in
-  the joined model (§5.5), which still has one level.
+  the joined model (§5.5), with the same two levels since change set 38.
 - **Three counts per frame**: writable CPU mappings, writable DMA mappings, executable
   mappings. They change only where a mapping is made or removed, and the invariants
   recount them from the capabilities at every step.
@@ -953,7 +958,8 @@ lock and finish its call); both rules stay.
 **The two models joined** (`columen/model/src/joined.rs`, first part). The
 capability model's own operations (`Retype`, `Copy`, `Move`, `Delete`, `Revoke`,
 `Map`, `Unmap`, `Seal`, `Endorse`, `MapTable`, `PageTable.Unmap`) are kernel calls
-made by cores that each have a TLB and remember one table pointer. One locked section is one step; how the lock is taken is the lock model's
+made by cores that each have a TLB and remember one table pointer, to a top
+table or to a lower one. One locked section is one step; how the lock is taken is the lock model's
 subject. The rules above become rules about real operations:
 
 - **A call that removes mappings does its work on the capabilities in the same
@@ -993,6 +999,17 @@ subject. The rules above become rules about real operations:
   wait of its own: there is nothing to reset to while a record names anything made
   from that memory, and a `Retype` that finds the memory taken only by held
   objects is told `Busy`.
+- **A lower table cut loose is held by the record that cut it loose, and only
+  when someone asks.** When a top table leaves its place, its record names that
+  table and the address space, not the tables below, which are not visited. A
+  core that has not answered may still remember a pointer to a lower table and
+  load what is mapped there. So until that one record is retired: installing
+  such a lower table anywhere returns `Busy`; removing its last capability
+  succeeds at once and the table object joins that record, held until it is
+  retired (the caller waits only if the table still had mappings in it, which
+  are removed like any others); a mapping in it is told of by that record, so
+  `Seal` and a conflicting `Map` of its frame wait for it. The wait is for one
+  identified record that nobody can renew (review finding C37-3).
 - **Rule 8 on the real operations.** A table that leaves its place, by
   `PageTable.Unmap`, with its last capability, or with its address space, is one
   record for the whole address space, empty or not. The table object is held like a

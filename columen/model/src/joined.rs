@@ -49,15 +49,22 @@
 //!   it. What was mapped beneath a deleted table is removed like a live
 //!   mapping while that record is unanswered (review findings C19-1,
 //!   C20-1 and C25-1).
+//! - **A lower table cut loose is held by the record that cut it loose,
+//!   and only when asked.** The record of a top table's removal does not
+//!   name the tables below; they are not visited. While that record is
+//!   unanswered a core may still remember a pointer to one of them. So
+//!   such a table is installed nowhere ("busy"), and if its last
+//!   capability goes, the call is done and the table joins that record,
+//!   held until it is retired (review finding C37-3).
 //!
 //! One locked section is one step here. How the lock is taken and how a
 //! core waits is [`Machine`](crate::Machine)'s subject and is not
 //! repeated. Also left out: addresses (each mapping is told from the
-//! others by the capability it was made through, and an address space
-//! has one page table), and which address space a core runs in (a core
+//! others by the capability it was made through; an address is the table
+//! an entry falls in, at two levels), and which address space a core runs in (a core
 //! may load any live mapping).
 
-use crate::state::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
+use crate::state::{Access, Error, Kind, Obj, ObjId, Progress, Rights, SlotRef, State};
 
 /// Translations a core can hold.
 const TLB: usize = 2;
@@ -88,6 +95,9 @@ pub struct Translation {
     /// The page table the entry was read from, with its birth stamp.
     table: ObjId,
     table_born: u64,
+    /// The table that one was installed in when the entry was read, if
+    /// it was a lower table.
+    above: Option<(ObjId, u64)>,
 }
 
 /// A table pointer a core or the IOMMU remembers: this table is where
@@ -144,6 +154,38 @@ pub enum KernelCall {
     MapTable { table: SlotRef, space: SlotRef },
     /// `PageTable.Unmap`.
     UnmapTable { table: SlotRef },
+    /// `AddressSpace.MapTable` or `DMADomain.MapTable` at the lower
+    /// level: into the top table of the space.
+    MapLowerTable { table: SlotRef, space: SlotRef },
+    /// `Frame.Map`, writable, at an address one level down. The
+    /// capability in `under` names the lower table the address falls in;
+    /// the kernel call takes the address and needs no such capability.
+    MapUnder {
+        frame: SlotRef,
+        space: SlotRef,
+        under: SlotRef,
+    },
+}
+
+impl KernelCall {
+    /// The frame and the access, if the call maps a frame.
+    fn maps(self) -> Option<(SlotRef, Access)> {
+        match self {
+            KernelCall::Map { frame, access, .. } => Some((frame, access)),
+            KernelCall::MapUnder { frame, .. } => Some((frame, Access::Write)),
+            _ => None,
+        }
+    }
+
+    /// The table, if the call installs one.
+    fn installs(self) -> Option<SlotRef> {
+        match self {
+            KernelCall::MapTable { table, .. } | KernelCall::MapLowerTable { table, .. } => {
+                Some(table)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One thing that happens. Steps of different cores interleave freely.
@@ -347,6 +389,7 @@ impl<const O: usize, const K: usize> Record<O, K> {
     fn tells_of(&self, t: &Translation, space_gone: bool) -> bool {
         self.mappings.iter().flatten().any(|m| m == t)
             || self.names_table(t.table, t.table_born)
+            || t.above.is_some_and(|(a, born)| self.names_table(a, born))
             || (space_gone && self.names_space(t.space, t.space_born))
     }
 
@@ -460,6 +503,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 made,
                 table: m.table,
                 table_born: m.table_born,
+                // The record a lower table keeps of the table above it,
+                // whatever has become of that table.
+                above: caps
+                    .objs
+                    .get(usize::from(m.table.0))
+                    .filter(|o| o.kind == Some(Kind::PageTable) && o.born == m.table_born)
+                    .and_then(|o| o.installed)
+                    .filter(|(up, _)| *up != m.space),
             },
             caps.mapping_live(&m),
             Walk {
@@ -538,6 +589,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::Endorse { frame, grant, dst } => done(caps.endorse(frame, grant, dst)),
             KernelCall::MapTable { table, space } => done(caps.map_table(table, space)),
             KernelCall::UnmapTable { table } => done(caps.unmap_table(table)),
+            KernelCall::MapLowerTable { table, space } => done(caps.map_lower_table(table, space)),
+            KernelCall::MapUnder {
+                frame,
+                space,
+                under,
+            } => {
+                let under = caps.cap(under)?.ok_or(Error::EmptySlot)?.obj;
+                done(caps.map_at(frame, space, Some(under), Access::Write, None))
+            }
         }
     }
 
@@ -774,22 +834,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     fn call(&mut self, core: usize, call: KernelCall) -> Result<JoinOutcome, JoinError> {
         // Rule 4: a removed mapping still counts until it is forgotten.
         if self.rules.linger_blocks {
-            let in_the_way = match call {
-                KernelCall::Seal { frame } => self
+            let in_the_way = match (call, call.maps()) {
+                (KernelCall::Seal { frame }, _) => self
                     .frame_of(frame)
                     .is_some_and(|f| self.lingers(f, Access::Write)),
-                KernelCall::Map {
-                    frame,
-                    access: Access::Write,
-                    ..
-                } => self
+                (_, Some((frame, Access::Write))) => self
                     .frame_of(frame)
                     .is_some_and(|f| self.lingers(f, Access::Exec)),
-                KernelCall::Map {
-                    frame,
-                    access: Access::Exec,
-                    ..
-                } => self
+                (_, Some((frame, Access::Exec))) => self
                     .frame_of(frame)
                     .is_some_and(|f| self.lingers(f, Access::Write)),
                 _ => false,
@@ -800,7 +852,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         }
         // Rule 8: a table that was taken out goes in nowhere while a core
         // may still walk through it.
-        if let KernelCall::MapTable { table, .. } = call {
+        if let Some(table) = call.installs() {
             let held = self
                 .caps
                 .cap(table)
@@ -808,7 +860,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .flatten()
                 .and_then(|c| self.caps.objs.get(usize::from(c.obj.0)))
                 .is_some_and(|o| o.kind == Some(Kind::PageTable) && o.held > 0);
-            if held {
+            let cut_loose = self.rules.hold_tables
+                && self
+                    .records
+                    .iter()
+                    .flatten()
+                    .any(|r| self.was_under(table, r));
+            if held || cut_loose {
                 return Ok(JoinOutcome::Busy);
             }
         }
@@ -854,33 +912,89 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // address space. Where the address space stays, the removal of
         // the pointer is an invalidation of the whole of it.
         let mut tables = [None; O];
-        for ((before, now), out) in self
+        // A lower table that leaves a table no walk comes through any
+        // more, while the record that says so is unanswered, joins that
+        // record: a core may still remember a pointer to it (C37-3).
+        let mut joins: [Option<(usize, u64)>; O] = [None; O];
+        for (((before, now), out), join) in self
             .caps
             .objs
             .iter()
             .zip(after.objs.iter())
             .zip(tables.iter_mut())
+            .zip(joins.iter_mut())
         {
-            let (Some(Kind::PageTable), Some((space, born))) = (before.kind, before.installed)
+            let (Some(Kind::PageTable), Some((above, above_born))) =
+                (before.kind, before.installed)
             else {
                 continue;
             };
             if now.kind.is_some() && now.born == before.born && now.installed == before.installed {
                 continue;
             }
+            let found = |id: ObjId, born: u64| {
+                self.caps
+                    .objs
+                    .get(usize::from(id.0))
+                    .filter(|o| o.kind.is_some() && o.born == born)
+            };
+            // The record of the table above may lead to an object long
+            // gone: then nobody can have come through here.
+            let Some(up) = found(above, above_born) else {
+                continue;
+            };
+            let space = if up.kind == Some(Kind::PageTable) {
+                let through = up
+                    .installed
+                    .filter(|(s, born)| up.caps != 0 && found(*s, *born).is_some());
+                let Some(space) = through else {
+                    if self.rules.hold_tables {
+                        *join = self
+                            .records
+                            .iter()
+                            .position(|r| r.is_some_and(|r| r.names_table(above, above_born)))
+                            .map(|r| (r, before.born));
+                    }
+                    continue;
+                };
+                space
+            } else {
+                (above, above_born)
+            };
             let place = spaces
-                .get_mut(usize::from(space.0))
+                .get_mut(usize::from(space.0 .0))
                 .ok_or(JoinError::Internal)?;
             if place.is_none() && self.rules.table_shoot_down {
-                *place = Some(born);
-                device |= self.caps.object_kind(space) == Some(Kind::DmaDomain);
+                *place = Some(space.1);
+                device |= self.caps.object_kind(space.0) == Some(Kind::DmaDomain);
             }
             if place.is_some() {
                 *out = Some(before.born);
             }
         }
-        if mappings.iter().all(Option::is_none) && spaces.iter().all(Option::is_none) {
+        let own = mappings.iter().any(Option::is_some) || spaces.iter().any(Option::is_some);
+        if !own && joins.iter().all(Option::is_none) {
             self.caps = after;
+            return Ok(outcome);
+        }
+        for (id, join) in joins.iter().enumerate() {
+            let Some((record, born)) = *join else {
+                continue;
+            };
+            let table = ObjId(u16::try_from(id).map_err(|_| JoinError::Internal)?);
+            self.caps.hold(table).map_err(|_| JoinError::Internal)?;
+            let r = self
+                .records
+                .get_mut(record)
+                .and_then(Option::as_mut)
+                .ok_or(JoinError::Internal)?;
+            *r.tables.get_mut(id).ok_or(JoinError::Internal)? = Some(born);
+        }
+        if !own {
+            let again = Self::apply(&mut self.caps, call).map_err(|_| JoinError::Internal)?;
+            if again != progress {
+                return Err(JoinError::Internal);
+            }
             return Ok(outcome);
         }
         // The frames and tables stay until every party has answered,
@@ -908,6 +1022,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         self.post(core, mappings, spaces, tables, device, progress)
     }
 
+    /// Whether the table named by the capability in `table` was installed
+    /// in a table that the record took out: it is cut loose, and a core
+    /// that has not answered may still remember a pointer to it.
+    fn was_under(&self, table: SlotRef, r: &Record<O, K>) -> bool {
+        self.caps
+            .cap(table)
+            .ok()
+            .flatten()
+            .filter(|c| c.kind == Kind::PageTable)
+            .and_then(|c| self.caps.objs.get(usize::from(c.obj.0))?.installed)
+            .is_some_and(|(up, born)| r.names_table(up, born))
+    }
+
     /// The records that hold the call back, were it made now: for each
     /// core, the serial number of its record if that record is a reason
     /// for the call to return "busy" or "preempted" without doing
@@ -929,31 +1056,23 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 })
             };
             let lingers = self.rules.linger_blocks
-                && match call {
-                    KernelCall::Seal { frame } => names(self.frame_of(frame), Access::Write),
-                    KernelCall::Map {
-                        frame,
-                        access: Access::Write,
-                        ..
-                    } => names(self.frame_of(frame), Access::Exec),
-                    KernelCall::Map {
-                        frame,
-                        access: Access::Exec,
-                        ..
-                    } => names(self.frame_of(frame), Access::Write),
+                && match (call, call.maps()) {
+                    (KernelCall::Seal { frame }, _) => names(self.frame_of(frame), Access::Write),
+                    (_, Some((frame, Access::Write))) => names(self.frame_of(frame), Access::Exec),
+                    (_, Some((frame, Access::Exec))) => names(self.frame_of(frame), Access::Write),
                     _ => false,
                 };
-            let table = match call {
-                KernelCall::MapTable { table, .. } if self.rules.hold_tables => self
-                    .caps
-                    .cap(table)
-                    .ok()
-                    .flatten()
-                    .filter(|c| c.kind == Kind::PageTable)
-                    .and_then(|c| Some((c.obj, self.caps.objs.get(usize::from(c.obj.0))?.born)))
-                    .is_some_and(|(t, born)| r.names_table(t, born)),
-                _ => false,
-            };
+            let table = self.rules.hold_tables
+                && call.installs().is_some_and(|table| {
+                    self.caps
+                        .cap(table)
+                        .ok()
+                        .flatten()
+                        .filter(|c| c.kind == Kind::PageTable)
+                        .and_then(|c| Some((c.obj, self.caps.objs.get(usize::from(c.obj.0))?.born)))
+                        .is_some_and(|(t, born)| r.names_table(t, born))
+                        || self.was_under(table, r)
+                });
             if lingers || table {
                 *slot = Some(r.serial);
             }
@@ -1113,8 +1232,24 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                         None => r.iommu,
                     }
             });
-            let there = table.installed == Some((w.space, w.space_born));
-            if !there && !(told && table.installed.is_none()) {
+            // The space a walk reaches this table from now, if any.
+            let top = |t: &Obj| {
+                t.installed.filter(|(s, born)| {
+                    self.caps.objs.get(usize::from(s.0)).is_some_and(|o| {
+                        matches!(o.kind, Some(Kind::AddressSpace | Kind::DmaDomain))
+                            && o.born == *born
+                    })
+                })
+            };
+            let reached = top(table).or_else(|| {
+                let (up, born) = table.installed?;
+                let up = self.caps.objs.get(usize::from(up.0))?;
+                (up.kind == Some(Kind::PageTable) && up.born == born && up.caps != 0)
+                    .then(|| top(up))
+                    .flatten()
+            });
+            let there = reached == Some((w.space, w.space_born));
+            if !there && !(told && reached.is_none()) {
                 return Err(JoinBroken::StaleWalk);
             }
         }

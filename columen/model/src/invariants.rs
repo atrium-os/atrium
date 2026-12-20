@@ -608,6 +608,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // has a capability is, and its space names it back.
         match other(o.installed) {
             None => {}
+            // A lower table's record of a table above that is gone: it is
+            // installed nowhere (`table_place`).
+            Some(None) if is_table => {}
             Some(Some(p)) if p.table == Some((id, o.born)) && o.caps != 0 => {}
             // One level down: in a table that is not itself a level down.
             Some(Some(p))

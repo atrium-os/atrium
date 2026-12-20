@@ -873,3 +873,36 @@ destroyed space that is held keeps its identity until it is let go.
 | C37-1 | low | the holder of a top table gets `NotEmpty` when someone else holds a table in it | **documented** (§3.6): delete and make anew |
 | C37-2 | med, spec | with no index, `map_at(None)` puts a 4 KiB frame in the top table; in hardware that entry would be a 2 MiB leaf. §3.6 never stated the refusal | **stated** (§3.6): frame size must equal the entry size of the level. To model with C19-4 when the model has sizes at levels |
 | C37-3 | med, plan | walk caches keep pointers to lower tables by address, so a lower table cut loose stays reachable until the record of the removal above is answered; holding every table below eagerly costs 512 per level | **taken into the plan**: hold lazily. Removing or deleting a lower table while the removal of a table above it, or of its space, is unanswered joins that one record: the table is held, the call is never `Busy`. Install of such a table reads `Busy` until answered |
+
+## Change set 38 (79834e7..), 2026-12-20: two levels of tables among several cores (C37-3)
+
+Second half of "addresses and table levels".
+
+- **Capability model, changed from change set 37**: a dying top table no longer
+  visits its lower tables. Each lower table keeps its link (object and birth
+  stamp of the table above); the link counts only while the table above exists
+  with a capability (`State::table_place`). `forget_place` lowers the count above
+  only if that object is still the same one. The invariant allows a link to an
+  object that is gone.
+- **Joined model**: a translation carries the link of its table (`above`), and a
+  record tells of a translation when it names that upper table. Calls
+  `MapLowerTable` and `MapUnder`. A lower table whose link names a table that an
+  unanswered record took out: install reads `Busy` (`was_under`); its removal,
+  with nothing mapped in it, is done at once and the table joins that record
+  (held, released when the record retires); with a mapping in it the caller
+  posts a record of its own for the mapping and waits, as for any removal. A
+  remembered pointer is in order if a walk from its space still reaches the
+  table, or a record tells of it and no walk reaches it from anywhere.
+- **Tests**: a scripted case (`a_lower_table_cut_loose_waits_for_the_removal_above_it`)
+  and a third enumerated world with a mapping in a lower table (four steps, five
+  in the long run), with counters that the join and the `Busy` both occur.
+  Gate threshold 158 tests.
+- **Planted faults** (`/tmp/mut/run_j2.py` style, each in its own copy): six of six seen. No hold of
+  a deleted cut-loose table; such a table installed elsewhere at once; a record
+  that does not tell of what is under its table; a mapping live whatever is
+  above its table (the fault that was unreachable in change set 37); leaving
+  does not lower the count above: each by the scripted test and the
+  enumeration. A dead upper table still counted as a way in: by the scripted
+  test only, so the enumerated world does not reach that case.
+- **Not covered**: more than two levels (the rules do not look at depth, but no
+  test has three); frame sizes at levels (C37-2); lower tables in the random run.
