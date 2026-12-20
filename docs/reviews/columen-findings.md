@@ -1550,3 +1550,14 @@ Before any kernel code. Report in project files
 - Not done here: slot size and `MAX_CNODE_SLOTS` (wait for Shankar on X7); the
   kernel's real object sizes, which replace the model's small ones in K1.
 
+## From the review of step K0 (a336c7c..94fdad5), 2026-12-20
+
+D-1 closed, no High. Frames-only device memory loses no driver use. Header
+exhaustion is the same rule as body space.
+
+| Id | Severity | Finding | State |
+|---|---|---|---|
+| K0-1 | med, design | with no splitting, what boot makes is the unit of delegation; and nothing makes a device untyped object after boot | **stated** in spec §3.2: one device untyped object per BAR at boot; hotplugged devices are out of version 1 |
+| | spec | the headers a `Retype` writes belong to its zeroing bound | **stated** in §3.3 |
+| | lockstep | the abstraction must check every header's address against its untyped object's header range, bodies and nested ranges | **in the design** (columen-core.md §6), for K1 |
+

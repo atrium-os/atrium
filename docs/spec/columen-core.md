@@ -55,8 +55,10 @@ a write to the device. So:
 - **A device untyped object makes frames and nothing else.** The smaller device untyped
   objects that `Retype` allowed until now would each need a header, and there is no place
   for one that the derivation tree accounts for. The kernel makes one device untyped
-  object per device region at boot, so nothing is lost; the model and kernel spec §3.2
-  change in K0.
+  object per region a device function decodes (per BAR) at boot, so the root task can give
+  a driver the owner's capability to exactly its device; devices that appear after boot
+  are out of version 1 (review finding K0-1). The model and kernel spec §3.2 changed in
+  K0.
 - The device untyped object's own header is static, made at boot. It counts the
   capabilities to all its frames together and holds one hold count for them: while a
   record still names any of its frames, `Retype` from it returns `Busy` (C18-2). A record
@@ -192,7 +194,9 @@ Verus proofs of single operations begin at K1, on the kernel's code and not the 
 - **Lockstep** (`columen-lockstep`): the same sequence of calls goes to the model and to
   the core on host memory. After every call: the same result (same error, same progress),
   and the core's memory read back into a model state (an abstraction function, written
-  once, in the lockstep crate) equals the model's state. Model slot index `n` is kernel
+  once, in the lockstep crate) equals the model's state. The abstraction also checks what
+  the model only counts: every header lies in its untyped object's header range, and
+  overlaps no body and no nested untyped object's range (review of K0). Model slot index `n` is kernel
   index `n + 1` (C51-1). Sequences: the model's enumerations where they are small enough,
   and long random runs.
 - **Invariants on real memory**: the abstraction function refuses memory it cannot read
