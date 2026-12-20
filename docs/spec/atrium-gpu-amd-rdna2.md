@@ -1,0 +1,69 @@
+# atrium-gpu-amd-rdna2: the Ryzen 7000/9000 iGPU (gfx1036)
+
+Status: plan, 2026-12-20. Owner: GPU thread on girivs-ubuntu.
+
+The second generation module that
+[atrium-gpu-amd-design.md §2](atrium-gpu-amd-design.md) anticipates. It drives
+the RDNA2 integrated GPU of AM5 Ryzen parts ("Raphael"/"Granite Ridge",
+PCI `1002:13c0`). It is a separate kmod, `atrium-gpu-amd-rdna2.ko`, with its own
+`rdna2_*` family tier; it shares no control flow with the RDNA4 module
+(design §3.3, §5.4).
+
+## 1. The device
+
+Measured on girivs-ubuntu (Ryzen 9 9900X, Ubuntu `7.3.0-15-generic` amdgpu
+log, 2026-12-20):
+
+| IP block | Version | Notes |
+|---|---|---|
+| GC | 10.3.6 (gfx1036) | 1 WGP / 2 CUs, wave32+wave64. **No MES**: queues are MEC HQDs programmed by the kernel (via KIQ). |
+| GMC / MMHUB | v10 | GPUVM like gfx10 dGPUs; VRAM is a 2 GiB carve-out of system RAM (`0xF400000000`). |
+| IH | 5.0 (navi10_ih) | |
+| PSP | 13.0.5 | APU PSP: the platform PSP already runs SOS; the driver loads TA and IP microcode through the ring. Firmware `psp_13_0_5_{toc,ta}.bin`. |
+| SMU | 13.0.5 | APU SMU message set (differs from the dGPU SMU 14 in the RDNA4 module). |
+| SDMA | 5.2.6 | |
+| DCN | 3.1.5 | DMCUB firmware `dcn_3_1_5_dmcub.bin`. |
+| VCN / JPEG | 3.1.2 / 3.0 | Out of scope for now. |
+
+PCI: `0000:7c:00.0` behind internal bridge `00:08.1`, alone in IOMMU group 32.
+The HDMI audio function `7c:00.1` is in its own group and stays with the host.
+The VBIOS is not in a ROM BAR: it comes from the ACPI `VFCT` table.
+
+## 2. Development loop
+
+The R9700 stays the host's display GPU. The iGPU is bound to `vfio-pci` at
+boot (`vfio-pci.ids=1002:13c0`, `softdep amdgpu pre: vfio-pci`) so the host
+never initialises it and host apps never hold it open. Each run passes it to
+a disposable Vaahana amd64 guest (`scripts/r9700/vfio-run.sh` with
+`GPU_BDF=0000:7c:00.0`), as in
+[r9700-bare-metal.md §4.8](r9700-bare-metal.md#48-native-gpu-development-in-a-vaahana-guest-on-hostkey).
+A wedged iGPU costs a host reboot at worst, never the host display.
+
+gpusim models RDNA4 only, so this module is hardware-first. Every stage
+lands with a guest log under `docs/igpu-runs/`.
+
+Repeatability between guest runs needs a reset the driver owns: APUs have no
+FLR and no BACO, so stage 2 brings up the SMU **mode-2 reset** early.
+
+## 3. Stages
+
+| Stage | What | Done when |
+|---|---|---|
+| 0 | **Identify.** Guest sees `1002:13c0`; read IP discovery table (GC/PSP/SMU/DCN versions) from the top of VRAM; VBIOS from `VFCT` passed to the guest (file or ACPI table). | Versions printed match §1; register BAR reads sane. |
+| 1 | **PSP.** Detect running SOS, create the KM ring, TMR, load TA + GC/SDMA/RLC/MEC microcode via `LOAD_IP_FW`. | All firmware ACKed, RLC autoload complete. |
+| 2 | **SMU + reset.** SMU 13.0.5 mailbox, version handshake, power up GFX, mode-2 reset. | Two guest runs back to back without a host reboot. |
+| 3 | **GMC + IH.** GPUVM page tables (gfx10 PTE format), VMID 0 + per-process VMIDs, IH ring, fault interrupts. | A deliberate fault is reported with the right VA and VMID. |
+| 4 | **MEC compute.** KIQ, HQD/MQD for gfx10.3, RELEASE_MEM fences, first dispatch of a hand-assembled gfx1036 shader. | WRITE_DATA + dispatch result match, interrupt-driven fence. |
+| 5 | **Driver ABI.** The existing client ABI (`atrium_gpu_amd_abi.h`) over the new module: BOs, VMs, queue fds; `si-client-test` compute cases. | Same client tests as RDNA4 stage 5 pass. |
+| 6 | **Compiler target.** gfx1036 in the GIR backend (encodings and waitcnt rules of gfx10.3); frescod compute path on the iGPU. | frescod's eight scenes match the compute reference. |
+| 7 | **SDMA.** Copy/fill engine for uploads. | Copies verified, fenced. |
+| 8 | **Display (DCN 3.1.5).** DMCUB, one pipe, linear scanout of a BO on the motherboard output. | A known pattern on a monitor plugged into the iGPU. |
+
+Graphics (gfx10.3 NGG) and Vulkan come after stage 8 and get their own plan.
+
+## 4. Open questions
+
+- Whether the guest's view of the platform PSP needs anything from the host
+  beyond the passed-through function (APU PSP is shared with the CPU).
+- Which parts of the RDNA4 module's BO/VM layer are generation-neutral enough
+  to share as leaf code under design §3.3's rule.
