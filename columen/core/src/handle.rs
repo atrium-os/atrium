@@ -9,46 +9,28 @@
 //! handle comes from a number a user supplied.
 //!
 //! Following a link verifies what is there: each header and each
-//! occupied slot carries a self-check word computed from its own address,
-//! its birth stamp and a key drawn at boot. A link that leads anywhere
-//! else (a frame's contents, freed memory, the middle of a slot) fails
-//! the check and the kernel stops with a [`Fault`], in every build
-//! (design review, question 4). The check is against the kernel's own
-//! mistakes. It is not a cryptographic seal: it makes a forged header in
-//! user memory need the key, and nothing here claims more than that.
+//! occupied slot carries a self-check word, a keyed hash (SipHash-1-3,
+//! key drawn at boot) of its own address, its birth stamp and, for a
+//! header, the words that never change after it is made: where the body
+//! is, its size, the kind, the parent, and whether it is device memory.
+//! A link that leads anywhere else (a frame's contents, freed memory,
+//! the middle of a slot), or to a header whose fixed words were
+//! overwritten, fails the check and the kernel stops with a [`Fault`],
+//! in every build (design review, question 4).
+//!
+//! Two kinds of link (review finding C-K3). One the kernel's invariants
+//! say must hold: a tree link, a capability's object. Those are followed
+//! with `from_link`, and a failure is a [`Fault`]. The other may
+//! rightly lead nowhere any more: a thread's note of the slot it is
+//! revoking, a queued call's root CNode, a record's table. Those carry
+//! the birth stamp they were made for and are followed with `lookup`,
+//! which answers `None` when the slot is empty or something else has
+//! been born at that address since.
 
+use crate::check::Keys;
 use crate::layout::{header, slot, ADDRESS, HEADER_WORDS, SLOT_BITS, SLOT_WORDS};
 use crate::mem::{Fault, Mem, Phys};
 use columen_abi::{ObjectType, Rights};
-
-/// The key of the self-check words, drawn once at boot.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Keys {
-    secret: u64,
-}
-
-impl Keys {
-    /// Keys from boot entropy.
-    #[must_use]
-    pub const fn new(secret: u64) -> Keys {
-        Keys { secret }
-    }
-
-    /// The self-check word of the thing at `at` born at `born`. Never 0,
-    /// so zeroed memory never passes.
-    const fn check(self, at: Phys, born: u64) -> u64 {
-        const fn fold(x: u64) -> u64 {
-            match x.checked_shr(33) {
-                Some(high) => x ^ high,
-                None => x,
-            }
-        }
-        let x = self.secret ^ at.raw().rotate_left(29) ^ born.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let x = fold(x).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-        let x = fold(x).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
-        fold(x) | 1
-    }
-}
 
 fn word<M: Mem>(m: &M, base: Phys, n: u64) -> Result<u64, Fault> {
     m.load(base.word(n).ok_or(Fault::BadAddress(base.raw()))?)
@@ -113,8 +95,56 @@ impl Header {
         set_word(m, at, header::BODY, w0)?;
         set_word(m, at, header::PARENT, w1)?;
         set_word(m, at, header::BORN, new.born)?;
-        set_word(m, at, header::CHECK, keys.check(at, new.born))?;
+        set_word(
+            m,
+            at,
+            header::CHECK,
+            Self::check(keys, at, new.born, w0, w1),
+        )?;
         Ok(Header(at))
+    }
+
+    /// The self-check of a header: its address, its birth stamp, and of
+    /// words 0 and 1 everything that is fixed when the header is made
+    /// (the flags that change later are left out).
+    fn check(keys: Keys, at: Phys, born: u64, w0: u64, w1: u64) -> u64 {
+        let fixed = ADDRESS.get(w1)
+            | header::DEVICE.set(0, header::DEVICE.get(w1)).unwrap_or(0)
+            | header::ZEROED.set(0, header::ZEROED.get(w1)).unwrap_or(0);
+        keys.check([at.raw(), born, w0, fixed])
+    }
+
+    fn verified<M: Mem>(m: &M, keys: Keys, at: Phys) -> Result<bool, Fault> {
+        let born = word(m, at, header::BORN)?;
+        let w0 = word(m, at, header::BODY)?;
+        let w1 = word(m, at, header::PARENT)?;
+        Ok(word(m, at, header::CHECK)? == Self::check(keys, at, born, w0, w1))
+    }
+
+    fn aligned(raw: u64) -> Result<Phys, Fault> {
+        Phys::new(raw)
+            .filter(|at| at.aligned(u32::from(columen_abi::OBJECT_HEADER_BITS)))
+            .ok_or(Fault::BadAddress(raw))
+    }
+
+    /// The header that a link which may dangle leads to: the one born
+    /// at `born`, or `None` if nothing is there any more or something
+    /// else has been made at the address since.
+    ///
+    /// # Errors
+    /// `BadAddress` if `raw` is not an aligned address: the kernel never
+    /// stores such a link, dangling or not. `NoMemory` from the memory.
+    pub(crate) fn lookup<M: Mem>(
+        m: &M,
+        keys: Keys,
+        raw: u64,
+        born: u64,
+    ) -> Result<Option<Header>, Fault> {
+        let at = Self::aligned(raw)?;
+        Ok(
+            (word(m, at, header::BORN)? == born && Self::verified(m, keys, at)?)
+                .then_some(Header(at)),
+        )
     }
 
     /// The header a stored link leads to, verified.
@@ -124,11 +154,8 @@ impl Header {
     /// what is there does not carry the self-check of a header at that
     /// address, `NoMemory` from the memory.
     pub(crate) fn from_link<M: Mem>(m: &M, keys: Keys, raw: u64) -> Result<Header, Fault> {
-        let at = Phys::new(raw)
-            .filter(|at| at.aligned(u32::from(columen_abi::OBJECT_HEADER_BITS)))
-            .ok_or(Fault::BadAddress(raw))?;
-        let born = word(m, at, header::BORN)?;
-        if word(m, at, header::CHECK)? != keys.check(at, born) {
+        let at = Self::aligned(raw)?;
+        if !Self::verified(m, keys, at)? {
             return Err(Fault::NotAnObject(at));
         }
         Ok(Header(at))
@@ -310,14 +337,53 @@ impl SlotAt {
     /// if what is there is not an occupied slot written at that address,
     /// `NoMemory` from the memory.
     pub(crate) fn from_link<M: Mem>(m: &M, keys: Keys, raw: u64) -> Result<SlotAt, Fault> {
-        let at = Phys::new(raw)
-            .filter(|at| at.aligned(u32::from(SLOT_BITS)))
-            .ok_or(Fault::BadAddress(raw))?;
-        let born = word(m, at, slot::BORN)?;
-        if word(m, at, slot::CAP)? == 0 || word(m, at, slot::CHECK)? != keys.check(at, born) {
+        let at = Self::aligned(raw)?;
+        if !Self::occupied(m, keys, at)? {
             return Err(Fault::NotAnObject(at));
         }
         Ok(SlotAt(at))
+    }
+
+    fn aligned(raw: u64) -> Result<Phys, Fault> {
+        Phys::new(raw)
+            .filter(|at| at.aligned(u32::from(SLOT_BITS)))
+            .ok_or(Fault::BadAddress(raw))
+    }
+
+    /// The self-check of an occupied slot: its address, its birth
+    /// stamp, its badge, and of the capability word everything that is
+    /// fixed when the slot is filled (object, kind, rights; not the two
+    /// flags that change later).
+    fn check(keys: Keys, at: Phys, born: u64, cap: u64, badge: u64) -> u64 {
+        let flags = slot::ZOMBIE.set(0, 1).unwrap_or(0) | slot::REVOKING.set(0, 1).unwrap_or(0);
+        keys.check([at.raw(), born, cap & !flags, badge])
+    }
+
+    fn occupied<M: Mem>(m: &M, keys: Keys, at: Phys) -> Result<bool, Fault> {
+        let born = word(m, at, slot::BORN)?;
+        let cap = word(m, at, slot::CAP)?;
+        let badge = word(m, at, slot::BADGE)?;
+        Ok(cap != 0 && word(m, at, slot::CHECK)? == Self::check(keys, at, born, cap, badge))
+    }
+
+    /// The slot that a link which may dangle leads to, if the capability
+    /// born at `born` is still in it; `None` if the slot was emptied or
+    /// holds a later capability.
+    ///
+    /// # Errors
+    /// `BadAddress` if `raw` is not a slot-aligned address; `NoMemory`
+    /// from the memory.
+    pub(crate) fn lookup<M: Mem>(
+        m: &M,
+        keys: Keys,
+        raw: u64,
+        born: u64,
+    ) -> Result<Option<SlotAt>, Fault> {
+        let at = Self::aligned(raw)?;
+        Ok(
+            (word(m, at, slot::BORN)? == born && Self::occupied(m, keys, at)?)
+                .then_some(SlotAt(at)),
+        )
     }
 
     /// Where the slot is.
@@ -338,6 +404,9 @@ impl SlotAt {
             return Ok(None);
         }
         let corrupt = Fault::Corrupt(self.0);
+        if !Self::occupied(m, keys, self.0)? {
+            return Err(corrupt);
+        }
         let kind = u8::try_from(slot::KIND.get(w))
             .ok()
             .and_then(ObjectType::from_raw)
@@ -347,6 +416,11 @@ impl SlotAt {
             .and_then(Rights::from_raw)
             .ok_or(corrupt)?;
         let object = Header::from_link(m, keys, ADDRESS.get(w))?;
+        // The header is the object. A capability that says otherwise
+        // was not written by this kernel.
+        if object.kind(m)? != kind {
+            return Err(corrupt);
+        }
         Ok(Some(CapWord {
             object,
             kind,
@@ -360,7 +434,8 @@ impl SlotAt {
     /// empty: every word of it is written.
     ///
     /// # Errors
-    /// `Corrupt` if the slot is not empty; `NoMemory` from the memory.
+    /// `Corrupt` if the slot is not empty or the capability's kind is not
+    /// its object's; `NoMemory` from the memory.
     pub(crate) fn fill<M: Mem>(
         self,
         m: &mut M,
@@ -370,7 +445,7 @@ impl SlotAt {
         born: u64,
     ) -> Result<(), Fault> {
         let corrupt = Fault::Corrupt(self.0);
-        if word(m, self.0, slot::CAP)? != 0 {
+        if word(m, self.0, slot::CAP)? != 0 || cap.object.kind(m)? != cap.kind {
             return Err(corrupt);
         }
         let w = ADDRESS
@@ -383,7 +458,12 @@ impl SlotAt {
         m.zero(self.0, SLOT_WORDS)?;
         set_word(m, self.0, slot::BADGE, badge)?;
         set_word(m, self.0, slot::BORN, born)?;
-        set_word(m, self.0, slot::CHECK, keys.check(self.0, born))?;
+        set_word(
+            m,
+            self.0,
+            slot::CHECK,
+            Self::check(keys, self.0, born, w, badge),
+        )?;
         set_word(m, self.0, slot::CAP, w)
     }
 
@@ -421,7 +501,7 @@ mod tests {
     use columen_abi::{ObjectType, Rights};
 
     const BASE: u64 = 0x10_0000;
-    const KEYS: Keys = Keys::new(0x5eed_1234_abcd_ef01);
+    const KEYS: Keys = Keys::new(0x5eed_1234_abcd_ef01, 0x0bad_cafe_f00d_d00d);
     type M = ArrayMem<1024>;
 
     fn at(offset: u64) -> Phys {
@@ -537,7 +617,7 @@ mod tests {
         );
         // Another key, another birth stamp.
         assert_eq!(
-            Header::from_link(&m, Keys::new(1), good),
+            Header::from_link(&m, Keys::new(1, 2), good),
             Err(Fault::NotAnObject(cnode.at()))
         );
         m.store(cnode.at().word(2).unwrap(), 8).unwrap();
@@ -547,10 +627,94 @@ mod tests {
         );
         m.store(cnode.at().word(2).unwrap(), 7).unwrap();
         assert_eq!(Header::from_link(&m, KEYS, good), Ok(cnode));
-        // A kind no code writes.
+        // A flag that changes during an object's life is no part of
+        // the check; whether it is device memory is.
+        let w1 = m.load(cnode.at().word(1).unwrap()).unwrap();
+        m.store(cnode.at().word(1).unwrap(), w1 | (1 << 54))
+            .unwrap();
+        assert_eq!(Header::from_link(&m, KEYS, good), Ok(cnode));
+        m.store(cnode.at().word(1).unwrap(), w1 | (1 << 52))
+            .unwrap();
+        assert_eq!(
+            Header::from_link(&m, KEYS, good),
+            Err(Fault::NotAnObject(cnode.at()))
+        );
+        m.store(cnode.at().word(1).unwrap(), w1).unwrap();
+        // Where the body is, how large, what kind: a header that says
+        // something else than when it was made is no header.
         let w0 = m.load(cnode.at()).unwrap();
+        for changed in [w0 ^ 0x1000, w0 ^ (1 << 52), w0 ^ (3 << 58)] {
+            m.store(cnode.at(), changed).unwrap();
+            assert_eq!(
+                Header::from_link(&m, KEYS, good),
+                Err(Fault::NotAnObject(cnode.at()))
+            );
+        }
+        // A kind no code writes, read through a handle made before.
         m.store(cnode.at(), w0 | (63 << 58)).unwrap();
         assert_eq!(cnode.kind(&m), Err(Fault::Corrupt(cnode.at())));
+    }
+
+    /// Review finding C-K3: a link that may dangle carries the birth
+    /// stamp it was made for. Memory is used again; the stamp is not.
+    #[test]
+    fn a_link_that_may_dangle_finds_only_what_it_was_made_for() {
+        let (mut m, cnode) = world();
+        let raw = cnode.at().raw();
+        assert_eq!(Header::lookup(&m, KEYS, raw, 7), Ok(Some(cnode)));
+        assert_eq!(Header::lookup(&m, KEYS, raw, 8), Ok(None));
+        cnode.destroy(&mut m).unwrap();
+        assert_eq!(Header::lookup(&m, KEYS, raw, 7), Ok(None));
+        // Something else is made at the same address.
+        let later = NewHeader {
+            kind: ObjectType::CNode,
+            body: at(0),
+            bits: 10,
+            parent: None,
+            born: 40,
+            device: false,
+            zeroed: true,
+        };
+        let new = Header::create(&mut m, KEYS, cnode.at(), later).unwrap();
+        // A link that must hold finds whatever is there; the one made
+        // for the old object finds nothing.
+        assert_eq!(Header::from_link(&m, KEYS, raw), Ok(new));
+        assert_eq!(Header::lookup(&m, KEYS, raw, 7), Ok(None));
+        assert_eq!(Header::lookup(&m, KEYS, raw, 40), Ok(Some(new)));
+        // A stale stamp written over the new one does not bring the old
+        // object back.
+        m.store(new.at().word(2).unwrap(), 7).unwrap();
+        assert_eq!(Header::lookup(&m, KEYS, raw, 7), Ok(None));
+        m.store(new.at().word(2).unwrap(), 40).unwrap();
+        // Dangling is allowed; nonsense is not.
+        assert_eq!(
+            Header::lookup(&m, KEYS, raw + 8, 40),
+            Err(Fault::BadAddress(raw + 8))
+        );
+
+        // The same for a slot: emptied, then filled with a later
+        // capability.
+        let s = SlotAt::in_cnode(&m, new, 2).unwrap().unwrap();
+        let cap = CapWord {
+            object: new,
+            kind: ObjectType::CNode,
+            rights: Rights::ALL,
+            zombie: false,
+            revoking: false,
+        };
+        let link = s.at().raw();
+        assert_eq!(SlotAt::lookup(&m, KEYS, link, 50), Ok(None));
+        s.fill(&mut m, KEYS, cap, 0, 50).unwrap();
+        assert_eq!(SlotAt::lookup(&m, KEYS, link, 50), Ok(Some(s)));
+        s.clear(&mut m).unwrap();
+        assert_eq!(SlotAt::lookup(&m, KEYS, link, 50), Ok(None));
+        s.fill(&mut m, KEYS, cap, 0, 51).unwrap();
+        assert_eq!(SlotAt::lookup(&m, KEYS, link, 50), Ok(None));
+        assert_eq!(SlotAt::lookup(&m, KEYS, link, 51), Ok(Some(s)));
+        assert_eq!(
+            SlotAt::lookup(&m, KEYS, link + 64, 51),
+            Err(Fault::BadAddress(link + 64))
+        );
     }
 
     #[test]
@@ -614,6 +778,45 @@ mod tests {
             s.fill(&mut m, KEYS, cap, 0, 12),
             Err(Fault::Corrupt(s.at()))
         );
+        // A capability that lies about its object's kind is not written,
+        // and a slot whose kind is not its object's does not read.
+        let free = SlotAt::in_cnode(&m, cnode, 6).unwrap().unwrap();
+        let lie = CapWord {
+            kind: ObjectType::Frame,
+            ..cap
+        };
+        assert_eq!(
+            free.fill(&mut m, KEYS, lie, 0, 13),
+            Err(Fault::Corrupt(free.at()))
+        );
+        assert_eq!(free.cap(&m, KEYS), Ok(None));
+        let honest = m.load(s.at()).unwrap();
+        let frame = slot::KIND
+            .set(honest, u64::from(ObjectType::Frame.raw()))
+            .unwrap();
+        m.store(s.at(), frame).unwrap();
+        assert_eq!(s.cap(&m, KEYS), Err(Fault::Corrupt(s.at())));
+        m.store(s.at(), honest).unwrap();
+        // Nor one whose rights or badge changed since it was filled;
+        // the two flags may change.
+        let more = honest | slot::RIGHTS.set(0, u64::from(Rights::WRITE.raw())).unwrap();
+        assert_ne!(more, honest);
+        m.store(s.at(), more).unwrap();
+        assert_eq!(s.cap(&m, KEYS), Err(Fault::Corrupt(s.at())));
+        m.store(s.at(), honest).unwrap();
+        m.store(s.at().word(slot::BADGE).unwrap(), 0xbad9f).unwrap();
+        assert_eq!(s.cap(&m, KEYS), Err(Fault::Corrupt(s.at())));
+        m.store(s.at().word(slot::BADGE).unwrap(), 0xbad9e).unwrap();
+        m.store(s.at(), slot::REVOKING.set(honest, 0).unwrap())
+            .unwrap();
+        assert_eq!(
+            s.cap(&m, KEYS),
+            Ok(Some(CapWord {
+                revoking: false,
+                ..cap
+            }))
+        );
+        m.store(s.at(), honest).unwrap();
         // The middle of a slot, and a slot's bytes somewhere else.
         let mid = s.at().raw() + 64;
         assert_eq!(

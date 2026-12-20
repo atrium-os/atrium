@@ -1513,6 +1513,8 @@ the crate does not pass review without it.
    change set with any goes to the reviewer before more is built on it.
 9. Each CNode keeps a count of occupied slots (review of change set 35); an
    address space identifier is freed only when its space is let go (C29).
+10. The crate-wide `allow(dead_code)` in `columen-core` is gone by the end of
+    step K1 (review of K1, first part).
 
 ## Design review of `columen-core` (docs/spec/columen-core.md, a336c7c), 2026-12-20
 
@@ -1586,3 +1588,24 @@ No operations yet; this part is sent early because everything later stands on it
 - Also: `ObjectType::from_device_memory` is frames only (K0 left the ABI
   helper behind).
 
+## From the review of step K1, first part (7dafea1..0690355), 2026-12-21
+
+No High.
+
+| Id | Rank | Finding | Answer |
+|---|---|---|---|
+| C-K1 | med-low | the check word was an invertible mix: one header an attacker reads gives the key | **fixed**: `check.rs`, SipHash-1-3 keyed with 128 bits of boot entropy, low bit forced so the word is never 0. The same code run as SipHash-2-4 matches the two published vectors and the standard library's SipHash for random keys and messages |
+| C-K2 | low | `Keys` derived `Debug` | **fixed**: written by hand, prints no key |
+| | | the header's check covered address and birth stamp only | **fixed**: it covers word 0 (body, size, kind) and the fixed part of word 1 (parent, device, zeroed); the flags that change later are left out |
+| C-K3 | med | one way to follow a link, which treated a dangling link as a fault | **fixed**: `from_link` for links that must hold (a `Fault` if not) and `lookup(raw, born)` for links that may dangle (`None` when the thing is gone or the address was reused), for headers and slots, with a test that reuses an address |
+| | | slot kind against header kind | **fixed**: the header's kind is the object's; `cap()` returns `Corrupt` on a mismatch and `fill` refuses to write one |
+
+Added beyond the review: a slot's check also covers its capability word
+(object, kind, rights; not the zombie and revoking flags) and its badge, and
+`cap()` verifies it on every read. An operation that changes rights or a badge
+in place must therefore write the check again; none does so far.
+
+Planted faults (`/tmp/k1m/run.py`, 11): ten caught. The one that escapes
+removes the kind comparison in `cap()`, which the check word now makes
+unreachable (a changed kind already fails the check); it stays as a second
+line. Gate threshold 258 tests, 10 in `columen-core`.

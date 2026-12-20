@@ -19,10 +19,12 @@
 // the second part read and write. This line goes when they exist.
 #![allow(dead_code)]
 
+mod check;
 mod handle;
 mod layout;
 mod mem;
 
-pub use handle::{CapWord, Header, Keys, NewHeader, SlotAt};
+pub use check::Keys;
+pub use handle::{CapWord, Header, NewHeader, SlotAt};
 pub use layout::{HEADER_BYTES, HEADER_WORDS, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTES, SLOT_WORDS};
 pub use mem::{ArrayMem, Fault, Mem, Phys};
