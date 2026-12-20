@@ -5,7 +5,7 @@
 
 use crate::check::Keys;
 use crate::handle::{Header, SlotAt};
-use crate::layout::{header, slot, Field, ADDRESS, SLOT_BITS};
+use crate::layout::{header, slot, thread, Field, ADDRESS, SLOT_BITS};
 use crate::mem::{Fault, Mem, Phys};
 use crate::pte::TABLE_ENTRIES;
 use columen_abi::{ObjectType, OBJECT_HEADER_BITS};
@@ -53,6 +53,15 @@ impl Header {
 
     pub(crate) fn set_revokes<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
         put_field(m, self, header::COUNTS, header::REVOKES, u64::from(n))
+    }
+
+    /// The kinds that have slots and are destroyed in steps: a CNode
+    /// and a thread.
+    fn expect_slots<M: Mem>(self, m: &M) -> Result<(), Fault> {
+        match self.kind(m)? {
+            ObjectType::CNode | ObjectType::Thread => Ok(()),
+            _ => Err(Fault::Corrupt(self.at())),
+        }
     }
 
     /// Whether the object is being destroyed.
@@ -135,13 +144,16 @@ impl Header {
         )
     }
 
-    /// CNode: how many slots it has, the kernel's own first slot
-    /// included.
+    /// CNode or thread: how many slots it has, the kernel's own first
+    /// slot included.
     ///
     /// # Errors
-    /// `Corrupt` if the object is not a CNode or its size makes no
-    /// sense; `NoMemory`.
+    /// `Corrupt` if the object is neither or its size makes no sense;
+    /// `NoMemory`.
     pub fn slots<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        if self.kind(m)? == ObjectType::Thread {
+            return Ok(thread::SLOTS);
+        }
         self.expect(m, ObjectType::CNode)?;
         self.bits(m)?
             .checked_sub(SLOT_BITS)
@@ -155,12 +167,12 @@ impl Header {
     /// # Errors
     /// `Corrupt` if the object is not a CNode; `NoMemory`.
     pub fn scan<M: Mem>(self, m: &M) -> Result<u32, Fault> {
-        self.expect(m, ObjectType::CNode)?;
+        self.expect_slots(m)?;
         small(self, get_field(m, self, header::SCAN_WORD, header::SCAN)?)
     }
 
     pub(crate) fn set_scan<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
-        self.expect(m, ObjectType::CNode)?;
+        self.expect_slots(m)?;
         put_field(m, self, header::SCAN_WORD, header::SCAN, u64::from(n))
     }
 
@@ -170,7 +182,7 @@ impl Header {
     /// `Corrupt` if the object is not a CNode; `NotAnObject` if the
     /// link does not lead to an occupied slot; `NoMemory`.
     pub fn zombie_slot<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<SlotAt>, Fault> {
-        self.expect(m, ObjectType::CNode)?;
+        self.expect_slots(m)?;
         let w = get(m, self, header::LINK)?;
         if header::ROOT.get(w) == 0 {
             return Ok(None);
@@ -183,7 +195,7 @@ impl Header {
         m: &mut M,
         slot: Option<SlotAt>,
     ) -> Result<(), Fault> {
-        self.expect(m, ObjectType::CNode)?;
+        self.expect_slots(m)?;
         let w = match slot {
             None => 0,
             Some(s) => ADDRESS
@@ -199,7 +211,7 @@ impl Header {
     /// # Errors
     /// As [`Header::zombie_slot`].
     pub fn next_member<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
-        self.expect(m, ObjectType::CNode)?;
+        self.expect_slots(m)?;
         let w = get(m, self, header::LINK)?;
         if header::ROOT.get(w) != 0 || w == 0 {
             return Ok(None);
@@ -214,7 +226,7 @@ impl Header {
         m: &mut M,
         next: Option<Header>,
     ) -> Result<(), Fault> {
-        self.expect(m, ObjectType::CNode)?;
+        self.expect_slots(m)?;
         if header::ROOT.get(get(m, self, header::LINK)?) != 0 {
             return Err(Fault::Corrupt(self.at()));
         }
@@ -226,7 +238,7 @@ impl Header {
     /// # Errors
     /// As [`Header::zombie_slot`].
     pub fn head<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
-        self.expect(m, ObjectType::CNode)?;
+        self.expect_slots(m)?;
         let short = get_field(m, self, header::SCAN_WORD, header::HEAD)?;
         if short == 0 {
             return Ok(None);
@@ -238,7 +250,7 @@ impl Header {
     }
 
     pub(crate) fn set_head<M: Mem>(self, m: &mut M, head: Option<Header>) -> Result<(), Fault> {
-        self.expect(m, ObjectType::CNode)?;
+        self.expect_slots(m)?;
         let short = head
             .map_or(Some(0), |h| {
                 h.at().raw().checked_shr(u32::from(OBJECT_HEADER_BITS))
@@ -252,7 +264,7 @@ impl Header {
     /// # Errors
     /// As [`Header::zombie_slot`].
     pub fn tail<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
-        self.expect(m, ObjectType::CNode)?;
+        self.expect_slots(m)?;
         let raw = get(m, self, header::TAIL)?;
         if raw == 0 {
             return Ok(None);
@@ -261,7 +273,7 @@ impl Header {
     }
 
     pub(crate) fn set_tail<M: Mem>(self, m: &mut M, tail: Option<Header>) -> Result<(), Fault> {
-        self.expect(m, ObjectType::CNode)?;
+        self.expect_slots(m)?;
         put(m, self, header::TAIL, tail.map_or(0, |h| h.at().raw()))
     }
 
@@ -306,7 +318,7 @@ impl Header {
 
     /// Clear everything a destruction wrote in the header.
     pub(crate) fn settle<M: Mem>(self, m: &mut M) -> Result<(), Fault> {
-        self.expect(m, ObjectType::CNode)?;
+        self.expect_slots(m)?;
         self.set_dying(m, false)?;
         self.set_parked(m, false)?;
         put(m, self, header::LINK, 0)?;
@@ -529,6 +541,138 @@ impl Header {
         let beside = self.table_word(m, 1, index)?;
         m.store(at, entry)?;
         m.store(beside, below)
+    }
+}
+
+impl Header {
+    fn thread_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
+        self.expect(m, ObjectType::Thread)?;
+        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+    }
+
+    /// Thread: its SchedContext. SchedContext: its thread. `None` for
+    /// any other kind. Each names the other and both ends are written
+    /// together, so a link whose other end does not name this object
+    /// is not the kernel's.
+    ///
+    /// # Errors
+    /// `Corrupt` if the two ends disagree; `NotAnObject`, `NoMemory`.
+    pub fn sched<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        let corrupt = Fault::Corrupt(self.at());
+        let (raw, wanted) = match self.kind(m)? {
+            ObjectType::Thread => (
+                m.load(self.thread_word(m, thread::SCHED)?)?,
+                ObjectType::SchedContext,
+            ),
+            ObjectType::SchedContext => (
+                ADDRESS.get(get(m, self, header::BOUND_THREAD)?),
+                ObjectType::Thread,
+            ),
+            _ => return Ok(None),
+        };
+        if raw == 0 {
+            return Ok(None);
+        }
+        let other = Header::from_link(m, keys, raw)?;
+        if other.kind(m)? != wanted {
+            return Err(corrupt);
+        }
+        let back = match wanted {
+            ObjectType::Thread => m.load(other.thread_word(m, thread::SCHED)?)?,
+            _ => ADDRESS.get(get(m, other, header::BOUND_THREAD)?),
+        };
+        if back != self.at().raw() {
+            return Err(corrupt);
+        }
+        Ok(Some(other))
+    }
+
+    /// Write one end of the link between a thread and a SchedContext.
+    pub(crate) fn set_sched<M: Mem>(self, m: &mut M, other: Option<Header>) -> Result<(), Fault> {
+        let raw = other.map_or(0, |o| o.at().raw());
+        match self.kind(m)? {
+            ObjectType::Thread => {
+                let at = self.thread_word(m, thread::SCHED)?;
+                m.store(at, raw)
+            }
+            ObjectType::SchedContext => put_field(m, self, header::BOUND_THREAD, ADDRESS, raw),
+            _ => Err(Fault::Corrupt(self.at())),
+        }
+    }
+
+    /// SchedContext: whether the SchedControl has put time in it.
+    /// `false` for any other kind.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn has_time<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+        if self.kind(m)? != ObjectType::SchedContext {
+            return Ok(false);
+        }
+        Ok(get_field(m, self, header::BOUND_THREAD, header::HAS_TIME)? != 0)
+    }
+
+    pub(crate) fn set_time<M: Mem>(self, m: &mut M, on: bool) -> Result<(), Fault> {
+        self.expect(m, ObjectType::SchedContext)?;
+        put_field(
+            m,
+            self,
+            header::BOUND_THREAD,
+            header::HAS_TIME,
+            u64::from(on),
+        )
+    }
+
+    /// Thread: whether it has been resumed and not suspended since.
+    /// `false` for any other kind.
+    ///
+    /// # Errors
+    /// `Corrupt` if the word is neither 0 nor 1; `NoMemory`.
+    pub fn is_started<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+        if self.kind(m)? != ObjectType::Thread {
+            return Ok(false);
+        }
+        match m.load(self.thread_word(m, thread::STARTED)?)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Fault::Corrupt(self.at())),
+        }
+    }
+
+    pub(crate) fn set_started<M: Mem>(self, m: &mut M, on: bool) -> Result<(), Fault> {
+        let at = self.thread_word(m, thread::STARTED)?;
+        m.store(at, u64::from(on))
+    }
+
+    /// Thread: the slot of its revoke in progress. `None` for any
+    /// other kind. Both ends are checked: the slot is occupied and
+    /// names this thread as its revoker.
+    ///
+    /// # Errors
+    /// `Corrupt` if the slot does not name this thread; `NotAnObject`,
+    /// `NoMemory`.
+    pub fn revoking<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<SlotAt>, Fault> {
+        if self.kind(m)? != ObjectType::Thread {
+            return Ok(None);
+        }
+        let raw = m.load(self.thread_word(m, thread::REVOKING)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let at = SlotAt::from_link(m, keys, raw)?;
+        if at.revoker(m, keys)? != Some(self) {
+            return Err(Fault::Corrupt(self.at()));
+        }
+        Ok(Some(at))
+    }
+
+    pub(crate) fn set_revoking_slot<M: Mem>(
+        self,
+        m: &mut M,
+        at: Option<SlotAt>,
+    ) -> Result<(), Fault> {
+        let word = self.thread_word(m, thread::REVOKING)?;
+        m.store(word, at.map_or(0, |s| s.at().raw()))
     }
 }
 

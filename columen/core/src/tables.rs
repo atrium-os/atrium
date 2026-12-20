@@ -251,6 +251,9 @@ impl<M: Mem> Kernel<M> {
             }
             return Ok(());
         }
+        if matches!(kind, ObjectType::Thread | ObjectType::SchedContext) {
+            return self.detach_thread(h);
+        }
         if kind != ObjectType::PageTable {
             return Ok(());
         }

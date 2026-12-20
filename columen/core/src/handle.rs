@@ -28,7 +28,7 @@
 //! been born at that address since.
 
 use crate::check::Keys;
-use crate::layout::{header, slot, Field, ADDRESS, HEADER_WORDS, SLOT_BITS, SLOT_WORDS};
+use crate::layout::{header, slot, thread, Field, ADDRESS, HEADER_WORDS, SLOT_BITS, SLOT_WORDS};
 use crate::mem::{Fault, Mem, Phys};
 use columen_abi::{Access, ObjectType, Rights};
 
@@ -136,8 +136,6 @@ impl Header {
     /// # Errors
     /// `BadAddress` if `raw` is not an aligned address: the kernel never
     /// stores such a link, dangling or not. `NoMemory` from the memory.
-    // Not called yet: no link that may dangle is stored before step K3 (a thread and its revoke). Tested here.
-    #[allow(dead_code)]
     pub(crate) fn lookup<M: Mem>(
         m: &M,
         keys: Keys,
@@ -323,7 +321,8 @@ pub struct CapWord {
 pub struct SlotAt(Phys);
 
 impl SlotAt {
-    /// The slot with index `index` of the CNode whose header is `cnode`:
+    /// The slot with index `index` of the CNode whose header is `cnode`
+    /// (or of a thread, whose body begins with three slots):
     /// `None` if the index is 0 (the kernel's own slot, kernel spec
     /// §3.3) or beyond the CNode. The index is a user's number; the
     /// address it gives lies inside the CNode's body by this check.
@@ -348,14 +347,17 @@ impl SlotAt {
 
     fn any_in_cnode<M: Mem>(m: &M, cnode: Header, index: u32) -> Result<Option<SlotAt>, Fault> {
         let corrupt = Fault::Corrupt(cnode.at());
-        if cnode.kind(m)? != ObjectType::CNode {
-            return Err(corrupt);
-        }
-        let slots = cnode
-            .bits(m)?
-            .checked_sub(SLOT_BITS)
-            .and_then(|bits| 1u64.checked_shl(u32::from(bits)))
-            .ok_or(corrupt)?;
+        let slots = match cnode.kind(m)? {
+            ObjectType::CNode => cnode
+                .bits(m)?
+                .checked_sub(SLOT_BITS)
+                .and_then(|bits| 1u64.checked_shl(u32::from(bits)))
+                .ok_or(corrupt)?,
+            // A thread's body begins like a CNode of three slots: the
+            // kernel's own, its address space, its root CNode.
+            ObjectType::Thread => u64::from(thread::SLOTS),
+            _ => return Err(corrupt),
+        };
         if u64::from(index) >= slots {
             return Ok(None);
         }
@@ -368,6 +370,19 @@ impl SlotAt {
             .and_then(|words| body.word(words))
             .map(|at| Some(SlotAt(at)))
             .ok_or(corrupt)
+    }
+
+    /// One of a thread's own two slots ([`SlotAt::in_cnode`] with the
+    /// thread in place of the CNode does the same; this one says what
+    /// is meant).
+    ///
+    /// # Errors
+    /// `Corrupt` if `thread` is not a thread's header.
+    pub(crate) fn in_thread<M: Mem>(m: &M, thread: Header, index: u32) -> Result<SlotAt, Fault> {
+        if thread.kind(m)? != ObjectType::Thread {
+            return Err(Fault::Corrupt(thread.at()));
+        }
+        Self::in_cnode(m, thread, index)?.ok_or(Fault::Corrupt(thread.at()))
     }
 
     /// The occupied slot a stored link leads to, verified.
@@ -740,6 +755,75 @@ impl SlotAt {
             return Err(Fault::Corrupt(self.0));
         }
         set_word(m, self.0, slot::PEER, peer.map_or(0, |p| p.0.raw()))
+    }
+}
+
+impl SlotAt {
+    /// The thread this slot is one of the two own slots of; `None` for
+    /// a slot of a CNode. Both ends are checked: the word names a
+    /// thread, and this slot lies where that thread's slots are.
+    ///
+    /// # Errors
+    /// `Corrupt` if the word names anything else; `NoMemory`.
+    pub fn holder<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        let corrupt = Fault::Corrupt(self.0);
+        let cap = word(m, self.0, slot::CAP)?;
+        let kind = slot::KIND.get(cap);
+        if cap == 0
+            || (kind != u64::from(ObjectType::AddressSpace.raw())
+                && kind != u64::from(ObjectType::CNode.raw()))
+        {
+            return Ok(None);
+        }
+        let raw = word(m, self.0, slot::HELD_BY)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let t = Header::from_link(m, keys, raw)?;
+        if t.kind(m)? != ObjectType::Thread {
+            return Err(corrupt);
+        }
+        let space = Self::in_thread(m, t, thread::SPACE)?;
+        let root = Self::in_thread(m, t, thread::ROOT)?;
+        if self != space && self != root {
+            return Err(corrupt);
+        }
+        Ok(Some(t))
+    }
+
+    /// Say that this occupied slot is one of `thread`'s own, or (`None`)
+    /// that it is not.
+    pub(crate) fn set_holder<M: Mem>(self, m: &mut M, thread: Option<Header>) -> Result<(), Fault> {
+        if self.is_empty(m)? || Self::is_grant(m, self.0)? {
+            return Err(Fault::Corrupt(self.0));
+        }
+        set_word(m, self.0, slot::HELD_BY, thread.map_or(0, |t| t.at().raw()))
+    }
+
+    /// The thread whose revoke is in progress on the capability in this
+    /// slot, as the slot says it; the caller checks the thread's end.
+    ///
+    /// # Errors
+    /// `NotAnObject` if the word names no header; `NoMemory`.
+    pub fn revoker<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        if self.is_empty(m)? {
+            return Ok(None);
+        }
+        match word(m, self.0, slot::REVOKER)? {
+            0 => Ok(None),
+            raw => Header::from_link(m, keys, raw).map(Some),
+        }
+    }
+
+    pub(crate) fn set_revoker<M: Mem>(
+        self,
+        m: &mut M,
+        thread: Option<Header>,
+    ) -> Result<(), Fault> {
+        if self.is_empty(m)? {
+            return Err(Fault::Corrupt(self.0));
+        }
+        set_word(m, self.0, slot::REVOKER, thread.map_or(0, |t| t.at().raw()))
     }
 }
 

@@ -1,0 +1,569 @@
+//! Threads and the right to run (kernel spec §3.2, §3.3, §6.2; the
+//! model's `threads.rs`), as far as the capability space knows them.
+//!
+//! A thread's body begins with three slots laid out as a CNode's are:
+//! the kernel's own, the slot of its address space and the slot of its
+//! root CNode. No name a cell can give reaches them. `SetSpace` and
+//! `SetRoot` put a child copy of the capability they were given there,
+//! so what the thread may use goes when that capability is revoked,
+//! and each such slot names its thread, so that whoever empties it can
+//! end what the thread can then no longer finish. A thread whose root
+//! slot holds the last capability to a CNode is destroyed in steps, as
+//! a CNode is, by the same code.
+//!
+//! Three links have two ends here, and each is checked at both ends
+//! whenever it is followed: a thread and its SchedContext, a thread
+//! and the slot of its revoke, a thread's slot and the thread.
+//!
+//! Not here yet: waiting (step K4) and which core runs what (K5).
+
+use crate::handle::{CapWord, Header, SlotAt};
+use crate::kernel::{finish, has, Budget, Halt, Kernel, Progress, SlotName, Stop, MAX_DEPTH};
+use crate::layout::thread;
+use crate::mem::{Fault, Mem};
+use columen_abi::{Error, ObjectType, Rights};
+
+impl<M: Mem> Kernel<M> {
+    /// The capability in `name`, which must be of `kind` and carry the
+    /// write right.
+    fn written(&self, name: SlotName, kind: ObjectType) -> Result<CapWord, Stop> {
+        let at = self.validate(name)?;
+        let cap = self
+            .cap(at)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        if cap.kind != kind {
+            return Err(Error::WrongKind.into());
+        }
+        if !has(cap.rights, Rights::WRITE) {
+            return Err(Error::NoRights.into());
+        }
+        Ok(cap)
+    }
+
+    /// Give up the thread's revoke in progress, if it has one. What it
+    /// removed stays removed.
+    pub(crate) fn give_up(&mut self, thread: Header) -> Result<(), Fault> {
+        match thread.revoking(&self.mem, self.keys)? {
+            Some(at) => self.end_revoke(at),
+            None => Ok(()),
+        }
+    }
+
+    /// The slot `node` is about to be emptied, or has just become a
+    /// zombie. If it is one of a thread's own, the thread has lost its
+    /// address space or its root CNode and can no longer be relied on
+    /// to finish a revoke: that ends here.
+    pub(crate) fn bereave(&mut self, node: SlotAt) -> Result<(), Fault> {
+        match node.holder(&self.mem, self.keys)? {
+            Some(thread) => self.give_up(thread),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether emptying the thread's root slot takes more than one
+    /// step: it holds the last capability to its CNode, or the zombie
+    /// of one.
+    pub(crate) fn root_stays(&self, thread: Header) -> Result<bool, Fault> {
+        let at = SlotAt::in_thread(&self.mem, thread, thread::ROOT)?;
+        let Some(cap) = self.cap(at)? else {
+            return Ok(false);
+        };
+        Ok(cap.zombie || cap.object.caps(&self.mem)? == 1)
+    }
+
+    /// The last capability to a thread or a SchedContext is gone, or a
+    /// SchedContext is taken from its thread: the two let go of each
+    /// other, and the thread's revoke is given up. A thread also lets
+    /// go of its address space, and of its root CNode unless that
+    /// takes steps: then it stays as a zombie until they are done.
+    pub(crate) fn detach_thread(&mut self, h: Header) -> Result<(), Fault> {
+        let kind = h.kind(&self.mem)?;
+        let other = h.sched(&self.mem, self.keys)?;
+        let thread = match kind {
+            ObjectType::Thread => Some(h),
+            ObjectType::SchedContext => other,
+            _ => return Err(Fault::Corrupt(h.at())),
+        };
+        if let Some(t) = thread {
+            self.give_up(t)?;
+        }
+        if kind == ObjectType::Thread {
+            let space = SlotAt::in_thread(&self.mem, h, thread::SPACE)?;
+            if !space.is_empty(&self.mem)? {
+                self.clear_leaf(space)?;
+            }
+            let root = SlotAt::in_thread(&self.mem, h, thread::ROOT)?;
+            if !root.is_empty(&self.mem)? && !self.root_stays(h)? {
+                self.clear_leaf(root)?;
+            }
+        }
+        if let Some(o) = other {
+            o.set_sched(&mut self.mem, None)?;
+            h.set_sched(&mut self.mem, None)?;
+        }
+        Ok(())
+    }
+
+    /// Put a child copy of the capability in `src` into the thread's
+    /// own slot `index`, in place of what is there, which goes in one
+    /// step. Everything that could refuse the copy is checked first, as
+    /// things will be once the earlier capability is gone: emptying the
+    /// slot gives up the thread's revoke, and nothing else that the
+    /// checks read.
+    fn set_own(&mut self, t: Header, index: u32, src: SlotName, from: CapWord) -> Result<(), Stop> {
+        let own = SlotAt::in_thread(&self.mem, t, index)?;
+        let s = self.validate(src)?;
+        let ended = if own.is_empty(&self.mem)? {
+            None
+        } else {
+            match t.revoking(&self.mem, self.keys)? {
+                Some(at) => self.cap(at)?.map(|c| c.object),
+                None => None,
+            }
+        };
+        if self.blocked_but(from.object, ended)? || self.blocked_but(t, ended)? {
+            return Err(Error::RevokeInProgress.into());
+        }
+        if self.depth(s)? >= MAX_DEPTH {
+            return Err(Error::TooDeep.into());
+        }
+        if from.object.caps(&self.mem)? == u32::MAX {
+            return Err(Error::NoMemory.into());
+        }
+        // Commit. Nothing below is refused.
+        if !own.is_empty(&self.mem)? {
+            self.clear_leaf(own)?;
+        }
+        let mask = Rights::READ.union(Rights::WRITE);
+        match self.derive_into(src, own, t, mask, None, None) {
+            Ok(()) => Ok(()),
+            Err(Stop::Refused(_)) => Err(Fault::Corrupt(own.at()).into()),
+            Err(fault) => Err(fault),
+        }
+    }
+
+    /// `Thread.SetSpace`: the thread runs in this address space from
+    /// now on. Needs the write right on the thread, and the read and
+    /// write rights on the address space, since what runs there reads
+    /// and writes it. The thread gets a child copy of the capability,
+    /// without the owner's right, in place of any earlier one.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind` (also for a DMA domain),
+    /// `NoRights`; `RevokeInProgress` and `TooDeep` as for a copy.
+    pub fn set_space(&mut self, thread: SlotName, space: SlotName) -> Result<(), Stop> {
+        let tcap = self.written(thread, ObjectType::Thread)?;
+        let scap = self.written(space, ObjectType::AddressSpace)?;
+        if !has(scap.rights, Rights::READ) {
+            return Err(Error::NoRights.into());
+        }
+        self.set_own(tcap.object, thread::SPACE, space, scap)
+    }
+
+    /// `Thread.SetRoot`: from now on the slot addresses the thread
+    /// gives start from this CNode. Needs the write right on the
+    /// thread, and the read, write and owner's rights on the CNode
+    /// capability: a thread reaches every slot of its root CNode for
+    /// every purpose. The thread gets a child copy of the capability,
+    /// without the owner's right, in place of any earlier one.
+    ///
+    /// If the earlier one is the last capability to its CNode, or what
+    /// is left of one being destroyed, this call only destroys that
+    /// CNode, a unit of `budget` a step, and answers `Preempted` also
+    /// when the last step is done; the call made again sets the root.
+    /// So no call here is refused after it has changed something.
+    ///
+    /// # Errors
+    /// As [`Kernel::set_space`].
+    pub fn set_root(
+        &mut self,
+        thread: SlotName,
+        cnode: SlotName,
+        budget: u32,
+    ) -> Result<Progress, Stop> {
+        let tcap = self.written(thread, ObjectType::Thread)?;
+        let ccap = self.written(cnode, ObjectType::CNode)?;
+        let all = Rights::READ.union(Rights::WRITE).union(Rights::REVOKE);
+        if !has(ccap.rights, all) {
+            return Err(Error::NoRights.into());
+        }
+        let t = tcap.object;
+        if self.root_stays(t)? {
+            let own = SlotAt::in_thread(&self.mem, t, thread::ROOT)?;
+            return match self.remove_slot(own, &mut Budget(budget)) {
+                Ok(()) | Err(Halt::Preempted) => Ok(Progress::Preempted),
+                Err(stop) => finish(Err(stop)),
+            };
+        }
+        self.set_own(t, thread::ROOT, cnode, ccap)?;
+        Ok(Progress::Done)
+    }
+
+    /// `Thread.BindSchedContext`. Needs the write right on both; each
+    /// is bound to at most one of the other.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`,
+    /// `AlreadyMapped` if either is bound.
+    pub fn bind_sched(&mut self, thread: SlotName, sched: SlotName) -> Result<(), Stop> {
+        let t = self.written(thread, ObjectType::Thread)?.object;
+        let s = self.written(sched, ObjectType::SchedContext)?.object;
+        if t.sched(&self.mem, self.keys)?.is_some() || s.sched(&self.mem, self.keys)?.is_some() {
+            return Err(Error::AlreadyMapped.into());
+        }
+        t.set_sched(&mut self.mem, Some(s))?;
+        s.set_sched(&mut self.mem, Some(t))?;
+        Ok(())
+    }
+
+    /// `SchedContext.Unbind`: take it from its thread, which stops
+    /// running and gives up its revoke. Needs the write right.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`, `NotMapped`
+    /// if it is bound to no thread.
+    pub fn unbind_sched(&mut self, sched: SlotName) -> Result<(), Stop> {
+        let s = self.written(sched, ObjectType::SchedContext)?.object;
+        if s.sched(&self.mem, self.keys)?.is_none() {
+            return Err(Error::NotMapped.into());
+        }
+        self.detach_thread(s)?;
+        Ok(())
+    }
+
+    /// `SchedControl.Configure`: put time in a SchedContext, or take
+    /// it out. Needs the SchedControl capability with the write right,
+    /// and the write right on the SchedContext. A thread whose time is
+    /// taken gives up its revoke.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn configure_sched(
+        &mut self,
+        control: SlotName,
+        sched: SlotName,
+        time: bool,
+    ) -> Result<(), Stop> {
+        self.written(control, ObjectType::SchedControl)?;
+        let s = self.written(sched, ObjectType::SchedContext)?.object;
+        if !time {
+            if let Some(t) = s.sched(&self.mem, self.keys)? {
+                self.give_up(t)?;
+            }
+        }
+        s.set_time(&mut self.mem, time)?;
+        Ok(())
+    }
+
+    /// `Thread.Resume`. Needs the write right.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn resume(&mut self, thread: SlotName) -> Result<(), Stop> {
+        let t = self.written(thread, ObjectType::Thread)?.object;
+        t.set_started(&mut self.mem, true)?;
+        Ok(())
+    }
+
+    /// `Thread.Suspend`: the thread stops and gives up its revoke.
+    /// Needs the write right.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn suspend(&mut self, thread: SlotName) -> Result<(), Stop> {
+        let t = self.written(thread, ObjectType::Thread)?.object;
+        self.give_up(t)?;
+        t.set_started(&mut self.mem, false)?;
+        Ok(())
+    }
+
+    /// Whether the thread can be chosen to run: it has a capability to
+    /// it, has been resumed, and has a SchedContext with time.
+    ///
+    /// # Errors
+    /// A `Fault` if a link does not verify.
+    pub fn can_run(&self, thread: Header) -> Result<bool, Fault> {
+        if thread.kind(&self.mem)? != ObjectType::Thread
+            || thread.caps(&self.mem)? == 0
+            || thread.is_dying(&self.mem)?
+            || !thread.is_started(&self.mem)?
+        {
+            return Ok(false);
+        }
+        match thread.sched(&self.mem, self.keys)? {
+            Some(s) => s.has_time(&self.mem),
+            None => Ok(false),
+        }
+    }
+
+    /// The address space the thread runs in: the one its own
+    /// capability names.
+    ///
+    /// # Errors
+    /// A `Fault` if the slot does not verify.
+    pub fn thread_space(&self, thread: Header) -> Result<Option<Header>, Fault> {
+        if thread.kind(&self.mem)? != ObjectType::Thread {
+            return Ok(None);
+        }
+        let at = SlotAt::in_thread(&self.mem, thread, thread::SPACE)?;
+        Ok(self.cap(at)?.map(|c| c.object))
+    }
+
+    /// The root CNode of the thread: the one its own capability names.
+    ///
+    /// # Errors
+    /// A `Fault` if the slot does not verify.
+    pub fn thread_root(&self, thread: Header) -> Result<Option<Header>, Fault> {
+        if thread.kind(&self.mem)? != ObjectType::Thread || thread.is_dying(&self.mem)? {
+            return Ok(None);
+        }
+        let at = SlotAt::in_thread(&self.mem, thread, thread::ROOT)?;
+        Ok(self.cap(at)?.filter(|c| !c.zombie).map(|c| c.object))
+    }
+
+    /// Not a call: what the kernel does when a thread with no address
+    /// space is next about to run. It has nowhere to return to, so it
+    /// is stopped.
+    ///
+    /// # Errors
+    /// `WrongKind` if `thread` is not a thread, `BadArgument` if it has
+    /// an address space.
+    pub fn fault(&mut self, thread: Header) -> Result<(), Stop> {
+        if thread.kind(&self.mem)? != ObjectType::Thread {
+            return Err(Error::WrongKind.into());
+        }
+        if self.thread_space(thread)?.is_some() {
+            return Err(Error::BadArgument.into());
+        }
+        // It has no revoke to give up: that went with its address
+        // space.
+        thread.set_started(&mut self.mem, false)?;
+        Ok(())
+    }
+
+    /// `Revoke` as the call of a thread. The revoke belongs to `caller`
+    /// until it is over; one that `caller` had in progress on another
+    /// slot is given up, and one that another thread had in progress
+    /// on this slot becomes the caller's if this call removed
+    /// something.
+    ///
+    /// # Errors
+    /// `NotConfigured` if `caller` is not a thread that can run in an
+    /// address space. Otherwise as [`Kernel::revoke`], and then nothing
+    /// changed.
+    pub fn revoke_as(
+        &mut self,
+        caller: Header,
+        slot: SlotName,
+        budget: u32,
+    ) -> Result<Progress, Stop> {
+        if !self.can_run(caller)? || self.thread_space(caller)?.is_none() {
+            return Err(Error::NotConfigured.into());
+        }
+        let (raw, born) = (caller.at().raw(), caller.born(&self.mem)?);
+        let at = self.validate(slot)?;
+        let begun = self.cap(at)?.is_some_and(|c| c.revoking);
+        let before = self.emptied;
+        let progress = self.revoke(slot, budget)?;
+        let worked = self.emptied != before;
+        // The revoke may have removed the caller itself, or its time.
+        let me = Header::lookup(&self.mem, self.keys, raw, born)?;
+        // A thread has at most one: the earlier one is given up.
+        if let Some(t) = me {
+            if let Some(old) = t.revoking(&self.mem, self.keys)?.filter(|o| *o != at) {
+                self.end_revoke(old)?;
+            }
+        }
+        // And it may have removed the slot, or finished.
+        if !self.cap(at)?.is_some_and(|c| c.revoking && !c.zombie) {
+            return Ok(progress);
+        }
+        let fit = match me {
+            Some(t) => self.can_run(t)? && self.thread_space(t)?.is_some(),
+            None => false,
+        };
+        let Some(t) = me.filter(|_| fit) else {
+            self.end_revoke(at)?;
+            return Ok(progress);
+        };
+        let revoker = at.revoker(&self.mem, self.keys)?;
+        // A call that does no work takes nothing over, or a thread
+        // could take a revoke only to drop it.
+        if begun && !worked && revoker != Some(t) {
+            return Ok(progress);
+        }
+        if let Some(other) = revoker.filter(|o| *o != t) {
+            other.set_revoking_slot(&mut self.mem, None)?;
+        }
+        at.set_revoker(&mut self.mem, Some(t))?;
+        t.set_revoking_slot(&mut self.mem, Some(at))?;
+        Ok(progress)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+mod tests {
+    use crate::check::Keys;
+    use crate::handle::{Header, SlotAt};
+    use crate::kernel::{Boot, Kernel, Progress, SlotName};
+    use crate::layout::thread;
+    use crate::mem::{ArrayMem, Fault, Mem, Phys};
+    use columen_abi::{ObjectType, Rights};
+
+    const BASE: u64 = 0x10_0000;
+    const KEYS: Keys = Keys::new(0x1357_9bdf_0246_8ace, 0x0f1e_2d3c_4b5a_6978);
+    type M = ArrayMem<4400>;
+
+    struct World {
+        k: Kernel<M>,
+        root: Header,
+        t1: Header,
+        t2: Header,
+        sched: Header,
+    }
+
+    const T1: u32 = 3;
+    const SCHED: u32 = 5;
+    const SPACE: u32 = 6;
+    const T2: u32 = 7;
+
+    impl World {
+        fn name(&self, index: u32) -> SlotName {
+            SlotName {
+                cnode: self.root,
+                index,
+            }
+        }
+
+        fn object(&self, index: u32) -> Header {
+            let at = self.k.slot(self.name(index)).unwrap();
+            self.k.cap(at).unwrap().unwrap().object
+        }
+    }
+
+    /// Two threads, a SchedContext with time bound to the first, and an
+    /// address space the first runs in.
+    fn world() -> World {
+        let at = |offset: u64| Phys::new(BASE + offset).unwrap();
+        let boot = Boot {
+            root_header: at(0x8800),
+            root_body: at(0x8000),
+            root_slot_bits: 4,
+            untyped_header: at(0x8840),
+            untyped_base: at(0),
+            untyped_bits: 15,
+            controls: None,
+            sched_control: Some(at(0x8880)),
+        };
+        let control = boot.sched_control_index();
+        let (k, root) = Kernel::boot(M::new(at(0), 0x5a5a_5a5a_5a5a_5a5a), KEYS, boot).unwrap();
+        let mut w = World {
+            k,
+            root,
+            t1: root,
+            t2: root,
+            sched: root,
+        };
+        let untyped = w.name(crate::kernel::BOOT_UNTYPED_INDEX);
+        for (kind, index) in [
+            (ObjectType::Thread, T1),
+            (ObjectType::Thread, T2),
+            (ObjectType::SchedContext, SCHED),
+            (ObjectType::AddressSpace, SPACE),
+        ] {
+            let dst = w.name(index);
+            w.k.retype(untyped, kind, 0, &[dst]).unwrap();
+        }
+        w.t1 = w.object(T1);
+        w.t2 = w.object(T2);
+        w.sched = w.object(SCHED);
+        let (t1, sched, space) = (w.name(T1), w.name(SCHED), w.name(SPACE));
+        w.k.set_space(t1, space).unwrap();
+        w.k.bind_sched(t1, sched).unwrap();
+        w.k.configure_sched(w.name(control), sched, true).unwrap();
+        w.k.resume(t1).unwrap();
+        assert_eq!(w.k.can_run(w.t1), Ok(true));
+        w
+    }
+
+    #[test]
+    fn a_thread_and_its_sched_context_are_believed_only_if_both_say_so() {
+        let mut w = world();
+        let (t1, t2, sched) = (w.t1, w.t2, w.sched);
+        assert_eq!(t1.sched(&w.k.mem, KEYS), Ok(Some(sched)));
+        assert_eq!(sched.sched(&w.k.mem, KEYS), Ok(Some(t1)));
+        assert_eq!(t2.sched(&w.k.mem, KEYS), Ok(None));
+        // One end rewritten: neither end is followed.
+        sched.set_sched(&mut w.k.mem, Some(t2)).unwrap();
+        assert_eq!(t1.sched(&w.k.mem, KEYS), Err(Fault::Corrupt(t1.at())));
+        assert_eq!(sched.sched(&w.k.mem, KEYS), Err(Fault::Corrupt(sched.at())));
+        assert_eq!(w.k.can_run(t1), Err(Fault::Corrupt(t1.at())));
+        // Whether it was resumed is a word that is 0 or 1.
+        let started = t1.body(&w.k.mem).unwrap().word(thread::STARTED).unwrap();
+        assert_eq!(w.k.mem.load(started), Ok(1));
+        w.k.mem.store(started, 2).unwrap();
+        assert_eq!(t1.is_started(&w.k.mem), Err(Fault::Corrupt(t1.at())));
+        w.k.mem.store(started, 1).unwrap();
+        // The time is the SchedContext's own, and stays through that.
+        sched.set_sched(&mut w.k.mem, Some(t1)).unwrap();
+        assert_eq!(sched.has_time(&w.k.mem), Ok(true));
+        assert_eq!(w.k.can_run(t1), Ok(true));
+    }
+
+    #[test]
+    fn a_revoke_and_its_thread_are_believed_only_if_both_say_so() {
+        let mut w = world();
+        let (t1, t2) = (w.t1, w.t2);
+        let target = w.name(SCHED);
+        for index in [8, 9] {
+            let dst = w.name(index);
+            w.k.copy(target, dst, Rights::ALL).unwrap();
+        }
+        assert_eq!(w.k.revoke_as(t1, target, 1), Ok(Progress::Preempted));
+        let at = w.k.slot(target).unwrap();
+        assert_eq!(t1.revoking(&w.k.mem, KEYS), Ok(Some(at)));
+        assert_eq!(at.revoker(&w.k.mem, KEYS), Ok(Some(t1)));
+        // The slot names another thread: the first is not believed to
+        // have this revoke, and ending the revoke finds the lie.
+        at.set_revoker(&mut w.k.mem, Some(t2)).unwrap();
+        assert_eq!(t1.revoking(&w.k.mem, KEYS), Err(Fault::Corrupt(t1.at())));
+        assert_eq!(w.k.end_revoke(at), Err(Fault::Corrupt(at.at())));
+        // Nothing was changed by the attempt. The thread's end cleared
+        // alone is found the same way.
+        at.set_revoker(&mut w.k.mem, Some(t1)).unwrap();
+        assert_eq!(t1.revoking(&w.k.mem, KEYS), Ok(Some(at)));
+        t1.set_revoking_slot(&mut w.k.mem, None).unwrap();
+        assert_eq!(w.k.end_revoke(at), Err(Fault::Corrupt(at.at())));
+        // Put right, the revoke ends at both ends.
+        t1.set_revoking_slot(&mut w.k.mem, Some(at)).unwrap();
+        assert_eq!(w.k.end_revoke(at), Ok(()));
+        assert_eq!(t1.revoking(&w.k.mem, KEYS), Ok(None));
+        assert_eq!(at.revoker(&w.k.mem, KEYS), Ok(None));
+    }
+
+    #[test]
+    fn a_slot_is_a_threads_own_only_where_that_threads_slots_are() {
+        let mut w = world();
+        let t1 = w.t1;
+        let own = SlotAt::in_thread(&w.k.mem, t1, thread::SPACE).unwrap();
+        assert_eq!(own.holder(&w.k.mem, KEYS), Ok(Some(t1)));
+        assert_eq!(w.k.thread_space(t1), Ok(Some(w.object(SPACE))));
+        // A slot of a CNode that claims to be the thread's is not
+        // believed: emptying it must not end anything of the thread's.
+        let elsewhere = w.k.slot(w.name(SPACE)).unwrap();
+        assert_eq!(elsewhere.holder(&w.k.mem, KEYS), Ok(None));
+        elsewhere.set_holder(&mut w.k.mem, Some(t1)).unwrap();
+        assert_eq!(
+            elsewhere.holder(&w.k.mem, KEYS),
+            Err(Fault::Corrupt(elsewhere.at()))
+        );
+        // The slots a thread has are three, and the first is the
+        // kernel's own.
+        assert_eq!(t1.slots(&w.k.mem), Ok(thread::SLOTS));
+        assert_eq!(SlotAt::in_cnode(&w.k.mem, t1, 0), Ok(None));
+        assert_eq!(SlotAt::in_cnode(&w.k.mem, t1, thread::SLOTS), Ok(None));
+        assert_eq!(w.k.park_slot(t1).map(SlotAt::at), t1.body(&w.k.mem));
+    }
+}

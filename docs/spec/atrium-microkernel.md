@@ -305,7 +305,13 @@ normative statement of them; the kernel is checked against it
     as long as the thread, and removing the copy is the destruction of a CNode,
     which takes steps (zombies, below). So three things are done in steps and paid by
     whoever began them: `SetRoot` over such a root returns `Preempted` until the
-    old CNode is gone, the thread having no root meanwhile; a revoke from above
+    old CNode is gone, the thread having no root meanwhile, and `Preempted` once
+    more from the call that removes the last of it: the call made again finds
+    the thread's slot empty and sets the new root in one step, after checking
+    everything that could refuse it. So a `SetRoot` that is refused has changed
+    nothing, and the kernel never has to undo a destruction, which it could not
+    (finding C-K3-1, found when the rule was written as kernel code: the model
+    had tried the whole call on a copy of its state); a revoke from above
     leaves the zombie in the thread's slot and finishes it like any other; and
     **a thread that loses its last capability while it holds such a root is
     destroyed in steps, like a CNode**: in the first step it stops being a
@@ -318,7 +324,8 @@ normative statement of them; the kernel is checked against it
     hold the last capability to each other; nobody can name either then, and
     both go when the memory they were made from is revoked, which is how memory
     is reclaimed in any case. A thread that gives up a root CNode holding the
-    last capability to itself is destroyed with it. **A destruction its caller
+    last capability to itself is destroyed with it, and the call made again
+    finds no thread. **A destruction its caller
     left unfinished** (the caller died, or lost its root, part way) is finished
     only by a revoke from above. A cell can strand memory of its own this way;
     it is the cell's memory, and the memory manager gets it back by revoking,
@@ -402,8 +409,10 @@ Limits, stated so nobody assumes otherwise:
   thread that holds the last capability to its root), it does not take that
   destruction in. It moves the zombie, in one step, to the object's own
   **park slot**: a slot nobody can name, the first slot of a CNode (so a CNode
-  of 2^n slots has 2^n - 1 usable ones, and index 0 names no slot) or a slot
-  in the header of an endpoint or a thread. The zombie keeps its place in the
+  of 2^n slots has 2^n - 1 usable ones, and index 0 names no slot), the first
+  slot of a thread (whose memory begins with three slots: this one, the one
+  for its address space and the one for its root CNode; no name reaches any of
+  them), or a slot kept for it in an endpoint. The zombie keeps its place in the
   derivation tree, so a revoke of the memory the object was made from, or of
   anything above it, finds it and finishes it, at its own cost. Nothing else
   can. The same holds for an untyped capability with the owner's right found
@@ -818,7 +827,7 @@ Every blocking trap takes a timeout.
 | IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
 | SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
-| Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability; there is no separate debug right), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed) |
+| Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability; there is no separate debug right), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root) |
 | SchedContext | `Consumed`, `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
 | DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach`, `MapTable` |

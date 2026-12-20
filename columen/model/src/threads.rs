@@ -140,11 +140,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// ends with `Cancelled`: what it named, it named from the old root
     /// (C47-1).
     ///
-    /// The earlier root may have been the last capability to its CNode.
-    /// Then the CNode is destroyed, a unit of `budget` a step, and
-    /// `Preempted` means the call is to be made again; the thread has
-    /// no root until it succeeds. If that CNode held the last
-    /// capability to the thread, the thread is destroyed with it.
+    /// The earlier root may have been the last capability to its CNode,
+    /// or be what is left of one being destroyed. Then this call only
+    /// destroys that CNode, a unit of `budget` a step, and answers
+    /// `Preempted` also when the last step is done: the call made again
+    /// finds the slot empty and sets the root. So a call that is
+    /// refused has changed nothing, and no call has to undo a
+    /// destruction (the kernel cannot). The thread has no root until
+    /// then. If that CNode held the last capability to the thread, the
+    /// thread is destroyed with it, and the call made again finds no
+    /// thread.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
@@ -163,24 +168,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::NoRights);
         }
         let own = Self::root_slot(tcap.obj);
+        if self.root_stays(tcap.obj)? {
+            self.cancel_wait(tcap.obj, Error::Cancelled)?;
+            let mut b = Budget::new(budget);
+            return match self.remove_slot(own, &mut b) {
+                Ok(()) | Err(Halt::Preempted) => Ok(Progress::Preempted),
+                Err(Halt::Fault(e)) => Err(e),
+            };
+        }
         // Tried on a copy, so that a refusal leaves the earlier choice.
         let mut next = self.clone();
         next.cancel_wait(tcap.obj, Error::Cancelled)?;
-        let mut b = Budget::new(budget);
-        match next.remove_slot(own, &mut b) {
-            Ok(()) => {}
-            Err(Halt::Preempted) => {
-                *self = next;
-                return Ok(Progress::Preempted);
-            }
-            Err(Halt::Fault(e)) => return Err(e),
-        }
-        // The CNode just destroyed may have held the last capability to
-        // this very thread (only the thread itself could then name it):
-        // the thread went with it, and there is nothing left to set.
-        if next.written(thread, Kind::Thread).map(|c| c.obj) != Ok(tcap.obj) {
-            *self = next;
-            return Ok(Progress::Done);
+        if next.slot(own)?.cap.is_some() {
+            next.clear_leaf(own)?;
         }
         let mask = Rights::READ.union(Rights::WRITE);
         next.derive_into(cnode, own, mask, None, None, None)?;
@@ -385,6 +385,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !self.can_run(caller) || self.thread_space(caller).is_none() {
             return Err(Error::NotConfigured);
         }
+        self.validate(slot)?;
         let held = |s: &Self| s.slot_refs().filter(|(_, x)| x.cap.is_some()).count();
         let (caps, begun) = (held(self), self.slot(slot)?.revoking);
         let progress = self.revoke(slot, budget)?;

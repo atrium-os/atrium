@@ -1989,3 +1989,101 @@ in the kernel yet, so three refusals written in `Map` and `Seal` are not reached
 a device frame in a DMA domain, executable, or sealed. They are a step of their
 own before the hardware layer, with the uncached entry type, which only they
 use.
+
+Review of the second half (d269149): no High; C-K2c-1 closed. The reviewer read
+the device table entry against AMD's IOMMU specification and found the same
+fields (present bit 0, next level bits 9 to 11, read bit 61, write bit 62; a
+next level of 0 in a level-2 entry is a 2 MiB page). It stays in the
+trusted-base ledger until something reads the tables. Taken from the review:
+
+- **C-K2c2-1 (Medium, for the architecture layer's gate list).** The firmware's
+  IVRS table can name exclusion ranges, which let a flagged device bypass
+  translation: the kernel never programs one. Where the table names unity-mapped
+  ranges, `Map` refuses a device address that overlaps one unless that domain was
+  given the identity map. ATS is off in every device table entry (C11-4). A next
+  level of 7 is never written and is `Corrupt` when read.
+- **Order changed.** Device memory is built after K3 and before K4, not before
+  the hardware layer: a frame capability without a header changes what a
+  capability check reads (slot kind against header kind, the check word, lookup
+  by birth stamp, the hold count on the untyped object), and K4 moves
+  capabilities and K5 holds frames in records, so both would be built twice.
+
+### Step K3: threads
+
+`core/src/threads.rs`, with changes in `kernel.rs`, `handle.rs`, `object.rs`
+and `layout.rs`. Built against the model's `threads.rs` and run beside it.
+
+What is where:
+
+- **A thread's memory begins with three slots**, laid out as a CNode's first
+  three: the kernel's own (where what is left of a thread is set aside), the
+  slot of its address space and the slot of its root CNode. So the code that
+  destroys a CNode in steps destroys a thread, with a limit of two slots, and
+  the model's index n is the kernel's n + 1 for a thread as for a CNode. No
+  name a call gives reaches them: a name is looked up only in a CNode. After
+  the slots: the thread's SchedContext, the slot of its revoke, and whether it
+  was resumed. A SchedContext keeps its thread and its time in its header.
+- **`SetSpace` and `SetRoot`** put a child copy (read and write, never the
+  owner's right) into the thread's slot through the same code as `Copy`.
+  Such a slot names its thread, in the word a frame capability uses for its
+  mapping; whoever empties it, or turns it into a zombie, ends the thread's
+  revoke in the same step.
+- **Three links with two ends**, each checked at both ends when followed
+  (the lesson of C-K2c-1): a thread and its SchedContext, a thread and the
+  slot of its revoke, a thread's slot and its thread. A slot names its
+  revoker in the word that, in an empty first slot, names a husk; a zombie
+  has no revoke, so the two never meet.
+- **The SchedControl** is the third control object made at boot, its
+  capability three slots before the last of the root CNode. `Retype` makes
+  threads (2 KiB) and SchedContexts (128 bytes), empty of time.
+- **`Revoke` as a thread's call** (`revoke_as`): the caller is given by the
+  kernel as a header and looked up again by its birth stamp afterwards, since
+  the revoke may have destroyed it. "Did this call remove anything" is a
+  count of slots emptied, kept outside the kernel's memory.
+
+Findings of this step, all mine:
+
+- **C-K3-1 (Medium, model and spec; fixed).** The model's `SetRoot` tried
+  the whole call on a copy of its state: destroy the earlier root CNode, then
+  make the copy, and on a refusal of the copy throw everything away. A kernel
+  cannot undo a destruction. Now a `SetRoot` that finds an earlier root
+  which takes steps only destroys it and answers `Preempted`, also from the
+  call that finishes; the call made again finds the slot empty and sets the
+  root after checking everything first. The one-step replacement (the earlier
+  root is not the last capability) checks first too, with one subtlety:
+  emptying the slot gives up the thread's own revoke, which may be the very
+  thing that would refuse the copy, so the check discounts it
+  (`blocked_but`). Spec §3.3 and the method table changed; two model tests
+  rewritten.
+- **C-K3-2 (Low, model; fixed).** `revoke_as` answered `Internal` for a slot
+  index outside every CNode, before `Revoke`'s own check. Now `InvalidSlot`.
+  Found by the first random run.
+- **C-K3-3 (Low, kernel; fixed).** Ending a revoke cleared the slot's mark
+  before it checked the thread's end of the link, so a link found wrong left
+  the slot half changed. The check is first now. Found by the unit test
+  written for the check.
+
+Checks. A fifth kind of world in the lockstep run (the SchedControl, two
+CNodes, two threads, two SchedContexts, an address space and a CNode to be a
+root): 500 worlds, 100,000 calls. Seen: 12,800 states with a thread that can
+run in a space, 440 with a thread's revoke under way, 4,900 with a thread
+holding the last capability to its root, 1,900 with a thread being destroyed
+in steps, 190 with a thread as or with a husk, 1,300 with something set
+aside; `NotConfigured`, `AlreadyMapped`, `NotMapped` and `RevokeInProgress`
+all answered. Six written-out sequences (a thread and its root that hold each
+other, from the same memory and from different memory; `SetRoot` over a last
+root; who owns a revoke and when it is given up; the depth limit; a root
+destroyed under a thread with a revoke) and three unit tests of the links.
+
+Planted faults (`/tmp/k1m/thr.py`, 53): 48 found at first; three more after
+tests were added for them (the depth check in `SetSpace`, the end of a revoke
+when a root becomes a zombie, which 100,000 random calls never reached, and
+the resumed word holding neither 0 nor 1); two are equivalent (a zombie CNode
+in a thread's root slot always has one capability; a thread being destroyed
+has already lost its SchedContext, so the test for "dying" in `can_run`
+changes nothing).
+
+**Not built here, moved to later steps:** waiting and what ends a wait (K4);
+which core runs a thread, and with it the rules that a thread with no top
+table is not dispatched and where the trap page may be (K5); device memory
+is the next step (K3d).

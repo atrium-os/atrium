@@ -147,6 +147,10 @@ pub(crate) mod header {
     pub(crate) const EXECUTORS_WORD: u64 = KIND_B;
     pub(crate) const EXECUTORS: Field = Field::new(0, 32);
 
+    /// SchedContext: the header of the thread it is bound to, and
+    /// whether the SchedControl has put time in it.
+    pub(crate) const BOUND_THREAD: u64 = KIND_A;
+    pub(crate) const HAS_TIME: Field = flag(52);
     pub(crate) const CHECK: u64 = 7;
 
     const _: () = assert!(ADDRESS.end() <= 52 && KIND.end() == 64 && SEALED.end() <= 64);
@@ -220,9 +224,18 @@ pub(crate) mod slot {
     /// allowed it; in that capability's slot, the frame capability's.
     /// Both ends exist for as long as either names the other.
     pub(crate) const PEER: u64 = 13;
-    /// A CNode's own slot (index 0) only, and only while it is empty:
-    /// the member that holds the zombie of this CNode's destruction.
+    /// One of a thread's own two slots (they hold a capability to an
+    /// address space or to a CNode, which have no mapping to record):
+    /// the header of the thread. Zero in every slot of a CNode.
+    pub(crate) const HELD_BY: u64 = KIND_A;
+    /// The kernel's own slot (index 0) of a CNode or a thread only,
+    /// and only while it is empty: the member that holds the zombie of
+    /// this object's destruction.
     pub(crate) const HUSK: u64 = 14;
+    /// In an occupied slot the same word names the thread whose
+    /// revoke is in progress here, if it is a thread's: that thread's
+    /// header. A zombie has no revoke, so the two uses never meet.
+    pub(crate) const REVOKER: u64 = HUSK;
     /// Word 15: the self-check.
     pub(crate) const CHECK: u64 = 15;
 
@@ -230,6 +243,27 @@ pub(crate) mod slot {
     const _: () = assert!(CHECK < super::SLOT_WORDS && KIND_A + 4 <= 13);
     const _: () = assert!(MAP_SPACE_BORN < 13 && MAP_INDEX.end() == 64 && MAP_ACCESS.end() <= 55);
     const _: () = assert!(MAP_SPACE_BORN < PEER && PEER < HUSK && GRANT_TICKET.end() <= 64);
+}
+
+/// A thread's body: the kernel's own slot, the slot of its address
+/// space and the slot of its root CNode, as the first three slots of a
+/// CNode would lie; then the words below. The rest is for the saved
+/// registers, which come with the hardware layer.
+pub(crate) mod thread {
+    use super::SLOT_WORDS;
+    /// The slots a thread has, the kernel's own included.
+    pub(crate) const SLOTS: u32 = 3;
+    /// The index of the slot that holds its address space.
+    pub(crate) const SPACE: u32 = 1;
+    /// The index of the slot that holds its root CNode.
+    pub(crate) const ROOT: u32 = 2;
+    /// The header of its SchedContext.
+    pub(crate) const SCHED: u64 = 48;
+    /// The slot of its revoke in progress.
+    pub(crate) const REVOKING: u64 = 49;
+    /// Whether it has been resumed and not suspended since.
+    pub(crate) const STARTED: u64 = 50;
+    const _: () = assert!(SCHED == 3 * SLOT_WORDS && REVOKING < STARTED);
 }
 
 #[cfg(test)]

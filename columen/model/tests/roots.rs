@@ -498,18 +498,14 @@ fn replacing_a_root_that_was_the_last_capability_takes_steps() {
         assert!(w.s.is_quiescent());
         assert!(w.s.can_run(w.a));
     }
-    // A first root costs nothing, and a root that is not the last
-    // capability costs one step.
+    // A first root, and a root that is not the last capability, are
+    // set in the one call: nothing is destroyed, so nothing is paid.
     let mut w = world();
     assert_eq!(
         w.s.set_root(root(A), S::ROOT_CNODE_SLOT, 0),
-        Ok(Progress::Preempted)
-    );
-    assert_eq!(w.s.thread_root(w.a), Some(w.x));
-    assert_eq!(
-        w.s.set_root(root(A), S::ROOT_CNODE_SLOT, 1),
         Ok(Progress::Done)
     );
+    assert_eq!(w.s.thread_root(w.a), Some(S::ROOT_CNODE));
     w.s.check().unwrap();
 }
 
@@ -528,11 +524,18 @@ fn a_thread_whose_last_capability_is_in_the_root_it_gives_up_goes_with_it() {
     };
     let mut w = start();
     let me = slot(w.x, SPARE);
+    // The call that destroys the earlier root says `Preempted` even
+    // when it finished: the call made again would set the new root,
+    // and here finds no thread to set it for.
     assert_eq!(
         w.s.set_root(me, S::ROOT_CNODE_SLOT, BIG),
-        Ok(Progress::Done)
+        Ok(Progress::Preempted)
     );
     w.s.check().unwrap();
+    assert_eq!(
+        w.s.set_root(me, S::ROOT_CNODE_SLOT, BIG),
+        Err(Error::InvalidSlot)
+    );
     // The CNode is gone. What is left of the thread, which was made
     // from other memory, is set aside: no thread any more, and nothing
     // names it until that memory is taken back.

@@ -58,6 +58,14 @@ pub struct ObjView {
     pub dma_writers: u32,
     /// See `cpu_writers`.
     pub executors: u32,
+    /// Thread: its SchedContext. SchedContext: its thread.
+    pub sched: Option<ObjId>,
+    /// Thread: resumed and not suspended since.
+    pub started: bool,
+    /// SchedContext: it has time in it.
+    pub budget: bool,
+    /// Thread: the slot of its revoke in progress.
+    pub revoking: Option<SlotRef>,
 }
 
 /// What the model records of one capability slot.
@@ -94,6 +102,8 @@ pub struct SlotView {
     pub mapping_born: Option<(u64, u64)>,
     /// For a ticket or bound grant: the frame capability it runs.
     pub runs: Option<SlotRef>,
+    /// The thread whose revoke is in progress here.
+    pub revoker: Option<ObjId>,
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -131,6 +141,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             cpu_writers: o.cpu_writers,
             dma_writers: o.dma_writers,
             executors: o.executors,
+            sched: o.sched.map(|(other, _)| other),
+            started: o.started,
+            budget: o.budget,
+            revoking: o.revoking,
         })
     }
 
@@ -156,6 +170,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             mapping: s.mapping,
             mapping_born: s.mapping.map(|m| (m.space_born, m.table_born)),
             runs: s.runs,
+            revoker: s.revoker.map(|(thread, _)| thread),
         })
     }
 

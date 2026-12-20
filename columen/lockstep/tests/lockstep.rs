@@ -51,7 +51,8 @@ const UNTYPED_HEADER: u64 = ROOT_HEADER + HEADER_BYTES;
 /// The two control objects of a world that has them: a header each.
 const GRANT_HEADER: u64 = UNTYPED_HEADER + HEADER_BYTES;
 const IOMMU_HEADER: u64 = GRANT_HEADER + HEADER_BYTES;
-const WORDS: usize = ((IOMMU_HEADER + HEADER_BYTES - BASE) / 8) as usize;
+const SCHED_HEADER: u64 = IOMMU_HEADER + HEADER_BYTES;
+const WORDS: usize = ((SCHED_HEADER + HEADER_BYTES - BASE) / 8) as usize;
 
 type S = State<OBJS, CN>;
 type Memory = ArrayMem<WORDS>;
@@ -95,6 +96,21 @@ enum Op {
     MakeDomain(SlotRef, SlotRef, SlotRef),
     Unmap(SlotRef),
     Seal(SlotRef),
+    /// The thread runs in the space.
+    SetSpace(SlotRef, SlotRef),
+    /// The thread's slot addresses start at the CNode.
+    SetRoot(SlotRef, SlotRef, u32),
+    /// The thread and the SchedContext.
+    BindSched(SlotRef, SlotRef),
+    UnbindSched(SlotRef),
+    /// By the control capability, time into the SchedContext or out.
+    Configure(SlotRef, SlotRef, bool),
+    Resume(SlotRef),
+    Suspend(SlotRef),
+    /// Not a call: the kernel stops a thread that has no address space.
+    Fault(ObjId),
+    /// A revoke as the call of this thread.
+    RevokeAs(ObjId, SlotRef, u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -136,6 +152,15 @@ fn addr(a: A) -> columen_abi::SlotAddr {
 
 #[derive(Default, Debug)]
 struct Seen {
+    /// SchedContexts bound, threads that can run in a space, threads
+    /// with a revoke, threads being destroyed, threads that are or
+    /// have a husk, threads holding the last capability to their root.
+    sched_bound: u64,
+    threads_ready: u64,
+    thread_revokes: u64,
+    thread_zombies: u64,
+    thread_husks: u64,
+    sole_roots: u64,
     done: u64,
     preempted: u64,
     refused: HashMap<&'static str, u64>,
@@ -216,6 +241,8 @@ struct World {
     form_of: HashMap<u16, (bool, u8)>,
     /// Whether boot made the control objects.
     full: bool,
+    /// Whether boot made the SchedControl too.
+    sched: bool,
 }
 
 fn rights(r: Rights) -> columen_abi::Rights {
@@ -236,6 +263,9 @@ fn kind_of(k: Kind) -> ObjectType {
         Kind::ExecGrant => ObjectType::ExecGrant,
         Kind::IommuControl => ObjectType::IommuControl,
         Kind::DmaDomain => ObjectType::DmaDomain,
+        Kind::Thread => ObjectType::Thread,
+        Kind::SchedContext => ObjectType::SchedContext,
+        Kind::SchedControl => ObjectType::SchedControl,
         other => panic!("kind {other:?} is not built in the kernel yet"),
     }
 }
@@ -318,8 +348,20 @@ impl World {
         World::boot_as(BIG_BITS, true)
     }
 
+    /// A world of the larger size with the control objects and the
+    /// SchedControl.
+    fn boot_sched() -> World {
+        World::boot_all(BIG_BITS, true, true)
+    }
+
     fn boot_as(untyped_bits: u8, full: bool) -> World {
-        let model = if full {
+        World::boot_all(untyped_bits, full, false)
+    }
+
+    fn boot_all(untyped_bits: u8, full: bool, sched: bool) -> World {
+        let model = if sched {
+            S::boot_with_sched_sized(untyped_bits, CNODE_BITS).unwrap()
+        } else if full {
             S::boot_full_sized(untyped_bits, CNODE_BITS).unwrap()
         } else {
             S::boot_sized(untyped_bits, CNODE_BITS).unwrap()
@@ -338,8 +380,10 @@ impl World {
                     Phys::new(IOMMU_HEADER).unwrap(),
                 ]
             }),
+            sched_control: sched.then(|| Phys::new(SCHED_HEADER).unwrap()),
         };
         let (grant_index, iommu_index) = (boot.exec_grant_index(), boot.iommu_control_index());
+        let sched_index = boot.sched_control_index();
         let (kernel, root) = K::boot(mem, KEYS, boot).unwrap();
         let root_slot = kernel
             .slot(SlotName {
@@ -366,14 +410,20 @@ impl World {
             index_of: HashMap::new(),
             form_of: HashMap::new(),
             full,
+            sched,
         };
         if full {
             // The control capabilities are where the model has them:
-            // the last slot and the one before.
-            for (slot, index) in [
+            // the last slot and the one before, and the SchedControl
+            // three before the last.
+            let mut controls = vec![
                 (S::exec_grant_slot(), grant_index),
                 (S::iommu_control_slot(), iommu_index),
-            ] {
+            ];
+            if sched {
+                controls.push((S::sched_control_slot(), sched_index));
+            }
+            for (slot, index) in controls {
                 assert_eq!(u32::from(slot.index) + 1, index);
                 let at = w.slot_at(slot);
                 let object = w.kernel.cap(at).unwrap().unwrap().object;
@@ -534,6 +584,9 @@ impl World {
     }
 
     fn apply(&mut self, op: &Op) -> Answer {
+        if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
+            eprintln!("{op:?}");
+        }
         let model_before = self.model.clone();
         let kernel_before = self.kernel.clone();
         let running_before = self.running();
@@ -835,6 +888,62 @@ impl World {
                     ),
                 }
             }
+            Op::SetSpace(t, sp) => (
+                from_model(self.model.set_space(*t, *sp), |()| true),
+                from_kernel(self.kernel.set_space(self.name(*t), self.name(*sp)), |()| {
+                    true
+                }),
+            ),
+            Op::SetRoot(t, c, budget) => (
+                from_model(self.model.set_root(*t, *c, *budget), |p| {
+                    p == Progress::Done
+                }),
+                from_kernel(
+                    self.kernel.set_root(self.name(*t), self.name(*c), *budget),
+                    |p| p == columen_core::Progress::Done,
+                ),
+            ),
+            Op::BindSched(t, sc) => (
+                from_model(self.model.bind_sched(*t, *sc), |()| true),
+                from_kernel(
+                    self.kernel.bind_sched(self.name(*t), self.name(*sc)),
+                    |()| true,
+                ),
+            ),
+            Op::UnbindSched(sc) => (
+                from_model(self.model.unbind_sched(*sc), |()| true),
+                from_kernel(self.kernel.unbind_sched(self.name(*sc)), |()| true),
+            ),
+            Op::Configure(control, sc, time) => (
+                from_model(self.model.configure_sched(*control, *sc, *time), |()| true),
+                from_kernel(
+                    self.kernel
+                        .configure_sched(self.name(*control), self.name(*sc), *time),
+                    |()| true,
+                ),
+            ),
+            Op::Resume(t) => (
+                from_model(self.model.resume(*t), |()| true),
+                from_kernel(self.kernel.resume(self.name(*t)), |()| true),
+            ),
+            Op::Suspend(t) => (
+                from_model(self.model.suspend(*t), |()| true),
+                from_kernel(self.kernel.suspend(self.name(*t)), |()| true),
+            ),
+            Op::Fault(t) => (
+                from_model(self.model.fault(*t), |()| true),
+                from_kernel(self.kernel.fault(self.headers[&t.0]), |()| true),
+            ),
+            Op::RevokeAs(t, s, budget) => (
+                from_model(self.model.revoke_as(*t, *s, *budget), |p| {
+                    p == Progress::Done
+                }),
+                from_kernel(
+                    self.kernel
+                        .revoke_as(self.headers[&t.0], self.name(*s), *budget),
+                    |p| p == columen_core::Progress::Done,
+                ),
+            ),
         };
         if let Op::At(_, at) = op {
             let through = format!("{at:?}").contains("via: Some");
@@ -889,7 +998,7 @@ impl World {
                 println!("object {id}: {o:?}");
             }
         }
-        for cnode in self.cnodes() {
+        for cnode in self.cnodes().into_iter().chain(self.threads()) {
             for index in (0..CN as u16).chain([S::PARK_INDEX]) {
                 let s = self.model.slot_view(SlotRef { cnode, index }).unwrap();
                 if s.cap.is_some() {
@@ -947,7 +1056,10 @@ impl World {
                 "two objects, one header: {ctx}"
             );
             assert_eq!(h.kind(mem).unwrap(), kind_of(kind), "{ctx}");
-            if matches!(kind, Kind::ExecGrant | Kind::IommuControl) {
+            if matches!(
+                kind,
+                Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl
+            ) {
                 // A control object is its header and nothing else; the
                 // model gives it a size only to have one.
                 assert_eq!(h.body(mem).unwrap(), h.at(), "{ctx}");
@@ -1010,8 +1122,9 @@ impl World {
                         self.seen.capless_memory += 1;
                     }
                 }
-                Kind::CNode => {
-                    assert_eq!(h.slots(mem).unwrap() as usize, CN + 1, "{ctx}");
+                Kind::CNode | Kind::Thread => {
+                    let slots = if kind == Kind::CNode { CN + 1 } else { 3 };
+                    assert_eq!(h.slots(mem).unwrap() as usize, slots, "{ctx}");
                     assert_eq!(h.scan(mem).unwrap(), u32::from(o.scan), "scan: {ctx}");
                     assert_eq!(
                         h.zombie_slot(mem, KEYS).unwrap(),
@@ -1027,7 +1140,16 @@ impl World {
                         "next: {ctx}"
                     );
                     assert_eq!(h.husk(mem, KEYS).unwrap(), object(o.husk), "husk: {ctx}");
-                    self.compare_slots(ObjId(id), h, &ctx);
+                    self.compare_slots(ObjId(id), h, kind, &ctx);
+                    if kind == Kind::Thread {
+                        let [ready, revokes, zombie, husk, sole] =
+                            self.compare_thread(ObjId(id), h, &ctx);
+                        self.seen.threads_ready += ready;
+                        self.seen.thread_revokes += revokes;
+                        self.seen.thread_zombies += zombie;
+                        self.seen.thread_husks += husk;
+                        self.seen.sole_roots += sole;
+                    }
                     if o.dying {
                         self.seen.dying += 1;
                     }
@@ -1044,7 +1166,18 @@ impl World {
                         self.seen.set_aside += 1;
                     }
                 }
-                Kind::Frame | Kind::ExecGrant | Kind::IommuControl => {}
+                Kind::Frame | Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl => {}
+                Kind::SchedContext => {
+                    assert_eq!(
+                        h.sched(mem, KEYS).unwrap(),
+                        o.sched.map(|t| self.headers[&t.0]),
+                        "thread: {ctx}"
+                    );
+                    assert_eq!(h.has_time(mem).unwrap(), o.budget, "time: {ctx}");
+                    if o.sched.is_some() {
+                        self.seen.sched_bound += 1;
+                    }
+                }
                 Kind::AddressSpace | Kind::DmaDomain => {
                     assert_eq!(
                         h.top(mem, KEYS).unwrap(),
@@ -1165,9 +1298,50 @@ impl World {
         }
     }
 
-    fn compare_slots(&self, id: ObjId, h: Header, ctx: &str) {
+    /// What a thread is beyond its slots: both sides say the same of
+    /// its SchedContext, whether it was resumed, its revoke, and what
+    /// follows from them.
+    fn compare_thread(&self, id: ObjId, h: Header, ctx: &str) -> [u64; 5] {
         let mem = self.kernel.mem();
-        let indexes = (0..CN as u16).chain([S::PARK_INDEX]);
+        let o = self.model.obj_view(id).unwrap();
+        assert_eq!(
+            h.sched(mem, KEYS).unwrap(),
+            o.sched.map(|s| self.headers[&s.0]),
+            "sched context: {ctx}"
+        );
+        assert_eq!(h.is_started(mem).unwrap(), o.started, "started: {ctx}");
+        assert_eq!(
+            h.revoking(mem, KEYS).unwrap(),
+            o.revoking.map(|r| self.slot_at(r)),
+            "its revoke: {ctx}"
+        );
+        let runs = self.model.can_run(id);
+        assert_eq!(self.kernel.can_run(h).unwrap(), runs, "can run: {ctx}");
+        let space = self.model.thread_space(id);
+        assert_eq!(
+            self.kernel.thread_space(h).unwrap(),
+            space.map(|s| self.headers[&s.0]),
+            "space: {ctx}"
+        );
+        let root = self.model.thread_root(id);
+        assert_eq!(
+            self.kernel.thread_root(h).unwrap(),
+            root.map(|c| self.headers[&c.0]),
+            "root: {ctx}"
+        );
+        [
+            u64::from(runs && space.is_some()),
+            u64::from(o.revoking.is_some()),
+            u64::from(o.dying),
+            u64::from(o.husk.is_some() || o.parked),
+            u64::from(root.is_some_and(|c| self.model.obj_view(c).unwrap().caps == 1)),
+        ]
+    }
+
+    fn compare_slots(&self, id: ObjId, h: Header, kind: Kind, ctx: &str) {
+        let mem = self.kernel.mem();
+        let own = if kind == Kind::Thread { 2 } else { CN as u16 };
+        let indexes = (0..own).chain([S::PARK_INDEX]);
         for index in indexes {
             let r = SlotRef { cnode: id, index };
             let s = self.model.slot_view(r).unwrap();
@@ -1202,6 +1376,18 @@ impl World {
             assert_eq!(at.badge(mem).unwrap(), cap.badge, "badge: {ctx}");
             assert_eq!(at.born(mem).unwrap(), s.born, "born: {ctx}");
             assert_eq!(k.zombie, s.zombie, "zombie: {ctx}");
+            // A thread's own slot says whose it is, a CNode's slot and
+            // the kernel's own slot of either say nothing.
+            assert_eq!(
+                at.holder(mem, KEYS).unwrap(),
+                (kind == Kind::Thread && index != S::PARK_INDEX).then_some(h),
+                "holder: {ctx}"
+            );
+            assert_eq!(
+                at.revoker(mem, KEYS).unwrap(),
+                s.revoker.map(|t| self.headers[&t.0]),
+                "revoker: {ctx}"
+            );
             // The mapping made through it, field by field. The table
             // and the space are compared by address only while the
             // model still has the objects the record was written for.
@@ -1280,6 +1466,13 @@ impl World {
                 "next: {ctx}"
             );
         }
+    }
+
+    fn threads(&self) -> Vec<ObjId> {
+        (0..OBJS as u16)
+            .map(ObjId)
+            .filter(|id| self.model.obj_view(*id).unwrap().kind == Some(Kind::Thread))
+            .collect()
     }
 
     fn cnodes(&self) -> Vec<ObjId> {
@@ -1486,6 +1679,15 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::Endorse(..)
             | Op::Bind(..)
             | Op::MakeDomain(..)
+            | Op::SetSpace(..)
+            | Op::SetRoot(..)
+            | Op::BindSched(..)
+            | Op::UnbindSched(..)
+            | Op::Configure(..)
+            | Op::Resume(..)
+            | Op::Suspend(..)
+            | Op::Fault(..)
+            | Op::RevokeAs(..)
     );
     if by_slot_only || !rng.chance(40) {
         return op;
@@ -1528,7 +1730,16 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::Seal(..)
         | Op::Endorse(..)
         | Op::Bind(..)
-        | Op::MakeDomain(..) => unreachable!(),
+        | Op::MakeDomain(..)
+        | Op::SetSpace(..)
+        | Op::SetRoot(..)
+        | Op::BindSched(..)
+        | Op::UnbindSched(..)
+        | Op::Configure(..)
+        | Op::Resume(..)
+        | Op::Suspend(..)
+        | Op::Fault(..)
+        | Op::RevokeAs(..) => unreachable!(),
     };
     Op::At(root, at)
 }
@@ -1702,8 +1913,64 @@ fn table_op(w: &World, rng: &mut Rng) -> Op {
     }
 }
 
+/// A call about threads, for a world booted with the SchedControl.
+fn thread_op(w: &World, rng: &mut Rng) -> Op {
+    let thread = |rng: &mut Rng| slot_of(w, rng, Kind::Thread);
+    let sched = |rng: &mut Rng| slot_of(w, rng, Kind::SchedContext);
+    // A thread as the kernel names it: mostly one that can run.
+    let caller = |rng: &mut Rng| {
+        let threads = w.threads();
+        let ready: Vec<ObjId> = threads
+            .iter()
+            .copied()
+            .filter(|t| w.model.can_run(*t) && w.model.thread_space(*t).is_some())
+            .collect();
+        let any: Vec<ObjId> = w.headers.keys().copied().map(ObjId).collect();
+        match rng.below(10) {
+            0 => rng.pick(&any),
+            1..=2 => rng.pick(&threads),
+            _ => rng.pick(&ready).or(rng.pick(&threads)),
+        }
+        .unwrap_or(S::ROOT_CNODE)
+    };
+    match rng.below(100) {
+        0..=11 => {
+            let kind = [
+                Kind::Thread,
+                Kind::Thread,
+                Kind::SchedContext,
+                Kind::SchedContext,
+                Kind::AddressSpace,
+                Kind::CNode,
+            ][rng.below(6)];
+            Op::Retype {
+                untyped: untyped_slot(w, rng),
+                kind,
+                bits: 0,
+                dsts: vec![empty_slot(w, rng)],
+            }
+        }
+        12..=23 => Op::SetSpace(thread(rng), slot_of(w, rng, Kind::AddressSpace)),
+        24..=37 => Op::SetRoot(thread(rng), slot_of(w, rng, Kind::CNode), any_budget(rng)),
+        38..=47 => Op::BindSched(thread(rng), sched(rng)),
+        48..=51 => Op::UnbindSched(sched(rng)),
+        52..=63 => Op::Configure(
+            slot_of(w, rng, Kind::SchedControl),
+            sched(rng),
+            rng.chance(80),
+        ),
+        64..=75 => Op::Resume(thread(rng)),
+        76..=79 => Op::Suspend(thread(rng)),
+        80..=82 => Op::Fault(caller(rng)),
+        _ => Op::RevokeAs(caller(rng), full_slot(w, rng), any_budget(rng)),
+    }
+}
+
 fn plain_op(w: &World, rng: &mut Rng) -> Op {
-    if w.untyped_bits == BIG_BITS && rng.chance(75) {
+    if w.sched && rng.chance(55) {
+        return thread_op(w, rng);
+    }
+    if w.untyped_bits == BIG_BITS && rng.chance(if w.sched { 15 } else { 75 }) {
         return table_op(w, rng);
     }
     match rng.below(100) {
@@ -2779,4 +3046,406 @@ fn a_table_goes_in_only_at_a_free_user_address_that_starts_an_entry() {
         Ok(true)
     );
     assert_eq!(place(&w, third).unwrap().1.level, 2);
+}
+
+/// A world with the SchedControl and something of everything a thread
+/// needs. Returns it with the two CNodes made in the root CNode.
+fn thread_world() -> (Box<World>, ObjId, ObjId) {
+    let mut w = Box::new(World::boot_sched());
+    assert_eq!(
+        w.apply(&Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::CNode,
+            bits: 0,
+            dsts: vec![root(2), root(4)],
+        }),
+        Ok(true)
+    );
+    let cnode = |w: &World, at: SlotRef| w.model.slot_view(at).unwrap().cap.unwrap().obj;
+    let (a, b) = (cnode(&w, root(2)), cnode(&w, root(4)));
+    let in_a = |index| SlotRef { cnode: a, index };
+    for (kind, dsts) in [
+        (Kind::Thread, vec![in_a(0), in_a(1)]),
+        (Kind::SchedContext, vec![in_a(2), in_a(3)]),
+        (Kind::AddressSpace, vec![in_a(4)]),
+        (Kind::CNode, vec![in_a(5)]),
+    ] {
+        assert_eq!(
+            w.apply(&Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind,
+                bits: 0,
+                dsts,
+            }),
+            Ok(true)
+        );
+    }
+    (w, a, b)
+}
+
+/// Threads made, given a space, a root and time, started, stopped and
+/// destroyed, and revokes begun as a thread's call, by random calls
+/// mixed with all the others: after each one the kernel's memory says
+/// what the model says, the links between a thread, its SchedContext,
+/// its two slots and its revoke included.
+#[test]
+fn threads_come_and_go_alike_in_both() {
+    const PER_WORLD: u64 = 200;
+    let worlds = (steps() / 4) / PER_WORLD;
+    let mut total = Seen::default();
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let (mut w, _, _) = thread_world();
+        for _ in 0..PER_WORLD {
+            let live = |c: &ObjId| !w.model.obj_view(*c).unwrap().dying;
+            if !w.cnodes().iter().any(live) {
+                break;
+            }
+            let op = any_op(&w, &mut rng);
+            let _ = w.apply(&op);
+        }
+        let s = std::mem::take(&mut w.seen);
+        total.done += s.done;
+        total.preempted += s.preempted;
+        total.sched_bound += s.sched_bound;
+        total.threads_ready += s.threads_ready;
+        total.thread_revokes += s.thread_revokes;
+        total.thread_zombies += s.thread_zombies;
+        total.thread_husks += s.thread_husks;
+        total.sole_roots += s.sole_roots;
+        total.set_aside += s.set_aside;
+        for (name, n) in s.refused {
+            *total.refused.entry(name).or_default() += n;
+        }
+    }
+    println!("{total:?}");
+    for name in [
+        "WrongKind",
+        "NoRights",
+        "AlreadyMapped",
+        "NotMapped",
+        "NotConfigured",
+        "RevokeInProgress",
+        "BadArgument",
+    ] {
+        assert!(
+            total.refused.contains_key(name),
+            "never refused with {name}"
+        );
+    }
+    assert!(total.sched_bound > worlds, "few SchedContexts were bound");
+    assert!(total.threads_ready > worlds, "few threads could run");
+    assert!(total.thread_revokes > 0, "no thread ever had a revoke");
+    assert!(total.sole_roots > 0, "no thread ever kept its root alive");
+    assert!(total.thread_zombies > 0, "no thread was destroyed in steps");
+    assert!(total.thread_husks > 0, "no thread was ever a husk");
+}
+
+fn object(w: &World, at: SlotRef) -> ObjId {
+    w.model.slot_view(at).unwrap().cap.unwrap().obj
+}
+
+/// A thread whose own copy is the last capability to its root CNode,
+/// while that CNode holds the last capability to the thread: nothing
+/// names either. Whoever takes the memory back destroys both, a step
+/// at a time, the thread as a member of the CNode's destruction or the
+/// other way round, and each step leaves the kernel's memory saying
+/// what the model says.
+#[test]
+fn a_thread_and_its_root_cnode_that_hold_each_other_go_step_by_step() {
+    let (mut w, a, _) = thread_world();
+    let in_a = |index| SlotRef { cnode: a, index };
+    let (t, c) = (object(&w, in_a(0)), object(&w, in_a(5)));
+    assert_eq!(w.apply(&Op::SetRoot(in_a(0), in_a(5), 0)), Ok(true));
+    let inside = SlotRef { cnode: c, index: 0 };
+    assert_eq!(w.apply(&Op::Move(in_a(0), inside)), Ok(true));
+    assert_eq!(w.apply(&Op::Delete(in_a(5), 9)), Ok(true));
+    assert_eq!(w.model.thread_root(t), Some(c));
+    assert_eq!((w.model.caps_to(t), w.model.caps_to(c)), (1, 1));
+    let mut rounds = 0;
+    while w.apply(&Op::Revoke(S::BOOT_UNTYPED_SLOT, 1)) == Ok(false) {
+        rounds += 1;
+        assert!(rounds < 200);
+    }
+    assert!(w.model.obj_view(t).unwrap().kind.is_none());
+    assert!(w.model.obj_view(c).unwrap().kind.is_none());
+    assert!(w.seen.thread_zombies > 0, "the thread went in one step");
+    assert!(w.seen.thread_husks > 0, "the thread never held the zombie");
+}
+
+/// The same pair made from different memory. Taking back the CNode's
+/// memory destroys the CNode and sets what is left of the thread aside
+/// in the thread's own first slot, for whoever takes back the memory
+/// the thread was made from.
+#[test]
+fn a_thread_left_by_its_root_cnode_is_set_aside_in_its_own_slot() {
+    let (mut w, a, b) = thread_world();
+    let in_a = |index| SlotRef { cnode: a, index };
+    let in_b = |index| SlotRef { cnode: b, index };
+    let retype = |untyped, kind, bits, dst| Op::Retype {
+        untyped,
+        kind,
+        bits,
+        dsts: vec![dst],
+    };
+    assert_eq!(
+        w.apply(&retype(S::BOOT_UNTYPED_SLOT, Kind::Untyped, 11, in_a(6))),
+        Ok(true)
+    );
+    assert_eq!(w.apply(&retype(in_a(6), Kind::CNode, 0, in_b(0))), Ok(true));
+    let (t, c) = (object(&w, in_a(1)), object(&w, in_b(0)));
+    assert_eq!(w.apply(&Op::SetRoot(in_a(1), in_b(0), 0)), Ok(true));
+    let inside = SlotRef { cnode: c, index: 3 };
+    assert_eq!(w.apply(&Op::Move(in_a(1), inside)), Ok(true));
+    assert_eq!(w.apply(&Op::Delete(in_b(0), 9)), Ok(true));
+    let mut rounds = 0;
+    while w.apply(&Op::Revoke(in_a(6), 1)) == Ok(false) {
+        rounds += 1;
+        assert!(rounds < 200);
+    }
+    assert!(w.model.obj_view(c).unwrap().kind.is_none());
+    assert!(w.model.is_set_aside(t), "the thread was not set aside");
+    assert!(!w.model.can_run(t) && w.model.thread_root(t).is_none());
+    // Its zombie is in the first slot of its own body, and nowhere
+    // a name reaches.
+    let park = w.slot_at(SlotRef {
+        cnode: t,
+        index: S::PARK_INDEX,
+    });
+    assert_eq!(
+        park.at(),
+        w.headers[&t.0].body(w.kernel.mem()).unwrap(),
+        "where the zombie is"
+    );
+    assert!(w.kernel.cap(park).unwrap().unwrap().zombie);
+    while w.apply(&Op::Revoke(S::BOOT_UNTYPED_SLOT, 1)) == Ok(false) {
+        rounds += 1;
+        assert!(rounds < 400);
+    }
+    assert!(w.model.obj_view(t).unwrap().kind.is_none());
+}
+
+/// `SetRoot` over a root that is the last capability to its CNode
+/// destroys that CNode first and says `Preempted` until the call that
+/// finds the slot empty; a call refused in between changes nothing
+/// (`apply` checks that for every refusal).
+#[test]
+fn set_root_destroys_the_earlier_root_and_then_sets_the_next() {
+    let (mut w, a, _) = thread_world();
+    let in_a = |index| SlotRef { cnode: a, index };
+    let (t, c) = (object(&w, in_a(0)), object(&w, in_a(5)));
+    assert_eq!(w.apply(&Op::SetRoot(in_a(0), in_a(5), 0)), Ok(true));
+    for index in 0..3 {
+        let into = SlotRef { cnode: c, index };
+        assert_eq!(w.apply(&Op::Copy(in_a(4), into, Rights::ALL)), Ok(true));
+    }
+    // A root that other capabilities name is replaced in one call, and
+    // put back.
+    assert_eq!(w.apply(&Op::SetRoot(in_a(0), root(2), 0)), Ok(true));
+    assert_eq!(w.model.thread_root(t), Some(a));
+    assert_eq!(w.apply(&Op::SetRoot(in_a(0), in_a(5), 0)), Ok(true));
+    assert_eq!(w.apply(&Op::Delete(in_a(5), 9)), Ok(true));
+    assert_eq!(w.model.caps_to(c), 1);
+    // Nothing is paid for, so nothing is done.
+    assert_eq!(w.apply(&Op::SetRoot(in_a(0), root(2), 0)), Ok(false));
+    assert_eq!(w.model.thread_root(t), Some(c));
+    assert_eq!(w.apply(&Op::SetRoot(in_a(0), root(2), 1)), Ok(false));
+    assert_eq!(
+        w.model.thread_root(t),
+        None,
+        "a root that is being destroyed"
+    );
+    assert_eq!(w.apply(&Op::SetRoot(in_a(0), in_a(4), 1)), Err("WrongKind"));
+    assert_eq!(
+        w.apply(&Op::SetRoot(in_a(0), SlotRef { cnode: a, index: 6 }, 1)),
+        Err("EmptySlot")
+    );
+    let mut rounds = 0;
+    while w.apply(&Op::SetRoot(in_a(0), root(2), 1)) == Ok(false) {
+        rounds += 1;
+        assert!(rounds < 50);
+    }
+    assert!(rounds >= 3, "{rounds}");
+    assert!(w.model.obj_view(c).unwrap().kind.is_none());
+    assert_eq!(w.model.thread_root(t), Some(a));
+    // The address space the three copies named is as it was.
+    assert_eq!(w.model.caps_to(object(&w, in_a(4))), 1);
+}
+
+/// A revoke belongs to the thread that works on it, and ends when that
+/// thread can no longer be relied on to finish it: both ends of the
+/// link are written together in the kernel as in the model.
+#[test]
+fn a_revoke_is_a_threads_while_the_thread_can_finish_it() {
+    let (mut w, a, b) = thread_world();
+    let in_a = |index| SlotRef { cnode: a, index };
+    let in_b = |index| SlotRef { cnode: b, index };
+    let (t1, t2) = (object(&w, in_a(0)), object(&w, in_a(1)));
+    let control = S::sched_control_slot();
+    // No thread that cannot run in a space makes a call.
+    assert_eq!(w.apply(&Op::RevokeAs(t1, in_a(5), 1)), Err("NotConfigured"));
+    for (thread, sched) in [(in_a(0), in_a(2)), (in_a(1), in_a(3))] {
+        assert_eq!(w.apply(&Op::SetSpace(thread, in_a(4))), Ok(true));
+        assert_eq!(w.apply(&Op::BindSched(thread, sched)), Ok(true));
+        assert_eq!(w.apply(&Op::BindSched(thread, sched)), Err("AlreadyMapped"));
+        assert_eq!(w.apply(&Op::Resume(thread)), Ok(true));
+        assert!(!w.model.can_run(object(&w, thread)), "it has no time yet");
+        assert_eq!(w.apply(&Op::Configure(control, sched, true)), Ok(true));
+        assert!(w.model.can_run(object(&w, thread)));
+    }
+    // Five capabilities below the one to be revoked.
+    assert_eq!(w.apply(&Op::Copy(in_a(5), in_a(6), Rights::ALL)), Ok(true));
+    assert_eq!(
+        w.apply(&Op::CopyOwner(in_a(5), in_b(0), Rights::ALL)),
+        Ok(true)
+    );
+    assert_eq!(w.apply(&Op::Copy(in_b(0), in_b(1), Rights::ALL)), Ok(true));
+    assert_eq!(w.apply(&Op::Copy(in_a(5), in_b(2), Rights::ALL)), Ok(true));
+    assert_eq!(w.apply(&Op::Copy(in_a(5), in_b(3), Rights::ALL)), Ok(true));
+    let revoker = |w: &World| w.model.revoker(in_a(5));
+    let revoke_of = |w: &World, t: ObjId| w.model.obj_view(t).unwrap().revoking;
+    assert_eq!(w.apply(&Op::RevokeAs(t1, in_a(5), 1)), Ok(false));
+    assert_eq!(revoker(&w), Some(t1));
+    // A call that does no work takes nothing over; one that works does.
+    assert_eq!(w.apply(&Op::RevokeAs(t2, in_a(5), 0)), Ok(false));
+    assert_eq!(revoker(&w), Some(t1));
+    assert_eq!(w.apply(&Op::RevokeAs(t2, in_a(5), 1)), Ok(false));
+    assert_eq!(revoker(&w), Some(t2));
+    assert_eq!(
+        (revoke_of(&w, t1), revoke_of(&w, t2)),
+        (None, Some(in_a(5)))
+    );
+    // A thread has one revoke: beginning another gives the first up.
+    assert_eq!(w.apply(&Op::Copy(in_a(3), in_b(4), Rights::ALL)), Ok(true));
+    assert_eq!(w.apply(&Op::Copy(in_a(3), in_b(5), Rights::ALL)), Ok(true));
+    assert_eq!(w.apply(&Op::RevokeAs(t2, in_a(3), 1)), Ok(false));
+    assert_eq!(revoke_of(&w, t2), Some(in_a(3)));
+    assert!(!w.model.slot_view(in_a(5)).unwrap().revoking);
+    // Suspended, it gives up the one it has.
+    assert_eq!(w.apply(&Op::Suspend(in_a(1))), Ok(true));
+    assert_eq!(revoke_of(&w, t2), None);
+    assert!(!w.model.slot_view(in_a(3)).unwrap().revoking);
+    // So does a thread whose time is taken, and one whose
+    // SchedContext is.
+    assert_eq!(w.apply(&Op::RevokeAs(t1, in_a(5), 1)), Ok(false));
+    assert_eq!(w.apply(&Op::Configure(control, in_a(2), false)), Ok(true));
+    assert_eq!(revoker(&w), None);
+    assert_eq!(w.apply(&Op::Configure(control, in_a(2), true)), Ok(true));
+    assert_eq!(w.apply(&Op::RevokeAs(t1, in_a(3), 0)), Ok(false));
+    assert_eq!(revoke_of(&w, t1), None, "a revoke that never began");
+    assert_eq!(w.apply(&Op::RevokeAs(t1, in_a(5), 1)), Ok(false));
+    assert_eq!(revoker(&w), Some(t1));
+    assert_eq!(w.apply(&Op::UnbindSched(in_a(2))), Ok(true));
+    assert_eq!(revoker(&w), None);
+    assert_eq!(w.apply(&Op::UnbindSched(in_a(2))), Err("NotMapped"));
+    assert_eq!(w.apply(&Op::BindSched(in_a(0), in_a(2))), Ok(true));
+    // And one that loses the address space it runs in: here to a
+    // revoke of the capability its own copy was made from.
+    assert_eq!(w.apply(&Op::Copy(in_a(3), in_b(6), Rights::ALL)), Ok(true));
+    assert_eq!(w.apply(&Op::RevokeAs(t1, in_a(3), 1)), Ok(false));
+    assert_eq!(revoke_of(&w, t1), Some(in_a(3)));
+    assert_eq!(w.apply(&Op::Revoke(in_a(4), 9)), Ok(true));
+    assert_eq!(w.model.thread_space(t1), None);
+    assert_eq!(revoke_of(&w, t1), None);
+    assert!(!w.model.slot_view(in_a(3)).unwrap().revoking);
+    assert_eq!(w.apply(&Op::RevokeAs(t1, in_a(3), 1)), Err("NotConfigured"));
+    // The kernel stops it when it is next about to run.
+    assert_eq!(w.apply(&Op::Fault(t1)), Ok(true));
+    assert!(!w.model.obj_view(t1).unwrap().started);
+    assert_eq!(w.apply(&Op::Fault(t2)), Ok(true));
+    assert_eq!(w.apply(&Op::Fault(a)), Err("WrongKind"));
+}
+
+/// The copy a thread gets is one more capability below the one it was
+/// given: at the depth limit `SetSpace` is refused like a copy, and the
+/// thread keeps the space it had.
+#[test]
+fn a_threads_own_copy_counts_against_the_depth_limit() {
+    let (mut w, a, _) = thread_world();
+    let in_a = |index| SlotRef { cnode: a, index };
+    let t = object(&w, in_a(0));
+    assert_eq!(w.apply(&Op::SetSpace(in_a(0), in_a(4))), Ok(true));
+    let first = w.model.thread_space(t);
+    let free = |w: &World| w.slots_where(|c| c.is_none());
+    let mut from = in_a(4);
+    loop {
+        if free(&w).len() < 2 {
+            let dst = free(&w)[0];
+            assert_eq!(
+                w.apply(&Op::Retype {
+                    untyped: S::BOOT_UNTYPED_SLOT,
+                    kind: Kind::CNode,
+                    bits: 0,
+                    dsts: vec![dst],
+                }),
+                Ok(true)
+            );
+        }
+        let to = *free(&w).last().unwrap();
+        match w.apply(&Op::CopyOwner(from, to, Rights::ALL)) {
+            Ok(_) => from = to,
+            Err(name) => {
+                assert_eq!(name, "TooDeep");
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        w.model.slot_view(from).unwrap().depth,
+        columen_model::MAX_DEPTH
+    );
+    assert_eq!(w.apply(&Op::SetSpace(in_a(0), from)), Err("TooDeep"));
+    assert_eq!(w.apply(&Op::SetSpace(in_a(1), from)), Err("TooDeep"));
+    assert_eq!(w.model.thread_space(t), first);
+    // One above the limit is taken.
+    let above = w.model.slot_view(from).unwrap().prev.unwrap();
+    assert_eq!(w.apply(&Op::SetSpace(in_a(1), above)), Ok(true));
+}
+
+/// A thread whose root CNode begins to be destroyed under it, by a
+/// revoke of that CNode's memory, has no root from that step on and
+/// gives up its revoke in the same step, while it is still a thread
+/// that could run.
+#[test]
+fn a_thread_whose_root_is_being_destroyed_gives_up_its_revoke() {
+    let (mut w, a, b) = thread_world();
+    let in_a = |index| SlotRef { cnode: a, index };
+    let in_b = |index| SlotRef { cnode: b, index };
+    let retype = |untyped, kind, bits, dst| Op::Retype {
+        untyped,
+        kind,
+        bits,
+        dsts: vec![dst],
+    };
+    assert_eq!(
+        w.apply(&retype(S::BOOT_UNTYPED_SLOT, Kind::Untyped, 11, in_a(6))),
+        Ok(true)
+    );
+    assert_eq!(w.apply(&retype(in_a(6), Kind::CNode, 0, in_b(0))), Ok(true));
+    let t = object(&w, in_a(0));
+    assert_eq!(w.apply(&Op::SetRoot(in_a(0), in_b(0), 0)), Ok(true));
+    assert_eq!(w.apply(&Op::Delete(in_b(0), 9)), Ok(true));
+    assert_eq!(w.apply(&Op::SetSpace(in_a(0), in_a(4))), Ok(true));
+    assert_eq!(w.apply(&Op::BindSched(in_a(0), in_a(2))), Ok(true));
+    let control = S::sched_control_slot();
+    assert_eq!(w.apply(&Op::Configure(control, in_a(2), true)), Ok(true));
+    assert_eq!(w.apply(&Op::Resume(in_a(0))), Ok(true));
+    assert_eq!(w.apply(&Op::Copy(in_a(3), in_b(1), Rights::ALL)), Ok(true));
+    assert_eq!(w.apply(&Op::Copy(in_a(3), in_b(2), Rights::ALL)), Ok(true));
+    assert_eq!(w.apply(&Op::RevokeAs(t, in_a(3), 1)), Ok(false));
+    assert_eq!(w.model.obj_view(t).unwrap().revoking, Some(in_a(3)));
+    assert!(w.model.thread_root(t).is_some());
+    // The first step of the revoke turns the thread's copy, the last
+    // capability to the CNode, into a zombie.
+    assert_eq!(w.apply(&Op::Revoke(in_a(6), 1)), Ok(false));
+    assert_eq!(w.model.thread_root(t), None);
+    assert_eq!(w.model.obj_view(t).unwrap().revoking, None);
+    assert!(!w.model.slot_view(in_a(3)).unwrap().revoking);
+    assert!(w.model.can_run(t) && w.model.thread_space(t).is_some());
+    let mut rounds = 0;
+    while w.apply(&Op::Revoke(in_a(6), 1)) == Ok(false) {
+        rounds += 1;
+        assert!(rounds < 100);
+    }
+    assert!(w.model.can_run(t));
 }

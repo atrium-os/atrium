@@ -777,10 +777,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// `BadArgument` as for `boot_full`, or if the tables have fewer than
     /// six objects or slots.
     pub fn boot_with_sched(untyped_bits: u8) -> Result<Self, Error> {
+        Self::boot_full(untyped_bits)?.with_sched()
+    }
+
+    /// [`State::boot_with_sched`] with CNodes of `2^cnode_bits` units,
+    /// as [`State::boot_sized`].
+    ///
+    /// # Errors
+    /// As both.
+    pub fn boot_with_sched_sized(untyped_bits: u8, cnode_bits: u8) -> Result<Self, Error> {
+        Self::boot_full_sized(untyped_bits, cnode_bits)?.with_sched()
+    }
+
+    fn with_sched(self) -> Result<Self, Error> {
         if OBJS < 6 || CN < 6 {
             return Err(Error::BadArgument);
         }
-        let mut s = Self::boot_full(untyped_bits)?;
+        let mut s = self;
         let id = u16::try_from(OBJS.saturating_sub(4)).map_err(|_| Error::BadArgument)?;
         *s.obj_mut(ObjId(id))? = Obj {
             kind: Some(Kind::SchedControl),

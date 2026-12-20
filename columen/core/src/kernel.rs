@@ -8,8 +8,9 @@
 //! bytes of a CNode's body, and a link is an address that is verified
 //! each time it is followed.
 //!
-//! Built so far: untyped memory and CNodes. The other kinds come with
-//! steps K2 to K4, and `Retype` refuses them until then.
+//! Frames and page tables are in `frames.rs` and `tables.rs`, threads
+//! in `threads.rs`. Endpoints, notifications and replies come with
+//! step K4, and `Retype` refuses them until then.
 
 use crate::check::Keys;
 use crate::handle::{CapWord, GrantFor, Header, NewHeader, SlotAt};
@@ -38,6 +39,12 @@ pub const PAGE_BITS: u8 = 12;
 /// A page table object, as a power of two: the table and the kernel's
 /// page beside it (design decision C-D4).
 pub const PAGE_TABLE_BITS: u8 = 13;
+
+/// A thread object, as a power of two: its three slots, its links,
+/// and room for the saved registers.
+pub const THREAD_BITS: u8 = 11;
+/// A SchedContext object, as a power of two.
+pub const SCHED_CONTEXT_BITS: u8 = 7;
 
 /// The most memory one `Retype` zeroes.
 const MAX_RETYPE_BYTES: u64 = 1 << MAX_FRAME_BITS;
@@ -74,7 +81,7 @@ pub enum Progress {
     Preempted,
 }
 
-enum Halt {
+pub(crate) enum Halt {
     Preempted,
     Stop(Stop),
 }
@@ -97,7 +104,7 @@ impl From<Stop> for Halt {
     }
 }
 
-fn finish(r: Result<(), Halt>) -> Result<Progress, Stop> {
+pub(crate) fn finish(r: Result<(), Halt>) -> Result<Progress, Stop> {
     match r {
         Ok(()) => Ok(Progress::Done),
         Err(Halt::Preempted) => Ok(Progress::Preempted),
@@ -105,7 +112,7 @@ fn finish(r: Result<(), Halt>) -> Result<Progress, Stop> {
     }
 }
 
-struct Budget(u32);
+pub(crate) struct Budget(pub(crate) u32);
 
 impl Budget {
     fn tick(&mut self) -> Result<(), Halt> {
@@ -152,6 +159,10 @@ pub struct Boot {
     /// them, which then can run no code but the root task's and reach
     /// no device.
     pub controls: Option<[Phys; 2]>,
+    /// 64 bytes for the SchedControl object, through which alone
+    /// processor time is handed out (kernel spec §3.2). `None` for a
+    /// system in which no thread but the root task's ever runs.
+    pub sched_control: Option<Phys>,
 }
 
 impl Boot {
@@ -168,6 +179,14 @@ impl Boot {
     #[must_use]
     pub fn iommu_control_index(&self) -> u32 {
         self.exec_grant_index().saturating_sub(1)
+    }
+
+    /// The index, in the root CNode, of the capability to the
+    /// SchedControl object: three before the last (the slot between is
+    /// kept for device memory).
+    #[must_use]
+    pub fn sched_control_index(&self) -> u32 {
+        self.exec_grant_index().saturating_sub(3)
     }
 }
 
@@ -216,6 +235,9 @@ pub struct Kernel<M: Mem> {
     pub(crate) mem: M,
     pub(crate) keys: Keys,
     clock: u64,
+    /// Slots emptied since boot. Not state: a call reads it before and
+    /// after to learn whether it removed anything.
+    pub(crate) emptied: u64,
 }
 
 impl<M: Mem> Kernel<M> {
@@ -274,26 +296,38 @@ impl<M: Mem> Kernel<M> {
             Some((BOOT_UNTYPED_INDEX, untyped, ObjectType::Untyped)),
             None,
             None,
+            None,
         ];
+        // A control object is its header: there is nothing else to
+        // it, so the header names itself as the body.
+        let mut control = |at: Phys, kind: ObjectType| {
+            Header::create(
+                &mut mem,
+                keys,
+                at,
+                NewHeader {
+                    kind,
+                    body: at,
+                    bits: columen_abi::OBJECT_HEADER_BITS,
+                    parent: None,
+                    born: 0,
+                    device: false,
+                    zeroed: true,
+                },
+            )
+        };
+        if let Some(at) = b.sched_control {
+            let index = b.sched_control_index();
+            if index <= BOOT_UNTYPED_INDEX || b.controls.is_some_and(|c| c.contains(&at)) {
+                return Err(bad);
+            }
+            made[4] = Some((
+                index,
+                control(at, ObjectType::SchedControl)?,
+                ObjectType::SchedControl,
+            ));
+        }
         if let Some([grant, iommu]) = b.controls {
-            // A control object is its header: there is nothing else to
-            // it, so the header names itself as the body.
-            let mut control = |at: Phys, kind: ObjectType| {
-                Header::create(
-                    &mut mem,
-                    keys,
-                    at,
-                    NewHeader {
-                        kind,
-                        body: at,
-                        bits: columen_abi::OBJECT_HEADER_BITS,
-                        parent: None,
-                        born: 0,
-                        device: false,
-                        zeroed: true,
-                    },
-                )
-            };
             let (gi, ii) = (b.exec_grant_index(), b.iommu_control_index());
             if ii <= BOOT_UNTYPED_INDEX || grant == iommu {
                 return Err(bad);
@@ -311,6 +345,7 @@ impl<M: Mem> Kernel<M> {
                     control(iommu, ObjectType::IommuControl)?,
                     ObjectType::IommuControl,
                 )),
+                made[4],
             ];
         }
         for (index, object, kind) in made.into_iter().flatten() {
@@ -335,6 +370,7 @@ impl<M: Mem> Kernel<M> {
                 mem,
                 keys,
                 clock: 1,
+                emptied: 0,
             },
             root,
         ))
@@ -436,7 +472,7 @@ impl<M: Mem> Kernel<M> {
         self.set_link(s, n, to.map(|t| (t, false)))
     }
 
-    fn depth(&self, s: SlotAt) -> Result<u16, Fault> {
+    pub(crate) fn depth(&self, s: SlotAt) -> Result<u16, Fault> {
         u16::try_from(self.word(s, slot::DEPTH)?).map_err(|_| Fault::Corrupt(s.at()))
     }
 
@@ -533,12 +569,21 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// End the revoke in progress on `node`, if there is one.
-    fn end_revoke(&mut self, node: SlotAt) -> Result<(), Fault> {
+    pub(crate) fn end_revoke(&mut self, node: SlotAt) -> Result<(), Fault> {
         let Some(cap) = self.cap(node)? else {
             return Ok(());
         };
         if !cap.revoking {
             return Ok(());
+        }
+        // The thread whose revoke it was has none now.
+        if let Some(thread) = node.revoker(&self.mem, self.keys)? {
+            // The thread's end is read through the check of both ends.
+            if !matches!(thread.revoking(&self.mem, self.keys), Ok(Some(at)) if at == node) {
+                return Err(Fault::Corrupt(node.at()));
+            }
+            thread.set_revoking_slot(&mut self.mem, None)?;
+            node.set_revoker(&mut self.mem, None)?;
         }
         node.set_revoking(&mut self.mem, false)?;
         self.set_word(node, slot::MARK, 0)?;
@@ -575,6 +620,7 @@ impl<M: Mem> Kernel<M> {
             return Err(Fault::Corrupt(node.at()));
         }
         self.end_revoke(node)?;
+        self.bereave(node)?;
         // A mapping goes with the capability it was made through, and
         // an executable one also with the ticket or grant that allowed
         // it.
@@ -587,6 +633,7 @@ impl<M: Mem> Kernel<M> {
         self.unlink(node)?;
         let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
         node.clear(&mut self.mem)?;
+        self.emptied = self.emptied.wrapping_add(1);
         Ok(cap)
     }
 
@@ -636,19 +683,30 @@ impl<M: Mem> Kernel<M> {
 
     /// Empty a slot that has no children and is not a zombie. If it
     /// held the last capability to its object the object goes: at
-    /// once, or, for a CNode, by turning the slot into a zombie.
-    fn clear_leaf(&mut self, node: SlotAt) -> Result<(), Fault> {
+    /// once, or, for a CNode and for a thread whose root CNode takes
+    /// steps to let go, by turning the slot into a zombie.
+    pub(crate) fn clear_leaf(&mut self, node: SlotAt) -> Result<(), Fault> {
         let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
         if self.first(node)?.is_some() || cap.zombie {
             return Err(Fault::Corrupt(node.at()));
         }
         let o = cap.object;
-        if o.caps(&self.mem)? == 1 && cap.kind == ObjectType::CNode {
-            // Stay in the slot and in the tree until the CNode is empty.
+        let rooted = cap.kind == ObjectType::Thread && self.root_stays(o)?;
+        if o.caps(&self.mem)? == 1 && (cap.kind == ObjectType::CNode || rooted) {
+            // Stay in the slot and in the tree until the CNode is
+            // empty, or the thread's root CNode has been dealt with.
             self.end_revoke(node)?;
             node.set_zombie(&mut self.mem, true)?;
             o.set_dying(&mut self.mem, true)?;
-            return o.set_zombie_slot(&mut self.mem, Some(node));
+            o.set_zombie_slot(&mut self.mem, Some(node))?;
+            // A thread stops being one at once: only its root slot is
+            // left to empty.
+            if rooted {
+                self.detach_thread(o)?;
+            }
+            // And if this was a thread's root CNode, the thread has
+            // none.
+            return self.bereave(node);
         }
         self.vacate(node)?;
         let left = o
@@ -727,10 +785,17 @@ impl<M: Mem> Kernel<M> {
 
     /// Whether derivation from `h` is stopped: a revoke is in progress
     /// on a capability to it or to an untyped object it was made from.
-    fn blocked(&self, h: Header) -> Result<bool, Fault> {
+    pub(crate) fn blocked(&self, h: Header) -> Result<bool, Fault> {
+        self.blocked_but(h, None)
+    }
+
+    /// `blocked`, as it would be once the revoke in progress on one
+    /// capability to `ended` had been given up.
+    pub(crate) fn blocked_but(&self, h: Header, ended: Option<Header>) -> Result<bool, Fault> {
         let mut at = h;
         for _ in 0..=MAX_UNTYPED_BITS {
-            if at.revokes(&self.mem)? > 0 {
+            let mine = u32::from(ended == Some(at));
+            if at.revokes(&self.mem)? > mine {
                 return Ok(true);
             }
             match at.parent(&self.mem, self.keys)? {
@@ -761,7 +826,12 @@ impl<M: Mem> Kernel<M> {
         }
         let prev = self.link(at, slot::PREV)?;
         let next = self.link(at, slot::NEXT)?;
+        let held = at.holder(&self.mem, self.keys)?.is_some();
         at.move_to(&mut self.mem, self.keys, to)?;
+        // If it came out of a thread's own slot it is no longer there.
+        if held {
+            to.set_holder(&mut self.mem, None)?;
+        }
         if let Some((p, prev_is_parent)) = prev {
             let n = if prev_is_parent {
                 slot::FIRST_CHILD
@@ -792,9 +862,25 @@ impl<M: Mem> Kernel<M> {
         let root_memory = root.parent(&self.mem, self.keys)?;
         // Members first, the root itself last.
         let cur = root.head(&self.mem, self.keys)?.unwrap_or(root);
-        let scan = cur.scan(&self.mem)?;
+        let mut scan = cur.scan(&self.mem)?;
         // The slots a user could name: all but the first.
         let limit = cur.slots(&self.mem)?.checked_sub(1).ok_or(corrupt)?;
+        // A thread's two slots are passed in the step that finds them
+        // empty: a thread with nothing left in it goes in one step,
+        // as one that was never a zombie does.
+        if cur.kind(&self.mem)? == ObjectType::Thread {
+            for _ in 0..limit {
+                let Some(next) = scan.checked_add(1).filter(|n| *n <= limit) else {
+                    break;
+                };
+                let at = SlotAt::in_cnode(&self.mem, cur, next)?.ok_or(corrupt)?;
+                if !at.is_empty(&self.mem)? {
+                    break;
+                }
+                scan = next;
+            }
+            cur.set_scan(&mut self.mem, scan)?;
+        }
         let next_scan = scan.checked_add(1).ok_or(corrupt)?;
         if scan < limit {
             let at = SlotAt::in_cnode(&self.mem, cur, next_scan)?.ok_or(corrupt)?;
@@ -923,7 +1009,7 @@ impl<M: Mem> Kernel<M> {
         }
     }
 
-    fn remove_slot(&mut self, node: SlotAt, budget: &mut Budget) -> Result<(), Halt> {
+    pub(crate) fn remove_slot(&mut self, node: SlotAt, budget: &mut Budget) -> Result<(), Halt> {
         loop {
             let Some(cap) = self.cap(node)? else {
                 return Ok(());
@@ -1034,6 +1120,21 @@ impl<M: Mem> Kernel<M> {
         make: Option<GrantFor>,
     ) -> Result<(), Stop> {
         let d = self.validate(dst)?;
+        self.derive_into(src, d, dst.cnode, mask, badge, make)
+    }
+
+    /// `derive` into a slot the caller vouches for: a CNode's slot
+    /// already found, or one of a thread's own, which no name a cell
+    /// can give reaches. `inside` is the CNode or the thread.
+    pub(crate) fn derive_into(
+        &mut self,
+        src: SlotName,
+        d: SlotAt,
+        inside: Header,
+        mask: Rights,
+        badge: Option<u64>,
+        make: Option<GrantFor>,
+    ) -> Result<(), Stop> {
         let s = self.validate(src)?;
         let cap = self.cap(s)?.filter(|c| !c.zombie).ok_or(Error::EmptySlot)?;
         if !d.is_empty(&self.mem)? {
@@ -1041,7 +1142,7 @@ impl<M: Mem> Kernel<M> {
         }
         // Nothing is derived from an object under revoke, and nothing
         // is put into a CNode that a revoke is about to destroy.
-        if self.blocked(cap.object)? || self.blocked(dst.cnode)? {
+        if self.blocked(cap.object)? || self.blocked(inside)? {
             return Err(Error::RevokeInProgress.into());
         }
         // The unbound ExecGrant is the authority to vouch for code.
@@ -1102,6 +1203,9 @@ impl<M: Mem> Kernel<M> {
             make.or(is),
         )?;
         self.set_word(d, slot::DEPTH, u64::from(depth))?;
+        if inside.kind(&self.mem)? == ObjectType::Thread {
+            d.set_holder(&mut self.mem, Some(inside))?;
+        }
         self.link_first_child(s, d)?;
         Ok(())
     }
@@ -1230,7 +1334,7 @@ impl<M: Mem> Kernel<M> {
         size_bits: u8,
         dsts: &[SlotName],
     ) -> Result<(), Stop> {
-        // The other kinds are not built yet (steps K3 and K4), or are
+        // The other kinds are not built yet (step K4), or are
         // made by a call of their own that asks for more than memory
         // (a DMA domain: `make_dma_domain`).
         if !matches!(
@@ -1240,6 +1344,8 @@ impl<M: Mem> Kernel<M> {
                 | ObjectType::Frame
                 | ObjectType::AddressSpace
                 | ObjectType::PageTable
+                | ObjectType::Thread
+                | ObjectType::SchedContext
         ) {
             return Err(Error::WrongKind.into());
         }
@@ -1302,6 +1408,8 @@ impl<M: Mem> Kernel<M> {
                 PAGE_BITS
             }
             ObjectType::PageTable if size_bits == 0 => PAGE_TABLE_BITS,
+            ObjectType::Thread if size_bits == 0 => THREAD_BITS,
+            ObjectType::SchedContext if size_bits == 0 => SCHED_CONTEXT_BITS,
             _ => return Err(Error::BadArgument.into()),
         };
         if bits > ubits {

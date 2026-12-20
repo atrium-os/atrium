@@ -1,10 +1,9 @@
 # columen-core: design of the kernel's logic crate
 
-Status: **design reviewed 2026-12-20, not built**. Written before any code and attacked
+Status: **design reviewed 2026-12-20; steps K1 to K3 built** (§5). Written before any code and attacked
 by the adversarial reviewer first (lesson of change set 51); the review found one High
 (D-1, device memory, §2.1) and its answers to the open questions are in §7. Step K0 is
-done in the model (headers and the device rule; the slot size waits for Shankar's word on
-decision X7). K1 is next. Part of [the engineering plan](columen-engineering.md);
+done in the model (headers and the device rule; slots are 128 bytes, decision X7). Part of [the engineering plan](columen-engineering.md);
 the behaviour is fixed by [the kernel spec](atrium-microkernel.md) and by `columen-model`.
 This document decides only what the model leaves open: where the kernel's state lives in
 memory, how safe Rust reaches it, and in what order the crate is built and checked.
@@ -246,7 +245,8 @@ part replayed in lockstep before the next begins.
 | K0 | the model charges a header per object (C-D1), device frames have none and device untyped objects make only frames (§2.1), CNodes have at most 2^14 slots (C-D2); proof redone | model's own gate |
 | K1 | `Mem`, handles, headers, slots; boot state; `Retype` of untyped and CNode; copy, mint, move, delete, revoke with zombies and park slots; lookup with slot addresses and the index-0 rule | `ops.rs`, `tree.rs`, `addr.rs`, `tests/park.rs` |
 | K2 | in three parts: (a) frame, address space and page table objects, `MapTable` at an address and a level, `PageTable.Unmap`, tables cut loose with the last capability (done); (b) map, unmap and seal of frames, where the rules that need addresses are enforced (gate list item 7) (done); (c1) the control objects at boot, tickets, bound grants and executable mappings (done); (c2) DMA domains and the IOMMU's entry format (done). Not in K2: device untyped memory and device frames (§2.1), which need capabilities without a header of their own; they come as a step of their own before the hardware layer | `frames.rs` |
-| K3 | threads, scheduling contexts, the thread's two slots | `threads.rs` |
+| K3 | threads, scheduling contexts, the thread's two slots (done: a thread's memory begins with three slots like a CNode's, so one destruction code serves both; links between a thread, its SchedContext, its slots and its revoke are checked at both ends; `SetRoot` destroys an earlier last root before it sets the next and never undoes anything) | `threads.rs` |
+| K3d | device memory: device untyped objects and device frames without a header (§2.1), the uncached entry type; before K4 because it changes the shape of a capability (review of K2) | `state.rs` device rules |
 | K4 | endpoints, replies, messages with capabilities, two-pass send | `ipc.rs`, `wait.rs` |
 | K5 | cores, records, invalidation through the hardware trait, running threads | `joined.rs` |
 | then | `columen-hal`, `columen-arch-x86_64`, boot on Vaahana (M1) | |
