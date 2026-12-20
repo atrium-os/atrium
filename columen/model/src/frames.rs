@@ -50,6 +50,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             t.entries = t.entries.checked_sub(1).ok_or(Error::Internal)?;
         }
         let o = self.obj_mut(frame)?;
+        // Nothing was counted on a frame of device memory.
+        if o.device {
+            return Ok(());
+        }
         let counter = match (m.access, m.dma) {
             (Access::Read, _) => return Ok(()),
             (Access::Write, false) => &mut o.cpu_writers,
@@ -151,13 +155,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 if fo.executors != 0 {
                     return Err(Error::MappingConflict);
                 }
-                let o = self.obj_mut(fcap.obj)?;
-                let counter = if dma {
-                    &mut o.dma_writers
-                } else {
-                    &mut o.cpu_writers
-                };
-                *counter = counter.checked_add(1).ok_or(Error::Internal)?;
+                // Nothing is counted on a frame of device memory: it
+                // is never sealed or run, so there is nothing its
+                // writers must be kept apart from, and the kernel has
+                // no header to count them in (review finding C-K3d-3).
+                if !fo.device {
+                    let o = self.obj_mut(fcap.obj)?;
+                    let counter = if dma {
+                        &mut o.dma_writers
+                    } else {
+                        &mut o.cpu_writers
+                    };
+                    *counter = counter.checked_add(1).ok_or(Error::Internal)?;
+                }
             }
             Access::Exec => {
                 // Nor is a device's memory run: what it holds is not

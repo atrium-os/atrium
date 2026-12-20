@@ -448,9 +448,9 @@ impl Header {
     }
 
     fn frame_count<M: Mem>(self, m: &M, n: u64, f: Field) -> Result<u32, Fault> {
-        if self.kind(m)? != ObjectType::Frame {
-            return Ok(0);
-        }
+        // Loud for any other kind: a device frame's capability names
+        // an untyped object, whose words here are its watermarks.
+        self.expect(m, ObjectType::Frame)?;
         small(self, get_field(m, self, n, f)?)
     }
 
@@ -460,28 +460,27 @@ impl Header {
     }
 
     /// Frame: capabilities that record a writable mapping into an
-    /// address space. 0 for any other kind.
+    /// address space.
     ///
     /// # Errors
-    /// `NoMemory` from the memory.
+    /// `Corrupt` for any other kind; `NoMemory` from the memory.
     pub fn cpu_writers<M: Mem>(self, m: &M) -> Result<u32, Fault> {
         self.frame_count(m, header::WRITERS, header::CPU_WRITERS)
     }
 
     /// Frame: capabilities that record a writable mapping into a DMA
-    /// domain. 0 for any other kind.
+    /// domain.
     ///
     /// # Errors
-    /// `NoMemory` from the memory.
+    /// `Corrupt` for any other kind; `NoMemory` from the memory.
     pub fn dma_writers<M: Mem>(self, m: &M) -> Result<u32, Fault> {
         self.frame_count(m, header::WRITERS, header::DMA_WRITERS)
     }
 
-    /// Frame: capabilities that record an executable mapping. 0 for any
-    /// other kind.
+    /// Frame: capabilities that record an executable mapping.
     ///
     /// # Errors
-    /// `NoMemory` from the memory.
+    /// `Corrupt` for any other kind; `NoMemory` from the memory.
     pub fn executors<M: Mem>(self, m: &M) -> Result<u32, Fault> {
         self.frame_count(m, header::EXECUTORS_WORD, header::EXECUTORS)
     }

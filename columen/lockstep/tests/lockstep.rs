@@ -1166,7 +1166,8 @@ impl World {
                     offset + (1u64 << bits) <= ph.watermark(mem).unwrap(),
                     "above the watermark: {ctx}"
                 );
-                assert!(o.caps > 0 && !o.sealed && o.executors == 0 && o.dma_writers == 0);
+                assert!(o.caps > 0 && !o.sealed);
+                assert!(o.executors == 0 && o.dma_writers == 0 && o.cpu_writers == 0);
                 *device_caps.entry(parent).or_default() += o.caps;
                 continue;
             }
@@ -1201,10 +1202,20 @@ impl World {
             assert_eq!(h.is_parked(mem).unwrap(), o.parked, "parked: {ctx}");
             assert_eq!(h.is_zeroed(mem).unwrap(), o.zeroed, "zeroed: {ctx}");
             assert_eq!(h.is_device(mem).unwrap(), o.device, "device: {ctx}");
-            assert_eq!(h.is_sealed(mem).unwrap(), o.sealed, "sealed: {ctx}");
-            assert_eq!(h.cpu_writers(mem).unwrap(), o.cpu_writers, "{ctx}");
-            assert_eq!(h.dma_writers(mem).unwrap(), o.dma_writers, "{ctx}");
-            assert_eq!(h.executors(mem).unwrap(), o.executors, "{ctx}");
+            if kind == Kind::Frame {
+                assert_eq!(h.is_sealed(mem).unwrap(), o.sealed, "sealed: {ctx}");
+                assert_eq!(h.cpu_writers(mem).unwrap(), o.cpu_writers, "{ctx}");
+                assert_eq!(h.dma_writers(mem).unwrap(), o.dma_writers, "{ctx}");
+                assert_eq!(h.executors(mem).unwrap(), o.executors, "{ctx}");
+            } else {
+                // Only a frame has these, in the model and in the
+                // kernel, where asking another kind is a fault.
+                assert!(!o.sealed && o.cpu_writers == 0 && o.dma_writers == 0 && o.executors == 0);
+                assert!(
+                    h.is_sealed(mem).is_err() && h.cpu_writers(mem).is_err(),
+                    "{ctx}"
+                );
+            }
             if o.sealed {
                 self.seen.sealed += 1;
             }

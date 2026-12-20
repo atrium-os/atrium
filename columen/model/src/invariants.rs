@@ -982,7 +982,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if let Some(kind) = o.kind {
                 let from = o.parent.and_then(|p| self.objs.get(usize::from(p.0)));
                 let inherited = from.is_none_or(|p| p.device == o.device);
-                let plain = !o.sealed && o.executors == 0 && o.dma_writers == 0 && !o.zeroed;
+                let plain = !o.sealed
+                    && o.executors == 0
+                    && o.dma_writers == 0
+                    && o.cpu_writers == 0
+                    && !o.zeroed;
                 let fits = matches!(kind, Kind::Untyped) || (kind == Kind::Frame && plain);
                 if !inherited || (o.device && !fits) {
                     return Err(Violation::Device(id));
@@ -1011,6 +1015,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     && o.exec_version == 0;
                 if !clean {
                     return Err(Violation::FrameAccounting(id));
+                }
+                continue;
+            }
+            // A frame of device memory counts nothing (checked above),
+            // and is mapped for data into an address space only.
+            if o.device {
+                if count(Access::Write, true) != Some(0) || count(Access::Exec, false) != Some(0) {
+                    return Err(Violation::Device(id));
                 }
                 continue;
             }

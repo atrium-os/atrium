@@ -243,11 +243,17 @@ impl Header {
         Ok(header::ZEROED.get(word(m, self.0, header::PARENT)?) != 0)
     }
 
-    /// Whether the object is sealed.
+    /// Whether the frame is sealed.
     ///
     /// # Errors
+    /// `Corrupt` for any kind but a frame: only a frame is ever sealed,
+    /// and a caller that asks it of the untyped object a device
+    /// frame's capability names has taken that for a frame.
     /// `NoMemory` from the memory.
     pub fn is_sealed<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+        if self.kind(m)? != ObjectType::Frame {
+            return Err(Fault::Corrupt(self.0));
+        }
         Ok(header::SEALED.get(word(m, self.0, header::PARENT)?) != 0)
     }
 
@@ -1271,7 +1277,24 @@ mod tests {
 
     #[test]
     fn a_seal_is_under_the_check_word() {
-        let (mut m, h) = world();
+        let (mut m, cnode) = world();
+        // Only a frame is sealed or asked whether it is.
+        assert_eq!(cnode.is_sealed(&m), Err(Fault::Corrupt(cnode.at())));
+        let h = Header::create(
+            &mut m,
+            KEYS,
+            at(0x1f40),
+            NewHeader {
+                kind: ObjectType::Frame,
+                body: at(0x1000),
+                bits: 12,
+                parent: None,
+                born: 3,
+                device: false,
+                zeroed: true,
+            },
+        )
+        .unwrap();
         assert_eq!(h.is_sealed(&m), Ok(false));
         let w1 = h.at().word(crate::layout::header::PARENT).unwrap();
         // The flag set by anything but `seal` is a header that does not verify.

@@ -1524,6 +1524,14 @@ the crate does not pass review without it.
 12. Before K4 the model must be able to give header-only objects (endpoint,
     notification, reply) no body, as the kernel does, or the two disagree on
     `NoMemory`.
+13. At K5 a device untyped object's watermark goes back to 0 only when no
+    record holds one of its frames, and `Retype` from it answers `Busy`
+    until then, as for ordinary memory (C-K3d-2, C18-2).
+14. At the hal step boot takes a list of device regions, one per region a
+    device function decodes, not one region (K0-1; review of K3d).
+15. At K4 a device frame's capability is moved and copied in a message with
+    its place word intact, and a device frame is in the lockstep world for
+    messages (review of K3d).
 
 ## Design review of `columen-core` (docs/spec/columen-core.md, a336c7c), 2026-12-20
 
@@ -2188,3 +2196,38 @@ within one run were not affected (each fault rewrites its file).
 that names a device frame holds its region, C18-2), with K5; the reset of
 a device before its memory goes to a new holder (spec §3.2) is the root
 task's and the driver's.
+
+Review of K3d (11caf7f): no High; the reviewer went through every use of a
+capability's object outside `handle.rs` and found no path missed. Taken, in
+the next commit:
+
+- **The order of the refusals is pinned.** `seal` and `endorse` refuse a
+  device frame before they read any frame field, which matters because the
+  words a frame keeps its counts in are an untyped object's watermarks. Two
+  of the kernel's readers were quiet about being asked of the wrong kind
+  (`is_sealed` answered "no", the three counts answered 0), so a refusal
+  moved below the read changed nothing visible, and my sentence above that
+  such a read "faults on the kind, loudly" was not true of them. They are
+  loud now: `Header::is_sealed`, `cpu_writers`, `dma_writers` and
+  `executors` are `Corrupt` for anything but a frame, and the lockstep
+  read-back asks them only of frames (and checks that they refuse the
+  rest). Four more planted faults (each refusal moved below the read; each
+  reader made quiet again), all found; the fault that drops the refusal in
+  `endorse`, which had no visible effect before, is found too.
+- **C-K3d-3 (Low; fixed).** The model counted a writable mapping of a
+  device frame and the kernel did not, with the harness looking away. The
+  model counts nothing on a device frame now, and its invariant says so
+  (`Violation::Device`), so a later rule that reads those counts cannot
+  mean two things.
+- **C-K3d-2 (Medium, for K5; gate list item 13).** The watermark of a
+  device untyped object is reset when the last capability to its last
+  frame goes. Once records hold frames, a stale translation may still
+  reach a page of that region, and a `Retype` after the reset would hand
+  the same device addresses out again. The reset must wait for the holds.
+- One region at boot is fine until the hal step; the list of regions is
+  gate list item 14. The region-wide revoke count is accepted as stated in
+  spec §3.2.
+
+Planted faults for K3d after these: 38, 36 found, two with no visible
+effect (the second check of the place behind the slot's self-check; the
+release the derivation tree makes unreachable).
