@@ -286,8 +286,10 @@ normative statement of them; the kernel is checked against it
     destroyed in steps, like a CNode**: in the first step it stops being a
     thread (out of its queue, its SchedContext, its address space and its
     revoke), the capability to it stays as a zombie, and the rest of the delete
-    or revoke empties the CNode. With another capability to the CNode left,
-    deleting the thread is one step as before. A thread and its root CNode can
+    or revoke empties the CNode. The two slots of the thread itself, once
+    empty, are passed over in the step that finds them, so a thread whose root
+    has gone takes no step more than its root did. With another capability to
+    the CNode left, deleting the thread is one step as before. A thread and its root CNode can
     hold the last capability to each other; nobody can name either then, and
     both go when the memory they were made from is revoked, which is how memory
     is reclaimed in any case. A thread that gives up a root CNode holding the
@@ -358,6 +360,22 @@ Limits, stated so nobody assumes otherwise:
   C2-8).
 - A cell that revokes or deletes the capabilities it reaches its own CSpace through can
   leave a destruction unfinished that it can no longer name. Same remedy.
+- **What others can add to a revoke in progress is bounded, and nobody can add
+  to it for ever.** Measured in rounds of one unit of budget, what a revoke has
+  left never grows by a step of another party, with two exceptions, both
+  bounded by objects that exist when the revoke begins. (1) Until the last
+  capability to an endpoint below is removed, threads may still begin to wait
+  there, and each one waiting when the endpoint dies costs a round (§6.1.2); a
+  thread waits in one place, so this adds at most one round for each thread
+  able to reach the endpoint, and one for each such endpoint. (2) A thread
+  below may hold, as its root, a CNode made from other memory; if the other
+  holders delete their capabilities meanwhile, the thread's copy becomes the
+  last and the CNode is emptied by the revoke, at most one round for each of
+  its slots and what they hold. Once the thread has stopped being a thread
+  nothing can be added. The memory manager, which revokes on behalf of
+  others, should count both when it sets a budget. Checked by simulation on
+  every state of the several-core enumerations (`tests/joined_waiting.rs`)
+  and in `tests/roots.rs`.
 - CNodes that hold each other's only capabilities and are reachable from nowhere are
   not collected; they go when the untyped they were made from is revoked.
 
@@ -1065,6 +1083,13 @@ subject. The rules above become rules about real operations:
   wait of its own: there is nothing to reset to while a record names anything made
   from that memory, and a `Retype` that finds the memory taken only by held
   objects is told `Busy`.
+- **The kernel reads a thread's root CNode from the thread, under the lock, at
+  every call.** No core keeps a copy of it between calls. So taking a thread's
+  root away needs no record and no answer from another core: the next lookup
+  finds none. A per-core cache of the root, or of slots found through it,
+  would be state read without the lock, and would need an invalidation record
+  like a translation does (review of change set 49). The core's gate forbids
+  one.
 - **A thread that blocks leaves its core in the same locked section, and a
   thread that is woken runs nowhere until it is picked.** `Call` and `Recv`
   are calls of the thread the core runs. If the thread waits when the call
@@ -1311,6 +1336,11 @@ several cores, and without timeouts or priorities).
   `SetRoot` and `SetSpace` on a waiting thread end its wait the same way; what
   the thread named, it named from the root it had (review finding C47-1). So no
   meeting ever follows an address from a CNode the thread has lost.
+- **A thread without a SchedContext keeps its wait.** Taking the SchedContext
+  of a waiting thread, or never giving it one, changes nothing about the wait:
+  it is met in its turn, and runs when it has time. This is how a server
+  thread that runs on its callers' time waits (the passive server of seL4's
+  MCS kernel).
 - **The Reply object holds the caller** from the meeting until the answer.
   `ReplyRecv`'s answer may carry capabilities, into slots the caller named with
   its `Call` and under what the caller said it accepts; an answer the caller
@@ -1321,6 +1351,11 @@ several cores, and without timeouts or priorities).
   `ReplyUsed`.
 - **`Send` never waits**: with no receiver waiting it returns `NotReady`, and it
   leaves the receiver's Reply object unused.
+- **A call that returns an error has changed nothing.** A `Call` or `Send`
+  that sent receivers away (below) and then fails for a reason of its own,
+  nobody left to receive or a capability the receiver does not accept, returns
+  `Preempted` instead: that work is done and stays done. Made again, it meets
+  the error with nothing changed.
 - **Ending a wait from outside is one step.** Suspending a thread, or destroying
   it, takes it out of its queue or off the Reply object that holds it (the wait
   ends with `Cancelled`; a timeout is the same step, made by the thread's own

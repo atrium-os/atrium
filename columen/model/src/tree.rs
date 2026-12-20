@@ -421,6 +421,25 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         } else {
             CN
         };
+        // A thread's two slots are looked at in the step that finds them
+        // empty: a thread with nothing left in it goes in one step, as
+        // one that was never a zombie does. (Otherwise a delete of the
+        // thread that someone else began and left would cost a revoke
+        // from above more than the thread did before.)
+        let mut c = c;
+        if c.kind == Some(Kind::Thread) {
+            for _ in 0..THREAD_SLOTS {
+                let at = SlotRef {
+                    cnode: cur,
+                    index: c.scan,
+                };
+                if usize::from(c.scan) >= limit || self.slot(at)?.cap.is_some() {
+                    break;
+                }
+                c.scan = c.scan.checked_add(1).ok_or(Error::Internal)?;
+            }
+            self.obj_mut(cur)?.scan = c.scan;
+        }
         if !is_endpoint && usize::from(c.scan) < limit {
             let slot = SlotRef {
                 cnode: cur,

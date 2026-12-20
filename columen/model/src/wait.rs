@@ -493,11 +493,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let (badge, given) = self.caller_fit(via, endpoint, &items)?;
         self.receiving_slots(&into)?;
         let ep = (endpoint, self.obj(endpoint)?.born);
+        let had = budget;
         let found = match self.fit_receiver(ep, &mut budget) {
             Ok(found) => found,
             Err(None) => return Ok(Progress::Preempted),
             Err(Some(e)) => return Err(e),
         };
+        // An error leaves everything as it was. A call that has sent
+        // receivers away has changed something, so it reports that work
+        // and meets its error when it is made again.
+        let sent = budget != had;
         let wait = match found {
             Some((receiver, theirs)) => {
                 let Some(Wait::Receiving {
@@ -508,7 +513,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 else {
                     return Err(Error::Internal);
                 };
-                self.hand_over(given, theirs, they)?;
+                match self.hand_over(given, theirs, they) {
+                    Err(e) if sent && e != Error::Internal => return Ok(Progress::Preempted),
+                    done => done?,
+                }
                 let r = self.obj_mut(receiver)?;
                 r.wait = None;
                 r.answer = Some(Ok(badge));
@@ -732,15 +740,28 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let carries = items.iter().any(Option::is_some);
         let badge = self.sender(via, endpoint, carries)?;
         let ep = (endpoint, self.obj(endpoint)?.born);
-        let (receiver, into) = match self.fit_receiver(ep, &mut budget) {
-            Ok(found) => found.ok_or(Error::NotReady)?,
+        let had = budget;
+        let found = match self.fit_receiver(ep, &mut budget) {
+            Ok(found) => found,
             Err(None) => return Ok(Progress::Preempted),
             Err(Some(e)) => return Err(e),
+        };
+        // As for a call: an error only when nothing has changed.
+        let sent = budget != had;
+        let Some((receiver, into)) = found else {
+            return if sent {
+                Ok(Progress::Preempted)
+            } else {
+                Err(Error::NotReady)
+            };
         };
         let Some(Wait::Receiving { reply, accept, .. }) = self.obj(receiver)?.wait else {
             return Err(Error::Internal);
         };
-        self.hand_over(items, into, accept)?;
+        match self.hand_over(items, into, accept) {
+            Err(e) if sent && e != Error::Internal => return Ok(Progress::Preempted),
+            done => done?,
+        }
         self.obj_mut(reply.0)?.holds = None;
         let r = self.obj_mut(receiver)?;
         r.wait = None;

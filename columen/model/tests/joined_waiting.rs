@@ -14,10 +14,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use columen_model::{
     Access, Error, JoinBroken, JoinError, JoinOutcome, JoinRules, JoinStep, Joined,
-    KernelCall as Call, Kind, ObjId, Rights, SlotAddr, SlotRef, State, Wait,
+    KernelCall as Call, Kind, ObjId, Progress, Rights, SlotAddr, SlotRef, State, Wait,
 };
 
-const CN: usize = 20;
+const CN: usize = 24;
 type S = State<18, CN>;
 type J<const K: usize> = Joined<18, CN, K>;
 
@@ -139,9 +139,9 @@ fn delete(slot: SlotRef, budget: u32) -> Call {
 /// not blocked), in the address space its thread holds a capability to.
 /// Always: no thread waits without a root CNode and an address space,
 /// and no two cores run one thread.
-fn sound<const K: usize>(m: &J<K>, threads: [ObjId; 2]) -> Result<(), &'static str> {
+fn sound<const K: usize>(m: &J<K>, threads: &[ObjId]) -> Result<(), &'static str> {
     let s = m.caps();
-    for t in threads {
+    for t in threads.iter().copied() {
         if s.object_kind(t) != Some(Kind::Thread) || s.wait_of(t).is_none() {
             continue;
         }
@@ -199,7 +199,7 @@ fn a_thread_that_blocks_leaves_its_core_and_runs_again_when_dispatched() {
 
     assert_eq!(call(&mut m, 0, calls(Some(true))), JoinOutcome::Done);
     m.check().unwrap();
-    sound(&m, [a, b]).unwrap();
+    sound(&m, &[a, b]).unwrap();
     assert_eq!(m.running(0), None);
     assert!(matches!(m.caps().wait_of(a), Some(Wait::Calling { .. })));
     // Nothing is in flight, and nothing was unmapped yet.
@@ -211,7 +211,7 @@ fn a_thread_that_blocks_leaves_its_core_and_runs_again_when_dispatched() {
     // The meeting takes the mapping out with the capability: a record.
     assert_eq!(call(&mut m, 1, RECV), JoinOutcome::Waiting);
     m.check().unwrap();
-    sound(&m, [a, b]).unwrap();
+    sound(&m, &[a, b]).unwrap();
     assert!(m.caps().cap(root(IN)).unwrap().is_some());
     assert!(m.caps().cap(slot(x, GIFT)).unwrap().is_none());
     assert_eq!(m.caps().mapping(root(IN)), Ok(None));
@@ -242,7 +242,7 @@ fn a_thread_that_blocks_leaves_its_core_and_runs_again_when_dispatched() {
     step(&mut m, JoinStep::SaveFpu { core: 0 });
     assert_eq!(step(&mut m, dispatch(2, A)), JoinOutcome::Stepped);
     m.check().unwrap();
-    sound(&m, [a, b]).unwrap();
+    sound(&m, &[a, b]).unwrap();
 }
 
 /// The receiver first: it leaves its core, and the call that meets it
@@ -259,7 +259,7 @@ fn a_receiver_that_waits_is_woken_by_the_call_and_dispatched_later() {
     m.check().unwrap();
     assert_eq!(call(&mut m, 0, calls(None)), JoinOutcome::Done);
     m.check().unwrap();
-    sound(&m, [a, b]).unwrap();
+    sound(&m, &[a, b]).unwrap();
     // The caller is held by the Reply object and off its core; the
     // receiver can run and runs nowhere.
     assert_eq!((m.running(0), m.running(1)), (None, None));
@@ -268,7 +268,7 @@ fn a_receiver_that_waits_is_woken_by_the_call_and_dispatched_later() {
     assert_eq!(call(&mut m, 1, ANSWER), JoinOutcome::Done);
     assert_eq!(step(&mut m, dispatch(0, A)), JoinOutcome::Stepped);
     m.check().unwrap();
-    sound(&m, [a, b]).unwrap();
+    sound(&m, &[a, b]).unwrap();
 }
 
 /// Only a thread calls or receives, and it names slots from its own
@@ -314,7 +314,7 @@ fn a_thread_destroyed_in_steps_stays_while_a_core_may_run_it() {
     // core 1 is told, and core 0 waits.
     assert_eq!(call(&mut m, 0, delete(root(A), 1)), JoinOutcome::Waiting);
     m.check().unwrap();
-    sound(&m, [a, b]).unwrap();
+    sound(&m, &[a, b]).unwrap();
     assert_eq!(m.caps().is_zombie(root(A)), Ok(true));
     assert_eq!(m.running(1), Some(a));
     // Core 2 finishes the destruction meanwhile. Core 1 still runs the
@@ -386,7 +386,7 @@ fn stopping_a_thread_that_waits_needs_no_core() {
         step(&mut m, JoinStep::SaveFpu { core: 0 });
         assert_eq!(call(&mut m, 1, stop), JoinOutcome::Done, "{stop:?}");
         m.check().unwrap();
-        sound(&m, [a, b]).unwrap();
+        sound(&m, &[a, b]).unwrap();
         assert_eq!(m.caps().waiters(ep), 0, "{stop:?}");
         assert!(!m.is_waiting(1));
     }
@@ -433,6 +433,10 @@ fn steps() -> Vec<JoinStep> {
         Call::Revoke {
             slot: root(FRAME),
             budget: BIG,
+        },
+        Call::Revoke {
+            slot: S::BOOT_UNTYPED_SLOT,
+            budget: 1,
         },
         Call::SetRoot {
             thread: root(A),
@@ -487,6 +491,37 @@ struct Seen {
     kept: usize,
     /// A send-away loop ran out of budget.
     preempted: usize,
+    /// Steps taken while a revoke was part done, and those of them
+    /// that were a round of that revoke.
+    during: usize,
+    rounds: usize,
+    /// A step by anyone that left a revoke with more to do than before.
+    grew: usize,
+    /// A round of a revoke that left it with as much to do as before.
+    idle: usize,
+}
+
+/// The slots revokes are made through here.
+const REVOKED: [SlotRef; 3] = [root(EP), root(CROWD_EP), S::BOOT_UNTYPED_SLOT];
+
+/// What a revoke in progress on `slot` still has to do: the rounds of
+/// one step it takes to finish with nobody else doing anything. Counted
+/// by doing them on a copy, so it is the work itself and not an
+/// estimate of it.
+fn left_to_do(s: &S, slot: SlotRef) -> Option<usize> {
+    if s.is_revoking(slot) != Ok(true) {
+        return None;
+    }
+    let mut copy = s.clone();
+    for rounds in 1..10_000 {
+        match copy.revoke(slot, 1) {
+            Ok(Progress::Done) => return Some(rounds),
+            Ok(Progress::Preempted) => {}
+            // The slot went with what the revoke destroyed.
+            Err(_) => return Some(rounds),
+        }
+    }
+    panic!("a revoke that never ends");
 }
 
 /// Three starts: nothing running, the caller waiting in its call, the
@@ -504,21 +539,29 @@ fn starts(rules: JoinRules) -> Vec<J<2>> {
 }
 
 fn explore(rules: JoinRules, depth: usize) -> Seen {
+    let ep = obj(&world(), root(EP));
+    explore_from(rules, starts(rules), &steps(), (&ids(&world()), ep), depth)
+}
+
+fn explore_from(
+    rules: JoinRules,
+    mut level: Vec<J<2>>,
+    steps: &[JoinStep],
+    world: (&[ObjId], ObjId),
+    depth: usize,
+) -> Seen {
     let hash = |m: &J<2>| {
         let mut h = DefaultHasher::new();
         m.hash(&mut h);
         h.finish()
     };
-    let threads = ids(&world());
-    let ep = obj(&world(), root(EP));
-    let steps = steps();
+    let (threads, ep) = world;
     let mut seen = Seen::default();
     let mut visited = HashSet::new();
-    let mut level = starts(rules);
     for round in 0..depth {
         let mut next = Vec::new();
         for state in &level {
-            for step in &steps {
+            for step in steps {
                 let mut m = state.clone();
                 let outcome = match m.step(*step) {
                     Ok(o) => o,
@@ -550,22 +593,63 @@ fn explore(rules: JoinRules, depth: usize) -> Seen {
                     if blocks && outcome == JoinOutcome::Waiting {
                         seen.waited += 1;
                     }
-                    // A refused call changed nothing but the queue of
-                    // receivers that could no longer be served.
+                    // A refused call changed nothing.
                     if matches!(outcome, JoinOutcome::Refused(_)) {
-                        assert!(
-                            now == was || now.waiters(ep) < was.waiters(ep),
-                            "{step:?} refused and changed something"
-                        );
+                        assert!(now == was, "{step:?} refused and changed something");
                     }
                     // A loop that sends waiters away and runs out of
                     // budget has sent one away for each unit.
-                    if matches!(call, Call::SendNow { .. }) && outcome == JoinOutcome::Preempted {
-                        assert!(now.waiters(ep) < was.waiters(ep), "{step:?}");
-                        seen.preempted += 1;
+                    let budget = match call {
+                        Call::SendNow { budget, .. }
+                        | Call::Call { budget, .. }
+                        | Call::Recv { budget, .. } => Some(budget),
+                        _ => None,
+                    };
+                    if let (Some(budget), JoinOutcome::Preempted) = (budget, outcome) {
+                        if budget == 0 {
+                            assert!(now == was, "{step:?} without budget changed something");
+                        } else {
+                            assert!(now.waiters(ep) < was.waiters(ep), "{step:?}");
+                            seen.preempted += 1;
+                        }
                     }
                 }
-                for t in threads {
+                for through in REVOKED {
+                    let (Some(before), Some(after)) =
+                        (left_to_do(was, through), left_to_do(now, through))
+                    else {
+                        continue;
+                    };
+                    seen.during += 1;
+                    let own = matches!(
+                        *step,
+                        JoinStep::Call { call: Call::Revoke { slot, .. }, .. } if slot == through
+                    );
+                    if after > before {
+                        if seen.grew == 0 {
+                            eprintln!(
+                                "grew {before} -> {after} through {through:?} after {step:?} -> {outcome:?}"
+                            );
+                        }
+                        seen.grew += 1;
+                    }
+                    let ran = matches!(
+                        outcome,
+                        JoinOutcome::Done | JoinOutcome::Preempted | JoinOutcome::Waiting
+                    );
+                    if own && ran {
+                        seen.rounds += 1;
+                        if after >= before {
+                            if seen.idle == 0 {
+                                eprintln!(
+                                    "idle {before} -> {after} through {through:?} after {step:?} -> {outcome:?}"
+                                );
+                            }
+                            seen.idle += 1;
+                        }
+                    }
+                }
+                for t in threads.iter().copied() {
                     let ended =
                         was.wait_of(t).is_some() && now.answer(t) == Some(Err(Error::Cancelled));
                     if ended {
@@ -607,6 +691,10 @@ fn every_short_interleaving_of_calls_and_receives_keeps_every_invariant() {
         seen.left > 0 && seen.waited > 0 && seen.woken > 0 && seen.cancelled > 0,
         "{seen:?}"
     );
+    // While a revoke is part done, no step of anyone leaves it more to
+    // do, and each of its own rounds leaves it less.
+    assert!(seen.during > 1000 && seen.rounds > 100, "{seen:?}");
+    assert_eq!((seen.grew, seen.idle), (0, 0));
 }
 
 /// The rules that waiting leans on, each switched off, are missed.
@@ -638,4 +726,214 @@ fn each_rule_off_is_found_with_waiting_threads() {
     call(&mut m, 0, delete(root(A), 1));
     call(&mut m, 2, delete(root(A), BIG));
     assert_eq!(m.check(), Err(JoinBroken::FreedThread));
+}
+
+// A second world for the loops that send waiters away: four threads
+// with the root task's CNode as their root, two Reply objects, and an
+// endpoint capability of its own for each thread, which can be taken.
+const C: u16 = 4;
+const D: u16 = 5;
+const TIMES: [u16; 4] = [6, 7, 8, 9];
+const CROWD_SPACE: u16 = 10;
+const CROWD_EP: u16 = 11;
+const REPLIES: [u16; 2] = [12, 13];
+const VIAS: [u16; 2] = [14, 15];
+const ATS: [u16; 2] = [16, 17];
+const INTO: [u16; 2] = [18, 19];
+
+fn crowd() -> S {
+    let mut s = S::boot_with_sched(18).unwrap();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let threads = [A, B, C, D];
+    s.retype(u, Kind::Thread, 0, &threads.map(root)).unwrap();
+    s.retype(u, Kind::SchedContext, 0, &TIMES.map(root))
+        .unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[root(CROWD_SPACE)])
+        .unwrap();
+    s.retype(u, Kind::Endpoint, 0, &[root(CROWD_EP)]).unwrap();
+    s.retype(u, Kind::Reply, 0, &REPLIES.map(root)).unwrap();
+    for (thread, time) in threads.into_iter().zip(TIMES) {
+        s.set_space(root(thread), root(CROWD_SPACE)).unwrap();
+        s.bind_sched(root(thread), root(time)).unwrap();
+        s.configure_sched(S::sched_control_slot(), root(time), true)
+            .unwrap();
+        s.resume(root(thread)).unwrap();
+        s.set_root(root(thread), S::ROOT_CNODE_SLOT, 0).unwrap();
+    }
+    for slot in VIAS.into_iter().chain(ATS) {
+        s.copy(root(CROWD_EP), root(slot), Rights::ALL).unwrap();
+    }
+    s.check().unwrap();
+    s
+}
+
+fn crowd_call(n: usize, budget: u32) -> Call {
+    Call::Call {
+        via: own(VIAS[n]),
+        item: None,
+        into: own(INTO[n]),
+        budget,
+    }
+}
+fn crowd_recv(n: usize, budget: u32) -> Call {
+    Call::Recv {
+        at: own(ATS[n]),
+        reply: own(REPLIES[n]),
+        into: own(INTO[n]),
+        budget,
+    }
+}
+
+/// Two receivers wait and lose their endpoint capabilities; or two
+/// callers queue and lose theirs.
+fn crowd_starts() -> [J<2>; 2] {
+    let mut receivers = J::<2>::new(crowd(), JoinRules::SPEC);
+    let mut callers = receivers.clone();
+    for (n, thread) in [C, D].into_iter().enumerate() {
+        step(&mut receivers, dispatch(1, thread));
+        assert_eq!(
+            call(&mut receivers, 1, crowd_recv(n, BIG)),
+            JoinOutcome::Done
+        );
+        step(&mut receivers, JoinStep::SaveFpu { core: 1 });
+    }
+    for (n, thread) in [A, B].into_iter().enumerate() {
+        step(&mut callers, dispatch(0, thread));
+        assert_eq!(call(&mut callers, 0, crowd_call(n, BIG)), JoinOutcome::Done);
+        step(&mut callers, JoinStep::SaveFpu { core: 0 });
+    }
+    for slot in ATS {
+        assert_eq!(
+            call(&mut receivers, 0, delete(root(slot), BIG)),
+            JoinOutcome::Done
+        );
+    }
+    for slot in VIAS {
+        assert_eq!(
+            call(&mut callers, 0, delete(root(slot), BIG)),
+            JoinOutcome::Done
+        );
+    }
+    receivers.check().unwrap();
+    callers.check().unwrap();
+    [receivers, callers]
+}
+
+/// Review finding C49-1: the loops that send away waiters nobody can
+/// serve, with too small a budget, among cores. Each unit of budget
+/// sends one away; a call without budget changes nothing; the caller
+/// that was preempted stays on its core and makes the call again.
+#[test]
+fn sending_waiters_away_takes_a_round_for_each_among_cores() {
+    let [receivers, callers] = crowd_starts();
+    let ep = obj(receivers.caps(), root(CROWD_EP));
+    let [a, _, c, _] = [A, B, C, D].map(|t| obj(receivers.caps(), root(t)));
+
+    // A caller meets two receivers that can no longer be served.
+    let mut m = receivers.clone();
+    step(&mut m, dispatch(0, A));
+    let before = m.clone();
+    assert_eq!(call(&mut m, 0, crowd_call(0, 0)), JoinOutcome::Preempted);
+    assert!(m == before);
+    assert_eq!(call(&mut m, 0, crowd_call(0, 1)), JoinOutcome::Preempted);
+    assert_eq!(m.caps().waiters(ep), 1);
+    assert_eq!(m.running(0), Some(a));
+    m.check().unwrap();
+    // The next round sends the last one away and goes on to wait.
+    assert_eq!(call(&mut m, 0, crowd_call(0, 1)), JoinOutcome::Done);
+    assert!(matches!(m.caps().wait_of(a), Some(Wait::Calling { .. })));
+    assert_eq!(m.running(0), None);
+    m.check().unwrap();
+
+    // The same for a send, which then finds nobody.
+    let mut m = receivers.clone();
+    let send = Call::SendNow {
+        via: root(CROWD_EP),
+        budget: 1,
+    };
+    // The round that sends the last one away says so, since an error
+    // may change nothing; the send after it gets the error.
+    for left in [1, 0] {
+        assert_eq!(call(&mut m, 0, send), JoinOutcome::Preempted);
+        assert_eq!(m.caps().waiters(ep), left);
+    }
+    assert_eq!(call(&mut m, 0, send), JoinOutcome::Refused(Error::NotReady));
+    m.check().unwrap();
+
+    // A receiver meets two callers that can no longer be served.
+    let mut m = callers.clone();
+    step(&mut m, dispatch(1, C));
+    let before = m.clone();
+    assert_eq!(call(&mut m, 1, crowd_recv(0, 0)), JoinOutcome::Preempted);
+    assert!(m == before);
+    assert_eq!(call(&mut m, 1, crowd_recv(0, 1)), JoinOutcome::Preempted);
+    assert_eq!(m.caps().waiters(ep), 1);
+    assert_eq!(m.running(1), Some(c));
+    m.check().unwrap();
+    assert_eq!(call(&mut m, 1, crowd_recv(0, 1)), JoinOutcome::Done);
+    assert!(matches!(m.caps().wait_of(c), Some(Wait::Receiving { .. })));
+    // The callers sent away can run again, each with its error.
+    assert_eq!(m.caps().answer(a), Some(Err(Error::EmptySlot)));
+    assert!(m.caps().can_run(a));
+    m.check().unwrap();
+}
+
+/// And every interleaving of four steps from those two states, with
+/// budgets of none and one, the other threads coming and going.
+#[test]
+fn every_short_interleaving_of_the_send_away_loops_keeps_every_invariant() {
+    let s = crowd();
+    let threads = [A, B, C, D].map(|t| obj(&s, root(t)));
+    let ep = obj(&s, root(CROWD_EP));
+    let mut calls = vec![
+        Call::SendNow {
+            via: root(CROWD_EP),
+            budget: 1,
+        },
+        Call::Reply {
+            reply: root(REPLIES[0]),
+            item: None,
+        },
+        Call::Suspend { thread: root(D) },
+        delete(root(CROWD_EP), 1),
+        Call::Revoke {
+            slot: root(CROWD_EP),
+            budget: 1,
+        },
+    ];
+    for n in 0..2 {
+        for budget in [0, 1] {
+            calls.extend([crowd_call(n, budget), crowd_recv(n, budget)]);
+        }
+    }
+    let mut steps = Vec::new();
+    for core in 0..2 {
+        steps.extend(
+            calls
+                .iter()
+                .map(|call| JoinStep::Call { core, call: *call }),
+        );
+        steps.extend([A, B, C, D].map(|t| dispatch(core, t)));
+        steps.extend([
+            JoinStep::Yield { core },
+            JoinStep::SaveFpu { core },
+            JoinStep::Serve { core },
+            JoinStep::Resume { core },
+        ]);
+    }
+    let depth = if std::env::var("COLUMEN_FUZZ_STEPS").is_ok() {
+        5
+    } else {
+        4
+    };
+    let seen = explore_from(
+        JoinRules::SPEC,
+        crowd_starts().to_vec(),
+        &steps,
+        (&threads, ep),
+        depth,
+    );
+    assert_eq!(seen.broken, None);
+    assert!(seen.preempted > 0 && seen.left > 0, "{seen:?}");
+    assert_eq!((seen.grew, seen.idle), (0, 0));
 }

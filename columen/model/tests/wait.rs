@@ -611,6 +611,8 @@ fn a_random_walk_keeps_the_waiting_invariants() {
     let mut w = world();
     let fresh = w.s.clone();
     let (mut ok, mut refused, mut met, mut woken) = (0, 0, 0, 0);
+    // Calls that sent receivers away and then met their own error.
+    let mut worked = 0_usize;
     for step in 0..steps {
         if next(400) == 0 {
             w.s = fresh.clone();
@@ -623,7 +625,12 @@ fn a_random_walk_keeps_the_waiting_invariants() {
         let items: &[(u16, Give)] = if next(2) == 0 { &[] } else { &[(any, give)] };
         let before = w.s.clone();
         let r = match next(12) {
-            0 | 1 => w.call(who, via, items),
+            0 | 1 => {
+                let items: Vec<_> = items.iter().map(|(i, g)| (w.at(*i), *g)).collect();
+                let back = BACK.map(|i| w.at(i));
+                w.s.call(who, w.at(via), &items, &back, Accept::ANY, BIG)
+                    .map(|p| worked += usize::from(p == Progress::Preempted))
+            }
             2 | 3 => w.recv(who),
             4 | 5 => {
                 let items: Vec<_> = items.iter().map(|(i, g)| (w.at(*i), *g)).collect();
@@ -631,7 +638,8 @@ fn a_random_walk_keeps_the_waiting_invariants() {
             }
             6 => {
                 let items: Vec<_> = items.iter().map(|(i, g)| (w.at(*i), *g)).collect();
-                w.s.send_now(w.at(via), &items, BIG).whole()
+                w.s.send_now(w.at(via), &items, BIG)
+                    .map(|p| worked += usize::from(p == Progress::Preempted))
             }
             7 => w.s.suspend(root(thread)),
             8 => w.s.resume(root(thread)),
@@ -654,11 +662,8 @@ fn a_random_walk_keeps_the_waiting_invariants() {
             Err(Error::Internal) => panic!("step {step}: internal"),
             Err(_) => {
                 refused += 1;
-                // A refused call or send may have sent away receivers
-                // that could no longer be served.
-                let sent_away = w.s.waiters(w.ep) < before.waiters(w.ep);
                 assert!(
-                    w.s == before || sent_away,
+                    w.s == before,
                     "step {step}: a refused call changed something"
                 );
             }
@@ -677,7 +682,7 @@ fn a_random_walk_keeps_the_waiting_invariants() {
     }
     // The walk went everywhere it was meant to.
     assert!(ok > steps / 20 && refused > steps / 20, "{ok} {refused}");
-    assert!(met > 0 && woken > 0, "{met} {woken}");
+    assert!(met > 0 && woken > 0 && worked > 0, "{met} {woken} {worked}");
 }
 
 /// What the receiver accepts holds whichever side waited first.
@@ -773,7 +778,15 @@ fn a_receiver_whose_capability_is_taken_gets_no_message() {
             w.s.check().unwrap();
             if send {
                 let gift = [(w.at(GIFT), Give::Move)];
+                // The send that sent the receiver away says that it
+                // worked; an error is for a call that changed nothing.
+                assert_eq!(
+                    w.s.send_now(w.at(VIA_A), &gift, BIG),
+                    Ok(Progress::Preempted)
+                );
+                let after = w.s.clone();
                 assert_eq!(w.s.send_now(w.at(VIA_A), &gift, BIG), Err(Error::NotReady));
+                assert!(w.s == after);
             } else {
                 assert_eq!(w.call(w.a, VIA_A, &[(GIFT, Give::Move)]), Ok(()));
                 // The caller waits for a receiver that may receive.
@@ -898,8 +911,11 @@ fn sending_waiters_away_is_paid_for_a_step_each() {
         x.check().unwrap();
         assert!(x.can_run(a));
         if send {
-            assert_eq!(go(&mut x, 1), Err(Error::NotReady));
+            assert_eq!(go(&mut x, 1), Ok(Progress::Preempted));
             assert_eq!(x.waiters(w.ep), 0);
+            let after = x.clone();
+            assert_eq!(go(&mut x, 1), Err(Error::NotReady));
+            assert!(x == after);
         } else {
             assert_eq!(go(&mut x, 1), Ok(Progress::Done));
             assert!(matches!(x.wait_of(a), Some(Wait::Calling { .. })));
@@ -1197,4 +1213,47 @@ fn a_name_does_not_lead_into_a_new_cnode_in_the_old_ones_place() {
     assert!(w.s.cap(slot(x, 2)).unwrap().is_none());
     assert_eq!(w.s.reply(root(REPLY), &[]), Ok(()));
     w.s.check().unwrap();
+}
+
+/// An error changes nothing. A send or call that has sent a receiver
+/// away and then fails for a reason of its own says that it worked, and
+/// meets the error when it is made again.
+#[test]
+fn a_call_that_cleared_the_queue_and_then_fails_reports_its_work() {
+    for send in [false, true] {
+        let mut w = world();
+        w.s.retype(root(MEMORY), Kind::Reply, 0, &[root(FREE[1])])
+            .unwrap();
+        // B waits first, and then its slot is filled. C waits behind
+        // it and takes copies only.
+        w.recv(w.b).unwrap();
+        let c = w.c;
+        w.s.recv(
+            c,
+            root(EP),
+            root(FREE[1]),
+            &[root(FREE[0])],
+            Accept::COPIES,
+            BIG,
+        )
+        .unwrap();
+        w.s.copy(root(SPACE), w.at(OUT[0]), Rights::READ).unwrap();
+        let (a, via, gift) = (w.a, w.at(VIA_A), [(w.at(GIFT), Give::Move)]);
+        let go = |s: &mut S| {
+            if send {
+                s.send_now(via, &gift, BIG)
+            } else {
+                s.call(a, via, &gift, &[], Accept::ANY, BIG)
+            }
+        };
+        assert_eq!(go(&mut w.s), Ok(Progress::Preempted));
+        w.s.check().unwrap();
+        assert_eq!(w.s.answer(w.b), Some(Err(Error::OccupiedSlot)));
+        assert_eq!(w.s.waiters(w.ep), 1);
+        assert!(w.s.can_run(a) && w.has(GIFT));
+        let after = w.s.clone();
+        assert_eq!(go(&mut w.s), Err(Error::NotAccepted));
+        assert!(w.s == after);
+        assert!(matches!(w.s.wait_of(c), Some(Wait::Receiving { .. })));
+    }
 }

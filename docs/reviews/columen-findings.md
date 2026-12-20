@@ -1279,3 +1279,73 @@ Shankar's word.
   queue, and a preempted `Send` shortened it (not reached in the
   enumeration, where budgets of 1 always suffice with one receiver).
 - `State::slots_to_scan` counts two slots for a thread.
+
+## From the review of change set 49 (99f2548..91fbca2), 2026-12-20
+
+No High. The three behaviours kept in change set 49 were accepted.
+
+| Id | Severity | Finding | State |
+|---|---|---|---|
+| (b) | spec | a waiting thread without a SchedContext keeps its wait (the passive server) was only in §5.5 | **written** in §6.1.2 |
+| (c) | spec, for `columen-core` | nothing said the kernel never caches a thread's root CNode per core; a cache would need a record | **written** in §5.5; **on the core gate list** beside C48-3 |
+| C49-1 | medium, coverage | the enumeration never reached a send-away loop cut short by its budget | **fixed** in change set 50: a second world with two receivers, or two callers, that can no longer be served, budgets 0 and 1 |
+| | practice | mutant builds at optimisation level 1 until T-1 is understood | superseded: T-1 is understood, see below |
+
+**T-1 closed, 2026-12-20.** Shankar asked whether the fault was already fixed.
+It is a known and open fault of LLVM since version 17 (Rust 1.73):
+[rust-lang/rust#165204](https://github.com/rust-lang/rust/issues/165204),
+waiting on [llvm-project#237885](https://github.com/llvm/llvm-project/issues/237885).
+The prologue of a function is placed after code that keeps a value in `r11`,
+and the inline stack probe of a frame over 8 pages overwrites it. Our case
+still crashes with rustc 1.97.0, 1.100.1 and the nightly of 2026-12-19; the
+disassembly shows the pattern of the report. With
+`-C llvm-args=-enable-shrink-wrap=false`, the workaround named there, the
+same build runs and the tests see the planted fault. Nothing to report. The
+fault gives wrong values in safe code and need not crash, so
+`scripts/columen-check.sh` now sets that flag for every build of the model,
+and the mutant runs use it at the normal optimisation level. For
+`columen-core`: the same flag for x86-64 kernel builds until the pinned
+compiler has the fix, besides the rule against large frames (C48-3).
+
+## Change set 50: what a revoke has left, with waiters and thread roots, 2026-12-20
+
+- **The measure** (`tests/joined_waiting.rs`): on every state of the
+  enumeration in which a revoke is part done, the test finishes that revoke
+  on a copy, one unit of budget a round, and counts the rounds. No step of
+  any party may leave more rounds than before, and a round of the revoke
+  itself must leave fewer. This is the work itself, not a formula for it, so
+  it cannot forget a kind of object; the older hand-written measure of
+  `tests/joined.rs` is unchanged. About 93,000 states, 83,000 steps taken
+  while a revoke was part done, 3,700 rounds.
+- **Found by it, fixed (C50-1, medium, mine)**: a thread destroyed in steps
+  whose two slots another party had emptied still cost the revoke one round
+  for each empty slot, so a `Delete` by another party could add a round to a
+  revoke in progress. `destroy_step` now passes over a thread's empty slots
+  in the step that finds them.
+- **Found by the new world, fixed (C50-2, medium, mine)**: a `Call` or `Send`
+  that sent receivers away and then failed for its own reason (`NotReady`, or
+  a capability not accepted) returned the error with the queue changed. The
+  capability model allowed that; the several-core model drops whatever a
+  refused call did, so the work was lost there and the same broken receiver
+  was met by every later send. The rule is now one: an error changes nothing,
+  and such a call returns `Preempted` (spec §6.1.2). The random walk of
+  `tests/wait.rs` checks it for every refused call.
+- **C49-1**: `crowd()`, four threads at one endpoint; starts with two
+  receivers, or two callers, whose capabilities have been taken; every
+  interleaving of 4 steps (5 with `COLUMEN_FUZZ_STEPS`) with budgets 0 and 1.
+  A call out of budget with budget 0 changes nothing; with budget 1 it has
+  shortened the queue.
+- **Two bounds accepted and written down** (spec §3.3), for the reviewer to
+  attack: (1) threads may still join the queue of an endpoint whose
+  capabilities are being revoked until its last capability goes, a round
+  each (the alternative, refusing a wait at an endpoint under a revoke,
+  needs the revoke mark on the endpoint object); (2) whoever revokes a
+  thread pays for a root CNode made from other memory when the thread's copy
+  becomes the last capability to it.
+- **Tests and planted faults**: 234 tests (gate threshold 234), check with
+  Verus 8 of 8. All builds with shrink-wrapping off. Planted faults: joined
+  waiting 11 of 11 (four new: the empty-slot skip, the `Preempted` of a send
+  that cleared the queue, each loop's budget), roots 19 of 19 with the two
+  that used to crash now seen at the normal optimisation level, the wait
+  model 33 of 34 (the one missed, w8, has been a redundant check since
+  change set 48).

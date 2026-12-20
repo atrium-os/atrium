@@ -33,6 +33,11 @@ MANIFEST="$ROOT/columen/Cargo.toml"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/columen-check.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 export CARGO_TARGET_DIR="${COLUMEN_TARGET_DIR:-${TMPDIR:-/tmp}/columen-target}"
+# LLVM since 17 can place a function's prologue after code that keeps a
+# value in r11, and the stack probe of a frame over 8 pages then overwrites
+# it (rust-lang/rust#165204, open). The model's states are that large.
+# Keep the prologue at the entry until the fix is in the pinned compiler.
+export RUSTFLAGS="${RUSTFLAGS:-} -C llvm-args=-enable-shrink-wrap=false"
 cd "$WORK"
 
 EXPECT=7
@@ -69,10 +74,10 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/out.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 229 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 234 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
-    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 210 exist}"
+    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 234 exist}"
 fi
 
 # The safety rules are lints in the workspace manifest; make sure nobody

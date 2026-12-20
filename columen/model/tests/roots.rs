@@ -698,3 +698,110 @@ fn a_random_walk_keeps_roots_and_waits_together() {
         "{zombies} {cancels} {met}"
     );
 }
+
+/// What a revoke in progress still has to do: the rounds of one step it
+/// takes to finish with nobody else doing anything, counted by doing
+/// them on a copy.
+fn left_to_do(s: &S, through: SlotRef) -> usize {
+    assert_eq!(s.is_revoking(through), Ok(true));
+    let mut copy = s.clone();
+    for rounds in 1..10_000 {
+        match copy.revoke(through, 1) {
+            Ok(Progress::Done) | Err(_) => return rounds,
+            Ok(Progress::Preempted) => {}
+        }
+    }
+    panic!("a revoke that never ends");
+}
+
+/// The two ways someone else can still add to a revoke in progress,
+/// each bounded, and neither possible once the object in question has
+/// begun to be destroyed.
+///
+/// A thread may begin to wait at an endpoint whose capabilities are
+/// being revoked, until the last of them goes: waking it then is one
+/// step. So the bound of such a revoke is what was below when it began,
+/// one step for each thread that can wait there, and one for each such
+/// endpoint.
+#[test]
+fn a_thread_that_joins_the_queue_costs_a_revoke_one_step() {
+    let mut w = world();
+    assert_eq!(w.s.revoke(root(MEMORY), 1), Ok(Progress::Preempted));
+    w.s.check().unwrap();
+    let before = left_to_do(&w.s, root(MEMORY));
+    // Whichever thread still has its endpoint capability calls.
+    let joined = w.call() == Ok(Progress::Done) || {
+        let b = w.b;
+        w.s.call_at(b, own(EP), &[], &[], Accept::ANY, BIG) == Ok(Progress::Done)
+    };
+    assert!(joined);
+    assert_eq!(w.s.waiters(w.ep), 1);
+    w.s.check().unwrap();
+    // One step to wake it, and one because the endpoint now goes in
+    // steps at all.
+    assert_eq!(left_to_do(&w.s, root(MEMORY)), before + 2);
+    // Round by round it only falls, and the waiter is woken.
+    let mut last = before + 2;
+    while w.s.revoke(root(MEMORY), 1) == Ok(Progress::Preempted) {
+        w.s.check().unwrap();
+        let now = left_to_do(&w.s, root(MEMORY));
+        assert!(now < last, "{last} -> {now}");
+        last = now;
+        // Once the endpoint is being destroyed nobody joins.
+        if w.s.object_kind(w.ep) == Some(Kind::Endpoint) && w.s.caps_to(w.ep) == 1 {
+            let (a, b) = (w.a, w.b);
+            let late = [(a, own(VIA)), (b, own(EP))].map(|(t, via)| {
+                w.s.clone()
+                    .call_at(t, via, &[], &[], Accept::ANY, BIG)
+                    .is_ok_and(|_| true)
+            });
+            let grew = late.iter().any(|joined| *joined);
+            assert!(!grew || left_to_do(&w.s, root(MEMORY)) <= last + 1);
+        }
+    }
+    assert_eq!(w.s.waiters(w.ep), 0);
+    assert_eq!(w.s.object_kind(w.ep), None);
+    w.s.check().unwrap();
+}
+
+/// A thread made from the memory being revoked may hold the last
+/// capability to a root CNode made from other memory, or come to hold
+/// it when the CNode's other holder deletes its own. Destroying that
+/// CNode is then part of the revoke: whoever takes a thread back pays
+/// for the root CNode nobody else kept. The bound is the CNode and what
+/// is in it, and nothing is added once the thread has stopped.
+#[test]
+fn a_root_cnode_from_other_memory_is_paid_for_by_whoever_revokes_the_thread() {
+    let mut w = world();
+    w.s.retype(root(MEMORY), Kind::Thread, 0, &[root(FREE[0])])
+        .unwrap();
+    w.s.retype(U, Kind::CNode, 0, &[root(FREE[1])]).unwrap();
+    let t = obj(&w.s, root(FREE[0]));
+    let c = obj(&w.s, root(FREE[1]));
+    w.s.set_root(root(FREE[0]), root(FREE[1]), 0).unwrap();
+    // Something newer for the first round to remove.
+    w.s.retype(root(MEMORY), Kind::Endpoint, 0, &[slot(w.x, SPARE)])
+        .unwrap();
+    assert_eq!(w.s.revoke(root(MEMORY), 1), Ok(Progress::Preempted));
+    assert_eq!(w.s.thread_root(t), Some(c));
+    let before = left_to_do(&w.s, root(MEMORY));
+    // The other holder gives its capability up: the thread's is the last.
+    assert_eq!(w.s.delete(root(FREE[1]), BIG), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert_eq!(w.s.thread_root(t), Some(c));
+    let after = left_to_do(&w.s, root(MEMORY));
+    assert!(
+        after > before && after <= before + CN + 6,
+        "{before} -> {after}"
+    );
+    let mut last = after;
+    while w.s.revoke(root(MEMORY), 1) == Ok(Progress::Preempted) {
+        w.s.check().unwrap();
+        let now = left_to_do(&w.s, root(MEMORY));
+        assert!(now < last, "{last} -> {now}");
+        last = now;
+    }
+    assert_eq!(w.s.object_kind(t), None);
+    assert_eq!(w.s.object_kind(c), None);
+    assert!(w.s.is_quiescent());
+}
