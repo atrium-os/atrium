@@ -101,3 +101,32 @@ Firmware headers, parsed on the host by the kmod's own `fw.rs`:
 headers that the RDNA4 parsers refuse; `gc_10_3_6_rlc` is v2.2;
 `psp_13_0_5_ta` is v2.0 with three binaries and no SOS image. Stage 1
 starts with v1.0 header support.
+
+### Stage 1, first steps (2026-12-20)
+
+`rs/fw.rs` reads the v1.0 containers: `GfxV1Fw` (CE/PFP/ME/MEC/MEC2,
+`gfx_firmware_header_v1_0`, jump table checked to lie inside the array;
+`ucode_without_jt` only when the table ends it), `SdmaV1Fw`
+(`sdma_firmware_header_v1_0`) and `PspTocV1`. Each is its own type, so
+the RDNA4 callers still refuse v1 files (host tests assert both ways). Every
+`gc_10_3_6`, `sdma_5_2_6` and `psp_13_0_5` file parses; all jump tables
+end their arrays (MEC: `@0x415b0+0x380`).
+
+The APU's SMU mailbox is outside BAR5. SMU 13.0.5 uses `C2PMSG_2` (message),
+`C2PMSG_34` (argument) and `C2PMSG_33` (response) at MP1 segment 0 plus
+`0xeae142`.. dwords, about 59 MiB in. The driver reaches it through
+NBIO 7.2's `PCIE_INDEX2`/`PCIE_DATA2` pair (BAR5 `0x38`/`0x3c` with
+NBIF base 0), which the RDNA4 module never needed: an indirect register
+path is a stage 2 prerequisite. The probe checks the pair against a
+directly readable register (`RCC_CONFIG_MEMSIZE`, `0x800` both ways)
+before trusting it.
+
+Pre-driver state read in the guest ([log](../igpu-runs/igpu-20261220T180941Z/status.txt)):
+SMU response register `1` (idle, last message OK), PSP SOS alive.
+MMHUB 2.4.1 places the carve-out at `FB_LOCATION` `0xf400`..`0xf47f`
+(MC `0xF4_0000_0000`..`0xF4_7FFF_FFFF`, the range Linux reports), system
+aperture `0x3d0000`..`0x3d1fff`. GC 10.3.6 is powered
+(`GB_ADDR_CONFIG` `0x42`) with the ME and MEC halted
+(`CP_ME_CNTL` `0x15000000`, `CP_MEC_CNTL` `0x50000000`) and the RLC
+stopped (`RLC_CNTL` 0): nothing ran microcode since power-on, which is the
+state the driver starts from on every boot.

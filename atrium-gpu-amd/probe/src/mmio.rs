@@ -117,6 +117,22 @@ impl Device {
     }
 }
 
+impl Device {
+    /// Read a register past the end of BAR5 through NBIO's PCIE_INDEX2 /
+    /// PCIE_DATA2 pair (`index`, `data` are byte offsets in BAR5; `addr` is
+    /// the register's byte address). Refused, before any write, when a GPU
+    /// driver owns the device: the pair is shared with it.
+    pub fn read_indirect(&mut self, index: usize, data: usize, addr: u64) -> Result<u32, String> {
+        if !self.writable {
+            return Err("a GPU driver owns the device and PCIE_INDEX2 is shared with it".into());
+        }
+        let a = u32::try_from(addr).map_err(|_| format!("indirect address {addr:#x} past 32 bits"))?;
+        self.write32(index, a);
+        let _ = self.read32(index); // post the index write before reading data
+        Ok(self.read32(data))
+    }
+}
+
 /// Normalise a PCI address to pciconf's selector: "3:0:0", "0:3:0:0",
 /// "03:00.0", "0000:03:00.0" and "pci0:3:0:0" all give "pci0:3:0:0".
 /// Anything else (e.g. a device name like vgapci0) passes through.

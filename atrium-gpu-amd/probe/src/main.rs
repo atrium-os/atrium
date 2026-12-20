@@ -194,7 +194,7 @@ fn pci(dev: &str, vram_top: bool, save: Option<&str>, status: bool, disc_file: O
     println!("RCC_CONFIG_MEMSIZE = {memsize:#x} ({} MiB VRAM)", memsize);
     if let Some(f) = disc_file {
         let bin = std::fs::read(f).unwrap_or_else(|e| die(&format!("{f}: {e}")));
-        if status { print_status(&m, &bin); } else { print_discovery(&bin); }
+        if status { print_status(&mut m, &bin); } else { print_discovery(&bin); }
         return;
     }
     if !vram_top {
@@ -211,20 +211,54 @@ fn pci(dev: &str, vram_top: bool, save: Option<&str>, status: bool, disc_file: O
         std::fs::write(p, &bin).unwrap_or_else(|e| die(&format!("{p}: {e}")));
         println!("saved {} bytes to {p}", bin.len());
     }
-    if status { print_status(&m, &bin); } else { print_discovery(&bin); }
+    if status { print_status(&mut m, &bin); } else { print_discovery(&bin); }
 }
 
 /// Mailbox registers by IP version: (block, offset within base segment,
 /// base index, name). Offsets from the MIT-licensed mp_*_offset.h; only
 /// versions checked against those headers are listed, anything else is
 /// reported as unsupported rather than guessed.
-fn status_regs(hw: u16, major: u8) -> Option<&'static [(usize, usize, &'static str)]> {
+fn status_regs(hw: u16, major: u8, minor: u8, rev: u8) -> Option<&'static [(usize, usize, &'static str)]> {
     use discovery::hwid::*;
-    match (hw, major) {
+    match (hw, major, minor, rev) {
+        // MP1 (SMU) 13.0.5, the RDNA2 APU (smu_v13_0_5_ppt.c): message in
+        // C2PMSG_2, argument in C2PMSG_34, response in C2PMSG_33. These sit
+        // past BAR5 and are read through the NBIO indirect pair.
+        (MP1, 13, 0, 5) => Some(&[
+            (0xbee142 + 0xb00000 / 4, 0, "C2PMSG_2 (msg)"),
+            (0xbee262 + 0xb00000 / 4, 0, "C2PMSG_34 (arg)"),
+            (0xbee261 + 0xb00000 / 4, 0, "C2PMSG_33 (resp)"),
+        ]),
+        // MMHUB 2.3/2.4 (mmhub_2_3_0_offset.h, segment 1): the VRAM carve-out
+        // in the GPU's address space, as the platform left it.
+        (MMHUB, 2, 3, _) | (MMHUB, 2, 4, _) => Some(&[
+            (0x8ec, 1, "MMMC_VM_FB_LOCATION_BASE"),
+            (0x8ed, 1, "MMMC_VM_FB_LOCATION_TOP"),
+            (0x8d7, 1, "MMMC_VM_FB_OFFSET"),
+            (0x8ee, 1, "MMMC_VM_AGP_TOP"),
+            (0x8ef, 1, "MMMC_VM_AGP_BOT"),
+            (0x8f0, 1, "MMMC_VM_AGP_BASE"),
+            (0x8f1, 1, "MMMC_VM_SYSTEM_APERTURE_LOW"),
+            (0x8f2, 1, "MMMC_VM_SYSTEM_APERTURE_HIGH"),
+        ]),
+        // GC 10.3 (gc_10_3_0_offset.h): powered? how far did the RLC get?
+        (GC, 10, 3, _) => Some(&[
+            (0x13de, 0, "GB_ADDR_CONFIG"),
+            (0x0da4, 0, "GRBM_STATUS"),
+            (0x0da2, 0, "GRBM_STATUS2"),
+            (0x0f40, 0, "CP_STAT"),
+            (0x0f56, 0, "CP_ME_CNTL"),
+            (0x0f55, 0, "CP_MEC_CNTL"),
+            (0x4c00, 1, "RLC_CNTL"),
+            (0x4c04, 1, "RLC_STAT"),
+            (0x4c43, 1, "RLC_PG_CNTL"),
+            (0x4e6e, 1, "RLC_GPM_STAT"),
+            (0x4e8d, 1, "RLC_RLCS_BOOTLOAD_STATUS"),
+        ]),
         // MP0 (PSP) 13.x/14.x: C2PMSG_35 bootloader mailbox (bit 31 = ready),
         // C2PMSG_64 ring/GPCOM mailbox (bit 31 = response), C2PMSG_81 sOS
         // sign of life (non-zero = sOS running), 58-63/79-80 scratch.
-        (MP0, 13) | (MP0, 14) => Some(&[
+        (MP0, 13, _, _) | (MP0, 14, _, _) => Some(&[
             (0x63, 0, "C2PMSG_35 (bootloader mbox)"),
             (0x80, 0, "C2PMSG_64 (ring mbox)"),
             (0x91, 0, "C2PMSG_81 (sOS sign of life)"),
@@ -232,7 +266,7 @@ fn status_regs(hw: u16, major: u8) -> Option<&'static [(usize, usize, &'static s
             (0x7e, 0, "C2PMSG_62"), (0x7f, 0, "C2PMSG_63"),
         ]),
         // MP1 (SMU) 13.x/14.x: message / argument / response mailboxes.
-        (MP1, 13) | (MP1, 14) => Some(&[
+        (MP1, 13, _, _) | (MP1, 14, _, _) => Some(&[
             (0x82, 1, "C2PMSG_66 (msg)"),
             (0x92, 1, "C2PMSG_82 (arg)"),
             (0x9a, 1, "C2PMSG_90 (resp)"),
@@ -241,7 +275,7 @@ fn status_regs(hw: u16, major: u8) -> Option<&'static [(usize, usize, &'static s
         // the GPU's address space, as the VBIOS left it. FB_LOCATION_* are in
         // 16 MiB units (<< 24); stage 3 puts the PSP buffers in VRAM at
         // MC = (FB_LOCATION_BASE << 24) + offset.
-        (MMHUB, 4) => Some(&[
+        (MMHUB, 4, _, _) => Some(&[
             (0x554, 0, "MMMC_VM_FB_LOCATION_BASE"),
             (0x555, 0, "MMMC_VM_FB_LOCATION_TOP"),
             (0x4c7, 0, "MMMC_VM_FB_OFFSET"),
@@ -253,7 +287,7 @@ fn status_regs(hw: u16, major: u8) -> Option<&'static [(usize, usize, &'static s
         ]),
         // GC 12.x (gc_12_0_0_offset.h): is graphics powered, and how far did
         // the RLC/IMU boot get? GB_ADDR_CONFIG is never 0 on a powered GC.
-        (GC, 12) => Some(&[
+        (GC, 12, _, _) => Some(&[
             (0x13de, 0, "GB_ADDR_CONFIG"),
             (0x0da4, 0, "GRBM_STATUS"),
             (0x0da2, 0, "GRBM_STATUS2"),
@@ -273,15 +307,39 @@ fn status_regs(hw: u16, major: u8) -> Option<&'static [(usize, usize, &'static s
     }
 }
 
-fn print_status(m: &mmio::Device, bin: &[u8]) {
+/// NBIO's indirect register pair for this part, as byte offsets in BAR5:
+/// PCIE_INDEX2 / PCIE_DATA2 (nbio_7_2_0_offset.h, used for NBIF 7.2-7.5).
+fn indirect_pair(d: &discovery::Discovery) -> Option<(usize, usize)> {
+    let ip = d.find(discovery::hwid::NBIF, 0).ok()??;
+    match (ip.major, ip.minor) {
+        (7, 2..=5) => {
+            let base = *ip.bases().first()? as usize;
+            Some(((base + 0xe) * 4, (base + 0xf) * 4))
+        }
+        _ => None,
+    }
+}
+
+fn print_status(m: &mut mmio::Device, bin: &[u8]) {
     let d = discovery::Discovery::parse(bin).unwrap_or_else(|e| die(&format!("discovery: {e:?}")));
+    let mut pair = indirect_pair(&d);
+    // Positive control: a register BAR5 also reaches directly must read the
+    // same through the indirect pair, or the pair is not trusted.
+    if let Some((i, dt)) = pair {
+        let direct = m.read32(mmio::RCC_CONFIG_MEMSIZE);
+        match m.read_indirect(i, dt, mmio::RCC_CONFIG_MEMSIZE as u64) {
+            Ok(v) if v == direct => println!("indirect pair @ {i:#x}/{dt:#x}: self-check ok ({v:#x})"),
+            Ok(v) => { println!("indirect pair @ {i:#x}/{dt:#x}: self-check FAILED ({v:#x} != {direct:#x})"); pair = None; }
+            Err(e) => { println!("indirect pair: {e}"); pair = None; }
+        }
+    }
     for hw in [discovery::hwid::MP0, discovery::hwid::MP1, discovery::hwid::MMHUB, discovery::hwid::GC] {
         let ip = match d.find(hw, 0) {
             Ok(Some(ip)) => ip,
             _ => { println!("{}: not in the discovery table", hw_name(hw)); continue; }
         };
         println!("{} v{}.{}.{}", hw_name(hw), ip.major, ip.minor, ip.revision);
-        let Some(regs) = status_regs(hw, ip.major) else {
+        let Some(regs) = status_regs(hw, ip.major, ip.minor, ip.revision) else {
             println!("  unsupported version: no register map, nothing read");
             continue;
         };
@@ -289,7 +347,13 @@ fn print_status(m: &mmio::Device, bin: &[u8]) {
             let Some(&base) = ip.bases().get(idx) else { println!("  {name}: no base {idx}"); continue };
             let byte = ((base as usize) + off) * 4;
             if byte + 4 > m.len() {
-                println!("  {name}: offset {byte:#x} outside BAR5");
+                match pair {
+                    Some((i, dt)) => match m.read_indirect(i, dt, byte as u64) {
+                        Ok(v) => println!("  {name:<28} @ {byte:#08x} = {v:#010x} (indirect)"),
+                        Err(e) => println!("  {name}: offset {byte:#x} outside BAR5: {e}"),
+                    },
+                    None => println!("  {name}: offset {byte:#x} outside BAR5, no indirect pair known"),
+                }
                 continue;
             }
             println!("  {name:<28} @ {byte:#08x} = {:#010x}", m.read32(byte));

@@ -1,0 +1,46 @@
+vgapci0@pci0:0:5:0:	class=0x030000 rev=0xc2 hdr=0x00 vendor=0x1002 device=0x13c0 subvendor=0x1462 subdevice=0x7e86
+    vendor     = 'Advanced Micro Devices, Inc. [AMD/ATI]'
+    device     = 'Granite Ridge [Radeon Graphics]'
+    class      = display
+    subclass   = VGA
+    bar   [10] = type Prefetchable Memory, range 64, base 0x200000000000, size 268435456, enabled
+    bar   [18] = type Prefetchable Memory, range 64, base 0x200010000000, size 2097152, enabled
+    bar   [20] = type I/O Port, range 32, base 0xc000, size 256, enabled
+    bar   [24] = type Memory, range 32, base 0xc0000000, size 524288, enabled
+
+BAR5 mapped 524288 bytes
+RCC_CONFIG_MEMSIZE = 0x800 (2048 MiB VRAM)
+indirect pair @ 0x38/0x3c: self-check ok (0x800)
+MP0(PSP) v13.0.5
+  C2PMSG_35 (bootloader mbox)  @ 0x05818c = 0xffffffff
+  C2PMSG_64 (ring mbox)        @ 0x058200 = 0x80000000
+  C2PMSG_81 (sOS sign of life) @ 0x058244 = 0x002dd691
+  C2PMSG_60                    @ 0x0581f0 = 0x00000000
+  C2PMSG_61                    @ 0x0581f4 = 0x00000000
+  C2PMSG_62                    @ 0x0581f8 = 0x00000000
+  C2PMSG_63                    @ 0x0581fc = 0x00084582
+MP1(SMU) v13.0.5
+  C2PMSG_2 (msg)               @ 0x3b10508 = 0x00000000 (indirect)
+  C2PMSG_34 (arg)              @ 0x3b10988 = 0x00000000 (indirect)
+  C2PMSG_33 (resp)             @ 0x3b10984 = 0x00000001 (indirect)
+MMHUB v2.4.1
+  MMMC_VM_FB_LOCATION_BASE     @ 0x06a3b0 = 0x0000f400
+  MMMC_VM_FB_LOCATION_TOP      @ 0x06a3b4 = 0x0000f47f
+  MMMC_VM_FB_OFFSET            @ 0x06a35c = 0x00000fe0
+  MMMC_VM_AGP_TOP              @ 0x06a3b8 = 0x00000000
+  MMMC_VM_AGP_BOT              @ 0x06a3bc = 0x00000000
+  MMMC_VM_AGP_BASE             @ 0x06a3c0 = 0x00000000
+  MMMC_VM_SYSTEM_APERTURE_LOW  @ 0x06a3c4 = 0x003d0000
+  MMMC_VM_SYSTEM_APERTURE_HIGH @ 0x06a3c8 = 0x003d1fff
+GC v10.3.6
+  GB_ADDR_CONFIG               @ 0x0098f8 = 0x00000042
+  GRBM_STATUS                  @ 0x008010 = 0x00003028
+  GRBM_STATUS2                 @ 0x008008 = 0x00000008
+  CP_STAT                      @ 0x008680 = 0x00000000
+  CP_ME_CNTL                   @ 0x0086d8 = 0x15000000
+  CP_MEC_CNTL                  @ 0x0086d4 = 0x50000000
+  RLC_CNTL                     @ 0x03b000 = 0x00000000
+  RLC_STAT                     @ 0x03b010 = 0x00000000
+  RLC_PG_CNTL                  @ 0x03b10c = 0x00000000
+  RLC_GPM_STAT                 @ 0x03b9b8 = 0x00f40016
+  RLC_RLCS_BOOTLOAD_STATUS     @ 0x03ba34 = 0x00000000
