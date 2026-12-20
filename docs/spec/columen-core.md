@@ -160,6 +160,21 @@ pub trait Mem {
   its address; the constructor loads it and returns `Fault` on a mismatch, in release
   builds too. The gate checks that the two constructors from a raw address appear in the
   handle module and nowhere else, and that module is the first to get Verus proofs.
+- **What the check word is** (review of K1, first part): SipHash-1-3, keyed with 128 bits
+  taken at boot, over the address, the birth stamp and every field that is fixed when the
+  thing is made or set once and never cleared. For a header that is word 0 (body, size,
+  kind), the parent, the device and zeroed flags and the sealed flag (`Seal` writes the
+  check again); for a slot the object, kind, rights and badge. Counts, tree links and the
+  flags of a destruction are outside it. A link that must hold is followed with
+  `from_link` and a mismatch is a `Fault`; a link that may dangle is followed with
+  `lookup(address, birth stamp)` and a mismatch means the thing is gone.
+- **Where the key comes from**: on x86-64 `RDSEED` with retries, then `RDRAND`, mixed with
+  what the loader passes from `EFI_RNG_PROTOCOL`; on arm64 `RNDR` where the processor has
+  it, otherwise the loader's value. With none of them the kernel still boots and the boot
+  information says the key is weak, for the root task to report: the key guards against
+  the kernel's own wrong links, so refusing to boot would be out of proportion.
+- **Cost to measure at M1**: one SipHash per capability read, three to six per call; the
+  number goes beside the IPC round trip before the design is called settled.
 - What this buys: no aliasing argument anywhere in the logic (there are no references to
   alias), the same code runs on the host bit for bit, and the trusted part of memory
   access is two functions.

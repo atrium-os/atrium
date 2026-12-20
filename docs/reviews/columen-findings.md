@@ -1609,3 +1609,10 @@ Planted faults (`/tmp/k1m/run.py`, 11): ten caught. The one that escapes
 removes the kind comparison in `cap()`, which the check word now makes
 unreachable (a changed kind already fails the check); it stays as a second
 line. Gate threshold 258 tests, 10 in `columen-core`.
+
+Second answer of the review (240db95): all three closed, nothing new. Taken in
+the next commit: the sealed flag is under the header's check and `Header::seal`
+writes the check again (a cleared flag is a header that does not verify); the
+source of the boot key and the cost to measure at M1 are in columen-core.md §4;
+owed with the tree operations: a test that a move leaves the source all zero
+and the destination verifying. Gate threshold 259.

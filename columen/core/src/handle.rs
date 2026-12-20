@@ -105,12 +105,14 @@ impl Header {
     }
 
     /// The self-check of a header: its address, its birth stamp, and of
-    /// words 0 and 1 everything that is fixed when the header is made
-    /// (the flags that change later are left out).
+    /// words 0 and 1 everything that is fixed when the header is made,
+    /// and the sealed flag, which is set once and never cleared (`seal`
+    /// writes the check again). The flags of a destruction are left out.
     fn check(keys: Keys, at: Phys, born: u64, w0: u64, w1: u64) -> u64 {
         let fixed = ADDRESS.get(w1)
             | header::DEVICE.set(0, header::DEVICE.get(w1)).unwrap_or(0)
-            | header::ZEROED.set(0, header::ZEROED.get(w1)).unwrap_or(0);
+            | header::ZEROED.set(0, header::ZEROED.get(w1)).unwrap_or(0)
+            | header::SEALED.set(0, header::SEALED.get(w1)).unwrap_or(0);
         keys.check([at.raw(), born, w0, fixed])
     }
 
@@ -238,6 +240,42 @@ impl Header {
     /// `NoMemory` from the memory.
     pub fn is_zeroed<M: Mem>(self, m: &M) -> Result<bool, Fault> {
         Ok(header::ZEROED.get(word(m, self.0, header::PARENT)?) != 0)
+    }
+
+    /// Whether the object is sealed.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn is_sealed<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+        Ok(header::SEALED.get(word(m, self.0, header::PARENT)?) != 0)
+    }
+
+    /// Seal the object, for good. The check word is written again with
+    /// the flag in it, so that a header whose flag was cleared by
+    /// anything else no longer verifies. The caller holds the lock.
+    ///
+    /// # Errors
+    /// `NotAnObject` if the header does not verify as it stands;
+    /// `Corrupt` if the word cannot hold the flag; `NoMemory` from the
+    /// memory.
+    pub(crate) fn seal<M: Mem>(self, m: &mut M, keys: Keys) -> Result<(), Fault> {
+        if !Self::verified(m, keys, self.0)? {
+            return Err(Fault::NotAnObject(self.0));
+        }
+        let w1 = header::SEALED
+            .set(word(m, self.0, header::PARENT)?, 1)
+            .ok_or(Fault::Corrupt(self.0))?;
+        let born = word(m, self.0, header::BORN)?;
+        let w0 = word(m, self.0, header::BODY)?;
+        // The check first: between the two stores the header fails to
+        // verify, which is the safe way to be caught half done.
+        set_word(
+            m,
+            self.0,
+            header::CHECK,
+            Self::check(keys, self.0, born, w0, w1),
+        )?;
+        set_word(m, self.0, header::PARENT, w1)
     }
 
     /// How many capabilities name the object.
@@ -714,6 +752,36 @@ mod tests {
         assert_eq!(
             SlotAt::lookup(&m, KEYS, link + 64, 51),
             Err(Fault::BadAddress(link + 64))
+        );
+    }
+
+    #[test]
+    fn a_seal_is_under_the_check_word() {
+        let (mut m, h) = world();
+        assert_eq!(h.is_sealed(&m), Ok(false));
+        let w1 = h.at().word(crate::layout::header::PARENT).unwrap();
+        // The flag set by anything but `seal` is a header that does not verify.
+        let open = m.load(w1).unwrap();
+        m.store(w1, crate::layout::header::SEALED.set(open, 1).unwrap())
+            .unwrap();
+        assert_eq!(
+            Header::from_link(&m, KEYS, h.at().raw()),
+            Err(Fault::NotAnObject(h.at()))
+        );
+        assert_eq!(h.seal(&mut m, KEYS), Err(Fault::NotAnObject(h.at())));
+        m.store(w1, open).unwrap();
+        h.seal(&mut m, KEYS).unwrap();
+        assert_eq!(h.is_sealed(&m), Ok(true));
+        assert_eq!(Header::from_link(&m, KEYS, h.at().raw()), Ok(h));
+        // Sealing again changes nothing.
+        let sealed = m.clone();
+        h.seal(&mut m, KEYS).unwrap();
+        assert!(m == sealed);
+        // And the flag cleared is caught the same way.
+        m.store(w1, open).unwrap();
+        assert_eq!(
+            Header::from_link(&m, KEYS, h.at().raw()),
+            Err(Fault::NotAnObject(h.at()))
         );
     }
 
