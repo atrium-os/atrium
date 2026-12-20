@@ -77,6 +77,9 @@ pub struct Translation {
     /// It stands for the address: two mappings of one frame in one
     /// address space are two translations (review finding C23-2).
     made: u64,
+    /// The page table the entry was read from, with its birth stamp.
+    table: ObjId,
+    table_born: u64,
 }
 
 /// A table pointer a core or the IOMMU remembers: this table is where
@@ -291,9 +294,9 @@ struct Record<const O: usize, const K: usize> {
     /// The address spaces destroyed, or that a page table was taken out
     /// of, by object, with their birth stamps.
     spaces: [Option<u64>; O],
-    /// The page tables taken out, by object: held until the record is
-    /// retired.
-    tables: [bool; O],
+    /// The page tables taken out, by object, with their birth stamps:
+    /// held until the record is retired.
+    tables: [Option<u64>; O],
     /// The cores that have not answered yet.
     waiting: [bool; K],
     /// Whether the IOMMU has yet to answer.
@@ -311,6 +314,24 @@ impl<const O: usize, const K: usize> Record<O, K> {
         self.spaces.get(usize::from(space.0)).copied().flatten() == Some(born)
     }
 
+    fn names_table(&self, table: ObjId, born: u64) -> bool {
+        self.tables.get(usize::from(table.0)).copied().flatten() == Some(born)
+    }
+
+    /// Whether this record is the one that tells of the translation's
+    /// removal: it names the mapping, or the table the entry was in, or
+    /// it destroyed the address space. A record that names the address
+    /// space because another table left it says nothing about this
+    /// translation, however many of them follow one another (review
+    /// finding C25-1).
+    fn tells_of(&self, t: &Translation, space_gone: bool) -> bool {
+        self.mappings.iter().flatten().any(|m| m == t)
+            || self.names_table(t.table, t.table_born)
+            || (space_gone && self.names_space(t.space, t.space_born))
+    }
+
+    /// What a party forgets when it answers: wider than `tells_of`, the
+    /// whole of every address space named.
     fn covers(&self, t: &Translation) -> bool {
         self.mappings.iter().flatten().any(|m| m == t) || self.names_space(t.space, t.space_born)
     }
@@ -414,6 +435,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 access: m.access,
                 dma: m.dma,
                 made,
+                table: m.table,
+                table_born: m.table_born,
             },
             caps.mapping_live(&m),
             Walk {
@@ -624,7 +647,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                         self.caps.let_go(m.frame).map_err(|_| JoinError::Internal)?;
                     }
                 }
-                for (id, _) in record.tables.iter().enumerate().filter(|(_, t)| **t) {
+                let held = record
+                    .tables
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.is_some());
+                for (id, _) in held.filter(|_| self.rules.hold_tables) {
                     let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
                     self.caps
                         .let_go(ObjId(id))
@@ -753,13 +781,16 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             Progress::Done => JoinOutcome::Done,
             Progress::Preempted => JoinOutcome::Preempted,
         };
-        // A mapping into a destroyed address space or DMA domain is not
-        // let go of while that one's record is unanswered.
+        // A mapping into a destroyed address space or DMA domain, or
+        // beneath a table that was taken out, is not let go of while the
+        // record of that destruction or of that table is unanswered. No
+        // other record holds it back: the wait is for one record, which
+        // nobody can renew.
         if self.rules.dead_waits {
             let in_the_way = Self::recorded(&self.caps).any(|(_, t, live)| {
                 !live
                     && !Self::recorded(&after).any(|(_, other, _)| other == t)
-                    && self.active().any(|r| r.names_space(t.space, t.space_born))
+                    && self.active().any(|r| r.tells_of(&t, self.space_gone(&t)))
             });
             if in_the_way {
                 return Ok(if matches!(call, KernelCall::Unmap { .. }) {
@@ -798,7 +829,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // `PageTable.Unmap`, with their last capability, or with their
         // address space. Where the address space stays, the removal of
         // the pointer is an invalidation of the whole of it.
-        let mut tables = [false; O];
+        let mut tables = [None; O];
         for ((before, now), out) in self
             .caps
             .objs
@@ -820,7 +851,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 *place = Some(born);
                 device |= self.caps.object_kind(space) == Some(Kind::DmaDomain);
             }
-            *out = place.is_some() && self.rules.hold_tables;
+            if place.is_some() {
+                *out = Some(before.born);
+            }
         }
         if mappings.iter().all(Option::is_none) && spaces.iter().all(Option::is_none) {
             self.caps = after;
@@ -833,7 +866,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 self.caps.hold(m.frame).map_err(|_| JoinError::Internal)?;
             }
         }
-        for (id, _) in tables.iter().enumerate().filter(|(_, t)| **t) {
+        let out = tables.iter().enumerate().filter(|(_, t)| t.is_some());
+        for (id, _) in out.filter(|_| self.rules.hold_tables) {
             let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
             self.caps.hold(ObjId(id)).map_err(|_| JoinError::Internal)?;
         }
@@ -843,6 +877,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             return Err(JoinError::Internal);
         }
         self.post(core, mappings, spaces, tables, device, progress)
+    }
+
+    fn space_gone(&self, t: &Translation) -> bool {
+        !self
+            .caps
+            .objs
+            .get(usize::from(t.space.0))
+            .is_some_and(|o| o.kind.is_some() && o.born == t.space_born)
     }
 
     /// Whether the call is a `Retype` from untyped memory in which a held
@@ -875,7 +917,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         core: usize,
         mappings: [Option<Translation>; BATCH],
         spaces: [Option<u64>; O],
-        tables: [bool; O],
+        tables: [Option<u64>; O],
         device: bool,
         then: Progress,
     ) -> Result<JoinOutcome, JoinError> {
@@ -936,7 +978,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .records
                 .iter()
                 .flatten()
-                .filter(|r| r.tables.get(id).copied() == Some(true))
+                .filter(|r| self.rules.hold_tables && r.tables.get(id).is_some_and(Option::is_some))
                 .count();
             if usize::try_from(o.held).ok() != frames.checked_add(tables) {
                 return Err(JoinBroken::Requests);
@@ -987,7 +1029,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     return Err(JoinBroken::FreedFrame);
                 }
                 let known = self.records.iter().flatten().any(|r| {
-                    r.covers(t)
+                    r.tells_of(t, self.space_gone(t))
                         && match party {
                             Some(core) => r.waiting.get(core).copied() == Some(true),
                             None => r.iommu,

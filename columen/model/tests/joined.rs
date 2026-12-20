@@ -545,6 +545,84 @@ fn a_deleted_table_keeps_its_memory_until_every_core_has_forgotten_it() {
     assert!(m.holds(1, f, Access::Write));
 }
 
+/// Review finding C25-1 (probe p20). What was mapped beneath a table
+/// that left waits for the record of that table and for no other. The
+/// owner of the address space can keep some record naming the space
+/// unanswered for ever, by putting empty tables in and taking them out
+/// on two cores in turn; that must not keep a memory manager's `Revoke`
+/// of its frame, or an `Unmap`, from going through.
+#[test]
+fn table_churn_in_an_address_space_does_not_hold_back_a_revoke() {
+    const TA: u16 = 13;
+    let mut s = world();
+    s.retype(S::BOOT_UNTYPED_SLOT, Kind::PageTable, 0, &[root(TA)])
+        .unwrap();
+    let mut m = J::<3>::new(s, JoinRules::SPEC);
+    let revoke = Call::Revoke {
+        slot: root(OWNER),
+        budget: BIG,
+    };
+    let churn = |m: &mut J<3>, core: usize, table: u16| {
+        let table = root(table);
+        let space = root(SPACE);
+        assert_eq!(
+            call(m, core, Call::MapTable { table, space }),
+            JoinOutcome::Done
+        );
+        assert_eq!(
+            call(m, core, Call::UnmapTable { table }),
+            JoinOutcome::Waiting
+        );
+        m.check().unwrap();
+    };
+    // The cell deletes its table: the shared mapping leads nowhere.
+    assert_eq!(call(&mut m, 1, delete(TABLE)), JoinOutcome::Waiting);
+    // Until that record is answered the frame is not let go of.
+    assert_eq!(call(&mut m, 0, revoke), JoinOutcome::Preempted);
+    assert_eq!(call(&mut m, 0, UNMAP), JoinOutcome::Busy);
+    // A second record naming the same address space, begun before the
+    // first is answered.
+    churn(&mut m, 2, TA);
+    m.step(JoinStep::Serve { core: 0 }).unwrap();
+    m.step(JoinStep::Serve { core: 2 }).unwrap();
+    assert_eq!(m.step(JoinStep::Resume { core: 1 }), Ok(JoinOutcome::Done));
+    // The first record is gone and the second is not. Keep it so for a
+    // few rounds, as the cell would: there is always one unanswered.
+    let (mut idle, mut busy, mut next) = (1, 2, TABLE);
+    let mut unmapped = m.clone();
+    for round in 0..4 {
+        assert!(m.is_waiting(busy));
+        if round == 0 {
+            assert_eq!(call(&mut unmapped, 0, UNMAP), JoinOutcome::Done);
+            unmapped.check().unwrap();
+        }
+        if round == 2 {
+            assert_eq!(call(&mut m, 0, revoke), JoinOutcome::Done);
+            assert!(!m.caps().holds(root(SHARED)));
+            m.check().unwrap();
+        }
+        if round == 0 {
+            // The deleted table's slot is free: a new table for the churn.
+            let table = Call::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind: Kind::PageTable,
+                size_bits: 0,
+                dst: root(TABLE),
+            };
+            assert_eq!(call(&mut m, idle, table), JoinOutcome::Done);
+        }
+        churn(&mut m, idle, next);
+        m.step(JoinStep::Serve { core: 0 }).unwrap();
+        m.step(JoinStep::Serve { core: idle }).unwrap();
+        assert_eq!(
+            m.step(JoinStep::Resume { core: busy }),
+            Ok(JoinOutcome::Done)
+        );
+        core::mem::swap(&mut idle, &mut busy);
+        next = if next == TABLE { TA } else { TABLE };
+    }
+}
+
 /// The exec side of the waiting rule: a frame that a core still runs
 /// through its TLB is not mapped writable.
 #[test]
@@ -776,6 +854,9 @@ struct Seen {
     tables_out: usize,
     table_busy: usize,
     cached: usize,
+    /// A `Delete`, `Revoke` or `Unmap` that was held back and is still
+    /// held back when every record there was has been answered.
+    stuck: usize,
 }
 
 fn capabilities(s: &S) -> usize {
@@ -865,7 +946,10 @@ fn explore(rules: JoinRules, depth: usize, start: J<2>) -> Seen {
     let start_frame = frame(start.caps());
     let mut seen = Seen::default();
     // A state is some tens of kilobytes: the set of those seen keeps two
-    // independent hashes of each, and the last layer is not kept at all.
+    // SipHash values of each, taken with different prefixes (about 128
+    // bits; two of 10^8 states colliding is of the order of 10^-23). The
+    // last layer is checked like every other and then dropped, since
+    // nothing is expanded from it.
     let mut visited: HashSet<(u64, u64)> = HashSet::new();
     visited.insert(print(&start));
     let mut layer = vec![start];
@@ -903,6 +987,33 @@ fn explore(rules: JoinRules, depth: usize, start: J<2>) -> Seen {
                 {
                     seen.no_progress += 1;
                 }
+                // A removing call that is held back waits for records
+                // that exist now: once they are answered it gets through.
+                if let (
+                    JoinStep::Call {
+                        core,
+                        call:
+                            call @ (Call::Delete { .. } | Call::Revoke { .. } | Call::Unmap { .. }),
+                    },
+                    JoinOutcome::Preempted | JoinOutcome::Busy,
+                    true,
+                ) = (*step, outcome, m == *state)
+                {
+                    let mut later = m.clone();
+                    for other in 0..2 {
+                        let _ = later.step(JoinStep::Serve { core: other });
+                    }
+                    let _ = later.step(JoinStep::IommuServe);
+                    for other in 0..2 {
+                        let _ = later.step(JoinStep::Resume { core: other });
+                    }
+                    let settled = later.clone();
+                    let again = later.step(JoinStep::Call { core, call });
+                    let held_back = matches!(again, Ok(JoinOutcome::Preempted | JoinOutcome::Busy));
+                    if held_back && later == settled {
+                        seen.stuck += 1;
+                    }
+                }
                 if let Err(b) = m.check() {
                     seen.broken.get_or_insert(b);
                     continue;
@@ -933,6 +1044,7 @@ fn every_short_interleaving_of_two_cores_keeps_every_invariant() {
     let seen = explore(JoinRules::SPEC, depth(), loaded(JoinRules::SPEC));
     assert_eq!(seen.broken, None);
     assert_eq!(seen.no_progress, 0);
+    assert_eq!(seen.stuck, 0);
     // The interesting cases were reached.
     assert!(seen.waiting > 0 && seen.busy > 0 && seen.preempted > 0);
     assert!(seen.sealed > 0 && seen.freed > 0 && seen.remade > 0);
@@ -946,6 +1058,7 @@ fn every_short_interleaving_with_code_and_a_device_keeps_every_invariant() {
     let seen = explore(JoinRules::SPEC, depth(), exec_loaded(JoinRules::SPEC));
     assert_eq!(seen.broken, None);
     assert_eq!(seen.no_progress, 0);
+    assert_eq!(seen.stuck, 0);
     assert!(seen.waiting > 0 && seen.busy > 0 && seen.preempted > 0);
     assert!(seen.freed > 0);
     assert!(seen.tables_out > 0 && seen.table_busy > 0 && seen.cached > 0);

@@ -527,13 +527,31 @@ nobody has reviewed it yet.
   `StaleWalk`); each switch off is found by a scripted test and by the enumeration.
 - Simplifications to weigh: one table per space and no addresses or levels; the
   record for a table names the whole address space, so `Serve` also drops
-  translations made there after the table left (harmless, wider than needed); a
-  stale mapping's `Unmap` is `Busy` while any record names its address space, not
-  only the one that removed its table; one remembered pointer per core.
+  translations made there after the table left (harmless, wider than needed); one
+  remembered pointer per core.
 - Planted faults (each built in its own directory): see the table in the commit
   message of this change set.
 
 Join list after this change set: item 1 done within the simplifications above; open
 are 5 (watermark reset), 6 (C16-1), 7 (C15-1), 8 (C18-4), preemption inside a
 revoke, and addresses with table levels.
+
+## From the review of change set 25 (7f49e50..3b5e588), 2026-12-20
+
+Report in project files `reviews/columen/2026-12-20-cs25-review.md`, with the probe
+`cs25-probe-table-churn.rs`. One High, fixed in change set 26.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C25-1 | **high** | a stale mapping was held back while any unanswered record named its address space, and every table record names the whole space: two cores taking empty tables in and out in turn kept one unanswered for ever, so `Revoke` and `Delete` of a frame mapped there returned `Preempted` without progress for as long as the cell liked (C23-1 again) | **fixed** (spec §5.5, `joined.rs` `Record::tells_of`): a record holds back a mapping only if it names that mapping, the table the mapping recorded (object and birth stamp), or destroyed its address space. A table that is out cannot go in again while it holds the entry, so that record cannot be renewed. Test `table_churn_in_an_address_space_does_not_hold_back_a_revoke` (the probe; fails on the old rule) |
+| C25-2 | low | "known to a record" accepted any translation labelled with a named address space | **fixed**: a translation carries the table it was read from, and the invariant uses the same narrow test as the wait. A translation loaded across address spaces through a remembered pointer is still told of by the record that names that table, so with `hold_tables` off it is `StaleWalk` that finds it, not `StaleEntry` |
+| C25-3 | low | the enumeration keeps hashes of states | **noted** in the test: two SipHash values with different prefixes, about 128 bits; every state of the last layer is still checked, only not expanded |
+
+The enumeration also checks that a `Delete`, `Revoke` or `Unmap` that was held back
+gets through once the records there were at that moment are answered (`stuck`). That
+check does not find C25-1 on the old rule: the failure needs new records to keep
+coming, which is a cycle and not a state. Only the scripted test finds it. A lasso
+search over the joined model's graph is not possible as it stands, because the
+capability model's clock makes every state new; it is open, with the other points of
+the join list.
 

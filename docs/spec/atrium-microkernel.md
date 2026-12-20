@@ -938,7 +938,14 @@ subject. The rules above become rules about real operations:
   frame until the record is retired: its memory is made into nothing else, and
   `MapTable` returns `Busy` for it. What was mapped beneath a deleted table is let
   go of only after that record (`Busy` from `Unmap`, `Preempted` from a deletion),
-  and its frame cannot be sealed before, because the count still includes it. A
+  and its frame cannot be sealed before, because the count still includes it.
+  **The wait is for that one record**, found by the table object and generation the
+  mapping recorded, or for the record of its address space's destruction; a later
+  record that names the same address space because another table left it holds
+  nothing back. Otherwise the owner of an address space, taking empty tables in and
+  out on two cores in turn, would keep some record unanswered at every moment and
+  decide whether a memory manager's `Revoke` of a frame mapped there ever finishes
+  (review finding C25-1, the failure of C23-1 and C1-1 once more). A
   core can load a translation through the pointer it remembers without a walk from
   the root, whatever has become of the table; the model has that step.
 
