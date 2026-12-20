@@ -430,6 +430,62 @@ impl Header {
         put_field(m, self, header::TABLE_COUNTS, header::TABLES, u64::from(n))
     }
 
+    pub(crate) fn set_entries<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
+        self.expect(m, ObjectType::PageTable)?;
+        put_field(m, self, header::TABLE_COUNTS, header::ENTRIES, u64::from(n))
+    }
+
+    fn frame_count<M: Mem>(self, m: &M, n: u64, f: Field) -> Result<u32, Fault> {
+        if self.kind(m)? != ObjectType::Frame {
+            return Ok(0);
+        }
+        small(self, get_field(m, self, n, f)?)
+    }
+
+    fn set_frame_count<M: Mem>(self, m: &mut M, n: u64, f: Field, v: u32) -> Result<(), Fault> {
+        self.expect(m, ObjectType::Frame)?;
+        put_field(m, self, n, f, u64::from(v))
+    }
+
+    /// Frame: capabilities that record a writable mapping into an
+    /// address space. 0 for any other kind.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn cpu_writers<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        self.frame_count(m, header::WRITERS, header::CPU_WRITERS)
+    }
+
+    /// Frame: capabilities that record a writable mapping into a DMA
+    /// domain. 0 for any other kind.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn dma_writers<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        self.frame_count(m, header::WRITERS, header::DMA_WRITERS)
+    }
+
+    /// Frame: capabilities that record an executable mapping. 0 for any
+    /// other kind.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn executors<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        self.frame_count(m, header::EXECUTORS_WORD, header::EXECUTORS)
+    }
+
+    pub(crate) fn set_cpu_writers<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
+        self.set_frame_count(m, header::WRITERS, header::CPU_WRITERS, n)
+    }
+
+    pub(crate) fn set_dma_writers<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
+        self.set_frame_count(m, header::WRITERS, header::DMA_WRITERS, n)
+    }
+
+    pub(crate) fn set_executors<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
+        self.set_frame_count(m, header::EXECUTORS_WORD, header::EXECUTORS, n)
+    }
+
     fn table_word<M: Mem>(self, m: &M, half: u64, index: u64) -> Result<Phys, Fault> {
         self.expect(m, ObjectType::PageTable)?;
         let corrupt = Fault::Corrupt(self.at());

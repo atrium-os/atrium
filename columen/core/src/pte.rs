@@ -34,6 +34,15 @@ const _: () = assert!(USER_BITS + 1 == PAGE_BITS + INDEX_BITS * 4 && TABLE_ENTRI
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
+/// The uncached memory type, by the two bits that select entry 3 of the
+/// page attribute table, which is "uncacheable" from reset on.
+const UNCACHED: u64 = (1 << 3) | (1 << 4);
+/// In an entry above the last level: this is a page, not a table.
+const LARGE: u64 = 1 << 7;
+const NO_EXECUTE: u64 = 1 << 63;
+
+/// The level whose entries are large pages: one above the last.
+pub(crate) const LARGE_LEVEL: u8 = MAX_TABLE_LEVELS - 1;
 
 /// How many address bits lie below one entry of a table at `level`
 /// (1 for the top table): 39, 30, 21, 12.
@@ -67,6 +76,26 @@ pub(crate) fn table_entry(page: Phys) -> u64 {
     page.raw() | PRESENT | WRITABLE | USER
 }
 
+/// The entry that maps the page at `page`, in a table at `level`: for a
+/// user, readable, writable if `write`, executable if `exec`. A page is
+/// never both; the kernel's rules see to that before this is called.
+pub(crate) fn leaf_entry(page: u64, level: u8, write: bool, exec: bool, uncached: bool) -> u64 {
+    let mut entry = page | PRESENT | USER;
+    if write {
+        entry |= WRITABLE;
+    }
+    if !exec {
+        entry |= NO_EXECUTE;
+    }
+    if uncached {
+        entry |= UNCACHED;
+    }
+    if level < MAX_TABLE_LEVELS {
+        entry |= LARGE;
+    }
+    entry
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -93,5 +122,13 @@ mod tests {
         assert!(!starts_entry(u64::MAX << 47, 1));
         let page = Phys::new(0x7000).unwrap();
         assert_eq!(table_entry(page), 0x7007);
+        // A page: user, present, not executable unless asked; a large
+        // one says so; a device's is uncached.
+        let nx = 1u64 << 63;
+        assert_eq!(leaf_entry(0x7000, 4, false, false, false), nx | 0x7005);
+        assert_eq!(leaf_entry(0x7000, 4, true, false, false), nx | 0x7007);
+        assert_eq!(leaf_entry(0x7000, 4, false, true, false), 0x7005);
+        assert_eq!(leaf_entry(0x20_0000, 3, true, false, false), nx | 0x20_0087);
+        assert_eq!(leaf_entry(0x7000, 4, true, false, true), nx | 0x701f);
     }
 }

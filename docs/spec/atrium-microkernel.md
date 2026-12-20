@@ -1200,7 +1200,10 @@ subject. The rules above become rules about real operations:
   runs a thread in, or the table it has loaded as root, **stops running the
   thread**: it leaves the root register pointing at nothing of the user's, and
   the next dispatch reads the top table from the address space under the lock.
-  A thread whose address space has no top table is not dispatched. The table is
+  A thread whose address space has no top table is not dispatched. (`Resume` of such
+  a thread succeeds all the same, and so does everything else done to it; it
+  simply does not run until a top table is installed, which is not a hang of
+  the kernel's but something its creator has left undone.) The table is
   held by the record until every core has answered, like any table taken out
   (rule 8), so between the removal and the answer the core walks from memory
   that is still that table. A new top table installed in the meantime changes

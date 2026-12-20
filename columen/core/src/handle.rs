@@ -30,7 +30,7 @@
 use crate::check::Keys;
 use crate::layout::{header, slot, Field, ADDRESS, HEADER_WORDS, SLOT_BITS, SLOT_WORDS};
 use crate::mem::{Fault, Mem, Phys};
-use columen_abi::{ObjectType, Rights};
+use columen_abi::{Access, ObjectType, Rights};
 
 fn word<M: Mem>(m: &M, base: Phys, n: u64) -> Result<u64, Fault> {
     m.load(base.word(n).ok_or(Fault::BadAddress(base.raw()))?)
@@ -260,8 +260,6 @@ impl Header {
     /// `NotAnObject` if the header does not verify as it stands;
     /// `Corrupt` if the word cannot hold the flag; `NoMemory` from the
     /// memory.
-    // Not called yet: `Seal` is built in step K2. Tested here.
-    #[allow(dead_code)]
     pub(crate) fn seal<M: Mem>(self, m: &mut M, keys: Keys) -> Result<(), Fault> {
         if !Self::verified(m, keys, self.0)? {
             return Err(Fault::NotAnObject(self.0));
@@ -602,6 +600,93 @@ impl SlotAt {
     /// `NoMemory` from the memory.
     pub fn born<M: Mem>(self, m: &M) -> Result<u64, Fault> {
         word(m, self.0, slot::BORN)
+    }
+}
+
+/// The mapping a frame capability records: where its entries are and
+/// what they allow. The table and the address space are named by
+/// header address and birth stamp, and either may be gone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MapRecord {
+    /// The header of the table that holds the entries.
+    pub table: u64,
+    /// That table's birth stamp.
+    pub table_born: u64,
+    /// The index of the first entry.
+    pub index: u64,
+    /// The access the entries give.
+    pub access: Access,
+    /// The header of the address space or DMA domain.
+    pub space: u64,
+    /// That object's birth stamp.
+    pub space_born: u64,
+    /// Whether it is a DMA domain.
+    pub dma: bool,
+    /// Whether the entries have the uncached memory type.
+    pub uncached: bool,
+}
+
+impl SlotAt {
+    /// The mapping made through the capability in this slot, if any.
+    ///
+    /// # Errors
+    /// `Corrupt` if the record is not one the kernel writes; `NoMemory`.
+    pub fn mapping<M: Mem>(self, m: &M) -> Result<Option<MapRecord>, Fault> {
+        let w = word(m, self.0, slot::MAP_TABLE)?;
+        let corrupt = Fault::Corrupt(self.0);
+        let Some(code) = slot::MAP_ACCESS.get(w).checked_sub(1) else {
+            return Ok(None);
+        };
+        let access = u8::try_from(code)
+            .ok()
+            .and_then(Access::from_raw)
+            .ok_or(corrupt)?;
+        let space = word(m, self.0, slot::MAP_SPACE)?;
+        Ok(Some(MapRecord {
+            table: ADDRESS.get(w),
+            table_born: word(m, self.0, slot::MAP_TABLE_BORN)?,
+            index: slot::MAP_INDEX.get(w),
+            access,
+            space: ADDRESS.get(space),
+            space_born: word(m, self.0, slot::MAP_SPACE_BORN)?,
+            dma: slot::MAP_DMA.get(space) != 0,
+            uncached: slot::MAP_UNCACHED.get(space) != 0,
+        }))
+    }
+
+    /// Record a mapping in the slot, or clear the record.
+    pub(crate) fn set_mapping<M: Mem>(
+        self,
+        m: &mut M,
+        record: Option<MapRecord>,
+    ) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(self.0);
+        if self.is_empty(m)? {
+            return Err(corrupt);
+        }
+        let (table, table_born, space, space_born) = match record {
+            None => (0, 0, 0, 0),
+            Some(r) => (
+                ADDRESS
+                    .set(0, r.table)
+                    .and_then(|w| {
+                        slot::MAP_ACCESS.set(w, u64::from(r.access.raw()).saturating_add(1))
+                    })
+                    .and_then(|w| slot::MAP_INDEX.set(w, r.index))
+                    .ok_or(corrupt)?,
+                r.table_born,
+                ADDRESS
+                    .set(0, r.space)
+                    .and_then(|w| slot::MAP_DMA.set(w, u64::from(r.dma)))
+                    .and_then(|w| slot::MAP_UNCACHED.set(w, u64::from(r.uncached)))
+                    .ok_or(corrupt)?,
+                r.space_born,
+            ),
+        };
+        set_word(m, self.0, slot::MAP_TABLE, table)?;
+        set_word(m, self.0, slot::MAP_TABLE_BORN, table_born)?;
+        set_word(m, self.0, slot::MAP_SPACE, space)?;
+        set_word(m, self.0, slot::MAP_SPACE_BORN, space_born)
     }
 }
 

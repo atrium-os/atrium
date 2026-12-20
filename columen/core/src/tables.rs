@@ -69,7 +69,7 @@ impl<M: Mem> Kernel<M> {
     /// taken; `NotEmpty`; `BadArgument` for a level that does not
     /// exist and for a `vaddr` that is not a user address or not the
     /// first of an entry; `NotConfigured` where a table on the way is
-    /// missing.
+    /// missing (`AlreadyMapped` where a large page is there instead).
     pub fn map_table(
         &mut self,
         table: SlotName,
@@ -131,14 +131,7 @@ impl<M: Mem> Kernel<M> {
         }
         // Walk to the table of the level above, by the kernel's own
         // record of what is installed where.
-        let mut at = top.ok_or(Error::NotConfigured)?;
-        for l in 1..upper {
-            let i = pte::index(vaddr, l).ok_or(corrupt)?;
-            at = match at.below(&self.mem, i)? {
-                0 => return Err(Error::NotConfigured.into()),
-                raw => Header::from_link(&self.mem, self.keys, raw)?,
-            };
-        }
+        let at = self.walk(top.ok_or(Error::NotConfigured)?, vaddr, upper)?;
         let index = pte::index(vaddr, upper).ok_or(corrupt)?;
         if at.entry(&self.mem, index)? != 0 {
             return Err(Error::AlreadyMapped.into());
@@ -163,6 +156,25 @@ impl<M: Mem> Kernel<M> {
         at.set_tables(&mut self.mem, tables)?;
         at.set_entry(&mut self.mem, index, entry, t.at().raw())?;
         Ok(())
+    }
+
+    /// The table of `level` that `vaddr` falls in, walking down from
+    /// the top table by the kernel's record of what is installed where.
+    ///
+    /// # Errors
+    /// `NotConfigured` where a table on the way is missing;
+    /// `AlreadyMapped` where a large page is in the way.
+    pub(crate) fn walk(&self, top: Header, vaddr: u64, level: u8) -> Result<Header, Stop> {
+        let mut at = top;
+        for l in 1..level {
+            let i = pte::index(vaddr, l).ok_or(Fault::Corrupt(top.at()))?;
+            at = match at.below(&self.mem, i)? {
+                0 if at.entry(&self.mem, i)? == 0 => return Err(Error::NotConfigured.into()),
+                0 => return Err(Error::AlreadyMapped.into()),
+                raw => Header::from_link(&self.mem, self.keys, raw)?,
+            };
+        }
+        Ok(at)
     }
 
     /// Take the page table named by the capability in `table` out of

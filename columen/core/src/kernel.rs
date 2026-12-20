@@ -511,6 +511,8 @@ impl<M: Mem> Kernel<M> {
             return Err(Fault::Corrupt(node.at()));
         }
         self.end_revoke(node)?;
+        // A mapping goes with the capability it was made through.
+        self.drop_mapping(node)?;
         self.unlink(node)?;
         let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
         node.clear(&mut self.mem)?;

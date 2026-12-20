@@ -3,7 +3,7 @@
 //! with it after every call. Nothing here changes the state, and nothing
 //! in the model reads these types.
 
-use crate::state::{Cap, Error, Kind, ObjId, SlotRef, State, PARK};
+use crate::state::{Cap, Error, Kind, Mapping, ObjId, SlotRef, State, PARK};
 
 /// What the model records of one object, as far as the kernel keeps the
 /// same in an object's header.
@@ -49,6 +49,15 @@ pub struct ObjView {
     pub zeroed: bool,
     /// Device memory.
     pub device: bool,
+    /// Frame: sealed.
+    pub sealed: bool,
+    /// Frame: writable mappings into address spaces, writable mappings
+    /// into DMA domains, executable mappings.
+    pub cpu_writers: u32,
+    /// See `cpu_writers`.
+    pub dma_writers: u32,
+    /// See `cpu_writers`.
+    pub executors: u32,
 }
 
 /// What the model records of one capability slot.
@@ -78,6 +87,11 @@ pub struct SlotView {
     pub born: u64,
     /// When the revoke in progress began.
     pub mark: u64,
+    /// Frame capability: the mapping made through it.
+    pub mapping: Option<Mapping>,
+    /// The birth stamps that mapping records: of the address space and
+    /// of the table.
+    pub mapping_born: Option<(u64, u64)>,
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -111,6 +125,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             born: o.born,
             zeroed: o.zeroed,
             device: o.device,
+            sealed: o.sealed,
+            cpu_writers: o.cpu_writers,
+            dma_writers: o.dma_writers,
+            executors: o.executors,
         })
     }
 
@@ -133,6 +151,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             zombie: s.zombie,
             born: s.born,
             mark: s.mark,
+            mapping: s.mapping,
+            mapping_born: s.mapping.map(|m| (m.space_born, m.table_born)),
         })
     }
 

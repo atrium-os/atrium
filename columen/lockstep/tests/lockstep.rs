@@ -28,7 +28,7 @@ use columen_core::{
     ArrayMem, Boot, Header, Kernel, Keys, Mem, Phys, SlotAt, SlotName, Stop, BOOT_UNTYPED_INDEX,
     HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
 };
-use columen_model::{Error, Kind, ObjId, Progress, Rights, SlotRef, State};
+use columen_model::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 use std::collections::{HashMap, HashSet};
 
 /// Slots a user can name in each CNode; the kernel's CNode has one more.
@@ -79,6 +79,11 @@ enum Op {
     /// gets an address and a level that mean the same (`table_address`).
     MapTable(SlotRef, SlotRef, TableAt),
     UnmapTable(SlotRef),
+    /// Map the frame in the first slot in the space in the second, at
+    /// an address that falls in the table named (`map_address`).
+    Map(SlotRef, SlotRef, ObjId, Access),
+    Unmap(SlotRef),
+    Seal(SlotRef),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -150,6 +155,16 @@ struct Seen {
     holding_tables: u64,
     cut_loose: u64,
     taken_out: u64,
+    /// Frames: mapped, of more than one page, writable; unmapped by the
+    /// call; a capability seen with a mapping whose table is gone;
+    /// sealed frames seen; a mapped capability moved.
+    mapped: u64,
+    mapped_pages: u64,
+    mapped_writable: u64,
+    unmapped: u64,
+    orphan_mappings: u64,
+    sealed: u64,
+    seals: u64,
 }
 
 struct World {
@@ -199,6 +214,8 @@ fn error_name(e: columen_abi::Error) -> &'static str {
         E::NotMapped => "NotMapped",
         E::NotConfigured => "NotConfigured",
         E::NotEmpty => "NotEmpty",
+        E::Sealed => "Sealed",
+        E::MappingConflict => "MappingConflict",
         other => panic!("the kernel answered {other:?}, which no call here can"),
     }
 }
@@ -219,6 +236,8 @@ fn model_error_name(e: Error) -> &'static str {
         Error::NotMapped => "NotMapped",
         Error::NotConfigured => "NotConfigured",
         Error::NotEmpty => "NotEmpty",
+        Error::Sealed => "Sealed",
+        Error::MappingConflict => "MappingConflict",
         // The model's table of objects is a thing of the model. The
         // world is sized so that memory runs out first.
         other => panic!("the model answered {other:?}: the world is too small or the model broke"),
@@ -388,6 +407,41 @@ impl World {
         }
     }
 
+    /// What the model and the kernel are told where a frame is to go
+    /// "in table `under`": for the model a table, for the kernel an
+    /// address. The kernel puts a frame only where an entry is its
+    /// size, so a table of another level, or of another space, becomes
+    /// for both a place where no table is.
+    fn map_address(&self, frame: SlotRef, space: SlotRef, under: ObjId) -> (ObjId, u64) {
+        let view = |r: SlotRef| self.model.slot_view(r).ok().and_then(|v| v.cap);
+        let bits = view(frame)
+            .filter(|c| c.kind == Kind::Frame)
+            .map_or(12, |c| self.model.obj_view(c.obj).unwrap().bits);
+        let level = if bits == 21 { 3 } else { 4 };
+        let pages = if bits == 21 { 1 } else { 1u64 << (bits - 12) };
+        let space = view(space)
+            .filter(|c| c.kind == Kind::AddressSpace)
+            .map(|c| c.obj);
+        let top = space.and_then(|s| self.model.table_of(s));
+        if let Some((s, indexes)) = self.path(under) {
+            if Some(s) == space && indexes.len() + 1 == level {
+                let h = self.headers[&under.0];
+                let free = (0..512 / pages).map(|n| n * pages).find(|first| {
+                    (0..pages).all(|k| h.entry(self.kernel.mem(), first + k).unwrap() == 0)
+                });
+                if let Some(first) = free {
+                    let vaddr = indexes
+                        .iter()
+                        .chain([&first])
+                        .enumerate()
+                        .fold(0, |v, (n, x)| v | (x << (39 - 9 * n)));
+                    return (under, vaddr);
+                }
+            }
+        }
+        (S::ROOT_CNODE, top.map_or(0, |t| self.free_index(t) << 39))
+    }
+
     fn apply(&mut self, op: &Op) -> Answer {
         let model_before = self.model.clone();
         let kernel_before = self.kernel.clone();
@@ -496,6 +550,47 @@ impl World {
                 (
                     from_model(m, |()| true),
                     from_kernel(self.kernel.unmap_table(self.name(*table)), |()| true),
+                )
+            }
+            Op::Map(frame, space, under, access) => {
+                let (table, vaddr) = self.map_address(*frame, *space, *under);
+                let m = self
+                    .model
+                    .map_at(*frame, *space, Some(table), *access, None);
+                let kernel_access = match access {
+                    Access::Read => columen_abi::Access::Read,
+                    Access::Write => columen_abi::Access::Write,
+                    Access::Exec => columen_abi::Access::Exec,
+                };
+                let k = self
+                    .kernel
+                    .map(self.name(*frame), self.name(*space), vaddr, kernel_access);
+                if m.is_ok() {
+                    self.seen.mapped += 1;
+                    if *access == Access::Write {
+                        self.seen.mapped_writable += 1;
+                    }
+                }
+                (from_model(m, |()| true), from_kernel(k, |()| true))
+            }
+            Op::Unmap(frame) => {
+                let m = self.model.unmap(*frame);
+                if m.is_ok() {
+                    self.seen.unmapped += 1;
+                }
+                (
+                    from_model(m, |()| true),
+                    from_kernel(self.kernel.unmap(self.name(*frame)), |()| true),
+                )
+            }
+            Op::Seal(frame) => {
+                let m = self.model.seal(*frame);
+                if m.is_ok() {
+                    self.seen.seals += 1;
+                }
+                (
+                    from_model(m, |()| true),
+                    from_kernel(self.kernel.seal(self.name(*frame)), |()| true),
                 )
             }
             Op::At(root, at) => {
@@ -695,7 +790,13 @@ impl World {
             assert_eq!(h.is_parked(mem).unwrap(), o.parked, "parked: {ctx}");
             assert_eq!(h.is_zeroed(mem).unwrap(), o.zeroed, "zeroed: {ctx}");
             assert_eq!(h.is_device(mem).unwrap(), o.device, "device: {ctx}");
-            assert!(!h.is_sealed(mem).unwrap(), "sealed: {ctx}");
+            assert_eq!(h.is_sealed(mem).unwrap(), o.sealed, "sealed: {ctx}");
+            assert_eq!(h.cpu_writers(mem).unwrap(), o.cpu_writers, "{ctx}");
+            assert_eq!(h.dma_writers(mem).unwrap(), o.dma_writers, "{ctx}");
+            assert_eq!(h.executors(mem).unwrap(), o.executors, "{ctx}");
+            if o.sealed {
+                self.seen.sealed += 1;
+            }
             let parent = h.parent(mem, KEYS).unwrap();
             assert_eq!(
                 parent,
@@ -822,6 +923,38 @@ impl World {
                         }
                     }
                     assert_eq!(want.len(), tables as usize, "{ctx}");
+                    // And the entries of each mapping the model has
+                    // recorded in this table: the pages of the frame in
+                    // order, from the index the kernel's record names,
+                    // with the access and nothing more.
+                    for (slot, frame, mapping) in self.mappings() {
+                        if mapping.table != me
+                            || self.model.slot_view(slot).unwrap().mapping_born.unwrap().1 != o.born
+                        {
+                            continue;
+                        }
+                        let record = self.slot_at(slot).mapping(mem).unwrap().unwrap();
+                        let f = self.model.obj_view(frame).unwrap();
+                        let body = self.headers[&frame.0].body(mem).unwrap().raw();
+                        let mut flags = (1u64 << 63) | 5;
+                        if mapping.access == Access::Write {
+                            flags |= 2;
+                        }
+                        let pages = if f.bits == 21 {
+                            flags |= 0x80;
+                            1
+                        } else {
+                            1u64 << (f.bits - 12)
+                        };
+                        if pages > 1 {
+                            self.seen.mapped_pages += 1;
+                        }
+                        for k in 0..pages {
+                            let entry = (body + k * 4096) | flags;
+                            let old = want.insert(record.index + k, (entry, 0));
+                            assert!(old.is_none(), "two things at one index: {ctx}");
+                        }
+                    }
                     for i in 0..columen_core::TABLE_ENTRIES {
                         assert_eq!(
                             (h.entry(mem, i).unwrap(), h.below(mem, i).unwrap()),
@@ -831,6 +964,13 @@ impl World {
                     }
                 }
                 other => panic!("{other:?} in the world"),
+            }
+        }
+        for (slot, _, m) in self.mappings() {
+            let born = self.model.slot_view(slot).unwrap().mapping_born.unwrap().1;
+            let table = self.model.obj_view(m.table).unwrap();
+            if table.kind.is_none() || table.born != born {
+                self.seen.orphan_mappings += 1;
             }
         }
     }
@@ -872,6 +1012,37 @@ impl World {
             assert_eq!(at.badge(mem).unwrap(), cap.badge, "badge: {ctx}");
             assert_eq!(at.born(mem).unwrap(), s.born, "born: {ctx}");
             assert_eq!(k.zombie, s.zombie, "zombie: {ctx}");
+            // The mapping made through it, field by field. The table
+            // and the space are compared by address only while the
+            // model still has the objects the record was written for.
+            let record = at.mapping(mem).unwrap();
+            assert_eq!(record.is_some(), s.mapping.is_some(), "mapped: {ctx}");
+            if let (Some(r), Some(m), Some((space_born, table_born))) =
+                (record, s.mapping, s.mapping_born)
+            {
+                let access = match m.access {
+                    Access::Read => columen_abi::Access::Read,
+                    Access::Write => columen_abi::Access::Write,
+                    Access::Exec => columen_abi::Access::Exec,
+                };
+                assert_eq!(r.access, access, "access: {ctx}");
+                assert_eq!((r.dma, r.uncached), (m.dma, m.uncached), "{ctx}");
+                assert_eq!(
+                    (r.space_born, r.table_born),
+                    (space_born, table_born),
+                    "stamps: {ctx}"
+                );
+                let still = |id: ObjId, born: u64| {
+                    let o = self.model.obj_view(id).unwrap();
+                    (o.kind.is_some() && o.born == born).then(|| self.headers[&id.0].at().raw())
+                };
+                if let Some(table) = still(m.table, table_born) {
+                    assert_eq!(r.table, table, "table: {ctx}");
+                }
+                if let Some(space) = still(m.space, space_born) {
+                    assert_eq!(r.space, space, "space: {ctx}");
+                }
+            }
             assert_eq!(k.revoking, s.revoking, "revoking: {ctx}");
             let l = self.kernel.links(at).unwrap();
             let to = |x: Option<SlotRef>| x.map(|x| self.slot_at(x));
@@ -900,6 +1071,22 @@ impl World {
     }
 
     /// Slots of CNodes that are not being destroyed, by what they hold.
+    /// Every mapping the model records: the slot, the frame, the record.
+    /// Those in CNodes being destroyed too.
+    fn mappings(&self) -> Vec<(SlotRef, ObjId, columen_model::Mapping)> {
+        let mut out = Vec::new();
+        for cnode in self.cnodes() {
+            for index in 0..CN as u16 {
+                let r = SlotRef { cnode, index };
+                let v = self.model.slot_view(r).unwrap();
+                if let (Some(cap), Some(m)) = (v.cap, v.mapping) {
+                    out.push((r, cap.obj, m));
+                }
+            }
+        }
+        out
+    }
+
     fn slots_where(&self, want: impl Fn(Option<columen_model::Cap>) -> bool) -> Vec<SlotRef> {
         let mut out = Vec::new();
         for cnode in self.cnodes() {
@@ -1062,7 +1249,11 @@ fn any_budget(rng: &mut Rng) -> u32 {
 
 fn any_op(w: &World, rng: &mut Rng) -> Op {
     let op = plain_op(w, rng);
-    if matches!(op, Op::MapTable(..) | Op::UnmapTable(..)) || !rng.chance(40) {
+    let by_slot_only = matches!(
+        op,
+        Op::MapTable(..) | Op::UnmapTable(..) | Op::Map(..) | Op::Unmap(..) | Op::Seal(..)
+    );
+    if by_slot_only || !rng.chance(40) {
         return op;
     }
     // The same call by addresses, from the root CNode or another.
@@ -1095,7 +1286,12 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         Op::Move(s, d) => AtOp::Move(a(s), a(d)),
         Op::Delete(s, b) => AtOp::Delete(a(s), b),
         Op::Revoke(s, b) => AtOp::Revoke(a(s), b),
-        Op::At(..) | Op::MapTable(..) | Op::UnmapTable(..) => unreachable!(),
+        Op::At(..)
+        | Op::MapTable(..)
+        | Op::UnmapTable(..)
+        | Op::Map(..)
+        | Op::Unmap(..)
+        | Op::Seal(..) => unreachable!(),
     };
     Op::At(root, at)
 }
@@ -1112,11 +1308,12 @@ fn slot_of(w: &World, rng: &mut Rng, kind: Kind) -> SlotRef {
 /// A call about page tables, for a world that has memory for them.
 fn table_op(w: &World, rng: &mut Rng) -> Op {
     match rng.below(100) {
-        0..=29 => {
+        0..=19 => {
             let (kind, bits) = match rng.below(12) {
-                0..=5 => (Kind::PageTable, 0),
-                6..=7 => (Kind::AddressSpace, 0),
-                8 => (Kind::Frame, 0),
+                0..=3 => (Kind::PageTable, 0),
+                4 => (Kind::AddressSpace, 0),
+                5..=7 => (Kind::Frame, 0),
+                8 => (Kind::Frame, 14),
                 9 => (Kind::Frame, 13),
                 // Sizes these kinds do not have.
                 10 => (Kind::PageTable, 12),
@@ -1130,7 +1327,33 @@ fn table_op(w: &World, rng: &mut Rng) -> Op {
                 dsts: (0..count).map(|_| empty_slot(w, rng)).collect(),
             }
         }
-        30..=84 => {
+        20..=49 => {
+            let tables: Vec<ObjId> = (0..OBJS as u16)
+                .map(ObjId)
+                .filter(|t| w.model.obj_view(*t).unwrap().kind == Some(Kind::PageTable))
+                .collect();
+            // Mostly a table of the last level, where a frame fits.
+            let last: Vec<ObjId> = tables
+                .iter()
+                .copied()
+                .filter(|t| w.path(*t).is_some_and(|(_, indexes)| indexes.len() == 3))
+                .collect();
+            let under = if rng.chance(85) && !last.is_empty() {
+                rng.pick(&last)
+            } else {
+                rng.pick(&tables)
+            };
+            let access = [Access::Read, Access::Write, Access::Write, Access::Exec][rng.below(4)];
+            Op::Map(
+                slot_of(w, rng, Kind::Frame),
+                slot_of(w, rng, Kind::AddressSpace),
+                under.unwrap_or(S::ROOT_CNODE),
+                if rng.chance(8) { Access::Exec } else { access },
+            )
+        }
+        50..=55 => Op::Unmap(slot_of(w, rng, Kind::Frame)),
+        56..=57 => Op::Seal(slot_of(w, rng, Kind::Frame)),
+        58..=90 => {
             let at = match rng.below(10) {
                 0..=2 => TableAt::Top,
                 3..=5 => TableAt::Lower,
@@ -1169,7 +1392,7 @@ fn table_op(w: &World, rng: &mut Rng) -> Op {
 }
 
 fn plain_op(w: &World, rng: &mut Rng) -> Op {
-    if w.untyped_bits == BIG_BITS && rng.chance(45) {
+    if w.untyped_bits == BIG_BITS && rng.chance(75) {
         return table_op(w, rng);
     }
     match rng.below(100) {
@@ -1560,18 +1783,44 @@ fn page_tables_go_in_and_come_out_alike_in_both() {
             .unwrap();
         }
         let second = w.model.slot_view(root(6)).unwrap().cap.unwrap().obj;
+        let in_second = |index| SlotRef {
+            cnode: second,
+            index,
+        };
         w.apply(&Op::Retype {
             untyped: S::BOOT_UNTYPED_SLOT,
             kind: Kind::PageTable,
             bits: 0,
-            dsts: (0..3)
-                .map(|index| SlotRef {
-                    cnode: second,
-                    index,
-                })
-                .collect(),
+            dsts: (0..3).map(in_second).collect(),
         })
         .unwrap();
+        // Two worlds in three begin with four levels of tables and
+        // three frames, one of them of two pages: mappings need a table
+        // of the last level, and random calls rarely build one.
+        if seed % 3 != 0 {
+            let table = |w: &World, r: SlotRef| w.model.slot_view(r).unwrap().cap.unwrap().obj;
+            let chain = [
+                (root(3), TableAt::Top),
+                (root(4), TableAt::Lower),
+                (root(5), TableAt::Under(table(&w, root(4)))),
+                (in_second(0), TableAt::Under(table(&w, root(5)))),
+            ];
+            for (slot, at) in chain {
+                w.apply(&Op::MapTable(slot, root(2), at)).unwrap();
+            }
+            for (bits, dsts) in [
+                (0, vec![in_second(3), in_second(4)]),
+                (13, vec![in_second(5)]),
+            ] {
+                w.apply(&Op::Retype {
+                    untyped: S::BOOT_UNTYPED_SLOT,
+                    kind: Kind::Frame,
+                    bits,
+                    dsts,
+                })
+                .unwrap();
+            }
+        }
         for _ in 0..PER_WORLD {
             let live = |c: &ObjId| !w.model.obj_view(*c).unwrap().dying;
             if !w.cnodes().iter().any(live) {
@@ -1589,6 +1838,13 @@ fn page_tables_go_in_and_come_out_alike_in_both() {
         total.cut_loose += s.cut_loose;
         total.taken_out += s.taken_out;
         total.freed += s.freed;
+        total.mapped += s.mapped;
+        total.mapped_pages += s.mapped_pages;
+        total.mapped_writable += s.mapped_writable;
+        total.unmapped += s.unmapped;
+        total.orphan_mappings += s.orphan_mappings;
+        total.sealed += s.sealed;
+        total.seals += s.seals;
         for (name, n) in s.refused {
             *total.refused.entry(name).or_default() += n;
         }
@@ -1602,6 +1858,16 @@ fn page_tables_go_in_and_come_out_alike_in_both() {
     assert!(total.holding_tables > 0 && total.taken_out > 0);
     assert!(total.cut_loose > 0, "no table outlived the table above it");
     assert!(total.freed > 0);
+    assert!(
+        total.mapped > worlds && total.mapped_writable > 0 && total.unmapped > 0,
+        "frames were rarely mapped"
+    );
+    assert!(
+        total.mapped_pages > 0,
+        "no frame of several pages was mapped"
+    );
+    assert!(total.orphan_mappings > 0, "no mapping outlived its table");
+    assert!(total.seals > 0 && total.sealed > 0, "no frame was sealed");
     for name in [
         "WrongKind",
         "NoRights",
@@ -1610,6 +1876,8 @@ fn page_tables_go_in_and_come_out_alike_in_both() {
         "NotMapped",
         "NotConfigured",
         "NotEmpty",
+        "Sealed",
+        "MappingConflict",
     ] {
         assert!(
             total.refused.contains_key(name),

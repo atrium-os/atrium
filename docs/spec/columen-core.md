@@ -245,7 +245,7 @@ part replayed in lockstep before the next begins.
 |---|---|---|
 | K0 | the model charges a header per object (C-D1), device frames have none and device untyped objects make only frames (§2.1), CNodes have at most 2^14 slots (C-D2); proof redone | model's own gate |
 | K1 | `Mem`, handles, headers, slots; boot state; `Retype` of untyped and CNode; copy, mint, move, delete, revoke with zombies and park slots; lookup with slot addresses and the index-0 rule | `ops.rs`, `tree.rs`, `addr.rs`, `tests/park.rs` |
-| K2 | in three parts: (a) frame, address space and page table objects, `MapTable` at an address and a level, `PageTable.Unmap`, tables cut loose with the last capability (done); (b) map, unmap and seal of frames, where the rules that need addresses are enforced (gate list item 7); (c) grants and tickets, DMA domains | `frames.rs` |
+| K2 | in three parts: (a) frame, address space and page table objects, `MapTable` at an address and a level, `PageTable.Unmap`, tables cut loose with the last capability (done); (b) map, unmap and seal of frames, where the rules that need addresses are enforced (gate list item 7) (done); (c) grants and tickets, DMA domains | `frames.rs` |
 | K3 | threads, scheduling contexts, the thread's two slots | `threads.rs` |
 | K4 | endpoints, replies, messages with capabilities, two-pass send | `ipc.rs`, `wait.rs` |
 | K5 | cores, records, invalidation through the hardware trait, running threads | `joined.rs` |

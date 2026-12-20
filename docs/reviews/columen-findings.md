@@ -1509,6 +1509,8 @@ the crate does not pass review without it.
 7. Tests with addresses, by name: a 4 KiB frame at a 2 MiB-level entry is
    refused; a large page where a table is, and `MapTable` where a large page
    is, are refused; nothing covers the trap page (C37-2, C19-4, C19-3).
+   **In the gate since step K2, second part** (`columen/lockstep/tests/large.rs`),
+   except the trap page, which has no address before `SetTrapPage` (K3).
 8. Every `unsafe` block is in the ledger (`columen/TRUSTED.md`); the first
    change set with any goes to the reviewer before more is built on it.
 9. Each CNode keeps a count of occupied slots (review of change set 35); an
@@ -1786,3 +1788,60 @@ through my question about what holds the top table.
 | | | are kernel-only refusals compared too | the directed test runs each on a copy and requires the copy to equal the kernel's memory word for word |
 | | | accessed and dirty bits | for the architecture ledger: hardware sets them in present entries, so an entry is read by the kernel only as "zero or not", which they cannot change; the host memory cannot show a processor writing them. Part b keeps to that |
 | | | the user range covers the top index | compile-time assertion in `pte.rs` (47 bits = entries 0 to 255), unit test and directed test at entries 255 and 256 |
+
+## Step K2, second part (0632a82..), 2026-12-21: frames mapped, unmapped and sealed
+
+`core/src/frames.rs`: `Frame.Map` at an address, `Frame.Unmap`, `Frame.Seal`, on
+the same memory as the tables of the first part.
+
+- **Where a mapping is kept.** In the frame capability's own slot, four words:
+  the table it went into with that table's birth stamp and the index, the access,
+  the address space with its birth stamp, and the two flags (DMA, uncached). One
+  mapping per capability, as in the model; a `Move` carries it, a copy starts
+  without one. The frame's header holds the three counts (writers by processor,
+  writers by DMA, executors) and the sealed bit; a table's header counts the
+  entries in use.
+- **The level comes from the frame, never from the caller.** A 2 MiB frame is one
+  entry of a level 3 table with the large-page bit; a frame of 4 KiB to 1 MiB is
+  1 to 256 entries of one level 4 table. `Map` walks to that level and no
+  further, so a small frame cannot become an entry of a higher level whatever
+  the address is (C37-2 holds by construction; the test still asks).
+- **A large page and a table at one place** (C19-4): an entry that is taken
+  answers `AlreadyMapped` to both calls. A walk that meets a large page on its
+  way down also answers `AlreadyMapped` (the place is taken), where a missing
+  table answers `NotConfigured`. The kernel tells the two apart by its own word
+  beside the entry (C-D4), never by reading the entry's bits.
+- **Addresses.** The frame's address must be a multiple of its size and in the
+  user's half; all its entries must be free, or nothing is written.
+- **A mapping whose table is gone.** `Unmap` and the last capability's removal
+  find the table by address and birth stamp; when it is gone, or made again as
+  something else, only the record and the frame's counts are undone.
+- **Executable mappings** are refused with `NoRights` for now: there are no
+  grants and no tickets before part c. The refusal for a writable mapping of a
+  frame that has executors is written and cannot be reached until then.
+- **Entry format.** Present and user always; writable only for a writable
+  mapping; no-execute unless executable; cache-disable and write-through for
+  uncached device memory; bit 7 for a large page.
+- **Spec**: §5.5 now says that `Resume` of a thread whose address space has no
+  top table succeeds and the thread is not dispatched (asked by the review).
+
+Checks: the lockstep run now maps, unmaps and seals among the table and
+capability calls, in worlds that begin with four levels and three frames. After
+every call it compares each frame capability's mapping record (table, birth
+stamps, index, access, space) and each frame's sealed bit and three counts with
+the model's, and every entry of every table must be exactly a table pointer, a
+leaf with the flags its mapping asks for, or zero. Seen and required in one run:
+about 870 mappings done (540 writable, 12,000 pages), 530 unmapped, 7,000 states
+with a mapping whose table is gone, 680 seals, and the refusals `Sealed` and
+`MappingConflict` over a hundred times each. Three tests on a 4 MiB machine
+that the model cannot describe: a small frame at every level's entry, a large
+page against a table both ways, and addresses outside the user's half.
+
+Planted faults in the frame code (`/tmp/k1m/frm.py`, 27: each right, each
+precondition, the alignment and range checks, the level taken from the size, the
+free-entry check, each count, each flag of an entry, the record's fields, the
+undoing at unmap and at the last capability, the seal's rights and its writers
+check): 27 found; the first test to fail was the lockstep comparison for 6,
+the unit test of the entry format for 2 and the three address tests for 19
+(those run first, so this does not say the comparison would have missed them). Not planted because it
+cannot be reached yet: the executors check on a writable map (part c).

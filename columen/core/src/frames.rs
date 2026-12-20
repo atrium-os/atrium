@@ -1,0 +1,276 @@
+//! Frames and how they are mapped (kernel spec §3.6; the model's
+//! `frames.rs`, with the addresses the model leaves out).
+//!
+//! A mapping is made through a frame capability and recorded in it,
+//! one per capability: the table that holds the entries, by header and
+//! birth stamp, the index of the first one, the access. It goes when
+//! the capability goes, by looking at that table and nowhere else.
+//!
+//! A frame is mapped whole, where an entry is its size: a frame of one
+//! large page is one entry one level above the last, and a smaller
+//! frame of `2^b` bytes is `2^(b-12)` entries of one table of the last
+//! level, at an address that is a multiple of its size. The level is
+//! taken from the frame, never from the caller, so a small frame cannot
+//! become a large translation (review finding C37-2).
+//!
+//! The frame counts what can write it and what can run it. A writable
+//! mapping is refused while it is executable anywhere, and a sealed
+//! frame is never mapped writable again. Executable mappings need a
+//! grant or a ticket and come with those (step K2, part c).
+
+use crate::handle::{Header, MapRecord, SlotAt};
+use crate::kernel::{has, Kernel, SlotName, Stop, PAGE_BITS};
+use crate::mem::{Fault, Mem};
+use crate::pte;
+use columen_abi::{Access, Error, ObjectType, Rights, MAX_FRAME_BITS, MAX_TABLE_LEVELS};
+
+/// Where a frame of `2^bits` bytes goes: the level of its entries and
+/// how many there are.
+fn shape(bits: u8) -> Option<(u8, u64)> {
+    if bits == MAX_FRAME_BITS {
+        return Some((pte::LARGE_LEVEL, 1));
+    }
+    let pages = 1u64.checked_shl(u32::from(bits.checked_sub(PAGE_BITS)?))?;
+    (bits < MAX_FRAME_BITS).then_some((MAX_TABLE_LEVELS, pages))
+}
+
+impl<M: Mem> Kernel<M> {
+    /// Map the frame named by the capability in `frame` at `vaddr` in
+    /// the address space named by the capability in `space`. The table
+    /// the entries go into must be there: `map` installs none.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`; `NoRights` without the
+    /// read right on the frame (and the write right, for a writable
+    /// mapping) or the write right on the space, and for an executable
+    /// mapping; `AlreadyMapped` if the capability records a mapping, if
+    /// an entry is taken, or if a large page covers the address;
+    /// `NotConfigured` where a table is missing; `BadArgument` for an
+    /// address that is not the user's or not a multiple of the frame's
+    /// size; `Sealed`; `MappingConflict`.
+    pub fn map(
+        &mut self,
+        frame: SlotName,
+        space: SlotName,
+        vaddr: u64,
+        access: Access,
+    ) -> Result<(), Stop> {
+        let fs = self.validate(frame)?;
+        let fcap = self
+            .cap(fs)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        let ss = self.validate(space)?;
+        let scap = self
+            .cap(ss)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        let dma = match scap.kind {
+            ObjectType::AddressSpace => false,
+            ObjectType::DmaDomain => true,
+            _ => return Err(Error::WrongKind.into()),
+        };
+        if fcap.kind != ObjectType::Frame {
+            return Err(Error::WrongKind.into());
+        }
+        let needed = match access {
+            Access::Write => Rights::READ.union(Rights::WRITE),
+            Access::Read | Access::Exec => Rights::READ,
+        };
+        if !has(fcap.rights, needed) || !has(scap.rights, Rights::WRITE) {
+            return Err(Error::NoRights.into());
+        }
+        if fs.mapping(&self.mem)?.is_some() {
+            return Err(Error::AlreadyMapped.into());
+        }
+        let (f, s) = (fcap.object, scap.object);
+        let top = s.top(&self.mem, self.keys)?.ok_or(Error::NotConfigured)?;
+        let corrupt = Fault::Corrupt(f.at());
+        let bits = f.bits(&self.mem)?;
+        let (level, pages) = shape(bits).ok_or(corrupt)?;
+        // The address: the user's, and a multiple of the frame's size.
+        let size = 1u64.checked_shl(u32::from(bits)).ok_or(corrupt)?;
+        if !pte::starts_entry(vaddr, MAX_TABLE_LEVELS) || vaddr & size.wrapping_sub(1) != 0 {
+            return Err(Error::BadArgument.into());
+        }
+        let table = self.walk(top, vaddr, level)?;
+        let index = pte::index(vaddr, level).ok_or(corrupt)?;
+        for k in 0..pages {
+            let i = index.checked_add(k).ok_or(corrupt)?;
+            if table.entry(&self.mem, i)? != 0 {
+                return Err(Error::AlreadyMapped.into());
+            }
+        }
+        let device = f.is_device(&self.mem)?;
+        // One device does not reach another's registers.
+        if dma && device {
+            return Err(Error::WrongKind.into());
+        }
+        match access {
+            Access::Read => {}
+            Access::Write => {
+                if f.is_sealed(&self.mem)? {
+                    return Err(Error::Sealed.into());
+                }
+                if f.executors(&self.mem)? != 0 {
+                    return Err(Error::MappingConflict.into());
+                }
+            }
+            Access::Exec => {
+                if dma {
+                    return Err(Error::BadArgument.into());
+                }
+                if device {
+                    return Err(Error::WrongKind.into());
+                }
+                // No grant or ticket can be named yet (part c).
+                return Err(Error::NoRights.into());
+            }
+        }
+        let write = access == Access::Write;
+        let writers = if dma {
+            f.dma_writers(&self.mem)?
+        } else {
+            f.cpu_writers(&self.mem)?
+        };
+        let writers = writers
+            .checked_add(u32::from(write))
+            .ok_or(Error::NoMemory)?;
+        let entries = table
+            .entries(&self.mem)?
+            .checked_add(1)
+            .ok_or(Fault::Corrupt(table.at()))?;
+        let record = MapRecord {
+            table: table.at().raw(),
+            table_born: table.born(&self.mem)?,
+            index,
+            access,
+            space: s.at().raw(),
+            space_born: s.born(&self.mem)?,
+            dma,
+            uncached: device,
+        };
+        let body = f.body(&self.mem)?.raw();
+
+        // Commit. Nothing below is refused.
+        if dma {
+            f.set_dma_writers(&mut self.mem, writers)?;
+        } else {
+            f.set_cpu_writers(&mut self.mem, writers)?;
+        }
+        fs.set_mapping(&mut self.mem, Some(record))?;
+        table.set_entries(&mut self.mem, entries)?;
+        for k in 0..pages {
+            let i = index.checked_add(k).ok_or(corrupt)?;
+            let page = k
+                .checked_shl(u32::from(PAGE_BITS))
+                .and_then(|offset| body.checked_add(offset))
+                .ok_or(corrupt)?;
+            table.set_entry(
+                &mut self.mem,
+                i,
+                pte::leaf_entry(page, level, write, false, device),
+                0,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Remove the mapping made through the capability in `frame`.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `NotMapped`.
+    pub fn unmap(&mut self, frame: SlotName) -> Result<(), Stop> {
+        let fs = self.validate(frame)?;
+        self.cap(fs)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        if fs.mapping(&self.mem)?.is_none() {
+            return Err(Error::NotMapped.into());
+        }
+        Ok(self.drop_mapping(fs)?)
+    }
+
+    /// Forget the mapping recorded in a slot, if any: clear its entries
+    /// in the table that holds them, if that table still exists, and
+    /// take it off the frame's counts. Called whenever the capability
+    /// leaves its slot for good.
+    pub(crate) fn drop_mapping(&mut self, node: SlotAt) -> Result<(), Fault> {
+        let Some(r) = node.mapping(&self.mem)? else {
+            return Ok(());
+        };
+        let corrupt = Fault::Corrupt(node.at());
+        let f = self.cap(node)?.ok_or(corrupt)?.object;
+        let (_, pages) = shape(f.bits(&self.mem)?).ok_or(corrupt)?;
+        node.set_mapping(&mut self.mem, None)?;
+        // The entries are the ones this capability wrote: an entry is
+        // written only into an empty place and cleared only through
+        // the record of what was put there.
+        if let Some(t) = Header::lookup(&self.mem, self.keys, r.table, r.table_born)? {
+            let left = t
+                .entries(&self.mem)?
+                .checked_sub(1)
+                .ok_or(Fault::Corrupt(t.at()))?;
+            t.set_entries(&mut self.mem, left)?;
+            for k in 0..pages {
+                let i = r.index.checked_add(k).ok_or(corrupt)?;
+                if t.entry(&self.mem, i)? == 0 {
+                    return Err(Fault::Corrupt(t.at()));
+                }
+                t.set_entry(&mut self.mem, i, 0, 0)?;
+            }
+        }
+        let gone = |n: u32| n.checked_sub(1).ok_or(Fault::Corrupt(f.at()));
+        match (r.access, r.dma) {
+            (Access::Read, _) => Ok(()),
+            (Access::Write, false) => {
+                let n = gone(f.cpu_writers(&self.mem)?)?;
+                f.set_cpu_writers(&mut self.mem, n)
+            }
+            (Access::Write, true) => {
+                let n = gone(f.dma_writers(&self.mem)?)?;
+                f.set_dma_writers(&mut self.mem, n)
+            }
+            (Access::Exec, _) => {
+                let n = gone(f.executors(&self.mem)?)?;
+                f.set_executors(&mut self.mem, n)
+            }
+        }
+    }
+
+    /// Seal the frame named by the capability in `frame`: for as long
+    /// as the frame object exists it cannot be mapped writable through
+    /// any capability. Sealing a sealed frame succeeds.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`; `WrongKind` (also for a device
+    /// frame); `NoRights` without the write right and the owner's
+    /// right; `MappingConflict` while anything can write the frame.
+    pub fn seal(&mut self, frame: SlotName) -> Result<(), Stop> {
+        let fs = self.validate(frame)?;
+        let cap = self
+            .cap(fs)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        if cap.kind != ObjectType::Frame {
+            return Err(Error::WrongKind.into());
+        }
+        // Sealing changes the frame for every holder, for good: it is
+        // the owner's decision.
+        if !has(cap.rights, Rights::WRITE.union(Rights::REVOKE)) {
+            return Err(Error::NoRights.into());
+        }
+        let f = cap.object;
+        // A device changes its own memory.
+        if f.is_device(&self.mem)? {
+            return Err(Error::WrongKind.into());
+        }
+        if f.is_sealed(&self.mem)? {
+            return Ok(());
+        }
+        if f.cpu_writers(&self.mem)? != 0 || f.dma_writers(&self.mem)? != 0 {
+            return Err(Error::MappingConflict.into());
+        }
+        Ok(f.seal(&mut self.mem, self.keys)?)
+    }
+}

@@ -139,6 +139,14 @@ pub(crate) mod header {
     pub(crate) const ENTRIES: Field = Field::new(0, 32);
     pub(crate) const TABLES: Field = Field::new(32, 32);
 
+    /// Frame: capabilities that record a writable mapping into an
+    /// address space, and into a DMA domain; and an executable mapping.
+    pub(crate) const WRITERS: u64 = KIND_A;
+    pub(crate) const CPU_WRITERS: Field = Field::new(0, 32);
+    pub(crate) const DMA_WRITERS: Field = Field::new(32, 32);
+    pub(crate) const EXECUTORS_WORD: u64 = KIND_B;
+    pub(crate) const EXECUTORS: Field = Field::new(0, 32);
+
     pub(crate) const CHECK: u64 = 7;
 
     const _: () = assert!(ADDRESS.end() <= 52 && KIND.end() == 64 && SEALED.end() <= 64);
@@ -183,6 +191,21 @@ pub(crate) mod slot {
     /// Words 9 to 12: what the kind needs (a mapping, a ticket, a
     /// binding). Words 13 and 14 are spare.
     pub(crate) const KIND_A: u64 = 9;
+    /// Frame capability, the mapping made through it. Word 9: the
+    /// header of the table that holds the entries, how the frame is
+    /// mapped (0 for "not mapped") and the index of the first entry.
+    pub(crate) const MAP_TABLE: u64 = KIND_A;
+    pub(crate) const MAP_ACCESS: Field = Field::new(52, 2);
+    pub(crate) const MAP_INDEX: Field = Field::new(55, 9);
+    /// Word 10: that table's birth stamp.
+    pub(crate) const MAP_TABLE_BORN: u64 = 10;
+    /// Word 11: the header of the address space or DMA domain, and two
+    /// facts about the entries.
+    pub(crate) const MAP_SPACE: u64 = 11;
+    pub(crate) const MAP_DMA: Field = flag(52);
+    pub(crate) const MAP_UNCACHED: Field = flag(53);
+    /// Word 12: that object's birth stamp.
+    pub(crate) const MAP_SPACE_BORN: u64 = 12;
     /// Word 15: the self-check.
     /// A CNode's own slot (index 0) only, and only while it is empty:
     /// the member that holds the zombie of this CNode's destruction.
@@ -192,6 +215,7 @@ pub(crate) mod slot {
 
     const _: () = assert!(ADDRESS.end() <= 52 && REVOKING.end() == 64 && RIGHTS.end() == 62);
     const _: () = assert!(CHECK < super::SLOT_WORDS && KIND_A + 4 <= 13);
+    const _: () = assert!(MAP_SPACE_BORN < 13 && MAP_INDEX.end() == 64 && MAP_ACCESS.end() <= 55);
 }
 
 #[cfg(test)]
