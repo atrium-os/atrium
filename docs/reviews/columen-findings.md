@@ -760,3 +760,43 @@ thread is suspended or destroyed (`abort_revoke`), and who may then continue it.
 Join list now: open are addresses and table levels, and device memory, the memory
 type of a mapping (C30-3) and slot addresses in the joined model. Everything else
 on the list waits for `columen-core` or for threads.
+
+## From the review of change set 34 (ad10319..3fcaf09), 2026-12-20
+
+Report in project files `reviews/columen/2026-12-20-cs34-review.md`. No High.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C34-1 | med | the measure "capabilities below the revoked one" misses the work of a CNode destruction the revoke has to finish, and no joined world had a revoke meet a zombie: a revoke that leaves a zombie alone passed all joined tests | **fixed** in change set 35: the measure counts steps (capabilities below, plus, when a zombie is below, the capabilities inside CNodes being destroyed and the slots those destructions have still to look at, `State::slots_to_scan`); new world and test `a_revoke_that_meets_a_cnode_being_destroyed_finishes_it`. Not taken: ordering against the mappings for growth, see below |
+| C34-2 | low | only two slots were watched | **fixed**: every slot with a revoke part done |
+| C34-3 | - | a planted fault for `revoke_idle` (a resumed revoke does nothing) | **added**: `revoke_idle` 3220 and 2612 in the two worlds. The reviewer's other fault (a zombie met by a revoke is left alone) makes the new test run without end, since a full-budget revoke then never finishes; counted as found, though by a time limit |
+
+Two things the new world showed:
+
+- A destruction spends one round on every slot of the CNode, the empty ones too. So
+  the rounds of a revoke are bounded by the capabilities below it plus the slots of
+  the CNodes it has to destroy (at most 2^15 each), not by the capabilities alone.
+  Known since C1-2 (the remover pays), now part of the stated bound.
+- While a revoke of untyped memory is part done, a frame capability below it can
+  still be mapped. That is no derivation and adds no round, because the mapping goes
+  in the same step as its capability; so growth is measured on steps only, and the
+  mappings count only as progress of a round. It costs the revoker one more
+  translation to invalidate. **Accepted**; refusing `Map` under a revoke would be
+  the alternative.
+
+## Before `columen-core`: what the reviewer lists as still missing (2026-12-20)
+
+As model or spec items, none of them started:
+
+1. Threads: a thread holds a capability to its address space; deleting a thread that
+   runs on another core or whose floating-point state is loaded there; the
+   scheduler's references to SchedContexts and threads; `abort_revoke` when the
+   revoker is stopped (C29-1, C29-4, C29-5).
+2. Address-space identifiers freed only when the space is let go (C29-2).
+3. IOMMU: device TLBs (ATS) and draining; the live-update rendezvous must poll.
+4. Capability transfer by IPC through slot addresses (C6-3, C3-4, C31-4).
+5. The gate of the core crate forbids `alloc`, `static mut`, global arenas and
+   growing per-core pools (C18-4).
+6. Addresses and table levels: one record covers all levels freed by one detach.
+7. Device memory, the memory type of a mapping (C30-3) and slot addresses in the
+   joined model.

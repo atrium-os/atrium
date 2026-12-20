@@ -909,6 +909,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(self.slot(r)?.revoking)
     }
 
+    /// The slots that the destructions of CNodes now under way have still
+    /// to look at: for each CNode being destroyed, those from its scan
+    /// position to its end. For checkers: with the capabilities left to
+    /// remove it bounds the steps a revoke or a delete still needs.
+    #[must_use]
+    pub fn slots_to_scan(&self) -> usize {
+        self.objs
+            .iter()
+            .filter(|o| o.dying)
+            .map(|o| CN.saturating_sub(usize::from(o.scan)))
+            .fold(0usize, usize::saturating_add)
+    }
+
     /// Whether the slot holds a capability that has at least one child in
     /// the derivation tree.
     ///
