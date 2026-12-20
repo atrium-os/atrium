@@ -1032,6 +1032,50 @@ fn a_table_of_a_destroyed_space_is_emptied_before_it_is_used_again() {
     s.check().unwrap();
 }
 
+/// A frame of device memory has no header, so a revoke through a
+/// capability to it is counted on the device untyped object it came
+/// from: while it runs nothing is derived from any frame of that region
+/// and nothing more is made from it. Ordinary memory goes on.
+#[test]
+fn a_revoke_of_a_device_frame_stops_its_whole_region() {
+    let mut s = S::boot_with_device(20, 16).unwrap();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let dev = S::device_untyped_slot();
+    ok(s.retype(dev, Kind::Frame, 0, &[root(7)]));
+    ok(s.retype(dev, Kind::Frame, 0, &[root(9)]));
+    ok(s.retype(u, Kind::Frame, 0, &[root(FRAME)]));
+    ok(s.copy(root(7), root(10), Rights::READ));
+    ok(s.copy(root(7), root(11), Rights::READ));
+    assert_eq!(s.revoke(root(7), 1), Ok(Progress::Preempted));
+    s.check().unwrap();
+    assert_eq!(s.is_blocked(dev), Ok(true));
+    assert_eq!(s.is_blocked(root(9)), Ok(true));
+    let before = s.clone();
+    assert_eq!(
+        s.copy(root(9), root(12), Rights::READ),
+        Err(Error::RevokeInProgress)
+    );
+    assert_eq!(
+        s.retype(dev, Kind::Frame, 0, &[root(12)]),
+        Err(Error::RevokeInProgress)
+    );
+    assert!(s == before);
+    ok(s.copy(root(FRAME), root(12), Rights::READ));
+    assert_eq!(s.revoke(root(7), BIG), Ok(Progress::Done));
+    s.check().unwrap();
+    assert_eq!(s.is_blocked(dev), Ok(false));
+    ok(s.copy(root(9), root(3), Rights::READ));
+    ok(s.retype(dev, Kind::Frame, 0, &[root(10)]));
+    // The frame under revoke goes with the count still right.
+    ok(s.copy(root(7), root(11), Rights::READ));
+    ok(s.copy(root(7), root(4), Rights::READ));
+    assert_eq!(s.revoke(root(7), 1), Ok(Progress::Preempted));
+    assert_eq!(s.is_blocked(dev), Ok(true));
+    assert_eq!(s.delete(root(7), BIG), Ok(Progress::Done));
+    assert_eq!(s.is_blocked(dev), Ok(false));
+    s.check().unwrap();
+}
+
 /// Review finding C15-1. Device memory is marked at boot and the mark is
 /// inherited. Only frames and smaller pieces of device memory are made
 /// from it: any other object there would be the kernel keeping its own

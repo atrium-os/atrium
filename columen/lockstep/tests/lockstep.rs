@@ -25,8 +25,8 @@
 
 use columen_abi::ObjectType;
 use columen_core::{
-    ArrayMem, Boot, Header, Kernel, Keys, Mem, Phys, SlotAt, SlotName, Stop, BOOT_UNTYPED_INDEX,
-    HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
+    ArrayMem, Boot, DeviceMemory, DevicePlace, Header, Kernel, Keys, Mem, Phys, SlotAt, SlotName,
+    Stop, BOOT_UNTYPED_INDEX, HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
 };
 use columen_model::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 use std::collections::{HashMap, HashSet};
@@ -52,7 +52,13 @@ const UNTYPED_HEADER: u64 = ROOT_HEADER + HEADER_BYTES;
 const GRANT_HEADER: u64 = UNTYPED_HEADER + HEADER_BYTES;
 const IOMMU_HEADER: u64 = GRANT_HEADER + HEADER_BYTES;
 const SCHED_HEADER: u64 = IOMMU_HEADER + HEADER_BYTES;
-const WORDS: usize = ((SCHED_HEADER + HEADER_BYTES - BASE) / 8) as usize;
+/// The header of the untyped object that covers device memory, in a
+/// world that has some. The device memory itself is far outside the
+/// array: a kernel that read or wrote one word of it would fault.
+const DEVICE_HEADER: u64 = SCHED_HEADER + HEADER_BYTES;
+const DEVICE_BASE: u64 = 1 << 32;
+const DEVICE_BITS: u8 = 15;
+const WORDS: usize = ((DEVICE_HEADER + HEADER_BYTES - BASE) / 8) as usize;
 
 type S = State<OBJS, CN>;
 type Memory = ArrayMem<WORDS>;
@@ -220,6 +226,15 @@ struct Seen {
     device_mapped: u64,
     device_writable: u64,
     device_writers: u64,
+    /// Frames made from device memory, and how many of those began at
+    /// the start of it once it had all come back.
+    device_frames: u64,
+    device_memory_again: u64,
+    device_frames_gone: u64,
+    /// Checks made while a device frame was mapped, and while a revoke
+    /// of a device frame's capability was counted on its region.
+    registers_mapped: u64,
+    region_revokes: u64,
 }
 
 struct World {
@@ -243,6 +258,10 @@ struct World {
     full: bool,
     /// Whether boot made the SchedControl too.
     sched: bool,
+    /// The model's frames of device memory, which have no header in
+    /// the kernel: the device untyped object each is part of, its
+    /// offset there and its size.
+    devices: HashMap<u16, (u16, u64, u8)>,
 }
 
 fn rights(r: Rights) -> columen_abi::Rights {
@@ -351,20 +370,31 @@ impl World {
     /// A world of the larger size with the control objects and the
     /// SchedControl.
     fn boot_sched() -> World {
-        World::boot_all(BIG_BITS, true, true)
+        World::boot_all(BIG_BITS, true, true, false)
     }
 
     fn boot_as(untyped_bits: u8, full: bool) -> World {
-        World::boot_all(untyped_bits, full, false)
+        World::boot_all(untyped_bits, full, false, false)
     }
 
-    fn boot_all(untyped_bits: u8, full: bool, sched: bool) -> World {
+    /// A world of the larger size with the control objects and device
+    /// memory.
+    fn boot_device() -> World {
+        World::boot_all(BIG_BITS, true, false, true)
+    }
+
+    fn boot_all(untyped_bits: u8, full: bool, sched: bool, device: bool) -> World {
         let model = if sched {
             S::boot_with_sched_sized(untyped_bits, CNODE_BITS).unwrap()
         } else if full {
             S::boot_full_sized(untyped_bits, CNODE_BITS).unwrap()
         } else {
             S::boot_sized(untyped_bits, CNODE_BITS).unwrap()
+        };
+        let model = if device {
+            model.with_device(DEVICE_BITS).unwrap()
+        } else {
+            model
         };
         let mem = Memory::new(Phys::new(BASE).unwrap(), JUNK);
         let boot = Boot {
@@ -381,7 +411,13 @@ impl World {
                 ]
             }),
             sched_control: sched.then(|| Phys::new(SCHED_HEADER).unwrap()),
+            device: device.then(|| DeviceMemory {
+                header: Phys::new(DEVICE_HEADER).unwrap(),
+                base: Phys::new(DEVICE_BASE).unwrap(),
+                bits: DEVICE_BITS,
+            }),
         };
+        let device_index = boot.device_index();
         let (grant_index, iommu_index) = (boot.exec_grant_index(), boot.iommu_control_index());
         let sched_index = boot.sched_control_index();
         let (kernel, root) = K::boot(mem, KEYS, boot).unwrap();
@@ -411,7 +447,17 @@ impl World {
             form_of: HashMap::new(),
             full,
             sched,
+            devices: HashMap::new(),
         };
+        if device {
+            let slot = S::device_untyped_slot();
+            assert_eq!(u32::from(slot.index) + 1, device_index);
+            let object = w.kernel.cap(w.slot_at(slot)).unwrap().unwrap().object;
+            let id = w.model.slot_view(slot).unwrap().cap.unwrap().obj;
+            assert!(object.is_device(w.kernel.mem()).unwrap());
+            assert_eq!(object.body(w.kernel.mem()).unwrap().raw(), DEVICE_BASE);
+            w.headers.insert(id.0, object);
+        }
         if full {
             // The control capabilities are where the model has them:
             // the last slot and the one before, and the SchedControl
@@ -587,6 +633,53 @@ impl World {
         )
     }
 
+    /// Retype put a new object's capability in `d`: remember the
+    /// kernel's header for the model's object, or, for a frame of
+    /// device memory, which has none, where the kernel says it is.
+    fn note_made(&mut self, d: SlotRef) {
+        let obj = self.model.slot_view(d).unwrap().cap.unwrap().obj;
+        let k = self.kernel.cap(self.slot_at(d)).unwrap().unwrap();
+        if let Some(place) = k.device {
+            let parent = self.model.obj_view(obj).unwrap().parent.unwrap();
+            assert_eq!(k.object, self.headers[&parent.0]);
+            assert!(
+                self.devices
+                    .insert(obj.0, (parent.0, place.offset, place.bits))
+                    .is_none(),
+                "the model reused {obj:?} while the kernel still has it"
+            );
+            self.seen.device_frames += 1;
+            if place.offset == 0 && self.seen.device_frames > 1 {
+                self.seen.device_memory_again += 1;
+            }
+            return;
+        }
+        let h = k.object;
+        if self.old_headers.remove(&h.at().raw()) {
+            self.seen.reused_headers += 1;
+        }
+        assert!(
+            self.headers.insert(obj.0, h).is_none(),
+            "the model reused {obj:?} while the kernel still has it"
+        );
+    }
+
+    /// The kernel's object for a capability to the model's object: its
+    /// header, or for a frame of device memory the header of the
+    /// device untyped object and the frame's place in it.
+    fn object_of(&self, obj: ObjId) -> (Header, Option<DevicePlace>) {
+        match self.devices.get(&obj.0) {
+            None => (self.headers[&obj.0], None),
+            Some((parent, offset, bits)) => (
+                self.headers[parent],
+                Some(DevicePlace {
+                    offset: *offset,
+                    bits: *bits,
+                }),
+            ),
+        }
+    }
+
     fn apply(&mut self, op: &Op) -> Answer {
         if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
             eprintln!("{op:?}");
@@ -624,15 +717,7 @@ impl World {
                         .retype(self.name(*untyped), kind_of(*kind), kernel_bits, &names);
                 if m.is_ok() && k.is_ok() {
                     for d in dsts {
-                        let obj = self.model.slot_view(*d).unwrap().cap.unwrap().obj;
-                        let h = self.kernel.cap(self.slot_at(*d)).unwrap().unwrap().object;
-                        if self.old_headers.remove(&h.at().raw()) {
-                            self.seen.reused_headers += 1;
-                        }
-                        assert!(
-                            self.headers.insert(obj.0, h).is_none(),
-                            "the model reused {obj:?} while the kernel still has it"
-                        );
+                        self.note_made(*d);
                     }
                 }
                 (from_model(m, |()| true), from_kernel(k, |()| true))
@@ -845,12 +930,7 @@ impl World {
                                     .model
                                     .resolve(r, *d, columen_model::Reach::Place)
                                     .unwrap();
-                                let obj = self.model.slot_view(d).unwrap().cap.unwrap().obj;
-                                let new = self.kernel.cap(self.slot_at(d)).unwrap().unwrap().object;
-                                if self.old_headers.remove(&new.at().raw()) {
-                                    self.seen.reused_headers += 1;
-                                }
-                                assert!(self.headers.insert(obj.0, new).is_none());
+                                self.note_made(d);
                             }
                         }
                         (from_model(m, |()| true), from_kernel(k, |()| true))
@@ -1043,13 +1123,53 @@ impl World {
             self.seen.freed += 1;
         }
 
+        let gone: Vec<u16> = self
+            .devices
+            .keys()
+            .copied()
+            .filter(|id| self.model.obj_view(ObjId(*id)).unwrap().kind.is_none())
+            .collect();
+        for id in gone {
+            self.devices.remove(&id);
+            self.seen.device_frames_gone += 1;
+        }
+
         let mut header_addresses = HashSet::new();
+        // For each device untyped object, the capabilities to all its
+        // frames: the kernel counts them together, on the object.
+        let mut device_caps: HashMap<u16, u32> = HashMap::new();
         for id in 0..OBJS as u16 {
             let o = self.model.obj_view(ObjId(id)).unwrap();
             let Some(kind) = o.kind else {
-                assert!(!self.headers.contains_key(&id));
+                assert!(!self.headers.contains_key(&id) && !self.devices.contains_key(&id));
                 continue;
             };
+            if o.device && kind == Kind::Untyped {
+                device_caps.entry(id).or_default();
+            }
+            if o.device && kind == Kind::Frame {
+                // A frame of device memory has no header. What the
+                // kernel has of it is in the capabilities to it, which
+                // `compare_slots` reads; here, that they say where the
+                // model put it, inside what was handed out.
+                let ctx = format!("device frame {id} after {after}");
+                assert!(!self.headers.contains_key(&id), "{ctx}");
+                let (parent, offset, bits) = *self
+                    .devices
+                    .get(&id)
+                    .unwrap_or_else(|| panic!("nothing known of {ctx}"));
+                assert_eq!(o.parent, Some(ObjId(parent)), "{ctx}");
+                let mp = self.model.obj_view(ObjId(parent)).unwrap();
+                assert_eq!((offset, bits), (o.base - mp.base, o.bits), "place: {ctx}");
+                let ph = self.headers[&parent];
+                assert!(
+                    offset + (1u64 << bits) <= ph.watermark(mem).unwrap(),
+                    "above the watermark: {ctx}"
+                );
+                assert!(o.caps > 0 && !o.sealed && o.executors == 0 && o.dma_writers == 0);
+                *device_caps.entry(parent).or_default() += o.caps;
+                continue;
+            }
             let h = *self
                 .headers
                 .get(&id)
@@ -1074,7 +1194,9 @@ impl World {
             assert_eq!(h.born(mem).unwrap(), o.born, "born: {ctx}");
             assert_eq!(h.caps(mem).unwrap(), o.caps, "caps: {ctx}");
             assert_eq!(h.revokes(mem).unwrap(), o.revokes, "revokes: {ctx}");
-            assert_eq!(h.children(mem).unwrap(), o.children, "children: {ctx}");
+            if !o.device {
+                assert_eq!(h.children(mem).unwrap(), o.children, "children: {ctx}");
+            }
             assert_eq!(h.is_dying(mem).unwrap(), o.dying, "dying: {ctx}");
             assert_eq!(h.is_parked(mem).unwrap(), o.parked, "parked: {ctx}");
             assert_eq!(h.is_zeroed(mem).unwrap(), o.zeroed, "zeroed: {ctx}");
@@ -1255,7 +1377,9 @@ impl World {
                         }
                         let record = self.slot_at(slot).mapping(mem).unwrap().unwrap();
                         let f = self.model.obj_view(frame).unwrap();
-                        let body = self.headers[&frame.0].body(mem).unwrap().raw();
+                        let (fh, place) = self.object_of(frame);
+                        let body = fh.body(mem).unwrap().raw() + place.map_or(0, |p| p.offset);
+                        assert_eq!(mapping.uncached, place.is_some(), "{ctx}");
                         let mut flags = match (mapping.dma, mapping.access) {
                             (false, Access::Read) => (1u64 << 63) | 5,
                             (false, Access::Write) => (1u64 << 63) | 7,
@@ -1264,6 +1388,11 @@ impl World {
                             (true, Access::Write) => (3 << 61) | 1,
                             (true, Access::Exec) => panic!("a device runs nothing: {ctx}"),
                         };
+                        if mapping.uncached {
+                            // The memory type of a device's registers.
+                            assert!(!mapping.dma, "{ctx}");
+                            flags |= 0x18;
+                        }
                         let pages = if f.bits == 21 {
                             if !mapping.dma {
                                 flags |= 0x80;
@@ -1292,8 +1421,40 @@ impl World {
                 other => panic!("{other:?} in the world"),
             }
         }
+        for (id, caps) in device_caps {
+            let h = self.headers[&id];
+            let o = self.model.obj_view(ObjId(id)).unwrap();
+            assert_eq!(o.kind, Some(Kind::Untyped));
+            assert_eq!(
+                h.children(mem).unwrap(),
+                caps,
+                "capabilities to the frames of device memory {id} after {after}"
+            );
+            assert_eq!(
+                o.children == 0,
+                caps == 0,
+                "device memory {id} after {after}"
+            );
+            assert_eq!(h.header_bytes(mem).unwrap(), 0);
+            // A revoke through a capability to one of its frames is
+            // counted on the device untyped object (the header's count
+            // was compared with the model's above).
+            let framed = self.slots_where(|c| {
+                c.is_some_and(|c| self.devices.get(&c.obj.0).is_some_and(|d| d.0 == id))
+            });
+            if framed
+                .iter()
+                .any(|r| self.model.slot_view(*r).unwrap().revoking)
+            {
+                assert!(h.revokes(mem).unwrap() > 0);
+                self.seen.region_revokes += 1;
+            }
+        }
         self.seen.running += self.running() as u64;
         for (slot, _, m) in self.mappings() {
+            if m.uncached {
+                self.seen.registers_mapped += 1;
+            }
             let born = self.model.slot_view(slot).unwrap().mapping_born.unwrap().1;
             let table = self.model.obj_view(m.table).unwrap();
             if table.kind.is_none() || table.born != born {
@@ -1374,7 +1535,11 @@ impl World {
                 .cap(at)
                 .unwrap()
                 .unwrap_or_else(|| panic!("the kernel has nothing in {ctx}"));
-            assert_eq!(k.object, self.headers[&cap.obj.0], "object: {ctx}");
+            assert_eq!(
+                (k.object, k.device),
+                self.object_of(cap.obj),
+                "object: {ctx}"
+            );
             assert_eq!(k.kind, kind_of(cap.kind), "kind: {ctx}");
             assert_eq!(k.rights, rights(cap.rights), "rights: {ctx}");
             assert_eq!(at.badge(mem).unwrap(), cap.badge, "badge: {ctx}");
@@ -3514,4 +3679,363 @@ fn a_thread_may_take_a_root_that_only_its_own_revoke_stops() {
         w.apply(&Op::SetRoot(in_a(1), in_b(0), 0)),
         Err("RevokeInProgress")
     );
+}
+
+/// A world with device memory: an address space with its four tables,
+/// a DMA domain with its top table, a frame of ordinary memory, and
+/// three frames made from the device untyped object, one of them two
+/// pages. Returns the two CNodes made.
+fn device_world() -> (Box<World>, ObjId, ObjId) {
+    let mut w = Box::new(World::boot_device());
+    let make = |w: &mut World, untyped, kind, bits, dsts: Vec<SlotRef>| {
+        w.apply(&Op::Retype {
+            untyped,
+            kind,
+            bits,
+            dsts,
+        })
+        .unwrap();
+    };
+    let u = S::BOOT_UNTYPED_SLOT;
+    let dev = S::device_untyped_slot();
+    let at = |cnode, index| SlotRef { cnode, index };
+    make(&mut w, u, Kind::AddressSpace, 0, vec![root(2)]);
+    make(&mut w, u, Kind::CNode, 0, vec![root(3)]);
+    let second = object(&w, root(3));
+    make(
+        &mut w,
+        u,
+        Kind::PageTable,
+        0,
+        (0..3).map(|i| at(second, i)).collect(),
+    );
+    make(&mut w, u, Kind::PageTable, 0, vec![at(second, 3)]);
+    make(&mut w, u, Kind::CNode, 0, vec![at(second, 4)]);
+    let third = object(&w, at(second, 4));
+    let chain = [
+        TableAt::Top,
+        TableAt::Lower,
+        TableAt::Under(object(&w, at(second, 1))),
+        TableAt::Under(object(&w, at(second, 2))),
+    ];
+    for (i, place) in chain.into_iter().enumerate() {
+        w.apply(&Op::MapTable(at(second, i as u16), root(2), place))
+            .unwrap();
+    }
+    w.apply(&Op::MakeDomain(u, S::iommu_control_slot(), at(second, 5)))
+        .unwrap();
+    make(&mut w, u, Kind::PageTable, 0, vec![at(second, 6)]);
+    w.apply(&Op::MapTable(at(second, 6), at(second, 5), TableAt::Top))
+        .unwrap();
+    make(&mut w, u, Kind::Frame, 0, vec![at(third, 0)]);
+    make(
+        &mut w,
+        dev,
+        Kind::Frame,
+        0,
+        vec![at(third, 1), at(third, 2)],
+    );
+    make(&mut w, dev, Kind::Frame, 13, vec![at(third, 3)]);
+    (w, second, third)
+}
+
+/// Device memory in the random run: frames made from it and given
+/// back, mapped as registers, copied and revoked, beside everything
+/// else. The device memory lies outside the array, so one read or
+/// write of it by the kernel is a fault, which fails the run.
+#[test]
+fn device_memory_comes_and_goes_alike_in_both() {
+    const PER_WORLD: u64 = 200;
+    let worlds = steps() / 4 / PER_WORLD;
+    let mut total = Seen::default();
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x9fb2_1c65_1e98_df25) | 1);
+        let (mut w, _, _) = device_world();
+        for _ in 0..PER_WORLD {
+            let live = |c: &ObjId| !w.model.obj_view(*c).unwrap().dying;
+            if !w.cnodes().iter().any(live) {
+                break;
+            }
+            let op = if rng.chance(25) {
+                device_op(&w, &mut rng)
+            } else {
+                any_op(&w, &mut rng)
+            };
+            let _ = w.apply(&op);
+        }
+        let s = std::mem::take(&mut w.seen);
+        total.done += s.done;
+        total.device_frames += s.device_frames;
+        total.device_memory_again += s.device_memory_again;
+        total.device_frames_gone += s.device_frames_gone;
+        total.registers_mapped += s.registers_mapped;
+        total.region_revokes += s.region_revokes;
+        total.capless_memory += s.capless_memory;
+        total.mapped += s.mapped;
+        total.unmapped += s.unmapped;
+        for (name, n) in s.refused {
+            *total.refused.entry(name).or_default() += n;
+        }
+    }
+    println!("{total:?}");
+    assert!(
+        total.device_frames > 4 * worlds,
+        "few frames made of device memory beyond the first three"
+    );
+    assert!(total.device_frames_gone > worlds, "device frames rarely go");
+    assert!(
+        total.device_memory_again > 0,
+        "device memory never came back whole and was used again"
+    );
+    assert!(
+        total.registers_mapped > worlds,
+        "device frames rarely mapped"
+    );
+    assert!(
+        total.region_revokes > 0,
+        "no revoke of a device frame was left unfinished"
+    );
+    for name in [
+        "WrongKind",
+        "NoRights",
+        "NoMemory",
+        "RevokeInProgress",
+        "NotSealed",
+        "AlreadyMapped",
+    ] {
+        assert!(
+            total.refused.contains_key(name),
+            "never refused with {name}"
+        );
+    }
+}
+
+/// A call that leans on device memory.
+fn device_op(w: &World, rng: &mut Rng) -> Op {
+    let frames = w.slots_where(|c| c.is_some_and(|c| w.devices.contains_key(&c.obj.0)));
+    let frame = |rng: &mut Rng| rng.pick(&frames).unwrap_or(S::device_untyped_slot());
+    let regions =
+        w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::Untyped && w.model.is_device(c.obj)));
+    let region = |rng: &mut Rng| rng.pick(&regions).unwrap_or(S::device_untyped_slot());
+    match rng.below(100) {
+        0..=24 => {
+            let (kind, bits) = match rng.below(10) {
+                0..=4 => (Kind::Frame, 0),
+                5 => (Kind::Frame, 13),
+                6 => (Kind::Frame, 14),
+                7 => (Kind::Untyped, 12),
+                8 => (Kind::CNode, 0),
+                _ => (Kind::PageTable, 0),
+            };
+            let count = [1, 1, 2, 3][rng.below(4)];
+            Op::Retype {
+                untyped: region(rng),
+                kind,
+                bits,
+                dsts: (0..count).map(|_| empty_slot(w, rng)).collect(),
+            }
+        }
+        25..=49 => {
+            let space = space_slot(w, rng);
+            let tables: Vec<ObjId> = w
+                .headers
+                .keys()
+                .copied()
+                .map(ObjId)
+                .filter(|t| w.model.obj_view(*t).unwrap().kind == Some(Kind::PageTable))
+                .collect();
+            let under = rng.pick(&tables).unwrap_or(S::ROOT_CNODE);
+            let access = [Access::Read, Access::Write, Access::Write, Access::Exec][rng.below(4)];
+            let grant = (access == Access::Exec).then(|| slot_of(w, rng, Kind::ExecGrant));
+            Op::Map(frame(rng), space, under, access, grant)
+        }
+        50..=57 => Op::Unmap(frame(rng)),
+        58..=62 => Op::Seal(frame(rng)),
+        63..=66 => Op::Endorse(
+            frame(rng),
+            slot_of(w, rng, Kind::ExecGrant),
+            empty_slot(w, rng),
+        ),
+        67..=79 => Op::Copy(frame(rng), empty_slot(w, rng), any_rights(rng)),
+        80..=84 => Op::CopyOwner(frame(rng), empty_slot(w, rng), any_rights(rng)),
+        85..=89 => Op::Move(frame(rng), empty_slot(w, rng)),
+        90..=94 => Op::Delete(frame(rng), any_budget(rng)),
+        _ => Op::Revoke(
+            if rng.chance(70) {
+                frame(rng)
+            } else {
+                region(rng)
+            },
+            any_budget(rng),
+        ),
+    }
+}
+
+/// What a frame of device memory is and is not. Written out: mapped
+/// for data with the uncached memory type, at the address the device
+/// is at; never sealed, vouched for, run, or reached by another
+/// device; one of several made without a byte between them; and with
+/// the last capability to the last of them the region is whole again.
+#[test]
+fn a_device_frame_is_registers_and_nothing_else() {
+    let (mut w, second, third) = device_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let u = S::BOOT_UNTYPED_SLOT;
+    let dev = S::device_untyped_slot();
+    let (space, domain) = (root(2), at(second, 5));
+    let last = object(&w, at(second, 3));
+    let (plain, first, next, pair) = (at(third, 0), at(third, 1), at(third, 2), at(third, 3));
+    let frames = |w: &mut World, dsts: Vec<SlotRef>| {
+        w.apply(&Op::Retype {
+            untyped: dev,
+            kind: Kind::Frame,
+            bits: 0,
+            dsts,
+        })
+    };
+
+    // No header, so no byte between them: the pair of pages begins at
+    // the first multiple of its size after the two single pages.
+    let place = |w: &World, r: SlotRef| w.kernel.cap(w.slot_at(r)).unwrap().unwrap().device;
+    let is = |offset, bits| Some(DevicePlace { offset, bits });
+    assert_eq!(place(&w, plain), None);
+    assert_eq!(place(&w, first), is(0, 12));
+    assert_eq!(place(&w, next), is(0x1000, 12));
+    assert_eq!(place(&w, pair), is(0x2000, 13));
+
+    // A device does not reach another's registers. The domain gets
+    // its three tables below the top one first, so that the refusal
+    // is for the frame and not for a missing table.
+    w.apply(&Op::Retype {
+        untyped: u,
+        kind: Kind::PageTable,
+        bits: 0,
+        dsts: (4..7).map(|i| at(third, i)).collect(),
+    })
+    .unwrap();
+    let chain = [
+        TableAt::Lower,
+        TableAt::Under(object(&w, at(third, 4))),
+        TableAt::Under(object(&w, at(third, 5))),
+    ];
+    for (i, into) in chain.into_iter().enumerate() {
+        w.apply(&Op::MapTable(at(third, 4 + i as u16), domain, into))
+            .unwrap();
+    }
+    let device_last = object(&w, at(third, 6));
+    for access in [Access::Read, Access::Write] {
+        assert_eq!(
+            w.apply(&Op::Map(first, domain, device_last, access, None)),
+            Err("WrongKind")
+        );
+    }
+    assert_eq!(
+        w.apply(&Op::Map(plain, domain, device_last, Access::Write, None)),
+        Ok(true)
+    );
+    for i in (4..7).rev() {
+        assert_eq!(w.apply(&Op::Delete(at(third, i), 100)), Ok(true));
+    }
+
+    // Registers: readable and writable, uncached, where the device is.
+    assert_eq!(
+        w.apply(&Op::Map(first, space, last, Access::Write, None)),
+        Ok(true)
+    );
+    assert_eq!(
+        w.apply(&Op::Map(pair, space, last, Access::Read, None)),
+        Ok(true)
+    );
+    let mem = w.kernel.mem();
+    let table = w.headers[&last.0];
+    let entry = |r: SlotRef, k: u64| {
+        let record = w.slot_at(r).mapping(mem).unwrap().unwrap();
+        assert!(record.uncached && !record.dma);
+        table.entry(mem, record.index + k).unwrap()
+    };
+    let nx = 1u64 << 63;
+    assert_eq!(entry(first, 0), nx | DEVICE_BASE | 0x18 | 7);
+    assert_eq!(entry(pair, 0), nx | (DEVICE_BASE + 0x2000) | 0x18 | 5);
+    assert_eq!(entry(pair, 1), nx | (DEVICE_BASE + 0x3000) | 0x18 | 5);
+
+    // Never sealed, so never vouched for; and not run through a grant
+    // bound to the space either.
+    assert_eq!(w.apply(&Op::Seal(first)), Err("WrongKind"));
+    assert_eq!(
+        w.apply(&Op::Endorse(first, S::exec_grant_slot(), at(third, 4))),
+        Err("NotSealed")
+    );
+    w.apply(&Op::Bind(S::exec_grant_slot(), space, at(third, 4)))
+        .unwrap();
+    assert_eq!(
+        w.apply(&Op::Map(
+            next,
+            space,
+            last,
+            Access::Exec,
+            Some(at(third, 4))
+        )),
+        Err("WrongKind")
+    );
+    assert_eq!(w.apply(&Op::Delete(at(third, 4), 100)), Ok(true));
+
+    // A capability moved keeps its place and its mapping, and a copy
+    // names the same registers.
+    w.apply(&Op::Move(first, at(third, 4))).unwrap();
+    let first = at(third, 4);
+    assert_eq!(place(&w, first), is(0, 12));
+    w.apply(&Op::Copy(first, at(third, 5), Rights::READ))
+        .unwrap();
+    w.apply(&Op::Copy(first, at(third, 6), Rights::READ))
+        .unwrap();
+    assert_eq!(place(&w, at(third, 6)), is(0, 12));
+
+    // A revoke left unfinished on one device frame stops the whole
+    // region: no copy of another frame of it, and no new frame.
+    assert_eq!(w.apply(&Op::Revoke(first, 1)), Ok(false));
+    assert_eq!(
+        w.apply(&Op::Copy(next, at(third, 6), Rights::READ)),
+        Err("RevokeInProgress")
+    );
+    assert_eq!(frames(&mut w, vec![at(third, 6)]), Err("RevokeInProgress"));
+    assert_eq!(
+        w.apply(&Op::Copy(plain, at(third, 6), Rights::READ)),
+        Ok(true)
+    );
+    assert_eq!(w.apply(&Op::Delete(at(third, 6), 100)), Ok(true));
+    assert_eq!(w.apply(&Op::Revoke(first, 100)), Ok(true));
+    assert_eq!(frames(&mut w, vec![at(third, 5)]), Ok(true));
+    assert_eq!(place(&w, at(third, 5)), is(0x4000, 12));
+
+    // Eight pages, and no header takes any of them: three more single
+    // pages fill it, and the next is refused.
+    assert_eq!(
+        frames(&mut w, vec![at(third, 6), at(third, 1), root(5)]),
+        Err("OccupiedSlot")
+    );
+    assert_eq!(frames(&mut w, vec![at(third, 6), at(third, 1)]), Ok(true));
+    w.apply(&Op::Delete(plain, 100)).unwrap();
+    assert_eq!(frames(&mut w, vec![plain]), Ok(true));
+    assert_eq!(place(&w, plain), is(0x7000, 12));
+    w.apply(&Op::Delete(plain, 100)).unwrap();
+    assert_eq!(frames(&mut w, vec![plain]), Err("NoMemory"));
+
+    // The mapped frame goes with its capability; with the last
+    // capability to the last frame the region is whole again.
+    let region = w.headers[&object(&w, dev).0];
+    assert_eq!(w.apply(&Op::Revoke(dev, 2)), Ok(false));
+    assert!(region.watermark(w.kernel.mem()).unwrap() > 0);
+    assert_eq!(w.apply(&Op::Revoke(dev, 100)), Ok(true));
+    assert_eq!(region.watermark(w.kernel.mem()).unwrap(), 0);
+    assert_eq!(region.children(w.kernel.mem()).unwrap(), 0);
+    assert_eq!(table.entries(w.kernel.mem()).unwrap(), 0);
+    assert_eq!(frames(&mut w, vec![plain]), Ok(true));
+    assert_eq!(place(&w, plain), is(0, 12));
+    assert!(w.seen.region_revokes > 0 && w.seen.device_memory_again > 0);
+
+    // And the region goes with its last capability, frames first.
+    assert_eq!(w.apply(&Op::Delete(dev, 100)), Ok(true));
+    assert!(w.devices.is_empty());
+    assert!(!w.headers.contains_key(&(OBJS as u16 - 3)));
+    let _ = second;
 }

@@ -47,7 +47,8 @@ impl<M: Mem> Kernel<M> {
         let f = fcap.object;
         // What was checked is what will run: the frame can no longer
         // be written.
-        if !f.is_sealed(&self.mem)? {
+        // A device's memory never is: the device changes it.
+        if fcap.device.is_some() || !f.is_sealed(&self.mem)? {
             return Err(Error::NotSealed.into());
         }
         let ticket = GrantFor::Frame {

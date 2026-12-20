@@ -162,7 +162,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         s.mark = 0;
         let revoker = s.revoker.take();
         let cap = s.cap.ok_or(Error::Internal)?;
-        let o = self.obj_mut(cap.obj)?;
+        let home = self.revoke_home(cap.obj)?;
+        let o = self.obj_mut(home)?;
         o.revokes = o.revokes.checked_sub(1).ok_or(Error::Internal)?;
         // The thread whose revoke it was has none now.
         if let Some((thread, born)) = revoker {
@@ -277,9 +278,24 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         s.revoking = true;
         s.mark = mark;
-        let o = self.obj_mut(cap.obj)?;
+        let home = self.revoke_home(cap.obj)?;
+        let o = self.obj_mut(home)?;
         o.revokes = o.revokes.checked_add(1).ok_or(Error::Internal)?;
         Ok(())
+    }
+
+    /// The object on which a revoke through a capability to `id` is
+    /// counted: the object itself, except for a frame of device memory.
+    /// Such a frame has no header (the kernel keeps nothing in a device's
+    /// memory and nothing of its own beside it), so its revokes are
+    /// counted on the device untyped object it was made from, and stop
+    /// derivation from all of that object's frames while they run.
+    pub(crate) fn revoke_home(&self, id: ObjId) -> Result<ObjId, Error> {
+        let o = self.obj(id)?;
+        if o.device && o.kind == Some(Kind::Frame) {
+            return o.parent.ok_or(Error::Internal);
+        }
+        Ok(id)
     }
 
     /// Empty a slot that has no children and is not a zombie. If it held

@@ -7,13 +7,15 @@
 //! so the same code runs on the host (over an array) and in the kernel
 //! (over the direct map, two functions of the architecture crate).
 //!
-//! Built so far (steps K1 to K3): memory access, the layout of an
+//! Built so far (steps K1 to K3d): memory access, the layout of an
 //! object's header and of a capability slot, the handles through which
 //! the rest of the kernel reaches them, the capability operations
 //! ([`Kernel`]), page tables as objects installed at an address and a
 //! level, frames mapped readable, writable or executable, sealing,
-//! tickets and grants, DMA domains in the IOMMU's format, and threads
-//! with their SchedContexts, their two own slots and their revokes.
+//! tickets and grants, DMA domains in the IOMMU's format, threads
+//! with their SchedContexts, their two own slots and their revokes,
+//! and device memory, whose frames have no header and which the
+//! kernel never reads or writes.
 //!
 //! Rules of this crate, checked by `scripts/columen-check.sh`:
 //! no allocation and no growing static; a handle is made from a raw
@@ -36,11 +38,11 @@ mod threads;
 
 pub use addr::Reach;
 pub use check::Keys;
-pub use handle::{CapWord, GrantFor, Header, MapRecord, NewHeader, SlotAt};
+pub use handle::{CapWord, DevicePlace, GrantFor, Header, MapRecord, NewHeader, SlotAt};
 pub use kernel::{
-    Boot, Kernel, Progress, SlotLinks, SlotName, Stop, BOOT_UNTYPED_INDEX, MAX_CNODE_SLOT_BITS,
-    MAX_DEPTH, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, ROOT_CNODE_INDEX,
-    SCHED_CONTEXT_BITS, THREAD_BITS,
+    Boot, DeviceMemory, Kernel, Progress, SlotLinks, SlotName, Stop, BOOT_UNTYPED_INDEX,
+    MAX_CNODE_SLOT_BITS, MAX_DEPTH, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS,
+    ROOT_CNODE_INDEX, SCHED_CONTEXT_BITS, THREAD_BITS,
 };
 pub use layout::{HEADER_BYTES, HEADER_WORDS, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTES, SLOT_WORDS};
 pub use mem::{ArrayMem, Fault, Mem, Phys};

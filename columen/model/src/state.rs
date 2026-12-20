@@ -824,10 +824,20 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// `BadArgument` as for `boot_full`, or if the tables have fewer than
     /// five objects or slots, or `device_bits` is out of range.
     pub fn boot_with_device(untyped_bits: u8, device_bits: u8) -> Result<Self, Error> {
+        Self::boot_full(untyped_bits)?.with_device(device_bits)
+    }
+
+    /// Give a freshly booted state the device untyped object of
+    /// [`State::boot_with_device`] as well, whatever else it was booted
+    /// with.
+    ///
+    /// # Errors
+    /// `BadArgument` as [`State::boot_with_device`].
+    pub fn with_device(self, device_bits: u8) -> Result<Self, Error> {
         if OBJS < 5 || CN < 5 || !(MIN_UNTYPED_BITS..=MAX_UNTYPED_BITS).contains(&device_bits) {
             return Err(Error::BadArgument);
         }
-        let mut s = Self::boot_full(untyped_bits)?;
+        let mut s = self;
         let id = u16::try_from(OBJS.saturating_sub(3)).map_err(|_| Error::BadArgument)?;
         *s.obj_mut(ObjId(id))? = Obj {
             kind: Some(Kind::Untyped),

@@ -224,6 +224,16 @@ pub(crate) mod slot {
     /// allowed it; in that capability's slot, the frame capability's.
     /// Both ends exist for as long as either names the other.
     pub(crate) const PEER: u64 = 13;
+    /// A capability to a frame of device memory has no such other end
+    /// (a device's memory is never run), and no header of its own to
+    /// name: its first word names the device untyped object. The same
+    /// word says which part of that object the frame is: the offset of
+    /// its first byte from the object's, its size as a power of two,
+    /// and a flag that is set in no other slot. Fixed when the slot is
+    /// filled and under the self-check.
+    pub(crate) const DEVICE_PLACE: u64 = PEER;
+    pub(crate) const DEVICE_SIZE: Field = Field::new(52, 6);
+    pub(crate) const DEVICE_FRAME: Field = flag(63);
     /// One of a thread's own two slots (they hold a capability to an
     /// address space or to a CNode, which have no mapping to record):
     /// the header of the thread. Zero in every slot of a CNode.

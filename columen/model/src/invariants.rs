@@ -432,7 +432,17 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if u32::try_from(naming().count()).ok() != Some(o.caps) {
                 return Err(Violation::CapCount(id));
             }
-            let marked = naming().filter(|(_, s)| s.revoking).count();
+            // A revoke is counted on the object its capability names, or,
+            // for a frame of device memory, on the device untyped object
+            // the frame was made from.
+            let marked = self
+                .slot_refs()
+                .filter(|(_, s)| {
+                    s.revoking
+                        && s.cap
+                            .is_some_and(|c| self.revoke_home(c.obj).ok() == Some(id))
+                })
+                .count();
             if u32::try_from(marked).ok() != Some(o.revokes) {
                 return Err(Violation::RevokeCount(id));
             }

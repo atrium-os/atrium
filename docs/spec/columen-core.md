@@ -1,6 +1,6 @@
 # columen-core: design of the kernel's logic crate
 
-Status: **design reviewed 2026-12-20; steps K1 to K3 built** (§5). Written before any code and attacked
+Status: **design reviewed 2026-12-20; steps K1 to K3d built** (§5). Written before any code and attacked
 by the adversarial reviewer first (lesson of change set 51); the review found one High
 (D-1, device memory, §2.1) and its answers to the open questions are in §7. Step K0 is
 done in the model (headers and the device rule; slots are 128 bytes, decision X7). Part of [the engineering plan](columen-engineering.md);
@@ -58,6 +58,25 @@ a write to the device. So:
   a driver the owner's capability to exactly its device; devices that appear after boot
   are out of version 1 (review finding K0-1). The model and kernel spec §3.2 changed in
   K0.
+- **Where the frame is, is in the capability** (built in K3d). The slot's first word
+  names the device untyped object and says "Frame"; word 13, which in other slots names
+  the other end of an executable mapping (a device frame never has one), holds the offset
+  of the frame's first byte from the object's, its size as a power of two, and a flag set
+  in no other slot. The word is written when the slot is filled, never after, and is
+  under the slot's self-check; a copy and a move carry it. Reading a capability checks
+  it again: the object is a device untyped object, the size is one frames have, the
+  offset a multiple of it, the end inside the object.
+- **What is counted, and where.** The capabilities to all frames of one device untyped
+  object are counted together in that object's count of what was made from it. With the
+  last of them the object's watermark goes back to 0, and the object goes if no
+  capability names it. Nothing else is counted for a device frame: it has no writers or
+  executors to keep apart.
+- **A revoke of a device frame is counted on its device untyped object**, there being
+  nowhere else, so while it is unfinished nothing is derived from any frame of that
+  object and no frame is made from it (kernel spec §3.2). The reviewer's alternative, to
+  look for a marked ancestor at each derivation, needs a way up from a slot to its
+  parent; a slot reaches its parent only along its siblings, which is not bounded by the
+  depth limit. To be weighed again if a driver is ever seen to wait for this.
 - The device untyped object's own header is static, made at boot. It counts the
   capabilities to all its frames together and holds one hold count for them: while a
   record still names any of its frames, `Retype` from it returns `Busy` (C18-2). A record
@@ -246,7 +265,7 @@ part replayed in lockstep before the next begins.
 | K1 | `Mem`, handles, headers, slots; boot state; `Retype` of untyped and CNode; copy, mint, move, delete, revoke with zombies and park slots; lookup with slot addresses and the index-0 rule | `ops.rs`, `tree.rs`, `addr.rs`, `tests/park.rs` |
 | K2 | in three parts: (a) frame, address space and page table objects, `MapTable` at an address and a level, `PageTable.Unmap`, tables cut loose with the last capability (done); (b) map, unmap and seal of frames, where the rules that need addresses are enforced (gate list item 7) (done); (c1) the control objects at boot, tickets, bound grants and executable mappings (done); (c2) DMA domains and the IOMMU's entry format (done). Not in K2: device untyped memory and device frames (§2.1), which need capabilities without a header of their own; they come as a step of their own before the hardware layer | `frames.rs` |
 | K3 | threads, scheduling contexts, the thread's two slots (done: a thread's memory begins with three slots like a CNode's, so one destruction code serves both; links between a thread, its SchedContext, its slots and its revoke are checked at both ends; `SetRoot` destroys an earlier last root before it sets the next and never undoes anything) | `threads.rs` |
-| K3d | device memory: device untyped objects and device frames without a header (§2.1), the uncached entry type; before K4 because it changes the shape of a capability (review of K2) | `state.rs` device rules |
+| K3d | device memory: device untyped objects and device frames without a header (§2.1), the uncached entry type; before K4 because it changes the shape of a capability (review of K2) (done: the lockstep world's device memory lies outside the memory the kernel is given, so one read or write of it by the kernel fails the run) | `state.rs` device rules |
 | K4 | endpoints, replies, messages with capabilities, two-pass send | `ipc.rs`, `wait.rs` |
 | K5 | cores, records, invalidation through the hardware trait, running threads | `joined.rs` |
 | then | `columen-hal`, `columen-arch-x86_64`, boot on Vaahana (M1) | |

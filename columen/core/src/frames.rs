@@ -91,10 +91,27 @@ impl<M: Mem> Kernel<M> {
         if fs.mapping(&self.mem)?.is_some() {
             return Err(Error::AlreadyMapped.into());
         }
-        let (f, s) = (fcap.object, scap.object);
+        let s = scap.object;
         let top = s.top(&self.mem, self.keys)?.ok_or(Error::NotConfigured)?;
-        let corrupt = Fault::Corrupt(f.at());
-        let bits = f.bits(&self.mem)?;
+        let corrupt = Fault::Corrupt(fcap.object.at());
+        // A frame of device memory has no header: its size and where
+        // it is come from the capability, and nothing is counted on
+        // it, since it is never sealed, run or reached by a device.
+        let (f, bits, body) = match fcap.device {
+            None => {
+                let f = fcap.object;
+                (Some(f), f.bits(&self.mem)?, f.body(&self.mem)?.raw())
+            }
+            Some(place) => (
+                None,
+                place.bits,
+                fcap.object
+                    .body(&self.mem)?
+                    .raw()
+                    .checked_add(place.offset)
+                    .ok_or(corrupt)?,
+            ),
+        };
         let (level, pages) = shape(bits).ok_or(corrupt)?;
         // The address: one this kind of space has, a multiple of the
         // frame's size, and not where nothing is mapped (the first
@@ -116,12 +133,15 @@ impl<M: Mem> Kernel<M> {
                 return Err(Error::AlreadyMapped.into());
             }
         }
-        let device = f.is_device(&self.mem)?;
+        let device = f.is_none();
         // One device does not reach another's registers.
         if dma && device {
             return Err(Error::WrongKind.into());
         }
-        let sealed = f.is_sealed(&self.mem)?;
+        let sealed = match f {
+            Some(f) => f.is_sealed(&self.mem)?,
+            None => false,
+        };
         let space_born = s.born(&self.mem)?;
         let mut through = None;
         match access {
@@ -130,8 +150,10 @@ impl<M: Mem> Kernel<M> {
                 if sealed {
                     return Err(Error::Sealed.into());
                 }
-                if f.executors(&self.mem)? != 0 {
-                    return Err(Error::MappingConflict.into());
+                if let Some(f) = f {
+                    if f.executors(&self.mem)? != 0 {
+                        return Err(Error::MappingConflict.into());
+                    }
                 }
             }
             Access::Exec => {
@@ -140,9 +162,9 @@ impl<M: Mem> Kernel<M> {
                 if dma {
                     return Err(Error::BadArgument.into());
                 }
-                if device {
+                let Some(f) = f else {
                     return Err(Error::WrongKind.into());
-                }
+                };
                 let gs = self.validate(grant.ok_or(Error::NoRights)?)?;
                 let gcap = self
                     .cap(gs)?
@@ -186,18 +208,24 @@ impl<M: Mem> Kernel<M> {
         }
         let write = access == Access::Write;
         let exec = access == Access::Exec;
-        let writers = if dma {
-            f.dma_writers(&self.mem)?
-        } else {
-            f.cpu_writers(&self.mem)?
+        let counts = match f {
+            None => None,
+            Some(f) => {
+                let writers = if dma {
+                    f.dma_writers(&self.mem)?
+                } else {
+                    f.cpu_writers(&self.mem)?
+                };
+                let writers = writers
+                    .checked_add(u32::from(write))
+                    .ok_or(Error::NoMemory)?;
+                let executors = f
+                    .executors(&self.mem)?
+                    .checked_add(u32::from(exec))
+                    .ok_or(Error::NoMemory)?;
+                Some((f, writers, executors))
+            }
         };
-        let writers = writers
-            .checked_add(u32::from(write))
-            .ok_or(Error::NoMemory)?;
-        let executors = f
-            .executors(&self.mem)?
-            .checked_add(u32::from(exec))
-            .ok_or(Error::NoMemory)?;
         let entries = table
             .entries(&self.mem)?
             .checked_add(1)
@@ -212,15 +240,16 @@ impl<M: Mem> Kernel<M> {
             dma,
             uncached: device,
         };
-        let body = f.body(&self.mem)?.raw();
 
         // Commit. Nothing below is refused.
-        if dma {
-            f.set_dma_writers(&mut self.mem, writers)?;
-        } else {
-            f.set_cpu_writers(&mut self.mem, writers)?;
+        if let Some((f, writers, executors)) = counts {
+            if dma {
+                f.set_dma_writers(&mut self.mem, writers)?;
+            } else {
+                f.set_cpu_writers(&mut self.mem, writers)?;
+            }
+            f.set_executors(&mut self.mem, executors)?;
         }
-        f.set_executors(&mut self.mem, executors)?;
         if let Some(gs) = through {
             gs.set_peer(&mut self.mem, Some(fs))?;
             fs.set_peer(&mut self.mem, Some(gs))?;
@@ -267,8 +296,13 @@ impl<M: Mem> Kernel<M> {
             return Ok(());
         };
         let corrupt = Fault::Corrupt(node.at());
-        let f = self.cap(node)?.ok_or(corrupt)?.object;
-        let (_, pages) = shape(f.bits(&self.mem)?).ok_or(corrupt)?;
+        let cap = self.cap(node)?.ok_or(corrupt)?;
+        let f = cap.object;
+        let bits = match cap.device {
+            None => f.bits(&self.mem)?,
+            Some(place) => place.bits,
+        };
+        let (_, pages) = shape(bits).ok_or(corrupt)?;
         node.set_mapping(&mut self.mem, None)?;
         if let Some(through) = node.peer(&self.mem, self.keys)? {
             through.set_peer(&mut self.mem, None)?;
@@ -290,6 +324,15 @@ impl<M: Mem> Kernel<M> {
                 }
                 t.set_entry(&mut self.mem, i, 0, 0)?;
             }
+        }
+        // Nothing is counted on a frame of device memory, which is
+        // mapped for data into an address space and in no other way.
+        if cap.device.is_some() {
+            return if r.dma || r.access == Access::Exec {
+                Err(corrupt)
+            } else {
+                Ok(())
+            };
         }
         let gone = |n: u32| n.checked_sub(1).ok_or(Fault::Corrupt(f.at()));
         match (r.access, r.dma) {
@@ -333,7 +376,7 @@ impl<M: Mem> Kernel<M> {
         }
         let f = cap.object;
         // A device changes its own memory.
-        if f.is_device(&self.mem)? {
+        if cap.device.is_some() {
             return Err(Error::WrongKind.into());
         }
         if f.is_sealed(&self.mem)? {

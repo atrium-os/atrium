@@ -2120,3 +2120,71 @@ Review of K3 (ecdb03a): no High. Taken from it, in the next commit:
   SchedContext and slot after every call.
 
 Planted faults after these: 58, 56 found, two equivalent.
+
+## Step K3d: device memory (2026-12-21)
+
+Device untyped memory at boot and device frames without a header
+(columen-core.md §2.1), which the review of K2 asked for before K4 because
+they change what a capability looks like.
+
+**What a device frame's capability is.** Its first word names the device
+untyped object and says "Frame". Word 13 of the slot (the other end of an
+executable mapping in other slots; a device frame never has one) holds the
+frame's offset in that object, its size, and a flag set nowhere else. The
+word is fixed when the slot is filled and is under the slot's self-check,
+with the kind and the object. `SlotAt::cap` returns the place with the
+capability (`CapWord.device`) and checks it against the object each time:
+a device untyped object, a size frames have, an offset that is a multiple
+of it, an end inside. Code that takes a frame capability for a header
+reads an untyped object's header instead and faults on the kind, loudly.
+
+**Counts.** The capabilities to all frames of a device untyped object are
+counted together, in that object's count of what was made from it; with the
+last one its watermark goes back to 0. Nothing is counted per frame (no
+sealing, no execution, no device mapping, so nothing to keep apart).
+
+**C-K3d-1 (design, mine; told to the reviewer before building; accepted
+as "safe but coarse").** A revoke through a device frame's capability has
+no header to be counted on, so it is counted on the device untyped object:
+while it is unfinished, nothing is derived from any frame of that region
+and no frame is made from it (`RevokeInProgress`). The model changed to
+say the same (`State::revoke_home`), so the lockstep run compares it; the
+kernel spec says it in §3.2. The reviewer's finer alternative, a walk up
+the capability's ancestors at each derivation, was not taken: a slot
+reaches its parent only along its siblings, so the walk is not bounded by
+the depth limit. Who is held up: only holders of frames of the same device
+region, by a holder of the owner's right on one of them, which is that
+device's driver.
+
+**The kernel never touches device memory.** `Retype` from it makes no
+header and zeroes nothing, `Map` writes only table entries. In the lockstep
+world the device memory is at an address far outside the memory the kernel
+is given, so any access is a fault; a planted fault that zeroes one word of
+a new device frame is found by that.
+
+**Checks.** One model test (the region-wide stop and its end), two unit
+tests (the place under the check word; what boot takes as device memory),
+a random run of 20,000 calls in 100 worlds (2,220 device frames made,
+1,684 gone, device memory used again from its start 109 times, 522 checks
+with a device frame's revoke unfinished) and one written-out sequence.
+34 planted faults: 31 found. Three change nothing a test can see, and are
+kept as written: the second check of the place in `SlotAt::cap` (the
+self-check already covers the word, and only `fill` writes it); the
+release of a device untyped object when its last frame goes and no
+capability names it (frames are derivation children of a capability to it,
+so today the frames always go first; records that hold frames, K5, may
+change that); the explicit refusal to endorse a device frame (an untyped
+object's header never has the sealed flag). One fault first got through
+(boot took a device region that was not a multiple of its size) and has a
+test now.
+
+**Runner hazard found.** The fault runner copies the tree with file times
+kept, so a fault left built in the shared target directory by the previous
+run looked "fresh" to cargo and the next run's first build was the old
+fault. The runners now touch every source file after copying. Results
+within one run were not affected (each fault rewrites its file).
+
+**Left for later:** device memory in the joined model's records (a record
+that names a device frame holds its region, C18-2), with K5; the reset of
+a device before its memory goes to a new holder (spec §3.2) is the root
+task's and the driver's.

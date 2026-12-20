@@ -28,9 +28,10 @@
 //! been born at that address since.
 
 use crate::check::Keys;
+use crate::kernel::PAGE_BITS;
 use crate::layout::{header, slot, thread, Field, ADDRESS, HEADER_WORDS, SLOT_BITS, SLOT_WORDS};
 use crate::mem::{Fault, Mem, Phys};
-use columen_abi::{Access, ObjectType, Rights};
+use columen_abi::{Access, ObjectType, Rights, MAX_FRAME_BITS};
 
 fn word<M: Mem>(m: &M, base: Phys, n: u64) -> Result<u64, Fault> {
     m.load(base.word(n).ok_or(Fault::BadAddress(base.raw()))?)
@@ -314,6 +315,21 @@ pub struct CapWord {
     pub zombie: bool,
     /// Whether a revoke is in progress here.
     pub revoking: bool,
+    /// For a capability to a frame of device memory, which part of the
+    /// device untyped object the frame is. `object` is then that
+    /// untyped object: such a frame has no header (the kernel keeps
+    /// nothing of its own in a device's memory). `None` for every other
+    /// capability.
+    pub device: Option<DevicePlace>,
+}
+
+/// Which part of a device untyped object a frame of device memory is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DevicePlace {
+    /// The offset of the frame's first byte from the object's.
+    pub offset: u64,
+    /// The frame's size as a power of two.
+    pub bits: u8,
 }
 
 /// A capability slot.
@@ -425,9 +441,9 @@ impl SlotAt {
     /// stamp, its badge, and of the capability word everything that is
     /// fixed when the slot is filled (object, kind, rights; not the two
     /// flags that change later).
-    fn check(keys: Keys, at: Phys, born: u64, cap: u64, badge: u64, grant: [u64; 2]) -> u64 {
+    fn check(keys: Keys, at: Phys, born: u64, cap: u64, badge: u64, fixed: [u64; 2]) -> u64 {
         let flags = slot::ZOMBIE.set(0, 1).unwrap_or(0) | slot::REVOKING.set(0, 1).unwrap_or(0);
-        let [a, b] = grant;
+        let [a, b] = fixed;
         keys.check([at.raw(), born, cap & !flags, badge, a, b])
     }
 
@@ -443,6 +459,28 @@ impl SlotAt {
         }
     }
 
+    /// The word that says which part of a device untyped object a
+    /// device frame's capability names; 0 for every other capability.
+    fn device_word<M: Mem>(m: &M, at: Phys, cap: u64) -> Result<u64, Fault> {
+        if cap != 0 && slot::KIND.get(cap) == u64::from(ObjectType::Frame.raw()) {
+            let w = word(m, at, slot::DEVICE_PLACE)?;
+            if slot::DEVICE_FRAME.get(w) != 0 {
+                return Ok(w);
+            }
+        }
+        Ok(0)
+    }
+
+    /// What of a slot, besides its first words, is fixed when it is
+    /// filled and so is under the check: what a grant is for, or which
+    /// part of its device a device frame is.
+    fn fixed_words<M: Mem>(m: &M, at: Phys, cap: u64) -> Result<[u64; 2], Fault> {
+        match Self::device_word(m, at, cap)? {
+            0 => Self::grant_words(m, at, cap),
+            w => Ok([w, 0]),
+        }
+    }
+
     fn is_grant<M: Mem>(m: &M, at: Phys) -> Result<bool, Fault> {
         let cap = word(m, at, slot::CAP)?;
         Ok(slot::KIND.get(cap) == u64::from(ObjectType::ExecGrant.raw()))
@@ -452,8 +490,8 @@ impl SlotAt {
         let born = word(m, at, slot::BORN)?;
         let cap = word(m, at, slot::CAP)?;
         let badge = word(m, at, slot::BADGE)?;
-        let grant = Self::grant_words(m, at, cap)?;
-        Ok(cap != 0 && word(m, at, slot::CHECK)? == Self::check(keys, at, born, cap, badge, grant))
+        let fixed = Self::fixed_words(m, at, cap)?;
+        Ok(cap != 0 && word(m, at, slot::CHECK)? == Self::check(keys, at, born, cap, badge, fixed))
     }
 
     /// The slot that a link which may dangle leads to, if the capability
@@ -508,9 +546,22 @@ impl SlotAt {
             .and_then(Rights::from_raw)
             .ok_or(corrupt)?;
         let object = Header::from_link(m, keys, ADDRESS.get(w))?;
+        let device = match Self::device_word(m, self.0, w)? {
+            0 => None,
+            d => Some(DevicePlace {
+                offset: ADDRESS.get(d),
+                bits: u8::try_from(slot::DEVICE_SIZE.get(d)).map_err(|_| corrupt)?,
+            }),
+        };
         // The header is the object. A capability that says otherwise
-        // was not written by this kernel.
-        if object.kind(m)? != kind {
+        // was not written by this kernel. A frame of device memory
+        // has no header: its capability names the device untyped
+        // object, and a part of it that lies inside.
+        let fits = match device {
+            None => object.kind(m)? == kind,
+            Some(place) => Self::device_fits(m, object, place)?,
+        };
+        if !fits {
             return Err(corrupt);
         }
         Ok(Some(CapWord {
@@ -519,7 +570,32 @@ impl SlotAt {
             rights,
             zombie: slot::ZOMBIE.get(w) != 0,
             revoking: slot::REVOKING.get(w) != 0,
+            device,
         }))
+    }
+
+    /// Whether `place` is a frame's worth of the device untyped object
+    /// `object`: a power of two the kernel makes frames of, at a
+    /// multiple of its size, wholly inside.
+    fn device_fits<M: Mem>(m: &M, object: Header, place: DevicePlace) -> Result<bool, Fault> {
+        if object.kind(m)? != ObjectType::Untyped || !object.is_device(m)? {
+            return Ok(false);
+        }
+        let size = (PAGE_BITS..=MAX_FRAME_BITS)
+            .contains(&place.bits)
+            .then(|| 1u64.checked_shl(u32::from(place.bits)))
+            .flatten();
+        let whole = 1u64.checked_shl(u32::from(object.bits(m)?));
+        Ok(match (size, whole) {
+            (Some(size), Some(whole)) => {
+                place.offset.checked_rem(size) == Some(0)
+                    && place
+                        .offset
+                        .checked_add(size)
+                        .is_some_and(|end| end <= whole)
+            }
+            _ => false,
+        })
     }
 
     /// Put a capability born at `born` into the slot, which must be
@@ -554,14 +630,28 @@ impl SlotAt {
         grant: Option<GrantFor>,
     ) -> Result<(), Fault> {
         let corrupt = Fault::Corrupt(self.0);
+        let fits = match cap.device {
+            None => cap.object.kind(m)? == cap.kind,
+            Some(place) => {
+                cap.kind == ObjectType::Frame && Self::device_fits(m, cap.object, place)?
+            }
+        };
         if word(m, self.0, slot::CAP)? != 0
-            || cap.object.kind(m)? != cap.kind
+            || !fits
             || (grant.is_some() && cap.kind != ObjectType::ExecGrant)
         {
             return Err(corrupt);
         }
+        let place = match cap.device {
+            None => 0,
+            Some(p) => ADDRESS
+                .set(0, p.offset)
+                .and_then(|w| slot::DEVICE_SIZE.set(w, u64::from(p.bits)))
+                .and_then(|w| slot::DEVICE_FRAME.set(w, 1))
+                .ok_or(corrupt)?,
+        };
         let words = match grant {
-            None => [0, 0],
+            None => [place, 0],
             Some(GrantFor::Space { at, born }) => [
                 ADDRESS
                     .set(0, at)
@@ -587,9 +677,13 @@ impl SlotAt {
         m.zero(self.0, SLOT_WORDS)?;
         set_word(m, self.0, slot::BADGE, badge)?;
         set_word(m, self.0, slot::BORN, born)?;
-        let [a, b] = words;
-        set_word(m, self.0, slot::GRANT, a)?;
-        set_word(m, self.0, slot::GRANT_BORN, b)?;
+        if place == 0 {
+            let [a, b] = words;
+            set_word(m, self.0, slot::GRANT, a)?;
+            set_word(m, self.0, slot::GRANT_BORN, b)?;
+        } else {
+            set_word(m, self.0, slot::DEVICE_PLACE, place)?;
+        }
         set_word(
             m,
             self.0,
@@ -665,12 +759,12 @@ impl SlotAt {
         let cap = word(m, self.0, slot::CAP)?;
         let born = word(m, self.0, slot::BORN)?;
         let badge = word(m, self.0, slot::BADGE)?;
-        let grant = Self::grant_words(m, self.0, cap)?;
+        let fixed = Self::fixed_words(m, self.0, cap)?;
         set_word(
             m,
             to.0,
             slot::CHECK,
-            Self::check(keys, to.0, born, cap, badge, grant),
+            Self::check(keys, to.0, born, cap, badge, fixed),
         )?;
         // The capability word last: until it is there the slot is empty.
         set_word(m, to.0, slot::CAP, cap)?;
@@ -753,6 +847,12 @@ impl SlotAt {
     /// `NotAnObject`, `BadAddress` or `NoMemory` if the slot named is
     /// not an occupied slot; `Corrupt` if it does not name this one.
     pub fn peer<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<SlotAt>, Fault> {
+        let cap = word(m, self.0, slot::CAP)?;
+        // A device frame's capability has no other end: the word says
+        // where the frame is.
+        if Self::device_word(m, self.0, cap)? != 0 {
+            return Ok(None);
+        }
         match word(m, self.0, slot::PEER)? {
             0 => Ok(None),
             raw => {
@@ -767,8 +867,17 @@ impl SlotAt {
 
     /// Name the other end, or forget it.
     pub(crate) fn set_peer<M: Mem>(self, m: &mut M, peer: Option<SlotAt>) -> Result<(), Fault> {
-        if self.is_empty(m)? {
+        let cap = word(m, self.0, slot::CAP)?;
+        if cap == 0 {
             return Err(Fault::Corrupt(self.0));
+        }
+        // A device frame's capability keeps its place in this word,
+        // and is never one end of an executable mapping.
+        if Self::device_word(m, self.0, cap)? != 0 {
+            return match peer {
+                None => Ok(()),
+                Some(_) => Err(Fault::Corrupt(self.0)),
+            };
         }
         set_word(m, self.0, slot::PEER, peer.map_or(0, |p| p.0.raw()))
     }
@@ -937,7 +1046,7 @@ impl SlotAt {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
 mod tests {
-    use super::{CapWord, GrantFor, Header, Keys, NewHeader, SlotAt};
+    use super::{CapWord, DevicePlace, GrantFor, Header, Keys, NewHeader, SlotAt};
     use crate::layout::{slot, SLOT_WORDS};
     use crate::mem::{ArrayMem, Fault, Mem, Phys};
     use columen_abi::{ObjectType, Rights};
@@ -1143,6 +1252,7 @@ mod tests {
             rights: Rights::ALL,
             zombie: false,
             revoking: false,
+            device: None,
         };
         let link = s.at().raw();
         assert_eq!(SlotAt::lookup(&m, KEYS, link, 50), Ok(None));
@@ -1240,6 +1350,7 @@ mod tests {
             rights: Rights::READ.union(Rights::REVOKE),
             zombie: false,
             revoking: true,
+            device: None,
         };
         s.fill(&mut m, KEYS, cap, 0xbad9e, 11).unwrap();
         assert_eq!(s.cap(&m, KEYS), Ok(Some(cap)));
@@ -1285,6 +1396,7 @@ mod tests {
             s.cap(&m, KEYS),
             Ok(Some(CapWord {
                 revoking: false,
+                device: None,
                 ..cap
             }))
         );
@@ -1328,6 +1440,133 @@ mod tests {
     /// of the capability: fixed when the slot is filled, under the
     /// check, carried by a move, and never read as a mapping.
     #[test]
+    fn where_a_device_frame_is_is_under_the_check_word() {
+        let (mut m, cnode) = world();
+        let region = |m: &mut M, at_: u64, device| {
+            Header::create(
+                m,
+                KEYS,
+                at(at_),
+                NewHeader {
+                    kind: ObjectType::Untyped,
+                    // Far outside the memory: nothing here reads it.
+                    body: Phys::new(1 << 40).unwrap(),
+                    bits: 14,
+                    parent: None,
+                    born: 0,
+                    device,
+                    zeroed: false,
+                },
+            )
+            .unwrap()
+        };
+        let device = region(&mut m, 0x1f40, true);
+        let plain = region(&mut m, 0x1f00, false);
+        let place = DevicePlace {
+            offset: 0x2000,
+            bits: 13,
+        };
+        let cap = CapWord {
+            object: device,
+            kind: ObjectType::Frame,
+            rights: Rights::ALL,
+            zombie: false,
+            revoking: false,
+            device: Some(place),
+        };
+        let slot_at = |m: &M, i| SlotAt::in_cnode(m, cnode, i).unwrap().unwrap();
+        let (s, other) = (slot_at(&m, 1), slot_at(&m, 2));
+        // Only a frame's worth of a device untyped object: not of
+        // ordinary memory, not past its end, not off its own size, not
+        // a size frames do not have, and not as any other kind.
+        for lie in [
+            CapWord {
+                object: plain,
+                ..cap
+            },
+            CapWord {
+                kind: ObjectType::Untyped,
+                ..cap
+            },
+            CapWord {
+                device: Some(DevicePlace {
+                    offset: 0x4000,
+                    bits: 12,
+                }),
+                ..cap
+            },
+            CapWord {
+                device: Some(DevicePlace {
+                    offset: 0x1000,
+                    bits: 13,
+                }),
+                ..cap
+            },
+            CapWord {
+                device: Some(DevicePlace {
+                    offset: 0,
+                    bits: 11,
+                }),
+                ..cap
+            },
+            // And a frame capability to it says which part.
+            CapWord {
+                device: None,
+                ..cap
+            },
+        ] {
+            assert_eq!(
+                s.fill(&mut m, KEYS, lie, 0, 30),
+                Err(Fault::Corrupt(s.at())),
+                "{lie:?}"
+            );
+            assert_eq!(s.is_empty(&m), Ok(true));
+        }
+        s.fill(&mut m, KEYS, cap, 0, 30).unwrap();
+        assert_eq!(s.cap(&m, KEYS), Ok(Some(cap)));
+        // It has no other end, and takes none.
+        assert_eq!(s.peer(&m, KEYS), Ok(None));
+        assert_eq!(s.set_peer(&mut m, None), Ok(()));
+        assert_eq!(s.set_peer(&mut m, Some(other)), Err(Fault::Corrupt(s.at())));
+        assert_eq!(s.cap(&m, KEYS), Ok(Some(cap)));
+        // Moved, it says the same.
+        s.move_to(&mut m, KEYS, other).unwrap();
+        assert_eq!(other.cap(&m, KEYS), Ok(Some(cap)));
+        // Every bit of the word is under the check: another offset,
+        // another size, or the flag gone.
+        let w = m
+            .load(other.at().word(slot::DEVICE_PLACE).unwrap())
+            .unwrap();
+        for changed in [w ^ 0x1000, w ^ (1 << 52), w ^ (1 << 63), 0] {
+            m.store(other.at().word(slot::DEVICE_PLACE).unwrap(), changed)
+                .unwrap();
+            assert_eq!(
+                other.cap(&m, KEYS),
+                Err(Fault::Corrupt(other.at())),
+                "{changed:#x}"
+            );
+        }
+        m.store(other.at().word(slot::DEVICE_PLACE).unwrap(), w)
+            .unwrap();
+        assert_eq!(other.cap(&m, KEYS), Ok(Some(cap)));
+        // A capability to an ordinary object has no such word: the
+        // flag set in it is a slot the kernel did not write.
+        let third = slot_at(&m, 3);
+        let cnode_cap = CapWord {
+            object: cnode,
+            kind: ObjectType::CNode,
+            device: None,
+            ..cap
+        };
+        third.fill(&mut m, KEYS, cnode_cap, 0, 31).unwrap();
+        assert_eq!(third.cap(&m, KEYS), Ok(Some(cnode_cap)));
+        assert_eq!(
+            third.fill(&mut m, KEYS, cap, 0, 32),
+            Err(Fault::Corrupt(third.at()))
+        );
+    }
+
+    #[test]
     fn what_a_grant_is_for_is_under_the_check_word() {
         let (mut m, cnode) = world();
         let grant = Header::create(
@@ -1351,6 +1590,7 @@ mod tests {
             rights: Rights::READ,
             zombie: false,
             revoking: false,
+            device: None,
         };
         let slot_at = |m: &M, i| SlotAt::in_cnode(m, cnode, i).unwrap().unwrap();
         let (plain, ticket, bound) = (slot_at(&m, 1), slot_at(&m, 2), slot_at(&m, 3));

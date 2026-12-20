@@ -13,7 +13,7 @@
 //! step K4, and `Retype` refuses them until then.
 
 use crate::check::Keys;
-use crate::handle::{CapWord, GrantFor, Header, NewHeader, SlotAt};
+use crate::handle::{CapWord, DevicePlace, GrantFor, Header, NewHeader, SlotAt};
 use crate::layout::{slot, ADDRESS, HEADER_BYTES, SLOT_BITS};
 use crate::mem::{Fault, Mem, Phys};
 use columen_abi::{Error, ObjectType, Rights, MAX_FRAME_BITS};
@@ -163,6 +163,25 @@ pub struct Boot {
     /// processor time is handed out (kernel spec §3.2). `None` for a
     /// system in which no thread but the root task's ever runs.
     pub sched_control: Option<Phys>,
+    /// The memory of devices that drivers are to reach: one untyped
+    /// object that only frames are made from, and that the kernel
+    /// never reads or writes. Which memory is a device's is decided
+    /// here and nowhere else; the ranges the kernel drives itself are
+    /// in no untyped object at all (kernel spec §3.2). `None` for a
+    /// system with no device memory to hand out.
+    pub device: Option<DeviceMemory>,
+}
+
+/// A range of device memory, for [`Boot`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DeviceMemory {
+    /// 64 bytes of ordinary memory for the header of its untyped
+    /// object.
+    pub header: Phys,
+    /// Where the range begins: a multiple of its size.
+    pub base: Phys,
+    /// Its size as a power of two.
+    pub bits: u8,
 }
 
 impl Boot {
@@ -181,9 +200,15 @@ impl Boot {
         self.exec_grant_index().saturating_sub(1)
     }
 
+    /// The index, in the root CNode, of the capability to the device
+    /// untyped object: two before the last.
+    #[must_use]
+    pub fn device_index(&self) -> u32 {
+        self.exec_grant_index().saturating_sub(2)
+    }
+
     /// The index, in the root CNode, of the capability to the
-    /// SchedControl object: three before the last (the slot between is
-    /// kept for device memory).
+    /// SchedControl object: three before the last.
     #[must_use]
     pub fn sched_control_index(&self) -> u32 {
         self.exec_grant_index().saturating_sub(3)
@@ -299,7 +324,34 @@ impl<M: Mem> Kernel<M> {
             None,
             None,
             None,
+            None,
         ];
+        if let Some(d) = b.device {
+            let index = b.device_index();
+            if index <= BOOT_UNTYPED_INDEX
+                || !(MIN_UNTYPED_BITS..=MAX_UNTYPED_BITS).contains(&d.bits)
+                || !d.base.aligned(u32::from(d.bits))
+            {
+                return Err(bad);
+            }
+            // The header is ordinary memory; the range it names is not
+            // touched, here or ever.
+            let object = Header::create(
+                &mut mem,
+                keys,
+                d.header,
+                NewHeader {
+                    kind: ObjectType::Untyped,
+                    body: d.base,
+                    bits: d.bits,
+                    parent: None,
+                    born: 0,
+                    device: true,
+                    zeroed: false,
+                },
+            )?;
+            made[5] = Some((index, object, ObjectType::Untyped));
+        }
         // A control object is its header: there is nothing else to
         // it, so the header names itself as the body.
         let mut control = |at: Phys, kind: ObjectType| {
@@ -348,6 +400,7 @@ impl<M: Mem> Kernel<M> {
                     ObjectType::IommuControl,
                 )),
                 made[4],
+                made[5],
             ];
         }
         for (index, object, kind) in made.into_iter().flatten() {
@@ -362,6 +415,7 @@ impl<M: Mem> Kernel<M> {
                     rights: Rights::ALL,
                     zombie: false,
                     revoking: false,
+                    device: None,
                 },
                 0,
                 0,
@@ -713,6 +767,24 @@ impl<M: Mem> Kernel<M> {
             return self.bereave(node);
         }
         self.vacate(node)?;
+        // A capability to a frame of device memory is one of what was
+        // made from its device untyped object, which is `o`. With the
+        // last of them the object is whole again, and goes if nothing
+        // names it.
+        if cap.device.is_some() {
+            let left = o
+                .children(&self.mem)?
+                .checked_sub(1)
+                .ok_or(Fault::Corrupt(o.at()))?;
+            o.set_children(&mut self.mem, left)?;
+            if left == 0 {
+                o.set_watermark(&mut self.mem, 0)?;
+                if o.caps(&self.mem)? == 0 {
+                    self.release(o)?;
+                }
+            }
+            return Ok(());
+        }
         let left = o
             .caps(&self.mem)?
             .checked_sub(1)
@@ -1178,14 +1250,22 @@ impl<M: Mem> Kernel<M> {
         };
         // The count of capabilities to one object is 32 bits. A machine
         // with room for more slots than that is refused the next one.
-        let caps = cap
-            .object
-            .caps(&self.mem)?
-            .checked_add(1)
-            .ok_or(Error::NoMemory)?;
+        // The capabilities to the frames of one device untyped object
+        // are counted together, on that object, as what was made from
+        // it: a frame of device memory has no header to count on.
+        let count = if cap.device.is_some() {
+            cap.object.children(&self.mem)?
+        } else {
+            cap.object.caps(&self.mem)?
+        };
+        let count = count.checked_add(1).ok_or(Error::NoMemory)?;
         // Commit. Nothing below is refused.
         let born = self.stamp()?;
-        cap.object.set_caps(&mut self.mem, caps)?;
+        if cap.device.is_some() {
+            cap.object.set_children(&mut self.mem, count)?;
+        } else {
+            cap.object.set_caps(&mut self.mem, count)?;
+        }
         let mut rights = cap.rights.intersect(mask);
         if minting {
             // A badged capability is one handed to someone else.
@@ -1393,9 +1473,11 @@ impl<M: Mem> Kernel<M> {
         let corrupt = Fault::Corrupt(u.at());
         let ubits = u.bits(&self.mem)?;
         let device = u.is_device(&self.mem)?;
-        // Device memory becomes frames and nothing else (design review
-        // D-1), and frames are not built yet.
-        if device {
+        // Device memory becomes frames and nothing else. Anything else
+        // would have the kernel keep its own state in a device's
+        // registers: an object's content, or, for a smaller piece of
+        // device memory, that piece's header (design review D-1).
+        if device && kind != ObjectType::Frame {
             return Err(Error::WrongKind.into());
         }
         let bits = match kind {
@@ -1443,9 +1525,11 @@ impl<M: Mem> Kernel<M> {
         let count_u64 = u64::try_from(count).map_err(|_| corrupt)?;
         let total = size.checked_mul(count_u64).ok_or(Error::NoMemory)?;
         // Each new object's header comes from the far end of the same
-        // untyped object, below the headers already there.
+        // untyped object, below the headers already there. A frame of
+        // device memory has none: its capability says where it is.
         let old_headers = u.header_bytes(&self.mem)?;
-        let headers = HEADER_BYTES
+        let header = if device { 0 } else { HEADER_BYTES };
+        let headers = header
             .checked_mul(count_u64)
             .and_then(|new| old_headers.checked_add(new))
             .ok_or(corrupt)?;
@@ -1491,6 +1575,31 @@ impl<M: Mem> Kernel<M> {
         let mut body = start;
         let mut header_end = limit.checked_sub(old_headers).ok_or(corrupt)?;
         for at in slots.iter().take(count) {
+            if device {
+                // Nothing of the device's is read or written: not its
+                // memory, which is not zeroed, and no header in it.
+                at.fill(
+                    &mut self.mem,
+                    self.keys,
+                    CapWord {
+                        object: u,
+                        kind,
+                        rights: Rights::ALL,
+                        zombie: false,
+                        revoking: false,
+                        device: Some(DevicePlace {
+                            offset: body.checked_sub(base).ok_or(corrupt)?,
+                            bits,
+                        }),
+                    },
+                    0,
+                    born,
+                )?;
+                self.set_word(*at, slot::DEPTH, u64::from(depth))?;
+                self.link_first_child(us, *at)?;
+                body = body.checked_add(size).ok_or(corrupt)?;
+                continue;
+            }
             let header_at = header_end.checked_sub(HEADER_BYTES).ok_or(corrupt)?;
             let body_at = Phys::new(body).ok_or(Fault::BadAddress(body))?;
             if zeroed {
@@ -1523,6 +1632,7 @@ impl<M: Mem> Kernel<M> {
                     rights: Rights::ALL,
                     zombie: false,
                     revoking: false,
+                    device: None,
                 },
                 0,
                 born,

@@ -127,6 +127,7 @@ impl World {
                     Phys::new(UNTYPED_HEADER + 2 * HEADER_BYTES).unwrap(),
                 ]),
                 sched_control: None,
+                device: None,
             },
         )
         .unwrap();
