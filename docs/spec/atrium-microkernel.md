@@ -643,19 +643,25 @@ getting at once, or to `Revoke` through one, since that uses the capability and
 reaches every copy made from it in every CNode. A copy that keeps the owner's right
 comes out only if the CNode capability carries the owner's right too: a reader of a
 directory of services copies the services out, but only the directory's owner gets
-a copy it could revoke them with. These rights do not reach further down: a
+a copy it could revoke them with. **A call needs what its effect needs, whatever it
+is called**: deleting a capability that carries the owner's right can take back what
+was made through it or give up a revoke in progress on it, so it needs read and
+write like `Revoke`; moving such a capability out is taking an owner's copy, so it
+needs read, write and the owner's right. A capability without the owner's right is
+deleted with write alone even if it is the last to its object: whoever put a last
+copy into a CNode others may write gave the object away. These rights do not reach further down: a
 capability to a second CNode copied out of the first keeps its own rights, as any
 capability does (no "weak" read in version 1; accepted, review of change set 31).
 Otherwise a holder of a read-only capability to a
 shared CNode could fill or empty it, and a holder of a write-only one, a drop box,
 could take out what it may not copy out (review finding C16-1). In the model this is
-`State::resolve` with six kinds of reach and the `_at` forms of the seven capability-space operations
+`State::resolve` with six kinds of reach, the rule for capabilities that carry the owner's right, and the `_at` forms of the seven capability-space operations
 (`addr.rs`); a test runs every two calls of a cell for every set of rights on its
 CNode capability and checks on the result, not on the model's own decision, that
 without the write right the shared CNode is unchanged, without the read right the
 cell gained no object from it, without the owner's right no owner's copy came out,
 and without both read and write nothing made through a capability there was taken
-back. A `MapBatch` call
+back and no revoke under way there was ended. A `MapBatch` call
 names one CNode in its first word and then has two words per entry: the frame's index
 in that CNode in the low half of the first and the index of its ticket or bound grant
 in the high half (all ones for none), then the page-aligned address with the access in

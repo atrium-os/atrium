@@ -707,7 +707,9 @@ pub const NO_INDEX: u32 = u32::MAX;
 /// through it: read to use or copy what is in the slot, write to put a
 /// capability there or to delete the one there, both to move the
 /// capability out or to revoke through it, and read with the owner's
-/// right to copy it out with the owner's right kept.
+/// right to copy it out with the owner's right kept. A capability
+/// that carries the owner's right is deleted only with read and write,
+/// and moved out only with read, write and the owner's right.
 ///
 /// A CNode has at most [`MAX_CNODE_SLOTS`] slots, so [`NO_INDEX`] is
 /// never a real index.

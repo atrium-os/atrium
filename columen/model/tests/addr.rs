@@ -73,6 +73,16 @@ fn world(rights: Rights) -> World {
     World { s, cell, shared }
 }
 
+/// The same with a revoke by the root task under way on the shared
+/// memory capability.
+fn world_revoking(rights: Rights) -> World {
+    let mut w = world(rights);
+    assert_eq!(w.s.revoke(slot(w.shared, 1), 1), Ok(Progress::Preempted));
+    assert_eq!(w.s.is_revoking(slot(w.shared, 1)), Ok(true));
+    w.s.check().unwrap();
+    w
+}
+
 const READ: Rights = Rights::READ;
 const WRITE: Rights = Rights::WRITE;
 fn both() -> Rights {
@@ -177,6 +187,9 @@ fn a_writer_without_the_read_right_fills_and_empties_but_gets_nothing_out() {
     // Deleting an entry, yes; revoking through one reaches further than
     // this CNode and is not a writer's to do.
     assert_eq!(s.revoke_at(w.cell, shared(1), BIG), Err(Error::NoRights));
+    // Nor is deleting a capability that carries the owner's right, which
+    // would take back what was made through it all the same.
+    assert_eq!(s.delete_at(w.cell, shared(1), BIG), Err(Error::NoRights));
     assert!(s.cap(slot(w.shared, 2)).unwrap().is_some());
     assert_eq!(s.delete_at(w.cell, shared(0), BIG), Ok(Progress::Done));
     s.check().unwrap();
@@ -195,8 +208,16 @@ fn a_writer_without_the_read_right_fills_and_empties_but_gets_nothing_out() {
     let mut s = w.s.clone();
     s.move_at(w.cell, shared(0), own(3)).unwrap();
     assert_eq!(s.cap(slot(w.shared, 0)), Ok(None));
+    // An owner's capability does not move out without the owner's
+    // right on the CNode capability; it is deleted, as it is revoked.
+    assert_eq!(s.move_at(w.cell, shared(1), own(4)), Err(Error::NoRights));
     assert_eq!(s.revoke_at(w.cell, shared(1), BIG), Ok(Progress::Done));
     assert_eq!(s.cap(slot(w.shared, 2)), Ok(None));
+    assert_eq!(s.delete_at(w.cell, shared(1), BIG), Ok(Progress::Done));
+    s.check().unwrap();
+    let w = world(Rights::ALL);
+    let mut s = w.s.clone();
+    s.move_at(w.cell, shared(1), own(3)).unwrap();
     s.check().unwrap();
     // The owner of the CNode takes an owner's copy out.
     let w = world(READ.union(Rights::REVOKE));
@@ -298,7 +319,6 @@ fn check_step(before: &S, after: &S, w: &World) -> Result<(), &'static str> {
             return Err("the cell got an object out of the shared CNode without the read right");
         }
     }
-    let unchanged = contents(before, w.shared) == contents(after, w.shared);
     let owned = |s: &S, cnode| -> Vec<ObjId> {
         contents(s, cnode)
             .into_iter()
@@ -307,7 +327,7 @@ fn check_step(before: &S, after: &S, w: &World) -> Result<(), &'static str> {
             .map(|c| c.obj)
             .collect()
     };
-    if !rights.contains(Rights::REVOKE) && unchanged {
+    if !rights.contains(Rights::REVOKE) {
         let had = owned(before, w.cell);
         let there = owned(before, w.shared);
         if owned(after, w.cell)
@@ -319,15 +339,18 @@ fn check_step(before: &S, after: &S, w: &World) -> Result<(), &'static str> {
     }
     // The endpoint the root task made through the shared memory
     // capability stands for everything derived from what is in the
-    // shared CNode. Deleting that capability itself also takes it away,
-    // as deleting any capability to untyped memory does to what was made
-    // through it; that is a writer's to do.
+    // shared CNode, whether a revoke or a delete takes it away.
     if !rights.contains(READ.union(WRITE))
         && before.cap(root(WITNESS)).ok().flatten().is_some()
         && after.cap(root(WITNESS)).ok().flatten().is_none()
-        && after.cap(slot(w.shared, 1)).ok().flatten().is_some()
     {
-        return Err("a revoke through the shared CNode without read and write");
+        return Err("something made through the shared CNode taken back without read and write");
+    }
+    // A revoke someone has begun on a capability there is theirs to
+    // finish or give up.
+    let revoking = |s: &S| s.is_revoking(slot(w.shared, 1)).unwrap_or(false);
+    if !rights.contains(READ.union(WRITE)) && revoking(before) && !revoking(after) {
+        return Err("a revoke in progress ended without read and write");
     }
     Ok(())
 }
@@ -341,8 +364,13 @@ fn check_step(before: &S, after: &S, w: &World) -> Result<(), &'static str> {
 fn every_two_calls_of_a_cell_respect_the_rights_on_its_cnode_capability() {
     let calls = calls();
     let (mut ran, mut worked, mut changed, mut got) = (0u64, 0u64, 0u64, 0u64);
+    let (mut ended, mut worlds) = (0u64, Vec::new());
     for bits in 0..16 {
-        let w = world(Rights::from_bits(bits));
+        worlds.push((bits, world(Rights::from_bits(bits))));
+        worlds.push((bits, world_revoking(Rights::from_bits(bits))));
+    }
+    for (bits, w) in worlds {
+        let revoking = |s: &S| s.is_revoking(slot(w.shared, 1)).unwrap_or(false);
         for &first in &calls {
             let mut one = w.s.clone();
             let r = run(&mut one, w.cell, first);
@@ -362,6 +390,9 @@ fn every_two_calls_of_a_cell_respect_the_rights_on_its_cnode_capability() {
                 if let Err(e) = check_step(&one, &two, &w) {
                     panic!("{e}: rights {bits:#06b}, {first:?} then {second:?}");
                 }
+                if revoking(&one) && !revoking(&two) {
+                    ended += 1;
+                }
                 if r.is_ok() {
                     worked += 1;
                     if contents(&one, w.shared) != contents(&two, w.shared) {
@@ -377,7 +408,7 @@ fn every_two_calls_of_a_cell_respect_the_rights_on_its_cnode_capability() {
         }
     }
     // The run is not vacuous.
-    assert!(ran > 100_000, "{ran}");
+    assert!(ran > 100_000 && ended > 10, "{ran} {ended}");
     assert!(
         worked > 1000 && changed > 100 && got > 100,
         "{worked} {changed} {got}"

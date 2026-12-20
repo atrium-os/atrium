@@ -694,3 +694,35 @@ Report by message. No High. C30-1 and C30-2 closed; read and write to move out a
 
 Step rules added for C31-1 and C31-2; thirteen planted faults found, twelve by the
 enumeration alone.
+
+## From the review of change set 32 (cafc36f..fcc2f0e), 2026-12-20
+
+Report by message. C31-1 to C31-4 closed. On C31-5 the reviewer's principle: an
+operation whose effect reaches beyond the slot needs what the operation with that
+effect needs.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C31-5a | med | `Delete` of a capability carrying the owner's right, with write alone, has the effect of `Revoke` | **fixed** in change set 33: needs read and write (`resolve_removal`). The exemption in the step rule is gone |
+| C31-5b | med | `Move` out of a capability carrying the owner's right | **fixed** in change set 33: needs read, write and the owner's right on the CNode capability |
+| C32-1 | med | deleting a capability with a revoke in progress gives the revoke up (C3-3); a writer could cancel the owner's revoke again and again | **fixed** by C31-5a (a revoking capability carries the owner's right); second world and step rule "no revoke under way ends without read and write" |
+| C32-2 | low | deleting the last capability to a CNode stored in the shared CNode destroys it and its contents | **accepted** and written into §4.2: a last copy without the owner's right, put where others may write, is given away |
+
+Sixteen planted faults found, fifteen by the enumeration alone.
+
+## C18-4 as an invariant (item 8 of the join list), 2026-12-20
+
+No new code; the rule "everything in use is an object made by `Retype` or static
+data" is carried by these checks, which together are the invariant asked for:
+
+- capability model (`State::check`): every object lies inside the untyped object it
+  was made from, below its watermark, overlapping no other (`OutOfBounds`,
+  `Overlap`, `UntypedAccounting`); a held object is still an object there, so its
+  memory is not handed out (`Retype` reads `Busy`, C24-1);
+- joined model: whatever a core, the IOMMU or a record can still reach is a live or
+  held object (`FreedFrame`, `FreedTable`, `FreedSpace`, `StaleWalk`), and the
+  records themselves are one per core, a fixed array.
+
+What no model can show: that kernel code has no allocator. That is a property of
+`columen-core` (no `alloc` crate, checked by the gate when the crate exists).
+Sent to the reviewer to confirm or reopen.

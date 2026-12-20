@@ -22,6 +22,15 @@
 //! An owner's copy lets its holder revoke; out of a CNode that many may
 //! read (a directory of services) only the CNode's owner takes one.
 //!
+//! The same holds for whatever has the same effect by another name.
+//! Deleting a capability that carries the owner's right can take back
+//! what was made through it, or give up a revoke in progress on it: it
+//! needs what revoking needs. Moving such a capability out is taking an
+//! owner's copy: it needs read, write and the owner's right. A
+//! capability without the owner's right is deleted with write alone,
+//! even if it is the last one to its object; whoever put it there gave
+//! it away.
+//!
 //! Moving out is taking away and getting: with the write right alone a
 //! holder could otherwise move out of a CNode what it is not allowed to
 //! copy out of it.
@@ -107,6 +116,40 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         })
     }
 
+    /// Like [`State::resolve`], for a call that removes the capability in
+    /// the slot: if that capability carries the owner's right and is
+    /// reached through a CNode capability, the CNode capability must
+    /// carry `owner` as well.
+    fn resolve_removal(
+        &self,
+        root: ObjId,
+        addr: SlotAddr,
+        reach: Reach,
+        owner: Rights,
+    ) -> Result<SlotRef, Error> {
+        let slot = self.resolve(root, addr, reach)?;
+        let Some(via) = addr.via else {
+            return Ok(slot);
+        };
+        let owned = self
+            .cap(slot)
+            .ok()
+            .flatten()
+            .is_some_and(|c| c.rights.contains(Rights::REVOKE));
+        if owned {
+            let cnode = self
+                .cap(SlotRef {
+                    cnode: root,
+                    index: via,
+                })?
+                .ok_or(Error::EmptySlot)?;
+            if !cnode.rights.contains(owner) {
+                return Err(Error::NoRights);
+            }
+        }
+        Ok(slot)
+    }
+
     /// [`State::copy`] as a caller with root CNode `root` makes it.
     ///
     /// # Errors
@@ -161,7 +204,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// # Errors
     /// As `move_cap` and [`State::resolve`].
     pub fn move_at(&mut self, root: ObjId, src: SlotAddr, dst: SlotAddr) -> Result<(), Error> {
-        let src = self.resolve(root, src, Reach::Take)?;
+        let src = self.resolve_removal(
+            root,
+            src,
+            Reach::Take,
+            Reach::Take.needs().union(Reach::Own.needs()),
+        )?;
         let dst = self.resolve(root, dst, Reach::Place)?;
         self.move_cap(src, dst)
     }
@@ -176,7 +224,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         slot: SlotAddr,
         budget: u32,
     ) -> Result<Progress, Error> {
-        let slot = self.resolve(root, slot, Reach::Remove)?;
+        let slot = self.resolve_removal(root, slot, Reach::Remove, Reach::Revoke.needs())?;
         self.delete(slot, budget)
     }
 
