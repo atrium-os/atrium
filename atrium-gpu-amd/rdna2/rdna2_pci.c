@@ -300,6 +300,8 @@ rdna2_detach(device_t dev)
 		mtx_destroy(&sc->ind_mtx);
 	if (mtx_initialized(&sc->ih_mtx))
 		mtx_destroy(&sc->ih_mtx);
+	if (mtx_initialized(&sc->hq_mtx))
+		mtx_destroy(&sc->hq_mtx);
 	return (0);
 }
 
@@ -311,6 +313,7 @@ rdna2_attach(device_t dev)
 	sc->dev = dev;
 	mtx_init(&sc->ind_mtx, "rdna2 indirect", NULL, MTX_DEF);
 	mtx_init(&sc->ih_mtx, "rdna2 ih", NULL, MTX_DEF);
+	mtx_init(&sc->hq_mtx, "rdna2 hq", NULL, MTX_DEF);
 	sc->regs_rid = PCIR_BAR(5);
 	sc->regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &sc->regs_rid,
 	    RF_ACTIVE);
@@ -367,7 +370,8 @@ rdna2_attach(device_t dev)
 				 * kenv hw.atrium_rdna2.gmc: 1 GART + IH (stage
 				 * 3); 2 the CP check, its fault; 3 a fence by
 				 * interrupt; 4 a shader dispatch (stage 4); 5
-				 * two VMs (stage 5a).
+				 * two VMs (stage 5a); 6 two queues, one reset
+				 * alone (stage 5b).
 				 */
 				TUNABLE_INT_FETCH("hw.atrium_rdna2.gmc", &gmc);
 				if (gmc) {
@@ -376,11 +380,19 @@ rdna2_attach(device_t dev)
 					    "%s (%d)\n", err == 0 ? "done" :
 					    "failed", err);
 					if (err == 0 && gmc >= 2) {
-						err = rdna2_cp_test(sc, gmc);
+						err = rdna2_cp_test(sc,
+						    MIN(gmc, 5));
 						device_printf(dev, "CP check "
 						    "(gmc=%d): %s (%d)\n", gmc,
 						    err == 0 ? "passed" :
 						    "FAILED", err);
+					}
+					if (err == 0 && gmc >= 6) {
+						err = rdna2_hq_test(sc);
+						device_printf(dev, "queue "
+						    "check (stage 5b): %s "
+						    "(%d)\n", err == 0 ?
+						    "passed" : "FAILED", err);
 					}
 				}
 			}

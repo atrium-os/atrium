@@ -1,0 +1,109 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * rdna2_gc.h — GC 10.3 register offsets and PM4 encodings shared by the
+ * command-processor files (rdna2_cp.c, rdna2_hq.c). Leaf definitions only.
+ * Offsets are gc_10_3_0_offset.h's (segment 0 unless noted); packet
+ * encodings are nvd.h's (MIT).
+ */
+#ifndef _RDNA2_GC_H_
+#define _RDNA2_GC_H_
+
+#define PACKET3(op, n)		((3u << 30) | (((op) & 0xff) << 8) | \
+				    (((n) & 0x3fff) << 16))
+#define PACKET3_SHADER_COMPUTE	(1u << 1)
+#define PACKET3_DISPATCH_DIRECT	0x15
+#define PACKET3_WRITE_DATA	0x37
+#define PACKET3_INDIRECT_BUFFER	0x3f
+#define PACKET3_RELEASE_MEM	0x49
+#define PACKET3_SET_SH_REG	0x76
+#define SET_SH_REG_START	0x2c00		/* absolute dword offset */
+#define WRITE_DATA_DST_MEM	(5u << 8)
+#define WR_CONFIRM		(1u << 20)
+#define INDIRECT_BUFFER_VALID	(1u << 23)
+/* gfx_v10_0_ring_emit_fence's cache actions. */
+#define RELEASE_MEM_GCR		((1u << 22) | (1u << 21) | (1u << 13) | \
+				    (1u << 12) | (3u << 25))
+#define CACHE_FLUSH_AND_INV_TS_EVENT 0x14	/* navi10_enum.h */
+#define RELEASE_MEM_DATA32	(1u << 29)
+#define RELEASE_MEM_INT_CONFIRM	(2u << 24)	/* after the write lands */
+
+#define GRBM_CNTL		0x0da0
+#define GRBM_GFX_CNTL		0x0dc2
+#define SH_MEM_BASES		0x10aa
+#define SH_MEM_CONFIG		0x10ad
+#define CP_CPC_STATUS		0x0e24
+#define CP_CPC_BUSY_STAT	0x0e25
+#define CP_CPC_STALLED_STAT1	0x0e26
+#define CP_MEC1_INSTR_PNTR	0x0f48
+#define CP_MEC_CNTL		0x0f55
+#define CP_MEC_HALTS		0x50000000	/* ME1_HALT | ME2_HALT */
+#define CP_PQ_WPTR_POLL_CNTL	0x1e23
+#define CP_PQ_WPTR_POLL_EN	0x80000000
+#define CP_ME1_PIPE0_INT_CNTL	0x1e25		/* pipes 1-3 follow */
+#define TIME_STAMP_INT_ENABLE	0x04000000
+#define CP_MQD_BASE_ADDR	0x1fa9
+#define CP_MQD_BASE_ADDR_HI	0x1faa
+#define CP_HQD_ACTIVE		0x1fab
+#define CP_HQD_VMID		0x1fac
+#define CP_HQD_PERSISTENT_STATE	0x1fad
+#define CP_HQD_PQ_BASE		0x1fb1
+#define CP_HQD_PQ_BASE_HI	0x1fb2
+#define CP_HQD_PQ_RPTR		0x1fb3
+#define CP_HQD_PQ_RPTR_REPORT_ADDR 0x1fb4
+#define CP_HQD_PQ_RPTR_REPORT_ADDR_HI 0x1fb5
+#define CP_HQD_PQ_WPTR_POLL_ADDR 0x1fb6
+#define CP_HQD_PQ_WPTR_POLL_ADDR_HI 0x1fb7
+#define CP_HQD_PQ_DOORBELL_CONTROL 0x1fb8
+#define CP_HQD_PQ_CONTROL	0x1fba
+#define CP_HQD_DEQUEUE_REQUEST	0x1fc1
+#define CP_MQD_CONTROL		0x1fcb
+#define CP_HQD_EOP_BASE_ADDR	0x1fce
+#define CP_HQD_EOP_BASE_ADDR_HI	0x1fcf
+#define CP_HQD_EOP_CONTROL	0x1fd0
+#define CP_HQD_PQ_WPTR_LO	0x1fdf
+#define CP_HQD_PQ_WPTR_HI	0x1fe0
+#define SPI_COMPUTE_QUEUE_RESET	0x1f7b
+#define RLC_SAFE_MODE		0x4ca0		/* segment 1 */
+#define RLC_CP_SCHEDULERS	0x4ca1		/* segment 1 */
+#define GFX10_MEC_HPD_SIZE	2048
+
+/* CP_HQD_DEQUEUE_REQUEST.DEQUEUE_REQ */
+#define DEQUEUE_DRAIN		1
+#define DEQUEUE_RESET_WAVES	2
+
+static inline uint32_t
+gc_r(struct rdna2_softc *sc, uint32_t dw)
+{
+	return (rdna2_rreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4));
+}
+
+static inline void
+gc_w(struct rdna2_softc *sc, uint32_t dw, uint32_t v)
+{
+	rdna2_wreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4, v);
+}
+
+/* Segment 1 (RLC). The caller checked sc->ip.gc.nbase >= 2. */
+static inline uint32_t
+gc1_r(struct rdna2_softc *sc, uint32_t dw)
+{
+	return (rdna2_rreg(sc, ((bus_size_t)sc->ip.gc.base[1] + dw) * 4));
+}
+
+static inline void
+gc1_w(struct rdna2_softc *sc, uint32_t dw, uint32_t v)
+{
+	rdna2_wreg(sc, ((bus_size_t)sc->ip.gc.base[1] + dw) * 4, v);
+}
+
+/* nv_grbm_select: the HQD / SH_MEM registers that follow are this one's. */
+static inline void
+grbm_select(struct rdna2_softc *sc, u_int me, u_int pipe, u_int queue,
+    u_int vmid)
+{
+	gc_w(sc, GRBM_GFX_CNTL, (pipe & 3) | ((me & 3) << 2) |
+	    ((vmid & 0xf) << 4) | ((queue & 7) << 8));
+}
+
+#endif /* !_RDNA2_GC_H_ */

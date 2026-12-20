@@ -1,0 +1,74 @@
+atrium_gpu_amd_rdna20: vm: VM A is VMID 1, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: vm: VM B is VMID 2, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: vm: VM A (VMID 1): 64 of 64 threads stored 0xa0000000 + id; VM B (VMID 2): 64 stored 0xb0000000 + id, 0 untouched
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 2 pasid 0; data 0x7000000 0x20 0 0 (page 0x7000000000)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x100000 0x80 0 0 (page 0x100000000)
+atrium_gpu_amd_rdna20: ih:  entry 2: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x80100000 0x80 0 0 (page 0x80100000000)
+atrium_gpu_amd_rdna20: ih:  entry 3: client 0x14 src 0xb5 ring 20 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih: hq fault: wptr writeback 0xa0, IH_RB_WPTR 0xa0, rptr 0xa0
+atrium_gpu_amd_rdna20: hq: A (pipe 0 queue 1, VM A): fence landed, 64 of 64 threads; B (pipe 1 queue 0, VM B storing to a hole): fence pending; GCVM fault vmid 2 at 0x7000000000; UTCL2 entries 1
+atrium_gpu_amd_rdna20: hq: B reset alone: 0, in 0 ms; its fence retired
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 5 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 20 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0x14 src 0xb5 ring 5 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 2: client 0x14 src 0xb5 ring 5 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih: hq after reset: wptr writeback 0x120, IH_RB_WPTR 0x120, rptr 0x120
+atrium_gpu_amd_rdna20: hq: after the reset: B (VM B, clean IB): fence landed, 64 of 64 threads; A: fence landed, 64 of 64; GCVM no fault
+atrium_gpu_amd_rdna20: queue check (stage 5b): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: vm: VM A is VMID 1, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: vm: VM B is VMID 2, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: vm: VM A (VMID 1): 64 of 64 threads stored 0xa0000000 + id; VM B (VMID 2): 64 stored 0xb0000000 + id, 0 untouched
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 2 pasid 0; data 0x7000000 0x20 0 0 (page 0x7000000000)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x100000 0x80 0 0 (page 0x100000000)
+atrium_gpu_amd_rdna20: ih:  entry 2: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x80100000 0x80 0 0 (page 0x80100000000)
+atrium_gpu_amd_rdna20: ih:  entry 3: client 0x14 src 0xb5 ring 20 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih: hq fault: wptr writeback 0xa0, IH_RB_WPTR 0xa0, rptr 0xa0
+atrium_gpu_amd_rdna20: hq: A (pipe 0 queue 1, VM A): fence landed, 64 of 64 threads; B (pipe 1 queue 0, VM B storing to a hole): fence pending; GCVM fault vmid 2 at 0x7000000000; UTCL2 entries 1
+atrium_gpu_amd_rdna20: hq: B reset alone: 0, in 0 ms; its fence retired
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 5 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih: hq after reset: wptr writeback 0x120, IH_RB_WPTR 0x120, rptr 0xc0
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 20 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0x14 src 0xb5 ring 5 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 2: client 0x14 src 0xb5 ring 5 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: hq: after the reset: B (VM B, clean IB): fence landed, 64 of 64 threads; A: fence landed, 64 of 64; GCVMatrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x120, IH_RB_WPTR 0x120, rptr 0x120
+atrium_gpu_amd_rdna20: queue check (stage 5b): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: vm: VM A is VMID 1, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: vm: VM B is VMID 2, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 2 pasid 0; data 0x7000000 0x20 0 0 (page 0x7000000000)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x40100000 0x80 0 0 (page 0x40100000000)
+atrium_gpu_amd_rdna20: ih:  entry 2: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0xc0100000 0x80 0 0 (page 0xc0100000000)
+atrium_gpu_amd_rdna20: vm: VM A (VMID 1): 64 of 64 threads stored 0xa0000000 + id; VM B (VMID 2): 0 stored 0xb0000000 + id, 64 untouched
+atrium_gpu_amd_rdna20: CP check (gmc=5): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: vm: VM A is VMID 1, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: vm: VM B is VMID 2, 4 table pages; IB, code, out at 0x400000 0x401000 0x402000
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: vm: VM A (VMID 1): 64 of 64 threads stored 0xa0000000 + id; VM B (VMID 2): 64 stored 0xb0000000 + id, 0 untouched
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 2 pasid 0; data 0x7000000 0x20 0 0 (page 0x7000000000)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x100000 0x80 0 0 (page 0x100000000)
+atrium_gpu_amd_rdna20: ih:  entry 2: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x80100000 0x80 0 0 (page 0x80100000000)
+atrium_gpu_amd_rdna20: ih:  entry 3: client 0x14 src 0xb5 ring 20 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih: hq fault: wptr writeback 0xa0, IH_RB_WPTR 0xa0, rptr 0xa0
+atrium_gpu_amd_rdna20: hq: A (pipe 0 queue 1, VM A): fence landed, 64 of 64 threads; B (pipe 1 queue 0, VM B storing to a hole): fence pending; GCVM fault vmid 2 at 0x7000000000; UTCL2 entries 1
+atrium_gpu_amd_rdna20: hq: B reset alone: 0, in 0 ms; its fence retired
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 5 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 20 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0x14 src 0xb5 ring 5 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 2: client 0x14 src 0xb5 ring 5 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih: hq after reset: wptr writeback 0x120, IH_RB_WPTR 0x120, rptr 0x120
+atrium_gpu_amd_rdna20: hq: after the reset: B (VM B, clean IB): fence landed, 64 of 64 threads; A: fence landed, 64 of 64; GCVM no fault
+atrium_gpu_amd_rdna20: queue check (stage 5b): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: CP check (gmc=4): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 0 pasid 0; data 0x10000 0x20 0 0 (page 0x10000000)
+atrium_gpu_amd_rdna20: CP check (gmc=4): passed (0)
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0

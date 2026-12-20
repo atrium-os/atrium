@@ -23,24 +23,13 @@
  * encodings are nvd.h's.
  */
 #include "rdna2.h"
+#include "rdna2_gc.h"
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
 
-#define GRBM_GFX_CNTL		0x0dc2
 
-#define PACKET3(op, n)		((3u << 30) | (((op) & 0xff) << 8) | \
-				    (((n) & 0x3fff) << 16))
-#define PACKET3_WRITE_DATA	0x37
-#define PACKET3_RELEASE_MEM	0x49
 /* gfx_v10_0_ring_emit_fence's cache actions (nvd.h). */
-#define RELEASE_MEM_GCR		((1u << 22) | (1u << 21) | (1u << 13) | \
-				    (1u << 12) | (3u << 25))
-#define CACHE_FLUSH_AND_INV_TS_EVENT 0x14	/* navi10_enum.h */
-#define RELEASE_MEM_DATA32	(1u << 29)
-#define RELEASE_MEM_INT_CONFIRM	(2u << 24)	/* after the write lands */
-#define CP_ME1_PIPE0_INT_CNTL	0x1e25
-#define TIME_STAMP_INT_ENABLE	0x04000000
 #define CP_FENCE		0x100		/* in the data page */
 #define CP_FENCE_SEQ		0x00001234
 
@@ -63,10 +52,6 @@ static const uint32_t cs_store_ids[] = {
 #define CP_CODE_GART		0x00104000ull	/* 256-byte aligned */
 #define CP_OUT_GART		0x00105000ull
 
-#define PACKET3_SET_SH_REG	0x76
-#define SET_SH_REG_START	0x2c00		/* absolute dword offset */
-#define PACKET3_DISPATCH_DIRECT	0x15
-#define PACKET3_SHADER_COMPUTE	(1u << 1)
 /* gc_10_3_0_offset.h, segment 0. */
 #define COMPUTE_START_X		0x1ba4
 #define COMPUTE_NUM_THREAD_X	0x1ba7
@@ -92,8 +77,6 @@ static const uint32_t cs_store_ids[] = {
  * stores its own base + id, so a VM that reached the other's pages shows.
  * In the fault run VM B's shader stores to a VA its VM does not map.
  */
-#define PACKET3_INDIRECT_BUFFER	0x3f
-#define INDIRECT_BUFFER_VALID	(1u << 23)
 #define VMT_IB_VA		0x0000000000400000ull
 #define VMT_CODE_VA		0x0000000000401000ull
 #define VMT_OUT_VA		0x0000000000402000ull
@@ -104,11 +87,13 @@ static const uint32_t vmt_base[VMT_N] = { 0xa0000000, 0xb0000000 };
 struct vmt {
 	struct rdna2_vm	vm;
 	void		*page[3];
-	u_int		ib_dw;
+	u_int		ib_dw;		/* the IB at VMT_IB_VA */
+	u_int		fib_dw;		/* the faulting one, VMT_FIB_VA */
 };
+#define VMT_FIB_VA		(VMT_IB_VA + 0x800)
 static struct vmt vmt[VMT_N];
-#define WRITE_DATA_DST_MEM	(5u << 8)
-#define WR_CONFIRM		(1u << 20)
+/* Stage 5b's two queues (rdna2_hq.c). */
+static struct rdna2_hq hqt[2];
 
 /* GART addresses (MC, VMID 0) of the test pages. */
 #define CP_RING_GART		0x00100000ull
@@ -117,17 +102,7 @@ static struct vmt vmt[VMT_N];
 #define CP_RING_BYTES		PAGE_SIZE
 #define CP_RPTR_WB		0x800		/* in the data page */
 
-static uint32_t
-gc_r(struct rdna2_softc *sc, uint32_t dw)
-{
-	return (rdna2_rreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4));
-}
 
-static void
-gc_w(struct rdna2_softc *sc, uint32_t dw, uint32_t v)
-{
-	rdna2_wreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4, v);
-}
 
 static void
 emit_write(uint32_t *ring, u_int *w, uint64_t addr, uint32_t v)
@@ -140,40 +115,9 @@ emit_write(uint32_t *ring, u_int *w, uint64_t addr, uint32_t v)
 }
 
 /* MEC1 (compute), pipe 0, queue 0: the HQD registers, by GRBM_GFX_CNTL. */
-#define CP_MEC_CNTL		0x0f55
-#define CP_MEC_HALTS		0x50000000	/* ME1_HALT | ME2_HALT */
-#define CP_MEC1_INSTR_PNTR	0x0f48
-#define CP_CPC_STATUS		0x0e24
-#define CP_CPC_BUSY_STAT	0x0e25
-#define CP_CPC_STALLED_STAT1	0x0e26
-#define CP_PQ_WPTR_POLL_CNTL	0x1e23
-#define CP_PQ_WPTR_POLL_EN	0x80000000
-#define CP_MQD_BASE_ADDR	0x1fa9
-#define CP_MQD_BASE_ADDR_HI	0x1faa
-#define CP_HQD_ACTIVE		0x1fab
-#define CP_HQD_VMID		0x1fac
-#define CP_HQD_PERSISTENT_STATE	0x1fad
-#define CP_HQD_PQ_BASE		0x1fb1
-#define CP_HQD_PQ_BASE_HI	0x1fb2
-#define CP_HQD_PQ_RPTR		0x1fb3
-#define CP_HQD_PQ_RPTR_REPORT_ADDR 0x1fb4
-#define CP_HQD_PQ_RPTR_REPORT_ADDR_HI 0x1fb5
-#define CP_HQD_PQ_WPTR_POLL_ADDR 0x1fb6
-#define CP_HQD_PQ_WPTR_POLL_ADDR_HI 0x1fb7
-#define CP_HQD_PQ_DOORBELL_CONTROL 0x1fb8
-#define CP_HQD_PQ_CONTROL	0x1fba
-#define CP_HQD_DEQUEUE_REQUEST	0x1fc1
-#define CP_MQD_CONTROL		0x1fcb
-#define CP_HQD_EOP_BASE_ADDR	0x1fce
-#define CP_HQD_EOP_BASE_ADDR_HI	0x1fcf
-#define CP_HQD_EOP_CONTROL	0x1fd0
-#define CP_HQD_PQ_WPTR_LO	0x1fdf
-#define CP_HQD_PQ_WPTR_HI	0x1fe0
-#define RLC_CP_SCHEDULERS	0x4ca1		/* segment 1 */
 #define MEC_ME			1
 #define MEC_PIPE		0
 #define MEC_QUEUE		0
-#define GFX10_MEC_HPD_SIZE	2048
 #define CP_EOP_GART		0x00102000ull
 #define CP_MQD_GART		0x00103000ull
 #define CP_WPTR_POLL		0x900		/* in the data page */
@@ -220,19 +164,11 @@ emit_dispatch(struct rdna2_softc *sc, uint32_t *ring, u_int *w, uint64_t code,
 	ring[(*w)++] = CS_INITIATOR;
 }
 
-static void
-grbm_select(struct rdna2_softc *sc, u_int me, u_int pipe, u_int queue)
-{
-	gc_w(sc, GRBM_GFX_CNTL, (pipe & 3) | ((me & 3) << 2) |
-	    ((queue & 7) << 8));
-}
 
 /*
  * A client VMID's shader memory config (gfx_v10_0_init_compute_vmid):
  * 64-bit addressing, unaligned, LDS/scratch apertures at 0x6000'....
  */
-#define SH_MEM_BASES		0x10aa
-#define SH_MEM_CONFIG		0x10ad
 #define SH_MEM_CONFIG_DEFAULT	((3u << 2) | (3u << 14))
 #define SH_MEM_BASES_CLIENT	0x60006000
 void
@@ -244,9 +180,9 @@ rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid)
 	gc_w(sc, GRBM_GFX_CNTL, 0);
 }
 
-/* Build both VMs; `fault` points VM B's store at an unmapped VA. */
+/* Build both VMs, each with a clean IB and one storing to a hole. */
 static int
-vmt_setup(struct rdna2_softc *sc, bool fault)
+vmt_setup(struct rdna2_softc *sc)
 {
 	static const uint64_t va[3] = { VMT_IB_VA, VMT_CODE_VA, VMT_OUT_VA };
 	static const uint64_t prot[3] = { RDNA2_VM_R | RDNA2_VM_X,
@@ -278,7 +214,10 @@ vmt_setup(struct rdna2_softc *sc, bool fault)
 			out[i] = 0xffffffff;
 		t->ib_dw = 0;
 		emit_dispatch(sc, t->page[0], &t->ib_dw, VMT_CODE_VA,
-		    fault && k == 1 ? VMT_HOLE_VA : VMT_OUT_VA);
+		    VMT_OUT_VA);
+		t->fib_dw = 0;
+		emit_dispatch(sc, (uint32_t *)t->page[0] + 0x800 / 4,
+		    &t->fib_dw, VMT_CODE_VA, VMT_HOLE_VA);
 		if ((err = rdna2_vm_flush(sc, &t->vm)) != 0)
 			return (err);
 		device_printf(sc->dev, "vm: VM %c is VMID %u, %u table pages; "
@@ -290,14 +229,6 @@ vmt_setup(struct rdna2_softc *sc, bool fault)
 	return (0);
 }
 
-static void
-emit_ib(uint32_t *ring, u_int *w, uint64_t va, u_int dw, u_int vmid)
-{
-	ring[(*w)++] = PACKET3(PACKET3_INDIRECT_BUFFER, 2);
-	ring[(*w)++] = (uint32_t)va & 0xfffffffc;
-	ring[(*w)++] = (uint32_t)(va >> 32) & 0xffff;
-	ring[(*w)++] = INDIRECT_BUFFER_VALID | dw | (vmid << 24);
-}
 
 /* How many of VM k's threads stored their value. */
 static u_int
@@ -349,7 +280,7 @@ vmt_teardown(struct rdna2_softc *sc, bool free_pages)
 static void
 mec_report(struct rdna2_softc *sc, const char *when)
 {
-	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE);
+	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE, 0);
 	device_printf(sc->dev, "mec: %s: CP_MEC_CNTL %#x MEC1 ip %#x; CPC "
 	    "status %#x busy %#x stalled %#x; HQD active %#x rptr %#x wptr "
 	    "%#x PQ_CONTROL %#x\n", when, gc_r(sc, CP_MEC_CNTL),
@@ -357,7 +288,7 @@ mec_report(struct rdna2_softc *sc, const char *when)
 	    gc_r(sc, CP_CPC_BUSY_STAT), gc_r(sc, CP_CPC_STALLED_STAT1),
 	    gc_r(sc, CP_HQD_ACTIVE), gc_r(sc, CP_HQD_PQ_RPTR),
 	    gc_r(sc, CP_HQD_PQ_WPTR_LO), gc_r(sc, CP_HQD_PQ_CONTROL));
-	grbm_select(sc, 0, 0, 0);
+	grbm_select(sc, 0, 0, 0, 0);
 }
 
 static int
@@ -419,7 +350,7 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.cp_fault", &fault);
 	gart_fault = fault && level < 5;
 	vm_fault = fault && level >= 5;
-	if (level >= 5 && (err = vmt_setup(sc, vm_fault)) != 0)
+	if (level >= 5 && (err = vmt_setup(sc)) != 0)
 		return (err);
 
 	emit_write(ring, &w, CP_DATA_GART, 0xcafe0042);
@@ -432,9 +363,14 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 		emit_dispatch(sc, ring, &w, CP_CODE_GART, CP_OUT_GART);
 	/* Level 5: each VM's IB under its own VMID. */
 	if (level >= 5)
-		for (i = 0; i < VMT_N; i++)
-			emit_ib(ring, &w, VMT_IB_VA, vmt[i].ib_dw,
-			    vmt[i].vm.vmid);
+		for (i = 0; i < VMT_N; i++) {
+			if (vm_fault && i == 1)
+				w += rdna2_pkt_ib(&ring[w], VMT_FIB_VA,
+				    vmt[i].fib_dw, vmt[i].vm.vmid);
+			else
+				w += rdna2_pkt_ib(&ring[w], VMT_IB_VA,
+				    vmt[i].ib_dw, vmt[i].vm.vmid);
+		}
 	/*
 	 * Level 3: a fence, as gfx_v10_0_ring_emit_fence writes it, that also
 	 * raises CP_EOP; it waits for the dispatches before it.
@@ -463,7 +399,7 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	    (MEC_PIPE << 3) | MEC_QUEUE | 0x80);
 
 	/* gfx_v10_0_kiq_init_register, with the MQD values inline. */
-	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE);
+	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE, 0);
 	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, gc_r(sc, CP_PQ_WPTR_POLL_CNTL) &
 	    ~CP_PQ_WPTR_POLL_EN);
 	if (gc_r(sc, CP_HQD_ACTIVE) & 1) {
@@ -500,7 +436,7 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	gc_w(sc, CP_HQD_PERSISTENT_STATE, (gc_r(sc, CP_HQD_PERSISTENT_STATE) &
 	    ~0x3ff00u) | (0x53u << 8));
 	gc_w(sc, CP_HQD_ACTIVE, 1);
-	grbm_select(sc, 0, 0, 0);
+	grbm_select(sc, 0, 0, 0, 0);
 
 	/* gfx_v10_0_set_compute_eop_interrupt_state(1, 0, enable). */
 	if (level >= 3)
@@ -508,7 +444,9 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 		    TIME_STAMP_INT_ENABLE);
 
 	/* gfx_v10_0_cp_compute_enable(true). */
-	gc_w(sc, CP_MEC_CNTL, 0);
+	mtx_lock(&sc->hq_mtx);
+	rdna2_mec_enable(sc);
+	mtx_unlock(&sc->hq_mtx);
 	sc->cp_on = true;
 	DELAY(1000);
 	mec_report(sc, "MEC un-halted, queue active");
@@ -524,9 +462,9 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	mtx_unlock(&sc->ih_mtx);
 	data[CP_WPTR_POLL / 4] = w;
 	wmb();
-	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE);
+	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE, 0);
 	gc_w(sc, CP_HQD_PQ_WPTR_LO, w);
-	grbm_select(sc, 0, 0, 0);
+	grbm_select(sc, 0, 0, 0, 0);
 	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, gc_r(sc, CP_PQ_WPTR_POLL_CNTL) |
 	    CP_PQ_WPTR_POLL_EN);
 	for (i = 0; i < 1000; i++) {
@@ -621,30 +559,124 @@ rdna2_cp_test(struct rdna2_softc *sc, int level)
 	    0 : EIO);
 }
 
+static void
+vmt_clear_out(u_int k)
+{
+	uint32_t *out = vmt[k].page[2];
+	u_int i;
+
+	for (i = 0; i < CS_THREADS; i++)
+		out[i] = 0xffffffff;
+	wmb();
+}
+
+/*
+ * Stage 5b (level 6, after the level-5 control): two queues of their own
+ * (rdna2_hq.c), queue A on pipe 0 and queue B on pipe 1. B runs VM B's
+ * faulting IB and A runs VM A's clean one at the same time: A's fence
+ * lands, B's does not, and GCVM names VMID 2. Then B alone is reset; after
+ * that B runs VM B's clean IB and A runs on, with no fault and no whole-GPU
+ * reset.
+ */
+int
+rdna2_hq_test(struct rdna2_softc *sc)
+{
+	struct rdna2_hq *qa = &hqt[0], *qb = &hqt[1];
+	uint32_t ib[4], sa, sb, st;
+	uint64_t page;
+	u_int f0;
+	int ea, eb, err, t0, ms;
+	bool ok;
+
+	if (vmt[0].vm.vmid == 0 || vmt[1].vm.vmid == 0)
+		return (ENXIO);
+	if ((err = rdna2_hq_create(sc, qa, 0, 1)) != 0 ||
+	    (err = rdna2_hq_create(sc, qb, 1, 0)) != 0) {
+		device_printf(sc->dev, "hq: queue create: %d\n", err);
+		return (err);
+	}
+	vmt_clear_out(0);
+	vmt_clear_out(1);
+	rdna2_gmc_fault_clear(sc);
+	f0 = sc->ih_faults;
+
+	rdna2_pkt_ib(ib, VMT_FIB_VA, vmt[1].fib_dw, vmt[1].vm.vmid);
+	if ((err = rdna2_hq_submit(sc, qb, ib, 4, &sb)) != 0)
+		return (err);
+	rdna2_pkt_ib(ib, VMT_IB_VA, vmt[0].ib_dw, vmt[0].vm.vmid);
+	if ((err = rdna2_hq_submit(sc, qa, ib, 4, &sa)) != 0)
+		return (err);
+	ea = rdna2_hq_wait(sc, qa, sa, 1000);
+	eb = rdna2_hq_wait(sc, qb, sb, 200);
+	(void)rdna2_ih_drain(sc, "hq fault");
+	st = rdna2_gfxhub_fault(sc, &page);
+	device_printf(sc->dev, "hq: A (pipe 0 queue 1, VM A): fence %s, %u of "
+	    "%u threads; B (pipe 1 queue 0, VM B storing to a hole): fence %s; "
+	    "GCVM %s vmid %u at %#jx; UTCL2 entries %u\n",
+	    ea == 0 ? "landed" : "MISSING", vmt_good(0), CS_THREADS,
+	    eb == 0 ? "LANDED" : "pending", st ? "fault" : "no fault",
+	    (st >> 20) & 0xf, (uintmax_t)page, sc->ih_faults - f0);
+	ok = ea == 0 && vmt_good(0) == CS_THREADS && eb == ETIMEDOUT &&
+	    st != 0 && ((st >> 20) & 0xf) == vmt[1].vm.vmid &&
+	    page == VMT_HOLE_VA && sc->ih_faults != f0;
+
+	t0 = ticks;
+	err = rdna2_hq_reset(sc, qb);
+	ms = (ticks - t0) * 1000 / hz;
+	device_printf(sc->dev, "hq: B reset alone: %d, in %d ms; its fence "
+	    "%s\n", err, ms, rdna2_hq_done(qb, sb) ? "retired" : "still owed");
+	ok = ok && err == 0 && rdna2_hq_done(qb, sb);
+
+	vmt_clear_out(0);
+	vmt_clear_out(1);
+	rdna2_gmc_fault_clear(sc);
+	rdna2_pkt_ib(ib, VMT_IB_VA, vmt[1].ib_dw, vmt[1].vm.vmid);
+	if ((err = rdna2_hq_submit(sc, qb, ib, 4, &sb)) != 0)
+		return (err);
+	rdna2_pkt_ib(ib, VMT_IB_VA, vmt[0].ib_dw, vmt[0].vm.vmid);
+	if ((err = rdna2_hq_submit(sc, qa, ib, 4, &sa)) != 0)
+		return (err);
+	eb = rdna2_hq_wait(sc, qb, sb, 1000);
+	ea = rdna2_hq_wait(sc, qa, sa, 1000);
+	(void)rdna2_ih_drain(sc, "hq after reset");
+	st = rdna2_gfxhub_fault(sc, &page);
+	device_printf(sc->dev, "hq: after the reset: B (VM B, clean IB): fence "
+	    "%s, %u of %u threads; A: fence %s, %u of %u; GCVM %s\n",
+	    eb == 0 ? "landed" : "MISSING", vmt_good(1), CS_THREADS,
+	    ea == 0 ? "landed" : "MISSING", vmt_good(0), CS_THREADS,
+	    st ? "FAULT" : "no fault");
+	ok = ok && eb == 0 && ea == 0 && vmt_good(0) == CS_THREADS &&
+	    vmt_good(1) == CS_THREADS && st == 0;
+	return (ok ? 0 : EIO);
+}
+
 /* Halt the MEC (before the hubs go and bus mastering stops). */
 void
 rdna2_cp_stop(struct rdna2_softc *sc)
 {
-	int i;
+	u_int k;
 
-	if (!sc->cp_on) {
-		vmt_teardown(sc, false);
-		return;
+	for (k = 0; k < nitems(hqt); k++)
+		rdna2_hq_stop(sc, &hqt[k]);
+	if (sc->cp_on) {
+		mtx_lock(&sc->hq_mtx);
+		grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE, 0);
+		if (gc_r(sc, CP_HQD_ACTIVE) & 1) {
+			int i;
+
+			gc_w(sc, CP_HQD_DEQUEUE_REQUEST, DEQUEUE_DRAIN);
+			for (i = 0; i < 100000 &&
+			    (gc_r(sc, CP_HQD_ACTIVE) & 1); i++)
+				DELAY(1);
+			gc_w(sc, CP_HQD_DEQUEUE_REQUEST, 0);
+		}
+		grbm_select(sc, 0, 0, 0, 0);
+		mtx_unlock(&sc->hq_mtx);
+		sc->cp_on = false;
 	}
-	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, gc_r(sc, CP_PQ_WPTR_POLL_CNTL) &
-	    ~CP_PQ_WPTR_POLL_EN);
-	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE);
-	if (gc_r(sc, CP_HQD_ACTIVE) & 1) {
-		gc_w(sc, CP_HQD_DEQUEUE_REQUEST, 1);
-		for (i = 0; i < 100000 && (gc_r(sc, CP_HQD_ACTIVE) & 1); i++)
-			DELAY(1);
-		gc_w(sc, CP_HQD_DEQUEUE_REQUEST, 0);
-	}
-	grbm_select(sc, 0, 0, 0);
-	gc_w(sc, CP_ME1_PIPE0_INT_CNTL, gc_r(sc, CP_ME1_PIPE0_INT_CNTL) &
-	    ~TIME_STAMP_INT_ENABLE);
-	gc_w(sc, CP_MEC_CNTL, CP_MEC_HALTS);
-	sc->cp_on = false;
+	mtx_lock(&sc->hq_mtx);
+	rdna2_mec_disable(sc);
+	mtx_unlock(&sc->hq_mtx);
 	vmt_teardown(sc, false);
 }
 
@@ -655,6 +687,8 @@ rdna2_cp_free(struct rdna2_softc *sc)
 	u_int i;
 
 	vmt_teardown(sc, true);
+	for (i = 0; i < nitems(hqt); i++)
+		rdna2_hq_free(&hqt[i]);
 	for (i = 0; i < nitems(sc->cp_page); i++) {
 		if (sc->cp_page[i] != NULL)
 			contigfree(sc->cp_page[i], PAGE_SIZE, M_DEVBUF);

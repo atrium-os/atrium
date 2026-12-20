@@ -345,6 +345,18 @@ rdna2_gmc_report(struct rdna2_softc *sc, const char *when)
 		hub_report(&h, when);
 }
 
+/* Unlatch both hubs' fault status (gmc_v10_0_process_interrupt). */
+void
+rdna2_gmc_fault_clear(struct rdna2_softc *sc)
+{
+	struct hub h;
+	int gc;
+
+	for (gc = 0; gc < 2; gc++)
+		if (hub_open(sc, gc, &h))
+			hrmw(&h, h.g->fault_cntl, 0, 1);
+}
+
 /* GFXHUB's protection fault status, and the faulting address in bytes. */
 uint32_t
 rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page)

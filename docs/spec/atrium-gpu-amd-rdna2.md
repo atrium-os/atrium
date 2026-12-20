@@ -314,7 +314,7 @@ gets its own front-end on the same ABI header, so the same client tests
 can run against it. Steps:
 
 - **5a, address spaces** (done, below).
-- **5b, queues:** one MEC HQD per client queue (the MEC1 pipes have 8
+- **5b, queues** (done, below): one MEC HQD per client queue (the MEC1 pipes have 8
   queues each), and a per-queue reset for a queue whose wave faulted or
   hung, so a fault no longer needs the whole-GPU mode-2 reset.
 - **5c, the client node:** `/dev/atrium-gpu*`, BOs in system memory,
@@ -352,3 +352,35 @@ queue stays busy until the mode-2 reset at detach. A per-queue reset is
 5b's job. Six runs in one guest alternated clean and fault runs, each
 followed by a reset, and all six passed.
 Log: [two-vms.txt](../igpu-runs/igpu-20261220T193857Z/two-vms.txt).
+
+### Stage 5b: queues of their own, and a per-queue reset (2026-12-20)
+
+`rdna2/rdna2_hq.c`, with GC offsets and PM4 encodings in the leaf header
+`rdna2/rdna2_gc.h`. A queue is one HQD on MEC1, at any pipe and queue
+except pipe 0 queue 0 (the stage 3-4 check's, and the KIQ slot). It is
+programmed as `gfx_v10_0_kiq_init_register` does and runs in VMID 0. Its
+ring, EOP buffer, MQD and writeback page are system pages in a per-queue
+GART window (`0x20_0000` + slot × 64 KiB). There are no doorbells: the MEC
+polls each queue's 64-bit write pointer from its writeback page. Client
+work goes in as `INDIRECT_BUFFER`s under the client's VMID.
+`rdna2_hq_submit` copies the packets and appends a `RELEASE_MEM` fence
+(32-bit sequence, CP_EOP interrupt). The IH entry's ring id names the
+queue: `(queue << 4) | (me << 2) | pipe`. `rdna2_hq_wait` sleeps on the
+MSI-X.
+
+A queue whose work faulted or hung is reset alone, as
+`gfx_v10_0_kiq_reset_hw_queue`'s compute path does: RLC safe mode, the
+queue selected, `CP_HQD_DEQUEUE_REQUEST` = 2 (reset waves) and
+`SPI_COMPUTE_QUEUE_RESET`, a bounded wait for `HQD_ACTIVE` to drop, then
+the HQD programmed again, empty. Its owed fences are retired as void;
+the client front-end (5c) fails the work behind them.
+
+`gmc=6` checks it after the level-5 control. Queue A (pipe 0, queue 1)
+runs VM A's clean IB while queue B (pipe 1, queue 0) runs VM B's IB that
+stores to a hole. A's fence lands with 64 of 64 threads right. B's fence
+does not land within 200 ms, and GCVM names VMID 2 at `0x70_0000_0000`.
+B alone is reset, which took under a tick. Then B runs VM B's clean IB
+and A runs again: both fences land, both VMs' 64 threads are right, and
+nothing faults. There is no whole-GPU reset until detach. In one guest the
+sequence ran 6, 6, 5-fault, 6, 4, 4-fault, and all six runs passed.
+Log: [queues.txt](../igpu-runs/igpu-20261220T193857Z/queues.txt).

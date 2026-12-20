@@ -84,6 +84,8 @@ struct rdna2_softc {
 	struct mtx		ih_mtx;		/* the IH read side */
 	u_int			ih_eops;	/* CP end-of-pipe entries seen */
 	u_int			ih_entries;	/* all entries seen */
+	struct mtx		hq_mtx;		/* MEC enable, GRBM_GFX_CNTL */
+	bool			mec_on;
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
 	uint32_t		vmids_used;
 	bitstr_t		*pt_used;
@@ -127,6 +129,34 @@ void	rdna2_gmc_report(struct rdna2_softc *sc, const char *when);
 int	rdna2_ih_drain(struct rdna2_softc *sc, const char *when);
 int	rdna2_cp_test(struct rdna2_softc *sc, int level);
 void	rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid);
+
+/* A kernel compute queue on MEC1 (rdna2_hq.c). */
+#define RDNA2_HQ_PIPES	4
+#define RDNA2_HQ_QUEUES	8
+struct rdna2_hq {
+	u_int		pipe, queue, slot;
+	void		*page[4];	/* ring, EOP, MQD, writeback */
+	uint32_t	wptr;		/* dwords written, wraps */
+	uint32_t	seq;		/* last fence issued */
+	u_int		resets;
+	bool		live;
+};
+void	rdna2_mec_enable(struct rdna2_softc *sc);
+void	rdna2_mec_disable(struct rdna2_softc *sc);
+int	rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
+	    u_int queue);
+int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    const uint32_t *dw, u_int n, uint32_t *seq);
+bool	rdna2_hq_done(struct rdna2_hq *q, uint32_t seq);
+int	rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
+	    u_int ms);
+int	rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q);
+void	rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q);
+void	rdna2_hq_free(struct rdna2_hq *q);
+uint32_t rdna2_hq_rptr(struct rdna2_hq *q);
+u_int	rdna2_pkt_ib(uint32_t *p, uint64_t va, u_int dw, u_int vmid);
+int	rdna2_hq_test(struct rdna2_softc *sc);
+void	rdna2_gmc_fault_clear(struct rdna2_softc *sc);
 
 /* A GPU address space (rdna2_vm.c). */
 struct rdna2_vm {
