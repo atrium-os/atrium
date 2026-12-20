@@ -889,6 +889,14 @@ struct Seen {
     /// A `Delete` or `Revoke` that had to wait and left as many
     /// capabilities as it found: it could be made to go round.
     no_progress: usize,
+    /// Steps taken while a revoke was part done.
+    mid_revoke: usize,
+    /// Of those, steps other than the revoke's own after which it had
+    /// more to remove than before.
+    revoke_grew: usize,
+    /// Rounds of a part-done revoke that removed nothing and did not
+    /// finish.
+    revoke_idle: usize,
     /// A table taken out with the caller waiting, a `MapTable` told
     /// "busy", and a translation loaded through a remembered pointer.
     tables_out: usize,
@@ -904,6 +912,31 @@ struct Seen {
     /// A `Delete`, `Revoke` or `Unmap` told "busy", or "preempted" with
     /// nothing done.
     put_off: usize,
+}
+
+/// The capabilities a revoke of `slot` has still to remove: everything
+/// below it in the derivation tree.
+fn below(s: &S, slot: SlotRef) -> usize {
+    (0..14u16)
+        .flat_map(|o| {
+            (0..16u16).map(move |i| SlotRef {
+                cnode: ObjId(o),
+                index: i,
+            })
+        })
+        .filter(|r| s.holds(*r))
+        .filter(|r| {
+            let mut at = *r;
+            for _ in 0..=14 * 16 {
+                match s.parent_of(at) {
+                    Ok(Some(p)) if p == slot => return true,
+                    Ok(Some(p)) => at = p,
+                    _ => return false,
+                }
+            }
+            false
+        })
+        .count()
 }
 
 fn capabilities(s: &S) -> usize {
@@ -1111,6 +1144,29 @@ fn explore_with(rules: JoinRules, depth: usize, start: J<2>, watch: bool) -> See
                 {
                     seen.no_progress += 1;
                 }
+                // A revoke part done: no step of any core gives it more
+                // to do, and each further round of it takes something
+                // away or ends it. So the rounds a revoke needs are
+                // bounded by what was below it when it began, whatever
+                // the other cores do in between (C1-1, for several cores).
+                for slot in [root(OWNER), S::BOOT_UNTYPED_SLOT] {
+                    if state.caps().is_revoking(slot) != Ok(true) {
+                        continue;
+                    }
+                    seen.mid_revoke += 1;
+                    let still = m.caps().is_revoking(slot) == Ok(true);
+                    let (was, is) = (below(state.caps(), slot), below(m.caps(), slot));
+                    let own = matches!(
+                        step,
+                        JoinStep::Call { call: Call::Revoke { slot: s, .. }, .. } if *s == slot
+                    );
+                    if still && is > was {
+                        seen.revoke_grew += 1;
+                    }
+                    if own && still && is >= was && !matches!(outcome, JoinOutcome::Refused(_)) {
+                        seen.revoke_idle += 1;
+                    }
+                }
                 // A removing call that is held back waits for records
                 // that exist now: once they are answered it gets through.
                 if let (
@@ -1186,6 +1242,8 @@ fn every_short_interleaving_of_two_cores_keeps_every_invariant() {
     assert_eq!(seen.no_progress, 0);
     assert_eq!(seen.stuck, 0);
     assert_eq!(seen.put_off, 0);
+    assert_eq!((seen.revoke_grew, seen.revoke_idle), (0, 0));
+    assert!(seen.mid_revoke > 1000, "{}", seen.mid_revoke);
     // The interesting cases were reached.
     assert!(seen.waiting > 0 && seen.busy > 0 && seen.preempted > 0);
     assert!(seen.sealed > 0 && seen.freed > 0 && seen.remade > 0);

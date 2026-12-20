@@ -649,7 +649,10 @@ was made through it or give up a revoke in progress on it, so it needs read and
 write like `Revoke`; moving such a capability out is taking an owner's copy, so it
 needs read, write and the owner's right. A capability without the owner's right is
 deleted with write alone even if it is the last to its object: whoever put a last
-copy into a CNode others may write gave the object away. These rights do not reach further down: a
+copy into a CNode others may write gave the object away. A `Delete` called again on
+a CNode capability whose destruction has begun needs write alone, on purpose: the
+destruction was decided, with the rights that took, by whoever began it; continuing
+only finishes it, at the continuer's cost. These rights do not reach further down: a
 capability to a second CNode copied out of the first keeps its own rights, as any
 capability does (no "weak" read in version 1; accepted, review of change set 31).
 Otherwise a holder of a read-only capability to a

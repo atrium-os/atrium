@@ -726,3 +726,37 @@ data" is carried by these checks, which together are the invariant asked for:
 What no model can show: that kernel code has no allocator. That is a property of
 `columen-core` (no `alloc` crate, checked by the gate when the crate exists).
 Sent to the reviewer to confirm or reopen.
+
+## From the review of change set 33 (fcc2f0e..ad10319), 2026-12-20
+
+Report by message. C31-5 closed. A restarted `Delete` of a zombie needing write alone
+is right and now said in §4.2. C18-4 confirmed for the model. For `columen-core` the
+gate must check, besides "no `alloc` crate": no `static mut` and no global arena
+outside the boot-time static tables listed in `TRUSTED.md`, and no per-core pool
+that grows after boot (**open**, with the crate).
+
+## Change set 34 (ad10319..), 2026-12-20: a part-done revoke among several cores
+
+The joined model has run `Revoke` with a budget of one step since change set 24, so
+a revoke part done already met every call of the other core. What was missing was a
+statement of what must then hold. Added to the enumeration, on every step taken
+while a revoke of the frame owner's capability or of the boot untyped capability is
+part done:
+
+- no step of any core leaves more capabilities below the revoked one than before
+  (`revoke_grew`), and
+- each further round of that revoke removes at least one or ends it (`revoke_idle`).
+
+Together: the rounds a revoke needs are bounded by what was below it when it began,
+whatever the other cores do meanwhile. This is C1-1 for several cores. 163,970 such
+steps at depth 5; both counts are 0. With derivation from an object under revoke
+allowed again (copy; retype; only the object itself and not the memory it came from
+blocking) the first count is 1026, 2472 and 700. The second count has no planted
+fault that makes it fire, so it is a check without a positive control.
+
+Not modelled, and not possible without threads: a revoke given up because its
+thread is suspended or destroyed (`abort_revoke`), and who may then continue it.
+
+Join list now: open are addresses and table levels, and device memory, the memory
+type of a mapping (C30-3) and slot addresses in the joined model. Everything else
+on the list waits for `columen-core` or for threads.
