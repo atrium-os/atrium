@@ -26,11 +26,24 @@
 //!   it begins a revoke elsewhere. What it removed stays removed (review
 //!   finding C3-2). A thread that is only preempted keeps its revoke.
 //!
+//! - **What it can name.** `SetRoot` does the same with the capability
+//!   to its root CNode, in a second slot inside the thread. Every slot
+//!   address the thread gives starts there. Losing that capability, or
+//!   the one to its address space, ends a wait the thread is in, in the
+//!   same step: what it named while waiting it can no longer reach. The
+//!   thread's copy may come to be the last capability to the CNode;
+//!   then the CNode lives as long as the thread does, and a thread that
+//!   loses its last capability in that state is destroyed in steps, as
+//!   a CNode is, by whoever deletes or revokes it.
+//!
 //! A thread and its SchedContext name each other, and both ends are
 //! cleared in the same step, whichever goes first: one hop, so bounded.
 //! No slot reference a cell can name reaches the thread's own slot.
 
-use crate::state::{Cap, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
+use crate::state::{Budget, Cap, Error, Halt, Kind, ObjId, Progress, Rights, SlotRef, State};
+
+/// The slots inside a thread: its address space and its root CNode.
+pub(crate) const THREAD_SLOTS: u16 = 2;
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The capability in `slot`, which must be of `kind` and carry WRITE.
@@ -71,6 +84,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if o.kind == Some(Kind::Thread) && self.slot(Self::space_slot(id))?.cap.is_some() {
             self.clear_leaf(Self::space_slot(id))?;
         }
+        // Its root CNode capability goes too, unless that takes steps:
+        // then the thread stays as a zombie until they are done.
+        if o.kind == Some(Kind::Thread)
+            && self.slot(Self::root_slot(id))?.cap.is_some()
+            && !self.root_stays(id)?
+        {
+            self.clear_leaf(Self::root_slot(id))?;
+        }
         if let Some((other, _)) = o.sched {
             self.obj_mut(other)?.sched = None;
             self.obj_mut(id)?.sched = None;
@@ -86,11 +107,104 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
     }
 
+    /// The slot inside a thread that holds the capability to its root
+    /// CNode.
+    pub(crate) fn root_slot(thread: ObjId) -> SlotRef {
+        SlotRef {
+            cnode: thread,
+            index: 1,
+        }
+    }
+
+    /// Whether emptying the thread's root slot takes more than one
+    /// step: it holds the last capability to its CNode, or the zombie of
+    /// one. A thread that loses its last capability in that state is
+    /// destroyed in steps, like a CNode.
+    pub(crate) fn root_stays(&self, thread: ObjId) -> Result<bool, Error> {
+        let s = *self.slot(Self::root_slot(thread))?;
+        let Some(cap) = s.cap else {
+            return Ok(false);
+        };
+        Ok(s.zombie || self.obj(cap.obj)?.caps == 1)
+    }
+
+    /// `Thread.SetRoot`: from now on the slot addresses the thread
+    /// gives start from this CNode. Needs WRITE on the thread, and READ,
+    /// WRITE and the owner's right on the CNode capability: a thread
+    /// reaches every slot of its root CNode for every purpose, which is
+    /// what those three allow through a CNode capability (§4.2), and a
+    /// call needs what its effect needs. The thread gets a child copy
+    /// of the capability in a slot of its own, in place of any earlier
+    /// one, so the reach goes when the capability it came from is
+    /// revoked (review findings C39-2, C46-1). A wait the thread is in
+    /// ends with `Cancelled`: what it named, it named from the old root
+    /// (C47-1).
+    ///
+    /// The earlier root may have been the last capability to its CNode.
+    /// Then the CNode is destroyed, a unit of `budget` a step, and
+    /// `Preempted` means the call is to be made again; the thread has
+    /// no root until it succeeds. If that CNode held the last
+    /// capability to the thread, the thread is destroyed with it.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `RevokeInProgress` and `TooDeep` as for a copy. A refused call
+    /// changes nothing.
+    pub fn set_root(
+        &mut self,
+        thread: SlotRef,
+        cnode: SlotRef,
+        budget: u32,
+    ) -> Result<Progress, Error> {
+        let tcap = self.written(thread, Kind::Thread)?;
+        let ccap = self.written(cnode, Kind::CNode)?;
+        let all = Rights::READ.union(Rights::WRITE).union(Rights::REVOKE);
+        if !ccap.rights.contains(all) {
+            return Err(Error::NoRights);
+        }
+        let own = Self::root_slot(tcap.obj);
+        // Tried on a copy, so that a refusal leaves the earlier choice.
+        let mut next = self.clone();
+        next.cancel_wait(tcap.obj, Error::Cancelled)?;
+        let mut b = Budget::new(budget);
+        match next.remove_slot(own, &mut b) {
+            Ok(()) => {}
+            Err(Halt::Preempted) => {
+                *self = next;
+                return Ok(Progress::Preempted);
+            }
+            Err(Halt::Fault(e)) => return Err(e),
+        }
+        // The CNode just destroyed may have held the last capability to
+        // this very thread (only the thread itself could then name it):
+        // the thread went with it, and there is nothing left to set.
+        if next.written(thread, Kind::Thread).map(|c| c.obj) != Ok(tcap.obj) {
+            *self = next;
+            return Ok(Progress::Done);
+        }
+        let mask = Rights::READ.union(Rights::WRITE);
+        next.derive_into(cnode, own, mask, None, None, None)?;
+        *self = next;
+        Ok(Progress::Done)
+    }
+
+    /// The root CNode of the thread: the one its own capability names.
+    #[must_use]
+    pub fn thread_root(&self, thread: ObjId) -> Option<ObjId> {
+        let t = self.objs.get(usize::from(thread.0))?;
+        if t.kind != Some(Kind::Thread) {
+            return None;
+        }
+        let s = self.slot(Self::root_slot(thread)).ok()?;
+        s.cap.filter(|_| !s.zombie && !t.dying).map(|c| c.obj)
+    }
+
     /// `Thread.SetSpace`: the thread runs in this address space from now
     /// on. Needs WRITE on the thread, and READ and WRITE on the address
     /// space, since what runs there reads and writes it. The thread gets
     /// a child copy of the capability, without the owner's right, in
-    /// place of any earlier one.
+    /// place of any earlier one. A wait the thread is in ends with
+    /// `Cancelled` (review finding C47-1).
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind` (also for a DMA domain),
@@ -105,6 +219,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let own = Self::space_slot(tcap.obj);
         // Tried on a copy, so that a refusal leaves the earlier choice.
         let mut next = self.clone();
+        next.cancel_wait(tcap.obj, Error::Cancelled)?;
         if next.slot(own)?.cap.is_some() {
             next.clear_leaf(own)?;
         }
@@ -204,7 +319,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .sched
             .and_then(|(s, _)| self.objs.get(usize::from(s.0)))
             .is_some_and(|s| s.budget);
-        t.kind == Some(Kind::Thread) && t.caps != 0 && t.started && time && t.wait.is_none()
+        t.kind == Some(Kind::Thread)
+            && t.caps != 0
+            && !t.dying
+            && t.started
+            && time
+            && t.wait.is_none()
     }
 
     /// The address space the thread runs in: the one its own capability

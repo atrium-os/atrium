@@ -252,7 +252,7 @@ normative statement of them; the kernel is checked against it
     whoever else lets go (review finding C29-1). A thread without the capability
     has nowhere to return to: it gives up its revoke in the step that takes the
     capability away, and is suspended when it is next about to run, with a fault
-    to its fault endpoint if it has one. **This is the one capability slot outside
+    to its fault endpoint if it has one. **This and the root slot below are the only capability slots outside
     a CNode.** In the kernel it is a field of the thread and a real entry of the
     derivation tree, with its links, so that a revoke's walk reaches it; `Retype`
     zeroes it with the rest of the thread, so a thread made in reused memory never
@@ -265,6 +265,33 @@ normative statement of them; the kernel is checked against it
     thread only name the space object. A holder whose copy was revoked then went
     on running inside the owner's space: review finding C39-2, the lesson of C7-1
     again. Authority gained through a capability goes when the capability goes.)
+  - **A thread holds a capability to its root CNode the same way.** `SetRoot`
+    puts a child copy of the CNode capability it is given, without the owner's
+    right, into a second slot of the thread. Every slot address the thread gives
+    (§4.2) starts from the CNode that copy names; a thread without it can name
+    nothing, and its calls that name a slot return `NotConfigured`. A thread
+    reaches every slot of its root CNode for every purpose, so `SetRoot` needs
+    what that is worth through a CNode capability: read, write and the owner's
+    right (and write on the thread). The reach is withdrawn like any other:
+    revoke the capability it came through and the thread's copy goes, in that
+    step ending a revoke or a wait the thread is in (§6.1.2; review findings
+    C46-1, C47-1). **The thread's copy can come to be the last capability to
+    the CNode**, when every other holder deletes its own. The CNode then lives
+    as long as the thread, and removing the copy is the destruction of a CNode,
+    which takes steps (zombies, below). So three things are done in steps and paid by
+    whoever began them: `SetRoot` over such a root returns `Preempted` until the
+    old CNode is gone, the thread having no root meanwhile; a revoke from above
+    leaves the zombie in the thread's slot and finishes it like any other; and
+    **a thread that loses its last capability while it holds such a root is
+    destroyed in steps, like a CNode**: in the first step it stops being a
+    thread (out of its queue, its SchedContext, its address space and its
+    revoke), the capability to it stays as a zombie, and the rest of the delete
+    or revoke empties the CNode. With another capability to the CNode left,
+    deleting the thread is one step as before. A thread and its root CNode can
+    hold the last capability to each other; nobody can name either then, and
+    both go when the memory they were made from is revoked, which is how memory
+    is reclaimed in any case. A thread that gives up a root CNode holding the
+    last capability to itself is destroyed with it.
     Among several cores, taking that capability from a thread that is running
     elsewhere is a removal with a record (§5.5).
   - **The capability being revoked through cannot be moved** until the revoke is over
@@ -662,7 +689,7 @@ Every blocking trap takes a timeout.
 | IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
 | SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
-| Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability; there is no separate debug right) |
+| Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability; there is no separate debug right), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed) |
 | SchedContext | `Consumed`, `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
 | IRQHandler | `SetNotification`, `Ack`, `SetAffinity`, `SetWake` |
 | DMADomain | `Attach`, `Map`, `Unmap` (returns after the IOTLB invalidation completes), `Detach`, `MapTable` |
@@ -671,7 +698,7 @@ Every blocking trap takes a timeout.
 | Platform | `Suspend`, `SetWakeSource` |
 | Update | `Stage`, `Commit`, `Confirm`, `Abandon` |
 
-7 traps and 55 methods: 62 operations in all. The list is the `columen-abi` crate
+7 traps and 56 methods: 63 operations in all. The list is the `columen-abi` crate
 (`columen/abi`), which also holds the object types, the rights, the error codes and the
 message header; its tests compare this table, the traps of §4.1, the object types of
 §3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.
@@ -1248,10 +1275,16 @@ several cores, and without timeouts or priorities).
   from is remembered by identity, not by place: if it is destroyed while the
   thread waits, the addresses lead nowhere, even when a new CNode has been made
   in the same memory (review finding C46-1; otherwise a queued call would be
-  sent under another cell's badge, with another cell's capabilities). Still to
-  come: a thread will hold its root CNode as a capability in a slot of its own,
-  as it holds its address space (§3.3), so that taking the capability away ends
-  what the thread can name.
+  sent under another cell's badge, with another cell's capabilities).
+- **A thread that loses its root CNode or its address space waits no longer.**
+  A thread holds its root CNode as a capability in a slot of its own, as it
+  holds its address space (§3.3). The step that takes either away (a revoke of
+  the capability it came through, of the object, or of the memory beneath) ends
+  the thread's wait with `Cancelled`, whichever of the three waits it is: it
+  leaves the endpoint's queue, and a Reply object that held it holds nothing.
+  `SetRoot` and `SetSpace` on a waiting thread end its wait the same way; what
+  the thread named, it named from the root it had (review finding C47-1). So no
+  meeting ever follows an address from a CNode the thread has lost.
 - **The Reply object holds the caller** from the meeting until the answer.
   `ReplyRecv`'s answer may carry capabilities, into slots the caller named with
   its `Call` and under what the caller said it accepts; an answer the caller

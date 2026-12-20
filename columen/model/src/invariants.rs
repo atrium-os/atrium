@@ -5,6 +5,7 @@
 //! builds of the kernel will run the same predicates on the real state.
 
 use crate::state::{Access, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH};
+use crate::threads::THREAD_SLOTS;
 use crate::wait::Wait;
 
 /// The first invariant found broken.
@@ -225,16 +226,21 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 continue;
             };
             let holder = self.objs.get(usize::from(r.cnode.0));
-            // A thread holds one capability of its own, to its address
-            // space: a plain leaf that a revoke from above reaches.
+            // A thread holds two capabilities of its own, to its address
+            // space and to its root CNode: plain leaves that a revoke
+            // from above reaches. The second may be the last to its
+            // CNode, and so a zombie.
+            let own_kind = match r.index {
+                0 => cap.kind == Kind::AddressSpace && !s.zombie,
+                1 => cap.kind == Kind::CNode,
+                _ => false,
+            };
             let in_thread = holder.and_then(|o| o.kind) == Some(Kind::Thread)
-                && r.index == 0
-                && cap.kind == Kind::AddressSpace
+                && own_kind
                 && !cap.rights.contains(Rights::REVOKE)
                 && s.first_child.is_none()
                 && s.mapping.is_none()
-                && !s.revoking
-                && !s.zombie;
+                && !s.revoking;
             if holder.and_then(|o| o.kind) != Some(Kind::CNode) && !in_thread {
                 return Err(Violation::CapOutsideCNode(r));
             }
@@ -496,7 +502,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             // waiting threads to wake, are destroyed in steps; and an
             // endpoint has no members.
             let is_endpoint = o.kind == Some(Kind::Endpoint);
-            if o.dying && o.kind != Some(Kind::CNode) && !is_endpoint {
+            let is_thread = o.kind == Some(Kind::Thread);
+            if o.dying && o.kind != Some(Kind::CNode) && !is_endpoint && !is_thread {
                 return bad;
             }
             if is_endpoint && (o.head.is_some() || o.tail.is_some() || o.husk.is_some()) {
@@ -508,7 +515,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if !o.dying && (o.zombie_slot.is_some() || o.next.is_some() || o.parked) {
                 return bad;
             }
-            if o.kind == Some(Kind::CNode) {
+            if o.kind == Some(Kind::CNode) || is_thread {
                 self.check_scan(id, o)?;
             } else if o.scan != 0 {
                 return Err(Violation::Scan(id));
@@ -566,7 +573,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     return bad;
                 }
                 if ho.parked {
-                    if ho.caps != 0 || ho.next.is_some() || usize::from(ho.scan) != CN {
+                    if ho.caps != 0
+                        || ho.next.is_some()
+                        || usize::from(ho.scan) != Self::scanned(ho)
+                    {
                         return bad;
                     }
                     let n = seen
@@ -585,11 +595,20 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// How many slots the destruction of the object goes through.
+    fn scanned(o: &Obj) -> usize {
+        if o.kind == Some(Kind::Thread) {
+            usize::from(THREAD_SLOTS)
+        } else {
+            CN
+        }
+    }
+
     /// While a CNode is destroyed, the slots behind its cursor are empty,
     /// except for the zombie of the destruction it is part of, which stays
     /// to the end.
     fn check_scan(&self, id: ObjId, o: &Obj) -> Check {
-        if usize::from(o.scan) > CN || (!o.dying && o.scan != 0) {
+        if usize::from(o.scan) > Self::scanned(o) || (!o.dying && o.scan != 0) {
             return Err(Violation::Scan(id));
         }
         let row = self
@@ -631,6 +650,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             });
             // Neither end outlives its last capability.
             if !paired || o.caps == 0 {
+                return bad;
+            }
+        }
+        // A thread being destroyed is one no longer: all that is left of
+        // it is the slot with its root CNode.
+        if is_thread && o.dying {
+            let space = self
+                .slots
+                .get(usize::from(id.0))
+                .and_then(|row| row.first())
+                .is_some_and(|s| s.cap.is_some());
+            if o.sched.is_some() || o.wait.is_some() || o.revoking.is_some() || space {
                 return bad;
             }
         }

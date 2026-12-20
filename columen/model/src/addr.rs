@@ -35,8 +35,11 @@
 //! holder could otherwise move out of a CNode what it is not allowed to
 //! copy out of it.
 //!
-//! The caller's own root CNode is named by object here. The model has no
-//! threads; a thread reaches its root CNode without a capability.
+//! The caller's own root CNode is named by object here. A thread's root
+//! CNode is the one the capability in its own slot names
+//! (`Thread.SetRoot`, `threads.rs`), and the calls a thread waits in
+//! (`wait.rs`) start from that; the calls here stand for a caller whose
+//! root the kernel has already found.
 
 use crate::state::{Error, Kind, ObjId, Progress, Rights, SlotRef, State, MAX_RETYPE};
 

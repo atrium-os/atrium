@@ -261,6 +261,8 @@ numbered! {
         ThreadReadRegisters = 0x040a, "ReadRegisters";
         /// Write the thread's registers (debug right).
         ThreadWriteRegisters = 0x040b, "WriteRegisters";
+        /// Set the root CNode the thread's slot addresses start from.
+        ThreadSetRoot = 0x040c, "SetRoot";
 
         /// Read the time consumed.
         SchedContextConsumed = 0x0500, "Consumed";
@@ -371,7 +373,8 @@ impl Method {
             | Method::ThreadResume
             | Method::ThreadSuspend
             | Method::ThreadReadRegisters
-            | Method::ThreadWriteRegisters => ObjectType::Thread,
+            | Method::ThreadWriteRegisters
+            | Method::ThreadSetRoot => ObjectType::Thread,
             Method::SchedContextConsumed
             | Method::SchedContextYieldTo
             | Method::SchedContextUnbind => ObjectType::SchedContext,

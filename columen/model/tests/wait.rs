@@ -1014,13 +1014,16 @@ fn what_a_waiting_thread_can_no_longer_reach_is_not_transferred() {
     let start = || {
         let mut w = world();
         w.s.copy(root(BOX), root(DOOR), Rights::ALL).unwrap();
+        for thread in [A, B] {
+            w.s.set_root(root(thread), S::ROOT_CNODE_SLOT, BIG).unwrap();
+        }
         w
     };
     let weaken = |w: &mut W, rights: Rights| {
         w.s.delete(root(DOOR), BIG).unwrap();
         w.s.copy(root(BOX), root(DOOR), rights).unwrap();
     };
-    let from = (S::ROOT_CNODE, door(VIA_A));
+    let from = door(VIA_A);
 
     // A queued caller. (what the door becomes, how the item is given,
     // what the caller's call returns: None if it is served)
@@ -1071,7 +1074,7 @@ fn what_a_waiting_thread_can_no_longer_reach_is_not_transferred() {
     ] {
         let mut w = start();
         let b = w.b;
-        let at = (S::ROOT_CNODE, own(EP));
+        let at = own(EP);
         assert_eq!(
             w.s.recv_at(b, at, own(REPLY), &[door(OUT[0])], Accept::ANY, BIG),
             Ok(Progress::Done)

@@ -443,24 +443,26 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// [`State::call`] as a cell makes it: every slot is an address
-    /// from the caller's root CNode, `from.0` (kernel spec §4.2). The
+    /// from the caller's root CNode, the one the capability in the
+    /// thread's own slot names (kernel spec §4.2, `Thread.SetRoot`). The
     /// addresses are kept while the caller waits and followed again
     /// when a receiver meets it, and for the answer: what the caller
     /// could reach when it called but cannot reach any more is neither
     /// sent nor received into (review finding C45-2).
     ///
     /// # Errors
-    /// As `call` and [`State::resolve`].
+    /// As `call` and [`State::resolve`]; `NotConfigured` for a thread
+    /// with no root CNode.
     pub fn call_at(
         &mut self,
         caller: ObjId,
-        from: (ObjId, SlotAddr),
+        via: SlotAddr,
         items: &[(SlotAddr, Give)],
         into: &[SlotAddr],
         accept: Accept,
         budget: u32,
     ) -> Result<Progress, Error> {
-        let (root, via) = from;
+        let root = self.thread_root(caller).ok_or(Error::NotConfigured)?;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument);
         }
@@ -568,21 +570,22 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// [`State::recv`] as a cell makes it: every slot is an address
-    /// from the receiver's root CNode, `at.0`, kept while it waits and
-    /// followed again at each meeting.
+    /// from the receiver's root CNode, kept while it waits and followed
+    /// again at each meeting.
     ///
     /// # Errors
-    /// As `recv` and [`State::resolve`].
+    /// As `recv` and [`State::resolve`]; `NotConfigured` for a thread
+    /// with no root CNode.
     pub fn recv_at(
         &mut self,
         receiver: ObjId,
-        at: (ObjId, SlotAddr),
+        at: SlotAddr,
         reply: SlotAddr,
         into: &[SlotAddr],
         accept: Accept,
         budget: u32,
     ) -> Result<Progress, Error> {
-        let (root, at) = at;
+        let root = self.thread_root(receiver).ok_or(Error::NotConfigured)?;
         let mut slots: NamedSlots = [None; MAX_MESSAGE_CAPS];
         for (place, addr) in slots.iter_mut().zip(into) {
             *place = Some(self.name(root, *addr));

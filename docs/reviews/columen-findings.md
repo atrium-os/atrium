@@ -1170,3 +1170,66 @@ Tests: one new in `tests/wait.rs` (20), the reviewer's scenario for a caller, a
 receiver and an answer; one more planted fault, seen. Gate threshold 210.
 Lesson: an object number kept across any step in which the object can die
 needs its birth stamp; everywhere else in the model already had one.
+
+## From the review of change set 47 (8912b8d..4f791ad), 2026-12-20
+
+C46-1 closed for reuse of the CNode's place. The reviewer agreed to split the
+fuller fix and added one finding. Both are in change set 48.
+
+| Id | Severity | Finding | State |
+|---|---|---|---|
+| C46-1 (rest) | high, held open | which CNode a thread's addresses start from was an argument of the model's calls, checked against nothing; a thread kept naming slots in a CNode after the capability it reached it through was gone | **fixed in change set 48**: a thread holds a child copy of its root CNode capability in a second slot of its own (`Thread.SetRoot`, `threads.rs`); `call_at` and `recv_at` take the root from there and nowhere else; the birth stamp in `Named` stays as a second check |
+| C47-1 | medium | `SetRoot` or `SetSpace` on a waiting thread: the wait named slots from the old root | **fixed**: both end the wait with `Cancelled`; so does every step that takes the root or the space away (`bereave` in `tree.rs`), for all three kinds of wait |
+
+## Change set 48: the thread's root CNode, 2026-12-20
+
+- **Rule** (spec §3.3, §6.1.2): `SetRoot` needs write on the thread and read,
+  write and the owner's right on the CNode capability, because a thread
+  reaches every slot of its root for every purpose and that is what those
+  three allow through a CNode capability (§4.2). The thread's copy is a child
+  of the capability given, without the owner's right. *Author's decision, for
+  the reviewer to attack*: the copy's own rights are not consulted when the
+  thread names a first-level slot; the check is made once, at `SetRoot`.
+- **The copy can be the last capability to the CNode.** Then removing it is
+  the destruction of a CNode. Consequences, all in the model: a zombie may sit
+  in a thread's slot; `SetRoot` over such a root takes a budget and returns
+  `Preempted`; a thread that loses its last capability while holding such a
+  root becomes a zombie itself (it stops being a thread in that first step)
+  and is a root or member of a destruction with two slots to scan.
+- **Found by the random run while writing it** (author's own, fixed before the
+  first commit): `SetRoot` on a thread whose last capability is inside the
+  root CNode being given up destroyed the thread and then wrote the new root
+  into the freed object. Only the thread itself can make that call. Now the
+  call ends there: the thread is gone with its CNode.
+- **Known and accepted**: a thread and its root CNode can hold the last
+  capability to each other. Nothing names either, and both go when their
+  untyped memory is revoked (tested). A thread that gave up such a root with
+  too little budget is left without a root, its destruction unfinished,
+  until that revoke.
+- **Not needed after all**: an explicit cancel in `SetSpace` is redundant in
+  reachable states (a waiting thread always has a space, and removing the old
+  copy already ends the wait); it stays as a second line. The same holds for
+  `can_run` refusing a dying thread.
+- **Tests**: `tests/roots.rs`, 12. Twenty planted faults
+  (`/tmp/cs48/mut.py`), all seen. The 32 of the waiting model run again:
+  31 seen; the one that drops the explicit cancel when a thread is destroyed
+  now changes nothing, because removing the thread's copy of its space
+  already ends the wait (a second line, like the two above). Gate threshold
+  222.
+- **Toolchain observation, not a finding against the model (T-1)**: two of the
+  planted-fault builds crashed with SIGSEGV at release optimisation before any
+  test could judge them. The disassembly of `set_root` in that build computes
+  an index into `r11`, then runs the inline stack probe for its 110 KB frame,
+  which uses `r11` as its loop bound, then uses `r11` as the index: it looks
+  like a compiler fault (rustc 1.97.0, x86-64, large frame). The unchanged
+  code does not show it, and both builds behave at optimisation level 1,
+  where the tests see the planted faults. For `columen-core`: no large
+  frames in the kernel (a rule the core gate should check), and the lockstep
+  fuzzer compares the model with the kernel built by the same compiler, so a
+  fault of this kind in either shows as a difference.
+- **Still open**: the model's direct calls (`call`, `recv`, `send`, and the
+  `*_at` calls of `addr.rs`) take their slots or root from the test; the
+  revoke measure of the joined tests counts neither waiters nor a thread's
+  root slot; a thread held by an invalidation record while destroyed in
+  steps (`release_member` keeps it for `let_go`) is covered by no test until
+  waiting is in the joined model.

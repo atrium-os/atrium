@@ -18,10 +18,18 @@
 //! another dying CNode gives up its slot and joins that destruction as a
 //! *member*, on a list threaded through the objects, so that resuming is
 //! O(1) however deeply CNodes were nested.
+//!
+//! Two other kinds of object are destroyed the same way. An endpoint
+//! with threads waiting has no slots but a thread to wake in each step.
+//! A thread has two slots of its own, and the second may hold the last
+//! capability to its root CNode, or that CNode's zombie: such a thread
+//! is a root or a member like a CNode with two slots, and its root CNode
+//! joins the same destruction.
 
 use crate::state::{
     Budget, Cap, Error, Halt, Kind, Obj, ObjId, Rights, Slot, SlotRef, State, MAX_DEPTH,
 };
+use crate::threads::THREAD_SLOTS;
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Make `child` the first child of `parent`. `child` must be unlinked.
@@ -173,11 +181,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::Internal);
         }
         self.end_revoke(node)?;
-        // A thread that loses its address space cannot finish a revoke.
-        let holder = *self.obj(node.cnode)?;
-        if let (Some(Kind::Thread), Some(own)) = (holder.kind, holder.revoking) {
-            self.end_revoke(own)?;
-        }
+        self.bereave(node.cnode)?;
         // A mapping goes with the capability it was made through, and an
         // executable one also with the ticket or grant that allowed it.
         if let Some(frame) = self.slot(node)?.runs {
@@ -189,6 +193,17 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let cap = s.cap.ok_or(Error::Internal)?;
         *s = Slot::EMPTY;
         Ok(cap)
+    }
+
+    /// The slot just emptied, or turned into a zombie, may be one of a
+    /// thread's own. A thread that loses its address space or its root
+    /// CNode can finish neither a revoke nor a wait: both end here.
+    fn bereave(&mut self, holder: ObjId) -> Result<(), Error> {
+        if self.obj(holder)?.kind == Some(Kind::Thread) {
+            self.give_up(holder)?;
+            self.cancel_wait(holder, Error::Cancelled)?;
+        }
+        Ok(())
     }
 
     /// Release an object nothing names any more, and give its memory back.
@@ -240,6 +255,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Release an emptied member of a destruction.
     fn release_member(&mut self, id: ObjId) -> Result<(), Error> {
         *self.obj_mut(id)? = Self::settled(self.obj(id)?);
+        // A thread some core has not yet been told about stays until it
+        // has (`let_go`).
+        if self.obj(id)?.held != 0 {
+            return Ok(());
+        }
         self.release(id)
     }
 
@@ -270,14 +290,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let o = *self.obj(cap.obj)?;
         let waited_at = o.kind == Some(Kind::Endpoint) && self.any_waiter(cap.obj)?.is_some();
-        if o.caps == 1 && (o.kind == Some(Kind::CNode) || waited_at) {
+        let rooted = o.kind == Some(Kind::Thread) && self.root_stays(cap.obj)?;
+        if o.caps == 1 && (o.kind == Some(Kind::CNode) || waited_at || rooted) {
             // Stay in the slot and in the tree until the CNode is emptied,
-            // or every thread waiting at the endpoint has been woken.
+            // every thread waiting at the endpoint has been woken, or
+            // the thread's root CNode has been dealt with.
             self.end_revoke(node)?;
             self.slot_mut(node)?.zombie = true;
             let o = self.obj_mut(cap.obj)?;
             o.dying = true;
             o.zombie_slot = Some(node);
+            // A thread stops being one at once: only its root slot is
+            // left to empty.
+            if rooted {
+                self.detach_thread(cap.obj)?;
+            }
+            // And if this was a thread's root CNode, the thread has none.
+            self.bereave(node.cnode)?;
             return Ok(());
         }
         self.vacate(node)?;
@@ -386,7 +415,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 return Ok(false);
             }
         }
-        if !is_endpoint && usize::from(c.scan) < CN {
+        // A thread has two slots of its own; a CNode has them all.
+        let limit = if c.kind == Some(Kind::Thread) {
+            usize::from(THREAD_SLOTS)
+        } else {
+            CN
+        };
+        if !is_endpoint && usize::from(c.scan) < limit {
             let slot = SlotRef {
                 cnode: cur,
                 index: c.scan,
@@ -431,7 +466,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             caps: 0,
             ..Self::settled(self.obj(root)?)
         };
-        self.release(root)?;
+        self.release_member(root)?;
         Ok(true)
     }
 
