@@ -637,16 +637,25 @@ then looked up. That is at most two lookups, never a walk; a CNode deeper than t
 is reached by first copying a capability to it into the root CNode. **The capability
 used for the second lookup must carry the right for what is done through it**: the
 read right to use or copy a capability found there, the write right to put one there
-(the destination of `Copy`, `Mint`, `Move` and `Retype`) or remove one (`Delete`,
-`Revoke`), and both rights to move one out (the source of `Move`), since that is
-removing and getting at once. Otherwise a holder of a read-only capability to a
+(the destination of `Copy`, `Mint`, `Move` and `Retype`) or delete one (`Delete`),
+and both rights to move one out (the source of `Move`), since that is removing and
+getting at once, or to `Revoke` through one, since that uses the capability and
+reaches every copy made from it in every CNode. A copy that keeps the owner's right
+comes out only if the CNode capability carries the owner's right too: a reader of a
+directory of services copies the services out, but only the directory's owner gets
+a copy it could revoke them with. These rights do not reach further down: a
+capability to a second CNode copied out of the first keeps its own rights, as any
+capability does (no "weak" read in version 1; accepted, review of change set 31).
+Otherwise a holder of a read-only capability to a
 shared CNode could fill or empty it, and a holder of a write-only one, a drop box,
 could take out what it may not copy out (review finding C16-1). In the model this is
-`State::resolve` and the `_at` forms of the seven capability-space operations
+`State::resolve` with six kinds of reach and the `_at` forms of the seven capability-space operations
 (`addr.rs`); a test runs every two calls of a cell for every set of rights on its
 CNode capability and checks on the result, not on the model's own decision, that
-without the write right the shared CNode is unchanged and without the read right
-the cell gained no object from it. A `MapBatch` call
+without the write right the shared CNode is unchanged, without the read right the
+cell gained no object from it, without the owner's right no owner's copy came out,
+and without both read and write nothing made through a capability there was taken
+back. A `MapBatch` call
 names one CNode in its first word and then has two words per entry: the frame's index
 in that CNode in the low half of the first and the index of its ticket or bound grant
 in the high half (all ones for none), then the page-aligned address with the access in

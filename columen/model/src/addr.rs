@@ -11,8 +11,16 @@
 //! |---|---|
 //! | uses or copies the capability found there | read |
 //! | puts a capability there | write |
-//! | deletes the capability there, or revokes through it | write |
+//! | takes a copy with the owner's right out of there | read and the owner's right |
+//! | deletes the capability there | write |
+//! | revokes through the capability there | read and write |
 //! | moves the capability out of there | read and write |
+//!
+//! Revoking is using the capability's owner's right, and reaches every
+//! copy made from it in every CNode: a holder who may only put things
+//! into a CNode must not be able to do that with what others put there.
+//! An owner's copy lets its holder revoke; out of a CNode that many may
+//! read (a directory of services) only the CNode's owner takes one.
 //!
 //! Moving out is taking away and getting: with the write right alone a
 //! holder could otherwise move out of a CNode what it is not allowed to
@@ -41,8 +49,12 @@ pub enum Reach {
     Use,
     /// Put a capability into the slot.
     Place,
-    /// Delete the capability in the slot, or revoke through it.
+    /// Copy the capability in the slot, keeping the owner's right.
+    Own,
+    /// Delete the capability in the slot.
     Remove,
+    /// Revoke through the capability in the slot.
+    Revoke,
     /// Move the capability out of the slot.
     Take,
 }
@@ -54,8 +66,9 @@ impl Reach {
     pub const fn needs(self) -> Rights {
         match self {
             Reach::Use => Rights::READ,
+            Reach::Own => Rights::READ.union(Rights::REVOKE),
             Reach::Place | Reach::Remove => Rights::WRITE,
-            Reach::Take => Rights::READ.union(Rights::WRITE),
+            Reach::Revoke | Reach::Take => Rights::READ.union(Rights::WRITE),
         }
     }
 }
@@ -121,7 +134,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         dst: SlotAddr,
         mask: Rights,
     ) -> Result<(), Error> {
-        let src = self.resolve(root, src, Reach::Use)?;
+        let src = self.resolve(root, src, Reach::Own)?;
         let dst = self.resolve(root, dst, Reach::Place)?;
         self.copy_owner(src, dst, mask)
     }
@@ -177,7 +190,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         slot: SlotAddr,
         budget: u32,
     ) -> Result<Progress, Error> {
-        let slot = self.resolve(root, slot, Reach::Remove)?;
+        let slot = self.resolve(root, slot, Reach::Revoke)?;
         self.revoke(slot, budget)
     }
 

@@ -30,6 +30,9 @@ fn shared(index: u16) -> SlotAddr {
         index,
     }
 }
+/// The root task's slot for an endpoint made through the shared CNode's
+/// memory capability: what a revoke through that capability takes away.
+const WITNESS: u16 = 6;
 /// Where the cell keeps its capability to the shared CNode.
 const VIA: u16 = 1;
 
@@ -59,6 +62,9 @@ fn world(rights: Rights) -> World {
     s.copy_owner(root(5), slot(shared, 1), Rights::ALL).unwrap();
     s.retype(slot(shared, 1), Kind::Endpoint, 0, &[slot(shared, 2)])
         .unwrap();
+    // Something made through the shared memory that lives elsewhere.
+    s.retype(slot(shared, 1), Kind::Endpoint, 0, &[root(WITNESS)])
+        .unwrap();
     s.retype(u, Kind::Untyped, 12, &[slot(cell, 0)]).unwrap();
     s.retype(slot(cell, 0), Kind::Endpoint, 0, &[slot(cell, 2)])
         .unwrap();
@@ -79,10 +85,19 @@ fn each_reach_needs_its_right_on_the_cnode_capability() {
     assert_eq!(Reach::Place.needs(), WRITE);
     assert_eq!(Reach::Remove.needs(), WRITE);
     assert_eq!(Reach::Take.needs(), both());
+    assert_eq!(Reach::Revoke.needs(), both());
+    assert_eq!(Reach::Own.needs(), READ.union(Rights::REVOKE));
     for bits in 0..16 {
         let rights = Rights::from_bits(bits);
         let w = world(rights);
-        for reach in [Reach::Use, Reach::Place, Reach::Remove, Reach::Take] {
+        for reach in [
+            Reach::Use,
+            Reach::Own,
+            Reach::Place,
+            Reach::Remove,
+            Reach::Revoke,
+            Reach::Take,
+        ] {
             let got = w.s.resolve(w.cell, shared(0), reach);
             if rights.contains(reach.needs()) {
                 assert_eq!(got, Ok(slot(w.shared, 0)), "{rights:?} {reach:?}");
@@ -131,10 +146,16 @@ fn a_reader_of_a_shared_cnode_uses_what_is_there_and_changes_nothing_in_it() {
         .unwrap();
     s.check().unwrap();
     // Put nothing in, take nothing away.
-    let before = s.clone();
     let no = Err(Error::NoRights);
     assert_eq!(s.copy_at(w.cell, own(2), shared(3), Rights::ALL), no);
     assert_eq!(s.copy_owner_at(w.cell, own(2), shared(3), Rights::ALL), no);
+    // And no owner's copy comes out: a plain copy never has that right.
+    assert_eq!(s.copy_owner_at(w.cell, shared(1), own(4), Rights::ALL), no);
+    s.copy_at(w.cell, shared(1), own(4), Rights::ALL).unwrap();
+    let got = s.cap(slot(w.cell, 4)).unwrap().unwrap();
+    assert!(!got.rights.contains(Rights::REVOKE));
+    s.delete_at(w.cell, own(4), BIG).unwrap();
+    let before = s.clone();
     assert_eq!(s.mint_at(w.cell, own(2), shared(3), Rights::ALL, 7), no);
     assert_eq!(s.move_at(w.cell, own(2), shared(3)), no);
     assert_eq!(s.move_at(w.cell, shared(0), own(4)), no);
@@ -153,8 +174,10 @@ fn a_writer_without_the_read_right_fills_and_empties_but_gets_nothing_out() {
     let mut s = w.s.clone();
     s.copy_at(w.cell, own(2), shared(3), Rights::ALL).unwrap();
     assert_eq!(s.delete_at(w.cell, shared(3), BIG), Ok(Progress::Done));
-    assert_eq!(s.revoke_at(w.cell, shared(1), BIG), Ok(Progress::Done));
-    assert_eq!(s.cap(slot(w.shared, 2)), Ok(None));
+    // Deleting an entry, yes; revoking through one reaches further than
+    // this CNode and is not a writer's to do.
+    assert_eq!(s.revoke_at(w.cell, shared(1), BIG), Err(Error::NoRights));
+    assert!(s.cap(slot(w.shared, 2)).unwrap().is_some());
     assert_eq!(s.delete_at(w.cell, shared(0), BIG), Ok(Progress::Done));
     s.check().unwrap();
     let mut s = w.s.clone();
@@ -172,6 +195,16 @@ fn a_writer_without_the_read_right_fills_and_empties_but_gets_nothing_out() {
     let mut s = w.s.clone();
     s.move_at(w.cell, shared(0), own(3)).unwrap();
     assert_eq!(s.cap(slot(w.shared, 0)), Ok(None));
+    assert_eq!(s.revoke_at(w.cell, shared(1), BIG), Ok(Progress::Done));
+    assert_eq!(s.cap(slot(w.shared, 2)), Ok(None));
+    s.check().unwrap();
+    // The owner of the CNode takes an owner's copy out.
+    let w = world(READ.union(Rights::REVOKE));
+    let mut s = w.s.clone();
+    s.copy_owner_at(w.cell, shared(1), own(3), Rights::ALL)
+        .unwrap();
+    let got = s.cap(slot(w.cell, 3)).unwrap().unwrap();
+    assert!(got.rights.contains(Rights::REVOKE));
     s.check().unwrap();
 }
 
@@ -240,7 +273,9 @@ fn held(s: &S, w: &World) -> Rights {
 
 /// The rule itself, stated on what a call changed and not on how the model
 /// decides: without the write right nothing in the shared CNode changes,
-/// and without the read right the cell gets no object out of it.
+/// without the read right the cell gets no object out of it, without the
+/// owner's right it copies no owner's capability out of it, and without
+/// both read and write nothing made from what is there is taken back.
 fn check_step(before: &S, after: &S, w: &World) -> Result<(), &'static str> {
     let rights = held(before, w);
     if !rights.contains(WRITE) && contents(before, w.shared) != contents(after, w.shared) {
@@ -262,6 +297,37 @@ fn check_step(before: &S, after: &S, w: &World) -> Result<(), &'static str> {
         {
             return Err("the cell got an object out of the shared CNode without the read right");
         }
+    }
+    let unchanged = contents(before, w.shared) == contents(after, w.shared);
+    let owned = |s: &S, cnode| -> Vec<ObjId> {
+        contents(s, cnode)
+            .into_iter()
+            .flatten()
+            .filter(|c| c.rights.contains(Rights::REVOKE))
+            .map(|c| c.obj)
+            .collect()
+    };
+    if !rights.contains(Rights::REVOKE) && unchanged {
+        let had = owned(before, w.cell);
+        let there = owned(before, w.shared);
+        if owned(after, w.cell)
+            .iter()
+            .any(|o| !had.contains(o) && there.contains(o))
+        {
+            return Err("an owner's copy came out of the shared CNode without the owner's right");
+        }
+    }
+    // The endpoint the root task made through the shared memory
+    // capability stands for everything derived from what is in the
+    // shared CNode. Deleting that capability itself also takes it away,
+    // as deleting any capability to untyped memory does to what was made
+    // through it; that is a writer's to do.
+    if !rights.contains(READ.union(WRITE))
+        && before.cap(root(WITNESS)).ok().flatten().is_some()
+        && after.cap(root(WITNESS)).ok().flatten().is_none()
+        && after.cap(slot(w.shared, 1)).ok().flatten().is_some()
+    {
+        return Err("a revoke through the shared CNode without read and write");
     }
     Ok(())
 }

@@ -679,3 +679,18 @@ IPC name slots too and are not modelled. Not in the joined model.
 
 Join list now: open 8 (C18-4), preemption inside a revoke, addresses and table
 levels, device memory and slot addresses in the joined model.
+
+## From the review of change set 31 (60ac88b..cafc36f), 2026-12-20
+
+Report by message. No High. C30-1 and C30-2 closed; read and write to move out agreed.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C31-1 | med | `Revoke` through a CNode capability with the write right alone: the writer of a drop box could revoke the whole tree of an owner's copy someone put there | **fixed** in change set 32: `Reach::Revoke` needs read and write |
+| C31-2 | med | an owner's copy could be taken out with the read right alone: a reader of a directory of services could then revoke them for everyone | **fixed** in change set 32: `Reach::Own` needs read and the owner's right on the CNode capability |
+| C31-3 | med | nesting: a CNode capability stored in a readable CNode comes out with its own rights, so "read-only" does not hold all the way down | **accepted** for version 1 and written into §4.2: plain capability semantics, no weak read. Whoever fills a shared CNode decides what the capabilities in it allow |
+| C31-4 | low | when IPC transfer is modelled: receiving into a slot is `Place` on the receiver's CNode capability; say what the grant right on an endpoint means beside these | **open**, IPC model |
+| C31-5 | med (found by the author while writing the step rule) | `Delete` of a capability to untyped memory deletes what was made through it (change set 2), so a writer without the read right still takes back, by deleting, what `Revoke` is now refused for. And `Move` out with read and write carries the owner's right out without the owner's right on the CNode capability | **open, sent to the reviewer**. Candidates: deleting or moving out a capability that carries the owner's right needs what `Revoke` and `Own` need |
+
+Step rules added for C31-1 and C31-2; thirteen planted faults found, twelve by the
+enumeration alone.
