@@ -800,6 +800,12 @@ As model or spec items, none of them started:
 6. Addresses and table levels: one record covers all levels freed by one detach.
 7. Device memory, the memory type of a mapping (C30-3) and slot addresses in the
    joined model.
+8. The measure of a revoke's remaining steps (change set 36) grows with the kernel:
+   destroying an endpoint or notification cancels queued threads, a round each;
+   capabilities in flight in a message or a Reply object; thread or SchedContext
+   teardown that waits for another core (a lent SchedContext, H5). Each counted
+   from the start, nothing global (review of change set 36, which closed C35-1 to
+   C35-3 with no new finding).
 
 ## From the review of change set 35 (3fcaf09..5e65364), 2026-12-20
 
