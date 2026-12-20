@@ -1233,3 +1233,21 @@ fuller fix and added one finding. Both are in change set 48.
   root slot; a thread held by an invalidation record while destroyed in
   steps (`release_member` keeps it for `let_go`) is covered by no test until
   waiting is in the joined model.
+
+## From the review of change set 48 (4f791ad..99f2548), 2026-12-20
+
+C46-1 and C47-1 closed. No High. The four decisions were accepted.
+
+| Id | Severity | Finding | State |
+|---|---|---|---|
+| C48-1 | low, v2 | a root is all or nothing: no restricted root for a sandboxed thread | **written down** as a known limit (spec §3.3); if wanted, `SetRoot` passes on the rights it was given and first-level lookups consult them |
+| C48-2 | low | the spec did not say who finishes a destruction whose caller is gone | **fixed in the spec** (§3.3): only a revoke from above; a cell can strand its own memory until the memory manager revokes |
+| C48-3 | medium, for `columen-core` | a kernel stack is about 16 KB a core: the kernel must never copy the state or hold message-sized arrays on the stack; the two-pass send of §6.1.1 replaces the model's copy | **open, on the core gate list**: a stack-size check (emitted stack sizes or a lint on large frames) |
+| (4) | test owed | a thread held by a record while it is destroyed in steps (`release_member`) | **owed in joined waiting**, with a planted fault that frees on no capabilities while still held |
+
+T-1, checked as the reviewer asked: both builds fail the same way with a
+64 MiB thread stack (so not an overflow of the frame), pass with the fault
+seen at optimisation level 1, and the faulting instruction is the use of `r11`
+right after the stack probe loop that overwrote it. Not yet minimised or
+reported; reporting upstream is a post outside the project and waits for
+Shankar's word.

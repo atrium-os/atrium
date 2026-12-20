@@ -291,7 +291,15 @@ normative statement of them; the kernel is checked against it
     hold the last capability to each other; nobody can name either then, and
     both go when the memory they were made from is revoked, which is how memory
     is reclaimed in any case. A thread that gives up a root CNode holding the
-    last capability to itself is destroyed with it.
+    last capability to itself is destroyed with it. **A destruction its caller
+    left unfinished** (the caller died, or lost its root, part way) is finished
+    only by a revoke from above. A cell can strand memory of its own this way;
+    it is the cell's memory, and the memory manager gets it back by revoking,
+    as always. **Known limit of v1**: a root is all or nothing. There is no
+    restricted root (a read-only capability space for a sandboxed thread); if
+    one is wanted, `SetRoot` would pass on the rights it was given and every
+    first-level lookup would consult them as the second lookup does (§4.2;
+    review note C48-1).
     Among several cores, taking that capability from a thread that is running
     elsewhere is a removal with a record (§5.5).
   - **The capability being revoked through cannot be moved** until the revoke is over
