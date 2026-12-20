@@ -304,7 +304,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let o = self.obj_mut(frame)?;
         if !matches!(
             o.kind,
-            Some(Kind::Frame | Kind::PageTable | Kind::AddressSpace | Kind::DmaDomain)
+            Some(
+                Kind::Frame | Kind::PageTable | Kind::AddressSpace | Kind::DmaDomain | Kind::Thread
+            )
         ) {
             return Err(Error::Internal);
         }

@@ -56,6 +56,12 @@
 //!   such a table is installed nowhere ("busy"), and if its last
 //!   capability goes, the call is done and the table joins that record,
 //!   held until it is retired (review finding C37-3).
+//! - **A thread that another core is running is stopped the same way.**
+//!   A call that leaves it unable to run where it runs (suspended,
+//!   destroyed, without time, out of its address space) names it in the
+//!   caller's record and returns when that core has stopped running it.
+//!   The thread object is held meanwhile: the core saves the registers
+//!   there (reviews of change sets 29 and 40).
 //!
 //! One locked section is one step here. How the lock is taken and how a
 //! core waits is [`Machine`](crate::Machine)'s subject and is not
@@ -108,6 +114,16 @@ struct Walk {
     space_born: u64,
     table: ObjId,
     table_born: u64,
+}
+
+/// What a core is running: a thread, in the address space whose root the
+/// core has loaded.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Run {
+    thread: ObjId,
+    thread_born: u64,
+    space: ObjId,
+    space_born: u64,
 }
 
 /// A kernel call: an operation of the capability model.
@@ -164,6 +180,20 @@ pub enum KernelCall {
         frame: SlotRef,
         space: SlotRef,
         under: SlotRef,
+    },
+    /// `Thread.Suspend`.
+    Suspend { thread: SlotRef },
+    /// `Thread.Resume`.
+    ResumeThread { thread: SlotRef },
+    /// `Thread.SetSpace`.
+    SetSpace { thread: SlotRef, space: SlotRef },
+    /// `SchedContext.Unbind`.
+    Unbind { sched: SlotRef },
+    /// `SchedControl.Configure`.
+    Configure {
+        control: SlotRef,
+        sched: SlotRef,
+        time: bool,
     },
 }
 
@@ -237,6 +267,20 @@ pub enum JoinStep {
         /// The core.
         core: usize,
     },
+    /// The scheduler of a core that runs nothing picks a thread that can
+    /// run, and loads the root of its address space.
+    Dispatch {
+        /// The core.
+        core: usize,
+        /// A capability to the thread, to name it.
+        thread: SlotRef,
+    },
+    /// A core stops running its thread of its own accord: preempted, or
+    /// nothing more to do.
+    Yield {
+        /// The core.
+        core: usize,
+    },
 }
 
 /// What a step did.
@@ -291,6 +335,14 @@ pub struct JoinRules {
     /// An address space or DMA domain named by a record is held until
     /// the record is retired: its root table is part of the object.
     pub hold_spaces: bool,
+    /// A call that leaves a thread unable to run where another core is
+    /// running it (suspended, destroyed, without time, or out of its
+    /// address space) names the thread in its record and returns when
+    /// that core has stopped running it.
+    pub stop_threads: bool,
+    /// A thread named by a record is held until the record is retired:
+    /// the core that runs it saves its registers there when it stops.
+    pub hold_threads: bool,
 }
 
 impl JoinRules {
@@ -304,6 +356,8 @@ impl JoinRules {
         table_shoot_down: true,
         hold_tables: true,
         hold_spaces: true,
+        stop_threads: true,
+        hold_threads: true,
     };
 }
 
@@ -322,6 +376,13 @@ pub enum JoinBroken {
     /// pointer, of an address space or DMA domain whose object no longer
     /// exists: the root it walks from may be anything now.
     FreedSpace,
+    /// A core runs a thread whose object no longer exists: it would save
+    /// the registers into whatever the memory is now.
+    FreedThread,
+    /// A core runs a thread that cannot run, or runs it in an address
+    /// space the thread has no capability to, and no record that still
+    /// waits for that core says so. Or two cores run one thread.
+    RunsStopped,
     /// A core remembers a pointer to a page table that no longer exists:
     /// it would walk whatever the memory holds now.
     FreedTable,
@@ -357,6 +418,9 @@ struct Record<const O: usize, const K: usize> {
     /// The page tables taken out, by object, with their birth stamps:
     /// held until the record is retired.
     tables: [Option<u64>; O],
+    /// Threads that other cores were running and that must stop, by
+    /// object, with the birth stamp.
+    threads: [Option<u64>; O],
     /// The cores that have not answered yet.
     waiting: [bool; K],
     /// Whether the IOMMU has yet to answer.
@@ -374,6 +438,10 @@ impl<const O: usize, const K: usize> Record<O, K> {
 
     fn names_space(&self, space: ObjId, born: u64) -> bool {
         self.spaces.get(usize::from(space.0)).copied().flatten() == Some(born)
+    }
+
+    fn names_thread(&self, thread: ObjId, born: u64) -> bool {
+        self.threads.get(usize::from(thread.0)).copied().flatten() == Some(born)
     }
 
     fn names_table(&self, table: ObjId, born: u64) -> bool {
@@ -411,6 +479,9 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// The table pointer each core remembers, and the IOMMU's.
     walks: [Option<Walk>; K],
     iowalk: Option<Walk>,
+    /// What each core is running, if the model says (a core of which it
+    /// says nothing stands for one running some thread or other).
+    running: [Option<Run>; K],
     /// Each core's record; a core with a record is waiting in the kernel.
     records: [Option<Record<O, K>>; K],
     /// Records posted so far.
@@ -432,6 +503,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             iotlb: [None; TLB],
             walks: [None; K],
             iowalk: None,
+            running: [None; K],
             records: [None; K],
             posted: 0,
         }
@@ -462,6 +534,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             .iter()
             .flatten()
             .any(|t| t.frame == frame && permits(t.access, wanted))
+    }
+
+    /// The thread the core is running, if the model says.
+    #[must_use]
+    pub fn running(&self, core: usize) -> Option<ObjId> {
+        self.running.get(core).copied().flatten().map(|r| r.thread)
+    }
+
+    /// The address space whose root the core has loaded for the thread
+    /// it is running.
+    #[must_use]
+    pub fn root_of(&self, core: usize) -> Option<ObjId> {
+        self.running.get(core).copied().flatten().map(|r| r.space)
     }
 
     /// Whether a core is waiting in the kernel for answers.
@@ -598,6 +683,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let under = caps.cap(under)?.ok_or(Error::EmptySlot)?.obj;
                 done(caps.map_at(frame, space, Some(under), Access::Write, None))
             }
+            KernelCall::Suspend { thread } => done(caps.suspend(thread)),
+            KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
+            KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
+            KernelCall::Unbind { sched } => done(caps.unbind_sched(sched)),
+            KernelCall::Configure {
+                control,
+                sched,
+                time,
+            } => done(caps.configure_sched(control, sched, time)),
         }
     }
 
@@ -612,7 +706,47 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if core >= K || self.is_waiting(core) {
                     return Err(JoinError::NotEnabled);
                 }
-                self.call(core, call)
+                let outcome = self.call(core, call);
+                // The caller is in the kernel: if its own thread can no
+                // longer run, it stops running it there and then.
+                let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
+                if run.is_some_and(|r| !Self::runs(&self.caps, r)) {
+                    *run = None;
+                }
+                outcome
+            }
+            JoinStep::Dispatch { core, thread } => {
+                if core >= K || self.is_waiting(core) {
+                    return Err(JoinError::NotEnabled);
+                }
+                let found = self.caps.cap(thread).ok().flatten();
+                let Some(t) = found.filter(|c| c.kind == Kind::Thread).map(|c| c.obj) else {
+                    return Err(JoinError::NotEnabled);
+                };
+                let space = self.caps.thread_space(t).ok_or(JoinError::NotEnabled)?;
+                let busy = self.running.iter().flatten().any(|r| r.thread == t);
+                let idle = self.running.get(core).is_some_and(Option::is_none);
+                if !self.caps.can_run(t) || busy || !idle {
+                    return Err(JoinError::NotEnabled);
+                }
+                let born = |id: ObjId| self.caps.objs.get(usize::from(id.0)).map(|o| o.born);
+                let run = Run {
+                    thread: t,
+                    thread_born: born(t).ok_or(JoinError::Internal)?,
+                    space,
+                    space_born: born(space).ok_or(JoinError::Internal)?,
+                };
+                *self.running.get_mut(core).ok_or(JoinError::Internal)? = Some(run);
+                Ok(JoinOutcome::Stepped)
+            }
+            JoinStep::Yield { core } => {
+                if core >= K || self.is_waiting(core) {
+                    return Err(JoinError::NotEnabled);
+                }
+                match self.running.get_mut(core).and_then(Option::take) {
+                    Some(_) => Ok(JoinOutcome::Stepped),
+                    None => Err(JoinError::NotEnabled),
+                }
             }
             JoinStep::Touch { core, slot } => {
                 if core >= K || self.is_waiting(core) {
@@ -622,6 +756,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     return Ok(JoinOutcome::Fault);
                 };
                 if t.dma {
+                    return Ok(JoinOutcome::Fault);
+                }
+                // A core that runs a thread reaches what is mapped in
+                // that thread's address space and nothing else.
+                let run = self.running.get(core).copied().flatten();
+                if run.is_some_and(|r| (r.space, r.space_born) != (t.space, t.space_born)) {
                     return Ok(JoinOutcome::Fault);
                 }
                 *self.walks.get_mut(core).ok_or(JoinError::Internal)? = Some(w);
@@ -694,6 +834,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             JoinStep::Serve { core } => {
                 let tlb = self.tlbs.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let walk = self.walks.get_mut(core).ok_or(JoinError::NotEnabled)?;
+                let run = self.running.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let mut any = false;
                 for record in self.records.iter_mut().flatten() {
                     let Some(flag) = record.waiting.get_mut(core) else {
@@ -711,6 +852,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     }
                     if walk.is_some_and(|w| record.names_space(w.space, w.space_born)) {
                         *walk = None;
+                    }
+                    // It stops running a thread the record names, and
+                    // any thread in an address space that is gone.
+                    if run.is_some_and(|r| {
+                        record.names_thread(r.thread, r.thread_born)
+                            || record.names_space(r.space, r.space_born)
+                    }) {
+                        *run = None;
                     }
                 }
                 if any {
@@ -747,6 +896,17 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     .enumerate()
                     .filter(|(_, s)| s.is_some());
                 for (id, _) in named.filter(|_| self.rules.hold_spaces) {
+                    let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
+                    self.caps
+                        .let_go(ObjId(id))
+                        .map_err(|_| JoinError::Internal)?;
+                }
+                let stopped = record
+                    .threads
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.is_some());
+                for (id, _) in stopped.filter(|_| self.rules.hold_threads) {
                     let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
                     self.caps
                         .let_go(ObjId(id))
@@ -974,7 +1134,24 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 *out = Some(before.born);
             }
         }
-        let own = mappings.iter().any(Option::is_some) || spaces.iter().any(Option::is_some);
+        // Threads that other cores are running and that this call leaves
+        // unable to run there: each is told to stop, like a translation
+        // that is told to go (review of change set 40).
+        let mut threads = [None; O];
+        if self.rules.stop_threads {
+            let others = self.running.iter().enumerate().filter(|(k, _)| *k != core);
+            for (_, r) in others {
+                let Some(r) = r.filter(|r| !Self::runs(&after, *r)) else {
+                    continue;
+                };
+                *threads
+                    .get_mut(usize::from(r.thread.0))
+                    .ok_or(JoinError::Internal)? = Some(r.thread_born);
+            }
+        }
+        let own = mappings.iter().any(Option::is_some)
+            || spaces.iter().any(Option::is_some)
+            || threads.iter().any(Option::is_some);
         if !own && joins.iter().all(Option::is_none) {
             self.caps = after;
             return Ok(outcome);
@@ -1016,12 +1193,32 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
             self.caps.hold(ObjId(id)).map_err(|_| JoinError::Internal)?;
         }
+        let stopped = threads.iter().enumerate().filter(|(_, t)| t.is_some());
+        for (id, _) in stopped.filter(|_| self.rules.hold_threads) {
+            let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
+            self.caps.hold(ObjId(id)).map_err(|_| JoinError::Internal)?;
+        }
         // The same call again, on the real state, now that they are held.
         let again = Self::apply(&mut self.caps, call).map_err(|_| JoinError::Internal)?;
         if again != progress {
             return Err(JoinError::Internal);
         }
-        self.post(core, mappings, spaces, tables, device, progress)
+        self.post(core, mappings, [spaces, tables, threads], device, progress)
+    }
+
+    /// Whether the thread can still run where the core runs it: the same
+    /// thread object, able to run, with a capability to that address
+    /// space.
+    fn runs(caps: &State<O, CN>, r: Run) -> bool {
+        let same = |id: ObjId, born: u64| {
+            caps.objs
+                .get(usize::from(id.0))
+                .is_some_and(|o| o.kind.is_some() && o.born == born)
+        };
+        same(r.thread, r.thread_born)
+            && same(r.space, r.space_born)
+            && caps.can_run(r.thread)
+            && caps.thread_space(r.thread) == Some(r.space)
     }
 
     /// Whether the table named by the capability in `table` was installed
@@ -1128,11 +1325,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         &mut self,
         core: usize,
         mappings: [Option<Translation>; BATCH],
-        spaces: [Option<u64>; O],
-        tables: [Option<u64>; O],
+        objects: [[Option<u64>; O]; 3],
         device: bool,
         then: Progress,
     ) -> Result<JoinOutcome, JoinError> {
+        let [spaces, tables, threads] = objects;
         let mut waiting = [true; K];
         *waiting.get_mut(core).ok_or(JoinError::Internal)? = false;
         self.posted = self.posted.checked_add(1).ok_or(JoinError::Internal)?;
@@ -1140,6 +1337,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             mappings,
             spaces,
             tables,
+            threads,
             waiting,
             iommu: device && self.rules.iommu_answers,
             then,
@@ -1172,7 +1370,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let Some(r) = record else { continue };
             // A core does not wait for itself, and a record says something.
             if r.waiting.get(core).copied() != Some(false)
-                || (r.mappings.iter().all(Option::is_none) && r.spaces.iter().all(Option::is_none))
+                || (r.mappings.iter().all(Option::is_none)
+                    && r.spaces.iter().all(Option::is_none)
+                    && r.threads.iter().all(Option::is_none))
             {
                 return Err(JoinBroken::Requests);
             }
@@ -1200,11 +1400,44 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .flatten()
                 .filter(|r| self.rules.hold_spaces && r.spaces.get(id).is_some_and(Option::is_some))
                 .count();
+            let threads = self
+                .records
+                .iter()
+                .flatten()
+                .filter(|r| {
+                    self.rules.hold_threads && r.threads.get(id).is_some_and(Option::is_some)
+                })
+                .count();
             let expected = frames
                 .checked_add(tables)
-                .and_then(|n| n.checked_add(spaces));
+                .and_then(|n| n.checked_add(spaces))
+                .and_then(|n| n.checked_add(threads));
             if usize::try_from(o.held).ok() != expected {
                 return Err(JoinBroken::Requests);
+            }
+        }
+        // What the cores run.
+        for (core, run) in self.running.iter().enumerate() {
+            let Some(r) = run else { continue };
+            let thread = self.caps.objs.get(usize::from(r.thread.0));
+            if !thread.is_some_and(|o| o.kind == Some(Kind::Thread) && o.born == r.thread_born) {
+                return Err(JoinBroken::FreedThread);
+            }
+            if !self.space_there(r.space, r.space_born) {
+                return Err(JoinBroken::FreedSpace);
+            }
+            let told = self.records.iter().flatten().any(|rec| {
+                rec.waiting.get(core).copied() == Some(true)
+                    && (rec.names_thread(r.thread, r.thread_born)
+                        || rec.names_space(r.space, r.space_born))
+            });
+            let twice = self
+                .running
+                .iter()
+                .flatten()
+                .filter(|x| x.thread == r.thread);
+            if (!Self::runs(&self.caps, *r) && !told) || twice.count() != 1 {
+                return Err(JoinBroken::RunsStopped);
             }
         }
         // The table pointers the cores and the IOMMU remember.

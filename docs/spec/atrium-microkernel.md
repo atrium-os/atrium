@@ -266,7 +266,7 @@ normative statement of them; the kernel is checked against it
     on running inside the owner's space: review finding C39-2, the lesson of C7-1
     again. Authority gained through a capability goes when the capability goes.)
     Among several cores, taking that capability from a thread that is running
-    elsewhere is a removal with a record (§5.5); not yet in the joined model.
+    elsewhere is a removal with a record (§5.5).
   - **The capability being revoked through cannot be moved** until the revoke is over
     or given up: `Move` returns `RevokeInProgress`. The kernel's record names the slot.
   - **Destroying the CNode that holds that slot ends the revoke.** The revoker's next
@@ -1030,6 +1030,24 @@ subject. The rules above become rules about real operations:
   wait of its own: there is nothing to reset to while a record names anything made
   from that memory, and a `Retype` that finds the memory taken only by held
   objects is told `Busy`.
+- **A thread that another core is running is stopped like a translation is
+  removed.** A core runs a thread in the address space whose root it loaded when
+  it picked the thread. A call that leaves the thread unable to run there
+  (`Suspend`; the thread's last capability; its SchedContext unbound, emptied or
+  destroyed; its capability to the address space revoked or replaced by
+  `SetSpace`) does its work at once, names the thread in its record, and returns
+  only when that core has stopped running it. Until then the core runs on, in the
+  old address space: that is the window every removal has, and it ends before
+  the caller is told the call is done. **The thread object is held by the
+  record**, with no capability left if it was deleted, because the core saves
+  the registers into it when it stops; its memory is made into nothing else
+  until the record is retired. A core that answers a record which destroyed the
+  address space it has loaded stops running there too and forgets the root. If
+  the caller's own core runs the thread, nothing waits: the caller is in the
+  kernel and simply does not return to it. Nobody dispatches a thread that a
+  core is still running. (Reviews of change sets 29 and 40. Not modelled: address
+  space identifiers, which are freed when the space is let go; floating-point
+  state left on another core; the scheduler's queues.)
 - **A lower table cut loose is held by the record that cut it loose, and only
   when someone asks.** When a top table leaves its place, its record names that
   table and the address space, not the tables below, which are not visited. A

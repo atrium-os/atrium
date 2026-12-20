@@ -975,3 +975,41 @@ them needed new cases (two revokes at once, a refused `SetSpace` keeping the
 earlier choice, a revoke whose first round stops its own thread). Gate
 threshold 168. Left for the joined model: taking the space capability from a
 thread that runs on another core is a removal with a record.
+
+## From the review of change set 40 (c09175d..417698d), 2026-12-20
+
+Nothing new; C39-2 to C39-4 closed. Taken into the spec (§3.3): the thread's
+slot is the one capability slot outside a CNode, a real entry of the derivation
+tree, zeroed by `Retype`; `SetSpace` can return `TooDeep`; an address space is
+reclaimed by revoking, never by deleting, while threads run in it. For the
+measure of a revoke's steps (item 8): a thread below the slot costs 1, plus 1
+if its copy is the last capability to its space.
+
+## Change set 41 (92699d5..), 2026-12-20: threads among several cores
+
+Item 1 of "Before `columen-core`", second part (C29-1, C29-4, C29-5 as far as the
+model goes).
+
+- **Joined model**: each core may be running a thread (`JoinStep::Dispatch`,
+  `Yield`), in the address space whose root it loaded; a core running a thread
+  reaches that space only. Calls `Suspend`, `ResumeThread`, `SetSpace`,
+  `Unbind`, `Configure`. After its work on the capabilities, a call names in its
+  record every thread that another core runs and that can no longer run there,
+  holds the thread object, and waits. A core that answers stops running a
+  thread the record names, or any thread in a space the record destroyed. The
+  caller's own thread stops at once. Rules `stop_threads`, `hold_threads`;
+  broken invariants `RunsStopped`, `FreedThread`.
+- **Tests** (`tests/joined_threads.rs`, 6): each of seven stopping calls with
+  the thread on another core; the caller's own thread; a thread whose copy is
+  the last capability to its space (both objects wait together); a core reaches
+  only its thread's space; every sequence of five steps of two cores (about
+  46,000 states); each rule off found by a scripted case and the enumeration.
+  The rule "once no call waits, what runs can run where it runs" is written in
+  the test as well, because the model's own check uses the function a fault
+  would be planted in. Nine planted faults, all seen. Gate threshold 174.
+- **Not covered**: address-space identifiers (freed at let go, C29-2);
+  floating-point state left on another core; the scheduler's queues and their
+  references to SchedContexts; more than one thread; a lent SchedContext (H5);
+  threads in the worlds of `tests/joined.rs`, so the measure of a revoke's
+  steps does not count thread slots yet; the fault step for a thread with no
+  space is the capability model's `fault` and is not a step of a core here.
