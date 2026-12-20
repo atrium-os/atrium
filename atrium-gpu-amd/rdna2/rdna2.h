@@ -66,6 +66,23 @@ struct rdna2_softc {
 	uint32_t		tmr_size;	/* from LOAD_TOC */
 	bool			tmr_set;	/* SETUP_TMR accepted */
 	bool			gfx_loaded;	/* LOAD_IP_FW reached GFX */
+	/* Stage 3 (rdna2_gmc.c): GART on both hubs, IH ring 0. */
+	bool			gmc_on;
+	uint64_t		fb_end;		/* last MC byte of the carve-out */
+	uint64_t		gart_start, gart_end, gart_pd;
+	void			*dummy;		/* fault default page */
+	vm_paddr_t		dummy_pa;
+	void			*ih_ring;	/* RDNA2_IH_SIZE + wptr page */
+	vm_paddr_t		ih_pa;
+	uint32_t		ih_rptr;	/* bytes */
+	bool			ih_on;
+	/* The last IH entry rdna2_ih_drain saw. */
+	uint32_t		ih_last_client, ih_last_vmid;
+	uint64_t		ih_last_page;
+	bool			busmaster;
+	/* The stage 3 CP check (rdna2_cp.c). */
+	void			*cp_page[4];	/* ring, data, EOP, MQD */
+	bool			cp_on;
 };
 
 /* SMU 13.0.5 mailbox (MP1 segment 0, dwords; past BAR5, so indirect). */
@@ -85,6 +102,18 @@ int	rdna2_smu_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 	    uint32_t *resp);				/* rdna2_smu.c */
 bool	rdna2_rlc_running(struct rdna2_softc *sc);
 int	rdna2_gfx_reset(struct rdna2_softc *sc, const char *why);
+void	rdna2_hdp_flush(struct rdna2_softc *sc);	/* rdna2_psp.c */
+int	rdna2_gmc_start(struct rdna2_softc *sc);	/* rdna2_gmc.c */
+void	rdna2_gmc_stop(struct rdna2_softc *sc);
+int	rdna2_gart_map(struct rdna2_softc *sc, uint64_t gart, vm_paddr_t pa);
+int	rdna2_gart_flush(struct rdna2_softc *sc);
+uint32_t rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page);
+void	rdna2_gmc_report(struct rdna2_softc *sc, const char *when);
+int	rdna2_ih_drain(struct rdna2_softc *sc, const char *when);
+int	rdna2_cp_test(struct rdna2_softc *sc);		/* rdna2_cp.c */
+void	rdna2_cp_stop(struct rdna2_softc *sc);
+void	rdna2_cp_free(struct rdna2_softc *sc);
+#define RDNA2_GART_SIZE		(512ull << 20)
 
 int	rdna2_psp_start(struct rdna2_softc *sc, int level);	/* rdna2_psp.c */
 void	rdna2_psp_stop(struct rdna2_softc *sc);

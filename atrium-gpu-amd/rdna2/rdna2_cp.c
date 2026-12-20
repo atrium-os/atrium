@@ -1,0 +1,308 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * rdna2_cp.c — the first work on the RDNA2 iGPU's command processor, as the
+ * stage 3 check (docs/spec/atrium-gpu-amd-rdna2.md): one MEC compute queue
+ * set up by registers the way amdgpu sets up its KIQ (gfx_v10_0.c, MIT),
+ * in GART pages, running three WRITE_DATA packets:
+ *
+ *   1. to a mapped GART page    -> the value lands in system memory;
+ *   2. to an unmapped GART page -> GCVM reports a write fault for VMID 0 at
+ *                                  that page, and IH carries it;
+ *   3. two more to the mapped page -> with the fault left out
+ *                                  (hw.atrium_rdna2.cp_fault=0, the
+ *                                  control) both land; after a fault the
+ *                                  queue drops them.
+ *
+ * The legacy gfx ring (CP_RB0) is not used: with PSP-loaded firmware its
+ * PFP idles and never takes a CP_RB0_WPTR write (spec §5, stage 3).
+ * Offsets are gc_10_3_0_offset.h's (segment 0 unless noted); packet
+ * encodings are nvd.h's.
+ */
+#include "rdna2.h"
+
+#include <vm/vm.h>
+#include <vm/pmap.h>
+
+#define GRBM_GFX_CNTL		0x0dc2
+
+#define PACKET3(op, n)		((3u << 30) | (((op) & 0xff) << 8) | \
+				    (((n) & 0x3fff) << 16))
+#define PACKET3_WRITE_DATA	0x37
+#define WRITE_DATA_DST_MEM	(5u << 8)
+#define WR_CONFIRM		(1u << 20)
+
+/* GART addresses (MC, VMID 0) of the test pages. */
+#define CP_RING_GART		0x00100000ull
+#define CP_DATA_GART		0x00101000ull
+#define CP_HOLE_GART		0x10000000ull	/* inside the GART, unmapped */
+#define CP_RING_BYTES		PAGE_SIZE
+#define CP_RPTR_WB		0x800		/* in the data page */
+
+static uint32_t
+gc_r(struct rdna2_softc *sc, uint32_t dw)
+{
+	return (rdna2_rreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4));
+}
+
+static void
+gc_w(struct rdna2_softc *sc, uint32_t dw, uint32_t v)
+{
+	rdna2_wreg(sc, ((bus_size_t)sc->ip.gc.base[0] + dw) * 4, v);
+}
+
+static void
+emit_write(uint32_t *ring, u_int *w, uint64_t addr, uint32_t v)
+{
+	ring[(*w)++] = PACKET3(PACKET3_WRITE_DATA, 3);
+	ring[(*w)++] = WRITE_DATA_DST_MEM | WR_CONFIRM;	/* engine ME */
+	ring[(*w)++] = (uint32_t)addr;
+	ring[(*w)++] = (uint32_t)(addr >> 32);
+	ring[(*w)++] = v;
+}
+
+/* MEC1 (compute), pipe 0, queue 0: the HQD registers, by GRBM_GFX_CNTL. */
+#define CP_MEC_CNTL		0x0f55
+#define CP_MEC_HALTS		0x50000000	/* ME1_HALT | ME2_HALT */
+#define CP_MEC1_INSTR_PNTR	0x0f48
+#define CP_CPC_STATUS		0x0e24
+#define CP_CPC_BUSY_STAT	0x0e25
+#define CP_CPC_STALLED_STAT1	0x0e26
+#define CP_PQ_WPTR_POLL_CNTL	0x1e23
+#define CP_PQ_WPTR_POLL_EN	0x80000000
+#define CP_MQD_BASE_ADDR	0x1fa9
+#define CP_MQD_BASE_ADDR_HI	0x1faa
+#define CP_HQD_ACTIVE		0x1fab
+#define CP_HQD_VMID		0x1fac
+#define CP_HQD_PERSISTENT_STATE	0x1fad
+#define CP_HQD_PQ_BASE		0x1fb1
+#define CP_HQD_PQ_BASE_HI	0x1fb2
+#define CP_HQD_PQ_RPTR		0x1fb3
+#define CP_HQD_PQ_RPTR_REPORT_ADDR 0x1fb4
+#define CP_HQD_PQ_RPTR_REPORT_ADDR_HI 0x1fb5
+#define CP_HQD_PQ_WPTR_POLL_ADDR 0x1fb6
+#define CP_HQD_PQ_WPTR_POLL_ADDR_HI 0x1fb7
+#define CP_HQD_PQ_DOORBELL_CONTROL 0x1fb8
+#define CP_HQD_PQ_CONTROL	0x1fba
+#define CP_HQD_DEQUEUE_REQUEST	0x1fc1
+#define CP_MQD_CONTROL		0x1fcb
+#define CP_HQD_EOP_BASE_ADDR	0x1fce
+#define CP_HQD_EOP_BASE_ADDR_HI	0x1fcf
+#define CP_HQD_EOP_CONTROL	0x1fd0
+#define CP_HQD_PQ_WPTR_LO	0x1fdf
+#define CP_HQD_PQ_WPTR_HI	0x1fe0
+#define RLC_CP_SCHEDULERS	0x4ca1		/* segment 1 */
+#define MEC_ME			1
+#define MEC_PIPE		0
+#define MEC_QUEUE		0
+#define GFX10_MEC_HPD_SIZE	2048
+#define CP_EOP_GART		0x00102000ull
+#define CP_MQD_GART		0x00103000ull
+#define CP_WPTR_POLL		0x900		/* in the data page */
+
+static void
+grbm_select(struct rdna2_softc *sc, u_int me, u_int pipe, u_int queue)
+{
+	gc_w(sc, GRBM_GFX_CNTL, (pipe & 3) | ((me & 3) << 2) |
+	    ((queue & 7) << 8));
+}
+
+static void
+mec_report(struct rdna2_softc *sc, const char *when)
+{
+	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE);
+	device_printf(sc->dev, "mec: %s: CP_MEC_CNTL %#x MEC1 ip %#x; CPC "
+	    "status %#x busy %#x stalled %#x; HQD active %#x rptr %#x wptr "
+	    "%#x PQ_CONTROL %#x\n", when, gc_r(sc, CP_MEC_CNTL),
+	    gc_r(sc, CP_MEC1_INSTR_PNTR), gc_r(sc, CP_CPC_STATUS),
+	    gc_r(sc, CP_CPC_BUSY_STAT), gc_r(sc, CP_CPC_STALLED_STAT1),
+	    gc_r(sc, CP_HQD_ACTIVE), gc_r(sc, CP_HQD_PQ_RPTR),
+	    gc_r(sc, CP_HQD_PQ_WPTR_LO), gc_r(sc, CP_HQD_PQ_CONTROL));
+	grbm_select(sc, 0, 0, 0);
+}
+
+static int
+alloc_page(struct rdna2_softc *sc, u_int i, uint64_t gart)
+{
+	sc->cp_page[i] = contigmalloc(PAGE_SIZE, M_DEVBUF, M_WAITOK | M_ZERO,
+	    0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
+	return (rdna2_gart_map(sc, gart, vtophys(sc->cp_page[i])));
+}
+
+/*
+ * One compute queue set up by registers, as amdgpu sets up its KIQ
+ * (gfx_v10_0_kiq_setting, _compute_mqd_init, _kiq_init_register), then
+ * MEC un-halted (gfx_v10_0_cp_compute_enable). There is no doorbell: the
+ * MEC polls the write pointer from memory (CP_PQ_WPTR_POLL_CNTL.EN).
+ */
+int
+rdna2_cp_test(struct rdna2_softc *sc)
+{
+	volatile uint32_t *data;
+	uint32_t *ring, v;
+	bus_size_t g1;
+	uint64_t page;
+	uint32_t st;
+	u_int w = 0;
+	int i, n, err;
+
+	if (!sc->gmc_on || sc->ip.gc.nbase < 2)
+		return (ENXIO);
+	g1 = (bus_size_t)sc->ip.gc.base[1] * 4;
+	if ((err = alloc_page(sc, 0, CP_RING_GART)) != 0 ||
+	    (err = alloc_page(sc, 1, CP_DATA_GART)) != 0 ||
+	    (err = alloc_page(sc, 2, CP_EOP_GART)) != 0 ||
+	    (err = alloc_page(sc, 3, CP_MQD_GART)) != 0)
+		return (err);
+	ring = sc->cp_page[0];
+	data = sc->cp_page[1];
+	data[0] = 0xffffffff;
+	data[1] = 0xffffffff;
+	data[2] = 0xffffffff;
+	err = rdna2_gart_flush(sc);
+	if (err != 0)
+		return (err);
+
+	int fault = 1;
+	{
+
+		/* kenv hw.atrium_rdna2.cp_fault=0: the control, no fault. */
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.cp_fault", &fault);
+		emit_write(ring, &w, CP_DATA_GART, 0xcafe0042);
+		if (fault)
+			emit_write(ring, &w, CP_HOLE_GART + 0x40, 0xdead0001);
+		emit_write(ring, &w, CP_DATA_GART + 4, 0x600d0003);
+		emit_write(ring, &w, CP_DATA_GART + 8, 0x600d0004);
+	}
+	wmb();
+
+	/* gfx_v10_0_constants_init: a GRBM read with no answer times out. */
+	gc_w(sc, 0x0da0, (gc_r(sc, 0x0da0) & ~0xffu) | 0xff);
+	mec_report(sc, "before");
+
+	/* gfx_v10_0_kiq_setting: tell RLC which queue is the KIQ. */
+	v = rdna2_rreg(sc, g1 + RLC_CP_SCHEDULERS * 4) & 0xffffff00;
+	rdna2_wreg(sc, g1 + RLC_CP_SCHEDULERS * 4, v | (MEC_ME << 5) |
+	    (MEC_PIPE << 3) | MEC_QUEUE | 0x80);
+
+	/* gfx_v10_0_kiq_init_register, with the MQD values inline. */
+	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE);
+	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, gc_r(sc, CP_PQ_WPTR_POLL_CNTL) &
+	    ~CP_PQ_WPTR_POLL_EN);
+	if (gc_r(sc, CP_HQD_ACTIVE) & 1) {
+		gc_w(sc, CP_HQD_DEQUEUE_REQUEST, 1);
+		for (i = 0; i < 100000 && (gc_r(sc, CP_HQD_ACTIVE) & 1); i++)
+			DELAY(1);
+		gc_w(sc, CP_HQD_DEQUEUE_REQUEST, 0);
+		gc_w(sc, CP_HQD_PQ_RPTR, 0);
+	}
+	gc_w(sc, CP_HQD_PQ_DOORBELL_CONTROL, 0);
+	gc_w(sc, CP_HQD_EOP_BASE_ADDR, (uint32_t)(CP_EOP_GART >> 8));
+	gc_w(sc, CP_HQD_EOP_BASE_ADDR_HI, (uint32_t)(CP_EOP_GART >> 40));
+	gc_w(sc, CP_HQD_EOP_CONTROL, (gc_r(sc, CP_HQD_EOP_CONTROL) & ~0x3fu) |
+	    (uint32_t)(ffs(GFX10_MEC_HPD_SIZE / 4) - 2));
+	gc_w(sc, CP_MQD_BASE_ADDR, (uint32_t)CP_MQD_GART & 0xfffffffc);
+	gc_w(sc, CP_MQD_BASE_ADDR_HI, (uint32_t)(CP_MQD_GART >> 32));
+	gc_w(sc, CP_MQD_CONTROL, gc_r(sc, CP_MQD_CONTROL) & ~0xfu);
+	gc_w(sc, CP_HQD_PQ_BASE, (uint32_t)(CP_RING_GART >> 8));
+	gc_w(sc, CP_HQD_PQ_BASE_HI, (uint32_t)(CP_RING_GART >> 40));
+	v = gc_r(sc, CP_HQD_PQ_CONTROL) & ~(0x3fu | 0x3f00u | 0xf0000000u);
+	v |= (uint32_t)(ffs(CP_RING_BYTES / 4) - 2);		/* QUEUE_SIZE */
+	v |= (uint32_t)(ffs(PAGE_SIZE / 4) - 2) << 8;	/* RPTR_BLOCK_SIZE */
+	v |= 0x10000000 | 0x40000000 | 0x80000000;	/* UNORD, PRIV, KMD */
+	gc_w(sc, CP_HQD_PQ_CONTROL, v);
+	gc_w(sc, CP_HQD_PQ_RPTR_REPORT_ADDR,
+	    (uint32_t)(CP_DATA_GART + CP_RPTR_WB) & 0xfffffffc);
+	gc_w(sc, CP_HQD_PQ_RPTR_REPORT_ADDR_HI, 0);
+	gc_w(sc, CP_HQD_PQ_WPTR_POLL_ADDR,
+	    (uint32_t)(CP_DATA_GART + CP_WPTR_POLL) & 0xfffffffc);
+	gc_w(sc, CP_HQD_PQ_WPTR_POLL_ADDR_HI, 0);
+	gc_w(sc, CP_HQD_PQ_WPTR_LO, 0);
+	gc_w(sc, CP_HQD_PQ_WPTR_HI, 0);
+	gc_w(sc, CP_HQD_VMID, 0);
+	gc_w(sc, CP_HQD_PERSISTENT_STATE, (gc_r(sc, CP_HQD_PERSISTENT_STATE) &
+	    ~0x3ff00u) | (0x53u << 8));
+	gc_w(sc, CP_HQD_ACTIVE, 1);
+	grbm_select(sc, 0, 0, 0);
+
+	/* gfx_v10_0_cp_compute_enable(true). */
+	gc_w(sc, CP_MEC_CNTL, 0);
+	sc->cp_on = true;
+	DELAY(1000);
+	mec_report(sc, "MEC un-halted, queue active");
+
+	/* Submit: write pointer (dwords) to the poll address, then poll on. */
+	data[CP_WPTR_POLL / 4] = w;
+	wmb();
+	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE);
+	gc_w(sc, CP_HQD_PQ_WPTR_LO, w);
+	grbm_select(sc, 0, 0, 0);
+	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, gc_r(sc, CP_PQ_WPTR_POLL_CNTL) |
+	    CP_PQ_WPTR_POLL_EN);
+	for (i = 0; i < 1000; i++) {
+		if (data[2] != 0xffffffff)
+			break;
+		pause("rdna2cp", MAX(1, hz / 1000));
+	}
+	mec_report(sc, "after submit");
+	device_printf(sc->dev, "mec: WRITE_DATA results: %#x %#x %#x (want "
+	    "0xcafe0042 0x600d0003 0x600d0004); rptr report %#x (want %#x)\n",
+	    data[0], data[1], data[2], data[CP_RPTR_WB / 4], w);
+	rdna2_gmc_report(sc, "after the CP test");
+	sc->ih_last_page = 0;
+	n = rdna2_ih_drain(sc, "after the CP test");
+	st = rdna2_gfxhub_fault(sc, &page);
+	if (!fault)	/* control: every write lands, nothing faults */
+		return (data[0] == 0xcafe0042 && data[1] == 0x600d0003 &&
+		    data[2] == 0x600d0004 && st == 0 && n == 0 ? 0 : EIO);
+	/*
+	 * The fault: the write before it lands; GCVM records a write fault for
+	 * VMID 0 at the hole's page and IH carries it from UTCL2 (client
+	 * 0x1b). With retry off the queue drops what follows (amdgpu then
+	 * resets it), so the later writes are not checked here.
+	 */
+	device_printf(sc->dev, "mec: fault check: GCVM %s at %#jx vmid %u; IH "
+	    "%d entries, last client %#x vmid %u page %#jx (want %#jx)\n",
+	    ((st >> 18) & 1) ? "write" : "read", (uintmax_t)page,
+	    (st >> 20) & 0xf, n, sc->ih_last_client, sc->ih_last_vmid,
+	    (uintmax_t)sc->ih_last_page, (uintmax_t)CP_HOLE_GART);
+	return (data[0] == 0xcafe0042 && st != 0 && ((st >> 18) & 1) &&
+	    ((st >> 20) & 0xf) == 0 && page == CP_HOLE_GART && n >= 1 &&
+	    sc->ih_last_client == 0x1b && sc->ih_last_vmid == 0 &&
+	    sc->ih_last_page == CP_HOLE_GART ? 0 : EIO);
+}
+
+/* Halt the MEC (before the hubs go and bus mastering stops). */
+void
+rdna2_cp_stop(struct rdna2_softc *sc)
+{
+	int i;
+
+	if (!sc->cp_on)
+		return;
+	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, gc_r(sc, CP_PQ_WPTR_POLL_CNTL) &
+	    ~CP_PQ_WPTR_POLL_EN);
+	grbm_select(sc, MEC_ME, MEC_PIPE, MEC_QUEUE);
+	if (gc_r(sc, CP_HQD_ACTIVE) & 1) {
+		gc_w(sc, CP_HQD_DEQUEUE_REQUEST, 1);
+		for (i = 0; i < 100000 && (gc_r(sc, CP_HQD_ACTIVE) & 1); i++)
+			DELAY(1);
+		gc_w(sc, CP_HQD_DEQUEUE_REQUEST, 0);
+	}
+	grbm_select(sc, 0, 0, 0);
+	gc_w(sc, CP_MEC_CNTL, CP_MEC_HALTS);
+	sc->cp_on = false;
+}
+
+/* After bus mastering is off. */
+void
+rdna2_cp_free(struct rdna2_softc *sc)
+{
+	u_int i;
+
+	for (i = 0; i < nitems(sc->cp_page); i++) {
+		if (sc->cp_page[i] != NULL)
+			contigfree(sc->cp_page[i], PAGE_SIZE, M_DEVBUF);
+		sc->cp_page[i] = NULL;
+	}
+}

@@ -223,5 +223,44 @@ and the detach reset returned it to 0. The PSP takes a fresh ring and TMR
 after each reset.
 Log: [mode2-reset.txt](../igpu-runs/igpu-20261220T184616Z/mode2-reset.txt).
 
-Next: stage 2, GMC (GART for VMID 0 in the carve-out, the GC hub) and IH,
-then un-halting the MEC for a first compute queue.
+### Stage 3: GART, IH, and a fault reported with its VA and VMID (2026-12-20)
+
+`kenv hw.atrium_rdna2.gmc=1` (after PSP level 4) runs `rdna2/rdna2_gmc.c`;
+`gmc=2` adds the CP check in `rdna2/rdna2_cp.c`.
+
+- **Hubs** (`gfxhub_v2_1.c`, `mmhub_v2_3.c`; MMHUB 2.4 takes the 2.3
+  path as in amdgpu): one row per hub with its offsets, segment (GC 0,
+  MMHUB 1) and strides (GC contexts 2 apart, engines 1/2; MMHUB contexts
+  and engines interleaved, 8 apart). System aperture = the carve-out, AGP
+  off, a 512 MiB GART at MC 0 with a depth-0 table at carve-out +80 MiB,
+  addressed by PA (`FB_OFFSET`) as `gmc_v10_0_get_vm_pde` does. On the
+  iGPU both hubs read back `CONTEXT0_CNTL` `0x7ffe01` and PT base
+  `0xfe5000001`, and engine 17 acks the flush on both.
+- **IH** (`navi10_ih.c`, `nbio_v7_2_ih_control`): ring 0 in system memory
+  by bus address (MC_SPACE 1, snooped), 64 KiB, wptr writeback; bus
+  mastering on while it is up. Entries are polled (`rdna2_ih_drain`); no
+  interrupt handler yet.
+- **The legacy gfx ring does not run**: programmed as
+  `gfx_v10_0_cp_gfx_resume` does, the PFP firmware (PSP-loaded) idles at
+  its loop and never takes a `CP_RB0_WPTR` write (reads back 0). amdgpu
+  runs gfx on 10.3 through KIQ-mapped async rings anyway, so this module
+  does not use CP_RB0. Until `GRBM_CNTL.READ_TIMEOUT` was set (as
+  `gfx_v10_0_constants_init` does) the PFP also sat on a register read.
+- **MEC compute queue** (`gfx_v10_0_kiq_setting`, `_compute_mqd_init`,
+  `_kiq_init_register`, `_cp_compute_enable`): MEC1 pipe 0 queue 0, ring,
+  EOP and MQD in GART pages, no doorbell, the MEC polling the write
+  pointer from memory (`CP_PQ_WPTR_POLL_CNTL.EN`). Control run
+  (`cp_fault=0`): three `WRITE_DATA` to a mapped GART page all land, rptr
+  report matches, no fault, no IH entry. Fault run: the first write lands;
+  the write to the unmapped GART address `0x1000_0040` makes GCVM record a
+  **write fault, VMID 0, page `0x1000_0000`** (status `0x40b5c`, client 5),
+  and IH ring 0 carries **client `0x1b` (UTCL2), VMID 0, page
+  `0x1000_0000`**. With retry off the queue then drops what follows (amdgpu
+  resets the queue at that point). Control and fault alternated twice in
+  one guest, each followed by a mode-2 reset: all four passed.
+  Log: [gmc-ih-fault.txt](../igpu-runs/igpu-20261220T190230Z/gmc-ih-fault.txt).
+
+Stage 3's "done when" holds for VMID 0. Per-process VMIDs (contexts 1-15
+with four-level tables) come with stage 5. Next is stage 4: interrupt-driven
+fences (RELEASE_MEM to the IH, an MSI handler) and the first dispatch of a
+hand-assembled gfx1036 shader on this queue.

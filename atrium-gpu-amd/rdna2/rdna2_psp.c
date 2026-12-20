@@ -106,8 +106,8 @@ psp_wait(struct rdna2_softc *sc, uint32_t dw, uint32_t mask, uint32_t want)
 	return (ETIMEDOUT);
 }
 
-static void
-psp_hdp_flush(struct rdna2_softc *sc)
+void
+rdna2_hdp_flush(struct rdna2_softc *sc)
 {
 	bus_size_t b = (bus_size_t)sc->ip.nbif.base[2];
 
@@ -141,7 +141,7 @@ psp_ring_create(struct rdna2_softc *sc)
 		return (err);
 	}
 	bus_set_region_4(sc->vram, PSP_RING_OFF, 0, PSP_RING_SIZE / 4);
-	psp_hdp_flush(sc);
+	rdna2_hdp_flush(sc);
 	rdna2_wreg(sc, psp_reg(sc, PSP_C2PMSG_69), (uint32_t)ring_mc);
 	rdna2_wreg(sc, psp_reg(sc, PSP_C2PMSG_70), (uint32_t)(ring_mc >> 32));
 	rdna2_wreg(sc, psp_reg(sc, PSP_C2PMSG_71), PSP_RING_SIZE);
@@ -195,7 +195,7 @@ psp_cmd(struct rdna2_softc *sc, uint32_t cmd_id, const uint32_t *args,
 	slot = (wptr % (PSP_RING_SIZE / 4)) / (RB_FRAME_LEN / 4);
 	bus_write_region_1(sc->vram, PSP_RING_OFF + slot * RB_FRAME_LEN,
 	    frame, sizeof(frame));
-	psp_hdp_flush(sc);
+	rdna2_hdp_flush(sc);
 	rdna2_wreg(sc, psp_reg(sc, PSP_C2PMSG_67),
 	    (wptr + RB_FRAME_LEN / 4) % (PSP_RING_SIZE / 4));
 
@@ -242,7 +242,7 @@ psp_load_toc(struct rdna2_softc *sc)
 	bus_write_region_1(sc->vram, PSP_BUF_OFF,
 	    (const uint8_t *)fw->data + off, size);
 	firmware_put(fw, FIRMWARE_UNLOAD);
-	psp_hdp_flush(sc);
+	rdna2_hdp_flush(sc);
 
 	args[0] = (uint32_t)mc;
 	args[1] = (uint32_t)(mc >> 32);
@@ -372,7 +372,7 @@ psp_load_gfx10(struct rdna2_softc *sc)
 			bus_write_region_1(sc->vram, PSP_BUF_OFF,
 			    (const uint8_t *)fw->data + img[i].offset,
 			    img[i].size);
-			psp_hdp_flush(sc);
+			rdna2_hdp_flush(sc);
 			err = psp_load_ip_fw(sc, img[i].fw_type, img[i].size,
 			    &status);
 			device_printf(sc->dev, "psp: LOAD_IP_FW %s type %u, %u "
