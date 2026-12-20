@@ -69,6 +69,7 @@ struct atrium_gpu_cap_record {
 #define ATRIUM_GPU_ISA_AMD_RDNA4	1
 #define ATRIUM_GPU_ISA_AMD_RDNA3	2
 #define ATRIUM_GPU_ISA_INTEL_XE2	3
+#define ATRIUM_GPU_ISA_AMD_RDNA2	4	/* gfx1036: revision 0x1036 */
 struct atrium_gpu_isa_info {
 	uint32_t	family;
 	uint32_t	revision;

@@ -8,6 +8,10 @@
  */
 #![no_std]
 
+/// The client node's front-end (stage 5c).
+#[path = "fe/mod.rs"]
+pub mod fe;
+
 #[allow(dead_code)]
 #[path = "../rs/discovery.rs"]
 pub mod discovery;

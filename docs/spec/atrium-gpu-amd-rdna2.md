@@ -66,7 +66,10 @@ Graphics (gfx10.3 NGG) and Vulkan come after stage 8 and get their own plan.
 - Whether the guest's view of the platform PSP needs anything from the host
   beyond the passed-through function (APU PSP is shared with the CPU).
 - Which parts of the RDNA4 module's BO/VM layer are generation-neutral enough
-  to share as leaf code under design §3.3's rule.
+  to share as leaf code under design §3.3's rule. For now the RDNA2 front-end
+  (`rdna2/fe/`) copies the syncobj and the submit checks (stage 5c); a
+  shared crate would mean refactoring RDNA4 while it cannot be tested on
+  silicon (the R9700 drives the host's display).
 
 ## 5. As built
 
@@ -317,7 +320,7 @@ can run against it. Steps:
 - **5b, queues** (done, below): one MEC HQD per client queue (the MEC1 pipes have 8
   queues each), and a per-queue reset for a queue whose wave faulted or
   hung, so a fault no longer needs the whole-GPU mode-2 reset.
-- **5c, the client node:** `/dev/atrium-gpu*`, BOs in system memory,
+- **5c, the client node** (done, below): `/dev/atrium-gpu*`, BOs in system memory,
   VM_CREATE/VM_BIND, QUEUE_CREATE/QUEUE_SUBMIT, and timeline syncobjs. The
   target is `si_client_test`'s compute cases (1-8).
 
@@ -384,3 +387,68 @@ and A runs again: both fences land, both VMs' 64 threads are right, and
 nothing faults. There is no whole-GPU reset until detach. In one guest the
 sequence ran 6, 6, 5-fault, 6, 4, 4-fault, and all six runs passed.
 Log: [queues.txt](../igpu-runs/igpu-20261220T193857Z/queues.txt).
+
+### Stage 5c: the client node (2026-12-20)
+
+With `kenv hw.atrium_rdna2.client=1` (and `psp=4`, `gmc=1`) attach makes
+`/dev/atrium-gpuN` (the first free N, root 0600) speaking the RDNA4
+module's ABI, `atrium_gpu_amd_abi.h`, for what a kernel-mode compute
+queue can serve. The front-end is Rust, `rdna2/fe/`, a copy rather than a
+crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
+
+- **VMs** (`fe/vm.rs`): a VM fd is a VMID with its tables (5a) and a
+  GPU-VA arena over `[4 GiB, 68 GiB)`. **BOs** are system pages, one
+  `contigmalloc` page each, up to 64 MiB; VRAM is refused (`EOPNOTSUPP`).
+  `VM_BIND2` honours `READONLY` and `EXEC` (W^X: `EXEC` only with
+  `READONLY`); a binding holds a reference on its VM. `BO_WRITE`/`BO_READ`
+  copy page by page.
+- **Freeing respects the GPU.** Unbinding (or the BO's last close) clears
+  the PTEs and flushes the VMID. If the VM still has submissions not
+  retired or failed, the pages go on the VM's deferred list, freed when it
+  has none, or with the VM, which outlives every queue and binding.
+- **Queues** (`fe/queue.rs`): `QUEUE_CREATE` on a VM fd takes a free MEC1
+  slot (5b; slot k is pipe k mod 4, queue k / 4) and gives a queue fd.
+  Compute family, priority 0, kernel mode only (`USER_MODE` is
+  `EOPNOTSUPP`: no MES). `QUEUE_SUBMIT` runs one IB under the VM's VMID,
+  then a fence, with up to 16 out-syncobj points; in-dependencies are
+  waited for in the ioctl. Up to 32 submissions are pending per queue;
+  each pending entry holds file references on its syncobjs.
+- **Completion and loss**: the EOP interrupt, and a 100 ms tick that also
+  drains IH, queue one task that retires landed fences in order and
+  signals their syncobjs. The same pass loses a queue that has work when
+  IH reports a UTCL2 fault for its VMID, or whose oldest work is older
+  than 4 s: the queue is reset alone (5b), its work fails with `EIO`, and
+  it refuses more. Closing a queue stops it; what landed is signalled, the
+  rest is cancelled (`ECANCELED`).
+- **Syncobjs** (`fe/syncobj.rs`): RDNA4's timeline syncobj (blocking wait
+  and kqueue) without its MES spin and display watcher.
+- `QUERY_CAPS` reports ABI 2.3, a system heap, one compute family, bind
+  features read-only, exec and unbind, and `CAP_ISA` family
+  `ATRIUM_GPU_ISA_AMD_RDNA2` (4, new in `gpu_abi_v2.h`), revision
+  `0x1036`. The control node's calls answer `EPERM`, doorbells and BO
+  mmap/share `EOPNOTSUPP`.
+- Detach is refused while any VM, BO page set, queue or syncobj is open.
+
+`si_client_test` reads `CAP_ISA` at start. On RDNA2 it uses a gfx1036
+`write_42` (`tests/si_w42_gfx1036.h`, hand-assembled, checked with
+`llvm-mc-19 -mcpu=gfx1036`: an `ACQUIRE_MEM` then stage 4's dispatch) and
+runs tests 1-8; 9 onward need MES, VRAM or gfx12 shaders.
+
+**A queue after a reset one never completed.** The first run passed 24 of
+27: the fault and hang tests lost only their queue, but the new queue the
+test then made in the same slot ran its work (64 of 64 right) and its
+fence never landed. The HQD keeps its EOP read and write pointers across
+a dequeue; after the reset an EOP event of the killed dispatch was still
+counted, so the new queue's event waited behind it forever. Linux loads a
+queue from a fresh MQD (zero pointers) and then sets
+`CP_HQD_EOP_RPTR.INIT_FETCHER` before `HQD_ACTIVE`
+(`kgd_gfx_v10_hqd_load`). `hq_program` now clears the EOP and IB pointers
+and sets `INIT_FETCHER`. Clearing without `INIT_FETCHER` broke every
+reused slot instead, which is how the bit was found.
+
+On the iGPU `si_client_test` passed 27 of 27 in four runs in one guest,
+each followed by a clean detach, and the stage 5a and 5b checks still
+pass after. Stage 5's done-criterion is met for the compute cases.
+Known gap: a freed queue's GART window keeps pointing at its freed pages
+until the slot is used again (only the stopped HQD could reach them).
+Log: [client-1-8.txt](../igpu-runs/igpu-20261220T195914Z/client-1-8.txt).

@@ -581,7 +581,7 @@ rdna2_ih_drain(struct rdna2_softc *sc, const char *when)
 {
 	const uint32_t *ring = sc->ih_ring;
 	bus_size_t b;
-	uint32_t wptr, reg_wptr, *wb, client, src;
+	uint32_t wptr, reg_wptr, *wb, client, src, faults = 0;
 	int n = 0;
 
 	if (!sc->ih_on || !ih_base(sc, &b))
@@ -590,8 +590,10 @@ rdna2_ih_drain(struct rdna2_softc *sc, const char *when)
 	wb = (uint32_t *)((char *)sc->ih_ring + RDNA2_IH_SIZE);
 	reg_wptr = rdna2_rreg(sc, b + IH_RB_WPTR * 4);
 	wptr = atomic_load_acq_32(wb);
-	device_printf(sc->dev, "ih: %s: wptr writeback %#x, IH_RB_WPTR %#x, "
-	    "rptr %#x\n", when, wptr, reg_wptr, sc->ih_rptr);
+	/* `when` NULL: quiet, except for faults (the client node's path). */
+	if (when != NULL)
+		device_printf(sc->dev, "ih: %s: wptr writeback %#x, IH_RB_WPTR "
+		    "%#x, rptr %#x\n", when, wptr, reg_wptr, sc->ih_rptr);
 	if ((wptr & 1) != 0 || (reg_wptr & 1) != 0)
 		device_printf(sc->dev, "ih: ring overflowed\n");
 	wptr &= IH_WPTR_OFFSET_MASK;
@@ -600,26 +602,31 @@ rdna2_ih_drain(struct rdna2_softc *sc, const char *when)
 		uint64_t page = ((uint64_t)e[4] << 12) |
 		    ((uint64_t)(e[5] & 0xf) << 44);
 
-		device_printf(sc->dev, "ih:  entry %d: client %#x src %#x "
-		    "ring %u vmid %u pasid %#x; data %#x %#x %#x %#x (page "
-		    "%#jx)\n", n, e[0] & 0xff, (e[0] >> 8) & 0xff,
-		    (e[0] >> 16) & 0xff, (e[0] >> 24) & 0xf, e[3] & 0xffff,
-		    e[4], e[5], e[6], e[7], (uintmax_t)page);
-		sc->ih_entries++;
 		client = e[0] & 0xff;
 		src = (e[0] >> 8) & 0xff;
+		if (when != NULL || client == 0x1b)
+			device_printf(sc->dev, "ih:  entry %d: client %#x src "
+			    "%#x ring %u vmid %u pasid %#x; data %#x %#x %#x "
+			    "%#x (page %#jx)\n", n, client, src,
+			    (e[0] >> 16) & 0xff, (e[0] >> 24) & 0xf,
+			    e[3] & 0xffff, e[4], e[5], e[6], e[7],
+			    (uintmax_t)page);
+		sc->ih_entries++;
 		if (client == 0x14 && src == 0xb5)
 			sc->ih_eops++;	/* GRBM_CP, CP_EOP_INTERRUPT */
 		if (client == 0x1b) {	/* UTCL2: a GPUVM page fault */
 			sc->ih_faults++;
 			sc->ih_fault_vmid = (e[0] >> 24) & 0xf;
 			sc->ih_fault_page = page;
+			faults |= 1u << sc->ih_fault_vmid;
 		}
 		sc->ih_rptr = (sc->ih_rptr + IH_ENTRY) % RDNA2_IH_SIZE;
 		n++;
 	}
 	rdna2_wreg(sc, b + IH_RB_RPTR * 4, sc->ih_rptr);
 	mtx_unlock(&sc->ih_mtx);
+	if (n != 0)
+		rdna2_fe_kick(sc, faults);
 	return (n);
 }
 
@@ -630,7 +637,7 @@ rdna2_intr(void *arg)
 	struct rdna2_softc *sc = arg;
 
 	atomic_add_int(&sc->ih_irqs, 1);
-	(void)rdna2_ih_drain(sc, "msi");
+	(void)rdna2_ih_drain(sc, sc->fe_on ? NULL : "msi");
 	wakeup(__DEVOLATILE(void *, &sc->ih_irqs));
 }
 

@@ -144,6 +144,23 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 	gc_w(sc, CP_HQD_EOP_BASE_ADDR_HI, (uint32_t)(eop >> 40));
 	gc_w(sc, CP_HQD_EOP_CONTROL, (gc_r(sc, CP_HQD_EOP_CONTROL) & ~0x3fu) |
 	    (uint32_t)(ffs(GFX10_MEC_HPD_SIZE / 4) - 2));
+	/*
+	 * The HQD keeps its EOP and IB pointers across a dequeue. A MAP_QUEUES
+	 * (or KFD's hqd_load) loads them from a fresh MQD, as zero; programmed
+	 * directly they must be cleared too, or a queue after a reset one
+	 * starts with the old EOP read pointer, and its fences never land.
+	 * The EOP fetcher then starts again from them (INIT_FETCHER, just
+	 * before ACTIVE, as kgd_gfx_v10_hqd_load does); without that the
+	 * cleared pointers and the fetcher disagree and no fence lands.
+	 */
+	gc_w(sc, CP_HQD_EOP_RPTR, 0);
+	gc_w(sc, CP_HQD_EOP_WPTR, 0);
+	gc_w(sc, CP_HQD_EOP_EVENTS, 0);
+	gc_w(sc, CP_HQD_EOP_WPTR_MEM, 0);
+	gc_w(sc, CP_HQD_IB_BASE_ADDR, 0);
+	gc_w(sc, CP_HQD_IB_BASE_ADDR_HI, 0);
+	gc_w(sc, CP_HQD_IB_RPTR, 0);
+	gc_w(sc, CP_HQD_IB_CONTROL, 0);
 	gc_w(sc, CP_MQD_BASE_ADDR, (uint32_t)mqd & 0xfffffffc);
 	gc_w(sc, CP_MQD_BASE_ADDR_HI, (uint32_t)(mqd >> 32));
 	gc_w(sc, CP_MQD_CONTROL, gc_r(sc, CP_MQD_CONTROL) & ~0xfu);
@@ -165,6 +182,7 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 	gc_w(sc, CP_HQD_VMID, 0);
 	gc_w(sc, CP_HQD_PERSISTENT_STATE, (gc_r(sc, CP_HQD_PERSISTENT_STATE) &
 	    ~0x3ff00u) | (0x53u << 8));
+	gc_w(sc, CP_HQD_EOP_RPTR, EOP_RPTR_INIT_FETCHER);
 	gc_w(sc, CP_HQD_ACTIVE, 1);
 	v = gc_r(sc, CP_HQD_ACTIVE);
 	grbm_select(sc, 0, 0, 0, 0);
@@ -359,4 +377,36 @@ uint32_t
 rdna2_hq_rptr(struct rdna2_hq *q)
 {
 	return (hq_wb(q)[WB_RPTR / 4]);
+}
+
+/* The queue's HQD and writeback state, for a queue that is lost or stuck. */
+void
+rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
+{
+	static const struct { const char *n; uint32_t r; } regs[] = {
+		{ "ACTIVE", CP_HQD_ACTIVE }, { "PQ_RPTR", CP_HQD_PQ_RPTR },
+		{ "PQ_WPTR", CP_HQD_PQ_WPTR_LO }, { "IB_RPTR", CP_HQD_IB_RPTR },
+		{ "IB_CONTROL", CP_HQD_IB_CONTROL },
+		{ "HQ_STATUS0", CP_HQD_HQ_STATUS0 },
+		{ "EOP_RPTR", CP_HQD_EOP_RPTR }, { "EOP_WPTR", CP_HQD_EOP_WPTR },
+		{ "EOP_EVENTS", CP_HQD_EOP_EVENTS }, { "ERROR", CP_HQD_ERROR },
+		{ "DEQUEUE_STATUS", CP_HQD_DEQUEUE_STATUS },
+	};
+	volatile uint32_t *wb = hq_wb(q);
+	uint32_t v[nitems(regs)];
+	u_int i;
+
+	if (!q->live)
+		return;
+	mtx_lock(&sc->hq_mtx);
+	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
+	for (i = 0; i < nitems(regs); i++)
+		v[i] = gc_r(sc, regs[i].r);
+	grbm_select(sc, 0, 0, 0, 0);
+	mtx_unlock(&sc->hq_mtx);
+	device_printf(sc->dev, "hq: pipe %u queue %u %s: wptr %u, rptr report "
+	    "%u, fence %u of %u, resets %u\n", q->pipe, q->queue, why, q->wptr,
+	    wb[WB_RPTR / 4], wb[WB_FENCE / 4], q->seq, q->resets);
+	for (i = 0; i < nitems(regs); i++)
+		device_printf(sc->dev, "hq:   CP_HQD_%s %#x\n", regs[i].n, v[i]);
 }

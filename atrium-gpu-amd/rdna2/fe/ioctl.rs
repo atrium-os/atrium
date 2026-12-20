@@ -1,0 +1,285 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * fe/ioctl.rs — the RDNA2 client node's d_open and d_ioctl: the device-wide
+ * calls (make a VM, BO or syncobj; bind; copy; caps). Queue calls are on VM
+ * and queue fds (fe/queue.rs). What the node does not serve answers
+ * EOPNOTSUPP if the ABI has it, ENOTTY otherwise; the control node's calls
+ * (reset, scheduling, quotas, minted clients) are refused with EPERM, as on
+ * RDNA4's client node.
+ */
+
+use super::syncobj::{self, SyncObj};
+use super::vm::{self, BoFile, Vm};
+use super::{Dev, sys};
+use core::ffi::{c_int, CStr};
+use kpi::bindings::{caddr_t, cdev, thread, u_long};
+use kpi::file::FileRef;
+use kpi::kobj::AsCType;
+use kpi::prelude::*;
+use kpi::usercopy::{AsBytes, FromBytes, IoctlData, UserSlice};
+
+/// The ioctl argument structs: plain integers with no padding, so any bytes are a valid
+/// value and a copy back out leaks nothing. The sizes are the ABI's, checked at build time.
+macro_rules! abi_structs {
+    ($($t:ident = $size:expr;)*) => {
+        $(
+            const _: () = assert!(core::mem::size_of::<sys::$t>() == $size);
+            // SAFETY: integer fields only, and the size assert above shows no padding.
+            unsafe impl FromBytes for sys::$t {}
+            unsafe impl AsBytes for sys::$t {}
+        )*
+    };
+}
+abi_structs! {
+    atrium_gpu_bo_alloc = 16;
+    atrium_gpu_bo_xfer = 32;
+    atrium_gpu_irqs = 16;
+    atrium_gpu_syncobj_create = 8;
+    atrium_gpu_syncobj_op = 16;
+    atrium_gpu_syncobj_wait = 16;
+    atrium_gpu_vm_create = 8;
+    atrium_gpu_vm_bind = 16;
+    atrium_gpu_vm_bind2 = 24;
+    atrium_gpu_vm_unbind = 16;
+    atrium_gpu_caps_query = 16;
+    atrium_gpu_queue_create = 24;
+    atrium_gpu_queue_submit = 64;
+    atrium_gpu_syncobj_point = 16;
+}
+
+/// Read the argument, run `f` on it, write it back (for IOC_OUT commands the kernel then
+/// copies it out). `f` returns an errno so a raw ERESTART can pass through.
+pub(crate) fn with_arg<T: FromBytes + AsBytes>(data: &mut IoctlData<'_>, f: impl FnOnce(&mut T) -> c_int) -> c_int {
+    let mut a = match data.read::<T>() {
+        Ok(a) => a,
+        Err(e) => return e.as_c_type(),
+    };
+    let e = f(&mut a);
+    if e == 0 {
+        if let Err(e) = data.write(&a) {
+            return e.as_c_type();
+        }
+    }
+    e
+}
+
+fn errno(r: Result<()>) -> c_int {
+    match r {
+        Ok(()) => 0,
+        Err(e) => e.as_c_type(),
+    }
+}
+
+/// An fd field from the ABI: u32 on the wire, an int to the kernel (a huge value is just a
+/// descriptor that is not open).
+fn fd(v: u32) -> c_int {
+    v as c_int
+}
+
+fn new_fd(r: Result<c_int>, out: &mut u32) -> c_int {
+    match r {
+        Ok(f) => {
+            *out = f as u32;
+            0
+        }
+        Err(e) => e.as_c_type(),
+    }
+}
+
+/// # Safety
+/// Called by the kernel only (the cdevsw's d_open).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rdna2_rs_open(_dev: *mut cdev, _oflags: c_int, _devtype: c_int, _td: *mut thread) -> c_int {
+    // Nothing per open: every object is an fd of its own.
+    0
+}
+
+/// # Safety
+/// Called by the kernel only (the cdevsw's d_ioctl), with the argument copied in.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rdna2_rs_ioctl(
+    cdev: *mut cdev,
+    cmd: u_long,
+    data: caddr_t,
+    _fflag: c_int,
+    _td: *mut thread,
+) -> c_int {
+    // SAFETY: a cdev this module made (si_drv1 is the softc).
+    let dev = Dev(unsafe { sys::rdna2_fe_cdev_softc(cdev) });
+    // SAFETY: the kernel's argument buffer for this command.
+    let mut d = unsafe { IoctlData::from_raw(cmd, data) };
+    match cmd {
+        sys::RDNA2_RS_IOC_VM_CREATE => with_arg(&mut d, |a: &mut sys::atrium_gpu_vm_create| {
+            if a.pad != 0 {
+                return EINVAL.as_c_type();
+            }
+            new_fd(vm::create_fd(dev), &mut a.out_fd)
+        }),
+        sys::RDNA2_RS_IOC_BO_ALLOC => with_arg(&mut d, |a: &mut sys::atrium_gpu_bo_alloc| {
+            new_fd(vm::bo_create_fd(dev, a.size, a.flags), &mut a.bo_fd)
+        }),
+        sys::RDNA2_RS_IOC_VM_BIND => with_arg(&mut d, |a: &mut sys::atrium_gpu_vm_bind| {
+            errno(bind(dev, a.vm_fd, a.bo_fd, a.va, 0).map(|va| a.va = va))
+        }),
+        sys::RDNA2_RS_IOC_VM_BIND2 => with_arg(&mut d, |a: &mut sys::atrium_gpu_vm_bind2| {
+            if a.pad != 0 {
+                return EINVAL.as_c_type();
+            }
+            errno(bind(dev, a.vm_fd, a.bo_fd, a.va, a.flags).map(|va| a.va = va))
+        }),
+        sys::RDNA2_RS_IOC_VM_UNBIND => with_arg(&mut d, |a: &mut sys::atrium_gpu_vm_unbind| {
+            if a.flags != 0 || a.pad != 0 {
+                return EINVAL.as_c_type();
+            }
+            errno(unbind(a.vm_fd, a.bo_fd))
+        }),
+        sys::RDNA2_RS_IOC_BO_WRITE => with_arg(&mut d, |a: &mut sys::atrium_gpu_bo_xfer| errno(xfer(dev, a, true))),
+        sys::RDNA2_RS_IOC_BO_READ => with_arg(&mut d, |a: &mut sys::atrium_gpu_bo_xfer| errno(xfer(dev, a, false))),
+        sys::RDNA2_RS_IOC_SYNCOBJ_CREATE => with_arg(&mut d, |a: &mut sys::atrium_gpu_syncobj_create| {
+            new_fd(syncobj::create_fd(dev), &mut a.out_fd)
+        }),
+        sys::RDNA2_RS_IOC_SYNCOBJ_SIGNAL => with_arg(&mut d, |a: &mut sys::atrium_gpu_syncobj_op| {
+            errno(syncobj_get(dev, a.syncobj_fd).map(|so| so.signal(a.value)))
+        }),
+        sys::RDNA2_RS_IOC_SYNCOBJ_QUERY => with_arg(&mut d, |a: &mut sys::atrium_gpu_syncobj_op| {
+            errno(syncobj_get(dev, a.syncobj_fd).map(|so| a.value = so.value()))
+        }),
+        sys::RDNA2_RS_IOC_SYNCOBJ_WAIT => with_arg(&mut d, |a: &mut sys::atrium_gpu_syncobj_wait| {
+            match syncobj_get(dev, a.syncobj_fd) {
+                Ok(so) => so.wait(a.value, a.timeout_ms),
+                Err(e) => e.as_c_type(),
+            }
+        }),
+        sys::RDNA2_RS_IOC_GET_IRQS => with_arg(&mut d, |a: &mut sys::atrium_gpu_irqs| {
+            let mut msi: c_int = 0;
+            // SAFETY: plain read of the softc's counters.
+            a.count = unsafe { sys::rdna2_fe_irqs(dev.raw(), &mut msi) };
+            a.msix_enabled = (msi != 0) as u32;
+            a.pad = 0;
+            0
+        }),
+        sys::RDNA2_RS_IOC_QUERY_CAPS => with_arg(&mut d, |a: &mut sys::atrium_gpu_caps_query| errno(query_caps(a))),
+        // Queues are made on a VM fd and fed on their own fd.
+        sys::RDNA2_RS_IOC_QUEUE_CREATE | sys::RDNA2_RS_IOC_QUEUE_SUBMIT => ENOTTY.as_c_type(),
+        // The control node's (RDNA4's /dev/atrium-gpuNctl); this module has none yet.
+        sys::RDNA2_RS_IOC_GPU_RESET
+        | sys::RDNA2_RS_IOC_SCHED
+        | sys::RDNA2_RS_IOC_SCHED_V2
+        | sys::RDNA2_RS_IOC_POWERGATE
+        | sys::RDNA2_RS_IOC_CLIENT_OPEN
+        | sys::RDNA2_RS_IOC_SET_QUOTA
+        | sys::RDNA2_RS_IOC_QUERY_USAGE
+        | sys::RDNA2_RS_IOC_RESP_LEASE
+        | sys::RDNA2_RS_IOC_VRAM_EVICT => EPERM.as_c_type(),
+        // In the ABI, not served here (no doorbells or CPU mappings yet).
+        sys::RDNA2_RS_IOC_QUEUE_MAP
+        | sys::RDNA2_RS_IOC_QUEUE_MAP2
+        | sys::RDNA2_RS_IOC_BO_MMAP_INFO
+        | sys::RDNA2_RS_IOC_BO_QUERY
+        | sys::RDNA2_RS_IOC_BO_SEAL
+        | sys::RDNA2_RS_IOC_BO_EXPORT_SHARE
+        | sys::RDNA2_RS_IOC_BO_IMPORT_SHARE => EOPNOTSUPP.as_c_type(),
+        _ => ENOTTY.as_c_type(),
+    }
+}
+
+fn syncobj_get(dev: Dev, f: u32) -> Result<FileRef<SyncObj>> {
+    let so = FileRef::<SyncObj>::get(fd(f))?;
+    if so.dev().raw() != dev.raw() {
+        return Err(EXDEV);
+    }
+    Ok(so)
+}
+
+fn bind(dev: Dev, vm_fd: u32, bo_fd: u32, va: u64, flags: u32) -> Result<u64> {
+    let vm = FileRef::<Vm>::get(fd(vm_fd))?;
+    let bo = FileRef::<BoFile>::get(fd(bo_fd))?;
+    if bo.dev().raw() != dev.raw() || vm.dev().raw() != dev.raw() {
+        return Err(EXDEV);
+    }
+    bo.bind(vm, va, flags)
+}
+
+fn unbind(vm_fd: u32, bo_fd: u32) -> Result<()> {
+    let vm = FileRef::<Vm>::get(fd(vm_fd))?;
+    let bo = FileRef::<BoFile>::get(fd(bo_fd))?;
+    bo.unbind(&vm)
+}
+
+fn xfer(dev: Dev, a: &sys::atrium_gpu_bo_xfer, write: bool) -> Result<()> {
+    if a.pad != 0 {
+        return Err(EINVAL);
+    }
+    let bo = FileRef::<BoFile>::get(fd(a.bo_fd))?;
+    if bo.dev().raw() != dev.raw() {
+        return Err(EXDEV);
+    }
+    bo.xfer(a.offset, a.user_ptr, a.len, write)
+}
+
+/// A TLV writer over a fixed buffer: every record is bounds-checked (as RDNA4's).
+struct Caps {
+    buf: [u8; 256],
+    off: usize,
+}
+
+impl Caps {
+    fn put(&mut self, id: u32, data: &[u8]) -> Result<()> {
+        let size = u32::try_from(data.len()).map_err(|_| EINVAL)?;
+        let end = self.off + 8 + data.len();
+        let padded = (end + 3) & !3;
+        let rec = self.buf.get_mut(self.off..padded).ok_or(ENOMEM)?;
+        rec[0..4].copy_from_slice(&id.to_ne_bytes());
+        rec[4..8].copy_from_slice(&size.to_ne_bytes());
+        rec[8..8 + data.len()].copy_from_slice(data);
+        rec[8 + data.len()..].fill(0);
+        self.off = padded;
+        Ok(())
+    }
+
+    fn put_words(&mut self, id: u32, w: &[u32]) -> Result<()> {
+        let mut b = [0u8; 64];
+        let n = w.len() * 4;
+        let dst = b.get_mut(..n).ok_or(EINVAL)?;
+        for (c, v) in dst.chunks_exact_mut(4).zip(w) {
+            c.copy_from_slice(&v.to_ne_bytes());
+        }
+        self.put(id, &b[..n])
+    }
+}
+
+/// QUERY_CAPS: what this node serves.
+fn query_caps(q: &mut sys::atrium_gpu_caps_query) -> Result<()> {
+    let mut c = Caps { buf: [0; 256], off: 0 };
+    let lo = |v: u64| v as u32;
+    let hi = |v: u64| (v >> 32) as u32;
+    c.put_words(sys::ATRIUM_GPU_CAP_ABI_VERSION as u32, &[2, 3])?;
+    let vendor: &CStr = c"AMD";
+    c.put(sys::ATRIUM_GPU_CAP_VENDOR as u32, vendor.to_bytes_with_nul())?;
+    c.put_words(sys::ATRIUM_GPU_CAP_FEATURES_V1 as u32, &[0])?;
+    // atrium_gpu_cap_address_space: va_base, va_size, va_align (u64 each).
+    let (base, size, align) = (sys::RDNA2_FE_VA_BASE as u64, sys::RDNA2_FE_VA_SIZE as u64, 4096u64);
+    c.put_words(sys::ATRIUM_GPU_CAP_ADDRESS_SPACE as u32, &[lo(base), hi(base), lo(size), hi(size), lo(align), hi(align)])?;
+    // atrium_gpu_heap_info[1]: kind, flags (u32), size (u64; 0: system memory, unbounded).
+    c.put_words(sys::ATRIUM_GPU_CAP_HEAPS as u32, &[sys::ATRIUM_GPU_HEAP_SYSTEM as u32, 0, 0, 0])?;
+    // atrium_gpu_queue_family_info[1]: compute, kernel-mode, one priority.
+    c.put_words(sys::ATRIUM_GPU_CAP_QUEUE_FAMILIES as u32, &[sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32, sys::ATRIUM_GPU_ENGINE_COMPUTE as u32, 0, 1])?;
+    let bf = (sys::ATRIUM_GPU_BIND_FEAT_READ_ONLY | sys::ATRIUM_GPU_BIND_FEAT_EXEC | sys::ATRIUM_GPU_BIND_FEAT_UNBIND) as u64;
+    c.put_words(sys::ATRIUM_GPU_CAP_BIND_FEATURES as u32, &[lo(bf), hi(bf)])?;
+    // atrium_gpu_isa_info: family, revision, name[24].
+    let mut isa = [0u32; 8];
+    isa[0] = sys::ATRIUM_GPU_ISA_AMD_RDNA2 as u32;
+    isa[1] = 0x1036;
+    isa[2] = u32::from_ne_bytes(*b"gfx1");
+    isa[3] = u32::from_ne_bytes(*b"036\0");
+    c.put_words(sys::ATRIUM_GPU_CAP_ISA as u32, &isa)?;
+
+    if q.caps_size < c.off as u64 {
+        q.caps_size = c.off as u64; // tell user space the size it needs
+        return Err(ENOMEM);
+    }
+    UserSlice::new(q.caps_ptr, c.off).copy_out(&c.buf[..c.off])?;
+    q.caps_size = c.off as u64;
+    Ok(())
+}

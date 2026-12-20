@@ -1,0 +1,109 @@
+crw-------  1 root wheel 0x41 Dec 20 20:07 /dev/atrium-gpu0
+RDNA2 (gfx1036): tests 1-8
+1: VM fd 4, queue fd 9: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 1 queue: write_42 on its own MES user queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 1 queue: out_seqno counts from 1 (1)
+PASS: 1 queue: a second job on the same queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+2b: VM fd 10, queue fd 15: shader 0x100000000, IB 0x100001000, out 0x100002000
+2c: VM fd 16, queue fd 21: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 2 same VAs in both VMs (out 0x100002000 / 0x100002000)
+PASS: 2 two VMs: each queue writes 64 x 42 on its own page (B No error: 0 64/64, C No error: 0 64/64)
+PASS: 3 two queues in one VM: the second runs (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 3 two queues in one VM: the first still runs (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+4: VM fd 23, queue fd 28: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 4 queue fd over SCM_RIGHTS: the child's submit runs (child exit 0, completion ok, 64/64 words 42)
+PASS: 5 close in flight: the completion lands or is cancelled (Operation canceled after 0 ms)
+PASS: 5 close in flight: the VM runs clean on a new queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 6 the retired ring SUBMIT ('A',4) is unknown (Inappropriate ioctl for device)
+PASS: 6 unknown queue family refused (Invalid argument)
+PASS: 6 priority other than 0 refused (Invalid argument)
+PASS: 6 QUEUE_CREATE on the client node refused (Inappropriate ioctl for device)
+PASS: 6 QUEUE_SUBMIT on a VM fd refused (Inappropriate ioctl for device)
+PASS: 6 >16 in-dependencies refused (EINVAL) (Invalid argument)
+PASS: 6 a blob that is not whole dwords refused (Invalid argument)
+PASS: 6 an empty blob refused (Invalid argument)
+PASS: 6 the first queue still runs after the refusals (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+7: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 7 fault: the faulting queue's work fails with EIO (got Input/output error after 12 ms)
+PASS: 7 fault: the lost queue refuses new work (Input/output error)
+PASS: 7 fault: another VM's queue runs on (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 7 fault: the faulting VM runs clean on a new queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 8 hang: the hung queue's work fails with EIO after hang_ms (got Input/output error after 4097 ms)
+PASS: 8 hang: the lost queue refuses new work (Input/output error)
+PASS: 8 hang: another VM's queue runs on (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 8 hang: the hung VM runs clean on a new queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+si_client_test: 27 passed, 0 failed: PASS
+si_client_test exit 0
+unloaded
+--- run 2
+si_client_test: 27 passed, 0 failed: PASS
+unloaded
+--- run 3
+si_client_test: 27 passed, 0 failed: PASS
+unloaded
+--- run 4
+si_client_test: 27 passed, 0 failed: PASS
+unloaded
+--- dmesg (client node, losses)
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 40 vmid 4 pasid 0; data 0x100002 0x20 0 0 (page 0x100002000)
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 1 before reset: wptr 12, rptr report 12, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1f70000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 1 before reset: wptr 24, rptr report 12, fence 1 of 2, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000008
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8008
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 40 vmid 4 pasid 0; data 0x100002 0x20 0 0 (page 0x100002000)
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 1 before reset: wptr 12, rptr report 12, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1f70000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 1 before reset: wptr 24, rptr report 12, fence 1 of 2, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000008
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8008
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 40 vmid 4 pasid 0; data 0x100002 0x20 0 0 (page 0x100002000)
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 1 before reset: wptr 12, rptr report 12, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1f70000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 1 before reset: wptr 24, rptr report 12, fence 1 of 2, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000008
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8008
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 40 vmid 4 pasid 0; data 0x100002 0x20 0 0 (page 0x100002000)
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 1 before reset: wptr 12, rptr report 12, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1f70000
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 1 before reset: wptr 24, rptr report 12, fence 1 of 2, resets 0
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_RPTR 0x40000008
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_WPTR 0x1ff8008
+atrium_gpu_amd_rdna20: hq:   CP_HQD_EOP_EVENTS 0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 2 pasid 0; data 0x7000000 0x20 0 0 (page 0x7000000000)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x100000 0x80 0 0 (page 0x100000000)
+atrium_gpu_amd_rdna20: ih:  entry 2: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x80100000 0x80 0 0 (page 0x80100000000)
+atrium_gpu_amd_rdna20: ih:  entry 3: client 0x14 src 0xb5 ring 20 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 5 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 20 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0x14 src 0xb5 ring 5 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: queue check (stage 5b): passed (0)
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x1b src 0 ring 174 vmid 2 pasid 0; data 0x7000000 0x20 0 0 (page 0x7000000000)
+atrium_gpu_amd_rdna20: ih:  entry 1: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0x40100000 0x80 0 0 (page 0x40100000000)
+atrium_gpu_amd_rdna20: ih:  entry 2: client 0xa src 0xef ring 0 vmid 2 pasid 0; data 0xc0100000 0x80 0 0 (page 0xc0100000000)
+atrium_gpu_amd_rdna20: CP check (gmc=5): passed (0)

@@ -282,6 +282,12 @@ rdna2_detach(device_t dev)
 {
 	struct rdna2_softc *sc = device_get_softc(dev);
 
+	/* Clients still hold VMs, BOs or queues: keep the device. */
+	if (rdna2_fe_stop(sc) != 0) {
+		device_printf(dev, "fe: client objects still open; detach "
+		    "refused\n");
+		return (EBUSY);
+	}
 	if (sc->regs != NULL)
 		rdna2_cp_stop(sc);
 	if (sc->regs != NULL)
@@ -361,7 +367,7 @@ rdna2_attach(device_t dev)
 			device_printf(dev, "stage 1 PSP level %d: %s (%d)\n",
 			    psp, err == 0 ? "done" : "failed", err);
 			if (err == 0 && psp >= 4) {
-				int gmc = 0;
+				int gmc = 0, client = 0;
 
 				/* RLC autoload runs on its own; give it 100 ms. */
 				pause("rdna2rl", hz / 10);
@@ -379,6 +385,13 @@ rdna2_attach(device_t dev)
 					device_printf(dev, "stage 3 GMC/IH: "
 					    "%s (%d)\n", err == 0 ? "done" :
 					    "failed", err);
+					/* kenv hw.atrium_rdna2.client=1. */
+					TUNABLE_INT_FETCH(
+					    "hw.atrium_rdna2.client", &client);
+					if (err == 0 && client) {
+						err = rdna2_fe_start(sc);
+						gmc = 1;	/* no self-tests */
+					}
 					if (err == 0 && gmc >= 2) {
 						err = rdna2_cp_test(sc,
 						    MIN(gmc, 5));

@@ -17,10 +17,15 @@
 #include <sys/mutex.h>
 #include <sys/module.h>
 #include <sys/rman.h>
+#include <sys/callout.h>
+#include <sys/_task.h>
+#include <sys/sx.h>
 #include <machine/bus.h>
 #include <machine/resource.h>
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
+
+#include "rdna2_fe.h"
 
 #define RDNA2_IP_NBASE	8
 /* Same layout as rs/ipinfo.rs IpVer / IpInfo (filled by rdna2_rs.rs). */
@@ -86,6 +91,17 @@ struct rdna2_softc {
 	u_int			ih_entries;	/* all entries seen */
 	struct mtx		hq_mtx;		/* MEC enable, GRBM_GFX_CNTL */
 	bool			mec_on;
+	uint32_t		hq_slots;	/* client queues (rdna2_fe.c) */
+	/* Stage 5c: the client node (rdna2_fe.c, fe/). */
+	bool			fe_on;
+	struct cdev		*fe_cdev;
+	void			*fe_state;	/* the Rust front-end's */
+	volatile u_int		fe_objs[RDNA2_FE_NKINDS]; /* open, by kind */
+	volatile uint32_t	fe_fault_vmids;
+	struct taskqueue	*fe_tq;
+	struct task		fe_task;
+	struct callout		fe_callout;
+	struct sx		vm_sx;		/* VM tables (rdna2_vm.c) */
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
 	uint32_t		vmids_used;
 	bitstr_t		*pt_used;
@@ -154,6 +170,8 @@ int	rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_free(struct rdna2_hq *q);
 uint32_t rdna2_hq_rptr(struct rdna2_hq *q);
+void	rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q,
+	    const char *why);
 u_int	rdna2_pkt_ib(uint32_t *p, uint64_t va, u_int dw, u_int vmid);
 int	rdna2_hq_test(struct rdna2_softc *sc);
 void	rdna2_gmc_fault_clear(struct rdna2_softc *sc);

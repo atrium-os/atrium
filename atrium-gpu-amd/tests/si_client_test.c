@@ -119,6 +119,7 @@
  */
 #include "../atrium_gpu_amd_abi.h"
 #include "si_w42.h"
+#include "si_w42_gfx1036.h"
 #include "si_ops.h"
 
 #include <sys/types.h>
@@ -151,7 +152,20 @@ struct si_old_submit {
 };
 #define SI_OLD_IOC_SUBMIT	_IOW('A', 4, struct si_old_submit)
 
-#define DEV		"/dev/atrium-gpu0"
+#define DEV		"/dev/atrium-gpu0"	/* SI_DEV overrides */
+
+/*
+ * The write_42 job for the device's ISA (CAP_ISA, read at start): gfx1201's
+ * from the oracle by default, gfx1036's on the RDNA2 module, which runs
+ * tests 1-8 only (the rest need MES, VRAM or a gfx queue).
+ */
+static const uint32_t *w42_shader = siw42_shader;
+static size_t w42_shader_size = sizeof(siw42_shader);
+static const uint32_t *w42_ib = siw42_ib;
+static uint32_t w42_ib_dw = SIW42_IB_DW;
+static const struct { uint16_t dw; uint8_t which, shift; } *w42_patch =
+    (const void *)siw42_patch;
+static int rdna2;
 #define POISON_A	0xa5a5a5a5u
 #define POISON_B	0x5b5b5b5bu
 
@@ -297,6 +311,38 @@ queue_submit(int q, uint64_t va, uint32_t dw, int so, uint64_t value,
 	return (0);
 }
 
+/* CAP_ISA's family, or 0 when the device does not report it. */
+static uint32_t
+isa_family(void)
+{
+	uint8_t buf[512];
+	struct atrium_gpu_caps_query cq;
+	struct atrium_gpu_isa_info isa;
+	size_t off;
+
+	memset(&cq, 0, sizeof(cq));
+	cq.caps_ptr = (uintptr_t)buf;
+	cq.caps_size = sizeof(buf);
+	if (ioctl(fd, ATRIUM_GPU_IOC_QUERY_CAPS, &cq) != 0 ||
+	    cq.caps_size > sizeof(buf))
+		return (0);
+	for (off = 0; off + sizeof(struct atrium_gpu_cap_record) <=
+	    cq.caps_size; ) {
+		const struct atrium_gpu_cap_record *rec =
+		    (const struct atrium_gpu_cap_record *)(buf + off);
+
+		if (off + sizeof(*rec) + rec->cap_size > cq.caps_size)
+			break;
+		if (rec->cap_id == ATRIUM_GPU_CAP_ISA &&
+		    rec->cap_size == sizeof(isa)) {
+			memcpy(&isa, buf + off + sizeof(*rec), sizeof(isa));
+			return (isa.family);
+		}
+		off += (sizeof(*rec) + rec->cap_size + 3u) & ~3u;
+	}
+	return (0);
+}
+
 /* One client "process": a VM with the shader, an IB and an output page. */
 struct job {
 	int vm, q, shader, ib, out, so;
@@ -370,8 +416,8 @@ job_open(struct job *j, const char *name)
 		printf("%s: bind failed: %s\n", name, strerror(errno));
 		return (-1);
 	}
-	if (bo_xfer(j->shader, __DECONST(void *, siw42_shader),
-	    sizeof(siw42_shader), 1) != 0) {
+	if (bo_xfer(j->shader, __DECONST(void *, w42_shader),
+	    w42_shader_size, 1) != 0) {
 		printf("%s: shader write failed: %s\n", name, strerror(errno));
 		return (-1);
 	}
@@ -433,11 +479,11 @@ job_ib(struct job *j, uint64_t data_va)
 	uint32_t ib[SIW42_IB_DW];
 	u_int i;
 
-	memcpy(ib, siw42_ib, sizeof(ib));
+	memcpy(ib, w42_ib, w42_ib_dw * 4);
 	for (i = 0; i < SIW42_NPATCH; i++)
-		ib[siw42_patch[i].dw] = (uint32_t)((siw42_patch[i].which ?
-		    data_va : j->shader_va) >> siw42_patch[i].shift);
-	return (bo_xfer(j->ib, ib, sizeof(ib), 1));
+		ib[w42_patch[i].dw] = (uint32_t)((w42_patch[i].which ?
+		    data_va : j->shader_va) >> w42_patch[i].shift);
+	return (bo_xfer(j->ib, ib, w42_ib_dw * 4, 1));
 }
 
 /* job_ib, then QUEUE_SUBMIT on queue `q`. 0 or -1 with errno. */
@@ -448,7 +494,7 @@ job_submit_on(struct job *j, int q, uint64_t data_va, uint64_t *seqno)
 
 	if (job_ib(j, data_va) != 0)
 		return (-1);
-	r = queue_submit(q, j->ib_va, SIW42_IB_DW, j->so, ++j->value, seqno);
+	r = queue_submit(q, j->ib_va, w42_ib_dw, j->so, ++j->value, seqno);
 	if (r != 0) {
 		errno = r;
 		return (-1);
@@ -3915,10 +3961,24 @@ main(int argc, char **argv)
 	job_init(&c);
 	job_init(&e);
 	job_init(&f);
-	fd = open(DEV, O_RDWR);
+	fd = open(getenv("SI_DEV") != NULL ? getenv("SI_DEV") : DEV, O_RDWR);
 	if (fd < 0) {
-		printf("FAIL: open %s: %s\n", DEV, strerror(errno));
+		printf("FAIL: open %s: %s\n", getenv("SI_DEV") != NULL ?
+		    getenv("SI_DEV") : DEV, strerror(errno));
 		return (1);
+	}
+	if (isa_family() == ATRIUM_GPU_ISA_AMD_RDNA2) {
+		rdna2 = 1;
+		w42_shader = siw42_gfx1036_shader;
+		w42_shader_size = sizeof(siw42_gfx1036_shader);
+		w42_ib = siw42_gfx1036_ib;
+		w42_ib_dw = SIW42_GFX1036_IB_DW;
+		w42_patch = (const void *)siw42_gfx1036_patch;
+		printf("RDNA2 (gfx1036): tests 1-8\n");
+		if (argc == 2) {
+			printf("FAIL: --render-only needs a gfx12 device\n");
+			return (1);
+		}
 	}
 	if (argc == 2) {
 		triangle(1);
@@ -3997,7 +4057,7 @@ main(int argc, char **argv)
 		    read(sv[1], &va, sizeof(va)) != sizeof(va) ||
 		    read(sv[1], &val, sizeof(val)) != sizeof(val))
 			_exit(2);
-		r = queue_submit(cq, va, SIW42_IB_DW, cso, val, NULL);
+		r = queue_submit(cq, va, w42_ib_dw, cso, val, NULL);
 		close(cq);
 		close(cso);
 		_exit(r == 0 ? 0 : 3);
@@ -4064,7 +4124,7 @@ main(int argc, char **argv)
 	memset(&s, 0, sizeof(s));
 	s.vm_fd = (uint32_t)a.vm;
 	s.ring_fd = (uint32_t)a.ib;
-	s.n_dwords = SIW42_IB_DW;
+	s.n_dwords = w42_ib_dw;
 	s.engine = ATRIUM_GPU_ENGINE_COMPUTE;
 	s.signal_syncobj_fd = -1;
 	r = ioerr(fd, SI_OLD_IOC_SUBMIT, &s);
@@ -4085,7 +4145,7 @@ main(int argc, char **argv)
 	memset(&qs, 0, sizeof(qs));
 	qs.struct_size = sizeof(qs);
 	qs.blob_va = a.ib_va;
-	qs.blob_size = SIW42_IB_DW * 4;
+	qs.blob_size = w42_ib_dw * 4;
 	r = ioerr(a.vm, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &qs);
 	check(r == ENOTTY, "6 QUEUE_SUBMIT on a VM fd refused", "%s",
 	    r == 0 ? "accepted" : strerror(r));
@@ -4175,6 +4235,8 @@ main(int argc, char **argv)
 
 	/* 9: user-mode queues (needs a free VM: drop 8's). */
 	job_close(&f);
+	if (rdna2)
+		goto out;	/* 9 onwards: MES, VRAM, gfx12 shaders */
 	if (!skipped(9, "user mode"))
 		user_mode(&a);
 

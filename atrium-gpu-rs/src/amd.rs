@@ -684,6 +684,8 @@ pub struct Caps {
 pub const ISA_AMD_RDNA4: u32 = 1;
 pub const ISA_AMD_RDNA3: u32 = 2;
 pub const ISA_INTEL_XE2: u32 = 3;
+/// gfx1036 (the Ryzen 7000/9000 iGPU), revision 0x1036.
+pub const ISA_AMD_RDNA2: u32 = 4;
 /// CAP_BIND_FEATURES: read-only binds (`Vm::alloc_readonly`).
 pub const BIND_FEAT_READ_ONLY: u64 = 0x2;
 

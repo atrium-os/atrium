@@ -62,6 +62,18 @@
 #define CP_HQD_EOP_BASE_ADDR_HI	0x1fcf
 #define CP_HQD_EOP_CONTROL	0x1fd0
 #define CP_HQD_PQ_WPTR_LO	0x1fdf
+#define CP_HQD_IB_RPTR		0x1fbd
+#define CP_HQD_IB_CONTROL	0x1fbe
+#define CP_HQD_HQ_STATUS0	0x1fc9
+#define CP_HQD_EOP_RPTR		0x1fd1
+#define EOP_RPTR_INIT_FETCHER	(1u << 31)
+#define CP_HQD_EOP_WPTR		0x1fd2
+#define CP_HQD_EOP_EVENTS	0x1fd3
+#define CP_HQD_EOP_WPTR_MEM	0x1fdd
+#define CP_HQD_IB_BASE_ADDR	0x1fbb
+#define CP_HQD_IB_BASE_ADDR_HI	0x1fbc
+#define CP_HQD_ERROR		0x1fdc
+#define CP_HQD_DEQUEUE_STATUS	0x1fe8
 #define CP_HQD_PQ_WPTR_HI	0x1fe0
 #define SPI_COMPUTE_QUEUE_RESET	0x1f7b
 #define RLC_SAFE_MODE		0x4ca0		/* segment 1 */
