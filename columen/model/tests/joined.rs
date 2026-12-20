@@ -921,8 +921,8 @@ struct Seen {
     /// destruction.
     met_zombie: usize,
     /// A lower table whose capability went while a core could still
-    /// remember a pointer to it: the call was done at once and the
-    /// table object stayed.
+    /// remember a pointer to it: the table object stayed, joined to
+    /// the record of the removal above.
     lower_kept: usize,
     /// An install of a lower table told "busy".
     lower_busy: usize,
@@ -1243,7 +1243,7 @@ fn explore_with(rules: JoinRules, depth: usize, start: J<2>, watch: bool) -> See
                 if let Some(lower) = lower {
                     let there = |j: &J<2>| j.caps().object_kind(lower) == Some(Kind::PageTable);
                     let named = |j: &J<2>| j.caps().caps_to(lower) != 0;
-                    if named(state) && !named(&m) && there(&m) && outcome == JoinOutcome::Done {
+                    if named(state) && !named(&m) && there(&m) {
                         seen.lower_kept += 1;
                     }
                     if outcome == JoinOutcome::Busy
@@ -1464,6 +1464,36 @@ fn a_lower_table_cut_loose_waits_for_the_removal_above_it() {
     }
     assert_eq!(gone.caps().object_kind(lower), None);
     gone.check().unwrap();
+
+    // Emptied first, its capability goes with the call done at once, and
+    // the table still stays for as long as core 1 may remember it.
+    let mut empty = levels_loaded::<3>(JoinRules::SPEC);
+    let unmap = Call::Unmap {
+        frame: root(SHARED),
+    };
+    assert_eq!(empty.step(through_the_pointer), Ok(JoinOutcome::Loaded));
+    assert_eq!(call(&mut empty, 0, unmap), JoinOutcome::Waiting);
+    for core in [1, 2] {
+        empty.step(JoinStep::Serve { core }).unwrap();
+    }
+    assert_eq!(
+        empty.step(JoinStep::Resume { core: 0 }),
+        Ok(JoinOutcome::Done)
+    );
+    assert_eq!(call(&mut empty, 0, delete(TABLE)), JoinOutcome::Waiting);
+    assert_eq!(call(&mut empty, 2, delete(LOWER)), JoinOutcome::Done);
+    assert_eq!(empty.caps().object_kind(lower), Some(Kind::PageTable));
+    empty.check().unwrap();
+    for core in [1, 2] {
+        empty.step(JoinStep::Serve { core }).unwrap();
+    }
+    assert_eq!(empty.caps().object_kind(lower), Some(Kind::PageTable));
+    assert_eq!(
+        empty.step(JoinStep::Resume { core: 0 }),
+        Ok(JoinOutcome::Done)
+    );
+    assert_eq!(empty.caps().object_kind(lower), None);
+    empty.check().unwrap();
 
     // Once every core has answered, the table is emptied and goes in.
     for core in [1, 2] {

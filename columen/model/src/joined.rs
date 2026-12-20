@@ -865,7 +865,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     .records
                     .iter()
                     .flatten()
-                    .any(|r| self.was_under(table, r));
+                    .any(|r| r.active() && self.was_under(table, r));
             if held || cut_loose {
                 return Ok(JoinOutcome::Busy);
             }
@@ -952,7 +952,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                         *join = self
                             .records
                             .iter()
-                            .position(|r| r.is_some_and(|r| r.names_table(above, above_born)))
+                            .position(|r| {
+                                r.is_some_and(|r| r.active() && r.names_table(above, above_born))
+                            })
                             .map(|r| (r, before.born));
                     }
                     continue;

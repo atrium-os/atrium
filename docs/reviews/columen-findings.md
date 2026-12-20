@@ -798,6 +798,8 @@ As model or spec items, none of them started:
 5. The gate of the core crate forbids `alloc`, `static mut`, global arenas and
    growing per-core pools (C18-4).
 6. Addresses and table levels: one record covers all levels freed by one detach.
+   (Two levels done in change sets 37 and 38, held lazily; left: indexes, frame
+   sizes at levels and more than two levels, C37-2, C19-4, C38-2.)
 7. Device memory, the memory type of a mapping (C30-3) and slot addresses in the
    joined model.
 8. The measure of a revoke's remaining steps (change set 36) grows with the kernel:
@@ -906,3 +908,16 @@ Second half of "addresses and table levels".
   test only, so the enumerated world does not reach that case.
 - **Not covered**: more than two levels (the rules do not look at depth, but no
   test has three); frame sizes at levels (C37-2); lower tables in the random run.
+
+## From the review of change set 38 (79834e7..6300329), 2026-12-20
+
+Report by message, code read, no probe. No High. Joining the first record that
+names the upper table is safe (only one unanswered record can name a table and
+its birth stamp, since a held table is installed nowhere); reuse of the upper
+table's id is safe; a top table that went with its space is named by that
+record. Depth 4 accepted with the scripted test and the planted faults.
+
+| id | sev | finding | status |
+|---|---|---|---|
+| C38-1 | low | the join could pick a record already answered and not yet resumed, holding the lower table for no reason | **fixed**: the join and the `Busy` for an install look only at unanswered records. The check asked for (a lower table linked to a held table implies a record names that table) is already implied: every object's hold count equals the record entries naming it. Building it showed that the enumeration had only ever joined answered records; its counter now counts any deleted cut-loose table that stays, and the scripted test has the case of an empty table deleted under an unanswered record (done at once, memory kept until the answer) |
+| C38-2 | med, before N levels | the walk upward is one hop, in the join (`through`) and in the capability model's `mapping_live`: with three levels a table two below the top would take its parent's parent for a space, and the join looks only at the direct parent's record | **open**, for the join with indexes and levels, together with C37-2 and C19-4: walk up to the root (bounded by the number of levels), join a record naming any ancestor, set a space only for an address space or DMA domain |
