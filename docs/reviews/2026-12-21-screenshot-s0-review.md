@@ -88,3 +88,55 @@ S0 is sound for what it does today: every ask is refused, and the gate
 is the mount. Fix M1 before S2 wires delivery, because the instance key
 is what keeps the picture with the asker. M2 and M3 are small and can
 land with S1.
+
+## Recheck of `bde3a3dff`
+
+forum-wm lib tests 98/98 and portcullis-toml 38/38 pass.
+
+- **M1 fixed.** `capture::Caller` carries the uid, app id and persona.
+  Asks are keyed by the instance uid, and
+  `two_personas_of_one_app_are_separate` covers it.
+- **M2 fixed.** The peer is named in the accept loop from
+  `peers::RegistryCache`, unknown peers are refused before any thread
+  starts, and `peers::Slots` caps capture at 1 per instance and 32 in
+  total, and status items at 4 per app and 64 in total. The refusal is
+  written in the accept loop with a 1 s write timeout. That frame is
+  smaller than the socket buffer, so it doesn't stall the loop.
+- **M3 fixed.** `part_of_system()` decides the console. Dev builds still
+  use `system_only()`.
+- **L1–L3** are stated in §3.2/§10. A timeout counts as a Cancel. That is
+  a choice, and an acceptable one, because it only quiets the app that
+  asked.
+
+New, Low:
+
+- **R-L1. Uid reuse.** `Asks` is keyed by the uid alone, and
+  `RegistryCache` notices a change by (mtime, length). When an instance
+  exits and its uid goes to another app, the old Quiet or open state
+  carries over. A rewrite inside the timestamp's granularity that keeps
+  the same length (a uid moved to an app id of equal length) would not be
+  seen. Fix: key `Asks` by the whole `Caller` (or reset the entry when
+  the app id or persona differs), and add the inode and ctime to the
+  cache key.
+- **R-L2. For S2: check the asker again at Take.** At delivery, require
+  that the asking connection is still open, and that a fresh registry
+  read still names the same `Caller`. Otherwise an instance that exits
+  during the 60 s ask could see its uid handed to another app before
+  `DeliverToApp` runs.
+
+## S1 note: a picture of the app's own window must be composed alone
+
+The apps thread asked whether a Surface picture may be taken from the
+composited copy, which shows whatever lies under the window's
+transparent areas. **No: that would be High.** An app can map a
+full-screen, fully transparent window and ask with the default
+`OwnWindow`. The overlay outlines "its window", the person presses Take
+believing they are giving the app only its own window, and the app gets
+the whole screen. Greying after the fact can't help, because the pixels
+underneath are already blended in. For `OwnWindow`, frescod must render
+that surface's subtree alone over an opaque background, with only that
+app's popups or child surfaces included. Screen and Area pictures can
+keep the copy-and-grey path, since there the person chose the region.
+Add a test in which a transparent window over another app's content
+captures as its own pixels over the opaque fill, not the other app's
+pixels.
