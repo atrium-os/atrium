@@ -101,3 +101,37 @@ takes keyboard focus; Escape is still to come).
 No High. M1 is a policy gap that personas.md forbids, so fix it before
 this is on by default. M2 is small. The Lows can follow along with the
 area drag, Escape and the bar flash.
+
+## Recheck of `880241310`
+
+forum-wm 103/103, portcullis-policy `pictures` 3/3 and fresco-scene-server
+137/137 pass.
+
+All findings are fixed: M1 (other personas are always grey, and Print
+Screen goes to the focused window's persona), M2 (a fresh list in
+`finish()`, refused past the cap), L1, L2 (`Surface(id, owner_uid)`), L3
+(app and persona carried and matched), L4 (Hud above chrome, apps and
+popups), and the settle.
+
+New, Low:
+
+- **R2-L1. Unknown owners in the person's own pictures.** In a
+  Screenshot picture, `grey_for` keeps `Owner::Unknown` windows (uid 0,
+  or a uid not in the registry). If a workspace or console window runs
+  under a uid the registry doesn't list with a persona, a Work workspace
+  would show in a picture going to Personal. Either make sure every
+  window-owning uid is in the registry with its persona, or grey Unknown
+  in all pictures and leave frescod's own uid-0 surfaces out by role.
+- **R2-L2. A window can appear between the list and the frame.** The grey
+  list is built from an enumerate just before `OP_WM_CAPTURE`, but the
+  picture comes from the next frame, up to 1 s later. A toast or window
+  that maps in that gap isn't greyed. That is a short window, so it's
+  Low. Close it by having frescod refuse (or re-ask) when a surface that
+  isn't in the enumerate forum-wm sent (pass its generation counter, or
+  the set of ids) shows in the captured frame. Alternatively, send the
+  allowed owner uids instead of the ids to grey, so frescod greys
+  everything else.
+- Toasts stay above the Hud. They can cover Take but can't trigger a
+  take, and they are greyed in an app's picture, so this is fine.
+
+Verdict: Screenshot S0 to S2 are clear of High and Medium findings.
