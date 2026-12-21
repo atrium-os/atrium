@@ -25,6 +25,7 @@
 
 mod addr;
 mod check;
+mod cores;
 mod dma;
 mod frames;
 mod grants;
@@ -40,13 +41,16 @@ mod wait;
 
 pub use addr::Reach;
 pub use check::Keys;
+pub use cores::{CoreMemory, Hardware, Named, Ran, RecordView, RECORD_FULL, STEP_MOST};
 pub use handle::{CapWord, DevicePlace, GrantFor, Header, MapRecord, NewHeader, SlotAt};
 pub use kernel::{
     Boot, DeviceMemory, Kernel, Progress, SlotLinks, SlotName, Stop, BOOT_UNTYPED_INDEX,
     ENDPOINT_BITS, MAX_CNODE_SLOT_BITS, MAX_DEPTH, MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS,
     REPLY_BITS, ROOT_CNODE_INDEX, SCHED_CONTEXT_BITS, THREAD_BITS,
 };
-pub use layout::{HEADER_BYTES, HEADER_WORDS, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTES, SLOT_WORDS};
+pub use layout::{
+    HEADER_BYTES, HEADER_WORDS, MAX_CORES, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTES, SLOT_WORDS,
+};
 pub use mem::{ArrayMem, Fault, Mem, Phys};
 pub use object::{Place, Waiting};
 pub use pte::{DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};

@@ -66,6 +66,8 @@ pub struct ObjView {
     pub budget: bool,
     /// Thread: the slot of its revoke in progress.
     pub revoking: Option<SlotRef>,
+    /// Records of the joined model that name it and so hold it.
+    pub held: u32,
 }
 
 /// What the model records of one capability slot.
@@ -145,6 +147,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             started: o.started,
             budget: o.budget,
             revoking: o.revoking,
+            held: o.held,
         })
     }
 

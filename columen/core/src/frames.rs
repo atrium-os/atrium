@@ -54,7 +54,9 @@ impl<M: Mem> Kernel<M> {
     /// the ticket or grant already runs a mapping; `NotConfigured`
     /// where a table is missing; `BadArgument` for an address that is
     /// not the user's, not a multiple of the frame's size or below
-    /// 64 KiB, and for an executable mapping in a DMA domain; `Sealed`; `MappingConflict`.
+    /// 64 KiB, and for an executable mapping in a DMA domain; `Sealed`; `MappingConflict`;
+    /// `Busy` while a record that some core has yet to answer names a
+    /// removed mapping of the frame that would have been in the way.
     pub fn map(
         &mut self,
         frame: SlotName,
@@ -68,6 +70,16 @@ impl<M: Mem> Kernel<M> {
             .cap(fs)?
             .filter(|c| !c.zombie)
             .ok_or(Error::EmptySlot)?;
+        // A mapping that was removed counts until every core has
+        // forgotten it (kernel spec §5.5 rule 4).
+        let in_the_way = match access {
+            Access::Read => false,
+            Access::Write => fcap.kind == ObjectType::Frame && self.lingers(&fcap, Access::Exec)?,
+            Access::Exec => fcap.kind == ObjectType::Frame && self.lingers(&fcap, Access::Write)?,
+        };
+        if in_the_way {
+            return Err(Error::Busy.into());
+        }
         let ss = self.validate(space)?;
         let scap = self
             .cap(ss)?
@@ -303,6 +315,9 @@ impl<M: Mem> Kernel<M> {
             Some(place) => place.bits,
         };
         let (_, pages) = shape(bits).ok_or(corrupt)?;
+        // Before anything changes: whoever may still hold the
+        // translation is told, and the frame stays until they answer.
+        self.note_mapping(&cap, &r, bits)?;
         node.set_mapping(&mut self.mem, None)?;
         if let Some(through) = node.peer(&self.mem, self.keys)? {
             through.set_peer(&mut self.mem, None)?;
@@ -359,7 +374,8 @@ impl<M: Mem> Kernel<M> {
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`; `WrongKind` (also for a device
     /// frame); `NoRights` without the write right and the owner's
-    /// right; `MappingConflict` while anything can write the frame.
+    /// right; `MappingConflict` while anything can write the frame;
+    /// `Busy` while a core has yet to forget a writable mapping.
     pub fn seal(&mut self, frame: SlotName) -> Result<(), Stop> {
         let fs = self.validate(frame)?;
         let cap = self
@@ -368,6 +384,11 @@ impl<M: Mem> Kernel<M> {
             .ok_or(Error::EmptySlot)?;
         if cap.kind != ObjectType::Frame {
             return Err(Error::WrongKind.into());
+        }
+        // A writable mapping that was removed counts until every core
+        // has forgotten it.
+        if self.lingers(&cap, Access::Write)? {
+            return Err(Error::Busy.into());
         }
         // Sealing changes the frame for every holder, for good: it is
         // the owner's decision.

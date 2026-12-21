@@ -20,6 +20,10 @@ const _: () = assert!(HEADER_BYTES == 1 << columen_abi::OBJECT_HEADER_BITS);
 const _: () = assert!(HEADER_BYTES == HEADER_WORDS * 8 && SLOT_BYTES == SLOT_WORDS * 8);
 const _: () = assert!(SLOT_BYTES == 1 << SLOT_BITS);
 
+/// The most cores: each has a bit in a record's word of parties that
+/// have yet to answer, and the last bit is the IOMMU's.
+pub const MAX_CORES: u8 = 63;
+
 /// A field of a word: `width` bits from bit `lo`.
 #[derive(Clone, Copy)]
 pub(crate) struct Field {
@@ -89,6 +93,11 @@ pub(crate) mod header {
     pub(crate) const DYING: Field = flag(54);
     pub(crate) const PARKED: Field = flag(55);
     pub(crate) const SEALED: Field = flag(56);
+    /// How many records name the object: it stays, and its memory with
+    /// it, until each has been answered by every core (and by the
+    /// IOMMU), whatever becomes of its capabilities. One for each
+    /// record, and a core has one record, so the cores bound it.
+    pub(crate) const HOLDS: Field = Field::new(57, 7);
     /// Word 2: the birth stamp.
     pub(crate) const BORN: u64 = 2;
     /// Word 3: capabilities to the object, and holds by records.
@@ -107,6 +116,10 @@ pub(crate) mod header {
     pub(crate) const HEADERS: u64 = KIND_B;
     pub(crate) const CHILDREN_WORD: u64 = KIND_C;
     pub(crate) const CHILDREN: Field = Field::new(0, 32);
+    /// Holds on the objects made from it, and from untyped objects
+    /// made from it, and on itself if it is device memory: while there
+    /// are any, memory of it is about to come back.
+    pub(crate) const HELD_WITHIN: Field = Field::new(32, 32);
 
     /// CNode being destroyed. A root has the slot of its zombie here
     /// (`ROOT` set); a member the next member.
@@ -153,7 +166,10 @@ pub(crate) mod header {
     pub(crate) const HAS_TIME: Field = flag(52);
     pub(crate) const CHECK: u64 = 7;
 
-    const _: () = assert!(ADDRESS.end() <= 52 && KIND.end() == 64 && SEALED.end() <= 64);
+    const _: () = assert!(ADDRESS.end() <= 52 && KIND.end() == 64 && SEALED.end() <= 57);
+    const _: () = assert!(HOLDS.end() == 64 && HELD_WITHIN.end() == 64);
+    // A hold for each core's record fits the field.
+    const _: () = assert!(super::MAX_CORES < 1 << 7);
     const _: () = assert!(
         CHECK < super::HEADER_WORDS
             && CAPS.end() == 32
@@ -336,6 +352,64 @@ pub(crate) mod endpoint {
     pub(crate) const TAIL: u64 = 17;
     const _: () = assert!(HEAD == SLOT_WORDS);
     const _: () = assert!(TAIL < 1 << (crate::kernel::ENDPOINT_BITS - 3));
+}
+
+/// A core's block, in the memory boot is given for the cores: the
+/// record of what the core's call has taken away, which the other
+/// cores and the IOMMU answer (design decision C-D6). Nothing links to
+/// a block, and a block names objects only by address and birth stamp.
+pub(crate) mod core_block {
+    use super::{flag, Field, ADDRESS};
+    /// Word 0: the parties that have yet to answer, a bit for each
+    /// core and the last for the IOMMU. Zero before the record is
+    /// posted and once all have answered.
+    pub(crate) const WAITING: u64 = 0;
+    pub(crate) const IOMMU: Field = flag(63);
+    /// Word 1: how many entries the record has, what the call returns
+    /// when it is retired (0 while the call is still at work), and
+    /// whether it names anything of a device.
+    pub(crate) const STATE: u64 = 1;
+    pub(crate) const ENTRIES: Field = Field::new(0, 8);
+    pub(crate) const THEN: Field = Field::new(8, 2);
+    pub(crate) const THEN_DONE: u64 = 1;
+    pub(crate) const THEN_PREEMPTED: u64 = 2;
+    pub(crate) const DEVICE: Field = flag(10);
+    /// Word 2: which record this is, of all that were ever posted.
+    pub(crate) const SERIAL: u64 = 2;
+    /// The entries follow, each of this many words.
+    pub(crate) const FIRST_ENTRY: u64 = 4;
+    pub(crate) const ENTRY_WORDS: u64 = 6;
+    /// An entry's word 0: the header of the object it holds (a frame,
+    /// or for a frame of device memory its device untyped object; a
+    /// page table; an address space or DMA domain), what the entry is,
+    /// and for a mapping how the frame was mapped.
+    pub(crate) const OBJECT: u64 = 0;
+    pub(crate) const WHAT: Field = Field::new(52, 2);
+    pub(crate) const MAPPING: u64 = 1;
+    pub(crate) const TABLE: u64 = 2;
+    pub(crate) const SPACE: u64 = 3;
+    pub(crate) const ACCESS: Field = Field::new(54, 2);
+    /// The mapping, or the space, is a device's.
+    pub(crate) const DMA: Field = flag(56);
+    /// The mapping was live when it was removed: its address is known.
+    pub(crate) const PLACED: Field = flag(57);
+    /// This entry is the one that counts the record's hold on the
+    /// object: a record holds an object once, however often it names it.
+    pub(crate) const HOLDS: Field = flag(58);
+    /// Word 1: the object's birth stamp.
+    pub(crate) const BORN: u64 = 1;
+    /// A mapping's words 2 to 5: the address space or DMA domain with
+    /// the frame's size as a power of two, that object's birth stamp,
+    /// the address, and for a frame of device memory where in its
+    /// untyped object it is (the capability's word).
+    pub(crate) const IN_SPACE: u64 = 2;
+    pub(crate) const SIZE_BITS: Field = Field::new(52, 6);
+    pub(crate) const IN_SPACE_BORN: u64 = 3;
+    pub(crate) const VADDR: u64 = 4;
+    pub(crate) const DEVICE_PLACE: u64 = 5;
+    const _: () = assert!(ADDRESS.end() <= 52 && HOLDS.end() <= 64 && SIZE_BITS.end() <= 64);
+    const _: () = assert!(DEVICE_PLACE < ENTRY_WORDS && SERIAL < FIRST_ENTRY);
+    const _: () = assert!(IOMMU.end() == 64 && super::MAX_CORES == 63);
 }
 
 /// A Reply object's body.
