@@ -416,9 +416,68 @@ pub fn over(dst: &mut [u32], dst_pitch: u32, src: &[u32], src_pitch: u32, src_si
     });
 }
 
+/// Screen rect `rect` (`[x0, y0, x1, y1)`) as only the layers `keep`
+/// names would show it on their own: `fill` (an opaque surface pixel)
+/// everywhere, then each kept layer of `stack` (bottom to top, with the
+/// heap its surfaces are in) src-over at its own opacity, within its own
+/// rect. A layer not kept adds nothing, so whatever another surface put
+/// under a transparent one never reaches the result. `None` when `rect`
+/// is empty or a kept layer's surface lies outside `heap`.
+pub fn alone(fill: u32, rect: [i32; 4], stack: &[(u32, Layer)], heap: &[u32], keep: &dyn Fn(u32) -> bool) -> Option<Vec<u32>> {
+    let w = u32::try_from(rect[2].checked_sub(rect[0])?).ok().filter(|&w| w > 0)?;
+    let h = u32::try_from(rect[3].checked_sub(rect[1])?).ok().filter(|&h| h > 0)?;
+    let mut dst = vec![fill | 0xff00_0000; w as usize * h as usize];
+    for (_, l) in stack.iter().filter(|(id, _)| keep(*id)) {
+        let [off, pitch, sw, sh] = l.surface;
+        let end = u64::from(off) + u64::from(pitch) * u64::from(sh.saturating_sub(1)) + u64::from(sw);
+        if sh > 0 && end > heap.len() as u64 {
+            return None;
+        }
+        let src = &heap[off as usize..];
+        // The layer's rect, within the picture, in picture pixels.
+        let c = |v: i32, lo: i32, n: u32| (i64::from(v) - i64::from(lo)).clamp(0, i64::from(n)) as u32;
+        let r = [c(l.rect[0], rect[0], w), c(l.rect[1], rect[1], h), c(l.rect[2], rect[0], w), c(l.rect[3], rect[1], h)];
+        let at = (l.origin[0].saturating_sub(rect[0]), l.origin[1].saturating_sub(rect[1]));
+        over(&mut dst, w, src, pitch, (sw, sh), r, at, l.opacity, 1);
+    }
+    Some(dst)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transparent_surface_alone_shows_the_fill_not_what_was_under_it() {
+        // Another app's opaque red surface under a wholly transparent one
+        // over the same rect (and a half-opaque blue square in its middle).
+        let (red, blue, fill) = (0xffff_0000u32, 0x8000_0080u32, 0xff20_2020u32);
+        let mut heap = vec![red; 16];
+        let mut top = vec![0u32; 16];
+        top[5] = blue;
+        heap.extend_from_slice(&top);
+        let stack = [(1, Layer::at([0, 4, 4, 4], 10, 10, 1.0)), (2, Layer::at([16, 4, 4, 4], 10, 10, 1.0))];
+        let rect = [10, 10, 14, 14];
+        let mine = alone(fill, rect, &stack, &heap, &|id| id == 2).unwrap();
+        assert_eq!(mine[0], fill, "the other app's red stays out");
+        assert_ne!(mine[5], fill, "the window's own pixels are in");
+        assert!(mine.iter().all(|&p| p != red && p >> 24 == 0xff));
+        // Control: with the red surface kept, it shows through.
+        let both = alone(fill, rect, &stack, &heap, &|_| true).unwrap();
+        assert_eq!(both[0], red);
+    }
+
+    #[test]
+    fn alone_clips_to_the_rect_and_refuses_a_surface_past_the_heap() {
+        let heap = vec![0xff00_ff00u32; 16];
+        // Shown at (0, 0); the picture is (2, 2)..(6, 6): only its corner overlaps.
+        let stack = [(7, Layer::at([0, 4, 4, 4], 0, 0, 1.0))];
+        let p = alone(0xff00_0000, [2, 2, 6, 6], &stack, &heap, &|_| true).unwrap();
+        assert_eq!((p[0], p[1], p[2], p[4 + 1]), (0xff00_ff00, 0xff00_ff00, 0xff00_0000, 0xff00_ff00));
+        assert!(alone(0, [2, 2, 2, 6], &stack, &heap, &|_| true).is_none());
+        let past = [(7, Layer::at([8, 4, 4, 4], 0, 0, 1.0))];
+        assert!(alone(0, [0, 0, 4, 4], &past, &heap, &|_| true).is_none());
+    }
 
     #[test]
     fn layout_matches_std430() {

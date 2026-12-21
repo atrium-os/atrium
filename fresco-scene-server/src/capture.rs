@@ -27,7 +27,8 @@ pub const BLACK: [u8; 4] = [0, 0, 0, 0xff];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum What {
     Screen,
-    /// One surface's screen rect, with every surface above it greyed.
+    /// One window on its own (composed by the renderer, see
+    /// [`cover_alone`]); [`cut`] refuses it.
     Surface(u32),
     /// `[x, y, w, h]` in screen pixels.
     Rect([i32; 4]),
@@ -139,9 +140,60 @@ pub fn layers(comp: &crate::window::Compositor) -> Vec<Layer> {
     comp.shown.iter().flatten().map(|l| Layer { id: u32::from(l.id), rect: l.rect, excluded: excluded(u32::from(l.id), &of) }).collect()
 }
 
+/// Whether surface `id` is `root` or hangs from it (a pop-up or slot of
+/// it, at any depth). The walk is bounded; past the bound the answer is no,
+/// so a cycle leaves the surface out of the picture.
+pub fn hangs_from(id: u32, root: u32, of: &dyn Fn(u32) -> Option<(bool, Option<u32>)>) -> bool {
+    let mut at = id;
+    for _ in 0..16 {
+        if at == root {
+            return true;
+        }
+        match of(at) {
+            Some((_, Some(parent))) => at = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The windows that make up window `root`'s own picture: it and what hangs
+/// from it.
+pub fn family(comp: &crate::window::Compositor, root: u32) -> std::collections::HashSet<u32> {
+    let of = |id: u32| -> Option<(bool, Option<u32>)> {
+        let w = comp.windows.get(&u16::try_from(id).ok()?)?;
+        let parent = w.popup.map(|p| p.parent).or(w.slot.map(|s| s.parent));
+        Some((w.capture_excluded, parent.map(u32::from)))
+    };
+    comp.windows.keys().map(|&k| u32::from(k)).filter(|&id| hangs_from(id, root, &of)).collect()
+}
+
+/// A surface picture composed alone (`px`, BGRA, of screen rect `r`) with
+/// what must never be in it painted over: its excluded members grey and
+/// the protected video of its members black. `protected` is (window,
+/// screen rect).
+pub fn cover_alone(px: Vec<u8>, r: [i32; 4], layers: &[Layer], family: &std::collections::HashSet<u32>, protected: &[(u32, [i32; 4])]) -> Result<Picture, Refused> {
+    let (w, h) = ((r[2] - r[0]).max(0) as u32, (r[3] - r[1]).max(0) as u32);
+    if px.len() != w as usize * h as usize * 4 {
+        return Err(Refused::Failed("the composed picture is not its rect's size".into()));
+    }
+    let mut pic = Picture { width: w, height: h, px };
+    for l in layers.iter().filter(|l| l.excluded && family.contains(&l.id)) {
+        paint(&mut pic, r, l.rect, HIDDEN);
+    }
+    for (_, p) in protected.iter().filter(|(win, _)| family.contains(win)) {
+        paint(&mut pic, r, *p, BLACK);
+    }
+    Ok(pic)
+}
+
 /// `region` of `frame`, with excluded surfaces grey and `protected` rects
-/// black; for a surface picture, every surface above it is grey too.
+/// black. A window's own picture is never cut from the screen (a
+/// transparent window would show what is under it): it is refused here.
 pub fn cut(frame: &Frame<'_>, what: What, layers: &[Layer], protected: &[[i32; 4]]) -> Result<Picture, Refused> {
+    if let What::Surface(_) = what {
+        return Err(Refused::Failed("a window's picture is composed on its own".into()));
+    }
     if frame.stride < frame.width as usize * 4 || frame.px.len() < frame.stride * frame.height as usize {
         return Err(Refused::Failed("the frame is smaller than it says".into()));
     }
@@ -153,14 +205,8 @@ pub fn cut(frame: &Frame<'_>, what: What, layers: &[Layer], protected: &[[i32; 4
         px.extend_from_slice(&frame.px[row..row + w * 4]);
     }
     let mut pic = Picture { width: w as u32, height: h as u32, px };
-    let above = match what {
-        What::Surface(id) => layers.iter().position(|l| l.id == id).map(|i| i + 1),
-        _ => None,
-    };
-    for (i, l) in layers.iter().enumerate() {
-        if l.excluded || above.is_some_and(|a| i >= a) {
-            paint(&mut pic, r, l.rect, HIDDEN);
-        }
+    for l in layers.iter().filter(|l| l.excluded) {
+        paint(&mut pic, r, l.rect, HIDDEN);
     }
     for p in protected {
         paint(&mut pic, r, *p, BLACK);
@@ -218,6 +264,10 @@ pub struct Gate {
 }
 
 impl Gate {
+    pub const fn new() -> Gate {
+        Gate { taken: std::collections::VecDeque::new(), busy: false }
+    }
+
     /// May a picture start `now`? If so, it is counted and in flight until
     /// [`Gate::done`].
     pub fn start(&mut self, now: Instant) -> Result<(), Refused> {
@@ -278,20 +328,14 @@ mod tests {
     }
 
     #[test]
-    fn a_surface_picture_greys_what_is_above_it() {
+    fn a_window_s_picture_is_never_cut_from_the_screen() {
         let px = frame();
         let f = Frame { px: &px, width: 8, height: 4, stride: 32 };
-        let layers = [
-            Layer { id: 1, rect: [0, 0, 8, 4], excluded: false },
-            Layer { id: 2, rect: [2, 0, 6, 4], excluded: false },
-            Layer { id: 3, rect: [5, 0, 8, 2], excluded: false },
-        ];
-        let p = cut(&f, What::Surface(2), &layers, &[]).unwrap();
-        assert_eq!((p.width, p.height), (4, 4), "only the surface's rect");
-        assert_eq!(at(&p, 0, 0), [2, 0, 9, 255], "offsets are the surface's");
-        assert_eq!(at(&p, 3, 0), HIDDEN, "the window above it is not in its picture");
-        assert_eq!(at(&p, 3, 3), [5, 3, 9, 255]);
-        assert_eq!(cut(&f, What::Surface(9), &layers, &[]), Err(Refused::UnknownSurface));
+        let layers = [Layer { id: 2, rect: [2, 0, 6, 4], excluded: false }];
+        assert!(matches!(cut(&f, What::Surface(2), &layers, &[]), Err(Refused::Failed(_))));
+        // Its rect, for the composed picture, is the window's own.
+        assert_eq!(region(What::Surface(2), 8, 4, &layers), Ok([2, 0, 6, 4]));
+        assert_eq!(region(What::Surface(9), 8, 4, &layers), Err(Refused::UnknownSurface));
     }
 
     #[test]
@@ -345,6 +389,41 @@ mod tests {
         assert!(excluded(3, &of), "and what hangs from that");
         assert!(!excluded(4, &of));
         assert!(excluded(5, &of), "a cycle fails closed");
+    }
+
+    #[test]
+    fn a_window_s_family_is_what_hangs_from_it() {
+        // 2 is the window, 3 its pop-up, 4 a slot in the pop-up, 5 another
+        // app's window, 6 and 7 a cycle.
+        let of = |id: u32| match id {
+            2 => Some((false, None)),
+            3 => Some((false, Some(2))),
+            4 => Some((false, Some(3))),
+            5 => Some((false, None)),
+            6 => Some((false, Some(7))),
+            7 => Some((false, Some(6))),
+            _ => None,
+        };
+        assert!([2, 3, 4].iter().all(|&id| hangs_from(id, 2, &of)));
+        assert!(!hangs_from(5, 2, &of) && !hangs_from(2, 3, &of));
+        assert!(!hangs_from(6, 2, &of), "a cycle is left out");
+    }
+
+    #[test]
+    fn an_alone_picture_covers_only_its_own_members() {
+        let r = [0, 0, 4, 2];
+        let layers = [
+            Layer { id: 2, rect: [0, 0, 4, 2], excluded: false },
+            Layer { id: 3, rect: [0, 0, 1, 1], excluded: true },
+            Layer { id: 5, rect: [3, 0, 4, 1], excluded: true },
+        ];
+        let fam: std::collections::HashSet<u32> = [2, 3].into();
+        let p = cover_alone(vec![9; 32], r, &layers, &fam, &[(2, [1, 1, 2, 2]), (5, [3, 1, 4, 2])]).unwrap();
+        assert_eq!(at(&p, 0, 0), HIDDEN, "its own excluded pop-up is grey");
+        assert_eq!(at(&p, 1, 1), BLACK, "its own protected video is black");
+        assert_eq!(at(&p, 3, 0), [9; 4], "another app's marks don't reach it");
+        assert_eq!(at(&p, 3, 1), [9; 4]);
+        assert!(cover_alone(vec![0; 3], r, &layers, &fam, &[]).is_err());
     }
 
     #[test]

@@ -771,7 +771,8 @@ pub struct WindowCaptureExcludePayload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WmCaptureWhat {
     Screen,
-    /// One surface, with what is above it greyed.
+    /// One window composed on its own, with its pop-ups and slots, over
+    /// an opaque fill: nothing under or over it is in the picture.
     Surface(u32),
     /// `[x, y, w, h]` in screen pixels.
     Rect([i32; 4]),

@@ -536,7 +536,25 @@ impl<'a> Backend<'a> {
             Backend::Gpu(_) => Err("the gpu renderer draws into scanout; no read-back".into()),
         }
     }
+
+    /// Screen rect `rect` as only the windows `keep` names show it, over
+    /// an opaque fill, BGRA8 (screenshot.md §3.1: a window's own picture
+    /// holds nothing of what is under or over it). Only the compute
+    /// renderer keeps each window's surface apart; the others refuse.
+    pub fn alone(&self, rect: [i32; 4], keep: &dyn Fn(u32) -> bool) -> Result<Vec<u8>> {
+        match self {
+            Backend::Compute(c) => {
+                let px = fresco_compute::compose::alone(ALONE_FILL, rect, &c.stack, &c.heap, keep)
+                    .ok_or("the window's surfaces are not where the last frame left them")?;
+                Ok(px.iter().flat_map(|w| w.to_le_bytes()).collect())
+            }
+            _ => Err("this renderer can't take one window on its own".into()),
+        }
+    }
 }
+
+/// What a window's own picture shows where the window shows nothing.
+const ALONE_FILL: u32 = 0xff1e_1e1e;
 
 /// The compute renderer on Tier-2: each window rastered into its own
 /// surface (skipped when its tiles' signatures are unchanged), then the
@@ -565,6 +583,9 @@ pub struct Compute {
     /// surface holds, and the frame packed from it: an unchanged window
     /// is neither packed nor rastered again.
     keys: HashMap<u32, (u64, Arc<fresco_compute::Frame>)>,
+    /// The layers of the last compose by window id, bottom to top: what a
+    /// window's own picture is composed from.
+    stack: Vec<(u32, Layer)>,
 }
 
 /// Where the installer puts frescod's precompiled Tier-2 kernels
@@ -648,6 +669,7 @@ impl Compute {
             fill_drops: Vec::new(),
             sprites: HashMap::new(),
             keys: HashMap::new(),
+            stack: Vec::new(),
         })
     }
 
@@ -788,6 +810,7 @@ impl Compute {
         }
         let t_compose = std::time::Instant::now();
         let layers = self.surfaces.layers(&f.windows);
+        self.stack = f.windows.iter().filter(|w| self.surfaces.map.contains_key(&w.id)).map(|w| w.id).zip(layers.iter().copied()).collect();
         let c = Compose::new(&layers, self.width, self.height, self.width, self.heap.len() as u32);
         if self.composed.as_ref() == Some(&layers) {
             // The same stack: compose again only where a surface changed.

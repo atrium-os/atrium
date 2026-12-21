@@ -206,3 +206,51 @@ High), all taken in:
   forum-wm `capture::tests` (4). forum-wm type-checks for
   aarch64-unknown-freebsd (its binary doesn't build on Linux).
 - Not yet run in a VM.
+
+The S0 recheck (report 1afc499cb) found two Lows. R-L1: a uid reused for
+a new app instance inherited the old one's ask state, and the registry
+cache key was mtime only. Now an instance's ask remembers its `Caller`
+and a different caller on the same uid starts afresh (test
+`a_reused_uid_starts_afresh`), and the cache key is dev, ino, size,
+mtime and ctime to the nanosecond. R-L2 (at Take, the asking connection
+must still be open and a fresh registry read must name the same
+`Caller` before the picture goes anywhere) is for S2.
+
+**S1 (2026-12-21).** frescod takes the picture; the op is
+`OP_WM_CAPTURE` (0x052f) on the window-management socket rather than a
+new `OP_CAPTURE` on the client socket, so reachability gates it first.
+Then frescod checks the peer's uid against Forum's (`forum_uid()`), so
+the other holders of the WM socket are refused too.
+
+- fresco-protocol: `WmCapturePayload { what: Screen | Surface(id) |
+  Rect([x, y, w, h]) }`, `WmCaptureReply { ok, width, height, reason }`
+  with one fd, a memfd of BGRA rows sealed against write, grow, shrink
+  and further seals. `OP_WINDOW_CAPTURE_EXCLUDE` (0x050e, one-way, the
+  window's owner only) marks a window to keep out of pictures.
+- fresco-scene-server `capture`: `region` (clipped, at most 2^25 pixels),
+  `cut` (the screen or an area copied from the frame, excluded windows
+  and what hangs from them grey, protected video black), `family` and
+  `cover_alone` (a window's own picture), `sealed_memfd`, `Gate` (one at a
+  time, at most 4 a second).
+- **A window's own picture is composed alone** (the review's rule: a
+  transparent full-screen window would otherwise be a picture of the
+  whole screen). `fresco_compute::compose::alone` composes only the
+  window, its pop-ups and slots, and its video layers, over an opaque
+  fill, from the surfaces the frame was just composed from; another
+  window's pixels never enter it. `cut` refuses `Surface`. Test
+  `a_transparent_surface_alone_shows_the_fill_not_what_was_under_it`
+  (another app's red under a transparent window comes out as the fill;
+  the control with both kept shows the red).
+- frescod `capture`: a request waits (at most 1 s) for the next frame;
+  the render loops (display, headless, boot framebuffer) answer it right
+  after composing, and a waiting request forces a composed frame where
+  a span would have been scanned out straight.
+- Renderers: the screen and areas come from `read_pixels` (compute,
+  Vulkan). A window's own picture needs the compute renderer, which keeps
+  each window's surface apart; Vulkan and the GPU renderer refuse it, and
+  the GPU renderer refuses the screen too (it has no read-back). Making
+  those work is a later step.
+- Tests: fresco-scene-server `capture::tests` (9), fresco-compute
+  `compose::tests::alone*` (2). frescod type-checks for
+  aarch64-unknown-freebsd; the headless frescod check in §7 is owed with
+  the VM runs.

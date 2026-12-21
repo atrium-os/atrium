@@ -420,11 +420,58 @@ pub static POPUP_GRANTED: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std
 pub static WM_PADS: std::sync::OnceLock<fn() -> Vec<fresco_protocol::WmPad>> = std::sync::OnceLock::new();
 pub static WM_PAD_RELEASE: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
 /// Read-only F6 / slot-cadence snapshot for Game Mode (`OP_WM_GAME_ACTIVITY`).
+/// Take a picture of the next frame (`OP_WM_CAPTURE`; crate::capture in
+/// frescod), waking the render loop with the given call. Unset: none.
+pub static WM_CAPTURE: std::sync::OnceLock<fn(fresco_scene_server::capture::What, &dyn Fn()) -> Result<fresco_scene_server::capture::Picture, fresco_scene_server::capture::Refused>> = std::sync::OnceLock::new();
 pub static WM_GAME_ACTIVITY: std::sync::OnceLock<fn() -> Vec<fresco_protocol::WmWindowActivity>> = std::sync::OnceLock::new();
 /// Record genuine slot/frame commits `(window_id, owner_uid)` (never `OP_WM_SET_RENDERING`).
 pub static NOTE_FRAME_COMMIT: std::sync::OnceLock<fn(u32, u32)> = std::sync::OnceLock::new();
 /// Remove cadence tracking when a window is destroyed.
 pub static NOTE_WINDOW_DESTROYED: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
+
+/// The answer to `OP_WM_CAPTURE` from `uid`: a sealed memfd of the
+/// picture, or why not. Anyone but Forum is refused before anything is
+/// taken.
+fn capture_reply(op: u16, payload: &[u8], uid: Option<u32>, redraw: &crate::redraw::Redraw) -> Outbound {
+    use fresco_protocol::{WmCaptureReply, WmCaptureWhat};
+    use fresco_scene_server::capture::{sealed_memfd, What};
+    let refuse = |reason: String| Outbound {
+        op,
+        flags: flag::IS_RESPONSE,
+        payload: fresco_protocol::encode(&WmCaptureReply { reason, ..Default::default() }).unwrap_or_default(),
+        fds: Vec::new(),
+    };
+    match (uid, crate::activation::forum_uid()) {
+        (Some(u), Some(f)) if u == f => {}
+        _ => return refuse("only Forum takes pictures of the screen".into()),
+    }
+    let what = match fresco_protocol::decode::<fresco_protocol::WmCapturePayload>(payload) {
+        Ok(p) => match p.what {
+            WmCaptureWhat::Screen => What::Screen,
+            WmCaptureWhat::Surface(id) => What::Surface(id),
+            WmCaptureWhat::Rect(r) => What::Rect(r),
+        },
+        Err(_) => return error_reply(op, &DispatchError::BadPayload),
+    };
+    let Some(ask) = WM_CAPTURE.get() else {
+        return refuse("this frescod takes no pictures".into());
+    };
+    let pic = match ask(what, &|| redraw.wake()) {
+        Ok(p) => p,
+        Err(e) => return refuse(e.to_string()),
+    };
+    let fd = match sealed_memfd(&pic.px) {
+        Ok(fd) => fd,
+        Err(e) => return refuse(format!("couldn't hand the picture over: {e}")),
+    };
+    let reply = WmCaptureReply { ok: true, width: pic.width, height: pic.height, reason: String::new() };
+    Outbound {
+        op,
+        flags: flag::IS_RESPONSE,
+        payload: fresco_protocol::encode(&reply).unwrap_or_default(),
+        fds: vec![Arc::new(fd)],
+    }
+}
 
 /// Who an event goes to (threat model §2.5.2 "input splits the same way").
 /// Every event names a window. It reaches that window's owner and the WM
@@ -939,6 +986,15 @@ pub fn reader_loop(
 
         /* The user's override of exclusive pad claims, from the WM only
          * (reaching the WM socket is the grant, as for every OP_WM_*). */
+        /* A picture of the screen (screenshot.md §3.1): forum-wm alone,
+         * which asks the person first; other window managers' clients
+         * hold the WM socket too, so the uid is checked as well. The
+         * reader waits for the next frame (at most a second): forum-wm's
+         * later requests on this connection wait with it. */
+        if wm_grant && msg.op == fresco_protocol::control::OP_WM_CAPTURE {
+            let _ = out.send(capture_reply(msg.op, &msg.payload, peer_uid, &redraw));
+            continue;
+        }
         if wm_grant && msg.op == fresco_protocol::control::OP_WM_PADS {
             let pads = WM_PADS.get().map(|f| f()).unwrap_or_default();
             let payload = fresco_protocol::encode(&fresco_protocol::WmPadsReply { pads }).unwrap_or_default();
