@@ -46,6 +46,12 @@ pub const THREAD_BITS: u8 = 11;
 /// A SchedContext object, as a power of two.
 pub const SCHED_CONTEXT_BITS: u8 = 7;
 
+/// An endpoint object, as a power of two: the kernel's own slot and
+/// the two ends of its queue (design decision C-D5).
+pub const ENDPOINT_BITS: u8 = 8;
+/// A Reply object, as a power of two.
+pub const REPLY_BITS: u8 = 6;
+
 /// The most memory one `Retype` zeroes.
 const MAX_RETYPE_BYTES: u64 = 1 << MAX_FRAME_BITS;
 
@@ -251,6 +257,18 @@ fn without(rights: Rights, taken: Rights) -> Rights {
 
 fn badgeable(kind: ObjectType) -> bool {
     matches!(kind, ObjectType::Endpoint | ObjectType::Notification)
+}
+
+/// What `Kernel::derivable` found: the source, and what the new
+/// capability and the count it is counted in will be.
+pub(crate) struct Derived {
+    s: SlotAt,
+    cap: CapWord,
+    depth: u16,
+    badge: u64,
+    minting: bool,
+    is: Option<GrantFor>,
+    count: u32,
 }
 
 /// The kernel's capability state: the memory, and the two things that
@@ -532,7 +550,7 @@ impl<M: Mem> Kernel<M> {
         u16::try_from(self.word(s, slot::DEPTH)?).map_err(|_| Fault::Corrupt(s.at()))
     }
 
-    fn stamp(&mut self) -> Result<u64, Fault> {
+    pub(crate) fn stamp(&mut self) -> Result<u64, Fault> {
         let now = self.clock;
         self.clock = now.checked_add(1).ok_or(Fault::BadAddress(now))?;
         Ok(now)
@@ -741,8 +759,9 @@ impl<M: Mem> Kernel<M> {
 
     /// Empty a slot that has no children and is not a zombie. If it
     /// held the last capability to its object the object goes: at
-    /// once, or, for a CNode and for a thread whose root CNode takes
-    /// steps to let go, by turning the slot into a zombie.
+    /// once, or, for a CNode, for a thread whose root CNode takes
+    /// steps to let go and for an endpoint with threads waiting, by
+    /// turning the slot into a zombie.
     pub(crate) fn clear_leaf(&mut self, node: SlotAt) -> Result<(), Fault> {
         let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
         if self.first(node)?.is_some() || cap.zombie {
@@ -750,9 +769,12 @@ impl<M: Mem> Kernel<M> {
         }
         let o = cap.object;
         let rooted = cap.kind == ObjectType::Thread && self.root_stays(o)?;
-        if o.caps(&self.mem)? == 1 && (cap.kind == ObjectType::CNode || rooted) {
+        let waited_at =
+            cap.kind == ObjectType::Endpoint && o.queue(&self.mem, self.keys)?.is_some();
+        if o.caps(&self.mem)? == 1 && (cap.kind == ObjectType::CNode || rooted || waited_at) {
             // Stay in the slot and in the tree until the CNode is
-            // empty, or the thread's root CNode has been dealt with.
+            // empty, the thread's root CNode has been dealt with, or
+            // every thread waiting at the endpoint has been woken.
             self.end_revoke(node)?;
             node.set_zombie(&mut self.mem, true)?;
             o.set_dying(&mut self.mem, true)?;
@@ -938,6 +960,14 @@ impl<M: Mem> Kernel<M> {
         let root_memory = root.parent(&self.mem, self.keys)?;
         // Members first, the root itself last.
         let cur = root.head(&self.mem, self.keys)?.unwrap_or(root);
+        // An endpoint has no slots to empty: it has threads to wake,
+        // one a step.
+        if cur.kind(&self.mem)? == ObjectType::Endpoint {
+            if let Some((thread, _)) = self.first_waiter(cur)? {
+                self.cancel_wait(thread, Error::PeerGone)?;
+                return Ok(false);
+            }
+        }
         let mut scan = cur.scan(&self.mem)?;
         // The slots a user could name: all but the first.
         let limit = cur.slots(&self.mem)?.checked_sub(1).ok_or(corrupt)?;
@@ -1199,18 +1229,20 @@ impl<M: Mem> Kernel<M> {
         self.derive_into(src, d, dst.cnode, mask, badge, make)
     }
 
-    /// `derive` into a slot the caller vouches for: a CNode's slot
-    /// already found, or one of a thread's own, which no name a cell
-    /// can give reaches. `inside` is the CNode or the thread.
-    pub(crate) fn derive_into(
-        &mut self,
+    /// Everything that can refuse `derive_into`, and what it would
+    /// write. Reads only. `more` is how many capabilities the call in
+    /// progress will already have added to the same count by the time
+    /// this one is made: a message's items are all checked before any
+    /// is moved.
+    pub(crate) fn derivable(
+        &self,
         src: SlotName,
         d: SlotAt,
         inside: Header,
-        mask: Rights,
         badge: Option<u64>,
         make: Option<GrantFor>,
-    ) -> Result<(), Stop> {
+        more: u32,
+    ) -> Result<Derived, Stop> {
         let s = self.validate(src)?;
         let cap = self.cap(s)?.filter(|c| !c.zombie).ok_or(Error::EmptySlot)?;
         if !d.is_empty(&self.mem)? {
@@ -1258,7 +1290,42 @@ impl<M: Mem> Kernel<M> {
         } else {
             cap.object.caps(&self.mem)?
         };
-        let count = count.checked_add(1).ok_or(Error::NoMemory)?;
+        let count = count
+            .checked_add(more)
+            .and_then(|c| c.checked_add(1))
+            .ok_or(Error::NoMemory)?;
+        Ok(Derived {
+            s,
+            cap,
+            depth,
+            badge,
+            minting,
+            is,
+            count,
+        })
+    }
+
+    /// `derive` into a slot the caller vouches for: a CNode's slot
+    /// already found, or one of a thread's own, which no name a cell
+    /// can give reaches. `inside` is the CNode or the thread.
+    pub(crate) fn derive_into(
+        &mut self,
+        src: SlotName,
+        d: SlotAt,
+        inside: Header,
+        mask: Rights,
+        badge: Option<u64>,
+        make: Option<GrantFor>,
+    ) -> Result<(), Stop> {
+        let Derived {
+            s,
+            cap,
+            depth,
+            badge,
+            minting,
+            is,
+            count,
+        } = self.derivable(src, d, inside, badge, make, 0)?;
         // Commit. Nothing below is refused.
         let born = self.stamp()?;
         if cap.device.is_some() {
@@ -1294,6 +1361,36 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
+    /// Everything that can refuse `move_cap`: the two slots and the
+    /// capability. Reads only.
+    pub(crate) fn movable(
+        &self,
+        src: SlotName,
+        dst: SlotName,
+    ) -> Result<(SlotAt, SlotAt, CapWord), Stop> {
+        let s = self.validate(src)?;
+        let d = self.validate(dst)?;
+        let cap = self.cap(s)?.filter(|c| !c.zombie).ok_or(Error::EmptySlot)?;
+        if !d.is_empty(&self.mem)? {
+            return Err(Error::OccupiedSlot.into());
+        }
+        // A capability to untyped memory with nothing above it in the
+        // tree is one made at boot. It stays in a CNode made at boot
+        // (review finding C-L1): in a CNode made from memory a
+        // destruction from other memory could drop it and leave what
+        // was made through it out of any revoke's reach.
+        if self.link(s, slot::PREV)?.is_none()
+            && cap.kind == ObjectType::Untyped
+            && dst.cnode.parent(&self.mem, self.keys)?.is_some()
+        {
+            return Err(Error::BadArgument.into());
+        }
+        if cap.revoking || self.blocked(dst.cnode)? {
+            return Err(Error::RevokeInProgress.into());
+        }
+        Ok((s, d, cap))
+    }
+
     /// Move the capability in `src` to the empty slot `dst`, with its
     /// place in the derivation tree. A capability with a revoke in
     /// progress on it stays where it is.
@@ -1303,27 +1400,8 @@ impl<M: Mem> Kernel<M> {
     /// `BadArgument` for a capability to untyped memory made at boot and
     /// a destination in a CNode that was not.
     pub fn move_cap(&mut self, src: SlotName, dst: SlotName) -> Result<(), Stop> {
-        let s = self.validate(src)?;
-        let d = self.validate(dst)?;
-        let cap = self.cap(s)?.filter(|c| !c.zombie).ok_or(Error::EmptySlot)?;
-        if !d.is_empty(&self.mem)? {
-            return Err(Error::OccupiedSlot.into());
-        }
+        let (s, d, _) = self.movable(src, dst)?;
         let prev = self.link(s, slot::PREV)?;
-        // A capability to untyped memory with nothing above it in the
-        // tree is one made at boot. It stays in a CNode made at boot
-        // (review finding C-L1): in a CNode made from memory a
-        // destruction from other memory could drop it and leave what
-        // was made through it out of any revoke's reach.
-        if prev.is_none()
-            && cap.kind == ObjectType::Untyped
-            && dst.cnode.parent(&self.mem, self.keys)?.is_some()
-        {
-            return Err(Error::BadArgument.into());
-        }
-        if cap.revoking || self.blocked(dst.cnode)? {
-            return Err(Error::RevokeInProgress.into());
-        }
         // At most four links point at `src`: from whatever is before
         // it, from whatever is after it, and from its first and last
         // child.
@@ -1418,7 +1496,7 @@ impl<M: Mem> Kernel<M> {
         size_bits: u8,
         dsts: &[SlotName],
     ) -> Result<(), Stop> {
-        // The other kinds are not built yet (step K4), or are
+        // The other kinds are not built yet (a notification), or are
         // made by a call of their own that asks for more than memory
         // (a DMA domain: `make_dma_domain`).
         if !matches!(
@@ -1430,6 +1508,8 @@ impl<M: Mem> Kernel<M> {
                 | ObjectType::PageTable
                 | ObjectType::Thread
                 | ObjectType::SchedContext
+                | ObjectType::Endpoint
+                | ObjectType::Reply
         ) {
             return Err(Error::WrongKind.into());
         }
@@ -1496,6 +1576,8 @@ impl<M: Mem> Kernel<M> {
             ObjectType::PageTable if size_bits == 0 => PAGE_TABLE_BITS,
             ObjectType::Thread if size_bits == 0 => THREAD_BITS,
             ObjectType::SchedContext if size_bits == 0 => SCHED_CONTEXT_BITS,
+            ObjectType::Endpoint if size_bits == 0 => ENDPOINT_BITS,
+            ObjectType::Reply if size_bits == 0 => REPLY_BITS,
             _ => return Err(Error::BadArgument.into()),
         };
         if bits > ubits {

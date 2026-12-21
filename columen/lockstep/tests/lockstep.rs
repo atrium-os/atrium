@@ -26,9 +26,12 @@
 use columen_abi::ObjectType;
 use columen_core::{
     ArrayMem, Boot, DeviceMemory, DevicePlace, Header, Kernel, Keys, Mem, Phys, SlotAt, SlotName,
-    Stop, BOOT_UNTYPED_INDEX, HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
+    Stop, Waiting, BOOT_UNTYPED_INDEX, HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES,
+    SLOT_WORDS,
 };
-use columen_model::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State};
+use columen_model::{
+    Accept, Access, Error, Give, Kind, Kinds, Named, ObjId, Progress, Rights, SlotRef, State, Wait,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Slots a user can name in each CNode; the kernel's CNode has one more.
@@ -117,6 +120,16 @@ enum Op {
     Fault(ObjId),
     /// A revoke as the call of this thread.
     RevokeAs(ObjId, SlotRef, u32),
+    /// A call by this thread: its endpoint capability, what it offers,
+    /// where it takes what comes with the answer, what it accepts.
+    Call(ObjId, A, Vec<(A, Give)>, Vec<A>, Accept, u32),
+    /// A receive by this thread: its endpoint capability, its Reply
+    /// capability, where it takes capabilities, what it accepts.
+    Recv(ObjId, A, A, Vec<A>, Accept, u32),
+    /// An answer through the Reply capability in the slot.
+    Reply(SlotRef, Vec<(SlotRef, Give)>),
+    /// A send to a receiver that waits, or not at all.
+    SendNow(SlotRef, Vec<(SlotRef, Give)>, u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,8 +169,75 @@ fn addr(a: A) -> columen_abi::SlotAddr {
     }
 }
 
+const ALL_KINDS: [Kind; 14] = [
+    Kind::Untyped,
+    Kind::CNode,
+    Kind::Endpoint,
+    Kind::Notification,
+    Kind::Frame,
+    Kind::AddressSpace,
+    Kind::DmaDomain,
+    Kind::PageTable,
+    Kind::ExecGrant,
+    Kind::IommuControl,
+    Kind::Thread,
+    Kind::SchedContext,
+    Kind::SchedControl,
+    Kind::Reply,
+];
+
+fn give(g: Give) -> columen_core::Give {
+    match g {
+        Give::Move => columen_core::Give::Move,
+        Give::Copy(mask) => columen_core::Give::Copy(rights(mask)),
+    }
+}
+
+/// The kernel's form of what a receiver accepts: the same kinds.
+fn accepts(a: Accept) -> columen_core::Accept {
+    let mut kinds = columen_core::Kinds::NONE;
+    for kind in ALL_KINDS {
+        if a.kinds.contains(kind) {
+            kinds = kinds.with(kind_of(kind));
+        }
+    }
+    columen_core::Accept {
+        moved: a.moved,
+        owner: a.owner,
+        kinds,
+    }
+}
+
 #[derive(Default, Debug)]
 struct Seen {
+    /// Waiting: states seen with a caller in a queue, a receiver in a
+    /// queue, a caller held for its answer; with a thread whose wait
+    /// was ended from outside, whose endpoint or Reply object went,
+    /// that was sent away with an error of its own.
+    callers_queued: u64,
+    receivers_queued: u64,
+    held_for_answer: u64,
+    cancelled: u64,
+    peer_gone: u64,
+    sent_away: u64,
+    /// Meetings: a call that found a receiver, a receive that found a
+    /// caller, answers, sends; and those that carried capabilities.
+    met_by_call: u64,
+    met_by_recv: u64,
+    answered: u64,
+    sent: u64,
+    carried_by_call: u64,
+    carried_by_recv: u64,
+    carried_by_answer: u64,
+    carried_by_send: u64,
+    /// A message after which the capabilities to frames of device
+    /// memory were not where they had been.
+    device_in_message: u64,
+    /// Endpoints seen being destroyed, and set aside in their own
+    /// slot; queues that went from one kind of thread to the other.
+    endpoint_zombies: u64,
+    endpoints_set_aside: u64,
+    queue_turns: u64,
     /// SchedContexts bound, threads that can run in a space, threads
     /// with a revoke, threads being destroyed, threads that are or
     /// have a husk, threads holding the last capability to their root.
@@ -262,6 +342,11 @@ struct World {
     /// the kernel: the device untyped object each is part of, its
     /// offset there and its size.
     devices: HashMap<u16, (u16, u64, u8)>,
+    /// Whether the generator makes calls that wait.
+    ipc: bool,
+    /// Each endpoint's queue as it was last read: the endpoint's birth
+    /// stamp, whether receivers waited, and the threads.
+    queues: HashMap<u16, (u64, bool, Vec<u16>)>,
 }
 
 fn rights(r: Rights) -> columen_abi::Rights {
@@ -285,7 +370,9 @@ fn kind_of(k: Kind) -> ObjectType {
         Kind::Thread => ObjectType::Thread,
         Kind::SchedContext => ObjectType::SchedContext,
         Kind::SchedControl => ObjectType::SchedControl,
-        other => panic!("kind {other:?} is not built in the kernel yet"),
+        Kind::Endpoint => ObjectType::Endpoint,
+        Kind::Reply => ObjectType::Reply,
+        Kind::Notification => ObjectType::Notification,
     }
 }
 
@@ -309,6 +396,11 @@ fn error_name(e: columen_abi::Error) -> &'static str {
         E::Sealed => "Sealed",
         E::MappingConflict => "MappingConflict",
         E::NotSealed => "NotSealed",
+        E::NotReady => "NotReady",
+        E::PeerGone => "PeerGone",
+        E::ReplyUsed => "ReplyUsed",
+        E::NotAccepted => "NotAccepted",
+        E::Cancelled => "Cancelled",
         other => panic!("the kernel answered {other:?}, which no call here can"),
     }
 }
@@ -332,6 +424,11 @@ fn model_error_name(e: Error) -> &'static str {
         Error::Sealed => "Sealed",
         Error::MappingConflict => "MappingConflict",
         Error::NotSealed => "NotSealed",
+        Error::NotReady => "NotReady",
+        Error::PeerGone => "PeerGone",
+        Error::ReplyUsed => "ReplyUsed",
+        Error::NotAccepted => "NotAccepted",
+        Error::Cancelled => "Cancelled",
         // The model's table of objects is a thing of the model. The
         // world is sized so that memory runs out first.
         other => panic!("the model answered {other:?}: the world is too small or the model broke"),
@@ -448,6 +545,8 @@ impl World {
             full,
             sched,
             devices: HashMap::new(),
+            ipc: false,
+            queues: HashMap::new(),
         };
         if device {
             let slot = S::device_untyped_slot();
@@ -696,6 +795,19 @@ impl World {
                 self.seen.moved_running += 1;
             }
         }
+        // Callers in a queue with what they offer, and where the
+        // capabilities to frames of device memory are.
+        let offering: Vec<(ObjId, usize)> = self
+            .threads()
+            .into_iter()
+            .filter_map(|t| match self.model.wait_of(t) {
+                Some(Wait::Calling { items, .. }) => Some((t, items.iter().flatten().count())),
+                _ => None,
+            })
+            .collect();
+        let device_frames =
+            |w: &World| w.slots_where(|c| c.is_some_and(|c| w.devices.contains_key(&c.obj.0)));
+        let device_before = device_frames(self);
         let (m, k) = match op {
             Op::Retype {
                 untyped,
@@ -1028,7 +1140,104 @@ impl World {
                     |p| p == columen_core::Progress::Done,
                 ),
             ),
+            Op::Call(t, via, items, into, accept, budget) => {
+                let given: Vec<_> = items.iter().map(|(a, g)| (addr(*a), give(*g))).collect();
+                let taking: Vec<_> = into.iter().map(|a| addr(*a)).collect();
+                (
+                    from_model(
+                        self.model.call_at(*t, *via, items, into, *accept, *budget),
+                        |p| p == Progress::Done,
+                    ),
+                    from_kernel(
+                        self.kernel.call(
+                            self.headers[&t.0],
+                            addr(*via),
+                            &given,
+                            &taking,
+                            accepts(*accept),
+                            *budget,
+                        ),
+                        |p| p == columen_core::Progress::Done,
+                    ),
+                )
+            }
+            Op::Recv(t, at, by, into, accept, budget) => {
+                let taking: Vec<_> = into.iter().map(|a| addr(*a)).collect();
+                (
+                    from_model(
+                        self.model.recv_at(*t, *at, *by, into, *accept, *budget),
+                        |p| p == Progress::Done,
+                    ),
+                    from_kernel(
+                        self.kernel.recv(
+                            self.headers[&t.0],
+                            addr(*at),
+                            addr(*by),
+                            &taking,
+                            accepts(*accept),
+                            *budget,
+                        ),
+                        |p| p == columen_core::Progress::Done,
+                    ),
+                )
+            }
+            Op::Reply(r, items) => {
+                let given: Vec<_> = items
+                    .iter()
+                    .map(|(s, g)| (self.name(*s), give(*g)))
+                    .collect();
+                (
+                    from_model(self.model.reply(*r, items), |()| true),
+                    from_kernel(self.kernel.reply(self.name(*r), &given), |()| true),
+                )
+            }
+            Op::SendNow(via, items, budget) => {
+                let given: Vec<_> = items
+                    .iter()
+                    .map(|(s, g)| (self.name(*s), give(*g)))
+                    .collect();
+                (
+                    from_model(self.model.send_now(*via, items, *budget), |p| {
+                        p == Progress::Done
+                    }),
+                    from_kernel(
+                        self.kernel.send_now(self.name(*via), &given, *budget),
+                        |p| p == columen_core::Progress::Done,
+                    ),
+                )
+            }
         };
+        if m == Ok(true) {
+            let answering =
+                |w: &World, t: ObjId| matches!(w.model.wait_of(t), Some(Wait::Answering { .. }));
+            let message = match op {
+                Op::Call(t, _, items, ..) if answering(self, *t) => {
+                    self.seen.met_by_call += 1;
+                    self.seen.carried_by_call += u64::from(!items.is_empty());
+                    true
+                }
+                Op::Recv(t, ..) if self.model.wait_of(*t).is_none() => {
+                    self.seen.met_by_recv += 1;
+                    self.seen.carried_by_recv +=
+                        u64::from(offering.iter().any(|(c, n)| *n > 0 && answering(self, *c)));
+                    true
+                }
+                Op::Reply(_, items) => {
+                    self.seen.answered += 1;
+                    self.seen.carried_by_answer += u64::from(!items.is_empty());
+                    true
+                }
+                Op::SendNow(_, items, _) => {
+                    self.seen.sent += 1;
+                    self.seen.carried_by_send += u64::from(!items.is_empty());
+                    true
+                }
+                _ => false,
+            };
+            if message && device_frames(self) != device_before {
+                self.seen.device_in_message += 1;
+            }
+        }
         if let Op::At(_, at) = op {
             let through = format!("{at:?}").contains("via: Some");
             match m {
@@ -1202,6 +1411,17 @@ impl World {
             assert_eq!(h.is_parked(mem).unwrap(), o.parked, "parked: {ctx}");
             assert_eq!(h.is_zeroed(mem).unwrap(), o.zeroed, "zeroed: {ctx}");
             assert_eq!(h.is_device(mem).unwrap(), o.device, "device: {ctx}");
+            // What only one kind has is a fault to ask of another, and
+            // nothing but a thread waits.
+            if kind != Kind::Endpoint {
+                assert!(h.queue(mem, KEYS).is_err(), "{ctx}");
+            }
+            if kind != Kind::Reply {
+                assert!(h.held(mem, KEYS).is_err(), "{ctx}");
+            }
+            if kind != Kind::Thread {
+                assert_eq!(h.wait(mem, KEYS).unwrap(), None, "{ctx}");
+            }
             if kind == Kind::Frame {
                 assert_eq!(h.is_sealed(mem).unwrap(), o.sealed, "sealed: {ctx}");
                 assert_eq!(h.cpu_writers(mem).unwrap(), o.cpu_writers, "{ctx}");
@@ -1259,8 +1479,12 @@ impl World {
                         self.seen.capless_memory += 1;
                     }
                 }
-                Kind::CNode | Kind::Thread => {
-                    let slots = if kind == Kind::CNode { CN + 1 } else { 3 };
+                Kind::CNode | Kind::Thread | Kind::Endpoint => {
+                    let slots = match kind {
+                        Kind::CNode => CN + 1,
+                        Kind::Thread => 3,
+                        _ => 1,
+                    };
                     assert_eq!(h.slots(mem).unwrap() as usize, slots, "{ctx}");
                     assert_eq!(h.scan(mem).unwrap(), u32::from(o.scan), "scan: {ctx}");
                     assert_eq!(
@@ -1278,7 +1502,47 @@ impl World {
                     );
                     assert_eq!(h.husk(mem, KEYS).unwrap(), object(o.husk), "husk: {ctx}");
                     self.compare_slots(ObjId(id), h, kind, &ctx);
+                    if kind == Kind::Endpoint {
+                        let (receivers, threads) = self.compare_queue(ObjId(id), h, &ctx);
+                        // Callers and receivers never wait together,
+                        // so a queue that held one kind and holds the
+                        // other was empty in between: no thread is in
+                        // both.
+                        if let Some((born, were, old)) = self.queues.get(&id) {
+                            if *born == o.born && *were != receivers && !threads.is_empty() {
+                                assert!(
+                                    old.iter().all(|t| !threads.contains(t)),
+                                    "the queue changed kind with a thread in it: {ctx}"
+                                );
+                                self.seen.queue_turns += 1;
+                            }
+                        }
+                        if threads.is_empty() {
+                            self.queues.remove(&id);
+                        } else {
+                            self.queues.insert(id, (o.born, receivers, threads));
+                        }
+                        if o.dying {
+                            self.seen.endpoint_zombies += 1;
+                        }
+                        if o.zombie_slot.is_some_and(|z| z.index == S::PARK_INDEX) {
+                            self.seen.endpoints_set_aside += 1;
+                        }
+                    }
                     if kind == Kind::Thread {
+                        let (wait, answer) = self.compare_wait(ObjId(id), h, &ctx);
+                        match wait {
+                            Some(Waiting::Calling(_)) => self.seen.callers_queued += 1,
+                            Some(Waiting::Receiving(..)) => self.seen.receivers_queued += 1,
+                            Some(Waiting::Answering(_)) => self.seen.held_for_answer += 1,
+                            None => {}
+                        }
+                        match answer {
+                            Some(Err("Cancelled")) => self.seen.cancelled += 1,
+                            Some(Err("PeerGone")) => self.seen.peer_gone += 1,
+                            Some(Err(_)) => self.seen.sent_away += 1,
+                            _ => {}
+                        }
                         let [ready, revokes, zombie, husk, sole] =
                             self.compare_thread(ObjId(id), h, &ctx);
                         self.seen.threads_ready += ready;
@@ -1304,6 +1568,13 @@ impl World {
                     }
                 }
                 Kind::Frame | Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl => {}
+                Kind::Reply => {
+                    assert_eq!(
+                        h.held(mem, KEYS).unwrap(),
+                        self.model.held_by(ObjId(id)).map(|t| self.headers[&t.0]),
+                        "holds: {ctx}"
+                    );
+                }
                 Kind::SchedContext => {
                     assert_eq!(
                         h.sched(mem, KEYS).unwrap(),
@@ -1514,9 +1785,181 @@ impl World {
         ]
     }
 
+    /// An endpoint's queue: the threads the model has waiting there,
+    /// longest first, are the kernel's list from its first to its
+    /// last, each naming the one before and the one after. Returns
+    /// whether they are receivers, and which they are.
+    fn compare_queue(&self, id: ObjId, h: Header, ctx: &str) -> (bool, Vec<u16>) {
+        let mem = self.kernel.mem();
+        let born = self.model.obj_view(id).unwrap().born;
+        let mut waiting: Vec<(u64, u16, bool)> = self
+            .threads()
+            .into_iter()
+            .filter_map(|t| match self.model.wait_of(t) {
+                Some(Wait::Calling { ep, since, .. }) if ep == (id, born) => {
+                    Some((since, t.0, false))
+                }
+                Some(Wait::Receiving { ep, since, .. }) if ep == (id, born) => {
+                    Some((since, t.0, true))
+                }
+                _ => None,
+            })
+            .collect();
+        waiting.sort_unstable();
+        assert_eq!(self.model.waiters(id), waiting.len(), "{ctx}");
+        let ends = h.queue(mem, KEYS).unwrap();
+        let mut listed = Vec::new();
+        let mut before = None;
+        let mut at = ends.map(|(first, _, _)| first);
+        while let Some(t) = at {
+            assert!(listed.len() < OBJS, "the queue goes round: {ctx}");
+            assert_eq!(
+                t.queued_beside(mem, KEYS, false).unwrap(),
+                before,
+                "back link: {ctx}"
+            );
+            listed.push(t);
+            before = Some(t);
+            at = t.queued_beside(mem, KEYS, true).unwrap();
+        }
+        let want: Vec<Header> = waiting.iter().map(|(_, t, _)| self.headers[t]).collect();
+        assert_eq!(listed, want, "queue: {ctx}");
+        assert_eq!(ends.map(|(_, last, _)| last), want.last().copied(), "{ctx}");
+        let receivers = ends.is_some_and(|(_, _, r)| r);
+        assert!(
+            waiting.iter().all(|(_, _, r)| *r == receivers),
+            "callers and receivers in one queue: {ctx}"
+        );
+        assert_eq!(
+            self.kernel.first_waiter(h).unwrap(),
+            want.first().map(|t| (*t, receivers)),
+            "{ctx}"
+        );
+        (receivers, waiting.iter().map(|(_, t, _)| *t).collect())
+    }
+
+    /// What a thread waits in, what it named for that, and how its
+    /// last wait ended.
+    #[allow(clippy::type_complexity)]
+    fn compare_wait(
+        &self,
+        id: ObjId,
+        h: Header,
+        ctx: &str,
+    ) -> (Option<Waiting>, Option<Result<u64, &'static str>>) {
+        let mem = self.kernel.mem();
+        let k = h.wait(mem, KEYS).unwrap();
+        let names = self.kernel.wait_names(h).unwrap();
+        let object = |(o, born): (ObjId, u64)| {
+            let x = self.headers[&o.0];
+            assert_eq!(x.born(mem).unwrap(), born, "{ctx}");
+            x
+        };
+        // Every name of a wait starts from the one root kept with it.
+        let named = |n: Named| {
+            assert_eq!(
+                names.root,
+                (self.headers[&n.root.0].at().raw(), n.born),
+                "root of a name: {ctx}"
+            );
+            addr(n.addr)
+        };
+        let nothing = columen_abi::SlotAddr::from_raw(0);
+        let (via, by, items, into, accept) = match self.model.wait_of(id) {
+            None => {
+                assert_eq!(k, None, "wait: {ctx}");
+                assert_eq!(names.root, (0, 0), "{ctx}");
+                (nothing, nothing, [None; 3], [None; 3], None)
+            }
+            Some(Wait::Calling {
+                ep,
+                via,
+                items,
+                into,
+                accept,
+                ..
+            }) => {
+                assert_eq!(k, Some(Waiting::Calling(object(ep))), "wait: {ctx}");
+                (
+                    named(via),
+                    nothing,
+                    items.map(|i| i.map(|(n, g)| (named(n), give(g)))),
+                    into.map(|s| s.map(named)),
+                    Some(accept),
+                )
+            }
+            Some(Wait::Receiving {
+                ep,
+                at,
+                by,
+                reply,
+                into,
+                accept,
+                ..
+            }) => {
+                assert_eq!(
+                    k,
+                    Some(Waiting::Receiving(object(ep), object(reply))),
+                    "wait: {ctx}"
+                );
+                (
+                    named(at),
+                    named(by),
+                    [None; 3],
+                    into.map(|s| s.map(named)),
+                    Some(accept),
+                )
+            }
+            Some(Wait::Answering {
+                reply,
+                into,
+                accept,
+            }) => {
+                assert_eq!(k, Some(Waiting::Answering(object(reply))), "wait: {ctx}");
+                // A caller held for its answer with no slot named
+                // still has its root kept.
+                let root = self.model.thread_root(id).unwrap();
+                assert_eq!(names.root.0, self.headers[&root.0].at().raw(), "{ctx}");
+                (
+                    nothing,
+                    nothing,
+                    [None; 3],
+                    into.map(|s| s.map(named)),
+                    Some(accept),
+                )
+            }
+        };
+        assert_eq!((names.via, names.by), (via, by), "capabilities: {ctx}");
+        assert_eq!(names.items, items, "items: {ctx}");
+        assert_eq!(names.into, into, "slots: {ctx}");
+        assert_eq!(
+            names.accept,
+            accept.map_or(
+                columen_core::Accept {
+                    moved: false,
+                    owner: false,
+                    kinds: columen_core::Kinds::NONE,
+                },
+                accepts
+            ),
+            "accepts: {ctx}"
+        );
+        let answer = self.model.answer(id).map(|r| r.map_err(model_error_name));
+        assert_eq!(
+            h.answer(mem).unwrap().map(|r| r.map_err(error_name)),
+            answer,
+            "answer: {ctx}"
+        );
+        (k, answer)
+    }
+
     fn compare_slots(&self, id: ObjId, h: Header, kind: Kind, ctx: &str) {
         let mem = self.kernel.mem();
-        let own = if kind == Kind::Thread { 2 } else { CN as u16 };
+        let own = match kind {
+            Kind::Thread => 2,
+            Kind::Endpoint => 0,
+            _ => CN as u16,
+        };
         let indexes = (0..own).chain([S::PARK_INDEX]);
         for index in indexes {
             let r = SlotRef { cnode: id, index };
@@ -1868,6 +2311,10 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::Suspend(..)
             | Op::Fault(..)
             | Op::RevokeAs(..)
+            | Op::Call(..)
+            | Op::Recv(..)
+            | Op::Reply(..)
+            | Op::SendNow(..)
     );
     if by_slot_only || !rng.chance(40) {
         return op;
@@ -1919,7 +2366,11 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::Resume(..)
         | Op::Suspend(..)
         | Op::Fault(..)
-        | Op::RevokeAs(..) => unreachable!(),
+        | Op::RevokeAs(..)
+        | Op::Call(..)
+        | Op::Recv(..)
+        | Op::Reply(..)
+        | Op::SendNow(..) => unreachable!(),
     };
     Op::At(root, at)
 }
@@ -2146,7 +2597,208 @@ fn thread_op(w: &World, rng: &mut Rng) -> Op {
     }
 }
 
+/// A slot like `want` that a thread with root CNode `root` can name:
+/// in that CNode or in one the CNode holds a capability to.
+fn near(
+    w: &World,
+    rng: &mut Rng,
+    root: ObjId,
+    want: impl Fn(Option<columen_model::Cap>) -> bool,
+) -> SlotRef {
+    let all = w.slots_where(&want);
+    let reach: Vec<ObjId> = (0..CN as u16)
+        .filter_map(|index| w.model.slot_view(SlotRef { cnode: root, index }).ok()?.cap)
+        .filter(|c| c.kind == Kind::CNode)
+        .map(|c| c.obj)
+        .chain([root])
+        .collect();
+    let close: Vec<SlotRef> = all
+        .iter()
+        .copied()
+        .filter(|r| reach.contains(&r.cnode))
+        .collect();
+    match (rng.pick(&close), rng.pick(&all)) {
+        (Some(r), _) if rng.chance(85) => r,
+        (_, Some(r)) if rng.chance(85) => r,
+        _ => any_slot(w, rng),
+    }
+}
+
+fn any_give(rng: &mut Rng) -> Give {
+    if rng.chance(40) {
+        Give::Move
+    } else {
+        Give::Copy(any_rights(rng))
+    }
+}
+
+fn any_accept(rng: &mut Rng) -> Accept {
+    match rng.below(5) {
+        0..=2 => Accept::ANY,
+        3 => Accept::COPIES,
+        _ => Accept {
+            moved: rng.chance(50),
+            owner: rng.chance(50),
+            kinds: Kinds::ALL
+                .without(ALL_KINDS[rng.below(ALL_KINDS.len())])
+                .without(ALL_KINDS[rng.below(ALL_KINDS.len())]),
+        },
+    }
+}
+
+/// A call that waits or ends a wait, for a world with threads that
+/// can run.
+fn wait_op(w: &World, rng: &mut Rng) -> Op {
+    let threads = w.threads();
+    let ready: Vec<ObjId> = threads
+        .iter()
+        .copied()
+        .filter(|t| w.model.can_run(*t) && w.model.thread_space(*t).is_some())
+        .collect();
+    let any: Vec<ObjId> = w.headers.keys().copied().map(ObjId).collect();
+    let thread = match rng.below(12) {
+        0 => rng.pick(&any),
+        1..=2 => rng.pick(&threads),
+        _ => rng.pick(&ready).or(rng.pick(&threads)),
+    }
+    .unwrap_or(S::ROOT_CNODE);
+    let root = w.model.thread_root(thread).unwrap_or(S::ROOT_CNODE);
+    let count = |rng: &mut Rng| [0, 0, 0, 1, 1, 2, 3, 3, 4][rng.below(9)];
+    let offered = |rng: &mut Rng| {
+        let mut slots: Vec<SlotRef> = (0..count(rng))
+            .map(|_| near(w, rng, root, |c| c.is_some()))
+            .collect();
+        if slots.len() > 1 && rng.chance(8) {
+            slots[1] = slots[0];
+        }
+        slots
+    };
+    let taking = |rng: &mut Rng| {
+        let mut slots: Vec<A> = Vec::new();
+        for _ in 0..count(rng) {
+            let slot = if rng.chance(95) {
+                near(w, rng, root, |c| c.is_none())
+            } else {
+                full_slot(w, rng)
+            };
+            slots.push(address(w, rng, root, slot));
+        }
+        if slots.len() > 1 && rng.chance(8) {
+            slots[1] = slots[0];
+        }
+        slots
+    };
+    // What would move things on: an endpoint where receivers wait, one
+    // where callers wait, a Reply object that holds a caller.
+    let mut with_receivers = Vec::new();
+    let mut with_callers = Vec::new();
+    let mut holding = Vec::new();
+    for t in &threads {
+        match w.model.wait_of(*t) {
+            Some(Wait::Receiving { ep, .. }) => with_receivers.push(ep.0),
+            Some(Wait::Calling { ep, .. }) => with_callers.push(ep.0),
+            Some(Wait::Answering { reply, .. }) => holding.push(reply.0),
+            None => {}
+        }
+    }
+    let to = |o: Option<ObjId>| {
+        move |c: Option<columen_model::Cap>| {
+            c.is_some_and(|c| o.map_or(c.kind == Kind::Endpoint, |o| c.obj == o))
+        }
+    };
+    let roll = match rng.below(100) {
+        // Nobody can run: end a wait from outside, or start a thread.
+        _ if ready.is_empty() && rng.chance(40) => 96,
+        r if !holding.is_empty() && rng.chance(30) => 65 + r % 15,
+        r if !with_receivers.is_empty() && rng.chance(35) => {
+            [8 + r % 30, 80 + r % 10][rng.below(2)]
+        }
+        r if !with_callers.is_empty() && rng.chance(35) => 38 + r % 27,
+        r => r,
+    };
+    match roll {
+        0..=7 => Op::Retype {
+            untyped: untyped_slot(w, rng),
+            kind: [Kind::Endpoint, Kind::Reply, Kind::Reply, Kind::Thread][rng.below(4)],
+            bits: 0,
+            dsts: vec![empty_slot(w, rng)],
+        },
+        8..=37 => {
+            let ep = rng.pick(&with_receivers).filter(|_| rng.chance(80));
+            let via = near(w, rng, root, to(ep));
+            let items = offered(rng)
+                .into_iter()
+                .map(|s| (address(w, rng, root, s), any_give(rng)))
+                .collect();
+            Op::Call(
+                thread,
+                address(w, rng, root, via),
+                items,
+                taking(rng),
+                any_accept(rng),
+                any_budget(rng),
+            )
+        }
+        38..=64 => {
+            let ep = rng.pick(&with_callers).filter(|_| rng.chance(80));
+            let at = near(w, rng, root, to(ep));
+            let by = near(w, rng, root, |c| {
+                c.is_some_and(|c| c.kind == Kind::Reply && w.model.held_by(c.obj).is_none())
+            });
+            Op::Recv(
+                thread,
+                address(w, rng, root, at),
+                address(w, rng, root, by),
+                taking(rng),
+                any_accept(rng),
+                any_budget(rng),
+            )
+        }
+        65..=79 => {
+            let held = rng.pick(&holding).filter(|_| rng.chance(85));
+            let by = match rng.pick(&w.slots_where(|c| c.is_some_and(|c| Some(c.obj) == held))) {
+                Some(slot) => slot,
+                None => slot_of(w, rng, Kind::Reply),
+            };
+            Op::Reply(
+                by,
+                offered(rng)
+                    .into_iter()
+                    .map(|s| (s, any_give(rng)))
+                    .collect(),
+            )
+        }
+        80..=89 => {
+            let ep = rng.pick(&with_receivers).filter(|_| rng.chance(80));
+            let via = match rng.pick(&w.slots_where(to(ep))) {
+                Some(slot) => slot,
+                None => slot_of(w, rng, Kind::Endpoint),
+            };
+            Op::SendNow(
+                via,
+                offered(rng)
+                    .into_iter()
+                    .map(|s| (s, any_give(rng)))
+                    .collect(),
+                any_budget(rng),
+            )
+        }
+        96 => {
+            let thread = slot_of(w, rng, Kind::Thread);
+            if rng.chance(50) {
+                Op::Suspend(thread)
+            } else {
+                Op::Resume(thread)
+            }
+        }
+        _ => thread_op(w, rng),
+    }
+}
+
 fn plain_op(w: &World, rng: &mut Rng) -> Op {
+    if w.ipc && rng.chance(65) {
+        return wait_op(w, rng);
+    }
     if w.sched && rng.chance(55) {
         return thread_op(w, rng);
     }
@@ -4049,4 +4701,590 @@ fn a_device_frame_is_registers_and_nothing_else() {
     assert!(w.devices.is_empty());
     assert!(!w.headers.contains_key(&(OBJS as u16 - 3)));
     let _ = second;
+}
+
+/// A world with threads that can wait: three threads that can run,
+/// all with the same root CNode, which holds an endpoint, three
+/// capabilities to Reply objects and a capability to a third CNode;
+/// that one holds things to put in a message, a frame of device
+/// memory among them. Returns the CNode the threads and their
+/// SchedContexts are in, the threads' root CNode and the third.
+fn wait_world() -> (Box<World>, ObjId, ObjId, ObjId) {
+    let mut w = Box::new(World::boot_all(BIG_BITS, true, true, true));
+    w.ipc = true;
+    let make = |w: &mut World, untyped, kind, bits, dsts: Vec<SlotRef>| {
+        assert_eq!(
+            w.apply(&Op::Retype {
+                untyped,
+                kind,
+                bits,
+                dsts,
+            }),
+            Ok(true)
+        );
+    };
+    let u = S::BOOT_UNTYPED_SLOT;
+    let at = |cnode, index| SlotRef { cnode, index };
+    make(&mut w, u, Kind::CNode, 0, vec![root(2)]);
+    let a = object(&w, root(2));
+    make(&mut w, u, Kind::CNode, 0, vec![at(a, 5), at(a, 6)]);
+    let (b, c) = (object(&w, at(a, 5)), object(&w, at(a, 6)));
+    make(
+        &mut w,
+        u,
+        Kind::Thread,
+        0,
+        vec![at(a, 0), at(a, 1), at(c, 3)],
+    );
+    make(
+        &mut w,
+        u,
+        Kind::SchedContext,
+        0,
+        vec![at(a, 2), at(a, 3), at(c, 4)],
+    );
+    make(&mut w, u, Kind::AddressSpace, 0, vec![at(a, 4)]);
+    make(&mut w, u, Kind::Frame, 0, vec![at(c, 0)]);
+    make(
+        &mut w,
+        S::device_untyped_slot(),
+        Kind::Frame,
+        0,
+        vec![at(c, 1)],
+    );
+    make(&mut w, u, Kind::Untyped, 11, vec![at(c, 2)]);
+    make(&mut w, u, Kind::Endpoint, 0, vec![at(b, 0)]);
+    make(
+        &mut w,
+        u,
+        Kind::Reply,
+        0,
+        vec![at(b, 1), at(b, 2), at(b, 4)],
+    );
+    assert_eq!(
+        w.apply(&Op::CopyOwner(at(a, 6), at(b, 3), Rights::ALL)),
+        Ok(true)
+    );
+    for (thread, sched) in [
+        (at(a, 0), at(a, 2)),
+        (at(a, 1), at(a, 3)),
+        (at(c, 3), at(c, 4)),
+    ] {
+        for op in [
+            Op::SetSpace(thread, at(a, 4)),
+            Op::SetRoot(thread, at(a, 5), 1000),
+            Op::BindSched(thread, sched),
+            Op::Configure(S::sched_control_slot(), sched, true),
+            Op::Resume(thread),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+    }
+    (w, a, b, c)
+}
+
+/// Threads that call, receive, answer and send, with and without
+/// capabilities in the message, beside every other call: after each
+/// one the kernel's memory says what the model says, each endpoint's
+/// queue thread by thread, each Reply object and the thread it holds,
+/// and for each thread what it waits in, every name it gave for that,
+/// and how its last wait ended.
+#[test]
+fn threads_wait_meet_and_answer_alike_in_both() {
+    const PER_WORLD: u64 = 200;
+    let worlds = (steps() / 2) / PER_WORLD;
+    let mut total = Seen::default();
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let (mut w, _, _, _) = wait_world();
+        for _ in 0..PER_WORLD {
+            let live = |c: &ObjId| !w.model.obj_view(*c).unwrap().dying;
+            if !w.cnodes().iter().any(live) {
+                break;
+            }
+            let op = any_op(&w, &mut rng);
+            let _ = w.apply(&op);
+        }
+        let s = std::mem::take(&mut w.seen);
+        total.done += s.done;
+        total.preempted += s.preempted;
+        total.callers_queued += s.callers_queued;
+        total.receivers_queued += s.receivers_queued;
+        total.held_for_answer += s.held_for_answer;
+        total.cancelled += s.cancelled;
+        total.peer_gone += s.peer_gone;
+        total.sent_away += s.sent_away;
+        total.met_by_call += s.met_by_call;
+        total.met_by_recv += s.met_by_recv;
+        total.answered += s.answered;
+        total.sent += s.sent;
+        total.carried_by_call += s.carried_by_call;
+        total.carried_by_recv += s.carried_by_recv;
+        total.carried_by_answer += s.carried_by_answer;
+        total.carried_by_send += s.carried_by_send;
+        total.device_in_message += s.device_in_message;
+        total.endpoint_zombies += s.endpoint_zombies;
+        total.endpoints_set_aside += s.endpoints_set_aside;
+        total.queue_turns += s.queue_turns;
+        for (name, n) in s.refused {
+            *total.refused.entry(name).or_default() += n;
+        }
+    }
+    println!("{total:?}");
+    for name in [
+        "InvalidSlot",
+        "EmptySlot",
+        "OccupiedSlot",
+        "WrongKind",
+        "NoRights",
+        "BadArgument",
+        "RevokeInProgress",
+        "NotConfigured",
+        "NotReady",
+        "ReplyUsed",
+        "NotAccepted",
+    ] {
+        assert!(
+            total.refused.contains_key(name),
+            "never refused with {name}"
+        );
+    }
+    assert!(total.callers_queued > worlds && total.receivers_queued > worlds);
+    assert!(total.held_for_answer > worlds, "few calls were delivered");
+    assert!(total.met_by_call > worlds / 4 && total.met_by_recv > worlds / 4);
+    assert!(total.answered > worlds / 4 && total.sent > worlds / 8);
+    assert!(total.carried_by_call > 0 && total.carried_by_recv > 0);
+    assert!(total.carried_by_answer > 0 && total.carried_by_send > 0);
+    assert!(total.cancelled > 0, "no wait was ended from outside");
+    assert!(
+        total.peer_gone > 0,
+        "no endpoint or Reply went under a thread"
+    );
+    assert!(total.sent_away > 0, "no thread was sent away");
+    assert!(total.endpoint_zombies > 0, "no endpoint died in steps");
+    assert!(total.queue_turns > 0, "no queue changed kind");
+    assert!(total.device_in_message > 0, "no device frame was sent");
+    assert!(total.preempted > 0);
+}
+
+/// Make a thread able to run and to name slots: an address space, a
+/// root CNode, a SchedContext with time, and resumed.
+fn start(w: &mut World, thread: SlotRef, sched: SlotRef, space: SlotRef, cnode: SlotRef) {
+    for op in [
+        Op::SetSpace(thread, space),
+        Op::SetRoot(thread, cnode, 1000),
+        Op::BindSched(thread, sched),
+        Op::Configure(S::sched_control_slot(), sched, true),
+        Op::Resume(thread),
+    ] {
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+}
+
+fn here(index: u16) -> A {
+    A { via: None, index }
+}
+
+fn through(via: u16, index: u16) -> A {
+    A {
+        via: Some(via),
+        index,
+    }
+}
+
+/// An endpoint with threads waiting, whose last capability lies in a
+/// CNode made from other memory. Destroying that CNode does not wake
+/// the threads, which would have whoever destroys the CNode pay for
+/// every thread at an endpoint that is not its own: the endpoint's
+/// zombie is set aside in the endpoint's own slot, and the revoke of
+/// the endpoint's memory wakes them, one a step.
+#[test]
+fn an_endpoint_left_by_its_cnode_keeps_its_waiters_for_its_own_memory() {
+    let (mut w, a, b, c) = wait_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let make = |w: &mut World, untyped, kind, dsts: Vec<SlotRef>| {
+        let op = Op::Retype {
+            untyped,
+            kind,
+            bits: 0,
+            dsts,
+        };
+        assert_eq!(w.apply(&op), Ok(true));
+    };
+    // A CNode from the boot memory, and in it the only capability to
+    // an endpoint made from the small untyped object.
+    make(&mut w, S::BOOT_UNTYPED_SLOT, Kind::CNode, vec![at(c, 5)]);
+    let x = object(&w, at(c, 5));
+    make(&mut w, at(c, 2), Kind::Endpoint, vec![at(x, 0)]);
+    let endpoint = object(&w, at(x, 0));
+    // Two threads receive there through a copy, which then goes.
+    assert_eq!(
+        w.apply(&Op::Copy(at(x, 0), at(b, 5), Rights::ALL)),
+        Ok(true)
+    );
+    let (t1, t2) = (object(&w, at(a, 0)), object(&w, at(a, 1)));
+    for (thread, reply) in [(t1, 1), (t2, 2)] {
+        let op = Op::Recv(thread, here(5), here(reply), vec![], Accept::ANY, 5);
+        assert_eq!(w.apply(&op), Ok(true));
+    }
+    assert_eq!(w.apply(&Op::Delete(at(b, 5), 5)), Ok(true));
+    assert_eq!(w.model.waiters(endpoint), 2);
+    // The CNode goes, a step at a time. Its destruction turns the
+    // endpoint's capability into a zombie and sets it aside.
+    let mut steps = 0;
+    while w.apply(&Op::Delete(at(c, 5), 1)) == Ok(false) {
+        steps += 1;
+        assert!(steps < 40);
+    }
+    assert!(w.model.obj_view(x).unwrap().kind.is_none());
+    let e = w.model.obj_view(endpoint).unwrap();
+    assert!(e.dying && e.zombie_slot.is_some_and(|z| z.index == S::PARK_INDEX));
+    assert!(w.seen.endpoints_set_aside > 0);
+    // Nobody was woken, and nobody new waits there or meets them.
+    assert_eq!(w.model.waiters(endpoint), 2);
+    assert!(matches!(w.model.wait_of(t1), Some(Wait::Receiving { .. })));
+    // The revoke of the endpoint's memory finishes it: a step for
+    // each thread, the one that waited longest first.
+    assert_eq!(w.apply(&Op::Revoke(at(c, 2), 1)), Ok(false));
+    assert_eq!(w.model.answer(t1), Some(Err(Error::PeerGone)));
+    assert_eq!(w.model.waiters(endpoint), 1);
+    assert_eq!(w.apply(&Op::Revoke(at(c, 2), 1)), Ok(false));
+    assert_eq!(w.model.answer(t2), Some(Err(Error::PeerGone)));
+    let mut steps = 0;
+    while w.apply(&Op::Revoke(at(c, 2), 1)) == Ok(false) {
+        steps += 1;
+        assert!(steps < 10);
+    }
+    assert!(w.model.obj_view(endpoint).unwrap().kind.is_none());
+    // Their Reply objects hold nothing, and both can wait again.
+    for (thread, reply) in [(t1, 1), (t2, 2)] {
+        assert_eq!(w.model.held_by(object(&w, at(b, reply))), None);
+        let op = Op::Recv(thread, here(0), here(reply), vec![], Accept::ANY, 5);
+        assert_eq!(w.apply(&op), Ok(true));
+    }
+}
+
+/// A sealed frame mapped executable through its ticket, and both
+/// capabilities given away in one message, in either order. The
+/// mapping goes once: giving away the second finds nothing left to
+/// take away, and both arrive unmapped. The ticket given away alone
+/// takes the mapping with it too, and a page table that is installed
+/// is not given away at all.
+#[test]
+fn a_frame_and_its_ticket_in_one_message_lose_their_mapping_once() {
+    for (frame_first, both) in [(true, true), (false, true), (false, false)] {
+        let mut w = Box::new(World::boot_all(BIG_BITS, true, true, false));
+        let at = |cnode, index| SlotRef { cnode, index };
+        let make = |w: &mut World, kind, dsts: Vec<SlotRef>| {
+            let op = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind,
+                bits: 0,
+                dsts,
+            };
+            assert_eq!(w.apply(&op), Ok(true));
+        };
+        make(&mut w, Kind::CNode, vec![root(2), root(4)]);
+        let (a, b) = (object(&w, root(2)), object(&w, root(4)));
+        make(&mut w, Kind::PageTable, (0..4).map(|i| at(a, i)).collect());
+        make(&mut w, Kind::Frame, vec![at(a, 4)]);
+        make(&mut w, Kind::AddressSpace, vec![at(a, 5)]);
+        make(&mut w, Kind::Thread, vec![at(b, 0), at(b, 1)]);
+        make(&mut w, Kind::SchedContext, vec![at(b, 2), at(b, 3)]);
+        make(&mut w, Kind::CNode, vec![at(b, 4)]);
+        let r = object(&w, at(b, 4));
+        make(&mut w, Kind::Endpoint, vec![at(r, 0)]);
+        make(&mut w, Kind::Reply, vec![at(r, 1)]);
+        let chain = [
+            TableAt::Top,
+            TableAt::Lower,
+            TableAt::Under(object(&w, at(a, 1))),
+            TableAt::Under(object(&w, at(a, 2))),
+        ];
+        for (i, place) in chain.into_iter().enumerate() {
+            w.apply(&Op::MapTable(at(a, i as u16), at(a, 5), place))
+                .unwrap();
+        }
+        let (frame, ticket) = (at(a, 4), at(a, 6));
+        w.apply(&Op::Seal(frame)).unwrap();
+        w.apply(&Op::Endorse(frame, S::exec_grant_slot(), ticket))
+            .unwrap();
+        let last = object(&w, at(a, 3));
+        let run = Op::Map(frame, at(a, 5), last, Access::Exec, Some(ticket));
+        assert_eq!(w.apply(&run), Ok(true));
+        assert_eq!(w.running(), 1);
+        // The threads' root CNode reaches the first CNode with every
+        // right, which giving away an owner's capability needs.
+        assert_eq!(
+            w.apply(&Op::CopyOwner(root(2), at(r, 2), Rights::ALL)),
+            Ok(true)
+        );
+        start(&mut w, at(b, 0), at(b, 2), at(a, 5), at(b, 4));
+        start(&mut w, at(b, 1), at(b, 3), at(a, 5), at(b, 4));
+        let (t1, t2) = (object(&w, at(b, 0)), object(&w, at(b, 1)));
+        let recv = Op::Recv(t1, here(0), here(1), vec![here(3), here(4)], Accept::ANY, 5);
+        assert_eq!(w.apply(&recv), Ok(true));
+        // A table that is installed stays where it is.
+        let table = vec![(through(2, 1), Give::Move)];
+        let call = Op::Call(t2, here(0), table, vec![], Accept::ANY, 5);
+        assert_eq!(w.apply(&call), Err("AlreadyMapped"));
+        assert_eq!(w.running(), 1);
+        let (first, second) = if frame_first { (4, 6) } else { (6, 4) };
+        let mut items = vec![(through(2, first), Give::Move)];
+        if both {
+            items.push((through(2, second), Give::Move));
+        }
+        let call = Op::Call(t2, here(0), items, vec![], Accept::ANY, 5);
+        assert_eq!(w.apply(&call), Ok(true));
+        assert_eq!(w.seen.carried_by_call, 1);
+        assert_eq!(w.running(), 0, "the mapping went with what was given");
+        assert!(w.seen.withdrawn > 0);
+        let arrived = |i| w.model.slot_view(at(r, i)).unwrap();
+        let (f, t) = if frame_first { (3, 4) } else { (4, 3) };
+        assert_eq!(arrived(t).cap.unwrap().kind, Kind::ExecGrant);
+        assert!(arrived(t).runs.is_none());
+        let f = if both {
+            assert_eq!(arrived(f).cap.unwrap().kind, Kind::Frame);
+            assert!(arrived(f).mapping.is_none());
+            assert!(w.model.slot_view(frame).unwrap().cap.is_none());
+            at(r, f)
+        } else {
+            // The frame stayed, unmapped.
+            assert!(arrived(f).cap.is_none());
+            assert!(w.model.slot_view(frame).unwrap().mapping.is_none());
+            frame
+        };
+        // It runs again through the ticket where it is now.
+        let again = Op::Map(f, at(a, 5), last, Access::Exec, Some(at(r, t)));
+        assert_eq!(w.apply(&again), Ok(true));
+        assert_eq!(w.apply(&Op::Reply(at(r, 1), vec![])), Ok(true));
+        assert_eq!(w.model.answer(t2), Some(Ok(0)));
+    }
+}
+
+/// Frames of device memory in a message: copies of capabilities to
+/// two frames of one device region are counted together on the
+/// region, a frame that is mapped arrives unmapped when it is given
+/// away, and what the receiver does not accept stays where it was.
+#[test]
+fn device_frames_cross_in_a_message_counted_on_their_region() {
+    let mut w = Box::new(World::boot_all(BIG_BITS, true, true, true));
+    let at = |cnode, index| SlotRef { cnode, index };
+    let make = |w: &mut World, untyped, kind, dsts: Vec<SlotRef>| {
+        let op = Op::Retype {
+            untyped,
+            kind,
+            bits: 0,
+            dsts,
+        };
+        assert_eq!(w.apply(&op), Ok(true));
+    };
+    let u = S::BOOT_UNTYPED_SLOT;
+    make(&mut w, u, Kind::CNode, vec![root(2)]);
+    let a = object(&w, root(2));
+    make(&mut w, u, Kind::Thread, vec![at(a, 0), at(a, 1)]);
+    make(&mut w, u, Kind::SchedContext, vec![at(a, 2), at(a, 3)]);
+    make(&mut w, u, Kind::AddressSpace, vec![at(a, 4)]);
+    make(&mut w, u, Kind::CNode, vec![at(a, 5), at(a, 6)]);
+    let (r, d) = (object(&w, at(a, 5)), object(&w, at(a, 6)));
+    make(&mut w, u, Kind::Endpoint, vec![at(r, 0)]);
+    make(&mut w, u, Kind::Reply, vec![at(r, 1)]);
+    let dev = S::device_untyped_slot();
+    make(&mut w, dev, Kind::Frame, (0..3).map(|i| at(d, i)).collect());
+    make(
+        &mut w,
+        u,
+        Kind::PageTable,
+        (3..7).map(|i| at(d, i)).collect(),
+    );
+    let chain = [
+        TableAt::Top,
+        TableAt::Lower,
+        TableAt::Under(object(&w, at(d, 4))),
+        TableAt::Under(object(&w, at(d, 5))),
+    ];
+    for (i, place) in chain.into_iter().enumerate() {
+        w.apply(&Op::MapTable(at(d, 3 + i as u16), at(a, 4), place))
+            .unwrap();
+    }
+    let last = object(&w, at(d, 6));
+    let map = Op::Map(at(d, 2), at(a, 4), last, Access::Write, None);
+    assert_eq!(w.apply(&map), Ok(true));
+    assert_eq!(
+        w.apply(&Op::CopyOwner(at(a, 6), at(r, 2), Rights::ALL)),
+        Ok(true)
+    );
+    start(&mut w, at(a, 0), at(a, 2), at(a, 4), at(a, 5));
+    start(&mut w, at(a, 1), at(a, 3), at(a, 4), at(a, 5));
+    let (t1, t2) = (object(&w, at(a, 0)), object(&w, at(a, 1)));
+    let region = w.model.slot_view(dev).unwrap().cap.unwrap().obj;
+    let counted = |w: &World| w.headers[&region.0].children(w.kernel.mem()).unwrap();
+    assert_eq!(counted(&w), 3);
+
+    // Copies only: the mapped frame, given away, is not accepted, and
+    // nothing of the message arrives.
+    let recv = |accept| {
+        Op::Recv(
+            t1,
+            here(0),
+            here(1),
+            vec![here(3), here(4), here(5)],
+            accept,
+            5,
+        )
+    };
+    let call = Op::Call(
+        t2,
+        here(0),
+        vec![
+            (through(2, 0), Give::Copy(Rights::ALL)),
+            (through(2, 1), Give::Copy(Rights::READ)),
+            (through(2, 2), Give::Move),
+        ],
+        vec![],
+        Accept::ANY,
+        5,
+    );
+    assert_eq!(w.apply(&recv(Accept::COPIES)), Ok(true));
+    assert_eq!(w.apply(&call), Err("NotAccepted"));
+    assert_eq!(counted(&w), 3);
+    assert!(w.model.slot_view(at(d, 2)).unwrap().mapping.is_some());
+    // The receiver still waits. Its wait is ended from outside, and
+    // it receives again, accepting everything.
+    assert_eq!(w.apply(&Op::Suspend(at(a, 0))), Ok(true));
+    assert_eq!(w.apply(&Op::Resume(at(a, 0))), Ok(true));
+    assert_eq!(w.apply(&recv(Accept::ANY)), Ok(true));
+    assert_eq!(w.apply(&call), Ok(true));
+    // Two more capabilities to frames of the region, and the third
+    // moved: unmapped, the same frame.
+    assert_eq!(counted(&w), 5);
+    assert_eq!(w.seen.device_in_message, 1);
+    assert!(w.model.slot_view(at(d, 2)).unwrap().cap.is_none());
+    let moved = w.model.slot_view(at(r, 5)).unwrap();
+    assert!(moved.cap.is_some() && moved.mapping.is_none());
+    assert_eq!(
+        w.model.slot_view(at(r, 4)).unwrap().cap.unwrap().rights,
+        Rights::READ
+    );
+    assert_eq!(w.mappings().len(), 0);
+    // It is registers still: mapped again where it is now.
+    let map = Op::Map(at(r, 5), at(a, 4), last, Access::Write, None);
+    assert_eq!(w.apply(&map), Ok(true));
+    assert!(w.seen.registers_mapped > 0);
+}
+
+/// A thread that waits is judged again when it is met, by the
+/// capability its address names then (C44-1, C45-2). While it waits,
+/// the slot it named is emptied and filled with a weaker capability to
+/// the same endpoint, or with a capability to another endpoint: the
+/// thread is sent away with the error it would get for calling so now,
+/// and the one that met it waits in its turn. Both for a receiver and
+/// for a caller.
+#[test]
+fn a_waiter_whose_capability_was_exchanged_is_sent_away_when_met() {
+    let (mut w, a, b, c) = wait_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let (t1, t2) = (object(&w, at(a, 0)), object(&w, at(a, 1)));
+    let endpoint = object(&w, at(b, 0));
+    // A second endpoint, in the root CNode's slot 6.
+    let other = Op::Retype {
+        untyped: at(c, 2),
+        kind: Kind::Endpoint,
+        bits: 0,
+        dsts: vec![at(b, 6)],
+    };
+    assert_eq!(w.apply(&other), Ok(true));
+    let exchanges = [
+        (Op::Copy(at(b, 0), at(b, 5), Rights::WRITE), Error::NoRights),
+        (Op::Copy(at(b, 0), at(b, 5), Rights::READ), Error::NoRights),
+        (
+            Op::Copy(at(b, 6), at(b, 5), Rights::ALL),
+            Error::BadArgument,
+        ),
+    ];
+    for receiver_waits in [true, false] {
+        for (exchange, error) in &exchanges {
+            // The right taken away must be the one this side needs.
+            let weak = matches!(exchange, Op::Copy(_, _, r) if *r != Rights::ALL);
+            let keeps_its_own = matches!(exchange, Op::Copy(_, _, r)
+                if *r == if receiver_waits { Rights::READ } else { Rights::WRITE });
+            if weak && keeps_its_own {
+                continue;
+            }
+            assert_eq!(
+                w.apply(&Op::Copy(at(b, 0), at(b, 5), Rights::ALL)),
+                Ok(true)
+            );
+            let recv = |t, via| Op::Recv(t, here(via), here(1), vec![], Accept::ANY, 5);
+            let call = |t, via| Op::Call(t, here(via), vec![], vec![], Accept::ANY, 5);
+            let (first, second) = if receiver_waits {
+                (recv(t1, 5), call(t2, 0))
+            } else {
+                (call(t1, 5), recv(t2, 0))
+            };
+            assert_eq!(w.apply(&first), Ok(true));
+            assert_eq!(w.model.waiters(endpoint), 1);
+            assert_eq!(w.apply(&Op::Delete(at(b, 5), 5)), Ok(true));
+            assert_eq!(w.model.waiters(endpoint), 1, "another capability is left");
+            assert_eq!(w.apply(exchange), Ok(true));
+            let sent_away = w.seen.sent_away;
+            assert_eq!(w.apply(&second), Ok(true), "{exchange:?}");
+            assert_eq!(w.model.answer(t1), Some(Err(*error)), "{exchange:?}");
+            assert!(w.seen.sent_away > sent_away);
+            // The second thread found nobody and waits itself.
+            assert_eq!(w.model.waiters(endpoint), 1);
+            assert!(w.model.wait_of(t2).is_some() && w.model.wait_of(t1).is_none());
+            // It is taken out again, and the slot emptied.
+            assert_eq!(w.apply(&Op::Suspend(at(a, 1))), Ok(true));
+            assert_eq!(w.apply(&Op::Resume(at(a, 1))), Ok(true));
+            assert_eq!(w.model.answer(t2), Some(Err(Error::Cancelled)));
+            assert_eq!(w.model.waiters(endpoint), 0);
+            assert_eq!(w.apply(&Op::Delete(at(b, 5), 5)), Ok(true));
+        }
+    }
+}
+
+/// `SetRoot` on a thread that waits and holds the last capability to
+/// its root CNode ends the wait at once, also with no budget for the
+/// destruction it has to begin: the names of the wait were given from
+/// a root the thread is leaving (C47-1).
+#[test]
+fn set_root_ends_a_wait_before_it_has_budget_for_the_old_root() {
+    let (mut w, a, b, _) = wait_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::CNode,
+        bits: 0,
+        dsts: vec![at(b, 5)],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    let x = object(&w, at(b, 5));
+    assert_eq!(
+        w.apply(&Op::Copy(at(b, 0), at(x, 0), Rights::ALL)),
+        Ok(true)
+    );
+    assert_eq!(w.apply(&Op::Move(at(b, 4), at(x, 1))), Ok(true));
+    assert_eq!(w.apply(&Op::SetRoot(at(a, 0), at(b, 5), 1000)), Ok(true));
+    assert_eq!(w.apply(&Op::Delete(at(b, 5), 5)), Ok(true));
+    let t1 = object(&w, at(a, 0));
+    assert!(w.model.obj_view(x).unwrap().kind.is_some());
+    let recv = Op::Recv(t1, here(0), here(1), vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&recv), Ok(true));
+    assert!(w.model.wait_of(t1).is_some());
+    assert_eq!(w.apply(&Op::SetRoot(at(a, 0), at(a, 5), 0)), Ok(false));
+    assert_eq!(w.model.wait_of(t1), None);
+    assert_eq!(w.model.answer(t1), Some(Err(Error::Cancelled)));
+    assert!(
+        w.model.obj_view(x).unwrap().kind.is_some(),
+        "nothing went yet"
+    );
+    let mut steps = 0;
+    while w.apply(&Op::SetRoot(at(a, 0), at(a, 5), 1)) == Ok(false) {
+        steps += 1;
+        assert!(steps < 40);
+    }
+    assert!(w.model.obj_view(x).unwrap().kind.is_none());
+    let recv = Op::Recv(t1, here(0), here(1), vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&recv), Ok(true));
 }

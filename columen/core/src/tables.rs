@@ -254,6 +254,9 @@ impl<M: Mem> Kernel<M> {
         if matches!(kind, ObjectType::Thread | ObjectType::SchedContext) {
             return self.detach_thread(h);
         }
+        if kind == ObjectType::Reply {
+            return self.detach_reply(h);
+        }
         if kind != ObjectType::PageTable {
             return Ok(());
         }

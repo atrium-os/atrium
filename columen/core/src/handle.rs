@@ -394,6 +394,9 @@ impl SlotAt {
             // A thread's body begins like a CNode of three slots: the
             // kernel's own, its address space, its root CNode.
             ObjectType::Thread => u64::from(thread::SLOTS),
+            // An endpoint's body begins with the kernel's own slot and
+            // has no other.
+            ObjectType::Endpoint => 1,
             _ => return Err(corrupt),
         };
         if u64::from(index) >= slots {

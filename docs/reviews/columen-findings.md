@@ -1502,7 +1502,9 @@ the crate does not pass review without it.
 3. Index 0 of every CNode is refused on every path that takes an index, and
    the lockstep fuzzer maps model index n to kernel index n + 1 (C51-1).
 4. A send validates everything, then commits without a failure path (review
-   of change set 42).
+   of change set 42). **In the code since step K4**: a reading pass and a
+   writing pass, a refusal in the second is `Corrupt`, and the count of
+   objects emptied may not move across it.
 5. No `alloc`, no `static mut`, no global arena, no pool that grows (C18-4).
 6. x86-64 builds carry `-C llvm-args=-enable-shrink-wrap=false` until
    rust-lang/rust#165204 is fixed (T-1).
@@ -1520,7 +1522,8 @@ the crate does not pass review without it.
     functions carry their own until their callers exist (`Header::lookup`,
     `SlotAt::lookup`: K3; `Header::seal`: K2) and must lose it then.
 11. At K4 the planted fault "mint keeps the owner's right" must be found by
-    the lockstep run (it cannot be before endpoints exist).
+    the lockstep run (it cannot be before endpoints exist). **Found at K4**
+    by the random run of the wait worlds.
 12. Before K4 the model and the kernel must agree on the size of an endpoint
     and a reply, or the two disagree on `NoMemory`. (First written as "the
     model learns objects without a body". Turned round at K4: an endpoint
@@ -1533,7 +1536,8 @@ the crate does not pass review without it.
     device function decodes, not one region (K0-1; review of K3d).
 15. At K4 a device frame's capability is moved and copied in a message with
     its place word intact, and a device frame is in the lockstep world for
-    messages (review of K3d).
+    messages (review of K3d). **Done at K4**: the wait worlds hold one, and
+    `device_frames_cross_in_a_message_counted_on_their_region` is written out.
 
 ## Design review of `columen-core` (docs/spec/columen-core.md, a336c7c), 2026-12-20
 
@@ -2233,3 +2237,83 @@ the next commit:
 Planted faults for K3d after these: 38, 36 found, two with no visible
 effect (the second check of the place behind the slot's self-check; the
 release the derivation tree makes unreachable).
+
+## Step K4: endpoints, replies and messages with capabilities (2026-12-21)
+
+The design is columen-core.md §4b, reviewed before any of it was built.
+`core/src/wait.rs` is the code: `call` and `recv` by a thread with slot
+addresses and a budget, `reply`, `send_now`; an endpoint's queue as a list
+through the waiting threads, checked at both ends of every link; the Reply
+object and the thread it holds; what a waiting thread keeps (names, never
+slots); the two-pass transfer; an endpoint destroyed a waiter a step, and
+set aside in its own park slot when its last capability lay in a CNode of
+other memory.
+
+**What building changed in the design.**
+
+- A thread that waits for an answer names its Reply object (thread word
+  68). The design had only the Reply object's word; with one end a wrong
+  link cannot be noticed, and every other link in the kernel has two.
+- `derive_into` and `move_cap` were each split into a function that only
+  reads and one that only writes, for every caller, not only for messages.
+  The reading half of a copy takes "how many more are coming for this
+  object" (reviewer's rule 1), which is 0 outside a message.
+- Taking a thread out of a queue reads and checks every link it will
+  write, and that the ends are ends, before it writes one. A unit test
+  showed the first version did not notice an endpoint whose "last" was
+  wrong when the first thread left.
+
+**Checks.** The lockstep comparison reads back, for every endpoint, its
+queue thread by thread and its park slot; for every Reply object the
+thread held; for every thread what it waits in, each name it gave, and how
+its last wait ended. A flag change of a queue (callers to receivers) is
+accepted only if no thread is in both the queue before and after. Random
+run: 1,000 worlds of 200 calls, 65 % of them waits (481 meetings by a
+call, 560 by a receive, 747 answers, 1,255 sends, 2,595 endpoint zombies,
+45 messages with a device frame); the run fails if any of 16 kinds of
+event or any of a list of refusals was never seen. Five written-out
+sequences and two unit tests.
+
+**Planted faults: 62, 60 found.** Ten of the 60 only after new tests,
+which is what the run is for:
+
+- *A waiter judged again when met* (three faults: the receiver's read
+  right, and for each side that its capability still names this endpoint).
+  The random run does not get there: it needs the slot a waiting thread
+  named emptied and filled again with a weaker capability or one to
+  another endpoint, while a second capability keeps the endpoint alive.
+  Written out now, for a receiver and a caller
+  (`a_waiter_whose_capability_was_exchanged_is_sent_away_when_met`). These
+  are the checks of findings C44-1 and C45-2, so the gap mattered.
+- *A ticket given away alone* did not take the frame's executable mapping
+  with it, and *an installed page table* could be given away: the wait
+  worlds have neither tickets nor tables. Both are in the written-out
+  frame-and-ticket test now.
+- *`SetRoot` with no budget* on a waiting thread that holds the last
+  capability to its root: the wait must end before the destruction has
+  budget to begin. Written out.
+- *The root kept with a wait is another CNode than the one in the root
+  slot* (reviewer's rule for every meeting), and *a queue's last thread
+  says something follows it*: both are states only wrong memory gives, so
+  both are in the unit test that writes wrong words.
+
+Two change nothing a test can see: `cancel_wait` in `detach_thread` and at
+the commit of `SetSpace`/`SetRoot`. A waiting thread always has an address
+space and a root, emptying either slot goes through `bereave`, and
+`bereave` ends the wait. The two calls stay, as the place where the rule
+(C47-1) is said; they cost one read.
+
+Asked for by the design review and found: "mint keeps the owner's right"
+(gate list item 11); the clock taken before the last check, at each of the
+three places; the count checked per item instead of across items.
+
+**Not reached, stated:** the count across items is a unit test (a header
+written one below the limit), since no lockstep world holds 2^32
+capabilities. The wait worlds have one endpoint to begin with and three
+threads. Nothing here runs a thread: "can run" is compared, and a thread
+that blocks is not yet taken off a core (K5). Notifications, timeouts,
+priorities and the words of a message are not in K4.
+
+**Left open.** `Accept`, `Give` and `Kinds` live in the core crate and
+probably belong in the ABI crate with the message header. The size of an
+endpoint (320 bytes with its header) is to be weighed at M1.

@@ -256,8 +256,9 @@ DMA domains.
 
 ## 4b. Decision C-D5: endpoints, replies and what a waiting thread keeps (step K4)
 
-Not built yet. Reviewed as a design on 2026-12-21 and accepted with the additions marked
-"(review)" below.
+Built (`core/src/wait.rs`). Reviewed as a design on 2026-12-21 and accepted with the
+additions marked "(review)" below; the code follows this section, and where building
+changed it the text says so.
 
 **An endpoint is not header-only.** §2 said so, and gate list item 12 asked the model to
 learn objects without a body. It is the other way round. An endpoint that loses its last
@@ -304,6 +305,7 @@ after the three it has now:
 | 62 to 64 | the addresses of the slots it receives into |
 | 65 | what it accepts (moved, owner's right, kinds) |
 | 66, 67 | how its last wait ended: nothing yet, an error, or a badge |
+| 68 | answering: the Reply object that holds it, by header (added in building: the Reply object names the thread, and a link is believed only when both ends say so) |
 
 One root for every name of a wait: a thread names slots from its root CNode and from
 nowhere else (the model's forms that take bare slots are test scaffolding and have no
@@ -344,8 +346,21 @@ different error. (review) Four rules for the two passes:
 4. Pass 2 never makes or destroys an object: no last capability goes, no zombie
    appears. Asserted, so that pass 2 cannot fail.
 
-The count across items and the frame-with-its-ticket pair are written-out tests in the
-lockstep world.
+The frame-with-its-ticket pair and a device frame in a message are written-out tests
+in the lockstep world. The count across items is a unit test of the core, because no
+lockstep world can hold the 2^32 capabilities it takes to reach the limit: the test
+writes a count one below the limit into a header and sends two copies.
+
+**How the two passes are kept apart in the code.** `derive_into` and `move_cap` are
+each a function that only reads (`derivable`, `movable`) followed by one that only
+writes, and the calls outside a message use the same pair. Pass 1 of a message calls
+the reading halves with the sum of rule 1; pass 2 calls the writing halves, and a
+refusal there is `Corrupt`, never an error the caller sees. The kernel's count of
+objects emptied is read before and after pass 2 and must not have moved (rule 4).
+
+**An endpoint's destruction** wakes one waiter a step with `PeerGone`, the queue being
+the only thing it has to go through; a thread taken out of a queue for any other reason
+(suspended, its root or its own capability lost, `SetRoot`) gets `Cancelled`.
 
 **Clock.** The model takes a stamp when a thread joins a queue (its place in line). The
 kernel's queue is a list and needs no stamp, but takes one at the same moments, so that
@@ -367,7 +382,7 @@ part replayed in lockstep before the next begins.
 | K2 | in three parts: (a) frame, address space and page table objects, `MapTable` at an address and a level, `PageTable.Unmap`, tables cut loose with the last capability (done); (b) map, unmap and seal of frames, where the rules that need addresses are enforced (gate list item 7) (done); (c1) the control objects at boot, tickets, bound grants and executable mappings (done); (c2) DMA domains and the IOMMU's entry format (done). Not in K2: device untyped memory and device frames (§2.1), which need capabilities without a header of their own; they come as a step of their own before the hardware layer | `frames.rs` |
 | K3 | threads, scheduling contexts, the thread's two slots (done: a thread's memory begins with three slots like a CNode's, so one destruction code serves both; links between a thread, its SchedContext, its slots and its revoke are checked at both ends; `SetRoot` destroys an earlier last root before it sets the next and never undoes anything) | `threads.rs` |
 | K3d | device memory: device untyped objects and device frames without a header (§2.1), the uncached entry type; before K4 because it changes the shape of a capability (review of K2) (done: the lockstep world's device memory lies outside the memory the kernel is given, so one read or write of it by the kernel fails the run) | `state.rs` device rules |
-| K4 | endpoints, replies, messages with capabilities, two-pass send | `ipc.rs`, `wait.rs` |
+| K4 | endpoints, replies, messages with capabilities, two-pass send (done, §4b) | `ipc.rs`, `wait.rs` |
 | K5 | cores, records, invalidation through the hardware trait, running threads | `joined.rs` |
 | then | `columen-hal`, `columen-arch-x86_64`, boot on Vaahana (M1) | |
 

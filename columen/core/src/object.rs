@@ -5,10 +5,10 @@
 
 use crate::check::Keys;
 use crate::handle::{Header, SlotAt};
-use crate::layout::{header, slot, thread, Field, ADDRESS, SLOT_BITS};
+use crate::layout::{endpoint, header, reply, slot, thread, Field, ADDRESS, SLOT_BITS};
 use crate::mem::{Fault, Mem, Phys};
 use crate::pte::TABLE_ENTRIES;
-use columen_abi::{ObjectType, OBJECT_HEADER_BITS};
+use columen_abi::{Error, ObjectType, OBJECT_HEADER_BITS};
 
 fn get<M: Mem>(m: &M, h: Header, n: u64) -> Result<u64, Fault> {
     m.load(h.at().word(n).ok_or(Fault::BadAddress(h.at().raw()))?)
@@ -55,11 +55,12 @@ impl Header {
         put_field(m, self, header::COUNTS, header::REVOKES, u64::from(n))
     }
 
-    /// The kinds that have slots and are destroyed in steps: a CNode
-    /// and a thread.
+    /// The kinds that are destroyed in steps: a CNode and a thread,
+    /// which have slots to empty, and an endpoint, which has threads
+    /// to wake.
     fn expect_slots<M: Mem>(self, m: &M) -> Result<(), Fault> {
         match self.kind(m)? {
-            ObjectType::CNode | ObjectType::Thread => Ok(()),
+            ObjectType::CNode | ObjectType::Thread | ObjectType::Endpoint => Ok(()),
             _ => Err(Fault::Corrupt(self.at())),
         }
     }
@@ -144,15 +145,18 @@ impl Header {
         )
     }
 
-    /// CNode or thread: how many slots it has, the kernel's own first
-    /// slot included.
+    /// CNode, thread or endpoint: how many slots it has, the kernel's
+    /// own first slot included.
     ///
     /// # Errors
     /// `Corrupt` if the object is neither or its size makes no sense;
     /// `NoMemory`.
     pub fn slots<M: Mem>(self, m: &M) -> Result<u32, Fault> {
-        if self.kind(m)? == ObjectType::Thread {
-            return Ok(thread::SLOTS);
+        match self.kind(m)? {
+            ObjectType::Thread => return Ok(thread::SLOTS),
+            // The kernel's own slot and no other.
+            ObjectType::Endpoint => return Ok(1),
+            _ => {}
         }
         self.expect(m, ObjectType::CNode)?;
         self.bits(m)?
@@ -544,7 +548,7 @@ impl Header {
 }
 
 impl Header {
-    fn thread_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
+    pub(crate) fn thread_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
         self.expect(m, ObjectType::Thread)?;
         self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
     }
@@ -672,6 +676,267 @@ impl Header {
     ) -> Result<(), Fault> {
         let word = self.thread_word(m, thread::REVOKING)?;
         m.store(word, at.map_or(0, |s| s.at().raw()))
+    }
+}
+
+/// What a thread is blocked in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Waiting {
+    /// In a call, in the queue of this endpoint: no receiver has met
+    /// it yet.
+    Calling(Header),
+    /// In a receive, in the queue of the endpoint, held by the Reply
+    /// object it brought.
+    Receiving(Header, Header),
+    /// In a call that was delivered: held by the receiver's Reply
+    /// object until the answer.
+    Answering(Header),
+}
+
+impl Header {
+    /// Thread: what it is blocked in. `None` for any other kind.
+    ///
+    /// The Reply object that holds a thread names it, and that end is
+    /// read too; the endpoint's queue is the list's business
+    /// (`Kernel::first_waiter` and what takes a thread out).
+    ///
+    /// # Errors
+    /// `Corrupt` if the words say no one thing or the Reply object
+    /// does not name this thread; `NotAnObject`, `NoMemory`.
+    pub fn wait<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Waiting>, Fault> {
+        let corrupt = Fault::Corrupt(self.at());
+        if self.kind(m)? != ObjectType::Thread {
+            return Ok(None);
+        }
+        let w = m.load(self.thread_word(m, thread::WAIT)?)?;
+        let held = m.load(self.thread_word(m, thread::REPLY)?)?;
+        let state = thread::WAIT_STATE.get(w);
+        let at = ADDRESS.get(w);
+        if ADDRESS
+            .set(0, at)
+            .and_then(|x| thread::WAIT_STATE.set(x, state))
+            != Some(w)
+        {
+            return Err(corrupt);
+        }
+        let ep = |raw: u64| {
+            let e = Header::from_link(m, keys, raw)?;
+            e.expect(m, ObjectType::Endpoint)?;
+            Ok::<Header, Fault>(e)
+        };
+        let holder = |raw: u64| {
+            let r = Header::from_link(m, keys, raw)?;
+            r.expect(m, ObjectType::Reply)?;
+            if ADDRESS.get(m.load(r.body(m)?.word(reply::HOLDS).ok_or(corrupt)?)?)
+                != self.at().raw()
+            {
+                return Err(corrupt);
+            }
+            Ok::<Header, Fault>(r)
+        };
+        match (state, at, held) {
+            (0, 0, 0) => Ok(None),
+            (thread::CALLING, e, 0) if e != 0 => Ok(Some(Waiting::Calling(ep(e)?))),
+            (thread::RECEIVING, e, r) if e != 0 && r != 0 => {
+                Ok(Some(Waiting::Receiving(ep(e)?, holder(r)?)))
+            }
+            (thread::ANSWERING, 0, r) if r != 0 => Ok(Some(Waiting::Answering(holder(r)?))),
+            _ => Err(corrupt),
+        }
+    }
+
+    /// Write the thread's end of what it waits in.
+    pub(crate) fn set_wait<M: Mem>(self, m: &mut M, wait: Option<Waiting>) -> Result<(), Fault> {
+        let (state, ep, held) = match wait {
+            None => (0, None, None),
+            Some(Waiting::Calling(e)) => (thread::CALLING, Some(e), None),
+            Some(Waiting::Receiving(e, r)) => (thread::RECEIVING, Some(e), Some(r)),
+            Some(Waiting::Answering(r)) => (thread::ANSWERING, None, Some(r)),
+        };
+        let w = ADDRESS
+            .set(0, ep.map_or(0, |e| e.at().raw()))
+            .and_then(|w| thread::WAIT_STATE.set(w, state))
+            .ok_or(Fault::Corrupt(self.at()))?;
+        let at = self.thread_word(m, thread::WAIT)?;
+        m.store(at, w)?;
+        let at = self.thread_word(m, thread::REPLY)?;
+        m.store(at, held.map_or(0, |r| r.at().raw()))
+    }
+
+    /// Reply object: the thread it holds, a receiver waiting with it
+    /// or a caller to be answered. Both ends are read: the thread
+    /// names this object back.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a Reply object or the thread
+    /// does not name it; `NotAnObject`, `NoMemory`.
+    pub fn held<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        let corrupt = Fault::Corrupt(self.at());
+        self.expect(m, ObjectType::Reply)?;
+        let raw = m.load(self.body(m)?.word(reply::HOLDS).ok_or(corrupt)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let t = Header::from_link(m, keys, raw)?;
+        match t.wait(m, keys)? {
+            Some(Waiting::Receiving(_, r) | Waiting::Answering(r)) if r == self => Ok(Some(t)),
+            _ => Err(corrupt),
+        }
+    }
+
+    /// Write the Reply object's end.
+    pub(crate) fn set_held<M: Mem>(self, m: &mut M, thread: Option<Header>) -> Result<(), Fault> {
+        self.expect(m, ObjectType::Reply)?;
+        let at = self
+            .body(m)?
+            .word(reply::HOLDS)
+            .ok_or(Fault::Corrupt(self.at()))?;
+        m.store(at, thread.map_or(0, |t| t.at().raw()))
+    }
+
+    fn endpoint_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
+        self.expect(m, ObjectType::Endpoint)?;
+        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+    }
+
+    /// Endpoint: the first and the last thread waiting, and whether
+    /// the threads waiting are receivers; `None` when none waits.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not an endpoint or the two words do
+    /// not agree; `NotAnObject`, `NoMemory`.
+    pub fn queue<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<(Header, Header, bool)>, Fault> {
+        let corrupt = Fault::Corrupt(self.at());
+        let head = m.load(self.endpoint_word(m, endpoint::HEAD)?)?;
+        let tail = m.load(self.endpoint_word(m, endpoint::TAIL)?)?;
+        if head == 0 && tail == 0 {
+            return Ok(None);
+        }
+        let first = ADDRESS.get(head);
+        let receivers = endpoint::RECEIVERS.get(head);
+        if first == 0
+            || tail == 0
+            || ADDRESS
+                .set(0, first)
+                .and_then(|w| endpoint::RECEIVERS.set(w, receivers))
+                != Some(head)
+        {
+            return Err(corrupt);
+        }
+        let first = Header::from_link(m, keys, first)?;
+        let last = Header::from_link(m, keys, tail)?;
+        first.expect(m, ObjectType::Thread)?;
+        last.expect(m, ObjectType::Thread)?;
+        Ok(Some((first, last, receivers != 0)))
+    }
+
+    /// Write the two ends of the endpoint's queue.
+    pub(crate) fn set_queue<M: Mem>(
+        self,
+        m: &mut M,
+        ends: Option<(Header, Header, bool)>,
+    ) -> Result<(), Fault> {
+        let (head, tail) = match ends {
+            None => (0, 0),
+            Some((first, last, receivers)) => (
+                ADDRESS
+                    .set(0, first.at().raw())
+                    .and_then(|w| endpoint::RECEIVERS.set(w, u64::from(receivers)))
+                    .ok_or(Fault::Corrupt(self.at()))?,
+                last.at().raw(),
+            ),
+        };
+        let at = self.endpoint_word(m, endpoint::HEAD)?;
+        m.store(at, head)?;
+        let at = self.endpoint_word(m, endpoint::TAIL)?;
+        m.store(at, tail)
+    }
+
+    /// Thread: the thread before it (`after` false) or after it in the
+    /// queue it waits in. Whoever follows the link checks the other
+    /// end.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a thread or the link leads to
+    /// something else; `NotAnObject`, `NoMemory`.
+    pub fn queued_beside<M: Mem>(
+        self,
+        m: &M,
+        keys: Keys,
+        after: bool,
+    ) -> Result<Option<Header>, Fault> {
+        let n = if after {
+            thread::QUEUE_NEXT
+        } else {
+            thread::QUEUE_PREV
+        };
+        let raw = m.load(self.thread_word(m, n)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let t = Header::from_link(m, keys, raw)?;
+        t.expect(m, ObjectType::Thread)?;
+        Ok(Some(t))
+    }
+
+    pub(crate) fn set_queued_beside<M: Mem>(
+        self,
+        m: &mut M,
+        after: bool,
+        other: Option<Header>,
+    ) -> Result<(), Fault> {
+        let n = if after {
+            thread::QUEUE_NEXT
+        } else {
+            thread::QUEUE_PREV
+        };
+        let at = self.thread_word(m, n)?;
+        m.store(at, other.map_or(0, |t| t.at().raw()))
+    }
+
+    /// Thread: how its last wait ended. `None` while it waits and
+    /// before its first wait; the badge of a message received, 0 for
+    /// an answer; or why the wait was ended for it.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a thread or the words say no
+    /// such thing; `NoMemory`.
+    pub fn answer<M: Mem>(self, m: &M) -> Result<Option<Result<u64, Error>>, Fault> {
+        let corrupt = Fault::Corrupt(self.at());
+        let w = m.load(self.thread_word(m, thread::ANSWER)?)?;
+        let badge = m.load(self.thread_word(m, thread::ANSWER_BADGE)?)?;
+        let code = thread::ANSWER_CODE.get(w);
+        match thread::ANSWER_STATE.get(w) {
+            0 if w == 0 && badge == 0 => Ok(None),
+            thread::ANSWER_OK if code == 0 => Ok(Some(Ok(badge))),
+            thread::ANSWER_ERROR if badge == 0 => u16::try_from(code)
+                .ok()
+                .and_then(Error::from_raw)
+                .map(|e| Some(Err(e)))
+                .ok_or(corrupt),
+            _ => Err(corrupt),
+        }
+    }
+
+    pub(crate) fn set_answer<M: Mem>(
+        self,
+        m: &mut M,
+        answer: Option<Result<u64, Error>>,
+    ) -> Result<(), Fault> {
+        let (w, badge) = match answer {
+            None => (Some(0), 0),
+            Some(Ok(badge)) => (thread::ANSWER_STATE.set(0, thread::ANSWER_OK), badge),
+            Some(Err(e)) => (
+                thread::ANSWER_STATE
+                    .set(0, thread::ANSWER_ERROR)
+                    .and_then(|w| thread::ANSWER_CODE.set(w, u64::from(e.raw()))),
+                0,
+            ),
+        };
+        let at = self.thread_word(m, thread::ANSWER)?;
+        m.store(at, w.ok_or(Fault::Corrupt(self.at()))?)?;
+        let at = self.thread_word(m, thread::ANSWER_BADGE)?;
+        m.store(at, badge)
     }
 }
 

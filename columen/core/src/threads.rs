@@ -15,7 +15,7 @@
 //! whenever it is followed: a thread and its SchedContext, a thread
 //! and the slot of its revoke, a thread's slot and the thread.
 //!
-//! Not here yet: waiting (step K4) and which core runs what (K5).
+//! Waiting is in `wait.rs`. Not here yet: which core runs what (K5).
 
 use crate::handle::{CapWord, Header, SlotAt};
 use crate::kernel::{finish, has, Budget, Halt, Kernel, Progress, SlotName, Stop, MAX_DEPTH};
@@ -26,7 +26,7 @@ use columen_abi::{Error, ObjectType, Rights};
 impl<M: Mem> Kernel<M> {
     /// The capability in `name`, which must be of `kind` and carry the
     /// write right.
-    fn written(&self, name: SlotName, kind: ObjectType) -> Result<CapWord, Stop> {
+    pub(crate) fn written(&self, name: SlotName, kind: ObjectType) -> Result<CapWord, Stop> {
         let at = self.validate(name)?;
         let cap = self
             .cap(at)?
@@ -52,11 +52,14 @@ impl<M: Mem> Kernel<M> {
 
     /// The slot `node` is about to be emptied, or has just become a
     /// zombie. If it is one of a thread's own, the thread has lost its
-    /// address space or its root CNode and can no longer be relied on
-    /// to finish a revoke: that ends here.
+    /// address space or its root CNode and can finish neither a
+    /// revoke nor a wait: both end here.
     pub(crate) fn bereave(&mut self, node: SlotAt) -> Result<(), Fault> {
         match node.holder(&self.mem, self.keys)? {
-            Some(thread) => self.give_up(thread),
+            Some(thread) => {
+                self.give_up(thread)?;
+                self.cancel_wait(thread, Error::Cancelled)
+            }
             None => Ok(()),
         }
     }
@@ -89,6 +92,7 @@ impl<M: Mem> Kernel<M> {
             self.give_up(t)?;
         }
         if kind == ObjectType::Thread {
+            self.cancel_wait(h, Error::Cancelled)?;
             let space = SlotAt::in_thread(&self.mem, h, thread::SPACE)?;
             if !space.is_empty(&self.mem)? {
                 self.clear_leaf(space)?;
@@ -131,7 +135,11 @@ impl<M: Mem> Kernel<M> {
         if from.object.caps(&self.mem)? == u32::MAX {
             return Err(Error::NoMemory.into());
         }
-        // Commit. Nothing below is refused.
+        // Commit. Nothing below is refused. What the thread named for
+        // a wait it named from the slot's earlier content, or to run
+        // where it no longer will: the wait ends (review finding
+        // C47-1).
+        self.cancel_wait(t, Error::Cancelled)?;
         if !own.is_empty(&self.mem)? {
             self.clear_leaf(own)?;
         }
@@ -190,6 +198,7 @@ impl<M: Mem> Kernel<M> {
         }
         let t = tcap.object;
         if self.root_stays(t)? {
+            self.cancel_wait(t, Error::Cancelled)?;
             let own = SlotAt::in_thread(&self.mem, t, thread::ROOT)?;
             return match self.remove_slot(own, &mut Budget(budget)) {
                 Ok(()) | Err(Halt::Preempted) => Ok(Progress::Preempted),
@@ -266,7 +275,8 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
-    /// `Thread.Suspend`: the thread stops and gives up its revoke.
+    /// `Thread.Suspend`: the thread stops, gives up its revoke and
+    /// leaves what it waits in.
     /// Needs the write right.
     ///
     /// # Errors
@@ -274,12 +284,14 @@ impl<M: Mem> Kernel<M> {
     pub fn suspend(&mut self, thread: SlotName) -> Result<(), Stop> {
         let t = self.written(thread, ObjectType::Thread)?.object;
         self.give_up(t)?;
+        self.cancel_wait(t, Error::Cancelled)?;
         t.set_started(&mut self.mem, false)?;
         Ok(())
     }
 
     /// Whether the thread can be chosen to run: it has a capability to
-    /// it, has been resumed, and has a SchedContext with time.
+    /// it, has been resumed, waits in nothing, and has a SchedContext
+    /// with time.
     ///
     /// # Errors
     /// A `Fault` if a link does not verify.
@@ -288,6 +300,7 @@ impl<M: Mem> Kernel<M> {
             || thread.caps(&self.mem)? == 0
             || thread.is_dying(&self.mem)?
             || !thread.is_started(&self.mem)?
+            || thread.wait(&self.mem, self.keys)?.is_some()
         {
             return Ok(false);
         }

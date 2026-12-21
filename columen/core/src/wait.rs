@@ -1,0 +1,1221 @@
+//! Waiting at an endpoint: calls, receives, replies, and the
+//! capabilities a message carries (kernel spec §6.1; the model's
+//! `wait.rs` and `ipc.rs`; design decision C-D5).
+//!
+//! The rules are the model's and are written out there. What is the
+//! kernel's own:
+//!
+//! - **The queue is a list.** An endpoint names the first and the last
+//!   thread waiting and says which kind they are; it never has callers
+//!   and receivers at once, since each arrival serves or sends away
+//!   the other kind until none is left. Each thread names the one
+//!   before and the one after it, so that taking a thread out, from
+//!   anywhere, is one step. Every link is checked against its other
+//!   end when it is followed.
+//! - **A wait is words in the thread.** What a waiting thread named it
+//!   named by address from its root CNode, and the addresses are kept
+//!   and followed again at the meeting. The root is kept by header and
+//!   birth stamp; a thread whose root slot is emptied or set again
+//!   stops waiting in that step, so at a meeting the thread's root
+//!   slot still names that CNode, or the kernel's memory is not what
+//!   the kernel wrote.
+//! - **A message's capabilities are checked, then moved.** The model
+//!   tries the transfer on a copy of everything and keeps the copy if
+//!   every item went through. Here one pass only reads, with every
+//!   check that copying or moving each item makes, and a second only
+//!   writes. No item's check depends on what an earlier item did,
+//!   because no slot is named twice, by either side or by both, and
+//!   with one exception: two copies of capabilities to one object are
+//!   counted together. The second pass makes and destroys no object,
+//!   and cannot be refused.
+//!
+//! Not here: notifications, timeouts, the words of a message (they
+//! are copied by the trap path, which comes with the hardware layer).
+
+use crate::addr::Reach;
+use crate::handle::{Header, SlotAt};
+use crate::kernel::{has, Halt, Kernel, Progress, SlotName, Stop};
+use crate::layout::thread;
+use crate::mem::{Fault, Mem};
+use crate::object::Waiting;
+use columen_abi::{Error, ObjectType, Rights, SlotAddr};
+
+/// How many capabilities one message carries at most.
+pub const MAX_MESSAGE_CAPS: usize = 3;
+
+/// What the sender does with a capability it puts in a message.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Give {
+    /// Give it away: it leaves the sender's slot.
+    Move,
+    /// Keep it and give a copy with at most these rights, never the
+    /// owner's right.
+    Copy(Rights),
+}
+
+/// A set of object kinds.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Kinds(u64);
+
+/// A kind's number is its bit; the set is kept in this many bits of a
+/// thread's word.
+const KIND_BITS: u32 = 56;
+
+impl Kinds {
+    /// No kind.
+    pub const NONE: Kinds = Kinds(0);
+    /// Every kind.
+    pub const ALL: Kinds = Kinds((1 << KIND_BITS) - 1);
+
+    const fn bit(kind: ObjectType) -> u64 {
+        let n = u32::from_le_bytes([kind.raw(), 0, 0, 0]);
+        if n >= KIND_BITS {
+            return 0;
+        }
+        match 1u64.checked_shl(n) {
+            Some(bit) => bit,
+            None => 0,
+        }
+    }
+
+    /// This set and `kind`.
+    #[must_use]
+    pub const fn with(self, kind: ObjectType) -> Kinds {
+        Kinds(self.0 | Kinds::bit(kind))
+    }
+
+    /// This set without `kind`.
+    #[must_use]
+    pub const fn without(self, kind: ObjectType) -> Kinds {
+        Kinds(self.0 & !Kinds::bit(kind))
+    }
+
+    /// Whether `kind` is in the set.
+    #[must_use]
+    pub const fn contains(self, kind: ObjectType) -> bool {
+        self.0 & Kinds::bit(kind) != 0
+    }
+}
+
+/// What a receiver accepts of the capabilities in a message. It is
+/// part of the receive, like the slots: the sender has no say in it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Accept {
+    /// Capabilities given away. Without this only copies arrive, and a
+    /// copy is never the sender's last hold on anything.
+    pub moved: bool,
+    /// Capabilities with the owner's right, whose deletion takes back
+    /// everything made through them, at the deleter's cost.
+    pub owner: bool,
+    /// The kinds of object.
+    pub kinds: Kinds,
+}
+
+impl Accept {
+    /// Whatever is sent.
+    pub const ANY: Accept = Accept {
+        moved: true,
+        owner: true,
+        kinds: Kinds::ALL,
+    };
+    /// Copies only, and neither a CNode nor an endpoint: what a server
+    /// takes from clients it does not trust. Those are the two kinds
+    /// whose last capability costs its deleter a step for everything
+    /// in the object, and a copy can become the last.
+    pub const COPIES: Accept = Accept {
+        moved: false,
+        owner: false,
+        kinds: Kinds::ALL
+            .without(ObjectType::CNode)
+            .without(ObjectType::Endpoint),
+    };
+
+    fn takes(self, rights: Rights, kind: ObjectType, give: Give) -> bool {
+        let moved = give == Give::Move;
+        (self.moved || !moved)
+            && (self.owner || !moved || !has(rights, Rights::REVOKE))
+            && self.kinds.contains(kind)
+    }
+}
+
+type Items = [Option<(SlotName, Give)>; MAX_MESSAGE_CAPS];
+type Slots = [Option<SlotName>; MAX_MESSAGE_CAPS];
+
+/// What a waiting thread named, as it named it: addresses from its
+/// root CNode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Names {
+    /// Its root CNode when it began to wait: the address of the
+    /// header, and the birth stamp.
+    pub root: (u64, u64),
+    /// Its endpoint capability. Meaningless once a call is delivered.
+    pub via: SlotAddr,
+    /// Receiving: its capability to the Reply object.
+    pub by: SlotAddr,
+    /// Calling: the capabilities offered, and what it does with each.
+    pub items: [Option<(SlotAddr, Give)>; MAX_MESSAGE_CAPS],
+    /// The slots it receives into.
+    pub into: [Option<SlotAddr>; MAX_MESSAGE_CAPS],
+    /// What it accepts.
+    pub accept: Accept,
+}
+
+fn pack<T: Copy>(from: &[T]) -> [Option<T>; MAX_MESSAGE_CAPS] {
+    let mut to = [None; MAX_MESSAGE_CAPS];
+    for (place, item) in to.iter_mut().zip(from) {
+        *place = Some(*item);
+    }
+    to
+}
+
+/// Whether a slot is named twice.
+fn twice(slots: &Slots) -> bool {
+    slots
+        .iter()
+        .enumerate()
+        .any(|(i, a)| a.is_some() && slots.iter().skip(i.saturating_add(1)).any(|b| b == a))
+}
+
+fn nth(first: u64, i: usize) -> Option<u64> {
+    first.checked_add(u64::try_from(i).ok()?)
+}
+
+impl<M: Mem> Kernel<M> {
+    fn thread_load(&self, t: Header, n: u64) -> Result<u64, Fault> {
+        self.mem.load(t.thread_word(&self.mem, n)?)
+    }
+
+    fn thread_store(&mut self, t: Header, n: u64, value: u64) -> Result<(), Fault> {
+        let at = t.thread_word(&self.mem, n)?;
+        self.mem.store(at, value)
+    }
+
+    /// What the thread named for the wait it is in. For a thread that
+    /// is not waiting, nothing that means anything.
+    ///
+    /// # Errors
+    /// `Corrupt` if `thread` is not a thread or the words are not what
+    /// the kernel writes; `NoMemory`.
+    pub fn wait_names(&self, t: Header) -> Result<Names, Fault> {
+        let corrupt = Fault::Corrupt(t.at());
+        let mut items = [None; MAX_MESSAGE_CAPS];
+        let gives = self.thread_load(t, thread::WAIT_GIVES)?;
+        let mut rest = gives;
+        for (i, place) in items.iter_mut().enumerate() {
+            let addr = self.thread_load(t, nth(thread::WAIT_ITEMS, i).ok_or(corrupt)?)?;
+            let byte = rest & 0xff;
+            rest = rest.checked_shr(thread::GIVE_BITS).ok_or(corrupt)?;
+            let rights = u8::try_from(thread::GIVE_RIGHTS.get(byte))
+                .ok()
+                .and_then(Rights::from_raw)
+                .ok_or(corrupt)?;
+            *place = match (thread::GIVEN.get(byte), thread::GIVE_MOVE.get(byte)) {
+                (0, 0) if byte == 0 && addr == 0 => None,
+                (1, 1) if rights == Rights::NONE => Some((SlotAddr::from_raw(addr), Give::Move)),
+                (1, 0) => Some((SlotAddr::from_raw(addr), Give::Copy(rights))),
+                _ => return Err(corrupt),
+            };
+        }
+        if rest != 0 {
+            return Err(corrupt);
+        }
+        let accept = self.thread_load(t, thread::WAIT_ACCEPT)?;
+        let named = thread::INTO_NAMED.get(accept);
+        let mut into = [None; MAX_MESSAGE_CAPS];
+        for (i, place) in into.iter_mut().enumerate() {
+            let addr = self.thread_load(t, nth(thread::WAIT_INTO, i).ok_or(corrupt)?)?;
+            let bit = u32::try_from(i).map_err(|_| corrupt)?;
+            *place = match named.checked_shr(bit).ok_or(corrupt)? & 1 {
+                0 if addr == 0 => None,
+                1 => Some(SlotAddr::from_raw(addr)),
+                _ => return Err(corrupt),
+            };
+        }
+        Ok(Names {
+            root: (
+                self.thread_load(t, thread::WAIT_ROOT)?,
+                self.thread_load(t, thread::WAIT_ROOT_BORN)?,
+            ),
+            via: SlotAddr::from_raw(self.thread_load(t, thread::WAIT_VIA)?),
+            by: SlotAddr::from_raw(self.thread_load(t, thread::WAIT_BY)?),
+            items,
+            into,
+            accept: Accept {
+                moved: thread::ACCEPT_MOVED.get(accept) != 0,
+                owner: thread::ACCEPT_OWNER.get(accept) != 0,
+                kinds: Kinds(thread::ACCEPT_KINDS.get(accept)),
+            },
+        })
+    }
+
+    /// Write what the thread named. `via` and `by` are `None` for the
+    /// names a delivered call keeps: where its answer's capabilities
+    /// go, and what it accepts of them.
+    fn set_names(
+        &mut self,
+        t: Header,
+        root: Header,
+        caps: (Option<SlotAddr>, Option<SlotAddr>),
+        items: &[Option<(SlotAddr, Give)>; MAX_MESSAGE_CAPS],
+        taking: (&[Option<SlotAddr>; MAX_MESSAGE_CAPS], Accept),
+    ) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(t.at());
+        let (into, accept) = taking;
+        let born = root.born(&self.mem)?;
+        self.thread_store(t, thread::WAIT_ROOT, root.at().raw())?;
+        self.thread_store(t, thread::WAIT_ROOT_BORN, born)?;
+        self.thread_store(t, thread::WAIT_VIA, caps.0.map_or(0, SlotAddr::raw))?;
+        self.thread_store(t, thread::WAIT_BY, caps.1.map_or(0, SlotAddr::raw))?;
+        let mut gives = 0u64;
+        for (i, item) in items.iter().enumerate().rev() {
+            let byte = match item {
+                None => Some(0),
+                Some((_, Give::Move)) => thread::GIVEN
+                    .set(0, 1)
+                    .and_then(|b| thread::GIVE_MOVE.set(b, 1)),
+                Some((_, Give::Copy(rights))) => thread::GIVEN
+                    .set(0, 1)
+                    .and_then(|b| thread::GIVE_RIGHTS.set(b, u64::from(rights.raw()))),
+            };
+            gives = gives
+                .checked_shl(thread::GIVE_BITS)
+                .zip(byte)
+                .map(|(g, b)| g | b)
+                .ok_or(corrupt)?;
+            self.thread_store(
+                t,
+                nth(thread::WAIT_ITEMS, i).ok_or(corrupt)?,
+                item.map_or(0, |(addr, _)| addr.raw()),
+            )?;
+        }
+        self.thread_store(t, thread::WAIT_GIVES, gives)?;
+        let mut named = 0u64;
+        for (i, slot) in into.iter().enumerate() {
+            let bit = u32::try_from(i)
+                .ok()
+                .and_then(|i| 1u64.checked_shl(i))
+                .ok_or(corrupt)?;
+            if slot.is_some() {
+                named |= bit;
+            }
+            self.thread_store(
+                t,
+                nth(thread::WAIT_INTO, i).ok_or(corrupt)?,
+                slot.map_or(0, SlotAddr::raw),
+            )?;
+        }
+        let word = thread::INTO_NAMED
+            .set(0, named)
+            .and_then(|w| thread::ACCEPT_MOVED.set(w, u64::from(accept.moved)))
+            .and_then(|w| thread::ACCEPT_OWNER.set(w, u64::from(accept.owner)))
+            .and_then(|w| thread::ACCEPT_KINDS.set(w, accept.kinds.0))
+            .ok_or(corrupt)?;
+        self.thread_store(t, thread::WAIT_ACCEPT, word)
+    }
+
+    /// The root CNode a waiting thread's names start from. It is the
+    /// one in the thread's root slot: whatever empties that slot or
+    /// fills it again ends the wait first.
+    fn rooted(&self, t: Header) -> Result<Header, Fault> {
+        let raw = self.thread_load(t, thread::WAIT_ROOT)?;
+        let born = self.thread_load(t, thread::WAIT_ROOT_BORN)?;
+        match Header::lookup(&self.mem, self.keys, raw, born)? {
+            Some(root) if self.thread_root(t)? == Some(root) => Ok(root),
+            _ => Err(Fault::Corrupt(t.at())),
+        }
+    }
+
+    /// The thread that has waited longest at the endpoint, and whether
+    /// it is a receiver. Checked at both ends: it names the endpoint,
+    /// waits as the endpoint says its threads do, and has nothing
+    /// before it.
+    ///
+    /// # Errors
+    /// `Corrupt` if the ends disagree or `endpoint` is not an
+    /// endpoint; `NotAnObject`, `NoMemory`.
+    pub fn first_waiter(&self, endpoint: Header) -> Result<Option<(Header, bool)>, Fault> {
+        let Some((first, _, receivers)) = endpoint.queue(&self.mem, self.keys)? else {
+            return Ok(None);
+        };
+        let fits = match first.wait(&self.mem, self.keys)? {
+            Some(Waiting::Calling(e)) => e == endpoint && !receivers,
+            Some(Waiting::Receiving(e, _)) => e == endpoint && receivers,
+            _ => false,
+        };
+        if !fits || first.queued_beside(&self.mem, self.keys, false)?.is_some() {
+            return Err(Fault::Corrupt(endpoint.at()));
+        }
+        Ok(Some((first, receivers)))
+    }
+
+    /// Put the thread at the end of the endpoint's queue.
+    fn enqueue(&mut self, endpoint: Header, t: Header, receivers: bool) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(endpoint.at());
+        let ends = match endpoint.queue(&self.mem, self.keys)? {
+            None => (t, None),
+            // One kind at a time: the other kind is served or sent
+            // away before anything joins.
+            Some((_, _, kind)) if kind != receivers => return Err(corrupt),
+            Some((first, last, _)) => {
+                if last.queued_beside(&self.mem, self.keys, true)?.is_some() || last == t {
+                    return Err(corrupt);
+                }
+                (first, Some(last))
+            }
+        };
+        let (first, last) = ends;
+        if let Some(last) = last {
+            last.set_queued_beside(&mut self.mem, true, Some(t))?;
+        }
+        t.set_queued_beside(&mut self.mem, false, last)?;
+        t.set_queued_beside(&mut self.mem, true, None)?;
+        endpoint.set_queue(&mut self.mem, Some((first, t, receivers)))
+    }
+
+    /// Take the thread out of the endpoint's queue, wherever in it the
+    /// thread is. Everything is read, and each link checked against
+    /// its other end, before anything is written.
+    fn dequeue(&mut self, endpoint: Header, t: Header) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(endpoint.at());
+        let (first, last, kind) = endpoint.queue(&self.mem, self.keys)?.ok_or(corrupt)?;
+        let before = t.queued_beside(&self.mem, self.keys, false)?;
+        let after = t.queued_beside(&self.mem, self.keys, true)?;
+        let ok_before = match before {
+            Some(b) => b.queued_beside(&self.mem, self.keys, true)? == Some(t),
+            None => first == t,
+        };
+        let ok_after = match after {
+            Some(a) => a.queued_beside(&self.mem, self.keys, false)? == Some(t),
+            None => last == t,
+        };
+        // And the ends are ends: nothing before the first, nothing
+        // after the last.
+        if !ok_before
+            || !ok_after
+            || first.queued_beside(&self.mem, self.keys, false)?.is_some()
+            || last.queued_beside(&self.mem, self.keys, true)?.is_some()
+        {
+            return Err(corrupt);
+        }
+        let ends = match (
+            before.map_or(after, |_| Some(first)),
+            after.map_or(before, |_| Some(last)),
+        ) {
+            (Some(f), Some(l)) => Some((f, l, kind)),
+            (None, None) => None,
+            _ => return Err(corrupt),
+        };
+        if let Some(b) = before {
+            b.set_queued_beside(&mut self.mem, true, after)?;
+        }
+        if let Some(a) = after {
+            a.set_queued_beside(&mut self.mem, false, before)?;
+        }
+        t.set_queued_beside(&mut self.mem, false, None)?;
+        t.set_queued_beside(&mut self.mem, true, None)?;
+        endpoint.set_queue(&mut self.mem, ends)
+    }
+
+    /// The thread stops waiting: it leaves its queue, the Reply object
+    /// that held it holds nothing, and its words say nothing. How the
+    /// wait ended is for the caller to write.
+    fn leave(&mut self, t: Header, wait: Waiting) -> Result<(), Fault> {
+        match wait {
+            Waiting::Calling(endpoint) => self.dequeue(endpoint, t)?,
+            Waiting::Receiving(endpoint, reply) => {
+                self.dequeue(endpoint, t)?;
+                reply.set_held(&mut self.mem, None)?;
+            }
+            Waiting::Answering(reply) => reply.set_held(&mut self.mem, None)?,
+        }
+        t.set_wait(&mut self.mem, None)?;
+        for n in thread::WAIT_ROOT..=thread::WAIT_ACCEPT {
+            self.thread_store(t, n, 0)?;
+        }
+        Ok(())
+    }
+
+    /// End the thread's wait, if it has one, from outside. One step.
+    pub(crate) fn cancel_wait(&mut self, t: Header, why: Error) -> Result<(), Fault> {
+        let Some(wait) = t.wait(&self.mem, self.keys)? else {
+            return Ok(());
+        };
+        self.leave(t, wait)?;
+        t.set_answer(&mut self.mem, Some(Err(why)))
+    }
+
+    /// The last capability to a Reply object is gone: the thread it
+    /// held is let go, its call or receive failed.
+    pub(crate) fn detach_reply(&mut self, reply: Header) -> Result<(), Fault> {
+        match reply.held(&self.mem, self.keys)? {
+            Some(t) => self.cancel_wait(t, Error::PeerGone),
+            None => Ok(()),
+        }
+    }
+
+    /// The capability in a named slot, if the slot is one and holds
+    /// one that can be used.
+    fn named_cap(&self, name: SlotName) -> Result<(SlotAt, crate::handle::CapWord), Stop> {
+        let at = self.validate(name)?;
+        let cap = self
+            .cap(at)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        Ok((at, cap))
+    }
+
+    /// The sender's side of a message through `endpoint`: its
+    /// capability must still name the endpoint and carry the rights.
+    /// Returns the badge.
+    fn sender(&self, via: SlotName, endpoint: Header, carries: bool) -> Result<u64, Stop> {
+        let (at, cap) = self.named_cap(via)?;
+        if cap.kind != ObjectType::Endpoint {
+            return Err(Error::WrongKind.into());
+        }
+        if cap.object != endpoint {
+            return Err(Error::BadArgument.into());
+        }
+        if !has(cap.rights, Rights::WRITE) || (carries && !has(cap.rights, Rights::GRANT)) {
+            return Err(Error::NoRights.into());
+        }
+        Ok(at.badge(&self.mem)?)
+    }
+
+    /// The slots a thread named to receive into, found again now: each
+    /// reached with what placing a capability needs, empty, free of a
+    /// revoke, and named once.
+    fn receiving_slots(
+        &self,
+        root: Header,
+        into: &[Option<SlotAddr>; MAX_MESSAGE_CAPS],
+    ) -> Result<Slots, Stop> {
+        let mut slots: Slots = [None; MAX_MESSAGE_CAPS];
+        for (place, addr) in slots.iter_mut().zip(into) {
+            let Some(addr) = addr else { continue };
+            let slot = self.resolve(root, *addr, Reach::Place)?;
+            self.validate(slot)?;
+            *place = Some(slot);
+        }
+        if twice(&slots) {
+            return Err(Error::BadArgument.into());
+        }
+        for slot in slots.iter().flatten() {
+            if !self.validate(*slot)?.is_empty(&self.mem)? {
+                return Err(Error::OccupiedSlot.into());
+            }
+            if self.blocked(slot.cnode)? {
+                return Err(Error::RevokeInProgress.into());
+            }
+        }
+        Ok(slots)
+    }
+
+    /// The caller's side of a meeting, found again now: its endpoint
+    /// capability, and each capability it offers reached with what
+    /// moving or copying it needs. Returns the badge and the slots.
+    fn caller_fit(
+        &self,
+        root: Header,
+        via: SlotAddr,
+        endpoint: Header,
+        items: &[Option<(SlotAddr, Give)>; MAX_MESSAGE_CAPS],
+    ) -> Result<(u64, Items), Stop> {
+        let via = self.resolve(root, via, Reach::Use)?;
+        let carries = items.iter().any(Option::is_some);
+        let badge = self.sender(via, endpoint, carries)?;
+        let mut given: Items = [None; MAX_MESSAGE_CAPS];
+        for (place, item) in given.iter_mut().zip(items) {
+            let Some((addr, give)) = item else { continue };
+            let slot = match give {
+                Give::Move => self.resolve_removal(
+                    root,
+                    *addr,
+                    Reach::Take,
+                    Reach::Take.needs().union(Reach::Own.needs()),
+                )?,
+                Give::Copy(_) => self.resolve(root, *addr, Reach::Use)?,
+            };
+            *place = Some((slot, *give));
+        }
+        Ok((badge, given))
+    }
+
+    /// Whether a waiting receiver can be handed a message now: its
+    /// endpoint capability still names the endpoint with the read
+    /// right, its Reply capability still names its Reply object with
+    /// the write right, and the slots it named can be received into.
+    /// Returns those slots, the Reply object and what it accepts.
+    fn receiver_fit(
+        &self,
+        receiver: Header,
+        endpoint: Header,
+    ) -> Result<(Slots, Header, Accept), Stop> {
+        let Some(Waiting::Receiving(_, reply)) = receiver.wait(&self.mem, self.keys)? else {
+            return Err(Fault::Corrupt(receiver.at()).into());
+        };
+        let names = self.wait_names(receiver)?;
+        let root = self.rooted(receiver)?;
+        let (_, cap) = self.named_cap(self.resolve(root, names.via, Reach::Use)?)?;
+        if cap.kind != ObjectType::Endpoint {
+            return Err(Error::WrongKind.into());
+        }
+        if cap.object != endpoint {
+            return Err(Error::BadArgument.into());
+        }
+        if !has(cap.rights, Rights::READ) {
+            return Err(Error::NoRights.into());
+        }
+        let by = self.resolve(root, names.by, Reach::Use)?;
+        if self.written(by, ObjectType::Reply)?.object != reply {
+            return Err(Error::BadArgument.into());
+        }
+        let slots = self.receiving_slots(root, &names.into)?;
+        Ok((slots, reply, names.accept))
+    }
+
+    /// The receiver that has waited longest at the endpoint and can
+    /// still be served. Those before it that cannot are taken out of
+    /// the queue with their error, a unit of budget each.
+    fn fit_receiver(
+        &mut self,
+        endpoint: Header,
+        budget: &mut u32,
+    ) -> Result<Option<(Header, Slots, Header, Accept)>, Halt> {
+        // Each turn but the last takes a unit of the budget.
+        loop {
+            let Some((receiver, true)) = self.first_waiter(endpoint)? else {
+                return Ok(None);
+            };
+            match self.receiver_fit(receiver, endpoint) {
+                Ok((slots, reply, accept)) => return Ok(Some((receiver, slots, reply, accept))),
+                Err(Stop::Refused(e)) => {
+                    *budget = budget.checked_sub(1).ok_or(Halt::Preempted)?;
+                    self.cancel_wait(receiver, e)?;
+                }
+                Err(fault) => return Err(fault.into()),
+            }
+        }
+    }
+
+    fn may_block(&self, t: Header) -> Result<(), Stop> {
+        if !self.can_run(t)? || self.thread_space(t)?.is_none() {
+            return Err(Error::NotConfigured.into());
+        }
+        Ok(())
+    }
+
+    /// Nobody begins to wait at an endpoint whose memory is being
+    /// taken back: every thread waiting there when it dies costs the
+    /// revoker a step, and that number may only fall once the revoke
+    /// has begun (review finding C50-4).
+    fn may_wait_at(&self, endpoint: Header) -> Result<(), Stop> {
+        match endpoint.parent(&self.mem, self.keys)? {
+            Some(memory) if self.blocked(memory)? => Err(Error::RevokeInProgress.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// `Call` on an endpoint, by the thread `caller`: send the message
+    /// with the capabilities in `items` and wait for the answer, whose
+    /// capabilities go into `into` if they are what `accept` allows.
+    /// Every slot is an address from the caller's root CNode, kept
+    /// while the caller waits and followed again when a receiver meets
+    /// it, and for the answer. If a receiver waits, the message is
+    /// delivered now and the receiver's Reply object holds the caller;
+    /// otherwise the caller joins the queue, its capabilities still in
+    /// its slots. Either way the caller is waiting when this returns
+    /// `Done`. Receivers that can no longer be served are sent away
+    /// first, a unit of `budget` each; `Preempted` means the budget
+    /// ran out at that, or the call met an error after sending some
+    /// away, and the call is to be made again.
+    ///
+    /// # Errors
+    /// `NotConfigured` if the caller cannot run or has no root CNode;
+    /// the errors of [`Kernel::resolve`]; `EmptySlot`, `WrongKind`;
+    /// `NoRights` without the write right on the endpoint capability,
+    /// or the grant right when there are items; `BadArgument` for
+    /// more than [`MAX_MESSAGE_CAPS`] items or a slot named twice;
+    /// `OccupiedSlot` for a slot named for the answer that is not
+    /// empty; `RevokeInProgress`; with a receiver waiting, every error
+    /// of the transfer, in which case the receiver still waits. A
+    /// refused call has changed nothing.
+    pub fn call(
+        &mut self,
+        caller: Header,
+        via: SlotAddr,
+        items: &[(SlotAddr, Give)],
+        into: &[SlotAddr],
+        accept: Accept,
+        budget: u32,
+    ) -> Result<Progress, Stop> {
+        let root = self.thread_root(caller)?.ok_or(Error::NotConfigured)?;
+        if items.len() > MAX_MESSAGE_CAPS {
+            return Err(Error::BadArgument.into());
+        }
+        let (items, into) = (pack(items), pack(into));
+        self.may_block(caller)?;
+        let (_, cap) = self.named_cap(self.resolve(root, via, Reach::Use)?)?;
+        let endpoint = cap.object;
+        let (badge, given) = self.caller_fit(root, via, endpoint, &items)?;
+        self.receiving_slots(root, &into)?;
+        self.may_wait_at(endpoint)?;
+        let mut left = budget;
+        let found = match self.fit_receiver(endpoint, &mut left) {
+            Ok(found) => found,
+            Err(Halt::Preempted) => return Ok(Progress::Preempted),
+            Err(Halt::Stop(stop)) => return Err(stop),
+        };
+        // An error leaves everything as it was. A call that has sent
+        // receivers away has changed something, so it reports that
+        // work and meets its error when it is made again.
+        let sent = left != budget;
+        let Some((receiver, theirs, reply, they)) = found else {
+            // The model stamps the caller's place in line here, after
+            // every check. The list needs no stamp; the clocks stay
+            // equal.
+            self.stamp()?;
+            // A thread that waits cannot be relied on to finish a
+            // revoke.
+            self.give_up(caller)?;
+            self.enqueue(endpoint, caller, false)?;
+            caller.set_wait(&mut self.mem, Some(Waiting::Calling(endpoint)))?;
+            self.set_names(caller, root, (Some(via), None), &items, (&into, accept))?;
+            caller.set_answer(&mut self.mem, None)?;
+            return Ok(Progress::Done);
+        };
+        match self.hand_over(given, theirs, they) {
+            Err(Stop::Refused(_)) if sent => return Ok(Progress::Preempted),
+            done => done?,
+        }
+        self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
+        receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
+        self.give_up(caller)?;
+        self.held_for_answer(caller, reply, root, &into, accept)
+            .map(|()| Progress::Done)
+    }
+
+    /// The caller's message is delivered: the Reply object holds it
+    /// until the answer, and it keeps where the answer's capabilities
+    /// go.
+    fn held_for_answer(
+        &mut self,
+        caller: Header,
+        reply: Header,
+        root: Header,
+        into: &[Option<SlotAddr>; MAX_MESSAGE_CAPS],
+        accept: Accept,
+    ) -> Result<(), Stop> {
+        reply.set_held(&mut self.mem, Some(caller))?;
+        caller.set_wait(&mut self.mem, Some(Waiting::Answering(reply)))?;
+        self.set_names(
+            caller,
+            root,
+            (None, None),
+            &[None; MAX_MESSAGE_CAPS],
+            (into, accept),
+        )?;
+        caller.set_answer(&mut self.mem, None)?;
+        Ok(())
+    }
+
+    /// `Recv` on an endpoint, by the thread `receiver`, with the Reply
+    /// object named by the capability at `reply`: take the message of
+    /// the caller that has waited longest, or wait for one. Callers
+    /// that cannot be served any more are returned their error on the
+    /// way, a unit of `budget` each; `Preempted` means it ran out and
+    /// the receive is to be made again. When this returns `Done`,
+    /// either the receiver has a message (its answer is the badge, and
+    /// the Reply object holds the caller) or it is waiting.
+    ///
+    /// # Errors
+    /// `NotConfigured` if the receiver cannot run or has no root
+    /// CNode; the errors of [`Kernel::resolve`]; `EmptySlot`,
+    /// `WrongKind`; `NoRights` without the read right on the endpoint
+    /// capability or the write right on the Reply capability;
+    /// `ReplyUsed` if the Reply object holds a thread; `BadArgument`
+    /// for a slot named twice; `OccupiedSlot` for a slot to receive
+    /// into that is not empty; `RevokeInProgress`.
+    pub fn recv(
+        &mut self,
+        receiver: Header,
+        at: SlotAddr,
+        reply: SlotAddr,
+        into: &[SlotAddr],
+        accept: Accept,
+        budget: u32,
+    ) -> Result<Progress, Stop> {
+        let root = self.thread_root(receiver)?.ok_or(Error::NotConfigured)?;
+        let into = pack(into);
+        self.may_block(receiver)?;
+        let (_, rcap) = self.named_cap(self.resolve(root, at, Reach::Use)?)?;
+        if rcap.kind != ObjectType::Endpoint {
+            return Err(Error::WrongKind.into());
+        }
+        if !has(rcap.rights, Rights::READ) {
+            return Err(Error::NoRights.into());
+        }
+        let held = self
+            .written(self.resolve(root, reply, Reach::Use)?, ObjectType::Reply)?
+            .object;
+        if held.held(&self.mem, self.keys)?.is_some() {
+            return Err(Error::ReplyUsed.into());
+        }
+        let slots = self.receiving_slots(root, &into)?;
+        let endpoint = rcap.object;
+        self.may_wait_at(endpoint)?;
+        let mut left = budget;
+        // Each turn but the last takes a unit of the budget.
+        while let Some((caller, false)) = self.first_waiter(endpoint)? {
+            let names = self.wait_names(caller)?;
+            let theirs = self.rooted(caller)?;
+            let met = match self.caller_fit(theirs, names.via, endpoint, &names.items) {
+                Ok((badge, given)) => self.hand_over(given, slots, accept).map(|()| badge),
+                Err(stop) => Err(stop),
+            };
+            match met {
+                Ok(badge) => {
+                    self.leave(caller, Waiting::Calling(endpoint))?;
+                    self.held_for_answer(caller, held, theirs, &names.into, names.accept)?;
+                    receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
+                    return Ok(Progress::Done);
+                }
+                Err(Stop::Refused(e)) => {
+                    let Some(rest) = left.checked_sub(1) else {
+                        return Ok(Progress::Preempted);
+                    };
+                    left = rest;
+                    self.cancel_wait(caller, e)?;
+                }
+                Err(fault) => return Err(fault),
+            }
+        }
+        self.give_up(receiver)?;
+        // As for a caller: the model's place in line.
+        self.stamp()?;
+        self.enqueue(endpoint, receiver, true)?;
+        held.set_held(&mut self.mem, Some(receiver))?;
+        receiver.set_wait(&mut self.mem, Some(Waiting::Receiving(endpoint, held)))?;
+        self.set_names(
+            receiver,
+            root,
+            (Some(at), Some(reply)),
+            &[None; MAX_MESSAGE_CAPS],
+            (&into, accept),
+        )?;
+        receiver.set_answer(&mut self.mem, None)?;
+        Ok(Progress::Done)
+    }
+
+    /// Answer the call a Reply object holds, with the capabilities in
+    /// `items`, and let the caller go. The caller's slots for them are
+    /// found again now, by the addresses it gave. The Reply capability
+    /// is the right to answer: no endpoint and no grant right.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`; `NoRights` without the
+    /// write right on the Reply capability; `BadArgument` for more
+    /// than [`MAX_MESSAGE_CAPS`] items; `ReplyUsed` if the Reply
+    /// object holds no caller; every error of the transfer, in which
+    /// case nothing has changed and the call can be answered again,
+    /// without capabilities.
+    pub fn reply(&mut self, reply: SlotName, items: &[(SlotName, Give)]) -> Result<(), Stop> {
+        let held = self.written(reply, ObjectType::Reply)?.object;
+        if items.len() > MAX_MESSAGE_CAPS {
+            return Err(Error::BadArgument.into());
+        }
+        let Some(caller) = held.held(&self.mem, self.keys)? else {
+            return Err(Error::ReplyUsed.into());
+        };
+        // A receiver waiting with it is not a caller to answer.
+        if caller.wait(&self.mem, self.keys)? != Some(Waiting::Answering(held)) {
+            return Err(Error::ReplyUsed.into());
+        }
+        if !items.is_empty() {
+            let names = self.wait_names(caller)?;
+            let slots = self.receiving_slots(self.rooted(caller)?, &names.into)?;
+            self.hand_over(pack(items), slots, names.accept)?;
+        }
+        self.leave(caller, Waiting::Answering(held))?;
+        caller.set_answer(&mut self.mem, Some(Ok(0)))?;
+        Ok(())
+    }
+
+    /// The `Send` trap: deliver a message to a receiver that is
+    /// already waiting, or not at all. The receiver's Reply object is
+    /// not used. Budget and `Preempted` as for [`Kernel::call`].
+    ///
+    /// # Errors
+    /// The sender's errors of [`Kernel::call`]; `NotReady` if no
+    /// receiver that can be served waits; every error of the transfer.
+    pub fn send_now(
+        &mut self,
+        via: SlotName,
+        items: &[(SlotName, Give)],
+        budget: u32,
+    ) -> Result<Progress, Stop> {
+        if items.len() > MAX_MESSAGE_CAPS {
+            return Err(Error::BadArgument.into());
+        }
+        let (_, cap) = self.named_cap(via)?;
+        let endpoint = cap.object;
+        let badge = self.sender(via, endpoint, !items.is_empty())?;
+        let mut left = budget;
+        let found = match self.fit_receiver(endpoint, &mut left) {
+            Ok(found) => found,
+            Err(Halt::Preempted) => return Ok(Progress::Preempted),
+            Err(Halt::Stop(stop)) => return Err(stop),
+        };
+        // As for a call: an error only when nothing has changed.
+        let sent = left != budget;
+        let Some((receiver, into, reply, accept)) = found else {
+            return if sent {
+                Ok(Progress::Preempted)
+            } else {
+                Err(Error::NotReady.into())
+            };
+        };
+        match self.hand_over(pack(items), into, accept) {
+            Err(Stop::Refused(_)) if sent => return Ok(Progress::Preempted),
+            done => done?,
+        }
+        self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
+        receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
+        Ok(Progress::Done)
+    }
+
+    /// The transfer itself, once the two sides are known to be allowed
+    /// to meet: all of `items` into `into`, or nothing.
+    fn hand_over(&mut self, items: Items, into: Slots, accept: Accept) -> Result<(), Stop> {
+        // No slot twice, on either side.
+        let mut sources: Slots = [None; MAX_MESSAGE_CAPS];
+        for (place, item) in sources.iter_mut().zip(items.iter()) {
+            *place = item.map(|(slot, _)| slot);
+        }
+        if twice(&sources) || twice(&into) {
+            return Err(Error::BadArgument.into());
+        }
+        let Some(mark) = sources.iter().flatten().next().map(|s| s.cnode.at()) else {
+            return Ok(());
+        };
+        // Nor one slot by both sides: what the sender empties is not
+        // received into, and nothing received is sent on by a later
+        // item.
+        if sources
+            .iter()
+            .flatten()
+            .any(|s| into.iter().flatten().any(|d| d == s))
+        {
+            return Err(Error::BadArgument.into());
+        }
+        // What the receiver accepts, and that the slots it named are
+        // empty.
+        for (item, dst) in items.iter().zip(into.iter()) {
+            let Some((src, give)) = *item else { continue };
+            let (_, cap) = self.named_cap(src)?;
+            if !accept.takes(cap.rights, cap.kind, give) {
+                return Err(Error::NotAccepted.into());
+            }
+            let dst = dst.ok_or(Error::OccupiedSlot)?;
+            if !self.validate(dst)?.is_empty(&self.mem)? {
+                return Err(Error::OccupiedSlot.into());
+            }
+        }
+        // First pass: every check that copying or moving each item
+        // makes, in the items' order, and nothing written. What each
+        // copy adds to a count is added up per object, so that the
+        // last of several copies of capabilities to one object is
+        // checked against the count the others will have left. The
+        // capabilities to the frames of one device untyped object are
+        // counted on that object, apart from the capabilities to it.
+        let mut counted: [Option<(Header, bool)>; MAX_MESSAGE_CAPS] = [None; MAX_MESSAGE_CAPS];
+        for (i, (item, dst)) in items.iter().zip(into.iter()).enumerate() {
+            let Some((src, give)) = *item else { continue };
+            let dst = dst.ok_or(Error::OccupiedSlot)?;
+            match give {
+                Give::Copy(_) => {
+                    let d = self.validate(dst)?;
+                    // Read without the count first, to know the object.
+                    let (_, cap) = self.named_cap(src)?;
+                    let key = (cap.object, cap.device.is_some());
+                    let more = counted.iter().flatten().filter(|k| **k == key).count();
+                    let more = u32::try_from(more).map_err(|_| Fault::Corrupt(d.at()))?;
+                    self.derivable(src, d, dst.cnode, None, None, more)?;
+                    if let Some(place) = counted.get_mut(i) {
+                        *place = Some(key);
+                    }
+                }
+                Give::Move => self.givable(src, dst)?,
+            }
+        }
+        // Second pass: nothing below is refused, and nothing is made
+        // or destroyed: no slot is emptied but by moving what is in
+        // it, which the count kept while a call wants to know would
+        // show.
+        let counting = self.emptied.replace(0);
+        for (item, dst) in items.iter().zip(into.iter()) {
+            let Some((src, give)) = *item else { continue };
+            let dst = dst.ok_or(Fault::Corrupt(mark))?;
+            let done = match give {
+                Give::Copy(mask) => self.copy(src, dst, mask),
+                Give::Move => self.give_away(src, dst),
+            };
+            match done {
+                Ok(()) => {}
+                Err(Stop::Refused(_)) => return Err(Fault::Corrupt(mark).into()),
+                Err(fault) => return Err(fault),
+            }
+        }
+        if core::mem::replace(&mut self.emptied, counting) != Some(0) {
+            return Err(Fault::Corrupt(mark).into());
+        }
+        Ok(())
+    }
+
+    /// Everything that can refuse giving a capability away to another
+    /// cell's slot. Reads only.
+    fn givable(&self, src: SlotName, dst: SlotName) -> Result<(), Stop> {
+        let (s, cap) = self.named_cap(src)?;
+        // As for a copy: only its owner passes the unbound grant on.
+        if cap.kind == ObjectType::ExecGrant
+            && s.grant(&self.mem)?.is_none()
+            && !has(cap.rights, Rights::REVOKE)
+        {
+            return Err(Error::NoRights.into());
+        }
+        // A table that is installed stays with whoever installed it.
+        if cap.kind == ObjectType::PageTable && self.table_place(cap.object)?.is_some() {
+            return Err(Error::AlreadyMapped.into());
+        }
+        self.movable(src, dst).map(|_| ())
+    }
+
+    /// Move a capability to another cell's slot: unmapped, and with
+    /// nothing mapped through it. Dropping a mapping whose other end
+    /// an earlier item already dropped does nothing.
+    fn give_away(&mut self, src: SlotName, dst: SlotName) -> Result<(), Stop> {
+        let s = self.validate(src)?;
+        if s.mapping(&self.mem)?.is_none() {
+            if let Some(frame) = s.peer(&self.mem, self.keys)? {
+                self.drop_mapping(frame)?;
+            }
+        }
+        self.drop_mapping(s)?;
+        self.move_cap(src, dst)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+mod tests {
+    use super::{Accept, Give};
+    use crate::check::Keys;
+    use crate::handle::Header;
+    use crate::kernel::{Boot, Kernel, Progress, SlotName, Stop};
+    use crate::layout::thread;
+    use crate::mem::{ArrayMem, Fault, Mem, Phys};
+    use crate::object::Waiting;
+    use columen_abi::{Error, ObjectType, Rights, SlotAddr};
+
+    const BASE: u64 = 0x10_0000;
+    const KEYS: Keys = Keys::new(0x2468_ace0_1357_9bdf, 0x1122_3344_5566_7788);
+    type M = ArrayMem<4400>;
+
+    const T1: u32 = 3;
+    const T2: u32 = 4;
+    const SPACE: u32 = 7;
+    const ENDPOINT: u32 = 8;
+    const REPLY: u32 = 9;
+    /// A second CNode: slots to receive into, and a second Reply.
+    const BOX: u32 = 10;
+    const ENDPOINT_AGAIN: u32 = 11;
+
+    struct World {
+        k: Kernel<M>,
+        root: Header,
+    }
+
+    impl World {
+        fn name(&self, index: u32) -> SlotName {
+            SlotName {
+                cnode: self.root,
+                index,
+            }
+        }
+
+        fn object(&self, index: u32) -> Header {
+            let at = self.k.slot(self.name(index)).unwrap();
+            self.k.cap(at).unwrap().unwrap().object
+        }
+    }
+
+    fn boxed(index: u32) -> SlotAddr {
+        SlotAddr::within(BOX, index).unwrap()
+    }
+
+    /// Two threads that can run, whose root CNode is the boot CNode,
+    /// an endpoint with two capabilities to it, and two Reply objects.
+    fn world() -> World {
+        let at = |offset: u64| Phys::new(BASE + offset).unwrap();
+        let boot = Boot {
+            root_header: at(0x8800),
+            root_body: at(0x8000),
+            root_slot_bits: 4,
+            untyped_header: at(0x8840),
+            untyped_base: at(0),
+            untyped_bits: 15,
+            controls: None,
+            sched_control: Some(at(0x8880)),
+            device: None,
+        };
+        let control = boot.sched_control_index();
+        assert!(control > ENDPOINT_AGAIN);
+        let (k, root) = Kernel::boot(M::new(at(0), 0x5a5a_5a5a_5a5a_5a5a), KEYS, boot).unwrap();
+        let mut w = World { k, root };
+        let untyped = w.name(crate::kernel::BOOT_UNTYPED_INDEX);
+        for (kind, bits, index) in [
+            (ObjectType::Thread, 0, T1),
+            (ObjectType::Thread, 0, T2),
+            (ObjectType::SchedContext, 0, 5),
+            (ObjectType::SchedContext, 0, 6),
+            (ObjectType::AddressSpace, 0, SPACE),
+            (ObjectType::Endpoint, 0, ENDPOINT),
+            (ObjectType::Reply, 0, REPLY),
+            (ObjectType::CNode, 2, BOX),
+        ] {
+            let dst = w.name(index);
+            w.k.retype(untyped, kind, bits, &[dst]).unwrap();
+        }
+        let second = SlotName {
+            cnode: w.object(BOX),
+            index: 3,
+        };
+        w.k.retype(untyped, ObjectType::Reply, 0, &[second])
+            .unwrap();
+        let (from, to) = (w.name(ENDPOINT), w.name(ENDPOINT_AGAIN));
+        w.k.copy(from, to, Rights::ALL).unwrap();
+        for (t, sched) in [(T1, 5), (T2, 6)] {
+            let (t, sched) = (w.name(t), w.name(sched));
+            w.k.set_space(t, w.name(SPACE)).unwrap();
+            let own = w.name(crate::kernel::ROOT_CNODE_INDEX);
+            assert_eq!(w.k.set_root(t, own, 5), Ok(Progress::Done));
+            w.k.bind_sched(t, sched).unwrap();
+            w.k.configure_sched(w.name(control), sched, true).unwrap();
+            w.k.resume(t).unwrap();
+        }
+        w
+    }
+
+    /// The count of capabilities to one object is checked for all of a
+    /// message's copies together, before any is made: with room for
+    /// one more capability and two copies in the message, the second
+    /// would be refused after the first was made, and nothing can be
+    /// undone then.
+    #[test]
+    fn copies_of_one_object_in_one_message_are_counted_together() {
+        let mut w = world();
+        let (t1, t2, ep) = (w.object(T1), w.object(T2), w.object(ENDPOINT));
+        let here = SlotAddr::root;
+        let into = [boxed(1), boxed(2)];
+        assert_eq!(
+            w.k.recv(t1, here(ENDPOINT), here(REPLY), &into, Accept::ANY, 5),
+            Ok(Progress::Done)
+        );
+        let all = Give::Copy(Rights::ALL);
+        let items = [(here(ENDPOINT), all), (here(ENDPOINT_AGAIN), all)];
+        assert_eq!(ep.caps(&w.k.mem), Ok(2));
+        ep.set_caps(&mut w.k.mem, u32::MAX - 1).unwrap();
+        let before = w.k.clone();
+        assert_eq!(
+            w.k.call(t2, here(ENDPOINT), &items, &[], Accept::ANY, 5),
+            Err(Stop::Refused(Error::NoMemory))
+        );
+        assert!(w.k == before, "a refused call changed something");
+        // One of them alone fits, and so do two with room for two.
+        ep.set_caps(&mut w.k.mem, u32::MAX - 2).unwrap();
+        assert_eq!(
+            w.k.call(t2, here(ENDPOINT), &items, &[], Accept::ANY, 5),
+            Ok(Progress::Done)
+        );
+        assert_eq!(ep.caps(&w.k.mem), Ok(u32::MAX));
+        let held = w.object(REPLY);
+        assert_eq!(t2.wait(&w.k.mem, KEYS), Ok(Some(Waiting::Answering(held))));
+        assert_eq!(t1.answer(&w.k.mem), Ok(Some(Ok(0))));
+        assert_eq!(t1.wait(&w.k.mem, KEYS), Ok(None));
+    }
+
+    /// A queue is two ends in the endpoint and two links in each
+    /// thread, and a Reply object and the thread it holds name each
+    /// other. Each is followed only if its other end agrees.
+    #[test]
+    fn a_queue_and_a_reply_are_believed_only_if_both_ends_say_so() {
+        let mut w = world();
+        let (t1, t2, ep) = (w.object(T1), w.object(T2), w.object(ENDPOINT));
+        let here = SlotAddr::root;
+        for (t, reply) in [(t1, here(REPLY)), (t2, boxed(3))] {
+            assert_eq!(
+                w.k.recv(t, here(ENDPOINT), reply, &[], Accept::ANY, 5),
+                Ok(Progress::Done)
+            );
+        }
+        let held = w.object(REPLY);
+        assert_eq!(ep.queue(&w.k.mem, KEYS), Ok(Some((t1, t2, true))));
+        assert_eq!(w.k.first_waiter(ep), Ok(Some((t1, true))));
+        assert_eq!(w.k.can_run(t1), Ok(false));
+        let good = w.k.clone();
+        let corrupt = |at: Header| Fault::Corrupt(at.at());
+
+        // The second thread says nothing is before it: taking it out
+        // finds that the first names it and it does not name the first.
+        t2.set_queued_beside(&mut w.k.mem, false, None).unwrap();
+        assert_eq!(w.k.cancel_wait(t2, Error::Cancelled), Err(corrupt(ep)));
+        w.k = good.clone();
+        // The endpoint says the first thread is also the last.
+        ep.set_queue(&mut w.k.mem, Some((t1, t1, true))).unwrap();
+        assert_eq!(w.k.cancel_wait(t2, Error::Cancelled), Err(corrupt(ep)));
+        assert_eq!(w.k.cancel_wait(t1, Error::Cancelled), Err(corrupt(ep)));
+        w.k = good.clone();
+        // The endpoint says its threads are callers.
+        ep.set_queue(&mut w.k.mem, Some((t1, t2, false))).unwrap();
+        assert_eq!(w.k.first_waiter(ep), Err(corrupt(ep)));
+        w.k = good.clone();
+        // The Reply object names the other thread: neither end is
+        // followed.
+        held.set_held(&mut w.k.mem, Some(t2)).unwrap();
+        assert_eq!(t1.wait(&w.k.mem, KEYS), Err(corrupt(t1)));
+        assert_eq!(held.held(&w.k.mem, KEYS), Err(corrupt(held)));
+        w.k = good.clone();
+        // How a wait ended is one of three things.
+        let word = t1.thread_word(&w.k.mem, thread::ANSWER).unwrap();
+        w.k.mem.store(word, 3).unwrap();
+        assert_eq!(t1.answer(&w.k.mem), Err(corrupt(t1)));
+        w.k = good.clone();
+        // The root kept with the wait is another live CNode than the
+        // one in the thread's root slot: the names are not followed
+        // from either, and the thread is met by nobody.
+        let other = w.object(BOX);
+        let born = other.born(&w.k.mem).unwrap();
+        w.k.thread_store(t1, thread::WAIT_ROOT, other.at().raw())
+            .unwrap();
+        w.k.thread_store(t1, thread::WAIT_ROOT_BORN, born).unwrap();
+        assert_eq!(
+            w.k.send_now(w.name(ENDPOINT), &[], 5),
+            Err(Stop::Fault(corrupt(t1)))
+        );
+        w.k = good.clone();
+        // The last thread of a queue says another comes after it:
+        // nobody joins behind it.
+        assert_eq!(w.k.cancel_wait(t2, Error::Cancelled), Ok(()));
+        t1.set_queued_beside(&mut w.k.mem, true, Some(t2)).unwrap();
+        assert_eq!(
+            w.k.recv(t2, here(ENDPOINT), boxed(3), &[], Accept::ANY, 5),
+            Err(Stop::Fault(corrupt(ep)))
+        );
+        w.k = good;
+        // Untouched, the first thread leaves and the second is first.
+        assert_eq!(w.k.cancel_wait(t1, Error::Cancelled), Ok(()));
+        assert_eq!(ep.queue(&w.k.mem, KEYS), Ok(Some((t2, t2, true))));
+        assert_eq!(held.held(&w.k.mem, KEYS), Ok(None));
+        assert_eq!(t1.answer(&w.k.mem), Ok(Some(Err(Error::Cancelled))));
+        assert_eq!(w.k.can_run(t1), Ok(true));
+    }
+}

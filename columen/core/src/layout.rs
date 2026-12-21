@@ -260,7 +260,7 @@ pub(crate) mod slot {
 /// CNode would lie; then the words below. The rest is for the saved
 /// registers, which come with the hardware layer.
 pub(crate) mod thread {
-    use super::SLOT_WORDS;
+    use super::{flag, Field, SLOT_WORDS};
     /// The slots a thread has, the kernel's own included.
     pub(crate) const SLOTS: u32 = 3;
     /// The index of the slot that holds its address space.
@@ -273,7 +273,76 @@ pub(crate) mod thread {
     pub(crate) const REVOKING: u64 = 49;
     /// Whether it has been resumed and not suspended since.
     pub(crate) const STARTED: u64 = 50;
+    /// What it waits in (0 for nothing), and the header of the
+    /// endpoint in whose queue it is.
+    pub(crate) const WAIT: u64 = 51;
+    pub(crate) const WAIT_STATE: Field = Field::new(52, 2);
+    pub(crate) const CALLING: u64 = 1;
+    pub(crate) const RECEIVING: u64 = 2;
+    pub(crate) const ANSWERING: u64 = 3;
+    /// The thread before it and the thread after it in that queue.
+    pub(crate) const QUEUE_PREV: u64 = 52;
+    pub(crate) const QUEUE_NEXT: u64 = 53;
+    /// Its root CNode when it began to wait, by header and birth
+    /// stamp. Every name below is an address from there.
+    pub(crate) const WAIT_ROOT: u64 = 54;
+    pub(crate) const WAIT_ROOT_BORN: u64 = 55;
+    /// The address of its endpoint capability.
+    pub(crate) const WAIT_VIA: u64 = 56;
+    /// Receiving: the address of its capability to the Reply object.
+    pub(crate) const WAIT_BY: u64 = 57;
+    /// Calling: the addresses of the capabilities offered.
+    pub(crate) const WAIT_ITEMS: u64 = 58;
+    /// What it does with each: eight bits an item, from the lowest.
+    pub(crate) const WAIT_GIVES: u64 = 61;
+    pub(crate) const GIVE_BITS: u32 = 8;
+    pub(crate) const GIVEN: Field = flag(0);
+    pub(crate) const GIVE_MOVE: Field = flag(1);
+    pub(crate) const GIVE_RIGHTS: Field = Field::new(2, 4);
+    /// The addresses of the slots it receives into.
+    pub(crate) const WAIT_INTO: u64 = 62;
+    /// Which of those it named, and what it accepts.
+    pub(crate) const WAIT_ACCEPT: u64 = 65;
+    pub(crate) const INTO_NAMED: Field = Field::new(0, 3);
+    pub(crate) const ACCEPT_MOVED: Field = flag(3);
+    pub(crate) const ACCEPT_OWNER: Field = flag(4);
+    pub(crate) const ACCEPT_KINDS: Field = Field::new(8, 56);
+    /// How its last wait ended: nothing yet, a message or an answer
+    /// (the badge is in the next word), or an error.
+    pub(crate) const ANSWER: u64 = 66;
+    pub(crate) const ANSWER_STATE: Field = Field::new(0, 2);
+    pub(crate) const ANSWER_OK: u64 = 1;
+    pub(crate) const ANSWER_ERROR: u64 = 2;
+    pub(crate) const ANSWER_CODE: Field = Field::new(8, 16);
+    pub(crate) const ANSWER_BADGE: u64 = 67;
+    /// Receiving or answering: the header of the Reply object that
+    /// holds it.
+    pub(crate) const REPLY: u64 = 68;
     const _: () = assert!(SCHED == 3 * SLOT_WORDS && REVOKING < STARTED);
+    const _: () = assert!(WAIT_ITEMS + 3 == WAIT_GIVES && WAIT_INTO + 3 == WAIT_ACCEPT);
+    const _: () = assert!(WAIT_STATE.end() <= 64 && ACCEPT_KINDS.end() == 64);
+    const _: () = assert!(REPLY < 1 << (crate::kernel::THREAD_BITS - 3));
+}
+
+/// An endpoint's body: the kernel's own slot, as the first slot of a
+/// CNode, and the two ends of its queue.
+pub(crate) mod endpoint {
+    use super::{flag, Field, SLOT_WORDS};
+    /// The first thread waiting, by header, and whether the threads
+    /// waiting are receivers (callers otherwise). Zero when none is.
+    pub(crate) const HEAD: u64 = 16;
+    pub(crate) const RECEIVERS: Field = flag(52);
+    /// The last thread waiting.
+    pub(crate) const TAIL: u64 = 17;
+    const _: () = assert!(HEAD == SLOT_WORDS);
+    const _: () = assert!(TAIL < 1 << (crate::kernel::ENDPOINT_BITS - 3));
+}
+
+/// A Reply object's body.
+pub(crate) mod reply {
+    /// The thread it holds, by header: a receiver waiting with it, or
+    /// a caller to be answered.
+    pub(crate) const HOLDS: u64 = 0;
 }
 
 #[cfg(test)]
