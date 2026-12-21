@@ -14,7 +14,7 @@
 use crate::trap::Entry;
 use columen_abi::x86_64::{Register, CAPABILITY, INFO, TRAP};
 use columen_abi::{Error, MessageInfo, Method, ObjectType, SlotAddr, Trap};
-use columen_core::{Fault, Hardware, Header, Kernel, Mem, Progress, Ran, Reach, Stop, Trapped};
+use columen_core::{Fault, Kernel, Mem, Progress, Ran, Reach, Stop, Trapped};
 use columen_hal::registers::Registers;
 use columen_hal::syscall;
 use columen_hal::x86_64::{Cpu, Machine};
@@ -51,27 +51,6 @@ pub enum Went {
     /// Something this kernel does not do yet, and must not pretend
     /// to: the machine stops.
     Unbuilt(&'static str),
-}
-
-/// A core the kernel has memory for and that has not been started:
-/// it has loaded no table and run no thread, so it has nothing to
-/// forget, and the core that runs answers the records for it. Gone
-/// when the other cores are started and answer for themselves.
-struct NotStarted;
-
-impl Hardware for NotStarted {
-    fn interrupt(&mut self, _: u64) {}
-    fn forget<M: Mem>(&mut self, _: &M, _: u32, _: Header, _: u64, _: u8) {}
-    fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
-    fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: u64, _: u8) {}
-    fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header) {}
-    fn device_wait(&mut self, _: u64) {}
-    fn load_root<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
-    fn load_registers<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
-    fn unload_registers<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
-    fn registers_ok(_: &[u64]) -> bool {
-        false
-    }
 }
 
 /// How often a core that waits for the answers to its record looks
@@ -147,7 +126,9 @@ fn make<M: Mem>(
 
 /// An entry from the program the core runs, whose registers the
 /// machine was given ([`Machine::arrive`]). `core` is the only core
-/// of `cores` that has been started. `other` is asked about a trap
+/// of `cores` that has been started: it answers the records for the
+/// others, which the kernel proper allows only for a core that has
+/// never acted. `other` is asked about a trap
 /// number the ABI does not know, made from the trap page: a test
 /// image's own calls; it answers whether the number is one of its.
 ///
@@ -211,7 +192,7 @@ pub fn entered<M: Mem, C: Cpu>(
         }
         looks = looks.saturating_add(1);
         for asleep in (0..cores).filter(|other| *other != core) {
-            k.serve(asleep, &mut NotStarted)?;
+            k.serve_for_unstarted(asleep)?;
         }
         ran = Ok(k.retire(core, hw)?);
     }

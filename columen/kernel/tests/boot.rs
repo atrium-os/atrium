@@ -1678,6 +1678,22 @@ mod first_cell {
     type Real = columen_hal::x86_64::Machine<NoCpu>;
     struct NoCpu;
 
+    fn real() -> Real {
+        Real::new(
+            NoCpu,
+            &columen_hal::x86_64::Setup {
+                core: 0,
+                cores: &[0],
+                kernel_root: 0x1000,
+                mask: 0,
+                fresh: 0,
+                saved_word: 0,
+                units: &[],
+            },
+        )
+        .unwrap()
+    }
+
     impl columen_hal::x86_64::Cpu for NoCpu {
         fn write_root(&mut self, _: columen_hal::x86_64::TopTable) {}
         fn forget_page(&mut self, _: u64) {}
@@ -1745,7 +1761,7 @@ mod first_cell {
     fn built() -> (Machine, Booted<Memory>, Cell, Vec<u8>) {
         let file = elf(ENTRY, &parts());
         let (m, mut b, _) = booted(&file);
-        let cell = first::build_from::<_, Real>(&mut b, &m).unwrap();
+        let cell = first::build_from(&mut b, &m, &mut real()).unwrap();
         (m, b, cell, file)
     }
 
@@ -2109,14 +2125,14 @@ mod first_cell {
         let good = registers::read(b.kernel.mem(), area).unwrap();
         // The thread may run: its registers are not to be written.
         assert_eq!(
-            first::write_registers::<_, Real>(&mut b.kernel, thread, &good),
+            first::write_registers(&mut b.kernel, &mut real(), thread, &good),
             Err(Stop::Refused(Error::NotReady))
         );
         b.kernel.suspend(thread).unwrap();
         let mut flags = good;
         flags.flags = u64::MAX;
         assert_eq!(
-            first::write_registers::<_, Real>(&mut b.kernel, thread, &flags),
+            first::write_registers(&mut b.kernel, &mut real(), thread, &flags),
             Ok(Ok(()))
         );
         let kept = registers::read(b.kernel.mem(), area).unwrap();
@@ -2141,7 +2157,7 @@ mod first_cell {
             let mut bad = good;
             change(&mut bad);
             assert_eq!(
-                first::write_registers::<_, Real>(&mut b.kernel, thread, &bad),
+                first::write_registers(&mut b.kernel, &mut real(), thread, &bad),
                 Ok(Err(refused))
             );
             assert_eq!(m.memory.words.borrow().clone(), before, "{refused:x?}");
@@ -2151,7 +2167,7 @@ mod first_cell {
             let words = registers::words(&bad);
             for given in [&words[..], &registers::words(&good)[..19], &[][..]] {
                 assert!(matches!(
-                    b.kernel.write_registers::<Real>(thread, given),
+                    b.kernel.write_registers(&mut real(), thread, given),
                     Err(columen_core::Stop::Refused(columen_abi::Error::BadArgument))
                 ));
                 assert_eq!(m.memory.words.borrow().clone(), before, "{refused:x?}");
@@ -2159,7 +2175,7 @@ mod first_cell {
             // Past the check, the words are kept as given, and the
             // way out is where they are refused.
             b.kernel
-                .write_registers::<Loads>(thread, &registers::words(&bad))
+                .write_registers(&mut Loads::default(), thread, &registers::words(&bad))
                 .unwrap();
             let read = registers::read(b.kernel.mem(), area).unwrap();
             assert_eq!(read, bad);
@@ -2171,7 +2187,7 @@ mod first_cell {
                 !matches!(refused, registers::Refused::Stack(_)),
                 "{refused:x?}"
             );
-            first::write_registers::<_, Real>(&mut b.kernel, thread, &kept)
+            first::write_registers(&mut b.kernel, &mut real(), thread, &kept)
                 .unwrap()
                 .unwrap();
         }
@@ -2192,7 +2208,7 @@ mod first_cell {
                 let block_end = block.base + (1 << block.bits);
                 assert!(block_end <= at || end <= block.base, "{block:x?}");
             }
-            first::build_from::<_, Real>(&mut b, &m).unwrap();
+            first::build_from(&mut b, &m, &mut real()).unwrap();
             assert_eq!(bytes_at(&m.memory, at, file.len()), file, "{at:#x}");
         }
         // A file where the map has no memory stops the boot.
@@ -2251,7 +2267,7 @@ mod first_cell {
         let (m, mut b, _, _) = built();
         assert!(b.kernel.first_cell().is_none());
         assert_eq!(
-            first::build_from::<_, Real>(&mut b, &m),
+            first::build_from(&mut b, &m, &mut real()),
             Err(Refused::NotFirst)
         );
     }
@@ -2265,7 +2281,7 @@ mod first_cell {
         let mut b = b.unwrap();
         assert_eq!(b.told.task, None);
         assert_eq!(
-            first::build_from::<_, Real>(&mut b, &m),
+            first::build_from(&mut b, &m, &mut real()),
             Err(Refused::NoFile)
         );
         assert!(b.kernel.first_cell().is_some());
@@ -2273,7 +2289,7 @@ mod first_cell {
         let refused = |parts: &[Part], entry: u64| {
             let (m, mut b, _) = booted(&elf(entry, parts));
             let before = m.memory.words.borrow().clone();
-            let r = first::build_from::<_, Real>(&mut b, &m);
+            let r = first::build_from(&mut b, &m, &mut real());
             assert_eq!(*m.memory.words.borrow(), before, "nothing is written");
             assert!(b.kernel.first_cell().is_some());
             r.unwrap_err()
@@ -2673,6 +2689,22 @@ mod first_cell {
         assert_eq!((went, status), (Went::Back, 0));
         let c = cap(&w.b, seed).unwrap();
         assert!(c.object.is_sealed(w.b.kernel.mem()).unwrap());
+        // The records were answered for the two cores that have not
+        // started. Nobody answers that way for a core that has ever
+        // acted: not for this one, and not for another once it has
+        // answered for itself.
+        assert!(matches!(
+            w.b.kernel.serve_for_unstarted(0),
+            Err(columen_core::Fault::Corrupt(_))
+        ));
+        assert_eq!(w.b.kernel.serve_for_unstarted(1), Ok(false));
+        assert_eq!(w.b.kernel.serve(1, &mut Loads::default()), Ok(false));
+        assert!(matches!(
+            w.b.kernel.serve_for_unstarted(1),
+            Err(columen_core::Fault::Corrupt(_))
+        ));
+        assert_eq!(w.b.kernel.serve_for_unstarted(2), Ok(false));
+        assert!(w.b.kernel.serve_for_unstarted(3).is_err());
     }
 
     /// A thread that suspends itself leaves the core: the kernel's
@@ -2801,5 +2833,86 @@ mod first_cell {
         let (went, status) = w.method(seed, Method::FrameUnmap, 0);
         assert_eq!((went, status), (Went::Back, 0));
         assert_eq!(w.hw.cpu().pages, [first::SEED]);
+    }
+
+    /// The registers a core still has loaded for a thread it ran are
+    /// brought home before anybody reads or writes the thread's:
+    /// what is written is what the thread runs with next, and is not
+    /// written over by the core's own save. Until then nobody else
+    /// reads or writes them at all (review finding C-H3d-8).
+    #[test]
+    fn registers_a_core_still_holds_come_home_before_they_are_read_or_written() {
+        use columen_core::Progress;
+        let mut w = runs();
+        let thread = w.thread_slot();
+        let name = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        assert_eq!(w.method(thread, Method::ThreadSuspend, 0).0, Went::Idle);
+        // As the thread left them, on the core.
+        let mut left = registers::Registers {
+            instruction: CALL_FROM,
+            ..Default::default()
+        };
+        left.general[usize::from(CAPABILITY.raw())] = SlotAddr::root(thread).raw();
+        left.general[usize::from(HEADER.raw())] =
+            MessageInfo::new(Method::ThreadSuspend.raw(), 0, 0)
+                .unwrap()
+                .raw();
+        assert_eq!(w.hw.registers_mut().copied(), Some(left));
+        let area = registers::area(w.b.kernel.mem(), w.cell.thread).unwrap();
+        let old = registers::read(w.b.kernel.mem(), area).unwrap();
+        assert_ne!(old, left);
+        // Nobody who is not that core gets at them: not to read what
+        // is stale, not to write what would be lost.
+        let before = w.m.memory.words.borrow().clone();
+        let mut got = [0u64; 20];
+        assert!(matches!(
+            w.b.kernel.read_registers(&mut real(), name, &mut got),
+            Err(Stop::Refused(Error::Busy))
+        ));
+        assert!(matches!(
+            w.b.kernel
+                .write_registers(&mut real(), name, &registers::words(&old)),
+            Err(Stop::Refused(Error::Busy))
+        ));
+        assert_eq!(*w.m.memory.words.borrow(), before);
+        // The core itself reads them: they are saved first, and are
+        // what the thread had.
+        let ran = w.b.kernel.run_with(0, &mut w.hw, |k, hw| {
+            k.read_registers(hw, name, &mut got)
+                .map(|()| Progress::Done)
+        });
+        assert!(matches!(ran, Ok(columen_core::Ran::Done)));
+        assert_eq!(got, registers::words(&left));
+        assert!(w.hw.registers_mut().is_none());
+        assert_eq!(w.b.kernel.running(0).unwrap().registers, None);
+        // And writes them, with the registers back on the core first.
+        w.b.kernel.resume(name).unwrap();
+        assert_eq!(w.b.kernel.dispatch(0, &mut w.hw, w.cell.thread), Ok(true));
+        w.hw.depart(w.b.kernel.mem(), w.cell.thread).unwrap();
+        assert_eq!(w.method(thread, Method::ThreadSuspend, 0).0, Went::Idle);
+        let mut new = left;
+        new.instruction = ENTRY + 0x20;
+        new.general[3] = 0x1234_5678;
+        let ran = w.b.kernel.run_with(0, &mut w.hw, |k, hw| {
+            first::write_registers(k, hw, name, &new).map(|r| {
+                r.unwrap();
+                Progress::Done
+            })
+        });
+        assert!(matches!(ran, Ok(columen_core::Ran::Done)));
+        // The thread goes on with what was written, and nothing the
+        // core does later brings the old ones back.
+        assert_eq!(w.b.kernel.save_registers(0, &mut w.hw), Ok(false));
+        w.b.kernel.resume(name).unwrap();
+        assert_eq!(w.b.kernel.dispatch(0, &mut w.hw, w.cell.thread), Ok(true));
+        let frame = w.hw.depart(w.b.kernel.mem(), w.cell.thread).unwrap();
+        let cleaned = registers::clean(&new).unwrap();
+        assert_eq!(registers::leave(&cleaned), Ok(frame));
+        assert_eq!(frame.rip, ENTRY + 0x20);
+        assert_eq!(frame.rbx, 0x1234_5678);
+        assert_eq!(w.hw.broken(), None);
     }
 }

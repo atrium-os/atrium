@@ -99,7 +99,12 @@ impl<M: Mem> Kernel<M> {
     /// Where the registers of a thread that is not started are kept,
     /// for the capability in `thread` with the owner's right and
     /// `more`.
-    fn registers_of_stopped(&self, thread: SlotName, more: Rights) -> Result<Phys, Stop> {
+    fn registers_of_stopped<H: Hardware>(
+        &mut self,
+        hw: &mut H,
+        thread: SlotName,
+        more: Rights,
+    ) -> Result<Phys, Stop> {
         let at = self.validate(thread)?;
         let cap = self
             .cap(at)?
@@ -118,6 +123,9 @@ impl<M: Mem> Kernel<M> {
         if t.is_started(&self.mem)? {
             return Err(Error::NotReady.into());
         }
+        // A thread that ran may still have them on the core it ran
+        // on: they come home first.
+        self.bring_home(hw, t)?;
         Ok(self.registers_at(t)?)
     }
 
@@ -151,16 +159,18 @@ impl<M: Mem> Kernel<M> {
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
     /// `NotReady` for a thread that may run; `BadArgument` for more
-    /// than [`REGISTER_WORDS`] words, or words the machine refuses.
+    /// than [`REGISTER_WORDS`] words, or words the machine refuses;
+    /// `Busy` while another core still has the thread's registers.
     pub fn write_registers<H: Hardware>(
         &mut self,
+        hw: &mut H,
         thread: SlotName,
         words: &[u64],
     ) -> Result<(), Stop> {
-        let area = self.registers_of_stopped(thread, Rights::WRITE)?;
         if words.len() > REGISTER_WORDS || !H::registers_ok(words) {
             return Err(Error::BadArgument.into());
         }
+        let area = self.registers_of_stopped(hw, thread, Rights::WRITE)?;
         for (i, word) in (0u64..).zip(words) {
             let place = area.word(i).ok_or(Fault::BadAddress(area.raw()))?;
             self.mem.store(place, *word)?;
@@ -175,11 +185,16 @@ impl<M: Mem> Kernel<M> {
     ///
     /// # Errors
     /// As [`Kernel::write_registers`].
-    pub fn read_registers(&self, thread: SlotName, words: &mut [u64]) -> Result<(), Stop> {
-        let area = self.registers_of_stopped(thread, Rights::READ)?;
+    pub fn read_registers<H: Hardware>(
+        &mut self,
+        hw: &mut H,
+        thread: SlotName,
+        words: &mut [u64],
+    ) -> Result<(), Stop> {
         if words.len() > REGISTER_WORDS {
             return Err(Error::BadArgument.into());
         }
+        let area = self.registers_of_stopped(hw, thread, Rights::READ)?;
         for (i, word) in (0u64..).zip(words) {
             let place = area.word(i).ok_or(Fault::BadAddress(area.raw()))?;
             *word = self.mem.load(place)?;
@@ -412,7 +427,7 @@ mod tests {
         assert!(w.k.registers_at(w.object(FRAME)).is_err());
         let before = w.k.mem().clone();
         let given: [u64; REGISTER_WORDS] = core::array::from_fn(|i| 0xabc0_0000 + i as u64);
-        w.k.write_registers::<Any>(thread, &given).unwrap();
+        w.k.write_registers(&mut Any, thread, &given).unwrap();
         let mut expected = before;
         for (i, word) in given.iter().enumerate() {
             let at = Phys::new(body.raw() + 1024 + 8 * i as u64).unwrap();
@@ -421,28 +436,28 @@ mod tests {
         }
         assert_eq!(*w.k.mem(), expected);
         let mut got = [0u64; REGISTER_WORDS];
-        w.k.read_registers(thread, &mut got).unwrap();
+        w.k.read_registers(&mut Any, thread, &mut got).unwrap();
         assert_eq!(got, given);
         // Fewer words: the first ones, and the rest stay.
-        w.k.write_registers::<Any>(thread, &[1, 2, 3]).unwrap();
+        w.k.write_registers(&mut Any, thread, &[1, 2, 3]).unwrap();
         // What the machine refuses is not kept, and nothing of it.
         assert_eq!(
-            World::refused(w.k.write_registers::<Any>(thread, &[REFUSED, 7, 7, 7])),
+            World::refused(w.k.write_registers(&mut Any, thread, &[REFUSED, 7, 7, 7])),
             Error::BadArgument
         );
         let mut got = [0u64; 5];
-        w.k.read_registers(thread, &mut got).unwrap();
+        w.k.read_registers(&mut Any, thread, &mut got).unwrap();
         assert_eq!(got, [1, 2, 3, 0xabc0_0003, 0xabc0_0004]);
         // One word more would be the first of the extended registers.
         let before = w.k.mem().clone();
         let many = [7u64; REGISTER_WORDS + 1];
         assert_eq!(
-            World::refused(w.k.write_registers::<Any>(thread, &many)),
+            World::refused(w.k.write_registers(&mut Any, thread, &many)),
             Error::BadArgument
         );
         let mut many = [7u64; REGISTER_WORDS + 1];
         assert_eq!(
-            World::refused(w.k.read_registers(thread, &mut many)),
+            World::refused(w.k.read_registers(&mut Any, thread, &mut many)),
             Error::BadArgument
         );
         assert_eq!(*w.k.mem(), before);
@@ -452,16 +467,16 @@ mod tests {
     fn registers_are_the_owners_to_read_and_write_and_only_of_a_stopped_thread() {
         let mut w = world();
         let (thread, copy) = (w.name(THREAD), w.name(COPY));
-        w.k.write_registers::<Any>(thread, &[1, 2]).unwrap();
+        w.k.write_registers(&mut Any, thread, &[1, 2]).unwrap();
         let mut out = [0u64; 2];
         // A copy is never the owner's.
         w.k.copy(thread, copy, Rights::ALL).unwrap();
         assert_eq!(
-            World::refused(w.k.write_registers::<Any>(copy, &[9, 9])),
+            World::refused(w.k.write_registers(&mut Any, copy, &[9, 9])),
             Error::NoRights
         );
         assert_eq!(
-            World::refused(w.k.read_registers(copy, &mut out)),
+            World::refused(w.k.read_registers(&mut Any, copy, &mut out)),
             Error::NoRights
         );
         w.k.delete(copy, 100).unwrap();
@@ -471,52 +486,52 @@ mod tests {
         };
         owner_with(&mut w, Rights::REVOKE.union(Rights::READ));
         assert_eq!(
-            World::refused(w.k.write_registers::<Any>(copy, &[9, 9])),
+            World::refused(w.k.write_registers(&mut Any, copy, &[9, 9])),
             Error::NoRights
         );
-        w.k.read_registers(copy, &mut out).unwrap();
+        w.k.read_registers(&mut Any, copy, &mut out).unwrap();
         assert_eq!(out, [1, 2]);
         w.k.delete(copy, 100).unwrap();
         owner_with(&mut w, Rights::REVOKE.union(Rights::WRITE));
         let mut out = [0u64; 2];
         assert_eq!(
-            World::refused(w.k.read_registers(copy, &mut out)),
+            World::refused(w.k.read_registers(&mut Any, copy, &mut out)),
             Error::NoRights
         );
         assert_eq!(out, [0, 0]);
-        w.k.write_registers::<Any>(copy, &[1, 2]).unwrap();
+        w.k.write_registers(&mut Any, copy, &[1, 2]).unwrap();
         w.k.delete(copy, 100).unwrap();
         // Other things, and nothing.
         for other in [FRAME, SPACE, SCHED] {
             let other = w.name(other);
             assert_eq!(
-                World::refused(w.k.write_registers::<Any>(other, &[9])),
+                World::refused(w.k.write_registers(&mut Any, other, &[9])),
                 Error::WrongKind
             );
             assert_eq!(
-                World::refused(w.k.read_registers(other, &mut out)),
+                World::refused(w.k.read_registers(&mut Any, other, &mut out)),
                 Error::WrongKind
             );
         }
         assert_eq!(
-            World::refused(w.k.write_registers::<Any>(copy, &[9])),
+            World::refused(w.k.write_registers(&mut Any, copy, &[9])),
             Error::EmptySlot
         );
         // A thread that may run: neither, until it is suspended.
         w.k.resume(thread).unwrap();
         let running = w.k.mem().clone();
         assert_eq!(
-            World::refused(w.k.write_registers::<Any>(thread, &[9, 9])),
+            World::refused(w.k.write_registers(&mut Any, thread, &[9, 9])),
             Error::NotReady
         );
         assert_eq!(
-            World::refused(w.k.read_registers(thread, &mut out)),
+            World::refused(w.k.read_registers(&mut Any, thread, &mut out)),
             Error::NotReady
         );
         assert_eq!(*w.k.mem(), running);
         w.k.suspend(thread).unwrap();
-        w.k.read_registers(thread, &mut out).unwrap();
+        w.k.read_registers(&mut Any, thread, &mut out).unwrap();
         assert_eq!(out, [1, 2]);
-        w.k.write_registers::<Any>(thread, &[3, 4]).unwrap();
+        w.k.write_registers(&mut Any, thread, &[3, 4]).unwrap();
     }
 }

@@ -3102,3 +3102,27 @@ Planted faults: 21 in `call.rs` and the machine's registers, 20 found. Not
 reachable yet: the answer of a call that was preempted (no method read so far
 takes steps). First escape, closed: the registers read from the thread at a
 first departure are the machine's afterwards.
+
+Review of d0275bc (no High):
+
+- **C-H3d-8 (Medium, reviewer; closed).** A core keeps a thread's registers
+  until another thread runs there, so the thread's own area could be old when
+  `read_registers` read it, and what `write_registers` wrote could be written
+  over at the later save. Rule now: any read or write of the area first brings
+  the registers home (`bring_home`). The core that makes the call saves them;
+  from anywhere else the answer is `Busy` and nothing changes. Test
+  `registers_a_core_still_holds_come_home_before_they_are_read_or_written`
+  fails without the save.
+- **C-H3d-6 closed.** A core block has a word that says the core has ever
+  acted, set by everything a core does and never cleared (a retired record
+  leaves it). `serve_for_unstarted` answers for a core only without it and is
+  `Corrupt` otherwise; `NotStarted` is gone from the kernel crate. Mine, found
+  by the lockstep run on the way: retiring a record cleared the word.
+- C-H3d-7: the shape is agreed (a table in `columen-abi` that drives the
+  decoder and is checked against §4.2; CNode methods as the model's `*_at`
+  calls; every slot argument a `SlotAddr` resolved from the thread's root with
+  the model's reach). Not built.
+- `Yield` answering 0 stands until there is a scheduler.
+
+Planted faults: 5 (no save; no `Busy`; no `Corrupt`; `serve` that leaves no
+mark; a retire that clears the mark), all found.

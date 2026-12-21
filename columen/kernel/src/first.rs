@@ -393,6 +393,7 @@ fn block(told: &Told, need: u64) -> Option<usize> {
 /// `BadArgument`.
 pub fn write_registers<M: Mem, H: Hardware>(
     k: &mut Kernel<M>,
+    hw: &mut H,
     thread: SlotName,
     given: &Registers,
 ) -> Result<Result<(), registers::Refused>, Stop> {
@@ -400,7 +401,7 @@ pub fn write_registers<M: Mem, H: Hardware>(
         Ok(cleaned) => cleaned,
         Err(refused) => return Ok(Err(refused)),
     };
-    k.write_registers::<H>(thread, &registers::words(&cleaned))?;
+    k.write_registers(hw, thread, &registers::words(&cleaned))?;
     Ok(Ok(()))
 }
 
@@ -412,6 +413,7 @@ pub fn write_registers<M: Mem, H: Hardware>(
 /// the boot stops there.
 pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     k: &mut Kernel<M>,
+    hw: &mut H,
     root: Header,
     told: &Told,
     seed: [u64; 4],
@@ -514,7 +516,7 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     {
         *argument = INFO;
     }
-    match write_registers::<M, H>(b.k, thread, &start) {
+    match write_registers(b.k, hw, thread, &start) {
         Ok(Ok(())) => {}
         Ok(Err(refused)) => return Err(Refused::Registers(refused)),
         Err(stop) => return Err(Refused::Call(Step::WriteRegisters, stop)),
@@ -645,10 +647,18 @@ impl<B: Bytes> File for Carried<'_, B> {
 pub fn build_from<P: Platform, H: Hardware>(
     booted: &mut Booted<P::Words>,
     p: &P,
+    hw: &mut H,
 ) -> Result<Cell, Refused> {
     let (base, bytes) = booted.told.task.ok_or(Refused::NoFile)?;
     let memory = Firmware::new(p.words(), p.direct());
     let file = Carried::new(&memory, base, bytes).ok_or(Refused::File)?;
     let seed = core::mem::take(&mut booted.seed);
-    build::<_, _, H>(&mut booted.kernel, booted.root, &booted.told, seed, &file)
+    build(
+        &mut booted.kernel,
+        hw,
+        booted.root,
+        &booted.told,
+        seed,
+        &file,
+    )
 }

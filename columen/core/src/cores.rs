@@ -163,6 +163,25 @@ pub trait Hardware {
     fn registers_ok(words: &[u64]) -> bool;
 }
 
+/// The hardware of a core that has never acted: there is nothing to
+/// tell it.
+struct Never;
+
+impl Hardware for Never {
+    fn interrupt(&mut self, _: u64) {}
+    fn forget<M: Mem>(&mut self, _: &M, _: u32, _: Header, _: u64, _: u8) {}
+    fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
+    fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: u64, _: u8) {}
+    fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header) {}
+    fn device_wait(&mut self, _: u64) {}
+    fn load_root<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
+    fn load_registers<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
+    fn unload_registers<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
+    fn registers_ok(_: &[u64]) -> bool {
+        false
+    }
+}
+
 /// How a call made by a core ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ran {
@@ -1086,6 +1105,7 @@ impl<M: Mem> Kernel<M> {
         thread: Header,
     ) -> Result<bool, Fault> {
         let block = self.block(core)?;
+        self.started(block)?;
         if self.has_record(block)? || self.run_of(block)?.is_some() || !self.can_run(thread)? {
             return Ok(false);
         }
@@ -1130,6 +1150,7 @@ impl<M: Mem> Kernel<M> {
     /// A fault if there is no such core.
     pub fn yield_core<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<bool, Fault> {
         let block = self.block(core)?;
+        self.started(block)?;
         if self.has_record(block)? || self.run_of(block)?.is_none() {
             return Ok(false);
         }
@@ -1146,6 +1167,7 @@ impl<M: Mem> Kernel<M> {
     /// A fault if there is no such core.
     pub fn save_registers<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<bool, Fault> {
         let block = self.block(core)?;
+        self.started(block)?;
         if self.has_record(block)? || self.run_of(block)?.is_some() {
             return Ok(false);
         }
@@ -1155,6 +1177,36 @@ impl<M: Mem> Kernel<M> {
         self.set_registers(block, None)?;
         hw.unload_registers(&self.mem, core, self.thread_named(t, born)?);
         Ok(true)
+    }
+
+    /// Before a thread's saved registers are read or written: if a
+    /// core still has them loaded from when it last ran the thread,
+    /// what is saved is old, and what is written there would be
+    /// written over when that core saves (review finding C-H3d-8).
+    /// The calling core saves its own now; registers on another core
+    /// are that core's to save, and until it has the answer is
+    /// `Busy`.
+    ///
+    /// # Errors
+    /// `Busy`; a fault if a core's block does not read.
+    pub(crate) fn bring_home<H: Hardware>(
+        &mut self,
+        hw: &mut H,
+        thread: Header,
+    ) -> Result<(), Stop> {
+        let me = self.stamped(thread)?;
+        for core in self.telling() {
+            let block = self.block(core)?;
+            if self.registers_of(block)? != Some(me) {
+                continue;
+            }
+            if self.caller != Some(core) {
+                return Err(columen_abi::Error::Busy.into());
+            }
+            self.set_registers(block, None)?;
+            hw.unload_registers(&self.mem, core, Some(thread));
+        }
+        Ok(())
     }
 
     /// The thread whose call this is: the one the calling core runs.
@@ -1260,7 +1312,23 @@ impl<M: Mem> Kernel<M> {
         hw: &mut H,
         call: impl FnOnce(&mut Self) -> Result<Progress, Stop>,
     ) -> Result<Ran, Stop> {
+        self.run_with(core, hw, |k, _| call(k))
+    }
+
+    /// [`Kernel::run`] for a call that itself tells the core's
+    /// hardware something, as one that reads or writes a thread's
+    /// registers does when this core still has them loaded.
+    ///
+    /// # Errors
+    /// As [`Kernel::run`].
+    pub fn run_with<H: Hardware>(
+        &mut self,
+        core: u32,
+        hw: &mut H,
+        call: impl FnOnce(&mut Self, &mut H) -> Result<Progress, Stop>,
+    ) -> Result<Ran, Stop> {
         let block = self.block(core)?;
+        self.started(block)?;
         if self.has_record(block)? {
             return Err(Fault::Corrupt(block).into());
         }
@@ -1276,7 +1344,7 @@ impl<M: Mem> Kernel<M> {
         }
         self.caller = Some(core);
         self.step_from = 0;
-        let result = call(self);
+        let result = call(self, hw);
         // Threads that other cores run and that this call leaves
         // unable to run there are told to stop.
         let result = match result {
@@ -1424,6 +1492,38 @@ impl<M: Mem> Kernel<M> {
     /// A fault if there is no such core or a record is not what the
     /// kernel wrote.
     pub fn serve<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<bool, Fault> {
+        let own = self.block(core)?;
+        self.started(own)?;
+        self.answer(core, hw)
+    }
+
+    /// Answer the records of the others for a core that has never
+    /// acted: it has loaded no table and run no thread, so nothing
+    /// is told to any hardware. While only some cores have been
+    /// started, one that runs answers for the rest this way (review
+    /// finding C-H3d-6).
+    ///
+    /// # Errors
+    /// `Corrupt` with the core's block if the core has ever acted:
+    /// what it may still have loaded is then for itself to forget. A
+    /// fault if there is no such core.
+    pub fn serve_for_unstarted(&mut self, core: u32) -> Result<bool, Fault> {
+        let own = self.block(core)?;
+        if self.block_word(own, cb::STARTED)? != 0 {
+            return Err(Fault::Corrupt(own));
+        }
+        self.answer(core, &mut Never)
+    }
+
+    /// The core acts: from now on nobody answers for it.
+    fn started(&mut self, block: Phys) -> Result<(), Fault> {
+        if self.block_word(block, cb::STARTED)? == 0 {
+            self.set_block_word(block, cb::STARTED, 1)?;
+        }
+        Ok(())
+    }
+
+    fn answer<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<bool, Fault> {
         self.block(core)?;
         let bit = 1u64
             .checked_shl(core)
@@ -1482,6 +1582,7 @@ impl<M: Mem> Kernel<M> {
     /// A fault if the core has no record.
     pub fn retire<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<Ran, Fault> {
         let block = self.block(core)?;
+        self.started(block)?;
         let corrupt = Fault::Corrupt(block);
         let state = self.block_word(block, cb::STATE)?;
         let ran = match cb::THEN.get(state) {
@@ -1508,8 +1609,9 @@ impl<M: Mem> Kernel<M> {
             let h = Header::lookup(&self.mem, self.keys, t, born)?.ok_or(corrupt)?;
             self.let_go(h)?;
         }
-        // The record goes; what the core runs stays.
-        self.mem.zero(block, cb::RUN_THREAD)?;
+        // The record goes; that the core has acted and what it runs
+        // stay.
+        self.mem.zero(block, cb::STARTED)?;
         let first = block.word(cb::FIRST_ENTRY).ok_or(corrupt)?;
         let rest = config
             .block_words()

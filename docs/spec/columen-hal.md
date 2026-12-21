@@ -1522,6 +1522,20 @@ after the call when it runs again, with its registers kept on the core or saved
 to the thread between; a thread stopped before its call makes it later; the
 refused state.
 
+After the review of d0275bc:
+
+- **Registers come home first.** `read_registers` and `write_registers` take
+  the hardware. If a core still holds the thread's registers, the core that
+  makes the call saves them to the thread before the area is read or written
+  (`Kernel::run_with` gives a call the hardware); asked from outside that core
+  the answer is `Busy`.
+- **A core that has acted answers for itself.** Word 3 of a core block is set
+  by `run`, `dispatch`, `yield_core`, `save_registers`, `serve` and `retire`,
+  and nothing clears it. `Kernel::serve_for_unstarted(core)` answers the
+  records for a core without the mark and tells no hardware anything; for a
+  core with the mark it is `Corrupt`. `call::entered` uses it for the cores
+  that H4 will start.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,
