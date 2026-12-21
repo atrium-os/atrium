@@ -2479,6 +2479,9 @@ now.
 | C-K5a-3 | Low (model) | `MakeDomain` from memory taken up only by held objects was `NoMemory` in the model and `Busy` in the kernel. It takes memory as `Retype` does. | **fixed in the model**; spec §5.5 rule 4 and the ABI's text for `Busy` say so |
 | C-K5a-4 | Low (model) | For a budget over 64 the model followed 64 steps one by one and took the rest of the call as one step, running past the step that fills the record, where the kernel stops. | **fixed in the model**: followed step by step up to 4096; a larger call that has not ended by then is `Internal` |
 | C-K5a-5 | Low (model) | Two loads of one entry were two translations in the model when a table above had been taken out between them (the translation carries the tables above it). To hardware they are one entry. | **fixed in the model**: `load` compares without the tables above and keeps the one held |
+| C-K5a-6 | Medium (review of K5a) | `iommu_answered()` took no argument and answered every record that waited for the IOMMU. An IOMMU's completion says only that the commands queued before a wait descriptor have run; a record posted since has commands behind it, and its frames would be let go while the IOMMU still translated to them. | **fixed in both**: a record that waits for the IOMMU ends what it queued with `device_wait(serial)`; `iommu_answered(serial)` answers records up to that serial. Model step `IommuServeTo`, in the enumeration (oldest first) and the random run; with the order rule off a report of the newer record alone is `AnswerOrder`. Tests `the_iommu_answers_up_to_the_record_it_reports` (model), `the_iommus_report_answers_no_record_newer_than_it_names` (lockstep); kernel spec §5.5 rule 6 |
+| C-K5a-7 | Low (review of K5a) | The harness loaded only the first page of a frame, so a forget that covered less than the whole mapping would not have been seen. | **fixed**: it loads the last page; planted faults with the size forced to one page (below) |
+| C-K5a-8 | Low (review of K5a) | That a core answering a record reads nothing but the entry rests on the order of answers, and nothing said so or tried it with the space destroyed in between. | **closed**: comment in `forget_all`, columen-core.md §4c, test `a_space_destroyed_before_a_core_answers_changes_nothing_in_the_answer` |
 
 **What the harness had to learn** (limits of the comparison, not faults): the
 model tells mappings apart by the capability they were made through, the
@@ -2487,7 +2490,7 @@ same place of one table with one access every time, and never gives two
 capabilities the same place. A table with no capability that a record holds
 is compared only as memory that stays.
 
-**Planted faults** (`/tmp/k1m/cores.py`, 43 in the new code): 41 found. One
+**Planted faults** (`/tmp/k1m/cores.py`, 48 in the new code, five of them after the review: the IOMMU answer ignoring the serial or taking only an equal one, no wait descriptor, the size of a forget forced to one page for a core and for the IOMMU): 46 found. One
 was found only after a test was written for it: a mapping whose table was cut
 loose long before, removed while the record of its address space's
 destruction is unanswered (the random run never took a table out, let

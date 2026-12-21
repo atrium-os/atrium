@@ -562,9 +562,16 @@ this paragraph are right.
   `retire` answers the other cores' records first (C-K5-4).
 - The hardware trait: `interrupt(cores)`, `forget(core, space, address, size)`,
   `forget_space(core, space)`, `device_forget(domain, address, size)`,
-  `device_forget_domain(domain)`; the harness reports the IOMMU's completion
-  with `iommu_answered()`. Nothing is told for a mapping that led nowhere or
-  for a table entry (kernel spec §5.5).
+  `device_forget_domain(domain)`, `device_wait(serial)`. A record that waits
+  for the IOMMU always ends what it queued with `device_wait` of its own
+  serial number; the IOMMU's completion comes back as
+  `iommu_answered(serial)`, which answers the records up to that number and
+  no newer one (review finding C-K5a-6). Nothing is told for a mapping that
+  led nowhere or for a table entry (kernel spec §5.5).
+- A core that answers a record walks no table and reads no object: the entry
+  carries the address, the size and the address space's name. So what the
+  record names may be destroyed between posting and answer. This rests on
+  the order of answers (C-K5-4, C-K5a-8).
 - A record entry for a table that was cut loose asks the IOMMU too if the
   record that cut it loose still waits for the IOMMU.
 - For checkers: `record(core)`, `record_entry(core, i)`, `most_in_a_step()`.

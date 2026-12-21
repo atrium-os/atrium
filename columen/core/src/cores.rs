@@ -115,6 +115,11 @@ pub trait Hardware {
     fn device_forget(&mut self, domain: Header, vaddr: u64, bits: u8);
     /// Tell the IOMMU to forget everything of the DMA domain.
     fn device_forget_domain(&mut self, domain: Header);
+    /// Queue, behind everything asked of the IOMMU so far, a request to
+    /// report completion with this number: the serial number of the
+    /// record that waits. The report comes back as
+    /// [`Kernel::iommu_answered`] with the same number.
+    fn device_wait(&mut self, serial: u64);
 }
 
 /// How a call made by a core ended.
@@ -813,6 +818,12 @@ impl<M: Mem> Kernel<M> {
             .set(others, cb::DEVICE.get(state))
             .ok_or(corrupt)?;
         self.set_block_word(block, cb::WAITING, waiting)?;
+        // Always when the IOMMU is asked, also for a record with no
+        // command of its own (a table cut loose): it waits for what
+        // was queued before, and this is what tells it so.
+        if cb::IOMMU.get(waiting) != 0 {
+            hw.device_wait(self.posted);
+        }
         if others != 0 {
             hw.interrupt(others);
         }
@@ -841,8 +852,13 @@ impl<M: Mem> Kernel<M> {
                 What::Mapping if !e.placed => continue,
                 What::Mapping => (e.space, e.space_born),
             };
-            // Held by this record, or by the one that destroyed it,
-            // which no party answers before this one.
+            // The space is there: held by this record, or, for a placed
+            // mapping whose space was destroyed since, by the record of
+            // whoever destroyed it. That record is newer, a party
+            // answers records in the order of posting, all that wait
+            // for it in one section (review finding C-K5-4), and the
+            // destroyer retires only after it has answered this one.
+            // Without that order the lookup below would find nothing.
             let space =
                 Header::lookup(&self.mem, self.keys, space, born)?.ok_or(Fault::Corrupt(block))?;
             match (e.what, e.dma) {
@@ -884,17 +900,20 @@ impl<M: Mem> Kernel<M> {
         Ok(any)
     }
 
-    /// The IOMMU has completed every invalidation it was told of:
-    /// clear its bit in every record. Returns whether any waited.
+    /// The IOMMU reports that it has completed everything queued up to
+    /// the wait request of the record with this serial number: clear
+    /// its bit in that record and in every older one, and in no newer
+    /// one, whose commands lie behind in the queue (review finding
+    /// C-K5a-6). Returns whether any record was answered.
     ///
     /// # Errors
     /// A fault if a block is not memory.
-    pub fn iommu_answered(&mut self) -> Result<bool, Fault> {
+    pub fn iommu_answered(&mut self, serial: u64) -> Result<bool, Fault> {
         let mut any = false;
         for core in self.telling() {
             let block = self.block(core)?;
             let waiting = self.block_word(block, cb::WAITING)?;
-            if cb::IOMMU.get(waiting) == 0 {
+            if cb::IOMMU.get(waiting) == 0 || self.block_word(block, cb::SERIAL)? > serial {
                 continue;
             }
             let cleared = cb::IOMMU.set(waiting, 0).ok_or(Fault::Corrupt(block))?;

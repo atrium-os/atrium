@@ -405,6 +405,13 @@ pub enum JoinStep {
     },
     /// The IOMMU completes the invalidations asked of it.
     IommuServe,
+    /// The IOMMU completes what it was asked up to the record with this
+    /// serial number, and no further: its queue is served in order, and
+    /// a completion says how far it has come (review finding C-K5a-6).
+    IommuServeTo {
+        /// The serial number of the newest record answered.
+        serial: u64,
+    },
     /// A core that was waiting for answers has them all, retires its
     /// record and returns to user mode: with the call complete, or with
     /// "preempted" if there is more of it to do.
@@ -929,6 +936,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             })
     }
 
+    /// The serial number of the core's record, if it has one. For
+    /// checkers.
+    #[must_use]
+    pub fn serial_of(&self, core: usize) -> Option<u64> {
+        self.records.get(core)?.as_ref().map(|r| r.serial)
+    }
+
     /// Whether no core waits and no request is unserved.
     #[must_use]
     pub fn is_quiescent(&self) -> bool {
@@ -1315,30 +1329,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     None => Self::load(&mut self.iotlb, t),
                 }
             }
-            JoinStep::IommuServe => {
-                let mut any = false;
-                let newest = self.newest(None);
-                for record in self.records.iter_mut().flatten() {
-                    if !record.iommu || newest.is_some_and(|n| n != record.serial) {
-                        continue;
-                    }
-                    record.iommu = false;
-                    any = true;
-                    for held in &mut self.iotlb {
-                        if held.is_some_and(|t| record.covers(&t)) {
-                            *held = None;
-                        }
-                    }
-                    if self.iowalk.is_some_and(|w| record.forgets(&w)) {
-                        self.iowalk = None;
-                    }
-                }
-                if any {
-                    Ok(JoinOutcome::Stepped)
-                } else {
-                    Err(JoinError::NotEnabled)
-                }
-            }
+            JoinStep::IommuServe => self.iommu_serve(None),
+            JoinStep::IommuServeTo { serial } => self.iommu_serve(Some(serial)),
             JoinStep::Serve { core } => {
                 let newest = self.newest(Some(core));
                 let tlb = self.tlbs.get_mut(core).ok_or(JoinError::NotEnabled)?;
@@ -1449,6 +1441,41 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     Progress::Preempted => JoinOutcome::Preempted,
                 })
             }
+        }
+    }
+
+    /// The IOMMU answers: every record that waits for it, or with a
+    /// serial number given those up to it. With the rule of order off,
+    /// a serial number answers that one record alone, and with none
+    /// given the newest alone.
+    fn iommu_serve(&mut self, to: Option<u64>) -> Result<JoinOutcome, JoinError> {
+        let mut any = false;
+        let in_order = self.rules.answer_in_order;
+        let newest = self.newest(None);
+        for record in self.records.iter_mut().flatten() {
+            let chosen = match to {
+                Some(serial) if in_order => record.serial <= serial,
+                Some(serial) => record.serial == serial,
+                None => newest.is_none_or(|n| n == record.serial),
+            };
+            if !record.iommu || !chosen {
+                continue;
+            }
+            record.iommu = false;
+            any = true;
+            for held in &mut self.iotlb {
+                if held.is_some_and(|t| record.covers(&t)) {
+                    *held = None;
+                }
+            }
+            if self.iowalk.is_some_and(|w| record.forgets(&w)) {
+                self.iowalk = None;
+            }
+        }
+        if any {
+            Ok(JoinOutcome::Stepped)
+        } else {
+            Err(JoinError::NotEnabled)
         }
     }
 

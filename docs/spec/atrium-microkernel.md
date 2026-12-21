@@ -1066,6 +1066,17 @@ interleaving of two and three cores:
    used again under a pointer (review finding C-K5-4). For an IOMMU with queued
    invalidation this is the order of its queue: a wait descriptor fences only what
    was queued before it.
+   So the IOMMU's report says which record it has come to: every record that
+   waits for the IOMMU puts a wait descriptor carrying its sequence number at the
+   end of what it queued (also when it queued nothing, for a table cut loose),
+   and a report of a number answers that record and every older one, never a
+   newer one, whose commands may not have run (review finding C-K5a-6).
+   **Every core is a party to every record**, whatever address space it runs:
+   there is no targeted invalidation in version 1. The rule that nothing is told
+   to hardware for a stale mapping or a table named alone rests on that and on
+   the order of answers together: whoever answers such a record has already
+   answered the record that took the way to it away. Targeted invalidation, if
+   it comes, must keep both or tell hardware more.
 
 7. **One record covers a batch of mappings.** A record names an address space and up
    to a fixed number of mappings removed from it (frame and access each), or the

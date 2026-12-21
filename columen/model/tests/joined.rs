@@ -467,6 +467,58 @@ fn a_device_mapping_waits_for_the_iommu() {
     assert_eq!(m.check(), Err(JoinBroken::FreedFrame));
 }
 
+/// Review finding C-K5a-6. The IOMMU reports how far it has come by the
+/// serial number of a record, and that answers the record and every
+/// older one, never a newer one: its commands for the newer record may
+/// not have run. With the rule off, a report can answer the newer record
+/// alone, and the invariant says so.
+#[test]
+fn the_iommu_answers_up_to_the_record_it_reports() {
+    let scene = |rules| {
+        let mut m = exec_loaded::<2>(rules);
+        assert_eq!(call(&mut m, 0, delete(DEVICE_FRAME)), JoinOutcome::Waiting);
+        assert_eq!(call(&mut m, 1, delete(DEVICE)), JoinOutcome::Waiting);
+        m.check().unwrap();
+        let (older, newer) = (m.serial_of(0).unwrap(), m.serial_of(1).unwrap());
+        assert!(older < newer);
+        (m, older, newer)
+    };
+    let (mut m, older, newer) = scene(JoinRules::SPEC);
+    for core in 0..2 {
+        m.step(JoinStep::Serve { core }).unwrap();
+    }
+    m.step(JoinStep::IommuServeTo { serial: older }).unwrap();
+    m.check().unwrap();
+    assert!(m.waits_for(1, None) && !m.waits_for(0, None));
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    assert_eq!(
+        m.step(JoinStep::Resume { core: 1 }),
+        Err(JoinError::NotEnabled)
+    );
+    // Nothing waits for the older report a second time.
+    assert_eq!(
+        m.step(JoinStep::IommuServeTo { serial: older }),
+        Err(JoinError::NotEnabled)
+    );
+    m.step(JoinStep::IommuServeTo { serial: newer }).unwrap();
+    assert_eq!(m.step(JoinStep::Resume { core: 1 }), Ok(JoinOutcome::Done));
+    m.check().unwrap();
+
+    // The newer report answers the older record too.
+    let (mut m, _, newer) = scene(JoinRules::SPEC);
+    m.step(JoinStep::IommuServeTo { serial: newer }).unwrap();
+    assert!(!m.waits_for(0, None) && !m.waits_for(1, None));
+    m.check().unwrap();
+
+    let rules = JoinRules {
+        answer_in_order: false,
+        ..JoinRules::SPEC
+    };
+    let (mut m, _, newer) = scene(rules);
+    m.step(JoinStep::IommuServeTo { serial: newer }).unwrap();
+    assert_eq!(m.check(), Err(JoinBroken::AnswerOrder));
+}
+
 /// Kernel spec §5.5 rule 8 (review finding C19-1): a pointer to a page
 /// table is remembered by the cores like a translation. Taking even an
 /// empty table out waits for every core, and until then the table goes
@@ -960,7 +1012,27 @@ fn steps(cores: usize) -> Vec<JoinStep> {
         out.push(JoinStep::CachedTouch { core: None, slot });
     }
     out.push(JoinStep::IommuServe);
+    // The IOMMU reports the oldest record that waits for it and no
+    // newer one (`oldest_first` puts the serial number in).
+    out.push(JoinStep::IommuServeTo { serial: 0 });
     out
+}
+
+/// A report by the IOMMU of the oldest record that waits for it; any
+/// other step as it is.
+fn oldest_first<const K: usize>(m: &J<K>, step: JoinStep) -> JoinStep {
+    match step {
+        JoinStep::IommuServeTo { .. } => {
+            let serial = (0..K)
+                .filter(|core| m.waits_for(*core, None))
+                .filter_map(|core| m.serial_of(core))
+                .min();
+            JoinStep::IommuServeTo {
+                serial: serial.unwrap_or(0),
+            }
+        }
+        other => other,
+    }
 }
 
 #[derive(Default, Debug)]
@@ -1265,6 +1337,7 @@ fn explore_with(rules: JoinRules, depth: usize, start: J<2>, watch: bool) -> See
             }
             for step in &all {
                 let mut m = state.clone();
+                let step = &oldest_first(state, *step);
                 let outcome = match m.step(*step) {
                     Err(JoinError::NotEnabled) => {
                         assert!(m == *state, "a step that cannot happen changed the state");
@@ -2103,7 +2176,7 @@ fn random_runs_of_three_cores_keep_every_invariant() {
             };
             start_frame = frame(m.caps());
         }
-        let step = all[(rng.next() % all.len() as u64) as usize];
+        let step = oldest_first(&m, all[(rng.next() % all.len() as u64) as usize]);
         let before = m.clone();
         match m.step(step) {
             Err(JoinError::NotEnabled) => assert!(m == before),

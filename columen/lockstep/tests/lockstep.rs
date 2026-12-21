@@ -2280,6 +2280,8 @@ struct Pointer {
 enum DeviceCommand {
     Pages(u64, u64, u8),
     Domain(u64),
+    /// Report completion with this number.
+    Wait(u64),
 }
 
 /// The hardware: what each processor and the IOMMU remember, and what
@@ -2361,6 +2363,14 @@ impl Hardware for Hw {
     fn device_forget_domain(&mut self, domain: Header) {
         self.device_forgets += 1;
         self.pending.push(DeviceCommand::Domain(domain.at().raw()));
+    }
+
+    fn device_wait(&mut self, serial: u64) {
+        assert!(self
+            .pending
+            .iter()
+            .all(|c| !matches!(c, DeviceCommand::Wait(s) if *s >= serial)));
+        self.pending.push(DeviceCommand::Wait(serial));
     }
 }
 
@@ -2749,10 +2759,13 @@ impl World {
         if t.uncached {
             flags |= 0x18;
         }
-        if self.model.obj_view(t.frame).unwrap().bits == 21 && !t.dma {
+        let bits = self.model.obj_view(t.frame).unwrap().bits;
+        if bits == 21 && !t.dma {
             flags |= 0x80;
         }
-        body | flags
+        // The last page of the frame is the one the harness loads.
+        let last = if bits == 21 { 0 } else { (1u64 << bits) - 4096 };
+        (body + last) | flags
     }
 
     /// What the processors, the IOMMU and the kernel's records hold,
@@ -2760,24 +2773,22 @@ impl World {
     fn compare_cores(&mut self, after: &str) {
         let cored = self.cored();
         let (j, hw) = (&cored.joined, &cored.hw);
-        let same = |t: Option<columen_model::Translation>, h: Option<Held>, ctx: &str| {
-            match (t, h) {
-                (None, None) => {}
-                (Some(t), Some(h)) => {
-                    // The first page of the frame, or any other.
-                    let entry = self.entry_for(&t);
-                    assert_eq!(
-                        (h.space, h.table, h.entry),
-                        (
-                            self.headers[&t.space.0].at().raw(),
-                            self.headers[&t.table().0].at().raw(),
-                            entry
-                        ),
-                        "{ctx}: {t:?} against {h:?}"
-                    );
-                }
-                (t, h) => panic!("{ctx}: the model holds {t:?}, the hardware {h:?}"),
+        let same = |t: Option<columen_model::Translation>, h: Option<Held>, ctx: &str| match (t, h)
+        {
+            (None, None) => {}
+            (Some(t), Some(h)) => {
+                let entry = self.entry_for(&t);
+                assert_eq!(
+                    (h.space, h.table, h.entry),
+                    (
+                        self.headers[&t.space.0].at().raw(),
+                        self.headers[&t.table().0].at().raw(),
+                        entry
+                    ),
+                    "{ctx}: {t:?} against {h:?}"
+                );
             }
+            (t, h) => panic!("{ctx}: the model holds {t:?}, the hardware {h:?}"),
         };
         let pointer = |m: Option<(ObjId, ObjId)>, p: Option<Pointer>, ctx: &str| {
             assert_eq!(
@@ -2879,6 +2890,15 @@ impl World {
             .find(|h| h.at().raw() == raw && h.born(mem).unwrap() == born)
     }
 
+    /// How many entries the mapping of the frame in the slot takes.
+    fn pages_in(&self, slot: SlotRef) -> u64 {
+        let frame = self.model.slot_view(slot).unwrap().cap.unwrap().obj;
+        match self.model.obj_view(frame).unwrap().bits {
+            21 => 1,
+            bits => 1 << (bits - 12),
+        }
+    }
+
     /// The kernel's record of the mapping made through the capability
     /// in the slot, if it is a slot of a CNode and there is one.
     fn record_in(&self, slot: SlotRef) -> Option<columen_core::MapRecord> {
@@ -2912,7 +2932,10 @@ impl World {
                 .place(mem)
                 .unwrap()?;
         }
-        let vaddr = base | r.index << shift;
+        // Its last page: a forget that covers less than the whole
+        // mapping leaves it (review finding C-K5a-7).
+        let end = r.index + self.pages_in(slot) - 1;
+        let vaddr = base | end << shift;
         // The walk a processor makes.
         let space = self.header_at(r.space, r.space_born)?;
         let tables: HashMap<u64, Header> = self
@@ -2936,7 +2959,7 @@ impl World {
             if last {
                 assert_eq!(
                     (table.at().raw(), index),
-                    (r.table, r.index),
+                    (r.table, end),
                     "the walk to {slot:?} ends elsewhere"
                 );
                 return Some((
@@ -3029,11 +3052,12 @@ impl World {
                 let table = self
                     .header_at(p.table, p.table_born)
                     .unwrap_or_else(|| panic!("a remembered pointer to a table that is gone"));
-                let entry = table.entry(mem, r.index).unwrap();
+                let last = r.index + self.pages_in(slot) - 1;
+                let entry = table.entry(mem, last).unwrap();
                 assert!(entry != 0, "a recorded mapping with no entry");
                 Some(Held {
                     space: p.space,
-                    vaddr: p.base | r.index << p.shift,
+                    vaddr: p.base | last << p.shift,
                     entry,
                     table: p.table,
                 })
@@ -3084,29 +3108,58 @@ impl World {
         m
     }
 
-    /// The IOMMU completes what it was told. Whether any record waited.
-    fn iommu_serve(&mut self) -> bool {
+    /// The IOMMU completes its queue up to the next request to report,
+    /// and reports. Whether there was one.
+    fn iommu_serve_next(&mut self) -> bool {
+        self.iommu_serve_some(false)
+    }
+
+    /// The IOMMU completes its queue up to the next request to report,
+    /// or with `all` the whole queue, and reports once: the last
+    /// request it came to.
+    fn iommu_serve_some(&mut self, all: bool) -> bool {
         let cored = self.cored.as_deref_mut().unwrap();
-        let m = match cored.joined.step(JoinStep::IommuServe) {
+        let hw = &mut cored.hw;
+        let mut reported = None;
+        while (all || reported.is_none()) && !hw.pending.is_empty() {
+            match hw.pending.remove(0) {
+                DeviceCommand::Pages(domain, vaddr, bits) => {
+                    drop_pages(&mut hw.iotlb, domain, vaddr, bits);
+                }
+                DeviceCommand::Domain(domain) => {
+                    drop_space(&mut hw.iotlb, &mut hw.iowalk, domain);
+                }
+                DeviceCommand::Wait(serial) => reported = Some(serial),
+            }
+        }
+        let Some(serial) = reported else {
+            // Nothing asked: no record waits for the IOMMU.
+            assert_eq!(
+                cored.joined.step(JoinStep::IommuServe),
+                Err(JoinError::NotEnabled)
+            );
+            return false;
+        };
+        let m = match cored.joined.step(JoinStep::IommuServeTo { serial }) {
             Ok(JoinOutcome::Stepped) => true,
             Err(JoinError::NotEnabled) => false,
             other => panic!("{other:?} from the IOMMU"),
         };
-        let hw = &mut cored.hw;
-        for command in std::mem::take(&mut hw.pending) {
-            match command {
-                DeviceCommand::Pages(domain, vaddr, bits) => {
-                    drop_pages(&mut hw.iotlb, domain, vaddr, bits);
-                }
-                DeviceCommand::Domain(domain) => drop_space(&mut hw.iotlb, &mut hw.iowalk, domain),
-            }
-        }
-        let k = self.kernel.iommu_answered().unwrap();
-        cored.say(format!("the IOMMU serves: {m}"));
-        assert_eq!(m, k, "the IOMMU serves");
-        cored.seen.iommu_served += u64::from(m);
-        self.after_step("the IOMMU served");
-        m
+        let k = self.kernel.iommu_answered(serial).unwrap();
+        cored.say(format!("the IOMMU reports {serial}: {m}"));
+        assert!(
+            m && k,
+            "the IOMMU reports {serial} and nothing waited for it"
+        );
+        cored.seen.iommu_served += 1;
+        self.after_step(&format!("the IOMMU reported {serial}"));
+        true
+    }
+
+    /// The IOMMU completes everything it was told. Whether any record
+    /// waited.
+    fn iommu_serve(&mut self) -> bool {
+        self.iommu_serve_some(true)
     }
 
     /// A core that waits looks again: it answers the others, and if
@@ -6760,7 +6813,11 @@ fn core_step(w: &mut World, rng: &mut Rng) {
             w.serve(core);
         }
         89..=92 => {
-            w.iommu_serve();
+            if rng.chance(50) {
+                w.iommu_serve();
+            } else {
+                w.iommu_serve_next();
+            }
         }
         93..=98 => {
             w.retire(core);
@@ -7151,6 +7208,98 @@ fn a_table_under_the_iommus_pointer_waits_for_the_iommu() {
     assert_eq!(w.retire(0), Some(JoinOutcome::Done));
     assert!(w.model.obj_view(leaf_obj).unwrap().kind.is_none());
     assert_eq!(w.retire(1), Some(JoinOutcome::Done));
+}
+
+/// Review finding C-K5a-6. The IOMMU reports by the serial number of a
+/// record: that answers the record and the older ones. A newer record,
+/// whose commands may not have run, goes on waiting for the IOMMU.
+#[test]
+fn the_iommus_report_answers_no_record_newer_than_it_names() {
+    let (mut w, second, third, fourth) = dma_world_in(Box::new(World::boot_cores(false)));
+    let domain = slot(third, 2);
+    let leaf = slot(fourth, 3);
+    let leaf_obj = object(&w, leaf);
+    let frame = slot(second, 5);
+    assert_eq!(
+        by(
+            &mut w,
+            0,
+            Op::Map(frame, domain, leaf_obj, Access::Read, None)
+        ),
+        JoinOutcome::Done
+    );
+    assert!(w.device_touch(frame));
+    assert_eq!(by(&mut w, 1, Op::Delete(domain, 10)), JoinOutcome::Waiting);
+    assert_eq!(by(&mut w, 0, Op::Delete(leaf, 10)), JoinOutcome::Waiting);
+    let (older, newer) = (w.kernel.record(1).unwrap(), w.kernel.record(0).unwrap());
+    assert!(older.serial < newer.serial);
+    for core in 0..CORES {
+        w.serve(core);
+    }
+    // The older record's commands are done; the newer one's are not.
+    assert!(w.iommu_serve_next());
+    assert!(w.kernel.record(1).unwrap().waiting >> 63 == 0);
+    assert!(w.kernel.record(0).unwrap().waiting >> 63 == 1);
+    assert_eq!(w.retire(1), Some(JoinOutcome::Done));
+    assert_eq!(w.retire(0), Some(JoinOutcome::Waiting));
+    assert!(w.model.obj_view(leaf_obj).unwrap().kind.is_some());
+    // The same report again answers nothing.
+    assert!(!w.kernel.iommu_answered(older.serial).unwrap());
+    assert!(w.kernel.record(0).unwrap().waiting >> 63 == 1);
+    assert!(w.iommu_serve_next());
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    assert!(w.model.obj_view(leaf_obj).unwrap().kind.is_none());
+
+    // One report of the newer record answers both.
+    let (mut w, second, third, fourth) = dma_world_in(Box::new(World::boot_cores(false)));
+    let (domain, leaf, frame) = (slot(third, 2), slot(fourth, 3), slot(second, 5));
+    let leaf_obj = object(&w, leaf);
+    assert_eq!(
+        by(
+            &mut w,
+            0,
+            Op::Map(frame, domain, leaf_obj, Access::Read, None)
+        ),
+        JoinOutcome::Done
+    );
+    assert_eq!(by(&mut w, 1, Op::Delete(domain, 10)), JoinOutcome::Waiting);
+    assert_eq!(by(&mut w, 0, Op::Delete(leaf, 10)), JoinOutcome::Waiting);
+    assert!(w.iommu_serve());
+    for core in 0..2 {
+        assert!(w.kernel.record(core).unwrap().waiting >> 63 == 0);
+    }
+}
+
+/// Review finding C-K5a-8. A core that serves a record walks nothing:
+/// the entry says what to forget. So a mapping's address space may be
+/// destroyed, by another core, between the record's posting and a
+/// core's answer to it, and the answer is the same.
+#[test]
+fn a_space_destroyed_before_a_core_answers_changes_nothing_in_the_answer() {
+    let (mut w, second, _) = grant_world_in(Box::new(World::boot_cores(false)));
+    let space = root(2);
+    let space_obj = object(&w, space);
+    let leaf = object(&w, slot(second, 3));
+    let frame = slot(second, 5);
+    assert_eq!(
+        by(&mut w, 0, Op::Map(frame, space, leaf, Access::Read, None)),
+        JoinOutcome::Done
+    );
+    assert_eq!(w.touch(2, frame), Some(true));
+    assert_eq!(by(&mut w, 0, Op::Unmap(frame)), JoinOutcome::Waiting);
+    assert!(matches!(
+        w.kernel.record_entry(0, 0).unwrap(),
+        columen_core::Named::Mapping { placed: true, .. }
+    ));
+    // The space goes before core 2 has answered for the mapping.
+    assert_eq!(by(&mut w, 1, Op::Delete(space, 10)), JoinOutcome::Waiting);
+    assert_eq!(w.model.obj_view(space_obj).unwrap().caps, 0);
+    w.serve(2);
+    assert_eq!(w.touch(2, frame), Some(false));
+    w.serve(1);
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    w.settle();
+    assert!(w.model.obj_view(space_obj).unwrap().kind.is_none());
 }
 
 /// An address space whose last capability goes while an older record
