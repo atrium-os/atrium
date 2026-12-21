@@ -65,6 +65,8 @@ pub struct Session {
     /// After `=`, a digit starts a new sum and an operator continues the
     /// answer.
     fresh: bool,
+    /// [`Session::preview`], worked out once per change, not per frame.
+    preview: Option<String>,
 }
 
 impl Default for Session {
@@ -80,6 +82,7 @@ impl Default for Session {
             prog_ans: 0,
             history: VecDeque::new(),
             fresh: false,
+            preview: None,
         }
     }
 }
@@ -98,6 +101,11 @@ impl Session {
     }
 
     pub fn press(&mut self, p: Press) {
+        self.press_only(p);
+        self.refresh();
+    }
+
+    fn press_only(&mut self, p: Press) {
         match p {
             Press::Text(t) => {
                 if self.fresh {
@@ -135,7 +143,7 @@ impl Session {
                     self.input = format!("-({})", self.input);
                 }
             }
-            Press::Equals => self.equals(),
+            Press::Equals => self.equals_only(),
         }
     }
 
@@ -151,6 +159,11 @@ impl Session {
     }
 
     pub fn equals(&mut self) {
+        self.equals_only();
+        self.refresh();
+    }
+
+    fn equals_only(&mut self) {
         let input = self.input.trim().to_string();
         if input.is_empty() {
             return;
@@ -188,6 +201,7 @@ impl Session {
             self.input = e.input.clone();
             self.fresh = false;
         }
+        self.refresh();
     }
 
     pub fn clear_history(&mut self) {
@@ -203,6 +217,12 @@ impl Session {
             self.shown = Ok("0".into());
             self.fresh = false;
         }
+        self.refresh();
+    }
+
+    pub fn set_angle(&mut self, a: Angle) {
+        self.angle = a;
+        self.refresh();
     }
 
     /// Reads the shown programmer answer in another base.
@@ -211,6 +231,7 @@ impl Session {
         if self.mode == Mode::Programmer && self.shown.is_ok() && self.input.is_empty() || self.fresh {
             self.shown = Ok(prog::show(self.prog_ans, self.word, b));
         }
+        self.refresh();
     }
 
     pub fn set_word(&mut self, w: Word) {
@@ -219,15 +240,17 @@ impl Session {
         if self.mode == Mode::Programmer && self.shown.is_ok() {
             self.shown = Ok(prog::show(self.prog_ans, w, self.base));
         }
+        self.refresh();
     }
 
     /// The input as it would be worked out now: a preview under the sum,
     /// or nothing while it isn't a sum yet.
     pub fn preview(&self) -> Option<String> {
-        if self.fresh || self.input.trim().is_empty() {
-            return None;
-        }
-        self.work_out(&self.input).ok()
+        self.preview.clone()
+    }
+
+    fn refresh(&mut self) {
+        self.preview = if self.fresh || self.input.trim().is_empty() { None } else { self.work_out(&self.input).ok() };
     }
 }
 

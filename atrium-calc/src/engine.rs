@@ -37,6 +37,8 @@ pub enum CalcError {
     /// A function given a number it has no answer for.
     Domain(&'static str),
     TooLarge,
+    /// Not zero, but closer to it than a float holds (about 1e-308).
+    TooSmall,
     TooLong,
     TooDeep,
 }
@@ -49,6 +51,7 @@ impl std::fmt::Display for CalcError {
             CalcError::DivideByZero => write!(f, "Can't divide by zero"),
             CalcError::Domain(what) => write!(f, "{what}"),
             CalcError::TooLarge => write!(f, "Too large to work out"),
+            CalcError::TooSmall => write!(f, "Too small to show (not zero, but under 1e-308)"),
             CalcError::TooLong => write!(f, "Too long (at most {MAX_INPUT} characters)"),
             CalcError::TooDeep => write!(f, "Too many brackets inside each other"),
         }
@@ -89,6 +92,21 @@ impl Num {
         }
     }
 
+    /// As a float for a step with no exact answer: refused, not turned
+    /// into infinity or zero, when it is out of a float's range.
+    fn f(&self) -> Result<f64, CalcError> {
+        let v = self.to_f64();
+        if v.is_infinite() {
+            Err(CalcError::TooLarge)
+        } else if v == 0.0 && !self.is_zero() {
+            Err(CalcError::TooSmall)
+        } else if v.is_nan() {
+            Err(CalcError::Domain("Not defined for that number"))
+        } else {
+            Ok(v)
+        }
+    }
+
     fn is_zero(&self) -> bool {
         match self {
             Num::Exact(r) => r.is_zero(),
@@ -110,23 +128,50 @@ impl Num {
 }
 
 fn ratio_f64(r: &BigRational) -> f64 {
-    // Scale both sides down together so neither overflows on its own.
-    let (n, d) = (r.numer(), r.denom());
-    let shift = n.bits().max(d.bits()).saturating_sub(1000);
-    let (n, d) = (n >> shift as usize, d >> shift as usize);
-    match (n.to_f64(), d.to_f64()) {
-        (Some(n), Some(d)) if d != 0.0 => n / d,
-        _ => f64::NAN,
+    // Each side cut to its top 64 bits on its own, and the difference in
+    // what was cut put back as a power of two: neither side overflows or
+    // becomes 0 when the two are of very different sizes.
+    let top = |n: &BigInt| {
+        let cut = n.bits().saturating_sub(64);
+        ((n >> cut as usize).to_f64().unwrap_or(f64::NAN), cut as i64)
+    };
+    let ((n, nc), (d, dc)) = (top(r.numer()), top(r.denom()));
+    scale2(n / d, nc - dc)
+}
+
+/// `x × 2^k`, in steps a float can hold.
+fn scale2(mut x: f64, mut k: i64) -> f64 {
+    while k > 1000 && x.is_finite() && x != 0.0 {
+        x *= 2f64.powi(1000);
+        k -= 1000;
     }
+    while k < -1000 && x.is_finite() && x != 0.0 {
+        x *= 2f64.powi(-1000);
+        k += 1000;
+    }
+    if k.abs() > 1000 { x * if k > 0 { f64::INFINITY } else { 0.0 } } else { x * 2f64.powi(k as i32) }
+}
+
+/// The size in bits of `n` raised to `e`, about.
+fn pow_bits(n: &BigInt, e: u64) -> f64 {
+    let cut = n.bits().saturating_sub(64);
+    let top = (n.abs() >> cut as usize).to_f64().unwrap_or(1.0).max(1.0);
+    (top.log2() + cut as f64) * e as f64
 }
 
 fn checked(r: BigRational) -> Result<Num, CalcError> {
     if r.numer().bits() > MAX_BITS || r.denom().bits() > MAX_BITS {
         // Too fine or too large to keep exactly: a float if it is one.
-        let f = ratio_f64(&r);
-        return approx(f);
+        return Num::Exact(r).f().map(Num::Approx);
     }
     Ok(Num::Exact(r))
+}
+
+/// A float answer of a step whose inputs were all non-zero (a product, a
+/// quotient, a power), which can't be 0 unless it fell under a float's
+/// range.
+fn approx_nonzero(f: f64) -> Result<Num, CalcError> {
+    if f == 0.0 { Err(CalcError::TooSmall) } else { approx(f) }
 }
 
 fn approx(f: f64) -> Result<Num, CalcError> {
@@ -142,7 +187,7 @@ fn approx(f: f64) -> Result<Num, CalcError> {
 fn add(a: Num, b: Num) -> Result<Num, CalcError> {
     match (a, b) {
         (Num::Exact(a), Num::Exact(b)) => checked(a + b),
-        (a, b) => approx(a.to_f64() + b.to_f64()),
+        (a, b) => approx(a.f()? + b.f()?),
     }
 }
 
@@ -158,11 +203,12 @@ fn mul(a: Num, b: Num) -> Result<Num, CalcError> {
         (Num::Exact(a), Num::Exact(b)) => {
             // Bound before multiplying: the product's size is the sum.
             if a.numer().bits() + b.numer().bits() > 2 * MAX_BITS || a.denom().bits() + b.denom().bits() > 2 * MAX_BITS {
-                return approx(ratio_f64(&a) * ratio_f64(&b));
+                return mul(Num::Approx(Num::Exact(a).f()?), Num::Approx(Num::Exact(b).f()?));
             }
             checked(a * b)
         }
-        (a, b) => approx(a.to_f64() * b.to_f64()),
+        (a, b) if a.is_zero() || b.is_zero() => Ok(Num::int(0)),
+        (a, b) => approx_nonzero(a.f()? * b.f()?),
     }
 }
 
@@ -173,11 +219,12 @@ fn div(a: Num, b: Num) -> Result<Num, CalcError> {
     match (a, b) {
         (Num::Exact(a), Num::Exact(b)) => {
             if a.numer().bits() + b.denom().bits() > 2 * MAX_BITS || a.denom().bits() + b.numer().bits() > 2 * MAX_BITS {
-                return approx(ratio_f64(&a) / ratio_f64(&b));
+                return div(Num::Approx(Num::Exact(a).f()?), Num::Approx(Num::Exact(b).f()?));
             }
             checked(a / b)
         }
-        (a, b) => approx(a.to_f64() / b.to_f64()),
+        (a, _) if a.is_zero() => Ok(Num::int(0)),
+        (a, b) => approx_nonzero(a.f()? / b.f()?),
     }
 }
 
@@ -192,7 +239,7 @@ fn modulo(a: Num, b: Num) -> Result<Num, CalcError> {
             checked(a - b * q)
         }
         (a, b) => {
-            let (a, b) = (a.to_f64(), b.to_f64());
+            let (a, b) = (a.f()?, b.f()?);
             approx(a - b * (a / b).floor())
         }
     }
@@ -212,19 +259,19 @@ fn pow(a: Num, b: Num) -> Result<Num, CalcError> {
                     Sign::Plus => Ok(Num::int(0)),
                 };
             }
-            let size = base.numer().bits().max(base.denom().bits());
-            // |base| = 1 never grows; otherwise the result's size is about
-            // size × e, checked before it is worked out.
+            // |base| = 1 never grows; otherwise the result's size is
+            // e × log2 of each side, checked before it is worked out.
             let one = base.abs().is_one();
             if let Some(e) = e.abs().to_u64() {
-                if one || size.saturating_mul(e) <= MAX_BITS {
+                let size = pow_bits(base.numer(), e).max(pow_bits(base.denom(), e));
+                if one || size <= MAX_BITS as f64 {
                     let e32 = u32::try_from(e).map_err(|_| CalcError::TooLarge)?;
                     let e32 = if one { e32 % 2 } else { e32 };
                     let p = BigRational::new(base.numer().pow(e32), base.denom().pow(e32));
                     return if exp.is_negative() { div(Num::int(1), Num::Exact(p)) } else { checked(p) };
                 }
             }
-            return approx(ratio_f64(base).powf(ratio_f64(exp)));
+            return approx_nonzero(a.f()?.powf(b.f()?));
         }
         // An exact root: 8^(1/3) is 2.
         if let (Some(n), Some(d)) = (exp.numer().to_u32(), exp.denom().to_u32()) {
@@ -235,11 +282,11 @@ fn pow(a: Num, b: Num) -> Result<Num, CalcError> {
             }
         }
     }
-    let (x, y) = (a.to_f64(), b.to_f64());
+    let (x, y) = (a.f()?, b.f()?);
     if x < 0.0 && y.fract() != 0.0 {
         return Err(CalcError::Domain("No real root of a negative number"));
     }
-    approx(x.powf(y))
+    if x == 0.0 { approx(x.powf(y)) } else { approx_nonzero(x.powf(y)) }
 }
 
 /// The exact `k`th root of `r`, when there is one.
@@ -263,7 +310,7 @@ fn sqrt(a: Num) -> Result<Num, CalcError> {
             return Ok(Num::Exact(s));
         }
     }
-    let x = a.to_f64();
+    let x = a.f()?;
     if x < 0.0 {
         return Err(CalcError::Domain("No real square root of a negative number"));
     }
@@ -285,7 +332,7 @@ fn factorial(a: Num) -> Result<Num, CalcError> {
         p *= i;
     }
     let p = Num::Exact(BigRational::from_integer(p));
-    Ok(if a.is_exact() { p } else { Num::Approx(p.to_f64()) })
+    Ok(if a.is_exact() { p } else { Num::Approx(p.f()?) })
 }
 
 /// `x` degrees as a whole number of degrees in 0..360, when it is one.
@@ -332,7 +379,7 @@ fn trig(t: Trig, x: Num, angle: Angle) -> Result<Num, CalcError> {
             }
         }
     }
-    let mut r = x.to_f64();
+    let mut r = x.f()?;
     if angle == Angle::Degrees {
         r = (r % 360.0).to_radians();
     }
@@ -346,7 +393,7 @@ fn trig(t: Trig, x: Num, angle: Angle) -> Result<Num, CalcError> {
 }
 
 fn inverse_trig(t: Trig, x: Num, angle: Angle) -> Result<Num, CalcError> {
-    let v = x.to_f64();
+    let v = x.f()?;
     let r = match t {
         Trig::Sin | Trig::Cos if !(-1.0..=1.0).contains(&v) => {
             return Err(CalcError::Domain("Only defined from -1 to 1"));
@@ -384,7 +431,7 @@ fn log(x: Num, base: Option<f64>) -> Result<Num, CalcError> {
             }
         }
     }
-    let v = x.to_f64();
+    let v = x.f()?;
     if v <= 0.0 {
         return Err(CalcError::Domain("Logarithms need a number above 0"));
     }
@@ -418,7 +465,7 @@ fn func(name: &str, x: Num, angle: Angle) -> Result<Num, CalcError> {
             Num::Exact(r) => Num::Exact(r.abs()),
             Num::Approx(f) => Num::Approx(f.abs()),
         }),
-        "exp" => approx(x.to_f64().exp()),
+        "exp" => approx_nonzero(x.f()?.exp()),
         _ => Err(CalcError::Syntax { at: 0, what: "Unknown function" }),
     }
 }
@@ -427,7 +474,7 @@ const FUNCS: &[&str] = &["asin", "acos", "atan", "sin", "cos", "tan", "log2", "l
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
-    Num(BigRational),
+    Num(Num),
     Name(String),
     /// One of + - * / ^ ! % ( ) √ ∛, `mod` as 'm'.
     Op(char),
@@ -445,7 +492,7 @@ fn lex(s: &str) -> Result<Vec<(usize, Tok)>, CalcError> {
             continue;
         }
         if c.is_ascii_digit() || c == '.' {
-            let (r, n) = number(&s[i..]).ok_or(CalcError::Syntax { at, what: "A number is written wrong" })?;
+            let (r, n) = number(&s[i..], at)?;
             out.push((at, Tok::Num(r)));
             i += n;
             continue;
@@ -482,7 +529,7 @@ fn split_word(word: &str, at: usize) -> Result<Vec<(usize, Tok)>, CalcError> {
     let mut pos = at;
     while !rest.is_empty() {
         if rest.as_bytes()[0].is_ascii_digit() {
-            let (r, n) = number(rest).ok_or(CalcError::Syntax { at: pos, what: "A number is written wrong" })?;
+            let (r, n) = number(rest, pos)?;
             out.push((pos, Tok::Num(r)));
             rest = &rest[n..];
             pos += n;
@@ -498,8 +545,10 @@ fn split_word(word: &str, at: usize) -> Result<Vec<(usize, Tok)>, CalcError> {
 }
 
 /// A decimal number at the start of `s` (`12`, `1.5`, `.5`, `2e10`,
-/// `1.5E-3`), exactly, and how many bytes it took.
-fn number(s: &str) -> Option<(BigRational, usize)> {
+/// `1.5E-3`), exactly, and how many bytes it took. `at` is where `s` is in
+/// the input, for the error.
+fn number(s: &str, at: usize) -> Result<(Num, usize), CalcError> {
+    let wrong = CalcError::Syntax { at, what: "A number is written wrong" };
     let b = s.as_bytes();
     let mut i = 0;
     let mut digits = String::new();
@@ -516,11 +565,11 @@ fn number(s: &str) -> Option<(BigRational, usize)> {
         }
         i += 1;
         if digits.len() > MAX_INPUT {
-            return None;
+            return Err(CalcError::TooLong);
         }
     }
     if digits.is_empty() {
-        return None;
+        return Err(wrong);
     }
     // An exponent only when a digit follows: "2e" is 2 × e.
     let mut exp: i64 = 0;
@@ -535,21 +584,26 @@ fn number(s: &str) -> Option<(BigRational, usize)> {
             j += 1;
         }
         if j > start {
-            exp = s[start..j].parse::<i64>().ok().filter(|e| *e <= 1000)?;
+            // Past 9 digits the exponent is out of every range anyway.
+            let d = s[start..j].trim_start_matches('0');
+            exp = if d.len() > 9 { i64::MAX / 2 } else { d.parse::<i64>().unwrap_or(0) };
             if neg {
                 exp = -exp;
             }
             i = j;
         }
     }
-    let n: BigInt = digits.parse().ok()?;
+    let n: BigInt = digits.parse().map_err(|_| wrong)?;
+    if n.is_zero() {
+        return Ok((Num::int(0), i));
+    }
     let e = exp - scale;
     if e.unsigned_abs() > 1200 {
-        return None;
+        return Err(if e > 0 { CalcError::TooLarge } else { CalcError::TooSmall });
     }
     let ten = BigInt::from(10).pow(e.unsigned_abs() as u32);
     let r = if e >= 0 { BigRational::from_integer(n * ten) } else { BigRational::new(n, ten) };
-    Some((r, i))
+    Ok((checked(r)?, i))
 }
 
 struct Parser<'a> {
@@ -670,7 +724,7 @@ impl Parser<'_> {
         };
         self.i += 1;
         match t {
-            Tok::Num(r) => Ok(Num::Exact(r)),
+            Tok::Num(r) => Ok(r),
             Tok::Op('(') => {
                 let v = self.expr()?;
                 if !self.eat(')') {
@@ -742,6 +796,19 @@ pub fn show_ratio(r: &BigRational, digits: usize) -> String {
         if s.len() <= WHOLE_DIGITS {
             return format!("{sign}{s}");
         }
+        // A long whole number: its leading digits, rounded, straight from
+        // its decimal form (no big powers of ten on every keystroke).
+        let digits = digits.max(1);
+        let mut m: BigInt = s[..digits].parse().unwrap_or_default();
+        let mut e = s.len() as i64 - 1;
+        if s.as_bytes()[digits] >= b'5' {
+            m += 1;
+            if m >= ten_pow(digits as u32) {
+                m /= 10;
+                e += 1;
+            }
+        }
+        return scientific(sign, &m.to_string(), e);
     }
     // e10 = floor(log10(a)), from the digit counts and then exactly.
     let mut e = a.numer().to_string().len() as i64 - a.denom().to_string().len() as i64;
@@ -777,10 +844,17 @@ pub fn show_ratio(r: &BigRational, digits: usize) -> String {
             format!("{sign}0.{}{ds}", "0".repeat((-e - 1) as usize))
         }
     } else {
-        let (h, t) = ds.split_at(1);
-        let t = if t.is_empty() { String::new() } else { format!(".{t}") };
-        format!("{sign}{h}{t}e{e}")
+        scientific(sign, ds, e)
     }
+}
+
+/// `d.ddd…e{e}` from the significant digits `ds`, trailing zeros dropped.
+fn scientific(sign: &str, ds: &str, e: i64) -> String {
+    let ds = ds.trim_end_matches('0');
+    let ds = if ds.is_empty() { "0" } else { ds };
+    let (h, t) = ds.split_at(1);
+    let t = if t.is_empty() { String::new() } else { format!(".{t}") };
+    format!("{sign}{h}{t}e{e}")
 }
 
 #[cfg(test)]
@@ -868,7 +942,11 @@ mod tests {
         assert_eq!(eval("2^2^2^2^2^2", Angle::Degrees, &Num::int(0)), Err(CalcError::TooLarge));
         assert_eq!(eval("10^100000000000", Angle::Degrees, &Num::int(0)), Err(CalcError::TooLarge));
         assert_eq!(eval("1000!", Angle::Degrees, &Num::int(0)), Err(CalcError::TooLarge));
-        assert!(eval("1e1001", Angle::Degrees, &Num::int(0)).is_err());
+        assert_eq!(eval("1e1201", Angle::Degrees, &Num::int(0)), Err(CalcError::TooLarge));
+        assert_eq!(eval("1e99999999999", Angle::Degrees, &Num::int(0)), Err(CalcError::TooLarge));
+        assert_eq!(eval("1e-1201", Angle::Degrees, &Num::int(0)), Err(CalcError::TooSmall));
+        assert_eq!(show("0e99999"), "0");
+        assert_eq!(show("1e1200 / 1e1199"), "10");
         // A huge but float-sized power becomes a float, not an error.
         assert_eq!(show("2^2000"), "1.14813069527425e602");
         // 400! is exact and shown with significant digits.
@@ -878,6 +956,30 @@ mod tests {
         assert!(v.is_exact());
         assert_eq!(show("∛-27"), "-3");
         assert_eq!(show("cbrt 2"), "1.25992104989487");
+    }
+
+    #[test]
+    fn floats_near_their_limits() {
+        // Review M1: a large exact value made a float on its own side.
+        assert_eq!(show("ln(1e305)"), "702.288453363184");
+        assert_eq!(show("sqrt(3e302)"), "1.73205080756888e151");
+        assert_eq!(show("1e305/3 + pi"), "3.33333333333333e304");
+        assert_eq!(show("2^1010*1.5 + e"), "1.64583722063811e304");
+        // L1: past a float's top is too large, not undefined.
+        assert_eq!(show("1e1000*1e1000"), "error: Too large to work out");
+        assert_eq!(show("400!*400!"), "error: Too large to work out");
+        assert_eq!(show("sin(1e1000)"), "error: Too large to work out");
+        assert_eq!(show("200.0! + pi"), "error: Too large to work out");
+        // L2: under a float's bottom is too small, not 0.
+        assert_eq!(show("(1/3)^2048*(1/7)^2048"), "error: Too small to show (not zero, but under 1e-308)");
+        assert_eq!(show("1e-1000*1e-1000"), "error: Too small to show (not zero, but under 1e-308)");
+        assert_eq!(show("exp(-1000)"), "error: Too small to show (not zero, but under 1e-308)");
+        assert_eq!(show("0 * 1e1000 * pi"), "0");
+        // L3: a power's size is e × log2 of the base, not its bit count.
+        assert!(eval("3^2500", Angle::Degrees, &Num::int(0)).unwrap().is_exact());
+        assert_eq!(show("2^4000/3^2500"), "207417720342.07");
+        // L4: a literal past the bounds says why.
+        assert_eq!(show("1e1201"), "error: Too large to work out");
     }
 
     #[test]

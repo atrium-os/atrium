@@ -181,7 +181,7 @@ impl CalcView {
                 s.set_mode(m);
                 self.mode_tab.set(Mode::ALL.iter().position(|x| *x == m).unwrap_or(0));
             }
-            Action::Angle(an) => s.angle = an,
+            Action::Angle(an) => s.set_angle(an),
             Action::Base(b) => s.set_base(b),
             Action::Width(bits) => {
                 if let Some(w) = Word::new(bits, s.word.signed) {

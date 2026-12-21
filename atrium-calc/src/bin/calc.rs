@@ -71,8 +71,8 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--deg" => s.angle = atrium_calc::engine::Angle::Degrees,
-            "--rad" => s.angle = atrium_calc::engine::Angle::Radians,
+            "--deg" => s.set_angle(atrium_calc::engine::Angle::Degrees),
+            "--rad" => s.set_angle(atrium_calc::engine::Angle::Radians),
             "--prog" => s.set_mode(Mode::Programmer),
             "--bits" => bits = args.next().and_then(|b| b.parse().ok()).unwrap_or_else(|| usage()),
             "--unsigned" => signed = false,

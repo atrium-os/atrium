@@ -32,9 +32,13 @@ as a window (`atrium-calc`) and a command (`calc`) on one engine
   (÷100). Functions: `sin cos tan asin acos atan ln log log2 sqrt √ cbrt ∛
   abs exp`; names `pi π e ans`. `2e3` is an exponent, `2e` is 2 × e.
 - Bounds (each with a test): input ≤ 1024 bytes, nesting ≤ 64, a fraction's
-  numerator and denominator ≤ 4096 bits (past that the value becomes a float,
-  or "Too large"), a power's size checked before it is worked out,
-  factorial ≤ 400, a literal's exponent ≤ 1000.
+  numerator and denominator ≤ 4096 bits, literals included (past that the
+  value becomes a float), a power's size (e × log2 of each side) checked
+  before it is worked out, factorial ≤ 400, a literal within 1e±1200.
+- A float step never turns a range problem into a wrong answer: an exact
+  value goes to a float with each side cut to 64 bits on its own, past a
+  float's top is "Too large", and a product, quotient, power or `exp` of
+  non-zero inputs that falls under 1e-308 is "Too small", never 0.
 - Shown with 15 significant digits; whole numbers up to 40 digits in full;
   positional from 1e-6 up to 1e21, `1.5e25` outside.
 - Every refusal has words ("Can't divide by zero", "A bracket isn't
@@ -77,7 +81,7 @@ is refused whole (never worked out cut short).
 
 ## 6. Tests
 
-- Engine 6, programmer 4, session 7 unit tests (`cargo test`), including
+- Engine 7, programmer 4, session 7 unit tests (`cargo test`), including
   the bounds above.
 - `tests/window.rs` (7, headless): typing and Enter, pressing keys,
   errors, history recall and clear, scientific and programmer keys, the
@@ -92,3 +96,11 @@ is refused whole (never worked out cut short).
 - Copying an answer needs the clipboard (Tabula); left out so the app asks
   for nothing. Add the clipboard capability and a Copy button if wanted.
 - Unit conversion, and bit toggling by clicking a binary digit.
+
+## 8. Review taken in (2026-12-21)
+
+docs/reviews/2026-12-21-calculator-review.md. M1 (values from 1e301 up
+made NaN in float steps): each side scaled on its own. L1 overflow says Too
+large; L2 underflow says Too small; L3 power size by log2; L4 literal out of
+range says why; L5 literals pass the size check; L6 the preview is worked
+out once per change, not per frame. Tests: `floats_near_their_limits`.
