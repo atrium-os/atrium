@@ -11,7 +11,8 @@ use std::time::SystemTime;
 /// The registry as of its last change.
 pub struct RegistryCache {
     path: String,
-    seen: Option<(SystemTime, u64)>,
+    /// The file as last read: (device, inode, size, modified, changed).
+    seen: Option<(u64, u64, u64, SystemTime, i64, i64)>,
     registry: portcullis_peer::AppRegistry,
 }
 
@@ -23,7 +24,8 @@ impl RegistryCache {
     /// The registry, read again if the file changed. An unreadable file
     /// names no one.
     pub fn get(&mut self) -> &portcullis_peer::AppRegistry {
-        let now = std::fs::metadata(&self.path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        use std::os::unix::fs::MetadataExt;
+        let now = std::fs::metadata(&self.path).ok().and_then(|m| Some((m.dev(), m.ino(), m.len(), m.modified().ok()?, m.ctime(), m.ctime_nsec())));
         if now.is_none() || now != self.seen {
             self.registry = match now {
                 Some(_) => portcullis_peer::AppRegistry::load(&self.path).unwrap_or_default(),

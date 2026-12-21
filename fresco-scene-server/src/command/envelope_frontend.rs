@@ -902,6 +902,7 @@ impl EnvelopeFrontend {
             control::OP_WINDOW_FOCUS_PARENT  => self.handle_window_focus_parent(msg),
             control::OP_WINDOW_FOCUS_EMBED   => self.handle_window_focus_embed(msg),
             control::OP_WINDOW_GUARD         => self.handle_window_guard(msg),
+            control::OP_WINDOW_CAPTURE_EXCLUDE => self.handle_window_capture_exclude(msg),
             control::OP_WINDOW_PRESENT       => self.handle_window_present(msg),
             control::OP_WINDOW_PRESENT_DAMAGE => self.handle_window_present_damage(msg),
             control::OP_POPUP_CREATE         => self.handle_popup_create(msg),
@@ -2192,6 +2193,23 @@ impl EnvelopeFrontend {
         if let Some(min) = p.hints.min_size {
             comp.set_min_size(win_id, min);
         }
+        Ok(Vec::new())
+    }
+
+    /// `OP_WINDOW_CAPTURE_EXCLUDE`: the owner keeps its window out of every
+    /// capture, for good (screenshot.md §3.3).
+    fn handle_window_capture_exclude(&mut self, msg: &Message)
+        -> Result<Vec<Outbound>, DispatchError>
+    {
+        let p: fresco_protocol::WindowCaptureExcludePayload = decode(&msg.payload)
+            .map_err(|_| DispatchError::BadPayload)?;
+        let win_id = u16::try_from(p.window_id).map_err(|_| DispatchError::UnknownWindow)?;
+        let mut comp = self.compositor.lock().unwrap();
+        let win = comp.windows.get_mut(&win_id).ok_or(DispatchError::UnknownWindow)?;
+        if win.owner != self.current_client as u32 {
+            return Err(DispatchError::NotOwner);
+        }
+        win.capture_excluded = true;
         Ok(Vec::new())
     }
 

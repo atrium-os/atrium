@@ -187,6 +187,13 @@ pub mod control {
     /// `credential::STILL_NS` up to the press. Only the window's owner;
     /// `rect: None` drops the guard.
     pub const OP_WINDOW_GUARD:          u16 = 0x050d;
+    /// The caller's window is kept out of every screen capture
+    /// (screenshot.md §3.3): `WindowCaptureExcludePayload`, no reply. Only
+    /// the window's owner, and one way: it can't be taken back. It never
+    /// hides the window from the screen or the person's own viewer. A new
+    /// op rather than a `WindowHints` field, so apps built before it still
+    /// decode.
+    pub const OP_WINDOW_CAPTURE_EXCLUDE: u16 = 0x050e;
 
     /// Deadline-lane sponsorship request (scheduler federation §1.1,
     /// Laminar phase J): the client asks frescod — the vblank deadline
@@ -240,6 +247,10 @@ pub mod control {
     /// auto-detect eligibility (`docs/spec/game-mode.md` §2.3); never keys on
     /// `OP_WM_SET_RENDERING`.
     pub const OP_WM_GAME_ACTIVITY:      u16 = 0x052e;
+    /// A picture of what is on screen (screenshot.md §3.1), from forum-wm
+    /// alone: `WmCapturePayload` → `WmCaptureReply`, with the picture as a
+    /// sealed memfd of BGRA rows when `ok`.
+    pub const OP_WM_CAPTURE:            u16 = 0x052f;
 
     // Async events (server → client). Sent with envelope flag
     // ASYNC_EVENT (aqueduct::envelope::flags::ASYNC_EVENT).
@@ -748,6 +759,39 @@ pub struct WmWindowActivity {
     pub f6_active: bool,
     pub slot_fps: u32,
     pub high_cadence: bool,
+}
+
+/// `OP_WINDOW_CAPTURE_EXCLUDE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowCaptureExcludePayload {
+    pub window_id: u32,
+}
+
+/// What `OP_WM_CAPTURE` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WmCaptureWhat {
+    Screen,
+    /// One surface, with what is above it greyed.
+    Surface(u32),
+    /// `[x, y, w, h]` in screen pixels.
+    Rect([i32; 4]),
+}
+
+/// `OP_WM_CAPTURE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WmCapturePayload {
+    pub what: WmCaptureWhat,
+}
+
+/// Reply to `OP_WM_CAPTURE`. With `ok`, one fd: a sealed memfd of
+/// `height` rows of `width * 4` bytes, BGRA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WmCaptureReply {
+    pub ok: bool,
+    pub width: u32,
+    pub height: u32,
+    /// Why not, when not `ok`.
+    pub reason: String,
 }
 
 /// Reply to `OP_WM_GAME_ACTIVITY`.

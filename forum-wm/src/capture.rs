@@ -51,8 +51,11 @@ pub struct Caller {
     pub persona: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PerInstance {
+    /// Who the uid named when this was recorded: a uid given to another
+    /// app or persona later starts afresh.
+    caller: Caller,
     open: bool,
     cancels: u32,
 }
@@ -68,7 +71,11 @@ impl Asks {
     /// asks.
     pub fn begin(&mut self, caller: Option<&Caller>) -> Result<(), Refusal> {
         let c = caller.ok_or(Refusal::Unknown)?;
-        let a = self.instances.entry(c.uid).or_default();
+        let fresh = || PerInstance { caller: c.clone(), open: false, cancels: 0 };
+        let a = self.instances.entry(c.uid).or_insert_with(fresh);
+        if a.caller != *c {
+            *a = fresh();
+        }
         if a.cancels >= QUIET_AFTER {
             return Err(Refusal::Quiet);
         }
@@ -149,6 +156,21 @@ mod tests {
         }
         assert!(a.is_quiet(work.uid));
         assert!(!a.is_quiet(home.uid), "pausing Work doesn't pause Personal");
+    }
+
+    #[test]
+    fn a_reused_uid_starts_afresh() {
+        let mut a = Asks::default();
+        let old = caller(50040, None);
+        for _ in 0..QUIET_AFTER {
+            a.begin(Some(&old)).unwrap();
+            a.end(old.uid, Outcome::Cancelled);
+        }
+        assert_eq!(a.begin(Some(&old)), Err(Refusal::Quiet));
+        let new = Caller { uid: 50040, app_id: "org.example.other".into(), persona: None };
+        assert_eq!(a.begin(Some(&new)), Ok(()), "another app on the same uid isn't paused");
+        let moved = Caller { persona: Some("work".into()), ..new.clone() };
+        assert_eq!(a.begin(Some(&moved)), Ok(()), "nor is it busy with the other's ask");
     }
 
     #[test]

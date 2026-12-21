@@ -1,0 +1,364 @@
+//! A picture of the screen for forum-wm (screenshot.md §3.1): the region
+//! to take, the copy with what must never be in a picture painted over, and
+//! the sealed memfd it is handed in. frescod takes the pixels from the frame
+//! it just put on screen, so the picture is what was shown, not a separate
+//! render.
+//!
+//! What is never in a picture: a surface marked capture-excluded is a flat
+//! grey box, and a protected video layer is black. Painting happens on the
+//! copy after the frame is read, over each such surface's whole screen
+//! rect, so a window on top of an excluded one is greyed where they overlap
+//! too: it fails closed.
+
+use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+/// The most pixels in one picture (128 MiB of BGRA).
+pub const MAX_PIXELS: u64 = 1 << 25;
+/// Most pictures in any one second.
+pub const PER_SECOND: usize = 4;
+/// The grey an excluded surface is painted (BGRA).
+pub const HIDDEN: [u8; 4] = [0x6b, 0x6b, 0x6b, 0xff];
+/// Protected video (BGRA).
+pub const BLACK: [u8; 4] = [0, 0, 0, 0xff];
+
+/// What to take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum What {
+    Screen,
+    /// One surface's screen rect, with every surface above it greyed.
+    Surface(u32),
+    /// `[x, y, w, h]` in screen pixels.
+    Rect([i32; 4]),
+}
+
+/// Why no picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    UnknownSurface,
+    Empty,
+    TooLarge,
+    TooOften,
+    Busy,
+    /// The frame couldn't be read or handed over.
+    Failed(String),
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::UnknownSurface => write!(f, "no such surface on screen"),
+            Refused::Empty => write!(f, "the region is empty"),
+            Refused::TooLarge => write!(f, "more than {MAX_PIXELS} pixels"),
+            Refused::TooOften => write!(f, "more than {PER_SECOND} pictures a second"),
+            Refused::Busy => write!(f, "a picture is already being taken"),
+            Refused::Failed(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// One surface as it was put on screen, bottom to top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layer {
+    pub id: u32,
+    /// x0, y0, x1, y1 (exclusive end), screen pixels.
+    pub rect: [i32; 4],
+    pub excluded: bool,
+}
+
+/// The frame just shown: BGRA rows.
+pub struct Frame<'a> {
+    pub px: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    /// Bytes per row, at least `width * 4`.
+    pub stride: usize,
+}
+
+/// A picture, BGRA rows `width * 4` bytes apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub px: Vec<u8>,
+}
+
+fn clip(r: [i32; 4], w: u32, h: u32) -> [i32; 4] {
+    let (w, h) = (i32::try_from(w).unwrap_or(i32::MAX), i32::try_from(h).unwrap_or(i32::MAX));
+    [r[0].clamp(0, w), r[1].clamp(0, h), r[2].clamp(0, w), r[3].clamp(0, h)]
+}
+
+/// The rect to take (x0, y0, x1, y1), on the screen and within bounds.
+pub fn region(what: What, width: u32, height: u32, layers: &[Layer]) -> Result<[i32; 4], Refused> {
+    let r = match what {
+        What::Screen => [0, 0, i32::try_from(width).unwrap_or(i32::MAX), i32::try_from(height).unwrap_or(i32::MAX)],
+        What::Surface(id) => layers.iter().find(|l| l.id == id).ok_or(Refused::UnknownSurface)?.rect,
+        What::Rect([x, y, w, h]) => {
+            if w <= 0 || h <= 0 {
+                return Err(Refused::Empty);
+            }
+            [x, y, x.saturating_add(w), y.saturating_add(h)]
+        }
+    };
+    let r = clip(r, width, height);
+    if r[2] <= r[0] || r[3] <= r[1] {
+        return Err(Refused::Empty);
+    }
+    let px = u64::from((r[2] - r[0]).unsigned_abs()) * u64::from((r[3] - r[1]).unsigned_abs());
+    if px > MAX_PIXELS {
+        return Err(Refused::TooLarge);
+    }
+    Ok(r)
+}
+
+/// Whether surface `id` is kept out of pictures: it, or a window it hangs
+/// from (a pop-up's parent, a slot's parent), was marked so. `of` gives a
+/// surface's own mark and its parent. The walk is bounded, so a cycle can't
+/// hang it; past the bound the answer is yes.
+pub fn excluded(id: u32, of: &dyn Fn(u32) -> Option<(bool, Option<u32>)>) -> bool {
+    let mut at = id;
+    for _ in 0..16 {
+        match of(at) {
+            Some((true, _)) => return true,
+            Some((false, Some(parent))) => at = parent,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The surfaces as last put on screen, bottom to top, each with whether it
+/// is kept out of pictures.
+pub fn layers(comp: &crate::window::Compositor) -> Vec<Layer> {
+    let of = |id: u32| -> Option<(bool, Option<u32>)> {
+        let w = comp.windows.get(&u16::try_from(id).ok()?)?;
+        let parent = w.popup.map(|p| p.parent).or(w.slot.map(|s| s.parent));
+        Some((w.capture_excluded, parent.map(u32::from)))
+    };
+    comp.shown.iter().flatten().map(|l| Layer { id: u32::from(l.id), rect: l.rect, excluded: excluded(u32::from(l.id), &of) }).collect()
+}
+
+/// `region` of `frame`, with excluded surfaces grey and `protected` rects
+/// black; for a surface picture, every surface above it is grey too.
+pub fn cut(frame: &Frame<'_>, what: What, layers: &[Layer], protected: &[[i32; 4]]) -> Result<Picture, Refused> {
+    if frame.stride < frame.width as usize * 4 || frame.px.len() < frame.stride * frame.height as usize {
+        return Err(Refused::Failed("the frame is smaller than it says".into()));
+    }
+    let r = region(what, frame.width, frame.height, layers)?;
+    let (w, h) = ((r[2] - r[0]) as usize, (r[3] - r[1]) as usize);
+    let mut px = Vec::with_capacity(w * h * 4);
+    for y in r[1] as usize..r[3] as usize {
+        let row = y * frame.stride + r[0] as usize * 4;
+        px.extend_from_slice(&frame.px[row..row + w * 4]);
+    }
+    let mut pic = Picture { width: w as u32, height: h as u32, px };
+    let above = match what {
+        What::Surface(id) => layers.iter().position(|l| l.id == id).map(|i| i + 1),
+        _ => None,
+    };
+    for (i, l) in layers.iter().enumerate() {
+        if l.excluded || above.is_some_and(|a| i >= a) {
+            paint(&mut pic, r, l.rect, HIDDEN);
+        }
+    }
+    for p in protected {
+        paint(&mut pic, r, *p, BLACK);
+    }
+    Ok(pic)
+}
+
+/// Fill the part of screen rect `s` that falls in the picture (which is
+/// screen rect `r`).
+fn paint(pic: &mut Picture, r: [i32; 4], s: [i32; 4], c: [u8; 4]) {
+    let x0 = s[0].max(r[0]) - r[0];
+    let y0 = s[1].max(r[1]) - r[1];
+    let x1 = s[2].min(r[2]) - r[0];
+    let y1 = s[3].min(r[3]) - r[1];
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let w = pic.width as usize;
+    for y in y0 as usize..y1 as usize {
+        for x in x0 as usize..x1 as usize {
+            let at = (y * w + x) * 4;
+            pic.px[at..at + 4].copy_from_slice(&c);
+        }
+    }
+}
+
+/// `bytes` in a new memfd that no one can change, grow or shrink, nor
+/// unseal: what forum-wm hands on is what frescod took.
+pub fn sealed_memfd(bytes: &[u8]) -> io::Result<OwnedFd> {
+    use std::io::Write;
+    // SAFETY: the name is a NUL-terminated C string literal; memfd_create
+    // reads only it and returns a new descriptor or -1.
+    let fd = unsafe { libc::memfd_create(c"fresco-capture".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just returned by memfd_create and is owned by no one else.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut f = std::fs::File::from(owned);
+    f.write_all(bytes)?;
+    let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE | libc::F_SEAL_SEAL;
+    use std::os::fd::AsRawFd;
+    // SAFETY: `f` holds a live descriptor; F_ADD_SEALS takes an int argument.
+    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(OwnedFd::from(f))
+}
+
+/// Pictures in the last second, and whether one is being taken.
+#[derive(Debug, Default)]
+pub struct Gate {
+    taken: std::collections::VecDeque<Instant>,
+    busy: bool,
+}
+
+impl Gate {
+    /// May a picture start `now`? If so, it is counted and in flight until
+    /// [`Gate::done`].
+    pub fn start(&mut self, now: Instant) -> Result<(), Refused> {
+        if self.busy {
+            return Err(Refused::Busy);
+        }
+        while self.taken.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(1)) {
+            self.taken.pop_front();
+        }
+        if self.taken.len() >= PER_SECOND {
+            return Err(Refused::TooOften);
+        }
+        self.taken.push_back(now);
+        self.busy = true;
+        Ok(())
+    }
+
+    pub fn done(&mut self) {
+        self.busy = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 8x4 frame where each pixel's blue byte is its x and green its y.
+    fn frame() -> Vec<u8> {
+        let mut px = Vec::new();
+        for y in 0..4u8 {
+            for x in 0..8u8 {
+                px.extend_from_slice(&[x, y, 9, 255]);
+            }
+        }
+        px
+    }
+
+    fn at(p: &Picture, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * p.width + x) * 4) as usize;
+        p.px[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn the_screen_is_the_frame_and_excluded_surfaces_are_grey() {
+        let px = frame();
+        let f = Frame { px: &px, width: 8, height: 4, stride: 32 };
+        let layers = [
+            Layer { id: 1, rect: [0, 0, 8, 4], excluded: false },
+            Layer { id: 2, rect: [6, 2, 20, 20], excluded: true },
+        ];
+        let p = cut(&f, What::Screen, &layers, &[[0, 0, 1, 1]]).unwrap();
+        assert_eq!((p.width, p.height), (8, 4));
+        assert_eq!(at(&p, 3, 1), [3, 1, 9, 255], "an ordinary pixel is as shown");
+        assert_eq!(at(&p, 6, 2), HIDDEN, "an excluded surface is grey");
+        assert_eq!(at(&p, 7, 3), HIDDEN);
+        assert_eq!(at(&p, 5, 3), [5, 3, 9, 255]);
+        assert_eq!(at(&p, 0, 0), BLACK, "protected video is black");
+    }
+
+    #[test]
+    fn a_surface_picture_greys_what_is_above_it() {
+        let px = frame();
+        let f = Frame { px: &px, width: 8, height: 4, stride: 32 };
+        let layers = [
+            Layer { id: 1, rect: [0, 0, 8, 4], excluded: false },
+            Layer { id: 2, rect: [2, 0, 6, 4], excluded: false },
+            Layer { id: 3, rect: [5, 0, 8, 2], excluded: false },
+        ];
+        let p = cut(&f, What::Surface(2), &layers, &[]).unwrap();
+        assert_eq!((p.width, p.height), (4, 4), "only the surface's rect");
+        assert_eq!(at(&p, 0, 0), [2, 0, 9, 255], "offsets are the surface's");
+        assert_eq!(at(&p, 3, 0), HIDDEN, "the window above it is not in its picture");
+        assert_eq!(at(&p, 3, 3), [5, 3, 9, 255]);
+        assert_eq!(cut(&f, What::Surface(9), &layers, &[]), Err(Refused::UnknownSurface));
+    }
+
+    #[test]
+    fn rects_are_clipped_and_bounded() {
+        assert_eq!(region(What::Rect([-5, -5, 10, 10]), 8, 4, &[]), Ok([0, 0, 5, 4]));
+        assert_eq!(region(What::Rect([9, 0, 4, 4]), 8, 4, &[]), Err(Refused::Empty));
+        assert_eq!(region(What::Rect([0, 0, 0, 4]), 8, 4, &[]), Err(Refused::Empty));
+        assert_eq!(region(What::Rect([i32::MAX, 0, i32::MAX, 4]), 8, 4, &[]), Err(Refused::Empty));
+        assert_eq!(region(What::Screen, 1 << 13, 1 << 12, &[]), Ok([0, 0, 1 << 13, 1 << 12]), "2^25 pixels is allowed");
+        assert_eq!(region(What::Screen, (1 << 13) + 1, 1 << 12, &[]), Err(Refused::TooLarge));
+    }
+
+    #[test]
+    fn a_short_frame_is_refused_not_read_past() {
+        let px = vec![0u8; 31];
+        let f = Frame { px: &px, width: 8, height: 1, stride: 32 };
+        assert!(matches!(cut(&f, What::Screen, &[], &[]), Err(Refused::Failed(_))));
+        let f = Frame { px: &px, width: 8, height: 1, stride: 16 };
+        assert!(matches!(cut(&f, What::Screen, &[], &[]), Err(Refused::Failed(_))));
+    }
+
+    #[test]
+    fn the_memfd_is_sealed() {
+        use std::io::{Read, Seek, Write};
+        let fd = sealed_memfd(b"picture").unwrap();
+        let mut f = std::fs::File::from(fd);
+        let mut s = String::new();
+        f.seek(std::io::SeekFrom::Start(0)).unwrap();
+        f.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "picture");
+        assert!(f.write_all(b"x").is_err(), "it can't be written");
+        assert!(f.set_len(1).is_err(), "it can't shrink");
+        assert!(f.set_len(100).is_err(), "it can't grow");
+    }
+
+    #[test]
+    fn exclusion_follows_the_window_a_surface_hangs_from() {
+        // 1 excluded; 2 a pop-up of 1; 3 a slot child of 2; 4 on its own;
+        // 5 and 6 each other's parent.
+        let of = |id: u32| match id {
+            1 => Some((true, None)),
+            2 => Some((false, Some(1))),
+            3 => Some((false, Some(2))),
+            4 => Some((false, None)),
+            5 => Some((false, Some(6))),
+            6 => Some((false, Some(5))),
+            _ => None,
+        };
+        assert!(excluded(1, &of));
+        assert!(excluded(2, &of), "a pop-up of an excluded window");
+        assert!(excluded(3, &of), "and what hangs from that");
+        assert!(!excluded(4, &of));
+        assert!(excluded(5, &of), "a cycle fails closed");
+    }
+
+    #[test]
+    fn four_a_second_and_one_at_a_time() {
+        let mut g = Gate::default();
+        let t = Instant::now();
+        g.start(t).unwrap();
+        assert_eq!(g.start(t), Err(Refused::Busy));
+        g.done();
+        for _ in 1..PER_SECOND {
+            g.start(t).unwrap();
+            g.done();
+        }
+        assert_eq!(g.start(t + Duration::from_millis(500)), Err(Refused::TooOften));
+        assert!(g.start(t + Duration::from_secs(1)).is_ok());
+    }
+}

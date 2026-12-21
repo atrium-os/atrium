@@ -503,6 +503,9 @@ pub struct Window {
     /// (`SlotBind::keep_shown`, picture-in-picture): it goes when that
     /// window does.
     pub kept_by: Option<WindowId>,
+    /// Kept out of every screen capture (`OP_WINDOW_CAPTURE_EXCLUDE`,
+    /// screenshot.md §3.3): grey in a picture. One way: set, never cleared.
+    pub capture_excluded: bool,
     /// Names the window to limend (limen.md §5); zero where none is minted.
     pub embed_token: [u8; 16],
     /// Limen retirement stream and the last routed input for this binding.
@@ -575,6 +578,7 @@ impl Window {
             hidden: false,
             embed_pending: false,
             kept_by: None,
+            capture_excluded: false,
             embed_token: [0; 16],
             island_stop: None,
             min_size: (0, 0),
@@ -602,6 +606,7 @@ impl Window {
             hidden: false,
             embed_pending: false,
             kept_by: None,
+            capture_excluded: false,
             embed_token: [0; 16],
             island_stop: None,
             min_size: (0, 0),
