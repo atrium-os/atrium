@@ -634,6 +634,7 @@ impl World {
         };
         if cores {
             w.cored = Some(Box::new(Cored {
+                serve_first: false,
                 joined: J::new(w.model.clone(), JoinRules::SPEC),
                 hw: Hw::default(),
                 seen: CoreSeen::default(),
@@ -2510,6 +2511,12 @@ struct CoreSeen {
 }
 
 struct Cored {
+    /// Whether a core answers every record that waits for it before
+    /// each thing it does under the lock, as the kernel's lock will
+    /// make it (hardware layer design §6). Off, a core may also call
+    /// first and answer later, which the model allows and the real
+    /// kernel will not do.
+    serve_first: bool,
     joined: J,
     hw: Hw,
     seen: CoreSeen,
@@ -2894,6 +2901,7 @@ impl World {
         if self.cored().joined.is_waiting(core) {
             return None;
         }
+        self.serve_before(core);
         let (call, kernel_side, note) = self.prepare(op)?;
         let kernel_before = self.kernel.clone();
         let registers_before = self.cored().joined.registers(core);
@@ -3535,7 +3543,15 @@ impl World {
 
     /// The scheduler of a core picks the thread named by the
     /// capability in the slot. Whether the core runs it now.
+    /// In a world whose cores answer first: this core does, now.
+    fn serve_before(&mut self, core: usize) {
+        if self.cored().serve_first {
+            self.serve(core);
+        }
+    }
+
     fn dispatch(&mut self, core: usize, thread: SlotRef) -> bool {
+        self.serve_before(core);
         let named = self.model.cap(thread).ok().flatten();
         let header = named
             .filter(|c| c.kind == Kind::Thread)
@@ -3559,6 +3575,7 @@ impl World {
 
     /// A core stops running its thread of its own accord.
     fn yield_core(&mut self, core: usize) -> bool {
+        self.serve_before(core);
         let cored = self.cored.as_deref_mut().unwrap();
         let m = match cored.joined.step(JoinStep::Yield { core }) {
             Ok(JoinOutcome::Stepped) => true,
@@ -3575,6 +3592,7 @@ impl World {
 
     /// A core saves the registers it has loaded.
     fn save_registers(&mut self, core: usize) -> bool {
+        self.serve_before(core);
         let cored = self.cored.as_deref_mut().unwrap();
         let m = match cored.joined.step(JoinStep::SaveFpu { core }) {
             Ok(JoinOutcome::Stepped) => true,
@@ -7775,6 +7793,20 @@ fn run_world() -> (Box<World>, ObjId, ObjId, ObjId, ObjId) {
 /// it has loaded and the threads each record names are the model's.
 #[test]
 fn three_cores_run_threads_alike_in_both() {
+    threads_on_cores(false);
+}
+
+/// The same with cores that answer every record that waits for them
+/// before each thing they do, which is how the kernel's lock will have
+/// it (hardware layer design §6: a core serves each time it takes the
+/// lock). Then a core never enters a call with a thread that another
+/// core's call has stopped: it stopped running it when it answered.
+#[test]
+fn three_cores_that_answer_first_run_threads_alike_in_both() {
+    threads_on_cores(true);
+}
+
+fn threads_on_cores(serve_first: bool) {
     const PER_WORLD: u64 = 400;
     let worlds = steps() / 8 / PER_WORLD;
     let mut total = CoreSeen::default();
@@ -7788,6 +7820,7 @@ fn three_cores_run_threads_alike_in_both() {
             eprintln!("world {seed}");
         }
         let mut w = run_world().0;
+        w.cored.as_deref_mut().unwrap().serve_first = serve_first;
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
                 break;
@@ -7813,7 +7846,8 @@ fn three_cores_run_threads_alike_in_both() {
     eprintln!("{total:?} saved {saved} dropped {dropped}");
     if only.is_none() {
         assert!(total.dispatched > worlds && total.yielded > 0 && total.registers_saved > 0);
-        assert!(total.stopped_at_entry > 0 && total.stopped_by_record > 0);
+        assert!(total.stopped_by_record > 0);
+        assert_eq!(total.stopped_at_entry == 0, serve_first);
         assert!(total.threads_named > 0 && total.threads_held_dead > 0);
         assert!(saved > 0 && dropped > 0 && total.loaded > 0);
     }

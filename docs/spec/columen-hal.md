@@ -255,7 +255,13 @@ x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND
   the lock is fair, and the core serves as soon as it has it. The interrupt sent by
   `Hardware::interrupt` is only for cores in user mode or idle. This is a narrowing of
   what the model allows (the model lets a core make a call before it serves), so no
-  model change is needed; the lockstep run gets a mode that serves before every call.
+  model change is needed. **Built (H0):** the lockstep run has a mode in which a core
+  answers before every call, dispatch, yield and saving of registers
+  (`three_cores_that_answer_first_run_threads_alike_in_both`). In it no core ever
+  enters a call with a thread another core's call has stopped, in any world
+  (asserted): the core stopped running it when it answered. So with this lock
+  `Ran::Stopped` is not expected to happen at all; the entry check stays as the
+  defence it is, and the rule of §5 for it stays.
 - **The interrupt for serving** is one fixed vector. Its handler takes the lock (which
   serves) and returns. A core that idles has interrupts on at exactly one instruction
   (`sti; hlt`).
@@ -349,7 +355,7 @@ it.
 
 | step | what | checked by |
 |---|---|---|
-| H0 | model and core changes this design needs: the kernel's half of a top table (**built**, §4 step 3); device memory as a list (**built**, §9); `SetTrapPage`; a serve-first mode in lockstep | the gate as it is |
+| H0 | model and core changes this design needs: the kernel's half of a top table (**built**, §4 step 3); device memory as a list (**built**, §9); a serve-first mode in lockstep (**built**, §6); `SetTrapPage` (model first, not started) | the gate as it is |
 | H1 | `columen-hal`: ACPI parsing (MADT, IVRS, MCFG), memory map to regions, register constants, device table entry and command encoders, `Hardware` and `Mem` over a mock `Cpu` | host tests, fuzzing of the parsers, planted faults |
 | H2 | `columen-arch-x86_64` primitives, `columen-boot`, the kernel binary: boots on one core to a line on the serial port | QEMU in a cloud session as a first check; Vaahana on the Ubuntu box |
 | H3 | the trap path and the root task: a test cell makes every kind of call and reports over serial | the same |

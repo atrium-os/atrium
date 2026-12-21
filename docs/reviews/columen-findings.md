@@ -2577,3 +2577,10 @@ one range. Unit tests `boot_takes_device_memory_only_as_whole_regions_that_are_a
 (`/tmp/k1m/rund.py`): 6, 5 found; the sixth (the check that a root slot is
 empty before a boot capability goes in) cannot be reached while the indexes
 differ, and stays as a guard.
+
+**Cores that answer first (H0, third part).** The lockstep harness can make
+every core answer the records that wait for it before each call, dispatch,
+yield and saving of registers, which is what taking the kernel's lock will do
+(design §6). Test `three_cores_that_answer_first_run_threads_alike_in_both`;
+it asserts that no call is then ever stopped at entry, and the older run
+asserts that some are.
