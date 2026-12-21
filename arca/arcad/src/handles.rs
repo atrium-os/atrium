@@ -68,6 +68,11 @@ impl Handles {
         self.map.remove(h);
     }
 
+    /// Drop every handle to stored item `id` (it was deleted or moved).
+    pub fn drop_item(&mut self, id: &ItemId) {
+        self.map.retain(|_, e| !matches!(e.source, Source::Item(i) if i == *id));
+    }
+
     /// Redeem once, for exactly the recipient it was issued for. Anything
     /// else (unknown, expired, another recipient or user) is `None`, and a
     /// mismatch also burns the handle: a handle shown to the wrong party is

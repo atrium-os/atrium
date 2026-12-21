@@ -127,6 +127,7 @@ dependencies = [
  "libc",
  "p256",
  "portcullis-peer",
+ "portcullis-policy",
  "psl",
  "sha2",
  "sigillum-proto",

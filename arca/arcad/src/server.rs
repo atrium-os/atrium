@@ -443,6 +443,9 @@ impl State {
     /// `NEEDS_VERIFICATION`: the user, and the item's description for the
     /// sheet. Only an app's own verify-each-use item, by the ops that use one.
     pub fn verify_prompt(&self, who: &Label, op: u16, body: &[u8]) -> Option<(String, String)> {
+        if let Label::Passwords { user, .. } = who {
+            return self.passwords_prompt(user, op, body).map(|d| (user.clone(), d));
+        }
         if let Label::Courier(c) = who {
             let Recipient::Endpoint { host, .. } = &c.endpoint else { return None };
             let store = self.stores.get(&c.user)?;
@@ -578,6 +581,10 @@ impl State {
             Label::Vestibulum if (0xE0..=0xE6).contains(&op) => reply(status::DENIED),
             Label::Vestibulum => self.vestibulum_op(op, body),
             Label::TrustedUi => self.ui_op(op, body, &mut item),
+            Label::Passwords { user, persona } if (crate::proto::pw_op::FIRST..=crate::proto::pw_op::LAST).contains(&op) => {
+                self.passwords_op(user, persona.as_deref(), op, body, &mut item)
+            }
+            Label::Passwords { .. } => reply(status::DENIED),
             Label::Courier(c) => self.courier_op(c, op, body, &mut item),
             Label::Service(name) if name == crate::passkey::SIGILLUM && (0x90..=0x92).contains(&op) => {
                 self.passkey_op(op, body, &mut item)
@@ -622,6 +629,7 @@ impl State {
             },
             Label::Vestibulum => "vestibulum".into(),
             Label::TrustedUi => "ui".into(),
+            Label::Passwords { user, persona } => format!("passwords:{}@{user}", persona.as_deref().unwrap_or("personal")),
             Label::Service(n) => format!("service:{n}"),
             Label::Courier(c) => match &c.endpoint {
                 Recipient::Endpoint { scheme, host, port, .. } if scheme.is_mail() => format!("courier:{}://{host}:{port}/{}@{}", scheme.name(), c.persona, c.user),
@@ -2696,6 +2704,12 @@ impl State {
                         }
                         tri!(s.unlock(&a));
                     }
+                }
+                // Recently deleted sign-ins past their 30 days go at login,
+                // whether or not Passwords is opened. A failure here doesn't
+                // fail the login; the next Passwords call tries again.
+                if let Err(e) = self.purge_deleted(&user) {
+                    eprintln!("arcad: purging Recently deleted for {user}: {e:?}");
                 }
                 ok(Vec::new())
             }
@@ -5052,3 +5066,5 @@ fn zeroize_array(b: &mut [u8; 32]) {
 #[cfg(all(feature = "legacy-smime-integration", any(target_os = "freebsd", all(test, feature = "host-openssl-tests"))))]
 pub use smime::integration;
 mod smime;
+mod passwords;
+pub use passwords::{parse_recipient, recipient_text};

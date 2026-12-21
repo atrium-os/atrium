@@ -50,6 +50,7 @@ dependencies = [
  "p256",
  "portcullis-ipc",
  "portcullis-peer",
+ "portcullis-policy",
  "psl",
  "rustls",
  "serde",

@@ -322,6 +322,57 @@ pub mod sigillum_op {
     pub const P_LIST: u16 = 0x92;
 }
 
+/// Passwords' ops (0x100..0x10F, passwords.md §3): only
+/// [`crate::label::Label::Passwords`], for the person and persona of its
+/// connection. A sign-in is a `Kind::Password` item for an `https` site (in
+/// the web persona) or an app (in the main persona); the Atrium persona
+/// Personal holds them all until sign-ins are kept per persona (another
+/// persona is answered `UNSUPPORTED`). Show, a site change, Delete, Put
+/// Back and passkey Delete each answer `NEEDS_VERIFICATION` first: Sigillum's
+/// sheet, with words arcad writes naming the item, is the person's yes for
+/// that one request.
+///
+/// A recipient on the wire is text: `https://host[:port]` or
+/// `app:<publisher hex>/<app id>`.
+pub mod pw_op {
+    /// (empty) → `u32 n | u8 truncated | n × (id[16] | str recipient | str
+    /// account | u64 created | u64 updated | u8 flags)`; flags
+    /// [`REUSED`] and [`VERIFY_EACH_USE`].
+    pub const PW_LIST: u16 = 0x100;
+    /// `id[16]` → the value, after the sheet.
+    pub const PW_REVEAL: u16 = 0x101;
+    /// `u8 new | [id[16] if not new] | str recipient | str account | u8 value
+    /// (0 keep, 1 given, 2 generate) | [bytes value if given]` → `id[16]`.
+    /// Moving an existing item to another recipient needs the sheet.
+    pub const PW_SET: u16 = 0x102;
+    /// `id[16]` → nothing, after the sheet: the item goes to Recently
+    /// deleted, and every handle to it is dropped.
+    pub const PW_DELETE: u16 = 0x103;
+    /// (empty) → passkeys: `u32 n | n × (id[16] | str rp_id | str account |
+    /// u64 created)`, metadata only.
+    pub const PW_PASSKEYS: u16 = 0x104;
+    /// `id[16]` → nothing, after the sheet.
+    pub const PW_DELETE_PASSKEY: u16 = 0x105;
+    /// (empty) → Recently deleted, as [`PW_LIST`]; `updated` is when it was
+    /// deleted.
+    pub const PW_DELETED: u16 = 0x106;
+    /// `id[16]` → nothing, after the sheet: back with its site or app.
+    pub const PW_RESTORE: u16 = 0x107;
+    pub const FIRST: u16 = 0x100;
+    pub const LAST: u16 = 0x10F;
+    pub const REUSED: u8 = 1;
+    pub const VERIFY_EACH_USE: u8 = 2;
+    /// The most items one list carries.
+    pub const MAX_LIST: usize = 4096;
+    /// How long Recently deleted keeps an item, seconds.
+    pub const KEEP_DELETED: u64 = 30 * 86_400;
+    /// The service recipient Recently deleted items are moved to; no
+    /// service may be configured under this name.
+    pub const DELETED: &str = "arca-deleted";
+    /// The longest password Passwords sets.
+    pub const MAX_VALUE: usize = 1024;
+}
+
 /// Network shares' ops (0xA0..), network-shares.md §5. A share is
 /// `crate::share::read_share`'s wire. Items for a share live in the user's
 /// main persona with the share as recipient, class while-unlocked (a lock

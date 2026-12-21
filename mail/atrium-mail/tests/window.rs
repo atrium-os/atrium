@@ -1092,7 +1092,7 @@ fn provisioned_work_certificate_opens_oaep_mail_after_unlock() {
     let resolver = Resolver {
         registry, vestibulum_uid: None, ui_uid: None, allow_unsigned: false,
         courier_registry: None, web_broker: None, share_registry: None,
-        file_manager: None, services: vec![],
+        file_manager: None, services: vec![], passwords: None,
     };
     let socket = dir.path().join("arca.sock");
     let listener = UnixListener::bind(&socket).unwrap();

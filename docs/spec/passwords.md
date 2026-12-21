@@ -1,6 +1,6 @@
 # Passwords (`arca-passwords`, `org.atrium.passwords`)
 
-> **Status.** Proposal, 2026-12-21; design review taken in (§9). Item 6 of the everyday-apps
+> **Status.** Accepted 2026-12-21; P1 (arcad) built, §10. Item 6 of the everyday-apps
 > list (image-viewer.md §8). Nothing is built. It needs a new system
 > interface: arcad lets the fill chip list a parent app's accounts
 > (`U_ACCOUNTS`) and redeem handles, but nothing lists every saved item,
@@ -133,3 +133,78 @@ Review: docs/reviews/2026-12-21-screenshot-monitor-passwords-design-review.md
 | PW-L2 glyphs over Fenestra | said: the person's own viewer shows what the screen shows (§5) |
 | PW-L3 weak flag | dropped until a real estimate (§3) |
 | PW-L4, PW-L5 | agreed (§8) |
+
+## 10. As built: P1, arcad (2026-12-21, branch claude/project-thread-afs7tj)
+
+Not yet run on a guest.
+
+**Who.** Passwords is a launched app (`org.atrium.passwords`). arcad
+labels it `Label::Passwords { user, persona }` when its registry
+publisher and app id match `ARCA_PASSWORDS` (set in root's rc.conf, in
+the `app_id publisher-hex` form of `ARCA_WEB_BROKER`) and the system
+policy grants its installed manifest
+(`portcullis_policy::installed_by_system`, shared with portcullisd). An
+app with that name and key but no system grant is `Unknown`. A
+system-granted app has no console, so nothing else runs as its uid. This
+replaces the fixed `_arca-pw` uid of §2: a fixed uid can't tell people or
+personas apart, while the registry can, for every connection. It keeps
+§2's point, a uid apart from `_arca-ui`. The label gets only
+`PW_*` (0x100..0x10F): no app ops, no `U_*`, no fill, no handle redeem
+(tested).
+
+**What.** A sign-in is a `Kind::Password` item for an `https` site in
+the web couriers' Arca persona (`web`), or for an app in the main
+persona. That is where Navigator and the credential field save them. Arca
+doesn't keep sign-ins per Atrium persona yet, so they all belong to
+Personal; a Passwords instance in another persona gets `UNSUPPORTED`. On
+the wire a recipient is text: `https://host[:port]` (not a public suffix)
+or `app:<publisher hex>/<app id>`. One item has one recipient, which is
+the store's model. There is no `last_used` yet; the list carries
+`updated`.
+
+**The sheet.** Show, a new site for an existing sign-in, Delete, Put Back
+and passkey Delete each answer `NEEDS_VERIFICATION`. The connection then
+asks Sigillum's `VERIFY_USER` with words arcad writes from the store
+("Show the password of “ana” for https://mail.example.com"; "Use the
+password of “ana” for NEW instead of OLD"; "Delete the sign-in …"; "Put
+back the sign-in …"). Only that one request is re-run with the yes; the
+next request, for the same item or another, asks again. That sheet is
+Arca's own confirm for deletes, so no frescod press token travels. List,
+New and changing the password or account on the same site take no sheet.
+
+**Recently deleted.** Delete moves the item, keeping its id, to
+`Recipient::Service("arca-deleted")` in the same persona (so it stays in
+that persona's key group). The scope keeps the time and the original
+recipient and scope. No app, courier or fill path names that recipient,
+`ARCA_SERVICES` refuses the name, and every handle to the item is dropped,
+so a courier filling it fails at once (tested). Put Back moves it to the
+original recipient. `arca_store::Store::rehome` writes the new sealing
+first and then drops the old. If a crash leaves the id in both group
+files, opening the store keeps the higher version and rewrites the other
+file, so the item is always in exactly one place (tested by restoring the
+old file). Items deleted 30 days ago are erased, sealed record and all, at
+every `PW_*` call and at `V_UNLOCK`.
+
+**Reused.** For each list, arcad makes a random 32-byte key in locked
+memory and hashes every value it can open (not verify-each-use items)
+with it. Values are dropped (zeroed) as soon as they are hashed. Only the
+`REUSED` flag leaves arcad.
+
+Tests: `arcad/tests/passwords.rs` (9) and `arca-store/tests/rehome.rs`
+(2). Positive controls: a reveal or delete without the sheet fails three
+tests, and a reused check that never matches fails the reused test.
+
+### 10.1 Review of the P1 plan taken in
+
+Review: docs/reviews/2026-12-21-passwords-p1-plan-review.md.
+
+| Condition | Built |
+|---|---|
+| label needs the system grant, not only the name and key; test | `PasswordsApp::granted`; `the_label_needs_the_system_grant_as_well_as_the_name_and_key` |
+| `arca-pass` in a workspace must not get the label | it doesn't: a workspace uid has no publisher, so it is `Unknown` to arcad; P3 goes through portcullisd's sheet (§6) |
+| arcad writes the sheet's words; one verify, one request | `passwords_prompt` from the store; `show_waits_for_the_sheet_and_the_sheet_is_for_that_item_only` |
+| Put Back is a recipient change: sheet | yes |
+| revoke what names the item at delete; courier test | handles dropped, item moved; `delete_stops_the_courier_at_once_and_put_back_brings_it_back` |
+| `rehome` exactly one copy after a crash | same id, higher version wins at load; `a_move_cut_short_leaves_the_item_in_one_place` |
+| purge drops the sealed record | `Store::delete` rewrites or removes the group file |
+| reused: random key, within the persona, flag only, values wiped | a key per answer, per person's sign-ins |

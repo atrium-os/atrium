@@ -1,0 +1,447 @@
+//! Passwords' ops (passwords.md §3, `crate::proto::pw_op`): the person's
+//! saved sign-ins and passkeys, listed, shown, changed, deleted to Recently
+//! deleted and put back, for [`Label::Passwords`] only.
+
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::proto::pw_op;
+
+/// A sign-in's Arca persona, by what it is for: web sign-ins are the web
+/// couriers' (`broker_op::WEB_PERSONA`), app sign-ins the main persona's.
+fn persona_of(r: &Recipient) -> Option<&'static str> {
+    match r {
+        Recipient::Endpoint { scheme: Scheme::Https, .. } => Some(broker_op::WEB_PERSONA),
+        Recipient::App { .. } => Some(PERSONA),
+        _ => None,
+    }
+}
+
+/// The recipient as the wire and the window show it.
+pub fn recipient_text(r: &Recipient) -> Option<String> {
+    match r {
+        Recipient::Endpoint { scheme: Scheme::Https, host, port: 443, .. } => Some(format!("https://{host}")),
+        Recipient::Endpoint { scheme: Scheme::Https, host, port, .. } => Some(format!("https://{host}:{port}")),
+        Recipient::App { publisher, app_id } => Some(format!("app:{}/{app_id}", publisher.iter().map(|b| format!("{b:02x}")).collect::<String>())),
+        _ => None,
+    }
+}
+
+/// A recipient a sign-in may be for, as for saving (arca-autofill.md §5):
+/// an `https` site that is no public suffix, or an app by its key and id.
+pub fn parse_recipient(s: &str) -> Option<Recipient> {
+    if let Some(rest) = s.strip_prefix("https://") {
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h, p.parse::<u16>().ok()?),
+            _ => (rest, 443),
+        };
+        if host.is_empty() || host != host.to_ascii_lowercase() || host.contains(['/', '?', '#', '@']) || crate::cookie::is_public_suffix(host) {
+            return None;
+        }
+        return Recipient::endpoint(Scheme::Https, host, port, None).ok();
+    }
+    let rest = s.strip_prefix("app:")?;
+    let (hex, app_id) = rest.split_once('/')?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut publisher = [0u8; 32];
+    for (i, b) in publisher.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Recipient::app(publisher, app_id).ok()
+}
+
+fn is_sign_in(m: &ItemMeta) -> bool {
+    m.kind == Kind::Password && persona_of(&m.recipient) == Some(m.persona.as_str())
+}
+
+fn deleted_recipient() -> Recipient {
+    // DELETED is a valid service name, checked by the test below.
+    Recipient::service(pw_op::DELETED).unwrap_or(Recipient::User)
+}
+
+const DELETED_MAGIC: &[u8; 4] = b"ADL1";
+
+/// What a Recently deleted item's scope keeps: when, where from, and the
+/// scope it had.
+fn deleted_scope(at: u64, from: &Recipient, scope: &[u8]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.raw(DELETED_MAGIC);
+    w.u64(at);
+    from.encode(&mut w);
+    w.bytes(scope);
+    w.buf
+}
+
+fn read_deleted(scope: &[u8]) -> Option<(u64, Recipient, Vec<u8>)> {
+    let mut r = Reader::new(scope);
+    if r.raw(4).ok()? != DELETED_MAGIC {
+        return None;
+    }
+    let at = r.u64().ok()?;
+    let from = Recipient::decode(&mut r).ok()?;
+    let scope = r.bytes(caps::SCOPE).ok()?.to_vec();
+    r.end().ok()?;
+    Some((at, from, scope))
+}
+
+use arca_store::ItemMeta;
+
+/// A Recently deleted item, found.
+struct Deleted {
+    meta: ItemMeta,
+    at: u64,
+    from: Recipient,
+    scope: Vec<u8>,
+}
+
+impl State {
+    pub(super) fn passwords_op(&mut self, user: &str, persona: Option<&str>, op: u16, body: &[u8], item: &mut Option<ItemId>) -> Reply {
+        // Sign-ins aren't kept per Atrium persona yet: they are all Personal's.
+        if persona.is_some_and(|p| !p.eq_ignore_ascii_case("personal")) {
+            return reply(status::UNSUPPORTED);
+        }
+        let verified = std::mem::take(&mut self.verified);
+        if !self.stores.get(user).is_some_and(|s| s.state() == LockState::Unlocked) {
+            return reply(status::LOCKED);
+        }
+        tri!(self.purge_deleted(user));
+        let mut r = Reader::new(body);
+        match op {
+            pw_op::PW_LIST | pw_op::PW_DELETED | pw_op::PW_PASSKEYS => {
+                if r.end().is_err() {
+                    return malformed();
+                }
+                match op {
+                    pw_op::PW_LIST => self.pw_list(user),
+                    pw_op::PW_DELETED => self.pw_deleted(user),
+                    _ => self.pw_passkeys(user),
+                }
+            }
+            pw_op::PW_REVEAL | pw_op::PW_DELETE | pw_op::PW_RESTORE | pw_op::PW_DELETE_PASSKEY => {
+                let (Ok(id), true) = (r.array::<16>(), r.remaining() == 0) else { return malformed() };
+                let id = ItemId(id);
+                *item = Some(id);
+                // Nothing happens before the person said yes to this request.
+                let found = match op {
+                    pw_op::PW_RESTORE => self.find_deleted(user, &id).map(|d| d.meta),
+                    pw_op::PW_DELETE_PASSKEY => self.find_passkey(user, &id),
+                    _ => self.find_sign_in(user, &id),
+                };
+                let Some(m) = found else { return reply(status::DENIED) };
+                if !verified {
+                    return reply(status::NEEDS_VERIFICATION);
+                }
+                let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
+                match op {
+                    pw_op::PW_REVEAL => {
+                        let who = Access { persona: &m.persona, recipient: &m.recipient };
+                        let uv = (m.class == Class::VerifyEachUse).then(arca_store::UserVerified::vouched_by_vestibulum);
+                        let (_, v) = tri!(store.release(&id, &who, uv));
+                        Reply { status: status::OK, body: Body::Secret(v) }
+                    }
+                    pw_op::PW_DELETE => {
+                        let who = Access { persona: &m.persona, recipient: &m.recipient };
+                        let scope = deleted_scope((self.clock)(), &m.recipient, &m.scope);
+                        tri!(store.rehome(&id, &who, &deleted_recipient(), &scope));
+                        self.handles.drop_item(&id);
+                        ok(Vec::new())
+                    }
+                    pw_op::PW_RESTORE => {
+                        let Some(d) = self.find_deleted(user, &id) else { return reply(status::DENIED) };
+                        let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
+                        let trash = deleted_recipient();
+                        let who = Access { persona: &d.meta.persona, recipient: &trash };
+                        tri!(store.rehome(&id, &who, &d.from, &d.scope));
+                        ok(Vec::new())
+                    }
+                    _ => {
+                        let who = Access { persona: &m.persona, recipient: &m.recipient };
+                        tri!(store.delete(&id, &who));
+                        self.handles.drop_item(&id);
+                        ok(Vec::new())
+                    }
+                }
+            }
+            pw_op::PW_SET => self.pw_set(user, &mut r, verified, item),
+            _ => reply(status::DENIED),
+        }
+    }
+
+    /// What Sigillum's sheet says for a Passwords request that answered
+    /// `NEEDS_VERIFICATION`, written here from the store, never the request.
+    pub(super) fn passwords_prompt(&self, user: &str, op: u16, body: &[u8]) -> Option<String> {
+        let mut r = Reader::new(body);
+        let q = |s: &str| format!("\u{201c}{s}\u{201d}");
+        let site = |m: &ItemMeta| recipient_text(&m.recipient).unwrap_or_default();
+        match op {
+            pw_op::PW_SET => {
+                let (id, to) = Self::read_set_move(&mut r)?;
+                let m = self.find_sign_in(user, &id)?;
+                Some(format!("Use the password of {} for {} instead of {}", q(&m.account), to, site(&m)))
+            }
+            _ => {
+                let id = ItemId(r.array::<16>().ok()?);
+                r.end().ok()?;
+                match op {
+                    pw_op::PW_REVEAL => self.find_sign_in(user, &id).map(|m| format!("Show the password of {} for {}", q(&m.account), site(&m))),
+                    pw_op::PW_DELETE => self.find_sign_in(user, &id).map(|m| format!("Delete the sign-in {} for {}", q(&m.account), site(&m))),
+                    pw_op::PW_RESTORE => self.find_deleted(user, &id).map(|d| format!("Put back the sign-in {} for {}", q(&d.meta.account), recipient_text(&d.from).unwrap_or_default())),
+                    pw_op::PW_DELETE_PASSKEY => self.find_passkey(user, &id).map(|m| {
+                        let rp = match &m.recipient { Recipient::RpId(rp) => rp.clone(), _ => String::new() };
+                        format!("Delete the passkey {} for {}", q(&m.account), rp)
+                    }),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// A `PW_SET` that moves an existing item: its id and the new recipient's text.
+    fn read_set_move(r: &mut Reader<'_>) -> Option<(ItemId, String)> {
+        if r.u8().ok()? != 0 {
+            return None;
+        }
+        let id = ItemId(r.array::<16>().ok()?);
+        let to = r.str(caps::HOST + 128).ok()?;
+        Some((id, to.to_string()))
+    }
+
+    fn sign_ins(&self, user: &str) -> Vec<ItemMeta> {
+        let Some(store) = self.stores.get(user) else { return Vec::new() };
+        let mut out = Vec::new();
+        for p in [broker_op::WEB_PERSONA, PERSONA] {
+            if let Ok(v) = store.list_persona(p, &|r| persona_of(r) == Some(p)) {
+                out.extend(v.into_iter().filter(is_sign_in));
+            }
+        }
+        out
+    }
+
+    fn find_sign_in(&self, user: &str, id: &ItemId) -> Option<ItemMeta> {
+        self.sign_ins(user).into_iter().find(|m| m.id == *id)
+    }
+
+    fn deleted_items(&self, user: &str) -> Vec<Deleted> {
+        let Some(store) = self.stores.get(user) else { return Vec::new() };
+        let trash = deleted_recipient();
+        let mut out = Vec::new();
+        for p in [broker_op::WEB_PERSONA, PERSONA] {
+            let Ok(v) = store.list_persona(p, &|r| *r == trash) else { continue };
+            for meta in v {
+                if let Some((at, from, scope)) = read_deleted(&meta.scope) {
+                    if meta.kind == Kind::Password && persona_of(&from) == Some(p) {
+                        out.push(Deleted { meta, at, from, scope });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn find_deleted(&self, user: &str, id: &ItemId) -> Option<Deleted> {
+        self.deleted_items(user).into_iter().find(|d| d.meta.id == *id)
+    }
+
+    fn find_passkey(&self, user: &str, id: &ItemId) -> Option<ItemMeta> {
+        let store = self.stores.get(user)?;
+        store
+            .list_persona(PERSONA, &|r| matches!(r, Recipient::RpId(_)))
+            .ok()?
+            .into_iter()
+            .find(|m| m.id == *id && matches!(m.kind, Kind::P256 | Kind::DeviceBoundP256))
+    }
+
+    /// Drop Recently deleted items older than [`pw_op::KEEP_DELETED`]: the
+    /// store deletes the sealed record from its group file.
+    pub(super) fn purge_deleted(&mut self, user: &str) -> Result<(), Error> {
+        let now = (self.clock)();
+        let old: Vec<(String, ItemId)> = self
+            .deleted_items(user)
+            .into_iter()
+            .filter(|d| now.saturating_sub(d.at) >= pw_op::KEEP_DELETED)
+            .map(|d| (d.meta.persona, d.meta.id))
+            .collect();
+        let trash = deleted_recipient();
+        let Some(store) = self.stores.get_mut(user) else { return Ok(()) };
+        for (persona, id) in old {
+            store.delete(&id, &Access { persona: &persona, recipient: &trash })?;
+        }
+        Ok(())
+    }
+
+    fn write_list(w: &mut Writer, rows: &[(ItemId, String, String, u64, u64, u8)], truncated: bool) {
+        w.u32(rows.len() as u32);
+        w.u8(u8::from(truncated));
+        for (id, rcp, account, created, updated, flags) in rows {
+            w.raw(&id.0);
+            w.str(rcp);
+            w.str(account);
+            w.u64(*created);
+            w.u64(*updated);
+            w.u8(*flags);
+        }
+    }
+
+    fn pw_list(&self, user: &str) -> Reply {
+        let Some(store) = self.stores.get(user) else { return reply(status::LOCKED) };
+        let items = self.sign_ins(user);
+        // Reused: equal values, compared by a hash under a key made for this
+        // answer only; values are dropped (and zeroed) as soon as hashed.
+        let key = tri!(LockedBuf::random(32).map_err(Error::Io));
+        let mut hashes: Vec<Option<[u8; 32]>> = Vec::with_capacity(items.len());
+        for m in &items {
+            if m.class == Class::VerifyEachUse {
+                hashes.push(None);
+                continue;
+            }
+            let who = Access { persona: &m.persona, recipient: &m.recipient };
+            hashes.push(store.release(&m.id, &who, None).ok().map(|(_, v)| {
+                let mut h = Sha256::new();
+                h.update(key.as_ref());
+                h.update(v.as_ref());
+                h.finalize().into()
+            }));
+        }
+        let truncated = items.len() > pw_op::MAX_LIST;
+        let rows: Vec<_> = items.iter().zip(&hashes).take(pw_op::MAX_LIST).filter_map(|(m, h)| {
+            let reused = h.is_some_and(|h| hashes.iter().filter(|o| **o == Some(h)).count() > 1);
+            let flags = if reused { pw_op::REUSED } else { 0 } | if m.class == Class::VerifyEachUse { pw_op::VERIFY_EACH_USE } else { 0 };
+            Some((m.id, recipient_text(&m.recipient)?, m.account.clone(), m.created, m.updated, flags))
+        }).collect();
+        let mut w = Writer::new();
+        Self::write_list(&mut w, &rows, truncated);
+        ok(w.buf)
+    }
+
+    fn pw_deleted(&self, user: &str) -> Reply {
+        let items = self.deleted_items(user);
+        let truncated = items.len() > pw_op::MAX_LIST;
+        let rows: Vec<_> = items.iter().take(pw_op::MAX_LIST).filter_map(|d| {
+            Some((d.meta.id, recipient_text(&d.from)?, d.meta.account.clone(), d.meta.created, d.at, 0))
+        }).collect();
+        let mut w = Writer::new();
+        Self::write_list(&mut w, &rows, truncated);
+        ok(w.buf)
+    }
+
+    fn pw_passkeys(&self, user: &str) -> Reply {
+        let Some(store) = self.stores.get(user) else { return reply(status::LOCKED) };
+        let keys: Vec<ItemMeta> = tri!(store.list_persona(PERSONA, &|r| matches!(r, Recipient::RpId(_))))
+            .into_iter()
+            .filter(|m| matches!(m.kind, Kind::P256 | Kind::DeviceBoundP256))
+            .take(pw_op::MAX_LIST)
+            .collect();
+        let mut w = Writer::new();
+        w.u32(keys.len() as u32);
+        for m in keys {
+            let Recipient::RpId(rp) = &m.recipient else { continue };
+            w.raw(&m.id.0);
+            w.str(rp);
+            w.str(&m.account);
+            w.u64(m.created);
+        }
+        ok(w.buf)
+    }
+
+    fn pw_set(&mut self, user: &str, r: &mut Reader<'_>, verified: bool, item: &mut Option<ItemId>) -> Reply {
+        let parsed = (|| {
+            let new = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::BadInput("new")),
+            };
+            let id = if new { None } else { Some(ItemId(r.array::<16>()?)) };
+            let to = r.str(caps::HOST + 128)?.to_string();
+            let account = r.str(caps::ACCOUNT)?.to_string();
+            let value = match r.u8()? {
+                0 if !new => None,
+                1 => Some(Some(LockedBuf::from_slice(r.bytes(pw_op::MAX_VALUE)?).map_err(Error::Io)?)),
+                2 => Some(None),
+                _ => return Err(Error::BadInput("value")),
+            };
+            r.end()?;
+            Ok::<_, Error>((id, to, account, value))
+        })();
+        let Ok((id, to, account, value)) = parsed else { return malformed() };
+        let Some(to) = parse_recipient(&to) else { return malformed() };
+        if account.is_empty() || account.chars().any(char::is_control) {
+            return malformed();
+        }
+        if let Some(Some(v)) = &value {
+            if v.as_ref().is_empty() || v.as_ref().iter().any(u8::is_ascii_control) {
+                return malformed();
+            }
+        }
+        let Some(persona) = persona_of(&to) else { return malformed() };
+        let value = match value {
+            Some(None) => Some(tri!(generate_password())),
+            Some(Some(v)) => Some(v),
+            None => None,
+        };
+        let Some(id) = id else {
+            let Some(v) = value else { return malformed() };
+            tri!(self.ensure_persona_secret(user, persona));
+            let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
+            let m = tri!(store.add(NewItem {
+                persona, recipient: to, class: Class::WhileUnlocked, kind: Kind::Password,
+                provenance: Provenance::UserTyped, account: &account, scope: b"", value: v.as_ref(),
+            }));
+            *item = Some(m.id);
+            return ok(m.id.0.to_vec());
+        };
+        *item = Some(id);
+        let Some(m) = self.find_sign_in(user, &id) else { return reply(status::DENIED) };
+        // A new site is a way to fill the password somewhere else.
+        let moving = m.recipient != to;
+        if moving && persona_of(&m.recipient) != Some(persona) {
+            return malformed(); // a site's sign-in can't become an app's, or back
+        }
+        if moving && !verified {
+            return reply(status::NEEDS_VERIFICATION);
+        }
+        let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
+        let mut at = m.recipient.clone();
+        if moving {
+            tri!(store.rehome(&id, &Access { persona: &m.persona, recipient: &m.recipient }, &to, &m.scope));
+            self.handles.drop_item(&id);
+            at = to;
+        }
+        let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
+        let who = Access { persona: &m.persona, recipient: &at };
+        match value {
+            Some(v) => {
+                tri!(store.update(&id, &who, v.as_ref(), Some(&account)));
+            }
+            None if account != m.account => {
+                let uv = (m.class == Class::VerifyEachUse).then(arca_store::UserVerified::vouched_by_vestibulum);
+                let (_, v) = tri!(store.release(&id, &who, uv));
+                tri!(store.update(&id, &who, v.as_ref(), Some(&account)));
+            }
+            None => {}
+        }
+        ok(id.0.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recipients_as_text_and_back() {
+        let site = parse_recipient("https://mail.example.com").unwrap();
+        assert_eq!(recipient_text(&site).as_deref(), Some("https://mail.example.com"));
+        assert_eq!(recipient_text(&parse_recipient("https://h.example:8443").unwrap()).as_deref(), Some("https://h.example:8443"));
+        let app = format!("app:{}/org.example.mail", "07".repeat(32));
+        assert_eq!(recipient_text(&parse_recipient(&app).unwrap()), Some(app));
+        for bad in ["http://mail.example.com", "https://com", "https://co.uk", "https://Mail.example", "https://a.example/x", "app:07/x", "https://"] {
+            assert!(parse_recipient(bad).is_none(), "{bad}");
+        }
+        assert!(Recipient::service(pw_op::DELETED).is_ok(), "Recently deleted's recipient is a valid service name");
+        let s = deleted_scope(5, &site, b"sc");
+        assert_eq!(read_deleted(&s), Some((5, site, b"sc".to_vec())));
+        assert_eq!(read_deleted(b"scope"), None);
+    }
+}

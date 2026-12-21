@@ -33,6 +33,11 @@ pub enum Label {
     /// its own credential field and mint shares' SSH keys. Otherwise it is
     /// that app.
     FileManager { user: String, publisher: [u8; 32], app_id: String },
+    /// Passwords (passwords.md §2): the launched app the configuration
+    /// names (`ARCA_PASSWORDS`) whose installed manifest the system policy
+    /// grants. It gets the `PW_*` ops for its own person and persona, from
+    /// the registry, and nothing else.
+    Passwords { user: String, persona: Option<String> },
     /// A reserved Prelum worker UID. May only redeem a one-use print PIN.
     PrintWorker,
     /// The root Prelum broker, which can request opaque printer login grants.
@@ -64,6 +69,30 @@ pub struct Resolver {
     /// System services by uid (`ARCA_SERVICES`); each reaches only its own
     /// items in the machine store.
     pub services: Vec<(u32, String)>,
+    /// Passwords' (publisher, app id), `ARCA_PASSWORDS`; `None`: no
+    /// Passwords app.
+    pub passwords: Option<PasswordsApp>,
+}
+
+/// The Passwords app as the configuration names it.
+#[derive(Debug, Clone)]
+pub struct PasswordsApp {
+    pub publisher: [u8; 32],
+    pub app_id: String,
+    /// Whether the system policy grants this app's installed manifest
+    /// (portcullis_policy::installed_by_system): a person's own install of
+    /// an app with that id and key gets nothing, and a system-granted app
+    /// has no console that could share its uid.
+    pub granted: fn(&str) -> bool,
+}
+
+/// The shipped check behind [`PasswordsApp::granted`].
+pub fn passwords_granted(app_id: &str) -> bool {
+    portcullis_policy::installed_by_system(
+        std::path::Path::new(portcullis_policy::SYSTEM_PATH),
+        std::path::Path::new(portcullis_policy::APPS_DIR),
+        app_id,
+    )
 }
 
 /// `ARCA_SERVICES`: `name=uid[,name=uid...]`, e.g. `vinculumd=65023`. A
@@ -74,7 +103,8 @@ pub fn parse_services(s: &str) -> Vec<(u32, String)> {
         .filter_map(|e| {
             let (n, u) = e.trim().split_once('=')?;
             let uid: u32 = u.trim().parse().ok()?;
-            (arca_store::model::valid_service(n.trim()) && n.trim() != crate::volume::RECIPIENT && uid != 0)
+            (arca_store::model::valid_service(n.trim()) && n.trim() != crate::volume::RECIPIENT
+                && n.trim() != crate::proto::pw_op::DELETED && uid != 0)
                 .then(|| (uid, n.trim().to_string()))
         })
         .collect();
@@ -159,6 +189,14 @@ impl Resolver {
             return Label::FileManager { user: user.into(), publisher, app_id: app_id.into() };
         }
         let Some(persona) = reg.persona(uid) else { return Label::Unknown };
+        if let Some(pw) = self.passwords.as_ref().filter(|pw| pw.publisher == publisher && pw.app_id == app_id) {
+            // The right name and key but no system grant: refused, not an
+            // ordinary app that happens to share the name.
+            if !(pw.granted)(app_id) {
+                return Label::Unknown;
+            }
+            return Label::Passwords { user: user.into(), persona: persona.map(str::to_owned) };
+        }
         Label::App { user: user.into(), publisher, app_id: app_id.into(), persona: persona.map(str::to_owned) }
     }
 }

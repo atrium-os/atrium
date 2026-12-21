@@ -1051,6 +1051,20 @@ pub fn compute_delta(
 /// components nobody is present to approve — the Navigator's fetcher, a
 /// headless service. Written by root (`portcullis policy grant --system`).
 pub const SYSTEM_PATH: &str = "/etc/atrium/policy.toml";
+/// Where installed apps live, one directory per app id.
+pub const APPS_DIR: &str = "/var/lib/atrium/apps";
+
+/// Whether the root-owned system policy at `policy` grants `app_id` with
+/// the hash of the manifest installed under `apps`: the proof that the
+/// installer, not a person, put this app there. Any read error is no.
+pub fn installed_by_system(policy: &Path, apps: &Path, app_id: &str) -> bool {
+    if app_id.is_empty() || app_id.contains(['/', '\0']) || app_id.starts_with('.') {
+        return false;
+    }
+    let Ok(text) = fs::read(apps.join(app_id).join("atrium.toml")) else { return false };
+    let Ok(system) = Policy::load_system_required(policy) else { return false };
+    system.grants.get(app_id).is_some_and(|g| g.manifest_hash == hash_manifest(&text))
+}
 
 /// Who authorized a launch — for the audit line, and so a test can tell a
 /// user grant from an installer grant.
