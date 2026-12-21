@@ -9,6 +9,7 @@
 //! read up to [`MAX_FILE`] and must be UTF-8 text: anything else is refused
 //! with words, never shown as garbage or changed by a save.
 
+pub mod pick;
 pub mod ui;
 
 use std::fs::File;

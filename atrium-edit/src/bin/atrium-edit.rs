@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+use atrium_edit::pick::{route, Answer, Picking};
 use atrium_edit::ui::{Action, Effect, EditView, Run, PICK_SLOT};
 use atrium_edit::{counts, read_text, stamp, write_over, Ending, LoadError, Loaded, Stamp};
 use std::collections::HashMap;
@@ -137,13 +138,6 @@ fn opener(tx: mpsc::SyncSender<Incoming>, wake: Arc<AtomicBool>) {
     }
 }
 
-/// What the picker is up for.
-enum Picking {
-    Open,
-    SaveAs { id: u64, bytes: Vec<u8> },
-    /// Answered: any more descriptors are dropped.
-    Spent,
-}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -261,44 +255,34 @@ fn main() {
                 let Ok(Some(ev)) = ev else { break };
                 // Every descriptor is taken off the queue as its message
                 // comes, so a stray one can never be paired with a later
-                // answer; one that isn't for the open request is closed.
-                let fd = match &ev {
-                    ParentEvent::MessageFd { .. } => em.borrow_mut().take_fd(),
-                    _ => None,
-                };
-                let Some((pid, _)) = &picking else {
-                    if fd.is_some() {
-                        eprintln!("atrium-edit: a descriptor from an embed with no request open; closed");
+                // answer (pick.rs); one that isn't for the open request is
+                // closed.
+                if let ParentEvent::MessageFd { embed, bytes } = &ev {
+                    let fd = em.borrow_mut().take_fd();
+                    match route(&mut picking, *embed, ToParent::decode(bytes), fd) {
+                        Answer::Open { name, write, file } => {
+                            open_doc(&mut run, &mut stamps, &name, mime_of(&name), File::from(file), write);
+                        }
+                        Answer::SaveAs { id, bytes, name, file } => {
+                            let f = File::from(file);
+                            let r = write_over(&f, &bytes).map_err(|e| e.to_string());
+                            if r.is_ok() {
+                                if let Some(st) = stamp(&f) {
+                                    stamps.insert(id, st);
+                                }
+                            }
+                            run.saved(id, Some(name), Some(f), &bytes, r);
+                        }
+                        Answer::SaveAsReadOnly { id, bytes } => {
+                            run.saved(id, None, None, &bytes, Err("the place chosen can't be written".into()));
+                        }
+                        Answer::Drop { why, .. } => eprintln!("atrium-edit: a picker descriptor closed: {why}"),
                     }
                     continue;
-                };
+                }
+                let Some((pid, _)) = &picking else { continue };
                 let pid = *pid;
                 match ev {
-                    ParentEvent::MessageFd { embed, bytes } if embed == pid => {
-                        let what = picking.as_mut().map(|(_, w)| std::mem::replace(w, Picking::Spent));
-                        match (ToParent::decode(&bytes), fd, what) {
-                            (Some(ToParent::File { name, write, .. }), Some(fd), Some(Picking::Open)) => {
-                                open_doc(&mut run, &mut stamps, &name, mime_of(&name), File::from(fd), write);
-                            }
-                            (Some(ToParent::File { name, write: true, .. }), Some(fd), Some(Picking::SaveAs { id, bytes })) => {
-                                let f = File::from(fd);
-                                let r = write_over(&f, &bytes).map_err(|e| e.to_string());
-                                if r.is_ok() {
-                                    if let Some(st) = stamp(&f) {
-                                        stamps.insert(id, st);
-                                    }
-                                }
-                                run.saved(id, Some(name), Some(f), &bytes, r);
-                            }
-                            (Some(ToParent::File { write: false, .. }), _, Some(Picking::SaveAs { id, bytes })) => {
-                                run.saved(id, None, None, &bytes, Err("the place chosen can't be written".into()));
-                            }
-                            _ => eprintln!("atrium-edit: an odd or second descriptor from the picker; closed"),
-                        }
-                    }
-                    ParentEvent::MessageFd { .. } => {
-                        eprintln!("atrium-edit: a descriptor from another embed; closed");
-                    }
                     ParentEvent::Message { embed, bytes } if embed == pid => {
                         let end = match ToParent::decode(&bytes) {
                             Some(ToParent::Done { .. } | ToParent::Cancelled) => true,
