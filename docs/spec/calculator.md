@@ -103,4 +103,4 @@ docs/reviews/2026-12-21-calculator-review.md. M1 (values from 1e301 up
 made NaN in float steps): each side scaled on its own. L1 overflow says Too
 large; L2 underflow says Too small; L3 power size by log2; L4 literal out of
 range says why; L5 literals pass the size check; L6 the preview is worked
-out once per change, not per frame. Tests: `floats_near_their_limits`.
+out once per change, not per frame. Recheck L7: logs and roots of values past a float's range are worked out from each side's top bits and a power of two. Tests: `floats_near_their_limits`.

@@ -127,16 +127,31 @@ impl Num {
     }
 }
 
-fn ratio_f64(r: &BigRational) -> f64 {
-    // Each side cut to its top 64 bits on its own, and the difference in
-    // what was cut put back as a power of two: neither side overflows or
-    // becomes 0 when the two are of very different sizes.
+/// `r` as `m × 2^k`, `m` a float of each side's top 64 bits: a value far
+/// outside a float's range still has a logarithm and a root.
+fn parts(r: &BigRational) -> (f64, i64) {
     let top = |n: &BigInt| {
         let cut = n.bits().saturating_sub(64);
         ((n >> cut as usize).to_f64().unwrap_or(f64::NAN), cut as i64)
     };
     let ((n, nc), (d, dc)) = (top(r.numer()), top(r.denom()));
-    scale2(n / d, nc - dc)
+    (n / d, nc - dc)
+}
+
+/// The `k`th root of a positive exact `r` by its parts.
+fn root_by_parts(r: &BigRational, k: i64) -> f64 {
+    let (mut m, mut e) = parts(r);
+    let rem = e.rem_euclid(k);
+    m *= 2f64.powi(rem as i32);
+    e -= rem;
+    scale2(m.powf(1.0 / k as f64), e / k)
+}
+
+fn ratio_f64(r: &BigRational) -> f64 {
+    // Each side cut on its own (see parts): neither overflows or becomes 0
+    // when the two are of very different sizes.
+    let (m, k) = parts(r);
+    scale2(m, k)
 }
 
 /// `x × 2^k`, in steps a float can hold.
@@ -309,6 +324,9 @@ fn sqrt(a: Num) -> Result<Num, CalcError> {
         if let Some(s) = exact_root(r, 2) {
             return Ok(Num::Exact(s));
         }
+        if !r.is_zero() {
+            return approx(root_by_parts(r, 2));
+        }
     }
     let x = a.f()?;
     if x < 0.0 {
@@ -431,7 +449,18 @@ fn log(x: Num, base: Option<f64>) -> Result<Num, CalcError> {
             }
         }
     }
-    let v = x.f()?;
+    let v = match &x {
+        Num::Exact(r) if r.is_positive() => {
+            // ln m + k ln 2, without making the value a float first.
+            let (m, k) = parts(r);
+            let ln = m.ln() + k as f64 * std::f64::consts::LN_2;
+            return approx(match base {
+                Some(b) => ln / b.ln(),
+                None => ln,
+            });
+        }
+        x => x.f()?,
+    };
     if v <= 0.0 {
         return Err(CalcError::Domain("Logarithms need a number above 0"));
     }
@@ -457,7 +486,8 @@ fn func(name: &str, x: Num, angle: Angle) -> Result<Num, CalcError> {
         "cbrt" | "∛" => match &x {
             Num::Exact(r) => match exact_root(r, 3) {
                 Some(c) => Ok(Num::Exact(c)),
-                None => approx(ratio_f64(r).cbrt()),
+                None if r.is_negative() => approx(-root_by_parts(&-r.clone(), 3)),
+                None => approx(root_by_parts(r, 3)),
             },
             Num::Approx(f) => approx(f.cbrt()),
         },
@@ -980,6 +1010,13 @@ mod tests {
         assert_eq!(show("2^4000/3^2500"), "207417720342.07");
         // L4: a literal past the bounds says why.
         assert_eq!(show("1e1201"), "error: Too large to work out");
+        // L7: logs and roots of values past a float's range.
+        assert_eq!(show("ln(1e1200/7)"), "2761.1562014438");
+        assert_eq!(show("log(1e1200/7)"), "1199.15490195999");
+        assert_eq!(show("log2(2^4000/3)"), "3998.41503749928");
+        assert_eq!(show("sqrt(1e601/3)"), "1.82574185835055e300");
+        assert_eq!(show("cbrt(-1e900/7)"), "-5.2275795857471e299");
+        assert_eq!(show("ln(1e-1200/7)"), "-2765.04802174191");
     }
 
     #[test]
