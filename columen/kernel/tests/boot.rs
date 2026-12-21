@@ -1,0 +1,739 @@
+//! The kernel's boot, run on a machine made of a map of words: the
+//! same code the image runs, from the loader's hand-over to the
+//! kernel's first objects, and each way it stops.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic,
+    clippy::as_conversions,
+    clippy::unreachable
+)]
+
+use columen_core::{Boot, Fault, SlotName, BOOT_UNTYPED_INDEX, ROOT_CNODE_INDEX};
+use columen_hal::features::control::{self, Registers};
+use columen_hal::features::Feature;
+use columen_hal::handover::{entry_words, Handover};
+use columen_hal::memory::{Free, Region, CONVENTIONAL, WRITE_BACK};
+use columen_hal::paging::HUGE;
+use columen_hal::ram::Words;
+use columen_kernel::{boot, Booted, Platform, Stopped, MOST_BLOCKS, ROOT_SLOT_BITS};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+/// Words anywhere below a bound, with a list of every store.
+#[derive(Clone, Default)]
+struct Memory {
+    words: Rc<RefCell<BTreeMap<u64, u64>>>,
+    stores: Rc<RefCell<Vec<u64>>>,
+}
+
+impl Words for Memory {
+    fn load(&self, at: u64) -> u64 {
+        assert_eq!(at % 8, 0);
+        self.words.borrow().get(&at).copied().unwrap_or(0)
+    }
+    fn store(&mut self, at: u64, word: u64) {
+        assert_eq!(at % 8, 0);
+        self.stores.borrow_mut().push(at);
+        self.words.borrow_mut().insert(at, word);
+    }
+}
+
+impl Memory {
+    fn put(&self, at: u64, bytes: &[u8]) {
+        let mut words = self.words.borrow_mut();
+        for (i, b) in bytes.iter().enumerate() {
+            let place = at + i as u64;
+            let word = words.entry(place & !7).or_insert(0);
+            let shift = (place & 7) * 8;
+            *word = *word & !(0xff << shift) | u64::from(*b) << shift;
+        }
+    }
+    fn put_words(&self, at: u64, words: &[u64]) {
+        for (i, w) in words.iter().enumerate() {
+            self.words.borrow_mut().insert(at + i as u64 * 8, *w);
+        }
+    }
+}
+
+struct Machine {
+    memory: Memory,
+    direct: u64,
+    lacks: Option<(u32, usize, u32)>,
+    cr0: u64,
+    cr4: u64,
+    efer: u64,
+    register_writes: u32,
+    random: Option<u64>,
+    /// Changes the second number the processor gives, and no other.
+    second_random: u64,
+    randoms: u32,
+    reloads: u32,
+    /// How many stores had been made when the root was loaded again.
+    stores_at_reload: usize,
+}
+
+impl Registers for Machine {
+    fn cr0(&self) -> u64 {
+        self.cr0
+    }
+    fn set_cr0(&mut self, value: u64) {
+        self.register_writes += 1;
+        self.cr0 = value;
+    }
+    fn cr4(&self) -> u64 {
+        self.cr4
+    }
+    fn set_cr4(&mut self, value: u64) {
+        self.register_writes += 1;
+        self.cr4 = value;
+    }
+    fn msr(&self, number: u32) -> u64 {
+        assert_eq!(number, control::EFER);
+        self.efer
+    }
+    fn set_msr(&mut self, number: u32, value: u64) {
+        assert_eq!(number, control::EFER);
+        self.register_writes += 1;
+        self.efer = value | 1 << 10;
+    }
+}
+
+impl Platform for Machine {
+    type Words = Memory;
+    fn words(&self) -> Memory {
+        self.memory.clone()
+    }
+    fn direct(&self) -> u64 {
+        self.direct
+    }
+    fn cpuid(&self, leaf: u32, _subleaf: u32) -> [u32; 4] {
+        let mut r = match leaf {
+            0 => [0xd, 0, 0, 0],
+            1 => [
+                0,
+                0,
+                1 << 21 | 1 << 24 | 1 << 26 | 1 << 30,
+                1 << 4 | 1 << 5 | 1 << 9 | 1 << 13 | 1 << 16,
+            ],
+            7 => [0, 1 << 0 | 1 << 7 | 1 << 18 | 1 << 20, 1 << 2, 0],
+            0xd => [1 << 3, 0, 0, 0],
+            0x8000_0000 => [0x8000_0008, 0, 0, 0],
+            0x8000_0001 => [0, 0, 0, 1 << 11 | 1 << 20 | 1 << 26 | 1 << 27 | 1 << 29],
+            0x8000_0007 => [0, 0, 0, 1 << 8],
+            _ => [0; 4],
+        };
+        if let Some((l, register, bit)) = self.lacks {
+            if l == leaf {
+                r[register] &= !bit;
+            }
+        }
+        r
+    }
+    fn random(&mut self) -> Option<u64> {
+        let r = self.random?;
+        self.random = Some(r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1));
+        self.randoms += 1;
+        Some(if self.randoms == 2 {
+            r ^ self.second_random
+        } else {
+            r
+        })
+    }
+    fn reload_root(&mut self) {
+        self.reloads += 1;
+        self.stores_at_reload = self.memory.stores.borrow().len();
+    }
+}
+
+const HANDOVER: u64 = 0x9000;
+const MAP: u64 = 0xa000;
+const ROOT_TABLE: u64 = 0x7_0000;
+const ACPI: u64 = 0xe_0000;
+const DIRECT: u64 = 4 * HUGE;
+const IO_APIC: u64 = 0xfec0_0000;
+const LOCAL_APIC: u64 = 0xfee0_0000;
+
+fn region(base: u64, bytes: u64, kind: u32) -> Region {
+    Region {
+        base,
+        bytes,
+        kind,
+        attributes: WRITE_BACK,
+    }
+}
+
+/// A map like a small machine's: two pieces of ordinary memory, the
+/// loader's, the firmware's tables, and a piece the firmware calls
+/// ordinary that lies over the interrupt controllers.
+fn usual_map() -> Vec<Region> {
+    vec![
+        region(0, 0xa_0000, CONVENTIONAL),
+        region(ROOT_TABLE, 0x1000, 2),
+        region(0x10_0000, 0x7f0_0000, CONVENTIONAL),
+        region(ACPI, 0x1_0000, 9),
+        region(0x1000_0000, 0x800_0000, CONVENTIONAL),
+        region(0xfeb0_0000, 0x50_0000, CONVENTIONAL),
+    ]
+}
+
+fn sum(b: &[u8]) -> u8 {
+    b.iter().fold(0u8, |a, x| a.wrapping_add(*x))
+}
+
+fn table(signature: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut t = vec![0u8; 36];
+    t[..4].copy_from_slice(signature);
+    t[4..8].copy_from_slice(&((36 + body.len()) as u32).to_le_bytes());
+    t[8] = 4;
+    t.extend_from_slice(body);
+    t[9] = 0u8.wrapping_sub(sum(&t));
+    t
+}
+
+/// The firmware's tables: a root pointer, a root table and, unless
+/// left out, a MADT with `processors` processors and one I/O
+/// interrupt controller; then whatever other tables are given.
+fn firmware(memory: &Memory, processors: u8, madt: bool) {
+    firmware_with(memory, processors, madt, &[]);
+}
+
+fn firmware_with(memory: &Memory, processors: u8, madt: bool, others: &[Vec<u8>]) {
+    let mut body = (LOCAL_APIC as u32).to_le_bytes().to_vec();
+    body.extend_from_slice(&1u32.to_le_bytes());
+    for id in 0..processors {
+        body.extend_from_slice(&[0, 8, id, id, 1, 0, 0, 0]);
+    }
+    body.extend_from_slice(&[1, 12, 0, 0]);
+    body.extend_from_slice(&(IO_APIC as u32).to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    let apic = table(b"APIC", &body);
+    let (xsdt_at, apic_at) = (ACPI + 0x40, ACPI + 0x100);
+    let mut entries: Vec<u8> = if madt {
+        apic_at.to_le_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    for (n, other) in others.iter().enumerate() {
+        let at = ACPI + 0x1000 * (n as u64 + 1);
+        entries.extend_from_slice(&at.to_le_bytes());
+        memory.put(at, other);
+    }
+    let xsdt = table(b"XSDT", &entries);
+    let mut root = vec![0u8; 36];
+    root[..8].copy_from_slice(b"RSD PTR ");
+    root[15] = 2;
+    root[20..24].copy_from_slice(&36u32.to_le_bytes());
+    root[24..32].copy_from_slice(&xsdt_at.to_le_bytes());
+    root[8] = 0u8.wrapping_sub(sum(&root[..20]));
+    root[32] = 0u8.wrapping_sub(sum(&root[..36]));
+    memory.put(ACPI, &root);
+    memory.put(xsdt_at, &xsdt);
+    memory.put(apic_at, &apic);
+}
+
+fn upper(i: u64) -> u64 {
+    0x8000_0000_0000_0063 | (i + 1) << 12
+}
+
+fn machine(map: &[Region], processors: u8) -> Machine {
+    let memory = Memory::default();
+    let h = Handover {
+        map: MAP,
+        entries: map.len() as u64,
+        acpi_root: ACPI,
+        root_table: ROOT_TABLE,
+        direct: DIRECT,
+        kernel_seed: [11, 12, 13, 14],
+        task_seed: [21, 22, 23, 24],
+        seeded: true,
+    };
+    memory.put_words(HANDOVER, &h.words());
+    for (n, r) in map.iter().enumerate() {
+        memory.put_words(MAP + n as u64 * 32, &entry_words(r));
+    }
+    for i in 0..256 {
+        memory.put_words(ROOT_TABLE + i * 8, &[(0x1000 * (i + 1)) | 0x83]);
+        memory.put_words(ROOT_TABLE + (256 + i) * 8, &[upper(i)]);
+    }
+    firmware(&memory, processors, true);
+    Machine {
+        memory,
+        direct: DIRECT,
+        lacks: None,
+        cr0: 0x8001_0033,
+        cr4: 1 << 5,
+        efer: 1 << 8 | 1 << 10,
+        register_writes: 0,
+        random: Some(0x1234_5678_9abc_def1),
+        second_random: 0,
+        randoms: 0,
+        reloads: 0,
+        stores_at_reload: 0,
+    }
+}
+
+fn run(m: &mut Machine) -> (Result<Booted<Memory>, Stopped>, String) {
+    let mut log = String::new();
+    let r = boot(m, &mut log, HANDOVER);
+    (r, log)
+}
+
+fn free_of(map: &[Region]) -> Free {
+    let mut free = Free::from_map(map).unwrap();
+    free.keep_out(LOCAL_APIC, 0x1000).unwrap();
+    free.keep_out(IO_APIC, 0x1000).unwrap();
+    free
+}
+
+#[test]
+fn a_usual_machine_boots_to_a_kernel_with_its_first_objects() {
+    let map = usual_map();
+    let mut m = machine(&map, 4);
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.first(), Some(&"columen: kernel entered"));
+    assert_eq!(lines.last(), Some(&"columen: boot ok"));
+    assert!(!log.contains("STOP"));
+
+    // The numbers add up: what was free is taken, handed out or lost.
+    let f = b.facts;
+    let free = free_of(&map);
+    assert_eq!(f.free, free.bytes());
+    assert_eq!(f.free, f.taken + f.handed + f.lost);
+    assert_eq!((f.processors, f.iommus, f.config_spaces), (4, 0, 0));
+    assert!(f.seeded && f.blocks >= 2 && f.blocks <= MOST_BLOCKS);
+    assert!(f.lost * 100 <= f.handed);
+
+    // The loader's addresses are out of the top table, the kernel's
+    // half is as it was, and the processor was told once, after.
+    for i in 0..256 {
+        assert_eq!(m.memory.load(ROOT_TABLE + i * 8), 0, "entry {i}");
+        assert_eq!(m.memory.load(ROOT_TABLE + (256 + i) * 8), upper(i));
+    }
+    assert_eq!(m.reloads, 1);
+    assert_eq!(m.stores_at_reload, 256);
+    assert_eq!(m.register_writes, 3);
+
+    // The root task's CNode: itself, then one untyped object for
+    // each block, the largest first, each inside the free memory of
+    // the map and none over another or over the interrupt
+    // controllers.
+    let k = &b.kernel;
+    let cap = |index: u32| {
+        let slot = k
+            .slot(SlotName {
+                cnode: b.root,
+                index,
+            })
+            .unwrap();
+        k.cap(slot).unwrap()
+    };
+    assert_eq!(cap(ROOT_CNODE_INDEX).unwrap().object, b.root);
+    let mut seen: Vec<(u64, u64)> = Vec::new();
+    let mut last_bits = u8::MAX;
+    for n in 0..f.blocks as u32 {
+        let c = cap(BOOT_UNTYPED_INDEX + n).unwrap();
+        let base = c.object.body(k.mem()).unwrap().raw();
+        let bits = c.object.bits(k.mem()).unwrap();
+        assert!(bits <= last_bits, "block {n} is larger than the one before");
+        last_bits = bits;
+        assert!(free.holds(base, 1 << bits), "block {n} at {base:x}");
+        assert_eq!(base % (1 << bits), 0);
+        assert!(!c.object.is_device(k.mem()).unwrap());
+        let end = base + (1 << bits);
+        assert!(seen.iter().all(|(s, e)| end <= *s || *e <= base));
+        seen.push((base, end));
+    }
+    assert!(cap(BOOT_UNTYPED_INDEX + f.blocks as u32).is_none());
+    assert_eq!(seen.iter().map(|(s, e)| e - s).sum::<u64>(), f.handed);
+    // The control objects are in the last slots.
+    let last = (1u32 << ROOT_SLOT_BITS) - 1;
+    for index in [last, last - 1, last - 3] {
+        assert!(cap(index).is_some(), "slot {index}");
+    }
+
+    // Every store but the 256 to the top table went to memory that
+    // was free at boot, and none of them into a block handed out.
+    let stores = m.memory.stores.borrow();
+    for at in stores.iter().skip(256) {
+        assert!(free.holds(*at, 8), "a store to {at:x}");
+        assert!(seen.iter().all(|(s, e)| at < s || at >= e), "{at:x}");
+    }
+    for at in stores.iter().take(256) {
+        assert!((ROOT_TABLE..ROOT_TABLE + 0x800).contains(at));
+    }
+    // One page of them is the kernel's half of the top table, word
+    // for word, for the top tables made later.
+    let template: Vec<u64> = stores
+        .iter()
+        .copied()
+        .filter(|at| at % 0x1000 == 0 && (0..256).all(|i| m.memory.load(at + i * 8) == upper(i)))
+        .collect();
+    assert_eq!(template.len(), 1, "{template:x?}");
+}
+
+/// The same machine boots to the same layout twice, but for the key,
+/// which changes with each word of either source.
+#[test]
+fn the_key_is_the_firmwares_bytes_and_the_processors() {
+    let map = usual_map();
+    let boot_with = |random: u64, second: u64, seed: [u64; 4]| {
+        let mut m = machine(&map, 2);
+        m.random = Some(random);
+        m.second_random = second;
+        let mut h = Handover::read(
+            &columen_hal::ram::Firmware::new(m.memory.clone(), DIRECT),
+            HANDOVER,
+        )
+        .unwrap();
+        h.kernel_seed = seed;
+        m.memory.put_words(HANDOVER, &h.words());
+        let (b, log) = run(&mut m);
+        let b = b.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+        // The root CNode's header and its first slots: the
+        // self-check words depend on the key, the place does not.
+        let at = b.root.at().raw();
+        let body = b.root.body(b.kernel.mem()).unwrap().raw();
+        let words: Vec<u64> = (0..8)
+            .map(|i| m.memory.load(at + i * 8))
+            .chain((0..48).map(|i| m.memory.load(body + i * 8)))
+            .collect();
+        (at, words)
+    };
+    let seed = [11, 12, 13, 14];
+    let a = boot_with(1, 0, seed);
+    assert_eq!(a, boot_with(1, 0, seed));
+    let mut others = vec![boot_with(2, 0, seed), boot_with(1, 5, seed)];
+    for word in 0..4 {
+        let mut changed = seed;
+        changed[word] ^= 1 << 40;
+        others.push(boot_with(1, 0, changed));
+    }
+    for (n, other) in others.iter().enumerate() {
+        assert_eq!(a.0, other.0);
+        assert_ne!(a.1, other.1, "change {n} left the key as it was");
+    }
+    // The task's half of the firmware's bytes is not in the kernel's key.
+    let mut m = machine(&map, 2);
+    m.random = Some(1);
+    let mut h = Handover::read(
+        &columen_hal::ram::Firmware::new(m.memory.clone(), DIRECT),
+        HANDOVER,
+    )
+    .unwrap();
+    h.task_seed = [91, 92, 93, 94];
+    m.memory.put_words(HANDOVER, &h.words());
+    let (b, _) = run(&mut m);
+    let b = b.unwrap();
+    let at = b.root.at().raw();
+    assert_eq!(
+        (0..8)
+            .map(|i| m.memory.load(at + i * 8))
+            .collect::<Vec<_>>(),
+        a.1[..8]
+    );
+}
+
+/// What the firmware's tables say the kernel or the firmware uses is
+/// in no block of memory, though the map calls all of it free: the
+/// registers of an IOMMU, a range of PCI configuration space, and a
+/// range the firmware asks to keep mapped for a device.
+#[test]
+fn what_the_firmwares_tables_name_is_kept_out_of_the_memory_handed_on() {
+    const ECAM: u64 = 0xe000_0000;
+    const IOMMU: u64 = 0xfeb8_0000;
+    const ASKED: u64 = 0x1400_0000;
+    let mut map = usual_map();
+    map.push(region(ECAM, 0x40_0000, CONVENTIONAL));
+    let mut m = machine(&map, 2);
+    // Configuration space for buses 1 and 2 of segment 0.
+    let mut mcfg = vec![0u8; 8];
+    mcfg.extend_from_slice(&ECAM.to_le_bytes());
+    mcfg.extend_from_slice(&[0, 0, 1, 2, 0, 0, 0, 0]);
+    // One IOMMU and one range the firmware asks for.
+    let mut ivrs = vec![0u8; 12];
+    let mut ivhd = vec![0u8; 24 + 8];
+    ivhd[0] = 0x10;
+    ivhd[2..4].copy_from_slice(&32u16.to_le_bytes());
+    ivhd[4..6].copy_from_slice(&2u16.to_le_bytes());
+    ivhd[6..8].copy_from_slice(&0x40u16.to_le_bytes());
+    ivhd[8..16].copy_from_slice(&IOMMU.to_le_bytes());
+    ivrs.extend_from_slice(&ivhd);
+    let mut ivmd = vec![0u8; 32];
+    ivmd[0] = 0x21;
+    ivmd[1] = 0x0d;
+    ivmd[2..4].copy_from_slice(&32u16.to_le_bytes());
+    ivmd[4..6].copy_from_slice(&0x30u16.to_le_bytes());
+    ivmd[16..24].copy_from_slice(&ASKED.to_le_bytes());
+    ivmd[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    ivrs.extend_from_slice(&ivmd);
+    firmware_with(
+        &m.memory,
+        2,
+        true,
+        &[table(b"MCFG", &mcfg), table(b"IVRS", &ivrs)],
+    );
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    let f = b.facts;
+    assert_eq!((f.iommus, f.config_spaces), (1, 1));
+    let kept = [
+        (LOCAL_APIC, 0x1000),
+        (IO_APIC, 0x1000),
+        (IOMMU, 0x8_0000),
+        (ECAM + 0x10_0000, 0x20_0000),
+        (ASKED, 0x1_0000),
+    ];
+    let mut free = Free::from_map(&map).unwrap();
+    for (base, bytes) in kept {
+        free.keep_out(base, bytes).unwrap();
+    }
+    assert_eq!(f.free, free.bytes());
+    assert_eq!(f.free, f.taken + f.handed + f.lost);
+    let k = &b.kernel;
+    let mut handed = 0;
+    for n in 0..f.blocks as u32 {
+        let slot = k
+            .slot(SlotName {
+                cnode: b.root,
+                index: BOOT_UNTYPED_INDEX + n,
+            })
+            .unwrap();
+        let c = k.cap(slot).unwrap().unwrap();
+        let base = c.object.body(k.mem()).unwrap().raw();
+        let end = base + (1u64 << c.object.bits(k.mem()).unwrap());
+        for (kept, bytes) in kept {
+            assert!(end <= kept || kept + bytes <= base, "block {n} at {base:x}");
+        }
+        handed += end - base;
+    }
+    assert_eq!(handed, f.handed);
+    // The memory before and after each is handed on: bus 0's and
+    // bus 3's configuration space is not this range's.
+    assert!(free.holds(ECAM, 0x10_0000) && free.holds(ECAM + 0x30_0000, 0x10_0000));
+    for at in m.memory.stores.borrow().iter().skip(256) {
+        assert!(free.holds(*at, 8), "a store to {at:x}");
+    }
+}
+
+#[test]
+fn a_processor_that_lacks_a_feature_stops_the_boot_before_anything_is_written() {
+    let mut m = machine(&usual_map(), 4);
+    m.lacks = Some((7, 1, 1 << 20));
+    let (r, log) = run(&mut m);
+    match r {
+        Err(Stopped::Features(missing)) => {
+            assert_eq!(missing.iter().collect::<Vec<_>>(), [Feature::Smap]);
+        }
+        other => panic!("{:?}", other.err()),
+    }
+    assert!(log.contains("STOP processor lacks smap"));
+    assert!(!log.contains("boot ok"));
+    assert_eq!(m.register_writes, 0);
+    assert!(m.memory.stores.borrow().is_empty());
+}
+
+/// A smoke build runs without what it names and says so; what it
+/// does not name still stops it.
+#[test]
+fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
+    struct Smoke(Machine);
+    impl Registers for Smoke {
+        fn cr0(&self) -> u64 {
+            self.0.cr0()
+        }
+        fn set_cr0(&mut self, value: u64) {
+            self.0.set_cr0(value);
+        }
+        fn cr4(&self) -> u64 {
+            self.0.cr4()
+        }
+        fn set_cr4(&mut self, value: u64) {
+            self.0.set_cr4(value);
+        }
+        fn msr(&self, number: u32) -> u64 {
+            self.0.msr(number)
+        }
+        fn set_msr(&mut self, number: u32, value: u64) {
+            self.0.set_msr(number, value);
+        }
+    }
+    impl Platform for Smoke {
+        type Words = Memory;
+        fn words(&self) -> Memory {
+            self.0.words()
+        }
+        fn direct(&self) -> u64 {
+            self.0.direct()
+        }
+        fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
+            self.0.cpuid(leaf, subleaf)
+        }
+        fn random(&mut self) -> Option<u64> {
+            self.0.random()
+        }
+        fn reload_root(&mut self) {
+            self.0.reload_root();
+        }
+        fn waived(&self) -> &'static [Feature] {
+            &columen_hal::features::SMOKE_WAIVED
+        }
+    }
+    let mut m = Smoke(machine(&usual_map(), 2));
+    m.0.lacks = Some((1, 2, 1 << 21));
+    let mut log = String::new();
+    assert!(boot(&mut m, &mut log, HANDOVER).is_ok(), "{log}");
+    assert!(log.contains("SMOKE BUILD, NOT A KERNEL TO RUN: processor lacks x2apic, waived"));
+    assert!(log.ends_with("columen: boot ok\n"));
+    // Nothing is said of a feature that is there.
+    assert_eq!(log.matches("SMOKE BUILD").count(), 1);
+    let mut m = Smoke(machine(&usual_map(), 2));
+    m.0.lacks = Some((7, 1, 1 << 7));
+    let mut log = String::new();
+    assert!(matches!(
+        boot(&mut m, &mut log, HANDOVER),
+        Err(Stopped::Features(_))
+    ));
+    assert!(log.contains("STOP processor lacks smep"));
+    // And the kernel proper waives nothing.
+    let mut m = machine(&usual_map(), 2);
+    m.lacks = Some((1, 2, 1 << 21));
+    let (r, log) = run(&mut m);
+    assert!(matches!(r, Err(Stopped::Features(_))));
+    assert!(log.contains("STOP processor lacks x2apic") && !log.contains("SMOKE"));
+}
+
+#[test]
+fn a_control_register_that_does_not_take_stops_the_boot() {
+    let mut m = machine(&usual_map(), 4);
+    m.cr4 |= control::LEVELS_5;
+    let (r, log) = run(&mut m);
+    assert_eq!(
+        r.err(),
+        Some(Stopped::Control(control::Refused::FiveLevels))
+    );
+    assert!(log.contains("STOP control register"));
+    assert!(m.memory.stores.borrow().is_empty());
+}
+
+#[test]
+fn a_hand_over_that_is_not_one_stops_the_boot_with_the_tables_untouched() {
+    let mut m = machine(&usual_map(), 4);
+    m.memory.put_words(HANDOVER, &[7]);
+    let (r, log) = run(&mut m);
+    assert!(matches!(r, Err(Stopped::Handover(_))));
+    assert!(log.contains("STOP hand-over refused"));
+    assert!(m.memory.stores.borrow().is_empty());
+    assert_eq!(m.reloads, 0);
+    // A loader that mapped less than it says.
+    let mut m = machine(&usual_map(), 4);
+    m.direct = 8 * HUGE;
+    let (r, _) = run(&mut m);
+    assert_eq!(r.err(), Some(Stopped::DirectMap));
+    assert!(m.memory.stores.borrow().is_empty());
+}
+
+#[test]
+fn firmware_tables_that_cannot_be_used_stop_the_boot() {
+    let mut m = machine(&usual_map(), 4);
+    firmware(&m.memory, 4, false);
+    let (r, log) = run(&mut m);
+    assert!(matches!(r, Err(Stopped::Firmware(_))), "{log}");
+    assert!(log.contains("STOP firmware tables refused"));
+    let mut m = machine(&usual_map(), 0);
+    let (r, log) = run(&mut m);
+    assert!(matches!(r, Err(Stopped::Firmware(_))), "{log}");
+    assert!(log.contains("STOP"));
+    // One byte of the MADT changed.
+    let mut m = machine(&usual_map(), 4);
+    let at = ACPI + 0x100 + 40;
+    let word = m.memory.load(at);
+    m.memory.put_words(at, &[word ^ 1]);
+    let (r, _) = run(&mut m);
+    assert!(matches!(r, Err(Stopped::Firmware(_))));
+    // None of them made a kernel object.
+    assert_eq!(m.memory.stores.borrow().len(), 256);
+}
+
+#[test]
+fn a_processor_without_random_numbers_stops_the_boot() {
+    let mut m = machine(&usual_map(), 4);
+    m.random = None;
+    let (r, log) = run(&mut m);
+    assert_eq!(r.err(), Some(Stopped::NoRandom));
+    assert!(log.contains("STOP the processor gives no random numbers"));
+}
+
+#[test]
+fn too_little_memory_and_memory_in_too_many_pieces_stop_the_boot() {
+    let small = vec![
+        region(ROOT_TABLE, 0x1000, 2),
+        region(ACPI, 0x1_0000, 9),
+        region(0x10_0000, 0x4000, CONVENTIONAL),
+    ];
+    let mut m = machine(&small, 4);
+    let (r, log) = run(&mut m);
+    assert_eq!(r.err(), Some(Stopped::NoMemory));
+    assert!(log.contains("STOP not enough free memory"));
+    // Enough for the kernel, and the rest in 200 pieces of one page:
+    // 64 have a slot, and the others are far more than one part in a
+    // hundred.
+    let mut pieces = vec![
+        region(ROOT_TABLE, 0x1000, 2),
+        region(ACPI, 0x1_0000, 9),
+        region(0x4000_0000, 0x10_0000, CONVENTIONAL),
+    ];
+    for i in 0..200 {
+        pieces.push(region(0x10_0000 + i * 0x2000, 0x1000, CONVENTIONAL));
+    }
+    let mut m = machine(&pieces, 4);
+    let (r, log) = run(&mut m);
+    assert!(
+        matches!(r, Err(Stopped::Lost(lost)) if lost > 100 * 0x1000),
+        "{log}"
+    );
+    assert!(log.contains("fit in no block"));
+    // More pieces than the map's reader has room for is its own
+    // refusal.
+    let mut many = pieces.clone();
+    for i in 200..400 {
+        many.push(region(0x10_0000 + i * 0x2000, 0x1000, CONVENTIONAL));
+    }
+    let mut m = machine(&many, 4);
+    let (r, _) = run(&mut m);
+    assert!(matches!(r, Err(Stopped::Map(_))));
+    // The same with few enough pieces boots, and says what is lost.
+    pieces.truncate(3 + 40);
+    let mut m = machine(&pieces, 4);
+    let (r, log) = run(&mut m);
+    let b = r.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert_eq!(b.facts.lost, 0);
+    assert!(b.facts.blocks > 40);
+}
+
+/// What `Boot` is given can be said without the kernel: the type is
+/// the core's own, and a boot with no memory for the cores' blocks
+/// is not something this crate can write by accident.
+#[test]
+fn the_kernel_never_boots_without_the_cores_blocks() {
+    let source = include_str!("../src/lib.rs");
+    assert!(source.contains("cores: Some(core_memory(core_base)),"));
+    assert_eq!(source.matches("cores: Some(").count(), 1);
+    assert_eq!(source.matches("cores: None").count(), 0);
+    assert_eq!(source.matches("Boot {").count(), 1);
+    // Nor without its half of the top tables, nor without naming the
+    // device registers it keeps (which no test of a boot can see:
+    // they are out of free memory before the kernel is told).
+    assert_eq!(source.matches("kernel_half: Some(template),").count(), 1);
+    assert_eq!(source.matches("kernel_half: None").count(), 0);
+    assert_eq!(source.matches("        owned,\n    };").count(), 1);
+    assert_eq!(source.matches("owned: &[]").count(), 0);
+    let _: Option<Boot<'_>> = None;
+    let _: Option<Fault> = None;
+}

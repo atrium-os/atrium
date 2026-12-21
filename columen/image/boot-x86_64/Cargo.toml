@@ -1,0 +1,35 @@
+[package]
+name = "columen-image-boot-x86_64"
+description = "Columen's UEFI loader for x86-64: puts the kernel's image into memory, builds the kernel's page tables with columen-hal, passes on the firmware's memory map and ACPI pointer, and jumps. It decides nothing."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "columen-boot"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# For an emulator that lacks some of what the kernel needs: see
+# columen_hal::features::SMOKE_WAIVED. Goes with the kernel image's
+# feature of the same name.
+smoke = []
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[dependencies]
+columen-arch-x86_64 = { path = "../../arch-x86_64" }
+columen-hal = { path = "../../hal" }
+# The layouts of the firmware's tables, and nothing else: the calls
+# are made in src/firmware.rs. Not the `uefi` crate, which brings an
+# MPL-2.0 crate (ucs2) and procedural macros with it.
+uefi-raw = { version = "=0.18.0", default-features = false }

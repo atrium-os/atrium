@@ -11,5 +11,11 @@
 
 pub mod acpi;
 pub mod amdvi;
+pub mod elf;
+pub mod features;
+pub mod handover;
 pub mod memory;
+pub mod paging;
+pub mod ram;
+pub mod uart;
 pub mod x86_64;

@@ -1,0 +1,641 @@
+//! What the processor must have, and what its control registers are
+//! set to (hardware layer design, decision H-D2).
+//!
+//! The kernel does not run on a processor that lacks one of the
+//! features below: it says which on the serial port and stops. There
+//! is no second code path for an older machine. The values of CR0,
+//! CR4 and EFER are constants here; the kernel writes them once on
+//! each core, reads them back and stops if they did not take.
+//!
+//! Leaves and bits: Intel SDM volume 2, CPUID; AMD APM volume 3,
+//! appendix E.
+
+/// One thing the processor must have.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Feature {
+    /// Model-specific registers, the time stamp counter, a local APIC.
+    Basics,
+    /// Global pages.
+    GlobalPages,
+    /// The page attribute table.
+    Pat,
+    /// The local APIC's register interface by MSR.
+    X2Apic,
+    /// A timer that fires at a value of the time stamp counter.
+    TscDeadline,
+    /// Saving extended state by `XSAVE`.
+    Xsave,
+    /// The compact, supervisor form of it.
+    Xsaves,
+    /// Random numbers from the processor: `RDRAND` or `RDSEED`.
+    Random,
+    /// `RDFSBASE` and its kin.
+    FsGsBase,
+    /// No execution of user pages by the kernel.
+    Smep,
+    /// No access to user pages by the kernel.
+    Smap,
+    /// No reading of descriptor tables by user code.
+    Umip,
+    /// `SYSCALL`.
+    Syscall,
+    /// Pages that cannot be executed.
+    NoExecute,
+    /// Pages of 1 GiB.
+    HugePages,
+    /// `RDTSCP`.
+    Rdtscp,
+    /// Long mode.
+    LongMode,
+    /// A time stamp counter that runs at one rate in every state.
+    InvariantTsc,
+}
+
+/// Every feature, in the order the bits of [`Missing`] are in.
+pub const ALL: [Feature; 18] = [
+    Feature::Basics,
+    Feature::GlobalPages,
+    Feature::Pat,
+    Feature::X2Apic,
+    Feature::TscDeadline,
+    Feature::Xsave,
+    Feature::Xsaves,
+    Feature::Random,
+    Feature::FsGsBase,
+    Feature::Smep,
+    Feature::Smap,
+    Feature::Umip,
+    Feature::Syscall,
+    Feature::NoExecute,
+    Feature::HugePages,
+    Feature::Rdtscp,
+    Feature::LongMode,
+    Feature::InvariantTsc,
+];
+
+/// What a smoke build does without: the features an emulator that
+/// translates instructions lacks, none of which the boot of one
+/// core touches. Each needs the real thing from the step that uses
+/// it on (the timer and interrupts, extended state).
+pub const SMOKE_WAIVED: [Feature; 4] = [
+    Feature::X2Apic,
+    Feature::TscDeadline,
+    Feature::Xsaves,
+    Feature::InvariantTsc,
+];
+
+impl Feature {
+    /// A name for the boot log.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Feature::Basics => "msr+tsc+apic",
+            Feature::GlobalPages => "pge",
+            Feature::Pat => "pat",
+            Feature::X2Apic => "x2apic",
+            Feature::TscDeadline => "tsc-deadline",
+            Feature::Xsave => "xsave",
+            Feature::Xsaves => "xsaves",
+            Feature::Random => "rdrand|rdseed",
+            Feature::FsGsBase => "fsgsbase",
+            Feature::Smep => "smep",
+            Feature::Smap => "smap",
+            Feature::Umip => "umip",
+            Feature::Syscall => "syscall",
+            Feature::NoExecute => "nx",
+            Feature::HugePages => "pdpe1gb",
+            Feature::Rdtscp => "rdtscp",
+            Feature::LongMode => "long-mode",
+            Feature::InvariantTsc => "invariant-tsc",
+        }
+    }
+
+    /// Where it is reported: the leaf, the subleaf, which of the four
+    /// registers (0 EAX to 3 EDX), and the bits that must all be set
+    /// or, for [`Feature::Random`] alone, any of which.
+    const fn place(self) -> (u32, u32, usize, u32) {
+        const EAX: usize = 0;
+        const EBX: usize = 1;
+        const ECX: usize = 2;
+        const EDX: usize = 3;
+        match self {
+            Feature::Basics => (1, 0, EDX, 1 << 4 | 1 << 5 | 1 << 9),
+            Feature::GlobalPages => (1, 0, EDX, 1 << 13),
+            Feature::Pat => (1, 0, EDX, 1 << 16),
+            Feature::X2Apic => (1, 0, ECX, 1 << 21),
+            Feature::TscDeadline => (1, 0, ECX, 1 << 24),
+            Feature::Xsave => (1, 0, ECX, 1 << 26),
+            Feature::Xsaves => (0xd, 1, EAX, 1 << 3),
+            // RDRAND is in leaf 1; RDSEED, in leaf 7, is looked for
+            // beside it in `missing`.
+            Feature::Random => (1, 0, ECX, 1 << 30),
+            Feature::FsGsBase => (7, 0, EBX, 1 << 0),
+            Feature::Smep => (7, 0, EBX, 1 << 7),
+            Feature::Smap => (7, 0, EBX, 1 << 20),
+            Feature::Umip => (7, 0, ECX, 1 << 2),
+            Feature::Syscall => (0x8000_0001, 0, EDX, 1 << 11),
+            Feature::NoExecute => (0x8000_0001, 0, EDX, 1 << 20),
+            Feature::HugePages => (0x8000_0001, 0, EDX, 1 << 26),
+            Feature::Rdtscp => (0x8000_0001, 0, EDX, 1 << 27),
+            Feature::LongMode => (0x8000_0001, 0, EDX, 1 << 29),
+            Feature::InvariantTsc => (0x8000_0007, 0, EDX, 1 << 8),
+        }
+    }
+}
+
+/// The features a processor lacks: one bit for each of [`ALL`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Missing(u32);
+
+impl Missing {
+    /// Whether nothing is missing.
+    #[must_use]
+    pub const fn none(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The same without the features named: for a build that runs
+    /// under an emulator that lacks them and says so with every line
+    /// (see [`SMOKE_WAIVED`]). The kernel proper is never built so.
+    #[must_use]
+    pub fn without(self, waived: &[Feature]) -> Missing {
+        let mut left = self.0;
+        let mut bit = 1u32;
+        for f in ALL {
+            if waived.contains(&f) {
+                left &= !bit;
+            }
+            bit = bit.wrapping_shl(1);
+        }
+        Missing(left)
+    }
+
+    /// The missing ones, in the order of [`ALL`].
+    pub fn iter(self) -> impl Iterator<Item = Feature> {
+        ALL.into_iter()
+            .enumerate()
+            .filter(move |(i, _)| {
+                u32::try_from(*i)
+                    .ok()
+                    .and_then(|i| 1u32.checked_shl(i))
+                    .is_some_and(|bit| self.0 & bit != 0)
+            })
+            .map(|(_, f)| f)
+    }
+}
+
+/// What the processor lacks. `cpuid(leaf, subleaf)` gives EAX, EBX,
+/// ECX and EDX in that order. A leaf beyond the highest the processor
+/// reports is not asked for (its answer would be another leaf's): the
+/// features in it are missing.
+pub fn missing(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> Missing {
+    let highest = |leaf: u32| {
+        let first = leaf & 0x8000_0000;
+        cpuid(first, 0).first().copied().unwrap_or(0)
+    };
+    let has = |(leaf, subleaf, register, bits): (u32, u32, usize, u32)| {
+        // The highest leaf of the extended range is a number of that
+        // range; one below it means there is none.
+        leaf <= highest(leaf)
+            && cpuid(leaf, subleaf)
+                .get(register)
+                .is_some_and(|r| r & bits == bits)
+    };
+    let mut lacks = 0u32;
+    let mut bit = 1u32;
+    for f in ALL {
+        let there = match f {
+            Feature::Random => has(f.place()) || has((7, 0, 1, 1 << 18)),
+            _ => has(f.place()),
+        };
+        if !there {
+            lacks |= bit;
+        }
+        bit = bit.wrapping_shl(1);
+    }
+    Missing(lacks)
+}
+
+/// The control registers' values, the same on every core.
+pub mod control {
+    /// CR0: protected mode, paging, write protection in the kernel
+    /// too, native x87 errors, and the bits a 64-bit processor needs
+    /// set. Caches on. No trap on the first use of extended state:
+    /// registers are switched eagerly (decision H-D2).
+    pub const CR0: u64 = 1 << 0 | 1 << 1 | 1 << 4 | 1 << 5 | 1 << 16 | 1 << 31;
+    /// CR4: physical address extension, global pages, the two bits
+    /// that say the kernel handles SSE state and its exceptions,
+    /// UMIP, FSGSBASE, OSXSAVE, SMEP, SMAP. Nothing else: no
+    /// virtual-8086 extensions, no user `RDTSC` restriction, no
+    /// PCID (decision H-D2), no machine-check exception until there
+    /// is a stack for it (step H3).
+    pub const CR4: u64 =
+        1 << 5 | 1 << 7 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 16 | 1 << 18 | 1 << 20 | 1 << 21;
+    /// The number of the extended feature enable register.
+    pub const EFER: u32 = 0xc000_0080;
+    /// What is written to it: `SYSCALL`, long mode, no-execute.
+    pub const EFER_VALUE: u64 = 1 << 0 | 1 << 8 | 1 << 11;
+    /// What it reads back as: the processor adds "long mode active".
+    pub const EFER_READS: u64 = EFER_VALUE | 1 << 10;
+    /// The bits of EFER the comparison looks at: the four above. The
+    /// others are the processor's, or come with later steps
+    /// (automatic IBRS, step H3).
+    pub const EFER_MASK: u64 = 1 << 0 | 1 << 8 | 1 << 10 | 1 << 11;
+
+    /// Whether a control register took its value: every bit that
+    /// must be set is set, and of the bits this kernel knows, no
+    /// other. `known` is every bit the kernel has an opinion on.
+    #[must_use]
+    pub const fn took(read: u64, wanted: u64, known: u64) -> bool {
+        read & known == wanted & known
+    }
+
+    /// The bits of CR0 the kernel has an opinion on: those it sets,
+    /// and emulation, task-switched, not-write-through and
+    /// cache-disable, which must be clear.
+    pub const CR0_KNOWN: u64 = CR0 | 1 << 2 | 1 << 3 | 1 << 29 | 1 << 30;
+    /// The bits of CR4 the kernel has an opinion on: those it sets,
+    /// and the virtual-8086 pair, the time stamp restriction, five
+    /// levels of tables, PCID and the two kinds of protection keys,
+    /// which must be clear.
+    pub const CR4_KNOWN: u64 =
+        CR4 | 1 << 0 | 1 << 1 | 1 << 2 | LEVELS_5 | 1 << 17 | 1 << 22 | 1 << 24;
+    /// CR4: five levels of page tables. It cannot be changed while
+    /// paging is on; the kernel's tables have four, so a machine
+    /// handed over with it set is refused.
+    pub const LEVELS_5: u64 = 1 << 12;
+
+    /// The control registers of one core, as the architecture crate
+    /// gives them.
+    pub trait Registers {
+        /// Read CR0.
+        fn cr0(&self) -> u64;
+        /// Write CR0.
+        fn set_cr0(&mut self, value: u64);
+        /// Read CR4.
+        fn cr4(&self) -> u64;
+        /// Write CR4.
+        fn set_cr4(&mut self, value: u64);
+        /// Read a model-specific register.
+        fn msr(&self, number: u32) -> u64;
+        /// Write one.
+        fn set_msr(&mut self, number: u32, value: u64);
+    }
+
+    /// A register that did not take its value, and what it read.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Refused {
+        /// The machine was handed over with five levels of tables.
+        FiveLevels,
+        /// EFER.
+        Efer(u64),
+        /// CR4.
+        Cr4(u64),
+        /// CR0.
+        Cr0(u64),
+    }
+
+    /// Set the control registers of this core and read them back.
+    /// The bits the kernel has no opinion on stay as they were found.
+    /// EFER goes first: the kernel's page tables use the no-execute
+    /// bit, which is a reserved bit until EFER allows it. Call it
+    /// only on a processor that lacks no feature.
+    ///
+    /// # Errors
+    /// The register that did not read back as written; the ones
+    /// after it are not touched.
+    pub fn apply(r: &mut impl Registers) -> Result<(), Refused> {
+        if r.cr4() & LEVELS_5 != 0 {
+            return Err(Refused::FiveLevels);
+        }
+        let efer = r.msr(EFER) | EFER_VALUE;
+        r.set_msr(EFER, efer);
+        let read = r.msr(EFER);
+        if !took(read, EFER_READS, EFER_MASK) {
+            return Err(Refused::Efer(read));
+        }
+        r.set_cr4(r.cr4() & !CR4_KNOWN | CR4);
+        let read = r.cr4();
+        if !took(read, CR4, CR4_KNOWN) {
+            return Err(Refused::Cr4(read));
+        }
+        r.set_cr0(r.cr0() & !CR0_KNOWN | CR0);
+        let read = r.cr0();
+        if !took(read, CR0, CR0_KNOWN) {
+            return Err(Refused::Cr0(read));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::panic
+)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+
+    /// A processor with everything, as leaves.
+    fn full(leaf: u32, subleaf: u32) -> [u32; 4] {
+        match (leaf, subleaf) {
+            (0, _) => [0xd, 0, 0, 0],
+            (1, _) => [
+                0,
+                0,
+                1 << 21 | 1 << 24 | 1 << 26 | 1 << 30,
+                1 << 4 | 1 << 5 | 1 << 9 | 1 << 13 | 1 << 16,
+            ],
+            (7, 0) => [0, 1 << 0 | 1 << 7 | 1 << 18 | 1 << 20, 1 << 2, 0],
+            (0xd, 1) => [1 << 3, 0, 0, 0],
+            (0x8000_0000, _) => [0x8000_0008, 0, 0, 0],
+            (0x8000_0001, _) => [0, 0, 0, 1 << 11 | 1 << 20 | 1 << 26 | 1 << 27 | 1 << 29],
+            (0x8000_0007, _) => [0, 0, 0, 1 << 8],
+            // A leaf that is not there answers with all ones here, so
+            // that asking for one is seen.
+            _ => [u32::MAX; 4],
+        }
+    }
+
+    #[test]
+    fn a_processor_with_everything_lacks_nothing() {
+        let m = missing(full);
+        assert!(m.none(), "{:?}", m.iter().collect::<Vec<_>>());
+    }
+
+    /// Each bit that is looked at, cleared alone, is one feature
+    /// missing and no other; so no feature rests on a bit that is not
+    /// looked at, and none on another's.
+    #[test]
+    fn each_bit_cleared_alone_is_one_feature_missing() {
+        let mut seen = Vec::new();
+        for (leaf, subleaf) in [(1, 0), (7, 0), (0xd, 1), (0x8000_0001, 0), (0x8000_0007, 0)] {
+            for register in 0..4 {
+                for bit in 0..32 {
+                    if full(leaf, subleaf)[register] & 1 << bit == 0 {
+                        continue;
+                    }
+                    let without = |l: u32, s: u32| {
+                        let mut r = full(l, s);
+                        if (l, s) == (leaf, subleaf) {
+                            r[register] &= !(1 << bit);
+                        }
+                        r
+                    };
+                    let lacks: Vec<Feature> = missing(without).iter().collect();
+                    // Either source of random numbers is enough.
+                    let random =
+                        (leaf, register, bit) == (1, 2, 30) || (leaf, register, bit) == (7, 1, 18);
+                    if random {
+                        assert!(lacks.is_empty());
+                    } else {
+                        assert_eq!(lacks.len(), 1, "{leaf:x} {register} {bit}");
+                        seen.push(lacks[0]);
+                    }
+                }
+            }
+        }
+        // Basics is three bits; every other feature but Random was
+        // seen once.
+        for f in ALL {
+            let n = seen.iter().filter(|s| **s == f).count();
+            let want = match f {
+                Feature::Basics => 3,
+                Feature::Random => 0,
+                _ => 1,
+            };
+            assert_eq!(n, want, "{f:?}");
+        }
+        let neither = |l: u32, s: u32| {
+            let mut r = full(l, s);
+            if l == 1 {
+                r[2] &= !(1 << 30);
+            }
+            if l == 7 {
+                r[1] &= !(1 << 18);
+            }
+            r
+        };
+        assert_eq!(
+            missing(neither).iter().collect::<Vec<_>>(),
+            [Feature::Random]
+        );
+    }
+
+    /// A leaf beyond the highest reported is not believed, whatever
+    /// asking for it returns.
+    #[test]
+    fn a_leaf_the_processor_does_not_report_is_not_asked() {
+        let short = |l: u32, s: u32| match l {
+            0 => [6, 0, 0, 0],
+            _ => full(l, s),
+        };
+        let lacks: Vec<Feature> = missing(short).iter().collect();
+        assert_eq!(
+            lacks,
+            [
+                Feature::Xsaves,
+                Feature::FsGsBase,
+                Feature::Smep,
+                Feature::Smap,
+                Feature::Umip
+            ]
+        );
+        let no_extended = |l: u32, s: u32| match l {
+            0x8000_0000 => [0x8000_0001, 0, 0, 0],
+            _ => full(l, s),
+        };
+        assert_eq!(
+            missing(no_extended).iter().collect::<Vec<_>>(),
+            [Feature::InvariantTsc]
+        );
+        // A processor with no extended range at all answers the
+        // question for its highest leaf with some other leaf's
+        // numbers.
+        let none = |l: u32, s: u32| match l {
+            0x8000_0000 => [0xd, 0, 0, 0],
+            _ => full(l, s),
+        };
+        assert_eq!(missing(none).iter().count(), 6);
+        let nothing = missing(|_, _| [0; 4]);
+        assert_eq!(nothing.iter().count(), ALL.len());
+    }
+
+    #[test]
+    fn every_feature_has_its_own_name() {
+        for (i, a) in ALL.iter().enumerate() {
+            assert!(!a.name().is_empty());
+            for b in &ALL[i + 1..] {
+                assert_ne!(a.name(), b.name());
+            }
+        }
+    }
+
+    /// The constants against the manuals' bit names, written out a
+    /// second time, and the comparison that reads them back.
+    #[test]
+    fn the_control_registers_values_are_what_the_design_says() {
+        use control::*;
+        assert_eq!(CR0, 0x8001_0033);
+        assert_eq!(CR4, 0x0035_0ea0);
+        assert_eq!(EFER_VALUE, 0x901);
+        assert_eq!(EFER_READS, 0xd01);
+        assert_eq!(CR0 & CR0_KNOWN, CR0);
+        assert_eq!(CR4 & CR4_KNOWN, CR4);
+        assert!(took(CR0, CR0, CR0_KNOWN));
+        // A bit the kernel has no opinion on does not matter.
+        assert!(took(CR0 | 1 << 18, CR0, CR0_KNOWN));
+        // One it wants and did not get, or wants clear and found set.
+        assert!(!took(CR0 & !(1 << 16), CR0, CR0_KNOWN));
+        assert!(!took(CR0 | 1 << 30, CR0, CR0_KNOWN));
+        assert!(!took(CR4 & !(1 << 21), CR4, CR4_KNOWN));
+        assert!(!took(CR4 | 1 << 17, CR4, CR4_KNOWN));
+        assert!(!took(CR4 | LEVELS_5, CR4, CR4_KNOWN));
+        assert!(took(EFER_READS | 1 << 12, EFER_READS, EFER_MASK));
+        assert!(!took(EFER_VALUE, EFER_READS, EFER_MASK));
+    }
+
+    /// Registers that keep what is written, but for bits that are
+    /// stuck at a value.
+    #[derive(Default)]
+    struct Fake {
+        cr0: u64,
+        cr4: u64,
+        efer: u64,
+        stuck_clear: [u64; 3],
+        stuck_set: [u64; 3],
+        writes: Vec<(&'static str, u64)>,
+    }
+
+    impl control::Registers for Fake {
+        fn cr0(&self) -> u64 {
+            self.cr0
+        }
+        fn set_cr0(&mut self, value: u64) {
+            self.writes.push(("cr0", value));
+            self.cr0 = value & !self.stuck_clear[0] | self.stuck_set[0];
+        }
+        fn cr4(&self) -> u64 {
+            self.cr4
+        }
+        fn set_cr4(&mut self, value: u64) {
+            self.writes.push(("cr4", value));
+            self.cr4 = value & !self.stuck_clear[1] | self.stuck_set[1];
+        }
+        fn msr(&self, number: u32) -> u64 {
+            assert_eq!(number, control::EFER);
+            self.efer
+        }
+        fn set_msr(&mut self, number: u32, value: u64) {
+            assert_eq!(number, control::EFER);
+            self.writes.push(("efer", value));
+            // Long mode active follows long mode enabled and paging.
+            let active = if value & 1 << 8 != 0 { 1 << 10 } else { 0 };
+            self.efer = (value & !(1 << 10) | active) & !self.stuck_clear[2] | self.stuck_set[2];
+        }
+    }
+
+    /// A machine as firmware leaves one: long mode, paging, caches
+    /// on, some bits the kernel wants and some it does not.
+    fn firmware() -> Fake {
+        Fake {
+            cr0: 0x8001_0033 | 1 << 18 | 1 << 3,
+            cr4: 1 << 5 | 1 << 6 | 1 << 9 | 1 << 10 | 1 << 13 | 1 << 3,
+            efer: 1 << 8 | 1 << 10,
+            ..Fake::default()
+        }
+    }
+
+    #[test]
+    fn the_registers_are_set_in_order_and_keep_what_is_not_the_kernels() {
+        use control::*;
+        let mut f = firmware();
+        assert_eq!(apply(&mut f), Ok(()));
+        let names: Vec<&str> = f.writes.iter().map(|w| w.0).collect();
+        assert_eq!(names, ["efer", "cr4", "cr0"]);
+        assert_eq!(f.efer, EFER_READS);
+        // Machine check, VMX enable and debugging extensions (bit 3)
+        // were on and are no business of this step: they stay.
+        assert_eq!(f.cr4, CR4 | 1 << 6 | 1 << 13 | 1 << 3);
+        // Alignment mask stays; task-switched goes.
+        assert_eq!(f.cr0, CR0 | 1 << 18);
+        // Again changes nothing.
+        let (cr0, cr4, efer) = (f.cr0, f.cr4, f.efer);
+        assert_eq!(apply(&mut f), Ok(()));
+        assert_eq!((f.cr0, f.cr4, f.efer), (cr0, cr4, efer));
+    }
+
+    #[test]
+    fn a_register_that_does_not_take_its_value_stops_the_rest() {
+        use control::*;
+        // Each bit the kernel sets, stuck clear; each it clears,
+        // stuck set.
+        for (which, wanted, known) in [(0, CR0, CR0_KNOWN), (1, CR4, CR4_KNOWN & !LEVELS_5)] {
+            for bit in 0..64 {
+                if known & 1 << bit == 0 {
+                    continue;
+                }
+                let mut f = firmware();
+                if wanted & 1 << bit != 0 {
+                    f.stuck_clear[which] = 1 << bit;
+                } else {
+                    f.stuck_set[which] = 1 << bit;
+                }
+                let refused = apply(&mut f).unwrap_err();
+                if which == 0 {
+                    assert!(matches!(refused, Refused::Cr0(_)), "{bit}");
+                } else {
+                    assert!(matches!(refused, Refused::Cr4(_)), "{bit}");
+                    assert!(f.writes.iter().all(|w| w.0 != "cr0"), "cr0 after {bit}");
+                }
+            }
+        }
+        for bit in [0, 11] {
+            let mut f = firmware();
+            f.stuck_clear[2] = 1 << bit;
+            assert!(matches!(apply(&mut f), Err(Refused::Efer(_))));
+            assert_eq!(f.writes.len(), 1);
+        }
+        // Five levels of tables: nothing is written at all.
+        let mut f = firmware();
+        f.cr4 |= LEVELS_5;
+        assert_eq!(apply(&mut f), Err(Refused::FiveLevels));
+        assert!(f.writes.is_empty());
+    }
+
+    #[test]
+    fn waiving_takes_out_the_features_named_and_no_others() {
+        let nothing = missing(|_, _| [0; 4]);
+        let left: Vec<Feature> = nothing.without(&SMOKE_WAIVED).iter().collect();
+        assert_eq!(left.len(), ALL.len() - 4);
+        assert!(SMOKE_WAIVED.iter().all(|f| !left.contains(f)));
+        assert_eq!(nothing.without(&[]), nothing);
+        assert!(missing(full).without(&SMOKE_WAIVED).none());
+        // What an emulator lacks, and one thing more.
+        let emulator = |l: u32, s: u32| {
+            let mut r = full(l, s);
+            match l {
+                1 => r[2] &= !(1 << 21 | 1 << 24),
+                7 => r[1] &= !(1 << 20),
+                0xd => r[0] = 0,
+                0x8000_0007 => r[3] = 0,
+                _ => {}
+            }
+            r
+        };
+        assert_eq!(missing(emulator).iter().count(), 5);
+        assert_eq!(
+            missing(emulator)
+                .without(&SMOKE_WAIVED)
+                .iter()
+                .collect::<Vec<_>>(),
+            [Feature::Smap]
+        );
+    }
+}

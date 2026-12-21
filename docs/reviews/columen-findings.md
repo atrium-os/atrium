@@ -2692,3 +2692,67 @@ outside its tests.
   the asking core itself stops the machine (`Broken::WrongCore`).
 - **Open, H2:** one XSAVE mask for all cores, checked on each as it comes up;
   `translating` tied to the bind call when DMA domains get numbers (H5).
+
+## Step H2: first boot on one core (2026-12-21)
+
+As built: `docs/spec/columen-hal.md` §10d. Unsafe code: `columen/TRUSTED.md`,
+"Unsafe code". Not yet reviewed.
+
+- **Built.** Seven modules in `columen-hal` (`features`, `uart`, `paging`, `elf`,
+  `handover`, `ram`, and three functions in `memory`), the crates
+  `columen-kernel` (the boot, safe, host-tested) and `columen-arch-x86_64` (the
+  primitives), and the two images in `columen/image/`. A smoke build boots
+  under QEMU 8.2 with OVMF on three processors and 768 MiB to "boot ok":
+  `sh scripts/columen-smoke.sh`, 14 checks; with `COLUMEN_SMOKE_CPU=qemu64` it
+  fails as it must (the loader stops and names what the processor lacks).
+- **The review's three answers on memory, taken in.** The kernel's device
+  registers (local APIC, IOAPICs, IOMMU registers, ECAM ranges) are in
+  `Boot.owned` and out of free memory; at most 64 blocks, what fits in none is
+  counted and said, and more than a hundredth lost stops the boot; the boot
+  information for the root task is H3's, with the list the review gave.
+- **C-H2-1 (mine, closed): the `uefi` crate brings an MPL-2.0 crate.** The
+  design chose `uefi` after checking its own licence. The licence audit, run
+  when the loader was first built, failed on `ucs2` beneath it. The loader now
+  uses only the table layouts of `uefi-raw` and makes its six firmware calls
+  itself. Lesson: audit the whole tree of a dependency before a design names
+  it, not the crate's own licence line.
+- **C-H2-2 (mine, closed): the lint check could not see a crate that left the
+  lints out.** The gate looked for a crate that overrides the workspace's
+  safety lints, and would have passed a crate that simply did not take them.
+  It now requires `[lints] workspace = true` of every crate but the three
+  with unsafe code, and of those the three lints that hold each unsafe block
+  to one thing with its reason.
+- **C-H2-3 (mine, open, for the review): the loader's tables are the
+  kernel's.** The kernel runs for good on page tables the loader built (with
+  the hal's builder), and checks of them only what the hand-over says. A
+  kernel that rebuilt its own tables from free memory, as the design had it,
+  would trust the loader for one jump only. Kept as built because it is one
+  builder instead of two and the loader is in the trusted base either way
+  (it placed the kernel's image); to be decided with the review.
+- **C-H2-4 (mine, open, H3): the direct map covers device registers as
+  ordinary cached memory**, and the boot stack has no guard page. Nothing
+  touches a register yet. Both must be gone before the first one is touched.
+- **C-H2-5 (mine, open, H3): a fault resets the machine.** There is no IDT;
+  the kernel runs on the firmware's GDT. The smoke run ends a reset as a
+  failed run (`-no-reboot`).
+- **Planted faults: 80, 77 found** (`/tmp/k1m/runh2.py` in the session that
+  built it). First pass 67 of 81; the escapes led to: a test that no entry at
+  any level of the kernel's tables has the user bit (two faults had hidden
+  behind the walk, which reports "user" only when every level says so); a
+  hand-over with only one of the two seeds set though unseeded; each word of
+  both sources of the key changed alone (a key made without the processor's
+  second number had passed); the kernel's half found word for word in the
+  template page; a machine whose firmware names an IOMMU, a range of
+  configuration space and a range asked for a device, all inside memory the
+  map calls free; and two checks of the source, for the half and the owned
+  list, which no boot can show to be missing. One fault showed a condition
+  that could not matter (the top bit of the highest CPUID leaf compared after
+  the leaf itself), which was removed. Not found, and why: a 4 KiB page asked
+  for under a 1 GiB page (no caller can ask: the image's range and the direct
+  map share no entry of the top table); the search for the free range that
+  holds an address stepping one range early (ranges that touch are one range);
+  an unaligned address in `Ram` (the address type has none).
+- **Vaahana.** Not run there yet. The ordinary build needs x2APIC, the TSC
+  deadline timer, `XSAVES` and an invariant TSC, which QEMU without hardware
+  virtualisation lacks; whether Vaahana's x86 machine has them is not known.
+  With hardware virtualisation on an AMD host they come from the processor.

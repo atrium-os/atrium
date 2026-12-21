@@ -1,0 +1,23 @@
+# Columen's images: the kernel as a program for a bare x86-64 machine
+# and the UEFI loader that starts it. A workspace of its own, because
+# neither builds for a host: `sh scripts/columen-image.sh` builds
+# both. Everything they do that can be decided on a host is in the
+# crates of the workspace above.
+[workspace]
+resolver = "2"
+members = ["boot-x86_64", "kernel-x86_64"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug-assertions = true
+overflow-checks = true

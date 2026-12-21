@@ -123,8 +123,17 @@ impl Free {
     /// [`Error::BadRegion`], [`Error::TooMany`]. Nothing is then
     /// known to be free.
     pub fn from_map(map: &[Region]) -> Result<Free, Error> {
+        Free::from_regions(map.iter().copied())
+    }
+
+    /// The same, for a map that is not an array: it is gone through
+    /// twice.
+    ///
+    /// # Errors
+    /// As [`Free::from_map`].
+    pub fn from_regions(map: impl Iterator<Item = Region> + Clone) -> Result<Free, Error> {
         let mut free = Free::none();
-        for r in map.iter().filter(|r| r.free() && r.bytes != 0) {
+        for r in map.clone().filter(|r| r.free() && r.bytes != 0) {
             let end = r.base.checked_add(r.bytes).ok_or(Error::BadRegion)?;
             let start = up(r.base).ok_or(Error::BadRegion)?.max(LOWEST);
             let end = down(end).min(limit());
@@ -132,7 +141,7 @@ impl Free {
                 free.add(start, end)?;
             }
         }
-        for r in map.iter().filter(|r| !r.free() && r.bytes != 0) {
+        for r in map.filter(|r| !r.free() && r.bytes != 0) {
             // An end that cannot be said takes everything above.
             let end = r.base.checked_add(r.bytes).and_then(up).unwrap_or(u64::MAX);
             free.remove(down(r.base), end)?;
@@ -257,6 +266,53 @@ impl Free {
             return Some(at);
         }
         None
+    }
+
+    /// Whether every byte of `base..base + bytes` is free.
+    #[must_use]
+    pub fn holds(&self, base: u64, bytes: u64) -> bool {
+        let Some(end) = base.checked_add(bytes) else {
+            return false;
+        };
+        let ranges = self.ranges.get(..self.count).unwrap_or(&[]);
+        // The first range that ends beyond the base is the only one
+        // that can hold it: the ranges are in order and do not touch.
+        let i = ranges.partition_point(|&(_, e)| e <= base);
+        bytes != 0 && ranges.get(i).is_some_and(|&(s, e)| s <= base && end <= e)
+    }
+
+    /// The largest blocks of the free memory, as many as `into` has
+    /// room for, largest first; of two the same size the lower
+    /// first. Returns how many there are and how many bytes of free
+    /// memory are in none of them. A kernel has a slot for each block
+    /// it hands out, and a map in many small pieces has more blocks
+    /// than slots: the smallest are left, and the caller says how
+    /// much that was (review of C-H1-1).
+    pub fn largest_blocks(&self, most: u8, into: &mut [Block]) -> (usize, u64) {
+        let (mut count, mut lost) = (0usize, 0u64);
+        let size = |b: &Block| 1u64.checked_shl(u32::from(b.bits)).unwrap_or(0);
+        for block in self.blocks(most) {
+            // Where it goes: after every block at least as large.
+            let kept = into.get(..count).unwrap_or(&[]);
+            let at = kept.partition_point(|k| k.bits >= block.bits);
+            if at >= into.len() {
+                lost = lost.saturating_add(size(&block));
+                continue;
+            }
+            if count == into.len() {
+                // The smallest, which is the last, makes room.
+                if let Some(last) = into.last() {
+                    lost = lost.saturating_add(size(last));
+                }
+                count = count.saturating_sub(1);
+            }
+            into.copy_within(at..count, at.saturating_add(1));
+            if let Some(place) = into.get_mut(at) {
+                *place = block;
+            }
+            count = count.saturating_add(1);
+        }
+        (count, lost)
     }
 
     /// The free memory as blocks, each as large as its place allows
@@ -646,5 +702,70 @@ mod tests {
             took > 1000 && refused > 1000 && split > 100,
             "{took} {refused} {split}"
         );
+    }
+
+    #[test]
+    fn holds_is_true_for_bytes_inside_one_free_range_only() {
+        let f = Free::from_map(&[
+            free(0x10_0000, 0x10_0000),
+            free(0x40_0000, 0x1000),
+            free(0x40_1000, 0x1000),
+        ])
+        .unwrap();
+        assert_eq!(
+            f.ranges().collect::<Vec<_>>(),
+            [(0x10_0000, 0x20_0000), (0x40_0000, 0x40_2000)]
+        );
+        for (base, bytes, held) in [
+            (0x10_0000, 8, true),
+            (0x1f_fff8, 8, true),
+            (0x1f_fff9, 8, false),
+            (0x20_0000, 8, false),
+            (0x0f_fff8, 8, false),
+            (0x0f_fff8, 16, false),
+            (0x10_0000, 0x10_0000, true),
+            (0x10_0000, 0x10_0001, false),
+            (0x40_0ff8, 16, true),
+            (0x40_1ff8, 8, true),
+            (0x40_2000, 8, false),
+            (0x30_0000, 8, false),
+            (0, 8, false),
+            (0x10_0000, 0, false),
+            (u64::MAX - 3, 8, false),
+            (0x10_0000, u64::MAX, false),
+        ] {
+            assert_eq!(f.holds(base, bytes), held, "{base:x} {bytes:x}");
+        }
+        assert!(!Free::none().holds(0x10_0000, 8));
+    }
+
+    /// The largest blocks are the same as all blocks sorted, cut to
+    /// the room there is, and what is lost is the rest.
+    #[test]
+    fn the_largest_blocks_are_the_largest_and_the_rest_is_counted() {
+        let mut rng = Rng(77);
+        for round in 0..300 {
+            let mut map = Vec::new();
+            for _ in 0..rng.below(12) + 1 {
+                map.push(free(
+                    0x10_0000 + rng.below(1 << 16) * 0x1000,
+                    (rng.below(1 << 10) + 1) * 0x1000,
+                ));
+            }
+            let f = Free::from_map(&map).unwrap();
+            let mut all: Vec<Block> = f.blocks(30).collect();
+            all.sort_by(|a, b| b.bits.cmp(&a.bits).then(a.base.cmp(&b.base)));
+            for room in [0usize, 1, 2, 5, 16, 64, 4096] {
+                let mut into = std::vec![Block { base: 0, bits: 0 }; room];
+                let (count, lost) = f.largest_blocks(30, &mut into);
+                let want = &all[..room.min(all.len())];
+                assert_eq!(&into[..count], want, "round {round} room {room}");
+                let kept: u64 = want.iter().map(|b| 1u64 << b.bits).sum();
+                assert_eq!(lost, f.bytes() - kept);
+                if room >= all.len() {
+                    assert_eq!(lost, 0);
+                }
+            }
+        }
     }
 }

@@ -1,0 +1,322 @@
+//! Columen on x86-64: the primitives (hardware layer design, decision
+//! H-D1).
+//!
+//! This is the only crate of the kernel with `unsafe` code. Each
+//! `unsafe` block is one instruction or one access to memory, has a
+//! `SAFETY:` comment, and a row in `columen/TRUSTED.md`; the check
+//! script counts the blocks and compares the number with the ledger.
+//! Nothing here decides anything: which value goes into a control
+//! register, which address is memory, in which order things happen is
+//! all in `columen-hal`, in safe code that runs under test on a host.
+//!
+//! What the type system cannot say is said once, at [`Core::take`]:
+//! whoever calls it promises the machine is in the state the
+//! primitives need. Everything else is a safe method on the values
+//! made there.
+#![no_std]
+#![cfg(target_arch = "x86_64")]
+
+use columen_hal::features::control::Registers;
+use columen_hal::paging::DIRECT;
+use columen_hal::ram::Words;
+use columen_hal::uart::Ports;
+use core::arch::asm;
+
+/// One processor core, in the kernel's hands.
+#[derive(Debug)]
+pub struct Core {
+    /// How many bytes of physical memory the direct map covers.
+    direct: u64,
+}
+
+/// The core's I/O ports.
+#[derive(Debug)]
+pub struct Io(());
+
+/// Physical memory through the direct map.
+#[derive(Clone, Copy, Debug)]
+pub struct Direct {
+    bytes: u64,
+}
+
+impl Core {
+    /// The core this code runs on.
+    ///
+    /// # Safety
+    /// - The caller runs in ring 0 in 64-bit mode with interrupts
+    ///   off, on this core, and no other value made here for this
+    ///   core is in use.
+    /// - The first `direct` bytes of physical memory are mapped
+    ///   readable and writable at [`DIRECT`] on, in the tables this
+    ///   core has loaded and in every table it will load.
+    /// - Every [`Direct`] made from this value is written through
+    ///   only by `columen_hal::ram::Ram`, whose set of free memory
+    ///   holds nothing the running program is made of: not its
+    ///   image, its stacks or its page tables.
+    #[must_use]
+    pub const unsafe fn take(direct: u64) -> Core {
+        Core { direct }
+    }
+
+    /// How many bytes of physical memory the direct map covers.
+    #[must_use]
+    pub const fn direct(&self) -> u64 {
+        self.direct
+    }
+
+    /// The I/O ports.
+    #[must_use]
+    pub const fn io(&self) -> Io {
+        Io(())
+    }
+
+    /// Physical memory.
+    #[must_use]
+    pub const fn memory(&self) -> Direct {
+        Direct { bytes: self.direct }
+    }
+
+    /// What the processor says of itself: EAX, EBX, ECX, EDX.
+    #[must_use]
+    pub fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
+        let r = core::arch::x86_64::__cpuid_count(leaf, subleaf);
+        [r.eax, r.ebx, r.ecx, r.edx]
+    }
+
+    /// The top table this core has loaded.
+    #[must_use]
+    pub fn root(&self) -> u64 {
+        let value: u64;
+        // SAFETY: reading CR3 changes nothing; ring 0 by the contract
+        // of `take`.
+        unsafe {
+            asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags));
+        }
+        value & 0x000f_ffff_ffff_f000
+    }
+
+    /// Load again the top table that is loaded: every translation
+    /// that is not global is forgotten.
+    pub fn reload_root(&mut self) {
+        let value: u64;
+        // SAFETY: reading CR3 changes nothing; ring 0 by the contract
+        // of `take`.
+        unsafe {
+            asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags));
+        }
+        // SAFETY: the value is the one the processor is running on,
+        // so every address that was mapped is mapped as before; the
+        // caller has changed entries of that table through `Ram`,
+        // which by the contract of `take` holds nothing the running
+        // program is made of.
+        unsafe {
+            asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
+        }
+    }
+
+    /// A random number from the processor, if it has one ready.
+    pub fn random(&mut self) -> Option<u64> {
+        let value: u64;
+        let ok: u8;
+        // SAFETY: RDRAND writes its two outputs and the flags and
+        // nothing else. The caller has checked that the processor
+        // has the instruction (`features::missing`), without which
+        // the kernel does not get this far.
+        unsafe {
+            asm!("rdrand {}", "setc {}", out(reg) value, out(reg_byte) ok, options(nomem, nostack));
+        }
+        (ok != 0).then_some(value)
+    }
+
+    /// Stop this core until an interrupt, which with interrupts off
+    /// is until it is reset.
+    pub fn halt(&mut self) {
+        // SAFETY: HLT changes no state; ring 0 by the contract of
+        // `take`.
+        unsafe {
+            asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+impl Registers for Core {
+    fn cr0(&self) -> u64 {
+        let value: u64;
+        // SAFETY: reading CR0 changes nothing; ring 0 by the contract
+        // of `take`.
+        unsafe {
+            asm!("mov {}, cr0", out(reg) value, options(nomem, nostack, preserves_flags));
+        }
+        value
+    }
+
+    fn set_cr0(&mut self, value: u64) {
+        // SAFETY: the one caller is `features::control::apply`, which
+        // keeps protected mode and paging on and turns write
+        // protection on; the running program writes only what its
+        // tables map writable, so nothing it does becomes a fault.
+        unsafe {
+            asm!("mov cr0, {}", in(reg) value, options(nostack, preserves_flags));
+        }
+    }
+
+    fn cr4(&self) -> u64 {
+        let value: u64;
+        // SAFETY: reading CR4 changes nothing; ring 0 by the contract
+        // of `take`.
+        unsafe {
+            asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));
+        }
+        value
+    }
+
+    fn set_cr4(&mut self, value: u64) {
+        // SAFETY: the one caller is `features::control::apply`, on a
+        // processor that has every feature it turns on (a bit the
+        // processor lacks would be a fault here), and it keeps
+        // physical address extension on. SMEP and SMAP forbid the
+        // kernel what it never does: no user page is mapped yet.
+        unsafe {
+            asm!("mov cr4, {}", in(reg) value, options(nostack, preserves_flags));
+        }
+    }
+
+    fn msr(&self, number: u32) -> u64 {
+        let (low, high): (u32, u32);
+        // SAFETY: RDMSR of a register the processor has changes
+        // nothing. The callers name EFER, which every 64-bit
+        // processor has.
+        unsafe {
+            asm!("rdmsr", in("ecx") number, out("eax") low, out("edx") high,
+                 options(nomem, nostack, preserves_flags));
+        }
+        u64::from(high) << 32 | u64::from(low)
+    }
+
+    fn set_msr(&mut self, number: u32, value: u64) {
+        let low = (value & 0xffff_ffff) as u32;
+        let high = (value >> 32) as u32;
+        // SAFETY: the one caller is `features::control::apply`, which
+        // writes EFER with long mode kept on and adds `SYSCALL` and
+        // no-execute, both of which the processor has.
+        unsafe {
+            asm!("wrmsr", in("ecx") number, in("eax") low, in("edx") high,
+                 options(nostack, preserves_flags));
+        }
+    }
+}
+
+impl Ports for Io {
+    fn read(&mut self, port: u16) -> u8 {
+        let byte: u8;
+        // SAFETY: IN reads a device's register and no memory. The
+        // ports the kernel reads are the serial port's, where reading
+        // the line status has no effect on the device.
+        unsafe {
+            asm!("in al, dx", in("dx") port, out("al") byte,
+                 options(nomem, nostack, preserves_flags));
+        }
+        byte
+    }
+
+    fn write(&mut self, port: u16, byte: u8) {
+        // SAFETY: OUT writes a device's register and no memory. The
+        // ports the kernel writes are the serial port's and, under an
+        // emulator, the port that ends the run.
+        unsafe {
+            asm!("out dx, al", in("dx") port, in("al") byte,
+                 options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+impl Direct {
+    fn place(&self, at: u64) -> Option<*mut u64> {
+        let end = at.checked_add(8)?;
+        if !at.is_multiple_of(8) || end > self.bytes {
+            return None;
+        }
+        let address = usize::try_from(DIRECT.checked_add(at)?).ok()?;
+        Some(core::ptr::with_exposed_provenance_mut(address))
+    }
+}
+
+impl Words for Direct {
+    /// A word that is not under the direct map reads as all ones, as
+    /// memory that is not there does.
+    fn load(&self, at: u64) -> u64 {
+        let Some(place) = self.place(at) else {
+            return u64::MAX;
+        };
+        // SAFETY: `place` is aligned and inside the direct map, which
+        // by the contract of `take` is mapped readable. A volatile
+        // read: what is there may be changed by a device or another
+        // core, and is never a Rust object.
+        unsafe { place.read_volatile() }
+    }
+
+    /// A word that is not under the direct map is not written.
+    fn store(&mut self, at: u64, word: u64) {
+        let Some(place) = self.place(at) else {
+            return;
+        };
+        // SAFETY: `place` is aligned and inside the direct map, which
+        // by the contract of `take` is mapped writable, and the
+        // caller is `Ram`, whose addresses hold nothing the running
+        // program is made of: no Rust object lives there.
+        unsafe { place.write_volatile(word) }
+    }
+}
+
+/// Whether the processor is running with five levels of page tables.
+/// Only for code in ring 0, which the loader and the kernel are.
+#[must_use]
+pub fn five_levels() -> bool {
+    let value: u64;
+    // SAFETY: reading CR4 changes nothing. Outside ring 0 it is a
+    // fault and not a wrong answer.
+    unsafe {
+        asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value & columen_hal::features::control::LEVELS_5 != 0
+}
+
+/// Leave the loader for the kernel: allow no-execute pages, load the
+/// kernel's tables, take its stack, jump to its entry with two
+/// arguments. Does not return.
+///
+/// # Safety
+/// - Ring 0, 64-bit mode, four levels of page tables, on a processor
+///   that has no-execute pages.
+/// - `root` is a top table made by `columen_hal::paging` in which
+///   the code that is running is mapped at its own address, and
+///   `stack` and `entry` are mapped: the kernel's stack top and its
+///   entry point.
+/// - Nothing of the caller is needed again.
+pub unsafe fn enter(root: u64, stack: u64, entry: u64, first: u64, second: u64) -> ! {
+    // SAFETY: by the contract above. Interrupts go off first, so
+    // nothing of the firmware's runs on the new tables. EFER gets
+    // its no-execute bit before the tables that use it are loaded.
+    // The stack pointer is left as a call would leave it, 8 below a
+    // multiple of 16.
+    unsafe {
+        asm!(
+            "cli",
+            "mov ecx, 0xc0000080",
+            "rdmsr",
+            "or eax, 0x800",
+            "wrmsr",
+            "mov cr3, r8",
+            "mov rsp, r9",
+            "sub rsp, 8",
+            "xor ebp, ebp",
+            "jmp r10",
+            in("r8") root,
+            in("r9") stack,
+            in("r10") entry,
+            in("rdi") first,
+            in("rsi") second,
+            options(noreturn),
+        );
+    }
+}

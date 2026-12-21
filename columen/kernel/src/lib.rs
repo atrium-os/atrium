@@ -1,0 +1,438 @@
+//! Columen's kernel as a program: what it does from the loader's
+//! jump on (hardware layer design §4).
+//!
+//! All of it is safe code over the hardware layer's traits. The
+//! image crate supplies the entry point and a [`Platform`] made of
+//! the architecture crate's primitives; the tests here supply one
+//! made of arrays, and run the same boot.
+//!
+//! The boot either reaches the end or stops with a reason that has
+//! been written to the serial port. There is no path on which the
+//! kernel goes on with something it could not check.
+#![no_std]
+
+use columen_core::{
+    Boot, CoreMemory, Fault, Header, Kernel, Keys, MoreMemory, Owned, Phys, HEADER_BYTES,
+    MAX_UNTYPED_BITS, RECORD_FULL, SLOT_BYTES,
+};
+use columen_hal::acpi::{self, ConfigSpaces, Iommus, Processors, Root};
+use columen_hal::features::{self, control};
+use columen_hal::handover::{self, Handover};
+use columen_hal::memory::{self, Block, Free, PAGE};
+use columen_hal::paging;
+use columen_hal::ram::{Firmware, Ram, Words};
+use core::fmt::Write;
+
+/// What the kernel needs of the machine it runs on, beyond memory.
+pub trait Platform: control::Registers {
+    /// Physical memory by word.
+    type Words: Words + Clone;
+    /// Physical memory, below the bound the loader mapped.
+    fn words(&self) -> Self::Words;
+    /// How many bytes of physical memory can be reached.
+    fn direct(&self) -> u64;
+    /// What the processor says of itself.
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4];
+    /// A random number from the processor, if one is ready.
+    fn random(&mut self) -> Option<u64>;
+    /// Load the loaded top table again.
+    fn reload_root(&mut self);
+    /// The features this build runs without. Empty for the kernel
+    /// proper; a smoke build for an emulator names what the emulator
+    /// lacks, and the boot says so on every run.
+    fn waived(&self) -> &'static [features::Feature] {
+        &[]
+    }
+}
+
+/// How many slots the root task's first CNode has, as a power of two.
+pub const ROOT_SLOT_BITS: u8 = 7;
+/// The most blocks of memory handed to the root task. Each has a slot
+/// in its CNode.
+pub const MOST_BLOCKS: usize = 64;
+/// How much of the free memory may be in no block, as one part in
+/// this many, before the kernel refuses to boot (review of C-H1-1).
+pub const MOST_LOST: u64 = 100;
+/// How often the processor is asked for a random number before the
+/// kernel gives up.
+pub const RANDOM_TRIES: u32 = 64;
+/// The most ranges of the kernel's own device registers.
+const MOST_OWNED: usize = 32;
+
+/// Why the kernel stopped while booting.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stopped {
+    /// The processor lacks features.
+    Features(features::Missing),
+    /// A control register did not take its value.
+    Control(control::Refused),
+    /// What the loader handed over is not as it must be.
+    Handover(handover::Error),
+    /// The loader and the image crate do not agree on how much
+    /// memory is mapped.
+    DirectMap,
+    /// The page tables could not be reached.
+    Tables,
+    /// The memory map could not be used.
+    Map(memory::Error),
+    /// The firmware's tables could not be used.
+    Firmware(acpi::Error),
+    /// Not enough free memory for the kernel's own objects.
+    NoMemory,
+    /// Too much free memory would be handed to nobody: this many
+    /// bytes.
+    Lost(u64),
+    /// No random numbers.
+    NoRandom,
+    /// The kernel proper refused its boot.
+    Kernel(Fault),
+}
+
+/// What a boot that reached its end made.
+#[derive(Debug)]
+pub struct Booted<W: Words> {
+    /// The kernel.
+    pub kernel: Kernel<Ram<W>>,
+    /// The root task's CNode.
+    pub root: Header,
+    /// What was decided on the way, for the log and for tests.
+    pub facts: Facts,
+}
+
+/// The numbers of a boot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Facts {
+    /// Bytes of free memory in the firmware's map.
+    pub free: u64,
+    /// Bytes the kernel took for its own objects.
+    pub taken: u64,
+    /// Blocks of memory handed to the root task.
+    pub blocks: usize,
+    /// Bytes in them.
+    pub handed: u64,
+    /// Bytes of free memory in no block.
+    pub lost: u64,
+    /// Processors the firmware lists.
+    pub processors: usize,
+    /// IOMMUs the firmware lists.
+    pub iommus: usize,
+    /// Ranges of PCI configuration space.
+    pub config_spaces: usize,
+    /// Whether the firmware gave random bytes.
+    pub seeded: bool,
+}
+
+/// The page tables as [`paging::drop_low`] needs them: the words of
+/// the loaded top table, and no page to hand out.
+struct Loaded<W>(W);
+
+impl<W: Words> paging::Pages for Loaded<W> {
+    fn page(&mut self) -> Option<u64> {
+        None
+    }
+    fn load(&self, at: u64) -> Option<u64> {
+        Some(self.0.load(at))
+    }
+    fn store(&mut self, at: u64, word: u64) -> Option<()> {
+        self.0.store(at, word);
+        Some(())
+    }
+}
+
+fn bytes_of(bits: u8) -> u64 {
+    1u64.checked_shl(u32::from(bits)).unwrap_or(0)
+}
+
+/// Boot: from the loader's hand-over at physical address `at` to a
+/// kernel with its first objects. Every step is written to `log`.
+///
+/// # Errors
+/// [`Stopped`], after a line that says why.
+pub fn boot<P: Platform>(
+    p: &mut P,
+    log: &mut impl Write,
+    at: u64,
+) -> Result<Booted<P::Words>, Stopped> {
+    // Nothing is done about a log that cannot be written: the serial
+    // port is an aid, and the kernel does not depend on it.
+    macro_rules! say {
+        ($($arg:tt)*) => { let _ = writeln!(log, $($arg)*); };
+    }
+    say!("columen: kernel entered");
+
+    // 1. The processor.
+    let all_missing = features::missing(|leaf, subleaf| p.cpuid(leaf, subleaf));
+    let missing = all_missing.without(p.waived());
+    for f in all_missing.iter().filter(|f| p.waived().contains(f)) {
+        say!(
+            "columen: SMOKE BUILD, NOT A KERNEL TO RUN: processor lacks {}, waived",
+            f.name()
+        );
+    }
+    if !missing.none() {
+        for f in missing.iter() {
+            say!("columen: STOP processor lacks {}", f.name());
+        }
+        return Err(Stopped::Features(missing));
+    }
+    if let Err(refused) = control::apply(p) {
+        say!("columen: STOP control register not as set: {refused:?}");
+        return Err(Stopped::Control(refused));
+    }
+    say!("columen: processor ok, control registers set and read back");
+
+    // 2. What the loader handed over.
+    let words = p.words();
+    let firmware = Firmware::new(words.clone(), p.direct());
+    let h = Handover::read(&firmware, at).map_err(|e| {
+        say!("columen: STOP hand-over refused: {e:?}");
+        Stopped::Handover(e)
+    })?;
+    if h.direct != p.direct() {
+        say!(
+            "columen: STOP direct map is {:#x}, hand-over says {:#x}",
+            p.direct(),
+            h.direct
+        );
+        return Err(Stopped::DirectMap);
+    }
+
+    // 3. The loader's own addresses go out of the tables.
+    if paging::drop_low(&mut Loaded(words.clone()), h.root_table).is_err() {
+        say!("columen: STOP top table not reachable");
+        return Err(Stopped::Tables);
+    }
+    p.reload_root();
+    say!("columen: lower half unmapped");
+
+    // 4. The memory map.
+    let stop_map = |e| Stopped::Map(e);
+    let mut free = Free::from_regions(h.regions(&firmware)).map_err(|e| {
+        say!("columen: STOP memory map refused: {e:?}");
+        stop_map(e)
+    })?;
+
+    // 5. The firmware's tables.
+    let stop_firmware = |e| Stopped::Firmware(e);
+    let found = (|| {
+        let root = Root::find(&firmware, h.acpi_root)?;
+        let processors = Processors::read(&firmware, &root.needed(&firmware, b"APIC")?)?;
+        let config = match root.table(&firmware, b"MCFG")? {
+            Some(t) => Some(ConfigSpaces::read(&firmware, &t)?),
+            None => None,
+        };
+        let iommus = match root.table(&firmware, b"IVRS")? {
+            Some(t) => Some(Iommus::read(&firmware, &t)?),
+            None => None,
+        };
+        Ok((processors, config, iommus))
+    })();
+    let (processors, config, iommus) = found.map_err(|e| {
+        say!("columen: STOP firmware tables refused: {e:?}");
+        stop_firmware(e)
+    })?;
+    let cores = processors.ids().len();
+    let Ok(core_count @ 1..) = u8::try_from(cores) else {
+        say!("columen: STOP no processor listed");
+        return Err(Stopped::Firmware(acpi::Error::Missing(*b"APIC")));
+    };
+    // Memory a device may write whatever the kernel does is nobody's.
+    for asked in iommus.iter().flat_map(|i| i.asked()) {
+        free.keep_out(asked.start, asked.length).map_err(stop_map)?;
+    }
+    // The registers the kernel drives itself: no memory block and no
+    // device's range may lie over them (review of C-H1-1).
+    let mut owned = [Owned {
+        base: Phys::new(0xfee0_0000).ok_or(Stopped::NoMemory)?,
+        bytes: PAGE,
+    }; MOST_OWNED];
+    let mut owned_count = 1usize;
+    {
+        let mut own = |base: u64, bytes: u64| -> Result<(), Stopped> {
+            let place = owned.get_mut(owned_count).ok_or(Stopped::NoMemory)?;
+            *place = Owned {
+                base: Phys::new(base).ok_or(Stopped::Firmware(acpi::Error::NotMemory(base)))?,
+                bytes,
+            };
+            owned_count = owned_count.saturating_add(1);
+            Ok(())
+        };
+        for io in processors.io_apics() {
+            own(u64::from(io.address), PAGE)?;
+        }
+        for unit in iommus.iter().flat_map(|i| i.units()) {
+            // The registers of an AMD IOMMU: 512 KiB.
+            own(unit.base, 1 << 19)?;
+        }
+        for space in config.iter().flat_map(|c| c.ranges()) {
+            let first = u64::from(space.first_bus) << 20;
+            let buses = u64::from(space.last_bus.saturating_sub(space.first_bus)).saturating_add(1);
+            own(space.base.saturating_add(first), buses << 20)?;
+        }
+    }
+    let owned = owned.get(..owned_count).ok_or(Stopped::NoMemory)?;
+    for o in owned {
+        free.keep_out(o.base.raw(), o.bytes).map_err(stop_map)?;
+    }
+    let free_bytes = free.bytes();
+    say!(
+        "columen: firmware: {cores} processors, {} iommus, {} config spaces, {} MiB free",
+        iommus.map_or(0, |i| i.units().len()),
+        config.map_or(0, |c| c.ranges().len()),
+        free_bytes >> 20
+    );
+
+    // 6. The kernel's own memory, taken once.
+    let reach = free.clone();
+    let mut take = |bytes: u64| -> Result<Phys, Stopped> {
+        free.take(bytes, PAGE)
+            .and_then(Phys::new)
+            .ok_or(Stopped::NoMemory)
+    };
+    let core_memory = |base| CoreMemory {
+        base,
+        cores: core_count,
+        record_full: RECORD_FULL,
+    };
+    let root_bytes = bytes_of(ROOT_SLOT_BITS).saturating_mul(SLOT_BYTES);
+    let header_room = u64::try_from(MOST_BLOCKS)
+        .unwrap_or(u64::MAX)
+        .saturating_add(8)
+        .saturating_mul(HEADER_BYTES);
+    let core_bytes = core_memory(Phys::new(0).ok_or(Stopped::NoMemory)?)
+        .words()
+        .saturating_mul(8);
+    let taken = (|| {
+        Ok((
+            take(PAGE)?,
+            take(root_bytes)?,
+            take(header_room)?,
+            take(core_bytes)?,
+        ))
+    })();
+    let (template, root_body, headers, core_base) = taken.inspect_err(|_: &Stopped| {
+        say!("columen: STOP not enough free memory for the kernel's objects");
+    })?;
+    let taken_bytes = free_bytes.saturating_sub(free.bytes());
+
+    // 7. What is left, in blocks, for the root task.
+    let mut blocks = [Block { base: 0, bits: 0 }; MOST_BLOCKS];
+    let (count, lost) = free.largest_blocks(MAX_UNTYPED_BITS, &mut blocks);
+    let blocks = blocks.get(..count).ok_or(Stopped::NoMemory)?;
+    let handed = blocks
+        .iter()
+        .fold(0u64, |n, b| n.saturating_add(bytes_of(b.bits)));
+    if lost > handed / MOST_LOST {
+        say!("columen: STOP {lost} bytes of free memory fit in no block");
+        return Err(Stopped::Lost(lost));
+    }
+    let Some((first, rest)) = blocks.split_first() else {
+        say!("columen: STOP no free memory");
+        return Err(Stopped::NoMemory);
+    };
+    let header = |n: usize| {
+        u64::try_from(n)
+            .ok()
+            .and_then(|n| n.checked_mul(HEADER_BYTES))
+            .and_then(|o| headers.raw().checked_add(o))
+            .and_then(Phys::new)
+            .ok_or(Stopped::NoMemory)
+    };
+    let mut more = [MoreMemory {
+        header: headers,
+        base: headers,
+        bits: 0,
+    }; MOST_BLOCKS];
+    for (n, (place, block)) in more.iter_mut().zip(rest).enumerate() {
+        *place = MoreMemory {
+            header: header(n.saturating_add(5))?,
+            base: Phys::new(block.base).ok_or(Stopped::NoMemory)?,
+            bits: block.bits,
+        };
+    }
+    let more = more.get(..rest.len()).ok_or(Stopped::NoMemory)?;
+
+    // 8. The key.
+    let mut random = [0u64; 2];
+    for word in &mut random {
+        let mut tries = 0u32;
+        *word = loop {
+            if let Some(r) = p.random() {
+                break r;
+            }
+            tries = tries.saturating_add(1);
+            if tries >= RANDOM_TRIES {
+                say!("columen: STOP the processor gives no random numbers");
+                return Err(Stopped::NoRandom);
+            }
+        };
+    }
+    // The firmware's bytes and the processor's, each alone enough.
+    let [s0, s1, s2, s3] = h.kernel_seed;
+    let keys = Keys::new(
+        random[0] ^ s0 ^ s2.rotate_left(32),
+        random[1] ^ s1 ^ s3.rotate_left(32),
+    );
+
+    // 9. The kernel proper. Its memory reaches what was free at boot
+    // and nothing else. The words of the kernel's half are copied to
+    // a page of that memory first: the tables themselves stay out of
+    // its reach.
+    let mut mem = Ram::new(words.clone(), reach);
+    for i in 0..256u64 {
+        let from = h
+            .root_table
+            .checked_add(i.saturating_add(256).saturating_mul(8))
+            .ok_or(Stopped::Tables)?;
+        let to = template.word(i).ok_or(Stopped::Tables)?;
+        columen_core::Mem::store(&mut mem, to, words.load(from)).map_err(Stopped::Kernel)?;
+    }
+    let boot = Boot {
+        root_header: header(0)?,
+        root_body,
+        root_slot_bits: ROOT_SLOT_BITS,
+        untyped_header: header(1)?,
+        untyped_base: Phys::new(first.base).ok_or(Stopped::NoMemory)?,
+        untyped_bits: first.bits,
+        more,
+        controls: Some([header(2)?, header(3)?]),
+        sched_control: Some(header(4)?),
+        // Device memory is handed out when the IOMMU is up (step H5).
+        devices: &[],
+        cores: Some(core_memory(core_base)),
+        kernel_half: Some(template),
+        owned,
+    };
+    let (kernel, root) = Kernel::boot(mem, keys, boot).map_err(|f| {
+        say!("columen: STOP the kernel refused its boot: {f:?}");
+        Stopped::Kernel(f)
+    })?;
+    let facts = Facts {
+        free: free_bytes,
+        taken: taken_bytes,
+        blocks: count,
+        handed,
+        lost,
+        processors: cores,
+        iommus: iommus.map_or(0, |i| i.units().len()),
+        config_spaces: config.map_or(0, |c| c.ranges().len()),
+        seeded: h.seeded,
+    };
+    say!(
+        "columen: kernel took {} KiB; {} blocks, {} MiB to the root task, {} KiB in none",
+        taken_bytes >> 10,
+        count,
+        handed >> 20,
+        lost >> 10
+    );
+    if !h.seeded {
+        say!("columen: NOTE the firmware gave no random bytes; the processor's alone are used");
+    }
+    say!("columen: NOT YET: IOMMU on and every device blocked (H5), traps and the root task (H3), other cores (H4)");
+    say!("columen: boot ok");
+    Ok(Booted {
+        kernel,
+        root,
+        facts,
+    })
+}

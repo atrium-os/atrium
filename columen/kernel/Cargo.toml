@@ -1,0 +1,15 @@
+[package]
+name = "columen-kernel"
+description = "Columen's kernel as a program: what it does from the loader's jump on. Safe code over the hardware layer's traits, so the whole boot runs under test on a host; the image crate adds the entry point and the primitives."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+columen-abi = { path = "../abi" }
+columen-core = { path = "../core" }
+columen-hal = { path = "../hal" }

@@ -1,0 +1,368 @@
+//! Columen's UEFI loader for x86-64 (hardware layer design §4).
+//!
+//! It puts the kernel's image into memory as `columen_hal::elf` reads
+//! it, builds the kernel's page tables with `columen_hal::paging`,
+//! copies the firmware's memory map as the firmware gave it, finds
+//! the ACPI root pointer and asks the firmware for random bytes,
+//! leaves boot services and jumps. It decides nothing: what is free,
+//! what the kernel takes and what the processor is set to are the
+//! kernel's to say.
+//!
+//! Everything it allocates is the firmware's "loader data", which
+//! the kernel never counts as free: the image, the tables and the
+//! stack stay where they are for as long as the kernel runs.
+//!
+//! The `unsafe` here is of four kinds, each a row in
+//! `columen/TRUSTED.md`: the firmware's calls (all in `firmware`),
+//! words written to pages this loader was just given, the entry's
+//! name, and the jump.
+#![no_std]
+#![no_main]
+
+mod firmware;
+
+use columen_hal::elf::Image;
+use columen_hal::features;
+use columen_hal::handover::{entry_words, Handover, ENTRY_WORDS, MAX_ENTRIES, WORDS};
+use columen_hal::memory::Region;
+use columen_hal::paging::{self, Pages, HUGE, PAGE, STACK_TOP};
+use core::fmt::Write;
+use firmware::Firmware;
+use uefi_raw::table::boot::MemoryType;
+use uefi_raw::table::system::SystemTable;
+use uefi_raw::{Handle, Status};
+
+/// The kernel's image, built just before this loader.
+static KERNEL: &[u8] = include_bytes!(env!("COLUMEN_KERNEL"));
+
+/// How many pages the boot core's stack has. More than a core has
+/// once the kernel runs: the boot has large tables on its stack.
+const STACK_PAGES: u64 = 16;
+/// The least the direct map covers: the first 4 GiB, where the
+/// firmware's tables and the kernel's device registers are.
+const LEAST_DIRECT: u64 = 4 * HUGE;
+
+/// The bytes kept for the firmware's memory map: room for the most
+/// entries the kernel reads, at the largest descriptor expected.
+const MAP_BYTES: u64 = MAX_ENTRIES * 64;
+/// How many entries fewer than the most the map must have before the
+/// firmware is left: the last allocations and the leaving itself can
+/// split a few ranges, and nothing can be said afterwards.
+const MAP_SLACK: u64 = 64;
+
+/// Pages from the firmware, all zero, as loader data.
+fn pages(firmware: &Firmware, count: u64) -> Option<u64> {
+    let count = usize::try_from(count).ok()?;
+    let at = firmware.pages(count)?;
+    let bytes = count.checked_mul(4096)?;
+    let place: *mut u8 = core::ptr::with_exposed_provenance_mut(usize::try_from(at).ok()?);
+    // SAFETY: the firmware has just given this loader `count` whole
+    // pages at `at`, mapped at their own address and nobody else's.
+    unsafe { place.write_bytes(0, bytes) };
+    Some(at)
+}
+
+/// Memory at its own address, as the firmware maps all of it: the
+/// tables are built in pages from [`pages`].
+struct Tables<'a>(&'a Firmware);
+
+impl Pages for Tables<'_> {
+    fn page(&mut self) -> Option<u64> {
+        pages(self.0, 1)
+    }
+    fn load(&self, at: u64) -> Option<u64> {
+        get(at)
+    }
+    fn store(&mut self, at: u64, word: u64) -> Option<()> {
+        put(at, word);
+        Some(())
+    }
+}
+
+/// Read a word of a page this loader allocated.
+fn get(at: u64) -> Option<u64> {
+    let place: *const u64 = core::ptr::with_exposed_provenance(usize::try_from(at).ok()?);
+    // SAFETY: every caller passes the address of an aligned word
+    // inside pages got from `pages`, which are this loader's, mapped
+    // at their own address: `paging` reads only its tables, and the
+    // memory map is read inside the bytes the firmware filled.
+    Some(unsafe { place.read() })
+}
+
+/// Write a word into a page this loader allocated.
+fn put(at: u64, word: u64) {
+    let Ok(address) = usize::try_from(at) else {
+        return;
+    };
+    let place: *mut u64 = core::ptr::with_exposed_provenance_mut(address);
+    // SAFETY: every caller passes the address of an aligned word
+    // inside pages got from `pages`, which are this loader's alone.
+    unsafe { place.write(word) };
+}
+
+/// Copy bytes into a page this loader allocated.
+fn copy(to: u64, from: &[u8]) {
+    let Ok(address) = usize::try_from(to) else {
+        return;
+    };
+    let place: *mut u8 = core::ptr::with_exposed_provenance_mut(address);
+    // SAFETY: the one caller copies a segment's bytes into the pages
+    // it allocated for that segment, which are at least as long.
+    unsafe { place.copy_from_nonoverlapping(from.as_ptr(), from.len()) };
+}
+
+/// One line of text on the stack.
+struct Line {
+    bytes: [u8; 160],
+    used: usize,
+}
+
+impl Write for Line {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for byte in text.bytes() {
+            // A line too long is cut, not refused.
+            if let Some(slot) = self.bytes.get_mut(self.used) {
+                *slot = byte;
+                self.used = self.used.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn say(firmware: &Firmware, text: core::fmt::Arguments<'_>) {
+    let mut line = Line {
+        bytes: [0; 160],
+        used: 0,
+    };
+    let _ = line.write_fmt(text);
+    let said = line.bytes.get(..line.used).unwrap_or(&[]);
+    firmware.say(core::str::from_utf8(said).unwrap_or("?"));
+}
+
+/// One descriptor of a firmware memory map in this loader's pages.
+fn described(map: u64, step: u64, n: u64) -> Option<Region> {
+    let at = map.checked_add(n.checked_mul(step)?)?;
+    Some(Region {
+        base: get(at.checked_add(8)?)?,
+        bytes: get(at.checked_add(24)?)?.saturating_mul(4096),
+        // The kind is the descriptor's first 32 bits.
+        kind: u32::try_from(get(at)? & 0xffff_ffff).ok()?,
+        attributes: get(at.checked_add(32)?)?,
+    })
+}
+
+/// What is ready when boot services are left.
+struct Ready {
+    root: u64,
+    entry: u64,
+    handover: u64,
+    map: u64,
+    direct: u64,
+    acpi_root: u64,
+    seeds: Option<[u64; 8]>,
+}
+
+fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
+    let missing = features::missing(|leaf, subleaf| {
+        let r = core::arch::x86_64::__cpuid_count(leaf, subleaf);
+        [r.eax, r.ebx, r.ecx, r.edx]
+    });
+    #[cfg(feature = "smoke")]
+    let missing = missing.without(&features::SMOKE_WAIVED);
+    if !missing.none() {
+        for f in missing.iter() {
+            say(
+                firmware,
+                format_args!("columen-boot: processor lacks {}", f.name()),
+            );
+        }
+        return Err("the processor lacks what the kernel needs");
+    }
+    if columen_arch_x86_64::five_levels() {
+        return Err("the firmware runs with five levels of page tables");
+    }
+    let image = Image::read(KERNEL).map_err(|_| "the kernel's image is not one")?;
+
+    // Room for the memory map, used now and again at the end: nothing
+    // can be allocated once the final map is read.
+    let map = pages(firmware, MAP_BYTES.div_ceil(PAGE)).ok_or("no room for the memory map")?;
+
+    // How far memory goes: the direct map covers all of it.
+    let now = firmware.map(map, MAP_BYTES).ok_or("no memory map")?;
+    if now.entries.saturating_add(MAP_SLACK) > MAX_ENTRIES {
+        return Err("the memory map has more entries than the kernel reads");
+    }
+    let mut top = LEAST_DIRECT;
+    for n in 0..now.entries {
+        let d = described(map, now.step, n).ok_or("no memory map")?;
+        let device = d.kind == MemoryType::MMIO.0
+            || d.kind == MemoryType::MMIO_PORT_SPACE.0
+            || d.kind == MemoryType::RESERVED.0;
+        if !device && d.kind != MemoryType::UNUSABLE.0 {
+            top = top.max(d.base.saturating_add(d.bytes));
+        }
+    }
+    let direct = top.saturating_add(HUGE - 1) / HUGE * HUGE;
+
+    let mut tables = Tables(firmware);
+    let no_tables = |_| "no room for the page tables";
+    let root = paging::new_root(&mut tables).map_err(no_tables)?;
+    paging::map_direct(&mut tables, root, direct).map_err(no_tables)?;
+    paging::map_low(&mut tables, root, direct).map_err(no_tables)?;
+    for s in image.segments() {
+        let at = pages(firmware, s.pages()).ok_or("no room for the kernel's image")?;
+        let end = s.offset.saturating_add(s.filled);
+        copy(
+            at,
+            KERNEL
+                .get(s.offset..end)
+                .ok_or("the kernel's image is cut short")?,
+        );
+        for n in 0..s.pages() {
+            let offset = n * PAGE;
+            paging::map_page(&mut tables, root, s.at + offset, at + offset, s.to)
+                .map_err(no_tables)?;
+        }
+    }
+    let stack = pages(firmware, STACK_PAGES).ok_or("no room for the kernel's stack")?;
+    for n in 0..STACK_PAGES {
+        let offset = n * PAGE;
+        paging::map_page(
+            &mut tables,
+            root,
+            STACK_TOP - STACK_PAGES * PAGE + offset,
+            stack + offset,
+            paging::Use::Write,
+        )
+        .map_err(no_tables)?;
+    }
+    let handover = pages(firmware, 1).ok_or("no room for the hand-over")?;
+    let acpi_root = firmware
+        .acpi_root()
+        .ok_or("the firmware has no ACPI 2 tables")?;
+
+    // Random bytes, if the firmware has them.
+    let mut bytes = [0u8; 64];
+    let seeds = firmware.random(&mut bytes).and_then(|()| {
+        let mut words = [0u64; 8];
+        for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(8)) {
+            *word = u64::from_le_bytes(<[u8; 8]>::try_from(chunk).ok()?);
+        }
+        Some(words)
+    });
+    if seeds.is_none() {
+        say(
+            firmware,
+            format_args!("columen-boot: the firmware gives no random bytes"),
+        );
+    }
+    Ok(Ready {
+        root,
+        entry: image.entry,
+        handover,
+        map,
+        direct,
+        acpi_root,
+        seeds,
+    })
+}
+
+/// Read the newest memory map and leave the firmware with it; once
+/// more if the firmware says the map was stale, as it may once.
+fn leave(firmware: Firmware, map: u64) -> Option<firmware::Map> {
+    let first = firmware.map(map, MAP_BYTES)?;
+    match firmware.leave(&first) {
+        Ok(()) => Some(first),
+        Err(firmware) => {
+            let second = firmware.map(map, MAP_BYTES)?;
+            firmware.leave(&second).ok().map(|()| second)
+        }
+    }
+}
+
+/// The firmware enters here.
+// SAFETY: the name is the one the UEFI target's linker takes as the
+// program's entry; no other symbol has it.
+#[unsafe(no_mangle)]
+extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status {
+    // SAFETY: these are the entry's own arguments, boot services
+    // last, and this is the only call.
+    let Some(firmware) = (unsafe { Firmware::new(image, table) }) else {
+        return firmware::FAILED;
+    };
+    say(&firmware, format_args!("columen-boot: loading the kernel"));
+    let ready = match prepare(&firmware) {
+        Ok(ready) => ready,
+        Err(why) => {
+            say(&firmware, format_args!("columen-boot: STOP {why}"));
+            return firmware::FAILED;
+        }
+    };
+    say(
+        &firmware,
+        format_args!("columen-boot: leaving the firmware"),
+    );
+    let Some(map) = leave(firmware, ready.map) else {
+        // Nothing may be said: the firmware's console is a boot
+        // service and the map it was asked about is stale.
+        return firmware::FAILED;
+    };
+    // The firmware's descriptors become the hand-over's entries in
+    // place. An entry is four words and a descriptor at least five
+    // (`Firmware::map` refuses less), so entry n ends before
+    // descriptor n + 1 begins and overwrites only descriptors
+    // already read.
+    let entries = map.entries.min(MAX_ENTRIES);
+    for n in 0..entries {
+        let region = described(ready.map, map.step, n).unwrap_or(Region {
+            base: 0,
+            bytes: 0,
+            kind: MemoryType::UNUSABLE.0,
+            attributes: 0,
+        });
+        for (i, word) in entry_words(&region).into_iter().enumerate() {
+            put(ready.map + (n * ENTRY_WORDS + i as u64) * 8, word);
+        }
+    }
+    let seeds = ready.seeds.unwrap_or([0; 8]);
+    let handover = Handover {
+        map: ready.map,
+        entries,
+        acpi_root: ready.acpi_root,
+        root_table: ready.root,
+        direct: ready.direct,
+        kernel_seed: [seeds[0], seeds[1], seeds[2], seeds[3]],
+        task_seed: [seeds[4], seeds[5], seeds[6], seeds[7]],
+        seeded: ready.seeds.is_some(),
+    };
+    let words: [u64; WORDS] = handover.words();
+    for (i, word) in words.into_iter().enumerate() {
+        put(ready.handover + i as u64 * 8, word);
+    }
+    // SAFETY: ring 0 in 64-bit mode with four levels of tables on a
+    // processor with no-execute pages (both checked in `prepare`);
+    // `root` was made by `paging` with this loader's memory mapped at
+    // its own address (`map_low`), the kernel's stack below
+    // `STACK_TOP` and its image, in which `entry` lies (`Image::read`
+    // checked that); nothing here is used again.
+    unsafe {
+        columen_arch_x86_64::enter(
+            ready.root,
+            STACK_TOP,
+            ready.entry,
+            ready.handover,
+            ready.direct,
+        )
+    }
+}
+
+/// Nothing can be said after boot services are left, and before that
+/// every failure is a message and a status; what remains is a failed
+/// check of a debug build.
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}

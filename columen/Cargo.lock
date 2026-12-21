@@ -10,6 +10,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-arch-x86_64"
+version = "0.0.1"
+dependencies = [
+ "columen-hal",
+]
+
+[[package]]
 name = "columen-core"
 version = "0.0.1"
 dependencies = [
@@ -22,6 +29,15 @@ version = "0.0.1"
 dependencies = [
  "columen-abi",
  "columen-core",
+]
+
+[[package]]
+name = "columen-kernel"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-core",
+ "columen-hal",
 ]
 
 [[package]]

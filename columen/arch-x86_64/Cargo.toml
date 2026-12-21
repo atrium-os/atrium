@@ -1,0 +1,29 @@
+[package]
+name = "columen-arch-x86_64"
+description = "Columen on x86-64: the primitives. Each unsafe block is one instruction or one access to memory; every decision about what value goes where is in columen-hal. The only crate of the kernel with unsafe code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Not the workspace's lints: those forbid unsafe code. The same list
+# otherwise, and three more that hold this crate to its rule.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+missing_safety_doc = "deny"
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "deny"
+
+[dependencies]
+columen-hal = { path = "../hal" }

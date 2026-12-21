@@ -109,11 +109,12 @@ x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND
    map, the ACPI root pointer and 32 bytes from `EFI_RNG_PROTOCOL` if present, builds
    the first page tables, leaves boot services and jumps to the kernel with one
    structure, `BootInfo` (versioned, kernel spec §13.2).
-   It uses the `uefi` crate (MIT OR Apache-2.0 in its current releases, checked on
-   crates.io 2026-12-21; older releases were MPL-2.0, so the version is pinned and the
-   licence audit runs when it is added). Writing the protocol structures out by hand
-   would be more unsafe code of our own for six calls. The crate is in the loader only,
-   never in the kernel, and goes into the trusted-base table.
+   **As built (H2):** not the `uefi` crate, as first written here. The crate itself is
+   MIT OR Apache-2.0 since 0.39, but it depends on `ucs2`, which is MPL-2.0 (found by
+   the licence audit), and on procedural macros. The loader takes only the table
+   layouts from `uefi-raw` (MIT OR Apache-2.0, two small dependencies, no code that
+   runs) and makes its six firmware calls itself, each one unsafe block with its
+   reason and a row in `columen/TRUSTED.md` (§10d).
    Measured boot (TPM, signed images) is in the kernel spec §14 and not in this step.
 2. **The kernel's memory, all made at boot.** The kernel has no memory of its own after
    boot (kernel spec §3.2). From the RAM the map calls free, the kernel takes at boot,
@@ -661,6 +662,99 @@ table has the global bit, so forgetting by address is enough (`pte.rs` test). Th
 lockstep machines assert that a thread's register area has a zero format word until
 the first save. `Machine::interrupt` stops (`Broken::WrongCore`) when asked for its
 own core.
+
+### 10d. As built (H2, first boot on one core, 2026-12-21)
+
+**What runs.** `sh scripts/columen-image.sh` builds the kernel for a bare x86-64
+machine and then the UEFI loader with the kernel inside it. The loader checks the
+processor, reads the kernel's image, builds the page tables, takes the firmware's
+memory map, the ACPI root pointer and 64 random bytes if the firmware has them,
+leaves the firmware and jumps. The kernel checks the processor again, sets the
+control registers and reads each back, checks the hand-over, unmaps the lower half,
+reads the memory map and the ACPI tables, takes its own memory, cuts the rest into
+blocks, makes its keys, and calls `Kernel::boot`. It says each step on the serial
+line and then idles: there is no trap path and no root task yet (H3).
+`sh scripts/columen-smoke.sh` boots a smoke build under QEMU with OVMF and reads
+the serial line (14 checks).
+
+**Where the code is.**
+
+| crate | what | unsafe |
+|---|---|---|
+| `columen-hal` (seven new modules) | `features` (which CPUID bits the kernel needs; the control register values and the order of setting them, each read back), `uart` (16550, bounded wait, counts what it drops), `paging` (the kernel's half: 4 KiB pages of the image and stack, 1 GiB pages of the direct map, the walk the tests check them with), `elf` (the kernel's image: page-aligned segments inside the image's range, none writable and executable, the entry inside executed file bytes), `handover` (what the loader passes: 17 words and the memory map, every field checked), `ram` (`Ram`: the kernel's `Mem` over the direct map, refusing every word outside what the firmware called free; `Firmware`: read-only bytes for the table readers), `memory` (`Free::from_regions`, `holds`, `largest_blocks`) | none |
+| `columen-kernel` | the boot as one safe function over a `Platform` trait (registers, CPUID, random numbers, words of memory). The whole boot runs on a host in its tests, on a machine made of a map of words | none |
+| `columen-arch-x86_64` | the primitives: control registers, MSRs, ports, `RDRAND`, `HLT`, one word through the direct map, the jump | 19 lines |
+| `columen/image/kernel-x86_64` | the entry point, the `Platform` made of the primitives, the panic handler | 2 lines |
+| `columen/image/boot-x86_64` | the loader | 23 lines |
+
+The two images are a second workspace (`columen/image/`) because they build for no
+host. Everything in them that decides something is a call into the safe crates.
+
+**Differences from §4 as designed, for the review.**
+
+1. **The loader builds the kernel's half, and the kernel keeps it.** §4 step 2 had
+   the kernel make its own tables from free memory. As built, the loader builds them
+   with `columen_hal::paging` in pages the firmware calls loader data, which the
+   kernel never counts as free, and the kernel runs on them for good: it clears the
+   lower half, copies entries 256 to 511 into the template page for `Boot.kernel_half`,
+   and changes nothing else. One builder, tested on a host, instead of two; but the
+   loader's tables are in the trusted base (`TRUSTED.md`), and the kernel cannot check
+   them beyond running on them.
+2. **`Ram`, not `Fenced`.** The kernel's memory is fenced by what it may touch (the
+   ranges free at boot, after the kernel's device registers and the firmware's unity
+   ranges are taken out), not by a list of what it may not. `Boot.owned` still names
+   the local APIC page, every IOAPIC, every IOMMU's registers and every ECAM range, so
+   `Kernel::boot`'s overlap loop refuses memory over them (the review's point 1).
+3. **Layout.** Direct map of all memory at `0xffff_8000_0000_0000` in 1 GiB pages,
+   at least the first 4 GiB (so the firmware's tables and the device registers are
+   inside), writable, global, never executable; **it covers the holes between RAM as
+   ordinary cached memory**, which is wrong for device registers and is to be replaced
+   by an uncached window before any register is touched (H3 for the APIC, H5 for the
+   IOMMU). Image at `0xffff_ffff_8000_0000`; the linker script makes two segments,
+   code and read-only data, and the kernel has no writable data at all. Stack below
+   `0xffff_ffff_4000_0000`.
+4. **The boot core's stack is 64 KiB**, not 16: `Kernel::boot` and the boot's own
+   tables (64 blocks, the owned list) are on it. The 16 KiB bound of C48-3 is for the
+   stacks cores run calls on, made at H3 and H4 with their guard pages; the boot stack
+   has no guard page yet.
+5. **At most 64 blocks of memory** go to the root task, the largest; what fits in
+   none is counted, said on the serial line and in `Facts`, and the boot stops if it
+   is more than a hundredth of what is handed over (the review's point 2). With 768
+   MiB under QEMU: 41 blocks, nothing lost.
+6. **Keys.** Two words of `RDRAND` (64 tries each, or no boot) mixed with the
+   firmware's bytes when it gave any; the kernel says so when it did not. The second
+   half of the firmware's bytes is kept apart for the root task and is not used by
+   the kernel. `RDRAND` alone is trusted when the firmware gives nothing.
+7. **Device memory is not handed out** (`Boot.devices` is empty) and the IOMMU is
+   not on. Nothing can use a device yet, since nothing runs; both are H5, and the
+   kernel says "NOT YET" for each on the serial line so a log cannot be mistaken.
+   `every_function_is_behind_an_iommu` is not called yet for the same reason.
+8. **The smoke build.** QEMU 8.2 without hardware virtualisation has no x2APIC, no
+   TSC deadline timer, no `XSAVES` and no invariant TSC. A build with the feature
+   `smoke` runs without exactly these four (`features::SMOKE_WAIVED`), prints
+   "SMOKE BUILD, NOT A KERNEL TO RUN" for each one the processor lacks, and ends the
+   run through the emulator's exit port. Nothing in H2 uses the four. The ordinary
+   build refuses such a processor in the loader and again in the kernel.
+
+**Checks.** 42 new tests (426 in all). The boot's tests: a usual machine boots and
+every byte of free memory is accounted for; the kernel stores to no word outside free
+memory (the machine's memory records every store); the key depends on both sources;
+each way of stopping; the smoke waiver waives only its four; the source never boots
+`Kernel` without the cores' memory (C-H-1, also a gate check). The gate has two new
+checks: `columen-kernel` under the same memory rules as the core, and unsafe code
+counted against `TRUSTED.md` crate by crate and found nowhere else; the lint check
+now requires every crate to take the workspace lints, where before it only looked for
+an override. The smoke script's positive control: `COLUMEN_SMOKE_CPU=qemu64` must
+fail (the loader names what is missing and stops; 2 of 14 pass). Planted faults:
+see the findings register, step H2.
+
+**Not checked, and owed.** Nothing here has run on hardware or on Vaahana. The ACPI
+readers have now read QEMU's tables (3 processors, one configuration space) and no
+IVRS. The control register values have been set and read back under QEMU only. Owed
+at H3: GDT, IDT and TSS (the kernel runs on the firmware's GDT until then, and any
+fault resets the machine), `XCR0`, the trap path, the root task and its boot
+information, guard pages, the serial port from ACPI's SPCR. At H4: the other cores.
+At H5: the IOMMU, device memory, the uncached window.
 
 ## 11. How it is checked
 

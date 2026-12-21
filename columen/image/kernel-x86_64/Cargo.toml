@@ -1,0 +1,31 @@
+[package]
+name = "columen-image-kernel-x86_64"
+description = "Columen's kernel image for x86-64: the entry point, the machine made of the architecture crate's primitives, and the panic handler. Everything else is columen-kernel."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "columen-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# Under an emulator: end the run through the emulator's exit port
+# when the boot is over, with a code that says how it went.
+smoke = []
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[dependencies]
+columen-arch-x86_64 = { path = "../../arch-x86_64" }
+columen-hal = { path = "../../hal" }
+columen-kernel = { path = "../../kernel" }

@@ -40,7 +40,7 @@ export CARGO_TARGET_DIR="${COLUMEN_TARGET_DIR:-${TMPDIR:-/tmp}/columen-target}"
 export RUSTFLAGS="${RUSTFLAGS:-} -C llvm-args=-enable-shrink-wrap=false"
 cd "$WORK"
 
-EXPECT=9
+EXPECT=11
 [ "$KANI" = 1 ] && EXPECT=$((EXPECT + 1))
 [ "$VERUS_ON" = 1 ] && EXPECT=$((EXPECT + 1))
 gate_begin columen-check "$EXPECT"
@@ -74,20 +74,40 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/out.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 384 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 426 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
-    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 384 exist}"
+    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 426 exist}"
 fi
 
-# The safety rules are lints in the workspace manifest; make sure nobody
-# has switched them off for a crate.
-if grep -rn --include=Cargo.toml -E 'unsafe_code|workspace *= *false' "$ROOT/columen" \
-    | grep -v "^$MANIFEST:" >"$WORK/lint.log" 2>&1; then
+# The safety rules are lints in the workspace manifest. Every crate takes
+# them, except the three that may hold unsafe code (the architecture
+# crate and the two images), which must instead refuse an unsafe block
+# without its reason and one that does two things.
+UNSAFE_CRATES="arch-x86_64 image/boot-x86_64 image/kernel-x86_64"
+: >"$WORK/lint.log"
+for toml in $(find "$ROOT/columen" -name Cargo.toml -not -path '*/target/*'); do
+    crate=${toml#"$ROOT/columen/"}
+    crate=${crate%/Cargo.toml}
+    case "$crate" in Cargo.toml | image) continue ;; esac
+    case " $UNSAFE_CRATES " in
+        *" $crate "*)
+            for lint in 'undocumented_unsafe_blocks = "deny"' 'multiple_unsafe_ops_per_block = "deny"' 'unsafe_op_in_unsafe_fn = "deny"'; do
+                grep -q "^$lint" "$toml" || echo "$crate: lacks $lint" >>"$WORK/lint.log"
+            done
+            ;;
+        *)
+            awk '/^\[lints\]/ { getline; if ($0 == "workspace = true") found = 1 } END { exit !found }' "$toml" \
+                || echo "$crate: does not take the workspace lints" >>"$WORK/lint.log"
+            grep -nE 'unsafe_code|workspace *= *false' "$toml" >>"$WORK/lint.log" || true
+            ;;
+    esac
+done
+if [ -s "$WORK/lint.log" ]; then
     cat "$WORK/lint.log"
-    bad "a crate overrides the workspace safety lints (allowed only for arch crates, with review)"
+    bad "a crate is outside the safety lints"
 else
-    ok "no crate overrides the safety lints"
+    ok "every crate takes the safety lints; the three with unsafe code refuse an unsafe block without its reason"
 fi
 
 # columen-core: the kernel has no memory of its own after boot (kernel
@@ -132,6 +152,45 @@ else
     [ -z "$found" ] || echo "$found"
     [ -z "$after" ] || echo "code after the tests: $after"
     bad "columen-hal breaks a rule of the kernel's memory (dependencies $deps)"
+fi
+
+# columen-kernel: the boot, as safe code over the hardware layer's
+# traits. The same rules again (its tests are in tests/, so the whole
+# of src counts), three dependencies, and it never boots the kernel
+# without the memory of the cores (review finding C-H-1).
+KERNEL="$ROOT/columen/kernel"
+found=$(grep -rnE --include='*.rs' "$BANNED" "$KERNEL/src" | grep -vE '^[^:]*:[0-9]+: *//' || true)
+deps=$(sed -n '/^\[dependencies\]/,/^\[/p' "$KERNEL/Cargo.toml" | grep -cE '^[a-z]' || true)
+with=$(grep -rhE 'cores: *Some\(' "$KERNEL/src" | grep -vcE '^ *//' || true)
+without=$(grep -rhE 'cores: *None' "$KERNEL/src" | grep -vcE '^ *//' || true)
+if [ -z "$found" ] && [ "$deps" = 3 ] && [ "$with" = 1 ] && [ "$without" = 0 ] \
+    && grep -q '^#!\[no_std\]' "$KERNEL/src/lib.rs"; then
+    ok "columen-kernel: no allocation, no writable statics, no std, no unsafe, three dependencies, never boots without the cores' memory"
+else
+    [ -z "$found" ] || echo "$found"
+    bad "columen-kernel breaks a rule (dependencies $deps, boots with cores $with, without $without)"
+fi
+
+# Unsafe code is counted against the ledger, crate by crate, and is
+# nowhere else. A count is of the lines outside comments that hold the
+# word.
+unsafe_in() {
+    grep -rhE --include='*.rs' '\bunsafe\b' "$1" 2>/dev/null | grep -vcE '^ *//' || true
+}
+total=0
+for crate in $UNSAFE_CRATES; do
+    ledger=$(sed -n "s|^\*\*Unsafe in \`columen/$crate\`: \([0-9][0-9]*\)\*\*.*|\1|p" "$ROOT/columen/TRUSTED.md" | head -1)
+    found=$(unsafe_in "$ROOT/columen/$crate/src")
+    total=$((total + found))
+    [ "${ledger:-missing}" = "$found" ] || echo "columen/$crate: ledger ${ledger:-missing}, found $found" >>"$WORK/unsafe.log"
+done
+everywhere=$(unsafe_in "$ROOT/columen")
+planted=$(printf 'unsafe { x }\n// unsafe in a comment\n#[unsafe(no_mangle)]\n' >"$WORK/planted.rs"; unsafe_in "$WORK/planted.rs")
+if [ ! -s "$WORK/unsafe.log" ] && [ "$everywhere" = "$total" ] && [ "$total" -gt 0 ] && [ "$planted" = 2 ]; then
+    ok "unsafe code matches columen/TRUSTED.md ($total lines in three crates, none elsewhere)"
+else
+    [ ! -f "$WORK/unsafe.log" ] || cat "$WORK/unsafe.log"
+    bad "unsafe code differs from columen/TRUSTED.md (in the three crates $total, in all of columen $everywhere, planted $planted of 2)"
 fi
 
 # Proof assumptions are counted against the ledger, so one cannot slip in.
