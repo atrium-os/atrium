@@ -34,7 +34,13 @@
 #define SDMA0_CNTL			0x001c
 #define SDMA0_SEM_WAIT_FAIL_TIMER_CNTL	0x0021
 #define SDMA0_STATUS_REG		0x0025
+#define SDMA0_STATUS1_REG		0x0026
 #define SDMA0_F32_CNTL			0x002a
+#define SDMA0_FREEZE			0x002b
+#define FREEZE_FREEZE			(1u << 4)
+#define FREEZE_FROZEN			(1u << 5)
+#define GRBM_SOFT_RESET			0x0da8
+#define GRBM_SOFT_RESET_SDMA0		(1u << 23)
 #define SDMA0_UTCL1_CNTL		0x003c
 #define SDMA0_UTCL1_PAGE		0x0048
 #define SDMA0_GFX_RB_CNTL		0x0080
@@ -235,6 +241,8 @@ sdma_start(struct rdna2_softc *sc)
 	gc_w(sc, SDMA0_GFX_RB_BASE_HI, (uint32_t)(SDMA_RING_GART >> 40));
 
 	sdma_wptr = 0;
+	wb[WB_RPTR / 4] = 0;
+	wb[WB_RPTR / 4 + 1] = 0;
 	wb[WB_WPTR_POLL / 4] = 0;
 	wb[WB_WPTR_POLL / 4 + 1] = 0;
 	gc_w(sc, SDMA0_GFX_MINOR_PTR_UPDATE, 1);
@@ -466,7 +474,7 @@ rdna2_sdma_up(struct rdna2_softc *sc)
 
 int
 rdna2_sdma_submit_ib(struct rdna2_softc *sc, uint64_t va, u_int dw,
-    u_int vmid, bool hang, uint32_t *seq)
+    u_int vmid, bool hang, struct rdna2_cq_track *t, uint32_t *seq)
 {
 	volatile uint32_t *wb = sdma_page[1];
 	uint32_t used;
@@ -508,6 +516,8 @@ rdna2_sdma_submit_ib(struct rdna2_softc *sc, uint64_t va, u_int dw,
 	*seq = ++sdma_seq;
 	emit_fence_trap(SDMA_WB_GART + WB_FENCE, *seq);
 	ring_commit(sc);
+	t->last = *seq;		/* under sdma_mtx: a reset sees it */
+	t->any = true;
 	mtx_unlock(&sc->sdma_mtx);
 	return (0);
 }
@@ -543,8 +553,95 @@ rdna2_sdma_done(uint32_t seq)
 
 /*
  * The engine stopped moving (a copy queue's work outlived the hang
- * check): report, then halt it so it touches no client memory again. Copy
- * work fails with EIO from here until the reset at detach.
+ * check). Reset SDMA0 alone, as amdgpu_sdma_reset_engine does for
+ * sdma_v5_2 (stop_queue, soft_reset_kernel_queue, start_kernel_queue): in
+ * RLC safe mode, ring off, FREEZE and wait for FROZEN, halt, UTCL1 off;
+ * pulse GRBM_SOFT_RESET.SOFT_RESET_SDMA0; unfreeze; then a fresh ring.
+ * The PSP-loaded microcode survives a soft reset (sdma_v5_2_start does
+ * one on every start). Every copy queue's work that had not landed fails
+ * (its track's dead range); the queues run on. If the engine will not
+ * freeze, it is halted instead and copy work fails with EIO until the
+ * mode-2 reset at detach.
+ */
+int
+rdna2_sdma_reset(struct rdna2_softc *sc)
+{
+	volatile uint32_t *wb = sdma_page[1];
+	struct rdna2_cq_track *t;
+	uint32_t v, seen, frz = 0;
+	int us, err, i;
+
+	(void)rdna2_ih_drain(sc, NULL);	/* traps that landed count */
+	mtx_lock(&sc->sdma_mtx);
+	if (!sdma_on || sc->sdma_wedged) {
+		mtx_unlock(&sc->sdma_mtx);
+		return (EIO);
+	}
+	sdma_report(sc, "hung");
+	device_printf(sc->dev, "sdma: fence %#x of %#x, rptr wb %#x of wptr "
+	    "%#x; resetting the engine\n", wb[WB_FENCE / 4], sdma_seq,
+	    wb[WB_RPTR / 4], sdma_wptr << 2);
+	mtx_lock(&sc->hq_mtx);
+	err = rdna2_rlc_safe_mode(sc, true);
+	gc_w(sc, SDMA0_GFX_RB_CNTL,
+	    gc_r(sc, SDMA0_GFX_RB_CNTL) & ~RB_CNTL_RB_ENABLE);
+	gc_w(sc, SDMA0_GFX_IB_CNTL,
+	    gc_r(sc, SDMA0_GFX_IB_CNTL) & ~IB_CNTL_IB_ENABLE);
+	gc_w(sc, SDMA0_FREEZE, gc_r(sc, SDMA0_FREEZE) | FREEZE_FREEZE);
+	for (us = 0; us < 1000; us++) {
+		if (((frz = gc_r(sc, SDMA0_FREEZE)) & FREEZE_FROZEN) != 0)
+			break;
+		DELAY(1);
+	}
+	if ((frz & FREEZE_FROZEN) == 0 &&
+	    (gc_r(sc, SDMA0_STATUS1_REG) & 0x3ff) != 0x3ff) {
+		gc_w(sc, SDMA0_F32_CNTL, gc_r(sc, SDMA0_F32_CNTL) |
+		    F32_CNTL_HALT);
+		(void)rdna2_rlc_safe_mode(sc, false);
+		mtx_unlock(&sc->hq_mtx);
+		sc->sdma_wedged = true;
+		device_printf(sc->dev, "sdma: would not freeze (FREEZE %#x, "
+		    "STATUS1 %#x); engine halted until the reset at detach\n",
+		    frz, gc_r(sc, SDMA0_STATUS1_REG));
+		mtx_unlock(&sc->sdma_mtx);
+		return (EIO);
+	}
+	gc_w(sc, SDMA0_F32_CNTL, gc_r(sc, SDMA0_F32_CNTL) | F32_CNTL_HALT);
+	gc_w(sc, SDMA0_CNTL, gc_r(sc, SDMA0_CNTL) & ~CNTL_UTC_L1_ENABLE);
+	v = gc_r(sc, GRBM_SOFT_RESET);
+	gc_w(sc, GRBM_SOFT_RESET, v | GRBM_SOFT_RESET_SDMA0);
+	(void)gc_r(sc, GRBM_SOFT_RESET);
+	DELAY(50);
+	gc_w(sc, GRBM_SOFT_RESET, v & ~GRBM_SOFT_RESET_SDMA0);
+	(void)gc_r(sc, GRBM_SOFT_RESET);
+	DELAY(50);
+	gc_w(sc, SDMA0_FREEZE, gc_r(sc, SDMA0_FREEZE) & ~FREEZE_FREEZE);
+	(void)rdna2_rlc_safe_mode(sc, false);
+	mtx_unlock(&sc->hq_mtx);
+
+	/* What will never land now: each queue's (seen, last]. */
+	seen = atomic_load_acq_32(&sc->sdma_seen);
+	for (i = 0; i < (int)nitems(sc->cq_live); i++) {
+		t = sc->cq_live[i];
+		if (t == NULL || !t->any || (int32_t)(seen - t->last) >= 0)
+			continue;
+		t->dead = true;
+		t->dead_lo = seen + 1;
+		t->dead_hi = t->last;
+	}
+	sc->sdma_resets++;
+	sdma_start(sc);
+	sdma_report(sc, "after the reset");
+	mtx_unlock(&sc->sdma_mtx);
+	device_printf(sc->dev, "sdma: engine reset (%u so far; safe mode %d); "
+	    "unlanded copy work fails, copy queues run on\n",
+	    sc->sdma_resets, err);
+	return (0);
+}
+
+/*
+ * The engine could not be reset: halt it so it touches no client memory
+ * again. Copy work fails with EIO from here until the reset at detach.
  */
 void
 rdna2_sdma_wedge(struct rdna2_softc *sc)

@@ -58,8 +58,8 @@ hq_wb(const struct rdna2_hq *q)
  * queue programmed right after another queue's reset read back all zero
  * with the select gone to 0 (two clients at once, 2026-12-21).
  */
-static int
-rlc_safe_mode(struct rdna2_softc *sc, bool on)
+int
+rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on)
 {
 	int us;
 
@@ -468,12 +468,12 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	if (!q->live)
 		return (ENXIO);
 	mtx_lock(&sc->hq_mtx);
-	err = rlc_safe_mode(sc, true);
+	err = rdna2_rlc_safe_mode(sc, true);
 	sq_kill_vmid(sc, q->vmid);
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	err2 = hqd_dequeue(sc, DEQUEUE_RESET_WAVES);
 	grbm_select(sc, 0, 0, 0, 0);
-	(void)rlc_safe_mode(sc, false);
+	(void)rdna2_rlc_safe_mode(sc, false);
 	if (err2 != 0)
 		hq_mark_bad(sc, q, "would not reset");
 	if (err == 0)
@@ -499,12 +499,12 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	mtx_lock(&sc->hq_mtx);
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	if (hqd_dequeue(sc, DEQUEUE_DRAIN) != 0) {
-		(void)rlc_safe_mode(sc, true);
+		(void)rdna2_rlc_safe_mode(sc, true);
 		grbm_select(sc, 0, 0, 0, 0);
 		sq_kill_vmid(sc, q->vmid);
 		grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 		err = hqd_dequeue(sc, DEQUEUE_RESET_WAVES);
-		(void)rlc_safe_mode(sc, false);
+		(void)rdna2_rlc_safe_mode(sc, false);
 		device_printf(sc->dev, "hq: pipe %u queue %u stop: drain timed "
 		    "out, waves reset (%d)\n", q->pipe, q->queue, err);
 	}

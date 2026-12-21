@@ -56,6 +56,18 @@ struct rdna2_ip_image {
 int	atrium_rdna2_gfx10_plan(uint32_t kind, const uint8_t *bin, size_t len,
 	    struct rdna2_ip_image *out, size_t max);	/* Rust, rdna2_rs.rs */
 
+/*
+ * A copy queue's place on the shared SDMA0 ring (rdna2_fe.c), kept under
+ * sdma_mtx. An engine reset makes the queue's unlanded submissions,
+ * [dead_lo, dead_hi], fail; the queue itself runs on.
+ */
+struct rdna2_cq_track {
+	uint32_t	last;		/* newest submission's sequence */
+	bool		any;		/* `last` is set */
+	bool		dead;		/* [dead_lo, dead_hi] is set */
+	uint32_t	dead_lo, dead_hi;
+};
+
 struct rdna2_softc {
 	device_t		dev;
 	struct resource		*regs;		/* BAR5, the register file */
@@ -142,6 +154,8 @@ struct rdna2_softc {
 	/* Copy queues (rdna2_sdma.c, rdna2_fe.c). */
 	struct mtx		sdma_mtx;	/* the SDMA0 ring */
 	bool			sdma_wedged;	/* halted: copy work fails */
+	u_int			sdma_resets;	/* engine resets after a hang */
+	struct rdna2_cq_track	*cq_live[16];	/* by window slot, sdma_mtx */
 	bool			copy_on;	/* copy queues offered */
 	uint32_t		cq_slots;	/* kernel IB windows in use */
 	uint32_t		sdma_seen;	/* fence at the last trap seen */
@@ -226,7 +240,9 @@ int	rdna2_hq_test(struct rdna2_softc *sc);
 void	rdna2_gmc_fault_clear(struct rdna2_softc *sc);
 int	rdna2_sdma_up(struct rdna2_softc *sc);
 int	rdna2_sdma_submit_ib(struct rdna2_softc *sc, uint64_t va, u_int dw,
-	    u_int vmid, bool hang, uint32_t *seq);
+	    u_int vmid, bool hang, struct rdna2_cq_track *t, uint32_t *seq);
+int	rdna2_sdma_reset(struct rdna2_softc *sc);
+int	rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on);	/* hq_mtx */
 bool	rdna2_sdma_done(uint32_t seq);
 void	rdna2_sdma_trap(struct rdna2_softc *sc);
 bool	rdna2_sdma_seen(struct rdna2_softc *sc, uint32_t seq);

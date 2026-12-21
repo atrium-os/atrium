@@ -19,8 +19,10 @@
  * refuses more; other queues run on. A copy queue counts work as landed
  * only once the IH has passed its trap, and is lost if its VMID faulted
  * since it was made (rdna2_fe_vmid_faults), so a copy that faulted fails
- * rather than retiring on its fence; a copy queue that hangs halts the
- * shared engine (rdna2_fe_cq_hang). Closing a queue stops it; work that
+ * rather than retiring on its fence. A copy queue that hangs resets the
+ * shared engine (rdna2_fe_cq_hang): the hung queue is lost, and every
+ * other copy queue's work that had not landed fails with EIO while the
+ * queue itself runs on. Closing a queue stops it; work that
  * had not landed by then is cancelled (ECANCELED).
  *
  * Each pending entry holds file references on its syncobjs, so a syncobj
@@ -123,26 +125,27 @@ fn hang_ticks() -> c_int {
 }
 
 impl QState {
-    fn done(&self, dev: Dev, seq: u32) -> bool {
+    /// Has submission `seq` landed: Some(0), or Some(EIO) for copy work an engine reset
+    /// dropped; None while it is pending.
+    fn landed(&self, dev: Dev, seq: u32) -> Option<c_int> {
         if self.copy {
-            // SAFETY: plain read of the device's trap record.
-            unsafe { sys::rdna2_fe_cq_done(dev.raw(), seq) }
+            // SAFETY: our live copy queue.
+            match unsafe { sys::rdna2_fe_cq_state(dev.raw(), self.hw.as_ptr(), seq) } {
+                sys::RDNA2_FE_CQ_DONE => Some(0),
+                sys::RDNA2_FE_CQ_DEAD => Some(bindings::EIO as c_int),
+                _ => None,
+            }
         } else {
             // SAFETY: our live queue.
-            unsafe { sys::rdna2_fe_q_done(self.hw.as_ptr(), seq) }
+            unsafe { sys::rdna2_fe_q_done(self.hw.as_ptr(), seq) }.then_some(0)
         }
     }
 
-    /// Lose the queue: reset it (a compute queue) or, on a hang, halt the copy engine;
-    /// fail everything outstanding with EIO; refuse more.
-    fn lose(&mut self, dev: Dev, vm: &Vm, why: &str, hang: bool) {
+    /// Lose the queue: reset it (a compute queue; a copy queue's hang has already reset
+    /// the engine, rdna2_fe_cq_hang); fail everything outstanding with EIO; refuse more.
+    fn lose(&mut self, dev: Dev, vm: &Vm, why: &str) {
         let r = if self.copy {
-            if hang {
-                // SAFETY: our live copy queue.
-                unsafe { sys::rdna2_fe_cq_hang(dev.raw(), self.hw.as_ptr()) }
-            } else {
-                0
-            }
+            0
         } else {
             // SAFETY: our live queue; the C string is static.
             unsafe { sys::rdna2_fe_q_report(dev.raw(), self.hw.as_ptr(), c"before reset".as_ptr()) };
@@ -182,15 +185,15 @@ impl QState {
         if self.copy && !self.lost && self.len != 0 {
             // SAFETY: plain read of a counter.
             if unsafe { sys::rdna2_fe_vmid_faults(dev.raw(), vm.vmid()) } != self.faults0 {
-                self.lose(dev, vm, "its VM faulted", false);
+                self.lose(dev, vm, "its VM faulted");
                 return;
             }
         }
         while let Some(seq) = self.head_seq() {
-            if !self.done(dev, seq) {
-                break;
+            match self.landed(dev, seq) {
+                Some(error) => self.pop(vm, error),
+                None => break,
             }
-            self.pop(vm, 0);
         }
     }
 
@@ -250,9 +253,19 @@ impl Queue {
         }
         let vmid = self.vm.vmid();
         if !st.copy && fault_vmids & (1u32 << (vmid & 31)) != 0 {
-            st.lose(self.dev, &self.vm, "its VM faulted", false);
+            st.lose(self.dev, &self.vm, "its VM faulted");
         } else if ticks().wrapping_sub(st.head_since) > hang_ticks() {
-            st.lose(self.dev, &self.vm, "its oldest work hung", true);
+            // A copy queue waiting behind another queue's hung work is not the one
+            // stuck (EBUSY): it waits for that queue's check to reset the engine.
+            let head = st.head_seq().unwrap_or(0);
+            // SAFETY: our live copy queue.
+            let r = if st.copy { unsafe { sys::rdna2_fe_cq_hang(self.dev.raw(), st.hw.as_ptr(), head) } } else { 0 };
+            if r == 0 {
+                st.retire(self.dev, &self.vm); // a copy queue: it landed, its trap unseen
+            }
+            if r != EBUSY.as_c_type() && !st.lost && st.len != 0 {
+                st.lose(self.dev, &self.vm, "its oldest work hung");
+            }
         }
         drop(st);
         self.vm.idle();

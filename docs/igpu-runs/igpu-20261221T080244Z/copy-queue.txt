@@ -60,3 +60,19 @@ atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
 atrium_gpu_amd_rdna20: queue check (stage 5b): passed (0)
 frescod GPU check: RESULT: PASS 8/8, three times; GPU times as before
 (rects 6 ms, paths 8, pixels 6, stack 10, fullscreen 20).
+
+## Later the same day: SDMA0 reset alone after a hang (inject=16, SI_COPY_HANG=1, 3 runs)
+atrium_gpu_amd_rdna20: sdma: inject: this copy work waits forever
+atrium_gpu_amd_rdna20: sdma: hung: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46fc7042 RB_CNTL 0x941015 rptr 0xbc0 wptr 0xc60 IB_CNTL 0x40101
+atrium_gpu_amd_rdna20: sdma: fence 0x2f of 0x31, rptr wb 0xbc0 of wptr 0xc60; resetting the engine
+atrium_gpu_amd_rdna20: sdma: after the reset: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46dee557 RB_CNTL 0x80941015 rptr 0 wptr 0 IB_CNTL 0x40101
+atrium_gpu_amd_rdna20: sdma: engine reset (1 so far; safe mode 0); unlanded copy work fails, copy queues run on
+atrium_gpu_amd_rdna2: fe: VMID 4 copy queue lost: its oldest work hung; 1 job(s) failed (0)
+PASS: 9c copy hang: the hung copy work fails with EIO after the hang check (Input/output error after 4062 ms)
+PASS: 9c copy hang: another queue's work behind it fails with EIO (Input/output error)
+PASS: 9c copy hang: the hung queue is lost (Input/output error)
+PASS: 9c copy hang: after the engine reset the other queue runs on (ok; 0x5555)
+PASS: 9c copy hang: a new copy queue runs after the reset (ok)
+si_client_test: 54 passed, 0 failed: PASS   (x3; 4062, 4066, 4066 ms)
+Regressions: copy=1 49/49 x2, pairs 4/4, copy unset 28/28, SDMA/CP/queue checks
+passed, frescod RESULT: PASS 8/8 x3.

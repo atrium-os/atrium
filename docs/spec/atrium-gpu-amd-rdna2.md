@@ -744,16 +744,18 @@ Failure handling, the same containment as the compute queues:
   more. A fault entry comes through the IH before the trap of the work
   that raised it, so a faulting copy fails rather than retiring on its
   fence. A new copy queue on the same VM runs.
-- **Hangs.** Work that has not landed after the 4 s hang check loses the
-  queue. If the engine did run it (only the trap went unseen) nothing else
-  happens; otherwise the engine is halted (`rdna2_sdma_wedge`: ring off,
-  F32 halted), copy work fails with EIO until the mode-2 reset at detach,
-  and compute runs on. `kenv hw.atrium_rdna2.inject=16` is the positive
-  control: a fill of the marker 0x4a4e4721 is preceded by a POLL_REGMEM on
-  memory that never changes.
+- **Hangs.** Work that has not landed after the 4 s hang check: if the
+  engine did run it (only the trap went unseen) it retires; if another
+  queue's work is ahead of it on the ring, this queue waits (that queue's
+  check fires). Otherwise this queue is lost and SDMA0 is reset alone
+  (`rdna2_sdma_reset`, see below); if the engine will not freeze it is
+  halted instead and copy work fails with EIO until the mode-2 reset at
+  detach. Compute runs on either way. `kenv hw.atrium_rdna2.inject=16` is
+  the positive control: a fill of the marker 0x4a4e4721 is preceded by a
+  POLL_REGMEM on memory that never changes.
 - **Close.** Closing a copy queue waits (at most 1 s) for its newest
-  submission's fence, then unmaps and frees its window; if the fence never
-  comes the engine is halted first.
+  submission, then unmaps and frees its window; if it never lands the
+  engine is reset first.
 
 Checked on the iGPU with `copy=1` (si_client_test case 9c, 22 checks): a
 fill and a 9 MiB copy at odd offsets land exactly with the bytes around
@@ -768,7 +770,21 @@ refused). The SDMA, CP and queue checks and frescod's GPU check (8/8 ×3)
 still pass. Log:
 [copy-queue.txt](../igpu-runs/igpu-20261221T080244Z/copy-queue.txt).
 
-Open: the copy engine's hang recovery resets it only at detach (as for a
-wedged hub); a per-engine SDMA soft reset would let copy work resume
-without one. A dGPU (gfx10.3.0/.2/.4/.5) also needs VRAM heaps before a
+The engine reset (added the same day) follows amdgpu's
+`amdgpu_sdma_reset_engine` for sdma_v5_2: in RLC safe mode (under
+`hq_mtx`), ring and IBs off, `SDMA0_FREEZE.FREEZE` and a bounded wait for
+`FROZEN` (or `STATUS1` idle), F32 halted, UTCL1 off, a 50 µs pulse of
+`GRBM_SOFT_RESET.SOFT_RESET_SDMA0`, unfreeze, then a fresh ring from 0.
+The PSP-loaded microcode survives it. Each copy queue keeps a track of its
+newest submission under `sdma_mtx` (`struct rdna2_cq_track`); the reset
+marks every queue's unlanded range, (seen, last], dead, and the
+front-end fails those with EIO, checked before "landed" since later work
+lands with higher sequence numbers. The queues themselves run on. Checked
+with inject=16 three times: the hung work fails after 4.06 s, another
+queue's fill queued behind it fails with EIO, the hung queue refuses more,
+the other queue's next fill lands, a new queue runs, all in the same
+attach (54/54). Without inject, 49/49 twice and two clients at once 4/4;
+without `copy` 28/28; SDMA, CP and queue checks and frescod 8/8 ×3 pass.
+
+Open: a dGPU (gfx10.3.0/.2/.4/.5) also needs VRAM heaps before a
 copy queue earns its keep; this module serves system memory only.

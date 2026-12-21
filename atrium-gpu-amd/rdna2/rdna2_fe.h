@@ -70,8 +70,11 @@ int	rdna2_fe_cq_submit(struct rdna2_softc *sc, void *q,
 	    const struct atrium_gpu_copy_op *ops, u_int nops, u_int vmid,
 	    uint32_t *seq);
 uint32_t rdna2_fe_vmid_faults(struct rdna2_softc *sc, u_int vmid);
-bool	rdna2_fe_cq_done(struct rdna2_softc *sc, uint32_t seq);
-int	rdna2_fe_cq_hang(struct rdna2_softc *sc, void *q);
+#define RDNA2_FE_CQ_PENDING	0
+#define RDNA2_FE_CQ_DONE	1
+#define RDNA2_FE_CQ_DEAD	2
+int	rdna2_fe_cq_state(struct rdna2_softc *sc, void *q, uint32_t seq);
+int	rdna2_fe_cq_hang(struct rdna2_softc *sc, void *q, uint32_t head);
 void	rdna2_fe_cq_stop(struct rdna2_softc *sc, void *q);
 void	rdna2_fe_cq_free(struct rdna2_softc *sc, void *q);
 

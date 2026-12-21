@@ -298,8 +298,7 @@ struct rdna2_cq {
 	struct rdna2_vm	*vm;
 	uint64_t	va;		/* the window, in vm */
 	u_int		next;		/* submissions so far */
-	uint32_t	last;		/* the newest submission's sequence */
-	bool		any;		/* `last` is set */
+	struct rdna2_cq_track t;	/* on the ring; sdma_mtx */
 	void		*page[RDNA2_FE_CQ_PAGES];
 };
 
@@ -328,8 +327,10 @@ rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int *err)
 	for (slot = 0; slot < RDNA2_FE_CQ_MAX; slot++)
 		if ((sc->cq_slots & (1u << slot)) == 0)
 			break;
-	if (slot < RDNA2_FE_CQ_MAX)
+	if (slot < RDNA2_FE_CQ_MAX) {
 		sc->cq_slots |= 1u << slot;
+		sc->cq_live[slot] = &q->t;
+	}
 	mtx_unlock(&sc->sdma_mtx);
 	if (slot == RDNA2_FE_CQ_MAX) {
 		free(q, M_RDNA2FE);
@@ -431,12 +432,10 @@ rdna2_fe_cq_submit(struct rdna2_softc *sc, void *p,
 	    RDNA2_FE_CQ_IB_BYTES, ib.n, vmid,
 	    (sc->inject & RDNA2_INJECT_SDMA_HANG) != 0 &&
 	    ops[0].op == ATRIUM_GPU_COPY_OP_FILL &&
-	    ops[0].value == RDNA2_INJECT_SDMA_MARK, seq);
+	    ops[0].value == RDNA2_INJECT_SDMA_MARK, &q->t, seq);
 	if (err != 0)
 		return (err);
 	q->next++;
-	q->last = *seq;
-	q->any = true;
 	return (0);
 }
 
@@ -448,31 +447,75 @@ rdna2_fe_vmid_faults(struct rdna2_softc *sc, u_int vmid)
 	    atomic_load_acq_32(&sc->vmid_faults[vmid]) : 0);
 }
 
-bool
-rdna2_fe_cq_done(struct rdna2_softc *sc, uint32_t seq)
+/* `seq` lies in the track's dead range (sdma_mtx held). */
+static bool
+cq_dead(const struct rdna2_cq_track *t, uint32_t seq)
 {
-	return (rdna2_sdma_seen(sc, seq));
+	return (t->dead && (int32_t)(seq - t->dead_lo) >= 0 &&
+	    (int32_t)(t->dead_hi - seq) >= 0);
 }
 
 /*
- * The queue's work did not finish within the hang check: if the engine
- * did run it (only its trap went unseen) nothing is wedged; otherwise the
- * engine is stuck on it and is halted for every copy queue.
+ * Submission `seq` of this queue: RDNA2_FE_CQ_DONE once its trap went
+ * through the IH, RDNA2_FE_CQ_DEAD if an engine reset dropped it (checked
+ * first: later work lands with higher sequences), else pending.
  */
 int
-rdna2_fe_cq_hang(struct rdna2_softc *sc, void *p)
+rdna2_fe_cq_state(struct rdna2_softc *sc, void *p, uint32_t seq)
+{
+	struct rdna2_cq *q = p;
+	bool dead;
+
+	mtx_lock(&sc->sdma_mtx);
+	dead = cq_dead(&q->t, seq);
+	mtx_unlock(&sc->sdma_mtx);
+	if (dead)
+		return (RDNA2_FE_CQ_DEAD);
+	return (rdna2_sdma_seen(sc, seq) ? RDNA2_FE_CQ_DONE :
+	    RDNA2_FE_CQ_PENDING);
+}
+
+/* Nothing of the queue's is left on the engine. */
+static bool
+cq_idle(struct rdna2_softc *sc, struct rdna2_cq *q)
+{
+	bool idle;
+
+	mtx_lock(&sc->sdma_mtx);
+	idle = !q->t.any || rdna2_sdma_done(q->t.last) ||
+	    cq_dead(&q->t, q->t.last);
+	mtx_unlock(&sc->sdma_mtx);
+	return (idle);
+}
+
+/*
+ * The queue's oldest work, `head`, did not land within the hang check.
+ * 0: the engine did run it (only its trap went unseen). EBUSY: other
+ * work is ahead of it on the shared ring, so the engine is stuck on that,
+ * not on this queue; that queue's own check fires and resets. Otherwise
+ * the engine is stuck on this queue's work and is reset
+ * (rdna2_sdma_reset; halted if that fails): the error is EIO.
+ */
+int
+rdna2_fe_cq_hang(struct rdna2_softc *sc, void *p, uint32_t head)
 {
 	struct rdna2_cq *q = p;
 
-	if (q->any && rdna2_sdma_done(q->last))
+	(void)rdna2_ih_drain(sc, NULL);
+	if (cq_idle(sc, q))
 		return (0);
-	rdna2_sdma_wedge(sc);
+	if ((int32_t)(head - atomic_load_acq_32(&sc->sdma_seen)) > 1 &&
+	    !rdna2_sdma_done(head - 1))
+		return (EBUSY);
+	if (rdna2_sdma_reset(sc) != 0)
+		rdna2_sdma_wedge(sc);
 	return (EIO);
 }
 
 /*
  * Stopped: the engine no longer reads the window. Wait (at most 1 s) for
- * the newest submission's fence; if it never comes, halt the engine.
+ * the newest submission; if it never lands, reset the engine (which drops
+ * it), or halt it if that fails.
  */
 void
 rdna2_fe_cq_stop(struct rdna2_softc *sc, void *p)
@@ -480,16 +523,14 @@ rdna2_fe_cq_stop(struct rdna2_softc *sc, void *p)
 	struct rdna2_cq *q = p;
 	u_int i;
 
-	if (!q->any)
-		return;
-	for (i = 0; i < 1000 && !rdna2_sdma_done(q->last); i++)
+	for (i = 0; i < 1000 && !cq_idle(sc, q); i++)
 		DELAY(1000);
-	if (!rdna2_sdma_done(q->last)) {
+	if (!cq_idle(sc, q)) {
 		device_printf(sc->dev, "fe: copy queue %u: work %#x did not "
-		    "finish at close\n", q->slot, q->last);
-		rdna2_sdma_wedge(sc);
+		    "finish at close\n", q->slot, q->t.last);
+		if (rdna2_sdma_reset(sc) != 0)
+			rdna2_sdma_wedge(sc);
 	}
-	q->any = false;
 }
 
 void
@@ -513,6 +554,7 @@ rdna2_fe_cq_free(struct rdna2_softc *sc, void *p)
 	if (q->slot != ~0u) {
 		mtx_lock(&sc->sdma_mtx);
 		sc->cq_slots &= ~(1u << q->slot);
+		sc->cq_live[q->slot] = NULL;
 		mtx_unlock(&sc->sdma_mtx);
 	}
 	free(q, M_RDNA2FE);

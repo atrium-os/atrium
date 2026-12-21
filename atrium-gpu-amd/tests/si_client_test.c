@@ -4261,17 +4261,24 @@ copy_queue(struct job *a)
 	/*
 	 * SI_COPY_HANG=1, with kenv hw.atrium_rdna2.inject=16: a fill of
 	 * the marker hangs the copy engine (rdna2.h RDNA2_INJECT_SDMA_HANG).
-	 * Its work fails after the hang check, the engine is halted, so
-	 * copy work fails with EIO from then on; compute runs on.
+	 * The hang check loses that queue and resets the engine: the hung
+	 * work fails with EIO, so does another queue's work queued behind
+	 * it, and that other queue, and any new one, run on.
 	 */
 	if (q4 >= 0 && getenv("SI_COPY_HANG") != NULL &&
 	    *getenv("SI_COPY_HANG") == '1') {
 		struct timeval t0, t1;
-		int ms;
+		uint64_t v5 = 0;
+		int ms, q5, so5, r5;
 
+		q5 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+		so5 = syncobj();
 		o = cop(ATRIUM_GPU_COPY_OP_FILL, 0, dva, 4096, 0x4a4e4721u);
 		gettimeofday(&t0, NULL);
 		r = copy_submit(q4, &o, 1, 0, so, ++value);
+		o = cop(ATRIUM_GPU_COPY_OP_FILL, 0, dva + 4096, 4096, 0x55u);
+		r5 = q5 < 0 || so5 < 0 ? EBADF :
+		    copy_submit(q5, &o, 1, 0, so5, ++v5);
 		if (r == 0)
 			r = so_wait_val(so, value, 15000);
 		gettimeofday(&t1, NULL);
@@ -4280,15 +4287,39 @@ copy_queue(struct job *a)
 		check(r == EIO && ms >= 3000, "9c copy hang: the hung copy "
 		    "work fails with EIO after the hang check", "%s after %d "
 		    "ms", r == 0 ? "signalled" : strerror(r), ms);
+		if (r5 == 0)
+			r5 = so_wait_val(so5, v5, 5000);
+		check(r5 == EIO, "9c copy hang: another queue's work behind "
+		    "it fails with EIO", "%s", r5 == 0 ? "signalled" :
+		    strerror(r5));
+		r = copy_submit(q4, &o, 1, 0, -1, 0);
+		check(r == EIO, "9c copy hang: the hung queue is lost", "%s",
+		    r == 0 ? "accepted" : strerror(r));
+		if (so5 >= 0)
+			close(so5);
+		so5 = syncobj();
+		v5 = 0;
+		r5 = q5 < 0 ? EBADF : copy_fill_wait(q5, dva + 4096, 0x5555u,
+		    so5, &v5);
+		if (r5 == 0 && bo_xfer_at(dbo, page, sizeof(page), 4096) != 0)
+			r5 = errno;
+		check(r5 == 0 && page[0] == 0x5555u && page[1023] == 0x5555u,
+		    "9c copy hang: after the engine reset the other queue runs "
+		    "on", "%s; %#x", r5 == 0 ? "ok" : strerror(r5), page[0]);
 		close(so);
 		so = syncobj();
 		value = 0;
 		q3 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
-		r = q3 < 0 ? errno : copy_fill_wait(q3, dva, 1, so, &value);
-		check(r == EIO, "9c copy hang: the halted engine refuses copy "
-		    "work", "%s", r == 0 ? "ran" : strerror(r));
+		r = q3 < 0 ? errno : copy_fill_wait(q3, dva, 0x3333u, so,
+		    &value);
+		check(r == 0, "9c copy hang: a new copy queue runs after the "
+		    "reset", "%s", r == 0 ? "ok" : strerror(r));
 		if (q3 >= 0)
 			close(q3);
+		if (q5 >= 0)
+			close(q5);
+		if (so5 >= 0)
+			close(so5);
 	}
 	if (q4 >= 0)
 		close(q4);
