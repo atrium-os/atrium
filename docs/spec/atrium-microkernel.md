@@ -692,9 +692,10 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
     no-execute feature is on, without which the "not executable" bit of every
     entry means nothing (review findings C-K2b-2 and C-K2b-3).
   - **The trap page keeps its address.** For the life of an address space nothing
-    else is mapped at the address registered with `SetTrapPage`: `Map` and
-    `MapTable` that would cover it with something other than the registered frame
-    are refused. Its mapping can be lost like any other, by deleting the frame's
+    else is mapped at the address registered with `SetTrapPage`: a `Map` that
+    would cover it with something other than the registered frame, executable, is
+    refused (`MappingConflict`). A table goes in empty, so `MapTable` brings
+    nothing there. Its mapping can be lost like any other, by deleting the frame's
     capability or a table above it; the address space then has no place to trap
     from and every trap from it is a fault, which harms only itself.
   - **A frame is mapped only where an entry is its size.** A 4 KiB frame goes into

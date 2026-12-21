@@ -2584,3 +2584,19 @@ yield and saving of registers, which is what taking the kernel's lock will do
 (design §6). Test `three_cores_that_answer_first_run_threads_alike_in_both`;
 it asserts that no call is then ever stopped at entry, and the older run
 asserts that some are.
+
+**Review of the second and third parts** (efeb921, fb26adc): nothing above Low.
+Open:
+
+- **C-H0-1 (Low).** Boot does not yet refuse a device range that overlaps the
+  core blocks or the kernel-half template. Asked for: one list of ranges the
+  kernel owns (image, stacks, kernel tables, the IOMMU's device table and
+  command buffer, BootInfo) in `Boot`, checked against ordinary and device
+  memory at boot and refused by `Mem` for stores, with a planted fault for each
+  use.
+- **C-H0-2 (Low).** No random world has two device ranges. Asked for: one with a
+  root CNode large enough, so that retype from one range while the other is
+  held, and a watermark reset of one while the other has holds, are reached.
+
+The trap page: design note in `docs/spec/columen-hal.md` §5a, sent for review
+before code.

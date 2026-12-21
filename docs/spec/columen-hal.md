@@ -242,6 +242,80 @@ x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND
   XCR0 is x87, SSE, AVX and AVX-512 where present; the save area (up to about 2.7 KiB)
   is part of the thread object, whose size grows for it. AMX is left off.
 
+## 5a. The trap page (design note, before code)
+
+What the kernel spec fixes (§5.2, §3.6): one sealed, executable page of trap stubs
+per address space, registered once; a trap from elsewhere is a fault, or with trap
+dispatch on, a resume at a registered entry; nothing else is ever mapped at the
+page's address. What it leaves open is how the page is named, what is stored, and
+who checks what. This note settles those. It is built model first.
+
+- **The call names a mapping, not an address.**
+  `AddressSpace.SetTrapPage(space, frame, dispatch)`: `frame` is a capability to a
+  4 KiB frame that is sealed and that this very capability maps executable into
+  `space` now. The address is read from the capability's mapping record. So there
+  is no address argument to validate, and nothing else can be at that address when
+  the call is made. Rights: WRITE on the space (as `Map`), READ on the frame.
+- **What the address space keeps**: the address; the frame as object and birth stamp;
+  whether dispatch is on and its offset in the page. Four words of the address space
+  object, zero until set. A frame made later from the same memory has another birth
+  stamp and is not the registered frame.
+- **Once.** A second call is refused (`AlreadyBound`) whatever it names. Nothing
+  clears the registration; it ends with the address space object (Retype zeroes).
+  Whoever makes a cell sets the page before the cell's first thread runs. A cell
+  that is given its own space capability with nothing set could register a page of
+  its own making only if it can also make sealed executable memory, which takes a
+  ticket or a bound grant; a maker that sets the page first closes that too.
+- **The address stays the page's.** `Map` whose range covers the registered address
+  is refused (`MappingConflict`) unless the frame is the registered one (object and
+  birth stamp) and the access is executable. A 2 MiB frame over the address is
+  therefore refused too. `MapTable` is not refused: a table goes in empty (§3.6), so
+  it brings no mapping to the address, and a table above the address is needed to
+  map the page at all. (The kernel spec's "`Map` and `MapTable`" is corrected to
+  `Map` in the same change.) Since the frame is sealed, the bytes at that address
+  are the same for the life of the space, or there are none.
+- **Losing the mapping** is as §3.6 says: the address space then has no place to
+  trap from. A core that has not answered the removal's record may still run the
+  page; the record holds the frame until then, so it runs the same bytes.
+- **The check at entry** is the core's, so lockstep sees it:
+  `Kernel::judge_trap(core, at, length)` under the lock, after the check that the
+  core's thread still runs (`Ran::Stopped` comes first, C41-1). `at` is the address
+  of the trap instruction, which the entry stub computes from the saved return
+  address and the fixed length of the instruction it was entered by; both ends of the
+  instruction must lie in the page of the address space the core runs. Answers:
+  `Call` (go on to decode the call), `Dispatch(entry)` (dispatch is on and the trap
+  came from elsewhere: resume the thread at `entry`), `Fault` (deliver
+  `TrapOutsideTrapPage`). An address space with no page set answers `Fault` to every
+  trap: nothing runs kernel calls by default. The check compares addresses only; it
+  does not walk the tables, because of the rule above.
+- **Dispatch** (MK-D13) is the third argument: off, or on with an offset below 4096
+  into the page. It is fixed with the page, so "off unless the manifest asks" is the
+  maker's choice and cannot be turned on later by the cell. On x86-64 the redirect
+  writes only the instruction pointer: `SYSCALL` has already put the trapping return
+  address in RCX and the flags in R11, which is what the personality library needs,
+  and no other register is touched. arm64 needs a place for the return address
+  (`SVC` overwrites no register) and is decided with the arm64 layer.
+- **Refusals**: `WrongKind` (not a frame and an address space; a device frame),
+  `NoRights`, `AlreadyBound`, `BadArgument` (not 4 KiB, not sealed, not mapped
+  executable into this space by this capability, mapping no longer live, offset out
+  of the page).
+- **Model.** The capability model has no addresses, so it carries the registration
+  (frame, birth stamp, dispatch) on the space object, `State::set_trap_page` with
+  the refusals above, and two rules for the enumeration: a registration never
+  changes while the space object lives, and the registered frame was sealed when it
+  was set. `Joined` gets a step "the thread a core runs traps, from the page or
+  from elsewhere" with the three answers, taken after the stopped check. The address
+  rule is the kernel's alone: written tests in the core (another frame, the same
+  frame readable, a large frame over the address, the registered frame again after
+  an unmap, a new frame from the same memory), and in lockstep a check after every
+  step that the entry at a registered address is empty or maps the registered frame
+  executable.
+- **Planted faults**: second call accepted; unsealed frame accepted; address taken
+  from an argument and not the record; birth stamp not compared at `Map`; large
+  frame over the address accepted; judgement before the stopped check; no page
+  answers `Call`; only the first byte of the instruction checked; dispatch offset
+  not bounded.
+
 ## 6. The lock, and serving records
 
 - One ticket lock, a word in boot memory (kernel spec §5.4: fair, one lock, measured
