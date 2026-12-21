@@ -24,7 +24,7 @@ use pergola::widgets::code_grid::CodeView;
 use pergola::widgets::{phosphor, Button, CodeGrid, TextField};
 use pergola::TextStyle;
 
-use crate::{bounded, counts, is_markdown, Docs, Ending, Loaded, OpenError};
+use crate::{bounded, is_markdown, Docs, Ending, Loaded, OpenError};
 
 /// The most matches Replace All changes at once.
 pub const MAX_REPLACE: usize = 100_000;
@@ -57,6 +57,8 @@ pub enum Action {
     AskSave,
     AskDiscard,
     AskCancel,
+    /// Write over a file that changed elsewhere since it was opened.
+    AskOverwrite,
     /// frescod asked the window to close.
     CloseWindow,
     Escape,
@@ -69,6 +71,8 @@ pub enum Effect {
     PickOpen,
     /// Write the document over its file (it has one that may be written).
     Save { id: u64 },
+    /// Save, though the file changed elsewhere since it was opened.
+    SaveAnyway { id: u64 },
     /// The picker, for a new file named `name` to save the document in.
     SaveAs { id: u64, name: String },
     Quit,
@@ -81,6 +85,8 @@ pub enum Ask {
     CloseDoc(u64),
     /// Closing the window, with this many documents changed.
     CloseWindow(usize),
+    /// Saving over a file someone else changed since it was opened here.
+    Overwrite(u64),
 }
 
 /// What the window draws besides the text itself.
@@ -94,6 +100,7 @@ pub struct Shown {
     /// that appears (opened, or a tab switched to) takes the keys.
     pub id: u64,
     pub ending: Ending,
+    pub mixed: bool,
     pub markdown: bool,
     /// The last thing that happened ("Saved notes.txt", "Couldn't open…").
     pub note: String,
@@ -117,6 +124,25 @@ pub struct EditView {
     pub palette_entries: Rc<Vec<PaletteEntry<Action>>>,
     pub actions: Arc<Mutex<Vec<Action>>>,
     pub dirty: Arc<AtomicBool>,
+    /// Words and characters of (document id, buffer version), so the
+    /// status bar counts a document once per change, not once per frame.
+    counted: Rc<std::cell::Cell<(u64, u64, usize, usize)>>,
+}
+
+/// Words and characters of a buffer, chunk by chunk, with nothing copied.
+fn rope_counts(b: &CodeBuffer) -> (usize, usize) {
+    let t = b.text();
+    let (mut words, mut in_word) = (0, false);
+    for chunk in t.chunks() {
+        for c in chunk.chars() {
+            let space = c.is_whitespace();
+            if !space && !in_word {
+                words += 1;
+            }
+            in_word = !space;
+        }
+    }
+    (words, t.len_chars())
 }
 
 fn palette_entries() -> Vec<PaletteEntry<Action>> {
@@ -183,6 +209,7 @@ impl EditView {
             palette_entries: Rc::new(palette_entries()),
             actions: Arc::new(Mutex::new(Vec::new())),
             dirty,
+            counted: Rc::new(std::cell::Cell::new((0, u64::MAX, 0, 0))),
         }
     }
 
@@ -256,10 +283,17 @@ impl View for EditView {
         // A question in a band under the header: unsaved changes.
         if let Some(ask) = s.ask {
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, ASK_H), fill: ctx.theme.bg_surface(), radius: 0.0 });
+            let this = s.tabs.get(s.current).map(|t| t.0.as_str()).unwrap_or("This document");
             let (q, save) = match ask {
-                Ask::CloseDoc(_) => (format!("{} has changes that aren't saved.", s.tabs.get(s.current).map(|t| t.0.as_str()).unwrap_or("This document")), true),
+                Ask::CloseDoc(_) => (format!("{this} has changes that aren't saved."), true),
                 Ask::CloseWindow(1) => ("A document has changes that aren't saved.".to_string(), false),
                 Ask::CloseWindow(n) => (format!("{n} documents have changes that aren't saved."), false),
+                Ask::Overwrite(_) => (format!("{this} was changed elsewhere since it was opened here."), false),
+            };
+            let (drop_label, drop_action) = match ask {
+                Ask::Overwrite(_) => ("Save Anyway", Action::AskOverwrite),
+                _ if save => ("Don't Save", Action::AskDiscard),
+                _ => ("Close Anyway", Action::AskDiscard),
             };
             let bw = 110.0;
             let buttons = if save { 3.0 } else { 2.0 };
@@ -269,7 +303,7 @@ impl View for EditView {
             Button::ghost("Cancel").at(x, y + 8.0).width(bw).height(24.0).on_click(move || sc(Action::AskCancel)).render(ctx);
             x -= bw + space::XS;
             let sd = send.clone();
-            Button::destructive(if save { "Don't Save" } else { "Close Anyway" }).at(x, y + 8.0).width(bw).height(24.0).on_click(move || sd(Action::AskDiscard)).render(ctx);
+            Button::destructive(drop_label).at(x, y + 8.0).width(bw).height(24.0).on_click(move || sd(drop_action.clone())).render(ctx);
             if save {
                 x -= bw + space::XS;
                 let ss = send.clone();
@@ -351,12 +385,19 @@ impl View for EditView {
         // Status: where the caret is, the counts, how the file is written.
         let status = match &s.buffer {
             Some(b) => {
-                let b = b.get_cloned();
-                let (line, col) = b.line_col(b.primary().head);
-                let text = b.to_string();
-                let (_, words, chars) = counts(&text);
+                let counted = self.counted.clone();
+                let (line, col, words, chars) = b.read(|b| {
+                    let (line, col) = b.line_col(b.primary().head);
+                    let (id, version, mut words, mut chars) = counted.get();
+                    if (id, version) != (s.id, b.version()) {
+                        (words, chars) = rope_counts(b);
+                        counted.set((s.id, b.version(), words, chars));
+                    }
+                    (line, col, words, chars)
+                });
                 let kind = if s.markdown { "Markdown" } else { "Plain text" };
-                format!("Ln {}, Col {}  ·  {words} words, {chars} characters  ·  {kind}  ·  UTF-8  ·  {}", line + 1, col + 1, s.ending.name())
+                let ends = if s.mixed { format!("Mixed line ends, saved as {}", s.ending.name()) } else { s.ending.name().to_string() };
+                format!("Ln {}, Col {}  ·  {words} words, {chars} characters  ·  {kind}  ·  UTF-8  ·  {ends}", line + 1, col + 1)
             }
             None => String::new(),
         };
@@ -406,6 +447,7 @@ impl<F> Run<F> {
         sh.view = cur.map(|d| d.view.clone());
         sh.id = cur.map(|d| d.id).unwrap_or(0);
         sh.ending = cur.map(|d| d.ending).unwrap_or_default();
+        sh.mixed = cur.is_some_and(|d| d.mixed);
         sh.markdown = cur.is_some_and(|d| is_markdown(&d.mime, &d.name));
         if self.view.tab.get() != self.docs.current {
             self.view.tab.set(self.docs.current);
@@ -415,14 +457,37 @@ impl<F> Run<F> {
 
     /// A file that came in (the document channel or the picker), or why it
     /// couldn't be read.
-    pub fn opened(&mut self, name: &str, mime: &str, file: Option<F>, got: Result<Loaded, crate::LoadError>) {
-        match got {
+    /// The new document's id, if it opened.
+    pub fn opened(&mut self, name: &str, mime: &str, file: Option<F>, got: Result<Loaded, crate::LoadError>) -> Option<u64> {
+        let id = match got {
             Ok(l) => match self.docs.add(name.into(), mime.into(), file, l) {
-                Ok(_) => self.note(""),
-                Err(OpenError::TooMany) => self.note(format!("Couldn't open {}: {} documents are open already", crate::clean_name(name), crate::MAX_DOCS)),
+                Ok(id) => {
+                    self.note("");
+                    Some(id)
+                }
+                Err(OpenError::TooMany) => {
+                    self.note(format!("Couldn't open {}: {} documents are open already", crate::clean_name(name), crate::MAX_DOCS));
+                    None
+                }
             },
-            Err(e) => self.note(format!("Couldn't open {}: {e}", crate::clean_name(name))),
-        }
+            Err(e) => {
+                self.note(format!("Couldn't open {}: {e}", crate::clean_name(name)));
+                None
+            }
+        };
+        self.refresh();
+        id
+    }
+
+    /// Whether another document may still be opened (checked before a file
+    /// is read).
+    pub fn has_room(&self) -> bool {
+        self.docs.docs.len() < crate::MAX_DOCS
+    }
+
+    /// The binary found the file changed since it was opened: ask first.
+    pub fn changed_elsewhere(&mut self, id: u64) {
+        self.set_ask(Some(Ask::Overwrite(id)));
         self.refresh();
     }
 
@@ -443,15 +508,20 @@ impl<F> Run<F> {
                     if let Some(n) = name {
                         d.name = crate::clean_name(&n);
                     }
-                    let n = d.name.clone();
+                    d.mixed = false;
+                    let (n, still) = (d.name.clone(), d.is_dirty());
+                    // A save that raced an edit leaves it changed: keep it open.
+                    close = self.view.shown.get_cloned().ask == Some(Ask::CloseDoc(id)) && !still;
                     self.note(format!("Saved {n}"));
-                    close = self.view.shown.get_cloned().ask == Some(Ask::CloseDoc(id));
                 }
                 Err(why) => {
                     let n = d.name.clone();
                     self.note(format!("Couldn't save {n}: {why}"));
                 }
             }
+        }
+        if matches!(self.view.shown.get_cloned().ask, Some(Ask::Overwrite(i)) if i == id) {
+            self.set_ask(None);
         }
         if close {
             if let Some(i) = self.docs.docs.iter().position(|d| d.id == id) {
@@ -472,6 +542,11 @@ impl<F> Run<F> {
     fn save_effect(&self, id: u64) -> Option<Effect> {
         let d = self.docs.docs.iter().find(|d| d.id == id)?;
         Some(match d.file {
+            // Nothing changed: writing would only rewrite its line ends.
+            Some(_) if !d.is_dirty() => {
+                self.note("No changes to save");
+                return None;
+            }
             Some(_) => Effect::Save { id },
             None => Effect::SaveAs { id, name: d.name.clone() },
         })
@@ -529,7 +604,14 @@ impl<F> Run<F> {
                     None
                 }
                 Some(Ask::CloseWindow(_)) => Some(Effect::Quit),
-                None => None,
+                Some(Ask::Overwrite(_)) | None => None,
+            },
+            Action::AskOverwrite => match self.view.shown.get_cloned().ask {
+                Some(Ask::Overwrite(id)) => {
+                    self.set_ask(None);
+                    Some(Effect::SaveAnyway { id })
+                }
+                _ => None,
             },
             Action::AskCancel => {
                 self.set_ask(None);
@@ -602,15 +684,19 @@ impl<F> Run<F> {
             Action::ReplaceAll => {
                 let (n, with) = (self.needle(), bounded(self.view.with.get_cloned().text()).to_string());
                 if let Some(d) = self.docs.current() {
+                    let (ending, bom) = (d.ending, d.bom);
                     let note = d.edit(|b| {
                         let (found, more) = b.find_up_to(&n, case, MAX_REPLACE);
                         if more {
                             return format!("More than {MAX_REPLACE} matches: nothing replaced");
                         }
                         let k = found.len();
-                        let gone: usize = found.iter().map(|r| b.text().slice(r.clone()).len_bytes()).sum();
-                        let after = b.text().len_bytes() - gone + k.saturating_mul(with.len());
-                        if after > crate::MAX_FILE {
+                        let t = b.text();
+                        let gone: usize = found.iter().map(|r| t.slice(r.clone()).len_bytes()).sum();
+                        let gone_nl: usize = found.iter().map(|r| t.slice(r.clone()).chars().filter(|c| *c == '\n').count()).sum();
+                        let nl = t.len_lines() - 1 - gone_nl + k.saturating_mul(with.matches('\n').count());
+                        let len = (t.len_bytes() - gone).saturating_add(k.saturating_mul(with.len()));
+                        if crate::saved_len(len, nl, ending, bom) > crate::MAX_FILE {
                             return format!("That would make the text larger than {} MB: nothing replaced", crate::MAX_FILE >> 20);
                         }
                         if k > 0 {

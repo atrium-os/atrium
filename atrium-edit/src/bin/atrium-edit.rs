@@ -19,7 +19,8 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use atrium_edit::ui::{Action, Effect, EditView, Run, PICK_SLOT};
-use atrium_edit::{counts, read_text, write_over, LoadError, Loaded};
+use atrium_edit::{counts, read_text, stamp, write_over, Ending, LoadError, Loaded, Stamp};
+use std::collections::HashMap;
 use limen::picker::{Filter, ToChild, ToParent};
 use limen::proto::{EmbedId, ParentEvent};
 use pergola::embed::Embeds;
@@ -38,13 +39,53 @@ fn die(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
-/// A file from the document channel, read on its thread.
+/// A file from the document channel, not read yet: the window reads it
+/// only if there is room for another document.
 struct Incoming {
     name: String,
     mime: String,
     write: bool,
     file: File,
-    got: Result<Loaded, LoadError>,
+}
+
+/// Opens `file` as a document if there is room, remembering its stamp for
+/// the "changed elsewhere" check.
+fn open_doc(run: &mut Run<File>, stamps: &mut HashMap<u64, Stamp>, name: &str, mime: &str, file: File, write: bool) {
+    if !run.has_room() {
+        // Unread: the list is full, and saying so is the list's own words.
+        run.opened(name, mime, None, Ok(Loaded { text: String::new(), ending: Ending::Lf, bom: false, mixed: false }));
+        return;
+    }
+    let got = read_text(&file);
+    let st = stamp(&file);
+    if let Some(id) = run.opened(name, mime, write.then_some(file), got) {
+        if let Some(st) = st {
+            stamps.insert(id, st);
+        }
+    }
+}
+
+/// Writes a document over its own file, unless someone else changed the
+/// file since it was opened or saved here (then it asks, unless `anyway`).
+fn save_in_place(run: &mut Run<File>, stamps: &mut HashMap<u64, Stamp>, id: u64, anyway: bool) {
+    let Some(d) = run.docs.by_id(id) else { return };
+    let Some(f) = &d.file else {
+        run.saved(id, None, None, &[], Err("it has no file yet".into()));
+        return;
+    };
+    let now = stamp(f);
+    if !anyway && stamps.get(&id).is_some_and(|was| now.as_ref() != Some(was)) {
+        run.changed_elsewhere(id);
+        return;
+    }
+    let bytes = d.bytes();
+    let r = write_over(f, &bytes).map_err(|e| e.to_string());
+    if r.is_ok() {
+        if let Some(st) = stamp(f) {
+            stamps.insert(id, st);
+        }
+    }
+    run.saved(id, None, None, &bytes, r);
 }
 
 fn mime_of(name: &str) -> &'static str {
@@ -70,7 +111,7 @@ fn info(paths: &[String]) {
 }
 
 /// The document channel: files opened in Files.
-fn opener(tx: mpsc::Sender<Incoming>, wake: Arc<AtomicBool>) {
+fn opener(tx: mpsc::SyncSender<Incoming>, wake: Arc<AtomicBool>) {
     let mut ch = match atrium_open::Channel::connect() {
         Ok(Some(ch)) => ch,
         Ok(None) => return,
@@ -82,8 +123,7 @@ fn opener(tx: mpsc::Sender<Incoming>, wake: Arc<AtomicBool>) {
     loop {
         match ch.recv(None) {
             Ok(Some(o)) => {
-                let got = read_text(&o.file);
-                if tx.send(Incoming { name: o.name, mime: o.mime, write: o.write, file: o.file, got }).is_err() {
+                if tx.send(Incoming { name: o.name, mime: o.mime, write: o.write, file: o.file }).is_err() {
                     return;
                 }
                 wake.store(true, Ordering::Release);
@@ -101,6 +141,8 @@ fn opener(tx: mpsc::Sender<Incoming>, wake: Arc<AtomicBool>) {
 enum Picking {
     Open,
     SaveAs { id: u64, bytes: Vec<u8> },
+    /// Answered: any more descriptors are dropped.
+    Spent,
 }
 
 fn main() {
@@ -133,6 +175,7 @@ fn main() {
         app.set_theme(Semantic::DARK);
     }
     let mut run: Run<File> = Run::new(view.clone());
+    let mut stamps: HashMap<u64, Stamp> = HashMap::new();
 
     // Files named on the command line (a workspace run): written in place
     // when they open for writing.
@@ -141,15 +184,16 @@ fn main() {
         let f = std::fs::OpenOptions::new().read(true).write(true).open(p).or_else(|_| File::open(p));
         match f {
             Ok(f) => {
-                let got = read_text(&f);
                 let writable = f.metadata().is_ok_and(|m| !m.permissions().readonly());
-                run.opened(&name, mime_of(&name), writable.then_some(f), got);
+                open_doc(&mut run, &mut stamps, &name, mime_of(&name), f, writable);
             }
             Err(e) => eprintln!("atrium-edit: {p}: {e}"),
         }
     }
 
-    let (tx, rx) = mpsc::channel();
+    // One file waits at a time: the window reads it, so a burst of opens
+    // from Files never holds more than the documents allowed.
+    let (tx, rx) = mpsc::sync_channel(1);
     {
         let wake = dirty.clone();
         std::thread::spawn(move || opener(tx, wake));
@@ -168,22 +212,15 @@ fn main() {
             view.size.set((window.width, window.height));
         }
         while let Ok(i) = rx.try_recv() {
-            run.opened(&i.name, &i.mime, i.write.then_some(i.file), i.got);
+            open_doc(&mut run, &mut stamps, &i.name, &i.mime, i.file, i.write);
         }
         effects.extend(run.settle());
 
         for e in effects {
             match e {
                 Effect::Quit => return,
-                Effect::Save { id } => {
-                    let Some(d) = run.docs.by_id(id) else { continue };
-                    let bytes = d.bytes();
-                    let r = match &d.file {
-                        Some(f) => write_over(f, &bytes).map_err(|e| e.to_string()),
-                        None => Err("it has no file yet".into()),
-                    };
-                    run.saved(id, None, None, &bytes, r);
-                }
+                Effect::Save { id } => save_in_place(&mut run, &mut stamps, id, false),
+                Effect::SaveAnyway { id } => save_in_place(&mut run, &mut stamps, id, true),
                 Effect::PickOpen | Effect::SaveAs { .. } if picking.is_some() => {}
                 Effect::PickOpen | Effect::SaveAs { .. } => {
                     let (filter, what) = match &e {
@@ -222,29 +259,45 @@ fn main() {
             loop {
                 let ev = em.borrow_mut().poll(Duration::from_millis(0));
                 let Ok(Some(ev)) = ev else { break };
-                let Some((pid, _)) = &picking else { continue };
+                // Every descriptor is taken off the queue as its message
+                // comes, so a stray one can never be paired with a later
+                // answer; one that isn't for the open request is closed.
+                let fd = match &ev {
+                    ParentEvent::MessageFd { .. } => em.borrow_mut().take_fd(),
+                    _ => None,
+                };
+                let Some((pid, _)) = &picking else {
+                    if fd.is_some() {
+                        eprintln!("atrium-edit: a descriptor from an embed with no request open; closed");
+                    }
+                    continue;
+                };
                 let pid = *pid;
                 match ev {
                     ParentEvent::MessageFd { embed, bytes } if embed == pid => {
-                        let fd = em.borrow_mut().take_fd();
-                        match (ToParent::decode(&bytes), fd, &picking) {
-                            (Some(ToParent::File { name, write, .. }), Some(fd), Some((_, Picking::Open))) => {
-                                let f = File::from(fd);
-                                let got = read_text(&f);
-                                run.opened(&name, mime_of(&name), write.then_some(f), got);
+                        let what = picking.as_mut().map(|(_, w)| std::mem::replace(w, Picking::Spent));
+                        match (ToParent::decode(&bytes), fd, what) {
+                            (Some(ToParent::File { name, write, .. }), Some(fd), Some(Picking::Open)) => {
+                                open_doc(&mut run, &mut stamps, &name, mime_of(&name), File::from(fd), write);
                             }
-                            (Some(ToParent::File { name, write: true, .. }), Some(fd), Some((_, Picking::SaveAs { id, bytes }))) => {
+                            (Some(ToParent::File { name, write: true, .. }), Some(fd), Some(Picking::SaveAs { id, bytes })) => {
                                 let f = File::from(fd);
-                                let r = write_over(&f, bytes).map_err(|e| e.to_string());
-                                let (id, bytes) = (*id, bytes.clone());
+                                let r = write_over(&f, &bytes).map_err(|e| e.to_string());
+                                if r.is_ok() {
+                                    if let Some(st) = stamp(&f) {
+                                        stamps.insert(id, st);
+                                    }
+                                }
                                 run.saved(id, Some(name), Some(f), &bytes, r);
                             }
-                            (Some(ToParent::File { write: false, .. }), _, Some((_, Picking::SaveAs { id, bytes }))) => {
-                                let (id, bytes) = (*id, bytes.clone());
+                            (Some(ToParent::File { write: false, .. }), _, Some(Picking::SaveAs { id, bytes })) => {
                                 run.saved(id, None, None, &bytes, Err("the place chosen can't be written".into()));
                             }
-                            _ => eprintln!("atrium-edit: an odd message with a descriptor from the picker"),
+                            _ => eprintln!("atrium-edit: an odd or second descriptor from the picker; closed"),
                         }
+                    }
+                    ParentEvent::MessageFd { .. } => {
+                        eprintln!("atrium-edit: a descriptor from another embed; closed");
                     }
                     ParentEvent::Message { embed, bytes } if embed == pid => {
                         let end = match ToParent::decode(&bytes) {

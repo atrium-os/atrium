@@ -258,7 +258,7 @@ pub fn enough(have: (u32, u32), need: (u32, u32)) -> bool {
 /// The decoder's words, made safe to show: no control characters, at most
 /// [`MAX_WORDS`] characters.
 pub fn clean_words(s: &str) -> String {
-    let mut kept = s.chars().filter(|c| !c.is_control());
+    let mut kept = s.chars().filter(|c| !c.is_control() && !atrium_chrome::is_bidi_control(*c));
     let mut out: String = kept.by_ref().take(MAX_WORDS).collect();
     if kept.next().is_some() {
         out.push('…');
@@ -815,6 +815,7 @@ mod tests {
         // Not asked again.
         assert!(v.want(SCREEN).is_empty());
         assert_eq!(clean_words("short"), "short");
+        assert_eq!(clean_words("evil\u{202E}gnp.exe"), "evilgnp.exe", "bidi controls dropped");
     }
 
     #[test]

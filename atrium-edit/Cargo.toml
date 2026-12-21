@@ -18,6 +18,7 @@ path = "src/bin/atrium-edit.rs"
 atrium-chrome = { path = "../atrium-chrome" }
 atrium-open = { path = "../atrium-open" }
 fresco-client = { path = "../fresco-client" }
+libc = "0.2"
 limen = { path = "../limen" }
 pergola = { path = "../pergola" }
 

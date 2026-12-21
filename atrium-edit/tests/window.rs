@@ -153,7 +153,94 @@ fn a_new_document_saves_through_the_picker() {
     assert_eq!((d.name.as_str(), d.file), ("draft.md", Some(9)));
     assert!(!d.is_dirty());
     r.key(Key::Char, "s", ctrl());
+    assert!(r.take().is_empty(), "nothing changed, nothing written");
+    assert!(r.note().contains("No changes to save"));
+    r.typed("!");
+    r.key(Key::Char, "s", ctrl());
     assert_eq!(r.take(), vec![Effect::Save { id }], "now it saves in place");
+}
+
+#[test]
+fn a_raced_save_from_the_close_ask_keeps_the_document() {
+    let mut r = Rig::new();
+    r.open("a.txt", b"one", Some(1));
+    r.typed("x");
+    let id = r.run.docs.current().unwrap().id;
+    r.key(Key::Char, "w", ctrl());
+    r.click("Save");
+    let bytes = r.run.docs.current().unwrap().bytes();
+    r.run.docs.current().unwrap().edit(|b| b.insert("y"));
+    r.run.saved(id, None, None, &bytes, Ok(()));
+    r.frame();
+    assert_eq!(r.run.docs.docs.len(), 1, "the y isn't saved: still open");
+    assert!(r.run.docs.current().unwrap().is_dirty());
+}
+
+#[test]
+fn a_file_changed_elsewhere_asks_before_it_is_written_over() {
+    let mut r = Rig::new();
+    r.open("a.txt", b"one", Some(1));
+    r.typed("x");
+    let id = r.run.docs.current().unwrap().id;
+    r.run.changed_elsewhere(id);
+    r.frame();
+    assert!(r.has("a.txt was changed elsewhere since it was opened here."));
+    r.click("Save Anyway");
+    assert_eq!(r.take(), vec![Effect::SaveAnyway { id }]);
+    assert_eq!(r.run.view.shown.get_cloned().ask, None);
+    r.run.changed_elsewhere(id);
+    r.frame();
+    r.click("Cancel");
+    assert!(r.take().is_empty());
+}
+
+#[test]
+fn mixed_line_ends_are_said_and_not_rewritten_unasked() {
+    let mut r = Rig::new();
+    r.open("m.txt", b"a\r\nb\r\nc\n", Some(1));
+    assert!(r.has("Mixed line ends, saved as CRLF"));
+    r.key(Key::Char, "s", ctrl());
+    assert!(r.take().is_empty(), "an unedited file isn't written");
+}
+
+#[test]
+fn names_lose_bidi_controls() {
+    let mut r = Rig::new();
+    r.open("evil\u{202E}txt.exe", b"", Some(1));
+    assert_eq!(r.run.docs.current().unwrap().name, "eviltxt.exe");
+}
+
+#[test]
+fn replace_all_counts_the_crlf_it_will_write() {
+    // As LF the text is 3000 bytes under 16 MiB, as CRLF 1000 under; doubling
+    // 1500 q's fits the first and not the second.
+    let body = ("x".repeat(3999) + "\n").repeat(2000) + &"q".repeat(1500);
+    let text = body.clone() + &"y".repeat(atrium_edit::MAX_FILE - 3000 - body.len());
+    let crlf = text.replace('\n', "\r\n");
+    assert_eq!(crlf.len(), atrium_edit::MAX_FILE - 1000);
+    for (name, bytes, fits) in [("lf.txt", text.as_bytes(), true), ("crlf.txt", crlf.as_bytes(), false)] {
+        let mut r = Rig::new();
+        r.open(name, bytes, Some(1));
+        assert_eq!(r.run.docs.docs.len(), 1, "{name} opened");
+        r.run.view.find.set(TextEdit::new("q"));
+        r.run.view.with.set(TextEdit::new("qq"));
+        r.act(Action::ReplaceAll);
+        if fits {
+            assert_eq!(r.note(), "Replaced 1500", "{name}");
+        } else {
+            assert!(r.note().starts_with("That would make the text larger than 16 MB"), "{name}: {}", r.note());
+        }
+    }
+}
+
+#[test]
+fn case_insensitive_find_survives_a_dotted_capital_i() {
+    let mut r = Rig::new();
+    r.open("t.txt", "Hello from İstanbul".as_bytes(), Some(1));
+    r.run.view.find.set(TextEdit::new("hello"));
+    r.act(Action::FindNext);
+    let sel = r.run.docs.current().unwrap().buffer.get_cloned().primary().range();
+    assert_eq!(sel, 0..5);
 }
 
 #[test]
@@ -317,4 +404,24 @@ fn open_asks_for_the_picker() {
     let mut r = Rig::new();
     r.key(Key::Char, "o", ctrl());
     assert_eq!(r.take(), vec![Effect::PickOpen]);
+}
+
+#[test]
+fn a_frame_doesnt_copy_a_large_document() {
+    // 100,000 replacements leave a large undo history; each frame reads
+    // every document's dirty flag, which must not clone it.
+    let mut r = Rig::new();
+    r.open("big.txt", "ab ".repeat(100_000).as_bytes(), Some(1));
+    r.open("big2.txt", "ab ".repeat(100_000).as_bytes(), Some(2));
+    for _ in 0..2 {
+        r.run.view.find.set(TextEdit::new("a"));
+        r.run.view.with.set(TextEdit::new("c"));
+        r.act(Action::ReplaceAll);
+        r.act(Action::Step(true));
+    }
+    let t = std::time::Instant::now();
+    for _ in 0..200 {
+        r.run.settle();
+    }
+    assert!(t.elapsed() < std::time::Duration::from_millis(200), "{:?}", t.elapsed());
 }

@@ -140,12 +140,24 @@ pub struct CodeBuffer {
 /// result is one in `hay`; otherwise as they are.
 fn folded<'a>(hay: &'a str, needle: &'a str, case: bool) -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>) {
     use std::borrow::Cow;
-    let keeps = |s: &str| s.chars().all(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>() == c.len_utf8());
-    if case || !keeps(hay) || !keeps(needle) {
+    if case {
         (Cow::Borrowed(hay), Cow::Borrowed(needle))
     } else {
-        (Cow::Owned(hay.to_lowercase()), Cow::Owned(needle.to_lowercase()))
+        (Cow::Owned(fold(hay)), Cow::Owned(fold(needle)))
     }
+}
+
+/// `s` with each character lowercased where its lowercase is one character
+/// of the same byte length; any other (İ, ẞ, the Kelvin sign) is kept as it
+/// is. Byte and character offsets in the result are those of `s`.
+fn fold(s: &str) -> String {
+    s.chars().map(|c| {
+        let mut l = c.to_lowercase();
+        match (l.next(), l.next()) {
+            (Some(d), None) if d.len_utf8() == c.len_utf8() => d,
+            _ => c,
+        }
+    }).collect()
 }
 
 impl CodeBuffer {
@@ -811,17 +823,8 @@ impl CodeBuffer {
         }
         let hay = self.text.to_string();
         let start_byte = self.text.char_to_byte(from.min(self.text.len_chars()));
-        let pos = if case {
-            hay[start_byte..].find(needle).map(|p| p + start_byte)
-        } else {
-            let (h, n) = (hay[start_byte..].to_lowercase(), needle.to_lowercase());
-            // Lowercasing can change lengths; fall back to an exact scan.
-            if h.len() == hay.len() - start_byte && n.len() == needle.len() {
-                h.find(&n).map(|p| p + start_byte)
-            } else {
-                hay[start_byte..].find(needle).map(|p| p + start_byte)
-            }
-        }?;
+        let (h, n) = folded(&hay[start_byte..], needle, case);
+        let pos = h.find(&*n).map(|p| p + start_byte)?;
         let a = self.text.byte_to_char(pos);
         Some(a..a + needle.chars().count())
     }

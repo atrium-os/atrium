@@ -78,6 +78,22 @@ impl<T: 'static> Mutable<T> {
         Mutable { inner: FsMutable::new(value), dirty: self.dirty.clone() }
     }
 
+    /// Reads the value through a borrow, without cloning it: for large
+    /// values (a document's buffer) read every frame.
+    pub fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        f(&self.inner.lock_ref())
+    }
+
+    /// Changes the value in place, without cloning it, then marks dirty
+    /// and tells the value's signals, as `set` does.
+    pub fn update<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let r = f(&mut self.inner.lock_mut());
+        if let Some(d) = &self.dirty {
+            d.store(true, Ordering::Release);
+        }
+        r
+    }
+
     /// Sync write. Marks dirty, replaces the value.
     pub fn set(&self, value: T) {
         self.inner.set(value);
@@ -101,3 +117,19 @@ impl<T: Clone + 'static> Mutable<T> {
 /// Most apps don't need these directly — they read via `get`/`get_cloned`
 /// inside `View::render`.
 pub use futures_signals::signal::{Signal, SignalExt};
+
+#[cfg(test)]
+mod read_update_tests {
+    use super::*;
+
+    #[test]
+    fn read_and_update_borrow_and_mark_dirty() {
+        let d = Arc::new(AtomicBool::new(false));
+        let m = Mutable::with_dirty(vec![1, 2, 3], d.clone());
+        assert_eq!(m.read(|v| v.len()), 3);
+        assert!(!d.load(Ordering::Acquire), "a read doesn't repaint");
+        m.update(|v| v.push(4));
+        assert!(d.load(Ordering::Acquire), "an update repaints");
+        assert_eq!(m.get_cloned(), vec![1, 2, 3, 4]);
+    }
+}

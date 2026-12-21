@@ -73,6 +73,9 @@ pub struct Loaded {
     pub ending: Ending,
     /// It began with a UTF-8 byte order mark.
     pub bom: bool,
+    /// Its lines didn't all end the same way, so a save (in `ending`)
+    /// changes some of them.
+    pub mixed: bool,
 }
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
@@ -94,8 +97,9 @@ pub fn load(bytes: &[u8]) -> Result<Loaded, LoadError> {
     let crlf = text.matches("\r\n").count();
     let lf = text.matches('\n').count();
     let ending = if crlf > 0 && crlf * 2 >= lf { Ending::CrLf } else { Ending::Lf };
+    let mixed = crlf > 0 && crlf < lf;
     let text = if ending == Ending::CrLf { text.replace("\r\n", "\n") } else { text.to_string() };
-    Ok(Loaded { text, ending, bom })
+    Ok(Loaded { text, ending, bom, mixed })
 }
 
 /// The bytes a save writes for `text`.
@@ -142,21 +146,61 @@ pub fn read_text(file: &File) -> Result<Loaded, LoadError> {
     load(&bytes)
 }
 
-/// Writes `bytes` over the whole of `file` and makes it last: the new
-/// bytes from offset 0, then the length cut to them, then `fsync`. The
-/// descriptor's offset is not used.
+/// How many bytes a save of `text` writes, without building them.
+pub fn saved_len(text_len: usize, newlines: usize, ending: Ending, bom: bool) -> usize {
+    text_len + if ending == Ending::CrLf { newlines } else { 0 } + if bom { BOM.len() } else { 0 }
+}
+
+/// Writes `bytes` over the whole of `file` and makes it last: the space
+/// reserved first, so running out of it fails before any byte changes;
+/// then the new bytes from offset 0, the length cut to them, and `fsync`.
+/// The descriptor's offset is not used. A write error after that point
+/// (an I/O error) can still leave the file torn: the save is in place.
 pub fn write_over(file: &File, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
+    reserve(file, bytes.len())?;
     file.write_all_at(bytes, 0)?;
     file.set_len(bytes.len() as u64)?;
     file.sync_all()
 }
 
-/// A name fit for a tab and the title: control characters dropped, at most
+/// Allocates `len` bytes of `file` from 0. A filesystem that can't
+/// (`EINVAL`, `EOPNOTSUPP`) is not an error; no space is.
+fn reserve(file: &File, len: usize) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let Ok(len) = libc::off_t::try_from(len) else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    };
+    if len == 0 {
+        return Ok(());
+    }
+    // SAFETY: the descriptor is open for as long as `file` is borrowed, and
+    // posix_fallocate reads nothing from memory.
+    let e = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, len) };
+    match e {
+        0 | libc::EINVAL | libc::EOPNOTSUPP => Ok(()),
+        e => Err(io::Error::from_raw_os_error(e)),
+    }
+}
+
+/// When a file was last changed, to tell whether someone else wrote it
+/// since it was opened or saved here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+pub fn stamp(file: &File) -> Option<Stamp> {
+    let m = file.metadata().ok()?;
+    Some(Stamp { len: m.len(), modified: m.modified().ok() })
+}
+
+/// A name fit for a tab and the title: control and bidi characters dropped, at most
 /// [`MAX_NAME`] bytes, never empty.
 pub fn clean_name(name: &str) -> String {
     let mut out = String::new();
-    for c in name.chars().filter(|c| !c.is_control()) {
+    for c in name.chars().filter(|c| !c.is_control() && !atrium_chrome::is_bidi_control(*c)) {
         if out.len() + c.len_utf8() > MAX_NAME {
             break;
         }
@@ -188,29 +232,30 @@ pub struct Doc<F> {
     pub file: Option<F>,
     pub ending: Ending,
     pub bom: bool,
+    /// The file's lines didn't all end the same way (the status bar says so).
+    pub mixed: bool,
     pub buffer: Mutable<CodeBuffer>,
     pub view: Mutable<CodeView>,
 }
 
 impl<F> Doc<F> {
+    /// Read through a borrow: this runs every frame for every document,
+    /// and a clone would copy the undo history too.
     pub fn is_dirty(&self) -> bool {
-        self.buffer.get_cloned().is_dirty()
+        self.buffer.read(|b| b.is_dirty())
     }
 
     pub fn text(&self) -> String {
-        self.buffer.get_cloned().to_string()
+        self.buffer.read(|b| b.to_string())
     }
 
     pub fn bytes(&self) -> Vec<u8> {
         bytes_of(&self.text(), self.ending, self.bom)
     }
 
-    /// Changes the buffer (a rope: cloning it is cheap).
+    /// Changes the buffer in place.
     pub fn edit<R>(&self, f: impl FnOnce(&mut CodeBuffer) -> R) -> R {
-        let mut b = self.buffer.get_cloned();
-        let r = f(&mut b);
-        self.buffer.set(b);
-        r
+        self.buffer.update(f)
     }
 }
 
@@ -241,7 +286,7 @@ impl<F> Docs<F> {
             !self.docs.iter().any(|d| d.name == name)
         }).unwrap_or(1);
         let name = if n == 1 { "Untitled.txt".to_string() } else { format!("Untitled {n}.txt") };
-        self.add(name, "text/plain".into(), None, Loaded { text: String::new(), ending: Ending::Lf, bom: false })
+        self.add(name, "text/plain".into(), None, Loaded { text: String::new(), ending: Ending::Lf, bom: false, mixed: false })
     }
 
     /// An opened file, shown. `file` is where Save writes (`None`: Save
@@ -261,6 +306,7 @@ impl<F> Docs<F> {
             file,
             ending: loaded.ending,
             bom: loaded.bom,
+            mixed: loaded.mixed,
             buffer: Mutable::new(b),
             view: Mutable::new(CodeView::default()),
         });
