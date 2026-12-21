@@ -2550,7 +2550,14 @@ top table is never taken out without its space being named.
 
 Design `docs/spec/columen-hal.md`, reviewed before any code (report in project
 files, `reviews/columen/2026-12-21-hal-design-review.md`). The table of findings
-and where each went is §13 of the design. Open until built: C-H-1 (High; H0:
-`release_top` only at `let_go`, the check before a table goes in below the top,
-the model's flag and invariant, two planted faults), C-H-2, C-H-3, C-H-4, C-H-5.
-No milestone of the hardware layer closes with C-H-1 open.
+and where each went is §13 of the design. Open until built: C-H-2, C-H-3,
+C-H-4, C-H-5.
+
+**C-H-1 (High) built, step H0 (first part).** A top table of an address space
+gets the kernel's half when it goes in (`Boot.kernel_half`, 256 words copied by
+the core) and keeps it until it goes in somewhere below a top, which is `Busy`
+while a record names it; nothing clears it in a removing call or at `let_go`.
+Model: `Obj.kernel_half`, joined invariant `NoKernelHalf`. Lockstep: the flag
+and all 256 entries compared after every step, the entries of every loaded
+root checked; test `a_top_table_keeps_the_kernels_half_until_it_goes_in_elsewhere`.
+Planted faults (`/tmp/k1m/runh0.py`): 5, all found. To be closed by the review.

@@ -328,6 +328,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         // A record left over from a table above that is gone, or going.
         self.forget_place(tcap.obj)?;
+        // The kernel's half: only the top table of an address space has
+        // it, and a table keeps it from the time it comes out until it
+        // goes in somewhere else.
+        self.obj_mut(tcap.obj)?.kernel_half = !lower && scap.kind == Kind::AddressSpace;
         if let Some((above, above_born)) = above {
             self.obj_mut(tcap.obj)?.installed = Some((above, above_born));
             let p = self.obj_mut(above)?;

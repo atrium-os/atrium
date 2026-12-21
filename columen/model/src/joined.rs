@@ -606,6 +606,10 @@ pub enum JoinBroken {
     /// the top table of the thread's address space, and no record that
     /// still waits for that core says so.
     StaleRoot,
+    /// A core has a top table loaded that does not have the kernel's
+    /// half: its next interrupt or trap would find no kernel (review
+    /// finding C-H-1).
+    NoKernelHalf,
     /// A core remembers a pointer to a page table that is not where the
     /// core thinks it is, and no record that still waits for that core
     /// says so; or the table is already installed somewhere else.
@@ -2335,6 +2339,17 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let there = reached == Some((w.space, w.space_born));
             if !there && !(told && reached.is_none()) {
                 return Err(JoinBroken::StaleWalk);
+            }
+        }
+        // What a core walks from reaches the kernel too, whatever has
+        // become of the table since the core loaded it.
+        for r in self.running.iter().flatten() {
+            let root = self.caps.objs.get(usize::from(r.root.0 .0));
+            let whole = root.is_some_and(|o| {
+                o.kind == Some(Kind::PageTable) && o.born == r.root.1 && o.kernel_half
+            });
+            if !whole {
+                return Err(JoinBroken::NoKernelHalf);
             }
         }
         // The cores, and the IOMMU as one more holder of translations.

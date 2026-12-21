@@ -56,8 +56,8 @@ are (review, C-H-5):
 - The arch crate's `Cpu` value is made by one `unsafe` constructor whose contract is
   written out (called once per core, on that core, after the loader's hand-over). The
   obligation is visible there, and `hal` stays free of `unsafe`.
-- `write_cr3` does not take a number. It takes a `TopTable`, a value only `adopt_top`
-  and the kernel's own root make, so only a table that has the kernel's half in it can
+- `write_cr3` does not take a number. It takes a `TopTable`, a value made only from a
+  table that has the kernel's half (the core's `load_root`) or from the kernel's own root, so only a table that has the kernel's half in it can
   be loaded.
 - `Mem` refuses, by one range check made from `BootInfo`, the kernel's image, stacks
   and page tables, the per-core blocks, and the IOMMU's device table and command
@@ -127,24 +127,35 @@ x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND
    table point to tables made in step 2 and never change afterwards. When a `PageTable`
    becomes a top table (`MapTable` at the top) those 256 entries are copied into it
    (C-D4 said this was for this layer). Because the tables below never change, no top
-   table ever needs to be updated later. The copy is a new `Hardware` method,
-   `adopt_top(table)`, and its undoing is `release_top(table)`, so the core stays free
-   of the format.
+   table ever needs to be updated later.
    **The kernel's half is not cleared when the table comes out** (review, C-H-1, High).
    Another core may still be in user mode with that table loaded, not having answered
    the record yet; its next interrupt or trap needs the kernel's half to reach the
-   handler and the stack, and without it the machine resets. So `release_top` is called
-   where the table is let go: its record retired, every core having answered and loaded
-   something else. Until then the table is held and `MapTable` of it is `Busy`, as for
-   any table. A table that came out with no record at all (no core could have loaded
-   it) is released at once. And because the core's count of entries sees the user half
-   only, a table is installed anywhere but at the top only if its kernel half is zero:
-   the core asks the hardware layer (`is_released(table)`), and a table that is not is
-   `Corrupt`, since `let_go` must have released it. In the model a table gets a flag
-   "has the kernel's half", set and cleared at the same two places, with the invariant
-   that a table a core has loaded has it. Planted faults: `release_top` in the removing
-   call; `release_top` skipped. User entries are 0 to 255 only, which the core already enforces
-   (C19-3). Kernel entries have the global bit; user-reachable bits are off.
+   handler and the stack, and without it the machine resets.
+   **As built (H0, 2026-12-21)**, simpler than first written here and with no new
+   `Hardware` method. Boot gives the core the address of 256 words, the kernel's half
+   as the hardware layer made it (`Boot.kernel_half`; refused if it overlaps untyped or
+   device memory). `MapTable` at the top of an address space copies them into the
+   table; the core copies words and knows nothing of their format. A table keeps the
+   half when it comes out, however it comes out, and for as long as it is installed
+   nowhere. It is taken away in one place only: `MapTable` of that table anywhere but
+   at the top of an address space (below another table, or as the top of a DMA
+   domain). That call is `Busy` while any record names the table, so when it clears
+   the half every core has answered and none has the table loaded. There is no
+   clearing at `let_go` and none in a removing call, so the reviewer's second edge (a
+   thread taking out the top table its own core runs from) cannot arise: the core
+   loads the kernel's root at the exit of that call and the table is untouched.
+   Whether a table has the half is said by the kernel's own word beside entry 256,
+   which a table that is a top table or installed nowhere uses for nothing else. The
+   model has the same flag on a table (`kernel_half`), set and cleared at the same
+   places, and the joined model's `check` fails with `NoKernelHalf` if a core has a
+   table loaded without it. The lockstep harness compares the flag and all 256 entries
+   after every step, and checks the entries of whatever each core has loaded. Test
+   `a_top_table_keeps_the_kernels_half_until_it_goes_in_elsewhere`; five planted
+   faults (cleared where a table is cut loose, where a space is destroyed, not cleared
+   below a top, not cleared for a DMA domain, not given), all found.
+   A table's memory that goes back to its untyped object with the half still in it is
+   zeroed by the next `Retype`, like all memory.
    The kernel is mapped but not readable in user spaces, as kernel spec §5.3 says for
    processors without Meltdown. The boot check for that is the CPUID/`ARCH_CAPABILITIES`
    bit; a vulnerable processor is refused in the first version (no trampoline yet).
@@ -256,7 +267,6 @@ x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND
 | `forget_space(core, space)` | write CR3 again with the same value: everything not global goes, and with it every cached pointer to a table (C19-1) |
 | `load_root(core, Some(table))` | CR3 = the table's first page |
 | `load_root(core, None)` | CR3 = the kernel's own top table, which maps nothing of any cell (C-K5-1 (b)). An idle core is always in this state |
-| `adopt_top`, `release_top` | §4 step 3 |
 | `load_registers`, `unload_registers` | §5 |
 | `device_forget`, `device_forget_domain`, `device_wait` | §9 |
 
@@ -327,7 +337,7 @@ it.
 
 | step | what | checked by |
 |---|---|---|
-| H0 | model and core changes this design needs: `Boot.device` as a list; `adopt_top`/`release_top`; `SetTrapPage`; a serve-first mode in lockstep | the gate as it is |
+| H0 | model and core changes this design needs: the kernel's half of a top table (**built**, §4 step 3); `Boot.device` as a list; `SetTrapPage`; a serve-first mode in lockstep | the gate as it is |
 | H1 | `columen-hal`: ACPI parsing (MADT, IVRS, MCFG), memory map to regions, register constants, device table entry and command encoders, `Hardware` and `Mem` over a mock `Cpu` | host tests, fuzzing of the parsers, planted faults |
 | H2 | `columen-arch-x86_64` primitives, `columen-boot`, the kernel binary: boots on one core to a line on the serial port | QEMU in a cloud session as a first check; Vaahana on the Ubuntu box |
 | H3 | the trap path and the root task: a test cell makes every kind of call and reports over serial | the same |
@@ -385,7 +395,7 @@ shared Mac VM.
 
 | id | rank | what | where it went |
 |---|---|---|---|
-| C-H-1 | **High** | the kernel's half of a top table cleared in the call that takes the table out, while another core still has it loaded: its next interrupt finds no kernel, and the machine resets. Any owner of a space could do it | §4 step 3: released only at `let_go`; a table goes in below the top only with a zero kernel half; model flag and invariant; two planted faults. Part of H0 |
+| C-H-1 | **High** | the kernel's half of a top table cleared in the call that takes the table out, while another core still has it loaded: its next interrupt finds no kernel, and the machine resets. Any owner of a space could do it | **built in H0**, §4 step 3 "As built": kept until the table goes in somewhere below a top; model flag and invariant; five planted faults |
 | C-H-2 | Medium | register state from a user (`WriteRegisters`) as a raw image; the save and restore mask; nesting of NMI and machine check; the `SYSRET` stack segment on AMD | §5 |
 | C-H-3 | Medium | nothing about speculation between cells | §3 |
 | C-H-4 | Medium | the IOMMU's own configuration space in the root task's hands; ports 0xCF8/0xCFC | §9 |

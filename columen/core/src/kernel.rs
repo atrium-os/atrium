@@ -17,6 +17,7 @@ use crate::cores::CoreMemory;
 use crate::handle::{CapWord, DevicePlace, GrantFor, Header, NewHeader, SlotAt};
 use crate::layout::{slot, ADDRESS, HEADER_BYTES, SLOT_BITS};
 use crate::mem::{Fault, Mem, Phys};
+use crate::pte::KERNEL_HALF;
 use columen_abi::{Error, ObjectType, Rights, MAX_FRAME_BITS};
 
 /// The most capabilities above any capability in the derivation tree.
@@ -182,6 +183,12 @@ pub struct Boot {
     /// IOMMU: nothing then holds a translation the kernel has not
     /// itself removed, and no record is kept.
     pub cores: Option<CoreMemory>,
+    /// 256 words that lie in no untyped object and no device's memory:
+    /// the kernel's half of a top table, as the hardware layer made it
+    /// at boot. They are copied into every page table that becomes the
+    /// top table of an address space, and never change. `None` where
+    /// nothing walks the tables but a test.
+    pub kernel_half: Option<Phys>,
 }
 
 /// A range of device memory, for [`Boot`].
@@ -291,6 +298,8 @@ pub struct Kernel<M: Mem> {
     pub(crate) emptied: Option<u64>,
     /// Where the cores' blocks are.
     pub(crate) cores: Option<CoreMemory>,
+    /// The kernel's half of a top table, to copy.
+    pub(crate) kernel_half: Option<Phys>,
     /// Records posted so far.
     pub(crate) posted: u64,
     /// The serial number of the newest record whose wait request went
@@ -441,6 +450,21 @@ impl<M: Mem> Kernel<M> {
                 made[5],
             ];
         }
+        if let Some(k) = b.kernel_half {
+            // What a user can come to write must not be what every
+            // top table is made from.
+            let bad = Fault::BadAddress(k.raw());
+            let end = k.raw().checked_add(KERNEL_HALF * 8).ok_or(bad)?;
+            let apart = |from: Phys, bits: u8| {
+                let bytes = 1u64.checked_shl(u32::from(bits))?;
+                let other = from.raw().checked_add(bytes)?;
+                Some(end <= from.raw() || other <= k.raw())
+            };
+            let device = b.device.map_or(Some(true), |d| apart(d.base, d.bits));
+            if apart(b.untyped_base, b.untyped_bits) != Some(true) || device != Some(true) {
+                return Err(bad);
+            }
+        }
         if let Some(c) = b.cores {
             // In no memory that an object is, or can be made of: nothing
             // a capability reaches ever leads into a block.
@@ -493,6 +517,7 @@ impl<M: Mem> Kernel<M> {
                 clock: 1,
                 emptied: None,
                 cores: b.cores,
+                kernel_half: b.kernel_half,
                 posted: 0,
                 asked: 0,
                 caller: None,

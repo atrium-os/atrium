@@ -7,7 +7,7 @@ use crate::check::Keys;
 use crate::handle::{Header, SlotAt};
 use crate::layout::{endpoint, header, reply, slot, thread, Field, ADDRESS, SLOT_BITS};
 use crate::mem::{Fault, Mem, Phys};
-use crate::pte::TABLE_ENTRIES;
+use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};
 use columen_abi::{Error, ObjectType, OBJECT_HEADER_BITS};
 
 fn get<M: Mem>(m: &M, h: Header, n: u64) -> Result<u64, Fault> {
@@ -566,6 +566,46 @@ impl Header {
     /// As [`Header::entry`].
     pub fn below<M: Mem>(self, m: &M, index: u64) -> Result<u64, Fault> {
         m.load(self.table_word(m, 1, index)?)
+    }
+
+    /// Page table: whether the upper half of its first page holds the
+    /// kernel's entries, which a top table of an address space has so
+    /// that a core that walks from it reaches the kernel too. Said by
+    /// the kernel's own word beside the first of them, which is used
+    /// for nothing else: a table that has the kernel's half is the top
+    /// table of a space or is installed nowhere.
+    ///
+    /// # Errors
+    /// As [`Header::entry`]; `Corrupt` for a word that is neither.
+    pub fn has_kernel_half<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+        match self.below(m, KERNEL_HALF)? {
+            0 => Ok(false),
+            KERNEL_HALF_MARK => Ok(true),
+            _ => Err(Fault::Corrupt(self.at())),
+        }
+    }
+
+    /// Give the table the kernel's half, copied from `from` (256 words
+    /// the hardware layer made at boot; with none, the entries stay as
+    /// they are, which is empty), or with `None` take it away.
+    pub(crate) fn set_kernel_half<M: Mem>(
+        self,
+        m: &mut M,
+        from: Option<Option<Phys>>,
+    ) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(self.at());
+        for i in 0..KERNEL_HALF {
+            let index = KERNEL_HALF.checked_add(i).ok_or(corrupt)?;
+            let entry = match from {
+                None => 0,
+                Some(None) => continue,
+                Some(Some(template)) => m.load(template.word(i).ok_or(corrupt)?)?,
+            };
+            let at = self.table_word(m, 0, index)?;
+            m.store(at, entry)?;
+        }
+        let beside = self.table_word(m, 1, KERNEL_HALF)?;
+        m.store(beside, if from.is_some() { KERNEL_HALF_MARK } else { 0 })
     }
 
     /// Write entry `index` and the kernel's word beside it.

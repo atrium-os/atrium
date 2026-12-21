@@ -68,6 +68,8 @@ pub struct ObjView {
     pub revoking: Option<SlotRef>,
     /// Records of the joined model that name it and so hold it.
     pub held: u32,
+    /// Page table: whether it has the kernel's half of a top table.
+    pub kernel_half: bool,
 }
 
 /// What the model records of one capability slot.
@@ -148,6 +150,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             budget: o.budget,
             revoking: o.revoking,
             held: o.held,
+            kernel_half: o.kernel_half,
         })
     }
 

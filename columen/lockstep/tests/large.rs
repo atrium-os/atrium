@@ -129,6 +129,7 @@ impl World {
                 sched_control: None,
                 device: None,
                 cores: None,
+                kernel_half: None,
             },
         )
         .unwrap();

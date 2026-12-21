@@ -426,6 +426,13 @@ pub(crate) struct Obj {
     /// Page table only: the address space or DMA domain it is installed
     /// in, with that object's birth stamp.
     pub(crate) installed: Option<(ObjId, u64)>,
+    /// Page table: whether it has the kernel's half, the entries every
+    /// top table of an address space has so that a core that walks
+    /// from it reaches the kernel. Given when it becomes such a top
+    /// table; kept when it comes out, since a core that has not
+    /// answered yet may still walk from it; taken away when it next
+    /// goes in anywhere else (review finding C-H-1).
+    pub(crate) kernel_half: bool,
     /// Page table only: mappings recorded as entries of this table. A
     /// table that is not installed can still hold entries (its space was
     /// destroyed); it is installed again only when they are gone.
@@ -524,6 +531,7 @@ impl Obj {
         headers: 0,
         held: 0,
         installed: None,
+        kernel_half: false,
         entries: 0,
         tables: 0,
         table: None,

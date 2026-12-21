@@ -29,6 +29,13 @@ use columen_abi::MAX_TABLE_LEVELS;
 
 /// Entries in one table.
 pub const TABLE_ENTRIES: u64 = 512;
+/// The first entry of a top table that is the kernel's: entries from
+/// here on are the same in every top table of an address space.
+pub const KERNEL_HALF: u64 = 256;
+/// What the kernel's own word beside entry [`KERNEL_HALF`] holds in a
+/// table that has the kernel's half. No header is at this address.
+pub const KERNEL_HALF_MARK: u64 = 1;
+const _: () = assert!(KERNEL_HALF * 2 == TABLE_ENTRIES);
 /// Address bits one level translates.
 const INDEX_BITS: u32 = 9;
 /// Address bits below the last level: one page.

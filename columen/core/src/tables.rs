@@ -116,12 +116,28 @@ impl<M: Mem> Kernel<M> {
         }
         let corrupt = Fault::Corrupt(t.at());
         let born = t.born(&self.mem)?;
+        // The kernel's half. A table that was the top table of an
+        // address space keeps it when it comes out: a core that has
+        // not answered yet may still walk from it, and without the
+        // kernel's entries its next interrupt would find no kernel
+        // (review finding C-H-1). It is taken away here and nowhere
+        // else, when the table goes in somewhere below a top: no
+        // record names it any more (it would be `Busy` above), so no
+        // core has it loaded.
+        let has_half = t.has_kernel_half(&self.mem)?;
         if level == 1 {
             if vaddr != 0 {
                 return Err(Error::BadArgument.into());
             }
             let above_born = s.born(&self.mem)?;
             // Commit.
+            if scap.kind == ObjectType::AddressSpace {
+                if !has_half {
+                    t.set_kernel_half(&mut self.mem, Some(self.kernel_half))?;
+                }
+            } else if has_half {
+                t.set_kernel_half(&mut self.mem, None)?;
+            }
             self.forget_place(t)?;
             t.set_place(
                 &mut self.mem,
@@ -158,6 +174,9 @@ impl<M: Mem> Kernel<M> {
             .table_entry(t.body(&self.mem)?, level)
             .ok_or(corrupt)?;
         // Commit.
+        if has_half {
+            t.set_kernel_half(&mut self.mem, None)?;
+        }
         self.forget_place(t)?;
         t.set_place(
             &mut self.mem,

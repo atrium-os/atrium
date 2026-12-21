@@ -67,7 +67,17 @@ const DEVICE_BITS: u8 = 15;
 const CORE_BASE: u64 = DEVICE_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const CORE_WORDS: u64 = 3 * (12 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2);
-const WORDS: usize = ((CORE_BASE - BASE) / 8 + CORE_WORDS) as usize;
+/// The kernel's half of a top table as the hardware layer would have
+/// made it at boot: 256 words after the cores' blocks, in no untyped
+/// object, each unlike any other word in the world.
+const KERNEL_HALF_BASE: u64 = CORE_BASE + CORE_WORDS * 8;
+const KERNEL_HALF_WORDS: u64 = 256;
+const WORDS: usize = ((CORE_BASE - BASE) / 8 + CORE_WORDS + KERNEL_HALF_WORDS) as usize;
+
+/// Entry `i` of the kernel's half.
+fn kernel_entry(i: u64) -> u64 {
+    0x8000_0000_0000_0063 | (i + 1) << 12
+}
 
 type S = State<OBJS, CN>;
 type Memory = ArrayMem<WORDS>;
@@ -523,8 +533,14 @@ impl World {
         } else {
             model
         };
-        let mem = Memory::new(Phys::new(BASE).unwrap(), JUNK);
+        let mut mem = Memory::new(Phys::new(BASE).unwrap(), JUNK);
+        let template = Phys::new(KERNEL_HALF_BASE).unwrap();
+        for i in 0..KERNEL_HALF_WORDS {
+            mem.store(template.word(i).unwrap(), kernel_entry(i))
+                .unwrap();
+        }
         let boot = Boot {
+            kernel_half: Some(template),
             root_header: Phys::new(ROOT_HEADER).unwrap(),
             root_body: Phys::new(ROOT_BODY).unwrap(),
             root_slot_bits: SLOT_COUNT_BITS,
@@ -1689,6 +1705,22 @@ impl World {
                     );
                     let tables = self.model.table_children(me).unwrap();
                     assert_eq!(h.tables(mem).unwrap(), tables, "tables: {ctx}");
+                    // The kernel's half (review finding C-H-1): there,
+                    // whole, exactly while the model says so; and a
+                    // table without it that holds nothing has nothing
+                    // in its upper half either.
+                    let half = self.model.obj_view(me).unwrap().kernel_half;
+                    let empty = h.entries(mem).unwrap() == 0 && tables == 0;
+                    if half || empty {
+                        assert_eq!(h.has_kernel_half(mem).unwrap(), half, "half: {ctx}");
+                        for i in 0..KERNEL_HALF_WORDS {
+                            assert_eq!(
+                                h.entry(mem, 256 + i).unwrap(),
+                                if half { kernel_entry(i) } else { 0 },
+                                "kernel entry {i}: {ctx}"
+                            );
+                        }
+                    }
                     if let Some((above, p)) = place {
                         if above.kind(mem).unwrap() == ObjectType::PageTable {
                             assert!((2..=4).contains(&p.level), "level: {ctx}");
@@ -1775,6 +1807,12 @@ impl World {
                             let entry = (body + k * 4096) | flags;
                             let old = want.insert(record.index + k, (entry, 0));
                             assert!(old.is_none(), "two things at one index: {ctx}");
+                        }
+                    }
+                    if half {
+                        for i in 0..KERNEL_HALF_WORDS {
+                            let old = want.insert(256 + i, (kernel_entry(i), u64::from(i == 0)));
+                            assert!(old.is_none(), "over the kernel's half: {ctx}");
                         }
                     }
                     for i in (0..columen_core::TABLE_ENTRIES).filter(|_| !dead) {
@@ -3071,6 +3109,22 @@ impl World {
             assert_eq!(run.root, raw(j.loaded_root(core)), "walks from: {ctx}");
             assert_eq!(run.registers, raw(j.registers(core)), "registers: {ctx}");
             assert_eq!(hw.roots[core], run.root, "the root loaded: {ctx}");
+            // What a core walks from reaches the kernel, whatever has
+            // become of the table since the core loaded it.
+            if let Some(root) = hw.roots[core] {
+                let root = *self
+                    .headers
+                    .values()
+                    .find(|h| h.at().raw() == root)
+                    .unwrap();
+                for i in 0..KERNEL_HALF_WORDS {
+                    assert_eq!(
+                        root.entry(self.kernel.mem(), 256 + i).unwrap(),
+                        kernel_entry(i),
+                        "kernel entry {i} of the loaded root: {ctx}"
+                    );
+                }
+            }
             assert_eq!(hw.registers[core], run.registers, "loaded: {ctx}");
             let kernel_threads: HashSet<u64> = (0..r.threads)
                 .map(|i| self.kernel.record_thread(core as u32, i).unwrap())
@@ -5263,7 +5317,8 @@ fn a_table_goes_in_only_at_a_free_user_address_that_starts_an_entry() {
         top.entry(k.mem(), 255).unwrap(),
         last.body(k.mem()).unwrap().raw() | 7
     );
-    assert_eq!(top.entry(k.mem(), 256).unwrap(), 0);
+    // The next entry is the kernel's, as it was before.
+    assert_eq!(top.entry(k.mem(), 256).unwrap(), kernel_entry(0));
 
     // Four levels, in the model and in the kernel; then the table of
     // the second level goes with its only capability. The two below it
@@ -8002,6 +8057,63 @@ fn a_core_stops_a_thread_whose_top_table_was_taken_out() {
             assert!(!w.dispatch(1, t));
         }
     }
+}
+
+/// Review finding C-H-1. The top table of an address space has the
+/// kernel's half, and keeps it when it comes out: a core that has not
+/// answered yet still walks from it, and its next interrupt must find
+/// the kernel there. The half goes when the table goes in somewhere
+/// below a top, which it cannot while any core has yet to answer.
+/// (After every step of every world the harness also checks that
+/// whatever a core has loaded has the kernel's half, entry by entry.)
+#[test]
+fn a_top_table_keeps_the_kernels_half_until_it_goes_in_elsewhere() {
+    let (mut w, a, b, _, d) = run_world();
+    let (t, space, top, fresh) = (slot(a, 0), slot(a, 4), slot(d, 0), slot(b, 6));
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::PageTable,
+        bits: 0,
+        dsts: vec![fresh],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    let top_obj = object(&w, top);
+    let h = w.headers[&top_obj.0];
+    let half = |w: &World| {
+        let kernel = h.has_kernel_half(w.kernel.mem()).unwrap();
+        assert_eq!(kernel, w.model.obj_view(top_obj).unwrap().kernel_half);
+        kernel
+    };
+    assert!(half(&w));
+    // Emptied, then taken out while core 1 runs a thread from it.
+    assert_eq!(w.apply(&Op::Delete(slot(d, 1), 10)), Ok(true));
+    assert!(w.dispatch(1, t));
+    assert_eq!(by(&mut w, 0, Op::UnmapTable(top)), JoinOutcome::Waiting);
+    let loaded = w.kernel.running(1).unwrap().root;
+    assert_eq!(loaded, Some(h.at().raw()));
+    assert!(half(&w));
+    // It goes in nowhere while core 1 has yet to answer.
+    let lower = Op::MapTable(top, space, TableAt::Lower);
+    assert_eq!(
+        by(&mut w, 2, Op::MapTable(fresh, space, TableAt::Top)),
+        JoinOutcome::Done
+    );
+    assert_eq!(by(&mut w, 2, lower.clone()), JoinOutcome::Busy);
+    assert!(half(&w));
+    w.settle();
+    assert_eq!(w.kernel.running(1).unwrap().root, None);
+    // Out and answered for, it still has it; in below the new top, not.
+    assert!(half(&w));
+    assert_eq!(w.apply(&lower), Ok(true));
+    assert!(!half(&w));
+    for i in 256..512 {
+        assert_eq!(h.entry(w.kernel.mem(), i).unwrap(), 0);
+    }
+    // And as a top table again it gets it again.
+    assert_eq!(w.apply(&Op::UnmapTable(top)), Ok(true));
+    assert_eq!(w.apply(&Op::UnmapTable(fresh)), Ok(true));
+    assert_eq!(w.apply(&Op::MapTable(top, space, TableAt::Top)), Ok(true));
+    assert!(half(&w));
 }
 
 /// Review finding C-K5a-6. The IOMMU reports by the serial number of a

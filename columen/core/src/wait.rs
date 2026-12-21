@@ -1116,6 +1116,7 @@ mod tests {
             sched_control: Some(at(0x8880)),
             device: None,
             cores: None,
+            kernel_half: None,
         };
         let control = boot.sched_control_index();
         assert!(control > ENDPOINT_AGAIN);

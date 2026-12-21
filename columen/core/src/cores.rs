@@ -1500,6 +1500,7 @@ mod tests {
                 cores: 2,
                 record_full: 2,
             }),
+            kernel_half: None,
         };
         let keys = Keys::new(1, 2);
         let try_at =

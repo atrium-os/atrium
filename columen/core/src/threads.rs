@@ -487,6 +487,7 @@ mod tests {
             sched_control: Some(at(0x8880)),
             device: None,
             cores: None,
+            kernel_half: None,
         };
         let control = boot.sched_control_index();
         let (k, root) = Kernel::boot(M::new(at(0), 0x5a5a_5a5a_5a5a_5a5a), KEYS, boot).unwrap();
@@ -544,6 +545,7 @@ mod tests {
                 sched_control: None,
                 device,
                 cores: None,
+                kernel_half: None,
             };
             Kernel::boot(M::new(at(0), 0x5a5a_5a5a_5a5a_5a5a), KEYS, b)
                 .map(|(k, root)| (k, root, b))
