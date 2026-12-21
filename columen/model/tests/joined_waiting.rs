@@ -300,8 +300,10 @@ fn a_call_is_the_call_of_the_thread_the_core_runs() {
 
 /// Review of change set 48, point 4: a thread that is destroyed in
 /// steps while another core runs it is named and held; a third core
-/// that finishes the destruction does not free it; it goes when the
-/// last record that names it is retired.
+/// that finishes the destruction does not free it and has nothing more
+/// to tell the core that runs it (review finding C-K5b-4); it goes
+/// when the record that names it is retired, which is after that core
+/// has stopped.
 #[test]
 fn a_thread_destroyed_in_steps_stays_while_a_core_may_run_it() {
     let mut m = J::<3>::new(world(), JoinRules::SPEC);
@@ -320,8 +322,11 @@ fn a_thread_destroyed_in_steps_stays_while_a_core_may_run_it() {
     assert_eq!(m.caps().is_zombie(root(A)), Ok(true));
     assert_eq!(m.running(1), Some(a));
     // Core 2 finishes the destruction meanwhile. Core 1 still runs the
-    // thread, so core 2 names it too, and waits.
+    // thread and has been told to stop it by core 0's record, which
+    // holds the thread: core 2 does not name it again. (It waits for
+    // what it took away itself.)
     assert_eq!(call(&mut m, 2, delete(root(A), BIG)), JoinOutcome::Waiting);
+    assert!(m.record_stops(0, a) && !m.record_stops(2, a));
     m.check().unwrap();
     assert_eq!(m.caps().cap(root(A)), Ok(None));
     assert_eq!(m.caps().object_kind(x), None);
@@ -344,13 +349,12 @@ fn a_thread_destroyed_in_steps_stays_while_a_core_may_run_it() {
         JoinOutcome::Preempted
     );
     m.check().unwrap();
-    // One record still names it.
-    assert_eq!(m.caps().object_kind(a), Some(Kind::Thread));
+    // The record that named it is retired, every core having answered.
+    assert_eq!(m.caps().object_kind(a), None);
     assert_eq!(
         step(&mut m, JoinStep::Resume { core: 2 }),
         JoinOutcome::Done
     );
-    assert_eq!(m.caps().object_kind(a), None);
     m.check().unwrap();
     assert!(m.is_quiescent());
 }

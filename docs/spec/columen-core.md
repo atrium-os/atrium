@@ -598,12 +598,13 @@ this paragraph are right.
   stops running it and answers `Ran::Stopped`; the call is not made (C41-1).
 - `run` after a call that was not refused looks at what every other core
   runs: a thread that can no longer run there, and a thread with no
-  capability whose registers another core has loaded, are named. This is a
-  look at the state, as in the model, not at what the call changed: until
-  that core has answered, every call of every other core names the thread
-  again and waits, also a call that takes nothing away (a `Retype` can come
-  back `Waiting`). Bounded by the cores; whether a call should rather look
-  only at what it changed is a question for the review.
+  capability whose registers another core has loaded, are named, unless a
+  record that core has yet to answer names the thread already. That record
+  holds the thread until the core has answered, and the core stops it when
+  it does. So a call waits only for the threads it stopped itself, and a
+  call of a third core meanwhile posts nothing and is done at once (review
+  finding C-K5b-4; before, every call of every core waited for the one core
+  that had not answered).
 - A thread that is released within the call that takes its last capability
   would be gone before that look. So a thread is named at the moment its
   count of capabilities reaches 0, in the three places where that happens
@@ -612,7 +613,15 @@ this paragraph are right.
 - `run` at exit: the caller's own thread leaves the core if it can no longer
   run (it waits, it stopped itself), with no record; registers of a thread
   with no capability are dropped. The second also after a refused call: it
-  is the one thing a refused call may change.
+  is the one thing a refused call may change. It is state of the core's own
+  hardware, not of any capability, and writes no entry.
+- For the hardware layer. A core that stops at entry (`Ran::Stopped`) has
+  not made the call and returns no result for it: the thread is left so
+  that it makes the trap again when it next runs (C-K5b-5). The harness
+  flushes nothing at a thread switch because a core that runs nothing has
+  no top table loaded; a real core without address space tags flushes at
+  the switch, and with tags a tag is not given out again while a record
+  names its space (C-K5-1).
 - `serve`: besides forgetting, a core stops running its thread if the record
   names the thread, its address space or the top table the core loaded, and
   lets go of registers of a thread the record names: saved into the thread

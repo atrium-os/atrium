@@ -1936,14 +1936,26 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // that is told to go (review of change set 40).
         let mut threads = [None; O];
         if self.rules.stop_threads {
+            // A core that an earlier record has told to stop the thread,
+            // and that has yet to answer it, is told nothing again: that
+            // record holds the thread until the core has stopped (review
+            // finding C-K5b-4). So a call waits only for what it changed.
+            let told = |k: usize, thread: ObjId, born: u64| {
+                let waits = |r: &&Record<O, K>| r.waiting.get(k).copied().unwrap_or(false);
+                let mut records = self.records.iter().flatten().filter(waits);
+                records.any(|r| r.names_thread(thread, born))
+            };
             let others = self.running.iter().enumerate().filter(|(k, _)| *k != core);
-            for (_, r) in others {
+            for (k, r) in others {
                 let reload = self.rules.reload_roots;
                 let Some(r) =
                     r.filter(|r| !Self::runs(after, *r) || (reload && !Self::rooted(after, *r)))
                 else {
                     continue;
                 };
+                if told(k, r.thread, r.thread_born) {
+                    continue;
+                }
                 *threads
                     .get_mut(usize::from(r.thread.0))
                     .ok_or(JoinError::Internal)? = Some(r.thread_born);
@@ -1952,8 +1964,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             // floating-point registers loaded: that core would save them
             // into the thread's memory later.
             let loaded = self.fpu.iter().enumerate().filter(|(k, _)| *k != core);
-            for (t, born) in loaded.filter_map(|(_, f)| *f) {
-                if !Self::named(after, t, born) {
+            for (k, (t, born)) in loaded.filter_map(|(k, f)| f.map(|f| (k, f))) {
+                if !Self::named(after, t, born) && !told(k, t, born) {
                     *threads
                         .get_mut(usize::from(t.0))
                         .ok_or(JoinError::Internal)? = Some(born);

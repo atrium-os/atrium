@@ -948,6 +948,26 @@ impl<M: Mem> Kernel<M> {
         self.set_block_word(block, cb::STATE, state)
     }
 
+    /// Whether `core` has already been told to stop this thread: a
+    /// record it has yet to answer names the thread. That record holds
+    /// the thread until the core has answered, and the core stops
+    /// running it and lets its registers go when it does, so no later
+    /// call has anything to add or to wait for.
+    fn told_to_stop(&self, core: u32, thread: (u64, u64)) -> Result<bool, Fault> {
+        let bit = 1u64
+            .checked_shl(core)
+            .ok_or(Fault::BadAddress(u64::from(core)))?;
+        for other in self.telling() {
+            let block = self.block(other)?;
+            if self.block_word(block, cb::WAITING)? & bit != 0
+                && self.names_thread(block, thread)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// An object has just lost its last capability (the last slot
     /// that named it was emptied, or it became a member of another
     /// destruction). If it is a thread and another core runs it or has
@@ -966,7 +986,7 @@ impl<M: Mem> Kernel<M> {
             }
             let block = self.block(core)?;
             let runs = self.run_of(block)?.is_some_and(|r| r.thread == me);
-            if runs || self.registers_of(block)? == Some(me) {
+            if (runs || self.registers_of(block)? == Some(me)) && !self.told_to_stop(core, me)? {
                 return self.name_thread(t);
             }
         }
@@ -976,7 +996,9 @@ impl<M: Mem> Kernel<M> {
     /// After a call by `caller` that was not refused: every thread
     /// another core runs that can no longer run there, and every
     /// thread with no capability left whose registers another core
-    /// has loaded, is named in the caller's record.
+    /// has loaded, is named in the caller's record, unless that core
+    /// has been told already. So a call waits only for the threads it
+    /// stopped itself (review finding C-K5b-4).
     fn stop_others(&mut self, caller: u32) -> Result<(), Fault> {
         for core in self.telling() {
             if core == caller {
@@ -985,7 +1007,7 @@ impl<M: Mem> Kernel<M> {
             let block = self.block(core)?;
             let corrupt = Fault::Corrupt(block);
             if let Some(r) = self.run_of(block)? {
-                if !self.still_runs(r)? {
+                if !self.still_runs(r)? && !self.told_to_stop(core, r.thread)? {
                     // What a core runs is held until it has stopped.
                     let t = Header::lookup(&self.mem, self.keys, r.thread.0, r.thread.1)?
                         .ok_or(corrupt)?;
@@ -993,7 +1015,7 @@ impl<M: Mem> Kernel<M> {
                 }
             }
             if let Some((t, born)) = self.registers_of(block)? {
-                if self.thread_named(t, born)?.is_none() {
+                if self.thread_named(t, born)?.is_none() && !self.told_to_stop(core, (t, born))? {
                     let t = Header::lookup(&self.mem, self.keys, t, born)?.ok_or(corrupt)?;
                     self.name_thread(t)?;
                 }
@@ -1223,6 +1245,9 @@ impl<M: Mem> Kernel<M> {
                 hw.load_root(core, None);
             }
         }
+        // Also after a refused call: this is the core's own hardware
+        // state, no capability state, and it writes no entry, so "no
+        // refusal after an entry" below is not touched by it.
         if let Some((t, born)) = self.registers_of(block)? {
             if self.thread_named(t, born)?.is_none() {
                 self.set_registers(block, None)?;

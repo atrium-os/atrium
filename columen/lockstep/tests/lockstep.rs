@@ -7671,7 +7671,7 @@ fn three_cores_run_threads_alike_in_both() {
 /// it, and the call (here, to start itself again) is not made.
 #[test]
 fn a_thread_stopped_from_another_core_makes_no_call_of_its_own() {
-    let (mut w, a, ..) = run_world();
+    let (mut w, a, b, ..) = run_world();
     let t = slot(a, 0);
     let header = w.headers[&object(&w, t).0].at().raw();
     assert!(w.dispatch(1, t));
@@ -7679,6 +7679,18 @@ fn a_thread_stopped_from_another_core_makes_no_call_of_its_own() {
     assert_eq!(w.kernel.record(0).unwrap().threads, 1);
     assert_eq!(w.kernel.record_thread(0, 0).unwrap(), header);
     assert_eq!(w.kernel.running(1).unwrap().thread, Some(header));
+    // Review finding C-K5b-4. Only the call that stopped it waits for
+    // that core: a third core's call meanwhile has nothing to tell it,
+    // posts no record and is done at once.
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::Frame,
+        bits: 0,
+        dsts: vec![slot(b, 6)],
+    };
+    assert_eq!(by(&mut w, 2, make), JoinOutcome::Done);
+    let none = w.kernel.record(2).unwrap();
+    assert!(none.threads == 0 && none.waiting == 0);
     assert_eq!(by(&mut w, 1, Op::Resume(t)), JoinOutcome::Fault);
     let run = w.kernel.running(1).unwrap();
     assert_eq!(
@@ -7694,6 +7706,36 @@ fn a_thread_stopped_from_another_core_makes_no_call_of_its_own() {
     assert_eq!(w.retire(0), Some(JoinOutcome::Done));
     // Stopped is stopped: nothing gives it to a core.
     assert!(!w.dispatch(1, t));
+
+    // Its last capability taken by a third core in that window: the
+    // record that stopped it holds it, and this call waits for nobody.
+    let (mut w, a, ..) = run_world();
+    let t = slot(a, 0);
+    let t_obj = object(&w, t);
+    assert!(w.dispatch(1, t));
+    assert_eq!(by(&mut w, 0, Op::Suspend(t)), JoinOutcome::Waiting);
+    assert_eq!(by(&mut w, 2, Op::Delete(t, 10)), JoinOutcome::Done);
+    let o = w.model.obj_view(t_obj).unwrap();
+    assert!(o.kind == Some(Kind::Thread) && o.caps == 0 && o.held == 1);
+    assert!(w.serve(1) && w.serve(2));
+    assert_eq!((w.cored().hw.saved, w.cored().hw.dropped), (0, 1));
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    assert!(w.model.obj_view(t_obj).unwrap().kind.is_none());
+
+    // A core that has answered was told for that time only. If it runs
+    // the thread again while the old record is still there, the call
+    // that stops it then names it again and waits.
+    let (mut w, a, ..) = run_world();
+    let t = slot(a, 0);
+    assert!(w.dispatch(1, t));
+    assert_eq!(by(&mut w, 0, Op::Suspend(t)), JoinOutcome::Waiting);
+    assert!(w.serve(1) && w.serve(2));
+    assert_eq!(by(&mut w, 1, Op::Resume(t)), JoinOutcome::Done);
+    assert!(w.dispatch(1, t));
+    assert_eq!(by(&mut w, 2, Op::Suspend(t)), JoinOutcome::Waiting);
+    assert_eq!(w.kernel.record(2).unwrap().threads, 1);
+    w.settle();
+    assert!(w.kernel.running(1).unwrap().thread.is_none());
 }
 
 /// A thread whose last capability goes while another core runs it is
@@ -7935,7 +7977,9 @@ fn a_core_stops_a_thread_whose_top_table_was_taken_out() {
             // A new top table before the core enters: the space can
             // be run in again, but not from the table this core has.
             let install = Op::MapTable(fresh, slot(a, 4), TableAt::Top);
-            assert_eq!(by(&mut w, 2, install), JoinOutcome::Waiting);
+            // The core that runs the thread was told to stop it by the
+            // call that took the table out; this call adds nothing.
+            assert_eq!(by(&mut w, 2, install), JoinOutcome::Done);
         }
         if answers_first {
             assert!(w.serve(1));
