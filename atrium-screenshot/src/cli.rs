@@ -46,6 +46,19 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
+/// Why the capture socket can't be reached, in words that say what to do.
+/// `mounted`: its folder is there (the workspace has screenshots on).
+pub fn unreachable(mounted: bool, e: &std::io::Error) -> String {
+    if mounted {
+        format!("Forum's screenshot service isn't answering ({e})")
+    } else {
+        "screenshots are off here. In a workspace, turn them on from outside it: \
+         `portcullis workspace set NAME --screenshots on` (it restarts the workspace). \
+         Anywhere else, press Print Screen."
+            .into()
+    }
+}
+
 /// How an ask ended, from the command's side.
 #[derive(Debug)]
 pub enum Got {
@@ -193,6 +206,13 @@ mod tests {
         let f = File::create(&p).unwrap();
         let _ = std::fs::remove_file(&p);
         f
+    }
+
+    #[test]
+    fn with_screenshots_off_it_says_how_to_turn_them_on() {
+        let e = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(unreachable(false, &e).contains("--screenshots on") && unreachable(false, &e).contains("Print Screen"));
+        assert!(!unreachable(true, &e).contains("--screenshots"));
     }
 
     #[test]

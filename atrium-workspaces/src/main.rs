@@ -102,6 +102,7 @@ fn run(w: Want, tx: Sender<Got>) {
                     uses,
                     object_cache,
                     hosts,
+                    screenshots: None,
                 }))
                 .map(|_| format!("{} changed", title(&name))),
             ),

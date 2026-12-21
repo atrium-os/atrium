@@ -109,7 +109,7 @@ usage:
 
     portcullis workspace [list]
     portcullis workspace new <name> [--toolchain c|shell] [--network outbound|registries|none] [--uses a,b]
-    portcullis workspace set <name> [--network outbound|registries|none] [--hosts a,b] [--uses a,b | --no-uses] [--object-cache on|off]
+    portcullis workspace set <name> [--network outbound|registries|none] [--hosts a,b] [--uses a,b | --no-uses] [--object-cache on|off] [--screenshots on|off]
     portcullis workspace stop <name>
     portcullis workspace duplicate <name> <new-name>
     portcullis workspace run <name> [folder]
@@ -1084,7 +1084,8 @@ fn cmd_workspace(args: &[String]) -> ExitCode {
             network: flag("--network"), uses: uses.unwrap_or_default(),
         },
         "set" => Request::WorkspaceSet { name, network: flag("--network"), uses, object_cache: flag("--object-cache").map(|v| v == "on"),
-                                         hosts: flag("--hosts").map(|v| v.split(',').map(String::from).collect()) },
+                                         hosts: flag("--hosts").map(|v| v.split(',').map(String::from).collect()),
+                                         screenshots: flag("--screenshots").map(|v| v == "on") },
         "stop" => Request::WorkspaceStop { name },
         "duplicate" => Request::WorkspaceDuplicate { name, new_name: args.get(2).cloned().unwrap_or_default() },
         other => {
@@ -1095,9 +1096,9 @@ fn cmd_workspace(args: &[String]) -> ExitCode {
     match daemon::workspaces(req) {
         Ok(Some((list, _))) => {
             for w in list {
-                println!("{}\t{}\t{}\t{}\tuses={}\t{}\t{}\thosts={}{}", w.name, w.toolchain, w.persona, w.network,
+                println!("{}\t{}\t{}\t{}\tuses={}\t{}\t{}\thosts={}{}\tscreenshots={}", w.name, w.toolchain, w.persona, w.network,
                          w.uses.join(","), if w.running { "running" } else { "stopped" }, if w.object_cache { "objects=on" } else { "objects=off" },
-                         w.hosts.join(","), if w.hosts_default { " (default)" } else { "" });
+                         w.hosts.join(","), if w.hosts_default { " (default)" } else { "" }, if w.screenshots { "on" } else { "off" });
             }
             ExitCode::SUCCESS
         }

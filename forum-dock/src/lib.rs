@@ -258,7 +258,7 @@ mod workspace_tests {
     fn new_workspace_tile_only_for_a_free_valid_name() {
         let w = portcullis_ipc::WorkspaceInfo { name: "scratch".into(), toolchain: "c".into(), persona: "personal".into(),
                                                 network: "outbound".into(), uses: vec![], running: false, object_cache: false,
-                                                hosts: vec![], hosts_default: true };
+                                                hosts: vec![], hosts_default: true, screenshots: false };
         let apps = vec![workspace_entry(&w)];
         assert_eq!(apps[0].id, "workspace/scratch");
         assert_eq!(apps[0].name, "Scratch");

@@ -812,6 +812,10 @@ pub enum Request {
         /// an empty list is the default registries.
         #[serde(default)]
         hosts: Option<Vec<String>>,
+        /// Its `screenshot` command may ask Forum for pictures
+        /// (screenshot.md §6). Off unless the person turns it on.
+        #[serde(default)]
+        screenshots: Option<bool>,
     },
     /// Stop its jail (its consoles end); its files stay.
     WorkspaceStop { name: String },
@@ -1138,6 +1142,9 @@ pub struct WorkspaceInfo {
     pub hosts: Vec<String>,
     #[serde(default)]
     pub hosts_default: bool,
+    /// Its `screenshot` command may ask Forum for pictures.
+    #[serde(default)]
+    pub screenshots: bool,
 }
 
 /// A toolchain New workspace offers; `available` false until its layer

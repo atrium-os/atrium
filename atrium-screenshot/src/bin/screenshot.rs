@@ -28,8 +28,12 @@ fn main() {
         std::process::exit(1)
     };
     let path = forum_ctl::capture_socket_path();
-    let mut s = std::os::unix::net::UnixStream::connect(&path)
-        .unwrap_or_else(|e| fail(format!("Forum's screenshot service isn't reachable from here ({e})")));
+    let mut s = std::os::unix::net::UnixStream::connect(&path).unwrap_or_else(|e| {
+        // The socket's folder is mounted only into a workspace with
+        // screenshots on; a named socket is a dev run.
+        let mounted = std::path::Path::new("/atrium/sockets/forum-capture").is_dir() || std::env::var_os("FORUM_CAPTURE_SOCKET").is_some();
+        fail(cli::unreachable(mounted, &e))
+    });
     // Forum gives up on the person after 60 s; a little longer here.
     let wait = Some(Duration::from_secs(forum_ctl::CAPTURE_ASK_SECS + 15));
     if s.set_read_timeout(wait).is_err() || s.set_write_timeout(Some(Duration::from_secs(5))).is_err() {

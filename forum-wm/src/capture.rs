@@ -10,9 +10,18 @@ use std::time::{Duration, Instant};
 
 /// Cancels in a row after which an app's asks stop showing.
 pub const QUIET_AFTER: u32 = 2;
-/// How long a workspace's asks stay paused. A workspace has no window to
-/// open again, so the pause ends with time instead.
+/// How long a workspace's asks first stay paused. A workspace has no
+/// window to open again, so the pause ends with time instead, twice as
+/// long each time it comes back before a Take, up to [`WORKSPACE_QUIET_MAX`].
 pub const WORKSPACE_QUIET: Duration = Duration::from_secs(600);
+pub const WORKSPACE_QUIET_MAX: Duration = Duration::from_secs(86_400);
+/// The longest workspace name the overlay shows.
+pub const MAX_SHOWN_NAME: usize = 32;
+
+/// How long a workspace's `n`th pause (from 0) lasts.
+pub fn workspace_pause(n: u32) -> Duration {
+    WORKSPACE_QUIET.saturating_mul(1u32.checked_shl(n.min(31)).unwrap_or(u32::MAX)).min(WORKSPACE_QUIET_MAX)
+}
 
 /// Why an ask isn't shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +43,7 @@ impl Refusal {
             Refusal::Unknown => "not a launched app",
             Refusal::Busy => "a screenshot request from this app is already open",
             Refusal::Quiet => "screenshot requests from this app are paused until you open it again",
-            Refusal::QuietWorkspace => "screenshot requests from this workspace are paused for ten minutes",
+            Refusal::QuietWorkspace => "screenshot requests from this workspace are paused for a while; try again later",
         }
     }
 }
@@ -76,6 +85,8 @@ struct PerInstance {
     cancels: u32,
     /// When the cancels reached [`QUIET_AFTER`].
     quiet_at: Option<Instant>,
+    /// Pauses since the last Take (a workspace's grow each time).
+    pauses: u32,
 }
 
 /// The asks, per instance uid.
@@ -94,7 +105,7 @@ impl Asks {
     /// [`Asks::begin`] at `now`.
     pub fn begin_at(&mut self, caller: Option<&Caller>, now: Instant) -> Result<(), Refusal> {
         let c = caller.ok_or(Refusal::Unknown)?;
-        let fresh = || PerInstance { caller: c.clone(), open: false, cancels: 0, quiet_at: None };
+        let fresh = || PerInstance { caller: c.clone(), open: false, cancels: 0, quiet_at: None, pauses: 0 };
         let a = self.instances.entry(c.uid).or_insert_with(fresh);
         if a.caller != *c {
             *a = fresh();
@@ -103,11 +114,12 @@ impl Asks {
             if c.workspace().is_none() {
                 return Err(Refusal::Quiet);
             }
-            if a.quiet_at.is_some_and(|t| now.saturating_duration_since(t) < WORKSPACE_QUIET) {
+            if a.quiet_at.is_some_and(|t| now.saturating_duration_since(t) < workspace_pause(a.pauses)) {
                 return Err(Refusal::QuietWorkspace);
             }
             a.cancels = 0;
             a.quiet_at = None;
+            a.pauses = a.pauses.saturating_add(1);
         }
         if a.open {
             return Err(Refusal::Busy);
@@ -125,6 +137,9 @@ impl Asks {
                 Outcome::Taken => 0,
                 Outcome::Cancelled => a.cancels.saturating_add(1),
             };
+            if how == Outcome::Taken {
+                a.pauses = 0;
+            }
             a.quiet_at = (a.cancels >= QUIET_AFTER).then(|| a.quiet_at.unwrap_or_else(Instant::now));
         }
     }
@@ -279,8 +294,15 @@ pub fn label(caller: Option<&Caller>, size: (i32, i32)) -> String {
     let who = match caller {
         None => "Screenshot".to_string(),
         Some(c) if c.workspace().is_some() => {
-            let name: String = c.workspace().unwrap_or_default().chars().filter(|ch| !is_bidi_control(*ch)).collect();
-            format!("the screenshot command in workspace {name}")
+            // Any program in the workspace can ask, not only the command.
+            let mut name: String = c.workspace().unwrap_or_default().chars().filter(|ch| !is_bidi_control(*ch) && !ch.is_control()).take(MAX_SHOWN_NAME + 1).collect();
+            if name.chars().count() > MAX_SHOWN_NAME {
+                name = name.chars().take(MAX_SHOWN_NAME - 1).chain(['\u{2026}']).collect();
+            }
+            match &c.persona {
+                Some(p) => format!("a program in workspace {name} ({p})"),
+                None => format!("a program in workspace {name}"),
+            }
         }
         Some(c) => {
             let name = c.app_id.rsplit('.').next().unwrap_or(&c.app_id);
@@ -296,6 +318,13 @@ pub fn label(caller: Option<&Caller>, size: (i32, i32)) -> String {
         }
     };
     format!("Take for {who} \u{b7} {} \u{d7} {}", size.0, size.1)
+}
+
+/// Whether the overlay starts with a choice made and Take ready. An app's
+/// ask starts on its own window. A workspace's may come from any program
+/// in it, unseen, so nothing is chosen until the person presses Screen.
+pub fn starts_chosen(caller: Option<&Caller>) -> bool {
+    caller.is_none_or(|c| c.workspace().is_none())
 }
 
 /// App ids and persona names are validated tokens; this keeps a bidi
@@ -390,7 +419,32 @@ mod tests {
         assert_eq!(a.begin_at(Some(&ws), later), Ok(()));
         a.end(ws.uid, Outcome::Cancelled);
         assert!(a.begin_at(Some(&ws), later).is_ok(), "one cancel since the pause");
-        assert_eq!(label(Some(&ws), (10, 10)), "Take for the screenshot command in workspace scratch \u{b7} 10 \u{d7} 10");
+        // Paused again before a Take: twice as long.
+        a.end(ws.uid, Outcome::Cancelled);
+        let again = Instant::now();
+        assert_eq!(a.begin_at(Some(&ws), again + WORKSPACE_QUIET + Duration::from_secs(1)), Err(Refusal::QuietWorkspace));
+        assert_eq!(a.begin_at(Some(&ws), again + WORKSPACE_QUIET * 2 + Duration::from_secs(1)), Ok(()));
+        a.end(ws.uid, Outcome::Taken);
+        for _ in 0..QUIET_AFTER {
+            a.end(ws.uid, Outcome::Cancelled);
+        }
+        let after_take = Instant::now();
+        assert_eq!(a.begin_at(Some(&ws), after_take + WORKSPACE_QUIET + Duration::from_secs(1)), Ok(()), "a Take resets the growth");
+        assert_eq!(workspace_pause(0), WORKSPACE_QUIET);
+        assert_eq!(workspace_pause(3), WORKSPACE_QUIET * 8);
+        assert_eq!(workspace_pause(40), WORKSPACE_QUIET_MAX);
+    }
+
+    #[test]
+    fn the_overlay_names_a_workspace_s_program_and_starts_with_nothing_chosen() {
+        let ws = Caller { uid: 1, app_id: "workspace/scratch".into(), persona: Some("work".into()) };
+        assert_eq!(label(Some(&ws), (10, 10)), "Take for a program in workspace scratch (work) \u{b7} 10 \u{d7} 10");
+        let long = Caller { app_id: format!("workspace/{}", "a".repeat(200)), persona: None, ..ws.clone() };
+        let l = label(Some(&long), (1, 1));
+        assert!(l.contains(&format!("{}\u{2026}", "a".repeat(MAX_SHOWN_NAME - 1))) && !l.contains(&"a".repeat(MAX_SHOWN_NAME)), "{l}");
+        assert!(!starts_chosen(Some(&ws)), "a workspace's ask waits for Screen");
+        assert!(starts_chosen(Some(&Caller { uid: 2, app_id: "org.example.mail".into(), persona: None })));
+        assert!(starts_chosen(None), "the person's own (the keys)");
     }
 
     #[test]

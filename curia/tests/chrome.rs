@@ -589,6 +589,7 @@ fn populate_all_pages(v: &CuriaView) {
             object_cache: false,
             hosts: vec![],
             hosts_default: true,
+            screenshots: false,
         };
         w.apply(Ok(PortResponse::WorkspaceList {
             workspaces: vec![mk_ws("atrium", "work", true), mk_ws("notes", "personal", false)],
@@ -881,6 +882,7 @@ fn status_bar_surfaces_notices_and_limen_embeds_are_preserved() {
                 object_cache: false,
                 hosts: vec![],
                 hosts_default: true,
+                screenshots: false,
             }],
             toolchains: vec![],
         }));

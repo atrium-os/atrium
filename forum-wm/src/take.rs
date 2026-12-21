@@ -240,23 +240,18 @@ fn finish(wm: &mut Connection, choice: Choice, to: &For, instance: Option<u32>, 
     if !still() {
         return Ended::Withdrawn;
     }
-    if let For::App(c) = to {
-        if let Some(ws) = c.workspace() {
-            // No document channel: the picture goes back on the asking
-            // connection, and nowhere else.
-            let Some(back) = back else { return Ended::Failed("a workspace's picture has nowhere to go".into()) };
+    let app = match (hand(to, back.is_some()), back) {
+        (Hand::Back, Some(back)) => {
             return match back(width, height, &fd) {
                 Ok(()) => {
-                    eprintln!("forum-wm: capture: a {width} x {height} picture went to workspace {ws}");
+                    eprintln!("forum-wm: capture: a {width} x {height} picture went back to a workspace");
                     Ended::Taken { width, height }
                 }
                 Err(e) => Ended::Failed(e),
             };
         }
-    }
-    let app = match to {
-        For::App(c) => c.app_id.as_str(),
-        For::Screenshot { .. } => SCREENSHOT,
+        (Hand::Portcullis(app), _) => app,
+        (Hand::Back | Hand::Nowhere, _) => return Ended::Failed("a workspace's picture has nowhere to go".into()),
     };
     match deliver(instance, app, to.persona(), width, height, &fd) {
         Ok(app) => {
@@ -264,6 +259,27 @@ fn finish(wm: &mut Connection, choice: Choice, to: &For, instance: Option<u32>, 
             Ended::Taken { width, height }
         }
         Err(e) => Ended::Failed(e),
+    }
+}
+
+/// Where a picture for `to` goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Hand<'a> {
+    /// Back on the asking connection (a workspace, which has no document
+    /// channel).
+    Back,
+    /// To this app, through portcullisd.
+    Portcullis(&'a str),
+    /// Nowhere: a workspace's picture with no connection to go back on
+    /// never goes to portcullisd or anyone else.
+    Nowhere,
+}
+
+pub fn hand(to: &For, has_back: bool) -> Hand<'_> {
+    match to {
+        For::App(c) if c.workspace().is_some() => if has_back { Hand::Back } else { Hand::Nowhere },
+        For::App(c) => Hand::Portcullis(c.app_id.as_str()),
+        For::Screenshot { .. } => Hand::Portcullis(SCREENSHOT),
     }
 }
 
@@ -322,7 +338,10 @@ pub fn ask(to: For, mode: forum_ctl::CaptureMode, deadline: Instant, open: &dyn 
         (Choice::Window(..), Some((_, _, r))) => r,
         _ => screen_px,
     };
-    let mut layout = overlay.draw(region(choice), window.is_some(), caller.as_ref(), choice);
+    // A workspace's ask starts with nothing chosen: Take does nothing
+    // until the person presses Screen.
+    let mut chosen = capture::starts_chosen(caller.as_ref());
+    let mut layout = overlay.draw(region(choice), window.is_some(), caller.as_ref(), choice, chosen);
     let mut guard = Guard::new(Instant::now());
     let pick = loop {
         if Instant::now() >= deadline {
@@ -349,18 +368,20 @@ pub fn ask(to: For, mode: forum_ctl::CaptureMode, deadline: Instant, open: &dyn 
                 let (px, py) = ((x * scale) as i32, (y * scale) as i32);
                 let real = capture::real(&activation);
                 match layout.hit(px, py) {
-                    Some(Button::Take) if guard.press(Instant::now(), true, real) => break Some(choice),
+                    Some(Button::Take) if chosen && guard.press(Instant::now(), true, real) => break Some(choice),
                     Some(Button::Cancel) if real => break None,
                     Some(Button::Window) if real => {
                         if let Some((id, owner, _)) = window {
                             choice = Choice::Window(id, owner);
-                            layout = overlay.draw(region(choice), true, caller.as_ref(), choice);
+                            chosen = true;
+                            layout = overlay.draw(region(choice), true, caller.as_ref(), choice, chosen);
                             guard = Guard::new(Instant::now());
                         }
                     }
                     Some(Button::Screen) if real => {
                         choice = Choice::Screen;
-                        layout = overlay.draw(region(choice), window.is_some(), caller.as_ref(), choice);
+                        chosen = true;
+                        layout = overlay.draw(region(choice), window.is_some(), caller.as_ref(), choice, chosen);
                         guard = Guard::new(Instant::now());
                     }
                     _ => {}
@@ -424,7 +445,8 @@ impl Overlay {
 
     /// Draw the screen dimmed but for `region` (screen pixels), its outline,
     /// and the panel; the layout, in screen pixels, for hits.
-    fn draw(&mut self, region: Rect, window: bool, caller: Option<&Caller>, choice: Choice) -> Layout {
+    /// Until `chosen`, no choice is marked and Take is dim.
+    fn draw(&mut self, region: Rect, window: bool, caller: Option<&Caller>, choice: Choice, chosen: bool) -> Layout {
         let layout = capture::layout((self.width, self.height), region, window);
         let k = 1.0 / self.scale;
         let rect = |r: Rect, c: [f32; 4], radius: f32| RectParams {
@@ -453,11 +475,12 @@ impl Overlay {
             (rect([x + w - 2, y, 2, h], line, 0.0)),
             (rect(layout.panel, [0.08, 0.09, 0.12, 0.94], 12.0)),
         ];
-        let chosen = |b: Button| matches!((b, choice), (Button::Window, Choice::Window(..)) | (Button::Screen, Choice::Screen));
+        let marked = |b: Button| chosen && matches!((b, choice), (Button::Window, Choice::Window(..)) | (Button::Screen, Choice::Screen));
         for (b, r) in &layout.buttons {
             let c = match b {
-                Button::Take => line,
-                _ if chosen(*b) => [0.34, 0.36, 0.42, 1.0],
+                Button::Take if chosen => line,
+                Button::Take => [0.20, 0.21, 0.25, 1.0],
+                _ if marked(*b) => [0.34, 0.36, 0.42, 1.0],
                 _ => [0.20, 0.21, 0.25, 1.0],
             };
             rects.push(rect(*r, c, 8.0));
@@ -519,6 +542,16 @@ mod tests {
             60000 => Owner::Session,
             _ => Owner::Unknown,
         }
+    }
+
+    #[test]
+    fn a_workspace_s_picture_goes_back_or_nowhere() {
+        let ws = For::App(Caller { uid: 1, app_id: "workspace/scratch".into(), persona: None });
+        assert_eq!(hand(&ws, true), Hand::Back);
+        assert_eq!(hand(&ws, false), Hand::Nowhere, "never to portcullisd under its registry id");
+        let mail = For::App(Caller { uid: 2, app_id: "org.example.mail".into(), persona: None });
+        assert_eq!(hand(&mail, true), Hand::Portcullis("org.example.mail"), "an app's goes through portcullisd even with a connection");
+        assert_eq!(hand(&For::Screenshot { persona: None }, false), Hand::Portcullis(SCREENSHOT));
     }
 
     #[test]

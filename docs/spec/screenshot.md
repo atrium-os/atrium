@@ -153,13 +153,19 @@ screenshot [-o FILE.png] [--force] [--json]
 ```
 
 It runs in a workspace (its terminal, or anything the person runs there).
-A workspace jail is made with `screen-capture` (its synthetic manifest),
-so forum-wm's capture socket is mounted into it read-only, and the
-command is in its tool folder (`/atrium/bin`, copied from the host's
+Screenshots are a workspace setting, off by default: `portcullis
+workspace set NAME --screenshots on` (from outside the workspace; a
+workspace's own uid can't change its settings) restarts it with
+`screen-capture` in its synthetic manifest, so forum-wm's capture socket
+is mounted into it read-only. With it off, the command says how to turn
+it on, and outside a workspace (the Terminal's empty tab) points to
+Print Screen. The command is in every workspace's tool folder (`/atrium/bin`, copied from the host's
 `/usr/local/bin/screenshot`). It sends `ToCapture::Ask { Screen }`;
 forum-wm names the caller from the launch registry (`workspace/<name>`)
-and shows the overlay, "Take for the screenshot command in workspace
-NAME". Nothing is taken without the press. A workspace has no document
+and shows the overlay, "Take for a program in workspace NAME (persona)"
+(any program in the workspace can ask; the name is cut at 32
+characters). Nothing is chosen at first and Take is dim until the person
+presses Screen, so a stray ask can't be taken with one press. A workspace has no document
 channel, so forum-wm answers `FromCapture::Picture { width, height }` on
 that connection with the sealed memfd as the one descriptor; this is
 never sent to an app, whose pictures still go through portcullisd. The
@@ -173,8 +179,9 @@ and prints the path and size (`--json`: `width`, `height`, `bytes`,
 words, control characters removed); 2 on a usage error.
 
 Two Cancels in a row pause a workspace's asks as an app's are, but a
-workspace has no window to open again, so its pause ends after ten
-minutes. `--window`, `--area` and `--delay` are refused for now: the
+workspace has no window to open again, so its pause ends with time: 10
+minutes, then 20, 40 and so on up to a day each time it comes back
+before a Take; a Take resets it. `--window`, `--area` and `--delay` are refused for now: the
 person chooses on the overlay (Area waits for the overlay's drag-select).
 
 ## 7. Build steps and checks
@@ -447,4 +454,17 @@ already names callers by the launch registry.
   `src/bin/screenshot.rs`. 4 more host tests.
 - Not yet run in a VM. The VM run installs `screenshot` to the guest's
   `/usr/local/bin` before a workspace starts.
+
+S4 review (report 897252fd1): no High. M1 the overlay said "the
+screenshot command" though any program can ask: now "a program in
+workspace NAME (persona)", the name bounded (test
+`the_overlay_names_a_workspace_s_program_and_starts_with_nothing_chosen`).
+M2 a workspace's overlay starts with nothing chosen and Take dim until
+Screen (`capture::starts_chosen`). M3 screenshots are a workspace
+setting, off by default (`Record.screenshots`, `WorkspaceSet.screenshots`,
+`portcullis workspace set --screenshots on|off`, shown in `workspace
+list`); the Workspaces app's switch and the bar's "Allow again" are still
+to come. L1 the pause doubles, up to a day, reset by a Take. L2
+`take::hand` is a pure rule, tested: a workspace's picture goes back on
+its connection or nowhere, never to portcullisd.
 
