@@ -120,3 +120,12 @@ One new Low, optional:
   large".
 
 Nothing else is open except the frescod run (spec §7).
+
+## L7 recheck (e0e310c29)
+
+Fixed. Tests pass (18 + 7). Checked against independent values:
+`ln(1e1200/7)` 2761.1562014438, `log(1e1200/7)` 1199.15490195999,
+`sqrt(1e601/3)` 1.82574185835055e300, `cbrt(-1e900/7)`
+−5.2275795857471e299, `ln(1e-1200/7)` −2765.04802174191,
+`log2(2^4000/3)` 3998.41503749928. Domain errors are unchanged. Nothing
+is open in code; the frescod run (spec §7) remains.
