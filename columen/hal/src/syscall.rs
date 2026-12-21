@@ -56,9 +56,13 @@ const _: () = assert!(KERNEL_CODE == 0x08 && USER_DATA == 0x10 + 8 + 3);
 /// Alignment check, which in the kernel is the permission to touch
 /// user memory. And nested task: the kernel leaves by `IRETQ`, which
 /// faults in the kernel when that flag is set, and a program can set
-/// it with `POPF`.
-pub const FMASK_VALUE: u64 =
-    flag::TRAP | flag::INTERRUPTS | flag::DIRECTION | flag::NESTED_TASK | flag::ALIGNMENT_CHECK;
+/// it with `POPF`. Resume, which is nobody's to have in the kernel.
+pub const FMASK_VALUE: u64 = flag::TRAP
+    | flag::INTERRUPTS
+    | flag::DIRECTION
+    | flag::NESTED_TASK
+    | flag::RESUME
+    | flag::ALIGNMENT_CHECK;
 
 /// What the entry code puts where an exception has its vector, for
 /// an entry by `SYSCALL` from 64-bit code.
@@ -244,8 +248,11 @@ mod tests {
         assert_eq!(((STAR_VALUE >> 32) & 0xffff) + 8, u64::from(KERNEL_DATA));
         assert_eq!(((STAR_VALUE >> 48) + 16) | 3, u64::from(USER_CODE));
         assert_eq!(((STAR_VALUE >> 48) + 8) | 3, u64::from(USER_DATA));
-        // TF 8, IF 9, DF 10, NT 14, AC 18.
-        assert_eq!(FMASK_VALUE, 0x100 | 0x200 | 0x400 | 0x4000 | 0x4_0000);
+        // TF 8, IF 9, DF 10, NT 14, RF 16, AC 18.
+        assert_eq!(
+            FMASK_VALUE,
+            0x100 | 0x200 | 0x400 | 0x4000 | 0x1_0000 | 0x4_0000
+        );
         assert_eq!(
             [STAR, LSTAR, CSTAR, FMASK, KERNEL_GS_BASE],
             [

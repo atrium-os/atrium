@@ -62,21 +62,31 @@ fn at(vector: u64, rip: u64, cs: u16) -> Frame {
     f
 }
 
-/// A program that sets the trap flag and makes a call is reported
-/// at the first instruction of the call's entry, in kernel mode.
-/// That step is gone on from: the flag goes and nothing else
-/// changes; the kernel proper says nothing of it.
+/// An entry as the kernel is entered after the processor cleared the
+/// flags the mask names: no trap flag, interrupts off.
+fn masked(vector: u64, rip: u64, cs: u16) -> Frame {
+    let mut f = at(vector, rip, cs);
+    f.rflags &= !(flag::TRAP | flag::INTERRUPTS);
+    f
+}
+
+/// A program that sets the trap flag and makes a call may be
+/// reported at the first instruction of the call's entry, in kernel
+/// mode, with the flag already cleared by the processor. That step
+/// is gone on from and nothing changes; the kernel proper says
+/// nothing of it.
 #[test]
 fn a_single_step_at_the_first_instruction_of_a_call_entry_goes_on() {
     for place in [PLACES.call, PLACES.call_32] {
         for loud in [false, true] {
-            let mut f = at(1, place, KERNEL_CODE);
+            let entry = masked(1, place, KERNEL_CODE);
+            let mut f = entry;
             let mut log = String::new();
-            assert_eq!(trap(&mut f, STEP, PLACES, &mut log, loud), Trapped::Return);
-            let mut expected = at(1, place, KERNEL_CODE);
-            expected.rflags &= !flag::TRAP;
-            assert_eq!(f, expected);
-            assert_ne!(f, at(1, place, KERNEL_CODE));
+            assert_eq!(
+                trap(&mut f, STEP, PLACES, Some(0), &mut log, loud),
+                Trapped::Return
+            );
+            assert_eq!(f, entry);
             if loud {
                 assert_eq!(
                     log,
@@ -86,6 +96,36 @@ fn a_single_step_at_the_first_instruction_of_a_call_entry_goes_on() {
                 assert_eq!(log, "");
             }
         }
+    }
+}
+
+/// The same step with the trap flag still set in the saved flags:
+/// the processor did not clear it on the way in, so the register
+/// that says which flags a call clears is not what the boot wrote,
+/// and every instruction of the kernel would be stepped. That stops
+/// (seen on a real processor with the flag left out of the mask).
+#[test]
+fn a_step_at_a_call_entry_with_the_trap_flag_still_set_stops() {
+    for place in [PLACES.call, PLACES.call_32] {
+        let mut f = at(1, place, KERNEL_CODE);
+        assert_ne!(f.rflags & flag::TRAP, 0);
+        let mut log = String::new();
+        assert_eq!(
+            trap(&mut f, STEP, PLACES, Some(0), &mut log, true),
+            Trapped::Stop
+        );
+        assert_eq!(f, at(1, place, KERNEL_CODE));
+        assert!(log.starts_with("columen: STOP kernel fault: vector 1 (debug)"));
+        // It is the trap flag that says so and no other: with
+        // interrupts off as well, as they are at a call's entry.
+        let mut entry = at(1, place, KERNEL_CODE);
+        entry.rflags &= !flag::INTERRUPTS;
+        let mut f = entry;
+        assert_eq!(
+            trap(&mut f, STEP, PLACES, Some(0), &mut String::new(), false),
+            Trapped::Stop
+        );
+        assert_eq!(f, entry);
     }
 }
 
@@ -104,26 +144,26 @@ fn a_single_step_anywhere_else_in_the_kernel_stops() {
         0xffff_ffff_8000_1234,
         0,
     ] {
-        let mut f = at(1, rip, KERNEL_CODE);
+        let mut f = masked(1, rip, KERNEL_CODE);
         let mut log = String::new();
         assert_eq!(
-            trap(&mut f, STEP, PLACES, &mut log, true),
+            trap(&mut f, STEP, PLACES, Some(0), &mut log, true),
             Trapped::Stop,
             "{rip:x}"
         );
-        assert_eq!(f, at(1, rip, KERNEL_CODE));
+        assert_eq!(f, masked(1, rip, KERNEL_CODE));
         assert!(log.starts_with("columen: STOP kernel fault: vector 1 (debug)"));
     }
     // At the entry itself, but not in the kernel's code segment:
     // nobody's entry, and not gone on from.
     for cs in [KERNEL_DATA, 0, 0x1b, 0x2b] {
-        let mut f = at(1, PLACES.call, cs);
+        let mut f = masked(1, PLACES.call, cs);
         assert_eq!(
-            trap(&mut f, STEP, PLACES, &mut String::new(), false),
+            trap(&mut f, STEP, PLACES, Some(0), &mut String::new(), false),
             Trapped::Stop,
             "{cs:x}"
         );
-        assert_eq!(f, at(1, PLACES.call, cs));
+        assert_eq!(f, masked(1, PLACES.call, cs));
     }
 }
 
@@ -145,18 +185,18 @@ fn a_debug_exception_that_is_not_only_a_step_stops() {
         debug::STEP | debug::GUARDED,
         debug::STEP | debug::TASK,
     ] {
-        let mut f = at(1, PLACES.call, KERNEL_CODE);
+        let mut f = masked(1, PLACES.call, KERNEL_CODE);
         let mut log = String::new();
         let told = Told {
             debug: status,
             address: 0,
         };
         assert_eq!(
-            trap(&mut f, told, PLACES, &mut log, false),
+            trap(&mut f, told, PLACES, Some(0), &mut log, false),
             Trapped::Stop,
             "{status:x}"
         );
-        assert_eq!(f, at(1, PLACES.call, KERNEL_CODE));
+        assert_eq!(f, masked(1, PLACES.call, KERNEL_CODE));
         assert!(log.starts_with("columen: STOP kernel fault: vector 1 (debug)"));
     }
 }
@@ -173,7 +213,10 @@ fn every_other_fault_of_the_kernels_stops_with_the_registers_written_out() {
             debug: debug::STEP,
             address: 0xdead_b000,
         };
-        assert_eq!(trap(&mut f, told, PLACES, &mut log, false), Trapped::Stop);
+        assert_eq!(
+            trap(&mut f, told, PLACES, Some(0), &mut log, false),
+            Trapped::Stop
+        );
         assert_eq!(f, frame(vector, KERNEL_CODE), "vector {vector}");
         let lines: Vec<&str> = log.lines().collect();
         assert_eq!(lines.len(), 4);
@@ -200,7 +243,7 @@ fn every_other_fault_of_the_kernels_stops_with_the_registers_written_out() {
         // too.
         let mut f = at(vector, PLACES.call, KERNEL_CODE);
         assert_eq!(
-            trap(&mut f, told, PLACES, &mut String::new(), false),
+            trap(&mut f, told, PLACES, Some(0), &mut String::new(), false),
             Trapped::Stop
         );
     }
@@ -252,7 +295,7 @@ fn an_entry_from_a_program_is_named_and_left_as_it_was() {
         let before = f;
         let mut log = String::new();
         assert_eq!(
-            trap(&mut f, told, PLACES, &mut log, true),
+            trap(&mut f, told, PLACES, Some(0), &mut log, true),
             expected,
             "{vector}"
         );
@@ -265,7 +308,7 @@ fn an_entry_from_a_program_is_named_and_left_as_it_was() {
         let mut f = at(vector, 0x40_0000, USER_CODE);
         let mut log = String::new();
         assert_eq!(
-            trap(&mut f, told, PLACES, &mut log, false),
+            trap(&mut f, told, PLACES, Some(0), &mut log, false),
             Trapped::Stop,
             "{vector}"
         );
@@ -277,7 +320,7 @@ fn an_entry_from_a_program_is_named_and_left_as_it_was() {
     for cs in [0u16, 0x10, 0x1b, 0x20, 0x2b, 0x0b] {
         let mut f = at(CALL, 0x40_0000, cs);
         assert_eq!(
-            trap(&mut f, told, PLACES, &mut String::new(), false),
+            trap(&mut f, told, PLACES, Some(0), &mut String::new(), false),
             Trapped::Stop
         );
     }
@@ -313,7 +356,7 @@ fn a_refused_load_of_extended_registers_goes_on_where_the_load_says_so() {
         let mut f = at(13, PLACES.restore, KERNEL_CODE);
         let mut log = String::new();
         assert_eq!(
-            trap(&mut f, Told::default(), PLACES, &mut log, loud),
+            trap(&mut f, Told::default(), PLACES, Some(0), &mut log, loud),
             Trapped::Return
         );
         assert_eq!(f, at(13, PLACES.refused, KERNEL_CODE));
@@ -343,11 +386,43 @@ fn a_refused_load_of_extended_registers_goes_on_where_the_load_says_so() {
         let mut log = String::new();
         let told = Told::default();
         assert_eq!(
-            trap(&mut f, told, PLACES, &mut log, false),
+            trap(&mut f, told, PLACES, Some(0), &mut log, false),
             Trapped::Stop,
             "vector {vector} at {rip:x}"
         );
         assert_eq!(f, at(vector, rip, cs));
         assert!(log.starts_with("columen: STOP "));
+    }
+}
+
+/// The entry code names the core by the stack it runs on. An entry
+/// on a stack that is no core's stops, whoever made it and whatever
+/// it is: the two the kernel goes on from, and a program's.
+#[test]
+fn an_entry_on_a_stack_that_is_no_cores_stops() {
+    let entries = [
+        masked(1, PLACES.call, KERNEL_CODE),
+        at(13, PLACES.restore, KERNEL_CODE),
+        at(CALL, 0x40_0000, USER_CODE),
+        at(14, 0x40_0000, USER_CODE),
+        at(32, 0x40_0000, USER_CODE),
+    ];
+    for entry in entries {
+        let mut f = entry;
+        let mut log = String::new();
+        assert_eq!(
+            trap(&mut f, STEP, PLACES, None, &mut log, true),
+            Trapped::Stop
+        );
+        assert_eq!(f, entry);
+        assert!(
+            log.starts_with("columen: STOP an entry on a stack that is no core's: vector "),
+            "{log}"
+        );
+        // The same entry on a core's stack does not stop.
+        assert_ne!(
+            trap(&mut f, STEP, PLACES, Some(3), &mut String::new(), false),
+            Trapped::Stop
+        );
     }
 }

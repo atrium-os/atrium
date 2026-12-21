@@ -12,8 +12,13 @@
 //! kernel, before one instruction of the kernel ran. The kernel
 //! never uses the debug registers and never sets the trap flag, so
 //! a debug exception in kernel mode is that one or a bug: it is
-//! gone on from only when it reports a step and nothing else and
-//! its address is that instruction's.
+//! gone on from only when it reports a step and nothing else, its
+//! address is that instruction's, and the trap flag is clear in the
+//! flags it saved (the processor cleared it on the way in, as the
+//! mask register says; nothing is changed, and the entry goes on).
+//! Measured on a Zen 5 processor: with the flag in the mask no step
+//! is reported there at all, and with the flag left out of the mask
+//! one is, with the flag still set. That one stops.
 //!
 //! A general protection fault at the one instruction that loads a
 //! thread's floating-point and vector registers, when the processor
@@ -127,18 +132,27 @@ pub const fn name(vector: u64) -> &'static str {
     }
 }
 
-/// Decide an entry. `loud` is for smoke and test images, which say
+/// Decide an entry. `core` is what `columen_hal::paging::core_at`
+/// makes of the address the entry code passed. `loud` is for smoke and test images, which say
 /// when an entry returns; the kernel proper writes nothing on that
 /// path (review finding C-H3-4).
 pub fn trap(
     frame: &mut Frame,
     told: Told,
     places: Places,
+    core: Option<u64>,
     log: &mut impl Write,
     loud: bool,
 ) -> Trapped {
     macro_rules! say {
         ($($arg:tt)*) => { let _ = writeln!(log, $($arg)*); };
+    }
+    // The entry code found the core from the stack it runs on. A
+    // stack that is no core's is no state to go on from, whoever
+    // made the entry.
+    if core.is_none() {
+        stop(frame, told, log, "an entry on a stack that is no core's");
+        return Trapped::Stop;
     }
     if frame.cs == u64::from(USER_CODE) {
         return match frame.vector {
@@ -179,8 +193,12 @@ pub fn trap(
     let step_only = told.debug & debug::STEP != 0
         && told.debug & (debug::BREAKPOINTS | debug::GUARDED | debug::TASK) == 0;
     let at_a_call = frame.rip == places.call || frame.rip == places.call_32;
-    if from_kernel && frame.vector == u64::from(vector::DEBUG) && step_only && at_a_call {
-        frame.rflags &= !flag::TRAP;
+    // The flags of such a step are the kernel's, after the processor
+    // cleared what the mask register names: with the trap flag still
+    // set there, the register is not what the boot wrote, and the
+    // kernel would be stepped through. That stops.
+    let masked = frame.rflags & flag::TRAP == 0;
+    if from_kernel && frame.vector == u64::from(vector::DEBUG) && step_only && at_a_call && masked {
         if loud {
             say!("columen: TEST single step at the first instruction of the call entry: going on");
         }

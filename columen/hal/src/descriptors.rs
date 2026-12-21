@@ -121,6 +121,13 @@ pub struct Frame {
 /// the stack before it pushes, an even number of words leaves the
 /// stack as a call needs it.
 pub const FRAME_WORDS: usize = 22;
+/// The bytes of a [`Frame`].
+pub const FRAME_BYTES: u64 = 176;
+const _: () = assert!(core::mem::size_of::<Frame>() == 176);
+/// Where in a [`Frame`] the code segment is, in bytes: the entry
+/// code looks there for where an entry came from.
+pub const FRAME_CS: u64 = 18 * 8;
+const _: () = assert!(core::mem::offset_of!(Frame, cs) == 144);
 const _: () =
     assert!(core::mem::size_of::<Frame>() == FRAME_WORDS * 8 && FRAME_WORDS.is_multiple_of(2));
 

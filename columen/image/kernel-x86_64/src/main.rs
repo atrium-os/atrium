@@ -301,28 +301,27 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
             entered.halt();
         }
     };
-    match trap(frame, told, places, &mut serial, cfg!(feature = "test")) {
-        Trapped::Return => {
-            // A step at the call entry: a test image counts them.
-            #[cfg(feature = "test")]
-            if frame.vector == u64::from(vector::DEBUG) {
-                // SAFETY: the word is zero until `user::start`
-                // writes the address of the boot core's `Running`
-                // there, which lives on the loader's stack for good,
-                // and `start` leaves for the program at once:
-                // nothing else names it from then on.
-                if let Some(running) = unsafe { entered.kept::<Running>(own) } {
-                    running.program.steps_at_entry = running.program.steps_at_entry.wrapping_add(1);
-                }
-            }
-        }
+    let core = columen_hal::paging::core_at(own, columen_hal::paging::MOST_CORES);
+    match trap(
+        frame,
+        told,
+        places,
+        core,
+        &mut serial,
+        cfg!(feature = "test"),
+    ) {
+        Trapped::Return => {}
         Trapped::Stop => stop(&mut entered, &mut serial),
         Trapped::User(entry) => {
             #[cfg(feature = "test")]
             {
                 let (bases, exchanged) = (entered.bases(), entered.exchanged_base());
-                // SAFETY: as above.
-                if let Some(running) = unsafe { entered.kept::<Running>(own) } {
+                // SAFETY: the word is zero until `user::start`
+                // writes the address of the boot core's `Running`
+                // there, which lives on the loader's stack for good,
+                // and `start` leaves for the program at once:
+                // nothing else names it from then on.
+                if let Some(running) = unsafe { entered.kept::<Running>(own, frame) } {
                     if user::entered(running, frame, entry, told, bases, exchanged) {
                         return;
                     }
@@ -377,9 +376,6 @@ mod user {
     #[derive(Default)]
     pub struct Program {
         step: u8,
-        /// Single steps reported at the first instruction of the
-        /// call entry.
-        pub steps_at_entry: u32,
     }
 
     /// Map the program and leave for it. Returns only if that could
@@ -488,10 +484,8 @@ mod user {
             1 => {
                 // The flags the processor saved have the trap flag;
                 // the kernel ran without it.
-                let good = entry == Entry::Call
-                    && rbx == ANSWER
-                    && registers.flags & flag::TRAP != 0
-                    && running.program.steps_at_entry <= 1;
+                let good =
+                    entry == Entry::Call && rbx == ANSWER && registers.flags & flag::TRAP != 0;
                 ("call-with-trap-flag", good)
             }
             2 => {
@@ -561,8 +555,7 @@ mod user {
         if !good {
             let _ = writeln!(
                 serial,
-                "columen: TEST step {step}: {entry:x?}, fs {fs:#x} gs {gs:#x}, steps at the entry {}",
-                running.program.steps_at_entry
+                "columen: TEST step {step}: {entry:x?}, fs {fs:#x} gs {gs:#x}"
             );
             return false;
         }
@@ -579,17 +572,11 @@ mod user {
         }
     }
 
-    /// The program is through: say how often the processor reported
-    /// a step at the call entry and how deep the call stack was
+    /// The program is through: say how deep the call stack was
     /// used, take the program out of the tables, and idle.
     fn finish(running: &mut Running) -> ! {
         let facts = running.booted.facts;
         let mut memory = running.machine.core.memory();
-        let _ = writeln!(
-            running.serial,
-            "columen: TEST single steps reported at the call entry: {}",
-            running.program.steps_at_entry
-        );
         let words = paging::CALL_PAGES * PAGE / 8;
         let unused = (0..words)
             .take_while(|i| {

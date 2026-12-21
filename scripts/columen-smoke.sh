@@ -129,10 +129,16 @@ for name in call call-with-trap-flag user-single-step int-0x80 privileged-instru
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
 done
 check "no line of the test image says FAILED" 0 "$(has 'FAILED')"
-# The emulator may or may not report the step at the call entry; the
-# kernel must go on either way, and never see more than one.
-check "single steps at the call entry were counted" 1 \
-    "$(has '^columen: TEST single steps reported at the call entry: [01]$')"
+# A processor reports the step of the call made with the trap flag
+# at the first instruction of the kernel's entry, once; this
+# emulator does not report it at all. The kernel goes on either way,
+# and never sees a second.
+steps="$(has '^columen: TEST single step at the first instruction of the call entry: going on$')"
+if [ "$steps" = 0 ] || [ "$steps" = 1 ]; then
+    ok "single steps reported at the call entry: $steps"
+else
+    bad "single steps reported at the call entry: [$steps]"
+fi
 used="$(line '^columen: TEST the call stack was used' | sed -n 's/.* depth of \([0-9][0-9]*\) bytes of 16384$/\1/p')"
 if [ -n "$used" ] && [ "$used" -gt 0 ] && [ "$used" -le 8192 ]; then
     ok "the call stack was used to $used bytes of 16384"

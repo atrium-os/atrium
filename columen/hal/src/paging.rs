@@ -319,6 +319,13 @@ impl Stacks {
         self.call.saturating_sub(8)
     }
 
+    /// Where the words the entry code saves are when the entry came
+    /// from a program: the one frame at the top of the call stack.
+    #[must_use]
+    pub const fn frame(&self) -> u64 {
+        self.enter().saturating_sub(crate::descriptors::FRAME_BYTES)
+    }
+
     /// The address of each mapped page, lowest first.
     pub fn pages(&self) -> impl Iterator<Item = u64> + '_ {
         let below = |top: u64, pages: u64| {
@@ -333,6 +340,27 @@ impl Stacks {
         )
     }
 }
+
+/// Which core's stretch of the kernel's own addresses begins at
+/// `own`, of a machine with `cores` cores. The entry code computes
+/// `own` from the stack it runs on; a stack pointer that is not on a
+/// core's stack gives an address that is no core's, and `None`.
+#[must_use]
+pub const fn core_at(own: u64, cores: u64) -> Option<u64> {
+    if !own.is_multiple_of(OWN_EACH) {
+        return None;
+    }
+    let Some(above) = own.checked_sub(OWN) else {
+        return None;
+    };
+    match above.checked_div(OWN_EACH) {
+        Some(core) if core < cores && core < MOST_CORES => Some(core),
+        _ => None,
+    }
+}
+
+/// How far above the start of a core's stretch its call stack ends.
+pub const CALL_TOP: u64 = PAGE * (CALL_PAGES + 1);
 
 /// How many pages of tables it takes to map the stacks of `cores`
 /// cores and the interrupt table, when nothing of [`OWN`] is mapped
@@ -703,6 +731,41 @@ mod tests {
         assert_eq!(first.call, OWN + 0x5000);
         assert_eq!((first.enter(), first.kept()), (OWN + 0x4ff0, OWN + 0x4ff8));
         assert_eq!(KEPT_ABOVE, 16);
+        assert_eq!(first.frame(), OWN + 0x4ff0 - 176);
+        assert_eq!(CALL_TOP, 0x5000);
+        // Which core a stretch is: only its exact start, only below
+        // the number of cores there are.
+        assert_eq!(core_at(OWN, 1), Some(0));
+        assert_eq!(core_at(OWN + 3 * OWN_EACH, 4), Some(3));
+        assert_eq!(core_at(OWN + 255 * OWN_EACH, 256), Some(255));
+        for (own, cores) in [
+            (OWN, 0),
+            (OWN + OWN_EACH, 1),
+            (OWN + 4 * OWN_EACH, 4),
+            (OWN + 256 * OWN_EACH, 1000),
+            (OWN + 0x1000, 4),
+            (OWN - OWN_EACH, 4),
+            (0, 4),
+            (0x7fff_fffe_0000, 4),
+            (INTERRUPT_TABLE, 4),
+            (!(OWN_EACH - 1), 4),
+        ] {
+            assert_eq!(core_at(own, cores), None, "{own:x} of {cores}");
+        }
+        for core in 0..MOST_CORES {
+            let s = Stacks::of(core).unwrap();
+            // Every stack of a core, at any depth, masks to the
+            // core's own start.
+            let start = OWN + core * OWN_EACH;
+            for top in [s.call].into_iter().chain(s.own) {
+                assert_eq!((top - 8) & !(OWN_EACH - 1), start);
+            }
+            for page in s.pages() {
+                assert_eq!(page & !(OWN_EACH - 1), start);
+            }
+            assert_eq!(core_at(start, MOST_CORES), Some(core));
+            assert_eq!(s.call, start + CALL_TOP);
+        }
         let mut a = Arena::new(64);
         let root = new_root(&mut a).unwrap();
         map_page(&mut a, root, IMAGE, 0x20_0000, Use::Run).unwrap();

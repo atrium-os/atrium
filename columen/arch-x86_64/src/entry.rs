@@ -25,10 +25,10 @@
 
 use crate::{Core, Io};
 use columen_hal::descriptors::{
-    Frame, GDT_WORDS, KERNEL_CODE, KERNEL_DATA, TASK, USER_CODE, USER_DATA, VECTORS,
-    WITH_ERROR_CODE,
+    Frame, FRAME_BYTES, FRAME_CS, FRAME_WORDS, GDT_WORDS, KERNEL_CODE, KERNEL_DATA, TASK,
+    USER_CODE, USER_DATA, VECTORS, WITH_ERROR_CODE,
 };
-use columen_hal::paging::{CALL_PAGES, OWN, OWN_EACH, PAGE};
+use columen_hal::paging::{core_at, Stacks, CALL_TOP, KEPT_ABOVE, MOST_CORES, OWN_EACH};
 use columen_hal::registers::canonical;
 use columen_hal::syscall::{Entries, CALL, CALL_32, KERNEL_GS_BASE, SCRATCH_AT, STACK_AT};
 use core::arch::{asm, global_asm};
@@ -116,6 +116,24 @@ global_asm!(
     // have had either otherwise).
     "cld",
     "clac",
+    // An entry from a program is handled on the core's call stack,
+    // with what was saved in the one place at its top: the debug
+    // exception and the non-maskable interrupt arrive on stacks of
+    // their own, and are moved. (Every other entry from a program
+    // is there already.) The registers are saved, so any may be
+    // used.
+    "testb $3, {frame_cs}(%rsp)",
+    "jz 2f",
+    "movq %rsp, %rdi",
+    "andq $-{own_each}, %rdi",
+    "addq ${frame_at}, %rdi",
+    "cmpq %rdi, %rsp",
+    "je 2f",
+    "movq %rsp, %rsi",
+    "movl ${frame_words}, %ecx",
+    "rep movsq",
+    "leaq -{frame_bytes}(%rdi), %rsp",
+    "2:",
     "movq %rsp, %rdi",
     // Every stack of a core is in the core's own stretch of
     // addresses: where that begins says which core this is.
@@ -152,6 +170,10 @@ global_asm!(
     call = const CALL,
     call_32 = const CALL_32,
     own_each = const OWN_EACH,
+    frame_cs = const FRAME_CS,
+    frame_at = const CALL_TOP - KEPT_ABOVE - FRAME_BYTES,
+    frame_words = const FRAME_WORDS,
+    frame_bytes = const FRAME_BYTES,
     options(att_syntax)
 );
 
@@ -314,33 +336,35 @@ impl Entered {
 
     /// What the image keeps in the last word of this core's call
     /// stack: the address of a `T`, or nothing yet. `own` is what
-    /// the entry code passed as its second argument.
+    /// the entry code passed as its second argument and `frame` its
+    /// first. Nothing unless the frame is the one at the top of that
+    /// core's call stack, where the entry code puts every entry from
+    /// a program: an entry on another stack, or deeper in this one,
+    /// interrupted the kernel, which may be using the `T`.
     ///
     /// # Safety
     /// The word is zero or the address of a `T` that lives as long
-    /// as the kernel runs, and nothing else names that `T` while
-    /// the entry is handled: whoever wrote the word left the
-    /// kernel's own code for good afterwards, and an entry is never
-    /// handled inside another (an entry made while one is handled
-    /// stops the machine).
+    /// as the kernel runs. Whoever wrote the word left the kernel's
+    /// own code for good afterwards, and uses the `T` only through
+    /// this function.
     #[must_use]
-    pub unsafe fn kept<T>(&mut self, own: u64) -> Option<&mut T> {
-        if !own.is_multiple_of(OWN_EACH) || own < OWN {
+    pub unsafe fn kept<T>(&mut self, own: u64, frame: &Frame) -> Option<&mut T> {
+        let stacks = Stacks::of(core_at(own, MOST_CORES)?)?;
+        if core::ptr::from_ref(frame).addr() as u64 != stacks.frame() {
             return None;
         }
-        let word = own
-            .checked_add(PAGE.checked_mul(CALL_PAGES.checked_add(1)?)?)?
-            .checked_sub(8)?;
         // SAFETY: `own` is the start of a core's stretch of
-        // addresses (the entry code computes it from the stack it
-        // runs on, and the check above holds only for such a
-        // start), so `word` is the last word of that core's call
-        // stack, mapped by the boot and aligned.
-        let address = unsafe { core::ptr::with_exposed_provenance::<u64>(word as usize).read() };
+        // addresses, so the word is the last of that core's call
+        // stack, which the boot mapped; the frame the entry code
+        // passed lies just below it, so the stack is the one this
+        // entry runs on.
+        let address =
+            unsafe { core::ptr::with_exposed_provenance::<u64>(stacks.kept() as usize).read() };
         if address == 0 {
             return None;
         }
-        // SAFETY: by this function's contract.
+        // SAFETY: by this function's contract; the frame's place
+        // says no other entry is being handled on this core.
         unsafe { core::ptr::with_exposed_provenance_mut::<T>(address as usize).as_mut() }
     }
 

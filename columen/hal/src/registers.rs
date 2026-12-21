@@ -466,6 +466,11 @@ mod tests {
         let mut r = some();
         r.flags = u64::MAX;
         assert_eq!(leave(&r).unwrap().rflags, 0x25_4fd7);
+        // The way out from ring 0 takes the I/O privilege level from
+        // the frame: whatever was saved or given, it is 0 there, and
+        // so are virtual 8086 mode and the virtual interrupt pair.
+        r.flags = 3 << 12 | 1 << 17 | 1 << 19 | 1 << 20;
+        assert_eq!(leave(&r).unwrap().rflags, 0x202);
     }
 
     /// The way out refuses what would fault in the kernel, and lets

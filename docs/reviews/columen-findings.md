@@ -2965,3 +2965,32 @@ code segment (the emulated processor and the Ryzen both refuse the instruction
 in 64-bit mode whatever the register holds; only an Intel processor would show
 it). Both are found by the host tests of the values.
 
+Review of (c) (306f09c, 2026-12-22): no High; the entry without GS was found
+better than C-H3-3 (no handler reads GS, and no conditional `SWAPGS` to
+speculate over). Taken in on the same day: the core computed from the stack
+pointer is checked and an entry on a stack that is no core's stops (planted);
+`FMASK` clears the resume flag too; `leave` tested with I/O privilege 3;
+`Entered::kept` refuses any frame but the one at the top of the call stack, and
+entries from a program that arrive on a stack of their own are moved there
+first. `SYSENTER` with a code segment is recorded as **needing an Intel
+processor to show, not as passed**.
+
+- **C-H3c-7 (Medium, the review's, open for H4).** A `&mut` to the boot state
+  for each core cannot carry over to several cores: two cores holding `&mut` to
+  one kernel is undefined behaviour even under the lock. Shared kernel state is
+  to be reached only through the ticket lock's guard, per-core blocks apart. To
+  settle in the H4 note.
+- **C-H3c-8 (Medium, mine, from the run on the real processor, fixed).** With
+  the trap flag left out of `FMASK` on purpose, the Ryzen reported the step at
+  the call entry and the kernel cleared the flag and went on: a wrong mask
+  register passed every line. A step at a call entry now stops when the trap
+  flag is still set in the flags it saved. With the right mask the Ryzen
+  reports no step there at all (C-H3-1's case does not arise on Zen 5; the
+  stack of its own and the rule stay). To run again on that machine.
+
+Planted faults of the follow-up: 11 on the host (one equivalent: the start of
+the own region subtracted without a check gives no core either way; one escaped
+first, the trap flag confused with the interrupt flag, and got its case), all
+others found; in the entry code, the move to the call stack left out (the
+program's single step then finds no context and stops).
+

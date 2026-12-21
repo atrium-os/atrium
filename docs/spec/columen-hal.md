@@ -1235,13 +1235,13 @@ the lower half of the loaded tables, leaves for it through `registers::leave`
 and `Core::leave`, and compares every entry with what had to arrive. Each is a
 `COLUMEN-TEST` line: a call; a call with the trap flag set (C-H3-1: at most one
 step reported at the entry, the call arrives with the flag in the saved flags);
-the program's own single step; `INT 0x80` (general protection, error 0x402); a
+the program's own single step (which arrives on the debug exception's stack and
+is handled on the call stack); `INT 0x80` (general protection, error 0x402); a
 privileged instruction; `SYSENTER`; a call after the program gave GS a base in
 the kernel's half (the base is still loaded at the entry, the kernel's is still
 in the exchange register, the kernel got there: review of (b)); a call with the
 nested-task flag set; a read of the kernel's image; a write to the program's own
-code; a last call. Then it prints how often a step was reported at the entry and
-how deep the boot core's call stack was used.
+code; a last call. Then it prints how deep the boot core's call stack was used.
 
 **The frame check** (`scripts/columen-frames.py`, run by the image script on
 every image): no function takes a page or more of stack, except three that run
@@ -1249,8 +1249,36 @@ only on the loader's stack while the kernel boots (`_start`, `boot`, the two
 readers of the memory map), each with its own limit. Largest today: 1864 bytes.
 
 **What ran.** Smoke under QEMU: 46 of 46; the emulator reports no step at the
-call entry (0), the stack was used to 1056 bytes of 16384. Planted faults: see
+call entry, the stack was used to 1056 bytes of 16384. Planted faults: see
 the register.
+
+**On the Ubuntu machine** (Ryzen 9 9900X; 306f09c under QEMU with KVM and under
+Vaahana with KVM): all twelve lines ok, exit code 33, the stack used to 1056
+bytes. **The processor reports no step at the call entry** when the mask
+register clears the trap flag (0, as the emulator; C-H3-1 asked for this to be
+confirmed when built: on Zen 5 the case does not arise, and the debug
+exception's own stack and the rule stay for a processor where it does). With
+the trap flag left out of the mask on purpose, the processor did report the
+step at the entry, on the debug stack with the program's stack pointer still
+loaded, and the kernel as it then was cleared the flag and went on: the planted
+fault was not caught. Hence the rule as it is now (below).
+
+**After the review of this step and that run** (no High):
+- *A step at a call entry is gone on from only if the trap flag is clear in
+  the flags it saved.* Set there, the mask register is not what the boot wrote
+  and every instruction of the kernel would be stepped: that stops.
+- *Every entry from a program is handled on the core's call stack.* The debug
+  exception and the non-maskable interrupt arrive on stacks of their own; when
+  the saved code segment is a program's, the entry code copies the frame to the
+  top of the call stack and goes on there, so "the frame at the top of the call
+  stack is what runs next" holds for every entry from a program.
+  `Entered::kept` gives the image's context only for a frame at that place, so
+  never to an entry that interrupted the kernel.
+- *The core comes from the stack pointer and is checked*
+  (`paging::core_at`): an entry on a stack that is no core's stops, whoever
+  made it.
+- `FMASK` clears the resume flag as well. `leave` is tested with I/O privilege
+  3 in the saved flags.
 
 **Not built in this step, and owed.** Nothing asks `Machine::refused()` yet: the
 hardware layer's machine enters the image with the root task (step (d)), and
