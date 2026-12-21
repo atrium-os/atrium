@@ -420,9 +420,10 @@ pub static POPUP_GRANTED: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std
 pub static WM_PADS: std::sync::OnceLock<fn() -> Vec<fresco_protocol::WmPad>> = std::sync::OnceLock::new();
 pub static WM_PAD_RELEASE: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
 /// Read-only F6 / slot-cadence snapshot for Game Mode (`OP_WM_GAME_ACTIVITY`).
-/// Take a picture of the next frame (`OP_WM_CAPTURE`; crate::capture in
-/// frescod), waking the render loop with the given call. Unset: none.
-pub static WM_CAPTURE: std::sync::OnceLock<fn(fresco_scene_server::capture::What, &dyn Fn()) -> Result<fresco_scene_server::capture::Picture, fresco_scene_server::capture::Refused>> = std::sync::OnceLock::new();
+/// Take a picture of the next frame with the named windows greyed too
+/// (`OP_WM_CAPTURE`; crate::capture in frescod), waking the render loop
+/// with the given call. Unset: none.
+pub static WM_CAPTURE: std::sync::OnceLock<fn(fresco_scene_server::capture::What, Vec<u32>, &dyn Fn()) -> Result<fresco_scene_server::capture::Picture, fresco_scene_server::capture::Refused>> = std::sync::OnceLock::new();
 pub static WM_GAME_ACTIVITY: std::sync::OnceLock<fn() -> Vec<fresco_protocol::WmWindowActivity>> = std::sync::OnceLock::new();
 /// Record genuine slot/frame commits `(window_id, owner_uid)` (never `OP_WM_SET_RENDERING`).
 pub static NOTE_FRAME_COMMIT: std::sync::OnceLock<fn(u32, u32)> = std::sync::OnceLock::new();
@@ -445,18 +446,18 @@ fn capture_reply(op: u16, payload: &[u8], uid: Option<u32>, redraw: &crate::redr
         (Some(u), Some(f)) if u == f => {}
         _ => return refuse("only Forum takes pictures of the screen".into()),
     }
-    let what = match fresco_protocol::decode::<fresco_protocol::WmCapturePayload>(payload) {
-        Ok(p) => match p.what {
+    let (what, grey) = match fresco_protocol::decode::<fresco_protocol::WmCapturePayload>(payload) {
+        Ok(p) if p.grey.len() <= fresco_protocol::WM_CAPTURE_MAX_GREY => (match p.what {
             WmCaptureWhat::Screen => What::Screen,
             WmCaptureWhat::Surface(id) => What::Surface(id),
             WmCaptureWhat::Rect(r) => What::Rect(r),
-        },
-        Err(_) => return error_reply(op, &DispatchError::BadPayload),
+        }, p.grey),
+        _ => return error_reply(op, &DispatchError::BadPayload),
     };
     let Some(ask) = WM_CAPTURE.get() else {
         return refuse("this frescod takes no pictures".into());
     };
-    let pic = match ask(what, &|| redraw.wake()) {
+    let pic = match ask(what, grey, &|| redraw.wake()) {
         Ok(p) => p,
         Err(e) => return refuse(e.to_string()),
     };

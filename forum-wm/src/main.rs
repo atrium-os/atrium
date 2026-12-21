@@ -58,6 +58,9 @@ const KEY_UP: u16 = 0x52;
 /// Super+A opens or closes the dock's Applications view (forum.md §6.1).
 /// HID 0x04 = 'A'.
 const KEY_A: u16 = 0x04;
+/// Print Screen (HID usage 0x46) and the Alt modifier bits (left, right).
+const KEY_PRINT: u16 = 0x46;
+const MOD_ALT: u8 = 0x04 | 0x40;
 
 struct HudOverlaySlot {
     conn: Connection,
@@ -607,6 +610,8 @@ fn spawn_input_poller(
             // and note whether the surface set changed (a window appeared or
             // disappeared — the WM must re-place the survivors).
             let mut clicked: Option<u32> = None;
+            let mut pressed_in: Option<u32> = None;
+            let mut print: Option<u8> = None;
             let mut pointer_motion: Option<(u32, f32, f32)> = None;
             let mut surfaces_changed = false;
             let mut created: Option<u32> = None;
@@ -629,8 +634,20 @@ fn spawn_input_poller(
                 loop {
                     match g.1.conn.poll_event() {
                         Ok(Some(Event::PointerButton {
-                            window_id, pressed: true, button: 1, ..
-                        })) if window_id != 0 => clicked = Some(window_id),
+                            window_id, pressed: true, button: 1, activation, ..
+                        })) if window_id != 0 => {
+                            clicked = Some(window_id);
+                            // A real press opens the app again for its
+                            // screenshot asks (screenshot.md §3.2).
+                            if forum_wm::capture::real(&activation) {
+                                pressed_in = Some(window_id);
+                            }
+                        }
+                        // Print Screen (screenshot.md §3.2), from a real
+                        // device only: the screen at once; with Alt the
+                        // focused window at once; with Shift the overlay.
+                        Ok(Some(Event::Key { hid_usage: KEY_PRINT, pressed: true, repeat: false, modifiers, activation, .. }))
+                            if forum_wm::capture::real(&activation) => print = Some(modifiers),
                         Ok(Some(Event::PointerMotion { window_id, x, y })) => {
                             pointer_motion = Some((window_id, x, y));
                         }
@@ -904,6 +921,19 @@ fn spawn_input_poller(
                     Ok(None) => {}
                     Err(e) => eprintln!("forum-wm: activate error: {e}"),
                 }
+            }
+
+            if let Some(w) = pressed_in {
+                let mut g = core.lock().unwrap();
+                let uid = g.1.enumerate().ok().and_then(|all| all.iter().find(|s| s.surface_id == w).map(|s| s.owner_uid));
+                drop(g);
+                if let Some(uid) = uid.filter(|&u| u != 0) {
+                    CAPTURE_ASKS.lock().unwrap_or_else(|p| p.into_inner()).opened(uid);
+                }
+            }
+            if let Some(mods) = print {
+                let focused = core.lock().unwrap().0.focus_intent;
+                std::thread::spawn(move || print_screen(mods, focused));
             }
 
             if let Some(w) = clicked {
@@ -1228,10 +1258,10 @@ fn spawn_capture_server() {
     eprintln!("forum-wm: serving capture requests on {}", path.display());
     let registry_path = std::env::var("FORUM_CAPTURE_APP_REGISTRY")
         .unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
-    let asks = Arc::new(Mutex::new(forum_wm::capture::Asks::default()));
+    let asks = CAPTURE_ASKS.clone();
     let slots = forum_wm::peers::Slots::default();
     std::thread::spawn(move || {
-        let mut registry = forum_wm::peers::RegistryCache::new(registry_path);
+        let mut registry = forum_wm::peers::RegistryCache::new(registry_path.clone());
         for stream in listener.incoming() {
             let Ok(mut s) = stream else { continue };
             // Admission here, before any thread: the caller must be a
@@ -1259,19 +1289,44 @@ fn spawn_capture_server() {
                 refused(&mut s, "too many screenshot requests are open");
                 continue;
             };
-            let asks = asks.clone();
+            let (asks, registry_path) = (asks.clone(), registry_path.clone());
             std::thread::spawn(move || {
                 let _slot = slot;
-                serve_capture(s, &caller, &asks);
+                serve_capture(s, &caller, &asks, &registry_path);
             });
         }
     });
 }
 
+/// The asks apps have open, per instance (screenshot.md §3.2).
+static CAPTURE_ASKS: std::sync::LazyLock<Arc<Mutex<forum_wm::capture::Asks>>> =
+    std::sync::LazyLock::new(|| Arc::new(Mutex::new(forum_wm::capture::Asks::default())));
+
+/// Print Screen with `mods` held: the person's own picture, for Screenshot.
+fn print_screen(mods: u8, focused: Option<u32>) {
+    use forum_wm::take::{self, Choice, Ended, For};
+    let ended = if mods & MOD_SHIFT != 0 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(forum_ctl::CAPTURE_ASK_SECS);
+        take::ask(For::Screenshot, forum_ctl::CaptureMode::Area, deadline, &|| true, &|| true)
+    } else if mods & MOD_ALT != 0 {
+        match focused {
+            Some(w) => take::at_once(Choice::Window(w)),
+            None => take::at_once(Choice::Screen),
+        }
+    } else {
+        take::at_once(Choice::Screen)
+    };
+    match ended {
+        Ended::Taken { width, height } => eprintln!("forum-wm: Print Screen: {width} x {height}"),
+        Ended::Cancelled | Ended::Withdrawn => {}
+        Ended::Failed(why) => eprintln!("forum-wm: Print Screen: {why}"),
+    }
+}
+
 /// The most capture asks served at once (each is one admitted instance).
 const CAPTURE_MAX_SERVED: usize = 32;
 
-fn serve_capture(mut s: std::os::unix::net::UnixStream, caller: &forum_wm::capture::Caller, asks: &Mutex<forum_wm::capture::Asks>) {
+fn serve_capture(mut s: std::os::unix::net::UnixStream, caller: &forum_wm::capture::Caller, asks: &Mutex<forum_wm::capture::Asks>, registry_path: &str) {
     use forum_ctl::{FromCapture, ToCapture};
     let answer = |s: &mut std::os::unix::net::UnixStream, m: &FromCapture| {
         if let Ok(b) = forum_ctl::encode(m) {
@@ -1289,11 +1344,37 @@ fn serve_capture(mut s: std::os::unix::net::UnixStream, caller: &forum_wm::captu
         return;
     };
     eprintln!("forum-wm: capture: {} (uid {}, persona {}) asks ({mode:?})", caller.app_id, caller.uid, caller.persona.as_deref().unwrap_or("none"));
-    // The overlay and frescod's capture op are the next steps
-    // (screenshot.md §7, S1 and S2); until they land the ask is answered
-    // here and counts neither as a Take nor as a Cancel.
-    asks.lock().unwrap_or_else(|p| p.into_inner()).withdraw(caller.uid);
-    answer(&mut s, &FromCapture::Denied { message: "screenshots for apps aren't available yet".into() });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(forum_ctl::CAPTURE_ASK_SECS);
+    let same = || {
+        let Ok(r) = portcullis_peer::AppRegistry::load(registry_path) else { return false };
+        r.resolve(caller.uid).map(|(_, a)| a) == Some(caller.app_id.as_str())
+            && r.persona(caller.uid).flatten() == caller.persona.as_deref()
+    };
+    let ended = forum_wm::take::ask(forum_wm::take::For::App(caller.clone()), mode, deadline, &|| forum_wm::take::still_open(&s), &same);
+    use forum_wm::capture::Outcome;
+    use forum_wm::take::Ended;
+    let mut asks = asks.lock().unwrap_or_else(|p| p.into_inner());
+    let reply = match ended {
+        Ended::Taken { width, height } => {
+            asks.end(caller.uid, Outcome::Taken);
+            FromCapture::Taken { width, height }
+        }
+        Ended::Cancelled => {
+            asks.end(caller.uid, Outcome::Cancelled);
+            FromCapture::Cancelled
+        }
+        Ended::Withdrawn => {
+            asks.withdraw(caller.uid);
+            FromCapture::Denied { message: "the screenshot wasn't taken".into() }
+        }
+        Ended::Failed(why) => {
+            eprintln!("forum-wm: capture: for {}: {why}", caller.app_id);
+            asks.withdraw(caller.uid);
+            FromCapture::Denied { message: "the screenshot couldn't be taken".into() }
+        }
+    };
+    drop(asks);
+    answer(&mut s, &reply);
 }
 
 fn spawn_status_server() {

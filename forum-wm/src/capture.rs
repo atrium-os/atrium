@@ -6,6 +6,7 @@
 //! the person opens it again, so an app can't wear the person down.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// Cancels in a row after which an app's asks stop showing.
 pub const QUIET_AFTER: u32 = 2;
@@ -120,6 +121,154 @@ impl Asks {
     }
 }
 
+/// The overlay's surface (0: none up), so the layout puts it over the
+/// whole screen, above everything frescod lets a layout put above.
+static OVERLAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The overlay's layer: above dialogs (0) and every other role.
+pub const OVERLAY_LAYER: i32 = -2;
+
+/// The overlay is surface `id` now (0: it went).
+pub fn set_overlay(id: u32) {
+    OVERLAY.store(id, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether surface `id` is the overlay.
+pub fn is_overlay(id: u32) -> bool {
+    id != 0 && OVERLAY.load(std::sync::atomic::Ordering::SeqCst) == id
+}
+
+/// How long after the overlay shows before a press on Take counts.
+pub const ARM_AFTER: Duration = Duration::from_millis(500);
+
+/// The press on Take is the person's consent, so it must be one the person
+/// meant (screenshot.md §3.2): from a real device (frescod minted it an
+/// activation token; injected input gets none), at least [`ARM_AFTER`]
+/// after the overlay showed, and after the pointer moved onto Take since
+/// then. A pointer that was already over Take when it showed must leave
+/// and come back, so a click aimed at what was under it can't land on Take.
+#[derive(Debug, Clone)]
+pub struct Guard {
+    shown: Instant,
+    /// Where the pointer was at the last motion seen: over Take or not.
+    over: Option<bool>,
+    /// The pointer entered Take after the overlay showed.
+    entered: bool,
+}
+
+impl Guard {
+    pub fn new(shown: Instant) -> Guard {
+        Guard { shown, over: None, entered: false }
+    }
+
+    /// The pointer moved; `over_take` says whether it is on Take now.
+    pub fn motion(&mut self, over_take: bool) {
+        if over_take && self.over == Some(false) {
+            self.entered = true;
+        }
+        if !over_take {
+            self.entered = false;
+        }
+        self.over = Some(over_take);
+    }
+
+    /// Whether a press on Take at `now` takes the picture.
+    pub fn press(&self, now: Instant, over_take: bool, real: bool) -> bool {
+        real && over_take && self.entered && self.over == Some(true) && now.duration_since(self.shown) >= ARM_AFTER
+    }
+}
+
+/// Whether input carrying `activation` came from a real device.
+pub fn real(activation: &[u8; 16]) -> bool {
+    activation.iter().any(|&b| b != 0)
+}
+
+/// A rect, `[x, y, w, h]` in screen pixels.
+pub type Rect = [i32; 4];
+
+/// What the person can press on the overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    Window,
+    Screen,
+    Cancel,
+    Take,
+}
+
+/// Where the overlay's parts go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    /// The panel holding the words and the buttons.
+    pub panel: Rect,
+    /// Where the words go, inside the panel.
+    pub label: Rect,
+    pub buttons: Vec<(Button, Rect)>,
+}
+
+const BUTTON_W: i32 = 96;
+const BUTTON_H: i32 = 32;
+const GAP: i32 = 8;
+const PANEL_H: i32 = 48;
+const LABEL_W: i32 = 360;
+
+/// The overlay over `screen` (w, h) with `region` outlined: a panel just
+/// below the region, or inside its bottom edge when there's no room, kept
+/// on the screen. `window` offers the app's window as a choice.
+pub fn layout(screen: (i32, i32), region: Rect, window: bool) -> Layout {
+    let kinds: Vec<Button> = [Button::Window, Button::Screen, Button::Cancel, Button::Take]
+        .into_iter()
+        .filter(|b| window || *b != Button::Window)
+        .collect();
+    let n = kinds.len() as i32;
+    let w = LABEL_W + n * (BUTTON_W + GAP) + GAP;
+    let below = region[1].saturating_add(region[3]).saturating_add(GAP);
+    let y = if below + PANEL_H <= screen.1 { below } else { (region[1] + region[3] - PANEL_H - GAP).max(0) };
+    let x = (region[0] + region[2] / 2 - w / 2).clamp(0, (screen.0 - w).max(0));
+    let y = y.clamp(0, (screen.1 - PANEL_H).max(0));
+    let by = y + (PANEL_H - BUTTON_H) / 2;
+    let buttons = kinds
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| (b, [x + GAP + LABEL_W + i as i32 * (BUTTON_W + GAP), by, BUTTON_W, BUTTON_H]))
+        .collect();
+    Layout { panel: [x, y, w, PANEL_H], label: [x + GAP * 2, y, LABEL_W - GAP * 2, PANEL_H], buttons }
+}
+
+impl Layout {
+    /// The button at screen point (x, y).
+    pub fn hit(&self, x: i32, y: i32) -> Option<Button> {
+        self.buttons
+            .iter()
+            .find(|(_, r)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3])
+            .map(|(b, _)| *b)
+    }
+}
+
+/// The overlay's words: who the picture is for, and its size.
+pub fn label(caller: Option<&Caller>, size: (i32, i32)) -> String {
+    let who = match caller {
+        None => "Screenshot".to_string(),
+        Some(c) => {
+            let name = c.app_id.rsplit('.').next().unwrap_or(&c.app_id);
+            let mut name: Vec<char> = name.chars().filter(|ch| !is_bidi_control(*ch)).collect();
+            if let Some(f) = name.first_mut() {
+                *f = f.to_ascii_uppercase();
+            }
+            let name: String = name.into_iter().collect();
+            match &c.persona {
+                Some(p) => format!("{name} ({p})"),
+                None => name,
+            }
+        }
+    };
+    format!("Take for {who} \u{b7} {} \u{d7} {}", size.0, size.1)
+}
+
+/// App ids and persona names are validated tokens; this keeps a bidi
+/// control out of the overlay's words all the same.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,4 +355,42 @@ mod tests {
             assert!(!r.words().contains("org."), "{}", r.words());
         }
     }
+
+    #[test]
+    fn take_counts_only_after_the_pointer_moves_onto_it_late_enough() {
+        let t0 = Instant::now();
+        let late = t0 + ARM_AFTER;
+        // Already over Take when shown: a click there does nothing.
+        let mut g = Guard::new(t0);
+        g.motion(true);
+        assert!(!g.press(late, true, true), "it was under the pointer already");
+        g.motion(false);
+        g.motion(true);
+        assert!(g.press(late, true, true), "left and came back");
+        assert!(!g.press(t0 + Duration::from_millis(499), true, true), "too soon");
+        assert!(!g.press(late, true, false), "injected input");
+        assert!(!g.press(late, false, true), "not on Take");
+        g.motion(false);
+        assert!(!g.press(late, true, true), "it moved off again");
+        // No motion seen at all.
+        assert!(!Guard::new(t0).press(late, true, true));
+        assert!(real(&[1; 16]) && !real(&[0; 16]));
+    }
+
+    #[test]
+    fn the_overlay_stays_on_screen_and_names_who_it_is_for() {
+        let l = layout((1280, 800), [100, 100, 400, 300], true);
+        assert_eq!(l.buttons.len(), 4);
+        assert_eq!(l.panel[1], 408, "just below the region");
+        let l = layout((1280, 800), [0, 0, 1280, 800], false);
+        assert_eq!(l.buttons.iter().map(|b| b.0).collect::<Vec<_>>(), [Button::Screen, Button::Cancel, Button::Take]);
+        assert!(l.panel[1] + l.panel[3] <= 800 && l.panel[0] >= 0 && l.panel[0] + l.panel[2] <= 1280);
+        let take = l.buttons.iter().find(|b| b.0 == Button::Take).unwrap().1;
+        assert_eq!(l.hit(take[0] + 1, take[1] + 1), Some(Button::Take));
+        assert_eq!(l.hit(-5, -5), None);
+        let c = Caller { uid: 1, app_id: "org.example.mail".into(), persona: Some("Work".into()) };
+        assert_eq!(label(Some(&c), (640, 480)), "Take for Mail (Work) \u{b7} 640 \u{d7} 480");
+        assert_eq!(label(None, (1, 2)), "Take for Screenshot \u{b7} 1 \u{d7} 2");
+    }
+
 }

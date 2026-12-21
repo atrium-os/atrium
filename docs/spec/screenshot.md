@@ -266,3 +266,43 @@ High), all taken in:
 | L3 a whole-frame copy per picture | `Backend::read_region` reads only the rect on the compute renderer (Vulkan still reads the frame, then cuts it) |
 | L4 pop-ups past the window's edge | a window's picture is its own rect; what reaches past it is cut there (stated on `cover_alone`) |
 | gate left busy by a panic | a drop guard ends the picture however `ask` returns |
+
+**S2 (2026-12-21).** The hand-off and the overlay:
+
+- portcullisd `DeliverPicture { instance, width, height }` (portcullis-ipc),
+  routed by `portcullis_policy::pictures::route`: only the
+  `org.atrium.forum-wm` session component may send it (an app installed
+  under that id is not it). The target is an app instance of the same
+  person whose installed manifest asks for `screen-capture`, or with
+  `None`, the person's Screenshot. The registry is read afresh. The memfd
+  must be sealed and exactly `width * height * 4` bytes. It arrives on the
+  app's document channel as `image/x-atrium-bgra; width=W; height=H`, a
+  type `atrium_types` doesn't know, so nothing opens a file "as" it.
+- forum-wm `take`: the overlay is a `Hud` window over the whole screen
+  (`capture::set_overlay`; the layout puts it on top, layer -2), marked
+  capture-excluded and taken down before the picture. frescod now gives
+  `Hud` only to forum-wm (`notify::hud_may`: Forum's uid or the declared
+  session component). Before, every client's `Hud` became a Document,
+  forum-wm's own included.
+- The press on Take (`capture::Guard`) counts only if it is from a real
+  device (it carries an activation token; injected input gets none), at
+  least 500 ms after the overlay showed, and after the pointer moved onto
+  Take since then. A pointer that was already over Take must leave and
+  come back. The words name the app and persona.
+- The picture is taken on a WM connection of its own (S1 L2). For an
+  app, the bar and toasts are greyed (`WmCapturePayload.grey`, at most
+  64). Before it goes anywhere, the asking connection must still be open
+  and a fresh registry read must name the same app and persona (R-L2).
+- Print Screen from a real device takes the screen at once, Alt+Print
+  Screen the focused window, and Shift+Print Screen opens the overlay;
+  all three go to Screenshot. A real press in a window resets its app's
+  pause after two Cancels.
+- Not yet: dragging out an area (the overlay offers Window and Screen;
+  `Area` starts on the window), Escape to cancel, a key in the window
+  resetting the pause, and the bar's flash. Screenshot itself (S3) is
+  what receives `image/x-atrium-bgra`.
+- Tests: portcullis-policy `pictures` (route, type), forum-wm
+  `capture` (guard, layout, words) and `take` (which window, what is
+  greyed), fresco-scene-server `only_forum_opens_hud_windows`. forum-wm,
+  frescod and portcullisd type-check for aarch64-unknown-freebsd.
+  Nothing here has run in a VM yet.

@@ -779,10 +779,17 @@ pub enum WmCaptureWhat {
 }
 
 /// `OP_WM_CAPTURE`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WmCapturePayload {
     pub what: WmCaptureWhat,
+    /// More windows to grey, as for capture-excluded ones (at most
+    /// [`WM_CAPTURE_MAX_GREY`]): Forum names toasts and the bar here when
+    /// the picture is for an app, since they show other apps' content.
+    pub grey: Vec<u32>,
 }
+
+/// The most windows one `OP_WM_CAPTURE` may name to grey.
+pub const WM_CAPTURE_MAX_GREY: usize = 64;
 
 /// Reply to `OP_WM_CAPTURE`. With `ok`, one fd: a sealed memfd of
 /// `height` rows of `width * 4` bytes, BGRA.

@@ -26,6 +26,7 @@ const WAIT: Duration = Duration::from_secs(1);
 
 struct Request {
     what: What,
+    grey: Vec<u32>,
     reply: SyncSender<Result<Picture, Refused>>,
 }
 
@@ -53,8 +54,9 @@ pub fn pending() -> bool {
     PENDING.lock().unwrap_or_else(PoisonError::into_inner).is_some()
 }
 
-/// Take `what` from the next frame. `wake` asks the render loop for one.
-pub fn ask(what: What, wake: &dyn Fn()) -> Result<Picture, Refused> {
+/// Take `what` from the next frame, with the windows `grey` names greyed
+/// as excluded ones are. `wake` asks the render loop for one.
+pub fn ask(what: What, grey: Vec<u32>, wake: &dyn Fn()) -> Result<Picture, Refused> {
     GATE.lock().unwrap_or_else(PoisonError::into_inner).start(Instant::now())?;
     // Ends the picture however this returns, a panic included.
     struct Done;
@@ -66,7 +68,7 @@ pub fn ask(what: What, wake: &dyn Fn()) -> Result<Picture, Refused> {
     }
     let _done = Done;
     let (tx, rx) = sync_channel(1);
-    *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Request { what, reply: tx });
+    *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Request { what, grey, reply: tx });
     wake();
     let answer = rx
         .recv_timeout(WAIT)
@@ -80,11 +82,11 @@ pub fn ask(what: What, wake: &dyn Fn()) -> Result<Picture, Refused> {
 /// composed (`width` x `height`).
 pub fn serve(renderer: &Backend<'_>, comp: &Mutex<Compositor>, width: u32, height: u32) {
     let Some(req) = PENDING.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
-    let _ = req.reply.try_send(take(renderer, comp, width, height, req.what));
+    let _ = req.reply.try_send(take(renderer, comp, width, height, req.what, &req.grey));
 }
 
-fn take(renderer: &Backend<'_>, comp: &Mutex<Compositor>, width: u32, height: u32, what: What) -> Result<Picture, Refused> {
-    let (layers, family) = {
+fn take(renderer: &Backend<'_>, comp: &Mutex<Compositor>, width: u32, height: u32, what: What, grey: &[u32]) -> Result<Picture, Refused> {
+    let (mut layers, family) = {
         let c = comp.lock().unwrap_or_else(PoisonError::into_inner);
         let family = match what {
             What::Surface(id) => Some(capture::family(&c, id)),
@@ -92,6 +94,9 @@ fn take(renderer: &Backend<'_>, comp: &Mutex<Compositor>, width: u32, height: u3
         };
         (capture::layers(&c), family)
     };
+    for l in layers.iter_mut().filter(|l| grey.contains(&l.id)) {
+        l.excluded = true;
+    }
     let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
     let failed = |e: Box<dyn std::error::Error>| Refused::Failed(e.to_string());
     match family {

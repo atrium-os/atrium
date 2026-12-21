@@ -340,6 +340,10 @@ pub struct EnvelopeFrontend {
     /// stacks above apps and their pop-ups, by peer uid; `None`: anyone (a
     /// renderer's frontend, which only forwards). Default: no one.
     chrome_may: Option<Box<dyn Fn(u32) -> bool + Send>>,
+    /// Who may open a `Hud` window (Forum's own overlays: the screenshot
+    /// overlay, Game Mode's pills), by peer uid. Default: no one; anyone
+    /// else's `Hud` is a Document.
+    hud_may: Box<dyn Fn(u32) -> bool + Send>,
 
     /// What `OP_WM_DISPLAY_MODES` reports (frescod sets it from the
     /// connector), and a switch `OP_WM_SET_DISPLAY_MODE` asked for, which
@@ -402,6 +406,7 @@ impl EnvelopeFrontend {
             reserved_top: 0,
             notification_uids: Some(Vec::new()),
             chrome_may: Some(Box::new(|_| false)),
+            hud_may: Box::new(|_| false),
             display_modes: fresco_protocol::WmDisplayModesReply { modes: Vec::new(), current: u32::MAX },
             mode_request: None,
             outputs: fresco_protocol::WmOutputsReply { outputs: Vec::new() },
@@ -494,6 +499,11 @@ impl EnvelopeFrontend {
     /// renderer, where frescod decides).
     pub fn set_chrome_may(&mut self, may: Option<Box<dyn Fn(u32) -> bool + Send>>) {
         self.chrome_may = may;
+    }
+
+    /// Who may open `Hud` windows, by peer uid.
+    pub fn set_hud_may(&mut self, may: Box<dyn Fn(u32) -> bool + Send>) {
+        self.hud_may = may;
     }
 
     pub fn reserved_top(&self) -> u32 {
@@ -1906,8 +1916,8 @@ impl EnvelopeFrontend {
             }
             /* Record the declared role so WM_ENUMERATE reports it and the
              * WM can place/layer by role (forum.md §2.2). `hud` is a
-             * Forum-reserved layer no app may claim (overlay-safety): clamp
-             * it to Document. Notification and chrome are granted per uid
+             * Forum-reserved layer no app may claim (overlay-safety): only
+             * the uids `hud_may` names get it, anyone else's is a Document. Notification and chrome are granted per uid
              * below; the other roles are trusted as declared. */
             let uid = self.client_uids.get(&self.current_client).copied();
             /* The notification layer (tabula.md §5) only for the uids
@@ -1921,7 +1931,9 @@ impl EnvelopeFrontend {
                 None => true,
                 Some(f) => uid.is_some_and(|uid| f(uid)),
             };
+            let may_hud = uid.is_some_and(|uid| (self.hud_may)(uid));
             win.role = match p.hints.role {
+                Some(fresco_protocol::WmRole::Hud) if may_hud => fresco_protocol::WmRole::Hud,
                 Some(fresco_protocol::WmRole::Hud | fresco_protocol::WmRole::Pip) | None => fresco_protocol::WmRole::Document,
                 Some(fresco_protocol::WmRole::Notification) if !may_notify => fresco_protocol::WmRole::Document,
                 // The bar's layer is above every app's pop-up (fresco-popups.md §2).
@@ -2814,6 +2826,30 @@ mod tests {
             "the shell sees the app's surface");
         assert!(!reply.surfaces.iter().any(|s| s.surface_id == 0),
             "window 0 (the screen) is not an app surface");
+    }
+
+    #[test]
+    fn only_forum_opens_hud_windows() {
+        let mut f = fixture();
+        f.register_client_uid(3, 777);
+        f.register_client_uid(4, 888);
+        f.set_hud_may(Box::new(|uid| uid == 777));
+        let hud = |f: &mut EnvelopeFrontend, client: u8| {
+            let p = WindowCreatePayload {
+                width: 100, height: 100, title: "overlay".into(),
+                hints: WindowHints { role: Some(fresco_protocol::WmRole::Hud), ..Default::default() },
+                parent_window_id: 0,
+            };
+            let out = f.dispatch(&msg(control::OP_WINDOW_CREATE, 0, encode(&p).unwrap()), client).expect("create");
+            decode::<fresco_protocol::WindowCreateReply>(&out[0].payload).unwrap().window_id
+        };
+        let (forum, app) = (hud(&mut f, 3), hud(&mut f, 4));
+        f.grant_window_management(9);
+        let out = f.dispatch(&msg(control::OP_WM_ENUMERATE, 0, Vec::new()), 9).expect("enumerate");
+        let reply: WmEnumerateReply = decode(&out[0].payload).unwrap();
+        let role = |id| reply.surfaces.iter().find(|s| s.surface_id == id).map(|s| s.role);
+        assert_eq!(role(forum), Some(fresco_protocol::WmRole::Hud));
+        assert_eq!(role(app), Some(fresco_protocol::WmRole::Document), "an app's hud is a document");
     }
 
     fn make_window(f: &mut EnvelopeFrontend, client: u8, w: u32, h: u32) -> u32 {

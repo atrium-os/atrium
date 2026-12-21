@@ -50,6 +50,16 @@ fn chrome() -> &'static Chrome {
     })
 }
 
+/// Whether peer `uid` may open a `Hud` window: forum-wm only, by Forum's
+/// uid or as the declared `org.atrium.forum-wm` session component.
+pub fn hud_may(uid: u32) -> bool {
+    if crate::activation::forum_uid() == Some(uid) {
+        return true;
+    }
+    let reg = portcullis_peer::AppRegistry::load(&chrome().registry).unwrap_or_default();
+    reg.is_session(uid) && reg.resolve(uid).is_some_and(|(_, id)| id == "org.atrium.forum-wm")
+}
+
 /// Whether peer `uid` may open shell chrome.
 pub fn chrome_may(uid: u32) -> bool {
     let c = chrome();

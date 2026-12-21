@@ -39,6 +39,7 @@ libc = "0.2"
 # and check the owning user's `forum-control` grant.
 portcullis-peer = { path = "../portcullis/portcullis-peer" }
 portcullis-policy = { path = "../portcullis/portcullis-policy" }
+portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
