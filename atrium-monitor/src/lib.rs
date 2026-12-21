@@ -25,7 +25,10 @@ pub struct Reading {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub instance: String,
+    /// The app's own name; when two rows share one, its registry app id
+    /// follows in brackets, since a name is only what a manifest says.
     pub name: String,
+    pub app_id: String,
     /// "Personal" when the app is in no persona.
     pub persona: String,
     /// Out of all cores; `None` until two readings agree on the instance.
@@ -121,6 +124,7 @@ impl Table {
             Row {
                 instance: a.instance.clone(),
                 name: shown_name(&a.name),
+                app_id: shown_name(&a.app_id),
                 persona: a.persona.as_deref().map(shown_name).unwrap_or_else(|| "Personal".into()),
                 cpu: atrium_sysstats::cpu_percent(was, a.cpu_ns, wall, cores),
                 memory: a.memory_bytes,
@@ -128,6 +132,12 @@ impl Table {
                 windowed: a.windowed,
             }
         }).collect();
+        let names: Vec<String> = self.rows.iter().map(|r| r.name.clone()).collect();
+        for row in &mut self.rows {
+            if names.iter().filter(|n| **n == row.name).count() > 1 {
+                row.name = format!("{} ({})", row.name, row.app_id);
+            }
+        }
         self.truncated = r.truncated || r.apps.len() > MAX_ROWS;
         if let Some(s) = &self.selected {
             if !self.rows.iter().any(|row| &row.instance == s) {
@@ -326,6 +336,17 @@ mod tests {
         let left: Vec<AppUsage> = vec![app(&first, "Other", None, None)];
         t.read(Reading { at_ns: 1, apps: left, truncated: false }, 1);
         assert_eq!(t.selected, None, "the instance ended");
+    }
+
+    #[test]
+    fn two_apps_with_one_name_are_told_apart_by_their_ids() {
+        let mut t = Table::default();
+        let mut fake = app("b", "Mail", None, None);
+        fake.app_id = "org.evil.mail".into();
+        t.read(Reading { at_ns: 0, apps: vec![app("a", "Mail", None, None), fake, app("c", "Files", None, None)], truncated: false }, 1);
+        let mut names: Vec<&str> = t.rows.iter().map(|r| r.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Files", "Mail (org.evil.mail)", "Mail (org.example.Mail)"]);
     }
 
     #[test]

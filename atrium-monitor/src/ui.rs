@@ -68,7 +68,7 @@ pub struct Shown {
     pub truncated: bool,
     pub sort: crate::Sort,
     pub selected: Option<String>,
-    /// The Force Quit band's app name, while it asks.
+    /// The Force Quit band's words, while it asks.
     pub asking: Option<String>,
     /// Why there are no rows, when there are none.
     pub note: String,
@@ -225,7 +225,7 @@ impl View for MonitorView {
             let y = HEADER_BAR_H;
             ctx.add(Node::Rect { rect: Rect::new(0.0, y, w, ASK_H), fill: ctx.theme.bg_surface(), radius: 0.0 });
             let bw = 110.0;
-            text(ctx, 8001, &format!("Force Quit {name}? Unsaved changes are lost."), type_size::SM, Weight::Regular, false, space::LG, y + ASK_H / 2.0, w - space::LG * 2.0 - 2.0 * (bw + space::XS), false);
+            text(ctx, 8001, name, type_size::SM, Weight::Regular, false, space::LG, y + ASK_H / 2.0, w - space::LG * 2.0 - 2.0 * (bw + space::XS), false);
             let x = w - space::LG - bw;
             let sc = send.clone();
             Button::ghost("Cancel").at(x, y + 8.0).width(bw).height(24.0).on_click(move || sc(Action::Cancel)).render(ctx);
@@ -366,7 +366,15 @@ pub struct Run {
     cores: u32,
     note: String,
     said: String,
-    asking: Option<String>,
+    /// The instance the Force Quit band asks about, and what it says.
+    asking: Option<Asking>,
+}
+
+#[derive(Debug, Clone)]
+struct Asking {
+    instance: String,
+    name: String,
+    words: String,
 }
 
 impl Run {
@@ -380,7 +388,7 @@ impl Run {
                 self.table.read(r, self.cores);
                 self.note = "No apps are running.".into();
                 // The band names one instance; it goes if that one does.
-                if self.asking.is_some() && self.table.chosen().is_none() {
+                if self.asking.as_ref().is_some_and(|a| !self.table.rows.iter().any(|r| r.instance == a.instance)) {
                     self.asking = None;
                 }
             }
@@ -432,14 +440,19 @@ impl Run {
             }
             Action::AskForce => {
                 if self.view.tab.get() == 0 {
-                    self.asking = self.table.chosen().map(|r| r.name.clone());
+                    self.asking = self.table.chosen().map(|r| Asking {
+                        instance: r.instance.clone(),
+                        name: r.name.clone(),
+                        words: format!("Force Quit {} ({})? Unsaved changes are lost.", r.name, r.persona),
+                    });
                 }
             }
             Action::ForceQuit(activation) => {
-                // Only from the open band, for the instance it named.
-                if self.asking.take().is_some() {
-                    if let Some(r) = self.table.chosen() {
-                        out.push(Effect::Quit { instance: r.instance.clone(), name: r.name.clone(), force: true, activation });
+                // Only from the open band, for the instance it named, while
+                // that instance is still listed.
+                if let Some(a) = self.asking.take() {
+                    if self.table.rows.iter().any(|r| r.instance == a.instance) {
+                        out.push(Effect::Quit { instance: a.instance, name: a.name, force: true, activation });
                     }
                 }
             }
@@ -491,7 +504,7 @@ impl Run {
             truncated: self.table.truncated,
             sort: self.table.sort,
             selected: self.table.selected.clone(),
-            asking: self.asking.clone(),
+            asking: self.asking.as_ref().map(|a| a.words.clone()),
             note: self.note.clone(),
             machine: self.machine.clone(),
             status,

@@ -123,7 +123,7 @@ fn quit_sends_the_press_and_force_quit_asks_first() {
     r.act(Action::ForceQuit([2; 16]));
     assert!(r.effects.is_empty(), "Force Quit never without its band");
     r.key(Key::Delete, true, 0);
-    assert!(r.says("Force Quit Files? Unsaved changes are lost."), "{:?}", r.texts());
+    assert!(r.says("Force Quit Files (Personal)? Unsaved changes are lost."), "{:?}", r.texts());
     r.key(Key::Escape, false, 0);
     assert!(!r.says("Force Quit Files?"));
     assert!(r.effects.is_empty());
@@ -146,11 +146,11 @@ fn the_band_goes_with_its_instance() {
     two_readings(&mut r);
     r.act(Action::Select("a1".into()));
     r.act(Action::AskForce);
-    assert!(r.says("Force Quit Mail?"));
+    assert!(r.says("Force Quit Mail (work)?"), "{:?}", r.texts());
     // Mail ended (or started again, under a new id) before the press.
     r.run.msg(Msg::Apps(Reading { at_ns: 2_000_000_000, apps: vec![app("zz", "Mail", Some(0), None)], truncated: true }));
     r.frame();
-    assert!(!r.says("Force Quit Mail?"));
+    assert!(!r.says("Force Quit Mail"));
     r.act(Action::ForceQuit([3; 16]));
     assert!(r.effects.is_empty(), "the new Mail was never asked about");
     assert!(r.says("more not listed"), "{:?}", r.texts());
@@ -175,4 +175,17 @@ fn refused_and_the_system_tab() {
     assert!(r.says("CPU 37.5% · Memory 2.00 GB of 8.00 GB"), "the status bar: {:?}", r.texts());
     r.act(Action::AskForce);
     assert!(!r.says("Force Quit"), "nothing to force quit on the System tab");
+}
+
+#[test]
+fn force_quit_ends_the_instance_the_band_named_even_if_the_selection_moved() {
+    let mut r = Rig::new();
+    two_readings(&mut r);
+    r.act(Action::Select("a1".into()));
+    r.act(Action::AskForce);
+    // The selection moves without going through an action that closes the
+    // band (a refresh re-sorts the rows under it).
+    r.run.table.selected = Some("b2".into());
+    r.act(Action::ForceQuit([4; 16]));
+    assert_eq!(r.effects, vec![Effect::Quit { instance: "a1".into(), name: "Mail".into(), force: true, activation: [4; 16] }]);
 }

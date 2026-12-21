@@ -216,11 +216,14 @@ screenshot of §6 is owed.
   "—" and sorts last both ways. Pressing a heading sorts by it, and a
   second press reverses. The selection follows its instance id through
   sorting and goes when the instance does. Names from manifests lose
-  control and bidi characters and are cut at 64 bytes.
+  control and bidi characters and are cut at 64 bytes. Two rows with one
+  name show their registry app ids in brackets, because a name is only
+  what a manifest says.
 - Quit: the Quit button, Delete, or the palette. It sends `QuitApp` with
   that press's or key's activation token. Force Quit (button,
-  Shift+Delete) opens a band: "Force Quit NAME? Unsaved changes are
-  lost." Only the band's own Force Quit button or Enter, each with its own
+  Shift+Delete) opens a band: "Force Quit NAME (PERSONA)? Unsaved changes
+  are lost." The band keeps the instance id it asked about and quits that
+  id, never whatever is selected at the time. Only the band's own Force Quit button or Enter, each with its own
   press, sends `force: true`. The band closes when its instance goes, so a
   restarted app under a new id is never force quit by an old question.
   The window has no accent CTA. The core bars use `accent_mark`.
@@ -230,7 +233,17 @@ screenshot of §6 is owed.
   quit. On the right: the app count, plus "more not listed" when
   truncated.
 
-Tests: 6 model tests (lib) and 4 window tests (tests/window.rs). Positive
+Tests: 7 model tests (lib) and 5 window tests (tests/window.rs). Positive
 controls: letting Force Quit through without the band fails
 `quit_sends_the_press_and_force_quit_asks_first`, and keeping a selection
 whose instance ended fails `the_selection_follows_its_instance_and_goes_with_it`.
+
+### 10.1 Review of M3 taken in
+
+Review: docs/reviews/2026-12-21-system-monitor-m3-review.md. No High and
+no Medium.
+
+| Finding | Change |
+|---|---|
+| L1 the band quits `chosen()` | the band holds its instance id and quits that id (tested) |
+| L2 a name can claim another app's words | the band names the persona; rows that share a name show their app ids |
