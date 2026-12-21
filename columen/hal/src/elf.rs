@@ -64,22 +64,46 @@ pub struct Image {
     segments: [Option<Segment>; MAX_SEGMENTS],
 }
 
-fn bytes<const N: usize>(file: &[u8], at: usize) -> Result<[u8; N], Error> {
-    let end = at.checked_add(N).ok_or(Error::Truncated)?;
-    file.get(at..end)
-        .and_then(|b| <[u8; N]>::try_from(b).ok())
-        .ok_or(Error::Truncated)
+/// The bytes of a file, wherever they are: a slice in the loader,
+/// physical memory read word by word in the kernel.
+pub trait File {
+    /// How many bytes it has.
+    fn bytes(&self) -> usize;
+    /// Fill `into` with the bytes from `at` on, or do nothing and
+    /// say so if any of them is beyond the file.
+    fn read(&self, at: usize, into: &mut [u8]) -> Option<()>;
 }
 
-fn u16_at(file: &[u8], at: usize) -> Result<u16, Error> {
+impl File for [u8] {
+    fn bytes(&self) -> usize {
+        self.len()
+    }
+    fn read(&self, at: usize, into: &mut [u8]) -> Option<()> {
+        let end = at.checked_add(into.len())?;
+        into.copy_from_slice(self.get(at..end)?);
+        Some(())
+    }
+}
+
+fn bytes<const N: usize, F: File + ?Sized>(file: &F, at: usize) -> Result<[u8; N], Error> {
+    let mut found = [0u8; N];
+    let end = at.checked_add(N).ok_or(Error::Truncated)?;
+    if end > file.bytes() {
+        return Err(Error::Truncated);
+    }
+    file.read(at, &mut found).ok_or(Error::Truncated)?;
+    Ok(found)
+}
+
+fn u16_at<F: File + ?Sized>(file: &F, at: usize) -> Result<u16, Error> {
     Ok(u16::from_le_bytes(bytes(file, at)?))
 }
 
-fn u32_at(file: &[u8], at: usize) -> Result<u32, Error> {
+fn u32_at<F: File + ?Sized>(file: &F, at: usize) -> Result<u32, Error> {
     Ok(u32::from_le_bytes(bytes(file, at)?))
 }
 
-fn u64_at(file: &[u8], at: usize) -> Result<u64, Error> {
+fn u64_at<F: File + ?Sized>(file: &F, at: usize) -> Result<u64, Error> {
     Ok(u64::from_le_bytes(bytes(file, at)?))
 }
 
@@ -89,13 +113,22 @@ const WRITE: u32 = 2;
 const READ: u32 = 4;
 
 impl Image {
-    /// Read an image.
+    /// Read the kernel's image: every segment in the room for it.
     ///
     /// # Errors
     /// Every [`Error`]; nothing of the image is then to be used.
     pub fn read(file: &[u8]) -> Result<Image, Error> {
+        Image::read_within(file, IMAGE, IMAGE_END)
+    }
+
+    /// Read an image whose every segment must lie from `low` up to
+    /// `high`.
+    ///
+    /// # Errors
+    /// Every [`Error`]; nothing of the image is then to be used.
+    pub fn read_within<F: File + ?Sized>(file: &F, low: u64, high: u64) -> Result<Image, Error> {
         // The magic number, 64-bit, little-endian, version 1.
-        if bytes::<7>(file, 0)? != [0x7f, b'E', b'L', b'F', 2, 1, 1] {
+        if bytes::<7, F>(file, 0)? != [0x7f, b'E', b'L', b'F', 2, 1, 1] {
             return Err(Error::NotOurs);
         }
         // An executable at fixed addresses, for x86-64.
@@ -118,7 +151,7 @@ impl Image {
                 .ok_or(Error::Truncated)?;
             if u32_at(file, at)? != LOAD {
                 // Whatever else is described must still be in the file.
-                bytes::<56>(file, at)?;
+                bytes::<56, F>(file, at)?;
                 continue;
             }
             let flags = u32_at(file, at.saturating_add(4))?;
@@ -142,10 +175,10 @@ impl Image {
             let filled = usize::try_from(filled).map_err(|_| bad)?;
             let file_end = offset.checked_add(filled).ok_or(bad)?;
             if !virt.is_multiple_of(PAGE)
-                || virt < IMAGE
-                || end > IMAGE_END
+                || virt < low
+                || end > high
                 || u64::try_from(filled).map_err(|_| bad)? > in_memory
-                || file_end > file.len()
+                || file_end > file.bytes()
             {
                 return Err(bad);
             }
@@ -362,5 +395,69 @@ mod tests {
             .collect();
         assert_eq!(refused(IMAGE, &many), Error::TooMany);
         assert!(Image::read(&file(IMAGE, &many[..8], 0x4000)).is_ok());
+    }
+
+    /// A file that is not a slice, and bounds that are not the
+    /// kernel's: the same image, and a segment is refused by the
+    /// bounds given and no others.
+    #[test]
+    fn an_image_is_read_from_any_bytes_within_the_bounds_given() {
+        struct Chunks(Vec<u8>, core::cell::Cell<usize>);
+        impl File for Chunks {
+            fn bytes(&self) -> usize {
+                self.0.len()
+            }
+            fn read(&self, at: usize, into: &mut [u8]) -> Option<()> {
+                self.1.set(self.1.get() + 1);
+                let end = at.checked_add(into.len())?;
+                into.copy_from_slice(self.0.get(at..end)?);
+                Some(())
+            }
+        }
+        const LOW: u64 = 0x20_0000;
+        let headers = [
+            (1, 5, 0x1000, LOW, 0x800, 0x800),
+            (1, 6, 0x3000, LOW + 0x2000, 0x10, 0x3000),
+        ];
+        let bytes = file(LOW + 0x40, &headers, 0x4000);
+        let chunks = Chunks(bytes.clone(), core::cell::Cell::new(0));
+        let high = LOW + 0x5000;
+        let image = Image::read_within(&chunks, LOW, high).unwrap();
+        assert!(chunks.1.get() > 0);
+        assert_eq!(Some(image), Image::read_within(&bytes[..], LOW, high).ok());
+        assert_eq!(image.entry, LOW + 0x40);
+        assert_eq!(image.segments().count(), 2);
+        // The kernel's own bounds refuse it, and so do bounds that
+        // begin a page later or end a byte earlier.
+        assert_eq!(Image::read(&bytes), Err(Error::BadSegment(0)));
+        assert_eq!(
+            Image::read_within(&chunks, LOW + 0x1000, high),
+            Err(Error::BadSegment(0))
+        );
+        assert_eq!(
+            Image::read_within(&chunks, LOW, high - 1),
+            Err(Error::BadSegment(1))
+        );
+        // A file that says it is shorter than a header it describes.
+        let short = Chunks(bytes[..0x60].to_vec(), core::cell::Cell::new(0));
+        assert_eq!(Image::read_within(&short, LOW, high), Err(Error::Truncated));
+        // A source that refuses a read inside its length.
+        struct Broken(Vec<u8>);
+        impl File for Broken {
+            fn bytes(&self) -> usize {
+                self.0.len()
+            }
+            fn read(&self, at: usize, into: &mut [u8]) -> Option<()> {
+                if at >= 0x40 {
+                    return None;
+                }
+                into.copy_from_slice(self.0.get(at..at + into.len())?);
+                Some(())
+            }
+        }
+        assert_eq!(
+            Image::read_within(&Broken(bytes), LOW, high),
+            Err(Error::Truncated)
+        );
     }
 }

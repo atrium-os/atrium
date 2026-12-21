@@ -387,6 +387,9 @@ pub struct Kernel<M: Mem> {
     /// had when its last step began, and the most any step has added.
     pub(crate) step_from: u64,
     pub(crate) most: u64,
+    /// Whether the right to build the first cell is still to be
+    /// given out ([`crate::First`]).
+    pub(crate) first: bool,
 }
 
 impl<M: Mem> Kernel<M> {
@@ -633,6 +636,7 @@ impl<M: Mem> Kernel<M> {
                 caller: None,
                 step_from: 0,
                 most: 0,
+                first: true,
             },
             root,
         ))

@@ -27,6 +27,7 @@ mod addr;
 mod check;
 mod cores;
 mod dma;
+mod first;
 mod frames;
 mod grants;
 mod handle;
@@ -44,6 +45,7 @@ pub use check::Keys;
 pub use cores::{
     CoreMemory, Hardware, Named, Ran, RecordView, RunView, Trapped, RECORD_FULL, STEP_MOST,
 };
+pub use first::{First, REGISTER_WORDS};
 pub use handle::{CapWord, DevicePlace, GrantFor, Header, MapRecord, NewHeader, SlotAt};
 pub use kernel::{
     Boot, DeviceMemory, Kernel, MoreMemory, Owned, Progress, SlotLinks, SlotName, Stop,

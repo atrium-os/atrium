@@ -159,16 +159,25 @@ pub const TRAP_PAGE_CALL: u64 = 0;
 /// The bytes of `SYSCALL`.
 pub const CALL_BYTES: [u8; 2] = [0x0f, 0x05];
 
+/// One word of the trap page: the stub in the first, and the fill
+/// in every other.
+#[must_use]
+pub fn trap_page_word(word: u64) -> u64 {
+    let mut bytes = [TRAP_PAGE_FILL; 8];
+    if word == 0 {
+        for (to, from) in bytes.iter_mut().zip(TRAP_PAGE_CODE) {
+            *to = from;
+        }
+    }
+    u64::from_le_bytes(bytes)
+}
+
 /// The trap page, a word for each eight bytes.
 #[must_use]
 pub fn trap_page() -> [u64; 512] {
-    let mut bytes = [TRAP_PAGE_FILL; 8];
-    for (to, from) in bytes.iter_mut().zip(TRAP_PAGE_CODE) {
-        *to = from;
-    }
-    let mut words = [u64::from_le_bytes([TRAP_PAGE_FILL; 8]); 512];
-    if let Some(first) = words.first_mut() {
-        *first = u64::from_le_bytes(bytes);
+    let mut words = [0u64; 512];
+    for (i, word) in (0u64..).zip(words.iter_mut()) {
+        *word = trap_page_word(i);
     }
     words
 }

@@ -74,10 +74,10 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/out.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 485 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 501 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
-    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 485 exist}"
+    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 501 exist}"
 fi
 
 # The safety rules are lints in the workspace manifest. Every crate takes
@@ -163,12 +163,24 @@ found=$(grep -rnE --include='*.rs' "$BANNED" "$KERNEL/src" | grep -vE '^[^:]*:[0
 deps=$(sed -n '/^\[dependencies\]/,/^\[/p' "$KERNEL/Cargo.toml" | grep -cE '^[a-z]' || true)
 with=$(grep -rhE 'cores: *Some\(' "$KERNEL/src" | grep -vcE '^ *//' || true)
 without=$(grep -rhE 'cores: *None' "$KERNEL/src" | grep -vcE '^ *//' || true)
+# Frames are written without a mapping only while the first cell is
+# built: the right to do so is asked for in one file, and nothing on
+# the way of a trap or in an image names it (review of H3 step (d)).
+writers() {
+    grep -rlE --include='*.rs' 'write_frame|first_cell\(' "$@" 2>/dev/null \
+        | grep -vE '/kernel/src/first\.rs$|/target/' || true
+}
+first=$(writers "$KERNEL/src" "$HAL/src" "$ROOT/columen/arch-x86_64/src" "$ROOT/columen/image")
+mkdir -p "$WORK/planted/src" && echo 'fn f(k: K) { k.write_frame(); }' >"$WORK/planted/src/trap.rs"
+planted_writer=$(writers "$WORK/planted" | wc -l | tr -d ' ')
 if [ -z "$found" ] && [ "$deps" = 3 ] && [ "$with" = 1 ] && [ "$without" = 0 ] \
+    && [ -z "$first" ] && [ "$planted_writer" = 1 ] \
     && grep -q '^#!\[no_std\]' "$KERNEL/src/lib.rs"; then
-    ok "columen-kernel: no allocation, no writable statics, no std, no unsafe, three dependencies, never boots without the cores' memory"
+    ok "columen-kernel: no allocation, no writable statics, no std, no unsafe, three dependencies, never boots without the cores' memory, writes frames only where the first cell is built"
 else
     [ -z "$found" ] || echo "$found"
-    bad "columen-kernel breaks a rule (dependencies $deps, boots with cores $with, without $without)"
+    [ -z "$first" ] || echo "writes frames outside kernel/src/first.rs: $first"
+    bad "columen-kernel breaks a rule (dependencies $deps, boots with cores $with, without $without, planted writer found $planted_writer of 1)"
 fi
 
 # Unsafe code is counted against the ledger, crate by crate, and is

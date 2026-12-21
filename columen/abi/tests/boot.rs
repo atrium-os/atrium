@@ -21,7 +21,6 @@ const HEADER: Header = Header {
     free_end: 0x7c,
     time_hz: 3_800_000_123,
     lost: 0x1234_5000,
-    seed: [0x1111, 0x2222_0000_0000_0000, 0x3333, u64::MAX],
 };
 
 const MEMORY: [Memory; 3] = [
@@ -158,6 +157,8 @@ fn what_is_written_is_what_is_read() {
     assert_eq!(words.len(), 16 + 14 + 6 + 6 + 2 + 3 + 6 + 4 + 3);
     assert_eq!(words[0].to_le_bytes(), *b"COLUMEN\0");
     assert_eq!(words[0], MAGIC);
+    // The words of the header nothing uses yet are zero.
+    assert_eq!(words[7..16], [0; 9]);
     // Read with the rest of a frame behind it.
     let mut frame = words.clone();
     frame.resize(512, 0xdead_beef);
@@ -218,11 +219,7 @@ fn every_field_is_carried_apart_from_the_others() {
         free_first = 0x22,
         free_end = 0x7d,
         time_hz = 0,
-        lost = 0,
-        seed = [0x1110, 0x2222_0000_0000_0000, 0x3333, u64::MAX],
-        seed = [0x1111, 0x2222_0000_0000_0001, 0x3333, u64::MAX],
-        seed = [0x1111, 0x2222_0000_0000_0000, 0x3332, u64::MAX],
-        seed = [0x1111, 0x2222_0000_0000_0000, 0x3333, 0]
+        lost = 0
     );
     macro_rules! entry {
         ($list:ident, $table:ident, $($field:ident = $value:expr),+) => {$(
@@ -538,7 +535,7 @@ fn every_table_and_reason_has_its_number() {
     );
     assert_eq!(
         What::ALL.iter().map(|t| t.raw()).collect::<Vec<_>>(),
-        (1..=13).collect::<Vec<u32>>()
+        (1..=14).collect::<Vec<u32>>()
     );
     assert_eq!(HEADER_WORDS, 16);
     assert_eq!(Memory::TABLE, Table::Memory);

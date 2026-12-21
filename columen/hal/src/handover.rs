@@ -19,11 +19,13 @@ use crate::paging::{HUGE, MOST_DIRECT, PAGE};
 pub const MAGIC: u64 = u64::from_le_bytes(*b"COLUMEN1");
 /// The version of the layout. A kernel runs only with a loader of
 /// its own version: the two are built together.
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 /// How many words the hand-over is.
-pub const WORDS: usize = 17;
+pub const WORDS: usize = 19;
 /// How many words one entry of the memory map is.
 pub const ENTRY_WORDS: u64 = 4;
+/// The most bytes the root task's file may have.
+pub const MOST_TASK: u64 = 16 << 20;
 /// The most entries a memory map may have.
 pub const MAX_ENTRIES: u64 = 4096;
 
@@ -61,6 +63,12 @@ pub struct Handover {
     /// Whether the firmware gave the random words. If not they are
     /// zero and the kernel has only the processor's.
     pub seeded: bool,
+    /// Where the file of the root task is, in whole pages of memory
+    /// that the map calls the loader's; 0 with no bytes if the loader
+    /// carries none.
+    pub task: u64,
+    /// How many bytes the file has.
+    pub task_bytes: u64,
 }
 
 impl Handover {
@@ -84,6 +92,8 @@ impl Handover {
             self.task_seed[2],
             self.task_seed[3],
             if self.seeded { 1 } else { 0 },
+            self.task,
+            self.task_bytes,
             // The last word is the first again, the other way round:
             // a hand-over cut short is not one.
             !MAGIC,
@@ -109,7 +119,7 @@ impl Handover {
         if !at.is_multiple_of(8) {
             return Err(Error::NotMemory);
         }
-        if word(0)? != MAGIC || word(1)? != VERSION || word(16)? != !MAGIC {
+        if word(0)? != MAGIC || word(1)? != VERSION || word(18)? != !MAGIC {
             return Err(Error::NotOurs);
         }
         let h = Handover {
@@ -125,6 +135,8 @@ impl Handover {
                 1 => true,
                 _ => return Err(Error::BadField(15)),
             },
+            task: word(16)?,
+            task_bytes: word(17)?,
         };
         if h.direct == 0 || !h.direct.is_multiple_of(HUGE) || h.direct > MOST_DIRECT {
             return Err(Error::BadField(6));
@@ -153,6 +165,16 @@ impl Handover {
         }
         if h.seeded && h.kernel_seed == h.task_seed {
             return Err(Error::BadField(11));
+        }
+        // The root task's file: none at all, or bytes that begin on a
+        // page and lie where the direct map reaches.
+        let no_task = h.task == 0 && h.task_bytes == 0;
+        let a_task = h.task != 0
+            && h.task.is_multiple_of(PAGE)
+            && (1..=MOST_TASK).contains(&h.task_bytes)
+            && within(h.task, h.task_bytes);
+        if !no_task && !a_task {
+            return Err(Error::BadField(16));
         }
         for n in 0..h.entries {
             h.entry(mem, n).ok_or(Error::NotMemory)?;
@@ -281,6 +303,8 @@ mod tests {
             kernel_seed: [1, 2, 3, 4],
             task_seed: [5, 6, 7, 8],
             seeded: true,
+            task: 0x50_0000,
+            task_bytes: 0x1234,
         }
     }
 
@@ -324,7 +348,7 @@ mod tests {
         };
         assert!(refused(&|_| {}).is_ok());
         type Change<'a> = &'a dyn Fn(&mut Handover);
-        let cases: [(Change<'_>, Error); 17] = [
+        let cases: [(Change<'_>, Error); 25] = [
             (&|h| h.direct = 0, Error::BadField(6)),
             (&|h| h.direct = HUGE + PAGE, Error::BadField(6)),
             (&|h| h.direct = MOST_DIRECT + HUGE, Error::BadField(6)),
@@ -341,6 +365,17 @@ mod tests {
             (&|h| h.root_table = 4 * HUGE, Error::BadField(5)),
             (&|h| h.seeded = false, Error::BadField(15)),
             (&|h| h.task_seed = h.kernel_seed, Error::BadField(11)),
+            // The root task's file: an address with no bytes, bytes
+            // with no address, an address inside a page, more bytes
+            // than a file may have, bytes beyond the direct map.
+            (&|h| h.task_bytes = 0, Error::BadField(16)),
+            (&|h| h.task = 0, Error::BadField(16)),
+            (&|h| h.task = 0x50_0008, Error::BadField(16)),
+            (&|h| h.task_bytes = MOST_TASK + 1, Error::BadField(16)),
+            (&|h| h.task_bytes = u64::MAX, Error::BadField(16)),
+            (&|h| h.task = 4 * HUGE - PAGE, Error::BadField(16)),
+            (&|h| h.task = 4 * HUGE, Error::BadField(16)),
+            (&|h| h.task = !(PAGE - 1), Error::BadField(16)),
             // A map that is where the direct map reaches and is not
             // memory.
             (&|h| h.map = BASE + 0x7f0, Error::NotMemory),
@@ -354,6 +389,12 @@ mod tests {
             h.task_seed = [0; 4];
         });
         assert!(unseeded.is_ok_and(|h| !h.seeded));
+        // No file at all, the most bytes, and bytes up to the end of
+        // the direct map.
+        let none = refused(&|h| (h.task, h.task_bytes) = (0, 0));
+        assert!(none.is_ok_and(|h| h.task == 0 && h.task_bytes == 0));
+        assert!(refused(&|h| h.task_bytes = MOST_TASK).is_ok());
+        assert!(refused(&|h| (h.task, h.task_bytes) = (4 * HUGE - PAGE, PAGE)).is_ok());
         // Either half alone is refused as well.
         for kernels in [true, false] {
             let half = refused(&|h| {
@@ -371,7 +412,7 @@ mod tests {
         for (word, error) in [
             (0, Error::NotOurs),
             (1, Error::NotOurs),
-            (16, Error::NotOurs),
+            (18, Error::NotOurs),
             (15, Error::BadField(15)),
         ] {
             let mut mem = ram(&h, &map);
@@ -384,7 +425,7 @@ mod tests {
         assert_eq!(Handover::read(&mem, u64::MAX - 7), Err(Error::NotMemory));
         // Cut short: the last words are not memory.
         let mut short = ram(&h, &map);
-        short.bytes.truncate(16 * 8);
+        short.bytes.truncate(18 * 8);
         assert_eq!(Handover::read(&short, BASE), Err(Error::NotMemory));
     }
 

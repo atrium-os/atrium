@@ -103,6 +103,9 @@ struct Machine {
     supervisor: u64,
     /// Whether the image asks for a page of its own.
     spare: bool,
+    /// What the processor says of its time counter (leaf 0x15), if
+    /// it has that leaf.
+    time_leaf: Option<[u32; 4]>,
     /// Each time the processor was told of its tables: where the
     /// segment table and the interrupt table are, and how many
     /// stores had been made.
@@ -194,7 +197,8 @@ impl Platform for Machine {
     }
     fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
         let mut r = match leaf {
-            0 => [0xd, 0, 0, 0],
+            0 => [if self.time_leaf.is_some() { 0x15 } else { 0xd }, 0, 0, 0],
+            0x15 if self.time_leaf.is_some() => self.time_leaf.unwrap_or([0; 4]),
             1 => [
                 0,
                 0,
@@ -431,6 +435,8 @@ fn machine(map: &[Region], processors: u8) -> Machine {
         kernel_seed: [11, 12, 13, 14],
         task_seed: [21, 22, 23, 24],
         seeded: true,
+        task: 0,
+        task_bytes: 0,
     };
     memory.put_words(HANDOVER, &h.words());
     for (n, r) in map.iter().enumerate() {
@@ -460,6 +466,7 @@ fn machine(map: &[Region], processors: u8) -> Machine {
         xcr0_lost: 0,
         supervisor: 0x1800,
         spare: false,
+        time_leaf: None,
         ways_in: std::collections::BTreeMap::new(),
         way_in_stuck: None,
     }
@@ -1542,5 +1549,707 @@ fn a_way_in_that_does_not_take_its_value_stops_the_boot() {
         );
         assert!(log.contains("STOP the registers of the ways in did not take their values"));
         assert_eq!(m.loaded.len(), 1);
+    }
+}
+
+// ---- the first cell (hardware layer design §5b, H3-6 and H3-7) ----
+
+mod first_cell {
+    use super::*;
+    use columen_abi::boot::{Info, Memory as Block, Object, Processor, Taken, What, Why};
+    use columen_abi::{Error, ObjectType};
+    use columen_core::{Hardware, Header, Mem, Stop};
+    use columen_hal::registers;
+    use columen_kernel::first::{self, Cell, Refused, Step};
+
+    /// Where the test's loader leaves the root task's file: in its
+    /// own memory, above the tables.
+    const FILE: u64 = 0x9_0000;
+    const LOW: u64 = first::IMAGE_LOW;
+    const ENTRY: u64 = LOW + 0x40;
+
+    /// A segment: flags, address, bytes in the file, bytes in memory.
+    type Part = (u32, u64, Vec<u8>, u64);
+
+    fn elf(entry: u64, parts: &[Part]) -> Vec<u8> {
+        let mut f = vec![0u8; 64 + 56 * parts.len()];
+        f[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+        f[16..18].copy_from_slice(&2u16.to_le_bytes());
+        f[18..20].copy_from_slice(&62u16.to_le_bytes());
+        f[24..32].copy_from_slice(&entry.to_le_bytes());
+        f[32..40].copy_from_slice(&64u64.to_le_bytes());
+        f[54..56].copy_from_slice(&56u16.to_le_bytes());
+        f[56..58].copy_from_slice(&(parts.len() as u16).to_le_bytes());
+        for (n, (flags, at, bytes, in_memory)) in parts.iter().enumerate() {
+            let h = 64 + 56 * n;
+            let offset = f.len() as u64;
+            f[h..h + 4].copy_from_slice(&1u32.to_le_bytes());
+            f[h + 4..h + 8].copy_from_slice(&flags.to_le_bytes());
+            f[h + 8..h + 16].copy_from_slice(&offset.to_le_bytes());
+            f[h + 16..h + 24].copy_from_slice(&at.to_le_bytes());
+            f[h + 32..h + 40].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            f[h + 40..h + 48].copy_from_slice(&in_memory.to_le_bytes());
+            f.extend_from_slice(bytes);
+        }
+        f
+    }
+
+    fn pattern(seed: u8, bytes: usize) -> Vec<u8> {
+        (0..bytes)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) | 1)
+            .collect()
+    }
+
+    /// Code of a page and a half, a hole of a page, a third of a page
+    /// to read, and data of a page and five bytes with zeros after it
+    /// up to five pages.
+    fn parts() -> Vec<Part> {
+        vec![
+            (5, LOW, pattern(1, 0x1800), 0x1800),
+            (4, LOW + 0x3000, pattern(2, 0x234), 0x234),
+            (6, LOW + 0x4000, pattern(3, 0x1005), 0x5000),
+        ]
+    }
+
+    /// A machine whose loader carried `file`, booted.
+    fn booted(file: &[u8]) -> (Machine, Booted<Memory>, String) {
+        let (m, b, log) = booted_at(file, FILE, 3);
+        (m, b.unwrap_or_else(|e| panic!("{e:?}\n{log}")), log)
+    }
+
+    /// The same with the file at `at` and this many processors.
+    fn booted_at(
+        file: &[u8],
+        at: u64,
+        processors: u8,
+    ) -> (Machine, Result<Booted<Memory>, Stopped>, String) {
+        let map = usual_map();
+        let mut m = machine(&map, processors);
+        // A 24 MHz crystal and 250/2: the time counter counts three
+        // thousand million times a second.
+        m.time_leaf = Some([2, 250, 24_000_000, 0]);
+        // Free memory is whatever was there before: what the first
+        // cell is made of must not show it.
+        for at in (at..at + 0x8000).step_by(8) {
+            assert_eq!(m.memory.load(at), 0, "the file would lie over the tables");
+        }
+        m.memory.left_from.set(Some(0x10_0000));
+        m.memory.put(at, file);
+        let mut h = Handover::read(
+            &columen_hal::ram::Firmware::new(m.memory.clone(), DIRECT),
+            HANDOVER,
+        )
+        .unwrap();
+        (h.task, h.task_bytes) = (at, file.len() as u64);
+        m.memory.put_words(HANDOVER, &h.words());
+        let (b, log) = run(&mut m);
+        (m, b, log)
+    }
+
+    /// Hardware that only says which top table a core was given.
+    #[derive(Default)]
+    struct Loads {
+        roots: Vec<(u32, Option<u64>)>,
+        registers: Vec<(u32, u64)>,
+    }
+
+    impl Hardware for Loads {
+        fn interrupt(&mut self, _: u64) {}
+        fn forget<M: Mem>(&mut self, _: &M, _: u32, _: Header, _: u64, _: u8) {}
+        fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
+        fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: u64, _: u8) {}
+        fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header) {}
+        fn device_wait(&mut self, _: u64) {}
+        fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>) {
+            self.roots
+                .push((core, root.map(|r| r.body(mem).unwrap().raw())));
+        }
+        fn load_registers<M: Mem>(&mut self, _: &M, core: u32, thread: Header) {
+            self.registers.push((core, thread.at().raw()));
+        }
+        fn unload_registers<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
+    }
+
+    const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+
+    /// Every page a program can reach from the top table at `top`,
+    /// found by reading every entry of every table: address, and what
+    /// a walk as the processor makes it finds there.
+    fn reachable(memory: &Memory, top: u64) -> Vec<(u64, paging::Found)> {
+        let pages = Loader {
+            memory: memory.clone(),
+            next: 0,
+        };
+        let mut found = Vec::new();
+        let mut tables = vec![(top, 0u64, 4u32)];
+        while let Some((table, base, level)) = tables.pop() {
+            // The top table's upper half is the kernel's.
+            let entries = if level == 4 { 256 } else { 512 };
+            for i in 0..entries {
+                let entry = memory.load(table + i * 8);
+                if entry & 1 == 0 {
+                    assert_eq!(entry, 0, "an entry that is not there is zero");
+                    continue;
+                }
+                let at = base + (i << (12 + 9 * (level - 1)));
+                if level == 1 || entry & 1 << 7 != 0 {
+                    let walked = paging::walk(&pages, top, at).unwrap();
+                    assert_eq!(walked.phys, entry & ADDRESS);
+                    found.push((at, walked));
+                } else {
+                    tables.push((entry & ADDRESS, at, level - 1));
+                }
+            }
+        }
+        found.sort_by_key(|(at, _)| *at);
+        found
+    }
+
+    fn bytes_at(memory: &Memory, phys: u64, bytes: usize) -> Vec<u8> {
+        (0..bytes as u64)
+            .map(|i| (memory.load((phys + i) & !7) >> (((phys + i) & 7) * 8)) as u8)
+            .collect()
+    }
+
+    /// What the test expects at an address.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum To {
+        Run,
+        Read,
+        Write,
+    }
+
+    fn built() -> (Machine, Booted<Memory>, Cell, Vec<u8>) {
+        let file = elf(ENTRY, &parts());
+        let (m, mut b, _) = booted(&file);
+        let cell = first::build_from(&mut b, &m).unwrap();
+        (m, b, cell, file)
+    }
+
+    #[test]
+    fn the_first_cell_is_the_image_a_stack_and_four_things_from_the_kernel() {
+        let (m, mut b, cell, _) = built();
+        let mem = b.kernel.mem().clone();
+        // It can run, in a space of its own, from the root CNode.
+        assert_eq!(b.kernel.can_run(cell.thread), Ok(true));
+        assert_eq!(b.kernel.thread_root(cell.thread), Ok(Some(b.root)));
+        let space = b.kernel.thread_space(cell.thread).unwrap().unwrap();
+        assert_eq!(cell.entry, ENTRY);
+        // A core takes it, and is given its top table.
+        let mut hw = Loads::default();
+        assert_eq!(b.kernel.dispatch(0, &mut hw, cell.thread), Ok(true));
+        assert_eq!(hw.registers, [(0, cell.thread.at().raw())]);
+        let [(0, Some(top))] = hw.roots[..] else {
+            panic!("{:?}", hw.roots)
+        };
+
+        // What a program can reach there, page by page.
+        let mut expected: Vec<(u64, To)> = Vec::new();
+        let mut pages = |from: u64, count: u64, to: To| {
+            expected.extend((0..count).map(|i| (from + i * 0x1000, to)));
+        };
+        pages(LOW, 2, To::Run);
+        pages(LOW + 0x3000, 1, To::Read);
+        pages(LOW + 0x4000, 5, To::Write);
+        pages(first::TRAP_PAGE, 1, To::Run);
+        pages(first::SEED, 1, To::Write);
+        pages(first::INFO, 1, To::Read);
+        pages(first::STACK, 16, To::Write);
+        let found = reachable(&m.memory, top);
+        let seen: Vec<(u64, To)> = found
+            .iter()
+            .map(|(at, f)| {
+                assert!(f.user && !f.global, "{at:#x}");
+                assert_eq!(f.bytes, 0x1000);
+                // Never both written and run.
+                let to = match (f.write, f.run) {
+                    (false, true) => To::Run,
+                    (false, false) => To::Read,
+                    (true, false) => To::Write,
+                    (true, true) => panic!("{at:#x} is written and run"),
+                };
+                (*at, to)
+            })
+            .collect();
+        assert_eq!(seen, expected);
+        // No two addresses lead to the same memory.
+        let mut frames: Vec<u64> = found.iter().map(|(_, f)| f.phys).collect();
+        frames.sort_unstable();
+        frames.dedup();
+        assert_eq!(frames.len(), found.len());
+
+        // The kernel's half of the top table is the kernel's as it was
+        // at boot, and nothing in it is for a program.
+        let upper = upper_half(&m.memory);
+        for (i, entry) in (256u64..512).zip(&upper) {
+            assert_eq!(m.memory.load(top + i * 8), *entry, "entry {i}");
+            assert_eq!(entry & 1 << 2, 0, "entry {i} is a program's");
+        }
+        let _ = (mem, space);
+    }
+
+    #[test]
+    fn the_image_is_in_memory_as_its_file_says_and_the_rest_is_zero() {
+        let (m, mut b, cell, _) = built();
+        let mut hw = Loads::default();
+        assert_eq!(b.kernel.dispatch(0, &mut hw, cell.thread), Ok(true));
+        let top = hw.roots[0].1.unwrap();
+        let found = reachable(&m.memory, top);
+        let phys = |at: u64| found.iter().find(|(a, _)| *a == at).unwrap().1.phys;
+        for (_, at, bytes, in_memory) in parts() {
+            let pages = in_memory.div_ceil(0x1000);
+            let mut want = bytes.clone();
+            want.resize((pages * 0x1000) as usize, 0);
+            for page in 0..pages {
+                let from = (page * 0x1000) as usize;
+                assert_eq!(
+                    bytes_at(&m.memory, phys(at + page * 0x1000), 0x1000),
+                    want[from..from + 0x1000],
+                    "{at:#x} page {page}"
+                );
+            }
+        }
+        // The stack is zero, whatever the memory held before.
+        for page in 0..16 {
+            let p = phys(first::STACK + page * 0x1000);
+            assert!((0..512).all(|i| m.memory.load(p + i * 8) == 0));
+        }
+        // The page of trap stubs: the call, the return, and nothing
+        // else that is a call.
+        let stubs = bytes_at(&m.memory, phys(first::TRAP_PAGE), 0x1000);
+        assert_eq!(stubs[..3], [0x0f, 0x05, 0xc3]);
+        assert!(stubs[3..].iter().all(|b| *b == 0xcc));
+        // The random words, and nothing else in their page.
+        let seed = phys(first::SEED);
+        let words: Vec<u64> = (0..512).map(|i| m.memory.load(seed + i * 8)).collect();
+        assert!(words[..4].iter().all(|w| *w != 0));
+        assert!(words[4..].iter().all(|w| *w == 0));
+        // They are nowhere else: not left in what the boot returned.
+        assert_eq!(b.seed, [0; 4]);
+        // The registers it starts with.
+        let area = b.kernel.registers_at(cell.thread).unwrap();
+        let r = registers::read(b.kernel.mem(), area).unwrap();
+        assert_eq!(r.instruction, ENTRY);
+        assert_eq!(r.general[registers::STACK], first::STACK_TOP - 8);
+        assert_eq!(r.general[7], first::INFO);
+        assert_eq!(r.flags, registers::FLAGS_SET);
+        assert_eq!((r.fs_base, r.gs_base), (0, 0));
+        for (n, word) in r.general.iter().enumerate() {
+            if n != registers::STACK && n != 7 {
+                assert_eq!(*word, 0, "register {n}");
+            }
+        }
+        assert_eq!(registers::leave(&r).map(|f| f.rip), Ok(ENTRY));
+    }
+
+    /// The capability in a slot of the root CNode.
+    fn cap(b: &Booted<Memory>, index: u32) -> Option<columen_core::CapWord> {
+        let at = b
+            .kernel
+            .slot(SlotName {
+                cnode: b.root,
+                index,
+            })
+            .ok()?;
+        b.kernel.cap(at).unwrap()
+    }
+
+    #[test]
+    fn the_boot_information_lists_what_is_there_and_nothing_else_is() {
+        let (m, mut b, cell, _) = built();
+        let told = b.told;
+        let mut hw = Loads::default();
+        assert_eq!(b.kernel.dispatch(0, &mut hw, cell.thread), Ok(true));
+        let top = hw.roots[0].1.unwrap();
+        let found = reachable(&m.memory, top);
+        let at = |v: u64| *found.iter().find(|(a, _)| *a == v).unwrap();
+        let (_, info_page) = at(first::INFO);
+        let words: Vec<u64> = (0..512)
+            .map(|i| m.memory.load(info_page.phys + i * 8))
+            .collect();
+        let info = Info::read(&words).unwrap();
+        assert_eq!(info.words() as u64, cell.info_words);
+        assert!(words[info.words()..].iter().all(|w| *w == 0));
+
+        // The tables are the boot's own lists.
+        let memory: Vec<Block> = info.entries().collect();
+        assert_eq!(memory, told.memory[..told.memory_count]);
+        assert_eq!(memory.len(), b.facts.blocks);
+        for (n, block) in memory.iter().enumerate() {
+            assert_eq!(block.slot, BOOT_UNTYPED_INDEX + n as u32);
+            let c = cap(&b, block.slot).unwrap();
+            assert_eq!(c.kind, ObjectType::Untyped);
+            assert_eq!(c.object.body(b.kernel.mem()).unwrap().raw(), block.base);
+            assert_eq!(c.object.bits(b.kernel.mem()).unwrap(), block.bits);
+        }
+        let processors: Vec<Processor> = info.entries().collect();
+        assert_eq!(processors.len(), 3);
+        assert_eq!(
+            processors.iter().map(|p| p.boot).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        let taken: Vec<Taken> = info.entries().collect();
+        assert_eq!(taken, told.taken[..told.taken_count]);
+        assert_eq!(
+            taken.iter().map(|t| t.bytes).sum::<u64>(),
+            b.facts.taken,
+            "what the kernel took is all said, with its reason"
+        );
+        assert!(taken.iter().all(|t| t.why().is_some() && t.bytes != 0));
+        assert!(taken.iter().any(|t| t.why() == Some(Why::Stacks)));
+        for (n, a) in taken.iter().enumerate() {
+            for c in &taken[..n] {
+                assert!(a.base + a.bytes <= c.base || c.base + c.bytes <= a.base);
+            }
+        }
+        let h = info.header();
+        assert_eq!(h.root_slot_bits, ROOT_SLOT_BITS);
+        assert_eq!(h.boot_core, 0);
+        assert_eq!(h.time_hz, 3_000_000_000);
+        assert_eq!(h.lost, b.facts.lost);
+
+        // The root CNode holds the blocks, what the list names, and
+        // nothing else; what the header calls empty is.
+        let objects: Vec<Object> = info.entries().collect();
+        assert_eq!(objects.len(), cell.objects);
+        let mut named: Vec<u32> = memory.iter().map(|m| m.slot).collect();
+        named.extend(objects.iter().map(|o| o.slot));
+        named.sort_unstable();
+        let mut unique = named.clone();
+        unique.dedup();
+        assert_eq!(unique, named, "a slot is named once");
+        let held: Vec<u32> = (0..1u32 << ROOT_SLOT_BITS)
+            .filter(|i| cap(&b, *i).is_some())
+            .collect();
+        assert_eq!(held, named);
+        assert!(h.free_first < h.free_end);
+        assert_eq!(
+            h.free_first,
+            objects
+                .iter()
+                .map(|o| o.slot)
+                .filter(|s| *s < h.free_end)
+                .max()
+                .unwrap()
+                + 1
+        );
+        assert_eq!(h.free_end, told.free_slots.1);
+        for slot in h.free_first..h.free_end {
+            assert!(!named.contains(&slot));
+        }
+
+        // Each is what the list says it is, where it says it is.
+        let mem = b.kernel.mem();
+        let mut count = std::collections::BTreeMap::new();
+        for o in &objects {
+            let what = o.what().unwrap();
+            *count.entry(what.raw()).or_insert(0) += 1;
+            let c = cap(&b, o.slot).unwrap();
+            let kind = match what {
+                What::Root => ObjectType::CNode,
+                What::Thread => ObjectType::Thread,
+                What::Space => ObjectType::AddressSpace,
+                What::Sched => ObjectType::SchedContext,
+                What::SchedControl => ObjectType::SchedControl,
+                What::ExecGrant | What::Ticket => ObjectType::ExecGrant,
+                What::IommuControl => ObjectType::IommuControl,
+                What::PageTable => ObjectType::PageTable,
+                What::Image | What::Stack | What::Info | What::TrapPage | What::Seed => {
+                    ObjectType::Frame
+                }
+            };
+            assert_eq!(c.kind, kind, "{o:?}");
+            let slot = b
+                .kernel
+                .slot(SlotName {
+                    cnode: b.root,
+                    index: o.slot,
+                })
+                .unwrap();
+            if kind == ObjectType::Frame {
+                let address = match what {
+                    What::Image => o.value & !0xfff,
+                    _ => o.value,
+                };
+                let (_, f) = at(address);
+                if what == What::Image {
+                    // The low bits say what may be done there.
+                    let access = columen_abi::Access::from_raw((o.value & 0xfff) as u8);
+                    let said = match access.unwrap() {
+                        columen_abi::Access::Read => (false, false),
+                        columen_abi::Access::Write => (true, false),
+                        columen_abi::Access::Exec => (false, true),
+                    };
+                    assert_eq!((f.write, f.run), said, "{o:?}");
+                }
+                assert_eq!(f.phys, c.object.body(mem).unwrap().raw(), "{o:?}");
+                // One capability to each frame, so one mapping: in no
+                // space but this one.
+                assert_eq!(c.object.caps(mem), Ok(1), "{o:?}");
+                let record = slot.mapping(mem).unwrap().unwrap();
+                assert!(!record.dma);
+                let sealed = c.object.is_sealed(mem).unwrap();
+                assert_eq!(sealed, !f.write, "{o:?}: sealed unless it is written");
+                match what {
+                    What::Seed | What::Stack => assert!(f.write && !sealed),
+                    What::Info => assert!(sealed && !f.write && !f.run),
+                    What::TrapPage => assert!(sealed && f.run),
+                    _ => {}
+                }
+            }
+            if what == What::Ticket {
+                // A ticket is for one frame that is run.
+                let frame = objects.iter().find(|f| f.slot == o.value as u32).unwrap();
+                assert!(matches!(frame.what(), Some(What::Image | What::TrapPage)));
+            }
+        }
+        let n = |what: What| count.get(&what.raw()).copied().unwrap_or(0);
+        for once in [
+            What::Root,
+            What::Thread,
+            What::Space,
+            What::Sched,
+            What::SchedControl,
+            What::ExecGrant,
+            What::IommuControl,
+            What::Info,
+            What::TrapPage,
+            What::Seed,
+            What::Stack,
+        ] {
+            assert_eq!(n(once), 1, "{once:?}");
+        }
+        // The code is one frame of two pages, the text one, the data
+        // a frame of four pages and one of one; a ticket for the code
+        // and one for the stubs; six tables.
+        assert_eq!(n(What::Image), 4);
+        assert_eq!(n(What::Ticket), 2);
+        assert_eq!(n(What::PageTable), 6);
+        // The page of trap stubs is registered where it is mapped,
+        // with nowhere for a trap from elsewhere to go on.
+        let space = b.kernel.thread_space(cell.thread).unwrap().unwrap();
+        let page = space.trap_page(mem).unwrap().unwrap();
+        assert_eq!(page.address, first::TRAP_PAGE);
+        assert_eq!(page.dispatch, None);
+        let stubs = objects
+            .iter()
+            .find(|o| o.what() == Some(What::TrapPage))
+            .unwrap();
+        assert_eq!(page.frame, cap(&b, stubs.slot).unwrap().object.at().raw());
+    }
+
+    /// The cell is made from the smallest block that has room, so
+    /// that the large ones stay whole; and from that block alone.
+    #[test]
+    fn the_first_cell_comes_out_of_one_small_block() {
+        let (_, b, cell, _) = built();
+        let blocks = &b.told.memory[..b.told.memory_count];
+        assert!(blocks.len() >= 3);
+        let enough: Vec<_> = blocks.iter().filter(|m| m.bits >= 22).collect();
+        let smallest = enough.iter().map(|m| m.bits).min().unwrap();
+        let chosen = blocks.iter().find(|m| m.slot == cell.from).unwrap();
+        assert_eq!(chosen.bits, smallest);
+        assert!(blocks.iter().any(|m| m.bits > smallest));
+        // Every object of the cell lies in it.
+        let (from, to) = (chosen.base, chosen.base + (1 << chosen.bits));
+        let mem = b.kernel.mem();
+        let mut inside = 0;
+        for index in b.told.free_slots.0..b.told.free_slots.1 {
+            if let Some(c) = cap(&b, index) {
+                if c.kind == ObjectType::ExecGrant {
+                    continue;
+                }
+                let body = c.object.body(mem).unwrap().raw();
+                assert!((from..to).contains(&body), "slot {index}");
+                inside += 1;
+            }
+        }
+        assert!(inside > 10);
+    }
+
+    /// Registers a caller gives are refused where they are given if
+    /// no thread may have them, with nothing written. Written all
+    /// the same (past this function, as only the kernel proper's
+    /// own method allows), the way out refuses them.
+    #[test]
+    fn registers_no_thread_may_have_are_refused_when_given_and_again_on_the_way_out() {
+        let (m, mut b, cell, _) = built();
+        let info = b.told.free_slots;
+        let thread = (info.0..info.1)
+            .find(|i| cap(&b, *i).is_some_and(|c| c.kind == ObjectType::Thread))
+            .unwrap();
+        let thread = SlotName {
+            cnode: b.root,
+            index: thread,
+        };
+        let area = b.kernel.registers_at(cell.thread).unwrap();
+        let good = registers::read(b.kernel.mem(), area).unwrap();
+        // The thread may run: its registers are not to be written.
+        assert_eq!(
+            first::write_registers(&mut b.kernel, thread, &good),
+            Err(Stop::Refused(Error::NotReady))
+        );
+        b.kernel.suspend(thread).unwrap();
+        let mut flags = good;
+        flags.flags = u64::MAX;
+        assert_eq!(
+            first::write_registers(&mut b.kernel, thread, &flags),
+            Ok(Ok(()))
+        );
+        let kept = registers::read(b.kernel.mem(), area).unwrap();
+        assert_eq!(kept.flags, registers::FLAGS_KEPT | registers::FLAGS_SET);
+        let before = m.memory.words.borrow().clone();
+        for (change, refused) in [
+            (
+                (|r: &mut registers::Registers| r.instruction = 1 << 47) as fn(&mut _),
+                registers::Refused::Instruction(1 << 47),
+            ),
+            (
+                |r| r.instruction = 0xffff_8000_0000_0000,
+                registers::Refused::Instruction(0xffff_8000_0000_0000),
+            ),
+            (
+                |r| r.general[registers::STACK] = u64::MAX,
+                registers::Refused::Stack(u64::MAX),
+            ),
+            (|r| r.fs_base = 1 << 47, registers::Refused::FsBase(1 << 47)),
+            (|r| r.gs_base = 1 << 63, registers::Refused::GsBase(1 << 63)),
+        ] {
+            let mut bad = good;
+            change(&mut bad);
+            assert_eq!(
+                first::write_registers(&mut b.kernel, thread, &bad),
+                Ok(Err(refused))
+            );
+            assert_eq!(m.memory.words.borrow().clone(), before, "{refused:x?}");
+            // Past the check, the words are kept as given, and the
+            // way out is where they are refused.
+            b.kernel
+                .write_registers(thread, &registers::words(&bad))
+                .unwrap();
+            let read = registers::read(b.kernel.mem(), area).unwrap();
+            assert_eq!(read, bad);
+            // But for the stack pointer: a program can load any
+            // value there itself and trap, so the way out takes what
+            // it finds, and the program faults on its own stack.
+            assert_eq!(
+                registers::leave(&read).is_err(),
+                !matches!(refused, registers::Refused::Stack(_)),
+                "{refused:x?}"
+            );
+            first::write_registers(&mut b.kernel, thread, &kept)
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    /// The file is read where the loader left it and is still there
+    /// afterwards, also where a loader left it in memory the map
+    /// calls free: no block holds it, and nothing was made over it.
+    #[test]
+    fn the_file_is_in_no_block_wherever_the_loader_left_it() {
+        let file = elf(ENTRY, &parts());
+        for at in [FILE, 0x30_0000, 0x1000_0000] {
+            let (m, b, log) = booted_at(&file, at, 3);
+            let mut b = b.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+            assert_eq!(b.told.task, Some((at, file.len() as u64)));
+            let end = (at + file.len() as u64).next_multiple_of(0x1000);
+            for block in &b.told.memory[..b.told.memory_count] {
+                let block_end = block.base + (1 << block.bits);
+                assert!(block_end <= at || end <= block.base, "{block:x?}");
+            }
+            first::build_from(&mut b, &m).unwrap();
+            assert_eq!(bytes_at(&m.memory, at, file.len()), file, "{at:#x}");
+        }
+        // A file where the map has no memory stops the boot.
+        let (_, b, log) = booted_at(&file, 0xb_0000, 3);
+        assert_eq!(
+            b.err(),
+            Some(Stopped::Handover(columen_hal::handover::Error::BadField(
+                16
+            )))
+        );
+        assert!(log.contains("STOP the root task's file is not in memory"));
+    }
+
+    /// What the kernel took is said to the byte with many
+    /// processors too, when each list is longer than a page.
+    #[test]
+    fn what_the_kernel_took_is_said_for_any_number_of_processors() {
+        let file = elf(ENTRY, &parts());
+        for processors in [1, 3, 63] {
+            let (_, b, log) = booted_at(&file, FILE, processors);
+            let b = b.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+            let taken = &b.told.taken[..b.told.taken_count];
+            assert_eq!(
+                taken.iter().map(|t| t.bytes).sum::<u64>(),
+                b.facts.taken,
+                "{processors}"
+            );
+            assert_eq!(b.told.processor_count, usize::from(processors));
+        }
+    }
+
+    /// A file in memory is read inside its bytes and nowhere else.
+    #[test]
+    fn a_carried_file_is_read_only_inside_its_bytes() {
+        use columen_hal::elf::File;
+        let m = machine(&usual_map(), 1);
+        m.memory.put(0x30_0000, &pattern(9, 0x40));
+        let memory = columen_hal::ram::Firmware::new(m.memory.clone(), DIRECT);
+        let file = first::Carried::new(&memory, 0x30_0000, 0x21).unwrap();
+        assert_eq!(file.bytes(), 0x21);
+        let mut all = [0u8; 0x21];
+        assert_eq!(file.read(0, &mut all), Some(()));
+        assert_eq!(all[..], pattern(9, 0x40)[..0x21]);
+        let mut two = [0u8; 2];
+        assert_eq!(file.read(0x1f, &mut two), Some(()));
+        assert_eq!(file.read(0x20, &mut two), None);
+        assert_eq!(file.read(0x21, &mut two), None);
+        assert_eq!(file.read(usize::MAX, &mut two), None);
+        assert_eq!(two[..], pattern(9, 0x40)[0x1f..0x21]);
+        assert_eq!(file.read(0x21, &mut []), Some(()));
+        assert_eq!(file.read(0x22, &mut []), None);
+    }
+
+    #[test]
+    fn the_right_to_write_frames_ends_with_the_first_cell() {
+        let (m, mut b, _, _) = built();
+        assert!(b.kernel.first_cell().is_none());
+        assert_eq!(first::build_from(&mut b, &m), Err(Refused::NotFirst));
+    }
+
+    #[test]
+    fn a_file_that_is_no_root_task_makes_nothing() {
+        // No file: said so, and the right is still there.
+        let map = usual_map();
+        let mut m = machine(&map, 2);
+        let (b, _) = run(&mut m);
+        let mut b = b.unwrap();
+        assert_eq!(b.told.task, None);
+        assert_eq!(first::build_from(&mut b, &m), Err(Refused::NoFile));
+        assert!(b.kernel.first_cell().is_some());
+
+        let refused = |parts: &[Part], entry: u64| {
+            let (m, mut b, _) = booted(&elf(entry, parts));
+            let before = m.memory.words.borrow().clone();
+            let r = first::build_from(&mut b, &m);
+            assert_eq!(*m.memory.words.borrow(), before, "nothing is written");
+            assert!(b.kernel.first_cell().is_some());
+            r.unwrap_err()
+        };
+        let mut both = parts();
+        both[0].0 = 7;
+        assert!(matches!(refused(&both, ENTRY), Refused::Image(_)));
+        // Below where an image may be, and at the page of trap stubs.
+        let mut low = parts();
+        low[0].1 = LOW - 0x1000;
+        assert!(matches!(refused(&low, LOW - 0x1000), Refused::Image(_)));
+        let mut high = parts();
+        high[2].1 = first::IMAGE_HIGH - 0x4000;
+        assert!(matches!(refused(&high, ENTRY), Refused::Image(_)));
+        // An entry that is not in what is run.
+        assert!(matches!(refused(&parts(), LOW + 0x3000), Refused::Image(_)));
+        let _ = (Step::Map, Stop::Refused(Error::Busy));
     }
 }

@@ -38,8 +38,11 @@ static KERNEL: &[u8] = include_bytes!(env!("COLUMEN_KERNEL"));
 static KERNEL_SUM: &str = env!("COLUMEN_KERNEL_SHA256");
 
 /// How many pages the boot core's stack has. More than a core has
-/// once the kernel runs: the boot has large tables on its stack.
-const STACK_PAGES: u64 = 16;
+/// once the kernel runs: the boot has large tables on its stack. The
+/// image's build adds up what the boot's own functions take and
+/// refuses more than half of this (`scripts/columen-frames.py`, which
+/// reads this line).
+const STACK_PAGES: u64 = 64;
 /// The least the direct map covers: the first 4 GiB, where the
 /// firmware's tables and the kernel's device registers are.
 const LEAST_DIRECT: u64 = 4 * HUGE;
@@ -345,6 +348,9 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
         kernel_seed: [seeds[0], seeds[1], seeds[2], seeds[3]],
         task_seed: [seeds[4], seeds[5], seeds[6], seeds[7]],
         seeded: ready.seeds.is_some(),
+        // The root task's file comes with step (d), part 3.
+        task: 0,
+        task_bytes: 0,
     };
     let words: [u64; WORDS] = handover.words();
     for (i, word) in words.into_iter().enumerate() {

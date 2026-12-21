@@ -11,9 +11,10 @@
 //! kernel goes on with something it could not check.
 #![no_std]
 
+use columen_abi::boot::{Memory, Processor, Taken, Why};
 use columen_core::{
-    Boot, CoreMemory, Fault, Header, Kernel, Keys, MoreMemory, Owned, Phys, HEADER_BYTES,
-    MAX_UNTYPED_BITS, RECORD_FULL, SLOT_BYTES,
+    Boot, CoreMemory, Fault, Header, Kernel, Keys, MoreMemory, Owned, Phys, BOOT_UNTYPED_INDEX,
+    HEADER_BYTES, MAX_UNTYPED_BITS, RECORD_FULL, SLOT_BYTES,
 };
 use columen_hal::acpi::{self, ConfigSpaces, Iommus, Processors, Root};
 use columen_hal::extended::{self, Extended};
@@ -25,6 +26,7 @@ use columen_hal::ram::{Firmware, Ram, Words};
 use columen_hal::syscall;
 use core::fmt::Write;
 
+pub mod first;
 pub mod own;
 pub mod trap;
 
@@ -138,6 +140,43 @@ pub struct Booted<W: Words> {
     pub seed: [u64; 4],
     /// What was decided on the way, for the log and for tests.
     pub facts: Facts,
+    /// What the root task will be told.
+    pub told: Told,
+}
+
+/// The most ranges of memory the kernel says it took.
+pub const MOST_TAKEN: usize = 16;
+
+/// What the boot information will say, kept from the boot to where
+/// the first cell is built.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Told {
+    /// The blocks of memory, in the order of their slots: block `n`
+    /// is at slot [`BOOT_UNTYPED_INDEX`] `+ n` of the root CNode.
+    pub memory: [Memory; MOST_BLOCKS],
+    /// How many of them there are.
+    pub memory_count: usize,
+    /// What the kernel took of the free memory.
+    pub taken: [Taken; MOST_TAKEN],
+    /// How many of them there are.
+    pub taken_count: usize,
+    /// The processors, in the kernel's numbering; the boot is on the
+    /// first.
+    pub processors: [Processor; acpi::MAX_PROCESSORS],
+    /// How many of them there are.
+    pub processor_count: usize,
+    /// How often the time counter counts in a second, or 0.
+    pub time_hz: u64,
+    /// Bytes of free memory in no block.
+    pub lost: u64,
+    /// Where the root task's file is and how many bytes it has.
+    pub task: Option<(u64, u64)>,
+    /// The first slot of the root CNode with nothing in it, and the
+    /// slot after the last such.
+    pub free_slots: (u32, u32),
+    /// The slots of the SchedControl, the IommuControl and the
+    /// ExecGrant.
+    pub controls: [u32; 3],
 }
 
 /// The numbers of a boot.
@@ -352,6 +391,21 @@ pub fn boot<P: Platform>(
         stop_map(e)
     })?;
 
+    // The root task's file, if the loader carries one, is read where
+    // it lies when the first cell is built: it must be memory, and
+    // nothing is made there before then.
+    let task = match (h.task, h.task_bytes) {
+        (0, _) => None,
+        (base, bytes) => {
+            if !mapped.holds(base, bytes) {
+                say!("columen: STOP the root task's file is not in memory");
+                return Err(Stopped::Handover(handover::Error::BadField(16)));
+            }
+            free.keep_out(base, bytes).map_err(stop_map)?;
+            Some((base, bytes))
+        }
+    };
+
     // 5. The firmware's tables.
     let stop_firmware = |e| Stopped::Firmware(e);
     let found = (|| {
@@ -446,6 +500,36 @@ pub fn boot<P: Platform>(
         say!("columen: STOP not enough free memory for the kernel's stacks and tables");
         return Err(Stopped::NoMemory);
     };
+    // What is taken of the free memory is written down for the root
+    // task, with the reason.
+    let mut told_taken = [Taken {
+        base: 0,
+        bytes: 0,
+        why: 0,
+    }; MOST_TAKEN];
+    let mut taken_count = 0usize;
+    let mut note = |base: u64, pages: u64, why: Why| {
+        if let Some(place) = told_taken.get_mut(taken_count) {
+            *place = Taken {
+                base,
+                bytes: pages.saturating_mul(PAGE),
+                why: why.raw(),
+            };
+        }
+        taken_count = taken_count.saturating_add(1);
+    };
+    note(room.tables, paging::own_tables(core_count_64), Why::Tables);
+    note(
+        room.stacks,
+        core_count_64.saturating_mul(paging::STACK_PAGES),
+        Why::Stacks,
+    );
+    note(room.segments, core_count_64, Why::Processor);
+    note(room.interrupts, 1, Why::Processor);
+    note(room.first_state, 1, Why::Processor);
+    if let Some(spare) = room.spare {
+        note(spare, own::SPARE_PAGES, Why::Test);
+    }
     let Some(made) = own::make(p, &mapped, h.root_table, core_count_64, room) else {
         say!("columen: STOP the kernel's stacks and tables could not be made");
         return Err(Stopped::Tables);
@@ -514,6 +598,15 @@ pub fn boot<P: Platform>(
         say!("columen: STOP not enough free memory for the kernel's objects");
     })?;
     let taken_bytes = free_bytes.saturating_sub(free.bytes());
+    let pages = |bytes: u64| bytes.div_ceil(PAGE);
+    note(template.raw(), 1, Why::Tables);
+    note(root_body.raw(), pages(root_bytes), Why::Objects);
+    note(headers.raw(), pages(header_room), Why::Objects);
+    note(core_base.raw(), pages(core_bytes), Why::Cores);
+    if taken_count > MOST_TAKEN {
+        say!("columen: STOP the kernel took more ranges than it has room to say");
+        return Err(Stopped::NoMemory);
+    }
 
     // 8. What is left, in blocks, for the root task.
     let mut blocks = [Block { base: 0, bits: 0 }; MOST_BLOCKS];
@@ -655,6 +748,47 @@ pub fn boot<P: Platform>(
         kernel_half: Some(template),
         owned,
     };
+    let mut told = Told {
+        memory: [Memory {
+            base: 0,
+            bits: 0,
+            slot: 0,
+        }; MOST_BLOCKS],
+        memory_count: count,
+        taken: told_taken,
+        taken_count,
+        processors: [Processor {
+            apic: 0,
+            boot: false,
+        }; acpi::MAX_PROCESSORS],
+        processor_count: cores,
+        time_hz: features::time_hz(|leaf, subleaf| p.cpuid(leaf, subleaf)).unwrap_or(0),
+        lost,
+        task,
+        free_slots: (
+            boot.memory_index_of(u32::try_from(more.len()).map_err(|_| Stopped::NoMemory)?),
+            boot.sched_control_index(),
+        ),
+        controls: [
+            boot.sched_control_index(),
+            boot.iommu_control_index(),
+            boot.exec_grant_index(),
+        ],
+    };
+    for (slot, (to, from)) in (BOOT_UNTYPED_INDEX..).zip(told.memory.iter_mut().zip(blocks)) {
+        *to = Memory {
+            base: from.base,
+            bits: from.bits,
+            slot,
+        };
+    }
+    for (n, (to, from)) in told.processors.iter_mut().zip(processors.ids()).enumerate() {
+        *to = Processor {
+            apic: *from,
+            boot: n == 0,
+        };
+    }
+    const _: () = assert!(BOOT_UNTYPED_INDEX == 2);
     let (kernel, root) = Kernel::boot(mem, keys, boot).map_err(|f| {
         say!("columen: STOP the kernel refused its boot: {f:?}");
         Stopped::Kernel(f)
@@ -694,5 +828,6 @@ pub fn boot<P: Platform>(
         root,
         seed,
         facts,
+        told,
     })
 }

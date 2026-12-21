@@ -912,7 +912,7 @@ host. Everything in them that decides something is a call into the safe crates.
    what the map handed over calls memory; nothing is mapped outside the direct map
    and the last four gigabytes. Anything else stops the boot before a word is
    written. Tables are read only inside mapped memory.
-4. **The boot core's stack is 64 KiB**, not 16: `Kernel::boot` and the boot's own
+4. **The boot core's stack is 64 KiB** (256 KiB since §10i), not 16: `Kernel::boot` and the boot's own
    tables (64 blocks, the owned list) are on it. The 16 KiB bound of C48-3 is for the
    stacks cores run calls on, made at H3 and H4 with their guard pages; the boot stack
    has no guard page yet.
@@ -1072,7 +1072,7 @@ cores have stacks and tables, and load nothing until H4. `columen_trap` writes t
 the serial port without regard to who was writing: with one core and interrupts
 off nobody is. The two stack checks of H3-1 (no function's frame above 4 KiB in
 the image, and the deepest use of the call stack found by a fill pattern) are not
-built: the boot itself still runs on the loader's stack of 64 KiB, which has an
+built: the boot itself still runs on the loader's stack of 64 KiB (256 KiB since §10i), which has an
 unmapped page below, and its frame is several pages (the memory map's lists); only
 the tail of the boot runs on the call stack. They come with step (c), when calls
 run there, and the rule will be about what the trap path can reach.
@@ -1338,7 +1338,98 @@ and the kernel hands on no guess. No AMD processor has leaf 0x15, so on the
 Ryzen the root task will measure the rate against another clock.
 
 **Owed in (d)**: writing the tables from a boot (the list of what was taken is
-not kept yet), the first cell, the machine in the image, the test lines.
+not kept yet), the first cell, the machine in the image, the test lines. The
+first two are part 2, below.
+
+### 10i. As built (H3 step (d), part 2: the first cell, 2026-12-22)
+
+**Three methods of the core** (`columen-core`, `first.rs`), none of them a call
+a program can make yet:
+
+- `Kernel::first_cell()` gives a token, `First`, once: it cannot be copied and
+  cannot be made any other way. `write_frame(&First, frame, word, value)` writes
+  a word of a frame and is the only way the kernel writes into memory it has
+  handed out. The frame is ordinary memory, the capability has read and write,
+  the frame is not sealed, this is its only capability, nothing maps it and
+  nothing of an old mapping lingers. So what is written is what is sealed
+  afterwards, and nobody else can have seen or changed it between. The gate
+  refuses the two names anywhere in the kernel, the hardware layer, the
+  processor's crate and the image outside `kernel/src/first.rs` (with a planted
+  line as its own control): no path from a trap reaches them.
+- `write_registers(thread, words)` and `read_registers(thread, words)`
+  (`Thread.WriteRegisters`, `ReadRegisters`): the owner's right with write or
+  read, at most 384 words, and only for a thread that is not started
+  (`NotReady` otherwise: the registers of a running thread are on a processor).
+  The core keeps the words and does not know what they mean. The hardware
+  layer's `registers::taken` judges them when they are given, and `leave` judges
+  them again at every exit to user mode: the second is the one that holds, the
+  first gives the caller its answer at the call (`BadArgument`). A test writes
+  words past the first check and sees `leave` refuse each kind but one: a stack
+  pointer is not judged at all, since a program can load any itself.
+
+**The hand-over is version 2**, 19 words: two more name the root task's file
+(base and bytes, both zero for none; page-aligned, at most 16 MiB, inside the
+direct map). The kernel refuses a file that is not in mapped memory and keeps
+its pages out of the free memory, so it lies in no block. **No loader carries a
+file yet**: both words are zero in every image until part 3.
+
+**What the boot remembers** (`Told` in `Booted`): the blocks with their slots,
+every range it took with the reason (tables, stacks, per-processor pages,
+objects, the cores' memory, the test image's spare pages; at most 16, and a boot
+that took more stops), the processors in the kernel's numbering, the time
+counter's rate, the bytes in no block, the file, the empty slots of the root
+CNode and the three control capabilities. The kernel's own image is the
+loader's and not in the list; the boot processor is taken to be the first the
+firmware lists, which part 3 compares with the processor's own number.
+
+**The first cell** (`columen-kernel`, `first.rs`; `build` on any memory,
+`build_from` on a boot's). The file is read first, through `elf::Image::
+read_within` (the same reader as the kernel's own image, with the bounds given),
+before the token is taken: a file that is no root task makes nothing. Then, all
+by calls any holder of the same capabilities could make, out of the smallest
+block that has twice the need and at least 4 MiB:
+
+| Address | What | How |
+|---|---|---|
+| `0x20_0000` up to `0x4000_0000` | the image's segments, as linked | frames of the size the alignment allows, written, sealed, endorsed with one ticket a page where they run, mapped read, or read and run; writable segments are not sealed and are mapped write |
+| `0x4000_0000` | the trap page | the three bytes of the call, then breakpoints; sealed, endorsed, mapped to run, registered with `SetTrapPage` (no dispatch entry) |
+| `0x4000_2000` | the seed | a frame of its own, written, **not** sealed, mapped read and write here and nowhere else |
+| `0x4004_0000` | the boot information | written last, sealed, mapped read only |
+| `0x4010_0000` | the stack, 64 KiB | zero, mapped write, nothing mapped below it |
+
+The thread gets the address space and the root CNode, a scheduling context
+bound to it, registers (the entry, the stack's top less a word, the boot
+information's address as the first argument, everything else zero and the
+extended registers in their first state) and is resumed. The boot information
+lists every capability made, with what it is and where it is mapped, so the
+root task's list and its CNode can be compared. **There is no randomising of
+these addresses**: the root task is one fixed program, and what it starts gets
+addresses from it.
+
+**Checked on the host** (`kernel/tests/boot.rs`, `mod first_cell`, on real
+tables built by `paging` and read back entry by entry): nothing is mapped both
+writable and executable; the trap page is registered, sealed and executable at
+its address and holds the bytes; nothing a program can reach is in the kernel's
+half; the boot information is sealed and read-only and says exactly what the
+root CNode holds; the seed is mapped in this address space only and is in no
+other frame; every byte of the image is where the file says and the rest is
+zero; the file is in no block wherever the loader left it; the list of what was
+taken is right for 1, 3 and 63 processors; the token is gone after the cell.
+The comparison of the first cell against the model (lockstep) follows with
+part 3, as the review agreed.
+
+**The loader's stack was nearly full, and the build did not see it**
+(C-H3d-3). `boot` takes 46 KiB of stack in one frame, in a loop of one page at a
+time that `scripts/columen-frames.py` counted as one page; with the 2 KiB this
+step adds, the smoke boot ran off the 64 KiB and reset (the page below is
+unmapped, so nothing was overwritten, and no table for faults is loaded that
+early, so nothing was said). The script now reads the loop's size, treats any
+other way of moving the stack pointer as too large, and refuses an image whose
+boot-only functions together take more than half of the loader's stack, which
+it reads from the loader's source; the stack is 256 KiB.
+
+**Owed**: the scheduler's time step needs a measured rate where the processor
+names none (every AMD one): against the ACPI timer or the HPET, at H4.
 
 ## 11. How it is checked
 

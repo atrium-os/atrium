@@ -6,7 +6,7 @@
 //! task finds in a register. Nothing in it is a pointer: every place
 //! is a count of words from the first.
 //!
-//! A header of [`HEADER_WORDS`] words, a directory of two words for
+//! A header of [`HEADER_WORDS`] words (those not used yet are zero), a directory of two words for
 //! each table, then the tables. Every table says what it is, how many
 //! entries it has and how many words each takes, so a newer kernel can
 //! add tables and add words to the end of an entry: a reader skips a
@@ -40,7 +40,6 @@ mod at {
     pub const ROOT: usize = 4;
     pub const TIME: usize = 5;
     pub const LOST: usize = 6;
-    pub const SEED: usize = 7;
 }
 
 numbered! {
@@ -121,6 +120,13 @@ numbered! {
         /// An exec ticket; the value is the slot of the frame it is
         /// for.
         Ticket = 13, "ticket";
+        /// A frame with random words for the root task, mapped to be
+        /// read and written, so that the root task can take the
+        /// words, overwrite them and delete the capability; the
+        /// value is the address it is mapped at. This is the only
+        /// capability to it, and the words are nowhere else: they
+        /// share no input with the kernel's own key.
+        Seed = 14, "seed";
     }
 }
 
@@ -458,9 +464,6 @@ pub struct Header {
     pub time_hz: u64,
     /// Bytes of free memory that fit in no block and went to nobody.
     pub lost: u64,
-    /// Random words for the root task, which share no input with the
-    /// kernel's own key.
-    pub seed: [u64; 4],
 }
 
 /// Everything the kernel says.
@@ -533,9 +536,6 @@ impl Contents<'_> {
         *header.get_mut(at::ROOT)? = u64::from(h.root_slot_bits) | u64::from(h.boot_core) << 32;
         *header.get_mut(at::TIME)? = h.time_hz;
         *header.get_mut(at::LOST)? = h.lost;
-        for (place, word) in header.iter_mut().skip(at::SEED).zip(h.seed) {
-            *place = word;
-        }
         for (i, word) in (0u64..).zip(header) {
             put(i, word)?;
         }
@@ -710,10 +710,6 @@ impl<'a> Info<'a> {
     pub fn header(&self) -> Header {
         let word = |i: usize| self.words.get(i).copied().unwrap_or(0);
         let (slots, root) = (word(at::SLOTS), word(at::ROOT));
-        let mut seed = [0u64; 4];
-        for (i, place) in seed.iter_mut().enumerate() {
-            *place = word(at::SEED.saturating_add(i));
-        }
         Header {
             root_slot_bits: low8(root, 0),
             boot_core: low32(root, 32),
@@ -721,7 +717,6 @@ impl<'a> Info<'a> {
             free_end: low32(slots, 32),
             time_hz: word(at::TIME),
             lost: word(at::LOST),
-            seed,
         }
     }
 

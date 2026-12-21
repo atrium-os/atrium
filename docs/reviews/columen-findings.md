@@ -3023,3 +3023,37 @@ As built: columen-hal.md §10h. Mine, found while building:
   only the one before (a test repeats each of the six pairs).
 
 Planted faults: 27 (16 in the reader and writer of the layout, 8 in the seed, 3 in the rate), 25 found; two escaped first (one table more than a reader looks through; a table of a known kind with shorter entries read as that kind) and got their cases; two are equivalent (the writer's last comparison of its own count; a crystal rate of zero gives a rate of zero, which is none either way).
+
+Review of part 1 (398935c): no High. The mask check and the separate seed are
+closed. Answers taken into part 2: (a) the frame writer sits behind a token made
+once, with the conditions of §10i and a gate rule that no trap path names it;
+(b) registers are judged when written as well as at the exit; (c) no dispatch
+entry for the root task's trap page; (d) the seed is in a frame of its own, not
+sealed, mapped in the root task only, and no longer in the header; (e) a host
+test in place of lockstep for now, with the six assertions the review named.
+
+## Step H3 (d), part 2: the first cell (2026-12-22)
+
+As built: columen-hal.md §10i. Mine, found while building:
+
+- **C-H3d-3 (Medium, fixed).** The check of stack frames counted a frame taken
+  in a loop as one page, so `boot`'s 46 KiB passed a limit of 8 KiB, and the
+  loader's 64 KiB stack had under 3 KiB left; this step's larger result ran off
+  it in the smoke boot (a silent reset: the guard held, nothing was
+  overwritten). The script reads the loop now, refuses what it cannot read, and
+  bounds the boot-only frames together at half the loader's stack (now
+  256 KiB). Control: with the old 64 KiB the new check refuses the image.
+  Open beside it: a fault before the kernel's own tables are loaded says
+  nothing (reset); C-H3a-3 (boot state on the loader's stack) is the same area.
+- **C-H3b-2 closed**: `WriteRegisters` and `ReadRegisters` exist in the core.
+- `registers::leave` does not judge a stack pointer, by design (a program can
+  load any); the test says so instead of expecting a refusal.
+- The boot processor is assumed to be the first the firmware lists (part 3
+  compares it with the processor's own number).
+
+Planted faults: 44 (core methods, hand-over fields, the boot's list, the
+builder's steps, rights and addresses, the reader over carried bytes), all
+found; six escaped first and got assertions: a word of the boot information
+skipped when its value is zero, the access of an image segment, the bound of
+the carried file, the bytes of the cores' memory in the list, keeping the file
+out of free memory, and the check that the file is mapped.

@@ -547,7 +547,8 @@ numbered! {
         /// thread's earlier root CNode, and sets the new root in the
         /// next.
         Preempted = 17, "Preempted";
-        /// `Send` found no receiver waiting.
+        /// `Send` found no receiver waiting. `ReadRegisters` or
+        /// `WriteRegisters` on a thread that may run: suspend it first.
         NotReady = 18, "NotReady";
         /// The timeout of a blocking trap passed.
         TimedOut = 19, "TimedOut";

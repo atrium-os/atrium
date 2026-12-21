@@ -103,7 +103,11 @@ pub fn area<M: Mem>(mem: &M, thread: Header) -> Result<Phys, Fault> {
     Phys::new(at).ok_or(Fault::BadAddress(at))
 }
 
-fn words(r: &Registers) -> [u64; 20] {
+/// The registers as the words a thread's area keeps: the general
+/// ones by number, then where it runs next, the flags and the two
+/// bases.
+#[must_use]
+pub fn words(r: &Registers) -> [u64; 20] {
     let mut words = [0u64; 20];
     for (to, from) in words.iter_mut().zip(r.general.iter().chain([
         &r.instruction,
