@@ -1,0 +1,49 @@
+# stage 7 SDMA check on the iGPU, 2026-12-21
+# first version (16 KiB buffers, 2 runs):
+atrium_gpu_amd_rdna20:   SDMA    5.2.6 (3 segments, base0 0x1260)
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/sdma_5_2_6.bin type 9, 33792 bytes: done, status 0
+atrium_gpu_amd_rdna20: sdma: before: F32_CNTL 0x1 CNTL 0xc2 STATUS 0x46dee557 RB_CNTL 0x80840000 rptr 0 wptr 0 IB_CNTL 0x100
+atrium_gpu_amd_rdna20: sdma: started: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46dee557 RB_CNTL 0x80941015 rptr 0 wptr 0 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: sdma: run 0: fill + copy of 16384 bytes: 0 words wrong; fence 0x7ac00001; rptr wb 0x60 of wptr 0x60; traps 1
+atrium_gpu_amd_rdna20: sdma: run 1: fill + copy of 16384 bytes: 0 words wrong; fence 0x7ac00002; rptr wb 0xc0 of wptr 0xc0; traps 1
+atrium_gpu_amd_rdna20: sdma: after: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46deed57 RB_CNTL 0x80941015 rptr 0xc0 wptr 0xc0 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: SDMA check (stage 7): passed (0)
+# final version (64 KiB over 16 scattered pages, 64 runs), three attaches:
+atrium_gpu_amd_rdna20:   SDMA    5.2.6 (3 segments, base0 0x1260)
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/sdma_5_2_6.bin type 9, 33792 bytes: done, status 0
+atrium_gpu_amd_rdna20: sdma: before: F32_CNTL 0x1 CNTL 0xc2 STATUS 0x46dee557 RB_CNTL 0x80840000 rptr 0 wptr 0 IB_CNTL 0x100
+atrium_gpu_amd_rdna20: sdma: started: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46dee557 RB_CNTL 0x80941015 rptr 0 wptr 0 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: sdma: run 0: fill + copy of 65536 bytes: 0 words wrong; fence 0x7ac00001; rptr wb 0x60 of wptr 0x60; traps 1
+atrium_gpu_amd_rdna20: sdma: run 63: fill + copy of 65536 bytes: 0 words wrong; fence 0x7ac00040; rptr wb 0x1800 of wptr 0x1800; traps 1
+atrium_gpu_amd_rdna20: sdma: 64 of 64 runs right; the ring went round 1 times
+atrium_gpu_amd_rdna20: sdma: after: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46deed57 RB_CNTL 0x80941015 rptr 0x1800 wptr 0x1800 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: SDMA check (stage 7): passed (0)
+unloaded
+atrium_gpu_amd_rdna20:   SDMA    5.2.6 (3 segments, base0 0x1260)
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/sdma_5_2_6.bin type 9, 33792 bytes: done, status 0
+atrium_gpu_amd_rdna20: sdma: before: F32_CNTL 0x1 CNTL 0xc2 STATUS 0x46dee557 RB_CNTL 0x80840000 rptr 0 wptr 0 IB_CNTL 0x100
+atrium_gpu_amd_rdna20: sdma: started: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46dee557 RB_CNTL 0x80941015 rptr 0 wptr 0 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: sdma: run 0: fill + copy of 65536 bytes: 0 words wrong; fence 0x7ac00001; rptr wb 0x60 of wptr 0x60; traps 1
+atrium_gpu_amd_rdna20: sdma: run 63: fill + copy of 65536 bytes: 0 words wrong; fence 0x7ac00040; rptr wb 0x1800 of wptr 0x1800; traps 1
+atrium_gpu_amd_rdna20: sdma: 64 of 64 runs right; the ring went round 1 times
+atrium_gpu_amd_rdna20: sdma: after: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46deed57 RB_CNTL 0x80941015 rptr 0x1800 wptr 0x1800 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: SDMA check (stage 7): passed (0)
+unloaded
+atrium_gpu_amd_rdna20:   SDMA    5.2.6 (3 segments, base0 0x1260)
+atrium_gpu_amd_rdna20: psp: LOAD_IP_FW amdgpu/sdma_5_2_6.bin type 9, 33792 bytes: done, status 0
+atrium_gpu_amd_rdna20: sdma: before: F32_CNTL 0x1 CNTL 0xc2 STATUS 0x46dee557 RB_CNTL 0x80840000 rptr 0 wptr 0 IB_CNTL 0x100
+atrium_gpu_amd_rdna20: sdma: started: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46dee557 RB_CNTL 0x80941015 rptr 0 wptr 0 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: sdma: run 0: fill + copy of 65536 bytes: 0 words wrong; fence 0x7ac00001; rptr wb 0x60 of wptr 0x60; traps 1
+atrium_gpu_amd_rdna20: sdma: run 63: fill + copy of 65536 bytes: 0 words wrong; fence 0x7ac00040; rptr wb 0x1800 of wptr 0x1800; traps 1
+atrium_gpu_amd_rdna20: sdma: 64 of 64 runs right; the ring went round 1 times
+atrium_gpu_amd_rdna20: sdma: after: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46deed57 RB_CNTL 0x80941015 rptr 0x1800 wptr 0x1800 IB_CNTL 0x101
+atrium_gpu_amd_rdna20: SDMA check (stage 7): passed (0)
+unloaded
+# regressions after it: client node, CP and queue checks
+PASS: 8 hang: the hung VM runs clean on a new queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+si_client_test: 27 passed, 0 failed: PASS
+si_client_test exit 0
+unloaded
+cycle 4 unloaded
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: queue check (stage 5b): passed (0)

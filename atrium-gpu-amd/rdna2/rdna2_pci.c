@@ -289,10 +289,13 @@ rdna2_detach(device_t dev)
 		return (EBUSY);
 	}
 	if (sc->regs != NULL)
+		rdna2_sdma_stop(sc);
+	if (sc->regs != NULL)
 		rdna2_cp_stop(sc);
 	if (sc->regs != NULL)
 		rdna2_gmc_stop(sc);
 	rdna2_cp_free(sc);
+	rdna2_sdma_free(sc);
 	if (sc->regs != NULL)
 		rdna2_psp_stop(sc);
 	/* Leave GFX as the platform had it, so bring-up can run again. */
@@ -367,7 +370,7 @@ rdna2_attach(device_t dev)
 			device_printf(dev, "stage 1 PSP level %d: %s (%d)\n",
 			    psp, err == 0 ? "done" : "failed", err);
 			if (err == 0 && psp >= 4) {
-				int gmc = 0, client = 0;
+				int gmc = 0, client = 0, sdma = 0;
 
 				/* RLC autoload runs on its own; give it 100 ms. */
 				pause("rdna2rl", hz / 10);
@@ -377,7 +380,8 @@ rdna2_attach(device_t dev)
 				 * 3); 2 the CP check, its fault; 3 a fence by
 				 * interrupt; 4 a shader dispatch (stage 4); 5
 				 * two VMs (stage 5a); 6 two queues, one reset
-				 * alone (stage 5b).
+				 * alone (stage 5b). hw.atrium_rdna2.sdma=1
+				 * adds the SDMA check (stage 7).
 				 */
 				TUNABLE_INT_FETCH("hw.atrium_rdna2.gmc", &gmc);
 				if (gmc) {
@@ -406,6 +410,15 @@ rdna2_attach(device_t dev)
 						    "check (stage 5b): %s "
 						    "(%d)\n", err == 0 ?
 						    "passed" : "FAILED", err);
+					}
+					TUNABLE_INT_FETCH(
+					    "hw.atrium_rdna2.sdma", &sdma);
+					if (err == 0 && sdma) {
+						err = rdna2_sdma_test(sc);
+						device_printf(dev, "SDMA check "
+						    "(stage 7): %s (%d)\n",
+						    err == 0 ? "passed" :
+						    "FAILED", err);
 					}
 				}
 			}

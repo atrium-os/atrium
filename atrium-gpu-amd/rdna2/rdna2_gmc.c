@@ -614,6 +614,8 @@ rdna2_ih_drain(struct rdna2_softc *sc, const char *when)
 		sc->ih_entries++;
 		if (client == 0x14 && src == 0xb5)
 			sc->ih_eops++;	/* GRBM_CP, CP_EOP_INTERRUPT */
+		if (client == 0x08 && src == 0xe0)
+			sc->ih_sdma_traps++;	/* SDMA0, SDMA_TRAP */
 		if (client == 0x1b) {	/* UTCL2: a GPUVM page fault */
 			sc->ih_faults++;
 			sc->ih_fault_vmid = (e[0] >> 24) & 0xf;

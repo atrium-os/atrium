@@ -92,6 +92,7 @@ struct rdna2_softc {
 	struct mtx		ih_mtx;		/* the IH read side */
 	u_int			ih_eops;	/* CP end-of-pipe entries seen */
 	u_int			ih_entries;	/* all entries seen */
+	u_int			ih_sdma_traps;	/* SDMA0 TRAP entries seen */
 	struct mtx		hq_mtx;		/* MEC enable, GRBM_GFX_CNTL */
 	bool			mec_on;
 	uint32_t		hq_slots;	/* client queues (rdna2_fe.c) */
@@ -183,6 +184,9 @@ void	rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q,
 u_int	rdna2_pkt_ib(uint32_t *p, uint64_t va, u_int dw, u_int vmid);
 int	rdna2_hq_test(struct rdna2_softc *sc);
 void	rdna2_gmc_fault_clear(struct rdna2_softc *sc);
+int	rdna2_sdma_test(struct rdna2_softc *sc);		/* rdna2_sdma.c */
+void	rdna2_sdma_stop(struct rdna2_softc *sc);
+void	rdna2_sdma_free(struct rdna2_softc *sc);
 
 /* A GPU address space (rdna2_vm.c). */
 struct rdna2_vm {

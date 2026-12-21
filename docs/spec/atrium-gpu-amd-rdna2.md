@@ -583,3 +583,32 @@ cross-built for the stock guest with the guest image's sysroot and the
 explicit crt objects of `.cargo/config.toml`.
 
 Stage 6 is done.
+
+### Stage 7: SDMA (2026-12-21)
+
+`rdna2_sdma.c` brings up SDMA0 (5.2.6), whose firmware comes in with the
+stage 1 PSP load. As amdgpu's `sdma_v5_2_start` does on bare metal, it
+un-halts the engine, enables context switching, and sets up the gfx ring
+by registers: a 1024-dword ring in GART (VMID 0), the write pointer in
+`SDMA0_GFX_RB_WPTR` and in a poll location, no doorbell, the read pointer
+written back to memory, UTCL1 on, and `SDMA0_CNTL.TRAP_ENABLE` set. The
+offsets are from `gc_10_3_0_offset.h` (GC segment 0) and the packets from
+`navi10_sdma_pkt_open.h`. IH counts SDMA0 traps (client 0x08, source
+0xe0). Detach clears the ring and halts the engine before GART goes; its
+pages are freed after bus mastering is off.
+
+The check (`kenv hw.atrium_rdna2.sdma=1` with psp=4 gmc=1) makes one
+submission of a dword `CONSTANT_FILL` over 64 KiB, a `COPY_LINEAR` of a
+patterned 64 KiB buffer, a `FENCE` and a `TRAP`. Each buffer is 16 pages
+mapped into GART in reverse order, so a copy that went by physical
+address would show. It does this 64 times with a new pattern each time,
+and the write pointer wraps the ring (1536 dwords through a 1024-dword
+ring). Each run passes only when every word is right, the fence holds its
+sequence number, the written-back read pointer equals the write pointer,
+and IH saw the trap. On the iGPU: 64 of 64 runs right, in three attaches.
+Afterwards si_client_test (27/27) and the gmc=6 CP and queue checks still
+pass. Log: `docs/igpu-runs/igpu-20261221T072206Z/sdma.txt`.
+
+Clients do not have SDMA yet: the client node offers only the compute
+queue family. A copy queue (`ATRIUM_GPU_ENGINE_COPY`) on this ring, or on
+an SDMA RLC queue per VM, is the next step for uploads.
