@@ -34,8 +34,8 @@ in the model now; headers are placed downward from its end by a second watermark
 returns `NoMemory` when the two would meet. A capability points at the header; the header
 holds the body's address and size.
 
-- Small kernel objects (endpoint, notification, reply, exec grant, scheduling context) are
-  a header and nothing else, or a header and a short body (thread).
+- Small kernel objects are a header and nothing else (the control objects) or a header
+  and a short body (scheduling context, reply, thread; an endpoint too, §4b).
 - An untyped object's header is in *its* parent's memory. The headers of the untyped
   objects the kernel makes at boot, and of the seven control objects, are in static memory
   whose size is fixed at boot, which the rule of kernel spec §3.2 allows.
@@ -253,6 +253,107 @@ the user half (entries 0 to 255) is all any call reaches.
 The entry format is in one file (`core/src/pte.rs`): x86-64 with four levels now. arm64
 with the 4 KiB granule has the same shape and other bits; the IOMMU's format comes with
 DMA domains.
+
+## 4b. Decision C-D5: endpoints, replies and what a waiting thread keeps (step K4)
+
+Not built yet. Reviewed as a design on 2026-12-21 and accepted with the additions marked
+"(review)" below.
+
+**An endpoint is not header-only.** §2 said so, and gate list item 12 asked the model to
+learn objects without a body. It is the other way round. An endpoint that loses its last
+capability with threads waiting is destroyed in steps like a CNode, and its zombie may
+have to be set aside in the endpoint's own park slot (finding C50-5): that slot is 128
+bytes like any other, and no header has room for it. So an endpoint's body is
+
+| words | what |
+|---|---|
+| 0 to 15 | the kernel's own slot, as the first slot of a CNode or a thread: the park slot |
+| 16, 17 | the first and the last thread waiting, by header; a flag in word 16 says whether they are callers or receivers |
+
+which is 144 bytes, so 256 (`2^8`): 320 bytes of memory an endpoint with its header.
+The model's `ENDPOINT_BITS` becomes 8 to match. An endpoint never has callers and
+receivers waiting at once (each arrival serves or sends away the other kind until none
+is left), so one queue is enough. The destruction words of the header (zombie slot or
+next member, scan and first member, last member) are used as for a CNode; an endpoint
+has nothing to scan but its queue. **Cost, to be weighed at M1:** seL4's endpoint is 16
+bytes; ours is 20 times that because a zombie is a slot. A cell with thousands of
+endpoints pays for it. (review) The park slot stays: without it a destruction from
+other memory would wake the endpoint's waiters at a step each, so a server could put
+the last capability to its endpoint into memory lent by the memory manager and have the
+manager's revoke pay for every client waiting there, which is what C50-5 forbids.
+Endpoints are per service, so the size is acceptable; kernel spec §3.2 states it.
+(review) The read-back checks that the callers/receivers flag changes only while the
+queue is empty.
+
+**A Reply object** keeps the model's size (64-byte body): word 0 the thread it holds, by
+header. The thread names it back, and both ends are read through one accessor, as for a
+thread and its SchedContext.
+
+**A waiting thread keeps names, never slots** (C45-2, C46-1), in the words of its body
+after the three it has now:
+
+| word | what |
+|---|---|
+| 51 | what it waits in (none, calling, receiving, answering) and the header of the endpoint or the Reply object |
+| 52, 53 | the thread before and after it in the endpoint's queue |
+| 54, 55 | its root CNode when it began to wait, by header and birth stamp: a link that may dangle, followed with `Header::lookup` |
+| 56 | the address of its endpoint capability |
+| 57 | receiving: the address of its Reply capability |
+| 58 to 60 | calling: the addresses of the capabilities offered |
+| 61 | what it does with each (move, or copy with which rights) |
+| 62 to 64 | the addresses of the slots it receives into |
+| 65 | what it accepts (moved, owner's right, kinds) |
+| 66, 67 | how its last wait ended: nothing yet, an error, or a badge |
+
+One root for every name of a wait: a thread names slots from its root CNode and from
+nowhere else (the model's forms that take bare slots are test scaffolding and have no
+kernel twin). The queue is linked both ways so that taking a thread out, from anywhere,
+is one step; the endpoint's ends and each neighbour's link are checked against each
+other when read. (review) `SetRoot` and losing the root end a wait, so at every meeting
+the thread's root slot must still name the root kept with the wait, by header and
+stamp; anything else is `Corrupt`.
+
+**Calls built:** `call`, `recv` (both by a thread, with addresses, with a budget),
+`reply`, `send_now`. Every meeting follows the names again and judges both sides as
+they are then.
+
+**A message's capabilities are checked, then moved, with no way to fail between**
+(gate list item 4). The model tries the transfer on a copy of the whole state and
+keeps the copy if every item went through; the kernel cannot. It makes one pass that
+only reads, item by item, with every check `copy` and the move make, and a second that
+only writes. That is sound if no item's check depends on an earlier item's effect, and
+the rules already in the model give most of it: no slot is named twice on either side
+and none by both. What is left to show, item against item: two copies of capabilities
+to one object (the count of capabilities, which overflows only beyond what memory can
+hold); a move that takes away an executable mapping another item's capability is the
+other end of (the mapping goes either way, and neither check reads it); a copy and a
+move of capabilities under one revoke (both refused by the same test). The lockstep run
+compares the answers of the two, so an order the kernel gets wrong shows as a
+different error. (review) Four rules for the two passes:
+
+1. Pass 1 adds up, per object, what the items will add to a count (capabilities to
+   the object; for device frames the count on their device untyped object), and checks
+   the count plus that sum, not the count plus one for each item alone.
+2. When a frame capability and the ticket or grant its executable mapping runs through
+   are both items, the mapping is dropped once: dropping a mapping whose other end is
+   already cleared does nothing.
+3. Pass 1 follows every address there is, the sender's endpoint capability, the
+   receiver's, its Reply capability and the slots received into, before pass 2 writes
+   anything. A CNode capability moved by one item, through which a later item was
+   reached, changes nothing for that later item, as in the model.
+4. Pass 2 never makes or destroys an object: no last capability goes, no zombie
+   appears. Asserted, so that pass 2 cannot fail.
+
+The count across items and the frame-with-its-ticket pair are written-out tests in the
+lockstep world.
+
+**Clock.** The model takes a stamp when a thread joins a queue (its place in line). The
+kernel's queue is a list and needs no stamp, but takes one at the same moments, so that
+the two clocks stay equal for the comparison. (review) Both take it after every check;
+a planted fault that takes it before the last check must be found.
+
+**Not in K4:** notifications, timeouts, priorities, the layout of a message's words
+(they are copied by the trap path, which comes with the hardware layer).
 
 ## 5. Order of building
 

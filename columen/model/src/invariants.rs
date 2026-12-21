@@ -1205,7 +1205,8 @@ mod tests {
         s.objs[1].children += 1;
         assert_eq!(s.check(), Err(Violation::UntypedAccounting(ObjId(1))));
         let mut s = sample();
-        s.objs[1].watermark = 1 << 4;
+        // One unit past where the last object begins: it reaches beyond.
+        s.objs[1].watermark = s.objs[3].base - s.objs[1].base + 1;
         assert_eq!(s.check(), Err(Violation::OutOfBounds(ObjId(3))));
     }
 

@@ -1521,9 +1521,11 @@ the crate does not pass review without it.
     `SlotAt::lookup`: K3; `Header::seal`: K2) and must lose it then.
 11. At K4 the planted fault "mint keeps the owner's right" must be found by
     the lockstep run (it cannot be before endpoints exist).
-12. Before K4 the model must be able to give header-only objects (endpoint,
-    notification, reply) no body, as the kernel does, or the two disagree on
-    `NoMemory`.
+12. Before K4 the model and the kernel must agree on the size of an endpoint
+    and a reply, or the two disagree on `NoMemory`. (First written as "the
+    model learns objects without a body". Turned round at K4: an endpoint
+    needs a park slot of its own, so the kernel's endpoint has a body of 256
+    bytes and the model's size follows; columen-core.md §4b.)
 13. At K5 a device untyped object's watermark goes back to 0 only when no
     record holds one of its frames, and `Retype` from it answers `Busy`
     until then, as for ordinary memory (C-K3d-2, C18-2).

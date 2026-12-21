@@ -2,8 +2,10 @@
 
 /// Size of a CNode object, as a power of two of abstract memory units.
 pub const CNODE_BITS: u8 = 6;
-/// Size of an Endpoint object, as a power of two.
-pub const ENDPOINT_BITS: u8 = 4;
+/// Size of an Endpoint object, as a power of two: room for a slot of
+/// its own, where its zombie is set aside (`tree.rs`, `park`), and for
+/// the two ends of its queue. The kernel's endpoint is this size.
+pub const ENDPOINT_BITS: u8 = 8;
 /// Size of a Notification object, as a power of two.
 pub const NOTIFICATION_BITS: u8 = 4;
 /// Size of a Frame object, as a power of two.

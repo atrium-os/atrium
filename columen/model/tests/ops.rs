@@ -158,10 +158,10 @@ fn retype_runs_out_of_memory_exactly_where_the_headers_begin() {
     // The rest serves smaller objects.
     done(s.retype(u, Kind::Endpoint, 0, &[root(3)]));
     s.check().unwrap();
-    // 2^8 units: three endpoints of 2^4 with their headers are 240, a
-    // fourth would be 320.
+    // 2^10 units: three endpoints of 2^8 with their headers are 960, a
+    // fourth would be 1280.
     let mut s = S::boot(FRAME_BITS + 1).unwrap();
-    done(s.retype(u, Kind::Untyped, 8, &[root(2)]));
+    done(s.retype(u, Kind::Untyped, 10, &[root(2)]));
     assert_eq!(
         s.retype(
             root(2),
