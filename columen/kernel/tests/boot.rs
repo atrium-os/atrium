@@ -2292,4 +2292,514 @@ mod first_cell {
         assert!(matches!(refused(&parts(), LOW + 0x3000), Refused::Image(_)));
         let _ = (Step::Map, Stop::Refused(Error::Busy));
     }
+
+    // ---- entries from the program ----
+
+    use columen_abi::x86_64::{CAPABILITY, INFO as HEADER, TRAP};
+    use columen_abi::{MessageInfo, Method, SlotAddr, Trap};
+    use columen_hal::x86_64::{Cpu, Depart, Setup, TopTable};
+    use columen_kernel::call::{self, Went, Why as Faulted};
+    use columen_kernel::trap::Entry;
+
+    /// A processor over the machine's memory that writes down the
+    /// top tables it is given and the pages it is told to forget.
+    struct Wired {
+        memory: Memory,
+        roots: Vec<u64>,
+        pages: Vec<u64>,
+        refuses: bool,
+    }
+
+    impl Cpu for Wired {
+        fn write_root(&mut self, table: TopTable) {
+            self.roots.push(table.address());
+        }
+        fn forget_page(&mut self, at: u64) {
+            self.pages.push(at);
+        }
+        fn write_msr(&mut self, _: u32, _: u64) {}
+        fn save(&mut self, _: u64, _: u64) {}
+        fn restore(&mut self, _: u64, _: u64) -> bool {
+            !self.refuses
+        }
+        fn fill_return_stack(&mut self) {}
+        fn load_word(&self, at: u64) -> u64 {
+            self.memory.load(at)
+        }
+        fn store_word(&mut self, at: u64, word: u64) {
+            self.memory.store(at, word);
+        }
+    }
+
+    type Hw = columen_hal::x86_64::Machine<Wired>;
+    const KERNEL_ROOT: u64 = 0x7fff_0000;
+    const CALL_FROM: u64 = first::TRAP_PAGE + 2;
+
+    /// The first cell on core 0 of a machine, about to leave for it.
+    struct Runs {
+        m: Machine,
+        b: Booted<Memory>,
+        cell: Cell,
+        hw: Hw,
+        top: u64,
+    }
+
+    fn runs() -> Runs {
+        let (m, mut b, cell, _) = built();
+        let cpu = Wired {
+            memory: m.memory.clone(),
+            roots: Vec::new(),
+            pages: Vec::new(),
+            refuses: false,
+        };
+        let mut hw = Hw::new(
+            cpu,
+            &Setup {
+                core: 0,
+                cores: &[0, 1, 2],
+                kernel_root: KERNEL_ROOT,
+                mask: b.facts.extended.mask,
+                fresh: 0x7ffe_0000,
+                saved_word: b.facts.extended.saved_word(),
+                units: &[],
+            },
+        )
+        .unwrap();
+        assert_eq!(b.kernel.dispatch(0, &mut hw, cell.thread), Ok(true));
+        let [top] = hw.cpu().roots[..] else {
+            panic!("{:x?}", hw.cpu().roots)
+        };
+        Runs {
+            m,
+            b,
+            cell,
+            hw,
+            top,
+        }
+    }
+
+    impl Runs {
+        /// The slot of the root CNode whose capability `is` chooses.
+        fn slot(&self, is: impl Fn(&columen_core::CapWord) -> bool) -> u32 {
+            let found: Vec<u32> = (0..self.b.told.free_slots.1)
+                .filter(|i| cap(&self.b, *i).is_some_and(|c| is(&c)))
+                .collect();
+            let [one] = found[..] else {
+                panic!("{found:?}")
+            };
+            one
+        }
+
+        fn thread_slot(&self) -> u32 {
+            self.slot(|c| c.kind == ObjectType::Thread)
+        }
+
+        /// The slot of the frame mapped at `at`.
+        fn frame_slot(&self, at: u64) -> u32 {
+            let phys = reachable(&self.m.memory, self.top)
+                .iter()
+                .find(|(a, _)| *a == at)
+                .unwrap()
+                .1
+                .phys;
+            let mem = self.b.kernel.mem();
+            self.slot(|c| {
+                c.kind == ObjectType::Frame
+                    && c.object.body(mem).is_ok_and(|body| body.raw() == phys)
+            })
+        }
+
+        /// The thread enters at the instruction before `after` with
+        /// these registers; what became of it, and the registers it
+        /// has then, if any are the machine's.
+        fn enter(
+            &mut self,
+            entry: Entry,
+            after: u64,
+            set: &[(columen_abi::x86_64::Register, u64)],
+            other: impl FnMut(&registers::Registers) -> bool,
+        ) -> (Went, Option<registers::Registers>) {
+            let mut r = registers::Registers {
+                instruction: after,
+                ..Default::default()
+            };
+            for (which, value) in set {
+                r.general[usize::from(which.raw())] = *value;
+            }
+            self.hw.arrive(r);
+            let went = call::entered(&mut self.b.kernel, &mut self.hw, 0, 3, entry, other).unwrap();
+            assert_eq!(self.hw.broken(), None);
+            (went, self.hw.registers_mut().copied())
+        }
+
+        /// A call of a method on the capability in `slot`, from the
+        /// trap page: the status the thread gets.
+        fn method(&mut self, slot: u32, method: Method, words: u8) -> (Went, u64) {
+            let info = MessageInfo::new(method.raw(), words, 0).unwrap();
+            let (went, r) = self.enter(
+                Entry::Call,
+                CALL_FROM,
+                &[
+                    (TRAP, Trap::Call.raw()),
+                    (CAPABILITY, SlotAddr::root(slot).raw()),
+                    (HEADER, info.raw()),
+                ],
+                |_| panic!("asked about a trap the kernel knows"),
+            );
+            let r = r.unwrap();
+            // Whatever the answer, the thread goes on after the call.
+            assert_eq!(r.instruction, CALL_FROM);
+            (went, r.general[usize::from(TRAP.raw())])
+        }
+    }
+
+    fn error(e: Error) -> u64 {
+        u64::from(e.raw())
+    }
+
+    /// The core leaves for the first cell with the registers the
+    /// kernel gave its thread, read from where the thread keeps them.
+    #[test]
+    fn the_core_leaves_for_the_first_cell_with_the_registers_it_was_given() {
+        let mut w = runs();
+        let frame = w.hw.depart(w.b.kernel.mem(), w.cell.thread).unwrap();
+        assert_eq!(frame.rip, ENTRY);
+        assert_eq!(frame.rsp, first::STACK_TOP - 8);
+        assert_eq!(frame.rdi, first::INFO);
+        assert_eq!((frame.cs, frame.ss), (0x23, 0x1b));
+        assert_eq!(frame.rflags, 0x202);
+        for other in [
+            frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rbp, frame.r8, frame.r9,
+            frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15,
+        ] {
+            assert_eq!(other, 0);
+        }
+        // They are the machine's from then on, for the thread's first
+        // entry to replace.
+        assert_eq!(w.hw.registers_mut().map(|r| r.instruction), Some(ENTRY));
+        // Registers no thread may leave with are refused at the door.
+        w.hw.arrive(registers::Registers {
+            instruction: 1 << 47,
+            ..Default::default()
+        });
+        assert_eq!(
+            w.hw.depart(w.b.kernel.mem(), w.cell.thread),
+            Err(Depart::Registers(registers::Refused::Instruction(1 << 47)))
+        );
+    }
+
+    /// A trap is a call only from the trap page, with a number that
+    /// is one; whatever else arrives is the thread's fault and
+    /// changes nothing.
+    #[test]
+    fn a_trap_is_a_call_from_the_trap_page_and_a_fault_from_anywhere_else() {
+        let mut w = runs();
+        let before = w.m.memory.words.borrow().clone();
+        let yields = [(TRAP, Trap::Yield.raw())];
+        // From the page: made, answered 0, and the thread goes on.
+        let (went, r) = w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(r.unwrap().general[usize::from(TRAP.raw())], 0);
+        assert_eq!(r.unwrap().instruction, CALL_FROM);
+        // From the image, from the last byte of the page (the
+        // instruction would end outside), from just before it.
+        for after in [
+            ENTRY + 2,
+            first::TRAP_PAGE + 0x1001,
+            first::TRAP_PAGE + 1,
+            2,
+            0,
+        ] {
+            let (went, r) = w.enter(Entry::Call, after, &yields, |_| panic!("{after:#x}"));
+            assert_eq!(
+                went,
+                Went::Fault(Faulted::TrapOutsideTrapPage),
+                "{after:#x}"
+            );
+            // The registers are as they came, the number too.
+            assert_eq!(r.unwrap().instruction, after);
+            assert_eq!(
+                r.unwrap().general[usize::from(TRAP.raw())],
+                Trap::Yield.raw()
+            );
+        }
+        // The last place inside the page is a call.
+        let (went, _) = w.enter(
+            Entry::Call,
+            first::TRAP_PAGE + 0x1000,
+            &yields,
+            |_| panic!(),
+        );
+        assert_eq!(went, Went::Back);
+        // A number that is no trap: the thread's fault, unless the
+        // image says the number is one of its own.
+        let odd = [(TRAP, 99)];
+        let (went, _) = w.enter(Entry::Call, CALL_FROM, &odd, |_| false);
+        assert_eq!(went, Went::Fault(Faulted::NoSuchTrap(99)));
+        let mut asked = 0;
+        let (went, r) = w.enter(Entry::Call, CALL_FROM, &odd, |r| {
+            asked += 1;
+            r.general[usize::from(TRAP.raw())] == 99
+        });
+        assert_eq!((went, asked), (Went::Back, 1));
+        assert_eq!(r.unwrap().general[usize::from(TRAP.raw())], 0);
+        // What the processor refused is passed on as it came.
+        let fault = Entry::Fault {
+            vector: 14,
+            error: 6,
+            address: 0x1234,
+        };
+        let (went, _) = w.enter(fault, ENTRY, &[], |_| panic!());
+        assert_eq!(
+            went,
+            Went::Fault(Faulted::Processor {
+                vector: 14,
+                error: 6,
+                address: 0x1234
+            })
+        );
+        let (went, _) = w.enter(Entry::Interrupt(40), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        // None of this wrote a word of memory or told the processor
+        // anything.
+        assert_eq!(*w.m.memory.words.borrow(), before);
+        assert_eq!((w.hw.cpu().roots.len(), w.hw.cpu().pages.len()), (1, 0));
+    }
+
+    /// What a call names is looked up and judged before anything is
+    /// done, and the answer is the error's number.
+    #[test]
+    fn a_call_is_refused_with_the_number_of_what_is_wrong_with_it() {
+        let mut w = runs();
+        let before = w.m.memory.words.borrow().clone();
+        let (seed, thread) = (w.frame_slot(first::SEED), w.thread_slot());
+        // The last slot the boot left empty: the cell fills from the first.
+        let free = w.b.told.free_slots.1 - 1;
+        assert!(cap(&w.b, free).is_none());
+        for (slot, method, words, answer) in [
+            // A method of another kind of object, and a number that
+            // is no method.
+            (seed, Method::ThreadSuspend, 0, Error::BadMethod),
+            (thread, Method::FrameUnmap, 0, Error::BadMethod),
+            // Arguments where there are none.
+            (seed, Method::FrameUnmap, 1, Error::BadArgument),
+            (seed, Method::FrameSeal, 6, Error::BadArgument),
+            (thread, Method::ThreadSuspend, 240, Error::BadArgument),
+            // A method this kernel does not read yet.
+            (seed, Method::FrameMap, 3, Error::Unsupported),
+            (thread, Method::ThreadResume, 0, Error::Unsupported),
+            // No capability there, and no slot.
+            (free, Method::FrameUnmap, 0, Error::EmptySlot),
+            (1 << 20, Method::FrameUnmap, 0, Error::InvalidSlot),
+        ] {
+            let (went, status) = w.method(slot, method, words);
+            assert_eq!(
+                (went, status),
+                (Went::Back, error(answer)),
+                "{method:?} on {slot}"
+            );
+        }
+        // A header that is none, a label that is none, traps not
+        // read yet.
+        for (set, answer) in [
+            (
+                vec![(TRAP, 0), (CAPABILITY, u64::from(seed)), (HEADER, 1 << 40)],
+                Error::BadArgument,
+            ),
+            (
+                vec![(TRAP, 0), (CAPABILITY, u64::from(seed)), (HEADER, 0xffff)],
+                Error::BadMethod,
+            ),
+            (vec![(TRAP, Trap::Recv.raw())], Error::Unsupported),
+            (vec![(TRAP, Trap::Signal.raw())], Error::Unsupported),
+        ] {
+            let set: Vec<_> = set
+                .into_iter()
+                .map(|(which, value)| {
+                    // A slot of the root CNode is named with all ones
+                    // above it.
+                    let value = if which == CAPABILITY {
+                        SlotAddr::root(value as u32).raw()
+                    } else {
+                        value
+                    };
+                    (which, value)
+                })
+                .collect();
+            let (went, r) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+            assert_eq!(r.unwrap().general[usize::from(TRAP.raw())], error(answer));
+        }
+        assert_eq!(*w.m.memory.words.borrow(), before);
+        assert_eq!((w.hw.cpu().roots.len(), w.hw.cpu().pages.len()), (1, 0));
+    }
+
+    /// `Frame.Unmap` made by the program: when the call has answered,
+    /// the page is out of the tables and this processor was told to
+    /// forget it.
+    #[test]
+    fn a_page_unmapped_by_a_call_is_forgotten_before_the_call_answers() {
+        let mut w = runs();
+        let seed = w.frame_slot(first::SEED);
+        let stack = w.frame_slot(first::STACK);
+        assert!(reachable(&w.m.memory, w.top)
+            .iter()
+            .any(|(at, _)| *at == first::SEED));
+        let (went, status) = w.method(seed, Method::FrameUnmap, 0);
+        assert_eq!((went, status), (Went::Back, 0));
+        assert_eq!(w.hw.cpu().pages, [first::SEED]);
+        let left = reachable(&w.m.memory, w.top);
+        assert!(left.iter().all(|(at, _)| *at != first::SEED));
+        // Nothing else went, and the core still runs the thread in
+        // the same table.
+        assert!(left.iter().any(|(at, _)| *at == first::STACK));
+        assert_eq!(w.hw.cpu().roots, [w.top]);
+        assert_eq!(
+            w.b.kernel.running(0).unwrap().thread,
+            Some(w.cell.thread.at().raw())
+        );
+        // There is no second mapping to take away.
+        let (went, status) = w.method(seed, Method::FrameUnmap, 0);
+        assert_eq!(went, Went::Back);
+        assert_ne!(status, 0);
+        assert_eq!(w.hw.cpu().pages, [first::SEED]);
+        // A frame that is written through cannot be sealed, and is
+        // still mapped after the call that asked.
+        let (went, status) = w.method(stack, Method::FrameSeal, 0);
+        assert_eq!(went, Went::Back);
+        assert_ne!(status, 0);
+        // The seed's frame, now mapped nowhere, can.
+        let (went, status) = w.method(seed, Method::FrameSeal, 0);
+        assert_eq!((went, status), (Went::Back, 0));
+        let c = cap(&w.b, seed).unwrap();
+        assert!(c.object.is_sealed(w.b.kernel.mem()).unwrap());
+    }
+
+    /// A thread that suspends itself leaves the core: the kernel's
+    /// own table is loaded, the answer waits in its registers, and
+    /// it goes on after the call when it runs again, whether its
+    /// registers stayed on the core or were saved meanwhile.
+    #[test]
+    fn a_thread_that_suspends_itself_leaves_the_core_and_goes_on_after_the_call() {
+        for saved in [false, true] {
+            let mut w = runs();
+            let thread = w.thread_slot();
+            let name = SlotName {
+                cnode: w.b.root,
+                index: thread,
+            };
+            let (went, status) = w.method(thread, Method::ThreadSuspend, 0);
+            assert_eq!((went, status), (Went::Idle, 0));
+            assert_eq!(w.hw.cpu().roots, [w.top, KERNEL_ROOT]);
+            assert_eq!(w.b.kernel.running(0).unwrap().thread, None);
+            assert_eq!(w.b.kernel.can_run(w.cell.thread), Ok(false));
+            let mut expected = registers::Registers {
+                instruction: CALL_FROM,
+                ..Default::default()
+            };
+            expected.general[usize::from(CAPABILITY.raw())] = SlotAddr::root(thread).raw();
+            expected.general[usize::from(HEADER.raw())] =
+                MessageInfo::new(Method::ThreadSuspend.raw(), 0, 0)
+                    .unwrap()
+                    .raw();
+            if saved {
+                // The kernel has the registers saved: they are in the
+                // thread, and no longer the machine's.
+                assert_eq!(w.b.kernel.save_registers(0, &mut w.hw), Ok(true));
+                assert!(w.hw.registers_mut().is_none());
+                let area = registers::area(w.b.kernel.mem(), w.cell.thread).unwrap();
+                assert_eq!(registers::read(w.b.kernel.mem(), area), Ok(expected));
+            }
+            w.b.kernel.resume(name).unwrap();
+            assert_eq!(w.b.kernel.dispatch(0, &mut w.hw, w.cell.thread), Ok(true));
+            assert_eq!(w.hw.cpu().roots, [w.top, KERNEL_ROOT, w.top]);
+            let frame = w.hw.depart(w.b.kernel.mem(), w.cell.thread).unwrap();
+            assert_eq!(registers::leave(&expected), Ok(frame), "saved {saved}");
+            assert_eq!(w.hw.broken(), None);
+        }
+    }
+
+    /// A thread whose saved extended registers the processor refuses
+    /// does not leave the kernel with another state, until whoever
+    /// runs the core has taken the refusal up.
+    #[test]
+    fn the_core_does_not_leave_for_a_thread_whose_saved_state_was_refused() {
+        let mut w = runs();
+        let thread = w.thread_slot();
+        let name = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        assert_eq!(w.method(thread, Method::ThreadSuspend, 0).0, Went::Idle);
+        assert_eq!(w.b.kernel.save_registers(0, &mut w.hw), Ok(true));
+        // The area says something was saved there, and the processor
+        // will not take it.
+        let body = w.cell.thread.body(w.b.kernel.mem()).unwrap().raw();
+        let word = body + 4096 + w.b.facts.extended.saved_word();
+        w.hw.cpu_mut().memory.store(word, 1);
+        w.hw.cpu_mut().refuses = true;
+        w.b.kernel.resume(name).unwrap();
+        assert_eq!(w.b.kernel.dispatch(0, &mut w.hw, w.cell.thread), Ok(true));
+        for _ in 0..2 {
+            assert_eq!(
+                w.hw.depart(w.b.kernel.mem(), w.cell.thread),
+                Err(Depart::State(w.cell.thread))
+            );
+        }
+        assert_eq!(w.hw.refused(), Some(w.cell.thread));
+        assert!(w.hw.depart(w.b.kernel.mem(), w.cell.thread).is_ok());
+    }
+
+    /// A thread that was stopped before its call was read has made
+    /// no call: nothing is done, the core leaves it, and its
+    /// registers are those of a thread about to make the call.
+    #[test]
+    fn a_call_of_a_thread_that_was_stopped_is_not_made_and_is_made_again_later() {
+        let mut w = runs();
+        let (seed, thread) = (w.frame_slot(first::SEED), w.thread_slot());
+        let name = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        // Somebody else stops it while it is on its way in.
+        w.b.kernel.suspend(name).unwrap();
+        let before = w.m.memory.words.borrow().clone();
+        let info = MessageInfo::new(Method::FrameUnmap.raw(), 0, 0).unwrap();
+        let set = [
+            (TRAP, Trap::Call.raw()),
+            (CAPABILITY, SlotAddr::root(seed).raw()),
+            (HEADER, info.raw()),
+        ];
+        let (went, r) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+        assert_eq!(went, Went::Idle);
+        let r = r.unwrap();
+        assert_eq!(r.instruction, first::TRAP_PAGE);
+        assert_eq!(r.general[usize::from(TRAP.raw())], Trap::Call.raw());
+        assert_eq!(w.hw.cpu().roots, [w.top, KERNEL_ROOT]);
+        assert!(w.hw.cpu().pages.is_empty());
+        // Only the core's own note of what it runs changed.
+        let changed: Vec<u64> =
+            w.m.memory
+                .words
+                .borrow()
+                .iter()
+                .filter(|(at, word)| before.get(*at) != Some(*word))
+                .map(|(at, _)| *at)
+                .collect();
+        // (the thread, its space and the top table, each with its
+        // birth stamp, in the core's own block).
+        assert_eq!(changed.len(), 6, "{changed:x?}");
+        assert_eq!(changed[5] - changed[0], 40, "{changed:x?}");
+        assert!(reachable(&w.m.memory, w.top)
+            .iter()
+            .any(|(at, _)| *at == first::SEED));
+        // When it runs again it makes the call, which is then made.
+        w.b.kernel.resume(name).unwrap();
+        assert_eq!(w.b.kernel.dispatch(0, &mut w.hw, w.cell.thread), Ok(true));
+        let frame = w.hw.depart(w.b.kernel.mem(), w.cell.thread).unwrap();
+        assert_eq!(frame.rip, first::TRAP_PAGE);
+        let (went, status) = w.method(seed, Method::FrameUnmap, 0);
+        assert_eq!((went, status), (Went::Back, 0));
+        assert_eq!(w.hw.cpu().pages, [first::SEED]);
+    }
 }

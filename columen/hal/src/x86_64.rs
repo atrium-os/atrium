@@ -27,7 +27,8 @@
 //! into the kernel, to stop the machine.
 
 use crate::amdvi;
-use crate::registers;
+use crate::descriptors::Frame;
+use crate::registers::{self, Registers};
 use columen_core::{Hardware, Header, Mem, MAX_CORES, THREAD_EXTENDED};
 
 /// The address of a top table that has the kernel's half. Only this
@@ -109,6 +110,18 @@ pub enum Broken {
     NoFirstState,
 }
 
+/// Why a core cannot leave for a thread ([`Machine::depart`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Depart {
+    /// The processor refused this thread's saved extended registers
+    /// and nobody has taken that up.
+    State(Header),
+    /// The registers are none a thread may leave with.
+    Registers(registers::Refused),
+    /// The thread does not read as an object.
+    BadObject,
+}
+
 /// One IOMMU, as the machine drives it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Unit {
@@ -166,6 +179,10 @@ pub struct Machine<C> {
     /// The thread whose saved registers the processor refused, until
     /// somebody asks.
     refused: Option<Header>,
+    /// The general registers of the thread that last entered the
+    /// kernel on this core, while they are nowhere else: not yet
+    /// written to its thread, not yet loaded for it to go on.
+    general: Option<Registers>,
     units: [Option<Unit>; MAX_UNITS],
     /// The table in the root register, if a cell's.
     loaded: Option<TopTable>,
@@ -217,6 +234,7 @@ impl<C: Cpu> Machine<C> {
             fresh: setup.fresh,
             saved_word: setup.saved_word,
             refused: None,
+            general: None,
             units,
             loaded: None,
             learned: None,
@@ -282,6 +300,54 @@ impl<C: Cpu> Machine<C> {
     /// it runs at all.
     pub fn refused(&mut self) -> Option<Header> {
         self.refused.take()
+    }
+
+    /// A thread entered the kernel on this core with these registers
+    /// (the entry code's frame and the two bases). They are the
+    /// machine's until the thread goes on with them ([`Self::depart`])
+    /// or the kernel has them saved or dropped
+    /// ([`Hardware::unload_registers`]).
+    pub fn arrive(&mut self, registers: Registers) {
+        self.general = Some(registers);
+    }
+
+    /// The registers of the thread that entered, to answer its call
+    /// in. `None` once they were saved to the thread or dropped.
+    pub fn registers_mut(&mut self) -> Option<&mut Registers> {
+        self.general.as_mut()
+    }
+
+    /// What the entry code restores so that `thread`, which the core
+    /// runs, goes on: the registers it entered with, as they are
+    /// now, or those its thread keeps if it did not enter here since
+    /// they were loaded. They stay the machine's, for the next entry
+    /// to replace.
+    ///
+    /// # Errors
+    /// The thread whose saved extended registers the processor
+    /// refused and nobody took up ([`Self::refused`]): it must not
+    /// run with another state than its own. Registers no thread may
+    /// leave with (`registers::leave`). A thread that does not read
+    /// as an object.
+    pub fn depart<M: Mem>(&mut self, mem: &M, thread: Header) -> Result<Frame, Depart> {
+        if let Some(refused) = self.refused {
+            return Err(Depart::State(refused));
+        }
+        let registers = match self.general {
+            Some(registers) => registers,
+            None => {
+                let area = registers::area(mem, thread).map_err(|_| Depart::BadObject)?;
+                let mut words = [0u64; 20];
+                for (i, word) in (0u64..).zip(words.iter_mut()) {
+                    let at = area.word(i).ok_or(Depart::BadObject)?;
+                    *word = self.cpu.load_word(at.raw());
+                }
+                let registers = registers::from_words(&words).ok_or(Depart::BadObject)?;
+                self.general = Some(registers);
+                registers
+            }
+        };
+        registers::leave(&registers).map_err(Depart::Registers)
     }
 
     /// Where a thread's extended registers are kept.
@@ -464,6 +530,10 @@ impl<C: Cpu> Hardware for Machine<C> {
         if !self.own(core) {
             return;
         }
+        // Whatever general registers were kept here were another
+        // thread's, saved or dropped before this call; this thread's
+        // are read from where it keeps them when it leaves.
+        self.general = None;
         // The word is read as the processor wrote it, not through the
         // kernel's memory: the save that set it went the same way.
         match Self::area(mem, thread) {
@@ -496,12 +566,26 @@ impl<C: Cpu> Hardware for Machine<C> {
         if !self.own(core) {
             return;
         }
+        // The general registers of the thread that entered go with
+        // the others, or nowhere.
+        let general = self.general.take();
         // With no thread to save into there is nothing to do: the
         // next load replaces every register the mask names.
         let Some(thread) = into else { return };
         match Self::area(mem, thread) {
             Some(area) => self.cpu.save(area, self.mask),
             None => self.fail(Broken::BadObject),
+        }
+        let Some(general) = general else { return };
+        let Ok(area) = registers::area(mem, thread) else {
+            self.fail(Broken::BadObject);
+            return;
+        };
+        for (i, word) in (0u64..).zip(registers::words(&general)) {
+            match area.word(i) {
+                Some(at) => self.cpu.store_word(at.raw(), word),
+                None => self.fail(Broken::BadObject),
+            }
         }
     }
 

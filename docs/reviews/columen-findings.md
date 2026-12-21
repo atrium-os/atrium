@@ -3077,3 +3077,28 @@ Review of part 2 (351bd36): no High. Taken in the same day:
 
 Planted faults for these: 8 (judge left out of the core, judge that accepts
 everything or short words, five in the early tables), all found.
+
+Review of 90426c2: C-H3d-4 and C-H3d-5 closed. Owed before H4: no `core::fmt` on
+any path from `columen_trap` or a handler with a stack of its own, and the
+stack check refusing every call through a pointer reachable from them; the
+assumption stands in `columen/TRUSTED.md` until then. No second source for
+frame sizes is wanted.
+
+## Step H3 (d), part 3a: entries from a program, on the host (2026-12-22)
+
+As built: columen-hal.md §10j. Mine:
+
+- **C-H3d-6 (note, for the review).** A record waits for every core the kernel
+  has memory for, and until H4 only one runs. `call::entered` answers for the
+  others with a hardware that does nothing (`NotStarted`). True while they have
+  never loaded a table; it has to go when they start.
+- **C-H3d-7 (open, design).** Where each method's arguments lie in the message
+  words is not written anywhere. Three methods without arguments are read;
+  the rest answer `Unsupported`.
+- **C-H3b-1 closed**: `depart` refuses a thread whose saved state was refused
+  until that is taken up (planted fault c12).
+
+Planted faults: 21 in `call.rs` and the machine's registers, 20 found. Not
+reachable yet: the answer of a call that was preempted (no method read so far
+takes steps). First escape, closed: the registers read from the thread at a
+first departure are the machine's afterwards.

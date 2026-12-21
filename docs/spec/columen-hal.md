@@ -1466,6 +1466,62 @@ to know them; nothing is mapped below 2 MiB.
 **Owed**: the scheduler's time step needs a measured rate where the processor
 names none (every AMD one): against the ACPI timer or the HPET, at H4.
 
+### 10j. As built (H3 step (d), part 3a: entries from a program, on the host, 2026-12-22)
+
+Part 3 is in two pushes. This one is everything about an entry from a program
+that a host can decide; the next puts it into the image with a root task.
+
+**The machine keeps the general registers** (`hal/src/x86_64.rs`). The image
+gives it what the entry code saved (`Machine::arrive`), the call is answered in
+them (`registers_mut`), and `depart(mem, thread)` answers the frame to restore
+(`registers::leave`), reading the registers from the thread if the machine has
+none, as at a thread's first run. When the kernel has a core's registers
+unloaded, the general ones are written to the thread with the extended ones, or
+dropped with them; when it has a thread's loaded, the machine forgets what it
+kept. A core that stops running a thread keeps its registers until another
+thread needs the core, as the kernel proper already has it for the extended
+ones. **`depart` refuses a thread whose saved extended registers the processor
+would not load until `refused()` was taken up** (C-H3b-1): such a thread never
+runs with another state by oversight.
+
+**An entry** (`kernel/src/call.rs`, `entered`): a fault of the processor's is
+handed back as the thread's fault; an interrupt goes back (nothing is asked of
+a device yet); a `SYSCALL` is judged inside `Kernel::run` by where its two
+bytes lie (`judge_trap`), so a thread that was stopped on its way in makes no
+call: its instruction pointer is put back on the instruction, and the call is
+made if it runs again. A call from outside the trap page is the thread's fault
+and reads nothing. From the page, the trap number, the capability (a
+`SlotAddr`, looked up from the thread's root CNode) and the message header are
+read from the registers once; the answer is written to the status register, 0
+or the error's number. A call that takes something away has answered only when
+`retire` says every core has forgotten it; until other cores are started (H4)
+the running core answers for them, since a core that never ran has nothing to
+forget. What this kernel does not do yet stops the machine with a name
+(`Went::Unbuilt`: trap dispatch, an answer for a thread whose registers left the
+core, a record nobody answers) instead of going on as if it had.
+
+**What is read so far.** The traps `Call` on an object and `Yield`; the methods
+without arguments, `Frame.Unmap`, `Frame.Seal`, `Thread.Suspend`. Every other
+trap and method of the ABI answers `Unsupported`; a method of another kind of
+object or an unknown label `BadMethod`; argument words where there are none
+`BadArgument`; an unknown trap number is the thread's fault, unless a test
+image claims the number (its own print call). **Where each method's arguments
+lie in the message words is not specified yet** (the kernel spec says only
+that capability arguments are slot words): that is a design note of its own
+before the rest is read.
+
+**Checked on the host** (`kernel/tests/boot.rs`, the first cell on real tables,
+the real `Machine` over a processor that records): the core leaves for the
+first cell with exactly the registers it was given; a trap is a call from every
+place in the trap page and a fault from the image, from the page's last byte
+and from before it, and none of that writes a word or tells the processor
+anything; each refusal's number; `Frame.Unmap` has the page out of the tables
+and this processor told to forget it when the call answers; a thread that
+suspends itself leaves the core with the kernel's own table loaded and goes on
+after the call when it runs again, with its registers kept on the core or saved
+to the thread between; a thread stopped before its call makes it later; the
+refused state.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

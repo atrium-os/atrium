@@ -26,6 +26,7 @@ use columen_hal::ram::{Firmware, Ram, Words};
 use columen_hal::syscall;
 use core::fmt::Write;
 
+pub mod call;
 pub mod first;
 pub mod own;
 pub mod trap;
