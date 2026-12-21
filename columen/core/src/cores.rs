@@ -822,6 +822,7 @@ impl<M: Mem> Kernel<M> {
         // command of its own (a table cut loose): it waits for what
         // was queued before, and this is what tells it so.
         if cb::IOMMU.get(waiting) != 0 {
+            self.asked = self.posted;
             hw.device_wait(self.posted);
         }
         if others != 0 {
@@ -904,11 +905,18 @@ impl<M: Mem> Kernel<M> {
     /// the wait request of the record with this serial number: clear
     /// its bit in that record and in every older one, and in no newer
     /// one, whose commands lie behind in the queue (review finding
-    /// C-K5a-6). Returns whether any record was answered.
+    /// C-K5a-6). Returns whether any record was answered: none is when
+    /// an earlier report of a newer record has answered them already.
     ///
     /// # Errors
-    /// A fault if a block is not memory.
+    /// `BadAddress` with the number for a serial number newer than any
+    /// wait request the IOMMU was given: the hardware or the code that
+    /// reads it is wrong, and no record is answered. A fault if a block
+    /// is not memory.
     pub fn iommu_answered(&mut self, serial: u64) -> Result<bool, Fault> {
+        if serial > self.asked {
+            return Err(Fault::BadAddress(serial));
+        }
         let mut any = false;
         for core in self.telling() {
             let block = self.block(core)?;

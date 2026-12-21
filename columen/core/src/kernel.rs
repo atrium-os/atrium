@@ -293,6 +293,9 @@ pub struct Kernel<M: Mem> {
     pub(crate) cores: Option<CoreMemory>,
     /// Records posted so far.
     pub(crate) posted: u64,
+    /// The serial number of the newest record whose wait request went
+    /// to the IOMMU.
+    pub(crate) asked: u64,
     /// The core whose call is in progress. Not state: set and cleared
     /// by `run` under the lock.
     pub(crate) caller: Option<u32>,
@@ -491,6 +494,7 @@ impl<M: Mem> Kernel<M> {
                 emptied: None,
                 cores: b.cores,
                 posted: 0,
+                asked: 0,
                 caller: None,
                 step_from: 0,
                 most: 0,

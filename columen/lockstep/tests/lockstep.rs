@@ -7245,6 +7245,9 @@ fn the_iommus_report_answers_no_record_newer_than_it_names() {
     assert!(w.model.obj_view(leaf_obj).unwrap().kind.is_some());
     // The same report again answers nothing.
     assert!(!w.kernel.iommu_answered(older.serial).unwrap());
+    // A report of a record the IOMMU was never asked about is a fault
+    // and answers nothing, the newer record least of all.
+    assert!(w.kernel.iommu_answered(newer.serial + 1).is_err());
     assert!(w.kernel.record(0).unwrap().waiting >> 63 == 1);
     assert!(w.iommu_serve_next());
     assert_eq!(w.retire(0), Some(JoinOutcome::Done));
