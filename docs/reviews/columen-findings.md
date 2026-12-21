@@ -2588,15 +2588,29 @@ asserts that some are.
 **Review of the second and third parts** (efeb921, fb26adc): nothing above Low.
 Open:
 
-- **C-H0-1 (Low).** Boot does not yet refuse a device range that overlaps the
-  core blocks or the kernel-half template. Asked for: one list of ranges the
-  kernel owns (image, stacks, kernel tables, the IOMMU's device table and
-  command buffer, BootInfo) in `Boot`, checked against ordinary and device
-  memory at boot and refused by `Mem` for stores, with a planted fault for each
-  use.
-- **C-H0-2 (Low).** No random world has two device ranges. Asked for: one with a
-  root CNode large enough, so that retype from one range while the other is
-  held, and a watermark reset of one while the other has holds, are reached.
+- **C-H0-1 (Low), built.** Boot did not refuse every overlap among the things
+  it is told of, and knew nothing of the kernel's other memory. Now `Boot.owned`
+  lists the ranges the kernel owns besides (image, stacks, its own tables, the
+  IOMMU's tables, what the loader left), and boot refuses any two of all the
+  named things that overlap: ordinary memory, each device range, each header,
+  the root CNode, the cores' blocks, the words of the kernel's half, each owned
+  range. `Fenced` (core `mem.rs`) is memory that refuses every load, store and
+  zeroing that touches an owned range; the kernel binary runs on it. Tests
+  `boot_refuses_memory_of_the_kernels_that_is_anything_else_too`,
+  `fenced_memory_refuses_every_word_of_an_owned_range`. Planted faults
+  (`/tmp/k1m/runown.py`): 9, all found.
+- **C-H0-2 (Low), built.** Every other device world of
+  `three_cores_remove_wait_and_answer_alike_in_both` has two device ranges (the
+  address space moves into the third CNode to make room in the root). The two
+  cross-range cases, a frame made from one range and one range starting again
+  while a record holds the other, are rare in the gate's short run (0 and 1 in
+  166 worlds), so that run only counts them and asserts them in a long run
+  (12 million steps: 31 and 16). They are certain in the written test
+  `a_held_range_of_device_memory_does_not_hold_another`, both ways round.
 
-The trap page: design note in `docs/spec/columen-hal.md` §5a, sent for review
-before code.
+The trap page: design note in `docs/spec/columen-hal.md` §5a, reviewed before
+code: nothing High. C-TP-1 (Medium: the whole trap instruction must lie in the
+page; `Map` is refused on overlap, not on equal addresses; no 32-bit entry),
+C-TP-2 (Low: every `0F 05` in the page is an entry, so the page holds only
+stubs and its build checks that), and registering needs REVOKE on the space.
+All in the note; open until built.

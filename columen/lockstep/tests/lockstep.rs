@@ -574,6 +574,7 @@ impl World {
         ];
         let boot = Boot {
             kernel_half: Some(template),
+            owned: &[],
             root_header: Phys::new(ROOT_HEADER).unwrap(),
             root_body: Phys::new(ROOT_BODY).unwrap(),
             root_slot_bits: SLOT_COUNT_BITS,
@@ -5897,7 +5898,16 @@ fn device_world_in(mut w: Box<World>) -> (Box<World>, ObjId, ObjId) {
     let u = S::BOOT_UNTYPED_SLOT;
     let dev = S::device_untyped_slot();
     let at = |cnode, index| SlotRef { cnode, index };
-    make(&mut w, u, Kind::AddressSpace, 0, vec![root(2)]);
+    // With a second range of device memory, its capability is where
+    // the address space otherwise goes: the space is then made last,
+    // in the third CNode.
+    let second_range = Some(S::device_untyped_slot_of(1)).filter(|s| {
+        let cap = w.model.slot_view(*s).ok().and_then(|v| v.cap);
+        cap.is_some_and(|c| w.model.is_device(c.obj))
+    });
+    if second_range.is_none() {
+        make(&mut w, u, Kind::AddressSpace, 0, vec![root(2)]);
+    }
     make(&mut w, u, Kind::CNode, 0, vec![root(3)]);
     let second = object(&w, root(3));
     make(
@@ -5910,6 +5920,12 @@ fn device_world_in(mut w: Box<World>) -> (Box<World>, ObjId, ObjId) {
     make(&mut w, u, Kind::PageTable, 0, vec![at(second, 3)]);
     make(&mut w, u, Kind::CNode, 0, vec![at(second, 4)]);
     let third = object(&w, at(second, 4));
+    let space = if second_range.is_some() {
+        make(&mut w, u, Kind::AddressSpace, 0, vec![at(third, 4)]);
+        at(third, 4)
+    } else {
+        root(2)
+    };
     let chain = [
         TableAt::Top,
         TableAt::Lower,
@@ -5917,7 +5933,7 @@ fn device_world_in(mut w: Box<World>) -> (Box<World>, ObjId, ObjId) {
         TableAt::Under(object(&w, at(second, 2))),
     ];
     for (i, place) in chain.into_iter().enumerate() {
-        w.apply(&Op::MapTable(at(second, i as u16), root(2), place))
+        w.apply(&Op::MapTable(at(second, i as u16), space, place))
             .unwrap();
     }
     w.apply(&Op::MakeDomain(u, S::iommu_control_slot(), at(second, 5)))
@@ -5934,6 +5950,9 @@ fn device_world_in(mut w: Box<World>) -> (Box<World>, ObjId, ObjId) {
         vec![at(third, 1), at(third, 2)],
     );
     make(&mut w, dev, Kind::Frame, 13, vec![at(third, 3)]);
+    if let Some(range) = second_range {
+        make(&mut w, range, Kind::Frame, 0, vec![at(third, 5)]);
+    }
     (w, second, third)
 }
 
@@ -7307,6 +7326,12 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
     let worlds = steps() / 8 / PER_WORLD;
     let mut total = CoreSeen::default();
     let (mut interrupts, mut forgets, mut dropped, mut spaces, mut devices) = (0, 0, 0, 0, 0);
+    #[derive(Default, Debug)]
+    struct TwoRanges {
+        made_beside_held: u64,
+        reset_beside_held: u64,
+    }
+    let mut two_ranges = TwoRanges::default();
     // One world alone, to look at a failure.
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
         .ok()
@@ -7319,14 +7344,53 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
         let mut w = match seed % 3 {
             0 => grant_world_in(Box::new(World::boot_cores(false))).0,
             1 => dma_world_in(Box::new(World::boot_cores(false))).0,
+            // Every other one with two ranges of device memory (review
+            // finding C-H0-2).
+            _ if seed % 2 == 0 => {
+                device_world_in(Box::new(World::boot_regions(
+                    BIG_BITS, true, false, 2, true,
+                )))
+                .0
+            }
             _ => device_world_in(Box::new(World::boot_cores(true))).0,
+        };
+        let ranges: Vec<ObjId> = [0, 1]
+            .into_iter()
+            .filter_map(|n| w.model.slot_view(S::device_untyped_slot_of(n)).unwrap().cap)
+            .filter(|c| w.model.is_device(c.obj))
+            .map(|c| c.obj)
+            .collect();
+        // Where a range's next frame comes from, and whether a record
+        // holds the range.
+        let range = |w: &World, r: ObjId| {
+            let mark = w
+                .headers
+                .get(&r.0)
+                .map_or(0, |h| h.watermark(w.kernel.mem()).unwrap());
+            // Held: a frame made from it is named by a record.
+            let held = (0..OBJS as u16).any(|id| {
+                let o = w.model.obj_view(ObjId(id)).unwrap();
+                o.held != 0 && o.parent == Some(r)
+            });
+            (mark, held)
         };
         for _ in 0..PER_WORLD {
             // A world whose last CNode is gone has nothing to call with.
             if w.cnodes().is_empty() {
                 break;
             }
+            let before: Vec<(u64, bool)> = ranges.iter().map(|r| range(&w, *r)).collect();
             core_step(&mut w, &mut rng);
+            if let [a, b] = before[..] {
+                let after = [range(&w, ranges[0]), range(&w, ranges[1])];
+                for (i, was) in [a, b].into_iter().enumerate() {
+                    let (now, other) = (after[i], 1 - i);
+                    let other_held = before[other].1 && after[other].1;
+                    two_ranges.made_beside_held += u64::from(now.0 > was.0 && other_held);
+                    two_ranges.reset_beside_held +=
+                        u64::from(now.0 == 0 && was.0 != 0 && other_held);
+                }
+            }
         }
         w.settle();
         for id in 0..OBJS as u16 {
@@ -7375,6 +7439,14 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
         );
     }
     assert!(interrupts > 0 && dropped > 0 && spaces > 0 && devices > 0);
+    // With two ranges: a frame made from one, and one that starts
+    // again from its beginning, while a record holds the other.
+    // Both are rare in a short run and each has its written test
+    // (`a_held_range_of_device_memory_does_not_hold_another`).
+    println!("{two_ranges:?}");
+    if steps() >= 4_000_000 {
+        assert!(two_ranges.made_beside_held > 0 && two_ranges.reset_beside_held > 0);
+    }
 }
 
 fn slot(cnode: ObjId, index: u16) -> SlotRef {
@@ -7619,6 +7691,91 @@ fn two_ranges_of_device_memory_are_two_objects() {
     assert_eq!(w.apply(&Op::Revoke(first, 100)), Ok(true));
     assert!(w.model.slot_view(frames[0]).unwrap().cap.is_none());
     assert!(w.model.slot_view(frames[2]).unwrap().cap.is_some());
+}
+
+/// Two ranges of device memory beside three cores: a record that
+/// holds a frame of one range holds that range and not the other,
+/// which goes on handing out frames and starts again from its
+/// beginning meanwhile (review finding C-H0-2).
+#[test]
+fn a_held_range_of_device_memory_does_not_hold_another() {
+    let booted = Box::new(World::boot_regions(BIG_BITS, true, false, 2, true));
+    let (mut w, second, third) = device_world_in(booted);
+    let (space, leaf) = (slot(third, 4), object(&w, slot(second, 3)));
+    let ranges = [S::device_untyped_slot_of(0), S::device_untyped_slot_of(1)];
+    let (first, other) = (
+        [slot(third, 1), slot(third, 2), slot(third, 3)],
+        [slot(third, 5), slot(third, 6)],
+    );
+    let make = |untyped, bits, dst| Op::Retype {
+        untyped,
+        kind: Kind::Frame,
+        bits,
+        dsts: vec![dst],
+    };
+    let mark = |w: &World, r: usize| {
+        w.headers[&object(w, ranges[r]).0]
+            .watermark(w.kernel.mem())
+            .unwrap()
+    };
+    // Each way round: a frame of range `held` is mapped, loaded by
+    // core 1 and deleted, so that a record holds it.
+    for (held, frame, rest, free, free_bits, spare) in [
+        (0, first[0], &first[1..], 1, DEVICE2_BITS, other[1]),
+        (1, other[0], &other[1..], 0, DEVICE_BITS, first[0]),
+    ] {
+        let map = Op::Map(frame, space, leaf, Access::Write, None);
+        assert_eq!(by(&mut w, 0, map), JoinOutcome::Done);
+        assert_eq!(w.touch(1, frame), Some(true));
+        assert_eq!(by(&mut w, 0, Op::Delete(frame, 10)), JoinOutcome::Waiting);
+        for f in rest {
+            if w.model.slot_view(*f).unwrap().cap.is_some() {
+                assert_eq!(by(&mut w, 2, Op::Delete(*f, 10)), JoinOutcome::Done);
+            }
+        }
+        // The other range: one more frame, then all of them gone and
+        // the whole range as one frame, from its beginning.
+        let before = mark(&w, free);
+        assert!(before > 0);
+        assert_eq!(
+            by(&mut w, 2, make(ranges[free], 12, spare)),
+            JoinOutcome::Done
+        );
+        assert_eq!(mark(&w, free), before + (1 << 12));
+        let theirs = if free == 1 { &other[..] } else { &first[..] };
+        for f in theirs {
+            if w.model.slot_view(*f).unwrap().cap.is_some() {
+                assert_eq!(by(&mut w, 2, Op::Delete(*f, 10)), JoinOutcome::Done);
+            }
+        }
+        assert_eq!(mark(&w, free), 0);
+        let whole = make(ranges[free], free_bits, theirs[0]);
+        assert_eq!(by(&mut w, 2, whole), JoinOutcome::Done);
+        assert_eq!(w.devices[&object(&w, theirs[0]).0].1, 0);
+        // The held range has no capability to a frame left and does
+        // not start again until core 1 has answered.
+        let held_bits = if held == 0 { DEVICE_BITS } else { DEVICE2_BITS };
+        let again = make(ranges[held], held_bits, frame);
+        assert!(mark(&w, held) > 0);
+        assert_eq!(by(&mut w, 2, again.clone()), JoinOutcome::Busy);
+        assert_eq!(w.settle_one(0), Ok(true));
+        assert_eq!(mark(&w, held), 0);
+        if held == 0 {
+            // For the second round: the first range in pages again,
+            // and one page of the second.
+            assert_eq!(by(&mut w, 2, Op::Delete(theirs[0], 10)), JoinOutcome::Done);
+            assert_eq!(
+                by(&mut w, 2, make(ranges[1], 12, other[0])),
+                JoinOutcome::Done
+            );
+            assert_eq!(
+                by(&mut w, 2, make(ranges[0], 12, first[1])),
+                JoinOutcome::Done
+            );
+        } else {
+            assert_eq!(by(&mut w, 2, again), JoinOutcome::Done);
+        }
+    }
 }
 
 /// A frame of device memory named by a record holds its region: the

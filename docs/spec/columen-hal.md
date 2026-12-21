@@ -255,7 +255,11 @@ who checks what. This note settles those. It is built model first.
   4 KiB frame that is sealed and that this very capability maps executable into
   `space` now. The address is read from the capability's mapping record. So there
   is no address argument to validate, and nothing else can be at that address when
-  the call is made. Rights: WRITE on the space (as `Map`), READ on the frame.
+  the call is made. Rights: WRITE and REVOKE on the space, READ on the frame. The
+  registration is for good and cannot be taken back, so it needs the owner's right
+  ("a call needs what its effect needs"; the review's answer). It costs a maker
+  nothing: it registers before it hands out copies with WRITE, and the copy a thread
+  holds in its own slot never has REVOKE.
 - **What the address space keeps**: the address; the frame as object and birth stamp;
   whether dispatch is on and its offset in the page. Four words of the address space
   object, zero until set. A frame made later from the same memory has another birth
@@ -266,8 +270,11 @@ who checks what. This note settles those. It is built model first.
   that is given its own space capability with nothing set could register a page of
   its own making only if it can also make sealed executable memory, which takes a
   ticket or a bound grant; a maker that sets the page first closes that too.
-- **The address stays the page's.** `Map` whose range covers the registered address
-  is refused (`MappingConflict`) unless the frame is the registered one (object and
+  Unmapping the page or deleting the frame's last capability leaves the address
+  space with no traps for good; anyone with WRITE on the space could harm it as much
+  in other ways.
+- **The address stays the page's.** `Map` whose range overlaps the registered page
+  (an overlap of ranges, not equal addresses: review finding C-TP-1) is refused (`MappingConflict`) unless the frame is the registered one (object and
   birth stamp) and the access is executable. A 2 MiB frame over the address is
   therefore refused too. `MapTable` is not refused: a table goes in empty (§3.6), so
   it brings no mapping to the address, and a table above the address is needed to
@@ -281,8 +288,11 @@ who checks what. This note settles those. It is built model first.
   `Kernel::judge_trap(core, at, length)` under the lock, after the check that the
   core's thread still runs (`Ran::Stopped` comes first, C41-1). `at` is the address
   of the trap instruction, which the entry stub computes from the saved return
-  address and the fixed length of the instruction it was entered by; both ends of the
-  instruction must lie in the page of the address space the core runs. Answers:
+  address and the fixed length of the instruction it was entered by; the whole
+  instruction must lie in the page of the address space the core runs: with the page
+  at `A`, `A <= at` and `at + length <= A + 4096`. A `SYSCALL` whose first byte is
+  the last of the page before, or whose second byte is the first of the page after,
+  is not from the page: the attacker maps the neighbour (C-TP-1). Answers:
   `Call` (go on to decode the call), `Dispatch(entry)` (dispatch is on and the trap
   came from elsewhere: resume the thread at `entry`), `Fault` (deliver
   `TrapOutsideTrapPage`). An address space with no page set answers `Fault` to every
@@ -295,6 +305,16 @@ who checks what. This note settles those. It is built model first.
   address in RCX and the flags in R11, which is what the personality library needs,
   and no other register is touched. arm64 needs a place for the return address
   (`SVC` overwrites no register) and is decided with the arm64 layer.
+- **No other way in.** A `SYSCALL` made in 32-bit mode enters at another address
+  (`CSTAR`), which is a stub that raises the fault; the kernel's descriptor table has
+  no 32-bit user code segment, so no thread gets there by a far jump either.
+  `SYSENTER` and `INT` to a vector that is not an exception fault in the processor.
+- **What the page holds** (C-TP-2): every pair of bytes `0F 05` in the page is an
+  entry the kernel accepts, wherever it lies, in an immediate too. The page holds
+  only the stubs, and the build of the library that supplies it fails when the pair
+  occurs anywhere but as a stub's own instruction (on arm64, any `SVC` word that is
+  not a stub's). Binding each method to an offset in the page, as OpenBSD binds call
+  numbers to call sites, is left for later.
 - **Refusals**: `WrongKind` (not a frame and an address space; a device frame),
   `NoRights`, `AlreadyBound`, `BadArgument` (not 4 KiB, not sealed, not mapped
   executable into this space by this capability, mapping no longer live, offset out
@@ -306,15 +326,24 @@ who checks what. This note settles those. It is built model first.
   was set. `Joined` gets a step "the thread a core runs traps, from the page or
   from elsewhere" with the three answers, taken after the stopped check. The address
   rule is the kernel's alone: written tests in the core (another frame, the same
-  frame readable, a large frame over the address, the registered frame again after
+  frame readable, a 2 MiB frame whose range holds the address but does not begin
+  there, a trap that begins one byte before the page and one that ends one byte
+  after it, the registered frame again after
   an unmap, a new frame from the same memory), and in lockstep a check after every
   step that the entry at a registered address is empty or maps the registered frame
   executable.
 - **Planted faults**: second call accepted; unsealed frame accepted; address taken
   from an argument and not the record; birth stamp not compared at `Map`; large
   frame over the address accepted; judgement before the stopped check; no page
-  answers `Call`; only the first byte of the instruction checked; dispatch offset
-  not bounded.
+  answers `Call`; only the first byte of the instruction checked; only the last;
+  equal addresses in place of overlap at `Map`; WRITE alone enough to register;
+  dispatch offset not bounded. With the entry stubs (H3): the 32-bit entry reaching
+  the call path.
+
+The review of this note (2026-12-21) found nothing High; its points C-TP-1 (Medium:
+whole instruction inside the page, overlap not equality, no 32-bit entry) and
+C-TP-2 (Low: stray instruction bytes in the page) and its answer on rights are
+taken in above.
 
 ## 6. The lock, and serving records
 
@@ -429,7 +458,7 @@ it.
 
 | step | what | checked by |
 |---|---|---|
-| H0 | model and core changes this design needs: the kernel's half of a top table (**built**, §4 step 3); device memory as a list (**built**, §9); a serve-first mode in lockstep (**built**, §6); `SetTrapPage` (model first, not started) | the gate as it is |
+| H0 | model and core changes this design needs: the kernel's half of a top table (**built**, §4 step 3); device memory as a list (**built**, §9); a serve-first mode in lockstep (**built**, §6); kernel-owned ranges in `Boot` and `Fenced` memory (**built**, C-H0-1); `SetTrapPage` (design §5a reviewed; model first, not started) | the gate as it is |
 | H1 | `columen-hal`: ACPI parsing (MADT, IVRS, MCFG), memory map to regions, register constants, device table entry and command encoders, `Hardware` and `Mem` over a mock `Cpu` | host tests, fuzzing of the parsers, planted faults |
 | H2 | `columen-arch-x86_64` primitives, `columen-boot`, the kernel binary: boots on one core to a line on the serial port | QEMU in a cloud session as a first check; Vaahana on the Ubuntu box |
 | H3 | the trap path and the root task: a test cell makes every kind of call and reports over serial | the same |

@@ -488,6 +488,7 @@ mod tests {
             devices: &[],
             cores: None,
             kernel_half: None,
+            owned: &[],
         };
         let control = boot.sched_control_index();
         let (k, root) = Kernel::boot(M::new(at(0), 0x5a5a_5a5a_5a5a_5a5a), KEYS, boot).unwrap();
@@ -546,6 +547,7 @@ mod tests {
                 devices: &devices,
                 cores: None,
                 kernel_half: Some(Phys::new(half).unwrap()),
+                owned: &[],
             };
             Kernel::boot(M::new(at(0), 0), KEYS, b).is_ok()
         };
@@ -558,6 +560,120 @@ mod tests {
         assert!(!boot(far + 0x4000 - 8));
         assert!(boot(far + 0x4000));
         assert!(boot(far - 0x800));
+    }
+
+    /// What the kernel keeps for itself is apart from everything a
+    /// capability can lead to and from the rest of its own: boot
+    /// refuses an owned range, the cores' blocks or the words of the
+    /// kernel's half over ordinary memory, a device's memory, a header
+    /// made at boot, the root CNode or each other (review finding
+    /// C-H0-1).
+    #[test]
+    fn boot_refuses_memory_of_the_kernels_that_is_anything_else_too() {
+        use crate::cores::CoreMemory;
+        use crate::kernel::{DeviceMemory, Owned};
+        let at = |offset: u64| Phys::new(BASE + offset).unwrap();
+        let far = 1u64 << 40;
+        let devices = [DeviceMemory {
+            header: at(0x88c0),
+            base: Phys::new(far).unwrap(),
+            bits: 14,
+        }];
+        let boot = |owned: &[Owned], cores: Option<u64>, half: Option<u64>| {
+            let b = Boot {
+                root_header: at(0x8800),
+                root_body: at(0x8000),
+                root_slot_bits: 4,
+                untyped_header: at(0x8840),
+                untyped_base: at(0),
+                untyped_bits: 15,
+                controls: Some([at(0x8900), at(0x8940)]),
+                sched_control: Some(at(0x8880)),
+                devices: &devices,
+                cores: cores.map(|base| CoreMemory {
+                    base: Phys::new(base).unwrap(),
+                    cores: 2,
+                    record_full: 2,
+                }),
+                kernel_half: half.map(|h| Phys::new(h).unwrap()),
+                owned,
+            };
+            Kernel::boot(ArrayMem::<8192>::new(at(0), 0), KEYS, b).is_ok()
+        };
+        let own = |base: u64, bytes| Owned {
+            base: Phys::new(base).unwrap(),
+            bytes,
+        };
+        let blocks = CoreMemory {
+            base: at(0xa000),
+            cores: 2,
+            record_full: 2,
+        }
+        .words()
+            * 8;
+        let (cores, half) = (BASE + 0xa000, BASE + 0x9000);
+        assert!(blocks <= 0x1000);
+        assert!(boot(&[], Some(cores), Some(half)));
+        assert!(boot(&[own(BASE + 0xb000, 0x1000)], Some(cores), Some(half)));
+        // An owned range: of no length, past the end of all addresses,
+        // and over each other thing, by its first or last word alone.
+        assert!(!boot(&[own(BASE + 0xb000, 0)], Some(cores), Some(half)));
+        assert!(!boot(&[own(BASE + 0xb000, u64::MAX)], None, None));
+        for (thing, bytes) in [
+            (BASE, 0x8000),
+            (far, 0x4000),
+            (BASE + 0x8000, 0x800),
+            (BASE + 0x8800, 0x40),
+            (BASE + 0x8840, 0x40),
+            (BASE + 0x8880, 0x40),
+            (BASE + 0x88c0, 0x40),
+            (BASE + 0x8900, 0x40),
+            (BASE + 0x8940, 0x40),
+            (cores, blocks),
+            (half, 0x800),
+        ] {
+            let end = thing + bytes;
+            assert!(
+                !boot(&[own(thing, 8)], Some(cores), Some(half)),
+                "{thing:x}"
+            );
+            assert!(
+                !boot(&[own(end - 8, 8)], Some(cores), Some(half)),
+                "{thing:x}"
+            );
+            assert!(
+                !boot(&[own(thing - 8, 16)], Some(cores), Some(half)),
+                "{thing:x}"
+            );
+            assert!(
+                !boot(
+                    &[own(BASE + 0xb000, 8), own(thing, bytes)],
+                    Some(cores),
+                    Some(half)
+                ),
+                "{thing:x}"
+            );
+        }
+        assert!(!boot(
+            &[own(BASE + 0xb000, 0x100), own(BASE + 0xb0f8, 8)],
+            Some(cores),
+            Some(half)
+        ));
+        // The cores' blocks and the kernel's half over a device's
+        // memory, a header, the root CNode, and each other.
+        for thing in [
+            far,
+            far + 0x4000 - 8,
+            BASE + 0x8840,
+            BASE + 0x8000,
+            BASE + 0x8940,
+        ] {
+            let low = thing & !0xfff;
+            assert!(!boot(&[], Some(low), Some(half)), "{thing:x}");
+            assert!(!boot(&[], Some(cores), Some(low)), "{thing:x}");
+        }
+        assert!(!boot(&[], Some(cores), Some(cores + blocks - 8)));
+        assert!(!boot(&[], Some(half + 0x800 - 8), Some(half)));
     }
 
     /// Device memory is a list of regions or it is not handed out:
@@ -586,6 +702,7 @@ mod tests {
                 devices,
                 cores: None,
                 kernel_half: None,
+                owned: &[],
             };
             let indexes = [b.device_index_of(0), b.device_index_of(1)];
             Kernel::boot(M::new(at(0), 0x5a5a_5a5a_5a5a_5a5a), KEYS, b)

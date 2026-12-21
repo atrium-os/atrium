@@ -1,5 +1,6 @@
 //! Memory by physical address, in words (design decision C-D3).
 
+use crate::kernel::Owned;
 use crate::layout::MAX_PHYS_BITS;
 
 /// The address of an aligned 64-bit word of physical memory.
@@ -164,10 +165,123 @@ impl<const WORDS: usize> Mem for ArrayMem<WORDS> {
     }
 }
 
+/// Memory with the kernel's own ranges fenced off: every access to a
+/// word of a range that [`crate::Boot`] lists as owned is refused as
+/// if there were no memory there. Nothing in this crate reads or
+/// writes those ranges, so a refusal is a fault of the kernel's and
+/// stops it before the word is touched (review finding C-H0-1).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Fenced<'a, M> {
+    inner: M,
+    owned: &'a [Owned],
+}
+
+impl<'a, M: Mem> Fenced<'a, M> {
+    /// `inner`, without the ranges of `owned`.
+    #[must_use]
+    pub const fn new(inner: M, owned: &'a [Owned]) -> Self {
+        Fenced { inner, owned }
+    }
+
+    /// The memory beneath, for the hardware layer's own use of its
+    /// ranges.
+    #[must_use]
+    pub const fn inner(&self) -> &M {
+        &self.inner
+    }
+
+    /// Whether `words` words from `from` on are clear of every owned
+    /// range. A range whose end cannot be computed is clear of
+    /// nothing.
+    fn clear(&self, from: Phys, words: u64) -> Result<(), Fault> {
+        let end = words
+            .checked_mul(8)
+            .and_then(|bytes| from.raw().checked_add(bytes))
+            .ok_or(Fault::NoMemory(from))?;
+        for o in self.owned {
+            let owned_end = o
+                .base
+                .raw()
+                .checked_add(o.bytes)
+                .ok_or(Fault::NoMemory(from))?;
+            if end > o.base.raw() && owned_end > from.raw() {
+                return Err(Fault::NoMemory(from));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<M: Mem> Mem for Fenced<'_, M> {
+    fn load(&self, at: Phys) -> Result<u64, Fault> {
+        self.clear(at, 1)?;
+        self.inner.load(at)
+    }
+
+    fn store(&mut self, at: Phys, word: u64) -> Result<(), Fault> {
+        self.clear(at, 1)?;
+        self.inner.store(at, word)
+    }
+
+    fn zero(&mut self, from: Phys, words: u64) -> Result<(), Fault> {
+        self.clear(from, words)?;
+        self.inner.zero(from, words)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{ArrayMem, Fault, Mem, Phys};
+    use super::{ArrayMem, Fault, Fenced, Mem, Owned, Phys};
+
+    /// The kernel's own ranges are not memory to the kernel proper:
+    /// reading, writing and zeroing are refused for every word of
+    /// them, for a zeroing that only touches one, and nothing is
+    /// written by a refused call.
+    #[test]
+    fn fenced_memory_refuses_every_word_of_an_owned_range() {
+        let base = Phys::new(0x4000).unwrap();
+        let at = |i: u64| base.word(i).unwrap();
+        let owned = [
+            Owned {
+                base: at(2),
+                bytes: 16,
+            },
+            Owned {
+                base: at(6),
+                bytes: 8,
+            },
+        ];
+        let mut m = Fenced::new(ArrayMem::<8>::new(base, 0xdead), &owned);
+        for i in 0..8 {
+            let fenced = matches!(i, 2 | 3 | 6);
+            let refused = Err(Fault::NoMemory(at(i)));
+            assert_eq!(m.load(at(i)), if fenced { refused } else { Ok(0xdead) });
+            assert_eq!(m.store(at(i), i).is_ok(), !fenced);
+        }
+        for (from, words, ok) in [
+            (0, 2, true),
+            (0, 3, false),
+            (1, 4, false),
+            (3, 1, false),
+            (4, 2, true),
+            (4, 3, false),
+            (7, 1, true),
+        ] {
+            let before = m.clone();
+            let r = m.zero(at(from), words);
+            assert_eq!(r.is_ok(), ok, "{from} {words}");
+            if !ok {
+                assert_eq!(m, before);
+            }
+        }
+        for i in [2, 3, 6] {
+            assert_eq!(m.inner().load(at(i)), Ok(0xdead));
+        }
+        // A range that ends beyond what a number holds is clear of
+        // nothing.
+        assert!(m.zero(at(7), u64::MAX).is_err());
+    }
 
     #[test]
     fn an_address_is_aligned_and_in_range() {

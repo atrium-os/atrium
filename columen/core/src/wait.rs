@@ -1117,6 +1117,7 @@ mod tests {
             devices: &[],
             cores: None,
             kernel_half: None,
+            owned: &[],
         };
         let control = boot.sched_control_index();
         assert!(control > ENDPOINT_AGAIN);

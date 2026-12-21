@@ -114,16 +114,6 @@ impl CoreMemory {
     pub(crate) fn valid(&self) -> bool {
         (1..=MAX_CORES).contains(&self.cores) && self.record_full >= 1 && self.room() < 256
     }
-    /// Whether the blocks lie wholly outside `bytes` bytes from `from`.
-    pub(crate) fn apart(&self, from: Phys, bytes: u64) -> bool {
-        let start = self.base.raw();
-        let ends = self
-            .words()
-            .checked_mul(8)
-            .and_then(|b| start.checked_add(b))
-            .zip(from.raw().checked_add(bytes));
-        ends.is_some_and(|(end, other)| end <= from.raw() || other <= start)
-    }
 }
 
 /// What the kernel asks of the hardware when translations must go.
@@ -1502,6 +1492,7 @@ mod tests {
                 record_full: 2,
             }),
             kernel_half: None,
+            owned: &[],
         };
         let keys = Keys::new(1, 2);
         let try_at =

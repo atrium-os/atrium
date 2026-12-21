@@ -192,6 +192,24 @@ pub struct Boot<'a> {
     /// top table of an address space, and never change. `None` where
     /// nothing walks the tables but a test.
     pub kernel_half: Option<Phys>,
+    /// Every other range of memory that is the kernel's own and that
+    /// holds no object: its image, its stacks, the tables of its own
+    /// half, the tables it gives the IOMMU, what the loader left for
+    /// it. Boot refuses any of them that overlaps anything else named
+    /// here, so that no capability ever leads into one, and the memory
+    /// the kernel is run on refuses every access to them (see
+    /// [`crate::mem::Fenced`]): nothing in this crate reads or writes
+    /// them (review finding C-H0-1).
+    pub owned: &'a [Owned],
+}
+
+/// A range of memory that is the kernel's own, for [`Boot`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Owned {
+    /// Where it begins.
+    pub base: Phys,
+    /// How many bytes: more than none.
+    pub bytes: u64,
 }
 
 /// A range of device memory, for [`Boot`].
@@ -483,46 +501,47 @@ impl<M: Mem> Kernel<M> {
                 made[4],
             ];
         }
-        if let Some(k) = b.kernel_half {
-            // What a user can come to write must not be what every
-            // top table is made from.
-            let bad = Fault::BadAddress(k.raw());
-            let end = k.raw().checked_add(KERNEL_HALF * 8).ok_or(bad)?;
-            let apart = |from: Phys, bits: u8| {
-                let bytes = 1u64.checked_shl(u32::from(bits))?;
-                let other = from.raw().checked_add(bytes)?;
-                Some(end <= from.raw() || other <= k.raw())
-            };
-            let device = b
-                .devices
-                .iter()
-                .all(|d| apart(d.base, d.bits) == Some(true));
-            if apart(b.untyped_base, b.untyped_bits) != Some(true) || !device {
-                return Err(bad);
+        // Everything named is apart from everything else named: what
+        // a user can come to write (the memory the system is made
+        // from, a device's) is not what the kernel keeps for itself
+        // (the words every top table is made from, the cores' blocks,
+        // the headers made here, what it owns besides), and no two of
+        // the kernel's own are the same memory.
+        let size = |bits: u8| 1u64.checked_shl(u32::from(bits));
+        let root_bytes = words.checked_mul(8);
+        let fixed = [
+            Some((b.root_header, Some(HEADER_BYTES))),
+            Some((b.root_body, root_bytes)),
+            Some((b.untyped_header, Some(HEADER_BYTES))),
+            Some((b.untyped_base, size(b.untyped_bits))),
+            b.sched_control.map(|at| (at, Some(HEADER_BYTES))),
+            b.controls.map(|c| (c[0], Some(HEADER_BYTES))),
+            b.controls.map(|c| (c[1], Some(HEADER_BYTES))),
+            b.kernel_half.map(|at| (at, KERNEL_HALF.checked_mul(8))),
+            b.cores.map(|c| (c.base, c.words().checked_mul(8))),
+        ];
+        let pieces = fixed
+            .into_iter()
+            .flatten()
+            .chain(b.devices.iter().map(|d| (d.header, Some(HEADER_BYTES))))
+            .chain(b.devices.iter().map(|d| (d.base, size(d.bits))))
+            .chain(b.owned.iter().map(|o| (o.base, Some(o.bytes))));
+        for (n, (from, bytes)) in pieces.clone().enumerate() {
+            let end = bytes
+                .filter(|bytes| *bytes != 0)
+                .and_then(|bytes| from.raw().checked_add(bytes))
+                .ok_or(Fault::BadAddress(from.raw()))?;
+            for (other, other_bytes) in pieces.clone().skip(n.saturating_add(1)) {
+                let other_end = other_bytes
+                    .and_then(|bytes| other.raw().checked_add(bytes))
+                    .ok_or(Fault::BadAddress(other.raw()))?;
+                if end > other.raw() && other_end > from.raw() {
+                    return Err(Fault::BadAddress(other.raw()));
+                }
             }
         }
         if let Some(c) = b.cores {
-            // In no memory that an object is, or can be made of: nothing
-            // a capability reaches ever leads into a block.
-            let untyped = 1u64.checked_shl(u32::from(b.untyped_bits)).ok_or(bad)?;
-            let root_bytes = words.checked_mul(8).ok_or(bad)?;
-            let headers = [Some(b.root_header), Some(b.untyped_header), b.sched_control];
-            let controls = b.controls.into_iter().flatten().map(Some);
-            let mut clear =
-                c.valid() && c.apart(b.untyped_base, untyped) && c.apart(b.root_body, root_bytes);
-            for h in headers
-                .into_iter()
-                .chain(controls)
-                .chain(b.devices.iter().map(|d| Some(d.header)))
-                .flatten()
-            {
-                clear &= c.apart(h, HEADER_BYTES);
-            }
-            for d in b.devices {
-                let bytes = 1u64.checked_shl(u32::from(d.bits)).ok_or(bad)?;
-                clear &= c.apart(d.base, bytes);
-            }
-            if !clear {
+            if !c.valid() {
                 return Err(bad);
             }
             mem.zero(c.base, c.words())?;
