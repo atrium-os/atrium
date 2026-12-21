@@ -135,3 +135,22 @@ New, Low:
   take, and they are greyed in an app's picture, so this is fine.
 
 Verdict: Screenshot S0 to S2 are clear of High and Medium findings.
+
+## Recheck of `e40a831a9`
+
+R2-L1 and R2-L2 are fixed. The capture now sends an allow list, so frescod
+greys every client window it isn't told to keep, including one that maps
+after forum-wm looks. That fails closed. Unknown owners are grey,
+except for toasts in the person's own pictures.
+
+Two small notes, both Low:
+
+- `keep_for` keeps every `Background` window whoever owns it. That's fine
+  as long as frescod grants Background only to Forum, as it now does for
+  Hud. If an app can claim Background (a wallpaper app from another
+  persona), check the owner's persona as for any other window.
+- In the person's own picture, toasts with an Unknown owner (Praeco's)
+  are kept. A toast about a Work app would show in a picture going to
+  Personal. Grey toasts whose source persona isn't the target's, if
+  Praeco can tell frescod which persona a toast came from. Otherwise
+  state it in §2.
