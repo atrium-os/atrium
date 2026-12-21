@@ -468,3 +468,8 @@ to come. L1 the pause doubles, up to a day, reset by a Take. L2
 `take::hand` is a pure rule, tested: a workspace's picture goes back on
 its connection or nowhere, never to portcullisd.
 
+S4 recheck (report 4aa5d109b): nothing open. Carried to the Workspaces
+app's switch: turning a grant on through an app (screenshots, network,
+hosts) should spend an APPROVE press, as Delete does; today only
+launcher apps and the person's own uid may send `WorkspaceSet`.
+
