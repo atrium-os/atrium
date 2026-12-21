@@ -369,6 +369,167 @@ whole instruction inside the page, overlap not equality, no 32-bit entry) and
 C-TP-2 (Low: stray instruction bytes in the page) and its answer on rights are
 taken in above.
 
+## 5b. Step H3: traps, the root task and its boot information (design note, before code)
+
+For review as a whole, before code. §5 and §5a decided the rules; this says how each
+is built, in which crate, and how it is checked. Nothing here is built.
+
+**H3-1. The kernel's own mappings.** H2 keeps the loader's tables and adds nothing.
+H3 needs to add three things to the upper half, so the kernel gets a table builder at
+run time: `paging` over pages taken from free memory at boot (a fixed count, taken
+before the blocks are cut, listed in what the kernel took). It maps only into one
+region of its own, the gigabyte below the stack's (`0xffff_fffe_c000_0000` on), which
+`check_half` learns as a third place with its own rules, all of it never executable:
+
+- *Stacks with guards (closes C-H2-4).* Per core: the call stack of 16 KiB and three
+  IST stacks of 8 KiB (NMI, double fault, machine check; no debug gate in v1, since
+  no debug registers and no single step exist for users, and a `#DB` in the kernel is
+  a bug that goes to the double-fault path's "stop" like any other). Each stack has an
+  unmapped page below and above. The boot stack of the loader is left after the
+  switch to the boot core's call stack and its pages are never used again (loader
+  data, not free). The frames are from free memory at boot and stay the kernel's.
+  The 16 KiB check of C48-3: the image script fails the build if any function's
+  frame in the kernel image exceeds 4 KiB (from `-Z emit-stack-sizes` or the
+  disassembled prologues), and the smoke run prints the deepest use of the boot
+  core's call stack found by a fill pattern.
+- *The firmware's tables where the map does not call them memory* (review of
+  fdf4732). A read-only, never-executed, cached window used by the `Firmware` reader
+  only, never part of the direct map or of `Ram`. A page is mapped into it on demand
+  when a table's header or body is read, and only if the firmware's map calls that
+  page reserved, ACPI or ACPI NVS, and it lies in no range the kernel owns (APIC,
+  IOAPIC, IOMMU registers, ECAM) and in none the map calls a device's. Only the
+  extents the root pointer and the root table name, each table at most 1 MiB as now.
+  The window is unmapped before the root task's first instruction; what the root task
+  needs of the tables it gets as frames (H3-7). Planted fault: a table pointer into a
+  device's registers must be refused and nothing mapped.
+- *No APIC window*: x2APIC is by MSR (§8). The uncached window is H5's, for the IOMMU.
+
+**H3-2. GDT, TSS, IDT** (hal decides every word, arch loads). The GDT has the null
+entry, kernel code, kernel data, user data, user code (the order `SYSCALL`/`IRET`
+need), and the TSS; one per core, in the core's own memory. The TSS holds the call
+stack for entries from user mode, the three IST stacks, and an I/O map base beyond
+its limit: no thread has any port. The IDT is one for all cores, read-only once
+built: **every gate has privilege level 0**, so a user's `INT n` is a general
+protection fault and becomes a fault message; vectors 2, 8 and 18 use their IST
+stacks; all 256 vectors are present and lead to a stub that pushes its vector, so
+nothing arrives unnamed. Checked on the host: the tables as words (hal tests), the
+gate and descriptor formats against written-out examples from the manuals.
+
+**H3-3. `SYSCALL` and the ways in.** `EFER.SCE` on; `STAR` for the selectors above;
+`LSTAR` = the entry stub; **`CSTAR` and the `SYSENTER` MSRs = a stub that makes a
+fault message** (32-bit `SYSCALL` and `SYSENTER` reach no call path; with no
+compatibility-mode code segment in the GDT a thread cannot be in that mode at all,
+and the stub is the second line); `FMASK` clears interrupts, direction, trap and
+alignment-check flags. Each MSR is written by hal's list and read back, like the
+control registers. **Out by `IRET` always.** `swapgs`: entries from user mode by
+`SYSCALL`, interrupt and exception swap by the saved privilege level, which is right
+there because the kernel never runs with a user GS base outside two instructions of
+the stubs with interrupts off; **NMI and machine check decide by reading the GS base
+MSR** against the core's block address, never by the saved level, and restore what
+they found.
+
+**H3-4. The entry stubs and the trap.** The stubs are assembly in the arch crate,
+each a row in the ledger, built so that the hal can be tested without them: a stub
+saves the general registers into the thread's register area (the address is in the
+core's block, reached by GS), switches to the call stack, and calls one safe function
+of `columen-kernel` with (core, kind, vector, error code). Everything after is safe
+code over `Machine`: for a `SYSCALL`, the saved return address and the instruction's
+length (2) go to `Kernel::judge_trap` inside `run`; `Call` runs the call, `Dispatch`
+writes the entry into the saved instruction pointer, `Fault` makes the fault message
+(until fault endpoints exist: suspends the thread and prints a line).
+**`Stopped` rewinds the saved instruction pointer by 2 only when the stub recorded
+"`SYSCALL` from the trap page"** in the entry kind, and writes no result register; an
+interrupt or exception that finds the thread stopped changes nothing in its saved
+state. **`Dispatch` writes the instruction pointer only when `run` returned `Done`.**
+The trap page's build check (C-TP-2): the stub page is assembled from a list and the
+build fails if the bytes `0F 05` occur anywhere but at the listed offsets.
+
+**H3-5. Registers a user sets.** `Thread.WriteRegisters` and the registers the root
+task starts with go through one hal function over validated fields: instruction and
+stack pointer canonical and in the user half; flags = (given & the arithmetic and
+direction flags) | interrupts on | bit 1; selectors the kernel's constants; FS and GS
+base canonical; no debug registers. The extended state area is formatted by the
+kernel (compacted header for the one mask, `XCR0` | supervisor states), never copied
+from a user: a user's values are written into the fields of a formatted area.
+`XCR0` is set at boot to x87, SSE, AVX and AVX-512 where present, read back, and the
+size CPUID reports for it must fit the thread's 4 KiB area or the boot stops.
+**`XRSTORS` on the way out is the one recoverable kernel fault**: one exception-table
+entry (the instruction's address, in the arch crate, a single symbol the handler
+compares with), and the recovery is to load the initial state from the kernel's own
+area, mark the core as holding nobody's registers, suspend the thread with a fault,
+and leave by the dispatch path. Any other fault in kernel mode prints the registers
+on the serial line and stops every core. Planted faults: recovery without the
+reload; a second address accepted by the table.
+
+**H3-6. The root task.** The loader carries a second image, the root task's ELF
+(first version: a test program of a few pages that makes calls and prints through a
+debug call that exists only in smoke and test images). After `Kernel::boot` the
+kernel builds the first cell **with the kernel's own calls, as a caller with the
+root CNode**: `Retype` for a CNode, an address space, tables, a thread and frames;
+the image's bytes are written into frames through `Ram` before they are mapped;
+`Seal` on the code and read-only frames; executable mappings through an exec ticket
+from the boot ExecGrant, which is the only way anything becomes executable. **The
+trap page is made the same way and registered with `SetTrapPage`, the same code
+path every later cell uses**: a 4 KiB frame holding the stub page's bytes (which the
+kernel image carries, built by the check of H3-4), sealed, mapped executable by a
+ticket, then registered with the dispatch offset. No special case in the core. Then
+`SetSpace`, `SetRoot`, `WriteRegisters` (H3-5), a SchedContext from the SchedControl,
+`Resume`, and `dispatch` on the boot core. What is built this way is compared in the
+host test with the same sequence run on the lockstep harness's kernel: the same
+calls, the same answers.
+
+**H3-7. The boot information.** One or more **sealed, read-only frames whose
+capability is in the root CNode**, mapped read-only at an address passed in a
+register at the first instruction; not kernel memory the root task reads. Layout in
+`columen-abi` (a version and a size first, every table with a count and an entry
+size, so a newer kernel can add fields): for each block of memory its base, size
+and slot; for each range of device memory its base, size, slot and what it is (PCI
+segment, bus, device, function and BAR, or "platform": none are handed out before
+H5, the table is there and empty); the ECAM ranges and their slots (H5), which
+devices each IOMMU stands before, aliases, the ranges firmware asks to keep mapped;
+the processors with their APIC ids in the kernel's numbering; the TSC frequency
+(CPUID leaf 0x15 or 0x16, else "unknown", never a guess); the framebuffer as a
+device range (H5); **32 bytes of seed for the root task, the second half of the
+firmware's bytes mixed with two fresh numbers from the processor, never the kernel's
+key and not derived from it**; what the kernel took (bytes and why); bytes lost to
+no block. The ACPI tables the root task needs are given as frames with read-only
+capabilities over the reclaimable ranges; NVS and reserved ranges are not given in
+v1 (the root task gets the list of what exists and cannot map it).
+
+**H3-8. What is checked where.**
+- *Host*: every table and value above as words (hal tests); the trap judgement
+  already (K, §5a); the first cell's construction against the lockstep kernel.
+- *The mock machine's sequences that become lines of a boot*, printed by a test
+  image as `COLUMEN-TEST name ok|FAILED` and read by the smoke script, with a count
+  it must reach: (1) a call from the trap page returns its result; (2) `SYSCALL`
+  from outside the page is a fault and not a call; (3) `INT 0x80`, 32-bit `SYSCALL`
+  where the emulator allows making one, and a privileged instruction are faults;
+  (4) dispatch writes the instruction pointer only after `Done` (a trap from outside
+  with dispatch on arrives at the registered entry with the trapping address in the
+  agreed register); (5) the top table is loaded before the old one is released
+  (CR3 read at the two points of a space switch between two test spaces, S1, idle,
+  S2: the kernel-only root is loaded while idle); (6) a stopped call is made again
+  (needs a second core: H4, listed here so it is not lost); (7) a guard page stops
+  the machine with the double-fault line and does not silently corrupt (a test image
+  that recurses in the kernel behind a test-only call); (8) the user cannot read or
+  write a kernel address, a guard page, or the boot information writably.
+- *Planted faults* as before, plus the two of H3-5 and one each for: a gate with
+  user privilege, `FMASK` without the interrupt flag, the I/O map inside the TSS
+  limit, a rewind for an entry that was no `SYSCALL`.
+
+**Order of building.** (a) run-time table builder, stacks with guards, GDT, TSS,
+IDT, a fault in the kernel prints and stops: closes "a fault resets the machine";
+(b) `XCR0`, the register area, `WriteRegisters`; (c) `SYSCALL` MSRs, stubs, trap
+page build check; (d) the root task and boot information; (e) the firmware window.
+Each a push with the gate and a smoke run, and a run on Vaahana at (a) and (d).
+
+**Open, for the review.** (i) The debug call for test images: a trap number that
+only smoke and test images compile in, refused by the image script in an ordinary
+image like the smoke words. (ii) Suspending on a fault with a printed line until
+fault endpoints exist (their design is the kernel spec's §6; not built). (iii) Which
+core numbering the boot information uses before H4 (proposed: the MADT's order with
+the boot core first).
+
 ## 6. The lock, and serving records
 
 - One ticket lock, a word in boot memory (kernel spec §5.4: fair, one lock, measured
