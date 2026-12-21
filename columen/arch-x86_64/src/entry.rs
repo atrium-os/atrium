@@ -30,7 +30,7 @@ use columen_hal::descriptors::{
 };
 use columen_hal::paging::{core_at, Stacks, CALL_TOP, KEPT_ABOVE, MOST_CORES, OWN_EACH};
 use columen_hal::registers::canonical;
-use columen_hal::syscall::{Entries, CALL, CALL_32, KERNEL_GS_BASE, SCRATCH_AT, STACK_AT};
+use columen_hal::syscall::{Entries, CALL, CALL_32, FMASK, KERNEL_GS_BASE, SCRATCH_AT, STACK_AT};
 use core::arch::{asm, global_asm};
 
 /// How far apart the stubs are.
@@ -329,6 +329,20 @@ impl Entered {
         // 64-bit processor has it; the entry code runs in ring 0.
         unsafe {
             asm!("rdmsr", in("ecx") KERNEL_GS_BASE, out("eax") low, out("edx") high,
+                 options(nomem, nostack, preserves_flags));
+        }
+        u64::from(high) << 32 | u64::from(low)
+    }
+
+    /// The flags the processor clears at `SYSCALL`, as the register
+    /// has them now.
+    #[must_use]
+    pub fn call_mask(&self) -> u64 {
+        let (low, high): (u32, u32);
+        // SAFETY: reading this register changes nothing; every
+        // 64-bit processor has it; the entry code runs in ring 0.
+        unsafe {
+            asm!("rdmsr", in("ecx") FMASK, out("eax") low, out("edx") high,
                  options(nomem, nostack, preserves_flags));
         }
         u64::from(high) << 32 | u64::from(low)

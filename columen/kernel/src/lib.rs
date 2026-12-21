@@ -133,6 +133,9 @@ pub struct Booted<W: Words> {
     pub kernel: Kernel<Ram<W>>,
     /// The root task's CNode.
     pub root: Header,
+    /// Random words for the root task. They share no input with the
+    /// kernel's key.
+    pub seed: [u64; 4],
     /// What was decided on the way, for the log and for tests.
     pub facts: Facts,
 }
@@ -158,7 +161,7 @@ pub struct Facts {
     pub config_spaces: usize,
     /// Whether the firmware gave random bytes.
     pub seeded: bool,
-    /// Whether both of the processor's numbers came from its entropy
+    /// Whether all of the processor's numbers came from its entropy
     /// source and not its generator.
     pub from_seed: bool,
     /// Where the first frame of the boot core's stack for calls and
@@ -207,11 +210,11 @@ impl<W: Words> paging::Pages for Loaded<'_, W> {
 
 /// One number of `tries` from a source of the processor's that is
 /// not nothing, not all zeros or all ones (what a broken generator
-/// gives with its flag set), and not `not`.
-fn drawn(mut source: impl FnMut() -> Option<u64>, not: Option<u64>) -> Option<u64> {
+/// gives with its flag set), and none of `not`.
+fn drawn(mut source: impl FnMut() -> Option<u64>, not: &[u64]) -> Option<u64> {
     (0..RANDOM_TRIES)
         .filter_map(|_| source())
-        .find(|r| *r != 0 && *r != u64::MAX && Some(*r) != not)
+        .find(|r| *r != 0 && *r != u64::MAX && !not.contains(r))
 }
 
 /// Spread the bits of a number that has few (the finishing step of
@@ -551,8 +554,9 @@ pub fn boot<P: Platform>(
 
     // 9. The key.
     // The processor's entropy source itself where it has one, its
-    // generator otherwise; each number checked, the second against
-    // the first.
+    // generator otherwise; each number checked against every one
+    // before it. Four: two for the kernel's key and, drawn after
+    // them, two for the root task's seed.
     let has = |leaf: u32, register: usize, bit: u32| {
         p.cpuid(0, 0).first().is_some_and(|most| *most >= leaf)
             && p.cpuid(leaf, 0)
@@ -561,9 +565,9 @@ pub fn boot<P: Platform>(
     };
     let (has_seed, has_random) = (has(7, 1, 18), has(1, 2, 30));
     let mut from_seed = has_seed;
-    let mut random = [0u64; 2];
-    let mut before = None;
-    for word in &mut random {
+    let mut random = [0u64; 4];
+    for n in 0..random.len() {
+        let before = random.get(..n).unwrap_or(&[]);
         let seed = if has_seed {
             drawn(|| p.seed(), before)
         } else {
@@ -584,15 +588,28 @@ pub fn boot<P: Platform>(
             say!("columen: STOP the processor gives no random numbers");
             return Err(Stopped::NoRandom);
         };
-        *word = r;
-        before = Some(r);
+        if let Some(word) = random.get_mut(n) {
+            *word = r;
+        }
     }
+    let [key_0, key_1, task_0, task_1] = random;
     let keyed_at = p.time();
     let [s0, s1, s2, s3] = h.kernel_seed;
     let keys = Keys::new(
-        random[0] ^ s0 ^ s2.rotate_left(32) ^ stir(entered ^ stir(mapped_at)),
-        random[1] ^ s1 ^ s3.rotate_left(32) ^ stir(keyed_at ^ stir(entered.rotate_left(32))),
+        key_0 ^ s0 ^ s2.rotate_left(32) ^ stir(entered ^ stir(mapped_at)),
+        key_1 ^ s1 ^ s3.rotate_left(32) ^ stir(keyed_at ^ stir(entered.rotate_left(32))),
     );
+    // The root task's seed: the other half of the firmware's bytes
+    // and the two numbers drawn for it. Nothing that went into the
+    // key goes into it, the times of the boot's steps included
+    // (review finding C-H3-2).
+    let [t0, t1, t2, t3] = h.task_seed;
+    let seed = [
+        t0 ^ task_0,
+        t1 ^ task_1,
+        t2 ^ stir(task_0.rotate_left(32)),
+        t3 ^ stir(!task_1),
+    ];
     say!(
         "columen: key from: the processor's {}, {}, the times of three steps",
         if from_seed {
@@ -675,6 +692,7 @@ pub fn boot<P: Platform>(
     Ok(Booted {
         kernel,
         root,
+        seed,
         facts,
     })
 }

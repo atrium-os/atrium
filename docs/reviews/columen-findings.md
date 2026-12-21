@@ -2994,3 +2994,32 @@ first, the trap flag confused with the interrupt flag, and got its case), all
 others found; in the entry code, the move to the call stack left out (the
 program's single step then finds no context and stops).
 
+
+Second run on the Ryzen (76680f3, 2026-12-22): twelve lines ok under KVM and
+under Vaahana, 46 of 46 in the smoke script; with the trap flag left out of
+`FMASK` the kernel stops at the call entry (vector 1, exit 35). C-H3c-8 is
+shown fixed on the machine that found it.
+
+Review of 76680f3: **closed**. One ask, taken in: the test in that path is made
+direct. The kernel reads `FMASK` back and compares it whole with the boot's
+value before it goes on from a step at a call entry; the trap flag in the saved
+flags stays as the second check (it is the right one on Intel too, where the
+step is reported). The register is read only on that path. Planted: the
+comparison left out, only the trap flag compared, a superset accepted, the
+register read at every entry; all four found. A machine check stays on its own
+stack with no copy and stops.
+
+## Step H3 (d), part 1: the boot information's layout and the seed (2026-12-22)
+
+As built: columen-hal.md §10h. Mine, found while building:
+
+- **C-H3d-1 (Low, fixed before it ran).** The first reader of a device's
+  identity word tested the wrong bits for "nothing else is set" (a missing pair
+  of brackets), so an identity with undefined bits would have been read as a PCI
+  function. The test of entries that cannot be has seven such words.
+- **C-H3d-2 (note).** The rate of the time counter is not taken from CPUID leaf
+  0x16 (nominal MHz): unknown is said instead. The design note named both leaves.
+- A number from the processor is now checked against every earlier one, not
+  only the one before (a test repeats each of the six pairs).
+
+Planted faults: 27 (16 in the reader and writer of the layout, 8 in the seed, 3 in the rate), 25 found; two escaped first (one table more than a reader looks through; a table of a known kind with shorter entries read as that kind) and got their cases; two are equivalent (the writer's last comparison of its own count; a crystal rate of zero gives a rate of zero, which is none either way).

@@ -306,6 +306,7 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
         frame,
         told,
         places,
+        || entered.call_mask(),
         core,
         &mut serial,
         cfg!(feature = "test"),

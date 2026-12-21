@@ -11,7 +11,7 @@
 use columen_hal::descriptors::{
     debug, flag, Frame, KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DATA,
 };
-use columen_hal::syscall::{CALL, CALL_32};
+use columen_hal::syscall::{CALL, CALL_32, FMASK_VALUE};
 use columen_kernel::trap::{name, stop, trap, Entry, Places, Told, Trapped};
 
 /// A frame with a different number in every word.
@@ -51,6 +51,11 @@ const PLACES: Places = Places {
     call_32: 0xffff_ffff_8000_3040,
 };
 
+/// The mask register as the boot wrote it.
+fn good() -> u64 {
+    FMASK_VALUE
+}
+
 const STEP: Told = Told {
     debug: debug::STEP,
     address: 0,
@@ -83,7 +88,7 @@ fn a_single_step_at_the_first_instruction_of_a_call_entry_goes_on() {
             let mut f = entry;
             let mut log = String::new();
             assert_eq!(
-                trap(&mut f, STEP, PLACES, Some(0), &mut log, loud),
+                trap(&mut f, STEP, PLACES, good, Some(0), &mut log, loud),
                 Trapped::Return
             );
             assert_eq!(f, entry);
@@ -111,7 +116,7 @@ fn a_step_at_a_call_entry_with_the_trap_flag_still_set_stops() {
         assert_ne!(f.rflags & flag::TRAP, 0);
         let mut log = String::new();
         assert_eq!(
-            trap(&mut f, STEP, PLACES, Some(0), &mut log, true),
+            trap(&mut f, STEP, PLACES, good, Some(0), &mut log, true),
             Trapped::Stop
         );
         assert_eq!(f, at(1, place, KERNEL_CODE));
@@ -122,7 +127,15 @@ fn a_step_at_a_call_entry_with_the_trap_flag_still_set_stops() {
         entry.rflags &= !flag::INTERRUPTS;
         let mut f = entry;
         assert_eq!(
-            trap(&mut f, STEP, PLACES, Some(0), &mut String::new(), false),
+            trap(
+                &mut f,
+                STEP,
+                PLACES,
+                good,
+                Some(0),
+                &mut String::new(),
+                false
+            ),
             Trapped::Stop
         );
         assert_eq!(f, entry);
@@ -132,6 +145,86 @@ fn a_step_at_a_call_entry_with_the_trap_flag_still_set_stops() {
 /// A step anywhere else in the kernel is a bug of the kernel's,
 /// which never sets the trap flag: one byte beside the entry, at
 /// the other addresses the kernel knows, and anywhere.
+/// The same step with nothing wrong in the saved flags, and a mask
+/// register that is not what the boot wrote: the register is read
+/// and compared whole, so a missing flag the saved words do not
+/// show stops as well (review of step (c), after 76680f3).
+#[test]
+fn a_step_at_a_call_entry_under_another_mask_stops() {
+    for place in [PLACES.call, PLACES.call_32] {
+        for wrong in [
+            0,
+            FMASK_VALUE & !flag::TRAP,
+            FMASK_VALUE & !flag::DIRECTION,
+            FMASK_VALUE & !flag::INTERRUPTS,
+            FMASK_VALUE | flag::IDENTIFICATION,
+            FMASK_VALUE | 1 << 63,
+        ] {
+            let mut f = masked(1, place, KERNEL_CODE);
+            let mut log = String::new();
+            assert_eq!(
+                trap(&mut f, STEP, PLACES, || wrong, Some(0), &mut log, true),
+                Trapped::Stop,
+                "{wrong:#x}"
+            );
+            assert_eq!(f, masked(1, place, KERNEL_CODE));
+            assert!(log.starts_with("columen: STOP kernel fault: vector 1 (debug)"));
+        }
+    }
+}
+
+/// The register is read only for an entry that would be gone on
+/// from: no entry from a program, no other kernel fault and no
+/// step that stops for another reason asks for it.
+#[test]
+fn the_mask_register_is_read_only_for_a_step_that_would_go_on() {
+    let never = || -> u64 { panic!("the mask register was read") };
+    let mut log = String::new();
+    for mut f in [
+        at(CALL, 0x1000, USER_CODE),
+        at(1, 0x1000, USER_CODE),
+        at(14, 0x1000, USER_CODE),
+        at(13, PLACES.restore, KERNEL_CODE),
+        at(14, PLACES.call, KERNEL_CODE),
+        masked(1, PLACES.call.wrapping_add(3), KERNEL_CODE),
+    ] {
+        let _ = trap(&mut f, STEP, PLACES, never, Some(0), &mut log, false);
+    }
+    let mut f = masked(1, PLACES.call, KERNEL_CODE);
+    let both = Told {
+        debug: debug::STEP | debug::BREAKPOINTS,
+        address: 0,
+    };
+    assert_eq!(
+        trap(&mut f, both, PLACES, never, Some(0), &mut log, false),
+        Trapped::Stop
+    );
+    let mut f = masked(1, PLACES.call, KERNEL_CODE);
+    assert_eq!(
+        trap(&mut f, STEP, PLACES, never, None, &mut log, false),
+        Trapped::Stop
+    );
+    // And it is read once for the one that does.
+    let mut reads = 0;
+    let mut f = masked(1, PLACES.call, KERNEL_CODE);
+    assert_eq!(
+        trap(
+            &mut f,
+            STEP,
+            PLACES,
+            || {
+                reads += 1;
+                FMASK_VALUE
+            },
+            Some(0),
+            &mut log,
+            false
+        ),
+        Trapped::Return
+    );
+    assert_eq!(reads, 1);
+}
+
 #[test]
 fn a_single_step_anywhere_else_in_the_kernel_stops() {
     for rip in [
@@ -147,7 +240,7 @@ fn a_single_step_anywhere_else_in_the_kernel_stops() {
         let mut f = masked(1, rip, KERNEL_CODE);
         let mut log = String::new();
         assert_eq!(
-            trap(&mut f, STEP, PLACES, Some(0), &mut log, true),
+            trap(&mut f, STEP, PLACES, good, Some(0), &mut log, true),
             Trapped::Stop,
             "{rip:x}"
         );
@@ -159,7 +252,15 @@ fn a_single_step_anywhere_else_in_the_kernel_stops() {
     for cs in [KERNEL_DATA, 0, 0x1b, 0x2b] {
         let mut f = masked(1, PLACES.call, cs);
         assert_eq!(
-            trap(&mut f, STEP, PLACES, Some(0), &mut String::new(), false),
+            trap(
+                &mut f,
+                STEP,
+                PLACES,
+                good,
+                Some(0),
+                &mut String::new(),
+                false
+            ),
             Trapped::Stop,
             "{cs:x}"
         );
@@ -192,7 +293,7 @@ fn a_debug_exception_that_is_not_only_a_step_stops() {
             address: 0,
         };
         assert_eq!(
-            trap(&mut f, told, PLACES, Some(0), &mut log, false),
+            trap(&mut f, told, PLACES, good, Some(0), &mut log, false),
             Trapped::Stop,
             "{status:x}"
         );
@@ -214,7 +315,7 @@ fn every_other_fault_of_the_kernels_stops_with_the_registers_written_out() {
             address: 0xdead_b000,
         };
         assert_eq!(
-            trap(&mut f, told, PLACES, Some(0), &mut log, false),
+            trap(&mut f, told, PLACES, good, Some(0), &mut log, false),
             Trapped::Stop
         );
         assert_eq!(f, frame(vector, KERNEL_CODE), "vector {vector}");
@@ -243,7 +344,15 @@ fn every_other_fault_of_the_kernels_stops_with_the_registers_written_out() {
         // too.
         let mut f = at(vector, PLACES.call, KERNEL_CODE);
         assert_eq!(
-            trap(&mut f, told, PLACES, Some(0), &mut String::new(), false),
+            trap(
+                &mut f,
+                told,
+                PLACES,
+                good,
+                Some(0),
+                &mut String::new(),
+                false
+            ),
             Trapped::Stop
         );
     }
@@ -295,7 +404,7 @@ fn an_entry_from_a_program_is_named_and_left_as_it_was() {
         let before = f;
         let mut log = String::new();
         assert_eq!(
-            trap(&mut f, told, PLACES, Some(0), &mut log, true),
+            trap(&mut f, told, PLACES, good, Some(0), &mut log, true),
             expected,
             "{vector}"
         );
@@ -308,7 +417,7 @@ fn an_entry_from_a_program_is_named_and_left_as_it_was() {
         let mut f = at(vector, 0x40_0000, USER_CODE);
         let mut log = String::new();
         assert_eq!(
-            trap(&mut f, told, PLACES, Some(0), &mut log, false),
+            trap(&mut f, told, PLACES, good, Some(0), &mut log, false),
             Trapped::Stop,
             "{vector}"
         );
@@ -320,7 +429,15 @@ fn an_entry_from_a_program_is_named_and_left_as_it_was() {
     for cs in [0u16, 0x10, 0x1b, 0x20, 0x2b, 0x0b] {
         let mut f = at(CALL, 0x40_0000, cs);
         assert_eq!(
-            trap(&mut f, told, PLACES, Some(0), &mut String::new(), false),
+            trap(
+                &mut f,
+                told,
+                PLACES,
+                good,
+                Some(0),
+                &mut String::new(),
+                false
+            ),
             Trapped::Stop
         );
     }
@@ -356,7 +473,15 @@ fn a_refused_load_of_extended_registers_goes_on_where_the_load_says_so() {
         let mut f = at(13, PLACES.restore, KERNEL_CODE);
         let mut log = String::new();
         assert_eq!(
-            trap(&mut f, Told::default(), PLACES, Some(0), &mut log, loud),
+            trap(
+                &mut f,
+                Told::default(),
+                PLACES,
+                good,
+                Some(0),
+                &mut log,
+                loud
+            ),
             Trapped::Return
         );
         assert_eq!(f, at(13, PLACES.refused, KERNEL_CODE));
@@ -386,7 +511,7 @@ fn a_refused_load_of_extended_registers_goes_on_where_the_load_says_so() {
         let mut log = String::new();
         let told = Told::default();
         assert_eq!(
-            trap(&mut f, told, PLACES, Some(0), &mut log, false),
+            trap(&mut f, told, PLACES, good, Some(0), &mut log, false),
             Trapped::Stop,
             "vector {vector} at {rip:x}"
         );
@@ -411,7 +536,7 @@ fn an_entry_on_a_stack_that_is_no_cores_stops() {
         let mut f = entry;
         let mut log = String::new();
         assert_eq!(
-            trap(&mut f, STEP, PLACES, None, &mut log, true),
+            trap(&mut f, STEP, PLACES, good, None, &mut log, true),
             Trapped::Stop
         );
         assert_eq!(f, entry);
@@ -421,7 +546,15 @@ fn an_entry_on_a_stack_that_is_no_cores_stops() {
         );
         // The same entry on a core's stack does not stop.
         assert_ne!(
-            trap(&mut f, STEP, PLACES, Some(3), &mut String::new(), false),
+            trap(
+                &mut f,
+                STEP,
+                PLACES,
+                good,
+                Some(3),
+                &mut String::new(),
+                false
+            ),
             Trapped::Stop
         );
     }

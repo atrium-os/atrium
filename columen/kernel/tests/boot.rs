@@ -83,7 +83,8 @@ struct Machine {
     register_writes: u32,
     random: Option<u64>,
     /// Changes the second number the processor gives, and no other.
-    second_random: u64,
+    /// Changes the number of each draw from the generator.
+    random_change: [u64; 4],
     randoms: u32,
     /// What the processor's entropy source gives, if anything.
     seed: Option<u64>,
@@ -223,11 +224,8 @@ impl Platform for Machine {
         let r = self.random?;
         self.random = Some(r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1));
         self.randoms += 1;
-        Some(if self.randoms == 2 {
-            r ^ self.second_random
-        } else {
-            r
-        })
+        let change = self.random_change.get(self.randoms as usize - 1);
+        Some(r ^ change.copied().unwrap_or(0))
     }
     fn seed(&mut self) -> Option<u64> {
         self.seeds += 1;
@@ -449,7 +447,7 @@ fn machine(map: &[Region], processors: u8) -> Machine {
         efer: 1 << 8 | 1 << 10,
         register_writes: 0,
         random: Some(0x1234_5678_9abc_def1),
-        second_random: 0,
+        random_change: [0; 4],
         randoms: 0,
         seed: None,
         seeds: 0,
@@ -596,64 +594,126 @@ fn a_usual_machine_boots_to_a_kernel_with_its_first_objects() {
     assert_eq!(template.len(), 1, "{template:x?}");
 }
 
-/// The same machine boots to the same layout twice, but for the key,
-/// which changes with each word of either source.
+/// What a boot's random words came to: the words of the root
+/// CNode's header and first slots, whose self-check words depend on
+/// the key (the place does not), and the root task's seed.
+fn key_and_seed(m: &Machine, b: &Booted<Memory>) -> (Vec<u64>, [u64; 4]) {
+    let at = b.root.at().raw();
+    let body = b.root.body(b.kernel.mem()).unwrap().raw();
+    let key = (0..8)
+        .map(|i| m.memory.load(at + i * 8))
+        .chain((0..48).map(|i| m.memory.load(body + i * 8)))
+        .collect();
+    (key, b.seed)
+}
+
+/// The same machine boots to the same layout twice, but for the key
+/// and the root task's seed. Every input moves exactly one of the
+/// two: the first two numbers of the processor, the kernel's half of
+/// the firmware's bytes and the times of three steps move the key;
+/// the next two numbers and the task's half move the seed (review
+/// finding C-H3-2: no input feeds both).
 #[test]
-fn the_key_is_the_firmwares_bytes_and_the_processors() {
+fn every_random_input_moves_the_key_or_the_seed_and_never_both() {
     let map = usual_map();
-    let boot_with = |random: u64, second: u64, seed: [u64; 4]| {
+    let boot_with = |change: [u64; 4], kernel: [u64; 4], task: [u64; 4], times: [u64; 3]| {
         let mut m = machine(&map, 2);
-        m.random = Some(random);
-        m.second_random = second;
+        m.random = Some(1);
+        m.random_change = change;
+        m.times[..3].copy_from_slice(&times);
         let mut h = Handover::read(
             &columen_hal::ram::Firmware::new(m.memory.clone(), DIRECT),
             HANDOVER,
         )
         .unwrap();
-        h.kernel_seed = seed;
+        (h.kernel_seed, h.task_seed) = (kernel, task);
         m.memory.put_words(HANDOVER, &h.words());
         let (b, log) = run(&mut m);
         let b = b.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
-        // The root CNode's header and its first slots: the
-        // self-check words depend on the key, the place does not.
-        let at = b.root.at().raw();
-        let body = b.root.body(b.kernel.mem()).unwrap().raw();
-        let words: Vec<u64> = (0..8)
-            .map(|i| m.memory.load(at + i * 8))
-            .chain((0..48).map(|i| m.memory.load(body + i * 8)))
-            .collect();
-        (at, words)
-    };
-    let seed = [11, 12, 13, 14];
-    let a = boot_with(1, 0, seed);
-    assert_eq!(a, boot_with(1, 0, seed));
-    let mut others = vec![boot_with(2, 0, seed), boot_with(1, 5, seed)];
-    for step in 0..3 {
-        // The time of each of three steps is in the key as well.
-        let mut m = machine(&map, 2);
-        m.random = Some(1);
-        m.times[step] = 77;
-        let (b, _) = run(&mut m);
-        let b = b.unwrap();
+        assert_eq!(m.randoms, 4);
         assert_eq!(m.time_reads.get(), 3);
-        let at = b.root.at().raw();
-        let body = b.root.body(b.kernel.mem()).unwrap().raw();
-        let words: Vec<u64> = (0..8)
-            .map(|i| m.memory.load(at + i * 8))
-            .chain((0..48).map(|i| m.memory.load(body + i * 8)))
-            .collect();
-        others.push((at, words));
+        (b.root.at().raw(), key_and_seed(&m, &b))
+    };
+    let (kernel, task, times) = ([11, 12, 13, 14], [21, 22, 23, 24], [5, 6, 7]);
+    let (place, (key, seed)) = boot_with([0; 4], kernel, task, times);
+    assert_eq!(
+        (place, (key.clone(), seed)),
+        boot_with([0; 4], kernel, task, times)
+    );
+    let mut keys = vec![key.clone()];
+    let mut seeds = vec![seed];
+    let mut moved = |what: &str, to_key: bool, got: (u64, (Vec<u64>, [u64; 4]))| {
+        let (at, (k, s)) = got;
+        assert_eq!(at, place, "{what}");
+        if to_key {
+            assert_eq!(s, seed, "{what} moved the seed");
+            assert!(!keys.contains(&k), "{what} left the key as another had it");
+            keys.push(k);
+        } else {
+            assert_eq!(k, key, "{what} moved the key");
+            assert!(
+                !seeds.contains(&s),
+                "{what} left the seed as another had it"
+            );
+            seeds.push(s);
+        }
+    };
+    for n in 0..4 {
+        let mut change = [0; 4];
+        change[n] = 1 << 33;
+        moved(
+            &format!("number {n} of the processor"),
+            n < 2,
+            boot_with(change, kernel, task, times),
+        );
+        let mut k = kernel;
+        k[n] ^= 1 << 40;
+        moved(
+            &format!("word {n} of the kernel's half"),
+            true,
+            boot_with([0; 4], k, task, times),
+        );
+        let mut t = task;
+        t[n] ^= 1 << 40;
+        moved(
+            &format!("word {n} of the task's half"),
+            false,
+            boot_with([0; 4], kernel, t, times),
+        );
     }
-    for word in 0..4 {
-        let mut changed = seed;
-        changed[word] ^= 1 << 40;
-        others.push(boot_with(1, 0, changed));
+    for n in 0..3 {
+        let mut t = times;
+        t[n] = 77;
+        moved(
+            &format!("time {n}"),
+            true,
+            boot_with([0; 4], kernel, task, t),
+        );
     }
-    for (n, other) in others.iter().enumerate() {
-        assert_eq!(a.0, other.0);
-        assert_ne!(a.1, other.1, "change {n} left the key as it was");
+    // Each of the two numbers reaches two words of the seed, and each
+    // word of the task's half one: no word of the seed is the
+    // firmware's alone.
+    let (_, (_, with_2)) = {
+        let mut change = [0; 4];
+        change[2] = 1 << 33;
+        boot_with(change, kernel, task, times)
+    };
+    let (_, (_, with_3)) = {
+        let mut change = [0; 4];
+        change[3] = 1 << 33;
+        boot_with(change, kernel, task, times)
+    };
+    let differs = |other: [u64; 4]| [0, 1, 2, 3].map(|i| other[i] != seed[i]);
+    assert_eq!(differs(with_2), [true, false, true, false]);
+    assert_eq!(differs(with_3), [false, true, false, true]);
+    // The seed is not the firmware's bytes and not the processor's
+    // numbers as they came.
+    for (i, word) in seed.iter().enumerate() {
+        assert_ne!(*word, task[i]);
+        assert_ne!(*word, 0);
     }
-    // The task's half of the firmware's bytes is not in the kernel's key.
+    // With no bytes from the firmware the seed is still the
+    // processor's two numbers, and no two of its words are equal.
     let mut m = machine(&map, 2);
     m.random = Some(1);
     let mut h = Handover::read(
@@ -661,17 +721,40 @@ fn the_key_is_the_firmwares_bytes_and_the_processors() {
         HANDOVER,
     )
     .unwrap();
-    h.task_seed = [91, 92, 93, 94];
+    (h.seeded, h.kernel_seed, h.task_seed) = (false, [0; 4], [0; 4]);
     m.memory.put_words(HANDOVER, &h.words());
     let (b, _) = run(&mut m);
-    let b = b.unwrap();
-    let at = b.root.at().raw();
-    assert_eq!(
-        (0..8)
-            .map(|i| m.memory.load(at + i * 8))
-            .collect::<Vec<_>>(),
-        a.1[..8]
-    );
+    let bare = b.unwrap().seed;
+    for i in 0..4 {
+        assert_ne!(bare[i], 0);
+        for j in 0..i {
+            assert_ne!(bare[i], bare[j]);
+        }
+    }
+}
+
+/// A number the processor gave before is not taken again, however
+/// long ago: the third and the fourth are checked against the key's
+/// two as well.
+#[test]
+fn a_number_the_processor_repeats_is_drawn_again() {
+    let map = usual_map();
+    let next = |r: u64| r.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(1);
+    let first = 1u64;
+    let numbers = [
+        first,
+        next(first),
+        next(next(first)),
+        next(next(next(first))),
+    ];
+    for (draw, same_as) in [(1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2)] {
+        let mut m = machine(&map, 2);
+        m.random = Some(first);
+        m.random_change[draw] = numbers[draw] ^ numbers[same_as];
+        let (b, log) = run(&mut m);
+        assert!(b.is_ok(), "{log}");
+        assert_eq!(m.randoms, 5, "draw {draw} repeated number {same_as}");
+    }
 }
 
 /// What the firmware's tables say the kernel or the firmware uses is
@@ -1027,7 +1110,7 @@ fn the_entropy_source_comes_before_the_generator() {
     let (b, log) = run(&mut m);
     let b = b.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
     assert!(b.facts.from_seed);
-    assert_eq!((m.seeds, m.randoms), (2, 0));
+    assert_eq!((m.seeds, m.randoms), (4, 0));
     assert!(log.contains(
         "key from: the processor's entropy source (rdseed), the firmware's random bytes"
     ));
@@ -1037,8 +1120,8 @@ fn the_entropy_source_comes_before_the_generator() {
     let (b, log) = run(&mut m);
     let b = b.unwrap();
     assert!(!b.facts.from_seed);
-    assert_eq!(m.randoms, 2);
-    assert!(m.seeds >= 2);
+    assert_eq!(m.randoms, 4);
+    assert!(m.seeds >= 4);
     assert!(log.contains("key from: the processor's generator (rdrand)"));
 
     // A processor that does not say it has the source is not asked.
@@ -1047,7 +1130,7 @@ fn the_entropy_source_comes_before_the_generator() {
     m.lacks = Some((7, 1, 1 << 18));
     let (b, _) = run(&mut m);
     assert!(!b.unwrap().facts.from_seed);
-    assert_eq!((m.seeds, m.randoms), (0, 2));
+    assert_eq!((m.seeds, m.randoms), (0, 4));
 
     // A number of all ones or all zeros is passed over, and the next
     // asked for.
@@ -1056,7 +1139,7 @@ fn the_entropy_source_comes_before_the_generator() {
         m.random = Some(first);
         let (b, _) = run(&mut m);
         assert!(b.is_ok());
-        assert_eq!(m.randoms, 3, "{first:x}");
+        assert_eq!(m.randoms, 5, "{first:x}");
     }
 
     // A processor with the source and without the generator: the

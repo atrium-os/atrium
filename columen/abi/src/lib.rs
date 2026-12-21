@@ -952,6 +952,8 @@ impl BatchEntry {
 /// CNode, the rest are entries.
 pub const MAX_BATCH_ENTRIES: u8 = (MAX_MESSAGE_WORDS - 1) / 2;
 
+pub mod boot;
+
 /// Which register carries what on x86-64 (spec §5.2). The kernel is
 /// entered by `SYSCALL`, which overwrites two registers with the
 /// return address and the flags before the kernel sees anything: those

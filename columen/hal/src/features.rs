@@ -328,6 +328,29 @@ pub mod control {
     }
 }
 
+/// How often the time counter counts in a second, where the
+/// processor says so exactly: leaf 0x15 with all three of its numbers
+/// (the crystal's rate and the ratio of the counter to it). Nothing
+/// otherwise. Leaf 0x16 is not used: its rates are the ones printed on
+/// the box, in MHz, and the kernel hands on no guess (hardware layer
+/// design §5b, H3-7). No AMD processor has leaf 0x15 as of Zen 5;
+/// whoever needs the rate there measures it against another clock.
+#[must_use]
+pub fn time_hz(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> Option<u64> {
+    let [highest, ..] = cpuid(0, 0);
+    if highest < 0x15 {
+        return None;
+    }
+    let [below, above, crystal, _] = cpuid(0x15, 0);
+    if below == 0 || above == 0 || crystal == 0 {
+        return None;
+    }
+    let rate = u64::from(crystal)
+        .checked_mul(u64::from(above))?
+        .checked_div(u64::from(below))?;
+    (rate != 0).then_some(rate)
+}
+
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
@@ -637,5 +660,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Feature::Smap]
         );
+    }
+
+    #[test]
+    fn the_time_counters_rate_is_what_the_processor_says_or_nothing() {
+        let with = |highest: u32, leaf: [u32; 4]| {
+            time_hz(move |l, _| match l {
+                0 => [highest, 0, 0, 0],
+                0x15 => leaf,
+                // The printed rates: never read.
+                0x16 => [3000, 4000, 100, 0],
+                _ => [0; 4],
+            })
+        };
+        // A 24 MHz crystal and 250/2: 3 GHz.
+        assert_eq!(with(0x16, [2, 250, 24_000_000, 0]), Some(3_000_000_000));
+        assert_eq!(with(0x15, [2, 250, 24_000_000, 0]), Some(3_000_000_000));
+        // Rounded down, and wider than 32 bits on the way.
+        assert_eq!(with(0x15, [3, 1000, 38_400_000, 0]), Some(12_800_000_000));
+        assert_eq!(with(0x15, [3, 100, 25_000_000, 0]), Some(833_333_333));
+        assert_eq!(
+            with(0x15, [1, u32::MAX, u32::MAX, 0]),
+            Some(u64::from(u32::MAX) * u64::from(u32::MAX))
+        );
+        // The leaf is not there, or any of the three is missing.
+        assert_eq!(with(0x14, [2, 250, 24_000_000, 0]), None);
+        assert_eq!(with(0xd, [2, 250, 24_000_000, 0]), None);
+        assert_eq!(with(0x16, [0, 250, 24_000_000, 0]), None);
+        assert_eq!(with(0x16, [2, 0, 24_000_000, 0]), None);
+        assert_eq!(with(0x16, [2, 250, 0, 0]), None);
+        // A rate below one count a second is none.
+        assert_eq!(with(0x16, [u32::MAX, 1, 1, 0]), None);
     }
 }

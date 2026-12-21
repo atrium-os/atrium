@@ -1280,12 +1280,65 @@ fault was not caught. Hence the rule as it is now (below).
 - `FMASK` clears the resume flag as well. `leave` is tested with I/O privilege
   3 in the saved flags.
 
+**The second run on the Ryzen 9 9900X** (76680f3, 2026-12-22, logs
+`~/atrium-vm/columen-h3c2/` there): under QEMU with KVM and under Vaahana all
+twelve lines end in ok, no step is reported at the call entry, the call stack is
+used to 808 bytes; the smoke script gives 46 of 46. With the trap flag left out
+of the mask (planted in a scratch worktree) the kernel now stops at the first
+call made with the trap flag set: `STOP kernel fault: vector 1 (debug)` at the
+call entry, flags 0x102, exit 35.
+
+**After the review of 76680f3** (closed): before a step at a call entry is gone
+on from, the kernel reads the mask register and compares it whole with what the
+boot wrote (`Entered::call_mask`, the `mask` argument of `trap`); the trap flag
+in the saved flags stays as the second check. The register is read only on that
+path, once. A machine check stays on its own stack and stops, with no copy.
+
 **Not built in this step, and owed.** Nothing asks `Machine::refused()` yet: the
 hardware layer's machine enters the image with the root task (step (d)), and
 with it the rule "leaving for a thread with a refusal not taken up stops". The
 trap page's bytes exist and are checked; registering the page is step (d). A
 call from the 32-bit entry cannot be made on purpose. Mitigations for
 speculation at the entry (C-H-3) are not in.
+
+### 10h. As built (H3 step (d), part 1: the boot information's layout and the seed, 2026-12-22)
+
+**The layout** is `columen_abi::boot`, one module for both sides: the kernel
+writes with `Contents::write` (word by word through a function it is given, so
+straight into the frames, with no buffer) and the root task reads with
+`Info::read`. A header of 16 words (`COLUMEN\0`; version, header words and
+number of tables; total words; the first and last empty slot of the root CNode;
+its size and the boot processor; the time counter's rate; bytes in no block;
+four words of seed), a directory of two words a table (kind, words an entry,
+count; place), then the tables: memory blocks (base, bits, slot), device memory
+(with the PCI function and base register or "platform"; empty until H5),
+configuration space (empty until H5), processors (APIC number, in the kernel's
+numbering by place), what the kernel took (base, bytes, why), the capabilities
+the root task starts with (what, slot, a value such as the address a frame is
+mapped at), and what the firmware keeps (step (e)). Nothing is a pointer.
+A reader skips tables it does not know and the words it does not know at the
+end of an entry and of the header; the version changes only when an existing
+word changes meaning, and another version is refused. The reader checks every
+table of the directory against the words it was given before it reads one,
+those of unknown kinds too; at most 2^18 words and 64 tables.
+
+**The seed** (C-H3-2). The boot draws four numbers from the processor instead of
+two, each checked against all before it. The key is made as before from the
+first two, the kernel's half of the firmware's bytes and the times of three
+steps. The seed is the task's half of the firmware's bytes with the other two
+numbers, each number reaching two words (once as it is, once stirred); the times
+are not in it. `Booted.seed` carries it to where the boot information is written.
+A test changes each of the fifteen inputs and asserts that it moves the key or
+the seed and never both.
+
+**The time counter's rate** (`features::time_hz`) is CPUID leaf 0x15 when all
+three of its numbers are there, else unknown (0 in the header). **Differs from
+the note**: leaf 0x16 is not used, since its rates are the nominal ones in MHz
+and the kernel hands on no guess. No AMD processor has leaf 0x15, so on the
+Ryzen the root task will measure the rate against another clock.
+
+**Owed in (d)**: writing the tables from a boot (the list of what was taken is
+not kept yet), the first cell, the machine in the image, the test lines.
 
 ## 11. How it is checked
 

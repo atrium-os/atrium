@@ -13,9 +13,10 @@
 //! never uses the debug registers and never sets the trap flag, so
 //! a debug exception in kernel mode is that one or a bug: it is
 //! gone on from only when it reports a step and nothing else, its
-//! address is that instruction's, and the trap flag is clear in the
-//! flags it saved (the processor cleared it on the way in, as the
-//! mask register says; nothing is changed, and the entry goes on).
+//! address is that instruction's, the mask register read back is
+//! what the boot wrote, and the trap flag is clear in the flags it
+//! saved (the processor cleared it on the way in, as the mask
+//! register says; nothing is changed, and the entry goes on).
 //! Measured on a Zen 5 processor: with the flag in the mask no step
 //! is reported there at all, and with the flag left out of the mask
 //! one is, with the flag still set. That one stops.
@@ -132,14 +133,18 @@ pub const fn name(vector: u64) -> &'static str {
     }
 }
 
-/// Decide an entry. `core` is what `columen_hal::paging::core_at`
-/// makes of the address the entry code passed. `loud` is for smoke and test images, which say
+/// Decide an entry. `mask` reads the register of the flags cleared
+/// at `SYSCALL`; it is asked only when a step at a call entry is
+/// about to be gone on from. `core` is what
+/// `columen_hal::paging::core_at` makes of the address the entry
+/// code passed. `loud` is for smoke and test images, which say
 /// when an entry returns; the kernel proper writes nothing on that
 /// path (review finding C-H3-4).
 pub fn trap(
     frame: &mut Frame,
     told: Told,
     places: Places,
+    mask: impl FnOnce() -> u64,
     core: Option<u64>,
     log: &mut impl Write,
     loud: bool,
@@ -198,7 +203,18 @@ pub fn trap(
     // set there, the register is not what the boot wrote, and the
     // kernel would be stepped through. That stops.
     let masked = frame.rflags & flag::TRAP == 0;
-    if from_kernel && frame.vector == u64::from(vector::DEBUG) && step_only && at_a_call && masked {
+    // The register itself is asked first, and last of all: only an
+    // entry that would be gone on from pays for the read. What it
+    // holds is compared whole, so a flag the saved words cannot show
+    // missing (the direction flag, the interrupt flag of a program
+    // that never had it) stops as well.
+    if from_kernel
+        && frame.vector == u64::from(vector::DEBUG)
+        && step_only
+        && at_a_call
+        && mask() == syscall::FMASK_VALUE
+        && masked
+    {
         if loud {
             say!("columen: TEST single step at the first instruction of the call entry: going on");
         }
