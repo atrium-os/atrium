@@ -119,22 +119,27 @@ impl CoreMemory {
 
 /// What the kernel asks of the hardware when translations must go.
 /// Passed to each call that needs it and kept nowhere.
+///
+/// A method that is given an object is given the kernel's memory to
+/// read it by (where its table is, where its registers are kept),
+/// for the length of the call: the hardware layer keeps no memory of
+/// the kernel's objects and needs no way of its own to them.
 pub trait Hardware {
     /// Interrupt each core whose bit is set, so that it serves.
     fn interrupt(&mut self, cores: u64);
     /// On this core, forget the translations of `2^bits` bytes from
     /// `vaddr` in the address space.
-    fn forget(&mut self, core: u32, space: Header, vaddr: u64, bits: u8);
+    fn forget<M: Mem>(&mut self, mem: &M, core: u32, space: Header, vaddr: u64, bits: u8);
     /// On this core, forget every translation of the address space,
     /// and every remembered pointer to a table of it.
-    fn forget_space(&mut self, core: u32, space: Header);
+    fn forget_space<M: Mem>(&mut self, mem: &M, core: u32, space: Header);
     /// Tell the IOMMU to forget the translations of `2^bits` bytes
     /// from `vaddr` in the DMA domain. It has when it says so, which
     /// the architecture layer passes on with
     /// [`Kernel::iommu_answered`].
-    fn device_forget(&mut self, domain: Header, vaddr: u64, bits: u8);
+    fn device_forget<M: Mem>(&mut self, mem: &M, domain: Header, vaddr: u64, bits: u8);
     /// Tell the IOMMU to forget everything of the DMA domain.
-    fn device_forget_domain(&mut self, domain: Header);
+    fn device_forget_domain<M: Mem>(&mut self, mem: &M, domain: Header);
     /// Queue, behind everything asked of the IOMMU so far, a request to
     /// report completion with this number: the serial number of the
     /// record that waits. The report comes back as
@@ -142,14 +147,14 @@ pub trait Hardware {
     fn device_wait(&mut self, serial: u64);
     /// Have the core walk from this top table from now on, or with
     /// none from the kernel's own, which maps nothing of any cell.
-    fn load_root(&mut self, core: u32, root: Option<Header>);
+    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>);
     /// The core runs this thread now: its floating-point registers
     /// are loaded there (at once or when it first uses them).
-    fn load_registers(&mut self, core: u32, thread: Header);
+    fn load_registers<M: Mem>(&mut self, mem: &M, core: u32, thread: Header);
     /// The registers loaded on the core are no longer to be there:
     /// save them into the thread given, or with none drop them (their
     /// thread is gone).
-    fn unload_registers(&mut self, core: u32, into: Option<Header>);
+    fn unload_registers<M: Mem>(&mut self, mem: &M, core: u32, into: Option<Header>);
 }
 
 /// How a call made by a core ended.
@@ -1043,13 +1048,13 @@ impl<M: Mem> Kernel<M> {
                 || self.names(block, What::Table, r.root.0, r.root.1)?
             {
                 self.set_run(mine, None)?;
-                hw.load_root(core, None);
+                hw.load_root(&self.mem, core, None);
             }
         }
         if let Some(owner) = self.registers_of(mine)? {
             if self.names_thread(block, owner)? {
                 self.set_registers(mine, None)?;
-                hw.unload_registers(core, self.thread_named(owner.0, owner.1)?);
+                hw.unload_registers(&self.mem, core, self.thread_named(owner.0, owner.1)?);
             }
         }
         Ok(())
@@ -1100,14 +1105,14 @@ impl<M: Mem> Kernel<M> {
         // thread, and this thread's are loaded.
         match self.registers_of(block)? {
             Some(before) if before != me => {
-                hw.unload_registers(core, self.thread_named(before.0, before.1)?);
-                hw.load_registers(core, thread);
+                hw.unload_registers(&self.mem, core, self.thread_named(before.0, before.1)?);
+                hw.load_registers(&self.mem, core, thread);
             }
             Some(_) => {}
-            None => hw.load_registers(core, thread),
+            None => hw.load_registers(&self.mem, core, thread),
         }
         self.set_registers(block, Some(me))?;
-        hw.load_root(core, Some(root));
+        hw.load_root(&self.mem, core, Some(root));
         Ok(true)
     }
 
@@ -1123,7 +1128,7 @@ impl<M: Mem> Kernel<M> {
             return Ok(false);
         }
         self.set_run(block, None)?;
-        hw.load_root(core, None);
+        hw.load_root(&self.mem, core, None);
         Ok(true)
     }
 
@@ -1142,7 +1147,7 @@ impl<M: Mem> Kernel<M> {
             return Ok(false);
         };
         self.set_registers(block, None)?;
-        hw.unload_registers(core, self.thread_named(t, born)?);
+        hw.unload_registers(&self.mem, core, self.thread_named(t, born)?);
         Ok(true)
     }
 
@@ -1259,7 +1264,7 @@ impl<M: Mem> Kernel<M> {
         if let Some(r) = self.run_of(block)? {
             if !self.still_runs(r)? {
                 self.set_run(block, None)?;
-                hw.load_root(core, None);
+                hw.load_root(&self.mem, core, None);
                 return Ok(Ran::Stopped);
             }
         }
@@ -1285,7 +1290,7 @@ impl<M: Mem> Kernel<M> {
         if let Some(r) = self.run_of(block)? {
             if !self.still_runs(r)? {
                 self.set_run(block, None)?;
-                hw.load_root(core, None);
+                hw.load_root(&self.mem, core, None);
             }
         }
         // Also after a refused call: this is the core's own hardware
@@ -1294,7 +1299,7 @@ impl<M: Mem> Kernel<M> {
         if let Some((t, born)) = self.registers_of(block)? {
             if self.thread_named(t, born)?.is_none() {
                 self.set_registers(block, None)?;
-                hw.unload_registers(core, None);
+                hw.unload_registers(&self.mem, core, None);
             }
         }
         let state = self.block_word(block, cb::STATE)?;
@@ -1393,10 +1398,10 @@ impl<M: Mem> Kernel<M> {
             let space =
                 Header::lookup(&self.mem, self.keys, space, born)?.ok_or(Fault::Corrupt(block))?;
             match (e.what, e.dma) {
-                (What::Space, false) => hw.forget_space(core, space),
-                (What::Space, true) if devices => hw.device_forget_domain(space),
-                (_, false) => hw.forget(core, space, e.vaddr, e.bits),
-                (_, true) if devices => hw.device_forget(space, e.vaddr, e.bits),
+                (What::Space, false) => hw.forget_space(&self.mem, core, space),
+                (What::Space, true) if devices => hw.device_forget_domain(&self.mem, space),
+                (_, false) => hw.forget(&self.mem, core, space, e.vaddr, e.bits),
+                (_, true) if devices => hw.device_forget(&self.mem, space, e.vaddr, e.bits),
                 (_, true) => {}
             }
         }

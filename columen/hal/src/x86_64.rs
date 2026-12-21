@@ -1,0 +1,867 @@
+//! What an x86-64 processor is told: the kernel's requests
+//! ([`columen_core::Hardware`]) turned into the processor's
+//! primitives ([`Cpu`]).
+//!
+//! One [`Machine`] for each core, used only on that core and only
+//! with the kernel's lock held. The choices are those of the hardware
+//! layer design, §3 and §7:
+//!
+//! - No tags on translations. A load of the root register forgets
+//!   everything that is not the kernel's, so nothing of one address
+//!   space is ever used in another, and "forget this address space" is
+//!   the same load again.
+//! - An idle core has the kernel's own top table loaded, which maps
+//!   nothing of any cell.
+//! - A top table is loaded only if it has the kernel's half in it.
+//!   Without it the next interrupt would find no handler.
+//! - Floating-point and vector registers are saved and restored
+//!   whole, at once, with one mask for every save and restore.
+//! - Before a core runs in another address space than the last, what
+//!   its branch predictors learned is thrown away.
+//!
+//! The trait's methods cannot fail and nothing here panics. A request
+//! that cannot be right (another core's, a table without the kernel's
+//! half, an object that does not read as one) leaves the core in the
+//! safe state, the kernel's own table, and is remembered:
+//! [`Machine::broken`] is what the entry code asks after every call
+//! into the kernel, to stop the machine.
+
+use crate::amdvi;
+use columen_core::{Hardware, Header, Mem, MAX_CORES, THREAD_EXTENDED};
+
+/// The address of a top table that has the kernel's half. Only this
+/// module makes one, so no other table can be loaded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TopTable(u64);
+
+impl TopTable {
+    /// The address, for the root register.
+    #[must_use]
+    pub const fn address(self) -> u64 {
+        self.0
+    }
+}
+
+/// Model-specific registers this module writes.
+pub mod msr {
+    /// Commands to the branch predictors.
+    pub const PREDICTOR_COMMAND: u32 = 0x49;
+    /// In it: throw away what the indirect branch predictor learned.
+    pub const BARRIER: u64 = 1;
+    /// The interrupt command register of the local interrupt
+    /// controller in its x2APIC mode: the target in the upper half,
+    /// the vector in the lowest byte, everything between zero (a
+    /// fixed interrupt to one processor).
+    pub const INTERRUPT_COMMAND: u32 = 0x830;
+}
+
+/// The interrupt vector that asks a core to serve the records that
+/// wait for it.
+pub const SERVE_VECTOR: u8 = 0xf0;
+
+/// A range is forgotten page by page up to this many pages, as a
+/// power of two; a larger one by loading the root again.
+pub const MOST_PAGES_BITS: u8 = 5;
+
+/// Where in the saved extended state the processor notes its format:
+/// a word that is zero only in an area nothing was ever saved into.
+const FORMAT_WORD: u64 = 520;
+
+/// The processor's primitives: one instruction each, and no decision.
+/// The architecture crate implements them with the instructions, the
+/// tests with a recorder.
+pub trait Cpu {
+    /// Load the root register.
+    fn write_root(&mut self, table: TopTable);
+    /// Forget the translation of the page at this address (`invlpg`).
+    fn forget_page(&mut self, vaddr: u64);
+    /// Write a model-specific register.
+    fn write_msr(&mut self, msr: u32, value: u64);
+    /// Save the extended registers named by `mask` into the area at
+    /// this physical address (`xsaves`).
+    fn save(&mut self, area: u64, mask: u64);
+    /// Load them from there (`xrstors`).
+    fn restore(&mut self, area: u64, mask: u64);
+    /// Overwrite the return predictor's stack.
+    fn fill_return_stack(&mut self);
+    /// Read a word of the hardware layer's own memory or of a device
+    /// the kernel drives.
+    fn load_word(&self, at: u64) -> u64;
+    /// Write one.
+    fn store_word(&mut self, at: u64, word: u64);
+}
+
+/// Why a machine can no longer be trusted. Each stops it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Broken {
+    /// Asked to act for a core other than its own, or to interrupt a
+    /// core there is none of.
+    WrongCore,
+    /// Asked to load a top table that has not the kernel's half.
+    NoKernelHalf,
+    /// An object did not read as one.
+    BadObject,
+    /// The IOMMU did not take commands in the time it has.
+    CommandsFull,
+    /// Asked to have the IOMMU forget translations of a domain, while
+    /// domains have no numbers yet. Nothing translates until they do.
+    NoDomainNumbers,
+}
+
+/// One IOMMU, as the machine drives it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Unit {
+    /// Its registers.
+    pub registers: u64,
+    /// Its device table: [`amdvi::TABLE_BYTES`] of the hardware
+    /// layer's own memory.
+    pub table: u64,
+    /// Its command buffer: [`amdvi::COMMAND_BUFFER_BYTES`] likewise.
+    pub commands: u64,
+    /// The word it writes a record's number to when it has done what
+    /// was asked before.
+    pub answer: u64,
+}
+
+/// The most IOMMUs, as the firmware tables' reader allows.
+pub const MAX_UNITS: usize = crate::acpi::MAX_IOMMUS;
+
+/// How often the IOMMU's read pointer is looked at before a full
+/// command buffer is given up as stuck.
+pub const COMMAND_SPINS: u32 = 1 << 20;
+
+/// What a machine is made from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Setup<'a> {
+    /// Which core this is.
+    pub core: u32,
+    /// Every core's number at the interrupt controller, by core.
+    pub cores: &'a [u32],
+    /// The kernel's own top table.
+    pub kernel_root: u64,
+    /// Every extended register the kernel has enabled: the one mask.
+    pub mask: u64,
+    /// An area of the kernel's own with the state a thread starts in.
+    pub fresh: u64,
+    /// The IOMMUs.
+    pub units: &'a [Unit],
+}
+
+/// One core's hardware, as the kernel sees it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Machine<C> {
+    cpu: C,
+    core: u32,
+    count: u32,
+    cores: [u32; 64],
+    kernel_root: TopTable,
+    mask: u64,
+    fresh: u64,
+    units: [Option<Unit>; MAX_UNITS],
+    /// The table in the root register, if a cell's.
+    loaded: Option<TopTable>,
+    /// The table whose address space the predictors last learned
+    /// from, by address and birth stamp; `None` once anything was
+    /// forgotten of any whole space, since the table may then be
+    /// another space's.
+    learned: Option<(u64, u64)>,
+    /// The highest number a wait was queued with.
+    asked: u64,
+    /// How many device table entries translate. None: nothing in
+    /// this crate writes one yet.
+    translating: u32,
+    broken: Option<Broken>,
+}
+
+impl<C: Cpu> Machine<C> {
+    /// A machine for one core. `None` if the core is not one of
+    /// `cores`, there are more cores or IOMMUs than the kernel knows,
+    /// or the kernel's table is not a page's address. Nothing is told
+    /// to the processor yet.
+    #[must_use]
+    pub fn new(cpu: C, setup: &Setup<'_>) -> Option<Machine<C>> {
+        let count = u32::try_from(setup.cores.len()).ok()?;
+        if setup.core >= count || setup.kernel_root & 0xfff != 0 {
+            return None;
+        }
+        let mut cores = [0u32; 64];
+        if setup.cores.len() > usize::from(MAX_CORES) {
+            return None;
+        }
+        for (to, from) in cores.iter_mut().zip(setup.cores) {
+            *to = *from;
+        }
+        let mut units = [None; MAX_UNITS];
+        if setup.units.len() > units.len() {
+            return None;
+        }
+        for (to, from) in units.iter_mut().zip(setup.units) {
+            *to = Some(*from);
+        }
+        Some(Machine {
+            cpu,
+            core: setup.core,
+            count,
+            cores,
+            kernel_root: TopTable(setup.kernel_root),
+            mask: setup.mask,
+            fresh: setup.fresh,
+            units,
+            loaded: None,
+            learned: None,
+            asked: 0,
+            translating: 0,
+            broken: None,
+        })
+    }
+
+    /// What went wrong, if anything did. Asked after every call into
+    /// the kernel; anything but `None` stops the machine.
+    #[must_use]
+    pub const fn broken(&self) -> Option<Broken> {
+        self.broken
+    }
+
+    /// The processor, for the tests to look at.
+    #[must_use]
+    pub const fn cpu(&self) -> &C {
+        &self.cpu
+    }
+
+    /// The processor, for the entry code.
+    pub fn cpu_mut(&mut self) -> &mut C {
+        &mut self.cpu
+    }
+
+    fn fail(&mut self, why: Broken) {
+        if self.broken.is_none() {
+            self.broken = Some(why);
+        }
+    }
+
+    /// Whether the request is for this core.
+    fn own(&mut self, core: u32) -> bool {
+        if core != self.core {
+            self.fail(Broken::WrongCore);
+        }
+        core == self.core
+    }
+
+    fn reload(&mut self) {
+        let table = self.loaded.unwrap_or(self.kernel_root);
+        self.cpu.write_root(table);
+    }
+
+    fn kernel_only(&mut self) {
+        self.loaded = None;
+        self.cpu.write_root(self.kernel_root);
+    }
+
+    /// Where a thread's extended registers are kept.
+    fn area<M: Mem>(mem: &M, thread: Header) -> Option<u64> {
+        let area = thread.body(mem).ok()?.raw().checked_add(THREAD_EXTENDED)?;
+        (area & 63 == 0).then_some(area)
+    }
+
+    /// Bring one IOMMU up: every device blocked, then the IOMMU on
+    /// (hardware layer design §9). Returns whether its control
+    /// register then reads as written; if not, the machine must not
+    /// go on to run anything.
+    pub fn start_iommu(&mut self, unit: &Unit) -> bool {
+        let blocked = amdvi::blocked();
+        let mut at = unit.table;
+        for _ in 0..amdvi::ENTRIES {
+            for word in blocked {
+                self.cpu.store_word(at, word);
+                at = at.wrapping_add(8);
+            }
+        }
+        self.cpu.store_word(unit.answer, 0);
+        let (Some(table), Some(commands)) = (
+            amdvi::device_table(unit.table),
+            amdvi::command_buffer(unit.commands),
+        ) else {
+            return false;
+        };
+        let register = |offset: u64| unit.registers.wrapping_add(offset);
+        self.cpu
+            .store_word(register(amdvi::register::DEVICE_TABLE), table);
+        self.cpu
+            .store_word(register(amdvi::register::COMMAND_BUFFER), commands);
+        self.cpu
+            .store_word(register(amdvi::register::COMMAND_HEAD), 0);
+        self.cpu
+            .store_word(register(amdvi::register::COMMAND_TAIL), 0);
+        // The exclusion range is never used: its enable is bit 0 here.
+        self.cpu
+            .store_word(register(amdvi::register::EXCLUSION_BASE), 0);
+        self.cpu
+            .store_word(register(amdvi::register::CONTROL), amdvi::control::VALUE);
+        self.cpu.load_word(register(amdvi::register::CONTROL)) == amdvi::control::VALUE
+    }
+
+    /// The newest record number every IOMMU has answered: what the
+    /// core that waits passes to the kernel. With no IOMMU nothing
+    /// holds a device's translations, and everything asked is
+    /// answered.
+    #[must_use]
+    pub fn answered(&self) -> u64 {
+        self.units
+            .iter()
+            .flatten()
+            .map(|unit| self.cpu.load_word(unit.answer))
+            .fold(self.asked, u64::min)
+    }
+
+    fn command(&mut self, unit: Unit, command: amdvi::Command) {
+        let register = |offset: u64| unit.registers.wrapping_add(offset);
+        let inside = amdvi::COMMAND_BUFFER_BYTES.wrapping_sub(amdvi::COMMAND_BYTES);
+        let tail = self.cpu.load_word(register(amdvi::register::COMMAND_TAIL)) & inside;
+        let next = amdvi::next(tail);
+        let mut spins = 0u32;
+        while self.cpu.load_word(register(amdvi::register::COMMAND_HEAD)) & inside == next {
+            spins = spins.saturating_add(1);
+            if spins >= COMMAND_SPINS {
+                self.fail(Broken::CommandsFull);
+                return;
+            }
+        }
+        let at = unit.commands.wrapping_add(tail);
+        let [first, second] = command;
+        self.cpu.store_word(at, first);
+        self.cpu.store_word(at.wrapping_add(8), second);
+        self.cpu
+            .store_word(register(amdvi::register::COMMAND_TAIL), next);
+    }
+}
+
+impl<C: Cpu> Hardware for Machine<C> {
+    fn interrupt(&mut self, cores: u64) {
+        if cores.checked_shr(self.count).unwrap_or(0) != 0 {
+            self.fail(Broken::WrongCore);
+        }
+        for (core, id) in (0..self.count).zip(self.cores) {
+            if core != self.core && cores.checked_shr(core).unwrap_or(0) & 1 == 1 {
+                let target = u64::from(id).checked_shl(32).unwrap_or(0);
+                self.cpu
+                    .write_msr(msr::INTERRUPT_COMMAND, target | u64::from(SERVE_VECTOR));
+            }
+        }
+    }
+
+    fn forget<M: Mem>(&mut self, _mem: &M, core: u32, _space: Header, vaddr: u64, bits: u8) {
+        if !self.own(core) {
+            return;
+        }
+        // Whatever address space the range is of: with no tags the
+        // core holds translations of the loaded one only, and
+        // forgetting an address of another is work for nothing and
+        // never wrong.
+        let pages = bits.saturating_sub(12);
+        if pages > MOST_PAGES_BITS {
+            self.reload();
+            return;
+        }
+        let count = 1u64.checked_shl(u32::from(pages)).unwrap_or(1);
+        let mut at = vaddr;
+        for _ in 0..count {
+            self.cpu.forget_page(at);
+            at = at.wrapping_add(4096);
+        }
+    }
+
+    fn forget_space<M: Mem>(&mut self, _mem: &M, core: u32, _space: Header) {
+        if !self.own(core) {
+            return;
+        }
+        // A table may have left its address space and may be another's
+        // top table when next loaded.
+        self.learned = None;
+        self.reload();
+    }
+
+    fn device_forget<M: Mem>(&mut self, _mem: &M, _domain: Header, _vaddr: u64, _bits: u8) {
+        self.device_forget_any();
+    }
+
+    fn device_forget_domain<M: Mem>(&mut self, _mem: &M, _domain: Header) {
+        self.device_forget_any();
+    }
+
+    fn device_wait(&mut self, serial: u64) {
+        self.asked = self.asked.max(serial);
+        for unit in self.units {
+            let Some(unit) = unit else { continue };
+            match amdvi::completion_wait(unit.answer, serial) {
+                Some(command) => self.command(unit, command),
+                None => self.fail(Broken::BadObject),
+            }
+        }
+    }
+
+    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>) {
+        if !self.own(core) {
+            return;
+        }
+        let Some(root) = root else {
+            self.kernel_only();
+            return;
+        };
+        let table = match (root.has_kernel_half(mem), root.body(mem), root.born(mem)) {
+            (Ok(true), Ok(body), Ok(born)) if body.raw() & 0xfff == 0 => Ok((body.raw(), born)),
+            (Ok(false), _, _) => Err(Broken::NoKernelHalf),
+            _ => Err(Broken::BadObject),
+        };
+        let (body, born) = match table {
+            Ok(table) => table,
+            Err(why) => {
+                self.fail(why);
+                self.kernel_only();
+                return;
+            }
+        };
+        if self.learned != Some((body, born)) {
+            self.cpu.write_msr(msr::PREDICTOR_COMMAND, msr::BARRIER);
+            self.cpu.fill_return_stack();
+            self.learned = Some((body, born));
+        }
+        let table = TopTable(body);
+        self.loaded = Some(table);
+        self.cpu.write_root(table);
+    }
+
+    fn load_registers<M: Mem>(&mut self, mem: &M, core: u32, thread: Header) {
+        if !self.own(core) {
+            return;
+        }
+        // The word is read as the processor wrote it, not through the
+        // kernel's memory: the save that set it went the same way.
+        match Self::area(mem, thread) {
+            Some(area) => {
+                let saved = self.cpu.load_word(area.wrapping_add(FORMAT_WORD)) != 0;
+                // Nothing was ever saved there: the thread starts with
+                // the state every thread starts with, and with nothing
+                // of whoever ran here before.
+                let from = if saved { area } else { self.fresh };
+                self.cpu.restore(from, self.mask);
+            }
+            None => {
+                self.fail(Broken::BadObject);
+                self.cpu.restore(self.fresh, self.mask);
+            }
+        }
+    }
+
+    fn unload_registers<M: Mem>(&mut self, mem: &M, core: u32, into: Option<Header>) {
+        if !self.own(core) {
+            return;
+        }
+        // With no thread to save into there is nothing to do: the
+        // next load replaces every register the mask names.
+        let Some(thread) = into else { return };
+        match Self::area(mem, thread) {
+            Some(area) => self.cpu.save(area, self.mask),
+            None => self.fail(Broken::BadObject),
+        }
+    }
+}
+
+impl<C: Cpu> Machine<C> {
+    /// Every device table entry blocks, so no IOMMU holds a
+    /// translation and there is nothing to forget. The day an entry
+    /// translates, the command needs the domain's number, which
+    /// domains do not have yet: refuse to go on without it.
+    fn device_forget_any(&mut self) {
+        if self.translating != 0 {
+            self.fail(Broken::NoDomainNumbers);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::panic
+)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use columen_core::{ArrayMem, Boot, Kernel, Keys, Phys};
+    use std::collections::BTreeMap;
+    use std::vec;
+    use std::vec::Vec;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Did {
+        Root(u64),
+        Page(u64),
+        Msr(u32, u64),
+        Save(u64, u64),
+        Restore(u64, u64),
+        Fill,
+        Store(u64, u64),
+    }
+
+    /// A processor that writes down what it is told, with memory that
+    /// holds what was stored and reads zero elsewhere.
+    #[derive(Default)]
+    struct Recorder {
+        did: Vec<Did>,
+        words: BTreeMap<u64, u64>,
+        /// Registers that read as this whatever was written.
+        stuck: BTreeMap<u64, u64>,
+    }
+
+    impl Cpu for Recorder {
+        fn write_root(&mut self, table: TopTable) {
+            self.did.push(Did::Root(table.address()));
+        }
+        fn forget_page(&mut self, vaddr: u64) {
+            self.did.push(Did::Page(vaddr));
+        }
+        fn write_msr(&mut self, msr: u32, value: u64) {
+            self.did.push(Did::Msr(msr, value));
+        }
+        fn save(&mut self, area: u64, mask: u64) {
+            self.did.push(Did::Save(area, mask));
+        }
+        fn restore(&mut self, area: u64, mask: u64) {
+            self.did.push(Did::Restore(area, mask));
+        }
+        fn fill_return_stack(&mut self) {
+            self.did.push(Did::Fill);
+        }
+        fn load_word(&self, at: u64) -> u64 {
+            self.stuck
+                .get(&at)
+                .or_else(|| self.words.get(&at))
+                .copied()
+                .unwrap_or(0)
+        }
+        fn store_word(&mut self, at: u64, word: u64) {
+            self.did.push(Did::Store(at, word));
+            self.words.insert(at, word);
+        }
+    }
+
+    const KERNEL_ROOT: u64 = 0x7000_0000;
+    const MASK: u64 = 0xe7;
+    const FRESH: u64 = 0x7000_2000;
+    const IDS: [u32; 3] = [0, 0x21, 0x1_0002];
+    const UNIT: Unit = Unit {
+        registers: 0xfeb8_0000,
+        table: 0x7100_0000,
+        commands: 0x7140_0000,
+        answer: 0x7140_1008,
+    };
+    const BASE: u64 = 0x10_0000;
+
+    fn machine(core: u32, units: &[Unit]) -> Machine<Recorder> {
+        Machine::new(
+            Recorder::default(),
+            &Setup {
+                core,
+                cores: &IDS,
+                kernel_root: KERNEL_ROOT,
+                mask: MASK,
+                fresh: FRESH,
+                units,
+            },
+        )
+        .unwrap()
+    }
+
+    fn took(m: &mut Machine<Recorder>) -> Vec<Did> {
+        std::mem::take(&mut m.cpu_mut().did)
+    }
+
+    /// A kernel with nothing in it but what boot makes, for a memory
+    /// to pass and an object that is no table and no thread.
+    fn kernel() -> (Kernel<ArrayMem<8192>>, Header) {
+        let at = |offset: u64| Phys::new(BASE + offset).unwrap();
+        let boot = Boot {
+            root_header: at(0x8800),
+            root_body: at(0x8000),
+            root_slot_bits: 4,
+            untyped_header: at(0x8840),
+            untyped_base: at(0),
+            untyped_bits: 15,
+            controls: None,
+            sched_control: None,
+            devices: &[],
+            cores: None,
+            kernel_half: None,
+            owned: &[],
+        };
+        Kernel::boot(ArrayMem::<8192>::new(at(0), 0), Keys::new(1, 2), boot).unwrap()
+    }
+
+    #[test]
+    fn a_machine_is_made_only_for_a_core_there_is() {
+        let setup = |core, cores: &'static [u32], kernel_root| Setup {
+            core,
+            cores,
+            kernel_root,
+            mask: MASK,
+            fresh: FRESH,
+            units: &[],
+        };
+        let made = |s: Setup<'_>| Machine::new(Recorder::default(), &s).is_some();
+        assert!(made(setup(2, &IDS, KERNEL_ROOT)));
+        assert!(!made(setup(3, &IDS, KERNEL_ROOT)));
+        assert!(!made(setup(0, &[], KERNEL_ROOT)));
+        assert!(!made(setup(0, &IDS, KERNEL_ROOT + 8)));
+        static MANY: [u32; 64] = [0; 64];
+        assert!(made(setup(62, &MANY[..63], KERNEL_ROOT)));
+        assert!(!made(setup(62, &MANY, KERNEL_ROOT)));
+        let units = [UNIT; 9];
+        let with = |n: usize| Setup {
+            units: &units[..n],
+            ..setup(0, &IDS, KERNEL_ROOT)
+        };
+        assert!(Machine::new(Recorder::default(), &with(8)).is_some());
+        assert!(Machine::new(Recorder::default(), &with(9)).is_none());
+        // Making one tells the processor nothing.
+        assert!(machine(0, &[UNIT]).cpu().did.is_empty());
+    }
+
+    #[test]
+    fn other_cores_are_interrupted_by_their_own_numbers_and_never_this_one() {
+        let icr = |id: u64| Did::Msr(0x830, id << 32 | 0xf0);
+        let mut m = machine(1, &[]);
+        m.interrupt(0b101);
+        assert_eq!(took(&mut m), [icr(0), icr(0x1_0002)]);
+        // Its own bit is no interrupt.
+        m.interrupt(0b111);
+        assert_eq!(took(&mut m), [icr(0), icr(0x1_0002)]);
+        m.interrupt(0);
+        assert_eq!(took(&mut m), []);
+        assert_eq!(m.broken(), None);
+        // A core there is none of.
+        m.interrupt(0b1001);
+        assert_eq!(m.broken(), Some(Broken::WrongCore));
+        assert_eq!(took(&mut m), [icr(0)]);
+    }
+
+    #[test]
+    fn a_few_pages_are_forgotten_one_by_one_and_more_by_loading_the_root_again() {
+        let (k, any) = kernel();
+        let mut m = machine(0, &[]);
+        m.forget(k.mem(), 0, any, 0x40_0000, 12);
+        assert_eq!(took(&mut m), [Did::Page(0x40_0000)]);
+        m.forget(k.mem(), 0, any, 0x40_0000, 13);
+        assert_eq!(took(&mut m), [Did::Page(0x40_0000), Did::Page(0x40_1000)]);
+        // The most that goes page by page: every page of the range,
+        // once each.
+        m.forget(k.mem(), 0, any, 0x80_0000, 17);
+        let pages: Vec<Did> = (0..32).map(|i| Did::Page(0x80_0000 + i * 4096)).collect();
+        assert_eq!(took(&mut m), pages);
+        // Beyond: everything goes, which covers any range.
+        for bits in [18, 21, 30, 63, 64, 255] {
+            m.forget(k.mem(), 0, any, 0x80_0000, bits);
+            assert_eq!(took(&mut m), [Did::Root(KERNEL_ROOT)], "{bits}");
+        }
+        // Less than a page is the page.
+        m.forget(k.mem(), 0, any, 0x80_0000, 3);
+        assert_eq!(took(&mut m), [Did::Page(0x80_0000)]);
+        m.forget_space(k.mem(), 0, any);
+        assert_eq!(took(&mut m), [Did::Root(KERNEL_ROOT)]);
+        assert_eq!(m.broken(), None);
+    }
+
+    #[test]
+    fn nothing_is_done_for_another_core_and_the_machine_says_so() {
+        let (k, any) = kernel();
+        type Ask = fn(&mut Machine<Recorder>, &ArrayMem<8192>, Header);
+        let asks: [Ask; 6] = [
+            |m, mem, any| m.forget(mem, 1, any, 0, 12),
+            |m, mem, any| m.forget_space(mem, 1, any),
+            |m, mem, any| m.load_root(mem, 1, Some(any)),
+            |m, mem, _| m.load_root(mem, 1, None),
+            |m, mem, any| m.load_registers(mem, 1, any),
+            |m, mem, any| m.unload_registers(mem, 1, Some(any)),
+        ];
+        for ask in asks {
+            let mut m = machine(0, &[]);
+            ask(&mut m, k.mem(), any);
+            assert_eq!(m.broken(), Some(Broken::WrongCore));
+            assert_eq!(took(&mut m), []);
+        }
+    }
+
+    #[test]
+    fn an_idle_core_and_a_refused_table_leave_the_kernels_own_table_loaded() {
+        let (k, not_a_table) = kernel();
+        let mut m = machine(2, &[]);
+        m.load_root(k.mem(), 2, None);
+        assert_eq!(took(&mut m), [Did::Root(KERNEL_ROOT)]);
+        assert_eq!(m.broken(), None);
+        // Something that has not the kernel's half in it is never
+        // loaded: the kernel's own table is, and the machine stops.
+        m.load_root(k.mem(), 2, Some(not_a_table));
+        assert_eq!(took(&mut m), [Did::Root(KERNEL_ROOT)]);
+        assert!(matches!(
+            m.broken(),
+            Some(Broken::NoKernelHalf | Broken::BadObject)
+        ));
+        // What is loaded again afterwards is still the kernel's.
+        m.forget_space(k.mem(), 2, not_a_table);
+        assert_eq!(took(&mut m), [Did::Root(KERNEL_ROOT)]);
+    }
+
+    #[test]
+    fn an_iommu_starts_with_every_device_blocked_before_it_is_on() {
+        let mut m = machine(0, &[UNIT]);
+        assert!(m.start_iommu(&UNIT));
+        let did = took(&mut m);
+        let on = did
+            .iter()
+            .position(|d| *d == Did::Store(UNIT.registers + 0x18, 0x1001))
+            .unwrap();
+        assert_eq!(on, did.len() - 1, "something is done after it is on");
+        // All of the table, and all of it before.
+        let table: Vec<(u64, u64)> = did[..on]
+            .iter()
+            .filter_map(|d| match d {
+                Did::Store(at, word) if (UNIT.table..UNIT.table + (2 << 20)).contains(at) => {
+                    Some((*at, *word))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(table.len(), 65536 * 4);
+        for (i, (at, word)) in table.iter().enumerate() {
+            assert_eq!(*at, UNIT.table + 8 * i as u64);
+            assert_eq!(*word, amdvi::blocked()[i % 4]);
+        }
+        let words = &m.cpu().words;
+        assert_eq!(words[&UNIT.registers], UNIT.table | 0x1ff);
+        assert_eq!(words[&(UNIT.registers + 8)], UNIT.commands | 8 << 56);
+        assert_eq!(words[&(UNIT.registers + 0x20)], 0, "an exclusion range");
+        assert_eq!(words[&(UNIT.registers + 0x2000)], 0);
+        assert_eq!(words[&(UNIT.registers + 0x2008)], 0);
+        assert_eq!(words[&UNIT.answer], 0);
+        // Every store went to the table, the answer word or a
+        // register: nowhere else.
+        for d in &did {
+            let Did::Store(at, _) = d else {
+                panic!("{d:?}")
+            };
+            assert!(
+                (UNIT.table..UNIT.table + (2 << 20)).contains(at)
+                    || *at == UNIT.answer
+                    || (UNIT.registers..UNIT.registers + 0x4000).contains(at),
+                "{at:#x}"
+            );
+        }
+        // An IOMMU that does not come on as told is not believed.
+        let mut m = machine(0, &[UNIT]);
+        m.cpu_mut().stuck.insert(UNIT.registers + 0x18, 0x1000);
+        assert!(!m.start_iommu(&UNIT));
+        // Nor one whose memory is not whole pages.
+        let mut m = machine(0, &[]);
+        let odd = Unit {
+            commands: UNIT.commands + 8,
+            ..UNIT
+        };
+        assert!(!m.start_iommu(&odd));
+        assert!(!m
+            .cpu()
+            .did
+            .contains(&Did::Store(UNIT.registers + 0x18, 0x1001)));
+    }
+
+    #[test]
+    fn a_wait_is_one_command_at_the_tail_and_is_answered_when_the_iommu_says() {
+        let tail = UNIT.registers + 0x2008;
+        let head = UNIT.registers + 0x2000;
+        let mut m = machine(0, &[UNIT]);
+        m.device_wait(5);
+        let command = amdvi::completion_wait(UNIT.answer, 5).unwrap();
+        assert_eq!(
+            took(&mut m),
+            [
+                Did::Store(UNIT.commands, command[0]),
+                Did::Store(UNIT.commands + 8, command[1]),
+                Did::Store(tail, 16),
+            ]
+        );
+        // Not answered until the IOMMU has written the number.
+        assert_eq!(m.answered(), 0);
+        m.cpu_mut().words.insert(UNIT.answer, 5);
+        assert_eq!(m.answered(), 5);
+        // The next one goes behind it, and round the end of the buffer.
+        m.cpu_mut().words.insert(head, 16);
+        m.device_wait(6);
+        assert_eq!(took(&mut m)[2], Did::Store(tail, 32));
+        m.cpu_mut().words.insert(tail, 4096 - 16);
+        m.device_wait(7);
+        let did = took(&mut m);
+        assert_eq!(
+            did[0],
+            Did::Store(UNIT.commands + 4080, 1 << 60 | UNIT.answer | 1)
+        );
+        assert_eq!(did[2], Did::Store(tail, 0));
+        assert_eq!(m.answered(), 5);
+        assert_eq!(m.broken(), None);
+        // A buffer that stays full is a broken IOMMU: nothing is
+        // written over a command it has not read.
+        m.cpu_mut().words.insert(tail, 0);
+        m.device_wait(8);
+        assert_eq!(took(&mut m), []);
+        assert_eq!(m.broken(), Some(Broken::CommandsFull));
+    }
+
+    #[test]
+    fn with_several_iommus_all_are_asked_and_the_slowest_answers() {
+        let second = Unit {
+            registers: 0xfeb9_0000,
+            table: 0x7200_0000,
+            commands: 0x7240_0000,
+            answer: 0x7240_1008,
+        };
+        let mut m = machine(0, &[UNIT, second]);
+        m.device_wait(3);
+        let did = took(&mut m);
+        assert_eq!(did.len(), 6);
+        assert!(did.contains(&Did::Store(UNIT.commands + 8, 3)));
+        assert!(did.contains(&Did::Store(second.commands + 8, 3)));
+        m.cpu_mut().words.insert(UNIT.answer, 3);
+        assert_eq!(m.answered(), 0);
+        m.cpu_mut().words.insert(second.answer, 2);
+        assert_eq!(m.answered(), 2);
+        m.cpu_mut().words.insert(second.answer, 3);
+        assert_eq!(m.answered(), 3);
+        // With none, nothing holds a device's translations: asked is
+        // answered, and the processor is told nothing.
+        let mut m = machine(0, &[]);
+        assert_eq!(m.answered(), 0);
+        m.device_wait(9);
+        assert_eq!(m.answered(), 9);
+        m.device_wait(4);
+        assert_eq!(m.answered(), 9);
+        assert_eq!(took(&mut m), vec![]);
+    }
+
+    #[test]
+    fn forgetting_for_a_device_needs_nothing_while_every_device_is_blocked() {
+        let (k, any) = kernel();
+        let mut m = machine(0, &[UNIT]);
+        m.device_forget(k.mem(), any, 0x1000, 12);
+        m.device_forget_domain(k.mem(), any);
+        assert_eq!(took(&mut m), []);
+        assert_eq!(m.broken(), None);
+        // Once anything translates, forgetting without a number for
+        // the domain would be forgetting nothing: the machine stops.
+        m.translating = 1;
+        m.device_forget(k.mem(), any, 0x1000, 12);
+        assert_eq!(m.broken(), Some(Broken::NoDomainNumbers));
+        let mut m = machine(0, &[UNIT]);
+        m.translating = 1;
+        m.device_forget_domain(k.mem(), any);
+        assert_eq!(m.broken(), Some(Broken::NoDomainNumbers));
+    }
+}

@@ -2643,3 +2643,27 @@ outside its tests.
   room for its registers (2 KiB; the extended state alone can be 2.7 KiB).
 - **To check at the first boot (H2):** the ACPI and IVRS layouts in `acpi.rs`
   against real tables. They were written without the specifications at hand.
+
+**Step H1, part 2, built.** Review of part 1 (14dd9e9): nothing High.
+
+- **C-H1-2 (Medium), built.** A PCI function no IOMMU stands before, or one
+  behind an IOMMU the firmware left out of its table, writes to memory
+  whatever the device table says. `acpi.rs` reads the IVHD device entries
+  into covered ranges and aliases; `every_function_is_behind_an_iommu` walks
+  configuration space and refuses the machine (`Uncovered`, `HiddenIommu`).
+  Owed at H2: IOMMUs up before anything else, the loader clears bus-master
+  enable before leaving boot services, a boot test line for both.
+- **C-H1-3 (Low), built.** Two tables with one signature, or a listed table
+  that cannot be read, is an error. Owed at H4: processors are started one by
+  one by number, never "all but me".
+- **C-H1-4 (Low), built.** `Region` carries the firmware's type and
+  attributes; free is type 7, write-back, not special purpose, decided and
+  tested in `memory.rs`. `Free::keep_out` for the IVRS's unity and exclusion
+  ranges.
+- **Built with it:** the thread object is two pages with fixed places for its
+  registers; `Hardware` methods are given the kernel's memory; `x86_64.rs`
+  (`Cpu`, `TopTable`, `Machine`) and three machines under every lockstep world
+  with cores. As built: `docs/spec/columen-hal.md` §10b.
+- **Mine, open, H5:** DMA domains have no numbers. The machine stops if it is
+  asked to forget for a device while any entry translates; none can yet.
+- **Mine, open, before H2:** C-H1-1 (`Boot` with a list of untyped ranges).

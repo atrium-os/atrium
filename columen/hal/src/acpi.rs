@@ -46,6 +46,14 @@ pub enum Error {
     TooMany([u8; 4]),
     /// A table the kernel needs is not there.
     Missing([u8; 4]),
+    /// A PCI function is there that no IOMMU is said to stand before:
+    /// its segment, and its bus, device and function in one number.
+    /// Whatever it writes to memory, nothing checks.
+    Uncovered(u16, u16),
+    /// A PCI function says it is an IOMMU and the firmware's table
+    /// does not list it: switched off or hidden, and with it whatever
+    /// it should stand before.
+    HiddenIommu(u16, u16),
 }
 
 /// No table the kernel reads is longer: a megabyte is more than a MADT
@@ -173,27 +181,32 @@ impl Root {
         Ok(Root(table))
     }
 
-    /// The first table with this signature, verified. `None` if the
-    /// root lists none. A listed table that cannot be read or does not
-    /// add up is an error only if it is the one asked for: firmware
-    /// lists tables the kernel has no use for, and their faults are
-    /// not its concern.
+    /// The table with this signature, verified. `None` if the root
+    /// lists none. A listed table of another signature that does not
+    /// add up is not this call's concern: firmware lists tables the
+    /// kernel has no use for.
     ///
     /// # Errors
-    /// [`Error::BadTable`], [`Error::NotMemory`].
+    /// [`Error::NotMemory`] if any listed table cannot be read at
+    /// all: the one asked for may be it. [`Error::TooMany`] if two
+    /// tables have the signature: one of them is not the truth, and
+    /// nothing says which (review finding C-H1-3).
+    /// [`Error::BadTable`].
     pub fn table(&self, mem: &impl Bytes, signature: &[u8; 4]) -> Result<Option<Table>, Error> {
         let count = self.0.len.saturating_sub(HEADER) / 8;
+        let mut found = None;
         for i in 0..count {
             let offset = i.saturating_mul(8).saturating_add(HEADER);
             let at = u64_at(mem, self.0.within(offset, 8)?)?;
-            let Ok(found): Result<[u8; 4], Error> = bytes(mem, at) else {
-                continue;
-            };
-            if &found == signature {
-                return Table::at(mem, at).map(Some);
+            let listed: [u8; 4] = bytes(mem, at)?;
+            if &listed == signature {
+                if found.is_some() {
+                    return Err(Error::TooMany(*signature));
+                }
+                found = Some(Table::at(mem, at)?);
             }
         }
-        Ok(None)
+        Ok(found)
     }
 
     /// As [`Root::table`], for a table the kernel cannot do without.
@@ -465,6 +478,35 @@ impl ConfigSpaces {
 pub const MAX_IOMMUS: usize = 8;
 /// How many ranges the firmware may ask to be left as they are.
 pub const MAX_ASKED: usize = 16;
+/// How many ranges of devices the IOMMUs may be said to stand before.
+pub const MAX_COVERED: usize = 128;
+/// How many ranges of devices may be said to speak under another
+/// device's number.
+pub const MAX_ALIASES: usize = 32;
+
+/// A range of PCI functions an IOMMU stands before (from the device
+/// entries of an IVHD block).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Covered {
+    /// The PCI segment.
+    pub segment: u16,
+    /// The first function, as bus, device and function in one number.
+    pub first: u16,
+    /// The last.
+    pub last: u16,
+}
+
+/// A range of PCI functions whose requests reach the IOMMU under
+/// another function's number (a bridge's, mostly). Needed the day one
+/// of them is given a translation: the entry that counts is the
+/// alias's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Alias {
+    /// Which functions.
+    pub of: Covered,
+    /// The number they speak under.
+    pub alias: u16,
+}
 
 /// One IOMMU (AMD-Vi), as an IVHD block describes it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -513,9 +555,135 @@ pub struct Iommus {
     count: usize,
     asked: [Asked; MAX_ASKED],
     asked_count: usize,
+    covered: [Covered; MAX_COVERED],
+    covered_count: usize,
+    aliases: [Alias; MAX_ALIASES],
+    alias_count: usize,
 }
 
 impl Iommus {
+    /// The ranges of functions some IOMMU stands before.
+    #[must_use]
+    pub fn covered(&self) -> &[Covered] {
+        self.covered.get(..self.covered_count).unwrap_or(&[])
+    }
+
+    /// The functions that speak under another's number.
+    #[must_use]
+    pub fn aliases(&self) -> &[Alias] {
+        self.aliases.get(..self.alias_count).unwrap_or(&[])
+    }
+
+    /// Whether an IOMMU stands before this function.
+    #[must_use]
+    pub fn covers(&self, segment: u16, function: u16) -> bool {
+        self.covered()
+            .iter()
+            .any(|c| c.segment == segment && (c.first..=c.last).contains(&function))
+    }
+
+    fn cover(&mut self, range: Covered, alias: Option<u16>, sig: [u8; 4]) -> Result<(), Error> {
+        if !self.covered().contains(&range) {
+            let n = self.covered_count;
+            *self.covered.get_mut(n).ok_or(Error::TooMany(sig))? = range;
+            self.covered_count = n.saturating_add(1);
+        }
+        if let Some(alias) = alias {
+            let alias = Alias { of: range, alias };
+            if !self.aliases().contains(&alias) {
+                let n = self.alias_count;
+                *self.aliases.get_mut(n).ok_or(Error::TooMany(sig))? = alias;
+                self.alias_count = n.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the device entries of one IVHD block: `from..to` are
+    /// offsets into the table.
+    fn devices(
+        &mut self,
+        mem: &impl Bytes,
+        t: &Table,
+        segment: u16,
+        from: u32,
+        to: u32,
+    ) -> Result<(), Error> {
+        let sig = t.signature;
+        let bad = Error::BadEntry(sig);
+        // A range that has begun: its first function and its alias.
+        let mut open: Option<(u16, Option<u16>)> = None;
+        let mut offset = from;
+        while offset < to {
+            let kind: [u8; 1] = bytes(mem, t.within(offset, 1)?)?;
+            let [kind] = kind;
+            // The size of an entry is in the two highest bits of its
+            // kind, but for the one kind that says its own.
+            let len = match kind {
+                0xf0 => {
+                    let extra: [u8; 1] = bytes(mem, t.within(offset.saturating_add(21), 1)?)?;
+                    22u32.saturating_add(u32::from(extra[0]))
+                }
+                0x00..=0x3f => 4,
+                0x40..=0x7f => 8,
+                0x80..=0xbf => 16,
+                0xc0..=0xff => 32,
+            };
+            let end = offset.checked_add(len).ok_or(bad)?;
+            if end > to {
+                return Err(bad);
+            }
+            let at = t.within(offset, len)?;
+            let device = u16_at(mem, at.checked_add(1).ok_or(bad)?)?;
+            let second = |mem| u16_at(mem, at.checked_add(5).ok_or(bad)?);
+            let one = |first, last| Covered {
+                segment,
+                first,
+                last,
+            };
+            match kind {
+                // Every function of the segment.
+                0x01 => self.cover(one(0, u16::MAX), None, sig)?,
+                0x02 | 0x46 => self.cover(one(device, device), None, sig)?,
+                0x42 => self.cover(one(device, device), Some(second(mem)?), sig)?,
+                0x03 | 0x47 | 0x43 => {
+                    if open.is_some() {
+                        return Err(bad);
+                    }
+                    let alias = if kind == 0x43 {
+                        Some(second(mem)?)
+                    } else {
+                        None
+                    };
+                    open = Some((device, alias));
+                }
+                0x04 => {
+                    let (first, alias) = open.take().ok_or(bad)?;
+                    if device < first {
+                        return Err(bad);
+                    }
+                    self.cover(one(first, device), alias, sig)?;
+                }
+                // An interrupt controller or a timer that is no PCI
+                // function of its own: its number is where a function
+                // has its alias.
+                0x48 => {
+                    let device = second(mem)?;
+                    self.cover(one(device, device), None, sig)?;
+                }
+                // Padding, and kinds this kernel has no use for. One
+                // of those can only have said that more is covered:
+                // passing it over believes less, never more.
+                _ => {}
+            }
+            offset = end;
+        }
+        if open.is_some() {
+            return Err(bad);
+        }
+        Ok(())
+    }
+
     /// The IOMMUs.
     #[must_use]
     pub fn units(&self) -> &[Iommu] {
@@ -549,6 +717,10 @@ impl Iommus {
             count: 0,
             asked: [Asked::default(); MAX_ASKED],
             asked_count: 0,
+            covered: [Covered::default(); MAX_COVERED],
+            covered_count: 0,
+            aliases: [Alias::default(); MAX_ALIASES],
+            alias_count: 0,
         };
         let mut offset = HEADER.saturating_add(12);
         while offset < t.len {
@@ -610,6 +782,8 @@ impl Iommus {
                         v.count = count.saturating_add(1);
                     }
                 }
+                let end = offset.checked_add(len).ok_or(bad)?;
+                v.devices(mem, t, unit.segment, offset.saturating_add(least), end)?;
             }
             offset = offset.saturating_add(len);
         }
@@ -618,6 +792,67 @@ impl Iommus {
         }
         Ok(v)
     }
+}
+
+/// Look at every PCI function there is and refuse the machine if any
+/// could write to memory unchecked (review finding C-H1-2). Blocking
+/// every device at its IOMMU does nothing for a function no IOMMU
+/// stands before, or for one behind an IOMMU the firmware has
+/// switched off and left out of its table.
+///
+/// `config` reads configuration space where the MCFG says it is. Only
+/// reads are made. A function that is not there reads as all ones.
+///
+/// # Errors
+/// [`Error::Uncovered`], [`Error::HiddenIommu`], [`Error::NotMemory`].
+pub fn every_function_is_behind_an_iommu(
+    config: &impl Bytes,
+    spaces: &ConfigSpaces,
+    iommus: &Iommus,
+) -> Result<(), Error> {
+    for space in spaces.ranges() {
+        for bus in space.first_bus..=space.last_bus {
+            for device in 0..32u8 {
+                for function in 0..8u8 {
+                    let Some(at) = space.function(bus, device, function) else {
+                        continue;
+                    };
+                    let field = |o: u64| at.checked_add(o).ok_or(Error::NotMemory(at));
+                    if u16_at(config, at)? == 0xffff {
+                        // No first function, no device.
+                        if function == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    let number =
+                        (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
+                    let listed = iommus
+                        .units()
+                        .iter()
+                        .any(|u| (u.segment, u.function) == (space.segment, number));
+                    // Class 08, subclass 06: an IOMMU.
+                    let class: [u8; 2] = bytes(config, field(0x0a)?)?;
+                    if class == [0x06, 0x08] && !listed {
+                        return Err(Error::HiddenIommu(space.segment, number));
+                    }
+                    // An IOMMU does not stand before itself, and
+                    // writes to no memory but its own logs.
+                    if !listed && !iommus.covers(space.segment, number) {
+                        return Err(Error::Uncovered(space.segment, number));
+                    }
+                    // A device with one function answers for the
+                    // others with the first one's registers or not at
+                    // all: its header says whether there are more.
+                    let kind: [u8; 1] = bytes(config, field(0x0e)?)?;
+                    if function == 0 && kind[0] & 0x80 == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -774,18 +1009,29 @@ mod tests {
         // A length below the header, and one above the bound.
         for len in [35u32, MAX_TABLE + 1, u32::MAX] {
             let mut fw = firmware(&[madt(&[lapic(0, 1)])]);
+            let root = Root::find(&fw, BASE).unwrap();
             let at = (root.table(&fw, b"APIC").unwrap().unwrap().at - BASE) as usize;
             fw.bytes[at + 4..at + 8].copy_from_slice(&len.to_le_bytes());
             assert_eq!(root.table(&fw, b"APIC"), Err(Error::BadTable(*b"APIC")));
         }
-        // A root table with a pointer to nowhere is passed over.
+        // A root table with a pointer to nowhere: the table asked for
+        // may be the one that cannot be read, so nothing is found.
         let mut fw = firmware(&[table(b"HPET", &[]), madt(&[lapic(0, 1)])]);
         fw.bytes[48 + 36..48 + 44].copy_from_slice(&1u64.to_le_bytes());
         let sum_at = 48 + 9;
         fw.bytes[sum_at] = 0;
         fw.bytes[sum_at] = 0u8.wrapping_sub(sum(&fw.bytes[48..48 + 36 + 16]));
         let root = Root::find(&fw, BASE).unwrap();
-        assert!(root.table(&fw, b"APIC").unwrap().is_some());
+        assert_eq!(root.table(&fw, b"APIC"), Err(Error::NotMemory(1)));
+        // Two tables with one signature: one of them is not the truth.
+        let twice = firmware(&[
+            madt(&[lapic(0, 1)]),
+            table(b"HPET", &[]),
+            madt(&[lapic(0, 1), lapic(1, 1)]),
+        ]);
+        let root = Root::find(&twice, BASE).unwrap();
+        assert_eq!(root.table(&twice, b"APIC"), Err(Error::TooMany(*b"APIC")));
+        assert!(root.table(&twice, b"HPET").unwrap().is_some());
     }
 
     #[test]
@@ -933,6 +1179,26 @@ mod tests {
         b[8..16].copy_from_slice(&base.to_le_bytes());
         b[16..18].copy_from_slice(&segment.to_le_bytes());
         b
+    }
+
+    /// An IVHD block with these device entries.
+    fn ivhd_with(kind: u8, function: u16, base: u64, segment: u16, entries: &[u8]) -> Vec<u8> {
+        let mut b = ivhd(kind, function, 0x40, base, segment, entries.len());
+        let header = b.len() - entries.len();
+        b[header..].copy_from_slice(entries);
+        b
+    }
+
+    /// A device entry of four bytes, and one of eight with a second
+    /// device number.
+    fn short(kind: u8, device: u16) -> Vec<u8> {
+        let d = device.to_le_bytes();
+        vec![kind, d[0], d[1], 0]
+    }
+
+    fn long(kind: u8, device: u16, second: u16) -> Vec<u8> {
+        let (d, s) = (device.to_le_bytes(), second.to_le_bytes());
+        vec![kind, d[0], d[1], 0, 0, s[0], s[1], 0]
     }
 
     fn ivmd(kind: u8, flags: u8, device: u16, last: u16, start: u64, length: u64) -> Vec<u8> {
@@ -1151,5 +1417,240 @@ mod tests {
         for n in 0..3 {
             assert!(read[n] > 1000 && refused[n] > 1000, "{read:?} {refused:?}");
         }
+    }
+
+    #[test]
+    fn the_devices_an_iommu_stands_before_are_those_its_entries_name() {
+        let entries = [
+            short(0x00, 0),
+            short(0x02, 0x0010),
+            short(0x03, 0x0100),
+            short(0x04, 0x01ff),
+            long(0x42, 0x0208, 0x0200),
+            long(0x43, 0x0300, 0x0018),
+            short(0x04, 0x030f),
+            long(0x46, 0x0400, 0),
+            long(0x47, 0x0500, 0),
+            short(0x04, 0x0500),
+            // An interrupt controller: its number is the second one.
+            long(0x48, 0, 0x00a0),
+            // A kind that says its own length, with three bytes more.
+            {
+                let mut named = vec![0u8; 25];
+                named[0] = 0xf0;
+                named[1] = 0x99;
+                named[21] = 3;
+                named
+            },
+            // Kinds of each size the kernel does not know: passed over
+            // by their length, and they cover nothing.
+            vec![0x05, 0x77, 0x07, 0],
+            vec![0x7f, 0x78, 0x07, 0, 0, 0, 0, 0],
+            vec![0x80; 16],
+            vec![0xc1; 32],
+            short(0x02, 0x0600),
+        ]
+        .concat();
+        let v = ivrs(&[
+            ivhd_with(0x11, 2, 0xfeb8_0000, 0, &entries),
+            // The same again in the older block: nothing is listed twice.
+            ivhd_with(0x10, 2, 0xfeb8_0000, 0, &entries[..16]),
+            ivhd_with(0x11, 2, 0xfec8_0000, 7, &short(0x02, 0x0010)),
+        ])
+        .unwrap();
+        let on = |segment, first, last| Covered {
+            segment,
+            first,
+            last,
+        };
+        assert_eq!(
+            v.covered(),
+            [
+                on(0, 0x0010, 0x0010),
+                on(0, 0x0100, 0x01ff),
+                on(0, 0x0208, 0x0208),
+                on(0, 0x0300, 0x030f),
+                on(0, 0x0400, 0x0400),
+                on(0, 0x0500, 0x0500),
+                on(0, 0x00a0, 0x00a0),
+                on(0, 0x0600, 0x0600),
+                on(7, 0x0010, 0x0010),
+            ]
+        );
+        assert_eq!(
+            v.aliases(),
+            [
+                Alias {
+                    of: on(0, 0x0208, 0x0208),
+                    alias: 0x0200
+                },
+                Alias {
+                    of: on(0, 0x0300, 0x030f),
+                    alias: 0x0018
+                },
+            ]
+        );
+        for (segment, function, covered) in [
+            (0, 0x0010, true),
+            (0, 0x0011, false),
+            (0, 0x00ff, false),
+            (0, 0x0100, true),
+            (0, 0x01ff, true),
+            (0, 0x0200, false),
+            (0, 0x030f, true),
+            (0, 0x0310, false),
+            (0, 0x0777, false),
+            (0, 0x0778, false),
+            (0, 0x0099, false),
+            (7, 0x0010, true),
+            (7, 0x0100, false),
+            (1, 0x0010, false),
+        ] {
+            assert_eq!(
+                v.covers(segment, function),
+                covered,
+                "{segment} {function:#x}"
+            );
+        }
+        // One entry for every function of the segment.
+        let all = ivrs(&[ivhd_with(0x11, 2, 0xfeb8_0000, 3, &short(0x01, 0))]).unwrap();
+        assert!(all.covers(3, 0) && all.covers(3, u16::MAX) && !all.covers(0, 0));
+    }
+
+    #[test]
+    fn device_entries_that_do_not_fit_together_are_refused() {
+        let bad = Err(Error::BadEntry(*b"IVRS"));
+        let block =
+            |entries: &[Vec<u8>]| ivrs(&[ivhd_with(0x11, 2, 0xfeb8_0000, 0, &entries.concat())]);
+        assert!(block(&[short(0x03, 1), short(0x04, 1)]).is_ok());
+        // An end with no beginning, a beginning with no end, two
+        // beginnings, an end before its beginning.
+        assert_eq!(block(&[short(0x04, 1)]), bad);
+        assert_eq!(block(&[short(0x03, 1)]), bad);
+        assert_eq!(
+            block(&[short(0x03, 1), long(0x43, 2, 0), short(0x04, 9)]),
+            bad
+        );
+        assert_eq!(block(&[short(0x03, 5), short(0x04, 4)]), bad);
+        // An entry that runs past the end of its block.
+        assert_eq!(block(&[vec![0x42, 1, 0, 0]]), bad);
+        assert_eq!(block(&[vec![0xf0; 22]]), bad);
+        assert_eq!(block(&[short(0x02, 1), vec![0x80; 12]]), bad);
+        // Nor does it run on into the block that follows.
+        let two = |entries: &[u8]| {
+            ivrs(&[
+                ivhd_with(0x11, 2, 0xfeb8_0000, 0, entries),
+                ivhd(0x11, 3, 0x40, 0xfec8_0000, 0, 8),
+            ])
+        };
+        assert!(two(&short(0x02, 1)).is_ok());
+        assert_eq!(two(&[0x42, 1, 0, 0]), bad);
+        // More ranges, or more aliases, than there is room for.
+        let many = |n: u16| (0..n).map(|i| short(0x02, i * 2)).collect::<Vec<_>>();
+        assert_eq!(block(&many(128)).unwrap().covered().len(), MAX_COVERED);
+        assert_eq!(block(&many(129)), Err(Error::TooMany(*b"IVRS")));
+        let many = |n: u16| (0..n).map(|i| long(0x42, i, 0x100)).collect::<Vec<_>>();
+        assert_eq!(block(&many(32)).unwrap().aliases().len(), MAX_ALIASES);
+        assert_eq!(block(&many(33)), Err(Error::TooMany(*b"IVRS")));
+    }
+
+    /// PCI configuration space with some functions in it: for each,
+    /// its class and whether its device has more functions.
+    struct Config(Vec<(u64, [u8; 2], bool)>);
+
+    impl Bytes for Config {
+        fn read(&self, at: u64, into: &mut [u8]) -> Result<(), Error> {
+            let found = self.0.iter().find(|f| f.0 == at & !0xfff);
+            for (i, b) in into.iter_mut().enumerate() {
+                *b = match (found, (at & 0xfff) + i as u64) {
+                    (None, _) => 0xff,
+                    (Some(_), 0) => 0x22,
+                    (Some(_), 1) => 0x10,
+                    (Some(f), 0x0a) => f.1[0],
+                    (Some(f), 0x0b) => f.1[1],
+                    (Some(f), 0x0e) => u8::from(f.2) << 7,
+                    _ => 0,
+                };
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_machine_with_a_device_no_iommu_stands_before_is_refused() {
+        const ECAM: u64 = 0xe000_0000;
+        let spaces = mcfg(&[(ECAM, 0, 0, 3), (0x1_0000_0000, 5, 0, 0)]).unwrap();
+        let at =
+            |bus: u64, device: u64, function: u64| ECAM | bus << 20 | device << 15 | function << 12;
+        let number = |bus: u16, device: u16, function: u16| bus << 8 | device << 3 | function;
+        let other: [u8; 2] = [0x00, 0x02];
+        let iommus = ivrs(&[ivhd_with(
+            0x11,
+            number(0, 0, 2),
+            0xfeb8_0000,
+            0,
+            &[
+                short(0x02, number(0, 0, 0)),
+                short(0x03, number(0, 1, 0)),
+                short(0x04, number(1, 31, 7)),
+                short(0x02, number(3, 4, 0)),
+            ]
+            .concat(),
+        )])
+        .unwrap();
+        let good = || {
+            vec![
+                (at(0, 0, 0), [0x00, 0x06], true),
+                // The IOMMU itself: listed, and before nothing stands.
+                (at(0, 0, 2), [0x06, 0x08], false),
+                (at(0, 1, 0), other, false),
+                (at(1, 0, 0), other, true),
+                (at(1, 0, 7), other, false),
+                (at(3, 4, 0), other, false),
+            ]
+        };
+        let check = |functions: Vec<(u64, [u8; 2], bool)>| {
+            every_function_is_behind_an_iommu(&Config(functions), &spaces, &iommus)
+        };
+        assert_eq!(check(good()), Ok(()));
+        // One function more that nothing covers: on a bus of its own,
+        // beside a covered one, as a later function of a device.
+        for (bus, device, function) in [(2u16, 0u16, 0u16), (3, 5, 0), (0, 0, 1), (3, 31, 0)] {
+            let mut with = good();
+            with.push((at(bus.into(), device.into(), function.into()), other, false));
+            assert_eq!(
+                check(with),
+                Err(Error::Uncovered(0, number(bus, device, function))),
+                "{bus}:{device}.{function}"
+            );
+        }
+        // A function behind a device that says it has only one is not
+        // looked for; it answers with the first one's registers.
+        let mut with = good();
+        with.push((at(3, 4, 2), other, false));
+        assert_eq!(check(with), Ok(()));
+        // A second IOMMU the table does not list, covered or not.
+        for place in [at(1, 0, 3), at(2, 0, 0)] {
+            let mut with = good();
+            with.push((place, [0x06, 0x08], false));
+            assert!(matches!(check(with), Err(Error::HiddenIommu(0, _))));
+        }
+        // Another segment has its own devices and its own IOMMU.
+        let mut with = good();
+        with.push((0x1_0000_0000, other, false));
+        assert_eq!(check(with), Err(Error::Uncovered(5, 0)));
+        // The function with the IOMMU's number there is not the IOMMU.
+        let mut with = good();
+        with.push((0x1_0000_0000 + (2 << 12), other, false));
+        with.push((0x1_0000_0000, [0x00, 0x06], true));
+        let all_of_five = ivrs(&[
+            ivhd_with(0x11, number(0, 0, 2), 0xfeb8_0000, 0, &short(0x01, 0)),
+            ivhd_with(0x11, number(1, 0, 0), 0xfec8_0000, 5, &short(0x02, 0)),
+        ])
+        .unwrap();
+        assert_eq!(
+            every_function_is_behind_an_iommu(&Config(with), &spaces, &all_of_five),
+            Err(Error::Uncovered(5, 2))
+        );
     }
 }

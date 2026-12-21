@@ -342,7 +342,7 @@ pub(crate) mod thread {
     const _: () = assert!(SCHED == 3 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(WAIT_ITEMS + 3 == WAIT_GIVES && WAIT_INTO + 3 == WAIT_ACCEPT);
     const _: () = assert!(WAIT_STATE.end() <= 64 && ACCEPT_KINDS.end() == 64);
-    const _: () = assert!(REPLY < 1 << (crate::kernel::THREAD_BITS - 3));
+    const _: () = assert!((REPLY + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
 }
 
 /// An endpoint's body: the kernel's own slot, as the first slot of a

@@ -17,18 +17,41 @@
 
 use columen_core::MAX_PHYS_BITS;
 
-/// One entry of the firmware's memory map, as the loader passes it on.
+/// One entry of the firmware's memory map, as the firmware gave it:
+/// the loader passes the numbers on and decides nothing (review
+/// finding C-H1-4).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Region {
     /// Where it begins.
     pub base: u64,
     /// How many bytes.
     pub bytes: u64,
-    /// Whether the firmware calls it ordinary memory that nothing
-    /// uses. Everything else (reserved, the firmware's own code and
-    /// data, ACPI tables and storage, device registers, memory the
-    /// loader filled for the kernel) is not free.
-    pub free: bool,
+    /// The firmware's type for it (UEFI specification, memory types).
+    pub kind: u32,
+    /// The firmware's attributes for it.
+    pub attributes: u64,
+}
+
+/// The one type of memory that is free: ordinary memory nothing
+/// uses. Not the loader's (the kernel's image and what the loader
+/// made for it), not the firmware's code and data of either kind,
+/// not ACPI's tables or storage, not device registers, not
+/// persistent memory, not a type this kernel has not heard of.
+pub const CONVENTIONAL: u32 = 7;
+/// The attribute ordinary memory has: it can be cached write-back.
+pub const WRITE_BACK: u64 = 0x8;
+/// An attribute it must not have: memory the firmware sets aside for
+/// a special purpose, which the operating system is asked to leave.
+pub const SPECIAL_PURPOSE: u64 = 0x4_0000;
+
+impl Region {
+    /// Whether the firmware calls this memory ordinary and unused.
+    #[must_use]
+    pub const fn free(&self) -> bool {
+        self.kind == CONVENTIONAL
+            && self.attributes & WRITE_BACK != 0
+            && self.attributes & SPECIAL_PURPOSE == 0
+    }
 }
 
 /// Why a map could not be used.
@@ -101,7 +124,7 @@ impl Free {
     /// known to be free.
     pub fn from_map(map: &[Region]) -> Result<Free, Error> {
         let mut free = Free::none();
-        for r in map.iter().filter(|r| r.free && r.bytes != 0) {
+        for r in map.iter().filter(|r| r.free() && r.bytes != 0) {
             let end = r.base.checked_add(r.bytes).ok_or(Error::BadRegion)?;
             let start = up(r.base).ok_or(Error::BadRegion)?.max(LOWEST);
             let end = down(end).min(limit());
@@ -109,12 +132,28 @@ impl Free {
                 free.add(start, end)?;
             }
         }
-        for r in map.iter().filter(|r| !r.free && r.bytes != 0) {
+        for r in map.iter().filter(|r| !r.free() && r.bytes != 0) {
             // An end that cannot be said takes everything above.
             let end = r.base.checked_add(r.bytes).and_then(up).unwrap_or(u64::MAX);
             free.remove(down(r.base), end)?;
         }
         Ok(free)
+    }
+
+    /// Take a range out of the free memory, whole pages outward: one
+    /// the firmware asks an IOMMU to leave as it is for some device
+    /// (what `acpi::Iommus::asked` lists). A device may write there
+    /// whatever the kernel does, so nothing of the kernel's or of a
+    /// cell's is ever put there.
+    ///
+    /// # Errors
+    /// [`Error::TooMany`].
+    pub fn keep_out(&mut self, base: u64, bytes: u64) -> Result<(), Error> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let end = base.checked_add(bytes).and_then(up).unwrap_or(u64::MAX);
+        self.remove(down(base), end)
     }
 
     /// The ranges, lowest first: `(start, end)`, the end not included.
@@ -270,15 +309,18 @@ mod tests {
         Region {
             base,
             bytes,
-            free: true,
+            kind: CONVENTIONAL,
+            attributes: 0xf,
         }
     }
 
+    /// Reserved memory.
     fn kept(base: u64, bytes: u64) -> Region {
         Region {
             base,
             bytes,
-            free: false,
+            kind: 0,
+            attributes: 0,
         }
     }
 
@@ -328,6 +370,69 @@ mod tests {
         // Entries of no length say nothing.
         let f = Free::from_map(&[free(2 * M, M), kept(2 * M, 0), free(9 * M, 0)]).unwrap();
         assert_eq!(ranges(&f), [(2 * M, 3 * M)]);
+    }
+
+    #[test]
+    fn only_ordinary_unused_memory_is_free_whatever_else_the_firmware_lists() {
+        // Every type the firmware has, and some it has not: one is
+        // free. Among the others are the loader's (1, 2), the boot
+        // services' (3, 4), ACPI's (9, 10), device registers (11),
+        // persistent memory (14) and memory not yet accepted (15).
+        for kind in (0..32).chain([0x7000_0000, 0x8000_0000, u32::MAX]) {
+            let map = [Region {
+                base: 2 * M,
+                bytes: M,
+                kind,
+                attributes: 0xf,
+            }];
+            let f = Free::from_map(&map).unwrap();
+            assert_eq!(f.bytes() != 0, kind == 7, "type {kind}");
+        }
+        // Ordinary by type, but not memory to cache, or set aside.
+        for (attributes, is_free) in [
+            (0xf, true),
+            (0x8, true),
+            (0x8 | 1 << 63, true),
+            (0x7, false),
+            (0, false),
+            (0xf | 0x4_0000, false),
+        ] {
+            let map = [Region {
+                base: 2 * M,
+                bytes: M,
+                kind: 7,
+                attributes,
+            }];
+            let f = Free::from_map(&map).unwrap();
+            assert_eq!(f.bytes() != 0, is_free, "attributes {attributes:#x}");
+            // And then it is in the way like anything that is not free.
+            let over = [free(M, 4 * M), map[0]];
+            let f = Free::from_map(&over).unwrap();
+            assert_eq!(f.bytes(), if is_free { 4 * M } else { 3 * M });
+        }
+    }
+
+    #[test]
+    fn a_range_a_device_is_promised_is_kept_out_by_whole_pages() {
+        let mut f = Free::from_map(&[free(2 * M, 4 * M)]).unwrap();
+        f.keep_out(3 * M + 5, 2).unwrap();
+        assert_eq!(ranges(&f), [(2 * M, 3 * M), (3 * M + PAGE, 6 * M)]);
+        f.keep_out(5 * M, u64::MAX).unwrap();
+        assert_eq!(ranges(&f), [(2 * M, 3 * M), (3 * M + PAGE, 5 * M)]);
+        let before = f.clone();
+        f.keep_out(2 * M, 0).unwrap();
+        f.keep_out(8 * M, M).unwrap();
+        assert_eq!(f, before);
+        // Nothing taken afterwards lies there.
+        let mut f = Free::from_map(&[free(2 * M, 4 * M)]).unwrap();
+        f.keep_out(4 * M, 2 * M).unwrap();
+        assert_eq!(f.take(PAGE, PAGE), Some(4 * M - PAGE));
+        // More pieces than there is room for is an error here too.
+        let mut f = Free::from_map(&[free(2 * M, 64 * M)]).unwrap();
+        for i in 0..MAX_RANGES as u64 - 1 {
+            f.keep_out(3 * M + i * 2 * PAGE, 1).unwrap();
+        }
+        assert_eq!(f.keep_out(40 * M, 1), Err(Error::TooMany));
     }
 
     #[test]
@@ -439,10 +544,10 @@ mod tests {
                         96 * PAGE
                     };
                     let bytes = rng.below(most);
-                    Region {
-                        base,
-                        bytes,
-                        free: rng.below(3) != 0,
+                    if rng.below(3) != 0 {
+                        free(base, bytes)
+                    } else {
+                        kept(base, bytes)
                     }
                 })
                 .collect();
@@ -453,10 +558,10 @@ mod tests {
                 let (s, e) = (LOWEST + n as u64 * PAGE, LOWEST + (n as u64 + 1) * PAGE);
                 let whole = map
                     .iter()
-                    .any(|r| r.free && r.bytes != 0 && r.base <= s && e <= r.base + r.bytes);
+                    .any(|r| r.free() && r.bytes != 0 && r.base <= s && e <= r.base + r.bytes);
                 let touched = map
                     .iter()
-                    .any(|r| !r.free && r.bytes != 0 && r.base < e && s < r.base + r.bytes);
+                    .any(|r| !r.free() && r.bytes != 0 && r.base < e && s < r.base + r.bytes);
                 *page = whole && !touched;
             }
             let mut f = Free::from_map(&map).unwrap();

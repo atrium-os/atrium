@@ -37,8 +37,9 @@ pub const PAGE_TABLE_BITS: u8 = 13;
 pub const DMA_DOMAIN_BITS: u8 = 12;
 /// Size of an ExecGrant object, as a power of two.
 pub const EXEC_GRANT_BITS: u8 = 4;
-/// log2 of the size of a thread: registers and floating-point state.
-pub const THREAD_BITS: u8 = 11;
+/// log2 of the size of a thread: registers and floating-point state,
+/// two pages.
+pub const THREAD_BITS: u8 = 13;
 /// log2 of the size of a SchedContext.
 pub const SCHED_CONTEXT_BITS: u8 = 7;
 /// Size of a Reply object, as a power of two.

@@ -66,7 +66,7 @@ fn world() -> W {
     let mut s = S::boot_with_sched(24).unwrap();
     s.retype(U, Kind::Thread, 0, &[root(A), root(B)]).unwrap();
     s.retype(U, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
-    s.retype(U, Kind::Untyped, 14, &[root(MEMORY)]).unwrap();
+    s.retype(U, Kind::Untyped, 16, &[root(MEMORY)]).unwrap();
     s.retype(root(MEMORY), Kind::Endpoint, 0, &[root(EP)])
         .unwrap();
     s.retype(root(MEMORY), Kind::Reply, 0, &[root(REPLY)])

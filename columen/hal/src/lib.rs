@@ -12,3 +12,4 @@
 pub mod acpi;
 pub mod amdvi;
 pub mod memory;
+pub mod x86_64;

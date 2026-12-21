@@ -46,7 +46,7 @@ fn made() -> S {
     s.retype(U, Kind::SchedContext, 0, &[root(TIME_A), root(TIME_B)])
         .unwrap();
     s.retype(U, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
-    s.retype(U, Kind::Untyped, 14, &[root(MEMORY)]).unwrap();
+    s.retype(U, Kind::Untyped, 16, &[root(MEMORY)]).unwrap();
     s.retype(root(MEMORY), Kind::Endpoint, 0, &MADE.map(root))
         .unwrap();
     s.check().unwrap();

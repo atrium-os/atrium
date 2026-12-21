@@ -12,4 +12,5 @@ workspace = true
 [dependencies]
 columen-abi = { path = "../abi" }
 columen-core = { path = "../core" }
+columen-hal = { path = "../hal" }
 columen-model = { path = "../model" }

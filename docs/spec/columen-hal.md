@@ -543,18 +543,106 @@ Found while building, for part 2 or before H2:
   (the random test's maps give up to dozens); `Boot.untyped` must become a list, as
   device memory did in H0, with the model's root slots to match. Until then a kernel
   could hand out only the largest block.
-- The thread object has no room for registers: it is 2 KiB and the extended state
-  alone is up to about 2.7 KiB (§5). Its size becomes a constant per architecture and
-  the save area a fixed place in it, before `load_registers` can be written.
-- `Hardware` methods get object headers and no memory. The layer reads the table's
-  address, the thread's save area and a domain's number through its own handle on the
-  same memory; in the kernel that is the direct map, in tests a shared array.
+- The thread object had no room for registers: it was 2 KiB and the extended state
+  alone is up to about 2.7 KiB (§5). Answered in part 2 (§10b).
+- `Hardware` methods get object headers and no memory, and the layer must read where
+  a table and a thread's save area are. Answered in part 2 (§10b).
 
 Where it runs: this is a question for Shankar and is asked separately. A cloud session
 has neither Vaahana nor hardware virtualisation; QEMU with software emulation can be
 installed there and is enough for H2 and H3 as a smoke test. Vaahana is the stated
 target (engineering §5), and the Ubuntu box has it and KVM. Nothing of Columen uses the
 shared Mac VM.
+
+### 10b. As built (H1, part 2, 2026-12-21)
+
+The review of part 1 found nothing High; its three points are built here.
+
+- **Every device behind an IOMMU, or no boot** (review, C-H1-2, Medium). Blocking
+  every device table entry does nothing for a function no IOMMU stands before, or one
+  behind an IOMMU the firmware switched off and left out of its table. `acpi.rs` now
+  reads the device entries of each IVHD block (one function, a range, an alias, the
+  extended forms, the special entries, "all"; kinds it does not know are passed over
+  by their size, which can only make the kernel believe less is covered) into ranges
+  of covered functions and a list of aliases (needed at H5).
+  `every_function_is_behind_an_iommu` walks configuration space where the MCFG says
+  it is, reading only, and refuses the machine with `Uncovered(segment, function)` or,
+  for a function of class 08/06 that the IVRS does not list, `HiddenIommu`.
+  **The window before the IOMMU is on:** a device the firmware left able to write to
+  memory can do so until its table entry blocks. So bringing the IOMMUs up is the
+  first thing the kernel does after it has its own page tables, before interrupts and
+  before any memory becomes untyped; and the loader clears the bus-master bit of
+  every function before it leaves the firmware's boot services (H2, with a boot test
+  line for it).
+- **A table listed twice, or a listed table that cannot be read, is refused**
+  (C-H1-3). Processors are only ever started one by one, by their own number, never
+  "all but me": one the firmware does not list stays asleep (a rule for H4).
+- **What is free is decided here, from the firmware's own numbers** (C-H1-4).
+  `Region` carries the UEFI type and attributes; free is type 7 with the write-back
+  attribute and without "special purpose". `Free::keep_out` takes out the ranges the
+  IVRS asks to be left alone for a device (unity and exclusion), by whole pages.
+
+Then the part the step is named for.
+
+- **The thread object is two pages** (`THREAD_BITS` 13, model and kernel), with two
+  places the kernel zeroes and never reads: general registers at byte 1024
+  (`THREAD_REGISTERS`) and the extended state at byte 4096 (`THREAD_EXTENDED`).
+- **`Hardware` methods are given the kernel's memory** (`mem: &M`) with every object
+  they are given. The layer reads where a table or a thread's save area is through it
+  for the length of the call and keeps nothing; it needs no second way to the
+  kernel's memory. (This replaces the last note of §10a.)
+- **`x86_64.rs`: `Cpu`, `TopTable`, `Machine`.** `Cpu` is eight primitives (load the
+  root register, `invlpg`, write an MSR, `xsaves`, `xrstors`, fill the return stack,
+  read and write a word of the layer's own memory or of a device the kernel drives).
+  One `Machine` per core implements `Hardware`:
+  - `load_root(None)` loads the kernel's own table: an idle core has nothing of a
+    cell's (C-K5-1 (b)). `load_root(Some(table))` reads the table's kernel-half mark
+    through the kernel's memory and refuses a table without it (C-H-5: a `TopTable`
+    can be made nowhere else).
+  - Before a table other than the last one learned from is loaded, the indirect
+    predictor is flushed and the return stack filled (C-H-3). "The last one" is a
+    table by address and birth stamp, and is forgotten whenever the core is told to
+    forget a whole address space: a table can leave one address space and become the
+    top of another only through such a record, so the same table loaded again later
+    is never taken for the same address space by mistake.
+  - `forget` is `invlpg` per page up to 32 pages and a reload of the root above;
+    `forget_space` is the reload. No tags, so the address space named is not looked
+    at.
+  - Registers: one mask for every save and restore. A thread nothing was ever saved
+    for (the format word of its area is zero, as `Retype` left it) is given the
+    kernel's own fresh state, never what the core held.
+  - `interrupt` writes the x2APIC command register once per other core, by that
+    core's own number.
+  - The IOMMU: `start_iommu` writes all 65536 entries blocked, then the registers,
+    then turns it on and reads the control register back. `device_wait` writes one
+    completion wait at the tail (both words before the tail moves) to every IOMMU,
+    and `answered` is the smallest number any of them has stored. A command buffer
+    that stays full is a broken machine, not an overwrite.
+  - **Domains have no numbers yet.** While every entry blocks, no IOMMU holds a
+    translation and `device_forget` has nothing to do. The machine counts translating
+    entries (none can be written yet) and stops if asked to forget with any: binding
+    a device (H5) cannot be added without giving domains numbers.
+  - Nothing panics and the trait cannot fail, so a request that cannot be right (for
+    another core, a table without the kernel's half) leaves the kernel's own table
+    loaded and is remembered in `Machine::broken`, which the entry code asks after
+    every call and which stops the machine.
+- **Under the lockstep runs.** Every world with cores now has three real `Machine`s
+  over a recording processor beneath the harness's hardware. Each request of the
+  kernel goes through the machine first, and what the machine told the processor is
+  compared with what the request needs, said a second time by the harness: the root
+  register holds exactly the table's address or the kernel's; a forgotten range is
+  every page of it or a reload of the right root; a save goes to the thread's own
+  area with the full mask; a restore comes from that area if this thread (by birth
+  stamp) was saved there and from the fresh state otherwise; and a core that is
+  dispatched into another address space than its last has flushed its predictors,
+  judged from what the kernel says the core runs, not from the machine's memory.
+  In one gate run: about 1,470 loads, 326 changes of address space, 330 fresh starts,
+  250 restores, 450 forgets by page.
+
+Not in part 2, on purpose: the control register and MSR constants of bring-up and the
+speculation settings (they need a processor to be read back from, so they come with
+the arch crate at H2), the trap entry and exit sequences (H3: the stopped call, the
+dispatch redirect), and `Boot` with a list of untyped ranges (C-H1-1, before H2).
 
 ## 11. How it is checked
 

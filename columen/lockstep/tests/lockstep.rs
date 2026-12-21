@@ -659,7 +659,10 @@ impl World {
             w.cored = Some(Box::new(Cored {
                 serve_first: false,
                 joined: J::new(w.model.clone(), JoinRules::SPEC),
-                hw: Hw::default(),
+                hw: Hw {
+                    under: Some(Under::new()),
+                    ..Hw::default()
+                },
                 seen: CoreSeen::default(),
                 core: 0,
                 log: Vec::new(),
@@ -2581,6 +2584,135 @@ struct Hw {
     forgets_that_dropped: u64,
     space_forgets: u64,
     device_forgets: u64,
+    /// The real hardware layer, told everything the kernel says here.
+    under: Option<Under>,
+}
+
+/// What an x86-64 processor was told, as the hardware layer's
+/// machine told it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Did {
+    Root(u64),
+    Page(u64),
+    Msr(u32, u64),
+    Save(u64, u64),
+    Restore(u64, u64),
+    Fill,
+    Store(u64, u64),
+}
+
+/// A processor that writes down what it is told.
+#[derive(Default, Debug)]
+struct Told {
+    did: Vec<Did>,
+    /// The areas extended registers were saved into and that have not
+    /// been made into something else since: what the processor's own
+    /// mark in the area would say.
+    saved: HashSet<u64>,
+}
+
+impl columen_hal::x86_64::Cpu for Told {
+    fn write_root(&mut self, table: columen_hal::x86_64::TopTable) {
+        self.did.push(Did::Root(table.address()));
+    }
+    fn forget_page(&mut self, vaddr: u64) {
+        self.did.push(Did::Page(vaddr));
+    }
+    fn write_msr(&mut self, msr: u32, value: u64) {
+        self.did.push(Did::Msr(msr, value));
+    }
+    fn save(&mut self, area: u64, mask: u64) {
+        self.did.push(Did::Save(area, mask));
+    }
+    fn restore(&mut self, area: u64, mask: u64) {
+        self.did.push(Did::Restore(area, mask));
+    }
+    fn fill_return_stack(&mut self) {
+        self.did.push(Did::Fill);
+    }
+    fn load_word(&self, at: u64) -> u64 {
+        u64::from(self.saved.contains(&at.wrapping_sub(520)))
+    }
+    fn store_word(&mut self, at: u64, word: u64) {
+        self.did.push(Did::Store(at, word));
+    }
+}
+
+const UNDER_KERNEL_ROOT: u64 = 0x7fff_0000;
+const UNDER_FRESH: u64 = 0x7ffe_0000;
+const UNDER_MASK: u64 = 0xe7;
+const UNDER_IDS: [u32; CORES] = [0, 0x11, 0x2_0002];
+
+/// The hardware layer's machines, one for each core, and what the
+/// harness knows by itself of what they must have told the processor.
+#[derive(Debug)]
+struct Under {
+    machines: Vec<columen_hal::x86_64::Machine<Told>>,
+    /// The address each core's root register must hold.
+    root: [u64; CORES],
+    /// Threads whose registers were saved, by header and birth stamp,
+    /// and where.
+    saved: HashMap<(u64, u64), u64>,
+    /// How often each core threw away what its predictors learned.
+    barriers: [u64; CORES],
+    /// The address space each core last ran a thread in.
+    last_space: [Option<u64>; CORES],
+    loads: u64,
+    barriers_asked: u64,
+    fresh: u64,
+    restored: u64,
+    by_page: u64,
+    by_root: u64,
+}
+
+impl Under {
+    fn new() -> Under {
+        let machines = (0..CORES as u32)
+            .map(|core| {
+                columen_hal::x86_64::Machine::new(
+                    Told::default(),
+                    &columen_hal::x86_64::Setup {
+                        core,
+                        cores: &UNDER_IDS,
+                        kernel_root: UNDER_KERNEL_ROOT,
+                        mask: UNDER_MASK,
+                        fresh: UNDER_FRESH,
+                        units: &[],
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+        Under {
+            machines,
+            root: [UNDER_KERNEL_ROOT; CORES],
+            saved: HashMap::new(),
+            barriers: [0; CORES],
+            last_space: [None; CORES],
+            loads: 0,
+            barriers_asked: 0,
+            fresh: 0,
+            restored: 0,
+            by_page: 0,
+            by_root: 0,
+        }
+    }
+
+    /// What the machine of `core` told its processor in `ask`.
+    fn told(
+        &mut self,
+        core: usize,
+        ask: impl FnOnce(&mut columen_hal::x86_64::Machine<Told>),
+    ) -> Vec<Did> {
+        let m = &mut self.machines[core];
+        ask(m);
+        assert_eq!(m.broken(), None, "the machine of core {core} gave up");
+        std::mem::take(&mut m.cpu_mut().did)
+    }
+
+    fn area<M: Mem>(mem: &M, thread: Header) -> u64 {
+        thread.body(mem).unwrap().raw() + columen_core::THREAD_EXTENDED
+    }
 }
 
 fn drop_pages(tlb: &mut [Option<Held>; 2], space: u64, vaddr: u64, bits: u8) -> bool {
@@ -2617,17 +2749,44 @@ impl Hardware for Hw {
     fn interrupt(&mut self, cores: u64) {
         assert!(cores != 0 && cores >> CORES == 0);
         self.interrupts += 1;
+        if let Some(under) = &mut self.under {
+            // The one core that is not asked is the one that asks.
+            let from = (0..CORES).find(|c| cores >> c & 1 == 0).unwrap();
+            let did = under.told(from, |m| m.interrupt(cores));
+            let want: Vec<Did> = (0..CORES)
+                .filter(|c| cores >> c & 1 == 1)
+                .map(|c| Did::Msr(0x830, u64::from(UNDER_IDS[c]) << 32 | 0xf0))
+                .collect();
+            assert_eq!(did, want, "interrupts for {cores:#b}");
+        }
     }
 
-    fn forget(&mut self, core: u32, space: Header, vaddr: u64, bits: u8) {
+    fn forget<M: Mem>(&mut self, mem: &M, core: u32, space: Header, vaddr: u64, bits: u8) {
         self.forgets += 1;
+        if let Some(under) = &mut self.under {
+            let did = under.told(core as usize, |m| m.forget(mem, core, space, vaddr, bits));
+            // Either every page of the range, or everything.
+            if did == [Did::Root(under.root[core as usize])] {
+                under.by_root += 1;
+            } else {
+                under.by_page += 1;
+                let pages: Vec<Did> = (0..1u64 << (bits - 12))
+                    .map(|i| Did::Page(vaddr + i * 4096))
+                    .collect();
+                assert_eq!(did, pages, "forgetting {bits} bits at {vaddr:#x}");
+            }
+        }
         if drop_pages(&mut self.tlbs[core as usize], space.at().raw(), vaddr, bits) {
             self.forgets_that_dropped += 1;
         }
     }
 
-    fn forget_space(&mut self, core: u32, space: Header) {
+    fn forget_space<M: Mem>(&mut self, mem: &M, core: u32, space: Header) {
         self.space_forgets += 1;
+        if let Some(under) = &mut self.under {
+            let did = under.told(core as usize, |m| m.forget_space(mem, core, space));
+            assert_eq!(did, [Did::Root(under.root[core as usize])]);
+        }
         let core = core as usize;
         drop_space(
             &mut self.tlbs[core],
@@ -2636,14 +2795,22 @@ impl Hardware for Hw {
         );
     }
 
-    fn device_forget(&mut self, domain: Header, vaddr: u64, bits: u8) {
+    fn device_forget<M: Mem>(&mut self, mem: &M, domain: Header, vaddr: u64, bits: u8) {
         self.device_forgets += 1;
+        if let Some(under) = &mut self.under {
+            let did = under.told(0, |m| m.device_forget(mem, domain, vaddr, bits));
+            assert_eq!(did, []);
+        }
         self.pending
             .push(DeviceCommand::Pages(domain.at().raw(), vaddr, bits));
     }
 
-    fn device_forget_domain(&mut self, domain: Header) {
+    fn device_forget_domain<M: Mem>(&mut self, mem: &M, domain: Header) {
         self.device_forgets += 1;
+        if let Some(under) = &mut self.under {
+            let did = under.told(0, |m| m.device_forget_domain(mem, domain));
+            assert_eq!(did, []);
+        }
         self.pending.push(DeviceCommand::Domain(domain.at().raw()));
     }
 
@@ -2655,22 +2822,78 @@ impl Hardware for Hw {
         self.pending.push(DeviceCommand::Wait(serial));
     }
 
-    fn load_root(&mut self, core: u32, root: Option<Header>) {
+    fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>) {
         let now = root.map(|r| r.at().raw());
         assert!(self.roots[core as usize] != now || now.is_some());
         self.roots[core as usize] = now;
+        if let Some(under) = &mut self.under {
+            let mut did = under.told(core as usize, |m| m.load_root(mem, core, root));
+            // The table itself, or with none the kernel's own: the
+            // last thing told, and told once.
+            let table = match root {
+                Some(r) => {
+                    assert_eq!(r.has_kernel_half(mem), Ok(true));
+                    r.body(mem).unwrap().raw()
+                }
+                None => UNDER_KERNEL_ROOT,
+            };
+            assert_eq!(did.pop(), Some(Did::Root(table)), "core {core}");
+            under.root[core as usize] = table;
+            under.loads += 1;
+            // Before it nothing, or the predictors thrown away whole.
+            if !did.is_empty() {
+                assert!(root.is_some(), "a barrier before the kernel's own table");
+                assert_eq!(did, [Did::Msr(0x49, 1), Did::Fill]);
+                under.barriers[core as usize] += 1;
+            }
+        }
     }
 
-    fn load_registers(&mut self, core: u32, thread: Header) {
+    fn load_registers<M: Mem>(&mut self, mem: &M, core: u32, thread: Header) {
         let t = thread.at().raw();
         assert!(self.registers.iter().all(|r| *r != Some(t)));
         assert!(self.registers[core as usize].is_none());
         self.registers[core as usize] = Some(t);
+        if let Some(under) = &mut self.under {
+            let area = Under::area(mem, thread);
+            let key = (t, thread.born(mem).unwrap());
+            // What was saved there for this thread and no earlier one
+            // at the same place: memory made into a new thread is
+            // zero, the processor's mark with it.
+            let saved = under.saved.get(&key) == Some(&area);
+            let did = under.told(core as usize, |m| {
+                if saved {
+                    m.cpu_mut().saved.insert(area);
+                } else {
+                    m.cpu_mut().saved.remove(&area);
+                }
+                m.load_registers(mem, core, thread);
+            });
+            let from = if saved { area } else { UNDER_FRESH };
+            assert_eq!(did, [Did::Restore(from, UNDER_MASK)], "core {core}");
+            if saved {
+                under.restored += 1;
+            } else {
+                under.fresh += 1;
+            }
+        }
     }
 
-    fn unload_registers(&mut self, core: u32, into: Option<Header>) {
+    fn unload_registers<M: Mem>(&mut self, mem: &M, core: u32, into: Option<Header>) {
         let had = self.registers[core as usize].take();
         assert!(had.is_some(), "no registers to unload on core {core}");
+        if let Some(under) = &mut self.under {
+            let did = under.told(core as usize, |m| m.unload_registers(mem, core, into));
+            match into {
+                Some(thread) => {
+                    let area = Under::area(mem, thread);
+                    assert_eq!(did, [Did::Save(area, UNDER_MASK)], "core {core}");
+                    let key = (thread.at().raw(), thread.born(mem).unwrap());
+                    under.saved.insert(key, area);
+                }
+                None => assert_eq!(did, []),
+            }
+        }
         match into {
             Some(t) => {
                 assert_eq!(had, Some(t.at().raw()), "saved into another thread");
@@ -3786,10 +4009,27 @@ impl World {
             Err(JoinError::NotEnabled) => false,
             other => panic!("{other:?} from a dispatch"),
         };
+        let barriers = cored.hw.under.as_ref().map(|u| u.barriers[core]);
         let k = match header {
             Some(h) => self.kernel.dispatch(core as u32, &mut cored.hw, h).unwrap(),
             None => false,
         };
+        // A core that goes on in another address space than the last
+        // it ran in has thrown away what its predictors learned there
+        // (hardware layer design §3). Said here from what the kernel
+        // runs, not from what the machine remembers.
+        if let (true, Some(under)) = (k, cored.hw.under.as_mut()) {
+            let space = self.kernel.running(core as u32).unwrap().space;
+            assert!(space.is_some());
+            if under.last_space[core] != space {
+                under.barriers_asked += 1;
+                assert!(
+                    Some(under.barriers[core]) > barriers,
+                    "core {core} went into another address space with its predictors as they were"
+                );
+            }
+            under.last_space[core] = space;
+        }
         cored.say(format!("core {core} is given {thread:?}: {m}"));
         assert_eq!(m, k, "core {core} is given the thread in {thread:?}");
         cored.seen.dispatched += u64::from(m);
@@ -8552,6 +8792,8 @@ fn threads_on_cores(serve_first: bool) {
     let worlds = steps() / 8 / PER_WORLD;
     let mut total = CoreSeen::default();
     let (mut saved, mut dropped) = (0, 0);
+    // What the hardware layer's machines were seen to do.
+    let mut under = [0u64; 6];
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -8590,9 +8832,28 @@ fn threads_on_cores(serve_first: bool) {
         total.loaded += s.loaded;
         saved += cored.hw.saved;
         dropped += cored.hw.dropped;
+        let u = cored.hw.under.as_ref().unwrap();
+        let seen = [
+            u.loads,
+            u.barriers_asked,
+            u.fresh,
+            u.restored,
+            u.by_page,
+            u.by_root,
+        ];
+        for (sum, one) in under.iter_mut().zip(seen) {
+            *sum += one;
+        }
     }
     eprintln!("{total:?} saved {saved} dropped {dropped}");
+    eprintln!("machines: loads, barriers asked, fresh, restored, by page, by root {under:?}");
     if only.is_none() {
+        // The checks of the machines had something to check: tables
+        // loaded, address spaces changed, registers given fresh and
+        // given back, pages forgotten. (No frame of these worlds is
+        // large enough to be forgotten by loading the root again;
+        // that is the hardware layer's own test.)
+        assert!(under[..5].iter().all(|n| *n > 0), "{under:?}");
         assert!(total.dispatched > worlds && total.yielded > 0 && total.registers_saved > 0);
         assert!(total.stopped_by_record > 0);
         assert_eq!(total.stopped_at_entry == 0, serve_first);
@@ -8997,6 +9258,75 @@ fn a_top_table_keeps_the_kernels_half_until_it_goes_in_elsewhere() {
     assert_eq!(w.apply(&Op::UnmapTable(fresh)), Ok(true));
     assert_eq!(w.apply(&Op::MapTable(top, space, TableAt::Top)), Ok(true));
     assert!(half(&w));
+}
+
+/// The hardware layer's machine loads a top table only if it has the
+/// kernel's half: asked to load one that has not, it loads the
+/// kernel's own and gives up (hardware layer design §2, C-H-5). The
+/// kernel never asks; this asks in its place.
+#[test]
+fn the_machine_never_loads_a_table_without_the_kernels_half() {
+    let (mut w, _, b, _, d) = run_world();
+    let fresh = slot(b, 6);
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::PageTable,
+        bits: 0,
+        dsts: vec![fresh],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    let never_installed = w.headers[&object(&w, fresh).0];
+    let top = w.headers[&object(&w, slot(d, 0)).0];
+    let mem = w.kernel.mem();
+    assert_eq!(never_installed.has_kernel_half(mem), Ok(false));
+    assert_eq!(top.has_kernel_half(mem), Ok(true));
+    let mut under = Under::new();
+    let m = &mut under.machines[1];
+    m.load_root(mem, 1, Some(top));
+    assert_eq!(m.broken(), None);
+    let did = std::mem::take(&mut m.cpu_mut().did);
+    assert_eq!(did.last(), Some(&Did::Root(top.body(mem).unwrap().raw())));
+    m.load_root(mem, 1, Some(never_installed));
+    assert_eq!(m.broken(), Some(columen_hal::x86_64::Broken::NoKernelHalf));
+    assert_eq!(m.cpu().did, [Did::Root(UNDER_KERNEL_ROOT)]);
+}
+
+/// A table can leave one address space and become the top table of
+/// another. A core that ran in the first and is then given a thread
+/// of the second loads the same table again, and must not take it for
+/// the same address space: what its predictors learned in the first
+/// is thrown away (hardware layer design §3, §10b). The check is the
+/// one in `dispatch`; this is the sequence that needs it.
+#[test]
+fn a_table_that_moves_to_another_address_space_is_not_the_same_place_to_a_core() {
+    let (mut w, a, b, _, d) = run_world();
+    let (first, second, top) = (slot(a, 0), slot(a, 1), slot(d, 0));
+    let other = slot(b, 6);
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::AddressSpace,
+        bits: 0,
+        dsts: vec![other],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    let barriers = |w: &World| w.cored().hw.under.as_ref().unwrap().barriers[1];
+    assert!(w.dispatch(1, first));
+    assert_eq!(barriers(&w), 1);
+    assert!(w.yield_core(1));
+    // Back into the same address space: nothing to throw away.
+    assert!(w.dispatch(1, first));
+    assert_eq!(barriers(&w), 1);
+    assert!(w.yield_core(1));
+    // The table is emptied, comes out, and goes in as the top table
+    // of the other address space, in which the second thread is put.
+    assert_eq!(w.apply(&Op::Delete(slot(d, 1), 10)), Ok(true));
+    assert_eq!(w.apply(&Op::UnmapTable(top)), Ok(true));
+    assert_eq!(w.apply(&Op::MapTable(top, other, TableAt::Top)), Ok(true));
+    assert_eq!(w.apply(&Op::SetSpace(second, other)), Ok(true));
+    let table = w.headers[&object(&w, top).0].at().raw();
+    assert!(w.dispatch(1, second));
+    assert_eq!(w.kernel.running(1).unwrap().root, Some(table));
+    assert_eq!(barriers(&w), 2);
 }
 
 /// Review finding C-K5a-6. The IOMMU reports by the serial number of a

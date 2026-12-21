@@ -43,8 +43,20 @@ pub const PAGE_BITS: u8 = 12;
 pub const PAGE_TABLE_BITS: u8 = 13;
 
 /// A thread object, as a power of two: its three slots, its links,
-/// and room for the saved registers.
-pub const THREAD_BITS: u8 = 11;
+/// and beyond them the two places below. Two pages: the extended
+/// state of a processor alone can be most of one.
+pub const THREAD_BITS: u8 = 13;
+/// Where in a thread object the hardware layer keeps the thread's
+/// general registers while it does not run: bytes from the start of
+/// the object's body. The kernel zeroes them with the object and
+/// never reads or writes them otherwise.
+pub const THREAD_REGISTERS: u64 = 1024;
+/// Where in a thread object the hardware layer keeps the thread's
+/// floating-point and vector registers: bytes from the start of the
+/// body, a page, at a multiple of 64 bytes as processors ask.
+pub const THREAD_EXTENDED: u64 = 4096;
+const _: () =
+    assert!(THREAD_REGISTERS < THREAD_EXTENDED && THREAD_EXTENDED * 2 == 1 << THREAD_BITS);
 /// A SchedContext object, as a power of two.
 pub const SCHED_CONTEXT_BITS: u8 = 7;
 
