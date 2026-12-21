@@ -2798,3 +2798,19 @@ machine", the review's keep their numbers.
   already decides) and was removed. Not found: the bound on tables looked
   into, which no tables can reach (shared tables fail the place check at
   their first page).
+
+## Step H3, design (2026-12-22)
+
+Design note: `docs/spec/columen-hal.md` §5b. Reviewed before code: one High.
+
+- **C-H3-1 (High, in the design; to be shown closed by code and test line 9 at
+  step (a)).** The debug exception needs a stack of its own: a user's trap flag
+  makes the single-step trap arrive at the first instruction of the `SYSCALL`
+  entry, in ring 0 on the user's stack pointer. The note had no debug stack.
+- **C-H3-2 (Medium, in the design).** The root task's seed shares no input with
+  the kernel's key. As built in H2 the key already uses only its own half of
+  the firmware's bytes; the test that says so comes with the boot information.
+- **C-H3-3 (Low, in the design).** Entries that can come from kernel mode decide
+  `swapgs` by the GS base, and the final `IRET` has an exception-table entry.
+- **C-H3-4 (Low, in the design).** No line per fault outside smoke and test
+  images.

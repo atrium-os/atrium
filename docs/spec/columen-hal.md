@@ -382,9 +382,20 @@ region of its own, the gigabyte below the stack's (`0xffff_fffe_c000_0000` on), 
 `check_half` learns as a third place with its own rules, all of it never executable:
 
 - *Stacks with guards (closes C-H2-4).* Per core: the call stack of 16 KiB and three
-  IST stacks of 8 KiB (NMI, double fault, machine check; no debug gate in v1, since
-  no debug registers and no single step exist for users, and a `#DB` in the kernel is
-  a bug that goes to the double-fault path's "stop" like any other). Each stack has an
+  IST stacks of 8 KiB (NMI, double fault, machine check, debug). **The debug
+  exception has its own stack** (review of this note, C-H3-1, High; the note first
+  had none, on the grounds that users have no single step, which is not the
+  kernel's to say): a user sets the trap flag with `POPF` and executes `SYSCALL`;
+  the single-step trap is then taken at the first instruction of the entry stub, in
+  ring 0, with the user's stack pointer and GS base still loaded (`FMASK` clears the
+  flag only for what follows). Without a stack of its own the processor would push
+  the frame at the user's stack pointer. The handler: a debug exception from kernel
+  mode whose instruction pointer is inside the entry stubs before the stack switch
+  (a range of two symbols), or one with only the single-step bit in DR6, clears the
+  trap flag in its frame and returns; from user mode it is a fault message like any
+  other; anything else stops the machine. `INT1` (`ICEBP`), which ignores a gate's
+  privilege level, takes the same path. To confirm against Intel's and AMD's text
+  when it is built; the stack and the handler stay either way. Each stack has an
   unmapped page below and above. The boot stack of the loader is left after the
   switch to the boot core's call stack and its pages are never used again (loader
   data, not free). The frames are from free memory at boot and stay the kernel's.
@@ -422,11 +433,15 @@ compatibility-mode code segment in the GDT a thread cannot be in that mode at al
 and the stub is the second line); `FMASK` clears interrupts, direction, trap and
 alignment-check flags. Each MSR is written by hal's list and read back, like the
 control registers. **Out by `IRET` always.** `swapgs`: entries from user mode by
-`SYSCALL`, interrupt and exception swap by the saved privilege level, which is right
-there because the kernel never runs with a user GS base outside two instructions of
-the stubs with interrupts off; **NMI and machine check decide by reading the GS base
-MSR** against the core's block address, never by the saved level, and restore what
-they found.
+`SYSCALL` swap always; **every entry that can come from kernel mode (interrupts,
+exceptions, NMI, machine check, debug) decides by reading the GS base** (`RDGSBASE`,
+which the feature check requires) against the core's block address, never by the
+saved privilege level, and restores what it found (review C-H3-3: the saved level is
+wrong in the windows of the stubs where the kernel runs on the user's GS base, and
+"no exception can arrive there" should be a defence, not an assumption). The final
+`IRET` has an exception-table entry like `XRSTORS`: a fault there prints and stops
+cleanly on the kernel's GS base. Planted fault: an `IRET` with a bad stack segment
+must not run kernel code on the user's GS base.
 
 **H3-4. The entry stubs and the trap.** The stubs are assembly in the arch crate,
 each a row in the ledger, built so that the hal can be tested without them: a stub
@@ -491,7 +506,12 @@ the processors with their APIC ids in the kernel's numbering; the TSC frequency
 (CPUID leaf 0x15 or 0x16, else "unknown", never a guess); the framebuffer as a
 device range (H5); **32 bytes of seed for the root task, the second half of the
 firmware's bytes mixed with two fresh numbers from the processor, never the kernel's
-key and not derived from it**; what the kernel took (bytes and why); bytes lost to
+key and not derived from it** (review C-H3-2: no input may feed both. The loader
+asks the firmware for 64 bytes; the hand-over carries them as `kernel_seed` and
+`task_seed`, four words each; the kernel's key uses `kernel_seed` and its own two
+processor numbers only, as built in H2; the root seed uses `task_seed` and two
+further processor numbers drawn after the key's, each checked against all earlier
+ones. A test changes each input word and asserts it moves exactly one of the two); what the kernel took (bytes and why); bytes lost to
 no block. The ACPI tables the root task needs are given as frames with read-only
 capabilities over the reclaimable ranges; NVS and reserved ranges are not given in
 v1 (the root task gets the list of what exists and cannot map it).
@@ -523,12 +543,17 @@ IDT, a fault in the kernel prints and stops: closes "a fault resets the machine"
 page build check; (d) the root task and boot information; (e) the firmware window.
 Each a push with the gate and a smoke run, and a run on Vaahana at (a) and (d).
 
-**Open, for the review.** (i) The debug call for test images: a trap number that
-only smoke and test images compile in, refused by the image script in an ordinary
-image like the smoke words. (ii) Suspending on a fault with a printed line until
-fault endpoints exist (their design is the kernel spec's §6; not built). (iii) Which
-core numbering the boot information uses before H4 (proposed: the MADT's order with
-the boot core first).
+**Settled with the review (2026-12-22).** (i) The debug call for test images is a
+trap number that only smoke and test images compile in; the image script refuses it
+in an ordinary image, like the smoke words. (ii) Until fault endpoints exist a fault
+suspends the thread; the line about it is printed only by smoke and test images
+(C-H3-4: a line per fault under the lock with interrupts off would let a cell that
+faults in a loop hold the lock for a millisecond per eleven characters). (iii) Cores
+are numbered in the MADT's order with the boot core first, the APIC id beside each
+index in the boot information, and H4 keeps that order. The review's findings on
+this note: C-H3-1 (High, the debug stack), C-H3-2, C-H3-3, C-H3-4, all written in
+above; a ninth test line is added: (9) a user sets the trap flag, makes a call, and
+the call returns normally.
 
 ## 6. The lock, and serving records
 
