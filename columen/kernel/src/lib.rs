@@ -33,8 +33,20 @@ pub trait Platform: control::Registers {
     fn direct(&self) -> u64;
     /// What the processor says of itself.
     fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4];
-    /// A random number from the processor, if one is ready.
+    /// A random number from the processor's generator (`RDRAND`), if
+    /// one is ready. Called only when the processor says it has it.
     fn random(&mut self) -> Option<u64>;
+    /// A number from the processor's entropy source itself
+    /// (`RDSEED`), if one is ready. Called only when the processor
+    /// says it has it.
+    fn seed(&mut self) -> Option<u64> {
+        None
+    }
+    /// The processor's count of time, for what little it adds to the
+    /// key: when exactly each step of the boot happened.
+    fn time(&self) -> u64 {
+        0
+    }
     /// Load the loaded top table again.
     fn reload_root(&mut self);
     /// The features this build runs without. Empty for the kernel
@@ -53,8 +65,8 @@ pub const MOST_BLOCKS: usize = 64;
 /// How much of the free memory may be in no block, as one part in
 /// this many, before the kernel refuses to boot (review of C-H1-1).
 pub const MOST_LOST: u64 = 100;
-/// How often the processor is asked for a random number before the
-/// kernel gives up.
+/// How often each of the processor's two sources is asked for one
+/// random number before the kernel gives up.
 pub const RANDOM_TRIES: u32 = 64;
 /// The most ranges of the kernel's own device registers.
 const MOST_OWNED: usize = 32;
@@ -120,23 +132,46 @@ pub struct Facts {
     pub config_spaces: usize,
     /// Whether the firmware gave random bytes.
     pub seeded: bool,
+    /// Whether both of the processor's numbers came from its entropy
+    /// source and not its generator.
+    pub from_seed: bool,
 }
 
 /// The page tables as [`paging::drop_low`] needs them: the words of
 /// the loaded top table, and no page to hand out.
-struct Loaded<W>(W);
+struct Loaded<'a, W>(W, &'a Free);
 
-impl<W: Words> paging::Pages for Loaded<W> {
+impl<W: Words> paging::Pages for Loaded<'_, W> {
     fn page(&mut self) -> Option<u64> {
         None
     }
     fn load(&self, at: u64) -> Option<u64> {
-        Some(self.0.load(at))
+        // A table that is not in mapped memory is not read: there is
+        // nothing there to read it through.
+        (at.is_multiple_of(8) && self.1.holds(at, 8)).then(|| self.0.load(at))
     }
     fn store(&mut self, at: u64, word: u64) -> Option<()> {
-        self.0.store(at, word);
-        Some(())
+        (at.is_multiple_of(8) && self.1.holds(at, 8)).then(|| self.0.store(at, word))
     }
+}
+
+/// One number of `tries` from a source of the processor's that is
+/// not nothing, not all zeros or all ones (what a broken generator
+/// gives with its flag set), and not `not`.
+fn drawn(mut source: impl FnMut() -> Option<u64>, not: Option<u64>) -> Option<u64> {
+    (0..RANDOM_TRIES)
+        .filter_map(|_| source())
+        .find(|r| *r != 0 && *r != u64::MAX && Some(*r) != not)
+}
+
+/// Spread the bits of a number that has few (the finishing step of
+/// SplitMix64). Not a hash to rely on: the key's strength is the
+/// random numbers', and this only keeps a count of time from
+/// cancelling against them.
+const fn stir(x: u64) -> u64 {
+    let x = (x ^ x >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let x = (x ^ x >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ x >> 31
 }
 
 fn bytes_of(bits: u8) -> u64 {
@@ -159,6 +194,7 @@ pub fn boot<P: Platform>(
         ($($arg:tt)*) => { let _ = writeln!(log, $($arg)*); };
     }
     say!("columen: kernel entered");
+    let entered = p.time();
 
     // 1. The processor.
     let all_missing = features::missing(|leaf, subleaf| p.cpuid(leaf, subleaf));
@@ -197,13 +233,40 @@ pub fn boot<P: Platform>(
         return Err(Stopped::DirectMap);
     }
 
-    // 3. The loader's own addresses go out of the tables.
-    if paging::drop_low(&mut Loaded(words.clone()), h.root_table).is_err() {
+    // 3. The tables the loader built. Only what the map calls memory
+    // is mapped, so only that is read from here on; the kernel's half
+    // is looked at entry by entry before anything relies on it, and
+    // the loader's own addresses go out.
+    let mapped = Free::mapped(h.regions(&firmware)).map_err(|e| {
+        say!("columen: STOP memory map refused: {e:?}");
+        Stopped::Map(e)
+    })?;
+    let firmware = Firmware::within(words.clone(), p.direct(), mapped.clone());
+    let half = paging::check_half(
+        &Loaded(words.clone(), &mapped),
+        h.root_table,
+        |base, bytes| mapped.holds(base, bytes),
+    );
+    let half = match half {
+        Ok(half) => half,
+        Err(e) => {
+            say!("columen: STOP the loader's page tables are not as they must be: {e:x?}");
+            return Err(Stopped::Tables);
+        }
+    };
+    say!(
+        "columen: page tables checked: {} tables, {} pages of memory, {} of the image and stack",
+        half.tables,
+        half.direct,
+        half.image
+    );
+    if paging::drop_low(&mut Loaded(words.clone(), &mapped), h.root_table).is_err() {
         say!("columen: STOP top table not reachable");
         return Err(Stopped::Tables);
     }
     p.reload_root();
     say!("columen: lower half unmapped");
+    let mapped_at = p.time();
 
     // 4. The memory map.
     let stop_map = |e| Stopped::Map(e);
@@ -353,25 +416,61 @@ pub fn boot<P: Platform>(
     let more = more.get(..rest.len()).ok_or(Stopped::NoMemory)?;
 
     // 8. The key.
+    // The processor's entropy source itself where it has one, its
+    // generator otherwise; each number checked, the second against
+    // the first.
+    let has = |leaf: u32, register: usize, bit: u32| {
+        p.cpuid(0, 0).first().is_some_and(|most| *most >= leaf)
+            && p.cpuid(leaf, 0)
+                .get(register)
+                .is_some_and(|r| r >> bit & 1 == 1)
+    };
+    let (has_seed, has_random) = (has(7, 1, 18), has(1, 2, 30));
+    let mut from_seed = has_seed;
     let mut random = [0u64; 2];
+    let mut before = None;
     for word in &mut random {
-        let mut tries = 0u32;
-        *word = loop {
-            if let Some(r) = p.random() {
-                break r;
-            }
-            tries = tries.saturating_add(1);
-            if tries >= RANDOM_TRIES {
-                say!("columen: STOP the processor gives no random numbers");
-                return Err(Stopped::NoRandom);
+        let seed = if has_seed {
+            drawn(|| p.seed(), before)
+        } else {
+            None
+        };
+        let got = match seed {
+            Some(r) => Some(r),
+            None => {
+                from_seed = false;
+                if has_random {
+                    drawn(|| p.random(), before)
+                } else {
+                    None
+                }
             }
         };
+        let Some(r) = got else {
+            say!("columen: STOP the processor gives no random numbers");
+            return Err(Stopped::NoRandom);
+        };
+        *word = r;
+        before = Some(r);
     }
-    // The firmware's bytes and the processor's, each alone enough.
+    let keyed_at = p.time();
     let [s0, s1, s2, s3] = h.kernel_seed;
     let keys = Keys::new(
-        random[0] ^ s0 ^ s2.rotate_left(32),
-        random[1] ^ s1 ^ s3.rotate_left(32),
+        random[0] ^ s0 ^ s2.rotate_left(32) ^ stir(entered ^ stir(mapped_at)),
+        random[1] ^ s1 ^ s3.rotate_left(32) ^ stir(keyed_at ^ stir(entered.rotate_left(32))),
+    );
+    say!(
+        "columen: key from: the processor's {}, {}, the times of three steps",
+        if from_seed {
+            "entropy source (rdseed)"
+        } else {
+            "generator (rdrand)"
+        },
+        if h.seeded {
+            "the firmware's random bytes"
+        } else {
+            "NO random bytes from the firmware"
+        }
     );
 
     // 9. The kernel proper. Its memory reaches what was free at boot
@@ -387,6 +486,8 @@ pub fn boot<P: Platform>(
         let to = template.word(i).ok_or(Stopped::Tables)?;
         columen_core::Mem::store(&mut mem, to, words.load(from)).map_err(Stopped::Kernel)?;
     }
+    // Written once; every top table made later is copied from it.
+    mem.seal(template.raw(), PAGE);
     let boot = Boot {
         root_header: header(0)?,
         root_body,
@@ -417,6 +518,7 @@ pub fn boot<P: Platform>(
         iommus: iommus.map_or(0, |i| i.units().len()),
         config_spaces: config.map_or(0, |c| c.ranges().len()),
         seeded: h.seeded,
+        from_seed,
     };
     say!(
         "columen: kernel took {} KiB; {} blocks, {} MiB to the root task, {} KiB in none",
@@ -425,9 +527,6 @@ pub fn boot<P: Platform>(
         handed >> 20,
         lost >> 10
     );
-    if !h.seeded {
-        say!("columen: NOTE the firmware gave no random bytes; the processor's alone are used");
-    }
     say!("columen: NOT YET: IOMMU on and every device blocked (H5), traps and the root task (H3), other cores (H4)");
     say!("columen: boot ok");
     Ok(Booted {

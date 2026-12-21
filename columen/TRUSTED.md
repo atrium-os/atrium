@@ -79,7 +79,7 @@ these crates an unsafe block without a `SAFETY:` comment, or one that does two u
 things, does not build (`clippy::undocumented_unsafe_blocks`,
 `multiple_unsafe_ops_per_block`).
 
-**Unsafe in `columen/arch-x86_64`: 19** lines.
+**Unsafe in `columen/arch-x86_64`: 21** lines.
 **Unsafe in `columen/image/boot-x86_64`: 23** lines.
 **Unsafe in `columen/image/kernel-x86_64`: 2** lines.
 
@@ -91,14 +91,14 @@ The loader's count includes four lines that only name the type of a firmware fun
 | `arch-x86_64` `Core::take` (unsafe fn) | the one promise everything else rests on: ring 0, 64-bit mode, this is the only `Core` of this processor, and all RAM below `direct` bytes is mapped writable at `paging::DIRECT` | made once, by the kernel image's entry, from the loader's two arguments | the loader (below); nothing checks the promise at run time except that the first read through the direct map (the hand-over's magic) must succeed |
 | `Core::root`, `reload_root` (2), `cr0`, `cr4`, `msr`, `five_levels` (7 blocks) | reads of CR0, CR3, CR4 and a model-specific register; CR3 written back with the value just read | a read changes nothing; the write-back only empties the translation buffer | that `RDMSR` is asked only for registers the processor has: the callers are `features::control` with constant numbers, after the feature check |
 | `set_cr0`, `set_cr4`, `set_msr` (3 blocks) | writes of control registers | the only caller is `columen_hal::features::control::apply` (safe, host-tested, 8 tests), which writes constants after the feature check, keeps unknown bits and reads each back | that the constants are right for the processor: read from the manuals as remembered, checked under QEMU only |
-| `Core::random` | `RDRAND` | touches registers and flags only | the processor's generator; the kernel mixes it with the firmware's bytes and stops when it gives nothing |
+| `Core::random`, `Core::seed`, `Core::time` (3 blocks) | `RDRAND`, `RDSEED`, `RDTSC` | each touches registers and flags only; the first two are asked only when CPUID says the processor has them (`columen_kernel::boot`) | the processor's entropy source and generator; the kernel passes over all ones, all zeros and a repeat, mixes them with the firmware's bytes, and stops when neither gives a number |
 | `Core::halt` | `HLT` | changes no state | none |
 | `Io::read`, `Io::write` (2 blocks) | `IN` and `OUT` of one byte | no memory is touched; the callers are the serial line (`columen_hal::uart`, host-tested) and the smoke build's exit port | that port 0x3f8 is a 16550 and nothing else: until ACPI's SPCR is read (H3) |
 | `Direct::load`, `Direct::store` (2 blocks) | one aligned word of RAM through the direct map, volatile | `place` refuses an address that is unaligned or at or above the bound given to `Core::take`; **which** words the kernel may touch is decided above this crate by `columen_hal::ram::Ram` (only memory the firmware called free at boot) and `Firmware` (read-only) | that the direct map is what the loader said; that no Rust reference exists to the same memory (the kernel has no references into RAM: every access is through `Mem`) |
 | `enter` (unsafe fn and its block) | interrupts off, `EFER.NXE` on, load the new top table, new stack, jump | the caller's contract: the tables map the code that is running, the stack and the target | the loader, its only caller |
 | `image/boot-x86_64` `main.rs`: `pages`, `get`, `put`, `copy` (4 blocks) | zero, read, write and fill pages the firmware has just given this loader | each address comes from `AllocatePages` in this run, identity mapped by the firmware, and the lengths are the allocation's; the memory map is read only inside the bytes the firmware said it filled | the firmware's allocator and identity map |
 | `image/boot-x86_64` `firmware.rs`: `Firmware::new` (unsafe fn, 2 blocks) and its one call in `efi_main` | copies the system table and the boot services table out of the firmware's memory | the entry's own arguments; null and the table's signature are checked first; copies, so no reference into firmware memory is kept | that the firmware entered the program as UEFI says |
-| `firmware.rs`: `AllocatePages`, `GetMemoryMap`, `LocateProtocol`, `ExitBootServices` (4 blocks) | the firmware's boot services, through the table's own pointers | each call passes places on this loader's stack or pages it owns, with their true sizes; the status and every returned pointer or size is checked before use; `leave` consumes the handle, so no call can follow | the firmware; **the table layouts**, from the `uefi-raw` crate |
+| `firmware.rs`: `AllocatePages`, `GetMemoryMap`, `LocateProtocol`, `ExitBootServices` (4 blocks) | the firmware's boot services, through the table's own pointers | each call passes places on this loader's stack or pages it owns, with their true sizes; the status and every returned pointer or size is checked before use; `leave` consumes the handle, so no call can follow. **Rule:** between `map` and `leave` nothing else is asked of the firmware (a line on the console or an allocation changes the map), and after a refused `leave` only `map` and `leave` again; `main.rs` `leave` is the one place that does it, three times at most | the firmware; **the table layouts**, from the `uefi-raw` crate |
 | `firmware.rs`: console `OutputString` (2 blocks), random number protocol `GetRNG` (2 blocks), one configuration table entry (1 block) | a line of text; 64 random bytes; the ACPI root pointer | null checked; the text is ASCII in a buffer that always ends in zero; at most 256 table entries are read and no more than the firmware counts | the firmware |
 | `main.rs`: `#[unsafe(no_mangle)]` on `efi_main` | the entry's name | the UEFI target's linker takes it; no other symbol has the name | the target's link arguments |
 | `main.rs`: the call of `enter` | the jump into the kernel | tables built by `columen_hal::paging` (safe, host-tested) map the loader's own pages, the image, the stack and the direct map; the feature check and the five-level refusal came first | everything in this row's crate |
@@ -111,8 +111,10 @@ definitions are used: the layouts of the system table, the boot services table a
 three protocols, and constants. No code of it runs. (The `uefi` crate above it is not
 used: it depends on `ucs2`, which is MPL-2.0, and on procedural macros.) The kernel checks what it can of the hand-over
 (`columen_hal::handover::Handover::read`: magic, version, bounds, the map read once)
-but cannot check that the tables it runs on are the ones described: it replaces
-nothing in H2 and keeps the loader's tables for its half. The memory map and the
+and looks at every entry of the upper half of the tables it runs on before it relies
+on them (`columen_hal::paging::check_half`: nothing the user's, nothing written and
+run, the direct map only over what the map calls memory). It keeps those tables. It
+does not check that the image mapped is the image built. The memory map and the
 ACPI tables are the firmware's word; a firmware that calls its own memory free is
 not caught.
 

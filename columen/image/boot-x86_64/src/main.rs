@@ -24,7 +24,7 @@ mod firmware;
 use columen_hal::elf::Image;
 use columen_hal::features;
 use columen_hal::handover::{entry_words, Handover, ENTRY_WORDS, MAX_ENTRIES, WORDS};
-use columen_hal::memory::Region;
+use columen_hal::memory::{Free, Region};
 use columen_hal::paging::{self, Pages, HUGE, PAGE, STACK_TOP};
 use core::fmt::Write;
 use firmware::Firmware;
@@ -193,23 +193,24 @@ fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
     if now.entries.saturating_add(MAP_SLACK) > MAX_ENTRIES {
         return Err("the memory map has more entries than the kernel reads");
     }
-    let mut top = LEAST_DIRECT;
-    for n in 0..now.entries {
-        let d = described(map, now.step, n).ok_or("no memory map")?;
-        let device = d.kind == MemoryType::MMIO.0
-            || d.kind == MemoryType::MMIO_PORT_SPACE.0
-            || d.kind == MemoryType::RESERVED.0;
-        if !device && d.kind != MemoryType::UNUSABLE.0 {
-            top = top.max(d.base.saturating_add(d.bytes));
-        }
-    }
+    // Only what the map calls memory is mapped, never a device's
+    // registers: ranges that touch are one, and each is mapped in
+    // the largest pages that fit inside it. The kernel checks the
+    // result against the map it is handed.
+    let mapped = Free::mapped((0..now.entries).filter_map(|n| described(map, now.step, n)))
+        .map_err(|_| "the memory map cannot be used")?;
+    let top = mapped
+        .ranges()
+        .fold(LEAST_DIRECT, |top, (_, end)| top.max(end));
     let direct = top.saturating_add(HUGE - 1) / HUGE * HUGE;
 
     let mut tables = Tables(firmware);
     let no_tables = |_| "no room for the page tables";
     let root = paging::new_root(&mut tables).map_err(no_tables)?;
-    paging::map_direct(&mut tables, root, direct).map_err(no_tables)?;
-    paging::map_low(&mut tables, root, direct).map_err(no_tables)?;
+    for (base, end) in mapped.ranges() {
+        paging::map_direct(&mut tables, root, base, end).map_err(no_tables)?;
+        paging::map_low(&mut tables, root, base, end).map_err(no_tables)?;
+    }
     for s in image.segments() {
         let at = pages(firmware, s.pages()).ok_or("no room for the kernel's image")?;
         let end = s.offset.saturating_add(s.filled);
@@ -268,17 +269,21 @@ fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
     })
 }
 
-/// Read the newest memory map and leave the firmware with it; once
-/// more if the firmware says the map was stale, as it may once.
-fn leave(firmware: Firmware, map: u64) -> Option<firmware::Map> {
-    let first = firmware.map(map, MAP_BYTES)?;
-    match firmware.leave(&first) {
-        Ok(()) => Some(first),
-        Err(firmware) => {
-            let second = firmware.map(map, MAP_BYTES)?;
-            firmware.leave(&second).ok().map(|()| second)
+/// Read the newest memory map and leave the firmware with it; again
+/// if the firmware says the map was stale, three times at most.
+/// Between the reading and the leaving nothing else is asked of the
+/// firmware, and after a refusal nothing but these two calls: no
+/// line is said and nothing allocated, since either changes the map
+/// and UEFI allows neither once leaving has been tried.
+fn leave(mut firmware: Firmware, map: u64) -> Option<firmware::Map> {
+    for _ in 0..3 {
+        let now = firmware.map(map, MAP_BYTES)?;
+        match firmware.leave(&now) {
+            Ok(()) => return Some(now),
+            Err(back) => firmware = back,
         }
     }
+    None
 }
 
 /// The firmware enters here.

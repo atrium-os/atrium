@@ -34,6 +34,8 @@ pub trait Words {
 pub struct Ram<W> {
     words: W,
     free: Free,
+    /// A range that is read and never written again.
+    sealed: Option<(u64, u64)>,
 }
 
 impl<W: Words> Ram<W> {
@@ -41,7 +43,29 @@ impl<W: Words> Ram<W> {
     /// free memory of the map before the kernel took anything of it:
     /// what the kernel took for its objects is memory it reaches too.
     pub const fn new(words: W, free: Free) -> Ram<W> {
-        Ram { words, free }
+        Ram {
+            words,
+            free,
+            sealed: None,
+        }
+    }
+
+    /// From now on, refuse every store and zeroing that touches
+    /// `bytes` bytes at `base`; they are still read. For what the
+    /// kernel writes once at boot and then only copies from: its
+    /// half of a top table (review finding C-H2-6). One range, and
+    /// it is not undone.
+    pub const fn seal(&mut self, base: u64, bytes: u64) {
+        self.sealed = Some((base, base.saturating_add(bytes)));
+    }
+
+    fn writable(&self, at: Phys, words: u64) -> Result<(), Fault> {
+        self.check(at, words)?;
+        let end = at.raw().saturating_add(words.saturating_mul(8));
+        match self.sealed {
+            Some((from, to)) if at.raw() < to && from < end => Err(Fault::NoMemory(at)),
+            _ => Ok(()),
+        }
     }
 
     fn check(&self, at: Phys, words: u64) -> Result<(), Fault> {
@@ -61,7 +85,7 @@ impl<W: Words> Mem for Ram<W> {
     }
 
     fn store(&mut self, at: Phys, word: u64) -> Result<(), Fault> {
-        self.check(at, 1)?;
+        self.writable(at, 1)?;
         self.words.store(at.raw(), word);
         Ok(())
     }
@@ -71,7 +95,7 @@ impl<W: Words> Mem for Ram<W> {
             return Ok(());
         }
         // The whole range is in one free range, or nothing is written.
-        self.check(from, words)?;
+        self.writable(from, words)?;
         for n in 0..words {
             let at = n
                 .checked_mul(8)
@@ -85,16 +109,33 @@ impl<W: Words> Mem for Ram<W> {
 
 /// The firmware's tables, to read: any byte below the bound of the
 /// direct map.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Firmware<W> {
     words: W,
     bound: u64,
+    /// What is mapped, once the memory map has been read.
+    mapped: Option<Free>,
 }
 
 impl<W: Words> Firmware<W> {
     /// A view of the memory below `bound`.
     pub const fn new(words: W, bound: u64) -> Firmware<W> {
-        Firmware { words, bound }
+        Firmware {
+            words,
+            bound,
+            mapped: None,
+        }
+    }
+
+    /// The same, reading only inside `mapped`: the direct map covers
+    /// memory and nothing else, so a table the firmware keeps where
+    /// its map names no memory is refused, not read.
+    pub const fn within(words: W, bound: u64, mapped: Free) -> Firmware<W> {
+        Firmware {
+            words,
+            bound,
+            mapped: Some(mapped),
+        }
     }
 }
 
@@ -105,6 +146,14 @@ impl<W: Words> acpi::Bytes for Firmware<W> {
         let end = at.checked_add(len).ok_or(not)?;
         if end > self.bound {
             return Err(not);
+        }
+        // Whole words are read, so the words around the bytes count.
+        let first = at & !7;
+        let last = end.checked_add(7).ok_or(not)? & !7;
+        if let Some(mapped) = &self.mapped {
+            if len != 0 && !mapped.holds(first, last.saturating_sub(first)) {
+                return Err(not);
+            }
         }
         let mut place = at;
         for byte in into.iter_mut() {
@@ -230,6 +279,55 @@ mod tests {
         ram.zero(at(0x10_0000), 0x800).unwrap();
         assert_eq!(ram.load(at(0x10_3ff8)), Ok(0));
         assert!(ram.zero(at(0x10_0000), 0x801).is_err());
+    }
+
+    #[test]
+    fn a_sealed_range_is_read_and_never_written_again() {
+        let under = Anywhere::default();
+        let mut ram = Ram::new(under.clone(), free());
+        ram.store(at(0x10_1000), 5).unwrap();
+        ram.store(at(0x10_1ff8), 6).unwrap();
+        ram.seal(0x10_1000, 0x1000);
+        under.touched.borrow_mut().clear();
+        for (from, words) in [
+            (0x10_1000, 1),
+            (0x10_1ff8, 1),
+            (0x10_0ff8, 2),
+            (0x10_1ff8, 2),
+            (0x10_0000, 0x800),
+        ] {
+            let p = at(from);
+            assert_eq!(ram.zero(p, words), Err(Fault::NoMemory(p)), "{from:x}");
+            if words == 1 {
+                assert_eq!(ram.store(p, 9), Err(Fault::NoMemory(p)), "{from:x}");
+            }
+        }
+        assert!(under.touched.borrow().is_empty());
+        assert_eq!(ram.load(at(0x10_1000)), Ok(5));
+        assert_eq!(ram.load(at(0x10_1ff8)), Ok(6));
+        // The words before and after it are written as before.
+        ram.store(at(0x10_0ff8), 1).unwrap();
+        ram.store(at(0x10_2000), 1).unwrap();
+        ram.zero(at(0x10_2000), 0x400).unwrap();
+    }
+
+    #[test]
+    fn once_the_map_is_known_only_what_it_calls_memory_is_read() {
+        let under = Anywhere::default();
+        let f = Firmware::within(under.clone(), 0x4000_0000, free());
+        let mut b = [0u8; 5];
+        // Inside, to the last byte of a range and from its first.
+        f.read(0x10_3ffb, &mut b).unwrap();
+        f.read(0x20_0000, &mut b).unwrap();
+        under.touched.borrow_mut().clear();
+        for bad in [0x10_3ffc, 0x0f_fffc, 0x30_0000, 0x1f_ffff, 0xfee0_0000] {
+            assert_eq!(
+                f.read(bad, &mut b),
+                Err(acpi::Error::NotMemory(bad)),
+                "{bad:x}"
+            );
+        }
+        assert!(under.touched.borrow().is_empty());
     }
 
     #[test]

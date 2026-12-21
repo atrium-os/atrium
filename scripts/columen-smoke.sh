@@ -15,7 +15,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 14
+gate_begin columen-smoke 16
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 command -v qemu-system-x86_64 >/dev/null 2>&1 || gate_abort "qemu-system-x86_64 is not installed"
@@ -78,7 +78,9 @@ check "the firmware's tables list the processors the machine has" 1 \
 check "the boot reached its end" 1 "$(has '^columen: boot ok')"
 # The machine has a random number device, so the firmware has bytes
 # to give and the kernel's key is made of both sources.
-check "the firmware's random bytes reached the kernel" 0 "$(has 'no random bytes')"
+check "the firmware's random bytes reached the kernel" 1 "$(has "^columen: key from: .*the firmware's random bytes")"
+check "the image said it is a smoke image" 1 "$(has '^columen: SMOKE IMAGE')"
+check "the kernel looked at the loader's page tables" 1 "$(has '^columen: page tables checked')"
 check "nothing stopped" 0 "$(has 'STOP')"
 check "the smoke build said what it is" 1 "$( [ "$(has 'SMOKE BUILD, NOT A KERNEL TO RUN')" -ge 1 ] && echo 1 || echo 0)"
 # Most of the machine's memory is free and all of it is accounted for.

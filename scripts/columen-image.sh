@@ -32,15 +32,32 @@ cd "$WORK"
 # The kernel is linked for fixed addresses (kernel.ld). The prologue
 # stays at the entry of every function: see columen-check.sh.
 # shellcheck disable=SC2086
-RUSTFLAGS="-C relocation-model=static -C llvm-args=-enable-shrink-wrap=false" \
+RUSTFLAGS="-D warnings -C relocation-model=static -C llvm-args=-enable-shrink-wrap=false" \
     cargo build --quiet --release --manifest-path "$MANIFEST" \
     -p columen-image-kernel-x86_64 --target x86_64-unknown-none $FEATURES >&2
 KERNEL="$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-kernel"
 [ -f "$KERNEL" ] || { echo "no kernel image at $KERNEL" >&2; exit 1; }
+# A smoke image says so in its own words, and no other image has
+# them: a kernel that runs without features must not be taken for
+# the kernel.
+marked=$(grep -a -c 'SMOKE IMAGE, for an emulator only' "$KERNEL" || true)
+if [ -n "$FEATURES" ] && [ "$marked" = 0 ]; then
+    echo "the smoke image does not say what it is" >&2; exit 1
+fi
+if [ -z "$FEATURES" ] && [ "$marked" != 0 ]; then
+    echo "the kernel image at $KERNEL is a smoke image" >&2; exit 1
+fi
 
 # shellcheck disable=SC2086
-COLUMEN_KERNEL="$KERNEL" cargo build --quiet --release --manifest-path "$MANIFEST" \
+RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$KERNEL" cargo build --quiet --release --manifest-path "$MANIFEST" \
     -p columen-image-boot-x86_64 --target x86_64-unknown-uefi $FEATURES >&2
 LOADER="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/columen-boot.efi"
 [ -f "$LOADER" ] || { echo "no loader at $LOADER" >&2; exit 1; }
+if [ -n "$FEATURES" ]; then
+    # Under its own name, so that it is never the file a boot disk gets.
+    SMOKE="$(dirname "$LOADER")/columen-boot-smoke.efi"
+    rm -f "$SMOKE"
+    mv "$LOADER" "$SMOKE"
+    LOADER="$SMOKE"
+fi
 echo "$LOADER"

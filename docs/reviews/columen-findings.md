@@ -2696,14 +2696,17 @@ outside its tests.
 ## Step H2: first boot on one core (2026-12-21)
 
 As built: `docs/spec/columen-hal.md` §10d. Unsafe code: `columen/TRUSTED.md`,
-"Unsafe code". Not yet reviewed.
+"Unsafe code". Reviewed 2026-12-21 (no High); the review's findings and what was
+done are at the end of this section. The review numbered its findings C-H2-5 to
+C-H2-8, which meets two of mine below: mine are C-H2-4 and "a fault resets the
+machine", the review's keep their numbers.
 
 - **Built.** Seven modules in `columen-hal` (`features`, `uart`, `paging`, `elf`,
   `handover`, `ram`, and three functions in `memory`), the crates
   `columen-kernel` (the boot, safe, host-tested) and `columen-arch-x86_64` (the
   primitives), and the two images in `columen/image/`. A smoke build boots
   under QEMU 8.2 with OVMF on three processors and 768 MiB to "boot ok":
-  `sh scripts/columen-smoke.sh`, 14 checks; with `COLUMEN_SMOKE_CPU=qemu64` it
+  `sh scripts/columen-smoke.sh`, 16 checks; with `COLUMEN_SMOKE_CPU=qemu64` it
   fails as it must (the loader stops and names what the processor lacks).
 - **The review's three answers on memory, taken in.** The kernel's device
   registers (local APIC, IOAPICs, IOMMU registers, ECAM ranges) are in
@@ -2732,7 +2735,7 @@ As built: `docs/spec/columen-hal.md` §10d. Unsafe code: `columen/TRUSTED.md`,
 - **C-H2-4 (mine, open, H3): the direct map covers device registers as
   ordinary cached memory**, and the boot stack has no guard page. Nothing
   touches a register yet. Both must be gone before the first one is touched.
-- **C-H2-5 (mine, open, H3): a fault resets the machine.** There is no IDT;
+- **(mine, open, H3, no number): a fault resets the machine.** There is no IDT;
   the kernel runs on the firmware's GDT. The smoke run ends a reset as a
   failed run (`-no-reboot`).
 - **Planted faults: 80, 77 found** (`/tmp/k1m/runh2.py` in the session that
@@ -2756,3 +2759,42 @@ As built: `docs/spec/columen-hal.md` §10d. Unsafe code: `columen/TRUSTED.md`,
   deadline timer, `XSAVES` and an invariant TSC, which QEMU without hardware
   virtualisation lacks; whether Vaahana's x86 machine has them is not known.
   With hardware virtualisation on an AMD host they come from the processor.
+- **Run on Vaahana (2026-12-21).** The ordinary build boots on the Ubuntu
+  machine (Ryzen 9 9900X) under Vaahana with KVM to "boot ok", no feature
+  missing; under QEMU with KVM it needs `-cpu host,+invtsc`.
+- **Review C-H2-5 (Medium, closed): the direct map covered device registers as
+  cached memory.** A cached alias of a device's registers lets the processor
+  read them by guessing, and beside an uncached user mapping of the same page
+  is a conflict of memory types that neither maker defines. Now the direct map
+  covers what the map calls memory and nothing else, in 1 GiB, 2 MiB and 4 KiB
+  pages (`Free::mapped`, `paging::map_direct(base, end)`); the lower half for
+  the hand-over likewise. This closes the first half of my C-H2-4. Open with
+  it: firmware that keeps ACPI's tables in reserved memory is refused.
+- **Review C-H2-6 (Low, (b) closed, (a) open for H5).** The page the kernel's
+  half is copied from is read-only through the kernel's memory once written
+  (`Ram::seal`). Owed at H5: what the kernel takes from free memory later (the
+  IOMMU's tables) must be kept from `Ram` too.
+- **Review C-H2-7 (Low, closed): the kernel looks at the loader's tables.**
+  `paging::check_half`, called before the lower half goes: no user bit at any
+  level, every page global, none written and run, the direct map never run,
+  at its own place and only over memory, nothing mapped elsewhere. A failure
+  is `Stopped::Tables` before any store. This is the answer to my C-H2-3: the
+  loader's tables stay, checked.
+- **Review C-H2-8 (Low, closed): nothing between the map and the leaving.**
+  The loader's `leave` reads the map and leaves, up to three times, and asks
+  the firmware nothing else between or after; the rule is in the ledger row.
+- **Review, smoke build and keys (closed).** A smoke image says "SMOKE IMAGE"
+  first, has its own loader name, and the image script refuses the words in an
+  ordinary image. The key takes `RDSEED` before `RDRAND`, passes over all ones,
+  all zeros and a repeat, mixes the time of three steps, and the serial line
+  names the sources.
+- **Review: the gate's new checks, positive controls (done).** On a copy with
+  five violations planted the three checks fail and name each.
+- **Planted faults for this round: 30, 29 found.** Escapes that led to tests:
+  a large page with a well-aligned address where the image's pages are; a
+  generator whose first number is all ones or all zeros; a processor with the
+  entropy source and no generator. One condition could not matter (the
+  alignment of a page's address, which the place check or the level check
+  already decides) and was removed. Not found: the bound on tables looked
+  into, which no tables can reach (shared tables fail the place check at
+  their first page).

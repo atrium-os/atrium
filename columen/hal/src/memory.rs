@@ -45,6 +45,18 @@ pub const WRITE_BACK: u64 = 0x8;
 pub const SPECIAL_PURPOSE: u64 = 0x4_0000;
 
 impl Region {
+    /// Whether the firmware calls this memory, of any use: the
+    /// loader's and the firmware's own code and data, ordinary
+    /// memory, and the two kinds that hold ACPI's tables. Not what it
+    /// calls reserved, unusable, a device's registers or persistent,
+    /// and no kind this code does not know. The kernel maps this and
+    /// nothing else (review finding C-H2-5): a cached mapping of a
+    /// device's registers lets the processor read them by guessing.
+    #[must_use]
+    pub const fn ram(&self) -> bool {
+        matches!(self.kind, 1..=7 | 9 | 10)
+    }
+
     /// Whether the firmware calls this memory ordinary and unused.
     #[must_use]
     pub const fn free(&self) -> bool {
@@ -115,6 +127,24 @@ impl Free {
             ranges: [(0, 0); MAX_RANGES],
             count: 0,
         }
+    }
+
+    /// Every range the firmware calls memory ([`Region::ram`]), whole
+    /// pages, ranges that touch made one: what the direct map covers.
+    ///
+    /// # Errors
+    /// [`Error::BadRegion`] for memory that does not begin and end at
+    /// a page or whose end cannot be said, [`Error::TooMany`].
+    pub fn mapped(map: impl Iterator<Item = Region>) -> Result<Free, Error> {
+        let mut all = Free::none();
+        for r in map.filter(|r| r.ram() && r.bytes != 0) {
+            let end = r.base.checked_add(r.bytes).ok_or(Error::BadRegion)?;
+            if up(r.base) != Some(r.base) || up(end) != Some(end) || end > limit() {
+                return Err(Error::BadRegion);
+            }
+            all.add(r.base, end)?;
+        }
+        Ok(all)
     }
 
     /// The free memory a map describes.
@@ -702,6 +732,53 @@ mod tests {
             took > 1000 && refused > 1000 && split > 100,
             "{took} {refused} {split}"
         );
+    }
+
+    #[test]
+    fn what_is_mapped_is_every_kind_of_memory_and_no_device() {
+        let of = |kind: u32, base: u64, pages: u64| Region {
+            base,
+            bytes: pages * PAGE,
+            kind,
+            attributes: 0xf,
+        };
+        // Loader data, ordinary memory and ACPI's tables touch and
+        // are one range; reserved memory, a device's registers and a
+        // kind from the future are in none.
+        let map = [
+            of(2, 0x1000, 3),
+            of(CONVENTIONAL, 0x4000, 4),
+            of(9, 0x8000, 1),
+            of(0, 0x9000, 1),
+            of(10, 0xa000, 1),
+            of(11, 0xfee0_0000, 1),
+            of(12, 0xfec0_0000, 1),
+            of(8, 0x10_0000, 1),
+            of(14, 0x20_0000, 1),
+            of(16, 0x30_0000, 1),
+            of(3, 0x40_0000, 0),
+        ];
+        let m = Free::mapped(map.into_iter()).unwrap();
+        assert_eq!(
+            m.ranges().collect::<Vec<_>>(),
+            [(0x1000, 0x9000), (0xa000, 0xb000)]
+        );
+        // Memory below the first megabyte is mapped, though never free.
+        assert!(m.holds(0x1000, 8) && !m.holds(0x9000, 8) && !m.holds(0xfee0_0000, 8));
+        for bad in [
+            of(2, 0x1800, 1),
+            Region {
+                bytes: 100,
+                ..of(2, 0x1000, 1)
+            },
+        ] {
+            assert_eq!(Free::mapped([bad].into_iter()), Err(Error::BadRegion));
+        }
+        let end = Region {
+            base: u64::MAX - PAGE + 1,
+            ..of(2, 0, 1)
+        };
+        assert_eq!(Free::mapped([end].into_iter()), Err(Error::BadRegion));
     }
 
     #[test]

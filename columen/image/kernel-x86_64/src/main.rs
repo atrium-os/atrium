@@ -11,7 +11,9 @@
 
 use columen_arch_x86_64::{Core, Direct};
 use columen_hal::features::control::Registers;
-use columen_hal::uart::{Ports, Serial, COM1};
+#[cfg(feature = "smoke")]
+use columen_hal::uart::Ports;
+use columen_hal::uart::{Serial, COM1};
 use columen_kernel::Platform;
 use core::fmt::Write;
 
@@ -57,6 +59,12 @@ impl Platform for Machine {
     fn reload_root(&mut self) {
         self.core.reload_root();
     }
+    fn seed(&mut self) -> Option<u64> {
+        self.core.seed()
+    }
+    fn time(&self) -> u64 {
+        self.core.time()
+    }
     #[cfg(feature = "smoke")]
     fn waived(&self) -> &'static [columen_hal::features::Feature] {
         &columen_hal::features::SMOKE_WAIVED
@@ -87,6 +95,10 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
     let core = unsafe { Core::take(direct) };
     let mut serial = Serial::start(core.io(), COM1);
     let mut machine = Machine { core };
+    // The words the image script looks for: in a smoke image, and in
+    // no other.
+    #[cfg(feature = "smoke")]
+    let _ = writeln!(serial, "columen: SMOKE IMAGE, for an emulator only");
     let booted = columen_kernel::boot(&mut machine, &mut serial, handover);
     let _ = writeln!(
         serial,

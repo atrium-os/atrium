@@ -128,6 +128,29 @@ impl Core {
         (ok != 0).then_some(value)
     }
 
+    /// A number from the processor's entropy source, if it has one
+    /// ready.
+    pub fn seed(&mut self) -> Option<u64> {
+        let value: u64;
+        let ok: u8;
+        // SAFETY: RDSEED writes its two outputs and the flags and
+        // nothing else. The caller has checked that the processor
+        // says it has the instruction (`columen_kernel::boot` asks
+        // CPUID before each use).
+        unsafe {
+            asm!("rdseed {}", "setc {}", out(reg) value, out(reg_byte) ok, options(nomem, nostack));
+        }
+        (ok != 0).then_some(value)
+    }
+
+    /// The processor's count of time since it was reset.
+    #[must_use]
+    pub fn time(&self) -> u64 {
+        // SAFETY: RDTSC reads a counter into two registers and
+        // touches nothing else; in ring 0 it cannot be refused.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+
     /// Stop this core until an interrupt, which with interrupts off
     /// is until it is reset.
     pub fn halt(&mut self) {

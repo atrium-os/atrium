@@ -40,6 +40,8 @@ pub const MOST_DIRECT: u64 = 64 << 39;
 pub const PAGE: u64 = 1 << 12;
 /// The size of a page of the direct map.
 pub const HUGE: u64 = 1 << 30;
+/// The bytes of a large page, the size between.
+pub const LARGE: u64 = 1 << 21;
 
 /// Entry bits.
 pub mod bit {
@@ -80,6 +82,8 @@ pub enum Error {
     BadAddress(u64),
     /// Something is mapped there already.
     Taken(u64),
+    /// The kernel's half is not as it must be at this address.
+    Wrong(u64),
 }
 
 /// What may be done through a page of the image.
@@ -159,47 +163,69 @@ pub fn map_page(p: &mut impl Pages, root: u64, virt: u64, phys: u64, to: Use) ->
         .ok_or(Error::NoMemory)
 }
 
-fn huge_pages(bytes: u64) -> Result<u64, Error> {
-    if bytes == 0 || bytes > MOST_DIRECT {
-        return Err(Error::BadAddress(bytes));
+/// The bytes one entry of a table at `level` stands for.
+const fn span(level: u32) -> u64 {
+    match level {
+        3 => HUGE,
+        2 => LARGE,
+        _ => PAGE,
     }
-    Ok(bytes.saturating_add(HUGE.saturating_sub(1)) / HUGE)
 }
 
-/// Map physical memory from 0 to `bytes`, rounded up to 1 GiB, in
-/// pages of 1 GiB from `from` on, with `rights` on each.
-fn map_huge(
+/// Map physical memory from `base` to `end` at `from + base` on, in
+/// the largest pages that begin and end inside it, with `rights` on
+/// each. Nothing outside the range is mapped: a page of 1 GiB is used
+/// only where a whole one is inside.
+fn map_range(
     p: &mut impl Pages,
     root: u64,
     from: u64,
-    bytes: u64,
+    base: u64,
+    end: u64,
     rights: u64,
 ) -> Result<(), Error> {
-    for n in 0..huge_pages(bytes)? {
-        let phys = n.checked_mul(HUGE).ok_or(Error::BadAddress(bytes))?;
-        let virt = from.checked_add(phys).ok_or(Error::BadAddress(bytes))?;
-        let table = below(p, root, index(virt, 4), virt)?;
-        let place = entry_at(table, index(virt, 3)).ok_or(Error::NoMemory)?;
+    if base >= end || !base.is_multiple_of(PAGE) || !end.is_multiple_of(PAGE) || end > MOST_DIRECT {
+        return Err(Error::BadAddress(end));
+    }
+    let mut phys = base;
+    while phys < end {
+        let left = end.saturating_sub(phys);
+        let level = [3u32, 2, 1]
+            .into_iter()
+            .find(|l| phys.is_multiple_of(span(*l)) && left >= span(*l))
+            .ok_or(Error::BadAddress(phys))?;
+        let virt = from.checked_add(phys).ok_or(Error::BadAddress(phys))?;
+        let mut table = root;
+        for above in [4u32, 3, 2].into_iter().filter(|a| *a > level) {
+            table = below(p, table, index(virt, above), virt)?;
+        }
+        let place = entry_at(table, index(virt, level)).ok_or(Error::NoMemory)?;
         if p.load(place).ok_or(Error::NoMemory)? & bit::PRESENT != 0 {
             return Err(Error::Taken(virt));
         }
-        p.store(place, phys | bit::PRESENT | bit::LARGE | rights)
+        let large = if level > 1 { bit::LARGE } else { 0 };
+        p.store(place, phys | bit::PRESENT | large | rights)
             .ok_or(Error::NoMemory)?;
+        phys = phys.saturating_add(span(level));
     }
     Ok(())
 }
 
-/// The direct map of physical memory below `bytes`.
+/// The direct map of the physical memory from `base` to `end`, which
+/// the caller knows to be memory and not a device's registers
+/// ([`crate::memory::Free::mapped`]): writable, global, never run.
 ///
 /// # Errors
-/// [`Error::BadAddress`] if `bytes` is none or more than
-/// [`MOST_DIRECT`]; [`Error::Taken`]; [`Error::NoMemory`].
-pub fn map_direct(p: &mut impl Pages, root: u64, bytes: u64) -> Result<(), Error> {
-    map_huge(
+/// [`Error::BadAddress`] if the range is empty, not of whole pages
+/// or ends above [`MOST_DIRECT`]; [`Error::Taken`];
+/// [`Error::NoMemory`].
+pub fn map_direct(p: &mut impl Pages, root: u64, base: u64, end: u64) -> Result<(), Error> {
+    map_range(
         p,
         root,
         DIRECT,
-        bytes,
+        base,
+        end,
         bit::WRITE | bit::GLOBAL | bit::NO_EXECUTE,
     )
 }
@@ -211,8 +237,8 @@ pub fn map_direct(p: &mut impl Pages, root: u64, bytes: u64) -> Result<(), Error
 ///
 /// # Errors
 /// As [`map_direct`].
-pub fn map_low(p: &mut impl Pages, root: u64, bytes: u64) -> Result<(), Error> {
-    map_huge(p, root, 0, bytes, bit::WRITE)
+pub fn map_low(p: &mut impl Pages, root: u64, base: u64, end: u64) -> Result<(), Error> {
+    map_range(p, root, 0, base, end, bit::WRITE)
 }
 
 /// Take everything out of the lower half of a top table. The caller
@@ -226,6 +252,128 @@ pub fn drop_low(p: &mut impl Pages, root: u64) -> Result<(), Error> {
         p.store(place, 0).ok_or(Error::NoMemory)?;
     }
     Ok(())
+}
+
+/// The most tables [`check_half`] looks into before it gives up: far
+/// more than a direct map of [`MOST_DIRECT`] in 1 GiB pages and an
+/// image need, and a bound on tables that point in a circle.
+pub const MOST_TABLES: u32 = 1 << 14;
+
+/// What [`check_half`] counted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Half {
+    /// Tables below the top one.
+    pub tables: u32,
+    /// Pages of any size in the direct map.
+    pub direct: u64,
+    /// Pages of the image and the stack.
+    pub image: u64,
+}
+
+fn check_table(
+    p: &impl Pages,
+    table: u64,
+    level: u32,
+    virt: u64,
+    (write, run): (bool, bool),
+    ram: &impl Fn(u64, u64) -> bool,
+    seen: &mut Half,
+) -> Result<(), Error> {
+    for i in 0..512u64 {
+        let here = virt
+            | i.checked_shl(level.saturating_sub(1).saturating_mul(9).saturating_add(12))
+                .unwrap_or(0);
+        let wrong = Error::Wrong(here);
+        let entry = entry_at(table, i).and_then(|at| p.load(at)).ok_or(wrong)?;
+        if entry & bit::PRESENT == 0 {
+            continue;
+        }
+        if entry & bit::USER != 0 {
+            return Err(wrong);
+        }
+        let write = write && entry & bit::WRITE != 0;
+        let run = run && entry & bit::NO_EXECUTE == 0;
+        let phys = entry & bit::ADDRESS;
+        let leaf = level == 1 || entry & bit::LARGE != 0;
+        if !leaf {
+            seen.tables = seen.tables.saturating_add(1);
+            if seen.tables > MOST_TABLES {
+                return Err(wrong);
+            }
+            check_table(
+                p,
+                phys,
+                level.saturating_sub(1),
+                here,
+                (write, run),
+                ram,
+                seen,
+            )?;
+            continue;
+        }
+        let direct = (DIRECT..DIRECT.saturating_add(MOST_DIRECT)).contains(&here);
+        let image = here >= STACK_TOP.saturating_sub(HUGE) && level == 1;
+        // Global, never both written and run; the direct map is
+        // never run, is memory, and is each address at its own
+        // place; nothing is anywhere else.
+        if level == 4
+            || entry & bit::GLOBAL == 0
+            || (write && run)
+            || !(direct || image)
+            || (direct
+                && (run || here.checked_sub(DIRECT) != Some(phys) || !ram(phys, span(level))))
+        {
+            return Err(wrong);
+        }
+        if direct {
+            seen.direct = seen.direct.saturating_add(1);
+        } else {
+            seen.image = seen.image.saturating_add(1);
+        }
+    }
+    Ok(())
+}
+
+/// Look at every entry of the kernel's half of a top table, as the
+/// kernel does once before it relies on tables the loader built
+/// (review finding C-H2-7): no entry at any level is the user's;
+/// every page is global; none is both written and run; the direct
+/// map is never run, maps each address of memory at its own place
+/// and covers only what `ram` says is memory; and nothing is mapped
+/// outside the direct map and the last four gigabytes, where
+/// the image and the stack are in pages of 4 KiB.
+///
+/// # Errors
+/// [`Error::Wrong`] with the first address that is not so, or that
+/// cannot be looked at.
+pub fn check_half(
+    p: &impl Pages,
+    root: u64,
+    ram: impl Fn(u64, u64) -> bool,
+) -> Result<Half, Error> {
+    let mut seen = Half::default();
+    for i in 256..512u64 {
+        let virt = 0xffff_0000_0000_0000 | i.checked_shl(39).unwrap_or(0);
+        let wrong = Error::Wrong(virt);
+        let entry = entry_at(root, i).and_then(|at| p.load(at)).ok_or(wrong)?;
+        if entry & bit::PRESENT == 0 {
+            continue;
+        }
+        if entry & (bit::USER | bit::LARGE) != 0 {
+            return Err(wrong);
+        }
+        seen.tables = seen.tables.saturating_add(1);
+        check_table(
+            p,
+            entry & bit::ADDRESS,
+            3,
+            virt,
+            (entry & bit::WRITE != 0, entry & bit::NO_EXECUTE == 0),
+            &ram,
+            &mut seen,
+        )?;
+    }
+    Ok(seen)
 }
 
 /// What an address leads to.
@@ -264,7 +412,7 @@ pub fn walk(p: &impl Pages, root: u64, virt: u64) -> Option<Found> {
         user &= entry & bit::USER != 0;
         let bytes = match level {
             3 => HUGE,
-            2 => 1 << 21,
+            2 => LARGE,
             _ => PAGE,
         };
         let leaf = level == 1 || (entry & bit::LARGE != 0 && level != 4);
@@ -338,8 +486,8 @@ mod tests {
     fn the_direct_map_reaches_every_byte_below_the_bound_and_none_above() {
         let mut a = Arena::new(8);
         let root = new_root(&mut a).unwrap();
-        let bytes = 5 * HUGE + 1;
-        map_direct(&mut a, root, bytes).unwrap();
+        let bytes = 6 * HUGE;
+        map_direct(&mut a, root, 0, bytes).unwrap();
         for phys in [0, 1, 0xfff, HUGE - 8, HUGE, 3 * HUGE + 0x1234, 6 * HUGE - 1] {
             let f = walk(&a, root, DIRECT + phys).unwrap();
             assert_eq!(f.phys, phys);
@@ -355,11 +503,153 @@ mod tests {
         assert_eq!(a.left, 6);
     }
 
+    /// A range that begins and ends inside pages of every size is
+    /// mapped to its last byte and not one byte beyond, in the
+    /// largest pages that fit.
+    #[test]
+    fn a_range_of_memory_is_mapped_whole_and_nothing_beside_it() {
+        let mut a = Arena::new(16);
+        let root = new_root(&mut a).unwrap();
+        let (base, end) = (HUGE - LARGE - 3 * PAGE, 2 * HUGE + LARGE + 2 * PAGE);
+        map_direct(&mut a, root, base, end).unwrap();
+        let size_in =
+            |a: &Arena, phys: u64| walk(a, root, DIRECT + phys).map(|f| (f.phys, f.bytes));
+        let size = |phys: u64| size_in(&a, phys);
+        assert_eq!(size(base - 1), None);
+        assert_eq!(size(base), Some((base, PAGE)));
+        assert_eq!(size(HUGE - LARGE - 1), Some((HUGE - LARGE - 1, PAGE)));
+        assert_eq!(size(HUGE - LARGE), Some((HUGE - LARGE, LARGE)));
+        assert_eq!(size(HUGE + 5), Some((HUGE + 5, HUGE)));
+        assert_eq!(size(2 * HUGE), Some((2 * HUGE, LARGE)));
+        assert_eq!(size(end - 1), Some((end - 1, PAGE)));
+        assert_eq!(size(end), None);
+        assert_eq!(size(0), None);
+        for phys in [base, HUGE, end - PAGE] {
+            let f = walk(&a, root, DIRECT + phys).unwrap();
+            assert!(f.write && !f.run && !f.user && f.global);
+        }
+        // A second range beside it, and one over it.
+        map_direct(&mut a, root, end + PAGE, end + 2 * PAGE).unwrap();
+        assert_eq!(size_in(&a, end), None);
+        assert_eq!(
+            map_direct(&mut a, root, end - PAGE, end + PAGE),
+            Err(Error::Taken(DIRECT + end - PAGE))
+        );
+        for (base, end) in [
+            (PAGE, PAGE),
+            (2 * PAGE, PAGE),
+            (PAGE + 8, 2 * PAGE),
+            (0, PAGE + 1),
+        ] {
+            assert_eq!(
+                map_direct(&mut a, root, base, end),
+                Err(Error::BadAddress(end))
+            );
+        }
+    }
+
+    /// The loader's tables as the kernel will accept them, and each
+    /// way they could be otherwise.
+    #[test]
+    fn the_kernels_half_is_looked_at_entry_by_entry() {
+        let build = || {
+            let mut a = Arena::new(64);
+            let root = new_root(&mut a).unwrap();
+            map_direct(&mut a, root, 0, 0xa_0000).unwrap();
+            map_direct(&mut a, root, 0x10_0000, HUGE + LARGE).unwrap();
+            map_low(&mut a, root, 0, HUGE).unwrap();
+            for (i, to) in [Use::Run, Use::Read, Use::Write].into_iter().enumerate() {
+                let i = i as u64;
+                map_page(&mut a, root, IMAGE + i * PAGE, 0x20_0000 + i * PAGE, to).unwrap();
+            }
+            map_page(&mut a, root, STACK_TOP - PAGE, 0x30_0000, Use::Write).unwrap();
+            (a, root)
+        };
+        let ram = |base: u64, bytes: u64| {
+            (base + bytes <= 0xa_0000) || (base >= 0x10_0000 && base + bytes <= HUGE + LARGE)
+        };
+        let (a, root) = build();
+        let half = check_half(&a, root, ram).unwrap();
+        assert_eq!(half.image, 4);
+        // 160 pages, then 256 pages to 2 MiB, 511 large pages, one large page.
+        assert_eq!(half.direct, 160 + 256 + 511 + 1);
+        assert!(half.tables >= 6);
+
+        // The place of the entry an address ends at, at a level.
+        let place = |a: &Arena, root: u64, virt: u64, level: u32| {
+            let mut table = root;
+            for l in ((level + 1)..=4).rev() {
+                table = a.load(table + index(virt, l) * 8).unwrap() & bit::ADDRESS;
+            }
+            table + index(virt, level) * 8
+        };
+        type Change = (u64, u32, fn(u64) -> u64);
+        let changes: [Change; 12] = [
+            // The user's, at the leaf and at each level above.
+            (IMAGE, 1, |e| e | bit::USER),
+            (IMAGE, 2, |e| e | bit::USER),
+            (IMAGE, 3, |e| e | bit::USER),
+            (IMAGE, 4, |e| e | bit::USER),
+            (DIRECT + HUGE, 3, |e| e | bit::USER),
+            // Not global.
+            (IMAGE + PAGE, 1, |e| e & !bit::GLOBAL),
+            // Written and run: the code made writable, the stack and
+            // the direct map made code.
+            (IMAGE, 1, |e| e | bit::WRITE),
+            (STACK_TOP - PAGE, 1, |e| e & !bit::NO_EXECUTE),
+            (DIRECT + 0x20_0000, 2, |e| e & !bit::NO_EXECUTE),
+            // The direct map at another place, and a read-only page
+            // of it that may be run.
+            (DIRECT + 0x20_0000, 2, |e| e + LARGE),
+            (DIRECT + 0x1000, 1, |e| e & !(bit::NO_EXECUTE | bit::WRITE)),
+            // A large page where the image's pages are.
+            (IMAGE, 2, |_| {
+                0x20_0000 | bit::PRESENT | bit::LARGE | bit::GLOBAL | bit::NO_EXECUTE
+            }),
+        ];
+        for (n, (virt, level, change)) in changes.into_iter().enumerate() {
+            let (mut a, root) = build();
+            let at = place(&a, root, virt, level);
+            let entry = a.load(at).unwrap();
+            a.store(at, change(entry)).unwrap();
+            assert!(
+                matches!(check_half(&a, root, ram), Err(Error::Wrong(_))),
+                "change {n} passed"
+            );
+        }
+        // Memory the map does not call memory, whatever the size of
+        // the page that covers it.
+        let (a, root) = build();
+        let less = |base: u64, bytes: u64| ram(base, bytes) && base + bytes <= HUGE;
+        assert_eq!(check_half(&a, root, less), Err(Error::Wrong(DIRECT + HUGE)));
+        // Something mapped where nothing of the kernel's is.
+        let (mut a, root) = build();
+        let stray = a.load(root + 256 * 8).unwrap();
+        a.store(root + 400 * 8, stray).unwrap();
+        assert!(matches!(check_half(&a, root, ram), Err(Error::Wrong(_))));
+        // A table that is not memory, and tables in a circle.
+        let (mut a, root) = build();
+        a.store(root + 511 * 8, 0x7000_0000 | bit::PRESENT | bit::WRITE)
+            .unwrap();
+        assert!(matches!(check_half(&a, root, ram), Err(Error::Wrong(_))));
+        let (mut a, root) = build();
+        let top = a.load(root + 511 * 8).unwrap() & bit::ADDRESS;
+        for i in 0..512 {
+            a.store(top + i * 8, top | bit::PRESENT | bit::WRITE)
+                .unwrap();
+        }
+        assert!(matches!(check_half(&a, root, ram), Err(Error::Wrong(_))));
+        // The lower half is not this check's: it is as the loader
+        // left it, and the kernel takes it out.
+        let (a, root) = build();
+        assert!(walk(&a, root, 0x7000).is_some());
+    }
+
     #[test]
     fn the_direct_map_goes_on_into_the_next_entry_of_the_top_table() {
         let mut a = Arena::new(8);
         let root = new_root(&mut a).unwrap();
-        map_direct(&mut a, root, 513 * HUGE).unwrap();
+        map_direct(&mut a, root, 0, 513 * HUGE).unwrap();
         assert_eq!(
             walk(&a, root, DIRECT + 512 * HUGE + 5).unwrap().phys,
             512 * HUGE + 5
@@ -368,9 +658,9 @@ mod tests {
         assert_eq!(a.left, 5);
         let mut a = Arena::new(8);
         let root = new_root(&mut a).unwrap();
-        assert_eq!(map_direct(&mut a, root, 0), Err(Error::BadAddress(0)));
+        assert_eq!(map_direct(&mut a, root, 0, 0), Err(Error::BadAddress(0)));
         assert_eq!(
-            map_direct(&mut a, root, MOST_DIRECT + 1),
+            map_direct(&mut a, root, 0, MOST_DIRECT + 1),
             Err(Error::BadAddress(MOST_DIRECT + 1))
         );
     }
@@ -426,8 +716,8 @@ mod tests {
     fn nothing_of_the_kernels_is_writable_code_or_the_users() {
         let mut a = Arena::new(32);
         let root = new_root(&mut a).unwrap();
-        map_direct(&mut a, root, 4 * HUGE).unwrap();
-        map_low(&mut a, root, 4 * HUGE).unwrap();
+        map_direct(&mut a, root, 0, 4 * HUGE).unwrap();
+        map_low(&mut a, root, 0, 4 * HUGE).unwrap();
         let uses = [Use::Run, Use::Read, Use::Write];
         for i in 0..24u64 {
             let to = uses[(i % 3) as usize];
@@ -486,7 +776,7 @@ mod tests {
     fn an_address_the_processor_does_not_take_leads_nowhere() {
         let mut a = Arena::new(8);
         let root = new_root(&mut a).unwrap();
-        map_direct(&mut a, root, HUGE).unwrap();
+        map_direct(&mut a, root, 0, HUGE).unwrap();
         assert_eq!(walk(&a, root, 0x0000_8000_0000_0000), None);
         assert_eq!(walk(&a, root, 0xfffe_8000_0000_0000), None);
         assert!(walk(&a, root, DIRECT).is_some());
