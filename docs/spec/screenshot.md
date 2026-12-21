@@ -332,3 +332,10 @@ of unknown persona never lands in another persona's picture. R2-L2:
 frescod greys every client window it doesn't name, so one that maps
 between Forum's look and the frame is grey too. frescod's own surfaces
 always show.
+
+Recheck of e40a831a9 (report 9bb69a08e): a background window is kept only
+when the session owns it (an app may declare the role and is judged as an
+app). Toasts in the person's own pictures: Praeco's toasts carry no
+persona yet, so a toast about a Work app can show in a Personal picture
+taken by the person. That is stated here as a known gap until Praeco tags
+each toast with its persona; app pictures never show toasts.

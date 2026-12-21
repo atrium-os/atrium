@@ -111,7 +111,7 @@ pub fn window_of(surfaces: &[WmSurfaceInfo], uid: u32) -> Option<&WmSurfaceInfo>
 
 /// The windows that may show in a picture for `to`; frescod greys every
 /// other client window, one that maps after this look included. Kept: the
-/// desktop's background, and windows of `to`'s persona. For the person's
+/// session's background, and windows of `to`'s persona. For the person's
 /// own pictures also the session's windows (the bar, the dock) and toasts.
 /// Windows the registry can't place in a persona are grey, so a window
 /// whose persona is unknown never lands in another persona's picture.
@@ -122,10 +122,11 @@ pub fn keep_for(surfaces: &[WmSurfaceInfo], to: &For, owner_of: &dyn Fn(u32) -> 
     let keep: Vec<u32> = surfaces
         .iter()
         .filter(|s| {
-            s.role == WmRole::Background
-                || match owner_of(s.owner_uid) {
+            match owner_of(s.owner_uid) {
                     Owner::App(p) => p.as_deref() == persona && !matches!(s.role, WmRole::Notification | WmRole::Chrome),
-                    Owner::Session => own,
+                    // The desktop's background is the session's; an app
+                    // may declare the role too, and is judged as an app.
+                    Owner::Session => own || s.role == WmRole::Background,
                     Owner::Unknown => own && s.role == WmRole::Notification,
                 }
         })
@@ -505,11 +506,12 @@ mod tests {
     fn a_picture_shows_only_its_persona_and_an_app_s_no_shell() {
         // 1 background; 2, 4 and 7 Personal Mail; 3 a Work app; 5 the bar;
         // 6 a toast; 8 a shelf menu (the session's, as a document); 9 a
-        // system sheet nobody registered.
+        // system sheet nobody registered; 10 a Work app's own "background".
         let all = [
-            s(1, 0, WmRole::Background), s(2, 50010, WmRole::Document), s(3, 50020, WmRole::Document),
+            s(1, 60000, WmRole::Background), s(2, 50010, WmRole::Document), s(3, 50020, WmRole::Document),
             s(4, 50010, WmRole::Document), s(5, 60000, WmRole::Chrome), s(6, 0, WmRole::Notification),
             s(7, 50010, WmRole::Dialog), s(8, 60000, WmRole::Document), s(9, 65020, WmRole::Dialog),
+            s(10, 50020, WmRole::Background),
         ];
         assert_eq!(window_of(&all, 50010).map(|s| s.surface_id), Some(4), "its topmost document");
         assert_eq!(window_of(&all, 0), None, "an unknown owner is no one's");
@@ -518,7 +520,7 @@ mod tests {
         let personal = For::Screenshot { persona: None };
         assert_eq!(keep_for(&all, &personal, &owner), Ok(vec![1, 2, 4, 5, 6, 7, 8]), "the person's own keep the shell and toasts, not the unknown sheet");
         let work = For::Screenshot { persona: Some("work".into()) };
-        assert_eq!(keep_for(&all, &work, &owner), Ok(vec![1, 3, 5, 6, 8]), "a Work picture greys Personal windows");
+        assert_eq!(keep_for(&all, &work, &owner), Ok(vec![1, 3, 5, 6, 8, 10]), "a Work picture greys Personal windows");
         let many: Vec<WmSurfaceInfo> = (0..=WM_CAPTURE_MAX_KEEP as u32).map(|i| s(100 + i, 50010, WmRole::Document)).collect();
         assert!(keep_for(&many, &mail, &owner).is_err(), "too many is refused, not cut short");
     }
