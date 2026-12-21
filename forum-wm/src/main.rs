@@ -1304,19 +1304,15 @@ static CAPTURE_ASKS: std::sync::LazyLock<Arc<Mutex<forum_wm::capture::Asks>>> =
 
 /// Print Screen with `mods` held: the person's own picture, for Screenshot.
 fn print_screen(mods: u8, focused: Option<u32>) {
-    use forum_wm::take::{self, Choice, Ended, For};
-    let ended = if mods & MOD_SHIFT != 0 {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(forum_ctl::CAPTURE_ASK_SECS);
-        take::ask(For::Screenshot, forum_ctl::CaptureMode::Area, deadline, &|| true, &|| true)
+    use forum_wm::take::{self, Ended, Print};
+    let kind = if mods & MOD_SHIFT != 0 {
+        Print::Choose
     } else if mods & MOD_ALT != 0 {
-        match focused {
-            Some(w) => take::at_once(Choice::Window(w)),
-            None => take::at_once(Choice::Screen),
-        }
+        Print::Window
     } else {
-        take::at_once(Choice::Screen)
+        Print::Screen
     };
-    match ended {
+    match take::print(kind, focused) {
         Ended::Taken { width, height } => eprintln!("forum-wm: Print Screen: {width} x {height}"),
         Ended::Cancelled | Ended::Withdrawn => {}
         Ended::Failed(why) => eprintln!("forum-wm: Print Screen: {why}"),

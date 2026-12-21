@@ -3,7 +3,8 @@
 //! may ask and when are in [`crate::capture`]; this is the doing.
 //!
 //! Pictures are asked for on a window-management connection of their own,
-//! so forum-wm's layout connection never waits behind one.
+//! so forum-wm's layout connection never waits behind one. Every picture
+//! is for one persona: other personas' windows are grey in it.
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use fresco_client::{Connection, Event};
 use fresco_protocol::{RectParams, WindowHints, WmCaptureWhat, WmRole, WmSurfaceInfo, WM_CAPTURE_MAX_GREY};
+use portcullis_peer::AppRegistry;
 
 use crate::capture::{self, Button, Caller, Guard, Layout, Rect};
 
@@ -21,14 +23,25 @@ use crate::capture::{self, Button, Caller, Guard, Layout, Rect};
 pub enum For {
     /// The app instance that asked.
     App(Caller),
-    /// The person's Screenshot app (the keys, and the `screenshot` command).
-    Screenshot,
+    /// The person's Screenshot app in a persona (`None`: Personal): the
+    /// keys, and the `screenshot` command.
+    Screenshot { persona: Option<String> },
+}
+
+impl For {
+    fn persona(&self) -> Option<&str> {
+        match self {
+            For::App(c) => c.persona.as_deref(),
+            For::Screenshot { persona } => persona.as_deref(),
+        }
+    }
 }
 
 /// What the picture is of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
-    Window(u32),
+    /// A window and the uid that owns it (frescod refuses another owner).
+    Window(u32, u32),
     Screen,
 }
 
@@ -42,14 +55,46 @@ pub enum Ended {
     Failed(String),
 }
 
+/// Whose a window is, as the launch registry says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owner {
+    /// An app instance, in a persona (`None`: Personal).
+    App(Option<String>),
+    /// A part of the session (the bar, the dock, the shelf, forum-wm).
+    Session,
+    /// Not in the registry (system services, or no uid).
+    Unknown,
+}
+
 /// One overlay at a time, whoever asks.
 static UP: Mutex<()> = Mutex::new(());
 
 /// How long the overlay waits between looks at its input.
 const TICK: Duration = Duration::from_millis(16);
-/// Frames for frescod to draw the screen without the overlay before the
-/// picture is taken.
+/// The longest wait for frescod to have taken the overlay down.
 const SETTLE: Duration = Duration::from_millis(120);
+/// Then frames for it to draw the screen without it.
+const FRAMES: Duration = Duration::from_millis(34);
+
+/// The launch registry, read now.
+pub fn registry() -> AppRegistry {
+    let path = std::env::var("FORUM_CAPTURE_APP_REGISTRY").unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
+    AppRegistry::load(&path).unwrap_or_default()
+}
+
+/// Whose `uid` is, by `r`.
+pub fn owner_in(r: &AppRegistry, uid: u32) -> Owner {
+    if uid == 0 {
+        Owner::Unknown
+    } else if r.is_session(uid) {
+        Owner::Session
+    } else {
+        match r.persona(uid) {
+            Some(p) => Owner::App(p.map(String::from)),
+            None => Owner::Unknown,
+        }
+    }
+}
 
 /// The window-management connection pictures are taken on.
 pub fn connect() -> io::Result<Connection> {
@@ -64,32 +109,45 @@ pub fn window_of(surfaces: &[WmSurfaceInfo], uid: u32) -> Option<&WmSurfaceInfo>
     surfaces.iter().rev().find(|s| s.owner_uid == uid && uid != 0 && s.role == WmRole::Document)
 }
 
-/// Windows to grey in an app's picture: toasts and the bar, which show
-/// other apps' content. The person's own pictures keep them.
-pub fn grey_for(surfaces: &[WmSurfaceInfo], to: &For) -> Vec<u32> {
-    match to {
-        For::Screenshot => Vec::new(),
-        For::App(_) => surfaces
-            .iter()
-            .filter(|s| matches!(s.role, WmRole::Notification | WmRole::Chrome))
-            .map(|s| s.surface_id)
-            .take(WM_CAPTURE_MAX_GREY)
-            .collect(),
+/// Windows to grey in a picture for `to`: every window of another persona,
+/// and for an app the bar, the session's pop-ups and menus, toasts and
+/// windows the registry doesn't know, since they show other apps' content.
+/// The person's own pictures keep the session's windows and toasts. The
+/// desktop's background is kept. More than frescod takes is refused, not
+/// cut short.
+pub fn grey_for(surfaces: &[WmSurfaceInfo], to: &For, owner_of: &dyn Fn(u32) -> Owner) -> Result<Vec<u32>, String> {
+    let persona = to.persona();
+    let app = matches!(to, For::App(_));
+    let grey: Vec<u32> = surfaces
+        .iter()
+        .filter(|s| s.role != WmRole::Background)
+        .filter(|s| {
+            let other = match owner_of(s.owner_uid) {
+                Owner::App(p) => p.as_deref() != persona,
+                Owner::Session | Owner::Unknown => app,
+            };
+            other || (app && matches!(s.role, WmRole::Notification | WmRole::Chrome))
+        })
+        .map(|s| s.surface_id)
+        .collect();
+    if grey.len() > WM_CAPTURE_MAX_GREY {
+        return Err(format!("{} windows to grey, more than {WM_CAPTURE_MAX_GREY}", grey.len()));
     }
+    Ok(grey)
 }
 
 /// Take `choice` now, with `grey` greyed.
 pub fn take(wm: &mut Connection, choice: Choice, grey: Vec<u32>) -> Result<(u32, u32, OwnedFd), String> {
     let what = match choice {
-        Choice::Window(id) => WmCaptureWhat::Surface(id),
+        Choice::Window(id, owner) => WmCaptureWhat::Surface(id, owner),
         Choice::Screen => WmCaptureWhat::Screen,
     };
     wm.wm_capture(what, grey).map_err(|e| format!("frescod: {e}"))?
 }
 
-/// Hand the picture to portcullisd for `instance` (or the person's
-/// Screenshot); the app's name, or why not.
-pub fn deliver(instance: Option<u32>, width: u32, height: u32, fd: &OwnedFd) -> Result<String, String> {
+/// Hand the picture to portcullisd for `instance` of `app` in `persona`
+/// (no instance: the person's Screenshot); the app's name, or why not.
+pub fn deliver(instance: Option<u32>, app: &str, persona: Option<&str>, width: u32, height: u32, fd: &OwnedFd) -> Result<String, String> {
     use portcullis_ipc::{read_response, round_trip, send_fds, Request, Response, PROTO_VERSION, SOCKET_PATH};
     let path = std::env::var("PORTCULLIS_SOCKET").unwrap_or_else(|_| SOCKET_PATH.into());
     let mut s = UnixStream::connect(&path).map_err(|e| format!("the app launcher isn't reachable ({e})"))?;
@@ -99,7 +157,8 @@ pub fn deliver(instance: Option<u32>, width: u32, height: u32, fd: &OwnedFd) -> 
         Ok(r) => return Err(format!("the app launcher answered {r:?}")),
         Err(e) => return Err(format!("the app launcher: {e}")),
     }
-    match round_trip(&mut s, &Request::DeliverPicture { instance, width, height }).map_err(|e| e.to_string())? {
+    let req = Request::DeliverPicture { instance, app: app.into(), persona: persona.map(String::from), width, height };
+    match round_trip(&mut s, &req).map_err(|e| e.to_string())? {
         Response::ReadyForFds => {}
         Response::Error { message } => return Err(message),
         r => return Err(format!("an odd answer: {r:?}")),
@@ -112,18 +171,64 @@ pub fn deliver(instance: Option<u32>, width: u32, height: u32, fd: &OwnedFd) -> 
     }
 }
 
-/// Take a picture of `choice` for `to` at once and hand it over (Print
-/// Screen: the person's own press is the consent).
-pub fn at_once(choice: Choice) -> Ended {
-    let Ok(_up) = UP.try_lock() else { return Ended::Withdrawn };
+/// Which Print Screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Print {
+    /// The screen at once.
+    Screen,
+    /// The focused window at once.
+    Window,
+    /// The overlay.
+    Choose,
+}
+
+/// Print Screen: the person's own picture, for Screenshot in the persona
+/// of the focused window (Personal when that is no app's).
+pub fn print(kind: Print, focused: Option<u32>) -> Ended {
     let mut wm = match connect() {
         Ok(c) => c,
         Err(e) => return Ended::Failed(format!("frescod: {e}")),
     };
-    finish(&mut wm, choice, Vec::new(), None, &|| true)
+    let surfaces = match wm.wm_enumerate() {
+        Ok(s) => s,
+        Err(e) => return Ended::Failed(format!("frescod: {e}")),
+    };
+    let r = registry();
+    let window = focused.and_then(|f| surfaces.iter().find(|s| s.surface_id == f));
+    let persona = match window.map(|w| owner_in(&r, w.owner_uid)) {
+        Some(Owner::App(p)) => p,
+        _ => None,
+    };
+    let to = For::Screenshot { persona };
+    match kind {
+        Print::Choose => {
+            drop(wm);
+            let deadline = Instant::now() + Duration::from_secs(forum_ctl::CAPTURE_ASK_SECS);
+            ask(to, forum_ctl::CaptureMode::Area, deadline, &|| true, &|| true)
+        }
+        _ => {
+            let Ok(_up) = UP.try_lock() else { return Ended::Withdrawn };
+            let choice = match (kind, window) {
+                (Print::Window, Some(w)) if w.owner_uid != 0 => Choice::Window(w.surface_id, w.owner_uid),
+                _ => Choice::Screen,
+            };
+            finish(&mut wm, choice, &to, None, &|| true)
+        }
+    }
 }
 
-fn finish(wm: &mut Connection, choice: Choice, grey: Vec<u32>, instance: Option<u32>, still: &dyn Fn() -> bool) -> Ended {
+/// Take the picture, greyed by a fresh look at what is on screen, and hand
+/// it over if `still()`.
+fn finish(wm: &mut Connection, choice: Choice, to: &For, instance: Option<u32>, still: &dyn Fn() -> bool) -> Ended {
+    let surfaces = match wm.wm_enumerate() {
+        Ok(s) => s,
+        Err(e) => return Ended::Failed(format!("frescod: {e}")),
+    };
+    let r = registry();
+    let grey = match grey_for(&surfaces, to, &|uid| owner_in(&r, uid)) {
+        Ok(g) => g,
+        Err(e) => return Ended::Failed(e),
+    };
     let (width, height, fd) = match take(wm, choice, grey) {
         Ok(t) => t,
         Err(e) => return Ended::Failed(e),
@@ -133,14 +238,21 @@ fn finish(wm: &mut Connection, choice: Choice, grey: Vec<u32>, instance: Option<
     if !still() {
         return Ended::Withdrawn;
     }
-    match deliver(instance, width, height, &fd) {
+    let app = match to {
+        For::App(c) => c.app_id.as_str(),
+        For::Screenshot { .. } => SCREENSHOT,
+    };
+    match deliver(instance, app, to.persona(), width, height, &fd) {
         Ok(app) => {
-            eprintln!("forum-wm: capture: a {width} x {height} picture went to {app}");
+            eprintln!("forum-wm: capture: a {width} x {height} picture went to {app}{}", to.persona().map(|p| format!(" ({p})")).unwrap_or_default());
             Ended::Taken { width, height }
         }
         Err(e) => Ended::Failed(e),
     }
 }
+
+/// The person's Screenshot app.
+pub const SCREENSHOT: &str = "org.atrium.screenshot";
 
 /// Whether the app's end of `s` is still open.
 pub fn still_open(s: &UnixStream) -> bool {
@@ -173,23 +285,23 @@ pub fn ask(to: For, mode: forum_ctl::CaptureMode, deadline: Instant, open: &dyn 
     let scale = info.scale_milli.max(1) as f32 / 1000.0;
     let screen_px = [0, 0, info.width as i32, info.height as i32];
     let window = match &to {
-        For::App(c) => window_of(&surfaces, c.uid).map(|s| (s.surface_id, [s.rect.x, s.rect.y, s.rect.w, s.rect.h])),
-        For::Screenshot => None,
+        For::App(c) => window_of(&surfaces, c.uid).map(|s| (s.surface_id, s.owner_uid, [s.rect.x, s.rect.y, s.rect.w, s.rect.h])),
+        For::Screenshot { .. } => None,
     };
     let mut choice = match (mode, window) {
         (forum_ctl::CaptureMode::Screen, _) | (_, None) => Choice::Screen,
-        (_, Some((id, _))) => Choice::Window(id),
+        (_, Some((id, owner, _))) => Choice::Window(id, owner),
     };
     let caller = match &to {
         For::App(c) => Some(c.clone()),
-        For::Screenshot => None,
+        For::Screenshot { .. } => None,
     };
     let mut overlay = match Overlay::show(info.width, info.height, scale) {
         Ok(o) => o,
         Err(e) => return Ended::Failed(format!("the overlay: {e}")),
     };
     let region = |c: Choice| match (c, window) {
-        (Choice::Window(_), Some((_, r))) => r,
+        (Choice::Window(..), Some((_, _, r))) => r,
         _ => screen_px,
     };
     let mut layout = overlay.draw(region(choice), window.is_some(), caller.as_ref(), choice);
@@ -212,24 +324,23 @@ pub fn ask(to: For, mode: forum_ctl::CaptureMode, deadline: Instant, open: &dyn 
         };
         match ev {
             Event::PointerMotion { window_id, x, y } if window_id == overlay.wid => {
-                let at = (x * scale) as i32;
-                let bt = (y * scale) as i32;
-                guard.motion(layout.hit(at, bt) == Some(Button::Take));
+                let (px, py) = ((x * scale) as i32, (y * scale) as i32);
+                guard.motion(Instant::now(), layout.hit(px, py) == Some(Button::Take));
             }
             Event::PointerButton { window_id, x, y, button: 1, pressed: true, activation, .. } if window_id == overlay.wid => {
                 let (px, py) = ((x * scale) as i32, (y * scale) as i32);
-                let over = layout.hit(px, py);
-                match over {
-                    Some(Button::Take) if guard.press(Instant::now(), true, capture::real(&activation)) => break Some(choice),
-                    Some(Button::Cancel) if capture::real(&activation) => break None,
-                    Some(Button::Window) if capture::real(&activation) => {
-                        if let Some((id, _)) = window {
-                            choice = Choice::Window(id);
+                let real = capture::real(&activation);
+                match layout.hit(px, py) {
+                    Some(Button::Take) if guard.press(Instant::now(), true, real) => break Some(choice),
+                    Some(Button::Cancel) if real => break None,
+                    Some(Button::Window) if real => {
+                        if let Some((id, owner, _)) = window {
+                            choice = Choice::Window(id, owner);
                             layout = overlay.draw(region(choice), true, caller.as_ref(), choice);
                             guard = Guard::new(Instant::now());
                         }
                     }
-                    Some(Button::Screen) if capture::real(&activation) => {
+                    Some(Button::Screen) if real => {
                         choice = Choice::Screen;
                         layout = overlay.draw(region(choice), window.is_some(), caller.as_ref(), choice);
                         guard = Guard::new(Instant::now());
@@ -240,15 +351,22 @@ pub fn ask(to: For, mode: forum_ctl::CaptureMode, deadline: Instant, open: &dyn 
             _ => {}
         }
     };
+    let wid = overlay.wid;
     overlay.close();
     let Some(choice) = pick else { return Ended::Cancelled };
-    std::thread::sleep(SETTLE);
-    let grey = grey_for(&surfaces, &to);
+    // Until frescod has taken the overlay down (it is capture-excluded, so
+    // a picture taken too soon is grey, never another app's), then frames
+    // for the screen under it to be drawn.
+    let gone = Instant::now() + SETTLE;
+    while Instant::now() < gone && wm.wm_enumerate().is_ok_and(|all| all.iter().any(|s| s.surface_id == wid)) {
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    std::thread::sleep(FRAMES);
     let instance = match &to {
         For::App(c) => Some(c.uid),
-        For::Screenshot => None,
+        For::Screenshot { .. } => None,
     };
-    finish(&mut wm, choice, grey, instance, &|| open() && same())
+    finish(&mut wm, choice, &to, instance, &|| open() && same())
 }
 
 /// The overlay: a `hud` window over the whole screen on a client
@@ -314,7 +432,7 @@ impl Overlay {
             (rect([x + w - 2, y, 2, h], line, 0.0)),
             (rect(layout.panel, [0.08, 0.09, 0.12, 0.94], 12.0)),
         ];
-        let chosen = |b: Button| matches!((b, choice), (Button::Window, Choice::Window(_)) | (Button::Screen, Choice::Screen));
+        let chosen = |b: Button| matches!((b, choice), (Button::Window, Choice::Window(..)) | (Button::Screen, Choice::Screen));
         for (b, r) in &layout.buttons {
             let c = match b {
                 Button::Take => line,
@@ -373,14 +491,44 @@ mod tests {
         WmSurfaceInfo { surface_id: id, owner_app: String::new(), owner_uid: uid, role, rect: WmRect { x: 0, y: 0, w: 10, h: 10 }, min_size: (0, 0), full_screen_on: 0 }
     }
 
+    fn owner(uid: u32) -> Owner {
+        match uid {
+            50010 | 50011 => Owner::App(None),
+            50020 => Owner::App(Some("work".into())),
+            60000 => Owner::Session,
+            _ => Owner::Unknown,
+        }
+    }
+
     #[test]
-    fn an_app_s_picture_is_of_its_own_window_without_toasts_or_the_bar() {
-        let all = [s(1, 0, WmRole::Background), s(2, 50010, WmRole::Document), s(3, 50020, WmRole::Document), s(4, 50010, WmRole::Document), s(5, 0, WmRole::Chrome), s(6, 0, WmRole::Notification), s(7, 50010, WmRole::Dialog)];
+    fn a_picture_shows_only_its_persona_and_an_app_s_no_shell() {
+        // 1 background; 2, 4 and 7 Personal Mail; 3 a Work app; 5 the bar;
+        // 6 a toast; 8 a shelf menu (the session's, as a document); 9 a
+        // system sheet nobody registered.
+        let all = [
+            s(1, 0, WmRole::Background), s(2, 50010, WmRole::Document), s(3, 50020, WmRole::Document),
+            s(4, 50010, WmRole::Document), s(5, 60000, WmRole::Chrome), s(6, 0, WmRole::Notification),
+            s(7, 50010, WmRole::Dialog), s(8, 60000, WmRole::Document), s(9, 65020, WmRole::Dialog),
+        ];
         assert_eq!(window_of(&all, 50010).map(|s| s.surface_id), Some(4), "its topmost document");
-        assert_eq!(window_of(&all, 50030), None);
         assert_eq!(window_of(&all, 0), None, "an unknown owner is no one's");
-        let c = Caller { uid: 50010, app_id: "org.example.mail".into(), persona: None };
-        assert_eq!(grey_for(&all, &For::App(c)), [5, 6]);
-        assert!(grey_for(&all, &For::Screenshot).is_empty(), "the person's own pictures keep them");
+        let mail = For::App(Caller { uid: 50010, app_id: "org.example.mail".into(), persona: None });
+        assert_eq!(grey_for(&all, &mail, &owner), Ok(vec![3, 5, 6, 8, 9]), "another persona, the shell, toasts, the unknown");
+        let personal = For::Screenshot { persona: None };
+        assert_eq!(grey_for(&all, &personal, &owner), Ok(vec![3]), "the person's own keep the shell and toasts");
+        let work = For::Screenshot { persona: Some("work".into()) };
+        assert_eq!(grey_for(&all, &work, &owner), Ok(vec![2, 4, 7]), "a Work picture greys Personal windows");
+        let many: Vec<WmSurfaceInfo> = (0..=WM_CAPTURE_MAX_GREY as u32).map(|i| s(100 + i, 50020, WmRole::Document)).collect();
+        assert!(grey_for(&many, &mail, &owner).is_err(), "too many to grey is refused, not cut short");
+    }
+
+    #[test]
+    fn owners_come_from_the_registry() {
+        let r = AppRegistry::parse("50001 alice org.atrium.forum-bar session\n50002 alice org.example.mail persona=work\n50003 alice org.example.paint\n");
+        assert_eq!(owner_in(&r, 50001), Owner::Session);
+        assert_eq!(owner_in(&r, 50002), Owner::App(Some("work".into())));
+        assert_eq!(owner_in(&r, 50003), Owner::App(None));
+        assert_eq!(owner_in(&r, 59999), Owner::Unknown);
+        assert_eq!(owner_in(&r, 0), Owner::Unknown);
     }
 }

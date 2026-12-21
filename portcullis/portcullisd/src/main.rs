@@ -1033,8 +1033,8 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
         /* ★ Pictures of the screen (screenshot.md §3.2): only from
          * forum-wm, by its session registration; a sealed memory file
          * follows. */
-        if let Request::DeliverPicture { instance, width, height } = req {
-            handle_deliver_picture(uid, instance, width, height, &mut writer, &reader)?;
+        if let Request::DeliverPicture { instance, app, persona, width, height } = req {
+            handle_deliver_picture(uid, instance, &app, persona.as_deref(), width, height, &mut writer, &reader)?;
             continue;
         }
         if let Request::SaveDownload { name, origin } = req {
@@ -2689,9 +2689,12 @@ fn handle_open_attachment(
 /// DeliverPicture (screenshot.md §3.2): forum-wm's picture to the app
 /// that asked, or to the person's Screenshot. The registry is read afresh
 /// here, so an instance that went away meanwhile gets nothing.
+#[allow(clippy::too_many_arguments)]
 fn handle_deliver_picture(
     uid:      u32,
     instance: Option<u32>,
+    app:      &str,
+    persona:  Option<&str>,
     width:    u32,
     height:   u32,
     writer:   &mut UnixStream,
@@ -2703,7 +2706,7 @@ fn handle_deliver_picture(
         write_response(w, &Response::Error { message: why })
     };
     let registry = load_registry();
-    let route = match pictures::route(&registry, uid, instance, &|app| {
+    let route = match pictures::route(&registry, uid, instance, app, persona, &|app| {
         launch::installed_manifest(app).is_some_and(|m| m.capabilities.screen_capture == Some(true))
     }) {
         Ok(r) => r,

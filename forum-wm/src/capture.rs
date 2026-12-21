@@ -160,9 +160,10 @@ impl Guard {
         Guard { shown, over: None, entered: false }
     }
 
-    /// The pointer moved; `over_take` says whether it is on Take now.
-    pub fn motion(&mut self, over_take: bool) {
-        if over_take && self.over == Some(false) {
+    /// The pointer moved at `now`; `over_take` says whether it is on Take
+    /// now. Only an entry onto Take once the guard is armed counts.
+    pub fn motion(&mut self, now: Instant, over_take: bool) {
+        if over_take && self.over == Some(false) && now.duration_since(self.shown) >= ARM_AFTER {
             self.entered = true;
         }
         if !over_take {
@@ -362,16 +363,21 @@ mod tests {
         let late = t0 + ARM_AFTER;
         // Already over Take when shown: a click there does nothing.
         let mut g = Guard::new(t0);
-        g.motion(true);
+        g.motion(late, true);
         assert!(!g.press(late, true, true), "it was under the pointer already");
-        g.motion(false);
-        g.motion(true);
+        g.motion(late, false);
+        g.motion(late, true);
         assert!(g.press(late, true, true), "left and came back");
         assert!(!g.press(t0 + Duration::from_millis(499), true, true), "too soon");
         assert!(!g.press(late, true, false), "injected input");
         assert!(!g.press(late, false, true), "not on Take");
-        g.motion(false);
+        g.motion(late, false);
         assert!(!g.press(late, true, true), "it moved off again");
+        // An entry before the guard armed doesn't count, even pressed late.
+        let mut g = Guard::new(t0);
+        g.motion(t0, false);
+        g.motion(t0 + Duration::from_millis(100), true);
+        assert!(!g.press(late, true, true), "entered before it armed");
         // No motion seen at all.
         assert!(!Guard::new(t0).press(late, true, true));
         assert!(real(&[1; 16]) && !real(&[0; 16]));

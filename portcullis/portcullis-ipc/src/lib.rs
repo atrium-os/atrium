@@ -565,13 +565,18 @@ pub enum Request {
     /// the person pressed Take or Print Screen. `instance`: the uid of the
     /// app instance that asked, which must run for the same person and
     /// whose installed manifest asks for `screen-capture`; `None` for the
-    /// person's Screenshot app, started if needed. Then `ReadyForFds` and
+    /// person's Screenshot app in `persona`, started if needed. Then `ReadyForFds` and
     /// one descriptor: a sealed memory file of exactly `height` rows of
     /// `width * 4` bytes, BGRA. It arrives on the app's document channel as
     /// `image/x-atrium-bgra; width=W; height=H`. Answer: `Opened`.
     DeliverPicture {
         #[serde(default)]
         instance: Option<u32>,
+        /// The app it is for, and its persona (`None`: Personal); with an
+        /// instance, what that uid must still be.
+        app:      String,
+        #[serde(default)]
+        persona:  Option<String>,
         width:    u32,
         height:   u32,
     },

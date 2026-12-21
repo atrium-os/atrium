@@ -423,7 +423,7 @@ pub static WM_PAD_RELEASE: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::n
 /// Take a picture of the next frame with the named windows greyed too
 /// (`OP_WM_CAPTURE`; crate::capture in frescod), waking the render loop
 /// with the given call. Unset: none.
-pub static WM_CAPTURE: std::sync::OnceLock<fn(fresco_scene_server::capture::What, Vec<u32>, &dyn Fn()) -> Result<fresco_scene_server::capture::Picture, fresco_scene_server::capture::Refused>> = std::sync::OnceLock::new();
+pub static WM_CAPTURE: std::sync::OnceLock<fn(fresco_scene_server::capture::What, Option<u32>, Vec<u32>, &dyn Fn()) -> Result<fresco_scene_server::capture::Picture, fresco_scene_server::capture::Refused>> = std::sync::OnceLock::new();
 pub static WM_GAME_ACTIVITY: std::sync::OnceLock<fn() -> Vec<fresco_protocol::WmWindowActivity>> = std::sync::OnceLock::new();
 /// Record genuine slot/frame commits `(window_id, owner_uid)` (never `OP_WM_SET_RENDERING`).
 pub static NOTE_FRAME_COMMIT: std::sync::OnceLock<fn(u32, u32)> = std::sync::OnceLock::new();
@@ -448,16 +448,17 @@ fn capture_reply(op: u16, payload: &[u8], uid: Option<u32>, redraw: &crate::redr
     }
     let (what, grey) = match fresco_protocol::decode::<fresco_protocol::WmCapturePayload>(payload) {
         Ok(p) if p.grey.len() <= fresco_protocol::WM_CAPTURE_MAX_GREY => (match p.what {
-            WmCaptureWhat::Screen => What::Screen,
-            WmCaptureWhat::Surface(id) => What::Surface(id),
-            WmCaptureWhat::Rect(r) => What::Rect(r),
+            WmCaptureWhat::Screen => (What::Screen, None),
+            WmCaptureWhat::Surface(id, owner) => (What::Surface(id), Some(owner)),
+            WmCaptureWhat::Rect(r) => (What::Rect(r), None),
         }, p.grey),
         _ => return error_reply(op, &DispatchError::BadPayload),
     };
     let Some(ask) = WM_CAPTURE.get() else {
         return refuse("this frescod takes no pictures".into());
     };
-    let pic = match ask(what, grey, &|| redraw.wake()) {
+    let (what, owner) = what;
+    let pic = match ask(what, owner, grey, &|| redraw.wake()) {
         Ok(p) => p,
         Err(e) => return refuse(e.to_string()),
     };

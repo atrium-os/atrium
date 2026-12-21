@@ -306,3 +306,20 @@ High), all taken in:
   greyed), fresco-scene-server `only_forum_opens_hud_windows`. forum-wm,
   frescod and portcullisd type-check for aarch64-unknown-freebsd.
   Nothing here has run in a VM yet.
+
+S2 review (2026-12-21, docs/reviews/2026-12-21-screenshot-s2-review.md, no
+High), all taken in:
+
+| Finding | Change |
+|---|---|
+| M1 pictures crossed personas | every picture is for one persona: `take::grey_for` greys every window of another persona (by a fresh registry read). Print Screen goes to Screenshot in the focused window's persona (Personal when that is no app's). `DeliverPicture` carries the persona and portcullisd starts Screenshot there. Crossing settings don't widen this yet: another persona's windows are always grey. Test `a_picture_shows_only_its_persona_and_an_app_s_no_shell` |
+| M2 the grey list was from the start of the ask; `.take(64)` failed open | the list is made after the overlay is gone, from a fresh enumeration and registry read. For an app, the session's windows (bar, dock, shelf menus, whatever their role) and windows the registry doesn't know are grey too. More than `WM_CAPTURE_MAX_GREY` (now 256) is refused |
+| L1 an entry onto Take before the guard armed counted | only an entry at or after 500 ms counts (test case added) |
+| L2 `Surface(id)` named no owner | `WmCaptureWhat::Surface(id, owner_uid)`; frescod refuses a window not owned by that uid |
+| L3 the route didn't say which app | `DeliverPicture { instance, app, persona, .. }`: an instance must still be that app in that persona. A delivery queued for an app that went away starts a new instance of it, as opening a file does |
+| L4 what stacks above the overlay | frescod now stacks `Hud` windows (forum-wm's alone) above apps, their pop-ups and the bar (`layer_chrome`, test `forum_s_hud_stacks_above_apps_and_chrome`); only toasts stay above. Pointer input goes to the overlay, which covers the screen; keys don't act on it |
+| settle | the picture waits until frescod no longer lists the overlay (at most 120 ms), then two frames |
+
+Game Mode's pills are forum-wm `Hud` windows too: since frescod grants
+the role, they really are `Hud` now (before, Documents), so they stack
+above apps as their spec says. That wants a look in the VM run.

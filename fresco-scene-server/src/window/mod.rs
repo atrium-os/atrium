@@ -1633,11 +1633,16 @@ impl Compositor {
     }
 
     /// Put shell chrome (`WmRole::Chrome`) and its own pop-ups above every
-    /// application surface so apps cannot draw over the bar or dock overlay.
+    /// application surface so apps cannot draw over the bar or dock overlay,
+    /// and Forum's `Hud` windows (only forum-wm gets the role) above those:
+    /// no app pop-up can cover the screenshot overlay's words or buttons.
     pub fn layer_chrome(&mut self) {
+        let is_hud = |s: &Self, id: WindowId| s.windows.get(&id).is_some_and(|w| w.role == WmRole::Hud);
+        let (rest, hud): (Vec<WindowId>, Vec<WindowId>) = self.z_order.iter().partition(|&&id| !is_hud(self, id));
         let (mut z, chrome): (Vec<WindowId>, Vec<WindowId>) =
-            self.z_order.iter().partition(|&&id| !self.is_chrome_layer(id));
+            rest.iter().partition(|&&id| !self.is_chrome_layer(id));
         z.extend(chrome);
+        z.extend(hud);
         if z != self.z_order {
             for (i, &id) in z.iter().enumerate() {
                 if let Some(w) = self.windows.get_mut(&id) {
@@ -3096,5 +3101,20 @@ mod notification_tests {
         c.raise(doc);
         c.raise(dlg);
         assert!(pos(&c, dlg) < pos(&c, bar) && pos(&c, dlg) < pos(&c, dock), "raise preserves chrome barrier");
+    }
+
+    #[test]
+    fn forum_s_hud_stacks_above_apps_and_chrome() {
+        let mut c = Compositor::new();
+        let overlay = c.create(9, (1280, 720));
+        c.windows.get_mut(&overlay).unwrap().role = WmRole::Hud;
+        let bar = c.create(8, (1280, 38));
+        c.windows.get_mut(&bar).unwrap().role = WmRole::Chrome;
+        let doc = c.create(3, (1280, 682));
+        c.layer_chrome();
+        c.raise(doc);
+        let pos = |c: &Compositor, id| c.z_order.iter().position(|&w| w == id).unwrap();
+        assert_eq!(c.z_order.last(), Some(&overlay), "an app raised after it stays under it");
+        assert!(pos(&c, bar) < pos(&c, overlay));
     }
 }

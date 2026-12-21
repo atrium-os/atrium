@@ -773,7 +773,9 @@ pub enum WmCaptureWhat {
     Screen,
     /// One window composed on its own, with its pop-ups and slots, over
     /// an opaque fill: nothing under or over it is in the picture.
-    Surface(u32),
+    /// `(window, owner uid)`: frescod refuses a window whose owner is not
+    /// that uid, so a reused window id can't name another app's window.
+    Surface(u32, u32),
     /// `[x, y, w, h]` in screen pixels.
     Rect([i32; 4]),
 }
@@ -783,13 +785,14 @@ pub enum WmCaptureWhat {
 pub struct WmCapturePayload {
     pub what: WmCaptureWhat,
     /// More windows to grey, as for capture-excluded ones (at most
-    /// [`WM_CAPTURE_MAX_GREY`]): Forum names toasts and the bar here when
-    /// the picture is for an app, since they show other apps' content.
+    /// [`WM_CAPTURE_MAX_GREY`], more is refused): Forum names other
+    /// personas' windows here, and for an app the bar, its pop-ups and
+    /// toasts, since they show other apps' content.
     pub grey: Vec<u32>,
 }
 
 /// The most windows one `OP_WM_CAPTURE` may name to grey.
-pub const WM_CAPTURE_MAX_GREY: usize = 64;
+pub const WM_CAPTURE_MAX_GREY: usize = 256;
 
 /// Reply to `OP_WM_CAPTURE`. With `ok`, one fd: a sealed memfd of
 /// `height` rows of `width * 4` bytes, BGRA.
