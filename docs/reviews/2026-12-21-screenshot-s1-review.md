@@ -84,3 +84,20 @@ same-owner family's rects (after M1), or state the clipping in §3.1.
 
 Sound gate. Fix M1 before S2 shows the overlay for an app's ask. The
 Lows can follow.
+
+## Recheck of `1e138aa00`
+
+All findings are fixed. fresco-scene-server `capture` passes 10/10.
+
+- **M1:** `family_of` splits the family into `keep` (same connection, or
+  the same nonzero uid) and `foreign`. Foreign windows are never composed,
+  because `keep()` only names `family.keep` and its video layers. They are
+  painted HIDDEN over their rects. An instance's document jail on another
+  uid comes out grey, which fails safe. `a_picker_in_a_window_s_slot_is_not_the_window_s`
+  covers both the slot and the unknown uid.
+- **L1:** `layers()` builds the (id, Layer) pairs in one pass, and the
+  partial-compose path uses it too. **L2:** S2 uses a dedicated WM
+  connection. **L3:** `read_region` reads only the region. **L4:** the
+  clip is stated in the doc comment. The panic case has a drop guard.
+
+R-L2 (check the Caller again at Take) carries over to S2.
