@@ -1,0 +1,58 @@
+# frescod GPU check on the iGPU (stage 6d/6e), 2026-12-21
+# run 1 (gpucheck.sh):
+frescod-gpu-check: device "AMD" isa "gfx1036", screen 640x480, tolerance 0
+frescod-gpu-check: architecture rdna2
+frescod-gpu-check: code uploaded in 0 ms
+frescod-gpu-check: rects: PASS (0 pixels differ, max 0; gpu 7 ms)
+frescod-gpu-check: damage: PASS (0 pixels differ, max 0; gpu 0 ms)
+frescod-gpu-check: paths: PASS (0 pixels differ, max 0; gpu 8 ms)
+frescod-gpu-check: pixels: PASS (0 pixels differ, max 0; gpu 5 ms)
+frescod-gpu-check: pixels-damage: PASS (0 pixels differ, max 0; gpu 0 ms)
+frescod-gpu-check: stack: PASS (0 pixels differ, max 0; gpu 7 ms)
+frescod-gpu-check: moved: PASS (0 pixels differ, max 0; gpu 1 ms)
+frescod-gpu-check: fullscreen: PASS (0 pixels differ, max 0; gpu 18 ms)
+frescod-gpu-check: 8 passed, 0 failed (window VMs at the end: 5)
+RESULT: PASS
+frescod exit 0
+# runs 2-3 and the rdna4 negative control (gpucheck-n.sh):
+== run 1 arch auto
+frescod-gpu-check: architecture rdna2
+frescod-gpu-check: rects: PASS (0 pixels differ, max 0; gpu 7 ms)
+frescod-gpu-check: damage: PASS (0 pixels differ, max 0; gpu 0 ms)
+frescod-gpu-check: paths: PASS (0 pixels differ, max 0; gpu 8 ms)
+frescod-gpu-check: pixels: PASS (0 pixels differ, max 0; gpu 6 ms)
+frescod-gpu-check: pixels-damage: PASS (0 pixels differ, max 0; gpu 0 ms)
+frescod-gpu-check: stack: PASS (0 pixels differ, max 0; gpu 8 ms)
+frescod-gpu-check: moved: PASS (0 pixels differ, max 0; gpu 1 ms)
+frescod-gpu-check: fullscreen: PASS (0 pixels differ, max 0; gpu 20 ms)
+RESULT: PASS
+== run 2 arch auto
+frescod-gpu-check: architecture rdna2
+frescod-gpu-check: rects: PASS (0 pixels differ, max 0; gpu 6 ms)
+frescod-gpu-check: damage: PASS (0 pixels differ, max 0; gpu 0 ms)
+frescod-gpu-check: paths: PASS (0 pixels differ, max 0; gpu 9 ms)
+frescod-gpu-check: pixels: PASS (0 pixels differ, max 0; gpu 6 ms)
+frescod-gpu-check: pixels-damage: PASS (0 pixels differ, max 0; gpu 0 ms)
+frescod-gpu-check: stack: PASS (0 pixels differ, max 0; gpu 8 ms)
+frescod-gpu-check: moved: PASS (0 pixels differ, max 0; gpu 1 ms)
+frescod-gpu-check: fullscreen: PASS (0 pixels differ, max 0; gpu 21 ms)
+RESULT: PASS
+== run 1 arch rdna4
+frescod-gpu-check: architecture rdna4
+frescod-gpu-check: rects: FAIL: gpu: Input/output error (os error 5)
+frescod-gpu-check: damage: FAIL: gpu: Input/output error (os error 5)
+frescod-gpu-check: paths: FAIL: gpu: Input/output error (os error 5)
+frescod-gpu-check: pixels: FAIL: gpu: Input/output error (os error 5)
+frescod-gpu-check: pixels-damage: FAIL: gpu: Input/output error (os error 5)
+frescod-gpu-check: stack: FAIL: gpu: Input/output error (os error 5)
+frescod-gpu-check: moved: FAIL: gpu: Input/output error (os error 5)
+frescod-gpu-check: fullscreen: FAIL: gpu: Input/output error (os error 5)
+RESULT: FAIL
+atrium_gpu_amd_rdna20: hq: pipe 3 queue 0 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: hq: pipe 0 queue 1 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna2: fe: VMID 5 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 1 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna2: fe: VMID 3 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: hq: pipe 1 queue 0 before reset: wptr 12, rptr report 0, fence 0 of 1, resets 0
+atrium_gpu_amd_rdna2: fe: VMID 2 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)

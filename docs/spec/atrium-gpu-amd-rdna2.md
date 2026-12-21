@@ -546,7 +546,7 @@ IR from the RDNA2 tables:
 offsets and `DISPATCH_DIRECT` match GFX12, but `RSRC1` keeps `IEEE_MODE`
 and `DX10_CLAMP` (bits 23 and 21) at 0, `RSRC2` enables the three
 workgroup-id SGPRs with `TIDIG_COMP_CNT` 2, `RSRC3` is 0, there is no
-dispatch interleave, and scratch, wave64 and more than 13 user SGPRs are
+dispatch interleave, and scratch, wave64 and more than 16 user SGPRs are
 refused. `atrium-rdna4`'s `Options::target` picks the compiler target,
 and `Kernel::record` picks the dispatch from the kernel's target.
 
@@ -557,3 +557,29 @@ disassembles the same number of instructions with no warning; no GFX12
 name or counter is left. The cache invalidates are checked against
 `llvm-mc`'s encoding. RDNA4's tests are unchanged (the same 5 graphics
 tests fail as before).
+
+### Stages 6d and 6e: frescod on the iGPU (2026-12-21)
+
+`fresco-compute` has an `rdna2` architecture (`gpu::by_name("rdna2")`,
+`for_isa(4)`): `Rdna4Arch::for_target(Target::Gfx1036)`. ACQUIRE_MEM
+(GCR_CNTL 0xc3b1, the same as stage 4's hand-built IB), EVENT_WRITE,
+DMA_DATA and the 7-dword RELEASE_MEM have GFX12's layout on GFX10.3, so
+only the kernels and their dispatches differ. frescod allocates its
+surfaces, data and check target in system memory when the device reports
+no device-local heap (`render_backend::local`), as the RDNA2 node does.
+The gfx10.3 dispatch takes up to 16 user SGPRs: the workgroup-id SGPRs
+are system SGPRs loaded after them (bin and raster bind seven buffers,
+14 user SGPRs).
+
+frescod's `FRESCOD_GPU_CHECK` on the iGPU client node (the architecture
+chosen from `CAP_ISA`): all eight scenes (rects, damage, paths, pixels,
+pixels-damage, stack, moved, fullscreen) match the CPU renderer with 0
+pixels different, in three runs; fullscreen takes about 20 ms at
+640x480. Negative control: `FRESCOD_GPU_ARCH=rdna4` (GFX12 code) on the
+same device fails every scene, each queue's VM faults and the queue is
+reset alone, and the module detaches and unloads cleanly. Log:
+`docs/igpu-runs/igpu-20261221T071232Z/frescod-gpu-check.txt`. frescod is
+cross-built for the stock guest with the guest image's sysroot and the
+explicit crt objects of `.cargo/config.toml`.
+
+Stage 6 is done.

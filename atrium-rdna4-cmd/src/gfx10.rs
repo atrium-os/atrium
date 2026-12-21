@@ -18,7 +18,7 @@
 //! * Scratch is set up by the shader on GFX10 (`FLAT_SCRATCH`), which the
 //!   compiler does not do yet: a dispatch with scratch is refused.
 
-use crate::regs::{self, compute_dispatch_initiator, compute_pgm_rsrc1, compute_pgm_rsrc2};
+use crate::regs;
 use crate::{op, Blob, Dispatch, LDS_SIZE_UNIT};
 
 /// `COMPUTE_PGM_RSRC1.FLOAT_MODE`: round to nearest even, f32 and f16/f64
@@ -30,15 +30,16 @@ const FLOAT_MODE: u32 = 0xf0;
 pub struct Refused(pub &'static str);
 
 /// Append the state and launch of `d` to `b`, workgroup ids from `start`
-/// (see [`crate::emit_dispatch_at`]). User SGPRs at most 13: the three
-/// workgroup-id SGPRs follow them, and the SPI loads at most 16.
+/// (see [`crate::emit_dispatch_at`]). User SGPRs at most 16
+/// (`COMPUTE_USER_DATA_0..15`); the three workgroup-id SGPRs are system
+/// SGPRs the SPI loads after them, outside that limit.
 pub fn emit_dispatch_at(b: &mut Blob, d: &Dispatch, start: [u32; 3]) -> Result<(), Refused> {
     use regs::*;
     if d.shader_va & 0xff != 0 {
         return Err(Refused("shader VA must be 256-byte aligned"));
     }
-    if d.user_sgprs.len() > 13 {
-        return Err(Refused("more than 13 user SGPRs (the workgroup id takes 3 of 16)"));
+    if d.user_sgprs.len() > 16 {
+        return Err(Refused("more than 16 user SGPRs"));
     }
     if d.lds_bytes > 64 * 1024 {
         return Err(Refused("LDS is 64 KiB per workgroup"));
@@ -131,7 +132,7 @@ mod tests {
     fn refuses_what_gfx10_cannot_run() {
         let mut b = Blob::compute();
         let mut x = d();
-        x.user_sgprs = vec![0; 14];
+        x.user_sgprs = vec![0; 17];
         assert!(emit_dispatch_at(&mut b, &x, [0; 3]).is_err());
         let mut x = d();
         x.scratch = Some(crate::Scratch { va: 0x1000, wave_bytes: 256, waves: 1 });

@@ -97,6 +97,8 @@ pub fn names() -> &'static [&'static str] {
     &[
         #[cfg(feature = "rdna4")]
         "rdna4",
+        #[cfg(feature = "rdna4")]
+        "rdna2",
     ]
 }
 
@@ -105,6 +107,8 @@ pub fn by_name(name: &str) -> Result<Box<dyn Arch>, Error> {
     match name {
         #[cfg(feature = "rdna4")]
         "rdna4" => Ok(Box::new(crate::rdna4::Rdna4Arch::new()?)),
+        #[cfg(feature = "rdna4")]
+        "rdna2" => Ok(Box::new(crate::rdna4::Rdna4Arch::for_target(atrium_rdna4::Target::Gfx1036)?)),
         other => Err(format!("GPU architecture {other:?} is not built in (have: {})", names().join(", ")).into()),
     }
 }
@@ -115,6 +119,7 @@ pub mod isa {
     pub const AMD_RDNA4: u32 = 1;
     pub const AMD_RDNA3: u32 = 2;
     pub const INTEL_XE2: u32 = 3;
+    pub const AMD_RDNA2: u32 = 4;
 }
 
 /// The architecture for a device's `CAP_ISA` family, by name. The name is
@@ -125,6 +130,7 @@ pub fn for_isa(family: u32) -> Option<&'static str> {
         isa::AMD_RDNA4 => Some("rdna4"),
         isa::AMD_RDNA3 => Some("rdna3"),
         isa::INTEL_XE2 => Some("xe2"),
+        isa::AMD_RDNA2 => Some("rdna2"),
         _ => None,
     }
 }
@@ -137,6 +143,9 @@ mod tests {
         assert_eq!(super::for_isa(0), None);
         #[cfg(feature = "rdna4")]
         assert!(super::by_name("rdna4").is_ok());
+        assert_eq!(super::for_isa(super::isa::AMD_RDNA2), Some("rdna2"));
+        #[cfg(feature = "rdna4")]
+        assert_eq!(super::by_name("rdna2").map(|a| a.name()).ok(), Some("rdna2"));
         assert!(super::by_name("xe2").is_err());
     }
 }

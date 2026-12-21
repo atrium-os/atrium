@@ -7,7 +7,7 @@
 //! scanout buffer itself), zeroes the mask, and submits what
 //! [`Rdna4::record`] appends.
 
-use atrium_rdna4::{Blob, Error, Kernel, Options, CODE_ALIGN};
+use atrium_rdna4::{Blob, Error, Kernel, Options, Target, CODE_ALIGN};
 
 use crate::{binding, Frame, BIN_SPV, RASTER_LOCAL, RASTER_SPV, TILE};
 
@@ -32,7 +32,12 @@ pub struct Addrs {
 impl Rdna4 {
     /// Compile both kernels.
     pub fn new() -> Result<Self, Error> {
-        let o = Options::default();
+        Self::for_target(Target::Gfx12)
+    }
+
+    /// Compile both kernels for `target`.
+    pub fn for_target(target: Target) -> Result<Self, Error> {
+        let o = Options { target, ..Default::default() };
         let r = Rdna4 { bin: Kernel::from_spirv(BIN_SPV, &o)?, raster: Kernel::from_spirv(RASTER_SPV, &o)? };
         for k in [&r.bin, &r.raster] {
             if k.uses_push_constants() {
@@ -128,7 +133,11 @@ pub struct Compose {
 
 impl Compose {
     pub fn new() -> Result<Self, Error> {
-        let kernel = Kernel::from_spirv(crate::compose::COMPOSE_SPV, &Options::default())?;
+        Self::for_target(Target::Gfx12)
+    }
+
+    pub fn for_target(target: Target) -> Result<Self, Error> {
+        let kernel = Kernel::from_spirv(crate::compose::COMPOSE_SPV, &Options { target, ..Default::default() })?;
         if kernel.uses_push_constants() {
             return Err(Error::Binding("compose: unexpected push constants".into()));
         }
@@ -180,7 +189,11 @@ pub struct Shift {
 
 impl Shift {
     pub fn new() -> Result<Self, Error> {
-        let kernel = Kernel::from_spirv(crate::SHIFT_SPV, &Options::default())?;
+        Self::for_target(Target::Gfx12)
+    }
+
+    pub fn for_target(target: Target) -> Result<Self, Error> {
+        let kernel = Kernel::from_spirv(crate::SHIFT_SPV, &Options { target, ..Default::default() })?;
         if kernel.uses_push_constants() {
             return Err(Error::Binding("shift: unexpected push constants".into()));
         }
@@ -207,8 +220,13 @@ impl Shift {
 }
 
 /// RDNA4 as a [`crate::gpu::Arch`]: the four kernels, and PM4 for the
-/// copies and the end-of-frame fence.
+/// copies and the end-of-frame fence. With [`Target::Gfx1036`] it is the
+/// RDNA2 iGPU (`rdna2`): the same packets serve GFX10.3 (ACQUIRE_MEM's
+/// GCR_CNTL, EVENT_WRITE, DMA_DATA and the 7-dword RELEASE_MEM have
+/// GFX12's layout there), and the kernels and their dispatches come from
+/// `atrium-rdna4`'s gfx1036 target.
 pub struct Rdna4Arch {
+    target: Target,
     k: Rdna4,
     c: Compose,
     s: Shift,
@@ -221,7 +239,11 @@ pub struct Rdna4Arch {
 
 impl Rdna4Arch {
     pub fn new() -> Result<Self, Error> {
-        let (k, c, s) = (Rdna4::new()?, Compose::new()?, Shift::new()?);
+        Self::for_target(Target::Gfx12)
+    }
+
+    pub fn for_target(target: Target) -> Result<Self, Error> {
+        let (k, c, s) = (Rdna4::for_target(target)?, Compose::for_target(target)?, Shift::for_target(target)?);
         let (raster_off, end) = k.code_layout();
         let compose_off = end.next_multiple_of(CODE_ALIGN);
         let shift_off = (compose_off + c.code().len() as u64).next_multiple_of(CODE_ALIGN);
@@ -234,7 +256,7 @@ impl Rdna4Arch {
         code_blob.extend(c.code());
         code_blob.resize(offsets[3] as usize, 0);
         code_blob.extend(s.code());
-        Ok(Rdna4Arch { k, c, s, offsets, code_blob, gpusim: false })
+        Ok(Rdna4Arch { target, k, c, s, offsets, code_blob, gpusim: false })
     }
 }
 
@@ -245,7 +267,10 @@ const IT_DMA_DATA: u32 = 0x50;
 
 impl crate::gpu::Arch for Rdna4Arch {
     fn name(&self) -> &'static str {
-        "rdna4"
+        match self.target {
+            Target::Gfx12 => "rdna4",
+            Target::Gfx1036 => "rdna2",
+        }
     }
 
     fn code(&self) -> Vec<u8> {

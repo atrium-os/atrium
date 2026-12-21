@@ -149,6 +149,16 @@ pub type FillDrops = Vec<(u32, Vec<(u32, u8)>)>;
 /// `CAP_ISA` family.
 pub mod gpu_check;
 
+/// BO flags for the renderer's own buffers: VRAM where the device has a
+/// device-local heap, else system memory (the RDNA2 iGPU, whose node has
+/// only a system heap and refuses `BO_VRAM`).
+pub(crate) fn local(vm: &Vm<'_>) -> u32 {
+    match vm.gpu().caps() {
+        Ok(c) if c.vram_bytes == 0 => 0,
+        _ => BO_VRAM,
+    }
+}
+
 fn gpu_arch(vm: &Vm<'_>) -> Result<Box<dyn fresco_compute::gpu::Arch>> {
     use fresco_compute::gpu;
     let name = match std::env::var("FRESCOD_GPU_ARCH") {
@@ -1088,7 +1098,7 @@ impl<'a> WinVm<'a> {
             ENGINE_GFX,
         ));
         let bytes = (w as u64 * h as u64 * 4).next_multiple_of(4096);
-        let surfaces = [vm.alloc(bytes, BO_VRAM)?, vm.alloc(bytes, BO_VRAM)?];
+        let surfaces = [vm.alloc(bytes, local(&vm))?, vm.alloc(bytes, local(&vm))?];
         let code = code_bo(&vm, arch)?;
         // The CPU fills staging; the GPU only reads it.
         let staging = vm.alloc_readonly(1 << 20, 0)?;
@@ -1571,9 +1581,9 @@ impl<'a> GpuCompute<'a> {
                 move_offs.push((size, place(&mut stage, &fresco_compute::bytes_of(&out)), place(&mut stage, &fresco_compute::bytes_of(&back))));
             }
             if scratch_words > 0 {
-                v.scratch = Some(grow(&v.vm, v.scratch.take(), scratch_words as u64 * 4, BO_VRAM)?);
+                v.scratch = Some(grow(&v.vm, v.scratch.take(), scratch_words as u64 * 4, local(&v.vm))?);
             }
-            v.data = Some(grow(&v.vm, v.data.take(), stage.len() as u64, BO_VRAM)?);
+            v.data = Some(grow(&v.vm, v.data.take(), stage.len() as u64, local(&v.vm))?);
             if v.staging.size() < stage.len() as u64 {
                 v.staging = v.vm.alloc_readonly((stage.len() as u64).next_power_of_two(), 0)?;
             }
@@ -1720,7 +1730,7 @@ impl<'a> GpuCompute<'a> {
             let mut stage = Vec::new();
             let [chdr, clayers, clut] = compose.buffers();
             let offs = [place(&mut stage, &chdr), place(&mut stage, &clayers), place(&mut stage, &clut)];
-            self.data = Some(grow(self.vm, self.data.take(), stage.len() as u64, BO_VRAM)?);
+            self.data = Some(grow(self.vm, self.data.take(), stage.len() as u64, local(self.vm))?);
             if self.staging.size() < stage.len() as u64 {
                 self.staging = self.vm.alloc_readonly((stage.len() as u64).next_power_of_two(), 0)?;
             }

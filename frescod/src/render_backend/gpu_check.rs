@@ -1,6 +1,7 @@
 //! `FRESCOD_GPU_CHECK=<prefix>`: the gpu renderer against the compute
 //! renderer, on the device, with no display (GPU driver on silicon, step 1
-//! of the post-gate plan; docs/spec/r9700-bare-metal.md §4.6).
+//! of the post-gate plan; docs/spec/r9700-bare-metal.md §4.6). On a device
+//! without VRAM (the RDNA2 iGPU) every buffer is system memory.
 //!
 //! Each scene is drawn by both renderers the way frescod draws a frame:
 //! every window rastered into its own surface in its own VM (one queue fd
@@ -238,7 +239,7 @@ pub fn run_check(prefix: &str) -> Result<i32> {
     let mut g = GpuCompute::new(&vm, arch, W, H)?;
     eprintln!("frescod-gpu-check: code uploaded in {} ms", t.elapsed().as_millis());
     let mut cpu = Compute::new(W, H)?;
-    let target = vm.alloc((W * H * 4) as u64, BO_VRAM)?;
+    let target = vm.alloc((W * H * 4) as u64, local(&vm))?;
     let sync = gpu.create_syncobj()?;
     let mut seq = 0u64;
     let (mut pass, mut fail) = (0, 0);
