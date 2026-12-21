@@ -2372,3 +2372,9 @@ Not covered: an answer where the server names an item twice *and* the
 caller's slots are bad is refused to the server (its mistake is judged
 first); the order is in the code and in no test.
 
+Review of b2e90e9: C-K4-1 closed. The reviewer went through what the
+transfer can still refuse once the caller's side has passed, and every one
+is the server's or the object's. One of them is pinned by a written case
+at its request: answering with the capability to the boot memory (C-L1) is
+refused to the server, with the caller still held, although the rule looks
+at where the caller's CNode came from.

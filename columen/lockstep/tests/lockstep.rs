@@ -5598,6 +5598,21 @@ fn an_answer_the_caller_cannot_take_is_the_callers_loss() {
         let twice = vec![(at(b, 6), Give::Copy(Rights::READ)); 2];
         assert_eq!(w.apply(&Op::Reply(at(b, 1), twice)), Err("BadArgument"));
         assert_eq!(w.model.held_by(reply), Some(t1));
+        // Also the server's own: the capability to the boot memory
+        // does not leave the boot-made CNode (C-L1). That the caller's
+        // CNode is not that one is where the caller's slot lies, but
+        // offering this capability is the server's act.
+        if error == Error::OccupiedSlot {
+            let any = Op::Call(t1, here(0), vec![], vec![here(5)], Accept::ANY, 5);
+            let (mut w, ..) = wait_world();
+            assert_eq!(w.apply(&any), Ok(true));
+            assert_eq!(w.apply(&recv), Ok(true));
+            let boot = vec![(S::BOOT_UNTYPED_SLOT, Give::Move)];
+            let refused = w.apply(&Op::Reply(at(b, 1), boot));
+            assert_eq!(refused, Err("BadArgument"));
+            assert_eq!(w.model.held_by(reply), Some(t1));
+            assert_eq!(w.model.answer(t1), None);
+        }
         // The caller's.
         let items: Vec<_> = items.iter().map(|(i, g)| (at(b, *i), *g)).collect();
         assert_eq!(w.apply(&Op::Reply(at(b, 1), items)), Ok(false));
