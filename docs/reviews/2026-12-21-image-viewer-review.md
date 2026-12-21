@@ -154,3 +154,44 @@ pictures and Image does not.
 - Licensing: no new third-party crates; audit passes.
 - `opens.rs`: the fallback is pictures-only and covered by a test; other
   picture types (TIFF, HEIC, AVIF, BMP) stay with the Navigator.
+
+## Recheck of the fixes (31f6cd27b, 2026-12-21)
+
+Run: `cargo test` in `atrium-image/` (15 + 7), `atrium-image-decode/` (6 +
+1), `sdk/atrium-assets/` (4), `pergola` lib (281, including the new
+`images_no_node_draws_are_released`); the H2 probe again (now `decode 1:
+8x4`, `decode 2: 8x4`).
+
+| Finding | State |
+|---|---|
+| H1 | Fixed in code. Pictures are decoded for the screen (at most 8 Mpx, 32 MiB), drawn as 1024 px tiles (4 MiB uploads, under `MAX_PAYLOAD`), and Pergola now `slot_clear`s image slots no node draws at frame end, so one picture plus the previous one stays under the 96 MiB budget. Still owed: the frescod run (M3). |
+| H2 | Fixed: the decoder reads with `read_at` from 0, plus a seek in the app; `the_same_descriptor_decodes_twice` fails on the old code. |
+| M1 | Fixed: answers keyed by a never-reused entry id; a dropped entry's answer is ignored. |
+| M2 | Fixed: no copy on `turned(0)`, screen-sized decodes, at most 3 held. |
+| M3 | Open: the VM run; the `opens.rs` default is held off main until it passes. |
+| L1 to L4 | Fixed (200-character cleaned words; refusal keeps the session; stale jobs skipped through the shared near set; natural size from the decoder). |
+| L5 | Accepted as is: the turn is bounded by the 8 Mpx cap. |
+
+New from the recheck:
+
+- **M4. `Picture` version 2 is a lockstep change of a shared system
+  worker.** `atrium-message` refuses any other version (`from_frame`), and
+  `org.atrium.image-decode` is one decoder for every app. Once the new
+  decoder is installed, anything built against the old SDK (Artifex's
+  `atrium-assets` use, third-party bundles made with an earlier SDK) gets
+  `version 2, expected 1` for every picture and icon; a new app against an
+  old decoder fails the other way. Fix: keep answering v1 to a v1
+  request, with the natural size only in a new request/answer pair (say
+  `DecodeSized` → `PictureSized`), or say in the SDK notes that this is a
+  breaking SDK change and rebuild and redeploy every user with the
+  decoder in one push. The first keeps the SDK promise; recommended.
+- **L6. Seams between tiles.** Tiles are placed at fractional points
+  (`fx * pl.w`) and each is sampled on its own, so at most fit scales a
+  faint line or one-pixel gap may show along tile edges. Look for it in
+  the VM screenshot at Fit and at 1.25×; if it shows, snap tile rects to
+  device pixels or overlap by one pixel.
+- **L7. Other apps can still send an image over 16 MiB.** The H1 limit is
+  Pergola's, not Image's: any `Node::Image` above 16 MiB still drops the
+  window's connection. Have Pergola refuse (or tile) such an image with an
+  error instead of sending an upload frescod treats as a protocol
+  violation.

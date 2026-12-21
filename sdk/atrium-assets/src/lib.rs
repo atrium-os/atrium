@@ -42,12 +42,37 @@ pub struct Decode {
     pub max_height: u32,
 }
 
-/// A decoded picture: RGBA8, rows top to bottom, not premultiplied, and
-/// the picture's own size before it was fitted to the box (a viewer's
-/// "actual size"; an SVG's is its declared size).
+/// A decoded picture: RGBA8, rows top to bottom, not premultiplied.
+#[derive(Message, Clone, PartialEq, Eq)]
+#[message(version = 1)]
+pub struct Picture {
+    #[message(min = 1, max = 4096)]
+    pub width: u32,
+    #[message(min = 1, max = 4096)]
+    pub height: u32,
+    #[message(max_len = 67108864)]
+    pub rgba: Vec<u8>,
+}
+
+/// [`Decode`], asking for the picture's own size as well. It is a frame of
+/// version 2, so the one decoder serves both: a version-1 call gets a
+/// [`Picture`], a version-2 call a [`PictureSized`]. A decoder older than
+/// this refuses it, and [`Decoder::decode_sized`] falls back to [`Decode`].
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
+#[message(version = 2)]
+pub struct DecodeSized {
+    #[message(min = 1, max = 4096)]
+    pub max_width: u32,
+    #[message(min = 1, max = 4096)]
+    pub max_height: u32,
+}
+
+/// The answer to [`DecodeSized`]: a [`Picture`] and its own size before it
+/// was fitted to the box (a viewer's "actual size"; an SVG's is its
+/// declared size).
 #[derive(Message, Clone, PartialEq, Eq)]
 #[message(version = 2)]
-pub struct Picture {
+pub struct PictureSized {
     #[message(min = 1, max = 4096)]
     pub width: u32,
     #[message(min = 1, max = 4096)]
@@ -58,6 +83,19 @@ pub struct Picture {
     pub natural_width: u32,
     #[message(min = 1, max = 1048576)]
     pub natural_height: u32,
+}
+
+impl PictureSized {
+    /// The picture, and its own size.
+    pub fn split(self) -> (Picture, (u32, u32)) {
+        (Picture { width: self.width, height: self.height, rgba: self.rgba }, (self.natural_width, self.natural_height))
+    }
+}
+
+impl std::fmt::Debug for PictureSized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PictureSized {}x{} of {}x{} ({} bytes)", self.width, self.height, self.natural_width, self.natural_height, self.rgba.len())
+    }
 }
 
 /// Largest natural side a [`Picture`] reports.
@@ -207,6 +245,32 @@ impl Decoder {
         check(&p, max_width, max_height)?;
         Ok(p)
     }
+
+    /// As [`decode`](Self::decode), with the picture's own size. From a
+    /// decoder older than [`DecodeSized`], which refuses the call, the
+    /// picture comes from [`Decode`] and its size is `None`.
+    pub fn decode_sized(&mut self, file: File, max_width: u32, max_height: u32) -> Result<(Picture, Option<(u32, u32)>), Error> {
+        sized(max_width, max_height)?;
+        let again = file.try_clone().map_err(Error::Open)?;
+        match self.session.call::<DecodeSized, PictureSized>(&DecodeSized { max_width, max_height }, Some(file)) {
+            Ok(a) => {
+                let (p, natural) = a.split();
+                check(&p, max_width, max_height)?;
+                check_natural(natural)?;
+                Ok((p, Some(natural)))
+            }
+            Err(WorkerError::Worker(why)) if is_version_refusal(&why) => {
+                Ok((self.decode(again, max_width, max_height)?, None))
+            }
+            Err(e) => Err(Error::Decoder(e)),
+        }
+    }
+}
+
+/// An older decoder's words for a call of a version it doesn't know
+/// (atrium-worker's "call: " and atrium-message's version error).
+fn is_version_refusal(why: &str) -> bool {
+    why.strip_prefix("call: version ").is_some_and(|r| r.ends_with(", expected 1"))
 }
 
 /// The answer fits the box and its bytes are its pixels.
@@ -220,9 +284,14 @@ pub fn check(p: &Picture, max_width: u32, max_height: u32) -> Result<(), Error> 
     if p.rgba.len() != want {
         return Err(Error::Answer(format!("{} bytes for {}x{}, not {want}", p.rgba.len(), p.width, p.height)));
     }
-    let natural = |n: u32| (1..=MAX_NATURAL_SIDE).contains(&n);
-    if !natural(p.natural_width) || !natural(p.natural_height) {
-        return Err(Error::Answer(format!("natural size {}x{} out of range", p.natural_width, p.natural_height)));
+    Ok(())
+}
+
+/// A natural size is 1..=[`MAX_NATURAL_SIDE`] on each side.
+pub fn check_natural((w, h): (u32, u32)) -> Result<(), Error> {
+    let ok = |n: u32| (1..=MAX_NATURAL_SIDE).contains(&n);
+    if !ok(w) || !ok(h) {
+        return Err(Error::Answer(format!("natural size {w}x{h} out of range")));
     }
     Ok(())
 }
@@ -230,6 +299,32 @@ pub fn check(p: &Picture, max_width: u32, max_height: u32) -> Result<(), Error> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sized_pair_is_its_own_version() {
+        let plain = Decode { max_width: 64, max_height: 48 }.to_frame();
+        let sized = DecodeSized { max_width: 64, max_height: 48 }.to_frame();
+        // The frames differ only in their version, so an older decoder
+        // refuses the new call by name, and a v1 caller is answered as before.
+        assert_eq!(plain[1..], sized[1..]);
+        assert!(Decode::from_frame(&sized, 64).is_err());
+        assert!(DecodeSized::from_frame(&plain, 64).is_err());
+        let a = PictureSized { width: 2, height: 1, rgba: vec![0; 8], natural_width: 200, natural_height: 100 };
+        assert!(Picture::from_frame(&a.to_frame(), 1 << 10).is_err());
+        let (p, n) = a.split();
+        assert_eq!((p.width, p.height, n), (2, 1, (200, 100)));
+        assert!(check_natural((0, 1)).is_err());
+        assert!(check_natural((MAX_NATURAL_SIDE + 1, 1)).is_err());
+        assert!(check_natural((MAX_NATURAL_SIDE, 1)).is_ok());
+    }
+
+    #[test]
+    fn an_older_decoder_refusal_is_known() {
+        let words = format!("call: {}", atrium_message::Error::Version { got: 2, want: 1 });
+        assert!(is_version_refusal(&words));
+        assert!(!is_version_refusal("call: version 3, expected 2"));
+        assert!(!is_version_refusal("not a picture"));
+    }
 
     #[test]
     fn names() {
@@ -243,7 +338,7 @@ mod tests {
 
     #[test]
     fn answers_are_checked() {
-        let p = Picture { width: 2, height: 1, rgba: vec![0; 8], natural_width: 2, natural_height: 1 };
+        let p = Picture { width: 2, height: 1, rgba: vec![0; 8] };
         assert!(check(&p, 2, 2).is_ok());
         assert!(check(&p, 1, 2).is_err());
         assert!(check(&Picture { rgba: vec![0; 7], ..p.clone() }, 2, 2).is_err());
@@ -265,11 +360,11 @@ mod w20_tests {
 
     #[test]
     fn zero_dimensions_and_overflow_are_rejected() {
-        assert!(check(&Picture { width: 2, height: 1, rgba: vec![0; 8], natural_width: 2, natural_height: 1 }, 2, 2).is_ok());
-        assert!(check(&Picture { width: 0, height: 0, rgba: vec![], natural_width: 1, natural_height: 1 }, 2, 2).is_err());
-        assert!(check(&Picture { width: 1, height: 0, rgba: vec![], natural_width: 1, natural_height: 1 }, 2, 2).is_err());
-        assert!(check(&Picture { width: 1, height: 1, rgba: vec![0; 4], natural_width: 1, natural_height: 1 }, 0, 2).is_err());
-        assert!(check(&Picture { width: 1, height: 1, rgba: vec![0; 4], natural_width: 1, natural_height: 1 }, MAX_SIDE + 1, 2).is_err());
+        assert!(check(&Picture { width: 2, height: 1, rgba: vec![0; 8] }, 2, 2).is_ok());
+        assert!(check(&Picture { width: 0, height: 0, rgba: vec![] }, 2, 2).is_err());
+        assert!(check(&Picture { width: 1, height: 0, rgba: vec![] }, 2, 2).is_err());
+        assert!(check(&Picture { width: 1, height: 1, rgba: vec![0; 4] }, 0, 2).is_err());
+        assert!(check(&Picture { width: 1, height: 1, rgba: vec![0; 4] }, MAX_SIDE + 1, 2).is_err());
         assert_eq!(checked_rgba_len(MAX_SIDE, MAX_SIDE), Some(67_108_864));
         assert_eq!(checked_rgba_len(MAX_SIDE + 1, 1), None);
     }

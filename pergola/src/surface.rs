@@ -567,7 +567,20 @@ fn background_id(id: NodeId) -> u32 {
     id.0 | crate::node::DERIVED_BIT
 }
 
+/// Whether `rgba` fits one upload to frescod (Aqueduct's `MAX_PAYLOAD`).
+fn uploadable(rgba: &[u8]) -> bool {
+    rgba.len() as u64 <= aqueduct::envelope::MAX_PAYLOAD as u64
+}
+
 impl FrescoSurface {
+    /// An image too large for one upload draws nothing, and says so: frescod
+    /// would end the connection for it (an app tiles a picture that big).
+    fn refuse_image(&mut self, node: u32, w: u32, h: u32) -> io::Result<()> {
+        self.image_users.remove(&node);
+        eprintln!("pergola: a {w}x{h} image is over the {} MiB upload limit and is not drawn; tile it", aqueduct::envelope::MAX_PAYLOAD >> 20);
+        self.conn.scene_node_clear(node)
+    }
+
     /// A surface drawing into `window_id` at the scale frescod opened it
     /// at (its create reply); `Window` follows later changes.
     pub fn new(conn: fresco_client::Connection, window_id: u32) -> Self {
@@ -1000,6 +1013,9 @@ impl Surface for FrescoSurface {
                 // scale (resolution-independence.md §6.4).
                 let d = image.pick_for(rect.size, k).data();
                 let slot = IMAGE_SLOT_BIT | d.id;
+                if !uploadable(&d.rgba) {
+                    return self.refuse_image(id.0, d.width, d.height);
+                }
                 self.image_users.insert(id.0, d.id);
                 if self.images.insert(d.id) {
                     let hash = self.conn.upload_blob(&d.rgba)?;
@@ -1013,6 +1029,9 @@ impl Surface for FrescoSurface {
                 let sy = transform[2].hypot(transform[3]);
                 let d = image.pick_for(crate::geom::Size::new(*w * sx, *h * sy), k).data();
                 let slot = IMAGE_SLOT_BIT | d.id;
+                if !uploadable(&d.rgba) {
+                    return self.refuse_image(id.0, d.width, d.height);
+                }
                 self.image_users.insert(id.0, d.id);
                 let [a, b, c, dd, e, f] = *transform;
                 let params = fresco_protocol::TextureXfParams {
@@ -1527,6 +1546,52 @@ mod tests {
 
     /// A picture no node draws any more gives its texture slot back at the
     /// end of the frame; one another node still draws keeps it.
+    #[test]
+    fn an_image_over_one_upload_is_not_sent() {
+        use std::os::unix::net::UnixStream;
+        use fresco_protocol::control;
+        use super::{commit, FrescoSurface};
+        use crate::geom::Rect;
+        use crate::node::{diff, Image, Node, NodeTree};
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let conn = fresco_client::Connection::wrap(a).unwrap();
+        let mut s = FrescoSurface::new(conn, 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let peer_thread = std::thread::spawn(move || {
+            let mut peer = aqueduct::Connection::wrap(b).unwrap();
+            for _ in 0..2 {
+                let mut sets = 0usize;
+                loop {
+                    let m = peer.recv_message().unwrap();
+                    match m.op {
+                        control::OP_SCENE_FRAME_END => break,
+                        control::OP_SLOT_SET => sets += 1,
+                        _ => {}
+                    }
+                }
+                tx.send(sets).unwrap();
+            }
+        });
+        // 2049 x 2048 RGBA is just over 16 MiB.
+        let big = Image::new(2049, 2048, vec![7; 2049 * 2048 * 4]);
+        let small = Image::new(2, 2, vec![1; 16]);
+        let mut t = NodeTree::new();
+        for (k, img) in [(1u64, &big), (2, &small)] {
+            t.key_next(k);
+            t.insert(None, Node::Image { rect: Rect::new(0.0, 0.0, 10.0, 10.0), image: img.clone() });
+        }
+        commit(&mut s, &diff(&NodeTree::new(), &t)).unwrap();
+        assert_eq!(rx.recv().unwrap(), 1, "only the small picture is uploaded");
+        // The connection is still good for the next frame.
+        let mut t2 = NodeTree::new();
+        t2.key_next(3);
+        t2.insert(None, Node::Image { rect: Rect::new(0.0, 0.0, 10.0, 10.0), image: Image::new(1, 1, vec![9; 4]) });
+        commit(&mut s, &diff(&t, &t2)).unwrap();
+        assert_eq!(rx.recv().unwrap(), 1);
+        peer_thread.join().unwrap();
+    }
+
     #[test]
     fn images_no_node_draws_are_released() {
         use std::os::unix::net::UnixStream;

@@ -67,9 +67,11 @@ fn decode_one(session: &mut Option<atrium_assets::Decoder>, file: File, w: u32, 
         *session = Some(atrium_assets::Decoder::new().map_err(|e| format!("no decoder: {e:?}"))?);
     }
     let d = session.as_mut().ok_or("no decoder")?;
-    match d.decode(file, w.clamp(1, DECODE_SIDE), h.clamp(1, DECODE_SIDE)) {
-        Ok(p) => {
-            let natural = (p.natural_width, p.natural_height);
+    match d.decode_sized(file, w.clamp(1, DECODE_SIDE), h.clamp(1, DECODE_SIDE)) {
+        Ok((p, natural)) => {
+            // A decoder older than DecodeSized gives no natural size: the
+            // decoded size stands in, so Actual Size is the fitted picture.
+            let natural = natural.unwrap_or((p.width, p.height));
             let pixels = Pixels::new(p.width, p.height, p.rgba).ok_or("the decoder's answer doesn't add up")?;
             Ok(Answer { pixels, natural })
         }

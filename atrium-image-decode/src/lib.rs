@@ -3,7 +3,10 @@
 //! `org.atrium.image-decode`: portcullisd starts it for an app whose
 //! manifest names `decoders = ["image"]` (`SystemWorker`), in a one-shot
 //! jail with no capability, as `_imagedec`. It enters capability mode, then
-//! answers [`Decode`] calls on its standard input: the picture is the file
+//! answers calls on its standard input, [`Decode`] (version 1, answered
+//! with a [`Picture`]) and [`DecodeSized`] (version 2, answered with a
+//! [`PictureSized`]): one decoder serves apps built with either SDK, since
+//! every app's pictures come from it. the picture is the file
 //! that came with the call, read up to navigator-image's encoded ceiling,
 //! decoded by its memory-safe decoders into the box asked for, and sent
 //! back as RGBA. The app never parses the bytes; this jail holds nothing
@@ -11,7 +14,8 @@
 
 use std::fs::File;
 
-use atrium_assets::{Decode, Picture};
+use atrium_assets::{Decode, DecodeSized, Picture, PictureSized};
+use atrium_message::{Bounds, Message, Reader, Registry, Ty, Wire};
 use navigator_image::image::{decode_unaddressed, Ceilings, MAX_ENCODED_IMAGE_BYTES};
 
 /// The largest natural frame held while one picture decodes: the jail's
@@ -23,10 +27,83 @@ pub const FRAME: usize = 96 << 20;
 /// The file is read from its start with `pread`, whatever its offset: a
 /// caller that sends the same descriptor (or a dup of it) again gets the
 /// picture again, not the empty rest of it.
-pub fn decode(req: Decode, file: Option<File>) -> Result<Picture, String> {
+pub fn decode(req: Call, file: Option<File>) -> Result<Reply, String> {
     let file = file.ok_or("no picture came with the call")?;
     let bytes = read_from_start(&file, MAX_ENCODED_IMAGE_BYTES + 1).map_err(|e| format!("reading the picture: {e}"))?;
-    decode_bytes(&bytes, req.max_width, req.max_height)
+    match req {
+        Call::Plain(d) => decode_bytes(&bytes, d.max_width, d.max_height).map(|p| Reply::Plain(p.split().0)),
+        Call::Sized(d) => decode_bytes(&bytes, d.max_width, d.max_height).map(Reply::Sized),
+    }
+}
+
+/// A call, told apart by its frame's version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    Plain(Decode),
+    Sized(DecodeSized),
+}
+
+/// The answer, in the version the call was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    Plain(Picture),
+    Sized(PictureSized),
+}
+
+// A call is read only as a frame (its version says which), and a reply is
+// only written as one; the bare `Wire` forms are the newest version's.
+impl Wire for Call {
+    fn put(&self, w: &mut Vec<u8>) {
+        match self { Call::Plain(d) => d.put(w), Call::Sized(d) => d.put(w) }
+    }
+    fn get(r: &mut Reader<'_>, b: &Bounds) -> Result<Self, atrium_message::Error> {
+        DecodeSized::get(r, b).map(Call::Sized)
+    }
+    fn ty(reg: &mut Registry, b: &Bounds) -> Ty { DecodeSized::ty(reg, b) }
+}
+
+impl Message for Call {
+    const NAME: &'static str = "ImageDecodeCall";
+    const VERSION: u32 = DecodeSized::VERSION;
+
+    fn to_frame(&self) -> Vec<u8> {
+        match self { Call::Plain(d) => d.to_frame(), Call::Sized(d) => d.to_frame() }
+    }
+    fn from_frame(b: &[u8], max: usize) -> Result<Self, atrium_message::Error> {
+        let v = Reader::new(b).varint(32)?;
+        if v == Decode::VERSION as u64 {
+            Decode::from_frame(b, max).map(Call::Plain)
+        } else {
+            DecodeSized::from_frame(b, max).map(Call::Sized)
+        }
+    }
+}
+
+impl Wire for Reply {
+    fn put(&self, w: &mut Vec<u8>) {
+        match self { Reply::Plain(p) => p.put(w), Reply::Sized(p) => p.put(w) }
+    }
+    fn get(r: &mut Reader<'_>, b: &Bounds) -> Result<Self, atrium_message::Error> {
+        PictureSized::get(r, b).map(Reply::Sized)
+    }
+    fn ty(reg: &mut Registry, b: &Bounds) -> Ty { PictureSized::ty(reg, b) }
+}
+
+impl Message for Reply {
+    const NAME: &'static str = "ImageDecodeReply";
+    const VERSION: u32 = PictureSized::VERSION;
+
+    fn to_frame(&self) -> Vec<u8> {
+        match self { Reply::Plain(p) => p.to_frame(), Reply::Sized(p) => p.to_frame() }
+    }
+    fn from_frame(b: &[u8], max: usize) -> Result<Self, atrium_message::Error> {
+        let v = Reader::new(b).varint(32)?;
+        if v == Picture::VERSION as u64 {
+            Picture::from_frame(b, max).map(Reply::Plain)
+        } else {
+            PictureSized::from_frame(b, max).map(Reply::Sized)
+        }
+    }
 }
 
 /// Up to `cap` bytes of `file` from offset 0, leaving its offset alone.
@@ -48,7 +125,7 @@ pub fn read_from_start(file: &File, cap: usize) -> std::io::Result<Vec<u8>> {
 }
 
 /// `bytes` fitted into `max_w` × `max_h`.
-pub fn decode_bytes(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Picture, String> {
+pub fn decode_bytes(bytes: &[u8], max_w: u32, max_h: u32) -> Result<PictureSized, String> {
     let (max_w, max_h) = (max_w.clamp(1, atrium_assets::MAX_SIDE), max_h.clamp(1, atrium_assets::MAX_SIDE));
     // The answer is checked against the box below; the budget is the
     // largest answer there is, since a decoder may reduce in steps through
@@ -77,7 +154,7 @@ pub fn decode_bytes(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Picture, Str
         return Err("decoded to nothing".into());
     }
     let (natural_width, natural_height) = natural.unwrap_or((px.width, px.height));
-    Ok(Picture { width: px.width, height: px.height, rgba: px.rgba, natural_width, natural_height })
+    Ok(PictureSized { width: px.width, height: px.height, rgba: px.rgba, natural_width, natural_height })
 }
 
 /// The top-left `w × h` of RGBA pixels `stride_w` wide.
@@ -158,7 +235,7 @@ mod tests {
         assert_eq!(&p.rgba[i..i + 4], &[0xc0, 0x60, 0x30, 0xff]);
         // A corner is outside it: clear.
         assert_eq!(p.rgba[3], 0);
-        atrium_assets::check(&p, 48, 48).unwrap();
+        atrium_assets::check(&p.split().0, 48, 48).unwrap();
     }
 
     #[test]
@@ -168,7 +245,7 @@ mod tests {
         // Script and outside references are not in the strict profile.
         let bad = br#"<svg xmlns="http://www.w3.org/2000/svg"><script>x()</script></svg>"#;
         assert!(decode_bytes(bad, 16, 16).is_err());
-        assert!(decode(Decode { max_width: 4, max_height: 4 }, None).is_err());
+        assert!(decode(Call::Plain(Decode { max_width: 4, max_height: 4 }), None).is_err());
     }
 
     #[test]
@@ -219,15 +296,35 @@ mod tests {
         let path = std::env::temp_dir().join(format!("image-decode-twice-{}.svg", std::process::id()));
         std::fs::File::create(&path).unwrap().write_all(SVG).unwrap();
         let f = std::fs::File::open(&path).unwrap();
-        let req = || Decode { max_width: 8, max_height: 8 };
+        let req = || Call::Sized(DecodeSized { max_width: 8, max_height: 8 });
         let a = decode(req(), Some(f.try_clone().unwrap())).unwrap();
         // A dup shares the offset; at the end, it still reads from the start.
         let mut g = f.try_clone().unwrap();
         g.seek(SeekFrom::End(0)).unwrap();
         let b = decode(req(), Some(g)).unwrap();
         assert_eq!(a, b);
+        let Reply::Sized(b) = b else { panic!("a sized call answered plain") };
         assert_eq!((b.natural_width, b.natural_height), (24, 24));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn each_call_is_answered_in_its_own_version() {
+        let max = 1 << 10;
+        let plain = Call::from_frame(&Decode { max_width: 8, max_height: 8 }.to_frame(), max).unwrap();
+        assert_eq!(plain, Call::Plain(Decode { max_width: 8, max_height: 8 }));
+        let sized = Call::from_frame(&DecodeSized { max_width: 8, max_height: 8 }.to_frame(), max).unwrap();
+        assert_eq!(sized, Call::Sized(DecodeSized { max_width: 8, max_height: 8 }));
+        assert!(Call::from_frame(&[3, 8, 8], max).is_err());
+        assert!(Call::from_frame(&[], max).is_err());
+
+        // An app built before DecodeSized reads its answer as a Picture v1.
+        let p = decode_bytes(SVG, 8, 8).unwrap();
+        let old = Reply::Plain(p.clone().split().0).to_frame();
+        assert_eq!(Picture::from_frame(&old, 1 << 20).unwrap(), p.clone().split().0);
+        let new = Reply::Sized(p.clone()).to_frame();
+        assert_eq!(PictureSized::from_frame(&new, 1 << 20).unwrap(), p);
+        assert!(Picture::from_frame(&new, 1 << 20).is_err());
     }
 
     #[test]

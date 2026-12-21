@@ -8,6 +8,7 @@ description = "The system's image decoder (app-composition.md C6, dev-tools.md Â
 
 [dependencies]
 atrium-assets = { path = "../sdk/atrium-assets" }
+atrium-message = { path = "../sdk/atrium-message" }
 atrium-worker = { path = "../sdk/atrium-worker" }
 navigator-image = { path = "../navigator-image" }
 # The strict SVG profile, for an SVG's own size before it is drawn.

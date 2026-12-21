@@ -494,7 +494,14 @@ impl Connection {
     /// Upload `bytes` to the peer. Returns the SHA-256 hash.
     /// Synchronous: blocks until the peer has acknowledged
     /// (UPLOAD_ACK).
+    ///
+    /// A blob over [`MAX_PAYLOAD`] is refused here with `InvalidInput`,
+    /// before anything is sent: the peer would end the connection for it.
     pub fn upload_blob(&mut self, bytes: &[u8]) -> io::Result<Hash> {
+        if bytes.len() as u64 > MAX_PAYLOAD as u64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                format!("blob of {} bytes > MAX_PAYLOAD {}", bytes.len(), MAX_PAYLOAD)));
+        }
         let h = cas::hash(bytes);
         self.cache_insert(h, bytes.to_vec());
 
@@ -705,6 +712,25 @@ mod tests {
         let mut cb = server.join().unwrap();
         let got = cb.cache_get(&h).unwrap();
         assert_eq!(got, big_clone);
+    }
+
+    /// A blob the peer would end the connection for is refused before
+    /// anything is sent, and the connection still works.
+    #[test]
+    fn a_blob_over_max_payload_is_refused_unsent() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut ca = Connection::wrap(a).unwrap();
+        let mut cb = Connection::wrap(b).unwrap();
+        let over = vec![0u8; MAX_PAYLOAD as usize + 1];
+        let e = ca.upload_blob(&over).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        let server = thread::spawn(move || {
+            let _ = cb.recv_message_or_timeout(Duration::from_secs(2));
+            cb
+        });
+        let h = ca.upload_blob(b"still here").unwrap();
+        let mut cb = server.join().unwrap();
+        assert_eq!(cb.cache_get(&h).as_deref(), Some(&b"still here"[..]));
     }
 
     /// The multiplexing receive path: bytes arrive in pieces, fills never

@@ -33,6 +33,7 @@ name = "atrium-image-decode"
 version = "0.1.0"
 dependencies = [
  "atrium-assets",
+ "atrium-message",
  "atrium-worker",
  "navigator-image",
  "navigator-svg",

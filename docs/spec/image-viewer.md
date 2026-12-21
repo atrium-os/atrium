@@ -28,7 +28,7 @@ Related: [opening-files.md](opening-files.md) (D5, the hand-over),
 
 | Concern | Answer |
 |---|---|
-| Parsing untrusted bytes | Never in the app. Each descriptor goes to `org.atrium.image-decode` (`decoders = ["image"]`): a one-shot jail with no capability, as `_imagedec`, in capability mode. Only RGBA and the picture's own size come back, checked twice: by `atrium_assets::check` (fits the box, length = w × h × 4, natural size in range) and again by `atrium_image::Pixels::new`. The decoder's words, shown when it refuses a picture, are cut to 200 characters with control characters removed, and follow "The decoder says:". |
+| Parsing untrusted bytes | Never in the app. Each descriptor goes to `org.atrium.image-decode` (`decoders = ["image"]`): a one-shot jail with no capability, as `_imagedec`, in capability mode. Only RGBA and the picture's own size come back, checked twice: by `atrium_assets::check` (fits the box, length = w × h × 4, natural size in range by `check_natural`) and again by `atrium_image::Pixels::new`. The decoder's words, shown when it refuses a picture, are cut to 200 characters with control characters removed, and follow "The decoder says:". |
 | Files | Only the descriptors portcullisd hands over on the document channel (`[[opens]]`, `mode = "view"`, read-only, Capsicum-narrowed). No path, no folder, so there is no "next file in the folder"; the list is what the person opened. |
 | Network | `network = "none"`. |
 | Memory and frescod's limits | Decoded for the screen, not the file: the box is what the picture covers on screen at the zoom in effect, in device pixels, never more than it has, and never more than 8 Mpx (32 MiB). Fitted, a 12 MP photo on a 1024 × 654 window is decoded at 872 × 654. Zooming in asks for a sharper decode; zooming out keeps the sharper one. Drawn in tiles of at most 1024 × 1024 (4 MiB), under Aqueduct's 16 MiB upload limit. Pergola now releases the texture slot of any image no node draws at the end of the frame, so the window stays inside frescod's 96 MiB texture budget picture after picture. At most 3 decoded pictures (the shown one and its neighbours), 64 on the list. Manifest limit 512 MiB. |
@@ -79,7 +79,17 @@ still embeds the Navigator's `doc-viewer`; that is unchanged.
   again).
 - `atrium-image-decode`: the same descriptor decodes twice (it reads with
   `pread` from offset 0), every box is kept to for odd shapes and tiny
-  boxes, and the natural size is reported.
+  boxes, and the natural size is reported. One decoder answers both
+  versions (`each_call_is_answered_in_its_own_version`, and `tests/local.rs`
+  makes both calls on one session).
+- Mixed versions, run by hand with the old decoder and SDK built from
+  `main`: an old SDK's test passes against the new decoder; the new app
+  against the old decoder falls back to `Decode` and shows the decoded size;
+  the negative control, the old SDK against 31f6cd27b's `Picture` v2
+  decoder, fails as the review said.
+- Aqueduct: `a_blob_over_max_payload_is_refused_unsent`. Pergola:
+  `an_image_over_one_upload_is_not_sent` (the frame and the next one go
+  through).
 - Pergola: `images_no_node_draws_are_released` (slot cleared when its last
   node moves on; kept while another node draws it).
 - `atrium-image --info` against the real decoder as a local child
@@ -93,8 +103,8 @@ still embeds the Navigator's `doc-viewer`; that is unchanged.
 
 - Not run on frescod yet (frescod doesn't build on Linux). The VM gate
   (review M3): cross-build for `aarch64-unknown-freebsd`, install Image and
-  the new decoder (`Picture` is now message version 2, so the decoder and
-  every app that calls it go together: Artifex rebuilds from the same SDK),
+  the new decoder (old and new apps both work with it: `Decode`/`Picture`
+  stay version 1, `DecodeSized`/`PictureSized` are version 2),
   open a 12 MP JPEG and six more pictures from Files, zoom to actual size,
   go back to the first, screenshot each step, and check frescod's log for
   budget refusals. The defaults change ships to `main` only with this run.
@@ -136,5 +146,8 @@ recorder, Fonts and characters, Disks, Weather, Maps).
 | L1 decoder words unbounded | Cut to 200 characters, control characters removed, labelled |
 | L2 every refusal restarted the decoder | A `Worker` refusal keeps the session |
 | L3 stale jobs | Skipped by the decoder thread when no longer near |
-| L4 "reduced" was a guess | The decoder reports the natural size (`Picture` v2) |
+| L4 "reduced" was a guess | The decoder reports the natural size (`DecodeSized` → `PictureSized`) |
 | L5 turning on the window thread | Bounded by 8 Mpx now; moving it is in §7 |
+| M4 (recheck) `Picture` v2 broke every app on the shared decoder | `Decode`/`Picture` stay v1; the natural size is a new pair, `DecodeSized`/`PictureSized` (frame version 2). The decoder tells the calls apart by the frame's version and answers in kind; `Decoder::decode_sized` falls back to `Decode` on an older decoder's refusal |
+| L6 (recheck) tile seams at fractional scales | To look for in the VM screenshots (§6); snap tile rects to device pixels if one shows |
+| L7 (recheck) any app's image over 16 MiB dropped its connection | Aqueduct's `upload_blob` refuses a blob over `MAX_PAYLOAD` before sending; Pergola draws nothing for such an image and logs it |
