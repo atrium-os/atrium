@@ -5288,3 +5288,260 @@ fn set_root_ends_a_wait_before_it_has_budget_for_the_old_root() {
     let recv = Op::Recv(t1, here(0), here(1), vec![], Accept::ANY, 5);
     assert_eq!(w.apply(&recv), Ok(true));
 }
+
+/// What one waiting thread named is changed between its wait and the
+/// meeting, one change at a time: its endpoint capability, its Reply
+/// capability, what it offers, the slot it receives into, the CNode
+/// capability its addresses pass through, its root. Each change is a
+/// deletion, a move, an exchange for a weaker or another capability,
+/// or a revoke. Then it is met. The random run seldom gets a change
+/// in between (three planted faults there got past it), so every pair
+/// is written out here; the kernel and the model must give the same
+/// answers and hold the same state after each call, and the cases
+/// must end in more than a few different ways.
+#[test]
+fn each_name_of_a_wait_is_followed_again_after_each_change() {
+    use std::collections::BTreeMap;
+    let at = |cnode, index| SlotRef { cnode, index };
+    // Changes to the slots of the CNode the names pass through (c),
+    // by index there, and to the way to it (the root CNode's slot 3,
+    // the thread's root).
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        Nothing,
+        Delete(u16),
+        MoveAway(u16),
+        Weaker(u16, Rights),
+        Badged,
+        OtherEndpoint,
+        OtherReply,
+        OtherItem,
+        Fill,
+        RevokeEndpoint,
+        CutWay,
+        NarrowWay(Rights),
+        RevokeWay,
+        NewRoot,
+        Stop,
+    }
+    const VIA: u16 = 3;
+    const BY: u16 = 4;
+    const ITEM: u16 = 0;
+    const INTO: u16 = 5;
+    let mut changes = vec![Change::Nothing];
+    for slot in [VIA, BY, ITEM, INTO] {
+        changes.push(Change::Delete(slot));
+        changes.push(Change::MoveAway(slot));
+    }
+    for rights in [Rights::READ, Rights::WRITE, Rights::NONE] {
+        changes.push(Change::Weaker(VIA, rights));
+        changes.push(Change::Weaker(ITEM, rights));
+        changes.push(Change::NarrowWay(rights));
+    }
+    changes.extend([
+        Change::NarrowWay(Rights::READ.union(Rights::WRITE)),
+        Change::Badged,
+        Change::OtherEndpoint,
+        Change::OtherReply,
+        Change::OtherItem,
+        Change::Fill,
+        Change::RevokeEndpoint,
+        Change::CutWay,
+        Change::RevokeWay,
+        Change::NewRoot,
+        Change::Stop,
+    ]);
+    let mut ends: BTreeMap<String, usize> = BTreeMap::new();
+    let mut badge_seen = false;
+    for receiver_waits in [true, false] {
+        for give in [Give::Move, Give::Copy(Rights::READ)] {
+            for change in &changes {
+                for late in [false, true] {
+                    // A change after the meeting matters only to a
+                    // caller's answer.
+                    if late && receiver_waits {
+                        continue;
+                    }
+                    let (mut w, a, b, c) = wait_world();
+                    let (t1, t2) = (object(&w, at(a, 0)), object(&w, at(a, 1)));
+                    // Room in c: its thread and SchedContext go.
+                    for op in [
+                        Op::Delete(at(c, 3), 50),
+                        Op::Delete(at(c, 4), 50),
+                        Op::Copy(at(b, 0), at(c, VIA), Rights::ALL),
+                        Op::Move(at(b, 4), at(c, BY)),
+                        Op::Copy(at(c, ITEM), at(b, 6), Rights::ALL),
+                    ] {
+                        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+                    }
+                    let offered = vec![(through(3, ITEM), give)];
+                    let wait = if receiver_waits {
+                        Op::Recv(
+                            t1,
+                            through(3, VIA),
+                            through(3, BY),
+                            vec![through(3, INTO)],
+                            Accept::ANY,
+                            5,
+                        )
+                    } else {
+                        Op::Call(
+                            t1,
+                            through(3, VIA),
+                            offered,
+                            vec![through(3, INTO)],
+                            Accept::ANY,
+                            5,
+                        )
+                    };
+                    let meet = if receiver_waits {
+                        let items = vec![(here(6), Give::Copy(Rights::ALL))];
+                        Op::Call(t2, here(0), items, vec![], Accept::ANY, 5)
+                    } else {
+                        Op::Recv(t2, here(0), here(1), vec![here(5)], Accept::ANY, 5)
+                    };
+                    assert_eq!(w.apply(&wait), Ok(true), "{wait:?}");
+                    let mut ops = Vec::new();
+                    match *change {
+                        Change::Nothing => {}
+                        Change::Delete(i) => ops.push(Op::Delete(at(c, i), 50)),
+                        Change::MoveAway(i) => ops.push(Op::Move(at(c, i), at(c, 6))),
+                        Change::Weaker(i, rights) => {
+                            let from = if i == VIA { at(b, 0) } else { at(b, 6) };
+                            ops.push(Op::Delete(at(c, i), 50));
+                            ops.push(Op::Copy(from, at(c, i), rights));
+                        }
+                        Change::Badged => {
+                            ops.push(Op::Delete(at(c, VIA), 50));
+                            ops.push(Op::Mint(at(b, 0), at(c, VIA), Rights::ALL, 7));
+                        }
+                        Change::OtherEndpoint => {
+                            ops.push(Op::Delete(at(c, VIA), 50));
+                            ops.push(Op::Retype {
+                                untyped: at(c, 2),
+                                kind: Kind::Endpoint,
+                                bits: 0,
+                                dsts: vec![at(c, VIA)],
+                            });
+                        }
+                        Change::OtherReply => {
+                            ops.push(Op::Delete(at(c, BY), 50));
+                            ops.push(Op::Move(at(b, 2), at(c, BY)));
+                        }
+                        Change::OtherItem => {
+                            ops.push(Op::Delete(at(c, ITEM), 50));
+                            ops.push(Op::Copy(at(c, 1), at(c, ITEM), Rights::READ));
+                        }
+                        Change::Fill => ops.push(Op::Copy(at(b, 6), at(c, INTO), Rights::READ)),
+                        Change::RevokeEndpoint => ops.push(Op::Revoke(at(b, 0), 50)),
+                        Change::CutWay => ops.push(Op::Delete(at(b, 3), 50)),
+                        Change::NarrowWay(rights) => {
+                            ops.push(Op::Delete(at(b, 3), 50));
+                            ops.push(Op::Copy(at(a, 6), at(b, 3), rights));
+                        }
+                        Change::RevokeWay => ops.push(Op::Revoke(at(a, 6), 50)),
+                        Change::NewRoot => ops.push(Op::SetRoot(at(a, 0), at(a, 6), 50)),
+                        Change::Stop => {
+                            ops.push(Op::Suspend(at(a, 0)));
+                            ops.push(Op::Resume(at(a, 0)));
+                        }
+                    }
+                    if !late {
+                        for op in &ops {
+                            // Some changes are refused as they are
+                            // (a slot already empty, a move of what
+                            // is not there); both say so alike.
+                            let _ = w.apply(op);
+                        }
+                    }
+                    let met = w.apply(&meet);
+                    if late {
+                        for op in &ops {
+                            let _ = w.apply(op);
+                        }
+                    }
+                    // A caller that was heard gets its answer, with a
+                    // capability for the slot it named.
+                    let mut answered = None;
+                    if !receiver_waits && w.model.held_by(object(&w, at(b, 1))) == Some(t1) {
+                        let items = vec![(at(b, 6), Give::Copy(Rights::READ))];
+                        answered = Some(w.apply(&Op::Reply(at(b, 1), items)));
+                    }
+                    if matches!(change, Change::Badged) && !receiver_waits && !late {
+                        assert_eq!(met, Ok(true));
+                        assert_eq!(w.model.answer(t2), Some(Ok(7)), "the badge there now");
+                        badge_seen = true;
+                    }
+                    let end = format!(
+                        "{} {:?} / {:?} / {:?} / {:?}",
+                        if receiver_waits { "recv" } else { "call" },
+                        w.model.answer(t1),
+                        w.model.wait_of(t1).is_some(),
+                        met,
+                        answered,
+                    );
+                    *ends.entry(end).or_default() += 1;
+                }
+            }
+        }
+    }
+    assert!(badge_seen);
+    for (end, n) in &ends {
+        println!("{n:4} {end}");
+    }
+    let has = |part: &str| ends.keys().any(|k| k.contains(part));
+    for part in [
+        "NoRights",
+        "BadArgument",
+        "EmptySlot",
+        "OccupiedSlot",
+        "Cancelled",
+        "PeerGone",
+        "recv Some(Ok(",
+        "call Some(Ok(",
+    ] {
+        assert!(has(part), "no case ended with {part}");
+    }
+    assert!(ends.len() >= 12, "only {} different ends", ends.len());
+}
+
+/// Receivers that can no longer be served are sent away one for each
+/// unit of the caller's budget, and a call out of budget has shortened
+/// the queue by what it paid for and is to be made again (C44-3,
+/// C49-1).
+#[test]
+fn a_call_sends_away_one_broken_receiver_for_each_unit_of_budget() {
+    let (mut w, a, b, c) = wait_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let (t1, t2, t3) = (
+        object(&w, at(a, 0)),
+        object(&w, at(a, 1)),
+        object(&w, at(c, 3)),
+    );
+    let endpoint = object(&w, at(b, 0));
+    for (thread, slot, reply) in [(t1, 5, 1), (t3, 6, 2)] {
+        let copy = Op::Copy(at(b, 0), at(b, slot), Rights::ALL);
+        assert_eq!(w.apply(&copy), Ok(true));
+        let recv = Op::Recv(thread, here(slot), here(reply), vec![], Accept::ANY, 5);
+        assert_eq!(w.apply(&recv), Ok(true));
+        assert_eq!(w.apply(&Op::Delete(at(b, slot), 5)), Ok(true));
+    }
+    assert_eq!(w.model.waiters(endpoint), 2);
+    let call = |budget| Op::Call(t2, here(0), vec![], vec![], Accept::ANY, budget);
+    // Nothing paid, nothing done.
+    assert_eq!(w.apply(&call(0)), Ok(false));
+    assert_eq!(w.model.waiters(endpoint), 2);
+    assert_eq!(w.model.answer(t1), None);
+    // One unit: the receiver that waited longest goes, and the call
+    // is to be made again.
+    assert_eq!(w.apply(&call(1)), Ok(false));
+    assert_eq!(w.model.waiters(endpoint), 1);
+    assert_eq!(w.model.answer(t1), Some(Err(Error::EmptySlot)));
+    assert_eq!(w.model.answer(t3), None);
+    assert!(w.model.wait_of(t2).is_none());
+    // The next unit sends the other away; with more the caller waits.
+    assert_eq!(w.apply(&call(2)), Ok(true));
+    assert_eq!(w.model.answer(t3), Some(Err(Error::EmptySlot)));
+    assert_eq!(w.model.waiters(endpoint), 1);
+    assert!(matches!(w.model.wait_of(t2), Some(Wait::Calling { .. })));
+}

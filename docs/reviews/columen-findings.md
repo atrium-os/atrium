@@ -2317,3 +2317,37 @@ priorities and the words of a message are not in K4.
 **Left open.** `Accept`, `Give` and `Kinds` live in the core crate and
 probably belong in the ABI crate with the message header. The size of an
 endpoint (320 bytes with its header) is to be weighed at M1.
+
+Review of K4 (7fc3aa0): no High; the reviewer walked the second pass of a
+transfer, the sums per object, and every path that ends a wait, and found
+nothing. Taken, in the next commit:
+
+- **What changes between a wait and its meeting** is what a random run
+  seldom makes, and where three faults had got through. A directed test
+  now writes out every pair: one waiting thread (a receiver, or a caller
+  that gives away or copies), and one of 29 changes to what it named (its
+  endpoint capability, its Reply capability, the capability offered, the
+  slot received into, the CNode capability its addresses pass through, its
+  root: deleted, moved, exchanged for a weaker or another one, revoked),
+  made before the meeting or, for a caller, between the meeting and the
+  answer. 174 cases, the kernel and the model compared after every call;
+  they end in 15 different ways and the test fails if the main ones are
+  missing. A capability exchanged for one with another badge is met with
+  the new badge, pinned.
+- **The send-away loop under a budget** (C49-1) is written out in the
+  lockstep: budget 0 changes nothing, each unit sends one broken receiver
+  away, and a call out of budget is to be made again.
+- **What a receiver accepts** is judged on the offered capability's own
+  rights in the model and the kernel alike (the owner's right matters only
+  for a capability given away; a copy never carries it).
+- **Stranded waiters.** Kernel spec §3.3 now says that threads at an
+  endpoint that was set aside have the timeout as their remedy, as against
+  a server that does not answer, and that the memory manager takes a
+  cell's memory back with one revoke from the capability all of it was
+  made through.
+
+Seen while writing the directed test, the model's rule and kept: an answer
+whose capability cannot be placed (the caller's slot is gone, full, or out
+of reach) is refused to the server with the caller still held; the server
+answers again without the capability. Put to the reviewer.
+

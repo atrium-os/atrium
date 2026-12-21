@@ -437,9 +437,15 @@ Limits, stated so nobody assumes otherwise:
   range found it.) What this costs: a cell that deletes a tree built from
   several untyped objects leaves the foreign parts dead and unreachable until
   it revokes those; threads waiting at an endpoint that is set aside go on
-  waiting until its memory is revoked or their own wait is ended. The kernel
+  waiting until its memory is revoked or their own wait is ended. That gives
+  a server no power it lacked (it can leave its callers unanswered anyway),
+  and the clients' remedy is the same in both cases: the timeout every
+  blocking trap takes (§4.1). The kernel
   tells nobody that something was set aside: the memory manager gets stranded
-  memory back only by revoking the untyped capability it lent. **Every path
+  memory back only by revoking the untyped capability it lent, and it takes a
+  cell's memory back with one revoke, of the capability all of that cell's
+  memory was made through, so that nothing of the cell is "other memory" to
+  that revoke and nothing of it is left set aside (review of step K4). **Every path
   that takes a slot index refuses index 0** with `InvalidSlot`: the first
   lookup and the second lookup of a slot address, the restart of a preempted
   `Delete` or `Revoke`, the slots named to receive capabilities, the
