@@ -435,6 +435,10 @@ anything to the kernel. Features that assume a monolithic kernel (Linux namespac
 `/proc` in full, kernel modules, eBPF, device `ioctl`s for hardware we drive differently)
 are provided only as far as real programs need, as an emulation inside the cell.
 
+**Study, 2026-12-21:** what a Linux personality would cover, cost and need, and how it
+changes the 2026-11-07 Linux decision on Columen: [2026-12-21-columen-personalities.md](../reviews/2026-12-21-columen-personalities.md)
+(open; nothing decided).
+
 **What needs a virtual machine instead:** a whole unmodified operating system. That
 remains the v2 option of kernel §15.3, as a cell hosted by the kernel, never as a layer
 beneath it.
