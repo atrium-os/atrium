@@ -110,6 +110,71 @@ the cell holds the spawn right.
   markedly heavier than jails, the jail server is the first thing to slim or share
   within a persona.
 
+### 2.2 Asking for a capability (proposed 2026-12-21)
+
+**Status: proposed, SY-D14.** Shankar asked (2026-12-21) whether cells need a way to
+*request* capabilities, not only to be given them at start and to give them up.
+
+**Why.** A cell starts with exactly its manifest's grants (§2.1). Without a way to gain
+something later, every manifest asks for everything it might ever need, and the closed
+start becomes an open one in disguise. Today's Atrium has the pieces separately: the
+Scrinium picker (the powerbox), the Limen and Monstrator brokers, Fresco's activation
+capabilities, portcullisd's consent sheets. This section makes them one mechanism.
+
+**How it relates to Capsicum.** Two layers nest. The supervisor builds a cell from
+nothing (the outer wall, mandatory). Inside it the FreeBSD personality presents the grants
+as an ordinary system, and `cap_enter` deletes them from a process (the inner layer,
+voluntary; §5.10.3). Requesting is the third direction: a narrow, decided-elsewhere way
+back up, never above what the manifest allows to be asked for.
+
+**The mechanism**
+
+1. **One request endpoint per cell**, minted by the supervisor, to its **broker**. A
+   request names a *kind* (a folder or file, a destination, a device class such as camera
+   or microphone, a role offered by another app, more memory or CPU budget, a
+   notification permission) and bounded, typed parameters. It never names an object by a
+   path, an id or a hash the cell could not already reach: a hash is never a capability.
+2. **The manifest declares what may be asked for**, in a section separate from what is
+   granted at start (`[requests]` beside `[capabilities]` in `atrium.toml`). A kind not
+   declared is refused at once, with no prompt, so a compromised app can neither reach
+   it nor bother the person with it. Requests are rate-limited per cell; a refusal by the
+   person suppresses the same request for a time the person chose.
+3. **Someone outside the cell decides.** Either policy (manifest, persona and publisher
+   rules, Curia settings: "Mail · Work may always reach these servers") or the person.
+   A prompt is drawn by Fresco on the trusted path, carries the persona's colour and the
+   app's verified name, cannot be covered or imitated by the app, and needs a fresh
+   activation from real input (the compositor's rule in the first-principles note §2.4).
+   The requester's words appear only as clearly marked, length-bounded text.
+4. **The person chooses the object; the app chooses only the kind.** For files, folders,
+   contacts and destinations the broker opens the owning service's picker (Scrinium for
+   files, as today) and the app receives a capability to what was picked and nothing
+   else.
+5. **What comes back is narrow and revocable.** The broker asks the owning service
+   (store, network, device manager, Limen) to mint the capability, derived from a parent
+   the broker keeps, so revoking that parent takes it away. Each grant is scoped to the
+   persona, may be once, for this session, until a time, or remembered; it is recorded
+   against the cell's badge in the principal table and listed in Curia and by the `cell`
+   command, where the person can revoke it. A remembered grant is re-issued at the next
+   start from the record, not held by the app.
+6. **Failure denies.** A broker, policy or prompt that fails, times out or is dismissed
+   is a refusal (AGENTS review rule: an error on an authority check denies).
+
+**For FreeBSD programs.** FreeBSD's answer to "ask after `cap_enter`" is Casper
+(`libcasper`: DNS, a file by path, `sysctl`, `pwd`/`grp` lookups). The FreeBSD personality
+implements the Casper services on the broker, so existing Capsicum code keeps working.
+An `open` of a path the process cannot reach is **not** turned into a request: it fails
+as it would in a jail, because silent prompts on ordinary calls teach people to click
+yes. Programs that want to ask use the portal or Casper API explicitly.
+
+**What it is not.** Not a way to raise authority inside the critical set: the root task,
+memory manager and kernel never take requests. Not a substitute for roles: app-to-app
+contracts stay with Limen, which is one of the kinds the broker routes to.
+
+**Checks:** undeclared kinds refused with no prompt; a prompt cannot be produced without
+real input; a remembered grant disappears from the cell's CSpace when revoked in Curia,
+checked by raw kernel calls on the old slot; planted faults (accept undeclared kind,
+skip activation, keep the grant after revoke) must each fail a test.
+
 ## 3. The principal table
 
 A capability's badge is an opaque 64-bit number (kernel §3.1). The supervisor allocates
@@ -849,4 +914,5 @@ for isolation, and a named list for everything else", not "a 10k-line trusted ba
 | **SY-D11** | No jail server until a jail first needs a second process, a pty, a named socket or shared memory; the supervisor starts it (§5.10.2) | **Proposed** 2026-12-21: recommend yes |
 | **SY-D12** | Every restriction the personality promises (`cap_enter`, `cap_rights_limit`, lowered limits, privilege drops) is a change to the capabilities the process holds, never a flag in the library (§5.10.3) | **Proposed** 2026-12-21: recommend yes |
 | **SY-D13** | The jail server does names and rendezvous; pipes, Unix sockets and ptys carry data over Aqueduct connections (ring + endpoint) granted directly to both ends (§5.10.4) | **Proposed** 2026-12-21: recommend yes |
+| **SY-D14** | One request endpoint per cell to a supervisor broker; manifest `[requests]` bounds what may be asked; policy or a trusted-path prompt decides; the person picks objects; grants are narrow, revocable and listed; Casper on top for FreeBSD programs (§2.2) | **Proposed** 2026-12-21: recommend yes |
 | **SY-D6** | Two narrow exceptions to "only verified code runs": `jit` and `build` grants (§4.6); and Atrium's daemons run as FreeBSD programs on the library first (§5.6) | **Accepted** (Shankar 2026-12-18) |
