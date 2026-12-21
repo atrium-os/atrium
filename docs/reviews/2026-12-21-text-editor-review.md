@@ -160,3 +160,28 @@ before in `find_from`. Artifex's behaviour is otherwise unchanged.
 - CLI parity: `--info` and opening files in a workspace. Editing from
   scripts is left to `sed` and `ed`, which is reasonable.
 - Licensing: no new third-party crates; the audit passes.
+
+## Recheck (2efe9477b, 2026-12-21)
+
+Run: `atrium-edit` (6 + 19), `pergola` lib (285), `atrium-image` (15 + 7):
+all pass.
+
+- M1: `posix_fallocate` before the overwrite, so running out of space fails
+  before any byte changes (`EINVAL`/`EOPNOTSUPP` pass through). An I/O
+  error mid-write can still tear the file, and the spec says so. The
+  atomic replace stays the next step (§7). Accepted for now.
+- M2 fixed: `Mutable::read` / `update` (borrow, then mark dirty), used by
+  `is_dirty`, `text` and `edit`.
+- M3 fixed: `fold()` per character, shared by `find_from`, `find_up_to` and
+  `find_before`. Pergola's old test that encoded the bug is corrected.
+- M4 fixed: every `MessageFd`'s descriptor is taken as it arrives. A
+  stray, foreign or second one is closed, and `Picking::Spent` marks an
+  answered request. Read by hand; it has no headless test.
+- L1 to L4, L6, L7 fixed: close only when saved, mixed line ends said,
+  a changed-elsewhere check by stamp with Save Anyway, bidi controls
+  dropped (`atrium_chrome::is_bidi_control`, Image too), sizes counted
+  with CRLF, and Files opens read only when there is room (`sync_channel(1)`).
+  L5 is kept and stated in the spec. L8 waits for the atomic replace.
+
+Nothing else is open except the frescod run and the atomic replace
+primitive.

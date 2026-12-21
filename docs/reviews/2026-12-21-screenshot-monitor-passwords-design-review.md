@@ -222,3 +222,19 @@ The shapes are right: frescod renders and only Forum asks, Usage and Quit
 go through portcullisd by instance id, and Passwords is a separate,
 narrow Arca UI. The fixes above are to the consent and caller rules, not
 to the architecture.
+
+## Recheck (cd4703842, 2026-12-21)
+
+Each spec's last section maps every finding to its change, and I read the
+changed sections against the findings. All the High and Medium findings
+are taken in as asked, and so are the Lows, with two noted choices:
+
+- SS-L4 / PW-L2: the person's own Fenestra viewer is treated as a display,
+  not a capture, so `capture_excluded` windows stream to it. That is a
+  reasonable rule, now written down in both specs.
+- PW-M2: `arca-pass copy` is the scripted path. A script can only get the
+  value if the person pastes it into that terminal, since Tabula's paste
+  needs a press, so this is fine.
+
+The designs are ready to build. SS-M3's step S0 (forum-ctl's capability
+gate) comes first for Screenshot.
