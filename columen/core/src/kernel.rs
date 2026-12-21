@@ -173,6 +173,13 @@ pub struct Boot<'a> {
     pub untyped_base: Phys,
     /// Its size as a power of two. The base is a multiple of it.
     pub untyped_bits: u8,
+    /// The rest of the memory the system is made from: a machine's
+    /// memory comes in several ranges with holes between them, and each
+    /// range is cut into pieces that are a power of two of bytes. One
+    /// untyped object for each piece, like the first; the capability to
+    /// piece `n` is at [`Boot::memory_index_of`]. Empty where the first
+    /// is all there is.
+    pub more: &'a [MoreMemory],
     /// 64 bytes for the ExecGrant object and 64 for the IommuControl
     /// object, in that order: the control objects, which are made here
     /// and nowhere else (kernel spec §3.2). `None` for a system without
@@ -224,6 +231,19 @@ pub struct Owned {
     pub bytes: u64,
 }
 
+/// A further range of the memory the system is made from, for
+/// [`Boot`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MoreMemory {
+    /// 64 bytes outside the range for the header of its untyped
+    /// object.
+    pub header: Phys,
+    /// Where the range begins: a multiple of its size.
+    pub base: Phys,
+    /// Its size as a power of two.
+    pub bits: u8,
+}
+
 /// A range of device memory, for [`Boot`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DeviceMemory {
@@ -270,6 +290,15 @@ impl Boot<'_> {
             0 => self.device_index(),
             n => self.sched_control_index().saturating_sub(n),
         }
+    }
+
+    /// The index, in the root CNode, of the capability to the untyped
+    /// object of piece `n` of [`Boot::more`]: upwards from the slot
+    /// after the first untyped object's. Boot refuses a list that
+    /// reaches the slots given out from the end.
+    #[must_use]
+    pub fn memory_index_of(&self, n: u32) -> u32 {
+        BOOT_UNTYPED_INDEX.saturating_add(1).saturating_add(n)
     }
 
     /// The index, in the root CNode, of the capability to the
@@ -463,6 +492,34 @@ impl<M: Mem> Kernel<M> {
             )?;
             Self::boot_cap(&mut mem, keys, root, index, object, ObjectType::Untyped)?;
         }
+        for (n, m) in b.more.iter().enumerate() {
+            let index = b.memory_index_of(u32::try_from(n).map_err(|_| bad)?);
+            // The slots from the SchedControl's on are given out from
+            // the end; one below it that a device's range has taken is
+            // found full.
+            if index >= b.sched_control_index()
+                || !(MIN_UNTYPED_BITS..=MAX_UNTYPED_BITS).contains(&m.bits)
+                || !m.base.aligned(u32::from(m.bits))
+            {
+                return Err(Fault::BadAddress(m.base.raw()));
+            }
+            // Like the first: not zeroed here, and nothing of it read.
+            let object = Header::create(
+                &mut mem,
+                keys,
+                m.header,
+                NewHeader {
+                    kind: ObjectType::Untyped,
+                    body: m.base,
+                    bits: m.bits,
+                    parent: None,
+                    born: 0,
+                    device: false,
+                    zeroed: false,
+                },
+            )?;
+            Self::boot_cap(&mut mem, keys, root, index, object, ObjectType::Untyped)?;
+        }
         // A control object is its header: there is nothing else to
         // it, so the header names itself as the body.
         let mut control = |at: Phys, kind: ObjectType| {
@@ -537,6 +594,8 @@ impl<M: Mem> Kernel<M> {
             .flatten()
             .chain(b.devices.iter().map(|d| (d.header, Some(HEADER_BYTES))))
             .chain(b.devices.iter().map(|d| (d.base, size(d.bits))))
+            .chain(b.more.iter().map(|m| (m.header, Some(HEADER_BYTES))))
+            .chain(b.more.iter().map(|m| (m.base, size(m.bits))))
             .chain(b.owned.iter().map(|o| (o.base, Some(o.bytes))));
         for (n, (from, bytes)) in pieces.clone().enumerate() {
             let end = bytes

@@ -26,8 +26,8 @@
 use columen_abi::ObjectType;
 use columen_core::{
     ArrayMem, Boot, CoreMemory, DeviceMemory, DevicePlace, Hardware, Header, Kernel, Keys, Mem,
-    Phys, Ran, SlotAt, SlotName, Stop, Waiting, BOOT_UNTYPED_INDEX, HEADER_BYTES, HEADER_WORDS,
-    ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
+    MoreMemory, Phys, Ran, SlotAt, SlotName, Stop, Waiting, BOOT_UNTYPED_INDEX, HEADER_BYTES,
+    HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
 };
 use columen_model::{
     Accept, Access, Error, Give, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall,
@@ -69,7 +69,13 @@ const DEVICE_BITS: u8 = 15;
 const DEVICE2_HEADER: u64 = DEVICE_HEADER + HEADER_BYTES;
 const DEVICE2_BASE: u64 = DEVICE_BASE + (1 << 20);
 const DEVICE2_BITS: u8 = 13;
-const CORE_BASE: u64 = DEVICE2_HEADER + HEADER_BYTES;
+/// The header of a second range of the memory the system is made
+/// from, as a machine has its memory in several ranges. The range is
+/// the end of the array, apart from the first by everything between.
+const MEMORY2_HEADER: u64 = DEVICE2_HEADER + HEADER_BYTES;
+const MEMORY2_BITS: u8 = 14;
+const MEMORY2_BASE: u64 = ROOT_BODY + (1 << MEMORY2_BITS);
+const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const CORE_WORDS: u64 = 3 * (12 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2);
 /// The kernel's half of a top table as the hardware layer would have
@@ -77,7 +83,8 @@ const CORE_WORDS: u64 = 3 * (12 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 
 /// object, each unlike any other word in the world.
 const KERNEL_HALF_BASE: u64 = CORE_BASE + CORE_WORDS * 8;
 const KERNEL_HALF_WORDS: u64 = 256;
-const WORDS: usize = ((CORE_BASE - BASE) / 8 + CORE_WORDS + KERNEL_HALF_WORDS) as usize;
+const _: () = assert!(KERNEL_HALF_BASE + KERNEL_HALF_WORDS * 8 <= MEMORY2_BASE);
+const WORDS: usize = ((MEMORY2_BASE + (1 << MEMORY2_BITS) - BASE) / 8) as usize;
 
 /// Entry `i` of the kernel's half.
 fn kernel_entry(i: u64) -> u64 {
@@ -550,6 +557,11 @@ impl World {
         World::boot_regions(untyped_bits, full, sched, usize::from(device), cores)
     }
 
+    /// A small world whose memory is in two ranges, with nothing else.
+    fn boot_two_ranges() -> World {
+        World::boot_memory(UNTYPED_BITS, false, false, 0, false, true)
+    }
+
     /// A world with `devices` ranges of device memory, none to two. The
     /// second takes the first free slot of the root CNode, so the
     /// prepared worlds, which begin there, have one.
@@ -559,6 +571,21 @@ impl World {
         sched: bool,
         devices: usize,
         cores: bool,
+    ) -> World {
+        World::boot_memory(untyped_bits, full, sched, devices, cores, false)
+    }
+
+    /// The same, and with `more` the memory the system is made from is
+    /// in two ranges: the second has the slot after the first's, which
+    /// a world with a SchedControl or two ranges of device memory has
+    /// no room for.
+    fn boot_memory(
+        untyped_bits: u8,
+        full: bool,
+        sched: bool,
+        devices: usize,
+        cores: bool,
+        more: bool,
     ) -> World {
         let device = devices != 0;
         let model = if sched {
@@ -572,6 +599,11 @@ impl World {
             model
                 .with_devices(&[DEVICE_BITS, DEVICE2_BITS][..devices])
                 .unwrap()
+        } else {
+            model
+        };
+        let model = if more {
+            model.with_memory(&[MEMORY2_BITS]).unwrap()
         } else {
             model
         };
@@ -593,9 +625,15 @@ impl World {
                 bits: DEVICE2_BITS,
             },
         ];
+        let second = [MoreMemory {
+            header: Phys::new(MEMORY2_HEADER).unwrap(),
+            base: Phys::new(MEMORY2_BASE).unwrap(),
+            bits: MEMORY2_BITS,
+        }];
         let boot = Boot {
             kernel_half: Some(template),
             owned: &[],
+            more: &second[..usize::from(more)],
             root_header: Phys::new(ROOT_HEADER).unwrap(),
             root_body: Phys::new(ROOT_BODY).unwrap(),
             root_slot_bits: SLOT_COUNT_BITS,
@@ -620,6 +658,7 @@ impl World {
         let device_indexes = [boot.device_index_of(0), boot.device_index_of(1)];
         let (grant_index, iommu_index) = (boot.exec_grant_index(), boot.iommu_control_index());
         let sched_index = boot.sched_control_index();
+        let memory_index = boot.memory_index_of(0);
         let (kernel, root) = K::boot(mem, KEYS, boot).unwrap();
         let root_slot = kernel
             .slot(SlotName {
@@ -679,6 +718,15 @@ impl World {
             let id = w.model.slot_view(slot).unwrap().cap.unwrap().obj;
             assert!(object.is_device(w.kernel.mem()).unwrap());
             assert_eq!(object.body(w.kernel.mem()).unwrap().raw(), base);
+            w.headers.insert(id.0, object);
+        }
+        if more {
+            let slot = S::memory_untyped_slot_of(0);
+            assert_eq!(u32::from(slot.index) + 1, memory_index);
+            let object = w.kernel.cap(w.slot_at(slot)).unwrap().unwrap().object;
+            let id = w.model.slot_view(slot).unwrap().cap.unwrap().obj;
+            assert!(!object.is_device(w.kernel.mem()).unwrap());
+            assert_eq!(object.body(w.kernel.mem()).unwrap().raw(), MEMORY2_BASE);
             w.headers.insert(id.0, object);
         }
         if full {
@@ -2857,6 +2905,12 @@ impl Hardware for Hw {
         if let Some(under) = &mut self.under {
             let area = Under::area(mem, thread);
             let key = (t, thread.born(mem).unwrap());
+            // Nothing of the kernel's writes a thread's registers: the
+            // place is as the making of the thread left it, and only
+            // the processor's own save ever marks it.
+            for word in [0, 512, 520, 4088] {
+                assert_eq!(mem.load(Phys::new(area + word).unwrap()), Ok(0));
+            }
             // What was saved there for this thread and no earlier one
             // at the same place: memory made into a new thread is
             // zero, the processor's mark with it.
@@ -4945,7 +4999,12 @@ fn random_calls_leave_the_kernels_memory_saying_what_the_model_says() {
     let mut total = Seen::default();
     for seed in 1..=worlds {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let mut w = World::boot();
+        // Every third world has its memory in two ranges.
+        let mut w = if seed % 3 == 0 {
+            World::boot_two_ranges()
+        } else {
+            World::boot()
+        };
         for _ in 0..PER_WORLD {
             let live = |c: &ObjId| !w.model.obj_view(*c).unwrap().dying;
             if !w.cnodes().iter().any(live) {
@@ -8258,6 +8317,235 @@ fn two_ranges_of_device_memory_are_two_objects() {
     assert_eq!(w.apply(&Op::Revoke(first, 100)), Ok(true));
     assert!(w.model.slot_view(frames[0]).unwrap().cap.is_none());
     assert!(w.model.slot_view(frames[2]).unwrap().cap.is_some());
+}
+
+/// The memory a system is made from, in two ranges as a machine has
+/// it: two untyped objects, each handing out its own memory and none
+/// of the other's, each taken back by itself (review finding C-H1-1).
+#[test]
+fn two_ranges_of_memory_are_two_objects() {
+    let mut w = World::boot_two_ranges();
+    let (first, second) = (S::BOOT_UNTYPED_SLOT, S::memory_untyped_slot_of(0));
+    assert_eq!(second, root(2));
+    let make = |w: &mut World, untyped, kind, bits, dsts: Vec<SlotRef>| {
+        w.apply(&Op::Retype {
+            untyped,
+            kind,
+            bits,
+            dsts,
+        })
+    };
+    assert_eq!(
+        make(&mut w, first, Kind::CNode, 0, vec![root(3), root(4)]),
+        Ok(true)
+    );
+    let (a, b) = (object(&w, root(3)), object(&w, root(4)));
+    // From the second range: a CNode, and memory to make more from.
+    assert_eq!(
+        make(&mut w, second, Kind::CNode, 0, vec![slot(a, 0)]),
+        Ok(true)
+    );
+    assert_eq!(
+        make(&mut w, second, Kind::Untyped, 12, vec![slot(a, 1)]),
+        Ok(true)
+    );
+    assert_eq!(
+        make(&mut w, slot(a, 1), Kind::Untyped, 10, vec![slot(b, 0)]),
+        Ok(true)
+    );
+    assert_eq!(
+        make(&mut w, first, Kind::Untyped, 12, vec![slot(b, 1)]),
+        Ok(true)
+    );
+    // Each object lies in the range it was made from, in the kernel's
+    // memory as the model has it.
+    let within = |w: &World, at: SlotRef, base: u64, bits: u8| {
+        let header = w.headers[&object(w, at).0];
+        let body = header.body(w.kernel.mem()).unwrap().raw();
+        (base..base + (1u64 << bits)).contains(&body)
+            && (base..base + (1u64 << bits)).contains(&header.at().raw())
+    };
+    for at in [slot(a, 0), slot(a, 1), slot(b, 0)] {
+        assert!(within(&w, at, MEMORY2_BASE, MEMORY2_BITS), "{at:?}");
+        assert!(!within(&w, at, BASE, UNTYPED_BITS), "{at:?}");
+    }
+    for at in [root(3), root(4), slot(b, 1)] {
+        assert!(within(&w, at, BASE, UNTYPED_BITS), "{at:?}");
+    }
+    // A range that is used up says so, whatever the other has left.
+    let mut made = 0u16;
+    while make(&mut w, second, Kind::Untyped, 12, vec![slot(a, 2 + made)]) == Ok(true) {
+        made += 1;
+        assert!(made < 4);
+    }
+    assert_eq!(made, 1);
+    assert_eq!(
+        make(&mut w, second, Kind::Untyped, 12, vec![slot(a, 3)]),
+        Err("NoMemory")
+    );
+    assert_eq!(
+        make(&mut w, first, Kind::Untyped, 12, vec![slot(a, 3)]),
+        Ok(true)
+    );
+    // A revoke of the second range takes what was made from it, where
+    // ever the capabilities are, and nothing made from the first.
+    let mut rounds = 0;
+    while w.apply(&Op::Revoke(second, 3)) == Ok(false) {
+        rounds += 1;
+        assert!(rounds < 100);
+    }
+    for at in [slot(a, 0), slot(a, 1), slot(a, 2), slot(b, 0)] {
+        assert!(w.model.slot_view(at).unwrap().cap.is_none(), "{at:?}");
+    }
+    for at in [root(3), root(4), slot(b, 1), slot(a, 3), first] {
+        assert!(w.model.slot_view(at).unwrap().cap.is_some(), "{at:?}");
+    }
+    // And it begins again from its beginning, whole.
+    let header = w.headers[&object(&w, second).0];
+    assert_eq!(header.watermark(w.kernel.mem()), Ok(0));
+    assert_eq!(
+        make(&mut w, second, Kind::Untyped, 13, vec![slot(a, 0)]),
+        Ok(true)
+    );
+    // The capability to a range is like the first: it can be deleted,
+    // and then its memory is nobody's.
+    assert_eq!(w.apply(&Op::Revoke(second, 100)), Ok(true));
+    assert_eq!(w.apply(&Op::Delete(second, 100)), Ok(true));
+    assert_eq!(
+        make(&mut w, second, Kind::Untyped, 12, vec![slot(a, 0)]),
+        Err("EmptySlot")
+    );
+    assert_eq!(
+        make(&mut w, first, Kind::Untyped, 10, vec![slot(a, 0)]),
+        Ok(true)
+    );
+}
+
+/// Two ranges of memory beside three cores: a frame of the second
+/// range that a record still names holds that range, which makes
+/// nothing new meanwhile, and not the first.
+#[test]
+fn a_held_range_of_memory_does_not_hold_another() {
+    let mut w = World::boot_memory(BIG_BITS, true, false, 0, true, true);
+    let (first, second) = (S::BOOT_UNTYPED_SLOT, S::memory_untyped_slot_of(0));
+    let make = |w: &mut World, untyped, kind, dsts: Vec<SlotRef>| {
+        by(
+            w,
+            0,
+            Op::Retype {
+                untyped,
+                kind,
+                bits: 0,
+                dsts,
+            },
+        )
+    };
+    let done = JoinOutcome::Done;
+    assert_eq!(make(&mut w, first, Kind::AddressSpace, vec![root(3)]), done);
+    assert_eq!(make(&mut w, first, Kind::CNode, vec![root(4)]), done);
+    let c = object(&w, root(4));
+    let tables: Vec<SlotRef> = (0..4).map(|i| slot(c, i)).collect();
+    for table in &tables {
+        assert_eq!(make(&mut w, first, Kind::PageTable, vec![*table]), done);
+    }
+    let chain = [
+        TableAt::Top,
+        TableAt::Lower,
+        TableAt::Under(object(&w, tables[1])),
+        TableAt::Under(object(&w, tables[2])),
+    ];
+    for (table, place) in tables.iter().zip(chain) {
+        assert_eq!(by(&mut w, 0, Op::MapTable(*table, root(3), place)), done);
+    }
+    let frame = slot(c, 4);
+    assert_eq!(make(&mut w, second, Kind::Frame, vec![frame]), done);
+    let leaf = object(&w, tables[3]);
+    assert_eq!(
+        by(
+            &mut w,
+            0,
+            Op::Map(frame, root(3), leaf, Access::Write, None)
+        ),
+        done
+    );
+    assert_eq!(w.touch(1, frame), Some(true));
+    // The rest of the second range goes to frames that stay.
+    let mut others = 0;
+    for at in [slot(c, 5), slot(c, 6)] {
+        let more = Op::Retype {
+            untyped: second,
+            kind: Kind::Frame,
+            bits: 0,
+            dsts: vec![at],
+        };
+        if w.call_on(0, &more) == Some(done) {
+            others += 1;
+        }
+    }
+    assert_eq!(others, 2);
+    assert_eq!(
+        w.call_on(
+            0,
+            &Op::Retype {
+                untyped: second,
+                kind: Kind::Frame,
+                bits: 0,
+                dsts: vec![root(2)],
+            }
+        ),
+        Some(JoinOutcome::Refused(columen_model::Error::NoMemory))
+    );
+    // The frame goes; core 1 has not answered, so its memory is held.
+    assert_eq!(by(&mut w, 0, Op::Delete(frame, 100)), JoinOutcome::Waiting);
+    assert_eq!(
+        by(
+            &mut w,
+            2,
+            Op::Retype {
+                untyped: second,
+                kind: Kind::Frame,
+                bits: 0,
+                dsts: vec![frame],
+            }
+        ),
+        JoinOutcome::Busy
+    );
+    // The first range knows nothing of it.
+    assert_eq!(
+        by(
+            &mut w,
+            2,
+            Op::Retype {
+                untyped: first,
+                kind: Kind::Frame,
+                bits: 0,
+                dsts: vec![frame],
+            }
+        ),
+        done
+    );
+    assert_eq!(by(&mut w, 2, Op::Delete(frame, 100)), done);
+    assert!(w.serve(1));
+    w.settle();
+    // Answered: the range is no longer held, only full.
+    let again = Op::Retype {
+        untyped: second,
+        kind: Kind::Frame,
+        bits: 0,
+        dsts: vec![frame],
+    };
+    assert_eq!(
+        w.call_on(0, &again),
+        Some(JoinOutcome::Refused(columen_model::Error::NoMemory))
+    );
+    assert_eq!(by(&mut w, 0, Op::Revoke(second, 100)), done);
+    assert_eq!(by(&mut w, 0, again), done);
+    let header = w.headers[&object(&w, frame).0];
+    assert_eq!(
+        header.body(w.kernel.mem()).unwrap().raw(),
+        MEMORY2_BASE,
+        "the range began again from its beginning"
+    );
 }
 
 /// Two ranges of device memory beside three cores: a record that

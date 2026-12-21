@@ -1551,6 +1551,7 @@ mod tests {
             }),
             kernel_half: None,
             owned: &[],
+            more: &[],
         };
         let keys = Keys::new(1, 2);
         let try_at =

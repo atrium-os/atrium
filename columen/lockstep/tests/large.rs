@@ -131,6 +131,7 @@ impl World {
                 cores: None,
                 kernel_half: None,
                 owned: &[],
+                more: &[],
             },
         )
         .unwrap();

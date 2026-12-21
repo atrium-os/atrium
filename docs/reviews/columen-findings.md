@@ -2666,4 +2666,29 @@ outside its tests.
   with cores. As built: `docs/spec/columen-hal.md` §10b.
 - **Mine, open, H5:** DMA domains have no numbers. The machine stops if it is
   asked to forget for a device while any entry translates; none can yet.
-- **Mine, open, before H2:** C-H1-1 (`Boot` with a list of untyped ranges).
+- **Mine, closed in the step below:** C-H1-1 (`Boot` with a list of untyped
+  ranges).
+
+## Between H1 and H2: memory in several ranges, and the review's notes on part 2 (2026-12-21)
+
+- **C-H1-1 (mine, closed).** `Boot.more: &[MoreMemory]` names every range of
+  memory after the first: one untyped object each, like the first, its
+  capability at `Boot::memory_index_of(n)` (the slots after the first's, below
+  the SchedControl's). Boot refuses a size out of range, a base that is no
+  multiple of the size, more ranges than there are slots, and any range or
+  header that is anything else named at boot (the one pairwise loop). The
+  model has `State::with_memory` and `memory_untyped_slot_of`. Lockstep: a
+  second range at the end of the array; every third world of the plain random
+  run has it; written tests `two_ranges_of_memory_are_two_objects` and
+  `a_held_range_of_memory_does_not_hold_another` (three cores: a frame of the
+  second range that a record names makes that range answer `Busy`, the first
+  goes on). Planted faults: 18, all found (a nineteenth showed a branch that
+  could not matter, which was removed: a slot a device's range has taken is
+  found full by the placing itself).
+- **Review of part 2, taken in:** no user entry the kernel can make is global
+  (a test in `core/src/pte.rs`, so forgetting by address stays enough); a
+  thread's register area reads zero at its format word unless a save wrote it
+  (asserted beneath every lockstep world with cores); an interrupt asked for
+  the asking core itself stops the machine (`Broken::WrongCore`).
+- **Open, H2:** one XSAVE mask for all cores, checked on each as it comes up;
+  `translating` tied to the bind call when DMA domains get numbers (H5).

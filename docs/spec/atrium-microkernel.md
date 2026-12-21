@@ -125,7 +125,7 @@ slots of the root CNode, the `ExecGrant` in the very last and the `IommuControl`
 before it, and the boot information tells the root task which. The untyped memory it
 hands to the root task is not zeroed and need not be, for the reason a child untyped
 object is not: nothing can read it until `Retype` has zeroed the object made from it
-(review finding C18-5). The capabilities the kernel puts in the root task's CNode
+(review finding C18-5). A machine's memory has holes, so that memory reaches the root task as several untyped objects, one for each power-of-two block the boot code cuts the free ranges into, in consecutive slots from the first; none overlaps another or anything the kernel keeps. The capabilities the kernel puts in the root task's CNode
 start at index 1: index 0 is the park slot (§3.3). A control object exists once. The capabilities the kernel
 makes at boot have nothing above them in the derivation tree. Those to untyped memory
 stay in a boot-made CNode (§3.3); the others (control objects, the root CNode's own

@@ -489,6 +489,7 @@ mod tests {
             cores: None,
             kernel_half: None,
             owned: &[],
+            more: &[],
         };
         let control = boot.sched_control_index();
         let (k, root) = Kernel::boot(M::new(at(0), 0x5a5a_5a5a_5a5a_5a5a), KEYS, boot).unwrap();
@@ -548,6 +549,7 @@ mod tests {
                 cores: None,
                 kernel_half: Some(Phys::new(half).unwrap()),
                 owned: &[],
+                more: &[],
             };
             Kernel::boot(M::new(at(0), 0), KEYS, b).is_ok()
         };
@@ -560,6 +562,163 @@ mod tests {
         assert!(!boot(far + 0x4000 - 8));
         assert!(boot(far + 0x4000));
         assert!(boot(far - 0x800));
+    }
+
+    /// The memory a system is made from comes in several ranges: each
+    /// further one is an untyped object like the first, in the slots
+    /// after the first's. Boot refuses one of no size, one not at a
+    /// multiple of its size, one that is anything else too, and more
+    /// of them than the root CNode has slots for before those given
+    /// out from its end (review finding C-H1-1).
+    #[test]
+    fn boot_takes_memory_in_several_ranges_and_refuses_what_overlaps() {
+        use crate::kernel::{DeviceMemory, MoreMemory, Owned};
+        let at = |offset: u64| Phys::new(BASE + offset).unwrap();
+        let far = 1u64 << 40;
+        let regions = [
+            DeviceMemory {
+                header: at(0x88c0),
+                base: Phys::new(far).unwrap(),
+                bits: 14,
+            },
+            DeviceMemory {
+                header: at(0x8980),
+                base: Phys::new(2 * far).unwrap(),
+                bits: 14,
+            },
+        ];
+        let owned = [Owned {
+            base: at(0xb000),
+            bytes: 0x100,
+        }];
+        let boot_with = |more: &[MoreMemory], devices: usize, controls: bool| {
+            let b = Boot {
+                root_header: at(0x8800),
+                root_body: at(0x8000),
+                root_slot_bits: 4,
+                untyped_header: at(0x8840),
+                untyped_base: at(0),
+                untyped_bits: 15,
+                controls: controls.then(|| [at(0x8900), at(0x8940)]),
+                sched_control: controls.then(|| at(0x8880)),
+                devices: regions.get(..devices).unwrap_or(&[]),
+                cores: None,
+                kernel_half: Some(at(0x9000)),
+                owned: &owned,
+                more,
+            };
+            let indexes = [b.memory_index_of(0), b.memory_index_of(1)];
+            Kernel::boot(ArrayMem::<8192>::new(at(0), 0), KEYS, b)
+                .map(|(k, root)| (k, root, indexes))
+        };
+        let boot = |more: &[MoreMemory], devices: usize| boot_with(more, devices, true);
+        let range = |header: u64, base: u64, bits| MoreMemory {
+            header: at(header),
+            base: at(base),
+            bits,
+        };
+        // Two further ranges: each an untyped object of ordinary
+        // memory with nothing made from it, its one capability where
+        // the loader is told it is.
+        let two = [range(0x89c0, 0xc000, 14), range(0x8a00, 0xa000, 12)];
+        let (k, root, indexes) = boot(&two, 1).unwrap();
+        assert_eq!(
+            indexes,
+            [crate::BOOT_UNTYPED_INDEX + 1, crate::BOOT_UNTYPED_INDEX + 2]
+        );
+        for (m, index) in two.iter().zip(indexes) {
+            let slot = k.slot(SlotName { cnode: root, index }).unwrap();
+            let cap = k.cap(slot).unwrap().unwrap();
+            assert_eq!(cap.kind, ObjectType::Untyped);
+            assert_eq!(cap.rights, Rights::ALL);
+            assert_eq!(cap.object.at(), m.header);
+            assert_eq!(cap.object.body(k.mem()), Ok(m.base));
+            assert_eq!(cap.object.bits(k.mem()), Ok(m.bits));
+            assert_eq!(cap.object.is_device(k.mem()), Ok(false));
+            assert_eq!(cap.object.watermark(k.mem()), Ok(0));
+            assert_eq!(cap.object.caps(k.mem()), Ok(1));
+        }
+        let ok = |more: &[MoreMemory]| boot(more, 1).is_ok();
+        assert!(ok(&[range(0x89c0, 0xc000, 14)]));
+        // A size out of range, and a base that is no multiple of it.
+        assert!(!ok(&[range(0x89c0, 0xc000, 3)]));
+        assert!(!ok(&[range(0x89c0, 0xc000, 64)]));
+        assert!(!ok(&[range(0x89c0, 0xc000, 41)]));
+        assert!(!ok(&[range(0x89c0, 0xc800, 12)]));
+        assert!(ok(&[range(0x89c0, 0xc800, 11)]));
+        // Over the first range, the root CNode, a header made at boot,
+        // the kernel's half, what the kernel owns, its own header,
+        // another further range, by one word or whole.
+        for (base, bits) in [
+            (0, 15),
+            (0x7000, 12),
+            (0x8000, 11),
+            (0x8800, 6),
+            (0x8840, 6),
+            (0x8880, 6),
+            (0x88c0, 6),
+            (0x8900, 6),
+            (0x8940, 6),
+            (0x89c0, 6),
+            (0x8800, 11),
+            (0x9000, 11),
+            (0x9000, 12),
+            (0xb000, 8),
+            (0xb000, 12),
+            (0xb0c0, 6),
+            (0x8000, 15),
+        ] {
+            assert!(!ok(&[range(0x89c0, base, bits)]), "{base:x} {bits}");
+        }
+        assert!(!ok(&[range(0x89c0, 0xc000, 14), range(0x8a00, 0xc000, 14)]));
+        assert!(!ok(&[range(0x89c0, 0xc000, 14), range(0x8a00, 0xe000, 12)]));
+        assert!(!ok(&[range(0x89c0, 0xc000, 13), range(0x8a00, 0xc000, 14)]));
+        assert!(ok(&[range(0x89c0, 0xc000, 13), range(0x8a00, 0xe000, 13)]));
+        // Its header: in a range, shared with another, or a header
+        // made at boot.
+        assert!(!ok(&[range(0xc040, 0xc000, 14)]));
+        assert!(!ok(&[range(0x100, 0xc000, 14)]));
+        assert!(!ok(&[range(0x8840, 0xc000, 14)]));
+        assert!(!ok(&[range(0x89c0, 0xc000, 13), range(0x89c0, 0xe000, 13)]));
+        assert!(!ok(&[range(0x89c0, 0xc000, 13), range(0xc000, 0xe000, 13)]));
+        // A device's memory is not memory to make the system from.
+        let device = MoreMemory {
+            header: at(0x89c0),
+            base: Phys::new(far).unwrap(),
+            bits: 12,
+        };
+        assert!(boot(&[device], 1).is_err());
+        // The root CNode has sixteen slots: four are given out from
+        // the end, and five with a second range of device memory. The
+        // further ranges end before them.
+        let mut many = [range(0xd000, 0xc000, 6); 10];
+        let mut offset = 0;
+        for m in &mut many {
+            *m = range(0xd000 + offset, 0xc000 + offset, 6);
+            offset += 0x40;
+        }
+        assert!(boot(&many[..9], 0).is_ok());
+        assert!(boot(&many[..9], 1).is_ok());
+        assert!(boot(&many[..10], 1).is_err());
+        assert!(boot(&many[..8], 2).is_ok());
+        assert!(boot(&many[..9], 2).is_err());
+        // The slots at the end are kept for what they are for, in a
+        // system that has none of it too.
+        assert!(boot_with(&many[..9], 0, false).is_ok());
+        assert!(boot_with(&many[..10], 0, false).is_err());
+        let (k, root, _) = boot(&many[..8], 2).unwrap();
+        let full = (1..16)
+            .filter(|index| {
+                let slot = k
+                    .slot(SlotName {
+                        cnode: root,
+                        index: *index,
+                    })
+                    .unwrap();
+                k.cap(slot).unwrap().is_some()
+            })
+            .count();
+        assert_eq!(full, 15);
     }
 
     /// What the kernel keeps for itself is apart from everything a
@@ -597,6 +756,7 @@ mod tests {
                 }),
                 kernel_half: half.map(|h| Phys::new(h).unwrap()),
                 owned,
+                more: &[],
             };
             Kernel::boot(ArrayMem::<8192>::new(at(0), 0), KEYS, b).is_ok()
         };
@@ -703,6 +863,7 @@ mod tests {
                 cores: None,
                 kernel_half: None,
                 owned: &[],
+                more: &[],
             };
             let indexes = [b.device_index_of(0), b.device_index_of(1)];
             Kernel::boot(M::new(at(0), 0x5a5a_5a5a_5a5a_5a5a), KEYS, b)

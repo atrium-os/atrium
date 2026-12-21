@@ -1421,3 +1421,67 @@ fn a_trap_page_is_one_page() {
     );
     assert_eq!(s.obj_view(obj_of(&s, space)).unwrap().trap, None);
 }
+
+/// The memory a system is made from, in several ranges as a machine
+/// has it: each further range is an untyped object like the first,
+/// apart from everything else, that hands out its own memory and is
+/// taken back by itself.
+#[test]
+fn memory_in_several_ranges_is_one_untyped_object_for_each() {
+    let s = S::boot_with_device(16, 14).unwrap();
+    let mut s = s.with_memory(&[14, 13]).unwrap();
+    s.check().unwrap();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let (m0, m1) = (S::memory_untyped_slot_of(0), S::memory_untyped_slot_of(1));
+    assert_eq!((m0, m1), (root(2), root(3)));
+    let view = |s: &S, at: SlotRef| s.obj_view(obj_of(s, at)).unwrap();
+    for at in [m0, m1] {
+        let o = view(&s, at);
+        assert_eq!(o.kind, Some(Kind::Untyped));
+        assert!(!o.device && o.parent.is_none() && o.caps == 1);
+        assert_eq!(s.cap(at).unwrap().unwrap().rights, Rights::ALL);
+    }
+    assert_eq!((view(&s, m0).bits, view(&s, m1).bits), (14, 13));
+    // What is made from a range lies in that range.
+    ok(s.retype(m0, Kind::Untyped, 12, &[root(5)]));
+    ok(s.retype(m1, Kind::Untyped, 12, &[root(6)]));
+    ok(s.retype(u, Kind::Untyped, 12, &[root(7)]));
+    s.check().unwrap();
+    for (child, range) in [(5, m0), (6, m1), (7, u)] {
+        let (c, r) = (view(&s, root(child)), view(&s, range));
+        assert_eq!(c.parent, Some(obj_of(&s, range)));
+        assert!(c.base >= r.base && c.base + (1 << c.bits) <= r.base + (1 << r.bits));
+    }
+    // One range is taken back; the others keep what they made.
+    assert_eq!(s.revoke(m0, BIG), Ok(Progress::Done));
+    s.check().unwrap();
+    assert!(s.cap(root(5)).unwrap().is_none());
+    assert!(s.cap(root(6)).unwrap().is_some() && s.cap(root(7)).unwrap().is_some());
+    assert_eq!(view(&s, m0).watermark, 0);
+    // A size out of range, more ranges than the root CNode has slots
+    // for before those given out from its end, and a slot that is
+    // taken are refused.
+    let fresh = || S::boot_with_device(16, 14).unwrap();
+    assert_eq!(fresh().with_memory(&[3]).err(), Some(Error::BadArgument));
+    assert_eq!(fresh().with_memory(&[41]).err(), Some(Error::BadArgument));
+    assert!(fresh().with_memory(&[12; 10]).is_ok());
+    assert_eq!(
+        fresh().with_memory(&[12; 11]).err(),
+        Some(Error::BadArgument)
+    );
+    // The slots at the end are kept for what they are for, in a
+    // system without a SchedControl too.
+    let bare = || S::boot_full(16).unwrap();
+    assert!(bare().with_memory(&[12; 10]).is_ok());
+    assert_eq!(
+        bare().with_memory(&[12; 11]).err(),
+        Some(Error::BadArgument)
+    );
+    let two = S::boot_full(16).unwrap().with_devices(&[14, 14]).unwrap();
+    assert!(two.clone().with_memory(&[12; 9]).is_ok());
+    assert_eq!(two.with_memory(&[12; 10]).err(), Some(Error::BadArgument));
+    let mut used = fresh();
+    ok(used.retype(u, Kind::Untyped, 12, &[root(2)]));
+    assert_eq!(used.with_memory(&[12]).err(), Some(Error::BadArgument));
+    fresh().with_memory(&[12; 10]).unwrap().check().unwrap();
+}

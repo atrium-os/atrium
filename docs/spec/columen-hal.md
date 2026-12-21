@@ -644,6 +644,24 @@ speculation settings (they need a processor to be read back from, so they come w
 the arch crate at H2), the trap entry and exit sequences (H3: the stopped call, the
 dispatch redirect), and `Boot` with a list of untyped ranges (C-H1-1, before H2).
 
+### 10c. As built (between H1 and H2, 2026-12-21)
+
+**Memory in several ranges (C-H1-1).** `Boot.more` is a list of `MoreMemory { header,
+base, bits }`: every block `memory.rs` cuts the free ranges into, after the first,
+becomes an untyped object like the first, not zeroed and not read at boot. Its
+capability is in the root CNode at `Boot::memory_index_of(n)`, the slots after the
+first untyped object's and below the SchedControl's, so the loader must give the root
+CNode enough slots for the blocks it hands over (`Free::blocks(most)` bounds them).
+Boot refuses a block that is out of size, not at a multiple of its size, or over
+anything else it is told of, its own header included. The boot information that tells
+the root task how many there are is H2's.
+
+**The review's notes on part 2.** No entry the kernel writes for a user mapping or a
+table has the global bit, so forgetting by address is enough (`pte.rs` test). The
+lockstep machines assert that a thread's register area has a zero format word until
+the first save. `Machine::interrupt` stops (`Broken::WrongCore`) when asked for its
+own core.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

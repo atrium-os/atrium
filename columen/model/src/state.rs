@@ -920,6 +920,64 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(s)
     }
 
+    /// The slot of the root CNode where [`State::with_memory`] puts the
+    /// capability to the untyped object of further range `n` of
+    /// memory: upwards from the slot after the boot untyped's.
+    pub fn memory_untyped_slot_of(n: usize) -> SlotRef {
+        SlotRef {
+            cnode: Self::ROOT_CNODE,
+            index: u16::try_from(n.saturating_add(2)).unwrap_or(u16::MAX),
+        }
+    }
+
+    /// Give a freshly booted state more memory to make the system
+    /// from, in further ranges as a machine has them: one untyped
+    /// object for each, of `2^bits` units, like the boot untyped and
+    /// apart from it, from each other and from everything else. Call
+    /// it after [`State::with_devices`]: the ranges take the lowest
+    /// free objects, and the slots below those given out from the end.
+    ///
+    /// # Errors
+    /// `BadArgument` if the tables are too small for the ranges, or a
+    /// size is out of range.
+    pub fn with_memory(self, bits: &[u8]) -> Result<Self, Error> {
+        let mut s = self;
+        for (n, memory_bits) in bits.iter().copied().enumerate() {
+            let slot = Self::memory_untyped_slot_of(n);
+            let id = (2..OBJS)
+                .find(|i| s.objs.get(*i).is_some_and(|o| o.kind.is_none()))
+                .and_then(|i| u16::try_from(i).ok())
+                .ok_or(Error::BadArgument)?;
+            if !(MIN_UNTYPED_BITS..=MAX_UNTYPED_BITS).contains(&memory_bits)
+                || usize::from(slot.index) >= CN.saturating_sub(4)
+                || s.slot(slot)?.cap.is_some()
+            {
+                return Err(Error::BadArgument);
+            }
+            let offset = u64::try_from(n)
+                .ok()
+                .and_then(|n| n.checked_shl(42))
+                .ok_or(Error::BadArgument)?;
+            *s.obj_mut(ObjId(id))? = Obj {
+                kind: Some(Kind::Untyped),
+                // Beyond everything else made at boot.
+                base: (1u64 << 53) | offset,
+                bits: memory_bits,
+                caps: 1,
+                ..Obj::FREE
+            };
+            s.slot_mut(slot)?.cap = Some(Cap {
+                obj: ObjId(id),
+                kind: Kind::Untyped,
+                rights: Rights::ALL,
+                badge: 0,
+                bound: None,
+                ticket: None,
+            });
+        }
+        Ok(s)
+    }
+
     /// Like [`State::boot`], and the root task also receives the control
     /// capabilities: the ExecGrant and the IommuControl. These objects are
     /// made here and nowhere else.

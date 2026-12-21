@@ -337,7 +337,10 @@ impl<C: Cpu> Machine<C> {
 
 impl<C: Cpu> Hardware for Machine<C> {
     fn interrupt(&mut self, cores: u64) {
-        if cores.checked_shr(self.count).unwrap_or(0) != 0 {
+        // A core there is none of, or the one that asks: the kernel
+        // names neither, so either is a fault of the kernel's.
+        let own = cores.checked_shr(self.core).unwrap_or(0) & 1 == 1;
+        if own || cores.checked_shr(self.count).unwrap_or(0) != 0 {
             self.fail(Broken::WrongCore);
         }
         for (core, id) in (0..self.count).zip(self.cores) {
@@ -595,6 +598,7 @@ mod tests {
             cores: None,
             kernel_half: None,
             owned: &[],
+            more: &[],
         };
         Kernel::boot(ArrayMem::<8192>::new(at(0), 0), Keys::new(1, 2), boot).unwrap()
     }
@@ -634,12 +638,14 @@ mod tests {
         let mut m = machine(1, &[]);
         m.interrupt(0b101);
         assert_eq!(took(&mut m), [icr(0), icr(0x1_0002)]);
-        // Its own bit is no interrupt.
-        m.interrupt(0b111);
-        assert_eq!(took(&mut m), [icr(0), icr(0x1_0002)]);
         m.interrupt(0);
         assert_eq!(took(&mut m), []);
         assert_eq!(m.broken(), None);
+        // Its own bit is no interrupt, and a fault of whoever asked.
+        let mut own = machine(1, &[]);
+        own.interrupt(0b111);
+        assert_eq!(took(&mut own), [icr(0), icr(0x1_0002)]);
+        assert_eq!(own.broken(), Some(Broken::WrongCore));
         // A core there is none of.
         m.interrupt(0b1001);
         assert_eq!(m.broken(), Some(Broken::WrongCore));

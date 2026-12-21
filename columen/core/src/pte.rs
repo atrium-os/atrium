@@ -266,6 +266,30 @@ mod tests {
         assert_eq!(leaf_entry(0x7000, 4, true, false, true), nx | 0x701f);
     }
 
+    /// The hardware layer forgets a translation by its address alone
+    /// and for the loaded address space only. That is right only while
+    /// nothing of a user's is global: a global entry outlives a load of
+    /// the root register (review of the hardware layer, part 2).
+    #[test]
+    fn no_entry_this_code_can_make_is_global() {
+        const GLOBAL: u64 = 1 << 8;
+        let page = Phys::new(0x7000).unwrap();
+        assert_eq!(table_entry(page) & GLOBAL, 0);
+        for level in 0..=8u8 {
+            assert_eq!(
+                Format::Cpu.table_entry(page, level).unwrap_or(0) & GLOBAL,
+                0
+            );
+            for bits in 0..8u8 {
+                let (write, exec, uncached) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                for at in [0x7000, 0x20_0000, 0x4000_0000, 0x000f_ffff_ffff_f000] {
+                    let e = leaf_entry(at, level, write, exec, uncached);
+                    assert_eq!(e & GLOBAL, 0, "{at:#x} at level {level}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_devices_table_has_the_iommus_bits_and_its_whole_range() {
         let f = Format::Iommu;
