@@ -456,6 +456,7 @@ fn main() -> io::Result<()> {
     );
 
     spawn_status_server();
+    spawn_capture_server();
 
     spawn_settings_server(
         Arc::clone(&core),
@@ -1205,6 +1206,71 @@ fn spawn_settings_server(core: Core, wake_pipe: Option<Arc<WakePipe>>) {
             }
         }
     });
+}
+
+/// Serve the capture socket (screenshot.md §3.2) on a thread of its own.
+/// Reaching it is the `screen-capture` capability (Portcullis mounts
+/// `/atrium/sockets/forum-capture/` only into jails holding it); the app is
+/// named by the launch registry, so the picture can only go to the app that
+/// asked. One request per connection; the connection waits for the answer.
+fn spawn_capture_server() {
+    use std::os::unix::net::UnixListener;
+    let path = forum_ctl::capture_socket_path();
+    let _ = std::fs::remove_file(&path);
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => return eprintln!("forum-wm: capture: cannot bind {}: {e}", path.display()),
+    };
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
+    }
+    eprintln!("forum-wm: serving capture requests on {}", path.display());
+    let asks = Arc::new(Mutex::new(forum_wm::capture::Asks::default()));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(s) = stream else { continue };
+            let asks = asks.clone();
+            std::thread::spawn(move || serve_capture(s, &asks));
+        }
+    });
+}
+
+fn serve_capture(mut s: std::os::unix::net::UnixStream, asks: &Mutex<forum_wm::capture::Asks>) {
+    use forum_ctl::{FromCapture, ToCapture};
+    let answer = |s: &mut std::os::unix::net::UnixStream, m: &FromCapture| {
+        if let Ok(b) = forum_ctl::encode(m) {
+            let _ = forum_ctl::write_frame(s, &b);
+        }
+    };
+    let limit = Some(std::time::Duration::from_secs(5));
+    if s.set_read_timeout(limit).is_err() || s.set_write_timeout(limit).is_err() {
+        return;
+    }
+    let Some(ToCapture::Ask { mode }) = forum_ctl::read_frame(&mut s)
+        .ok()
+        .and_then(|b| forum_ctl::decode::<ToCapture>(&b).ok())
+    else {
+        return;
+    };
+    let registry_path = std::env::var("FORUM_CAPTURE_APP_REGISTRY")
+        .unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
+    // An unreadable registry names no one: the ask is refused.
+    let registry = portcullis_peer::AppRegistry::load(&registry_path).unwrap_or_default();
+    let named = peer_uid(&s).and_then(|u| registry.resolve(u).map(|(_, a)| a.to_string()));
+    let app = match asks.lock().unwrap_or_else(|p| p.into_inner()).begin(named.as_deref()) {
+        Ok(app) => app,
+        Err(why) => {
+            eprintln!("forum-wm: capture: refused ({}) for {}", why.words(), named.as_deref().unwrap_or("an unknown peer"));
+            return answer(&mut s, &FromCapture::Denied { message: why.words().into() });
+        }
+    };
+    eprintln!("forum-wm: capture: {app} asks ({mode:?})");
+    // The overlay and frescod's capture op are the next steps
+    // (screenshot.md §7, S1 and S2); until they land the ask is answered
+    // here and counts neither as a Take nor as a Cancel.
+    asks.lock().unwrap_or_else(|p| p.into_inner()).withdraw(&app);
+    answer(&mut s, &FromCapture::Denied { message: "screenshots for apps aren't available yet".into() });
 }
 
 fn spawn_status_server() {

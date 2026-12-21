@@ -611,6 +611,7 @@ fn subtract(r: &WmRect, cut: &WmRect) -> Vec<WmRect> {
 /// scale <identity> <thousandths>
 /// set <identity>@<x>,<y>:<w>x<h> ... [mirror <identity>=<source> ...]
 /// ```
+pub mod capture;
 pub mod game_mode;
 pub mod media;
 pub mod status;

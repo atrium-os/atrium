@@ -52,12 +52,15 @@
 
 - System chords: Print Screen, Shift+Print Screen and Alt+Print Screen are
   intercepted like the switcher key (forum.md §5).
-- New intent `Intent::Capture { mode }` on `forum-ctl`, from any app whose
-  manifest asks for `screen_capture = "ask"`. The receiver is the sender,
-  as `portcullis-peer` names it; the request has no field for it. This
-  needs forum-ctl's capability gate (forum.md F3, still the same-session
-  uid gate today) built first. With no press nothing happens, and the app
-  gets `Cancelled` after 60 s.
+- Apps ask on forum-wm's own capture socket, `forum-capture/`, not on
+  forum-ctl: `forum_ctl::ToCapture::Ask { mode }`, one per connection,
+  answered `Taken`, `Cancelled` or `Denied`. As for status items, reaching
+  the socket is the `screen-capture` capability (portcullisd mounts the
+  directory, read-only, only into jails holding it), and forum-wm names
+  the app from the launch registry; an app it can't name is refused. The
+  receiver is the sender; the request has no field for it. forum-ctl's
+  chrome apps get nothing new, so its gate doesn't widen. With no press
+  nothing happens, and the app gets `Cancelled` after 60 s.
 - One ask per app at a time. After two Cancels in a row Forum shows no
   more for that app until the person opens it again, and says so in the
   bar.
@@ -92,7 +95,7 @@ excluded surfaces as the screen does. Protected video stays black there
 ## 4. The app
 
 - `atrium.toml`: `graphics = "fresco"`, `network = "none"`,
-  `clipboard = true`, `embeds = ["picker"]`, `screen_capture = "ask"`,
+  `clipboard = true`, `embeds = ["picker"]`, `screen-capture = true`,
   `[[opens]] types = ["image/x-atrium-bgra"]`, memory 640M (a 128 MiB
   capture, its PNG, and the preview tiles).
 - Checks a capture before use: `w × h ≤ 2^25`, `stride ≥ 4w`, the memfd
@@ -116,7 +119,7 @@ screenshot [--screen | --window | --area] [--delay SECONDS] -o FILE.png
 ```
 
 It runs in a workspace jail and sends `Intent::Capture` through
-portcullisd (the workspace holds `screen_capture = "ask"`), so the person
+portcullisd (the workspace holds `screen-capture = true`), so the person
 gets the same overlay and press. Without a press it exits 1 after 60 s.
 It writes the PNG to `FILE.png` in the workspace. `--json` prints the size
 and path.
@@ -126,7 +129,7 @@ and path.
 | Step | What | Check |
 |---|---|---|
 | S1 | frescod `OP_CAPTURE`: Forum uid only, sealed memfd, bounds, protected and excluded surfaces | headless frescod test: a non-Forum peer gets `EPERM`; a protected layer and an excluded sheet come out black and grey; a 2^25 + 1 pixel ask is refused |
-| S0 | forum-ctl's `portcullis-peer` capability gate (forum.md F3) | VM: an app without the grant is refused on forum-ctl |
+| S0 | the `screen-capture` capability and forum-wm's `forum-capture/` socket, the app named by the registry, one ask at a time, quiet after two Cancels (built, §10) | host tests: the grant mounts the socket read-only and nothing else does; a person may grant it; the asking rules. VM: an app without the grant can't reach the socket; an unregistered peer is refused |
 | S2 | forum-wm: chords, overlay, `Intent::Capture`, portcullisd `DeliverToApp`, log | VM: Print Screen with no Screenshot running starts it; an app without `screen_capture` is refused; an app that asks gets nothing without the press; a press within 500 ms or without moving onto Take does nothing; an injected Print Screen is ignored; a third ask after two Cancels isn't shown; only forum-wm's uid may `DeliverToApp` |
 | S3 | Screenshot app: checks, PNG, Copy, Save, history | host tests on a synthetic memfd (bad stride, unsealed, too big); VM screenshot |
 | S4 | `screenshot` command through portcullisd | VM: the overlay comes up for the terminal's request; the PNG matches the window's |
@@ -152,9 +155,36 @@ Review: docs/reviews/2026-12-21-screenshot-monitor-passwords-design-review.md
 | SS-H1 clickjacking the overlay | 500 ms and pointer-movement guard, focus, Take beside the region (§2) |
 | SS-M1 receiver not named | the overlay names it; the receiver is the sender, from `portcullis-peer` (§2, §3.2) |
 | SS-M2 delay after consent | delays only for the person's own captures (§2) |
-| SS-M3 which uid | forum-wm's own uid only; forum-ctl's capability gate first, step S0 (§3.1, §7) |
+| SS-M3 which uid | forum-wm's own uid only; app asks on a socket of their own, gated by reachability and named by the registry (§3.2, §10) |
 | SS-M4 toasts and bar in app pictures | greyed; app requests start on the app's own window (§3.2) |
 | SS-L1 repeated asks | one at a time; quiet after two Cancels (§3.2) |
 | SS-L2 who writes the document channel | portcullisd `DeliverToApp`, forum-wm only; the type is fixed to this path (§3.2) |
 | SS-L3 injected keys | real devices and the person's own viewer only, with a check (§3.2, §7) |
 | SS-L4 Fenestra | the person's own viewer is a display, not a capture (§3.3) |
+
+## 10. As built
+
+**S0 (2026-12-21).** The review asked for forum-ctl's capability gate
+first. Reading forum-wm showed forum-ctl is already gated by reachability
+(portcullisd mounts it only for `forum-control`), and that it serves the
+chrome apps, which shouldn't get capture. So app asks got their own
+socket, the pattern of status items:
+
+- `screen-capture` in `[capabilities]` (portcullis-toml), with the consent
+  line "Ask for a picture of the screen; you choose what, and press Take
+  each time" (portcullis-policy). A person may grant it; it is not
+  restricted.
+- portcullis-jail mounts `/atrium/sockets/forum-capture/` read-only into a
+  jail holding it, and read-write into forum-wm's (it serves the socket).
+  The directory is in jaild's socket list and the dev install.
+- `forum_ctl::{ToCapture, FromCapture, CaptureMode}` and
+  `capture_socket_path()`.
+- forum-wm `capture::Asks`: an unnamed caller is refused, one ask per app,
+  two Cancels in a row pause the app's asks until it is opened again.
+  `serve_capture` names the app from the registry and, until S1 and S2,
+  answers "screenshots for apps aren't available yet" without counting it.
+- Tests: portcullis-jail `screen_capture_reaches_forum_wm_read_only`,
+  portcullis-toml `screen_capture_is_a_person_s_grant_not_restricted`,
+  forum-wm `capture::tests` (4). forum-wm type-checks for
+  aarch64-unknown-freebsd (its binary doesn't build on Linux).
+- Not yet run in a VM.

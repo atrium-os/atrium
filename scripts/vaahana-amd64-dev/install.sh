@@ -34,7 +34,7 @@ grep -Fqx 'hw.dmar.enable="1"' /boot/loader.conf.local 2>/dev/null || echo 'hw.d
 for name in atrium_jaild atrium_volumes atrium_portcullisd_bootstrap portcullisd atrium_dev_desktop; do sysrc -q "${name}_enable=YES"; done
 sysrc -q portcullisd_socket=/atrium/sockets/portcullis/portcullis.sock
 sh ./limen-service.sh bin/limend 41-atrium-limend.toml
-for dir in fresco fresco-wm forum-ctl forum-status display-settings notify audio-control media-control removable-media ostiarius-lock network-read network-wifi wifi-nearby vpn-read vpn-use bluetooth-control; do
+for dir in fresco fresco-wm forum-capture forum-ctl forum-status display-settings notify audio-control media-control removable-media ostiarius-lock network-read network-wifi wifi-nearby vpn-read vpn-use bluetooth-control; do
     install -d -m 0755 "/atrium/sockets/$dir"
 done
 install -d /usr/local/share/fonts/ibm-plex

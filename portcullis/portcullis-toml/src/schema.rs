@@ -682,6 +682,12 @@ pub struct Capabilities {
     /// socket. The app never draws in the bar.
     #[serde(rename = "status-item")]
     pub status_item: Option<bool>,
+    /// Ask Forum for a picture of the screen (screenshot.md §3.2), over
+    /// forum-wm's `forum-capture/` socket. Each picture is the person's
+    /// press on Forum's own overlay, which names this app; the app never
+    /// reads the screen.
+    #[serde(rename = "screen-capture")]
+    pub screen_capture: Option<bool>,
     /// The person's printers (printing.md §6.4): add, identify, rename,
     /// share and remove them, and see and clear print history, over
     /// prelumd's `print/` socket. Restricted to the settings app.
@@ -768,7 +774,7 @@ impl Capabilities {
             ("network-configure", self.network_configure), ("vpn-use", self.vpn_use), ("vpn-configure", self.vpn_configure), ("navigator-page", self.navigator_page),
             ("navigator-broker", self.navigator_broker), ("notification-shelf", self.notification_shelf),
             ("removable-files", self.removable_files), ("file-picker", self.file_picker),
-            ("home-files", self.home_files), ("consoles", self.consoles), ("app-grants", self.app_grants), ("open-attachments", self.open_attachments), ("calendar-updates", self.calendar_updates), ("workspaces", self.workspaces), ("bluetooth-control", self.bluetooth_control), ("status-item", self.status_item), ("printers-configure", self.printers_configure),
+            ("home-files", self.home_files), ("consoles", self.consoles), ("app-grants", self.app_grants), ("open-attachments", self.open_attachments), ("calendar-updates", self.calendar_updates), ("workspaces", self.workspaces), ("bluetooth-control", self.bluetooth_control), ("status-item", self.status_item), ("screen-capture", self.screen_capture), ("printers-configure", self.printers_configure),
             ("audio-device", self.audio_device), ("net-fetch", self.net_fetch),
             ("protected-media", self.protected_media), ("network-portal", self.network_portal),
         ];
@@ -778,11 +784,11 @@ impl Capabilities {
     /// The restricted capabilities this asks for (curia.md §13): only the
     /// system policy grants them, never a person from Settings. The
     /// system-only set less what a person may allow an ordinary app
-    /// (`net-fetch`, `protected-media`, `status-item`), plus the
+    /// (`net-fetch`, `protected-media`, `status-item`, `screen-capture`), plus the
     /// validator's other restricted keys.
     pub fn restricted(&self) -> Vec<&'static str> {
         let mut out: Vec<&'static str> = self.system_only().into_iter()
-            .filter(|n| !["net-fetch", "protected-media", "status-item"].contains(n))
+            .filter(|n| !["net-fetch", "protected-media", "status-item", "screen-capture"].contains(n))
             .collect();
         let more = [
             ("tessera-cas-read", self.tessera_cas_read), ("usb-hid", self.usb_hid),
@@ -1055,6 +1061,7 @@ pub fn merge_capabilities(base: &Capabilities, ovr: &Capabilities) -> Capabiliti
         workspace_exec:   ovr.workspace_exec.or(base.workspace_exec),
         bluetooth_control: ovr.bluetooth_control.or(base.bluetooth_control),
         status_item:      ovr.status_item.or(base.status_item),
+        screen_capture:   ovr.screen_capture.or(base.screen_capture),
         printers_configure: ovr.printers_configure.or(base.printers_configure),
         audio_device:     ovr.audio_device.or(base.audio_device),
         net_fetch:        ovr.net_fetch.or(base.net_fetch),
@@ -1128,6 +1135,14 @@ mod merge_tests {
         assert!(!caps("network = \"full\"").declares_nothing());
         assert!(!caps("decoders = []").declares_nothing());
         assert!(!caps("a-key-from-later = true").declares_nothing(), "an unknown key counts");
+    }
+
+    #[test]
+    fn screen_capture_is_a_person_s_grant_not_restricted() {
+        let caps: Capabilities = toml::from_str("screen-capture = true").expect("caps parse");
+        assert_eq!(caps.screen_capture, Some(true));
+        assert!(caps.system_only().contains(&"screen-capture"));
+        assert!(!caps.restricted().contains(&"screen-capture"), "a person may allow it, as for status-item");
     }
 
     #[test]

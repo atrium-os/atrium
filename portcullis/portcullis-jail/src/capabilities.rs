@@ -52,6 +52,12 @@ pub fn apply_all(
     if caps.status_item == Some(true) {
         apply_socket("forum-status.sock", jc, opts);
     }
+    if caps.screen_capture == Some(true) {
+        // forum-wm's capture socket (screenshot.md §3.2): reaching it is the
+        // capability; forum-wm names the app from the launch registry. Read
+        // only: the app connects, and can't touch forum-wm's socket file.
+        apply_client_socket("forum-capture", jc, opts);
+    }
     if caps.printers_configure == Some(true) {
         // prelumd (printing.md §6.4), which knows the settings app by the
         // launch registry and gives it the printers ops, never printing.
@@ -244,6 +250,9 @@ pub fn apply_window_management(jc: &mut JailConfig, opts: &BuildOpts) {
     // And the status-item socket apps with `status-item` reach it through
     // (forum-status-items.md).
     apply_socket("forum-status.sock", jc, opts);
+    // And the capture socket apps with `screen-capture` ask through
+    // (screenshot.md §3.2).
+    apply_socket("forum-capture.sock", jc, opts);
     // And the settings socket Curia reaches with `display-settings`.
     apply_socket("display-settings.sock", jc, opts);
 }
@@ -473,6 +482,20 @@ mod tests {
     }
 
     #[test]
+    fn screen_capture_reaches_forum_wm_read_only() {
+        let dir = PathBuf::from("/atrium/sockets/forum-capture");
+        let mut caps = Capabilities::default();
+        let mut j = jc();
+        apply_all(&caps, &mut j, &opts()).unwrap();
+        assert!(!j.mounts.iter().any(|m| m.src == dir), "no grant, no socket");
+        caps.screen_capture = Some(true);
+        let mut j = jc();
+        apply_all(&caps, &mut j, &opts()).unwrap();
+        let m = j.mounts.iter().find(|m| m.src == dir).expect("the capture socket");
+        assert_eq!(m.opts, ["ro"], "the app can't touch forum-wm's socket file");
+    }
+
+    #[test]
     fn graphics_fresco_mounts_socket_and_unhides_dev() {
         let mut j = jc();
         apply_graphics("fresco", &mut j, &opts()).unwrap();
@@ -529,12 +552,13 @@ mod tests {
         // the window-management grant), forum-ctl (which the WM serves to
         // chrome), forum-status (which the WM serves, so it must reach it) and
         // display-settings (which it serves to Curia).
-        assert_eq!(j.mounts.len(), 4);
+        assert_eq!(j.mounts.len(), 5);
         let srcs: Vec<_> = j.mounts.iter().map(|m| m.src.clone()).collect();
         assert!(srcs.contains(&PathBuf::from("/atrium/sockets/fresco-wm")));
         assert!(srcs.contains(&PathBuf::from("/atrium/sockets/forum-ctl")));
         assert!(srcs.contains(&PathBuf::from("/atrium/sockets/forum-status")));
         assert!(srcs.contains(&PathBuf::from("/atrium/sockets/display-settings")));
+        assert!(srcs.contains(&PathBuf::from("/atrium/sockets/forum-capture")));
     }
 
     #[test]
