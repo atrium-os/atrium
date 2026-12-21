@@ -142,6 +142,23 @@ pub fn write<M: Mem>(
     Ok(Ok(()))
 }
 
+/// The registers these words are, in the order of [`words`], if they
+/// are as many as that.
+#[must_use]
+pub fn from_words(words: &[u64]) -> Option<Registers> {
+    let (general, rest) = words.split_at_checked(16)?;
+    let [instruction, flags, fs_base, gs_base] = rest else {
+        return None;
+    };
+    Some(Registers {
+        general: general.try_into().ok()?,
+        instruction: *instruction,
+        flags: *flags,
+        fs_base: *fs_base,
+        gs_base: *gs_base,
+    })
+}
+
 /// The registers saved at `area`.
 ///
 /// # Errors
@@ -151,18 +168,7 @@ pub fn read<M: Mem>(mem: &M, area: Phys) -> Result<Registers, Fault> {
     for (i, word) in (0u64..).zip(words.iter_mut()) {
         *word = mem.load(area.word(i).ok_or(Fault::BadAddress(area.raw()))?)?;
     }
-    let mut r = Registers::default();
-    let (general, rest) = words.split_at(16);
-    for (to, from) in r.general.iter_mut().zip(general) {
-        *to = *from;
-    }
-    if let [instruction, flags, fs_base, gs_base] = rest {
-        r.instruction = *instruction;
-        r.flags = *flags;
-        r.fs_base = *fs_base;
-        r.gs_base = *gs_base;
-    }
-    Ok(r)
+    from_words(&words).ok_or(Fault::BadAddress(area.raw()))
 }
 
 /// The flags a thread that ran may come back with: its own

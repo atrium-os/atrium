@@ -504,9 +504,13 @@ impl Core {
             limit: (VECTORS * 16 - 1) as u16,
             base: interrupts,
         };
-        // SAFETY: the one caller is `columen_kernel::boot`, after it
-        // wrote both tables with the hardware layer's words and
-        // looked at the mapping of every page they name: the code
+        // SAFETY: there are two callers. `columen_kernel::boot`,
+        // after it wrote both tables with the hardware layer's words
+        // and looked at the mapping of every page they name; and the
+        // image's first lines, with the tables of
+        // `columen_hal::descriptors::Early`, filled for the address
+        // they are at, in memory of the loader's stack that is
+        // mapped writable and kept for good. In both: the code
         // segment is 64-bit code for ring 0, as the one running; the
         // data segment is loaded into SS, DS and ES, nothing into FS
         // and GS, and no local segment table; the task state segment is there, not busy, and

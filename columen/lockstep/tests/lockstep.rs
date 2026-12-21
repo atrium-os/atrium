@@ -2958,6 +2958,10 @@ impl Hardware for Hw {
             None => self.dropped += 1,
         }
     }
+
+    fn registers_ok(_: &[u64]) -> bool {
+        true
+    }
 }
 
 /// What the run with cores saw.

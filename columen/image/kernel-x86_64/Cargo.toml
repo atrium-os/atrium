@@ -28,6 +28,9 @@ standard-form = ["columen-arch-x86_64/standard-form"]
 # Smoke images that end in a fault of the kernel's, made on purpose:
 # an instruction that is none, and a stack that runs over.
 smoke-undefined = ["smoke"]
+# The same instruction before the kernel has made any table of its
+# own: the first tables of the image take the fault.
+smoke-early = ["smoke"]
 smoke-overflow = ["smoke"]
 
 [lints.rust]

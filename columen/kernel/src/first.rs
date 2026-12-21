@@ -29,7 +29,9 @@
 use crate::{Booted, Platform, Told};
 use columen_abi::boot::{Contents, Header as InfoHeader, Object, What};
 use columen_abi::{Access, ObjectType};
-use columen_core::{First, Header, Kernel, Mem, Progress, SlotName, Stop, ROOT_CNODE_INDEX};
+use columen_core::{
+    First, Hardware, Header, Kernel, Mem, Progress, SlotName, Stop, ROOT_CNODE_INDEX,
+};
 use columen_hal::acpi::Bytes;
 use columen_hal::elf::{self, File, Image, Segment};
 use columen_hal::paging::{Use, PAGE};
@@ -389,7 +391,7 @@ fn block(told: &Told, need: u64) -> Option<usize> {
 /// What the kernel proper refuses with, as the outer error; the
 /// value refused, as the inner one, for which the caller's answer is
 /// `BadArgument`.
-pub fn write_registers<M: Mem>(
+pub fn write_registers<M: Mem, H: Hardware>(
     k: &mut Kernel<M>,
     thread: SlotName,
     given: &Registers,
@@ -398,7 +400,7 @@ pub fn write_registers<M: Mem>(
         Ok(cleaned) => cleaned,
         Err(refused) => return Ok(Err(refused)),
     };
-    k.write_registers(thread, &registers::words(&cleaned))?;
+    k.write_registers::<H>(thread, &registers::words(&cleaned))?;
     Ok(Ok(()))
 }
 
@@ -408,7 +410,7 @@ pub fn write_registers<M: Mem>(
 /// # Errors
 /// [`Refused`]. What was made until then stays in the root CNode:
 /// the boot stops there.
-pub fn build<M: Mem, F: File + ?Sized>(
+pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     k: &mut Kernel<M>,
     root: Header,
     told: &Told,
@@ -512,7 +514,7 @@ pub fn build<M: Mem, F: File + ?Sized>(
     {
         *argument = INFO;
     }
-    match write_registers(b.k, thread, &start) {
+    match write_registers::<M, H>(b.k, thread, &start) {
         Ok(Ok(())) => {}
         Ok(Err(refused)) => return Err(Refused::Registers(refused)),
         Err(stop) => return Err(Refused::Call(Step::WriteRegisters, stop)),
@@ -640,10 +642,13 @@ impl<B: Bytes> File for Carried<'_, B> {
 ///
 /// # Errors
 /// [`Refused`].
-pub fn build_from<P: Platform>(booted: &mut Booted<P::Words>, p: &P) -> Result<Cell, Refused> {
+pub fn build_from<P: Platform, H: Hardware>(
+    booted: &mut Booted<P::Words>,
+    p: &P,
+) -> Result<Cell, Refused> {
     let (base, bytes) = booted.told.task.ok_or(Refused::NoFile)?;
     let memory = Firmware::new(p.words(), p.direct());
     let file = Carried::new(&memory, base, bytes).ok_or(Refused::File)?;
     let seed = core::mem::take(&mut booted.seed);
-    build(&mut booted.kernel, booted.root, &booted.told, seed, &file)
+    build::<_, _, H>(&mut booted.kernel, booted.root, &booted.told, seed, &file)
 }

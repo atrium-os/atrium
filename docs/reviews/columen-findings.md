@@ -3057,3 +3057,23 @@ found; six escaped first and got assertions: a word of the boot information
 skipped when its value is zero, the access of an image segment, the bound of
 the carried file, the bytes of the cores' memory in the list, keeping the file
 out of free memory, and the check that the file is mapped.
+
+Review of part 2 (351bd36): no High. Taken in the same day:
+
+- The judge of a thread's registers is where the words are stored
+  (`Hardware::registers_ok`, asked by the core's `write_registers`), not in each
+  caller.
+- **C-H3d-4 (reviewer, closed).** A fault before the kernel's own tables reset
+  the machine without a word. The image loads first tables of its own
+  (`descriptors::Early`); the smoke run makes such a fault and reads the line.
+- **C-H3d-5 (reviewer, partly open).** The stack check fails closed on what it
+  cannot read, follows the call graph, refuses recursion, bounds the deepest
+  path of each entry, and has three planted controls in every image build.
+  Open: calls through pointers (text formatting) are bounded by an assumption
+  of three nested levels, not by proof; no second source for frame sizes on a
+  stable compiler. A kernel that formats no text on the trap path would close
+  the first.
+- Root task addresses stay fixed; they are all in the boot information.
+
+Planted faults for these: 8 (judge left out of the core, judge that accepts
+everything or short words, five in the early tables), all found.

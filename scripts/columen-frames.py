@@ -1,20 +1,38 @@
 #!/usr/bin/env python3
-"""The stack frames of Columen's kernel image (hardware layer design §5b, H3-1).
+"""The stack of Columen's kernel image (hardware layer design §5b, H3-1).
 
-Usage: python3 scripts/columen-frames.py KERNEL [LIMIT]
+Usage: python3 scripts/columen-frames.py KERNEL [--planted frame|cycle|move]
 
-A core's stack for calls and traps is 16 KiB with an unmapped page below. This
-reads the disassembly of the image and adds up, for each function, what it takes
-from the stack pointer. A function that takes LIMIT bytes (4096) or more fails
-the build, unless it is one of the few that only ever run while the kernel boots,
-on the loader's stack, which is larger; those are named here, and each has a
-limit of its own. Prints the largest frame outside that list.
+A core's stack for calls and traps is 16 KiB with an unmapped page below, the
+stacks of its own that some faults are taken on are 8 KiB, and the boot runs on
+the loader's stack. This reads the disassembly of the image and
 
-It is a bound on each frame and not on the depth of calls: the test image prints
-how deep the boot core's stack was actually used.
+- adds up, for each function, what it takes from the stack pointer: what it
+  pushes, what it subtracts (in a loop too), what it aligns away. A function
+  that moves the stack pointer in any way not known here fails the build,
+  unless it is one of the few pieces of entry code named below. A function that
+  takes 4096 bytes or more fails it too, unless it only ever runs while
+  the kernel boots (named below, each with a limit of its own);
+- follows every call and jump from one function to another. A function that can
+  reach itself fails the build, but for those named below with how deep they
+  go;
+- adds up the deepest path from each place the kernel is entered at, and
+  compares it with the stack that entry runs on.
+
+Calls through a pointer are the limit of the method. One whose pointer is a
+constant of the image is followed. For any other, the callee is taken to be the
+deepest of the functions whose address the image keeps anywhere, and such calls
+are taken to nest at most INDIRECT_LEVELS deep, which is what formatting a line
+of text takes (the line, a value's own formatter, the writer). That is an
+assumption and not a proof: the test image prints how deep the boot core's
+stack was actually used, and the smoke boot compares it.
+
+With --planted, a fault is added to what was read, and the image must be
+refused: the build of an image runs each as this script's own control.
 """
 import os
 import re
+import struct
 import subprocess
 import sys
 
@@ -23,7 +41,7 @@ import sys
 # whose size is read from the loader's source: the other half is for
 # everything they call.
 BOOT_ONLY = {
-    r"^_start$": 16384,
+    r"^_start$": 24576,
     r"^columen_kernel::boot::<": 65536,
     r"^<columen_hal::memory::Free>::(from_regions|mapped)::<": 8192,
 }
@@ -36,55 +54,277 @@ def loader_stack() -> int:
     return int(found.group(1)) * 4096 if found else 0
 
 
-def frames_of(text: str) -> dict:
-    """What each function takes from the stack pointer.
+
+# Entry code that sets the stack pointer itself, by function and instruction.
+OWN_MOVES = [
+    (r"^columen_call(_32)?$", r"^mov\s+%gs:0x[0-9a-f]+,%rsp$"),
+    (r"^columen_entered$", r"^lea\s+-0x[0-9a-f]+\(%rdi\),%rsp$"),
+    # `Core::run_on` and `Core::leave`, inlined: each leaves the stack for good.
+    (r"^_start$", r"^mov\s+%r\d+,%rsp$"),
+    (r"^columen_kernel::user::start$", r"^mov\s+%r\d+,%rsp$"),
+]
+# The entry code itself: the processor jumps there and no function calls it,
+# whoever keeps its address. What it pushes is counted with the trap entry.
+ENTRY_CODE = r"^columen_(stubs|call|call_32|entered)$"
+# Functions that call themselves, and how many of them can be on the stack.
+RECURSION = {
+    # One for each level of tables.
+    r"^columen_hal::paging::check_table::<": 4,
+    # Only in the smoke image that is built to run over its stack, which it
+    # does: the count is not a bound there.
+    r"^columen_kernel::sink$": 1,
+}
+# How deep calls through pointers are taken to nest.
+INDIRECT_LEVELS = 3
+# Where the kernel is entered, and the stack each entry has. The trap entry
+# is counted on the smallest stack it can be on, with the registers the entry
+# code pushes before it.
+ENTRY_PUSHED = 22 * 8 + 16
+ROOTS = [
+    (r"^_start$", "the loader's stack", None, 0),
+    (r"^columen_kernel::on_own_stack$", "a core's call stack", 16384, 0),
+    (r"^columen_trap$", "a core's stack for one fault", 8192, ENTRY_PUSHED),
+]
+
+
+# What `--planted` adds to the disassembly it read: each is a fault this
+# script must refuse the image for, and the image's build runs all of them.
+PLANTED = {
+    # A frame of 9 KiB, taken in a loop.
+    "frame": """
+ffffffff8ff00000 <planted_frame>:
+ffffffff8ff00000:\tmov    %rsp,%r11
+ffffffff8ff00003:\tsub    $0x2000,%r11
+ffffffff8ff0000a:\tsub    $0x1000,%rsp
+ffffffff8ff00011:\tmovq   $0x0,(%rsp)
+ffffffff8ff00019:\tcmp    %r11,%rsp
+ffffffff8ff0001c:\tjne    ffffffff8ff0000a <planted_frame+0xa>
+ffffffff8ff0001e:\tsub    $0x400,%rsp
+ffffffff8ff00025:\tret
+""",
+    # Two functions that call each other.
+    "cycle": """
+ffffffff8ff00000 <planted_one>:
+ffffffff8ff00000:\tcall   ffffffff8ff00010 <planted_two>
+ffffffff8ff00005:\tret
+
+ffffffff8ff00010 <planted_two>:
+ffffffff8ff00010:\tcall   ffffffff8ff00000 <planted_one>
+ffffffff8ff00015:\tret
+""",
+    # A frame whose size is not in the instruction.
+    "move": """
+ffffffff8ff00000 <planted_move>:
+ffffffff8ff00000:\tsub    %rax,%rsp
+ffffffff8ff00003:\tret
+""",
+}
+
+
+class Unknown(Exception):
+    """Something in the image this script cannot account for."""
+
+
+def parse(text: str):
+    """The functions of a disassembly: name to instructions, and address to name."""
+    functions = {}
+    starts = {}
+    name = None
+    for line in text.splitlines():
+        found = re.match(r"^([0-9a-f]+) <(.*)>:$", line)
+        if found:
+            name = found.group(2)
+            if name in functions:
+                name = f"{name}@{found.group(1)}"
+            functions[name] = []
+            starts[int(found.group(1), 16)] = name
+            continue
+        found = re.match(r"^\s*([0-9a-f]+):\t(.*)$", line)
+        if found and name is not None:
+            functions[name].append(found.group(2).strip())
+    return functions, starts
+
+
+def frame_of(name: str, instructions: list) -> int:
+    """What a function takes from the stack pointer.
 
     A frame of more than a few pages is taken in a loop, a page at a time
     down to an address worked out first in r11: the size is the number
     taken from r11, and the loop's own page is not counted again.
     """
-    frames = {}
-    name = None
+    taken = 0
     loop = False
-    for line in text.splitlines():
-        found = re.match(r"^[0-9a-f]+ <(.*)>:$", line)
-        if found:
-            name = found.group(1)
-            frames.setdefault(name, 0)
-            loop = False
+    for text in instructions:
+        if re.match(r"^push", text):
+            taken += 8
             continue
-        if name is None:
-            continue
-        found = re.search(r"\bsub\s+\$0x([0-9a-f]+),%r11", line)
+        found = re.match(r"^sub\s+\$0x([0-9a-f]+),%r11$", text)
         if found:
-            frames[name] += int(found.group(1), 16)
+            taken += int(found.group(1), 16)
             loop = True
             continue
-        if loop and re.search(r"\bcmp\s+%r11,%rsp", line):
+        if re.match(r"^cmp\s+%r11,%rsp$", text):
             loop = False
             continue
-        found = re.search(r"\bsub\s+\$0x([0-9a-f]+),%rsp", line)
-        if found and not loop:
-            frames[name] += int(found.group(1), 16)
-        # Any other way of moving the stack pointer down is not known here.
-        if re.search(r"\bsub\s+%\w+,%rsp", line):
-            frames[name] += 1 << 40
-    return frames
+        if not re.search(r",%rsp$", text) or re.match(r"^(cmp|test)\b", text):
+            continue
+        found = re.match(r"^sub\s+\$0x([0-9a-f]+),%rsp$", text)
+        if found:
+            size = int(found.group(1), 16)
+            if size >= 1 << 31:
+                raise Unknown(f"{name}: {text}")
+            if not loop:
+                taken += size
+            continue
+        found = re.match(r"^and\s+\$0xffffffffffffff([0-9a-f]{2}),%rsp$", text)
+        if found:
+            taken += 256 - int(found.group(1), 16)
+            continue
+        found = re.match(r"^add\s+\$0x([0-9a-f]+),%rsp$", text)
+        if found and int(found.group(1), 16) < 1 << 31:
+            continue
+        # A frame pointer's way back.
+        if re.match(r"^(mov\s+%rbp|lea\s+-0x[0-9a-f]+\(%rbp\)),%rsp$", text):
+            continue
+        if any(re.search(f, name) and re.match(i, text) for f, i in OWN_MOVES):
+            continue
+        raise Unknown(f"{name} moves the stack pointer in a way not known: {text}")
+    return taken
+
+
+def constants(path: str):
+    """The read-only words of the image by address, 8 bytes each."""
+    words = {}
+    with open(path, "rb") as image:
+        data = image.read()
+    if data[:6] != b"\x7fELF\x02\x01":
+        raise Unknown("the image is not a 64-bit little-endian ELF file")
+    where, each, count = (
+        struct.unpack_from("<Q", data, 32)[0],
+        struct.unpack_from("<H", data, 54)[0],
+        struct.unpack_from("<H", data, 56)[0],
+    )
+    for n in range(count):
+        kind, flags, offset, address, _, size = struct.unpack_from("<IIQQQQ", data, where + n * each)
+        if kind != 1 or flags & 1:
+            continue
+        for at in range(0, size - 7, 8):
+            words[address + at] = struct.unpack_from("<Q", data, offset + at)[0]
+    return words
+
+
+def calls_of(functions: dict, starts: dict, words: dict):
+    """Whom each function calls or jumps to, and how often through a pointer
+    that is no constant of the image."""
+    direct = {name: set() for name in functions}
+    pointers = {name: 0 for name in functions}
+    for name, instructions in functions.items():
+        for text in instructions:
+            found = re.match(r"^(call|jmp)\s+([0-9a-f]+) <", text)
+            if found:
+                target = starts.get(int(found.group(2), 16))
+                if target is None:
+                    if found.group(1) == "call":
+                        raise Unknown(f"{name} calls into the middle of a function: {text}")
+                    continue
+                if target != name or found.group(1) == "call":
+                    direct[name].add(target)
+                continue
+            if not re.match(r"^(call|jmp)\s+\*", text):
+                if re.match(r"^(call|jmp)\b", text):
+                    raise Unknown(f"{name}: {text}")
+                continue
+            # A table of places inside the function itself.
+            if re.match(r"^jmp\s+\*-?(0x[0-9a-f]+)?\(,%\w+,8\)$", text):
+                continue
+            found = re.match(r"^call\s+\*0x[0-9a-f]+\(%rip\)\s+# ([0-9a-f]+) <", text)
+            target = starts.get(words.get(int(found.group(1), 16))) if found else None
+            if target is not None:
+                direct[name].add(target)
+            else:
+                pointers[name] += 1
+    return direct, pointers
+
+
+def depths(functions, frames, direct, pointers, kept):
+    """The deepest each function can go, with calls through pointers nesting
+    up to INDIRECT_LEVELS; fails on a function that can reach itself."""
+    often = {}
+    for name in functions:
+        for pattern, most in RECURSION.items():
+            if re.search(pattern, name):
+                often[name] = most
+    state = {}
+    order = []
+    for root in functions:
+        if root in state:
+            continue
+        stack = [(root, iter(sorted(direct[root])))]
+        state[root] = 1
+        while stack:
+            name, rest = stack[-1]
+            for callee in rest:
+                if callee == name and name in often:
+                    continue
+                if state.get(callee) == 1:
+                    raise Unknown(f"{name[:120]} can reach itself through {callee[:120]}")
+                if callee not in state:
+                    state[callee] = 1
+                    stack.append((callee, iter(sorted(direct[callee]))))
+                    break
+            else:
+                state[name] = 2
+                order.append(name)
+                stack.pop()
+    levels = []
+    through = 0
+    for _ in range(INDIRECT_LEVELS + 1):
+        deep = {}
+        for name in order:
+            below = max((deep[c] for c in direct[name] if c != name), default=0)
+            if pointers[name]:
+                below = max(below, through)
+            deep[name] = (frames[name] + 8) * often.get(name, 1) + below
+        levels.append(deep)
+        through = max((deep[name] for name in kept), default=0)
+    return levels[-1], levels[0]
 
 
 def main() -> int:
-    if len(sys.argv) not in (2, 3):
+    planted = None
+    if len(sys.argv) == 4 and sys.argv[2] == "--planted" and sys.argv[3] in PLANTED:
+        planted = sys.argv[3]
+    elif len(sys.argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    limit = int(sys.argv[2]) if len(sys.argv) == 3 else 4096
+    limit = 4096
     text = subprocess.run(
         ["objdump", "-d", "--no-show-raw-insn", "-C", sys.argv[1]],
         capture_output=True, text=True, check=True,
     ).stdout
-    frames = frames_of(text)
-    # A disassembly that could not be read must not pass as "no large frame".
-    if len(frames) < 50 or "_start" not in frames or "columen_trap" not in frames:
-        print(f"columen-frames: {len(frames)} functions read, or the entry is missing", file=sys.stderr)
+    if planted is not None:
+        text += PLANTED[planted]
+    try:
+        functions, starts = parse(text)
+        # A disassembly that could not be read must not pass as "no large frame".
+        if len(functions) < 50:
+            raise Unknown(f"only {len(functions)} functions read")
+        frames = {name: frame_of(name, instructions) for name, instructions in functions.items()}
+        words = constants(sys.argv[1])
+        direct, pointers = calls_of(functions, starts, words)
+        kept = {starts[word] for word in words.values() if word in starts}
+        for instructions in functions.values():
+            for line in instructions:
+                found = re.match(r"^lea\s+-?0x[0-9a-f]+\(%rip\),%\w+\s+# ([0-9a-f]+) <", line)
+                if found and int(found.group(1), 16) in starts:
+                    kept.add(starts[int(found.group(1), 16)])
+        kept = {name for name in kept if not re.search(ENTRY_CODE, name)}
+        for name in functions:
+            if re.search(ENTRY_CODE, name):
+                frames[name] = 0
+        deep, plain = depths(functions, frames, direct, pointers, kept)
+    except Unknown as unknown:
+        print(f"columen-frames: {unknown}", file=sys.stderr)
         return 1
     bad = []
     largest = (0, "")
@@ -107,9 +347,23 @@ def main() -> int:
     if boot == 0 or boot > stack // 2:
         print(f"columen-frames: the boot's own frames take {boot} bytes of the loader's stack of {stack}", file=sys.stderr)
         return 1
-    print(f"largest frame {largest[0]} bytes of {limit} allowed, {len(frames)} functions: {largest[1][:120]}")
+    print(f"largest frame {largest[0]} bytes of {limit} allowed, {len(functions)} functions: {largest[1][:120]}")
     print(f"the boot's own frames take {boot} bytes of the loader's stack of {stack}")
-    return 0
+    through = sum(1 for n in pointers.values() if n)
+    print(f"{sum(pointers.values())} calls through pointers in {through} functions, {len(kept)} functions they can lead to")
+    failed = False
+    for pattern, what, most, pushed in ROOTS:
+        names = [name for name in functions if re.search(pattern, name)]
+        if len(names) != 1:
+            print(f"columen-frames: {len(names)} functions are the entry {pattern}", file=sys.stderr)
+            return 1
+        most = stack if most is None else most
+        need = deep[names[0]] + pushed
+        print(f"{names[0]}: at most {need} bytes of {most} on {what} ({plain[names[0]] + pushed} without calls through pointers)")
+        if need > most:
+            print(f"columen-frames: {names[0]} can take {need} bytes of {what}, which has {most}", file=sys.stderr)
+            failed = True
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

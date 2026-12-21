@@ -155,6 +155,12 @@ pub trait Hardware {
     /// save them into the thread given, or with none drop them (their
     /// thread is gone).
     fn unload_registers<M: Mem>(&mut self, mem: &M, core: u32, into: Option<Header>);
+    /// Whether a thread may be given these registers: whether the
+    /// machine can leave for a thread that has them without a fault
+    /// of the kernel's. The kernel proper keeps the words and does
+    /// not know what they mean; it asks here before it keeps any
+    /// (`Thread.WriteRegisters`), whoever makes the call.
+    fn registers_ok(words: &[u64]) -> bool;
 }
 
 /// How a call made by a core ended.

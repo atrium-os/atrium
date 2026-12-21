@@ -15,7 +15,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 46
+gate_begin columen-smoke 50
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 command -v qemu-system-x86_64 >/dev/null 2>&1 || gate_abort "qemu-system-x86_64 is not installed"
@@ -171,5 +171,17 @@ check "the kernel said it was a double fault" 1 \
 check "the fault was at the unmapped page below the stack" 1 \
     "$(has '^columen:   cs 0x8 ss 0x10 rflags 0x[0-9a-f]* rsp 0xfffffffec000[01][0-9a-f][0-9a-f][0-9a-f] address 0xfffffffec0000[0-9a-f][0-9a-f][0-9a-f] ')"
 check "nothing ran after the fault" 0 "$( [ "$(has 'TEST next, a stack that runs over')" = 1 ] && has 'TEST FAILED\|columen: idle' || echo missing)"
+
+# A fault before the kernel has made its own tables is taken through
+# the image's first ones: said, with the stack it was taken on (the
+# loader's, no core's), and the machine stops.
+EARLY="$(sh "$ROOT/scripts/columen-image.sh" --smoke-early)" || gate_abort "the images did not build"
+boot "$EARLY" "$LOG.early"
+check "an early fault: the run ended through the exit port, stopped" 35 "$code"
+check "the kernel said which fault and where, before it had a table of its own" 1 \
+    "$(has "^columen: STOP an entry on a stack that is no core's: vector 6 (invalid opcode), error 0x0, at 0xffffffff8[0-9a-f]*\$")"
+check "the stack that ran then was the loader's" 1 \
+    "$(has '^columen:   cs 0x8 ss 0x10 rflags 0x[0-9a-f]* rsp 0xffffffff3ff[c-f][0-9a-f]* ')"
+check "nothing ran after the early fault" 0 "$( [ "$(has 'TEST next, an instruction that is none, early')" = 1 ] && has 'TEST FAILED\|processor ok' || echo missing)"
 echo "serial log: $LOG"
 gate_end

@@ -1668,6 +1668,29 @@ mod first_cell {
             self.registers.push((core, thread.at().raw()));
         }
         fn unload_registers<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
+        fn registers_ok(_: &[u64]) -> bool {
+            true
+        }
+    }
+
+    /// The machine as the image has it, for what it says of a
+    /// thread's registers; its processor is never used here.
+    type Real = columen_hal::x86_64::Machine<NoCpu>;
+    struct NoCpu;
+
+    impl columen_hal::x86_64::Cpu for NoCpu {
+        fn write_root(&mut self, _: columen_hal::x86_64::TopTable) {}
+        fn forget_page(&mut self, _: u64) {}
+        fn write_msr(&mut self, _: u32, _: u64) {}
+        fn save(&mut self, _: u64, _: u64) {}
+        fn restore(&mut self, _: u64, _: u64) -> bool {
+            true
+        }
+        fn fill_return_stack(&mut self) {}
+        fn load_word(&self, _: u64) -> u64 {
+            0
+        }
+        fn store_word(&mut self, _: u64, _: u64) {}
     }
 
     const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
@@ -1722,7 +1745,7 @@ mod first_cell {
     fn built() -> (Machine, Booted<Memory>, Cell, Vec<u8>) {
         let file = elf(ENTRY, &parts());
         let (m, mut b, _) = booted(&file);
-        let cell = first::build_from(&mut b, &m).unwrap();
+        let cell = first::build_from::<_, Real>(&mut b, &m).unwrap();
         (m, b, cell, file)
     }
 
@@ -2086,14 +2109,14 @@ mod first_cell {
         let good = registers::read(b.kernel.mem(), area).unwrap();
         // The thread may run: its registers are not to be written.
         assert_eq!(
-            first::write_registers(&mut b.kernel, thread, &good),
+            first::write_registers::<_, Real>(&mut b.kernel, thread, &good),
             Err(Stop::Refused(Error::NotReady))
         );
         b.kernel.suspend(thread).unwrap();
         let mut flags = good;
         flags.flags = u64::MAX;
         assert_eq!(
-            first::write_registers(&mut b.kernel, thread, &flags),
+            first::write_registers::<_, Real>(&mut b.kernel, thread, &flags),
             Ok(Ok(()))
         );
         let kept = registers::read(b.kernel.mem(), area).unwrap();
@@ -2118,14 +2141,25 @@ mod first_cell {
             let mut bad = good;
             change(&mut bad);
             assert_eq!(
-                first::write_registers(&mut b.kernel, thread, &bad),
+                first::write_registers::<_, Real>(&mut b.kernel, thread, &bad),
                 Ok(Err(refused))
             );
             assert_eq!(m.memory.words.borrow().clone(), before, "{refused:x?}");
+            // A caller that leaves the cleaning out is refused by the
+            // kernel proper, which asks the machine itself; so is one
+            // that gives fewer words than the registers are.
+            let words = registers::words(&bad);
+            for given in [&words[..], &registers::words(&good)[..19], &[][..]] {
+                assert!(matches!(
+                    b.kernel.write_registers::<Real>(thread, given),
+                    Err(columen_core::Stop::Refused(columen_abi::Error::BadArgument))
+                ));
+                assert_eq!(m.memory.words.borrow().clone(), before, "{refused:x?}");
+            }
             // Past the check, the words are kept as given, and the
             // way out is where they are refused.
             b.kernel
-                .write_registers(thread, &registers::words(&bad))
+                .write_registers::<Loads>(thread, &registers::words(&bad))
                 .unwrap();
             let read = registers::read(b.kernel.mem(), area).unwrap();
             assert_eq!(read, bad);
@@ -2137,7 +2171,7 @@ mod first_cell {
                 !matches!(refused, registers::Refused::Stack(_)),
                 "{refused:x?}"
             );
-            first::write_registers(&mut b.kernel, thread, &kept)
+            first::write_registers::<_, Real>(&mut b.kernel, thread, &kept)
                 .unwrap()
                 .unwrap();
         }
@@ -2158,7 +2192,7 @@ mod first_cell {
                 let block_end = block.base + (1 << block.bits);
                 assert!(block_end <= at || end <= block.base, "{block:x?}");
             }
-            first::build_from(&mut b, &m).unwrap();
+            first::build_from::<_, Real>(&mut b, &m).unwrap();
             assert_eq!(bytes_at(&m.memory, at, file.len()), file, "{at:#x}");
         }
         // A file where the map has no memory stops the boot.
@@ -2216,7 +2250,10 @@ mod first_cell {
     fn the_right_to_write_frames_ends_with_the_first_cell() {
         let (m, mut b, _, _) = built();
         assert!(b.kernel.first_cell().is_none());
-        assert_eq!(first::build_from(&mut b, &m), Err(Refused::NotFirst));
+        assert_eq!(
+            first::build_from::<_, Real>(&mut b, &m),
+            Err(Refused::NotFirst)
+        );
     }
 
     #[test]
@@ -2227,13 +2264,16 @@ mod first_cell {
         let (b, _) = run(&mut m);
         let mut b = b.unwrap();
         assert_eq!(b.told.task, None);
-        assert_eq!(first::build_from(&mut b, &m), Err(Refused::NoFile));
+        assert_eq!(
+            first::build_from::<_, Real>(&mut b, &m),
+            Err(Refused::NoFile)
+        );
         assert!(b.kernel.first_cell().is_some());
 
         let refused = |parts: &[Part], entry: u64| {
             let (m, mut b, _) = booted(&elf(entry, parts));
             let before = m.memory.words.borrow().clone();
-            let r = first::build_from(&mut b, &m);
+            let r = first::build_from::<_, Real>(&mut b, &m);
             assert_eq!(*m.memory.words.borrow(), before, "nothing is written");
             assert!(b.kernel.first_cell().is_some());
             r.unwrap_err()

@@ -12,7 +12,7 @@
 
 use columen_arch_x86_64::entry::Entered;
 use columen_arch_x86_64::{Core, Direct, Io};
-use columen_hal::descriptors::{vector, Frame};
+use columen_hal::descriptors::{vector, Early, Frame};
 use columen_hal::features::control::Registers;
 #[cfg(feature = "test")]
 use columen_hal::uart::Ports;
@@ -137,6 +137,31 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
     let core = unsafe { Core::take(direct) };
     let mut serial = Serial::start(core.io(), COM1);
     let mut machine = Machine { core };
+    // Until the boot has made the kernel's own tables, a fault is
+    // taken through these: said, and the machine stops. They are on
+    // this function's stack, which is the loader's and stays mapped,
+    // and this function never returns, so they are there for as long
+    // as the processor is told of them.
+    let mut early = Early::empty();
+    let at = u64::try_from(core::ptr::from_mut(&mut early).addr()).unwrap_or(1);
+    match early.fill(at, |vector| machine.core.entry(vector)) {
+        Some((segments, interrupts)) => machine.core.load_tables(segments, interrupts),
+        None => {
+            let _ = writeln!(serial, "columen: STOP no place for the first tables");
+            loop {
+                machine.core.halt();
+            }
+        }
+    }
+    #[cfg(feature = "smoke-early")]
+    {
+        let _ = writeln!(
+            serial,
+            "columen: TEST next, an instruction that is none, early"
+        );
+        machine.core.undefined();
+        let _ = writeln!(serial, "columen: TEST FAILED the kernel went on after it");
+    }
     // The words the image script looks for: in a test image, in a
     // smoke image, and in no other.
     #[cfg(feature = "test")]

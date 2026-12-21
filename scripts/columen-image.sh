@@ -2,7 +2,7 @@
 # Build Columen's images for x86-64: the kernel, then the UEFI loader
 # with the kernel inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-undefined | --smoke-overflow]
+# Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-undefined | --smoke-overflow | --smoke-early]
 #   --test   a build that after the boot makes exceptions on purpose,
 #            says how each went and ends the run through an
 #            emulator's exit port. For a machine with every feature
@@ -11,10 +11,11 @@
 #            runs without the processor features such an emulator
 #            lacks, says so on the serial port, and ends the run
 #            through the emulator's exit port. Never a kernel to run.
-#   --smoke-undefined, --smoke-overflow
+#   --smoke-undefined, --smoke-overflow, --smoke-early
 #            smoke builds that after the boot make a fault of the
 #            kernel's on purpose: an instruction that is none, a
-#            stack that runs over. Each must stop and say where.
+#            stack that runs over, the first again before the kernel
+#            has tables of its own. Each must stop and say where.
 #
 # Not part of the regular Atrium build. Needs the Rust targets
 # x86_64-unknown-none and x86_64-unknown-uefi for the toolchain that
@@ -28,7 +29,7 @@ LOADER_FEATURES=""
 NAME=""
 for arg in "$@"; do
     case "$arg" in
-        --smoke | --smoke-undefined | --smoke-overflow)
+        --smoke | --smoke-undefined | --smoke-overflow | --smoke-early)
             FEATURES="--features ${arg#--}"
             LOADER_FEATURES="--features smoke"
             NAME="${arg#--}"
@@ -37,7 +38,7 @@ for arg in "$@"; do
             FEATURES="--features test"
             NAME="test"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-undefined | --smoke-overflow]" >&2; exit 2 ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-undefined | --smoke-overflow | --smoke-early]" >&2; exit 2 ;;
     esac
 done
 
@@ -77,6 +78,14 @@ fi
 python3 "$ROOT/scripts/columen-frames.py" "$KERNEL" >&2 || {
     echo "the image at $KERNEL has a stack frame that is too large" >&2; exit 1
 }
+# The same check must refuse the image with a fault added to what it
+# read: a frame of 9 KiB, two functions that call each other, a frame
+# whose size it cannot read.
+for planted in frame cycle move; do
+    if python3 "$ROOT/scripts/columen-frames.py" "$KERNEL" --planted "$planted" >/dev/null 2>&1; then
+        echo "the check of stack frames did not find a planted fault: $planted" >&2; exit 1
+    fi
+done
 
 # How the extended registers are loaded is one instruction, and
 # which one is the image's kind: the compacted form (XRSTORS) in

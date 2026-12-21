@@ -1360,10 +1360,12 @@ a program can make yet:
   (`Thread.WriteRegisters`, `ReadRegisters`): the owner's right with write or
   read, at most 384 words, and only for a thread that is not started
   (`NotReady` otherwise: the registers of a running thread are on a processor).
-  The core keeps the words and does not know what they mean. The hardware
-  layer's `registers::taken` judges them when they are given, and `leave` judges
-  them again at every exit to user mode: the second is the one that holds, the
-  first gives the caller its answer at the call (`BadArgument`). A test writes
+  The core keeps the words and does not know what they mean, so it asks the
+  machine before it keeps any: `Hardware::registers_ok(words)`, which for x86-64
+  is `registers::clean` on exactly twenty words. No caller can leave the
+  question out (review of part 2), and `leave` asks again at every exit to user
+  mode: the second is the one that holds, the first gives the caller its answer
+  at the call (`BadArgument`). A test writes
   words past the first check and sees `leave` refuse each kind but one: a stack
   pointer is not judged at all, since a program can load any itself.
 
@@ -1427,6 +1429,39 @@ early, so nothing was said). The script now reads the loop's size, treats any
 other way of moving the stack pointer as too large, and refuses an image whose
 boot-only functions together take more than half of the loader's stack, which
 it reads from the loader's source; the stack is 256 KiB.
+
+**After the review of part 2** (no High), three things:
+
+- *The machine judges registers*, as above.
+- *A fault during the boot is said.* The image's first lines fill
+  `descriptors::Early` on the loader's stack (a segment table, a task state
+  segment, an interrupt table whose every gate leads to the entry code used
+  later, and a stack of 4 KiB that every vector is taken on) and load it. Until
+  the boot loads the kernel's own tables, any fault, a stack that ran over
+  included, ends in the stop line with the vector and the registers (the entry
+  is on a stack that is no core's, which the trap code already refuses). The
+  smoke run has an image that executes an undefined instruction right there
+  (`--smoke-early`, 4 checks, 50 in all).
+- *The check of stack use* (`scripts/columen-frames.py`) now counts pushes and
+  alignment, refuses any move of the stack pointer it does not know (the entry
+  code's few are named), follows calls and jumps between functions, refuses a
+  function that can reach itself (the table check is named with its four
+  levels), and adds up the deepest path from each entry against that entry's
+  stack: the boot on the loader's (77 KiB of 256), the boot core after it on a
+  call stack (1.2 KiB of 16), a trap on the smallest stack it can arrive on
+  (1.7 KiB of 8). A call through a constant of the image is followed. Any other
+  call through a pointer (90 in 20 functions, all formatting of text) is taken
+  to reach the deepest of the 30 functions whose address the image keeps, and
+  such calls to nest at most three deep; that is an assumption, beside which
+  stands the depth the test image measures (824 bytes). Every image build runs
+  the script three more times with a planted fault (a 9 KiB frame, two
+  functions calling each other, a frame of unknown size) and fails if one
+  passes. Not done: comparing with the compiler's own frame sizes
+  (`-Z emit-stack-sizes` needs a nightly compiler; the images build on stable).
+
+**The root task's addresses** are fixed and all of them are in the boot
+information's list of capabilities (what, slot, address), so nothing else has
+to know them; nothing is mapped below 2 MiB.
 
 **Owed**: the scheduler's time step needs a measured rate where the processor
 names none (every AMD one): against the ACPI timer or the HPET, at H4.

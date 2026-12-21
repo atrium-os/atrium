@@ -246,6 +246,80 @@ pub fn gate(vector: u8, handler: u64) -> [u64; 2] {
     [low, handler >> 32]
 }
 
+/// How many words the stack of [`Early`] has.
+pub const EARLY_STACK_WORDS: usize = 512;
+
+/// The tables a core has from the first lines of its boot until the
+/// kernel's own are made, in one piece of memory that the boot keeps
+/// for good: a segment table, a task state segment, an interrupt
+/// table whose every gate leads to the same entry code as later, and
+/// one small stack that every fault is taken on. A fault that early
+/// is then said and stops the machine, on a stack that is whole
+/// whatever became of the one that was running, where without these
+/// the processor would start again without a word.
+#[repr(C, align(16))]
+pub struct Early {
+    segments: [u64; GDT_WORDS],
+    task: [u64; TSS_WORDS],
+    interrupts: [[u64; 2]; VECTORS],
+    stack: [u64; EARLY_STACK_WORDS],
+}
+
+const EARLY_TASK: u64 = 8 * 7;
+const EARLY_INTERRUPTS: u64 = EARLY_TASK + 8 * 13;
+const EARLY_STACK: u64 = EARLY_INTERRUPTS + 16 * 256;
+const EARLY_TOP: u64 = EARLY_STACK + 8 * 512;
+const _: () = assert!(
+    GDT_WORDS == 7
+        && TSS_WORDS == 13
+        && VECTORS == 256
+        && EARLY_STACK_WORDS == 512
+        && core::mem::offset_of!(Early, task) == 56
+        && core::mem::offset_of!(Early, interrupts) == 160
+        && core::mem::offset_of!(Early, stack) == 4256
+        && core::mem::size_of::<Early>() == 8352
+        && EARLY_TOP == 8352
+        && EARLY_TOP.is_multiple_of(16)
+);
+
+impl Early {
+    /// The tables, not yet filled: nothing in them is present.
+    #[must_use]
+    pub const fn empty() -> Early {
+        Early {
+            segments: [0; GDT_WORDS],
+            task: [0; TSS_WORDS],
+            interrupts: [[0; 2]; VECTORS],
+            stack: [0; EARLY_STACK_WORDS],
+        }
+    }
+
+    /// Fill the tables for the place they are at, `at`, which is this
+    /// value's own address as the processor will use it; `entry` says
+    /// where the entry code of a vector is. Answers where the segment
+    /// table and the interrupt table are, for the processor to be
+    /// told, or nothing for an address they cannot be at.
+    pub fn fill(&mut self, at: u64, entry: impl Fn(u8) -> u64) -> Option<(u64, u64)> {
+        if !at.is_multiple_of(16) {
+            return None;
+        }
+        let top = at.checked_add(EARLY_TOP)?;
+        self.segments = gdt(at.checked_add(EARLY_TASK)?);
+        // No program runs yet, so no entry comes from one; every
+        // vector with a stack of its own gets the one there is. An
+        // entry while another is handled writes over it, and the
+        // first already stops the machine.
+        self.task = tss(top, [top; 7]);
+        for (vector, slot) in (0u8..=255).zip(self.interrupts.iter_mut()) {
+            // Every vector on a stack of its own, the page fault of a
+            // stack that ran over too: the gate's stack is the first.
+            let [low, high] = gate(vector, entry(vector));
+            *slot = [low & !(7 << 32) | 1 << 32, high];
+        }
+        Some((at, at.checked_add(EARLY_INTERRUPTS)?))
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
@@ -372,5 +446,33 @@ mod tests {
         assert_eq!(offset_of!(Frame, rflags), 19 * 8);
         assert_eq!(offset_of!(Frame, rsp), 20 * 8);
         assert_eq!(offset_of!(Frame, ss), 21 * 8);
+    }
+
+    /// The early tables name each other by the addresses they are
+    /// at, every gate leads where it is told on the one stack, and
+    /// that stack ends inside the value.
+    #[test]
+    fn the_early_tables_are_whole_at_the_address_they_are_filled_for() {
+        let at = 0xffff_ffff_3ffe_0000u64;
+        let mut early = Early::empty();
+        let entry = |v: u8| 0xffff_ffff_8000_1000 + u64::from(v) * 16;
+        assert_eq!(early.fill(at, entry), Some((at, at + 160)));
+        assert_eq!(early.segments, gdt(at + 56));
+        let top = at + core::mem::size_of::<Early>() as u64;
+        assert_eq!(early.task, tss(top, [top; 7]));
+        assert_eq!(top % 16, 0);
+        for v in 0..=255u8 {
+            let [low, high] = early.interrupts[usize::from(v)];
+            let handler = low & 0xffff | (low >> 48) << 16 | high << 32;
+            assert_eq!(handler, entry(v), "vector {v}");
+            assert_eq!(low >> 32 & 7, 1, "vector {v} is not on the stack");
+            assert_eq!(low >> 16 & 0xffff, u64::from(KERNEL_CODE));
+            assert_ne!(low & PRESENT, 0);
+        }
+        assert!(early.stack.iter().all(|w| *w == 0));
+        // An address the stack would not be aligned at, or that runs
+        // off the end of all addresses, is refused.
+        assert_eq!(Early::empty().fill(at + 8, entry), None);
+        assert_eq!(Early::empty().fill(u64::MAX - 15, entry), None);
     }
 }

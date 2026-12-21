@@ -27,6 +27,7 @@
 //! into the kernel, to stop the machine.
 
 use crate::amdvi;
+use crate::registers;
 use columen_core::{Hardware, Header, Mem, MAX_CORES, THREAD_EXTENDED};
 
 /// The address of a top table that has the kernel's half. Only this
@@ -502,6 +503,10 @@ impl<C: Cpu> Hardware for Machine<C> {
             Some(area) => self.cpu.save(area, self.mask),
             None => self.fail(Broken::BadObject),
         }
+    }
+
+    fn registers_ok(words: &[u64]) -> bool {
+        registers::from_words(words).is_some_and(|given| registers::clean(&given).is_ok())
     }
 }
 
