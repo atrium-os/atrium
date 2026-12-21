@@ -61,9 +61,15 @@
   receiver is the sender; the request has no field for it. forum-ctl's
   chrome apps get nothing new, so its gate doesn't widen. With no press
   nothing happens, and the app gets `Cancelled` after 60 s.
-- One ask per app at a time. After two Cancels in a row Forum shows no
-  more for that app until the person opens it again, and says so in the
-  bar.
+- Asks are per app instance, as the registry names the caller's uid: an
+  app in two personas is two instances, so each has its own asks and its
+  pictures go only to itself. The overlay names the app and its persona
+  ("Take for Mail (Work)").
+- One ask per instance at a time. After two Cancels in a row (the person
+  not answering in 60 s counts as a Cancel) Forum shows no more for that
+  instance until the person opens it again with real input (a press or a
+  key in it; a window mapping with focus doesn't count), and says so in
+  the bar. Refusals never name another app.
 - An app's request starts on the app's own window; Screen and Area are
   choices the person makes on the overlay. In an app's picture Praeco's
   toasts and the bar's status items are greyed too, since they show other
@@ -183,6 +189,18 @@ socket, the pattern of status items:
   two Cancels in a row pause the app's asks until it is opened again.
   `serve_capture` names the app from the registry and, until S1 and S2,
   answers "screenshots for apps aren't available yet" without counting it.
+
+S0 review (2026-12-21, docs/reviews/2026-12-21-screenshot-s0-review.md, no
+High), all taken in:
+
+| Finding | Change |
+|---|---|
+| M1 asks keyed by app id, persona dropped | `capture::Caller { uid, app_id, persona }`; asks keyed by instance uid; test `two_personas_of_one_app_are_separate` |
+| M2 a thread per connection before the peer check, registry read each time | admission in the accept loop before any thread; `peers::RegistryCache` reads the registry again only when it changes; `peers::Slots` caps connections per uid and in all (capture 1 per instance, 32 in all; status items 4 per app, 64 in all, the same fix for the status server) |
+| M3 the capability cost an app its console | `Capabilities::part_of_system()` (system-only less `status-item` and `screen-capture`) decides the console; dev builds still may not hold either |
+| L1 Quiet reset by any focus | only real input resets it (§3.2), with S2 |
+| L2 does a timeout count | yes, as a Cancel (§3.2) |
+| L3 other apps' names in refusals | none; test `refusals_name_no_other_app` |
 - Tests: portcullis-jail `screen_capture_reaches_forum_wm_read_only`,
   portcullis-toml `screen_capture_is_a_person_s_grant_not_restricted`,
   forum-wm `capture::tests` (4). forum-wm type-checks for

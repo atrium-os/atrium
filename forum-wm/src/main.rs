@@ -1226,17 +1226,52 @@ fn spawn_capture_server() {
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
     }
     eprintln!("forum-wm: serving capture requests on {}", path.display());
+    let registry_path = std::env::var("FORUM_CAPTURE_APP_REGISTRY")
+        .unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
     let asks = Arc::new(Mutex::new(forum_wm::capture::Asks::default()));
+    let slots = forum_wm::peers::Slots::default();
     std::thread::spawn(move || {
+        let mut registry = forum_wm::peers::RegistryCache::new(registry_path);
         for stream in listener.incoming() {
-            let Ok(s) = stream else { continue };
+            let Ok(mut s) = stream else { continue };
+            // Admission here, before any thread: the caller must be a
+            // launched app instance with no ask open, and only so many
+            // asks are served at once.
+            let caller = peer_uid(&s).and_then(|uid| {
+                let r = registry.get();
+                let (_, app) = r.resolve(uid)?;
+                Some(forum_wm::capture::Caller { uid, app_id: app.to_string(), persona: r.persona(uid).flatten().map(String::from) })
+            });
+            let refused = |s: &mut std::os::unix::net::UnixStream, why: &str| {
+                let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+                if let Ok(b) = forum_ctl::encode(&forum_ctl::FromCapture::Denied { message: why.into() }) {
+                    let _ = forum_ctl::write_frame(s, &b);
+                }
+            };
+            if let Err(why) = asks.lock().unwrap_or_else(|p| p.into_inner()).begin(caller.as_ref()) {
+                eprintln!("forum-wm: capture: refused ({})", why.words());
+                refused(&mut s, why.words());
+                continue;
+            }
+            let Some(caller) = caller else { continue };
+            let Some(slot) = slots.take(caller.uid, 1, CAPTURE_MAX_SERVED) else {
+                asks.lock().unwrap_or_else(|p| p.into_inner()).withdraw(caller.uid);
+                refused(&mut s, "too many screenshot requests are open");
+                continue;
+            };
             let asks = asks.clone();
-            std::thread::spawn(move || serve_capture(s, &asks));
+            std::thread::spawn(move || {
+                let _slot = slot;
+                serve_capture(s, &caller, &asks);
+            });
         }
     });
 }
 
-fn serve_capture(mut s: std::os::unix::net::UnixStream, asks: &Mutex<forum_wm::capture::Asks>) {
+/// The most capture asks served at once (each is one admitted instance).
+const CAPTURE_MAX_SERVED: usize = 32;
+
+fn serve_capture(mut s: std::os::unix::net::UnixStream, caller: &forum_wm::capture::Caller, asks: &Mutex<forum_wm::capture::Asks>) {
     use forum_ctl::{FromCapture, ToCapture};
     let answer = |s: &mut std::os::unix::net::UnixStream, m: &FromCapture| {
         if let Ok(b) = forum_ctl::encode(m) {
@@ -1244,32 +1279,20 @@ fn serve_capture(mut s: std::os::unix::net::UnixStream, asks: &Mutex<forum_wm::c
         }
     };
     let limit = Some(std::time::Duration::from_secs(5));
-    if s.set_read_timeout(limit).is_err() || s.set_write_timeout(limit).is_err() {
-        return;
-    }
-    let Some(ToCapture::Ask { mode }) = forum_ctl::read_frame(&mut s)
-        .ok()
-        .and_then(|b| forum_ctl::decode::<ToCapture>(&b).ok())
-    else {
+    let ask = if s.set_read_timeout(limit).is_ok() && s.set_write_timeout(limit).is_ok() {
+        forum_ctl::read_frame(&mut s).ok().and_then(|b| forum_ctl::decode::<ToCapture>(&b).ok())
+    } else {
+        None
+    };
+    let Some(ToCapture::Ask { mode }) = ask else {
+        asks.lock().unwrap_or_else(|p| p.into_inner()).withdraw(caller.uid);
         return;
     };
-    let registry_path = std::env::var("FORUM_CAPTURE_APP_REGISTRY")
-        .unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
-    // An unreadable registry names no one: the ask is refused.
-    let registry = portcullis_peer::AppRegistry::load(&registry_path).unwrap_or_default();
-    let named = peer_uid(&s).and_then(|u| registry.resolve(u).map(|(_, a)| a.to_string()));
-    let app = match asks.lock().unwrap_or_else(|p| p.into_inner()).begin(named.as_deref()) {
-        Ok(app) => app,
-        Err(why) => {
-            eprintln!("forum-wm: capture: refused ({}) for {}", why.words(), named.as_deref().unwrap_or("an unknown peer"));
-            return answer(&mut s, &FromCapture::Denied { message: why.words().into() });
-        }
-    };
-    eprintln!("forum-wm: capture: {app} asks ({mode:?})");
+    eprintln!("forum-wm: capture: {} (uid {}, persona {}) asks ({mode:?})", caller.app_id, caller.uid, caller.persona.as_deref().unwrap_or("none"));
     // The overlay and frescod's capture op are the next steps
     // (screenshot.md §7, S1 and S2); until they land the ask is answered
     // here and counts neither as a Take nor as a Cancel.
-    asks.lock().unwrap_or_else(|p| p.into_inner()).withdraw(&app);
+    asks.lock().unwrap_or_else(|p| p.into_inner()).withdraw(caller.uid);
     answer(&mut s, &FromCapture::Denied { message: "screenshots for apps aren't available yet".into() });
 }
 
@@ -1289,31 +1312,52 @@ fn spawn_status_server() {
     let any = std::env::var("FORUM_STATUS_ANY").as_deref() == Ok("1");
     std::thread::spawn(move || {
         let mut next = 0u64;
+        let registry_path = std::env::var("FORUM_STATUS_APP_REGISTRY")
+            .unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
+        let mut registry = forum_wm::peers::RegistryCache::new(registry_path);
+        let slots = forum_wm::peers::Slots::default();
         for stream in listener.incoming() {
-            let Ok(s) = stream else { continue };
+            let Ok(mut s) = stream else { continue };
+            // Named here, before any thread: an app the registry doesn't
+            // know is refused at once, and only so many items are served.
+            let uid = peer_uid(&s);
+            let app_id = match uid.and_then(|u| registry.get().resolve(u).map(|(_, a)| a.to_string())) {
+                Some(a) => a,
+                None if any => format!("uid:{}", uid.unwrap_or(0)),
+                None => {
+                    status_denied(&mut s, "not a launched app");
+                    continue;
+                }
+            };
+            let Some(slot) = slots.take(uid.unwrap_or(0), STATUS_PER_APP, STATUS_MAX_SERVED) else {
+                status_denied(&mut s, "too many status items");
+                continue;
+            };
             next += 1;
             let conn = next;
-            std::thread::spawn(move || serve_status(s, conn, any));
+            std::thread::spawn(move || {
+                let _slot = slot;
+                serve_status(s, conn, app_id);
+            });
         }
     });
 }
 
-fn serve_status(mut s: std::os::unix::net::UnixStream, conn: u64, any: bool) {
+/// The most status-item connections served at once, in all and per app.
+const STATUS_MAX_SERVED: usize = 64;
+const STATUS_PER_APP: usize = 4;
+
+fn status_denied(s: &mut std::os::unix::net::UnixStream, why: &str) {
+    let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+    if let Ok(b) = forum_ctl::encode(&forum_ctl::FromStatus::Denied { message: why.into() }) {
+        let _ = forum_ctl::write_frame(s, &b);
+    }
+}
+
+fn serve_status(mut s: std::os::unix::net::UnixStream, conn: u64, app_id: String) {
     use forum_ctl::{FromStatus, ToStatus};
     let send = |s: &mut std::os::unix::net::UnixStream, m: &FromStatus| {
         forum_ctl::encode(m).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)).and_then(|b| forum_ctl::write_frame(s, &b))
-    };
-    let uid = peer_uid(&s);
-    let registry_path = std::env::var("FORUM_STATUS_APP_REGISTRY")
-        .unwrap_or_else(|_| portcullis_peer::DEFAULT_REGISTRY.into());
-    let registry = portcullis_peer::AppRegistry::load(&registry_path).unwrap_or_default();
-    let app_id = match uid.and_then(|u| registry.resolve(u).map(|(_, a)| a.to_string())) {
-        Some(a) => a,
-        None if any => format!("uid:{}", uid.unwrap_or(0)),
-        None => {
-            let _ = send(&mut s, &FromStatus::Denied { message: "not a launched app".into() });
-            return;
-        }
     };
     eprintln!("forum-wm: status item from {app_id}");
     let (tx, rx) = std::sync::mpsc::channel::<FromStatus>();

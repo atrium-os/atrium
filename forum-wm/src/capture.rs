@@ -1,9 +1,9 @@
 //! Who may ask for a picture of the screen, and when (screenshot.md §3.2).
 //! Reaching forum-wm's capture socket is the `screen-capture` capability;
 //! the app is named by the launch registry, never by the request. Here are
-//! the rules on top of that: one ask at a time per app, and after two
-//! Cancels in a row no more overlays for that app until the person opens it
-//! again, so an app can't wear the person down with asks.
+//! the rules on top of that, per app instance (an app in one persona): one ask
+//! at a time, and after two Cancels in a row no more overlays for it until
+//! the person opens it again, so an app can't wear the person down.
 
 use std::collections::HashMap;
 
@@ -31,30 +31,44 @@ impl Refusal {
     }
 }
 
-/// How an ask ended.
+/// How an ask ended. The person not answering within
+/// `forum_ctl::CAPTURE_ASK_SECS` counts as a Cancel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Taken,
     Cancelled,
 }
 
+/// The app instance that asked, as the launch registry names its uid. Each
+/// instance (an app in one persona) has a uid of its own, so asks, pauses
+/// and, from S2, delivery are per instance: a picture taken for an app's
+/// Work instance can't go to its Personal one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    pub uid: u32,
+    pub app_id: String,
+    /// `None` for an app with no persona.
+    pub persona: Option<String>,
+}
+
 #[derive(Debug, Default)]
-struct PerApp {
+struct PerInstance {
     open: bool,
     cancels: u32,
 }
 
-/// The asks, per app id.
+/// The asks, per instance uid.
 #[derive(Debug, Default)]
 pub struct Asks {
-    apps: HashMap<String, PerApp>,
+    instances: HashMap<u32, PerInstance>,
 }
 
 impl Asks {
-    /// An app (named by the registry, or `None` if it isn't in it) asks.
-    pub fn begin(&mut self, app: Option<&str>) -> Result<String, Refusal> {
-        let app = app.ok_or(Refusal::Unknown)?;
-        let a = self.apps.entry(app.to_string()).or_default();
+    /// An instance (named by the registry, or `None` if it isn't in it)
+    /// asks.
+    pub fn begin(&mut self, caller: Option<&Caller>) -> Result<(), Refusal> {
+        let c = caller.ok_or(Refusal::Unknown)?;
+        let a = self.instances.entry(c.uid).or_default();
         if a.cancels >= QUIET_AFTER {
             return Err(Refusal::Quiet);
         }
@@ -62,13 +76,13 @@ impl Asks {
             return Err(Refusal::Busy);
         }
         a.open = true;
-        Ok(app.to_string())
+        Ok(())
     }
 
     /// The ask `begin` allowed has ended. A connection that went away is a
     /// Cancel.
-    pub fn end(&mut self, app: &str, how: Outcome) {
-        if let Some(a) = self.apps.get_mut(app) {
+    pub fn end(&mut self, uid: u32, how: Outcome) {
+        if let Some(a) = self.instances.get_mut(&uid) {
             a.open = false;
             a.cancels = match how {
                 Outcome::Taken => 0,
@@ -79,22 +93,23 @@ impl Asks {
 
     /// The ask ended without the person answering it (the overlay couldn't
     /// be shown): it counts neither way.
-    pub fn withdraw(&mut self, app: &str) {
-        if let Some(a) = self.apps.get_mut(app) {
+    pub fn withdraw(&mut self, uid: u32) {
+        if let Some(a) = self.instances.get_mut(&uid) {
             a.open = false;
         }
     }
 
-    /// The person opened (focused) the app: its asks may show again.
-    pub fn opened(&mut self, app: &str) {
-        if let Some(a) = self.apps.get_mut(app) {
+    /// The person focused the instance with real input (a press or a key
+    /// in it, never a window mapping with focus): its asks may show again.
+    pub fn opened(&mut self, uid: u32) {
+        if let Some(a) = self.instances.get_mut(&uid) {
             a.cancels = 0;
         }
     }
 
-    /// Whether the bar should say this app's asks are paused.
-    pub fn is_quiet(&self, app: &str) -> bool {
-        self.apps.get(app).is_some_and(|a| a.cancels >= QUIET_AFTER)
+    /// Whether the bar should say this instance's asks are paused.
+    pub fn is_quiet(&self, uid: u32) -> bool {
+        self.instances.get(&uid).is_some_and(|a| a.cancels >= QUIET_AFTER)
     }
 }
 
@@ -102,43 +117,71 @@ impl Asks {
 mod tests {
     use super::*;
 
+    fn caller(uid: u32, persona: Option<&str>) -> Caller {
+        Caller { uid, app_id: "org.example.mail".into(), persona: persona.map(String::from) }
+    }
+
     #[test]
     fn an_unknown_caller_is_refused() {
         assert_eq!(Asks::default().begin(None), Err(Refusal::Unknown));
     }
 
     #[test]
-    fn one_ask_at_a_time_per_app() {
+    fn one_ask_at_a_time_per_instance() {
         let mut a = Asks::default();
-        assert_eq!(a.begin(Some("org.example.mail")), Ok("org.example.mail".into()));
-        assert_eq!(a.begin(Some("org.example.mail")), Err(Refusal::Busy));
-        assert!(a.begin(Some("org.example.notes")).is_ok(), "another app isn't held up");
-        a.end("org.example.mail", Outcome::Taken);
-        assert!(a.begin(Some("org.example.mail")).is_ok());
+        let mail = caller(50010, None);
+        assert_eq!(a.begin(Some(&mail)), Ok(()));
+        assert_eq!(a.begin(Some(&mail)), Err(Refusal::Busy));
+        assert!(a.begin(Some(&caller(50011, None))).is_ok(), "another instance isn't held up");
+        a.end(mail.uid, Outcome::Taken);
+        assert!(a.begin(Some(&mail)).is_ok());
     }
 
     #[test]
-    fn two_cancels_quiet_an_app_until_it_is_opened() {
+    fn two_personas_of_one_app_are_separate() {
         let mut a = Asks::default();
+        let (work, home) = (caller(50020, Some("work")), caller(50021, Some("personal")));
+        a.begin(Some(&work)).unwrap();
+        assert!(a.begin(Some(&home)).is_ok(), "the Personal instance has its own ask");
         for _ in 0..QUIET_AFTER {
-            a.begin(Some("org.example.nag")).unwrap();
-            a.end("org.example.nag", Outcome::Cancelled);
+            a.end(work.uid, Outcome::Cancelled);
+            let _ = a.begin(Some(&work));
         }
-        assert!(a.is_quiet("org.example.nag"));
-        assert_eq!(a.begin(Some("org.example.nag")), Err(Refusal::Quiet));
-        a.opened("org.example.nag");
-        assert!(a.begin(Some("org.example.nag")).is_ok());
+        assert!(a.is_quiet(work.uid));
+        assert!(!a.is_quiet(home.uid), "pausing Work doesn't pause Personal");
+    }
+
+    #[test]
+    fn two_cancels_quiet_an_instance_until_it_is_opened() {
+        let mut a = Asks::default();
+        let nag = caller(50030, None);
+        for _ in 0..QUIET_AFTER {
+            a.begin(Some(&nag)).unwrap();
+            a.end(nag.uid, Outcome::Cancelled);
+        }
+        assert!(a.is_quiet(nag.uid));
+        assert_eq!(a.begin(Some(&nag)), Err(Refusal::Quiet));
+        a.opened(nag.uid);
+        assert!(a.begin(Some(&nag)).is_ok());
     }
 
     #[test]
     fn a_take_resets_the_count() {
         let mut a = Asks::default();
-        a.begin(Some("x")).unwrap();
-        a.end("x", Outcome::Cancelled);
-        a.begin(Some("x")).unwrap();
-        a.end("x", Outcome::Taken);
-        a.begin(Some("x")).unwrap();
-        a.end("x", Outcome::Cancelled);
-        assert!(!a.is_quiet("x"), "one cancel since the last take");
+        let x = caller(1, None);
+        a.begin(Some(&x)).unwrap();
+        a.end(1, Outcome::Cancelled);
+        a.begin(Some(&x)).unwrap();
+        a.end(1, Outcome::Taken);
+        a.begin(Some(&x)).unwrap();
+        a.end(1, Outcome::Cancelled);
+        assert!(!a.is_quiet(1), "one cancel since the last take");
+    }
+
+    #[test]
+    fn refusals_name_no_other_app() {
+        for r in [Refusal::Unknown, Refusal::Busy, Refusal::Quiet] {
+            assert!(!r.words().contains("org."), "{}", r.words());
+        }
     }
 }

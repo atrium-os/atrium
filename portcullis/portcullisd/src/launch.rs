@@ -2050,7 +2050,7 @@ pub fn no_console(m: &Manifest) -> Option<String> {
     if system {
         return Some(format!("{name} is part of the system: it has no console"));
     }
-    let caps = m.capabilities.system_only();
+    let caps = m.capabilities.part_of_system();
     if !caps.is_empty() {
         return Some(format!("{name} is part of the system ({}): it has no console", caps.join(", ")));
     }

@@ -781,6 +781,15 @@ impl Capabilities {
         all.into_iter().filter(|(_, v)| *v == Some(true)).map(|(n, _)| n).collect()
     }
 
+    /// The system-only capabilities that make an app part of the system,
+    /// so it has no console (homes.md §4, H5): `system_only` less what an
+    /// ordinary app may be granted by its person for its own use (a bar
+    /// item, asking for a screenshot), which says nothing about the app
+    /// being the system's.
+    pub fn part_of_system(&self) -> Vec<&'static str> {
+        self.system_only().into_iter().filter(|n| !["status-item", "screen-capture"].contains(n)).collect()
+    }
+
     /// The restricted capabilities this asks for (curia.md §13): only the
     /// system policy grants them, never a person from Settings. The
     /// system-only set less what a person may allow an ordinary app
@@ -1143,6 +1152,9 @@ mod merge_tests {
         assert_eq!(caps.screen_capture, Some(true));
         assert!(caps.system_only().contains(&"screen-capture"));
         assert!(!caps.restricted().contains(&"screen-capture"), "a person may allow it, as for status-item");
+        assert!(caps.part_of_system().is_empty(), "it doesn't cost the app its console");
+        let both: Capabilities = toml::from_str("screen-capture = true\nstatus-item = true\nwindow-management = true").expect("caps parse");
+        assert_eq!(both.part_of_system(), vec!["window-management"]);
     }
 
     #[test]
