@@ -704,3 +704,71 @@ at once (6 pairs), the SDMA, CP and queue checks, and frescod's GPU check
 Not done: GFXOFF (powering GC down between jobs). On an APU, a GC register
 read while GC is off can hang the machine, so it needs every GC access
 behind a GFXOFF hold first, and the person's go-ahead before it is tried.
+
+### Copy queues for clients (2026-12-21)
+
+Clients get SDMA0 as a third queue family, `ATRIUM_GPU_QUEUE_FAMILY_COPY`
+(engine `ATRIUM_GPU_ENGINE_COPY`, gpu_abi_v2.h's 3), where the device has
+one worth offering. `copy_detect` (rdna2_pci.c) offers it on a GPU with
+VRAM of its own, where uploads cross PCIe. GC 10.3.1, .3, .6 and .7 are the
+APUs (amdgpu sets `AMD_IS_APU` by PCI ID), which share system memory, so a
+shader copies as well; the 9900X's gfx1036 is one, and leaves it off.
+`kenv hw.atrium_rdna2.copy=1` offers it anyway (how it is checked here),
+`copy=0` never. QUERY_CAPS lists the family only when offered, and
+QUEUE_CREATE refuses it with EINVAL otherwise.
+
+The client never writes engine commands. A copy queue's QUEUE_SUBMIT takes
+`blob_va` as a user pointer to `blob_size / 32` `atrium_gpu_copy_op`
+records: COPY (src, dst, size) or FILL (dst, size, a dword value). The
+front-end (fe/queue.rs `read_copy_ops`) checks every one before the kernel
+writes a packet from it: a known op, unused fields 0, size > 0, every byte
+it touches inside the client arena (so no request reaches the kernel's IB
+windows below it), fills dword-aligned, at most 64 requests and 256 MiB in
+all. rdna2_fe.c then writes COPY_LINEAR / CONST_FILL packets in 2 MiB
+pieces into the queue's IB window.
+
+The IB window is 64 kernel pages per copy queue, mapped read-only into the
+queue's VM at `0xc0000000 + slot * 256 KiB` (16 copy queues per device):
+32 slots of 8 KiB, one per pending submission, so a slot is rewritten only
+after the engine finished the submission before it. One kernel ring
+(VMID 0, `rdna2_sdma.c`) serves every copy queue: per submission an
+INDIRECT_BUFFER packet carrying the client's VMID (as
+`sdma_v5_2_ring_emit_ib`), then a FENCE and a TRAP. All the client's
+addresses translate through its own page tables.
+
+Failure handling, the same containment as the compute queues:
+- **Faults.** Copy work counts as landed only once the IH has passed its
+  trap (`rdna2_sdma_trap` records the fence at each trap), and the IH
+  counts faults per VMID (`vmid_faults`). A copy queue whose VMID's count
+  moved since it was made is lost: its work fails with EIO, it refuses
+  more. A fault entry comes through the IH before the trap of the work
+  that raised it, so a faulting copy fails rather than retiring on its
+  fence. A new copy queue on the same VM runs.
+- **Hangs.** Work that has not landed after the 4 s hang check loses the
+  queue. If the engine did run it (only the trap went unseen) nothing else
+  happens; otherwise the engine is halted (`rdna2_sdma_wedge`: ring off,
+  F32 halted), copy work fails with EIO until the mode-2 reset at detach,
+  and compute runs on. `kenv hw.atrium_rdna2.inject=16` is the positive
+  control: a fill of the marker 0x4a4e4721 is preceded by a POLL_REGMEM on
+  memory that never changes.
+- **Close.** Closing a copy queue waits (at most 1 s) for its newest
+  submission's fence, then unmaps and frees its window; if the fence never
+  comes the engine is halted first.
+
+Checked on the iGPU with `copy=1` (si_client_test case 9c, 22 checks): a
+fill and a 9 MiB copy at odd offsets land exactly with the bytes around
+them untouched; 40 fills back to back land in order; ten malformed
+requests are refused with EINVAL and the queue runs on; a copy into a
+read-only binding and one from unmapped VA fail with EIO and leave the
+read-only BO unchanged; a queue closed with 9 MiB in flight is followed by
+one that runs; compute runs beside it all. 49/49 four times, two clients
+at once 6/6, the injected hang (EIO after 4.06 s, engine halted, the next
+attach clean), and without `copy` the negative control (28/28, QUEUE_CREATE
+refused). The SDMA, CP and queue checks and frescod's GPU check (8/8 ×3)
+still pass. Log:
+[copy-queue.txt](../igpu-runs/igpu-20261221T080244Z/copy-queue.txt).
+
+Open: the copy engine's hang recovery resets it only at detach (as for a
+wedged hub); a per-engine SDMA soft reset would let copy work resume
+without one. A dGPU (gfx10.3.0/.2/.4/.5) also needs VRAM heaps before a
+copy queue earns its keep; this module serves system memory only.

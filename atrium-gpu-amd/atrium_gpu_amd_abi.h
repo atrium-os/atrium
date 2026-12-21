@@ -22,6 +22,7 @@
 /* Engines a ring can be submitted on (mirrors the model's gfx vs compute path). */
 #define ATRIUM_GPU_ENGINE_GFX		0	/* CP_RB0 graphics ring (queue 0) */
 #define ATRIUM_GPU_ENGINE_COMPUTE	1	/* MEC HQD compute queue (queue 1) */
+#define ATRIUM_GPU_ENGINE_COPY		3	/* SDMA; gpu_abi_v2.h's value */
 
 /*
  * Device discovery (ABI-v2 §5.1): QUERY_CAPS fills a user buffer with a
@@ -284,6 +285,30 @@ struct atrium_gpu_vm_unbind {
 #define ATRIUM_GPU_QUEUE_FAMILY_COMPUTE	0u
 /* gpusim only (its rasterizer runs on the GFX engine); silicon: EINVAL. */
 #define ATRIUM_GPU_QUEUE_FAMILY_GFX	1u
+/*
+ * Copy queues (the RDNA2 module; listed in QUERY_CAPS' queue families only
+ * where the device has one to offer, e.g. a GPU with VRAM to upload into).
+ * The client never writes engine commands: a copy queue's QUEUE_SUBMIT
+ * takes blob_va as a user pointer to blob_size / 32 atrium_gpu_copy_op
+ * records (CPU memory, read by the kernel, at most ATRIUM_GPU_COPY_MAX_OPS
+ * and ATRIUM_GPU_COPY_MAX_BYTES in all), and the kernel writes the SDMA
+ * packets. Every address is a GPU-VA of the queue's VM, inside the VM's
+ * address space; FILL writes `value` as dwords (dst_va and size multiples
+ * of 4). The ops run in order; the out dependency is signalled after the
+ * last. A copy that faults fails with EIO.
+ */
+#define ATRIUM_GPU_QUEUE_FAMILY_COPY	2u
+#define ATRIUM_GPU_COPY_OP_COPY		1u
+#define ATRIUM_GPU_COPY_OP_FILL		2u
+#define ATRIUM_GPU_COPY_MAX_OPS		64u
+#define ATRIUM_GPU_COPY_MAX_BYTES	(256ull << 20)
+struct atrium_gpu_copy_op {
+	uint32_t	op;		/* ATRIUM_GPU_COPY_OP_* */
+	uint32_t	value;		/* FILL: the dword; COPY: 0 */
+	uint64_t	src_va;		/* COPY: source; FILL: 0 */
+	uint64_t	dst_va;
+	uint64_t	size;		/* bytes, > 0 */
+};
 #define ATRIUM_GPU_QUEUE_FLAG_USER_MODE	0x1u
 #define ATRIUM_GPU_QUEUE_FLAG_EXPLICIT_PRIO 0x2u
 #define ATRIUM_GPU_QUEUE_FLAG_LONG_RUNNING  0x4u

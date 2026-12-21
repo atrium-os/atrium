@@ -1,0 +1,62 @@
+# iGPU copy queues, 2026-12-21: SDMA0 work for clients, offered by detection
+# Guest: Vaahana amd64, iGPU (gfx1036) by vfio. Guest scripts in
+# ~/atrium-vm-amd64/igpu-tools (client.sh, contain.sh pair, sdma.sh,
+# cycle.sh, gpucheck-n.sh). Excerpts; the run's full dmesg stayed on the box.
+
+## Default (no kenv copy): not offered, the negative control
+atrium_gpu_amd_rdna20: fe: copy queues not offered (gfx10.3.6, an APU)
+PASS: 9c copy: not offered here, and QUEUE_CREATE refuses a copy queue (Invalid argument)
+SKIP: 9c copy queue (not offered on this device; kenv hw.atrium_rdna2.copy=1 offers it)
+si_client_test: 28 passed, 0 failed: PASS
+
+## kenv hw.atrium_rdna2.copy=1 (one run shown; 3 more identical: 49/49 each)
+atrium_gpu_amd_rdna20: fe: copy queues offered (gfx10.3.6, an APU, set by hw.atrium_rdna2.copy)
+atrium_gpu_amd_rdna20: sdma: started for copy queues: F32_CNTL 0 CNTL 0x400e3 STATUS 0x46dee557 RB_CNTL 0x80941015 rptr 0 wptr 0 IB_CNTL 0x101
+PASS: 9c copy: QUERY_CAPS lists a copy family and a VM makes a copy queue (made)
+PASS: 9c copy: a 64 KiB fill and a 9 MiB copy at odd offsets land exactly, bytes around them untouched (signalled; 0 bytes wrong)
+PASS: 9c copy: 40 fills submitted back to back all land, in order (ok; 0 words wrong; 40 signalled)
+PASS: 9c copy: refused with EINVAL (an unknown op: Invalid argument)
+PASS: 9c copy: refused with EINVAL (size 0: Invalid argument)
+PASS: 9c copy: refused with EINVAL (the kernel's IB window as dst: Invalid argument)
+PASS: 9c copy: refused with EINVAL (src past the arena: Invalid argument)
+PASS: 9c copy: refused with EINVAL (an unaligned fill: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a copy with a value: Invalid argument)
+PASS: 9c copy: refused with EINVAL (65 requests: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a blob of 33 bytes: Invalid argument)
+PASS: 9c copy: refused with EINVAL (257 MiB in all: Invalid argument)
+PASS: 9c copy: refused with EINVAL (a src that wraps: Invalid argument)
+PASS: 9c copy: the queue runs on after the refusals (ok; 0x600dda7a)
+PASS: 9c copy: a compute queue runs on beside copy work (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: a copy into a read-only binding fails with EIO (Input/output error)
+PASS: 9c copy: the read-only BO is unchanged (0 words changed)
+PASS: 9c copy: the lost copy queue refuses new work (Input/output error)
+PASS: 9c copy: a new copy queue on the faulted VM runs (create ok, fill ok)
+PASS: 9c copy: a copy from unmapped VA is accepted, then fails with EIO (submit ok, then Input/output error)
+PASS: 9c copy: a queue closed with 9 MiB in flight; a new one runs (submit ok; new queue ok)
+PASS: 9c copy: compute still runs after the copy tests (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+si_client_test: 49 passed, 0 failed: PASS
+atrium_gpu_amd_rdna2: fe: VMID 4 copy queue lost: its VM faulted; 1 job(s) failed (0)
+atrium_gpu_amd_rdna2: fe: VMID 4 copy queue lost: its VM faulted; 1 job(s) failed (0)
+
+## The injected hang (kenv inject=16, SI_COPY_HANG=1), then a clean run
+atrium_gpu_amd_rdna20: sdma: inject: this copy work waits forever
+atrium_gpu_amd_rdna20: sdma: wedged: F32_CNTL 0 CNTL 0x400e3 STATUS 0x44dc7042 RB_CNTL 0x941015 rptr 0xbc0 wptr 0xc20 IB_CNTL 0x40101
+atrium_gpu_amd_rdna20: sdma: fence 0x2f of 0x30, rptr wb 0xbc0 of wptr 0xc20; engine halted until the reset at detach
+atrium_gpu_amd_rdna2: fe: VMID 4 copy queue lost: its oldest work hung; 1 job(s) failed (5)
+atrium_gpu_amd_rdna20: fe: copy queue 2: work 0x30 did not finish at close
+atrium_gpu_amd_rdna20: smu: mode-2 reset (detach): done, response 0x1; RLC_CNTL 0, RLC bootload 0
+PASS: 9c copy hang: the hung copy work fails with EIO after the hang check (Input/output error after 4056 ms)
+PASS: 9c copy hang: the halted engine refuses copy work (Input/output error)
+si_client_test: 51 passed, 0 failed: PASS
+(next attach, no inject:) si_client_test: 49 passed, 0 failed: PASS
+
+## Two clients at once with copy queues (contain.sh pair, 3 times)
+si_client_test: 49 passed, 0 failed: PASS   (x6)
+
+## Regressions (copy unset)
+atrium_gpu_amd_rdna20: sdma: 64 of 64 runs right; the ring went round 1 times
+atrium_gpu_amd_rdna20: SDMA check (stage 7): passed (0)
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: queue check (stage 5b): passed (0)
+frescod GPU check: RESULT: PASS 8/8, three times; GPU times as before
+(rects 6 ms, paths 8, pixels 6, stack 10, fullscreen 20).

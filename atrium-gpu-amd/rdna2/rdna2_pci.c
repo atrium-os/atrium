@@ -297,6 +297,29 @@ power_samples(struct rdna2_softc *sc, const char *label)
 	}
 }
 
+/*
+ * Copy queues are offered where a copy engine earns its place: a GPU with
+ * VRAM of its own, where uploads cross PCIe. GC 10.3.1, .3, .6 and .7 are
+ * the APUs (Van Gogh, Yellow Carp, Raphael, Mendocino; amdgpu flags them
+ * AMD_IS_APU by PCI ID), which share system memory, so a shader copies as
+ * well. kenv hw.atrium_rdna2.copy=1 offers them anyway (to check them on
+ * an APU); copy=0 never.
+ */
+static void
+copy_detect(struct rdna2_softc *sc)
+{
+	int copy = -1;
+	u_int rev = sc->ip.gc.rev;
+	bool apu = rev == 1 || rev == 3 || rev == 6 || rev == 7;
+
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.copy", &copy);
+	sc->copy_on = copy == -1 ? !apu : copy != 0;
+	device_printf(sc->dev, "fe: copy queues %s (gfx10.3.%u, %s%s)\n",
+	    sc->copy_on ? "offered" : "not offered", rev,
+	    apu ? "an APU" : "dedicated VRAM",
+	    copy == -1 ? "" : ", set by hw.atrium_rdna2.copy");
+}
+
 /* sysctl dev.atrium_gpu_amd_rdna2.N.power_sample: write 1, one sample. */
 static int
 power_sample_sysctl(SYSCTL_HANDLER_ARGS)
@@ -346,6 +369,8 @@ rdna2_detach(device_t dev)
 		mtx_destroy(&sc->hq_mtx);
 	if (mtx_initialized(&sc->inv_mtx))
 		mtx_destroy(&sc->inv_mtx);
+	if (mtx_initialized(&sc->sdma_mtx))
+		mtx_destroy(&sc->sdma_mtx);
 	if (lock_initialized(&sc->smu_sx.lock_object))
 		sx_destroy(&sc->smu_sx);
 	return (0);
@@ -361,6 +386,7 @@ rdna2_attach(device_t dev)
 	mtx_init(&sc->ih_mtx, "rdna2 ih", NULL, MTX_DEF);
 	mtx_init(&sc->hq_mtx, "rdna2 hq", NULL, MTX_DEF);
 	mtx_init(&sc->inv_mtx, "rdna2 inv", NULL, MTX_DEF);
+	mtx_init(&sc->sdma_mtx, "rdna2 sdma", NULL, MTX_DEF);
 	sx_init(&sc->smu_sx, "rdna2 smu");
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.inject", &sc->inject);
 	sc->regs_rid = PCIR_BAR(5);
@@ -438,6 +464,7 @@ rdna2_attach(device_t dev)
 					TUNABLE_INT_FETCH(
 					    "hw.atrium_rdna2.client", &client);
 					if (err == 0 && client) {
+						copy_detect(sc);
 						err = rdna2_fe_start(sc);
 						gmc = 1;	/* no self-tests */
 					}

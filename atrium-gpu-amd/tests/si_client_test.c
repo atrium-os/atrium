@@ -251,6 +251,20 @@ bo_xfer(int bo, void *p, size_t len, int write)
 	    ATRIUM_GPU_IOC_BO_READ, &x));
 }
 
+/* BO_READ of `len` bytes at byte `off`. */
+static int
+bo_xfer_at(int bo, void *p, size_t len, uint64_t off)
+{
+	struct atrium_gpu_bo_xfer x;
+
+	memset(&x, 0, sizeof(x));
+	x.bo_fd = (uint32_t)bo;
+	x.offset = off;
+	x.len = len;
+	x.user_ptr = (uint64_t)(uintptr_t)p;
+	return (ioctl(fd, ATRIUM_GPU_IOC_BO_READ, &x));
+}
+
 static int
 syncobj(void)
 {
@@ -3939,6 +3953,362 @@ out_close:
 	if (ctl >= 0) close(ctl);
 }
 
+/* ---- 9c: copy queues (SDMA; the RDNA2 module, where offered) ---- */
+
+#define CQ_BIG		(9u << 20)	/* crosses the kernel's 2 MiB pieces */
+
+/* Does QUERY_CAPS list a copy queue family? */
+static int
+copy_listed(void)
+{
+	uint8_t buf[512];
+	struct atrium_gpu_caps_query cq;
+	struct atrium_gpu_queue_family_info fi;
+	size_t off, i;
+
+	memset(&cq, 0, sizeof(cq));
+	cq.caps_ptr = (uintptr_t)buf;
+	cq.caps_size = sizeof(buf);
+	if (ioctl(fd, ATRIUM_GPU_IOC_QUERY_CAPS, &cq) != 0 ||
+	    cq.caps_size > sizeof(buf))
+		return (0);
+	for (off = 0; off + sizeof(struct atrium_gpu_cap_record) <=
+	    cq.caps_size; ) {
+		const struct atrium_gpu_cap_record *rec =
+		    (const struct atrium_gpu_cap_record *)(buf + off);
+
+		if (off + sizeof(*rec) + rec->cap_size > cq.caps_size)
+			break;
+		if (rec->cap_id == ATRIUM_GPU_CAP_QUEUE_FAMILIES)
+			for (i = 0; i + sizeof(fi) <= rec->cap_size;
+			    i += sizeof(fi)) {
+				memcpy(&fi, buf + off + sizeof(*rec) + i,
+				    sizeof(fi));
+				if (fi.family_id ==
+				    ATRIUM_GPU_QUEUE_FAMILY_COPY &&
+				    fi.engine == ATRIUM_GPU_ENGINE_COPY)
+					return (1);
+			}
+		off += (sizeof(*rec) + rec->cap_size + 3u) & ~3u;
+	}
+	return (0);
+}
+
+/* QUEUE_SUBMIT of `n` copy requests, signalling `so` to `value` (so < 0:
+ * nothing). 0 or the errno. `bytes` != 0 overrides blob_size. */
+static int
+copy_submit(int q, const struct atrium_gpu_copy_op *ops, u_int n,
+    uint64_t bytes, int so, uint64_t value)
+{
+	struct atrium_gpu_queue_submit s;
+	struct atrium_gpu_syncobj_point pt;
+
+	memset(&s, 0, sizeof(s));
+	memset(&pt, 0, sizeof(pt));
+	s.struct_size = sizeof(s);
+	s.blob_va = (uint64_t)(uintptr_t)ops;
+	s.blob_size = bytes != 0 ? bytes : (uint64_t)n * sizeof(*ops);
+	if (so >= 0) {
+		pt.syncobj_fd = so;
+		pt.value = value;
+		s.out_dep_ptr = (uint64_t)(uintptr_t)&pt;
+		s.out_dep_count = 1;
+	}
+	return (ioerr(q, ATRIUM_GPU_IOC_QUEUE_SUBMIT, &s));
+}
+
+static struct atrium_gpu_copy_op
+cop(uint32_t op, uint64_t src, uint64_t dst, uint64_t size, uint32_t value)
+{
+	struct atrium_gpu_copy_op o;
+
+	memset(&o, 0, sizeof(o));
+	o.op = op;
+	o.src_va = src;
+	o.dst_va = dst;
+	o.size = size;
+	o.value = value;
+	return (o);
+}
+
+/* A fill of one page at `va` with `v`, waited for: 0 or the errno. */
+static int
+copy_fill_wait(int q, uint64_t va, uint32_t v, int so, uint64_t *value)
+{
+	struct atrium_gpu_copy_op o = cop(ATRIUM_GPU_COPY_OP_FILL, 0, va,
+	    4096, v);
+	int r;
+
+	if ((r = copy_submit(q, &o, 1, 0, so, ++*value)) != 0)
+		return (r);
+	return (so_wait_val(so, *value, 2000));
+}
+
+static void
+copy_queue(struct job *a)
+{
+	struct atrium_gpu_copy_op ops[ATRIUM_GPU_COPY_MAX_OPS + 1], o;
+	uint8_t *src = NULL, *dst = NULL;
+	uint32_t page[1024];
+	uint64_t sva, dva, rva, value = 0, v0, off;
+	int vm, q, q2, q3, q4, sbo, dbo, rbo, so, r, n, bad, i;
+	u_int k;
+
+	vm = vm_create();
+	q = vm >= 0 ? queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0) :
+	    -1;
+	if (!copy_listed()) {
+		check(q < 0 && errno == EINVAL, "9c copy: not offered here, "
+		    "and QUEUE_CREATE refuses a copy queue", "%s",
+		    q >= 0 ? "made one" : strerror(errno));
+		printf("SKIP: 9c copy queue (not offered on this device; "
+		    "kenv hw.atrium_rdna2.copy=1 offers it)\n");
+		if (q >= 0)
+			close(q);
+		if (vm >= 0)
+			close(vm);
+		return;
+	}
+	check(q >= 0, "9c copy: QUERY_CAPS lists a copy family and a VM "
+	    "makes a copy queue", "%s", q >= 0 ? "made" : strerror(errno));
+	sbo = bo_alloc(CQ_BIG, 0);
+	dbo = bo_alloc(CQ_BIG, 0);
+	rbo = bo_alloc(4096, 0);
+	so = syncobj();
+	src = malloc(CQ_BIG);
+	dst = malloc(CQ_BIG);
+	if (q < 0 || sbo < 0 || dbo < 0 || rbo < 0 || so < 0 ||
+	    src == NULL || dst == NULL || vm_bind(vm, sbo, 0, &sva) != 0 ||
+	    vm_bind(vm, dbo, 0, &dva) != 0 ||
+	    vm_bind(vm, rbo, ATRIUM_GPU_BIND_READONLY, &rva) != 0) {
+		check(0, "9c copy: setup", "%s", strerror(errno));
+		goto done;
+	}
+
+	/* A fill, then an odd-sized copy at odd offsets across 2 MiB. */
+	for (off = 0; off < CQ_BIG; off++)
+		src[off] = (uint8_t)((off * 2654435761u) >> 13);
+	memset(dst, 0xde, CQ_BIG);
+	if (bo_xfer(sbo, src, CQ_BIG, 1) != 0 ||
+	    bo_xfer(dbo, dst, CQ_BIG, 1) != 0) {
+		check(0, "9c copy: BO_WRITE", "%s", strerror(errno));
+		goto done;
+	}
+	ops[0] = cop(ATRIUM_GPU_COPY_OP_FILL, 0, dva, 65536, 0x5dafa11eu);
+	ops[1] = cop(ATRIUM_GPU_COPY_OP_COPY, sva + 65537, dva + 65537,
+	    CQ_BIG - 65537 - 3, 0);
+	r = copy_submit(q, ops, 2, 0, so, ++value);
+	if (r == 0)
+		r = so_wait_val(so, value, 2000);
+	memset(dst, 0, CQ_BIG);
+	if (r == 0 && bo_xfer(dbo, dst, CQ_BIG, 0) != 0)
+		r = errno;
+	bad = 0;
+	for (off = 0; r == 0 && off < CQ_BIG; off++) {
+		uint8_t want;
+
+		if (off < 65536)
+			want = (uint8_t)(0x5dafa11eu >> (8 * (off % 4)));
+		else if (off < 65537 || off >= CQ_BIG - 3)
+			want = 0xde;
+		else
+			want = src[off];
+		if (dst[off] != want && bad++ == 0)
+			printf("  first wrong byte at %#jx: %#x, want %#x\n",
+			    (uintmax_t)off, dst[off], want);
+	}
+	check(r == 0 && bad == 0, "9c copy: a 64 KiB fill and a 9 MiB copy "
+	    "at odd offsets land exactly, bytes around them untouched",
+	    "%s; %d bytes wrong", r == 0 ? "signalled" : strerror(r), bad);
+
+	/* Forty fills in flight (EAGAIN only while 32 are pending). */
+	v0 = value;
+	for (i = 0, n = 0; i < 40; i++) {
+		o = cop(ATRIUM_GPU_COPY_OP_FILL, 0, dva + (uint64_t)i * 4096,
+		    4096, 0x1000u + (uint32_t)i);
+		while ((r = copy_submit(q, &o, 1, 0, so, value + 1)) ==
+		    EAGAIN && n++ < 1000)
+			(void)so_wait_val(so, value, 100);
+		if (r != 0)
+			break;
+		value++;
+	}
+	if (r == 0)
+		r = so_wait_val(so, value, 2000);
+	bad = 0;
+	for (i = 0; r == 0 && i < 40; i++) {
+		if (bo_xfer_at(dbo, page, sizeof(page), (uint64_t)i * 4096) !=
+		    0) {
+			r = errno;
+			break;
+		}
+		for (k = 0; k < 1024; k++)
+			if (page[k] != 0x1000u + (uint32_t)i)
+				bad++;
+	}
+	check(r == 0 && bad == 0 && value == v0 + 40, "9c copy: 40 fills "
+	    "submitted back to back all land, in order", "%s; %d words "
+	    "wrong; %ju signalled", r == 0 ? "ok" : strerror(r), bad,
+	    (uintmax_t)(value - v0));
+
+	/* Requests the kernel refuses (EINVAL), the queue unharmed. */
+	{
+		static const char *const what[] = { "an unknown op",
+		    "size 0", "the kernel's IB window as dst",
+		    "src past the arena", "an unaligned fill",
+		    "a copy with a value", "65 requests",
+		    "a blob of 33 bytes", "257 MiB in all",
+		    "a src that wraps" };
+		int bad_r[10];
+
+		ops[0] = cop(7, sva, dva, 4096, 0);
+		bad_r[0] = copy_submit(q, ops, 1, 0, -1, 0);
+		ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva, 0, 0);
+		bad_r[1] = copy_submit(q, ops, 1, 0, -1, 0);
+		ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, 0xc0000000ull,
+		    4096, 0);
+		bad_r[2] = copy_submit(q, ops, 1, 0, -1, 0);
+		ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, 0x100000000ull +
+		    (64ull << 30) - 2048, dva, 4096, 0);
+		bad_r[3] = copy_submit(q, ops, 1, 0, -1, 0);
+		ops[0] = cop(ATRIUM_GPU_COPY_OP_FILL, 0, dva + 2, 4096, 1);
+		bad_r[4] = copy_submit(q, ops, 1, 0, -1, 0);
+		ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva, 4096, 1);
+		bad_r[5] = copy_submit(q, ops, 1, 0, -1, 0);
+		for (i = 0; i <= (int)ATRIUM_GPU_COPY_MAX_OPS; i++)
+			ops[i] = cop(ATRIUM_GPU_COPY_OP_FILL, 0, dva, 4096, 1);
+		bad_r[6] = copy_submit(q, ops, ATRIUM_GPU_COPY_MAX_OPS + 1, 0,
+		    -1, 0);
+		bad_r[7] = copy_submit(q, ops, 1, 33, -1, 0);
+		ops[0] = cop(ATRIUM_GPU_COPY_OP_FILL, 0, dva, 257u << 20, 1);
+		bad_r[8] = copy_submit(q, ops, 1, 0, -1, 0);
+		ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, ~0ull - 100, dva, 4096,
+		    0);
+		bad_r[9] = copy_submit(q, ops, 1, 0, -1, 0);
+		for (i = 0; i < 10; i++)
+			check(bad_r[i] == EINVAL, "9c copy: refused with "
+			    "EINVAL", "%s: %s", what[i], bad_r[i] == 0 ?
+			    "accepted" : strerror(bad_r[i]));
+		r = copy_fill_wait(q, dva, 0x600dda7au, so, &value);
+		if (r == 0 && bo_xfer_at(dbo, page, sizeof(page), 0) != 0)
+			r = errno;
+		check(r == 0 && page[0] == 0x600dda7au &&
+		    page[1023] == 0x600dda7au, "9c copy: the queue runs on "
+		    "after the refusals", "%s; %#x", r == 0 ? "ok" :
+		    strerror(r), page[0]);
+	}
+
+	/* The compute queue beside it. */
+	run_clean(a, "9c copy: a compute queue runs on beside copy work");
+
+	/* A copy into a read-only binding faults: EIO, queue lost. */
+	memset(page, 0, sizeof(page));
+	ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, rva, 4096, 0);
+	r = copy_submit(q, ops, 1, 0, so, ++value);
+	if (r == 0)
+		r = so_wait_val(so, value, 5000);
+	check(r == EIO, "9c copy: a copy into a read-only binding fails "
+	    "with EIO", "%s", r == 0 ? "signalled" : strerror(r));
+	n = bo_xfer_at(rbo, page, sizeof(page), 0);
+	for (k = 0, bad = 0; n == 0 && k < 1024; k++)
+		bad += page[k] != 0;
+	check(n == 0 && bad == 0, "9c copy: the read-only BO is unchanged",
+	    "%d words changed", bad);
+	r = copy_submit(q, ops, 1, 0, -1, 0);
+	check(r == EIO, "9c copy: the lost copy queue refuses new work",
+	    "%s", r == 0 ? "accepted" : strerror(r));
+	/* A failed syncobj stays failed: a fresh one from here. */
+	close(so);
+	so = syncobj();
+	value = 0;
+
+	/* A new copy queue on the same VM; then a fault from unmapped VA. */
+	q2 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+	n = q2 < 0 ? errno : 0;
+	r = q2 < 0 ? 0 : copy_fill_wait(q2, dva, 0x2222u, so, &value);
+	check(n == 0 && r == 0, "9c copy: a new copy queue on the faulted "
+	    "VM runs", "create %s, fill %s", n == 0 ? "ok" : "failed",
+	    r == 0 ? "ok" : strerror(r));
+	ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva + (1ull << 30), dva, 8192,
+	    0);
+	r = q2 < 0 ? EBADF : copy_submit(q2, ops, 1, 0, so, ++value);
+	n = r;
+	if (r == 0)
+		r = so_wait_val(so, value, 5000);
+	check(n == 0 && r == EIO, "9c copy: a copy from unmapped VA is "
+	    "accepted, then fails with EIO", "submit %s, then %s",
+	    n == 0 ? "ok" : "refused", r == 0 ? "signalled" : strerror(r));
+	close(so);
+	so = syncobj();
+	value = 0;
+
+	/* Close a queue with 9 MiB in flight, then copy on a new one. */
+	q3 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+	ops[0] = cop(ATRIUM_GPU_COPY_OP_COPY, sva, dva, CQ_BIG, 0);
+	r = q3 < 0 ? 1000 + errno : copy_submit(q3, ops, 1, 0, -1, 0);
+	if (q3 >= 0)
+		close(q3);
+	q4 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+	n = q4 < 0 ? 1000 + errno : copy_fill_wait(q4, dva + 8192, 0x4444u,
+	    so, &value);
+	check(r == 0 && n == 0, "9c copy: a queue closed with 9 MiB in "
+	    "flight; a new one runs", "submit %s; new queue %s",
+	    r == 0 ? "ok" : r >= 1000 ? "create failed" : "refused",
+	    n == 0 ? "ok" : n >= 1000 ? "create failed" : "failed");
+	if (q2 >= 0)
+		close(q2);
+
+	/*
+	 * SI_COPY_HANG=1, with kenv hw.atrium_rdna2.inject=16: a fill of
+	 * the marker hangs the copy engine (rdna2.h RDNA2_INJECT_SDMA_HANG).
+	 * Its work fails after the hang check, the engine is halted, so
+	 * copy work fails with EIO from then on; compute runs on.
+	 */
+	if (q4 >= 0 && getenv("SI_COPY_HANG") != NULL &&
+	    *getenv("SI_COPY_HANG") == '1') {
+		struct timeval t0, t1;
+		int ms;
+
+		o = cop(ATRIUM_GPU_COPY_OP_FILL, 0, dva, 4096, 0x4a4e4721u);
+		gettimeofday(&t0, NULL);
+		r = copy_submit(q4, &o, 1, 0, so, ++value);
+		if (r == 0)
+			r = so_wait_val(so, value, 15000);
+		gettimeofday(&t1, NULL);
+		ms = (int)((t1.tv_sec - t0.tv_sec) * 1000 +
+		    (t1.tv_usec - t0.tv_usec) / 1000);
+		check(r == EIO && ms >= 3000, "9c copy hang: the hung copy "
+		    "work fails with EIO after the hang check", "%s after %d "
+		    "ms", r == 0 ? "signalled" : strerror(r), ms);
+		close(so);
+		so = syncobj();
+		value = 0;
+		q3 = queue_create2(vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+		r = q3 < 0 ? errno : copy_fill_wait(q3, dva, 1, so, &value);
+		check(r == EIO, "9c copy hang: the halted engine refuses copy "
+		    "work", "%s", r == 0 ? "ran" : strerror(r));
+		if (q3 >= 0)
+			close(q3);
+	}
+	if (q4 >= 0)
+		close(q4);
+	run_clean(a, "9c copy: compute still runs after the copy tests");
+done:
+	free(src);
+	free(dst);
+	if (so >= 0)
+		close(so);
+	if (rbo >= 0)
+		close(rbo);
+	if (dbo >= 0)
+		close(dbo);
+	if (sbo >= 0)
+		close(sbo);
+	if (q >= 0)
+		close(q);
+	close(vm);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4235,8 +4605,12 @@ main(int argc, char **argv)
 
 	/* 9: user-mode queues (needs a free VM: drop 8's). */
 	job_close(&f);
-	if (rdna2)
+	if (rdna2) {
+		/* 9c: copy queues, where the device offers them. */
+		if (!skipped(9, "copy queue"))
+			copy_queue(&a);
 		goto out;	/* 9 onwards: MES, VRAM, gfx12 shaders */
+	}
 	if (!skipped(9, "user mode"))
 		user_mode(&a);
 

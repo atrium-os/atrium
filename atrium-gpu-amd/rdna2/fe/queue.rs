@@ -1,17 +1,26 @@
 /*-
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * fe/queue.rs — queue fds on the RDNA2 node: each a kernel compute queue of
- * its own on MEC1 (rdna2_hq.c), made with QUEUE_CREATE on a VM fd. Work is
- * QUEUE_SUBMIT: one IB at a VA of the queue's VM, run under its VMID, then
- * a fence; its out-syncobjs are signalled when the fence lands.
+ * fe/queue.rs — queue fds on the RDNA2 node, made with QUEUE_CREATE on a VM
+ * fd. A compute queue is a kernel compute queue of its own on MEC1
+ * (rdna2_hq.c); its QUEUE_SUBMIT is one IB at a VA of the queue's VM, run
+ * under its VMID, then a fence. A copy queue (where the device offers one,
+ * rdna2_fe_copy_on) shares the kernel's SDMA0 ring; its QUEUE_SUBMIT is a
+ * list of copy and fill requests (atrium_gpu_copy_op) that this file checks
+ * and rdna2_fe.c turns into SDMA packets, run under the VMID: the client
+ * never writes engine commands. Either way the out-syncobjs are signalled
+ * when the work lands.
  *
  * Completion: the EOP interrupt (or the 100 ms tick, rdna2_fe.c) queues the
  * service task, which retires every queue's landed fences in order. The
  * same pass loses a queue whose VM faulted while it had work (the IH names
  * the VMID) or whose oldest work has run longer than HANG_MS: the queue is
  * reset alone (rdna2_hq_reset), its outstanding work fails with EIO and it
- * refuses more; other queues run on. Closing a queue stops it; work that
+ * refuses more; other queues run on. A copy queue counts work as landed
+ * only once the IH has passed its trap, and is lost if its VMID faulted
+ * since it was made (rdna2_fe_vmid_faults), so a copy that faulted fails
+ * rather than retiring on its fence; a copy queue that hangs halts the
+ * shared engine (rdna2_fe_cq_hang). Closing a queue stops it; work that
  * had not landed by then is cancelled (ECANCELED).
  *
  * Each pending entry holds file references on its syncobjs, so a syncobj
@@ -44,6 +53,12 @@ const MAX_DEPS: usize = 16;
 const IB_MAX_DW: u64 = (1 << 20) - 1;
 /// A queue whose oldest work has not landed after this long is lost.
 pub const HANG_MS: i64 = 4000;
+/// Copy requests per submission, and their bytes in all (atrium_gpu_amd_abi.h).
+const COPY_MAX_OPS: usize = sys::ATRIUM_GPU_COPY_MAX_OPS as usize;
+const COPY_MAX_BYTES: u64 = 256 << 20;
+const COPY_OP_SIZE: usize = size_of::<sys::atrium_gpu_copy_op>();
+// The kernel IB window keeps a slot per pending submission (rdna2_fe.h).
+const _: () = assert!(MAX_PENDING <= sys::RDNA2_FE_CQ_IBS as usize);
 
 struct Pending {
     seq: u32,
@@ -65,6 +80,10 @@ impl Pending {
 
 struct QState {
     hw: NonNull<c_void>,
+    /// A copy queue (rdna2_fe_cq_*), not a compute queue (rdna2_fe_q_*).
+    copy: bool,
+    /// A copy queue: its VMID's fault count when it was made.
+    faults0: u32,
     ring: [Option<Pending>; MAX_PENDING],
     head: usize,
     len: usize,
@@ -77,6 +96,8 @@ struct QState {
 
 pub struct Queue {
     dev: Dev,
+    /// A copy queue (also in `state`, for its methods); fixed when made.
+    copy: bool,
     vm: FileRef<Vm>,
     state: SxLock<QState>,
     _count: ObjCount,
@@ -102,6 +123,44 @@ fn hang_ticks() -> c_int {
 }
 
 impl QState {
+    fn done(&self, dev: Dev, seq: u32) -> bool {
+        if self.copy {
+            // SAFETY: plain read of the device's trap record.
+            unsafe { sys::rdna2_fe_cq_done(dev.raw(), seq) }
+        } else {
+            // SAFETY: our live queue.
+            unsafe { sys::rdna2_fe_q_done(self.hw.as_ptr(), seq) }
+        }
+    }
+
+    /// Lose the queue: reset it (a compute queue) or, on a hang, halt the copy engine;
+    /// fail everything outstanding with EIO; refuse more.
+    fn lose(&mut self, dev: Dev, vm: &Vm, why: &str, hang: bool) {
+        let r = if self.copy {
+            if hang {
+                // SAFETY: our live copy queue.
+                unsafe { sys::rdna2_fe_cq_hang(dev.raw(), self.hw.as_ptr()) }
+            } else {
+                0
+            }
+        } else {
+            // SAFETY: our live queue; the C string is static.
+            unsafe { sys::rdna2_fe_q_report(dev.raw(), self.hw.as_ptr(), c"before reset".as_ptr()) };
+            // SAFETY: our live queue.
+            unsafe { sys::rdna2_fe_q_reset(dev.raw(), self.hw.as_ptr()) }
+        };
+        println!(
+            "atrium_gpu_amd_rdna2: fe: VMID {} {} queue lost: {}; {} job(s) failed ({})",
+            vm.vmid(),
+            if self.copy { "copy" } else { "compute" },
+            why,
+            self.len,
+            r
+        );
+        self.lost = true;
+        self.fail_all(vm, bindings::EIO as c_int);
+    }
+
     /// Finish the oldest entry with `error` (0: signalled).
     fn pop(&mut self, vm: &Vm, error: c_int) {
         if let Some(mut p) = self.ring[self.head].take() {
@@ -117,11 +176,18 @@ impl QState {
         if self.len == 0 { None } else { self.ring[self.head].as_ref().map(|p| p.seq) }
     }
 
-    /// Retire every landed fence, oldest first.
-    fn retire(&mut self, vm: &Vm) {
+    /// Retire every landed fence, oldest first. A copy queue whose VMID faulted is lost
+    /// instead: the fault came through the IH before the trap that would retire it.
+    fn retire(&mut self, dev: Dev, vm: &Vm) {
+        if self.copy && !self.lost && self.len != 0 {
+            // SAFETY: plain read of a counter.
+            if unsafe { sys::rdna2_fe_vmid_faults(dev.raw(), vm.vmid()) } != self.faults0 {
+                self.lose(dev, vm, "its VM faulted", false);
+                return;
+            }
+        }
         while let Some(seq) = self.head_seq() {
-            // SAFETY: our live queue.
-            if !unsafe { sys::rdna2_fe_q_done(self.hw.as_ptr(), seq) } {
+            if !self.done(dev, seq) {
                 break;
             }
             self.pop(vm, 0);
@@ -147,14 +213,25 @@ impl Drop for Queue {
             }
         }
         let mut st = sx_xlock(&self.state);
-        // SAFETY: from rdna2_fe_q_new: stopped (drained, or its waves killed), so its fence
-        // page no longer moves; what landed is signalled, the rest cancelled; then freed,
-        // only here.
-        unsafe { sys::rdna2_fe_q_stop(self.dev.raw(), st.hw.as_ptr()) };
-        st.retire(&self.vm);
-        st.fail_all(&self.vm, bindings::ECANCELED as c_int);
-        // SAFETY: stopped above, and nothing else holds it (we are its only owner).
-        unsafe { sys::rdna2_fe_q_free(self.dev.raw(), st.hw.as_ptr()) };
+        if st.copy {
+            // SAFETY: from rdna2_fe_cq_new: stopped (its newest work finished, or the
+            // engine halted), so the engine no longer reads its window; what landed is
+            // signalled, the rest cancelled; then freed, only here.
+            unsafe { sys::rdna2_fe_cq_stop(self.dev.raw(), st.hw.as_ptr()) };
+            st.retire(self.dev, &self.vm);
+            st.fail_all(&self.vm, bindings::ECANCELED as c_int);
+            // SAFETY: as above.
+            unsafe { sys::rdna2_fe_cq_free(self.dev.raw(), st.hw.as_ptr()) };
+        } else {
+            // SAFETY: from rdna2_fe_q_new: stopped (drained, or its waves killed), so its
+            // fence page no longer moves; what landed is signalled, the rest cancelled; then
+            // freed, only here.
+            unsafe { sys::rdna2_fe_q_stop(self.dev.raw(), st.hw.as_ptr()) };
+            st.retire(self.dev, &self.vm);
+            st.fail_all(&self.vm, bindings::ECANCELED as c_int);
+            // SAFETY: stopped above, and nothing else holds it (we are its only owner).
+            unsafe { sys::rdna2_fe_q_free(self.dev.raw(), st.hw.as_ptr()) };
+        }
         drop(st);
         drop(list);
         self.vm.idle();
@@ -165,31 +242,17 @@ impl Queue {
     /// The service pass for this queue (see the file comment).
     pub fn service(&self, fault_vmids: u32) {
         let mut st = sx_xlock(&self.state);
-        st.retire(&self.vm);
+        st.retire(self.dev, &self.vm);
         if st.lost || st.len == 0 {
             drop(st);
             self.vm.idle();
             return;
         }
         let vmid = self.vm.vmid();
-        let why = if fault_vmids & (1u32 << (vmid & 31)) != 0 {
-            Some("its VM faulted")
+        if !st.copy && fault_vmids & (1u32 << (vmid & 31)) != 0 {
+            st.lose(self.dev, &self.vm, "its VM faulted", false);
         } else if ticks().wrapping_sub(st.head_since) > hang_ticks() {
-            Some("its oldest work hung")
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            // SAFETY: our live queue; the C string is static.
-            unsafe { sys::rdna2_fe_q_report(self.dev.raw(), st.hw.as_ptr(), c"before reset".as_ptr()) };
-            // SAFETY: our live queue.
-            let r = unsafe { sys::rdna2_fe_q_reset(self.dev.raw(), st.hw.as_ptr()) };
-            println!(
-                "atrium_gpu_amd_rdna2: fe: VMID {} queue lost: {}; {} job(s) failed, queue reset ({})",
-                vmid, why, st.len, r
-            );
-            st.lost = true;
-            st.fail_all(&self.vm, bindings::EIO as c_int);
+            st.lose(self.dev, &self.vm, "its oldest work hung", true);
         }
         drop(st);
         self.vm.idle();
@@ -203,7 +266,12 @@ impl Queue {
         if a.in_dep_count as usize > MAX_DEPS || a.out_dep_count as usize > MAX_DEPS {
             return Err(EINVAL);
         }
-        if a.blob_size == 0 || a.blob_size % 4 != 0 || a.blob_size / 4 > IB_MAX_DW || a.blob_va & 3 != 0 {
+        let copy = self.copy;
+        let mut ops = [sys::atrium_gpu_copy_op { op: 0, value: 0, src_va: 0, dst_va: 0, size: 0 }; COPY_MAX_OPS];
+        let mut nops = 0usize;
+        if copy {
+            nops = read_copy_ops(a.blob_va, a.blob_size, &mut ops)?;
+        } else if a.blob_size == 0 || a.blob_size % 4 != 0 || a.blob_size / 4 > IB_MAX_DW || a.blob_va & 3 != 0 {
             return Err(EINVAL);
         }
         let pt_size = size_of::<sys::atrium_gpu_syncobj_point>();
@@ -242,23 +310,41 @@ impl Queue {
         if st.lost {
             return Err(EIO);
         }
-        st.retire(&self.vm);
+        st.retire(self.dev, &self.vm);
+        if st.lost {
+            return Err(EIO);
+        }
         if st.len == MAX_PENDING {
             return Err(EAGAIN);
         }
         let mut seq: u32 = 0;
-        // SAFETY: our live queue; the IB runs under our VM's VMID.
-        check(unsafe {
-            sys::rdna2_fe_q_submit(
-                self.dev.raw(),
-                st.hw.as_ptr(),
-                a.blob_va,
-                (a.blob_size / 4) as u32,
-                self.vm.vmid(),
-                &mut seq,
-            )
-        })
-        .map_err(|e| if e == ENOSPC { EAGAIN } else { e })?;
+        let r = if copy {
+            // SAFETY: our live copy queue; `ops[..nops]` were checked by read_copy_ops, and
+            // the packets made from them run under our VM's VMID.
+            unsafe {
+                sys::rdna2_fe_cq_submit(
+                    self.dev.raw(),
+                    st.hw.as_ptr(),
+                    ops.as_ptr(),
+                    nops as u32,
+                    self.vm.vmid(),
+                    &mut seq,
+                )
+            }
+        } else {
+            // SAFETY: our live queue; the IB runs under our VM's VMID.
+            unsafe {
+                sys::rdna2_fe_q_submit(
+                    self.dev.raw(),
+                    st.hw.as_ptr(),
+                    a.blob_va,
+                    (a.blob_size / 4) as u32,
+                    self.vm.vmid(),
+                    &mut seq,
+                )
+            }
+        };
+        check(r).map_err(|e| if e == ENOSPC { EAGAIN } else { e })?;
         p.seq = seq;
         if st.len == 0 {
             st.head_since = ticks();
@@ -273,12 +359,54 @@ impl Queue {
     }
 }
 
+/// A copy queue's submission: `size` bytes at user address `va`, a list of
+/// atrium_gpu_copy_op. Every request is checked here, before the kernel writes a packet
+/// from it: a known op, no stray fields, a non-zero size, every byte it touches inside
+/// the client arena, fills in whole dwords, and the list and its bytes within the ABI's
+/// limits. Returns the number of requests.
+fn read_copy_ops(va: u64, size: u64, ops: &mut [sys::atrium_gpu_copy_op; COPY_MAX_OPS]) -> Result<usize> {
+    if size == 0 || size % COPY_OP_SIZE as u64 != 0 || size / COPY_OP_SIZE as u64 > COPY_MAX_OPS as u64 {
+        return Err(EINVAL);
+    }
+    let n = (size / COPY_OP_SIZE as u64) as usize;
+    let (lo, hi) = (sys::RDNA2_FE_VA_BASE as u64, sys::RDNA2_FE_VA_BASE as u64 + sys::RDNA2_FE_VA_SIZE as u64);
+    let inside = |a: u64, len: u64| a >= lo && a.checked_add(len).is_some_and(|end| end <= hi);
+    let mut total: u64 = 0;
+    for (i, slot) in ops.iter_mut().enumerate().take(n) {
+        let addr = va.checked_add((i * COPY_OP_SIZE) as u64).ok_or(EINVAL)?;
+        let o: sys::atrium_gpu_copy_op = UserSlice::new(addr, COPY_OP_SIZE).read_obj()?;
+        if o.size == 0 || !inside(o.dst_va, o.size) {
+            return Err(EINVAL);
+        }
+        match o.op {
+            x if x == sys::ATRIUM_GPU_COPY_OP_COPY as u32 => {
+                if o.value != 0 || !inside(o.src_va, o.size) {
+                    return Err(EINVAL);
+                }
+            }
+            x if x == sys::ATRIUM_GPU_COPY_OP_FILL as u32 => {
+                if o.src_va != 0 || o.dst_va % 4 != 0 || o.size % 4 != 0 {
+                    return Err(EINVAL);
+                }
+            }
+            _ => return Err(EINVAL),
+        }
+        total = total.checked_add(o.size).ok_or(EINVAL)?;
+        if total > COPY_MAX_BYTES {
+            return Err(EINVAL);
+        }
+        *slot = o;
+    }
+    Ok(n)
+}
+
 /// QUEUE_CREATE on a VM fd.
 fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> {
     if a.struct_size as usize != size_of::<sys::atrium_gpu_queue_create>() || a._pad != 0 {
         return Err(EINVAL);
     }
-    if a.family_id != sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32 || a.priority != 0 {
+    let copy = a.family_id == sys::ATRIUM_GPU_QUEUE_FAMILY_COPY as u32;
+    if (a.family_id != sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32 && !copy) || a.priority != 0 {
         return Err(EINVAL);
     }
     if a.flags & sys::ATRIUM_GPU_QUEUE_FLAG_USER_MODE as u32 != 0 {
@@ -290,16 +418,27 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
     // SAFETY: the kernel holds the VM file for the call.
     let vm = unsafe { FileRef::<Vm>::from_file(vm_fp) }?;
     let dev = vm.dev();
+    // SAFETY: plain read of a device flag.
+    if copy && !unsafe { sys::rdna2_fe_copy_on(dev.raw()) } {
+        return Err(EINVAL); // not offered on this device (QUERY_CAPS does not list it)
+    }
     let mut err: c_int = 0;
-    // SAFETY: plain call; NULL with err set on failure.
-    let hw = NonNull::new(unsafe { sys::rdna2_fe_q_new(dev.raw(), &mut err) })
-        .ok_or_else(|| ErrCode::from(if err != 0 { err } else { bindings::ENOMEM as c_int }))?;
+    // SAFETY: plain read of a counter, before the queue can run anything.
+    let faults0 = unsafe { sys::rdna2_fe_vmid_faults(dev.raw(), vm.vmid()) };
+    // SAFETY: plain calls, `vm` held for the queue's life; NULL with err set on failure.
+    let hw = NonNull::new(unsafe {
+        if copy { sys::rdna2_fe_cq_new(dev.raw(), vm.hw(), &mut err) } else { sys::rdna2_fe_q_new(dev.raw(), &mut err) }
+    })
+    .ok_or_else(|| ErrCode::from(if err != 0 { err } else { bindings::ENOMEM as c_int }))?;
     let q = Box::new(
         Queue {
             dev,
+            copy,
             vm,
             state: SxLock::new(QState {
                 hw,
+                copy,
+                faults0,
                 ring: [const { None }; MAX_PENDING],
                 head: 0,
                 len: 0,

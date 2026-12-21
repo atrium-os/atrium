@@ -14,6 +14,7 @@
  * refused while any client object (VM, BO, queue, syncobj) is still open.
  */
 #include "rdna2.h"
+#include "../atrium_gpu_amd_abi.h"
 
 #include <sys/conf.h>
 #include <sys/sx.h>
@@ -262,6 +263,259 @@ void
 rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why)
 {
 	rdna2_hq_report(sc, q, why);
+}
+
+/*
+ * --- copy queues (SDMA0; rdna2_sdma.c runs the engine) ---
+ *
+ * A copy queue owns a window of RDNA2_FE_CQ_PAGES kernel pages, mapped
+ * read-only at RDNA2_FE_CQ_VA + slot * RDNA2_FE_CQ_BYTES in its VM (below
+ * the client arena, so no client address the front-end accepts reaches
+ * it). Submission k writes its SDMA packets into IB slot k % RDNA2_FE_CQ_IBS
+ * of the window; the front-end keeps fewer submissions than that pending,
+ * so a slot is rewritten only after the engine finished the one before.
+ * The ops were checked by the front-end (fe/queue.rs): every address is in
+ * the client arena, sizes are bounded, fills are dword-aligned.
+ */
+#define CQ_CHUNK		(2u << 20)	/* bytes per COPY/FILL packet */
+CTASSERT(RDNA2_FE_CQ_IB_BYTES % PAGE_SIZE == 0);
+CTASSERT(RDNA2_FE_CQ_PAGES * PAGE_SIZE ==
+    RDNA2_FE_CQ_IBS * RDNA2_FE_CQ_IB_BYTES);
+CTASSERT(RDNA2_FE_VA_BASE >= RDNA2_FE_CQ_VA +
+    RDNA2_FE_CQ_MAX * RDNA2_FE_CQ_IBS * RDNA2_FE_CQ_IB_BYTES);
+/*
+ * The largest submission: ATRIUM_GPU_COPY_MAX_BYTES in CQ_CHUNK pieces,
+ * plus one short piece per op, 7 dwords each, then padding to 8.
+ */
+CTASSERT(((ATRIUM_GPU_COPY_MAX_BYTES / CQ_CHUNK + ATRIUM_GPU_COPY_MAX_OPS) *
+    7 + 7) * 4 <= RDNA2_FE_CQ_IB_BYTES);
+#define CQ_SDMA_COPY		0x00000001u	/* COPY, COPY_LINEAR */
+#define CQ_SDMA_FILL		0x8000000bu	/* CONST_FILL, dwords */
+#define CQ_SDMA_NOP		0x00000000u
+
+struct rdna2_cq {
+	u_int		slot;		/* window index; ~0u: none */
+	struct rdna2_vm	*vm;
+	uint64_t	va;		/* the window, in vm */
+	u_int		next;		/* submissions so far */
+	uint32_t	last;		/* the newest submission's sequence */
+	bool		any;		/* `last` is set */
+	void		*page[RDNA2_FE_CQ_PAGES];
+};
+
+bool
+rdna2_fe_copy_on(struct rdna2_softc *sc)
+{
+	return (sc->copy_on);
+}
+
+void *
+rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int *err)
+{
+	struct rdna2_cq *q;
+	u_int i, slot;
+
+	if (!sc->copy_on) {
+		*err = EINVAL;
+		return (NULL);
+	}
+	if ((*err = rdna2_sdma_up(sc)) != 0)
+		return (NULL);
+	q = malloc(sizeof(*q), M_RDNA2FE, M_WAITOK | M_ZERO);
+	q->slot = ~0u;
+	q->vm = vm;
+	mtx_lock(&sc->sdma_mtx);
+	for (slot = 0; slot < RDNA2_FE_CQ_MAX; slot++)
+		if ((sc->cq_slots & (1u << slot)) == 0)
+			break;
+	if (slot < RDNA2_FE_CQ_MAX)
+		sc->cq_slots |= 1u << slot;
+	mtx_unlock(&sc->sdma_mtx);
+	if (slot == RDNA2_FE_CQ_MAX) {
+		free(q, M_RDNA2FE);
+		*err = EBUSY;
+		return (NULL);
+	}
+	q->slot = slot;
+	q->va = RDNA2_FE_CQ_VA + (uint64_t)slot * RDNA2_FE_CQ_BYTES;
+	for (i = 0; i < RDNA2_FE_CQ_PAGES; i++) {
+		q->page[i] = contigmalloc(PAGE_SIZE, M_RDNA2FE,
+		    M_NOWAIT | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
+		if (q->page[i] == NULL) {
+			*err = ENOMEM;
+			rdna2_fe_cq_free(sc, q);
+			return (NULL);
+		}
+	}
+	sx_xlock(&sc->vm_sx);
+	for (i = 0; i < RDNA2_FE_CQ_PAGES && *err == 0; i++)
+		*err = rdna2_vm_map(sc, q->vm, q->va + (uint64_t)i * PAGE_SIZE,
+		    vtophys(q->page[i]), RDNA2_VM_R);
+	if (*err == 0 && rdna2_vm_flush(sc, q->vm) != 0)
+		*err = EIO;
+	sx_xunlock(&sc->vm_sx);
+	if (*err != 0) {
+		rdna2_fe_cq_free(sc, q);
+		return (NULL);
+	}
+	return (q);
+}
+
+/* Where submission packets go: one IB slot, a run of whole pages. */
+struct cq_ib {
+	uint32_t	*pg[RDNA2_FE_CQ_IB_BYTES / PAGE_SIZE];
+	u_int		 n;		/* dwords written */
+};
+
+static bool
+cq_put(struct cq_ib *ib, uint32_t v)
+{
+	if (ib->n >= RDNA2_FE_CQ_IB_BYTES / 4)
+		return (false);
+	ib->pg[ib->n / (PAGE_SIZE / 4)][ib->n % (PAGE_SIZE / 4)] = v;
+	ib->n++;
+	return (true);
+}
+
+int
+rdna2_fe_cq_submit(struct rdna2_softc *sc, void *p,
+    const struct atrium_gpu_copy_op *ops, u_int nops, u_int vmid,
+    uint32_t *seq)
+{
+	struct rdna2_cq *q = p;
+	struct cq_ib ib;
+	uint64_t done, c, src, dst;
+	u_int s, i;
+	bool ok = true;
+	int err;
+
+	if (nops == 0 || nops > ATRIUM_GPU_COPY_MAX_OPS)
+		return (EINVAL);
+	s = q->next % RDNA2_FE_CQ_IBS;
+	ib.n = 0;
+	for (i = 0; i < nitems(ib.pg); i++)
+		ib.pg[i] = q->page[s * (RDNA2_FE_CQ_IB_BYTES / PAGE_SIZE) + i];
+	for (i = 0; i < nops && ok; i++) {
+		const struct atrium_gpu_copy_op *o = &ops[i];
+
+		if (o->size == 0 || (o->op != ATRIUM_GPU_COPY_OP_COPY &&
+		    o->op != ATRIUM_GPU_COPY_OP_FILL))
+			return (EINVAL);
+		for (done = 0; done < o->size && ok; done += c) {
+			c = MIN(o->size - done, CQ_CHUNK);
+			src = o->src_va + done;
+			dst = o->dst_va + done;
+			if (o->op == ATRIUM_GPU_COPY_OP_COPY) {
+				ok = cq_put(&ib, CQ_SDMA_COPY) &&
+				    cq_put(&ib, (uint32_t)c - 1) &&
+				    cq_put(&ib, 0) &&
+				    cq_put(&ib, (uint32_t)src) &&
+				    cq_put(&ib, (uint32_t)(src >> 32)) &&
+				    cq_put(&ib, (uint32_t)dst) &&
+				    cq_put(&ib, (uint32_t)(dst >> 32));
+			} else {
+				ok = cq_put(&ib, CQ_SDMA_FILL) &&
+				    cq_put(&ib, (uint32_t)dst) &&
+				    cq_put(&ib, (uint32_t)(dst >> 32)) &&
+				    cq_put(&ib, o->value) &&
+				    cq_put(&ib, (uint32_t)c - 1);
+			}
+		}
+	}
+	while (ok && ib.n % 8 != 0)	/* sdma_v5_2_ring_pad_ib */
+		ok = cq_put(&ib, CQ_SDMA_NOP);
+	if (!ok)
+		return (E2BIG);
+	wmb();
+	err = rdna2_sdma_submit_ib(sc, q->va + (uint64_t)s *
+	    RDNA2_FE_CQ_IB_BYTES, ib.n, vmid,
+	    (sc->inject & RDNA2_INJECT_SDMA_HANG) != 0 &&
+	    ops[0].op == ATRIUM_GPU_COPY_OP_FILL &&
+	    ops[0].value == RDNA2_INJECT_SDMA_MARK, seq);
+	if (err != 0)
+		return (err);
+	q->next++;
+	q->last = *seq;
+	q->any = true;
+	return (0);
+}
+
+/* Faults the IH has seen under `vmid` so far (only grows). */
+uint32_t
+rdna2_fe_vmid_faults(struct rdna2_softc *sc, u_int vmid)
+{
+	return (vmid < nitems(sc->vmid_faults) ?
+	    atomic_load_acq_32(&sc->vmid_faults[vmid]) : 0);
+}
+
+bool
+rdna2_fe_cq_done(struct rdna2_softc *sc, uint32_t seq)
+{
+	return (rdna2_sdma_seen(sc, seq));
+}
+
+/*
+ * The queue's work did not finish within the hang check: if the engine
+ * did run it (only its trap went unseen) nothing is wedged; otherwise the
+ * engine is stuck on it and is halted for every copy queue.
+ */
+int
+rdna2_fe_cq_hang(struct rdna2_softc *sc, void *p)
+{
+	struct rdna2_cq *q = p;
+
+	if (q->any && rdna2_sdma_done(q->last))
+		return (0);
+	rdna2_sdma_wedge(sc);
+	return (EIO);
+}
+
+/*
+ * Stopped: the engine no longer reads the window. Wait (at most 1 s) for
+ * the newest submission's fence; if it never comes, halt the engine.
+ */
+void
+rdna2_fe_cq_stop(struct rdna2_softc *sc, void *p)
+{
+	struct rdna2_cq *q = p;
+	u_int i;
+
+	if (!q->any)
+		return;
+	for (i = 0; i < 1000 && !rdna2_sdma_done(q->last); i++)
+		DELAY(1000);
+	if (!rdna2_sdma_done(q->last)) {
+		device_printf(sc->dev, "fe: copy queue %u: work %#x did not "
+		    "finish at close\n", q->slot, q->last);
+		rdna2_sdma_wedge(sc);
+	}
+	q->any = false;
+}
+
+void
+rdna2_fe_cq_free(struct rdna2_softc *sc, void *p)
+{
+	struct rdna2_cq *q = p;
+	u_int i;
+
+	rdna2_fe_cq_stop(sc, q);
+	if (q->slot != ~0u && q->page[RDNA2_FE_CQ_PAGES - 1] != NULL) {
+		sx_xlock(&sc->vm_sx);
+		for (i = 0; i < RDNA2_FE_CQ_PAGES; i++)
+			(void)rdna2_vm_unmap(sc, q->vm, q->va +
+			    (uint64_t)i * PAGE_SIZE);
+		(void)rdna2_vm_flush(sc, q->vm);
+		sx_xunlock(&sc->vm_sx);
+	}
+	for (i = 0; i < RDNA2_FE_CQ_PAGES; i++)
+		if (q->page[i] != NULL)
+			contigfree(q->page[i], PAGE_SIZE, M_RDNA2FE);
+	if (q->slot != ~0u) {
+		mtx_lock(&sc->sdma_mtx);
+		sc->cq_slots &= ~(1u << q->slot);
+		mtx_unlock(&sc->sdma_mtx);
+	}
+	free(q, M_RDNA2FE);
 }
 
 uint64_t

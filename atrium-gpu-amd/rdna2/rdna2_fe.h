@@ -53,6 +53,28 @@ int	rdna2_fe_q_reset(struct rdna2_softc *sc, void *q);
 uint32_t rdna2_fe_q_rptr(void *q);
 void	rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why);
 
+/*
+ * Copy queues (SDMA0). The IB windows sit below the client arena; one per
+ * copy queue, RDNA2_FE_CQ_IBS slots of RDNA2_FE_CQ_IB_BYTES each.
+ */
+#define RDNA2_FE_CQ_VA		0xc0000000ull
+#define RDNA2_FE_CQ_MAX		16u		/* copy queues per device */
+#define RDNA2_FE_CQ_IBS		32u		/* >= pending per queue */
+#define RDNA2_FE_CQ_IB_BYTES	8192u
+#define RDNA2_FE_CQ_BYTES	(RDNA2_FE_CQ_IBS * RDNA2_FE_CQ_IB_BYTES)
+#define RDNA2_FE_CQ_PAGES	64u		/* CQ_BYTES / 4 KiB */
+struct atrium_gpu_copy_op;
+bool	rdna2_fe_copy_on(struct rdna2_softc *sc);
+void	*rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int *err);
+int	rdna2_fe_cq_submit(struct rdna2_softc *sc, void *q,
+	    const struct atrium_gpu_copy_op *ops, u_int nops, u_int vmid,
+	    uint32_t *seq);
+uint32_t rdna2_fe_vmid_faults(struct rdna2_softc *sc, u_int vmid);
+bool	rdna2_fe_cq_done(struct rdna2_softc *sc, uint32_t seq);
+int	rdna2_fe_cq_hang(struct rdna2_softc *sc, void *q);
+void	rdna2_fe_cq_stop(struct rdna2_softc *sc, void *q);
+void	rdna2_fe_cq_free(struct rdna2_softc *sc, void *q);
+
 uint64_t rdna2_fe_irqs(struct rdna2_softc *sc, int *msi);
 int	rdna2_fe_ticks(void);
 int	rdna2_fe_hz(void);

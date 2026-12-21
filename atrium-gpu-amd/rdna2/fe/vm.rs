@@ -96,6 +96,11 @@ impl Vm {
         self.vmid
     }
 
+    /// The C VM, for a copy queue's IB window (rdna2_fe_cq_new).
+    pub fn hw(&self) -> *mut c_void {
+        self.hw.as_ptr()
+    }
+
     /// No submission under this VM is outstanding any more: free what was deferred.
     pub fn idle(&self) {
         if self.busy.load(Ordering::Acquire) == 0 {

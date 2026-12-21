@@ -43,6 +43,7 @@ abi_structs! {
     atrium_gpu_vm_bind2 = 24;
     atrium_gpu_vm_unbind = 16;
     atrium_gpu_caps_query = 16;
+    atrium_gpu_copy_op = 32;
     atrium_gpu_queue_create = 24;
     atrium_gpu_queue_submit = 64;
     atrium_gpu_syncobj_point = 16;
@@ -159,7 +160,7 @@ pub unsafe extern "C" fn rdna2_rs_ioctl(
             a.pad = 0;
             0
         }),
-        sys::RDNA2_RS_IOC_QUERY_CAPS => with_arg(&mut d, |a: &mut sys::atrium_gpu_caps_query| errno(query_caps(a))),
+        sys::RDNA2_RS_IOC_QUERY_CAPS => with_arg(&mut d, |a: &mut sys::atrium_gpu_caps_query| errno(query_caps(dev, a))),
         // Queues are made on a VM fd and fed on their own fd.
         sys::RDNA2_RS_IOC_QUEUE_CREATE | sys::RDNA2_RS_IOC_QUEUE_SUBMIT => ENOTTY.as_c_type(),
         // The control node's (RDNA4's /dev/atrium-gpuNctl); this module has none yet.
@@ -250,7 +251,7 @@ impl Caps {
 }
 
 /// QUERY_CAPS: what this node serves.
-fn query_caps(q: &mut sys::atrium_gpu_caps_query) -> Result<()> {
+fn query_caps(dev: super::Dev, q: &mut sys::atrium_gpu_caps_query) -> Result<()> {
     let mut c = Caps { buf: [0; 256], off: 0 };
     let lo = |v: u64| v as u32;
     let hi = |v: u64| (v >> 32) as u32;
@@ -263,8 +264,19 @@ fn query_caps(q: &mut sys::atrium_gpu_caps_query) -> Result<()> {
     c.put_words(sys::ATRIUM_GPU_CAP_ADDRESS_SPACE as u32, &[lo(base), hi(base), lo(size), hi(size), lo(align), hi(align)])?;
     // atrium_gpu_heap_info[1]: kind, flags (u32), size (u64; 0: system memory, unbounded).
     c.put_words(sys::ATRIUM_GPU_CAP_HEAPS as u32, &[sys::ATRIUM_GPU_HEAP_SYSTEM as u32, 0, 0, 0])?;
-    // atrium_gpu_queue_family_info[1]: compute, kernel-mode, one priority.
-    c.put_words(sys::ATRIUM_GPU_CAP_QUEUE_FAMILIES as u32, &[sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32, sys::ATRIUM_GPU_ENGINE_COMPUTE as u32, 0, 1])?;
+    // atrium_gpu_queue_family_info[]: compute, kernel-mode, one priority; then copy, where
+    // the device offers it (rdna2_fe_copy_on).
+    let compute = [sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32, sys::ATRIUM_GPU_ENGINE_COMPUTE as u32, 0, 1];
+    let copy = [sys::ATRIUM_GPU_QUEUE_FAMILY_COPY as u32, sys::ATRIUM_GPU_ENGINE_COPY as u32, 0, 1];
+    // SAFETY: plain read of a device flag.
+    if unsafe { sys::rdna2_fe_copy_on(dev.raw()) } {
+        let mut both = [0u32; 8];
+        both[..4].copy_from_slice(&compute);
+        both[4..].copy_from_slice(&copy);
+        c.put_words(sys::ATRIUM_GPU_CAP_QUEUE_FAMILIES as u32, &both)?;
+    } else {
+        c.put_words(sys::ATRIUM_GPU_CAP_QUEUE_FAMILIES as u32, &compute)?;
+    }
     let bf = (sys::ATRIUM_GPU_BIND_FEAT_READ_ONLY | sys::ATRIUM_GPU_BIND_FEAT_EXEC | sys::ATRIUM_GPU_BIND_FEAT_UNBIND) as u64;
     c.put_words(sys::ATRIUM_GPU_CAP_BIND_FEATURES as u32, &[lo(bf), hi(bf)])?;
     // atrium_gpu_isa_info: family, revision, name[24].

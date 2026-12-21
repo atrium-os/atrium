@@ -89,6 +89,7 @@ struct rdna2_softc {
 	uint32_t		ih_fault_vmid;
 	uint64_t		ih_fault_page;
 	u_int			ih_faults;	/* UTCL2 entries seen */
+	uint32_t		vmid_faults[16]; /* the same, per VMID */
 	struct mtx		ih_mtx;		/* the IH read side */
 	u_int			ih_eops;	/* CP end-of-pipe entries seen */
 	u_int			ih_entries;	/* all entries seen */
@@ -138,6 +139,12 @@ struct rdna2_softc {
 	 */
 	struct mtx		inv_mtx;	/* the GART invalidation engine */
 	struct sx		smu_sx;		/* one SMU conversation at a time */
+	/* Copy queues (rdna2_sdma.c, rdna2_fe.c). */
+	struct mtx		sdma_mtx;	/* the SDMA0 ring */
+	bool			sdma_wedged;	/* halted: copy work fails */
+	bool			copy_on;	/* copy queues offered */
+	uint32_t		cq_slots;	/* kernel IB windows in use */
+	uint32_t		sdma_seen;	/* fence at the last trap seen */
 	bool			hub_wedged;	/* a flush timed out: EIO after */
 	uint32_t		hq_bad;		/* fe slots whose HQD is stuck */
 	struct timeval		ih_fault_last;
@@ -152,6 +159,10 @@ struct rdna2_softc {
 #define RDNA2_INJECT_HQD_STUCK	0x2	/* the first queue stop fails */
 #define RDNA2_INJECT_FAULT_QUIET 0x4	/* no fault lines, only the count */
 #define RDNA2_INJECT_NO_KILL	0x8	/* queue resets leave the waves */
+/* A copy submission whose first op is a fill of RDNA2_INJECT_SDMA_MARK
+ * waits on memory that never changes first: the copy engine hangs. */
+#define RDNA2_INJECT_SDMA_HANG	0x10
+#define RDNA2_INJECT_SDMA_MARK	0x4a4e4721u
 
 /* SMU 13.0.5 mailbox (MP1 segment 0, dwords; past BAR5, so indirect). */
 #define MP1_1305_C2PMSG_2	(0xbee142 + 0xb00000 / 4)	/* message */
@@ -213,6 +224,13 @@ void	rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q,
 u_int	rdna2_pkt_ib(uint32_t *p, uint64_t va, u_int dw, u_int vmid);
 int	rdna2_hq_test(struct rdna2_softc *sc);
 void	rdna2_gmc_fault_clear(struct rdna2_softc *sc);
+int	rdna2_sdma_up(struct rdna2_softc *sc);
+int	rdna2_sdma_submit_ib(struct rdna2_softc *sc, uint64_t va, u_int dw,
+	    u_int vmid, bool hang, uint32_t *seq);
+bool	rdna2_sdma_done(uint32_t seq);
+void	rdna2_sdma_trap(struct rdna2_softc *sc);
+bool	rdna2_sdma_seen(struct rdna2_softc *sc, uint32_t seq);
+void	rdna2_sdma_wedge(struct rdna2_softc *sc);
 int	rdna2_sdma_test(struct rdna2_softc *sc);		/* rdna2_sdma.c */
 void	rdna2_sdma_stop(struct rdna2_softc *sc);
 void	rdna2_sdma_free(struct rdna2_softc *sc);

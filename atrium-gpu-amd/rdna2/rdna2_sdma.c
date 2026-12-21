@@ -23,6 +23,8 @@
  * gc_10_3_0_sh_mask.h's, packets navi10_sdma_pkt_open.h's (all MIT).
  */
 #include "rdna2.h"
+
+#include <sys/sx.h>
 #include "rdna2_gc.h"
 
 #include <vm/vm.h>
@@ -76,6 +78,12 @@
 /* Packets. */
 #define SDMA_OP_NOP			0
 #define SDMA_OP_COPY			1
+#define SDMA_OP_INDIRECT		4
+#define SDMA_OP_POLL_REGMEM		8
+#define SDMA_POLL_MEM_EQUAL		((3u << 28) | (1u << 31))
+#define SDMA_POLL_FOREVER		((0xfffu << 16) | 10u)
+#define WB_NEVER			0x100		/* stays 0 */
+#define SDMA_INDIRECT_VMID(v)		(((uint32_t)(v) & 0xf) << 16)
 #define SDMA_OP_FENCE			5
 #define SDMA_OP_TRAP			6
 #define SDMA_OP_CONST_FILL		11
@@ -121,15 +129,14 @@ buf_page(u_int buf, u_int i)
 	return (sdma_page[2 + buf * SDMA_BUF_PAGES + i]);
 }
 
+/* The ring and writeback pages, made and mapped once until detach. */
 static int
-sdma_pages(struct rdna2_softc *sc)
+sdma_ring_pages(struct rdna2_softc *sc)
 {
-	static const uint64_t base[3] = { SDMA_SRC_GART, SDMA_DST_GART,
-	    SDMA_FILL_GART };
-	u_int b, i;
+	u_int i;
 	int err;
 
-	for (i = 0; i < SDMA_NPAGES; i++) {
+	for (i = 0; i < 2; i++) {
 		if (sdma_page[i] != NULL)
 			continue;
 		sdma_page[i] = contigmalloc(PAGE_SIZE, M_DEVBUF,
@@ -139,6 +146,26 @@ sdma_pages(struct rdna2_softc *sc)
 	    vtophys(sdma_page[0]))) != 0 ||
 	    (err = rdna2_gart_map(sc, SDMA_WB_GART,
 	    vtophys(sdma_page[1]))) != 0)
+		return (err);
+	return (rdna2_gart_flush(sc));
+}
+
+/* The ring pages plus the check's three buffers. */
+static int
+sdma_pages(struct rdna2_softc *sc)
+{
+	static const uint64_t base[3] = { SDMA_SRC_GART, SDMA_DST_GART,
+	    SDMA_FILL_GART };
+	u_int b, i;
+	int err;
+
+	for (i = 2; i < SDMA_NPAGES; i++) {
+		if (sdma_page[i] != NULL)
+			continue;
+		sdma_page[i] = contigmalloc(PAGE_SIZE, M_DEVBUF,
+		    M_WAITOK | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
+	}
+	if ((err = sdma_ring_pages(sc)) != 0)
 		return (err);
 	for (b = 0; b < 3; b++)
 		for (i = 0; i < SDMA_BUF_PAGES; i++) {
@@ -359,7 +386,8 @@ rdna2_sdma_test(struct rdna2_softc *sc)
 	wb = sdma_page[1];
 	wb[WB_FENCE / 4] = 0;
 	sdma_report(sc, "before");
-	sdma_start(sc);
+	if (!sdma_on)
+		sdma_start(sc);
 	sdma_report(sc, "started");
 	for (run = 0; run < SDMA_RUNS; run++) {
 		salt = 0x13579bdfu * (run + 1);
@@ -405,6 +433,138 @@ rdna2_sdma_test(struct rdna2_softc *sc)
 	    "%u times\n", good, SDMA_RUNS, sdma_wptr / SDMA_RING_DW);
 	sdma_report(sc, "after");
 	return (ok ? 0 : EIO);
+}
+
+/*
+ * --- the engine for client copy queues (rdna2_fe.c) ---
+ *
+ * One kernel ring (VMID 0) serves every copy queue. A client's work is an
+ * INDIRECT_BUFFER packet that runs `dw` dwords at `va` under the client's
+ * VMID (sdma_v5_2_ring_emit_ib), then a FENCE to the writeback page with
+ * the next sequence number and a TRAP. The IB itself lives in kernel pages
+ * mapped read-only into the client's VM (rdna2_fe.c), so the client never
+ * writes engine commands.
+ */
+/* The first copy queue starts the engine; vm_sx serialises the callers. */
+int
+rdna2_sdma_up(struct rdna2_softc *sc)
+{
+	int err = 0;
+
+	sx_xlock(&sc->vm_sx);
+	if (!sdma_on && (err = sdma_ring_pages(sc)) == 0) {
+		mtx_lock(&sc->sdma_mtx);
+		sdma_seq = ((uint32_t *)sdma_page[1])[WB_FENCE / 4];
+		atomic_store_rel_32(&sc->sdma_seen, sdma_seq);
+		sdma_start(sc);
+		sdma_report(sc, "started for copy queues");
+		mtx_unlock(&sc->sdma_mtx);
+	}
+	sx_xunlock(&sc->vm_sx);
+	return (err);
+}
+
+int
+rdna2_sdma_submit_ib(struct rdna2_softc *sc, uint64_t va, u_int dw,
+    u_int vmid, bool hang, uint32_t *seq)
+{
+	volatile uint32_t *wb = sdma_page[1];
+	uint32_t used;
+
+	if ((va & 31) != 0 || dw == 0 || dw > 0xfffff || vmid == 0 ||
+	    vmid > 15)
+		return (EINVAL);
+	mtx_lock(&sc->sdma_mtx);
+	if (!sdma_on || sc->sdma_wedged) {
+		mtx_unlock(&sc->sdma_mtx);
+		return (EIO);
+	}
+	/* rptr writeback counts bytes (64 bits); what is not read yet. */
+	used = sdma_wptr - (uint32_t)((wb[WB_RPTR / 4] |
+	    (uint64_t)wb[WB_RPTR / 4 + 1] << 32) >> 2);
+	if (used > SDMA_RING_DW || used + 32 > SDMA_RING_DW) {
+		mtx_unlock(&sc->sdma_mtx);
+		return (EAGAIN);
+	}
+	if (hang) {		/* RDNA2_INJECT_SDMA_HANG */
+		device_printf(sc->dev, "sdma: inject: this copy work waits "
+		    "forever\n");
+		ring_put(SDMA_HDR(SDMA_OP_POLL_REGMEM, 0) | SDMA_POLL_MEM_EQUAL);
+		ring_put((uint32_t)(SDMA_WB_GART + WB_NEVER));
+		ring_put((uint32_t)((SDMA_WB_GART + WB_NEVER) >> 32));
+		ring_put(RDNA2_INJECT_SDMA_MARK);
+		ring_put(0xffffffffu);
+		ring_put(SDMA_POLL_FOREVER);
+	}
+	/* The IB packet (6 dwords) ends on an 8-dword boundary. */
+	while ((sdma_wptr + 6) % 8 != 0)
+		ring_put(SDMA_HDR(SDMA_OP_NOP, 0));
+	ring_put(SDMA_HDR(SDMA_OP_INDIRECT, 0) | SDMA_INDIRECT_VMID(vmid));
+	ring_put((uint32_t)va & ~31u);
+	ring_put((uint32_t)(va >> 32));
+	ring_put(dw);
+	ring_put(0);			/* no CSA: no mid-IB preemption */
+	ring_put(0);
+	*seq = ++sdma_seq;
+	emit_fence_trap(SDMA_WB_GART + WB_FENCE, *seq);
+	ring_commit(sc);
+	mtx_unlock(&sc->sdma_mtx);
+	return (0);
+}
+
+/*
+ * From the IH drain, per SDMA trap: the fence it follows has landed. Copy
+ * work counts as finished only from here, after the drain has also passed
+ * any page fault the work raised (rdna2_fe_cq_done), so a copy that
+ * faulted fails rather than retiring on its fence.
+ */
+void
+rdna2_sdma_trap(struct rdna2_softc *sc)
+{
+	volatile uint32_t *wb = sdma_page[1];
+
+	if (wb != NULL)
+		atomic_store_rel_32(&sc->sdma_seen, wb[WB_FENCE / 4]);
+}
+
+bool
+rdna2_sdma_seen(struct rdna2_softc *sc, uint32_t seq)
+{
+	return ((int32_t)(atomic_load_acq_32(&sc->sdma_seen) - seq) >= 0);
+}
+
+bool
+rdna2_sdma_done(uint32_t seq)
+{
+	volatile uint32_t *wb = sdma_page[1];
+
+	return (wb != NULL && (int32_t)(wb[WB_FENCE / 4] - seq) >= 0);
+}
+
+/*
+ * The engine stopped moving (a copy queue's work outlived the hang
+ * check): report, then halt it so it touches no client memory again. Copy
+ * work fails with EIO from here until the reset at detach.
+ */
+void
+rdna2_sdma_wedge(struct rdna2_softc *sc)
+{
+	volatile uint32_t *wb = sdma_page[1];
+
+	mtx_lock(&sc->sdma_mtx);
+	if (!sc->sdma_wedged) {
+		sc->sdma_wedged = true;
+		sdma_report(sc, "wedged");
+		device_printf(sc->dev, "sdma: fence %#x of %#x, rptr wb %#x of "
+		    "wptr %#x; engine halted until the reset at detach\n",
+		    wb[WB_FENCE / 4], sdma_seq, wb[WB_RPTR / 4],
+		    sdma_wptr << 2);
+		gc_w(sc, SDMA0_GFX_RB_CNTL,
+		    gc_r(sc, SDMA0_GFX_RB_CNTL) & ~RB_CNTL_RB_ENABLE);
+		gc_w(sc, SDMA0_F32_CNTL, gc_r(sc, SDMA0_F32_CNTL) |
+		    F32_CNTL_HALT);
+	}
+	mtx_unlock(&sc->sdma_mtx);
 }
 
 /* Ring off and engine halted (sdma_v5_2_enable(false)). */
