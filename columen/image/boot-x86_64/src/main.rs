@@ -34,6 +34,8 @@ use uefi_raw::{Handle, Status};
 
 /// The kernel's image, built just before this loader.
 static KERNEL: &[u8] = include_bytes!(env!("COLUMEN_KERNEL"));
+/// The SHA-256 of those bytes, as the build script found them.
+static KERNEL_SUM: &str = env!("COLUMEN_KERNEL_SHA256");
 
 /// How many pages the boot core's stack has. More than a core has
 /// once the kernel runs: the boot has large tables on its stack.
@@ -296,7 +298,10 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
     let Some(firmware) = (unsafe { Firmware::new(image, table) }) else {
         return firmware::FAILED;
     };
-    say(&firmware, format_args!("columen-boot: loading the kernel"));
+    say(
+        &firmware,
+        format_args!("columen-boot: loading the kernel, sha256 {KERNEL_SUM}"),
+    );
     let ready = match prepare(&firmware) {
         Ok(ready) => ready,
         Err(why) => {

@@ -14,10 +14,10 @@ use columen_arch_x86_64::entry::Entered;
 use columen_arch_x86_64::{Core, Direct, Io};
 use columen_hal::descriptors::{vector, Frame};
 use columen_hal::features::control::Registers;
-#[cfg(feature = "smoke")]
+#[cfg(feature = "test")]
 use columen_hal::uart::Ports;
 use columen_hal::uart::{Serial, COM1};
-use columen_kernel::trap::{trap, Told, Trapped};
+use columen_kernel::trap::{trap, Recover, Told, Trapped};
 use columen_kernel::{Booted, Platform};
 use core::fmt::Write;
 
@@ -43,6 +43,15 @@ impl Registers for Machine {
     }
     fn set_msr(&mut self, number: u32, value: u64) {
         self.core.set_msr(number, value);
+    }
+}
+
+impl columen_hal::extended::Extended for Machine {
+    fn extended(&self) -> u64 {
+        self.core.extended()
+    }
+    fn set_extended(&mut self, mask: u64) {
+        self.core.set_extended(mask);
     }
 }
 
@@ -79,10 +88,13 @@ impl Platform for Machine {
     fn waived(&self) -> &'static [columen_hal::features::Feature] {
         &columen_hal::features::SMOKE_WAIVED
     }
+    fn spare(&self) -> bool {
+        cfg!(feature = "test")
+    }
 }
 
 /// The port an emulator ends the run on, and the two codes.
-#[cfg(feature = "smoke")]
+#[cfg(feature = "test")]
 mod emulator {
     pub const EXIT: u16 = 0xf4;
     pub const BOOTED: u8 = 0x10;
@@ -114,8 +126,10 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
     let core = unsafe { Core::take(direct) };
     let mut serial = Serial::start(core.io(), COM1);
     let mut machine = Machine { core };
-    // The words the image script looks for: in a smoke image, and in
-    // no other.
+    // The words the image script looks for: in a test image, in a
+    // smoke image, and in no other.
+    #[cfg(feature = "test")]
+    let _ = writeln!(serial, "columen: TEST IMAGE, never a kernel to run");
     #[cfg(feature = "smoke")]
     let _ = writeln!(serial, "columen: SMOKE IMAGE, for an emulator only");
     match columen_kernel::boot(&mut machine, &mut serial, handover) {
@@ -136,7 +150,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         }
         Err(_) => {
             let _ = writeln!(serial, "columen: stopped");
-            #[cfg(feature = "smoke")]
+            #[cfg(feature = "test")]
             serial.ports_mut().write(emulator::EXIT, emulator::STOPPED);
             loop {
                 machine.core.halt();
@@ -157,10 +171,16 @@ extern "sysv64" fn on_own_stack(running: &mut Running) -> ! {
         "columen: on the boot core's own stack, below {:#x}",
         booted.facts.stack
     );
-    #[cfg(feature = "smoke")]
+    #[cfg(feature = "test")]
     {
         machine.core.step();
         let _ = writeln!(serial, "columen: TEST after the single step");
+        let result = if extended_registers(machine, booted) {
+            "ok"
+        } else {
+            "FAILED"
+        };
+        let _ = writeln!(serial, "COLUMEN-TEST refused-state {result}");
     }
     #[cfg(feature = "smoke-undefined")]
     {
@@ -175,11 +195,34 @@ extern "sysv64" fn on_own_stack(running: &mut Running) -> ! {
         let _ = writeln!(serial, "columen: TEST FAILED the stack had no end, {depth}");
     }
     let _ = writeln!(serial, "columen: idle");
-    #[cfg(feature = "smoke")]
+    #[cfg(feature = "test")]
     serial.ports_mut().write(emulator::EXIT, emulator::BOOTED);
     loop {
         machine.core.halt();
     }
+}
+
+/// The extended registers, as a thread's are loaded and saved: the
+/// first state loads; what was saved loads again; a saved area the
+/// processor must refuse is refused, the kernel goes on, and the
+/// first state loads after it.
+#[cfg(feature = "test")]
+fn extended_registers(machine: &mut Machine, booted: &Booted<Direct>) -> bool {
+    use columen_hal::ram::Words;
+    let facts = &booted.facts;
+    let (Some(spare), mask) = (facts.spare, facts.extended.mask) else {
+        return false;
+    };
+    let first = machine.core.restore(facts.first_state, mask);
+    machine.core.save(spare, mask);
+    let again = machine.core.restore(spare, mask);
+    // No processor loads this: in the compacted form the word lacks
+    // its mark, in the standard form it must be zero.
+    let mut memory = machine.core.memory();
+    memory.store(spare.wrapping_add(columen_hal::extended::FORMAT_WORD), 1);
+    let refused = !machine.core.restore(spare, mask);
+    let after = machine.core.restore(facts.first_state, mask);
+    first && again && refused && after
 }
 
 /// Calls itself until the stack is used up. A smoke image shows with
@@ -217,11 +260,16 @@ extern "sysv64" fn columen_trap(frame: &mut Frame) {
         },
         address: entered.fault_address(),
     };
+    let place = entered.recoverable();
+    let recover = Recover {
+        at: place.at,
+        to: place.failed,
+    };
     let mut serial = Serial::resume(entered.io(), COM1);
-    match trap(frame, told, &mut serial, cfg!(feature = "smoke")) {
+    match trap(frame, told, recover, &mut serial, cfg!(feature = "test")) {
         Trapped::Return => {}
         Trapped::Stop => {
-            #[cfg(feature = "smoke")]
+            #[cfg(feature = "test")]
             serial.ports_mut().write(emulator::EXIT, emulator::STOPPED);
             loop {
                 entered.halt();

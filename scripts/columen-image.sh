@@ -2,7 +2,11 @@
 # Build Columen's images for x86-64: the kernel, then the UEFI loader
 # with the kernel inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--smoke | --smoke-undefined | --smoke-overflow]
+# Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-undefined | --smoke-overflow]
+#   --test   a build that after the boot makes exceptions on purpose,
+#            says how each went and ends the run through an
+#            emulator's exit port. For a machine with every feature
+#            the kernel needs (KVM, Vaahana). Never a kernel to run.
 #   --smoke  a build for an emulator that translates instructions: it
 #            runs without the processor features such an emulator
 #            lacks, says so on the serial port, and ends the run
@@ -29,7 +33,11 @@ for arg in "$@"; do
             LOADER_FEATURES="--features smoke"
             NAME="${arg#--}"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--smoke | --smoke-undefined | --smoke-overflow]" >&2; exit 2 ;;
+        --test)
+            FEATURES="--features test"
+            NAME="test"
+            ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-undefined | --smoke-overflow]" >&2; exit 2 ;;
     esac
 done
 
@@ -47,15 +55,20 @@ RUSTFLAGS="-D warnings -C relocation-model=static -C llvm-args=-enable-shrink-wr
     -p columen-image-kernel-x86_64 --target x86_64-unknown-none $FEATURES >&2
 KERNEL="$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-kernel"
 [ -f "$KERNEL" ] || { echo "no kernel image at $KERNEL" >&2; exit 1; }
-# A smoke image says so in its own words, and no other image has
-# them: a kernel that runs without features must not be taken for
-# the kernel.
+# A test image and a smoke image each say so in their own words, and
+# no other image has them: a kernel that makes faults on purpose or
+# runs without features must not be taken for the kernel.
 marked=$(grep -a -c 'SMOKE IMAGE, for an emulator only' "$KERNEL" || true)
-if [ -n "$FEATURES" ] && [ "$marked" = 0 ]; then
-    echo "the smoke image does not say what it is" >&2; exit 1
-fi
-if [ -z "$FEATURES" ] && [ "$marked" != 0 ]; then
-    echo "the kernel image at $KERNEL is a smoke image" >&2; exit 1
+tested=$(grep -a -c 'TEST IMAGE, never a kernel to run' "$KERNEL" || true)
+case "$NAME" in
+    "") want_marked=0; want_tested=0 ;;
+    test) want_marked=0; want_tested=1 ;;
+    *) want_marked=1; want_tested=1 ;;
+esac
+if [ "$( [ "$marked" = 0 ] && echo 0 || echo 1 )" != "$want_marked" ] \
+    || [ "$( [ "$tested" = 0 ] && echo 0 || echo 1 )" != "$want_tested" ]; then
+    echo "the image at $KERNEL is not the kind that was asked for (smoke words $marked, test words $tested)" >&2
+    exit 1
 fi
 
 # The loader takes the kernel in from a copy made now, under a name
@@ -71,10 +84,15 @@ RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$KERNEL" cargo build --quiet --release -
     -p columen-image-boot-x86_64 --target x86_64-unknown-uefi $LOADER_FEATURES >&2
 LOADER="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/columen-boot.efi"
 [ -f "$LOADER" ] || { echo "no loader at $LOADER" >&2; exit 1; }
-# The kernel inside the loader is the one that was looked at.
-inside=$(grep -a -c 'SMOKE IMAGE, for an emulator only' "$LOADER" || true)
-if [ "$inside" != "$marked" ]; then
-    echo "the loader at $LOADER does not hold the kernel that was built" >&2; exit 1
+# The kernel inside the loader is the one that was looked at: the
+# loader's build wrote down the SHA-256 of the bytes it took in, and
+# it must be that of the kernel built here. (Review of C-H3a-1: the
+# smoke image's words alone tell a smoke kernel from an ordinary one
+# and nothing more.)
+sum=$(sha256sum "$KERNEL" | cut -d' ' -f1)
+inside=$(grep -a -c "$sum" "$LOADER" || true)
+if [ "${#sum}" != 64 ] || [ "$inside" = 0 ]; then
+    echo "the loader at $LOADER does not hold the kernel that was built ($sum)" >&2; exit 1
 fi
 if [ -n "$FEATURES" ]; then
     # Under its own name, so that it is never the file a boot disk gets.

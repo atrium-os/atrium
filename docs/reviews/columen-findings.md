@@ -2817,7 +2817,14 @@ Design note: `docs/spec/columen-hal.md` §5b. Reviewed before code: one High.
 
 ## Step H3 (a): the kernel's stacks and the processor's tables (2026-12-22)
 
-As built: `docs/spec/columen-hal.md` §10e. Not yet reviewed.
+As built: `docs/spec/columen-hal.md` §10e. Reviewed on 57108df: no High. The
+review's answers: a step-only debug status is enough for the hazard, and at step
+(c) a kernel-mode step whose address is not the first instruction of the
+`SYSCALL` stub stops as a kernel bug instead of being stepped over; a user's
+`INT1` becomes a fault message at (c); the reset of DR6 is right; the writable
+direct-map addresses of the tables are acceptable while `Ram` cannot reach them
+(ledger row; the interrupt table's frame read-only there once the direct map has
+4 KiB edges).
 
 - **C-H3-1, first half.** The debug exception has its own stack in the table
   (`descriptors::stack_of`, host test; planted fault d3 found), every core has
@@ -2834,8 +2841,13 @@ As built: `docs/spec/columen-hal.md` §10e. Not yet reviewed.
   that takes it in as bytes is then not rebuilt. An ordinary loader built after a
   smoke build could have held the smoke kernel, which runs without four processor
   features. Found when the two new smoke builds booted the plain one. Fixed: the
-  kernel is copied under a name of its build's own before the loader is built,
-  and the loader itself is searched for the smoke image's words.
+  kernel is copied under a name of its build's own before the loader is built.
+  The review found the check after it too weak (the smoke image's words tell a
+  smoke kernel from an ordinary one and nothing more: an older ordinary kernel
+  would pass). Now the loader's build script writes the SHA-256 of the bytes it
+  took in into the loader, the script compares it with `sha256sum` of the kernel
+  it built, and the loader says it on the serial port. Planted: the kernel
+  changed after the loader was built is refused.
 - **C-H3a-2 (mine, Low, open).** `columen_trap` takes up the serial port without
   regard to who was writing. Right with one core and interrupts off; at H4 a
   stopping core must take the port's lock or write nothing.
@@ -2850,3 +2862,41 @@ places written out (a missing gap below the call stack was hidden by the unused
 pages of the core before), a read-only page of the kernel's own that could be
 run, a large page in the kernel's own region, and a step that also lost the
 interrupt flag. Three more against the smoke boots, all found (§10e).
+
+## Step H3 (b): the floating-point and vector registers (2026-12-22)
+
+As built: `docs/spec/columen-hal.md` §10f. Not yet reviewed. The review's list for
+this step (C-H-2) and where each item is:
+
+- *The flags mask.* `registers::clean` keeps seven flags and sets two; a test goes
+  over each of the 64 bits.
+- *Constant selectors.* A thread's saved registers have no selector; the exit
+  path loads the kernel's constants (step (c)).
+- *FS and GS base canonical.* Stricter: below `1 << 47`, like the two pointers.
+- *The kernel-formatted area.* `extended::State::first` is the only source of a
+  saved area that the processor did not write itself; there is no call that takes
+  one from a user.
+- *XCR0 read back, the CPUID size at most 4 KiB.* `extended::apply`; the boot
+  stops otherwise (`Stopped::Extended`).
+- *The `XRSTORS` entry with the reload of the first state.* One address
+  (`columen_restore_at`), compared in `columen_kernel::trap`; the reload is
+  `Machine::load_registers`. The two planted faults asked for: "recovery without
+  the reload" (m1) and "a second address accepted" (t15, t16), both found.
+
+Mine:
+- **C-H3b-1 (Medium, open until (c)/(d)).** `Machine::refused()` names the thread
+  whose saved state the processor refused, and nobody asks it yet: the path that
+  stops that thread with a fault and tells the core it holds nobody's registers
+  does not exist before threads run. Until then a refused state would leave the
+  thread running on the first state. No thread runs yet.
+- **C-H3b-2 (Low, open).** `Thread.WriteRegisters` and `ReadRegisters` are in the
+  ABI's table and the kernel proper has no method behind them. The checked
+  function exists; the calls come after the root task.
+- **C-H3b-3 (Low, by design).** A smoke build never uses the compacted form, even
+  on a processor that has it, so that one image has one instruction at the
+  recoverable address. The compacted form (`XSAVES`, `XRSTORS`) runs only in the
+  kernel proper and in the test image, on a machine with every feature.
+
+Planted faults: 47 in `extended.rs`, `registers.rs`, the machine, the trap
+judgement and the boot, all found; one escaped first (the user half's end taken
+as `1 << 48`: the tests used the constant itself) and got its literal.

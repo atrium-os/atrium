@@ -1049,8 +1049,18 @@ back an earlier build of the kernel with its earlier time when the features chan
 back, and then does not see that the loader, which takes the kernel in as bytes,
 is out of date: an ordinary loader built after a smoke build could have held the
 smoke kernel. The script now copies the kernel under a name of its build's own
-before the loader is built, and looks for the smoke image's words in the loader
-itself.
+before the loader is built, and the loader carries the SHA-256 of the kernel it
+took in, which the script compares with the kernel it built and the loader says
+on the serial port (review of 57108df).
+
+**On Vaahana (2026-12-22, the Ubuntu machine, commit 57108df).** The ordinary
+build boots under Vaahana with KVM (3 processors, 768 MiB) to "idle" in about two
+seconds: the stacks of 3 cores and the tables are made and loaded, the boot core
+goes on on its own stack, nothing stops. The same under QEMU with KVM
+(`-cpu host,+invtsc`). The two fault images under QEMU with KVM stop as under
+translation: invalid opcode with the registers, and the double fault with the
+faulting address in the page below the stack. The smoke script under translation
+there: 28 of 28. Logs: `~/atrium-vm/columen-h3a/` on that machine.
 
 **Not shown, and owed.** That the debug exception's own stack is needed cannot be
 shown before there is user mode: a step in kernel mode returns on any stack. The
@@ -1066,6 +1076,73 @@ built: the boot itself still runs on the loader's stack of 64 KiB, which has an
 unmapped page below, and its frame is several pages (the memory map's lists); only
 the tail of the boot runs on the call stack. They come with step (c), when calls
 run there, and the rule will be about what the trap path can reach.
+
+### 10f. As built (H3 step (b): the floating-point and vector registers, 2026-12-22)
+
+**`columen-hal`**
+- `extended.rs` (new): which registers are turned on (`mask`: x87 and SSE always;
+  AVX where the processor has the instructions and can save the state; AVX-512
+  only with AVX and all three of its parts; never a component the kernel does not
+  know, and no supervisor component), `apply` (XCR0 written and read back, the
+  supervisor state register written to nothing and read back where there is one,
+  then the size of a saved area asked of the processor: it must be between 576 and
+  4096 bytes, the page a thread object has, or the boot stops), and `State::first`,
+  the words of the state a thread starts in (the two control words at their reset
+  values, no component named as changed, the compacted form's mask with its
+  mark). 4 tests.
+- `registers.rs` (new): a thread's saved registers (20 words at
+  `THREAD_REGISTERS`: the sixteen general registers by their encoding number, the
+  instruction pointer, the flags, the bases of FS and GS) and `clean`, the one way
+  a given value becomes a thread's (review finding C-H-2): instruction pointer,
+  stack pointer and both bases must be below `1 << 47` (an address at or above it
+  is refused whether canonical or not); of the flags only carry, parity, adjust,
+  zero, sign, direction and overflow are kept, and interrupts are on; there is no
+  field for a selector or a debug register. `write` stores the cleaned registers
+  or nothing. 3 tests, one of them over every bit of the flags.
+- `x86_64.rs`: `Cpu::restore` now says whether the processor took the area.
+  `Machine::load_registers`: an area nothing was saved into gets the first state;
+  an area the processor refuses gets the first state loaded in its place and the
+  thread is named once by `Machine::refused()`, for whoever stops it with a fault;
+  if the first state itself is refused the machine is broken (`NoFirstState`).
+  Which word says "saved" comes from `State::saved_word` (the standard form has
+  no mark; the SSE control word, which a processor always writes, serves).
+
+**`columen-kernel`**: `boot` turns the registers on after the control registers
+(`Stopped::Extended`), takes one page for the first state with the stacks' memory
+(outside `Ram`), and one more only if the image is a test image (`Platform::spare`).
+`trap` takes the one recoverable place (`Recover { at, to }`): a general
+protection fault in kernel mode at exactly `at` goes on at `to`; everything else as
+before. 5 tests in `tests/trap.rs`.
+
+**`columen-arch-x86_64`**: `XGETBV`/`XSETBV`; `columen_restore` in assembly with its
+two addresses; `Core::save`, `Core::restore` (a page under the direct map, at a
+multiple of 64 bytes, or nothing is done); `Entered::recoverable`. With the crate's
+`standard-form` feature the two instructions are `XSAVE` and `XRSTOR`. Unsafe lines
+32 to 39.
+
+**Images.** There are test images now and smoke images are one kind of them:
+`--test` (every feature needed, the compacted form, for KVM and Vaahana) and
+`--smoke` (runs without four features, the standard form, for an emulator that
+translates). Both say what they are and the image script refuses either as a
+kernel. After the boot a test image loads the first state, saves and loads again,
+puts a word no processor accepts into the saved area, and expects the load to be
+refused, the kernel to go on, and the first state to load after it:
+`COLUMEN-TEST refused-state ok`.
+
+**What ran.** Smoke under QEMU: 31 of 31, with `XRSTOR` refusing the area and the
+kernel going on. Planted faults: see the register. The compacted form
+(`XSAVES` and `XRSTORS`) has not run on a real processor yet: the test image on the
+Ubuntu machine under KVM is the next run, and its result is added here.
+
+**Not built in this step, and owed.** `Thread.WriteRegisters` and `ReadRegisters`
+as calls: the kernel proper has no method for them yet; the function they will go
+through is here and the root task's first registers use it at step (d). A user
+cannot set floating-point or vector registers through the kernel at all in this
+version: there is no call for it, and a saved area is only ever written by the
+processor. `Machine::refused()` is asked by nobody yet: the dispatch path that
+stops the thread with a fault and tells the core it holds nobody's registers comes
+with (c) and (d). The exit to user mode must clean the saved registers again
+before `IRET` (c).
 
 ## 11. How it is checked
 

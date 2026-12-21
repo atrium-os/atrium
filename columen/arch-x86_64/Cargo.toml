@@ -11,9 +11,13 @@ publish.workspace = true
 # calls a function the kernel's image defines, so only that image
 # turns it on.
 entry = []
-# What a smoke image uses to make a fault on purpose. Never in a
+# What a test image uses to make an exception on purpose. Never in a
 # kernel to run.
-smoke = []
+test = []
+# Save and load the extended registers in the standard form
+# (`XSAVE`, `XRSTOR`), for a smoke build on an emulator that lacks
+# the compacted one. Never in a kernel to run.
+standard-form = []
 
 # Not the workspace's lints: those forbid unsafe code. The same list
 # otherwise, and three more that hold this crate to its rule.

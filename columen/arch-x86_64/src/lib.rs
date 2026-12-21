@@ -211,7 +211,8 @@ impl Registers for Core {
         let (low, high): (u32, u32);
         // SAFETY: RDMSR of a register the processor has changes
         // nothing. The callers name EFER, which every 64-bit
-        // processor has.
+        // processor has, and the supervisor state register, only on
+        // a processor that has `XSAVES`.
         unsafe {
             asm!("rdmsr", in("ecx") number, out("eax") low, out("edx") high,
                  options(nomem, nostack, preserves_flags));
@@ -222,12 +223,42 @@ impl Registers for Core {
     fn set_msr(&mut self, number: u32, value: u64) {
         let low = (value & 0xffff_ffff) as u32;
         let high = (value >> 32) as u32;
-        // SAFETY: the one caller is `features::control::apply`, which
+        // SAFETY: the callers are `features::control::apply`, which
         // writes EFER with long mode kept on and adds `SYSCALL` and
-        // no-execute, both of which the processor has.
+        // no-execute, both of which the processor has, and
+        // `extended::apply`, which writes zero to the supervisor
+        // state register of a processor that has it.
         unsafe {
             asm!("wrmsr", in("ecx") number, in("eax") low, in("edx") high,
                  options(nostack, preserves_flags));
+        }
+    }
+}
+
+impl columen_hal::extended::Extended for Core {
+    fn extended(&self) -> u64 {
+        let (low, high): (u32, u32);
+        // SAFETY: XGETBV of register 0 reads XCR0 and changes
+        // nothing; `features::control::apply` has turned on the bit
+        // of CR4 without which it would fault.
+        unsafe {
+            asm!("xgetbv", in("ecx") 0u32, out("eax") low, out("edx") high,
+                 options(nomem, nostack, preserves_flags));
+        }
+        u64::from(high) << 32 | u64::from(low)
+    }
+
+    fn set_extended(&mut self, mask: u64) {
+        let low = (mask & 0xffff_ffff) as u32;
+        let high = (mask >> 32) as u32;
+        // SAFETY: the one caller is `columen_hal::extended::apply`,
+        // which writes only components the processor says it can
+        // save, x87 and SSE always among them (anything else is a
+        // fault here, not a wrong state). The kernel uses none of
+        // these registers itself.
+        unsafe {
+            asm!("xsetbv", in("ecx") 0u32, in("eax") low, in("edx") high,
+                 options(nomem, nostack, preserves_flags));
         }
     }
 }

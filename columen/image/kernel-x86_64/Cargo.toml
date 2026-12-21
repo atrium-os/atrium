@@ -13,9 +13,15 @@ test = false
 bench = false
 
 [features]
-# Under an emulator: end the run through the emulator's exit port
-# when the boot is over, with a code that says how it went.
-smoke = ["columen-arch-x86_64/smoke"]
+# A test image: after the boot it makes exceptions on purpose and
+# says how each went, and ends the run through an emulator's exit
+# port. It says what it is, and the image script refuses it as a
+# kernel.
+test = ["columen-arch-x86_64/test"]
+# A test image for an emulator that translates instructions: it also
+# runs without the processor features such an emulator lacks, and
+# saves extended registers in the standard form.
+smoke = ["test", "columen-arch-x86_64/standard-form"]
 # Smoke images that end in a fault of the kernel's, made on purpose:
 # an instruction that is none, and a stack that runs over.
 smoke-undefined = ["smoke"]

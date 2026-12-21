@@ -2672,8 +2672,9 @@ impl columen_hal::x86_64::Cpu for Told {
     fn save(&mut self, area: u64, mask: u64) {
         self.did.push(Did::Save(area, mask));
     }
-    fn restore(&mut self, area: u64, mask: u64) {
+    fn restore(&mut self, area: u64, mask: u64) -> bool {
         self.did.push(Did::Restore(area, mask));
+        true
     }
     fn fill_return_stack(&mut self) {
         self.did.push(Did::Fill);
@@ -2725,6 +2726,7 @@ impl Under {
                         kernel_root: UNDER_KERNEL_ROOT,
                         mask: UNDER_MASK,
                         fresh: UNDER_FRESH,
+                        saved_word: columen_hal::extended::FORMAT_WORD,
                         units: &[],
                     },
                 )

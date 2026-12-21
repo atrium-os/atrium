@@ -39,6 +39,33 @@ pub struct Room {
     pub segments: u64,
     /// The interrupt table's page.
     pub interrupts: u64,
+    /// The page of the state extended registers start in.
+    pub first_state: u64,
+    /// A page for a test image's own use, if it asked for one.
+    pub spare: Option<u64>,
+}
+
+/// Write the state a thread's floating-point and vector registers
+/// start in into the page at `page`: all zero but the words the
+/// hardware layer names. `None` if the page cannot be reached.
+pub fn first_state<P: Platform>(
+    p: &P,
+    mapped: &Free,
+    page: u64,
+    state: &columen_hal::extended::State,
+) -> Option<()> {
+    use paging::Pages;
+    let mut b = Building {
+        words: p.words(),
+        mapped,
+        next: 0,
+        end: 0,
+    };
+    b.zero(page)?;
+    for (at, word) in state.first() {
+        b.store(page.checked_add(at)?, word)?;
+    }
+    Some(())
 }
 
 /// Tables built in pages that were set aside for them.

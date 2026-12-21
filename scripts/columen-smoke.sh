@@ -15,7 +15,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 28
+gate_begin columen-smoke 31
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 command -v qemu-system-x86_64 >/dev/null 2>&1 || gate_abort "qemu-system-x86_64 is not installed"
@@ -122,6 +122,13 @@ if [ -n "$stepped" ] && [ -n "$after" ] && [ "$stepped" -lt "$after" ] \
 else
     bad "a single step in kernel mode: entry at line [$stepped], going on at line [$after]"
 fi
+# The floating-point and vector registers (step H3 b): turned on and
+# read back; a saved state the processor refuses is the one fault the
+# kernel goes on from, once, and the first state loads after it.
+check "the extended registers are on, saved in the standard form here" 1 \
+    "$(has '^columen: extended registers on: mask 0x[0-9a-f]*[37], [0-9]* bytes saved, standard form$')"
+check "a refused saved state was gone on from, once" 1 "$(has '^columen: TEST the processor refused a saved state: going on without it')"
+check "the first state, a saved one and the one after a refusal all loaded" 1 "$(has '^COLUMEN-TEST refused-state ok')"
 check "the kernel reached its idle loop" 1 "$(has '^columen: idle')"
 
 # A fault of the kernel's stops the machine and says where: an

@@ -13,6 +13,7 @@
 )]
 
 use columen_core::{Boot, Fault, SlotName, BOOT_UNTYPED_INDEX, ROOT_CNODE_INDEX};
+use columen_hal::extended::{self, Extended};
 use columen_hal::features::control::{self, Registers};
 use columen_hal::features::Feature;
 use columen_hal::handover::{entry_words, Handover};
@@ -93,6 +94,13 @@ struct Machine {
     reloads: u32,
     /// How many stores had been made when the root was loaded again.
     stores_at_reload: usize,
+    /// The extended control register and the supervisor state
+    /// register, and bits of the first that do not stay set.
+    xcr0: u64,
+    xcr0_lost: u64,
+    supervisor: u64,
+    /// Whether the image asks for a page of its own.
+    spare: bool,
     /// Each time the processor was told of its tables: where the
     /// segment table and the interrupt table are, and how many
     /// stores had been made.
@@ -120,13 +128,29 @@ impl Registers for Machine {
         self.cr4 = value;
     }
     fn msr(&self, number: u32) -> u64 {
-        assert_eq!(number, control::EFER);
-        self.efer
+        match number {
+            control::EFER => self.efer,
+            extended::SUPERVISOR => self.supervisor,
+            _ => panic!("register {number:#x} read"),
+        }
     }
     fn set_msr(&mut self, number: u32, value: u64) {
-        assert_eq!(number, control::EFER);
         self.register_writes += 1;
-        self.efer = value | 1 << 10;
+        match number {
+            control::EFER => self.efer = value | 1 << 10,
+            extended::SUPERVISOR => self.supervisor = value,
+            _ => panic!("register {number:#x} written"),
+        }
+    }
+}
+
+impl Extended for Machine {
+    fn extended(&self) -> u64 {
+        self.xcr0 & !self.xcr0_lost
+    }
+    fn set_extended(&mut self, mask: u64) {
+        self.register_writes += 1;
+        self.xcr0 = mask;
     }
 }
 
@@ -138,17 +162,22 @@ impl Platform for Machine {
     fn direct(&self) -> u64 {
         self.direct
     }
-    fn cpuid(&self, leaf: u32, _subleaf: u32) -> [u32; 4] {
+    fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
         let mut r = match leaf {
             0 => [0xd, 0, 0, 0],
             1 => [
                 0,
                 0,
-                1 << 21 | 1 << 24 | 1 << 26 | 1 << 30,
+                1 << 21 | 1 << 24 | 1 << 26 | 1 << 28 | 1 << 30,
                 1 << 4 | 1 << 5 | 1 << 9 | 1 << 13 | 1 << 16,
             ],
-            7 => [0, 1 << 0 | 1 << 7 | 1 << 18 | 1 << 20, 1 << 2, 0],
-            0xd => [1 << 3, 0, 0, 0],
+            7 => [0, 1 << 0 | 1 << 7 | 1 << 16 | 1 << 18 | 1 << 20, 1 << 2, 0],
+            // What can be saved (x87, SSE, AVX, AVX-512, and
+            // protection keys, which the kernel leaves off) and the
+            // size of the standard form; in the second part, the
+            // compacted form and its size.
+            0xd if subleaf == 0 => [0x2e7, 2696, 0, 0],
+            0xd => [1 << 3, 2440, 0, 0],
             0x8000_0000 => [0x8000_0008, 0, 0, 0],
             0x8000_0001 => [0, 0, 0, 1 << 11 | 1 << 20 | 1 << 26 | 1 << 27 | 1 << 29],
             0x8000_0007 => [0, 0, 0, 1 << 8],
@@ -192,6 +221,9 @@ impl Platform for Machine {
     fn load_tables(&mut self, segments: u64, interrupts: u64) {
         let stores = self.memory.stores.borrow().len();
         self.loaded.push((segments, interrupts, stores));
+    }
+    fn spare(&self) -> bool {
+        self.spare
     }
 }
 
@@ -394,6 +426,10 @@ fn machine(map: &[Region], processors: u8) -> Machine {
         reloads: 0,
         stores_at_reload: 0,
         loaded: Vec::new(),
+        xcr0: 1,
+        xcr0_lost: 0,
+        supervisor: 0x1800,
+        spare: false,
     }
 }
 
@@ -441,7 +477,21 @@ fn a_usual_machine_boots_to_a_kernel_with_its_first_objects() {
     assert_eq!(upper_half(&m.memory), upper);
     assert_eq!(m.reloads, 1);
     assert_eq!(m.stores_at_reload, 256);
-    assert_eq!(m.register_writes, 3);
+    // EFER, CR4, CR0, then XCR0 and the supervisor state register.
+    assert_eq!(m.register_writes, 5);
+    assert_eq!((m.xcr0, m.supervisor), (0xe7, 0));
+    assert_eq!(
+        f.extended,
+        extended::State {
+            mask: 0xe7,
+            bytes: 2440,
+            compact: true
+        }
+    );
+    assert_eq!(f.spare, None);
+    assert!(
+        log.contains("columen: extended registers on: mask 0xe7, 2440 bytes saved, compacted form")
+    );
 
     // The root task's CNode: itself, then one untyped object for
     // each block, the largest first, each inside the free memory of
@@ -714,6 +764,14 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
             self.0.set_msr(number, value);
         }
     }
+    impl Extended for Smoke {
+        fn extended(&self) -> u64 {
+            self.0.extended()
+        }
+        fn set_extended(&mut self, mask: u64) {
+            self.0.set_extended(mask);
+        }
+    }
     impl Platform for Smoke {
         type Words = Memory;
         fn words(&self) -> Memory {
@@ -744,8 +802,25 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
     let mut m = Smoke(machine(&usual_map(), 2));
     m.0.lacks = Some((1, 2, 1 << 21));
     let mut log = String::new();
-    assert!(boot(&mut m, &mut log, HANDOVER).is_ok(), "{log}");
+    let b = boot(&mut m, &mut log, HANDOVER).unwrap_or_else(|e| panic!("{e:?}\n{log}"));
     assert!(log.contains("SMOKE BUILD, NOT A KERNEL TO RUN: processor lacks x2apic, waived"));
+    // A build that runs without the compacted form of saved
+    // registers never uses it, whether or not the processor has it:
+    // the standard form's size, its first state without the mark,
+    // and the supervisor state register not touched.
+    assert_eq!(
+        b.facts.extended,
+        extended::State {
+            mask: 0xe7,
+            bytes: 2696,
+            compact: false
+        }
+    );
+    assert_eq!((m.0.xcr0, m.0.supervisor), (0xe7, 0x1800));
+    let first = b.facts.first_state;
+    assert_eq!(m.0.memory.load(first), 0x37f);
+    assert_eq!(m.0.memory.load(first + 24), 0x1f80);
+    assert_eq!(m.0.memory.load(first + 520), 0);
     assert!(log.ends_with("columen: boot ok\n"));
     // Nothing is said of a feature that is there.
     assert_eq!(log.matches("SMOKE BUILD").count(), 1);
@@ -851,6 +926,14 @@ fn a_processor_without_random_numbers_stops_the_boot() {
             }
             fn set_msr(&mut self, number: u32, value: u64) {
                 self.0.set_msr(number, value);
+            }
+        }
+        impl Extended for Stuck {
+            fn extended(&self) -> u64 {
+                self.0.extended()
+            }
+            fn set_extended(&mut self, mask: u64) {
+                self.0.set_extended(mask);
             }
         }
         impl Platform for Stuck {
@@ -1158,6 +1241,20 @@ fn each_core_has_its_stacks_and_tables_before_the_kernel_proper_has_memory() {
         assert!(words(page + 56, 25).iter().all(|w| *w == 0));
         assert!(words(task + 104, 512 - 32 - 13).iter().all(|w| *w == 0));
     }
+    // The state extended registers start in: a page of the same
+    // kind, zero but for three words, whatever was there before.
+    let first = b.facts.first_state;
+    assert!(free.holds(first, 0x1000) && unreachable(first) && frames.insert(first));
+    assert!(first >= IMAGE_AT + 0x10_0000);
+    for i in 0..512u64 {
+        let expected = match i * 8 {
+            0 => 0x37f,
+            24 => 0x1f80,
+            520 => 1 << 63 | 0xe7,
+            _ => 0,
+        };
+        assert_eq!(m.memory.load(first + i * 8), expected, "word {i}");
+    }
     // A core the firmware does not list has nothing.
     assert!(Stacks::of(4).unwrap().pages().all(|v| walk(v).is_none()));
 
@@ -1226,4 +1323,32 @@ fn pages_already_in_the_kernels_own_region_stop_the_boot() {
         "{log}"
     );
     assert!(m.loaded.is_empty());
+}
+
+/// Extended registers that do not take their mask, or whose saved
+/// form does not fit a thread, stop the boot before any memory is
+/// written. A test image gets the page it asks for, and no other
+/// image gets one.
+#[test]
+fn extended_registers_that_are_not_as_set_stop_the_boot() {
+    let map = usual_map();
+    let mut m = machine(&map, 2);
+    m.xcr0_lost = 1 << 2;
+    let (r, log) = run(&mut m);
+    assert_eq!(
+        r.err(),
+        Some(Stopped::Extended(extended::Refused::Mask(0xe3)))
+    );
+    assert!(log.contains("STOP extended registers not as set"), "{log}");
+    assert!(m.memory.stores.borrow().is_empty() && m.loaded.is_empty());
+
+    let mut m = machine(&map, 2);
+    m.spare = true;
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    let spare = b.facts.spare.unwrap();
+    let free = free_of(&map);
+    assert!(free.holds(spare, 0x1000) && spare != b.facts.first_state);
+    let at = columen_core::Phys::new(spare).unwrap();
+    assert!(columen_core::Mem::load(b.kernel.mem(), at).is_err());
 }

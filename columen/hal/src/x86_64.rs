@@ -63,10 +63,6 @@ pub const SERVE_VECTOR: u8 = 0xf0;
 /// power of two; a larger one by loading the root again.
 pub const MOST_PAGES_BITS: u8 = 5;
 
-/// Where in the saved extended state the processor notes its format:
-/// a word that is zero only in an area nothing was ever saved into.
-const FORMAT_WORD: u64 = 520;
-
 /// The processor's primitives: one instruction each, and no decision.
 /// The architecture crate implements them with the instructions, the
 /// tests with a recorder.
@@ -80,8 +76,9 @@ pub trait Cpu {
     /// Save the extended registers named by `mask` into the area at
     /// this physical address (`xsaves`).
     fn save(&mut self, area: u64, mask: u64);
-    /// Load them from there (`xrstors`).
-    fn restore(&mut self, area: u64, mask: u64);
+    /// Load them from there (`xrstors`). `false` if the processor
+    /// refused what is there: then nothing was loaded.
+    fn restore(&mut self, area: u64, mask: u64) -> bool;
     /// Overwrite the return predictor's stack.
     fn fill_return_stack(&mut self);
     /// Read a word of the hardware layer's own memory or of a device
@@ -106,6 +103,9 @@ pub enum Broken {
     /// Asked to have the IOMMU forget translations of a domain, while
     /// domains have no numbers yet. Nothing translates until they do.
     NoDomainNumbers,
+    /// The processor refused the kernel's own area with the state a
+    /// thread starts in.
+    NoFirstState,
 }
 
 /// One IOMMU, as the machine drives it.
@@ -143,6 +143,10 @@ pub struct Setup<'a> {
     pub mask: u64,
     /// An area of the kernel's own with the state a thread starts in.
     pub fresh: u64,
+    /// Where in a saved area the word is that is zero only if
+    /// nothing was ever saved there
+    /// ([`crate::extended::State::saved_word`]).
+    pub saved_word: u64,
     /// The IOMMUs.
     pub units: &'a [Unit],
 }
@@ -157,6 +161,10 @@ pub struct Machine<C> {
     kernel_root: TopTable,
     mask: u64,
     fresh: u64,
+    saved_word: u64,
+    /// The thread whose saved registers the processor refused, until
+    /// somebody asks.
+    refused: Option<Header>,
     units: [Option<Unit>; MAX_UNITS],
     /// The table in the root register, if a cell's.
     loaded: Option<TopTable>,
@@ -206,6 +214,8 @@ impl<C: Cpu> Machine<C> {
             kernel_root: TopTable(setup.kernel_root),
             mask: setup.mask,
             fresh: setup.fresh,
+            saved_word: setup.saved_word,
+            refused: None,
             units,
             loaded: None,
             learned: None,
@@ -255,6 +265,22 @@ impl<C: Cpu> Machine<C> {
     fn kernel_only(&mut self) {
         self.loaded = None;
         self.cpu.write_root(self.kernel_root);
+    }
+
+    /// Load the state a thread starts in. If the processor refuses
+    /// even that, the machine cannot run anybody.
+    fn load_first(&mut self) {
+        if !self.cpu.restore(self.fresh, self.mask) {
+            self.fail(Broken::NoFirstState);
+        }
+    }
+
+    /// The thread whose saved registers the processor refused at the
+    /// last [`Hardware::load_registers`], once: it runs with the
+    /// first state loaded, and must be stopped with a fault before
+    /// it runs at all.
+    pub fn refused(&mut self) -> Option<Header> {
+        self.refused.take()
     }
 
     /// Where a thread's extended registers are kept.
@@ -441,16 +467,26 @@ impl<C: Cpu> Hardware for Machine<C> {
         // kernel's memory: the save that set it went the same way.
         match Self::area(mem, thread) {
             Some(area) => {
-                let saved = self.cpu.load_word(area.wrapping_add(FORMAT_WORD)) != 0;
+                let saved = self.cpu.load_word(area.wrapping_add(self.saved_word)) != 0;
                 // Nothing was ever saved there: the thread starts with
                 // the state every thread starts with, and with nothing
                 // of whoever ran here before.
-                let from = if saved { area } else { self.fresh };
-                self.cpu.restore(from, self.mask);
+                if !saved {
+                    self.load_first();
+                } else if !self.cpu.restore(area, self.mask) {
+                    // The one fault of the kernel's that it goes on
+                    // from: the processor would not load the area.
+                    // Nothing of it is loaded and what was loaded
+                    // before may still be, so the first state goes
+                    // in, and the thread is remembered for whoever
+                    // stops it.
+                    self.load_first();
+                    self.refused = Some(thread);
+                }
             }
             None => {
                 self.fail(Broken::BadObject);
-                self.cpu.restore(self.fresh, self.mask);
+                self.load_first();
             }
         }
     }
@@ -516,6 +552,8 @@ mod tests {
         words: BTreeMap<u64, u64>,
         /// Registers that read as this whatever was written.
         stuck: BTreeMap<u64, u64>,
+        /// Areas the processor will not load.
+        refuses: Vec<u64>,
     }
 
     impl Cpu for Recorder {
@@ -531,8 +569,9 @@ mod tests {
         fn save(&mut self, area: u64, mask: u64) {
             self.did.push(Did::Save(area, mask));
         }
-        fn restore(&mut self, area: u64, mask: u64) {
+        fn restore(&mut self, area: u64, mask: u64) -> bool {
             self.did.push(Did::Restore(area, mask));
+            !self.refuses.contains(&area)
         }
         fn fill_return_stack(&mut self) {
             self.did.push(Did::Fill);
@@ -553,6 +592,7 @@ mod tests {
     const KERNEL_ROOT: u64 = 0x7000_0000;
     const MASK: u64 = 0xe7;
     const FRESH: u64 = 0x7000_2000;
+    const SAVED_WORD: u64 = crate::extended::FORMAT_WORD;
     const IDS: [u32; 3] = [0, 0x21, 0x1_0002];
     const UNIT: Unit = Unit {
         registers: 0xfeb8_0000,
@@ -571,6 +611,7 @@ mod tests {
                 kernel_root: KERNEL_ROOT,
                 mask: MASK,
                 fresh: FRESH,
+                saved_word: SAVED_WORD,
                 units,
             },
         )
@@ -603,6 +644,83 @@ mod tests {
         Kernel::boot(ArrayMem::<8192>::new(at(0), 0), Keys::new(1, 2), boot).unwrap()
     }
 
+    /// A thread's registers are loaded from its area if anything was
+    /// ever saved there, and from the kernel's first state if not.
+    /// An area the processor refuses is the one fault the kernel
+    /// goes on from: the first state is loaded in its place and the
+    /// thread is named, once, for whoever stops it.
+    #[test]
+    fn registers_are_loaded_from_the_thread_or_the_first_state_and_a_refusal_is_recovered() {
+        let (k, thread) = kernel();
+        let area = thread.body(k.mem()).unwrap().raw() + THREAD_EXTENDED;
+        let mut m = machine(0, &[]);
+        m.load_registers(k.mem(), 0, thread);
+        assert_eq!(took(&mut m), [Did::Restore(FRESH, MASK)]);
+        m.unload_registers(k.mem(), 0, Some(thread));
+        assert_eq!(took(&mut m), [Did::Save(area, MASK)]);
+        m.unload_registers(k.mem(), 0, None);
+        assert_eq!(took(&mut m), []);
+        // Saved: the word the processor writes is there.
+        m.cpu_mut().words.insert(area + SAVED_WORD, 1 << 63 | MASK);
+        m.load_registers(k.mem(), 0, thread);
+        assert_eq!(took(&mut m), [Did::Restore(area, MASK)]);
+        assert_eq!((m.refused(), m.broken()), (None, None));
+
+        // Refused by the processor.
+        m.cpu_mut().refuses.push(area);
+        m.load_registers(k.mem(), 0, thread);
+        assert_eq!(
+            took(&mut m),
+            [Did::Restore(area, MASK), Did::Restore(FRESH, MASK)]
+        );
+        assert_eq!(m.broken(), None);
+        assert_eq!(m.refused(), Some(thread));
+        assert_eq!(m.refused(), None);
+
+        // The first state itself refused: nobody can run.
+        let mut m = machine(0, &[]);
+        m.cpu_mut().refuses.push(FRESH);
+        m.load_registers(k.mem(), 0, thread);
+        assert_eq!(took(&mut m), [Did::Restore(FRESH, MASK)]);
+        assert_eq!(m.broken(), Some(Broken::NoFirstState));
+        let mut m = machine(0, &[]);
+        m.cpu_mut().words.insert(area + SAVED_WORD, 1);
+        m.cpu_mut().refuses.extend([area, FRESH]);
+        m.load_registers(k.mem(), 0, thread);
+        assert_eq!(
+            took(&mut m),
+            [Did::Restore(area, MASK), Did::Restore(FRESH, MASK)]
+        );
+        assert_eq!(m.broken(), Some(Broken::NoFirstState));
+
+        // Where the processor has only the standard form, the word
+        // that says "saved" is another, and the compacted form's
+        // says nothing.
+        let mut m = Machine::new(
+            Recorder::default(),
+            &Setup {
+                core: 0,
+                cores: &IDS,
+                kernel_root: KERNEL_ROOT,
+                mask: 0x7,
+                fresh: FRESH,
+                saved_word: crate::extended::SSE_CONTROL_WORD,
+                units: &[],
+            },
+        )
+        .unwrap();
+        m.cpu_mut()
+            .words
+            .insert(area + crate::extended::FORMAT_WORD, 1);
+        m.load_registers(k.mem(), 0, thread);
+        assert_eq!(took(&mut m), [Did::Restore(FRESH, 0x7)]);
+        m.cpu_mut()
+            .words
+            .insert(area + crate::extended::SSE_CONTROL_WORD, 0xffbf_0000_1f80);
+        m.load_registers(k.mem(), 0, thread);
+        assert_eq!(took(&mut m), [Did::Restore(area, 0x7)]);
+    }
+
     #[test]
     fn a_machine_is_made_only_for_a_core_there_is() {
         let setup = |core, cores: &'static [u32], kernel_root| Setup {
@@ -611,6 +729,7 @@ mod tests {
             kernel_root,
             mask: MASK,
             fresh: FRESH,
+            saved_word: SAVED_WORD,
             units: &[],
         };
         let made = |s: Setup<'_>| Machine::new(Recorder::default(), &s).is_some();

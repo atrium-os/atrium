@@ -16,6 +16,7 @@ use columen_core::{
     MAX_UNTYPED_BITS, RECORD_FULL, SLOT_BYTES,
 };
 use columen_hal::acpi::{self, ConfigSpaces, Iommus, Processors, Root};
+use columen_hal::extended::{self, Extended};
 use columen_hal::features::{self, control};
 use columen_hal::handover::{self, Handover};
 use columen_hal::memory::{self, Block, Free, PAGE};
@@ -27,7 +28,7 @@ pub mod own;
 pub mod trap;
 
 /// What the kernel needs of the machine it runs on, beyond memory.
-pub trait Platform: control::Registers {
+pub trait Platform: Extended {
     /// Physical memory by word.
     type Words: Words + Clone;
     /// Physical memory, below the bound the loader mapped.
@@ -65,6 +66,11 @@ pub trait Platform: control::Registers {
     fn waived(&self) -> &'static [features::Feature] {
         &[]
     }
+    /// Whether the boot sets one page aside for the image's own
+    /// tests. Never in the kernel proper.
+    fn spare(&self) -> bool {
+        false
+    }
 }
 
 /// How many slots the root task's first CNode has, as a power of two.
@@ -88,6 +94,9 @@ pub enum Stopped {
     Features(features::Missing),
     /// A control register did not take its value.
     Control(control::Refused),
+    /// The floating-point and vector registers could not be turned
+    /// on.
+    Extended(extended::Refused),
     /// What the loader handed over is not as it must be.
     Handover(handover::Error),
     /// The loader and the image crate do not agree on how much
@@ -151,6 +160,13 @@ pub struct Facts {
     /// Pages mapped in the kernel's own region: every core's stacks
     /// and the interrupt table.
     pub own: u64,
+    /// The floating-point and vector registers that are on, and how
+    /// they are saved.
+    pub extended: extended::State,
+    /// The page with the state those registers start in.
+    pub first_state: u64,
+    /// The page set aside for a test image, if it asked.
+    pub spare: Option<u64>,
 }
 
 /// The page tables as [`paging::drop_low`] needs them: the words of
@@ -232,6 +248,26 @@ pub fn boot<P: Platform>(
         return Err(Stopped::Control(refused));
     }
     say!("columen: processor ok, control registers set and read back");
+    // The compacted form of saved registers only where the build
+    // does not run without it: a build that waives it never uses it.
+    let compact = !p.waived().contains(&features::Feature::Xsaves);
+    let state = match extended::apply(p, |p, leaf, subleaf| p.cpuid(leaf, subleaf), compact) {
+        Ok(state) => state,
+        Err(refused) => {
+            say!("columen: STOP extended registers not as set: {refused:x?}");
+            return Err(Stopped::Extended(refused));
+        }
+    };
+    say!(
+        "columen: extended registers on: mask {:#x}, {} bytes saved, {} form",
+        state.mask,
+        state.bytes,
+        if state.compact {
+            "compacted"
+        } else {
+            "standard"
+        }
+    );
 
     // 2. What the loader handed over.
     let words = p.words();
@@ -377,6 +413,8 @@ pub fn boot<P: Platform>(
             stacks: take(core_count_64.checked_mul(paging::STACK_PAGES)?)?,
             segments: take(core_count_64)?,
             interrupts: take(1)?,
+            first_state: take(1)?,
+            spare: if p.spare() { Some(take(1)?) } else { None },
         })
     })();
     let Some(room) = room else {
@@ -387,6 +425,10 @@ pub fn boot<P: Platform>(
         say!("columen: STOP the kernel's stacks and tables could not be made");
         return Err(Stopped::Tables);
     };
+    if own::first_state(p, &mapped, room.first_state, &state).is_none() {
+        say!("columen: STOP the first state of the extended registers could not be written");
+        return Err(Stopped::Tables);
+    }
     // Looked at again, as the loader's were: every page just mapped
     // is the kernel's own, never run, and nothing else changed.
     let again = paging::check_half(
@@ -580,6 +622,9 @@ pub fn boot<P: Platform>(
         from_seed,
         stack: made.stacks.call,
         own: made.pages,
+        extended: state,
+        first_state: room.first_state,
+        spare: room.spare,
     };
     say!(
         "columen: kernel took {} KiB; {} blocks, {} MiB to the root task, {} KiB in none",

@@ -91,6 +91,59 @@ global_asm!(
     options(att_syntax)
 );
 
+// Loading the extended registers from a saved area: the one
+// instruction of the kernel's whose fault it goes on from. The
+// handler knows it by its address, `columen_restore_at`, and sends
+// the processor on at `columen_restore_failed`, on the same stack,
+// where the function returns zero instead of one.
+#[cfg(not(feature = "standard-form"))]
+macro_rules! restore_instruction {
+    () => {
+        "xrstors64 [rdi]"
+    };
+}
+#[cfg(feature = "standard-form")]
+macro_rules! restore_instruction {
+    () => {
+        "xrstor64 [rdi]"
+    };
+}
+global_asm!(
+    ".pushsection .text.columen_entry, \"ax\"",
+    ".global columen_restore",
+    ".global columen_restore_at",
+    ".global columen_restore_failed",
+    ".balign 16",
+    "columen_restore:",
+    "mov eax, esi",
+    "columen_restore_at:",
+    restore_instruction!(),
+    "mov eax, 1",
+    "ret",
+    "columen_restore_failed:",
+    "xor eax, eax",
+    "ret",
+    ".popsection",
+);
+
+// SAFETY: the function is the assembly above, which keeps to this
+// signature: the area's address in the first argument, the mask's
+// two halves in the second and third, one or zero back.
+unsafe extern "sysv64" {
+    fn columen_restore(area: u64, mask_low: u32, mask_high: u32) -> u64;
+}
+
+/// The one place the kernel may fault and go on: the address of the
+/// instruction that loads extended registers, and where to go on if
+/// the processor refuses what it was given.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Restore {
+    /// The instruction.
+    pub at: u64,
+    /// Where the function returns "refused".
+    pub failed: u64,
+}
+
 /// What `LGDT` and `LIDT` read: a table's last byte and its address.
 #[repr(C, packed)]
 struct Pointer {
@@ -149,6 +202,24 @@ impl Entered {
             asm!("mov dr6, {}", in(reg) 0xffff_0ff0u64, options(nomem, nostack, preserves_flags));
         }
         value
+    }
+
+    /// Where the instruction is that loads extended registers.
+    #[must_use]
+    pub fn recoverable(&self) -> Restore {
+        let (at, failed): (u64, u64);
+        // SAFETY: the addresses of two symbols this module defines
+        // are computed; nothing is read or written.
+        unsafe {
+            asm!(
+                "lea {at}, [rip + columen_restore_at]",
+                "lea {failed}, [rip + columen_restore_failed]",
+                at = out(reg) at,
+                failed = out(reg) failed,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        Restore { at, failed }
     }
 
     /// Stop this core for good.
@@ -248,14 +319,67 @@ impl Core {
         }
     }
 
+    /// Where a saved area at this physical address is for the
+    /// processor: through the direct map, whole inside it, and at a
+    /// multiple of 64 bytes as the instructions ask.
+    fn area(&self, area: u64) -> Option<u64> {
+        let end = area.checked_add(4096)?;
+        if end > self.direct() || !area.is_multiple_of(64) {
+            return None;
+        }
+        columen_hal::paging::DIRECT.checked_add(area)
+    }
+
+    /// Save the extended registers `mask` names into the page at
+    /// this physical address. Nothing is saved if the page is not
+    /// under the direct map.
+    pub fn save(&mut self, area: u64, mask: u64) {
+        let Some(at) = self.area(area) else { return };
+        let (low, high) = ((mask & 0xffff_ffff) as u32, (mask >> 32) as u32);
+        // SAFETY: the instruction writes at most a page at `at`,
+        // which `area` found to be inside the direct map. The caller
+        // is the hardware layer's machine or a test image, with an
+        // area of a thread object or of the kernel's own: memory no
+        // Rust object lives in. The mask is the one XCR0 was set to,
+        // whose saved form the boot checked to fit a page.
+        #[cfg(not(feature = "standard-form"))]
+        unsafe {
+            asm!("xsaves64 [{}]", in(reg) at, in("eax") low, in("edx") high, options(nostack));
+        }
+        // SAFETY: as above, in the standard form.
+        #[cfg(feature = "standard-form")]
+        unsafe {
+            asm!("xsave64 [{}]", in(reg) at, in("eax") low, in("edx") high, options(nostack));
+        }
+    }
+
+    /// Load the extended registers `mask` names from the page at
+    /// this physical address. `false` if the processor refused what
+    /// is there, or the page is not under the direct map: then
+    /// nothing was loaded.
+    pub fn restore(&mut self, area: u64, mask: u64) -> bool {
+        let Some(at) = self.area(area) else {
+            return false;
+        };
+        let (low, high) = ((mask & 0xffff_ffff) as u32, (mask >> 32) as u32);
+        // SAFETY: the instruction reads at most a page at `at`,
+        // inside the direct map. It changes only the registers the
+        // kernel itself never uses (the kernel is built without
+        // them). If the processor refuses the area it raises a
+        // general protection fault at `columen_restore_at`, which
+        // the handler turns into the function's other return.
+        let loaded = unsafe { columen_restore(at, low, high) };
+        loaded == 1
+    }
+
     /// Run one instruction with the trap flag set: the processor
-    /// reports a single step. For a smoke image, which shows that
+    /// reports a single step. For a test image, which shows that
     /// the kernel takes it and goes on.
-    #[cfg(feature = "smoke")]
+    #[cfg(feature = "test")]
     pub fn step(&mut self) {
         // SAFETY: the flags are pushed, changed in one bit and
         // popped; the debug exception that follows is the kernel's
-        // to handle, and its tables are loaded before a smoke image
+        // to handle, and its tables are loaded before a test image
         // calls this.
         unsafe {
             asm!("pushfq", "or qword ptr [rsp], 0x100", "popfq", "nop");
@@ -265,7 +389,7 @@ impl Core {
     /// Run an instruction that is none. For a smoke image, which
     /// shows that a fault of the kernel's stops the machine and says
     /// where.
-    #[cfg(feature = "smoke")]
+    #[cfg(feature = "test")]
     pub fn undefined(&mut self) {
         // SAFETY: UD2 is defined to raise the invalid opcode
         // exception and do nothing else.

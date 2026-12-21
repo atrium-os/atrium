@@ -9,7 +9,7 @@
 )]
 
 use columen_hal::descriptors::{debug, flag, Frame, KERNEL_CODE, KERNEL_DATA, USER_CODE};
-use columen_kernel::trap::{name, trap, Told, Trapped};
+use columen_kernel::trap::{name, trap, Recover, Told, Trapped};
 
 /// A frame with a different number in every word.
 fn frame(vector: u64, cs: u16) -> Frame {
@@ -39,6 +39,13 @@ fn frame(vector: u64, cs: u16) -> Frame {
     }
 }
 
+/// Where the one instruction is whose fault is gone on from, and
+/// where the kernel goes on.
+const RECOVER: Recover = Recover {
+    at: 0xffff_ffff_8000_2222,
+    to: 0xffff_ffff_8000_2230,
+};
+
 const STEP: Told = Told {
     debug: debug::STEP,
     address: 0,
@@ -52,7 +59,7 @@ fn a_single_step_in_kernel_mode_loses_its_flag_and_goes_on() {
     for loud in [false, true] {
         let mut f = frame(1, KERNEL_CODE);
         let mut log = String::new();
-        assert_eq!(trap(&mut f, STEP, &mut log, loud), Trapped::Return);
+        assert_eq!(trap(&mut f, STEP, RECOVER, &mut log, loud), Trapped::Return);
         let mut expected = frame(1, KERNEL_CODE);
         expected.rflags &= !flag::TRAP;
         assert_eq!(f, expected);
@@ -93,7 +100,7 @@ fn a_debug_exception_that_is_not_only_a_step_stops() {
             address: 0,
         };
         assert_eq!(
-            trap(&mut f, told, &mut log, false),
+            trap(&mut f, told, RECOVER, &mut log, false),
             Trapped::Stop,
             "{status:x}"
         );
@@ -114,7 +121,7 @@ fn every_other_fault_of_the_kernels_stops_with_the_registers_written_out() {
             debug: debug::STEP,
             address: 0xdead_b000,
         };
-        assert_eq!(trap(&mut f, told, &mut log, false), Trapped::Stop);
+        assert_eq!(trap(&mut f, told, RECOVER, &mut log, false), Trapped::Stop);
         assert_eq!(f, frame(vector, KERNEL_CODE), "vector {vector}");
         let lines: Vec<&str> = log.lines().collect();
         assert_eq!(lines.len(), 4);
@@ -152,11 +159,65 @@ fn an_entry_from_user_mode_stops_while_there_is_none() {
     for vector in [1u64, 3, 13, 14, 32] {
         let mut f = frame(vector, USER_CODE);
         let mut log = String::new();
-        assert_eq!(trap(&mut f, STEP, &mut log, true), Trapped::Stop);
+        assert_eq!(trap(&mut f, STEP, RECOVER, &mut log, true), Trapped::Stop);
         assert_eq!(f, frame(vector, USER_CODE));
         assert!(
             log.starts_with("columen: STOP entry from user mode before there is any: vector "),
             "{log}"
         );
+    }
+}
+
+/// The one fault the kernel goes on from: a general protection
+/// fault in kernel mode at the instruction that loads extended
+/// registers. The instruction pointer goes to where the load says
+/// "refused" and nothing else changes. Any other vector there, the
+/// same vector one byte off or at the address gone on to, and the
+/// same address in user mode all stop.
+#[test]
+fn a_refused_load_of_extended_registers_goes_on_where_the_load_says_so() {
+    let at = |vector: u64, rip: u64, cs: u16| {
+        let mut f = frame(vector, cs);
+        f.rip = rip;
+        f
+    };
+    for loud in [false, true] {
+        let mut f = at(13, RECOVER.at, KERNEL_CODE);
+        let mut log = String::new();
+        assert_eq!(
+            trap(&mut f, Told::default(), RECOVER, &mut log, loud),
+            Trapped::Return
+        );
+        assert_eq!(f, at(13, RECOVER.to, KERNEL_CODE));
+        assert_eq!(
+            log,
+            if loud {
+                "columen: TEST the processor refused a saved state: going on without it\n"
+            } else {
+                ""
+            }
+        );
+    }
+    let stops = (0..=255u64)
+        .filter(|v| *v != 13)
+        .map(|v| (v, RECOVER.at, KERNEL_CODE))
+        .chain([
+            (13, RECOVER.at + 1, KERNEL_CODE),
+            (13, RECOVER.at - 1, KERNEL_CODE),
+            (13, RECOVER.to, KERNEL_CODE),
+            (13, 0, KERNEL_CODE),
+            (13, RECOVER.at, USER_CODE),
+        ]);
+    for (vector, rip, cs) in stops {
+        let mut f = at(vector, rip, cs);
+        let mut log = String::new();
+        let told = Told::default();
+        assert_eq!(
+            trap(&mut f, told, RECOVER, &mut log, false),
+            Trapped::Stop,
+            "vector {vector} at {rip:x}"
+        );
+        assert_eq!(f, at(vector, rip, cs));
+        assert!(log.starts_with("columen: STOP "));
     }
 }

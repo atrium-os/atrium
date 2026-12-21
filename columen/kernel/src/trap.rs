@@ -13,6 +13,15 @@
 //! mode that reports a step and nothing else is that one; its flag
 //! is cleared and the kernel goes on. `INT1` reports no step, and
 //! stops like any other fault.
+//!
+//! One fault of the kernel's own is gone on from: a general
+//! protection fault at the one instruction that loads a thread's
+//! floating-point and vector registers, when the processor refuses
+//! the saved area. The entry sends the processor on at the address
+//! where that load reports "refused"; what happens to the thread is
+//! the hardware layer's to say (`columen_hal::x86_64::Machine`).
+//! There is one such address, given by the architecture crate, and
+//! no table of them.
 
 use columen_hal::descriptors::{debug, flag, vector, Frame};
 use core::fmt::Write;
@@ -25,6 +34,19 @@ pub struct Told {
     /// The address a page fault was about (CR2).
     pub address: u64,
 }
+
+/// The one instruction whose fault the kernel goes on from, and
+/// where it goes on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Recover {
+    /// The address of the instruction that loads extended registers.
+    pub at: u64,
+    /// Where the load reports that the processor refused.
+    pub to: u64,
+}
+
+/// The vector of the general protection fault.
+const GENERAL_PROTECTION: u64 = 13;
 
 /// What the entry code does next.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,7 +91,13 @@ pub const fn name(vector: u64) -> &'static str {
 /// Decide an entry. `loud` is for smoke and test images, which say
 /// when an entry returns; the kernel proper writes nothing on that
 /// path (review finding C-H3-4).
-pub fn trap(frame: &mut Frame, told: Told, log: &mut impl Write, loud: bool) -> Trapped {
+pub fn trap(
+    frame: &mut Frame,
+    told: Told,
+    recover: Recover,
+    log: &mut impl Write,
+    loud: bool,
+) -> Trapped {
     macro_rules! say {
         ($($arg:tt)*) => { let _ = writeln!(log, $($arg)*); };
     }
@@ -83,6 +111,13 @@ pub fn trap(frame: &mut Frame, told: Told, log: &mut impl Write, loud: bool) -> 
                 "columen: TEST single step in kernel mode at {:#x}: trap flag cleared, going on",
                 frame.rip
             );
+        }
+        return Trapped::Return;
+    }
+    if from_kernel && frame.vector == GENERAL_PROTECTION && frame.rip == recover.at {
+        frame.rip = recover.to;
+        if loud {
+            say!("columen: TEST the processor refused a saved state: going on without it");
         }
         return Trapped::Return;
     }
