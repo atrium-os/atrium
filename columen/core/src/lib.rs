@@ -50,4 +50,4 @@ pub use layout::{HEADER_BYTES, HEADER_WORDS, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTE
 pub use mem::{ArrayMem, Fault, Mem, Phys};
 pub use object::{Place, Waiting};
 pub use pte::{DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};
-pub use wait::{Accept, Give, Kinds, Names, MAX_MESSAGE_CAPS};
+pub use wait::{Accept, Answered, Give, Kinds, Names, MAX_MESSAGE_CAPS};

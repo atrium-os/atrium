@@ -1490,8 +1490,18 @@ several cores, and without timeouts or priorities).
   MCS kernel).
 - **The Reply object holds the caller** from the meeting until the answer.
   `ReplyRecv`'s answer may carry capabilities, into slots the caller named with
-  its `Call` and under what the caller said it accepts; an answer the caller
-  does not accept is refused and can be given again without them. Answering
+  its `Call` and under what the caller said it accepts. What the caller cannot
+  take is the caller's loss and never holds the server: if, when the answer
+  is given, the caller's slots are gone, full or out of its reach, or the
+  answer carries what it does not accept, no capability moves, the caller is
+  let go with that error as the result of its `Call`, the capabilities stay
+  with the server, and the server's result word says "answered, capabilities
+  not taken" (a success; the constant is in `columen-abi`). The Reply object
+  is free either way. Only the server's own mistakes (a slot it named that is
+  empty, a capability it may not give) are refused to it with the caller
+  still held. Were the answer refused for the caller's slots instead, a
+  client could fill its own slots and keep a server's Reply object for as
+  long as the server went on trying (review finding C-K4-1). Answering
   needs only the write right on the Reply capability: no endpoint, no grant
   right. A Reply object holds one thread at a time, a receiver waiting with it or
   a caller to be answered; using it for a second receive meanwhile is

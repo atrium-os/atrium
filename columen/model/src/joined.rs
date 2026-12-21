@@ -867,7 +867,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
             KernelCall::Reply { reply, item } => {
                 let item = item.map(|slot| (slot, Give::Copy(Rights::ALL)));
-                done(caps.reply(reply, item.as_slice()))
+                done(caps.reply(reply, item.as_slice()).map(|_| ()))
             }
             KernelCall::SendNow { via, budget } => caps.send_now(via, &[], budget),
             KernelCall::SetRoot {

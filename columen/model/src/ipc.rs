@@ -138,7 +138,7 @@ impl Accept {
         kinds: Kinds::ALL.without(Kind::CNode).without(Kind::Endpoint),
     };
 
-    fn takes(self, rights: Rights, kind: Kind, give: Give) -> bool {
+    pub(crate) fn takes(self, rights: Rights, kind: Kind, give: Give) -> bool {
         let moved = give == Give::Move;
         (self.moved || !moved)
             && (self.owner || !moved || !rights.contains(Rights::REVOKE))

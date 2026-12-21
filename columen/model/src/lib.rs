@@ -102,7 +102,7 @@ pub use state::{
     NOTIFICATION_BITS, PAGE_TABLE_BITS, REPLY_BITS, SCHED_CONTEXT_BITS, THREAD_BITS,
 };
 pub use view::{ObjView, SlotView};
-pub use wait::{Named, Wait};
+pub use wait::{Answered, Named, Wait};
 
 #[cfg(kani)]
 mod proofs;

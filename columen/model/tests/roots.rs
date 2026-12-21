@@ -236,7 +236,10 @@ fn a_thread_calls_and_receives_through_its_root() {
     assert_eq!(w.s.answer(w.b), Some(Ok(1)));
     assert!(w.s.cap(root(FREE[1])).unwrap().is_some());
     let gift = [(slot(w.x, GIFT), Give::Copy(Rights::READ))];
-    assert_eq!(w.s.reply(root(REPLY), &gift), Ok(()));
+    assert_eq!(
+        w.s.reply(root(REPLY), &gift),
+        Ok(columen_model::Answered::Whole)
+    );
     assert!(w.s.cap(slot(w.x, SPARE)).unwrap().is_some());
     w.s.check().unwrap();
 
@@ -663,7 +666,7 @@ fn a_random_walk_keeps_roots_and_waits_together() {
             5 => w.call().map(|_| ()),
             6 => w.serve().map(|_| ()),
             7 => w.listen().map(|_| ()),
-            8 => w.s.reply(root(REPLY), &[]),
+            8 => w.s.reply(root(REPLY), &[]).map(|_| ()),
             9 => {
                 let target = [root(A), root(B), root(HOME), root(FREE[0]), root(FREE[1])][pick(5)];
                 w.s.delete(target, budget).map(|_| ())

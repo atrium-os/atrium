@@ -40,6 +40,15 @@ pub const MAX_TRANSFER_CAPS: u8 = 3;
 
 const _: () = assert!(REGISTER_WORDS <= MAX_MESSAGE_WORDS);
 
+/// The result word of an answer (`ReplyRecv`, and the reply half
+/// alone) that was delivered without its capabilities: the caller
+/// could not take them as it was then (its slots gone, full or out of
+/// reach, or not what it accepts), was let go with that error, and the
+/// capabilities are where the server had them. A success, not an
+/// error: the Reply object is free and the server goes on to its next
+/// receive (review finding C-K4-1). An answer delivered whole is 0.
+pub const ANSWERED_WITHOUT_CAPS: u64 = 1;
+
 /// Declares an enum whose variants each have a written-out number and a
 /// name as the spec spells it, with total decoding and a list of all.
 macro_rules! numbered {

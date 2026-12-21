@@ -138,6 +138,17 @@ impl Accept {
     }
 }
 
+/// How an answer went (review finding C-K4-1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answered {
+    /// The caller has the answer and every capability sent with it.
+    Whole,
+    /// The caller could not take the capabilities as it is now. It was
+    /// let go with the reason as its answer; the capabilities are
+    /// where they were.
+    WithoutCapabilities,
+}
+
 type Items = [Option<(SlotName, Give)>; MAX_MESSAGE_CAPS];
 type Slots = [Option<SlotName>; MAX_MESSAGE_CAPS];
 
@@ -811,14 +822,22 @@ impl<M: Mem> Kernel<M> {
     /// found again now, by the addresses it gave. The Reply capability
     /// is the right to answer: no endpoint and no grant right.
     ///
+    /// What the caller cannot take is the caller's loss, never the
+    /// server's wait (review finding C-K4-1): if the slots it named
+    /// cannot be received into now, or it does not accept what is
+    /// offered, no capability moves, the caller is let go with that
+    /// error as its answer, and the server is told
+    /// [`Answered::WithoutCapabilities`]. The Reply object is free
+    /// either way.
+    ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `WrongKind`; `NoRights` without the
-    /// write right on the Reply capability; `BadArgument` for more
-    /// than [`MAX_MESSAGE_CAPS`] items; `ReplyUsed` if the Reply
-    /// object holds no caller; every error of the transfer, in which
-    /// case nothing has changed and the call can be answered again,
-    /// without capabilities.
-    pub fn reply(&mut self, reply: SlotName, items: &[(SlotName, Give)]) -> Result<(), Stop> {
+    /// The server's own, with nothing changed and the caller still
+    /// held: `InvalidSlot`, `EmptySlot`, `WrongKind`; `NoRights`
+    /// without the write right on the Reply capability; `BadArgument`
+    /// for more than [`MAX_MESSAGE_CAPS`] items or one named twice;
+    /// `ReplyUsed` if the Reply object holds no caller; and what
+    /// copying or giving away its items is refused for.
+    pub fn reply(&mut self, reply: SlotName, items: &[(SlotName, Give)]) -> Result<Answered, Stop> {
         let held = self.written(reply, ObjectType::Reply)?.object;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument.into());
@@ -830,14 +849,44 @@ impl<M: Mem> Kernel<M> {
         if caller.wait(&self.mem, self.keys)? != Some(Waiting::Answering(held)) {
             return Err(Error::ReplyUsed.into());
         }
+        let mut answer = Ok(0);
         if !items.is_empty() {
+            // The server's items first: each is there, none twice.
+            let mut offered = [None; MAX_MESSAGE_CAPS];
+            for (place, (src, give)) in offered.iter_mut().zip(items) {
+                if items.iter().filter(|(s, _)| s == src).count() > 1 {
+                    return Err(Error::BadArgument.into());
+                }
+                let (_, cap) = self.named_cap(*src)?;
+                *place = Some((cap, *give));
+            }
+            // Then the caller's side, as it is now.
             let names = self.wait_names(caller)?;
-            let slots = self.receiving_slots(self.rooted(caller)?, &names.into)?;
-            self.hand_over(pack(items), slots, names.accept)?;
+            let root = self.rooted(caller)?;
+            let taken = self.receiving_slots(root, &names.into).and_then(|slots| {
+                for (item, dst) in offered.iter().zip(slots.iter()) {
+                    let Some((cap, give)) = *item else { continue };
+                    if !names.accept.takes(cap.rights, cap.kind, give) {
+                        return Err(Error::NotAccepted.into());
+                    }
+                    if dst.is_none() {
+                        return Err(Error::OccupiedSlot.into());
+                    }
+                }
+                Ok(slots)
+            });
+            match taken {
+                Ok(slots) => self.hand_over(pack(items), slots, names.accept)?,
+                Err(Stop::Refused(e)) => answer = Err(e),
+                Err(fault) => return Err(fault),
+            }
         }
         self.leave(caller, Waiting::Answering(held))?;
-        caller.set_answer(&mut self.mem, Some(Ok(0)))?;
-        Ok(())
+        caller.set_answer(&mut self.mem, Some(answer))?;
+        Ok(match answer {
+            Ok(_) => Answered::Whole,
+            Err(_) => Answered::WithoutCapabilities,
+        })
     }
 
     /// The `Send` trap: deliver a message to a receiver that is

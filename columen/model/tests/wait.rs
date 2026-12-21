@@ -8,7 +8,7 @@
 )]
 
 use columen_model::{
-    Accept, Error, Give, Kind, ObjId, Progress, Rights, SlotAddr, SlotRef, State, Wait,
+    Accept, Answered, Error, Give, Kind, ObjId, Progress, Rights, SlotAddr, SlotRef, State, Wait,
 };
 
 const CN: usize = 16;
@@ -153,7 +153,10 @@ fn a_call_waits_for_a_receiver_and_then_for_the_answer() {
     assert_eq!(w.recv(w.b), Err(Error::ReplyUsed));
 
     // The answer carries a capability back.
-    assert_eq!(w.s.reply(root(REPLY), &[(w.at(OUT[0]), COPY)]), Ok(()));
+    assert_eq!(
+        w.s.reply(root(REPLY), &[(w.at(OUT[0]), COPY)]),
+        Ok(Answered::Whole)
+    );
     w.s.check().unwrap();
     assert_eq!(w.s.answer(w.a), Some(Ok(0)));
     assert!(w.s.can_run(w.a) && w.has(BACK[0]));
@@ -207,7 +210,7 @@ fn callers_are_served_in_the_order_they_came() {
             assert_eq!(w.recv(w.b), Ok(()));
             assert_eq!(w.s.answer(w.b), Some(Ok(badge)));
             assert_eq!(w.s.held_by(w.reply), Some(who));
-            assert_eq!(w.s.reply(root(REPLY), &[]), Ok(()));
+            assert_eq!(w.s.reply(root(REPLY), &[]), Ok(Answered::Whole));
             w.s.check().unwrap();
         }
         assert_eq!(w.s.waiters(w.ep), 0);
@@ -356,8 +359,8 @@ fn a_send_needs_a_receiver_that_is_waiting() {
     assert_eq!(w.s.reply(root(REPLY), &[]), Err(Error::ReplyUsed));
 }
 
-/// An answer the caller does not accept is refused, and the call can be
-/// answered again.
+/// An answer the caller does not accept lets the caller go with that
+/// error and leaves the capabilities with the server.
 #[test]
 fn an_answer_is_under_what_the_caller_accepts() {
     let mut w = world();
@@ -369,18 +372,38 @@ fn an_answer_is_under_what_the_caller_accepts() {
     w.recv(w.b).unwrap();
     let before = w.s.clone();
     let gift = w.at(GIFT);
+    // What the caller does not accept, and more than it named slots
+    // for: the caller's loss. It is let go with the reason, nothing
+    // moves, and the Reply object is free (review finding C-K4-1).
+    for (items, error) in [
+        (vec![(gift, Give::Move)], Error::NotAccepted),
+        (vec![(gift, COPY), (root(SPACE), COPY)], Error::OccupiedSlot),
+    ] {
+        w.s = before.clone();
+        assert_eq!(
+            w.s.reply(root(REPLY), &items),
+            Ok(Answered::WithoutCapabilities)
+        );
+        assert_eq!(w.s.answer(w.a), Some(Err(error)));
+        assert_eq!(w.s.held_by(w.reply), None);
+        assert!(w.s.cap(gift).unwrap().is_some() && !w.has(BACK[0]));
+        assert!(w.s.can_run(w.a));
+        assert_eq!(w.s.reply(root(REPLY), &[]), Err(Error::ReplyUsed));
+        w.s.check().unwrap();
+    }
+    // The server's own mistakes are refused to it, the caller held.
+    w.s = before.clone();
     assert_eq!(
-        w.s.reply(root(REPLY), &[(gift, Give::Move)]),
-        Err(Error::NotAccepted)
+        w.s.reply(root(REPLY), &[(gift, COPY), (gift, COPY)]),
+        Err(Error::BadArgument)
     );
-    // More than the caller named slots for.
     assert_eq!(
-        w.s.reply(root(REPLY), &[(gift, COPY), (root(SPACE), COPY)]),
-        Err(Error::OccupiedSlot)
+        w.s.reply(root(REPLY), &[(w.at(BACK[0]), COPY)]),
+        Err(Error::EmptySlot)
     );
     assert!(w.s == before);
     assert_eq!(w.s.held_by(w.reply), Some(w.a));
-    assert_eq!(w.s.reply(root(REPLY), &[(gift, COPY)]), Ok(()));
+    assert_eq!(w.s.reply(root(REPLY), &[(gift, COPY)]), Ok(Answered::Whole));
     assert!(w.has(BACK[0]) && w.s.can_run(w.a));
     w.s.check().unwrap();
 }
@@ -657,7 +680,7 @@ fn a_random_walk_keeps_the_waiting_invariants() {
             2 | 3 => w.recv(who),
             4 | 5 => {
                 let items: Vec<_> = items.iter().map(|(i, g)| (w.at(*i), *g)).collect();
-                w.s.reply(root(REPLY), &items)
+                w.s.reply(root(REPLY), &items).map(|_| ())
             }
             6 => {
                 let items: Vec<_> = items.iter().map(|(i, g)| (w.at(*i), *g)).collect();
@@ -964,15 +987,17 @@ fn the_slots_for_an_answer_are_empty_when_the_call_is_made() {
         Err(Error::BadArgument)
     );
     assert!(w.s == before);
-    // Filled afterwards: the answer is refused, not the call.
+    // Filled afterwards: the caller is answered with that, and the
+    // server's capability stays (review finding C-K4-1).
     w.call(w.a, VIA_A, &[]).unwrap();
     w.recv(w.b).unwrap();
     w.s.copy(root(SPACE), back, Rights::READ).unwrap();
     assert_eq!(
         w.s.reply(root(REPLY), &[(gift, COPY)]),
-        Err(Error::OccupiedSlot)
+        Ok(Answered::WithoutCapabilities)
     );
-    assert_eq!(w.s.reply(root(REPLY), &[]), Ok(()));
+    assert_eq!(w.s.answer(w.a), Some(Err(Error::OccupiedSlot)));
+    assert_eq!(w.s.reply(root(REPLY), &[]), Err(Error::ReplyUsed));
 }
 
 /// Review finding C45-1: a receiver that can no longer answer is handed
@@ -1151,19 +1176,18 @@ fn what_a_waiting_thread_can_no_longer_reach_is_not_transferred() {
             weaken(&mut w, rights);
         }
         let gift = [(w.at(GIFT), COPY)];
-        let before = w.s.clone();
         let r = w.s.reply(root(REPLY), &gift);
         if arrives {
-            assert_eq!(r, Ok(()));
+            assert_eq!(r, Ok(Answered::Whole));
             assert!(w.has(BACK[0]));
+            assert_eq!(w.s.answer(w.a), Some(Ok(0)));
         } else {
-            assert_eq!(r, Err(Error::NoRights));
-            assert!(w.s == before);
-            // Without capabilities the answer still gets through.
-            assert_eq!(w.s.reply(root(REPLY), &[]), Ok(()));
-            assert!(!w.has(BACK[0]));
+            // The caller is let go with what stopped the capability.
+            assert_eq!(r, Ok(Answered::WithoutCapabilities));
+            assert_eq!(w.s.answer(w.a), Some(Err(Error::NoRights)));
+            assert!(!w.has(BACK[0]) && w.s.cap(gift[0].0).unwrap().is_some());
         }
-        assert_eq!(w.s.answer(w.a), Some(Ok(0)));
+        assert_eq!(w.s.held_by(w.reply), None);
         w.s.check().unwrap();
     }
 }
@@ -1232,9 +1256,12 @@ fn a_name_does_not_lead_into_a_new_cnode_in_the_old_ones_place() {
     w.recv(w.b).unwrap();
     replace(&mut w, x);
     let gift = [(w.at(GIFT), COPY)];
-    assert_eq!(w.s.reply(root(REPLY), &gift), Err(Error::InvalidSlot));
+    assert_eq!(
+        w.s.reply(root(REPLY), &gift),
+        Ok(Answered::WithoutCapabilities)
+    );
+    assert_eq!(w.s.answer(w.a), Some(Err(Error::InvalidSlot)));
     assert!(w.s.cap(slot(x, 2)).unwrap().is_none());
-    assert_eq!(w.s.reply(root(REPLY), &[]), Ok(()));
     w.s.check().unwrap();
 }
 

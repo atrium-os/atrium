@@ -1187,8 +1187,12 @@ impl World {
                     .map(|(s, g)| (self.name(*s), give(*g)))
                     .collect();
                 (
-                    from_model(self.model.reply(*r, items), |()| true),
-                    from_kernel(self.kernel.reply(self.name(*r), &given), |()| true),
+                    from_model(self.model.reply(*r, items), |a| {
+                        a == columen_model::Answered::Whole
+                    }),
+                    from_kernel(self.kernel.reply(self.name(*r), &given), |a| {
+                        a == columen_core::Answered::Whole
+                    }),
                 )
             }
             Op::SendNow(via, items, budget) => {
@@ -5465,7 +5469,21 @@ fn each_name_of_a_wait_is_followed_again_after_each_change() {
                     let mut answered = None;
                     if !receiver_waits && w.model.held_by(object(&w, at(b, 1))) == Some(t1) {
                         let items = vec![(at(b, 6), Give::Copy(Rights::READ))];
-                        answered = Some(w.apply(&Op::Reply(at(b, 1), items)));
+                        let answer = w.apply(&Op::Reply(at(b, 1), items));
+                        // Whatever the caller did to its own slots,
+                        // the server is not refused and its Reply
+                        // object is free: the caller has the error
+                        // and the capability stayed (C-K4-1).
+                        assert!(answer.is_ok(), "{change:?}: {answer:?}");
+                        assert_eq!(w.model.held_by(object(&w, at(b, 1))), None);
+                        assert!(w.model.wait_of(t1).is_none());
+                        assert!(w.model.slot_view(at(b, 6)).unwrap().cap.is_some());
+                        if answer == Ok(false) {
+                            assert!(matches!(w.model.answer(t1), Some(Err(_))));
+                            let free = Op::Recv(t2, here(0), here(1), vec![], Accept::ANY, 5);
+                            assert_eq!(w.apply(&free), Ok(true), "the server serves on");
+                        }
+                        answered = Some(answer);
                     }
                     if matches!(change, Change::Badged) && !receiver_waits && !late {
                         assert_eq!(met, Ok(true));
@@ -5499,6 +5517,7 @@ fn each_name_of_a_wait_is_followed_again_after_each_change() {
         "PeerGone",
         "recv Some(Ok(",
         "call Some(Ok(",
+        "Some(Ok(false))",
     ] {
         assert!(has(part), "no case ended with {part}");
     }
@@ -5544,4 +5563,48 @@ fn a_call_sends_away_one_broken_receiver_for_each_unit_of_budget() {
     assert_eq!(w.model.answer(t3), Some(Err(Error::EmptySlot)));
     assert_eq!(w.model.waiters(endpoint), 1);
     assert!(matches!(w.model.wait_of(t2), Some(Wait::Calling { .. })));
+}
+
+/// An answer with capabilities the caller does not accept, or more of
+/// them than it named slots for, lets the caller go with that error
+/// and leaves the capabilities with the server, whose Reply object is
+/// free again. The server's own mistakes are refused to the server
+/// and the caller stays held (review finding C-K4-1).
+#[test]
+fn an_answer_the_caller_cannot_take_is_the_callers_loss() {
+    let at = |cnode, index| SlotRef { cnode, index };
+    for (items, error) in [
+        (vec![(6, Give::Move)], Error::NotAccepted),
+        (
+            vec![(6, Give::Copy(Rights::READ)), (2, Give::Copy(Rights::ALL))],
+            Error::OccupiedSlot,
+        ),
+    ] {
+        let (mut w, a, b, c) = wait_world();
+        let (t1, t2) = (object(&w, at(a, 0)), object(&w, at(a, 1)));
+        let reply = object(&w, at(b, 1));
+        assert_eq!(
+            w.apply(&Op::Copy(at(c, 0), at(b, 6), Rights::ALL)),
+            Ok(true)
+        );
+        let call = Op::Call(t1, here(0), vec![], vec![here(5)], Accept::COPIES, 5);
+        assert_eq!(w.apply(&call), Ok(true));
+        let recv = Op::Recv(t2, here(0), here(1), vec![], Accept::ANY, 5);
+        assert_eq!(w.apply(&recv), Ok(true));
+        assert_eq!(w.model.held_by(reply), Some(t1));
+        // The server's own: a slot with nothing in it, one named twice.
+        let empty = vec![(at(b, 5), Give::Copy(Rights::READ))];
+        assert_eq!(w.apply(&Op::Reply(at(b, 1), empty)), Err("EmptySlot"));
+        let twice = vec![(at(b, 6), Give::Copy(Rights::READ)); 2];
+        assert_eq!(w.apply(&Op::Reply(at(b, 1), twice)), Err("BadArgument"));
+        assert_eq!(w.model.held_by(reply), Some(t1));
+        // The caller's.
+        let items: Vec<_> = items.iter().map(|(i, g)| (at(b, *i), *g)).collect();
+        assert_eq!(w.apply(&Op::Reply(at(b, 1), items)), Ok(false));
+        assert_eq!(w.model.answer(t1), Some(Err(error)));
+        assert_eq!(w.model.held_by(reply), None);
+        assert!(w.model.slot_view(at(b, 6)).unwrap().cap.is_some());
+        assert!(w.model.slot_view(at(b, 5)).unwrap().cap.is_none());
+        assert_eq!(w.apply(&Op::Reply(at(b, 1), vec![])), Err("ReplyUsed"));
+    }
 }

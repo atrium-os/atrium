@@ -71,6 +71,17 @@ pub struct Named {
 pub(crate) type NamedItems = [Option<(Named, Give)>; MAX_MESSAGE_CAPS];
 pub(crate) type NamedSlots = [Option<Named>; MAX_MESSAGE_CAPS];
 
+/// How an answer went (review finding C-K4-1).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Answered {
+    /// The caller has the answer and every capability sent with it.
+    Whole,
+    /// The caller could not take the capabilities as it is now. It was
+    /// let go with the reason as its answer; the capabilities are
+    /// where they were.
+    WithoutCapabilities,
+}
+
 /// What a thread is blocked in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Wait {
@@ -708,14 +719,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// `items`, and let the caller go. The caller's slots for them are
     /// found again now, by the addresses it gave.
     ///
+    /// What the caller cannot take is the caller's loss, never the
+    /// server's wait (review finding C-K4-1): if the slots it named
+    /// cannot be received into now, or it does not accept what is
+    /// offered, no capability moves, the caller is let go with that
+    /// error as its answer, and the server is told
+    /// [`Answered::WithoutCapabilities`]. Its Reply object is free
+    /// either way. Were the answer refused instead, a client that
+    /// filled its own slots would keep the server's Reply object for
+    /// as long as the server went on trying.
+    ///
     /// # Errors
-    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` (needs WRITE
-    /// on the Reply capability); `ReplyUsed` if the Reply holds no
-    /// caller; every error of the transfer, among them `NotAccepted`,
-    /// `OccupiedSlot` and the errors of [`State::resolve`] from the
-    /// caller's side, in which case nothing has changed and the call
-    /// can be answered again, without capabilities.
-    pub fn reply(&mut self, reply: SlotRef, items: &[(SlotRef, Give)]) -> Result<(), Error> {
+    /// The server's own, with nothing changed and the caller still
+    /// held: `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` (needs
+    /// WRITE on the Reply capability); `ReplyUsed` if the Reply holds no
+    /// caller; `BadArgument` for an item named twice; and what copying
+    /// or giving away its items is refused for.
+    pub fn reply(&mut self, reply: SlotRef, items: &[(SlotRef, Give)]) -> Result<Answered, Error> {
         let pcap = self.written(reply, Kind::Reply)?;
         let items = pack_items(items)?;
         let Some((caller, _)) = self.obj(pcap.obj)?.holds else {
@@ -724,15 +744,44 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let Some(Wait::Answering { into, accept, .. }) = self.obj(caller)?.wait else {
             return Err(Error::ReplyUsed);
         };
+        let mut answer = Ok(0);
         if items.iter().any(Option::is_some) {
-            let slots = self.receiving_slots(&into)?;
-            self.hand_over(items, slots, accept)?;
+            // The server's items first: each is there, none twice.
+            let mut offered = [None; MAX_MESSAGE_CAPS];
+            for (place, item) in offered.iter_mut().zip(items.iter()) {
+                let Some((src, give)) = *item else { continue };
+                if items.iter().flatten().filter(|(s, _)| *s == src).count() > 1 {
+                    return Err(Error::BadArgument);
+                }
+                *place = Some((self.cap(src)?.ok_or(Error::EmptySlot)?, give));
+            }
+            // Then the caller's side, as it is now.
+            let taken = self.receiving_slots(&into).and_then(|slots| {
+                for (item, dst) in offered.iter().zip(slots.iter()) {
+                    let Some((cap, give)) = *item else { continue };
+                    if !accept.takes(cap.rights, cap.kind, give) {
+                        return Err(Error::NotAccepted);
+                    }
+                    if dst.is_none() {
+                        return Err(Error::OccupiedSlot);
+                    }
+                }
+                Ok(slots)
+            });
+            match taken {
+                Ok(slots) => self.hand_over(items, slots, accept)?,
+                Err(Error::Internal) => return Err(Error::Internal),
+                Err(e) => answer = Err(e),
+            }
         }
         self.obj_mut(pcap.obj)?.holds = None;
         let c = self.obj_mut(caller)?;
         c.wait = None;
-        c.answer = Some(Ok(0));
-        Ok(())
+        c.answer = Some(answer);
+        Ok(match answer {
+            Ok(_) => Answered::Whole,
+            Err(_) => Answered::WithoutCapabilities,
+        })
     }
 
     /// The `Send` trap: deliver a message to a receiver that is already

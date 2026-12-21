@@ -2346,8 +2346,29 @@ nothing. Taken, in the next commit:
   cell's memory back with one revoke from the capability all of it was
   made through.
 
-Seen while writing the directed test, the model's rule and kept: an answer
-whose capability cannot be placed (the caller's slot is gone, full, or out
-of reach) is refused to the server with the caller still held; the server
-answers again without the capability. Put to the reviewer.
+**C-K4-1 (Medium; mine, seen while writing the directed test; the
+reviewer's rating and rule; fixed).** An answer whose capability could not
+be placed (the caller's slot gone, full, or out of reach, or the capability
+not what the caller accepts) was refused to the server with the caller
+still held. A client that fills or revokes its own answer slots then keeps
+the server's Reply object for as long as the server retries the same
+answer, and a server with one Reply object serves nobody else: finding
+C44-2 again, one side's fault blamed on the other. Now, in the model first
+and then the kernel: `reply` judges the server's items (each there, none
+twice), then the caller's side as it is at that moment; if the caller
+cannot take the capabilities, nothing moves, the caller is let go with the
+error as its answer, the Reply object is free, and the server is told
+`Answered::WithoutCapabilities` (ABI: result word `ANSWERED_WITHOUT_CAPS`,
+a success). The server's own failures stay refusals with the caller held.
+Model tests rewritten for the rule (four places asserted the old one); the
+directed test asserts for every change to a caller's slots that the server
+is not refused, its Reply object is free, its capability stayed and it can
+receive again; one written-out lockstep test for "not accepted", "more
+than the slots named" and the server's own two mistakes. Four planted
+faults (the old rule back; either check of the caller's side dropped; the
+caller told all went well), four found.
+
+Not covered: an answer where the server names an item twice *and* the
+caller's slots are bad is refused to the server (its mistake is judged
+first); the order is in the code and in no test.
 
