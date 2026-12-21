@@ -560,6 +560,22 @@ pub enum Request {
         app:        Option<String>,
     },
 
+    /// ★ Hand a picture of the screen to an app (screenshot.md §3.2). Only
+    /// from forum-wm (the `org.atrium.forum-wm` session component), after
+    /// the person pressed Take or Print Screen. `instance`: the uid of the
+    /// app instance that asked, which must run for the same person and
+    /// whose installed manifest asks for `screen-capture`; `None` for the
+    /// person's Screenshot app, started if needed. Then `ReadyForFds` and
+    /// one descriptor: a sealed memory file of exactly `height` rows of
+    /// `width * 4` bytes, BGRA. It arrives on the app's document channel as
+    /// `image/x-atrium-bgra; width=W; height=H`. Answer: `Opened`.
+    DeliverPicture {
+        #[serde(default)]
+        instance: Option<u32>,
+        width:    u32,
+        height:   u32,
+    },
+
     /// ★ Save a download (personas.md §4.1, navigator-ui.md §6.4). Only
     /// from the Navigator (its installed manifest holds `navigator-broker`),
     /// after the person's press on Save, which it spent itself. Then

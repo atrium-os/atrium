@@ -29,6 +29,7 @@ pub mod links;
 pub mod listeners;
 pub mod opens;
 pub mod pane;
+pub mod pictures;
 pub mod persona_colours;
 pub mod persona_last;
 pub mod portal;

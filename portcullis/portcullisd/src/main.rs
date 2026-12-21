@@ -1030,6 +1030,13 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             handle_open_download(uid, &owner, &name, &shared, &mut writer, &reader)?;
             continue;
         }
+        /* ★ Pictures of the screen (screenshot.md §3.2): only from
+         * forum-wm, by its session registration; a sealed memory file
+         * follows. */
+        if let Request::DeliverPicture { instance, width, height } = req {
+            handle_deliver_picture(uid, instance, width, height, &mut writer, &reader)?;
+            continue;
+        }
         if let Request::SaveDownload { name, origin } = req {
             handle_save_download(uid, &owner, &name, &origin, &mut writer, &reader)?;
             continue;
@@ -2677,6 +2684,60 @@ fn handle_open_attachment(
     }
     eprintln!("portcullisd: attachment “{name}” ({}) opened in {app} for {owner}", t.mime);
     write_response(writer, &Response::Opened { app: app_name, name: name.to_string() })
+}
+
+/// DeliverPicture (screenshot.md §3.2): forum-wm's picture to the app
+/// that asked, or to the person's Screenshot. The registry is read afresh
+/// here, so an instance that went away meanwhile gets nothing.
+fn handle_deliver_picture(
+    uid:      u32,
+    instance: Option<u32>,
+    width:    u32,
+    height:   u32,
+    writer:   &mut UnixStream,
+    reader:   &BufReader<UnixStream>,
+) -> std::io::Result<()> {
+    use portcullisd::{opens, pictures};
+    let refuse = |w: &mut UnixStream, why: String| {
+        eprintln!("portcullisd: picture REFUSED from uid {uid}: {why}");
+        write_response(w, &Response::Error { message: why })
+    };
+    let registry = load_registry();
+    let route = match pictures::route(&registry, uid, instance, &|app| {
+        launch::installed_manifest(app).is_some_and(|m| m.capabilities.screen_capture == Some(true))
+    }) {
+        Ok(r) => r,
+        Err(why) => return refuse(writer, why),
+    };
+    let mime = match pictures::mime(width, height) {
+        Ok(m) => m,
+        Err(why) => return refuse(writer, why),
+    };
+    write_response(writer, &Response::ReadyForFds)?;
+    if !reader.buffer().is_empty() {
+        return refuse(writer, "protocol violation: data buffered before the descriptor".into());
+    }
+    let fd = match portcullis_ipc::recv_fds(reader.get_ref(), 1) {
+        Ok(mut v) if v.len() == 1 => match v.pop() {
+            Some(fd) => fd,
+            None => return refuse(writer, "expected one descriptor".into()),
+        },
+        Ok(v) => return refuse(writer, format!("expected one descriptor, got {}", v.len())),
+        Err(e) => return refuse(writer, format!("recv_fds: {e}")),
+    };
+    if let Err(why) = opens::check_sealed(&fd).and_then(|_| pictures::check_size(&fd, width, height)) {
+        return refuse(writer, format!("the picture: {why}"));
+    }
+    if let Err(e) = opens::narrow(&fd, false) {
+        return refuse(writer, format!("cap_rights_limit: {e}"));
+    }
+    let name = "Screenshot";
+    if let Err(e) = deliver_open(&route.owner, &route.app, route.persona.as_deref(), name, &mime, false, fd, None) {
+        return refuse(writer, e.to_string());
+    }
+    eprintln!("portcullisd: a {width} x {height} picture of the screen handed to {}{} for {}",
+              route.app, route.persona.as_deref().map(|p| format!(" ({p})")).unwrap_or_default(), route.owner);
+    write_response(writer, &Response::Opened { app: route.app, name: name.into() })
 }
 
 /// LinkGrant and DeliverLink (opening-links.md §5). `user` is the
@@ -5214,7 +5275,7 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         Request::LinkGrant { .. } | Request::DeliverLink { .. } => Response::Error {
             message: "internal: link verbs must go through handle_link".into(),
         },
-        Request::NewWorkbook { .. } | Request::RecoverWorkbook { .. } | Request::RecoverSelectedWorkbook { .. } | Request::NameWorkbookRecovery { .. } | Request::OpenApps { .. } | Request::OpenFile { .. } | Request::WorkbookVersion { .. } | Request::WorkbookBookmark { .. } | Request::WorkbookOwner | Request::CalendarInvitation { .. } | Request::CalendarUpdate | Request::OpenAttachment { .. } | Request::SaveDownload { .. } | Request::OpenDownload { .. } => Response::Error {
+        Request::NewWorkbook { .. } | Request::RecoverWorkbook { .. } | Request::RecoverSelectedWorkbook { .. } | Request::NameWorkbookRecovery { .. } | Request::OpenApps { .. } | Request::OpenFile { .. } | Request::WorkbookVersion { .. } | Request::WorkbookBookmark { .. } | Request::WorkbookOwner | Request::CalendarInvitation { .. } | Request::CalendarUpdate | Request::OpenAttachment { .. } | Request::SaveDownload { .. } | Request::OpenDownload { .. } | Request::DeliverPicture { .. } => Response::Error {
             /* Caught by serve() before reaching here (routed to handle_open). */
             message: "internal: open verbs must go through handle_open".into(),
         },
