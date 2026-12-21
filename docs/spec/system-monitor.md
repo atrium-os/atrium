@@ -196,3 +196,41 @@ Review: docs/reviews/2026-12-21-system-monitor-m1-m2-review.md. No High.
 | L2 pkill by uid only, relative paths | `/bin/pkill -j JID -U uid`; unjailed refused; "already ended" when nothing matched |
 | L3 weak "is a person" test | `is_person`, shared with the workspace requests |
 | Q3 `last` never pruned | answers older than 10 s dropped; instance ids of ended uids forgotten |
+
+## 10. As built: M3, the window (2026-12-21)
+
+`atrium-monitor/` (`org.atrium.monitor`). Not yet on frescod; the VM
+screenshot of §6 is owed.
+
+- The manifest asks for no capability beyond `graphics`: what it sees
+  comes from portcullisd's viewer rule, which treats it as Monitor only
+  when the system policy grants its installed manifest.
+  `scripts/monitor-bundle.sh` installs it, runs `portcullis policy grant
+  --system org.atrium.monitor`, and checks the grant's hash against the
+  installed manifest (as `screenshot-bundle.sh` does).
+- A reader thread asks `Usage` and reads `atrium-sysstats` once a second
+  while `Window::is_visible()`; hidden, it asks nothing.
+- Apps tab: App, Persona, CPU, Memory, Running. CPU % comes from two
+  readings of the same instance id over the wall time between them, out
+  of all cores (`atrium_sysstats::cpu_percent`). An unknown value shows
+  "—" and sorts last both ways. Pressing a heading sorts by it, and a
+  second press reverses. The selection follows its instance id through
+  sorting and goes when the instance does. Names from manifests lose
+  control and bidi characters and are cut at 64 bytes.
+- Quit: the Quit button, Delete, or the palette. It sends `QuitApp` with
+  that press's or key's activation token. Force Quit (button,
+  Shift+Delete) opens a band: "Force Quit NAME? Unsaved changes are
+  lost." Only the band's own Force Quit button or Enter, each with its own
+  press, sends `force: true`. The band closes when its instance goes, so a
+  restarted app under a new id is never force quit by an old question.
+  The window has no accent CTA. The core bars use `accent_mark`.
+- System tab: CPU, memory used of total, load, uptime, battery, and one
+  bar per core with its temperature where the hardware gives one.
+- StatusBar: "CPU n% · Memory used of total", then the last word on a
+  quit. On the right: the app count, plus "more not listed" when
+  truncated.
+
+Tests: 6 model tests (lib) and 4 window tests (tests/window.rs). Positive
+controls: letting Force Quit through without the band fails
+`quit_sends_the_press_and_force_quit_asks_first`, and keeping a selection
+whose instance ended fails `the_selection_follows_its_instance_and_goes_with_it`.

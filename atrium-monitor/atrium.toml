@@ -1,0 +1,24 @@
+# System Monitor (docs/spec/system-monitor.md). portcullisd shows it the
+# person's whole session, and lets it quit apps with a press, only when the
+# system policy grants this installed manifest (`portcullis policy grant
+# --system org.atrium.monitor`); otherwise it is an ordinary app and sees
+# nothing. It reads the machine's totals from sysctls any uid may read.
+[app]
+id          = "org.atrium.monitor"
+name        = "System Monitor"
+version     = "0.1.0"
+entry       = "bin/atrium-monitor"
+description = "See what each app uses, and quit one that is stuck."
+icon        = "gauge"
+
+[capabilities]
+graphics = "fresco"
+network  = "none"
+embeds   = []
+
+[supervision]
+restart   = "on-crash"
+instances = "single"
+
+[resources]
+memory = "256M"
